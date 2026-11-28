@@ -350,12 +350,16 @@ export interface FakeCompatEndpoint {
  * A plain-HTTP OpenAI-compatible endpoint on loopback: `GET <basePath>/models`
  * lists `models`, and `POST <basePath>/chat/completions` streams `reply` as
  * one chunk. `basePath` is `/v1` unless named. Every request is recorded with
- * the authorization it carried.
+ * the authorization it carried. With `holdChat`, a chat request is recorded
+ * and never answered: its connection stays open until `close`.
  */
 export async function startFakeCompatEndpoint(
   models: string[],
   reply: string,
-  { basePath = "/v1" }: { basePath?: string } = {},
+  {
+    basePath = "/v1",
+    holdChat = false,
+  }: { basePath?: string; holdChat?: boolean } = {},
 ): Promise<FakeCompatEndpoint> {
   const seen: CompatSeen[] = [];
   const server = http.createServer((req, res) => {
@@ -380,6 +384,7 @@ export async function startFakeCompatEndpoint(
         res.writeHead(404).end();
         return;
       }
+      if (holdChat) return;
       const chunk = (delta: unknown, finish: string | null) =>
         `data: ${JSON.stringify({
           id: "chatcmpl-fake",
