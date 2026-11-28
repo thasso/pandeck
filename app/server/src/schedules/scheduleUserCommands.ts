@@ -83,8 +83,11 @@ function userTiming(
  * is the internal list and still returns the rows `sessionListHiddenProbe`
  * hides (a rotated Personal Assistant predecessor, a minted but unbound one),
  * which the singleton check alone does not catch.
+ *
+ * Shared with the `scheduleChange` executor: an approved card writes a
+ * user-controlled Schedule, so its targets are the user's.
  */
-function assertUserTarget(sessionId: string): void {
+export function assertUserTarget(sessionId: string): void {
   if (isPermanentAssistantSession(sessionId))
     throw new Error("The Personal Assistant can't be a Schedule target");
   const [row] = hub.listSessions({

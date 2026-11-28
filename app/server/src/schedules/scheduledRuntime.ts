@@ -347,6 +347,10 @@ async function personaRuntime(
   };
 }
 
+/** The refusal of a personal account where an enterprise one is required. */
+export const SCHEDULED_ENTERPRISE_ACCOUNT_REFUSAL =
+  "This session requires an enterprise account. Select an account marked as enterprise.";
+
 /** A personal account where an enterprise one is required is refused. */
 function assertEnterpriseAccount(
   profileId: string,
@@ -354,7 +358,7 @@ function assertEnterpriseAccount(
 ): void {
   if (requiresEnterprise && !credentialProfileById(profileId)?.enterprise)
     throw new ScheduledRuntimeRefusedError(
-      "This session requires an enterprise account. Select an account marked as enterprise.",
+      SCHEDULED_ENTERPRISE_ACCOUNT_REFUSAL,
     );
 }
 
