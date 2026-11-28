@@ -498,6 +498,34 @@ bounded. It writes only under the scratch directory and fails unless the fixture
 prints its success line within 30 s. It is not part of `nix flake check` and
 does not replace the install check.
 
+The raw git push transport (Task-1447, `docs/workers.md`) has a second probe of
+the same shape, run inside the loopback-only namespace:
+
+```sh
+pnpm test:loopback "$BUN" scripts/bun-git-push-check.mjs <scratch dir> [mode]
+```
+
+`scripts/bun-git-push-check.mjs` bundles `scripts/fixtures/bun-git-push.ts` the
+same way and runs one bundle as five Bun processes: a raw TLS stand-in for
+github.com's receive-pack, the edge (`startGateway` with an in-process vault and
+OAuth stand-in), the enrolled production relay, git's credential helper and the
+orchestrator, which samples their RSS from `/proc` and mints push tickets only
+in memory. Mode `gate` (the default, one run of the release gate) first runs the
+writer self-test (50 × 32 MiB into a pausing sink, each ≤ 5 s with raw sha256
+parity; a failure is a harness defect), then: 3 × 512 MiB chunked with raw and
+de-chunked parity and ≤ 64 MiB RSS over idle per process; 100 warm 32 MiB pushes
+each ≤ 5 s with a stall discriminator (socket counts and `ss` queues) and the
+model path's keep-alive pair, raw 421 and CONNECT control; a client abort;
+GitHub's early answers and the cap control under a flood; the local ticket 401,
+counted 413, busy 503 and relay-overflow 503; real git against 413, 401, a
+chunked and a close-delimited 403 and two truncated answers, each within 15 s
+without reset text; the handed-on model sockets' `headersTimeout`,
+`requestTimeout` and `close()`; connection cost; and ticket hygiene of logs and
+files. `selftest` runs the self-test only, `regression` shows the old racy
+writer failing the same sink, and `quick` is a short shakedown, never a gate
+result. The bundle also runs under Node (`node <scratch>/bun-git-push.js main
+<dir> <mode>`) for a runtime comparison.
+
 The package must not use `bun build --compile` or Bun's ordinary bundler. As
 observed on Bun 1.3.13, and not re-measured on 1.4.2 since the package uses
 neither, the standalone compiler encrypts its embedded module table with a
