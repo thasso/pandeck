@@ -85,7 +85,9 @@ import {
 } from "./test/githubFake.ts";
 import {
   chunkedBody,
+  connectPushClient,
   connectRawClient,
+  flood,
   splitResponse,
   until,
   writeRaceFree,
@@ -1189,12 +1191,14 @@ test("P11: an early counted 413 reaches real git as HTTP 413 within the hard 15 
   // 3 MiB that do not compress: a probe POST, then a chunked upload.
   await f.commit(clone, "blob.bin", randomBytes(3 * 1024 * 1024));
   const result = await f.git(clone, ["push", "origin", "HEAD:refs/heads/t2"]);
+  // F042: the answers' origin, should git not see the 413.
+  const origin = responseOrigin(hop, f.pushEvents);
   assert.equal(result.killed, false, `git ran past ${GIT_BOUND_MS} ms`);
   assert.notEqual(result.code, 0);
   assert.ok(result.ms < GIT_BOUND_MS, `${result.ms} ms`);
-  assert.match(result.stderr, /HTTP 413/);
+  assert.match(result.stderr, /HTTP 413/, origin);
   assert.doesNotMatch(result.stderr, RESET);
-  assertWholeAtGit(hop.exchanges().at(-1)!.down, 413, "too-large");
+  assertWholeAtGit(hop.exchanges().at(-1)!.down, 413, "too-large", origin);
   assert.equal(await f.bareRef("refs/heads/t2"), "");
   assert.ok(
     !receivePacks(f.fake).some(
@@ -1283,13 +1287,69 @@ function assertWholeAtGit(
   down: Buffer,
   status: number,
   code: Parameters<typeof gitPushRefusal>[0],
+  why = "",
 ): void {
   const answer = splitResponse(down);
-  assert.ok(answer, "an answer at git");
-  assert.equal(answer.status, status);
+  assert.ok(answer, `an answer at git ${why}`);
+  assert.equal(answer.status, status, why);
   const length = Number(answer.field("content-length"));
-  assert.equal(answer.body.length, length, "every body byte reached git");
-  assert.equal(answer.body.toString("utf8"), gitPushRefusal(code).body);
+  assert.equal(
+    answer.body.length,
+    length,
+    `every body byte reached git ${why}`,
+  );
+  assert.equal(answer.body.toString("utf8"), gitPushRefusal(code).body, why);
+}
+
+/** The refusals a push answer may be; their fixed texts, never a request's. */
+const KNOWN_REFUSALS = [
+  "bad-request",
+  "too-large",
+  "ticket",
+  "busy",
+  "upstream",
+] as const;
+
+/**
+ * Where git's answers came from, for a failed assertion (F042). Per hop
+ * connection: each request's method and the up byte count, each answer's
+ * status, Content-Length, body byte count and the known refusal whose fixed
+ * text the body is (the relay's local 400 has the gateway's `bad-request`
+ * text, so the text alone does not name the origin). Per edge push
+ * connection: the route's stamp names, in order. An answer the edge never
+ * stamped came from the relay. Methods, counts, codes and names only: the up
+ * bytes hold the ticket, and no request target, header or body is shown.
+ */
+function responseOrigin(
+  hop: { exchanges(): { up: Buffer; down: Buffer }[] },
+  events: readonly GitPushEvent[],
+): string {
+  const exchanges = hop.exchanges().map((one) => ({
+    methods: parseMessages(one.up, false).map(
+      (message) => /^[A-Z]+/.exec(message.head)?.[0] ?? "?",
+    ),
+    upBytes: one.up.length,
+    downBytes: one.down.length,
+    answers: parseMessages(one.down, true).map((message) => {
+      const length = /^content-length:\s*(\d+)/im.exec(message.head)?.[1];
+      const text = message.body.toString("utf8");
+      return {
+        status: statusOf(message.head),
+        contentLength: length === undefined ? null : Number(length),
+        bodyBytes: message.body.length,
+        refusal:
+          KNOWN_REFUSALS.find((code) => gitPushRefusal(code).body === text) ??
+          (text.startsWith(GATEWAY_REFUSAL_MARKER) ? "other-marked" : "none"),
+      };
+    }),
+  }));
+  const edge = new Map<number, string[]>();
+  for (const event of events)
+    edge.set(event.conn, [...(edge.get(event.conn) ?? []), event.name]);
+  return JSON.stringify({
+    exchanges,
+    edge: [...edge].map(([conn, names]) => ({ conn, names })),
+  });
 }
 
 /**
@@ -1416,6 +1476,82 @@ test("P14 (D-9): a close-delimited early 403 reaches real git byte-identical, no
     `released ${Math.round(released - fin)} ms after the FIN`,
   );
 }, 60_000);
+
+test("P14-edge (D21, F027): straight to the edge over the relay's mTLS and pandeck-push/1, a client that never ends or closes gets the whole close-delimited 403 and is destroyed by the edge's own drain bound, 500 ms after it; the slot frees", async () => {
+  const f = await setUp();
+  const early = answerEarly(f, "close");
+  const path = `github-git/${OWNER}/${REPO}.git`;
+  const ticket = await f.helperGet(f.relay.port, path, f.relay.socketPath);
+  // The enrolled relay's own identity, read back from its state directory:
+  // the edge admits this connection exactly as it admits the relay's.
+  const relayDir = f.relayDirs[0]!;
+  const edgeAt = JSON.parse(
+    readFileSync(join(relayDir, "edge.json"), "utf8"),
+  ) as { host: string; modelPort: number };
+  const client = await connectPushClient(edgeAt.modelPort, undefined, {
+    key: readFileSync(join(relayDir, "client-key.pem"), "utf8"),
+    cert: readFileSync(join(relayDir, "client-cert.pem"), "utf8"),
+    ca: readFileSync(join(relayDir, "gateway-ca.pem"), "utf8"),
+    host: edgeAt.host,
+    servername: "",
+  });
+  assert.equal(client.alpn, "pandeck-push/1");
+  const auth = Buffer.from(`pandeck-push:${ticket}`).toString("base64");
+  client.socket.write(
+    `POST /${path}/git-receive-pack HTTP/1.1\r\nHost: ${edgeAt.host}:${edgeAt.modelPort}\r\n` +
+      `Authorization: Basic ${auth}\r\n` +
+      "Content-Type: application/x-git-receive-pack-request\r\n" +
+      "Transfer-Encoding: chunked\r\n" +
+      `x-pandeck-relay-id: ${randomBytes(16).toString("hex")}:1\r\n\r\n`,
+  );
+  // It uploads until the edge destroys it: it never ends its side, and the
+  // edge's FIN does not end it (the flood holds it open).
+  const flooding = flood(client.socket);
+  await client.closed;
+  await flooding.stop();
+  assert.ok(early.endedAt !== undefined, "the fake answered and ended");
+  const reply = splitResponse(client.received());
+  assert.ok(reply, "an answer");
+  assert.equal(reply.status, 403);
+  assert.deepEqual(reply.body, early.body);
+  await vi.waitFor(() => assert.equal(f.inFlight(), 0), {
+    timeout: LINGER_MS + 1_000,
+  });
+  const conn = Math.max(
+    ...f.pushEvents
+      .filter((one) => one.name === "upstream-eof")
+      .map((one) => one.conn),
+  );
+  const at = (name: GitPushEvent["name"]) =>
+    f.pushEvents.find((one) => one.conn === conn && one.name === name)?.at;
+  const fin = at("fin");
+  const whole = at("whole");
+  const destroyed = at("destroy");
+  const released = at("release");
+  assert.ok(fin !== undefined && whole !== undefined, "fin and whole stamped");
+  assert.equal(at("request-end"), undefined, "the request never ended");
+  // The edge's own close-delimited drain ended it, nobody else: the bound
+  // (2 s from whole, then the 500 ms after the FIN) fired and destroyed it,
+  // and the client saw its close only then. The floor tells it from the
+  // relay's 500 ms bound (P14) and from any close of the client's.
+  assert.ok(destroyed !== undefined, "destroyed by the edge");
+  assert.ok(released !== undefined && released >= destroyed);
+  const sinceWhole = destroyed - whole;
+  assert.ok(
+    sinceWhole >= LINGER_MS + 500 - 20 && sinceWhole <= LINGER_MS + 500 + 250,
+    `destroyed ${Math.round(sinceWhole)} ms after the answer was whole`,
+  );
+  assert.ok(
+    destroyed - fin <= LINGER_MS + 500 + 250,
+    `destroyed ${Math.round(destroyed - fin)} ms after the FIN`,
+  );
+  assert.ok(client.closeAt! >= destroyed, "the client closed only then");
+  assert.ok(client.endAt !== undefined && client.endAt <= destroyed);
+  assert.ok(
+    client.error === undefined || client.error.at >= destroyed,
+    `no reset before the edge's destroy: ${client.error?.code}`,
+  );
+}, 30_000);
 
 /** One pkt-line's bytes. */
 const pktBytes = (text: string) => Buffer.from(pkt(text), "latin1");

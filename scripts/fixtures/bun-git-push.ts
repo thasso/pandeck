@@ -86,12 +86,26 @@ import { edgeTlsFor } from "../../app/server/src/gateway/x509.ts";
 import { runGitCredential } from "../../app/server/src/relay/gitCredential.ts";
 import { loadInterceptCa } from "../../app/server/src/relay/interceptCa.ts";
 import { enrollRelay, startRelay } from "../../app/server/src/relay/relay.ts";
+import { ensureAllocatorSetting as ensureEdgeAllocator } from "../../app/server/src/gatewayEdgeAllocator.ts";
+import { ensureAllocatorSetting as ensureRelayAllocator } from "../../app/server/src/relay/allocatorGuard.ts";
+
+// D28/D34: the measured roles run the production allocator guard, the very
+// function `gateway-edge.js` and `relay.js run` call, before anything else:
+// each re-executes itself in place with `MIMALLOC_PURGE_DELAY=0`, as the
+// shipping entries do, and reports only whether the setting is in effect.
+if (process.argv[2] === "edge") ensureEdgeAllocator();
+else if (process.argv[2] === "relay") ensureRelayAllocator();
 
 const SUCCESS = "bun-git-push: all checks passed";
 const OWNER = "castlabs";
 const LOGIN = "fake-user";
 const MIB = 1024 * 1024;
+/** D18/D29: the unloaded bound and every 512 MiB stream's, in every run. */
 const RSS_LIMIT = 64 * MIB;
+/** D29: a loaded run's ceiling for every window but the 512 MiB streams. */
+const RSS_LOADED_LIMIT = 80 * MIB;
+/** D29: the lowest 1-minute load over the warm series that makes a run loaded. */
+const LOADED_AT = 8;
 const GIT_BOUND_MS = 15_000;
 const LINGER_MS = 2_000;
 /** The cap the GitHub-first and local early cases run under (S2). */
@@ -240,14 +254,36 @@ class Child {
   }
 }
 
+/**
+ * D34: the harness never sets an allocator variable or the guard's marker
+ * for a role, so a role's setting can only come from its own guard. Names
+ * only in the error, never a value.
+ */
+function assertNoAllocatorEnv(env: NodeJS.ProcessEnv): void {
+  const set = Object.keys(env).filter(
+    (name) =>
+      name.startsWith("MIMALLOC_") || name === "PANDECK_ALLOCATOR_REEXEC",
+  );
+  if (set.length)
+    throw new Error(`the harness set ${set.join(", ")} for a role (D34)`);
+}
+
 function startChild(name: string, args: string[], dir: string): Child {
+  const env = { PATH: process.env.PATH ?? "", HOME: dir, TMPDIR: dir };
+  assertNoAllocatorEnv(env);
   const child = spawn(process.execPath, [process.argv[1]!, ...args], {
     cwd: dir,
-    env: { PATH: process.env.PATH ?? "", HOME: dir, TMPDIR: dir },
+    env,
     stdio: ["pipe", "pipe", "inherit"],
   });
   return new Child(name, child);
 }
+
+/** A run whose measured role lacked the setting: neither pass nor fail. */
+class InvalidRun extends Error {}
+const INVALID = "bun-git-push: invalid run";
+/** The guard's effect, as each measured role reported it (D34). */
+const allocator: { role: string; purgeDelay0: boolean | null }[] = [];
 
 // --- race-free writing (plan v05 §3 item 1b) ----------------------------------
 
@@ -943,13 +979,15 @@ async function roleEdge(dir: string): Promise<void> {
       return {};
     },
   });
-  emit({ ev: "ready" });
+  // Only whether the guard's setting is in effect (D34).
+  emit({ ev: "ready", purgeDelay0: process.env.MIMALLOC_PURGE_DELAY === "0" });
 }
 
 // --- role: relay ------------------------------------------------------------
 
 interface EdgeConnection {
-  socket: tls.TLSSocket;
+  /** Until it closes (D30). */
+  socket: tls.TLSSocket | undefined;
   startAt: number;
   secureMs: number | undefined;
   firstByteAt: number | undefined;
@@ -986,11 +1024,17 @@ async function roleRelay(): Promise<void> {
       socket.once("data", () => {
         one.firstByteAt = now();
       });
+      // D30: the observer keeps its counts, never the closed socket, so the
+      // measured relay holds no socket the fixture added.
+      socket.once("close", () => {
+        one.socket = undefined;
+      });
     }
     return socket;
   }) as typeof tls.connect;
 
   let close: (() => Promise<void>) | undefined;
+  let referenceServer: http.Server | undefined;
   const lines: { at: number; line: string }[] = [];
   const emit = serveControl({
     start: async (message) => {
@@ -1032,14 +1076,18 @@ async function roleRelay(): Promise<void> {
     }),
     /** J-3: the live edge-side tunnel sockets' counts. */
     sockets: () => ({
-      sockets: pushConnections
-        .filter((one) => !one.socket.destroyed)
-        .map((one) => ({
-          localPort: one.socket.localPort,
-          writableNeedDrain: one.socket.writableNeedDrain,
-          writableLength: one.socket.writableLength,
-          bytesWritten: one.socket.bytesWritten,
-        })),
+      sockets: pushConnections.flatMap(({ socket }) =>
+        socket && !socket.destroyed
+          ? [
+              {
+                localPort: socket.localPort,
+                writableNeedDrain: socket.writableNeedDrain,
+                writableLength: socket.writableLength,
+                bytesWritten: socket.bytesWritten,
+              },
+            ]
+          : [],
+      ),
     }),
     allLines: () => ({ lines: lines.map((one) => one.line) }),
     /**
@@ -1064,6 +1112,7 @@ async function roleRelay(): Promise<void> {
       await new Promise<void>((done) =>
         server.listen(0, "127.0.0.1", () => done()),
       );
+      referenceServer = server;
       const closeRelay = close;
       close = async () => {
         server.closeAllConnections();
@@ -1071,6 +1120,11 @@ async function roleRelay(): Promise<void> {
         await closeRelay?.();
       };
       return { port: (server.address() as net.AddressInfo).port };
+    },
+    /** F032: the reference's own `closeIdleConnections()`, for parity. */
+    referenceCloseIdle: () => {
+      referenceServer?.closeIdleConnections();
+      return {};
     },
     close: async () => {
       const started = now();
@@ -1084,7 +1138,8 @@ async function roleRelay(): Promise<void> {
       return {};
     },
   });
-  emit({ ev: "ready" });
+  // Only whether the guard's setting is in effect (D34).
+  emit({ ev: "ready", purgeDelay0: process.env.MIMALLOC_PURGE_DELAY === "0" });
 }
 
 // --- role: git's credential helper ------------------------------------------
@@ -1211,18 +1266,46 @@ const mibOf = (values: Record<string, number>) =>
     Object.entries(values).map(([k, v]) => [k, +(v / MIB).toFixed(1)]),
   );
 
-/** Ends a stack's one-baseline window: peak − baseline ≤ 64 MiB each. */
+/**
+ * D29: the run's load class, from the warm series' lowest 1-minute load
+ * (set once, by `phaseWarm`). Until then, and for every 512 MiB stream,
+ * the bound is 64 MiB.
+ */
+let loadClass: { loaded: boolean; lowestLoad: number } | undefined;
+const rssBounds: Message[] = [];
+
+/** The bound for a window (D29), recorded with the class it came from. */
+function rssBound(window: string, streaming = false): number {
+  const bound = !streaming && loadClass?.loaded ? RSS_LOADED_LIMIT : RSS_LIMIT;
+  rssBounds.push({
+    window,
+    loadClass: loadClass
+      ? loadClass.loaded
+        ? "loaded"
+        : "unloaded"
+      : "before-warm",
+    boundMiB: bound / MIB,
+  });
+  return bound;
+}
+
+/**
+ * Ends a stack's one-baseline window (D18, F043): each process's peak over
+ * its own pre-traffic baseline, within the window's D29 bound.
+ */
 function rssFinal(name: string, s: Stack): void {
   const final = s.rss!.final();
+  const bound = rssBound(`rss-${name}`);
   for (const [proc, over] of Object.entries(final.peakOver))
     check(
-      over <= RSS_LIMIT,
-      `rss ${name}: ${proc} peak ${(over / MIB).toFixed(1)} MiB over its run baseline`,
+      over <= bound,
+      `rss ${name}: ${proc} peak ${(over / MIB).toFixed(1)} MiB over its run baseline (bound ${bound / MIB} MiB)`,
     );
   note(`rss-${name}`, {
     baselineMiB: final.baselineMiB,
     peakOverMiB: final.peakOverMiB,
     residualMiB: final.residualMiB,
+    boundMiB: bound / MIB,
   });
 }
 
@@ -1976,12 +2059,13 @@ async function phaseStreaming(s: Stack, fake: Child, sizes: Sizes) {
       record.payloadSha === result.upload.payloadSha &&
       record.payload === sizes.streamBytes;
     check(ok, `stream ${i}: parity or status (${result.status})`);
+    const bound = rssBound(`stream-${i}`, true);
     check(
-      (over.relay ?? 0) <= RSS_LIMIT,
+      (over.relay ?? 0) <= bound,
       `stream ${i}: relay RSS over the run baseline ${over.relay}`,
     );
     check(
-      (over.edge ?? 0) <= RSS_LIMIT,
+      (over.edge ?? 0) <= bound,
       `stream ${i}: edge RSS over the run baseline ${over.edge}`,
     );
     runs.push({
@@ -2217,11 +2301,20 @@ async function phaseWarm(s: Stack, fake: Child, sizes: Sizes) {
   }
   loads.push(loadavg()[0]!);
   const over = window.stop();
+  // D29: classified by the lowest reading during the series.
+  const lowestLoad = Math.min(...loads);
+  loadClass = { loaded: lowestLoad >= LOADED_AT, lowestLoad };
+  note("loadClass", {
+    class: loadClass.loaded ? "loaded" : "unloaded",
+    lowestLoad: +lowestLoad.toFixed(2),
+    loadedAt: LOADED_AT,
+  });
+  const bound = rssBound("warm");
   check(stalls.length === 0, `warm: ${stalls.length} stalls`);
   check(parity === sizes.warm, `warm: raw parity ${parity}/${sizes.warm}`);
   check(
-    (over.relay ?? 0) <= RSS_LIMIT && (over.edge ?? 0) <= RSS_LIMIT,
-    "warm: RSS over the run baseline",
+    (over.relay ?? 0) <= bound && (over.edge ?? 0) <= bound,
+    `warm: RSS over the run baseline (bound ${bound / MIB} MiB)`,
   );
   note("warm", {
     n: sizes.warm,
@@ -2763,7 +2856,7 @@ const D16_TIMEOUTS = {
 const D16_LATE_MS = D16_TIMEOUTS.connectionsCheckingInterval + 250;
 const D16_PAIR_MS = 150;
 
-async function phaseD16(stack: Stack): Promise<void> {
+async function phaseD16(stack: Stack, fake: Child): Promise<void> {
   const reference = (
     await stack.relay.ask("reference", { modelTimeouts: D16_TIMEOUTS })
   ).port as number;
@@ -2836,7 +2929,8 @@ async function phaseD16(stack: Stack): Promise<void> {
         "POST /v1/messages HTTP/1.1\r\n{host}Content-Length: 100\r\n\r\nabc",
       keptAlive: false,
       deadline: D16_TIMEOUTS.requestTimeout,
-      answer: "early",
+      // Exactly the native reference's early answer (F032).
+      answer: "404",
     },
     {
       name: "keepAliveTimeout",
@@ -2863,7 +2957,7 @@ async function phaseD16(stack: Stack): Promise<void> {
       one.closedMs >= row.deadline - 20 &&
       one.closedMs <= row.deadline + D16_LATE_MS;
     const answerOk = (one: { answered: string | null; bytesAfter: number }) =>
-      row.answer === null ? one.bytesAfter === 0 : one.answered !== null;
+      row.answer === null ? one.bytesAfter === 0 : one.answered === row.answer;
     const nativeMedian = median(native.map((one) => one.closedMs ?? Infinity));
     const ok =
       native.every((one) => inWindow(one) && answerOk(one)) &&
@@ -2885,22 +2979,92 @@ async function phaseD16(stack: Stack): Promise<void> {
       ok,
     });
   }
-  // close() ends an idle handed-on keep-alive connection.
-  const host = `Host: 127.0.0.1:${stack.relayPort}\r\n`;
-  const c = net.connect({ port: stack.relayPort, host: "127.0.0.1" });
-  c.on("error", () => {});
-  await new Promise<void>((done) => c.once("connect", done));
-  c.write(`GET /v1/models HTTP/1.1\r\n${host}\r\n`);
-  await new Promise((done) => c.once("data", done));
-  const idleClosed = new Promise<number | null>((done) => {
-    const started = now();
-    c.once("close", () => done(Math.round(now() - started)));
-    setTimeout(() => done(null), 3_000);
+  /**
+   * closeIdleConnections ends an idle kept-alive connection at once (F032):
+   * asked right after a whole answer, it must close within
+   * `CLOSE_IDLE_MS` of the ask, long before the keep-alive deadline
+   * (keepAliveTimeout + 1000 ms after the answer) could. The native
+   * reference's own `closeIdleConnections()` is measured the same way.
+   */
+  const CLOSE_IDLE_MS = 300;
+  const idleThenClose = async (
+    port: number,
+    ask: () => Promise<unknown>,
+  ): Promise<{
+    closedMs: number | null;
+    afterAnswerMs: number | null;
+    error: string | null;
+  }> => {
+    const host = `Host: 127.0.0.1:${port}\r\n`;
+    const c = net.connect({ port, host: "127.0.0.1" });
+    let error: string | null = null;
+    c.on(
+      "error",
+      (err: NodeJS.ErrnoException) => (error = err.code ?? "error"),
+    );
+    await new Promise<void>((done) => c.once("connect", done));
+    let text = "";
+    c.on("data", (data: Buffer) => (text += data.toString("latin1")));
+    c.write(`GET /v1/models HTTP/1.1\r\n${host}\r\n`);
+    await waitFor(
+      async () => answerOf(Buffer.from(text, "latin1"))?.whole === true,
+      2_000,
+    );
+    const answeredAt = now();
+    let closedAt: number | undefined;
+    const closed = new Promise<void>((done) => {
+      c.once("close", () => {
+        closedAt = now();
+        done();
+      });
+      setTimeout(done, 3_000);
+    });
+    const asked = now();
+    await ask();
+    await closed;
+    c.destroy();
+    return {
+      closedMs: closedAt === undefined ? null : Math.round(closedAt - asked),
+      afterAnswerMs:
+        closedAt === undefined ? null : Math.round(closedAt - answeredAt),
+      error,
+    };
+  };
+  const keepAliveDeadline = D16_TIMEOUTS.keepAliveTimeout + 1_000;
+  const closeIdleOk = (one: {
+    closedMs: number | null;
+    afterAnswerMs: number | null;
+    error: string | null;
+  }) =>
+    one.closedMs !== null &&
+    one.closedMs <= CLOSE_IDLE_MS &&
+    one.afterAnswerMs! < keepAliveDeadline - 500 &&
+    one.error === null;
+  const nativeIdle = await idleThenClose(reference, () =>
+    stack.relay.ask("referenceCloseIdle"),
+  );
+  // A held push keeps the relay's stop draining (5 s), so its backstop
+  // destroy cannot be what closes the idle socket in time.
+  const heldTicket = await ticketFor(stack, "hold");
+  const heldPush = rawPush(stack, "hold", heldTicket, MIB, {
+    seed: "d16-hold",
+    ms: 60_000,
   });
-  const closeMs = (await stack.relay.ask("close")).ms as number;
-  const idleMs = await idleClosed;
-  c.destroy();
-  check(idleMs !== null, "D16: close() did not close an idle handed-on socket");
+  await waitFor(
+    async () => ((await stack.edge.ask("inFlight")).n as number) >= 1,
+    10_000,
+  );
+  let closing: Promise<Message> | undefined;
+  const relayIdle = await idleThenClose(stack.relayPort, async () => {
+    closing = stack.relay.ask("close");
+  });
+  await fake.ask("release");
+  await heldPush.catch(() => undefined);
+  const closeMs = ((await closing!).ms as number) ?? 0;
+  check(
+    closeIdleOk(nativeIdle) && closeIdleOk(relayIdle),
+    `D16: closeIdleConnections did not end an idle handed-on socket at native parity: ${JSON.stringify({ relay: relayIdle, native: nativeIdle })}`,
+  );
   note("d16", {
     provenance: {
       runtime: process.versions.bun ? `bun ${process.versions.bun}` : "node",
@@ -2911,7 +3075,12 @@ async function phaseD16(stack: Stack): Promise<void> {
       pairMs: D16_PAIR_MS,
     },
     rows: results,
-    closeIdleClosedMs: idleMs,
+    closeIdle: {
+      boundMs: CLOSE_IDLE_MS,
+      keepAliveDeadlineMs: keepAliveDeadline,
+      relay: relayIdle,
+      native: nativeIdle,
+    },
     relayCloseMs: Math.round(closeMs),
   });
 }
@@ -3016,9 +3185,24 @@ async function main(dir: string, mode: string): Promise<void> {
   const spawnRole = async (role: string, name = role) => {
     const child = startChild(name, [role, work], work);
     children.push(child);
-    await child.event("ready");
+    const ready = await child.event("ready");
+    if (role === "edge" || role === "relay") {
+      const purgeDelay0 =
+        typeof ready.purgeDelay0 === "boolean" ? ready.purgeDelay0 : null;
+      allocator.push({ role: name, purgeDelay0 });
+      if (purgeDelay0 !== true)
+        throw new InvalidRun(
+          `${name} ran without MIMALLOC_PURGE_DELAY=0 (purgeDelay0 ${String(purgeDelay0)})`,
+        );
+    }
     return child;
   };
+  // The D34 check itself: a role environment carrying either is refused.
+  for (const poisoned of [
+    { MIMALLOC_PURGE_DELAY: "0" },
+    { PANDECK_ALLOCATOR_REEXEC: "1" },
+  ])
+    assert.throws(() => assertNoAllocatorEnv(poisoned), /D34/);
   const started = now();
   try {
     const fake = await spawnRole("fake");
@@ -3163,33 +3347,51 @@ async function main(dir: string, mode: string): Promise<void> {
       githubFirstPeakOverMiB: mibOf(ghOver),
       localEarlyPeakOverMiB: mibOf(earlyOver),
     });
-    rssFinal("b", b);
     // The relay without interception: CONNECT closed as at base (F023).
     note("modelControlPlain", await modelControl(b));
+    // The overflow stack's last use was the local early cases.
     rssFinal("ovf", ovf);
     await hygiene(b, work);
     await stop(ovf);
 
     // Real git: 413 at a 1 MiB cap, then 401, chunked 403, D-9, truncations.
+    // Stack c's own baseline before its first traffic; b's window stays
+    // open through its real-git cases (F043).
     const c = await stack("c", { maxBytes: MIB });
+    c.rss = await rssBaseline([c.relay, c.edge]);
     await phaseGit(b, c, fake, work);
+    rssFinal("b", b);
+    rssFinal("c", c);
     await hygiene(c, work);
     await stop(c);
     await stop(b);
 
     // D16 on a relay whose model timeouts are short (seam), checked every 50 ms.
     const d = await stack("d", {}, { modelTimeouts: D16_TIMEOUTS });
-    await phaseD16(d);
+    d.rss = await rssBaseline([d.relay, d.edge]);
+    await phaseD16(d, fake);
+    rssFinal("d", d);
     await stop(d);
+    note("rssBounds", rssBounds);
 
     await fake.stop();
+    note("allocator", allocator);
     if (failures.length) throw new Error(failures.join("; "));
     note("durationS", Math.round((now() - started) / 1000));
     console.log(`report ${JSON.stringify(report)}`);
     console.log(SUCCESS);
   } catch (error) {
+    note("allocator", allocator);
     note("durationS", Math.round((now() - started) / 1000));
     note("failures", failures);
+    if (error instanceof InvalidRun) {
+      // Neither pass nor fail (D34): the caller ends the series.
+      note("invalid", error.message);
+      console.log(`report ${JSON.stringify(report)}`);
+      console.log(INVALID);
+      process.exitCode = 3;
+      return;
+    }
     console.log(`report ${JSON.stringify(report)}`);
     throw error;
   } finally {

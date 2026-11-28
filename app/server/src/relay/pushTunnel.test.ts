@@ -1262,6 +1262,119 @@ test("R-sniff: a handed-on model request whose body stalls is closed at requestT
   assert.equal(client.received().length, 0);
 });
 
+/** F041: a sniff that waits on the first bytes moves no model deadline. */
+const ANCHOR_TIMEOUTS = {
+  headersTimeout: 1_000,
+  requestTimeout: 1_500,
+  connectionsCheckingInterval: 50,
+};
+
+test("R-sniff: a connection that sends nothing closes at the model server's headersTimeout from the connection (F041)", async () => {
+  const r = await rig({ relay: { modelTimeouts: ANCHOR_TIMEOUTS } });
+  const client = await connectRawClient(r.relay.port);
+  const connected = performance.now();
+  await until(() => client.closeAt !== undefined, 3_000);
+  const took = client.closeAt! - connected;
+  assert.ok(took >= 1_000 - STAMP_SLACK_MS && took < 1_000 + 250, `${took} ms`);
+  assert.equal(client.received().length, 0);
+});
+
+test("R-sniff: a model head whose sniff waited on its first bytes closes at headersTimeout from its first byte, not the hand-on (F041)", async () => {
+  const r = await rig({ relay: { modelTimeouts: ANCHOR_TIMEOUTS } });
+  const client = await connectRawClient(r.relay.port);
+  const sent = performance.now();
+  // "GET /" could still be a push line: the sniff waits 600 ms for more.
+  client.socket.write("GET /");
+  await sleep(600);
+  client.socket.write("v1/models HTTP/1.1\r\nHost: x\r\n");
+  await until(() => client.closeAt !== undefined, 3_000);
+  const took = client.closeAt! - sent;
+  assert.ok(
+    took >= 1_000 - STAMP_SLACK_MS && took < 1_000 + 50 + 250,
+    `${took} ms`,
+  );
+  assert.equal(client.received().length, 0);
+  assert.equal(r.edge.models.length, 0);
+});
+
+test("R-sniff: a model body whose sniff waited on its first bytes closes at requestTimeout from its first byte (F041)", async () => {
+  const r = await rig({ relay: { modelTimeouts: ANCHOR_TIMEOUTS } });
+  const client = await connectRawClient(r.relay.port);
+  const sent = performance.now();
+  client.socket.write("POST /");
+  await sleep(600);
+  client.socket.write(
+    Buffer.concat([
+      Buffer.from(
+        "v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n",
+      ),
+      randomBytes(3),
+    ]),
+  );
+  await until(() => client.closeAt !== undefined, 3_500);
+  const took = client.closeAt! - sent;
+  assert.ok(
+    took >= 1_500 - STAMP_SLACK_MS && took < 1_500 + 50 + 250,
+    `${took} ms`,
+  );
+  assert.equal(client.received().length, 0);
+});
+
+test("R-sniff: a kept-alive model connection with a partial next head closes at keepAliveTimeout plus its buffer from the finish (D22)", async () => {
+  const r = await rig({
+    relay: {
+      modelTimeouts: {
+        headersTimeout: 5_000,
+        requestTimeout: 10_000,
+        keepAliveTimeout: 500,
+        connectionsCheckingInterval: 50,
+      },
+    },
+  });
+  const client = await connectRawClient(r.relay.port);
+  client.socket.write(requestHead("GET", "/v1/models"));
+  await until(() => client.received().includes("answer"));
+  const answered = performance.now();
+  await sleep(200);
+  client.socket.write("GET /v1/models?next=1 HTTP/1.1\r\nHost: x\r\n");
+  await until(() => client.closeAt !== undefined, 4_000);
+  const took = client.closeAt! - answered;
+  // Node's default buffer is 1000 ms: 1500 ms, not headersTimeout's 5 s.
+  assert.ok(took >= 1_500 - 50 && took < 1_500 + 300, `${took} ms`);
+});
+
+test("R-sniff: pipelined model requests, three in one write and across the sniff, are all answered in order (D24)", async () => {
+  const r = await rig();
+  for (const split of [0, 3]) {
+    const client = await connectRawClient(r.relay.port);
+    const all = Buffer.concat([
+      requestHead("GET", `/v1/models?p=${split}a`),
+      requestHead("GET", `/v1/models?p=${split}b`),
+      requestHead("GET", `/v1/models?p=${split}c`),
+    ]);
+    if (split) {
+      client.socket.write(all.subarray(0, split));
+      await sleep(50);
+      client.socket.write(all.subarray(split));
+    } else client.socket.write(all);
+    await until(
+      () =>
+        (
+          client
+            .received()
+            .toString("latin1")
+            .match(/answer/g) ?? []
+        ).length === 3,
+    );
+    client.socket.destroy();
+  }
+  // Node forwards a pipeline's requests at once; each is forwarded once.
+  assert.deepEqual(
+    r.edge.models.map((model) => model.url.replace(/^.*p=/, "")).sort(),
+    ["0a", "0b", "0c", "3a", "3b", "3c"],
+  );
+});
+
 test("R-sniff: a taken port fails startup and leaves nothing listening", async () => {
   const r = await rig();
   const taken = net.createServer();

@@ -1,8 +1,12 @@
 /**
- * The relay-owned model lifecycle (D16a) under Node, on a server that never
- * listened and never saw `listening`: Node's own tracking is off, as Bun's
- * is for handed-on sockets, so only this module can close a socket. The
- * control (no lifecycle) shows each stall stays open without it.
+ * The relay-owned model lifecycle (D16a, D22, F041) under Node.
+ *
+ * Its untracked mode, Bun's, runs on a server that never listened and never
+ * saw `listening`: Node's own tracking is off, as Bun's is for handed-on
+ * sockets, so only this module can close a socket. The control (no
+ * lifecycle) shows each stall stays open without it. Its tracked mode,
+ * Node's, runs beside Node's own tracking and only moves the first
+ * message's clocks to the connection's first byte.
  */
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -21,29 +25,51 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
 });
 
-async function handOn(withLifecycle: boolean) {
-  const model = http.createServer(TIMEOUTS, (req, res) => {
+interface HandOn {
+  /** "untracked": Bun's mode; "tracked": Node's, after `listening`. */
+  lifecycle?: "untracked" | "tracked" | "none";
+  /** Node's own tracking on (`listening` emitted); off by default. */
+  listening?: boolean;
+  timeouts?: http.ServerOptions;
+  /** How long the listener holds the first bytes before the hand-on. */
+  holdMs?: number;
+}
+
+async function handOn(options: HandOn | boolean) {
+  const opts: HandOn =
+    typeof options === "boolean"
+      ? { lifecycle: options ? "untracked" : "none" }
+      : options;
+  const model = http.createServer(opts.timeouts ?? TIMEOUTS, (req, res) => {
     req.resume();
     if (req.url === "/early") res.end("no");
     else req.on("end", () => res.end("answer"));
   });
   model.on("clientError", (_err, socket) => socket.destroy());
+  if (opts.listening) model.emit("listening");
   let lifecycle: ModelLifecycle | undefined;
-  if (withLifecycle) lifecycle = createModelLifecycle(model);
+  if (opts.lifecycle && opts.lifecycle !== "none")
+    lifecycle = createModelLifecycle(model, opts.lifecycle === "untracked");
+  const firstBytes = new WeakMap<net.Socket, number>();
   model.on("connection", (socket: net.Socket) => {
     // Node arms keep-alive idle on the socket itself, tracked or not; Bun
     // does not for a handed-on socket. Faked off, as Bun has it.
-    socket.setTimeout = () => socket;
-    lifecycle?.watch(socket);
+    if (!opts.listening) socket.setTimeout = () => socket;
+    lifecycle?.watch(socket, firstBytes.get(socket));
   });
   const sockets = new Set<net.Socket>();
   const listener = net.createServer({ allowHalfOpen: true }, (socket) => {
     sockets.add(socket);
     socket.once("data", (first) => {
+      firstBytes.set(socket, performance.now());
       socket.pause();
-      socket.unshift(first);
-      model.emit("connection", socket);
-      socket.resume();
+      const go = () => {
+        socket.unshift(first);
+        model.emit("connection", socket);
+        socket.resume();
+      };
+      if (opts.holdMs) setTimeout(go, opts.holdMs);
+      else go();
     });
   });
   await new Promise<void>((resolve) =>
@@ -51,6 +77,7 @@ async function handOn(withLifecycle: boolean) {
   );
   cleanups.push(() => {
     lifecycle?.close();
+    model.close();
     for (const socket of sockets) socket.destroy();
     listener.close();
   });
@@ -158,7 +185,7 @@ for (const withLifecycle of [true, false]) {
 
 test("modelLifecycle: a forgotten socket (a CONNECT tunnel) and close() leave sockets alone", async () => {
   const model = http.createServer(TIMEOUTS, () => {});
-  const lifecycle = createModelLifecycle(model);
+  const lifecycle = createModelLifecycle(model, true);
   const [a, b] = [new net.Socket(), new net.Socket()];
   lifecycle.watch(a);
   lifecycle.watch(b);
@@ -170,3 +197,98 @@ test("modelLifecycle: a forgotten socket (a CONNECT tunnel) and close() leave so
   a.destroy();
   b.destroy();
 });
+
+for (const withLifecycle of [true, false]) {
+  const name = withLifecycle ? "the lifecycle" : "control, none";
+  test(`modelLifecycle (${name}): a partial next head keeps the keep-alive deadline from the finish (D22)`, async () => {
+    // keepAlive + buffer (1300 ms) ends before headersTimeout (3000 ms).
+    const dial = await handOn({
+      lifecycle: withLifecycle ? "untracked" : "none",
+      timeouts: { ...TIMEOUTS, headersTimeout: 3_000, requestTimeout: 5_000 },
+    });
+    const kept = dial();
+    kept.socket.write("GET /a HTTP/1.1\r\nHost: x\r\n\r\n");
+    await answered(kept.got, "answer");
+    const finished = performance.now();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    kept.socket.write("GET /b HTTP/1.1\r\nHost: x\r\n");
+    const ms = await closedWithin(kept.socket, 2_500);
+    if (!withLifecycle) {
+      assert.equal(ms, null);
+      return;
+    }
+    const fromFinish = performance.now() - finished;
+    // Closed by keep-alive (finish + 1300), not headersTimeout (3200).
+    assert.ok(ms !== null, "closed");
+    assert.ok(
+      fromFinish >= 1_280 && fromFinish <= 1_300 + 250,
+      String(fromFinish),
+    );
+  });
+}
+
+test("modelLifecycle (the lifecycle): a next request parsed before the keep-alive deadline is not cut by it", async () => {
+  const dial = await handOn({
+    lifecycle: "untracked",
+    timeouts: { ...TIMEOUTS, headersTimeout: 3_000, requestTimeout: 5_000 },
+  });
+  const kept = dial();
+  kept.socket.write("GET /a HTTP/1.1\r\nHost: x\r\n\r\n");
+  await answered(kept.got, "answer");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  // Its head is whole at once; its body stalls past keep-alive + buffer.
+  kept.socket.write(
+    "POST /b HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nab",
+  );
+  assert.equal(await closedWithin(kept.socket, 2_000), null);
+  // requestTimeout (5000 ms from its first byte) still bounds it.
+  const ms = await closedWithin(kept.socket, 4_000);
+  assert.ok(ms !== null, "closed at requestTimeout");
+});
+
+for (const mode of ["untracked", "tracked", "none"] as const) {
+  const name =
+    mode === "none"
+      ? "control, Node's tracking only"
+      : `the lifecycle, ${mode}`;
+  test(`modelLifecycle (${name}): a fresh connection's head and request clocks start at its first byte, not the hand-on (F041)`, async () => {
+    const timeouts = {
+      ...TIMEOUTS,
+      headersTimeout: 1_000,
+      requestTimeout: 1_500,
+    };
+    const dial = await handOn({
+      lifecycle: mode,
+      listening: mode !== "untracked",
+      timeouts,
+      holdMs: 600,
+    });
+    const head = dial();
+    head.socket.write("GET /a HTTP/1.1\r\nHost: x\r\n");
+    const body = dial();
+    body.socket.write(
+      "POST /held HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc",
+    );
+    // From the writes (the clients' first bytes), both at once.
+    const [headAt, bodyMs] = await Promise.all([
+      closedWithin(head.socket, 3_500),
+      closedWithin(body.socket, 3_500),
+    ]);
+    if (mode === "none") {
+      // Node's own clocks start at the hand-on, 600 ms later.
+      assert.ok(headAt !== null && headAt >= 1_550, String(headAt));
+      assert.ok(bodyMs !== null && bodyMs >= 2_050, String(bodyMs));
+      return;
+    }
+    assert.ok(
+      headAt !== null && headAt >= 980 && headAt <= 1_000 + 50 + 200,
+      String(headAt),
+    );
+    assert.ok(
+      bodyMs !== null && bodyMs >= 1_480 && bodyMs <= 1_500 + 50 + 200,
+      String(bodyMs),
+    );
+    assert.equal(head.got(), "");
+    assert.equal(body.got(), "");
+  });
+}

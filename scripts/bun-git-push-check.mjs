@@ -20,15 +20,33 @@
  * included, stays under the scratch directory. It exits non-zero unless the
  * bundle holds no unbundled import and the fixture prints its success line
  * within the mode's deadline; a late child is killed and awaited.
+ *
+ * Before the fixture, every mode proves the allocator guard on the real
+ * entries (D28, D34): `relay.js` and `gateway-edge.js`, bundled by the same
+ * call and options as the package (`build-bun-server-bundle.mjs`), sha256
+ * recorded, run under this Bun with `MIMALLOC_VERBOSE=1`. `gateway-edge.js`
+ * and `relay.js run` must re-execute once (a second mimalloc start) with
+ * `purge_delay` 0 in effect and nothing but mimalloc's own lines before it;
+ * `relay.js git-credential` must not. Only those facts are kept: the
+ * options' lines, never the environment or the command lines.
+ *
+ * A fixture run whose measured role reported the setting not in effect is
+ * invalid, neither pass nor fail (exit 3, D34): it ends a series of runs.
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { clearTimeout, setTimeout } from "node:timers";
-import { bundle, repoRoot, serverBundlePlugins } from "./bun-bundle.mjs";
+import {
+  SERVER_BUNDLE_DEFINE,
+  bundle,
+  repoRoot,
+  serverBundlePlugins,
+} from "./bun-bundle.mjs";
 
 const SUCCESS = "bun-git-push: all checks passed";
+const INVALID = "bun-git-push: invalid run";
 const DEADLINES_MS = {
   gate: 30 * 60_000,
   selftest: 10 * 60_000,
@@ -85,6 +103,85 @@ console.log(
   `bundle: ${artifact} sha256 ${createHash("sha256").update(contents).digest("hex")} imports ${[...specifiers].sort().join(",")}`,
 );
 
+/** One real entry under `MIMALLOC_VERBOSE=1`: the guard's facts only. */
+async function allocatorCase(entries, args) {
+  const run = spawn(process.execPath, args, {
+    cwd: entries,
+    env: {
+      PATH: process.env.PATH ?? "",
+      HOME: entries,
+      TMPDIR: entries,
+      MIMALLOC_VERBOSE: "1",
+    },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let stderr = "";
+  run.stderr.on("data", (chunk) => (stderr += chunk));
+  let killer;
+  const code = await new Promise((done) => {
+    killer = setTimeout(() => run.kill("SIGKILL"), 20_000);
+    run.on("exit", (status, signal) => done(status ?? signal));
+  });
+  clearTimeout(killer);
+  const lines = stderr.split("\n");
+  const starts = lines.flatMap((line, i) =>
+    line.startsWith("mimalloc: process init") ? [i] : [],
+  );
+  const purge = lines.flatMap((line) => {
+    const match = /^option 'purge_delay': (\d+)/.exec(line);
+    return match ? [Number(match[1])] : [];
+  });
+  const mimallocLine =
+    /^(?:mimalloc: |option '|v\d+\.\d+|debug level|secure level|mem tracking|\s*$)/;
+  return {
+    code,
+    starts: starts.length,
+    purgeDelays: purge,
+    purgeDelay0: purge.at(-1) === 0,
+    // Before the second start, only mimalloc spoke: no log, no usage.
+    guardFirst:
+      starts.length < 2 ||
+      lines.slice(0, starts[1]).every((line) => mimallocLine.test(line)),
+  };
+}
+
+const entries = join(root, "entries");
+mkdirSync(entries, { recursive: true });
+const plugins = serverBundlePlugins();
+const entryHashes = {};
+for (const [name, source, options] of [
+  ["relay.js", "app/server/src/relay/main.ts", { plugins }],
+  [
+    "gateway-edge.js",
+    "app/server/src/gatewayEdgeMain.ts",
+    { define: SERVER_BUNDLE_DEFINE, plugins },
+  ],
+]) {
+  const built = await bundle(join(repoRoot, source), options);
+  writeFileSync(join(entries, name), built);
+  entryHashes[name] = createHash("sha256").update(built).digest("hex");
+}
+const proof = {
+  "gateway-edge": await allocatorCase(entries, ["gateway-edge.js"]),
+  "relay run": await allocatorCase(entries, ["relay.js", "run"]),
+  "relay git-credential": await allocatorCase(entries, [
+    "relay.js",
+    "git-credential",
+    "get",
+  ]),
+};
+console.log(
+  `allocator: ${JSON.stringify({ sha256: entryHashes, cases: proof })}`,
+);
+for (const name of ["gateway-edge", "relay run"]) {
+  const one = proof[name];
+  if (one.starts !== 2 || !one.purgeDelay0 || !one.guardFirst)
+    fail(`${name} did not re-execute first with purge_delay 0 in effect.`);
+}
+const credential = proof["relay git-credential"];
+if (credential.starts !== 1 || credential.purgeDelay0 || credential.code !== 0)
+  fail("relay git-credential re-executed or did not exit 0.");
+
 const started = Date.now();
 const child = spawn(
   process.execPath,
@@ -113,6 +210,12 @@ if (!result) {
   child.kill("SIGKILL");
   await exited;
   fail(`the fixture did not finish within ${DEADLINES_MS[mode] / 1000} s.`);
+}
+if (result.code === 3 && output.split("\n").includes(INVALID)) {
+  console.error(
+    "bun-git-push-check: INVALID run, neither pass nor fail: a measured role ran without MIMALLOC_PURGE_DELAY=0 (D34).",
+  );
+  process.exit(3);
 }
 if (result.code !== 0)
   fail(`the fixture exited ${result.code ?? result.signal}.`);

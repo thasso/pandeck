@@ -1158,11 +1158,22 @@ test("E-close (D-9): a close-delimited early 403 is whole at GitHub's EOF; git's
   const reply = splitResponse(client.received())!;
   assert.equal(reply.status, 403);
   assert.equal(reply.body.toString(), "refused by rule\n");
-  await new Promise((resolve) => setTimeout(resolve, 1_000));
-  assert.equal(client.error, undefined, "no reset while uploading after FIN");
-  await flooding.stop();
+  // The client never ends its side (F027): only the edge's own drain bound,
+  // `lingerMs` from whole and then 500 ms, can close it.
   await client.closed;
-  assert.ok(client.closeAt! - edge.stamp("whole")! <= 1_500 + 500 + 200);
+  await flooding.stop();
+  const destroyed = edge.stamp("destroy");
+  assert.ok(destroyed !== undefined, "destroyed by the edge");
+  assert.ok(
+    client.error === undefined || client.error.at >= destroyed,
+    `no reset while uploading after FIN: ${client.error?.code}`,
+  );
+  const sinceWhole = destroyed - edge.stamp("whole")!;
+  assert.ok(
+    sinceWhole >= 1_500 + 500 - 20 && sinceWhole <= 1_500 + 500 + 200,
+    `destroyed ${Math.round(sinceWhole)} ms after whole`,
+  );
+  assert.ok(client.closeAt! >= destroyed, "closed only by that destroy");
   assert.equal(edge.observed[0]!.ended, "complete");
 });
 

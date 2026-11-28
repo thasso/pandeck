@@ -247,17 +247,29 @@ function watch<S extends net.Socket>(socket: S, raw: net.Socket) {
   return client;
 }
 
+/**
+ * `identity`: a client certificate and the trust and name to verify the
+ * server by, as a relay connects; without it the server is not verified.
+ */
 export async function connectPushClient(
   port: number,
   alpn: string[] = ["pandeck-push/1"],
+  identity?: Pick<
+    tls.ConnectionOptions,
+    "key" | "cert" | "ca" | "host" | "servername"
+  >,
 ): Promise<PushClient> {
-  const raw = net.connect(port, "127.0.0.1");
-  const socket = tls.connect({
+  // Half-open below TLS too: else the edge's FIN closes the TCP socket, and
+  // with it the client, however long it means to keep uploading (F027).
+  const raw = net.connect({ port, host: "127.0.0.1", allowHalfOpen: true });
+  // `allowHalfOpen` reaches the socket, though the types omit it.
+  const options: tls.ConnectionOptions & { allowHalfOpen: boolean } = {
     socket: raw,
     ALPNProtocols: alpn,
-    rejectUnauthorized: false,
+    ...(identity ?? { rejectUnauthorized: false }),
     allowHalfOpen: true,
-  } as tls.ConnectionOptions);
+  };
+  const socket = tls.connect(options);
   const client = watch(socket, raw);
   await new Promise<void>((resolve, reject) => {
     socket.once("secureConnect", () => resolve());

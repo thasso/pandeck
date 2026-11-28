@@ -133,6 +133,34 @@ gateway not running"; a refused or incompatible control handshake shows
 - "Pandeck can't start this login while the credential gateway is unreachable;
   try again shortly."
 
+The two long-running client-mode entries, `gateway-edge.js` and `relay.js run`,
+run with mimalloc's `MIMALLOC_PURGE_DELAY=0` (Task-1447 D28). Bun's allocator
+otherwise keeps freed pages for its purge delay (100 ms in Bun 1.4.2), so a
+burst of push or model traffic left each process's RSS high enough to cross the
+packaged gate's 64 MiB window. mimalloc reads the setting only at process start,
+so each entry's first act is a guard (`relay/allocatorGuard.ts`, and its
+byte-identical copy `gatewayEdgeAllocator.ts` for the edge's closed imports).
+Without the setting the guard replaces the process in place with
+`process.execve`: the same executable, arguments and environment, plus
+`MIMALLOC_PURGE_DELAY=0` and the constant loop marker
+`PANDECK_ALLOCATOR_REEXEC=1`. The PID stays the same, so systemd's main PID, the
+unit's process identity, and signal delivery and the exit status reach the same
+process as before. A signal that arrives during the re-exec, before the entry
+has installed its handlers, takes its default action, as one arriving during any
+start would. With the setting already present, from the guard or an operator,
+nothing is re-executed. The marker without the setting writes
+`allocator: MIMALLOC_PURGE_DELAY=0 is missing after the re-exec; not starting.`
+and exits 1. A runtime without a working `execve` writes
+`allocator: cannot re-execute with MIMALLOC_PURGE_DELAY=0; not starting.` and
+exits 1. The guard never spawns a child instead. The guard runs before anything
+else in the entry: the edge loads its composition only afterwards, and the relay
+evaluates the guard as its first module. A re-executed image keeps every
+descriptor not opened close-on-exec, so nothing may be open by then. The
+short-lived commands, `relay.js git-credential` and `enroll` included, start as
+they are. Systemd units and other bundles are unchanged.
+`scripts/bun-git-push-check.mjs` proves the guard on the real bundled entries
+(below).
+
 Switch-off rollback and the CLI-compatible credential locks remain until slice
 5's encrypted store. elkjs ships under the EPL-2.0 (`NOTICE`), its license text,
 copyright notices and source location in `workers/licenses/elkjs/`, which the
@@ -528,12 +556,24 @@ each within 15 s without reset text; the handed-on model sockets'
 with the same settings; connection cost; and log and file hygiene: tickets, and
 inside the edge the user token, its `Basic` forms, the refresh token and the
 OAuth client values (counts only; the vault's integration record may hold the
-refresh token). RSS is ≤ 64 MiB over one idle baseline per process and stack,
-taken before its first stream and kept across the streams, the warm series and
-the early cases; each stack's peak and final residual are recorded. `selftest`
-runs the self-test only, `regression` runs the old racy writer against the same
-sink in up to three timing variants and records whether any stalls (a miss
-leaves the proof to the deterministic unit test in
+refresh token). RSS is bounded over each process's own idle baseline, taken per
+stack before its first traffic and kept through that stack's last phase, real
+git included. Each 512 MiB stream's window is bounded at 64 MiB. Every other
+window is bounded at 64 MiB, or at 80 MiB in a loaded run, one whose lowest
+1-minute load over the warm series is 8 or more. Each window's bound, load
+class, peak and final residual are recorded. Before the fixture, every mode
+bundles `relay.js` and `gateway-edge.js` as the package does, records their
+sha256 and runs them with `MIMALLOC_VERBOSE=1`. `gateway-edge.js` and
+`relay.js run` must re-execute once, with nothing but mimalloc's lines before
+it, and show `purge_delay` 0; `relay.js git-credential` must not re-execute.
+Only those facts are kept. The fixture's edge and relay roles call the same
+production guard first and report only whether the setting is in effect. The
+harness never sets an allocator variable or the marker for a role and refuses to
+start one that has either. A run in which any measured role reports the setting
+missing is invalid, neither pass nor fail. It exits 3 with `INVALID` and ends a
+series. `selftest` runs the self-test only, `regression` runs the old racy
+writer against the same sink in up to three timing variants and records whether
+any stalls (a miss leaves the proof to the deterministic unit test in
 `app/server/src/test/gitPushRaw.test.ts`), and `quick` is a short shakedown,
 never a gate result. The script refuses to run under Node; `$BUN` is the
 packaged Bun above. Each mode has its own deadline (30 min for `gate` and
@@ -699,6 +739,13 @@ clients:
   relay sends one request at a time on each connection, so production traffic
   never pipelines; `clientListener.test.ts` pins the behaviour (M3b), so a Bun
   that serves pipelined requests fails it and gets the Node assertions.
+- The relay's loopback model port is a sniffing `net` listener that hands
+  sockets to an unlistened `http.Server` too, and its clients (engines on this
+  machine) may pipeline. Under Bun 1.4.2 that parser loses a request whose head
+  completes while the previous response runs ("Socket already assigned"), so the
+  relay hands it one message at a time (`relay/modelPipeline.ts`) and runs the
+  deadlines from the sniff's first byte (`relay/modelLifecycle.ts`;
+  `docs/workers.md`, "Push tunnel").
 - Bun 1.4.2's TLS client does not accept a self-signed leaf certificate given as
   its own `ca` (`UNABLE_TO_VERIFY_LEAF_SIGNATURE`); Node does. This affects only
   test clients: the packaged edge check trusts a CA-issued UI certificate, and

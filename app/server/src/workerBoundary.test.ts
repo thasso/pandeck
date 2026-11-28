@@ -75,12 +75,13 @@ const COMPUTED_IMPORTS: Record<string, number> = {
  * `buildInfo.ts` reads the app's own source tree once at boot, synchronously,
  * before any Worker exists; it is not a checkout. `test/githubFake.ts` is a
  * test fixture: it creates the fake GitHub's own bare repositories and runs
- * `receive-pack`/`upload-pack` on them (Task-1447); no server code loads it.
+ * `receive-pack`/`upload-pack` on them, buffered and, for the streaming
+ * receive-pack, as the body arrives (Task-1447); no server code loads it.
  */
 const GIT_SPAWNS: Record<string, number> = {
   "gitProcess.ts": 3,
   "buildInfo.ts": 1,
-  "test/githubFake.ts": 2,
+  "test/githubFake.ts": 3,
 };
 
 /**
@@ -909,6 +910,7 @@ test("the packaged edge loads the gateway, its tools and its sign-in, and no eng
     assert.ok(
       module === "gatewayEdgeMain.ts" ||
         module === "gatewayEdge.ts" ||
+        module === "gatewayEdgeAllocator.ts" ||
         module.startsWith("node:") ||
         module.startsWith("gateway/") ||
         module.startsWith("gatewayTools/") ||
@@ -929,10 +931,12 @@ test("the packaged edge loads the gateway, its tools and its sign-in, and no eng
         target.startsWith("gatewayWeb/"),
       `gatewayEdge.ts imports ${target}`,
     );
+  // The allocator guard first (D28), dependency-free, then the composition.
   assert.deepEqual(
     [...scans.get("gatewayEdgeMain.ts")!.imports],
-    ["gatewayEdge.ts"],
+    ["gatewayEdgeAllocator.ts", "gatewayEdge.ts"],
   );
+  assert.deepEqual([...scans.get("gatewayEdgeAllocator.ts")!.imports], []);
 });
 
 test("the relay imports only node and itself, and nothing imports it", () => {

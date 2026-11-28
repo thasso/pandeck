@@ -31,6 +31,8 @@
  * connection, including asking for read git tokens and push tickets
  * (`docs/workers.md` "Git push tickets"); that is the intended capability.
  */
+// First: `run`'s allocator guard, before the rest evaluates (D28).
+import "./allocatorEntry.ts";
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { gitCredentialMain } from "./gitCredential.ts";

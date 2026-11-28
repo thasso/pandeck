@@ -1,20 +1,35 @@
 /**
  * The listening model server's connection lifecycle, for sockets the
- * sniffing listener hands on with `emit("connection")` (AC19, D16/D16a).
+ * sniffing listener hands on with `emit("connection")` (AC19, D16/D16a,
+ * D22, D23).
  *
- * Node tracks such sockets once the server saw `listening`, so the relay
- * does nothing more there. Bun 1.4.2 applies `headersTimeout`,
- * `requestTimeout` and `keepAliveTimeout` only to sockets its own listener
- * accepted (measured; `closeIdleConnections()` does reach them), so on Bun
- * the relay enforces the same three itself. It adds no value: each comes
- * from the server's own configured properties, checked as Node checks them.
+ * A listening server starts a message's head and request clocks at its
+ * first byte, and a connection's first message's at the first byte the
+ * connection sent (measured on Node and Bun 1.4.2). After a hand-on both
+ * runtimes would start the first message's at the hand-on instead, which
+ * comes after the sniff has read up to `SNIFF_BYTES`. So the relay passes
+ * the sniff's first-byte time to `watch`, and:
  *
- * - The head and the request are measured from the message's first byte
- *   (a fresh connection's: the hand-on), every `connectionsCheckingInterval`.
- *   An unfinished head past `headersTimeout`, or a request not yet whole past
- *   `requestTimeout`, is destroyed, as the server's `clientError` does.
- * - An idle kept-alive socket, its response finished and no next byte, is
- *   destroyed `keepAliveTimeout + keepAliveTimeoutBuffer` after the finish.
+ * - on Node, which tracks handed-on sockets itself once the server saw
+ *   `listening`, the relay checks only the first message against that
+ *   anchor; Node's own tracking does the rest (keep-alive included);
+ * - on Bun, which applies `headersTimeout`, `requestTimeout` and
+ *   `keepAliveTimeout` only to sockets its own listener accepted
+ *   (`closeIdleConnections()` does reach handed-on ones), the relay
+ *   enforces all three itself, for every message.
+ *
+ * It adds no value: each comes from the server's own configured properties,
+ * checked as Node checks them.
+ *
+ * - The head and the request are measured from the message's first byte,
+ *   every `connectionsCheckingInterval`. An unfinished head past
+ *   `headersTimeout`, or a request not yet whole past `requestTimeout`, is
+ *   destroyed, as the server's `clientError` does.
+ * - A kept-alive socket whose response finished is destroyed
+ *   `keepAliveTimeout + keepAliveTimeoutBuffer` after the finish unless a
+ *   next request's head has been parsed by then. A partial next head does
+ *   not stop that deadline (D22): both runtimes keep it until a request is
+ *   parsed.
  */
 import type http from "node:http";
 import type net from "node:net";
@@ -32,8 +47,11 @@ interface Tracked {
 }
 
 export interface ModelLifecycle {
-  /** Starts tracking a handed-on socket; call as it is handed on. */
-  watch(socket: net.Socket): void;
+  /**
+   * Starts tracking a handed-on socket; call as it is handed on, with the
+   * time its first byte reached the relay (`performance.now()`).
+   */
+  watch(socket: net.Socket, firstByteAt?: number): void;
   /** A CONNECT tunnel: no longer an HTTP connection of the server. */
   forget(socket: net.Socket): void;
   /** Stops the check and every keep-alive timer. */
@@ -44,11 +62,19 @@ export interface ModelLifecycle {
 const limit = (value: unknown): number =>
   typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 
-export function createModelLifecycle(server: http.Server): ModelLifecycle {
+/**
+ * `untracked`: the runtime tracks no handed-on socket (Bun), so the relay
+ * runs every message's lifecycle; otherwise only the first message's
+ * anchor, until that request is whole.
+ */
+export function createModelLifecycle(
+  server: http.Server,
+  untracked = HANDED_ON_UNTRACKED,
+): ModelLifecycle {
   const tracked = new Map<net.Socket, Tracked>();
   const headersMs = limit(server.headersTimeout);
   const requestMs = limit(server.requestTimeout);
-  const keepAliveMs = limit(server.keepAliveTimeout);
+  const keepAliveMs = untracked ? limit(server.keepAliveTimeout) : 0;
   const bufferMs = limit(
     (server as { keepAliveTimeoutBuffer?: unknown }).keepAliveTimeoutBuffer,
   );
@@ -58,6 +84,11 @@ export function createModelLifecycle(server: http.Server): ModelLifecycle {
         .connectionsCheckingInterval,
     ) || 30_000;
 
+  const stop = (socket: net.Socket, state: Tracked): void => {
+    clearTimeout(state.idle);
+    tracked.delete(socket);
+  };
+
   const idle = (socket: net.Socket, state: Tracked): void => {
     state.begin = undefined;
     state.headDone = false;
@@ -65,26 +96,34 @@ export function createModelLifecycle(server: http.Server): ModelLifecycle {
     state.finished = false;
     if (!keepAliveMs || socket.destroyed) return;
     clearTimeout(state.idle);
+    // Cleared only by the next parsed request (`request` below): a partial
+    // next head keeps it, as on both runtimes' listening path (D22).
     state.idle = setTimeout(() => {
       state.idle = undefined;
-      if (state.begin === undefined) socket.destroy();
+      socket.destroy();
     }, keepAliveMs + bufferMs);
     state.idle.unref();
   };
 
-  server.on(
+  // Before the server's own handler, which may finish at once.
+  server.prependListener(
     "request",
     (req: http.IncomingMessage, res: http.ServerResponse) => {
-      const state = tracked.get(req.socket as net.Socket);
+      const socket = req.socket as net.Socket;
+      const state = tracked.get(socket);
       if (!state) return;
+      clearTimeout(state.idle);
+      state.idle = undefined;
       state.begin ??= performance.now();
       state.headDone = true;
       state.request = req;
       state.finished = false;
+      // Node takes over once the first request is whole (`check`).
+      if (!untracked) return;
       res.once("finish", () => {
         if (state.request !== req) return;
         state.finished = true;
-        if (req.complete) idle(req.socket as net.Socket, state);
+        if (req.complete) idle(socket, state);
       });
     },
   );
@@ -93,8 +132,12 @@ export function createModelLifecycle(server: http.Server): ModelLifecycle {
     const now = performance.now();
     for (const [socket, state] of tracked) {
       const { begin, request } = state;
-      if (request?.complete && state.finished) {
+      if (untracked && request?.complete && state.finished) {
         idle(socket, state);
+        continue;
+      }
+      if (!untracked && request?.complete) {
+        stop(socket, state);
         continue;
       }
       if (begin === undefined || request?.complete) continue;
@@ -111,31 +154,27 @@ export function createModelLifecycle(server: http.Server): ModelLifecycle {
   timer?.unref();
 
   return {
-    watch(socket) {
+    watch(socket, firstByteAt) {
+      if (!untracked && !timer) return;
       const state: Tracked = {
-        begin: performance.now(),
+        begin: firstByteAt ?? performance.now(),
         headDone: false,
         request: undefined,
         finished: false,
         idle: undefined,
       };
       tracked.set(socket, state);
-      socket.on("data", () => {
-        if (state.begin !== undefined) return;
-        state.begin = performance.now();
-        clearTimeout(state.idle);
-        state.idle = undefined;
-      });
-      socket.once("close", () => {
-        clearTimeout(state.idle);
-        tracked.delete(socket);
-      });
+      if (untracked)
+        socket.on("data", () => {
+          // A next message's first byte starts its clocks; the keep-alive
+          // deadline stays armed until its head is parsed.
+          state.begin ??= performance.now();
+        });
+      socket.once("close", () => stop(socket, state));
     },
     forget(socket) {
       const state = tracked.get(socket);
-      if (!state) return;
-      clearTimeout(state.idle);
-      tracked.delete(socket);
+      if (state) stop(socket, state);
     },
     close() {
       clearInterval(timer);
