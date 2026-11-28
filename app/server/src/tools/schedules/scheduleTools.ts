@@ -39,6 +39,7 @@ import {
   type ScheduleUpdate,
 } from "../../db/scheduleStore.ts";
 import { sessionStore } from "../../db/sessionStore.ts";
+import { isNearTarget } from "../../schedules/scheduleAuthority.ts";
 import { sourceRequiresEnterprise } from "../../sessionEnterprise.ts";
 import { getSettings } from "../../settings.ts";
 import { userTimeZone } from "../../userProfile.ts";
@@ -551,10 +552,7 @@ function targetOf(value: unknown): string {
 function assertNear(caller: string, targetId: string): void {
   if (!sessionStore.get(targetId))
     throw new Error(`Session not found: ${targetId}`);
-  if (targetId === caller) return;
-  const spawn = sessionStore.spawnedParentsByChildIds([targetId]).get(targetId);
-  if (spawn?.parentSessionId === caller && spawn.ownership === "coordinator")
-    return;
+  if (isNearTarget(caller, targetId)) return;
   throw new Error(
     `Session ${targetId} is neither this session nor a session it spawned and still owns; ask the user to schedule into it.`,
   );

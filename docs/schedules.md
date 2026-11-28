@@ -738,6 +738,10 @@ Phase 3 ([Task-1501](pa://task/1501)), in progress:
 - Deleting a session removes its `scheduled_by` link
   (`scheduleStore.unlinkDeletedSession`); the Schedule and its history stay.
 - No tool or card creates a new-session Schedule yet.
+- `classifyScheduleOperation` (`schedules/scheduleAuthority.ts`) answers the
+  authority table's first matching row (`card`, `cardless` or `grant`) from the
+  stored Schedule and spawn ownership at each call; `schedule_manage` shares its
+  near-target check (`isNearTarget`) but does not route through it yet.
 
 ## Phases
 
