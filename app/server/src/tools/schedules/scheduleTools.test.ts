@@ -1,7 +1,8 @@
 /**
- * `schedule_manage` authority and rows (T6.1–T6.4): creates for near targets
- * only, writes only by the controlling session on a still-near target, and
- * ordered independent rows.
+ * `schedule_manage` rows (T6.1–T6.4): cardless writes for near targets this
+ * session controls, everything else queued for approval and never written
+ * here (the table itself: `scheduleToolsProposal.test.ts`), and ordered
+ * independent rows.
  *   pnpm --filter @assistant/server test src/tools/schedules/scheduleTools.test.ts
  */
 import assert from "node:assert/strict";
@@ -20,8 +21,22 @@ import {
   useSettings,
 } from "../../test/scheduleToolsFixture.ts";
 
-const NEITHER = (id: string) =>
-  `Session ${id} is neither this session nor a session it spawned and still owns; ask the user to schedule into it.`;
+/** A seeded session the user can see, so a queued row may target it. */
+function visible(id: string): string {
+  sessionStore.upsert({
+    id,
+    harness: "pi",
+    agentType: "developer",
+    messageCount: 1,
+  });
+  return id;
+}
+
+/** Rows queued for approval: their pending marks, or their errors. */
+const outcomes = (results: Array<{ ok: boolean; error?: string }>) =>
+  results.map(
+    (r) => r.error ?? (r as { pending?: string }).pending ?? "written",
+  );
 
 beforeEach(() => useSettings());
 afterEach(() => resetScheduleTools());
@@ -129,29 +144,26 @@ describe("T6.2 near targets on create", () => {
     );
   });
 
-  it("refuses a taken-over child, a grandchild and an unrelated session", async () => {
+  it("queues a taken-over child, a grandchild and an unrelated session for approval, refusing one the user cannot see", async () => {
     const me = seedSession();
-    const takenOver = spawnChild(me, "taken-over");
-    const grandchild = spawnChild(spawnChild(me));
-    const unrelated = seedSession();
-    const otherParents = spawnChild(seedSession());
+    const takenOver = visible(spawnChild(me, "taken-over"));
+    const grandchild = visible(spawnChild(spawnChild(me)));
+    const unrelated = visible(seedSession());
+    const hidden = spawnChild(seedSession());
     const results = await manage(me, [
       once(takenOver),
       once(grandchild),
       once(unrelated),
-      once(otherParents),
+      once(hidden),
       once(me),
     ]);
-    assert.deepEqual(
-      results.map((r) => r.error ?? "ok"),
-      [
-        NEITHER(takenOver),
-        NEITHER(grandchild),
-        NEITHER(unrelated),
-        NEITHER(otherParents),
-        "ok",
-      ],
-    );
+    assert.deepEqual(outcomes(results), [
+      "approval",
+      "approval",
+      "approval",
+      `Session not found: ${hidden}`,
+      "written",
+    ]);
     assert.equal(scheduleStore.list().length, 1);
   });
 
@@ -175,7 +187,7 @@ describe("T6.2 near targets on create", () => {
   });
 });
 
-describe("T6.3 changes only by the controller, on a still-near target", () => {
+describe("T6.3 cardless changes only by the controller, on a still-near target", () => {
   const changes = (id: string, target: string) => [
     { operation: "update", id, prompt: "New prompt" },
     { operation: "update", id, targetSessionId: target },
@@ -184,8 +196,8 @@ describe("T6.3 changes only by the controller, on a still-near target", () => {
     { operation: "delete", id },
   ];
 
-  it("refuses every write to a Schedule the user or another session controls", async () => {
-    const me = seedSession();
+  it("queues every write to a Schedule the user or another session controls, writing nothing", async () => {
+    const me = visible(seedSession());
     const other = seedSession();
     const userOwned = scheduleStore.create(
       {
@@ -198,32 +210,25 @@ describe("T6.3 changes only by the controller, on a still-near target", () => {
       Date.parse("2026-11-25T07:00:00Z"),
     );
     const othersId = await createDaily(other);
-    for (const [id, owner] of [
-      [userOwned.id, "the user"],
-      [othersId, `session ${other}`],
-    ] as const) {
+    for (const id of [userOwned.id, othersId]) {
       const before = scheduleStore.get(id);
-      const message = await manageThrows(me, changes(id, me));
-      assert.equal(
-        message,
-        `Schedule ${id} is controlled by ${owner}; ask the user to change it.`,
+      const results = await manage(me, changes(id, me));
+      assert.deepEqual(
+        outcomes(results),
+        changes(id, me).map(() => "approval"),
       );
       assert.deepEqual(scheduleStore.get(id), before);
     }
   });
 
-  it("refuses every write once the stored target is no longer near", async () => {
-    const me = seedSession();
+  it("queues every write once the stored target is no longer near", async () => {
+    const me = visible(seedSession());
     const child = spawnChild(me);
     const id = await createDaily(me, child);
     sessionStore.setSpawnedOwnership(child, "taken-over");
     const before = scheduleStore.get(id);
-    for (const row of [
-      ...changes(id, me),
-      // Moving it back to the caller does not lift the stored target's check.
-      { operation: "update", id, targetSessionId: me },
-    ])
-      assert.equal(await manageThrows(me, [row]), NEITHER(child));
+    for (const row of changes(id, me))
+      assert.deepEqual(outcomes(await manage(me, [row])), ["approval"]);
     assert.deepEqual(scheduleStore.get(id), before);
 
     const gone = spawnChild(me);
@@ -236,8 +241,8 @@ describe("T6.3 changes only by the controller, on a still-near target", () => {
     assert.ok(scheduleStore.get(goneId));
   });
 
-  it("refuses every write to a preseeded new-session Schedule as not found", async () => {
-    const me = seedSession();
+  it("queues every write to a new-session Schedule, even one this session controls", async () => {
+    const me = visible(seedSession());
     const preseeded = scheduleStore.create(
       {
         name: "Roadmap update",
@@ -259,23 +264,26 @@ describe("T6.3 changes only by the controller, on a still-near target", () => {
       Date.parse("2026-11-25T07:00:00Z"),
     );
     const before = scheduleStore.get(preseeded.id);
+    // Only the rows that need no runtime preview: the classifier's cardless
+    // refusal of a new-session Schedule is what this pins.
+    const rows = [
+      { operation: "update", id: preseeded.id, targetSessionId: me },
+      { operation: "enable", id: preseeded.id },
+      { operation: "disable", id: preseeded.id },
+      { operation: "delete", id: preseeded.id },
+    ];
     const results = await manage(me, [
-      ...changes(preseeded.id, me),
+      ...rows,
       { operation: "update", id: await createDaily(me), prompt: "Still mine" },
     ]);
-    assert.deepEqual(
-      results.map((r) => r.error ?? r.ok),
-      [
-        ...changes(preseeded.id, me).map(
-          () => `Schedule not found: ${preseeded.id}`,
-        ),
-        true,
-      ],
-    );
+    assert.deepEqual(outcomes(results), [
+      ...rows.map(() => "approval"),
+      "written",
+    ]);
     assert.deepEqual(scheduleStore.get(preseeded.id), before);
   });
 
-  it("checks a new target too, and accepts a near one", async () => {
+  it("checks a new target too, and writes a near one", async () => {
     const me = seedSession();
     const child = spawnChild(me);
     const unrelated = seedSession();
@@ -287,7 +295,11 @@ describe("T6.3 changes only by the controller, on a still-near target", () => {
     ]);
     assert.deepEqual(
       results.map((r) => r.error ?? r.schedule?.target.sessionId),
-      [NEITHER(unrelated), "Session not found: missing-session", child],
+      [
+        `Session not found: ${unrelated}`,
+        "Session not found: missing-session",
+        child,
+      ],
     );
     assert.equal(scheduleStore.get(id)!.prompt, "To child");
     assert.deepEqual(scheduleStore.get(id)!.controlledBy, {
@@ -355,7 +367,7 @@ describe("T6.4 independent ordered rows", () => {
         "A disable operation needs id.",
         "id must be a string.",
         "An update operation does not take enabled.",
-        "A create operation needs targetSessionId.",
+        "A create operation needs targetSessionId or newSession.",
         "Schedule name must be a non-empty string",
         "timing.kind must be once, daily, weekdays, weekly or monthly",
         'timing.at must be a local date-time ("2026-11-25 15:45"), an ISO time with offset, or a relative time ("in 45m", "in 2h", "in 1d").',

@@ -73,7 +73,9 @@ const FIELD_ORDER: readonly ScheduleChangeField[] = [
 
 /**
  * USER-APPROVED COPY (Task 1501): the spawn card's account and model refusals
- * without the skip clause, since this card has no skip.
+ * without the skip clause, since this card has no skip, and the texts this
+ * executor adds that have no existing counterpart. Reused existing texts stay
+ * at their call sites, verbatim.
  */
 const APPROVED_COPY = {
   accountUnavailable: (name: string) =>
@@ -87,16 +89,6 @@ const APPROVED_COPY = {
     name: string,
   ) =>
     `"${account}" no longer offers ${provider}/${modelId} — pick another model for "${name}".`,
-} as const;
-
-/**
- * PENDING USER COPY: NOT APPROVED. The user-visible texts this executor adds
- * that have no exact existing counterpart, staged for the user's wording
- * decision (Task 1501). No production module imports this executor, and none
- * may until these are approved, so none of them can reach a user. Reused
- * existing texts stay at their call sites, verbatim.
- */
-const PENDING_USER_COPY = {
   /** An auto-approved row that now needs the user's click. */
   needsTheUser:
     "This change now needs the user's own approval; propose it again.",
@@ -293,8 +285,8 @@ function assertTiming(item: Item, nowMs: number): void {
  * (the runtime's and the spawn card's); the three skip-free account and model
  * texts are user-approved.
  */
-async function runtimePreviewOf(
-  item: Item,
+export async function runtimePreviewOf(
+  item: Pick<Item, "after">,
   target: ScheduleNewSessionTarget,
   requiresEnterprise: boolean,
 ): Promise<ScheduleRuntimePreview> {
@@ -467,7 +459,7 @@ function applyRow(card: ApprovalCard, items: readonly Item[], item: Item) {
       card.sessionId,
     ) === "card"
   )
-    throw new Error(PENDING_USER_COPY.needsTheUser);
+    throw new Error(APPROVED_COPY.needsTheUser);
   // 3. A newly selected session is the user's to target.
   const selected = selectedSession(item, stored?.target);
   if (selected !== undefined) assertUserTarget(selected);
@@ -550,8 +542,7 @@ function write(
 
 /**
  * Run the prepared rows in order. Each row records its own `result` or
- * `error`; the card fails only when no row ran. The summary and the
- * all-failed text are pending copy.
+ * `error`; the card fails only when no row ran.
  */
 export function executeScheduleChange(card: ApprovalCard): {
   resultSummary: string;
@@ -572,7 +563,7 @@ export function executeScheduleChange(card: ApprovalCard): {
   if (applied.length === 0)
     throw new Error(
       // The `"unknown error"` fallback is the spawn executor's, verbatim.
-      PENDING_USER_COPY.noneApplied(
+      APPROVED_COPY.noneApplied(
         items.find((item) => item.error)?.error ?? "unknown error",
       ),
     );
@@ -584,7 +575,7 @@ export function executeScheduleChange(card: ApprovalCard): {
     )
     .join(", ");
   return {
-    resultSummary: PENDING_USER_COPY.resultSummary(
+    resultSummary: APPROVED_COPY.resultSummary(
       applied.length,
       items.length,
       named,

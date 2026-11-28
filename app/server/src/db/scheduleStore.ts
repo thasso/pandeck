@@ -413,7 +413,7 @@ function summaryOf(row: ScheduleRow): ScheduleSummary {
 
 /* ------------------------------- validation ------------------------------- */
 
-function checkText(value: unknown, field: string): string {
+export function checkText(value: unknown, field: string): string {
   if (typeof value !== "string" || !value.trim())
     throw new Error(`Schedule ${field} must be a non-empty string`);
   return value;

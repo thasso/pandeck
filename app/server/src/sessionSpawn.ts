@@ -159,7 +159,7 @@ interface SpawnFallbackRuntime {
  * while the model pickers speak {@link CLAUDE_SDK_PROVIDER} — so the harness,
  * not the stored string, is what identifies that family here.
  */
-function fallbackRuntimeOf(
+export function fallbackRuntimeOf(
   meta: SessionMeta | undefined,
 ): SpawnFallbackRuntime | undefined {
   if (!meta?.model) return undefined;
