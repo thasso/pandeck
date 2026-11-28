@@ -236,6 +236,45 @@ describe("T6.3 changes only by the controller, on a still-near target", () => {
     assert.ok(scheduleStore.get(goneId));
   });
 
+  it("refuses every write to a preseeded new-session Schedule as not found", async () => {
+    const me = seedSession();
+    const preseeded = scheduleStore.create(
+      {
+        name: "Roadmap update",
+        prompt: "Update the roadmap",
+        timing: { kind: "daily", time: "09:00", timeZone: BERLIN },
+        target: {
+          kind: "newSession",
+          agentType: "assistant",
+          projectId: "pandeck",
+          runtime: {
+            provider: "openai",
+            modelId: "gpt-5.5",
+            thinkingLevel: "low",
+          },
+        },
+        createdBy: { kind: "session", sessionId: me },
+        controlledBy: { kind: "session", sessionId: me },
+      },
+      Date.parse("2026-11-25T07:00:00Z"),
+    );
+    const before = scheduleStore.get(preseeded.id);
+    const results = await manage(me, [
+      ...changes(preseeded.id, me),
+      { operation: "update", id: await createDaily(me), prompt: "Still mine" },
+    ]);
+    assert.deepEqual(
+      results.map((r) => r.error ?? r.ok),
+      [
+        ...changes(preseeded.id, me).map(
+          () => `Schedule not found: ${preseeded.id}`,
+        ),
+        true,
+      ],
+    );
+    assert.deepEqual(scheduleStore.get(preseeded.id), before);
+  });
+
   it("checks a new target too, and accepts a near one", async () => {
     const me = seedSession();
     const child = spawnChild(me);

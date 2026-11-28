@@ -275,7 +275,7 @@ describe("updateScheduleAsUser", () => {
             { targetSessionId: visibleSession() },
             local(1, "08:30"),
           ),
-        /starts a new session/,
+        { message: "patch.targetSessionId is not editable" },
       );
       assert.deepEqual(snapshot(s.id), before);
     });

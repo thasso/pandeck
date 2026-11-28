@@ -112,13 +112,12 @@ export function updateScheduleAsUser(
   if (patch.timing !== undefined)
     update.timing = userTiming(patch.timing, stored.timing.timeZone, nowMs);
   const storedTargetSessionId = scheduleTargetSessionId(stored.target);
+  // The direct edit never switches a target's kind; the wire's own refusal.
   if (
     patch.targetSessionId !== undefined &&
     storedTargetSessionId === undefined
   )
-    throw new Error(
-      `Schedule ${id} starts a new session; its target can't become an existing session.`,
-    );
+    throw new Error("patch.targetSessionId is not editable");
   if (
     patch.targetSessionId !== undefined &&
     patch.targetSessionId !== storedTargetSessionId

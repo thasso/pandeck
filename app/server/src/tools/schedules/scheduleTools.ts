@@ -488,10 +488,10 @@ function changeRow(
       `Schedule ${id} is controlled by ${controller.kind === "user" ? "the user" : `session ${controller.sessionId}`}; ask the user to change it.`,
     );
   const storedTargetSessionId = scheduleTargetSessionId(stored.target);
+  // Placeholder until the scheduleChange card: nothing can create a
+  // new-session Schedule yet, so this only guards a preseeded row.
   if (storedTargetSessionId === undefined)
-    throw new Error(
-      `Schedule ${id} starts a new session; ask the user to change it.`,
-    );
+    throw new Error(`Schedule not found: ${id}`);
   assertNear(caller, storedTargetSessionId);
   if (op === "delete") {
     if (!scheduleStore.delete(id, nowMs))
