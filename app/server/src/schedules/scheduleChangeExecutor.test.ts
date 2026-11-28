@@ -60,6 +60,8 @@ import {
 import { deleteProject, upsertProject } from "../projectRegistry.ts";
 import {
   BERLIN,
+  createDaily,
+  manageThrows,
   NOV25_0800,
   resetScheduleTools,
   seedSession,
@@ -85,6 +87,12 @@ const { executeScheduleChange, prepareScheduleChange } =
 const USER: ScheduleActor = { kind: "user" };
 const ENTERPRISE_REFUSAL =
   "This session requires an enterprise account. Select an account marked as enterprise.";
+/** Existing texts the card reuses verbatim, matched whole. */
+// `scheduleTargetShapeError` (shared/schedules.ts).
+const PERSONA_INCOMPLETE =
+  "target.runtime needs provider, modelId and thinkingLevel without target.agent";
+// `peerRuntimeUnavailableReason` (shared/peerRuntimes.ts).
+const PIN_DISABLED = "“Claude Personal” is disabled.";
 
 function model(id: string, levels: ThinkingLevel[]): ModelOption {
   return {
@@ -392,6 +400,10 @@ async function approve(
   return (await resolveApproval(c.id, "approved", e)).card;
 }
 
+/** A whole-message match: `toThrow(string)` alone matches a substring. */
+const exactly = (message: string) =>
+  new RegExp(`^${message.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
+
 /** Approval refused in prepare: the card stays pending and nothing is written. */
 async function refused(
   c: ApprovalCard,
@@ -494,7 +506,9 @@ describe("execute", () => {
     scheduleStore.delete(gone.id);
     const done = await approve(c);
     expect(done.status).toBe("failed");
-    expect(done.error).toContain(`Schedule not found: ${gone.id}`);
+    expect(done.error).toBe(
+      `No Schedule change could be applied: Schedule not found: ${gone.id}`,
+    );
     expect(rowOf(done, "gone").error).toBe(`Schedule not found: ${gone.id}`);
   });
 });
@@ -584,25 +598,24 @@ describe("edits", () => {
       updateRow("a", s, { prompt: "x" }),
       switchRow("b", "delete", s),
     ]);
-    await refused(c, edits({ rowId: "zz", prompt: "y" }), /no row zz/);
+    // The spawn card's text, verbatim.
     await refused(
       c,
-      edits({ rowId: "a", prompt: "y" }, { rowId: "a", prompt: "z" }),
-      /rowId a/,
+      edits({ rowId: "zz", prompt: "y" }),
+      exactly("This card has no row zz — reload the session and decide again."),
     );
-    await refused(c, edits({ rowId: "a", runtime: {} }), /runtime/);
-    await refused(c, edits({ rowId: "b", prompt: "y" }), /prompt/);
     await refused(
       c,
       edits({ rowId: "a", prompt: "  " }),
-      "Schedule prompt must be a non-empty string",
+      exactly("Schedule prompt must be a non-empty string"),
     );
     // A persona target must stay complete: no definition supplies defaults.
+    // The target's own shape text, verbatim.
     const p = card([createRow("p", persona())]);
     await refused(
       p,
       edits({ rowId: "p", runtime: { thinkingLevel: "low" } }),
-      /./,
+      exactly(PERSONA_INCOMPLETE),
     );
   });
 });
@@ -648,7 +661,7 @@ describe("runtime", () => {
   test("a pinned account that is gone keeps the card pending; nothing is substituted", async () => {
     const c = card([createRow("p", persona(personal.id))]);
     patchCredentialProfile(personal.id, { enabled: false });
-    await refused(c, undefined, /./);
+    await refused(c, undefined, exactly(PIN_DISABLED));
     // Automatic runs on what is there.
     const done = await approve(
       c,
@@ -678,7 +691,7 @@ describe("runtime", () => {
           credentialProfileId: personal.id,
         },
       }),
-      /does not support xhigh/,
+      exactly("sonnet does not support xhigh thinking."),
     );
   });
 
@@ -884,7 +897,9 @@ describe("authority", () => {
     );
     executeScheduleChange(c);
     expect(rowOf(c, "first").result).toBeDefined();
-    expect(rowOf(c, "p").error).toBeTruthy();
+    expect(rowOf(c, "p").error).toBe(
+      "This change now needs the user's own approval; propose it again.",
+    );
     expect(scheduleStore.get(s.id)!.prompt).toBe("Old prompt");
   });
 
@@ -965,7 +980,8 @@ describe("D6: rows that follow an earlier row", () => {
     sessionStore.remove(target);
     executeScheduleChange(c);
     expect(rowOf(c, "new").error).toBe(`Session not found: ${target}`);
-    expect(rowOf(c, "then").error).toBeTruthy();
+    // The followed row's own error, reused.
+    expect(rowOf(c, "then").error).toBe(`Session not found: ${target}`);
     expect(rowOf(c, "then").scheduleId).toBeUndefined();
     expect(scheduleStore.get(unrelated.id)!.prompt).toBe("Unrelated");
     expect(scheduleStore.list().map((s) => s.prompt)).not.toContain("Followed");
@@ -991,5 +1007,234 @@ describe("D6: rows that follow an earlier row", () => {
     expect((body as ScheduleChangeApprovalBody).items[1]!.authority).toBe(
       "card",
     );
+  });
+});
+
+/**
+ * FAKE seam: act inside the `n`th account-list read of one prepare. A pinned
+ * persona's resolution reads the list three times (model, account check,
+ * account name), so the third read lands after every resolver check and
+ * before the exact settle: the only window where the settle's own account
+ * refusals can fire.
+ */
+function onAccountRead(n: number, act: () => void): void {
+  let reads = 0;
+  duringResolve = () => {
+    reads += 1;
+    if (reads < n) return;
+    duringResolve = undefined;
+    act();
+  };
+}
+
+describe("pending copy (not approved), matched exactly", () => {
+  test("an account disabled after the resolver's checks: no skip advice", async () => {
+    const c = card([createRow("p", persona(personal.id))]);
+    onAccountRead(3, () =>
+      patchCredentialProfile(personal.id, { enabled: false }),
+    );
+    await refused(
+      c,
+      undefined,
+      exactly(`The account for "Created p" is not enabled — pick another one.`),
+    );
+  });
+
+  test("an account un-marked as enterprise after the resolver's checks: no skip advice", async () => {
+    const c = card([createRow("p", persona(enterprise.id))], true);
+    onAccountRead(3, () =>
+      patchCredentialProfile(enterprise.id, { enterprise: false }),
+    );
+    await refused(
+      c,
+      undefined,
+      exactly(
+        `The account for "Created p" is not marked as enterprise — pick an enterprise account.`,
+      ),
+    );
+  });
+
+  test("an account whose own model list no longer has the model: no skip advice", async () => {
+    const c = card([createRow("p", persona(personal.id))]);
+    // FAKE: the account's own listing drops the model the router still offers.
+    listed.set(personal.id, [OPUS]);
+    await refused(
+      c,
+      undefined,
+      exactly(
+        `"Claude Personal" no longer offers claude-sdk/sonnet — pick another model for "Created p".`,
+      ),
+    );
+  });
+
+  test("the result summary names each applied row and counts the failed ones", async () => {
+    const gone = stored();
+    const kept = stored();
+    const c = card([
+      updateRow("gone", gone, { prompt: "x" }),
+      updateRow("kept", kept, { prompt: "Kept prompt" }),
+    ]);
+    scheduleStore.delete(gone.id);
+    const done = await approve(c);
+    expect(done.resultSummary).toBe(
+      `Applied 1 of 2 Schedule changes: update "Daily check" (${kept.id}); 1 failed.`,
+    );
+  });
+});
+
+/**
+ * Developer diagnostics. The shipped web client sends no `scheduleChange`
+ * edits and no client authors a card body, so each of these needs a
+ * hand-made resolve message or a broken producer: built here directly.
+ */
+describe("developer diagnostics from malformed payloads", () => {
+  test("a rowId edited twice", async () => {
+    const s = stored();
+    const c = card([updateRow("a", s, { prompt: "x" })]);
+    await refused(
+      c,
+      edits({ rowId: "a", prompt: "y" }, { rowId: "a", prompt: "z" }),
+      exactly("edits.items rowId a appears more than once"),
+    );
+  });
+
+  test("an edit to a field the row cannot take", async () => {
+    const s = stored();
+    const c = card([
+      updateRow("a", s, { prompt: "x" }),
+      switchRow("b", "delete", s),
+    ]);
+    await refused(
+      c,
+      edits({ rowId: "a", runtime: {} }),
+      exactly("edits.items runtime is not editable"),
+    );
+    await refused(
+      c,
+      edits({ rowId: "b", prompt: "y" }),
+      exactly("edits.items prompt is not editable"),
+    );
+    await refused(
+      c,
+      edits({ rowId: "b", timing: { kind: "daily", time: "10:00" } }),
+      exactly("edits.items timing is not editable"),
+    );
+    await refused(
+      c,
+      edits({ rowId: "b", runtime: {} }),
+      exactly("edits.items runtime is not editable"),
+    );
+  });
+
+  test("a row that follows no earlier row of its Schedule", async () => {
+    const s = stored();
+    const created = createRow("new", { kind: "session", sessionId: agent });
+    const follower = (
+      rowId: string,
+      followsRowId: string,
+      extra: Partial<ScheduleChangeApprovalItem> = {},
+    ): ScheduleChangeApprovalItem => ({
+      rowId,
+      operation: "update",
+      authority: "grant",
+      followsRowId,
+      changes: ["prompt"],
+      after: { ...created.after, prompt: "Followed" },
+      nextOccurrences: [],
+      ...extra,
+    });
+    const broken = (row: ScheduleChangeApprovalItem) =>
+      refused(
+        card([created, row]),
+        undefined,
+        exactly(
+          `Row ${row.rowId} does not follow an earlier row of the same Schedule.`,
+        ),
+      );
+    await broken(follower("then", "missing"));
+    await broken(follower("then", "new", { scheduleId: s.id }));
+    await broken({
+      ...createRow("then", created.after.target),
+      followsRowId: "new",
+    });
+    await refused(
+      card([
+        created,
+        follower("del", "new", { operation: "delete", changes: [] }),
+        follower("then", "del"),
+      ]),
+      undefined,
+      exactly("Row then does not follow an earlier row of the same Schedule."),
+    );
+  });
+
+  test("a follow row executed without prepare, its followed row absent", () => {
+    const c = card([
+      {
+        rowId: "then",
+        operation: "update",
+        authority: "grant",
+        followsRowId: "missing",
+        changes: ["prompt"],
+        after: createRow("x", { kind: "session", sessionId: agent }).after,
+        nextOccurrences: [],
+      },
+    ]);
+    expect(() => executeScheduleChange(c)).toThrow(
+      exactly("No Schedule change could be applied: Row missing did not run."),
+    );
+    expect(rowOf(c, "then").error).toBe("Row missing did not run.");
+  });
+
+  test("a card of another kind handed to this executor", () => {
+    const c = card([]);
+    expect(() =>
+      executeScheduleChange({
+        ...c,
+        body: { kind: "sessionSpawn", items: [] },
+      } as ApprovalCard),
+    ).toThrow(exactly("Not a Schedule change approval."));
+  });
+});
+
+describe("cardless is creation provenance; a user-controlled Schedule never counts", () => {
+  const LIMIT = (n: number, limit: number) =>
+    `This session already controls ${n} Schedules it created (limit ${limit}, disabled ones included); delete one or ask the user.`;
+  const another = {
+    operation: "create",
+    name: "Another check",
+    prompt: "Check the nightly build.",
+    timing: { kind: "daily", time: "09:00" },
+  };
+
+  test("an approved create, update and enable leave nothing in the agent's count", async () => {
+    await useSettings({ cardlessLimit: 2 });
+    // The agent's own, through the tool: both count, the disabled one too.
+    const edited = await createDaily(agent);
+    const switched = await createDaily(agent, agent, { enabled: false });
+    const full = { ...another, targetSessionId: agent };
+    expect(await manageThrows(agent, [full])).toBe(LIMIT(2, 2));
+
+    const done = await approve(
+      card([
+        createRow("new", { kind: "session", sessionId: agent }),
+        updateRow("edit", scheduleStore.get(edited)!, { prompt: "Approved" }),
+        switchRow("on", "enable", scheduleStore.get(switched)!),
+      ]),
+    );
+    expect(done.status).toBe("executed");
+    const created = rowOf(done, "new").result!.scheduleId;
+    for (const id of [created, edited, switched])
+      expect(scheduleStore.get(id)!.controlledBy, id).toEqual(USER);
+    // Provenance stays: these two were created without a card; the approved
+    // create was not.
+    expect(scheduleStore.get(edited)!.cardless).toBe(true);
+    expect(scheduleStore.get(switched)!.cardless).toBe(true);
+    expect(scheduleStore.get(created)!.cardless).toBe(false);
+
+    // None of the three counts: the agent has room for exactly two again.
+    await createDaily(agent);
+    await createDaily(agent);
+    expect(await manageThrows(agent, [full])).toBe(LIMIT(2, 2));
   });
 });

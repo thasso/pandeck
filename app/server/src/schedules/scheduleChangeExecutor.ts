@@ -15,7 +15,9 @@
  *   write. A row's failure is its own (the spawn executor's partial-failure
  *   shape); a row that follows a failed one fails with it.
  *
- * Every written Schedule becomes the user's and is never cardless. A row
+ * Every written Schedule becomes the user's, so none counts toward a cardless
+ * limit. `cardless` is creation provenance: a create is not cardless, and an
+ * update keeps the creation's flag, as the user's own edit does. A row
  * writes exactly the operation the agent authored: an update's `changes`, not
  * every field its `after` snapshot shows.
  */
@@ -70,11 +72,57 @@ const FIELD_ORDER: readonly ScheduleChangeField[] = [
 ];
 
 /**
- * An auto-approved row that now needs the user's click. Pending copy: no
- * approved wording exists for it yet.
+ * PENDING USER COPY: NOT APPROVED. Every user-visible text this executor adds
+ * that has no exact existing counterpart, staged here for the user's wording
+ * decision (Task 1501). No production module imports this executor, and none
+ * may until that decision lands, so none of these texts can reach a user.
+ * Reused existing texts stay at their call sites, verbatim.
  */
-const NEEDS_THE_USER =
-  "This change now needs the user's own approval; propose it again.";
+const PENDING_USER_COPY = {
+  /** The spawn card's `accountUnavailable`, trimmed: this card has no skip. */
+  accountUnavailable: (name: string) =>
+    `The account for "${name}" is not enabled — pick another one.`,
+  /** The spawn card's `notEnterprise`, trimmed: this card has no skip. */
+  notEnterprise: (name: string) =>
+    `The account for "${name}" is not marked as enterprise — pick an enterprise account.`,
+  /** The spawn card's `modelUnavailable`, trimmed: this card has no skip. */
+  modelUnavailable: (
+    account: string,
+    provider: string,
+    modelId: string,
+    name: string,
+  ) =>
+    `"${account}" no longer offers ${provider}/${modelId} — pick another model for "${name}".`,
+  /** An auto-approved row that now needs the user's click. */
+  needsTheUser:
+    "This change now needs the user's own approval; propose it again.",
+  /** The card's outcome when at least one row ran. */
+  resultSummary: (
+    applied: number,
+    total: number,
+    named: string,
+    failed: number,
+  ) =>
+    `Applied ${applied} of ${total} Schedule changes: ${named}${failed > 0 ? `; ${failed} failed` : ""}.`,
+  /** The card's failure when no row ran: the first row's error follows. */
+  noneApplied: (firstError: string) =>
+    `No Schedule change could be applied: ${firstError}`,
+} as const;
+
+/**
+ * Developer diagnostics: refusals the shipped client's well-formed payloads
+ * cannot produce (a hand-made resolve message or a broken card producer can).
+ * Validator style on purpose; not user copy.
+ */
+const DIAGNOSTICS = {
+  duplicateRow: (rowId: string) =>
+    `edits.items rowId ${rowId} appears more than once`,
+  notEditable: (field: string) => `edits.items ${field} is not editable`,
+  brokenFollow: (rowId: string) =>
+    `Row ${rowId} does not follow an earlier row of the same Schedule.`,
+  followedDidNotRun: (rowId: string) => `Row ${rowId} did not run.`,
+  notScheduleChange: "Not a Schedule change approval.",
+} as const;
 
 type Item = ScheduleChangeApprovalItem;
 type Edit = ScheduleChangeResolutionEdits["items"][number];
@@ -140,12 +188,13 @@ function editsByRow(
 ): Map<string, Edit> {
   const byRow = new Map<string, Edit>();
   for (const edit of edits?.items ?? []) {
+    // The spawn card's text, verbatim (`prepareSpawnApproval`).
     if (!items.some((item) => item.rowId === edit.rowId))
       throw new Error(
         `This card has no row ${edit.rowId} — reload the session and decide again.`,
       );
     if (byRow.has(edit.rowId))
-      throw new Error(`edits.items rowId ${edit.rowId} appears more than once`);
+      throw new Error(DIAGNOSTICS.duplicateRow(edit.rowId));
     byRow.set(edit.rowId, edit);
   }
   return byRow;
@@ -166,15 +215,13 @@ function followedRow(earlier: readonly Item[], item: Item): Item | undefined {
     followed.operation === "delete" ||
     followed.scheduleId !== item.scheduleId
   )
-    throw new Error(
-      `Row ${item.rowId} does not follow an earlier row of the same Schedule.`,
-    );
+    throw new Error(DIAGNOSTICS.brokenFollow(item.rowId));
   return followed;
 }
 
 function editableOrThrow(item: Item, field: keyof Edit): void {
   if (item.operation !== "create" && item.operation !== "update")
-    throw new Error(`edits.items ${field} is not editable`);
+    throw new Error(DIAGNOSTICS.notEditable(field));
 }
 
 /**
@@ -217,7 +264,7 @@ function folded(
     editableOrThrow(item, "runtime");
     const base = writesTarget(item) ? item.after.target : current;
     if (base?.kind !== "newSession")
-      throw new Error("edits.items runtime is not editable");
+      throw new Error(DIAGNOSTICS.notEditable("runtime"));
     item.after.target = { ...base, runtime: { ...edit.runtime } };
     changes.add("target");
   }
@@ -238,8 +285,9 @@ function assertTiming(item: Item, nowMs: number): void {
 /**
  * The new-session runtime as it would run now, proven under `requiresEnterprise`
  * (stored OR captured). A pin is settled exactly — never substituted, the
- * exact effort or a refusal. The refusal texts are the spawn card's and the
- * runtime's own, reused as they are (pending a wording ruling).
+ * exact effort or a refusal. The effort and provider texts are reused verbatim
+ * (the runtime's and the spawn card's); the three skip-free account and model
+ * texts are pending copy.
  */
 async function runtimePreviewOf(
   item: Item,
@@ -264,17 +312,22 @@ async function runtimePreviewOf(
       {
         requiresEnterprise,
         effort: "exact",
+        // `scheduledRuntime.ts`'s exact-effort text, verbatim.
         effortUnsupported: (_account, modelName) =>
           `${modelName} does not support ${runtime.thinkingLevel} thinking.`,
         refusals: {
-          accountUnavailable: () =>
-            `The account for "${title}" is not enabled — pick another one, or skip that row.`,
-          notEnterprise: () =>
-            `The account for "${title}" is not marked as enterprise — pick an enterprise account, or skip that row.`,
+          accountUnavailable: () => PENDING_USER_COPY.accountUnavailable(title),
+          notEnterprise: () => PENDING_USER_COPY.notEnterprise(title),
+          // The spawn card's text, verbatim: it never offered a skip.
           providerUnsupported: (account) =>
             `"${account}" cannot run ${runtime.provider} models — pick a matching account for "${title}".`,
           modelUnavailable: (account) =>
-            `"${account}" no longer offers ${runtime.provider}/${runtime.modelId} — pick another model for "${title}", or skip that row.`,
+            PENDING_USER_COPY.modelUnavailable(
+              account,
+              runtime.provider,
+              runtime.modelId,
+              title,
+            ),
         },
       },
     );
@@ -393,7 +446,7 @@ function applyRow(card: ApprovalCard, items: readonly Item[], item: Item) {
     // A failed row has no result: `execute` clears it before each run.
     if (!followed?.result)
       throw new Error(
-        followed?.error ?? `Row ${item.followsRowId} did not run.`,
+        followed?.error ?? DIAGNOSTICS.followedDidNotRun(item.followsRowId),
       );
     item.scheduleId = followed.result.scheduleId;
   }
@@ -410,7 +463,7 @@ function applyRow(card: ApprovalCard, items: readonly Item[], item: Item) {
       card.sessionId,
     ) === "card"
   )
-    throw new Error(NEEDS_THE_USER);
+    throw new Error(PENDING_USER_COPY.needsTheUser);
   // 3. A newly selected session is the user's to target.
   const selected = selectedSession(item, stored?.target);
   if (selected !== undefined) assertUserTarget(selected);
@@ -493,14 +546,14 @@ function write(
 
 /**
  * Run the prepared rows in order. Each row records its own `result` or
- * `error`; the card fails only when no row ran. Pending copy: the summary
- * and the all-failed text have no approved wording yet.
+ * `error`; the card fails only when no row ran. The summary and the
+ * all-failed text are pending copy.
  */
 export function executeScheduleChange(card: ApprovalCard): {
   resultSummary: string;
 } {
   if (card.body.kind !== "scheduleChange")
-    throw new Error("Not a Schedule change approval.");
+    throw new Error(DIAGNOSTICS.notScheduleChange);
   const items = card.body.items;
   for (const item of items) {
     delete item.error;
@@ -514,7 +567,10 @@ export function executeScheduleChange(card: ApprovalCard): {
   const applied = items.filter((item) => item.result && !item.error);
   if (applied.length === 0)
     throw new Error(
-      `No Schedule change could be applied: ${items.find((item) => item.error)?.error ?? "unknown error"}`,
+      // The `"unknown error"` fallback is the spawn executor's, verbatim.
+      PENDING_USER_COPY.noneApplied(
+        items.find((item) => item.error)?.error ?? "unknown error",
+      ),
     );
   const failed = items.length - applied.length;
   const named = applied
@@ -524,7 +580,12 @@ export function executeScheduleChange(card: ApprovalCard): {
     )
     .join(", ");
   return {
-    resultSummary: `Applied ${applied.length} of ${items.length} Schedule changes: ${named}${failed > 0 ? `; ${failed} failed` : ""}.`,
+    resultSummary: PENDING_USER_COPY.resultSummary(
+      applied.length,
+      items.length,
+      named,
+      failed,
+    ),
   };
 }
 
