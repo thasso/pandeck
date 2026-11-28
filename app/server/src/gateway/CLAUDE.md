@@ -22,7 +22,7 @@ Contract: `docs/workers.md` "Credentials" and ADR-0005.
   atomic store. Exception: a login's ingest (`vaultLogins.ts`) renames a checked
   credential in, in that lane; its driver writes only its fresh directory.
   Integration records: only the vault's put, clear, connect and refresh
-  (`vaultIntegrations.ts`), one at a time per record, then sealed; a stop
+  (`vaultIntegrations.ts`), one at a time per record, sealed at once; a stop
   finishes the running one and refuses the rest.
 - No tool code or package here: only the injected `EdgeTools`, given typed
   credential outcomes, never a gateway-built tool error. `/mcp` and

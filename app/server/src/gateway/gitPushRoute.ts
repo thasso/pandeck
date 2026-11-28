@@ -433,6 +433,7 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
     };
 
     let obs: RawObservation | undefined;
+    let framing: Framing | undefined;
     let body: BodyTracker | undefined;
     let leftover = EMPTY;
     /**
@@ -571,6 +572,12 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
         for (const part of takeRequest(chunk)) this.push(part);
         callback();
       },
+      // The client's EOF, after the tracker has had every byte before it.
+      flush(callback) {
+        callback();
+        // After `requestEnd`'s microtask, queued by the last chunk.
+        queueMicrotask(clientDone);
+      },
     });
     requestPipe.on("error", () => destroyAll("aborted"));
     /** Reads the client into the tracker, from the bytes after the head. */
@@ -579,7 +586,23 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
       reading = true;
       if (leftover.length) requestPipe.write(leftover);
       leftover = EMPTY;
-      socket.pipe(requestPipe);
+      // A client already gone: its bytes were all in `leftover`.
+      if (clientEnded) requestPipe.end();
+      else socket.pipe(requestPipe);
+    };
+    /**
+     * The client's FIN, once every byte it sent before it is tracked (D17):
+     * a message the tracker never saw end was cut mid-body. A whole one
+     * follows the after-body rules, however far the tracker lagged.
+     */
+    const clientDone = (): void => {
+      if (!requestEnded && !answered) destroyAll("client-closed");
+    };
+    /** Whether `leftover` alone completes the message, judged on a copy. */
+    const leftoverCompletes = (): boolean => {
+      if (!framing) return false;
+      const probe = bodyTracker(framing, { trailers: false });
+      return probe.done || (probe.feed(leftover) >= 0 && !probe.error);
     };
     /** Client bytes stop going upstream; the tracker keeps counting. */
     const stopForwarding = (): void => {
@@ -940,7 +963,7 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
         admission.admitted,
         shown,
       );
-      const framing = head && requestFraming(head.method, rawHeaders);
+      framing = head && requestFraming(head.method, rawHeaders);
       body = framing && bodyTracker(framing, { trailers: false });
       requestEnded = body?.done ?? false;
       if (!requestEnded) bodyTimer = after(limits.bodyMs, timedOut);
@@ -1009,9 +1032,13 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
     socket.once("end", () => {
       clientEnded = true;
       if (whole) return finish();
-      // A FIN before the head, or mid-body with no answer: nothing to finish.
-      if (!headSeen || (!requestEnded && !answered))
-        destroyAll("client-closed");
+      // A FIN before the head: nothing to finish.
+      if (!headSeen) return destroyAll("client-closed");
+      if (requestEnded || answered) return;
+      // Mid-body only if the bytes sent before the FIN do not end the
+      // message (D17). Reading: the pipe ends the tracker after them, and
+      // `flush` decides. Not yet: they are all in `leftover`.
+      if (!reading && !leftoverCompletes()) destroyAll("client-closed");
     });
     socket.once("close", () => {
       clientClosed = true;

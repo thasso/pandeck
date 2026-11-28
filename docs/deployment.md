@@ -511,28 +511,37 @@ github.com's receive-pack, the edge (`startGateway` with an in-process vault and
 OAuth stand-in), the enrolled production relay, git's credential helper and the
 orchestrator, which samples their RSS from `/proc` and mints push tickets only
 in memory. Mode `gate` (the default, one run of the release gate) first runs the
-writer self-test (50 × 32 MiB into a pausing sink, each ≤ 5 s with raw sha256
-parity; a failure is a harness defect), then: 3 × 512 MiB chunked with raw and
-de-chunked parity and ≤ 64 MiB RSS over idle per process; 100 warm 32 MiB pushes
-each ≤ 5 s with a stall discriminator (socket counts and `ss` queues) and the
-model path's keep-alive pair, raw 421 and CONNECT control; a client abort;
-GitHub's early answers and the cap control under a flood; the local ticket 401,
-counted 413, busy 503 and relay-overflow 503; real git against 413, 401, a
-chunked and a close-delimited 403 and two truncated answers, each within 15 s
-without reset text; the handed-on model sockets' `headersTimeout`,
-`requestTimeout` and `close()`; connection cost; and ticket hygiene of logs and
-files. `selftest` runs the self-test only, `regression` runs the old racy writer
-against the same sink in up to three timing variants and records whether any
-stalls (a miss leaves the proof to the deterministic unit test in
+writer self-test (50 × 32 MiB into a sink that pauses per quantum and answers
+only after its last pause, each ≤ 5 s with raw sha256 parity and at its pacing
+floor; a failure is a harness defect) and the stall classifier's own positive
+and negative cases, then: 3 × 512 MiB chunked with raw and de-chunked parity;
+100 warm 32 MiB pushes each ≤ 5 s with a stall discriminator (10 s with neither
+the client nor the fake moving; each socket's counts against its own `ss` rows)
+and the model path's keep-alive pair, raw 421 and a CONNECT through the relay's
+interception CA that the edge must log; a client abort; GitHub's early answers
+and the cap control under a flood; the local ticket 401, counted 413, busy 503
+and relay-overflow 503; CONNECT closed on a relay without interception; real git
+against 413, 401, a chunked and a close-delimited 403 and two truncated answers,
+each within 15 s without reset text; the handed-on model sockets'
+`headersTimeout`, `requestTimeout` after an early answer, `keepAliveTimeout` and
+`close()`, each within its window and 150 ms of a natively listening Bun server
+with the same settings; connection cost; and log and file hygiene: tickets, and
+inside the edge the user token, its `Basic` forms, the refresh token and the
+OAuth client values (counts only; the vault's integration record may hold the
+refresh token). RSS is ≤ 64 MiB over one idle baseline per process and stack,
+taken before its first stream and kept across the streams, the warm series and
+the early cases; each stack's peak and final residual are recorded. `selftest`
+runs the self-test only, `regression` runs the old racy writer against the same
+sink in up to three timing variants and records whether any stalls (a miss
+leaves the proof to the deterministic unit test in
 `app/server/src/test/gitPushRaw.test.ts`), and `quick` is a short shakedown,
 never a gate result. The script refuses to run under Node; `$BUN` is the
 packaged Bun above. Each mode has its own deadline (30 min for `gate` and
 `regression`, 10 for the others). A run passes only with exit 0 and the last
 line `bun-git-push-check: <mode> passed in <s> s`. The merge gate is a series of
 such `gate` runs, each in a fresh scratch directory, owned by the delivery
-coordinator. No series has passed yet: under Bun 1.4.2 the handed-on model
-sockets' `headersTimeout` and `requestTimeout` phase fails (the open defect
-under "Push tunnel" in `docs/workers.md`). The bundle also runs under Node
+coordinator. No qualifying series has run or passed yet, so the gate gives no
+result for the packaged runtime. The bundle also runs under Node
 (`node <scratch>/bun-git-push.js main <dir> <mode>`) for a runtime comparison.
 
 The package must not use `bun build --compile` or Bun's ordinary bundler. As

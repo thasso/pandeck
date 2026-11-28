@@ -56,6 +56,7 @@ import tls from "node:tls";
 import { attachInterception } from "./intercept.ts";
 import type { InterceptCa } from "./interceptCa.ts";
 import { gitPushShownPath, PUSH_ALPN } from "./gitPushPath.ts";
+import { createModelLifecycle, HANDED_ON_UNTRACKED } from "./modelLifecycle.ts";
 import { createModelTraffic } from "./modelTraffic.ts";
 import { observationTransport } from "./observationTransport.ts";
 import { createObservations } from "./observations.ts";
@@ -615,7 +616,10 @@ export interface RelayOptions {
   /** Test seam: shorter model-server timeouts than Node's defaults. */
   modelTimeouts?: Pick<
     http.ServerOptions,
-    "headersTimeout" | "requestTimeout" | "connectionsCheckingInterval"
+    | "headersTimeout"
+    | "requestTimeout"
+    | "keepAliveTimeout"
+    | "connectionsCheckingInterval"
   >;
 }
 
@@ -712,7 +716,15 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
   // `requestTimeout`, `closeIdleConnections`) on `listening`, before any
   // socket is handed on; `model.close()` stops it.
   model.emit("listening");
-  model.on("connection", track);
+  // Bun tracks only sockets it accepted itself: the same lifecycle, from the
+  // server's own values, by the relay (D16a).
+  const lifecycle = HANDED_ON_UNTRACKED
+    ? createModelLifecycle(model)
+    : undefined;
+  model.on("connection", (socket: net.Socket) => {
+    track(socket);
+    lifecycle?.watch(socket);
+  });
   model.on("clientError", (_err, socket) => socket.destroy());
   // The loopback listener: each connection's first bytes pick the push
   // tunnel or the model server.
@@ -741,6 +753,12 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
         log,
       })
     : undefined;
+  // A CONNECT leaves the server's lifecycle, as on a listening server. Only
+  // beside interception's own listener: one more would change CONNECT.
+  if (interception)
+    model.prependListener("connect", (_req, socket: net.Socket) =>
+      lifecycle?.forget(socket),
+    );
 
   const control = net.createServer((local) => {
     track(local);
@@ -793,6 +811,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
     clearInterval(summary);
     // Stops `model`'s tracking; it never listened, so nothing else closes.
     model.close();
+    lifecycle?.close();
     listener.close();
     control.close();
     await Promise.all([traffic.drain(0), pushTunnel.drain(0)]);
@@ -822,6 +841,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
       // Closes the idle handed-on connections and stops the tracking; the
       // destroy below is the backstop.
       model.close();
+      lifecycle?.close();
       closePromise = (async () => {
         const drainMs = options.drainMs ?? 5_000;
         await Promise.all([traffic.drain(drainMs), pushTunnel.drain(drainMs)]);

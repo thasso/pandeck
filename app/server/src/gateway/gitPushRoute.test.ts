@@ -110,8 +110,8 @@ const admitted = (client: typeof CLIENT_A): PushAdmission => ({
 async function startEdge(
   limits: Partial<GitPushLimits> = {},
   onAccept?: (socket: tls.TLSSocket) => void,
+  tickets = createPushTickets(),
 ): Promise<Edge> {
-  const tickets = createPushTickets();
   const token = randomBytes(20).toString("hex");
   const events: GitPushEvent[] = [];
   const observed: Observed[] = [];
@@ -561,6 +561,43 @@ test("admission: a revoked client gets the forbidden refusal, an unavailable reg
   assert.equal(reply.status, 400);
   assert.equal(edge.vaultCalls.length, 0);
   assert.equal(upstream.connections.length, 0);
+});
+
+test("E-ticket (D19): a ticket past its TTL on a stubbed clock and one evicted by the per-client count fail the same check and get the same 401, byte for byte", async () => {
+  let clock = 0;
+  const tickets = createPushTickets({
+    now: () => clock,
+    ttlMs: 1_000,
+    perClient: 2,
+  });
+  const edge = await startEdge({}, undefined, tickets);
+  upstream.onConnection = (connection) =>
+    void connection.head.then(() => connection.send(ADVERTISEMENT));
+  const refusal = async (ticket: string) => {
+    const client = await connect(edge);
+    client.socket.write(infoHead(ticket));
+    const parsed = await answer(client);
+    await client.closed;
+    return { parsed, bytes: client.received() };
+  };
+  // Expired: still the only ticket, its TTL passed on the stubbed clock.
+  const expiring = edge.ticket();
+  clock = 999;
+  const live = await refusal(expiring);
+  assert.equal(live.parsed.status, 200, "valid just before its TTL");
+  clock = 1_000;
+  const expired = await refusal(expiring);
+  // Evicted: two newer tickets of the same client, inside the TTL.
+  const evicting = edge.ticket();
+  edge.ticket();
+  edge.ticket();
+  const evicted = await refusal(evicting);
+  for (const one of [expired, evicted]) {
+    assert.equal(one.parsed.status, 401);
+    assert.equal(one.parsed.body.toString(), marked("ticket"));
+  }
+  assert.deepEqual(expired.bytes, evicted.bytes);
+  assert.equal(upstream.connections.length, 1, "only the valid one went on");
 });
 
 test("E-ticket: no ticket, another client's, another repository's, or a garbled one get 401 with the Basic challenge and the marked body (D10)", async () => {
@@ -1462,6 +1499,90 @@ test("E-gate: the slot is released only after both sockets close; mid-body loss 
   const state = edge.route.connections();
   assert.equal(state.length, 0);
 });
+
+/**
+ * One message and the client's FIN right after its last byte (D17). `held`:
+ * the whole request in one write while the vault answers 100 ms later, so
+ * it waits after the head. `queued`: 2 MiB, FIN once written, while GitHub
+ * reads nothing for 300 ms, so the tail waits behind the upstream. `cut`
+ * sends all but the last byte, a genuinely incomplete message.
+ */
+async function finAfterBody(
+  framing: "chunked" | "length",
+  how: "held" | "queued",
+  cut: boolean,
+) {
+  const edge = await startEdge();
+  const record = edge.vault.record as IntegrationRecord;
+  if (how === "held")
+    edge.vault.record = async () => {
+      await delay(100);
+      return record;
+    };
+  const payload = randomBytes(how === "held" ? 4096 : 2 * MIB);
+  const body =
+    framing === "chunked"
+      ? chunkedBody(payload, [64 * 1024 - 7, 5000, 1])
+      : payload;
+  upstream.onConnection = (connection) => {
+    if (how === "queued") {
+      connection.socket.pause();
+      setTimeout(() => connection.socket.resume(), 300);
+    }
+    answerAfterBody("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")(
+      connection,
+    );
+  };
+  const client = await connect(edge);
+  const head = postHead(
+    edge.ticket(),
+    framing === "chunked" ? "chunked" : body.length,
+  );
+  const sent = cut ? body.subarray(0, -1) : body;
+  await new Promise<void>((resolve) =>
+    client.socket.write(Buffer.concat([Buffer.from(head), sent]), () =>
+      resolve(),
+    ),
+  );
+  client.socket.end();
+  await client.closed;
+  await until(() => edge.route.inFlight === 0);
+  return { edge, client, payload, body, sent };
+}
+
+for (const framing of ["chunked", "length"] as const)
+  for (const how of ["held", "queued"] as const) {
+    test(`E-gate (D17): a whole ${framing} message with the client's FIN at once, ${how}, is answered, and GitHub gets every byte`, async () => {
+      const { edge, client, body } = await finAfterBody(framing, how, false);
+      const parsed = splitResponse(client.received());
+      assert.ok(
+        parsed,
+        `an answer: ${JSON.stringify(edge.events.map((e) => e.name))}`,
+      );
+      assert.equal(parsed.status, 200);
+      assert.equal(parsed.body.toString(), "ok");
+      assert.equal(upstream.connections.length, 1);
+      assert.equal(sha(upstream.connections[0]!.body()), sha(body));
+      assert.equal(edge.observed[0]!.ended, "complete");
+      assert.equal(edge.stamp("destroy"), undefined, "never cut");
+      assert.ok(edge.stamp("request-end") !== undefined);
+    });
+    test(`E-gate (D17 control): a ${framing} message one byte short with the client's FIN, ${how}, is cut: no answer, GitHub never gets its end`, async () => {
+      const { edge, client, sent } = await finAfterBody(framing, how, true);
+      assert.equal(client.received().length, 0);
+      assert.equal(edge.observed[0]!.ended, "client-closed");
+      assert.equal(edge.stamp("request-end"), undefined);
+      if (how === "held") {
+        // Decided at the FIN, as before: no GitHub contact at all.
+        assert.equal(upstream.connections.length, 0);
+        return;
+      }
+      const got = upstream.connections[0]!.body();
+      assert.ok(got.length <= sent.length);
+      if (framing === "chunked")
+        assert.notEqual(got.subarray(-5).toString(), "0\r\n\r\n");
+    });
+  }
 
 // --- write callbacks: F006 (answer origin), F002 (progress) -------------
 

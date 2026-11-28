@@ -3,7 +3,8 @@
  * with the documented castlabs-only push config (§6) in a temp global file,
  * pushes `https://github.com/castlabs/<r>.git` to an enrolled relay's
  * loopback listener; the relay carries it over mutual TLS to `startEdge`'s
- * push route, which reads the user's GitHub view from a real vault process
+ * push route, which reads the user's GitHub view from the real vault server,
+ * run in this process behind its mutual-TLS link (not a separate process),
  * and pushes to the loopback GitHub fake, whose receive-pack runs the real
  * `git receive-pack` on a bare repository.
  *
@@ -48,6 +49,7 @@ import { join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
 import { DATA_DIR } from "./config.ts";
+import { gitPushRefusal } from "./gateway/gitPush.ts";
 import type { GitPushEvent, GitPushLimits } from "./gateway/gitPushRoute.ts";
 import {
   canonicalGithubPushUrl,
@@ -253,21 +255,34 @@ function parseMessages(raw: Buffer, responses: boolean): Message[] {
 
 /**
  * A TCP hop in front of the relay's port that keeps every byte both ways, in
- * memory only, for the body oracle (F4).
+ * memory only, for the body oracle (F4). With `holdClientEnd`, git's FIN and
+ * close never reach the relay: the relay's side stays open until the relay
+ * (or the edge behind it) ends it, so only the edge's own bound can.
  */
-async function startHop(target: number) {
+async function startHop(
+  target: number,
+  options: { holdClientEnd?: boolean } = {},
+) {
   const exchanges: { up: Buffer[]; down: Buffer[] }[] = [];
-  const server = net.createServer((client) => {
+  const server = net.createServer({ allowHalfOpen: true }, (client) => {
     const exchange = { up: [] as Buffer[], down: [] as Buffer[] };
     exchanges.push(exchange);
-    const relay = net.connect(target, "127.0.0.1");
+    const relay = net.connect({
+      port: target,
+      host: "127.0.0.1",
+      allowHalfOpen: true,
+    });
     client.on("data", (chunk: Buffer) => exchange.up.push(chunk));
     relay.on("data", (chunk: Buffer) => exchange.down.push(chunk));
-    client.pipe(relay);
+    client.pipe(relay, { end: !options.holdClientEnd });
     relay.pipe(client);
-    client.on("error", () => relay.destroy());
+    client.on("error", () => {
+      if (!options.holdClientEnd) relay.destroy();
+    });
     relay.on("error", () => client.destroy());
-    client.on("close", () => relay.destroy());
+    client.on("close", () => {
+      if (!options.holdClientEnd) relay.destroy();
+    });
     relay.on("close", () => client.destroy());
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
@@ -1168,6 +1183,8 @@ const RESET = /Connection reset|Recv failure|Empty reply|SSL_read|broken pipe/i;
 test("P11: an early counted 413 reaches real git as HTTP 413 within the hard 15 s bound; no ref, no complete body, slots free", async (ctx) => {
   if (gitSkip) return ctx.skip(gitSkip);
   const f = await setUp({ limits: { maxBytes: 1024 * 1024 } });
+  const hop = await startHop(f.relay.port);
+  f.configure(hop.port);
   const clone = await f.clone();
   // 3 MiB that do not compress: a probe POST, then a chunked upload.
   await f.commit(clone, "blob.bin", randomBytes(3 * 1024 * 1024));
@@ -1177,6 +1194,7 @@ test("P11: an early counted 413 reaches real git as HTTP 413 within the hard 15 
   assert.ok(result.ms < GIT_BOUND_MS, `${result.ms} ms`);
   assert.match(result.stderr, /HTTP 413/);
   assert.doesNotMatch(result.stderr, RESET);
+  assertWholeAtGit(hop.exchanges().at(-1)!.down, 413, "too-large");
   assert.equal(await f.bareRef("refs/heads/t2"), "");
   assert.ok(
     !receivePacks(f.fake).some(
@@ -1226,13 +1244,53 @@ test("P12: a ticket dropped after the probe POST gives the main POST an early 40
     ),
     "GitHub saw no main POST",
   );
-  // The main POST was answered by the edge's ticket 401, whole, at its head.
+  // The main POST was answered by the edge's ticket 401, whole at git: its
+  // whole marked body came through the hop git reads from.
   const answers = hop.responses().map((one) => statusOf(one.head));
   assert.equal(answers.at(-1), 401);
+  assertWholeAtGit(hop.exchanges().at(-1)!.down, 401, "ticket");
   await vi.waitFor(() => assert.equal(f.inFlight(), 0), {
     timeout: LINGER_MS + 1_000,
   });
-}, 60_000);
+  // D19a: a fresh push from the same clone, no step in between, asks the
+  // helper for a new ticket and lands the ref. (Eviction and expiry fail the
+  // same `tickets.check`, gitPush.ts, into the same `refuse("ticket")`,
+  // gitPushRoute.ts; the stubbed-clock TTL case is gitPushRoute.test.ts's
+  // E-ticket D19 test.)
+  const gets = f.helperCalls().filter((call) => call === "get").length;
+  const again = await f.git(clone, ["push", "origin", "HEAD:refs/heads/t2"]);
+  assert.equal(again.code, 0, again.stderr);
+  assert.ok(again.ms < GIT_BOUND_MS, `${again.ms} ms`);
+  assert.ok(
+    f.helperCalls().filter((call) => call === "get").length > gets,
+    "a new ticket from the helper",
+  );
+  assert.equal(
+    await f.bareRef("refs/heads/t2"),
+    (await f.gitOk(clone, ["rev-parse", "HEAD"])).trim(),
+  );
+  await vi.waitFor(() => assert.equal(f.inFlight(), 0), {
+    timeout: LINGER_MS + 1_000,
+  });
+}, 90_000);
+
+/**
+ * An early local answer as git received it through the hop: `status`, a
+ * Content-Length head whose every body byte arrived, and exactly the
+ * refusal's fixed marked text (F025).
+ */
+function assertWholeAtGit(
+  down: Buffer,
+  status: number,
+  code: Parameters<typeof gitPushRefusal>[0],
+): void {
+  const answer = splitResponse(down);
+  assert.ok(answer, "an answer at git");
+  assert.equal(answer.status, status);
+  const length = Number(answer.field("content-length"));
+  assert.equal(answer.body.length, length, "every body byte reached git");
+  assert.equal(answer.body.toString("utf8"), gitPushRefusal(code).body);
+}
 
 /**
  * GitHub's early 403 on git's chunked main POST, once 1 MiB of it arrived:
@@ -1304,10 +1362,12 @@ test("P13: GitHub's early chunked 403 on a 3 MiB push reaches real git whole wit
   });
 }, 60_000);
 
-test("P14 (D-9): a close-delimited early 403 reaches real git byte-identical, no reset, within 15 s; the edge's FIN follows GitHub's EOF; destroyed by the drain bound", async (ctx) => {
+test("P14 (D-9): a close-delimited early 403 reaches real git byte-identical, no reset, within 15 s; the edge's FIN follows GitHub's EOF; the connection is destroyed by the drain bound, not by git's close", async (ctx) => {
   if (gitSkip) return ctx.skip(gitSkip);
   const f = await setUp();
-  const hop = await startHop(f.relay.port);
+  // git's own FIN and close stop at the hop (F027), so neither ends the
+  // relay's side: only a drain bound can end the edge connection.
+  const hop = await startHop(f.relay.port, { holdClientEnd: true });
   f.configure(hop.port);
   const early = answerEarly(f, "close");
   const clone = await f.clone();
@@ -1339,23 +1399,28 @@ test("P14 (D-9): a close-delimited early 403 reaches real git byte-identical, no
   const eof = at("upstream-eof");
   const fin = at("fin");
   const whole = at("whole");
-  // Closed by either side, or destroyed by the edge's drain: the slot's
-  // release stamps the connection's end.
+  const destroyed = at("destroy");
   const released = at("release");
   assert.ok(eof !== undefined && fin !== undefined, "eof and fin stamped");
   assert.ok(fin >= eof, `FIN ${fin} before GitHub's EOF ${eof}`);
   assert.ok(whole !== undefined && released !== undefined);
   assert.ok(whole >= fin, "the FIN is the close-delimited answer's framing");
+  // With git's close withheld, the first drain bound to fire ends it: the
+  // relay destroys git's side, and with it the edge's, 500 ms after the
+  // edge's FIN (pushTunnel.ts DESTROY_AFTER_END_MS), ahead of the edge's own
+  // close-delimited drain (2 s, then 500 ms; gitPushRoute.test.ts E-close
+  // proves that one). Never an eventual close: within the bound, not after.
+  assert.equal(destroyed, undefined, "ended by the relay's bound first");
   assert.ok(
-    released - whole <= LINGER_MS + 500,
-    `released ${Math.round(released - whole)} ms after whole`,
+    released - fin >= 500 - 20 && released - fin <= 500 + 250,
+    `released ${Math.round(released - fin)} ms after the FIN`,
   );
 }, 60_000);
 
 /** One pkt-line's bytes. */
 const pktBytes = (text: string) => Buffer.from(pkt(text), "latin1");
 
-test("D12: at a real receive-pack, a malformed chunk line, a chunked upload cut by git's FIN and a short Content-Length body apply no ref; the same body whole does", async (ctx) => {
+test("D12: at a real receive-pack, a whole valid pack behind a malformed chunk line (400), with no last chunk before git's FIN (502) or one byte short of its Content-Length (502) applies no ref; the same body whole lands its ref, also with git's FIN right after it (D17)", async (ctx) => {
   if (gitSkip) return ctx.skip(gitSkip);
   const f = await setUp();
   const hop = await startHop(f.relay.port);
@@ -1397,7 +1462,6 @@ test("D12: at a real receive-pack, a malformed chunk line, a chunked upload cut 
         `Accept: application/x-git-receive-pack-result\r\n${framing}\r\n\r\n`,
       "latin1",
     );
-  const MIB = 1024 * 1024;
   const chunked = (bytes: Buffer) => chunkedBody(bytes, [64 * 1024]);
   const noLast = (framed: Buffer) => framed.subarray(0, framed.length - 5);
   /**
@@ -1426,60 +1490,56 @@ test("D12: at a real receive-pack, a malformed chunk line, a chunked upload cut 
   const cases: {
     ref: string;
     bytes: Buffer;
-    finish: "end" | "destroy";
+    status: number;
     bad?: number;
   }[] = [];
-  // (a) a malformed chunk-size line after 1 MiB of whole chunks.
+  // Every case carries the whole valid pack, so only the gateway's framing
+  // decision keeps receive-pack from applying it (the fake never ends its
+  // input for a cut request).
+  // (a) a malformed chunk-size line where the last chunk belongs.
   const a = bodyFor("d12a");
-  const aPrefix = Buffer.concat([
-    head("Transfer-Encoding: chunked"),
-    noLast(chunked(a.subarray(0, MIB))),
-  ]);
+  const aBody = noLast(chunked(a));
   cases.push({
     ref: "d12a",
     bytes: Buffer.concat([
-      aPrefix,
-      Buffer.from("zz\r\n"),
-      a.subarray(MIB, MIB + 4096),
+      head("Transfer-Encoding: chunked"),
+      aBody,
+      Buffer.from("zz\r\n0\r\n\r\n"),
     ]),
-    finish: "end",
-    bad: aPrefix.length - head("Transfer-Encoding: chunked").length,
+    status: 400,
+    bad: aBody.length,
   });
-  // (b) git's FIN after 1 MiB of whole chunks, no last chunk.
+  // (b) git's FIN after every chunk but the last.
   const b = bodyFor("d12b");
   cases.push({
     ref: "d12b",
     bytes: Buffer.concat([
       head("Transfer-Encoding: chunked"),
-      noLast(chunked(b.subarray(0, MIB))),
+      noLast(chunked(b)),
     ]),
-    finish: "end",
+    status: 502,
   });
-  // (c) Content-Length for the whole body, half of it sent, then gone.
+  // (c) a Content-Length one byte over the whole body, then git's FIN.
   const c = bodyFor("d12c");
   cases.push({
     ref: "d12c",
-    bytes: Buffer.concat([
-      head(`Content-Length: ${c.length}`),
-      c.subarray(0, c.length >> 1),
-    ]),
-    finish: "destroy",
+    bytes: Buffer.concat([head(`Content-Length: ${c.length + 1}`), c]),
+    status: 502,
   });
   for (const one of cases) {
-    const outcome = await send(one.bytes, one.finish);
+    // As git does for (a): wait for the answer. (b, c) FIN at once.
+    const outcome = await send(
+      one.bytes,
+      one.status === 400 ? "answer" : "end",
+    );
     assert.ok(
       outcome.ms < GIT_BOUND_MS,
       `${one.ref}: ${Math.round(outcome.ms)} ms`,
     );
-    // Cut, or a gateway refusal: the edge's 400 for the bad line, or the
-    // relay's 502 once the edge dropped a client that ended mid-body;
-    // never GitHub's answer.
-    assert.ok(
-      outcome.status === undefined ||
-        ([400, 502].includes(outcome.status) &&
-          outcome.text.includes(GATEWAY_REFUSAL_MARKER)),
-      `${one.ref}: ${outcome.status}`,
-    );
+    // The edge's 400 for the bad line before any answer (D12); the relay's
+    // 502 once the edge dropped a message that never ended. Never GitHub's.
+    assert.equal(outcome.status, one.status, one.ref);
+    assert.ok(outcome.text.includes(GATEWAY_REFUSAL_MARKER), one.ref);
     const seen = receivePacks(f.fake).at(-1)!;
     assert.equal(seen.complete, false, one.ref);
     if (one.bad !== undefined)
@@ -1487,31 +1547,31 @@ test("D12: at a real receive-pack, a malformed chunk line, a chunked upload cut 
         (seen.rawBodyLength ?? 0) <= one.bad,
         `${one.ref}: the bad line went upstream`,
       );
-    // receive-pack reports an unpack error in its report-status and may
-    // still exit 0: the bare repository's ref is the oracle.
+    // receive-pack was killed at the cut, never given an end of input.
+    assert.notEqual(f.fake.receivePackExits.at(-1), 0, one.ref);
     assert.equal(
       await f.bareRef(`refs/heads/${one.ref}`, REPO_OTHER),
       "",
       one.ref,
     );
   }
-  // The oracle works: the same body whole lands its ref.
-  const whole = await send(
-    Buffer.concat([
-      head("Transfer-Encoding: chunked"),
-      chunked(bodyFor("d12w")),
-    ]),
-    "answer",
-  );
-  assert.equal(whole.status, 200);
-  assert.equal(f.fake.receivePackExits.at(-1), 0);
-  assert.equal(await f.bareRef("refs/heads/d12w", REPO_OTHER), oid);
-  for (const one of cases)
-    assert.equal(
-      await f.bareRef(`refs/heads/${one.ref}`, REPO_OTHER),
-      "",
-      one.ref,
+  // The oracle works: the same body whole lands its ref, waiting for the
+  // answer as git does, and with git's FIN right after its last byte (D17).
+  for (const [ref, finish] of [
+    ["d12w", "answer"],
+    ["d12f", "end"],
+  ] as const) {
+    const whole = await send(
+      Buffer.concat([
+        head("Transfer-Encoding: chunked"),
+        chunked(bodyFor(ref)),
+      ]),
+      finish,
     );
+    assert.equal(whole.status, 200, ref);
+    assert.equal(f.fake.receivePackExits.at(-1), 0, ref);
+    assert.equal(await f.bareRef(`refs/heads/${ref}`, REPO_OTHER), oid, ref);
+  }
   await vi.waitFor(() => assert.equal(f.inFlight(), 0), {
     timeout: LINGER_MS + 1_000,
   });
@@ -1632,11 +1692,24 @@ function useFixtureGit(f: Fixture): void {
   // The read path to the fake is https; every https://github.com/ goes there,
   // never through a proxy or another CA this process may carry.
   vi.stubEnv("GIT_ALLOW_PROTOCOL", "file:http:https");
+  // Fail closed (D20): with https allowed, every https://github.com/ URL,
+  // a push whose pushInsteadOf regressed included, is rewritten to the
+  // fake's loopback port and resolved to 127.0.0.1, never to github.com.
+  const readPort = f.fake.endpoint.connect.port;
+  f.configure(f.relay.port, true, readPort);
+  const config = readFileSync(f.env.GIT_CONFIG_GLOBAL!, "utf8");
+  assert.ok(
+    config.includes(`[url "https://github.com:${readPort}/"]`) &&
+      config.includes("\tinsteadOf = https://github.com/") &&
+      config.includes(`curloptResolve = github.com:${readPort}:127.0.0.1`),
+    "V5's https is pinned to loopback",
+  );
   // A GitHub config whose API is a closed local port: providers resolve, and
-  // a pull-request lookup fails at once instead of leaving the machine.
+  // a pull-request lookup fails at once instead of leaving the machine. Its
+  // token is generated here, in memory only.
   const apiBaseUrl = "http://127.0.0.1:9";
   vi.mocked(getGithubConfigIfAvailable).mockReturnValue({
-    token: "v5-not-a-token",
+    token: randomBytes(16).toString("hex"),
     apiBaseUrl,
   });
 }

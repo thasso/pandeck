@@ -609,8 +609,10 @@ export async function startGithubFake(): Promise<GithubFake> {
   };
   /**
    * `streamReceivePack`: receive-pack fed as the body arrives, its output
-   * answered once both end. A cut body ends its input at the cut. Refused
-   * pushes return undefined and take the default path.
+   * answered once both end. A request cut before its message end kills
+   * receive-pack: it never sees an EOF the client did not send, so a whole
+   * pack in a cut request applies no ref (F021). Refused pushes return
+   * undefined and take the default path.
    */
   const streamedReceivePack = (
     req: IncomingMessage,
@@ -629,9 +631,9 @@ export async function startGithubFake(): Promise<GithubFake> {
     child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
     child.stdin.on("error", () => {});
     req.pipe(child.stdin);
-    // A cut upload: the pack ends where the bytes stopped.
+    // A cut upload: no synthetic end of input, whatever was forwarded.
     req.once("close", () => {
-      if (!child.stdin.writableEnded) child.stdin.end();
+      if (!req.complete) child.kill("SIGKILL");
     });
     child.on("close", (code) => {
       fake.receivePackExits.push(code);

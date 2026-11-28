@@ -67,6 +67,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { loadavg } from "node:os";
@@ -83,6 +84,7 @@ import type {
 import { GATEWAY_REFUSAL_MARKER } from "../../app/server/src/gateway/refusals.ts";
 import { edgeTlsFor } from "../../app/server/src/gateway/x509.ts";
 import { runGitCredential } from "../../app/server/src/relay/gitCredential.ts";
+import { loadInterceptCa } from "../../app/server/src/relay/interceptCa.ts";
 import { enrollRelay, startRelay } from "../../app/server/src/relay/relay.ts";
 
 const SUCCESS = "bun-git-push: all checks passed";
@@ -286,6 +288,8 @@ interface Upload {
   payload: number;
   /** Whether a `drain` listener is attached now (J-3). */
   waitingDrain: boolean;
+  /** `write()` calls that returned false: the writer met backpressure. */
+  falseWrites?: number;
 }
 
 /**
@@ -323,9 +327,14 @@ async function writeChunked(
       ]),
     );
     if (!ok) {
+      progress.falseWrites = (progress.falseWrites ?? 0) + 1;
       progress.waitingDrain = true;
       await drained(socket);
       progress.waitingDrain = false;
+    } else {
+      // Read while writing (F019): a peer that drains at full speed never
+      // returns false, and the answer must still be seen mid-upload.
+      await new Promise<void>((done) => setImmediate(done));
     }
   }
   if (left === 0 && options.last !== false && !socket.destroyed)
@@ -612,27 +621,53 @@ async function roleFake(): Promise<void> {
     });
   }
 
-  /** J-1's sink: reads `quantumBytes`, pauses `pauseMs`, repeats; hashes all. */
+  /**
+   * J-1's sink: pauses `pauseMs` for every whole `quantumBytes` read, however
+   * the runtime batches its reads (one event of k quanta pauses k × `pauseMs`);
+   * hashes all and answers `<sha256> <total> <pauses> <pausedMs>` at the
+   * client's FIN, `pausedMs` being the pauses' measured length.
+   */
   const sinks = new Set<net.Server>();
   const startSink = async (quantumBytes: number, pauseMs: number) => {
-    const sink = net.createServer((socket) => {
+    // Half-open: it answers after its last pause, past the client's FIN.
+    const sink = net.createServer({ allowHalfOpen: true }, (socket) => {
       const hash = createHash("sha256");
       let total = 0;
       let quantum = 0;
+      let pauses = 0;
+      let pausedMs = 0;
+      /** The running pause: Bun 1.4.2 emits `end` on a paused socket. */
+      let pausing: Promise<void> = Promise.resolve();
       socket.on("error", () => {});
       socket.on("data", (data: Buffer) => {
         hash.update(data);
         total += data.length;
         quantum += data.length;
         emit({ ev: "sink", total });
-        if (quantum >= quantumBytes) {
-          quantum = 0;
+        const due = Math.floor(quantum / quantumBytes);
+        if (due > 0) {
+          quantum -= due * quantumBytes;
+          pauses += due;
           socket.pause();
-          setTimeout(() => socket.resume(), pauseMs);
+          const pausedAt = now();
+          const pause = new Promise<void>((done) =>
+            setTimeout(() => {
+              pausedMs += now() - pausedAt;
+              socket.resume();
+              done();
+            }, due * pauseMs),
+          );
+          pausing = Promise.all([pausing, pause]).then(() => {});
         }
       });
       socket.on("end", () => {
-        socket.end(`${hash.digest("hex")} ${total}\n`);
+        // Answer only once the last pause is over, as Node's paused socket
+        // would: an answer inside it let a body beat the pacing floor.
+        void pausing.then(() =>
+          socket.end(
+            `${hash.digest("hex")} ${total} ${pauses} ${pausedMs.toFixed(1)}\n`,
+          ),
+        );
       });
     });
     sinks.add(sink);
@@ -681,7 +716,7 @@ async function roleFake(): Promise<void> {
  * github.com's OAuth exchange and api.github.com's `/user`, enough for the
  * in-process vault's connect; the token it issues is this process's alone.
  */
-async function oauthStandIn(accessToken: string) {
+async function oauthStandIn(accessToken: string, refreshToken: string) {
   const material = edgeTlsFor(["github.com", "api.github.com"], undefined);
   const server = https.createServer(
     { key: material.serverKeyPem, cert: material.serverCertPem },
@@ -697,7 +732,7 @@ async function oauthStandIn(accessToken: string) {
               token_type: "bearer",
               scope: "",
               expires_in: 28_800,
-              refresh_token: `fake-gh-refresh-${randomBytes(8).toString("hex")}`,
+              refresh_token: refreshToken,
               refresh_token_expires_in: 15_638_400,
             }),
           );
@@ -733,11 +768,30 @@ async function roleEdge(dir: string): Promise<void> {
   /** Debug stamps: names, counts and times, never request text. */
   const events: (GitPushEvent & { epoch: number })[] = [];
   const lines: { at: number; line: string }[] = [];
+  /**
+   * Every credential this edge holds, generated here in memory (F029) and
+   * never sent to the orchestrator: `privacy` answers counts only (F030).
+   */
+  const secrets = {
+    accessToken: randomBytes(20).toString("hex"),
+    refreshToken: randomBytes(20).toString("hex"),
+    clientSecret: randomBytes(20).toString("hex"),
+    code: randomBytes(10).toString("hex"),
+  };
+  let edgeStateDir = "";
+  let requests:
+    | {
+        since(...args: [string, undefined, number, number]): {
+          records: unknown[];
+        };
+      }
+    | undefined;
   const emit = serveControl({
     start: async (message) => {
-      const accessToken = `fake-gh-user-access-${randomBytes(12).toString("hex")}`;
-      const oauth = await oauthStandIn(accessToken);
+      const { accessToken } = secrets;
+      const oauth = await oauthStandIn(accessToken, secrets.refreshToken);
       const stateDir = mkdtempSync(join(dir, "edge-"));
+      edgeStateDir = stateDir;
       const fake = message.fake as { port: number; ca: string };
       const gateway = await startGateway({
         stateDir,
@@ -747,7 +801,7 @@ async function roleEdge(dir: string): Promise<void> {
           github: {
             appId: 4242,
             clientId: "fake-github-client-id",
-            clientSecret: "fake-github-client-secret",
+            clientSecret: secrets.clientSecret,
             sign: () => Buffer.alloc(0),
           },
         },
@@ -761,9 +815,10 @@ async function roleEdge(dir: string): Promise<void> {
           events.push({ ...event, epoch: performance.timeOrigin + event.at }),
       });
       const clients = gateway.clients!;
+      requests = gateway.requests;
       clients.registry.addUser("u1");
       const connected = await clients.userOperations.connectGithub("u1", {
-        code: "fake-github-auth-code",
+        code: secrets.code,
         redirectUri: "https://gateway.example.test/auth/github/callback",
       });
       assert.equal(connected.login, LOGIN);
@@ -788,6 +843,19 @@ async function roleEdge(dir: string): Promise<void> {
       };
     },
     inFlight: () => ({ n: route?.inFlight ?? -1 }),
+    /** F023: the model requests the edge recorded since `since` (epoch ms). */
+    modelRequests: (message) => ({
+      records: (
+        (requests?.since("u1", undefined, 0, 500).records ?? []) as {
+          at: number;
+          host: string;
+          method: string;
+          path: string;
+        }[]
+      )
+        .filter((one) => one.at >= (message.since as number))
+        .map((one) => ({ host: one.host, method: one.method, path: one.path })),
+    }),
     connections: () => ({ connections: route?.connections() ?? [] }),
     events: (message) => ({
       events: events.filter((one) => one.epoch >= (message.since as number)),
@@ -798,6 +866,77 @@ async function roleEdge(dir: string): Promise<void> {
         .map((one) => one.line),
     }),
     allLines: () => ({ lines: lines.map((one) => one.line) }),
+    /**
+     * F030: this edge's own credentials, their `Basic` header and base64
+     * forms, and any `Basic ` prefix, over its log lines, the relay lines
+     * handed in and every file under `work`. Counts only. The one exception
+     * is the vault's own integration record (`accounts/int-…/
+     * integration.json` in this edge's state dir), which stores the refresh
+     * token by contract; it is still scanned for everything else.
+     */
+    privacy: (message) => {
+      const basicValue = Buffer.from(
+        `${LOGIN}:${secrets.accessToken}`,
+      ).toString("base64");
+      const all = [
+        secrets.accessToken,
+        secrets.refreshToken,
+        secrets.clientSecret,
+        secrets.code,
+        basicValue,
+        Buffer.from(secrets.accessToken).toString("base64"),
+        `Basic ${basicValue}`,
+      ];
+      const noRefresh = all.filter((one) => one !== secrets.refreshToken);
+      const hits = (text: string, needles: string[]) =>
+        needles.some((one) => text.includes(one));
+      const relayLines = message.relayLines as string[];
+      const scanned = [...lines.map((one) => one.line), ...relayLines];
+      const lineHits = scanned.filter((line) => hits(line, all)).length;
+      const basicLines = scanned.filter((line) =>
+        line.includes("Basic "),
+      ).length;
+      let files = 0;
+      let fileHits = 0;
+      let exempt = 0;
+      const accounts = join(edgeStateDir, "accounts");
+      const isRecord = (file: string) => {
+        if (edgeStateDir === "" || !file.startsWith(`${accounts}/`))
+          return false;
+        const parts = file.slice(accounts.length + 1).split("/");
+        return (
+          parts.length === 2 &&
+          parts[0]!.startsWith("int-") &&
+          parts[1] === "integration.json"
+        );
+      };
+      for (const file of filesUnder(message.work as string)) {
+        let text = "";
+        try {
+          text = readFileSync(file, "latin1");
+        } catch {
+          continue;
+        }
+        files += 1;
+        const own = isRecord(file);
+        if (own) exempt += 1;
+        if (hits(text, own ? noRefresh : all)) fileHits += 1;
+      }
+      // Nonvacuous: the same matcher finds the Basic form in a line made here.
+      const control =
+        hits(`authorization: Basic ${basicValue}`, all) &&
+        hits(`x ${secrets.refreshToken} x`, all);
+      return {
+        needles: all.length,
+        lines: scanned.length,
+        lineHits,
+        basicLines,
+        files,
+        fileHits,
+        exempt,
+        control,
+      };
+    },
     exit: async () => {
       await close?.();
       setTimeout(() => process.exit(0), 10);
@@ -855,9 +994,14 @@ async function roleRelay(): Promise<void> {
   const lines: { at: number; line: string }[] = [];
   const emit = serveControl({
     start: async (message) => {
+      // F023: production's `--intercept-ca-cert` shape, a CA of its own.
+      const interceptCa = message.intercept
+        ? loadInterceptCa(mkdtempSync(join(message.stateDir as string, "ica-")))
+        : undefined;
       const relay = await startRelay({
         stateDir: message.stateDir as string,
         port: 0,
+        ...(interceptCa ? { interceptCa } : {}),
         socketPath: message.socketPath as string,
         log: (line) => lines.push({ at: now(), line }),
         ...(message.observations
@@ -868,13 +1012,14 @@ async function roleRelay(): Promise<void> {
               modelTimeouts: message.modelTimeouts as {
                 headersTimeout: number;
                 requestTimeout: number;
+                keepAliveTimeout?: number;
                 connectionsCheckingInterval: number;
               },
             }
           : {}),
       });
       close = () => relay.close();
-      return { port: relay.port };
+      return { port: relay.port, interceptCaPem: interceptCa?.certPem };
     },
     connections: (message) => ({
       connections: pushConnections
@@ -897,6 +1042,36 @@ async function roleRelay(): Promise<void> {
         })),
     }),
     allLines: () => ({ lines: lines.map((one) => one.line) }),
+    /**
+     * F032's reference: a natively LISTENING http.Server in this same
+     * runtime, with the timeouts given and the relay's own `clientError`
+     * destroy, answering as the edge does behind the relay: a GET at once,
+     * a POST at once (404) before its body is whole.
+     */
+    reference: async (message) => {
+      const server = http.createServer(
+        message.modelTimeouts as http.ServerOptions,
+        (req, res) => {
+          req.resume();
+          const body = req.method === "GET" ? "answer" : "no";
+          res.writeHead(req.method === "GET" ? 200 : 404, {
+            "content-length": String(body.length),
+          });
+          res.end(body);
+        },
+      );
+      server.on("clientError", (_err, socket) => socket.destroy());
+      await new Promise<void>((done) =>
+        server.listen(0, "127.0.0.1", () => done()),
+      );
+      const closeRelay = close;
+      close = async () => {
+        server.closeAllConnections();
+        await new Promise<void>((done) => server.close(() => done()));
+        await closeRelay?.();
+      };
+      return { port: (server.address() as net.AddressInfo).port };
+    },
     close: async () => {
       const started = now();
       await close?.();
@@ -946,10 +1121,13 @@ const p95 = (values: number[]) => {
 };
 
 /**
- * Samples `children`'s RSS every 20 ms: a 1 s idle median first, then the
- * peak until `stop`, reported as peak minus idle per process.
+ * One RSS baseline per process for a whole run (F024, D18): a 1 s idle
+ * median taken once, after startup and before the first stream, then
+ * sampled every 20 ms until `final`. Every stream, the warm series and the
+ * early cases measure their peak against that same baseline; it is never
+ * re-taken between them, so growth across them counts.
  */
-async function rssWindow(children: Child[]) {
+async function rssBaseline(children: Child[]) {
   const idle: Record<string, number[]> = {};
   for (const child of children) idle[child.name] = [];
   const idleEnd = now() + 1_000;
@@ -959,27 +1137,93 @@ async function rssWindow(children: Child[]) {
   }
   const base: Record<string, number> = {};
   const peak: Record<string, number> = {};
+  const last: Record<string, number> = {};
+  const segments = new Set<Record<string, number>>();
   for (const child of children) {
     base[child.name] = median(idle[child.name]!);
-    peak[child.name] = base[child.name]!;
+    peak[child.name] = last[child.name] = base[child.name]!;
   }
-  const timer = setInterval(() => {
+  const sample = () => {
     for (const child of children)
       try {
-        peak[child.name] = Math.max(peak[child.name]!, rssOf(child.pid));
+        const rss = rssOf(child.pid);
+        last[child.name] = rss;
+        peak[child.name] = Math.max(peak[child.name]!, rss);
+        for (const segment of segments)
+          segment[child.name] = Math.max(segment[child.name] ?? 0, rss);
       } catch {
         // exited
       }
-  }, 20);
+  };
+  const timer = setInterval(sample, 20);
+  const over = (values: Record<string, number>) => {
+    const out: Record<string, number> = {};
+    for (const child of children)
+      out[child.name] =
+        Math.max(values[child.name] ?? base[child.name]!, base[child.name]!) -
+        base[child.name]!;
+    return out;
+  };
   return {
-    stop(): Record<string, number> {
+    baseline: { ...base },
+    /** A stretch of work: its peak over the one baseline. */
+    segment() {
+      const segment: Record<string, number> = {};
+      segments.add(segment);
+      return {
+        stop(): Record<string, number> {
+          sample();
+          segments.delete(segment);
+          return over(segment);
+        },
+      };
+    },
+    /** The run's peak over the baseline and its final residual, per process. */
+    final(): {
+      baselineMiB: Record<string, number>;
+      peakOverMiB: Record<string, number>;
+      residualMiB: Record<string, number>;
+      peakOver: Record<string, number>;
+    } {
+      sample();
       clearInterval(timer);
-      const over: Record<string, number> = {};
+      const peakOver = over(peak);
+      const mib = (values: Record<string, number>) =>
+        Object.fromEntries(
+          Object.entries(values).map(([k, v]) => [k, +(v / MIB).toFixed(1)]),
+        );
+      const residual: Record<string, number> = {};
       for (const child of children)
-        over[child.name] = peak[child.name]! - base[child.name]!;
-      return over;
+        residual[child.name] = last[child.name]! - base[child.name]!;
+      return {
+        baselineMiB: mib(base),
+        peakOverMiB: mib(peakOver),
+        residualMiB: mib(residual),
+        peakOver,
+      };
     },
   };
+}
+type RssBaseline = Awaited<ReturnType<typeof rssBaseline>>;
+
+const mibOf = (values: Record<string, number>) =>
+  Object.fromEntries(
+    Object.entries(values).map(([k, v]) => [k, +(v / MIB).toFixed(1)]),
+  );
+
+/** Ends a stack's one-baseline window: peak − baseline ≤ 64 MiB each. */
+function rssFinal(name: string, s: Stack): void {
+  const final = s.rss!.final();
+  for (const [proc, over] of Object.entries(final.peakOver))
+    check(
+      over <= RSS_LIMIT,
+      `rss ${name}: ${proc} peak ${(over / MIB).toFixed(1)} MiB over its run baseline`,
+    );
+  note(`rss-${name}`, {
+    baselineMiB: final.baselineMiB,
+    peakOverMiB: final.peakOverMiB,
+    residualMiB: final.residualMiB,
+  });
 }
 
 // --- main: the stack --------------------------------------------------------
@@ -992,6 +1236,12 @@ interface Stack {
   authSha: string;
   edgeStateDir: string;
   relayDir: string;
+  /** The fake's listening port: the edge upstream's peer (J-3). */
+  fakePort: number;
+  /** Set once per stack before its first stream (F024). */
+  rss?: RssBaseline;
+  /** The relay's interception CA certificate, when it intercepts (F023). */
+  interceptCaPem?: string;
 }
 
 const report: Record<string, unknown> = {};
@@ -1131,12 +1381,18 @@ interface RawResult {
   upload: Upload;
   /** Payload written when the first answer byte came. */
   sentAtAnswer: number;
+  /** The upload was still open (not stopped) when the first answer byte came. */
+  uploadOpenAtAnswer: boolean | undefined;
 }
+
+/** A flood's length: never reached; it ends at the relay's FIN. */
+const FLOOD_BYTES = 64 * 1024 * MIB;
 
 /**
  * One raw push through the relay: a race-free chunked body of `bytes`
- * (seeded), kept flowing until the relay ends our side (a flood) when
- * `flood`. Resolves at the socket's close, or rejects past `ms`.
+ * (seeded). With `flood` it never sends its last chunk and keeps writing
+ * until the relay ends our side (S2). Resolves at the socket's close, or
+ * rejects past `ms`.
  */
 async function rawPush(
   s: Stack,
@@ -1149,6 +1405,11 @@ async function rawPush(
     abortAfter?: number;
     ms?: number;
     onStall?: (upload: Upload, socket: net.Socket) => Promise<void>;
+    /**
+     * The fake's received-byte count for this push (F031): a stall needs
+     * STALL_MS with neither the client's nor the fake's count moving.
+     */
+    fakeProgress?: () => Promise<number>;
   } = {},
 ): Promise<RawResult> {
   const socket = net.connect({
@@ -1178,11 +1439,13 @@ async function rawPush(
     error: undefined,
     upload,
     sentAtAnswer: -1,
+    uploadOpenAtAnswer: undefined,
   };
   const chunks: Buffer[] = [];
   socket.on("data", (data: Buffer) => {
     chunks.push(data);
     result.firstAt ??= now();
+    result.uploadOpenAtAnswer ??= result.uploadStopAt === undefined;
     if (result.sentAtAnswer < 0) result.sentAtAnswer = upload.payload;
     if (result.wholeAt === undefined && answerOf(Buffer.concat(chunks))?.whole)
       result.wholeAt = now();
@@ -1208,26 +1471,41 @@ async function rawPush(
   const stopped = () => result.finAt !== undefined || socket.destroyed;
   let stallTimer: ReturnType<typeof setInterval> | undefined;
   if (options.onStall) {
-    let last = -1;
+    let last = "";
     let quietSince = now();
     let reported = false;
+    let polling = false;
     stallTimer = setInterval(() => {
-      const moved = socket.bytesWritten + chunks.length;
-      if (moved !== last) {
-        last = moved;
-        quietSince = now();
-      } else if (!reported && now() - quietSince >= STALL_MS) {
-        reported = true;
-        void options.onStall!(upload, socket);
-      }
+      if (polling || reported) return;
+      polling = true;
+      void (async () => {
+        const atFake = options.fakeProgress
+          ? await options.fakeProgress().catch(() => -1)
+          : 0;
+        const moved = `${socket.bytesWritten}/${chunks.length}/${atFake}`;
+        if (moved !== last) {
+          last = moved;
+          quietSince = now();
+        } else if (!reported && now() - quietSince >= STALL_MS) {
+          reported = true;
+          await options.onStall!(upload, socket);
+        }
+      })().finally(() => (polling = false));
     }, 250);
   }
-  const writing = writeChunked(socket, bytes, options.seed ?? "push", upload, {
-    stop: () =>
-      stopped() ||
-      (options.abortAfter !== undefined &&
-        upload.payload >= options.abortAfter),
-  }).then(() => {
+  const writing = writeChunked(
+    socket,
+    options.flood ? FLOOD_BYTES : bytes,
+    options.seed ?? "push",
+    upload,
+    {
+      stop: () =>
+        stopped() ||
+        (options.abortAfter !== undefined &&
+          upload.payload >= options.abortAfter),
+      last: !options.flood,
+    },
+  ).then(() => {
     result.uploadStopAt = now();
     if (options.abortAfter !== undefined && !socket.destroyed) socket.destroy();
   });
@@ -1290,10 +1568,10 @@ async function slotsFree(s: Stack, ms: number): Promise<number> {
   return ok ? Math.round(now() - started) : -1;
 }
 
+type QueueRow = { local: string; peer: string; recvQ: number; sendQ: number };
+
 /** Namespace-local `ss -tin` queues: ports and queue sizes only (J-3). */
-async function ssQueues(): Promise<
-  { local: string; peer: string; recvQ: number; sendQ: number }[]
-> {
+async function ssQueues(): Promise<QueueRow[]> {
   const text = await new Promise<string>((done) =>
     execFile("ss", ["-tn", "state", "established"], (err, stdout) =>
       done(err ? "" : stdout),
@@ -1312,11 +1590,141 @@ async function ssQueues(): Promise<
     }));
 }
 
+type DrainState = { writableNeedDrain: boolean; writableLength: number };
+
+/**
+ * J-3's verdict, per socket (F022): a socket "lost drain" when it needs a
+ * drain with bytes queued while ITS OWN kernel rows (local or peer port
+ * equal to its port) exist and all show Send-Q and Recv-Q 0. The edge's
+ * upstream is matched by the fake's listening port (its peer), as the edge
+ * reports no local port; with more than one live upstream those rows are
+ * shared and the verdict for them is withheld (`ambiguous`), never guessed.
+ */
+function classifyStall(input: {
+  client: DrainState & { port: number | undefined };
+  relaySockets: (DrainState & { localPort: number })[];
+  upstreams: DrainState[];
+  fakePort: number;
+  queues: QueueRow[];
+}): { lost: string[]; ambiguous: boolean } {
+  const rowsOf = (port: number | undefined) =>
+    port === undefined
+      ? []
+      : input.queues.filter(
+          (one) => one.local === `:${port}` || one.peer === `:${port}`,
+        );
+  const lost = (state: DrainState, rows: QueueRow[]) =>
+    state.writableNeedDrain &&
+    state.writableLength > 0 &&
+    rows.length > 0 &&
+    rows.every((one) => one.sendQ === 0 && one.recvQ === 0);
+  const found: string[] = [];
+  if (lost(input.client, rowsOf(input.client.port))) found.push("client");
+  input.relaySockets.forEach((one, i) => {
+    if (lost(one, rowsOf(one.localPort))) found.push(`relay${i}`);
+  });
+  const ambiguous = input.upstreams.length > 1;
+  if (!ambiguous)
+    input.upstreams.forEach((one, i) => {
+      if (lost(one, rowsOf(input.fakePort))) found.push(`upstream${i}`);
+    });
+  return { lost: found, ambiguous };
+}
+
+/**
+ * The classifier's own positive and negative cases (F022), synthetic rows
+ * only; a wrong verdict is a harness defect. Case "unrelatedBusy" is the
+ * one the old namespace-wide check got wrong (a busy unrelated socket hid a
+ * lost upstream drain).
+ */
+function classifyStallSelfCheck(): Message {
+  const need = { writableNeedDrain: true, writableLength: 4096 };
+  const calm = { writableNeedDrain: false, writableLength: 0 };
+  const row = (local: number, peer: number, sendQ = 0, recvQ = 0) => ({
+    local: `:${local}`,
+    peer: `:${peer}`,
+    sendQ,
+    recvQ,
+  });
+  const base = {
+    client: { ...calm, port: 5001 },
+    relaySockets: [],
+    fakePort: 7000,
+  };
+  const cases: {
+    name: string;
+    input: Parameters<typeof classifyStall>[0];
+    want: string[];
+  }[] = [
+    {
+      name: "upstreamLost",
+      input: {
+        ...base,
+        upstreams: [need],
+        queues: [row(6001, 7000), row(7000, 6001)],
+      },
+      want: ["upstream0"],
+    },
+    {
+      name: "unrelatedBusy",
+      input: {
+        ...base,
+        upstreams: [need],
+        queues: [row(6001, 7000), row(7000, 6001), row(5001, 4000, 900_000)],
+      },
+      want: ["upstream0"],
+    },
+    {
+      name: "upstreamKernelFull",
+      input: {
+        ...base,
+        upstreams: [need],
+        queues: [row(6001, 7000, 2_500_000), row(7000, 6001, 0, 6_000_000)],
+      },
+      want: [],
+    },
+    {
+      name: "upstreamNoDrainNeeded",
+      input: {
+        ...base,
+        upstreams: [calm],
+        queues: [row(6001, 7000), row(7000, 6001)],
+      },
+      want: [],
+    },
+    {
+      name: "noRows",
+      input: { ...base, upstreams: [need], queues: [] },
+      want: [],
+    },
+    {
+      name: "clientLostRelayFull",
+      input: {
+        client: { ...need, port: 5001 },
+        relaySockets: [{ ...need, localPort: 5500 }],
+        upstreams: [],
+        fakePort: 7000,
+        queues: [row(5001, 4000), row(4000, 5001), row(5500, 443, 300_000)],
+      },
+      want: ["client"],
+    },
+  ];
+  const results = cases.map((one) => {
+    const got = classifyStall(one.input).lost;
+    return {
+      name: one.name,
+      want: one.want,
+      got,
+      ok: JSON.stringify(got) === JSON.stringify(one.want),
+    };
+  });
+  return { cases: results, ok: results.every((one) => one.ok) };
+}
+
 /**
  * J-3's discriminator on a stall: counts only, at the client, the relay's
- * edge-side tunnel socket and the edge's upstream socket, with kernel
- * queues. "Bun lost drain" is any of them needing a drain with bytes
- * queued while its kernel Send-Q and the peer's Recv-Q are 0.
+ * edge-side tunnel sockets and the edge's upstream socket, with their own
+ * kernel queue rows (`classifyStall`).
  */
 async function discriminate(
   s: Stack,
@@ -1332,37 +1740,22 @@ async function discriminate(
   }[];
   const edgeConnections = (await s.edge.ask("connections"))
     .connections as Message[];
-  const queueOf = (port: number | undefined) =>
-    queues.filter((one) => one.local === `:${port}` || one.peer === `:${port}`);
-  const lost = (
-    state: { writableNeedDrain: boolean; writableLength: number },
-    port?: number,
-  ) => {
-    if (!state.writableNeedDrain || state.writableLength <= 0) return false;
-    const rows = queueOf(port);
-    return (
-      rows.length > 0 && rows.every((one) => one.sendQ === 0 && one.recvQ === 0)
-    );
-  };
   const client = {
     writableNeedDrain: socket.writableNeedDrain,
     writableLength: socket.writableLength,
     bytesWritten: socket.bytesWritten,
     drainListener: upload.waitingDrain,
   };
-  const verdict =
-    lost(client, socket.localPort) ||
-    relaySockets.some((one) => lost(one, one.localPort)) ||
-    edgeConnections.some((one) => {
-      const up = one.upstream as
-        { writableNeedDrain: boolean; writableLength: number } | undefined;
-      return (
-        up !== undefined &&
-        up.writableNeedDrain &&
-        up.writableLength > 0 &&
-        queues.every((q) => q.sendQ === 0 && q.recvQ === 0)
-      );
-    });
+  const upstreams = edgeConnections
+    .map((one) => one.upstream as DrainState | undefined)
+    .filter((one): one is DrainState => one !== undefined);
+  const verdict = classifyStall({
+    client: { ...client, port: socket.localPort },
+    relaySockets,
+    upstreams,
+    fakePort: s.fakePort,
+    queues,
+  });
   return {
     client,
     relaySockets,
@@ -1374,7 +1767,9 @@ async function discriminate(
       sendQ: one.sendQ,
     })),
     lag: await eventLoopLag(),
-    bunLostDrain: verdict,
+    lostAt: verdict.lost,
+    upstreamAmbiguous: verdict.ambiguous,
+    bunLostDrain: verdict.lost.length > 0,
   };
 }
 
@@ -1389,7 +1784,11 @@ async function eventLoopLag(): Promise<number> {
 /**
  * J-1 Full: `bodies` chunked bodies of `size`, each over a fresh
  * connection to the fake's pausing sink (`pauseMs` per `quantum` read),
- * written race-free; raw sha256 parity and ≤ `boundMs` each.
+ * written race-free; raw sha256 parity and ≤ `boundMs` each. Each body must
+ * also meet the pacing floor (F018): the sink paused exactly
+ * ⌊raw bytes / quantum⌋ times, its measured pauses add up to that many
+ * `pauseMs`, and the body took no less; one below it means the sink did
+ * not pace, a harness defect.
  */
 async function selftest(
   fake: Child,
@@ -1410,6 +1809,10 @@ async function selftest(
   const times: number[] = [];
   let failed = 0;
   let stalled = 0;
+  let belowFloor = 0;
+  let falseWrites = 0;
+  let floorMs = 0;
+  let minPausedMs = Number.POSITIVE_INFINITY;
   for (let i = 0; i < options.bodies; i++) {
     const socket = net.connect({
       port,
@@ -1428,6 +1831,7 @@ async function selftest(
       rawBytes: 0,
       payload: 0,
       waitingDrain: false,
+      falseWrites: 0,
     };
     let lastProgress = now();
     let lastBytes = 0;
@@ -1464,7 +1868,21 @@ async function selftest(
     await closed;
     const ms = now() - started;
     times.push(ms);
-    const [digest, total] = answer.trim().split(" ");
+    const [digest, total, pauses, paused] = answer.trim().split(" ");
+    const due = Math.floor(upload.rawBytes / options.quantum);
+    floorMs = due * options.pauseMs;
+    // The sink paced: every due quantum paused, the measured pauses add up
+    // to the floor, and the body (answered only after the last pause) took
+    // no less; a timer never fires early by more than its clock's rounding.
+    const pausedMs = Number(paused);
+    minPausedMs = Math.min(minPausedMs, pausedMs);
+    if (
+      Number(pauses) !== due ||
+      !(pausedMs + 2 >= floorMs) ||
+      ms + 2 < floorMs
+    )
+      belowFloor += 1;
+    falseWrites += upload.falseWrites ?? 0;
     if (
       digest !== upload.rawSha ||
       Number(total) !== upload.rawBytes ||
@@ -1477,6 +1895,10 @@ async function selftest(
     completed: times.length,
     failed,
     stalled,
+    floorMs,
+    minPausedMs: Number.isFinite(minPausedMs) ? +minPausedMs.toFixed(1) : null,
+    belowFloor,
+    falseWrites,
     maxMs: Math.round(Math.max(0, ...times)),
     medianMs: Math.round(median(times)),
   };
@@ -1509,6 +1931,7 @@ async function oldRawPost(
     raw.update(part);
     upload.rawBytes += part.length;
     const ok = socket.write(part);
+    if (!ok) upload.falseWrites = (upload.falseWrites ?? 0) + 1;
     await new Promise<void>((done) => setImmediate(done));
     if (!ok && !closed && !socket.destroyed)
       await new Promise<void>((done) => {
@@ -1536,7 +1959,7 @@ async function phaseStreaming(s: Stack, fake: Child, sizes: Sizes) {
   for (let i = 0; i < sizes.streams; i++) {
     const ticket = await ticketFor(s, "sink");
     const from = await fakeCount(fake);
-    const window = await rssWindow([s.relay, s.edge]);
+    const window = s.rss!.segment();
     const result = await rawPush(s, "sink", ticket, sizes.streamBytes, {
       seed: `stream-${i}`,
       ms: 300_000,
@@ -1555,18 +1978,18 @@ async function phaseStreaming(s: Stack, fake: Child, sizes: Sizes) {
     check(ok, `stream ${i}: parity or status (${result.status})`);
     check(
       (over.relay ?? 0) <= RSS_LIMIT,
-      `stream ${i}: relay RSS over idle ${over.relay}`,
+      `stream ${i}: relay RSS over the run baseline ${over.relay}`,
     );
     check(
       (over.edge ?? 0) <= RSS_LIMIT,
-      `stream ${i}: edge RSS over idle ${over.edge}`,
+      `stream ${i}: edge RSS over the run baseline ${over.edge}`,
     );
     runs.push({
       ms: Math.round(now() - result.startAt),
       rawParity: record?.rawSha === result.upload.rawSha,
       payloadParity: record?.payloadSha === result.upload.payloadSha,
       framing: record?.te,
-      rssOverIdleMiB: {
+      rssOverBaselineMiB: {
         relay: +((over.relay ?? 0) / MIB).toFixed(1),
         edge: +((over.edge ?? 0) / MIB).toFixed(1),
       },
@@ -1602,23 +2025,29 @@ async function modelControl(s: Stack): Promise<Message> {
   );
   const refused = await waitFor(async () => heads().includes(421), 3_000);
   socket.destroy();
+  const connected = s.interceptCaPem
+    ? await interceptedRequest(s, s.interceptCaPem)
+    : undefined;
   // CONNECT without interception: closed as at base, never a push.
-  const connect = net.connect({ port: s.relayPort, host: "127.0.0.1" });
-  connect.on("error", () => {});
-  await new Promise<void>((done) => connect.once("connect", done));
+  let connectClosed: boolean | undefined;
   let connectAnswer = "";
-  connect.on(
-    "data",
-    (data: Buffer) => (connectAnswer += data.toString("latin1")),
-  );
-  connect.write(
-    "CONNECT api.example.test:443 HTTP/1.1\r\nHost: api.example.test:443\r\n\r\n",
-  );
-  const connectClosed = await new Promise<boolean>((done) => {
-    connect.once("close", () => done(true));
-    setTimeout(() => done(false), 3_000);
-  });
-  connect.destroy();
+  if (!s.interceptCaPem) {
+    const connect = net.connect({ port: s.relayPort, host: "127.0.0.1" });
+    connect.on("error", () => {});
+    await new Promise<void>((done) => connect.once("connect", done));
+    connect.on(
+      "data",
+      (data: Buffer) => (connectAnswer += data.toString("latin1")),
+    );
+    connect.write(
+      "CONNECT api.example.test:443 HTTP/1.1\r\nHost: api.example.test:443\r\n\r\n",
+    );
+    connectClosed = await new Promise<boolean>((done) => {
+      connect.once("close", () => done(true));
+      setTimeout(() => done(false), 3_000);
+    });
+    connect.destroy();
+  }
   const result = {
     pairServed: first && second,
     firstMs: Math.round(firstMs),
@@ -1630,7 +2059,7 @@ async function modelControl(s: Stack): Promise<Message> {
       .slice(1)
       .map((line) => (/^connection:/i.test(line) ? line : line.split(":")[0]!)),
     raw421: refused,
-    connectClosed,
+    ...(connected ? { intercepted: connected } : { connectClosed }),
     connectPush: /github-git/.test(connectAnswer),
   };
   check(
@@ -1638,8 +2067,111 @@ async function modelControl(s: Stack): Promise<Message> {
     "model keep-alive pair not served within 1 s",
   );
   check(refused, "no raw 421 for a push URL on a model connection");
-  check(connectClosed && !result.connectPush, "CONNECT not closed as at base");
+  if (connected)
+    check(
+      connected.tunnel === 200 &&
+        connected.authorized &&
+        connected.status > 0 &&
+        connected.byEdge,
+      `CONNECT through the interception CA not answered by the edge: ${JSON.stringify(connected)}`,
+    );
+  else
+    check(
+      connectClosed === true && !result.connectPush,
+      "CONNECT not closed as at base",
+    );
   return result;
+}
+
+/**
+ * F023: a CONNECT to an intercepted host through the sniffing listener, TLS
+ * to the relay's interception CA, then one request in the tunnel, read to
+ * close. Routed means the edge's request log holds that GET; a status is
+ * recorded, and whether the body carries the shared refusal marker.
+ */
+async function interceptedRequest(
+  s: Stack,
+  caPem: string,
+): Promise<{
+  tunnel: number;
+  authorized: boolean;
+  status: number;
+  byEdge: boolean;
+  refusalMarker: boolean;
+  edgeRecords: Message[];
+  ms: number;
+}> {
+  const started = now();
+  const since = Date.now() - 1;
+  const socket = net.connect({ port: s.relayPort, host: "127.0.0.1" });
+  socket.on("error", () => {});
+  const out = {
+    tunnel: 0,
+    authorized: false,
+    status: 0,
+    byEdge: false,
+    refusalMarker: false,
+    edgeRecords: [] as Message[],
+    ms: 0,
+  };
+  try {
+    await new Promise<void>((done) => socket.once("connect", done));
+    socket.write(
+      "CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n",
+    );
+    out.tunnel = await new Promise<number>((done) => {
+      let head = Buffer.alloc(0);
+      const onData = (data: Buffer) => {
+        head = Buffer.concat([head, data]);
+        if (head.indexOf("\r\n\r\n") === -1) return;
+        socket.removeListener("data", onData);
+        socket.pause();
+        done(
+          Number(/^HTTP\/1\.1 (\d{3})/.exec(head.toString("latin1"))?.[1] ?? 0),
+        );
+      };
+      socket.on("data", onData);
+      socket.once("close", () => done(0));
+      setTimeout(() => done(0), 3_000);
+    });
+    if (out.tunnel !== 200) return out;
+    const secure = tls.connect({
+      socket,
+      servername: "api.anthropic.com",
+      ca: [caPem],
+    });
+    secure.on("error", () => {});
+    const chunks: Buffer[] = [];
+    secure.on("data", (data: Buffer) => chunks.push(data));
+    const closed = new Promise<void>((done) => {
+      secure.once("close", () => done());
+      setTimeout(done, 5_000);
+    });
+    await new Promise<void>((done) => {
+      secure.once("secureConnect", done);
+      secure.once("close", done);
+    });
+    out.authorized = secure.authorized;
+    secure.write(
+      "GET /v1/models HTTP/1.1\r\nHost: api.anthropic.com\r\nConnection: close\r\n\r\n",
+    );
+    await closed;
+    secure.destroy();
+    const text = Buffer.concat(chunks).toString("latin1");
+    out.status = Number(/^HTTP\/1\.1 (\d{3})/.exec(text)?.[1] ?? 0);
+    // The relay and the edge share one marker text, so "answered by the
+    // edge" is read from the edge's own request log, not from the body.
+    out.refusalMarker = text.includes(GATEWAY_REFUSAL_MARKER);
+    out.edgeRecords = (await s.edge.ask("modelRequests", { since }))
+      .records as Message[];
+    out.byEdge = out.edgeRecords.some(
+      (one) => one.method === "GET" && String(one.path).endsWith("/v1/models"),
+    );
+    return out;
+  } finally {
+    socket.destroy();
+    out.ms = Math.round(now() - started);
+  }
 }
 
 /** 100 warm 32 MiB pushes, each ≤ 5 s, 0 stalls (F011, J-2, J-3). */
@@ -1649,7 +2181,7 @@ async function phaseWarm(s: Stack, fake: Child, sizes: Sizes) {
   const stalls: Message[] = [];
   const models: Message[] = [];
   let parity = 0;
-  const window = await rssWindow([s.relay, s.edge]);
+  const window = s.rss!.segment();
   for (let i = 0; i < sizes.warm; i++) {
     loads.push(loadavg()[0]!);
     const ticket = await ticketFor(s, "sink");
@@ -1662,6 +2194,11 @@ async function phaseWarm(s: Stack, fake: Child, sizes: Sizes) {
         stall = { iteration: i, ...(await discriminate(s, upload, socket)) };
         socket.destroy();
       },
+      fakeProgress: async () =>
+        (await records(fake, from)).reduce(
+          (sum, one) => sum + one.rawBytes + 1,
+          0,
+        ),
     });
     const ms = now() - result.startAt;
     times.push(ms);
@@ -1684,7 +2221,7 @@ async function phaseWarm(s: Stack, fake: Child, sizes: Sizes) {
   check(parity === sizes.warm, `warm: raw parity ${parity}/${sizes.warm}`);
   check(
     (over.relay ?? 0) <= RSS_LIMIT && (over.edge ?? 0) <= RSS_LIMIT,
-    "warm: RSS over idle",
+    "warm: RSS over the run baseline",
   );
   note("warm", {
     n: sizes.warm,
@@ -1696,7 +2233,7 @@ async function phaseWarm(s: Stack, fake: Child, sizes: Sizes) {
     bunLostDrain: stalls.some((one) => one.bunLostDrain === true),
     load1Min: +Math.min(...loads).toFixed(2),
     load1Max: +Math.max(...loads).toFixed(2),
-    rssOverIdleMiB: {
+    rssOverBaselineMiB: {
       relay: +((over.relay ?? 0) / MIB).toFixed(1),
       edge: +((over.edge ?? 0) / MIB).toFixed(1),
     },
@@ -1756,6 +2293,7 @@ async function phaseGithubFirst(s: Stack, fake: Child, sizes: Sizes) {
       const since = now();
       const result = await rawPush(s, mode, ticket, 64 * MIB, {
         seed: `${mode}-${i}`,
+        flood: true,
         ms: 30_000,
       });
       const record = await pushRecord(fake, from);
@@ -1778,11 +2316,16 @@ async function phaseGithubFirst(s: Stack, fake: Child, sizes: Sizes) {
         result.finAt !== undefined && result.wholeAt !== undefined
           ? result.finAt - result.wholeAt
           : Number.POSITIVE_INFINITY;
+      // Under the flood the request never ends (F019): the answer comes
+      // mid-upload and the FIN by the 2 s drain, never at a request end.
       const ok =
         result.status === record?.answerStatus &&
         result.status !== 0 &&
         identical &&
         result.whole &&
+        result.uploadOpenAtAnswer === true &&
+        requestEnd === undefined &&
+        record?.complete !== true &&
         wholeAfterMs <= 1_000 &&
         finAfterWhole >= 0 &&
         finAfterWhole <= 3_000 &&
@@ -1792,7 +2335,7 @@ async function phaseGithubFirst(s: Stack, fake: Child, sizes: Sizes) {
           (result.closeAt ?? 0) >= (result.wholeAt ?? Infinity));
       check(
         ok,
-        `github-first ${mode} #${i}: ${result.status} identical=${identical} whole=${Math.round(wholeAfterMs)} fin=${Math.round(finAfterWhole)} floor=${Math.round((result.finAt ?? 0) - finFloor)} err=${result.error}`,
+        `github-first ${mode} #${i}: ${result.status} identical=${identical} whole=${Math.round(wholeAfterMs)} fin=${Math.round(finAfterWhole)} floor=${Math.round((result.finAt ?? 0) - finFloor)} openAtAnswer=${result.uploadOpenAtAnswer} requestEnded=${requestEnd !== undefined} err=${result.error}`,
       );
       check(
         !(result.status === 413 && record?.answerStatus !== 413),
@@ -1806,6 +2349,8 @@ async function phaseGithubFirst(s: Stack, fake: Child, sizes: Sizes) {
         finAfterWholeMs: Math.round(finAfterWhole),
         finAfterFloorMs: Math.round((result.finAt ?? 0) - finFloor),
         requestEnded: requestEnd !== undefined,
+        uploadOpenAtAnswer: result.uploadOpenAtAnswer ?? null,
+        payloadAtAnswerMiB: +(result.sentAtAnswer / MIB).toFixed(2),
         error: result.error ?? null,
       });
     }
@@ -1847,21 +2392,31 @@ async function phaseGithubFirst(s: Stack, fake: Child, sizes: Sizes) {
 }
 
 /**
- * Local early answers while the client floods: whole ≤ 1 s, the upload
- * stops ≤ `lingerMs` + 1 s after whole, FIN after whole, no reset before
- * whole; the hop's logged answer against the client's receipt (I-4).
+ * Local early answers while the client floods (never its last chunk):
+ * the answer comes while the upload is open, whole ≤ 1 s after the local
+ * decision (F020), the FIN by the 2 s drain (never at once into the upload),
+ * the upload stopped by that FIN, no reset before whole; the edge-whole and
+ * relay-receipt hops to the client ≤ 1 s (I-4). The decision is the edge's
+ * `answer` stamp; a relay-local one (`relay`) has no edge stamp, so the
+ * request's start, never later than the decision, bounds it.
  */
 async function localEarly(
   name: string,
   s: Stack,
   push: () => Promise<RawResult>,
   status: number,
+  decidedBy: "edge" | "relay" = "edge",
 ): Promise<Message> {
   const since = now();
   const result = await push();
   const events = (await s.edge.ask("events", { since }))
     .events as (GitPushEvent & { epoch: number })[];
   const edgeWhole = events.find((one) => one.name === "whole");
+  const edgeAnswer = events.find((one) => one.name === "answer");
+  // Cross-process stamps: 50 ms for the two clocks and the hop.
+  const decisionAt =
+    decidedBy === "edge" ? (edgeAnswer?.epoch ?? Infinity) : result.startAt;
+  const slack = decidedBy === "edge" ? 50 : 0;
   const relayConns = (await s.relay.ask("connections", { since }))
     .connections as EdgeConnection[];
   const relayFirst = relayConns
@@ -1875,22 +2430,45 @@ async function localEarly(
     result.uploadStopAt !== undefined && result.wholeAt !== undefined
       ? result.uploadStopAt - result.wholeAt
       : Infinity;
+  const wholeAfterDecision =
+    result.wholeAt !== undefined ? result.wholeAt - decisionAt : Infinity;
+  const finAfterWhole =
+    result.finAt !== undefined && result.wholeAt !== undefined
+      ? result.finAt - result.wholeAt
+      : Infinity;
+  const edgeToClient =
+    edgeWhole && result.wholeAt !== undefined
+      ? result.wholeAt - edgeWhole.epoch
+      : undefined;
+  const relayToClient =
+    relayFirst !== undefined && result.firstAt !== undefined
+      ? result.firstAt - relayFirst
+      : undefined;
   const ok =
     result.status === status &&
     result.body.toString("utf8").startsWith(GATEWAY_REFUSAL_MARKER) &&
     result.whole &&
+    result.uploadOpenAtAnswer === true &&
+    wholeAfterDecision <= 1_000 + slack &&
     answerToWhole <= 1_000 &&
+    finAfterWhole >= LINGER_MS - 50 &&
+    finAfterWhole <= LINGER_MS + 1_000 &&
     stopAfterWhole <= LINGER_MS + 1_000 &&
-    (result.finAt ?? Infinity) >= (result.wholeAt ?? Infinity) &&
+    (decidedBy === "relay" || edgeToClient !== undefined) &&
+    (edgeToClient ?? 0) <= 1_000 + slack &&
+    (relayToClient ?? 0) <= 1_000 + 50 &&
     (result.error === undefined ||
       (result.closeAt ?? 0) >= (result.wholeAt ?? Infinity));
   check(
     ok,
-    `local ${name}: ${result.status} whole=${Math.round(answerToWhole)} stop=${Math.round(stopAfterWhole)} err=${result.error}`,
+    `local ${name}: ${result.status} afterDecision=${Math.round(wholeAfterDecision)} whole=${Math.round(answerToWhole)} fin=${Math.round(finAfterWhole)} stop=${Math.round(stopAfterWhole)} openAtAnswer=${result.uploadOpenAtAnswer} edgeToClient=${edgeToClient === undefined ? "-" : Math.round(edgeToClient)} relayToClient=${relayToClient === undefined ? "-" : Math.round(relayToClient)} err=${result.error}`,
   );
   return {
     name,
     status: result.status,
+    decidedBy,
+    wholeAfterDecisionMs: Math.round(wholeAfterDecision),
+    uploadOpenAtAnswer: result.uploadOpenAtAnswer ?? null,
     answerToWholeMs: Math.round(answerToWhole),
     uploadStopAfterWholeMs: Math.round(stopAfterWhole),
     finAfterWholeMs:
@@ -1919,7 +2497,12 @@ async function phaseLocalEarly(s: Stack, overflow: Stack, fake: Child) {
     await localEarly(
       "ticket401",
       s,
-      () => rawPush(s, "sink", stale, 64 * MIB, { seed: "t401", ms: 30_000 }),
+      () =>
+        rawPush(s, "sink", stale, 64 * MIB, {
+          seed: "t401",
+          flood: true,
+          ms: 30_000,
+        }),
       401,
     ),
   );
@@ -1930,7 +2513,11 @@ async function phaseLocalEarly(s: Stack, overflow: Stack, fake: Child) {
       "count413",
       s,
       () =>
-        rawPush(s, "ctl", capTicket, 64 * MIB, { seed: "c413", ms: 30_000 }),
+        rawPush(s, "ctl", capTicket, 64 * MIB, {
+          seed: "c413",
+          flood: true,
+          ms: 30_000,
+        }),
       413,
     ),
   );
@@ -1950,7 +2537,11 @@ async function phaseLocalEarly(s: Stack, overflow: Stack, fake: Child) {
       "busy503",
       s,
       () =>
-        rawPush(s, "sink", busyTicket, 64 * MIB, { seed: "busy", ms: 30_000 }),
+        rawPush(s, "sink", busyTicket, 64 * MIB, {
+          seed: "busy",
+          flood: true,
+          ms: 30_000,
+        }),
       503,
     ),
   );
@@ -1986,8 +2577,13 @@ async function phaseLocalEarly(s: Stack, overflow: Stack, fake: Child) {
       "relayOverflow503",
       overflow,
       () =>
-        rawPush(overflow, "sink", t2, 64 * MIB, { seed: "ovf", ms: 30_000 }),
+        rawPush(overflow, "sink", t2, 64 * MIB, {
+          seed: "ovf",
+          flood: true,
+          ms: 30_000,
+        }),
       503,
+      "relay",
     ),
   );
   await fake.ask("release");
@@ -2150,23 +2746,55 @@ async function phaseGit(s: Stack, cap1: Stack, fake: Child, work: string) {
 
 // --- D16: the handed-on model sockets' protections on the bundled relay -------
 
+/** D16's seam values for stack d; test-only, never production values. */
+const D16_TIMEOUTS = {
+  headersTimeout: 300,
+  requestTimeout: 900,
+  keepAliveTimeout: 500,
+  connectionsCheckingInterval: 50,
+};
+/**
+ * F032 tolerances: a row passes when the relay's handed-on socket and the
+ * native-listening reference both close inside the row's window (its
+ * deadline, up to one check interval plus 250 ms of scheduling late) and
+ * within 150 ms of each other, with no bytes after the stall (the relay's
+ * `clientError` destroys; the reference does the same).
+ */
+const D16_LATE_MS = D16_TIMEOUTS.connectionsCheckingInterval + 250;
+const D16_PAIR_MS = 150;
+
 async function phaseD16(stack: Stack): Promise<void> {
-  const host = `Host: 127.0.0.1:${stack.relayPort}\r\n`;
-  /** Writes `bytes` (after a whole kept-alive answer when `keptAlive`). */
-  const probe = async (bytes: string, keptAlive: boolean, ms: number) => {
-    const socket = net.connect({ port: stack.relayPort, host: "127.0.0.1" });
+  const reference = (
+    await stack.relay.ask("reference", { modelTimeouts: D16_TIMEOUTS })
+  ).port as number;
+  /**
+   * One row on `port`: writes `bytes` (after one whole kept-alive answer
+   * when `keptAlive`; nothing at all for an idle row) and times its close
+   * from that write. `afterAnswer` counts bytes after the first status
+   * line that followed the write (the early 404's own head included).
+   */
+  const probe = async (
+    port: number,
+    bytes: string | undefined,
+    keptAlive: boolean,
+    ms: number,
+  ) => {
+    const host = `Host: 127.0.0.1:${port}\r\n`;
+    const socket = net.connect({ port, host: "127.0.0.1" });
     socket.on("error", () => {});
     await new Promise<void>((done) => socket.once("connect", done));
     let text = "";
     socket.on("data", (data: Buffer) => (text += data.toString("latin1")));
     if (keptAlive) {
       socket.write(`GET /v1/models HTTP/1.1\r\n${host}\r\n`);
-      await waitFor(async () => /HTTP\/1\.1 \d{3}/.test(text), 2_000);
-      await delay(50);
+      await waitFor(
+        async () => answerOf(Buffer.from(text, "latin1"))?.whole === true,
+        2_000,
+      );
     }
     const before = text.length;
     const started = now();
-    socket.write(bytes);
+    if (bytes !== undefined) socket.write(bytes.replace("{host}", host));
     const closedMs = await new Promise<number | null>((done) => {
       socket.once("close", () => done(Math.round(now() - started)));
       setTimeout(() => done(null), ms);
@@ -2175,25 +2803,90 @@ async function phaseD16(stack: Stack): Promise<void> {
     const later = text.slice(before);
     return {
       closedMs,
-      /** What came back after the probe's bytes: a status, or nothing. */
       answered: /HTTP\/1\.1 (\d{3})/.exec(later)?.[1] ?? null,
+      bytesAfter: later.length,
     };
   };
-  const runs = async (bytes: string, keptAlive: boolean, ms: number) => {
-    const out = [];
-    for (let i = 0; i < 3; i++) out.push(await probe(bytes, keptAlive, ms));
-    return out;
-  };
-  // headersTimeout 300 ms, requestTimeout 900 ms, checked every 50 ms.
-  const stalledHead = `GET /v1/models?stalled=1 HTTP/1.1\r\n${host}`;
-  const headers = await runs(stalledHead, false, 2_000);
-  const headersKept = await runs(stalledHead, true, 2_000);
-  const request = await runs(
-    `POST /v1/messages HTTP/1.1\r\n${host}Content-Length: 100\r\n\r\nabc`,
-    false,
-    2_500,
-  );
+  const rows: {
+    name: string;
+    bytes: string | undefined;
+    keptAlive: boolean;
+    deadline: number;
+    answer: string | null;
+  }[] = [
+    {
+      name: "headersTimeout",
+      bytes: "GET /v1/models?stalled=1 HTTP/1.1\r\n{host}",
+      keptAlive: false,
+      deadline: D16_TIMEOUTS.headersTimeout,
+      answer: null,
+    },
+    {
+      name: "headersTimeoutKeptAlive",
+      bytes: "GET /v1/models?stalled=2 HTTP/1.1\r\n{host}",
+      keptAlive: true,
+      deadline: D16_TIMEOUTS.headersTimeout,
+      answer: null,
+    },
+    {
+      // The edge (and the reference) answer this POST at once; the body
+      // never completes, so requestTimeout still ends the connection.
+      name: "requestTimeoutAfterEarlyAnswer",
+      bytes:
+        "POST /v1/messages HTTP/1.1\r\n{host}Content-Length: 100\r\n\r\nabc",
+      keptAlive: false,
+      deadline: D16_TIMEOUTS.requestTimeout,
+      answer: "early",
+    },
+    {
+      name: "keepAliveTimeout",
+      bytes: undefined,
+      keptAlive: true,
+      // Node's and Bun's own buffer: keepAliveTimeout + 1000 ms.
+      deadline: D16_TIMEOUTS.keepAliveTimeout + 1_000,
+      answer: null,
+    },
+  ];
+  const results: Message[] = [];
+  for (const row of rows) {
+    const window = row.deadline + D16_LATE_MS + 1_000;
+    const relay = [];
+    const native = [];
+    for (let i = 0; i < 3; i++) {
+      relay.push(
+        await probe(stack.relayPort, row.bytes, row.keptAlive, window),
+      );
+      native.push(await probe(reference, row.bytes, row.keptAlive, window));
+    }
+    const inWindow = (one: { closedMs: number | null }) =>
+      one.closedMs !== null &&
+      one.closedMs >= row.deadline - 20 &&
+      one.closedMs <= row.deadline + D16_LATE_MS;
+    const answerOk = (one: { answered: string | null; bytesAfter: number }) =>
+      row.answer === null ? one.bytesAfter === 0 : one.answered !== null;
+    const nativeMedian = median(native.map((one) => one.closedMs ?? Infinity));
+    const ok =
+      native.every((one) => inWindow(one) && answerOk(one)) &&
+      relay.every(
+        (one) =>
+          inWindow(one) &&
+          answerOk(one) &&
+          Math.abs(one.closedMs! - nativeMedian) <= D16_PAIR_MS,
+      );
+    check(
+      ok,
+      `D16: ${row.name} on the handed-on relay socket is not at native parity: ${JSON.stringify({ relay, native })}`,
+    );
+    results.push({
+      name: row.name,
+      windowMs: [row.deadline - 20, row.deadline + D16_LATE_MS],
+      relay,
+      native,
+      ok,
+    });
+  }
   // close() ends an idle handed-on keep-alive connection.
+  const host = `Host: 127.0.0.1:${stack.relayPort}\r\n`;
   const c = net.connect({ port: stack.relayPort, host: "127.0.0.1" });
   c.on("error", () => {});
   await new Promise<void>((done) => c.once("connect", done));
@@ -2207,27 +2900,17 @@ async function phaseD16(stack: Stack): Promise<void> {
   const closeMs = (await stack.relay.ask("close")).ms as number;
   const idleMs = await idleClosed;
   c.destroy();
-  const closedAll = (rows: { closedMs: number | null }[]) =>
-    rows.every((one) => one.closedMs !== null);
-  // The edge answers this request at once (404); Node's requestTimeout
-  // still closes the connection whose body never completes.
-  check(
-    closedAll(headers),
-    "D16: headersTimeout did not close a handed-on socket",
-  );
-  check(
-    closedAll(headersKept),
-    "D16: headersTimeout did not close a kept-alive handed-on socket",
-  );
-  check(
-    closedAll(request),
-    "D16: requestTimeout did not close a handed-on request whose body stalled",
-  );
   check(idleMs !== null, "D16: close() did not close an idle handed-on socket");
   note("d16", {
-    headersTimeout: headers,
-    headersTimeoutKeptAlive: headersKept,
-    requestTimeout: request,
+    provenance: {
+      runtime: process.versions.bun ? `bun ${process.versions.bun}` : "node",
+      reference:
+        "natively listening http.Server, same process role and runtime as the relay, same timeouts, clientError destroy",
+      timeouts: D16_TIMEOUTS,
+      lateMs: D16_LATE_MS,
+      pairMs: D16_PAIR_MS,
+    },
+    rows: results,
     closeIdleClosedMs: idleMs,
     relayCloseMs: Math.round(closeMs),
   });
@@ -2273,10 +2956,34 @@ function filesUnder(dir: string): string[] {
 }
 
 async function hygiene(s: Stack, work: string): Promise<void> {
+  const relayLines = (await s.relay.ask("allLines")).lines as string[];
   const lines = [
     ...((await s.edge.ask("allLines")).lines as string[]),
-    ...((await s.relay.ask("allLines")).lines as string[]),
+    ...relayLines,
   ];
+  // F030: the user token, its Basic forms, the refresh token, the OAuth
+  // client secret and code, scanned inside the edge that holds them.
+  const privacy = await s.edge.ask("privacy", { relayLines, work });
+  check(privacy.control === true, "privacy scan control did not match");
+  check(
+    privacy.lineHits === 0,
+    `privacy: ${String(privacy.lineHits)} log lines hold a credential`,
+  );
+  check(
+    privacy.basicLines === 0,
+    `privacy: ${String(privacy.basicLines)} log lines hold "Basic "`,
+  );
+  check(
+    privacy.fileHits === 0,
+    `privacy: ${String(privacy.fileHits)} files hold a credential`,
+  );
+  check(
+    privacy.exempt === 1,
+    `privacy: ${String(privacy.exempt)} integration records, not 1`,
+  );
+  const scans = (report.privacy as Message[] | undefined) ?? [];
+  scans.push({ ...privacy });
+  note("privacy", scans);
   for (const line of lines) {
     check(!line.includes("pdpt_"), "a log line holds a ticket shape");
     check(
@@ -2337,6 +3044,11 @@ async function main(dir: string, mode: string): Promise<void> {
           noProgressMs: 2_000,
         });
         results.push({ ...variant, ...result });
+        // A variant whose sink did not pace proves nothing (F018).
+        if (result.belowFloor > 0)
+          throw new Error(
+            `J-1 regression variant below its pacing floor (harness defect): ${JSON.stringify({ ...variant, ...result })}`,
+          );
         if (result.stalled > 0) break;
       }
       note("regression", results);
@@ -2359,7 +3071,19 @@ async function main(dir: string, mode: string): Promise<void> {
       writer: "race-free",
     });
     note("selftest", self);
-    if (self.failed || self.stalled || self.completed !== self.bodies)
+    const classifier = classifyStallSelfCheck();
+    note("stallClassifier", classifier);
+    if (!classifier.ok)
+      throw new Error(
+        `J-3 stall classifier self-check failed (harness defect): ${JSON.stringify(classifier)}`,
+      );
+    if (
+      self.failed ||
+      self.stalled ||
+      self.belowFloor ||
+      self.falseWrites === 0 ||
+      self.completed !== self.bodies
+    )
       throw new Error(
         `J-1 Full self-test failed (harness defect): ${JSON.stringify(self)}`,
       );
@@ -2384,7 +3108,7 @@ async function main(dir: string, mode: string): Promise<void> {
       });
       const relay = await spawnRole("relay", `relay-${name}`);
       const socketPath = join(relayDir, "relay.sock");
-      const { port } = await relay.ask("start", {
+      const { port, interceptCaPem } = await relay.ask("start", {
         stateDir: relayDir,
         socketPath,
         ...relayOptions,
@@ -2397,6 +3121,8 @@ async function main(dir: string, mode: string): Promise<void> {
         authSha: startedEdge.authSha as string,
         edgeStateDir: startedEdge.stateDir as string,
         relayDir,
+        fakePort: fakeAt.port,
+        ...(typeof interceptCaPem === "string" ? { interceptCaPem } : {}),
       };
     };
     const stop = async (s: Stack) => {
@@ -2406,11 +3132,13 @@ async function main(dir: string, mode: string): Promise<void> {
 
     // Production limits: streaming, warm series with the model control,
     // abort, connection cost.
-    const a = await stack("a", {});
+    const a = await stack("a", {}, { intercept: true });
     const costSince = now();
+    a.rss = await rssBaseline([a.relay, a.edge]);
     await phaseStreaming(a, fake, sizes);
     await phaseWarm(a, fake, sizes);
     await phaseAbort(a, fake);
+    rssFinal("a", a);
     note("connectionCost", await connectionCost(a, costSince));
     await hygiene(a, work);
     await stop(a);
@@ -2422,8 +3150,23 @@ async function main(dir: string, mode: string): Promise<void> {
       { maxBytes: EARLY_CAP },
       { observations: { capacity: 2 } },
     );
+    b.rss = await rssBaseline([b.relay, b.edge]);
+    ovf.rss = await rssBaseline([ovf.relay, ovf.edge]);
+    // Per-phase peaks against the same one baseline (recorded, not bounds).
+    const ghSegment = b.rss!.segment();
     await phaseGithubFirst(b, fake, sizes);
+    const ghOver = ghSegment.stop();
+    const earlySegment = b.rss!.segment();
     await phaseLocalEarly(b, ovf, fake);
+    const earlyOver = earlySegment.stop();
+    note("rss-b-phases", {
+      githubFirstPeakOverMiB: mibOf(ghOver),
+      localEarlyPeakOverMiB: mibOf(earlyOver),
+    });
+    rssFinal("b", b);
+    // The relay without interception: CONNECT closed as at base (F023).
+    note("modelControlPlain", await modelControl(b));
+    rssFinal("ovf", ovf);
     await hygiene(b, work);
     await stop(ovf);
 
@@ -2435,17 +3178,7 @@ async function main(dir: string, mode: string): Promise<void> {
     await stop(b);
 
     // D16 on a relay whose model timeouts are short (seam), checked every 50 ms.
-    const d = await stack(
-      "d",
-      {},
-      {
-        modelTimeouts: {
-          headersTimeout: 300,
-          requestTimeout: 900,
-          connectionsCheckingInterval: 50,
-        },
-      },
-    );
+    const d = await stack("d", {}, { modelTimeouts: D16_TIMEOUTS });
     await phaseD16(d);
     await stop(d);
 
