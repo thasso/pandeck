@@ -3960,6 +3960,62 @@ test("git.credential asks the vault for the client's registry user only; the edg
     assert.doesNotMatch(line, /fake-owner|fake-repo|fake-install|github\.com/);
 });
 
+// --- git.pushTicket (gateway-client 1.5, Task-1447) -------------------------
+
+test("git.pushTicket mints a ticket for the calling client with no vault call; the edge logs the method and code, never the request or ticket", async () => {
+  const vault = stubVault();
+  const logs: string[] = [];
+  const edge = await listenerWith(
+    vault,
+    undefined,
+    undefined,
+    {},
+    undefined,
+    logs,
+  );
+  const connection = await dialClient(edge, await enroll(edge, "u1"));
+  const other = await dialClient(edge, await enroll(edge, "u2"));
+  const ask = (json: object, via = connection) =>
+    via.request(CLIENT_METHODS.gitPushTicket, encodeClientMessage(json));
+  const request = { host: "github.com", path: "fake-owner/fake-repo.git" };
+
+  const before = Date.now();
+  const mine = (await ask(request)).json as Record<string, unknown>;
+  const theirs = (await ask(request, other)).json as Record<string, unknown>;
+  assert.deepEqual(Object.keys(mine).sort(), ["expiresAt", "ticket"]);
+  assert.match(String(mine.ticket), /^pdpt_[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(mine.ticket, theirs.ticket);
+  const expiresAt = mine.expiresAt as number;
+  assert.ok(expiresAt >= before + 600_000 && expiresAt <= Date.now() + 600_000);
+  // Bad values, a user or an access member are refused before any mint.
+  for (const json of [
+    { ...request, host: "gitlab.com" },
+    { ...request, path: "fake-owner/fake-repo/x" },
+    { ...request, access: "write" },
+    { ...request, userId: "u2" },
+  ])
+    assert.equal(
+      failureOf(await ask(json).catch((e) => e)).code,
+      "invalid_params",
+      JSON.stringify(json),
+    );
+  // No vault call of any kind: the route adds the user's token later.
+  assert.deepEqual(vault.calls, []);
+  assert.equal(vault.githubCalls.length, 0);
+
+  const ours = logs.filter((line) => line.includes("git.pushTicket"));
+  assert.ok(ours.length > 0);
+  for (const line of ours)
+    assert.match(
+      line,
+      /^client c_[A-Za-z0-9_-]+ git\.pushTicket: (ok|invalid_params)$/,
+    );
+  for (const line of logs) {
+    assert.doesNotMatch(line, /fake-owner|fake-repo|pdpt_|github\.com/);
+    assert.ok(!line.includes(String(mine.ticket)));
+  }
+});
+
 test("git.credential: a call whose connection ended keeps its slot until the vault answers (F006)", async () => {
   const vault = stubVault();
   vault.githubHeld = true;

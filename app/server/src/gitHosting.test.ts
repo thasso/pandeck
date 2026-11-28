@@ -11,6 +11,7 @@ import type { GithubApiConfig } from "./githubClient.ts";
 import type { ForgejoApiConfig } from "./forgejoClient.ts";
 import { getGithubToolConfig } from "./githubSettings.ts";
 import { getForgejoToolConfig } from "./forgejoSettings.ts";
+import { GIT_PUSH_PREFIX } from "./gateway/gitPush.ts";
 
 vi.mock("./githubSettings.ts", async (importActual) => ({
   ...(await importActual<typeof import("./githubSettings.ts")>()),
@@ -32,6 +33,7 @@ import {
   ciBesideReviewGates,
   forgejoPullRequestTitle,
   forgejoReadyPullRequestTitle,
+  canonicalGithubPushUrl,
   hostingProviderFor,
   type RemoteRepoRef,
   invalidateRepositoryCapabilities,
@@ -138,6 +140,91 @@ test("local paths and junk resolve to null", () => {
   assert.equal(parseRemoteUrl("../relative/repo"), null);
   assert.equal(parseRemoteUrl(""), null);
   assert.equal(parseRemoteUrl("https://host-only.example.org/"), null);
+});
+
+test("Task-1447: the relay's push-route URL parses as its github.com repository; nothing else loopback does", () => {
+  const github = (owner: string, repo: string) => ({
+    host: "github.com",
+    owner,
+    repo,
+  });
+  for (const url of [
+    "http://127.0.0.1:1234/github-git/castlabs/x.git",
+    "http://127.0.0.1:1234/github-git/castlabs/x",
+    "http://127.0.0.1:1234/github-git/castlabs/x.git/",
+    " http://127.0.0.1:65535/github-git/castlabs/x.git\n",
+  ]) {
+    assert.deepEqual(parseRemoteUrl(url), github("castlabs", "x"), url);
+    assert.equal(
+      canonicalGithubPushUrl(url),
+      "https://github.com/castlabs/x.git",
+      url,
+    );
+  }
+  assert.deepEqual(
+    parseRemoteUrl("http://127.0.0.1:1/github-git/Other_Owner/my.repo-2.git"),
+    github("Other_Owner", "my.repo-2"),
+  );
+  // Not the exact form: today's generic result, and no canonical URL.
+  for (const [url, generic] of [
+    [
+      "http://127.0.0.1/github-git/castlabs/x.git",
+      { host: "127.0.0.1", owner: "github-git", repo: "castlabs" },
+    ],
+    [
+      "https://127.0.0.1:1234/github-git/castlabs/x.git",
+      { host: "127.0.0.1", owner: "github-git", repo: "castlabs" },
+    ],
+    [
+      "http://localhost:1234/github-git/castlabs/x.git",
+      { host: "localhost", owner: "github-git", repo: "castlabs" },
+    ],
+    [
+      "http://127.0.0.1:1234/github-git/castlabs/x/extra",
+      { host: "127.0.0.1", owner: "github-git", repo: "castlabs" },
+    ],
+    [
+      "http://user:secret@127.0.0.1:1234/github-git/castlabs/x.git",
+      { host: "127.0.0.1", owner: "github-git", repo: "castlabs" },
+    ],
+    [
+      "http://127.0.0.1:1234/github-git/castlabs/x.git?q=1",
+      { host: "127.0.0.1", owner: "github-git", repo: "castlabs" },
+    ],
+    [
+      "http://127.0.0.1:1234/github-git/castlabs/x.git#f",
+      { host: "127.0.0.1", owner: "github-git", repo: "castlabs" },
+    ],
+    [
+      "http://127.0.0.1:0/github-git/castlabs/x.git",
+      { host: "127.0.0.1", owner: "github-git", repo: "castlabs" },
+    ],
+    ["http://127.0.0.1:99999/github-git/castlabs/x.git", null],
+    [
+      "http://127.0.0.1:1234/other/castlabs/x.git",
+      { host: "127.0.0.1", owner: "other", repo: "castlabs" },
+    ],
+  ] as const) {
+    assert.deepEqual(parseRemoteUrl(url), generic, url);
+    assert.equal(canonicalGithubPushUrl(url), url, url);
+  }
+  // Every other form is unchanged by the canonical URL.
+  for (const url of [
+    "git@github.com:castlabs/x.git",
+    "https://github.com/castlabs/x.git",
+    "ssh://git@github.com/castlabs/x.git",
+    "/tmp/somewhere/bare.git",
+  ])
+    assert.equal(canonicalGithubPushUrl(url), url, url);
+});
+
+test("Task-1447: the resolver's route prefix is the gateway's", () => {
+  assert.equal(GIT_PUSH_PREFIX, "/github-git/");
+  // `gitHosting.ts`'s copy is module-private; the parse above proves it.
+  assert.deepEqual(
+    parseRemoteUrl(`http://127.0.0.1:1${GIT_PUSH_PREFIX}o/r.git`),
+    { host: "github.com", owner: "o", repo: "r" },
+  );
 });
 
 /* --------------------------- standing review state -------------------------- */

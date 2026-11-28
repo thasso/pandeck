@@ -73,11 +73,14 @@ const COMPUTED_IMPORTS: Record<string, number> = {
 /**
  * Every module that starts a `git` process, with how many places it does.
  * `buildInfo.ts` reads the app's own source tree once at boot, synchronously,
- * before any Worker exists; it is not a checkout.
+ * before any Worker exists; it is not a checkout. `test/githubFake.ts` is a
+ * test fixture: it creates the fake GitHub's own bare repositories and runs
+ * `receive-pack`/`upload-pack` on them (Task-1447); no server code loads it.
  */
 const GIT_SPAWNS: Record<string, number> = {
   "gitProcess.ts": 3,
   "buildInfo.ts": 1,
+  "test/githubFake.ts": 2,
 };
 
 /**
@@ -567,6 +570,8 @@ const GATEWAY_EDGE = [
   "forward",
   // The client's `git.credential` and its per-client gate (Task-1446).
   "gitCredential",
+  // The model port's git push route and its tickets (Task-1447).
+  "gitPush",
   "leases",
   "logins",
   // Machine pools: a client's harness sessions pinned to accounts (Task-1424).

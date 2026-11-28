@@ -2004,15 +2004,16 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.4`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.5`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
-  Task-1446, and a peer of any 1.x connects), on the worker protocol's framing:
-  `client.hello`, `accounts.list` and the gateway's `accounts.changed`,
-  `leases.grant`, `leases.client` (the server's own requests, one lease per
-  account and client), `leases.bindSession`, `leases.revoke` and
-  `leases.reconcileWorker`, all on the calling client's leases and its user's
-  accounts only; `accounts.remove`; and the login API below.
+  Task-1446, 1.5 `git.pushTicket`, Task-1447, and a peer of any 1.x connects),
+  on the worker protocol's framing: `client.hello`, `accounts.list` and the
+  gateway's `accounts.changed`, `leases.grant`, `leases.client` (the server's
+  own requests, one lease per account and client), `leases.bindSession`,
+  `leases.revoke` and `leases.reconcileWorker`, all on the calling client's
+  leases and its user's accounts only; `accounts.remove`; and the login API
+  below.
 - **Logins** (Task-1385, M11; the edge's `gateway/logins.ts`, the vault's
   `gateway/vaultLogins.ts` behind `VaultPort.login`):
   `logins.start {kind, accountId?, name?}` answers `{loginId, accountId}`; the
@@ -2077,19 +2078,20 @@ path above.
     its own on stderr, so git asks no later helper and no prompt. It reads a
     failure's message stream but never prints it: every stderr line comes from
     the helper's own table, one per code, plus a generic line for a socket or
-    protocol error and hints for a missing `path` (`useHttpPath`) or a host
-    other than `github.com` over https. Every other operation (`store`, `erase`)
-    reads its input and prints nothing, without opening the socket. It retries
-    only `git_busy`, at most three times with jittered 250, 500 and 1,000 ms
-    waits, all inside a 45 s deadline. It always exits 0, needs no state
-    directory, and writes no file and no log; the token reaches git only on
-    stdout, never in argv, the environment, stderr or a file. Requests the edge
-    sends on that connection (an `accounts.changed` racing in) are skipped
-    unanswered, within the frame caps and 4 MiB in all; when the helper closes,
-    the edge logs `client <id> accounts.changed: failed`, which is harmless.
-    Whoever can open the 0600 socket (Pandeck's account and the agents that
-    share it, M17) can ask for read git tokens; that is the intended capability.
-    The gitconfig block, run as the relay socket's account:
+    protocol error and hints for a missing `path` (`useHttpPath`) or a request
+    that is neither `github.com` over https nor the push route below. Every
+    other operation (`store`, `erase`) reads its input and prints nothing,
+    without opening the socket. It retries only `git_busy`, at most three times
+    with jittered 250, 500 and 1,000 ms waits, all inside a 45 s deadline. It
+    always exits 0, needs no state directory, and writes no file and no log; the
+    token reaches git only on stdout, never in argv, the environment, stderr or
+    a file. Requests the edge sends on that connection (an `accounts.changed`
+    racing in) are skipped unanswered, within the frame caps and 4 MiB in all;
+    when the helper closes, the edge logs
+    `client <id> accounts.changed: failed`, which is harmless. Whoever can open
+    the 0600 socket (Pandeck's account and the agents that share it, M17) can
+    ask for read git tokens; that is the intended capability. The gitconfig
+    block, run as the relay socket's account:
 
     ```ini
     [credential "https://github.com"]
@@ -2111,6 +2113,22 @@ path above.
     `/run/current-system/sw/bin/pandeck-relay` and the socket
     `/run/pandeck-relay/client.sock`, a path that survives `pandeck-update`;
     configuring it is Task-1451.
+
+    **Push branch** (Task-1447, `gateway-client/1.5`). For the relay's push
+    route, `protocol=http`, `host=127.0.0.1:<port>` (no other host; a port of
+    one to five digits, no leading zero) and
+    `path=github-git/<owner>/<repo>[.git]` (exactly two segments after the
+    prefix), `get` sends
+    `git.pushTicket {host: "github.com", path: "<owner>/<repo>[.git]"}` on one
+    connection, with no retry, and accepts only exactly `{ticket, expiresAt}`
+    with a ticket shaped as the edge mints it (`pdpt_` and 43 base64url
+    characters) and a future expiry. It prints `username=pandeck-push`,
+    `password=<ticket>` and `password_expiry_utc=<seconds>` in one write, or
+    `quit=1` with its own line: "the gateway is too old for git push" for
+    `unknown_method`, "the gateway refused this push ticket request" for
+    `invalid_params`, else the read branch's lines. Any other `http` host or
+    path is refused without opening the socket. A ticket, like the token,
+    reaches git only on stdout; `store` and `erase` of one print nothing.
 - **The server** (`gatewayClientLink.ts`) speaks the client protocol through the
   relay's socket, mirrors the gateway's accounts into the profile registry and
   gives engines the relay's loopback URL. Settings' existing UI drives the
@@ -3717,6 +3735,21 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   or `: <code>`, never the host, path or token. The token is the only
   gateway-held credential a client receives; the user's token never leaves the
   vault.
+
+- **Git push tickets** (`gateway-client/1.5`, Task-1447; `gateway/gitPush.ts`,
+  decoded in `gateway/clientMethods.ts`). `git.pushTicket {host, path}` answers
+  `{ticket, expiresAt}`: a push ticket for the calling client and one
+  repository, for the edge's git push route, which adds the user's own GitHub
+  token on the edge (R-ME). The request has exactly those two string members and
+  no stream, under `git.credential`'s `host` and `path` rules; anything else, an
+  `access` or `userId` member included, answers `invalid_params`. There is no
+  vault call, no gate and no GitHub credential in the answer. A ticket is
+  `pdpt_` and 32 random bytes in base64url, valid for 10 minutes (`expiresAt` in
+  epoch milliseconds) and reusable until then; owner and repository compare
+  lower-cased. The edge keeps only its sha256, in memory, at most 32 per client
+  (the oldest dropped first), so a restart forgets every ticket. Each call logs
+  `client <id> git.pushTicket: ok` or `: <code>`, never the host, path or
+  ticket.
 
 - **Pandeck in client mode** (`remoteIntegrations.ts`, installed by
   `gatewayClientLink.ts`): Settings → Jira sends a newly entered token with the

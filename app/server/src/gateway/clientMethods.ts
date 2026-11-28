@@ -111,6 +111,15 @@
  *   else is `invalid_params` before the vault is asked. A failure is one of
  *   `GIT_CREDENTIAL_FAILURES` with its fixed text, or `invalid_params`.
  *
+ * Git push tickets (1.5, Task-1447): what authorises a push on the edge's
+ * push route (`gitPush.ts`).
+ *
+ * - `git.pushTicket {host, path}` answers `{ticket, expiresAt}`: a ticket for
+ *   the calling client and one repository, valid for 10 minutes and reusable
+ *   until then, `expiresAt` in epoch milliseconds. `host` and `path` follow
+ *   `git.credential`'s rules; anything else is `invalid_params`. No vault call
+ *   and no GitHub credential: the route adds the user's token on the edge.
+ *
  * Gateway → client: `accounts.changed {accounts}`, the full list after any
  * change, and `logins.event {loginId, accountId, event}`, each answered `{}`.
  */
@@ -137,9 +146,10 @@ import type {
 /**
  * 1.1 (Task-1463 P6a) adds `tools.prepare` and `tools.apply`, 1.2 (Task-1441
  * P7a) file answers, 1.3 (Task-1441 P8a) the upload methods and fields, 1.4
- * (Task-1446) adds `git.credential`; every 1.x peer still connects.
+ * (Task-1446) adds `git.credential`, 1.5 (Task-1447) adds `git.pushTicket`;
+ * every 1.x peer still connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.4";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.5";
 
 const CLIENT_VERSION_RE =
   /^gateway-client\/(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
@@ -172,6 +182,7 @@ export const CLIENT_METHODS = {
   uploadsPut: "uploads.put",
   uploadsRelease: "uploads.release",
   gitCredential: "git.credential",
+  gitPushTicket: "git.pushTicket",
   /** Gateway → client. */
   accountsChanged: "accounts.changed",
   loginEvent: "logins.event",
@@ -839,6 +850,40 @@ export function encodeGitCredential(credential: {
   return {
     json: { token: credential.token, expiresAt: credential.expiresAt },
   };
+}
+
+/** A `git.pushTicket` request, as sent; the edge validates the values. */
+export interface GitPushTicketRequest {
+  host: string;
+  path: string;
+}
+
+/**
+ * `git.pushTicket` (1.5): a JSON object with exactly `host` and `path`, each a
+ * string, and no stream; anything else, an `access` member included, is
+ * `invalid_params`. The method never mints a GitHub credential.
+ */
+export function decodeGitPushTicketRequest(
+  payload: Payload,
+): GitPushTicketRequest {
+  const request = record(payload.json);
+  if (
+    !request ||
+    hasOtherStreams(payload) ||
+    Object.keys(request).sort().join(",") !== "host,path" ||
+    typeof request.host !== "string" ||
+    typeof request.path !== "string"
+  )
+    invalid("git push ticket request");
+  return { host: request.host, path: request.path };
+}
+
+/** `git.pushTicket`'s answer: the ticket and its expiry, epoch milliseconds. */
+export function encodeGitPushTicket(ticket: {
+  ticket: string;
+  expiresAt: number;
+}): Payload {
+  return { json: { ticket: ticket.ticket, expiresAt: ticket.expiresAt } };
 }
 
 /** Whether `payload` carries a text stream, or a bytes stream not in `allowed`. */

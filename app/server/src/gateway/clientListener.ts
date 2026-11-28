@@ -37,6 +37,10 @@
  * the client's user from the registry; a client's `tools.call` of a write
  * tool is refused there before any read.
  *
+ * Gateway client 1.5's `git.pushTicket` (Task-1447, `gitPush.ts`) mints a
+ * push ticket for the calling client and one repository, in edge memory
+ * only; no vault call and no GitHub credential.
+ *
  * The gateway's CA is the only trust root on both mutual-TLS ports. The
  * client is the common name of its certificate, matched by fingerprint, and
  * is checked on every connection and again on every request and method, so a
@@ -69,6 +73,7 @@ import {
   decodeAccountId,
   decodeClientGrant,
   decodeGitCredentialRequest,
+  decodeGitPushTicketRequest,
   decodeIntegration,
   decodeIntegrationSet,
   decodeIntegrationStatusRequest,
@@ -97,6 +102,7 @@ import {
 } from "./clientRegistry.ts";
 import type { DevboxApproval } from "./devboxProof.ts";
 import { createGitCredentialGate, gitCredentialFor } from "./gitCredential.ts";
+import { createPushTickets, pushTicketFor } from "./gitPush.ts";
 import type { CredentialOutcome, EdgeTools, UploadScope } from "./edgeTools.ts";
 import type {
   AdmittedClient,
@@ -753,6 +759,11 @@ export async function startClientListener(
    * each holding its slot until the vault answers or times out.
    */
   const gitCredentials = createGitCredentialGate(8);
+  /**
+   * Push tickets (Task-1447, 1.5's `git.pushTicket`): edge memory only, as
+   * hashes, each for the calling client and one repository.
+   */
+  const pushTickets = createPushTickets();
 
   const methods: Record<string, ClientMethod> = {
     [CLIENT_METHODS.hello]: (_payload, client) =>
@@ -1027,6 +1038,12 @@ export async function startClientListener(
         gitCredentialFor(deps.vault, client.userId, request),
       );
     },
+    [CLIENT_METHODS.gitPushTicket]: (payload, client) =>
+      pushTicketFor(
+        pushTickets,
+        client.id,
+        decodeGitPushTicketRequest(payload),
+      ),
     [CLIENT_METHODS.removeAccount]: (payload, client) => {
       const accountId = decodeAccountId(payload);
       loginCall(() => userOperations.removeAccount(client.userId, accountId));

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import type { GitTagApprovalBody } from "@assistant/shared";
 import { checkoutGitOn, withRepoLock } from "../../gitExec.ts";
+import { canonicalGithubPushUrl } from "../../gitHosting.ts";
 import { readRemoteBranchOid, resolvePushTarget } from "../../pushWorkflow.ts";
 import { defineAgentTool, jsonResult } from "../../mcp/tool.ts";
 import {
@@ -110,7 +111,10 @@ async function inspectTarget(
     throw new Error(
       "Tag publication requires exactly one push URL for the upstream remote.",
     );
-  const pushUrl = pushUrls[0];
+  // A push-route URL (Task-1447) binds, shows and reaches its real
+  // destination: ls-remote takes the https read path, and the push is
+  // rewritten onto the route again by the account's pushInsteadOf.
+  const pushUrl = canonicalGithubPushUrl(pushUrls[0]);
   return {
     side,
     repoRoot,

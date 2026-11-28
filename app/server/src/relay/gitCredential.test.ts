@@ -7,6 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -19,6 +20,12 @@ import {
   GATEWAY_CLIENT_VERSION,
   GIT_CREDENTIAL_FAILURES,
 } from "../gateway/clientMethods.ts";
+import {
+  createPushTickets,
+  GIT_PUSH_PREFIX as EDGE_GIT_PUSH_PREFIX,
+  PUSH_TICKET_RE as EDGE_PUSH_TICKET_RE,
+  pushTicketFor,
+} from "../gateway/gitPush.ts";
 import type { Payload } from "../workerProtocol/codec.ts";
 import {
   UNKNOWN_METHOD,
@@ -33,9 +40,13 @@ import {
   GIT_CREDENTIAL_CLIENT_VERSION,
   GIT_CREDENTIAL_LINES,
   GIT_CREDENTIAL_METHOD,
+  GIT_PUSH_TICKET_LINES,
+  GIT_PUSH_TICKET_METHOD,
+  PUSH_TICKET_RE,
   runGitCredential,
   type GitCredentialRun,
 } from "./gitCredential.ts";
+import { GIT_PUSH_PREFIX } from "./gitPushPath.ts";
 
 let dir: string;
 let sockets = 0;
@@ -77,13 +88,14 @@ function listen(onSocket: (socket: net.Socket) => void) {
   );
 }
 
-/** A fake edge serving `git.credential` with `handler`, if any. */
+/** A fake edge serving `method` (`git.credential`) with `handler`, if any. */
 async function fakeEdge(
   handler?: (
     payload: Payload,
     connection: WorkerConnection,
   ) => Promise<Payload>,
   limits: ConnectionLimits = LIMITS,
+  methodName: string = CLIENT_METHODS.gitCredential,
 ) {
   const requests: Payload[] = [];
   const hellos: { workerId: string; version: string }[] = [];
@@ -103,7 +115,7 @@ async function fakeEdge(
           return undefined;
         },
       },
-      handlers: handler ? { [CLIENT_METHODS.gitCredential]: method } : {},
+      handlers: handler ? { [methodName]: method } : {},
       limits,
     });
     open.push(holder.connection);
@@ -177,11 +189,11 @@ test("ok: exactly the three lines, the expiry in whole seconds, nothing on stder
   });
 });
 
-test("the request: hello as git-credential at 1.4, then exactly {host, path, access: read} with no stream", async () => {
+test("the request: hello as git-credential at 1.5, then exactly {host, path, access: read} with no stream", async () => {
   const edge = await fakeEdge(() => okAnswer());
   await helper(edge.path);
   assert.equal(edge.hellos.length, 1);
-  assert.equal(edge.hellos[0]!.version, "gateway-client/1.4");
+  assert.equal(edge.hellos[0]!.version, "gateway-client/1.5");
   assert.equal(edge.hellos[0]!.workerId, "git-credential");
   assert.equal(edge.requests.length, 1);
   const [request] = edge.requests;
@@ -300,7 +312,7 @@ test("input that is not an https GitHub request with a path, or over 64 KiB, nev
   for (const [input, line] of [
     [
       GET.replace("https", "http"),
-      /serves only GitHub repositories over https/,
+      /serves only GitHub over https and the gateway's push route$/m,
     ],
     [GET.replace("github.com", "gitlab.com"), /serves only GitHub/],
     [
@@ -360,11 +372,195 @@ test("the relay's constants are clientMethods.ts's, and its lines are its own", 
   for (const code of ["invalid_params", UNKNOWN_METHOD, "busy"])
     assert.ok(Object.hasOwn(GIT_CREDENTIAL_LINES, code), code);
   const edgeTexts = Object.values(GIT_CREDENTIAL_FAILURES) as string[];
-  for (const line of Object.values(GIT_CREDENTIAL_LINES)) {
+  for (const line of [
+    ...Object.values(GIT_CREDENTIAL_LINES),
+    ...Object.values(GIT_PUSH_TICKET_LINES),
+  ]) {
     assert.ok(!edgeTexts.includes(line), line);
     for (const text of edgeTexts) assert.ok(!line.includes(text), line);
     assert.ok(!line.includes("github.com"), line);
   }
+});
+
+test("Task-1447: the relay's push copies are gitPush.ts's and clientMethods.ts's", () => {
+  assert.equal(GIT_PUSH_TICKET_METHOD, CLIENT_METHODS.gitPushTicket);
+  assert.equal(PUSH_TICKET_RE.source, EDGE_PUSH_TICKET_RE.source);
+  assert.equal(PUSH_TICKET_RE.flags, EDGE_PUSH_TICKET_RE.flags);
+  assert.equal(GIT_PUSH_PREFIX, EDGE_GIT_PUSH_PREFIX);
+  // A ticket the edge mints has the shape the relay accepts.
+  const minted = createPushTickets().mint("c", "castlabs", "x").ticket;
+  assert.match(minted, PUSH_TICKET_RE);
+});
+
+// --- the push branch (Task-1447) ------------------------------------------
+
+const PUSH_GET =
+  "protocol=http\nhost=127.0.0.1:4321\npath=github-git/castlabs/fake-repo.git\n\n";
+/** A fake ticket in the edge's shape, made fresh in memory, never stored. */
+const freshTicket = (): string =>
+  `pdpt_${randomBytes(32).toString("base64url")}`;
+
+test("push: the ticket, as git.pushTicket {host: github.com, path} at 1.5, printed as exactly the three lines", async () => {
+  const ticket = freshTicket();
+  const expiresAt = FUTURE() + 999;
+  const edge = await fakeEdge(
+    () => Promise.resolve({ json: { ticket, expiresAt } }),
+    LIMITS,
+    CLIENT_METHODS.gitPushTicket,
+  );
+  const result = await helper(edge.path, PUSH_GET);
+  assert.deepEqual(result, {
+    code: 0,
+    stdout: `username=pandeck-push\npassword=${ticket}\npassword_expiry_utc=${Math.floor(expiresAt / 1000)}\n`,
+    stderr: "",
+  });
+  assert.equal(edge.hellos[0]!.version, "gateway-client/1.5");
+  assert.equal(edge.requests.length, 1);
+  assert.deepEqual(edge.requests[0]!.json, {
+    host: "github.com",
+    path: "castlabs/fake-repo.git",
+  });
+  assert.deepEqual(Object.keys(edge.requests[0]!.text ?? {}), []);
+  assert.deepEqual(Object.keys(edge.requests[0]!.bytes ?? {}), []);
+});
+
+test("push: against the edge's own pushTicketFor, the printed ticket is valid for this client and repository only", async () => {
+  const tickets = createPushTickets();
+  const edge = await fakeEdge(
+    (payload) =>
+      Promise.resolve(pushTicketFor(tickets, "c_one", payload.json as never)),
+    LIMITS,
+    CLIENT_METHODS.gitPushTicket,
+  );
+  const result = await helper(
+    edge.path,
+    "protocol=http\nhost=127.0.0.1:1\npath=github-git/CastLabs/Fake-Repo\n\n",
+  );
+  const ticket = /^password=(.*)$/m.exec(result.stdout)?.[1] ?? "";
+  assert.match(result.stdout, /^username=pandeck-push\n/);
+  assert.equal(tickets.check("c_one", "castlabs", "fake-repo", ticket), true);
+  assert.equal(tickets.check("c_two", "castlabs", "fake-repo", ticket), false);
+  assert.equal(tickets.check("c_one", "castlabs", "other", ticket), false);
+});
+
+test("push: input that is not the loopback route with an owner/repo path never opens the socket", async () => {
+  const edge = await fakeEdge(
+    () =>
+      Promise.resolve({ json: { ticket: freshTicket(), expiresAt: FUTURE() } }),
+    LIMITS,
+    CLIENT_METHODS.gitPushTicket,
+  );
+  const NOT = /serves only GitHub over https and the gateway's push route$/m;
+  for (const [input, line] of [
+    [PUSH_GET.replace("127.0.0.1:4321", "127.0.0.1"), NOT],
+    [PUSH_GET.replace("127.0.0.1:4321", "localhost:4321"), NOT],
+    [PUSH_GET.replace("127.0.0.1:4321", "127.0.0.1:0"), NOT],
+    [PUSH_GET.replace("127.0.0.1:4321", "127.0.0.1:123456"), NOT],
+    [PUSH_GET.replace("127.0.0.1:4321", "[::1]:4321"), NOT],
+    [PUSH_GET.replace("127.0.0.1:4321", "github.com"), NOT],
+    [PUSH_GET.replace("protocol=http", "protocol=https"), NOT],
+    [
+      PUSH_GET.replace(
+        "github-git/castlabs/fake-repo.git",
+        "github-git/castlabs",
+      ),
+      NOT,
+    ],
+    [PUSH_GET.replace("fake-repo.git", "fake-repo.git/info"), NOT],
+    [PUSH_GET.replace("github-git/", "other/"), NOT],
+    [PUSH_GET.replace("github-git/castlabs", "github-git/"), NOT],
+    [
+      "protocol=http\nhost=127.0.0.1:4321\n\n",
+      /set credential\.useHttpPath = true/,
+    ],
+  ] as const)
+    refusedWith(await helper(edge.path, input), line);
+  assert.equal(edge.connections, 0);
+});
+
+test("push: store and erase of a ticket print nothing and never open the socket", async () => {
+  const edge = await fakeEdge(
+    () =>
+      Promise.resolve({ json: { ticket: freshTicket(), expiresAt: FUTURE() } }),
+    LIMITS,
+    CLIENT_METHODS.gitPushTicket,
+  );
+  for (const operation of ["store", "erase"]) {
+    const result = await helper(
+      edge.path,
+      `${PUSH_GET.trimEnd()}\nusername=pandeck-push\npassword=${freshTicket()}\n\n`,
+      { operation },
+    );
+    assert.deepEqual(result, { code: 0, stdout: "", stderr: "" }, operation);
+  }
+  assert.equal(edge.connections, 0);
+});
+
+test("push: an old edge (unknown_method) is too old for git push; invalid_params is the push line; busy and git_busy are not retried", async () => {
+  const old = await fakeEdge(() => okAnswer());
+  refusedWith(
+    await helper(old.path, PUSH_GET),
+    GIT_PUSH_TICKET_LINES.unknown_method,
+  );
+  for (const [code, line] of [
+    ["invalid_params", GIT_PUSH_TICKET_LINES.invalid_params],
+    ["git_busy", GIT_CREDENTIAL_LINES.git_busy],
+    ["some_new_code", GENERIC],
+  ] as const) {
+    const edge = await fakeEdge(
+      () => {
+        throw new WorkerMethodError(code, SENTINEL);
+      },
+      LIMITS,
+      CLIENT_METHODS.gitPushTicket,
+    );
+    const result = await helper(edge.path, PUSH_GET, {
+      sleep: () => Promise.reject(new Error("no retry on the push branch")),
+    });
+    refusedWith(result, line);
+    assert.ok(!result.stderr.includes(SENTINEL));
+    assert.equal(edge.connections, 1, code);
+  }
+  const full = await fakeEdge(
+    () => okAnswer(),
+    { ...LIMITS, maxServing: 0 },
+    CLIENT_METHODS.gitPushTicket,
+  );
+  refusedWith(await helper(full.path, PUSH_GET), GIT_CREDENTIAL_LINES.busy);
+});
+
+test("push: an answer that is not exactly a ticket in the edge's shape and a future expiry is refused; a read token is never a ticket, nor a ticket a read token", async () => {
+  const bad: [string, Record<string, unknown>][] = [
+    ["a read token", { token: TOKEN, expiresAt: FUTURE() }],
+    [
+      "a ticket one character short",
+      { ticket: freshTicket().slice(0, -1), expiresAt: FUTURE() },
+    ],
+    [
+      "a ticket with another prefix",
+      { ticket: freshTicket().replace("pdpt_", "pdxt_"), expiresAt: FUTURE() },
+    ],
+    [
+      "a ticket with a newline",
+      { ticket: `${freshTicket().slice(0, -1)}\n`, expiresAt: FUTURE() },
+    ],
+    ["a past expiry", { ticket: freshTicket(), expiresAt: Date.now() - 1000 }],
+    ["an extra member", { ticket: freshTicket(), expiresAt: FUTURE(), x: 1 }],
+  ];
+  for (const [name, json] of bad) {
+    const edge = await fakeEdge(
+      () => Promise.resolve({ json }),
+      LIMITS,
+      CLIENT_METHODS.gitPushTicket,
+    );
+    const result = await helper(edge.path, PUSH_GET);
+    refusedWith(result, GENERIC);
+    assert.ok(!result.stdout.includes("password="), name);
+  }
+  const reads = await fakeEdge(() =>
+    Promise.resolve({ json: { ticket: freshTicket(), expiresAt: FUTURE() } }),
+  );
+  refusedWith(await helper(reads.path), GENERIC);
 });
 
 // --- raw frames -----------------------------------------------------------
