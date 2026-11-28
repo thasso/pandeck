@@ -211,13 +211,14 @@ error.
   initializing the session failed, before its opening prompt was durably
   admitted, recorded as
   `Interrupted while starting the new session. The scheduled prompt was not sent.`
-  (a Project or Task deleted before creation or during initialization keeps its
-  own reason); any other refusal or error before the append for an existing
-  session (the bound account no longer offers the model, an unmet enterprise
-  requirement, an unavailable checkout), recorded with its concrete reason; or
-  delivery whose outcome is unknown (below). A runtime that returns without
-  admitting the prompt, with no hold, is a refusal before the append, recorded
-  as
+  (a Project or Task deleted before its opening prompt is durably admitted, at
+  any point from creation through the lane's final admission check, keeps its
+  own reason; a done or archived Task still counts); any other refusal or error
+  before the append for an existing session (the bound account no longer offers
+  the model, an unmet enterprise requirement, an unavailable checkout), recorded
+  with its concrete reason; or delivery whose outcome is unknown (below). A
+  runtime that returns without admitting the prompt, with no hold, is a refusal
+  before the append, recorded as
   `delivery failed: the target runtime returned without admitting the scheduled prompt`.
   Only the holds above keep an occurrence `claimed`; a recorded reason is at
   most 500 characters. A failed occurrence is never retried, and its Schedule
@@ -234,7 +235,9 @@ transcript — not that the session exists, and not that the turn finished.
 - **Final admission check.** The lane rechecks that the occurrence is still
   `claimed` at the last no-await admission boundary, through the lane's
   late-admission guard. A supersede, withdrawal or Stop that commits before that
-  point prevents the append. After the append nothing retracts it: disabling the
+  point prevents the append. For a new-session opening the same check confirms
+  its Project and Task still exist, so a deletion during any earlier await fails
+  it with its own reason. After the append nothing retracts it: disabling the
   Schedule does not stop that turn, and a bookkeeping failure after the append
   never stops it either. If the `delivered` settle at the append rolls back, the
   lane retries it once, right after the turn's receipt, while the occurrence is
@@ -725,8 +728,11 @@ Phase 3 ([Task-1501](pa://task/1501)), in progress:
   then attach it and owe its opening to the scheduled prompts lane with nothing
   awaited in between. No step is retried. The lane checks the transcript before
   every send of an opening, adds the Project and Task context and the
-  previous-session link, and sends a pinned account's opening with the turn
-  door's `exact` account policy (`session/runtimePrompt.ts`).
+  previous-session link, checks the Project and Task once more in the opening's
+  final synchronous `admit` (`scheduledContextGone`, shared with the start), so
+  the lane's acquisition and the turn door's awaits are covered too, and sends a
+  pinned account's opening with the turn door's `exact` account policy
+  (`session/runtimePrompt.ts`).
 - Boot settles every `claimed` new-session occurrence from its transcript alone,
   as "Recovery" says, and never opens, offers or re-creates its session.
 - Deleting a session removes its `scheduled_by` link

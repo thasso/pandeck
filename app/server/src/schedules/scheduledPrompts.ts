@@ -6,7 +6,8 @@
  * A pass walks the occurrences owed to one session, oldest due first, and
  * delivers at most one as a NEW turn. Each is sent from its frozen input with
  * the admission key `schedule:<occurrence id>`. The final synchronous check
- * (`admit`) asks the scheduler, marks the attempt (only while the occurrence
+ * (`admit`) asks the scheduler, fails a new-session opening whose Project or
+ * Task is gone (D3), marks the attempt (only while the occurrence
  * is still `claimed`, so a supersede, withdrawal or Stop that committed first
  * prevents the append) and unarchives the target, with no await before the
  * append.
@@ -47,6 +48,7 @@ import { PendingRuntimeHeldError } from "../sessionPendingRuntime.ts";
 import {
   dropScheduledOpening,
   openingsOwedInProcess,
+  scheduledContextGone,
 } from "./scheduledOpenings.ts";
 
 /** D10: the target's transcript could not be read, so admission is unknown. */
@@ -144,6 +146,14 @@ class ScheduledPromptClaimLostError extends Error {
   constructor() {
     super("The scheduled occurrence is no longer claimed");
     this.name = "ScheduledPromptClaimLostError";
+  }
+}
+
+/** A new session's Project or Task is gone (D3): its reason is the message. */
+class ScheduledOpeningContextGoneError extends Error {
+  constructor(reason: string) {
+    super(reason);
+    this.name = "ScheduledOpeningContextGoneError";
   }
 }
 
@@ -317,6 +327,14 @@ async function deliverOne(
       // The last synchronous check: nothing awaits between it and the append.
       admit: () => {
         if (!shouldStart()) throw new ScheduledPromptHeldError();
+        // D3: the Project and Task a new session's start linked, checked
+        // after every await, so a deletion at any of them fails the opening.
+        const gone =
+          occurrence.target.kind === "newSession"
+            ? scheduledContextGone(occurrence.target)
+            : undefined;
+        if (gone !== undefined)
+          throw new ScheduledOpeningContextGoneError(gone);
         attemptMarked = true;
         let marked: boolean;
         try {
@@ -364,6 +382,9 @@ async function deliverOne(
   }
   if (thrown instanceof ScheduledPromptHeldError) return "hold";
   if (thrown instanceof ScheduledPromptClaimLostError) return "terminal";
+  // Its own D3 reason, the session kept; a row already ended stays as it is.
+  if (thrown instanceof ScheduledOpeningContextGoneError)
+    return settle(occurrence, "failed", { sessionId, error: thrown.message });
   if (thrown instanceof ScheduledPromptStoreError) {
     warn(`marking ${occurrence.id} attempted failed`, thrown.cause);
     // A new-session opening is never held for a later process: its start

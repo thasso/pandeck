@@ -35,7 +35,11 @@ import { runtimeSessionSpec } from "../harnesses/runtimeSession.ts";
 import type { LiveSession } from "../harness.ts";
 import { setSessionCompactionWindow } from "../sessionCompactionWindow.ts";
 import { linkSessionToTask, readTask, updateTask } from "../tasks.ts";
-import { oweScheduledOpening } from "./scheduledOpenings.ts";
+import {
+  oweScheduledOpening,
+  scheduledContextGone,
+  scheduledProjectGone,
+} from "./scheduledOpenings.ts";
 import {
   ScheduledRuntimeRefusedError,
   personaMismatchRefusal,
@@ -107,17 +111,6 @@ function fail(occurrenceId: string, reason: string, sessionId?: string): void {
   }
 }
 
-function projectGone(projectId: string): string | undefined {
-  return projectStore.get(projectId)
-    ? undefined
-    : `Project not found: ${projectId}`;
-}
-
-function taskGone(taskId: string | undefined): string | undefined {
-  if (taskId === undefined) return undefined;
-  return readTask(taskId) ? undefined : `Task not found: ${taskId}`;
-}
-
 /**
  * Persona checks on the RESOLVED runtime: the resolver reads the definition
  * more than once, so an earlier read passing proves nothing about the agent
@@ -150,7 +143,7 @@ async function resolveStart(
   occurrence: ScheduleOccurrenceRecord,
   target: ScheduleNewSessionTarget,
 ): Promise<{ spec: NewSession; compactionWindow: number | undefined }> {
-  const gone = projectGone(target.projectId) ?? taskGone(target.taskId);
+  const gone = scheduledContextGone(target);
   if (gone) throw new StartRefusal(gone);
   let runtime: ScheduledRuntime;
   try {
@@ -202,7 +195,7 @@ async function initialize(
       throw new ScheduledSessionClaimLostError(occurrenceId);
   };
   check("init:project");
-  const projectMissing = projectGone(target.projectId);
+  const projectMissing = scheduledProjectGone(target.projectId);
   if (projectMissing) throw new StartRefusal(projectMissing);
   projectStore.setSessionProject(sessionId, target.projectId);
 
@@ -302,9 +295,9 @@ export async function startScheduledSession(
     if (!stillClaimed(occId)) return;
     await initialize(occId, target, live, spec, compactionWindow);
     // Initialization awaits the live engine: a Project or Task deleted
-    // meanwhile fails the start here, and nothing awaits from this check to
-    // the attach and the owed opening.
-    const gone = projectGone(target.projectId) ?? taskGone(target.taskId);
+    // meanwhile fails the start here, before it is owed. A deletion after
+    // this check is the lane's: its final `admit` checks both again.
+    const gone = scheduledContextGone(target);
     if (gone) throw new StartRefusal(gone);
     if (!scheduleStore.attachOccurrenceSession(occId, sessionId))
       throw new ScheduledSessionClaimLostError(occId);

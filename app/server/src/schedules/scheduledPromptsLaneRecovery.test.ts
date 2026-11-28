@@ -18,6 +18,7 @@ import {
 } from "../db/scheduleStore.ts";
 import { SessionBusyError } from "../session/runtime/errors.ts";
 import { LiveRuntimeSession } from "../session/runtime/liveSession.ts";
+import { upsertProject } from "../projectRegistry.ts";
 import { canonicalSessionLogPath } from "../sessionStorage.ts";
 import {
   appendedThenRestarted,
@@ -241,14 +242,16 @@ describe("boot recovery", () => {
 });
 
 /**
- * A new-session opening as the start leaves it in this process: the
- * occurrence claimed, its session linked and attached, and the opening owed
- * here. Only this process's set makes a lane owe it.
+ * A new-session opening as the start leaves it in this process: its Project
+ * exists (a start whose Project is gone fails, D3), the occurrence claimed,
+ * its session linked and attached, and the opening owed here. Only this
+ * process's set makes a lane owe it.
  */
 function opening(
   sessionId: string,
   attach: { link?: boolean; attach?: boolean; owe?: boolean } = {},
 ): ScheduleOccurrenceRecord {
+  upsertProject({ id: "pandeck", name: "Pandeck", key: "PD" });
   const created = scheduleStore.create(
     {
       name: "Roadmap update",

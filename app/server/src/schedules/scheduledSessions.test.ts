@@ -61,7 +61,11 @@ import {
   until,
   useScheduledLaneHooks,
 } from "../test/scheduledPromptLane.ts";
-import { drivers, offers } from "../test/scheduledPromptSeams.ts";
+import {
+  drivers,
+  offers,
+  type LaneDriver,
+} from "../test/scheduledPromptSeams.ts";
 import { promptRuntimeSession } from "../session/runtimePrompt.ts";
 import {
   forgetScheduledOpeningsForTests,
@@ -86,6 +90,8 @@ const stand = vi.hoisted(() => ({
   created: [] as Array<{ spec: unknown; id: string }>,
   minted: 0,
   runtime: undefined as undefined | ((target: unknown) => unknown),
+  /** Runs inside the creation await, after the claim registered the row. */
+  duringCreate: undefined as undefined | (() => void),
 }));
 
 vi.mock("../hub.ts", async () =>
@@ -167,6 +173,10 @@ vi.mock("../harnesses/create.ts", async (load) => {
           : {}),
       });
       stand.created.push({ spec, id });
+      if (stand.duringCreate) {
+        await Promise.resolve();
+        stand.duringCreate();
+      }
       return lane.seed(id) as never;
     },
   };
@@ -301,6 +311,7 @@ function bindDriver(sessionId: string, profileId: string): string[] {
 function reset(): void {
   stand.created.length = 0;
   stand.runtime = undefined;
+  stand.duringCreate = undefined;
   setScheduledSessionStepHookForTests(undefined);
   forgetScheduledStartsForTests();
   forgetScheduledOpeningsForTests();
@@ -543,6 +554,131 @@ describe("startScheduledSession: a new-session occurrence starts once, in this p
         assert.equal(drivers.get(S)?.promptTexts.length ?? 0, 0, what);
         assert.equal(keyed(S, o.id).length, 0, what);
       });
+
+  // F005: deletions at every later await reach the opening's final
+  // synchronous admission. Real stores, lane, scheduler, turn door and log;
+  // each await is a labelled stand-in: creation (the `createSession`
+  // stand-in, after the real claim), the lane's cold acquisition (the
+  // fixture's `acquire`), and the turn door's entitlement check (the real
+  // check, then the deletion, as R04 does).
+  for (const at of ["create", "acquire", "door"] as const)
+    for (const harness of ["pi", "claude-sdk"] as const)
+      for (const deleted of ["project", "task"] as const)
+        it(`IN3 D3: a ${deleted} deleted during the ${at} await fails the opening with its own reason (${harness})`, async () => {
+          const what = `${at} ${harness} ${deleted}`;
+          reset();
+          const projectId = project();
+          const task = createTask({
+            title: "Deleted at an await",
+            status: "todo",
+            projectId,
+            source: { createdBy: "user" },
+          });
+          const remove = () => {
+            if (deleted === "project") deleteProject(projectId);
+            else deleteTask(task.id);
+          };
+          let ran = 0;
+          let parked: LaneDriver | undefined;
+          const f = fixture({
+            acquire: async (id) => {
+              await Promise.resolve();
+              if (at === "acquire" && parked && id === parked.sessionId) {
+                remove();
+                ran += 1;
+                drivers.set(id, parked);
+              }
+              return drivers.get(id);
+            },
+          });
+          stand.runtime = () => runtime(harness);
+          if (at === "create")
+            stand.duringCreate = () => {
+              remove();
+              ran += 1;
+            };
+          setScheduledSessionStepHookForTests((step) => {
+            if (step !== "attached") return;
+            const S = stand.created[0]!.id;
+            if (at === "acquire") {
+              // Not resident: the lane acquires it cold.
+              parked = drivers.get(S);
+              drivers.delete(S);
+            }
+            if (at === "door") {
+              const real = sessionAccount.assertSessionModelEntitled;
+              vi.spyOn(
+                sessionAccount,
+                "assertSessionModelEntitled",
+              ).mockImplementationOnce(async (input) => {
+                await real(input);
+                remove();
+                ran += 1;
+              });
+            }
+          });
+          const o = newSession({ projectId, taskId: task.id });
+          await startScheduledSession(o);
+          const S = stand.created[0]?.id;
+          assert.ok(S, what);
+          await until(() => row(o.id).state !== "claimed");
+          assert.equal(ran, 1, `${what}: the deletion ran inside the await`);
+          assert.equal(row(o.id).state, "failed", what);
+          assert.equal(
+            row(o.id).error,
+            deleted === "project"
+              ? `Project not found: ${projectId}`
+              : `Task not found: ${task.id}`,
+            what,
+          );
+          assert.equal(row(o.id).sessionId, S, `${what}: the session is kept`);
+          assert.equal(linked(o.id), S, `${what}: and linked`);
+          assert.ok(sessionStore.get(S), `${what}: its row is kept`);
+          assert.equal(openingsOwedInProcess.has(o.id), false, what);
+          await startScheduledSession(o);
+          assert.equal(stand.created.length, 1, `${what}: no retry`);
+          await f.scheduler.wake(S);
+          assert.deepEqual(drivers.get(S)?.promptTexts ?? [], [], what);
+          assert.equal(keyed(S, o.id).length, 0, what);
+        });
+
+  it("D3 a Task completed and archived at the opening's final admission still starts; an existing-session occurrence ignores D3", async () => {
+    reset();
+    const f = fixture();
+    const projectId = project();
+    const task = createTask({
+      title: "Archived at the door",
+      status: "todo",
+      projectId,
+      source: { createdBy: "user" },
+    });
+    stand.runtime = () => runtime("pi");
+    setScheduledSessionStepHookForTests((step) => {
+      if (step !== "attached") return;
+      const real = sessionAccount.assertSessionModelEntitled;
+      vi.spyOn(
+        sessionAccount,
+        "assertSessionModelEntitled",
+      ).mockImplementationOnce(async (input) => {
+        await real(input);
+        updateTask(task.id, { status: "done" });
+        archiveTask(task.id);
+      });
+    });
+    const o = newSession({ projectId, taskId: task.id });
+    await startScheduledSession(o);
+    const S = stand.created[0]!.id;
+    await until(() => row(o.id).state !== "claimed");
+    assert.equal(row(o.id).state, "started");
+    assert.equal(keyed(S, o.id).length, 1);
+    // An existing-session occurrence into S: no D3, even with the Project gone.
+    const existing = owed(S).occurrence;
+    deleteProject(projectId);
+    await f.scheduler.wake(S);
+    await until(() => row(existing.id).state !== "claimed");
+    assert.equal(row(existing.id).state, "delivered");
+    assert.equal(keyed(S, existing.id).length, 1);
+  });
 
   it("D3 a Task completed and archived while the limits apply still starts", async () => {
     reset();

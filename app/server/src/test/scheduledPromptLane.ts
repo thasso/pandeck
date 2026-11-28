@@ -94,6 +94,8 @@ export function fixture(
   options: {
     driver?: LaneDriver;
     lanes?: (lanes: Lanes) => Lanes;
+    /** Labelled stand-in for a cold acquisition's await; default: the map. */
+    acquire?: (id: string) => Promise<LaneDriver | undefined>;
   } = {},
 ) {
   const driver = options.driver ?? seed();
@@ -106,7 +108,7 @@ export function fixture(
     ...(options.lanes ? options.lanes(lanes) : lanes),
     runAutoApprovals: async () => {},
     live: (id) => drivers.get(id),
-    acquire: async (id) => drivers.get(id),
+    acquire: options.acquire ?? (async (id) => drivers.get(id)),
     held: hold.automaticTurnsHeld,
     shutdown: () => false,
     reportError: (_id, lane, error) => errors.push({ lane, error }),
