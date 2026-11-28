@@ -40,7 +40,9 @@ import { SessionBusyError } from "../session/runtime/errors.ts";
 import {
   promptRuntimeSession,
   type RuntimePromptDriver,
+  type RuntimePromptFacadeOptions,
 } from "../session/runtimePrompt.ts";
+import { sessionFirstTurnContext } from "../sessionContext.ts";
 import { PendingRuntimeHeldError } from "../sessionPendingRuntime.ts";
 import {
   dropScheduledOpening,
@@ -250,6 +252,34 @@ function restoreTarget(sessionId: string): boolean {
   }
 }
 
+/**
+ * What only a new session's opening carries: the context attachments of the
+ * Project and Task its start linked, like any first turn; the header with,
+ * model-only, the session the previous occurrence started (D7), never in the
+ * durable prompt; and, when the account was pinned, the turn door's `exact`
+ * policy, so it runs on that account or fails, never on another.
+ */
+function openingExtras(
+  occurrence: ScheduleOccurrenceRecord,
+  sessionId: string,
+): Pick<
+  RuntimePromptFacadeOptions,
+  "attachments" | "contextBlock" | "accountPolicy"
+> {
+  const header = scheduledPromptHeader(occurrence);
+  const { attachments } = sessionFirstTurnContext(sessionId);
+  const pinned =
+    occurrence.target.kind === "newSession" &&
+    occurrence.target.runtime.credentialProfileId !== undefined;
+  return {
+    contextBlock: occurrence.previousSessionId
+      ? `${header} · previous session pa://session/${occurrence.previousSessionId}`
+      : header,
+    ...(attachments.length > 0 ? { attachments } : {}),
+    ...(pinned ? { accountPolicy: "exact" as const } : {}),
+  };
+}
+
 async function deliverOne(
   driver: RuntimePromptDriver,
   occurrence: ScheduleOccurrenceRecord,
@@ -283,6 +313,7 @@ async function deliverOne(
       },
       clientRequestId: scheduledPromptKey(occurrence.id),
       contextBlock: scheduledPromptHeader(occurrence),
+      ...(opening ? openingExtras(occurrence, sessionId) : {}),
       // The last synchronous check: nothing awaits between it and the append.
       admit: () => {
         if (!shouldStart()) throw new ScheduledPromptHeldError();

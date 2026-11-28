@@ -51,7 +51,7 @@ import {
 } from "@assistant/shared/schedules";
 import { withChangeSet, type StateTopicWrites } from "./changeSet.ts";
 import { getDb, inDbTransaction } from "./index.ts";
-import { incoming } from "./links.ts";
+import { incoming, outgoing, removeLink } from "./links.ts";
 import { nextId } from "./sequences.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -1254,6 +1254,17 @@ export const scheduleStore = {
       }
       return ids;
     });
+  },
+
+  /**
+   * A deleted session loses its `scheduled_by` link, and nothing else: the
+   * new-session Schedule that started it, its occurrences and their recorded
+   * `sessionId` stay as history.
+   */
+  unlinkDeletedSession(sessionId: string): void {
+    const session = { type: "session", id: sessionId } as const;
+    for (const link of outgoing(session, "scheduled_by"))
+      removeLink(session, "scheduled_by", { type: "schedule", id: link.toId });
   },
 
   /**

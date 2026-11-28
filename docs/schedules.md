@@ -4,7 +4,7 @@ A Schedule sends a prompt at a wall-clock time, once or repeating, either into
 an existing session or as the first prompt of a new session. The user and agents
 both create them; the user sees and controls every one.
 
-This contract was agreed on 2026-11-25 ([Task-1498](pa://task/1498)). Phase 1 is
+This contract was agreed on 2026-11-25 ([Task-1498](pa://task/1498)). Phase 3 is
 being built ([Implemented so far](#implemented-so-far)); the phases at the end
 say what lands when. The motivating stories:
 
@@ -97,8 +97,16 @@ account (a pinned profile or automatic) and effort.
   Account resolution at occurrence time and session admission enforce it, even
   when the proposing session has since been deleted. A user-authored Schedule
   requires enterprise only when the user sets it.
+- **A pinned account is exact.** If it is disabled, removed, stops offering the
+  model or effort, or is not enterprise where required, at any point before the
+  opening prompt is appended, the occurrence fails with that reason. It never
+  moves to another account. With Automatic, the opening may move off a disabled
+  account to another eligible one for the same model, as any turn does, never to
+  a degraded pick or another model or provider.
 - Title: "<Schedule name> — <local date>", e.g. "Roadmap update — Mon 30 Nov".
-  The session and the Schedule are joined by a `links` edge.
+  The session and the Schedule are joined by a `links` edge. Deleting the
+  session removes only that edge: the Schedule, its occurrences and the session
+  id they recorded stay as history.
 - A linked Task being completed or archived does not affect the Schedule. The
   detail view shows the Task's state.
 
@@ -192,16 +200,27 @@ error.
 - **What keeps it `claimed`.** A running turn, a Stop, a pending runtime
   selection that cannot apply, and a session that cannot be acquired right now
   are holds: the occurrence stays owed and is offered again on the next wake.
+  Before a new session's opening prompt is admitted, only a running turn and a
+  Stop are holds; a pending runtime selection that cannot apply and a session
+  that cannot be acquired fail the occurrence with their concrete reason. No
+  hold survives a restart for a new-session occurrence: recovery records it as
+  an interrupted start.
 - **What makes it `failed`.** A new session that cannot be created (agent
-  definition gone, pinned account unavailable, enterprise requirement unmet);
-  any other refusal or error before the append for an existing session (the
-  bound account no longer offers the model, an unmet enterprise requirement, an
-  unavailable checkout), recorded with its concrete reason; or delivery whose
-  outcome is unknown (below). A runtime that returns without admitting the
-  prompt, with no hold, is a refusal before the append, recorded as
+  definition gone, pinned account unavailable, enterprise requirement unmet); a
+  new session whose start was interrupted: the process died, or creating or
+  initializing the session failed, before its opening prompt was durably
+  admitted, recorded as
+  `Interrupted while starting the new session. The scheduled prompt was not sent.`
+  (a Project or Task deleted before creation or during initialization keeps its
+  own reason); any other refusal or error before the append for an existing
+  session (the bound account no longer offers the model, an unmet enterprise
+  requirement, an unavailable checkout), recorded with its concrete reason; or
+  delivery whose outcome is unknown (below). A runtime that returns without
+  admitting the prompt, with no hold, is a refusal before the append, recorded
+  as
   `delivery failed: the target runtime returned without admitting the scheduled prompt`.
-  Only the four holds above keep an occurrence `claimed`; a recorded reason is
-  at most 500 characters. A failed occurrence is never retried, and its Schedule
+  Only the holds above keep an occurrence `claimed`; a recorded reason is at
+  most 500 characters. A failed occurrence is never retried, and its Schedule
   needs attention.
 
 ### Admission and crash safety
@@ -226,17 +245,22 @@ transcript — not that the session exists, and not that the turn finished.
   may have tried before, the server looks for the admission key in the target's
   canonical transcript, as peer-prompt recovery does. It reads complete records
   only; a corrupt or torn record that holds the key makes the outcome unknown.
-  Found: the occurrence is `delivered` or `started`. Absent: retry. Unreadable:
-  the outcome is unknown, never proof of absence, so the occurrence is `failed`
-  with "delivery uncertain" and the Schedule needs attention. It is never sent
-  twice.
-- **New sessions.** Creation is keyed to the occurrence on both harnesses. The
-  Claude harness accepts a supplied session id; pi mints its own. So the
-  occurrence is recorded on the session (its Schedule link, written when the
-  session row is created), and recovery finds the session by that key. A session
-  found without its opening prompt gets the prompt through the same keyed
-  append, rather than a second session being started. Phase 3 picks the creation
-  seam.
+  Found: the occurrence is `delivered` or `started`. Absent: an existing-session
+  occurrence is retried. A new-session occurrence whose start was interrupted is
+  never retried or resumed: recovery does not open, initialize or re-create its
+  session; found, it is `started`; absent, or with no session linked, it is
+  `failed` as an interrupted start. This rule is about an interrupted start and
+  a restart: within one healthy process, an opening held by a running turn or a
+  Stop is offered again when that hold ends. Unreadable: the outcome is unknown,
+  never proof of absence, so the occurrence is `failed` with "delivery
+  uncertain" and the Schedule needs attention. It is never sent twice.
+- **New sessions.** Creation is keyed to the occurrence on both harnesses: the
+  session row and its Schedule link are written in one transaction, and recovery
+  finds the session by that key. The Claude harness accepts a supplied session
+  id; pi mints its own. A new-session occurrence whose opening prompt was not
+  durably admitted is `failed`. Its session is kept and linked; it may not open,
+  and can be deleted. It is never initialized again, its opening prompt is never
+  sent, and no second session is started.
 
 ### Overlap
 
@@ -301,7 +325,12 @@ prompt:
 > Europe/Berlin
 
 For a new-session target the header also links the session the previous
-occurrence started, so the agent can read it with `session_read`.
+occurrence started, so the agent can read it with `session_read`:
+`… Europe/Berlin · previous session pa://session/<id>`. Like the rest of the
+header it is model-only, never in the durable prompt, and it is left out when no
+earlier occurrence started a session. The opening prompt also carries the
+context attachments of the target's Project and Task, as any session's first
+turn does.
 
 ## Who may change what
 
@@ -685,10 +714,23 @@ Phase 3 ([Task-1501](pa://task/1501)), in progress:
   Admission evidence that ends an attempted new-session occurrence settles it
   `started`, not `delivered`.
 - The owed queries match a new-session opening by its started session, but only
-  for a caller that holds that opening in its process. The scheduled prompts
-  lane holds none yet.
-- The clock claims a new-session occurrence but wakes no lane for it, and boot
-  recovery offers it to no session: nothing starts a new session yet.
+  for a caller that holds that opening in its process
+  (`schedules/scheduledOpenings.ts`).
+- The clock's claim of a new-session occurrence starts its session in that
+  process (`startScheduledSession`, `schedules/scheduledSessions.ts`): resolve
+  the persona or agent, runtime and account (`schedules/scheduledRuntime.ts`),
+  Project and Task; create the session with its row and `scheduled_by` link in
+  one transaction; initialize it once (Project, Task links, compaction window);
+  attach it and owe its opening to the scheduled prompts lane. No step is
+  retried. The lane checks the transcript before every send of an opening, adds
+  the Project and Task context and the previous-session link, and sends a pinned
+  account's opening with the turn door's `exact` account policy
+  (`session/runtimePrompt.ts`).
+- Boot settles every `claimed` new-session occurrence from its transcript alone,
+  as "Recovery" says, and never opens, offers or re-creates its session.
+- Deleting a session removes its `scheduled_by` link
+  (`scheduleStore.unlinkDeletedSession`); the Schedule and its history stay.
+- No tool or card creates a new-session Schedule yet.
 
 ## Phases
 
@@ -715,3 +757,4 @@ Phase 3 ([Task-1501](pa://task/1501)), in progress:
 - An overlap check between occurrences.
 - A time zone that follows the user's profile.
 - A failure signal beyond the needs-attention badge.
+- Resuming an interrupted new-session start.

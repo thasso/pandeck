@@ -9,13 +9,24 @@
  *   `harnesses/create.test.ts`;
  * - `resolveScheduledRuntime` answers per test; its real refusals and texts
  *   are pinned in `scheduledRuntime.test.ts`;
- * - the compaction window setter records its calls.
+ * - the compaction window setter records its calls;
+ * - an account's model list (`modelsForAccount`, `scheduledPromptSeams.ts`)
+ *   and the fake driver's binding and account switch (`bindDriver`). The
+ *   credential profiles, the turn door (`runtimePrompt.ts`), the account
+ *   move and the pending runtime selection are real.
  *   pnpm --filter @assistant/server exec vitest run src/schedules/scheduledSessions.test.ts
  */
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, it, vi } from "vitest";
 import { SCHEDULE_INTERRUPTED_START_REASON } from "@assistant/shared/schedules";
-import type { ScheduleNewSessionTarget } from "@assistant/shared/schedules";
+import type {
+  ScheduleNewSessionTarget,
+  ScheduleRuntimeOverrides,
+} from "@assistant/shared/schedules";
+import * as hold from "../automaticTurnHold.ts";
+import * as profiles from "../credentialProfiles.ts";
 import { outgoing } from "../db/links.ts";
 import { projectStore } from "../db/projectStore.ts";
 import {
@@ -25,19 +36,26 @@ import {
 import { sessionStore } from "../db/sessionStore.ts";
 import type { NewSession } from "../harnesses/create.ts";
 import { deleteProject, upsertProject } from "../projectRegistry.ts";
+import * as sessionAccount from "../sessionAccount.ts";
+import { setAccountMoveHostForTests } from "../sessionAccountMove.ts";
 import * as compaction from "../sessionCompactionWindow.ts";
+import {
+  setPendingRuntimeHostForTests,
+  setSessionPendingRuntime,
+} from "../sessionPendingRuntime.ts";
 import { createTask, deleteTask, readTask } from "../tasks.ts";
-import { claim, keyed, row } from "../test/scheduledOccurrences.ts";
+import { claim, keyed, owed, row } from "../test/scheduledOccurrences.ts";
 import {
   DEC1,
   DEC2,
   GRACE,
+  cleanups,
   fixture,
   holdTurn,
   until,
   useScheduledLaneHooks,
 } from "../test/scheduledPromptLane.ts";
-import { drivers } from "../test/scheduledPromptSeams.ts";
+import { drivers, offers } from "../test/scheduledPromptSeams.ts";
 import { promptRuntimeSession } from "../session/runtimePrompt.ts";
 import {
   forgetScheduledOpeningsForTests,
@@ -46,6 +64,7 @@ import {
 import {
   forgetScheduledAppendsForTests,
   recoverScheduledPromptsOnBoot,
+  scheduledPromptHeader,
 } from "./scheduledPrompts.ts";
 import {
   ScheduledRuntimeRefusedError,
@@ -183,6 +202,7 @@ function newSession(
     projectId?: string;
     taskId?: string;
     once?: boolean;
+    runtime?: ScheduleRuntimeOverrides;
   } = {},
 ): ScheduleOccurrenceRecord {
   const target: ScheduleNewSessionTarget = {
@@ -190,7 +210,7 @@ function newSession(
     agentType: "assistant",
     projectId: opts.projectId ?? project(),
     ...(opts.taskId ? { taskId: opts.taskId } : {}),
-    runtime: {
+    runtime: opts.runtime ?? {
       provider: "openai-compatible",
       modelId: "chosen",
       thinkingLevel: "off",
@@ -213,6 +233,62 @@ function newSession(
 
 function linked(occurrenceId: string): string | undefined {
   return scheduleStore.linkedSessionForOccurrence(occurrenceId);
+}
+
+const CODEX = { provider: "openai-codex", id: "gpt-5.5" } as const;
+
+/**
+ * A real, enabled subscription account offering `CODEX` (its models list is
+ * the `modelsForAccount` stand-in of `scheduledPromptSeams.ts`).
+ */
+function account(name: string): string {
+  const p = profiles.createCredentialProfile({
+    name,
+    provider: "openai-codex",
+  });
+  writeFileSync(
+    join(profiles.piAgentDir(p.id), "auth.json"),
+    JSON.stringify({
+      "openai-codex": {
+        type: "oauth",
+        access: "test-token",
+        refresh: "test-refresh",
+        expires: Date.now() + 86400_000,
+      },
+    }),
+  );
+  offers.set(p.id, { ...CODEX });
+  cleanups.push(() => {
+    profiles.setCredentialProfileEnabled(p.id, false);
+  });
+  return p.id;
+}
+
+/**
+ * The fake driver of a created session, given the binding a real engine has:
+ * its account and model, and an account switch that records where it went
+ * (the engine's own switch is pinned in its store tests).
+ */
+function bindDriver(sessionId: string, profileId: string): string[] {
+  const switched: string[] = [];
+  const driver = drivers.get(sessionId)!;
+  Object.assign(driver, {
+    credentialProfileId: profileId,
+    modelSelection: () => ({ model: { ...CODEX }, thinkingLevel: "off" }),
+    switchAccount: async (next: string, admit: () => void) => {
+      admit();
+      switched.push(next);
+      sessionStore.switchCredentialProfile(
+        sessionId,
+        driver.credentialProfileId!,
+        next,
+      );
+      Object.assign(driver, { credentialProfileId: next });
+    },
+  });
+  setAccountMoveHostForTests({ resident: async () => drivers.get(sessionId) });
+  cleanups.push(() => setAccountMoveHostForTests(undefined));
+  return switched;
 }
 
 /** Reset this file's stand-ins and the in-process start guard. */
@@ -499,5 +575,276 @@ describe("startScheduledSession: a new-session occurrence starts once, in this p
     assert.equal(row(o.id).state, "withdrawn");
     assert.equal(stand.created.length, 0);
     assert.equal(linked(o.id), undefined);
+  });
+});
+
+describe("the opening of a new session: its context, its previous session, its account", () => {
+  it("D7 carries the Project and Task context, and model-only the session the previous occurrence started", async () => {
+    reset();
+    fixture();
+    const projectId = project();
+    const task = createTask({
+      title: "Weekly",
+      status: "todo",
+      projectId,
+      source: { createdBy: "user" },
+    });
+    stand.runtime = () => runtime("pi");
+    // Each created session's adapter takes attachments, as both engines do.
+    setScheduledSessionStepHookForTests((at) => {
+      if (at === "created")
+        drivers.get(stand.created.at(-1)!.id)!.acceptsAttachments = true;
+    });
+    const first = newSession({ projectId, taskId: task.id });
+    await startScheduledSession(first);
+    const S1 = stand.created[0]!.id;
+    await until(() => row(first.id).state === "started");
+    const sent1 = drivers.get(S1)!;
+    assert.equal(
+      sent1.promptTexts[0]!.split("\n")[0],
+      scheduledPromptHeader(first),
+      "no earlier started occurrence: no previous-session link",
+    );
+    assert.ok((sent1.promptOptions[0]?.attachments?.length ?? 0) > 0);
+
+    const second = claim(first.scheduleId, DEC2);
+    assert.equal(second.previousSessionId, S1);
+    await startScheduledSession(second);
+    const S2 = stand.created[1]!.id;
+    await until(() => row(second.id).state === "started");
+    const sent2 = drivers.get(S2)!;
+    assert.equal(
+      sent2.promptTexts[0]!.split("\n")[0],
+      `${scheduledPromptHeader(second)} · previous session pa://session/${S1}`,
+    );
+    assert.ok(sent2.promptTexts[0]!.endsWith("\n\nUpdate the roadmap"));
+    assert.ok((sent2.promptOptions[0]?.attachments?.length ?? 0) > 0);
+    // The durable opening is the clean prompt and its context attachments;
+    // the header and the link are model-only.
+    const [entry] = keyed(S2, second.id);
+    assert.ok(entry);
+    assert.deepEqual(
+      entry.content.filter((block) => block.type === "text"),
+      [{ type: "text", text: "Update the roadmap" }],
+    );
+    assert.ok(entry.content.some((block) => block.type !== "text"));
+  });
+
+  for (const when of ["after creation", "during the turn's last await"]) {
+    it(`R04 a pinned account disabled ${when} fails the opening with its reason, before any append, never on the second eligible account`, async () => {
+      reset();
+      fixture();
+      const pinned = account(`Pinned ${when}`);
+      const second = account(`Second ${when}`);
+      stand.runtime = () =>
+        runtime("pi", {
+          provider: CODEX.provider,
+          modelId: CODEX.id,
+          credentialProfileId: pinned,
+        });
+      let switched: string[] = [];
+      setScheduledSessionStepHookForTests((at) => {
+        const S = stand.created[0]?.id;
+        if (at === "created") switched = bindDriver(S!, pinned);
+        if (at !== "attached") return;
+        if (when === "after creation")
+          profiles.setCredentialProfileEnabled(pinned, false);
+        else {
+          // Stand-in for a disable that lands while the turn door awaits:
+          // the real entitlement check runs, then the account is disabled.
+          const real = sessionAccount.assertSessionModelEntitled;
+          vi.spyOn(
+            sessionAccount,
+            "assertSessionModelEntitled",
+          ).mockImplementation(async (input) => {
+            await real(input);
+            profiles.setCredentialProfileEnabled(pinned, false);
+          });
+        }
+      });
+      const o = newSession({
+        runtime: {
+          provider: CODEX.provider,
+          modelId: CODEX.id,
+          thinkingLevel: "off",
+          credentialProfileId: pinned,
+        },
+      });
+      await startScheduledSession(o);
+      const S = stand.created[0]!.id;
+      await until(() => row(o.id).state !== "claimed");
+      assert.equal(row(o.id).state, "failed");
+      assert.equal(
+        row(o.id).error,
+        `“Pinned ${when}” is disabled.`,
+        "the pin check's own text",
+      );
+      assert.equal(row(o.id).sessionId, S);
+      assert.deepEqual(switched, [], "never moved to the second account");
+      assert.equal(sessionStore.get(S)?.credentialProfileId, pinned);
+      assert.deepEqual(drivers.get(S)!.promptTexts, []);
+      assert.equal(keyed(S, o.id).length, 0);
+      assert.ok(second);
+    });
+  }
+
+  it("R04 an Automatic opening whose account is disabled routes to the next eligible account on the same model", async () => {
+    reset();
+    fixture();
+    const first = account("Automatic first");
+    const next = account("Automatic next");
+    stand.runtime = () =>
+      runtime("pi", {
+        provider: CODEX.provider,
+        modelId: CODEX.id,
+        credentialProfileId: first,
+        source: {
+          model: "explicit",
+          thinkingLevel: "explicit",
+          account: "automatic",
+        },
+      });
+    let switched: string[] = [];
+    setScheduledSessionStepHookForTests((at) => {
+      const S = stand.created[0]?.id;
+      if (at === "created") switched = bindDriver(S!, first);
+      if (at === "attached") profiles.setCredentialProfileEnabled(first, false);
+    });
+    const o = newSession({
+      runtime: {
+        provider: CODEX.provider,
+        modelId: CODEX.id,
+        thinkingLevel: "off",
+      },
+    });
+    await startScheduledSession(o);
+    const S = stand.created[0]!.id;
+    await until(() => row(o.id).state !== "claimed");
+    assert.equal(row(o.id).state, "started", row(o.id).error);
+    assert.deepEqual(switched, [next]);
+    assert.equal(keyed(S, o.id).length, 1);
+  });
+});
+
+describe("IN4 before admission: only a running turn and a Stop hold a new session's opening", () => {
+  it("a Stop holds the opening, which Resume delivers once", async () => {
+    reset();
+    const f = fixture();
+    stand.runtime = () => runtime("pi");
+    setScheduledSessionStepHookForTests((at) => {
+      if (at === "attached") hold.holdAutomaticTurns(stand.created[0]!.id);
+    });
+    const o = newSession();
+    await startScheduledSession(o);
+    const S = stand.created[0]!.id;
+    cleanups.push(() => hold.deleteAutomaticTurnHold(S));
+    await f.scheduler.wake(S);
+    assert.equal(row(o.id).state, "claimed");
+    assert.equal(keyed(S, o.id).length, 0);
+    assert.ok(hold.resumeAutomaticTurns(S));
+    await until(() => row(o.id).state === "started");
+    await f.scheduler.wake(S);
+    assert.equal(keyed(S, o.id).length, 1);
+    assert.equal(drivers.get(S)!.promptTexts.length, 1);
+  });
+
+  it("an opening superseded while a Stop holds it is never sent after Resume", async () => {
+    reset();
+    const f = fixture();
+    stand.runtime = () => runtime("pi");
+    setScheduledSessionStepHookForTests((at) => {
+      if (at === "attached") hold.holdAutomaticTurns(stand.created[0]!.id);
+    });
+    const o = newSession();
+    await startScheduledSession(o);
+    const S = stand.created[0]!.id;
+    cleanups.push(() => hold.deleteAutomaticTurnHold(S));
+    await f.scheduler.wake(S);
+    claim(o.scheduleId, DEC2);
+    assert.equal(row(o.id).state, "superseded");
+    assert.equal(scheduleStore.owesTarget(S, openingsOwedInProcess), false);
+    assert.ok(hold.resumeAutomaticTurns(S));
+    await f.scheduler.wake(S);
+    assert.deepEqual(drivers.get(S)!.promptTexts, []);
+    assert.equal(keyed(S, o.id).length, 0);
+  });
+
+  it("a pending runtime selection that cannot apply fails the opening with its message; an existing-session occurrence keeps its hold", async () => {
+    reset();
+    const f = fixture();
+    const pinned = account("Pending current");
+    const chosen = account("Pending chosen");
+    setPendingRuntimeHostForTests({
+      stateChanged: async () => {},
+      publishRows: async () => {},
+      wake: () => {},
+    });
+    cleanups.push(() => setPendingRuntimeHostForTests(undefined));
+    stand.runtime = () =>
+      runtime("pi", {
+        provider: CODEX.provider,
+        modelId: CODEX.id,
+        credentialProfileId: pinned,
+      });
+    const o = newSession({
+      runtime: {
+        provider: CODEX.provider,
+        modelId: CODEX.id,
+        thinkingLevel: "off",
+        credentialProfileId: pinned,
+      },
+    });
+    // A Stop keeps the opening back while the user picks a runtime that then
+    // cannot apply; Resume offers it.
+    setScheduledSessionStepHookForTests((at) => {
+      const S = stand.created[0]?.id;
+      if (at === "created") bindDriver(S!, pinned);
+      if (at === "attached") hold.holdAutomaticTurns(S!);
+    });
+    await startScheduledSession(o);
+    const S = stand.created[0]!.id;
+    cleanups.push(() => hold.deleteAutomaticTurnHold(S));
+    const existing = owed(S).occurrence;
+    await setSessionPendingRuntime(
+      S,
+      { account: { kind: "account", id: chosen } },
+      "user",
+    );
+    profiles.setCredentialProfileEnabled(chosen, false);
+    assert.equal(row(o.id).state, "claimed");
+    assert.ok(hold.resumeAutomaticTurns(S));
+    await until(() => row(o.id).state !== "claimed");
+    await f.scheduler.wake(S);
+    assert.equal(row(o.id).state, "failed");
+    assert.equal(row(o.id).sessionId, S);
+    assert.notEqual(row(o.id).error, SCHEDULE_INTERRUPTED_START_REASON);
+    assert.ok(row(o.id).error);
+    assert.equal(row(existing.id).state, "claimed", "existing: still a hold");
+    assert.equal(keyed(S, o.id).length, 0);
+    assert.deepEqual(drivers.get(S)!.promptTexts, []);
+  });
+
+  it("a session that cannot be acquired fails the opening with the acquisition reason; an existing-session occurrence stays owed", async () => {
+    reset();
+    const f = fixture();
+    stand.runtime = () => runtime("pi");
+    let existing: ScheduleOccurrenceRecord | undefined;
+    setScheduledSessionStepHookForTests((at) => {
+      if (at !== "attached") return;
+      const S = stand.created[0]!.id;
+      existing = owed(S).occurrence;
+      // The session's harness no longer answers: acquisition returns nothing.
+      drivers.delete(S);
+    });
+    const o = newSession();
+    await startScheduledSession(o);
+    const S = stand.created[0]!.id;
+    await f.scheduler.wake(S);
+    await until(() => row(o.id).state !== "claimed");
+    assert.equal(row(o.id).state, "failed");
+    assert.equal(row(o.id).error, "target session could not be resumed");
+    assert.equal(row(o.id).sessionId, S);
+    assert.equal(row(existing!.id).state, "claimed");
+    assert.equal(keyed(S, o.id).length, 0);
   });
 });

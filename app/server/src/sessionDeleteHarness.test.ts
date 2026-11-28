@@ -141,3 +141,92 @@ test("a delete deletes the Schedules that target the session, and only those", a
   );
   assert.ok(scheduleStore.get(other.id));
 });
+
+test("DL1 deleting a session a new-session Schedule started removes only its link; the Schedule and its history stay", async () => {
+  const { scheduleStore } = await import("./db/scheduleStore.ts");
+  const { outgoing } = await import("./db/links.ts");
+  const { SCHEDULE_INTERRUPTED_START_REASON } =
+    await import("@assistant/shared/schedules");
+  const due = Date.parse("2027-12-01T09:00:00Z");
+  const day = 24 * 60 * 60_000;
+  const grace = { graceMs: 60 * 60_000 };
+  const created = scheduleStore.create(
+    {
+      name: "Roadmap update",
+      prompt: "Update the roadmap",
+      timing: { kind: "daily", time: "09:00", timeZone: "UTC" },
+      target: {
+        kind: "newSession",
+        agentType: "assistant",
+        projectId: "dl1-project",
+        runtime: {
+          provider: "openai-compatible",
+          modelId: "chosen",
+          thinkingLevel: "off",
+        },
+      },
+      createdBy: { kind: "user" },
+    },
+    due - 60_000,
+  );
+  /** A pi session claimed for an occurrence: row and link, no transcript. */
+  const start = (id: string, dueAtMs: number) => {
+    const occurrence = scheduleStore.claimDue(
+      created.id,
+      dueAtMs,
+      grace,
+    ).claimed!;
+    sessionStore.claimScope({
+      id,
+      harness: "pi",
+      agentType: "assistant",
+      scheduled: {
+        admit: () => assert.ok(scheduleStore.markAttempted(occurrence.id)),
+        link: { scheduleId: created.id, occurrenceId: occurrence.id },
+        row: {
+          title: "Roadmap update",
+          provider: "openai-compatible",
+          model: "chosen",
+          thinkingLevel: "off",
+          credentialProfileId: "dl1-profile",
+        },
+      },
+    });
+    assert.equal(scheduleStore.linkedSessionForOccurrence(occurrence.id), id);
+    return occurrence.id;
+  };
+  // An interrupted start keeps its session, and an ordinary one started.
+  const interrupted = start("dl1-interrupted", due);
+  scheduleStore.settleOccurrence(interrupted, "failed", {
+    sessionId: "dl1-interrupted",
+    error: SCHEDULE_INTERRUPTED_START_REASON,
+  });
+  const started = start("dl1-started", due + day);
+  scheduleStore.settleOccurrence(started, "started", {
+    sessionId: "dl1-started",
+  });
+
+  await connection().onDeleteSession("dl1-interrupted");
+  await connection().onDeleteSession("dl1-started");
+
+  for (const id of ["dl1-interrupted", "dl1-started"]) {
+    assert.equal(sessionStore.get(id), undefined, `${id} deleted`);
+    assert.deepEqual(
+      outgoing({ type: "session", id }, "scheduled_by"),
+      [],
+      `${id}: its link is removed`,
+    );
+  }
+  assert.ok(scheduleStore.get(created.id), "the Schedule stays");
+  assert.equal(
+    scheduleStore.linkedSessionForOccurrence(interrupted),
+    undefined,
+  );
+  const failed = scheduleStore.getOccurrence(interrupted);
+  assert.equal(failed?.state, "failed");
+  assert.equal(failed?.error, SCHEDULE_INTERRUPTED_START_REASON);
+  assert.equal(failed?.sessionId, "dl1-interrupted", "history keeps its id");
+  const ordinary = scheduleStore.getOccurrence(started);
+  assert.equal(ordinary?.state, "started");
+  assert.equal(ordinary?.sessionId, "dl1-started");
+});

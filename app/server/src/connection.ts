@@ -5043,6 +5043,9 @@ export class Connection implements Viewer {
       (sessionId: string) => projectStore.forgetSessionProject(sessionId),
       // Deleted targets delete the Schedules that target them.
       (sessionId: string) => scheduleStore.deleteForTarget(sessionId),
+      // A session a new-session Schedule started keeps that Schedule and its
+      // history; only the link goes.
+      (sessionId: string) => scheduleStore.unlinkDeletedSession(sessionId),
     ]) {
       try {
         cleanup(id);
