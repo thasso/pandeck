@@ -3773,19 +3773,19 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   forwarded bodiless, D13). Raw sockets pipe through bounded Transforms that
   only track framing, never read pack content; a request's chunk-size or trailer
   line goes on only once its unit is valid, the last-chunk only with the empty
-  line that ends the message (at most 8 KiB held), so bad framing never reaches
-  GitHub. It answers the marked 400 before any answer; after GitHub's answer
-  started it is only discarded (GitHub's answer wins), after a local one git's
-  socket is cut (D12). An answer is whole when its last byte's write completes
-  (a close-delimited one at GitHub's EOF, by the edge's FIN); then git's upload
-  drains until its message end, its FIN or 2 s, and the edge ends. GitHub's
-  answer wins over the 512 MiB cap for 250 ms plus one I/O turn, else 413.
-  Timers: head 60 s, body 300 s, no progress (a read, a completed write or a
-  drain on either socket) 120 s, total 15 min; 504 before an answer, else both
-  sockets go. A framed answer cut short destroys git's socket. The slot frees
-  once both sockets closed. Each push is one request record under a fixed path
-  (`/github-git/info-refs`, `/receive-pack` or `/other`); its log line adds
-  `upstreamConnectMs=<ms|-1>`.
+  line that ends the message (at most two 4 KiB lines and an LF held,
+  `MAX_PENDING`), so bad framing never reaches GitHub. It answers the marked 400
+  before any answer; after GitHub's answer started it is only discarded
+  (GitHub's answer wins), after a local one git's socket is cut (D12). An answer
+  is whole when its last byte's write completes (a close-delimited one at
+  GitHub's EOF, by the edge's FIN); then git's upload drains until its message
+  end, its FIN or 2 s, and the edge ends. GitHub's answer wins over the 512 MiB
+  cap for 250 ms plus one I/O turn, else 413. Timers: head 60 s, body 300 s, no
+  progress (a read, a completed write or a drain on either socket) 120 s, total
+  15 min; 504 before an answer, else both sockets go. A framed answer cut short
+  destroys git's socket. The slot frees once both sockets closed. Each push is
+  one request record under a fixed path (`/github-git/info-refs`,
+  `/receive-pack` or `/other`); its log line adds `upstreamConnectMs=<ms|-1>`.
 
 - **Pandeck in client mode** (`remoteIntegrations.ts`, installed by
   `gatewayClientLink.ts`): Settings → Jira sends a newly entered token with the
