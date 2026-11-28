@@ -365,6 +365,8 @@ function validateResolveApproval(msg: Record<string, unknown>): string | null {
     }
     return checkOptionalFields(msg.edits, { peerTurnCap: NUMBER });
   }
+  if (msg.edits.kind === "scheduleChange")
+    return scheduleChangeEditsError(msg.edits);
   if (!Array.isArray(msg.edits.items)) return "edits.items must be an array";
   for (const item of msg.edits.items) {
     if (!isPlainObject(item)) return "each edits.items entry must be an object";
@@ -386,6 +388,78 @@ function validateResolveApproval(msg: Record<string, unknown>): string | null {
     )
       return 'edits.items owner must be "coordinator" or "user"';
   }
+  return null;
+}
+
+const SCHEDULE_CHANGE_EDIT_KEYS = new Set([
+  "rowId",
+  "prompt",
+  "timing",
+  "runtime",
+]);
+const SCHEDULE_RUNTIME_KEYS = new Set([
+  "provider",
+  "modelId",
+  "thinkingLevel",
+  "credentialProfileId",
+]);
+
+/**
+ * A Schedule change card's edits: per row only a prompt, a zone-less timing
+ * and a whole runtime. Authority, the target and the name never travel in an
+ * edit. Whether the timing is still ahead and the runtime can run is the
+ * card's executor's `prepare` decision.
+ */
+function scheduleChangeEditsError(
+  edits: Record<string, unknown>,
+): string | null {
+  if (!Array.isArray(edits.items)) return "edits.items must be an array";
+  for (const item of edits.items) {
+    if (!isPlainObject(item)) return "each edits.items entry must be an object";
+    const rowId = checkRequiredFields(item, { rowId: STRING });
+    if (rowId) return rowId;
+    const foreign = Object.keys(item).find(
+      (key) => !SCHEDULE_CHANGE_EDIT_KEYS.has(key),
+    );
+    if (foreign !== undefined) return `edits.items ${foreign} is not editable`;
+    if (hasOwn(item, "prompt") && !isString(item.prompt))
+      return "edits.items prompt must be a string";
+    if (hasOwn(item, "timing")) {
+      const timing = scheduleTimingInputError(
+        item.timing,
+        "edits.items timing",
+      );
+      if (timing) return timing;
+    }
+    if (hasOwn(item, "runtime")) {
+      const runtime = scheduleRuntimeEditError(item.runtime);
+      if (runtime) return runtime;
+    }
+  }
+  return null;
+}
+
+/** A whole runtime: each field optional, the model named as a pair or not at all. */
+function scheduleRuntimeEditError(runtime: unknown): string | null {
+  if (!isPlainObject(runtime)) return "edits.items runtime must be an object";
+  const foreign = Object.keys(runtime).find(
+    (key) => !SCHEDULE_RUNTIME_KEYS.has(key),
+  );
+  if (foreign !== undefined)
+    return `edits.items runtime.${foreign} is not a runtime field`;
+  for (const key of ["provider", "modelId", "credentialProfileId"] as const)
+    if (
+      hasOwn(runtime, key) &&
+      (!isString(runtime[key]) || runtime[key].length === 0)
+    )
+      return `edits.items runtime.${key} must be a non-empty string`;
+  if (hasOwn(runtime, "provider") !== hasOwn(runtime, "modelId"))
+    return "edits.items runtime.provider and runtime.modelId must be set together";
+  if (
+    hasOwn(runtime, "thinkingLevel") &&
+    !isThinkingLevel(runtime.thinkingLevel)
+  )
+    return "edits.items runtime.thinkingLevel must be a thinking level";
   return null;
 }
 
@@ -732,22 +806,25 @@ const SCHEDULE_TIMING_REQUIRED: Record<string, FieldSpecMap> = {
  * A user timing: exactly its kind's keys. The zone is the Schedule's own and
  * never travels, so `timeZone` is refused like any other foreign key.
  */
-function scheduleTimingInputError(value: unknown): string | null {
-  if (!isPlainObject(value)) return "patch.timing must be an object";
+function scheduleTimingInputError(
+  value: unknown,
+  path = "patch.timing",
+): string | null {
+  if (!isPlainObject(value)) return `${path} must be an object`;
   const kind = value.kind;
   if (!isString(kind) || !hasOwn(SCHEDULE_TIMING_KEYS, kind))
-    return "patch.timing.kind must be once, daily, weekdays, weekly or monthly";
+    return `${path}.kind must be once, daily, weekdays, weekly or monthly`;
   const allowed = SCHEDULE_TIMING_KEYS[kind]!;
   const foreign = Object.keys(value).find((key) => !allowed.includes(key));
   if (foreign !== undefined)
-    return `patch.timing.${foreign} is not a ${kind} timing field`;
+    return `${path}.${foreign} is not a ${kind} timing field`;
   const required = checkRequiredFields(value, SCHEDULE_TIMING_REQUIRED[kind]!);
-  if (required) return `patch.timing.${required}`;
+  if (required) return `${path}.${required}`;
   const window = checkOptionalFields(value, {
     startsOn: STRING,
     endsOn: STRING,
   });
-  return window ? `patch.timing.${window}` : null;
+  return window ? `${path}.${window}` : null;
 }
 
 /**

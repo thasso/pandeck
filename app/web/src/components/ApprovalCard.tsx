@@ -16,6 +16,7 @@ import {
   AlertTriangle,
   Archive,
   Bot,
+  CalendarClock,
   CheckCheck,
   ChevronDown,
   CircleDot,
@@ -206,6 +207,7 @@ const KIND_ICON: Partial<Record<ApprovalCardData["body"]["kind"], LucideIcon>> =
     settingsInput: KeyRound,
     approvalGrantsRequest: ShieldCheck,
     sessionRuntime: Repeat,
+    scheduleChange: CalendarClock,
   };
 
 function headerIcon(body: ApprovalCardData["body"]): LucideIcon {
@@ -1435,6 +1437,9 @@ function Body({
     return <ManagedCommitOverrideBody body={b} />;
   if (b.kind === "settingsInput")
     return <SettingsInputApprovalBody body={b} {...settingsInput} />;
+  // No body of its own yet: the shared chrome (title, summary, decision)
+  // carries the card. Nothing proposes one until the body exists.
+  if (b.kind === "scheduleChange") return null;
   if (b.kind === "approvalGrantsRequest")
     return (
       <ApprovalGrantsRequestBody

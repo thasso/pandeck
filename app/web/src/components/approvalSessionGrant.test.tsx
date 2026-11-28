@@ -253,3 +253,61 @@ test("a card covered by its own session's grant names no other session", () => {
 
   expect(container!.textContent).not.toContain("Covered by");
 });
+
+/** A Schedule change card whose rows carry the authority the server sealed. */
+function scheduleChange(
+  ...authorities: Array<"card" | "grant">
+): ApprovalCardData {
+  return {
+    renderKind: "approval",
+    id: "ap_schedule",
+    sessionId: "session-1",
+    kind: "scheduleChange",
+    status: "pending",
+    title: "Change a Schedule",
+    createdAt: 0,
+    body: {
+      kind: "scheduleChange",
+      items: authorities.map((authority, index) => ({
+        rowId: `row_${index}`,
+        operation: "disable",
+        scheduleId: `sched-${index}`,
+        authority,
+        after: {
+          name: "Roadmap update",
+          prompt: "Update the roadmap.",
+          timing: {
+            kind: "weekly",
+            days: ["mon"],
+            time: "11:00",
+            timeZone: "Europe/Berlin",
+          },
+          target: { kind: "session", sessionId: "other-session" },
+          enabled: false,
+        },
+        nextOccurrences: [],
+      })),
+    },
+  };
+}
+
+test("a Schedule change card offers the session grant only when every row may take it", () => {
+  render(<ApprovalCard approval={scheduleChange("grant", "grant")} />);
+  expect(buttonLabels()).toEqual([
+    "Reject",
+    "Approve for session",
+    "",
+    "Approve",
+  ]);
+  act(() => root?.unmount());
+  root = null;
+  container?.remove();
+
+  for (const authorities of [["card"], ["grant", "card"]] as const) {
+    render(<ApprovalCard approval={scheduleChange(...authorities)} />);
+    expect(buttonLabels()).toEqual(["Reject", "Approve"]);
+    act(() => root?.unmount());
+    root = null;
+    container?.remove();
+  }
+});

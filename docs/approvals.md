@@ -27,6 +27,7 @@ hidden prompt through `agentHandoffs.ts`.
 | `approvalGrantsRequest`   | `approval_grants_request`                                                                                                                  | none: never granted                                                    |
 | `settingsInput`           | `settings_request_input`, `accounts_sign_in`                                                                                               | none: never granted                                                    |
 | `sessionRuntime`          | `session_control` `set_runtime` changing a child's model to one its definition does not list, or a definition-less child's model or effort | none: never granted                                                    |
+| `scheduleChange`          | not raised yet; `schedule_manage` (`docs/schedules.md`, "Who may change what")                                                             | `schedule`, only when every row is a grant row                         |
 
 `github_resolve_review_thread` also raises a `githubPullRequest` card, with
 operation `resolveThread`. Resolving and reopening both use `github:comment`,

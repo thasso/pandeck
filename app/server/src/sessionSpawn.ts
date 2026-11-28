@@ -40,7 +40,6 @@ import {
   type SessionSpawnResolutionEdits,
   peerRuntimeFamilyOf,
   supportedThinkingLevelsForModel,
-  THINKING_LEVELS,
   type ThinkingLevel,
 } from "@assistant/shared";
 import {
@@ -92,6 +91,7 @@ import type { SessionAgent } from "./agents/sessionAgent.ts";
 import { resolveUsableWorktree } from "./worktrees/sessionCwd.ts";
 import { worktreeIdForSession } from "./db/worktreeStore.ts";
 import { broadcastWorktreeList } from "./worktrees/worktrees.ts";
+import { clampThinking, settleApprovedRuntime } from "./approvedRuntime.ts";
 
 /** How many sessions one proposal may carry: a card nobody can read is not a gate. */
 export const MAX_SPAWN_ROWS = 8;
@@ -172,32 +172,6 @@ function fallbackRuntimeOf(
     thinkingLevel:
       (meta.thinkingLevel as ThinkingLevel | undefined) ?? "medium",
   };
-}
-
-/**
- * The greatest supported level at or below the request.
- *
- * Never rounds upward: a hint is a ceiling, and turning `minimal` into a
- * model's `xhigh` because the exact level is missing from its ladder would make
- * the cheapest hint the most expensive setting. Only a model whose whole ladder
- * starts above the request (Fable has no `off`) falls back to its lowest level,
- * which is then the closest honest answer. An unrecognized level lands there
- * too, so an untrusted value can never buy more thinking than it asked for.
- */
-function clampThinking(
-  level: ThinkingLevel,
-  model: ModelOption,
-): ThinkingLevel {
-  const supported = supportedThinkingLevelsForModel(model);
-  if (supported.includes(level)) return level;
-  const wanted = THINKING_LEVELS.indexOf(level);
-  const ordered = [...supported].sort(
-    (a, b) => THINKING_LEVELS.indexOf(a) - THINKING_LEVELS.indexOf(b),
-  );
-  const atOrBelow = ordered.filter(
-    (candidate) => wanted >= 0 && THINKING_LEVELS.indexOf(candidate) <= wanted,
-  );
-  return atOrBelow[atOrBelow.length - 1] ?? ordered[0] ?? "off";
 }
 
 function accountNameOf(profileId: string): string | undefined {
@@ -815,26 +789,25 @@ async function settledItem(
     throw new Error('owner must be "coordinator" or "user".');
   if (item.owner === "user" && item.responseRequested)
     throw new Error("A user-owned session cannot request a reply.");
-  const profile = enabledCredentialProfileById(item.credentialProfileId);
-  if (!profile)
-    throw new Error(
-      `The account for "${item.title}" is not enabled — pick another one, or skip that row.`,
-    );
-  if (requiresEnterprise && !profile.enterprise)
-    throw new Error(
-      `The account for "${item.title}" is not marked as enterprise — pick an enterprise account, or skip that row.`,
-    );
-  if (!accountServesModel(profile, item.provider))
-    throw new Error(
-      `"${profile.name}" cannot run ${item.provider} models — pick a matching account for "${item.title}".`,
-    );
-  const model = (await modelsForProfile(item.credentialProfileId)).find(
-    (option) => option.provider === item.provider && option.id === item.modelId,
+  // Clamped, not refused: the level is derived from a model choice the user
+  // may have just changed, and clamping only ever moves it DOWN.
+  const { accountName, model, thinkingLevel } = await settleApprovedRuntime(
+    item,
+    {
+      requiresEnterprise,
+      effort: "clamp",
+      refusals: {
+        accountUnavailable: () =>
+          `The account for "${item.title}" is not enabled — pick another one, or skip that row.`,
+        notEnterprise: () =>
+          `The account for "${item.title}" is not marked as enterprise — pick an enterprise account, or skip that row.`,
+        providerUnsupported: (account) =>
+          `"${account}" cannot run ${item.provider} models — pick a matching account for "${item.title}".`,
+        modelUnavailable: (account) =>
+          `"${account}" no longer offers ${item.provider}/${item.modelId} — pick another model for "${item.title}", or skip that row.`,
+      },
+    },
   );
-  if (!model)
-    throw new Error(
-      `"${profile.name}" no longer offers ${item.provider}/${item.modelId} — pick another model for "${item.title}", or skip that row.`,
-    );
   // The role must still exist as the persona the row was checked for; the
   // card keeps it pending otherwise. Execution reads it again.
   if (item.agent !== undefined) await approvedAgentOf(item);
@@ -851,10 +824,8 @@ async function settledItem(
         }
       : {}),
     modelName: model.name,
-    accountName: profile.name,
-    // Clamped, not refused: the level is derived from a model choice the user
-    // may have just changed, and clamping only ever moves it DOWN.
-    thinkingLevel: clampThinking(item.thinkingLevel, model),
+    accountName,
+    thinkingLevel,
   };
 }
 

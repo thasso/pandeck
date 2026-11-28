@@ -73,8 +73,10 @@ import type {
 import { clampInt } from "./memoryValidation.ts";
 import type {
   ScheduleOccurrenceSummary,
+  ScheduleRuntimeOverrides,
   ScheduleSettings,
   ScheduleSummary,
+  ScheduleTimingInput,
   ScheduleUserPatch,
 } from "./schedules.ts";
 import type {
@@ -3668,7 +3670,8 @@ export type ApprovalKind =
   | "agentDefinition"
   | "approvalGrantsRequest"
   | "settingsInput"
-  | "sessionRuntime";
+  | "sessionRuntime"
+  | "scheduleChange";
 /**
  * pending → executing → executed | failed (approved path); rejected (declined);
  * superseded (a newer card from the same session replaced it while pending).
@@ -4300,6 +4303,94 @@ export interface SessionRuntimeApprovalBody {
   account?: { id: string; name: string };
 }
 
+/**
+ * A Schedule as a {@link ScheduleChangeApprovalBody} shows it: the fields an
+ * operation reads or writes, never its authority.
+ */
+export type ScheduleChangeSnapshot = Pick<
+  ScheduleSummary,
+  "name" | "prompt" | "timing" | "target" | "enabled"
+>;
+
+/** A Schedule field an agent's update sets (`schedule_manage`). */
+export type ScheduleChangeField = "name" | "prompt" | "timing" | "target";
+
+/**
+ * One runtime field of a new-session Schedule as it would run now: set on the
+ * Schedule (`explicit`), or the agent definition's default (`definition`).
+ */
+export interface ScheduleRuntimePreviewField<T> {
+  value: T;
+  source: "explicit" | "definition";
+  /** An explicit model the definition does not list. */
+  outsideDefinition?: true;
+}
+
+/** What a new-session Schedule would run on, refreshed by the card's server. */
+export interface ScheduleRuntimePreview {
+  model: ScheduleRuntimePreviewField<{
+    provider: string;
+    modelId: string;
+    modelName?: string;
+  }>;
+  thinkingLevel: ScheduleRuntimePreviewField<ThinkingLevel>;
+  /** The pinned account's name; absent means Automatic. */
+  accountName?: string;
+}
+
+/**
+ * One queued Schedule operation on a {@link ScheduleChangeApprovalBody}.
+ *
+ * `after` is the Schedule as the operation leaves it; for a delete, the one it
+ * deletes. An update's `changes` lists the fields it sets, so the executor
+ * rebuilds the exact operation from `after`: a listed field is a change even
+ * when it equals `before`, and an unlisted one is not, whatever `after` shows.
+ * The user's edits add the field they edit.
+ */
+export interface ScheduleChangeApprovalItem {
+  /** Stable within the card; the key an edit addresses. */
+  rowId: string;
+  operation: "create" | "update" | "enable" | "disable" | "delete";
+  /**
+   * The Schedule operated on. Absent on a create, and on a row that follows a
+   * queued create (`followsRowId`) until that create has run.
+   */
+  scheduleId?: string;
+  /**
+   * Server-sealed at proposal: `card` rows only the user's click approves;
+   * `grant` rows the `schedule` grant may cover. No edit changes it, and the
+   * executor classifies every row again before it writes.
+   */
+  authority: "card" | "grant";
+  /** The earlier row on this card that queued the same Schedule. */
+  followsRowId?: string;
+  /** Update only: the fields the operation sets. */
+  changes?: ScheduleChangeField[];
+  /** The Schedule as it stood at proposal; absent on a create. */
+  before?: ScheduleChangeSnapshot;
+  after: ScheduleChangeSnapshot;
+  /** A new-session target's runtime as it would run; absent otherwise. */
+  runtimePreview?: ScheduleRuntimePreview;
+  /** The next due instants of `after.timing`, at most three. */
+  nextOccurrences: number[];
+  /** The Schedule this row wrote, once executed. */
+  result?: { scheduleId: string };
+  /** This row's own failure; the rest of the card still ran. */
+  error?: string;
+}
+
+/**
+ * The Schedule operations one `schedule_manage` call could not apply on its
+ * own (`docs/schedules.md`, "Who may change what"). Approving runs them in
+ * order, and each Schedule written becomes the user's.
+ */
+export interface ScheduleChangeApprovalBody {
+  kind: "scheduleChange";
+  /** Server-derived source-session requirement, sealed with the pending card. */
+  requiresEnterprise?: boolean;
+  items: ScheduleChangeApprovalItem[];
+}
+
 export type ApprovalBody =
   | GithubPullRequestApprovalBody
   | GithubIssueApprovalBody
@@ -4319,7 +4410,8 @@ export type ApprovalBody =
   | AgentDefinitionApprovalBody
   | ApprovalGrantsRequestBody
   | SettingsInputApprovalBody
-  | SessionRuntimeApprovalBody;
+  | SessionRuntimeApprovalBody
+  | ScheduleChangeApprovalBody;
 
 /**
  * The user's per-row adjustments, sent WITH the approve decision rather than
@@ -4362,11 +4454,28 @@ export interface ApprovalGrantsRequestResolutionEdits {
   peerTurnCap?: number;
 }
 
+/**
+ * The user's changes to a Schedule change card, row by row. An edit adds its
+ * field to what the row changes.
+ */
+export interface ScheduleChangeResolutionEdits {
+  kind: "scheduleChange";
+  items: Array<{
+    rowId: string;
+    prompt?: string;
+    /** In the Schedule's own zone. */
+    timing?: ScheduleTimingInput;
+    /** Replaces the whole runtime; an absent field is the agent's default. */
+    runtime?: ScheduleRuntimeOverrides;
+  }>;
+}
+
 /** Edits carried by a `resolveApproval` decision, discriminated like the body. */
 export type ApprovalResolutionEdits =
   | SessionSpawnResolutionEdits
   | SettingsInputResolutionEdits
-  | ApprovalGrantsRequestResolutionEdits;
+  | ApprovalGrantsRequestResolutionEdits
+  | ScheduleChangeResolutionEdits;
 
 /**
  * @payload ApprovalCard

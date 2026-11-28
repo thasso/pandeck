@@ -738,6 +738,23 @@ Phase 3 ([Task-1501](pa://task/1501)), in progress:
 - Deleting a session removes its `scheduled_by` link
   (`scheduleStore.unlinkDeletedSession`); the Schedule and its history stay.
 - No tool or card creates a new-session Schedule yet.
+- The `scheduleChange` card's wire shape (`ScheduleChangeApprovalBody` and
+  `ScheduleChangeResolutionEdits`, `app/shared/protocol.ts`). Each row seals its
+  `authority` (`card` or `grant`); an update lists the fields it sets in
+  `changes`, so a field it sets counts as a change even when `after` repeats the
+  stored value. Edits carry only a prompt, a zone-less timing and a whole
+  runtime per row, checked for shape at the wire. `approvalGrantKeys` gives
+  `schedule` only for a card whose rows are all grant rows, so a card-always row
+  is never covered and its card offers no "Approve for session". The `schedule`
+  grant is listed with its agreed label and coverage. The web card shows its
+  title and summary without a body. No executor is registered and nothing raises
+  the card yet.
+- `settleApprovedRuntime` (`app/server/src/approvedRuntime.ts`), extracted from
+  the spawn card's approve-time check, proves an approved account, model and
+  effort on exactly that account: enabled, enterprise when required, serving the
+  provider and still offering the model. The spawn card clamps the effort down
+  as before; the schedule card's `prepare` will refuse an effort the model
+  cannot run.
 - `classifyScheduleOperation` (`schedules/scheduleAuthority.ts`) answers the
   authority table's first matching row (`card`, `cardless` or `grant`) from the
   stored Schedule and spawn ownership at each call; `schedule_manage` shares its
