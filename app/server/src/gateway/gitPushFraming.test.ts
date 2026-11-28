@@ -9,6 +9,7 @@ import { randomBytes } from "node:crypto";
 import { test } from "vitest";
 import {
   bodyTracker,
+  MAX_PENDING,
   HEAD_MAX_BYTES,
   HEAD_MAX_LINES,
   parseRequestHead,
@@ -311,4 +312,40 @@ test("trackers: trailers, oversize size lines and broken framing are errors", ()
     track({ kind: "chunked" }, Buffer.from("3\nabc"), []).error,
     "framing",
   );
+});
+
+test("trackers: `pending` covers exactly the unvalidated framing at every split, never DATA, at most MAX_PENDING (D12)", () => {
+  // Fed byte by byte: the pending count after each byte.
+  const pendingAfter = (body: string): number[] => {
+    const tracker = bodyTracker({ kind: "chunked" }, { trailers: false });
+    return [...Buffer.from(body, "latin1")].map((byte) => {
+      tracker.feed(Buffer.from([byte]));
+      return tracker.pending;
+    });
+  };
+  // "3\r\n" held until its LF; DATA never; the CR after data held until its
+  // LF; the last-chunk held until the empty line ends the message.
+  assert.deepEqual(
+    pendingAfter("3\r\nabc\r\n0\r\n\r\n"),
+    [1, 2, 0, 0, 0, 0, 1, 0, 1, 2, 3, 4, 0],
+  );
+  // An extension on the last-chunk is part of the held unit.
+  assert.deepEqual(pendingAfter("0;e\r\n\r\n"), [1, 2, 3, 4, 5, 6, 0]);
+  // Lengths and close-delimited bodies hold nothing.
+  for (const framing of [
+    { kind: "length", length: 5 },
+    { kind: "close" },
+  ] as const) {
+    const tracker = bodyTracker(framing, { trailers: false });
+    tracker.feed(Buffer.from("abc"));
+    assert.equal(tracker.pending, 0);
+  }
+  // The largest a request can hold: the longest last-chunk line and a
+  // trailer line one byte short of failing.
+  const tracker = bodyTracker({ kind: "chunked" }, { trailers: false });
+  tracker.feed(Buffer.from(`0;${"x".repeat(4093)}\r\n${"t".repeat(4096)}`));
+  assert.equal(tracker.error, undefined);
+  assert.equal(tracker.pending, MAX_PENDING);
+  tracker.feed(Buffer.from("t"));
+  assert.equal(tracker.error, "size-line");
 });

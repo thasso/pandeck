@@ -11,6 +11,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import { Readable, Writable } from "node:stream";
 import tls from "node:tls";
 import { afterEach, beforeEach, test } from "vitest";
 import {
@@ -29,6 +30,7 @@ import type { RawObservation, TraceRequest } from "./forward.ts";
 import { createPushTickets, gitPushRefusal } from "./gitPush.ts";
 import {
   createGitPushRoute,
+  progressSink,
   PUSH_ALPN,
   type GitPushEvent,
   type GitPushLimits,
@@ -101,7 +103,14 @@ const admitted = (client: typeof CLIENT_A): PushAdmission => ({
   registryUnavailable: false,
 });
 
-async function startEdge(limits: Partial<GitPushLimits> = {}): Promise<Edge> {
+/**
+ * `onAccept` sees each accepted push socket before the route does: a test
+ * fake for how the socket completes its writes.
+ */
+async function startEdge(
+  limits: Partial<GitPushLimits> = {},
+  onAccept?: (socket: tls.TLSSocket) => void,
+): Promise<Edge> {
   const tickets = createPushTickets();
   const token = randomBytes(20).toString("hex");
   const events: GitPushEvent[] = [];
@@ -135,7 +144,7 @@ async function startEdge(limits: Partial<GitPushLimits> = {}): Promise<Edge> {
     },
     tickets,
     admit: () => edge.admission,
-    duplicateRelayId: () => edge.duplicate,
+    relayIdRefused: () => edge.duplicate,
     observe: (view, _admitted, shown): RawObservation => {
       const entry: Observed = { view, shown, request: 0, response: 0 };
       observed.push(entry);
@@ -160,8 +169,12 @@ async function startEdge(limits: Partial<GitPushLimits> = {}): Promise<Edge> {
       ALPNProtocols: [PUSH_ALPN, "http/1.1"],
     },
     (socket) => {
-      if (socket.alpnProtocol === PUSH_ALPN) route.accept(socket);
-      else socket.destroy();
+      if (socket.alpnProtocol !== PUSH_ALPN) {
+        socket.destroy();
+        return;
+      }
+      onAccept?.(socket);
+      route.accept(socket);
     },
   );
   const sockets = new Set<tls.TLSSocket>();
@@ -323,22 +336,191 @@ test("E-shape: malformed heads and framing get 400 bad-request with no vault or 
   assert.equal(edge.route.inFlight, 0);
 });
 
-test("E-shape: trailer fields and oversize chunk-size lines in the body get 400 and the upstream is cut", async () => {
-  for (const tail of [
-    "3\r\nabc\r\n0\r\nX-Trailer: 1\r\n\r\n",
-    `3;${"x".repeat(4100)}\r\nabc\r\n0\r\n\r\n`,
-    `${"0".repeat(16)}3\r\nabc\r\n0\r\n\r\n`,
-  ]) {
-    const edge = await startEdge();
-    const client = await connect(edge);
-    client.socket.write(postHead(edge.ticket(), "chunked") + tail);
-    const reply = await answer(client);
-    assert.equal(reply.status, 400);
-    assert.equal(reply.body.toString(), marked("bad-request"));
-    const up = upstream.connections.at(-1);
-    if (up) await up.closed;
-    await edge.close();
+const delay = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * One chunked POST whose body (after the head) arrives in two reads split
+ * at `at`; GitHub reads it and answers 200 at the last-chunk. What GitHub
+ * read, and git's answer.
+ */
+async function splitPost(edge: Edge, body: string, at: number) {
+  const before = upstream.connections.length;
+  const client = await connect(edge);
+  client.socket.write(postHead(edge.ticket(), "chunked") + body.slice(0, at));
+  // An error in the first part may be answered before GitHub sees a head.
+  await until(
+    () =>
+      upstream.connections.length > before ||
+      splitResponse(client.received()) !== undefined,
+    3_000,
+  );
+  const up =
+    upstream.connections.length > before
+      ? upstream.connections.at(-1)
+      : undefined;
+  if (up) await Promise.race([up.head, delay(500)]);
+  // The route reads the first part on its own before the rest arrives.
+  await delay(20);
+  if (!client.socket.destroyed) client.socket.write(body.slice(at));
+  const reply = await answer(client);
+  if (up) await Promise.race([up.closed, delay(2_000)]);
+  client.socket.destroy();
+  await until(() => edge.route.inFlight === 0, 3_000);
+  return { reply, upstreamBody: up ? up.body().toString("latin1") : "" };
+}
+
+test("E-shape (D12): framing units split across reads are validated before they go on; the offending unit, and a last-chunk before bad trailers, never reach GitHub; valid bodies at every split pass byte-identical", async () => {
+  const edge = await startEdge();
+  upstream.onConnection = answerAfterBody(
+    "HTTP/1.1 200 OK\r\ncontent-type: application/x-git-receive-pack-result\r\ncontent-length: 0\r\n\r\n",
+  );
+  const prefix = "3\r\nabc\r\n";
+  // [name, body, the validated bytes before the offending unit]. GitHub may
+  // read any of it that ends on a unit boundary: after a data chunk's size
+  // line, after any DATA byte, after the CRLF that ends a chunk's data.
+  // Validated units in the same read as the error are dropped with it.
+  const boundaries = new Set([0, 3, 4, 5, 6, 8, 11, 12, 13, 14]);
+  const bad: [string, string, string][] = [
+    ["trailer field", `${prefix}0\r\nX-Trailer: 1\r\n\r\n`, prefix],
+    ["bare LF on the last-chunk", `${prefix}0\n\r\n`, prefix],
+    [
+      "last-chunk extension, then a trailer",
+      `${prefix}0;e=1\r\nT: 1\r\n\r\n`,
+      prefix,
+    ],
+    ["non-hex size line", `${prefix}zz\r\nabc\r\n0\r\n\r\n`, prefix],
+    [
+      "17 hex digits",
+      `${prefix}${"0".repeat(16)}3\r\nabc\r\n0\r\n\r\n`,
+      prefix,
+    ],
+    [
+      "size line over 4 KiB",
+      `${prefix}3;${"x".repeat(4100)}\r\nabc\r\n0\r\n\r\n`,
+      prefix,
+    ],
+    ["data overrun", `${prefix}3\r\nabcX\r\n0\r\n\r\n`, `${prefix}3\r\nabc`],
+    [
+      "CR then no LF after data",
+      `${prefix}3\r\nabc\rX0\r\n\r\n`,
+      `${prefix}3\r\nabc`,
+    ],
+  ];
+  let runs = 0;
+  let wholePrefix = 0;
+  for (const [name, body, validated] of bad) {
+    const splits =
+      body.length > 64
+        ? [1, 8, 9, 10, 12, 100, 4000, 4100, 4106, 4108, body.length - 5]
+        : Array.from({ length: body.length - 1 }, (_, i) => i + 1);
+    for (const at of splits) {
+      const { reply, upstreamBody } = await splitPost(edge, body, at);
+      const where = `${name}, split at ${at}`;
+      assert.equal(reply.status, 400, where);
+      assert.equal(reply.body.toString(), marked("bad-request"), where);
+      // Only validated units: no offending prefix, no last-chunk.
+      assert.ok(
+        validated.startsWith(upstreamBody) &&
+          boundaries.has(upstreamBody.length),
+        `${where}: GitHub read ${JSON.stringify(upstreamBody.slice(0, 40))}`,
+      );
+      if (upstreamBody === validated) wholePrefix++;
+      runs++;
+    }
   }
+  const badRuns = runs;
+  // Contrary cases: valid bodies, last-chunk extension included, at every
+  // split reach GitHub byte-identical and get its answer.
+  for (const body of [
+    `${prefix}0\r\n\r\n`,
+    `${prefix}a;ext=1\r\n0123456789\r\n0;e=1\r\n\r\n`,
+  ]) {
+    upstream.onConnection = (connection) => {
+      void connection
+        .bodyBytes(body.length)
+        .then(() =>
+          connection.send(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/x-git-receive-pack-result\r\ncontent-length: 0\r\n\r\n",
+          ),
+        );
+    };
+    for (let at = 1; at < body.length; at++) {
+      const { reply, upstreamBody } = await splitPost(edge, body, at);
+      assert.equal(reply.status, 200, `valid, split at ${at}`);
+      assert.equal(upstreamBody, body, `valid, split at ${at}`);
+      runs++;
+    }
+  }
+  assert.ok(runs > 150, `${runs} runs`);
+  // Split after the validated units and before the bad one, they went on.
+  assert.ok(wholePrefix > badRuns / 4, `${wholePrefix} of ${badRuns}`);
+  await until(() => edge.route.inFlight === 0, 2_000);
+}, 60_000);
+
+test("E-shape (D12): bad request framing after GitHub's answer started never cuts it: whole with byte parity, recorded complete, then the drain's FIN; after a local answer it is cut", async () => {
+  const edge = await startEdge({ lingerMs: 300 });
+  const tail = "5\r\nhello\r\n0\r\n\r\n";
+  let wrote!: () => void;
+  const answerStarted = new Promise<void>((resolve) => (wrote = resolve));
+  let finishAnswer!: () => void;
+  const rest = new Promise<void>((resolve) => (finishAnswer = resolve));
+  upstream.onConnection = (connection) => {
+    void (async () => {
+      await connection.bodyBytes(8);
+      connection.send(
+        "HTTP/1.1 403 Forbidden\r\ntransfer-encoding: chunked\r\n\r\n3\r\nno!\r\n",
+      );
+      wrote();
+      await rest;
+      connection.send(tail);
+    })();
+  };
+  const client = await connect(edge);
+  client.socket.write(postHead(edge.ticket(), "chunked") + "3\r\nabc\r\n");
+  await answerStarted;
+  await until(() => client.received().includes("no!"), 3_000);
+  client.socket.write("zz\r\nmore bytes git sends\r\n");
+  await delay(50);
+  finishAnswer();
+  const reply = await answer(client);
+  assert.equal(reply.status, 403);
+  assert.equal(reply.body.toString(), `3\r\nno!\r\n${tail}`);
+  await client.closed;
+  assert.ok(client.endAt !== undefined, "FIN");
+  assert.equal(client.error, undefined, "no reset");
+  const whole = edge.stamp("whole")!;
+  assert.ok(edge.stamp("fin", whole)! - whole >= 250, "FIN after the linger");
+  assert.equal(edge.observed[0]!.status, 403);
+  assert.equal(edge.observed[0]!.ended, "complete");
+  await until(() => edge.route.inFlight === 0, 2_000);
+
+  // A local answer already started (GitHub's POST 401, mapped): bad framing
+  // after it cuts git's side, the refusal already whole.
+  upstream.onConnection = (connection) => {
+    void connection
+      .bodyBytes(8)
+      .then(() =>
+        connection.send(
+          "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n",
+        ),
+      );
+  };
+  const local = await connect(edge);
+  local.socket.write(postHead(edge.ticket(), "chunked") + "3\r\nabc\r\n");
+  const refused = await answer(local);
+  assert.equal(refused.body.toString(), marked("github-refused"));
+  local.socket.write("zz\r\n");
+  await local.closed;
+  const names = edge.events
+    .filter((event) => event.conn === 2)
+    .map((event) => event.name);
+  assert.ok(names.includes("whole"), names.join(","));
+  assert.ok(
+    names.includes("destroy") && !names.includes("fin"),
+    names.join(","),
+  );
+  assert.equal(edge.observed[1]!.refused, "git-push-github-refused");
 });
 
 // --- admission, ticket, auth --------------------------------------------
@@ -622,7 +804,7 @@ test("E-bytes: a 3 MiB chunked body with irregular chunks and extensions, and a 
   }
 });
 
-test("E-bytes: chunked, CL and close-delimited answers come back byte-identical; a 204 is whole at its head whatever its framing fields (a 304 is 3xx, the moved refusal); 100 is dropped and 101 is 502", async () => {
+test("E-bytes: chunked, CL and close-delimited answers come back byte-identical; a 204, and a 304 on GET and POST (D13), are whole at their head whatever their framing fields; 100 is dropped and 101 is 502", async () => {
   const data = randomBytes(2 * MIB);
   const chunkedAnswer = chunkedBody(data, [3, 65_536, 999, 128_000], true);
   const cases: [string, Buffer, boolean][] = [
@@ -657,21 +839,59 @@ test("E-bytes: chunked, CL and close-delimited answers come back byte-identical;
     );
     await edge.close();
   }
-  for (const head of [
-    "HTTP/1.1 204 No Content\r\ncontent-length: 10\r\n\r\n",
-    "HTTP/1.1 204 No Content\r\ntransfer-encoding: chunked\r\n\r\n",
-    "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",
-  ]) {
+  // Bodiless: whole at the head, then FIN (the request has ended), never a
+  // reset. A 304 is forwarded, not mapped to moved, on GET and POST (D13).
+  const bodiless: [string, "get" | "post", number][] = [
+    ["HTTP/1.1 204 No Content\r\ncontent-length: 10\r\n\r\n", "post", 204],
+    [
+      "HTTP/1.1 204 No Content\r\ntransfer-encoding: chunked\r\n\r\n",
+      "post",
+      204,
+    ],
+    [
+      "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",
+      "post",
+      204,
+    ],
+    [
+      'HTTP/1.1 304 Not Modified\r\ncache-control: no-cache\r\netag: "x"\r\ncontent-length: 7\r\n\r\n',
+      "get",
+      304,
+    ],
+    [
+      "HTTP/1.1 304 Not Modified\r\ncache-control: no-cache\r\nset-cookie: s=1\r\n\r\n",
+      "post",
+      304,
+    ],
+  ];
+  for (const [head, op, status] of bodiless) {
     const edge = await startEdge();
     upstream.onConnection = answerAfterBody(head);
     const client = await connect(edge);
-    client.socket.write(postHead(edge.ticket(), 4) + "0000");
+    client.socket.write(
+      op === "get"
+        ? infoHead(edge.ticket())
+        : postHead(edge.ticket(), 4) + "0000",
+    );
     const reply = await answer(client);
-    assert.equal(reply.status, 204);
+    assert.equal(reply.status, status, head.split("\r\n")[0]);
     assert.equal(reply.body.length, 0);
+    assert.equal(reply.field("connection"), "close");
     assert.ok(!client.received().toString().includes("100 Continue"));
+    if (status === 304) {
+      assert.equal(reply.field("cache-control"), "no-cache");
+      assert.equal(reply.field("etag"), undefined);
+      assert.equal(reply.field("set-cookie"), undefined);
+      assert.equal(edge.observed[0]!.refused, undefined);
+    }
     await client.closed;
-    assert.ok(edge.stamp("whole") !== undefined);
+    const whole = edge.stamp("whole");
+    assert.ok(whole !== undefined);
+    assert.ok(client.endAt !== undefined, "FIN");
+    assert.equal(client.error, undefined, "no reset");
+    assert.equal(edge.observed[0]!.status, status);
+    assert.equal(edge.observed[0]!.ended, "complete");
+    await until(() => edge.route.inFlight === 0, 2_000);
     await edge.close();
   }
   const edge = await startEdge();
@@ -937,15 +1157,18 @@ test("E-trunc: a chunked or CL answer cut short destroys git's side, never ends 
   }
 });
 
-test("E-epipe: GitHub reads 1 MiB, answers 403 and resets: git gets the 403 or a 502; a reset with no answer is 502 within the grace + 1 s", async () => {
-  const outcomes: number[] = [];
+test("E-epipe (D15): GitHub reads 1 MiB, answers 403 and resets: git gets the whole 403 or a 502 within the grace + 1 s of the reset, never a reset or a partial answer; each run's outcome is recorded", async ({
+  annotate,
+}) => {
+  const ANSWER = "2\r\nno\r\n0\r\n\r\n";
+  const outcomes: string[] = [];
   for (let run = 0; run < 3; run++) {
     const edge = await startEdge();
     upstream.onConnection = (connection) => {
       void (async () => {
         await connection.bodyBytes(MIB);
         connection.send(
-          "HTTP/1.1 403 Forbidden\r\ntransfer-encoding: chunked\r\n\r\n2\r\nno\r\n0\r\n\r\n",
+          `HTTP/1.1 403 Forbidden\r\ntransfer-encoding: chunked\r\n\r\n${ANSWER}`,
         );
         connection.kill();
       })();
@@ -954,14 +1177,28 @@ test("E-epipe: GitHub reads 1 MiB, answers 403 and resets: git gets the 403 or a
     client.socket.write(postHead(edge.ticket(), "chunked"));
     const flooding = flood(client.socket, 0x4000);
     const reply = await answer(client);
+    const wholeAt = client.receivedAt(client.received().length)!;
     await flooding.stop();
-    assert.ok([403, 502].includes(reply.status));
-    if (reply.status === 403)
-      assert.equal(reply.body.toString(), "2\r\nno\r\n0\r\n\r\n");
-    outcomes.push(reply.status);
+    const killed = upstream.connections.at(-1)!.destroyedAt!;
+    // No reset reached git before its answer was whole.
+    assert.ok(
+      client.error === undefined || client.error.at >= wholeAt,
+      `reset before the answer: ${client.error?.code}`,
+    );
+    if (reply.status === 403) {
+      assert.equal(reply.body.toString(), ANSWER, "byte parity");
+      assert.equal(edge.observed[0]!.ended, "complete");
+      outcomes.push("403 whole, byte parity");
+    } else {
+      assert.equal(reply.status, 502);
+      assert.equal(reply.body.toString(), marked("upstream"));
+      const ms = edge.stamp("whole")! - killed;
+      assert.ok(ms <= 250 + 1_000, `502 ${ms} ms after the reset`);
+      outcomes.push(`502 ${Math.round(ms)} ms after the reset`);
+    }
+    await annotate(`E-epipe run ${run + 1}: ${outcomes.at(-1)}`);
     await edge.close();
   }
-  console.log(`E-epipe outcomes: ${outcomes.join(",")}`);
   const edge = await startEdge();
   upstream.onConnection = (connection) => {
     void connection.bodyBytes(64 * 1024).then(() => connection.kill());
@@ -970,34 +1207,60 @@ test("E-epipe: GitHub reads 1 MiB, answers 403 and resets: git gets the 403 or a
   client.socket.write(postHead(edge.ticket(), "chunked"));
   const flooding = flood(client.socket, 0x4000);
   const reply = await answer(client);
+  const wholeAt = client.receivedAt(client.received().length)!;
   await flooding.stop();
   assert.equal(reply.status, 502);
-  const killed = upstream.connections.at(-1)!.destroyedAt!;
-  assert.ok(edge.stamp("whole")! - killed <= 250 + 1_000);
+  assert.equal(reply.body.toString(), marked("upstream"));
+  assert.ok(client.error === undefined || client.error.at >= wholeAt);
+  const ms = edge.stamp("whole")! - upstream.connections.at(-1)!.destroyedAt!;
+  assert.ok(ms <= 250 + 1_000, `${ms} ms`);
+  await annotate(
+    `E-epipe reset without an answer: 502 ${Math.round(ms)} ms after the reset`,
+  );
 });
 
 // --- E-race (§2.5) ------------------------------------------------------
 
+const FORBIDDEN_2 = "HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno";
+
+/**
+ * GitHub's 403 `delay` ms after the cap crossing. `stalled` forces the
+ * route's grace timer and GitHub's readable head into one loop turn (V1
+ * E-race, F7): at the cap, a marker timer with the same delay is armed just
+ * before the route's grace timer; in the next check phase the head is sent
+ * and the loop is blocked past the grace. On resume both timers are due in
+ * the timers phase, the head is read in the poll phase, and the route's
+ * `setImmediate` re-check runs after it. `order` holds the route's stamps
+ * and the markers, names only.
+ */
 async function raceAt(delay: number | "stalled") {
   const edge = await startEdge({ maxBytes: MIB });
   upstream.onConnection = () => {};
+  const order: string[] = [];
+  let capAt = 0;
+  let unblockedAt = 0;
   let fire: (() => void) | undefined;
   const capSeen = new Promise<void>((resolve) => (fire = resolve));
   const original = edge.events.push.bind(edge.events);
   edge.events.push = (...events: GitPushEvent[]) => {
     const n = original(...events);
     for (const event of events) {
+      order.push(event.name);
       if (event.name !== "cap") continue;
+      capAt = event.at;
       fire?.();
-      if (delay === "stalled") {
-        // The head becomes readable and the grace timer due in the same
-        // loop turn: send now, then block past the grace.
-        upstream.connections
-          .at(-1)!
-          .send("HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno");
-        const until = performance.now() + 300;
+      if (delay !== "stalled") continue;
+      setTimeout(() => {
+        order.push("marker-timer");
+        setImmediate(() => order.push("marker-immediate"));
+      }, 250);
+      setImmediate(() => {
+        upstream.connections.at(-1)!.send(FORBIDDEN_2);
+        const until = performance.now() + 400;
         while (performance.now() < until);
-      }
+        unblockedAt = performance.now();
+        order.push("unblocked");
+      });
     }
     return n;
   };
@@ -1007,9 +1270,7 @@ async function raceAt(delay: number | "stalled") {
   await capSeen;
   if (delay !== "stalled") {
     await new Promise((resolve) => setTimeout(resolve, delay));
-    upstream.connections
-      .at(-1)!
-      .send("HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno");
+    upstream.connections.at(-1)!.send(FORBIDDEN_2);
   }
   const reply = await answer(client);
   await flooding.stop();
@@ -1017,13 +1278,47 @@ async function raceAt(delay: number | "stalled") {
   const payload = edge.observed[0]!.request;
   const raw = upstream.connections.at(-1)!.body().length;
   await edge.close();
-  return { status: reply.status, payload, raw };
+  return {
+    status: reply.status,
+    payload,
+    raw,
+    order,
+    blockedMs: unblockedAt - capAt,
+  };
 }
 
-test("E-race: GitHub's 403 at 0, 100 and 240 ms after the cap crossing wins; a stalled loop still sees it; at 300 ms it is a local 413 within cap + 64 KiB", async () => {
+test("E-race: GitHub's 403 at 0, 100 and 240 ms after the cap crossing wins; with the grace timer due in the same turn as the head, the setImmediate re-check still sees it; at 300 ms it is a local 413 within cap + 64 KiB", async ({
+  annotate,
+}) => {
   for (const delay of [0, 100, 240])
     assert.equal((await raceAt(delay)).status, 403, `${delay} ms`);
-  assert.equal((await raceAt("stalled")).status, 403, "stalled loop");
+  for (let run = 0; run < 3; run++) {
+    const stalled = await raceAt("stalled");
+    const at = (name: string) => stalled.order.indexOf(name);
+    const shown = stalled.order
+      .filter((name) =>
+        [
+          "cap",
+          "unblocked",
+          "marker-timer",
+          "upstream-head",
+          "answer",
+          "marker-immediate",
+        ].includes(name),
+      )
+      .join(" > ");
+    await annotate(
+      `E-race stalled run ${run + 1}: ${stalled.status}, blocked ${Math.round(stalled.blockedMs)} ms, ${shown}`,
+    );
+    assert.ok(stalled.blockedMs >= 250, "blocked past the grace");
+    // The grace was due before the head was read, and the re-check after.
+    assert.ok(
+      at("marker-timer") >= 0 && at("marker-timer") < at("upstream-head"),
+      shown,
+    );
+    assert.ok(at("upstream-head") < at("marker-immediate"), shown);
+    assert.equal(stalled.status, 403, shown);
+  }
   const late = await raceAt(300);
   assert.equal(late.status, 413);
   assert.ok(late.payload <= MIB + 64 * 1024, `payload ${late.payload}`);
@@ -1167,6 +1462,246 @@ test("E-gate: the slot is released only after both sockets close; mid-body loss 
   const state = edge.route.connections();
   assert.equal(state.length, 0);
 });
+
+// --- write callbacks: F006 (answer origin), F002 (progress) -------------
+
+/**
+ * A fake for a client write that completes asynchronously: the bytes go
+ * out at once, the caller's write callback fires `ms` later.
+ */
+function deferWriteCallbacks(ms: number) {
+  return (socket: tls.TLSSocket): void => {
+    const write = socket.write.bind(socket) as (...args: unknown[]) => boolean;
+    socket.write = ((data: unknown, a?: unknown, b?: unknown) => {
+      const callback = [a, b].find((x) => typeof x === "function") as
+        ((err?: Error | null) => void) | undefined;
+      if (!callback) return write(data, a, b);
+      const later = (err?: Error | null) => setTimeout(() => callback(err), ms);
+      return typeof a === "function"
+        ? write(data, later)
+        : write(data, a, later);
+    }) as typeof socket.write;
+  };
+}
+
+test("F006: with client write callbacks landing after GitHub's close, a mapped local refusal still ends complete with a FIN, as does a pre-head 400; a forwarded answer cut short is still upstream-truncated", async () => {
+  const mapped: [string, "get" | "post", string, string][] = [
+    [
+      "GET 403",
+      "get",
+      "HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno",
+      "no-push",
+    ],
+    [
+      "POST 401",
+      "post",
+      "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n",
+      "github-refused",
+    ],
+    [
+      "POST 302",
+      "post",
+      "HTTP/1.1 302 Found\r\nlocation: x\r\ncontent-length: 0\r\n\r\n",
+      "moved",
+    ],
+    [
+      "GET 200, wrong type",
+      "get",
+      "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 0\r\n\r\n",
+      "upstream",
+    ],
+  ];
+  for (const [name, op, response, code] of mapped) {
+    const edge = await startEdge({}, deferWriteCallbacks(30));
+    upstream.onConnection = answerAfterBody(response);
+    const client = await connect(edge);
+    client.socket.write(
+      op === "get"
+        ? infoHead(edge.ticket())
+        : postHead(edge.ticket(), "chunked") + "0\r\n\r\n",
+    );
+    const reply = await answer(client);
+    assert.equal(
+      reply.body.toString(),
+      marked(code as Parameters<typeof marked>[0]),
+      name,
+    );
+    await client.closed;
+    const names = edge.events.map((event) => event.name);
+    assert.equal(edge.observed[0]!.refused, `git-push-${code}`, name);
+    assert.equal(
+      edge.observed[0]!.ended,
+      "complete",
+      `${name}: ${names.join(">")}`,
+    );
+    assert.ok(client.endAt !== undefined, `${name}: FIN`);
+    assert.equal(client.error, undefined, `${name}: no reset`);
+    assert.ok(names.indexOf("fin") > names.indexOf("whole"), names.join(">"));
+    const destroy = names.indexOf("destroy");
+    assert.ok(destroy < 0 || destroy > names.indexOf("fin"), names.join(">"));
+    await until(() => edge.route.inFlight === 0, 2_000);
+    await edge.close();
+  }
+  // Pre-head local answer: GitHub connected, no head yet, bad framing.
+  {
+    const edge = await startEdge({}, deferWriteCallbacks(30));
+    upstream.onConnection = () => {};
+    const before = upstream.connections.length;
+    const client = await connect(edge);
+    client.socket.write(postHead(edge.ticket(), "chunked") + "3\r\nabc\r\n");
+    await until(() => upstream.connections.length > before, 3_000);
+    await upstream.connections.at(-1)!.bodyBytes(8);
+    client.socket.write("zz\r\n");
+    const reply = await answer(client);
+    assert.equal(reply.status, 400);
+    await client.closed;
+    assert.equal(edge.observed[0]!.ended, "complete");
+    assert.ok(client.endAt !== undefined, "pre-head 400: FIN");
+    await edge.close();
+  }
+  // Forwarded and cut short: truncated, git's side destroyed, never ended.
+  {
+    const edge = await startEdge({}, deferWriteCallbacks(30));
+    upstream.onConnection = (connection) => {
+      void connection.lastChunk.then(() => {
+        connection.send(
+          "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n10\r\nonly a part",
+        );
+        setTimeout(() => connection.kill(), 50);
+      });
+    };
+    const client = await connect(edge);
+    client.socket.write(postHead(edge.ticket(), "chunked") + "0\r\n\r\n");
+    await client.closed;
+    const names = edge.events.map((event) => event.name);
+    assert.equal(edge.observed[0]!.ended, "upstream-truncated");
+    assert.ok(
+      !names.includes("fin") && names.includes("destroy"),
+      names.join(">"),
+    );
+    await until(() => edge.route.inFlight === 0, 2_000);
+    await edge.close();
+  }
+});
+
+test("progressSink: each completed socket write reports progress without a drain; the socket's own flow control holds and the sink keeps no byte", async () => {
+  const completions: (() => void)[] = [];
+  const socket = new Writable({
+    highWaterMark: 4 * 1024,
+    write(_chunk, _encoding, callback) {
+      completions.push(() => callback());
+    },
+  });
+  let drains = 0;
+  socket.on("drain", () => drains++);
+  let written = 0;
+  const sink = progressSink(socket, () => written++);
+  const source = new Readable({ read() {} });
+  for (let i = 0; i < 16; i++) source.push(Buffer.alloc(1024, i));
+  source.push(null);
+  source.pipe(sink);
+  const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+  await tick();
+  let completed = 0;
+  while (completions.length) {
+    assert.ok(socket.writableLength <= 5 * 1024, `${socket.writableLength}`);
+    // At most the chunk the socket already holds, its callback waiting for
+    // the socket's drain; nothing queued in the sink itself.
+    assert.ok(sink.writableLength <= 1024, `${sink.writableLength}`);
+    completions.shift()!();
+    completed++;
+    assert.equal(written, completed, "one progress per completed write");
+    await tick();
+  }
+  assert.equal(completed, 16);
+  assert.ok(drains < written / 2, `${drains} drains, ${written} writes`);
+});
+
+/**
+ * A fake for a slow reader on the client socket: each write the socket
+ * hands down completes `ms` later (never, if undefined). The socket's own
+ * queue, `drain` and flow control are unchanged. It stamps each completion
+ * and each `drain`, so a test can show the timing it relies on.
+ */
+function slowCompletions(ms: number | undefined) {
+  const stamps = { completions: [] as number[], drains: [] as number[] };
+  const fake = (socket: tls.TLSSocket): void => {
+    const later =
+      (callback: (err?: Error | null) => void) => (err?: Error | null) => {
+        if (ms === undefined) return;
+        setTimeout(() => {
+          stamps.completions.push(performance.now());
+          callback(err);
+        }, ms);
+      };
+    const write = socket._write.bind(socket);
+    const writev = socket._writev!.bind(socket);
+    socket._write = (chunk, encoding, callback) =>
+      write(chunk, encoding, later(callback));
+    socket._writev = (chunks, callback) => writev(chunks, later(callback));
+    socket.on("drain", () => stamps.drains.push(performance.now()));
+  };
+  return { fake, stamps };
+}
+
+/** The longest gap between `from`, the stamps and `to`. */
+function longestGap(from: number, stamps: number[], to: number): number {
+  const points = [from, ...stamps.filter((at) => at > from && at < to), to];
+  let longest = 0;
+  for (let i = 1; i < points.length; i++)
+    longest = Math.max(longest, points[i]! - points[i - 1]!);
+  return longest;
+}
+
+test("E-time (F002): an answer whose client writes complete slower than the idle bound per drain, but faster per write, is not cut; with no write completing it is", async () => {
+  const idleMs = 450;
+  const data = randomBytes(256 * 1024);
+  const body = chunkedBody(data, [1000]);
+  const respond = (connection: UpstreamConnection) => {
+    void connection.bodyBytes(4).then(async () => {
+      connection.send("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n");
+      // One small TLS record per write, so the edge queues many per drain.
+      await writeRaceFree(connection.socket, body, 1024);
+    });
+  };
+  // Each write completes 300 ms after it goes down: the first of a queue
+  // alone, the rest together, then the drain; drains are about 600 ms
+  // apart, and GitHub's bytes are read only after one.
+  const slow = slowCompletions(300);
+  const moving = await startEdge({ idleMs }, slow.fake);
+  upstream.onConnection = respond;
+  let client = await connect(moving);
+  client.socket.write(postHead(moving.ticket(), 4) + "0000");
+  const reply = await answer(client, 30_000);
+  assert.equal(sha(reply.body), sha(body), "byte parity");
+  // The edge's own last write callback comes 300 ms after the bytes.
+  await client.closed;
+  assert.equal(moving.observed[0]!.ended, "complete");
+  const started = moving.stamp("answer")!;
+  const whole = moving.stamp("whole")!;
+  const { completions, drains } = slow.stamps;
+  const drainGap = longestGap(started, drains, whole);
+  const writeGap = longestGap(started, completions, whole);
+  // The timing this relies on: drains alone would leave the idle bound
+  // passing mid-answer; write callbacks keep it moving.
+  assert.ok(drainGap > idleMs, `longest drain gap ${Math.round(drainGap)} ms`);
+  assert.ok(writeGap < idleMs, `longest write gap ${Math.round(writeGap)} ms`);
+  assert.ok(
+    whole - started > 2 * idleMs,
+    `took ${Math.round(whole - started)} ms`,
+  );
+  await moving.close();
+
+  // Truly idle: nothing completes, so no write callback, drain or read.
+  const idle = await startEdge({ idleMs }, slowCompletions(undefined).fake);
+  upstream.onConnection = respond;
+  client = await connect(idle);
+  client.socket.write(postHead(idle.ticket(), 4) + "0000");
+  await until(() => idle.observed[0]?.ended !== undefined, 10_000);
+  assert.equal(idle.observed[0]!.ended, "timeout");
+  const cut = idle.stamp("destroy")! - idle.stamp("answer")!;
+  assert.ok(cut >= idleMs - 20, `cut after ${Math.round(cut)} ms`);
+}, 40_000);
 
 test("connections(): counts and socket states only, for J-3", async () => {
   const edge = await startEdge();

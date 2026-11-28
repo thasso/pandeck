@@ -13,8 +13,10 @@
  *
  * Flow control is the pipes' own: `client → request tracker → upstream`
  * and `upstream → response tracker → client`, through pass-through
- * Transforms of at most 64 KiB. The trackers parse framing to count and to
- * find each message's end; they never copy, hold or log body bytes.
+ * Transforms of at most 64 KiB, each ending in a `progressSink` that hands
+ * every chunk to the socket with a write callback. The trackers parse
+ * framing to count and to find each message's end; they never copy or log
+ * body bytes, and hold back only request framing not yet validated.
  *
  * The answer rule (plan v04 §2.7): every answer is whole on the wire before
  * the drain; only `end()` and `destroy()` wait for the drain, which reads
@@ -26,7 +28,7 @@
  * and record, with the fixed shown path only.
  */
 import { STATUS_CODES } from "node:http";
-import { Transform } from "node:stream";
+import { Transform, Writable } from "node:stream";
 import tls from "node:tls";
 import type { TokenEndpoint } from "./claudeRenewal.ts";
 import type {
@@ -185,8 +187,11 @@ export interface GitPushRouteDeps {
   vault: Pick<VaultPort, "integrationGet">;
   tickets: PushTickets;
   admit(socket: tls.TLSSocket): PushAdmission;
-  /** Reserves the request's relay id; true for a replayed one. */
-  duplicateRelayId(
+  /**
+   * Reserves the request's relay id (D14): true when the push is refused,
+   * for anything but exactly one well-formed id not seen before.
+   */
+  relayIdRefused(
     rawHeaders: readonly string[],
     admitted: AdmittedClient | undefined,
   ): boolean;
@@ -246,6 +251,8 @@ function upstreamRefusal(
   rawHeaders: readonly string[],
 ): GitPushRefusal | undefined {
   if (status === 401) return "github-refused";
+  // 304 is no redirect: forwarded bodiless on GET and POST (D13).
+  if (status === 304) return undefined;
   if (status >= 300 && status < 400) return "moved";
   if (op === "receive-pack") return undefined;
   if (status === 200) {
@@ -335,6 +342,41 @@ function localAnswer(
   return Buffer.from(`${lines.join("\r\n")}\r\n\r\n${body}`, "utf8");
 }
 
+/**
+ * A pipe's destination for `socket`: each chunk goes to the socket with its
+ * own write callback, which reports progress (§2.6: a write callback on
+ * either socket resets the idle timer, not only a `drain`). Flow control is
+ * still the socket's: when its write answers false, the next chunk waits
+ * for its `drain`. With a high-water mark of 0 the sink itself holds no
+ * byte the socket has not taken. Once the socket is gone, chunks are
+ * dropped.
+ */
+export function progressSink(
+  socket: NodeJS.WritableStream & {
+    readonly destroyed: boolean;
+    readonly writableEnded: boolean;
+  },
+  onWritten: () => void,
+): Writable {
+  return new Writable({
+    highWaterMark: 0,
+    write(chunk: Buffer, _encoding, callback) {
+      if (socket.destroyed || socket.writableEnded) return callback();
+      const ok = socket.write(chunk, (err) => {
+        if (!err) onWritten();
+      });
+      if (ok) return callback();
+      const go = (): void => {
+        socket.off("drain", go);
+        socket.off("close", go);
+        callback();
+      };
+      socket.on("drain", go);
+      socket.on("close", go);
+    },
+  });
+}
+
 function socketState(socket: tls.TLSSocket): SocketState {
   return {
     writableNeedDrain: socket.writableNeedDrain,
@@ -393,6 +435,12 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
     let obs: RawObservation | undefined;
     let body: BodyTracker | undefined;
     let leftover = EMPTY;
+    /**
+     * Request framing bytes not yet validated (`body.pending`), held back
+     * from GitHub until their unit completes (D12): at most `MAX_PENDING`,
+     * never DATA.
+     */
+    let held = EMPTY;
     /** Client bytes go upstream (else they are discarded). */
     let forwarding = false;
     /** The client socket is piped into the request tracker. */
@@ -404,6 +452,8 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
     let clientClosed = false;
     /** An answer started: a local one, or GitHub's head went out. */
     let answered = false;
+    /** The answer is GitHub's, forwarded (else local, or none yet). */
+    let forwarded = false;
     let whole = false;
     let finished = false;
     let finSent = false;
@@ -460,42 +510,62 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
 
     // --- request bytes ------------------------------------------------
     /**
-     * One client chunk through the tracker: the part that goes upstream,
-     * or undefined. Bytes after the message end, and every byte while not
-     * forwarding, are discarded (counted, never sent).
+     * One client chunk through the tracker: the parts that go upstream, in
+     * order. Bytes after the message end, and every byte while not
+     * forwarding, are discarded (counted, never sent). Framing bytes not yet
+     * validated stay `held` until their unit completes, so an offending
+     * unit, or the last-chunk before bad trailers, never reaches GitHub,
+     * however the bytes arrive (D12).
      */
-    const takeRequest = (chunk: Buffer): Buffer | undefined => {
+    const takeRequest = (chunk: Buffer): Buffer[] => {
       progress();
       if (!body || body.done || body.error) {
         discarded += chunk.length;
-        return undefined;
+        return [];
       }
       const before = body.payload;
       const end = body.feed(chunk);
       if (body.error) {
-        discarded += chunk.length;
+        discarded += held.length + chunk.length;
+        held = EMPTY;
         requestFailed();
-        return undefined;
+        return [];
       }
       if (end >= 0) queueMicrotask(requestEnd);
       const part = end >= 0 ? chunk.subarray(0, end) : chunk;
       discarded += chunk.length - part.length;
       if (!forwarding) {
-        discarded += part.length;
-        return undefined;
+        discarded += held.length + part.length;
+        held = EMPTY;
+        return [];
       }
       if (capArmed && body.payload > limits.maxBytes) {
-        discarded += part.length;
+        discarded += held.length + part.length;
+        held = EMPTY;
         capCrossed();
-        return undefined;
+        return [];
       }
       obs?.countRequest(body.payload - before);
-      return part;
+      // Only framing is ever pending, and once a unit completes in this
+      // chunk everything held before it is validated with it.
+      const pending = body.pending;
+      if (pending >= held.length + part.length) {
+        held = Buffer.concat([held, part]);
+        return [];
+      }
+      const out = held.length ? [held] : [];
+      const cut = part.length - pending;
+      if (cut > 0) out.push(part.subarray(0, cut));
+      held = pending ? Buffer.from(part.subarray(cut)) : EMPTY;
+      return out;
     };
+    const clientSink = progressSink(socket, progress);
+    let upstreamSink: Writable | undefined;
     const requestPipe = new Transform({
       highWaterMark: PIPE_HWM,
       transform(chunk: Buffer, _encoding, callback) {
-        callback(null, takeRequest(chunk));
+        for (const part of takeRequest(chunk)) this.push(part);
+        callback();
       },
     });
     requestPipe.on("error", () => destroyAll("aborted"));
@@ -512,7 +582,7 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
       capArmed = false;
       if (forwarding) {
         forwarding = false;
-        if (upstream) requestPipe.unpipe(upstream);
+        if (upstreamSink) requestPipe.unpipe(upstreamSink);
         // Chunks already transformed for the upstream are dropped.
         requestPipe.resume();
       }
@@ -528,8 +598,15 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
       stamp("request-end");
       if (whole) finish();
     };
-    /** Bad chunked framing: 400 before any answer, else both destroyed. */
+    /**
+     * Bad chunked framing (D12): 400 before any answer. GitHub's answer,
+     * once started, wins: its request was already cut at its head, so the
+     * rest of git's body is only discarded and the drain runs by its rules
+     * (no request end; git's FIN or the linger). A local answer already
+     * started is cut.
+     */
     const requestFailed = (): void => {
+      if (forwarded) return;
       if (answered) return destroyAll("bad-request");
       destroyUpstream();
       refuse("bad-request");
@@ -627,9 +704,13 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
     };
 
     // --- GitHub's answer ----------------------------------------------
-    /** A framed answer cut short: git's side is destroyed, never ended. */
+    /**
+     * GitHub's framed answer cut short: git's side is destroyed, never
+     * ended. A local answer, already whole in one write, is never truncated,
+     * however late its write callback lands (F006).
+     */
     const truncated = (): void => {
-      if (whole) return;
+      if (whole || !forwarded) return;
       obs?.failed("upstream-truncated");
       destroyAll("upstream-truncated");
     };
@@ -641,12 +722,15 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
       rest: Buffer,
     ): void => {
       answered = true;
+      forwarded = true;
       stamp("answer");
       obs?.status(status);
       const head = forwardedHead(status, rawHeaders);
       const tracker = bodyTracker(framing, { trailers: true });
       if (tracker.done) return writeWhole(head);
-      socket.write(head);
+      socket.write(head, (err) => {
+        if (!err) progress();
+      });
       let done = false;
       const responsePipe = new Transform({
         highWaterMark: PIPE_HWM,
@@ -692,7 +776,7 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
       });
       responsePipe.on("error", () => truncated());
       if (rest.length) responsePipe.write(rest);
-      responsePipe.pipe(socket, { end: false });
+      responsePipe.pipe(clientSink, { end: false });
       up.pipe(responsePipe);
     };
     const onUpstreamHead = (
@@ -767,8 +851,7 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
       up.once("close", () => {
         upstreamClosed = true;
         // Reset mid-answer, with no EOF for the tracker to see (F001).
-        if (upstreamHead && answered && !answerDone && !upstreamEnded)
-          truncated();
+        if (forwarded && !answerDone && !upstreamEnded) truncated();
         upstreamLost();
         settle();
       });
@@ -777,7 +860,9 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
         obs?.upstreamConnectMs(upstreamConnectMs);
         stamp("upstream-connect", { upstreamConnectMs });
         if (answered || clientClosed) return destroyUpstream();
-        up.write(upstreamRequestHead(target, head, authorization));
+        up.write(upstreamRequestHead(target, head, authorization), (err) => {
+          if (!err) progress();
+        });
         let buf = EMPTY;
         let interim = 0;
         const onData = (chunk: Buffer): void => {
@@ -816,7 +901,8 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
         up.on("data", onData);
         if (expectContinue) socket.write("HTTP/1.1 100 Continue\r\n\r\n");
         forwarding = !requestEnded;
-        requestPipe.pipe(up, { end: false });
+        upstreamSink = progressSink(up, progress);
+        requestPipe.pipe(upstreamSink, { end: false });
         startReading();
       });
     };
@@ -828,9 +914,9 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
       const rawHeaders = head?.rawHeaders ?? [];
       const shown =
         gitPushShownPath(head?.target ?? "") ?? GIT_PUSH_SHOWN_PATHS.other;
-      const duplicate =
+      const badRelayId =
         head !== undefined &&
-        deps.duplicateRelayId(rawHeaders, admission.admitted);
+        deps.relayIdRefused(rawHeaders, admission.admitted);
       obs = deps.observe(
         {
           url: shown,
@@ -849,7 +935,7 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
       requestEnded = body?.done ?? false;
       if (!requestEnded) bodyTimer = after(limits.bodyMs, timedOut);
       armProgress(limits.idleMs);
-      if (duplicate) return refuse("bad-request");
+      if (badRelayId) return refuse("bad-request");
       if (admission.registryUnavailable) {
         obs.refuse("registry-unavailable");
         return answerLocally(

@@ -6,7 +6,12 @@
  */
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { createHash, generateKeyPairSync, X509Certificate } from "node:crypto";
+import {
+  createHash,
+  generateKeyPairSync,
+  randomBytes,
+  X509Certificate,
+} from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdtemp, readFile, writeFile, unlink, rename } from "node:fs/promises";
@@ -68,6 +73,7 @@ import {
   startClientListener,
   type ModelDeadlines,
 } from "./clientListener.ts";
+import { gitPushRefusal } from "./gitPush.ts";
 import { PUSH_ALPN } from "./gitPushRoute.ts";
 import { LeaseTable } from "./leases.ts";
 import { UserOperationRefusal } from "./userOperations.ts";
@@ -4081,10 +4087,16 @@ test("git.credential: a call whose connection ended keeps its slot until the vau
 
 const PUSH_INFO =
   "GET /github-git/fake-owner/fake-repo.git/info/refs?service=git-receive-pack HTTP/1.1\r\nhost: edge\r\n\r\n";
+/** A fresh well-formed relay id field, as the relay sends on every push. */
+const relayId = (): string =>
+  `x-pandeck-relay-id: ${randomBytes(16).toString("hex")}:1`;
+/** A push head with these fields after the host. */
+const pushInfo = (...fields: string[]): string =>
+  PUSH_INFO.replace("\r\n\r\n", ["", ...fields, "", ""].join("\r\n"));
 
 /** A raw mutual-TLS model-port connection offering `alpn` (none if empty). */
 async function dialAlpn(
-  gateway: RunningGateway,
+  gateway: Edge,
   identity: Identity,
   alpn: string[],
 ): Promise<{
@@ -4132,7 +4144,7 @@ test("L-alpn: pandeck-push/1 reaches the push route; no ALPN and http/1.1 keep s
 
   const push = await dialAlpn(gateway, identity, [PUSH_ALPN]);
   assert.equal(push.socket.alpnProtocol, PUSH_ALPN);
-  push.socket.write(PUSH_INFO);
+  push.socket.write(pushInfo(relayId()));
   await push.closed;
   const answer = push.text();
   assert.match(answer, /^HTTP\/1\.1 401 /);
@@ -4176,7 +4188,9 @@ test("L-alpn: pandeck-push/1 reaches the push route; no ALPN and http/1.1 keep s
   for (const line of logs) assert.doesNotMatch(line, /fake-owner|fake-repo/);
 });
 
-test("L-alpn: an h2-only client either fails the handshake or gets no protocol and is served as HTTP/1.1, never pushed", async () => {
+test("L-alpn: an h2-only client either fails the handshake or gets no protocol and is served as HTTP/1.1, never pushed; the outcome is recorded", async ({
+  annotate,
+}) => {
   const gateway = await gatewayWithClients();
   const identity = await enroll(gateway);
   const { token } = await grant(await dialClient(gateway, identity));
@@ -4185,12 +4199,16 @@ test("L-alpn: an h2-only client either fails the handshake or gets no protocol a
     (err: NodeJS.ErrnoException) => err,
   );
   if (outcome instanceof Error) {
-    assert.match(
-      String(outcome.code ?? outcome.message),
-      /ALPN|NO_APPLICATION_PROTOCOL|alert/i,
+    const code = String(outcome.code ?? outcome.message);
+    await annotate(
+      `h2-only outcome (Node ${process.version}): handshake failed, ${code}`,
     );
+    assert.match(code, /ALPN|NO_APPLICATION_PROTOCOL|alert/i);
     return;
   }
+  await annotate(
+    `h2-only outcome (Node ${process.version}): connected, alpnProtocol ${String(outcome.socket.alpnProtocol)}, served as HTTP/1.1`,
+  );
   assert.equal(outcome.socket.alpnProtocol, false);
   outcome.socket.write(fullRequest(token, '{"model":"fixture"}'));
   await vi.waitFor(() => assert.match(outcome.text(), /^HTTP\/1\.1 200 /));
@@ -4231,7 +4249,7 @@ test("L-alpn: a client revoked elsewhere after the push handshake gets forbidden
   // check; the session ticket the edge sends with it says it has run.
   await within(push.ticketed, 2_000, "session ticket");
   new ClientRegistry(stateDirs.get(gateway)!).revoke(identity.clientId);
-  push.socket.write(PUSH_INFO);
+  push.socket.write(pushInfo(relayId()));
   await push.closed;
   assert.match(push.text(), /^HTTP\/1\.1 403 /);
   assert.match(push.text(), /\r\nconnection: close\r\n/);
@@ -4245,9 +4263,89 @@ test("L-alpn: a client revoked elsewhere after the push handshake gets forbidden
     () => undefined,
   );
   if (late) {
-    late.socket.write(PUSH_INFO);
+    late.socket.write(pushInfo(relayId()));
     await late.closed;
     assert.equal(late.text(), "");
   }
   assert.equal(pushPaths(logs).length, 1);
+});
+
+test("L-alpn (D14): a push needs exactly one well-formed fresh relay id; missing, two, malformed or replayed get the marked 400 before any vault call or GitHub, under the fixed path", async () => {
+  const vault = stubVault();
+  const logs: string[] = [];
+  const refused: string[] = [];
+  const clients = await startClientListener({
+    stateDir: await mkdtemp(join(DATA_DIR, "client-listener-")),
+    leases: new LeaseTable(),
+    profiles: new ProfileRegistry(),
+    needsLogin: () => [],
+    forwarder: () => ({
+      handleRequest: (_req, res) => res.end(),
+      observeLocal: () => ({ refuse: () => {} }),
+      observeRaw: (_view, _admitted, shown) => ({
+        status: () => {},
+        refuse: (reason) => refused.push(`${shown} ${reason}`),
+        countRequest: () => {},
+        countResponse: () => {},
+        upstreamConnectMs: () => {},
+        complete: () => {},
+        failed: () => {},
+      }),
+      refuseConnect: (_req, socket) => socket.destroy(),
+    }),
+    log: (line) => logs.push(line),
+    vault: vault.port,
+    tools: undefined,
+  });
+  open.push(clients);
+  clients.registry.addUser("u1");
+  const edge: Edge = { clients };
+  const identity = await enroll(edge, "u1");
+  const connection = await dialClient(edge, identity);
+  const { ticket } = (
+    await connection.request(
+      CLIENT_METHODS.gitPushTicket,
+      encodeClientMessage({
+        host: "github.com",
+        path: "fake-owner/fake-repo.git",
+      }),
+    )
+  ).json as { ticket: string };
+  const authorization = `authorization: Basic ${Buffer.from(`pandeck-push:${ticket}`).toString("base64")}`;
+  const push = async (...fields: string[]): Promise<string> => {
+    const socket = await dialAlpn(edge, identity, [PUSH_ALPN]);
+    socket.socket.write(pushInfo(authorization, ...fields));
+    await socket.closed;
+    return socket.text();
+  };
+  const fresh = relayId();
+  const cases: [string, string[]][] = [
+    ["missing", []],
+    ["two", [relayId(), relayId()]],
+    ["malformed", ["x-pandeck-relay-id: not-a-relay-id"]],
+    [
+      "zero sequence",
+      [`x-pandeck-relay-id: ${randomBytes(16).toString("hex")}:0`],
+    ],
+  ];
+  for (const [name, fields] of cases) {
+    const text = await push(...fields);
+    assert.match(text, /^HTTP\/1\.1 400 /, name);
+    assert.ok(text.endsWith(gitPushRefusal("bad-request").body), name);
+    assert.deepEqual(vault.calls, [], name);
+  }
+  // The same request with one fresh id passes to the vault (absent here).
+  assert.doesNotMatch(await push(fresh), /^HTTP\/1\.1 400 /);
+  assert.deepEqual(vault.calls, ["get u1"]);
+  // Replayed: refused before the vault.
+  const replay = await push(fresh);
+  assert.match(replay, /^HTTP\/1\.1 400 /);
+  assert.deepEqual(vault.calls, ["get u1"]);
+  assert.deepEqual(refused, [
+    ...cases.map(() => "/github-git/info-refs git-push-bad-request"),
+    "/github-git/info-refs git-push-not-connected",
+    "/github-git/info-refs git-push-bad-request",
+  ]);
+  for (const line of logs)
+    assert.doesNotMatch(line, /fake-owner|fake-repo|pdpt_/, line);
 });

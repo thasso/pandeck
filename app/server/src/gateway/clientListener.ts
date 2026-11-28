@@ -1254,20 +1254,25 @@ export async function startClientListener(
     };
     return { client, admitted, registryUnavailable };
   };
-  /** Reserve before any attributed trace, for ordinary requests and CONNECT. */
-  const duplicateRelayId = (
+  /**
+   * Reserves the request's relay id before any attributed trace: the
+   * disposition of what was supplied, or `unattributed` with no client.
+   */
+  const reserveRelayId = (
     rawHeaders: readonly string[],
     admitted: AdmittedClient | undefined,
-  ): boolean => {
+  ):
+    "unattributed" | "none" | "invalid" | "new" | "present" | "below-floor" => {
     const supplied: string[] = [];
     for (let i = 0; i + 1 < rawHeaders.length; i += 2)
       if (rawHeaders[i]!.toLowerCase() === "x-pandeck-relay-id")
         supplied.push(rawHeaders[i + 1]!);
-    if (!admitted || !supplied.length) return false;
+    if (!admitted) return "unattributed";
+    if (!supplied.length) return "none";
     const match = supplied.length === 1 ? RELAY_RID.exec(supplied[0]!) : null;
     if (!match) {
       admitted.ridDiagnostic = "invalid";
-      return false;
+      return "invalid";
     }
     admitted.rid = supplied[0]!;
     const disposition = relayDedup.enter(
@@ -1275,14 +1280,33 @@ export async function startClientListener(
       match[1]!,
       Number(match[2]),
     );
-    if (disposition === "present") {
+    if (disposition === "present")
       log(
         `relay request: client=${admitted.id} rid=${admitted.rid} duplicate-rid`,
       );
-      return true;
-    }
     if (disposition === "below-floor") admitted.ridDiagnostic = "below-floor";
-    return false;
+    return disposition;
+  };
+  /** Ordinary requests and CONNECT: only a replayed id is refused. */
+  const duplicateRelayId = (
+    rawHeaders: readonly string[],
+    admitted: AdmittedClient | undefined,
+  ): boolean => reserveRelayId(rawHeaders, admitted) === "present";
+  /**
+   * The push route (D14): exactly one well-formed id not seen before, so a
+   * missing, repeated, malformed or replayed one is refused. Unattributed
+   * heads go on to the admission refusals.
+   */
+  const pushRelayIdRefused = (
+    rawHeaders: readonly string[],
+    admitted: AdmittedClient | undefined,
+  ): boolean => {
+    const disposition = reserveRelayId(rawHeaders, admitted);
+    return (
+      disposition === "none" ||
+      disposition === "invalid" ||
+      disposition === "present"
+    );
   };
   // Never listened: only admitted sockets reach it, through `connection`.
   const modelHttp = http.createServer((req, res) => {
@@ -1415,7 +1439,7 @@ export async function startClientListener(
       const { client, admitted, registryUnavailable } = modelAdmission(socket);
       return { client, admitted, registryUnavailable };
     },
-    duplicateRelayId,
+    relayIdRefused: pushRelayIdRefused,
     observe: (view, admitted, shownPath) =>
       forwarder.observeRaw(view, admitted, shownPath),
     githubEndpoint: deps.githubGitEndpoint,

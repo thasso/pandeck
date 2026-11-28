@@ -10,6 +10,11 @@
  * A tracker only observes: it reads chunk-size lines and counts, and never
  * copies, buffers or changes body bytes. Its state is a few integers and at
  * most one partial chunk-size or trailer line.
+ *
+ * It also says how many trailing bytes fed so far are not yet validated
+ * (`pending`): an incomplete framing unit, or the last-chunk awaiting the
+ * end of its trailer section. A request pass-through holds exactly those
+ * back (D12), at most `MAX_PENDING` bytes, never DATA.
  */
 
 /** A request head's bounds: past either, the connection closes unanswered. */
@@ -20,6 +25,11 @@ export const RESPONSE_HEAD_MAX_BYTES = 64 * 1024;
 /** A chunk-size line, extensions included, and its hex digits. */
 const SIZE_LINE_MAX = 4096;
 const SIZE_DIGITS_MAX = 16;
+/**
+ * The most a request's `pending` can reach: the last-chunk line (with its
+ * LF) and one partial trailer line, the first trailer byte past which fails.
+ */
+export const MAX_PENDING = 2 * SIZE_LINE_MAX + 1;
 
 const TOKEN_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const REQUEST_LINE_RE = /^([!#$%&'*+.^_`|~0-9A-Za-z-]+) (\/[^ ]*) HTTP\/1\.1$/;
@@ -192,6 +202,13 @@ export interface BodyTracker {
   feed(chunk: Buffer): number;
   /** Body payload seen, framing excluded. */
   readonly payload: number;
+  /**
+   * The trailing bytes fed so far that no validated framing unit covers
+   * yet: a partial size line, the CR after a chunk's data, or the
+   * last-chunk and its trailer section until the empty line ends it. Never
+   * DATA bytes; 0 once done. Bounded by `MAX_PENDING` without trailers.
+   */
+  readonly pending: number;
   readonly done: boolean;
   readonly error: TrackerError | undefined;
 }
@@ -215,6 +232,7 @@ function chunkedTracker(trailers: boolean): BodyTracker {
   let line = "";
   let remaining = 0;
   let payload = 0;
+  let pending = 0;
   let done = false;
   let error: TrackerError | undefined;
   const fail = (why: TrackerError): number => {
@@ -224,6 +242,9 @@ function chunkedTracker(trailers: boolean): BodyTracker {
   return {
     get payload() {
       return payload;
+    },
+    get pending() {
+      return pending;
     },
     get done() {
       return done;
@@ -244,6 +265,7 @@ function chunkedTracker(trailers: boolean): BodyTracker {
           continue;
         }
         const byte = chunk[i++]!;
+        pending += 1;
         if (state === DATA_CR) {
           if (byte !== 13) return fail("framing");
           state = DATA_LF;
@@ -251,6 +273,8 @@ function chunkedTracker(trailers: boolean): BodyTracker {
         }
         if (state === DATA_LF) {
           if (byte !== 10) return fail("framing");
+          // The CRLF after a chunk's data is a whole unit.
+          pending = 0;
           state = SIZE;
           continue;
         }
@@ -266,6 +290,7 @@ function chunkedTracker(trailers: boolean): BodyTracker {
         if (state === TRAILER) {
           if (text === "") {
             done = true;
+            pending = 0;
             return i;
           }
           if (!trailers) return fail("trailer");
@@ -275,6 +300,9 @@ function chunkedTracker(trailers: boolean): BodyTracker {
         if (!size || size[1]!.length > SIZE_DIGITS_MAX)
           return fail("size-line");
         remaining = Number.parseInt(size[1]!, 16);
+        // A data chunk's size line is whole; the last-chunk's waits for the
+        // end of its trailer section.
+        if (remaining > 0) pending = 0;
         state = remaining === 0 ? TRAILER : DATA;
       }
       return -1;
@@ -291,6 +319,7 @@ function lengthTracker(length: number): BodyTracker {
     get done() {
       return remaining === 0;
     },
+    pending: 0,
     error: undefined,
     feed(chunk) {
       if (remaining === 0) return 0;
@@ -309,6 +338,7 @@ function closeTracker(): BodyTracker {
       return payload;
     },
     done: false,
+    pending: 0,
     error: undefined,
     feed(chunk) {
       payload += chunk.length;
