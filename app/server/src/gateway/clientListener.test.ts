@@ -74,7 +74,7 @@ import {
   type ModelDeadlines,
 } from "./clientListener.ts";
 import { gitPushRefusal } from "./gitPush.ts";
-import { PUSH_ALPN } from "./gitPushRoute.ts";
+import { PUSH_ALPN, type GitPushEvent } from "./gitPushRoute.ts";
 import { LeaseTable } from "./leases.ts";
 import { UserOperationRefusal } from "./userOperations.ts";
 import { ProfileRegistry } from "./profiles.ts";
@@ -4273,19 +4273,35 @@ test("L-alpn: a client revoked elsewhere after the push handshake gets forbidden
 /**
  * A real client listener with a real push ticket for `u1`: `push` sends an
  * info-refs push head with these fields and returns the whole reply; each
- * refusal records the shown path, reason and rid diagnostic.
+ * refusal records the shown path, reason and rid diagnostic. `model` sends
+ * an ordinary model request; `handled` records each the forwarder got.
+ * GitHub is a local TCP listener that counts every connection, and the
+ * route's debug stamps are kept.
  */
 async function pushListener(relayDedupIntervals?: number) {
   const vault = stubVault();
   const logs: string[] = [];
   const refused: string[] = [];
+  const handled: string[] = [];
+  const events: GitPushEvent[] = [];
+  let upstreamConnections = 0;
+  const github = net.createServer((socket) => {
+    upstreamConnections++;
+    socket.destroy();
+  });
+  await new Promise<void>((resolve) => github.listen(0, "127.0.0.1", resolve));
+  open.push({ close: () => github.close() });
+  const githubPort = (github.address() as net.AddressInfo).port;
   const clients = await startClientListener({
     stateDir: await mkdtemp(join(DATA_DIR, "client-listener-")),
     leases: new LeaseTable(),
     profiles: new ProfileRegistry(),
     needsLogin: () => [],
     forwarder: () => ({
-      handleRequest: (_req, res) => res.end(),
+      handleRequest: (_req, res, admitted) => {
+        handled.push(`rid=${admitted.ridDiagnostic ?? "-"}`);
+        res.end();
+      },
       observeLocal: () => ({ refuse: () => {} }),
       observeRaw: (_view, admitted, shown) => ({
         status: () => {},
@@ -4305,6 +4321,8 @@ async function pushListener(relayDedupIntervals?: number) {
     vault: vault.port,
     tools: undefined,
     relayDedupIntervals,
+    githubGitEndpoint: { connect: { host: "127.0.0.1", port: githubPort } },
+    gitPushDebug: (event) => events.push(event),
   });
   open.push(clients);
   clients.registry.addUser("u1");
@@ -4327,11 +4345,33 @@ async function pushListener(relayDedupIntervals?: number) {
     await socket.closed;
     return socket.text();
   };
-  return { push, vault, logs, refused };
+  const model = async (...fields: string[]): Promise<string> => {
+    const socket = await dialAlpn(edge, identity, ["http/1.1"]);
+    socket.socket.write(
+      ["GET /v1/models HTTP/1.1", "host: edge", "connection: close"]
+        .concat(fields, "", "")
+        .join("\r\n"),
+    );
+    await socket.closed;
+    return socket.text();
+  };
+  return {
+    push,
+    model,
+    vault,
+    logs,
+    refused,
+    handled,
+    upstream: () => ({
+      connections: upstreamConnections,
+      stamps: events.filter((event) => event.name.startsWith("upstream"))
+        .length,
+    }),
+  };
 }
 
 test("L-alpn (D14): a push needs exactly one well-formed fresh relay id; missing, two, malformed or replayed get the marked 400 before any vault call or GitHub, under the fixed path", async () => {
-  const { push, vault, logs, refused } = await pushListener();
+  const { push, vault, logs, refused, upstream } = await pushListener();
   const fresh = relayId();
   const cases: [string, string[]][] = [
     ["missing", []],
@@ -4361,14 +4401,16 @@ test("L-alpn (D14): a push needs exactly one well-formed fresh relay id; missing
     "/github-git/info-refs git-push-not-connected rid=-",
     "/github-git/info-refs git-push-bad-request rid=-",
   ]);
+  assert.deepEqual(upstream(), { connections: 0, stamps: 0 }, "no GitHub");
   for (const line of logs)
     assert.doesNotMatch(line, /fake-owner|fake-repo|pdpt_/, line);
 });
 
-test("L-alpn (D14): a push id below the dedup floor counts as a replay: the marked 400 before any vault call, with the rid=below-floor diagnostic", async () => {
+test("L-alpn (D14): a push id below the dedup floor counts as a replay: the marked 400 before any vault call or GitHub, with the rid=below-floor diagnostic; a model request below the floor is still accepted", async () => {
   // One interval of capacity: ids 2 then 4 leave two intervals, so the
   // oldest is compacted away and the floor rises to 2.
-  const { push, vault, refused } = await pushListener(1);
+  const { push, model, vault, refused, handled, upstream } =
+    await pushListener(1);
   const boot = randomBytes(16).toString("hex");
   const rid = (n: number) => `x-pandeck-relay-id: ${boot}:${n}`;
   for (const n of [2, 4])
@@ -4383,4 +4425,23 @@ test("L-alpn (D14): a push id below the dedup floor counts as a replay: the mark
     refused.at(-1),
     "/github-git/info-refs git-push-bad-request rid=below-floor",
   );
+  assert.deepEqual(upstream(), { connections: 0, stamps: 0 }, "no GitHub");
+  // The model path keeps its rule: below the floor is accepted (with the
+  // diagnostic), only a replay is refused.
+  assert.match(await model(rid(1)), /^HTTP\/1\.1 200 /);
+  assert.deepEqual(handled, ["rid=below-floor"]);
+  assert.doesNotMatch(await model(rid(4)), /^HTTP\/1\.1 200 /);
+  assert.deepEqual(handled, ["rid=below-floor"], "a replay is refused");
+  assert.deepEqual(vault.calls, ["get u1", "get u1"]);
+  // Control: with a credential, a fresh id does reach the counting GitHub.
+  vault.getAnswer = {
+    ok: true,
+    credential: JSON.stringify({
+      kind: "github-oauth",
+      login: "fake-login",
+      accessToken: randomBytes(20).toString("hex"),
+    }),
+  };
+  await push(rid(5));
+  assert.equal(upstream().connections, 1, "the probe sees a connect");
 });
