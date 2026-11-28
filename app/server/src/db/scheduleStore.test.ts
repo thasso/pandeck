@@ -2382,6 +2382,92 @@ describe("scheduleStore new-session occurrences (Task-1501 M2)", () => {
       );
     });
 
+    it("keeps the last started session after retention pruned its occurrence (F002)", () => {
+      const s = newSessionDaily();
+      const first = claim(s.id, 1);
+      started(first.id, "s-1", DEC(1) + 1);
+      for (let day = 2; day <= 51; day++) {
+        const occ = claim(s.id, day);
+        assert.equal(occ.previousSessionId, "s-1");
+        scheduleStore.settleOccurrence(
+          occ.id,
+          "failed",
+          { error: "temporary refusal" },
+          DEC(day) + 1,
+        );
+      }
+      assert.equal(scheduleStore.history(s.id).length, 50);
+      assert.equal(scheduleStore.getOccurrence(first.id), undefined, "pruned");
+      assert.equal(claim(s.id, 52).previousSessionId, "s-1");
+    });
+
+    it("keeps the last started session after a run of missed occurrences pruned it (F002)", () => {
+      const s = newSessionDaily();
+      const first = claim(s.id, 1);
+      started(first.id, "s-1", DEC(1) + 1);
+      // Days 2-59 fall outside grace: at most 50 terminal rows stay.
+      const late = claim(s.id, 60);
+      assert.equal(late.previousSessionId, "s-1");
+      assert.equal(scheduleStore.getOccurrence(first.id), undefined, "pruned");
+      scheduleStore.settleOccurrence(
+        late.id,
+        "failed",
+        { error: "temporary refusal" },
+        DEC(60) + 1,
+      );
+      assert.equal(claim(s.id, 61).previousSessionId, "s-1");
+    });
+
+    it("an older started session never replaces a newer one after pruning (F002)", () => {
+      const s = newSessionDaily();
+      started(claim(s.id, 1).id, "s-1", DEC(1) + 1);
+      started(claim(s.id, 2).id, "s-2", DEC(2) + 1);
+      const late = claim(s.id, 60);
+      assert.equal(late.previousSessionId, "s-2");
+      scheduleStore.settleOccurrence(late.id, "missed", {}, DEC(60) + 1);
+      assert.equal(claim(s.id, 61).previousSessionId, "s-2");
+    });
+
+    it("sees the predecessor this claim settles started from its admission evidence (F003)", () => {
+      const s = newSessionDaily();
+      started(claim(s.id, 1).id, "s-1", DEC(1) + 1);
+      const second = claim(s.id, 2);
+      assert.equal(
+        scheduleStore.attachOccurrenceSession(second.id, "s-2"),
+        true,
+      );
+      assert.equal(scheduleStore.markAttempted(second.id, DEC(2) + 1), true);
+      const asked: string[] = [];
+      scheduleStore.setAdmissionResolver((occ) => {
+        asked.push(occ.id);
+        return { kind: "present", sessionId: "s-2" };
+      });
+      const third = claim(s.id, 3);
+      assert.deepEqual(asked, [second.id], "asked once, for the predecessor");
+      assert.equal(scheduleStore.getOccurrence(second.id)?.state, "started");
+      assert.equal(third.previousSessionId, "s-2");
+      assert.equal(scheduleStore.getOccurrence(third.id)?.state, "claimed");
+      // A repeated claim of the same due time changes nothing.
+      assert.equal(
+        scheduleStore.claimDue(s.id, DEC(3), GRACE).claimed,
+        undefined,
+      );
+      assert.deepEqual(asked, [second.id]);
+      assert.equal(scheduleStore.getOccurrence(third.id)?.state, "claimed");
+    });
+
+    it("a predecessor whose opening is absent is superseded and no previous session moves (F003)", () => {
+      const s = newSessionDaily();
+      started(claim(s.id, 1).id, "s-1", DEC(1) + 1);
+      const second = claim(s.id, 2);
+      scheduleStore.attachOccurrenceSession(second.id, "s-2");
+      scheduleStore.markAttempted(second.id, DEC(2) + 1);
+      scheduleStore.setAdmissionResolver(() => ({ kind: "absent" }));
+      const third = claim(s.id, 3);
+      assert.equal(scheduleStore.getOccurrence(second.id)?.state, "superseded");
+      assert.equal(third.previousSessionId, "s-1");
+    });
+
     it("an existing-session occurrence never carries one", () => {
       const s = scheduleStore.create(input(), DEC1 - 1);
       const first = claim(s.id, 1);

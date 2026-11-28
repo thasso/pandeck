@@ -93,6 +93,9 @@ interface ScheduleRow extends TargetColumns {
   updated_at_ms: number;
   deleted_at_ms: number | null;
   requires_enterprise: number;
+  /** The previous-session locator (0110); see {@link noteStarted}. */
+  last_started_session_id: string | null;
+  last_started_due_at_ms: number | null;
 }
 
 interface OccurrenceRow extends TargetColumns {
@@ -658,27 +661,27 @@ function admissionEnd(
 }
 
 /**
- * End every `claimed` occurrence of a Schedule but `exceptId` in `requested`;
- * returns how many ended. One never offered to a runtime (no
- * `attempted_at_ms`) is ended as asked. One that was may already be in its
- * target's transcript, so {@link admissionEnd} decides it from evidence in
- * this same transaction; with no resolver registered the whole write throws
- * and rolls back. A row already terminal is never touched.
+ * End every `claimed` occurrence of a Schedule in `requested`; returns how
+ * many ended. One never offered to a runtime (no `attempted_at_ms`) is ended
+ * as asked. One that was may already be in its target's transcript, so
+ * {@link admissionEnd} decides it from evidence in this same transaction; with
+ * no resolver registered the whole write throws and rolls back. A row already
+ * terminal is never touched. One that ends `started` moves the Schedule's
+ * previous-session locator ({@link noteStarted}).
  */
 function endClaimed(
   scheduleId: string,
   requested: "superseded" | "withdrawn",
   nowMs: number,
-  exceptId?: string,
 ): number {
   const db = getDb();
   const rows = db
     .prepare(
       `SELECT * FROM schedule_occurrences
-       WHERE schedule_id = ? AND state = 'claimed' AND id <> ?
+       WHERE schedule_id = ? AND state = 'claimed'
        ORDER BY due_at_ms, id`,
     )
-    .all(scheduleId, exceptId ?? "") as unknown as OccurrenceRow[];
+    .all(scheduleId) as unknown as OccurrenceRow[];
   const end = db.prepare(
     `UPDATE schedule_occurrences
      SET state = ?, ended_at_ms = ?, session_id = COALESCE(?, session_id),
@@ -704,8 +707,29 @@ function endClaimed(
         row.id,
       ).changes,
     );
+    noteStarted(row.id);
   }
   return ended;
+}
+
+/**
+ * After occurrence `occurrenceId` may have ended `started`, inside the same
+ * transaction: move its Schedule's previous-session locator to the session it
+ * started, unless the locator already names a start due later. The locator
+ * outlives history pruning, so D7 finds the newest started session even when
+ * its occurrence row is gone.
+ */
+function noteStarted(occurrenceId: string): void {
+  const row = occurrenceRow(occurrenceId);
+  if (!row || row.state !== "started" || row.session_id === null) return;
+  getDb()
+    .prepare(
+      `UPDATE schedules
+       SET last_started_session_id = ?, last_started_due_at_ms = ?
+       WHERE id = ? AND (last_started_due_at_ms IS NULL
+                         OR last_started_due_at_ms <= ?)`,
+    )
+    .run(row.session_id, row.due_at_ms, row.schedule_id, row.due_at_ms);
 }
 
 /** Whether a Schedule counts toward its controller's cardless limit. */
@@ -774,20 +798,48 @@ function tombstone(scheduleId: string, nowMs: number): void {
 /**
  * The session the newest `started` occurrence of a Schedule due before
  * `dueAtMs` started (D7); failed, missed and every other state are skipped.
+ * The newer of the retained `started` rows and the Schedule's locator wins, so
+ * a start whose row was pruned from history is still found.
  */
 function previousStartedSession(
   scheduleId: string,
   dueAtMs: number,
 ): string | null {
-  const row = getDb()
+  const db = getDb();
+  // Read now: an end earlier in this transaction may have moved the locator.
+  const row = db
     .prepare(
-      `SELECT session_id FROM schedule_occurrences
+      "SELECT last_started_session_id, last_started_due_at_ms FROM schedules WHERE id = ?",
+    )
+    .get(scheduleId) as
+    | Pick<ScheduleRow, "last_started_session_id" | "last_started_due_at_ms">
+    | undefined;
+  const retained = db
+    .prepare(
+      `SELECT session_id, due_at_ms FROM schedule_occurrences
        WHERE schedule_id = ? AND state = 'started' AND session_id IS NOT NULL
          AND due_at_ms < ?
        ORDER BY due_at_ms DESC, id DESC LIMIT 1`,
     )
-    .get(scheduleId, dueAtMs) as { session_id: string } | undefined;
-  return row?.session_id ?? null;
+    .get(scheduleId, dueAtMs) as
+    { session_id: string; due_at_ms: number } | undefined;
+  const locator =
+    row &&
+    row.last_started_session_id !== null &&
+    row.last_started_due_at_ms !== null &&
+    row.last_started_due_at_ms < dueAtMs
+      ? {
+          session_id: row.last_started_session_id,
+          due_at_ms: row.last_started_due_at_ms,
+        }
+      : undefined;
+  const newest =
+    retained && locator
+      ? retained.due_at_ms >= locator.due_at_ms
+        ? retained
+        : locator
+      : (retained ?? locator);
+  return newest?.session_id ?? null;
 }
 
 /**
@@ -796,6 +848,17 @@ function previousStartedSession(
  */
 function isOwed(row: OccurrenceRow, openings?: ReadonlySet<string>): boolean {
   return row.target_kind !== "newSession" || openings?.has(row.id) === true;
+}
+
+/** Whether Schedule `scheduleId` already has an occurrence due at `dueAtMs`. */
+function occurrenceAt(scheduleId: string, dueAtMs: number): boolean {
+  return (
+    getDb()
+      .prepare(
+        "SELECT 1 FROM schedule_occurrences WHERE schedule_id = ? AND due_at_ms = ?",
+      )
+      .get(scheduleId, dueAtMs) !== undefined
+  );
 }
 
 function insertOccurrence(
@@ -897,12 +960,13 @@ function settleDue(
   const latest = due.at(-1)!;
   const claimable = claim !== null && nowMs - latest <= claim.graceMs;
   let claimedId: string | undefined;
-  if (claimable) {
+  if (claimable && !occurrenceAt(row.id, latest)) {
+    // Supersede first, so an admitted predecessor is `started` (and the
+    // locator moved) before the new claim freezes its previous session (D7).
+    // A due time already recorded is never claimed again, and nothing ends.
+    endClaimed(row.id, "superseded", nowMs);
     claimedId = insertOccurrence(row, latest, "claimed", nowMs);
-    if (claimedId) {
-      endClaimed(row.id, "superseded", nowMs, claimedId);
-      effects.claimed.push(claimedId);
-    }
+    if (claimedId) effects.claimed.push(claimedId);
   }
   let missed = 0;
   for (const at of (claimable ? due.slice(0, -1) : due).slice(
@@ -1295,6 +1359,7 @@ export const scheduleStore = {
           occurrenceId,
         );
       if (Number(changed.changes) === 0) return false;
+      noteStarted(occurrenceId);
       refreshDone(row.schedule_id, nowMs);
       prune(row.schedule_id);
       touched.add(row.schedule_id);

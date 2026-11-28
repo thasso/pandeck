@@ -670,7 +670,14 @@ Phase 3 ([Task-1501](pa://task/1501)), in progress:
   target change included.
 - A claimed new-session occurrence freezes `previous_session_id`: the session
   the newest earlier `started` occurrence of the same Schedule started. Failed
-  and missed occurrences are skipped.
+  and missed occurrences are skipped. Migration `0110_schedule_last_started.sql`
+  keeps that session and its due time on the Schedule
+  (`last_started_session_id`, `last_started_due_at_ms`), moved forward whenever
+  an occurrence ends `started`, so pruning history never loses it; existing
+  Schedules are backfilled from their retained history. A claim first ends the
+  earlier `claimed` occurrence it supersedes, by its admission evidence, and
+  only then freezes the link, so an opening admitted just before is the one
+  linked.
 - The store records the session a new-session occurrence started
   (`attachOccurrenceSession`, only while it is `claimed`, never replacing
   another session). Before that, a `session —scheduled_by→ schedule` link whose
