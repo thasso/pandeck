@@ -27,6 +27,7 @@ import {
   scheduleTargetSessionId,
 } from "@assistant/shared/schedules";
 import {
+  scheduleAdmittedState,
   scheduleStore,
   type ScheduleAdmissionEvidence,
   type ScheduleOccurrenceRecord,
@@ -98,11 +99,14 @@ export function scheduledAppendRecordedForTests(occurrenceId: string): boolean {
 export function resolveScheduledAdmission(
   occurrence: ScheduleOccurrenceRecord,
 ): ScheduleAdmissionEvidence {
-  // A new-session occurrence's session is the one it started, once known.
-  const sessionId =
-    scheduleTargetSessionId(occurrence.target) ?? occurrence.sessionId;
-  if (sessionId === undefined) return { kind: "absent" };
   try {
+    // A new-session occurrence's session is the one it started: attached on
+    // the row, or before that only named by its `scheduled_by` link.
+    const sessionId =
+      scheduleTargetSessionId(occurrence.target) ??
+      occurrence.sessionId ??
+      scheduleStore.linkedSessionForOccurrence(occurrence.id);
+    if (sessionId === undefined) return { kind: "absent" };
     if (appendedInProcess.has(occurrence.id))
       return { kind: "present", sessionId };
     const found = findAdmittedUserEntry(
@@ -112,7 +116,7 @@ export function resolveScheduledAdmission(
     if (found === "present") return { kind: "present", sessionId };
     if (found === "absent") return { kind: "absent" };
   } catch {
-    // An unreadable transcript is unknown, the same as an unreadable file.
+    // An unreadable transcript (or link) is unknown, like an unreadable file.
   }
   return { kind: "unknown", error: DELIVERY_UNCERTAIN };
 }
@@ -180,7 +184,7 @@ function forgetIfEnded(occurrenceId: string): void {
 /** Settle a still-claimed occurrence; a row already ended stays as it is. */
 function settle(
   occurrence: ScheduleOccurrenceRecord,
-  state: "delivered" | "failed",
+  state: "delivered" | "started" | "failed",
   details: { sessionId?: string; error?: string },
 ): "terminal" | "storeFailure" {
   try {
@@ -199,7 +203,9 @@ function settleFromEvidence(
   evidence: ScheduleAdmissionEvidence,
 ): "terminal" | "storeFailure" | undefined {
   if (evidence.kind === "present")
-    return settle(occurrence, "delivered", { sessionId: evidence.sessionId });
+    return settle(occurrence, scheduleAdmittedState(occurrence.target), {
+      sessionId: evidence.sessionId,
+    });
   if (evidence.kind === "unknown")
     return settle(occurrence, "failed", { error: evidence.error });
   return undefined;
@@ -280,7 +286,7 @@ async function deliverOne(
       try {
         observerSettled = scheduleStore.settleOccurrence(
           occurrence.id,
-          "delivered",
+          scheduleAdmittedState(occurrence.target),
           { sessionId },
         );
       } catch {
@@ -348,9 +354,11 @@ function reconcileAppended(
   if (!observerSettled)
     try {
       if (scheduleStore.getOccurrence(occurrence.id)?.state === "claimed")
-        scheduleStore.settleOccurrence(occurrence.id, "delivered", {
-          sessionId,
-        });
+        scheduleStore.settleOccurrence(
+          occurrence.id,
+          scheduleAdmittedState(occurrence.target),
+          { sessionId },
+        );
     } catch (err) {
       warn(`delivered settle failed for ${occurrence.id}`, err);
     }
@@ -367,6 +375,8 @@ export async function deliverScheduledPrompts(
   driver: RuntimePromptDriver,
   shouldStart: () => boolean,
 ): Promise<void> {
+  // No `openings`: until the new-session start holds its openings in this
+  // process, the store owes this lane no new-session opening, so none is sent.
   for (const owed of scheduleStore.owedForTarget(driver.sessionId)) {
     const occurrence = scheduleStore.getOccurrence(owed.id);
     if (occurrence?.state !== "claimed") {
@@ -381,10 +391,10 @@ export async function deliverScheduledPrompts(
 
 /**
  * Boot: settle each attempted `claimed` occurrence from its target's
- * transcript (present → `delivered`, unreadable → `failed`, absent → still
- * owed), then offer delivery to every target still owed. A settle that fails
- * is logged and left `claimed`, where the next pass or any store end resolves
- * it from the same evidence.
+ * transcript (present → `delivered`, or `started` for a new session;
+ * unreadable → `failed`; absent → still owed), then offer delivery to every
+ * target still owed. A settle that fails is logged and left `claimed`, where
+ * the next pass or any store end resolves it from the same evidence.
  */
 export function recoverScheduledPromptsOnBoot(
   offer: (sessionId: string) => void,

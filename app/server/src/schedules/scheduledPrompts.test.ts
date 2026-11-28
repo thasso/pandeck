@@ -11,9 +11,11 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { test } from "vitest";
 import type { ScheduleOccurrenceRecord } from "../db/scheduleStore.ts";
+import { addLink } from "../db/links.ts";
 import { scheduleStore } from "../db/scheduleStore.ts";
 import { canonicalSessionLogPath } from "../sessionStorage.ts";
 import {
+  recoverScheduledPromptsOnBoot,
   resolveScheduledAdmission,
   scheduledPromptHeader,
   scheduledPromptKey,
@@ -146,5 +148,73 @@ test("a new-session occurrence is absent until it names its session, whose log t
     });
   } finally {
     rmSync(path);
+  }
+});
+
+test("before attach, the scheduled_by link names the session; boot settles an admitted opening started and offers it nowhere", () => {
+  const dueAtMs = Date.UTC(2026, 11, 1, 9);
+  const schedule = scheduleStore.create(
+    {
+      name: "Roadmap update",
+      prompt: "Update the roadmap",
+      timing: { kind: "daily", time: "09:00", timeZone: "UTC" },
+      target: {
+        kind: "newSession",
+        agentType: "assistant",
+        projectId: "pandeck",
+        runtime: {
+          provider: "openai",
+          modelId: "gpt-5.5",
+          thinkingLevel: "low",
+        },
+      },
+      createdBy: { kind: "user" },
+    },
+    dueAtMs - 1,
+  );
+  const claimed = scheduleStore.claimDue(schedule.id, dueAtMs, {
+    graceMs: 60_000,
+  }).claimed!;
+  assert.equal(scheduleStore.markAttempted(claimed.id, dueAtMs + 1), true);
+  const record = () => scheduleStore.getOccurrence(claimed.id)!;
+  assert.deepEqual(resolveScheduledAdmission(record()), { kind: "absent" });
+
+  addLink(
+    { type: "session", id: "resolver-linked" },
+    "scheduled_by",
+    { type: "schedule", id: schedule.id },
+    { metadata: { occurrenceId: claimed.id } },
+  );
+  // Linked, but nothing admitted yet: still absent, and boot leaves it.
+  const offered: string[] = [];
+  recoverScheduledPromptsOnBoot((id) => offered.push(id));
+  assert.equal(record().state, "claimed");
+  assert.equal(offered.length, 0);
+
+  const path = writeLog(
+    "resolver-linked",
+    JSON.stringify({ v: 1, sessionId: "resolver-linked", createdAt: "x" }),
+    JSON.stringify({
+      type: "message",
+      role: "user",
+      seq: 1,
+      clientRequestId: scheduledPromptKey(claimed.id),
+      content: [],
+    }),
+  );
+  try {
+    assert.deepEqual(resolveScheduledAdmission(record()), {
+      kind: "present",
+      sessionId: "resolver-linked",
+    });
+    // No lane owes it, attached or not, without the start's own openings.
+    assert.equal(scheduleStore.owesTarget("resolver-linked"), false);
+    recoverScheduledPromptsOnBoot((id) => offered.push(id));
+    assert.equal(record().state, "started");
+    assert.equal(record().sessionId, "resolver-linked");
+    assert.equal(offered.length, 0);
+  } finally {
+    rmSync(path);
+    scheduleStore.delete(schedule.id);
   }
 });

@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { APP_SETTINGS_PATH } from "../appSettingsFile.ts";
 import { setStateChangeSink } from "./changeSet.ts";
 import { closeDb, getDb } from "./index.ts";
+import { addLink } from "./links.ts";
 import {
   SCHEDULE_HISTORY_LIMIT,
   SCHEDULE_RETENTION_MS,
@@ -2230,11 +2231,10 @@ describe("scheduleStore new-session targets (Task-1501)", () => {
   });
 
   it("a claim freezes the target, the runtime and the requirement; a later edit changes none of them", () => {
-    const s = scheduleStore.create(input({ target: PERSONA }), DEC1 - 1);
-    // Written directly: this pins the read and the freeze, not a writer.
-    getDb()
-      .prepare("UPDATE schedules SET requires_enterprise = 1 WHERE id = ?")
-      .run(s.id);
+    const s = scheduleStore.create(
+      input({ target: PERSONA, requiresEnterprise: true }),
+      DEC1 - 1,
+    );
     assert.equal(scheduleStore.get(s.id)?.requiresEnterprise, true);
     const claimed = scheduleStore.claimDue(s.id, DEC1, GRACE).claimed!;
     assert.deepEqual(claimed.target, PERSONA);
@@ -2294,5 +2294,418 @@ describe("scheduleStore new-session targets (Task-1501)", () => {
     assert.deepEqual(scheduleStore.deleteForTarget("started-1", DEC1 + 2), []);
     assert.equal(scheduleStore.get(s.id)?.id, s.id);
     assert.equal(scheduleStore.history(s.id).length, 1);
+  });
+});
+
+describe("scheduleStore new-session occurrences (Task-1501 M2)", () => {
+  const PERSONA: ScheduleNewSessionTarget = {
+    kind: "newSession",
+    agentType: "assistant",
+    projectId: "pandeck",
+    runtime: { provider: "openai", modelId: "gpt-5.5", thinkingLevel: "low" },
+  };
+  const DEC = (day: number) => DEC1 + (day - 1) * DAY;
+
+  beforeEach(() => {
+    getDb().exec(
+      "DELETE FROM schedule_occurrences; DELETE FROM schedules; DELETE FROM links WHERE relation = 'scheduled_by';",
+    );
+    resetPause();
+    scheduleStore.setAdmissionResolver(undefined);
+  });
+  afterEach(() => {
+    scheduleStore.setAdmissionResolver(undefined);
+    vi.restoreAllMocks();
+  });
+
+  function newSessionDaily(patch: Partial<ScheduleCreateInput> = {}) {
+    return scheduleStore.create(input({ target: PERSONA, ...patch }), DEC1 - 1);
+  }
+
+  /** Claim the Schedule's due time on `day` and return the occurrence. */
+  function claim(id: string, day: number) {
+    return scheduleStore.claimDue(id, DEC(day), GRACE).claimed!;
+  }
+
+  function started(occurrenceId: string, sessionId: string, nowMs: number) {
+    assert.equal(
+      scheduleStore.attachOccurrenceSession(occurrenceId, sessionId),
+      true,
+    );
+    assert.equal(
+      scheduleStore.settleOccurrence(occurrenceId, "started", {}, nowMs),
+      true,
+    );
+  }
+
+  describe("previous session (D7)", () => {
+    it("links the newest earlier started session, skipping failed and missed, and stays frozen", () => {
+      const s = newSessionDaily();
+      const first = claim(s.id, 1);
+      assert.equal("previousSessionId" in first, false, "no prior occurrence");
+      started(first.id, "s-1", DEC(1) + 1);
+
+      const second = claim(s.id, 2);
+      assert.equal(second.previousSessionId, "s-1");
+      // An interrupted start keeps its session, yet is no previous session.
+      scheduleStore.settleOccurrence(
+        second.id,
+        "failed",
+        { sessionId: "s-2", error: SCHEDULE_INTERRUPTED_START_REASON },
+        DEC(2) + 1,
+      );
+
+      // Dec 3 falls outside grace and is missed; Dec 4 is claimed.
+      const fourth = claim(s.id, 4);
+      assert.deepEqual(states(s.id).slice(0, 2), [
+        "2026-12-04T09:00:00.000Z claimed",
+        "2026-12-03T09:00:00.000Z missed",
+      ]);
+      assert.equal(fourth.previousSessionId, "s-1");
+
+      // Later changes leave the frozen link alone.
+      scheduleStore.update(
+        s.id,
+        { target: { ...PERSONA, projectId: "other" }, prompt: "Changed" },
+        GRACE,
+        DEC(4) + 1,
+      );
+      started(fourth.id, "s-4", DEC(4) + 2);
+      assert.equal(
+        scheduleStore.getOccurrence(fourth.id)?.previousSessionId,
+        "s-1",
+      );
+      assert.equal(claim(s.id, 5).previousSessionId, "s-4");
+      assert.equal(
+        scheduleStore.getOccurrence(fourth.id)?.previousSessionId,
+        "s-1",
+      );
+    });
+
+    it("an existing-session occurrence never carries one", () => {
+      const s = scheduleStore.create(input(), DEC1 - 1);
+      const first = claim(s.id, 1);
+      scheduleStore.settleOccurrence(first.id, "delivered", {}, DEC(1) + 1);
+      assert.equal("previousSessionId" in claim(s.id, 2), false);
+    });
+  });
+
+  describe("attachOccurrenceSession", () => {
+    it("attaches once, idempotently, with one revision and one topic report", () => {
+      const s = newSessionDaily();
+      const occ = claim(s.id, 1);
+      const reports: string[][] = [];
+      const previous = setStateChangeSink((topic, ids) => {
+        if (topic === "schedules") reports.push([...ids]);
+      });
+      try {
+        const before = scheduleStore.revision(s.id)!;
+        assert.equal(
+          scheduleStore.attachOccurrenceSession(occ.id, "s-1"),
+          true,
+        );
+        const after = scheduleStore.revision(s.id)!;
+        assert.ok(after > before);
+        assert.deepEqual(reports, [[s.id]]);
+        assert.equal(scheduleStore.get(s.id)?.lastOccurrence?.sessionId, "s-1");
+
+        // The same session again: true, and nothing written.
+        assert.equal(
+          scheduleStore.attachOccurrenceSession(occ.id, "s-1"),
+          true,
+        );
+        assert.equal(scheduleStore.revision(s.id), after);
+        assert.equal(reports.length, 1);
+
+        // Never replaces another session.
+        assert.equal(
+          scheduleStore.attachOccurrenceSession(occ.id, "s-2"),
+          false,
+        );
+        assert.equal(scheduleStore.getOccurrence(occ.id)?.sessionId, "s-1");
+        assert.equal(scheduleStore.getOccurrence(occ.id)?.state, "claimed");
+        assert.equal(scheduleStore.revision(s.id), after);
+        assert.equal(reports.length, 1);
+      } finally {
+        setStateChangeSink(previous);
+      }
+    });
+
+    it("leaves terminal, missing and existing-session occurrences alone", () => {
+      const s = newSessionDaily();
+      const occ = claim(s.id, 1);
+      scheduleStore.settleOccurrence(
+        occ.id,
+        "failed",
+        { error: SCHEDULE_INTERRUPTED_START_REASON },
+        DEC(1) + 1,
+      );
+      const revision = scheduleStore.revision(s.id);
+      assert.equal(scheduleStore.attachOccurrenceSession(occ.id, "s-1"), false);
+      const ended = scheduleStore.getOccurrence(occ.id)!;
+      assert.equal(ended.state, "failed");
+      assert.equal(ended.sessionId, undefined);
+      assert.equal(scheduleStore.revision(s.id), revision);
+
+      assert.equal(
+        scheduleStore.attachOccurrenceSession("occ_missing", "s-1"),
+        false,
+      );
+
+      const plain = scheduleStore.create(input(), DEC1 - 1);
+      const plainOcc = claim(plain.id, 1);
+      assert.equal(
+        scheduleStore.attachOccurrenceSession(plainOcc.id, "s-1"),
+        false,
+      );
+      assert.equal(
+        scheduleStore.getOccurrence(plainOcc.id)?.sessionId,
+        undefined,
+      );
+    });
+  });
+
+  it("linkedSessionForOccurrence reads the scheduled_by link keyed by occurrence", () => {
+    const s = newSessionDaily();
+    const first = claim(s.id, 1);
+    assert.equal(scheduleStore.linkedSessionForOccurrence(first.id), undefined);
+    addLink(
+      { type: "session", id: "s-1" },
+      "scheduled_by",
+      { type: "schedule", id: s.id },
+      { metadata: { occurrenceId: first.id } },
+    );
+    assert.equal(scheduleStore.linkedSessionForOccurrence(first.id), "s-1");
+    scheduleStore.settleOccurrence(first.id, "started", {}, DEC(1) + 1);
+    const second = claim(s.id, 2);
+    assert.equal(
+      scheduleStore.linkedSessionForOccurrence(second.id),
+      undefined,
+    );
+    addLink(
+      { type: "session", id: "s-2" },
+      "scheduled_by",
+      { type: "schedule", id: s.id },
+      { metadata: { occurrenceId: second.id } },
+    );
+    assert.equal(scheduleStore.linkedSessionForOccurrence(second.id), "s-2");
+    assert.equal(scheduleStore.linkedSessionForOccurrence(first.id), "s-1");
+    assert.equal(
+      scheduleStore.linkedSessionForOccurrence("occ_missing"),
+      undefined,
+    );
+  });
+
+  describe("admission-aware ends", () => {
+    function attemptedOpening() {
+      const s = newSessionDaily();
+      const occ = claim(s.id, 1);
+      scheduleStore.attachOccurrenceSession(occ.id, "s-1");
+      assert.equal(scheduleStore.markAttempted(occ.id, DEC(1) + 1), true);
+      return { s, occ };
+    }
+
+    it("present ends a new-session opening started; an existing one stays delivered", () => {
+      scheduleStore.setAdmissionResolver((o) => ({
+        kind: "present",
+        sessionId: scheduleTargetSessionId(o.target) ?? o.sessionId!,
+      }));
+      const { s, occ } = attemptedOpening();
+      claim(s.id, 2);
+      const ended = scheduleStore.getOccurrence(occ.id)!;
+      assert.equal(ended.state, "started");
+      assert.equal(ended.sessionId, "s-1");
+
+      const plain = scheduleStore.create(input(), DEC1 - 1);
+      const plainOcc = claim(plain.id, 1);
+      scheduleStore.markAttempted(plainOcc.id, DEC(1) + 1);
+      scheduleStore.setEnabled(plain.id, false, DEC(1) + 2, GRACE);
+      assert.equal(
+        scheduleStore.getOccurrence(plainOcc.id)?.state,
+        "delivered",
+      );
+    });
+
+    it("unknown fails it, absent lets the requested end stand, and a terminal row never moves", () => {
+      scheduleStore.setAdmissionResolver(() => ({
+        kind: "unknown",
+        error: "uncertain (stub)",
+      }));
+      const unknown = attemptedOpening();
+      scheduleStore.setEnabled(unknown.s.id, false, DEC(1) + 2, GRACE);
+      const failed = scheduleStore.getOccurrence(unknown.occ.id)!;
+      assert.equal(failed.state, "failed");
+      assert.equal(failed.error, "uncertain (stub)");
+
+      scheduleStore.setAdmissionResolver(() => ({ kind: "absent" }));
+      const absent = attemptedOpening();
+      claim(absent.s.id, 2);
+      assert.equal(
+        scheduleStore.getOccurrence(absent.occ.id)?.state,
+        "superseded",
+      );
+
+      // Terminal rows stay as they are, whatever comes after.
+      scheduleStore.setAdmissionResolver(() => ({
+        kind: "present",
+        sessionId: "s-9",
+      }));
+      scheduleStore.setEnabled(absent.s.id, false, DEC(2) + 1, GRACE);
+      assert.equal(
+        scheduleStore.getOccurrence(absent.occ.id)?.state,
+        "superseded",
+      );
+      assert.equal(
+        scheduleStore.getOccurrence(unknown.occ.id)?.state,
+        "failed",
+      );
+      assert.equal(
+        scheduleStore.settleOccurrence(unknown.occ.id, "started", {}, DEC(3)),
+        false,
+      );
+    });
+  });
+
+  describe("owed queries", () => {
+    it("owe an attached opening only to a caller that holds it", () => {
+      const s = newSessionDaily();
+      const occ = claim(s.id, 1);
+      assert.equal(scheduleStore.owesTarget("s-1", new Set([occ.id])), false);
+      scheduleStore.attachOccurrenceSession(occ.id, "s-1");
+
+      // Closed by default: the lane passes no openings.
+      assert.deepEqual(scheduleStore.owedForTarget("s-1"), []);
+      assert.equal(scheduleStore.owesTarget("s-1"), false);
+      assert.equal(
+        scheduleStore.owesTarget("s-1", new Set(["occ_other"])),
+        false,
+      );
+
+      const held = new Set([occ.id]);
+      assert.deepEqual(
+        scheduleStore.owedForTarget("s-1", held).map((o) => o.id),
+        [occ.id],
+      );
+      assert.equal(scheduleStore.owesTarget("s-1", held), true);
+
+      scheduleStore.settleOccurrence(occ.id, "started", {}, DEC(1) + 1);
+      assert.deepEqual(scheduleStore.owedForTarget("s-1", held), []);
+      assert.equal(scheduleStore.owesTarget("s-1", held), false);
+    });
+
+    it("existing-session occurrences are owed as before, openings or not", () => {
+      const s = scheduleStore.create(
+        input({ target: { kind: "session", sessionId: "owed-x" } }),
+        DEC1 - 1,
+      );
+      const occ = claim(s.id, 1);
+      for (const openings of [undefined, new Set<string>()]) {
+        assert.deepEqual(
+          scheduleStore.owedForTarget("owed-x", openings).map((o) => o.id),
+          [occ.id],
+        );
+        assert.equal(scheduleStore.owesTarget("owed-x", openings), true);
+      }
+    });
+  });
+
+  describe("enterprise sealing", () => {
+    it("is OR-ed on writes and never cleared by an update or a target change", () => {
+      const sealed = newSessionDaily({ requiresEnterprise: true });
+      assert.equal(sealed.requiresEnterprise, true);
+      for (const patch of [
+        { prompt: "Changed", requiresEnterprise: false },
+        { target: { kind: "session" as const, sessionId: "plain-target" } },
+        { target: PERSONA, requiresEnterprise: false },
+        { name: "Renamed" },
+      ]) {
+        const after = scheduleStore.update(sealed.id, patch, GRACE, DEC1 - 1);
+        assert.equal(after?.requiresEnterprise, true, JSON.stringify(patch));
+      }
+
+      const plain = newSessionDaily();
+      assert.equal("requiresEnterprise" in plain, false);
+      assert.equal(
+        "requiresEnterprise" in
+          scheduleStore.update(
+            plain.id,
+            { prompt: "x", requiresEnterprise: false },
+            GRACE,
+            DEC1 - 1,
+          )!,
+        false,
+      );
+      assert.equal(
+        scheduleStore.update(
+          plain.id,
+          { prompt: "y", requiresEnterprise: true },
+          GRACE,
+          DEC1 - 1,
+        )?.requiresEnterprise,
+        true,
+      );
+    });
+
+    it("a claim freezes the requirement it saw; a later seal changes only later claims", () => {
+      const s = newSessionDaily();
+      const first = claim(s.id, 1);
+      scheduleStore.update(
+        s.id,
+        { prompt: "z", requiresEnterprise: true },
+        GRACE,
+        DEC(1) + 1,
+      );
+      assert.equal(
+        "requiresEnterprise" in scheduleStore.getOccurrence(first.id)!,
+        false,
+      );
+      scheduleStore.settleOccurrence(
+        first.id,
+        "failed",
+        { error: "x" },
+        DEC(1) + 2,
+      );
+      assert.equal(claim(s.id, 2).requiresEnterprise, true);
+    });
+  });
+
+  it("deleting a session it started deletes neither the Schedule nor its history", () => {
+    sessionStore.upsert({
+      id: "started-s",
+      harness: "pi",
+      agentType: "assistant",
+    });
+    sessionStore.upsert({
+      id: "kept-s",
+      harness: "pi",
+      agentType: "assistant",
+    });
+    const s = newSessionDaily();
+    const first = claim(s.id, 1);
+    started(first.id, "started-s", DEC(1) + 1);
+    const second = claim(s.id, 2);
+    scheduleStore.attachOccurrenceSession(second.id, "kept-s");
+    scheduleStore.settleOccurrence(
+      second.id,
+      "failed",
+      { error: SCHEDULE_INTERRUPTED_START_REASON },
+      DEC(2) + 1,
+    );
+    assert.deepEqual(
+      scheduleStore.deleteForTarget("started-s", DEC(2) + 2),
+      [],
+    );
+    assert.deepEqual(scheduleStore.deleteForTarget("kept-s", DEC(2) + 2), []);
+    sessionStore.markDeleted("started-s");
+    sessionStore.markDeleted("kept-s");
+    assert.equal(
+      scheduleStore.runMaintenance(DEC(2) + 3).deleted.includes(s.id),
+      false,
+    );
+    assert.ok(scheduleStore.get(s.id));
+    assert.deepEqual(
+      scheduleStore.history(s.id).map((o) => `${o.state} ${o.sessionId}`),
+      ["failed kept-s", "started started-s"],
+    );
   });
 });

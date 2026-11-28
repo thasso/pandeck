@@ -664,6 +664,22 @@ Phase 3 ([Task-1501](pa://task/1501)), in progress:
   targets. A claim freezes the target, its overrides and the requirement into
   the occurrence. Deleting a session deletes only the Schedules that target it
   as an existing session.
+- The enterprise requirement is sealed: `schedule_manage` reads the calling
+  session's requirement once per call, before any row, and ORs it into every
+  create and every prompt or target change. No write clears it, a user edit or a
+  target change included.
+- A claimed new-session occurrence freezes `previous_session_id`: the session
+  the newest earlier `started` occurrence of the same Schedule started. Failed
+  and missed occurrences are skipped.
+- The store records the session a new-session occurrence started
+  (`attachOccurrenceSession`, only while it is `claimed`, never replacing
+  another session). Before that, a `session —scheduled_by→ schedule` link whose
+  metadata names the occurrence identifies it (`linkedSessionForOccurrence`).
+  Admission evidence that ends an attempted new-session occurrence settles it
+  `started`, not `delivered`.
+- The owed queries match a new-session opening by its started session, but only
+  for a caller that holds that opening in its process. The scheduled prompts
+  lane holds none yet.
 - The clock claims a new-session occurrence but wakes no lane for it, and boot
   recovery offers it to no session: nothing starts a new session yet.
 

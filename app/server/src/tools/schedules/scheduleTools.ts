@@ -7,7 +7,9 @@
  * Every manage row is authorized and written in one synchronous block, with
  * no await between reading the stored Schedule and the store call. Authority
  * is never read from the row: a create is always the calling session's own,
- * cardless, in the user's current zone. The store owns the cutovers, the
+ * cardless, in the user's current zone. The caller's enterprise requirement
+ * is read once per call, before anything else, and sealed onto every create
+ * and every prompt or target change. The store owns the cutovers, the
  * cardless capacity and the admission-aware ending of claimed occurrences;
  * this module only passes it the current settings.
  *
@@ -37,6 +39,7 @@ import {
   type ScheduleUpdate,
 } from "../../db/scheduleStore.ts";
 import { sessionStore } from "../../db/sessionStore.ts";
+import { sourceRequiresEnterprise } from "../../sessionEnterprise.ts";
 import { getSettings } from "../../settings.ts";
 import { userTimeZone } from "../../userProfile.ts";
 import {
@@ -360,7 +363,10 @@ function manageTool(now: () => number) {
     async execute(params, ctx) {
       const rows = topLevelRows(params);
       const caller = ctx.session.sessionId;
-      const results = rows.map((raw) => runRow(raw, caller, now()));
+      const requiresEnterprise = sourceRequiresEnterprise([caller]);
+      const results = rows.map((raw) =>
+        runRow(raw, { caller, requiresEnterprise }, now()),
+      );
       const failed = results.find((result) => !result.ok);
       if (failed && results.every((result) => !result.ok))
         throw new Error(failed.error);
@@ -387,8 +393,15 @@ function topLevelRows(params: Record<string, unknown>): unknown[] {
   return rows;
 }
 
+/** Who writes a call's rows: the calling session and its requirement. */
+interface RowAuthor {
+  caller: string;
+  /** Captured once per call, before any row; sealed, never cleared. */
+  requiresEnterprise: boolean;
+}
+
 /** One row, checked, authorized and written with no await in between. */
-function runRow(raw: unknown, caller: string, nowMs: number): RowResult {
+function runRow(raw: unknown, author: RowAuthor, nowMs: number): RowResult {
   const row =
     raw && typeof raw === "object" && !Array.isArray(raw)
       ? (raw as Record<string, unknown>)
@@ -413,10 +426,10 @@ function runRow(raw: unknown, caller: string, nowMs: number): RowResult {
       throw new Error(
         `${anOperation(op)} does not take ${unknown.join(", ")}.`,
       );
-    if (op === "create") return createRow(row, caller, nowMs);
+    if (op === "create") return createRow(row, author, nowMs);
     if (row.id === undefined) throw new Error(`${anOperation(op)} needs id.`);
     if (typeof row.id !== "string") throw new Error("id must be a string.");
-    return changeRow(op, row.id, row, caller, nowMs);
+    return changeRow(op, row.id, row, author, nowMs);
   } catch (err) {
     return {
       ...(operation !== undefined ? { operation } : {}),
@@ -447,7 +460,7 @@ function writePolicy() {
 
 function createRow(
   row: Record<string, unknown>,
-  caller: string,
+  { caller, requiresEnterprise }: RowAuthor,
   nowMs: number,
 ): RowResult {
   const targetSessionId = targetOf(row.targetSessionId);
@@ -465,6 +478,7 @@ function createRow(
       createdBy: self,
       controlledBy: self,
       cardless: true,
+      requiresEnterprise,
       ...(row.enabled !== undefined ? { enabled: row.enabled as boolean } : {}),
     },
     nowMs,
@@ -477,7 +491,7 @@ function changeRow(
   op: Exclude<Operation, "create">,
   id: string,
   row: Record<string, unknown>,
-  caller: string,
+  { caller, requiresEnterprise }: RowAuthor,
   nowMs: number,
 ): RowResult {
   const stored = scheduleStore.get(id);
@@ -511,6 +525,9 @@ function changeRow(
     }
     if (row.timing !== undefined)
       patch.timing = timingOf(row.timing, stored.timing.timeZone, nowMs);
+    // What the agent wrote is sent with its requirement; the store only ORs.
+    if (patch.prompt !== undefined || patch.target !== undefined)
+      patch.requiresEnterprise = requiresEnterprise;
     schedule = scheduleStore.update(id, patch, policy, nowMs);
   } else
     schedule = scheduleStore.setEnabled(id, op === "enable", nowMs, policy);

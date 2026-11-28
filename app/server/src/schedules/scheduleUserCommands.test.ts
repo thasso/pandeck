@@ -112,6 +112,37 @@ describe("updateScheduleAsUser", () => {
     assert.equal(saved.revision, scheduleStore.revision(s.id));
   });
 
+  it("never clears a sealed enterprise requirement, whatever it edits (AC4)", () => {
+    const sealed = scheduleStore.create(
+      {
+        name: "Sealed",
+        prompt: "Old prompt",
+        timing: DAILY_0900,
+        target: { kind: "session", sessionId: agent },
+        createdBy: { kind: "session", sessionId: agent },
+        cardless: true,
+        requiresEnterprise: true,
+      },
+      local(1, "08:00"),
+    );
+    const other = visibleSession();
+    for (const patch of [
+      { prompt: "New prompt" },
+      { targetSessionId: other },
+      { timing: { kind: "daily" as const, time: "10:00" } },
+    ])
+      assert.equal(
+        updateScheduleAsUser(sealed.id, patch, local(1, "08:30")).item
+          .requiresEnterprise,
+        true,
+      );
+    assert.equal(
+      setScheduleEnabledAsUser(sealed.id, false, local(1, "08:40")).item
+        .requiresEnterprise,
+      true,
+    );
+  });
+
   it("is cardless: no limit applies, even at 0 for a done Schedule revived", async () => {
     await useSettings({ cardlessLimit: 0 });
     const once: ScheduleTiming = {
