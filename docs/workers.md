@@ -2136,35 +2136,39 @@ path above.
     reads each connection's first bytes, at most 17: a first request line
     starting `GET /github-git/` or `POST /github-git/` goes to the tunnel; any
     other is put back (`unshift`), handed to the model server and resumed, so
-    model requests, keep-alive and CONNECT are unchanged. A `/github-git/`
-    request on a model connection after its first gets the 421 below. One
-    request per push connection: git's head, bounded at 16 KiB and 100 lines
-    within 60 s of the connection (sniff included; past it the connection closes
-    unanswered), is parsed by the relay's copy of the edge's framing rules
-    (`relay/pushFraming.ts`, pinned to `gateway/gitPushFraming.ts` by
-    `pushFraming.test.ts`). Admission is the model path's: one fresh
-    `<boot>:<n>` rid and one slot. Each push opens a fresh mutual-TLS connection
-    to the model port offering only ALPN `pandeck-push/1`, never the pooled
-    agent; every push socket is half-open capable. The head goes on rebuilt
-    (hop-by-hop fields but `Transfer-Encoding` dropped, every `x-pandeck-*`
-    dropped, exactly one `x-pandeck-relay-id` added); bytes after it pass
-    unchanged both ways, and only the edge's final status line is read. The
-    edge's FIN ends git's side once its bytes are written; git's FIN ends the
-    edge's; an edge lost after its answer started cuts git's socket. Relay-local
-    answers are one `text/plain` write with `content-length`,
-    `connection: close` and `Pandeck gateway: <text>`: 502 "the gateway could
-    not be reached." (no edge connection or no byte from it), 502 "the gateway
-    is too old for git push." (another ALPN), 400 "This route serves git push to
-    github.com only." (a head over its bounds, malformed or without valid
-    framing), 421 "push requests need their own connection; try again.", and the
-    model path's marked 503s for a full queue or a closing relay. Each is whole
-    on the wire before the drain: git's bytes are read and discarded until its
-    request message ends (the relay's tracker copy, only here), git ends its
-    side, or 2 s pass; then FIN, and destroy 500 ms later. Once body bytes went
-    to the edge only git's FIN or the 2 s end it. Each admitted push (a full
-    queue is only counted) is one record under a fixed path
-    (`/github-git/info-refs`, `/receive-pack` or `/other`): `observed` with the
-    edge's status; `refused` for the 400 and 421; `failed` with the connect
+    model requests, keep-alive and CONNECT are unchanged. The model server never
+    listens; it gets `listening` emitted at startup so Node's connection
+    tracking still runs (default `headersTimeout`, `requestTimeout` and the
+    `closeIdleConnections()` of the relay's close), and `close()` stops it. A
+    `/github-git/` request on a model connection after its first gets the 421
+    below; everything after it on that connection is drain, so a pipelined
+    request or CONNECT is never acted on. One request per push connection: git's
+    head, bounded at 16 KiB and 100 lines within 60 s of the connection (sniff
+    included; past it the connection closes unanswered), is parsed by the
+    relay's copy of the edge's framing rules (`relay/pushFraming.ts`, pinned to
+    `gateway/gitPushFraming.ts` by `pushFraming.test.ts`). Admission is the
+    model path's: one fresh `<boot>:<n>` rid and one slot. Each push opens a
+    fresh mutual-TLS connection to the model port offering only ALPN
+    `pandeck-push/1`, never the pooled agent; every push socket is half-open
+    capable. The head goes on rebuilt (hop-by-hop fields but `Transfer-Encoding`
+    dropped, every `x-pandeck-*` dropped, exactly one `x-pandeck-relay-id`
+    added); bytes after it pass unchanged both ways, and only the edge's final
+    status line is read. The edge's FIN ends git's side once its bytes are
+    written; git's FIN ends the edge's; an edge lost after its answer started
+    cuts git's socket. Relay-local answers are one `text/plain` write with
+    `content-length`, `connection: close` and `Pandeck gateway: <text>`: 502
+    "the gateway could not be reached." (no edge connection or no byte from it),
+    502 "the gateway is too old for git push." (another ALPN), 400 "This route
+    serves git push to github.com only." (a head over its bounds, malformed or
+    without valid framing), 421 "push requests need their own connection; try
+    again.", and the model path's marked 503s for a full queue or a closing
+    relay. Each is whole on the wire before the drain: git's bytes are read and
+    discarded until its request message ends (the relay's tracker copy, only
+    here), git ends its side, or 2 s pass; then FIN, and destroy 500 ms later.
+    Once body bytes went to the edge only git's FIN or the 2 s end it. Each
+    admitted push (a full queue is only counted) is one record under a fixed
+    path (`/github-git/info-refs`, `/receive-pack` or `/other`): `observed` with
+    the edge's status; `refused` for the 400 and 421; `failed` with the connect
     error code or `edge-unreachable` (also for a too-old edge), `client-closed`
     when git went before the answer was whole, or `relay-closing`. The edge
     ignores relay records whose rid it saw. Nothing logs a request string,

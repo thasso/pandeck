@@ -197,6 +197,11 @@ export interface PushTunnel {
    */
   refuseOnModel(req: IncomingMessage): void;
   /**
+   * Whether `socket` got that 421: its later bytes are drain, never a
+   * request (D-8), so nothing parsed from them may be acted on.
+   */
+  refused(socket: net.Socket): boolean;
+  /**
    * Waits up to `ms` for every push connection to close, then destroys the
    * rest (the relay's stop).
    */
@@ -489,8 +494,11 @@ export function createPushTunnel(deps: PushTunnelDeps): PushTunnel {
     tryHead();
   };
 
+  const refusedSockets = new WeakSet<net.Socket>();
   const refuseOnModel = (req: IncomingMessage): void => {
     const socket = req.socket;
+    // First, so every path below leaves it marked.
+    refusedSockets.add(socket);
     if (socket.destroyed || socket.writableEnded) {
       socket.destroy();
       return;
@@ -592,6 +600,7 @@ export function createPushTunnel(deps: PushTunnelDeps): PushTunnel {
       socket.on("error", onEnd);
     },
     refuseOnModel,
+    refused: (socket) => refusedSockets.has(socket),
     async drain(ms) {
       let timer: NodeJS.Timeout | undefined;
       if (live.size)

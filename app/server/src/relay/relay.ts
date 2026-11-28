@@ -612,6 +612,11 @@ export interface RelayOptions {
   flushMs?: number;
   /** Test seam: the push tunnel's head deadline and drain. */
   pushLimits?: Partial<PushTunnelLimits>;
+  /** Test seam: shorter model-server timeouts than Node's defaults. */
+  modelTimeouts?: Pick<
+    http.ServerOptions,
+    "headersTimeout" | "requestTimeout" | "connectionsCheckingInterval"
+  >;
 }
 
 export interface RunningRelay {
@@ -688,7 +693,12 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
     limits: options.pushLimits,
   });
   // Never listened: it gets only the sockets the listener below hands on.
-  const model = http.createServer((req, res) => {
+  const model = http.createServer(options.modelTimeouts ?? {}, (req, res) => {
+    // After a 421 the connection's bytes are drain, never a request (D-8).
+    if (pushTunnel.refused(req.socket)) {
+      req.resume();
+      return;
+    }
     // Only a later request on a model connection: the first one of a push
     // connection never reaches this server.
     if (gitPushShownPath(req.url ?? "")) return pushTunnel.refuseOnModel(req);
@@ -698,6 +708,10 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
       edgePath: req.url ?? "/",
     });
   });
+  // Node starts a server's connection tracking (`headersTimeout`,
+  // `requestTimeout`, `closeIdleConnections`) on `listening`, before any
+  // socket is handed on; `model.close()` stops it.
+  model.emit("listening");
   model.on("connection", track);
   model.on("clientError", (_err, socket) => socket.destroy());
   // The loopback listener: each connection's first bytes pick the push
@@ -723,6 +737,7 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
           log,
         }),
         track,
+        refused: pushTunnel.refused,
         log,
       })
     : undefined;
@@ -776,7 +791,8 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
   } catch (err) {
     traffic.beginClose();
     clearInterval(summary);
-    // `model` never listened: closing it would only error.
+    // Stops `model`'s tracking; it never listened, so nothing else closes.
+    model.close();
     listener.close();
     control.close();
     await Promise.all([traffic.drain(0), pushTunnel.drain(0)]);
@@ -803,9 +819,9 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
         new Promise<void>((resolve) => control.close(() => resolve())),
         interception?.close(),
       ]);
-      // A no-op under Node for a server that never listened; the destroy
-      // below is the backstop for handed-on idle sockets.
-      model.closeIdleConnections();
+      // Closes the idle handed-on connections and stops the tracking; the
+      // destroy below is the backstop.
+      model.close();
       closePromise = (async () => {
         const drainMs = options.drainMs ?? 5_000;
         await Promise.all([traffic.drain(drainMs), pushTunnel.drain(drainMs)]);

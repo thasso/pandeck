@@ -752,6 +752,135 @@ test("R-local: a push as a model connection's second request is a local 421, dra
   assert.equal(record.responseBytes, answer.length);
 });
 
+/** A whole chunked push message: the 421's request ends with it. */
+const WHOLE_PUSH = Buffer.concat([
+  requestHead("POST", RECEIVE, CHUNKED),
+  Buffer.from("4\r\n0000\r\n0\r\n\r\n", "latin1"),
+]);
+
+for (const later of [
+  {
+    name: "a GET pipelined in the same write",
+    bytes: requestHead("GET", "/v1/models?pipelined=1"),
+    delayed: false,
+  },
+  {
+    name: "a POST pipelined in the same write",
+    bytes: Buffer.concat([
+      requestHead("POST", "/v1/messages?pipelined=1", ["Content-Length: 17"]),
+      randomBytes(17),
+    ]),
+    delayed: false,
+  },
+  {
+    name: "a GET sent after the 421 arrived",
+    bytes: requestHead("GET", "/v1/models?later=1"),
+    delayed: true,
+  },
+]) {
+  test(`R-local: after a model connection's 421, ${later.name} is drain: it never reaches the edge, and the 421 stays whole before the FIN`, async () => {
+    const r = await rig();
+    const client = await connectRawClient(r.relay.port);
+    client.socket.write(requestHead("GET", "/v1/models"));
+    await until(() => client.received().includes("answer"));
+    const first = client.received().length;
+    let sentLater = !later.delayed;
+    if (later.delayed) {
+      // In the turn the 421 is whole, before its FIN can end this side.
+      const onData = (): void => {
+        const answer = splitResponse(client.received().subarray(first));
+        const length = Number(answer?.field("content-length") ?? Infinity);
+        if (!answer || answer.body.length < length) return;
+        client.socket.off("data", onData);
+        client.socket.write(later.bytes);
+        sentLater = true;
+      };
+      client.socket.on("data", onData);
+    }
+    client.socket.write(
+      later.delayed ? WHOLE_PUSH : Buffer.concat([WHOLE_PUSH, later.bytes]),
+    );
+    const length = await wholeAnswer(client, first);
+    await assertDrain(client, length, "early");
+    assert.ok(sentLater);
+    assertLocalAnswer(
+      client.received().subarray(first),
+      421,
+      "push requests need their own connection; try again.",
+    );
+    await client.closed;
+    // A request dispatched from those bytes reaches the edge at once.
+    await sleep(300);
+    assert.deepEqual(
+      r.edge.models.map((model) => model.url),
+      ["/v1/models"],
+    );
+    assert.equal(r.edge.pushes.length, 0);
+    await until(() => r.pushRecords().length === 1);
+    assert.equal(r.pushRecords()[0]!.status, 421);
+  });
+}
+
+for (const interception of [true, false])
+  test(`R-local: after a model connection's 421, a pipelined CONNECT opens no tunnel${interception ? "" : ", interception off"}`, async () => {
+    const r = await rig({ relay: interception ? { interceptCa } : {} });
+    let tunnels = 0;
+    const target = net.createServer((socket) => {
+      tunnels++;
+      socket.destroy();
+    });
+    await new Promise<void>((resolve) =>
+      target.listen(0, "127.0.0.1", () => resolve()),
+    );
+    cleanup.push(
+      () => new Promise<void>((resolve) => target.close(() => resolve())),
+    );
+    const authority = `127.0.0.1:${(target.address() as net.AddressInfo).port}`;
+    const client = await connectRawClient(r.relay.port);
+    client.socket.write(requestHead("GET", "/v1/models"));
+    await until(() => client.received().includes("answer"));
+    const first = client.received().length;
+    client.socket.write(
+      Buffer.concat([
+        WHOLE_PUSH,
+        Buffer.from(
+          `CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`,
+          "latin1",
+        ),
+      ]),
+    );
+    const length = await wholeAnswer(client, first);
+    await assertDrain(client, length, "early");
+    assertLocalAnswer(
+      client.received().subarray(first),
+      421,
+      "push requests need their own connection; try again.",
+    );
+    await client.closed;
+    await sleep(300);
+    assert.equal(tunnels, 0);
+  });
+
+test("R-sniff: two model requests pipelined in one write are both answered", async () => {
+  const r = await rig();
+  const client = await connectRawClient(r.relay.port);
+  client.socket.write(
+    Buffer.concat([
+      requestHead("GET", "/v1/models?n=1"),
+      requestHead("GET", "/v1/models?n=2"),
+    ]),
+  );
+  await until(
+    () => client.received().toString("latin1").split("answer").length > 2,
+  );
+  assert.equal(client.endAt, undefined);
+  assert.deepEqual(
+    r.edge.models.map((model) => model.url),
+    ["/v1/models?n=1", "/v1/models?n=2"],
+  );
+  client.socket.destroy();
+});
+
 test("R-local: a push with the observation queue full is the marked local 503, drained 2 s, counted as overflow", async () => {
   const r = await rig({
     relay: { observations: { capacity: 5, retryMs: 10, responseMs: 100 } },
@@ -1059,6 +1188,78 @@ test("R-sniff: close() closes idle handed-on keep-alive connections without an e
   await client.closed;
   assert.ok(performance.now() - started < 2_000);
   assert.equal(client.error, undefined);
+});
+
+// --- D16: Node's tracking of handed-on model connections ---
+
+test("R-sniff: close() closes an idle handed-on model connection at once, while a held model request still drains", async () => {
+  const r = await rig({ relay: { drainMs: 3_000 } });
+  const idle = await connectRawClient(r.relay.port);
+  idle.socket.write(requestHead("GET", "/v1/models"));
+  await until(() => idle.received().includes("answer"));
+  r.edge.state.holdModels = true;
+  const busy = await connectRawClient(r.relay.port);
+  busy.socket.write(requestHead("GET", "/v1/models?held=1"));
+  await until(() => r.edge.models.length === 2);
+  const started = performance.now();
+  const closing = r.relay.close();
+  try {
+    // The drain is still waiting for `busy`, so only Node's
+    // `closeIdleConnections` can close `idle` this early.
+    await until(() => idle.closeAt !== undefined, 1_000);
+    assert.ok(idle.closeAt! - started < 1_000);
+    assert.equal(busy.closeAt, undefined);
+    assert.equal(idle.error, undefined);
+  } finally {
+    const held = r.edge.models[1]!.res;
+    held.writeHead(201, { "content-length": "6" });
+    held.end("answer");
+    await closing;
+  }
+});
+
+/** Timeouts as Node's defaults would have them, shortened for the test. */
+const SHORT_TIMEOUTS = { headersTimeout: 300, connectionsCheckingInterval: 50 };
+
+test("R-sniff: a handed-on model head that stalls is closed at headersTimeout, on a new and on a kept-alive connection", async () => {
+  const r = await rig({
+    relay: { modelTimeouts: { ...SHORT_TIMEOUTS, requestTimeout: 60_000 } },
+  });
+  for (const keptAlive of [false, true]) {
+    const client = await connectRawClient(r.relay.port);
+    let before = 0;
+    if (keptAlive) {
+      client.socket.write(requestHead("GET", "/v1/models"));
+      await until(() => client.received().includes("answer"));
+      before = client.received().length;
+    }
+    const sent = performance.now();
+    client.socket.write("GET /v1/models?stalled=1 HTTP/1.1\r\nHost: x\r\n");
+    await until(() => client.closeAt !== undefined, 2_000);
+    const took = client.closeAt! - sent;
+    assert.ok(took >= 300 - STAMP_SLACK_MS && took < 1_500, `${took} ms`);
+    assert.equal(client.received().length, before);
+  }
+  assert.ok(r.edge.models.every((model) => !model.url.includes("stalled")));
+});
+
+test("R-sniff: a handed-on model request whose body stalls is closed at requestTimeout", async () => {
+  const r = await rig({
+    relay: { modelTimeouts: { ...SHORT_TIMEOUTS, requestTimeout: 900 } },
+  });
+  const client = await connectRawClient(r.relay.port);
+  const sent = performance.now();
+  client.socket.write(
+    Buffer.concat([
+      requestHead("POST", "/v1/messages", ["Content-Length: 100"]),
+      randomBytes(3),
+    ]),
+  );
+  await until(() => client.closeAt !== undefined, 3_000);
+  const took = client.closeAt! - sent;
+  // The head was whole at once: headersTimeout (300 ms) no longer applies.
+  assert.ok(took >= 900 - STAMP_SLACK_MS && took < 2_500, `${took} ms`);
+  assert.equal(client.received().length, 0);
 });
 
 test("R-sniff: a taken port fails startup and leaves nothing listening", async () => {
