@@ -25,6 +25,9 @@
  *   connection's next one, every `connectionsCheckingInterval`. An unfinished head past
  *   `headersTimeout`, or a request not yet whole past `requestTimeout`, is
  *   destroyed, as the server's `clientError` does.
+ * - A pipelined message that Bun's parser does not get yet (`modelPipeline.ts`
+ *   holds it behind the previous response) is measured the same way from its
+ *   arrival, which the gate reports, not from its release (D38).
  * - A kept-alive socket whose response finished is destroyed
  *   `keepAliveTimeout + keepAliveTimeoutBuffer` after the finish unless a
  *   next request's head has been parsed by then. A partial next head does
@@ -33,6 +36,7 @@
  */
 import type http from "node:http";
 import type net from "node:net";
+import type { MessageArrivals } from "./modelPipeline.ts";
 
 /** Whether this runtime leaves handed-on sockets untracked (Bun). */
 export const HANDED_ON_UNTRACKED = "bun" in process.versions;
@@ -47,14 +51,21 @@ interface Tracked {
   request: http.IncomingMessage | undefined;
   finished: boolean;
   idle: NodeJS.Timeout | undefined;
+  /** The pipeline gate's arrival times, on a gated (Bun) socket. */
+  arrivals: MessageArrivals | undefined;
 }
 
 export interface ModelLifecycle {
   /**
    * Starts tracking a handed-on socket; call as it is handed on, with the
-   * time the relay accepted it (`performance.now()`).
+   * time the relay accepted it (`performance.now()`) and, on a gated socket,
+   * when its messages arrived.
    */
-  watch(socket: net.Socket, acceptedAt?: number): void;
+  watch(
+    socket: net.Socket,
+    acceptedAt?: number,
+    arrivals?: MessageArrivals,
+  ): void;
   /** A CONNECT tunnel: no longer an HTTP connection of the server. */
   forget(socket: net.Socket): void;
   /** Stops the check and every keep-alive timer. */
@@ -117,7 +128,7 @@ export function createModelLifecycle(
       if (!state) return;
       clearTimeout(state.idle);
       state.idle = undefined;
-      state.begin ??= performance.now();
+      state.begin ??= state.arrivals?.current() ?? performance.now();
       state.headDone = true;
       state.request = req;
       state.finished = false;
@@ -131,10 +142,20 @@ export function createModelLifecycle(
     },
   );
 
+  const expired = (age: number, headDone: boolean): boolean =>
+    (!headDone && headersMs > 0 && age > headersMs) ||
+    (requestMs > 0 && age > requestMs);
+
   const check = (): void => {
     const now = performance.now();
     for (const [socket, state] of tracked) {
       const { begin, request } = state;
+      // A held message's clocks run while the previous response does (D38).
+      const waiting = state.arrivals?.waiting();
+      if (waiting && expired(now - waiting.at, waiting.headDone)) {
+        socket.destroy();
+        continue;
+      }
       if (untracked && request?.complete && state.finished) {
         idle(socket, state);
         continue;
@@ -144,12 +165,7 @@ export function createModelLifecycle(
         continue;
       }
       if (begin === undefined || request?.complete) continue;
-      const age = now - begin;
-      if (
-        (!state.headDone && headersMs && age > headersMs) ||
-        (requestMs && age > requestMs)
-      )
-        socket.destroy();
+      if (expired(now - begin, state.headDone)) socket.destroy();
     }
   };
   const timer =
@@ -157,7 +173,7 @@ export function createModelLifecycle(
   timer?.unref();
 
   return {
-    watch(socket, acceptedAt) {
+    watch(socket, acceptedAt, arrivals) {
       if (!untracked && !timer) return;
       const state: Tracked = {
         begin: acceptedAt ?? performance.now(),
@@ -165,13 +181,15 @@ export function createModelLifecycle(
         request: undefined,
         finished: false,
         idle: undefined,
+        arrivals: untracked ? arrivals : undefined,
       };
       tracked.set(socket, state);
       if (untracked)
         socket.on("data", () => {
-          // A next message's first byte starts its clocks; the keep-alive
-          // deadline stays armed until its head is parsed.
-          state.begin ??= performance.now();
+          // A next message's first byte starts its clocks (its arrival, if
+          // the gate held it); the keep-alive deadline stays armed until its
+          // head is parsed.
+          state.begin ??= state.arrivals?.current() ?? performance.now();
         });
       socket.once("close", () => stop(socket, state));
     },

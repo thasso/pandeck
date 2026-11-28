@@ -726,8 +726,9 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
   const pipeline = HANDED_ON_UNTRACKED ? createModelPipeline(model) : undefined;
   model.on("connection", (socket: net.Socket) => {
     track(socket);
-    lifecycle.watch(socket, pushTunnel.acceptedAt(socket));
-    pipeline?.watch(socket);
+    // The gate first: the lifecycle reads its arrival times (D38).
+    const arrivals = pipeline?.watch(socket);
+    lifecycle.watch(socket, pushTunnel.acceptedAt(socket), arrivals);
   });
   model.on("clientError", (_err, socket) => socket.destroy());
   // The loopback listener: each connection's first bytes pick the push

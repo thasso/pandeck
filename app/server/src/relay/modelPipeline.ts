@@ -19,8 +19,11 @@
  * for the rest of that connection, and Bun's parser gets the bytes as it
  * did before, with its own answer or refusal.
  *
- * A held message's clocks start when it is released, not when it arrived;
- * it waits only for the previous response on that connection.
+ * A held message's clocks run from its arrival, as on a listening server
+ * (D38): every byte is framed once more as it arrives, before any hold, so
+ * `MessageArrivals` tells the lifecycle when each message started and
+ * whether it had arrived whole. A message the gate cannot frame is not
+ * reported; its clocks start when Bun's parser gets it.
  */
 import type http from "node:http";
 import type net from "node:net";
@@ -31,6 +34,21 @@ import {
   requestFraming,
   type BodyTracker,
 } from "./pushFraming.ts";
+
+/** A message as it arrived, framed before any hold (D38). */
+interface Arrival {
+  at: number;
+  headDone: boolean;
+  done: boolean;
+}
+
+/** When a gated connection's messages arrived, for the lifecycle (D38). */
+export interface MessageArrivals {
+  /** When the message the parser gets now, or gets next, started arriving. */
+  current(): number | undefined;
+  /** The first message that has not arrived whole, and whether its head has. */
+  waiting(): { at: number; headDone: boolean } | undefined;
+}
 
 interface Gate {
   /** Messages handed to the parser whole, and responses finished. */
@@ -43,11 +61,18 @@ interface Gate {
   endHeld: boolean;
   off: boolean;
   releasing: boolean;
+  /**
+   * Messages not yet handed to the parser whole, oldest first, framed as
+   * they arrived; `arriving` is the arrival framer's own head or body.
+   */
+  arrivals: Arrival[];
+  arriving: { head: Buffer | undefined; body: BodyTracker | undefined };
+  arrivingOff: boolean;
 }
 
 export interface ModelPipeline {
   /** Gates a socket as it is handed on, before its data flows. */
-  watch(socket: net.Socket): void;
+  watch(socket: net.Socket): MessageArrivals;
 }
 
 const EMPTY = Buffer.alloc(0);
@@ -81,6 +106,54 @@ export function createModelPipeline(server: http.Server): ModelPipeline {
     },
   );
 
+  /**
+   * Frames bytes as they arrive, by the same rules as `feed`, only to time
+   * each message: nothing is delivered or held here. A message it cannot
+   * frame is dropped from `arrivals`, and framing stops for the connection.
+   */
+  const arrive = (gate: Gate, chunk: Buffer, at: number): void => {
+    const state = gate.arriving;
+    let rest = chunk;
+    while (rest.length && !gate.arrivingOff) {
+      let message = gate.arrivals.at(-1);
+      if (!message || message.done) {
+        message = { at, headDone: false, done: false };
+        gate.arrivals.push(message);
+      }
+      let bodyStart = 0;
+      if (!state.body) {
+        const buf = state.head ? Buffer.concat([state.head, rest]) : rest;
+        const parsed = parseRequestHead(buf);
+        if (parsed.state === "partial") {
+          state.head = Buffer.from(buf);
+          return;
+        }
+        state.head = undefined;
+        const framing =
+          parsed.state === "done" && followable(parsed.rawHeaders)
+            ? requestFraming(parsed.method, parsed.rawHeaders)
+            : undefined;
+        if (parsed.state !== "done" || !framing) return stopArriving(gate);
+        message.headDone = true;
+        state.body = bodyTracker(framing, { trailers: true });
+        bodyStart = parsed.end - (buf.length - rest.length);
+      }
+      const end = state.body.done
+        ? 0
+        : state.body.feed(rest.subarray(bodyStart));
+      if (state.body.error) return stopArriving(gate);
+      if (end === -1) return;
+      state.body = undefined;
+      message.done = true;
+      rest = rest.subarray(bodyStart + end);
+    }
+  };
+  const stopArriving = (gate: Gate): void => {
+    gate.arrivingOff = true;
+    gate.arriving = { head: undefined, body: undefined };
+    if (gate.arrivals.at(-1)?.done === false) gate.arrivals.pop();
+  };
+
   /** The socket's own `emit`, for the bytes the gate lets through. */
   const emits = new WeakMap<net.Socket, Emit>();
   const deliver = (socket: net.Socket, bytes: Buffer): void => {
@@ -96,7 +169,10 @@ export function createModelPipeline(server: http.Server): ModelPipeline {
   const feed = (socket: net.Socket, gate: Gate, chunk: Buffer): void => {
     let rest = chunk;
     while (rest.length) {
-      if (gate.off) return deliver(socket, rest);
+      if (gate.off) {
+        stopArriving(gate);
+        return deliver(socket, rest);
+      }
       if (gate.finished < gate.completed) return hold(socket, gate, rest);
       let bodyStart = 0;
       if (!gate.body) {
@@ -113,6 +189,7 @@ export function createModelPipeline(server: http.Server): ModelPipeline {
             : undefined;
         if (parsed.state !== "done" || !framing) {
           gate.off = true;
+          stopArriving(gate);
           return deliver(socket, rest);
         }
         gate.body = bodyTracker(framing, { trailers: true });
@@ -121,6 +198,7 @@ export function createModelPipeline(server: http.Server): ModelPipeline {
       const end = gate.body.done ? 0 : gate.body.feed(rest.subarray(bodyStart));
       if (gate.body.error) {
         gate.off = true;
+        stopArriving(gate);
         return deliver(socket, rest);
       }
       if (end === -1) return deliver(socket, rest);
@@ -128,6 +206,8 @@ export function createModelPipeline(server: http.Server): ModelPipeline {
       gate.body = undefined;
       gate.completed++;
       deliver(socket, rest.subarray(0, cut));
+      // After the parser saw it: its request read it as `current`.
+      gate.arrivals.shift();
       rest = rest.subarray(cut);
     }
   };
@@ -166,6 +246,9 @@ export function createModelPipeline(server: http.Server): ModelPipeline {
         endHeld: false,
         off: false,
         releasing: false,
+        arrivals: [],
+        arriving: { head: undefined, body: undefined },
+        arrivingOff: false,
       };
       gates.set(socket, gate);
       const emit = socket.emit as Emit;
@@ -184,6 +267,7 @@ export function createModelPipeline(server: http.Server): ModelPipeline {
             : typeof chunk === "string"
               ? Buffer.from(chunk, "latin1")
               : EMPTY;
+          arrive(gate, bytes, performance.now());
           if (gate.releasing || gate.held.length) hold(socket, gate, bytes);
           else feed(socket, gate, bytes);
           return true;
@@ -194,6 +278,13 @@ export function createModelPipeline(server: http.Server): ModelPipeline {
         }
         return emit.call(this, event, ...args);
       } as net.Socket["emit"];
+      return {
+        current: () => gate.arrivals[0]?.at,
+        waiting() {
+          const message = gate.arrivals.find((one) => !one.done);
+          return message && { at: message.at, headDone: message.headDone };
+        },
+      };
     },
   };
 }

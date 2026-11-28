@@ -26,6 +26,7 @@ import {
   type PushClient,
   type UpstreamConnection,
 } from "../test/gitPushRaw.ts";
+import { timerWindow } from "../test/timerWindow.ts";
 import type { RawObservation, TraceRequest } from "./forward.ts";
 import { createPushTickets, gitPushRefusal } from "./gitPush.ts";
 import {
@@ -1168,12 +1169,13 @@ test("E-close (D-9): a close-delimited early 403 is whole at GitHub's EOF; git's
     client.error === undefined || client.error.at >= destroyed,
     `no reset while uploading after FIN: ${client.error?.code}`,
   );
-  // D40: from `whole`, which starts the drain timer: never before the
-  // scheduled linger plus 500 ms, within 25 ms of scheduler lateness.
+  // D40, D41: from `whole`, which arms the drain timer: the scheduled
+  // linger plus 500 ms, within the shared timer window.
   const sinceWhole = destroyed - edge.stamp("whole")!;
+  const window = timerWindow([1_500, 500]);
   assert.ok(
-    sinceWhole >= 1_500 + 500 && sinceWhole <= 1_500 + 500 + 25,
-    `destroyed ${sinceWhole.toFixed(2)} ms after whole`,
+    sinceWhole >= window.floor && sinceWhole <= window.ceiling,
+    `destroyed ${sinceWhole.toFixed(2)} ms after whole, outside [${window.floor}, ${window.ceiling}]`,
   );
   assert.ok(client.closeAt! >= destroyed, "closed only by that destroy");
   assert.equal(edge.observed[0]!.ended, "complete");

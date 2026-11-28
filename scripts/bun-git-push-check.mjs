@@ -15,8 +15,10 @@
  *     pnpm test:loopback "$BUN" scripts/bun-git-push-check.mjs <scratch dir> [mode]
  *
  * `mode` is `gate` (default: one V7 run), `selftest` (the writer self-test
- * only), `regression` (the writer regression proof) or `quick` (a short
- * shakedown, never a gate result). Everything it writes, the bundle
+ * only), `regression` (the writer regression proof), `quick` (a short
+ * shakedown, never a gate result) or `model` (only the relay's handed-on
+ * model-socket rows, `fixtures/bun-relay-model.ts`, which `gate` and `quick`
+ * run too: D39). Everything it writes, the bundle
  * included, stays under the scratch directory. It exits non-zero unless the
  * bundle holds no unbundled import and the fixture prints its success line
  * within the mode's deadline; a late child is killed and awaited.
@@ -52,6 +54,7 @@ const DEADLINES_MS = {
   selftest: 10 * 60_000,
   regression: 30 * 60_000,
   quick: 10 * 60_000,
+  model: 5 * 60_000,
 };
 
 function fail(message) {
@@ -63,7 +66,7 @@ const scratch = process.argv[2];
 const mode = process.argv[3] ?? "gate";
 if (!scratch)
   fail(
-    "usage: bun scripts/bun-git-push-check.mjs <dir> [gate|selftest|regression|quick]",
+    "usage: bun scripts/bun-git-push-check.mjs <dir> [gate|selftest|regression|quick|model]",
   );
 if (!(mode in DEADLINES_MS)) fail(`unknown mode ${JSON.stringify(mode)}.`);
 if (!process.versions.bun)

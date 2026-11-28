@@ -582,12 +582,16 @@ neither pass nor fail. It exits 3 with `INVALID` and ends a series. `selftest`
 runs the self-test only, `regression` runs the old racy writer against the same
 sink in up to three timing variants and records whether any stalls (a miss
 leaves the proof to the deterministic unit test in
-`app/server/src/test/gitPushRaw.test.ts`), and `quick` is a short shakedown,
-never a gate result. The script refuses to run under Node; `$BUN` is the
-packaged Bun above. Each mode has its own deadline (30 min for `gate` and
-`regression`, 10 for the others). A run passes only with exit 0 and the last
-line `bun-git-push-check: <mode> passed in <s> s`. The merge gate is a series of
-such `gate` runs, each in a fresh scratch directory, owned by the delivery
+`app/server/src/test/gitPushRaw.test.ts`), `quick` is a short shakedown, never a
+gate result, and `model` runs only the relay's handed-on model-socket rows
+(`scripts/fixtures/bun-relay-model.ts`: F044 pipelining, F041 accept anchoring,
+F017-G2, D38 held-message clocks from arrival) against the production
+`startRelay` in this bundle, with a stand-in edge. `gate` and `quick` run those
+rows too, last. The script refuses to run under Node; `$BUN` is the packaged Bun
+above. Each mode has its own deadline (30 min for `gate` and `regression`, 5 for
+`model`, 10 for the others). A run passes only with exit 0 and the last line
+`bun-git-push-check: <mode> passed in <s> s`. The merge gate is a series of such
+`gate` runs, each in a fresh scratch directory, owned by the delivery
 coordinator. No qualifying series has run or passed yet, so the gate gives no
 result for the packaged runtime. The bundle also runs under Node
 (`node <scratch>/bun-git-push.js main <dir> <mode>`) for a runtime comparison.

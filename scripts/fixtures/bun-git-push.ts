@@ -90,6 +90,7 @@ import { runGitCredential } from "../../app/server/src/relay/gitCredential.ts";
 import { loadInterceptCa } from "../../app/server/src/relay/interceptCa.ts";
 import { pushAnswerOrigins } from "../../app/server/src/test/pushAnswerOrigin.ts";
 import { enrollRelay, startRelay } from "../../app/server/src/relay/relay.ts";
+import { phaseRelayModel } from "./bun-relay-model.ts";
 const SUCCESS = "bun-git-push: all checks passed";
 const OWNER = "castlabs";
 const LOGIN = "fake-user";
@@ -3389,6 +3390,25 @@ async function main(dir: string, mode: string): Promise<void> {
     const ready = await fake.event("ready");
     const fakeAt = { port: ready.port as number, ca: ready.ca as string };
     note("runtime", { bun: process.versions.bun, mode });
+    // D39: the handed-on model sockets on this very bundle; alone in
+    // `model` mode, last in every other run.
+    const relayModel = async () => {
+      const rows = await phaseRelayModel(work);
+      note("relayModel", rows);
+      for (const row of rows)
+        check(
+          row.ok,
+          `D39: ${row.row} on the bundled relay: ${JSON.stringify(row)}`,
+        );
+    };
+    if (mode === "model") {
+      await relayModel();
+      await fake.stop();
+      if (failures.length) throw new Error(failures.join("; "));
+      console.log(`report ${JSON.stringify(report)}`);
+      console.log(SUCCESS);
+      return;
+    }
 
     if (mode === "regression") {
       // J-1 regression proof: the old shape against the Full sink, then
@@ -3553,6 +3573,7 @@ async function main(dir: string, mode: string): Promise<void> {
     rssFinal("d", d);
     await stop(d);
     note("rssBounds", rssBounds);
+    await relayModel();
 
     await fake.stop();
     note("allocator", allocator);

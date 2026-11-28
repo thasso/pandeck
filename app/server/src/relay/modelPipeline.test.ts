@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import { afterEach, test } from "vitest";
+import { createModelLifecycle } from "./modelLifecycle.ts";
 import { createModelPipeline } from "./modelPipeline.ts";
 
 const cleanups: (() => void)[] = [];
@@ -26,34 +27,60 @@ interface Seen {
   body: string;
 }
 
-async function rig(options: { gate: boolean; answerMs?: number }) {
+/** D38's configured values: head 1000 ms, request 1500 ms, checked every 50. */
+const D38_TIMEOUTS = {
+  headersTimeout: 1_000,
+  requestTimeout: 1_500,
+  connectionsCheckingInterval: 50,
+};
+
+async function rig(options: {
+  gate: boolean;
+  answerMs?: number;
+  /** The relay's own lifecycle, as on Bun; `arrivals: false` is the pre-D38 wiring. */
+  lifecycle?: { arrivals: boolean };
+}) {
   const seen: Seen[] = [];
   const finished: number[] = [];
   let running = 0;
-  const model = http.createServer((req, res) => {
-    const entry: Seen = {
-      url: req.url ?? "",
-      at: performance.now(),
-      overlapped: running > 0,
-      body: "",
-    };
-    seen.push(entry);
-    running++;
-    req.on("data", (chunk: Buffer) => (entry.body += chunk.toString()));
-    req.on("end", () => {
-      setTimeout(() => {
-        res.end(`answer${req.url}|${entry.body}`);
-      }, options.answerMs ?? 50);
-    });
-    res.on("finish", () => {
-      running--;
-      finished.push(performance.now());
-    });
-  });
+  const model = http.createServer(
+    options.lifecycle ? D38_TIMEOUTS : {},
+    (req, res) => {
+      const entry: Seen = {
+        url: req.url ?? "",
+        at: performance.now(),
+        overlapped: running > 0,
+        body: "",
+      };
+      seen.push(entry);
+      running++;
+      req.on("data", (chunk: Buffer) => (entry.body += chunk.toString()));
+      req.on("end", () => {
+        setTimeout(() => {
+          res.end(`answer${req.url}|${entry.body}`);
+        }, options.answerMs ?? 50);
+      });
+      res.on("finish", () => {
+        running--;
+        finished.push(performance.now());
+      });
+    },
+  );
   model.on("clientError", (_err, socket) => socket.destroy());
   model.emit("listening");
   const pipeline = options.gate ? createModelPipeline(model) : undefined;
-  model.on("connection", (socket: net.Socket) => pipeline?.watch(socket));
+  const lifecycle = options.lifecycle
+    ? createModelLifecycle(model, true)
+    : undefined;
+  if (lifecycle) cleanups.push(() => lifecycle.close());
+  model.on("connection", (socket: net.Socket) => {
+    const arrivals = pipeline?.watch(socket);
+    lifecycle?.watch(
+      socket,
+      performance.now(),
+      options.lifecycle?.arrivals ? arrivals : undefined,
+    );
+  });
   const sockets = new Set<net.Socket>();
   const listener = net.createServer({ allowHalfOpen: true }, (socket) => {
     sockets.add(socket);
@@ -85,9 +112,11 @@ async function rig(options: { gate: boolean; answerMs?: number }) {
     socket.on("error", () => {});
     let got = "";
     socket.on("data", (data: Buffer) => (got += data.toString("latin1")));
+    let closedAt: number | undefined;
+    socket.on("close", () => (closedAt = performance.now()));
     await new Promise<void>((resolve) => socket.once("connect", resolve));
     cleanups.push(() => socket.destroy());
-    return { socket, got: () => got };
+    return { socket, got: () => got, closedAt: () => closedAt };
   };
   return { seen, finished, dial };
 }
@@ -200,4 +229,98 @@ test("modelPipeline: a framing it refuses passes to the server's parser, which a
     () => bad.got().startsWith("HTTP/1.1 400") || bad.socket.destroyed,
   );
   assert.equal(r.seen.length, 0);
+});
+
+// --- D38: a held message's clocks run from its arrival -------------------
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * The previous answer takes 1300 ms; the next message arrives 50 ms in and
+ * stalls. Its head (1000 ms) or request (1500 ms) deadline counts from that
+ * arrival, as on a listening server: the connection closes mid-answer, not
+ * 1000 or 1500 ms after the release at 1300 ms (2300 / 2800 ms).
+ */
+const HELD = [
+  {
+    name: "a held partial head closes at headersTimeout from its arrival",
+    next: "GET /2 HTTP/1.1\r\nHost: x\r\n",
+    deadline: D38_TIMEOUTS.headersTimeout,
+    answered: [],
+  },
+  {
+    name: "a held head with a partial body closes at requestTimeout from its arrival",
+    next: "POST /2 HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc",
+    deadline: D38_TIMEOUTS.requestTimeout,
+    // 1550 ms: the first answer (1300 ms) was whole before it.
+    answered: ["answer/1|"],
+  },
+  {
+    name: "behind a whole held request, a partial third head closes at headersTimeout from its own arrival",
+    next: get("/2") + "GET /3 HTTP/1.1\r\nHost: x\r\n",
+    deadline: D38_TIMEOUTS.headersTimeout,
+    answered: [],
+  },
+] as const;
+
+for (const row of HELD)
+  test(`modelPipeline (D38, Bun lifecycle): ${row.name}`, async () => {
+    const r = await rig({
+      gate: true,
+      answerMs: 1_300,
+      lifecycle: { arrivals: true },
+    });
+    const c = await r.dial();
+    c.socket.write(get("/1"));
+    await sleep(50);
+    const sent = performance.now();
+    c.socket.write(row.next);
+    await until(() => c.closedAt() !== undefined, 4_000);
+    const ms = c.closedAt()! - sent;
+    assert.ok(
+      ms >= row.deadline - 20 && ms <= row.deadline + 250,
+      `closed ${Math.round(ms)} ms after the held message arrived`,
+    );
+    // A head deadline falls mid-answer, as natively: the first answer is
+    // lost with the connection.
+    assert.deepEqual(answers(c.got()), row.answered);
+  });
+
+test("modelPipeline (D38 control, pre-D38 wiring): the held partial head's clock starts at its release instead", async () => {
+  const r = await rig({
+    gate: true,
+    answerMs: 1_300,
+    lifecycle: { arrivals: false },
+  });
+  const c = await r.dial();
+  c.socket.write(get("/1"));
+  await sleep(50);
+  const sent = performance.now();
+  c.socket.write(HELD[0].next);
+  await until(() => c.closedAt() !== undefined, 4_000);
+  const ms = c.closedAt()! - sent;
+  assert.ok(
+    ms > 1_300 + 1_000 - 100,
+    `closed ${Math.round(ms)} ms after arrival`,
+  );
+  assert.deepEqual(answers(c.got()), ["answer/1|"]);
+});
+
+test("modelPipeline (D38): whole held requests keep no clock and are all answered in order", async () => {
+  const r = await rig({
+    gate: true,
+    answerMs: 1_300,
+    lifecycle: { arrivals: true },
+  });
+  const c = await r.dial();
+  c.socket.write(get("/1"));
+  await sleep(50);
+  c.socket.write(get("/2") + post("/3", "abc"));
+  await until(() => answers(c.got()).length === 3, 6_000);
+  assert.deepEqual(answers(c.got()), [
+    "answer/1|",
+    "answer/2|",
+    "answer/3|abc",
+  ]);
+  assert.equal(c.closedAt(), undefined);
 });

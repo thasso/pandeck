@@ -68,6 +68,7 @@ import { edgeTlsFor, selfSignedIdentity } from "./gateway/x509.ts";
 import { startEdge } from "./gatewayEdge.ts";
 import { runGitCredential } from "./relay/gitCredential.ts";
 import { enrollRelay, startRelay } from "./relay/relay.ts";
+import { timerWindow } from "./test/timerWindow.ts";
 import {
   CLIENT_ID,
   CLIENT_PW,
@@ -1555,19 +1556,19 @@ test("P14-edge (D21, F027): straight to the edge over the relay's mTLS and pande
   // relay's 500 ms bound (P14) and from any close of the client's.
   assert.ok(destroyed !== undefined, "destroyed by the edge");
   assert.ok(released !== undefined && released >= destroyed);
-  // D21, D40: anchored at `whole`, the end callback that starts the drain
-  // timer: never before the scheduled 2 s drain plus 500 ms destroy, and
-  // within 25 ms of scheduler lateness for both timers. The FIN it follows
-  // is the edge's own, within 5 ms of it.
+  // D21, D40, D41: anchored at `whole`, the end callback that arms the
+  // drain timer: the scheduled 2 s drain plus 500 ms destroy, within the
+  // shared timer window. The FIN it follows is the edge's own, within 5 ms.
   const sinceWhole = destroyed - whole;
   const wholeAfterFin = whole - fin;
   const freedAfterDestroy = released - destroyed;
+  const window = timerWindow([LINGER_MS, 500]);
   await annotate(
-    `P14-edge: destroy-whole ${sinceWhole.toFixed(2)} ms, whole-fin ${wholeAfterFin.toFixed(2)} ms, slot freed ${freedAfterDestroy.toFixed(2)} ms after destroy`,
+    `P14-edge: destroy-whole ${sinceWhole.toFixed(2)} ms, whole-fin ${wholeAfterFin.toFixed(2)} ms, destroy-fin ${(destroyed - fin).toFixed(2)} ms, slot freed ${freedAfterDestroy.toFixed(2)} ms after destroy`,
   );
   assert.ok(
-    sinceWhole >= LINGER_MS + 500 && sinceWhole <= LINGER_MS + 500 + 25,
-    `destroyed ${sinceWhole.toFixed(2)} ms after the answer was whole`,
+    sinceWhole >= window.floor && sinceWhole <= window.ceiling,
+    `destroyed ${sinceWhole.toFixed(2)} ms after the answer was whole, outside [${window.floor}, ${window.ceiling}]`,
   );
   assert.ok(
     wholeAfterFin <= 5,
