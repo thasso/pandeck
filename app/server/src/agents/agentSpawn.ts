@@ -27,6 +27,7 @@ import { resolveEntrySource } from "../library/libraryAuthoring.ts";
 import { scanLibrary, type LibraryScan } from "../library/libraryScanner.ts";
 import type { LibraryStore } from "../library/libraryStore.ts";
 import {
+  AGENT_DEFAULT_EFFORT,
   agentKind,
   agentLibraryStore,
   type AgentManifest,
@@ -339,6 +340,8 @@ export async function resolveAgentRole(
 ): Promise<{
   role: AgentRole;
   listed: AgentModelChoice[];
+  /** The effort it names, else the default, before any model fits it. */
+  effort: ThinkingLevel;
   peerTurnCap?: number;
   compactionWindow?: number;
   inheritGrants?: boolean;
@@ -347,6 +350,7 @@ export async function resolveAgentRole(
   return {
     role: roleOf(read),
     listed: read.listed,
+    effort: read.manifest.effort ?? AGENT_DEFAULT_EFFORT,
     ...(read.manifest.peerTurns !== undefined
       ? { peerTurnCap: read.manifest.peerTurns }
       : {}),
