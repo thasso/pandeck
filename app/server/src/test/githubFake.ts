@@ -28,6 +28,12 @@
  * installation token. A `Host` naming a port routes as its host, for a test
  * that reaches github.com on the fake's port.
  *
+ * Two opt-ins serve the end-to-end push tests: `early` answers a git
+ * request at its head while the fake keeps reading its body (GitHub's early
+ * answers), and `streamReceivePack` feeds receive-pack's body to the real
+ * `git receive-pack` as it arrives, so a cut upload reaches it as a cut pack
+ * and the bare repository's refs show what was applied.
+ *
  * Every token, code, secret and id here is fake, and none is shaped like a
  * real GitHub token.
  */
@@ -38,7 +44,7 @@ import {
   sign,
   type KeyObject,
 } from "node:crypto";
-import type { ServerResponse } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import https from "node:https";
@@ -193,6 +199,27 @@ export interface GithubFake {
    * no credential, a user token or a push ticket is 401. false.
    */
   privateReads: boolean;
+  /**
+   * Opt-in early answers by git route: called when the request's head
+   * arrives, before its body is read. A responder that returns true owns
+   * the answer: the fake still reads and records the body, and answers
+   * nothing more. `reset()` clears them.
+   */
+  readonly early: Partial<
+    Record<
+      GithubRoute,
+      (req: IncomingMessage, res: ServerResponse) => boolean | undefined
+    >
+  >;
+  /**
+   * Opt-in: a receive-pack POST from a user who may push streams its body
+   * into `git receive-pack --stateless-rpc` as it arrives, instead of after
+   * it ends. A cut upload ends receive-pack's input at the cut, so the bare
+   * repository's refs are the oracle of what was applied. false.
+   */
+  streamReceivePack: boolean;
+  /** Each streamed receive-pack's exit code, in order (null: a signal). */
+  readonly receivePackExits: (number | null)[];
   hold(route: GithubRoute): { arrived: Promise<void>; release(): void };
   /**
    * A mint responder that issues a token as the default does, then answers
@@ -580,6 +607,49 @@ export async function startGithubFake(): Promise<GithubFake> {
       res.end(body);
     });
   };
+  /**
+   * `streamReceivePack`: receive-pack fed as the body arrives, its output
+   * answered once both end. A cut body ends its input at the cut. Refused
+   * pushes return undefined and take the default path.
+   */
+  const streamedReceivePack = (
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+    basic: { login: string; password: string } | undefined,
+  ): true | undefined => {
+    const access = gitAccess({ path, basic } as SeenGithubRequest);
+    if (!("dir" in access)) return undefined;
+    const child = spawn(
+      "git",
+      ["receive-pack", "--stateless-rpc", access.dir],
+      { env: gitEnv(), stdio: ["pipe", "pipe", "ignore"] },
+    );
+    const out: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+    child.stdin.on("error", () => {});
+    req.pipe(child.stdin);
+    // A cut upload: the pack ends where the bytes stopped.
+    req.once("close", () => {
+      if (!child.stdin.writableEnded) child.stdin.end();
+    });
+    child.on("close", (code) => {
+      fake.receivePackExits.push(code);
+      if (res.destroyed || !req.complete) return;
+      const body = Buffer.concat(out);
+      if (code !== 0) {
+        res.writeHead(500).end();
+        return;
+      }
+      res.writeHead(200, {
+        "content-type": "application/x-git-receive-pack-result",
+        "content-length": body.length,
+        "cache-control": "no-cache",
+      });
+      res.end(body);
+    });
+    return true;
+  };
   /** A git request's body, gzip decoded as git may send it. */
   const gitBody = (request: SeenGithubRequest): Buffer => {
     const raw = request.bodyBytes ?? Buffer.alloc(0);
@@ -783,6 +853,9 @@ export async function startGithubFake(): Promise<GithubFake> {
     issuedRefresh,
     minted,
     privateReads: false,
+    early: {},
+    streamReceivePack: false,
+    receivePackExits: [],
     hold(route) {
       let arrived!: () => void;
       let release!: () => void;
@@ -822,6 +895,10 @@ export async function startGithubFake(): Promise<GithubFake> {
       revokedInstall.clear();
       holds.clear();
       fake.privateReads = false;
+      for (const route of Object.keys(fake.early) as GithubRoute[])
+        delete fake.early[route];
+      fake.streamReceivePack = false;
+      fake.receivePackExits.length = 0;
       // A repository added again starts from an empty bare repository.
       bareDirs.clear();
       if (gitRoot) rmSync(gitRoot, { recursive: true, force: true });
@@ -881,6 +958,14 @@ export async function startGithubFake(): Promise<GithubFake> {
           basic,
         };
       };
+      // An early responder or a streamed receive-pack owns the answer.
+      const early = git ? fake.early[route] : undefined;
+      let owned = early?.(req, res) === true;
+      const stream =
+        !owned && route === "gitReceivePack" && fake.streamReceivePack
+          ? streamedReceivePack(req, res, path, basic)
+          : undefined;
+      owned ||= stream !== undefined;
       // A cut git upload is recorded, never answered.
       let ended = false;
       if (git)
@@ -945,6 +1030,7 @@ export async function startGithubFake(): Promise<GithubFake> {
             setTimeout(() => responder(request, answer), fake.delayMs);
           else responder(request, answer);
         };
+        if (owned) return;
         const held = holds.get(route);
         if (held) {
           holds.delete(route);
