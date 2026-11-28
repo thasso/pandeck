@@ -188,7 +188,8 @@ if (credential.starts !== 1 || credential.purgeDelay0 || credential.code !== 0)
 const started = Date.now();
 const child = spawn(
   process.execPath,
-  [artifact, "main", join(root, "run"), mode],
+  // The model rows run the shipping relay.js built above (F050).
+  [artifact, "main", join(root, "run"), mode, join(entries, "relay.js")],
   {
     cwd: root,
     env: { PATH: process.env.PATH ?? "", HOME: root, TMPDIR: root },

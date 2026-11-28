@@ -90,7 +90,7 @@ import { runGitCredential } from "../../app/server/src/relay/gitCredential.ts";
 import { loadInterceptCa } from "../../app/server/src/relay/interceptCa.ts";
 import { pushAnswerOrigins } from "../../app/server/src/test/pushAnswerOrigin.ts";
 import { enrollRelay, startRelay } from "../../app/server/src/relay/relay.ts";
-import { phaseRelayModel } from "./bun-relay-model.ts";
+import { phaseRelayModel, phaseShippingRelay } from "./bun-relay-model.ts";
 const SUCCESS = "bun-git-push: all checks passed";
 const OWNER = "castlabs";
 const LOGIN = "fake-user";
@@ -3357,7 +3357,11 @@ async function hygiene(s: Stack, work: string): Promise<void> {
 
 // --- main -----------------------------------------------------------------------
 
-async function main(dir: string, mode: string): Promise<void> {
+async function main(
+  dir: string,
+  mode: string,
+  relayEntry: string | undefined,
+): Promise<void> {
   mkdirSync(dir, { recursive: true });
   const work = mkdtempSync(join(dir, "run-"));
   chmodSync(work, 0o700);
@@ -3393,7 +3397,12 @@ async function main(dir: string, mode: string): Promise<void> {
     // D39: the handed-on model sockets on this very bundle; alone in
     // `model` mode, last in every other run.
     const relayModel = async () => {
-      const rows = await phaseRelayModel(work);
+      if (!relayEntry) throw new Error("no shipping relay.js entry given");
+      const rows = [
+        ...(await phaseRelayModel(work)),
+        // F050: the shipping entry, its own process, nothing added.
+        ...(await phaseShippingRelay(work, relayEntry)),
+      ];
       note("relayModel", rows);
       for (const row of rows)
         check(
@@ -3619,7 +3628,7 @@ switch (role) {
     await roleGitCredential(rest[0]!, rest[1]!);
     break;
   case "main":
-    await main(rest[0]!, rest[1] ?? "gate");
+    await main(rest[0]!, rest[1] ?? "gate", rest[2]);
     break;
   default:
     console.error("bun-git-push: unknown role");

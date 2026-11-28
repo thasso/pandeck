@@ -12,18 +12,31 @@
  * So the relay hands Bun's parser one message at a time: it finds each
  * request's end from the raw bytes (`pushFraming.ts`'s head parser and body
  * trackers, observing only) and holds the bytes after it, with the socket
- * paused, until that request's response has finished. Nothing is changed,
- * answered or refused here. Whatever the gate cannot frame with certainty
- * (not `HTTP/1.1` origin-form, a framing the trackers refuse, `Upgrade`,
- * an `Expect` other than `100-continue`, a head over 16 KiB) turns it off
- * for the rest of that connection, and Bun's parser gets the bytes as it
- * did before, with its own answer or refusal.
+ * paused, until that request's response has finished. A body is framed by
+ * HTTP/1.1's own rules for every method, as Bun's parser frames it: the
+ * push tunnel's refusal of a GET body is the tunnel's, not the model's
+ * (F050). Followed messages pass unchanged.
+ *
+ * Bytes past a message the gate cannot follow may hold a second request,
+ * and Bun's parser would bind its response at once and throw outside any
+ * handler, ending the relay process (F050). So the gate never hands them on
+ * blind. A `CONNECT` passes, with everything after it: Bun's parser leaves
+ * the socket to the CONNECT handler (or destroys it), so no second response
+ * can bind. Any other message it cannot frame (not `HTTP/1.1` origin-form,
+ * a framing the trackers refuse, `Upgrade`, an `Expect` other than
+ * `100-continue`, a head past 16 KiB or 100 lines) never reaches the parser
+ * whole: the gate answers it with a bodiless `400` (`431` for the head
+ * bound, `417` for the `Expect`) and `Connection: close`, at a message
+ * boundary where no response of the connection is running, ends the
+ * connection and drops what follows. A body the tracker refuses midway,
+ * when that message's response may already be running, closes the
+ * connection without an answer. Only that connection ends.
  *
  * A held message's clocks run from its arrival, as on a listening server
  * (D38): every byte is framed once more as it arrives, before any hold, so
  * `MessageArrivals` tells the lifecycle when each message started and
  * whether it had arrived whole. A message the gate cannot frame is not
- * reported; its clocks start when Bun's parser gets it.
+ * reported.
  */
 import type http from "node:http";
 import type net from "node:net";
@@ -31,8 +44,8 @@ import {
   bodyTracker,
   headerValues,
   parseRequestHead,
-  requestFraming,
   type BodyTracker,
+  type Framing,
 } from "./pushFraming.ts";
 
 /** A message as it arrived, framed before any hold (D38). */
@@ -59,7 +72,10 @@ interface Gate {
   body: BodyTracker | undefined;
   held: Buffer[];
   endHeld: boolean;
+  /** After a CONNECT: every byte passes, the parser has left the socket. */
   off: boolean;
+  /** Refused or closed (F050): no byte reaches the parser any more. */
+  closed: boolean;
   releasing: boolean;
   /**
    * Messages not yet handed to the parser whole, oldest first, framed as
@@ -79,12 +95,65 @@ const EMPTY = Buffer.alloc(0);
 
 type Emit = (event: string | symbol, ...args: unknown[]) => boolean;
 
-/** Whether a parsed head is one the gate can follow to its end. */
-function followable(rawHeaders: readonly string[]): boolean {
-  if (headerValues(rawHeaders, "upgrade").length) return false;
-  return headerValues(rawHeaders, "expect").every(
-    (value) => value.toLowerCase() === "100-continue",
-  );
+const LENGTH_RE = /^[0-9]{1,15}$/;
+const CONNECT_RE = /^CONNECT /;
+
+/**
+ * A model request body's framing by HTTP/1.1's rules for every method (RFC
+ * 9112 §6.3), or undefined for more than one `Content-Length` or
+ * `Transfer-Encoding`, both, a coding other than exactly `chunked`, or a
+ * length that is not 1-15 digits. Unlike the push tunnel's
+ * `requestFraming`, a GET may carry a body, as Bun's parser reads it.
+ */
+function modelFraming(
+  rawHeaders: readonly string[],
+): Exclude<Framing, { kind: "close" }> | undefined {
+  const lengths = headerValues(rawHeaders, "content-length");
+  const codings = headerValues(rawHeaders, "transfer-encoding");
+  if (lengths.length > 1 || codings.length > 1) return undefined;
+  if (lengths.length && codings.length) return undefined;
+  if (codings.length)
+    return codings[0]!.toLowerCase() === "chunked"
+      ? { kind: "chunked" }
+      : undefined;
+  if (!lengths.length) return { kind: "length", length: 0 };
+  return LENGTH_RE.test(lengths[0]!)
+    ? { kind: "length", length: Number(lengths[0]) }
+    : undefined;
+}
+
+/** What the gate does with a message's head (F050). */
+type HeadVerdict =
+  | { kind: "partial" }
+  /** Followed: `end` is the offset of its first body byte. */
+  | {
+      kind: "framed";
+      end: number;
+      framing: Exclude<Framing, { kind: "close" }>;
+    }
+  /** A CONNECT: the parser leaves the socket, everything passes. */
+  | { kind: "through" }
+  /** Answered with this bodiless status and closed, never parsed whole. */
+  | { kind: "refuse"; status: string };
+
+const BAD = { kind: "refuse", status: "400 Bad Request" } as const;
+
+/** The gate's verdict on the head at the start of `buf` (F050). */
+export function modelHead(buf: Buffer): HeadVerdict {
+  const parsed = parseRequestHead(buf);
+  if (parsed.state === "partial") return { kind: "partial" };
+  // Before the bounds: any CONNECT leaves the parser, as it always did.
+  if (CONNECT_RE.test(buf.toString("latin1", 0, 8))) return { kind: "through" };
+  if (parsed.state === "over")
+    return { kind: "refuse", status: "431 Request Header Fields Too Large" };
+  if (parsed.state === "bad") return BAD;
+  const { rawHeaders } = parsed;
+  if (headerValues(rawHeaders, "upgrade").length) return BAD;
+  const expect = headerValues(rawHeaders, "expect");
+  if (expect.some((value) => value.toLowerCase() !== "100-continue"))
+    return { kind: "refuse", status: "417 Expectation Failed" };
+  const framing = modelFraming(rawHeaders);
+  return framing ? { kind: "framed", end: parsed.end, framing } : BAD;
 }
 
 export function createModelPipeline(server: http.Server): ModelPipeline {
@@ -123,20 +192,16 @@ export function createModelPipeline(server: http.Server): ModelPipeline {
       let bodyStart = 0;
       if (!state.body) {
         const buf = state.head ? Buffer.concat([state.head, rest]) : rest;
-        const parsed = parseRequestHead(buf);
-        if (parsed.state === "partial") {
+        const head = modelHead(buf);
+        if (head.kind === "partial") {
           state.head = Buffer.from(buf);
           return;
         }
         state.head = undefined;
-        const framing =
-          parsed.state === "done" && followable(parsed.rawHeaders)
-            ? requestFraming(parsed.method, parsed.rawHeaders)
-            : undefined;
-        if (parsed.state !== "done" || !framing) return stopArriving(gate);
+        if (head.kind !== "framed") return stopArriving(gate);
         message.headDone = true;
-        state.body = bodyTracker(framing, { trailers: true });
-        bodyStart = parsed.end - (buf.length - rest.length);
+        state.body = bodyTracker(head.framing, { trailers: true });
+        bodyStart = head.end - (buf.length - rest.length);
       }
       const end = state.body.done
         ? 0
@@ -165,10 +230,37 @@ export function createModelPipeline(server: http.Server): ModelPipeline {
     socket.pause();
   };
 
+  /**
+   * Ends the connection for good (F050): nothing more reaches the parser.
+   * With `status`, at a message boundary where none of the connection's
+   * responses runs (the head is the parser's at most in part), answers it
+   * first; without, closes at once.
+   */
+  const shut = (socket: net.Socket, gate: Gate, status?: string): void => {
+    const ended = gate.endHeld;
+    gate.closed = true;
+    gate.head = undefined;
+    gate.body = undefined;
+    gate.held = [];
+    gate.endHeld = false;
+    stopArriving(gate);
+    if (status === undefined || !socket.writable) {
+      socket.destroy();
+      return;
+    }
+    socket.end(
+      `HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+    );
+    // The client already ended (its end was held): close once it is out.
+    if (ended) socket.once("finish", () => socket.destroy());
+    // What the client still sends is dropped while it reads the answer.
+    else socket.resume();
+  };
+
   /** Feeds raw bytes in order: delivers whole messages, holds the rest. */
   const feed = (socket: net.Socket, gate: Gate, chunk: Buffer): void => {
     let rest = chunk;
-    while (rest.length) {
+    while (rest.length && !gate.closed) {
       if (gate.off) {
         stopArriving(gate);
         return deliver(socket, rest);
@@ -177,30 +269,24 @@ export function createModelPipeline(server: http.Server): ModelPipeline {
       let bodyStart = 0;
       if (!gate.body) {
         const buf = gate.head ? Buffer.concat([gate.head, rest]) : rest;
-        const parsed = parseRequestHead(buf);
-        if (parsed.state === "partial") {
+        const head = modelHead(buf);
+        if (head.kind === "partial") {
           gate.head = Buffer.from(buf);
           return deliver(socket, rest);
         }
         gate.head = undefined;
-        const framing =
-          parsed.state === "done" && followable(parsed.rawHeaders)
-            ? requestFraming(parsed.method, parsed.rawHeaders)
-            : undefined;
-        if (parsed.state !== "done" || !framing) {
+        if (head.kind === "through") {
           gate.off = true;
           stopArriving(gate);
           return deliver(socket, rest);
         }
-        gate.body = bodyTracker(framing, { trailers: true });
-        bodyStart = parsed.end - (buf.length - rest.length);
+        if (head.kind === "refuse") return shut(socket, gate, head.status);
+        gate.body = bodyTracker(head.framing, { trailers: true });
+        bodyStart = head.end - (buf.length - rest.length);
       }
       const end = gate.body.done ? 0 : gate.body.feed(rest.subarray(bodyStart));
-      if (gate.body.error) {
-        gate.off = true;
-        stopArriving(gate);
-        return deliver(socket, rest);
-      }
+      // This message's response may already run: no answer into it.
+      if (gate.body.error) return shut(socket, gate);
       if (end === -1) return deliver(socket, rest);
       const cut = bodyStart + end;
       gate.body = undefined;
@@ -245,6 +331,7 @@ export function createModelPipeline(server: http.Server): ModelPipeline {
         held: [],
         endHeld: false,
         off: false,
+        closed: false,
         releasing: false,
         arrivals: [],
         arriving: { head: undefined, body: undefined },
@@ -260,6 +347,13 @@ export function createModelPipeline(server: http.Server): ModelPipeline {
         event: string | symbol,
         ...args: unknown[]
       ): boolean {
+        if (gate.closed && (event === "data" || event === "end")) {
+          // The client's end after a refusal: close once the answer is out.
+          if (event === "end")
+            if (socket.writableFinished) socket.destroy();
+            else socket.once("finish", () => socket.destroy());
+          return true;
+        }
         if (event === "data" && !gate.off) {
           const chunk = args[0];
           const bytes = Buffer.isBuffer(chunk)

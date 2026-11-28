@@ -2212,57 +2212,71 @@ path above.
     previous response still runs ("Socket already assigned"). Under Bun the
     relay therefore hands that parser one message at a time
     (`relay/modelPipeline.ts`): it finds each request's end from the raw bytes
-    with the push tunnel's framing copy, only observing, and holds what follows,
-    with the socket paused, until that response finished. Every pipelined
-    request is answered, in order, as by a listening server. A held message's
-    clocks run from its arrival, not its release (D38): the gate frames every
-    byte once more as it arrives, and the lifecycle measures the first message
-    not yet whole from that arrival, while the previous response still runs, so
-    a stalled pipelined head or body closes the connection at its configured
+    with the push tunnel's head parser and body trackers, only observing, and
+    holds what follows, with the socket paused, until that response finished. A
+    body is framed by HTTP/1.1's rules for every method, a GET's included (the
+    tunnel's refusal of a GET body is its own). Every pipelined request is
+    answered, in order, as by a listening server. The throw happens outside any
+    handler and ends the whole relay process (F050), so bytes past a message the
+    gate cannot follow never reach that parser blind. A held message's clocks
+    run from its arrival, not its release (D38): the gate frames every byte once
+    more as it arrives, and the lifecycle measures the first message not yet
+    whole from that arrival, while the previous response still runs, so a
+    stalled pipelined head or body closes the connection at its configured
     deadline even mid-answer, as a listening server does. Bytes that arrive
-    while the socket is paused are timed when read. What it cannot frame with
-    certainty (not HTTP/1.1 origin-form, a framing the trackers refuse,
-    `Upgrade`, an `Expect` other than `100-continue`, a head over 16 KiB) turns
-    the gate off for that connection, and Bun's parser gets the bytes as before,
-    with that message's clocks from when the parser gets it. The packaged-Bun
-    rows for these (F044 pipelining, F041 delayed first byte, no bytes and
-    prefix hold, G2, D38) are `scripts/fixtures/bun-relay-model.ts`, run by
-    `bun-git-push-check.mjs` in every mode but `selftest` and `regression`
-    (`docs/deployment.md`). A `/github-git/` request on a model connection after
-    its first gets the 421 below; everything after it on that connection is
-    drain, so a pipelined request or CONNECT is never acted on. One request per
-    push connection: git's head, bounded at 16 KiB and 100 lines within 60 s of
-    the connection (sniff included; past it the connection closes unanswered),
-    is parsed by the relay's copy of the edge's framing rules
-    (`relay/pushFraming.ts`, pinned to `gateway/gitPushFraming.ts` by
-    `pushFraming.test.ts`). Admission is the model path's: one fresh
-    `<boot>:<n>` rid and one slot. Each push opens a fresh mutual-TLS connection
-    to the model port offering only ALPN `pandeck-push/1`, never the pooled
-    agent; every push socket is half-open capable. The head goes on rebuilt
-    (hop-by-hop fields but `Transfer-Encoding` dropped, every `x-pandeck-*`
-    dropped, exactly one `x-pandeck-relay-id` added); bytes after it pass
-    unchanged both ways, and only the edge's final status line is read. The
-    edge's FIN ends git's side once its bytes are written; git's FIN ends the
-    edge's; an edge lost after its answer started cuts git's socket. Relay-local
-    answers are one `text/plain` write with `content-length`,
-    `connection: close` and `Pandeck gateway: <text>`: 502 "the gateway could
-    not be reached." (no edge connection or no byte from it), 502 "the gateway
-    is too old for git push." (another or no ALPN, as from an edge without the
-    route, so a rolled-back edge never sees a push), 400 "This route serves git
-    push to github.com only." (a head over its bounds, malformed or without
-    valid framing), 421 "push requests need their own connection; try again.",
-    and the model path's marked 503s for a full queue or a closing relay. Each
-    is whole on the wire before the drain: git's bytes are read and discarded
-    until its request message ends (the relay's tracker copy, only here), git
-    ends its side, or 2 s pass; then FIN, and destroy 500 ms later. Once body
-    bytes went to the edge only git's FIN or the 2 s end it. Each admitted push
-    (a full queue is only counted) is one record under a fixed path
-    (`/github-git/info-refs`, `/receive-pack` or `/other`): `observed` with the
-    edge's status; `refused` for the 400 and 421; `failed` with the connect
-    error code or `edge-unreachable` (also for a too-old edge), `client-closed`
-    when git went before the answer was whole, or `relay-closing`. The edge
-    ignores relay records whose rid it saw. Nothing logs a request string,
-    header value or body byte.
+    while the socket is paused are timed when read. A `CONNECT` turns the gate
+    off for that connection: Bun's parser leaves the socket to the CONNECT
+    handler, and every byte passes as before. Any other message it cannot frame
+    (not HTTP/1.1 origin-form, which includes HTTP/1.0; more than one
+    `Content-Length` or `Transfer-Encoding`, both, a coding other than `chunked`
+    or a bad length; `Upgrade`, which the model server never takes; an `Expect`
+    other than `100-continue`; a head past 16 KiB or 100 lines) never reaches
+    the parser whole: at that message's boundary, when every earlier response
+    has finished, the gate answers a bodiless `400` (`431` for the head bounds,
+    `417` for the `Expect`) with `Connection: close`, ends the connection and
+    drops what the client still sends. A chunked body the tracker refuses
+    midway, whose response may already be running, closes the connection without
+    an answer. Only that connection ends; before F050's correction, HTTP/1.0,
+    the `Expect` and an over-long head with a request behind them each ended the
+    process too. The packaged-Bun rows for these (F044 pipelining, F041 delayed
+    first byte, no bytes and prefix hold, G2, D38, and F050's on the shipping
+    `relay.js run` in a child of its own) are
+    `scripts/fixtures/bun-relay-model.ts`, run by `bun-git-push-check.mjs` in
+    every mode but `selftest` and `regression` (`docs/deployment.md`). A
+    `/github-git/` request on a model connection after its first gets the 421
+    below; everything after it on that connection is drain, so a pipelined
+    request or CONNECT is never acted on. One request per push connection: git's
+    head, bounded at 16 KiB and 100 lines within 60 s of the connection (sniff
+    included; past it the connection closes unanswered), is parsed by the
+    relay's copy of the edge's framing rules (`relay/pushFraming.ts`, pinned to
+    `gateway/gitPushFraming.ts` by `pushFraming.test.ts`). Admission is the
+    model path's: one fresh `<boot>:<n>` rid and one slot. Each push opens a
+    fresh mutual-TLS connection to the model port offering only ALPN
+    `pandeck-push/1`, never the pooled agent; every push socket is half-open
+    capable. The head goes on rebuilt (hop-by-hop fields but `Transfer-Encoding`
+    dropped, every `x-pandeck-*` dropped, exactly one `x-pandeck-relay-id`
+    added); bytes after it pass unchanged both ways, and only the edge's final
+    status line is read. The edge's FIN ends git's side once its bytes are
+    written; git's FIN ends the edge's; an edge lost after its answer started
+    cuts git's socket. Relay-local answers are one `text/plain` write with
+    `content-length`, `connection: close` and `Pandeck gateway: <text>`: 502
+    "the gateway could not be reached." (no edge connection or no byte from it),
+    502 "the gateway is too old for git push." (another or no ALPN, as from an
+    edge without the route, so a rolled-back edge never sees a push), 400 "This
+    route serves git push to github.com only." (a head over its bounds,
+    malformed or without valid framing), 421 "push requests need their own
+    connection; try again.", and the model path's marked 503s for a full queue
+    or a closing relay. Each is whole on the wire before the drain: git's bytes
+    are read and discarded until its request message ends (the relay's tracker
+    copy, only here), git ends its side, or 2 s pass; then FIN, and destroy 500
+    ms later. Once body bytes went to the edge only git's FIN or the 2 s end it.
+    Each admitted push (a full queue is only counted) is one record under a
+    fixed path (`/github-git/info-refs`, `/receive-pack` or `/other`):
+    `observed` with the edge's status; `refused` for the 400 and 421; `failed`
+    with the connect error code or `edge-unreachable` (also for a too-old edge),
+    `client-closed` when git went before the answer was whole, or
+    `relay-closing`. The edge ignores relay records whose rid it saw. Nothing
+    logs a request string, header value or body byte.
 - **The server** (`gatewayClientLink.ts`) speaks the client protocol through the
   relay's socket, mirrors the gateway's accounts into the profile registry and
   gives engines the relay's loopback URL. Settings' existing UI drives the

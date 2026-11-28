@@ -2,17 +2,20 @@
  * The pipelining gate (D24) under Node. Node answers pipelined requests in
  * order by itself, so what these show is the gate's own contract: a request
  * reaches the server (`request`) only after the previous response finished,
- * every request is answered once and in order, and bytes it cannot frame
- * pass as they came. The control (no gate) shows Node emitting the second
- * request while the first response is still running, which is where Bun's
- * handed-on parser loses it (packaged-Bun proof in the I1 report).
+ * every request is answered once and in order, a GET body is framed as any
+ * other, and a message it cannot follow is answered and closed at its
+ * boundary (or, mid-body, closed) without reaching the server (F050). The
+ * control (no gate) shows Node emitting the second request while the first
+ * response is still running, which is where Bun's handed-on parser throws.
+ * These rows are the gate's contract only: that the packaged relay process
+ * survives is `scripts/fixtures/bun-relay-model.ts`'s shipping-entry row.
  */
 import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import { afterEach, test } from "vitest";
 import { createModelLifecycle } from "./modelLifecycle.ts";
-import { createModelPipeline } from "./modelPipeline.ts";
+import { createModelPipeline, modelHead } from "./modelPipeline.ts";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -209,26 +212,210 @@ test("modelPipeline: a pipeline followed by the client's FIN reaches the server 
   );
 });
 
-test("modelPipeline: an HTTP/1.0 pipeline is not followed and passes as it came", async () => {
+// --- F050: no second response binds behind a message the gate cannot follow -
+
+const getBody = (path: string, body: string) =>
+  `GET ${path} HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.length}\r\n\r\n${body}`;
+
+test("modelPipeline (F050): a GET with a body is framed like any other, so its pipeline is answered in order", async () => {
   const r = await rig({ gate: true });
-  const old = await r.dial();
-  old.socket.write(
-    "GET /a HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n" + get("/b"),
+  const c = await r.dial();
+  c.socket.write(
+    getBody("/1", "abc") +
+      get("/2") +
+      `GET /3 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nde\r\n0\r\n\r\n`,
   );
-  await until(() => r.seen.length === 2);
-  assert.equal(r.seen[1]!.overlapped, true, "the server's own pipelining");
+  await until(() => answers(c.got()).length === 3);
+  assert.deepEqual(answers(c.got()), [
+    "answer/1|abc",
+    "answer/2|",
+    "answer/3|de",
+  ]);
+  assert.ok(r.seen.every((one) => !one.overlapped));
 });
 
-test("modelPipeline: a framing it refuses passes to the server's parser, which answers it as without the gate", async () => {
-  const r = await rig({ gate: true });
-  const bad = await r.dial();
-  bad.socket.write(
-    "POST /c HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab",
+test("modelPipeline (F050): a GET-body pipeline split at the sniff, head and body boundaries behind a running answer is answered whole", async () => {
+  const r = await rig({ gate: true, answerMs: 200 });
+  const c = await r.dial();
+  const all = getBody("/1", "abc") + getBody("/2", "xyz") + get("/3");
+  const headEnd = all.indexOf("\r\n\r\n") + 4;
+  // Sniff, mid-head, at the head's end, mid-body, at the body's end.
+  const cuts = [3, 20, headEnd, headEnd + 1, headEnd + 3, all.length];
+  let at = 0;
+  for (const cut of cuts) {
+    c.socket.write(all.slice(at, cut));
+    at = cut;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  await until(() => answers(c.got()).length === 3);
+  assert.deepEqual(answers(c.got()), [
+    "answer/1|abc",
+    "answer/2|xyz",
+    "answer/3|",
+  ]);
+  assert.ok(r.seen.every((one) => !one.overlapped));
+});
+
+/**
+ * What the gate cannot follow, each with an ordinary GET behind it in the
+ * same write: the gate answers at the message boundary and closes, so the
+ * server never sees the message or the one behind it.
+ */
+const REFUSED = [
+  {
+    name: "an HTTP/1.0 head",
+    head: "GET /a HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n",
+    status: "400",
+  },
+  {
+    name: "an absolute-form target",
+    head: "GET http://x/a HTTP/1.1\r\nHost: x\r\n\r\n",
+    status: "400",
+  },
+  {
+    name: "two Content-Lengths",
+    head: "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab",
+    status: "400",
+  },
+  {
+    name: "a coding other than chunked",
+    head: "GET /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n",
+    status: "400",
+  },
+  {
+    name: "both framings",
+    head: "GET /a HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    status: "400",
+  },
+  {
+    name: "an Upgrade",
+    head: "GET /a HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
+    status: "400",
+  },
+  {
+    name: "an unusual Expect",
+    head: "POST /a HTTP/1.1\r\nHost: x\r\nExpect: tea\r\nContent-Length: 1\r\n\r\na",
+    status: "417",
+  },
+  {
+    name: "a head past 16 KiB",
+    head: `GET /a HTTP/1.1\r\nHost: x\r\nX-Big: ${"b".repeat(16 * 1024)}\r\n\r\n`,
+    status: "431",
+  },
+  {
+    name: "a head past 100 lines",
+    head: `GET /a HTTP/1.1\r\n${"X-L: 1\r\n".repeat(101)}\r\n`,
+    status: "431",
+  },
+] as const;
+
+for (const row of REFUSED)
+  test(`modelPipeline (F050): ${row.name} is answered ${row.status} and closed, never parsed, with nothing behind it`, async () => {
+    const r = await rig({ gate: true });
+    const c = await r.dial();
+    c.socket.write(row.head + get("/behind"));
+    await until(() => c.closedAt() !== undefined);
+    assert.match(
+      c.got(),
+      new RegExp(
+        `^HTTP/1\\.1 ${row.status} [^\\r]*\\r\\nConnection: close\\r\\nContent-Length: 0\\r\\n\\r\\n$`,
+      ),
+    );
+    assert.equal(r.seen.length, 0);
+  });
+
+test("modelPipeline (F050): behind a running answer, an unframeable message is answered only after it, then closed", async () => {
+  const r = await rig({ gate: true, answerMs: 200 });
+  const c = await r.dial();
+  c.socket.write(
+    get("/1") + "GET /a HTTP/1.0\r\nHost: x\r\n\r\n" + get("/behind"),
   );
-  await until(
-    () => bad.got().startsWith("HTTP/1.1 400") || bad.socket.destroyed,
+  await until(() => c.closedAt() !== undefined);
+  // The first answer whole, then the refusal: never a refusal inside it.
+  assert.match(c.got(), /answer\/1\|HTTP\/1\.1 400 Bad Request\r\n/);
+  assert.deepEqual(
+    r.seen.map((one) => one.url),
+    ["/1"],
   );
-  assert.equal(r.seen.length, 0);
+});
+
+test("modelPipeline (F050): with the client's FIN held behind a running answer, the refusal still follows that answer and the connection closes", async () => {
+  const r = await rig({ gate: true, answerMs: 200 });
+  const c = await r.dial();
+  c.socket.end(get("/1") + "GET /a HTTP/1.0\r\nHost: x\r\n\r\n");
+  await until(() => c.closedAt() !== undefined);
+  assert.match(c.got(), /answer\/1\|HTTP\/1\.1 400 Bad Request\r\n/);
+  assert.deepEqual(
+    r.seen.map((one) => one.url),
+    ["/1"],
+  );
+});
+
+test("modelPipeline (F050): a body the tracker refuses midway closes the connection without an answer", async () => {
+  const r = await rig({ gate: true, answerMs: 200 });
+  const c = await r.dial();
+  c.socket.write(
+    "POST /1 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n",
+  );
+  await until(() => r.seen.length === 1);
+  c.socket.write("zz\r\n" + get("/behind"));
+  await until(() => c.closedAt() !== undefined);
+  assert.equal(c.got(), "");
+  assert.deepEqual(
+    r.seen.map((one) => one.url),
+    ["/1"],
+  );
+});
+
+test("modelPipeline (F050): a CONNECT passes with everything after it, as before the gate", () => {
+  const head = Buffer.from("CONNECT x:443 HTTP/1.1\r\nHost: x:443\r\n\r\n");
+  assert.deepEqual(modelHead(head), { kind: "through" });
+  assert.deepEqual(
+    modelHead(Buffer.from("CONNECT /x HTTP/1.1\r\nHost: x\r\n\r\n")),
+    { kind: "through" },
+  );
+  assert.deepEqual(modelHead(Buffer.from("CONNECT x:443 HTTP/1.1\r\n")), {
+    kind: "partial",
+  });
+});
+
+test("modelPipeline (F050): the model framing reads a body for every method and refuses only conflicting or malformed framing", () => {
+  const framed = (head: string) => {
+    const verdict = modelHead(Buffer.from(head));
+    return verdict.kind === "framed" ? verdict.framing : verdict;
+  };
+  assert.deepEqual(framed("GET / HTTP/1.1\r\nContent-Length: 3\r\n\r\n"), {
+    kind: "length",
+    length: 3,
+  });
+  assert.deepEqual(
+    framed("GET / HTTP/1.1\r\nTransfer-Encoding: Chunked\r\n\r\n"),
+    { kind: "chunked" },
+  );
+  assert.deepEqual(framed("HEAD / HTTP/1.1\r\nContent-Length: 2\r\n\r\n"), {
+    kind: "length",
+    length: 2,
+  });
+  assert.deepEqual(framed("POST / HTTP/1.1\r\n\r\n"), {
+    kind: "length",
+    length: 0,
+  });
+  assert.deepEqual(
+    framed(
+      "POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n",
+    ),
+    { kind: "length", length: 1 },
+  );
+  for (const bad of [
+    "Content-Length: -1",
+    "Content-Length: 1234567890123456",
+    "Content-Length: 3, 3",
+    "Transfer-Encoding: gzip, chunked",
+  ])
+    assert.deepEqual(framed(`GET / HTTP/1.1\r\n${bad}\r\n\r\n`), {
+      kind: "refuse",
+      status: "400 Bad Request",
+    });
 });
 
 // --- D38: a held message's clocks run from its arrival -------------------

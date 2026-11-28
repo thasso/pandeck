@@ -586,14 +586,17 @@ leaves the proof to the deterministic unit test in
 gate result, and `model` runs only the relay's handed-on model-socket rows
 (`scripts/fixtures/bun-relay-model.ts`: F044 pipelining, F041 accept anchoring,
 F017-G2, D38 held-message clocks from arrival) against the production
-`startRelay` in this bundle, with a stand-in edge. `gate` and `quick` run those
-rows too, last. The script refuses to run under Node; `$BUN` is the packaged Bun
-above. Each mode has its own deadline (30 min for `gate` and `regression`, 5 for
-`model`, 10 for the others). A run passes only with exit 0 and the last line
-`bun-git-push-check: <mode> passed in <s> s`. The merge gate is a series of such
-`gate` runs, each in a fresh scratch directory, owned by the delivery
-coordinator. No qualifying series has run or passed yet, so the gate gives no
-result for the packaged runtime. The bundle also runs under Node
+`startRelay` in this bundle, with a stand-in edge, then F050's rows on the
+shipping `relay.js` built above, each run as `relay.js run` in a child of its
+own with nothing added: a GET with a body and the other inputs the gate cannot
+follow, each with a request behind it, must leave that child serving. `gate` and
+`quick` run those rows too, last. The script refuses to run under Node; `$BUN`
+is the packaged Bun above. Each mode has its own deadline (30 min for `gate` and
+`regression`, 5 for `model`, 10 for the others). A run passes only with exit 0
+and the last line `bun-git-push-check: <mode> passed in <s> s`. The merge gate
+is a series of such `gate` runs, each in a fresh scratch directory, owned by the
+delivery coordinator. No qualifying series has run or passed yet, so the gate
+gives no result for the packaged runtime. The bundle also runs under Node
 (`node <scratch>/bun-git-push.js main <dir> <mode>`) for a runtime comparison.
 
 The package must not use `bun build --compile` or Bun's ordinary bundler. As
@@ -754,8 +757,9 @@ clients:
 - The relay's loopback model port is a sniffing `net` listener that hands
   sockets to an unlistened `http.Server` too, and its clients (engines on this
   machine) may pipeline. Under Bun 1.4.2 that parser loses a request whose head
-  completes while the previous response runs ("Socket already assigned"), so the
-  relay hands it one message at a time (`relay/modelPipeline.ts`) and runs the
+  completes while the previous response runs ("Socket already assigned", thrown
+  outside any handler, so the whole relay process exits: F050), so the relay
+  hands it one message at a time (`relay/modelPipeline.ts`) and runs the
   deadlines from the accept (`relay/modelLifecycle.ts`; `docs/workers.md`, "Push
   tunnel").
 - Bun 1.4.2's TLS client does not accept a self-signed leaf certificate given as

@@ -1,9 +1,10 @@
 /**
  * The relay's handed-on model sockets under the packaged runtime (D39):
  * F044 pipelining, F041 accept-anchored first-message clocks (D35), F017-G2
- * keep-alive through a partial next head (D22) and D38 held-message clocks
- * from arrival. `bun-git-push.ts` runs it in its own bundle (the V7 build),
- * in `model` mode alone and in every `quick` and `gate` run.
+ * keep-alive through a partial next head (D22), D38 held-message clocks
+ * from arrival, and F050's rows on the shipping `relay.js run` entry
+ * (`phaseShippingRelay`). `bun-git-push.ts` runs it in its own bundle (the
+ * V7 build), in `model` mode alone and in every `quick` and `gate` run.
  *
  * The relay is the production `startRelay`, sniff, lifecycle and pipeline
  * gate included, in this process; only the edge is a stand-in: an mTLS
@@ -17,8 +18,9 @@
  * interval and 250 ms of scheduling, as the D16 rows; a close before the
  * deadline less 20 ms fails. Rows report times and counts only.
  */
+import { spawn } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { join } from "node:path";
@@ -140,6 +142,7 @@ function dial(port: number) {
   return {
     socket,
     connected,
+    text: () => got,
     answers: () => got.match(/answer\/[a-z0-9]+/g) ?? [],
     async closed(from: number, ms: number): Promise<number | null> {
       const until = performance.now() + ms;
@@ -362,6 +365,257 @@ export async function phaseRelayModel(work: string): Promise<ModelRow[]> {
     await keptAlive.close();
   } finally {
     await edge.close();
+  }
+  return rows;
+}
+
+/** Unanswered heads the shipping rows send, each with a GET behind it. */
+const SHIPPING_REFUSED = [
+  {
+    row: "F050-shipping-http10-pipeline",
+    head: "GET /ha HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n",
+    status: "400",
+  },
+  {
+    row: "F050-shipping-expect-pipeline",
+    head: "POST /ea HTTP/1.1\r\nHost: x\r\nExpect: tea\r\nContent-Length: 1\r\n\r\na",
+    status: "417",
+  },
+  {
+    row: "F050-shipping-upgrade-pipeline",
+    head: "GET /ua HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
+    status: "400",
+  },
+  {
+    row: "F050-shipping-refused-framing-pipeline",
+    head: "GET /ra HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n",
+    status: "400",
+  },
+  {
+    row: "F050-shipping-101-lines-pipeline",
+    head: `GET /la HTTP/1.1\r\n${"X-L: 1\r\n".repeat(101)}\r\n`,
+    status: "431",
+  },
+  {
+    row: "F050-shipping-17KiB-head-pipeline",
+    head: `GET /ka HTTP/1.1\r\nHost: x\r\nX-Big: ${"b".repeat(17 * 1024)}\r\n\r\n`,
+    status: "431",
+  },
+] as const;
+
+/** One shipping `relay.js run` child and what its output said. */
+async function shippingRelay(dir: string, entry: string, name: string) {
+  const socketPath = join(dir, `${name}.sock`);
+  const child = spawn(
+    process.execPath,
+    [entry, "run", "--state-dir", dir, "--port", "0", "--socket", socketPath],
+    {
+      cwd: dir,
+      env: { PATH: process.env.PATH ?? "", HOME: dir, TMPDIR: dir },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  let exit: { code: number | null; signal: string | null } | undefined;
+  const exited = new Promise<void>((resolve) =>
+    child.once("exit", (code, signal) => {
+      exit = { code, signal };
+      resolve();
+    }),
+  );
+  let output = "";
+  child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
+  child.stderr.on("data", (chunk: Buffer) => (output += chunk.toString()));
+  const alive = () => exit === undefined;
+  let port: number | undefined;
+  for (const until = performance.now() + 15_000; alive(); await sleep(10)) {
+    const match = /model on 127\.0\.0\.1:(\d+)/.exec(output);
+    if (match) {
+      port = Number(match[1]);
+      break;
+    }
+    if (performance.now() > until) break;
+  }
+  return {
+    port,
+    socketPath,
+    exited,
+    alive,
+    exit: () => exit,
+    assigned: () => (output.match(/ERR_HTTP_SOCKET_ASSIGNED/g) ?? []).length,
+    async stop() {
+      if (alive()) child.kill("SIGTERM");
+      await Promise.race([exited, sleep(5_000)]);
+      if (alive()) {
+        child.kill("SIGKILL");
+        await exited;
+      }
+    },
+  };
+}
+
+/**
+ * F050 on the shipping entry: the `relay.js` the package ships, bundled by
+ * the check script with the package's own call, run as `relay.js run` in a
+ * child of its own with nothing added (no exception handler, its own
+ * allocator guard) against the stand-in edge. Before F050's correction, a GET
+ * with a body and a GET behind it in one write ended that process with
+ * "Socket already assigned". One child takes the control, F050's own input
+ * coalesced and split behind a running answer, then a fresh connection and
+ * its client-protocol socket; every sibling class gets a child of its own,
+ * then one fresh request on it. Every row requires its child still running.
+ * Counts and statuses only: the output is never printed, only searched for
+ * that error's code.
+ */
+export async function phaseShippingRelay(
+  work: string,
+  entry: string,
+): Promise<ModelRow[]> {
+  const dir = mkdtempSync(join(work, "relay-shipping-"));
+  const edge = await standInEdge(dir);
+  const rows: ModelRow[] = [];
+  const children: Awaited<ReturnType<typeof shippingRelay>>[] = [];
+  const start = async (name: string) => {
+    const relay = await shippingRelay(dir, entry, name);
+    children.push(relay);
+    if (relay.port === undefined)
+      rows.push({ row: `${name}-ready`, exit: relay.exit(), ok: false });
+    return relay;
+  };
+
+  /** One connection's exchange; the row holds only if the child lives. */
+  const exchange = async (
+    relay: Awaited<ReturnType<typeof shippingRelay>>,
+    row: string,
+    want: string[],
+    script: (d: ReturnType<typeof dial>) => Promise<void>,
+    status?: string,
+  ) => {
+    const d = dial(relay.port!);
+    await Promise.race([d.connected, relay.exited]);
+    if (relay.alive()) await script(d);
+    const got = await d.answered(want.length, 4_000);
+    const closedMs = status
+      ? await d.closed(performance.now(), 2_000)
+      : undefined;
+    const statusLine = /^HTTP\/1\.1 (\d{3})/.exec(d.text())?.[1] ?? null;
+    d.socket.destroy();
+    // Long enough for an exception from those bytes to end the child.
+    await Promise.race([sleep(300), relay.exited]);
+    rows.push({
+      row,
+      answers: got,
+      ...(status ? { statusLine, closed: closedMs !== null } : {}),
+      alive: relay.alive(),
+      assigned: relay.assigned(),
+      exit: relay.exit(),
+      ok:
+        relay.alive() &&
+        relay.assigned() === 0 &&
+        got.join() === want.join() &&
+        (!status || (statusLine === status && closedMs !== null)),
+    });
+  };
+  const write = (bytes: string) => (d: ReturnType<typeof dial>) =>
+    Promise.resolve(void d.socket.write(bytes));
+
+  try {
+    const main = await start("F050-shipping");
+    if (main.port !== undefined) {
+      await exchange(
+        main,
+        "F050-shipping-control",
+        ["answer/ca", "answer/cb"],
+        write(get("/ca") + get("/cb")),
+      );
+      // F050 itself: answered in order, as by a listening server.
+      await exchange(
+        main,
+        "F050-shipping-get-body-pipeline",
+        ["answer/ga", "answer/gb"],
+        write(
+          "GET /ga HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc" +
+            get("/gb"),
+        ),
+      );
+      await exchange(
+        main,
+        "F050-shipping-get-body-split-behind-slow",
+        ["answer/slowa", "answer/gd", "answer/ge"],
+        async (d) => {
+          d.socket.write(get("/slowa"));
+          await sleep(50);
+          const all =
+            "GET /gd HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n" +
+            get("/ge");
+          const headEnd = all.indexOf("\r\n\r\n") + 4;
+          let from = 0;
+          for (const cut of [20, headEnd, headEnd + 4, all.length]) {
+            d.socket.write(all.slice(from, cut));
+            from = cut;
+            await sleep(15);
+          }
+        },
+      );
+      await exchange(
+        main,
+        "F050-shipping-fresh-connection",
+        ["answer/fresh"],
+        write(get("/fresh")),
+      );
+      const control = net.connect(main.socketPath);
+      const opened = await Promise.race([
+        new Promise<boolean>((resolve) => {
+          control.once("connect", () => resolve(true));
+          control.once("error", () => resolve(false));
+        }),
+        sleep(2_000).then(() => false),
+      ]);
+      control.destroy();
+      rows.push({
+        row: "F050-shipping-client-protocol-socket",
+        opened,
+        alive: main.alive(),
+        ok: opened && main.alive(),
+      });
+    }
+
+    /** A sibling class on a child of its own, then a fresh request on it. */
+    const sibling = async (
+      row: string,
+      script: (d: ReturnType<typeof dial>) => Promise<void>,
+      status?: string,
+    ) => {
+      const relay = await start(row);
+      if (relay.port === undefined) return;
+      await exchange(relay, row, [], script, status);
+      await exchange(
+        relay,
+        `${row}-then-fresh`,
+        ["answer/after"],
+        write(get("/after")),
+      );
+      await relay.stop();
+    };
+    for (const one of SHIPPING_REFUSED)
+      await sibling(one.row, write(one.head + get("/behind")), one.status);
+    // A head with bare line feeds, then a GET in a later write.
+    await sibling("F050-shipping-bare-lf-split", async (d) => {
+      d.socket.write("GET /bl HTTP/1.1\nHost: x\n\n");
+      await sleep(50);
+      d.socket.write(get("/behind"));
+    });
+    // Mid-body: closed without an answer.
+    await sibling("F050-shipping-bad-chunk-size", async (d) => {
+      d.socket.write(
+        "POST /bc HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n" +
+          get("/behind"),
+      );
+      await d.closed(performance.now(), 2_000);
+    });
+  } finally {
+    for (const relay of children) await relay.stop();
+    await edge.close();
+    rmSync(dir, { recursive: true, force: true });
   }
   return rows;
 }
