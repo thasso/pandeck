@@ -185,11 +185,9 @@ test("before attach, the scheduled_by link names the session; boot settles an ad
     { type: "schedule", id: schedule.id },
     { metadata: { occurrenceId: claimed.id } },
   );
-  // Linked, but nothing admitted yet: still absent, and boot leaves it.
+  // Linked, but nothing admitted yet: absent. Boot settles it below, from the
+  // keyed entry the log then holds; with none it would fail as interrupted.
   const offered: string[] = [];
-  recoverScheduledPromptsOnBoot((id) => offered.push(id));
-  assert.equal(record().state, "claimed");
-  assert.equal(offered.length, 0);
 
   const path = writeLog(
     "resolver-linked",

@@ -24,6 +24,7 @@
  */
 import {
   formatScheduleDue,
+  SCHEDULE_INTERRUPTED_START_REASON,
   scheduleTargetSessionId,
 } from "@assistant/shared/schedules";
 import {
@@ -40,6 +41,11 @@ import {
   promptRuntimeSession,
   type RuntimePromptDriver,
 } from "../session/runtimePrompt.ts";
+import { PendingRuntimeHeldError } from "../sessionPendingRuntime.ts";
+import {
+  dropScheduledOpening,
+  openingsOwedInProcess,
+} from "./scheduledOpenings.ts";
 
 /** D10: the target's transcript could not be read, so admission is unknown. */
 const DELIVERY_UNCERTAIN =
@@ -194,7 +200,19 @@ function settle(
     return "storeFailure";
   }
   forgetIfEnded(occurrence.id);
+  dropIfEnded(occurrence.id);
   return "terminal";
+}
+
+/** Stop owing a new-session opening whose row is terminal (or gone) now. */
+function dropIfEnded(occurrenceId: string): void {
+  if (!openingsOwedInProcess.has(occurrenceId)) return;
+  try {
+    if (scheduleStore.getOccurrence(occurrenceId)?.state !== "claimed")
+      dropScheduledOpening(occurrenceId);
+  } catch (err) {
+    warn(`reading ${occurrenceId} back failed`, err);
+  }
 }
 
 /** Settle from evidence; `absent` is the caller's to decide. */
@@ -238,9 +256,11 @@ async function deliverOne(
   shouldStart: () => boolean,
 ): Promise<ScheduledStep> {
   const sessionId = driver.sessionId;
+  const opening = occurrence.target.kind === "newSession";
   // Tried before (a crash, or bookkeeping that failed): the transcript says
-  // whether it is already there. Absent means it is safe to send again.
-  if (occurrence.attemptedAtMs !== undefined) {
+  // whether it is already there. Absent means it is safe to send again. A
+  // new-session opening consults the durable record before EVERY send.
+  if (opening || occurrence.attemptedAtMs !== undefined) {
     const prior = settleFromEvidence(
       occurrence,
       resolveScheduledAdmission(occurrence),
@@ -315,6 +335,13 @@ async function deliverOne(
   if (thrown instanceof ScheduledPromptClaimLostError) return "terminal";
   if (thrown instanceof ScheduledPromptStoreError) {
     warn(`marking ${occurrence.id} attempted failed`, thrown.cause);
+    // A new-session opening is never held for a later process: its start
+    // fails as interrupted, or stays claimed for boot when that fails too.
+    if (opening)
+      settle(occurrence, "failed", {
+        sessionId,
+        error: SCHEDULE_INTERRUPTED_START_REASON,
+      });
     return "storeFailure";
   }
   if (thrown instanceof ScheduledPromptRestoreError) {
@@ -333,7 +360,13 @@ async function deliverOne(
   }
   // Refused before the final check, or known not appended after it. Only a
   // typed busy or Stop refusal is a hold; nothing was appended, so a later
-  // retry is safe.
+  // retry is safe. Before its admission a new session holds only for a
+  // running turn or a Stop: a pending runtime selection fails it.
+  if (opening && thrown instanceof PendingRuntimeHeldError)
+    return settle(occurrence, "failed", {
+      sessionId,
+      error: boundedReason(thrown),
+    });
   if (threw && thrown instanceof SessionBusyError) return "hold";
   return settle(occurrence, "failed", {
     error: threw ? boundedReason(thrown) : DELIVERY_NOT_ADMITTED,
@@ -375,12 +408,15 @@ export async function deliverScheduledPrompts(
   driver: RuntimePromptDriver,
   shouldStart: () => boolean,
 ): Promise<void> {
-  // No `openings`: until the new-session start holds its openings in this
-  // process, the store owes this lane no new-session opening, so none is sent.
-  for (const owed of scheduleStore.owedForTarget(driver.sessionId)) {
+  // A new-session opening is owed only while this process's start holds it.
+  for (const owed of scheduleStore.owedForTarget(
+    driver.sessionId,
+    openingsOwedInProcess,
+  )) {
     const occurrence = scheduleStore.getOccurrence(owed.id);
     if (occurrence?.state !== "claimed") {
       forgetIfEnded(owed.id);
+      dropIfEnded(owed.id);
       continue;
     }
     if (!shouldStart()) return;
@@ -390,16 +426,27 @@ export async function deliverScheduledPrompts(
 }
 
 /**
- * Boot: settle each attempted `claimed` occurrence from its target's
- * transcript (present → `delivered`, or `started` for a new session;
- * unreadable → `failed`; absent → still owed), then offer delivery to every
- * target still owed. A settle that fails is logged and left `claimed`, where
- * the next pass or any store end resolves it from the same evidence.
+ * Boot: first settle EVERY `claimed` new-session occurrence, attempted or
+ * not, from its session's transcript and nothing else: admitted → `started`,
+ * unreadable → `failed` (D10), absent or no session → `failed` as an
+ * interrupted start. It never acquires, opens, initializes or offers that
+ * session, and never starts another (`docs/schedules.md`, "New sessions").
+ *
+ * Then settle each attempted existing-session occurrence (present →
+ * `delivered`; unreadable → `failed`; absent → still owed), and offer
+ * delivery to every existing-session target still owed. A settle that fails
+ * is logged and left `claimed`, where the next pass or any store end
+ * resolves it from the same evidence; no lane owes a new-session opening
+ * after a restart, so none is sent.
  */
 export function recoverScheduledPromptsOnBoot(
   offer: (sessionId: string) => void,
 ): void {
+  for (const occurrence of scheduleStore.claimedOccurrences())
+    if (occurrence.target.kind === "newSession")
+      settleInterruptedStart(occurrence);
   for (const occurrence of scheduleStore.claimedOccurrences()) {
+    if (occurrence.target.kind === "newSession") continue;
     if (occurrence.attemptedAtMs === undefined) continue;
     settleFromEvidence(occurrence, resolveScheduledAdmission(occurrence));
   }
@@ -411,4 +458,48 @@ export function recoverScheduledPromptsOnBoot(
       ),
   );
   for (const target of targets) offer(target);
+}
+
+/**
+ * The session a new-session opening is owed to could not be acquired: before
+ * its admission that is no hold, so each opening this process owes it fails
+ * with the acquisition's reason. Existing-session occurrences stay owed.
+ */
+export function failScheduledOpenings(
+  sessionId: string,
+  reason: unknown,
+): void {
+  for (const owed of scheduleStore.owedForTarget(
+    sessionId,
+    openingsOwedInProcess,
+  )) {
+    if (!openingsOwedInProcess.has(owed.id)) continue;
+    const occurrence = scheduleStore.getOccurrence(owed.id);
+    if (occurrence?.state !== "claimed") continue;
+    settle(occurrence, "failed", { sessionId, error: boundedReason(reason) });
+  }
+}
+
+/** Boot's settle of one new-session occurrence: evidence only, no harness. */
+function settleInterruptedStart(occurrence: ScheduleOccurrenceRecord): void {
+  let sessionId: string | undefined;
+  try {
+    sessionId =
+      occurrence.sessionId ??
+      scheduleStore.linkedSessionForOccurrence(occurrence.id);
+  } catch (err) {
+    // The resolver below reads the link again and answers `unknown`.
+    warn(`reading the session of ${occurrence.id} failed`, err);
+  }
+  const evidence = resolveScheduledAdmission(occurrence);
+  const session = sessionId === undefined ? {} : { sessionId };
+  if (evidence.kind === "present")
+    settle(occurrence, "started", { sessionId: evidence.sessionId });
+  else if (evidence.kind === "unknown")
+    settle(occurrence, "failed", { ...session, error: evidence.error });
+  else
+    settle(occurrence, "failed", {
+      ...session,
+      error: SCHEDULE_INTERRUPTED_START_REASON,
+    });
 }
