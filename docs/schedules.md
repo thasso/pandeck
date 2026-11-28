@@ -649,6 +649,24 @@ section, the header chip, the transcript label and their state:
   the host's stable `onOpenSchedule`; a modified click is left to the browser.
   The assistant reply's origin badge shows the same text unlinked.
 
+Phase 3 ([Task-1501](pa://task/1501)), in progress:
+
+- The new-session target in the shared model (`ScheduleNewSessionTarget` in
+  `app/shared/schedules.ts`): a persona other than `developer`, or an agent
+  definition, a Project, an optional Task, and runtime overrides, each field set
+  only when chosen. `scheduleTargetShapeError` checks the shape of either kind,
+  refusing a developer persona with the shared refusal text;
+  `formatScheduleDate` gives the date of a new session's title.
+- Migration `0109_schedule_new_session.sql`: the new-session target's columns on
+  `schedules` and `schedule_occurrences` (persona, agent, Project, Task, and the
+  runtime overrides as JSON), the sealed `requires_enterprise` flag on both, and
+  an occurrence's `previous_session_id`. Existing rows read as existing-session
+  targets. A claim freezes the target, its overrides and the requirement into
+  the occurrence. Deleting a session deletes only the Schedules that target it
+  as an existing session.
+- The clock claims a new-session occurrence but wakes no lane for it, and boot
+  recovery offers it to no session: nothing starts a new session yet.
+
 ## Phases
 
 1. **Engine** ([Task-1499](pa://task/1499)), in two pull requests:

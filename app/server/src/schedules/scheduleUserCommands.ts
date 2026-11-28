@@ -14,6 +14,7 @@
 // ends an attempted occurrence never runs without it.
 import "./scheduledPrompts.ts";
 import {
+  scheduleTargetSessionId,
   scheduleTimingError,
   scheduleTimingFutureError,
   type ScheduleActor,
@@ -110,9 +111,17 @@ export function updateScheduleAsUser(
   if (patch.prompt !== undefined) update.prompt = patch.prompt;
   if (patch.timing !== undefined)
     update.timing = userTiming(patch.timing, stored.timing.timeZone, nowMs);
+  const storedTargetSessionId = scheduleTargetSessionId(stored.target);
   if (
     patch.targetSessionId !== undefined &&
-    patch.targetSessionId !== stored.target.sessionId
+    storedTargetSessionId === undefined
+  )
+    throw new Error(
+      `Schedule ${id} starts a new session; its target can't become an existing session.`,
+    );
+  if (
+    patch.targetSessionId !== undefined &&
+    patch.targetSessionId !== storedTargetSessionId
   ) {
     assertUserTarget(patch.targetSessionId);
     update.target = { kind: "session", sessionId: patch.targetSessionId };

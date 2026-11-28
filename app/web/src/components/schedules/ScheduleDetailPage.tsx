@@ -425,22 +425,24 @@ export function ScheduleDetailPage({
             ) : null}
           </section>
 
-          <section className={section}>
-            <h2 id="schedule-target" className={heading}>
-              Target
-            </h2>
-            <ScheduleTargetPicker
-              labelId="schedule-target"
-              value={draft.targetSessionId ?? shown.target.sessionId}
-              live={liveSessions}
-              archived={archived}
-              titleOf={titleOf}
-              onRequestArchived={onRequestArchived}
-              onChange={(targetSessionId) =>
-                setDraft((current) => ({ ...current, targetSessionId }))
-              }
-            />
-          </section>
+          {shown.target.kind === "session" ? (
+            <section className={section}>
+              <h2 id="schedule-target" className={heading}>
+                Target
+              </h2>
+              <ScheduleTargetPicker
+                labelId="schedule-target"
+                value={draft.targetSessionId ?? shown.target.sessionId}
+                live={liveSessions}
+                archived={archived}
+                titleOf={titleOf}
+                onRequestArchived={onRequestArchived}
+                onChange={(targetSessionId) =>
+                  setDraft((current) => ({ ...current, targetSessionId }))
+                }
+              />
+            </section>
+          ) : null}
 
           <div className="flex flex-col gap-2">
             {saveError ? (

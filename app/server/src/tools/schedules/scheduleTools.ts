@@ -21,11 +21,14 @@ import "../../schedules/scheduledPrompts.ts";
 import {
   nextOccurrencesAfter,
   formatScheduleInstant,
+  scheduleTargetSessionId,
   scheduleTimingError,
   scheduleTimingFutureError,
   type ScheduleActor,
+  type ScheduleNewSessionTarget,
   type ScheduleOccurrenceSummary,
   type ScheduleSummary,
+  type ScheduleTarget,
   type ScheduleTiming,
 } from "@assistant/shared/schedules";
 import {
@@ -146,7 +149,8 @@ function readTool(now: () => number) {
         .list()
         .filter(
           (schedule) =>
-            (target === undefined || schedule.target.sessionId === target) &&
+            (target === undefined ||
+              scheduleTargetSessionId(schedule.target) === target) &&
             (createdBy === undefined ||
               actorText(schedule.createdBy) === createdBy) &&
             (state === undefined || stateOf(schedule) === state),
@@ -188,7 +192,7 @@ function headOf(schedule: ScheduleSummary) {
     id: schedule.id,
     name: schedule.name,
     state: stateOf(schedule),
-    target: { sessionId: schedule.target.sessionId },
+    target: targetEchoOf(schedule.target),
     timing: schedule.timing,
     ...(schedule.nextDueAtMs !== undefined
       ? { next: instant(schedule.nextDueAtMs, schedule) }
@@ -317,10 +321,17 @@ interface ScheduleEcho {
   id: string;
   name: string;
   enabled: boolean;
-  target: { sessionId: string };
+  target: TargetEcho;
   timing: ScheduleTiming;
   timeZone: string;
   nextOccurrences: string[];
+}
+
+type TargetEcho = { sessionId: string } | ScheduleNewSessionTarget;
+
+/** A target as the tools echo it: an existing session by id, a new one as stored. */
+function targetEchoOf(target: ScheduleTarget): TargetEcho {
+  return target.kind === "session" ? { sessionId: target.sessionId } : target;
 }
 
 function manageTool(now: () => number) {
@@ -476,7 +487,12 @@ function changeRow(
     throw new Error(
       `Schedule ${id} is controlled by ${controller.kind === "user" ? "the user" : `session ${controller.sessionId}`}; ask the user to change it.`,
     );
-  assertNear(caller, stored.target.sessionId);
+  const storedTargetSessionId = scheduleTargetSessionId(stored.target);
+  if (storedTargetSessionId === undefined)
+    throw new Error(
+      `Schedule ${id} starts a new session; ask the user to change it.`,
+    );
+  assertNear(caller, storedTargetSessionId);
   if (op === "delete") {
     if (!scheduleStore.delete(id, nowMs))
       throw new Error(`Schedule not found: ${id}`);
@@ -490,7 +506,7 @@ function changeRow(
     if (row.prompt !== undefined) patch.prompt = row.prompt as string;
     if (row.targetSessionId !== undefined) {
       const target = targetOf(row.targetSessionId);
-      if (target !== stored.target.sessionId) assertNear(caller, target);
+      if (target !== storedTargetSessionId) assertNear(caller, target);
       patch.target = { kind: "session", sessionId: target };
     }
     if (row.timing !== undefined)
@@ -577,7 +593,7 @@ function echoOf(schedule: ScheduleSummary, nowMs: number): ScheduleEcho {
     id: schedule.id,
     name: schedule.name,
     enabled: schedule.enabled,
-    target: { sessionId: schedule.target.sessionId },
+    target: targetEchoOf(schedule.target),
     timing: schedule.timing,
     timeZone: schedule.timing.timeZone,
     nextOccurrences: nextOccurrencesOf(schedule, nowMs),

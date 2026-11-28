@@ -1,6 +1,6 @@
 /**
- * Schedules and their occurrences (`docs/schedules.md`, migrations 0107 and
- * 0108), and Pause all.
+ * Schedules and their occurrences (`docs/schedules.md`, migrations 0107, 0108
+ * and 0109), and Pause all.
  *
  * Every public write is ONE transaction that stamps each Schedule it touched
  * with one fresh revision from the `schedule_revision` sequence, so a write
@@ -37,11 +37,13 @@ import {
   canonicalScheduleTiming,
   nextOccurrencesAfter,
   SCHEDULE_NO_FUTURE_OCCURRENCE,
+  scheduleTargetShapeError,
   scheduleTimingError,
   scheduleTimingsEqual,
   type ScheduleActor,
   type ScheduleOccurrenceState,
   type ScheduleOccurrenceSummary,
+  type ScheduleRuntimeOverrides,
   type ScheduleSummary,
   type ScheduleTarget,
   type ScheduleTerminalState,
@@ -60,14 +62,26 @@ export const SCHEDULE_RETENTION_MS = 30 * DAY_MS;
 /** Due times enumerated per step while catching up after downtime. */
 const CATCH_UP_BATCH = 64;
 
-interface ScheduleRow {
+/**
+ * A target as stored, on a Schedule and frozen on an occurrence: `target_kind`
+ * names the kind, and only that kind's columns are set (migration 0109).
+ */
+interface TargetColumns {
+  target_kind: string;
+  target_session_id: string | null;
+  target_agent_type: string | null;
+  target_agent: string | null;
+  target_project_id: string | null;
+  target_task_id: string | null;
+  target_runtime_json: string | null;
+}
+
+interface ScheduleRow extends TargetColumns {
   id: string;
   name: string;
   prompt: string;
   enabled: number;
   timing_json: string;
-  target_kind: string;
-  target_session_id: string | null;
   created_by_json: string;
   controlled_by_json: string;
   cardless: number;
@@ -77,9 +91,10 @@ interface ScheduleRow {
   created_at_ms: number;
   updated_at_ms: number;
   deleted_at_ms: number | null;
+  requires_enterprise: number;
 }
 
-interface OccurrenceRow {
+interface OccurrenceRow extends TargetColumns {
   id: string;
   schedule_id: string;
   due_at_ms: number;
@@ -88,12 +103,12 @@ interface OccurrenceRow {
   prompt: string;
   name: string;
   time_zone: string;
-  target_kind: string;
-  target_session_id: string | null;
   attempted_at_ms: number | null;
   session_id: string | null;
   error: string | null;
   ended_at_ms: number | null;
+  requires_enterprise: number;
+  previous_session_id: string | null;
 }
 
 /**
@@ -107,6 +122,8 @@ export interface ScheduleOccurrenceRecord extends ScheduleOccurrenceSummary {
   target: ScheduleTarget;
   /** Set when delivery was attempted; recovery checks the transcript first. */
   attemptedAtMs?: number;
+  /** The Schedule's sealed enterprise requirement, frozen at claim. */
+  requiresEnterprise?: true;
 }
 
 export interface ScheduleCreateInput {
@@ -226,10 +243,97 @@ function occurrenceRow(id: string): OccurrenceRow | undefined {
     .get(id) as OccurrenceRow | undefined;
 }
 
-function targetOf(kind: string, sessionId: string | null): ScheduleTarget {
-  if (kind !== "session" || !sessionId)
-    throw new Error(`Unknown schedule target kind: ${kind}`);
-  return { kind: "session", sessionId };
+/** The runtime overrides in their one stored form: set keys only, fixed order. */
+function canonicalRuntime(
+  runtime: ScheduleRuntimeOverrides,
+): ScheduleRuntimeOverrides {
+  return {
+    ...(runtime.provider !== undefined ? { provider: runtime.provider } : {}),
+    ...(runtime.modelId !== undefined ? { modelId: runtime.modelId } : {}),
+    ...(runtime.thinkingLevel !== undefined
+      ? { thinkingLevel: runtime.thinkingLevel }
+      : {}),
+    ...(runtime.credentialProfileId !== undefined
+      ? { credentialProfileId: runtime.credentialProfileId }
+      : {}),
+  };
+}
+
+/** A well-formed target in its one stored form ({@link scheduleTargetShapeError}). */
+function canonicalTarget(target: ScheduleTarget): ScheduleTarget {
+  if (target.kind === "session")
+    return { kind: "session", sessionId: target.sessionId };
+  return {
+    kind: "newSession",
+    agentType: target.agentType,
+    ...(target.agent !== undefined ? { agent: target.agent } : {}),
+    projectId: target.projectId,
+    ...(target.taskId !== undefined ? { taskId: target.taskId } : {}),
+    runtime: canonicalRuntime(target.runtime),
+  };
+}
+
+function targetOf(row: TargetColumns): ScheduleTarget {
+  const target: unknown =
+    row.target_kind === "newSession"
+      ? {
+          kind: "newSession",
+          agentType: row.target_agent_type,
+          ...(row.target_agent !== null ? { agent: row.target_agent } : {}),
+          projectId: row.target_project_id,
+          ...(row.target_task_id !== null
+            ? { taskId: row.target_task_id }
+            : {}),
+          runtime:
+            row.target_runtime_json === null
+              ? null
+              : (JSON.parse(row.target_runtime_json) as unknown),
+        }
+      : { kind: row.target_kind, sessionId: row.target_session_id };
+  const reason = scheduleTargetShapeError(target);
+  if (reason)
+    throw new Error(
+      `Stored schedule target (${row.target_kind}) is invalid: ${reason}`,
+    );
+  return canonicalTarget(target as ScheduleTarget);
+}
+
+/** The stored columns of a target; the other kind's columns are null. */
+function targetColumns(target: ScheduleTarget): TargetColumns {
+  if (target.kind === "session")
+    return {
+      target_kind: "session",
+      target_session_id: target.sessionId,
+      target_agent_type: null,
+      target_agent: null,
+      target_project_id: null,
+      target_task_id: null,
+      target_runtime_json: null,
+    };
+  return {
+    target_kind: "newSession",
+    target_session_id: null,
+    target_agent_type: target.agentType,
+    target_agent: target.agent ?? null,
+    target_project_id: target.projectId,
+    target_task_id: target.taskId ?? null,
+    target_runtime_json: JSON.stringify(canonicalRuntime(target.runtime)),
+  };
+}
+
+/** Bound in this order wherever a statement writes a target. */
+const TARGET_COLUMN_NAMES = [
+  "target_kind",
+  "target_session_id",
+  "target_agent_type",
+  "target_agent",
+  "target_project_id",
+  "target_task_id",
+  "target_runtime_json",
+] as const satisfies ReadonlyArray<keyof TargetColumns>;
+
+function targetValues(columns: TargetColumns): Array<string | null> {
+  return TARGET_COLUMN_NAMES.map((name) => columns[name]);
 }
 
 function occurrenceSummaryOf(row: OccurrenceRow): ScheduleOccurrenceSummary {
@@ -251,9 +355,12 @@ function occurrenceRecordOf(row: OccurrenceRow): ScheduleOccurrenceRecord {
     prompt: row.prompt,
     name: row.name,
     timeZone: row.time_zone,
-    target: targetOf(row.target_kind, row.target_session_id),
+    target: targetOf(row),
     ...(row.attempted_at_ms !== null
       ? { attemptedAtMs: row.attempted_at_ms }
+      : {}),
+    ...(row.requires_enterprise === 1
+      ? { requiresEnterprise: true as const }
       : {}),
   };
 }
@@ -270,10 +377,13 @@ function summaryOf(row: ScheduleRow): ScheduleSummary {
     prompt: row.prompt,
     enabled: row.enabled === 1,
     timing: JSON.parse(row.timing_json) as ScheduleTiming,
-    target: targetOf(row.target_kind, row.target_session_id),
+    target: targetOf(row),
     createdBy: JSON.parse(row.created_by_json) as ScheduleActor,
     controlledBy: JSON.parse(row.controlled_by_json) as ScheduleActor,
     cardless: row.cardless === 1,
+    ...(row.requires_enterprise === 1
+      ? { requiresEnterprise: true as const }
+      : {}),
     ...(row.next_due_at_ms !== null ? { nextDueAtMs: row.next_due_at_ms } : {}),
     ...(row.done_at_ms !== null ? { doneAtMs: row.done_at_ms } : {}),
     createdAtMs: row.created_at_ms,
@@ -297,11 +407,11 @@ function checkTiming(timing: ScheduleTiming): ScheduleTiming {
   return canonicalScheduleTiming(timing);
 }
 
+/** A well-formed target of either kind, in its canonical stored form. */
 function checkTarget(target: ScheduleTarget): ScheduleTarget {
-  if (target?.kind !== "session" || typeof target.sessionId !== "string")
-    throw new Error("Schedule target must be an existing session");
-  checkText(target.sessionId, "target session");
-  return { kind: "session", sessionId: target.sessionId };
+  const reason = scheduleTargetShapeError(target);
+  if (reason) throw new Error(reason);
+  return canonicalTarget(target);
 }
 
 function checkActor(actor: ScheduleActor): ScheduleActor {
@@ -641,8 +751,9 @@ function insertOccurrence(
     .prepare(
       `INSERT OR IGNORE INTO schedule_occurrences (
          id, schedule_id, due_at_ms, claimed_at_ms, state, prompt, name,
-         time_zone, target_kind, target_session_id, ended_at_ms
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         time_zone, ${TARGET_COLUMN_NAMES.join(", ")}, requires_enterprise,
+         ended_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${TARGET_COLUMN_NAMES.map(() => "?").join(", ")}, ?, ?)`,
     )
     .run(
       id,
@@ -653,8 +764,8 @@ function insertOccurrence(
       row.prompt,
       row.name,
       (JSON.parse(row.timing_json) as ScheduleTiming).timeZone,
-      row.target_kind,
-      row.target_session_id,
+      ...targetValues(row),
+      row.requires_enterprise,
       state === "claimed" ? null : nowMs,
     );
   return Number(inserted.changes) > 0 ? id : undefined;
@@ -795,10 +906,11 @@ export const scheduleStore = {
       getDb()
         .prepare(
           `INSERT INTO schedules (
-             id, name, prompt, enabled, timing_json, target_kind,
-             target_session_id, created_by_json, controlled_by_json, cardless,
-             next_due_at_ms, created_at_ms, updated_at_ms
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             id, name, prompt, enabled, timing_json,
+             ${TARGET_COLUMN_NAMES.join(", ")}, created_by_json,
+             controlled_by_json, cardless, next_due_at_ms, created_at_ms,
+             updated_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ${TARGET_COLUMN_NAMES.map(() => "?").join(", ")}, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -806,8 +918,7 @@ export const scheduleStore = {
           prompt,
           enabled ? 1 : 0,
           JSON.stringify(timing),
-          target.kind,
-          target.sessionId,
+          ...targetValues(targetColumns(target)),
           JSON.stringify(createdBy),
           JSON.stringify(controlledBy),
           input.cardless ? 1 : 0,
@@ -876,16 +987,15 @@ export const scheduleStore = {
       getDb()
         .prepare(
           `UPDATE schedules SET name = ?, prompt = ?, timing_json = ?,
-             target_kind = ?, target_session_id = ?, controlled_by_json = ?,
-             next_due_at_ms = ?, updated_at_ms = ?
+             ${TARGET_COLUMN_NAMES.map((column) => `${column} = ?`).join(", ")},
+             controlled_by_json = ?, next_due_at_ms = ?, updated_at_ms = ?
            WHERE id = ?`,
         )
         .run(
           name ?? row.name,
           prompt ?? row.prompt,
           timingChanged ? JSON.stringify(timing) : row.timing_json,
-          target?.kind ?? row.target_kind,
-          target?.sessionId ?? row.target_session_id,
+          ...targetValues(target ? targetColumns(target) : row),
           controlledBy ? JSON.stringify(controlledBy) : row.controlled_by_json,
           nextDue,
           nowMs,
@@ -992,7 +1102,11 @@ export const scheduleStore = {
     });
   },
 
-  /** Delete every live Schedule that targets `sessionId`; returns their ids. */
+  /**
+   * Delete every live Schedule that targets existing session `sessionId`;
+   * returns their ids. A new-session Schedule is never deleted with a session
+   * it started.
+   */
   deleteForTarget(sessionId: string, nowMs = Date.now()): string[] {
     return write((touched) => {
       const ids = (

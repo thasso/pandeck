@@ -32,7 +32,10 @@ import {
   type ScheduleOccurrenceRecord,
 } from "../db/scheduleStore.ts";
 import { errorText } from "../errors.ts";
-import type { ScheduleSettings } from "@assistant/shared/schedules";
+import {
+  scheduleTargetSessionId,
+  type ScheduleSettings,
+} from "@assistant/shared/schedules";
 
 const MINUTE_MS = 60_000;
 /** The longest the timer waits before it reads the wall clock again. */
@@ -128,8 +131,11 @@ export function createScheduleClock(
   let unsubscribe: Array<() => void> = [];
 
   function claimedNow(occurrence: ScheduleOccurrenceRecord): void {
+    // A new-session occurrence has no existing session to wake.
+    const targetSessionId = scheduleTargetSessionId(occurrence.target);
+    if (targetSessionId === undefined) return;
     try {
-      claimed(occurrence.target.sessionId, occurrence);
+      claimed(targetSessionId, occurrence);
     } catch (err) {
       warn(`the claimed hook for ${occurrence.id} failed`, err);
     }

@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { ScheduleTiming } from "@assistant/shared/schedules";
+import {
+  SCHEDULE_DEVELOPER_TARGET_REFUSAL,
+  SCHEDULE_INTERRUPTED_START_REASON,
+  scheduleTargetSessionId,
+  type ScheduleNewSessionTarget,
+  type ScheduleTiming,
+} from "@assistant/shared/schedules";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { APP_SETTINGS_PATH } from "../appSettingsFile.ts";
 import { setStateChangeSink } from "./changeSet.ts";
@@ -1768,7 +1774,7 @@ describe("scheduleStore cutovers, capacity and admission (Task-1503)", () => {
       {
         evidence: (o: ScheduleOccurrenceRecord): ScheduleAdmissionEvidence => ({
           kind: "present",
-          sessionId: o.target.sessionId,
+          sessionId: scheduleTargetSessionId(o.target)!,
         }),
         name: "present",
       },
@@ -1796,7 +1802,7 @@ describe("scheduleStore cutovers, capacity and admission (Task-1503)", () => {
       assert.equal(ended.endedAtMs, nowMs);
       if (name === "present") {
         assert.equal(ended.state, "delivered");
-        assert.equal(ended.sessionId, a.target.sessionId);
+        assert.equal(ended.sessionId, scheduleTargetSessionId(a.target)!);
         assert.equal(ended.error, undefined);
       } else if (name === "unknown") {
         assert.equal(ended.state, "failed");
@@ -1836,7 +1842,7 @@ describe("scheduleStore cutovers, capacity and admission (Task-1503)", () => {
       const a = attempted(s.id);
       const asked = resolveWith((o) => ({
         kind: "present",
-        sessionId: o.target.sessionId,
+        sessionId: scheduleTargetSessionId(o.target)!,
       }));
       withFailingStamp(() =>
         assert.throws(
@@ -1947,7 +1953,10 @@ describe("scheduleStore cutovers, capacity and admission (Task-1503)", () => {
     it("T1.18 a terminal row is never changed again, whoever ended it", () => {
       const s = daily();
       const a = attempted(s.id);
-      resolveWith((o) => ({ kind: "present", sessionId: o.target.sessionId }));
+      resolveWith((o) => ({
+        kind: "present",
+        sessionId: scheduleTargetSessionId(o.target)!,
+      }));
       scheduleStore.claimDue(s.id, local(2, "09:00"), GRACE);
       assert.equal(occurrence(a.id).state, "delivered");
       for (const state of ["failed", "superseded", "withdrawn"] as const)
@@ -2024,10 +2033,10 @@ describe("scheduleStore cutovers, capacity and admission (Task-1503)", () => {
       assert.equal(scheduleStore.owesTarget("owed-c"), false);
       const claimed = scheduleStore.claimedOccurrences();
       assert.deepEqual(
-        claimed.map((o) => [o.id, o.target.sessionId, o.attemptedAtMs]),
+        claimed.map((o) => [o.id, o.target, o.attemptedAtMs]),
         [
-          [a.id, "owed-a", undefined],
-          [b.id, "owed-b", D1_0900 + 1],
+          [a.id, { kind: "session", sessionId: "owed-a" }, undefined],
+          [b.id, { kind: "session", sessionId: "owed-b" }, D1_0900 + 1],
         ].sort((x, y) => String(x[0]).localeCompare(String(y[0]))),
       );
       scheduleStore.settleOccurrence(a.id, "delivered", {
@@ -2045,5 +2054,245 @@ describe("scheduleStore cutovers, capacity and admission (Task-1503)", () => {
       scheduleStore.setAdmissionResolver(undefined);
       assert.equal(scheduleStore.hasAdmissionResolver(), false);
     });
+  });
+});
+
+describe("scheduleStore new-session targets (Task-1501)", () => {
+  const PERSONA: ScheduleNewSessionTarget = {
+    kind: "newSession",
+    agentType: "assistant",
+    projectId: "pandeck",
+    runtime: { provider: "openai", modelId: "gpt-5.5", thinkingLevel: "low" },
+  };
+  const DEFINITION: ScheduleNewSessionTarget = {
+    kind: "newSession",
+    agentType: "assistant",
+    agent: "roadmap",
+    projectId: "pandeck",
+    taskId: "1501",
+    runtime: {},
+  };
+
+  function targetRow(table: "schedules" | "schedule_occurrences", id: string) {
+    return {
+      ...(getDb()
+        .prepare(
+          `SELECT target_kind, target_session_id, target_agent_type,
+             target_agent, target_project_id, target_task_id,
+             target_runtime_json, requires_enterprise
+           FROM ${table} WHERE id = ?`,
+        )
+        .get(id) as Record<string, unknown>),
+    };
+  }
+
+  beforeEach(() => {
+    getDb().exec("DELETE FROM schedule_occurrences; DELETE FROM schedules;");
+    resetPause();
+  });
+
+  it("round-trips persona and definition targets in their one stored form", () => {
+    const persona = scheduleStore.create(
+      input({
+        target: {
+          kind: "newSession",
+          runtime: {
+            credentialProfileId: "cp_work",
+            thinkingLevel: "high",
+            modelId: "gpt-5.5",
+            provider: "openai",
+          },
+          projectId: "pandeck",
+          agentType: "workshop",
+        },
+      }),
+      DEC1 - 1,
+    );
+    const expected = {
+      kind: "newSession",
+      agentType: "workshop",
+      projectId: "pandeck",
+      runtime: {
+        provider: "openai",
+        modelId: "gpt-5.5",
+        thinkingLevel: "high",
+        credentialProfileId: "cp_work",
+      },
+    };
+    assert.deepEqual(persona.target, expected);
+    assert.deepEqual(scheduleStore.get(persona.id)?.target, expected);
+    assert.deepEqual(targetRow("schedules", persona.id), {
+      target_kind: "newSession",
+      target_session_id: null,
+      target_agent_type: "workshop",
+      target_agent: null,
+      target_project_id: "pandeck",
+      target_task_id: null,
+      target_runtime_json:
+        '{"provider":"openai","modelId":"gpt-5.5","thinkingLevel":"high","credentialProfileId":"cp_work"}',
+      requires_enterprise: 0,
+    });
+    assert.equal(persona.requiresEnterprise, undefined);
+
+    const definition = scheduleStore.create(
+      input({ target: DEFINITION }),
+      DEC1 - 1,
+    );
+    assert.deepEqual(definition.target, DEFINITION);
+    assert.deepEqual(
+      scheduleStore.list().map((schedule) => schedule.target),
+      [expected, DEFINITION],
+    );
+  });
+
+  it("refuses a developer persona with the shared refusal, and a malformed target", () => {
+    const refusal = (err: unknown) =>
+      err instanceof Error && err.message === SCHEDULE_DEVELOPER_TARGET_REFUSAL;
+    assert.throws(
+      () =>
+        scheduleStore.create(
+          input({
+            target: {
+              ...PERSONA,
+              agentType: "developer",
+            } as unknown as ScheduleNewSessionTarget,
+          }),
+          DEC1 - 1,
+        ),
+      refusal,
+    );
+    assert.throws(
+      () =>
+        scheduleStore.create(
+          input({ target: { ...PERSONA, runtime: { thinkingLevel: "low" } } }),
+          DEC1 - 1,
+        ),
+      /target.runtime needs provider, modelId and thinkingLevel/,
+    );
+    const stored = scheduleStore.create(input({ target: PERSONA }), DEC1 - 1);
+    assert.throws(
+      () =>
+        scheduleStore.update(
+          stored.id,
+          {
+            target: {
+              ...DEFINITION,
+              agentType: "developer",
+            } as unknown as ScheduleNewSessionTarget,
+          },
+          GRACE,
+          DEC1 - 1,
+        ),
+      refusal,
+    );
+    assert.deepEqual(scheduleStore.get(stored.id)?.target, PERSONA);
+    assert.equal(
+      scheduleStore.list().length,
+      1,
+      "the refused create wrote nothing",
+    );
+  });
+
+  it("an update switches the target kind and clears the other kind's columns", () => {
+    const s = scheduleStore.create(input(), DEC1 - 1);
+    const toNew = scheduleStore.update(
+      s.id,
+      { target: DEFINITION },
+      GRACE,
+      DEC1 - 1,
+    );
+    assert.deepEqual(toNew?.target, DEFINITION);
+    assert.equal(targetRow("schedules", s.id).target_session_id, null);
+    const back = scheduleStore.update(
+      s.id,
+      { target: { kind: "session", sessionId: "back" } },
+      GRACE,
+      DEC1 - 1,
+    );
+    assert.deepEqual(back?.target, { kind: "session", sessionId: "back" });
+    assert.deepEqual(targetRow("schedules", s.id), {
+      target_kind: "session",
+      target_session_id: "back",
+      target_agent_type: null,
+      target_agent: null,
+      target_project_id: null,
+      target_task_id: null,
+      target_runtime_json: null,
+      requires_enterprise: 0,
+    });
+    // A patch without a target keeps the stored one.
+    scheduleStore.update(s.id, { target: PERSONA }, GRACE, DEC1 - 1);
+    assert.deepEqual(
+      scheduleStore.update(s.id, { prompt: "Renamed" }, GRACE, DEC1 - 1)
+        ?.target,
+      PERSONA,
+    );
+  });
+
+  it("a claim freezes the target, the runtime and the requirement; a later edit changes none of them", () => {
+    const s = scheduleStore.create(input({ target: PERSONA }), DEC1 - 1);
+    // Written directly: this pins the read and the freeze, not a writer.
+    getDb()
+      .prepare("UPDATE schedules SET requires_enterprise = 1 WHERE id = ?")
+      .run(s.id);
+    assert.equal(scheduleStore.get(s.id)?.requiresEnterprise, true);
+    const claimed = scheduleStore.claimDue(s.id, DEC1, GRACE).claimed!;
+    assert.deepEqual(claimed.target, PERSONA);
+    assert.equal(claimed.requiresEnterprise, true);
+    assert.deepEqual(
+      targetRow("schedule_occurrences", claimed.id),
+      targetRow("schedules", s.id),
+    );
+    scheduleStore.update(
+      s.id,
+      {
+        target: {
+          ...PERSONA,
+          runtime: {
+            provider: "anthropic",
+            modelId: "opus",
+            thinkingLevel: "max",
+          },
+        },
+      },
+      GRACE,
+      DEC1 + 1,
+    );
+    const frozen = scheduleStore.getOccurrence(claimed.id)!;
+    assert.deepEqual(frozen.target, PERSONA);
+    assert.equal(frozen.requiresEnterprise, true);
+    assert.equal(frozen.state, "claimed");
+
+    // An existing-session Schedule carries no requirement.
+    const plain = scheduleStore.create(input(), DEC1 - 1);
+    assert.equal("requiresEnterprise" in plain, false);
+    const plainClaim = scheduleStore.claimDue(plain.id, DEC1, GRACE).claimed!;
+    assert.equal("requiresEnterprise" in plainClaim, false);
+  });
+
+  it("owes no target session, keeps a failed start's session, and is never deleted with that session", () => {
+    const s = scheduleStore.create(input({ target: PERSONA }), DEC1 - 1);
+    const claimed = scheduleStore.claimDue(s.id, DEC1, GRACE).claimed!;
+    assert.deepEqual(
+      scheduleStore.claimedOccurrences().map((o) => o.id),
+      [claimed.id],
+    );
+    assert.deepEqual(scheduleStore.owedForTarget("started-1"), []);
+    assert.equal(scheduleStore.owesTarget("started-1"), false);
+    assert.equal(
+      scheduleStore.settleOccurrence(
+        claimed.id,
+        "failed",
+        { sessionId: "started-1", error: SCHEDULE_INTERRUPTED_START_REASON },
+        DEC1 + 1,
+      ),
+      true,
+    );
+    const [entry] = scheduleStore.history(s.id);
+    assert.equal(entry?.sessionId, "started-1");
+    assert.equal(entry?.error, SCHEDULE_INTERRUPTED_START_REASON);
+    assert.deepEqual(scheduleStore.deleteForTarget("started-1", DEC1 + 2), []);
+    assert.equal(scheduleStore.get(s.id)?.id, s.id);
+    assert.equal(scheduleStore.history(s.id).length, 1);
   });
 });

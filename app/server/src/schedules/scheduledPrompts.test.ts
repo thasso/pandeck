@@ -115,3 +115,36 @@ test("an unreadable log is unknown, with the approved D10 text", () => {
     rmSync(path, { recursive: true });
   }
 });
+
+test("a new-session occurrence is absent until it names its session, whose log then decides", () => {
+  const fresh = {
+    ...attempted("unused", "occ_43"),
+    target: {
+      kind: "newSession",
+      agentType: "assistant",
+      projectId: "pandeck",
+      runtime: { provider: "openai", modelId: "gpt-5.5", thinkingLevel: "low" },
+    },
+  } as ScheduleOccurrenceRecord;
+  assert.deepEqual(resolveScheduledAdmission(fresh), { kind: "absent" });
+  const started = { ...fresh, sessionId: "resolver-new-session" };
+  const path = writeLog(
+    "resolver-new-session",
+    JSON.stringify({ v: 1, sessionId: "resolver-new-session", createdAt: "x" }),
+    JSON.stringify({
+      type: "message",
+      role: "user",
+      seq: 1,
+      clientRequestId: scheduledPromptKey(started.id),
+      content: [],
+    }),
+  );
+  try {
+    assert.deepEqual(resolveScheduledAdmission(started), {
+      kind: "present",
+      sessionId: "resolver-new-session",
+    });
+  } finally {
+    rmSync(path);
+  }
+});

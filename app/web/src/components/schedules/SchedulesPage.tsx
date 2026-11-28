@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { CalendarClock, Trash2 } from "lucide-react";
 import {
   formatScheduleDue,
+  scheduleTargetSessionId,
   type ScheduleActor,
   type ScheduleSummary,
 } from "@assistant/shared/schedules";
@@ -65,7 +66,8 @@ export function scheduleSessionIds(
 ): string[] {
   const ids: string[] = [];
   for (const schedule of schedules) {
-    ids.push(schedule.target.sessionId);
+    const targetSessionId = scheduleTargetSessionId(schedule.target);
+    if (targetSessionId) ids.push(targetSessionId);
     if (schedule.createdBy.kind === "session")
       ids.push(schedule.createdBy.sessionId);
     if (schedule.lastOccurrence?.sessionId)
@@ -343,7 +345,8 @@ function ScheduleRow({
   const pending = enabledMutation !== undefined && isPending(enabledMutation);
   const href = schedulePath(schedule.id);
   const last = schedule.lastOccurrence;
-  const target = titleOf(schedule.target.sessionId);
+  const targetSessionId = scheduleTargetSessionId(schedule.target);
+  const target = targetSessionId ? titleOf(targetSessionId) : undefined;
   // The session the last occurrence went to, which a retarget since does not
   // change (AC1).
   const lastSession = last?.sessionId;
@@ -368,7 +371,7 @@ function ScheduleRow({
             {schedule.name}
           </a>
           <span className="col-span-2 truncate">
-            {target?.title ?? schedule.target.sessionId}
+            {target?.title ?? targetSessionId}
           </span>
           <span className="col-span-3 truncate text-muted-foreground">
             {describeScheduleTiming(schedule.timing)}

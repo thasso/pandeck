@@ -1,9 +1,13 @@
 import { describe, expect, test } from "vitest";
+import { AGENT_TYPE_IDS } from "./protocol.ts";
 import {
   canonicalScheduleTiming,
   DEFAULT_SCHEDULE_SETTINGS,
+  formatScheduleDate,
   formatScheduleDue,
   formatScheduleInstant,
+  SCHEDULE_DEVELOPER_TARGET_REFUSAL,
+  SCHEDULE_INTERRUPTED_START_REASON,
   SCHEDULE_OCCURRENCE_STATES,
   SCHEDULE_WEEKDAYS,
   nextOccurrencesAfter,
@@ -11,6 +15,7 @@ import {
   SCHEDULE_NO_FUTURE_OCCURRENCE,
   scheduleTimingError,
   scheduleTimingFutureError,
+  scheduleTargetShapeError,
   scheduleTimingsEqual,
   type ScheduleTiming,
   type ScheduleWeekday,
@@ -487,6 +492,22 @@ describe("schedule time formatting", () => {
     );
   });
 
+  test("a date reads in the zone, without the year or the time", () => {
+    expect(formatScheduleDate(winter, "Europe/Berlin")).toBe("Wed 25 Nov");
+    // 2026-11-30 is a Monday: the contract's own title example.
+    expect(formatScheduleDate(Date.UTC(2026, 10, 30, 10, 0), "UTC")).toBe(
+      "Mon 30 Nov",
+    );
+    // Late on 29 Nov in UTC is already 30 Nov in Tokyo.
+    expect(
+      formatScheduleDate(Date.UTC(2026, 10, 29, 20, 0), "Asia/Tokyo"),
+    ).toBe("Mon 30 Nov");
+    // The due form is the date form plus the time.
+    expect(formatScheduleDue(winter, "UTC")).toBe(
+      `${formatScheduleDate(winter, "UTC")} 14:45`,
+    );
+  });
+
   test("an absolute instant carries its year, zone and UTC offset", () => {
     expect(formatScheduleInstant(winter, "Europe/Berlin")).toBe(
       "Wed 25 Nov 2026 15:45 Europe/Berlin (UTC+01:00)",
@@ -524,5 +545,120 @@ describe("schedule time formatting", () => {
     expect(
       formatScheduleInstant(Date.UTC(2026, 2, 29, 1, 0), "Europe/Berlin"),
     ).toBe("Sun 29 Mar 2026 03:00 Europe/Berlin (UTC+02:00)");
+  });
+});
+
+describe("new-session target model", () => {
+  const persona = {
+    kind: "newSession",
+    agentType: "assistant",
+    projectId: "pandeck",
+    runtime: { provider: "openai", modelId: "gpt-5.5", thinkingLevel: "low" },
+  };
+
+  test("the refusal and interrupted-start texts are the approved wording", () => {
+    expect(SCHEDULE_DEVELOPER_TARGET_REFUSAL).toBe(
+      "New-session Schedules can't start developer sessions yet. For developer work, put the Schedule on an existing session.",
+    );
+    expect(SCHEDULE_INTERRUPTED_START_REASON).toBe(
+      "Interrupted while starting the new session. The scheduled prompt was not sent.",
+    );
+  });
+
+  test("an existing-session target needs a session id", () => {
+    expect(scheduleTargetShapeError({ kind: "session", sessionId: "s1" })).toBe(
+      null,
+    );
+    expect(scheduleTargetShapeError({ kind: "session", sessionId: " " })).toBe(
+      "target.sessionId must be a non-empty string",
+    );
+    expect(scheduleTargetShapeError({ kind: "worktree" })).toBe(
+      "target.kind must be session or newSession",
+    );
+    expect(scheduleTargetShapeError(null)).toBe("target must be an object");
+  });
+
+  test("developer is refused with the shared text; every other persona passes the shape check", () => {
+    for (const agentType of AGENT_TYPE_IDS) {
+      const error = scheduleTargetShapeError({ ...persona, agentType });
+      if (agentType === "developer")
+        expect(error).toBe(SCHEDULE_DEVELOPER_TARGET_REFUSAL);
+      else expect(error, agentType).toBe(null);
+    }
+    expect(
+      scheduleTargetShapeError({
+        ...persona,
+        agentType: "developer",
+        agent: "reviewer",
+        runtime: {},
+      }),
+    ).toBe(SCHEDULE_DEVELOPER_TARGET_REFUSAL);
+    expect(scheduleTargetShapeError({ ...persona, agentType: "coder" })).toBe(
+      "target.agentType must be a persona",
+    );
+  });
+
+  test("a persona target needs the complete runtime; a definition target overrides any part", () => {
+    expect(
+      scheduleTargetShapeError({
+        ...persona,
+        runtime: { provider: "openai", modelId: "gpt-5.5" },
+      }),
+    ).toBe(
+      "target.runtime needs provider, modelId and thinkingLevel without target.agent",
+    );
+    expect(
+      scheduleTargetShapeError({
+        ...persona,
+        runtime: { thinkingLevel: "low" },
+      }),
+    ).toBe(
+      "target.runtime needs provider, modelId and thinkingLevel without target.agent",
+    );
+    const definition = { ...persona, agent: "roadmap", runtime: {} };
+    expect(scheduleTargetShapeError(definition)).toBe(null);
+    expect(
+      scheduleTargetShapeError({
+        ...definition,
+        runtime: { thinkingLevel: "high", credentialProfileId: "cp_1" },
+      }),
+    ).toBe(null);
+  });
+
+  test("the model pair travels together and every field has its shape", () => {
+    expect(
+      scheduleTargetShapeError({
+        ...persona,
+        agent: "roadmap",
+        runtime: { modelId: "gpt-5.5" },
+      }),
+    ).toBe(
+      "target.runtime.provider and target.runtime.modelId must be set together",
+    );
+    expect(
+      scheduleTargetShapeError({
+        ...persona,
+        runtime: { ...persona.runtime, thinkingLevel: "extreme" },
+      }),
+    ).toBe("target.runtime.thinkingLevel must be a thinking level");
+    expect(
+      scheduleTargetShapeError({
+        ...persona,
+        runtime: { ...persona.runtime, credentialProfileId: "" },
+      }),
+    ).toBe("target.runtime.credentialProfileId must be a non-empty string");
+    expect(scheduleTargetShapeError({ ...persona, runtime: [] })).toBe(
+      "target.runtime must be an object",
+    );
+    expect(scheduleTargetShapeError({ ...persona, projectId: "" })).toBe(
+      "target.projectId must be a non-empty string",
+    );
+    expect(scheduleTargetShapeError({ ...persona, taskId: 7 })).toBe(
+      "target.taskId must be a non-empty string",
+    );
+    expect(scheduleTargetShapeError({ ...persona, agent: "" })).toBe(
+      "target.agent must be a non-empty string",
+    );
+    expect(scheduleTargetShapeError({ ...persona, taskId: "1501" })).toBe(null);
   });
 });

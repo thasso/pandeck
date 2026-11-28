@@ -22,7 +22,10 @@
  * lane, boot recovery and the store's admission-aware ends, and is registered
  * when this module loads.
  */
-import { formatScheduleDue } from "@assistant/shared/schedules";
+import {
+  formatScheduleDue,
+  scheduleTargetSessionId,
+} from "@assistant/shared/schedules";
 import {
   scheduleStore,
   type ScheduleAdmissionEvidence,
@@ -95,7 +98,10 @@ export function scheduledAppendRecordedForTests(occurrenceId: string): boolean {
 export function resolveScheduledAdmission(
   occurrence: ScheduleOccurrenceRecord,
 ): ScheduleAdmissionEvidence {
-  const sessionId = occurrence.target.sessionId;
+  // A new-session occurrence's session is the one it started, once known.
+  const sessionId =
+    scheduleTargetSessionId(occurrence.target) ?? occurrence.sessionId;
+  if (sessionId === undefined) return { kind: "absent" };
   try {
     if (appendedInProcess.has(occurrence.id))
       return { kind: "present", sessionId };
@@ -390,7 +396,9 @@ export function recoverScheduledPromptsOnBoot(
   const targets = new Set(
     scheduleStore
       .claimedOccurrences()
-      .map((occurrence) => occurrence.target.sessionId),
+      .flatMap(
+        (occurrence) => scheduleTargetSessionId(occurrence.target) ?? [],
+      ),
   );
   for (const target of targets) offer(target);
 }

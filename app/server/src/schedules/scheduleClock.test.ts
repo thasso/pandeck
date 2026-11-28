@@ -228,6 +228,28 @@ describe("arming", () => {
       sessionId: "frozen-target",
     });
   });
+
+  it("claims a new-session occurrence but wakes no session lane with it", () => {
+    const schedule = scheduleStore.create(
+      input({
+        target: {
+          kind: "newSession",
+          agentType: "assistant",
+          projectId: "pandeck",
+          runtime: {
+            provider: "openai",
+            modelId: "gpt-5.5",
+            thinkingLevel: "low",
+          },
+        },
+      }),
+      DEC1 - MINUTE,
+    );
+    const h = started(harness(DEC1 - MINUTE));
+    h.advanceTo(DEC1);
+    assert.deepEqual(states(schedule.id), ["2026-12-01T09:00:00.000Z claimed"]);
+    assert.deepEqual(h.claims, []);
+  });
 });
 
 describe("late and missed", () => {

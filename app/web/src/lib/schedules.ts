@@ -12,6 +12,7 @@ import {
   SCHEDULE_WEEKDAYS,
   formatScheduleDue,
   scheduleTimingError,
+  scheduleTargetSessionId,
   scheduleTimingFutureError,
   scheduleTimingsEqual,
   type ScheduleOccurrenceSummary,
@@ -232,7 +233,7 @@ export function scheduleDraftPatch(
   }
   if (
     draft.targetSessionId !== undefined &&
-    draft.targetSessionId !== stored.target.sessionId
+    draft.targetSessionId !== scheduleTargetSessionId(stored.target)
   )
     patch.targetSessionId = draft.targetSessionId;
   return patch;

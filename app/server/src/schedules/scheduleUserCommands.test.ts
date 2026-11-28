@@ -247,6 +247,39 @@ describe("updateScheduleAsUser", () => {
   });
 
   describe("target scope (U4)", () => {
+    it("never moves a new-session Schedule to an existing session", () => {
+      const s = scheduleStore.create(
+        {
+          name: "Roadmap update",
+          prompt: "Update the roadmap",
+          timing: DAILY_0900,
+          target: {
+            kind: "newSession",
+            agentType: "assistant",
+            projectId: "pandeck",
+            runtime: {
+              provider: "openai",
+              modelId: "gpt-5.5",
+              thinkingLevel: "low",
+            },
+          },
+          createdBy: USER,
+        },
+        local(1, "08:00"),
+      );
+      const before = snapshot(s.id);
+      assert.throws(
+        () =>
+          updateScheduleAsUser(
+            s.id,
+            { targetSessionId: visibleSession() },
+            local(1, "08:30"),
+          ),
+        /starts a new session/,
+      );
+      assert.deepEqual(snapshot(s.id), before);
+    });
+
     it("T1 keeps an archived current target on a prompt-only edit, unchecked", () => {
       const s = agentSchedule();
       sessionStore.setArchived(agent, true);
@@ -255,7 +288,10 @@ describe("updateScheduleAsUser", () => {
         { prompt: "New", targetSessionId: agent },
         local(1, "08:30"),
       );
-      assert.equal(saved.item.target.sessionId, agent);
+      assert.deepEqual(saved.item.target, {
+        kind: "session",
+        sessionId: agent,
+      });
     });
 
     it("T2 accepts another archived session", () => {
@@ -267,7 +303,10 @@ describe("updateScheduleAsUser", () => {
         { targetSessionId: other },
         local(1, "08:30"),
       );
-      assert.equal(saved.item.target.sessionId, other);
+      assert.deepEqual(saved.item.target, {
+        kind: "session",
+        sessionId: other,
+      });
     });
 
     it("T3 refuses a deleted session", () => {
@@ -402,7 +441,10 @@ describe("updateScheduleAsUser", () => {
           { targetSessionId: legacy },
           local(1, "08:30"),
         );
-        assert.equal(saved.item.target.sessionId, legacy);
+        assert.deepEqual(saved.item.target, {
+          kind: "session",
+          sessionId: legacy,
+        });
       } finally {
         if (previous) permanentAssistantStore.setSessionId(previous);
       }
