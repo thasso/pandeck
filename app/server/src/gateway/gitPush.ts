@@ -240,16 +240,20 @@ export function pushTicketFor(
 // --- refusals -----------------------------------------------------------
 
 /**
- * Status and fixed text, after the marker; the ticket's 401 has none (git
- * answers it with the ticket from its credential helper). No text names a
- * request or upstream string.
+ * Status and fixed text, after the marker. The ticket's 401 keeps its Basic
+ * challenge, which git answers from its credential helper (D10: a fixed
+ * marker body, not v02's empty one). No text names a request or upstream
+ * string.
  */
 const REFUSALS = {
   origin: [403, "Requests from a browser are refused."],
   "not-push": [403, "This route serves git push to github.com only."],
   "content-type": [415, "This route serves git push to github.com only."],
   "bad-request": [400, "This route serves git push to github.com only."],
-  ticket: [401, ""],
+  ticket: [
+    401,
+    "This push needs a ticket from the relay's git credential helper.",
+  ],
   busy: [503, "Too many pushes from this machine at once; try again."],
   "too-large": [413, "The push is larger than the gateway's 512 MiB limit."],
   "not-connected": [
@@ -289,13 +293,12 @@ export type GitPushRefusal = keyof typeof REFUSALS;
 
 /**
  * A refusal's status and its `text/plain` body: the marker, the fixed text
- * and a newline, which git prints as `remote: <line>` on info/refs; empty
- * for the ticket's 401.
+ * and a newline, which git prints as `remote: <line>` on info/refs.
  */
 export function gitPushRefusal(code: GitPushRefusal): {
   status: number;
   body: string;
 } {
   const [status, text] = REFUSALS[code];
-  return { status, body: text ? `${GATEWAY_REFUSAL_MARKER} ${text}\n` : "" };
+  return { status, body: `${GATEWAY_REFUSAL_MARKER} ${text}\n` };
 }

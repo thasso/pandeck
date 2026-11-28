@@ -68,6 +68,7 @@ import {
   startClientListener,
   type ModelDeadlines,
 } from "./clientListener.ts";
+import { PUSH_ALPN } from "./gitPushRoute.ts";
 import { LeaseTable } from "./leases.ts";
 import { UserOperationRefusal } from "./userOperations.ts";
 import { ProfileRegistry } from "./profiles.ts";
@@ -1239,6 +1240,9 @@ async function listenerWith(
       forwarder: () => ({
         handleRequest: (_req, res) => res.end(),
         observeLocal: () => ({ refuse: () => {} }),
+        observeRaw: () => {
+          throw new Error("no push route in this test");
+        },
         refuseConnect: (_req, socket) => socket.destroy(),
       }),
       log: (line) => logs?.push(line),
@@ -4071,4 +4075,179 @@ test("git.credential: a call whose connection ended keeps its slot until the vau
   assert.equal(vault.githubCalls.length, 9);
   for (const release of vault.githubReleases.splice(0)) release();
   await Promise.all(held);
+});
+
+// --- git push ALPN on the model port (Task-1447 M2, V2 L-alpn) --------------
+
+const PUSH_INFO =
+  "GET /github-git/fake-owner/fake-repo.git/info/refs?service=git-receive-pack HTTP/1.1\r\nhost: edge\r\n\r\n";
+
+/** A raw mutual-TLS model-port connection offering `alpn` (none if empty). */
+async function dialAlpn(
+  gateway: RunningGateway,
+  identity: Identity,
+  alpn: string[],
+): Promise<{
+  socket: tls.TLSSocket;
+  text: () => string;
+  closed: Promise<void>;
+  /** The edge's session ticket: its connection check has run (TLS 1.3). */
+  ticketed: Promise<unknown>;
+}> {
+  const socket = tls.connect({
+    host: "127.0.0.1",
+    port: gateway.clients!.modelPort,
+    ca: gateway.clients!.caPem,
+    key: identity.key,
+    cert: identity.cert,
+    ...(alpn.length ? { ALPNProtocols: alpn } : {}),
+  });
+  open.push({ close: () => socket.destroy() });
+  const ticketed = new Promise((resolve) => socket.once("session", resolve));
+  let text = "";
+  socket.on("data", (chunk: Buffer) => (text += chunk.toString("latin1")));
+  const closed = new Promise<void>((resolve) =>
+    socket.once("close", () => resolve()),
+  );
+  await within(
+    new Promise<void>((resolve, reject) => {
+      socket.once("secureConnect", resolve);
+      socket.once("error", reject);
+    }),
+    5_000,
+    "model-port handshake",
+  );
+  socket.on("error", () => {});
+  return { socket, text: () => text, closed, ticketed };
+}
+
+const pushPaths = (logs: string[]) =>
+  logs.filter((line) => line.includes(" via=gateway"));
+
+test("L-alpn: pandeck-push/1 reaches the push route; no ALPN and http/1.1 keep serving /v1 on a kept-alive connection; the client port offers no ALPN", async () => {
+  const logs: string[] = [];
+  const gateway = await gatewayWithClients(undefined, logs);
+  const identity = await enroll(gateway);
+  const { token } = await grant(await dialClient(gateway, identity));
+
+  const push = await dialAlpn(gateway, identity, [PUSH_ALPN]);
+  assert.equal(push.socket.alpnProtocol, PUSH_ALPN);
+  push.socket.write(PUSH_INFO);
+  await push.closed;
+  const answer = push.text();
+  assert.match(answer, /^HTTP\/1\.1 401 /);
+  assert.match(
+    answer,
+    /\r\nwww-authenticate: Basic realm="Pandeck gateway push"\r\n/,
+  );
+  assert.match(answer, /\r\nconnection: close\r\n/);
+
+  for (const alpn of [[], ["http/1.1"]]) {
+    const model = await dialAlpn(gateway, identity, alpn);
+    assert.equal(model.socket.alpnProtocol, alpn.length ? "http/1.1" : false);
+    model.socket.write(fullRequest(token, '{"model":"fixture"}'));
+    await vi.waitFor(() => assert.match(model.text(), /^HTTP\/1\.1 200 /));
+    const first = model.text().length;
+    model.socket.write(fullRequest(token, '{"model":"fixture"}'));
+    await vi.waitFor(() =>
+      assert.match(model.text().slice(first), /^HTTP\/1\.1 200 /),
+    );
+    assert.ok(!model.socket.destroyed, "kept alive");
+  }
+
+  // The client port: no ALPN offered, so a client asking gets none.
+  const client = tls.connect({
+    host: "127.0.0.1",
+    port: gateway.clients!.clientPort,
+    ca: gateway.clients!.caPem,
+    key: identity.key,
+    cert: identity.cert,
+    ALPNProtocols: [PUSH_ALPN, "http/1.1"],
+  });
+  open.push({ close: () => client.destroy() });
+  await new Promise<void>((resolve, reject) => {
+    client.once("secureConnect", resolve);
+    client.once("error", reject);
+  });
+  assert.equal(client.alpnProtocol, false);
+
+  const lines = pushPaths(logs);
+  assert.ok(lines.some((line) => line.includes("/github-git/info-refs")));
+  for (const line of logs) assert.doesNotMatch(line, /fake-owner|fake-repo/);
+});
+
+test("L-alpn: an h2-only client either fails the handshake or gets no protocol and is served as HTTP/1.1, never pushed", async () => {
+  const gateway = await gatewayWithClients();
+  const identity = await enroll(gateway);
+  const { token } = await grant(await dialClient(gateway, identity));
+  const outcome = await dialAlpn(gateway, identity, ["h2"]).then(
+    (model) => model,
+    (err: NodeJS.ErrnoException) => err,
+  );
+  if (outcome instanceof Error) {
+    assert.match(
+      String(outcome.code ?? outcome.message),
+      /ALPN|NO_APPLICATION_PROTOCOL|alert/i,
+    );
+    return;
+  }
+  assert.equal(outcome.socket.alpnProtocol, false);
+  outcome.socket.write(fullRequest(token, '{"model":"fixture"}'));
+  await vi.waitFor(() => assert.match(outcome.text(), /^HTTP\/1\.1 200 /));
+});
+
+test("L-alpn: /github-git/ over the HTTP parser is not-push with only the fixed path shown", async () => {
+  const logs: string[] = [];
+  const gateway = await gatewayWithClients(undefined, logs);
+  const identity = await enroll(gateway);
+  const model = await dialAlpn(gateway, identity, ["http/1.1"]);
+  model.socket.write(PUSH_INFO);
+  await vi.waitFor(() => assert.match(model.text(), /^HTTP\/1\.1 403 /));
+  assert.match(model.text(), /serves git push to github\.com only/);
+  const lines = pushPaths(logs);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0]!, /GET "?\/github-git\/info-refs"? /);
+  for (const line of logs)
+    assert.doesNotMatch(line, /fake-owner|fake-repo|service=/);
+});
+
+test("L-alpn: a client revoked elsewhere after the push handshake gets forbidden at its head with the fixed path; this edge's revoke cuts it; revoked before connecting, no request is read", async () => {
+  const logs: string[] = [];
+  const gateway = await gatewayWithClients(undefined, logs);
+  const identity = await enroll(gateway);
+  // This edge's own revoke destroys the open push connection at once.
+  const cut = await dialAlpn(gateway, await enroll(gateway, "u2"), [PUSH_ALPN]);
+  const other = [...gateway.clients!.registry.clients()].find(
+    (client) => client.userId === "u2",
+  )!;
+  await within(cut.ticketed, 2_000, "session ticket");
+  gateway.clients!.registry.revoke(other.id);
+  await cut.closed;
+  assert.equal(cut.text(), "");
+  // Revoked by another registry instance (the admin CLI) between the
+  // handshake and the head: the head's admission recheck refuses it.
+  const push = await dialAlpn(gateway, identity, [PUSH_ALPN]);
+  // TLS 1.3: the client's secureConnect precedes the edge's connection
+  // check; the session ticket the edge sends with it says it has run.
+  await within(push.ticketed, 2_000, "session ticket");
+  new ClientRegistry(stateDirs.get(gateway)!).revoke(identity.clientId);
+  push.socket.write(PUSH_INFO);
+  await push.closed;
+  assert.match(push.text(), /^HTTP\/1\.1 403 /);
+  assert.match(push.text(), /\r\nconnection: close\r\n/);
+  const lines = pushPaths(logs);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0]!, /GET "?\/github-git\/info-refs"? .*outcome=refused/);
+  for (const line of logs) assert.doesNotMatch(line, /fake-owner|fake-repo/);
+
+  // Revoked before connecting: refused at the connection, no request read.
+  const late = await dialAlpn(gateway, identity, [PUSH_ALPN]).catch(
+    () => undefined,
+  );
+  if (late) {
+    late.socket.write(PUSH_INFO);
+    await late.closed;
+    assert.equal(late.text(), "");
+  }
+  assert.equal(pushPaths(logs).length, 1);
 });

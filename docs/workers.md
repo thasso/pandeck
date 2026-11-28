@@ -3751,6 +3751,34 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   `client <id> git.pushTicket: ok` or `: <code>`, never the host, path or
   ticket.
 
+- **Git push route** (Task-1447 M2; `gateway/gitPushRoute.ts`, framing in the
+  import-free `gateway/gitPushFraming.ts`). The model port alone offers ALPN
+  `pandeck-push/1` next to `http/1.1`; a connection that negotiates it goes to
+  the raw handler, every other one (no ALPN, `http/1.1`, or none agreed) to the
+  model parser as before, where a `/github-git/` target answers the marked 403
+  `not-push`. One request per connection, every answer with `connection: close`;
+  bytes after the message end are drained, never sent. The head's admission is
+  rechecked (a client revoked since the handshake gets the forbidden refusal),
+  then shape, `Expect` (only `100-continue`, which the edge answers once GitHub
+  is connected; else 417), origin, target, content type, ticket, slots (4 per
+  client, 16 per edge), declared length and vault. A missing or wrong ticket
+  answers 401 with `www-authenticate: Basic realm="Pandeck gateway push"` and a
+  marked text/plain body (D10), so git asks its credential helper again. GitHub
+  gets a fresh TLS connection to `github.com` with the validated path, an
+  allowlist of fields, the framing field as received and the user's token per
+  request; its answer comes back byte for byte with an allowlisted head, except
+  a 401, 3xx or info/refs refusal, which become marked local refusals. Raw
+  sockets pipe through bounded Transforms that only track framing, never read
+  pack content. An answer is whole when its last byte's write completes (a
+  close-delimited one at GitHub's EOF, by the edge's FIN); then git's upload
+  drains until its message end, its FIN or 2 s, and the edge ends. GitHub's
+  answer wins over the 512 MiB cap for 250 ms plus one I/O turn, else 413.
+  Timers: head 60 s, body 300 s, no progress on either socket 120 s, total 15
+  min; 504 before an answer, else both sockets go. A framed answer cut short
+  destroys git's socket. The slot frees once both sockets closed. Each push is
+  one request record under a fixed path (`/github-git/info-refs`,
+  `/receive-pack` or `/other`); its log line adds `upstreamConnectMs=<ms|-1>`.
+
 - **Pandeck in client mode** (`remoteIntegrations.ts`, installed by
   `gatewayClientLink.ts`): Settings → Jira sends a newly entered token with the
   email and `JIRA_HOST` through `integrations.set`, a clear through

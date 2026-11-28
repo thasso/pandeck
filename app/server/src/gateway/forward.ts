@@ -127,7 +127,7 @@ interface ForwarderDeps {
    * absent on the loopback listener. A lease is spent only by its own client,
    * and a client's lease only on that port.
    */
-  clientOf?: (req: http.IncomingMessage) => string | undefined;
+  clientOf?: (req: TraceRequest) => string | undefined;
   /**
    * The machine path, on a client's port only: non-lease requests are served
    * from the client's user's pool.
@@ -164,6 +164,38 @@ export interface AdmittedClient {
 export interface LocalAnswer {
   /** Marks the answer a local refusal, `reason` a fixed code. */
   refuse(reason: string): void;
+}
+
+/**
+ * What a request's trace reads of it, and nothing more: the git push route
+ * (`gitPushRoute.ts`) supplies these from its raw head.
+ */
+export interface TraceRequest {
+  url?: string | undefined;
+  method?: string | undefined;
+  rawHeaders: string[];
+  headers: { authorization?: string | undefined };
+  socket: http.IncomingMessage["socket"];
+}
+
+/**
+ * A raw push request being observed (`observeRaw`): one line and record,
+ * written once, at `complete` (the answer is whole) or `failed`.
+ */
+export interface RawObservation {
+  /** The status git was sent. */
+  status(code: number): void;
+  /** Marks the answer a local refusal, `reason` a fixed code. */
+  refuse(reason: string): void;
+  /** Request payload forwarded upstream; drained bytes are not counted. */
+  countRequest(bytes: number): void;
+  /** Response bytes after the head, as sent to git. */
+  countResponse(bytes: number): void;
+  /** Shown on the line only, never recorded. */
+  upstreamConnectMs(ms: number): void;
+  complete(): void;
+  /** Closed before whole, with a fixed reason. */
+  failed(reason: string): void;
 }
 
 /** A body chunk's length as `write` and `end` take it, else 0. */
@@ -327,6 +359,8 @@ interface Trace {
   responseBytes: number;
   /** Whether `end` already took effect. */
   readonly ended: boolean;
+  /** Appended to the line only, never to the record: fixed fields. */
+  lineExtra?: string;
   /** Holds a completed answer until its forwarded upload has finished. */
   waitForUpload(): () => void;
   /** A completed answer, pending the upload if one is still in flight. */
@@ -499,7 +533,14 @@ export function createForwarder(deps: ForwarderDeps): {
     req: http.IncomingMessage,
     res: http.ServerResponse,
     admitted?: AdmittedClient,
+    /** The fixed path shown instead of the target (`gitPush.ts`). */
+    shownPath?: string,
   ) => LocalAnswer;
+  observeRaw: (
+    req: TraceRequest,
+    admitted: AdmittedClient | undefined,
+    shownPath: string,
+  ) => RawObservation;
 } {
   const { leases, log, agent, httpAgent, compat, stats } = deps;
   const loggedClients = new Set<string>();
@@ -530,7 +571,7 @@ export function createForwarder(deps: ForwarderDeps): {
    * session key's hash prefix, never a value.
    */
   function startTrace(
-    req: http.IncomingMessage,
+    req: TraceRequest,
     route: Route | undefined,
     admitted: AdmittedClient | undefined,
     /** The path to show instead, already without query, fragment or userinfo. */
@@ -641,7 +682,7 @@ export function createForwarder(deps: ForwarderDeps): {
         : admitted?.rid
           ? ` rid=${admitted.rid}`
           : "";
-      const line = `${route?.upstream.provider ?? "-"} ${req.method} ${quoted(pathname, LOGGED_PATH_CHARS)}${client}${lease} ${ending.text} ${durationMs}ms outcome=${ending.outcome} via=gateway${rid}`;
+      const line = `${route?.upstream.provider ?? "-"} ${req.method} ${quoted(pathname, LOGGED_PATH_CHARS)}${client}${lease} ${ending.text} ${durationMs}ms outcome=${ending.outcome} via=gateway${rid}${trace.lineExtra ?? ""}`;
       if (!requests || !admitted || !credential) return log(line);
       const entry: RequestEntry = {
         userId: admitted.userId,
@@ -1351,8 +1392,8 @@ export function createForwarder(deps: ForwarderDeps): {
      * status null before headers: `aborted` when the handler destroyed it,
      * else `client-closed`. A completed gate's `refuse` wins over its status.
      */
-    observeLocal(req, res, admitted) {
-      const trace = startTrace(req, undefined, admitted);
+    observeLocal(req, res, admitted, shownPath) {
+      const trace = startTrace(req, undefined, admitted, shownPath);
       let refused: string | undefined;
       let destroyedHere = false;
       // A gate refuses before the body is read: what Node discards after
@@ -1402,6 +1443,55 @@ export function createForwarder(deps: ForwarderDeps): {
       return {
         refuse(reason) {
           refused = reason;
+        },
+      };
+    },
+
+    /**
+     * A git push connection the raw handler answers (`gitPushRoute.ts`):
+     * classed as `observeLocal`'s answers are, its refusal's code winning,
+     * and failed when it closed before whole. The line carries
+     * `upstreamConnectMs`, -1 until an upstream connected.
+     */
+    observeRaw(req, admitted, shownPath) {
+      const trace = startTrace(req, undefined, admitted, shownPath);
+      trace.lineExtra = " upstreamConnectMs=-1";
+      let refused: string | undefined;
+      let status: number | null = null;
+      return {
+        status(code) {
+          status = code;
+          trace.status = code;
+        },
+        refuse(reason) {
+          refused = reason;
+        },
+        countRequest(bytes) {
+          trace.requestBytes += bytes;
+        },
+        countResponse(bytes) {
+          trace.responseBytes += bytes;
+        },
+        upstreamConnectMs(ms) {
+          trace.lineExtra = ` upstreamConnectMs=${ms}`;
+        },
+        complete() {
+          if (refused === undefined)
+            return trace.end(answerEnding(status ?? 500));
+          trace.end({
+            text: `refused ${refused} ${status ?? "-"}`,
+            outcome: "refused",
+            status,
+            reason: refused,
+          });
+        },
+        failed(reason) {
+          trace.end({
+            text: reason === "client-closed" ? "client closed" : reason,
+            outcome: "failed",
+            status,
+            reason,
+          });
         },
       };
     },

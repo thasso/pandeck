@@ -170,7 +170,7 @@ test("E-ticket: a minted ticket matches the shape the relay accepts; the sweep f
   assert.notEqual(tickets.mint("c2", "o", "r").ticket, fresh);
 });
 
-test("E-map: every refusal has its status and the marked fixed text; the ticket's 401 has no body", () => {
+test("E-map: every refusal has its status and the marked fixed text, the ticket's 401 included (D10)", () => {
   const expected: Record<GitPushRefusal, number> = {
     origin: 403,
     "not-push": 403,
@@ -196,10 +196,6 @@ test("E-map: every refusal has its status and the marked fixed text; the ticket'
   ][]) {
     const refusal = gitPushRefusal(code);
     assert.equal(refusal.status, status, code);
-    if (code === "ticket") {
-      assert.equal(refusal.body, "", code);
-      continue;
-    }
     assert.match(
       refusal.body,
       new RegExp(`^${GATEWAY_REFUSAL_MARKER} [^\\n]+\\.\\n$`),

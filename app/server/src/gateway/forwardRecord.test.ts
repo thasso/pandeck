@@ -4,6 +4,7 @@
  * and a listener answer the test writes, over real sockets.
  */
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -51,6 +52,7 @@ interface Rig {
   upstreamConnections: () => number;
   /** Fresh selections made and released, and the order of both. */
   fresh: { acquired: number; released: number; events: string[] };
+  forwarder: ReturnType<typeof createForwarder>;
 }
 
 async function listen(server: net.Server): Promise<number> {
@@ -208,6 +210,7 @@ async function rig(
     upstreamConnections: () => connections,
     selections: () => selections,
     fresh,
+    forwarder,
   };
 }
 
@@ -1021,4 +1024,58 @@ test("a model run or a session key is pinned, never fresh", async () => {
   for (const request of [run, keyed, count, mcp]) request.destroy();
   await vi.waitFor(() => assert.equal(r.entries.length, 4));
   assert.equal(r.fresh.released, 2);
+});
+
+test("observeRaw: a push is recorded and logged under its fixed path only, upstreamConnectMs on the line, never the target or authorization", async () => {
+  const r = await rig();
+  const authorization = `Basic ${Buffer.from(`pandeck-push:${randomUUID()}`).toString("base64")}`;
+  const socket = new net.Socket();
+  const request = (url: string) => ({
+    url,
+    method: "POST",
+    rawHeaders: ["Authorization", authorization, "Host", "edge"],
+    headers: { authorization },
+    socket,
+  });
+  const shown = "/github-git/receive-pack";
+  const pushed = r.forwarder.observeRaw(request(shown), ADMITTED, shown);
+  pushed.upstreamConnectMs(37);
+  pushed.status(200);
+  pushed.countRequest(1000);
+  pushed.countResponse(4);
+  pushed.complete();
+  const refused = r.forwarder.observeRaw(request(shown), ADMITTED, shown);
+  refused.status(401);
+  refused.refuse("git-push-ticket");
+  refused.complete();
+  const gone = r.forwarder.observeRaw(
+    request("/github-git/info-refs"),
+    ADMITTED,
+    "/github-git/info-refs",
+  );
+  gone.failed("client-closed");
+  await vi.waitFor(() => assert.equal(r.entries.length, 3));
+  const lines = r.lines.filter((line) => line.includes(" via=gateway"));
+  assert.equal(lines.length, 3);
+  assert.match(
+    lines[0]!,
+    /POST "\/github-git\/receive-pack" .* 200 \d+ms outcome=forwarded via=gateway upstreamConnectMs=37$/,
+  );
+  assert.match(
+    lines[1]!,
+    /refused git-push-ticket 401 .*outcome=refused via=gateway upstreamConnectMs=-1$/,
+  );
+  assert.match(
+    lines[2]!,
+    /POST "\/github-git\/info-refs" .*client closed .*outcome=failed via=gateway upstreamConnectMs=-1$/,
+  );
+  const [ok, no, closed] = r.entries;
+  assert.equal(ok!.outcome, "forwarded");
+  assert.equal(no!.outcome, "refused");
+  assert.equal(no!.reason, "git-push-ticket");
+  assert.equal(closed!.outcome, "failed");
+  const all = JSON.stringify([r.entries, r.lines]);
+  assert.ok(!all.includes(authorization.slice(6)), "no authorization");
+  assert.doesNotMatch(JSON.stringify(r.entries), /upstreamConnectMs/);
+  socket.destroy();
 });

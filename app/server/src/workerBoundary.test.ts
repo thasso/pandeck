@@ -572,6 +572,9 @@ const GATEWAY_EDGE = [
   "gitCredential",
   // The model port's git push route and its tickets (Task-1447).
   "gitPush",
+  // Its import-free head and framing parsers, and its raw handler.
+  "gitPushFraming",
+  "gitPushRoute",
   "leases",
   "logins",
   // Machine pools: a client's harness sessions pinned to accounts (Task-1424).
