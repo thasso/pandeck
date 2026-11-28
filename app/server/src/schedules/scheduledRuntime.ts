@@ -61,15 +61,15 @@ import { accountModelOptions } from "../peerSpawnRuntimes.ts";
 export class ScheduledRuntimeRefusedError extends Error {}
 
 /**
- * A definition whose persona is not the frozen one: first-send's refusal,
- * reused verbatim (pending a ruling on its wording, design-m3c).
+ * A definition whose persona is not the frozen one. User-approved wording
+ * (Task 1501); first-send keeps its own text.
  */
 export function personaMismatchRefusal(
   name: string,
   persona: string,
   agentType: string,
 ): string {
-  return `Agent "${name}" runs as the ${persona} persona, not ${agentType}. It is no longer picked: send again for a plain ${agentType} session, or pick it on a new session.`;
+  return `Agent "${name}" now runs as the ${persona} persona instead of ${agentType}. Pick the agent again on the Schedule to start it.`;
 }
 
 /** The outside state this module reads besides the spawn resolver; for tests. */
@@ -316,11 +316,12 @@ async function personaRuntime(
     if (!picked.profileId || picked.degraded !== undefined)
       throw new ScheduledRuntimeRefusedError(
         // The Automatic check of an approved peer runtime, which is the
-        // same exact triple (`peerSpawnRuntimes.ts`).
+        // same exact triple (`peerSpawnRuntimes.ts`); the no-account
+        // fallbacks are the Schedule's own user-approved wording (Task 1501).
         peerRuntimeUnavailableReason(runtime, await sources.accountOptions()) ??
           (requiresEnterprise
-            ? "This session requires an enterprise account, but no enabled enterprise account is available for this peer runtime."
-            : "No enabled account is available for this peer runtime."),
+            ? "This Schedule requires an enterprise account, but no enabled enterprise account is available for its runtime."
+            : "No enabled account is available for this Schedule's runtime."),
       );
     profileId = picked.profileId;
     assertEnterpriseAccount(profileId, requiresEnterprise);

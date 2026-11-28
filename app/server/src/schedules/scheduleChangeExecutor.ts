@@ -72,20 +72,14 @@ const FIELD_ORDER: readonly ScheduleChangeField[] = [
 ];
 
 /**
- * PENDING USER COPY: NOT APPROVED. Every user-visible text this executor adds
- * that has no exact existing counterpart, staged here for the user's wording
- * decision (Task 1501). No production module imports this executor, and none
- * may until that decision lands, so none of these texts can reach a user.
- * Reused existing texts stay at their call sites, verbatim.
+ * USER-APPROVED COPY (Task 1501): the spawn card's account and model refusals
+ * without the skip clause, since this card has no skip.
  */
-const PENDING_USER_COPY = {
-  /** The spawn card's `accountUnavailable`, trimmed: this card has no skip. */
+const APPROVED_COPY = {
   accountUnavailable: (name: string) =>
     `The account for "${name}" is not enabled — pick another one.`,
-  /** The spawn card's `notEnterprise`, trimmed: this card has no skip. */
   notEnterprise: (name: string) =>
     `The account for "${name}" is not marked as enterprise — pick an enterprise account.`,
-  /** The spawn card's `modelUnavailable`, trimmed: this card has no skip. */
   modelUnavailable: (
     account: string,
     provider: string,
@@ -93,6 +87,16 @@ const PENDING_USER_COPY = {
     name: string,
   ) =>
     `"${account}" no longer offers ${provider}/${modelId} — pick another model for "${name}".`,
+} as const;
+
+/**
+ * PENDING USER COPY: NOT APPROVED. The user-visible texts this executor adds
+ * that have no exact existing counterpart, staged for the user's wording
+ * decision (Task 1501). No production module imports this executor, and none
+ * may until these are approved, so none of them can reach a user. Reused
+ * existing texts stay at their call sites, verbatim.
+ */
+const PENDING_USER_COPY = {
   /** An auto-approved row that now needs the user's click. */
   needsTheUser:
     "This change now needs the user's own approval; propose it again.",
@@ -287,7 +291,7 @@ function assertTiming(item: Item, nowMs: number): void {
  * (stored OR captured). A pin is settled exactly — never substituted, the
  * exact effort or a refusal. The effort and provider texts are reused verbatim
  * (the runtime's and the spawn card's); the three skip-free account and model
- * texts are pending copy.
+ * texts are user-approved.
  */
 async function runtimePreviewOf(
   item: Item,
@@ -316,13 +320,13 @@ async function runtimePreviewOf(
         effortUnsupported: (_account, modelName) =>
           `${modelName} does not support ${runtime.thinkingLevel} thinking.`,
         refusals: {
-          accountUnavailable: () => PENDING_USER_COPY.accountUnavailable(title),
-          notEnterprise: () => PENDING_USER_COPY.notEnterprise(title),
+          accountUnavailable: () => APPROVED_COPY.accountUnavailable(title),
+          notEnterprise: () => APPROVED_COPY.notEnterprise(title),
           // The spawn card's text, verbatim: it never offered a skip.
           providerUnsupported: (account) =>
             `"${account}" cannot run ${runtime.provider} models — pick a matching account for "${title}".`,
           modelUnavailable: (account) =>
-            PENDING_USER_COPY.modelUnavailable(
+            APPROVED_COPY.modelUnavailable(
               account,
               runtime.provider,
               runtime.modelId,

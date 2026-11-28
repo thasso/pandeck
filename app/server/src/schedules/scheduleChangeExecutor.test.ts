@@ -1027,7 +1027,7 @@ function onAccountRead(n: number, act: () => void): void {
   };
 }
 
-describe("pending copy (not approved), matched exactly", () => {
+describe("card copy, matched exactly", () => {
   test("an account disabled after the resolver's checks: no skip advice", async () => {
     const c = card([createRow("p", persona(personal.id))]);
     onAccountRead(3, () =>

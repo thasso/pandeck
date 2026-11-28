@@ -659,8 +659,8 @@ describe("persona checks", () => {
         automatic,
       ),
     );
-    expect(error.message).toContain(
-      'Agent "roadmap" runs as the assistant persona, not workshop.',
+    expect(error.message).toBe(
+      'Agent "roadmap" now runs as the assistant persona instead of workshop. Pick the agent again on the Schedule to start it.',
     );
   });
 
@@ -705,7 +705,7 @@ describe("persona target: the frozen triple", () => {
       resolveScheduledRuntime(persona("claude-sdk", "opus", "high"), automatic),
     );
     expect(error.message).toBe(
-      "No enabled account is available for this peer runtime.",
+      "No enabled account is available for this Schedule's runtime.",
     );
   });
 
@@ -722,7 +722,7 @@ describe("persona target: the frozen triple", () => {
       ),
     );
     expect(error.message).toBe(
-      "This session requires an enterprise account, but no enabled enterprise account is available for this peer runtime.",
+      "This Schedule requires an enterprise account, but no enabled enterprise account is available for its runtime.",
     );
   });
 
