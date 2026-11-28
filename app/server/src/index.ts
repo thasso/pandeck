@@ -219,6 +219,7 @@ import {
   stopScheduleClock,
 } from "./schedules/scheduleClock.ts";
 import { recoverScheduledPromptsOnBoot } from "./schedules/scheduledPrompts.ts";
+import { startScheduledSession } from "./schedules/scheduledSessions.ts";
 import {
   startOpenAiResetAutoRedeemSweep,
   stopOpenAiResetAutoRedeemSweep,
@@ -2350,7 +2351,11 @@ server.listen(PORT, HOST, () => {
   // also deletes Schedules whose target session was deleted while down. Each
   // claim wakes its target's scheduled prompts lane.
   bootStep("schedule clock", () =>
-    startScheduleClock({ claimed: (target) => offerDelivery(target) }),
+    startScheduleClock({
+      claimed: (target) => offerDelivery(target),
+      // Only a claim made while running starts a session; boot never does.
+      claimedNewSession: (occurrence) => void startScheduledSession(occurrence),
+    }),
   );
   // After recovery and the idle wiring: children that waited for a slot across
   // the restart start as the surviving work allows.

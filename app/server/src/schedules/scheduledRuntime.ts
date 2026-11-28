@@ -60,6 +60,18 @@ import { accountModelOptions } from "../peerSpawnRuntimes.ts";
  */
 export class ScheduledRuntimeRefusedError extends Error {}
 
+/**
+ * A definition whose persona is not the frozen one: first-send's refusal,
+ * reused verbatim (pending a ruling on its wording, design-m3c).
+ */
+export function personaMismatchRefusal(
+  name: string,
+  persona: string,
+  agentType: string,
+): string {
+  return `Agent "${name}" runs as the ${persona} persona, not ${agentType}. It is no longer picked: send again for a plain ${agentType} session, or pick it on a new session.`;
+}
+
 /** The outside state this module reads besides the spawn resolver; for tests. */
 export interface ScheduledRuntimeSources {
   /** Every account's models, disabled accounts' included and marked. */
@@ -136,7 +148,11 @@ export async function resolveScheduledRuntime(
     if (role.role.persona !== target.agentType)
       throw new ScheduledRuntimeRefusedError(
         // firstSend's refusal of a definition whose persona moved (plan §2c).
-        `Agent "${role.role.name}" runs as the ${role.role.persona} persona, not ${target.agentType}. It is no longer picked: send again for a plain ${target.agentType} session, or pick it on a new session.`,
+        personaMismatchRefusal(
+          role.role.name,
+          role.role.persona,
+          target.agentType,
+        ),
       );
     return await definitionRuntime(
       { ...target, agent: target.agent },

@@ -45,7 +45,10 @@ import {
   withCheckedCheckout,
   worktreeCwdForSession,
 } from "../worktrees/sessionCwd.ts";
-import { sessionStore } from "../db/sessionStore.ts";
+import {
+  sessionStore,
+  type ScheduledSessionClaim,
+} from "../db/sessionStore.ts";
 import { sourceRequiresEnterprise } from "../sessionEnterprise.ts";
 import { withoutDeniedTools } from "../agents/agentDefinitionPolicy.ts";
 import { sessionAgent, type SessionAgent } from "../agents/sessionAgent.ts";
@@ -297,6 +300,11 @@ class PiSessionStore {
        * the scope afterwards.
        */
       scope?: SessionScope;
+      /**
+       * A scheduled creation's claim, committed in `track` before the live
+       * registry sees the session; a refused claim discards the engine.
+       */
+      scheduled?: ScheduledSessionClaim;
     },
   ): Promise<PiLiveSession> {
     const cwd = opts?.cwd ?? CWD;
@@ -330,16 +338,26 @@ class PiSessionStore {
       throw new Error(ENTERPRISE_REQUIRED);
     }
     this.sessionModes.set(id, mode);
-    return this.catchUpIntegrationGates(
-      this.track(
+    let tracked: PiLiveSession;
+    try {
+      tracked = this.track(
         kind,
         opened,
         credentialProfileId,
         opts?.scope,
         opts?.requiresEnterprise,
-      ),
-      started.integrationGates,
-    );
+        undefined,
+        opts?.scheduled
+          ? { ...opts.scheduled, row: { ...opts.scheduled.row, mode } }
+          : undefined,
+      );
+    } catch (err) {
+      // Nothing was registered: the engine has no file and the session no row.
+      this.sessionModes.delete(id);
+      await this.discardRefused(id, opened.engine, {});
+      throw err;
+    }
+    return this.catchUpIntegrationGates(tracked, started.integrationGates);
   }
 
   /**
@@ -863,6 +881,7 @@ class PiSessionStore {
     requiresEnterprise?: boolean,
     /** A switch's target writes as the binding its commit starts. */
     switchBindingSeq?: number,
+    scheduled?: ScheduledSessionClaim,
   ): PiLiveSession {
     const { engine, info } = opened;
     const id = info.sessionId;
@@ -879,6 +898,7 @@ class PiSessionStore {
       agentType: kind,
       ...(scope ? { scope } : {}),
       ...(requiresEnterprise ? { requiresEnterprise: true } : {}),
+      ...(scheduled ? { scheduled } : {}),
     });
     this.registerAppTools(kind, id, engine, info.cwd);
     // The injected host inverts the session→hub calls so piSdk never imports hub.ts.

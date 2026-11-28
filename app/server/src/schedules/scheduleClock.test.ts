@@ -79,6 +79,7 @@ function harness(startMs: number, store?: Store) {
   const settingsValue: ScheduleSettings = { ...DEFAULT_SCHEDULE_SETTINGS };
   const listeners = new Set<() => void>();
   const claims: Array<{ target: string; occurrenceId: string }> = [];
+  const newSessionClaims: string[] = [];
   const clock = createScheduleClock({
     now: () => nowMs,
     ...(store ? { store } : {}),
@@ -101,10 +102,12 @@ function harness(startMs: number, store?: Store) {
     },
     claimed: (target, occurrence) =>
       claims.push({ target, occurrenceId: occurrence.id }),
+    claimedNewSession: (occurrence) => newSessionClaims.push(occurrence.id),
   });
   return {
     clock,
     claims,
+    newSessionClaims,
     delays,
     now: () => nowMs,
     firesAt: () => pending?.at,
@@ -229,7 +232,7 @@ describe("arming", () => {
     });
   });
 
-  it("claims a new-session occurrence but wakes no session lane with it", () => {
+  it("claims a new-session occurrence and hands it to the start hook, waking no session lane", () => {
     const schedule = scheduleStore.create(
       input({
         target: {
@@ -249,6 +252,9 @@ describe("arming", () => {
     h.advanceTo(DEC1);
     assert.deepEqual(states(schedule.id), ["2026-12-01T09:00:00.000Z claimed"]);
     assert.deepEqual(h.claims, []);
+    assert.deepEqual(h.newSessionClaims, [
+      scheduleStore.history(schedule.id)[0]?.id,
+    ]);
   });
 });
 

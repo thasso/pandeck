@@ -52,9 +52,11 @@ let nextId = 0;
 const releases: Array<() => void> = [];
 export const cleanups: Array<() => void | Promise<void>> = [];
 
-export function seed(): LaneDriver {
-  const id = `scheduled-lane-${nextId++}`;
-  sessionStore.upsert({ id, harness: "pi", agentType: "assistant" });
+/** A fake driver; `existing` names a session whose row is already written. */
+export function seed(existing?: string): LaneDriver {
+  const id = existing ?? `scheduled-lane-${nextId++}`;
+  if (existing === undefined)
+    sessionStore.upsert({ id, harness: "pi", agentType: "assistant" });
   const unsupported = () => {
     throw new Error("Host commands are not used by this fixture");
   };

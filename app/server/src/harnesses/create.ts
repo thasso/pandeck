@@ -18,7 +18,10 @@ import {
   type SessionAgent,
 } from "../agents/sessionAgent.ts";
 import { claudeSdkStore } from "../claudeSdk/claudeSdkStore.ts";
-import { sessionStore } from "../db/sessionStore.ts";
+import {
+  sessionStore,
+  type ScheduledSessionClaim,
+} from "../db/sessionStore.ts";
 import { credentialProfileById } from "../credentialProfiles.ts";
 import { linkSessionToWorktree } from "../db/worktreeStore.ts";
 import type { LiveSession } from "../harness.ts";
@@ -136,6 +139,13 @@ type SessionStart = SessionPlace & {
    * frozen before its first query; its skills join the session's frozen ones.
    */
   agent?: SessionAgent | undefined;
+  /**
+   * A scheduled new session (`docs/schedules.md` "New sessions"): its
+   * occurrence is admitted, then its complete row and `scheduled_by` link are
+   * committed together, before it is registered live. Needs a title, a model
+   * and an effort; a failed admission or write registers nothing.
+   */
+  scheduled?: Pick<ScheduledSessionClaim, "admit" | "link"> | undefined;
 };
 
 /** A session to create, with what only its engine takes. */
@@ -242,6 +252,12 @@ export async function createSession(spec: NewSession): Promise<LiveSession> {
               ? { additionalSystemPrompt: spec.additionalSystemPrompt }
               : {}),
             ...(spec.mode !== undefined ? { mode: spec.mode } : {}),
+            ...(spec.scheduled
+              ? {
+                  scheduled: scheduledClaim(spec, "claude", spec.modelId),
+                  ...(spec.title !== undefined ? { title: spec.title } : {}),
+                }
+              : {}),
           },
           checkout,
         );
@@ -287,6 +303,15 @@ export async function createSession(spec: NewSession): Promise<LiveSession> {
       // Like the evidence: pi mints the id inside creation, which freezes it.
       ...(spec.agent !== undefined ? { agent: spec.agent } : {}),
       ...(spec.mode !== undefined ? { mode: spec.mode } : {}),
+      ...(spec.scheduled
+        ? {
+            scheduled: scheduledClaim(
+              spec,
+              spec.model?.provider,
+              spec.model?.id,
+            ),
+          }
+        : {}),
     },
   );
   sessionStore.upsert({
@@ -307,6 +332,40 @@ export async function createSession(spec: NewSession): Promise<LiveSession> {
   // A stored title keeps the first prompt from auto-naming it.
   if (spec.title !== undefined) await live.rename(spec.title);
   return live;
+}
+
+/** The claim a scheduled creation commits, with the row it already knows. */
+function scheduledClaim(
+  spec: NewSession,
+  provider: string | undefined,
+  model: string | undefined,
+): ScheduledSessionClaim {
+  const { scheduled, title, thinkingLevel } = spec;
+  if (
+    !scheduled ||
+    title === undefined ||
+    !provider ||
+    !model ||
+    !thinkingLevel
+  )
+    throw new Error(
+      "A scheduled session needs its title, model and effort before it is created.",
+    );
+  return {
+    ...scheduled,
+    row: {
+      title,
+      provider,
+      model,
+      thinkingLevel,
+      credentialProfileId: spec.credentialProfileId,
+      ...(spec.requiresEnterprise ? { requiresEnterprise: true } : {}),
+      ...(spec.mode !== undefined ? { mode: spec.mode } : {}),
+      ...(spec.peerTurnCap !== undefined
+        ? { peerTurnCap: spec.peerTurnCap }
+        : {}),
+    },
+  };
 }
 
 function assertEnterpriseProfile(spec: NewSession): void {
