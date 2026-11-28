@@ -12,7 +12,6 @@
  * occurrence no longer `claimed` stops without settling: whatever ended it
  * (a newer claim, a disable) already recorded the outcome.
  */
-import { randomUUID } from "node:crypto";
 import {
   SCHEDULE_DEVELOPER_TARGET_REFUSAL,
   SCHEDULE_INTERRUPTED_START_REASON,
@@ -27,9 +26,13 @@ import {
 import { linkSessionToObject } from "../db/sessionObjectStore.ts";
 import { wakeSessionDelivery } from "../deliveryWake.ts";
 import { errorText } from "../errors.ts";
-import { createSession, type NewSession } from "../harnesses/create.ts";
+import {
+  createSession,
+  type NewSession,
+  type SessionStart,
+} from "../harnesses/create.ts";
+import { runtimeSessionSpec } from "../harnesses/runtimeSession.ts";
 import type { LiveSession } from "../harness.ts";
-import { findModelForProfile } from "../piSdk/models.ts";
 import { setSessionCompactionWindow } from "../sessionCompactionWindow.ts";
 import { linkSessionToTask, readTask, updateTask } from "../tasks.ts";
 import { oweScheduledOpening } from "./scheduledOpenings.ts";
@@ -160,7 +163,7 @@ async function resolveStart(
     throw err;
   }
   assertCoherent(target, runtime);
-  const base = {
+  const start: SessionStart = {
     agentType: runtime.agentType,
     credentialProfileId: runtime.credentialProfileId,
     ...(occurrence.requiresEnterprise ? { requiresEnterprise: true } : {}),
@@ -172,27 +175,12 @@ async function resolveStart(
     title: `${occurrence.name} — ${formatScheduleDate(occurrence.dueAtMs, occurrence.timeZone)}`,
     promptEvidence: { projectId: target.projectId },
   };
-  const compactionWindow = runtime.compactionWindow;
-  if (runtime.harness === "claude-sdk")
-    return {
-      spec: {
-        ...base,
-        harness: "claude-sdk",
-        id: randomUUID(),
-        modelId: runtime.modelId,
-      },
-      compactionWindow,
-    };
-  const model = await findModelForProfile(
-    runtime.credentialProfileId,
-    runtime.provider,
-    runtime.modelId,
-  );
-  if (!model)
+  const spec = await runtimeSessionSpec(runtime.harness, start, runtime);
+  if (!spec)
     throw new StartRefusal(
       `Model ${runtime.provider}/${runtime.modelId} isn't available.`,
     );
-  return { spec: { ...base, harness: "pi", model }, compactionWindow };
+  return { spec, compactionWindow: runtime.compactionWindow };
 }
 
 /**
@@ -313,6 +301,11 @@ export async function startScheduledSession(
     step("created");
     if (!stillClaimed(occId)) return;
     await initialize(occId, target, live, spec, compactionWindow);
+    // Initialization awaits the live engine: a Project or Task deleted
+    // meanwhile fails the start here, and nothing awaits from this check to
+    // the attach and the owed opening.
+    const gone = projectGone(target.projectId) ?? taskGone(target.taskId);
+    if (gone) throw new StartRefusal(gone);
     if (!scheduleStore.attachOccurrenceSession(occId, sessionId))
       throw new ScheduledSessionClaimLostError(occId);
     oweScheduledOpening(occId);

@@ -47,6 +47,22 @@ const WINDOWS = {
 
 type Harness = "pi" | "claude";
 
+/**
+ * What one initialization writes, counted in the seed that runs it: the
+ * Project, both Task context edges, the Task's `todo -> doing` with its status
+ * event, and the definition's compaction window. The Task store's link and
+ * bare status writers stay unused.
+ */
+const SEED_INITS: Partial<RestartPhaseResult["inits"]> = {
+  project: 1,
+  inProjectEdge: 1,
+  taskSessionEdge: 1,
+  sessionTaskEdge: 1,
+  taskUpdate: 1,
+  taskStatusEvent: 1,
+  compactionWindow: 1,
+};
+
 interface World {
   dir: string;
   endpoint: FakeCompatEndpoint;
@@ -244,11 +260,28 @@ function durable(result: RestartPhaseResult) {
   };
 }
 
+/**
+ * The initialization writes a phase made beyond `allowed`: the child counts
+ * every call of initialization's owning writes in its own process
+ * (`RestartPhaseResult.inits`), so a repeated write is caught even when it
+ * writes the same value again.
+ */
+function initsBeyond(
+  result: RestartPhaseResult,
+  allowed: Partial<RestartPhaseResult["inits"]> = {},
+): Array<[string, number]> {
+  return Object.entries(result.inits).filter(
+    ([kind, n]) => n !== (allowed[kind as keyof typeof allowed] ?? 0),
+  );
+}
+
 /** Boot, then verify; returns both after the shared no-change check. */
 async function bootAndVerify(w: World) {
   const boot = await phaseOk(w, "boot");
+  assert.deepEqual(initsBeyond(boot), [], "boot initialized nothing");
   const postsAfterBoot = posts(w);
   const verify = await phaseOk(w, "verify");
+  assert.deepEqual(initsBeyond(verify), [], "verify initialized nothing");
   assert.deepEqual(durable(verify), durable(boot), "verify changed nothing");
   assert.deepEqual(verify.opens, { registry: [], pi: [], claude: [] });
   assert.equal(posts(w), postsAfterBoot, "verify sent nothing");
@@ -338,6 +371,12 @@ describe("AC18 A: new-session starts across real restarts (separate processes)",
         const seed = await seedCrash(w, "mid-init");
         const S = only(seed).linked!;
         assert.ok(S);
+        // The oracle sees the real initialization: each write once, in seed.
+        assert.deepEqual(
+          initsBeyond(seed, SEED_INITS),
+          [],
+          "seed initialized once",
+        );
         const boot = await phaseOk(w, "boot");
         const o = assertInterrupted(boot, S);
         assert.deepEqual(o.taskEdgeOrigins, ["task-start"]);
@@ -348,9 +387,18 @@ describe("AC18 A: new-session starts across real restarts (separate processes)",
         assert.equal(o.keyed, 0);
         assert.equal(posts(w), 0);
         assert.equal(boot.queries, 0);
+        // Last, so a repeated write is caught even when boot still settles
+        // `failed` and every edge and value above looks unchanged.
+        assert.deepEqual(initsBeyond(boot), [], "boot initialized nothing");
         const edit = await phaseOk(w, "user-edit");
         assert.equal(only(edit).compactionWindow, WINDOWS[harness].W2);
+        assert.deepEqual(
+          initsBeyond(edit, { compactionWindow: 1 }),
+          [],
+          "the user's edit is the only write",
+        );
         const verify = await phaseOk(w, "verify");
+        assert.deepEqual(initsBeyond(verify), [], "verify initialized nothing");
         const v = only(verify);
         assert.equal(
           v.compactionWindow,

@@ -43,7 +43,13 @@ import {
   setPendingRuntimeHostForTests,
   setSessionPendingRuntime,
 } from "../sessionPendingRuntime.ts";
-import { createTask, deleteTask, readTask } from "../tasks.ts";
+import {
+  archiveTask,
+  createTask,
+  deleteTask,
+  readTask,
+  updateTask,
+} from "../tasks.ts";
 import { claim, keyed, owed, row } from "../test/scheduledOccurrences.ts";
 import {
   DEC1,
@@ -482,6 +488,87 @@ describe("startScheduledSession: a new-session occurrence starts once, in this p
       await f.scheduler.wake(S);
       assert.equal(keyed(S, o.id).length, 0);
     }
+  });
+
+  // The owning deletes run while the compaction window applies, which awaits
+  // the live engine; the setter is the labelled stand-in for that await.
+  for (const harness of ["pi", "claude-sdk"] as const)
+    for (const deleted of ["project", "task"] as const)
+      it(`IN3 D3: a ${deleted} deleted while the limits apply fails with its own reason (${harness})`, async () => {
+        const what = `${harness} ${deleted}`;
+        reset();
+        const f = fixture();
+        const projectId = project();
+        const task = createTask({
+          title: "Deleted late",
+          status: "todo",
+          projectId,
+          source: { createdBy: "user" },
+        });
+        stand.runtime = () => runtime(harness, { compactionWindow: 120_000 });
+        vi.mocked(compaction.setSessionCompactionWindow).mockImplementationOnce(
+          async (_id, tokens) => {
+            await Promise.resolve();
+            if (deleted === "project") deleteProject(projectId);
+            else deleteTask(task.id);
+            return { ok: true, tokens };
+          },
+        );
+        const o = newSession({ projectId, taskId: task.id });
+        await startScheduledSession(o);
+        const S = stand.created[0]?.id;
+        assert.ok(S, what);
+        assert.equal(
+          vi.mocked(compaction.setSessionCompactionWindow).mock.calls.length,
+          1,
+          `${what}: the deletion ran inside the limits await`,
+        );
+        // Terminal either way: a start that wrongly offered its opening ends
+        // when the lane sends it.
+        await until(() => row(o.id).state !== "claimed");
+        assert.equal(row(o.id).state, "failed", what);
+        assert.equal(
+          row(o.id).error,
+          deleted === "project"
+            ? `Project not found: ${projectId}`
+            : `Task not found: ${task.id}`,
+          what,
+        );
+        assert.equal(row(o.id).sessionId, S, `${what}: the session is kept`);
+        assert.ok(sessionStore.get(S), `${what}: its row is kept`);
+        assert.equal(openingsOwedInProcess.has(o.id), false, what);
+        await startScheduledSession(o);
+        assert.equal(stand.created.length, 1, `${what}: no retry`);
+        await f.scheduler.wake(S);
+        assert.equal(drivers.get(S)?.promptTexts.length ?? 0, 0, what);
+        assert.equal(keyed(S, o.id).length, 0, what);
+      });
+
+  it("D3 a Task completed and archived while the limits apply still starts", async () => {
+    reset();
+    fixture();
+    const projectId = project();
+    const task = createTask({
+      title: "Archived late",
+      status: "todo",
+      projectId,
+      source: { createdBy: "user" },
+    });
+    stand.runtime = () => runtime("pi", { compactionWindow: 120_000 });
+    vi.mocked(compaction.setSessionCompactionWindow).mockImplementationOnce(
+      async (_id, tokens) => {
+        await Promise.resolve();
+        updateTask(task.id, { status: "done" });
+        archiveTask(task.id);
+        return { ok: true, tokens };
+      },
+    );
+    const o = newSession({ projectId, taskId: task.id });
+    await startScheduledSession(o);
+    await until(() => row(o.id).state !== "claimed");
+    const S = stand.created[0]!.id;
+    assert.equal(row(o.id).state, "started");
+    assert.equal(keyed(S, o.id).length, 1);
   });
 
   it("IN4 before admission, a running user turn holds the opening, which is sent once after it", async () => {

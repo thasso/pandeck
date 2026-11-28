@@ -27,6 +27,11 @@
  * `claudeTurnSeam`, every query appended to `<DATA_DIR>/claude-queries.jsonl`
  * so the count survives the processes. No CLI process is spawned.
  *
+ * Initialization's owning writes are counted per process (`inits`), so a
+ * phase that must not initialize can prove it did not: wrapped store methods,
+ * plus TEMP triggers on this process's own SQLite connection for the link
+ * edges, which module functions write. Nothing of either is persisted.
+ *
  * Each phase prints one `RESULT <json>` line on stdout (written
  * synchronously, before a self-kill), and `MARK <name>` lines the parent
  * may wait for.
@@ -163,6 +168,29 @@ export interface RestartPhaseResult {
   interrupted: string;
   /** Every `session_index` id, deleted or not: no unlinked second session. */
   sessionIds: string[];
+  /** Initialization's owning writes THIS process made, by kind. */
+  inits: InitWrites;
+}
+
+/**
+ * The owning writes a new session's initialization makes
+ * (`schedules/scheduledSessions.ts` `initialize`), each counted on every call,
+ * whatever it writes: the Project (`projectStore.setSessionProject` and the
+ * session's `in_project` edge it sets), the Task (the Task → session and
+ * session → Task `context` edges, the Task store's link, status and status
+ * event writers) and the limits (`sessionStore.setCompactionWindow`). The
+ * title is committed with the row at creation, not here.
+ */
+interface InitWrites {
+  project: number;
+  inProjectEdge: number;
+  taskSessionEdge: number;
+  sessionTaskEdge: number;
+  taskLink: number;
+  taskUpdate: number;
+  taskStatus: number;
+  taskStatusEvent: number;
+  compactionWindow: number;
 }
 
 const env = process.env;
@@ -175,6 +203,14 @@ const opens: RestartPhaseResult["opens"] = { registry: [], pi: [], claude: [] };
 const offered: string[] = [];
 const wakes: Array<Promise<unknown>> = [];
 let userPrompt: string | undefined;
+const initCalls = {
+  project: 0,
+  taskLink: 0,
+  taskUpdate: 0,
+  taskStatus: 0,
+  taskStatusEvent: 0,
+  compactionWindow: 0,
+};
 
 function queryCount(): number {
   if (!existsSync(QUERY_LOG)) return 0;
@@ -309,6 +345,7 @@ function snapshot(extra: Partial<RestartPhaseResult> = {}): RestartPhaseResult {
         id: string;
       }>
     ).map((r) => r.id),
+    inits: initWrites(),
     ...extra,
   };
 }
@@ -354,6 +391,72 @@ function countOpens(): void {
   claudeSdkStore.acquire = (id, ...rest) => {
     opens.claude.push(id);
     return claudeAcquire(id, ...rest);
+  };
+}
+
+/** Count each call of `target[name]`, then make it. */
+function countCalls<T extends object>(
+  target: T,
+  name: keyof T & string,
+  key: keyof typeof initCalls,
+): void {
+  const original = target[name] as unknown as (...args: unknown[]) => unknown;
+  (target as Record<string, unknown>)[name] = (...args: unknown[]) => {
+    initCalls[key] += 1;
+    return original.apply(target, args);
+  };
+}
+
+/**
+ * Count initialization's owning writes from here on. The link edges are
+ * written by module functions (`addLink`, `setOutgoing`), so TEMP triggers on
+ * this connection record every insert and upsert of `links`; TEMP objects
+ * live only as long as the connection and never reach the database file.
+ */
+function countInits(): void {
+  countCalls(projectStore, "setSessionProject", "project");
+  countCalls(taskStore, "linkSession", "taskLink");
+  countCalls(taskStore, "update", "taskUpdate");
+  countCalls(taskStore, "setStatus", "taskStatus");
+  countCalls(taskStore, "addStatusEvent", "taskStatusEvent");
+  countCalls(sessionStore, "setCompactionWindow", "compactionWindow");
+  getDb().exec(`
+    CREATE TEMP TABLE restart_link_writes (relation TEXT, from_type TEXT, to_type TEXT);
+    CREATE TEMP TRIGGER restart_link_insert AFTER INSERT ON main.links BEGIN
+      INSERT INTO restart_link_writes VALUES (NEW.relation, NEW.from_type, NEW.to_type);
+    END;
+    CREATE TEMP TRIGGER restart_link_update AFTER UPDATE ON main.links BEGIN
+      INSERT INTO restart_link_writes VALUES (NEW.relation, NEW.from_type, NEW.to_type);
+    END;
+  `);
+}
+
+/** Forget what was counted so far: the seed's own setup is no initialization. */
+function forgetInits(): void {
+  for (const key of Object.keys(initCalls) as Array<keyof typeof initCalls>)
+    initCalls[key] = 0;
+  getDb().exec("DELETE FROM restart_link_writes");
+}
+
+function initWrites(): InitWrites {
+  const edges = (relation: string, from: string, to: string): number =>
+    (
+      getDb()
+        .prepare(
+          "SELECT COUNT(*) AS n FROM restart_link_writes WHERE relation = ? AND from_type = ? AND to_type = ?",
+        )
+        .get(relation, from, to) as { n: number }
+    ).n;
+  return {
+    project: initCalls.project,
+    inProjectEdge: edges("in_project", "session", "project"),
+    taskSessionEdge: edges("context", "task", "session"),
+    sessionTaskEdge: edges("context", "session", "task"),
+    taskLink: initCalls.taskLink,
+    taskUpdate: initCalls.taskUpdate,
+    taskStatus: initCalls.taskStatus,
+    taskStatusEvent: initCalls.taskStatusEvent,
+    compactionWindow: initCalls.compactionWindow,
   };
 }
 
@@ -583,6 +686,7 @@ async function main(): Promise<void> {
   if (HARNESS === "claude") await enableClaudeSdkForTests();
   cannedClaude();
   countOpens();
+  countInits();
   if (PHASE === "seed" || PHASE === "seed-daily") {
     let khSession: string | undefined;
     // KH: the opening is offered only once the user's prompt is in the log,
@@ -600,6 +704,7 @@ async function main(): Promise<void> {
     const occurrence = await seed(PHASE === "seed-daily");
     armCrash(occurrence);
     mark("claimed");
+    forgetInits();
     await startScheduledSession(occurrence);
     mark("started");
     if (CRASH_AT === "during-hold") {

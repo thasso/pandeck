@@ -121,7 +121,7 @@ type SessionPlace =
     };
 
 /** What every new session starts with, whichever engine runs it. */
-type SessionStart = SessionPlace & {
+export type SessionStart = SessionPlace & {
   agentType: AgentType;
   /** Creation-only default; forks deliberately do not inherit this. */
   peerTurnCap?: number | undefined;

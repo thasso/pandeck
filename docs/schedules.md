@@ -721,11 +721,12 @@ Phase 3 ([Task-1501](pa://task/1501)), in progress:
   the persona or agent, runtime and account (`schedules/scheduledRuntime.ts`),
   Project and Task; create the session with its row and `scheduled_by` link in
   one transaction; initialize it once (Project, Task links, compaction window);
-  attach it and owe its opening to the scheduled prompts lane. No step is
-  retried. The lane checks the transcript before every send of an opening, adds
-  the Project and Task context and the previous-session link, and sends a pinned
-  account's opening with the turn door's `exact` account policy
-  (`session/runtimePrompt.ts`).
+  check the Project and Task again once initialization's last await is done,
+  then attach it and owe its opening to the scheduled prompts lane with nothing
+  awaited in between. No step is retried. The lane checks the transcript before
+  every send of an opening, adds the Project and Task context and the
+  previous-session link, and sends a pinned account's opening with the turn
+  door's `exact` account policy (`session/runtimePrompt.ts`).
 - Boot settles every `claimed` new-session occurrence from its transcript alone,
   as "Recovery" says, and never opens, offers or re-creates its session.
 - Deleting a session removes its `scheduled_by` link
