@@ -521,10 +521,19 @@ counted 413, busy 503 and relay-overflow 503; real git against 413, 401, a
 chunked and a close-delimited 403 and two truncated answers, each within 15 s
 without reset text; the handed-on model sockets' `headersTimeout`,
 `requestTimeout` and `close()`; connection cost; and ticket hygiene of logs and
-files. `selftest` runs the self-test only, `regression` shows the old racy
-writer failing the same sink, and `quick` is a short shakedown, never a gate
-result. The bundle also runs under Node (`node <scratch>/bun-git-push.js main
-<dir> <mode>`) for a runtime comparison.
+files. `selftest` runs the self-test only, `regression` runs the old racy writer
+against the same sink in up to three timing variants and records whether any
+stalls (a miss leaves the proof to the deterministic unit test in
+`app/server/src/test/gitPushRaw.test.ts`), and `quick` is a short shakedown,
+never a gate result. The script refuses to run under Node; `$BUN` is the
+packaged Bun above. Each mode has its own deadline (30 min for `gate` and
+`regression`, 10 for the others). A run passes only with exit 0 and the last
+line `bun-git-push-check: <mode> passed in <s> s`. The merge gate is a series of
+such `gate` runs, each in a fresh scratch directory, owned by the delivery
+coordinator. No series has passed yet: under Bun 1.4.2 the handed-on model
+sockets' `headersTimeout` and `requestTimeout` phase fails (the open defect
+under "Push tunnel" in `docs/workers.md`). The bundle also runs under Node
+(`node <scratch>/bun-git-push.js main <dir> <mode>`) for a runtime comparison.
 
 The package must not use `bun build --compile` or Bun's ordinary bundler. As
 observed on Bun 1.3.13, and not re-measured on 1.4.2 since the package uses
