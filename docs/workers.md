@@ -3783,9 +3783,11 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   512 MiB cap for 250 ms plus one I/O turn, else 413. Timers: head 60 s, body
   300 s, no progress (a read, a completed write or a drain on either socket) 120
   s, total 15 min; 504 before an answer, else both sockets go. A framed answer
-  cut short destroys git's socket. The slot frees once both sockets closed. Each
-  push is one request record under a fixed path (`/github-git/info-refs`,
-  `/receive-pack` or `/other`); its log line adds `upstreamConnectMs=<ms|-1>`.
+  cut short destroys git's socket; once an answer's last bytes are written (a
+  bodiless one at its head), GitHub's reset no longer cuts it, however late the
+  write completes. The slot frees once both sockets closed. Each push is one
+  request record under a fixed path (`/github-git/info-refs`, `/receive-pack` or
+  `/other`); its log line adds `upstreamConnectMs=<ms|-1>`.
 
 - **Pandeck in client mode** (`remoteIntegrations.ts`, installed by
   `gatewayClientLink.ts`): Settings → Jira sends a newly entered token with the

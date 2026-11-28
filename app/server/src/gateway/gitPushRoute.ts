@@ -463,7 +463,11 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
     let upstreamClosed = true;
     let upstreamHead = false;
     let upstreamEnded = false;
-    /** GitHub's answer reached its framed end in the tracker. */
+    /**
+     * The answer's end is known: its last bytes went to git's socket
+     * (`writeWhole`), or the tracker saw a framed answer's end. A reset
+     * after this never truncates it (F006, F011).
+     */
     let answerDone = false;
     let lostPending = false;
     let headSeen = false;
@@ -650,8 +654,13 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
       if (requestEnded || clientEnded) return finish();
       drainTimer = after(limits.lingerMs, finish);
     };
-    /** The answer's last bytes; it is whole once they are written. */
+    /**
+     * The answer's last bytes. From here it is done: whole once they are
+     * written, and never truncated by GitHub's reset, however late the
+     * write callback lands (F006, F011).
+     */
     const writeWhole = (bytes: Buffer): void => {
+      answerDone = true;
       if (socket.destroyed) return;
       socket.write(bytes, (err) => {
         if (!err) onWhole();
@@ -705,12 +714,13 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
 
     // --- GitHub's answer ----------------------------------------------
     /**
-     * GitHub's framed answer cut short: git's side is destroyed, never
-     * ended. A local answer, already whole in one write, is never truncated,
-     * however late its write callback lands (F006).
+     * GitHub's answer cut short: git's side is destroyed, never ended. An
+     * answer whose last bytes are written (`answerDone`: a local one, a
+     * bodiless forwarded one, or a framed one's last chunk) is not cut short
+     * (F006, F011).
      */
     const truncated = (): void => {
-      if (whole || !forwarded) return;
+      if (whole || answerDone || !forwarded) return;
       obs?.failed("upstream-truncated");
       destroyAll("upstream-truncated");
     };

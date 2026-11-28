@@ -1584,6 +1584,124 @@ test("F006: with client write callbacks landing after GitHub's close, a mapped l
   }
 });
 
+/**
+ * GitHub answers `response` once the request is in, then (after 1 ms)
+ * resets the TCP connection or closes it (TLS close and FIN).
+ */
+function answerThen(response: string, how: "reset" | "close") {
+  return (connection: UpstreamConnection): void => {
+    void (async () => {
+      const head = await connection.head;
+      const length = /^content-length: (\d+)$/im.exec(head)?.[1];
+      if (length) await connection.bodyBytes(Number(length));
+      connection.send(response);
+      setTimeout(
+        () => (how === "reset" ? connection.reset() : connection.kill()),
+        1,
+      );
+    })();
+  };
+}
+
+test("F011: a forwarded bodiless answer (304 GET, 304 POST, 204 POST) whose client write callback lands after GitHub's reset is complete: whole, then FIN, never destroyed; a framed answer whole before the reset too; one cut short, or a close-delimited one reset, stays upstream-truncated", async () => {
+  type Run = [
+    name: string,
+    op: "get" | "post",
+    response: string,
+    how: "reset" | "close",
+    deferMs: number,
+  ];
+  const head304 =
+    'HTTP/1.1 304 Not Modified\r\ncache-control: no-cache\r\netag: "x"\r\n\r\n';
+  const head204 = "HTTP/1.1 204 No Content\r\n\r\n";
+  const complete: Run[] = [
+    ["304 GET, reset, deferred", "get", head304, "reset", 30],
+    ["304 POST, reset, deferred", "post", head304, "reset", 30],
+    ["204 POST, reset, deferred", "post", head204, "reset", 30],
+    // Controls: an immediate callback, and GitHub's FIN.
+    ["304 GET, reset, immediate", "get", head304, "reset", 0],
+    ["204 POST, reset, immediate", "post", head204, "reset", 0],
+    ["304 POST, FIN, deferred", "post", head304, "close", 30],
+    ["204 POST, FIN, deferred", "post", head204, "close", 30],
+    // Siblings: framed answers whose last bytes arrived before the reset.
+    [
+      "chunked 403 POST, reset, deferred",
+      "post",
+      "HTTP/1.1 403 Forbidden\r\ntransfer-encoding: chunked\r\n\r\n2\r\nno\r\n0\r\n\r\n",
+      "reset",
+      30,
+    ],
+    [
+      "CL 403 POST, reset, deferred",
+      "post",
+      "HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno",
+      "reset",
+      30,
+    ],
+  ];
+  for (const [name, op, response, how, deferMs] of complete) {
+    const edge = await startEdge(
+      {},
+      deferMs ? deferWriteCallbacks(deferMs) : undefined,
+    );
+    upstream.onConnection = answerThen(response, how);
+    const client = await connect(edge);
+    client.socket.write(
+      op === "get"
+        ? infoHead(edge.ticket())
+        : postHead(edge.ticket(), 4) + "0000",
+    );
+    const reply = await answer(client);
+    await client.closed;
+    const names = edge.events.map((event) => event.name).join(">");
+    const status = Number(response.slice(9, 12));
+    assert.equal(reply.status, status, name);
+    const body = response.slice(response.indexOf("\r\n\r\n") + 4);
+    assert.equal(reply.body.toString(), body, `${name}: byte parity`);
+    const record = edge.observed[0]!;
+    assert.equal(record.ended, "complete", `${name}: ${names}`);
+    assert.equal(record.status, status, name);
+    assert.equal(record.refused, undefined, name);
+    assert.equal(record.response, body.length, `${name}: response bytes`);
+    assert.equal(record.request, op === "post" ? 4 : 0, `${name}: request`);
+    assert.ok(client.endAt !== undefined, `${name}: FIN`);
+    assert.equal(client.error, undefined, `${name}: no reset`);
+    const at = (event: string) => names.split(">").indexOf(event);
+    assert.ok(at("whole") >= 0 && at("fin") > at("whole"), `${name}: ${names}`);
+    assert.ok(at("destroy") < 0 || at("destroy") > at("fin"), names);
+    // A deferred reset lands before the head's write callback: no EOF.
+    if (how === "reset" && deferMs)
+      assert.ok(at("upstream-eof") < 0, `${name}: RST, not FIN: ${names}`);
+    await until(() => edge.route.inFlight === 0, 2_000);
+    await edge.close();
+  }
+  // Genuinely cut short, with the same deferral (receive-pack answers are
+  // forwarded): a CL answer missing bytes, and a close-delimited one, whose
+  // end only GitHub's EOF could prove.
+  const cut: [string, string][] = [
+    ["CL 200 short", "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nabc"],
+    ["close-delimited 403", "HTTP/1.1 403 Forbidden\r\n\r\nno"],
+  ];
+  for (const [name, response] of cut) {
+    const edge = await startEdge({}, deferWriteCallbacks(30));
+    upstream.onConnection = answerThen(response, "reset");
+    const client = await connect(edge);
+    client.socket.write(postHead(edge.ticket(), 4) + "0000");
+    // Cut at once, not left to the idle timer.
+    await until(() => edge.observed[0]?.ended !== undefined, 3_000);
+    assert.equal(edge.observed[0]!.ended, "upstream-truncated", name);
+    await client.closed;
+    const names = edge.events.map((event) => event.name);
+    assert.ok(
+      !names.includes("fin") && !names.includes("whole"),
+      `${name}: ${names.join(">")}`,
+    );
+    assert.ok(names.includes("destroy"), name);
+    await until(() => edge.route.inFlight === 0, 2_000);
+    await edge.close();
+  }
+});
+
 test("progressSink: each completed socket write reports progress without a drain; the socket's own flow control holds and the sink keeps no byte", async () => {
   const completions: (() => void)[] = [];
   const socket = new Writable({

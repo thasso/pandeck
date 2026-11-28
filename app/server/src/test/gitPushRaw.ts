@@ -33,6 +33,11 @@ export interface UpstreamConnection {
   lastWriteAt: number | undefined;
   /** Destroys and stamps it. */
   kill(): void;
+  /**
+   * Resets the TCP connection (RST, no TLS close or FIN) and stamps it; a
+   * connection the edge already closed has nothing left to reset.
+   */
+  reset(): void;
   destroyedAt: number | undefined;
   readonly closed: Promise<void>;
 }
@@ -96,6 +101,16 @@ export async function startGithubStandIn(
         },
         lastWriteAt: undefined,
         kill() {
+          socket.destroy();
+          connection.destroyedAt = performance.now();
+        },
+        reset() {
+          const tcp = [...raw].find(
+            (candidate) => candidate.remotePort === socket.remotePort,
+          );
+          if (!tcp && !socket.destroyed)
+            throw new Error("No TCP connection to reset.");
+          tcp?.resetAndDestroy();
           socket.destroy();
           connection.destroyedAt = performance.now();
         },
