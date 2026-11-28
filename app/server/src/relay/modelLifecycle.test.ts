@@ -6,7 +6,7 @@
  * sockets, so only this module can close a socket. The control (no
  * lifecycle) shows each stall stays open without it. Its tracked mode,
  * Node's, runs beside Node's own tracking and only moves the first
- * message's clocks to the connection's first byte.
+ * message's clocks back to the connection's accept (D35).
  */
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -50,18 +50,18 @@ async function handOn(options: HandOn | boolean) {
   let lifecycle: ModelLifecycle | undefined;
   if (opts.lifecycle && opts.lifecycle !== "none")
     lifecycle = createModelLifecycle(model, opts.lifecycle === "untracked");
-  const firstBytes = new WeakMap<net.Socket, number>();
+  const accepted = new WeakMap<net.Socket, number>();
   model.on("connection", (socket: net.Socket) => {
     // Node arms keep-alive idle on the socket itself, tracked or not; Bun
     // does not for a handed-on socket. Faked off, as Bun has it.
     if (!opts.listening) socket.setTimeout = () => socket;
-    lifecycle?.watch(socket, firstBytes.get(socket));
+    lifecycle?.watch(socket, accepted.get(socket));
   });
   const sockets = new Set<net.Socket>();
   const listener = net.createServer({ allowHalfOpen: true }, (socket) => {
     sockets.add(socket);
+    accepted.set(socket, performance.now());
     socket.once("data", (first) => {
-      firstBytes.set(socket, performance.now());
       socket.pause();
       const go = () => {
         socket.unshift(first);
@@ -241,54 +241,61 @@ test("modelLifecycle (the lifecycle): a next request parsed before the keep-aliv
     "POST /b HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nab",
   );
   assert.equal(await closedWithin(kept.socket, 2_000), null);
-  // requestTimeout (5000 ms from its first byte) still bounds it.
+  // requestTimeout (5000 ms from its first byte) still bounds it: a
+  // kept-alive connection's next message starts its clocks there.
   const ms = await closedWithin(kept.socket, 4_000);
   assert.ok(ms !== null, "closed at requestTimeout");
 });
 
-for (const mode of ["untracked", "tracked", "none"] as const) {
-  const name =
-    mode === "none"
-      ? "control, Node's tracking only"
-      : `the lifecycle, ${mode}`;
-  test(`modelLifecycle (${name}): a fresh connection's head and request clocks start at its first byte, not the hand-on (F041)`, async () => {
-    const timeouts = {
-      ...TIMEOUTS,
-      headersTimeout: 1_000,
-      requestTimeout: 1_500,
-    };
-    const dial = await handOn({
-      lifecycle: mode,
-      listening: mode !== "untracked",
-      timeouts,
-      holdMs: 600,
+for (const mode of ["untracked", "tracked", "none"] as const)
+  for (const silentMs of [0, 500]) {
+    const name =
+      mode === "none"
+        ? "control, Node's tracking only"
+        : `the lifecycle, ${mode}`;
+    const how = silentMs
+      ? `silent ${silentMs} ms after connecting, then a stalled head and body`
+      : "held 600 ms by the sniff before the hand-on";
+    test(`modelLifecycle (${name}): a fresh connection's head and request clocks start at its accept, not its first byte or the hand-on: ${how} (F041, D35)`, async () => {
+      const timeouts = {
+        ...TIMEOUTS,
+        headersTimeout: 1_000,
+        requestTimeout: 1_500,
+      };
+      const dial = await handOn({
+        lifecycle: mode,
+        listening: mode !== "untracked",
+        timeouts,
+        holdMs: silentMs ? 0 : 600,
+      });
+      const head = dial();
+      const body = dial();
+      // From the connects: both at once.
+      const closing = Promise.all([
+        closedWithin(head.socket, 4_000),
+        closedWithin(body.socket, 4_000),
+      ]);
+      if (silentMs) await new Promise((done) => setTimeout(done, silentMs));
+      head.socket.write("GET /a HTTP/1.1\r\nHost: x\r\n");
+      body.socket.write(
+        "POST /held HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc",
+      );
+      const [headAt, bodyMs] = await closing;
+      if (mode === "none") {
+        // Node's own clocks start at the hand-on, 500 or 600 ms later.
+        assert.ok(headAt !== null && headAt >= 1_450, String(headAt));
+        assert.ok(bodyMs !== null && bodyMs >= 1_950, String(bodyMs));
+        return;
+      }
+      assert.ok(
+        headAt !== null && headAt >= 980 && headAt <= 1_000 + 50 + 200,
+        String(headAt),
+      );
+      assert.ok(
+        bodyMs !== null && bodyMs >= 1_480 && bodyMs <= 1_500 + 50 + 200,
+        String(bodyMs),
+      );
+      assert.equal(head.got(), "");
+      assert.equal(body.got(), "");
     });
-    const head = dial();
-    head.socket.write("GET /a HTTP/1.1\r\nHost: x\r\n");
-    const body = dial();
-    body.socket.write(
-      "POST /held HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc",
-    );
-    // From the writes (the clients' first bytes), both at once.
-    const [headAt, bodyMs] = await Promise.all([
-      closedWithin(head.socket, 3_500),
-      closedWithin(body.socket, 3_500),
-    ]);
-    if (mode === "none") {
-      // Node's own clocks start at the hand-on, 600 ms later.
-      assert.ok(headAt !== null && headAt >= 1_550, String(headAt));
-      assert.ok(bodyMs !== null && bodyMs >= 2_050, String(bodyMs));
-      return;
-    }
-    assert.ok(
-      headAt !== null && headAt >= 980 && headAt <= 1_000 + 50 + 200,
-      String(headAt),
-    );
-    assert.ok(
-      bodyMs !== null && bodyMs >= 1_480 && bodyMs <= 1_500 + 50 + 200,
-      String(bodyMs),
-    );
-    assert.equal(head.got(), "");
-    assert.equal(body.got(), "");
-  });
-}
+  }

@@ -3,12 +3,11 @@
  * sniffing listener hands on with `emit("connection")` (AC19, D16/D16a,
  * D22, D23).
  *
- * A listening server starts a message's head and request clocks at its
- * first byte, and a connection's first message's at the first byte the
- * connection sent (measured on Node and Bun 1.4.2). After a hand-on both
- * runtimes would start the first message's at the hand-on instead, which
- * comes after the sniff has read up to `SNIFF_BYTES`. So the relay passes
- * the sniff's first-byte time to `watch`, and:
+ * A connection's first message has its head and request clocks started at
+ * the connection's accept, so a silent or slow connection holds nothing
+ * past the configured bound (D35). After a hand-on both runtimes would
+ * start them at the hand-on instead, which comes after the sniff has read
+ * up to `SNIFF_BYTES`. So the relay passes the accept time to `watch`, and:
  *
  * - on Node, which tracks handed-on sockets itself once the server saw
  *   `listening`, the relay checks only the first message against that
@@ -21,8 +20,9 @@
  * It adds no value: each comes from the server's own configured properties,
  * checked as Node checks them.
  *
- * - The head and the request are measured from the message's first byte,
- *   every `connectionsCheckingInterval`. An unfinished head past
+ * - The head and the request are measured from the accept for a
+ *   connection's first message and from its first byte for a kept-alive
+ *   connection's next one, every `connectionsCheckingInterval`. An unfinished head past
  *   `headersTimeout`, or a request not yet whole past `requestTimeout`, is
  *   destroyed, as the server's `clientError` does.
  * - A kept-alive socket whose response finished is destroyed
@@ -38,7 +38,10 @@ import type net from "node:net";
 export const HANDED_ON_UNTRACKED = "bun" in process.versions;
 
 interface Tracked {
-  /** When the current message's first byte came; undefined while idle. */
+  /**
+   * Where the current message's clocks started (the accept, or a next
+   * message's first byte); undefined while idle.
+   */
   begin: number | undefined;
   headDone: boolean;
   request: http.IncomingMessage | undefined;
@@ -49,9 +52,9 @@ interface Tracked {
 export interface ModelLifecycle {
   /**
    * Starts tracking a handed-on socket; call as it is handed on, with the
-   * time its first byte reached the relay (`performance.now()`).
+   * time the relay accepted it (`performance.now()`).
    */
-  watch(socket: net.Socket, firstByteAt?: number): void;
+  watch(socket: net.Socket, acceptedAt?: number): void;
   /** A CONNECT tunnel: no longer an HTTP connection of the server. */
   forget(socket: net.Socket): void;
   /** Stops the check and every keep-alive timer. */
@@ -154,10 +157,10 @@ export function createModelLifecycle(
   timer?.unref();
 
   return {
-    watch(socket, firstByteAt) {
+    watch(socket, acceptedAt) {
       if (!untracked && !timer) return;
       const state: Tracked = {
-        begin: firstByteAt ?? performance.now(),
+        begin: acceptedAt ?? performance.now(),
         headDone: false,
         request: undefined,
         finished: false,

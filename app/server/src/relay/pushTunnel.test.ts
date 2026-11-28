@@ -1262,14 +1262,17 @@ test("R-sniff: a handed-on model request whose body stalls is closed at requestT
   assert.equal(client.received().length, 0);
 });
 
-/** F041: a sniff that waits on the first bytes moves no model deadline. */
+/**
+ * F041, D35: the model server's deadlines run from the accept. A sniff that
+ * waits on the first bytes, or a connection silent before them, moves none.
+ */
 const ANCHOR_TIMEOUTS = {
   headersTimeout: 1_000,
   requestTimeout: 1_500,
   connectionsCheckingInterval: 50,
 };
 
-test("R-sniff: a connection that sends nothing closes at the model server's headersTimeout from the connection (F041)", async () => {
+test("R-sniff: a connection that sends nothing closes at the model server's headersTimeout from the accept (F041, D35)", async () => {
   const r = await rig({ relay: { modelTimeouts: ANCHOR_TIMEOUTS } });
   const client = await connectRawClient(r.relay.port);
   const connected = performance.now();
@@ -1279,46 +1282,68 @@ test("R-sniff: a connection that sends nothing closes at the model server's head
   assert.equal(client.received().length, 0);
 });
 
-test("R-sniff: a model head whose sniff waited on its first bytes closes at headersTimeout from its first byte, not the hand-on (F041)", async () => {
-  const r = await rig({ relay: { modelTimeouts: ANCHOR_TIMEOUTS } });
-  const client = await connectRawClient(r.relay.port);
-  const sent = performance.now();
-  // "GET /" could still be a push line: the sniff waits 600 ms for more.
-  client.socket.write("GET /");
-  await sleep(600);
-  client.socket.write("v1/models HTTP/1.1\r\nHost: x\r\n");
-  await until(() => client.closeAt !== undefined, 3_000);
-  const took = client.closeAt! - sent;
-  assert.ok(
-    took >= 1_000 - STAMP_SLACK_MS && took < 1_000 + 50 + 250,
-    `${took} ms`,
-  );
-  assert.equal(client.received().length, 0);
-  assert.equal(r.edge.models.length, 0);
-});
+// Each stalls its head or body after a delay: the sniff holding an open
+// prefix ("GET /" could still be a push line), or a connection silent after
+// connecting, then a decided model prefix or an undecided one.
+const DELAYS = [
+  { how: "the sniff held its first bytes 600 ms", first: "/", silentMs: 0 },
+  {
+    how: "silent 600 ms after connecting, decided",
+    first: "/v",
+    silentMs: 600,
+  },
+  {
+    how: "silent 600 ms after connecting, undecided",
+    first: "/",
+    silentMs: 600,
+  },
+];
 
-test("R-sniff: a model body whose sniff waited on its first bytes closes at requestTimeout from its first byte (F041)", async () => {
-  const r = await rig({ relay: { modelTimeouts: ANCHOR_TIMEOUTS } });
-  const client = await connectRawClient(r.relay.port);
-  const sent = performance.now();
-  client.socket.write("POST /");
-  await sleep(600);
-  client.socket.write(
-    Buffer.concat([
-      Buffer.from(
-        "v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n",
-      ),
-      randomBytes(3),
-    ]),
-  );
-  await until(() => client.closeAt !== undefined, 3_500);
-  const took = client.closeAt! - sent;
-  assert.ok(
-    took >= 1_500 - STAMP_SLACK_MS && took < 1_500 + 50 + 250,
-    `${took} ms`,
-  );
-  assert.equal(client.received().length, 0);
-});
+for (const { how, first, silentMs } of DELAYS) {
+  test(`R-sniff: a model head closes at headersTimeout from the accept, not its first byte or the hand-on: ${how} (F041, D35)`, async () => {
+    const r = await rig({ relay: { modelTimeouts: ANCHOR_TIMEOUTS } });
+    const client = await connectRawClient(r.relay.port);
+    const connected = performance.now();
+    if (silentMs) await sleep(silentMs);
+    client.socket.write(`GET ${first}`);
+    await sleep(600 - silentMs || 1);
+    client.socket.write(
+      `${"/v1/models".slice(first.length)} HTTP/1.1\r\nHost: x\r\n`,
+    );
+    await until(() => client.closeAt !== undefined, 3_000);
+    const took = client.closeAt! - connected;
+    assert.ok(
+      took >= 1_000 - STAMP_SLACK_MS && took < 1_000 + 50 + 250,
+      `${took} ms`,
+    );
+    assert.equal(client.received().length, 0);
+    assert.equal(r.edge.models.length, 0);
+  });
+
+  test(`R-sniff: a model body closes at requestTimeout from the accept: ${how} (F041, D35)`, async () => {
+    const r = await rig({ relay: { modelTimeouts: ANCHOR_TIMEOUTS } });
+    const client = await connectRawClient(r.relay.port);
+    const connected = performance.now();
+    if (silentMs) await sleep(silentMs);
+    client.socket.write(`POST ${first}`);
+    await sleep(600 - silentMs || 1);
+    client.socket.write(
+      Buffer.concat([
+        Buffer.from(
+          `${"/v1/messages".slice(first.length)} HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n`,
+        ),
+        randomBytes(3),
+      ]),
+    );
+    await until(() => client.closeAt !== undefined, 3_500);
+    const took = client.closeAt! - connected;
+    assert.ok(
+      took >= 1_500 - STAMP_SLACK_MS && took < 1_500 + 50 + 250,
+      `${took} ms`,
+    );
+    assert.equal(client.received().length, 0);
+  });
+}
 
 test("R-sniff: a kept-alive model connection with a partial next head closes at keepAliveTimeout plus its buffer from the finish (D22)", async () => {
   const r = await rig({

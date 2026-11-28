@@ -92,6 +92,10 @@ import {
   until,
   writeRaceFree,
 } from "./test/gitPushRaw.ts";
+import {
+  pushAnswerOrigins,
+  type PushAnswerOrigin,
+} from "./test/pushAnswerOrigin.ts";
 
 // V5's providers read a configured GitHub; the real settings stay untouched.
 vi.mock("./githubSettings.ts", async (importActual) => {
@@ -1191,14 +1195,16 @@ test("P11: an early counted 413 reaches real git as HTTP 413 within the hard 15 
   // 3 MiB that do not compress: a probe POST, then a chunked upload.
   await f.commit(clone, "blob.bin", randomBytes(3 * 1024 * 1024));
   const result = await f.git(clone, ["push", "origin", "HEAD:refs/heads/t2"]);
-  // F042: the answers' origin, should git not see the 413.
-  const origin = responseOrigin(hop, f.pushEvents);
+  // F042, D37: each answer's origin, attached to every failure below; the
+  // 413 git must see is the edge's own.
+  const { text: origin, origins } = responseOrigin(hop, f.pushEvents);
   assert.equal(result.killed, false, `git ran past ${GIT_BOUND_MS} ms`);
   assert.notEqual(result.code, 0);
   assert.ok(result.ms < GIT_BOUND_MS, `${result.ms} ms`);
   assert.match(result.stderr, /HTTP 413/, origin);
   assert.doesNotMatch(result.stderr, RESET);
   assertWholeAtGit(hop.exchanges().at(-1)!.down, 413, "too-large", origin);
+  assert.equal(origins.at(-1), "edge", origin);
   assert.equal(await f.bareRef("refs/heads/t2"), "");
   assert.ok(
     !receivePacks(f.fake).some(
@@ -1311,19 +1317,26 @@ const KNOWN_REFUSALS = [
 ] as const;
 
 /**
- * Where git's answers came from, for a failed assertion (F042). Per hop
- * connection: each request's method and the up byte count, each answer's
- * status, Content-Length, body byte count and the known refusal whose fixed
- * text the body is (the relay's local 400 has the gateway's `bad-request`
- * text, so the text alone does not name the origin). Per edge push
- * connection: the route's stamp names, in order. An answer the edge never
- * stamped came from the relay. Methods, counts, codes and names only: the up
- * bytes hold the ticket, and no request target, header or body is shown.
+ * Where git's answers came from (F042, D37). Per hop connection: each
+ * request's method and the up byte count, each answer's status, its origin
+ * (`edge`, `relay` or `fake`, from `pushAnswerOrigins`), Content-Length,
+ * body byte count and the known refusal whose fixed text the body is (the
+ * relay's local 400 has the gateway's `bad-request` text, so the text alone
+ * does not name the origin). Per edge push connection: the route's stamp
+ * names, in order. Methods, counts, codes and names only: the up bytes hold
+ * the ticket, and no request target, header or body is shown.
  */
 function responseOrigin(
   hop: { exchanges(): { up: Buffer; down: Buffer }[] },
   events: readonly GitPushEvent[],
-): string {
+): { text: string; origins: PushAnswerOrigin[] } {
+  const statuses = hop
+    .exchanges()
+    .flatMap((one) =>
+      parseMessages(one.down, true).map((message) => statusOf(message.head)),
+    );
+  const origins = pushAnswerOrigins(statuses, events);
+  let next = 0;
   const exchanges = hop.exchanges().map((one) => ({
     methods: parseMessages(one.up, false).map(
       (message) => /^[A-Z]+/.exec(message.head)?.[0] ?? "?",
@@ -1335,6 +1348,7 @@ function responseOrigin(
       const text = message.body.toString("utf8");
       return {
         status: statusOf(message.head),
+        origin: origins[next++],
         contentLength: length === undefined ? null : Number(length),
         bodyBytes: message.body.length,
         refusal:
@@ -1346,10 +1360,13 @@ function responseOrigin(
   const edge = new Map<number, string[]>();
   for (const event of events)
     edge.set(event.conn, [...(edge.get(event.conn) ?? []), event.name]);
-  return JSON.stringify({
-    exchanges,
-    edge: [...edge].map(([conn, names]) => ({ conn, names })),
-  });
+  return {
+    text: JSON.stringify({
+      exchanges,
+      edge: [...edge].map(([conn, names]) => ({ conn, names })),
+    }),
+    origins,
+  };
 }
 
 /**
@@ -1477,7 +1494,9 @@ test("P14 (D-9): a close-delimited early 403 reaches real git byte-identical, no
   );
 }, 60_000);
 
-test("P14-edge (D21, F027): straight to the edge over the relay's mTLS and pandeck-push/1, a client that never ends or closes gets the whole close-delimited 403 and is destroyed by the edge's own drain bound, 500 ms after it; the slot frees", async () => {
+test("P14-edge (D21, F027): straight to the edge over the relay's mTLS and pandeck-push/1, a client that never ends or closes gets the whole close-delimited 403 and is destroyed by the edge's own drain bound, 500 ms after it; the slot frees", async ({
+  annotate,
+}) => {
   const f = await setUp();
   const early = answerEarly(f, "close");
   const path = `github-git/${OWNER}/${REPO}.git`;
@@ -1536,14 +1555,23 @@ test("P14-edge (D21, F027): straight to the edge over the relay's mTLS and pande
   // relay's 500 ms bound (P14) and from any close of the client's.
   assert.ok(destroyed !== undefined, "destroyed by the edge");
   assert.ok(released !== undefined && released >= destroyed);
+  // D21, D40: anchored at `whole`, the end callback that starts the drain
+  // timer: never before the scheduled 2 s drain plus 500 ms destroy, and
+  // within 25 ms of scheduler lateness for both timers. The FIN it follows
+  // is the edge's own, within 5 ms of it.
   const sinceWhole = destroyed - whole;
-  assert.ok(
-    sinceWhole >= LINGER_MS + 500 - 20 && sinceWhole <= LINGER_MS + 500 + 250,
-    `destroyed ${Math.round(sinceWhole)} ms after the answer was whole`,
+  const wholeAfterFin = whole - fin;
+  const freedAfterDestroy = released - destroyed;
+  await annotate(
+    `P14-edge: destroy-whole ${sinceWhole.toFixed(2)} ms, whole-fin ${wholeAfterFin.toFixed(2)} ms, slot freed ${freedAfterDestroy.toFixed(2)} ms after destroy`,
   );
   assert.ok(
-    destroyed - fin <= LINGER_MS + 500 + 250,
-    `destroyed ${Math.round(destroyed - fin)} ms after the FIN`,
+    sinceWhole >= LINGER_MS + 500 && sinceWhole <= LINGER_MS + 500 + 25,
+    `destroyed ${sinceWhole.toFixed(2)} ms after the answer was whole`,
+  );
+  assert.ok(
+    wholeAfterFin <= 5,
+    `whole ${wholeAfterFin.toFixed(2)} ms after the FIN`,
   );
   assert.ok(client.closeAt! >= destroyed, "the client closed only then");
   assert.ok(client.endAt !== undefined && client.endAt <= destroyed);

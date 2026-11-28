@@ -156,6 +156,8 @@ export interface GitPushEvent {
   at: number;
   /** On `upstream-connect`: TCP connect start to `secureConnect`. */
   upstreamConnectMs?: number;
+  /** On `answer`: the status the edge answered with, local or GitHub's. */
+  status?: number;
 }
 
 interface SocketState {
@@ -410,7 +412,7 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
     const conn = ++seq;
     const stamp = (
       name: GitPushEventName,
-      extra: { upstreamConnectMs?: number } = {},
+      extra: { upstreamConnectMs?: number; status?: number } = {},
     ): void => deps.debug?.({ conn, name, at: performance.now(), ...extra });
     stamp("accept");
     // §2.7: the edge keeps reading after its own FIN.
@@ -697,7 +699,7 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
     ): void => {
       if (answered) return;
       answered = true;
-      stamp("answer");
+      stamp("answer", { status });
       abort.abort();
       destroyUpstream();
       stopForwarding();
@@ -756,7 +758,7 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
     ): void => {
       answered = true;
       forwarded = true;
-      stamp("answer");
+      stamp("answer", { status });
       obs?.status(status);
       const head = forwardedHead(status, rawHeaders);
       const tracker = bodyTracker(framing, { trailers: true });

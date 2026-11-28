@@ -717,16 +717,16 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
   // `requestTimeout`, `closeIdleConnections`) on `listening`, before any
   // socket is handed on; `model.close()` stops it.
   model.emit("listening");
-  // The first message's clocks from its first byte on both runtimes; on
-  // Bun, which tracks only sockets it accepted itself, the whole lifecycle,
-  // from the server's own values, by the relay (D16a, F041).
+  // The first message's clocks from the accept on both runtimes; on Bun,
+  // which tracks only sockets it accepted itself, the whole lifecycle, from
+  // the server's own values, by the relay (D16a, F041, D35).
   const lifecycle = createModelLifecycle(model);
   // Bun's parser for handed-on sockets loses a request that completes while
   // the previous response runs: one message at a time (D24).
   const pipeline = HANDED_ON_UNTRACKED ? createModelPipeline(model) : undefined;
   model.on("connection", (socket: net.Socket) => {
     track(socket);
-    lifecycle.watch(socket, pushTunnel.firstByteAt(socket));
+    lifecycle.watch(socket, pushTunnel.acceptedAt(socket));
     pipeline?.watch(socket);
   });
   model.on("clientError", (_err, socket) => socket.destroy());

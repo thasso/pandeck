@@ -2185,23 +2185,23 @@ path above.
     and an idle kept-alive connection would stay open until the relay's close.
     Under Bun the relay therefore runs that lifecycle itself
     (`relay/modelLifecycle.ts`), from the model server's own values and with no
-    new ones: the head and the request measured from the message's first byte
-    and checked every `connectionsCheckingInterval`, idle keep-alive closed
-    `keepAliveTimeout` plus `keepAliveTimeoutBuffer` after the response, each by
-    destroying the socket as the server's `clientError` does. A partial next
-    head does not stop the keep-alive deadline; only a parsed request does, as
-    on both runtimes' listening servers. A CONNECT leaves that lifecycle, as on
-    a listening server. Where the clocks start: a listening server, Node's or
-    Bun's, measures a connection's first message from its first byte, and a
-    connection that sends nothing from its accept. After a hand-on both runtimes
-    would start that message's clocks at the hand-on, after the sniff read up to
-    17 bytes, so the sniff records its first byte's time and the relay measures
-    the first message from it on both runtimes (on Node only until that request
-    is whole; Node's own tracking does the rest). A connection that has not been
-    routed yet is closed by the sniff once the model server's `headersTimeout`
-    passed since that first byte (or the accept), or the sniff's own 60 s from
-    the accept, whichever comes first. With `headersTimeout` at 60 s both are 60
-    s. A natively listening Bun 1.4.2 also closes a connection that sends
+    new ones: the head and the request measured from the accept for a
+    connection's first message and from its first byte for a kept-alive
+    connection's next one, checked every `connectionsCheckingInterval`, idle
+    keep-alive closed `keepAliveTimeout` plus `keepAliveTimeoutBuffer` after the
+    response, each by destroying the socket as the server's `clientError` does.
+    A partial next head does not stop the keep-alive deadline; only a parsed
+    request does, as on both runtimes' listening servers. A CONNECT leaves that
+    lifecycle, as on a listening server. Where the clocks start: the configured
+    protections run from the accept, so a silent or slow connection holds
+    nothing past them (D35). After a hand-on both runtimes would start the first
+    message's clocks at the hand-on, after the sniff read up to 17 bytes, so the
+    sniff records the accept time and the relay measures the first message from
+    it on both runtimes (on Node only until that request is whole; Node's own
+    tracking does the rest). A connection that has not been routed yet is closed
+    by the sniff at the model server's `headersTimeout` or the sniff's own 60 s,
+    whichever comes first, both from the accept. With `headersTimeout` at 60 s
+    both are 60 s. A natively listening Bun 1.4.2 closes a connection that sends
     nothing after about 12 s, whatever `headersTimeout` says (about 3 s with a 2
     s one); the relay does not copy that and keeps the configured 60 s.
     Pipelining: Bun's parser for handed-on sockets binds each request's response

@@ -192,17 +192,17 @@ export interface PushTunnel {
    * A new connection on the relay's loopback listener: its first bytes,
    * then this tunnel or `model` (`unshift`, `emit("connection")`, then
    * `resume()`, since the sniff paused it). Until its first bytes decide,
-   * the connection is closed at the head deadline from the connection, or
-   * at the model server's own `headersTimeout` from its first byte (from
-   * the connection while it sent none), whichever comes first: an HTTP head
-   * the listening model server would have closed (F041).
+   * the connection is closed at the head deadline or at the model server's
+   * own `headersTimeout`, whichever comes first, both from the accept: a
+   * silent or slow connection holds nothing past the configured bound
+   * (F041, D35).
    */
   route(socket: net.Socket, model: ModelServer): void;
   /**
-   * When a connection handed on to the model server sent its first byte
-   * (`performance.now()`): where its first message's clocks start.
+   * When a connection handed on to the model server was accepted
+   * (`performance.now()`): where its first message's clocks start (D35).
    */
-  firstByteAt(socket: net.Socket): number | undefined;
+  acceptedAt(socket: net.Socket): number | undefined;
   /**
    * A `/github-git/` request that reached the model server: a later request
    * on a model connection. The relay-local 421 `push-connection`.
@@ -507,7 +507,7 @@ export function createPushTunnel(deps: PushTunnelDeps): PushTunnel {
   };
 
   const refusedSockets = new WeakSet<net.Socket>();
-  const firstBytes = new WeakMap<net.Socket, number>();
+  const acceptedAt = new WeakMap<net.Socket, number>();
   const refuseOnModel = (req: IncomingMessage): void => {
     const socket = req.socket;
     // First, so every path below leaves it marked.
@@ -588,7 +588,6 @@ export function createPushTunnel(deps: PushTunnelDeps): PushTunnel {
         typeof model.headersTimeout === "number" && model.headersTimeout > 0
           ? model.headersTimeout
           : Infinity;
-      let firstAt: number | undefined;
       let buf = EMPTY;
       const stop = (): void => {
         clearTimeout(timer);
@@ -600,39 +599,26 @@ export function createPushTunnel(deps: PushTunnelDeps): PushTunnel {
         stop();
         socket.destroy();
       };
-      /** The earlier of the head deadline and the model's, from now. */
-      const deadline = (): number =>
-        Math.max(
-          0,
-          Math.min(
-            limits.headMs - (performance.now() - startedAt),
-            modelHeadMs - (performance.now() - (firstAt ?? startedAt)),
-          ),
-        );
       const onData = (chunk: Buffer): void => {
-        if (firstAt === undefined) {
-          firstAt = performance.now();
-          clearTimeout(timer);
-          timer = setTimeout(onEnd, deadline());
-        }
         buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
         const route = sniffPush(buf);
         if (!route) return;
         stop();
         if (route === "push") return accept(socket, buf, startedAt);
-        firstBytes.set(socket, firstAt);
+        acceptedAt.set(socket, startedAt);
         socket.pause();
         socket.unshift(buf);
         model.emit("connection", socket);
         // A socket paused before the handoff stays paused (v05 §5.2).
         socket.resume();
       };
-      let timer = setTimeout(onEnd, deadline());
+      // The earlier of the head deadline and the model's, from the accept.
+      const timer = setTimeout(onEnd, Math.min(limits.headMs, modelHeadMs));
       socket.on("data", onData);
       socket.on("end", onEnd);
       socket.on("error", onEnd);
     },
-    firstByteAt: (socket) => firstBytes.get(socket),
+    acceptedAt: (socket) => acceptedAt.get(socket),
     refuseOnModel,
     refused: (socket) => refusedSockets.has(socket),
     async drain(ms) {

@@ -50,6 +50,9 @@
  * until `release`. Every GET `info/refs` gets an empty repository's
  * advertisement, every probe POST (length 4) a bodiless 200.
  */
+// D28/D34: first, before any other module's top-level code, the measured
+// roles run the production allocator guard (`bun-git-push-allocator.ts`).
+import "./bun-git-push-allocator.ts";
 import assert from "node:assert/strict";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import {
@@ -85,17 +88,8 @@ import { GATEWAY_REFUSAL_MARKER } from "../../app/server/src/gateway/refusals.ts
 import { edgeTlsFor } from "../../app/server/src/gateway/x509.ts";
 import { runGitCredential } from "../../app/server/src/relay/gitCredential.ts";
 import { loadInterceptCa } from "../../app/server/src/relay/interceptCa.ts";
+import { pushAnswerOrigins } from "../../app/server/src/test/pushAnswerOrigin.ts";
 import { enrollRelay, startRelay } from "../../app/server/src/relay/relay.ts";
-import { ensureAllocatorSetting as ensureEdgeAllocator } from "../../app/server/src/gatewayEdgeAllocator.ts";
-import { ensureAllocatorSetting as ensureRelayAllocator } from "../../app/server/src/relay/allocatorGuard.ts";
-
-// D28/D34: the measured roles run the production allocator guard, the very
-// function `gateway-edge.js` and `relay.js run` call, before anything else:
-// each re-executes itself in place with `MIMALLOC_PURGE_DELAY=0`, as the
-// shipping entries do, and reports only whether the setting is in effect.
-if (process.argv[2] === "edge") ensureEdgeAllocator();
-else if (process.argv[2] === "relay") ensureRelayAllocator();
-
 const SUCCESS = "bun-git-push: all checks passed";
 const OWNER = "castlabs";
 const LOGIN = "fake-user";
@@ -106,6 +100,13 @@ const RSS_LIMIT = 64 * MIB;
 const RSS_LOADED_LIMIT = 80 * MIB;
 /** D29: the lowest 1-minute load over the warm series that makes a run loaded. */
 const LOADED_AT = 8;
+/** D31: stack a's warm pushes compared, 1-based and inclusive. */
+const GROWTH_EARLY = [51, 60] as const;
+const GROWTH_LATE = [91, 100] as const;
+/** D31: how far the late window's minimum may sit above the early one's. */
+const GROWTH_LIMIT = 6 * MIB;
+/** D31: the quiescent residual is read this long after the warm series. */
+const QUIESCENT_MS = 10_000;
 const GIT_BOUND_MS = 15_000;
 const LINGER_MS = 2_000;
 /** The cap the GitHub-first and local early cases run under (S2). */
@@ -1194,6 +1195,7 @@ async function rssBaseline(children: Child[]) {
   const peak: Record<string, number> = {};
   const last: Record<string, number> = {};
   const segments = new Set<Record<string, number>>();
+  const lows = new Set<Record<string, number>>();
   for (const child of children) {
     base[child.name] = median(idle[child.name]!);
     peak[child.name] = last[child.name] = base[child.name]!;
@@ -1206,6 +1208,10 @@ async function rssBaseline(children: Child[]) {
         peak[child.name] = Math.max(peak[child.name]!, rss);
         for (const segment of segments)
           segment[child.name] = Math.max(segment[child.name] ?? 0, rss);
+        // A zombie's missing VmRSS reads as 0: no minimum from it.
+        if (rss > 0)
+          for (const low of lows)
+            low[child.name] = Math.min(low[child.name] ?? Infinity, rss);
       } catch {
         // exited
       }
@@ -1232,6 +1238,39 @@ async function rssBaseline(children: Child[]) {
           return over(segment);
         },
       };
+    },
+    /**
+     * A stretch of work's minimum RSS per process, in bytes (D31). Sampled
+     * at its start and end as well as every 20 ms, so a short stretch has
+     * readings; a process with none (it exited) is absent from the result.
+     */
+    low() {
+      const low: Record<string, number> = {};
+      lows.add(low);
+      sample();
+      return {
+        stop(): Record<string, number> {
+          sample();
+          lows.delete(low);
+          return { ...low };
+        },
+      };
+    },
+    /**
+     * Each process's RSS now over its baseline, in bytes (D31's residual),
+     * read fresh; a process that cannot be read is absent from the result.
+     */
+    residual(): Record<string, number> {
+      const out: Record<string, number> = {};
+      for (const child of children)
+        try {
+          const rss = rssOf(child.pid);
+          // A zombie has no VmRSS line, which reads as 0.
+          if (rss > 0) out[child.name] = rss - base[child.name]!;
+        } catch {
+          // exited: absent, which the D31 check fails
+        }
+      return out;
     },
     /** The run's peak over the baseline and its final residual, per process. */
     final(): {
@@ -1287,6 +1326,101 @@ function rssBound(window: string, streaming = false): number {
     boundMiB: bound / MIB,
   });
   return bound;
+}
+
+/**
+ * D31, the no-growth check over stack a's warm series, in every run and
+ * every load class, per process:
+ *
+ * - the lowest RSS over pushes 91-100 is at most `GROWTH_LIMIT` above the
+ *   lowest over pushes 51-60. `perPush[i]` is push i+1's minimum: the
+ *   lowest reading from that push's ticket to the next push's, so the two
+ *   windows' minima are the minima of their pushes' minima;
+ * - the quiescent residual, read `QUIESCENT_MS` after the series with no
+ *   traffic, is at most 64 MiB over the process's idle baseline.
+ *
+ * A series shorter than 100 pushes (`quick`) has no windows: the growth
+ * condition is reported as not applied, never as passed. A window or
+ * residual with a missing reading fails.
+ */
+function noGrowth(
+  perPush: Record<string, number>[],
+  residual: Record<string, number>,
+  procs: readonly string[],
+): { growthApplied: boolean; failures: string[]; byProcess: Message } {
+  const growthApplied = perPush.length >= GROWTH_LATE[1];
+  const failures: string[] = [];
+  const byProcess: Message = {};
+  const lowest = (proc: string, [from, to]: readonly [number, number]) => {
+    const values = perPush.slice(from - 1, to).map((one) => one[proc]);
+    return values.length === to - from + 1 &&
+      values.every((one) => typeof one === "number" && Number.isFinite(one))
+      ? Math.min(...(values as number[]))
+      : undefined;
+  };
+  const mib = (bytes: number | undefined) =>
+    bytes === undefined ? null : +(bytes / MIB).toFixed(1);
+  for (const proc of procs) {
+    const out: Message = {};
+    if (growthApplied) {
+      const early = lowest(proc, GROWTH_EARLY);
+      const late = lowest(proc, GROWTH_LATE);
+      const growth =
+        early === undefined || late === undefined ? undefined : late - early;
+      Object.assign(out, {
+        earlyMinMiB: mib(early),
+        lateMinMiB: mib(late),
+        growthMiB: mib(growth),
+      });
+      if (growth === undefined)
+        failures.push(`no-growth: ${proc} has a push without an RSS reading`);
+      else if (growth > GROWTH_LIMIT)
+        failures.push(
+          `no-growth: ${proc} min over pushes 91-100 is ${(growth / MIB).toFixed(1)} MiB above 51-60 (limit ${GROWTH_LIMIT / MIB} MiB)`,
+        );
+    }
+    const left = residual[proc];
+    out.residualMiB = mib(left);
+    if (left === undefined || !Number.isFinite(left))
+      failures.push(`no-growth: ${proc} has no quiescent residual reading`);
+    else if (left > RSS_LIMIT)
+      failures.push(
+        `no-growth: ${proc} quiescent residual ${(left / MIB).toFixed(1)} MiB over idle (limit ${RSS_LIMIT / MIB} MiB)`,
+      );
+    byProcess[proc] = out;
+  }
+  return { growthApplied, failures, byProcess };
+}
+
+/** The D31 check itself, on series whose verdicts are known. */
+function noGrowthSelfCheck(): void {
+  const procs = ["relay", "edge"];
+  const series = (late: number, n = 100) =>
+    Array.from({ length: n }, (_, i) => ({
+      relay: 100 * MIB + (i >= 90 ? late : 0),
+      edge: 90 * MIB,
+    }));
+  const flat = { relay: 10 * MIB, edge: 10 * MIB };
+  const failures = (
+    perPush: Record<string, number>[],
+    residual: Record<string, number> = flat,
+  ) => noGrowth(perPush, residual, procs).failures.length;
+  assert.equal(failures(series(0)), 0);
+  assert.equal(failures(series(GROWTH_LIMIT)), 0, "the limit itself passes");
+  assert.equal(failures(series(GROWTH_LIMIT + 1)), 1, "a byte above fails");
+  assert.equal(failures(series(0), { ...flat, edge: RSS_LIMIT }), 0);
+  assert.equal(failures(series(0), { ...flat, edge: RSS_LIMIT + 1 }), 1);
+  assert.equal(failures(series(0), { relay: flat.relay }), 1, "no residual");
+  const gap = series(0);
+  delete (gap[55] as Partial<Record<string, number>>).edge;
+  assert.equal(failures(gap), 1, "a push without a reading fails");
+  // A growing early floor is compared by its minimum, not its last push.
+  const dip = series(GROWTH_LIMIT);
+  dip[50]!.relay = 100 * MIB - 1;
+  assert.equal(failures(dip), 1);
+  const short = noGrowth(series(GROWTH_LIMIT * 2, 5), flat, procs);
+  assert.equal(short.growthApplied, false);
+  assert.equal(short.failures.length, 0, "a short series checks residual only");
 }
 
 /**
@@ -2258,15 +2392,21 @@ async function interceptedRequest(
   }
 }
 
-/** 100 warm 32 MiB pushes, each ≤ 5 s, 0 stalls (F011, J-2, J-3). */
+/**
+ * 100 warm 32 MiB pushes, each ≤ 5 s, 0 stalls (F011, J-2, J-3), with each
+ * push's minimum RSS and the quiescent residual for D31's no-growth check.
+ */
 async function phaseWarm(s: Stack, fake: Child, sizes: Sizes) {
   const times: number[] = [];
   const loads: number[] = [];
   const stalls: Message[] = [];
   const models: Message[] = [];
   let parity = 0;
+  /** D31: each push's minimum RSS per process, push 1 first. */
+  const perPush: Record<string, number>[] = [];
   const window = s.rss!.segment();
   for (let i = 0; i < sizes.warm; i++) {
+    const pushLow = s.rss!.low();
     loads.push(loadavg()[0]!);
     const ticket = await ticketFor(s, "sink");
     const from = await fakeCount(fake);
@@ -2298,9 +2438,33 @@ async function phaseWarm(s: Stack, fake: Child, sizes: Sizes) {
     check(ms <= 5_000, `warm ${i}: ${Math.round(ms)} ms`);
     if (i % 25 === 12 || (sizes.warm < 13 && i === sizes.warm - 1))
       models.push(await modelControl(s));
+    perPush.push(pushLow.stop());
   }
   loads.push(loadavg()[0]!);
   const over = window.stop();
+  // D31: quiet for 10 s, then each process's residual over idle.
+  await delay(QUIESCENT_MS);
+  const growth = noGrowth(perPush, s.rss!.residual(), ["relay", "edge"]);
+  for (const failure of growth.failures) check(false, failure);
+  note("noGrowth", {
+    growthApplied: growth.growthApplied,
+    ...(growth.growthApplied
+      ? {}
+      : { growthNotApplied: `series of ${sizes.warm} pushes, below 100` }),
+    windows: { early: GROWTH_EARLY, late: GROWTH_LATE },
+    growthLimitMiB: GROWTH_LIMIT / MIB,
+    residualAfterMs: QUIESCENT_MS,
+    residualLimitMiB: RSS_LIMIT / MIB,
+    byProcess: growth.byProcess,
+    perPushMinMiB: Object.fromEntries(
+      ["relay", "edge"].map((proc) => [
+        proc,
+        perPush.map((one) =>
+          one[proc] === undefined ? null : +(one[proc]! / MIB).toFixed(1),
+        ),
+      ]),
+    ),
+  });
   // D29: classified by the lowest reading during the series.
   const lowestLoad = Math.min(...loads);
   loadClass = { loaded: lowestLoad >= LOADED_AT, lowestLoad };
@@ -2777,6 +2941,7 @@ async function phaseGit(s: Stack, cap1: Stack, fake: Child, work: string) {
     during?: () => Promise<void>,
   ) => {
     const before = await fakeCount(fake);
+    const since = now();
     const running = gitRun(repo, envFor(stack), [
       "push",
       `https://github.com/${OWNER}/${repoName}.git`,
@@ -2789,8 +2954,20 @@ async function phaseGit(s: Stack, cap1: Stack, fake: Child, work: string) {
       });
     const result = await running;
     const free = await slotsFree(stack, LINGER_MS + 3_000);
+    // F042, D37: the status git reported and which hop produced it.
+    const statuses = [...result.stderr.matchAll(/HTTP (\d{3})/g)];
+    const gitStatus = statuses.length > 0 ? Number(statuses.at(-1)![1]) : null;
+    const origin =
+      gitStatus === null
+        ? null
+        : pushAnswerOrigins(
+            [gitStatus],
+            (await stack.edge.ask("events", { since }))
+              .events as GitPushEvent[],
+          )[0]!;
     const ok =
       result.code !== 0 &&
+      (name !== "413" || origin === "edge") &&
       !result.killed &&
       result.ms <= GIT_BOUND_MS &&
       expect.test(result.stderr) &&
@@ -2799,13 +2976,15 @@ async function phaseGit(s: Stack, cap1: Stack, fake: Child, work: string) {
       duringError === undefined;
     check(
       ok,
-      `git ${name}: code ${result.code} ${result.ms} ms killed=${result.killed} slots=${free} stderr-match=${expect.test(result.stderr)} reset=${RESET_TEXT.test(result.stderr)}`,
+      `git ${name}: code ${result.code} ${result.ms} ms killed=${result.killed} slots=${free} stderr-match=${expect.test(result.stderr)} reset=${RESET_TEXT.test(result.stderr)} status=${gitStatus} origin=${origin}`,
     );
     const got = await records(fake, before);
     rows.push({
       name,
       ms: result.ms,
       code: result.code,
+      gitStatus,
+      origin,
       slotsFreeMs: free,
       fakeRequests: got.map(
         (one) =>
@@ -3203,6 +3382,7 @@ async function main(dir: string, mode: string): Promise<void> {
     { PANDECK_ALLOCATOR_REEXEC: "1" },
   ])
     assert.throws(() => assertNoAllocatorEnv(poisoned), /D34/);
+  noGrowthSelfCheck();
   const started = now();
   try {
     const fake = await spawnRole("fake");

@@ -1168,10 +1168,12 @@ test("E-close (D-9): a close-delimited early 403 is whole at GitHub's EOF; git's
     client.error === undefined || client.error.at >= destroyed,
     `no reset while uploading after FIN: ${client.error?.code}`,
   );
+  // D40: from `whole`, which starts the drain timer: never before the
+  // scheduled linger plus 500 ms, within 25 ms of scheduler lateness.
   const sinceWhole = destroyed - edge.stamp("whole")!;
   assert.ok(
-    sinceWhole >= 1_500 + 500 - 20 && sinceWhole <= 1_500 + 500 + 200,
-    `destroyed ${Math.round(sinceWhole)} ms after whole`,
+    sinceWhole >= 1_500 + 500 && sinceWhole <= 1_500 + 500 + 25,
+    `destroyed ${sinceWhole.toFixed(2)} ms after whole`,
   );
   assert.ok(client.closeAt! >= destroyed, "closed only by that destroy");
   assert.equal(edge.observed[0]!.ended, "complete");
