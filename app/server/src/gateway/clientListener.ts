@@ -1294,8 +1294,9 @@ export async function startClientListener(
   ): boolean => reserveRelayId(rawHeaders, admitted) === "present";
   /**
    * The push route (D14): exactly one well-formed id not seen before, so a
-   * missing, repeated, malformed or replayed one is refused. Unattributed
-   * heads go on to the admission refusals.
+   * missing, repeated, malformed or replayed one is refused, and so is one
+   * below the floor, whose freshness cannot be known. Unattributed heads go
+   * on to the admission refusals.
    */
   const pushRelayIdRefused = (
     rawHeaders: readonly string[],
@@ -1305,7 +1306,8 @@ export async function startClientListener(
     return (
       disposition === "none" ||
       disposition === "invalid" ||
-      disposition === "present"
+      disposition === "present" ||
+      disposition === "below-floor"
     );
   };
   // Never listened: only admitted sockets reach it, through `connection`.

@@ -4270,7 +4270,12 @@ test("L-alpn: a client revoked elsewhere after the push handshake gets forbidden
   assert.equal(pushPaths(logs).length, 1);
 });
 
-test("L-alpn (D14): a push needs exactly one well-formed fresh relay id; missing, two, malformed or replayed get the marked 400 before any vault call or GitHub, under the fixed path", async () => {
+/**
+ * A real client listener with a real push ticket for `u1`: `push` sends an
+ * info-refs push head with these fields and returns the whole reply; each
+ * refusal records the shown path, reason and rid diagnostic.
+ */
+async function pushListener(relayDedupIntervals?: number) {
   const vault = stubVault();
   const logs: string[] = [];
   const refused: string[] = [];
@@ -4282,9 +4287,12 @@ test("L-alpn (D14): a push needs exactly one well-formed fresh relay id; missing
     forwarder: () => ({
       handleRequest: (_req, res) => res.end(),
       observeLocal: () => ({ refuse: () => {} }),
-      observeRaw: (_view, _admitted, shown) => ({
+      observeRaw: (_view, admitted, shown) => ({
         status: () => {},
-        refuse: (reason) => refused.push(`${shown} ${reason}`),
+        refuse: (reason) =>
+          refused.push(
+            `${shown} ${reason} rid=${admitted?.ridDiagnostic ?? "-"}`,
+          ),
         countRequest: () => {},
         countResponse: () => {},
         upstreamConnectMs: () => {},
@@ -4296,6 +4304,7 @@ test("L-alpn (D14): a push needs exactly one well-formed fresh relay id; missing
     log: (line) => logs.push(line),
     vault: vault.port,
     tools: undefined,
+    relayDedupIntervals,
   });
   open.push(clients);
   clients.registry.addUser("u1");
@@ -4318,6 +4327,11 @@ test("L-alpn (D14): a push needs exactly one well-formed fresh relay id; missing
     await socket.closed;
     return socket.text();
   };
+  return { push, vault, logs, refused };
+}
+
+test("L-alpn (D14): a push needs exactly one well-formed fresh relay id; missing, two, malformed or replayed get the marked 400 before any vault call or GitHub, under the fixed path", async () => {
+  const { push, vault, logs, refused } = await pushListener();
   const fresh = relayId();
   const cases: [string, string[]][] = [
     ["missing", []],
@@ -4342,10 +4356,31 @@ test("L-alpn (D14): a push needs exactly one well-formed fresh relay id; missing
   assert.match(replay, /^HTTP\/1\.1 400 /);
   assert.deepEqual(vault.calls, ["get u1"]);
   assert.deepEqual(refused, [
-    ...cases.map(() => "/github-git/info-refs git-push-bad-request"),
-    "/github-git/info-refs git-push-not-connected",
-    "/github-git/info-refs git-push-bad-request",
+    "/github-git/info-refs git-push-bad-request rid=-",
+    ...Array(3).fill("/github-git/info-refs git-push-bad-request rid=invalid"),
+    "/github-git/info-refs git-push-not-connected rid=-",
+    "/github-git/info-refs git-push-bad-request rid=-",
   ]);
   for (const line of logs)
     assert.doesNotMatch(line, /fake-owner|fake-repo|pdpt_/, line);
+});
+
+test("L-alpn (D14): a push id below the dedup floor counts as a replay: the marked 400 before any vault call, with the rid=below-floor diagnostic", async () => {
+  // One interval of capacity: ids 2 then 4 leave two intervals, so the
+  // oldest is compacted away and the floor rises to 2.
+  const { push, vault, refused } = await pushListener(1);
+  const boot = randomBytes(16).toString("hex");
+  const rid = (n: number) => `x-pandeck-relay-id: ${boot}:${n}`;
+  for (const n of [2, 4])
+    assert.doesNotMatch(await push(rid(n)), /^HTTP\/1\.1 400 /, `id ${n}`);
+  assert.deepEqual(vault.calls, ["get u1", "get u1"]);
+  // 1 was never seen, but lies below the floor: its freshness is unknown.
+  const text = await push(rid(1));
+  assert.match(text, /^HTTP\/1\.1 400 /);
+  assert.ok(text.endsWith(gitPushRefusal("bad-request").body));
+  assert.deepEqual(vault.calls, ["get u1", "get u1"], "no vault call");
+  assert.equal(
+    refused.at(-1),
+    "/github-git/info-refs git-push-bad-request rid=below-floor",
+  );
 });
