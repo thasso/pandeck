@@ -1,0 +1,1797 @@
+/**
+ * git push through the gateway end to end (Task-1447 plan v02 V4): real git,
+ * with the documented castlabs-only push config (§6) in a temp global file,
+ * pushes `https://github.com/castlabs/<r>.git` to an enrolled relay's
+ * loopback listener; the relay carries it over mutual TLS to `startEdge`'s
+ * push route, which reads the user's GitHub view from a real vault process
+ * and pushes to the loopback GitHub fake, whose receive-pack runs the real
+ * `git receive-pack` on a bare repository.
+ *
+ * The push ticket reaches git only through git's in-memory credential
+ * exchange: the helper is a `#!/bin/sh` shim holding the relay socket's path
+ * and nothing else, running the production `relay/main.ts git-credential`,
+ * which ignores `store` and `erase`. No ticket or token is in a file, URL,
+ * argv or environment value. git runs with no system config, no prompt,
+ * a temp `HOME` and only `file` and `http`, so a URL that missed its rewrite
+ * fails instead of reaching github.com. Every value is fake.
+ *
+ * V5 drives Pandeck's delivery path (`runPushWorkflow`, the hosting resolvers
+ * and the tag tool) on the same fixture through this process's environment.
+ * Its https reads go to the fake on its own port by `insteadOf` and curl's
+ * resolve entry, with every proxy and foreign CA variable removed, so no
+ * request leaves the machine.
+ *
+ * It drives git against loopback fakes, so it runs through `pnpm
+ * test:loopback` while developed (docs/child-processes.md#test-environment);
+ * `test/setup.ts` already drops proxy, token, askpass and CA variables.
+ *
+ * Each case builds its own fixture and shares nothing; `afterEach` checks the
+ * case's lines and state for secrets before it closes the fixture.
+ */
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { Readable, Writable } from "node:stream";
+import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
+import { DATA_DIR } from "./config.ts";
+import type { GitPushEvent, GitPushLimits } from "./gateway/gitPushRoute.ts";
+import {
+  canonicalGithubPushUrl,
+  hostingProviderForRepo,
+} from "./gitHosting.ts";
+import { getGithubConfigIfAvailable } from "./githubSettings.ts";
+import { resolvePushLinks } from "./pushLinks.ts";
+import { resolvePushTarget, runPushWorkflow } from "./pushWorkflow.ts";
+import { publishApprovedTag } from "./tools/workshop/gitTagTools.ts";
+import { resolveManagedHosting } from "./tools/workshop/managedDeliveryTargets.ts";
+import { DEFAULT_WORKER_SIDE } from "./workers/placement.ts";
+import { GATEWAY_REFUSAL_MARKER } from "./gateway/refusals.ts";
+import { edgeVaultLinkFile } from "./gateway/vaultMethods.ts";
+import { startVaultServer } from "./gateway/vaultServer.ts";
+import { edgeTlsFor, selfSignedIdentity } from "./gateway/x509.ts";
+import { startEdge } from "./gatewayEdge.ts";
+import { runGitCredential } from "./relay/gitCredential.ts";
+import { enrollRelay, startRelay } from "./relay/relay.ts";
+import {
+  CLIENT_ID,
+  CLIENT_PW,
+  PUBLIC_ORIGIN,
+  startFakeIssuer,
+} from "./test/gatewayUiIssuer.ts";
+import {
+  FAKE_GITHUB_CLIENT,
+  FAKE_GITHUB_CODE,
+  FAKE_GITHUB_USER,
+  fakeGithubApp,
+  startGithubFake,
+  type GithubFake,
+  type SeenGithubRequest,
+} from "./test/githubFake.ts";
+import {
+  chunkedBody,
+  connectRawClient,
+  splitResponse,
+  until,
+  writeRaceFree,
+} from "./test/gitPushRaw.ts";
+
+// V5's providers read a configured GitHub; the real settings stay untouched.
+vi.mock("./githubSettings.ts", async (importActual) => {
+  const actual = await importActual<typeof import("./githubSettings.ts")>();
+  return {
+    ...actual,
+    getGithubConfigIfAvailable: vi.fn(actual.getGithubConfigIfAvailable),
+  };
+});
+
+const EDGE_ISSUER = "https://issuer.test";
+const MUTATION = { origin: PUBLIC_ORIGIN, "x-gateway-ui": "1" };
+const OWNER = "castlabs";
+/** Placeholder names only; no live repository is named here. */
+const REPO = "fake-push";
+const REPO_RO = "fake-push-ro";
+const REPO_NOAPP = "fake-push-noapp";
+const REPO_OTHER = "fake-push-other";
+const LOGIN = FAKE_GITHUB_USER.login;
+/** The hard wall-clock bound on a refused push (plan AC17). */
+const GIT_BOUND_MS = 15_000;
+/** The push route's drain bound after a whole answer (`lingerMs`). */
+const LINGER_MS = 2_000;
+/** The ticket store's per-client count (`gitPush.ts`). */
+const TICKETS_PER_CLIENT = 32;
+const TICKET_RE = /pdpt_[A-Za-z0-9_-]{43}/g;
+
+const edgeTls = edgeTlsFor(["localhost", "127.0.0.1"], undefined);
+const agent = new https.Agent({ ca: edgeTls.caCertPem, keepAlive: true });
+const RELAY_MAIN = resolve("src", "relay/main.ts");
+const TSX = import.meta.resolve("tsx");
+let distDir: string;
+let gitSkip: string | undefined;
+
+type Fixture = Awaited<ReturnType<typeof setUp>>;
+const open: { close(): unknown }[] = [];
+let current: Fixture | undefined;
+beforeAll(async () => {
+  distDir = mkdtempSync(join(tmpdir(), "gateway-dist-"));
+  writeFileSync(
+    join(distDir, "gateway.html"),
+    "<!doctype html><title>g</title>",
+  );
+  const version = await new Promise<string>((done) =>
+    execFile("git", ["--version"], (err, stdout) => done(err ? "" : stdout)),
+  );
+  const [, major, minor] = /(\d+)\.(\d+)/.exec(version) ?? [];
+  if (!major || Number(major) < 2 || (major === "2" && Number(minor) < 32))
+    gitSkip = `git missing or too old: ${version.trim()}`;
+});
+
+afterEach(async () => {
+  try {
+    if (current) assertRedacted(current);
+  } finally {
+    current = undefined;
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    vi.mocked(getGithubConfigIfAvailable).mockReset();
+    while (open.length) await open.pop()!.close();
+  }
+});
+
+afterAll(() => {
+  agent.destroy();
+  rmSync(distDir, { recursive: true, force: true });
+});
+
+const delay = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+function filesUnder(dir: string): { path: string; text: string }[] {
+  const files: { path: string; text: string }[] = [];
+  for (const entry of readdirSync(dir, {
+    withFileTypes: true,
+    recursive: true,
+  }))
+    if (entry.isFile()) {
+      const path = join(entry.parentPath, entry.name);
+      files.push({ path, text: readFileSync(path, "latin1") });
+    }
+  return files;
+}
+
+/** The request framing a head declares, as the fake records it. */
+const framingOf = (head: string) =>
+  /^transfer-encoding:\s*chunked/im.test(head)
+    ? "chunked"
+    : /^content-length:/im.test(head)
+      ? "length"
+      : "none";
+
+/** An HTTP response head's status. */
+const statusOf = (head: string) =>
+  Number(/^HTTP\/1\.1 (\d{3})/.exec(head)?.[1] ?? 0);
+
+const sha256 = (value: Buffer) =>
+  createHash("sha256").update(value).digest("hex");
+
+// --- the recording hop ----------------------------------------------------
+
+/** One HTTP message read back from a hop's raw bytes. */
+interface Message {
+  head: string;
+  /** De-chunked. */
+  body: Buffer;
+  /** The bytes after the head as they were on the wire, framing included. */
+  raw: Buffer;
+}
+
+/**
+ * The HTTP messages in `raw`, bodies de-chunked; a response with neither
+ * length nor chunking runs to the end. Enough for git's and the relay's
+ * framing; never used on a live connection.
+ */
+function parseMessages(raw: Buffer, responses: boolean): Message[] {
+  const out: Message[] = [];
+  let at = 0;
+  while (at < raw.length) {
+    const end = raw.indexOf("\r\n\r\n", at);
+    if (end < 0) break;
+    const head = raw.subarray(at, end).toString("latin1");
+    at = end + 4;
+    const field = (name: string) =>
+      new RegExp(`^${name}:\\s*(.*)$`, "im").exec(head)?.[1]?.trim();
+    const status = Number(/^HTTP\/1\.1 (\d{3})/.exec(head)?.[1] ?? 0);
+    const start = at;
+    const rawTo = () => raw.subarray(start, at);
+    if (responses && (status === 204 || status === 304 || status < 200)) {
+      out.push({ head, body: Buffer.alloc(0), raw: Buffer.alloc(0) });
+      continue;
+    }
+    if (/chunked/i.test(field("transfer-encoding") ?? "")) {
+      const parts: Buffer[] = [];
+      for (;;) {
+        const line = raw.indexOf("\r\n", at);
+        if (line < 0) {
+          at = raw.length;
+          break;
+        }
+        const size = parseInt(raw.subarray(at, line).toString("latin1"), 16);
+        at = line + 2;
+        if (!size) {
+          at = raw.indexOf("\r\n", at) + 2;
+          break;
+        }
+        parts.push(raw.subarray(at, at + size));
+        at += size + 2;
+      }
+      out.push({ head, body: Buffer.concat(parts), raw: rawTo() });
+      continue;
+    }
+    const length = field("content-length");
+    if (length !== undefined) {
+      at += Number(length);
+      out.push({ head, body: raw.subarray(start, at), raw: rawTo() });
+      continue;
+    }
+    if (responses) at = raw.length;
+    out.push({ head, body: rawTo(), raw: rawTo() });
+  }
+  return out;
+}
+
+/**
+ * A TCP hop in front of the relay's port that keeps every byte both ways, in
+ * memory only, for the body oracle (F4).
+ */
+async function startHop(target: number) {
+  const exchanges: { up: Buffer[]; down: Buffer[] }[] = [];
+  const server = net.createServer((client) => {
+    const exchange = { up: [] as Buffer[], down: [] as Buffer[] };
+    exchanges.push(exchange);
+    const relay = net.connect(target, "127.0.0.1");
+    client.on("data", (chunk: Buffer) => exchange.up.push(chunk));
+    relay.on("data", (chunk: Buffer) => exchange.down.push(chunk));
+    client.pipe(relay);
+    relay.pipe(client);
+    client.on("error", () => relay.destroy());
+    relay.on("error", () => client.destroy());
+    client.on("close", () => relay.destroy());
+    relay.on("close", () => client.destroy());
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  open.push({
+    close: () =>
+      new Promise<void>((done) => {
+        server.close(() => done());
+      }),
+  });
+  return {
+    port: (server.address() as net.AddressInfo).port,
+    requests: () =>
+      exchanges.flatMap((one) => parseMessages(Buffer.concat(one.up), false)),
+    responses: () =>
+      exchanges.flatMap((one) => parseMessages(Buffer.concat(one.down), true)),
+    raw: () =>
+      Buffer.concat(exchanges.flatMap((one) => [...one.up, ...one.down])),
+    /** One entry per connection: what git sent and what it received. */
+    exchanges: () =>
+      exchanges.map((one) => ({
+        up: Buffer.concat(one.up),
+        down: Buffer.concat(one.down),
+      })),
+  };
+}
+
+// --- the fixture ----------------------------------------------------------
+
+/**
+ * A GitHub fake with a pushable, a pull-only and an uninstalled castlabs
+ * repository; a vault holding the App's client and that fake; an edge whose
+ * push route reaches the fake; a browser signed in to its page with GitHub
+ * connected; and a relay enrolled for that user. `limits` is the push
+ * route's seam; its debug stamps are kept.
+ */
+async function setUp(options: { limits?: Partial<GitPushLimits> } = {}) {
+  const fake: GithubFake = await startGithubFake();
+  open.push({ close: () => fake.close() });
+  fake.addRepository(`${OWNER}/${REPO}`, 9_101, [LOGIN], [LOGIN]);
+  fake.addRepository(`${OWNER}/${REPO_OTHER}`, 9_102, [LOGIN], [LOGIN]);
+  fake.addRepository(`${OWNER}/${REPO_RO}`, 9_103, [LOGIN], []);
+  fake.addRepository(`${OWNER}/${REPO_NOAPP}`, 9_104, [LOGIN], [LOGIN]);
+  fake.repositories.get(`${OWNER}/${REPO_NOAPP}`)!.noApp = true;
+
+  const vaultId = selfSignedIdentity("pandeck-gateway-vault", "server", [
+    "localhost",
+    "127.0.0.1",
+  ]);
+  const edgeId = selfSignedIdentity("pandeck-gateway-edge", "client");
+  mkdirSync(DATA_DIR, { recursive: true });
+  const vaultStateDir = mkdtempSync(join(DATA_DIR, "gateway-push-vault-"));
+  open.push({
+    close: () => rmSync(vaultStateDir, { recursive: true, force: true }),
+  });
+  const vaultLines: string[] = [];
+  const vault = await startVaultServer({
+    stateDir: vaultStateDir,
+    port: 0,
+    tls: {
+      keyPem: vaultId.keyPem,
+      certPem: vaultId.certPem,
+      peerCertPem: edgeId.certPem,
+    },
+    controlSocket: join(vaultStateDir, "control.sock"),
+    log: (line) => vaultLines.push(line),
+    integrationClients: { github: fakeGithubApp().client },
+    githubEndpoint: fake.endpoint,
+  });
+  open.push(vault);
+
+  const issuer = await startFakeIssuer({
+    advertised: EDGE_ISSUER,
+    now: () => Date.now(),
+  });
+  open.push({ close: () => issuer.close() });
+  const dir = mkdtempSync(join(DATA_DIR, "gateway-push-edge-"));
+  open.push({ close: () => rmSync(dir, { recursive: true, force: true }) });
+  writeFileSync(join(dir, "cert.pem"), edgeTls.serverCertPem);
+  writeFileSync(join(dir, "key.pem"), edgeTls.serverKeyPem, { mode: 0o600 });
+  const uiConfig = join(dir, "ui.json");
+  writeFileSync(
+    uiConfig,
+    JSON.stringify({
+      port: 0,
+      publicOrigin: PUBLIC_ORIGIN,
+      certFile: join(dir, "cert.pem"),
+      keyFile: join(dir, "key.pem"),
+      distDir,
+      oidc: {
+        issuer: EDGE_ISSUER,
+        clientId: CLIENT_ID,
+        clientSecret: CLIENT_PW,
+      },
+      allow: { emailDomains: ["example.org"] },
+      github: { clientId: FAKE_GITHUB_CLIENT.clientId },
+    }),
+    { mode: 0o600 },
+  );
+  const edgeStateDir = join(dir, "state");
+  mkdirSync(edgeStateDir, { mode: 0o700 });
+  edgeVaultLinkFile(edgeStateDir).write({
+    v: 1,
+    keyPem: edgeId.keyPem,
+    certPem: edgeId.certPem,
+    vaultCertPem: vaultId.certPem,
+  });
+  const edgeLines: string[] = [];
+  /** The push route's debug stamps: names, counts and times only. */
+  const pushEvents: GitPushEvent[] = [];
+  vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+    edgeLines.push(args.map(String).join(" "));
+  });
+  const edge = await startEdge(
+    {
+      stateDir: edgeStateDir,
+      port: 0,
+      modelPort: 0,
+      clientPort: 0,
+      enrollPort: 0,
+      uiConfig,
+      vault: { host: "127.0.0.1", port: vault.port },
+    },
+    {
+      log: (line) => edgeLines.push(line),
+      oidcTestOptions: {
+        fetch: (url, init) =>
+          fetch(url.replace(EDGE_ISSUER, issuer.listening), init),
+      },
+      githubGitEndpoint: fake.endpoint,
+      ...(options.limits ? { gitPushLimits: options.limits } : {}),
+      gitPushDebug: (event) => pushEvents.push(event),
+    },
+  );
+  open.push(edge);
+  const uiPort = edge.uiPort!;
+
+  const request = (
+    path: string,
+    init: { method?: string; headers?: Record<string, string>; body?: string },
+  ) =>
+    new Promise<{
+      status: number;
+      headers: http.IncomingHttpHeaders;
+      body: string;
+    }>((done, reject) => {
+      const req = https.request(
+        {
+          host: "127.0.0.1",
+          port: uiPort,
+          path,
+          method: init.method ?? "GET",
+          headers: {
+            ...init.headers,
+            ...(init.body === undefined
+              ? {}
+              : { "content-length": String(Buffer.byteLength(init.body)) }),
+          },
+          agent,
+        },
+        (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk: string) => (body += chunk));
+          res.on("end", () =>
+            done({ status: res.statusCode ?? 0, headers: res.headers, body }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.end(init.body);
+    });
+  const cookieValue = (
+    answer: { headers: http.IncomingHttpHeaders },
+    name: string,
+  ) =>
+    (answer.headers["set-cookie"] ?? [])
+      .find((line) => line.startsWith(`${name}=`))
+      ?.slice(name.length + 1)
+      .split(";")[0];
+  const login = await request("/auth/login", {});
+  const provider = new URL(login.headers.location!);
+  const signedIn = await request(
+    `/auth/callback?${new URLSearchParams({
+      code: issuer.authorize(provider),
+      state: provider.searchParams.get("state")!,
+    })}`,
+    {
+      headers: {
+        cookie: `__Host-pgw_signin=${cookieValue(login, "__Host-pgw_signin")!}`,
+      },
+    },
+  );
+  const session = `__Host-pgw_session=${cookieValue(signedIn, "__Host-pgw_session")!}`;
+  const post = (path: string, body: unknown = {}) =>
+    request(path, {
+      method: "POST",
+      headers: {
+        ...MUTATION,
+        cookie: session,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+  for (let i = 0; i < 200; i++) {
+    const status = await request("/api/integrations/github", {
+      headers: { cookie: session },
+    });
+    if (!status.body.includes("vault_unavailable")) break;
+    await delay(25);
+  }
+  const connect = async () => {
+    const started = await post("/api/integrations/github/connect");
+    assert.equal(started.status, 200);
+    const authorize = new URL(
+      (JSON.parse(started.body) as { authorizeUrl: string }).authorizeUrl,
+    );
+    const back = await request(
+      `/auth/github/callback?${new URLSearchParams({
+        code: FAKE_GITHUB_CODE,
+        state: authorize.searchParams.get("state")!,
+      })}`,
+      {
+        headers: {
+          cookie: `${session}; __Host-pgw_github=${cookieValue(started, "__Host-pgw_github")!}`,
+        },
+      },
+    );
+    assert.equal(back.status, 303);
+  };
+  const clear = async () =>
+    (await post("/api/integrations/github/clear")).status;
+  await connect();
+
+  const clients = edge.gateway.clients!;
+  const relayLines: string[] = [];
+  const relayDirs: string[] = [];
+  const enroll = async () => {
+    const relayDir = mkdtempSync(join(tmpdir(), "relay-push-"));
+    open.push({
+      close: () => rmSync(relayDir, { recursive: true, force: true }),
+    });
+    relayDirs.push(relayDir);
+    const user = clients.registry.users().find((one) => one.oidc);
+    assert.ok(user, "the sign-in made a registry user");
+    await enrollRelay({
+      stateDir: relayDir,
+      host: "127.0.0.1",
+      enrollPort: clients.enrollPort,
+      caPem: clients.caPem,
+      code: clients.registry.createCode(user.id, "devbox"),
+    });
+    const relay = await startRelay({
+      stateDir: relayDir,
+      port: 0,
+      socketPath: join(relayDir, "relay.sock"),
+      log: (line) => relayLines.push(line),
+    });
+    open.push(relay);
+    return relay;
+  };
+  const relay = await enroll();
+
+  // git's side: a private dir with HOME, the global config and the shim.
+  const gitDir = mkdtempSync(join(tmpdir(), "git-push-e2e-"));
+  chmodSync(gitDir, 0o700);
+  open.push({ close: () => rmSync(gitDir, { recursive: true, force: true }) });
+  for (const sub of ["home", "xdg"]) mkdirSync(join(gitDir, sub));
+  const shim = join(gitDir, "push-helper.sh");
+  writeFileSync(
+    shim,
+    `#!/bin/sh\nprintf '%s\\n' "$1" >> ${JSON.stringify(join(gitDir, "helper-calls"))}\nexec ${JSON.stringify(process.execPath)} --import ${JSON.stringify(TSX)} ${JSON.stringify(RELAY_MAIN)} git-credential --socket ${JSON.stringify(relay.socketPath)} "$@"\n`,
+  );
+  chmodSync(shim, 0o700);
+  /**
+   * F008's fixture-only shim: PR3's unchanged read helper takes
+   * `host=github.com` only, and the fake listens on its own port, so the
+   * shim drops that port from git's request before the helper reads it.
+   */
+  const readShim = join(gitDir, "read-helper.sh");
+  writeFileSync(
+    readShim,
+    `#!/bin/sh\nprintf 'read %s\\n' "$1" >> ${JSON.stringify(join(gitDir, "helper-calls"))}\nsed 's/^host=github\\.com:[0-9]*$/host=github.com/' | exec ${JSON.stringify(process.execPath)} --import ${JSON.stringify(TSX)} ${JSON.stringify(RELAY_MAIN)} git-credential --socket ${JSON.stringify(relay.socketPath)} "$@"\n`,
+  );
+  chmodSync(readShim, 0o700);
+  const globalConfig = join(gitDir, "gitconfig");
+  /** §6's push blocks for the listener on `port`; `helper` false drops it. */
+  // The fake's public CA, for the read path V5 points at it.
+  const caFile = join(gitDir, "github-ca.pem");
+  writeFileSync(caFile, fake.endpoint.ca);
+  /**
+   * §6's blocks; with `readPort`, also every https://github.com/ read sent to
+   * the fake on that port (V5's tag lookups), never to github.com.
+   */
+  const configure = (
+    port: number,
+    helper = true,
+    readPort?: number,
+    readHelper = false,
+  ) => {
+    const text = [
+      // F008: PR3's read block, before the push block as the docs place it,
+      // on the fake's read port through the normalising shim.
+      ...(readPort && readHelper
+        ? [
+            `[credential "https://github.com:${readPort}"]`,
+            "\thelper =",
+            `\thelper = "!${readShim}"`,
+            "\tuseHttpPath = true",
+          ]
+        : []),
+      ...(helper
+        ? [
+            `[credential "http://127.0.0.1:${port}"]`,
+            "\thelper =",
+            `\thelper = "!${shim}"`,
+            "\tuseHttpPath = true",
+          ]
+        : []),
+      `[url "http://127.0.0.1:${port}/github-git/castlabs/"]`,
+      "\tpushInsteadOf = https://github.com/castlabs/",
+      "\tpushInsteadOf = git@github.com:castlabs/",
+      "\tpushInsteadOf = ssh://git@github.com/castlabs/",
+      ...(readPort
+        ? [
+            `[url "https://github.com:${readPort}/"]`,
+            "\tinsteadOf = https://github.com/",
+            "[http]",
+            `\tcurloptResolve = github.com:${readPort}:127.0.0.1`,
+            `\tsslCAInfo = ${caFile}`,
+          ]
+        : []),
+      "[user]",
+      "\temail = test@example.org",
+      "\tname = Test",
+      "",
+    ].join("\n");
+    writeFileSync(globalConfig, text);
+  };
+  configure(relay.port);
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH,
+    HOME: join(gitDir, "home"),
+    XDG_CONFIG_HOME: join(gitDir, "xdg"),
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: globalConfig,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_ALLOW_PROTOCOL: "file:http",
+  };
+  const git = (cwd: string, args: string[]) => gitRun(cwd, env, args);
+  const gitOk = async (cwd: string, args: string[]) => {
+    const result = await git(cwd, args);
+    assert.equal(result.code, 0, `git ${args.join(" ")}: ${result.stderr}`);
+    return result.stdout.trim();
+  };
+  // A clone of a local seed, its remote then set to the GitHub URL.
+  const seed = join(gitDir, "seed");
+  await gitOk(gitDir, ["init", "-q", "-b", "main", seed]);
+  writeFileSync(join(seed, "README"), "seed\n");
+  await gitOk(seed, ["add", "README"]);
+  await gitOk(seed, ["commit", "-q", "-m", "seed"]);
+  let clones = 0;
+  const clone = async (repo = REPO) => {
+    clones += 1;
+    const path = join(gitDir, `clone-${clones}`);
+    await gitOk(gitDir, ["clone", "-q", seed, path]);
+    await gitOk(path, [
+      "remote",
+      "set-url",
+      "origin",
+      `https://github.com/${OWNER}/${repo}.git`,
+    ]);
+    return path;
+  };
+  const commit = async (
+    cwd: string,
+    name: string,
+    content: Buffer | string,
+  ) => {
+    writeFileSync(join(cwd, name), content);
+    await gitOk(cwd, ["add", name]);
+    await gitOk(cwd, ["commit", "-q", "-m", name]);
+    return gitOk(cwd, ["rev-parse", "HEAD"]);
+  };
+  /** A ref of the fake's bare repository, or "" when it has none. */
+  const bareRef = async (ref: string, repo = REPO) => {
+    const result = await git(gitDir, [
+      "--git-dir",
+      fake.bareDir(`${OWNER}/${repo}`),
+      "rev-parse",
+      "--verify",
+      "-q",
+      ref,
+    ]);
+    return result.code === 0 ? result.stdout.trim() : "";
+  };
+  /** git's credential exchange for `path`, in process, on `socketPath`. */
+  const helperGet = async (port: number, path: string, socketPath: string) => {
+    let stdout = "";
+    const code = await runGitCredential({
+      operation: "get",
+      socketPath,
+      stdin: Readable.from([
+        `protocol=http\nhost=127.0.0.1:${port}\npath=${path}\n\n`,
+      ]),
+      stdout: new Writable({
+        write(chunk: Buffer, _encoding, done) {
+          stdout += chunk.toString();
+          done();
+        },
+      }),
+      stderr: new Writable({ write: (_c, _e, done) => done() }),
+      deadlineMs: 30_000,
+    });
+    assert.equal(code, 0);
+    const ticket = /^password=(.*)$/m.exec(stdout)?.[1];
+    assert.ok(ticket, "the helper answered a ticket");
+    tickets.push(ticket);
+    return ticket;
+  };
+  const tickets: string[] = [];
+  /** The push helper's operations git asked for, in order (names only). */
+  const helperCalls = (): string[] => {
+    try {
+      return readFileSync(join(gitDir, "helper-calls"), "utf8")
+        .split("\n")
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  };
+
+  const fixture = {
+    helperCalls,
+    shim,
+    readShim,
+    caFile,
+    fake,
+    edge,
+    relay,
+    edgeLines,
+    vaultLines,
+    relayLines,
+    relayDirs,
+    edgeStateDir,
+    vaultStateDir,
+    gitDir,
+    globalConfig,
+    env,
+    tickets,
+    enroll,
+    clear,
+    connect,
+    configure,
+    git,
+    gitOk,
+    clone,
+    commit,
+    bareRef,
+    helperGet,
+    pushEvents,
+    inFlight: () => clients.gitPush.inFlight,
+  };
+  current = fixture;
+  return fixture;
+}
+
+/**
+ * Runs git with `env` under the hard bound, killing it past the bound.
+ */
+function gitRun(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  args: string[],
+): Promise<{
+  code: number;
+  stdout: string;
+  stderr: string;
+  ms: number;
+  killed: boolean;
+}> {
+  const started = performance.now();
+  return new Promise((done) => {
+    execFile(
+      "git",
+      args,
+      { cwd, env, timeout: GIT_BOUND_MS, killSignal: "SIGKILL" },
+      (err, stdout, stderr) => {
+        const failure = err as
+          (Error & { code?: unknown; killed?: boolean }) | null;
+        done({
+          code: failure
+            ? typeof failure.code === "number"
+              ? failure.code
+              : -1
+            : 0,
+          stdout,
+          stderr,
+          ms: Math.round(performance.now() - started),
+          killed: failure?.killed === true,
+        });
+      },
+    );
+  });
+}
+
+/**
+ * P2 over one case: no user token, ticket or `pdpt_` in git's config, the
+ * clones, HOME, the relay and edge state or any line; no owner or repository
+ * in a line or the edge's stored observations.
+ */
+function assertRedacted(f: Fixture): void {
+  const secrets = [
+    ...f.fake.issuedAccess,
+    ...f.fake.issuedRefresh,
+    ...f.fake.minted,
+    ...f.tickets,
+  ];
+  for (const line of [...f.edgeLines, ...f.vaultLines, ...f.relayLines]) {
+    for (const value of [...secrets, "pdpt_", "Basic ", REPO])
+      assert.ok(!line.includes(value), `a log line leaked: ${line}`);
+    assert.ok(!line.includes(`${OWNER}/`), `a line named the owner: ${line}`);
+  }
+  // The vault keeps the refresh grant by contract; nothing else does.
+  for (const dir of [f.gitDir, f.edgeStateDir, f.vaultStateDir, ...f.relayDirs])
+    for (const file of filesUnder(dir)) {
+      const vaultFile = dir === f.vaultStateDir;
+      for (const value of vaultFile
+        ? [...f.fake.issuedAccess, ...f.tickets]
+        : secrets)
+        assert.ok(!file.text.includes(value), `a file leaked: ${file.path}`);
+      assert.ok(!file.text.includes("pdpt_"), `a ticket shape: ${file.path}`);
+    }
+  for (const file of [
+    ...filesUnder(f.edgeStateDir),
+    ...f.relayDirs.flatMap(filesUnder),
+  ])
+    assert.ok(!file.text.includes(REPO), `state named the repo: ${file.path}`);
+}
+
+/** The fake's receive-pack POSTs. */
+const receivePacks = (fake: GithubFake): SeenGithubRequest[] =>
+  fake.on("gitReceivePack");
+
+// --- the cases --------------------------------------------------------------
+
+test("P1/P2: git push through relay, edge and the user's token lands the commit; the body is byte-identical and nothing holds a secret", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp();
+  const hop = await startHop(f.relay.port);
+  f.configure(hop.port);
+  const clone = await f.clone();
+  const oid = await f.commit(clone, "one.txt", "one\n");
+  await f.gitOk(clone, ["push", "-q", "origin", "HEAD:refs/heads/t1"]);
+  // (b) the bare repository accepted the oid.
+  assert.equal(await f.bareRef("refs/heads/t1"), oid);
+  // (a) git's de-chunked body at the relay's port equals what GitHub got.
+  const sent = hop
+    .requests()
+    .filter((one) =>
+      one.head.startsWith(
+        `POST /github-git/${OWNER}/${REPO}.git/git-receive-pack `,
+      ),
+    );
+  const got = receivePacks(f.fake).filter((one) => one.complete);
+  assert.equal(sent.length, 1);
+  assert.equal(got.length, 1);
+  assert.equal(sha256(sent[0]!.body), got[0]!.bodySha256);
+  // AC6: the raw bytes after the head, framing included, are the same at
+  // the relay's ingress and at GitHub's, and so is the framing.
+  assert.equal(sha256(sent[0]!.raw), got[0]!.rawBodySha256);
+  assert.equal(got[0]!.framing, framingOf(sent[0]!.head));
+  // Only GitHub saw the user's Basic, as <login>:<issued user token>.
+  assert.equal(got[0]!.basic?.login, LOGIN);
+  assert.equal(got[0]!.basic?.password, f.fake.issuedAccess.at(-1));
+  for (const one of f.fake.on("gitInfoRefs"))
+    assert.equal(one.basic?.password, f.fake.issuedAccess.at(-1));
+  // git's own credential was the ticket, which never reached GitHub.
+  const raw = hop.raw().toString("latin1");
+  const basics = [...raw.matchAll(/authorization: Basic (\S+)/gi)].map((m) =>
+    Buffer.from(m[1]!, "base64").toString("utf8"),
+  );
+  assert.ok(basics.length >= 1);
+  for (const value of basics) {
+    assert.match(value, /^pandeck-push:pdpt_[A-Za-z0-9_-]{43}$/);
+    f.tickets.push(value.slice("pandeck-push:".length));
+  }
+  for (const one of [...f.fake.seen]) {
+    const headers = JSON.stringify(one.headers);
+    for (const ticket of f.tickets) assert.ok(!headers.includes(ticket));
+    assert.ok(!headers.includes("pdpt_"));
+  }
+  // P2's file and line scan runs in afterEach over this case; the ticket and
+  // git's credential cache paths are never written.
+  assert.ok(!filesUnder(f.gitDir).some((file) => TICKET_RE.test(file.text)));
+  const config = readFileSync(f.globalConfig, "utf8");
+  assert.ok(!config.includes("pdpt_") && !config.includes("password"));
+
+  // A 3 MiB push: git's chunked main POST, its framing unchanged end to end.
+  const big = await f.commit(clone, "blob.bin", randomBytes(3 * 1024 * 1024));
+  await f.gitOk(clone, ["push", "-q", "origin", "HEAD:refs/heads/t3"]);
+  assert.equal(await f.bareRef("refs/heads/t3"), big);
+  const mainPost = hop
+    .requests()
+    .filter(
+      (one) =>
+        one.head.startsWith(`POST /github-git/${OWNER}/${REPO}.git/`) &&
+        framingOf(one.head) === "chunked",
+    );
+  const gotMain = receivePacks(f.fake).filter(
+    (one) => one.complete && one.framing === "chunked",
+  );
+  assert.equal(mainPost.length, 1);
+  assert.equal(gotMain.length, 1);
+  assert.equal(sha256(mainPost[0]!.raw), gotMain[0]!.rawBodySha256);
+  assert.equal(mainPost[0]!.raw.length, gotMain[0]!.rawBodyLength);
+  assert.equal(sha256(mainPost[0]!.body), gotMain[0]!.bodySha256);
+  for (const value of [
+    ...hop
+      .raw()
+      .toString("latin1")
+      .matchAll(/authorization: Basic (\S+)/gi),
+  ])
+    f.tickets.push(
+      Buffer.from(value[1]!, "base64")
+        .toString("utf8")
+        .slice("pandeck-push:".length),
+    );
+}, 60_000);
+
+test("D10: the edge's ticket 401 keeps its Basic challenge with its fixed marker text; real git asks the helper and retries with the ticket", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp();
+  const hop = await startHop(f.relay.port);
+  f.configure(hop.port);
+  const clone = await f.clone();
+  const oid = await f.commit(clone, "one.txt", "one\n");
+  await f.gitOk(clone, ["push", "-q", "origin", "HEAD:refs/heads/t1"]);
+  assert.equal(await f.bareRef("refs/heads/t1"), oid);
+  const [first, second] = hop.exchanges();
+  // git's first info/refs carries no credential; the edge answers it.
+  assert.doesNotMatch(first!.up.toString("latin1"), /^authorization:/im);
+  const challenge = splitResponse(first!.down)!;
+  assert.equal(challenge.status, 401);
+  assert.match(challenge.field("www-authenticate") ?? "", /^Basic /);
+  assert.match(challenge.field("content-type") ?? "", /^text\/plain/);
+  assert.equal(
+    Number(challenge.field("content-length")),
+    challenge.body.length,
+  );
+  assert.ok(challenge.body.toString("utf8").includes(GATEWAY_REFUSAL_MARKER));
+  // git asked the helper once, retried with the ticket and was served.
+  assert.match(second!.up.toString("latin1"), /^authorization: Basic /im);
+  assert.equal(splitResponse(second!.down)!.status, 200);
+  assert.deepEqual(
+    f.helperCalls().filter((call) => call === "get"),
+    ["get"],
+  );
+  assert.equal(f.fake.on("gitInfoRefs").length, 1);
+  for (const value of [
+    ...hop
+      .raw()
+      .toString("latin1")
+      .matchAll(/authorization: Basic (\S+)/gi),
+  ])
+    f.tickets.push(
+      Buffer.from(value[1]!, "base64")
+        .toString("utf8")
+        .slice("pandeck-push:".length),
+    );
+}, 60_000);
+
+test("P3: no helper block fails without a prompt and GitHub sees nothing; another client's ticket and another repository's ticket are 401", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp();
+  f.configure(f.relay.port, false);
+  const clone = await f.clone();
+  await f.commit(clone, "one.txt", "one\n");
+  const result = await f.git(clone, ["push", "origin", "HEAD:refs/heads/t1"]);
+  assert.notEqual(result.code, 0);
+  assert.equal(result.killed, false);
+  assert.match(result.stderr, /401|Authentication failed|could not read/i);
+  assert.equal(f.fake.on("gitInfoRefs").length, 0);
+  assert.equal(receivePacks(f.fake).length, 0);
+
+  const path = `github-git/${OWNER}/${REPO}.git`;
+  const infoRefs = (ticket: string) =>
+    new Promise<number>((done, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: f.relay.port,
+          path: `/${path}/info/refs?service=git-receive-pack`,
+          headers: {
+            authorization: `Basic ${Buffer.from(`pandeck-push:${ticket}`).toString("base64")}`,
+          },
+        },
+        (res) => {
+          res.resume();
+          res.on("end", () => done(res.statusCode ?? 0));
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+  // Control: this client's ticket for this repository is forwarded.
+  const own = await f.helperGet(f.relay.port, path, f.relay.socketPath);
+  assert.equal(await infoRefs(own), 200);
+  const other = await f.enroll();
+  const foreign = await f.helperGet(f.relay.port, path, other.socketPath);
+  assert.equal(await infoRefs(foreign), 401);
+  const otherRepo = await f.helperGet(
+    f.relay.port,
+    `github-git/${OWNER}/${REPO_OTHER}.git`,
+    f.relay.socketPath,
+  );
+  assert.equal(await infoRefs(otherRepo), 401);
+  assert.equal(f.fake.on("gitInfoRefs").length, 1);
+}, 60_000);
+
+test("P4/P5: a pull-only repository and an uninstalled one give git the gateway's fixed lines", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp();
+  for (const [repo, text] of [
+    [REPO_RO, `${GATEWAY_REFUSAL_MARKER} No push access`],
+    [
+      REPO_NOAPP,
+      `${GATEWAY_REFUSAL_MARKER} Repository not found through the gateway`,
+    ],
+  ] as const) {
+    const clone = await f.clone(repo);
+    await f.commit(clone, "one.txt", "one\n");
+    const result = await f.git(clone, ["push", "origin", "HEAD:refs/heads/t1"]);
+    assert.notEqual(result.code, 0, repo);
+    assert.equal(result.killed, false);
+    assert.ok(result.stderr.includes(text), `${repo}: ${result.stderr}`);
+    assert.equal(await f.bareRef("refs/heads/t1", repo), "");
+  }
+  assert.equal(receivePacks(f.fake).length, 0);
+}, 60_000);
+
+test("P6: disconnected, git gets the not-connected line; after a reconnect the push succeeds", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp();
+  assert.equal(await f.clear(), 204);
+  const clone = await f.clone();
+  const oid = await f.commit(clone, "one.txt", "one\n");
+  const refused = await f.git(clone, ["push", "origin", "HEAD:refs/heads/t1"]);
+  assert.notEqual(refused.code, 0);
+  assert.match(
+    refused.stderr,
+    new RegExp(`${GATEWAY_REFUSAL_MARKER} GitHub is not connected`),
+  );
+  assert.equal(f.fake.on("gitInfoRefs").length, 0);
+  await f.connect();
+  await f.gitOk(clone, ["push", "-q", "origin", "HEAD:refs/heads/t1"]);
+  assert.equal(await f.bareRef("refs/heads/t1"), oid);
+}, 60_000);
+
+test("P7: four pushes held at GitHub make the fifth 503 within the bound; it succeeds once they finish", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp();
+  const parked: (() => void)[] = [];
+  f.fake.script.gitReceivePack = (seen, res) =>
+    parked.push(() => f.fake.asGithub("gitReceivePack")(seen, res));
+  const clones = [];
+  for (let i = 0; i < 5; i++) {
+    const clone = await f.clone();
+    await f.commit(clone, `b${i}.txt`, `${i}\n`);
+    clones.push(clone);
+  }
+  const held = clones
+    .slice(0, 4)
+    .map((clone, i) =>
+      f.git(clone, ["push", "-q", "origin", `HEAD:refs/heads/b${i}`]),
+    );
+  await vi.waitFor(() => assert.equal(parked.length, 4), { timeout: 20_000 });
+  assert.equal(f.inFlight(), 4);
+  const fifth = await f.git(clones[4]!, [
+    "push",
+    "origin",
+    "HEAD:refs/heads/b4",
+  ]);
+  assert.equal(fifth.killed, false, "the busy push ran past the bound");
+  assert.notEqual(fifth.code, 0);
+  assert.ok(fifth.ms < GIT_BOUND_MS);
+  assert.match(fifth.stderr, /503/);
+  assert.match(fifth.stderr, /Too many pushes/);
+  delete f.fake.script.gitReceivePack;
+  for (const release of parked.splice(0)) release();
+  for (const result of await Promise.all(held))
+    assert.equal(result.code, 0, result.stderr);
+  await vi.waitFor(() => assert.equal(f.inFlight(), 0), { timeout: 2_000 });
+  await f.gitOk(clones[4]!, ["push", "-q", "origin", "HEAD:refs/heads/b4"]);
+  for (let i = 0; i < 5; i++) assert.ok(await f.bareRef(`refs/heads/b${i}`));
+}, 90_000);
+
+/** One pkt-line, and one side-band packet on `band`. */
+const pkt = (text: string) =>
+  `${(Buffer.byteLength(text) + 4).toString(16).padStart(4, "0")}${text}`;
+const band = (n: number, text: string) =>
+  `${(Buffer.byteLength(text) + 5).toString(16).padStart(4, "0")}${String.fromCharCode(n)}${text}`;
+
+test("P8: GitHub's ruleset refusal reaches git untouched, its body byte-identical", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp();
+  const hop = await startHop(f.relay.port);
+  f.configure(hop.port);
+  let answered: Buffer | undefined;
+  f.fake.script.gitReceivePack = (seen, res) => {
+    const caps = (seen.bodyBytes ?? Buffer.alloc(0))
+      .toString("latin1")
+      .split("\0")[1];
+    const report =
+      pkt("unpack ok\n") + pkt("ng refs/heads/t1 protected\n") + "0000";
+    const remote =
+      "error: GH013: Repository rule violations found for refs/heads/t1.\n";
+    const text = caps?.includes("side-band-64k")
+      ? band(2, remote) + band(1, report) + "0000"
+      : report;
+    answered = Buffer.from(text, "latin1");
+    res.raw.writeHead(200, {
+      "content-type": "application/x-git-receive-pack-result",
+      "content-length": answered.length,
+    });
+    res.raw.end(answered);
+  };
+  const clone = await f.clone();
+  await f.commit(clone, "one.txt", "one\n");
+  const result = await f.git(clone, ["push", "origin", "HEAD:refs/heads/t1"]);
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /\[remote rejected\].*\(protected\)/);
+  assert.match(
+    result.stderr,
+    /remote: error: GH013: Repository rule violations/,
+  );
+  assert.equal(await f.bareRef("refs/heads/t1"), "");
+  const answers = hop
+    .responses()
+    .filter((one) => one.head.includes("x-git-receive-pack-result"));
+  assert.equal(answers.length, 1);
+  assert.equal(sha256(answers[0]!.body), sha256(answered!));
+}, 60_000);
+
+test("P9: --force-with-lease and --delete go through the route; ref policy stays GitHub's", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp();
+  const clone = await f.clone();
+  const first = await f.commit(clone, "one.txt", "one\n");
+  await f.gitOk(clone, ["push", "-q", "origin", "HEAD:refs/heads/t1"]);
+  await f.gitOk(clone, ["reset", "-q", "--hard", "HEAD~1"]);
+  const second = await f.commit(clone, "two.txt", "two\n");
+  await f.gitOk(clone, [
+    "push",
+    "-q",
+    `--force-with-lease=refs/heads/t1:${first}`,
+    "origin",
+    "HEAD:refs/heads/t1",
+  ]);
+  assert.equal(await f.bareRef("refs/heads/t1"), second);
+  await f.gitOk(clone, ["push", "-q", "--delete", "origin", "t1"]);
+  assert.equal(await f.bareRef("refs/heads/t1"), "");
+}, 60_000);
+
+test("P10: other owners' push URLs are not rewritten", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp();
+  const clone = await f.clone();
+  for (const url of [
+    `https://github.com/other/${REPO}.git`,
+    `git@github.com:other/${REPO}.git`,
+    `https://github.com/Castlabs/${REPO}.git`,
+  ]) {
+    await f.gitOk(clone, ["remote", "set-url", "origin", url]);
+    assert.equal(
+      await f.gitOk(clone, ["remote", "get-url", "--push", "origin"]),
+      url,
+    );
+  }
+  await f.gitOk(clone, [
+    "remote",
+    "set-url",
+    "origin",
+    `git@github.com:${OWNER}/${REPO}.git`,
+  ]);
+  assert.equal(
+    await f.gitOk(clone, ["remote", "get-url", "--push", "origin"]),
+    `http://127.0.0.1:${f.relay.port}/github-git/${OWNER}/${REPO}.git`,
+  );
+  assert.equal(
+    f.fake.seen.filter((one) => one.route.startsWith("git")).length,
+    0,
+  );
+}, 30_000);
+
+/** git output naming a reset instead of the status (I-1). */
+const RESET = /Connection reset|Recv failure|Empty reply|SSL_read|broken pipe/i;
+
+test("P11: an early counted 413 reaches real git as HTTP 413 within the hard 15 s bound; no ref, no complete body, slots free", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp({ limits: { maxBytes: 1024 * 1024 } });
+  const clone = await f.clone();
+  // 3 MiB that do not compress: a probe POST, then a chunked upload.
+  await f.commit(clone, "blob.bin", randomBytes(3 * 1024 * 1024));
+  const result = await f.git(clone, ["push", "origin", "HEAD:refs/heads/t2"]);
+  assert.equal(result.killed, false, `git ran past ${GIT_BOUND_MS} ms`);
+  assert.notEqual(result.code, 0);
+  assert.ok(result.ms < GIT_BOUND_MS, `${result.ms} ms`);
+  assert.match(result.stderr, /HTTP 413/);
+  assert.doesNotMatch(result.stderr, RESET);
+  assert.equal(await f.bareRef("refs/heads/t2"), "");
+  assert.ok(
+    !receivePacks(f.fake).some(
+      (one) => one.complete && (one.bodyBytes?.length ?? 0) > 1024,
+    ),
+    "GitHub never got a complete pack",
+  );
+  await vi.waitFor(() => assert.equal(f.inFlight(), 0), {
+    timeout: LINGER_MS + 1_000,
+  });
+}, 60_000);
+
+test("P12: a ticket dropped after the probe POST gives the main POST an early 401; git exits with HTTP 401 within the bound and no ref changes", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp();
+  const hop = await startHop(f.relay.port);
+  f.configure(hop.port);
+  const path = `github-git/${OWNER}/${REPO}.git`;
+  let evicted = false;
+  f.fake.script.gitReceivePack = (seen, res) => {
+    // git's probe POST is its four-byte flush. Before it is answered, this
+    // client mints the store's per-client count of fresh tickets, so git's
+    // own (the oldest) is dropped and the main POST's check fails, as for an
+    // expired one: the edge has no clock seam, and both fail the same check.
+    if (seen.bodyBytes?.toString("latin1") !== "0000" || evicted)
+      return f.fake.asGithub("gitReceivePack")(seen, res);
+    void (async () => {
+      for (let i = 0; i < TICKETS_PER_CLIENT; i++)
+        await f.helperGet(hop.port, path, f.relay.socketPath);
+      evicted = true;
+      f.fake.asGithub("gitReceivePack")(seen, res);
+    })();
+  };
+  const clone = await f.clone();
+  await f.commit(clone, "blob.bin", randomBytes(3 * 1024 * 1024));
+  const result = await f.git(clone, ["push", "origin", "HEAD:refs/heads/t2"]);
+  assert.equal(result.killed, false, `git ran past ${GIT_BOUND_MS} ms`);
+  assert.notEqual(result.code, 0);
+  assert.ok(result.ms < GIT_BOUND_MS, `${result.ms} ms`);
+  assert.match(result.stderr, /HTTP 401/);
+  assert.doesNotMatch(result.stderr, RESET);
+  assert.ok(evicted, "the probe POST reached GitHub");
+  assert.equal(await f.bareRef("refs/heads/t2"), "");
+  assert.ok(
+    !receivePacks(f.fake).some(
+      (one) => one.headers["transfer-encoding"] !== undefined,
+    ),
+    "GitHub saw no main POST",
+  );
+  // The main POST was answered by the edge's ticket 401, whole, at its head.
+  const answers = hop.responses().map((one) => statusOf(one.head));
+  assert.equal(answers.at(-1), 401);
+  await vi.waitFor(() => assert.equal(f.inFlight(), 0), {
+    timeout: LINGER_MS + 1_000,
+  });
+}, 60_000);
+
+/**
+ * GitHub's early 403 on git's chunked main POST, once 1 MiB of it arrived:
+ * chunked, or (D-9) close-delimited, a head with neither length nor
+ * chunking, its text, then the fake's FIN. The fake keeps reading. Returns
+ * the answer's bytes after the head and when the fake wrote, and ended.
+ */
+function answerEarly(f: Fixture, kind: "chunked" | "close") {
+  const text = `fake ${kind} refusal: pushes are closed\n`;
+  const body =
+    kind === "chunked"
+      ? `${Buffer.byteLength(text).toString(16)}\r\n${text}\r\n0\r\n\r\n`
+      : text;
+  const head =
+    kind === "chunked"
+      ? "HTTP/1.1 403 Forbidden\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\n\r\n"
+      : "HTTP/1.1 403 Forbidden\r\ncontent-type: text/plain\r\n\r\n";
+  const stamps = {
+    body: Buffer.from(body, "latin1"),
+    writtenAt: undefined as number | undefined,
+    endedAt: undefined as number | undefined,
+    read: 0,
+  };
+  f.fake.early.gitReceivePack = (req) => {
+    // The probe POST takes GitHub's ordinary answer.
+    if (!/chunked/i.test(String(req.headers["transfer-encoding"] ?? "")))
+      return false;
+    req.on("data", (chunk: Buffer) => {
+      stamps.read += chunk.length;
+      if (stamps.writtenAt !== undefined || stamps.read < 1024 * 1024) return;
+      req.socket.write(head + body);
+      stamps.writtenAt = performance.now();
+      if (kind === "close") {
+        req.socket.end();
+        stamps.endedAt = performance.now();
+      }
+    });
+    return true;
+  };
+  return stamps;
+}
+
+test("P13: GitHub's early chunked 403 on a 3 MiB push reaches real git whole within 15 s, byte-identical after the head; no ref", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp();
+  const hop = await startHop(f.relay.port);
+  f.configure(hop.port);
+  const early = answerEarly(f, "chunked");
+  const clone = await f.clone();
+  await f.commit(clone, "blob.bin", randomBytes(3 * 1024 * 1024));
+  const result = await f.git(clone, ["push", "origin", "HEAD:refs/heads/t2"]);
+  assert.equal(result.killed, false, `git ran past ${GIT_BOUND_MS} ms`);
+  assert.notEqual(result.code, 0);
+  assert.ok(result.ms < GIT_BOUND_MS, `${result.ms} ms`);
+  assert.match(result.stderr, /HTTP 403/);
+  assert.doesNotMatch(result.stderr, RESET);
+  assert.ok(early.writtenAt !== undefined, "the fake answered early");
+  const answer = splitResponse(hop.exchanges().at(-1)!.down)!;
+  assert.equal(answer.status, 403);
+  assert.deepEqual(answer.body, early.body);
+  assert.equal(await f.bareRef("refs/heads/t2"), "");
+  assert.ok(
+    !receivePacks(f.fake).some(
+      (one) => one.complete && one.framing === "chunked",
+    ),
+  );
+  await vi.waitFor(() => assert.equal(f.inFlight(), 0), {
+    timeout: LINGER_MS + 1_000,
+  });
+}, 60_000);
+
+test("P14 (D-9): a close-delimited early 403 reaches real git byte-identical, no reset, within 15 s; the edge's FIN follows GitHub's EOF; destroyed by the drain bound", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp();
+  const hop = await startHop(f.relay.port);
+  f.configure(hop.port);
+  const early = answerEarly(f, "close");
+  const clone = await f.clone();
+  await f.commit(clone, "blob.bin", randomBytes(3 * 1024 * 1024));
+  const result = await f.git(clone, ["push", "origin", "HEAD:refs/heads/t2"]);
+  assert.equal(result.killed, false, `git ran past ${GIT_BOUND_MS} ms`);
+  assert.notEqual(result.code, 0);
+  assert.ok(result.ms < GIT_BOUND_MS, `${result.ms} ms`);
+  assert.match(result.stderr, /HTTP 403/);
+  assert.doesNotMatch(result.stderr, RESET);
+  assert.doesNotMatch(result.stderr, /transfer closed/i);
+  assert.ok(early.endedAt !== undefined, "the fake answered and ended");
+  const answer = splitResponse(hop.exchanges().at(-1)!.down)!;
+  assert.equal(answer.status, 403);
+  assert.deepEqual(answer.body, early.body);
+  assert.equal(await f.bareRef("refs/heads/t2"), "");
+  // The main POST's connection: its FIN to the relay only after GitHub's
+  // EOF, and it is destroyed within the drain bound of its whole answer.
+  await vi.waitFor(() => assert.equal(f.inFlight(), 0), {
+    timeout: LINGER_MS + 1_000,
+  });
+  const conn = Math.max(
+    ...f.pushEvents
+      .filter((one) => one.name === "upstream-eof")
+      .map((one) => one.conn),
+  );
+  const at = (name: GitPushEvent["name"]) =>
+    f.pushEvents.find((one) => one.conn === conn && one.name === name)?.at;
+  const eof = at("upstream-eof");
+  const fin = at("fin");
+  const whole = at("whole");
+  // Closed by either side, or destroyed by the edge's drain: the slot's
+  // release stamps the connection's end.
+  const released = at("release");
+  assert.ok(eof !== undefined && fin !== undefined, "eof and fin stamped");
+  assert.ok(fin >= eof, `FIN ${fin} before GitHub's EOF ${eof}`);
+  assert.ok(whole !== undefined && released !== undefined);
+  assert.ok(whole >= fin, "the FIN is the close-delimited answer's framing");
+  assert.ok(
+    released - whole <= LINGER_MS + 500,
+    `released ${Math.round(released - whole)} ms after whole`,
+  );
+}, 60_000);
+
+/** One pkt-line's bytes. */
+const pktBytes = (text: string) => Buffer.from(pkt(text), "latin1");
+
+test("D12: at a real receive-pack, a malformed chunk line, a chunked upload cut by git's FIN and a short Content-Length body apply no ref; the same body whole does", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp();
+  const hop = await startHop(f.relay.port);
+  f.configure(hop.port);
+  // git's own 3 MiB push, recorded at the relay's ingress, gives a real
+  // pack; its commands are rewritten for another, empty repository.
+  const clone = await f.clone();
+  const oid = await f.commit(clone, "blob.bin", randomBytes(3 * 1024 * 1024));
+  await f.gitOk(clone, ["push", "-q", "origin", "HEAD:refs/heads/t1"]);
+  const recorded = hop
+    .requests()
+    .filter((one) => framingOf(one.head) === "chunked")
+    .at(-1)!.body;
+  for (const value of hop
+    .raw()
+    .toString("latin1")
+    .matchAll(/authorization: Basic (\S+)/gi))
+    f.tickets.push(
+      Buffer.from(value[1]!, "base64")
+        .toString("utf8")
+        .slice("pandeck-push:".length),
+    );
+  const pack = recorded.subarray(recorded.indexOf("PACK"));
+  const bodyFor = (ref: string) =>
+    Buffer.concat([
+      pktBytes(`${"0".repeat(40)} ${oid} refs/heads/${ref}\0report-status\n`),
+      Buffer.from("0000"),
+      pack,
+    ]);
+  f.fake.streamReceivePack = true;
+  const path = `github-git/${OWNER}/${REPO_OTHER}.git`;
+  const ticket = await f.helperGet(f.relay.port, path, f.relay.socketPath);
+  const auth = Buffer.from(`pandeck-push:${ticket}`).toString("base64");
+  const head = (framing: string) =>
+    Buffer.from(
+      `POST /${path}/git-receive-pack HTTP/1.1\r\nHost: 127.0.0.1:${f.relay.port}\r\n` +
+        `Authorization: Basic ${auth}\r\n` +
+        "Content-Type: application/x-git-receive-pack-request\r\n" +
+        `Accept: application/x-git-receive-pack-result\r\n${framing}\r\n\r\n`,
+      "latin1",
+    );
+  const MIB = 1024 * 1024;
+  const chunked = (bytes: Buffer) => chunkedBody(bytes, [64 * 1024]);
+  const noLast = (framed: Buffer) => framed.subarray(0, framed.length - 5);
+  /**
+   * Sends one request; `finish` ends or destroys git's side, or, as git
+   * does, waits for the answer and ends only after the relay's FIN.
+   */
+  const send = async (
+    bytes: Buffer,
+    finish: "end" | "destroy" | "answer",
+  ): Promise<{ status: number | undefined; text: string; ms: number }> => {
+    const started = performance.now();
+    const exits = f.fake.receivePackExits.length;
+    const client = await connectRawClient(f.relay.port);
+    await writeRaceFree(client.socket, bytes);
+    if (finish === "end") client.socket.end();
+    else if (finish === "destroy") client.socket.destroy();
+    await until(() => f.fake.receivePackExits.length > exits, GIT_BOUND_MS);
+    await client.closed;
+    const answer = splitResponse(client.received());
+    return {
+      status: answer?.status,
+      text: answer?.body.toString("utf8") ?? "",
+      ms: performance.now() - started,
+    };
+  };
+  const cases: {
+    ref: string;
+    bytes: Buffer;
+    finish: "end" | "destroy";
+    bad?: number;
+  }[] = [];
+  // (a) a malformed chunk-size line after 1 MiB of whole chunks.
+  const a = bodyFor("d12a");
+  const aPrefix = Buffer.concat([
+    head("Transfer-Encoding: chunked"),
+    noLast(chunked(a.subarray(0, MIB))),
+  ]);
+  cases.push({
+    ref: "d12a",
+    bytes: Buffer.concat([
+      aPrefix,
+      Buffer.from("zz\r\n"),
+      a.subarray(MIB, MIB + 4096),
+    ]),
+    finish: "end",
+    bad: aPrefix.length - head("Transfer-Encoding: chunked").length,
+  });
+  // (b) git's FIN after 1 MiB of whole chunks, no last chunk.
+  const b = bodyFor("d12b");
+  cases.push({
+    ref: "d12b",
+    bytes: Buffer.concat([
+      head("Transfer-Encoding: chunked"),
+      noLast(chunked(b.subarray(0, MIB))),
+    ]),
+    finish: "end",
+  });
+  // (c) Content-Length for the whole body, half of it sent, then gone.
+  const c = bodyFor("d12c");
+  cases.push({
+    ref: "d12c",
+    bytes: Buffer.concat([
+      head(`Content-Length: ${c.length}`),
+      c.subarray(0, c.length >> 1),
+    ]),
+    finish: "destroy",
+  });
+  for (const one of cases) {
+    const outcome = await send(one.bytes, one.finish);
+    assert.ok(
+      outcome.ms < GIT_BOUND_MS,
+      `${one.ref}: ${Math.round(outcome.ms)} ms`,
+    );
+    // Cut, or a gateway refusal: the edge's 400 for the bad line, or the
+    // relay's 502 once the edge dropped a client that ended mid-body;
+    // never GitHub's answer.
+    assert.ok(
+      outcome.status === undefined ||
+        ([400, 502].includes(outcome.status) &&
+          outcome.text.includes(GATEWAY_REFUSAL_MARKER)),
+      `${one.ref}: ${outcome.status}`,
+    );
+    const seen = receivePacks(f.fake).at(-1)!;
+    assert.equal(seen.complete, false, one.ref);
+    if (one.bad !== undefined)
+      assert.ok(
+        (seen.rawBodyLength ?? 0) <= one.bad,
+        `${one.ref}: the bad line went upstream`,
+      );
+    // receive-pack reports an unpack error in its report-status and may
+    // still exit 0: the bare repository's ref is the oracle.
+    assert.equal(
+      await f.bareRef(`refs/heads/${one.ref}`, REPO_OTHER),
+      "",
+      one.ref,
+    );
+  }
+  // The oracle works: the same body whole lands its ref.
+  const whole = await send(
+    Buffer.concat([
+      head("Transfer-Encoding: chunked"),
+      chunked(bodyFor("d12w")),
+    ]),
+    "answer",
+  );
+  assert.equal(whole.status, 200);
+  assert.equal(f.fake.receivePackExits.at(-1), 0);
+  assert.equal(await f.bareRef("refs/heads/d12w", REPO_OTHER), oid);
+  for (const one of cases)
+    assert.equal(
+      await f.bareRef(`refs/heads/${one.ref}`, REPO_OTHER),
+      "",
+      one.ref,
+    );
+  await vi.waitFor(() => assert.equal(f.inFlight(), 0), {
+    timeout: LINGER_MS + 1_000,
+  });
+}, 90_000);
+
+test("F008: private reads take only a scoped read token from PR3's helper, through the read block placed before the push block; without it a read and the tag tool's lookup fail", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp();
+  f.fake.privateReads = true;
+  const readPort = f.fake.endpoint.connect.port;
+  const readUrl = `https://github.com/${OWNER}/${REPO}.git`;
+  useFixtureGit(f);
+  /** git with https allowed, for the read path to the fake's port. */
+  const readGit = (cwd: string, args: string[]) =>
+    gitRun(cwd, { ...f.env, GIT_ALLOW_PROTOCOL: "file:http:https" }, args);
+  // Without the read block: unauthenticated upload-pack is 401, git fails.
+  f.configure(f.relay.port, true, readPort, false);
+  const clone = await f.clone();
+  const head = await f.commit(clone, "one.txt", "one\n");
+  await f.gitOk(clone, ["push", "-q", "origin", "HEAD:refs/heads/main"]);
+  const bare = await readGit(clone, ["ls-remote", readUrl]);
+  assert.notEqual(bare.code, 0);
+  assert.equal(bare.killed, false);
+  const refusedReads = f.fake.on("gitUploadInfoRefs");
+  assert.ok(refusedReads.length >= 1);
+  for (const one of refusedReads) assert.equal(one.basic, undefined);
+  const approvedTarget = {
+    remote: "origin",
+    branch: "main",
+    pushUrlFingerprint: sha256(Buffer.from(readUrl)),
+  };
+  await assert.rejects(
+    publishApprovedTag({
+      side: DEFAULT_WORKER_SIDE,
+      repoPath: clone,
+      tag: "f008-tag",
+      expectedHead: head,
+      approvedTarget,
+    }),
+    /could not read Username|Authentication failed|401/,
+  );
+  assert.equal(await f.bareRef("refs/tags/f008-tag"), "");
+
+  // With it: the urlmatch picks the read helper for the read URL and the push
+  // helper for the route, each its own block's.
+  f.configure(f.relay.port, true, readPort, true);
+  const helperFor = (url: string) =>
+    f.gitOk(clone, ["config", "--get-urlmatch", "credential.helper", url]);
+  assert.equal(
+    await helperFor(`https://github.com:${readPort}/${OWNER}/${REPO}.git`),
+    `!${f.readShim}`,
+  );
+  assert.equal(
+    await helperFor(
+      `http://127.0.0.1:${f.relay.port}/github-git/${OWNER}/${REPO}.git`,
+    ),
+    `!${f.shim}`,
+  );
+  const lines = (
+    await f.gitOk(clone, [
+      "config",
+      "--get-regexp",
+      "^credential\\..*\\.helper$",
+    ])
+  ).split("\n");
+  assert.match(
+    lines[0]!,
+    new RegExp(`^credential\\.https://github\\.com:${readPort}\\.helper\\s*$`),
+  );
+  assert.match(
+    lines[2]!,
+    new RegExp(
+      `^credential\\.http://127\\.0\\.0\\.1:${f.relay.port}\\.helper\\s*$`,
+    ),
+  );
+  const before = f.fake.seen.length;
+  const listed = await readGit(clone, ["ls-remote", readUrl]);
+  assert.equal(listed.code, 0, listed.stderr);
+  assert.match(listed.stdout, new RegExp(`^${head}\\s+refs/heads/main$`, "m"));
+  const reads = f.fake.seen
+    .slice(before)
+    .filter(
+      (one) =>
+        one.route === "gitUploadInfoRefs" || one.route === "gitUploadPack",
+    );
+  const served = reads.filter((one) => one.basic !== undefined);
+  assert.ok(served.length >= 1);
+  for (const one of served) {
+    assert.equal(one.basic!.login, "x-access-token");
+    assert.ok(
+      f.fake.minted.includes(one.basic!.password),
+      "a scoped read token",
+    );
+    assert.ok(!f.fake.issuedAccess.includes(one.basic!.password));
+    assert.ok(!one.basic!.password.startsWith("pdpt_"));
+  }
+  // The read helper was asked; the push route saw none of it.
+  assert.ok(f.helperCalls().includes("read get"));
+  const published = await publishApprovedTag({
+    side: DEFAULT_WORKER_SIDE,
+    repoPath: clone,
+    tag: "f008-tag",
+    expectedHead: head,
+    approvedTarget,
+  });
+  assert.equal(published.status, "published");
+  assert.equal(await f.bareRef("refs/tags/f008-tag"), head);
+}, 90_000);
+
+/**
+ * V5: the Pandeck delivery path. Its git children, through the git broker,
+ * inherit this process's environment, so the case points that at the
+ * fixture's git config; those children's argv is production's.
+ */
+function useFixtureGit(f: Fixture): void {
+  for (const [key, value] of Object.entries(f.env))
+    if (value !== undefined) vi.stubEnv(key, value);
+  // The read path to the fake is https; every https://github.com/ goes there,
+  // never through a proxy or another CA this process may carry.
+  vi.stubEnv("GIT_ALLOW_PROTOCOL", "file:http:https");
+  // A GitHub config whose API is a closed local port: providers resolve, and
+  // a pull-request lookup fails at once instead of leaving the machine.
+  const apiBaseUrl = "http://127.0.0.1:9";
+  vi.mocked(getGithubConfigIfAvailable).mockReturnValue({
+    token: "v5-not-a-token",
+    apiBaseUrl,
+  });
+}
+
+test("V5: runPushWorkflow pushes through the route, sets the upstream, fast-forwards and shows the gateway's refusal", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp();
+  useFixtureGit(f);
+  const side = DEFAULT_WORKER_SIDE;
+  const clone = await f.clone();
+  // A new branch, so the first push has an upstream to set.
+  await f.gitOk(clone, ["switch", "-q", "-c", "v5"]);
+  const first = await f.commit(clone, "one.txt", "one\n");
+  const pushed = await runPushWorkflow({
+    side,
+    cwd: clone,
+    expectedBranch: "v5",
+    expectedHead: first,
+    requireClean: true,
+  });
+  assert.equal(pushed.status, "pushed", pushed.error ?? pushed.output);
+  assert.equal(pushed.setUpstream, true);
+  assert.equal(await f.bareRef("refs/heads/v5"), first);
+  assert.equal(
+    await f.gitOk(clone, ["rev-parse", "--abbrev-ref", "v5@{upstream}"]),
+    "origin/v5",
+  );
+  const second = await f.commit(clone, "two.txt", "two\n");
+  const again = await runPushWorkflow({
+    side,
+    cwd: clone,
+    expectedBranch: "v5",
+    expectedHead: second,
+    requireClean: true,
+  });
+  assert.equal(again.status, "pushed", again.error ?? again.output);
+  assert.equal(again.setUpstream, false);
+  assert.equal(await f.bareRef("refs/heads/v5"), second);
+  for (const one of receivePacks(f.fake))
+    assert.equal(one.basic?.password, f.fake.issuedAccess.at(-1));
+
+  const readOnly = await f.clone(REPO_RO);
+  const head = await f.commit(readOnly, "one.txt", "one\n");
+  const refused = await runPushWorkflow({
+    side,
+    cwd: readOnly,
+    expectedBranch: "main",
+    expectedHead: head,
+    requireClean: true,
+  });
+  assert.equal(refused.status, "failed");
+  assert.ok(
+    `${refused.error ?? ""}${refused.output}`.includes(
+      `${GATEWAY_REFUSAL_MARKER} No push access`,
+    ),
+    `${refused.error ?? ""} ${refused.output}`,
+  );
+  assert.equal(await f.bareRef("refs/heads/main", REPO_RO), "");
+}, 60_000);
+
+test("V5/F1: with §6 active the resolvers name github.com/castlabs/<repo>, and the tag tool binds the canonical URL, pushes through the route and reads through the read path", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp();
+  const readPort = f.fake.endpoint.connect.port;
+  f.configure(f.relay.port, true, readPort);
+  useFixtureGit(f);
+  const side = DEFAULT_WORKER_SIDE;
+  const clone = await f.clone();
+  const head = await f.commit(clone, "one.txt", "one\n");
+  const routeUrl = `http://127.0.0.1:${f.relay.port}/github-git/${OWNER}/${REPO}.git`;
+  assert.equal(
+    await f.gitOk(clone, ["remote", "get-url", "--push", "origin"]),
+    routeUrl,
+  );
+  const pushed = await runPushWorkflow({
+    side,
+    cwd: clone,
+    expectedBranch: "main",
+    expectedHead: head,
+    requireClean: true,
+  });
+  assert.equal(pushed.status, "pushed", pushed.error ?? pushed.output);
+
+  const repository = { host: "github.com", owner: OWNER, repo: REPO };
+  const provider = await hostingProviderForRepo(side, clone, "origin");
+  assert.equal(provider?.kind, "github");
+  assert.equal(provider?.repoWebUrl, `https://github.com/${OWNER}/${REPO}`);
+  const target = await resolvePushTarget(side, clone, "main");
+  const managed = await resolveManagedHosting(target);
+  assert.deepEqual(
+    {
+      host: managed?.repository.host,
+      owner: managed?.repository.owner,
+      repo: managed?.repository.repo,
+    },
+    repository,
+  );
+  const links = await resolvePushLinks(side, pushed, { timeoutMs: 2_000 });
+  assert.equal(
+    links?.branchUrl,
+    `https://github.com/${OWNER}/${REPO}/tree/main`,
+  );
+
+  // The tag tool: the approval binds the canonical https URL, not the port.
+  const canonical = `https://github.com/${OWNER}/${REPO}.git`;
+  assert.equal(canonicalGithubPushUrl(routeUrl), canonical);
+  const approvedTarget = {
+    remote: "origin",
+    branch: "main",
+    pushUrlFingerprint: sha256(Buffer.from(canonical)),
+  };
+  const receivesBefore = receivePacks(f.fake).length;
+  const published = await publishApprovedTag({
+    side,
+    repoPath: clone,
+    tag: "v5-tag",
+    expectedHead: head,
+    approvedTarget,
+  });
+  assert.equal(published.status, "published");
+  assert.equal(await f.bareRef("refs/tags/v5-tag"), head);
+  // The tag went through the route with the user's Basic.
+  const tagPush = receivePacks(f.fake).slice(receivesBefore);
+  assert.equal(tagPush.filter((one) => one.complete).length, 1);
+  for (const one of tagPush) {
+    assert.equal(one.basic?.login, LOGIN);
+    assert.equal(one.basic?.password, f.fake.issuedAccess.at(-1));
+  }
+  // Its lookups took the read path straight to github.com, never the route:
+  // no ticket and no user token there.
+  const reads = [
+    ...f.fake.on("gitUploadInfoRefs"),
+    ...f.fake.on("gitUploadPack"),
+  ];
+  assert.ok(reads.length >= 2, `read requests: ${reads.length}`);
+  for (const one of reads) {
+    assert.equal(one.host, `github.com:${readPort}`);
+    assert.ok(!JSON.stringify(one.headers).includes("pdpt_"));
+    assert.notEqual(one.basic?.password, f.fake.issuedAccess.at(-1));
+  }
+
+  // The same approval holds on another relay port: a hop in front of the
+  // relay changes the push URL's port, never the fingerprint.
+  const hop = await startHop(f.relay.port);
+  f.configure(hop.port, true, readPort);
+  assert.notEqual(
+    await f.gitOk(clone, ["remote", "get-url", "--push", "origin"]),
+    routeUrl,
+  );
+  const again = await publishApprovedTag({
+    side,
+    repoPath: clone,
+    tag: "v5-tag",
+    expectedHead: head,
+    approvedTarget,
+  });
+  assert.equal(again.status, "already-published");
+}, 60_000);
