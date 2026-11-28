@@ -7,6 +7,7 @@
  * Explicit model and account choices never substitute another model.
  */
 import {
+  clampThinkingLevelForModel,
   isSafeEntryName,
   type EntryDiagnostic,
   type ThinkingLevel,
@@ -463,6 +464,16 @@ export async function resolveAgentSpawn(
     model?: string;
     /** Direct session_spawn only; first sends and browser prefill stay exact. */
     allowModelFallback?: boolean;
+    /**
+     * An effort in place of each candidate's own, fitted to that candidate's
+     * model before its account is picked (Schedules, rule R).
+     */
+    effort?: ThinkingLevel;
+    /**
+     * Treat any degraded account pick as no account: an alternative is still
+     * tried when fallback is allowed, and otherwise the spawn is refused.
+     */
+    strictAccount?: true;
   } = {},
 ): Promise<AgentSpawnRuntime> {
   const allowFallback =
@@ -474,8 +485,25 @@ export async function resolveAgentSpawn(
   const read = await readAgentDefinition(name, scanned, allowFallback);
   let chosen: { spec: string; runtime: AgentRuntime } | undefined;
   try {
-    const candidates = read.fallbackListed ?? read.listed;
+    const effort = options.effort;
+    const withEffort = (runtime: AgentRuntime): AgentRuntime =>
+      effort === undefined
+        ? runtime
+        : {
+            ...runtime,
+            thinkingLevel: clampThinkingLevelForModel(runtime.model, effort),
+          };
+    const candidates = (read.fallbackListed ?? read.listed).map((choice) =>
+      choice.runtime
+        ? { ...choice, runtime: withEffort(choice.runtime) }
+        : choice,
+    );
     chosen = chosenModel(name, candidates, options.model, read.listed);
+    const unusable = (picked: AccountPickResult) =>
+      !picked.profileId ||
+      (options.strictAccount === true
+        ? picked.degraded !== undefined
+        : picked.degraded === "no-eligible-account");
     const pick = (runtime: AgentRuntime) =>
       sources.accountFor({
         model: { provider: runtime.model.provider, modelId: runtime.model.id },
@@ -488,10 +516,7 @@ export async function resolveAgentSpawn(
       ? { profileId: options.profileId }
       : await pick(chosen.runtime);
     let modelFallbackReason: string | undefined;
-    if (
-      allowFallback &&
-      (!account.profileId || account.degraded === "no-eligible-account")
-    ) {
+    if (allowFallback && unusable(account)) {
       const skipped = [unavailableReason(chosen.spec, account)];
       for (const alternative of candidates.slice(1)) {
         if (!alternative.runtime) {
@@ -509,7 +534,7 @@ export async function resolveAgentSpawn(
         break;
       }
     }
-    if (!account.profileId)
+    if (!account.profileId || (options.strictAccount && unusable(account)))
       throw new AgentSpawnRefusedError(
         options.requiresEnterprise
           ? "No enabled enterprise account is available for this agent definition."
