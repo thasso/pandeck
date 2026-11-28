@@ -13,6 +13,11 @@
  *   observations. The bounded in-memory d/ack queue never writes a file;
  *   every boot sends a restart note with unknown loss. Close drains for up to
  *   5 s, then flushes for up to 5 s and reports any undelivered count.
+ * - The loopback port is a plain `net` listener: a connection whose first
+ *   request line starts `GET /github-git/` or `POST /github-git/` goes to the
+ *   git push tunnel (`pushTunnel.ts`, Task-1447): a fresh mTLS connection
+ *   per request with ALPN `pandeck-push/1`, bytes passed as they are. Every
+ *   other connection is handed on to the model server, which never listens.
  * - A Unix socket (0600, the relay's account) for the client protocol: each
  *   accepted connection is piped byte for byte to the edge's client port.
  * - With an interception CA (`--intercept-ca-cert`, Task-1430, ADR-0006), the
@@ -50,6 +55,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import tls from "node:tls";
 import { attachInterception } from "./intercept.ts";
 import type { InterceptCa } from "./interceptCa.ts";
+import { gitPushShownPath, PUSH_ALPN } from "./gitPushPath.ts";
 import { createModelTraffic } from "./modelTraffic.ts";
 import { observationTransport } from "./observationTransport.ts";
 import { createObservations } from "./observations.ts";
@@ -57,6 +63,7 @@ import {
   createObservedTraffic,
   type ObservedUpstreamSeam,
 } from "./observedTraffic.ts";
+import { createPushTunnel, type PushTunnelLimits } from "./pushTunnel.ts";
 
 const KEY_FILE = "client-key.pem";
 const CERT_FILE = "client-cert.pem";
@@ -603,6 +610,8 @@ export interface RelayOptions {
   };
   drainMs?: number;
   flushMs?: number;
+  /** Test seam: the push tunnel's head deadline and drain. */
+  pushLimits?: Partial<PushTunnelLimits>;
 }
 
 export interface RunningRelay {
@@ -660,7 +669,29 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
   });
   const summary = setInterval(() => traffic.summary(), 10 * 60_000);
   summary.unref();
+  const pushTunnel = createPushTunnel({
+    traffic,
+    host: identity.host,
+    connectEdge: () => {
+      // A fresh connection per push request, never the model path's agent.
+      // `allowHalfOpen` reaches the socket, though the types omit it.
+      const options: tls.ConnectionOptions & { allowHalfOpen: boolean } = {
+        ...tlsOptions,
+        port: identity.modelPort,
+        ALPNProtocols: [PUSH_ALPN],
+        allowHalfOpen: true,
+      };
+      const socket = tls.connect(options);
+      track(socket);
+      return socket;
+    },
+    limits: options.pushLimits,
+  });
+  // Never listened: it gets only the sockets the listener below hands on.
   const model = http.createServer((req, res) => {
+    // Only a later request on a model connection: the first one of a push
+    // connection never reaches this server.
+    if (gitPushShownPath(req.url ?? "")) return pushTunnel.refuseOnModel(req);
     traffic.forward(req, res, {
       host: identity.host,
       path: req.url ?? "/",
@@ -669,6 +700,12 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
   });
   model.on("connection", track);
   model.on("clientError", (_err, socket) => socket.destroy());
+  // The loopback listener: each connection's first bytes pick the push
+  // tunnel or the model server.
+  const listener = net.createServer({ allowHalfOpen: true }, (socket) => {
+    track(socket);
+    pushTunnel.route(socket, model);
+  });
   let port = 0;
   // The observed hosts' own pool: no TLS option of the edge's link.
   const observedAgent = new https.Agent({ keepAlive: true });
@@ -712,14 +749,14 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
 
   try {
     await new Promise<void>((resolve, reject) => {
-      model.once("error", reject);
-      model.listen(options.port, "127.0.0.1", () => {
-        model.removeListener("error", reject);
+      listener.once("error", reject);
+      listener.listen(options.port, "127.0.0.1", () => {
+        listener.removeListener("error", reject);
         resolve();
       });
     });
     // Before any decrypted request can need it for its loopback `Host`.
-    const address = model.address();
+    const address = listener.address();
     port = typeof address === "object" && address ? address.port : 0;
     clearSocketPath(options.socketPath);
     // The socket is created 0600: no window in which another account opens it.
@@ -739,9 +776,10 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
   } catch (err) {
     traffic.beginClose();
     clearInterval(summary);
-    model.close();
+    // `model` never listened: closing it would only error.
+    listener.close();
     control.close();
-    await traffic.drain(0);
+    await Promise.all([traffic.drain(0), pushTunnel.drain(0)]);
     for (const socket of sockets) socket.destroy();
     await observations.close(0);
     agent.destroy();
@@ -761,13 +799,16 @@ export async function startRelay(options: RelayOptions): Promise<RunningRelay> {
       traffic.beginClose();
       clearInterval(summary);
       const closed = Promise.all([
-        new Promise<void>((resolve) => model.close(() => resolve())),
+        new Promise<void>((resolve) => listener.close(() => resolve())),
         new Promise<void>((resolve) => control.close(() => resolve())),
         interception?.close(),
       ]);
+      // A no-op under Node for a server that never listened; the destroy
+      // below is the backstop for handed-on idle sockets.
       model.closeIdleConnections();
       closePromise = (async () => {
-        await traffic.drain(options.drainMs ?? 5_000);
+        const drainMs = options.drainMs ?? 5_000;
+        await Promise.all([traffic.drain(drainMs), pushTunnel.drain(drainMs)]);
         for (const socket of sockets) socket.destroy();
         sockets.clear();
         await closed;
