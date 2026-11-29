@@ -133,7 +133,17 @@ function dial(port: number) {
   const socket = net.connect(port, "127.0.0.1");
   socket.on("error", () => {});
   let got = "";
-  socket.on("data", (data: Buffer) => (got += data.toString("latin1")));
+  /**
+   * D52: when each answer arrived, stamped by the `data` event that
+   * completed its `answer/<name>` body, never by the polling wait below.
+   */
+  const answerAt: number[] = [];
+  socket.on("data", (data: Buffer) => {
+    const at = performance.now();
+    got += data.toString("latin1");
+    const count = (got.match(/answer\/[a-z0-9]+/g) ?? []).length;
+    while (answerAt.length < count) answerAt.push(at);
+  });
   let closedAt: number | undefined;
   socket.on("close", () => (closedAt = performance.now()));
   const connected = new Promise<number>((resolve) =>
@@ -142,6 +152,7 @@ function dial(port: number) {
   return {
     socket,
     connected,
+    answerAt,
     text: () => got,
     answers: () => got.match(/answer\/[a-z0-9]+/g) ?? [],
     async closed(from: number, ms: number): Promise<number | null> {
@@ -348,11 +359,16 @@ export async function phaseRelayModel(work: string): Promise<ModelRow[]> {
       await d.connected;
       d.socket.write(get("/ka"));
       await d.answered(1, 3_000);
-      const finished = performance.now();
+      // D52: the keep-alive clock's start is the answer's arrival event;
+      // no answer, no start, and the row fails.
+      const finished = d.answerAt[0];
       await sleep(200);
       d.socket.write("GET /v1/models HTTP/1.1\r\nHost: x\r\n");
       const deadline = KEPT_ALIVE.keepAliveTimeout + 1_000;
-      const closedMs = await d.closed(finished, deadline + 3_000);
+      const closedMs =
+        finished === undefined
+          ? null
+          : await d.closed(finished, deadline + 3_000);
       d.socket.destroy();
       rows.push({
         row: "G2-kept-alive-partial-head",

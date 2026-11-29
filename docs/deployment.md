@@ -555,33 +555,39 @@ produced it (the edge, the relay or GitHub's stand-in, from the edge's own
 answer stamps), the 413 the edge's; the handed-on model sockets'
 `headersTimeout`, `requestTimeout` after an early answer, `keepAliveTimeout` and
 `close()`, each within its window and 150 ms of a natively listening Bun server
-with the same settings; connection cost; and log and file hygiene: tickets, and
-inside the edge the user token, its `Basic` forms, the refresh token and the
-OAuth client values (counts only; the vault's integration record may hold the
-refresh token). RSS is bounded over each process's own idle baseline, taken per
-stack before its first traffic and kept through that stack's last phase, real
-git included. Each 512 MiB stream's window is bounded at 64 MiB. Every other
-window is bounded at 64 MiB, or at 80 MiB in a loaded run, one whose lowest
-1-minute load over the warm series is 8 or more. Each window's bound, load
-class, peak and final residual are recorded. Every run, loaded or not, also
-checks for growth over stack a's 100-push warm series, per process: the harness
-records each push's minimum RSS, and the lowest over pushes 91 to 100 may sit at
-most 6 MiB above the lowest over pushes 51 to 60. Ten seconds after the series,
-with no traffic, each process's residual may be at most 64 MiB over idle.
-`quick` has no 100-push series, so it reports the growth condition as not
-applied and checks only the residual. Before the fixture, every mode bundles
-`relay.js` and `gateway-edge.js` as the package does, records their sha256 and
-runs them with `MIMALLOC_VERBOSE=1`. `gateway-edge.js` and `relay.js run` must
-re-execute once, with nothing but mimalloc's lines before it, and show
-`purge_delay` 0; `relay.js git-credential` must not re-execute. Only those facts
-are kept. The fixture's edge and relay roles call the same production guard
-first and report only whether the setting is in effect. The harness never sets
-an allocator variable or the marker for a role and refuses to start one that has
-either. A run in which any measured role reports the setting missing is invalid,
-neither pass nor fail. It exits 3 with `INVALID` and ends a series. `selftest`
-runs the self-test only, `regression` runs the old racy writer against the same
-sink in up to three timing variants and records whether any stalls (a miss
-leaves the proof to the deterministic unit test in
+with the same settings, every close timed from the probe socket's own events
+(the write, or for the idle `keepAliveTimeout` row the arrival of the answer's
+last byte; never a polling wait); connection cost; and log and file hygiene:
+tickets, and inside the edge the user token, its `Basic` forms, the refresh
+token and the OAuth client values (counts only; the vault's integration record
+may hold the refresh token). RSS is bounded over each process's own idle
+baseline, taken per stack before its first traffic and kept through that stack's
+last phase, real git included. Each 512 MiB stream's window is bounded at 64
+MiB. Every other window is bounded at 64 MiB, or at 80 MiB in a loaded run, one
+whose lowest 1-minute load over the warm series is 8 or more. Each window's
+bound, load class, peak and final residual are recorded. Every run, loaded or
+not, also reads each process's residual ten seconds after stack a's warm series,
+with no traffic: at most 64 MiB over that process's startup idle baseline. Each
+push's minimum RSS is recorded, not compared. Growth is judged once per head by
+`soak` instead: one long-lived stack, configured as stack a and started through
+the same guarded roles, runs 500 consecutive warm 32 MiB pushes; per process the
+harness takes each push's minimum RSS, fits a least-squares line over pushes 101
+to 500 and reports its slope, standard error and sample count. The slope may be
+at most 0.02 MiB per push, the series' peak stays within the bound above for the
+soak's own load class, and the residual ten seconds after it is at most 64 MiB.
+A failed soak is not retried. Before the fixture, every mode bundles `relay.js`
+and `gateway-edge.js` as the package does, records their sha256 and runs them
+with `MIMALLOC_VERBOSE=1`. `gateway-edge.js` and `relay.js run` must re-execute
+once, with nothing but mimalloc's lines before it, and show `purge_delay` 0;
+`relay.js git-credential` must not re-execute. Only those facts are kept. The
+fixture's edge and relay roles call the same production guard first and report
+only whether the setting is in effect. The harness never sets an allocator
+variable or the marker for a role and refuses to start one that has either. A
+run in which any measured role reports the setting missing is invalid, neither
+pass nor fail. It exits 3 with `INVALID` and ends a series. `selftest` runs the
+self-test only, `regression` runs the old racy writer against the same sink in
+up to three timing variants and records whether any stalls (a miss leaves the
+proof to the deterministic unit test in
 `app/server/src/test/gitPushRaw.test.ts`), `quick` is a short shakedown, never a
 gate result, and `model` runs only the relay's handed-on model-socket rows
 (`scripts/fixtures/bun-relay-model.ts`: F044 pipelining, F041 accept anchoring,
@@ -590,13 +596,17 @@ F017-G2, D38 held-message clocks from arrival) against the production
 shipping `relay.js` built above, each run as `relay.js run` in a child of its
 own with nothing added: a GET with a body and the other inputs the gate cannot
 follow, each with a request behind it, must leave that child serving. `gate` and
-`quick` run those rows too, last. The script refuses to run under Node; `$BUN`
-is the packaged Bun above. Each mode has its own deadline (30 min for `gate` and
-`regression`, 5 for `model`, 10 for the others). A run passes only with exit 0
-and the last line `bun-git-push-check: <mode> passed in <s> s`. The merge gate
-is a series of such `gate` runs, each in a fresh scratch directory, owned by the
-delivery coordinator. No qualifying series has run or passed yet, so the gate
-gives no result for the packaged runtime. The bundle also runs under Node
+`quick` run those rows too, last. `soak` runs the self-test and then the soak
+above. `stamp` repeats the `keepAliveTimeout` row on the relay and the native
+server with the answer noticed on its event and by 20 ms and 200 ms polling; per
+side the close times' medians may differ by at most 20 ms. The script refuses to
+run under Node; `$BUN` is the packaged Bun above. Each mode has its own deadline
+(30 min for `gate` and `regression`, 75 for `soak`, 5 for `model` and `stamp`,
+10 for the others). A run passes only with exit 0 and the last line
+`bun-git-push-check: <mode> passed in <s> s`. The merge gate is a series of such
+`gate` runs, each in a fresh scratch directory, owned by the delivery
+coordinator. No qualifying series has run or passed yet, so the gate gives no
+result for the packaged runtime. The bundle also runs under Node
 (`node <scratch>/bun-git-push.js main <dir> <mode>`) for a runtime comparison.
 
 The package must not use `bun build --compile` or Bun's ordinary bundler. As

@@ -2242,7 +2242,7 @@ path above.
     first byte, no bytes and prefix hold, G2, D38, and F050's on the shipping
     `relay.js run` in a child of its own) are
     `scripts/fixtures/bun-relay-model.ts`, run by `bun-git-push-check.mjs` in
-    every mode but `selftest` and `regression` (`docs/deployment.md`). A
+    its `gate`, `quick` and `model` modes (`docs/deployment.md`). A
     `/github-git/` request on a model connection after its first gets the 421
     below; everything after it on that connection is drain, so a pipelined
     request or CONNECT is never acted on. One request per push connection: git's

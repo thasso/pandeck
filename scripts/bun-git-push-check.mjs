@@ -16,10 +16,14 @@
  *
  * `mode` is `gate` (default: one V7 run), `selftest` (the writer self-test
  * only), `regression` (the writer regression proof), `quick` (a short
- * shakedown, never a gate result) or `model` (only the relay's handed-on
+ * shakedown, never a gate result), `model` (only the relay's handed-on
  * model-socket rows, `fixtures/bun-relay-model.ts`, which `gate` and `quick`
- * run too: D39). Everything it writes, the bundle
- * included, stays under the scratch directory. It exits non-zero unless the
+ * run too: D39), `soak` (D51: the writer self-test, then 500 consecutive warm
+ * 32 MiB pushes on one stack and each process's fitted slope; a separate
+ * gate run once per head, never a V7 run, never retried) or `stamp` (D52: the
+ * D16 keep-alive row repeated with its answer noticed on the event and by
+ * 20 and 200 ms polling; the close times must not move). Everything it
+ * writes, the bundle included, stays under the scratch directory. It exits non-zero unless the
  * bundle holds no unbundled import and the fixture prints its success line
  * within the mode's deadline; a late child is killed and awaited.
  *
@@ -55,6 +59,9 @@ const DEADLINES_MS = {
   regression: 30 * 60_000,
   quick: 10 * 60_000,
   model: 5 * 60_000,
+  // 500 pushes of at most 5 s each, the self-test and the 10 s residual.
+  soak: 75 * 60_000,
+  stamp: 5 * 60_000,
 };
 
 function fail(message) {
@@ -66,7 +73,7 @@ const scratch = process.argv[2];
 const mode = process.argv[3] ?? "gate";
 if (!scratch)
   fail(
-    "usage: bun scripts/bun-git-push-check.mjs <dir> [gate|selftest|regression|quick|model]",
+    "usage: bun scripts/bun-git-push-check.mjs <dir> [gate|selftest|regression|quick|model|soak|stamp]",
   );
 if (!(mode in DEADLINES_MS)) fail(`unknown mode ${JSON.stringify(mode)}.`);
 if (!process.versions.bun)

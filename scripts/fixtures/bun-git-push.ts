@@ -15,7 +15,11 @@
  *   only, drives raw clients and real git, and checks. Modes: `gate` (one
  *   V7 run: the J-1 Full self-test, then every check), `selftest` (J-1 Full
  *   only), `regression` (the J-1 regression proof), `quick` (a shakedown
- *   with small counts; never a gate result).
+ *   with small counts; never a gate result), `model` (the handed-on model
+ *   rows only), `soak` (D51: the J-1 Full self-test, then 500 consecutive
+ *   warm pushes on one stack and the fitted slope; a separate gate, not a
+ *   V7 run) and `stamp` (D52: the D16 keep-alive row repeated under
+ *   different polling intervals, proving its start stamp ignores them).
  * - `fake`: a raw TLS stand-in for github.com's receive-pack, its leaf issued
  *   by a throwaway CA (Bun rejects a self-signed leaf as its own anchor). It
  *   parses HTTP itself, hashes each request's raw bytes after the head
@@ -101,13 +105,14 @@ const RSS_LIMIT = 64 * MIB;
 const RSS_LOADED_LIMIT = 80 * MIB;
 /** D29: the lowest 1-minute load over the warm series that makes a run loaded. */
 const LOADED_AT = 8;
-/** D31: stack a's warm pushes compared, 1-based and inclusive. */
-const GROWTH_EARLY = [51, 60] as const;
-const GROWTH_LATE = [91, 100] as const;
-/** D31: how far the late window's minimum may sit above the early one's. */
-const GROWTH_LIMIT = 6 * MIB;
-/** D31: the quiescent residual is read this long after the warm series. */
+/** D51: the quiescent residual is read this long after a warm series. */
 const QUIESCENT_MS = 10_000;
+/** D51: the soak's consecutive warm 32 MiB pushes on one stack. */
+const SOAK_PUSHES = 500;
+/** D51: the pushes the soak's line is fit over, 1-based and inclusive. */
+const SOAK_FIT = [101, 500] as const;
+/** D51: the fitted slope's limit, in bytes per push (0.02 MiB). */
+const SOAK_SLOPE_LIMIT = 0.02 * MIB;
 const GIT_BOUND_MS = 15_000;
 const LINGER_MS = 2_000;
 /** The cap the GitHub-first and local early cases run under (S2). */
@@ -1241,7 +1246,7 @@ async function rssBaseline(children: Child[]) {
       };
     },
     /**
-     * A stretch of work's minimum RSS per process, in bytes (D31). Sampled
+     * A stretch of work's minimum RSS per process, in bytes (D51: the soak's per-push minima). Sampled
      * at its start and end as well as every 20 ms, so a short stretch has
      * readings; a process with none (it exited) is absent from the result.
      */
@@ -1258,7 +1263,7 @@ async function rssBaseline(children: Child[]) {
       };
     },
     /**
-     * Each process's RSS now over its baseline, in bytes (D31's residual),
+     * Each process's RSS now over its baseline, in bytes (D51's quiescent residual),
      * read fresh; a process that cannot be read is absent from the result.
      */
     residual(): Record<string, number> {
@@ -1269,7 +1274,7 @@ async function rssBaseline(children: Child[]) {
           // A zombie has no VmRSS line, which reads as 0.
           if (rss > 0) out[child.name] = rss - base[child.name]!;
         } catch {
-          // exited: absent, which the D31 check fails
+          // exited: absent, which the residual check fails
         }
       return out;
     },
@@ -1330,98 +1335,169 @@ function rssBound(window: string, streaming = false): number {
 }
 
 /**
- * D31, the no-growth check over stack a's warm series, in every run and
- * every load class, per process:
- *
- * - the lowest RSS over pushes 91-100 is at most `GROWTH_LIMIT` above the
- *   lowest over pushes 51-60. `perPush[i]` is push i+1's minimum: the
- *   lowest reading from that push's ticket to the next push's, so the two
- *   windows' minima are the minima of their pushes' minima;
- * - the quiescent residual, read `QUIESCENT_MS` after the series with no
- *   traffic, is at most 64 MiB over the process's idle baseline.
- *
- * A series shorter than 100 pushes (`quick`) has no windows: the growth
- * condition is reported as not applied, never as passed. A window or
- * residual with a missing reading fails.
+ * D51, the quiescent residual after a warm series (every V7 run and the
+ * soak), per process: read `QUIESCENT_MS` after the series with no traffic,
+ * it is at most 64 MiB over the process's fixed startup baseline. A
+ * missing reading fails. D31's per-run window comparison is gone (D51):
+ * growth is judged once per head, by the soak's fitted slope.
  */
-function noGrowth(
-  perPush: Record<string, number>[],
+function residualCheck(
   residual: Record<string, number>,
   procs: readonly string[],
-): { growthApplied: boolean; failures: string[]; byProcess: Message } {
-  const growthApplied = perPush.length >= GROWTH_LATE[1];
+): { failures: string[]; byProcess: Message } {
   const failures: string[] = [];
   const byProcess: Message = {};
-  const lowest = (proc: string, [from, to]: readonly [number, number]) => {
-    const values = perPush.slice(from - 1, to).map((one) => one[proc]);
-    return values.length === to - from + 1 &&
-      values.every((one) => typeof one === "number" && Number.isFinite(one))
-      ? Math.min(...(values as number[]))
-      : undefined;
-  };
-  const mib = (bytes: number | undefined) =>
-    bytes === undefined ? null : +(bytes / MIB).toFixed(1);
   for (const proc of procs) {
-    const out: Message = {};
-    if (growthApplied) {
-      const early = lowest(proc, GROWTH_EARLY);
-      const late = lowest(proc, GROWTH_LATE);
-      const growth =
-        early === undefined || late === undefined ? undefined : late - early;
-      Object.assign(out, {
-        earlyMinMiB: mib(early),
-        lateMinMiB: mib(late),
-        growthMiB: mib(growth),
-      });
-      if (growth === undefined)
-        failures.push(`no-growth: ${proc} has a push without an RSS reading`);
-      else if (growth > GROWTH_LIMIT)
-        failures.push(
-          `no-growth: ${proc} min over pushes 91-100 is ${(growth / MIB).toFixed(1)} MiB above 51-60 (limit ${GROWTH_LIMIT / MIB} MiB)`,
-        );
-    }
     const left = residual[proc];
-    out.residualMiB = mib(left);
-    if (left === undefined || !Number.isFinite(left))
-      failures.push(`no-growth: ${proc} has no quiescent residual reading`);
+    const ok = left !== undefined && Number.isFinite(left);
+    byProcess[proc] = { residualMiB: ok ? +(left / MIB).toFixed(1) : null };
+    if (!ok)
+      failures.push(`residual: ${proc} has no quiescent residual reading`);
     else if (left > RSS_LIMIT)
       failures.push(
-        `no-growth: ${proc} quiescent residual ${(left / MIB).toFixed(1)} MiB over idle (limit ${RSS_LIMIT / MIB} MiB)`,
+        `residual: ${proc} quiescent residual ${(left / MIB).toFixed(1)} MiB over idle (limit ${RSS_LIMIT / MIB} MiB)`,
       );
-    byProcess[proc] = out;
   }
-  return { growthApplied, failures, byProcess };
+  return { failures, byProcess };
 }
 
-/** The D31 check itself, on series whose verdicts are known. */
-function noGrowthSelfCheck(): void {
+/**
+ * Ordinary least squares of `y` on `x`: the slope and its standard error
+ * (`sqrt(SSR / (n - 2) / Sxx)`), in `y`'s units per unit of `x`.
+ */
+function leastSquares(points: readonly { x: number; y: number }[]): {
+  slope: number;
+  stdErr: number;
+  n: number;
+} {
+  const n = points.length;
+  assert.ok(n >= 3, "a fit needs three points");
+  const xMean = points.reduce((sum, p) => sum + p.x, 0) / n;
+  const yMean = points.reduce((sum, p) => sum + p.y, 0) / n;
+  let sxx = 0;
+  let sxy = 0;
+  for (const p of points) {
+    sxx += (p.x - xMean) ** 2;
+    sxy += (p.x - xMean) * (p.y - yMean);
+  }
+  const slope = sxy / sxx;
+  const intercept = yMean - slope * xMean;
+  let ssr = 0;
+  for (const p of points) ssr += (p.y - (intercept + slope * p.x)) ** 2;
+  return { slope, stdErr: Math.sqrt(ssr / (n - 2) / sxx), n };
+}
+
+/**
+ * D51, the soak's verdict per process: `perPush[i]` is push i+1's minimum
+ * RSS (the lowest reading from that push's ticket to its end), and the
+ * least-squares line over pushes `SOAK_FIT` (all 400 of them, none
+ * missing) may rise at most `SOAK_SLOPE_LIMIT` per push. A series of any
+ * other length, or a push without a reading, fails. No retry, no other
+ * window: one definition.
+ */
+function soakVerdict(
+  perPush: Record<string, number>[],
+  procs: readonly string[],
+): { failures: string[]; byProcess: Message } {
+  const failures: string[] = [];
+  const byProcess: Message = {};
+  const [from, to] = SOAK_FIT;
+  if (perPush.length !== SOAK_PUSHES)
+    failures.push(
+      `soak: ${perPush.length} pushes recorded, not ${SOAK_PUSHES}`,
+    );
+  for (const proc of procs) {
+    const points: { x: number; y: number }[] = [];
+    for (let x = from; x <= to; x++) {
+      const y = perPush[x - 1]?.[proc];
+      if (typeof y === "number" && Number.isFinite(y) && y > 0)
+        points.push({ x, y });
+    }
+    if (points.length !== to - from + 1) {
+      failures.push(
+        `soak: ${proc} has ${points.length} of ${to - from + 1} pushes with an RSS reading`,
+      );
+      byProcess[proc] = { samples: points.length, slopeMiBPerPush: null };
+      continue;
+    }
+    const fit = leastSquares(points);
+    byProcess[proc] = {
+      samples: fit.n,
+      slopeMiBPerPush: +(fit.slope / MIB).toFixed(5),
+      stdErrMiBPerPush: +(fit.stdErr / MIB).toFixed(5),
+    };
+    if (!(fit.slope <= SOAK_SLOPE_LIMIT))
+      failures.push(
+        `soak: ${proc} min RSS rises ${(fit.slope / MIB).toFixed(5)} MiB per push over pushes ${from}-${to} (limit ${SOAK_SLOPE_LIMIT / MIB})`,
+      );
+  }
+  return { failures, byProcess };
+}
+
+/** The D51 checks themselves, on inputs whose verdicts are known. */
+function memoryChecksSelfCheck(): void {
   const procs = ["relay", "edge"];
-  const series = (late: number, n = 100) =>
-    Array.from({ length: n }, (_, i) => ({
-      relay: 100 * MIB + (i >= 90 ? late : 0),
-      edge: 90 * MIB,
-    }));
+  // The residual: the limit passes, a byte over fails, missing fails.
   const flat = { relay: 10 * MIB, edge: 10 * MIB };
-  const failures = (
-    perPush: Record<string, number>[],
-    residual: Record<string, number> = flat,
-  ) => noGrowth(perPush, residual, procs).failures.length;
-  assert.equal(failures(series(0)), 0);
-  assert.equal(failures(series(GROWTH_LIMIT)), 0, "the limit itself passes");
-  assert.equal(failures(series(GROWTH_LIMIT + 1)), 1, "a byte above fails");
-  assert.equal(failures(series(0), { ...flat, edge: RSS_LIMIT }), 0);
-  assert.equal(failures(series(0), { ...flat, edge: RSS_LIMIT + 1 }), 1);
-  assert.equal(failures(series(0), { relay: flat.relay }), 1, "no residual");
-  const gap = series(0);
-  delete (gap[55] as Partial<Record<string, number>>).edge;
-  assert.equal(failures(gap), 1, "a push without a reading fails");
-  // A growing early floor is compared by its minimum, not its last push.
-  const dip = series(GROWTH_LIMIT);
-  dip[50]!.relay = 100 * MIB - 1;
-  assert.equal(failures(dip), 1);
-  const short = noGrowth(series(GROWTH_LIMIT * 2, 5), flat, procs);
-  assert.equal(short.growthApplied, false);
-  assert.equal(short.failures.length, 0, "a short series checks residual only");
+  const residualFailures = (values: Record<string, number>) =>
+    residualCheck(values, procs).failures.length;
+  assert.equal(residualFailures(flat), 0);
+  assert.equal(residualFailures({ ...flat, edge: RSS_LIMIT }), 0);
+  assert.equal(residualFailures({ ...flat, edge: RSS_LIMIT + 1 }), 1);
+  assert.equal(residualFailures({ relay: flat.relay }), 1, "no residual");
+  assert.equal(residualFailures({ ...flat, edge: Number.NaN }), 1);
+  // The fit: a worked example (slope 0.7, SSR 2.3, Sxx 5) and exact lines.
+  const worked = leastSquares([2, 4, 5, 4].map((y, i) => ({ x: i + 1, y })));
+  assert.ok(Math.abs(worked.slope - 0.7) < 1e-12, "worked slope");
+  assert.ok(Math.abs(worked.stdErr - Math.sqrt(0.23)) < 1e-12, "worked error");
+  const line = leastSquares(
+    Array.from({ length: 400 }, (_, i) => ({
+      x: 101 + i,
+      y: 90 * MIB + 3 * (101 + i),
+    })),
+  );
+  assert.ok(Math.abs(line.slope - 3) < 1e-6 && line.stdErr < 1e-3);
+  // The soak: per push i+1, `fn(i + 1)` bytes for the relay, flat edge.
+  const soak = (fn: (push: number) => number, n = SOAK_PUSHES) =>
+    Array.from({ length: n }, (_, i) => ({
+      relay: fn(i + 1),
+      edge: 80 * MIB,
+    }));
+  const soakFailures = (perPush: Record<string, number>[]) =>
+    soakVerdict(perPush, procs).failures.length;
+  assert.equal(soakFailures(soak(() => 90 * MIB)), 0, "flat passes");
+  assert.equal(
+    soakFailures(soak((x) => 90 * MIB + 0.99 * SOAK_SLOPE_LIMIT * x)),
+    0,
+    "just under the limit passes",
+  );
+  assert.equal(
+    soakFailures(soak((x) => 90 * MIB + 1.01 * SOAK_SLOPE_LIMIT * x)),
+    1,
+    "just over the limit fails",
+  );
+  // Noise of ±8 MiB from push to push, flat underneath, passes; the
+  // pushes before the fit window do not count, however they move.
+  assert.equal(soakFailures(soak((x) => 90 * MIB + (x % 2 ? 8 : -8) * MIB)), 0);
+  assert.equal(
+    soakFailures(soak((x) => (x <= 100 ? 40 * MIB + x * MIB : 90 * MIB))),
+    0,
+    "the first 100 pushes are outside the fit",
+  );
+  // 499 pushes: the length, and push 500 missing for both processes.
+  assert.equal(soakFailures(soak(() => 90 * MIB, SOAK_PUSHES - 1)), 3);
+  const gap = soak(() => 90 * MIB);
+  delete (gap[250] as Partial<Record<string, number>>).edge;
+  assert.equal(soakFailures(gap), 1, "a push without a reading fails");
+  const verdict = soakVerdict(
+    soak(() => 90 * MIB),
+    procs,
+  );
+  assert.deepEqual(verdict.byProcess.relay, {
+    samples: 400,
+    slopeMiBPerPush: 0,
+    stdErrMiBPerPush: 0,
+  });
 }
 
 /**
@@ -1764,15 +1840,17 @@ async function fakeCount(fake: Child): Promise<number> {
   return (await fake.ask("count")).n as number;
 }
 
+/** Polls `predicate` every `everyMs` until it holds or `ms` has passed. */
 async function waitFor(
   predicate: () => Promise<boolean>,
   ms: number,
+  everyMs = 20,
 ): Promise<boolean> {
   const deadline = now() + ms;
   for (;;) {
     if (await predicate()) return true;
     if (now() > deadline) return false;
-    await delay(20);
+    await delay(everyMs);
   }
 }
 
@@ -2394,26 +2472,34 @@ async function interceptedRequest(
 }
 
 /**
- * 100 warm 32 MiB pushes, each ≤ 5 s, 0 stalls (F011, J-2, J-3), with each
- * push's minimum RSS and the quiescent residual for D31's no-growth check.
+ * `n` consecutive warm 32 MiB pushes on `s`, each ≤ 5 s with 0 stalls
+ * (F011, J-2, J-3) and raw parity, with each push's minimum RSS per
+ * process (D51) and the lowest and highest 1-minute load. `modelAt(i)`
+ * runs the model control after push i (0-based), inside its window.
  */
-async function phaseWarm(s: Stack, fake: Child, sizes: Sizes) {
+async function warmPushes(
+  s: Stack,
+  fake: Child,
+  n: number,
+  label: string,
+  modelAt: (i: number) => boolean,
+) {
   const times: number[] = [];
   const loads: number[] = [];
   const stalls: Message[] = [];
   const models: Message[] = [];
   let parity = 0;
-  /** D31: each push's minimum RSS per process, push 1 first. */
+  /** Each push's minimum RSS per process, push 1 first. */
   const perPush: Record<string, number>[] = [];
   const window = s.rss!.segment();
-  for (let i = 0; i < sizes.warm; i++) {
+  for (let i = 0; i < n; i++) {
     const pushLow = s.rss!.low();
     loads.push(loadavg()[0]!);
     const ticket = await ticketFor(s, "sink");
     const from = await fakeCount(fake);
     let stall: Message | undefined;
     const result = await rawPush(s, "sink", ticket, 32 * MIB, {
-      seed: `warm-${i}`,
+      seed: `${label}-${i}`,
       ms: 60_000,
       onStall: async (upload, socket) => {
         stall = { iteration: i, ...(await discriminate(s, upload, socket)) };
@@ -2435,48 +2521,66 @@ async function phaseWarm(s: Stack, fake: Child, sizes: Sizes) {
       stalls.push(stall);
       console.error(`bun-git-push: stall ${JSON.stringify(stall)}`);
     }
-    check(result.status === 200, `warm ${i}: status ${result.status}`);
-    check(ms <= 5_000, `warm ${i}: ${Math.round(ms)} ms`);
-    if (i % 25 === 12 || (sizes.warm < 13 && i === sizes.warm - 1))
-      models.push(await modelControl(s));
+    check(result.status === 200, `${label} ${i}: status ${result.status}`);
+    check(ms <= 5_000, `${label} ${i}: ${Math.round(ms)} ms`);
+    if (modelAt(i)) models.push(await modelControl(s));
     perPush.push(pushLow.stop());
   }
   loads.push(loadavg()[0]!);
   const over = window.stop();
-  // D31: quiet for 10 s, then each process's residual over idle.
-  await delay(QUIESCENT_MS);
-  const growth = noGrowth(perPush, s.rss!.residual(), ["relay", "edge"]);
-  for (const failure of growth.failures) check(false, failure);
-  note("noGrowth", {
-    growthApplied: growth.growthApplied,
-    ...(growth.growthApplied
-      ? {}
-      : { growthNotApplied: `series of ${sizes.warm} pushes, below 100` }),
-    windows: { early: GROWTH_EARLY, late: GROWTH_LATE },
-    growthLimitMiB: GROWTH_LIMIT / MIB,
-    residualAfterMs: QUIESCENT_MS,
-    residualLimitMiB: RSS_LIMIT / MIB,
-    byProcess: growth.byProcess,
-    perPushMinMiB: Object.fromEntries(
-      ["relay", "edge"].map((proc) => [
-        proc,
-        perPush.map((one) =>
-          one[proc] === undefined ? null : +(one[proc]! / MIB).toFixed(1),
-        ),
-      ]),
-    ),
-  });
-  // D29: classified by the lowest reading during the series.
+  check(stalls.length === 0, `${label}: ${stalls.length} stalls`);
+  check(parity === n, `${label}: raw parity ${parity}/${n}`);
+  return { times, loads, stalls, models, parity, perPush, over };
+}
+
+/** Each push's minimum per process in MiB, recorded (no bound). */
+const perPushMiB = (perPush: Record<string, number>[]) =>
+  Object.fromEntries(
+    ["relay", "edge"].map((proc) => [
+      proc,
+      perPush.map((one) =>
+        one[proc] === undefined ? null : +(one[proc]! / MIB).toFixed(1),
+      ),
+    ]),
+  );
+
+/** D29: a series' load class, from its lowest 1-minute load. */
+function classifyLoad(loads: number[]) {
   const lowestLoad = Math.min(...loads);
   loadClass = { loaded: lowestLoad >= LOADED_AT, lowestLoad };
-  note("loadClass", {
+  return {
     class: loadClass.loaded ? "loaded" : "unloaded",
     lowestLoad: +lowestLoad.toFixed(2),
     loadedAt: LOADED_AT,
+  };
+}
+
+/**
+ * 100 warm 32 MiB pushes with the model control every 25, then D51's
+ * quiescent residual (D31's window comparison is removed).
+ */
+async function phaseWarm(s: Stack, fake: Child, sizes: Sizes) {
+  const series = await warmPushes(
+    s,
+    fake,
+    sizes.warm,
+    "warm",
+    (i) => i % 25 === 12 || (sizes.warm < 13 && i === sizes.warm - 1),
+  );
+  // D51: quiet for 10 s, then each process's residual over idle.
+  await delay(QUIESCENT_MS);
+  const residual = residualCheck(s.rss!.residual(), ["relay", "edge"]);
+  for (const failure of residual.failures) check(false, failure);
+  note("residual", {
+    residualAfterMs: QUIESCENT_MS,
+    residualLimitMiB: RSS_LIMIT / MIB,
+    byProcess: residual.byProcess,
+    perPushMinMiB: perPushMiB(series.perPush),
   });
+  // D29: classified by the lowest reading during the series.
+  note("loadClass", classifyLoad(series.loads));
   const bound = rssBound("warm");
-  check(stalls.length === 0, `warm: ${stalls.length} stalls`);
-  check(parity === sizes.warm, `warm: raw parity ${parity}/${sizes.warm}`);
+  const { times, loads, over } = series;
   check(
     (over.relay ?? 0) <= bound && (over.edge ?? 0) <= bound,
     `warm: RSS over the run baseline (bound ${bound / MIB} MiB)`,
@@ -2486,16 +2590,67 @@ async function phaseWarm(s: Stack, fake: Child, sizes: Sizes) {
     maxMs: Math.round(Math.max(...times)),
     medianMs: Math.round(median(times)),
     p95Ms: Math.round(p95(times)),
-    rawParity: parity,
-    stalls,
-    bunLostDrain: stalls.some((one) => one.bunLostDrain === true),
+    rawParity: series.parity,
+    stalls: series.stalls,
+    bunLostDrain: series.stalls.some((one) => one.bunLostDrain === true),
     load1Min: +Math.min(...loads).toFixed(2),
     load1Max: +Math.max(...loads).toFixed(2),
     rssOverBaselineMiB: {
       relay: +((over.relay ?? 0) / MIB).toFixed(1),
       edge: +((over.edge ?? 0) / MIB).toFixed(1),
     },
-    model: models,
+    model: series.models,
+  });
+}
+
+/**
+ * D51's soak, once per head: on the one long-lived stack `s`, 500
+ * consecutive warm 32 MiB pushes (no model control between them), then
+ * per process the least-squares slope of the per-push minima over pushes
+ * 101-500 (≤ 0.02 MiB per push), the series' peak over the fixed startup
+ * baseline within D29's bound for the soak's own load class, and the
+ * residual 10 s after the series ≤ 64 MiB over that baseline.
+ */
+async function phaseSoak(s: Stack, fake: Child) {
+  const series = await warmPushes(s, fake, SOAK_PUSHES, "soak", () => false);
+  await delay(QUIESCENT_MS);
+  const residual = residualCheck(s.rss!.residual(), ["relay", "edge"]);
+  for (const failure of residual.failures) check(false, failure);
+  const load = classifyLoad(series.loads);
+  const bound = rssBound("soak");
+  const verdict = soakVerdict(series.perPush, ["relay", "edge"]);
+  for (const failure of verdict.failures) check(false, failure);
+  const byProcess: Message = {};
+  for (const proc of ["relay", "edge"]) {
+    const peak = series.over[proc];
+    check(
+      peak !== undefined && peak <= bound,
+      `soak: ${proc} peak ${peak === undefined ? "missing" : `${(peak / MIB).toFixed(1)} MiB`} over its startup baseline (bound ${bound / MIB} MiB)`,
+    );
+    byProcess[proc] = {
+      ...(verdict.byProcess[proc] as Message),
+      peakOverMiB: peak === undefined ? null : +(peak / MIB).toFixed(1),
+      ...(residual.byProcess[proc] as Message),
+    };
+  }
+  note("soak", {
+    pushes: SOAK_PUSHES,
+    fit: SOAK_FIT,
+    slopeLimitMiBPerPush: SOAK_SLOPE_LIMIT / MIB,
+    loadClass: load,
+    peakBoundMiB: bound / MIB,
+    residualAfterMs: QUIESCENT_MS,
+    residualLimitMiB: RSS_LIMIT / MIB,
+    baselineMiB: mibOf(s.rss!.baseline),
+    byProcess,
+    rawParity: series.parity,
+    stalls: series.stalls,
+    maxMs: Math.round(Math.max(...series.times)),
+    medianMs: Math.round(median(series.times)),
+    p95Ms: Math.round(p95(series.times)),
+    load1Min: +Math.min(...series.loads).toFixed(2),
+    load1Max: +Math.max(...series.loads).toFixed(2),
+    perPushMinMiB: perPushMiB(series.perPush),
   });
 }
 
@@ -3036,50 +3191,162 @@ const D16_TIMEOUTS = {
 const D16_LATE_MS = D16_TIMEOUTS.connectionsCheckingInterval + 250;
 const D16_PAIR_MS = 150;
 
+/** Whether `promise` settles within `ms`; the timer is cleared either way. */
+async function settlesWithin(
+  promise: Promise<unknown>,
+  ms: number,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise.then(() => true),
+      new Promise<boolean>((done) => {
+        timer = setTimeout(() => done(false), Math.max(0, ms));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * D52: a D16 probe connection stamped by its own socket events. Every
+ * listener attaches before `connect`, so no event comes before it:
+ * `answerAt` is the `data` event that completed the first whole answer
+ * (its arrival as this socket sees it), `answerEnd` the offset after that
+ * answer's last byte, `closeAt` the `close` event. Nothing here polls, so
+ * no polling interval reaches a stamp.
+ */
+function stampedConnection(port: number) {
+  const socket = net.connect({ port, host: "127.0.0.1" });
+  const seen: {
+    text: string;
+    answerAt: number | undefined;
+    answerEnd: number | undefined;
+    closeAt: number | undefined;
+    error: string | null;
+  } = {
+    text: "",
+    answerAt: undefined,
+    answerEnd: undefined,
+    closeAt: undefined,
+    error: null,
+  };
+  let answered: () => void = () => {};
+  const answer = new Promise<void>((done) => (answered = done));
+  socket.on("error", (err: NodeJS.ErrnoException) => {
+    seen.error = err.code ?? "error";
+  });
+  socket.on("data", (data: Buffer) => {
+    const at = now();
+    seen.text += data.toString("latin1");
+    if (seen.answerAt !== undefined) return;
+    const first = answerOf(Buffer.from(seen.text, "latin1"));
+    if (!first?.whole) return;
+    seen.answerAt = at;
+    seen.answerEnd =
+      Buffer.byteLength(first.head, "latin1") + 4 + first.raw.length;
+    answered();
+  });
+  const closed = new Promise<void>((done) =>
+    socket.once("close", () => {
+      seen.closeAt = now();
+      done();
+    }),
+  );
+  const connected = Promise.race([
+    new Promise<void>((done) => socket.once("connect", done)),
+    closed,
+  ]);
+  return { socket, seen, connected, answer, closed };
+}
+
+/**
+ * Waits up to 2 s for a stamped connection's first whole answer and
+ * returns when the wait noticed it. By default the wait is the answer's
+ * own event; `pollMs` makes it poll instead, as the probe did before D52
+ * (every 20 ms), which only `phaseStamp` asks for. Either way the start
+ * stamp is `seen.answerAt`, never this return value.
+ */
+async function noticeAnswer(
+  c: ReturnType<typeof stampedConnection>,
+  pollMs?: number,
+): Promise<number | undefined> {
+  if (pollMs === undefined) await settlesWithin(c.answer, 2_000);
+  else await waitFor(async () => c.seen.answerAt !== undefined, 2_000, pollMs);
+  return c.seen.answerAt === undefined ? undefined : now();
+}
+
+/**
+ * One D16 row on `port`: writes `bytes` (after one whole kept-alive answer
+ * when `keptAlive`; nothing at all for the idle kept-alive row) and times
+ * its close from its start: the write, or with no `bytes` the kept-alive
+ * answer's arrival event (D52); no start, no close time. `bytesAfter`
+ * counts every byte after the kept-alive answer's last byte, or all of
+ * them on a fresh connection; `answered` is the first status line among
+ * them (the early 404's own head included). With `pollMs` (D52's proof only) the
+ * answer is noticed by polling instead of on its event; the start stamp
+ * is the event either way.
+ */
+async function d16Probe(
+  port: number,
+  bytes: string | undefined,
+  keptAlive: boolean,
+  ms: number,
+  pollMs?: number,
+) {
+  const host = `Host: 127.0.0.1:${port}\r\n`;
+  const c = stampedConnection(port);
+  await c.connected;
+  let from = 0;
+  let noticedAt: number | undefined;
+  if (keptAlive) {
+    c.socket.write(`GET /v1/models HTTP/1.1\r\n${host}\r\n`);
+    noticedAt = await noticeAnswer(c, pollMs);
+    from = c.seen.answerEnd ?? c.seen.text.length;
+  }
+  let started: number | undefined;
+  if (bytes !== undefined) {
+    started = now();
+    c.socket.write(bytes.replace("{host}", host));
+  } else started = c.seen.answerAt;
+  if (started !== undefined)
+    await settlesWithin(c.closed, started + ms - now());
+  c.socket.destroy();
+  const { closeAt, answerAt } = c.seen;
+  const closedMs =
+    started !== undefined && closeAt !== undefined && closeAt - started <= ms
+      ? Math.round(closeAt - started)
+      : null;
+  const later = c.seen.text.slice(from);
+  return {
+    closedMs,
+    answered: /HTTP\/1\.1 (\d{3})/.exec(later)?.[1] ?? null,
+    bytesAfter: later.length,
+    // Kept-alive rows: how late the wait noticed the answer, and the close
+    // time the old poll-noticed stamp would have given (recorded only).
+    noticedLagMs:
+      noticedAt === undefined || answerAt === undefined
+        ? null
+        : Math.round(noticedAt - answerAt),
+    polledStampMs:
+      noticedAt === undefined || closeAt === undefined
+        ? null
+        : Math.round(closeAt - noticedAt),
+  };
+}
+
+/** The D16 window for a row with `deadline`: 20 ms early to the late allowance. */
+const d16InWindow = (closedMs: number | null, deadline: number) =>
+  closedMs !== null &&
+  closedMs >= deadline - 20 &&
+  closedMs <= deadline + D16_LATE_MS;
+
 async function phaseD16(stack: Stack, fake: Child): Promise<void> {
   const reference = (
     await stack.relay.ask("reference", { modelTimeouts: D16_TIMEOUTS })
   ).port as number;
-  /**
-   * One row on `port`: writes `bytes` (after one whole kept-alive answer
-   * when `keptAlive`; nothing at all for an idle row) and times its close
-   * from that write. `afterAnswer` counts bytes after the first status
-   * line that followed the write (the early 404's own head included).
-   */
-  const probe = async (
-    port: number,
-    bytes: string | undefined,
-    keptAlive: boolean,
-    ms: number,
-  ) => {
-    const host = `Host: 127.0.0.1:${port}\r\n`;
-    const socket = net.connect({ port, host: "127.0.0.1" });
-    socket.on("error", () => {});
-    await new Promise<void>((done) => socket.once("connect", done));
-    let text = "";
-    socket.on("data", (data: Buffer) => (text += data.toString("latin1")));
-    if (keptAlive) {
-      socket.write(`GET /v1/models HTTP/1.1\r\n${host}\r\n`);
-      await waitFor(
-        async () => answerOf(Buffer.from(text, "latin1"))?.whole === true,
-        2_000,
-      );
-    }
-    const before = text.length;
-    const started = now();
-    if (bytes !== undefined) socket.write(bytes.replace("{host}", host));
-    const closedMs = await new Promise<number | null>((done) => {
-      socket.once("close", () => done(Math.round(now() - started)));
-      setTimeout(() => done(null), ms);
-    });
-    socket.destroy();
-    const later = text.slice(before);
-    return {
-      closedMs,
-      answered: /HTTP\/1\.1 (\d{3})/.exec(later)?.[1] ?? null,
-      bytesAfter: later.length,
-    };
-  };
+  const probe = d16Probe;
   const rows: {
     name: string;
     bytes: string | undefined;
@@ -3133,9 +3400,7 @@ async function phaseD16(stack: Stack, fake: Child): Promise<void> {
       native.push(await probe(reference, row.bytes, row.keptAlive, window));
     }
     const inWindow = (one: { closedMs: number | null }) =>
-      one.closedMs !== null &&
-      one.closedMs >= row.deadline - 20 &&
-      one.closedMs <= row.deadline + D16_LATE_MS;
+      d16InWindow(one.closedMs, row.deadline);
     const answerOk = (one: { answered: string | null; bytesAfter: number }) =>
       row.answer === null ? one.bytesAfter === 0 : one.answered === row.answer;
     const nativeMedian = median(native.map((one) => one.closedMs ?? Infinity));
@@ -3175,38 +3440,24 @@ async function phaseD16(stack: Stack, fake: Child): Promise<void> {
     afterAnswerMs: number | null;
     error: string | null;
   }> => {
-    const host = `Host: 127.0.0.1:${port}\r\n`;
-    const c = net.connect({ port, host: "127.0.0.1" });
-    let error: string | null = null;
-    c.on(
-      "error",
-      (err: NodeJS.ErrnoException) => (error = err.code ?? "error"),
+    // D52: the answer's and the close's own events stamp both times.
+    const c = stampedConnection(port);
+    await c.connected;
+    c.socket.write(
+      `GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`,
     );
-    await new Promise<void>((done) => c.once("connect", done));
-    let text = "";
-    c.on("data", (data: Buffer) => (text += data.toString("latin1")));
-    c.write(`GET /v1/models HTTP/1.1\r\n${host}\r\n`);
-    await waitFor(
-      async () => answerOf(Buffer.from(text, "latin1"))?.whole === true,
-      2_000,
-    );
-    const answeredAt = now();
-    let closedAt: number | undefined;
-    const closed = new Promise<void>((done) => {
-      c.once("close", () => {
-        closedAt = now();
-        done();
-      });
-      setTimeout(done, 3_000);
-    });
+    await noticeAnswer(c);
     const asked = now();
     await ask();
-    await closed;
-    c.destroy();
+    await settlesWithin(c.closed, asked + 3_000 - now());
+    c.socket.destroy();
+    const { closeAt, answerAt, error } = c.seen;
     return {
-      closedMs: closedAt === undefined ? null : Math.round(closedAt - asked),
+      closedMs: closeAt === undefined ? null : Math.round(closeAt - asked),
       afterAnswerMs:
-        closedAt === undefined ? null : Math.round(closedAt - answeredAt),
+        closeAt === undefined || answerAt === undefined
+          ? null
+          : Math.round(closeAt - answerAt),
       error,
     };
   };
@@ -3218,7 +3469,8 @@ async function phaseD16(stack: Stack, fake: Child): Promise<void> {
   }) =>
     one.closedMs !== null &&
     one.closedMs <= CLOSE_IDLE_MS &&
-    one.afterAnswerMs! < keepAliveDeadline - 500 &&
+    one.afterAnswerMs !== null &&
+    one.afterAnswerMs < keepAliveDeadline - 500 &&
     one.error === null;
   const nativeIdle = await idleThenClose(reference, () =>
     stack.relay.ask("referenceCloseIdle"),
@@ -3253,6 +3505,10 @@ async function phaseD16(stack: Stack, fake: Child): Promise<void> {
       timeouts: D16_TIMEOUTS,
       lateMs: D16_LATE_MS,
       pairMs: D16_PAIR_MS,
+      // D52: stamped by the probe socket's own events, never by a poll.
+      start:
+        "the write; for the idle keepAliveTimeout row the answer's arrival data event",
+      close: "the probe socket's close event",
     },
     rows: results,
     closeIdle: {
@@ -3262,6 +3518,86 @@ async function phaseD16(stack: Stack, fake: Child): Promise<void> {
       native: nativeIdle,
     },
     relayCloseMs: Math.round(closeMs),
+  });
+}
+
+/** D52's proof: how the keep-alive row's answer is noticed (undefined: its event). */
+const STAMP_POLLS: (number | undefined)[] = [undefined, 20, 200];
+/** D52's proof: samples per side and way of noticing. */
+const STAMP_REPEATS = 3;
+/**
+ * D52's proof: how far apart the medians of one side's close times may be
+ * across the ways of noticing. It is the 20 ms early tolerance, a tenth of
+ * the 200 ms poll, so a stamp that still followed the poll would show.
+ */
+const STAMP_SPREAD_MS = 20;
+
+/**
+ * D52's repeated probe (mode `stamp`): D16's keep-alive row on the relay
+ * and the native reference, `STAMP_REPEATS` times per side for each entry
+ * of `STAMP_POLLS`: the answer noticed on its event, or by polling every
+ * 20 ms (the old probe's interval) or every 200 ms. The start stamp is the
+ * answer's arrival event in all of them, so per side the close times'
+ * medians stay within `STAMP_SPREAD_MS`, and every sample stays in D16's
+ * window with no byte after the answer. The positive control: polling at
+ * 200 ms noticed the answer a median of at least 100 ms late, and the old
+ * poll-noticed stamp is recorded beside each sample, so the proof did
+ * exercise a lag the new stamp does not see.
+ */
+async function phaseStamp(stack: Stack): Promise<void> {
+  const reference = (
+    await stack.relay.ask("reference", { modelTimeouts: D16_TIMEOUTS })
+  ).port as number;
+  const deadline = D16_TIMEOUTS.keepAliveTimeout + 1_000;
+  const window = deadline + D16_LATE_MS + 1_000;
+  const sides: Message = {};
+  for (const [side, port] of [
+    ["relay", stack.relayPort],
+    ["native", reference],
+  ] as const) {
+    const byPoll: Message[] = [];
+    for (const pollMs of STAMP_POLLS) {
+      const samples = [];
+      for (let i = 0; i < STAMP_REPEATS; i++)
+        samples.push(await d16Probe(port, undefined, true, window, pollMs));
+      const closed = samples.map((one) => one.closedMs ?? Infinity);
+      byPoll.push({
+        noticed: pollMs === undefined ? "event" : `poll ${pollMs} ms`,
+        closedMs: samples.map((one) => one.closedMs),
+        medianClosedMs: median(closed),
+        bytesAfter: samples.map((one) => one.bytesAfter),
+        noticedLagMs: samples.map((one) => one.noticedLagMs),
+        polledStampMs: samples.map((one) => one.polledStampMs),
+      });
+      for (const one of samples)
+        check(
+          d16InWindow(one.closedMs, deadline) && one.bytesAfter === 0,
+          `D52: ${side} keep-alive sample outside D16's window or with bytes after the answer: ${JSON.stringify(one)}`,
+        );
+    }
+    const medians = byPoll.map((one) => one.medianClosedMs as number);
+    const spread = Math.max(...medians) - Math.min(...medians);
+    check(
+      Number.isFinite(spread) && spread <= STAMP_SPREAD_MS,
+      `D52: ${side} keep-alive close time moves with the polling interval (median spread ${spread} ms, limit ${STAMP_SPREAD_MS})`,
+    );
+    const slowest = byPoll.at(-1)!;
+    const lag = median(
+      (slowest.noticedLagMs as (number | null)[]).map((one) => one ?? -1),
+    );
+    check(
+      lag >= 100,
+      `D52: ${side} polling every ${String(STAMP_POLLS.at(-1))} ms noticed the answer only ${lag} ms late; the proof exercised no lag`,
+    );
+    sides[side] = { byPoll, medianSpreadMs: spread, slowPollLagMs: lag };
+  }
+  note("stamp", {
+    row: "keepAliveTimeout",
+    start: "the answer's arrival: the probe socket's own data event",
+    windowMs: [deadline - 20, deadline + D16_LATE_MS],
+    repeats: STAMP_REPEATS,
+    spreadLimitMs: STAMP_SPREAD_MS,
+    sides,
   });
 }
 
@@ -3387,7 +3723,7 @@ async function main(
     { PANDECK_ALLOCATOR_REEXEC: "1" },
   ])
     assert.throws(() => assertNoAllocatorEnv(poisoned), /D34/);
-  noGrowthSelfCheck();
+  memoryChecksSelfCheck();
   const started = now();
   try {
     const fake = await spawnRole("fake");
@@ -3410,6 +3746,54 @@ async function main(
           `D39: ${row.row} on the bundled relay: ${JSON.stringify(row)}`,
         );
     };
+    const stack = async (
+      name: string,
+      limits: Partial<GitPushLimits>,
+      relayOptions: Message = {},
+    ): Promise<Stack> => {
+      const relayDir = mkdtempSync(join(work, `relay-${name}-`));
+      const edge = await spawnRole("edge", `edge-${name}`);
+      const startedEdge = await edge.ask("start", {
+        fake: fakeAt,
+        limits,
+        relayDirs: [relayDir],
+      });
+      const relay = await spawnRole("relay", `relay-${name}`);
+      const socketPath = join(relayDir, "relay.sock");
+      const { port, interceptCaPem } = await relay.ask("start", {
+        stateDir: relayDir,
+        socketPath,
+        ...relayOptions,
+      });
+      return {
+        edge: Object.assign(edge, { name: "edge" }) as Child,
+        relay: Object.assign(relay, { name: "relay" }) as Child,
+        relayPort: port as number,
+        socketPath,
+        authSha: startedEdge.authSha as string,
+        edgeStateDir: startedEdge.stateDir as string,
+        relayDir,
+        fakePort: fakeAt.port,
+        ...(typeof interceptCaPem === "string" ? { interceptCaPem } : {}),
+      };
+    };
+    const stop = async (s: Stack) => {
+      await s.relay.stop();
+      await s.edge.stop();
+    };
+
+    if (mode === "stamp") {
+      // D52's repeated probe on stack d's seam timeouts; no push series.
+      const d = await stack("d", {}, { modelTimeouts: D16_TIMEOUTS });
+      await phaseStamp(d);
+      await stop(d);
+      await fake.stop();
+      note("allocator", allocator);
+      if (failures.length) throw new Error(failures.join("; "));
+      console.log(`report ${JSON.stringify(report)}`);
+      console.log(SUCCESS);
+      return;
+    }
     if (mode === "model") {
       await relayModel();
       await fake.stop();
@@ -3487,41 +3871,24 @@ async function main(
       return;
     }
 
-    const stack = async (
-      name: string,
-      limits: Partial<GitPushLimits>,
-      relayOptions: Message = {},
-    ): Promise<Stack> => {
-      const relayDir = mkdtempSync(join(work, `relay-${name}-`));
-      const edge = await spawnRole("edge", `edge-${name}`);
-      const startedEdge = await edge.ask("start", {
-        fake: fakeAt,
-        limits,
-        relayDirs: [relayDir],
-      });
-      const relay = await spawnRole("relay", `relay-${name}`);
-      const socketPath = join(relayDir, "relay.sock");
-      const { port, interceptCaPem } = await relay.ask("start", {
-        stateDir: relayDir,
-        socketPath,
-        ...relayOptions,
-      });
-      return {
-        edge: Object.assign(edge, { name: "edge" }) as Child,
-        relay: Object.assign(relay, { name: "relay" }) as Child,
-        relayPort: port as number,
-        socketPath,
-        authSha: startedEdge.authSha as string,
-        edgeStateDir: startedEdge.stateDir as string,
-        relayDir,
-        fakePort: fakeAt.port,
-        ...(typeof interceptCaPem === "string" ? { interceptCaPem } : {}),
-      };
-    };
-    const stop = async (s: Stack) => {
-      await s.relay.stop();
-      await s.edge.stop();
-    };
+    if (mode === "soak") {
+      // D51: one long-lived stack, configured as stack a, its startup
+      // baseline fixed before its first push and kept to its end.
+      const soak = await stack("soak", {}, { intercept: true });
+      soak.rss = await rssBaseline([soak.relay, soak.edge]);
+      await phaseSoak(soak, fake);
+      rssFinal("soak", soak);
+      await hygiene(soak, work);
+      await stop(soak);
+      note("rssBounds", rssBounds);
+      await fake.stop();
+      note("allocator", allocator);
+      if (failures.length) throw new Error(failures.join("; "));
+      note("durationS", Math.round((now() - started) / 1000));
+      console.log(`report ${JSON.stringify(report)}`);
+      console.log(SUCCESS);
+      return;
+    }
 
     // Production limits: streaming, warm series with the model control,
     // abort, connection cost.
