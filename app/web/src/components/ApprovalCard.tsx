@@ -1377,6 +1377,7 @@ function Body({
   /** A Schedule change card's rows, edited until Approve. */
   schedule: {
     editable: boolean;
+    locked: boolean;
     edits: ScheduleEditsByRow;
     onEdit: (rowId: string, patch: ScheduleRowEdit) => void;
     modelsState: LoadState<readonly AccountModelOption[]>;
@@ -1520,6 +1521,7 @@ function InheritedGrantsNote({
 }
 
 const MODELS_UNANSWERED: LoadState<readonly AccountModelOption[]> = loading();
+const NO_SCHEDULE_EDITS: ScheduleEditsByRow = {};
 
 /** Which button is waiting on the server's echo. */
 type BusyDecision = ApprovalDecision | "approvedForSession";
@@ -1788,12 +1790,19 @@ export function ApprovalCard({
         }}
         schedule={{
           editable: awaitingUser,
-          edits: scheduleEdits,
-          onEdit: (rowId, patch) =>
+          // A decision in flight takes no edit; only a pending card shows the
+          // drafts, so a resolved card reads the server's values. The drafts
+          // themselves are kept for a refused Approve.
+          locked: busy !== null,
+          edits:
+            approval.status === "pending" ? scheduleEdits : NO_SCHEDULE_EDITS,
+          onEdit: (rowId, patch) => {
+            if (busy !== null) return;
             setScheduleEdits((current) => ({
               ...current,
               [rowId]: { ...current[rowId], ...patch },
-            })),
+            }));
+          },
           modelsState: accountModelsState,
           onRetryModels: onRetryAccountModels,
           agentLibrary,

@@ -59,6 +59,7 @@ import {
   resolveScheduledRuntime,
   SCHEDULED_ENTERPRISE_ACCOUNT_REFUSAL,
 } from "./scheduledRuntime.ts";
+import { SCHEDULE_TARGET_KIND_CHANGED } from "./scheduleTargetKindChangedCopy.ts";
 import { assertUserTarget } from "./scheduleUserTarget.ts";
 
 const USER: ScheduleActor = { kind: "user" };
@@ -225,6 +226,11 @@ function editableOrThrow(item: Item, field: keyof Edit): void {
  * stays the agent's proposal until approval writes it. Each edit adds its
  * field to what an update changes. Timing takes the Schedule's stored zone
  * (a create's: the proposal's); a runtime replaces the overrides whole.
+ *
+ * A runtime edit is the client's only for a row sealed as newSession: on any
+ * other row it is malformed. When the live target is no longer newSession the
+ * card stays pending with the stale-kind refusal; when the Schedule is gone
+ * the edit folds onto the sealed target and the row fails alone at its write.
  */
 function folded(
   original: Item,
@@ -258,9 +264,13 @@ function folded(
   }
   if (edit.runtime !== undefined) {
     editableOrThrow(item, "runtime");
-    const base = writesTarget(item) ? item.after.target : current;
-    if (base?.kind !== "newSession")
+    if (original.after.target.kind !== "newSession")
       throw new Error(DIAGNOSTICS.notEditable("runtime"));
+    const base = writesTarget(item)
+      ? item.after.target
+      : (current ?? item.after.target);
+    if (base.kind !== "newSession")
+      throw new Error(SCHEDULE_TARGET_KIND_CHANGED);
     item.after.target = { ...base, runtime: { ...edit.runtime } };
     changes.add("target");
   }
@@ -467,7 +477,16 @@ function applyRow(card: ApprovalCard, items: readonly Item[], item: Item) {
   const stored = id === undefined ? undefined : scheduleStore.get(id);
   if (item.operation !== "create" && !stored)
     throw new Error(`Schedule not found: ${id}`);
-  // 2. Live authority: a grant never covers what is card-always now.
+  // 2. A target write sealed against one kind never overwrites the other: a
+  //    switch since the proposal (or since a user's runtime edit) stands.
+  if (
+    item.operation === "update" &&
+    writesTarget(item) &&
+    item.before !== undefined &&
+    stored!.target.kind !== item.before.target.kind
+  )
+    throw new Error(SCHEDULE_TARGET_KIND_CHANGED);
+  // 3. Live authority: a grant never covers what is card-always now.
   if (
     card.autoApproved === true &&
     classifyScheduleOperation(
@@ -477,16 +496,16 @@ function applyRow(card: ApprovalCard, items: readonly Item[], item: Item) {
     ) === "card"
   )
     throw new Error(APPROVED_COPY.needsTheUser);
-  // 3. A newly selected session is the user's to target.
+  // 4. A newly selected session is the user's to target.
   const selected = selectedSession(item, stored?.target);
   if (selected !== undefined) assertUserTarget(selected);
-  // 4. The requirement this write leaves sealed, live OR captured, against
+  // 5. The requirement this write leaves sealed, live OR captured, against
   //    the account the Schedule will be pinned to.
   if (sealsRequirement(item) && (captured || stored?.requiresEnterprise)) {
     const target = resultingTarget(item, stored?.target);
     if (target?.kind === "newSession") assertEnterprisePin(target.runtime);
   }
-  // 5. The write, user-controlled.
+  // 6. The write, user-controlled.
   item.result = { scheduleId: write(card, item, id, captured, nowMs) };
 }
 

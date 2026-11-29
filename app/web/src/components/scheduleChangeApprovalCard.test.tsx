@@ -699,3 +699,243 @@ describe("an existing-session target", () => {
     expect(row("Standup nudge").textContent).not.toContain("other-session");
   });
 });
+
+/** A row's Runtime section: its heading's container. */
+function runtimeSection(region: HTMLElement): HTMLElement {
+  const heading = [...region.querySelectorAll("h4")].find(
+    (element) => element.textContent === "Runtime",
+  );
+  if (!heading?.parentElement) throw new Error("No Runtime section");
+  return heading.parentElement;
+}
+
+/** A runtime-only change: the D8 target line is the same on both sides. */
+function runtimeOnlyUpdate(): ScheduleChangeApprovalItem {
+  const base = newSessionUpdate();
+  const target = (modelId: string, thinkingLevel: "low" | "high") => ({
+    ...base.after.target,
+    runtime: { provider: "claude-sdk", modelId, thinkingLevel },
+  });
+  return newSessionUpdate({
+    changes: ["target"],
+    before: { ...base.before!, target: target("sonnet", "low") },
+    after: { ...base.before!, target: target("opus", "high") },
+    runtimePreview: {
+      model: {
+        value: {
+          provider: "claude-sdk",
+          modelId: "opus",
+          modelName: "Claude Opus",
+        },
+        source: "explicit",
+      },
+      thinkingLevel: { value: "high", source: "explicit" },
+    },
+  });
+}
+
+describe("an update's runtime reads before and after", () => {
+  it("a runtime-only update strikes the stored runtime and inserts the new one", () => {
+    renderCard(card([runtimeOnlyUpdate()]));
+    const region = row("Roadmap update");
+    const runtime = runtimeSection(region);
+    expect(runtime.querySelector("del")?.textContent ?? "").toContain(
+      "Claude Sonnet",
+    );
+    expect(runtime.querySelector("del")?.textContent ?? "").toContain("Low");
+    expect(runtime.querySelector("ins")?.textContent ?? "").toContain(
+      "Claude Opus",
+    );
+    expect(runtime.querySelector("ins")?.textContent ?? "").toContain("High");
+    // The D8 target line stays one line: it carries no runtime.
+    expect(region.querySelectorAll("del")).toHaveLength(1);
+  });
+
+  it("a user runtime edit on a prompt row is compared with the stored runtime", () => {
+    renderCard(card([newSessionUpdate()]));
+    const region = row("Roadmap update");
+    expect(runtimeSection(region).querySelector("del")).toBeNull();
+    const thinking = region.querySelector<HTMLElement>(
+      '[role="group"][aria-label="Thinking level"]',
+    )!;
+    act(() => buttonIn(thinking, "Use agent default").click());
+    const runtime = runtimeSection(row("Roadmap update"));
+    expect(runtime.querySelector("del")?.textContent ?? "").toContain("High");
+    expect(runtime.querySelector("ins")?.textContent ?? "").not.toContain(
+      "High",
+    );
+  });
+
+  it("an unchanged runtime stays one line", () => {
+    const item = newSessionUpdate();
+    renderCard(card([item], { status: "executed" }));
+    const runtime = runtimeSection(row("Roadmap update"));
+    expect(runtime.querySelector("del")).toBeNull();
+    expect(runtime.querySelector("ins")).toBeNull();
+    expect(runtime.textContent).toContain("Claude Sonnet");
+  });
+});
+
+describe("a decision in flight locks the editors; a resolved card shows the server's values", () => {
+  /** Sets a value the way a DOM event does, even on a disabled control. */
+  function forceType(
+    element: HTMLInputElement | HTMLTextAreaElement,
+    value: string,
+  ) {
+    const proto =
+      element instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype;
+    act(() => {
+      Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(
+        element,
+        value,
+      );
+      element.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  function editorsDisabled(region: HTMLElement): boolean[] {
+    const thinking = region.querySelector<HTMLElement>(
+      '[role="group"][aria-label="Thinking level"]',
+    )!;
+    const model = region.querySelector<HTMLElement>(
+      '[role="group"][aria-label="Model"]',
+    )!;
+    return [
+      region.querySelector("textarea")!.disabled,
+      labelled(region, "Repeats").disabled,
+      labelled(region, "Time").disabled,
+      labelled(region, "Starts on").disabled,
+      labelled(region, "Ends on").disabled,
+      buttonIn(model, "Model").disabled,
+      buttonIn(thinking, "Thinking level").disabled,
+      buttonIn(thinking, "Use agent default").disabled,
+    ];
+  }
+
+  it("Approve locks every editor; a later edit is neither accepted nor shown once executed", () => {
+    const onResolve = vi.fn();
+    const pending = card([newSessionUpdate()]);
+    renderCard(pending, { onResolve });
+    type(row("Roadmap update").querySelector("textarea")!, "Approved prompt");
+    expect(editorsDisabled(row("Roadmap update")).some(Boolean)).toBe(false);
+    expect(approve(onResolve)).toEqual({
+      kind: "scheduleChange",
+      items: [{ rowId: "row_0", prompt: "Approved prompt" }],
+    });
+    const region = row("Roadmap update");
+    expect(editorsDisabled(region).every(Boolean)).toBe(true);
+    forceType(region.querySelector("textarea")!, "Unsent prompt");
+    expect(region.querySelector("textarea")!.value).toBe("Approved prompt");
+    const item = newSessionUpdate();
+    renderCard(
+      {
+        ...pending,
+        status: "executed",
+        body: {
+          kind: "scheduleChange",
+          items: [
+            {
+              ...item,
+              after: { ...item.after, prompt: "Approved prompt" },
+              result: { scheduleId: "sched-roadmap" },
+            },
+          ],
+        },
+      },
+      { onResolve },
+    );
+    expect(container.querySelector("textarea")).toBeNull();
+    expect(text()).toContain("Approved prompt");
+    expect(text()).not.toContain("Unsent prompt");
+  });
+
+  it("an edit forced while busy never reaches the draft a refused Approve keeps", () => {
+    const onResolve = vi.fn();
+    const pending = card([newSessionUpdate()]);
+    renderCard(pending, { onResolve });
+    type(row("Roadmap update").querySelector("textarea")!, "Kept edit.");
+    approve(onResolve);
+    forceType(row("Roadmap update").querySelector("textarea")!, "Lost edit.");
+    forceType(labelled(row("Roadmap update"), "Time"), "07:15");
+    renderCard({ ...pending, error: "Refused." }, { onResolve });
+    const region = row("Roadmap update");
+    expect(editorsDisabled(region).some(Boolean)).toBe(false);
+    expect(region.querySelector("textarea")!.value).toBe("Kept edit.");
+    expect(approve(onResolve)).toEqual({
+      kind: "scheduleChange",
+      items: [{ rowId: "row_0", prompt: "Kept edit." }],
+    });
+  });
+
+  it("the failsafe re-enables the editors with the drafts kept", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const onResolve = vi.fn();
+    renderCard(card([newSessionUpdate()]), { onResolve });
+    type(row("Roadmap update").querySelector("textarea")!, "Kept edit.");
+    approve(onResolve);
+    expect(editorsDisabled(row("Roadmap update")).every(Boolean)).toBe(true);
+    act(() => {
+      vi.advanceTimersByTime(15_000);
+    });
+    const region = row("Roadmap update");
+    expect(editorsDisabled(region).some(Boolean)).toBe(false);
+    expect(region.querySelector("textarea")!.value).toBe("Kept edit.");
+  });
+
+  for (const status of [
+    "executing",
+    "executed",
+    "failed",
+    "rejected",
+    "superseded",
+  ] as const) {
+    it(`a ${status} echo shows the server's prompt, timing and runtime over local drafts`, () => {
+      const pending = card([newSessionUpdate()]);
+      renderCard(pending);
+      const draft = row("Roadmap update");
+      type(draft.querySelector("textarea")!, "Draft prompt");
+      type(labelled(draft, "Time"), "07:15");
+      act(() =>
+        buttonIn(
+          draft.querySelector<HTMLElement>(
+            '[role="group"][aria-label="Thinking level"]',
+          )!,
+          "Use agent default",
+        ).click(),
+      );
+      // Resolved on another surface: no Approve here, the drafts still held.
+      const server = runtimeOnlyUpdate();
+      renderCard({
+        ...pending,
+        status,
+        body: {
+          kind: "scheduleChange",
+          items: [
+            {
+              ...server,
+              changes: ["prompt", "timing", "target"],
+              after: {
+                ...server.after,
+                prompt: "Server prompt",
+                timing: { ...server.after.timing, time: "13:45" },
+              },
+            },
+          ],
+        },
+      });
+      const region = row("Roadmap update");
+      expect(region.querySelector("textarea")).toBeNull();
+      expect(region.textContent).toContain("Server prompt");
+      expect(region.textContent).toContain("13:45");
+      expect(region.textContent).not.toContain("Draft prompt");
+      expect(region.textContent).not.toContain("07:15");
+      const runtime = runtimeSection(region);
+      expect(runtime.querySelector("ins")?.textContent ?? "").toContain(
+        "Claude Opus",
+      );
+      expect(runtime.querySelector("ins")?.textContent ?? "").toContain("High");
+    });
+  }
+});

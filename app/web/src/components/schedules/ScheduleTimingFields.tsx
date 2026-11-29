@@ -71,7 +71,8 @@ export function ScheduleTimingFields({
   invalid,
   describedBy,
   idPrefix = "schedule-timing",
-  onChange,
+  disabled = false,
+  onChange: report,
 }: {
   value: ScheduleTimingInput;
   invalid: boolean;
@@ -79,8 +80,13 @@ export function ScheduleTimingFields({
   idPrefix?: string | undefined;
   /** The id of the page's note saying why the value is invalid. */
   describedBy?: string | undefined;
+  /** Shown but not changeable, and no change is reported (a decision in flight). */
+  disabled?: boolean | undefined;
   onChange: (next: ScheduleTimingInput) => void;
 }) {
+  const onChange = (next: ScheduleTimingInput) => {
+    if (!disabled) report(next);
+  };
   const field = "flex flex-col gap-1.5";
   return (
     <fieldset
@@ -93,6 +99,7 @@ export function ScheduleTimingFields({
         <Label htmlFor={`${idPrefix}-kind`}>Repeats</Label>
         <NativeSelect
           id={`${idPrefix}-kind`}
+          disabled={disabled}
           value={value.kind}
           onChange={(event) =>
             onChange(withScheduleKind(value, event.target.value as Kind))
@@ -110,6 +117,7 @@ export function ScheduleTimingFields({
           <Label htmlFor={`${idPrefix}-date`}>Date</Label>
           <Input
             id={`${idPrefix}-date`}
+            disabled={disabled}
             type="date"
             value={value.date}
             onChange={(event) =>
@@ -122,6 +130,7 @@ export function ScheduleTimingFields({
         <Label htmlFor={`${idPrefix}-time`}>Time</Label>
         <Input
           id={`${idPrefix}-time`}
+          disabled={disabled}
           type="time"
           value={value.time}
           onChange={(event) => onChange({ ...value, time: event.target.value })}
@@ -132,6 +141,7 @@ export function ScheduleTimingFields({
           <Label id={`${idPrefix}-days`}>Days</Label>
           <ToggleGroup
             aria-labelledby={`${idPrefix}-days`}
+            disabled={disabled}
             multiple
             size="sm"
             variant="outline"
@@ -158,6 +168,7 @@ export function ScheduleTimingFields({
           <Label htmlFor={`${idPrefix}-day`}>Day of month</Label>
           <Input
             id={`${idPrefix}-day`}
+            disabled={disabled}
             type="number"
             min={1}
             max={31}
@@ -182,6 +193,7 @@ export function ScheduleTimingFields({
             <Label htmlFor={`${idPrefix}-starts`}>Starts on</Label>
             <Input
               id={`${idPrefix}-starts`}
+              disabled={disabled}
               type="date"
               value={value.startsOn ?? ""}
               onChange={(event) => {
@@ -198,6 +210,7 @@ export function ScheduleTimingFields({
             <Label htmlFor={`${idPrefix}-ends`}>Ends on</Label>
             <Input
               id={`${idPrefix}-ends`}
+              disabled={disabled}
               type="date"
               value={value.endsOn ?? ""}
               onChange={(event) => {

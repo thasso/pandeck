@@ -93,6 +93,8 @@ type ScheduleProps = {
   /** The selected model's display name when no option names it. */
   modelName?: string | undefined;
   onChange: (next: ScheduleRuntimeOverrides) => void;
+  /** Shown but not changeable, and no change is reported (a decision in flight). */
+  disabled?: boolean | undefined;
 };
 
 /**
@@ -107,7 +109,8 @@ type ScheduleProps = {
  *   a set one is marked "set here", "not in {agent}'s models" when outside it,
  *   and "Use agent default" clears it. A selected model no account offers
  *   stays shown by its stored name, never offered as a choice. A list still
- *   loading never reads as empty.
+ *   loading never reads as empty. A Schedule's effort reads exactly as stored,
+ *   even when the list cannot confirm it; the server judges support.
  */
 export function RuntimeEditor(props: SpawnProps | ScheduleProps) {
   if (props.mode === "schedule") return <ScheduleRuntime {...props} />;
@@ -152,8 +155,12 @@ function ScheduleRuntime({
   value,
   definition,
   modelName,
-  onChange,
+  onChange: report,
+  disabled = false,
 }: ScheduleProps) {
+  const onChange = (next: ScheduleRuntimeOverrides) => {
+    if (!disabled) report(next);
+  };
   const models = dataOf(modelsState) ?? NO_MODELS;
   const options = useMemo(() => slotModelOptions([...models]), [models]);
   const explicit =
@@ -196,7 +203,7 @@ function ScheduleRuntime({
     ) : null;
   const defaultButton = (clear: () => void) =>
     definition ? (
-      <Button variant="ghost" size="xs" onClick={clear}>
+      <Button variant="ghost" size="xs" disabled={disabled} onClick={clear}>
         Use agent default
       </Button>
     ) : null;
@@ -232,6 +239,7 @@ function ScheduleRuntime({
                 ? `Agent default (${defaultModelName})`
                 : undefined
           }
+          disabled={disabled}
           emptyLabel={
             loading ? (
               <span role="status" className="inline-flex items-center gap-2">
@@ -267,6 +275,8 @@ function ScheduleRuntime({
           value={value.thinkingLevel}
           onChange={(thinkingLevel) => onChange({ ...value, thinkingLevel })}
           locked={!ladder}
+          exact
+          disabled={disabled}
           {...(ladder ? {} : { title: NOT_LOADED_TITLE })}
           {...(value.thinkingLevel === undefined &&
           definition?.thinkingLevel !== undefined

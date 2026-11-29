@@ -38,6 +38,7 @@ import { schedulePath } from "../hooks/useSessionRouting.ts";
 import { useNow } from "../hooks/useNow.ts";
 import { describeScheduleTiming } from "../lib/schedules.ts";
 import { dataOf, type LoadState } from "../lib/loadState.ts";
+import { wireValueEqual } from "../lib/wireValueEqual.ts";
 
 /** One row's adjustments; a group is present only once the user set it. */
 export interface ScheduleRowEdit {
@@ -199,6 +200,8 @@ interface BodyProps {
   body: ScheduleChangeBody;
   /** The card awaits the user: create/update rows offer their editors. */
   editable: boolean;
+  /** A decision is in flight: the editors stay shown but take no edit. */
+  locked: boolean;
   edits: ScheduleEditsByRow;
   onEdit: (rowId: string, patch: ScheduleRowEdit) => void;
   /** Every account's models, as the list read stands. */
@@ -219,14 +222,16 @@ interface BodyProps {
  *   line, an update's wordless before/after, and its next occurrences.
  *   Create/update rows of a pending card edit prompt, timing and (for a new
  *   session) runtime; nothing edits kind, Agent, Project or Task, and no row
- *   is skipped. Edits stay in the card until Approve carries them. A resolved
- *   card is read-only: each written Schedule links to its page and a row's
- *   own failure shows verbatim beside it.
+ *   is skipped. Edits stay in the card until Approve carries them; while a
+ *   decision is in flight the editors are locked. A resolved card is
+ *   read-only and shows the server's values: each written Schedule links to
+ *   its page and a row's own failure shows verbatim beside it.
  */
 export function ScheduleChangeApprovalBody({
   approvalId,
   body,
   editable,
+  locked,
   edits,
   onEdit,
   modelsState,
@@ -265,6 +270,7 @@ export function ScheduleChangeApprovalBody({
           ns={`${approvalId}-${item.rowId}`}
           item={item}
           editable={editable && editsRow(item.operation)}
+          locked={locked}
           edit={edits[item.rowId]}
           onEdit={onEdit}
           nowMs={nowMs}
@@ -283,6 +289,7 @@ function ScheduleChangeRow({
   ns,
   item,
   editable,
+  locked,
   edit,
   onEdit,
   nowMs,
@@ -295,6 +302,7 @@ function ScheduleChangeRow({
   ns: string;
   item: ScheduleChangeApprovalItem;
   editable: boolean;
+  locked: boolean;
   edit: ScheduleRowEdit | undefined;
   onEdit: (rowId: string, patch: ScheduleRowEdit) => void;
   nowMs: number;
@@ -411,6 +419,7 @@ function ScheduleChangeRow({
           <Textarea
             id={`${ns}-prompt`}
             rows={3}
+            disabled={locked}
             aria-invalid={!prompt.trim() || undefined}
             value={prompt}
             onChange={(event) => onEdit(rowId, { prompt: event.target.value })}
@@ -427,6 +436,7 @@ function ScheduleChangeRow({
             value={timingInput}
             invalid={timingNote !== null}
             describedBy={timingNote ? `${ns}-timing-error` : undefined}
+            disabled={locked}
             onChange={(timing) => onEdit(rowId, { timing })}
           />
           {timingNote ? (
@@ -449,8 +459,14 @@ function ScheduleChangeRow({
       {after.target.kind === "newSession" && item.operation !== "delete" ? (
         <RowRuntime
           target={after.target}
+          before={
+            item.operation === "update" && before?.target.kind === "newSession"
+              ? before.target
+              : undefined
+          }
           preview={item.runtimePreview}
           editable={editable}
+          locked={locked}
           edited={edit?.runtime}
           onChange={(runtime) => onEdit(rowId, { runtime })}
           modelsState={modelsState}
@@ -484,12 +500,16 @@ function Field({
 /**
  * A new-session row's runtime: the shared editor while the row is editable,
  * and always one summary line (model · effort · account, Automatic when no
- * account is pinned). An untouched row reads the server's preview.
+ * account is pinned). An untouched row reads the server's preview. An update
+ * of a new-session Schedule whose runtime differs from the stored one (the
+ * agent's change or the user's edit) strikes the stored line above the new.
  */
 function RowRuntime({
   target,
+  before,
   preview,
   editable,
+  locked,
   edited,
   onChange,
   modelsState,
@@ -497,8 +517,11 @@ function RowRuntime({
   library,
 }: {
   target: ScheduleNewSessionTarget;
+  /** The stored new-session target an update replaces; absent otherwise. */
+  before: ScheduleNewSessionTarget | undefined;
   preview: ScheduleRuntimePreview | undefined;
   editable: boolean;
+  locked: boolean;
   edited: ScheduleRuntimeOverrides | undefined;
   onChange: (runtime: ScheduleRuntimeOverrides) => void;
   modelsState: LoadState<readonly AccountModelOption[]>;
@@ -508,20 +531,50 @@ function RowRuntime({
   const definition = definitionOf(target, preview, library);
   const value = edited ?? proposedRuntime(target, preview);
   const models = dataOf(modelsState);
-  const explicit =
-    value.provider !== undefined && value.modelId !== undefined
-      ? { provider: value.provider, modelId: value.modelId }
-      : undefined;
   const previewModel = preview?.model.value;
-  const modelName =
-    explicit && previewModel && sameModel(explicit, previewModel)
+  const explicitOf = (runtime: ScheduleRuntimeOverrides) =>
+    runtime.provider !== undefined && runtime.modelId !== undefined
+      ? { provider: runtime.provider, modelId: runtime.modelId }
+      : undefined;
+  const previewNameOf = (model: { provider: string; modelId: string }) =>
+    previewModel && sameModel(model, previewModel)
       ? previewModel.modelName
       : undefined;
+  const explicit = explicitOf(value);
+  const modelName = explicit ? previewNameOf(explicit) : undefined;
   const optionName = (model: { provider: string; modelId: string }) =>
     models?.find(
       (option) =>
         option.provider === model.provider && option.id === model.modelId,
     )?.name;
+  /** A runtime's line from its own fields and its definition's defaults. */
+  const summaryOf = (
+    runtime: ScheduleRuntimeOverrides,
+    defaults: RuntimeDefinitionDefaults | undefined,
+  ) => {
+    const model = explicitOf(runtime);
+    return runtimeLabel({
+      model: model
+        ? (optionName(model) ?? previewNameOf(model) ?? model.modelId)
+        : defaults?.model
+          ? (defaults.model.name ??
+            optionName(defaults.model) ??
+            defaults.model.modelId)
+          : undefined,
+      thinkingLevel: runtime.thinkingLevel ?? defaults?.thinkingLevel,
+      account:
+        runtime.credentialProfileId !== undefined
+          ? (models?.find(
+              (option) =>
+                option.credentialProfileId === runtime.credentialProfileId,
+            )?.accountName ??
+            (runtime.credentialProfileId === target.runtime.credentialProfileId
+              ? preview?.accountName
+              : undefined) ??
+            runtime.credentialProfileId)
+          : "Automatic",
+    });
+  };
   const summary =
     edited === undefined && preview
       ? runtimeLabel({
@@ -529,28 +582,20 @@ function RowRuntime({
           thinkingLevel: preview.thinkingLevel.value,
           account: preview.accountName ?? "Automatic",
         })
-      : runtimeLabel({
-          model: explicit
-            ? (optionName(explicit) ?? modelName ?? explicit.modelId)
-            : definition?.model
-              ? (definition.model.name ??
-                optionName(definition.model) ??
-                definition.model.modelId)
-              : undefined,
-          thinkingLevel: value.thinkingLevel ?? definition?.thinkingLevel,
-          account:
-            value.credentialProfileId !== undefined
-              ? (models?.find(
-                  (option) =>
-                    option.credentialProfileId === value.credentialProfileId,
-                )?.accountName ??
-                (value.credentialProfileId ===
-                target.runtime.credentialProfileId
-                  ? preview?.accountName
-                  : undefined) ??
-                value.credentialProfileId)
-              : "Automatic",
-        });
+      : summaryOf(value, definition);
+  // The stored runtime, read with its own definition (the row's preview
+  // stands in for the same agent's defaults until the library holds them).
+  const beforeSummary =
+    before && !wireValueEqual(before.runtime, value)
+      ? summaryOf(
+          before.runtime,
+          definitionOf(
+            before,
+            before.agent === target.agent ? preview : undefined,
+            library,
+          ),
+        )
+      : undefined;
   return (
     <div className="flex flex-col gap-1.5">
       <h4 className="text-xs font-medium text-foreground">Runtime</h4>
@@ -563,9 +608,17 @@ function RowRuntime({
           definition={definition}
           modelName={modelName}
           onChange={onChange}
+          disabled={locked}
         />
       ) : null}
-      <p className="text-foreground">{summary}</p>
+      {beforeSummary !== undefined && beforeSummary !== summary ? (
+        <p className="flex flex-col gap-0.5">
+          <del className="text-muted-foreground">{beforeSummary}</del>
+          <ins className="text-foreground no-underline">{summary}</ins>
+        </p>
+      ) : (
+        <p className="text-foreground">{summary}</p>
+      )}
     </div>
   );
 }

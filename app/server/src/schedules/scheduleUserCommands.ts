@@ -46,19 +46,19 @@ import {
   type ScheduleHintBase,
   type ScheduleRuntimeHints,
 } from "./scheduledRuntime.ts";
+import { SCHEDULE_TARGET_KIND_CHANGED } from "./scheduleTargetKindChangedCopy.ts";
 import { assertUserTarget } from "./scheduleUserTarget.ts";
 
 /** How many of the newest occurrences the history read answers (U7). */
 export const SCHEDULE_USER_HISTORY_LIMIT = 50;
 
 /**
- * PENDING USER COPY, NOT APPROVED: delivery waits on the user's wording
- * ruling. The refusal of a well-formed edit made for one target kind when the
- * Schedule's live target is now the other (an agent changed it meanwhile). A
- * malformed payload keeps its own validation text.
+ * A well-formed edit made for one target kind when the Schedule's live target
+ * is now the other (an agent changed it meanwhile). A malformed payload keeps
+ * its own validation text.
  */
 export const SCHEDULE_TARGET_KIND_CHANGED_PENDING_COPY =
-  "This Schedule's target changed while you were editing it. Nothing was saved — reload it and try again.";
+  SCHEDULE_TARGET_KIND_CHANGED;
 
 const MINUTE_MS = 60_000;
 const USER: ScheduleActor = { kind: "user" };

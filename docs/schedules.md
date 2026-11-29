@@ -843,7 +843,12 @@ Phase 3 ([Task-1501](pa://task/1501)), in progress:
   `authority` (`card` or `grant`); an update lists the fields it sets in
   `changes`, so a field it sets counts as a change even when `after` repeats the
   stored value. Edits carry only a prompt, a zone-less timing and a whole
-  runtime per row, checked for shape at the wire. `approvalGrantKeys` gives
+  runtime per row, checked for shape at the wire. At execution, an update that
+  writes a target fails alone with the stale-kind refusal if the live target
+  kind differs from the sealed `before` kind. A runtime edit whose target kind
+  changes before approval leaves the card pending with the same refusal. An
+  explicitly authored kind change still works when the live kind matches
+  `before`; this is not a blanket compare-and-swap. `approvalGrantKeys` gives
   `schedule` only for a card whose rows are all grant rows, so a card-always row
   is never covered and its card offers no "Approve for session". The `schedule`
   grant is listed with its agreed label and coverage. The web card renders its

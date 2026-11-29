@@ -69,6 +69,7 @@ import {
   useSettings,
 } from "../test/scheduleToolsFixture.ts";
 import { setScheduledRuntimeSourcesForTests } from "./scheduledRuntime.ts";
+import { SCHEDULE_TARGET_KIND_CHANGED } from "./scheduleTargetKindChangedCopy.ts";
 
 /** FAKE: each account's model list, as `settleApprovedRuntime` reads it. */
 const listed = vi.hoisted(() => new Map<string, unknown[]>());
@@ -1194,6 +1195,141 @@ describe("developer diagnostics from malformed payloads", () => {
         body: { kind: "sessionSpawn", items: [] },
       } as ApprovalCard),
     ).toThrow(exactly("Not a Schedule change approval."));
+  });
+});
+
+describe("a target kind that changed under a runtime edit", () => {
+  // The user-approved text, verbatim: the user command's stale-kind refusal.
+  const STALE =
+    "This Schedule's target changed while you were editing it. Nothing was saved — reload it and try again.";
+  const OPUS_HIGH = {
+    provider: "claude-sdk",
+    modelId: "opus",
+    thinkingLevel: "high",
+  } as const;
+  const toSession = (id: string) =>
+    scheduleStore.update(
+      id,
+      { target: { kind: "session", sessionId: agent } },
+      { graceMs: 0 },
+    );
+
+  test("the leaf copy is the approved text", () => {
+    expect(SCHEDULE_TARGET_KIND_CHANGED).toBe(STALE);
+  });
+
+  test("a runtime edit on a newSession prompt row, switched to a session before Approve, keeps the card pending with the stale text", async () => {
+    const s = stored(persona());
+    const c = card([updateRow("a", s, { prompt: "New prompt" })]);
+    toSession(s.id);
+    // The client's literal wire: the editor offered for the sealed newSession.
+    await refused(
+      c,
+      edits({ rowId: "a", runtime: { ...OPUS_HIGH } }),
+      exactly(STALE),
+    );
+    expect(scheduleStore.get(s.id)!.prompt).toBe("Old prompt");
+  });
+
+  test("an earlier row's await switching a later row's kind refuses the card with the stale text", async () => {
+    const s = stored(persona());
+    const c = card([
+      createRow("first", persona()),
+      updateRow("a", s, { prompt: "New prompt" }),
+    ]);
+    duringResolve = () => {
+      duringResolve = undefined;
+      toSession(s.id);
+    };
+    // Not `refused`: the race itself writes the store.
+    await expect(
+      approve(c, edits({ rowId: "a", runtime: { ...OPUS_HIGH } })),
+    ).rejects.toThrow(exactly(STALE));
+    expect(approvalForId(c.id)?.status).toBe("pending");
+    expect(scheduleStore.get(s.id)!.prompt).toBe("Old prompt");
+    expect(scheduleStore.list()).toHaveLength(1);
+  });
+
+  test("a runtime edit on a deleted Schedule's row fails that row alone at its write", async () => {
+    const gone = stored(persona());
+    const kept = stored();
+    const c = card([
+      updateRow("gone", gone, { prompt: "x" }),
+      updateRow("kept", kept, { prompt: "Kept prompt" }),
+    ]);
+    scheduleStore.delete(gone.id);
+    const done = await approve(
+      c,
+      edits({ rowId: "gone", runtime: { ...OPUS_HIGH } }),
+    );
+    expect(done.status).toBe("executed");
+    expect(rowOf(done, "gone").error).toBe(`Schedule not found: ${gone.id}`);
+    expect(scheduleStore.get(kept.id)!.prompt).toBe("Kept prompt");
+  });
+
+  test("a kind switched during prepare's await fails the edited row at its write; the switch stands", async () => {
+    const s = stored(persona());
+    const other = stored();
+    const c = card([
+      updateRow("a", s, { prompt: "New prompt" }),
+      updateRow("other", other, { prompt: "Still applied" }),
+    ]);
+    duringResolve = () => {
+      duringResolve = undefined;
+      toSession(s.id);
+    };
+    const done = await approve(
+      c,
+      edits({ rowId: "a", runtime: { ...OPUS_HIGH } }),
+    );
+    expect(done.status).toBe("executed");
+    expect(rowOf(done, "a").error).toBe(STALE);
+    expect(scheduleStore.get(s.id)!.target).toEqual({
+      kind: "session",
+      sessionId: agent,
+    });
+    expect(scheduleStore.get(s.id)!.prompt).toBe("Old prompt");
+    expect(scheduleStore.get(other.id)!.prompt).toBe("Still applied");
+  });
+
+  test("an agent's newSession target row whose kind another approval switched fails alone", async () => {
+    const s = stored(definition());
+    const c = await prepared(
+      card([updateRow("t", s, { target: persona() }, { authority: "card" })]),
+    );
+    toSession(s.id);
+    expect(() => executeScheduleChange(c)).toThrow(
+      exactly(`No Schedule change could be applied: ${STALE}`),
+    );
+    expect(rowOf(c, "t").error).toBe(STALE);
+    expect(scheduleStore.get(s.id)!.target.kind).toBe("session");
+  });
+
+  test("an explicit agent-authored session → newSession change with a runtime edit still runs", async () => {
+    const s = stored();
+    const c = card([
+      updateRow("k", s, { target: persona() }, { authority: "card" }),
+    ]);
+    const done = await approve(
+      c,
+      edits({ rowId: "k", runtime: { ...OPUS_HIGH } }),
+    );
+    expect(done.status).toBe("executed");
+    expect(rowOf(done, "k").error).toBeUndefined();
+    expect(scheduleStore.get(s.id)!.target).toEqual({
+      ...persona(),
+      runtime: { ...OPUS_HIGH },
+    });
+  });
+
+  test("an explicit agent-authored newSession → session change still runs", async () => {
+    const s = stored(persona());
+    const target = { kind: "session" as const, sessionId: agent };
+    const done = await approve(
+      card([updateRow("k", s, { target }, { authority: "card" })]),
+    );
+    expect(done.status).toBe("executed");
+    expect(scheduleStore.get(s.id)!.target).toEqual(target);
   });
 });
 
