@@ -145,6 +145,7 @@ beforeEach(async () => {
   await library.ensureInitialized();
   for (const [name, persona] of [
     ["roadmap", "assistant"],
+    ["reviewer", "assistant"],
     ["builder", "developer"],
   ] as const) {
     mkdirSync(join(root, name), { recursive: true });
@@ -656,6 +657,29 @@ describe("D11 runtime transitions", () => {
         thinkingLevel: "low",
       }),
     );
+  });
+});
+
+describe("D11 through approval", () => {
+  test("definition → another definition keeps every override, the pin included, on the card and once approved", async () => {
+    const overrides = {
+      provider: "claude-sdk",
+      modelId: "opus",
+      thinkingLevel: "low" as const,
+      credentialProfileId: accountId,
+    };
+    const pinned = stored(definition(overrides), USER);
+    const { body, card } = await call(me, [
+      {
+        operation: "update",
+        id: pinned.id,
+        newSession: { agent: "reviewer", projectId },
+      },
+    ]);
+    const moved = { ...definition(overrides), agent: "reviewer" };
+    expect(body?.items[0]?.after.target).toEqual(moved);
+    await resolveApproval(card!.id, "approved");
+    expect(scheduleStore.get(pinned.id)?.target).toEqual(moved);
   });
 });
 

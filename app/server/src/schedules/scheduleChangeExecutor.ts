@@ -59,7 +59,7 @@ import {
   resolveScheduledRuntime,
   SCHEDULED_ENTERPRISE_ACCOUNT_REFUSAL,
 } from "./scheduledRuntime.ts";
-import { assertUserTarget } from "./scheduleUserCommands.ts";
+import { assertUserTarget } from "./scheduleUserTarget.ts";
 
 const USER: ScheduleActor = { kind: "user" };
 const MINUTE_MS = 60_000;
@@ -425,6 +425,23 @@ export async function prepareScheduleChange(
   };
 }
 
+/**
+ * A sealed enterprise requirement against the account a runtime pins, read
+ * synchronously right before a write; the user command shares it.
+ */
+export function assertEnterprisePin(
+  runtime: ScheduleNewSessionTarget["runtime"],
+): void {
+  const pin = runtime.credentialProfileId;
+  if (
+    pin !== undefined &&
+    !credentialProfileById(
+      accountPinForModel(runtime.provider ?? "", pin) ?? pin,
+    )?.enterprise
+  )
+    throw new Error(SCHEDULED_ENTERPRISE_ACCOUNT_REFUSAL);
+}
+
 /* --------------------------------- execute -------------------------------- */
 
 /**
@@ -467,15 +484,7 @@ function applyRow(card: ApprovalCard, items: readonly Item[], item: Item) {
   //    the account the Schedule will be pinned to.
   if (sealsRequirement(item) && (captured || stored?.requiresEnterprise)) {
     const target = resultingTarget(item, stored?.target);
-    const runtime = target?.kind === "newSession" ? target.runtime : undefined;
-    const pin = runtime?.credentialProfileId;
-    if (
-      pin !== undefined &&
-      !credentialProfileById(
-        accountPinForModel(runtime?.provider ?? "", pin) ?? pin,
-      )?.enterprise
-    )
-      throw new Error(SCHEDULED_ENTERPRISE_ACCOUNT_REFUSAL);
+    if (target?.kind === "newSession") assertEnterprisePin(target.runtime);
   }
   // 5. The write, user-controlled.
   item.result = { scheduleId: write(card, item, id, captured, nowMs) };

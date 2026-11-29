@@ -617,7 +617,7 @@ async function approvalSide() {
   const { runtimePreviewOf } =
     await import("../../schedules/scheduleChangeExecutor.ts");
   const { assertUserTarget } =
-    await import("../../schedules/scheduleUserCommands.ts");
+    await import("../../schedules/scheduleUserTarget.ts");
   return { runtimePreviewOf, assertUserTarget };
 }
 

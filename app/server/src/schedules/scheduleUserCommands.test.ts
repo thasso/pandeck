@@ -19,6 +19,7 @@ import {
   useSettings,
 } from "../test/scheduleToolsFixture.ts";
 import {
+  SCHEDULE_TARGET_KIND_CHANGED_PENDING_COPY,
   SCHEDULE_USER_HISTORY_LIMIT,
   deleteScheduleAsUser,
   scheduleHistoryForUser,
@@ -99,9 +100,9 @@ function snapshot(id: string) {
 }
 
 describe("updateScheduleAsUser", () => {
-  it("transfers control to the user and keeps the creator (AC5)", () => {
+  it("transfers control to the user and keeps the creator (AC5)", async () => {
     const s = agentSchedule();
-    const saved = updateScheduleAsUser(
+    const saved = await updateScheduleAsUser(
       s.id,
       { prompt: "New prompt" },
       local(1, "08:30"),
@@ -112,7 +113,7 @@ describe("updateScheduleAsUser", () => {
     assert.equal(saved.revision, scheduleStore.revision(s.id));
   });
 
-  it("never clears a sealed enterprise requirement, whatever it edits (AC4)", () => {
+  it("never clears a sealed enterprise requirement, whatever it edits (AC4)", async () => {
     const sealed = scheduleStore.create(
       {
         name: "Sealed",
@@ -132,7 +133,7 @@ describe("updateScheduleAsUser", () => {
       { timing: { kind: "daily" as const, time: "10:00" } },
     ])
       assert.equal(
-        updateScheduleAsUser(sealed.id, patch, local(1, "08:30")).item
+        (await updateScheduleAsUser(sealed.id, patch, local(1, "08:30"))).item
           .requiresEnterprise,
         true,
       );
@@ -161,7 +162,7 @@ describe("updateScheduleAsUser", () => {
       local(1, "09:01"),
     );
     assert.ok(scheduleStore.get(s.id)!.doneAtMs, "done");
-    const saved = updateScheduleAsUser(
+    const saved = await updateScheduleAsUser(
       s.id,
       { timing: { kind: "daily", time: "10:00" } },
       local(2, "08:00"),
@@ -170,14 +171,14 @@ describe("updateScheduleAsUser", () => {
     assert.equal(saved.item.nextDueAtMs, local(2, "10:00"));
   });
 
-  it("puts a supplied timing in the STORED zone, whatever the input carries", () => {
+  it("puts a supplied timing in the STORED zone, whatever the input carries", async () => {
     const s = agentSchedule();
     const smuggled = {
       kind: "daily",
       time: "11:00",
       timeZone: "America/New_York",
     } as unknown as ScheduleTimingInput;
-    const saved = updateScheduleAsUser(
+    const saved = await updateScheduleAsUser(
       s.id,
       { timing: smuggled },
       local(1, "08:30"),
@@ -195,17 +196,17 @@ describe("updateScheduleAsUser", () => {
       ],
     ];
     for (const [label, timing] of cases)
-      it(label, () => {
+      it(label, async () => {
         const s = agentSchedule();
         const before = snapshot(s.id);
-        assert.throws(
+        await assert.rejects(
           () => updateScheduleAsUser(s.id, { timing }, local(1, "08:30")),
           NO_FUTURE,
         );
         assert.deepEqual(snapshot(s.id), before);
       });
 
-    it("one equal to the stored, spent timing, with a due time inside grace", () => {
+    it("one equal to the stored, spent timing, with a due time inside grace", async () => {
       const spent: ScheduleTiming = {
         kind: "daily",
         time: "09:00",
@@ -216,7 +217,7 @@ describe("updateScheduleAsUser", () => {
       const before = snapshot(s.id);
       // 09:10: the last due time is unticked and inside grace; a write would
       // have claimed it.
-      assert.throws(
+      await assert.rejects(
         () =>
           updateScheduleAsUser(
             s.id,
@@ -232,7 +233,7 @@ describe("updateScheduleAsUser", () => {
     });
   });
 
-  it("allows a prompt-only edit of a done Schedule whose spent timing is unchanged", () => {
+  it("allows a prompt-only edit of a done Schedule whose spent timing is unchanged", async () => {
     const once: ScheduleTiming = {
       kind: "once",
       date: "2026-12-01",
@@ -248,7 +249,7 @@ describe("updateScheduleAsUser", () => {
       {},
       local(1, "09:01"),
     );
-    const saved = updateScheduleAsUser(
+    const saved = await updateScheduleAsUser(
       s.id,
       { prompt: "Renamed task" },
       local(2, "08:00"),
@@ -257,9 +258,13 @@ describe("updateScheduleAsUser", () => {
     assert.ok(saved.item.doneAtMs);
   });
 
-  it("cuts over: a due time inside grace is claimed under the OLD prompt first (AC7)", () => {
+  it("cuts over: a due time inside grace is claimed under the OLD prompt first (AC7)", async () => {
     const s = agentSchedule();
-    updateScheduleAsUser(s.id, { prompt: "New prompt" }, local(1, "09:10"));
+    await updateScheduleAsUser(
+      s.id,
+      { prompt: "New prompt" },
+      local(1, "09:10"),
+    );
     const [claimed] = scheduleStore.history(s.id);
     assert.equal(claimed?.state, "claimed");
     assert.equal(claimed?.dueAtMs, local(1, "09:00"));
@@ -270,15 +275,15 @@ describe("updateScheduleAsUser", () => {
     assert.equal(scheduleStore.get(s.id)?.prompt, "New prompt");
   });
 
-  it("refuses an unknown Schedule", () => {
-    assert.throws(
+  it("refuses an unknown Schedule", async () => {
+    await assert.rejects(
       () => updateScheduleAsUser("sch_missing", { prompt: "x" }),
       /^Error: Schedule not found: sch_missing$/,
     );
   });
 
   describe("target scope (U4)", () => {
-    it("never moves a new-session Schedule to an existing session", () => {
+    it("never moves a new-session Schedule to an existing session", async () => {
       const s = scheduleStore.create(
         {
           name: "Roadmap update",
@@ -299,22 +304,22 @@ describe("updateScheduleAsUser", () => {
         local(1, "08:00"),
       );
       const before = snapshot(s.id);
-      assert.throws(
+      await assert.rejects(
         () =>
           updateScheduleAsUser(
             s.id,
             { targetSessionId: visibleSession() },
             local(1, "08:30"),
           ),
-        { message: "patch.targetSessionId is not editable" },
+        { message: SCHEDULE_TARGET_KIND_CHANGED_PENDING_COPY },
       );
       assert.deepEqual(snapshot(s.id), before);
     });
 
-    it("T1 keeps an archived current target on a prompt-only edit, unchecked", () => {
+    it("T1 keeps an archived current target on a prompt-only edit, unchecked", async () => {
       const s = agentSchedule();
       sessionStore.setArchived(agent, true);
-      const saved = updateScheduleAsUser(
+      const saved = await updateScheduleAsUser(
         s.id,
         { prompt: "New", targetSessionId: agent },
         local(1, "08:30"),
@@ -325,11 +330,11 @@ describe("updateScheduleAsUser", () => {
       });
     });
 
-    it("T2 accepts another archived session", () => {
+    it("T2 accepts another archived session", async () => {
       const s = agentSchedule();
       const other = visibleSession();
       sessionStore.setArchived(other, true);
-      const saved = updateScheduleAsUser(
+      const saved = await updateScheduleAsUser(
         s.id,
         { targetSessionId: other },
         local(1, "08:30"),
@@ -340,12 +345,12 @@ describe("updateScheduleAsUser", () => {
       });
     });
 
-    it("T3 refuses a deleted session", () => {
+    it("T3 refuses a deleted session", async () => {
       const s = agentSchedule();
       const gone = visibleSession();
       sessionStore.remove(gone);
       const before = snapshot(s.id);
-      assert.throws(
+      await assert.rejects(
         () =>
           updateScheduleAsUser(
             s.id,
@@ -357,7 +362,7 @@ describe("updateScheduleAsUser", () => {
       assert.deepEqual(snapshot(s.id), before);
     });
 
-    it("T4 refuses a session hidden by scope", () => {
+    it("T4 refuses a session hidden by scope", async () => {
       const s = agentSchedule();
       const internal = `schedule-user-internal-${Date.now()}`;
       sessionStore.upsert({
@@ -369,7 +374,7 @@ describe("updateScheduleAsUser", () => {
         messageCount: 1,
       });
       try {
-        assert.throws(
+        await assert.rejects(
           () =>
             updateScheduleAsUser(
               s.id,
@@ -383,13 +388,13 @@ describe("updateScheduleAsUser", () => {
       }
     });
 
-    it("T5 refuses the Personal Assistant singleton", () => {
+    it("T5 refuses the Personal Assistant singleton", async () => {
       const s = agentSchedule();
       const pa = visibleSession();
       const previous = permanentAssistantStore.sessionId();
       permanentAssistantStore.setSessionId(pa);
       try {
-        assert.throws(
+        await assert.rejects(
           () =>
             updateScheduleAsUser(
               s.id,
@@ -416,7 +421,7 @@ describe("updateScheduleAsUser", () => {
       return id;
     }
 
-    it("T6 refuses a retired Personal Assistant predecessor the lists hide", () => {
+    it("T6 refuses a retired Personal Assistant predecessor the lists hide", async () => {
       const s = agentSchedule();
       const predecessor = unboundAssistantPersona();
       const current = visibleSession();
@@ -425,7 +430,7 @@ describe("updateScheduleAsUser", () => {
       permanentAssistantStore.setSessionId(current);
       try {
         const before = snapshot(s.id);
-        assert.throws(
+        await assert.rejects(
           () =>
             updateScheduleAsUser(
               s.id,
@@ -441,13 +446,13 @@ describe("updateScheduleAsUser", () => {
       }
     });
 
-    it("T7 refuses a minted Personal Assistant session before it is bound", () => {
+    it("T7 refuses a minted Personal Assistant session before it is bound", async () => {
       const s = agentSchedule();
       const minted = unboundAssistantPersona();
       const previous = permanentAssistantStore.sessionId();
       permanentAssistantStore.clearSessionId();
       try {
-        assert.throws(
+        await assert.rejects(
           () =>
             updateScheduleAsUser(
               s.id,
@@ -461,13 +466,13 @@ describe("updateScheduleAsUser", () => {
       }
     });
 
-    it("T8 accepts an ordinary session once a legacy binding to it is gone", () => {
+    it("T8 accepts an ordinary session once a legacy binding to it is gone", async () => {
       const s = agentSchedule();
       const legacy = visibleSession();
       const previous = permanentAssistantStore.sessionId();
       permanentAssistantStore.clearSessionId();
       try {
-        const saved = updateScheduleAsUser(
+        const saved = await updateScheduleAsUser(
           s.id,
           { targetSessionId: legacy },
           local(1, "08:30"),
@@ -562,7 +567,7 @@ describe("scheduleHistoryForUser", () => {
     assert.ok(answer.items.length <= SCHEDULE_USER_HISTORY_LIMIT);
   });
 
-  it("answers items: null once the Schedule is gone", () => {
+  it("answers items: null once the Schedule is gone", async () => {
     const s = agentSchedule();
     scheduleStore.delete(s.id);
     assert.deepEqual(scheduleHistoryForUser(s.id), { items: null });

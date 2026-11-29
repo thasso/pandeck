@@ -3712,13 +3712,13 @@ export class Connection implements Viewer {
    * the id here would settle a refused write (`scheduleUserConnection.test.ts`
    * asserts both the stamp and the missing settle).
    */
-  private onUpdateSchedule(
+  private async onUpdateSchedule(
     id: string,
     patch: ScheduleUserPatch,
     requestId: string,
-  ): void {
+  ): Promise<void> {
     try {
-      this.sendScheduleSaved(updateScheduleAsUser(id, patch), requestId);
+      this.sendScheduleSaved(await updateScheduleAsUser(id, patch), requestId);
     } catch (err) {
       this.sendScheduleRefusal("update", id, err);
     }

@@ -42,6 +42,7 @@ import {
   SETTINGS_REGISTRY,
   type SettingValueSpec,
 } from "@assistant/shared/settingsRegistry";
+import { scheduleTargetShapeError } from "@assistant/shared/schedules";
 
 /* ------------------------------ kind predicates ----------------------------- */
 
@@ -782,7 +783,67 @@ const validateGetStateItems: Validator = (msg) => {
 
 /* ------------------------- Schedules (user writes) -------------------------- */
 
-const SCHEDULE_PATCH_KEYS = new Set(["prompt", "timing", "targetSessionId"]);
+const SCHEDULE_PATCH_KEYS = new Set([
+  "prompt",
+  "timing",
+  "targetSessionId",
+  "newSessionTarget",
+  "runtime",
+]);
+const SCHEDULE_NEW_SESSION_TARGET_KEYS = new Set([
+  "agentType",
+  "agent",
+  "projectId",
+  "taskId",
+]);
+
+/**
+ * A new-session edit's target and runtime, in the shared target validator's
+ * own texts: its shape (no kind) and the runtime's, never a kind switch.
+ */
+function scheduleNewSessionPatchError(
+  patch: Record<string, unknown>,
+): string | null {
+  if (
+    hasOwn(patch, "targetSessionId") &&
+    (hasOwn(patch, "newSessionTarget") || hasOwn(patch, "runtime"))
+  )
+    return "patch.targetSessionId is not editable";
+  if (hasOwn(patch, "runtime")) {
+    const runtime = patch.runtime;
+    if (!isPlainObject(runtime)) return "patch.runtime must be an object";
+    const foreign = Object.keys(runtime).find(
+      (key) => !SCHEDULE_RUNTIME_KEYS.has(key),
+    );
+    if (foreign !== undefined)
+      return `patch.runtime.${foreign} is not editable`;
+  }
+  if (!hasOwn(patch, "newSessionTarget")) {
+    if (!hasOwn(patch, "runtime")) return null;
+    // The runtime alone, against a definition target: nothing is required.
+    return scheduleTargetShapeError({
+      kind: "newSession",
+      agentType: "assistant",
+      agent: "probe",
+      projectId: "probe",
+      runtime: patch.runtime,
+    });
+  }
+  const target = patch.newSessionTarget;
+  if (!isPlainObject(target)) return "patch.newSessionTarget must be an object";
+  const foreign = Object.keys(target).find(
+    (key) => !SCHEDULE_NEW_SESSION_TARGET_KEYS.has(key),
+  );
+  if (foreign !== undefined)
+    return `patch.newSessionTarget.${foreign} is not editable`;
+  return scheduleTargetShapeError({
+    ...target,
+    kind: "newSession",
+    // A persona's runtime is completed from its base on the server.
+    agent: target.agent ?? "probe",
+    runtime: hasOwn(patch, "runtime") ? patch.runtime : {},
+  });
+}
 
 /** The keys each timing kind takes from a client: never a zone. */
 const SCHEDULE_TIMING_KEYS: Record<string, readonly string[]> = {
@@ -828,8 +889,9 @@ function scheduleTimingInputError(
 }
 
 /**
- * Only what the user may edit: a non-empty patch of `prompt`, `timing` and
- * `targetSessionId`. Authority (`controlledBy`, `createdBy`, `cardless`), the
+ * Only what the user may edit: a non-empty patch of `prompt`, `timing`,
+ * `targetSessionId`, and a new-session Schedule's `newSessionTarget` and
+ * `runtime`. Authority (`controlledBy`, `createdBy`, `cardless`), the
  * name, `enabled` and the zone are refused before anything runs.
  */
 const validateUpdateSchedule: Validator = (msg) => {
@@ -846,6 +908,8 @@ const validateUpdateSchedule: Validator = (msg) => {
     (!isString(patch.targetSessionId) || patch.targetSessionId.length === 0)
   )
     return "patch.targetSessionId must be a non-empty string";
+  const newSession = scheduleNewSessionPatchError(patch);
+  if (newSession) return newSession;
   if (hasOwn(patch, "timing")) return scheduleTimingInputError(patch.timing);
   return null;
 };

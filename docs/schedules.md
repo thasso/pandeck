@@ -490,14 +490,20 @@ The user's commands each carry a `requestId`. `updateSchedule` and
 `scheduleSaved {item, revision, requestId}` before `mutationSettled`, a no-op
 on/off included; `deleteSchedule` settles through `mutationSettled`, and the
 tombstone event follows. A refusal is an error naming the Schedule (target
-`{type: "schedule", id}`) and never settles. `setSchedulesPaused` merges
-`paused` into the current stored Schedules section in the same synchronous step
-that starts the save, so a grace window or limit saved meanwhile survives, and
-settles only once that save has completed; a failed save is an error stamped
-with the request alone, since a `{type: "schedule"}` target without an id names
-the list failure. `getScheduleHistory` answers `scheduleHistory` with the 50
-newest occurrences and the Schedule's revision, read in one step; `items: null`
-once the Schedule is gone, `error` for a failed read.
+`{type: "schedule", id}`) and never settles. On a new-session Schedule,
+`updateSchedule` also takes `newSessionTarget` (persona or definition, Project,
+Task; never a kind) and `runtime`, which replaces the whole runtime and may pin
+an account. It validates them first, which awaits; then, on the re-read
+Schedule, it re-validates once if the enterprise requirement rose meanwhile, and
+checks and writes in one synchronous step. The user's edit never captures or
+clears the requirement. `setSchedulesPaused` merges `paused` into the current
+stored Schedules section in the same synchronous step that starts the save, so a
+grace window or limit saved meanwhile survives, and settles only once that save
+has completed; a failed save is an error stamped with the request alone, since a
+`{type: "schedule"}` target without an id names the list failure.
+`getScheduleHistory` answers `scheduleHistory` with the 50 newest occurrences
+and the Schedule's revision, read in one step; `items: null` once the Schedule
+is gone, `error` for a failed read.
 
 ### Implemented so far
 
