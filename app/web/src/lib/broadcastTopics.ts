@@ -65,6 +65,13 @@ export interface TopicSurface {
   /** The Schedules page lists a new-session target, whose Project it names. */
   newSessionSchedulesListed?: boolean;
   /**
+   * A chat on screen (main or side panel) draws a Schedule change card with a
+   * new-session target, pending or resolved. Its target line names the
+   * Project, and its runtime reads the definition's defaults and model list
+   * from the agent library, which the row's preview does not carry.
+   */
+  scheduleChangeCardVisible?: boolean;
+  /**
    * The settings section the main pane is RENDERING, when the route is
    * `/settings/:section`. The Skills section subscribes because subscribing
    * rescans the library on the server.
@@ -119,6 +126,7 @@ export function topicsForSurface({
   backgroundLedgeOpen = false,
   newSessionScheduleOpen = false,
   newSessionSchedulesListed = false,
+  scheduleChangeCardVisible = false,
   settingsSection,
 }: TopicSurface): BroadcastTopic[] {
   // Always held: the session list is in every surface's chrome (sidebar,
@@ -186,7 +194,11 @@ export function topicsForSurface({
   }
   if (taskPickerOpen && (routeName === "new" || routeName === "sessions"))
     topics.add("tasks");
-  if (newSessionScheduleOpen || newSessionSchedulesListed)
+  if (
+    newSessionScheduleOpen ||
+    newSessionSchedulesListed ||
+    scheduleChangeCardVisible
+  )
     topics.add("projects");
   if (newSessionScheduleOpen) topics.add("tasks");
   // The settings BROWSER lists sections without reading any of them, so the
@@ -199,12 +211,14 @@ export function topicsForSurface({
     composerSkillsVisible
   )
     topics.add("skills");
-  // The Agents section and new-session page offer definitions. Each subscribe
-  // resolves the library, so the Sessions inbox does not hold this topic.
+  // The Agents section and new-session page offer definitions, and a shown
+  // Schedule change card reads their runtime defaults. Each subscribe resolves
+  // the library, so the Sessions inbox does not hold this topic.
   if (
     (routeName === "settings" && settingsSection === "agents") ||
     routeName === "new" ||
-    newSessionScheduleOpen
+    newSessionScheduleOpen ||
+    scheduleChangeCardVisible
   )
     topics.add("agents");
   // Usage supplies account meters and Settings slots' Automatic previews.

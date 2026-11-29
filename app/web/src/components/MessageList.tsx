@@ -45,6 +45,7 @@ import { peerPromptToolRowsOf } from "@assistant/shared/toolCards";
 import {
   AssistantMessage,
   canRenderAssistantMessage,
+  type ScheduleCardHost,
   type ChatToolCommentTarget,
 } from "./AssistantMessage.tsx";
 import type { TranscriptViewPrefs } from "./transcriptView.ts";
@@ -845,7 +846,7 @@ function promptOriginLabel(origin: DisplayMessage["promptOrigin"]): string {
   return origin.source ? `System prompt · ${origin.source}` : "System prompt";
 }
 
-interface Props {
+interface Props extends ScheduleCardHost {
   sessionId: string | undefined;
   messages: DisplayMessage[];
   /**
@@ -1007,7 +1008,7 @@ interface Props {
   forkBoundary?: { parentTitle: string; onOpen: () => void } | undefined;
 }
 
-interface MessageRowProps {
+interface MessageRowProps extends ScheduleCardHost {
   message: DisplayMessage;
   sessionId: string | undefined;
   focusKey?: string | undefined;
@@ -1111,6 +1112,18 @@ function isSideActivityMessage(message: DisplayMessage): boolean {
   );
 }
 
+/**
+ * Whether a row draws a Schedule change card. Only such a row gets the card's
+ * host lists (`ScheduleCardHost`): every other row keeps `undefined` there, so
+ * a new list redraws the card's row and leaves the rest of the transcript be.
+ */
+function drawsScheduleChangeCard(message: DisplayMessage): boolean {
+  return message.blocks.some(
+    (block) =>
+      block.kind === "approval" && block.approval.kind === "scheduleChange",
+  );
+}
+
 const MessageRow = memo(function MessageRow({
   message,
   sessionId,
@@ -1140,6 +1153,10 @@ const MessageRow = memo(function MessageRow({
   approvalGrants,
   onRevokeApprovalGrant,
   accountModels,
+  accountModelsState,
+  onRetryAccountModels,
+  agentLibrary,
+  projectNames,
   onChoosePullRequestTask,
   onPullRequestCardAction,
   pendingQuestions,
@@ -1230,6 +1247,11 @@ const MessageRow = memo(function MessageRow({
           approvalGrants={approvalGrants}
           onRevokeApprovalGrant={onRevokeApprovalGrant}
           accountModels={accountModels}
+          accountModelsState={accountModelsState}
+          onRetryAccountModels={onRetryAccountModels}
+          agentLibrary={agentLibrary}
+          projectNames={projectNames}
+          onOpenSchedule={onOpenSchedule}
           onChoosePullRequestTask={onChoosePullRequestTask}
           onPullRequestCardAction={onPullRequestCardAction}
           sessionBusy={sessionStreaming}
@@ -1327,6 +1349,10 @@ export function MessageList({
   approvalGrants,
   onRevokeApprovalGrant,
   accountModels,
+  accountModelsState,
+  onRetryAccountModels,
+  agentLibrary,
+  projectNames,
   onChoosePullRequestTask,
   onPullRequestCardAction,
   pendingQuestions,
@@ -2046,6 +2072,14 @@ export function MessageList({
                   approvalGrants={approvalGrants}
                   onRevokeApprovalGrant={onRevokeApprovalGrant}
                   accountModels={accountModels}
+                  {...(drawsScheduleChangeCard(m)
+                    ? {
+                        accountModelsState,
+                        onRetryAccountModels,
+                        agentLibrary,
+                        projectNames,
+                      }
+                    : {})}
                   onChoosePullRequestTask={onChoosePullRequestTask}
                   onPullRequestCardAction={onPullRequestCardAction}
                   pendingQuestions={pendingQuestions}

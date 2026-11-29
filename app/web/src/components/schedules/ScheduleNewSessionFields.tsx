@@ -22,9 +22,8 @@ import {
 } from "../ui/select.tsx";
 import { ErrorNote } from "../common/load.tsx";
 import {
+  definitionRuntimeDefaults,
   RuntimeEditor,
-  type RuntimeDefinitionDefaults,
-  type RuntimeModelsState,
 } from "../common/RuntimeEditor.tsx";
 import { AGENT_TYPE_DISPLAY } from "../agentTypeDisplay.ts";
 import { dataOf, errorOf, type LoadState } from "../../lib/loadState.ts";
@@ -114,8 +113,9 @@ interface Props {
   /** Ordered for picking (`orderProjectsByActivity`). */
   projects: readonly ProjectSummary[];
   tasks: readonly TaskSummary[];
-  accountModels: readonly AccountModelOption[];
-  accountModelsState: RuntimeModelsState;
+  /** Every account's models, as the list read stands. */
+  accountModelsState: LoadState<readonly AccountModelOption[]>;
+  onRetryAccountModels?: (() => void) | undefined;
 }
 
 /**
@@ -137,8 +137,8 @@ export function ScheduleNewSessionFields({
   agentLibrary,
   projects,
   tasks,
-  accountModels,
   accountModelsState,
+  onRetryAccountModels,
 }: Props) {
   const ids = useId();
   const library = dataOf(agentLibrary);
@@ -181,34 +181,9 @@ export function ScheduleNewSessionFields({
       ? tasks.find((task) => task.id === scope.taskId)
       : undefined;
 
-  const runtimeSummary =
+  const definition =
     scope.agent !== undefined
-      ? agentRuntimeOf(library, scope.agent)
-      : undefined;
-  const listed = runtimeSummary?.models ?? [];
-  const definition: RuntimeDefinitionDefaults | undefined =
-    scope.agent !== undefined
-      ? {
-          agent: scope.agent,
-          model:
-            runtimeSummary && runtimeSummary.problem === undefined
-              ? {
-                  provider: runtimeSummary.provider,
-                  modelId: runtimeSummary.modelId,
-                }
-              : undefined,
-          thinkingLevel:
-            runtimeSummary && runtimeSummary.problem === undefined
-              ? runtimeSummary.thinkingLevel
-              : undefined,
-          isOutside: (model) =>
-            runtimeSummary !== undefined &&
-            !listed.some(
-              (item) =>
-                item.provider === model.provider &&
-                item.modelId === model.modelId,
-            ),
-        }
+      ? definitionRuntimeDefaults(library, scope.agent)
       : undefined;
 
   const section = "flex flex-col gap-2";
@@ -338,8 +313,8 @@ export function ScheduleNewSessionFields({
         </h2>
         <RuntimeEditor
           mode="schedule"
-          models={accountModels}
           modelsState={accountModelsState}
+          onRetryModels={onRetryAccountModels}
           value={runtime}
           definition={definition}
           onChange={onRuntime}

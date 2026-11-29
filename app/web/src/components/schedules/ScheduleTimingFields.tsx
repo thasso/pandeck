@@ -57,20 +57,26 @@ function withScheduleKind(
  * @component ScheduleTimingFields
  * @purpose Edit a Schedule's timing in its own wall time (`docs/schedules.md`,
  *   Timing): kind, date or days, time, and the repeat window.
- * @useWhen The Schedule detail's Timing section.
+ * @useWhen The Schedule detail's Timing section, and each editable row of a
+ *   Schedule change card.
  * @intent Controlled and zone-free: the zone is fixed at creation and shown
  *   read-only by the page (R2). The page renders why a changed value cannot
  *   be saved and passes that note's id as `describedBy`, so the group is
- *   announced invalid together with its reason (AC8).
+ *   announced invalid together with its reason (AC8). `idPrefix` namespaces
+ *   every id, so several editors (one per Schedule change card row) can share
+ *   a page; the fieldset is labelled by the element whose id IS the prefix.
  */
 export function ScheduleTimingFields({
   value,
   invalid,
   describedBy,
+  idPrefix = "schedule-timing",
   onChange,
 }: {
   value: ScheduleTimingInput;
   invalid: boolean;
+  /** The heading's id and the prefix of every control id. */
+  idPrefix?: string | undefined;
   /** The id of the page's note saying why the value is invalid. */
   describedBy?: string | undefined;
   onChange: (next: ScheduleTimingInput) => void;
@@ -78,15 +84,15 @@ export function ScheduleTimingFields({
   const field = "flex flex-col gap-1.5";
   return (
     <fieldset
-      aria-labelledby="schedule-timing"
+      aria-labelledby={idPrefix}
       aria-invalid={invalid || undefined}
       aria-describedby={describedBy}
       className="grid grid-cols-1 gap-3 sm:grid-cols-2"
     >
       <div className={field}>
-        <Label htmlFor="schedule-timing-kind">Repeats</Label>
+        <Label htmlFor={`${idPrefix}-kind`}>Repeats</Label>
         <NativeSelect
-          id="schedule-timing-kind"
+          id={`${idPrefix}-kind`}
           value={value.kind}
           onChange={(event) =>
             onChange(withScheduleKind(value, event.target.value as Kind))
@@ -101,9 +107,9 @@ export function ScheduleTimingFields({
       </div>
       {value.kind === "once" ? (
         <div className={field}>
-          <Label htmlFor="schedule-timing-date">Date</Label>
+          <Label htmlFor={`${idPrefix}-date`}>Date</Label>
           <Input
-            id="schedule-timing-date"
+            id={`${idPrefix}-date`}
             type="date"
             value={value.date}
             onChange={(event) =>
@@ -113,9 +119,9 @@ export function ScheduleTimingFields({
         </div>
       ) : null}
       <div className={field}>
-        <Label htmlFor="schedule-timing-time">Time</Label>
+        <Label htmlFor={`${idPrefix}-time`}>Time</Label>
         <Input
-          id="schedule-timing-time"
+          id={`${idPrefix}-time`}
           type="time"
           value={value.time}
           onChange={(event) => onChange({ ...value, time: event.target.value })}
@@ -123,9 +129,9 @@ export function ScheduleTimingFields({
       </div>
       {value.kind === "weekly" ? (
         <div className={`${field} sm:col-span-2`}>
-          <Label id="schedule-timing-days">Days</Label>
+          <Label id={`${idPrefix}-days`}>Days</Label>
           <ToggleGroup
-            aria-labelledby="schedule-timing-days"
+            aria-labelledby={`${idPrefix}-days`}
             multiple
             size="sm"
             variant="outline"
@@ -149,9 +155,9 @@ export function ScheduleTimingFields({
       ) : null}
       {value.kind === "monthly" ? (
         <div className={field}>
-          <Label htmlFor="schedule-timing-day">Day of month</Label>
+          <Label htmlFor={`${idPrefix}-day`}>Day of month</Label>
           <Input
-            id="schedule-timing-day"
+            id={`${idPrefix}-day`}
             type="number"
             min={1}
             max={31}
@@ -173,9 +179,9 @@ export function ScheduleTimingFields({
       {value.kind !== "once" ? (
         <>
           <div className={field}>
-            <Label htmlFor="schedule-timing-starts">Starts on</Label>
+            <Label htmlFor={`${idPrefix}-starts`}>Starts on</Label>
             <Input
-              id="schedule-timing-starts"
+              id={`${idPrefix}-starts`}
               type="date"
               value={value.startsOn ?? ""}
               onChange={(event) => {
@@ -189,9 +195,9 @@ export function ScheduleTimingFields({
             />
           </div>
           <div className={field}>
-            <Label htmlFor="schedule-timing-ends">Ends on</Label>
+            <Label htmlFor={`${idPrefix}-ends`}>Ends on</Label>
             <Input
-              id="schedule-timing-ends"
+              id={`${idPrefix}-ends`}
               type="date"
               value={value.endsOn ?? ""}
               onChange={(event) => {

@@ -28,6 +28,31 @@ describe("topicsForSurface", () => {
     ]);
   });
 
+  it("a visible Schedule change card holds the Projects and agent definitions it reads, and nothing else", () => {
+    // A side-panel chat over another main route: nothing else holds either.
+    const base = {
+      sidebarVisible: false,
+      sidebarSection: "settings",
+      routeName: "schedules",
+    } as const;
+    // The card is the only reason: without it, neither topic is held, so a
+    // card that leaves the screen releases both.
+    expect(domainTopics(base)).toEqual([]);
+    // Projects name new-session target lines. Agents too, which the first
+    // version of this expectation left out: a row's `runtimePreview` names only
+    // the model that runs now, so a cleared override's real default and the
+    // definition's model list (the outside mark) come from the agent library.
+    expect(
+      domainTopics({
+        ...base,
+        scheduleChangeCardVisible: true,
+      } as TopicSurface).sort(),
+    ).toEqual(["agents", "projects"]);
+    expect(domainTopics({ ...base, scheduleChangeCardVisible: false })).toEqual(
+      [],
+    );
+  });
+
   it("holds the session list and the Schedules on every surface", () => {
     expect(
       topicsForSurface({

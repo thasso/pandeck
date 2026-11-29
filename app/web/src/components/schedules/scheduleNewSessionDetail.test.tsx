@@ -19,7 +19,7 @@ import {
   type ScheduleNewSessionTarget,
   type ScheduleSummary,
 } from "@assistant/shared/schedules";
-import { failed, ready, type LoadState } from "../../lib/loadState.ts";
+import { failed, loading, ready, type LoadState } from "../../lib/loadState.ts";
 import { ScheduleDetailPage } from "./ScheduleDetailPage.tsx";
 import { SchedulesPage } from "./SchedulesPage.tsx";
 
@@ -170,18 +170,13 @@ function newSession(
   };
 }
 
-type ModelsState =
-  | { status: "loading" }
-  | { status: "error"; error: string; onRetry: () => void }
-  | { status: "ready" };
-
 function renderDetail(
   schedule: ScheduleSummary,
   options: {
     onSave?: (id: string, patch: unknown) => void;
     mutations?: Record<string, LoadState<true>>;
-    accountModels?: AccountModelOption[];
-    accountModelsState?: ModelsState;
+    accountModelsState?: LoadState<readonly AccountModelOption[]>;
+    onRetryAccountModels?: () => void;
   } = {},
 ) {
   act(() =>
@@ -210,8 +205,8 @@ function renderDetail(
         agentLibrary={ready(library)}
         projects={projects}
         tasks={tasks}
-        accountModels={options.accountModels ?? models}
-        accountModelsState={options.accountModelsState ?? { status: "ready" }}
+        accountModelsState={options.accountModelsState ?? ready(models)}
+        onRetryAccountModels={options.onRetryAccountModels}
       />,
     ),
   );
@@ -515,8 +510,7 @@ describe("the Runtime section (S1, D11)", () => {
 describe("the Runtime section's model list states", () => {
   it("a list still loading never says No models available", async () => {
     renderDetail(newSession(), {
-      accountModels: [],
-      accountModelsState: { status: "loading" },
+      accountModelsState: loading(),
     });
     await act(async () => buttonIn(group("Model"), "Model").click());
     expect(text()).not.toContain("No models available");
@@ -526,8 +520,8 @@ describe("the Runtime section's model list states", () => {
   it("a failed list read says so on the section, with Retry", () => {
     const onRetry = vi.fn();
     renderDetail(newSession(), {
-      accountModels: [],
-      accountModelsState: { status: "error", error: "boom", onRetry },
+      accountModelsState: failed("boom"),
+      onRetryAccountModels: onRetry,
     });
     expect(text()).toContain("Credential profiles are unavailable: boom");
     act(() => buttonIn(document.body, "Retry").click());

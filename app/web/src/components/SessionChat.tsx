@@ -3,10 +3,13 @@ import {
   lazy,
   Profiler,
   Suspense,
+  useEffect,
+  useMemo,
   type ComponentProps,
   type ReactNode,
 } from "react";
 import type { SessionChatModel } from "../hooks/useSessionChat.tsx";
+import { newSessionScheduleCardShown } from "../lib/approvalCards.ts";
 import { recordRender } from "../lib/perfStats.ts";
 import { ErrorNote, Skeleton } from "./common/load.tsx";
 import { Composer } from "./Composer.tsx";
@@ -90,6 +93,7 @@ export function SessionChat({
   pendingPanel,
   dockLead,
   emptySurface,
+  onScheduleChangeCardShown,
 }: {
   chat: SessionChatModel;
   /** Composer props only this host has; they win over the model's. */
@@ -105,7 +109,26 @@ export function SessionChat({
   /** A line above the composer, in the dock. */
   dockLead?: ReactNode;
   emptySurface?: ReactNode;
+  /**
+   * Told `true` while this chat DRAWS a new-session Schedule change card,
+   * pending or resolved, and `false` once it stops (the card leaves, the
+   * transcript gives way, or the chat unmounts). A host whose chat is hidden
+   * while mounted passes nothing.
+   */
+  onScheduleChangeCardShown?: ((shown: boolean) => void) | undefined;
 }) {
+  const messages = transcript?.messages ?? chat.transcript.messages;
+  const scheduleCardInMessages = useMemo(
+    () => newSessionScheduleCardShown(messages),
+    [messages],
+  );
+  const scheduleCardShown =
+    !pendingPanel && showTranscript && scheduleCardInMessages;
+  useEffect(() => {
+    if (!scheduleCardShown || !onScheduleChangeCardShown) return;
+    onScheduleChangeCardShown(true);
+    return () => onScheduleChangeCardShown(false);
+  }, [scheduleCardShown, onScheduleChangeCardShown]);
   const composerEl = (
     <>
       {chat.worktreeMissing ? (

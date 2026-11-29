@@ -475,7 +475,8 @@ compaction the session that wrote it may no longer know why ("check CI for PR
     agent default" clears it (the model with its pin). A selected model no
     account offers stays shown by its stored id, never offered. A list still
     loading says so rather than "No models available"; a failed read shows on
-    the section with Retry.
+    the section with Retry. The list arrives as one `LoadState` whose data is
+    the app's account-model array; Retry is a separate callback.
   - D11 shows exactly what is saved: definition → definition and persona →
     persona keep the runtime and its pin, persona → definition resets every
     field to the agent default, and definition → persona prefills the stored
@@ -485,6 +486,41 @@ compaction the session that wrote it may no longer know why ("check CI for PR
     runtime to the server's identical D11 derivation.
   - Refusals, the developer-target refusal and the stale-kind refusal included,
     render on the page as "Couldn't save: {reason}", keeping the draft.
+- **Schedule change card** (`components/ScheduleChangeApprovalBody.tsx`, inside
+  `ApprovalCard`): one region per row, named by the Schedule, with its operation
+  (Create, Change, Switch on, Switch off, Delete), its target (the new-session
+  line, or the target session's title; "Deleted session" when it is gone) and
+  its next three occurrences. An update lists each field it sets, plus each
+  edited one, as Name, Prompt, Timing or Target with the old value struck and
+  the new one beside it. While the card is pending, create and update rows edit
+  the prompt, the timing (`ScheduleTimingFields` with ids namespaced per row)
+  and, for a new-session target, the runtime through the same `RuntimeEditor`; a
+  new-session row always shows one runtime line (model · effort · account,
+  "Automatic" without a pin), "Requires enterprise" shows when the card's source
+  requires it. Nothing edits kind, Agent, Project or Task, and no row is
+  skipped. A definition's default and listed models come from the agent library,
+  so clearing an override shows the real default and a newly picked model is
+  judged against the definition; until the library holds the definition, the
+  row's `runtimePreview` stands in for the fields it did not override. Approve
+  sends `ScheduleChangeResolutionEdits` with only the groups the user set: an
+  untouched card sends none, a timing carries no zone, and a runtime is the
+  whole replacement. Edits survive a refused approval, which keeps the card
+  pending with its reason. Once resolved the card is read-only: each written
+  Schedule's name links to its detail, and a row's own failure shows verbatim in
+  that row.
+  - In a chat (main pane or side panel) the card gets the app's model-list read
+    as a `LoadState` with its retry, the agent library, Project names and the
+    Schedule opener through `SessionChatHost` → `MessageList` →
+    `AssistantMessage`. `MessageList` hands these only to a row that draws a
+    Schedule change card, and the Project names are keyed on their content, so a
+    new list redraws that row alone and an unchanged one redraws nothing.
+  - A chat on screen that draws a card with a new-session target, pending or
+    resolved, reports it to the app (`SessionChat`'s
+    `onScheduleChangeCardShown`; a hidden panel tab reports nothing). While any
+    does, the main connection holds `projects` and `agents`
+    (`scheduleChangeCardVisible` in `lib/broadcastTopics.ts`): the target line
+    names the Project, and the runtime preview does not carry the definition's
+    defaults or model list. An other-session target holds neither.
 - **Session inspector:** the session's Schedules with an on/off switch each. A
   session a Schedule started leads its Details with "Started by Schedule
   {name}", the name linked to the detail (the Schedule's id when no summary is
@@ -797,9 +833,10 @@ Phase 3 ([Task-1501](pa://task/1501)), in progress:
   runtime per row, checked for shape at the wire. `approvalGrantKeys` gives
   `schedule` only for a card whose rows are all grant rows, so a card-always row
   is never covered and its card offers no "Approve for session". The `schedule`
-  grant is listed with its agreed label and coverage. The web card shows its
-  title and summary without a body. No executor is registered and nothing raises
-  the card yet.
+  grant is listed with its agreed label and coverage. The web card renders its
+  rows (Web, "Schedule change card"), in chat too, where the transcript hands it
+  the model-list state, agent library, Project names and Schedule opener and the
+  card on screen holds the `projects` and `agents` topics.
 - `settleApprovedRuntime` (`app/server/src/approvedRuntime.ts`), extracted from
   the spawn card's approve-time check, proves an approved account, model and
   effort on exactly that account: enabled, enterprise when required, serving the

@@ -1,8 +1,10 @@
 import { useMemo } from "react";
-import type {
-  AccountModelOption,
-  ModelOption,
-  ThinkingLevel,
+import {
+  agentRuntimeOf,
+  type AccountModelOption,
+  type EntryLibraryList,
+  type ModelOption,
+  type ThinkingLevel,
 } from "@assistant/shared";
 import type { ScheduleRuntimeOverrides } from "@assistant/shared/schedules";
 import { Button } from "../ui/button.tsx";
@@ -17,14 +19,10 @@ import {
   slotModelOptions,
   type SlotModelOption,
 } from "../../lib/credentialProfiles.ts";
+import { dataOf, errorOf, type LoadState } from "../../lib/loadState.ts";
 
 const NOT_LOADED_TITLE = "Thinking needs the model list, which is not loaded";
-
-/** Whether the account/model list has answered. */
-export type RuntimeModelsState =
-  | { status: "loading" }
-  | { status: "error"; error: string; onRetry?: (() => void) | undefined }
-  | { status: "ready" };
+const NO_MODELS: readonly AccountModelOption[] = [];
 
 /**
  * The agent definition a new-session runtime falls back to: its default model
@@ -38,6 +36,33 @@ export interface RuntimeDefinitionDefaults {
   thinkingLevel?: ThinkingLevel | undefined;
   /** Whether an explicit model is one the definition does not list. */
   isOutside: (model: { provider: string; modelId: string }) => boolean;
+}
+
+/**
+ * A definition's defaults and listed models as the agent library holds them
+ * (`agentRuntimes`). Until its runtime is read the default is unknown and no
+ * model counts as outside it; a runtime with a problem has no default.
+ */
+export function definitionRuntimeDefaults(
+  library: EntryLibraryList | undefined,
+  agent: string,
+): RuntimeDefinitionDefaults {
+  const summary = agentRuntimeOf(library, agent);
+  const usable = summary && summary.problem === undefined ? summary : undefined;
+  const listed = summary?.models ?? [];
+  return {
+    agent,
+    model: usable
+      ? { provider: usable.provider, modelId: usable.modelId }
+      : undefined,
+    thinkingLevel: usable?.thinkingLevel,
+    isOutside: (model) =>
+      summary !== undefined &&
+      !listed.some(
+        (item) =>
+          item.provider === model.provider && item.modelId === model.modelId,
+      ),
+  };
 }
 
 type SpawnProps = {
@@ -55,9 +80,13 @@ type SpawnProps = {
 
 type ScheduleProps = {
   mode: "schedule";
-  /** Every enabled and disabled account's models. */
-  models: readonly AccountModelOption[];
-  modelsState: RuntimeModelsState;
+  /**
+   * Every enabled and disabled account's models, as the list read stands. An
+   * unanswered read (idle or loading) is never drawn as an empty list.
+   */
+  modelsState: LoadState<readonly AccountModelOption[]>;
+  /** Read the list again after it failed. */
+  onRetryModels?: (() => void) | undefined;
   value: ScheduleRuntimeOverrides;
   /** A definition target's defaults; absent for a persona target. */
   definition?: RuntimeDefinitionDefaults | undefined;
@@ -118,13 +147,14 @@ function withoutModel(
 }
 
 function ScheduleRuntime({
-  models,
   modelsState,
+  onRetryModels,
   value,
   definition,
   modelName,
   onChange,
 }: ScheduleProps) {
+  const models = dataOf(modelsState) ?? NO_MODELS;
   const options = useMemo(() => slotModelOptions([...models]), [models]);
   const explicit =
     value.provider !== undefined && value.modelId !== undefined
@@ -154,7 +184,9 @@ function ScheduleRuntime({
           option.id === effective.modelId,
       ))
     : undefined;
-  const loading = modelsState.status === "loading";
+  const loading =
+    modelsState.status === "loading" || modelsState.status === "idle";
+  const error = errorOf(modelsState);
   const mark = (set: boolean, outside = false) =>
     definition ? (
       <span className="text-xs text-muted-foreground">
@@ -251,10 +283,10 @@ function ScheduleRuntime({
             })
           : null}
       </div>
-      {modelsState.status === "error" ? (
+      {error !== undefined ? (
         <ErrorNote
-          message={`Credential profiles are unavailable: ${modelsState.error}`}
-          onRetry={modelsState.onRetry}
+          message={`Credential profiles are unavailable: ${error}`}
+          onRetry={onRetryModels}
         />
       ) : null}
     </div>

@@ -4,7 +4,6 @@ import {
   runtimeAccountChoices,
   sessionRuntimeControl,
 } from "./lib/sessionRuntimeControl.ts";
-import type { RuntimeModelsState } from "./components/common/RuntimeEditor.tsx";
 import {
   lazy,
   startTransition,
@@ -30,6 +29,7 @@ import {
 } from "lucide-react";
 import {
   ACCOUNT_KINDS,
+  type AccountModelOption,
   type AccountPickPreviewResult,
   accountServesModel,
   type AgentType,
@@ -221,6 +221,7 @@ import {
   loading,
   ready,
   refreshing,
+  type LoadState,
 } from "./lib/loadState.ts";
 import { fetchWorktreeChanges, worktreeForTask } from "./lib/worktrees.ts";
 import { useFetchState, useReloadOnToken } from "./hooks/useFetchState.ts";
@@ -953,27 +954,29 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   const guidedSetup = state.onboarding === "setup";
   // Settings configures agents as account/model combinations, so its pickers
   // list every enabled account's models rather than the default account's.
-  // A new-session Schedule's runtime editor: the account/model list's state.
-  const scheduleModelsState = useMemo<RuntimeModelsState>(() => {
-    const error = errorOf(credentialProfileFetch.state);
-    if (error)
-      return {
-        status: "error",
-        error,
-        onRetry: credentialProfileFetch.reload,
-      };
-    return credentialProfileProjection !== undefined
-      ? { status: "ready" }
-      : { status: "loading" };
-  }, [
-    credentialProfileFetch.state,
-    credentialProfileFetch.reload,
-    credentialProfileProjection,
-  ]);
   const settingsAccountModels = useMemo(
     () => accountModelOptions(credentialProfiles, credentialProfileModels),
     [credentialProfiles, credentialProfileModels],
   );
+  // A new-session Schedule's runtime editor: the account/model list as its
+  // read stands. The data is `settingsAccountModels` itself, once answered;
+  // the retry is `credentialProfileFetch.reload`, passed beside it.
+  const scheduleModelsState = useMemo<
+    LoadState<readonly AccountModelOption[]>
+  >(() => {
+    const answered = credentialProfileProjection !== undefined;
+    const error = errorOf(credentialProfileFetch.state);
+    if (error !== undefined)
+      return failed(error, answered ? settingsAccountModels : undefined);
+    if (!answered) return loading();
+    return credentialProfileFetch.state.status === "refreshing"
+      ? refreshing(settingsAccountModels)
+      : ready(settingsAccountModels);
+  }, [
+    credentialProfileFetch.state,
+    credentialProfileProjection,
+    settingsAccountModels,
+  ]);
 
   // The new session's account: null is Automatic (the server's account router
   // picks one at the first send), a string an explicit pick. Both it and
@@ -1424,6 +1427,18 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   const newSessionSchedulesListed =
     route.name === "schedules" &&
     state.schedules.some((item) => item.target.kind === "newSession");
+  // How many chats on screen (the main one and the side panel's) DRAW a
+  // new-session Schedule change card, pending or resolved. Each reports from
+  // its own render (`SessionChat`), so a hidden panel or a session not shown
+  // holds nothing, and the main connection holds the Projects and agent
+  // library every such card reads (a panel's connection holds neither).
+  const [scheduleCardChats, setScheduleCardChats] = useState(0);
+  const reportScheduleChangeCard = useCallback(
+    (shown: boolean) =>
+      setScheduleCardChats((count) => count + (shown ? 1 : -1)),
+    [],
+  );
+  const scheduleChangeCardVisible = scheduleCardChats > 0;
   const activeTopics = useMemo(
     () =>
       topicsForSurface({
@@ -1443,6 +1458,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         settingsSection: route.name === "settings" ? route.section : undefined,
         newSessionScheduleOpen,
         newSessionSchedulesListed,
+        scheduleChangeCardVisible,
         sessionInspectorVisible:
           inspectorOpen &&
           (mobileLayout
@@ -1513,6 +1529,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       backgroundLedgeOpen,
       newSessionScheduleOpen,
       newSessionSchedulesListed,
+      scheduleChangeCardVisible,
     ],
   );
   useEffect(() => {
@@ -2870,6 +2887,15 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   const projects = useMemo(
     () => state.projectList?.projects ?? [],
     [state.projectList],
+  );
+  // A Schedule change card's target lines name Projects. Keyed on the names
+  // themselves: a Project broadcast that renames nothing keeps the card's row.
+  const projectNamesKey = JSON.stringify(
+    projects.map((project) => [project.id, project.name]),
+  );
+  const projectNames = useMemo<Readonly<Record<string, string>>>(
+    () => Object.fromEntries(JSON.parse(projectNamesKey) as [string, string][]),
+    [projectNamesKey],
   );
   const projectsLoaded = state.projectList !== null;
   /**
@@ -5763,6 +5789,11 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       workflowCards: state.workflowCards,
       view: transcriptView,
       accountModels: settingsAccountModels,
+      accountModelsState: scheduleModelsState,
+      onRetryAccountModels: credentialProfileFetch.reload,
+      agentLibrary: state.agentLibrary,
+      projectNames,
+      onScheduleChangeCardShown: reportScheduleChangeCard,
       taskLiveSource,
       credentialProfiles,
       describeSession: describeSpawnedSession,
@@ -5782,6 +5813,11 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       state.workflowCards,
       transcriptView,
       settingsAccountModels,
+      scheduleModelsState,
+      credentialProfileFetch.reload,
+      state.agentLibrary,
+      projectNames,
+      reportScheduleChangeCard,
       taskLiveSource,
       credentialProfiles,
       describeSpawnedSession,
@@ -6660,6 +6696,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     <SessionChat
       chat={chat}
       showTranscript={displayHasMessages || transcriptOnlyHasOlderMessages}
+      onScheduleChangeCardShown={reportScheduleChangeCard}
       pendingPanel={
         showPendingSessionPanel ? (
           routeSessionFailure ? (
@@ -7787,8 +7824,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                           agentLibrary={state.agentLibrary}
                           projects={orderedPickerProjects}
                           tasks={backlogTasks}
-                          accountModels={settingsAccountModels}
                           accountModelsState={scheduleModelsState}
+                          onRetryAccountModels={credentialProfileFetch.reload}
                         />
                       ) : browserScreen ? null : (
                         <SchedulesPage

@@ -35,6 +35,7 @@ import {
   dataOf,
   errorOf,
   isPending,
+  loading,
   type LoadState,
 } from "../../lib/loadState.ts";
 import {
@@ -59,7 +60,6 @@ import {
   newSessionDraftView,
   ScheduleNewSessionFields,
 } from "./ScheduleNewSessionFields.tsx";
-import type { RuntimeModelsState } from "../common/RuntimeEditor.tsx";
 import { useOnScreen } from "../shell/onScreen.tsx";
 import { openInApp } from "./scheduleLinks.ts";
 import {
@@ -111,7 +111,7 @@ function NotFound({ onOpen }: { onOpen: (path: string) => void }) {
 
 const NONE: readonly never[] = [];
 const NOT_READ: LoadState<EntryLibraryList> = { status: "idle" };
-const MODELS_LOADING: RuntimeModelsState = { status: "loading" };
+const MODELS_LOADING: LoadState<readonly AccountModelOption[]> = loading();
 
 function timingInput(schedule: ScheduleSummary): ScheduleTimingInput {
   const { timeZone: _zone, ...input } = schedule.timing;
@@ -156,8 +156,9 @@ interface Props {
   agentLibrary?: LoadState<EntryLibraryList>;
   projects?: readonly ProjectSummary[];
   tasks?: readonly TaskSummary[];
-  accountModels?: readonly AccountModelOption[];
-  accountModelsState?: RuntimeModelsState;
+  /** Every account's models, as the list read stands. */
+  accountModelsState?: LoadState<readonly AccountModelOption[]>;
+  onRetryAccountModels?: (() => void) | undefined;
 }
 
 /**
@@ -201,8 +202,8 @@ export function ScheduleDetailPage({
   agentLibrary = NOT_READ,
   projects = NONE,
   tasks = NONE,
-  accountModels = NONE,
   accountModelsState = MODELS_LOADING,
+  onRetryAccountModels,
 }: Props) {
   const [draft, setDraft] = useState<ScheduleUserPatch>({});
   const [deleting, setDeleting] = useState<ScheduleDeleteTarget | null>(null);
@@ -505,8 +506,8 @@ export function ScheduleDetailPage({
               agentLibrary={agentLibrary}
               projects={projects}
               tasks={tasks}
-              accountModels={accountModels}
               accountModelsState={accountModelsState}
+              onRetryAccountModels={onRetryAccountModels}
             />
           ) : null}
 

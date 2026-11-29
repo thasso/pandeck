@@ -46,6 +46,7 @@ import type {
   ApprovalDecision,
   ApprovalGrant,
   ApprovalResolutionEdits,
+  EntryLibraryList,
   ForgejoPullRequestApprovalBody,
   ForgejoReleaseApprovalBody,
   GitTagApprovalBody,
@@ -76,6 +77,13 @@ import {
 } from "./CommitCard.tsx";
 import { ConfluencePageApprovalBody } from "./ConfluencePageApprovalBody.tsx";
 import { JiraIssueApprovalBody } from "./JiraIssueApprovalBody.tsx";
+import {
+  ScheduleChangeApprovalBody,
+  scheduleChangeResolutionEdits,
+  type ScheduleEditsByRow,
+  type ScheduleRowEdit,
+} from "./ScheduleChangeApprovalBody.tsx";
+import { loading, type LoadState } from "../lib/loadState.ts";
 import {
   formatPaObjectLink,
   type PaObjectLinkResolution,
@@ -1344,6 +1352,7 @@ function ProjectCreateBody({ body }: { body: ProjectCreateApprovalBody }) {
 function Body({
   approval,
   spawn,
+  schedule,
   onDecide,
   settingsInput,
   grantsRequest,
@@ -1364,6 +1373,17 @@ function Body({
     edits: SpawnEdits;
     onEdit: (rowId: string, patch: SpawnRowEdit) => void;
     onOpenSession?: ((id: string) => void) | undefined;
+  };
+  /** A Schedule change card's rows, edited until Approve. */
+  schedule: {
+    editable: boolean;
+    edits: ScheduleEditsByRow;
+    onEdit: (rowId: string, patch: ScheduleRowEdit) => void;
+    modelsState: LoadState<readonly AccountModelOption[]>;
+    onRetryModels?: (() => void) | undefined;
+    agentLibrary?: LoadState<EntryLibraryList> | undefined;
+    projectNames?: Readonly<Record<string, string>> | undefined;
+    onOpenSchedule?: ((id: string) => void) | undefined;
   };
   /** A grant request card's selection, edited until Approve. */
   grantsRequest: {
@@ -1427,9 +1447,14 @@ function Body({
     return <ManagedCommitOverrideBody body={b} />;
   if (b.kind === "settingsInput")
     return <SettingsInputApprovalBody body={b} {...settingsInput} />;
-  // No body of its own yet: the shared chrome (title, summary, decision)
-  // carries the card. Nothing proposes one until the body exists.
-  if (b.kind === "scheduleChange") return null;
+  if (b.kind === "scheduleChange")
+    return (
+      <ScheduleChangeApprovalBody
+        approvalId={approval.id}
+        body={b}
+        {...schedule}
+      />
+    );
   if (b.kind === "approvalGrantsRequest")
     return (
       <ApprovalGrantsRequestBody
@@ -1494,6 +1519,8 @@ function InheritedGrantsNote({
   );
 }
 
+const MODELS_UNANSWERED: LoadState<readonly AccountModelOption[]> = loading();
+
 /** Which button is waiting on the server's echo. */
 type BusyDecision = ApprovalDecision | "approvedForSession";
 
@@ -1504,6 +1531,11 @@ export function ApprovalCard({
   onRevokeGrant,
   accountModels,
   onOpenSession,
+  accountModelsState = MODELS_UNANSWERED,
+  onRetryAccountModels,
+  agentLibrary,
+  projectNames,
+  onOpenSchedule,
 }: {
   approval: ApprovalCardData;
   onResolve?:
@@ -1521,12 +1553,26 @@ export function ApprovalCard({
   /** Account/model combinations offered by an editable card's runtime pickers. */
   accountModels?: readonly AccountModelOption[] | undefined;
   onOpenSession?: ((id: string) => void) | undefined;
+  /**
+   * A Schedule change card's model list as its read stands (`data` is the
+   * same array as `accountModels`). Absent reads as not answered yet, never
+   * as an empty list.
+   */
+  accountModelsState?: LoadState<readonly AccountModelOption[]> | undefined;
+  onRetryAccountModels?: (() => void) | undefined;
+  /** The agent definitions a new-session row's runtime defaults come from. */
+  agentLibrary?: LoadState<EntryLibraryList> | undefined;
+  /** Project names for new-session target lines; a missing one shows its id. */
+  projectNames?: Readonly<Record<string, string>> | undefined;
+  /** Open a Schedule a row wrote. */
+  onOpenSchedule?: ((id: string) => void) | undefined;
 }) {
   usePerfRenderCount("ApprovalCard");
   const [busy, setBusy] = useState<null | BusyDecision>(null);
   // The stored card stays the agent's proposal: adjustments live here until
   // Approve carries them, so a reload shows what was proposed, not a half-edit.
   const [spawnEdits, setSpawnEdits] = useState<SpawnEdits>({});
+  const [scheduleEdits, setScheduleEdits] = useState<ScheduleEditsByRow>({});
   const [grantsSelection, setGrantsSelection] =
     useState<GrantsRequestSelection | null>(null);
   // ANY authoritative card echo ends the local spinner, not just one that
@@ -1558,7 +1604,9 @@ export function ApprovalCard({
       "approved",
       approval.body.kind === "approvalGrantsRequest"
         ? grantsRequestEdits(approval.body, grantsSelection)
-        : spawnResolutionEdits(spawnEdits),
+        : approval.body.kind === "scheduleChange"
+          ? scheduleChangeResolutionEdits(approval.body, scheduleEdits)
+          : spawnResolutionEdits(spawnEdits),
       decision === "approvedForSession",
       decision === "approvedForSession" && inheritable,
     );
@@ -1737,6 +1785,20 @@ export function ApprovalCard({
               [rowId]: { ...current[rowId], ...patch },
             })),
           ...(onOpenSession !== undefined ? { onOpenSession } : {}),
+        }}
+        schedule={{
+          editable: awaitingUser,
+          edits: scheduleEdits,
+          onEdit: (rowId, patch) =>
+            setScheduleEdits((current) => ({
+              ...current,
+              [rowId]: { ...current[rowId], ...patch },
+            })),
+          modelsState: accountModelsState,
+          onRetryModels: onRetryAccountModels,
+          agentLibrary,
+          projectNames,
+          onOpenSchedule,
         }}
         grantsRequest={{
           editable: awaitingUser && busy === null,
