@@ -355,6 +355,7 @@ import {
 } from "./components/PageHeader.tsx";
 import { SessionContextSections } from "./components/SessionContextSections.tsx";
 import { SessionSchedulesSection } from "./components/schedules/SessionSchedulesSection.tsx";
+import { ScheduleBacklink } from "./components/schedules/ScheduleBacklink.tsx";
 import { ScheduleHeaderChip } from "./components/schedules/ScheduleHeaderChip.tsx";
 import {
   NO_SCHEDULE_CLAIMS,
@@ -6440,6 +6441,34 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       claimInspectorControls,
     ],
   );
+  // The inspector's `Started by Schedule {name}` line, only for a session a
+  // Schedule started (`startedBySchedule`).
+  const startedByScheduleId = displaySession?.startedBySchedule?.scheduleId;
+  const sessionScheduleBacklink = useMemo(
+    () =>
+      displaySessionId && startedByScheduleId ? (
+        <ScheduleBacklink
+          sessionId={displaySessionId}
+          startedBy={{ scheduleId: startedByScheduleId }}
+          schedule={state.schedules.find(
+            (item) => item.id === startedByScheduleId,
+          )}
+          history={state.scheduleHistory[startedByScheduleId]}
+          onOpenHistory={actions.openScheduleHistory}
+          onCloseHistory={actions.closeScheduleHistory}
+          onOpen={navigateFromInspector}
+        />
+      ) : undefined,
+    [
+      displaySessionId,
+      startedByScheduleId,
+      state.schedules,
+      state.scheduleHistory,
+      actions.openScheduleHistory,
+      actions.closeScheduleHistory,
+      navigateFromInspector,
+    ],
+  );
   /**
    * A worktree file picked in the session inspector opens in the right
    * panel's Worktree tab, beside the chat, pointed at that worktree until the
@@ -7305,6 +7334,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     ) : (
       <SessionInspector
         sessionId={displayCurrentId}
+        scheduleBacklink={sessionScheduleBacklink}
         onSetPeerTurnCap={
           displaySessionListItem ? actions.setSessionPeerTurnCap : undefined
         }

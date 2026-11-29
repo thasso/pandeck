@@ -5227,6 +5227,13 @@ export interface SessionState {
    * facts.
    */
   peerPromptPeers?: PeerPromptPeerSummary[];
+  /**
+   * The new-session Schedule whose occurrence started this session, read from
+   * its `scheduled_by` link on every build. Whether that start was
+   * interrupted is derived on the client from the occurrence naming this
+   * session; it is never stored or sent (`docs/schedules.md`).
+   */
+  startedBySchedule?: { scheduleId: string };
   /** The worktree this session executes in (via its `in_worktree` link), if any. */
   worktreeId?: string;
   /**

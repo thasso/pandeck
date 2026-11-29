@@ -732,6 +732,19 @@ describe("SessionInspector layout", () => {
     expect(html).not.toContain("Bound when this session started");
   });
 
+  it("leads Details with the Schedule back-link the host builds, and draws none without one", () => {
+    const html = render({
+      ...base,
+      scheduleBacklink: <p data-testid="backlink">Started by Schedule X</p>,
+    });
+    const details = html.indexOf(">Details<");
+    const backlink = html.indexOf('data-testid="backlink"');
+    expect(details).toBeGreaterThan(-1);
+    expect(backlink).toBeGreaterThan(details);
+    expect(backlink).toBeLessThan(html.indexOf(">Project<"));
+    expect(render(base)).not.toContain("Started by Schedule");
+  });
+
   it("states a waiting child's Status in Details only while it waits", () => {
     const child = (extra: Partial<SessionListItem>) =>
       ({

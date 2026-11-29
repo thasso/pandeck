@@ -486,7 +486,18 @@ compaction the session that wrote it may no longer know why ("check CI for PR
   - Refusals, the developer-target refusal and the stale-kind refusal included,
     render on the page as "Couldn't save: {reason}", keeping the draft.
 - **Session inspector:** the session's Schedules with an on/off switch each. A
-  session a Schedule started links back to it.
+  session a Schedule started leads its Details with "Started by Schedule
+  {name}", the name linked to the detail (the Schedule's id when no summary is
+  held). Its source is the session state's `startedBySchedule: { scheduleId }`,
+  read from the `scheduled_by` link on every state build and never stored on the
+  session row; `SessionListItem` does not carry it. The line reads "Started by
+  Schedule {name} · interrupted" only when the occurrence whose `sessionId` is
+  this session is `failed` with exactly the interrupted-start reason. That
+  occurrence is the Schedule's `lastOccurrence` when it names this session;
+  otherwise the inspector holds the Schedule's history read open, shared with an
+  open detail page (the last holder to close it drops it). No interrupted flag
+  is stored or sent; any other failure, or no matching occurrence, keeps the
+  plain line.
 - **Session header:** a chip with the next occurrence of the earliest enabled
   repeating Schedule targeting the session, linked to its detail; a `once`, a
   disabled or a `done` Schedule shows none.
@@ -771,6 +782,12 @@ Phase 3 ([Task-1501](pa://task/1501)), in progress:
   as "Recovery" says, and never opens, offers or re-creates its session.
 - Deleting a session removes its `scheduled_by` link
   (`scheduleStore.unlinkDeletedSession`); the Schedule and its history stay.
+- The session state's `startedBySchedule` (`app/server/src/sessionState.ts`,
+  through `scheduleStore.scheduleIdForSession`) names the Schedule from that
+  link, and the web inspector derives its back-link and `· interrupted` from it
+  (`components/schedules/ScheduleBacklink.tsx`, `scheduleBacklinkOf` in
+  `lib/schedules.ts`). The history read is held per surface
+  (`openScheduleHistory`/`closeScheduleHistory` count holders).
 - No tool or card creates a new-session Schedule yet.
 - The `scheduleChange` card's wire shape (`ScheduleChangeApprovalBody` and
   `ScheduleChangeResolutionEdits`, `app/shared/protocol.ts`). Each row seals its

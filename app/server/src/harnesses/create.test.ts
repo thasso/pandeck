@@ -820,3 +820,55 @@ test("a lost pi claim or a failed pi row and link write discards the engine and 
     vi.restoreAllMocks();
   }
 });
+
+// --- The session state's Schedule back-link (Task-1501 M5): read from the
+// durable `scheduled_by` link on every build, never stored on the row.
+
+test("a scheduled session's state names the Schedule that started it, read from its link", async () => {
+  const { buildSessionState } = await import("../sessionState.ts");
+  const { removeLink } = await import("../db/links.ts");
+  const facts = {
+    harness: "claude-sdk",
+    agentType: "assistant",
+    kind: "assistant",
+    thinkingLevel: "low",
+  } as const;
+  const link = scheduledIds();
+  const id = `claude-backlinked-${scheduledSeq}`;
+  await createSession({
+    harness: "claude-sdk",
+    id,
+    agentType: "assistant",
+    modelId: "sonnet",
+    thinkingLevel: "low",
+    credentialProfileId: ordinaryProfileId,
+    title: "Backlinked",
+    scheduled: { admit: () => {}, link },
+  });
+  assert.deepEqual(buildSessionState(id, facts).startedBySchedule, {
+    scheduleId: link.scheduleId,
+  });
+
+  // An ordinary session names none, and carries no key at all.
+  const ordinary = `claude-unscheduled-${scheduledSeq}`;
+  await createSession({
+    harness: "claude-sdk",
+    id: ordinary,
+    agentType: "assistant",
+    modelId: "sonnet",
+    thinkingLevel: "low",
+    credentialProfileId: ordinaryProfileId,
+    title: "Ordinary",
+  });
+  assert.equal(
+    "startedBySchedule" in buildSessionState(ordinary, facts),
+    false,
+  );
+
+  // The link is the only source: once it is gone, so is the back-link.
+  removeLink({ type: "session", id }, "scheduled_by", {
+    type: "schedule",
+    id: link.scheduleId,
+  });
+  assert.equal("startedBySchedule" in buildSessionState(id, facts), false);
+});

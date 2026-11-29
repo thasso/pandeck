@@ -8047,6 +8047,11 @@ export function useAssistant({
    * as that detail's attempt: a re-run effect never sends it twice.
    */
   const scheduleHistorySentRef = useRef(new Map<string, string>());
+  /**
+   * How many mounted surfaces hold each Schedule's history read open (the
+   * detail page, the session back-link): only the last to close drops it.
+   */
+  const scheduleHistoryHoldsRef = useRef(new Map<string, number>());
   /** The actions' history request, for the effect that decides when to ask. */
   const scheduleHistoryRequestRef = useRef<
     ((id: string, generation: number) => void) | null
@@ -10136,10 +10141,21 @@ export function useAssistant({
           send(message);
       },
       openScheduleHistory: (id) => {
+        const holds = scheduleHistoryHoldsRef.current;
+        holds.set(id, (holds.get(id) ?? 0) + 1);
+        // A second holder shares the read the first one opened.
+        if (holds.get(id)! > 1) return;
         scheduleHistorySentRef.current.delete(id);
         dispatch({ kind: "scheduleHistoryOpened", id });
       },
       closeScheduleHistory: (id) => {
+        const holds = scheduleHistoryHoldsRef.current;
+        const left = (holds.get(id) ?? 0) - 1;
+        if (left > 0) {
+          holds.set(id, left);
+          return;
+        }
+        holds.delete(id);
         const requestId = scheduleHistorySentRef.current.get(id);
         scheduleHistorySentRef.current.delete(id);
         const attempt = stateRef.current.scheduleHistory[id]?.attempt;

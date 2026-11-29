@@ -1617,6 +1617,16 @@ export const scheduleStore = {
     )?.fromId;
   },
 
+  /**
+   * The Schedule whose occurrence started `sessionId`, read from the session's
+   * `scheduled_by` link: the session state's `startedBySchedule`. Undefined
+   * for a session no Schedule started, or once its link is gone.
+   */
+  scheduleIdForSession(sessionId: string): string | undefined {
+    return outgoing({ type: "session", id: sessionId }, "scheduled_by")[0]
+      ?.toId;
+  },
+
   /** Every occurrence still `claimed`, oldest due time first: boot recovery. */
   claimedOccurrences(): ScheduleOccurrenceRecord[] {
     return (

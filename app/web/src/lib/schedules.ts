@@ -9,6 +9,7 @@
  *   effect share are decided once and tested without a DOM.
  */
 import {
+  SCHEDULE_INTERRUPTED_START_REASON,
   SCHEDULE_WEEKDAYS,
   formatScheduleDue,
   scheduleTimingError,
@@ -24,7 +25,7 @@ import {
   type ScheduleUserPatch,
   type ScheduleWeekday,
 } from "@assistant/shared/schedules";
-import type { LoadState } from "./loadState.ts";
+import { dataOf, type LoadState } from "./loadState.ts";
 import { wireValueEqual } from "./wireValueEqual.ts";
 
 /** The page's two exclusive filters (U5). */
@@ -334,6 +335,42 @@ export interface ScheduleHistoryEntry {
     /** The held summary revision the attempt was meant to reach. */
     generation: number;
     status: "inflight" | "failed";
+  };
+}
+
+/**
+ * The session inspector's Schedule back-link (`docs/schedules.md`, Web), from
+ * the session state's `startedBySchedule`. The name is the held summary's, or
+ * the id as data when none is held. The occurrence that started this session
+ * is the Schedule's `lastOccurrence` when that names this session; otherwise
+ * it is looked up in the per-Schedule history read, which `readsHistory`
+ * asks for (only for a held Schedule: a gone one has no history to read).
+ * `interrupted` is DERIVED, never stored or sent: that occurrence failed with
+ * exactly the interrupted-start reason. Any other failure, or no occurrence
+ * found, is the plain back-link.
+ */
+export function scheduleBacklinkOf(
+  sessionId: string,
+  scheduleId: string,
+  schedule: ScheduleSummary | undefined,
+  history: ScheduleHistoryEntry | undefined,
+): { name: string; interrupted: boolean; readsHistory: boolean } {
+  const last = schedule?.lastOccurrence;
+  const fromLast = last?.sessionId === sessionId ? last : undefined;
+  const readsHistory = schedule !== undefined && fromLast === undefined;
+  const started =
+    fromLast ??
+    (readsHistory && history
+      ? (dataOf(history.load) ?? undefined)?.find(
+          (item) => item.sessionId === sessionId,
+        )
+      : undefined);
+  return {
+    name: schedule?.name ?? scheduleId,
+    interrupted:
+      started?.state === "failed" &&
+      started.error === SCHEDULE_INTERRUPTED_START_REASON,
+    readsHistory,
   };
 }
 
