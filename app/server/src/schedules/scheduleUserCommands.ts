@@ -41,7 +41,6 @@ import {
 } from "./scheduleChangeExecutor.ts";
 import {
   resolveScheduleHints,
-  SCHEDULED_ENTERPRISE_ACCOUNT_REFUSAL,
   type ScheduleHintBase,
   type ScheduleRuntimeHints,
 } from "./scheduledRuntime.ts";
@@ -109,30 +108,54 @@ function userTiming(
  * first, which awaits; everything else, and the write, runs in one
  * synchronous block on the Schedule re-read after it (plan M4e). The user's
  * write never captures or clears the enterprise requirement.
+ *
+ * Only the fields the save names travel, and the last write wins: the target
+ * fields it leaves out are the LIVE ones. So when another write changes the
+ * target, or raises the requirement, while the save validates, the target the
+ * save would now write is validated again from the re-read Schedule, until
+ * one validation saw the target as it is at the write. The requirement only
+ * rises, so it adds at most one pass. The clock is read at the write: the
+ * timing check and the edit cutover use the write instant. A given `nowMs`
+ * pins that instant instead (tests).
  */
 export async function updateScheduleAsUser(
   id: string,
   patch: ScheduleUserPatch,
-  nowMs = Date.now(),
+  nowMs?: number,
 ): Promise<ScheduleUserSaved> {
   if (patch.newSessionTarget === undefined && patch.runtime === undefined)
-    return writeUserUpdate(id, patch, nowMs);
+    return writeUserUpdate(id, patch, nowMs ?? Date.now());
   let row = newSessionRow(id);
   let requiresEnterprise = row.requiresEnterprise === true;
-  for (let pass = 0; ; pass++) {
+  for (;;) {
     const target = await userNewSessionTarget(row, patch, requiresEnterprise);
     // Nothing awaits from here to the write.
     const live = newSessionRow(id);
     const rose = live.requiresEnterprise === true && !requiresEnterprise;
-    if (!rose) {
+    if (!rose && sameNewSessionTarget(live.target, row.target)) {
       if (live.requiresEnterprise === true) assertEnterprisePin(target.runtime);
-      return writeUserUpdate(id, patch, nowMs, target);
+      return writeUserUpdate(id, patch, nowMs ?? Date.now(), target);
     }
-    // The requirement rose while validating: once more under it, never more.
-    if (pass > 0) throw new Error(SCHEDULED_ENTERPRISE_ACCOUNT_REFUSAL);
     row = live;
-    requiresEnterprise = true;
+    requiresEnterprise ||= live.requiresEnterprise === true;
   }
+}
+
+/** Whether two stored new-session targets are the same, field by field. */
+function sameNewSessionTarget(
+  a: ScheduleNewSessionTarget,
+  b: ScheduleNewSessionTarget,
+): boolean {
+  return (
+    a.agentType === b.agentType &&
+    a.agent === b.agent &&
+    a.projectId === b.projectId &&
+    a.taskId === b.taskId &&
+    a.runtime.provider === b.runtime.provider &&
+    a.runtime.modelId === b.runtime.modelId &&
+    a.runtime.thinkingLevel === b.runtime.thinkingLevel &&
+    a.runtime.credentialProfileId === b.runtime.credentialProfileId
+  );
 }
 
 /** The live new-session Schedule a target or runtime edit applies to. */

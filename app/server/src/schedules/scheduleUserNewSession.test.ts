@@ -20,10 +20,12 @@ import type {
 } from "@assistant/shared";
 import {
   SCHEDULE_DEVELOPER_TARGET_REFUSAL,
+  SCHEDULE_NO_FUTURE_OCCURRENCE,
   type ScheduleActor,
   type ScheduleNewSessionTarget,
   type ScheduleSummary,
   type ScheduleTarget,
+  type ScheduleTiming,
 } from "@assistant/shared/schedules";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type {
@@ -281,11 +283,12 @@ function definition(
 function stored(
   target: ScheduleTarget,
   requiresEnterprise = false,
+  timing: ScheduleTiming = { kind: "daily", time: "09:00", timeZone: BERLIN },
 ): ScheduleSummary {
   return scheduleStore.create({
     name: "Weekly roadmap",
     prompt: "Update the roadmap",
-    timing: { kind: "daily", time: "09:00", timeZone: BERLIN },
+    timing,
     target,
     createdBy: { kind: "session", sessionId: agent },
     cardless: true,
@@ -720,5 +723,321 @@ describe("the enterprise requirement across the await", () => {
     ).rejects.toHaveProperty("message", KIND_CHANGED);
     expect(settle.calls).toEqual([false]);
     expect(row(t.id).target).toEqual(switched);
+  });
+});
+
+/**
+ * Batch4 F007/F008: the save's validation awaits, so the clock moves and other
+ * writers land meanwhile. Only the fields this save authored travel; every
+ * other target field is the live one, and the result is validated as written.
+ */
+describe("writes that land while the save validates", () => {
+  const PINNED = {
+    provider: "claude-sdk",
+    modelId: "opus",
+    thinkingLevel: "low" as const,
+  };
+
+  test("a one-off that passes while validating is refused, nothing written", async () => {
+    vi.setSystemTime(NOV25_0800 + 59_900);
+    const s = stored(persona());
+    const before = row(s.id);
+    duringResolve = () => {
+      duringResolve = undefined;
+      vi.setSystemTime(NOV25_0800 + 60_100);
+    };
+    await expect(
+      updateScheduleAsUser(s.id, {
+        runtime: persona().runtime,
+        timing: { kind: "once", date: "2026-11-25", time: "08:01" },
+      }),
+    ).rejects.toThrow(SCHEDULE_NO_FUTURE_OCCURRENCE);
+    expect(Date.now()).toBe(NOV25_0800 + 60_100);
+    expect(row(s.id)).toEqual(before);
+  });
+
+  test("a one-off still future after validating saves, stamped at the write instant", async () => {
+    vi.setSystemTime(NOV25_0800 + 59_900);
+    const s = stored(persona());
+    duringResolve = () => {
+      duringResolve = undefined;
+      vi.setSystemTime(NOV25_0800 + 60_100);
+    };
+    const saved = await updateScheduleAsUser(s.id, {
+      runtime: persona().runtime,
+      timing: { kind: "once", date: "2026-11-25", time: "08:02" },
+    });
+    expect(saved.item.nextDueAtMs).toBe(NOV25_0800 + 120_000);
+    expect(saved.item.updatedAtMs).toBe(NOV25_0800 + 60_100);
+  });
+
+  test("the edit cuts over at the write instant: a due time passed while validating is settled under the old timing", async () => {
+    vi.setSystemTime(NOV25_0800 + 59_900);
+    const s = stored(persona(), false, {
+      kind: "daily",
+      time: "08:01",
+      timeZone: BERLIN,
+    });
+    expect(s.nextDueAtMs).toBe(NOV25_0800 + 60_000);
+    duringResolve = () => {
+      duringResolve = undefined;
+      vi.setSystemTime(NOV25_0800 + 60_100);
+    };
+    const saved = await updateScheduleAsUser(s.id, {
+      runtime: persona().runtime,
+      timing: { kind: "daily", time: "09:00" },
+    });
+    // The 08:01 due time came before the write: one late claim (grace 60m).
+    expect(
+      scheduleStore.history(s.id).map(({ dueAtMs, state, claimedAtMs }) => ({
+        dueAtMs,
+        state,
+        claimedAtMs,
+      })),
+    ).toEqual([
+      {
+        dueAtMs: NOV25_0800 + 60_000,
+        state: "claimed",
+        claimedAtMs: NOV25_0800 + 60_100,
+      },
+    ]);
+    expect(saved.item.nextDueAtMs).toBe(NOV25_0800 + 3_600_000);
+    expect(saved.item.updatedAtMs).toBe(NOV25_0800 + 60_100);
+  });
+
+  test("a runtime-only save keeps a definition changed meanwhile", async () => {
+    const s = stored(definition());
+    const replacement = definition({}, "reviewer");
+    let concurrentWrite = false;
+    duringResolve = () => {
+      duringResolve = undefined;
+      scheduleStore.update(s.id, { target: replacement }, { graceMs: 0 });
+      concurrentWrite = true;
+    };
+    const saved = await updateScheduleAsUser(s.id, { runtime: PINNED });
+    expect(concurrentWrite).toBe(true);
+    expect(saved.item.target).toEqual(definition(PINNED, "reviewer"));
+    expect(row(s.id).target).toEqual(definition(PINNED, "reviewer"));
+  });
+
+  test("a runtime-only save keeps a Project and Task changed meanwhile", async () => {
+    const other = `${projectId}-other`;
+    upsertProject({ id: other, name: other, key: `SUX${projectSeq}` });
+    const task = createTask({
+      title: "Moved Task",
+      status: "todo",
+      source: { createdBy: "user" },
+    });
+    try {
+      const s = stored(persona());
+      const moved = { ...persona(), projectId: other, taskId: task.id };
+      duringResolve = () => {
+        duringResolve = undefined;
+        scheduleStore.update(s.id, { target: moved }, { graceMs: 0 });
+      };
+      const runtime = { ...PINNED, thinkingLevel: "high" as const };
+      const saved = await updateScheduleAsUser(s.id, { runtime });
+      // The concurrent write ran inside the save's validation.
+      expect(duringResolve).toBeUndefined();
+      expect(saved.item.target).toEqual({ ...moved, runtime });
+      expect(row(s.id).target).toEqual({ ...moved, runtime });
+    } finally {
+      deleteTask(task.id);
+      deleteProject(other);
+    }
+  });
+
+  test("a target-only save keeps a runtime changed meanwhile (D11: definition → definition keeps it)", async () => {
+    const s = stored(
+      definition({ ...PINNED, credentialProfileId: personal.id }),
+    );
+    const newer = {
+      ...PINNED,
+      thinkingLevel: "medium" as const,
+      credentialProfileId: enterprise.id,
+    };
+    settle.afterSettle = () => {
+      settle.afterSettle = undefined;
+      scheduleStore.update(s.id, { target: definition(newer) }, { graceMs: 0 });
+    };
+    const saved = await updateScheduleAsUser(s.id, {
+      newSessionTarget: scope(definition({}, "reviewer")),
+    });
+    expect(saved.item.target).toEqual(definition(newer, "reviewer"));
+    expect(row(s.id).target).toEqual(definition(newer, "reviewer"));
+    // The kept newer pin was settled too: the target actually written.
+    expect(settle.calls).toEqual([false, false]);
+  });
+
+  test("D11 follows the live target: persona → definition meanwhile, then a persona save takes that definition's defaults", async () => {
+    const s = stored(persona());
+    duringResolve = () => {
+      duringResolve = undefined;
+      scheduleStore.update(
+        s.id,
+        { target: definition({ thinkingLevel: "xhigh" }) },
+        { graceMs: 0 },
+      );
+    };
+    const saved = await updateScheduleAsUser(s.id, {
+      newSessionTarget: scope(persona()),
+    });
+    // roadmap's current defaults: sonnet, effort high; no stale persona runtime.
+    expect(saved.item.target).toEqual(
+      persona({
+        provider: "claude-sdk",
+        modelId: "sonnet",
+        thinkingLevel: "high",
+      }),
+    );
+  });
+
+  test("authored fields still win over the same fields changed meanwhile", async () => {
+    const other = `${projectId}-other`;
+    upsertProject({ id: other, name: other, key: `SUY${projectSeq}` });
+    try {
+      const s = stored(persona());
+      duringResolve = () => {
+        duringResolve = undefined;
+        scheduleStore.update(
+          s.id,
+          {
+            target: persona({ ...PINNED, thinkingLevel: "medium" }),
+          },
+          { graceMs: 0 },
+        );
+      };
+      const runtime = { ...PINNED, thinkingLevel: "high" as const };
+      const a = await updateScheduleAsUser(s.id, { runtime });
+      // The concurrent write ran inside the save's validation.
+      expect(duringResolve).toBeUndefined();
+      expect(a.item.target).toEqual(persona(runtime));
+      duringResolve = () => {
+        duringResolve = undefined;
+        scheduleStore.update(
+          s.id,
+          { target: { ...persona(runtime), projectId: other } },
+          { graceMs: 0 },
+        );
+      };
+      const b = await updateScheduleAsUser(s.id, {
+        newSessionTarget: scope(persona()),
+      });
+      // The concurrent write ran inside the save's validation.
+      expect(duringResolve).toBeUndefined();
+      expect(b.item.target).toEqual(persona(runtime));
+    } finally {
+      deleteProject(other);
+    }
+  });
+
+  test("the merged target is validated: a Task set and deleted meanwhile is refused, nothing written", async () => {
+    const s = stored(persona());
+    const task = createTask({
+      title: "Short-lived",
+      status: "todo",
+      source: { createdBy: "user" },
+    });
+    const withTask = { ...persona(), taskId: task.id };
+    duringResolve = () => {
+      duringResolve = undefined;
+      scheduleStore.update(s.id, { target: withTask }, { graceMs: 0 });
+      deleteTask(task.id);
+    };
+    await expect(
+      updateScheduleAsUser(s.id, { runtime: PINNED }),
+    ).rejects.toThrow(`Task not found: ${task.id}`);
+    expect(row(s.id).target).toEqual(withTask);
+    expect(row(s.id).controlledBy).toEqual(s.controlledBy);
+  });
+
+  test("a rise and a definition change in one window: re-validated once under the requirement, both kept", async () => {
+    const s = stored(definition());
+    duringResolve = () => {
+      duringResolve = undefined;
+      scheduleStore.update(
+        s.id,
+        { target: definition({}, "reviewer"), requiresEnterprise: true },
+        { graceMs: 0 },
+      );
+    };
+    const pinned = { ...PINNED, credentialProfileId: enterprise.id };
+    const saved = await updateScheduleAsUser(s.id, { runtime: pinned });
+    expect(saved.item.target).toEqual(definition(pinned, "reviewer"));
+    expect(saved.item.requiresEnterprise).toBe(true);
+    expect(settle.calls).toEqual([false, true]);
+    // A personal pin is still refused under the risen requirement.
+    const t = stored(definition());
+    duringResolve = () => {
+      duringResolve = undefined;
+      scheduleStore.update(
+        t.id,
+        { target: definition({}, "reviewer"), requiresEnterprise: true },
+        { graceMs: 0 },
+      );
+    };
+    await expect(
+      updateScheduleAsUser(t.id, {
+        runtime: { ...PINNED, credentialProfileId: personal.id },
+      }),
+    ).rejects.toThrow(ENTERPRISE_REFUSAL);
+    expect(row(t.id).target).toEqual(definition({}, "reviewer"));
+  });
+
+  test("changes across several validations: a rise, then a definition change, both kept", async () => {
+    const s = stored(definition());
+    const pinned = { ...PINNED, credentialProfileId: enterprise.id };
+    settle.afterSettle = () => {
+      if (settle.calls.length === 1)
+        scheduleStore.update(
+          s.id,
+          { requiresEnterprise: true },
+          { graceMs: 0 },
+        );
+      if (settle.calls.length === 2)
+        scheduleStore.update(
+          s.id,
+          { target: definition({}, "reviewer") },
+          { graceMs: 0 },
+        );
+    };
+    const saved = await updateScheduleAsUser(s.id, { runtime: pinned });
+    expect(settle.calls).toEqual([false, true, true]);
+    expect(saved.item.target).toEqual(definition(pinned, "reviewer"));
+    expect(saved.item.requiresEnterprise).toBe(true);
+  });
+
+  test("a kind switch or deletion after a same-kind change is still refused", async () => {
+    const pinned = { ...PINNED, credentialProfileId: personal.id };
+    const switched = { kind: "session" as const, sessionId: agent };
+    const s = stored(definition());
+    settle.afterSettle = () => {
+      if (settle.calls.length === 1)
+        scheduleStore.update(
+          s.id,
+          { target: definition({}, "reviewer") },
+          { graceMs: 0 },
+        );
+      if (settle.calls.length === 2)
+        scheduleStore.update(s.id, { target: switched }, { graceMs: 0 });
+    };
+    await expect(
+      updateScheduleAsUser(s.id, { runtime: pinned }),
+    ).rejects.toHaveProperty("message", KIND_CHANGED);
+    expect(row(s.id).target).toEqual(switched);
+    settle.calls.length = 0;
+    const t = stored(definition());
+    settle.afterSettle = () => {
+      if (settle.calls.length === 1)
+        scheduleStore.update(
+          t.id,
+          { target: definition({}, "reviewer") },
+          { graceMs: 0 },
+        );
+      if (settle.calls.length === 2) scheduleStore.delete(t.id, Date.now());
+    };
+    await expect(
+      updateScheduleAsUser(t.id, { runtime: pinned }),
+    ).rejects.toThrow(`Schedule not found: ${t.id}`);
   });
 });
