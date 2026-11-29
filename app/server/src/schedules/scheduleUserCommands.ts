@@ -22,6 +22,7 @@ import {
   type ScheduleNewSessionPersona,
   type ScheduleNewSessionTarget,
   type ScheduleOccurrenceSummary,
+  type ScheduleRetargetRuntimeResponse,
   type ScheduleRuntimeOverrides,
   type ScheduleSummary,
   type ScheduleTiming,
@@ -35,6 +36,7 @@ import {
 import { scheduleStore, type ScheduleUpdate } from "../db/scheduleStore.ts";
 import { getSettings } from "../settings.ts";
 import { saveSettings } from "../settingsService.ts";
+import { scheduleNewSessionPatchError } from "../validateClientMessage.ts";
 import {
   assertEnterprisePin,
   runtimePreviewOf,
@@ -138,6 +140,56 @@ export async function updateScheduleAsUser(
     }
     row = live;
     requiresEnterprise ||= live.requiresEnterprise === true;
+  }
+}
+
+/**
+ * The runtime a target-only save of `scope` would store now (D11): the save's
+ * own derivation and runnability check under the Schedule's stored enterprise
+ * requirement, with no write. The detail page shows it for definition →
+ * persona, so what it shows is what the server derives, not a browser guess.
+ * A deleted Schedule or a kind change refuses as the save does.
+ */
+export async function previewScheduleRetargetRuntime(
+  id: string,
+  scope: NonNullable<ScheduleUserPatch["newSessionTarget"]>,
+): Promise<ScheduleRuntimeOverrides> {
+  const row = newSessionRow(id);
+  const target = await userNewSessionTarget(
+    row,
+    { newSessionTarget: scope },
+    row.requiresEnterprise === true,
+  );
+  return target.runtime;
+}
+
+/**
+ * `GET /api/schedules/{id}/retarget-runtime?agentType=&projectId=[&taskId=]`:
+ * 400 for a malformed scope in the update validator's texts, 422 with the
+ * save's refusal text verbatim, else 200 with the runtime.
+ */
+export async function answerScheduleRetargetRuntime(
+  id: string,
+  query: URLSearchParams,
+): Promise<{
+  status: number;
+  body: ScheduleRetargetRuntimeResponse | { error: string };
+}> {
+  const scope: Record<string, string> = {};
+  for (const [key, value] of query) scope[key] = value;
+  const invalid = scheduleNewSessionPatchError({ newSessionTarget: scope });
+  if (invalid) return { status: 400, body: { error: invalid } };
+  try {
+    const runtime = await previewScheduleRetargetRuntime(
+      id,
+      scope as unknown as NonNullable<ScheduleUserPatch["newSessionTarget"]>,
+    );
+    return { status: 200, body: { runtime } };
+  } catch (error) {
+    return {
+      status: 422,
+      body: { error: error instanceof Error ? error.message : String(error) },
+    };
   }
 }
 

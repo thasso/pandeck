@@ -20,7 +20,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "../ui/select.tsx";
-import { ErrorNote } from "../common/load.tsx";
+import { ErrorNote, PaneLoading } from "../common/load.tsx";
 import {
   definitionRuntimeDefaults,
   RuntimeEditor,
@@ -35,43 +35,32 @@ import {
 
 const NO_TASK = "none";
 
-/** A definition's current default model and effort, once its runtime is read. */
-function definitionDefaults(
-  library: EntryLibraryList | undefined,
-  agent: string,
-) {
-  const runtime = agentRuntimeOf(library, agent);
-  return runtime && runtime.problem === undefined
-    ? {
-        provider: runtime.provider,
-        modelId: runtime.modelId,
-        thinkingLevel: runtime.thinkingLevel,
-      }
-    : undefined;
-}
-
 /**
  * What a new-session draft shows (D11): its agent, Project and Task, the
  * runtime its target change alone leaves (`runtimeBase`, what the server
  * derives when the save carries no runtime), and the runtime shown, which is
- * the user's own runtime edit when there is one.
+ * the user's own runtime edit when there is one. Definition → persona takes
+ * its base from `retarget`, the server's own derivation; until that read is
+ * ready the base is unknown and the save waits (`retargetPending`).
  */
 export function newSessionDraftView(
   stored: ScheduleNewSessionTarget,
   draft: ScheduleUserPatch,
-  library: EntryLibraryList | undefined,
+  retarget: LoadState<ScheduleRuntimeOverrides>,
 ): {
   scope: NewSessionScope;
-  runtimeBase: ScheduleRuntimeOverrides;
+  runtimeBase: ScheduleRuntimeOverrides | undefined;
   runtime: ScheduleRuntimeOverrides;
   /** A persona runtime needs model and effort; the server refuses less. */
   incomplete: boolean;
+  /** Definition → persona with no runtime edit, before its read is ready. */
+  retargetPending: boolean;
+  retargetError: string | undefined;
 } {
   const scope = newSessionScope(draft.newSessionTarget ?? stored);
-  const runtimeBase = scheduleRetargetRuntime(stored, scope, (agent) =>
-    definitionDefaults(library, agent),
-  );
-  const runtime = draft.runtime ?? runtimeBase;
+  const runtimeBase = scheduleRetargetRuntime(stored, scope, dataOf(retarget));
+  const runtime = draft.runtime ?? runtimeBase ?? {};
+  const needsRead = retargetReadNeeded(stored, draft);
   return {
     scope,
     runtimeBase,
@@ -81,7 +70,25 @@ export function newSessionDraftView(
       (runtime.provider === undefined ||
         runtime.modelId === undefined ||
         runtime.thinkingLevel === undefined),
+    retargetPending: needsRead && retarget.status !== "ready",
+    retargetError: needsRead ? errorOf(retarget) : undefined,
   };
+}
+
+/**
+ * Whether the draft's runtime comes from the retarget-runtime read: a stored
+ * definition target drafted to a persona, with no runtime of the user's own.
+ */
+export function retargetReadNeeded(
+  stored: ScheduleNewSessionTarget,
+  draft: ScheduleUserPatch,
+): boolean {
+  return (
+    stored.agent !== undefined &&
+    draft.newSessionTarget !== undefined &&
+    draft.newSessionTarget.agent === undefined &&
+    draft.runtime === undefined
+  );
 }
 
 /** A draft after the user picked another target scope (D11). */
@@ -105,6 +112,13 @@ const taskLabel = (id: string, title: string | undefined) =>
 interface Props {
   scope: NewSessionScope;
   runtime: ScheduleRuntimeOverrides;
+  /**
+   * The retarget-runtime read behind `runtime`, when the runtime comes from
+   * it: `blank` while it has no answer to show, and its failure with Retry.
+   */
+  retarget?:
+    | { blank: boolean; error: string | undefined; onRetry: () => void }
+    | undefined;
   onScope: (scope: NewSessionScope) => void;
   onRuntime: (runtime: ScheduleRuntimeOverrides) => void;
   /** The personas this server offers (`availableAgents`). */
@@ -131,6 +145,7 @@ interface Props {
 export function ScheduleNewSessionFields({
   scope,
   runtime,
+  retarget,
   onScope,
   onRuntime,
   agentTypes,
@@ -311,14 +326,23 @@ export function ScheduleNewSessionFields({
         <h2 id={`${ids}-runtime`} className={heading}>
           Runtime
         </h2>
-        <RuntimeEditor
-          mode="schedule"
-          modelsState={accountModelsState}
-          onRetryModels={onRetryAccountModels}
-          value={runtime}
-          definition={definition}
-          onChange={onRuntime}
-        />
+        {retarget?.error !== undefined ? (
+          <ErrorNote message={retarget.error} onRetry={retarget.onRetry} />
+        ) : null}
+        {retarget?.blank === true ? (
+          retarget.error === undefined ? (
+            <PaneLoading />
+          ) : null
+        ) : (
+          <RuntimeEditor
+            mode="schedule"
+            modelsState={accountModelsState}
+            onRetryModels={onRetryAccountModels}
+            value={runtime}
+            definition={definition}
+            onChange={onRuntime}
+          />
+        )}
       </section>
     </>
   );

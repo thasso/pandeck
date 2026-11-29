@@ -203,6 +203,15 @@ export interface ScheduleUserPatch {
   runtime?: ScheduleRuntimeOverrides;
 }
 
+/**
+ * `GET /api/schedules/{id}/retarget-runtime`: the runtime a target-only save
+ * of that new-session scope would store now (D11), derived by the save's own
+ * code under the Schedule's enterprise requirement. Nothing is written.
+ */
+export interface ScheduleRetargetRuntimeResponse {
+  runtime: ScheduleRuntimeOverrides;
+}
+
 /** Who created a Schedule, or who may change it without a card. */
 export type ScheduleActor =
   { kind: "user" } | { kind: "session"; sessionId: string };

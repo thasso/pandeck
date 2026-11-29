@@ -40,12 +40,16 @@ import {
 } from "../../lib/loadState.ts";
 import {
   describeScheduleTiming,
+  fetchScheduleRetargetRuntime,
   inStoredZone,
+  newSessionScope,
   scheduleDraftPatch,
   scheduleDraftTimingError,
   scheduleFailureReason,
+  type NewSessionScope,
   type ScheduleHistoryEntry,
 } from "../../lib/schedules.ts";
+import { useFetchState } from "../../hooks/useFetchState.ts";
 import {
   ScheduleDeleteDialog,
   type ScheduleDeleteTarget,
@@ -58,6 +62,7 @@ import { ScheduleTimingFields } from "./ScheduleTimingFields.tsx";
 import {
   draftWithScope,
   newSessionDraftView,
+  retargetReadNeeded,
   ScheduleNewSessionFields,
 } from "./ScheduleNewSessionFields.tsx";
 import { useOnScreen } from "../shell/onScreen.tsx";
@@ -83,6 +88,12 @@ function draftAfterSaved(
   for (const field of Object.keys(sent) as (keyof ScheduleUserPatch)[])
     if (wireValueEqual(draft[field], sent[field])) delete next[field];
   return Object.keys(next).length === Object.keys(draft).length ? draft : next;
+}
+
+/** The retarget-runtime read for one key of the detail page's own making. */
+function fetchRetargetRuntime(key: string, signal: AbortSignal) {
+  const [id, scope] = JSON.parse(key) as [string, NewSessionScope];
+  return fetchScheduleRetargetRuntime(id, scope, signal);
 }
 
 /** The id is really gone: the answered list does not hold it. */
@@ -294,14 +305,41 @@ export function ScheduleDetailPage({
     ),
   );
 
-  // A new-session target's D11 view of the draft (`newSessionDraftView`).
+  // Definition → persona shows the server's own D11 derivation under the
+  // stored enterprise requirement (F010): keyed by the Schedule, the scope,
+  // its revision time and the requirement, and read again when the agents or
+  // the accounts' models change, since either moves that derivation.
+  const retargetKey =
+    shown?.target.kind === "newSession" &&
+    draft.newSessionTarget !== undefined &&
+    retargetReadNeeded(shown.target, draft)
+      ? JSON.stringify([
+          id,
+          newSessionScope(draft.newSessionTarget),
+          shown.updatedAtMs,
+          shown.requiresEnterprise === true,
+        ])
+      : null;
+  const retarget = useFetchState(retargetKey, fetchRetargetRuntime);
+  const { reload: reloadRetarget } = retarget;
   const library = dataOf(agentLibrary);
+  const accountModels = dataOf(accountModelsState);
+  const readSources = useRef({ library, accountModels });
+  useEffect(() => {
+    const seen = readSources.current;
+    if (seen.library === library && seen.accountModels === accountModels)
+      return;
+    readSources.current = { library, accountModels };
+    if (retargetKey !== null) reloadRetarget();
+  }, [library, accountModels, retargetKey, reloadRetarget]);
+
+  // A new-session target's D11 view of the draft (`newSessionDraftView`).
   const newSession = useMemo(
     () =>
       shown?.target.kind === "newSession"
-        ? newSessionDraftView(shown.target, draft, library)
+        ? newSessionDraftView(shown.target, draft, retarget.state)
         : undefined,
-    [shown, draft, library],
+    [shown, draft, retarget.state],
   );
   const patch = useMemo(
     () =>
@@ -334,7 +372,10 @@ export function ScheduleDetailPage({
     promptInvalid ||
     timingInvalid ||
     timingError !== null ||
-    newSession?.incomplete === true;
+    newSession?.incomplete === true ||
+    // Only a ready read is what a target-only save stores; a refreshing or
+    // failed one is not.
+    newSession?.retargetPending === true;
   const save = useCallback(() => {
     if (saveBlocked) return;
     own(updateKey);
@@ -492,6 +533,15 @@ export function ScheduleDetailPage({
             <ScheduleNewSessionFields
               scope={newSession.scope}
               runtime={newSession.runtime}
+              retarget={
+                newSession.retargetPending
+                  ? {
+                      blank: newSession.runtimeBase === undefined,
+                      error: newSession.retargetError,
+                      onRetry: reloadRetarget,
+                    }
+                  : undefined
+              }
               onScope={(scope) =>
                 setDraft((current) =>
                   shown.target.kind === "newSession"

@@ -17,8 +17,13 @@ import type {
 import {
   SCHEDULE_DEVELOPER_TARGET_REFUSAL,
   type ScheduleNewSessionTarget,
+  type ScheduleRuntimeOverrides,
   type ScheduleSummary,
 } from "@assistant/shared/schedules";
+import {
+  scheduleMutationKey,
+  type ScheduleAttempt,
+} from "../../hooks/useAssistant.ts";
 import { failed, loading, ready, type LoadState } from "../../lib/loadState.ts";
 import { ScheduleDetailPage } from "./ScheduleDetailPage.tsx";
 import { SchedulesPage } from "./SchedulesPage.tsx";
@@ -30,7 +35,54 @@ import { SchedulesPage } from "./SchedulesPage.tsx";
 let root: Root;
 let container: HTMLDivElement;
 
+/** One retarget-runtime read the page sent, answered by the test. */
+interface RetargetRead {
+  url: URL;
+  aborted: () => boolean;
+  answer: (status: number, body: unknown) => void;
+}
+let retargetReads: RetargetRead[];
+
+/**
+ * Answer every unanswered retarget read with `runtime`, or with a refusal.
+ * No read is a no-op, so a page that never asks fails on what it shows.
+ */
+async function answerRetarget(
+  answer: ScheduleRuntimeOverrides | { status: number; error: string },
+) {
+  const open = retargetReads.splice(0);
+  await act(async () => {
+    for (const read of open)
+      if ("status" in answer && "error" in answer)
+        read.answer(answer.status, { error: answer.error });
+      else read.answer(200, { runtime: answer });
+  });
+}
+
 beforeEach(() => {
+  retargetReads = [];
+  // The detail page's only fetch: anything else fails the test, and nothing
+  // reaches a network.
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: string | URL, init?: { signal?: AbortSignal }) => {
+      const url = new URL(String(input));
+      if (!/^\/api\/schedules\/[^/]+\/retarget-runtime$/.test(url.pathname))
+        return Promise.reject(new Error(`Unexpected fetch ${url.pathname}`));
+      return new Promise((resolve) => {
+        retargetReads.push({
+          url,
+          aborted: () => init?.signal?.aborted === true,
+          answer: (status, body) =>
+            resolve({
+              ok: status >= 200 && status < 300,
+              status,
+              json: async () => body,
+            }),
+        });
+      });
+    }),
+  );
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -175,6 +227,8 @@ function renderDetail(
   options: {
     onSave?: (id: string, patch: unknown) => void;
     mutations?: Record<string, LoadState<true>>;
+    attempts?: Record<string, ScheduleAttempt>;
+    agentLibrary?: EntryLibraryList;
     accountModelsState?: LoadState<readonly AccountModelOption[]>;
     onRetryAccountModels?: () => void;
   } = {},
@@ -189,7 +243,7 @@ function renderDetail(
         onRetry={vi.fn()}
         history={{ load: ready([]), revision: 2 }}
         mutations={options.mutations ?? {}}
-        attempts={{}}
+        attempts={options.attempts ?? {}}
         failure={undefined}
         liveSessions={[]}
         archived={{ sessions: [], loaded: true, pending: false, error: null }}
@@ -202,7 +256,7 @@ function renderDetail(
         onOpen={vi.fn()}
         onClaimControls={vi.fn()}
         agentTypes={["assistant", "developer", "workshop"]}
-        agentLibrary={ready(library)}
+        agentLibrary={ready(options.agentLibrary ?? library)}
         projects={projects}
         tasks={tasks}
         accountModelsState={options.accountModelsState ?? ready(models)}
@@ -485,6 +539,12 @@ describe("the Runtime section (S1, D11)", () => {
       { onSave },
     );
     await pick(selectNamed("Agent"), "Assistant");
+    // The server's derivation for a target-only save (F010): no pin.
+    await answerRetarget({
+      provider: "claude-sdk",
+      modelId: "sonnet",
+      thinkingLevel: "high",
+    });
     expect(group("Model").textContent).toContain("Claude Sonnet");
     expect(group("Model").textContent).not.toContain("Work");
     expect(group("Thinking level").textContent).toContain("High");
@@ -504,6 +564,208 @@ describe("the Runtime section (S1, D11)", () => {
         thinkingLevel: "low",
       },
     });
+  });
+});
+
+describe("D11 definition→persona shows the server's derivation (F010)", () => {
+  const opusHigh = {
+    provider: "claude-sdk",
+    modelId: "opus",
+    thinkingLevel: "high",
+  } as const;
+  const sonnetHigh = { ...opusHigh, modelId: "sonnet" } as const;
+
+  it("shows the enterprise runtime the server derives, not the library's ordinary default", async () => {
+    const onSave = vi.fn();
+    // The library's ordinary default for reviewer is Sonnet; under the
+    // Schedule's enterprise requirement the server derives Opus.
+    renderDetail(newSession({}, { requiresEnterprise: true }), { onSave });
+    await pick(selectNamed("Agent"), "Assistant");
+    await answerRetarget(opusHigh);
+    expect(group("Model").textContent).toContain("Claude Opus");
+    expect(group("Model").textContent).not.toContain("Claude Sonnet");
+    save();
+    expect(onSave).toHaveBeenLastCalledWith("a", {
+      newSessionTarget: { agentType: "assistant", projectId: "p1" },
+    });
+  });
+
+  it("saves when the server falls back past a degraded listed default", async () => {
+    const onSave = vi.fn();
+    const degraded: EntryLibraryList = {
+      ...library,
+      agentRuntimes: {
+        ...library.agentRuntimes,
+        reviewer: {
+          persona: "assistant",
+          problem: "No enabled account offers claude-sdk/opus",
+          models: [listed("sonnet")],
+        },
+      },
+    };
+    renderDetail(newSession(), { onSave, agentLibrary: degraded });
+    await pick(selectNamed("Agent"), "Assistant");
+    await answerRetarget(sonnetHigh);
+    expect(group("Model").textContent).toContain("Claude Sonnet");
+    save();
+    expect(onSave).toHaveBeenLastCalledWith("a", {
+      newSessionTarget: { agentType: "assistant", projectId: "p1" },
+    });
+  });
+
+  it("blocks Save while a library change re-reads, and shows the persisted runtime after Save", async () => {
+    const onSave = vi.fn();
+    const key = scheduleMutationKey("a", "update");
+    const stored = newSession({}, { requiresEnterprise: true });
+    renderDetail(stored, { onSave });
+    await pick(selectNamed("Agent"), "Assistant");
+    await answerRetarget(sonnetHigh);
+    expect(group("Model").textContent).toContain("Claude Sonnet");
+    // The library changes after the preview answered: Save waits for the
+    // re-read instead of saving against the old preview.
+    const changed = { ...library };
+    renderDetail(stored, { onSave, agentLibrary: changed });
+    save();
+    expect(onSave).not.toHaveBeenCalled();
+    await answerRetarget(sonnetHigh);
+    save();
+    const sent = {
+      newSessionTarget: { agentType: "assistant", projectId: "p1" },
+    } as const;
+    expect(onSave).toHaveBeenLastCalledWith("a", sent);
+    const attempts = { [key]: { kind: "update", patch: sent } as const };
+    renderDetail(stored, {
+      onSave,
+      agentLibrary: changed,
+      mutations: { [key]: loading() },
+      attempts,
+    });
+    // Between the preview and the write the server's derivation moved: it
+    // persisted Opus/Medium, and the page shows that, not the preview.
+    const persisted = newSession(
+      {
+        agent: undefined,
+        runtime: { ...opusHigh, thinkingLevel: "medium" },
+      },
+      { requiresEnterprise: true, updatedAtMs: 2 },
+    );
+    renderDetail(persisted, {
+      onSave,
+      agentLibrary: changed,
+      mutations: { [key]: ready(true) },
+      attempts,
+    });
+    expect(group("Model").textContent).toContain("Claude Opus");
+    expect(group("Model").textContent).not.toContain("Claude Sonnet");
+    expect(group("Thinking level").textContent).toContain("Medium");
+    expect(retargetReads).toEqual([]);
+  });
+
+  it("asks for the drafted persona scope and holds Save until the answer", async () => {
+    const onSave = vi.fn();
+    renderDetail(newSession({}, { requiresEnterprise: true }), { onSave });
+    await pick(selectNamed("Agent"), "Assistant");
+    expect(retargetReads).toHaveLength(1);
+    const { url } = retargetReads[0]!;
+    expect(url.pathname).toBe("/api/schedules/a/retarget-runtime");
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      agentType: "assistant",
+      projectId: "p1",
+    });
+    expect(text()).toContain("Loading…");
+    expect(() => group("Model")).toThrow();
+    save();
+    expect(onSave).not.toHaveBeenCalled();
+    await answerRetarget(opusHigh);
+    expect(text()).not.toContain("Loading…");
+    save();
+    expect(onSave).toHaveBeenCalledTimes(1);
+  });
+
+  it("a refused read shows the server's text with Retry and blocks Save", async () => {
+    const onSave = vi.fn();
+    renderDetail(newSession({}, { requiresEnterprise: true }), { onSave });
+    await pick(selectNamed("Agent"), "Assistant");
+    const refusal =
+      "No enabled enterprise account offers a model reviewer lists";
+    await answerRetarget({ status: 422, error: refusal });
+    expect(text()).toContain(refusal);
+    expect(() => group("Model")).toThrow();
+    save();
+    expect(onSave).not.toHaveBeenCalled();
+    await act(async () => buttonIn(document.body, "Retry").click());
+    expect(retargetReads).toHaveLength(1);
+    await answerRetarget(opusHigh);
+    expect(text()).not.toContain(refusal);
+    expect(group("Model").textContent).toContain("Claude Opus");
+    save();
+    expect(onSave).toHaveBeenCalledTimes(1);
+  });
+
+  it("a late answer for an earlier scope never lands on the current one", async () => {
+    renderDetail(newSession());
+    await pick(selectNamed("Agent"), "Assistant");
+    const first = retargetReads.splice(0);
+    await pick(selectNamed("Project"), "Website");
+    expect(first[0]!.aborted()).toBe(true);
+    expect(retargetReads[0]!.url.searchParams.get("projectId")).toBe("p2");
+    await answerRetarget(opusHigh);
+    await act(async () => first[0]!.answer(200, { runtime: sonnetHigh }));
+    expect(group("Model").textContent).toContain("Claude Opus");
+    expect(group("Model").textContent).not.toContain("Claude Sonnet");
+  });
+
+  it("reads again when the requirement rises or the accounts' models change", async () => {
+    const onSave = vi.fn();
+    renderDetail(newSession(), { onSave });
+    await pick(selectNamed("Agent"), "Assistant");
+    await answerRetarget(sonnetHigh);
+    renderDetail(newSession({}, { requiresEnterprise: true, updatedAtMs: 2 }), {
+      onSave,
+    });
+    expect(retargetReads).toHaveLength(1);
+    save();
+    expect(onSave).not.toHaveBeenCalled();
+    await answerRetarget(opusHigh);
+    expect(group("Model").textContent).toContain("Claude Opus");
+    const stored = newSession({}, { requiresEnterprise: true, updatedAtMs: 2 });
+    renderDetail(stored, { onSave, accountModelsState: ready([...models]) });
+    expect(retargetReads).toHaveLength(1);
+    // Refreshing keeps the answer on screen, but Save waits for it.
+    expect(group("Model").textContent).toContain("Claude Opus");
+    save();
+    expect(onSave).not.toHaveBeenCalled();
+    await answerRetarget(opusHigh);
+    save();
+    expect(onSave).toHaveBeenCalledTimes(1);
+  });
+
+  it("a runtime the user authored after the answer is sent whole and waits for nothing", async () => {
+    const onSave = vi.fn();
+    renderDetail(newSession({}, { requiresEnterprise: true }), { onSave });
+    await pick(selectNamed("Agent"), "Assistant");
+    await answerRetarget(opusHigh);
+    await pick(buttonIn(group("Thinking level"), "Thinking level"), "Low");
+    renderDetail(newSession({}, { requiresEnterprise: true }), {
+      onSave,
+      agentLibrary: { ...library },
+    });
+    expect(retargetReads).toEqual([]);
+    save();
+    expect(onSave).toHaveBeenLastCalledWith("a", {
+      newSessionTarget: { agentType: "assistant", projectId: "p1" },
+      runtime: { ...opusHigh, thinkingLevel: "low" },
+    });
+  });
+
+  it("the other D11 transitions read nothing", async () => {
+    renderDetail(newSession());
+    await pick(selectNamed("Agent"), "writer");
+    renderDetail(newSession({ agent: undefined, runtime: opusHigh }));
+    await pick(selectNamed("Agent"), "reviewer");
+    await pick(selectNamed("Agent"), "Workshop");
+    expect(retargetReads).toEqual([]);
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
   });
 });
 

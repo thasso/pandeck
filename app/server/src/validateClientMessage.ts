@@ -799,9 +799,10 @@ const SCHEDULE_NEW_SESSION_TARGET_KEYS = new Set([
 
 /**
  * A new-session edit's target and runtime, in the shared target validator's
- * own texts: its shape (no kind) and the runtime's, never a kind switch.
+ * own texts: its shape (no kind) and the runtime's, never a kind switch. The
+ * retarget-runtime read judges its scope with this same check.
  */
-function scheduleNewSessionPatchError(
+export function scheduleNewSessionPatchError(
   patch: Record<string, unknown>,
 ): string | null {
   if (

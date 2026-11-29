@@ -92,6 +92,8 @@ vi.mock("../approvedRuntime.ts", async (importOriginal) => {
 });
 
 const {
+  answerScheduleRetargetRuntime,
+  previewScheduleRetargetRuntime,
   updateScheduleAsUser,
   SCHEDULE_TARGET_KIND_CHANGED_PENDING_COPY: KIND_CHANGED,
 } = await import("./scheduleUserCommands.ts");
@@ -415,6 +417,163 @@ describe("D11 transitions", () => {
     expect(saved.item.target).toEqual(
       definition({ thinkingLevel: "medium" }, "reviewer"),
     );
+  });
+});
+
+describe("the retarget-runtime read (F010)", () => {
+  /** Sonnet only on the personal account, Opus only on the enterprise one. */
+  function splitOfferings() {
+    personal.models = [SONNET];
+    listed.set(personal.id, [SONNET]);
+    enterprise.models = [OPUS];
+    listed.set(enterprise.id, [OPUS]);
+  }
+
+  test("enterprise: shows the runtime a target-only save stores, the requirement kept", async () => {
+    splitOfferings();
+    const s = stored(definition({ thinkingLevel: "low" }), true);
+    const before = row(s.id);
+    const preview = await previewScheduleRetargetRuntime(
+      s.id,
+      scope(persona()),
+    );
+    // roadmap lists sonnet then opus; only opus runs on an enterprise account.
+    expect(preview).toEqual({
+      provider: "claude-sdk",
+      modelId: "opus",
+      thinkingLevel: "high",
+    });
+    expect(row(s.id)).toEqual(before);
+    const saved = await updateScheduleAsUser(s.id, {
+      newSessionTarget: scope(persona()),
+    });
+    expect(saved.item.requiresEnterprise).toBe(true);
+    expect(saved.item.target).toEqual(persona(preview));
+  });
+
+  test("no requirement: the ordinary default, equal to the save", async () => {
+    splitOfferings();
+    const s = stored(
+      definition({
+        provider: "claude-sdk",
+        modelId: "opus",
+        credentialProfileId: personal.id,
+      }),
+    );
+    const preview = await previewScheduleRetargetRuntime(
+      s.id,
+      scope(persona()),
+    );
+    expect(preview).toEqual({
+      provider: "claude-sdk",
+      modelId: "sonnet",
+      thinkingLevel: "high",
+    });
+    const saved = await updateScheduleAsUser(s.id, {
+      newSessionTarget: scope(persona()),
+    });
+    expect(saved.item.target).toEqual(persona(preview));
+  });
+
+  test("a listed default no account runs falls back exactly as the save does", async () => {
+    personal.models = [OPUS];
+    listed.set(personal.id, [OPUS]);
+    enterprise.models = [OPUS];
+    listed.set(enterprise.id, [OPUS]);
+    const s = stored(definition());
+    const preview = await previewScheduleRetargetRuntime(
+      s.id,
+      scope(persona()),
+    );
+    expect(preview.modelId).toBe("opus");
+    const saved = await updateScheduleAsUser(s.id, {
+      newSessionTarget: scope(persona()),
+    });
+    expect(saved.item.target).toEqual(persona(preview));
+  });
+
+  test("a library change between the read and the save: the save stores the new derivation", async () => {
+    const s = stored(definition());
+    const preview = await previewScheduleRetargetRuntime(
+      s.id,
+      scope(persona()),
+    );
+    expect(preview.modelId).toBe("sonnet");
+    definitionFile("roadmap", "assistant", ["opus", "sonnet"]);
+    const saved = await updateScheduleAsUser(s.id, {
+      newSessionTarget: scope(persona()),
+    });
+    expect(
+      (saved.item.target as ScheduleNewSessionTarget).runtime.modelId,
+    ).toBe("opus");
+    expect(
+      await previewScheduleRetargetRuntime(s.id, scope(persona())),
+    ).toEqual((saved.item.target as ScheduleNewSessionTarget).runtime);
+  });
+
+  test("refuses as the save does, verbatim, with nothing written", async () => {
+    enterprise.models = [];
+    listed.set(enterprise.id, []);
+    const s = stored(definition(), true);
+    const before = row(s.id);
+    const answer = await answerScheduleRetargetRuntime(
+      s.id,
+      new URLSearchParams(scope(persona())),
+    );
+    const refusal = await updateScheduleAsUser(s.id, {
+      newSessionTarget: scope(persona()),
+    }).then(
+      () => "saved",
+      (error: Error) => error.message,
+    );
+    expect(refusal).toMatch(/enterprise account/);
+    expect(answer).toEqual({ status: 422, body: { error: refusal } });
+    expect(row(s.id)).toEqual(before);
+  });
+
+  test("a gone Schedule and a session target refuse with the save's texts", async () => {
+    const query = new URLSearchParams(scope(persona()));
+    expect(await answerScheduleRetargetRuntime("sch_missing", query)).toEqual({
+      status: 422,
+      body: { error: "Schedule not found: sch_missing" },
+    });
+    const session = stored({ kind: "session", sessionId: agent });
+    expect(await answerScheduleRetargetRuntime(session.id, query)).toEqual({
+      status: 422,
+      body: { error: KIND_CHANGED },
+    });
+  });
+
+  test("answers 200 with the runtime, and 400 for a malformed scope", async () => {
+    const s = stored(definition());
+    expect(
+      await answerScheduleRetargetRuntime(
+        s.id,
+        new URLSearchParams(scope(persona())),
+      ),
+    ).toEqual({
+      status: 200,
+      body: {
+        runtime: {
+          provider: "claude-sdk",
+          modelId: "sonnet",
+          thinkingLevel: "high",
+        },
+      },
+    });
+    const foreign = await answerScheduleRetargetRuntime(
+      s.id,
+      new URLSearchParams({ ...scope(persona()), kind: "session" }),
+    );
+    expect(foreign).toEqual({
+      status: 400,
+      body: { error: "patch.newSessionTarget.kind is not editable" },
+    });
+    const missing = await answerScheduleRetargetRuntime(
+      s.id,
+      new URLSearchParams({ agentType: "assistant" }),
+    );
+    expect(missing.status).toBe(400);
   });
 });
 

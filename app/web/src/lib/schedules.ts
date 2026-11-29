@@ -18,6 +18,7 @@ import {
   scheduleTimingsEqual,
   type ScheduleNewSessionTarget,
   type ScheduleOccurrenceSummary,
+  type ScheduleRetargetRuntimeResponse,
   type ScheduleRuntimeOverrides,
   type ScheduleSummary,
   type ScheduleTiming,
@@ -26,6 +27,7 @@ import {
   type ScheduleWeekday,
 } from "@assistant/shared/schedules";
 import { dataOf, type LoadState } from "./loadState.ts";
+import { authHeaders, serverHttpOrigin } from "./serverOrigin.ts";
 import { wireValueEqual } from "./wireValueEqual.ts";
 
 /** The page's two exclusive filters (U5). */
@@ -284,24 +286,45 @@ export function newSessionScope(target: NewSessionScope): NewSessionScope {
  * it when the save carries no runtime: a definition after a definition, or a
  * persona after a persona, keeps the runtime and its pin; persona → definition
  * resets every field to the definition's default; definition → persona takes
- * the stored definition's current defaults, with no pin. `defaultsOf` is that
- * definition's default, unknown until its runtime is read.
+ * the server's own derivation (`retargeted`, the retarget-runtime read), which
+ * applies the Schedule's enterprise requirement and leaves no pin. It is
+ * `undefined` while that read has not answered.
  */
 export function scheduleRetargetRuntime(
   stored: ScheduleNewSessionTarget,
   scope: Pick<NewSessionScope, "agent">,
-  defaultsOf: (
-    agent: string,
-  ) =>
-    | Required<
-        Pick<ScheduleRuntimeOverrides, "provider" | "modelId" | "thinkingLevel">
-      >
-    | undefined,
-): ScheduleRuntimeOverrides {
+  retargeted: ScheduleRuntimeOverrides | undefined,
+): ScheduleRuntimeOverrides | undefined {
   if ((scope.agent === undefined) === (stored.agent === undefined))
     return stored.runtime;
   if (scope.agent !== undefined) return {};
-  return defaultsOf(stored.agent!) ?? {};
+  return retargeted;
+}
+
+/**
+ * The retarget-runtime read (`GET /api/schedules/{id}/retarget-runtime`): what
+ * a target-only save of `scope` would store now. A refusal rejects with the
+ * server's text.
+ */
+export async function fetchScheduleRetargetRuntime(
+  id: string,
+  scope: NewSessionScope,
+  signal?: AbortSignal,
+): Promise<ScheduleRuntimeOverrides> {
+  const url = new URL(
+    `${serverHttpOrigin()}/api/schedules/${encodeURIComponent(id)}/retarget-runtime`,
+  );
+  for (const [key, value] of Object.entries(newSessionScope(scope)))
+    if (value !== undefined) url.searchParams.set(key, value);
+  const res = await fetch(url, {
+    headers: { ...authHeaders() },
+    ...(signal ? { signal } : {}),
+  });
+  const body = (await res.json().catch(() => null)) as
+    (ScheduleRetargetRuntimeResponse & { error?: string }) | null;
+  if (!res.ok || !body?.runtime)
+    throw new Error(body?.error || `Request failed (${res.status})`);
+  return body.runtime;
 }
 
 /**

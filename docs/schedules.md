@@ -479,11 +479,21 @@ compaction the session that wrote it may no longer know why ("check CI for PR
     the app's account-model array; Retry is a separate callback.
   - D11 shows exactly what is saved: definition → definition and persona →
     persona keep the runtime and its pin, persona → definition resets every
-    field to the agent default, and definition → persona prefills the stored
-    definition's current default model and effort, without a pin. Save sends
-    `newSessionTarget` only when the agent, Project or Task changed and
-    `runtime` only when the user edited it, so a target-only save leaves the
-    runtime to the server's identical D11 derivation.
+    field to the agent default, and definition → persona shows what a
+    target-only save would store, without a pin. That runtime comes from
+    `GET /api/schedules/{id}/retarget-runtime?agentType=&projectId=[&taskId=]`
+    (`ScheduleRetargetRuntimeResponse`; 400 for a malformed scope, 422 with the
+    save's refusal text), which runs the save's own derivation and runnability
+    check under the stored enterprise requirement and writes nothing. The page
+    reads it keyed by Schedule, scope, `updatedAtMs` and requirement, reads it
+    again when the agent library or the account models change, shows Loading or
+    the refusal with Retry, and keeps Save disabled until the answer is ready.
+    Save sends `newSessionTarget` only when the agent, Project or Task changed
+    and `runtime` only when the user edited it, so a target-only save leaves the
+    runtime to the server, which derives it again at the write; the page then
+    shows the persisted target from the saved Schedule, never the preview. A
+    configuration change between the read and the write can still make the two
+    differ (known residual).
   - Refusals, the developer-target refusal and the stale-kind refusal included,
     render on the page as "Couldn't save: {reason}", keeping the draft.
 - **Schedule change card** (`components/ScheduleChangeApprovalBody.tsx`, inside
@@ -578,7 +588,10 @@ has completed; a failed save is an error stamped with the request alone, since a
 `{type: "schedule"}` target without an id names the list failure.
 `getScheduleHistory` answers `scheduleHistory` with the 50 newest occurrences
 and the Schedule's revision, read in one step; `items: null` once the Schedule
-is gone, `error` for a failed read.
+is gone, `error` for a failed read. The detail page's one HTTP read,
+`GET /api/schedules/{id}/retarget-runtime` behind the `/api/` token and origin
+gate (`answerScheduleRetargetRuntime`), answers the definition → persona runtime
+a target-only save would store (Web, D11); no WebSocket message carries it.
 
 ### Implemented so far
 
