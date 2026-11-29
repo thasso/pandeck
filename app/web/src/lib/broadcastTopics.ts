@@ -58,6 +58,13 @@ export interface TopicSurface {
   /** The composer's background ledge is expanded and listing rows. */
   backgroundLedgeOpen?: boolean;
   /**
+   * A new-session Schedule's detail is rendering: its Target editors offer
+   * agent definitions, Projects and the chosen Project's Tasks.
+   */
+  newSessionScheduleOpen?: boolean;
+  /** The Schedules page lists a new-session target, whose Project it names. */
+  newSessionSchedulesListed?: boolean;
+  /**
    * The settings section the main pane is RENDERING, when the route is
    * `/settings/:section`. The Skills section subscribes because subscribing
    * rescans the library on the server.
@@ -110,6 +117,8 @@ export function topicsForSurface({
   sessionTreeWorktreesVisible = false,
   taskWorktreesVisible = false,
   backgroundLedgeOpen = false,
+  newSessionScheduleOpen = false,
+  newSessionSchedulesListed = false,
   settingsSection,
 }: TopicSurface): BroadcastTopic[] {
   // Always held: the session list is in every surface's chrome (sidebar,
@@ -177,6 +186,9 @@ export function topicsForSurface({
   }
   if (taskPickerOpen && (routeName === "new" || routeName === "sessions"))
     topics.add("tasks");
+  if (newSessionScheduleOpen || newSessionSchedulesListed)
+    topics.add("projects");
+  if (newSessionScheduleOpen) topics.add("tasks");
   // The settings BROWSER lists sections without reading any of them, so the
   // rendered section is the only thing that counts here. The session inspector
   // also reads the library to distinguish loaded from unloaded skills, and a
@@ -191,7 +203,8 @@ export function topicsForSurface({
   // resolves the library, so the Sessions inbox does not hold this topic.
   if (
     (routeName === "settings" && settingsSection === "agents") ||
-    routeName === "new"
+    routeName === "new" ||
+    newSessionScheduleOpen
   )
     topics.add("agents");
   // Usage supplies account meters and Settings slots' Automatic previews.

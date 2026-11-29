@@ -4,6 +4,7 @@ import {
   runtimeAccountChoices,
   sessionRuntimeControl,
 } from "./lib/sessionRuntimeControl.ts";
+import type { RuntimeModelsState } from "./components/common/RuntimeEditor.tsx";
 import {
   lazy,
   startTransition,
@@ -951,6 +952,23 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   const guidedSetup = state.onboarding === "setup";
   // Settings configures agents as account/model combinations, so its pickers
   // list every enabled account's models rather than the default account's.
+  // A new-session Schedule's runtime editor: the account/model list's state.
+  const scheduleModelsState = useMemo<RuntimeModelsState>(() => {
+    const error = errorOf(credentialProfileFetch.state);
+    if (error)
+      return {
+        status: "error",
+        error,
+        onRetry: credentialProfileFetch.reload,
+      };
+    return credentialProfileProjection !== undefined
+      ? { status: "ready" }
+      : { status: "loading" };
+  }, [
+    credentialProfileFetch.state,
+    credentialProfileFetch.reload,
+    credentialProfileProjection,
+  ]);
   const settingsAccountModels = useMemo(
     () => accountModelOptions(credentialProfiles, credentialProfileModels),
     [credentialProfiles, credentialProfileModels],
@@ -1395,6 +1413,16 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       (route.name === "initiatives" &&
         Boolean(route.id) &&
         selectedTaskFromHash(locationHash) !== null));
+  // A new-session Schedule's detail reads definitions, Projects and Tasks;
+  // the Schedules page names a new-session target's Project.
+  const newSessionScheduleOpen =
+    route.name === "schedules" &&
+    route.id !== undefined &&
+    state.schedules.find((item) => item.id === route.id)?.target.kind ===
+      "newSession";
+  const newSessionSchedulesListed =
+    route.name === "schedules" &&
+    state.schedules.some((item) => item.target.kind === "newSession");
   const activeTopics = useMemo(
     () =>
       topicsForSurface({
@@ -1412,6 +1440,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         // Only a surface that renders a domain list reads it. The session
         // inspector needs the current skills scan for its loaded/unloaded rows.
         settingsSection: route.name === "settings" ? route.section : undefined,
+        newSessionScheduleOpen,
+        newSessionSchedulesListed,
         sessionInspectorVisible:
           inspectorOpen &&
           (mobileLayout
@@ -1480,6 +1510,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       routedSessionInspectorShown,
       routedTaskInspectorShown,
       backgroundLedgeOpen,
+      newSessionScheduleOpen,
+      newSessionSchedulesListed,
     ],
   );
   useEffect(() => {
@@ -2764,6 +2796,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
             onDelete={actions.deleteSchedule}
             onOpen={navigate}
             onClaimControls={claimPhonePageControls}
+            projects={state.projectList?.projects}
           />
         </Suspense>
       ) : undefined,
@@ -2778,6 +2811,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       actions,
       navigate,
       claimPhonePageControls,
+      state.projectList,
     ],
   );
   const initiativeSelectedTaskId = selectedInitiativeId
@@ -7719,6 +7753,12 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                           onRetryHistory={actions.retryScheduleHistory}
                           onOpen={navigate}
                           onClaimControls={claimDetailControls}
+                          agentTypes={availableAgentTypes}
+                          agentLibrary={state.agentLibrary}
+                          projects={orderedPickerProjects}
+                          tasks={backlogTasks}
+                          accountModels={settingsAccountModels}
+                          accountModelsState={scheduleModelsState}
                         />
                       ) : browserScreen ? null : (
                         <SchedulesPage
@@ -7735,6 +7775,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                           onDelete={actions.deleteSchedule}
                           onOpen={navigate}
                           onClaimControls={claimPageControls}
+                          projects={projects}
                         />
                       )}
                     </Suspense>

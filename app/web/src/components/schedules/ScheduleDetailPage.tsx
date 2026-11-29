@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CalendarClock, Trash2 } from "lucide-react";
-import type { SessionListItem } from "@assistant/shared";
+import type {
+  AccountModelOption,
+  AgentType,
+  EntryLibraryList,
+  ProjectSummary,
+  SessionListItem,
+  TaskSummary,
+} from "@assistant/shared";
 import {
   formatScheduleInstant,
   nextOccurrencesAfter,
@@ -47,6 +54,12 @@ import {
   type ArchivedTargetsRead,
 } from "./ScheduleTargetPicker.tsx";
 import { ScheduleTimingFields } from "./ScheduleTimingFields.tsx";
+import {
+  draftWithScope,
+  newSessionDraftView,
+  ScheduleNewSessionFields,
+} from "./ScheduleNewSessionFields.tsx";
+import type { RuntimeModelsState } from "../common/RuntimeEditor.tsx";
 import { useOnScreen } from "../shell/onScreen.tsx";
 import { openInApp } from "./scheduleLinks.ts";
 import {
@@ -96,6 +109,10 @@ function NotFound({ onOpen }: { onOpen: (path: string) => void }) {
   );
 }
 
+const NONE: readonly never[] = [];
+const NOT_READ: LoadState<EntryLibraryList> = { status: "idle" };
+const MODELS_LOADING: RuntimeModelsState = { status: "loading" };
+
 function timingInput(schedule: ScheduleSummary): ScheduleTimingInput {
   const { timeZone: _zone, ...input } = schedule.timing;
   return input as ScheduleTimingInput;
@@ -130,6 +147,17 @@ interface Props {
   onRetryHistory: (id: string) => void;
   onOpen: (path: string) => void;
   onClaimControls: (keys: readonly string[]) => void;
+  /**
+   * A new-session target's editors, which only that kind reads: the personas
+   * this server offers, the agent definitions, Projects ordered for picking
+   * (`orderProjectsByActivity`), Tasks, and every account's models.
+   */
+  agentTypes?: readonly AgentType[];
+  agentLibrary?: LoadState<EntryLibraryList>;
+  projects?: readonly ProjectSummary[];
+  tasks?: readonly TaskSummary[];
+  accountModels?: readonly AccountModelOption[];
+  accountModelsState?: RuntimeModelsState;
 }
 
 /**
@@ -169,6 +197,12 @@ export function ScheduleDetailPage({
   onRetryHistory,
   onOpen,
   onClaimControls,
+  agentTypes = NONE,
+  agentLibrary = NOT_READ,
+  projects = NONE,
+  tasks = NONE,
+  accountModels = NONE,
+  accountModelsState = MODELS_LOADING,
 }: Props) {
   const [draft, setDraft] = useState<ScheduleUserPatch>({});
   const [deleting, setDeleting] = useState<ScheduleDeleteTarget | null>(null);
@@ -259,9 +293,19 @@ export function ScheduleDetailPage({
     ),
   );
 
+  // A new-session target's D11 view of the draft (`newSessionDraftView`).
+  const library = dataOf(agentLibrary);
+  const newSession = useMemo(
+    () =>
+      shown?.target.kind === "newSession"
+        ? newSessionDraftView(shown.target, draft, library)
+        : undefined,
+    [shown, draft, library],
+  );
   const patch = useMemo(
-    () => (shown ? scheduleDraftPatch(shown, draft) : {}),
-    [shown, draft],
+    () =>
+      shown ? scheduleDraftPatch(shown, draft, newSession?.runtimeBase) : {},
+    [shown, draft, newSession],
   );
   const draftTiming = draft.timing ?? (shown ? timingInput(shown) : undefined);
   // Minute ticks: the preview and the no-future check move with the clock.
@@ -288,7 +332,8 @@ export function ScheduleDetailPage({
     Object.keys(patch).length === 0 ||
     promptInvalid ||
     timingInvalid ||
-    timingError !== null;
+    timingError !== null ||
+    newSession?.incomplete === true;
   const save = useCallback(() => {
     if (saveBlocked) return;
     own(updateKey);
@@ -442,6 +487,27 @@ export function ScheduleDetailPage({
                 }
               />
             </section>
+          ) : newSession && shown.target.kind === "newSession" ? (
+            <ScheduleNewSessionFields
+              scope={newSession.scope}
+              runtime={newSession.runtime}
+              onScope={(scope) =>
+                setDraft((current) =>
+                  shown.target.kind === "newSession"
+                    ? draftWithScope(shown.target, current, scope)
+                    : current,
+                )
+              }
+              onRuntime={(runtime) =>
+                setDraft((current) => ({ ...current, runtime }))
+              }
+              agentTypes={agentTypes}
+              agentLibrary={agentLibrary}
+              projects={projects}
+              tasks={tasks}
+              accountModels={accountModels}
+              accountModelsState={accountModelsState}
+            />
           ) : null}
 
           <div className="flex flex-col gap-2">

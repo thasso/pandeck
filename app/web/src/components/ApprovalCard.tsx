@@ -67,7 +67,7 @@ import {
   estimateSpawnCompactionWindow,
 } from "@assistant/shared";
 import { ErrorNote, Spinner } from "./common/load.tsx";
-import { ModelSelect, ThinkingSelect } from "./common/ModelThinkingSelect.tsx";
+import { RuntimeEditor } from "./common/RuntimeEditor.tsx";
 import { sessionPath } from "../lib/sessionRoutes.ts";
 import {
   CommitFiles,
@@ -949,7 +949,8 @@ function SpawnRow({
                 <SelectItem value="user">User-owned</SelectItem>
               </SelectContent>
             </Select>
-            <ModelSelect
+            <RuntimeEditor
+              mode="spawn"
               models={[...models]}
               value={
                 selected ?? {
@@ -958,22 +959,11 @@ function SpawnRow({
                   credentialProfileId: item.credentialProfileId,
                 }
               }
-              onChange={(model) => onEdit({ model })}
+              onModel={(model) => onEdit({ model })}
               placeholder={item.modelName ?? item.modelId}
-            />
-            {/* With no matched model there is no ladder to offer, and an open
-                picker would show only `off` — one click silently downgrading the
-                row. Locked says "not yet" instead of offering a wrong answer. */}
-            <ThinkingSelect
-              model={ladderModel}
-              value={thinkingLevel}
-              onChange={(level) => onEdit({ thinkingLevel: level })}
-              locked={!ladderModel}
-              {...(ladderModel
-                ? {}
-                : {
-                    title: "Thinking needs the model list, which is not loaded",
-                  })}
+              ladderModel={ladderModel}
+              thinkingLevel={thinkingLevel}
+              onThinking={(level) => onEdit({ thinkingLevel: level })}
             />
           </div>
         ) : (

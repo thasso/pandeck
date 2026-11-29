@@ -15,7 +15,9 @@ import {
   scheduleTargetSessionId,
   scheduleTimingFutureError,
   scheduleTimingsEqual,
+  type ScheduleNewSessionTarget,
   type ScheduleOccurrenceSummary,
+  type ScheduleRuntimeOverrides,
   type ScheduleSummary,
   type ScheduleTiming,
   type ScheduleTimingInput,
@@ -23,6 +25,7 @@ import {
   type ScheduleWeekday,
 } from "@assistant/shared/schedules";
 import type { LoadState } from "./loadState.ts";
+import { wireValueEqual } from "./wireValueEqual.ts";
 
 /** The page's two exclusive filters (U5). */
 export type ScheduleFilter = "active" | "done";
@@ -219,6 +222,12 @@ export function inStoredZone(
 export function scheduleDraftPatch(
   stored: ScheduleSummary,
   draft: ScheduleUserPatch,
+  /**
+   * A new-session draft's runtime before the user's own runtime edit: the D11
+   * result of its target change ({@link scheduleRetargetRuntime}). A drafted
+   * runtime equal to it is not sent, since the server derives the same.
+   */
+  runtimeBase?: ScheduleRuntimeOverrides,
 ): ScheduleUserPatch {
   const patch: ScheduleUserPatch = {};
   if (draft.prompt !== undefined && draft.prompt !== stored.prompt)
@@ -236,7 +245,62 @@ export function scheduleDraftPatch(
     draft.targetSessionId !== scheduleTargetSessionId(stored.target)
   )
     patch.targetSessionId = draft.targetSessionId;
+  if (stored.target.kind === "newSession") {
+    if (
+      draft.newSessionTarget !== undefined &&
+      !wireValueEqual(
+        newSessionScope(draft.newSessionTarget),
+        newSessionScope(stored.target),
+      )
+    )
+      patch.newSessionTarget = newSessionScope(draft.newSessionTarget);
+    if (
+      draft.runtime !== undefined &&
+      (runtimeBase === undefined || !wireValueEqual(draft.runtime, runtimeBase))
+    )
+      patch.runtime = draft.runtime;
+  }
   return patch;
+}
+
+/** The fields of a new-session target the user's target edit sends. */
+export type NewSessionScope = NonNullable<
+  ScheduleUserPatch["newSessionTarget"]
+>;
+
+/** A new-session target's agent, Project and Task, without absent keys. */
+export function newSessionScope(target: NewSessionScope): NewSessionScope {
+  return {
+    agentType: target.agentType,
+    ...(target.agent !== undefined ? { agent: target.agent } : {}),
+    projectId: target.projectId,
+    ...(target.taskId !== undefined ? { taskId: target.taskId } : {}),
+  };
+}
+
+/**
+ * The runtime a new-session target change leaves (D11), as the server derives
+ * it when the save carries no runtime: a definition after a definition, or a
+ * persona after a persona, keeps the runtime and its pin; persona → definition
+ * resets every field to the definition's default; definition → persona takes
+ * the stored definition's current defaults, with no pin. `defaultsOf` is that
+ * definition's default, unknown until its runtime is read.
+ */
+export function scheduleRetargetRuntime(
+  stored: ScheduleNewSessionTarget,
+  scope: Pick<NewSessionScope, "agent">,
+  defaultsOf: (
+    agent: string,
+  ) =>
+    | Required<
+        Pick<ScheduleRuntimeOverrides, "provider" | "modelId" | "thinkingLevel">
+      >
+    | undefined,
+): ScheduleRuntimeOverrides {
+  if ((scope.agent === undefined) === (stored.agent === undefined))
+    return stored.runtime;
+  if (scope.agent !== undefined) return {};
+  return defaultsOf(stored.agent!) ?? {};
 }
 
 /**

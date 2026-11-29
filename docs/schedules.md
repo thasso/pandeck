@@ -441,14 +441,15 @@ compaction the session that wrote it may no longer know why ("check CI for PR
 
 ## Web
 
-- **Schedules page** (`/schedules`, a nav item): name, target, timing, next
-  occurrence, last occurrence with its session, creator, on/off, delete, the
-  Done filter and Pause all. Active and Done are exclusive filters: a disabled
-  Schedule that is not `done` stays under Active and shows Off. While paused the
-  page shows the note "Paused. No new occurrences are claimed: due times are
-  recorded as missed and do not catch up on resume. An occurrence already
-  claimed, including one that fell due just before pausing, may still be
-  delivered."
+- **Schedules page** (`/schedules`, a nav item): name, target (for a new-session
+  target the line "New session · {agent | persona display name} · {Project}{ ·
+  Task-N}"), timing, next occurrence, last occurrence with its session, creator,
+  on/off, delete, the Done filter and Pause all. Active and Done are exclusive
+  filters: a disabled Schedule that is not `done` stays under Active and shows
+  Off. While paused the page shows the note "Paused. No new occurrences are
+  claimed: due times are recorded as missed and do not catch up on resume. An
+  occurrence already claimed, including one that fell due just before pausing,
+  may still be delivered."
 - **Needs-attention count** on the nav item: the literal number of Schedules
   whose last occurrence `failed`, `done` and disabled ones included. There is no
   acknowledge action; deleting the Schedule or a later last occurrence clears
@@ -456,7 +457,34 @@ compaction the session that wrote it may no longer know why ("check CI for PR
 - **Detail** (`/schedules/:id`): editable prompt, timing and target, the
   new-session runtime, the next three occurrences, history (the 50 newest). The
   zone is read-only and shown by name ("Time zone"); every instant the detail
-  shows names it through `formatScheduleInstant`.
+  shows names it through `formatScheduleInstant`. A new-session Schedule gets a
+  Target section (Agent, Project, Task) and a Runtime section instead of the
+  session picker, and no kind switch:
+  - Agent offers the server's personas minus developer, then the agent
+    definitions whose persona is not developer. Project is required. Task offers
+    "No Task", the chosen Project's open Tasks, and the Schedule's current Task
+    whatever its state, so a done or archived Task stays shown and selected.
+    This open-only list is a presentation choice: the server still accepts any
+    existing Task of the Project. Picking another Project clears the Task.
+  - The Runtime section is the shared `RuntimeEditor` (`components/common/`),
+    also the spawn card's model and effort controls. Its model list offers
+    Automatic first, then each account's models: an Automatic pick drops a pin,
+    an account's model pins it. For a definition target an unset field shows
+    "Agent default ({value})" marked "from {agent}", a set one "set here", plus
+    "not in {agent}'s models" when the definition does not list it, and "Use
+    agent default" clears it (the model with its pin). A selected model no
+    account offers stays shown by its stored id, never offered. A list still
+    loading says so rather than "No models available"; a failed read shows on
+    the section with Retry.
+  - D11 shows exactly what is saved: definition → definition and persona →
+    persona keep the runtime and its pin, persona → definition resets every
+    field to the agent default, and definition → persona prefills the stored
+    definition's current default model and effort, without a pin. Save sends
+    `newSessionTarget` only when the agent, Project or Task changed and
+    `runtime` only when the user edited it, so a target-only save leaves the
+    runtime to the server's identical D11 derivation.
+  - Refusals, the developer-target refusal and the stale-kind refusal included,
+    render on the page as "Couldn't save: {reason}", keeping the draft.
 - **Session inspector:** the session's Schedules with an on/off switch each. A
   session a Schedule started links back to it.
 - **Session header:** a chip with the next occurrence of the earliest enabled

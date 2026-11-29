@@ -6,7 +6,9 @@ import {
   type ScheduleActor,
   type ScheduleSummary,
 } from "@assistant/shared/schedules";
+import type { ProjectSummary } from "@assistant/shared";
 import { PageHeader, type PageHeaderBack } from "../PageHeader.tsx";
+import { newSessionTargetLine } from "./scheduleTargetLine.ts";
 import { ListRow } from "../common/ListRow.tsx";
 import { IconButton } from "../common/IconButton.tsx";
 import { EmptyBox, ErrorNote, PaneLoading } from "../common/load.tsx";
@@ -110,6 +112,8 @@ interface Props {
   onDelete: (id: string) => void;
   onOpen: (path: string) => void;
   onClaimControls: (keys: readonly string[]) => void;
+  /** Names a new-session target's Project (D8); absent, its id shows. */
+  projects?: readonly ProjectSummary[] | undefined;
 }
 
 /**
@@ -137,6 +141,7 @@ export function SchedulesPage({
   onDelete,
   onOpen,
   onClaimControls,
+  projects,
 }: Props) {
   const scrollRef = useListScroll({ listKey: "schedules" });
   const [filter, setFilter] = useState<ScheduleFilter>("active");
@@ -148,6 +153,11 @@ export function SchedulesPage({
   );
   const titleOf = useScheduleSessionTitles(
     useMemo(() => scheduleSessionIds(rows), [rows]),
+  );
+  const projectNames = useMemo(
+    () =>
+      new Map((projects ?? []).map((project) => [project.id, project.name])),
+    [projects],
   );
 
   // Pause all and every row's switch show their own write's outcome, adopted
@@ -287,6 +297,14 @@ export function SchedulesPage({
                   key={schedule.id}
                   schedule={schedule}
                   titleOf={titleOf}
+                  targetLine={
+                    schedule.target.kind === "newSession"
+                      ? newSessionTargetLine(
+                          schedule.target,
+                          projectNames.get(schedule.target.projectId),
+                        )
+                      : undefined
+                  }
                   onHeadId={onHeadId}
                   enabledMutation={
                     mutations[scheduleMutationKey(schedule.id, "enabled")]
@@ -319,6 +337,7 @@ export function SchedulesPage({
 function ScheduleRow({
   schedule,
   titleOf,
+  targetLine,
   onHeadId,
   enabledMutation,
   error,
@@ -329,6 +348,8 @@ function ScheduleRow({
 }: {
   schedule: ScheduleSummary;
   titleOf: ReturnType<typeof useScheduleSessionTitles>;
+  /** A new-session target's D8 line. */
+  targetLine: string | undefined;
   /** The On column head, which names every row's switch with its row. */
   onHeadId: string;
   enabledMutation: LoadState<true> | undefined;
@@ -371,7 +392,7 @@ function ScheduleRow({
             {schedule.name}
           </a>
           <span className="col-span-2 truncate">
-            {target?.title ?? targetSessionId}
+            {targetLine ?? target?.title ?? targetSessionId}
           </span>
           <span className="col-span-3 truncate text-muted-foreground">
             {describeScheduleTiming(schedule.timing)}

@@ -12,6 +12,22 @@ const domainTopics = (surface: TopicSurface) =>
   );
 
 describe("topicsForSurface", () => {
+  it("a new-session Schedule's detail holds what its Target editors read", () => {
+    const base = {
+      sidebarVisible: false,
+      sidebarSection: "settings",
+      routeName: "schedules",
+    } as const;
+    expect(domainTopics(base)).toEqual([]);
+    expect(
+      domainTopics({ ...base, newSessionScheduleOpen: true }).sort(),
+    ).toEqual(["agents", "projects", "tasks"]);
+    // The list names a new-session target's Project, and reads nothing else.
+    expect(domainTopics({ ...base, newSessionSchedulesListed: true })).toEqual([
+      "projects",
+    ]);
+  });
+
   it("holds the session list and the Schedules on every surface", () => {
     expect(
       topicsForSurface({
