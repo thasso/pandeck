@@ -71,6 +71,7 @@ import { createDeliveryScheduler } from "../deliveryScheduler.ts";
 import { setDeliveryWake } from "../deliveryWake.ts";
 import { harnessRegistry } from "../harnesses/registry.ts";
 import { piStore } from "../piSdk/piStore.ts";
+import { piSessionFile } from "../piSessionFile.ts";
 import * as queue from "../promptQueue.ts";
 import type { PromptQueueDriver } from "../promptQueue.ts";
 import { upsertProject } from "../projectRegistry.ts";
@@ -80,10 +81,7 @@ import { promptRuntimeSession } from "../session/runtimePrompt.ts";
 import { setSessionCompactionWindow } from "../sessionCompactionWindow.ts";
 import { sessionDeliveryLanes } from "../sessionDeliveryLanes.ts";
 import { buildSessionState } from "../sessionState.ts";
-import {
-  canonicalPiSessionPath,
-  canonicalSessionLogPath,
-} from "../sessionStorage.ts";
+import { canonicalSessionLogPath } from "../sessionStorage.ts";
 import {
   recoverScheduledPromptsOnBoot,
   scheduledPromptKey,
@@ -268,7 +266,7 @@ function observe(occurrence: ScheduleOccurrenceRecord): RestartObservation {
     reader: findAdmittedUserEntry(linked, scheduledPromptKey(occurrence.id)),
     users: userEntries(linked).map((e) => e.clientRequestId ?? null),
     canonicalLogPath: canonicalSessionLogPath(linked),
-    nativePiTranscript: existsSync(canonicalPiSessionPath(linked)),
+    nativePiTranscript: existsSync(piSessionFile(linked)),
     piLive: piStore.getLiveById(linked) !== undefined,
     claudeLive: claudeSdkStore.get(linked) !== undefined,
     ...(meta?.compactionWindow !== undefined

@@ -168,7 +168,7 @@ async function resolveStart(
     title: `${occurrence.name} — ${formatScheduleDate(occurrence.dueAtMs, occurrence.timeZone)}`,
     promptEvidence: { projectId: target.projectId },
   };
-  const spec = await runtimeSessionSpec(runtime.harness, start, runtime);
+  const spec = await runtimeSessionSpec(start, runtime);
   if (!spec)
     throw new StartRefusal(
       `Model ${runtime.provider}/${runtime.modelId} isn't available.`,
