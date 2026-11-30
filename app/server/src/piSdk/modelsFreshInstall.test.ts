@@ -77,7 +77,7 @@ const fixtureModels = (...ids: string[]) =>
     id,
     name: `Catalog ${id}`,
   }));
-function credential(id: string): void {
+function credential(id: string, expires = Date.now() + 24 * 60 * 60_000): void {
   writeFileSync(
     join(piAgentDir(id), "auth.json"),
     JSON.stringify({
@@ -85,7 +85,7 @@ function credential(id: string): void {
         type: "oauth",
         access: "fixture-access",
         refresh: "fixture-refresh",
-        expires: Date.now() + 24 * 60 * 60_000,
+        expires,
         accountId: "fixture-account",
       },
     }),
@@ -135,6 +135,27 @@ test("warmup restores an account's stored catalog into list, lookup and stored-s
     storedSessionModelOption("pi", "openai-codex", "stored")?.name,
     "Catalog stored",
   );
+});
+
+test("an expired token still contributes its catalog while its credential remains ready", async () => {
+  credential(first.id, 0);
+  const before = catalogRequests;
+  try {
+    assert.ok(codex().some((model) => model.id === "stored"));
+    assert.ok(findModel("openai-codex", "stored"));
+    assert.ok(
+      (await listModelsForProfile(first.id)).some(
+        (model) => model.id === "stored",
+      ),
+    );
+    assert.equal(
+      catalogRequests,
+      before,
+      "readiness rechecks do not fetch or renew",
+    );
+  } finally {
+    credential(first.id);
+  }
 });
 
 test("manual and background refreshes publish account-only models without restart", async () => {

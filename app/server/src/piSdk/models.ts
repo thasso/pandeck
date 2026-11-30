@@ -406,12 +406,16 @@ function listRegistryModels(
 /**
  * Fresh-install Codex display union. Read readiness now, not when the runtime
  * was cached: removing a credential must remove its catalog-only models too.
- * Account metadata wins over the built-in fallback. Nothing runs on this union.
+ * Use the same presence/readiness test as per-account listing, not token expiry:
+ * the gateway may still be renewing a signed-in account. Check each account only
+ * once per projection. Nothing runs on this union.
  */
 function freshInstallCodexModels() {
   const models = new Map<string, ReturnType<ModelRegistry["getAll"]>[number]>();
+  let hasCredential = false;
   for (const profile of credentialProfilesOfKind("openai-codex")) {
     if (!openAiProfileHasCredential(profile.id)) continue;
+    hasCredential = true;
     const runtime = resolvedCodexRuntimes.get(profile.id);
     if (!runtime) continue;
     for (const model of runtime.getModels("openai-codex"))
@@ -421,7 +425,7 @@ function freshInstallCodexModels() {
   for (const model of modelRegistry.getAll())
     if (model.provider === "openai-codex" && !models.has(model.id))
       models.set(model.id, model);
-  return [...models.values()];
+  return { models: [...models.values()], hasCredential };
 }
 
 /**
@@ -435,10 +439,14 @@ export function listModels(): ModelOption[] {
       .filter((profile) => profile.enabled)
       .map((profile) => profile.id),
   );
+  const freshCodex =
+    legacyPiProfileId === undefined ? freshInstallCodexModels() : undefined;
   const hasCodexCredential =
-    credentialProfilesOfKind("openai-codex").some((profile) =>
-      openAiProfileHasCredential(profile.id),
-    ) || remoteOpenAiAccountReady();
+    (freshCodex
+      ? freshCodex.hasCredential
+      : credentialProfilesOfKind("openai-codex").some((profile) =>
+          openAiProfileHasCredential(profile.id),
+        )) || remoteOpenAiAccountReady();
   return [
     ...listRegistryModels(
       modelRegistry,
@@ -447,8 +455,8 @@ export function listModels(): ModelOption[] {
         (legacyPiProfileId !== undefined || provider !== "openai-codex"),
       hasCodexCredential,
     ),
-    ...(legacyPiProfileId === undefined && hasCodexCredential
-      ? freshInstallCodexModels().map((model) => toModelOption(model))
+    ...(freshCodex && hasCodexCredential
+      ? freshCodex.models.map((model) => toModelOption(model))
       : []),
     ...listRegistryModels(compatibleCatalog, (provider) =>
       enabled.has(provider),
@@ -973,7 +981,7 @@ export async function findModelForProfile(
  */
 export function findModel(provider: string, id: string) {
   if (provider === "openai-codex" && legacyPiProfileId === undefined)
-    return freshInstallCodexModels().find((model) => model.id === id);
+    return freshInstallCodexModels().models.find((model) => model.id === id);
   if (!isOpenAiCompatibleModelProvider(provider))
     return modelRegistry.find(provider, id);
   syncCompatibleCatalog();
