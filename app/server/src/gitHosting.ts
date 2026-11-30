@@ -2557,8 +2557,14 @@ function githubViewerTeams(
   const teams = githubRequest<
     Array<{ slug?: string; organization?: { login?: string } }>
   >(config, "GET", "/user/teams", { query: { per_page: 100 }, signal }).then(
-    (res) =>
-      Array.isArray(res.data)
+    (res) => {
+      // Answered as someone else (the gateway's account switched): their
+      // teams are neither this principal's to keep nor this caller's.
+      if (res.principal !== principal) {
+        forget();
+        return null;
+      }
+      return Array.isArray(res.data)
         ? new Set(
             res.data
               .filter((team) => team.slug && team.organization?.login)
@@ -2566,13 +2572,18 @@ function githubViewerTeams(
                 `${team.organization!.login}/${team.slug}`.toLowerCase(),
               ),
           )
-        : null,
+        : null;
+    },
     () => {
       // Do not pin a failure for the whole window.
-      viewerTeamsCache.delete(principal);
+      forget();
       return null;
     },
   );
+  const forget = (): void => {
+    if (viewerTeamsCache.get(principal)?.teams === teams)
+      viewerTeamsCache.delete(principal);
+  };
   viewerTeamsCache.set(principal, { at: Date.now(), teams });
   return teams;
 }

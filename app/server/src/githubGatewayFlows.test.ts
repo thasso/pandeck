@@ -79,6 +79,8 @@ const hits = new Map<string, number>();
 const refusals: string[] = [];
 const oidPaths: string[] = [];
 let login = "octo-user";
+/** When set, `/user/teams` answers under this login (an account switch). */
+let teamsLogin: string | undefined;
 
 interface FakePull {
   number: number;
@@ -483,7 +485,8 @@ beforeAll(async () => {
               status,
               headers,
               body: body === null ? "" : JSON.stringify(body),
-              login,
+              login:
+                match.id === "user.teams" && teamsLogin ? teamsLogin : login,
             }),
           ),
         };
@@ -900,6 +903,26 @@ test("the viewer's teams are cached per gateway login", async () => {
   await hosted.pullRequestDetail(7);
   await hosted.listOpenPullRequests();
   expect(hits.get("user.teams")).toBe(before + 1);
+  login = "octo-user";
+});
+
+test("F005: teams answered under another login are not kept for the asked one", async () => {
+  const hosted = provider();
+  login = "alice-user";
+  await hosted.pullRequestDetail(7);
+  // Asked as Alice; the gateway's account switched, so Bob's teams answer.
+  teamsLogin = "bob-user";
+  const before = hits.get("user.teams") ?? 0;
+  await hosted.listOpenPullRequests();
+  expect(hits.get("user.teams")).toBe(before + 1);
+  teamsLogin = undefined;
+  // Back to Alice: her teams are asked afresh, never served from Bob's answer.
+  await hosted.pullRequestDetail(7);
+  await hosted.listOpenPullRequests();
+  expect(hits.get("user.teams")).toBe(before + 2);
+  // And now cached as hers.
+  await hosted.listOpenPullRequests();
+  expect(hits.get("user.teams")).toBe(before + 2);
   login = "octo-user";
 });
 

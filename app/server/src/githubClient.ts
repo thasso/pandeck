@@ -90,6 +90,11 @@ export interface GithubResponse<T> {
   rateRemaining: number | null;
   /** OAuth scopes reported for the token, when reported (classic PATs only). */
   scopes: string[] | null;
+  /**
+   * Who the answer was made as ({@link githubPrincipal}'s form): through the
+   * gateway, the login it answered under, which may differ from the one asked.
+   */
+  principal: string;
 }
 
 /**
@@ -215,6 +220,7 @@ export async function githubRequest<T>(
     nextUrl: parseNextLink(link),
     rateRemaining,
     scopes: parseScopes(scopes),
+    principal,
   };
 }
 
