@@ -74,6 +74,16 @@ vi.mock("node:sqlite", async (importOriginal) => {
   return { ...sqlite, DatabaseSync };
 });
 
+// With the gateway off a Claude account's model listing comes from its CLI
+// (`claudeCliModels.ts`). Suites never spawn a real one: the module stays
+// real but starts with no runner, so an account stays unknown unless a test
+// injects a reader or a fake runner.
+vi.mock(import("../claudeCliModels.ts"), async (importOriginal) => {
+  const actual = await importOriginal();
+  actual.setClaudeCliModelsExecForTests(undefined);
+  return actual;
+});
+
 const testCwd = mkdtempSync(join(tmpdir(), "assistant-server-test-"));
 
 process.env.ASSISTANT_CWD = testCwd;

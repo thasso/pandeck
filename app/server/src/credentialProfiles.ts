@@ -156,24 +156,41 @@ export function setCredentialProfileLoginStuckReader(
   loginStuckReader = reader;
 }
 
-const credentialProfileChangeListeners = new Set<(id: string) => void>();
+/**
+ * Why an account changed, when a listener must tell it apart: a
+ * provider-owned flow completed or replaced its login. Absent for every
+ * other change (metadata, enablement, login state moving).
+ */
+type CredentialProfileChangeReason = "login-completed";
+
+type CredentialProfileChangeListener = (
+  id: string,
+  reason?: CredentialProfileChangeReason,
+) => void;
+
+const credentialProfileChangeListeners =
+  new Set<CredentialProfileChangeListener>();
 
 /**
  * Hear about every change to an account: created, renamed, enabled or
  * disabled, deleted, or its login state moved (a login that finished clears
- * it). Settings-input sign-in cards resolve from this ([Task-729](pa://task/729)).
+ * it, with reason "login-completed"). Settings-input sign-in cards resolve
+ * from this ([Task-729](pa://task/729)).
  */
 export function subscribeCredentialProfileChanges(
-  listener: (id: string) => void,
+  listener: CredentialProfileChangeListener,
 ): () => void {
   credentialProfileChangeListeners.add(listener);
   return () => credentialProfileChangeListeners.delete(listener);
 }
 
-function credentialProfileChanged(id: string): void {
+function credentialProfileChanged(
+  id: string,
+  reason?: CredentialProfileChangeReason,
+): void {
   for (const listener of credentialProfileChangeListeners) {
     try {
-      listener(id);
+      listener(id, reason);
     } catch (err) {
       console.warn("[credential-profiles] change listener failed:", err);
     }
@@ -958,7 +975,7 @@ export function completeCredentialProfileLogin(id: string): void {
   transient.delete(id);
   if (credentialProfileSummaryById(id)?.status === "ready")
     reportAccountLoginCompleted(id);
-  credentialProfileChanged(id);
+  credentialProfileChanged(id, "login-completed");
 }
 
 /** One account as the Settings page shows it, with its current status. */

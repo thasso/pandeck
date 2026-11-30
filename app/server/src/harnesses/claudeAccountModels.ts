@@ -2,13 +2,17 @@
  * Per-account Claude model snapshots (`docs/agent-harnesses.md`, models port):
  * the model ids each Claude account's subscription lists, read through the
  * credential gateway on the account's server lease
- * (`claudeSdk/modelsViaGateway.ts`). In memory only, rebuilt at boot.
+ * (`claudeSdk/modelsViaGateway.ts`) or, with the gateway off, from the
+ * account's own CLI for its subscription login (`claudeCliModels.ts`). In
+ * memory only, rebuilt at boot.
  *
  * An account with no successful read is UNKNOWN, and the models port then
  * offers the curated list as before, except the entitlement-gated models
- * (mythos), which need a listing; a failed read keeps the last success. So a
- * read can only ever narrow an account to what it really lists, or grant it a
- * gated model it lists.
+ * (mythos), which need a listing or grants; a failed read keeps the last
+ * success. So a gateway read can only ever narrow an account to what it really
+ * lists, or grant it a gated model it lists; a CLI read only grants
+ * (`ClaudeModelGrants`), and a CLI answer without a subscription login makes
+ * the account unknown again.
  *
  * Ordering: every read carries a generation. A credential change, the user's
  * Refresh or a deletion starts a new generation, and only a read of the
@@ -16,8 +20,16 @@
  * overwrites the one after it and a deleted account never reappears.
  */
 import { CLAUDE_SDK_PROVIDER } from "@assistant/shared";
+import {
+  ClaudeModelGrants,
+  type ClaudeAccountModelEvidence,
+} from "../claudeSdk/modelResolution.ts";
 import { CLAUDE_SDK_MODELS } from "../claudeSdk/modelSettings.ts";
 import { fetchClaudeModelIdsViaGateway } from "../claudeSdk/modelsViaGateway.ts";
+import {
+  CLAUDE_CLI_SIGNED_OUT,
+  fetchClaudeModelIdsViaCli,
+} from "../claudeCliModels.ts";
 import {
   credentialProfileById,
   listCredentialProfiles,
@@ -31,8 +43,16 @@ import {
   modelUnavailabilityNow,
 } from "./modelUnavailability.ts";
 
-/** One account's listing, or undefined when this server cannot read one. */
-type ClaudeModelsReader = (profileId: string) => Promise<string[] | undefined>;
+/**
+ * One read of an account: a complete listing (the gateway's), grants only
+ * (the CLI's picker, which proves what it names, not what it omits),
+ * "signed-out" when the account answered without a subscription login, or
+ * undefined when this server reads nothing.
+ */
+export type ClaudeModelsRead =
+  string[] | { granted: string[] } | typeof CLAUDE_CLI_SIGNED_OUT | undefined;
+
+type ClaudeModelsReader = (profileId: string) => Promise<ClaudeModelsRead>;
 
 export interface ClaudeAccountModelsDeps {
   read: ClaudeModelsReader;
@@ -51,8 +71,8 @@ interface Read {
 }
 
 interface Entry {
-  /** The last successful listing; undefined while unknown. */
-  ids?: ReadonlySet<string>;
+  /** The last successful listing or grants; undefined while unknown. */
+  ids?: ReadonlySet<string> | ClaudeModelGrants | undefined;
   /** The newest generation; only a read of it publishes. */
   generation: number;
   inFlight?: Read | undefined;
@@ -63,8 +83,8 @@ interface Entry {
 }
 
 export interface ClaudeAccountModelCache {
-  /** The account's last listed ids; undefined while unknown. */
-  ids(profileId: string): ReadonlySet<string> | undefined;
+  /** The account's last listing or grants; undefined while unknown. */
+  ids(profileId: string): ClaudeAccountModelEvidence;
   /**
    * Resolve once the account is known, or at the bound: starts or joins a
    * read while nothing has succeeded yet (never sooner than the retry floor
@@ -77,8 +97,17 @@ export interface ClaudeAccountModelCache {
    * the current generation is joined. Resolves when the reads settle.
    */
   refresh(options: { profileIds?: string[]; force: boolean }): Promise<void>;
-  /** The account's credential changed: a new generation, read now. */
-  credentialChanged(profileId: string): void;
+  /**
+   * The account's credential changed: a new generation, read now if the
+   * account is readable. A completed login (`loginCompleted`) may be another
+   * subscription, so it fences older reads and drops CLI grants, which only
+   * the previous login proved, at once and even for an account that may not
+   * read now (disabled); a gateway listing stays until a read replaces it.
+   */
+  credentialChanged(
+    profileId: string,
+    options?: { loginCompleted?: boolean },
+  ): void;
   /** The account was deleted: its snapshot goes and no older read returns it. */
   forget(profileId: string): void;
   /** Hear which account's listed set actually changed. */
@@ -91,12 +120,15 @@ const CURATED_SDK_IDS = new Set(
 );
 
 function sameIds(
-  a: ReadonlySet<string> | undefined,
-  b: ReadonlySet<string>,
+  a: ClaudeAccountModelEvidence,
+  b: ReadonlySet<string> | ClaudeModelGrants,
 ): boolean {
-  return (
-    a !== undefined && a.size === b.size && [...a].every((id) => b.has(id))
-  );
+  if (a === undefined) return false;
+  if (a instanceof ClaudeModelGrants !== b instanceof ClaudeModelGrants)
+    return false;
+  const x = a instanceof ClaudeModelGrants ? a.ids : a;
+  const y = b instanceof ClaudeModelGrants ? b.ids : b;
+  return x.size === y.size && [...x].every((id) => y.has(id));
 }
 
 export function createClaudeAccountModelCache(
@@ -136,9 +168,9 @@ export function createClaudeAccountModelCache(
     const read: Read = {
       generation,
       done: (async () => {
-        let ids: string[] | undefined;
+        let result: ClaudeModelsRead;
         try {
-          ids = await deps.read(profileId);
+          result = await deps.read(profileId);
         } catch (err) {
           if (!current()) return;
           entry.failedAt = deps.now();
@@ -149,8 +181,19 @@ export function createClaudeAccountModelCache(
           );
           return;
         }
-        // No gateway: nothing was read, and no attempt counts.
-        if (ids === undefined || !current()) return;
+        // No reader (gateway off, no CLI reader): no attempt counts.
+        if (result === undefined || !current()) return;
+        if (result === CLAUDE_CLI_SIGNED_OUT) {
+          // A confirmed answer, not a failure: the account is unknown again,
+          // its grants gone, and the retry floor spares routing a CLI per
+          // pick until it signs in (a login is a credential change).
+          entry.failedAt = deps.now();
+          if (entry.ids === undefined) return;
+          entry.ids = undefined;
+          publish(profileId);
+          return;
+        }
+        const ids = Array.isArray(result) ? result : result.granted;
         const listed = new Set(ids);
         if (![...CURATED_SDK_IDS].some((id) => listed.has(id))) {
           entry.failedAt = deps.now();
@@ -160,16 +203,22 @@ export function createClaudeAccountModelCache(
           return;
         }
         entry.failedAt = undefined;
-        // Every successful listing, forced or background, changed or not,
-        // clears the refusals of the ids it names (`modelUnavailability.ts`).
-        clearListedModels(
-          profileId,
-          CLAUDE_SDK_PROVIDER,
-          listed,
-          readStartedAt,
-        );
-        if (sameIds(entry.ids, listed)) return;
-        entry.ids = listed;
+        const listing = Array.isArray(result);
+        // Every successful gateway listing, forced or background, changed or
+        // not, clears the refusals of the ids it names
+        // (`modelUnavailability.ts`). CLI grants never do: a picker row may
+        // come from the CLI's cached catalog, and a provider refusal is the
+        // stronger evidence.
+        if (listing)
+          clearListedModels(
+            profileId,
+            CLAUDE_SDK_PROVIDER,
+            listed,
+            readStartedAt,
+          );
+        const next = listing ? listed : new ClaudeModelGrants(listed);
+        if (sameIds(entry.ids, next)) return;
+        entry.ids = next;
         publish(profileId);
       })().finally(() => {
         if (entry.inFlight !== read) return;
@@ -240,7 +289,19 @@ export function createClaudeAccountModelCache(
       );
     },
 
-    credentialChanged(profileId) {
+    credentialChanged(profileId, { loginCompleted = false } = {}) {
+      const entry = entries.get(profileId);
+      if (loginCompleted && entry) {
+        // Whether or not the account may read now (a disabled one may not):
+        // fence every older read and drop what the previous login granted.
+        entry.generation = nextGeneration++;
+        entry.failedAt = undefined;
+        entry.stalledAt = undefined;
+        if (entry.ids instanceof ClaudeModelGrants) {
+          entry.ids = undefined;
+          publish(profileId);
+        }
+      }
       void forced(profileId);
     },
 
@@ -262,13 +323,21 @@ export function createClaudeAccountModelCache(
 
 const MODELS_FETCH_TIMEOUT_MS = 8_000;
 
-async function readViaGateway(
-  profileId: string,
-): Promise<string[] | undefined> {
-  // With the gateway off nothing reads: the server never holds a Claude token.
+async function readListing(profileId: string): Promise<ClaudeModelsRead> {
+  // Either way the server never holds a Claude token: the gateway spends the
+  // server lease, and without it the account's own CLI (brokered) asks with
+  // its login.
   const access = await serverGatewayAccess(profileId);
-  if (!access) return undefined;
-  return fetchClaudeModelIdsViaGateway(access, MODELS_FETCH_TIMEOUT_MS);
+  if (access)
+    return fetchClaudeModelIdsViaGateway(access, MODELS_FETCH_TIMEOUT_MS);
+  const ids = await fetchClaudeModelIdsViaCli(
+    profileId,
+    MODELS_FETCH_TIMEOUT_MS,
+  );
+  // The CLI's picker proves what it names, not what it omits: a catalog it
+  // could not fetch answers generic rows. So its ids only GRANT gated models;
+  // everything else resolves as on an unknown account.
+  return Array.isArray(ids) ? { granted: ids } : ids;
 }
 
 function readableClaudeProfile(profileId: string): boolean {
@@ -277,7 +346,7 @@ function readableClaudeProfile(profileId: string): boolean {
 }
 
 const DEFAULT_DEPS: ClaudeAccountModelsDeps = {
-  read: readViaGateway,
+  read: readListing,
   readable: readableClaudeProfile,
   now: () => Date.now(),
   ensureBoundMs: 10_000,
@@ -306,7 +375,7 @@ export function resetClaudeAccountModelsForTests(
 /** The Claude account's listed model ids; undefined while unknown. */
 export function claudeAccountModelIds(
   profileId: string,
-): ReadonlySet<string> | undefined {
+): ClaudeAccountModelEvidence {
   return cache.ids(profileId);
 }
 
@@ -342,8 +411,16 @@ export function startClaudeAccountModelRefresh(): () => void {
     void cache.refresh({ force: false });
   }, CLAUDE_MODELS_REFRESH_INTERVAL_MS);
   timer.unref?.();
-  const unsubscribeChanges = subscribeCredentialProfileChanges((id) => {
-    if (readableClaudeProfile(id)) cache.credentialChanged(id);
+  const unsubscribeChanges = subscribeCredentialProfileChanges((id, reason) => {
+    // A completed login invalidates even a disabled account's grants; only
+    // reading waits for it to be enabled (`credentialChanged` checks that).
+    const loginCompleted = reason === "login-completed";
+    if (
+      loginCompleted
+        ? credentialProfileById(id)?.provider === "claude"
+        : readableClaudeProfile(id)
+    )
+      cache.credentialChanged(id, { loginCompleted });
   });
   const unsubscribeDeleted = subscribeCredentialProfileDeleted((id) =>
     cache.forget(id),

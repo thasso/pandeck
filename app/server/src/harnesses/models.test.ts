@@ -6,6 +6,8 @@ import type {
 } from "@assistant/shared";
 import { beforeEach, test, vi } from "vitest";
 import {
+  claudeProfileEnvironment,
+  claudeProfileHasCredential,
   credentialProfileById,
   listCredentialProfiles,
   subscribeCredentialProfileChanges,
@@ -21,13 +23,18 @@ import {
   toModelOption,
 } from "../piSdk/models.ts";
 import { CLAUDE_SDK_MODELS } from "../claudeSdk/modelSettings.ts";
+import { setClaudeCliModelsExecForTests } from "../claudeCliModels.ts";
 import { resetClaudeAccountModelsForTests } from "./claudeAccountModels.ts";
 import {
   markModelUnavailable,
   modelMarkedUnavailable,
   resetModelUnavailabilityForTests,
 } from "./modelUnavailability.ts";
-import { COMPANY, PRIVATE } from "../test/claudeListings.ts";
+import {
+  cliInitializeStdout,
+  COMPANY,
+  PRIVATE,
+} from "../test/claudeListings.ts";
 import { curatedModelOption } from "./curatedModels.ts";
 import {
   accountLacksModel,
@@ -55,6 +62,9 @@ vi.mock("../settings.ts", () => ({
 }));
 vi.mock("../credentialProfiles.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../credentialProfiles.ts")>()),
+  // The CLI listing's environment: these accounts exist only in this mock.
+  claudeProfileEnvironment: vi.fn(),
+  claudeProfileHasCredential: vi.fn(),
   credentialProfileById: vi.fn(),
   listCredentialProfiles: vi.fn(),
   subscribeCredentialProfileChanges: vi.fn(),
@@ -423,6 +433,75 @@ test("mythos is offered once where a company account lists it, never by private,
     }),
     true,
   );
+});
+
+test("without a gateway an account's CLI listing offers mythos where the subscription has it", async () => {
+  const settings = { claudeSdk: { enabled: true } } as AppSettings;
+  profiles = [claudeAccount("subscription")];
+  // The default reader: the gateway is off here, so the CLI is asked.
+  resetClaudeAccountModelsForTests({ readable: (id) => id === "subscription" });
+  vi.mocked(claudeProfileEnvironment).mockReturnValue({});
+  vi.mocked(claudeProfileHasCredential).mockReturnValue(true);
+  setClaudeCliModelsExecForTests(async () => ({
+    error: null,
+    stdout: cliInitializeStdout([
+      { value: "opus", resolvedModel: "claude-opus-5-5" },
+      ...COMPANY.map((value) => ({ value })),
+    ]),
+    stderr: "",
+  }));
+  try {
+    const offered = claudeIds(
+      await modelsForAccount({ id: "subscription", provider: "claude" }),
+    );
+    assert.ok(offered.includes("mythos"));
+    assert.ok(claudeIds(pickerModels(settings)).includes("mythos"));
+    assert.equal(
+      await accountOffersModel("subscription", "claude-sdk", "mythos"),
+      true,
+    );
+  } finally {
+    setClaudeCliModelsExecForTests(undefined);
+  }
+});
+
+test("without a gateway generic CLI rows neither narrow an account nor grant mythos, logged in or out", async () => {
+  const generic = [
+    { value: "default", resolvedModel: "claude-opus-5-5" },
+    { value: "fable", resolvedModel: "claude-fable-5-2" },
+    { value: "sonnet", resolvedModel: "claude-sonnet-5-5" },
+    { value: "haiku", resolvedModel: "claude-haiku-5-5" },
+  ];
+  vi.mocked(claudeProfileEnvironment).mockReturnValue({});
+  vi.mocked(claudeProfileHasCredential).mockReturnValue(true);
+  try {
+    for (const login of [{}, { subscriptionType: "Claude Team" }]) {
+      profiles = [claudeAccount("generic")];
+      resetClaudeAccountModelsForTests({ readable: (id) => id === "generic" });
+      setClaudeCliModelsExecForTests(async () => ({
+        error: null,
+        stdout: cliInitializeStdout(generic, login),
+        stderr: "",
+      }));
+      const offered = claudeIds(
+        await modelsForAccount({ id: "generic", provider: "claude" }),
+      );
+      assert.deepEqual(offered, UNKNOWN_OFFERED);
+      // An ungated candidate the rows omit stays runnable as a pin.
+      assert.equal(
+        await accountLacksModel("generic", "claude-sdk", "fable", {
+          pinnedModelId: "claude-fable-5-1",
+        }),
+        false,
+      );
+      assert.equal(
+        await accountLacksModel("generic", "claude-sdk", "mythos"),
+        true,
+      );
+    }
+  } finally {
+    setClaudeCliModelsExecForTests(undefined);
+  }
 });
 
 test("a pin is judged exactly: offered and lacking are complements on an enabled account", async () => {

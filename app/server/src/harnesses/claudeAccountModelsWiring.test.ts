@@ -9,6 +9,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, test, vi } from "vitest";
+import { listedSet } from "../test/claudeListings.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "claude-models-wiring-"));
 process.env.ASSISTANT_CWD = tmp;
@@ -104,8 +105,10 @@ test("startup and hourly read every enabled Claude account; logins, relogins and
     [priv.id, team.id].sort(),
   );
   await answer({ [priv.id]: NO_HAIKU });
-  assert.ok(!claudeAccountModelIds(priv.id)!.has("claude-haiku-5-5"));
-  assert.ok(claudeAccountModelIds(team.id)!.has("claude-haiku-5-5"));
+  assert.ok(
+    !listedSet(claudeAccountModelIds(priv.id))!.has("claude-haiku-5-5"),
+  );
+  assert.ok(listedSet(claudeAccountModelIds(team.id))!.has("claude-haiku-5-5"));
   assert.deepEqual(changed.sort(), [priv.id, team.id].sort());
 
   // Hourly: the timer reads them again; a changed listing publishes.
@@ -135,13 +138,15 @@ test("startup and hourly read every enabled Claude account; logins, relogins and
   await flush();
   before.resolve(ALL);
   await answer({});
-  assert.ok(!claudeAccountModelIds(priv.id)!.has("claude-haiku-5-5"));
+  assert.ok(
+    !listedSet(claudeAccountModelIds(priv.id))!.has("claude-haiku-5-5"),
+  );
 
   // A relogin (another completed login) reads again too.
   completeCredentialProfileLogin(priv.id);
   assert.equal(readsOf(priv.id).length, 1);
   await answer({ [priv.id]: ALL });
-  assert.ok(claudeAccountModelIds(priv.id)!.has("claude-haiku-5-5"));
+  assert.ok(listedSet(claudeAccountModelIds(priv.id))!.has("claude-haiku-5-5"));
 
   // Enabling an account reads it; disabling one, or any non-Claude change,
   // reads nothing.
@@ -194,10 +199,91 @@ test("the user's Refresh forces a fresh read of every enabled Claude account, kn
   assert.equal(vi.mocked(refreshModels).mock.calls.length, 1);
   await answer({ [known.id]: NO_HAIKU, [fresh.id]: NO_HAIKU });
   assert.deepEqual(await refreshed, { models: [] }, "pi's result is returned");
-  assert.ok(!claudeAccountModelIds(known.id)!.has("claude-haiku-5-5"));
+  assert.ok(
+    !listedSet(claudeAccountModelIds(known.id))!.has("claude-haiku-5-5"),
+  );
 
   // The read the Refresh superseded never lands over it.
   stale.resolve(ALL);
   await flush();
-  assert.ok(!claudeAccountModelIds(fresh.id)!.has("claude-haiku-5-5"));
+  assert.ok(
+    !listedSet(claudeAccountModelIds(fresh.id))!.has("claude-haiku-5-5"),
+  );
+});
+
+test("a completed login drops the previous login's CLI grants at once, even while its read fails; a rename keeps them", async () => {
+  const { ClaudeModelGrants } = await import("../claudeSdk/modelResolution.ts");
+  const MYTHOS = ["claude-mythos-5-2", "claude-mythos-5-1"];
+  const pending: Array<{
+    resolve: (read: { granted: string[] }) => void;
+    reject: (err: Error) => void;
+  }> = [];
+  resetClaudeAccountModelsForTests({
+    read: () =>
+      new Promise((resolve, reject) => pending.push({ resolve, reject })),
+  });
+  const account = createCredentialProfile({ name: "Sub", provider: "claude" });
+  stop = startClaudeAccountModelRefresh();
+  pending
+    .splice(0)
+    .forEach((read) => read.resolve({ granted: [...ALL, ...MYTHOS] }));
+  await flush();
+  const granted = () => {
+    const evidence = claudeAccountModelIds(account.id);
+    return evidence instanceof ClaudeModelGrants ? evidence.ids : undefined;
+  };
+  assert.ok(granted()?.has("claude-mythos-5-2"));
+
+  // Metadata: a new read whose failure keeps the same login's grants.
+  renameCredentialProfile(account.id, "Renamed");
+  assert.ok(granted()?.has("claude-mythos-5-2"), "kept during the read");
+  pending.splice(0).forEach((read) => read.reject(new Error("failed")));
+  await flush();
+  assert.ok(granted()?.has("claude-mythos-5-2"), "kept after its failure");
+
+  // A completed login may be another subscription: gone before its read ends…
+  changed = [];
+  completeCredentialProfileLogin(account.id);
+  assert.equal(claudeAccountModelIds(account.id), undefined);
+  assert.deepEqual(changed, [account.id]);
+  // …and still gone when that read fails.
+  pending.splice(0).forEach((read) => read.reject(new Error("failed")));
+  await flush();
+  assert.equal(claudeAccountModelIds(account.id), undefined);
+  deleteCredentialProfile(account.id);
+});
+
+test("a login completed while the account is disabled still drops its grants; enabling reads, and a failed read brings nothing back", async () => {
+  const { ClaudeModelGrants } = await import("../claudeSdk/modelResolution.ts");
+  const pending: Array<{
+    id: string;
+    resolve: (read: { granted: string[] }) => void;
+    reject: (err: Error) => void;
+  }> = [];
+  resetClaudeAccountModelsForTests({
+    read: (id) =>
+      new Promise((resolve, reject) => pending.push({ id, resolve, reject })),
+  });
+  const account = createCredentialProfile({ name: "Sub", provider: "claude" });
+  stop = startClaudeAccountModelRefresh();
+  pending
+    .splice(0)
+    .forEach((read) =>
+      read.resolve({ granted: [...ALL, "claude-mythos-5-2"] }),
+    );
+  await flush();
+  assert.ok(claudeAccountModelIds(account.id) instanceof ClaudeModelGrants);
+
+  setCredentialProfileEnabled(account.id, false);
+  pending.splice(0);
+  completeCredentialProfileLogin(account.id);
+  assert.equal(claudeAccountModelIds(account.id), undefined, "dropped at once");
+  assert.equal(pending.length, 0, "a disabled account reads nothing");
+
+  setCredentialProfileEnabled(account.id, true);
+  assert.equal(pending.length, 1, "enabling reads");
+  pending.splice(0).forEach((read) => read.reject(new Error("failed")));
+  await flush();
+  assert.equal(claudeAccountModelIds(account.id), undefined);
+  deleteCredentialProfile(account.id);
 });

@@ -4,6 +4,7 @@
  * They are model ids only: no account, token or credential.
  * Only types are imported, so a test may load this before it sets `DATA_DIR`.
  */
+import type { ClaudeAccountModelEvidence } from "../claudeSdk/modelResolution.ts";
 import type { ClaudeAccountModelsDeps } from "../harnesses/claudeAccountModels.ts";
 
 /** The company account: every id it lists, mythos included. */
@@ -58,3 +59,42 @@ export const MYTHOS_LESS_READS: ReadonlyArray<
   ["gateway off", { read: async () => undefined }],
   ["private", { read: async () => [...PRIVATE] }],
 ];
+
+/**
+ * The CLI's stream-json stdout for one `initialize` control request
+ * (`claudeCliModels.ts`): a system line, then the answer carrying `rows` as
+ * its models. A subscription login names its `subscriptionType`; a logged-out
+ * profile names none and still lists generic rows. No real account fields.
+ */
+export function cliInitializeStdout(
+  rows: ReadonlyArray<{ value: string; resolvedModel?: string }>,
+  { subscriptionType }: { subscriptionType?: string } = {
+    subscriptionType: "Claude Team",
+  },
+): string {
+  const account =
+    subscriptionType === undefined
+      ? { tokenSource: "none", apiProvider: "firstParty" }
+      : { subscriptionType, apiProvider: "firstParty" };
+  return [
+    JSON.stringify({ type: "system", subtype: "status" }),
+    JSON.stringify({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: "pa-model-listing",
+        response: { commands: [], models: rows, account },
+      },
+    }),
+    "",
+  ].join("\n");
+}
+
+/** The evidence as a complete listing, failing a test that got grants. */
+export function listedSet(
+  evidence: ClaudeAccountModelEvidence,
+): ReadonlySet<string> | undefined {
+  if (evidence !== undefined && !(evidence instanceof Set))
+    throw new Error("expected a complete listing, not grants");
+  return evidence as ReadonlySet<string> | undefined;
+}

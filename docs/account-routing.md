@@ -432,9 +432,11 @@ existence of another enterprise session does not constrain its refinement.
 Automatic candidates must be enabled, serve the model (`accountServesModel`),
 not need login, offer the exact model and requested effort, and not be benched.
 A Claude account offers the curated models its subscription lists through the
-gateway (`GET /v1/models`, `docs/agent-harnesses.md` models port); while its
-listing is unknown it offers the whole curated list. pi availability comes from
-each account's isolated SDK runtime.
+gateway (`GET /v1/models`) or, with the gateway off, its own CLI's answer for a
+subscription login, which only grants gated models and never narrows the others
+(`docs/agent-harnesses.md` models port); while its listing is unknown it offers
+the curated list except the gated `mythos`. pi availability comes from each
+account's isolated SDK runtime.
 
 Entitlement is a hard filter, applied before every ranking tier and fallback: a
 Claude account that cannot run the model (`lacksModel`, the per-account rule in
