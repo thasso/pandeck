@@ -141,6 +141,8 @@ const profileRuntimes = new Map<string, Promise<ModelRuntime>>(
     ? [[legacyPiProfileId, Promise.resolve(modelRuntime)]]
     : [],
 );
+/** Resolved Codex runtimes for synchronous display reads, never run routing. */
+const resolvedCodexRuntimes = new Map<string, ModelRuntime>();
 /** What each compatible account's runtime has registered, by account id. */
 const compatibleRegistrations = new Map<string, string>();
 /**
@@ -161,6 +163,9 @@ interface ProfileLoginOperation {
 const profileLogins = new Map<string, ProfileLoginOperation>();
 setCredentialProfileDeletedHandler((id) => {
   profileRuntimes.delete(id);
+  const hadCodexRuntime = resolvedCodexRuntimes.delete(id);
+  if (hadCodexRuntime && legacyPiProfileId === undefined)
+    notifyPickerModelsChanged();
   // A deleted account's held runtime serves nothing: its key goes nowhere.
   const held = compatibleRuntimes.get(id);
   if (held?.getRegisteredProviderConfig(id)) held.unregisterProvider(id);
@@ -228,9 +233,22 @@ export function modelRuntimeForProfile(
       );
       runtime = creating;
     } else {
-      runtime = ModelRuntime.create(
+      const creating: Promise<ModelRuntime> = ModelRuntime.create(
         serverRuntimeOptions(piAgentDir(profileId)),
-      ).then(guardServerRuntime);
+      )
+        .then(guardServerRuntime)
+        .then((created) => {
+          // A deleted or superseded creation must not repopulate the display.
+          if (profileRuntimes.get(profileId) === creating)
+            resolvedCodexRuntimes.set(profileId, created);
+          return created;
+        })
+        .catch((error: unknown) => {
+          if (profileRuntimes.get(profileId) === creating)
+            profileRuntimes.delete(profileId);
+          throw error;
+        });
+      runtime = creating;
     }
     profileRuntimes.set(profileId, runtime);
   }
@@ -386,8 +404,29 @@ function listRegistryModels(
 }
 
 /**
- * Every model the pickers offer: the default OpenAI account's, and every
- * enabled compatible account's. A display list only: no run resolves here.
+ * Fresh-install Codex display union. Read readiness now, not when the runtime
+ * was cached: removing a credential must remove its catalog-only models too.
+ * Account metadata wins over the built-in fallback. Nothing runs on this union.
+ */
+function freshInstallCodexModels() {
+  const models = new Map<string, ReturnType<ModelRegistry["getAll"]>[number]>();
+  for (const profile of credentialProfilesOfKind("openai-codex")) {
+    if (!openAiProfileHasCredential(profile.id)) continue;
+    const runtime = resolvedCodexRuntimes.get(profile.id);
+    if (!runtime) continue;
+    for (const model of runtime.getModels("openai-codex"))
+      if (model.provider === "openai-codex" && !models.has(model.id))
+        models.set(model.id, model);
+  }
+  for (const model of modelRegistry.getAll())
+    if (model.provider === "openai-codex" && !models.has(model.id))
+      models.set(model.id, model);
+  return [...models.values()];
+}
+
+/**
+ * Every model the pickers offer: the legacy default's, or the signed-in Codex
+ * accounts' union, and enabled compatible accounts'. No run resolves here.
  */
 export function listModels(): ModelOption[] {
   syncCompatibleCatalog();
@@ -396,14 +435,21 @@ export function listModels(): ModelOption[] {
       .filter((profile) => profile.enabled)
       .map((profile) => profile.id),
   );
+  const hasCodexCredential =
+    credentialProfilesOfKind("openai-codex").some((profile) =>
+      openAiProfileHasCredential(profile.id),
+    ) || remoteOpenAiAccountReady();
   return [
     ...listRegistryModels(
       modelRegistry,
-      (provider) => !isOpenAiCompatibleModelProvider(provider),
-      credentialProfilesOfKind("openai-codex").some((profile) =>
-        openAiProfileHasCredential(profile.id),
-      ) || remoteOpenAiAccountReady(),
+      (provider) =>
+        !isOpenAiCompatibleModelProvider(provider) &&
+        (legacyPiProfileId !== undefined || provider !== "openai-codex"),
+      hasCodexCredential,
     ),
+    ...(legacyPiProfileId === undefined && hasCodexCredential
+      ? freshInstallCodexModels().map((model) => toModelOption(model))
+      : []),
     ...listRegistryModels(compatibleCatalog, (provider) =>
       enabled.has(provider),
     ),
@@ -551,8 +597,7 @@ export async function refreshModels(): Promise<{
   // network, so a model published an hour ago stays invisible with no sign
   // that nothing was fetched.
   //
-  // Another account's failures do not fail the button — the default runtime's
-  // projection is what this returns — but they are named.
+  // Another account's failures do not fail the button, but they are named.
   const errors = await refreshOpenAiRuntimes(true);
   return {
     models: listModels(),
@@ -562,7 +607,17 @@ export async function refreshModels(): Promise<{
 
 const pickerModelsListeners = new Set<() => void>();
 
-/** Hear when a background refresh changed what {@link listModels} offers. */
+function notifyPickerModelsChanged(): void {
+  for (const listener of pickerModelsListeners) {
+    try {
+      listener();
+    } catch (err) {
+      console.warn("[models] models-changed listener:", errorText(err));
+    }
+  }
+}
+
+/** Hear when a catalog refresh or account lifecycle changed the picker. */
 export function subscribePickerModelsChanged(listener: () => void): () => void {
   pickerModelsListeners.add(listener);
   return () => pickerModelsListeners.delete(listener);
@@ -586,13 +641,7 @@ export function refreshModelCatalogsInBackground(): Promise<void> {
       if (errors.length > 0)
         console.warn("[models] background catalog refresh:", errors.join("; "));
       if (JSON.stringify(listModels()) === before) return;
-      for (const listener of pickerModelsListeners) {
-        try {
-          listener();
-        } catch (err) {
-          console.warn("[models] models-changed listener:", errorText(err));
-        }
-      }
+      notifyPickerModelsChanged();
     } catch (err) {
       console.warn("[models] background catalog refresh:", errorText(err));
     } finally {
@@ -772,7 +821,11 @@ export function startOpenAiProfileLogin(
       .then(async () => {
         if (deleted) return;
         const runtime = await modelRuntimeForProfile(profileId);
-        if (!deleted) await refreshRuntime(runtime, true);
+        if (!deleted) {
+          await refreshRuntime(runtime, true);
+          if (!deleted && legacyPiProfileId === undefined)
+            notifyPickerModelsChanged();
+        }
       })
       .catch(() => {})
       .finally(() => {
@@ -915,11 +968,12 @@ export async function findModelForProfile(
 }
 
 /**
- * The global lookup for display: the default OpenAI account's model, or a
- * compatible account's from the key-less catalog. No run, open or model
- * change resolves through it.
+ * The global lookup for display: the legacy default's model, the fresh-install
+ * Codex union, or a compatible account's key-less catalog. Runs never resolve here.
  */
 export function findModel(provider: string, id: string) {
+  if (provider === "openai-codex" && legacyPiProfileId === undefined)
+    return freshInstallCodexModels().find((model) => model.id === id);
   if (!isOpenAiCompatibleModelProvider(provider))
     return modelRegistry.find(provider, id);
   syncCompatibleCatalog();
