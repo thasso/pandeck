@@ -26,6 +26,7 @@ function settings(overrides: Partial<GithubSettings> = {}): GithubSettings {
     tokenConfigured: true,
     defaultOwner: "",
     packageProxyEnabled: true,
+    gatewayCoverage: null,
     ...overrides,
   };
 }

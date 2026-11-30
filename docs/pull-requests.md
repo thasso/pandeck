@@ -332,6 +332,43 @@ refusal, the new body is success with a warning, anything else is an "outcome
 unknown" error. A successful write whose read-back differs or cannot be read is
 `updated-partial`. Only a confirmed body is projected onto the live cards.
 
+## GitHub through the gateway (client mode)
+
+On a Pandeck server in gateway client mode, its own GitHub pull-request work on
+a COVERED repository goes through the gateway edge's `github.api` forwarder
+(Task-1448; contract in `docs/workers.md`, "GitHub API forwarding"), with the
+user's own GitHub token, which never leaves the gateway. A repository is covered
+when the gateway's GitHub App has an installation on its owner that the user's
+token reaches, and that installation selects all repositories or lists this one
+(owner and name compared case-insensitively). Settings → GitHub names the
+coverage. Routing is per repository (`githubConfigForRepo`): covered takes the
+gateway, anything else the local Settings PAT exactly as before, or no provider.
+A covered repository never falls back to the PAT: a gateway failure is reported
+with its fixed text, so no flow mixes principals. Before the first complete
+coverage read after a start, and while GitHub is not connected at the gateway,
+nothing is covered and every repository takes today's path; server mode is
+unchanged.
+
+Through the gateway on a covered repository: the managed `worktree_*` pull
+request tools (create, body, ready, retarget, finish with merge or close and
+their branch deletions, base), the default-branch merge approval and its
+executor, Workflow code delivery (CI observation, pull request detail and mark
+ready), the Pull Requests view and inventory with their merge and checkout, card
+actions and the card watcher, push links, the PR workflow, the merge path,
+managed delivery targets, worktree hosting, `github_watch_pull_request_checks`,
+and the Task inspector's linked GitHub issues and ticket search. The other
+`github_*` tools keep the PAT. Only `api.github.com` is reached and no redirect
+is followed, so a covered repository's remote must name its current name. Every
+write there is the user's own, the merge's REST ref delete and the close's
+GraphQL `updateRefs` delete included; a merge is always `direct_merge`, never a
+rules bypass.
+
+GitHub ticket search is typed in every mode: per config group (covered
+repositories on the gateway, the others on the PAT, in one search) it asks
+issues (`is:issue`) and pull requests (`is:pr`) apart, unless the text names a
+type itself, and keeps the 10 most recently updated; a query over 1,024
+characters is refused before it is sent.
+
 ## Repository pull-request capabilities
 
 What a repository ALLOWS is read from provider metadata, never assumed:

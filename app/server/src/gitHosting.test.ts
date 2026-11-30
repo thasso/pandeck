@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { test, vi } from "vitest";
-import type { GithubApiConfig } from "./githubClient.ts";
+import type { GithubTokenConfig } from "./githubClient.ts";
 import type { ForgejoApiConfig } from "./forgejoClient.ts";
 import { getGithubToolConfig } from "./githubSettings.ts";
 import { getForgejoToolConfig } from "./forgejoSettings.ts";
@@ -48,7 +48,7 @@ import {
 // Local builders retain each fixture's config while exercising the public factory.
 function githubProvider(
   ref: RemoteRepoRef,
-  config: GithubApiConfig,
+  config: GithubTokenConfig,
   signal?: AbortSignal,
 ) {
   vi.mocked(getGithubToolConfig).mockReturnValue(config);

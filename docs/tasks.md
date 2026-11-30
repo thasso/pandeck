@@ -56,7 +56,9 @@ change or remove it. The search is
 GitHub in parallel, each skipped when not configured, scoped to the Task's
 Project's Jira projects and GitHub repository, else to the user's own work. An
 exact key, ref or pasted link resolves to that ticket; an empty query lists
-recent ones.
+recent ones. GitHub's half is typed (issues and pull requests asked apart) and
+in client mode takes the gateway for covered repositories
+(`docs/pull-requests.md`, "GitHub through the gateway").
 
 Tasks used to hold lists of Jira keys and GitHub refs. Migration
 `0071_task_single_ticket.sql` kept the first (a Jira key before a GitHub ref) as

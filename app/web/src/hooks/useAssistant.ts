@@ -343,6 +343,7 @@ const defaultSettings: AppSettings = {
     tokenConfigured: false,
     defaultOwner: "",
     packageProxyEnabled: true,
+    gatewayCoverage: null,
   },
   forgejo: {
     enabled: false,

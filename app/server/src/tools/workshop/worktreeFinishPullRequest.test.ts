@@ -17,7 +17,18 @@ import type {
   PullRequestRepositoryCapabilities,
   TaskSummary,
 } from "@assistant/shared";
-import type { GitHostingProvider } from "../../gitHosting.ts";
+import {
+  hostingProviderFor,
+  setGithubMergeWaitForTests,
+  type GitHostingProvider,
+} from "../../gitHosting.ts";
+import type { GithubGatewayConfig } from "../../githubClient.ts";
+import {
+  decodeGithubApiRequest,
+  encodeClientMessage,
+} from "../../gateway/clientMethods.ts";
+import { matchGithubApi } from "../../gateway/githubApi.ts";
+import { mergePullRequestAndProject } from "../../pullRequestMerge.ts";
 import type { WorktreeRow } from "../../db/worktreeStore.ts";
 import type { ToolCallContext } from "../../mcp/tool.ts";
 import type { PullRequestReadiness } from "../pullRequestCheckWatch.ts";
@@ -2118,5 +2129,181 @@ describe("approved default-branch merge", () => {
     setManagedMergeApprovalOperationsForTests(ops);
     await assert.rejects(run.execute(card(), {}), /project changed/);
     assert.deepEqual(ops.calls.merges, []);
+  });
+});
+
+/* ------------------ V6: client mode, through the gateway ------------------- */
+
+// Task-1448: in client mode the provider is the gateway transport and the
+// merge is the real shared seam. A default-branch merge still only stages an
+// approval; the approval's executor then sends exactly one `pulls.merge`, a
+// direct merge on the approved head; a non-default base merges directly.
+describe("client mode: merges through the gateway", () => {
+  const MERGE_UUID = "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
+
+  function gatewayHosting(defaultBranch: string) {
+    const sent: Array<{ id: string; body: unknown }> = [];
+    let merged = false;
+    const pull = () => ({
+      number: 91,
+      title: "Task-588: finish the loop",
+      html_url: "https://github.com/acme/project/pull/91",
+      state: merged ? "closed" : "open",
+      merged,
+      draft: false,
+      mergeable: true,
+      node_id: "PR_91",
+      head: {
+        ref: row.branch,
+        sha: HEAD,
+        repo: { full_name: "acme/project", node_id: "R_1" },
+      },
+      base: { ref: row.baseBranch },
+    });
+    const config: GithubGatewayConfig = {
+      apiBaseUrl: "https://api.github.com",
+      gateway: {
+        login: "octo-user",
+        async send(request) {
+          const decoded = decodeGithubApiRequest(encodeClientMessage(request));
+          const match = matchGithubApi(decoded);
+          assert.ok(match, `refused: ${decoded.method} ${decoded.path}`);
+          sent.push({ id: match.id, body: decoded.body?.value });
+          const answer = (status: number, body: unknown) => ({
+            status,
+            headers: {},
+            body: body === null ? "" : JSON.stringify(body),
+            login: "octo-user",
+          });
+          switch (match.id) {
+            case "repo.get":
+              return answer(200, {
+                default_branch: defaultBranch,
+                allow_squash_merge: true,
+                allow_merge_commit: true,
+                allow_rebase_merge: false,
+              });
+            case "pulls.get":
+              return answer(200, pull());
+            case "pulls.merge":
+              return answer(202, {
+                status: "pending",
+                details: { uuid: MERGE_UUID, merge_action: "direct_merge" },
+              });
+            case "pulls.mergeStatus":
+              merged = true;
+              return answer(200, { status: "merged" });
+            case "pulls.list":
+              // The branch's own pull request; nothing is based on it.
+              return answer(
+                200,
+                decoded.query.head === `acme:${row.branch}` && !merged
+                  ? [pull()]
+                  : [],
+              );
+            case "refs.delete":
+              return answer(204, null);
+            default:
+              throw new Error(`unexpected ${match.id}`);
+          }
+        },
+      },
+    };
+    const hosted = hostingProviderFor(
+      { service: "github", owner: "acme", repo: "project" },
+      undefined,
+      config,
+    );
+    const merges = () => sent.filter((request) => request.id === "pulls.merge");
+    return { hosted, merges };
+  }
+
+  function clientOps(defaultBranch: string) {
+    const gateway = gatewayHosting(defaultBranch);
+    const ops = operations({
+      hosting: async () => ({
+        provider: gateway.hosted,
+        repository: { host: "github.com", owner: "acme", repo: "project" },
+      }),
+      capabilities: async () => ({
+        defaultBranch,
+        mergeMethods: ["squash", "merge"],
+        canClose: true,
+      }),
+      merge: mergePullRequestAndProject,
+    });
+    return { ops, merges: gateway.merges };
+  }
+
+  beforeEach(() => {
+    setGithubMergeWaitForTests({ delaysMs: [1], pause: async () => true });
+    return () => {
+      setGithubMergeWaitForTests();
+      setManagedMergeApprovalOperationsForTests();
+    };
+  });
+
+  test("into the default branch: approval-pending and no pulls.merge; the executor then sends exactly one", async () => {
+    const { ops, merges } = clientOps(row.baseBranch);
+    const result = await createWorktreeFinishPullRequestTool(ops).execute(
+      {
+        worktreeId: row.id,
+        action: "merge",
+        method: "squash",
+        deleteRemoteBranch: false,
+      },
+      context(),
+    );
+    assert.equal(details(result).status, "approval-pending");
+    assert.deepEqual(merges(), []);
+
+    const approved = ops.calls.approvals[0]!;
+    const card: ApprovalCard = {
+      renderKind: "approval",
+      id: "appr-1",
+      sessionId: "caller-session",
+      kind: "managedPullRequestMerge",
+      status: "pending",
+      title: "Merge #91",
+      createdAt: 1,
+      body: approved,
+    };
+    setManagedMergeApprovalOperationsForTests(ops);
+    await managedPullRequestMergeApprovalExecutor.prepare?.(card, undefined);
+    const outcome = await managedPullRequestMergeApprovalExecutor.execute(
+      card,
+      {},
+    );
+    assert.match(outcome.resultSummary, /Merged #91/);
+    assert.deepEqual(merges(), [
+      {
+        id: "pulls.merge",
+        body: {
+          merge_method: "squash",
+          sha: HEAD,
+          merge_action: "direct_merge",
+        },
+      },
+    ]);
+  });
+
+  test("into a non-default base: a direct merge", async () => {
+    const { ops, merges } = clientOps("main");
+    const result = await createWorktreeFinishPullRequestTool(ops).execute(
+      { worktreeId: row.id, action: "merge", method: "merge" },
+      context(),
+    );
+    assert.equal(details(result).status, "merged");
+    assert.equal(details(result).approvalRequired, false);
+    assert.deepEqual(merges(), [
+      {
+        id: "pulls.merge",
+        body: {
+          merge_method: "merge",
+          sha: HEAD,
+          merge_action: "direct_merge",
+        },
+      },
+    ]);
   });
 });

@@ -1117,6 +1117,20 @@ export interface GithubSettings {
    * the token; see `docs/package-proxy.md`.
    */
   packageProxyEnabled: boolean;
+  /**
+   * Client mode only (null otherwise): the owners whose repositories the
+   * gateway's GitHub App installation covers, so their pull requests, merges,
+   * CI watches and ticket search use the gateway's GitHub connection rather
+   * than the token above (`docs/pull-requests.md`). Empty when nothing is
+   * covered, GitHub is not connected at the gateway included.
+   */
+  gatewayCoverage: GithubGatewayCoverage[] | null;
+}
+
+/** One covered owner: every repository, or how many the installation selects. */
+export interface GithubGatewayCoverage {
+  owner: string;
+  repositories: "all" | number;
 }
 
 /** Patch sent by the settings UI. The token is write-only and never echoed back. */

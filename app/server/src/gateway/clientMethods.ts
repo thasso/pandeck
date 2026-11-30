@@ -1061,6 +1061,52 @@ export function encodeGithubApiAnswer(answer: {
   };
 }
 
+const GITHUB_API_ANSWER_HEADER_MAX = 2048;
+/** A GitHub login, as `vaultMethods.ts` checks the vault's view. */
+const GITHUB_API_LOGIN_RE = /^[A-Za-z0-9-]{1,39}$/;
+const GITHUB_API_ANSWER_BODY_MAX = 16 * 1024 * 1024;
+
+/**
+ * Pandeck's read of a `github.api` answer: exactly its four members, a
+ * status GitHub could send, only the passed headers (each at most 2 KiB), a
+ * body of at most 16 MiB and a GitHub login; anything else is malformed.
+ */
+export function decodeGithubApiAnswer(payload: Payload): {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+  login: string;
+} {
+  const answer = record(payload.json);
+  const headers = record(answer?.headers);
+  if (
+    !answer ||
+    !headers ||
+    hasOtherStreams(payload) ||
+    Object.keys(answer).length !== 4 ||
+    !Number.isInteger(answer.status) ||
+    (answer.status as number) < 100 ||
+    (answer.status as number) > 599 ||
+    typeof answer.body !== "string" ||
+    answer.body.length > GITHUB_API_ANSWER_BODY_MAX ||
+    typeof answer.login !== "string" ||
+    !GITHUB_API_LOGIN_RE.test(answer.login) ||
+    Object.entries(headers).some(
+      ([name, value]) =>
+        !(GITHUB_API_ANSWER_HEADERS as readonly string[]).includes(name) ||
+        typeof value !== "string" ||
+        value.length > GITHUB_API_ANSWER_HEADER_MAX,
+    )
+  )
+    malformed("github.api answer");
+  return {
+    status: answer.status as number,
+    headers: { ...(headers as Record<string, string>) },
+    body: answer.body,
+    login: answer.login,
+  };
+}
+
 /** Whether `payload` carries a text stream, or a bytes stream not in `allowed`. */
 function hasOtherStreams(payload: Payload, allowed: string[] = []): boolean {
   return (

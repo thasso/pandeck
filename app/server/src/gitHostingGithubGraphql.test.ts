@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, test, vi } from "vitest";
-import type { GithubApiConfig } from "./githubClient.ts";
+import type { GithubTokenConfig } from "./githubClient.ts";
 import { getGithubToolConfig } from "./githubSettings.ts";
 vi.mock("./githubSettings.ts", async (importActual) => ({
   ...(await importActual<typeof import("./githubSettings.ts")>()),
@@ -22,7 +22,7 @@ import {
 
 function githubProvider(
   ref: RemoteRepoRef,
-  config: GithubApiConfig,
+  config: GithubTokenConfig,
   signal?: AbortSignal,
 ) {
   vi.mocked(getGithubToolConfig).mockReturnValue(config);

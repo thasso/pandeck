@@ -5,11 +5,33 @@ import {
   type TicketSearchResult,
 } from "@assistant/shared";
 import { jiraIssueUrl, jiraPost, type JiraApiConfig } from "./jiraClient.ts";
-import { githubRequest, type GithubApiConfig } from "./githubClient.ts";
-import { resolveGithubLinkedIssues } from "./githubLinkedIssues.ts";
+import {
+  githubPrincipal,
+  githubRequest,
+  type GithubApiConfig,
+} from "./githubClient.ts";
+import {
+  resolveGithubLinkedIssues,
+  type GithubConfigForRepo,
+} from "./githubLinkedIssues.ts";
 
 /** How many results each source offers: a picker, not a search page. */
 const LIMIT = 10;
+
+/** GitHub's longest search query that the gateway forwards. */
+const GITHUB_QUERY_MAX = 1024;
+const GITHUB_QUERY_TOO_LONG =
+  "The GitHub search is too long; shorten the text or the Project's repositories.";
+
+/**
+ * Which config each GitHub search uses: per repository (the gateway for one
+ * it covers in client mode, else the PAT), and for a search scoped to no
+ * repository.
+ */
+export interface GithubSearchConfigs {
+  forRepo: GithubConfigForRepo;
+  unscoped: GithubApiConfig | null;
+}
 
 export interface TicketSearchQuery {
   /** Free text, a Jira key, a GitHub `owner/repo#123`, or a pasted link. */
@@ -30,7 +52,7 @@ export interface TicketSearchQuery {
 export async function searchTickets(
   query: TicketSearchQuery,
   jira: JiraApiConfig | null,
-  github: GithubApiConfig | null,
+  github: GithubSearchConfigs,
 ): Promise<TicketSearchResponse> {
   const q = query.q.trim();
   const jiraKey = parseJiraIssueKey(q);
@@ -57,7 +79,7 @@ export async function searchTickets(
           searchJira(jira, q, jiraKey, validJiraProjects(query.jiraProjects)),
         )
       : Promise.resolve([]),
-    github && !jiraKey
+    !jiraKey
       ? settle("github", () =>
           searchGithub(github, q, githubRef, validRepos(query.repos)),
         )
@@ -111,25 +133,48 @@ async function searchJira(
   );
 }
 
-type GithubSearchPage = {
-  items?: Array<{
-    number?: number;
-    title?: string;
-    state?: string;
-    html_url?: string;
-    repository_url?: string;
-    pull_request?: { merged_at?: string | null };
-  }>;
+type GithubSearchItem = {
+  number?: number;
+  title?: string;
+  state?: string;
+  html_url?: string;
+  repository_url?: string;
+  updated_at?: string;
+  pull_request?: { merged_at?: string | null };
 };
 
+type GithubSearchPage = { items?: GithubSearchItem[] };
+
+/** The type qualifiers GitHub's search needs with a user token (D7). */
+const GITHUB_TYPE_QUALIFIERS = new Set([
+  "is:issue",
+  "is:pr",
+  "is:pull-request",
+  "type:issue",
+  "type:pr",
+]);
+
+function namesType(text: string): boolean {
+  return text
+    .split(/\s+/)
+    .some((token) => GITHUB_TYPE_QUALIFIERS.has(token.toLowerCase()));
+}
+
+/**
+ * GitHub's half: an exact ref resolves that one ticket; anything else is a
+ * typed search per config group (a covered repository takes the gateway, any
+ * other the PAT, one with neither is skipped), issues and pull requests
+ * asked apart unless the text names a type, merged newest first. One
+ * failing request fails the source.
+ */
 async function searchGithub(
-  config: GithubApiConfig,
+  configs: GithubSearchConfigs,
   q: string,
   ref: string | null,
   repos: string[],
 ): Promise<TicketSearchResult[]> {
   if (ref) {
-    const issues = await resolveGithubLinkedIssues(config, [ref]);
+    const issues = await resolveGithubLinkedIssues(configs.forRepo, [ref]);
     return issues.map((issue) => ({
       source: "github",
       ref: issue.ref,
@@ -139,43 +184,63 @@ async function searchGithub(
       isPullRequest: issue.isPullRequest,
     }));
   }
-  const scope = repos.length
-    ? repos.map((repo) => `repo:${repo}`).join(" ")
-    : "involves:@me";
-  const { data } = await githubRequest<GithubSearchPage>(
-    config,
-    "GET",
-    "/search/issues",
-    {
-      query: {
-        q: `${q ? `${q} ` : ""}${scope}${q ? "" : " is:open"}`,
-        sort: "updated",
-        order: "desc",
-        per_page: LIMIT,
-      },
-    },
-  );
-  return (data.items ?? []).flatMap((item) => {
-    // `repository_url` is `…/repos/owner/repo`; the ref is built from it.
-    const repo = /\/repos\/([^/]+\/[^/]+)$/.exec(item.repository_url ?? "");
-    if (!repo || !item.number) return [];
-    return [
-      {
-        source: "github" as const,
-        ref: `${repo[1]}#${item.number}`,
-        title: item.title ?? "",
-        status: item.pull_request?.merged_at
-          ? "merged"
-          : item.state === "closed"
-            ? "closed"
-            : "open",
-        url:
-          item.html_url ??
-          `https://github.com/${repo[1]}/issues/${item.number}`,
-        isPullRequest: item.pull_request !== undefined,
-      },
-    ];
+  const groups = new Map<
+    string,
+    { config: GithubApiConfig; scope: string[] }
+  >();
+  if (repos.length) {
+    for (const repo of repos) {
+      const [owner = "", name = ""] = repo.split("/");
+      const config = configs.forRepo(owner, name);
+      if (!config) continue;
+      const key = githubPrincipal(config);
+      const group = groups.get(key) ?? { config, scope: [] };
+      group.scope.push(`repo:${repo}`);
+      groups.set(key, group);
+    }
+  } else if (configs.unscoped) {
+    groups.set("", { config: configs.unscoped, scope: ["involves:@me"] });
+  }
+  const queries = [...groups.values()].flatMap(({ config, scope }) => {
+    const base = `${q ? `${q} ` : ""}${scope.join(" ")}${q ? "" : " is:open"}`;
+    return (namesType(q) ? [base] : [`${base} is:issue`, `${base} is:pr`]).map(
+      (text) => ({ config, text }),
+    );
   });
+  if (queries.some(({ text }) => text.length > GITHUB_QUERY_MAX))
+    throw new Error(GITHUB_QUERY_TOO_LONG);
+  const pages = await Promise.all(
+    queries.map(({ config, text }) =>
+      githubRequest<GithubSearchPage>(config, "GET", "/search/issues", {
+        query: { q: text, sort: "updated", order: "desc", per_page: LIMIT },
+      }),
+    ),
+  );
+  return pages
+    .flatMap(({ data }) => data.items ?? [])
+    .sort((a, b) => (b.updated_at ?? "").localeCompare(a.updated_at ?? ""))
+    .slice(0, LIMIT)
+    .flatMap((item) => {
+      // `repository_url` is `…/repos/owner/repo`; the ref is built from it.
+      const repo = /\/repos\/([^/]+\/[^/]+)$/.exec(item.repository_url ?? "");
+      if (!repo || !item.number) return [];
+      return [
+        {
+          source: "github" as const,
+          ref: `${repo[1]}#${item.number}`,
+          title: item.title ?? "",
+          status: item.pull_request?.merged_at
+            ? "merged"
+            : item.state === "closed"
+              ? "closed"
+              : "open",
+          url:
+            item.html_url ??
+            `https://github.com/${repo[1]}/issues/${item.number}`,
+          isPullRequest: item.pull_request !== undefined,
+        },
+      ];
+    });
 }
 
 /** Text inside a JQL string literal: quotes and backslashes escaped, and the

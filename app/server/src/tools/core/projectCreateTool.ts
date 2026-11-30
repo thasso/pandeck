@@ -37,7 +37,7 @@ import { parseRemoteUrl, type RemoteRepoRef } from "../../gitHosting.ts";
 import {
   githubRequest,
   resolveAuthenticatedLogin,
-  type GithubApiConfig,
+  type GithubTokenConfig,
 } from "../../githubClient.ts";
 import {
   getGithubConfigIfAvailable,
@@ -456,7 +456,7 @@ function isGithubStatus(error: unknown, status: number): boolean {
   );
 }
 
-function githubHost(config: GithubApiConfig): HostApi {
+function githubHost(config: GithubTokenConfig): HostApi {
   return {
     async login(signal) {
       const login = await resolveAuthenticatedLogin(config, signal);

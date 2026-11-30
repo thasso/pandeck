@@ -30,7 +30,10 @@
  * (gateway client 1.3, Task-1441 P8a) opens a reservation with
  * `uploads.open` and sends the approved bytes as `uploads.put` chunks of at
  * most 1 MiB, each bounded at 30 s; the apply that consumes it is bounded
- * for its bytes, `uploadApplyCallMs(W)`, at most 155 s.
+ * for its bytes, `uploadApplyCallMs(W)`, at most 155 s. GitHub work for a
+ * repository the gateway's GitHub App installation covers (gateway client
+ * 1.6, Task-1448) goes out as `github.api` through `remoteGithub.ts`, which
+ * reads the coverage after every connect.
  */
 import {
   mirrorRemoteCredentialProfiles,
@@ -44,6 +47,7 @@ import {
   decodeAccounts,
   decodeClientIdentity,
   decodeFileAnswer,
+  decodeGithubApiAnswer,
   decodeIntegrationStatus,
   decodeLoginEvent,
   decodeApplyAnswer,
@@ -77,6 +81,10 @@ import {
   isIntegrationRefusalCode,
   rememberAtlassianStatus,
 } from "./remoteIntegrations.ts";
+import {
+  installRemoteGithub,
+  type RemoteGithubResult,
+} from "./remoteGithub.ts";
 import {
   installRemoteLoginPort,
   remoteLoginEvent,
@@ -306,6 +314,7 @@ export function startGatewayClientLink(
       remoteLoginsReconnected();
       resolveReady(true);
       void readIntegrationStatus(opened);
+      github.connected();
     } catch (err) {
       log(`unavailable: ${failure(err)}`);
       // An unpublished dial goes with its failed connect; the redial replaces it.
@@ -475,6 +484,66 @@ export function startGatewayClientLink(
       );
     }
   };
+  /**
+   * One `github.api` call on the current connection. Its signal cancels it
+   * and settles it at once; the edge's late answer retires the request
+   * unread. It never throws: a failure is the edge's code, or
+   * `gateway_unavailable` when the link could not ask or read the answer.
+   */
+  const githubCall = async (
+    request: object,
+    signal: AbortSignal,
+  ): Promise<RemoteGithubResult> => {
+    const opened = connection;
+    if (!opened) return { ok: false, code: "gateway_unavailable" };
+    const aborted: RemoteGithubResult = { ok: false, code: "aborted" };
+    let stop = (): void => {};
+    const stopped = new Promise<RemoteGithubResult>((resolve) => {
+      stop = () => resolve(aborted);
+      signal.addEventListener("abort", stop, { once: true });
+    });
+    if (signal.aborted) return aborted;
+    try {
+      return await Promise.race([
+        opened
+          .request(
+            CLIENT_METHODS.githubApi,
+            encodeClientMessage(request),
+            signal,
+          )
+          .then((answer): RemoteGithubResult =>
+            signal.aborted
+              ? aborted
+              : { ok: true, answer: decodeGithubApiAnswer(answer) },
+          ),
+        stopped,
+      ]);
+    } catch (err) {
+      if (err instanceof WorkerRequestNotSentError && signal.aborted)
+        return aborted;
+      if (err instanceof WorkerRequestError)
+        return { ok: false, code: err.code };
+      log(`${CLIENT_METHODS.githubApi}: ${failure(err)}`);
+      return { ok: false, code: "gateway_unavailable" };
+    } finally {
+      signal.removeEventListener("abort", stop);
+    }
+  };
+  const github = installRemoteGithub(
+    { call: githubCall },
+    {
+      log,
+      onCoverageChanged: () => {
+        void import("./settingsService.ts")
+          .then(({ announceSettingsWritten }) =>
+            announceSettingsWritten(["github"]),
+          )
+          .catch((err: unknown) =>
+            log(`announcing the GitHub coverage failed: ${errorText(err)}`),
+          );
+      },
+    },
+  );
   const uninstallIntegrations = installRemoteIntegrationPort({
     async set(input) {
       return decodeIntegrationStatus(
@@ -898,6 +967,7 @@ export function startGatewayClientLink(
       uninstall();
       uninstallLogins();
       uninstallIntegrations();
+      github.uninstall();
       uninstallTools();
       if (redial) clearTimeout(redial);
       connection?.end("the server link closed");

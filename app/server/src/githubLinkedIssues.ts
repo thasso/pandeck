@@ -1,14 +1,22 @@
 import { parseGithubIssueRef, type GithubLinkedIssue } from "@assistant/shared";
 import { githubRequest, type GithubApiConfig } from "./githubClient.ts";
 
+/** The config for one repository's reads, or null when none serves it. */
+export type GithubConfigForRepo = (
+  owner: string,
+  repo: string,
+) => GithubApiConfig | null;
+
 /**
  * Live title/state for the GitHub issues linked to a Task, one conditional
- * REST read each (an unchanged issue answers `304` and costs no budget). A ref
- * GitHub will not answer — deleted, private to another token — is simply left
- * out, as the Jira lookup does, so the row shows its bare ref.
+ * REST read each (an unchanged issue answers `304` and costs no budget), each
+ * with its repository's config (`githubConfigForRepo`: the gateway for a
+ * covered repository in client mode). A ref GitHub will not answer — deleted,
+ * private to another token — or that no config serves is simply left out, as
+ * the Jira lookup does, so the row shows its bare ref.
  */
 export async function resolveGithubLinkedIssues(
-  config: GithubApiConfig,
+  configFor: GithubConfigForRepo,
   refs: string[],
   signal?: AbortSignal,
 ): Promise<GithubLinkedIssue[]> {
@@ -16,6 +24,8 @@ export async function resolveGithubLinkedIssues(
     refs.map(async (ref): Promise<GithubLinkedIssue | null> => {
       const parts = parseGithubIssueRef(ref);
       if (!parts) return null;
+      const config = configFor(parts.owner, parts.repo);
+      if (!config) return null;
       try {
         const { data } = await githubRequest<{
           title?: string;

@@ -2004,16 +2004,16 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.5`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.6`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
-  Task-1446, 1.5 `git.pushTicket`, Task-1447, and a peer of any 1.x connects),
-  on the worker protocol's framing: `client.hello`, `accounts.list` and the
-  gateway's `accounts.changed`, `leases.grant`, `leases.client` (the server's
-  own requests, one lease per account and client), `leases.bindSession`,
-  `leases.revoke` and `leases.reconcileWorker`, all on the calling client's
-  leases and its user's accounts only; `accounts.remove`; and the login API
-  below.
+  Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, and a
+  peer of any 1.x connects), on the worker protocol's framing: `client.hello`,
+  `accounts.list` and the gateway's `accounts.changed`, `leases.grant`,
+  `leases.client` (the server's own requests, one lease per account and client),
+  `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
+  calling client's leases and its user's accounts only; `accounts.remove`; and
+  the login API below.
 - **Logins** (Task-1385, M11; the edge's `gateway/logins.ts`, the vault's
   `gateway/vaultLogins.ts` behind `VaultPort.login`):
   `logins.start {kind, accountId?, name?}` answers `{loginId, accountId}`; the
@@ -4076,6 +4076,115 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   (`scripts/bun-git-push-check.mjs`, `docs/deployment.md`) nor live acceptance
   against GitHub has passed yet; until they do, the behavior above is the
   contract, not a verified result on the packaged runtime.
+
+- **GitHub API forwarding** (`gateway-client/1.6`, Task-1448;
+  `gateway/githubApi.ts`, decoded in `gateway/clientMethods.ts`, Pandeck's side
+  in `remoteGithub.ts`).
+  `github.api {method, path, query?, body?, ifNoneMatch?}` carries one of
+  Pandeck's own GitHub REST or GraphQL calls; the edge adds the client user's
+  own GitHub token (R-ME), sends it to `api.github.com` and answers
+  `{status, headers, body, login}` whatever GitHub's status (2xx, 304, 3xx, 4xx,
+  5xx; no redirect is followed). `headers` holds only `etag`, `link` and the
+  three `x-ratelimit-*` fields, `body` GitHub's text, `login` the user's GitHub
+  login, never the token. The request has exactly those keys and no stream:
+  `method` GET, POST, PATCH, PUT or DELETE; `path` relative to the API root (no
+  scheme, host, query or fragment, at most 2,048 characters); `query` a flat
+  object of at most 16 strings of at most 2,048 characters; `body` a JSON value
+  of at most 1 MiB encoded; `ifNoneMatch` one quoted ETag of at most 256
+  characters, GET only. Anything else is `invalid_params`. A `cancel` aborts the
+  request to GitHub. The user comes from the client's registry entry, never the
+  payload, and each call reads the vault's cached view of the user's GitHub
+  record (`integrations.get`), as `git.credential` does.
+
+  The allowlist is closed and matched on the decoded path, segment by segment,
+  then on the exact query keys and body rules of each entry; the path is
+  re-encoded from its segments. Its 22 ids: `repo.get`, `pulls.list`,
+  `pulls.create`, `pulls.get`, `pulls.update` (exactly one of `base`, `body` or
+  `state: "closed"`), `pulls.merge` (`merge-async` with exactly `merge_method`,
+  a lowercase 40-hex `sha` and `merge_action: "direct_merge"`),
+  `pulls.mergeStatus`, `pulls.reviewers`, `pulls.reviews`, `stacks.get`,
+  `checks.runs`, `checks.status` (a lowercase 40-hex commit id; Pandeck
+  lowercases it), `refs.delete` (DELETE of `git/refs/heads/{branch…}`),
+  `issues.get`, `issues.comment`, `user.teams`, `user.installations`,
+  `user.installationRepos`, `search.issues` (a query of at most 1,024 characters
+  naming a standalone `is:issue`, `is:pr`, `is:pull-request`, `type:issue` or
+  `type:pr`), `graphql.query`, `graphql.markReady` and `graphql.deleteRef`; page
+  and `per_page` values are bounded per entry. The GraphQL rules: a mutation
+  passes only as the exact document Pandeck sends, shared through the
+  import-free `githubGraphqlDocuments.ts` (`MARK_READY` with exactly `{id}`;
+  `DELETE_REF` with one ref update whose `afterOid` is 40 zeros, so `updateRefs`
+  only deletes). Any other document goes through a lexer that skips strings,
+  block strings and comments and requires one `query` (or anonymous) operation,
+  no `mutation`, `subscription` or `fragment` definition, top-level fields
+  (aliases included) only `repository` and `viewer`, at most 64 KiB and at most
+  64 variables.
+
+  Bounds: 8 calls in flight per client and 32 per edge (else `github_busy`); the
+  vault read 10 s; 15 s from the vault's answer to GitHub's last byte (else
+  `github_unreachable`); GitHub's body at most 16 MiB, collected rather than
+  piped (else `github_too_large`); each passed header at most 2 KiB. Each call
+  logs `github.api: <id|none> <status|code> <ms>ms`, never an owner, repository,
+  number, branch, query value, body, header value or token, and writes nothing.
+  Pandeck queues its calls FIFO, 8 in flight and 256 waiting (else
+  `queue_full`), bounds each at 20 s (`timeout`), and retries `github_busy`
+  after 250, 500 and 1,000 ms.
+
+  | Code                   | When                                                        |
+  | ---------------------- | ----------------------------------------------------------- |
+  | `invalid_params`       | the request's shape, before anything else                   |
+  | `github_not_allowed`   | no allowlist entry matches, before any vault or GitHub call |
+  | `github_busy`          | 8 calls of this client or 32 of the edge in flight          |
+  | `github_not_connected` | the vault holds no GitHub record for the user               |
+  | `github_reconnect`     | the record's sign-in was refused                            |
+  | `vault_locked`         | the vault is locked                                         |
+  | `vault_unavailable`    | any other vault answer, or the vault read's 10 s            |
+  | `github_unreachable`   | no connection to GitHub, or the 15 s bound                  |
+  | `github_too_large`     | GitHub's body over 16 MiB                                   |
+
+  These are typed method failures (`GITHUB_API_FAILURES`, each with its fixed
+  text), not `GATEWAY_REFUSAL_MARKER` refusals: the edge never makes up a
+  GitHub-shaped status or body, so nothing reads one as a dead login. Pandeck
+  shows each code's fixed text; an edge before 1.6 answers `unknown_method`
+  ("update the gateway").
+
+  | Hop                                           | Carries                                                                                      |
+  | --------------------------------------------- | -------------------------------------------------------------------------------------------- |
+  | Pandeck → edge client port                    | `github.api` on the client's mutual-TLS link, one request per call                           |
+  | edge ↔ vault (`gateway-vault/1.3`, unchanged) | `integrations.get {userId, "github"}` → the access view, held in edge memory for one request |
+  | edge → api.github.com                         | one HTTPS request, head rebuilt from scratch, `Authorization: Bearer <user token>`           |
+  | api.github.com → edge → Pandeck               | status, the five passed headers, body text and the login, or a typed failure                 |
+
+  Coverage: in client mode Pandeck routes a repository through `github.api` when
+  the gateway's GitHub App installation, as the user's token sees it, covers it:
+  an `all` installation covers every repository of its owner, a `selected` one
+  its listed repositories (`GET /user/installations`, then each selected
+  installation's repositories, at most 5 and 30 pages). Any other repository
+  uses the local PAT, or nothing. Coverage is held in memory, empty at start,
+  and Settings → GitHub names it. A complete read replaces it;
+  `github_not_connected`, a reconnect of the link, a 401 on the read and
+  `unknown_method` clear it; every other failure keeps it, so a running flow
+  does not switch principal. A 404 on a selected installation's repositories
+  keeps it and re-reads once at once. The read runs on every connect, then every
+  10 minutes, every 60 s while cleared, and after `unknown_method` only on the
+  next connect; a page cap reached logs one fixed line and keeps the coverage.
+  Each read is answered 304 when the page fits the ETag cache (bodies up to 256
+  K characters; a larger page costs a full request), so most reads spend no rate
+  limit; the cache is keyed by the answer's login. Timers are unref'd and stop,
+  with any running read aborted, when the link closes.
+
+  Accepted exposure (P5-D4, as D-4): any process that can open the relay's
+  socket, that is Pandeck's account and its agents (M17), can call `github.api`.
+  On a box with a local PAT this narrows what they can do today (read the PAT
+  file and do anything it permits): no token on the box, a closed allowlist,
+  `updateRefs` only deleting, and `direct_merge` only, never a rules bypass. On
+  a box without a PAT it adds a capability on covered repositories: as the user
+  and without Pandeck's card, such a process can merge (into the default branch
+  too), close, create, edit a body or base, mark ready and delete branches; the
+  push route already lets the same processes push. GitHub rulesets and branch
+  protection remain the authority.
+
+  Rollout: deploy the edge first. Pandeck against an edge before 1.6 gets
+  `unknown_method`, covers nothing and behaves as before.
 
 - **Pandeck in client mode** (`remoteIntegrations.ts`, installed by
   `gatewayClientLink.ts`): Settings → Jira sends a newly entered token with the

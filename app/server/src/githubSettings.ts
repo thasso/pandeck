@@ -20,10 +20,16 @@ import {
 import {
   GITHUB_API_BASE,
   type GithubApiConfig,
+  type GithubTokenConfig,
   githubRequest,
   resolveAuthenticatedLogin,
 } from "./githubClient.ts";
 import { createPrivateJsonFile } from "./privateJsonFile.ts";
+import {
+  githubGatewayConfigFor,
+  githubGatewayConfigIfCovering,
+  githubGatewayCoverage,
+} from "./remoteGithub.ts";
 import { deadlineSignal } from "./httpRetry.ts";
 
 /** Scope a classic PAT needs so GHCR (`ghcr.io`) accepts a container pull. */
@@ -75,6 +81,7 @@ function publicSettings(settings: StoredGithubSettings): GithubSettings {
     tokenConfigured: Boolean(settings.token),
     defaultOwner: settings.defaultOwner,
     packageProxyEnabled: settings.packageProxyEnabled,
+    gatewayCoverage: githubGatewayCoverage(),
   };
 }
 
@@ -103,14 +110,35 @@ export function getGithubDefaultOwner(): string {
 }
 
 /** GitHub config when enabled + configured, else null. For features that degrade silently (e.g. worktree CI). */
-export function getGithubConfigIfAvailable(): GithubApiConfig | null {
+export function getGithubConfigIfAvailable(): GithubTokenConfig | null {
   const settings = readPrivate();
   if (!settings.enabled || !settings.token) return null;
   return { token: settings.token, apiBaseUrl: GITHUB_API_BASE };
 }
 
+/**
+ * The config for `owner/repo`'s pull requests, CI, issues and ticket search:
+ * in client mode the gateway's for a repository its GitHub App installation
+ * covers (`remoteGithub.ts`), never falling back to the PAT; else the PAT
+ * when enabled and configured; else null.
+ */
+export function githubConfigForRepo(
+  owner: string,
+  repo: string,
+): GithubApiConfig | null {
+  return githubGatewayConfigFor(owner, repo) ?? getGithubConfigIfAvailable();
+}
+
+/**
+ * The config for a GitHub search scoped to no repository (`involves:@me`):
+ * the PAT when configured, else the gateway when it covers anything.
+ */
+export function githubConfigForUnscopedSearch(): GithubApiConfig | null {
+  return getGithubConfigIfAvailable() ?? githubGatewayConfigIfCovering();
+}
+
 /** Full GitHub config for tools. Throws a Settings hint when disabled or missing the token. */
-export function getGithubToolConfig(): GithubApiConfig {
+export function getGithubToolConfig(): GithubTokenConfig {
   const settings = readPrivate();
   if (!settings.enabled)
     throw new Error(
