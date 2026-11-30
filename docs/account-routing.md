@@ -472,8 +472,9 @@ An unpinned one-shot refused this way retries once on another account; a pinned
 one does not. The marks live in memory, are empty at boot, and never expire on a
 timer. Only these clear them:
 
-- a successful Claude listing naming the id whose read started after the mark
-  (one that started before it, failed, or lacks the id clears nothing);
+- a successful gateway listing naming the id whose read started after the mark
+  (one that started before it, failed, or lacks the id clears nothing; CLI
+  grants never clear a mark, so with the gateway off only the cases below do);
 - a successful own-subscription run on that exact (provider, id);
 - the account's completed login (all its marks);
 - the user's model Refresh (every mark);

@@ -8,8 +8,8 @@
  *
  * It is not a bench: nothing expires on a timer and usage never clears it.
  * Only these clear a mark:
- * - a successful Claude listing naming the id, whose read started after the
- *   mark (`clearListedModels`);
+ * - a successful gateway listing naming the id, whose read started after the
+ *   mark (`clearListedModels`; CLI grants never clear a mark);
  * - a successful own-subscription run on the exact (provider, id);
  * - the account's completed login (all its marks);
  * - the user's model Refresh (every mark);
