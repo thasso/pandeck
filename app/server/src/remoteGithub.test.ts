@@ -376,6 +376,62 @@ test("unknown_method clears the coverage and reads again only on the next connec
   expect(githubGatewayCoverage()).toEqual(FULL);
 });
 
+for (const code of [
+  "github_not_connected",
+  "github_reconnect",
+  "unknown_method",
+])
+  test(`F004: ${code} from a covered call during a read voids that read: its late complete answer neither restores the coverage nor resets the cadence`, async () => {
+    let hold = false;
+    let cleared = false;
+    let release!: () => void;
+    let arrived = false;
+    const handler = github();
+    const { calls } = install(
+      (request, signal) => {
+        // The read's last page, asked with the old token, answers late.
+        if (
+          hold &&
+          request.path === "/user/installations/2/repositories" &&
+          request.query.page === "2"
+        ) {
+          hold = false;
+          arrived = true;
+          return new Promise<RemoteGithubResult>((resolve) => {
+            release = () =>
+              resolve(handler(request, signal) as RemoteGithubResult);
+          });
+        }
+        return cleared ? refused(code) : handler(request, signal);
+      },
+      { refreshMs: 1e9, disconnectedRefreshMs: 30 },
+    );
+    await connectAndRead(calls);
+    expect(githubGatewayCoverage()).toEqual(FULL);
+    const config = coveredConfig();
+    hold = true;
+    handle!.connected();
+    await vi.waitFor(() => expect(arrived).toBe(true));
+    cleared = true;
+    await expect(
+      githubRequest(config, "GET", "/repos/acme/web/issues/1"),
+    ).rejects.toThrow();
+    expect(githubGatewayCoverage()).toEqual([]);
+    release();
+    await idle();
+    expect(githubGatewayCoverage()).toEqual([]);
+    const before = reads(calls);
+    if (code === "unknown_method") {
+      // Re-read only on the next connect.
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(reads(calls)).toBe(before);
+    } else {
+      // The 60 s cadence (30 ms here), not 10 minutes.
+      await vi.waitFor(() => expect(reads(calls)).toBeGreaterThan(before + 1));
+    }
+    expect(githubGatewayCoverage()).toEqual([]);
+  });
+
 test("O9: a 404 on page 1 of a selected installation keeps the coverage and runs exactly one immediate re-read", async () => {
   let gone = false;
   const { calls } = install(

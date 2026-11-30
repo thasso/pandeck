@@ -308,19 +308,31 @@ async function callOnce(
   };
 }
 
-/** A failed call's effect on the coverage, from any call. */
+/**
+ * A failed call's effect on the coverage, from any call. A clear voids the
+ * read in flight: asked before it, that read's answer is stale, and must
+ * neither restore the coverage nor reset the cadence.
+ */
 function failed(state: Installed, code: GithubGatewayFailure): void {
   if (installed !== state) return;
   if (NOT_CONNECTED.has(code)) {
     state.disconnected = true;
+    voidRead(state);
     clearCoverage(state);
-    if (!state.read) schedule(state);
+    schedule(state);
   } else if (code === "unknown_method") {
     state.outdated = true;
+    voidRead(state);
     clearCoverage(state);
     clearTimeout(state.timer);
     state.timer = undefined;
   }
+}
+
+/** Aborts the read in flight; its completion then finds itself replaced. */
+function voidRead(state: Installed): void {
+  state.read?.abort();
+  state.read = undefined;
 }
 
 function acquire(state: Installed, signal: AbortSignal): Promise<void> {
