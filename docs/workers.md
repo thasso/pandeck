@@ -4168,17 +4168,21 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   its listed repositories (`GET /user/installations`, then each selected
   installation's repositories, at most 5 and 30 pages). Any other repository
   uses the local PAT, or nothing. Coverage is held in memory, empty at start,
-  and Settings → GitHub names it. A complete read replaces it;
-  `github_not_connected`, a reconnect of the link, a 401 on the read and
-  `unknown_method` clear it; every other failure keeps it, so a running flow
-  does not switch principal. A 404 on a selected installation's repositories
-  keeps it and re-reads once at once. The read runs on every connect, then every
-  10 minutes, every 60 s while cleared, and after `unknown_method` only on the
-  next connect; a page cap reached logs one fixed line and keeps the coverage.
-  Each read is answered 304 when the page fits the ETag cache (bodies up to 256
-  K characters; a larger page costs a full request), so most reads spend no rate
-  limit; the cache is keyed by the answer's login. Timers are unref'd and stop,
-  with any running read aborted, when the link closes.
+  and Settings → GitHub names it. A complete read replaces it. The
+  credential-clear codes `github_not_connected` and `github_reconnect` (from any
+  call), a 401 on the read and `unknown_method` clear it, and a clear voids the
+  read then in flight, so its late answer neither restores the coverage nor
+  resets the cadence. A reconnect of the link keeps it, and every other failure
+  keeps it too, so a running flow does not switch principal. A 404 on a selected
+  installation's repositories keeps it and re-reads once at once. The read runs
+  on every connect, then every 10 minutes, every 60 s while cleared, and after
+  `unknown_method` only on the next connect; a page cap reached logs one fixed
+  line and keeps the coverage. Each read is answered 304 when the page fits the
+  ETag cache (bodies up to 256 K characters; a larger page costs a full
+  request), so most reads spend no rate limit; the cache is keyed by the
+  answer's login, and so are the viewer's teams (an answer under another login
+  is not kept). Timers are unref'd and stop, with any running read aborted, when
+  the link closes.
 
   Accepted exposure (P5-D4, as D-4): any process that can open the relay's
   socket, that is Pandeck's account and its agents (M17), can call `github.api`.
