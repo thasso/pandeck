@@ -25,7 +25,8 @@
   native termination, never for Stop or a degraded pick; markers are
   display-only (`docs/account-routing.md`).
 - Separate harness/persona: branch on shared capabilities, not persona keys.
-  Persona creation guards stay in `connection.ts` creation paths.
+  Persona creation guards stay in `connection.ts` creation paths; Schedule
+  admission reuses `isAgentAvailable`, never a copy.
 - Freeze conditional prompt sections/eager tools and library skill names at
   session START (`promptConditions.ts`/`sessionSkills.ts`), never per turn.
 - ALL app tools are harness-neutral `AgentTool`s from `tools/catalog.ts`; never
@@ -46,16 +47,15 @@
 - Checkout git uses `gitExec.ts`; `DATA_DIR` and app-tree repos use
   `serverRepoGit.ts`. `worker/` imports no server state.
 - Pull-request providers use only `gitHosting.ts`.
-- LIST broadcasts are addressed by topic (`hub.broadcastTopic`), each domain
-  seam exposing exactly one `broadcast` — never a `broadcastAll`. Per-object
-  streams reach only holders. Subscribe is the authoritative SUMMARY read
-  (`taskSummaryOf` narrows).
-- Views open no harness: `loadSession` synchronously reads metadata/app logs
+- LIST broadcasts use `hub.broadcastTopic`; each domain seam exposes exactly one
+  `broadcast`, never `broadcastAll`. Per-object streams reach only holders.
+  Subscribe is the authoritative SUMMARY read (`taskSummaryOf` narrows).
+- Views open no harness: `loadSession` reads metadata/app logs synchronously
   (`viewSession.ts`). Only driving commands acquire via `ensureViewingHarness`;
-  views never await acquisition.
-- Session-row writers synchronously report ids/fan-out through
-  `db/sessionListChanges.ts` inside writing transactions, stamping `sessions`.
-  Ordering uses `publishSessionRowsNow()` OUTSIDE transactions. Missed reporters
-  fail tests through the invariant ledger. Clock boundaries touch before
-  changing projection inputs (`docs/session-list.md`).
+  views never await it.
+- Session-row writers synchronously report ids/fan-out via
+  `db/sessionListChanges.ts` in writing transactions, stamping `sessions`.
+  Ordering uses `publishSessionRowsNow()` OUTSIDE transactions. The invariant
+  ledger tests for missed reporters. Clock boundaries touch before changing
+  projection inputs (`docs/session-list.md`).
 - Resolve home only via `userHomeDir()` (`userHome.ts`).
