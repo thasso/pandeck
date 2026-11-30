@@ -195,23 +195,39 @@ Four layers, each depending only on the ones below it:
      (`NewSession.model`): on an account (`piModelForAccount`), from the shared
      registry (`piModel`), or for a configured slot with its helper fallback
      (`piModelForSlot`), and re-reads the catalogs (`refreshAllModels`); the
-     caller still says what a missing one means. `refreshAllModels` is the
-     user's Refresh: it forces every OpenAI account's catalog fetch and every
-     enabled Claude account's listing read. Creating a runtime fetches no
-     catalog (pi ≥1.6), so the server refreshes the same runtimes without
-     forcing once at startup and then hourly, and pi's four-hour freshness
-     window decides when pi.dev is asked (`startModelCatalogRefresh` in
-     `harnesses/boot.ts`). `subscribePickerModelsChanged` tells `hub.ts`, which
-     pushes `models` to every connection, when that changes the pickers' models,
-     when a Claude account's listing changes (the union may not; the per-account
-     lists the web re-reads on every `models` do), and when a Claude account is
-     enabled, disabled, added or removed. Every refresh of a runtime, the
-     post-login one included, goes through one coordination point
-     (`refreshRuntime` in `piSdk/models.ts`): pi aborts a runtime's refresh when
-     another starts on it, and the aborted one resolves like a success. An
-     unforced refresh joins whatever runs or is queued, so it never supersedes a
-     forced one; a forced request joins a forced run, or waits for an unforced
-     one to end and then runs, so the user's Refresh always gets its fetch.
+     caller still says what a missing one means. Without a legacy Default
+     OpenAI, Codex display listing and lookup use the signed-in accounts'
+     resolved runtimes, unioned by model id with pi's built-in fallback. Warmup
+     restores each stored catalog without fetching. Projection rechecks
+     credential readiness through the same signed-in test as per-account model
+     listing, not raw token expiry. An expired token awaiting gateway renewal
+     does not hide a still-signed-in account's catalog. The check is synchronous
+     and local, once per account per projection. A deleted or no-longer-ready
+     account's catalog-only models leave the picker on the next read. The
+     in-memory display runtime stays credential free and cannot fetch pi.dev's
+     configured-only catalog. With a legacy default, its display catalog remains
+     authoritative. This union never admits a run: account runtime lookup,
+     `accountServesModel` and per-account refusal memory still decide what runs.
+     `refreshAllModels` is the user's Refresh: it forces every OpenAI account's
+     catalog fetch and every enabled Claude account's listing read. Creating a
+     runtime fetches no catalog (pi ≥1.6), so the server refreshes the same
+     runtimes without forcing once at startup and then hourly, and pi's
+     four-hour freshness window decides when pi.dev is asked
+     (`startModelCatalogRefresh` in `harnesses/boot.ts`).
+     `subscribePickerModelsChanged` tells `hub.ts`, which pushes `models` to
+     every connection, when that changes the pickers' models, when a Claude
+     account's listing changes (the union may not; the per-account lists the web
+     re-reads on every `models` do), and when a Claude account is enabled,
+     disabled, added or removed. Without a legacy Default OpenAI, Codex login
+     refreshes and resolved-account deletions also notify through this path.
+     Credential file edits alone have no filesystem watcher; display reads
+     recheck readiness. Every refresh of a runtime, the post-login one included,
+     goes through one coordination point (`refreshRuntime` in
+     `piSdk/models.ts`): pi aborts a runtime's refresh when another starts on
+     it, and the aborted one resolves like a success. An unforced refresh joins
+     whatever runs or is queued, so it never supersedes a forced one; a forced
+     request joins a forced run, or waits for an unforced one to end and then
+     runs, so the user's Refresh always gets its fetch.
    - A Claude account offers the curated options its subscription lists:
      `harnesses/claudeAccountModels.ts` keeps, in memory, the model ids each
      enabled Claude account's `GET /v1/models` returned through the gateway on

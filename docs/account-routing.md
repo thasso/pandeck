@@ -79,9 +79,15 @@ directory or record is made for a missing default:
   nothing, and a finished run marks no account's usage.
 - The usage and reset-credit routes without a `profileId` use the first enabled
   account of the kind, then the protected default, else refuse.
-- The pickers offer pi's built-in Codex catalog once any OpenAI account has a
-  login. Without Default OpenAI the global display runtime is in memory and
-  holds no credential; every run resolves on its own account's runtime.
+- The pickers offer Codex models once any OpenAI account has a login. Without
+  Default OpenAI they combine the signed-in accounts' built-in and stored or
+  fetched catalogs, deduplicated by model id. Warmup restores stored catalogs;
+  Refresh, background refresh and login expose additions without a restart.
+  Deleted accounts and accounts whose credential is gone contribute no models on
+  the next read. With no login, the existing built-in lookup fallback remains,
+  but the picker offers no Codex models. The global display runtime stays in
+  memory with no credential; every run resolves on its own account's runtime.
+  Installs with Default OpenAI keep using its catalog for Codex display.
 
 ## Health and login evidence
 
