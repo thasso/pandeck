@@ -46,6 +46,7 @@ import {
   type GithubRefChecksSummary,
   type GithubResponse,
 } from "./githubClient.ts";
+import { DELETE_REF, MARK_READY } from "./githubGraphqlDocuments.ts";
 import {
   isFailedGitCheckStatus,
   isTerminalGitCheckStatus,
@@ -2750,7 +2751,7 @@ export async function githubDeleteBranchAt(
 ): Promise<void> {
   await githubGraphql(
     config,
-    `mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }`,
+    DELETE_REF,
     {
       input: {
         repositoryId,
@@ -3050,8 +3051,7 @@ function githubProvider(
         errors?: Array<{ message?: string }>;
       }>(config, "POST", "/graphql", {
         body: {
-          query:
-            "mutation MarkReady($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { title } } }",
+          query: MARK_READY,
           variables: { id: pull.node_id },
         },
         signal: signal(),

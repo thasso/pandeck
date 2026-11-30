@@ -461,6 +461,8 @@ const GATEWAY_ALLOWED = new Set([
   "../../shared/accountRanking.ts",
   "../../shared/openAiCompatibleValidation.ts",
   "errors.ts",
+  // The GraphQL mutations `github.api` matches by exact document (Task-1448).
+  "githubGraphqlDocuments.ts",
   "privateJsonFile.ts",
   "workerProtocol/codec.ts",
   "workerProtocol/connection.ts",
@@ -571,6 +573,10 @@ const GATEWAY_EDGE = [
   "forward",
   // The client's `git.credential` and its per-client gate (Task-1446).
   "gitCredential",
+  // `github.api`'s allowlist and forwarder (Task-1448).
+  "githubApi",
+  // The user's GitHub view, for the push route and `github.api` (Task-1448).
+  "githubUserToken",
   // The model port's git push route and its tickets (Task-1447).
   "gitPush",
   // Its import-free head and framing parsers, and its raw handler.

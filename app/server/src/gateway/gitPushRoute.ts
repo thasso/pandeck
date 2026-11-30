@@ -57,7 +57,7 @@ import {
   type RequestHead,
 } from "./gitPushFraming.ts";
 import { refusalResponse } from "./refusals.ts";
-import { isGithubLogin } from "./vaultMethods.ts";
+import { githubUserToken, type GithubUserProblem } from "./githubUserToken.ts";
 import type { IntegrationRecord, VaultPort } from "./vaultPort.ts";
 
 /** The ALPN protocol that routes a model-port connection here. */
@@ -72,7 +72,6 @@ const GITHUB_HOST = "github.com";
 const RECEIVE_PACK_REQUEST = "application/x-git-receive-pack-request";
 const RECEIVE_PACK_ADVERTISEMENT =
   "application/x-git-receive-pack-advertisement";
-const ACCESS_TOKEN_RE = /^[\x21-\x7e]{1,4096}$/;
 const BASIC_RE = /^Basic ([A-Za-z0-9+/]{1,1024}={0,2})$/;
 const TICKET_CHALLENGE = 'Basic realm="Pandeck gateway push"';
 const EMPTY: Buffer = Buffer.alloc(0);
@@ -218,33 +217,13 @@ function basicPassword(values: readonly string[]): string | undefined {
   return colon < 0 ? undefined : text.slice(colon + 1);
 }
 
-/** The user's login and token from a GitHub access view, else undefined. */
-function githubView(
-  record: IntegrationRecord,
-): { login: string; accessToken: string } | undefined {
-  if (!record.ok) return undefined;
-  let view: unknown;
-  try {
-    view = JSON.parse(record.credential);
-  } catch {
-    return undefined;
-  }
-  const { kind, login, accessToken } = (view ?? {}) as Record<string, unknown>;
-  return kind === "github-oauth" &&
-    isGithubLogin(login) &&
-    typeof accessToken === "string" &&
-    ACCESS_TOKEN_RE.test(accessToken)
-    ? { login, accessToken }
-    : undefined;
-}
-
-function vaultRefusal(record: IntegrationRecord): GitPushRefusal {
-  if (record.ok) return "vault-unavailable";
-  if ("absent" in record) return "not-connected";
-  if ("rejected" in record) return "reconnect";
-  if ("locked" in record) return "vault-locked";
-  return "vault-unavailable";
-}
+/** The push refusal for each reason the vault gave no usable view. */
+const VAULT_REFUSALS: Record<GithubUserProblem, GitPushRefusal> = {
+  not_connected: "not-connected",
+  reconnect: "reconnect",
+  vault_locked: "vault-locked",
+  vault_unavailable: "vault-unavailable",
+};
 
 /** The refusal GitHub's final status maps to, or undefined to pass it on. */
 function upstreamRefusal(
@@ -1019,8 +998,8 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
         .catch((): IntegrationRecord => ({ ok: false, unavailable: true }))
         .then((record) => {
           if (answered || clientClosed) return;
-          const view = githubView(record);
-          if (!view) return refuse(vaultRefusal(record));
+          const view = githubUserToken(record);
+          if (!view.ok) return refuse(VAULT_REFUSALS[view.problem]);
           connect(
             target,
             head,

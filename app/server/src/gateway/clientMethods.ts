@@ -120,6 +120,26 @@
  *   `git.credential`'s rules; anything else is `invalid_params`. No vault call
  *   and no GitHub credential: the route adds the user's token on the edge.
  *
+ * GitHub API forwarding (1.6, Task-1448): Pandeck's own GitHub REST and
+ * GraphQL calls, with the client's user's own GitHub token added on the edge
+ * (`githubApi.ts`).
+ *
+ * - `github.api {method, path, query?, body?, ifNoneMatch?}`, exactly these
+ *   keys and no stream: `method` one of GET, POST, PATCH, PUT and DELETE;
+ *   `path` relative to the API root, with no scheme, host, query or
+ *   fragment; `query` a flat object of strings; `body` a JSON value of at
+ *   most 1 MiB encoded; `ifNoneMatch` a quoted ETag. Anything else is
+ *   `invalid_params`. The edge serves only its closed allowlist and refuses
+ *   the rest `github_not_allowed`, before any vault or GitHub call.
+ * - It answers `{status, headers, body, login}` for whatever status GitHub
+ *   gave (2xx, 304, 3xx, 4xx and 5xx alike; no redirect is followed):
+ *   `headers` only `etag`, `link` and the three `x-ratelimit-*` fields,
+ *   `body` GitHub's body text, at most 16 MiB, and `login` the user's GitHub
+ *   login. Never the token. A `cancel` aborts the request to GitHub.
+ * - A local refusal is only ever one of `GITHUB_API_FAILURES` with its fixed
+ *   text, or `invalid_params`: the edge never makes up a GitHub-shaped status
+ *   or body, so `GATEWAY_REFUSAL_MARKER` does not apply.
+ *
  * Gateway → client: `accounts.changed {accounts}`, the full list after any
  * change, and `logins.event {loginId, accountId, event}`, each answered `{}`.
  */
@@ -146,10 +166,10 @@ import type {
 /**
  * 1.1 (Task-1463 P6a) adds `tools.prepare` and `tools.apply`, 1.2 (Task-1441
  * P7a) file answers, 1.3 (Task-1441 P8a) the upload methods and fields, 1.4
- * (Task-1446) adds `git.credential`, 1.5 (Task-1447) adds `git.pushTicket`;
- * every 1.x peer still connects.
+ * (Task-1446) adds `git.credential`, 1.5 (Task-1447) adds `git.pushTicket`,
+ * 1.6 (Task-1448) adds `github.api`; every 1.x peer still connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.5";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.6";
 
 const CLIENT_VERSION_RE =
   /^gateway-client\/(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
@@ -183,6 +203,7 @@ export const CLIENT_METHODS = {
   uploadsRelease: "uploads.release",
   gitCredential: "git.credential",
   gitPushTicket: "git.pushTicket",
+  githubApi: "github.api",
   /** Gateway → client. */
   accountsChanged: "accounts.changed",
   loginEvent: "logins.event",
@@ -244,6 +265,32 @@ export type GitCredentialFailure = keyof typeof GIT_CREDENTIAL_FAILURES;
 
 export function gitCredentialFailure(code: GitCredentialFailure): never {
   throw new WorkerMethodError(code, GIT_CREDENTIAL_FAILURES[code]);
+}
+
+/**
+ * `github.api`'s failures (1.6, Task-1448), each with one fixed text. They
+ * are typed method failures, never a made-up GitHub status or body, so no
+ * text here reaches a GitHub-error reader and none carries the refusal
+ * marker.
+ */
+export const GITHUB_API_FAILURES = {
+  github_not_connected:
+    "GitHub is not connected at the gateway; connect it on the gateway page.",
+  github_reconnect:
+    "The gateway's GitHub sign-in no longer works; connect GitHub again on the gateway page.",
+  vault_locked: "The vault is locked.",
+  vault_unavailable:
+    "The gateway could not read its GitHub connection; try again.",
+  github_not_allowed: "The gateway does not forward this GitHub request.",
+  github_busy:
+    "Too many GitHub requests through the gateway at once; try again.",
+  github_unreachable: "The gateway could not reach GitHub; try again.",
+  github_too_large: "GitHub's answer is too large for the gateway to forward.",
+} as const;
+export type GithubApiFailure = keyof typeof GITHUB_API_FAILURES;
+
+export function githubApiFailure(code: GithubApiFailure): never {
+  throw new WorkerMethodError(code, GITHUB_API_FAILURES[code]);
 }
 
 /** Why a status answer is not connected. */
@@ -884,6 +931,134 @@ export function encodeGitPushTicket(ticket: {
   expiresAt: number;
 }): Payload {
   return { json: { ticket: ticket.ticket, expiresAt: ticket.expiresAt } };
+}
+
+/** `github.api`'s methods. */
+export type GithubApiMethod = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+const GITHUB_API_METHODS = new Set<string>([
+  "GET",
+  "POST",
+  "PATCH",
+  "PUT",
+  "DELETE",
+]);
+const GITHUB_API_KEYS = new Set([
+  "method",
+  "path",
+  "query",
+  "body",
+  "ifNoneMatch",
+]);
+/** Printable ASCII after the root, no query or fragment, never `//`. */
+const GITHUB_API_PATH_RE = /^\/(?!\/)[\x21-\x22\x24-\x3e\x40-\x7e]{0,2047}$/;
+const GITHUB_API_QUERY_KEY_RE = /^[a-z_]{1,32}$/;
+const GITHUB_API_QUERY_KEYS_MAX = 16;
+const GITHUB_API_QUERY_VALUE_MAX = 2048;
+/** A quoted ETag, weak or strong, in printable ASCII. */
+const GITHUB_API_ETAG_RE = /^(?:W\/)?"[\x21\x23-\x7e]*"$/;
+const GITHUB_API_ETAG_MAX = 256;
+const GITHUB_API_BODY_MAX_BYTES = 1024 * 1024;
+
+/** A `github.api` request whose shape decoded; the allowlist is the edge's. */
+export interface GithubApiRequest {
+  method: GithubApiMethod;
+  path: string;
+  query: Readonly<Record<string, string>>;
+  /** The JSON body, encoded once here; absent when the request has none. */
+  body?: { value: unknown; text: string };
+  ifNoneMatch?: string;
+}
+
+function githubApiQuery(value: unknown): Record<string, string> {
+  if (value === undefined) return {};
+  const query = record(value);
+  if (!query) invalid("GitHub API request");
+  const keys = Object.keys(query);
+  if (keys.length > GITHUB_API_QUERY_KEYS_MAX) invalid("GitHub API request");
+  const out: Record<string, string> = {};
+  for (const key of keys) {
+    const item = query[key];
+    if (
+      !GITHUB_API_QUERY_KEY_RE.test(key) ||
+      typeof item !== "string" ||
+      item.length > GITHUB_API_QUERY_VALUE_MAX
+    )
+      invalid("GitHub API request");
+    out[key] = item;
+  }
+  return out;
+}
+
+/**
+ * `github.api` (1.6): the request's shape only, before the allowlist and
+ * before anything is asked of the vault or GitHub. Exactly the known keys,
+ * `method` and `path` required, and no stream; anything else is
+ * `invalid_params`.
+ */
+export function decodeGithubApiRequest(payload: Payload): GithubApiRequest {
+  const request = record(payload.json);
+  if (
+    !request ||
+    hasOtherStreams(payload) ||
+    Object.keys(request).some((key) => !GITHUB_API_KEYS.has(key)) ||
+    typeof request.method !== "string" ||
+    !GITHUB_API_METHODS.has(request.method) ||
+    typeof request.path !== "string" ||
+    !GITHUB_API_PATH_RE.test(request.path)
+  )
+    invalid("GitHub API request");
+  const query = githubApiQuery(request.query);
+  let body: GithubApiRequest["body"];
+  if (Object.hasOwn(request, "body")) {
+    const text = JSON.stringify(request.body);
+    if (
+      typeof text !== "string" ||
+      Buffer.byteLength(text) > GITHUB_API_BODY_MAX_BYTES
+    )
+      invalid("GitHub API request");
+    body = { value: request.body, text };
+  }
+  const etag = request.ifNoneMatch;
+  if (
+    etag !== undefined &&
+    (typeof etag !== "string" ||
+      etag.length > GITHUB_API_ETAG_MAX ||
+      !GITHUB_API_ETAG_RE.test(etag))
+  )
+    invalid("GitHub API request");
+  return {
+    method: request.method as GithubApiMethod,
+    path: request.path,
+    query,
+    ...(body ? { body } : {}),
+    ...(etag !== undefined ? { ifNoneMatch: etag } : {}),
+  };
+}
+
+/** The answer headers `github.api` passes on, lowercase; nothing else. */
+export const GITHUB_API_ANSWER_HEADERS = [
+  "etag",
+  "link",
+  "x-ratelimit-remaining",
+  "x-ratelimit-reset",
+  "x-ratelimit-resource",
+] as const;
+
+/** `github.api`'s answer: a fresh object of exactly its four members. */
+export function encodeGithubApiAnswer(answer: {
+  status: number;
+  headers: Readonly<Record<string, string>>;
+  body: string;
+  login: string;
+}): Payload {
+  return {
+    json: {
+      status: answer.status,
+      headers: { ...answer.headers },
+      body: answer.body,
+      login: answer.login,
+    },
+  };
 }
 
 /** Whether `payload` carries a text stream, or a bytes stream not in `allowed`. */
