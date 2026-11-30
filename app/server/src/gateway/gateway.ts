@@ -42,6 +42,7 @@ import {
 } from "./forward.ts";
 import { createCompatUpstream } from "./compatUpstream.ts";
 import type { TokenEndpoint } from "./claudeRenewal.ts";
+import type { GitPushEvent, GitPushLimits } from "./gitPushRoute.ts";
 import {
   peerClientId,
   startClientListener,
@@ -142,6 +143,13 @@ export interface GatewayOptions {
   slackEndpoint?: SlackEndpoint;
   /** Test seam: where the in-process vault reaches GitHub. */
   githubEndpoint?: GithubEndpoint;
+  /**
+   * Test seams for the client listener's git push route (Task-1447): where
+   * it reaches github.com (its TLS name unchanged), its bounds, its stamps.
+   */
+  githubGitEndpoint?: TokenEndpoint;
+  gitPushLimits?: Partial<GitPushLimits>;
+  gitPushDebug?: (event: GitPushEvent) => void;
 }
 
 export interface RunningGateway {
@@ -354,6 +362,9 @@ export async function startGateway(
         tools: options.tools,
         modelDeadlines: options.modelDeadlines,
         enrollIdle: options.enrollIdle,
+        githubGitEndpoint: options.githubGitEndpoint,
+        gitPushLimits: options.gitPushLimits,
+        gitPushDebug: options.gitPushDebug,
       },
       options.clients,
     );

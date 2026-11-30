@@ -6,7 +6,12 @@
  */
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { createHash, generateKeyPairSync, X509Certificate } from "node:crypto";
+import {
+  createHash,
+  generateKeyPairSync,
+  randomBytes,
+  X509Certificate,
+} from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdtemp, readFile, writeFile, unlink, rename } from "node:fs/promises";
@@ -68,6 +73,8 @@ import {
   startClientListener,
   type ModelDeadlines,
 } from "./clientListener.ts";
+import { gitPushRefusal } from "./gitPush.ts";
+import { PUSH_ALPN, type GitPushEvent } from "./gitPushRoute.ts";
 import { LeaseTable } from "./leases.ts";
 import { UserOperationRefusal } from "./userOperations.ts";
 import { ProfileRegistry } from "./profiles.ts";
@@ -1239,6 +1246,9 @@ async function listenerWith(
       forwarder: () => ({
         handleRequest: (_req, res) => res.end(),
         observeLocal: () => ({ refuse: () => {} }),
+        observeRaw: () => {
+          throw new Error("no push route in this test");
+        },
         refuseConnect: (_req, socket) => socket.destroy(),
       }),
       log: (line) => logs?.push(line),
@@ -3960,6 +3970,62 @@ test("git.credential asks the vault for the client's registry user only; the edg
     assert.doesNotMatch(line, /fake-owner|fake-repo|fake-install|github\.com/);
 });
 
+// --- git.pushTicket (gateway-client 1.5, Task-1447) -------------------------
+
+test("git.pushTicket mints a ticket for the calling client with no vault call; the edge logs the method and code, never the request or ticket", async () => {
+  const vault = stubVault();
+  const logs: string[] = [];
+  const edge = await listenerWith(
+    vault,
+    undefined,
+    undefined,
+    {},
+    undefined,
+    logs,
+  );
+  const connection = await dialClient(edge, await enroll(edge, "u1"));
+  const other = await dialClient(edge, await enroll(edge, "u2"));
+  const ask = (json: object, via = connection) =>
+    via.request(CLIENT_METHODS.gitPushTicket, encodeClientMessage(json));
+  const request = { host: "github.com", path: "fake-owner/fake-repo.git" };
+
+  const before = Date.now();
+  const mine = (await ask(request)).json as Record<string, unknown>;
+  const theirs = (await ask(request, other)).json as Record<string, unknown>;
+  assert.deepEqual(Object.keys(mine).sort(), ["expiresAt", "ticket"]);
+  assert.match(String(mine.ticket), /^pdpt_[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(mine.ticket, theirs.ticket);
+  const expiresAt = mine.expiresAt as number;
+  assert.ok(expiresAt >= before + 600_000 && expiresAt <= Date.now() + 600_000);
+  // Bad values, a user or an access member are refused before any mint.
+  for (const json of [
+    { ...request, host: "gitlab.com" },
+    { ...request, path: "fake-owner/fake-repo/x" },
+    { ...request, access: "write" },
+    { ...request, userId: "u2" },
+  ])
+    assert.equal(
+      failureOf(await ask(json).catch((e) => e)).code,
+      "invalid_params",
+      JSON.stringify(json),
+    );
+  // No vault call of any kind: the route adds the user's token later.
+  assert.deepEqual(vault.calls, []);
+  assert.equal(vault.githubCalls.length, 0);
+
+  const ours = logs.filter((line) => line.includes("git.pushTicket"));
+  assert.ok(ours.length > 0);
+  for (const line of ours)
+    assert.match(
+      line,
+      /^client c_[A-Za-z0-9_-]+ git\.pushTicket: (ok|invalid_params)$/,
+    );
+  for (const line of logs) {
+    assert.doesNotMatch(line, /fake-owner|fake-repo|pdpt_|github\.com/);
+    assert.ok(!line.includes(String(mine.ticket)));
+  }
+});
+
 test("git.credential: a call whose connection ended keeps its slot until the vault answers (F006)", async () => {
   const vault = stubVault();
   vault.githubHeld = true;
@@ -4015,4 +4081,367 @@ test("git.credential: a call whose connection ended keeps its slot until the vau
   assert.equal(vault.githubCalls.length, 9);
   for (const release of vault.githubReleases.splice(0)) release();
   await Promise.all(held);
+});
+
+// --- git push ALPN on the model port (Task-1447 M2, V2 L-alpn) --------------
+
+const PUSH_INFO =
+  "GET /github-git/fake-owner/fake-repo.git/info/refs?service=git-receive-pack HTTP/1.1\r\nhost: edge\r\n\r\n";
+/** A fresh well-formed relay id field, as the relay sends on every push. */
+const relayId = (): string =>
+  `x-pandeck-relay-id: ${randomBytes(16).toString("hex")}:1`;
+/** A push head with these fields after the host. */
+const pushInfo = (...fields: string[]): string =>
+  PUSH_INFO.replace("\r\n\r\n", ["", ...fields, "", ""].join("\r\n"));
+
+/** A raw mutual-TLS model-port connection offering `alpn` (none if empty). */
+async function dialAlpn(
+  gateway: Edge,
+  identity: Identity,
+  alpn: string[],
+): Promise<{
+  socket: tls.TLSSocket;
+  text: () => string;
+  closed: Promise<void>;
+  /** The edge's session ticket: its connection check has run (TLS 1.3). */
+  ticketed: Promise<unknown>;
+}> {
+  const socket = tls.connect({
+    host: "127.0.0.1",
+    port: gateway.clients!.modelPort,
+    ca: gateway.clients!.caPem,
+    key: identity.key,
+    cert: identity.cert,
+    ...(alpn.length ? { ALPNProtocols: alpn } : {}),
+  });
+  open.push({ close: () => socket.destroy() });
+  const ticketed = new Promise((resolve) => socket.once("session", resolve));
+  let text = "";
+  socket.on("data", (chunk: Buffer) => (text += chunk.toString("latin1")));
+  const closed = new Promise<void>((resolve) =>
+    socket.once("close", () => resolve()),
+  );
+  await within(
+    new Promise<void>((resolve, reject) => {
+      socket.once("secureConnect", resolve);
+      socket.once("error", reject);
+    }),
+    5_000,
+    "model-port handshake",
+  );
+  socket.on("error", () => {});
+  return { socket, text: () => text, closed, ticketed };
+}
+
+const pushPaths = (logs: string[]) =>
+  logs.filter((line) => line.includes(" via=gateway"));
+
+test("L-alpn: pandeck-push/1 reaches the push route; no ALPN and http/1.1 keep serving /v1 on a kept-alive connection; the client port offers no ALPN", async () => {
+  const logs: string[] = [];
+  const gateway = await gatewayWithClients(undefined, logs);
+  const identity = await enroll(gateway);
+  const { token } = await grant(await dialClient(gateway, identity));
+
+  const push = await dialAlpn(gateway, identity, [PUSH_ALPN]);
+  assert.equal(push.socket.alpnProtocol, PUSH_ALPN);
+  push.socket.write(pushInfo(relayId()));
+  await push.closed;
+  const answer = push.text();
+  assert.match(answer, /^HTTP\/1\.1 401 /);
+  assert.match(
+    answer,
+    /\r\nwww-authenticate: Basic realm="Pandeck gateway push"\r\n/,
+  );
+  assert.match(answer, /\r\nconnection: close\r\n/);
+
+  for (const alpn of [[], ["http/1.1"]]) {
+    const model = await dialAlpn(gateway, identity, alpn);
+    assert.equal(model.socket.alpnProtocol, alpn.length ? "http/1.1" : false);
+    model.socket.write(fullRequest(token, '{"model":"fixture"}'));
+    await vi.waitFor(() => assert.match(model.text(), /^HTTP\/1\.1 200 /));
+    const first = model.text().length;
+    model.socket.write(fullRequest(token, '{"model":"fixture"}'));
+    await vi.waitFor(() =>
+      assert.match(model.text().slice(first), /^HTTP\/1\.1 200 /),
+    );
+    assert.ok(!model.socket.destroyed, "kept alive");
+  }
+
+  // The client port: no ALPN offered, so a client asking gets none.
+  const client = tls.connect({
+    host: "127.0.0.1",
+    port: gateway.clients!.clientPort,
+    ca: gateway.clients!.caPem,
+    key: identity.key,
+    cert: identity.cert,
+    ALPNProtocols: [PUSH_ALPN, "http/1.1"],
+  });
+  open.push({ close: () => client.destroy() });
+  await new Promise<void>((resolve, reject) => {
+    client.once("secureConnect", resolve);
+    client.once("error", reject);
+  });
+  assert.equal(client.alpnProtocol, false);
+
+  const lines = pushPaths(logs);
+  assert.ok(lines.some((line) => line.includes("/github-git/info-refs")));
+  for (const line of logs) assert.doesNotMatch(line, /fake-owner|fake-repo/);
+});
+
+test("L-alpn: an h2-only client either fails the handshake or gets no protocol and is served as HTTP/1.1, never pushed; the outcome is recorded", async ({
+  annotate,
+}) => {
+  const gateway = await gatewayWithClients();
+  const identity = await enroll(gateway);
+  const { token } = await grant(await dialClient(gateway, identity));
+  const outcome = await dialAlpn(gateway, identity, ["h2"]).then(
+    (model) => model,
+    (err: NodeJS.ErrnoException) => err,
+  );
+  if (outcome instanceof Error) {
+    const code = String(outcome.code ?? outcome.message);
+    await annotate(
+      `h2-only outcome (Node ${process.version}): handshake failed, ${code}`,
+    );
+    assert.match(code, /ALPN|NO_APPLICATION_PROTOCOL|alert/i);
+    return;
+  }
+  await annotate(
+    `h2-only outcome (Node ${process.version}): connected, alpnProtocol ${String(outcome.socket.alpnProtocol)}, served as HTTP/1.1`,
+  );
+  assert.equal(outcome.socket.alpnProtocol, false);
+  outcome.socket.write(fullRequest(token, '{"model":"fixture"}'));
+  await vi.waitFor(() => assert.match(outcome.text(), /^HTTP\/1\.1 200 /));
+});
+
+test("L-alpn: /github-git/ over the HTTP parser is not-push with only the fixed path shown", async () => {
+  const logs: string[] = [];
+  const gateway = await gatewayWithClients(undefined, logs);
+  const identity = await enroll(gateway);
+  const model = await dialAlpn(gateway, identity, ["http/1.1"]);
+  model.socket.write(PUSH_INFO);
+  await vi.waitFor(() => assert.match(model.text(), /^HTTP\/1\.1 403 /));
+  assert.match(model.text(), /serves git push to github\.com only/);
+  const lines = pushPaths(logs);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0]!, /GET "?\/github-git\/info-refs"? /);
+  for (const line of logs)
+    assert.doesNotMatch(line, /fake-owner|fake-repo|service=/);
+});
+
+test("L-alpn: a client revoked elsewhere after the push handshake gets forbidden at its head with the fixed path; this edge's revoke cuts it; revoked before connecting, no request is read", async () => {
+  const logs: string[] = [];
+  const gateway = await gatewayWithClients(undefined, logs);
+  const identity = await enroll(gateway);
+  // This edge's own revoke destroys the open push connection at once.
+  const cut = await dialAlpn(gateway, await enroll(gateway, "u2"), [PUSH_ALPN]);
+  const other = [...gateway.clients!.registry.clients()].find(
+    (client) => client.userId === "u2",
+  )!;
+  await within(cut.ticketed, 2_000, "session ticket");
+  gateway.clients!.registry.revoke(other.id);
+  await cut.closed;
+  assert.equal(cut.text(), "");
+  // Revoked by another registry instance (the admin CLI) between the
+  // handshake and the head: the head's admission recheck refuses it.
+  const push = await dialAlpn(gateway, identity, [PUSH_ALPN]);
+  // TLS 1.3: the client's secureConnect precedes the edge's connection
+  // check; the session ticket the edge sends with it says it has run.
+  await within(push.ticketed, 2_000, "session ticket");
+  new ClientRegistry(stateDirs.get(gateway)!).revoke(identity.clientId);
+  push.socket.write(pushInfo(relayId()));
+  await push.closed;
+  assert.match(push.text(), /^HTTP\/1\.1 403 /);
+  assert.match(push.text(), /\r\nconnection: close\r\n/);
+  const lines = pushPaths(logs);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0]!, /GET "?\/github-git\/info-refs"? .*outcome=refused/);
+  for (const line of logs) assert.doesNotMatch(line, /fake-owner|fake-repo/);
+
+  // Revoked before connecting: refused at the connection, no request read.
+  const late = await dialAlpn(gateway, identity, [PUSH_ALPN]).catch(
+    () => undefined,
+  );
+  if (late) {
+    late.socket.write(pushInfo(relayId()));
+    await late.closed;
+    assert.equal(late.text(), "");
+  }
+  assert.equal(pushPaths(logs).length, 1);
+});
+
+/**
+ * A real client listener with a real push ticket for `u1`: `push` sends an
+ * info-refs push head with these fields and returns the whole reply; each
+ * refusal records the shown path, reason and rid diagnostic. `model` sends
+ * an ordinary model request; `handled` records each the forwarder got.
+ * GitHub is a local TCP listener that counts every connection, and the
+ * route's debug stamps are kept.
+ */
+async function pushListener(relayDedupIntervals?: number) {
+  const vault = stubVault();
+  const logs: string[] = [];
+  const refused: string[] = [];
+  const handled: string[] = [];
+  const events: GitPushEvent[] = [];
+  let upstreamConnections = 0;
+  const github = net.createServer((socket) => {
+    upstreamConnections++;
+    socket.destroy();
+  });
+  await new Promise<void>((resolve) => github.listen(0, "127.0.0.1", resolve));
+  open.push({ close: () => github.close() });
+  const githubPort = (github.address() as net.AddressInfo).port;
+  const clients = await startClientListener({
+    stateDir: await mkdtemp(join(DATA_DIR, "client-listener-")),
+    leases: new LeaseTable(),
+    profiles: new ProfileRegistry(),
+    needsLogin: () => [],
+    forwarder: () => ({
+      handleRequest: (_req, res, admitted) => {
+        handled.push(`rid=${admitted.ridDiagnostic ?? "-"}`);
+        res.end();
+      },
+      observeLocal: () => ({ refuse: () => {} }),
+      observeRaw: (_view, admitted, shown) => ({
+        status: () => {},
+        refuse: (reason) =>
+          refused.push(
+            `${shown} ${reason} rid=${admitted?.ridDiagnostic ?? "-"}`,
+          ),
+        countRequest: () => {},
+        countResponse: () => {},
+        upstreamConnectMs: () => {},
+        complete: () => {},
+        failed: () => {},
+      }),
+      refuseConnect: (_req, socket) => socket.destroy(),
+    }),
+    log: (line) => logs.push(line),
+    vault: vault.port,
+    tools: undefined,
+    relayDedupIntervals,
+    githubGitEndpoint: { connect: { host: "127.0.0.1", port: githubPort } },
+    gitPushDebug: (event) => events.push(event),
+  });
+  open.push(clients);
+  clients.registry.addUser("u1");
+  const edge: Edge = { clients };
+  const identity = await enroll(edge, "u1");
+  const connection = await dialClient(edge, identity);
+  const { ticket } = (
+    await connection.request(
+      CLIENT_METHODS.gitPushTicket,
+      encodeClientMessage({
+        host: "github.com",
+        path: "fake-owner/fake-repo.git",
+      }),
+    )
+  ).json as { ticket: string };
+  const authorization = `authorization: Basic ${Buffer.from(`pandeck-push:${ticket}`).toString("base64")}`;
+  const push = async (...fields: string[]): Promise<string> => {
+    const socket = await dialAlpn(edge, identity, [PUSH_ALPN]);
+    socket.socket.write(pushInfo(authorization, ...fields));
+    await socket.closed;
+    return socket.text();
+  };
+  const model = async (...fields: string[]): Promise<string> => {
+    const socket = await dialAlpn(edge, identity, ["http/1.1"]);
+    socket.socket.write(
+      ["GET /v1/models HTTP/1.1", "host: edge", "connection: close"]
+        .concat(fields, "", "")
+        .join("\r\n"),
+    );
+    await socket.closed;
+    return socket.text();
+  };
+  return {
+    push,
+    model,
+    vault,
+    logs,
+    refused,
+    handled,
+    upstream: () => ({
+      connections: upstreamConnections,
+      stamps: events.filter((event) => event.name.startsWith("upstream"))
+        .length,
+    }),
+  };
+}
+
+test("L-alpn (D14): a push needs exactly one well-formed fresh relay id; missing, two, malformed or replayed get the marked 400 before any vault call or GitHub, under the fixed path", async () => {
+  const { push, vault, logs, refused, upstream } = await pushListener();
+  const fresh = relayId();
+  const cases: [string, string[]][] = [
+    ["missing", []],
+    ["two", [relayId(), relayId()]],
+    ["malformed", ["x-pandeck-relay-id: not-a-relay-id"]],
+    [
+      "zero sequence",
+      [`x-pandeck-relay-id: ${randomBytes(16).toString("hex")}:0`],
+    ],
+  ];
+  for (const [name, fields] of cases) {
+    const text = await push(...fields);
+    assert.match(text, /^HTTP\/1\.1 400 /, name);
+    assert.ok(text.endsWith(gitPushRefusal("bad-request").body), name);
+    assert.deepEqual(vault.calls, [], name);
+  }
+  // The same request with one fresh id passes to the vault (absent here).
+  assert.doesNotMatch(await push(fresh), /^HTTP\/1\.1 400 /);
+  assert.deepEqual(vault.calls, ["get u1"]);
+  // Replayed: refused before the vault.
+  const replay = await push(fresh);
+  assert.match(replay, /^HTTP\/1\.1 400 /);
+  assert.deepEqual(vault.calls, ["get u1"]);
+  assert.deepEqual(refused, [
+    "/github-git/info-refs git-push-bad-request rid=-",
+    ...Array(3).fill("/github-git/info-refs git-push-bad-request rid=invalid"),
+    "/github-git/info-refs git-push-not-connected rid=-",
+    "/github-git/info-refs git-push-bad-request rid=-",
+  ]);
+  assert.deepEqual(upstream(), { connections: 0, stamps: 0 }, "no GitHub");
+  for (const line of logs)
+    assert.doesNotMatch(line, /fake-owner|fake-repo|pdpt_/, line);
+});
+
+test("L-alpn (D14): a push id below the dedup floor counts as a replay: the marked 400 before any vault call or GitHub, with the rid=below-floor diagnostic; a model request below the floor is still accepted", async () => {
+  // One interval of capacity: ids 2 then 4 leave two intervals, so the
+  // oldest is compacted away and the floor rises to 2.
+  const { push, model, vault, refused, handled, upstream } =
+    await pushListener(1);
+  const boot = randomBytes(16).toString("hex");
+  const rid = (n: number) => `x-pandeck-relay-id: ${boot}:${n}`;
+  for (const n of [2, 4])
+    assert.doesNotMatch(await push(rid(n)), /^HTTP\/1\.1 400 /, `id ${n}`);
+  assert.deepEqual(vault.calls, ["get u1", "get u1"]);
+  // 1 was never seen, but lies below the floor: its freshness is unknown.
+  const text = await push(rid(1));
+  assert.match(text, /^HTTP\/1\.1 400 /);
+  assert.ok(text.endsWith(gitPushRefusal("bad-request").body));
+  assert.deepEqual(vault.calls, ["get u1", "get u1"], "no vault call");
+  assert.equal(
+    refused.at(-1),
+    "/github-git/info-refs git-push-bad-request rid=below-floor",
+  );
+  assert.deepEqual(upstream(), { connections: 0, stamps: 0 }, "no GitHub");
+  // The model path keeps its rule: below the floor is accepted (with the
+  // diagnostic), only a replay is refused.
+  assert.match(await model(rid(1)), /^HTTP\/1\.1 200 /);
+  assert.deepEqual(handled, ["rid=below-floor"]);
+  assert.doesNotMatch(await model(rid(4)), /^HTTP\/1\.1 200 /);
+  assert.deepEqual(handled, ["rid=below-floor"], "a replay is refused");
+  assert.deepEqual(vault.calls, ["get u1", "get u1"]);
+  // Control: with a credential, a fresh id does reach the counting GitHub.
+  vault.getAnswer = {
+    ok: true,
+    credential: JSON.stringify({
+      kind: "github-oauth",
+      login: "fake-login",
+      accessToken: randomBytes(20).toString("hex"),
+    }),
+  };
+  await push(rid(5));
+  assert.equal(upstream().connections, 1, "the probe sees a connect");
 });

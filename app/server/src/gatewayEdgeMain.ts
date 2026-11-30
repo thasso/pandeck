@@ -21,8 +21,16 @@
  * UI config exits 2; any other start failure exits 1. SIGTERM and SIGINT
  * close it without a drain and exit 0, or 1 if closing failed. See
  * `docs/workers.md` "Client mode" and `docs/deployment.md#bun-package`.
+ *
+ * First of all it runs the allocator guard (`gatewayEdgeAllocator.ts`, D28),
+ * which may re-execute it in place with `MIMALLOC_PURGE_DELAY=0`; only then
+ * does the composition load, so nothing is open or running before.
  */
-import { EdgeStartRefusal, parseEdgeArgs, startEdge } from "./gatewayEdge.ts";
+import { ensureAllocatorSetting } from "./gatewayEdgeAllocator.ts";
+
+ensureAllocatorSetting();
+const { EdgeStartRefusal, parseEdgeArgs, startEdge } =
+  await import("./gatewayEdge.ts");
 
 const log = (line: string): void => console.log(`[gateway-edge] ${line}`);
 

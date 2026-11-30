@@ -29,7 +29,9 @@
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import type { TokenEndpoint } from "./gateway/claudeRenewal.ts";
 import { devboxApproval, type DevboxEndpoints } from "./gateway/devboxProof.ts";
+import type { GitPushEvent, GitPushLimits } from "./gateway/gitPushRoute.ts";
 import { startGateway, type RunningGateway } from "./gateway/gateway.ts";
 import { LoginRefusal, type LoginActor } from "./gateway/logins.ts";
 import type { MachinePathMode } from "./gateway/machinePaths.ts";
@@ -447,6 +449,13 @@ export interface EdgeExtras {
    * two hosts (their names, URLs and TLS names stay the real ones).
    */
   devboxEndpoints?: DevboxEndpoints;
+  /**
+   * Tests only, as `oidcTestOptions`: where the git push route reaches
+   * github.com (its TLS name stays `github.com`), its bounds and stamps.
+   */
+  githubGitEndpoint?: TokenEndpoint;
+  gitPushLimits?: Partial<GitPushLimits>;
+  gitPushDebug?: (event: GitPushEvent) => void;
 }
 
 export interface RunningEdge {
@@ -529,6 +538,11 @@ export async function startEdge(
     ...(oauthClients.integrationClients
       ? { integrationClients: oauthClients.integrationClients }
       : {}),
+    ...(extras.githubGitEndpoint
+      ? { githubGitEndpoint: extras.githubGitEndpoint }
+      : {}),
+    ...(extras.gitPushLimits ? { gitPushLimits: extras.gitPushLimits } : {}),
+    ...(extras.gitPushDebug ? { gitPushDebug: extras.gitPushDebug } : {}),
   });
   const edge = gateway.clients!;
   const registry = edge.registry;

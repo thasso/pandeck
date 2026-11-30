@@ -16,18 +16,23 @@
  *   interception CA in the state directory, writes its certificate (never the
  *   key) to the path for `NODE_EXTRA_CA_CERTS`, and decrypts the named hosts
  *   (ADR-0006)
- * - `git-credential --socket <path> <operation>` (Task-1446): git's
- *   credential helper for `https://github.com` through `run`'s socket
- *   (`gitCredential.ts`). `get` prints a read installation token for one
- *   repository, or `quit=1`; every other operation prints nothing. It needs
- *   no `--state-dir`, always exits 0, and writes no file and no log.
+ * - `git-credential --socket <path> <operation>` (Task-1446, Task-1447):
+ *   git's credential helper through `run`'s socket (`gitCredential.ts`). For
+ *   `https://github.com`, `get` prints a read installation token for one
+ *   repository; for `run`'s push route,
+ *   `http://127.0.0.1:<port>/github-git/<owner>/<repo>`, a push ticket for
+ *   one repository; otherwise `quit=1`. Every other operation prints
+ *   nothing. It needs no `--state-dir`, always exits 0, and writes no file
+ *   and no log.
  *
  * It runs as Pandeck's server account, so agents cannot read its key, and
  * outlives server restarts. Whoever can open the 0600 socket, Pandeck's
  * account and the agents that share it (M17), can use the client
- * connection, including asking for read git tokens; that is the intended
- * capability.
+ * connection, including asking for read git tokens and push tickets
+ * (`docs/workers.md` "Git push tickets"); that is the intended capability.
  */
+// First: `run`'s allocator guard, before the rest evaluates (D28).
+import "./allocatorEntry.ts";
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { gitCredentialMain } from "./gitCredential.ts";
@@ -49,7 +54,7 @@ const KINDS: readonly string[] = ["devbox", "laptop", "other"];
 
 function usage(): never {
   console.error(
-    "usage: relay enroll --state-dir <dir> --gateway <host:port> --ca <pem file> [--code-file <0600 file>]\n       enrollment reads stdin unless --code-file is given\n       relay enroll --approve --name <text> [--kind devbox|laptop|other] [--owner-token-file <0600 file | ->] --state-dir <dir> --gateway <host:port> --ca <pem file>\n       relay run --state-dir <dir> --port <port> --socket <path> [--intercept-ca-cert <path>]\n       relay git-credential --socket <path> <operation>",
+    "usage: relay enroll --state-dir <dir> --gateway <host:port> --ca <pem file> [--code-file <0600 file>]\n       enrollment reads stdin unless --code-file is given\n       relay enroll --approve --name <text> [--kind devbox|laptop|other] [--owner-token-file <0600 file | ->] --state-dir <dir> --gateway <host:port> --ca <pem file>\n       relay run --state-dir <dir> --port <port> --socket <path> [--intercept-ca-cert <path>]\n       relay git-credential --socket <path> <operation>\n       git-credential serves https://github.com reads and run's http://127.0.0.1:<port>/github-git/ pushes",
   );
   process.exit(2);
 }

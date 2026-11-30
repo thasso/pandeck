@@ -126,6 +126,65 @@ describe("git_publish_tag", () => {
     assert.equal(command(other, "tag", "--list"), "");
   });
 
+  test("Task-1447: a push-route push URL binds, shows and uses https://github.com/<owner>/<repo>.git, whatever the relay port", async () => {
+    const { bare, checkout, head } = fixture();
+    // The canonical URL reaches the local bare only through config; with
+    // file-only protocols a missed rewrite fails instead of going out.
+    const config = join(bare, "..", "gitconfig");
+    writeFileSync(
+      config,
+      `[url "${bare}"]\n\tinsteadOf = https://github.com/castlabs/fake-repo.git\n`,
+    );
+    process.env.GIT_CONFIG_GLOBAL = config;
+    const allowProtocol = process.env.GIT_ALLOW_PROTOCOL;
+    process.env.GIT_ALLOW_PROTOCOL = "file";
+    try {
+      setApprovalBroadcastForTests(() => {});
+      const ctx = {
+        ...context,
+        session: { ...context.session, sessionId: "tag-push-route-test" },
+      };
+      const stage = async (port: number, tag: string) => {
+        command(
+          checkout,
+          "remote",
+          "set-url",
+          "--push",
+          "origin",
+          `http://127.0.0.1:${port}/github-git/castlabs/fake-repo.git`,
+        );
+        await gitPublishTagTool.execute(
+          { repoPath: checkout, tag, expectedHead: head },
+          ctx,
+        );
+        const card = approvalsForSession(ctx.session.sessionId).at(-1)!;
+        assert.equal(card.body.kind, "gitTag");
+        return card;
+      };
+      const first = await stage(4321, "v1");
+      const second = await stage(5678, "v2");
+      for (const card of [first, second]) {
+        if (card.body.kind !== "gitTag") continue;
+        assert.equal(
+          card.body.pushUrlDisplay,
+          "https://github.com/castlabs/fake-repo.git",
+        );
+      }
+      assert.ok(first.body.kind === "gitTag" && second.body.kind === "gitTag");
+      assert.equal(
+        first.body.pushUrlFingerprint,
+        second.body.pushUrlFingerprint,
+      );
+      // Approved after the port moved: the destination is the same.
+      const decision = await resolveApproval(first.id, "approved");
+      assert.equal(decision.card.status, "executed", decision.card.error);
+      assert.equal(command(bare, "rev-parse", "refs/tags/v1"), head);
+    } finally {
+      if (allowProtocol === undefined) delete process.env.GIT_ALLOW_PROTOCOL;
+      else process.env.GIT_ALLOW_PROTOCOL = allowProtocol;
+    }
+  });
+
   test("refuses unpublished or stale branch heads and dirty checkouts", async () => {
     const { checkout, bare, head } = fixture();
     command(checkout, "commit", "--allow-empty", "-m", "Unpublished");

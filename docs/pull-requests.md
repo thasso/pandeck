@@ -34,7 +34,12 @@ The phase contract is:
 The selected remote's push URL governs provider identity consistently for `/pr`,
 the card watcher/actions, and worktree hosting status; a configured `pushurl`
 therefore moves the whole PR/CI lifecycle to that publication repository rather
-than splitting creation from observation.
+than splitting creation from observation. A push URL in the relay's git push
+route form (`http://127.0.0.1:<port>/github-git/<owner>/<repo>[.git][/]`, what
+git's `pushInsteadOf` makes of a github.com URL on a client-mode machine,
+Task-1447) resolves as `github.com/<owner>/<repo>` (`gitHosting.ts`). That path
+with a query, fragment, user, extra segment, other host or scheme, or a missing
+or invalid port is parsed as before, never as github.com.
 
 Every successful push card (`/push`, the `/pr` push phase, `worktree_push`)
 links the branch's page on its hosting provider and, when the branch already has
@@ -147,7 +152,16 @@ arbitrary remote/ref argument or implicit branch push. Local ref creation takes
 the repository lock. If a push fails after creation, the local tag remains for a
 safe retry. A concurrent remote branch rewrite between the remote-head check and
 tag push cannot be ruled out; the approval pins the commit, not a future branch
-state.
+state. A push-route destination is shown, fingerprinted and pushed as
+`https://github.com/<owner>/<repo>.git`, which git's `pushInsteadOf` rewrites
+again at push time, so a changed relay port neither changes the card nor
+invalidates its approval, and the tag's `ls-remote` reads take the https read
+path, never the push route. An approval made before the account's push config
+was applied, whose push URL was not already that https form (an SSH form, say),
+is refused once as "The checkout or push destination changed since tag
+approval."; approve again. A route-form remote for an owner the push config does
+not rewrite exists only if set by hand; its canonical push goes to github.com
+directly, outside the route, and fails without the account's own credentials.
 
 ## Agent-facing managed creation
 

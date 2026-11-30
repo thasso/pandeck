@@ -1,10 +1,12 @@
 /**
  * Gateway client 1.1 (Task-1463 P6a) and 1.2 (Task-1441 P7a, file answers in
- * `clientMethodsFiles.test.ts`): the version and its compatibility,
+ * `clientMethodsFiles.test.ts`), 1.4's `git.credential` and 1.5's
+ * `git.pushTicket` (Task-1447): the version and its compatibility,
  * the edge's `tools.prepare`/`tools.apply` request decoders and the client's
  * shallow answer decoders with their byte caps. The caps mirror the edge's
  * own; this pins them equal. Every value is fake.
  */
+import { randomBytes } from "node:crypto";
 import { describe, expect, test } from "vitest";
 import {
   PREPARE_ANSWER_MAX_BYTES as EDGE_PREPARE_MAX,
@@ -20,7 +22,9 @@ import {
   PREPARE_ANSWER_MAX_BYTES,
   decodeApplyAnswer,
   decodeGitCredentialRequest,
+  decodeGitPushTicketRequest,
   encodeGitCredential,
+  encodeGitPushTicket,
   integrationFailure,
   isIntegrationFailure,
   decodePrepareAnswer,
@@ -40,14 +44,15 @@ function invalidParams(run: () => unknown): void {
 }
 
 describe("the version", () => {
-  test("is 1.4; every 1.x peer is compatible, another major is not", () => {
-    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.4");
+  test("is 1.5; every 1.x peer is compatible, another major is not", () => {
+    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.5");
     const { compatible } = GATEWAY_CLIENT_PROTOCOL;
     expect(compatible("gateway-client/1.0")).toBe(true);
     expect(compatible("gateway-client/1.1")).toBe(true);
     expect(compatible("gateway-client/1.2")).toBe(true);
     expect(compatible("gateway-client/1.3")).toBe(true);
     expect(compatible("gateway-client/1.4")).toBe(true);
+    expect(compatible("gateway-client/1.5")).toBe(true);
     expect(compatible("gateway-client/1.7")).toBe(true);
     expect(compatible("gateway-client/2.0")).toBe(false);
     expect(compatible("gateway-client/0.9")).toBe(false);
@@ -332,5 +337,50 @@ describe("git.credential (1.4, Task-1446)", () => {
     const payload = encodeGitCredential(vault);
     expect(payload.json).toEqual({ token: "fake-t", expiresAt: 5 });
     expect(payload.json).not.toBe(vault);
+  });
+});
+
+describe("git.pushTicket (1.5, Task-1447)", () => {
+  test("is named git.pushTicket", () => {
+    expect(CLIENT_METHODS.gitPushTicket).toBe("git.pushTicket");
+  });
+
+  test("the decoder takes exactly host and path as strings and no stream", () => {
+    const ok = { host: "github.com", path: "o/r.git" };
+    expect(decodeGitPushTicketRequest({ json: ok })).toEqual(ok);
+    // The values are the edge's to check (`gitPush.ts`), not the decoder's.
+    expect(
+      decodeGitPushTicketRequest({ json: { host: "x", path: "y" } }),
+    ).toEqual({ host: "x", path: "y" });
+    for (const json of [
+      { host: "github.com" },
+      { ...ok, access: "write" },
+      { ...ok, access: "read" },
+      { ...ok, userId: "u2" },
+      { ...ok, host: 1 },
+      { ...ok, path: ["o/r"] },
+      null,
+      [],
+      "o/r",
+    ])
+      invalidParams(() => decodeGitPushTicketRequest({ json }));
+    invalidParams(() =>
+      decodeGitPushTicketRequest({ json: ok, text: { message: "x" } }),
+    );
+    invalidParams(() =>
+      decodeGitPushTicketRequest({
+        json: ok,
+        bytes: { chunk: Buffer.from("x") },
+      }),
+    );
+  });
+
+  test("the answer is a fresh object of exactly ticket and expiresAt", () => {
+    // A fresh in-memory value; no ticket literal is committed.
+    const ticket = `pdpt_${randomBytes(32).toString("base64url")}`;
+    const minted = { ticket, expiresAt: 5, extra: "x" };
+    const payload = encodeGitPushTicket(minted);
+    expect(payload.json).toEqual({ ticket, expiresAt: 5 });
+    expect(payload.json).not.toBe(minted);
   });
 });

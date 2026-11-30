@@ -5,10 +5,9 @@
 Contract: `docs/workers.md` "Credentials" and ADR-0005.
 
 - `gateway/` imports only `node:` modules, itself and `workerBoundary.test.ts`'s
-  `GATEWAY_ALLOWED` (with the import-free `accountRanking.ts`), never a package
-  or other server module; that list stays closed. Only `gatewayLink.ts`,
-  `gatewayClientLink.ts`, `gatewayEdge.ts` and `providerErrors.ts` (the marker)
-  import it; new wiring updates that pin.
+  closed `GATEWAY_ALLOWED` (with the import-free `accountRanking.ts`). Only
+  `gatewayLink.ts`, `gatewayClientLink.ts`, `gatewayEdge.ts` and
+  `providerErrors.ts` (the marker) import it; new wiring updates that pin.
 - Only a control or client connection grants a lease, or the edge a machine
   lease to its pool's pick of the client user's registry accounts; a grant binds
   provider and a login's token file from the registry, never the request.
@@ -23,27 +22,28 @@ Contract: `docs/workers.md` "Credentials" and ADR-0005.
   atomic store. Exception: a login's ingest (`vaultLogins.ts`) renames a checked
   credential in, in that lane; its driver writes only its fresh directory.
   Integration records: only the vault's put, clear, connect and refresh
-  (`vaultIntegrations.ts`), one at a time per record, sealed right after; a stop
-  lets the running one finish and refuses the rest.
+  (`vaultIntegrations.ts`), one at a time per record, sealed at once; a stop
+  finishes the running one and refuses the rest.
 - No tool code or package here: only the injected `EdgeTools`, given typed
-  credential outcomes, never a gateway-built tool error. `/mcp` needs the
-  client's certificate, no `Origin`, and its MCP token (hashed); it and
-  `tools.*` read the registry user's credential per call. An enrollment collect
-  never sets, restores or replaces a token. Every vault integration call is
-  bounded and answers a typed outcome. GitHub hands out only read installation
-  tokens for one proven repository; every GitHub write uses the user's token on
-  the gateway, never an installation token.
+  credential outcomes, never a gateway-built tool error. `/mcp` and
+  `/github-git/` need the client's certificate, no `Origin`, and the MCP token
+  or push ticket (hashed; tickets memory only); they and `tools.*` read the
+  registry user's credential per call. An enrollment collect never sets,
+  restores or replaces a token. Every vault integration call is bounded, with a
+  typed outcome. GitHub hands out only read installation tokens for one proven
+  repository; every GitHub write uses the user's token on the gateway, never an
+  installation token; a push's framing is parsed, its pack never inspected.
 - Outside the page, only `approveAutomatically` decides an enrollment request,
   after a devbox proof: a Google token for Coder's client that the allow rule
   admits, still before the `notAfter` fixed at token info when the registry lock
-  is held, and once per token (hash kept 61 minutes). It finds or creates the
-  user like sign-in, never binds a claim, and uses the token once, in memory.
+  is held, and once per token (hash kept 61 min). It finds or creates the user
+  like sign-in, never binds a claim, and uses the token once, in memory.
 - A vault with recipients keeps credentials on disk only sealed
   (`sealedStore.ts`), plaintext only under its tmpfs `accounts/`, written by
   unlock. Each writer seals in its lane; the sweep never overwrites a record
   whose plaintext is missing. Only `codexChild.ts`, `loginChild.ts` and
-  `pivChild.ts` spawn; the PIN goes only from the terminal via the control
-  socket to the helper's stdin.
+  `pivChild.ts` spawn; the PIN goes only terminal → control socket → helper's
+  stdin.
 - A login hold ends only on its owning boot's release, the observed exit of its
   owner and registered writer (`processState`; uncertain is alive), or an
   operator force release; never on elapsed time, a disconnect, restart or sync.
@@ -53,7 +53,7 @@ Contract: `docs/workers.md` "Credentials" and ADR-0005.
   or body. Refusal texts hold no request or upstream string; a profile name
   comes only from the registry.
 - Every local refusal carries `GATEWAY_REFUSAL_MARKER` in the provider's error
-  shape, so the classifier never reads it as a dead login, except needs-login,
-  which `loginEnded` reads for gateway-served profiles.
+  shape; the classifier reads none as a dead login but needs-login, which
+  `loginEnded` reads for gateway-served profiles.
 - `verifiedEngines.json` changes only with that engine's contract test green and
-  the operator's live smoke (`docs/workers.md` "Engine-version guard").
+  the operator's live smoke (`workers.md` "Engine-version guard").

@@ -1,4 +1,8 @@
-/** Shared admission, forwarding and refusal handling for relay model ingresses. */
+/**
+ * Shared admission, forwarding and refusal handling for relay model
+ * ingresses. The git push tunnel shares only admission (`open`, with its own
+ * `PushAnswer`), never `forward`.
+ */
 import type http from "node:http";
 import https from "node:https";
 import type net from "node:net";
@@ -128,7 +132,28 @@ export interface LocalRefusal extends RequestIdentity {
   errorType: "api_error" | "permission_error" | "invalid_request_error";
 }
 
-type Answer = http.ServerResponse | net.Socket;
+/** Where a model ingress answers: an HTTP response or a raw socket. */
+type ModelAnswer = http.ServerResponse | net.Socket;
+/**
+ * The git push tunnel's answer (Task-1447, plan v04 §2.8b): a relay-local
+ * refusal it writes itself as marked `text/plain` and then drains, never the
+ * model clients' JSON with an immediate FIN. Returns the bytes it wrote,
+ * head included, which the record counts.
+ */
+export interface PushAnswer {
+  refuse(status: number, text: string): number;
+}
+type Answer = ModelAnswer | PushAnswer;
+/**
+ * What admission reads of a request: the model ingresses pass the real
+ * `http.IncomingMessage`; the push tunnel its parsed head, whose `resume`
+ * does nothing because the tunnel drains by itself.
+ */
+export interface RequestView {
+  method?: string | undefined;
+  rawHeaders: readonly string[];
+  resume(): unknown;
+}
 function refusalBody(errorType: string, text: string): string {
   return JSON.stringify({
     type: "error",
@@ -139,7 +164,7 @@ function refusalBody(errorType: string, text: string): string {
     },
   });
 }
-function answerLocal(answer: Answer, status: number, body: string): void {
+function answerLocal(answer: ModelAnswer, status: number, body: string): void {
   if ("writeHead" in answer) {
     answer.writeHead(status, {
       "content-type": "application/json",
@@ -158,7 +183,7 @@ function answerLocal(answer: Answer, status: number, body: string): void {
  * cannot read may hold anything, so it never reaches a record (ADR-0006).
  */
 export function answerUnrecorded(
-  answer: Answer,
+  answer: ModelAnswer,
   refusal: Pick<LocalRefusal, "status" | "errorType" | "text">,
 ): void {
   answerMarked(answer, refusal);
@@ -168,7 +193,7 @@ export function answerUnrecorded(
  * The caller records it, if at all.
  */
 export function answerMarked(
-  answer: Answer,
+  answer: ModelAnswer,
   refusal: Pick<LocalRefusal, "status" | "errorType" | "text">,
 ): number {
   const body = refusalBody(refusal.errorType, refusal.text);
@@ -186,6 +211,25 @@ function httpStatus(status: number): string {
           ? "Bad Gateway"
           : "Bad Request";
 }
+/**
+ * A relay refusal on any answer: a model one as the marked JSON body, a push
+ * one through its own writer with the text. Returns the bytes to record: the
+ * push writer's, else the JSON body's (none for a model `HEAD`).
+ */
+function answerRefusal(
+  answer: Answer,
+  method: string | undefined,
+  status: number,
+  errorType: string,
+  text: string,
+): number {
+  if ("refuse" in answer) return answer.refuse(status, text);
+  const body = refusalBody(errorType, text);
+  answerLocal(answer, status, body);
+  return "writeHead" in answer && method === "HEAD"
+    ? 0
+    : Buffer.byteLength(body);
+}
 /** A bounded Node error code, else `fallback`: never an error's text. */
 export function errorCode(err: unknown, fallback = "edge-unreachable"): string {
   const code = (err as { code?: unknown } | undefined)?.code;
@@ -196,6 +240,8 @@ export function errorCode(err: unknown, fallback = "edge-unreachable"): string {
 
 /** An admitted request the relay ends itself; see `open`. */
 export interface Lifetime {
+  /** The request's `<boot>:<n>` id, the one its record carries. */
+  rid: string;
   /** The method as recorded. */
   method: string;
   durationMs(): number;
@@ -236,11 +282,7 @@ export function createModelTraffic(options: {
     const key = `${host} ${outcome} ${credential}`;
     summaries.set(key, (summaries.get(key) ?? 0) + 1);
   }
-  function admit(
-    req: http.IncomingMessage,
-    answer: Answer,
-    target: RequestIdentity,
-  ) {
+  function admit(req: RequestView, answer: Answer, target: RequestIdentity) {
     const at = Date.now();
     const started = performance.now();
     const durationMs = () =>
@@ -250,13 +292,12 @@ export function createModelTraffic(options: {
     if (!slot) {
       observations.overflow();
       count(target.host, "overflow", credential);
-      answerLocal(
+      answerRefusal(
         answer,
+        target.method ?? req.method,
         503,
-        refusalBody(
-          "api_error",
-          "the relay is too busy to report this request; retry shortly.",
-        ),
+        "api_error",
+        "the relay is too busy to report this request; retry shortly.",
       );
       req.resume();
       return undefined;
@@ -282,7 +323,7 @@ export function createModelTraffic(options: {
     return { base, slot, record, durationMs };
   }
   function refuse(
-    req: http.IncomingMessage,
+    req: RequestView,
     answer: Answer,
     target: LocalRefusal,
   ): void {
@@ -290,20 +331,19 @@ export function createModelTraffic(options: {
     if (!admission) return;
     const status = closing ? 503 : target.status;
     const reason = closing ? "relay-closing" : target.reason;
-    const body = refusalBody(
+    const responseBytes = answerRefusal(
+      answer,
+      target.method ?? req.method,
+      status,
       closing ? "api_error" : target.errorType,
       closing ? "the relay is restarting; retry shortly." : target.text,
     );
-    answerLocal(answer, status, body);
     admission.record({
       status,
       outcome: "refused",
       reason,
       requestBytes: 0,
-      responseBytes:
-        "writeHead" in answer && (target.method ?? req.method) === "HEAD"
-          ? 0
-          : Buffer.byteLength(body),
+      responseBytes,
     });
     req.resume();
   }
@@ -316,7 +356,7 @@ export function createModelTraffic(options: {
    * deadline `shutdown` is called and must call `end` before it returns.
    */
   function open(
-    req: http.IncomingMessage,
+    req: RequestView,
     answer: Answer,
     target: RequestIdentity,
     shutdown: () => void,
@@ -337,6 +377,7 @@ export function createModelTraffic(options: {
     const entry = (): void => shutdown();
     active.add(entry);
     return {
+      rid: admission.base.rid,
       method: admission.base.method,
       durationMs: admission.durationMs,
       end(value) {

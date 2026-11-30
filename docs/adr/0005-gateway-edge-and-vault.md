@@ -154,7 +154,9 @@ on the edge"):
   drops the token at once and answers only its expiry. Through `git.credential`
   (Task-1446), the read installation token for one repository is the first
   gateway-held credential a client receives, for git on that machine; the user's
-  token stays in the vault.
+  token stays in the gateway. Pushes go through the edge's push route with the
+  user's token, which the edge reads per request and never hands out; a client
+  receives only a push ticket (Task-1447).
 - The gateway hands tools typed credential outcomes and never builds a tool
   error; only fixed, edge-owned tool texts reach a caller. Two exceptions, each
   sanitized and capped and reaching only that user's caller:

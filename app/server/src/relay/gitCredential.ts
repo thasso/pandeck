@@ -1,20 +1,28 @@
 /**
- * `relay git-credential --socket <path> <operation>` (Task-1446): git's
- * credential helper for `https://github.com`, through the relay's client
- * socket to the gateway edge's `git.credential` (gateway-client 1.4).
+ * `relay git-credential --socket <path> <operation>`: git's credential helper,
+ * through the relay's client socket to the gateway edge (gateway-client 1.5).
  *
- * - `get` reads git's `key=value` lines from stdin, asks the edge for a read
- *   installation token for that one repository, and prints exactly
- *   `username=x-access-token`, `password=<token>` and
- *   `password_expiry_utc=<epoch seconds>`, or exactly `quit=1` with one fixed
- *   line on stderr. It always exits 0, and writes stdout once, at the end.
+ * - **Reads** (Task-1446): for `https://github.com`, `get` asks the edge's
+ *   `git.credential` for a read installation token for that one repository
+ *   and prints exactly `username=x-access-token`, `password=<token>` and
+ *   `password_expiry_utc=<epoch seconds>`.
+ * - **Pushes** (Task-1447): for the relay's loopback push route,
+ *   `http://127.0.0.1:<port>/github-git/<owner>/<repo>`, `get` asks the
+ *   edge's `git.pushTicket` for a ticket for that one repository and prints
+ *   exactly `username=pandeck-push`, `password=<ticket>` and
+ *   `password_expiry_utc=<epoch seconds>`. A ticket works only on that edge's
+ *   push route, for this client and repository; no GitHub token ever reaches
+ *   this machine.
+ * - Anything else, and every failure, prints exactly `quit=1` with one fixed
+ *   line on stderr. `get` always exits 0 and writes stdout once, at the end.
  * - `store`, `erase` and any other operation drain stdin, print nothing and
- *   never open the socket: git never stores the token through this helper.
+ *   never open the socket: git never stores a token or ticket through this
+ *   helper.
  *
- * The token reaches git only through stdout. Nothing is logged or written to
- * a file, nothing is read from the environment, and the edge's failure
- * message is read off the wire and discarded, never decoded or printed: the
- * stderr lines are this module's own, chosen by failure code.
+ * A token or ticket reaches git only through stdout. Nothing is logged or
+ * written to a file, nothing is read from the environment, and the edge's
+ * failure message is read off the wire and discarded, never decoded or
+ * printed: the stderr lines are this module's own, chosen by failure code.
  *
  * The relay imports only `node:` modules and itself (`workerBoundary.test.ts`),
  * so this speaks a minimal client side of the worker protocol framing
@@ -24,10 +32,18 @@
 import net from "node:net";
 import type { Readable, Writable } from "node:stream";
 import { parseArgs } from "node:util";
+import { GIT_PUSH_PREFIX } from "./gitPushPath.ts";
 
 /** Copies of `gateway/clientMethods.ts`'s, pinned by the cross test. */
-export const GIT_CREDENTIAL_CLIENT_VERSION = "gateway-client/1.4";
+export const GIT_CREDENTIAL_CLIENT_VERSION = "gateway-client/1.5";
 export const GIT_CREDENTIAL_METHOD = "git.credential";
+export const GIT_PUSH_TICKET_METHOD = "git.pushTicket";
+/** A push ticket as `gateway/gitPush.ts` mints it, pinned by the cross test. */
+export const PUSH_TICKET_RE = /^pdpt_[A-Za-z0-9_-]{43}$/;
+/** The username git sends with a push ticket; the edge reads only the password. */
+const PUSH_USERNAME = "pandeck-push";
+/** The relay's model listener, as git names it for the push route. */
+const LOOPBACK_HOST_RE = /^127\.0\.0\.1:[1-9][0-9]{0,4}$/;
 
 const WORKER_ID = "git-credential";
 const MAX_FRAME_HEADER = 64 * 1024;
@@ -55,17 +71,32 @@ export const GIT_CREDENTIAL_LINES = {
   unknown_method: `${PREFIX}the gateway is too old for git credentials`,
   busy: `${PREFIX}the gateway is at its connection limit; try again`,
 } as const;
+/** The push branch's own lines, where its failure means something else. */
+export const GIT_PUSH_TICKET_LINES = {
+  invalid_params: `${PREFIX}the gateway refused this push ticket request`,
+  unknown_method: `${PREFIX}the gateway is too old for git push`,
+} as const;
 const GENERIC_LINE = `${PREFIX}no git credential from the gateway (relay socket or protocol error)`;
 const NO_PATH_LINE = `${PREFIX}git sent no repository path; set credential.useHttpPath = true`;
-const NOT_GITHUB_LINE = `${PREFIX}git-credential serves only GitHub repositories over https`;
+const NOT_GITHUB_LINE = `${PREFIX}git-credential serves only GitHub over https and the gateway's push route`;
 const USAGE_LINE = `${PREFIX}git-credential needs --socket <path>`;
 
 class ProtocolError extends Error {}
 
+/** `secret` is the read token or the push ticket, by the method asked. */
 type Outcome =
-  | { kind: "ok"; token: string; expiresAt: number }
+  | { kind: "ok"; secret: string; expiresAt: number }
   | { kind: "failure"; code: string }
   | { kind: "error" };
+
+/** One method's request and how its success answer is checked. */
+interface Ask {
+  method: string;
+  params: Record<string, string>;
+  /** The success answer's secret member and its shape. */
+  member: "token" | "ticket";
+  shape: RegExp;
+}
 
 // --- framing ------------------------------------------------------------
 
@@ -139,8 +170,11 @@ class FrameReader {
 const isEmptyList = (value: unknown): boolean =>
   Array.isArray(value) && value.length === 0;
 
-/** The success answer's JSON: exactly a usable token and a future expiry. */
-function credentialOf(payload: Buffer): Outcome {
+/**
+ * The success answer's JSON: exactly the asked secret member, in its shape,
+ * and a future expiry.
+ */
+function successOf(payload: Buffer, ask: Ask): Outcome {
   if (payload.length > MAX_SUCCESS) throw new ProtocolError("oversize answer");
   let json: unknown;
   try {
@@ -151,17 +185,17 @@ function credentialOf(payload: Buffer): Outcome {
   if (typeof json !== "object" || json === null || Array.isArray(json))
     throw new ProtocolError("bad answer");
   const answer = json as Record<string, unknown>;
-  const { token, expiresAt } = answer;
+  const { [ask.member]: secret, expiresAt } = answer;
   if (
-    Object.keys(answer).sort().join(",") !== "expiresAt,token" ||
-    typeof token !== "string" ||
-    !TOKEN_RE.test(token) ||
+    Object.keys(answer).sort().join(",") !== `expiresAt,${ask.member}` ||
+    typeof secret !== "string" ||
+    !ask.shape.test(secret) ||
     typeof expiresAt !== "number" ||
     !Number.isSafeInteger(expiresAt) ||
     expiresAt <= Date.now()
   )
     throw new ProtocolError("bad answer");
-  return { kind: "ok", token, expiresAt };
+  return { kind: "ok", secret, expiresAt };
 }
 
 /**
@@ -175,7 +209,10 @@ class ResponseWaiter {
   private messageFrames = 0;
   private messageBytes = 0;
 
-  constructor(private readonly id: number) {}
+  constructor(
+    private readonly id: number,
+    private readonly ask: Ask,
+  ) {}
 
   /** The outcome once `header` is the response; undefined to keep reading. */
   read(
@@ -225,20 +262,20 @@ class ResponseWaiter {
     }
     if (!isEmptyList(header.text) || this.messageFrames > 0)
       throw new ProtocolError("stream on a success");
-    return credentialOf(payload);
+    return successOf(payload, this.ask);
   }
 }
 
-/** One connection: hello, one `git.credential` request, its response. */
+/** One connection: hello, one request (`ask`), its response. */
 function attempt(
   socket: net.Socket,
-  path: string,
+  ask: Ask,
   stop: AbortSignal,
 ): Promise<Outcome> {
   return new Promise<Outcome>((resolve) => {
     const id = 1;
     const reader = new FrameReader();
-    const waiter = new ResponseWaiter(id);
+    const waiter = new ResponseWaiter(id, ask);
     let welcomed = false;
     let done = false;
     const finish = (outcome: Outcome): void => {
@@ -282,15 +319,12 @@ function attempt(
                 {
                   type: "request",
                   id,
-                  method: GIT_CREDENTIAL_METHOD,
+                  method: ask.method,
                   text: [],
                   bytes: [],
                   chunks: 0,
                 },
-                Buffer.from(
-                  JSON.stringify({ host: "github.com", path, access: "read" }),
-                  "utf8",
-                ),
+                Buffer.from(JSON.stringify(ask.params), "utf8"),
               ),
             );
             continue;
@@ -381,6 +415,31 @@ export interface GitCredentialRun {
 const defaultSleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * `<owner>/<repo>` from git's path for the push route,
+ * `github-git/<owner>/<repo>[.git]`, else undefined. The edge applies the
+ * vault's name rules; this only takes the two segments.
+ */
+function pushRouteRepository(path: string): string | undefined {
+  const prefix = GIT_PUSH_PREFIX.slice(1);
+  if (!path.startsWith(prefix)) return undefined;
+  const parts = path.slice(prefix.length).split("/");
+  return parts.length === 2 && parts[0] && parts[1]
+    ? `${parts[0]}/${parts[1]}`
+    : undefined;
+}
+
+/** This module's line for an edge failure code; `own` first, else generic. */
+function failureLine(
+  code: string,
+  own: Readonly<Record<string, string>> = {},
+): string {
+  if (Object.hasOwn(own, code)) return own[code]!;
+  return Object.hasOwn(GIT_CREDENTIAL_LINES, code)
+    ? GIT_CREDENTIAL_LINES[code as keyof typeof GIT_CREDENTIAL_LINES]
+    : GENERIC_LINE;
+}
+
 /** Resolves to the exit code, always 0. */
 export async function runGitCredential(run: GitCredentialRun): Promise<number> {
   const deadlineMs = run.deadlineMs ?? DEADLINE_MS;
@@ -400,10 +459,10 @@ export async function runGitCredential(run: GitCredentialRun): Promise<number> {
     const input = await readInput(run.stdin, stop.signal, true);
     if (input === undefined) return refuse(GENERIC_LINE);
     const attributes = attributesOf(input);
-    if (
-      attributes.get("protocol") !== "https" ||
-      attributes.get("host")?.toLowerCase() !== "github.com"
-    )
+    const protocol = attributes.get("protocol");
+    const host = attributes.get("host") ?? "";
+    const push = protocol === "http" && LOOPBACK_HOST_RE.test(host);
+    if (!push && (protocol !== "https" || host.toLowerCase() !== "github.com"))
       return refuse(NOT_GITHUB_LINE);
     const path = attributes.get("path");
     if (!path) return refuse(NO_PATH_LINE);
@@ -411,8 +470,42 @@ export async function runGitCredential(run: GitCredentialRun): Promise<number> {
     const connect =
       run.connect ??
       ((socketPath) => net.createConnection({ path: socketPath }));
+    if (push) {
+      const repository = pushRouteRepository(path);
+      if (!repository) return refuse(NOT_GITHUB_LINE);
+      // No retry: the ticket method has no gate, so it never answers git_busy.
+      const outcome = await attempt(
+        connect(run.socketPath),
+        {
+          method: GIT_PUSH_TICKET_METHOD,
+          params: { host: "github.com", path: repository },
+          member: "ticket",
+          shape: PUSH_TICKET_RE,
+        },
+        stop.signal,
+      );
+      if (outcome.kind === "ok") {
+        run.stdout.write(
+          `username=${PUSH_USERNAME}\npassword=${outcome.secret}\npassword_expiry_utc=${Math.floor(outcome.expiresAt / 1000)}\n`,
+        );
+        return 0;
+      }
+      if (outcome.kind === "error") return refuse(GENERIC_LINE);
+      return refuse(failureLine(outcome.code, GIT_PUSH_TICKET_LINES));
+    }
+
     const sleep = run.sleep ?? defaultSleep;
-    const ask = () => attempt(connect(run.socketPath), path, stop.signal);
+    const ask = () =>
+      attempt(
+        connect(run.socketPath),
+        {
+          method: GIT_CREDENTIAL_METHOD,
+          params: { host: "github.com", path, access: "read" },
+          member: "token",
+          shape: TOKEN_RE,
+        },
+        stop.signal,
+      );
     let outcome = await ask();
     // Only `git_busy` is retried, with jittered waits inside the deadline.
     for (
@@ -436,17 +529,12 @@ export async function runGitCredential(run: GitCredentialRun): Promise<number> {
     }
     if (outcome.kind === "ok") {
       run.stdout.write(
-        `username=x-access-token\npassword=${outcome.token}\npassword_expiry_utc=${Math.floor(outcome.expiresAt / 1000)}\n`,
+        `username=x-access-token\npassword=${outcome.secret}\npassword_expiry_utc=${Math.floor(outcome.expiresAt / 1000)}\n`,
       );
       return 0;
     }
     if (outcome.kind === "error") return refuse(GENERIC_LINE);
-    const { code } = outcome;
-    return refuse(
-      Object.hasOwn(GIT_CREDENTIAL_LINES, code)
-        ? GIT_CREDENTIAL_LINES[code as keyof typeof GIT_CREDENTIAL_LINES]
-        : GENERIC_LINE,
-    );
+    return refuse(failureLine(outcome.code));
   } catch {
     return refuse(GENERIC_LINE);
   } finally {

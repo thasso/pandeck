@@ -90,6 +90,11 @@ export interface InterceptionOptions {
   observed: ObservedTraffic;
   /** Keeps a socket for the relay's close. */
   track(socket: net.Socket): void;
+  /**
+   * A model connection that got the push tunnel's 421: its later bytes are
+   * drain, so a CONNECT parsed from them is never acted on.
+   */
+  refused(socket: net.Socket): boolean;
   log(line: string): void;
 }
 
@@ -292,6 +297,11 @@ export function attachInterception(
     "connect",
     (req: http.IncomingMessage, socket: net.Socket, head: Buffer) => {
       socket.on("error", () => socket.destroy());
+      // The 421's drain keeps reading and ends the connection.
+      if (options.refused(socket)) {
+        socket.resume();
+        return;
+      }
       const decision = connectTarget(req.url ?? "");
       if (decision.kind === "malformed") {
         // Never the target: it may hold anything.

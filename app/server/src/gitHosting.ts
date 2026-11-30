@@ -159,10 +159,49 @@ export interface RemoteRepoRef {
   repo: string;
 }
 
-/** Parse ssh://user@host:port/owner/repo(.git), user@host:owner/repo, http(s)://host/owner/repo. */
+/**
+ * The relay's git push route (Task-1447): with the documented
+ * `pushInsteadOf`, a castlabs github.com push URL reads
+ * `http://127.0.0.1:<relay port>/github-git/<owner>/<repo>[.git]`. A local
+ * copy of `gateway/gitPush.ts`'s prefix, which this module may not import;
+ * `gitHosting.test.ts` pins it.
+ */
+const GITHUB_PUSH_ROUTE_PREFIX = "/github-git/";
+const ROUTE_URL = new RegExp(
+  `^http://127\\.0\\.0\\.1:([1-9][0-9]{0,4})${GITHUB_PUSH_ROUTE_PREFIX}([\\w.-]+)/([\\w.-]+?)(?:\\.git)?/?$`,
+);
+
+/**
+ * The github.com repository a push-route URL stands for, else null. Only the
+ * exact form: `http:`, host `127.0.0.1` with an explicit port, and the path
+ * `/github-git/<owner>/<repo>[.git][/]` with the scp-like branch's
+ * characters; no credentials, query or fragment.
+ */
+function githubPushRouteRef(remote: string): RemoteRepoRef | null {
+  const match = ROUTE_URL.exec(remote);
+  if (!match || Number(match[1]) > 65_535) return null;
+  return { host: "github.com", owner: match[2]!, repo: match[3]! };
+}
+
+/**
+ * `https://github.com/<owner>/<repo>.git` for a push-route URL, else the
+ * input unchanged: the destination a route push really reaches, independent
+ * of the relay's port.
+ */
+export function canonicalGithubPushUrl(url: string): string {
+  const ref = githubPushRouteRef(url.trim());
+  return ref ? `https://github.com/${ref.owner}/${ref.repo}.git` : url;
+}
+
+/**
+ * Parse ssh://user@host:port/owner/repo(.git), user@host:owner/repo,
+ * http(s)://host/owner/repo, and the relay's push route as github.com.
+ */
 export function parseRemoteUrl(remote: string): RemoteRepoRef | null {
   const trimmed = remote.trim();
   if (!trimmed) return null;
+  const route = githubPushRouteRef(trimmed);
+  if (route) return route;
   const scpLike = trimmed.match(
     /^(?:[\w.-]+@)?([\w.-]+):([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/,
   );

@@ -37,6 +37,16 @@
  * the client's user from the registry; a client's `tools.call` of a write
  * tool is refused there before any read.
  *
+ * Gateway client 1.5's `git.pushTicket` (Task-1447, `gitPush.ts`) mints a
+ * push ticket for the calling client and one repository, in edge memory
+ * only; no vault call and no GitHub credential.
+ *
+ * Git push (Task-1447): a model-port connection that negotiates ALPN
+ * `pandeck-push/1` (the model server alone offers it) goes to the raw push
+ * handler (`gitPushRoute.ts`) instead of the HTTP parser; every other offer
+ * is the model path, unchanged. A `/github-git/` request on the HTTP parser
+ * is refused `not-push`. Every push line and record shows only fixed paths.
+ *
  * The gateway's CA is the only trust root on both mutual-TLS ports. The
  * client is the common name of its certificate, matched by fingerprint, and
  * is checked on every connection and again on every request and method, so a
@@ -69,6 +79,7 @@ import {
   decodeAccountId,
   decodeClientGrant,
   decodeGitCredentialRequest,
+  decodeGitPushTicketRequest,
   decodeIntegration,
   decodeIntegrationSet,
   decodeIntegrationStatusRequest,
@@ -97,11 +108,27 @@ import {
 } from "./clientRegistry.ts";
 import type { DevboxApproval } from "./devboxProof.ts";
 import { createGitCredentialGate, gitCredentialFor } from "./gitCredential.ts";
+import {
+  createPushTickets,
+  gitPushRefusal,
+  gitPushShownPath,
+  pushTicketFor,
+} from "./gitPush.ts";
+import {
+  createGitPushRoute,
+  PUSH_ALPN,
+  type GitPushEvent,
+  type GitPushLimits,
+  type GitPushRoute,
+} from "./gitPushRoute.ts";
+import type { TokenEndpoint } from "./claudeRenewal.ts";
 import type { CredentialOutcome, EdgeTools, UploadScope } from "./edgeTools.ts";
 import type {
   AdmittedClient,
   ConnectRefusal,
   LocalAnswer,
+  RawObservation,
+  TraceRequest,
   MachineAccess,
 } from "./forward.ts";
 import { createRelayDedup, RELAY_RID } from "./relayDedup.ts";
@@ -279,7 +306,13 @@ interface ClientListenerDeps {
       req: http.IncomingMessage,
       res: http.ServerResponse,
       admitted?: AdmittedClient,
+      shownPath?: string,
     ) => LocalAnswer;
+    observeRaw: (
+      req: TraceRequest,
+      admitted: AdmittedClient | undefined,
+      shownPath: string,
+    ) => RawObservation;
     refuseConnect: (
       req: http.IncomingMessage,
       socket: Duplex,
@@ -325,6 +358,15 @@ interface ClientListenerDeps {
   fileOutputMs?: number | undefined;
   /** Test seam: shorter enrollment-port idle bounds; no entry passes it. */
   enrollIdle?: EnrollIdle | undefined;
+  /**
+   * Test seam: where the push route connects for github.com, its TLS name
+   * still `github.com`; no entry passes it.
+   */
+  githubGitEndpoint?: TokenEndpoint | undefined;
+  /** Test seam: the push route's shorter bounds; no entry passes it. */
+  gitPushLimits?: Partial<GitPushLimits> | undefined;
+  /** Test seam: the push route's stamps, numbers only. */
+  gitPushDebug?: ((event: GitPushEvent) => void) | undefined;
 }
 
 export interface RunningClientListener {
@@ -335,6 +377,8 @@ export interface RunningClientListener {
   readonly caPem: string;
   /** The model port's deadlines in force. */
   readonly modelDeadlines: Readonly<ModelDeadlines>;
+  /** The push route's slots and live connections, counts only. */
+  readonly gitPush: Pick<GitPushRoute, "inFlight" | "connections">;
   readonly registry: ClientRegistry;
   /** The clients' machine pools: pins, benches and machine leases. */
   readonly machinePool: MachinePool;
@@ -367,7 +411,9 @@ function peerIdentity(
 }
 
 /** The client id the request's certificate names, for the forwarder. */
-export function peerClientId(req: http.IncomingMessage): string | undefined {
+export function peerClientId(
+  req: Pick<http.IncomingMessage, "socket">,
+): string | undefined {
   return peerIdentity(req.socket)?.clientId;
 }
 
@@ -753,6 +799,11 @@ export async function startClientListener(
    * each holding its slot until the vault answers or times out.
    */
   const gitCredentials = createGitCredentialGate(8);
+  /**
+   * Push tickets (Task-1447, 1.5's `git.pushTicket`): edge memory only, as
+   * hashes, each for the calling client and one repository.
+   */
+  const pushTickets = createPushTickets();
 
   const methods: Record<string, ClientMethod> = {
     [CLIENT_METHODS.hello]: (_payload, client) =>
@@ -1027,6 +1078,12 @@ export async function startClientListener(
         gitCredentialFor(deps.vault, client.userId, request),
       );
     },
+    [CLIENT_METHODS.gitPushTicket]: (payload, client) =>
+      pushTicketFor(
+        pushTickets,
+        client.id,
+        decodeGitPushTicketRequest(payload),
+      ),
     [CLIENT_METHODS.removeAccount]: (payload, client) => {
       const accountId = decodeAccountId(payload);
       loginCall(() => userOperations.removeAccount(client.userId, accountId));
@@ -1181,15 +1238,15 @@ export async function startClientListener(
   const modelDeadlines = deps.modelDeadlines ?? MODEL_DEADLINES;
   const modelConnections = new WeakMap<net.Socket, ModelConnection>();
   /** Cached mTLS identity attributes refusals, never permission to route. */
-  const modelAdmission = (req: http.IncomingMessage) => {
+  const modelAdmission = (socket: net.Socket) => {
     let client: GatewayClient | undefined;
     let registryUnavailable = false;
     try {
-      client = activeClient(req.socket);
+      client = activeClient(socket);
     } catch {
       registryUnavailable = true;
     }
-    const known = client ?? authenticated.get(req.socket);
+    const known = client ?? authenticated.get(socket);
     const admitted: AdmittedClient | undefined = known && {
       id: known.id,
       label: known.label,
@@ -1197,20 +1254,25 @@ export async function startClientListener(
     };
     return { client, admitted, registryUnavailable };
   };
-  /** Reserve before any attributed trace, for ordinary requests and CONNECT. */
-  const duplicateRelayId = (
-    req: http.IncomingMessage,
+  /**
+   * Reserves the request's relay id before any attributed trace: the
+   * disposition of what was supplied, or `unattributed` with no client.
+   */
+  const reserveRelayId = (
+    rawHeaders: readonly string[],
     admitted: AdmittedClient | undefined,
-  ): boolean => {
+  ):
+    "unattributed" | "none" | "invalid" | "new" | "present" | "below-floor" => {
     const supplied: string[] = [];
-    for (let i = 0; i + 1 < req.rawHeaders.length; i += 2)
-      if (req.rawHeaders[i]!.toLowerCase() === "x-pandeck-relay-id")
-        supplied.push(req.rawHeaders[i + 1]!);
-    if (!admitted || !supplied.length) return false;
+    for (let i = 0; i + 1 < rawHeaders.length; i += 2)
+      if (rawHeaders[i]!.toLowerCase() === "x-pandeck-relay-id")
+        supplied.push(rawHeaders[i + 1]!);
+    if (!admitted) return "unattributed";
+    if (!supplied.length) return "none";
     const match = supplied.length === 1 ? RELAY_RID.exec(supplied[0]!) : null;
     if (!match) {
       admitted.ridDiagnostic = "invalid";
-      return false;
+      return "invalid";
     }
     admitted.rid = supplied[0]!;
     const disposition = relayDedup.enter(
@@ -1218,14 +1280,35 @@ export async function startClientListener(
       match[1]!,
       Number(match[2]),
     );
-    if (disposition === "present") {
+    if (disposition === "present")
       log(
         `relay request: client=${admitted.id} rid=${admitted.rid} duplicate-rid`,
       );
-      return true;
-    }
     if (disposition === "below-floor") admitted.ridDiagnostic = "below-floor";
-    return false;
+    return disposition;
+  };
+  /** Ordinary requests and CONNECT: only a replayed id is refused. */
+  const duplicateRelayId = (
+    rawHeaders: readonly string[],
+    admitted: AdmittedClient | undefined,
+  ): boolean => reserveRelayId(rawHeaders, admitted) === "present";
+  /**
+   * The push route (D14): exactly one well-formed id not seen before, so a
+   * missing, repeated, malformed or replayed one is refused, and so is one
+   * below the floor, whose freshness cannot be known. Unattributed heads go
+   * on to the admission refusals.
+   */
+  const pushRelayIdRefused = (
+    rawHeaders: readonly string[],
+    admitted: AdmittedClient | undefined,
+  ): boolean => {
+    const disposition = reserveRelayId(rawHeaders, admitted);
+    return (
+      disposition === "none" ||
+      disposition === "invalid" ||
+      disposition === "present" ||
+      disposition === "below-floor"
+    );
   };
   // Never listened: only admitted sockets reach it, through `connection`.
   const modelHttp = http.createServer((req, res) => {
@@ -1254,8 +1337,10 @@ export async function startClientListener(
         socket.destroy();
         return;
       }
-      const { client, admitted, registryUnavailable } = modelAdmission(req);
-      if (duplicateRelayId(req, admitted)) {
+      const { client, admitted, registryUnavailable } = modelAdmission(
+        req.socket,
+      );
+      if (duplicateRelayId(req.rawHeaders, admitted)) {
         const { status, body } = refusalResponse(
           { case: "duplicate-rid" },
           "claude",
@@ -1280,7 +1365,11 @@ export async function startClientListener(
   ): void => {
     // Every request is observed once: here when the listener answers it
     // itself, else by the forwarder. Without a resolved client, a line only.
-    const { client, admitted, registryUnavailable } = modelAdmission(req);
+    const { client, admitted, registryUnavailable } = modelAdmission(
+      req.socket,
+    );
+    // A push target shows only its fixed path, on every exit below.
+    const shown = gitPushShownPath(req.url ?? "");
     // Only an active client may ingest. The path is not parsed, so a
     // malformed target cannot throw here.
     if (
@@ -1290,7 +1379,7 @@ export async function startClientListener(
       observations
     )
       return observations(req, res, admitted);
-    if (duplicateRelayId(req, admitted)) {
+    if (duplicateRelayId(req.rawHeaders, admitted)) {
       const { status, body } = refusalResponse(
         { case: "duplicate-rid" },
         "claude",
@@ -1304,11 +1393,13 @@ export async function startClientListener(
       return;
     }
     if (registryUnavailable) {
-      forwarder.observeLocal(req, res, admitted).refuse("registry-unavailable");
+      forwarder
+        .observeLocal(req, res, admitted, shown)
+        .refuse("registry-unavailable");
       return json(res, 503, { error: "client registry unavailable" });
     }
     if (!client || !admitted) {
-      forwarder.observeLocal(req, res, admitted).refuse("forbidden");
+      forwarder.observeLocal(req, res, admitted, shown).refuse("forbidden");
       const { status, body } = refusalResponse({ case: "forbidden" }, "claude");
       res.writeHead(status, {
         "content-type": "application/json",
@@ -1327,19 +1418,57 @@ export async function startClientListener(
         deps.tools,
         forwarder.observeLocal(req, res, admitted),
       );
-    forwarder.handleRequest(req, res, admitted);
-  };
-  const model = tls.createServer(mutualTls, (socket) => {
-    track(socket);
-    try {
-      if (!activeClient(socket)) return refuseClient(socket);
-    } catch {
-      socket.destroy();
+    // Push goes only over its own ALPN connection, never this parser.
+    if (shown) {
+      forwarder
+        .observeLocal(req, res, admitted, shown)
+        .refuse("git-push-not-push");
+      const { status, body } = gitPushRefusal("not-push");
+      res.writeHead(status, {
+        "content-type": "text/plain; charset=utf-8",
+        "content-length": Buffer.byteLength(body),
+      });
+      res.end(body);
+      req.resume();
       return;
     }
-    modelConnections.set(socket, modelConnection(socket, modelDeadlines));
-    modelHttp.emit("connection", socket);
+    forwarder.handleRequest(req, res, admitted);
+  };
+  const pushRoute = createGitPushRoute({
+    vault: deps.vault,
+    tickets: pushTickets,
+    admit: (socket) => {
+      const { client, admitted, registryUnavailable } = modelAdmission(socket);
+      return { client, admitted, registryUnavailable };
+    },
+    relayIdRefused: pushRelayIdRefused,
+    observe: (view, admitted, shownPath) =>
+      forwarder.observeRaw(view, admitted, shownPath),
+    githubEndpoint: deps.githubGitEndpoint,
+    limits: {
+      headMs: modelDeadlines.headersMs,
+      bodyMs: modelDeadlines.requestMs,
+      ...deps.gitPushLimits,
+    },
+    debug: deps.gitPushDebug,
   });
+  // Only the model server offers the push protocol; `mutualTls` and the
+  // client server stay without ALPN.
+  const model = tls.createServer(
+    { ...mutualTls, ALPNProtocols: [PUSH_ALPN, "http/1.1"] },
+    (socket) => {
+      track(socket);
+      try {
+        if (!activeClient(socket)) return refuseClient(socket);
+      } catch {
+        socket.destroy();
+        return;
+      }
+      if (socket.alpnProtocol === PUSH_ALPN) return pushRoute.accept(socket);
+      modelConnections.set(socket, modelConnection(socket, modelDeadlines));
+      modelHttp.emit("connection", socket);
+    },
+  );
   // A plain TLS server does not close timed-out handshakes (below).
   model.on("tlsClientError", (_err, socket) => socket.destroy());
 
@@ -1717,6 +1846,7 @@ export async function startClientListener(
     enrollPort,
     caPem: edgeTls.caCertPem,
     modelDeadlines,
+    gitPush: pushRoute,
     registry,
     machinePool,
     userOperations,

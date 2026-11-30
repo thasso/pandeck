@@ -162,6 +162,9 @@ async function uploadEdge() {
       forwarder: () => ({
         handleRequest: (_req, res) => res.end(),
         observeLocal: () => ({ refuse: () => {} }),
+        observeRaw: () => {
+          throw new Error("no push route in this test");
+        },
         refuseConnect: (_req, socket) => socket.destroy(),
       }),
       log: () => {},
