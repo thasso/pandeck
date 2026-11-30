@@ -228,7 +228,8 @@ export function scheduleDraftPatch(
   /**
    * A new-session draft's runtime before the user's own runtime edit: the D11
    * result of its target change ({@link scheduleRetargetRuntime}). A drafted
-   * runtime equal to it is not sent, since the server derives the same.
+   * runtime equal to it is not sent, since the server derives the same,
+   * except for definition → persona, which always sends the runtime shown.
    */
   runtimeBase?: ScheduleRuntimeOverrides,
 ): ScheduleUserPatch {
@@ -257,7 +258,19 @@ export function scheduleDraftPatch(
       )
     )
       patch.newSessionTarget = newSessionScope(draft.newSessionTarget);
-    if (
+    // Definition → persona saves exactly the runtime shown, the user's own
+    // edit or else the ready retarget read, with its pin or none (Automatic):
+    // a target-only save would derive it again, and a definition changed
+    // since the read would store a model the user never saw (user decision,
+    // 2026-11-29). The server checks it as any explicit runtime and refuses
+    // one no longer valid.
+    const toPersona =
+      patch.newSessionTarget !== undefined &&
+      patch.newSessionTarget.agent === undefined &&
+      stored.target.agent !== undefined;
+    const shownRuntime = toPersona ? (draft.runtime ?? runtimeBase) : undefined;
+    if (shownRuntime !== undefined) patch.runtime = shownRuntime;
+    else if (
       draft.runtime !== undefined &&
       (runtimeBase === undefined || !wireValueEqual(draft.runtime, runtimeBase))
     )

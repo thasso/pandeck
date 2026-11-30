@@ -489,11 +489,15 @@ compaction the session that wrote it may no longer know why ("check CI for PR
     again when the agent library or the account models change, shows Loading or
     the refusal with Retry, and keeps Save disabled until the answer is ready.
     Save sends `newSessionTarget` only when the agent, Project or Task changed
-    and `runtime` only when the user edited it, so a target-only save leaves the
-    runtime to the server, which derives it again at the write; the page then
-    shows the persisted target from the saved Schedule, never the preview. A
-    configuration change between the read and the write can still make the two
-    differ (known residual).
+    and `runtime` only when the user edited it, except definition → persona: its
+    Save always sends the runtime shown, the user's edit or else the ready
+    answer, with its pin or none (Automatic), even when Runtime was not touched
+    (user decision 2026-11-29). The server checks it as any explicit runtime
+    (model offered, effort supported, enterprise requirement, pin) and refuses
+    one no longer valid rather than deriving another, so a configuration change
+    between the read and the write never stores a model the user did not see.
+    The page then shows the persisted target from the saved Schedule, never the
+    preview.
   - Refusals, the developer-target refusal and the stale-kind refusal included,
     render on the page as "Couldn't save: {reason}", keeping the draft.
 - **Schedule change card** (`components/ScheduleChangeApprovalBody.tsx`, inside

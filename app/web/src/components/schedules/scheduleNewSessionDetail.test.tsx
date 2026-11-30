@@ -550,9 +550,18 @@ describe("the Runtime section (S1, D11)", () => {
     expect(group("Thinking level").textContent).toContain("High");
     expect(text()).not.toContain("Use agent default");
     expect(text()).not.toContain("from reviewer");
+    // User decision 2026-11-29 (Task 1501, F010): definition→persona Save
+    // sends the ready runtime as shown, even untouched, replacing the earlier
+    // target-only save, so a definition changed since the read cannot swap
+    // in a model the user never saw.
     save();
     expect(onSave).toHaveBeenLastCalledWith("a", {
       newSessionTarget: { agentType: "assistant", projectId: "p1" },
+      runtime: {
+        provider: "claude-sdk",
+        modelId: "sonnet",
+        thinkingLevel: "high",
+      },
     });
     await pick(buttonIn(group("Thinking level"), "Thinking level"), "Low");
     save();
@@ -585,8 +594,10 @@ describe("D11 definition→persona shows the server's derivation (F010)", () => 
     expect(group("Model").textContent).toContain("Claude Opus");
     expect(group("Model").textContent).not.toContain("Claude Sonnet");
     save();
+    // Sent as shown (user decision 2026-11-29, F010).
     expect(onSave).toHaveBeenLastCalledWith("a", {
       newSessionTarget: { agentType: "assistant", projectId: "p1" },
+      runtime: opusHigh,
     });
   });
 
@@ -608,12 +619,14 @@ describe("D11 definition→persona shows the server's derivation (F010)", () => 
     await answerRetarget(sonnetHigh);
     expect(group("Model").textContent).toContain("Claude Sonnet");
     save();
+    // Sent as shown (user decision 2026-11-29, F010).
     expect(onSave).toHaveBeenLastCalledWith("a", {
       newSessionTarget: { agentType: "assistant", projectId: "p1" },
+      runtime: sonnetHigh,
     });
   });
 
-  it("blocks Save while a library change re-reads, and shows the persisted runtime after Save", async () => {
+  it("blocks Save while a library change re-reads, saves what it shows, then follows the stored row", async () => {
     const onSave = vi.fn();
     const key = scheduleMutationKey("a", "update");
     const stored = newSession({}, { requiresEnterprise: true });
@@ -629,8 +642,13 @@ describe("D11 definition→persona shows the server's derivation (F010)", () => 
     expect(onSave).not.toHaveBeenCalled();
     await answerRetarget(sonnetHigh);
     save();
+    // User decision 2026-11-29 (Task 1501, F010): definition→persona Save
+    // sends the ready runtime as shown, even untouched, replacing the earlier
+    // target-only save, so a definition changed since the read cannot swap
+    // in a model the user never saw.
     const sent = {
       newSessionTarget: { agentType: "assistant", projectId: "p1" },
+      runtime: sonnetHigh,
     } as const;
     expect(onSave).toHaveBeenLastCalledWith("a", sent);
     const attempts = { [key]: { kind: "update", patch: sent } as const };
@@ -640,16 +658,30 @@ describe("D11 definition→persona shows the server's derivation (F010)", () => 
       mutations: { [key]: loading() },
       attempts,
     });
-    // Between the preview and the write the server's derivation moved: it
-    // persisted Opus/Medium, and the page shows that, not the preview.
+    // The write stores the runtime sent, and the page shows the stored row.
     const persisted = newSession(
+      { agent: undefined, runtime: sonnetHigh },
+      { requiresEnterprise: true, updatedAtMs: 2 },
+    );
+    renderDetail(persisted, {
+      onSave,
+      agentLibrary: changed,
+      mutations: { [key]: ready(true) },
+      attempts,
+    });
+    expect(group("Model").textContent).toContain("Claude Sonnet");
+    expect(group("Thinking level").textContent).toContain("High");
+    expect(retargetReads).toEqual([]);
+    // A later, separate change to the stored row shows as stored; the old
+    // preview never overrides it.
+    const later = newSession(
       {
         agent: undefined,
         runtime: { ...opusHigh, thinkingLevel: "medium" },
       },
-      { requiresEnterprise: true, updatedAtMs: 2 },
+      { requiresEnterprise: true, updatedAtMs: 3 },
     );
-    renderDetail(persisted, {
+    renderDetail(later, {
       onSave,
       agentLibrary: changed,
       mutations: { [key]: ready(true) },
@@ -755,6 +787,21 @@ describe("D11 definition→persona shows the server's derivation (F010)", () => 
     expect(onSave).toHaveBeenLastCalledWith("a", {
       newSessionTarget: { agentType: "assistant", projectId: "p1" },
       runtime: { ...opusHigh, thinkingLevel: "low" },
+    });
+  });
+
+  it("sends a runtime authored back to the shown one", async () => {
+    const onSave = vi.fn();
+    renderDetail(newSession(), { onSave });
+    await pick(selectNamed("Agent"), "Assistant");
+    await answerRetarget(sonnetHigh);
+    await pick(buttonIn(group("Thinking level"), "Thinking level"), "Low");
+    await pick(buttonIn(group("Thinking level"), "Thinking level"), "High");
+    save();
+    // Equal to the read, still sent (user decision 2026-11-29, F010).
+    expect(onSave).toHaveBeenLastCalledWith("a", {
+      newSessionTarget: { agentType: "assistant", projectId: "p1" },
+      runtime: sonnetHigh,
     });
   });
 

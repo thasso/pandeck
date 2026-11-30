@@ -107,6 +107,8 @@ const NO_ENTERPRISE_ACCOUNT =
   "This Schedule requires an enterprise account, but no enabled enterprise account is available for its runtime.";
 const ENTERPRISE_REFUSAL =
   "This session requires an enterprise account. Select an account marked as enterprise.";
+// The existing unavailable-model refusal, as for any explicit runtime.
+const SHOWN_MODEL_GONE = "Model claude-sdk/sonnet isn't available.";
 
 function model(id: string, levels: ThinkingLevel[]): ModelOption {
   return {
@@ -574,6 +576,90 @@ describe("the retarget-runtime read (F010)", () => {
       new URLSearchParams({ agentType: "assistant" }),
     );
     expect(missing.status).toBe(400);
+  });
+});
+
+// User decision 2026-11-29 (Task 1501, F010): the page's definition → persona
+// Save sends the ready read's runtime as shown, even untouched. The save stores
+// exactly that or refuses it, writing nothing; it never derives another.
+describe("definition → persona saves the runtime shown (F010)", () => {
+  async function shown(s: ScheduleSummary) {
+    return {
+      newSessionTarget: scope(persona()),
+      runtime: await previewScheduleRetargetRuntime(s.id, scope(persona())),
+    };
+  }
+
+  test("a definition changed after the read: the save stores the model and effort shown", async () => {
+    const s = stored(definition());
+    const patch = await shown(s);
+    expect(patch.runtime).toEqual({
+      provider: "claude-sdk",
+      modelId: "sonnet",
+      thinkingLevel: "high",
+    });
+    mkdirSync(join(root, "roadmap"), { recursive: true });
+    writeFileSync(
+      join(root, "roadmap", "AGENT.md"),
+      formatAgentManifest({
+        name: "roadmap",
+        description: "The roadmap agent.",
+        persona: "assistant",
+        models: ["opus", "sonnet"],
+        effort: "low",
+        body: "You are roadmap.",
+      }),
+    );
+    const saved = await updateScheduleAsUser(s.id, patch);
+    expect(saved.item.target).toEqual(persona(patch.runtime));
+  });
+
+  test("the model shown gone from every account: refused, never the other model", async () => {
+    const s = stored(definition());
+    const patch = await shown(s);
+    for (const fake of accounts) {
+      fake.models = [OPUS];
+      listed.set(fake.id, [OPUS]);
+    }
+    const before = row(s.id);
+    await expect(updateScheduleAsUser(s.id, patch)).rejects.toThrow(
+      SHOWN_MODEL_GONE,
+    );
+    expect(row(s.id)).toEqual(before);
+  });
+
+  test("a requirement risen after the read: the personal-only model shown is refused, not swapped", async () => {
+    personal.models = [SONNET];
+    listed.set(personal.id, [SONNET]);
+    enterprise.models = [OPUS];
+    listed.set(enterprise.id, [OPUS]);
+    const s = stored(definition());
+    const patch = await shown(s);
+    expect(patch.runtime.modelId).toBe("sonnet");
+    scheduleStore.update(s.id, { requiresEnterprise: true }, { graceMs: 0 });
+    const before = row(s.id);
+    await expect(updateScheduleAsUser(s.id, patch)).rejects.toThrow(
+      NO_ENTERPRISE_ACCOUNT,
+    );
+    expect(row(s.id)).toEqual(before);
+  });
+
+  test("an authored pin is kept exactly, and refused once its account is disabled", async () => {
+    const s = stored(definition());
+    const patch = await shown(s);
+    const pinned = { ...patch.runtime, credentialProfileId: personal.id };
+    const other = stored(definition());
+    const saved = await updateScheduleAsUser(other.id, {
+      ...patch,
+      runtime: pinned,
+    });
+    expect(saved.item.target).toEqual(persona(pinned));
+    patchCredentialProfile(personal.id, { enabled: false });
+    const before = row(s.id);
+    await expect(
+      updateScheduleAsUser(s.id, { ...patch, runtime: pinned }),
+    ).rejects.toThrow(PIN_DISABLED);
+    expect(row(s.id)).toEqual(before);
   });
 });
 
