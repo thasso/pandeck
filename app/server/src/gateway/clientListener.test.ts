@@ -103,6 +103,7 @@ import {
   type AtlassianToolDescriptor,
 } from "../gatewayTools/descriptor.ts";
 import { startGithubFake, type GithubFake } from "../test/githubFake.ts";
+import type { GithubApiLimits } from "./githubApi.ts";
 import {
   UPLOAD_BUSY,
   UPLOAD_EXPIRED,
@@ -4457,6 +4458,7 @@ async function githubApiListener(
   vault: ReturnType<typeof stubVault>,
   fake: GithubFake,
   logs: string[],
+  limits?: Partial<GithubApiLimits>,
 ): Promise<Edge> {
   const clients = await startClientListener({
     stateDir: await mkdtemp(join(DATA_DIR, "client-listener-")),
@@ -4474,6 +4476,7 @@ async function githubApiListener(
     log: (line) => logs.push(line),
     vault: vault.port,
     githubApiEndpoint: fake.endpoint,
+    ...(limits ? { githubApiLimits: limits } : {}),
   });
   open.push(clients);
   clients.registry.addUser("u1");
@@ -4593,6 +4596,96 @@ test("github.api over the client port: the registry user's own token on every re
   await vi.waitFor(() =>
     assert.match(logs.at(-1)!, /^github\.api: repo\.get cancelled \d+ms$/),
   );
+});
+
+test("F001: a github.api answer holds its slot until it drains; a client that stops reading cannot pile answers up and is ended after the drain bound", async () => {
+  const MiB = 1024 * 1024;
+  const DRAIN_MS = 500;
+  const fake = await startGithubFake();
+  open.push(fake);
+  // Each answer is larger than loopback's socket buffers, so it cannot
+  // flush while the client does not read.
+  const big = JSON.stringify({ blob: "a".repeat(8 * MiB) });
+  fake.script.repo = (_seen, res) => {
+    res.raw.writeHead(200, { "content-type": "application/json" });
+    res.raw.end(big);
+  };
+  const vault = stubVault();
+  vault.getAnswer = {
+    ok: true,
+    credential: JSON.stringify({
+      kind: "github-oauth",
+      login: "fake-login",
+      accessToken: GITHUB_API_TOKEN,
+    }),
+  };
+  const logs: string[] = [];
+  const edge = await githubApiListener(vault, fake, logs, {
+    perClient: 2,
+    perEdge: 2,
+    drainMs: DRAIN_MS,
+  });
+  const a = await enroll(edge, "u1");
+  const socket = tls.connect({
+    host: "127.0.0.1",
+    port: edge.clients!.clientPort,
+    ca: edge.clients!.caPem,
+    key: a.key,
+    cert: a.cert,
+  });
+  await new Promise<void>((resolve, reject) => {
+    socket.once("secureConnect", resolve);
+    socket.once("error", reject);
+  });
+  const stalled = new WorkerConnection(socketEndpoint(socket), {
+    handshake: { role: "worker", workerId: "stalled-client" },
+    protocol: GATEWAY_CLIENT_PROTOCOL,
+  });
+  open.push({ close: () => stalled.end("test done") });
+  const other = await dialClient(edge, await enroll(edge, "u2"));
+  await stalled.request(CLIENT_METHODS.hello, encodeClientMessage({}));
+  socket.pause();
+  const repo = encodeClientMessage({
+    method: "GET",
+    path: "/repos/fake-owner/fake-repo",
+  });
+  const call = (connection: WorkerConnection) =>
+    connection
+      .request(CLIENT_METHODS.githubApi, repo)
+      .then(() => "answered" as const)
+      .catch((e: unknown) =>
+        e instanceof WorkerRequestError ? e.code : "ended",
+      );
+  const pending = [call(stalled), call(stalled)];
+  await waitFor(() => fake.seen.length === 2);
+  await waitFor(
+    () =>
+      logs.filter((line) => /^github\.api: repo\.get 200 /.test(line))
+        .length === 2,
+  );
+  // Both answers are written but cannot drain: their slots stay held, so a
+  // further call from the stalled client, and one from another client on
+  // this edge, are refused without reaching GitHub.
+  pending.push(call(stalled));
+  await waitFor(
+    () => logs.filter((line) => line.includes("github_busy")).length === 1,
+  );
+  assert.equal(await call(other), "github_busy");
+  assert.equal(fake.seen.length, 2);
+  // The drain bound ends the stalled connection, which discards its
+  // answers and frees their slots: only then is the other client served.
+  const before = Date.now();
+  let served = await call(other);
+  while (served !== "answered" && Date.now() - before < 10_000) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    served = await call(other);
+  }
+  assert.equal(served, "answered");
+  assert.ok(Date.now() - before >= DRAIN_MS / 2);
+  socket.resume();
+  await waitFor(() => stalled.isEnded);
+  assert.deepEqual(await Promise.all(pending), ["ended", "ended", "ended"]);
+  assert.equal(fake.seen.length, 3);
 });
 
 test("a gateway-client 1.5 peer still connects to a 1.6 edge and is served", async () => {

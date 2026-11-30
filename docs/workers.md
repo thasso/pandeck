@@ -4089,12 +4089,14 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   login, never the token. The request has exactly those keys and no stream:
   `method` GET, POST, PATCH, PUT or DELETE; `path` relative to the API root (no
   scheme, host, query or fragment, at most 2,048 characters); `query` a flat
-  object of at most 16 strings of at most 2,048 characters; `body` a JSON value
-  of at most 1 MiB encoded; `ifNoneMatch` one quoted ETag of at most 256
-  characters, GET only. Anything else is `invalid_params`. A `cancel` aborts the
-  request to GitHub. The user comes from the client's registry entry, never the
-  payload, and each call reads the vault's cached view of the user's GitHub
-  record (`integrations.get`), as `git.credential` does.
+  object of at most 16 strings of at most 2,048 characters, every key kept as
+  sent (a `__proto__` key reaches the allowlist, which refuses it); `body` a
+  JSON value of at most 1 MiB encoded; `ifNoneMatch` one quoted ETag of at most
+  256 characters, GET only. Anything else is `invalid_params`. A `cancel` aborts
+  the request to GitHub. The user comes from the client's registry entry, never
+  the payload (a payload `userId` is refused, not ignored), and each call reads
+  the vault's cached view of the user's GitHub record (`integrations.get`), as
+  `git.credential` does.
 
   The allowlist is closed and matched on the decoded path, segment by segment,
   then on the exact query keys and body rules of each entry; the path is
@@ -4108,18 +4110,24 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   `issues.get`, `issues.comment`, `user.teams`, `user.installations`,
   `user.installationRepos`, `search.issues` (a query of at most 1,024 characters
   naming a standalone `is:issue`, `is:pr`, `is:pull-request`, `type:issue` or
-  `type:pr`), `graphql.query`, `graphql.markReady` and `graphql.deleteRef`; page
-  and `per_page` values are bounded per entry. The GraphQL rules: a mutation
-  passes only as the exact document Pandeck sends, shared through the
-  import-free `githubGraphqlDocuments.ts` (`MARK_READY` with exactly `{id}`;
-  `DELETE_REF` with one ref update whose `afterOid` is 40 zeros, so `updateRefs`
-  only deletes). Any other document goes through a lexer that skips strings,
-  block strings and comments and requires one `query` (or anonymous) operation,
-  no `mutation`, `subscription` or `fragment` definition, top-level fields
-  (aliases included) only `repository` and `viewer`, at most 64 KiB and at most
-  64 variables.
+  `type:pr` outside every quoted phrase; an unmatched `"` or a `\"` is refused,
+  and ticket search refuses the same text before asking; the rule is the
+  import-free `githubSearchType.ts`, shared by both sides), `graphql.query`,
+  `graphql.markReady` and `graphql.deleteRef`; page and `per_page` values are
+  bounded per entry. The GraphQL rules: a mutation passes only as the exact
+  document Pandeck sends, shared through the import-free
+  `githubGraphqlDocuments.ts` (`MARK_READY` with exactly `{id}`; `DELETE_REF`
+  with one ref update whose `afterOid` is 40 zeros, so `updateRefs` only
+  deletes). Any other document goes through a lexer that skips strings, block
+  strings and comments and requires one `query` (or anonymous) operation, no
+  `mutation`, `subscription` or `fragment` definition, top-level fields (aliases
+  included) only `repository` and `viewer`, at most 64 KiB and at most 64
+  variables.
 
-  Bounds: 8 calls in flight per client and 32 per edge (else `github_busy`); the
+  Bounds: 8 calls per client and 32 per edge hold a slot (else `github_busy`),
+  each from its start until its answer has drained to the client or was
+  discarded, so a client that stops reading holds at most 8 answers (32 × 16 MiB
+  on the edge) and is ended 65 s after an answer was written undrained; the
   vault read 10 s; 15 s from the vault's answer to GitHub's last byte (else
   `github_unreachable`); GitHub's body at most 16 MiB, collected rather than
   piped (else `github_too_large`); each passed header at most 2 KiB. Each call

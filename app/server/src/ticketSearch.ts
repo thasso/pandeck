@@ -4,6 +4,7 @@ import {
   type TicketSearchResponse,
   type TicketSearchResult,
 } from "@assistant/shared";
+import { githubSearchType } from "./githubSearchType.ts";
 import { jiraIssueUrl, jiraPost, type JiraApiConfig } from "./jiraClient.ts";
 import {
   githubPrincipal,
@@ -22,6 +23,8 @@ const LIMIT = 10;
 const GITHUB_QUERY_MAX = 1024;
 const GITHUB_QUERY_TOO_LONG =
   "The GitHub search is too long; shorten the text or the Project's repositories.";
+const GITHUB_QUERY_QUOTES =
+  'The GitHub search has an unmatched or escaped quote; close each " phrase.';
 
 /**
  * Which config each GitHub search uses: per repository (the gateway for one
@@ -145,21 +148,6 @@ type GithubSearchItem = {
 
 type GithubSearchPage = { items?: GithubSearchItem[] };
 
-/** The type qualifiers GitHub's search needs with a user token (D7). */
-const GITHUB_TYPE_QUALIFIERS = new Set([
-  "is:issue",
-  "is:pr",
-  "is:pull-request",
-  "type:issue",
-  "type:pr",
-]);
-
-function namesType(text: string): boolean {
-  return text
-    .split(/\s+/)
-    .some((token) => GITHUB_TYPE_QUALIFIERS.has(token.toLowerCase()));
-}
-
 /**
  * GitHub's half: an exact ref resolves that one ticket; anything else is a
  * typed search per config group (a covered repository takes the gateway, any
@@ -201,11 +189,15 @@ async function searchGithub(
   } else if (configs.unscoped) {
     groups.set("", { config: configs.unscoped, scope: ["involves:@me"] });
   }
+  // The gateway's rule (D7): a type outside quotes counts, and quoting it
+  // could read two ways is asked of no one.
+  const type = githubSearchType(q);
+  if (type === "ambiguous" && groups.size) throw new Error(GITHUB_QUERY_QUOTES);
   const queries = [...groups.values()].flatMap(({ config, scope }) => {
     const base = `${q ? `${q} ` : ""}${scope.join(" ")}${q ? "" : " is:open"}`;
-    return (namesType(q) ? [base] : [`${base} is:issue`, `${base} is:pr`]).map(
-      (text) => ({ config, text }),
-    );
+    return (
+      type === "typed" ? [base] : [`${base} is:issue`, `${base} is:pr`]
+    ).map((text) => ({ config, text }));
   });
   if (queries.some(({ text }) => text.length > GITHUB_QUERY_MAX))
     throw new Error(GITHUB_QUERY_TOO_LONG);

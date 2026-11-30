@@ -463,6 +463,8 @@ const GATEWAY_ALLOWED = new Set([
   "errors.ts",
   // The GraphQL mutations `github.api` matches by exact document (Task-1448).
   "githubGraphqlDocuments.ts",
+  // The search-type rule `github.api` and ticket search share (Task-1448).
+  "githubSearchType.ts",
   "privateJsonFile.ts",
   "workerProtocol/codec.ts",
   "workerProtocol/connection.ts",

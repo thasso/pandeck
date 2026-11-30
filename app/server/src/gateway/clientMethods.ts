@@ -984,7 +984,14 @@ function githubApiQuery(value: unknown): Record<string, string> {
       item.length > GITHUB_API_QUERY_VALUE_MAX
     )
       invalid("GitHub API request");
-    out[key] = item;
+    // Defined, not assigned: `out.__proto__ = item` would drop the key, and
+    // the allowlist must see every key the client sent to refuse it.
+    Object.defineProperty(out, key, {
+      value: item,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return out;
 }

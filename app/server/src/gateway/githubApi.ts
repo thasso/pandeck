@@ -43,7 +43,11 @@ import {
 import { githubUserToken, type GithubUserProblem } from "./githubUserToken.ts";
 import type { IntegrationRecord, VaultPort } from "./vaultPort.ts";
 import { DELETE_REF, MARK_READY } from "../githubGraphqlDocuments.ts";
-import { WorkerMethodError } from "../workerProtocol/connection.ts";
+import { githubSearchType } from "../githubSearchType.ts";
+import {
+  WorkerMethodError,
+  type MethodContext,
+} from "../workerProtocol/connection.ts";
 import type { Payload } from "../workerProtocol/codec.ts";
 
 const API_HOST = "api.github.com";
@@ -61,6 +65,12 @@ export interface GithubApiLimits {
   deadlineMs: number;
   /** GitHub's body, in bytes. */
   maxAnswerBytes: number;
+  /**
+   * How long a written answer may take to drain to the client. Its slot is
+   * held until it has (or is discarded); a client that does not read it in
+   * time is ended.
+   */
+  drainMs: number;
 }
 
 const LIMITS: GithubApiLimits = {
@@ -69,6 +79,7 @@ const LIMITS: GithubApiLimits = {
   vaultMs: 10_000,
   deadlineMs: 15_000,
   maxAnswerBytes: 16 * 1024 * 1024,
+  drainMs: 65_000,
 };
 
 // --- the allowlist ---------------------------------------------------------
@@ -112,13 +123,6 @@ const NODE_ID_RE = /^[A-Za-z0-9_=+/-]{1,256}$/;
 const COUNT_RE = /^[1-9][0-9]{0,2}$/;
 const BRANCH_MAX = 1024;
 const SEARCH_Q_MAX = 1024;
-const SEARCH_TYPES = new Set([
-  "is:issue",
-  "is:pr",
-  "is:pull-request",
-  "type:issue",
-  "type:pr",
-]);
 const GRAPHQL_DOCUMENT_MAX_BYTES = 64 * 1024;
 const GRAPHQL_VARIABLES_MAX = 64;
 const GRAPHQL_ROOTS = new Set(["repository", "viewer"]);
@@ -226,10 +230,12 @@ const headFilter: QueryRule = (value) => {
     isBranch(value.slice(colon + 1))
   );
 };
-/** A search with a standalone issue or pull request type qualifier. */
+/**
+ * A search with a standalone issue or pull request type qualifier outside
+ * any quoted phrase; ambiguous quoting is refused.
+ */
 const typedSearch: QueryRule = (value) =>
-  value.length <= SEARCH_Q_MAX &&
-  value.split(/\s+/).some((token) => SEARCH_TYPES.has(token.toLowerCase()));
+  value.length <= SEARCH_Q_MAX && githubSearchType(value) === "typed";
 
 type BodyRule = (body: unknown) => boolean;
 
@@ -713,6 +719,13 @@ export interface GithubApi {
     payload: Payload,
     client: { id: string; userId: string },
     signal: AbortSignal,
+    /**
+     * The response's settle hook. With it, a call's slot is held until its
+     * answer has drained to the client (or was discarded), so a client that
+     * stops reading holds at most its slots' answers, and is ended after
+     * `drainMs`. Without it (a direct caller), the slot ends with the call.
+     */
+    output?: MethodContext,
   ): Promise<Payload>;
   /** Calls holding a slot, all clients. */
   readonly inFlight: number;
@@ -883,7 +896,7 @@ export function createGithubApi(deps: GithubApiDeps): GithubApi {
     });
 
   return {
-    async call(payload, client, signal) {
+    async call(payload, client, signal, output) {
       const started = performance.now();
       let id: GithubApiId | undefined;
       let shown = "failed";
@@ -901,6 +914,14 @@ export function createGithubApi(deps: GithubApiDeps): GithubApi {
         id = match.id;
         release = take(client.id);
         if (!release) throw new CallEnd("github_busy");
+        if (output) {
+          // The response, whatever it is, now owns the slot until it settles.
+          output.onSettled(release, {
+            ms: limits.drainMs,
+            reason: "a github.api answer did not drain",
+          });
+          release = undefined;
+        }
         const record = await readVault(client.userId, signal);
         if (signal.aborted)
           throw new CallEnd("github_unreachable", "cancelled");

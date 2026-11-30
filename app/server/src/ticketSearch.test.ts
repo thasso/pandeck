@@ -232,6 +232,38 @@ test("a query over 1,024 characters is refused here with a fixed text; 1,024 is 
   expect(gw.queries).toEqual([]);
 });
 
+test("F003: a type inside quotes does not count, one outside does, and unmatched or escaped quotes are refused here", async () => {
+  const configs = (gw: ReturnType<typeof gatewayFor>) => ({
+    forRepo: () => gw.config,
+    unscoped: null,
+  });
+  // Quoted: this server adds both types.
+  let gw = gatewayFor(() => []);
+  await search(`"crash is:pr"`, ["acme/web"], configs(gw));
+  expect(gw.queries).toEqual([
+    `"crash is:pr" repo:acme/web is:issue`,
+    `"crash is:pr" repo:acme/web is:pr`,
+  ]);
+  // Outside a phrase: one request, unchanged.
+  gw = gatewayFor(() => []);
+  await search(`"crash report" is:pr`, ["acme/web"], configs(gw));
+  expect(gw.queries).toEqual([`"crash report" is:pr repo:acme/web`]);
+  // Ambiguous quoting: no request, a fixed text.
+  for (const q of [`is:pr "crash`, `"x\\" is:pr`]) {
+    gw = gatewayFor(() => []);
+    const { results, errors } = await search(q, ["acme/web"], configs(gw));
+    expect(results).toEqual([]);
+    expect(errors).toEqual([
+      {
+        source: "github",
+        message:
+          'The GitHub search has an unmatched or escaped quote; close each " phrase.',
+      },
+    ]);
+    expect(gw.queries).toEqual([]);
+  }
+});
+
 test("one failing request fails the GitHub source", async () => {
   const gw = gatewayFor((q) =>
     q.endsWith("is:pr")

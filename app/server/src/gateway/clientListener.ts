@@ -1114,9 +1114,11 @@ export async function startClientListener(
         decodeGitPushTicketRequest(payload),
       ),
     // The signal is the client's cancel or the connection's end: either
-    // aborts the request to GitHub.
-    [CLIENT_METHODS.githubApi]: (payload, client, signal) =>
-      githubApi.call(payload, client, signal),
+    // aborts the request to GitHub. The answer holds its slot until it has
+    // drained, so a client that stops reading cannot pile answers up on the
+    // edge; it is ended after the drain bound.
+    [CLIENT_METHODS.githubApi]: (payload, client, signal, context) =>
+      githubApi.call(payload, client, signal, context),
     [CLIENT_METHODS.removeAccount]: (payload, client) => {
       const accountId = decodeAccountId(payload);
       loginCall(() => userOperations.removeAccount(client.userId, accountId));

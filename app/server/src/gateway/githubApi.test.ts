@@ -1263,6 +1263,70 @@ test("every refusal costs 0 vault and 0 GitHub calls, is a typed failure without
     assert.ok(!text.includes(GATEWAY_REFUSAL_MARKER));
 });
 
+test("F003: a type qualifier counts only outside quotes; unmatched or escaped quotes are refused", () => {
+  const search = (q: string): Request => ({
+    method: "GET",
+    path: "/search/issues",
+    query: { q },
+  });
+  const accepted = [
+    `"crash report" is:pr`,
+    `is:issue label:"good first issue"`,
+    `"is:pr" type:issue`,
+    `crash "a b"\tIS:PR`,
+  ];
+  for (const q of accepted) assert.equal(idOf(search(q)), "search.issues", q);
+  const refused = [
+    // Inside a quoted phrase.
+    `"is:pr"`,
+    `"crash is:pr report" repo:${OWNER}/${REPO}`,
+    `label:"x is:issue"`,
+    // Glued to a phrase: one word with it.
+    `"crash"is:pr`,
+    `is:pr"crash"`,
+    // Unmatched.
+    `is:pr "crash`,
+    `crash" is:pr`,
+    `"a" "b is:pr`,
+    // Escaped: GitHub might read the phrase as still open.
+    `"a \\" is:pr "b"`,
+    `"x\\" is:pr`,
+  ];
+  for (const q of refused) assert.equal(idOf(search(q)), undefined, q);
+});
+
+test("F002: a `__proto__` query key, alone or beside an allowed one, is refused at 0 vault and 0 GitHub calls", async () => {
+  const vault = stubVault();
+  const { api, logs } = edge(vault);
+  // The wire's JSON.parse makes `__proto__` an own key, as here.
+  const queries = ['{"__proto__":"x"}', '{"per_page":"10","__proto__":"x"}'];
+  for (const query of queries) {
+    const payload: Payload = {
+      json: JSON.parse(
+        `{"method":"GET","path":"${repo}/pulls","query":${query}}`,
+      ) as unknown,
+    };
+    assert.ok(Object.hasOwn(payload.json as object, "query"));
+    const outcome = await failure(
+      api.call(payload, CLIENT, new AbortController().signal),
+    );
+    assert.equal(outcome.code, "github_not_allowed", query);
+    assert.equal(outcome.message, GITHUB_API_FAILURES.github_not_allowed);
+    assert.ok(
+      Object.keys(decodeGithubApiRequest(payload).query).includes("__proto__"),
+    );
+  }
+  assert.equal(vault.calls.length, 0);
+  assert.equal(fake.seen.length, 0);
+  assert.deepEqual(
+    logs.map((line) => line.replace(/\d+ms$/, "ms")),
+    [
+      "github.api: none github_not_allowed ms",
+      "github.api: none github_not_allowed ms",
+    ],
+  );
+});
+
 test("log lines meet AC4 and hold no owner, repository, number, branch, id, query or token", async () => {
   fake.script.other = githubJson(200, { ok: true });
   fake.script.repo = githubJson(200, { ok: true });
