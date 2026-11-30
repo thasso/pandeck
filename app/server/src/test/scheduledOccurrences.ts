@@ -4,20 +4,15 @@
  * uses to act between the walk's steps.
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { vi } from "vitest";
 import type { ScheduleTiming } from "@assistant/shared/schedules";
-import type { PromptOrigin } from "@assistant/shared/session";
 import {
   scheduleStore,
   type ScheduleCreateInput,
   type ScheduleOccurrenceRecord,
 } from "../db/scheduleStore.ts";
-import {
-  forgetScheduledAppendsForTests,
-  scheduledPromptKey,
-} from "../schedules/scheduledPrompts.ts";
-import { canonicalSessionLogPath } from "../sessionStorage.ts";
+import { forgetScheduledAppendsForTests } from "../schedules/scheduledPrompts.ts";
+import { keyed } from "./scheduledOccurrenceReads.ts";
 import type { FakeRuntimeDriver } from "./fakeRuntimeDriver.ts";
 import {
   DEC1,
@@ -78,32 +73,7 @@ export function row(id: string): ScheduleOccurrenceRecord {
   return found;
 }
 
-interface LoggedUser {
-  clientRequestId?: string;
-  origin: PromptOrigin;
-  content: Array<{ type: string; text?: string }>;
-}
-
-/** The user entries of a session's canonical log, in order. */
-export function userEntries(sessionId: string): LoggedUser[] {
-  let raw: string;
-  try {
-    raw = readFileSync(canonicalSessionLogPath(sessionId), "utf8");
-  } catch {
-    return [];
-  }
-  return raw
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((entry) => entry.type === "message" && entry.role === "user")
-    .map((entry) => entry as unknown as LoggedUser);
-}
-
-export function keyed(sessionId: string, occurrenceId: string): LoggedUser[] {
-  const key = scheduledPromptKey(occurrenceId);
-  return userEntries(sessionId).filter((e) => e.clientRequestId === key);
-}
+export { keyed, userEntries } from "./scheduledOccurrenceReads.ts";
 
 /**
  * Drive one real delivery whose every `delivered` settle fails, as a crash

@@ -11,6 +11,7 @@ import {
   type AccountSwitchOptions,
 } from "../sessionAccount.ts";
 import type {
+  AccountModelOption,
   AgentType,
   ContextInfo,
   Harness,
@@ -18,7 +19,12 @@ import type {
   SessionMode,
   ThinkingLevel,
 } from "@assistant/shared";
-import { WORKTREE_MISSING_BLOCKED_REASON } from "@assistant/shared";
+import {
+  WORKTREE_MISSING_BLOCKED_REASON,
+  accountPinForModel,
+  peerRuntimeUnavailableReason,
+} from "@assistant/shared";
+import { errorText } from "../errors.ts";
 import {
   checkSessionCheckoutRefused,
   sessionWorktreeRetired,
@@ -116,7 +122,22 @@ export type RuntimePromptFacadeOptions = RuntimePromptOptions & {
    * failure notice whose delegation the user may end meanwhile.
    */
   admit?: () => void;
+  /**
+   * `exact`: the turn runs on the session's bound account or not at all — no
+   * move off a disabled account, and a final synchronous check that the
+   * account is still usable (`assertExactAccountUsable`). Only the opening of
+   * a scheduled new session whose account was pinned sets it.
+   */
+  accountPolicy?: "exact";
 };
+
+/** The account an `exact` turn must run on can no longer run it. */
+export class ScheduledAccountUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ScheduledAccountUnavailableError";
+  }
+}
 
 /**
  * Notified when a session that was live only for RENDERING gets the harness
@@ -290,6 +311,79 @@ export function assertSessionEnterpriseAccount(
     );
 }
 
+/**
+ * What an `exact` turn runs on, read before its last await: the bound
+ * account, the model and effort, and the models that account offers now.
+ */
+interface ExactAccountTurn {
+  runtime: Parameters<typeof peerRuntimeUnavailableReason>[0];
+  offered: AccountModelOption[];
+}
+
+async function exactAccountTurn(
+  driver: RuntimePromptDriver,
+): Promise<ExactAccountTurn> {
+  const row = sessionStore.getIncludingDeleted(driver.sessionId);
+  const selected = driver.modelSelection?.();
+  const provider = selected?.model?.provider ?? row?.provider ?? "";
+  const modelId = selected?.model?.id ?? row?.model ?? "";
+  const thinkingLevel = selected?.thinkingLevel ?? row?.thinkingLevel ?? "";
+  const bound = driver.credentialProfileId ?? row?.credentialProfileId;
+  // The account the model runs on: a compatible model's own endpoint, as the
+  // pin check reads it.
+  const accountId = accountPinForModel(provider, bound);
+  const profile = accountId ? credentialProfileById(accountId) : undefined;
+  const { modelsForAccount } = await import("../harnesses/models.ts");
+  const models = profile ? await modelsForAccount(profile).catch(() => []) : [];
+  return {
+    runtime: {
+      provider,
+      modelId,
+      thinkingLevel: thinkingLevel as ThinkingLevel,
+      ...(bound !== undefined ? { credentialProfileId: bound } : {}),
+    },
+    offered: profile
+      ? models.map((model) => ({
+          ...model,
+          credentialProfileId: profile.id,
+          accountName: profile.name,
+        }))
+      : [],
+  };
+}
+
+/**
+ * The final synchronous check of an `exact` turn, after every await: its
+ * account still exists, is enabled, offers its model at its effort, and is
+ * enterprise when the session requires one. Account state is read again
+ * here, so a change that landed while the turn awaited refuses it; the
+ * texts are the pin check's (`peerRuntimeUnavailableReason`) and the
+ * enterprise check's.
+ */
+export function assertExactAccountUsable(
+  driver: Pick<RuntimePromptDriver, "sessionId" | "credentialProfileId">,
+  turn: ExactAccountTurn,
+): void {
+  const offered = turn.offered.flatMap((option) => {
+    const profile = credentialProfileById(option.credentialProfileId);
+    if (!profile) return [];
+    return [
+      {
+        ...option,
+        accountName: profile.name,
+        ...(profile.enabled ? {} : { accountDisabled: true }),
+      },
+    ];
+  });
+  const reason = peerRuntimeUnavailableReason(turn.runtime, offered);
+  if (reason) throw new ScheduledAccountUnavailableError(reason);
+  try {
+    assertSessionEnterpriseAccount(driver);
+  } catch (error) {
+    throw new ScheduledAccountUnavailableError(errorText(error));
+  }
+}
+
 export function promptRuntimeSession(
   driver: RuntimePromptDriver,
   text: string,
@@ -358,7 +452,8 @@ async function deliverWithRuntime(
   facadeOptions: RuntimePromptFacadeOptions,
   receipt: PromptDeliveryReceipt,
 ): Promise<void> {
-  const { admit, accountRecovery, ...options } = facadeOptions;
+  const { admit, accountRecovery, accountPolicy, ...options } = facadeOptions;
+  const exactAccount = accountPolicy === "exact" && !options.steerOnly;
   const assertRecoveryAdmission = () => {
     // Keep the idle edge reserved without blocking a genuine steer into the
     // admitted continuation. Both owners must still consider that run live.
@@ -438,9 +533,10 @@ async function deliverWithRuntime(
       // An account recovery continuation has already chosen its account, and a
       // steer-only message starts no turn. An applied pending selection already
       // chose an eligible account; a move off it now would replace the chosen
-      // account, so its final check holds the turn instead.
+      // account, so its final check holds the turn instead. An `exact` turn
+      // never moves: its account is refused below instead.
       accountMove =
-        accountRecovery || options.steerOnly || pendingSwitch
+        accountRecovery || options.steerOnly || pendingSwitch || exactAccount
           ? undefined
           : await moveOffDisabledAccount(driver, () => {
               assertTurnAllowed(driver.sessionId, options.resumeHold);
@@ -461,15 +557,19 @@ async function deliverWithRuntime(
         } catch (error) {
           throw pendingSwitch ? pendingSwitch.refused(error) : error;
         }
+      const exactTurn = exactAccount
+        ? await exactAccountTurn(turnDriver)
+        : undefined;
       assertTurnAllowed(driver.sessionId, options.resumeHold);
       assertRecoveryAdmission();
-      // Nothing below awaits before the append. The enterprise check runs before
+      // Nothing below awaits before the append. The account checks run before
       // `admit`, which must stay the last check: a peer admission reserves its
       // delivery, and a refusal after that reservation could strand the prompt.
       pendingSwitch?.usable();
       accountMove?.usable();
       try {
-        assertSessionEnterpriseAccount(turnDriver);
+        if (exactTurn) assertExactAccountUsable(turnDriver, exactTurn);
+        else assertSessionEnterpriseAccount(turnDriver);
       } catch (error) {
         throw pendingSwitch ? pendingSwitch.refused(error) : error;
       }

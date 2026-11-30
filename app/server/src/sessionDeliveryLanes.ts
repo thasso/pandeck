@@ -27,7 +27,11 @@ import {
 } from "./promptQueue.ts";
 import { subscribeSessionUserEntry } from "./session/runtime/liveSession.ts";
 import { scheduleStore } from "./db/scheduleStore.ts";
-import { deliverScheduledPrompts } from "./schedules/scheduledPrompts.ts";
+import { openingsOwedInProcess } from "./schedules/scheduledOpenings.ts";
+import {
+  deliverScheduledPrompts,
+  failScheduledOpenings,
+} from "./schedules/scheduledPrompts.ts";
 import { hasExplicitRecipientAuthority } from "./recipientDrainAuthority.ts";
 import { workflowAssignmentDelivery } from "./workflow/assignmentDelivery.ts";
 import {
@@ -167,11 +171,13 @@ export function sessionDeliveryLanes(
       {
         // One occurrence per NEW turn, never joining a running one. Stop is
         // the scheduler's own hold, and a session that cannot be acquired
-        // keeps its occurrences owed: nothing to record here.
+        // keeps its existing-session occurrences owed. A new-session opening
+        // is owed only in this process, and fails when its session cannot be
+        // acquired before admission.
         name: "scheduled prompts",
         mayJoinRunningTurn: false,
-        owes: (id) => scheduleStore.owesTarget(id),
-        unavailable: () => {},
+        owes: (id) => scheduleStore.owesTarget(id, openingsOwedInProcess),
+        unavailable: (id, failure) => failScheduledOpenings(id, failure.reason),
         deliver: (session, canAdmit) =>
           deliver(session, canAdmit, (shouldStart) =>
             deliverScheduledPrompts(session, shouldStart),

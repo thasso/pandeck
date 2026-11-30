@@ -14,24 +14,51 @@
 // ends an attempted occurrence never runs without it.
 import "./scheduledPrompts.ts";
 import {
+  SCHEDULE_DEVELOPER_TARGET_REFUSAL,
+  scheduleTargetSessionId,
   scheduleTimingError,
   scheduleTimingFutureError,
   type ScheduleActor,
+  type ScheduleNewSessionPersona,
+  type ScheduleNewSessionTarget,
   type ScheduleOccurrenceSummary,
+  type ScheduleRetargetRuntimeResponse,
+  type ScheduleRuntimeOverrides,
   type ScheduleSummary,
   type ScheduleTiming,
   type ScheduleTimingInput,
   type ScheduleUserPatch,
 } from "@assistant/shared/schedules";
+import {
+  AgentSpawnRefusedError,
+  resolveAgentRole,
+} from "../agents/agentSpawn.ts";
 import { scheduleStore, type ScheduleUpdate } from "../db/scheduleStore.ts";
-import { hub } from "../hub.ts";
-import { isPermanentAssistantSession } from "../permanentAssistant.ts";
-import { sessionListHiddenProbe } from "../permanentAssistantVisibility.ts";
 import { getSettings } from "../settings.ts";
 import { saveSettings } from "../settingsService.ts";
+import { scheduleNewSessionPatchError } from "../validateClientMessage.ts";
+import {
+  assertEnterprisePin,
+  runtimePreviewOf,
+} from "./scheduleChangeExecutor.ts";
+import {
+  resolveScheduleHints,
+  type ScheduleHintBase,
+  type ScheduleRuntimeHints,
+} from "./scheduledRuntime.ts";
+import { SCHEDULE_TARGET_KIND_CHANGED } from "./scheduleTargetKindChangedCopy.ts";
+import { assertUserTarget } from "./scheduleUserTarget.ts";
 
 /** How many of the newest occurrences the history read answers (U7). */
 export const SCHEDULE_USER_HISTORY_LIMIT = 50;
+
+/**
+ * A well-formed edit made for one target kind when the Schedule's live target
+ * is now the other (an agent changed it meanwhile). A malformed payload keeps
+ * its own validation text.
+ */
+export const SCHEDULE_TARGET_KIND_CHANGED_PENDING_COPY =
+  SCHEDULE_TARGET_KIND_CHANGED;
 
 const MINUTE_MS = 60_000;
 const USER: ScheduleActor = { kind: "user" };
@@ -75,34 +102,232 @@ function userTiming(
 }
 
 /**
- * Refuse a target the user may not schedule into (U4): any session the user
- * can see, archived included, except the Personal Assistant singleton.
- *
- * "Can see" is the PUBLIC session list, the picker's source: `hub.listSessions`
- * is the internal list and still returns the rows `sessionListHiddenProbe`
- * hides (a rotated Personal Assistant predecessor, a minted but unbound one),
- * which the singleton check alone does not catch.
- */
-function assertUserTarget(sessionId: string): void {
-  if (isPermanentAssistantSession(sessionId))
-    throw new Error("The Personal Assistant can't be a Schedule target");
-  const [row] = hub.listSessions({
-    includeArchived: true,
-    onlyIds: new Set([sessionId]),
-  });
-  if (!row || sessionListHiddenProbe()(row))
-    throw new Error(`Session not found: ${sessionId}`);
-}
-
-/**
  * Apply the fields the user changed. Each supplied timing is checked before
  * anything is written or cut over; an unchanged target is not checked again.
  * The store settles the old definition's due times first (its edit cutover).
+ *
+ * A new-session Schedule's `newSessionTarget` and `runtime` are validated
+ * first, which awaits; everything else, and the write, runs in one
+ * synchronous block on the Schedule re-read after it (plan M4e). The user's
+ * write never captures or clears the enterprise requirement.
+ *
+ * Only the fields the save names travel, and the last write wins: the target
+ * fields it leaves out are the LIVE ones. So when another write changes the
+ * target, or raises the requirement, while the save validates, the target the
+ * save would now write is validated again from the re-read Schedule, until
+ * one validation saw the target as it is at the write. The requirement only
+ * rises, so it adds at most one pass. The clock is read at the write: the
+ * timing check and the edit cutover use the write instant. A given `nowMs`
+ * pins that instant instead (tests).
  */
-export function updateScheduleAsUser(
+export async function updateScheduleAsUser(
   id: string,
   patch: ScheduleUserPatch,
-  nowMs = Date.now(),
+  nowMs?: number,
+): Promise<ScheduleUserSaved> {
+  if (patch.newSessionTarget === undefined && patch.runtime === undefined)
+    return writeUserUpdate(id, patch, nowMs ?? Date.now());
+  let row = newSessionRow(id);
+  let requiresEnterprise = row.requiresEnterprise === true;
+  for (;;) {
+    const target = await userNewSessionTarget(row, patch, requiresEnterprise);
+    // Nothing awaits from here to the write.
+    const live = newSessionRow(id);
+    const rose = live.requiresEnterprise === true && !requiresEnterprise;
+    if (!rose && sameNewSessionTarget(live.target, row.target)) {
+      if (live.requiresEnterprise === true) assertEnterprisePin(target.runtime);
+      return writeUserUpdate(id, patch, nowMs ?? Date.now(), target);
+    }
+    row = live;
+    requiresEnterprise ||= live.requiresEnterprise === true;
+  }
+}
+
+/**
+ * The runtime a target-only save of `scope` would store now (D11): the save's
+ * own derivation and runnability check under the Schedule's stored enterprise
+ * requirement, with no write. The detail page shows it for definition →
+ * persona, so what it shows is what the server derives, not a browser guess.
+ * A deleted Schedule or a kind change refuses as the save does.
+ */
+export async function previewScheduleRetargetRuntime(
+  id: string,
+  scope: NonNullable<ScheduleUserPatch["newSessionTarget"]>,
+): Promise<ScheduleRuntimeOverrides> {
+  const row = newSessionRow(id);
+  const target = await userNewSessionTarget(
+    row,
+    { newSessionTarget: scope },
+    row.requiresEnterprise === true,
+  );
+  return target.runtime;
+}
+
+/**
+ * `GET /api/schedules/{id}/retarget-runtime?agentType=&projectId=[&taskId=]`:
+ * 400 for a malformed scope in the update validator's texts, 422 with the
+ * save's refusal text verbatim, else 200 with the runtime.
+ */
+export async function answerScheduleRetargetRuntime(
+  id: string,
+  query: URLSearchParams,
+): Promise<{
+  status: number;
+  body: ScheduleRetargetRuntimeResponse | { error: string };
+}> {
+  const scope: Record<string, string> = {};
+  for (const [key, value] of query) scope[key] = value;
+  const invalid = scheduleNewSessionPatchError({ newSessionTarget: scope });
+  if (invalid) return { status: 400, body: { error: invalid } };
+  try {
+    const runtime = await previewScheduleRetargetRuntime(
+      id,
+      scope as unknown as NonNullable<ScheduleUserPatch["newSessionTarget"]>,
+    );
+    return { status: 200, body: { runtime } };
+  } catch (error) {
+    return {
+      status: 422,
+      body: { error: error instanceof Error ? error.message : String(error) },
+    };
+  }
+}
+
+/** Whether two stored new-session targets are the same, field by field. */
+function sameNewSessionTarget(
+  a: ScheduleNewSessionTarget,
+  b: ScheduleNewSessionTarget,
+): boolean {
+  return (
+    a.agentType === b.agentType &&
+    a.agent === b.agent &&
+    a.projectId === b.projectId &&
+    a.taskId === b.taskId &&
+    a.runtime.provider === b.runtime.provider &&
+    a.runtime.modelId === b.runtime.modelId &&
+    a.runtime.thinkingLevel === b.runtime.thinkingLevel &&
+    a.runtime.credentialProfileId === b.runtime.credentialProfileId
+  );
+}
+
+/** The live new-session Schedule a target or runtime edit applies to. */
+function newSessionRow(
+  id: string,
+): ScheduleSummary & { target: ScheduleNewSessionTarget } {
+  const row = scheduleStore.get(id);
+  if (!row) throw new Error(`Schedule not found: ${id}`);
+  // The direct edit never switches a target's kind.
+  if (row.target.kind !== "newSession")
+    throw new Error(SCHEDULE_TARGET_KIND_CHANGED_PENDING_COPY);
+  return row as ScheduleSummary & { target: ScheduleNewSessionTarget };
+}
+
+/**
+ * The new-session target the user's save shows (D11), proven runnable under
+ * `requiresEnterprise`. A `runtime` replaces the whole runtime: an absent
+ * field is the agent's default. Without one, definition → definition (the
+ * same or another) and persona → persona keep the runtime and pin;
+ * persona → definition resets to the definition's defaults and
+ * definition → persona takes the definition's current runnable defaults,
+ * neither keeping a pin the user no longer sees.
+ */
+async function userNewSessionTarget(
+  row: ScheduleSummary & { target: ScheduleNewSessionTarget },
+  patch: ScheduleUserPatch,
+  requiresEnterprise: boolean,
+): Promise<ScheduleNewSessionTarget> {
+  const stored = row.target;
+  const scope = patch.newSessionTarget ?? stored;
+  const agent = scope.agent;
+  let agentType = scope.agentType;
+  if (agent !== undefined) {
+    const role = await resolveAgentRole(agent).catch((error: unknown) => {
+      throw error instanceof AgentSpawnRefusedError
+        ? new Error(error.message)
+        : error;
+    });
+    if (role.role.persona === "developer")
+      throw new Error(SCHEDULE_DEVELOPER_TARGET_REFUSAL);
+    agentType = role.role.persona as ScheduleNewSessionPersona;
+  }
+  // A definition after a definition, or a persona after a persona.
+  const keepsOverrides = (agent === undefined) === (stored.agent === undefined);
+  let runtime: ScheduleRuntimeOverrides;
+  if (patch.runtime === undefined) {
+    runtime = keepsOverrides
+      ? stored.runtime
+      : agent !== undefined
+        ? {}
+        : await resolveScheduleHints(
+            {},
+            {
+              kind: "definitionDefaults",
+              agent: stored.agent!,
+              requiresEnterprise,
+            },
+          );
+  } else {
+    const given = patch.runtime;
+    const hints: ScheduleRuntimeHints = {
+      ...(given.provider !== undefined && given.modelId !== undefined
+        ? { model: { provider: given.provider, modelId: given.modelId } }
+        : {}),
+      ...(given.thinkingLevel !== undefined
+        ? { thinkingLevel: given.thinkingLevel }
+        : {}),
+    };
+    const base: ScheduleHintBase =
+      agent !== undefined
+        ? { kind: "definition" }
+        : stored.agent !== undefined
+          ? {
+              kind: "definitionDefaults",
+              agent: stored.agent,
+              requiresEnterprise,
+            }
+          : {
+              kind: "runtime",
+              provider: stored.runtime.provider!,
+              modelId: stored.runtime.modelId!,
+              thinkingLevel: stored.runtime.thinkingLevel!,
+            };
+    runtime = {
+      ...(await resolveScheduleHints(hints, base)),
+      ...(given.credentialProfileId !== undefined
+        ? { credentialProfileId: given.credentialProfileId }
+        : {}),
+    };
+  }
+  const target: ScheduleNewSessionTarget = {
+    kind: "newSession",
+    agentType,
+    ...(agent !== undefined ? { agent } : {}),
+    projectId: scope.projectId,
+    ...(scope.taskId !== undefined ? { taskId: scope.taskId } : {}),
+    runtime,
+  };
+  await runtimePreviewOf(
+    {
+      after: {
+        name: row.name,
+        prompt: row.prompt,
+        timing: row.timing,
+        target,
+        enabled: row.enabled,
+      },
+    },
+    target,
+    requiresEnterprise,
+  );
+  return target;
+}
+
+/** One synchronous read, check and write. */
+function writeUserUpdate(
+  id: string,
+  patch: ScheduleUserPatch,
+  nowMs: number,
+  newSessionTarget?: ScheduleNewSessionTarget,
 ): ScheduleUserSaved {
   const stored = scheduleStore.get(id);
   if (!stored) throw new Error(`Schedule not found: ${id}`);
@@ -110,9 +335,17 @@ export function updateScheduleAsUser(
   if (patch.prompt !== undefined) update.prompt = patch.prompt;
   if (patch.timing !== undefined)
     update.timing = userTiming(patch.timing, stored.timing.timeZone, nowMs);
+  const storedTargetSessionId = scheduleTargetSessionId(stored.target);
+  // The direct edit never switches a target's kind.
   if (
     patch.targetSessionId !== undefined &&
-    patch.targetSessionId !== stored.target.sessionId
+    storedTargetSessionId === undefined
+  )
+    throw new Error(SCHEDULE_TARGET_KIND_CHANGED_PENDING_COPY);
+  if (newSessionTarget !== undefined) update.target = newSessionTarget;
+  if (
+    patch.targetSessionId !== undefined &&
+    patch.targetSessionId !== storedTargetSessionId
   ) {
     assertUserTarget(patch.targetSessionId);
     update.target = { kind: "session", sessionId: patch.targetSessionId };

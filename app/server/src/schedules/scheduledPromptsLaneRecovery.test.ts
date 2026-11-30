@@ -9,13 +9,20 @@ import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { describe, it, vi } from "vitest";
+import { SCHEDULE_INTERRUPTED_START_REASON } from "@assistant/shared/schedules";
 import * as hold from "../automaticTurnHold.ts";
-import { scheduleStore } from "../db/scheduleStore.ts";
+import { addLink } from "../db/links.ts";
+import {
+  scheduleStore,
+  type ScheduleOccurrenceRecord,
+} from "../db/scheduleStore.ts";
 import { SessionBusyError } from "../session/runtime/errors.ts";
 import { LiveRuntimeSession } from "../session/runtime/liveSession.ts";
+import { upsertProject } from "../projectRegistry.ts";
 import { canonicalSessionLogPath } from "../sessionStorage.ts";
 import {
   appendedThenRestarted,
+  claim,
   hideAttempt,
   keyed,
   owed,
@@ -24,14 +31,25 @@ import {
 import {
   D10,
   D10A,
+  DEC1,
   cleanups,
   fixture,
   seed,
   until,
   useScheduledLaneHooks,
 } from "../test/scheduledPromptLane.ts";
-import { scripted } from "../test/scheduledPromptSeams.ts";
+import { PendingRuntimeHeldError } from "../sessionPendingRuntime.ts";
 import {
+  drivers,
+  readerOverride,
+  scripted,
+} from "../test/scheduledPromptSeams.ts";
+import {
+  forgetScheduledOpeningsForTests,
+  oweScheduledOpening,
+} from "./scheduledOpenings.ts";
+import {
+  forgetScheduledAppendsForTests,
   recoverScheduledPromptsOnBoot,
   scheduledPromptKey,
 } from "./scheduledPrompts.ts";
@@ -220,5 +238,220 @@ describe("boot recovery", () => {
       });
       rmSync(path);
     }
+  });
+});
+
+/**
+ * A new-session opening as the start leaves it in this process: its Project
+ * exists (a start whose Project is gone fails, D3), the occurrence claimed,
+ * its session linked and attached, and the opening owed here. Only this
+ * process's set makes a lane owe it.
+ */
+function opening(
+  sessionId: string,
+  attach: { link?: boolean; attach?: boolean; owe?: boolean } = {},
+): ScheduleOccurrenceRecord {
+  upsertProject({ id: "pandeck", name: "Pandeck", key: "PD" });
+  const created = scheduleStore.create(
+    {
+      name: "Roadmap update",
+      prompt: "Update the roadmap",
+      timing: { kind: "daily", time: "09:00", timeZone: "UTC" },
+      target: {
+        kind: "newSession",
+        agentType: "assistant",
+        projectId: "pandeck",
+        runtime: {
+          provider: "openai",
+          modelId: "gpt-5.5",
+          thinkingLevel: "low",
+        },
+      },
+      createdBy: { kind: "user" },
+    },
+    DEC1 - 60_000,
+  );
+  const occurrence = claim(created.id);
+  if (attach.link !== false)
+    addLink(
+      { type: "session", id: sessionId },
+      "scheduled_by",
+      { type: "schedule", id: created.id },
+      { metadata: { occurrenceId: occurrence.id } },
+    );
+  if (attach.attach !== false)
+    assert.equal(
+      scheduleStore.attachOccurrenceSession(occurrence.id, sessionId),
+      true,
+    );
+  if (attach.owe !== false) oweScheduledOpening(occurrence.id);
+  return row(occurrence.id);
+}
+
+/** A restart: this process's append records and owed openings are gone. */
+function restart(): void {
+  forgetScheduledAppendsForTests();
+  forgetScheduledOpeningsForTests();
+}
+
+describe("AC18 new-session openings: the lane gate and the fail-closed boot branch", () => {
+  it("LG1 a new-session opening admitted before a restart settles started and is never re-sent", async () => {
+    const f = fixture();
+    const o = opening(f.id);
+    await appendedThenRestarted(f, o);
+    restart();
+    const offered: string[] = [];
+    recoverScheduledPromptsOnBoot((id) => offered.push(id));
+    assert.equal(row(o.id).state, "started");
+    assert.equal(row(o.id).sessionId, f.id);
+    assert.deepEqual(offered, []);
+    await f.scheduler.wake(f.id);
+    assert.equal(keyed(f.id, o.id).length, 1);
+    assert.equal(f.driver.promptTexts.length, 1);
+  });
+
+  it("LG1 the durable replay gate settles an admitted opening started without a second send", async () => {
+    const f = fixture();
+    const o = opening(f.id);
+    await appendedThenRestarted(f, o);
+    // Still owed in this process; the attempt is hidden from the walk, so only
+    // the gate before the send can find the keyed entry.
+    hideAttempt(o.id);
+    await f.scheduler.wake(f.id);
+    assert.equal(row(o.id).state, "started");
+    assert.equal(keyed(f.id, o.id).length, 1);
+    assert.equal(f.driver.promptTexts.length, 1);
+  });
+
+  it("LG1 an unreadable transcript before an opening's send: failed with the D10 text, and nothing is sent", async () => {
+    const f = fixture();
+    const o = opening(f.id);
+    readerOverride.set(scheduledPromptKey(o.id), "unknown");
+    await f.scheduler.wake(f.id);
+    assert.equal(row(o.id).state, "failed");
+    assert.equal(row(o.id).error, D10);
+    assert.equal(f.driver.promptTexts.length, 0);
+  });
+
+  it("an owed opening is delivered once, settles started (never delivered), and is owed only in this process", async () => {
+    const f = fixture();
+    const before = opening(f.id, { owe: false });
+    assert.equal(scheduleStore.owesTarget(f.id), false, "not owed before");
+    oweScheduledOpening(before.id);
+    await f.scheduler.wake(f.id);
+    await until(() => row(before.id).state === "started");
+    assert.equal(keyed(f.id, before.id).length, 1);
+    assert.equal(f.driver.promptTexts.length, 1);
+    const after = opening(f.id);
+    restart();
+    assert.equal(scheduleStore.owesTarget(f.id), false, "never after restart");
+    await f.scheduler.wake(f.id);
+    assert.equal(row(after.id).state, "claimed");
+    assert.equal(f.driver.promptTexts.length, 1);
+  });
+
+  it("boot fails a claimed new-session occurrence with no session as interrupted, and offers nothing", () => {
+    const f = fixture();
+    const o = opening(f.id, { link: false, attach: false, owe: false });
+    restart();
+    const offered: string[] = [];
+    recoverScheduledPromptsOnBoot((id) => offered.push(id));
+    assert.equal(row(o.id).state, "failed");
+    assert.equal(row(o.id).error, SCHEDULE_INTERRUPTED_START_REASON);
+    assert.equal(row(o.id).sessionId, undefined);
+    assert.deepEqual(offered, []);
+  });
+
+  it("boot fails a linked, not attached, attempted start with no admission as interrupted and records the linked session", () => {
+    const f = fixture();
+    const o = opening(f.id, { attach: false, owe: false });
+    assert.equal(scheduleStore.markAttempted(o.id), true);
+    restart();
+    const offered: string[] = [];
+    recoverScheduledPromptsOnBoot((id) => offered.push(id));
+    assert.equal(row(o.id).state, "failed");
+    assert.equal(row(o.id).error, SCHEDULE_INTERRUPTED_START_REASON);
+    assert.equal(row(o.id).sessionId, f.id);
+    assert.deepEqual(offered, []);
+  });
+
+  it("IN5 boot: killed after attach, before the append, the start fails as interrupted; nothing is offered or sent", async () => {
+    const f = fixture();
+    const existing = owed(f.id).occurrence;
+    const o = opening(f.id);
+    restart();
+    const offered: string[] = [];
+    recoverScheduledPromptsOnBoot((id) => offered.push(id));
+    assert.equal(row(o.id).state, "failed");
+    assert.equal(row(o.id).error, SCHEDULE_INTERRUPTED_START_REASON);
+    assert.equal(row(o.id).sessionId, f.id);
+    // The existing-session occurrence on the same session is still offered.
+    assert.deepEqual(offered, [f.id]);
+    await f.scheduler.wake(f.id);
+    await until(() => row(existing.id).state === "delivered");
+    assert.equal(keyed(f.id, o.id).length, 0);
+    assert.equal(f.driver.promptTexts.length, 1);
+  });
+
+  it("IN4 lane: before admission a running turn and a Stop hold an opening; it is delivered once after", async () => {
+    const f = fixture();
+    const o = opening(f.id);
+    const release = await f.startUser();
+    await f.scheduler.wake(f.id);
+    assert.equal(row(o.id).state, "claimed", "a running turn holds");
+    hold.holdAutomaticTurns(f.id);
+    release();
+    await until(() => !f.driver.isRunning);
+    await f.scheduler.wake(f.id);
+    assert.equal(row(o.id).state, "claimed", "a Stop holds");
+    hold.resumeAutomaticTurns(f.id);
+    await until(() => row(o.id).state === "started");
+    assert.equal(keyed(f.id, o.id).length, 1);
+  });
+
+  it("IN4 lane: a pending runtime selection fails an opening with its message; an existing-session occurrence keeps its hold", async () => {
+    const f = fixture();
+    const o = opening(f.id);
+    scripted.set(scheduledPromptKey(o.id), async () => {
+      throw new PendingRuntimeHeldError(
+        f.id,
+        "The selected model is not ready",
+      );
+    });
+    await f.scheduler.wake(f.id);
+    assert.equal(row(o.id).state, "failed");
+    assert.equal(row(o.id).error, "The selected model is not ready");
+    assert.equal(row(o.id).sessionId, f.id);
+    const g = fixture();
+    const existing = owed(g.id).occurrence;
+    scripted.set(scheduledPromptKey(existing.id), async () => {
+      throw new PendingRuntimeHeldError(
+        g.id,
+        "The selected model is not ready",
+      );
+    });
+    await g.scheduler.wake(g.id);
+    assert.equal(row(existing.id).state, "claimed");
+  });
+
+  it("IN4 lane: a session that cannot be acquired fails an opening with the acquisition reason; existing-session occurrences stay owed", async () => {
+    const f = fixture();
+    const o = opening(f.id);
+    const existing = owed(f.id).occurrence;
+    drivers.delete(f.id);
+    await f.scheduler.wake(f.id);
+    assert.equal(row(o.id).state, "failed");
+    assert.equal(row(o.id).error, "target session could not be resumed");
+    assert.equal(row(existing.id).state, "claimed");
+  });
+
+  it("boot settles an unreadable new-session admission as failed with the D10 text", () => {
+    const f = fixture();
+    const o = opening(f.id, { owe: false });
+    readerOverride.set(scheduledPromptKey(o.id), "unknown");
+    restart();
+    recoverScheduledPromptsOnBoot(() => {});
+    assert.equal(row(o.id).state, "failed");
+    assert.equal(row(o.id).error, D10);
   });
 });

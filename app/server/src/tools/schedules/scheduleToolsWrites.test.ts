@@ -6,8 +6,9 @@
  *   pnpm --filter @assistant/server test src/tools/schedules/scheduleToolsWrites.test.ts
  */
 import assert from "node:assert/strict";
-import { afterEach, beforeEach, describe, it } from "vitest";
+import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { scheduleStore } from "../../db/scheduleStore.ts";
+import { sessionStore } from "../../db/sessionStore.ts";
 import {
   DAY,
   MINUTE,
@@ -22,6 +23,7 @@ import {
   removeLog,
   resetScheduleTools,
   seedSession,
+  spawnChild,
   useSettings,
 } from "../../test/scheduleToolsFixture.ts";
 
@@ -207,6 +209,91 @@ describe("T6.6 the cardless limit", () => {
       ["ok", "ok", "ok", "ok", "ok", LIMIT(2, 1)],
     );
     assert.equal(scheduleStore.get(c), undefined);
+  });
+});
+
+describe("enterprise sealing (AC4)", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("seals a create by an enterprise caller, and never one by a plain caller", async () => {
+    const ent = seedSession({ requiresEnterprise: true });
+    const plain = seedSession();
+    assert.equal(
+      scheduleStore.get(await createDaily(ent))?.requiresEnterprise,
+      true,
+    );
+    assert.equal(
+      "requiresEnterprise" in scheduleStore.get(await createDaily(plain))!,
+      false,
+    );
+  });
+
+  it("reads the requirement once per call, before any row", async () => {
+    const ent = seedSession({ requiresEnterprise: true });
+    const id = await createDaily(ent);
+    const reads = vi.spyOn(sessionStore, "getIncludingDeleted");
+    await manage(ent, [
+      { operation: "update", id, prompt: "One" },
+      { operation: "update", id, prompt: "Two" },
+      dailyRow(ent),
+    ]);
+    assert.equal(
+      reads.mock.calls.filter(([sessionId]) => sessionId === ent).length,
+      1,
+    );
+  });
+
+  it("seals on a prompt or target change only, and nothing clears it", async () => {
+    const ent = seedSession({ requiresEnterprise: true });
+    const child = spawnChild(ent);
+    const plainSchedule = () =>
+      scheduleStore.create(
+        {
+          name: "Plain",
+          prompt: "Check",
+          timing: { kind: "daily", time: "09:00", timeZone: "Europe/Berlin" },
+          target: { kind: "session", sessionId: ent },
+          createdBy: { kind: "session", sessionId: ent },
+          cardless: true,
+        },
+        clock.now,
+      ).id;
+    const sealedBy = async (row: Record<string, unknown>) => {
+      const id = plainSchedule();
+      await manageOne(ent, { ...row, id });
+      return scheduleStore.get(id)?.requiresEnterprise === true;
+    };
+    assert.equal(await sealedBy({ operation: "update", prompt: "New" }), true);
+    assert.equal(
+      await sealedBy({ operation: "update", targetSessionId: child }),
+      true,
+    );
+    assert.equal(
+      await sealedBy({
+        operation: "update",
+        timing: { kind: "daily", time: "10:00" },
+      }),
+      false,
+    );
+    assert.equal(await sealedBy({ operation: "update", name: "N" }), false);
+    assert.equal(await sealedBy({ operation: "disable" }), false);
+
+    // A plain controller's prompt change never clears a sealed Schedule.
+    const plain = seedSession();
+    const sealed = scheduleStore.create(
+      {
+        name: "Sealed",
+        prompt: "Check",
+        timing: { kind: "daily", time: "09:00", timeZone: "Europe/Berlin" },
+        target: { kind: "session", sessionId: plain },
+        createdBy: { kind: "session", sessionId: plain },
+        cardless: true,
+        requiresEnterprise: true,
+      },
+      clock.now,
+    ).id;
+    await manageOne(plain, { operation: "update", id: sealed, prompt: "x" });
+    assert.equal(scheduleStore.get(sealed)?.requiresEnterprise, true);
   });
 });
 

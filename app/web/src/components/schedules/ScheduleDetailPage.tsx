@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CalendarClock, Trash2 } from "lucide-react";
-import type { SessionListItem } from "@assistant/shared";
+import type {
+  AccountModelOption,
+  AgentType,
+  EntryLibraryList,
+  ProjectSummary,
+  SessionListItem,
+  TaskSummary,
+} from "@assistant/shared";
 import {
   formatScheduleInstant,
   nextOccurrencesAfter,
@@ -28,16 +35,21 @@ import {
   dataOf,
   errorOf,
   isPending,
+  loading,
   type LoadState,
 } from "../../lib/loadState.ts";
 import {
   describeScheduleTiming,
+  fetchScheduleRetargetRuntime,
   inStoredZone,
+  newSessionScope,
   scheduleDraftPatch,
   scheduleDraftTimingError,
   scheduleFailureReason,
+  type NewSessionScope,
   type ScheduleHistoryEntry,
 } from "../../lib/schedules.ts";
+import { useFetchState } from "../../hooks/useFetchState.ts";
 import {
   ScheduleDeleteDialog,
   type ScheduleDeleteTarget,
@@ -47,6 +59,12 @@ import {
   type ArchivedTargetsRead,
 } from "./ScheduleTargetPicker.tsx";
 import { ScheduleTimingFields } from "./ScheduleTimingFields.tsx";
+import {
+  draftWithScope,
+  newSessionDraftView,
+  retargetReadNeeded,
+  ScheduleNewSessionFields,
+} from "./ScheduleNewSessionFields.tsx";
 import { useOnScreen } from "../shell/onScreen.tsx";
 import { openInApp } from "./scheduleLinks.ts";
 import {
@@ -72,6 +90,12 @@ function draftAfterSaved(
   return Object.keys(next).length === Object.keys(draft).length ? draft : next;
 }
 
+/** The retarget-runtime read for one key of the detail page's own making. */
+function fetchRetargetRuntime(key: string, signal: AbortSignal) {
+  const [id, scope] = JSON.parse(key) as [string, NewSessionScope];
+  return fetchScheduleRetargetRuntime(id, scope, signal);
+}
+
 /** The id is really gone: the answered list does not hold it. */
 function NotFound({ onOpen }: { onOpen: (path: string) => void }) {
   return (
@@ -95,6 +119,10 @@ function NotFound({ onOpen }: { onOpen: (path: string) => void }) {
     </EmptyBox>
   );
 }
+
+const NONE: readonly never[] = [];
+const NOT_READ: LoadState<EntryLibraryList> = { status: "idle" };
+const MODELS_LOADING: LoadState<readonly AccountModelOption[]> = loading();
 
 function timingInput(schedule: ScheduleSummary): ScheduleTimingInput {
   const { timeZone: _zone, ...input } = schedule.timing;
@@ -130,6 +158,18 @@ interface Props {
   onRetryHistory: (id: string) => void;
   onOpen: (path: string) => void;
   onClaimControls: (keys: readonly string[]) => void;
+  /**
+   * A new-session target's editors, which only that kind reads: the personas
+   * this server offers, the agent definitions, Projects ordered for picking
+   * (`orderProjectsByActivity`), Tasks, and every account's models.
+   */
+  agentTypes?: readonly AgentType[];
+  agentLibrary?: LoadState<EntryLibraryList>;
+  projects?: readonly ProjectSummary[];
+  tasks?: readonly TaskSummary[];
+  /** Every account's models, as the list read stands. */
+  accountModelsState?: LoadState<readonly AccountModelOption[]>;
+  onRetryAccountModels?: (() => void) | undefined;
 }
 
 /**
@@ -169,6 +209,12 @@ export function ScheduleDetailPage({
   onRetryHistory,
   onOpen,
   onClaimControls,
+  agentTypes = NONE,
+  agentLibrary = NOT_READ,
+  projects = NONE,
+  tasks = NONE,
+  accountModelsState = MODELS_LOADING,
+  onRetryAccountModels,
 }: Props) {
   const [draft, setDraft] = useState<ScheduleUserPatch>({});
   const [deleting, setDeleting] = useState<ScheduleDeleteTarget | null>(null);
@@ -259,9 +305,46 @@ export function ScheduleDetailPage({
     ),
   );
 
+  // Definition → persona shows the server's own D11 derivation under the
+  // stored enterprise requirement (F010): keyed by the Schedule, the scope,
+  // its revision time and the requirement, and read again when the agents or
+  // the accounts' models change, since either moves that derivation.
+  const retargetKey =
+    shown?.target.kind === "newSession" &&
+    draft.newSessionTarget !== undefined &&
+    retargetReadNeeded(shown.target, draft)
+      ? JSON.stringify([
+          id,
+          newSessionScope(draft.newSessionTarget),
+          shown.updatedAtMs,
+          shown.requiresEnterprise === true,
+        ])
+      : null;
+  const retarget = useFetchState(retargetKey, fetchRetargetRuntime);
+  const { reload: reloadRetarget } = retarget;
+  const library = dataOf(agentLibrary);
+  const accountModels = dataOf(accountModelsState);
+  const readSources = useRef({ library, accountModels });
+  useEffect(() => {
+    const seen = readSources.current;
+    if (seen.library === library && seen.accountModels === accountModels)
+      return;
+    readSources.current = { library, accountModels };
+    if (retargetKey !== null) reloadRetarget();
+  }, [library, accountModels, retargetKey, reloadRetarget]);
+
+  // A new-session target's D11 view of the draft (`newSessionDraftView`).
+  const newSession = useMemo(
+    () =>
+      shown?.target.kind === "newSession"
+        ? newSessionDraftView(shown.target, draft, retarget.state)
+        : undefined,
+    [shown, draft, retarget.state],
+  );
   const patch = useMemo(
-    () => (shown ? scheduleDraftPatch(shown, draft) : {}),
-    [shown, draft],
+    () =>
+      shown ? scheduleDraftPatch(shown, draft, newSession?.runtimeBase) : {},
+    [shown, draft, newSession],
   );
   const draftTiming = draft.timing ?? (shown ? timingInput(shown) : undefined);
   // Minute ticks: the preview and the no-future check move with the clock.
@@ -288,7 +371,11 @@ export function ScheduleDetailPage({
     Object.keys(patch).length === 0 ||
     promptInvalid ||
     timingInvalid ||
-    timingError !== null;
+    timingError !== null ||
+    newSession?.incomplete === true ||
+    // Only a ready read is what a target-only save stores; a refreshing or
+    // failed one is not.
+    newSession?.retargetPending === true;
   const save = useCallback(() => {
     if (saveBlocked) return;
     own(updateKey);
@@ -425,22 +512,54 @@ export function ScheduleDetailPage({
             ) : null}
           </section>
 
-          <section className={section}>
-            <h2 id="schedule-target" className={heading}>
-              Target
-            </h2>
-            <ScheduleTargetPicker
-              labelId="schedule-target"
-              value={draft.targetSessionId ?? shown.target.sessionId}
-              live={liveSessions}
-              archived={archived}
-              titleOf={titleOf}
-              onRequestArchived={onRequestArchived}
-              onChange={(targetSessionId) =>
-                setDraft((current) => ({ ...current, targetSessionId }))
+          {shown.target.kind === "session" ? (
+            <section className={section}>
+              <h2 id="schedule-target" className={heading}>
+                Target
+              </h2>
+              <ScheduleTargetPicker
+                labelId="schedule-target"
+                value={draft.targetSessionId ?? shown.target.sessionId}
+                live={liveSessions}
+                archived={archived}
+                titleOf={titleOf}
+                onRequestArchived={onRequestArchived}
+                onChange={(targetSessionId) =>
+                  setDraft((current) => ({ ...current, targetSessionId }))
+                }
+              />
+            </section>
+          ) : newSession && shown.target.kind === "newSession" ? (
+            <ScheduleNewSessionFields
+              scope={newSession.scope}
+              runtime={newSession.runtime}
+              retarget={
+                newSession.retargetPending
+                  ? {
+                      blank: newSession.runtimeBase === undefined,
+                      error: newSession.retargetError,
+                      onRetry: reloadRetarget,
+                    }
+                  : undefined
               }
+              onScope={(scope) =>
+                setDraft((current) =>
+                  shown.target.kind === "newSession"
+                    ? draftWithScope(shown.target, current, scope)
+                    : current,
+                )
+              }
+              onRuntime={(runtime) =>
+                setDraft((current) => ({ ...current, runtime }))
+              }
+              agentTypes={agentTypes}
+              agentLibrary={agentLibrary}
+              projects={projects}
+              tasks={tasks}
+              accountModelsState={accountModelsState}
+              onRetryAccountModels={onRetryAccountModels}
             />
-          </section>
+          ) : null}
 
           <div className="flex flex-col gap-2">
             {saveError ? (

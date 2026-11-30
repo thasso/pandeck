@@ -42,6 +42,7 @@ import {
   SETTINGS_REGISTRY,
   type SettingValueSpec,
 } from "@assistant/shared/settingsRegistry";
+import { scheduleTargetShapeError } from "@assistant/shared/schedules";
 
 /* ------------------------------ kind predicates ----------------------------- */
 
@@ -365,6 +366,8 @@ function validateResolveApproval(msg: Record<string, unknown>): string | null {
     }
     return checkOptionalFields(msg.edits, { peerTurnCap: NUMBER });
   }
+  if (msg.edits.kind === "scheduleChange")
+    return scheduleChangeEditsError(msg.edits);
   if (!Array.isArray(msg.edits.items)) return "edits.items must be an array";
   for (const item of msg.edits.items) {
     if (!isPlainObject(item)) return "each edits.items entry must be an object";
@@ -386,6 +389,78 @@ function validateResolveApproval(msg: Record<string, unknown>): string | null {
     )
       return 'edits.items owner must be "coordinator" or "user"';
   }
+  return null;
+}
+
+const SCHEDULE_CHANGE_EDIT_KEYS = new Set([
+  "rowId",
+  "prompt",
+  "timing",
+  "runtime",
+]);
+const SCHEDULE_RUNTIME_KEYS = new Set([
+  "provider",
+  "modelId",
+  "thinkingLevel",
+  "credentialProfileId",
+]);
+
+/**
+ * A Schedule change card's edits: per row only a prompt, a zone-less timing
+ * and a whole runtime. Authority, the target and the name never travel in an
+ * edit. Whether the timing is still ahead and the runtime can run is the
+ * card's executor's `prepare` decision.
+ */
+function scheduleChangeEditsError(
+  edits: Record<string, unknown>,
+): string | null {
+  if (!Array.isArray(edits.items)) return "edits.items must be an array";
+  for (const item of edits.items) {
+    if (!isPlainObject(item)) return "each edits.items entry must be an object";
+    const rowId = checkRequiredFields(item, { rowId: STRING });
+    if (rowId) return rowId;
+    const foreign = Object.keys(item).find(
+      (key) => !SCHEDULE_CHANGE_EDIT_KEYS.has(key),
+    );
+    if (foreign !== undefined) return `edits.items ${foreign} is not editable`;
+    if (hasOwn(item, "prompt") && !isString(item.prompt))
+      return "edits.items prompt must be a string";
+    if (hasOwn(item, "timing")) {
+      const timing = scheduleTimingInputError(
+        item.timing,
+        "edits.items timing",
+      );
+      if (timing) return timing;
+    }
+    if (hasOwn(item, "runtime")) {
+      const runtime = scheduleRuntimeEditError(item.runtime);
+      if (runtime) return runtime;
+    }
+  }
+  return null;
+}
+
+/** A whole runtime: each field optional, the model named as a pair or not at all. */
+function scheduleRuntimeEditError(runtime: unknown): string | null {
+  if (!isPlainObject(runtime)) return "edits.items runtime must be an object";
+  const foreign = Object.keys(runtime).find(
+    (key) => !SCHEDULE_RUNTIME_KEYS.has(key),
+  );
+  if (foreign !== undefined)
+    return `edits.items runtime.${foreign} is not a runtime field`;
+  for (const key of ["provider", "modelId", "credentialProfileId"] as const)
+    if (
+      hasOwn(runtime, key) &&
+      (!isString(runtime[key]) || runtime[key].length === 0)
+    )
+      return `edits.items runtime.${key} must be a non-empty string`;
+  if (hasOwn(runtime, "provider") !== hasOwn(runtime, "modelId"))
+    return "edits.items runtime.provider and runtime.modelId must be set together";
+  if (
+    hasOwn(runtime, "thinkingLevel") &&
+    !isThinkingLevel(runtime.thinkingLevel)
+  )
+    return "edits.items runtime.thinkingLevel must be a thinking level";
   return null;
 }
 
@@ -708,7 +783,68 @@ const validateGetStateItems: Validator = (msg) => {
 
 /* ------------------------- Schedules (user writes) -------------------------- */
 
-const SCHEDULE_PATCH_KEYS = new Set(["prompt", "timing", "targetSessionId"]);
+const SCHEDULE_PATCH_KEYS = new Set([
+  "prompt",
+  "timing",
+  "targetSessionId",
+  "newSessionTarget",
+  "runtime",
+]);
+const SCHEDULE_NEW_SESSION_TARGET_KEYS = new Set([
+  "agentType",
+  "agent",
+  "projectId",
+  "taskId",
+]);
+
+/**
+ * A new-session edit's target and runtime, in the shared target validator's
+ * own texts: its shape (no kind) and the runtime's, never a kind switch. The
+ * retarget-runtime read judges its scope with this same check.
+ */
+export function scheduleNewSessionPatchError(
+  patch: Record<string, unknown>,
+): string | null {
+  if (
+    hasOwn(patch, "targetSessionId") &&
+    (hasOwn(patch, "newSessionTarget") || hasOwn(patch, "runtime"))
+  )
+    return "patch.targetSessionId is not editable";
+  if (hasOwn(patch, "runtime")) {
+    const runtime = patch.runtime;
+    if (!isPlainObject(runtime)) return "patch.runtime must be an object";
+    const foreign = Object.keys(runtime).find(
+      (key) => !SCHEDULE_RUNTIME_KEYS.has(key),
+    );
+    if (foreign !== undefined)
+      return `patch.runtime.${foreign} is not editable`;
+  }
+  if (!hasOwn(patch, "newSessionTarget")) {
+    if (!hasOwn(patch, "runtime")) return null;
+    // The runtime alone, against a definition target: nothing is required.
+    return scheduleTargetShapeError({
+      kind: "newSession",
+      agentType: "assistant",
+      agent: "probe",
+      projectId: "probe",
+      runtime: patch.runtime,
+    });
+  }
+  const target = patch.newSessionTarget;
+  if (!isPlainObject(target)) return "patch.newSessionTarget must be an object";
+  const foreign = Object.keys(target).find(
+    (key) => !SCHEDULE_NEW_SESSION_TARGET_KEYS.has(key),
+  );
+  if (foreign !== undefined)
+    return `patch.newSessionTarget.${foreign} is not editable`;
+  return scheduleTargetShapeError({
+    ...target,
+    kind: "newSession",
+    // A persona's runtime is completed from its base on the server.
+    agent: target.agent ?? "probe",
+    runtime: hasOwn(patch, "runtime") ? patch.runtime : {},
+  });
+}
 
 /** The keys each timing kind takes from a client: never a zone. */
 const SCHEDULE_TIMING_KEYS: Record<string, readonly string[]> = {
@@ -732,27 +868,31 @@ const SCHEDULE_TIMING_REQUIRED: Record<string, FieldSpecMap> = {
  * A user timing: exactly its kind's keys. The zone is the Schedule's own and
  * never travels, so `timeZone` is refused like any other foreign key.
  */
-function scheduleTimingInputError(value: unknown): string | null {
-  if (!isPlainObject(value)) return "patch.timing must be an object";
+function scheduleTimingInputError(
+  value: unknown,
+  path = "patch.timing",
+): string | null {
+  if (!isPlainObject(value)) return `${path} must be an object`;
   const kind = value.kind;
   if (!isString(kind) || !hasOwn(SCHEDULE_TIMING_KEYS, kind))
-    return "patch.timing.kind must be once, daily, weekdays, weekly or monthly";
+    return `${path}.kind must be once, daily, weekdays, weekly or monthly`;
   const allowed = SCHEDULE_TIMING_KEYS[kind]!;
   const foreign = Object.keys(value).find((key) => !allowed.includes(key));
   if (foreign !== undefined)
-    return `patch.timing.${foreign} is not a ${kind} timing field`;
+    return `${path}.${foreign} is not a ${kind} timing field`;
   const required = checkRequiredFields(value, SCHEDULE_TIMING_REQUIRED[kind]!);
-  if (required) return `patch.timing.${required}`;
+  if (required) return `${path}.${required}`;
   const window = checkOptionalFields(value, {
     startsOn: STRING,
     endsOn: STRING,
   });
-  return window ? `patch.timing.${window}` : null;
+  return window ? `${path}.${window}` : null;
 }
 
 /**
- * Only what the user may edit: a non-empty patch of `prompt`, `timing` and
- * `targetSessionId`. Authority (`controlledBy`, `createdBy`, `cardless`), the
+ * Only what the user may edit: a non-empty patch of `prompt`, `timing`,
+ * `targetSessionId`, and a new-session Schedule's `newSessionTarget` and
+ * `runtime`. Authority (`controlledBy`, `createdBy`, `cardless`), the
  * name, `enabled` and the zone are refused before anything runs.
  */
 const validateUpdateSchedule: Validator = (msg) => {
@@ -769,6 +909,8 @@ const validateUpdateSchedule: Validator = (msg) => {
     (!isString(patch.targetSessionId) || patch.targetSessionId.length === 0)
   )
     return "patch.targetSessionId must be a non-empty string";
+  const newSession = scheduleNewSessionPatchError(patch);
+  if (newSession) return newSession;
   if (hasOwn(patch, "timing")) return scheduleTimingInputError(patch.timing);
   return null;
 };

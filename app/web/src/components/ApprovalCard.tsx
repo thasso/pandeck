@@ -16,6 +16,7 @@ import {
   AlertTriangle,
   Archive,
   Bot,
+  CalendarClock,
   CheckCheck,
   ChevronDown,
   CircleDot,
@@ -45,6 +46,7 @@ import type {
   ApprovalDecision,
   ApprovalGrant,
   ApprovalResolutionEdits,
+  EntryLibraryList,
   ForgejoPullRequestApprovalBody,
   ForgejoReleaseApprovalBody,
   GitTagApprovalBody,
@@ -66,7 +68,7 @@ import {
   estimateSpawnCompactionWindow,
 } from "@assistant/shared";
 import { ErrorNote, Spinner } from "./common/load.tsx";
-import { ModelSelect, ThinkingSelect } from "./common/ModelThinkingSelect.tsx";
+import { RuntimeEditor } from "./common/RuntimeEditor.tsx";
 import { sessionPath } from "../lib/sessionRoutes.ts";
 import {
   CommitFiles,
@@ -75,6 +77,13 @@ import {
 } from "./CommitCard.tsx";
 import { ConfluencePageApprovalBody } from "./ConfluencePageApprovalBody.tsx";
 import { JiraIssueApprovalBody } from "./JiraIssueApprovalBody.tsx";
+import {
+  ScheduleChangeApprovalBody,
+  scheduleChangeResolutionEdits,
+  type ScheduleEditsByRow,
+  type ScheduleRowEdit,
+} from "./ScheduleChangeApprovalBody.tsx";
+import { loading, type LoadState } from "../lib/loadState.ts";
 import {
   formatPaObjectLink,
   type PaObjectLinkResolution,
@@ -206,6 +215,7 @@ const KIND_ICON: Partial<Record<ApprovalCardData["body"]["kind"], LucideIcon>> =
     settingsInput: KeyRound,
     approvalGrantsRequest: ShieldCheck,
     sessionRuntime: Repeat,
+    scheduleChange: CalendarClock,
   };
 
 function headerIcon(body: ApprovalCardData["body"]): LucideIcon {
@@ -947,7 +957,8 @@ function SpawnRow({
                 <SelectItem value="user">User-owned</SelectItem>
               </SelectContent>
             </Select>
-            <ModelSelect
+            <RuntimeEditor
+              mode="spawn"
               models={[...models]}
               value={
                 selected ?? {
@@ -956,22 +967,11 @@ function SpawnRow({
                   credentialProfileId: item.credentialProfileId,
                 }
               }
-              onChange={(model) => onEdit({ model })}
+              onModel={(model) => onEdit({ model })}
               placeholder={item.modelName ?? item.modelId}
-            />
-            {/* With no matched model there is no ladder to offer, and an open
-                picker would show only `off` — one click silently downgrading the
-                row. Locked says "not yet" instead of offering a wrong answer. */}
-            <ThinkingSelect
-              model={ladderModel}
-              value={thinkingLevel}
-              onChange={(level) => onEdit({ thinkingLevel: level })}
-              locked={!ladderModel}
-              {...(ladderModel
-                ? {}
-                : {
-                    title: "Thinking needs the model list, which is not loaded",
-                  })}
+              ladderModel={ladderModel}
+              thinkingLevel={thinkingLevel}
+              onThinking={(level) => onEdit({ thinkingLevel: level })}
             />
           </div>
         ) : (
@@ -1352,6 +1352,7 @@ function ProjectCreateBody({ body }: { body: ProjectCreateApprovalBody }) {
 function Body({
   approval,
   spawn,
+  schedule,
   onDecide,
   settingsInput,
   grantsRequest,
@@ -1372,6 +1373,18 @@ function Body({
     edits: SpawnEdits;
     onEdit: (rowId: string, patch: SpawnRowEdit) => void;
     onOpenSession?: ((id: string) => void) | undefined;
+  };
+  /** A Schedule change card's rows, edited until Approve. */
+  schedule: {
+    editable: boolean;
+    locked: boolean;
+    edits: ScheduleEditsByRow;
+    onEdit: (rowId: string, patch: ScheduleRowEdit) => void;
+    modelsState: LoadState<readonly AccountModelOption[]>;
+    onRetryModels?: (() => void) | undefined;
+    agentLibrary?: LoadState<EntryLibraryList> | undefined;
+    projectNames?: Readonly<Record<string, string>> | undefined;
+    onOpenSchedule?: ((id: string) => void) | undefined;
   };
   /** A grant request card's selection, edited until Approve. */
   grantsRequest: {
@@ -1435,6 +1448,14 @@ function Body({
     return <ManagedCommitOverrideBody body={b} />;
   if (b.kind === "settingsInput")
     return <SettingsInputApprovalBody body={b} {...settingsInput} />;
+  if (b.kind === "scheduleChange")
+    return (
+      <ScheduleChangeApprovalBody
+        approvalId={approval.id}
+        body={b}
+        {...schedule}
+      />
+    );
   if (b.kind === "approvalGrantsRequest")
     return (
       <ApprovalGrantsRequestBody
@@ -1499,6 +1520,9 @@ function InheritedGrantsNote({
   );
 }
 
+const MODELS_UNANSWERED: LoadState<readonly AccountModelOption[]> = loading();
+const NO_SCHEDULE_EDITS: ScheduleEditsByRow = {};
+
 /** Which button is waiting on the server's echo. */
 type BusyDecision = ApprovalDecision | "approvedForSession";
 
@@ -1509,6 +1533,11 @@ export function ApprovalCard({
   onRevokeGrant,
   accountModels,
   onOpenSession,
+  accountModelsState = MODELS_UNANSWERED,
+  onRetryAccountModels,
+  agentLibrary,
+  projectNames,
+  onOpenSchedule,
 }: {
   approval: ApprovalCardData;
   onResolve?:
@@ -1526,12 +1555,26 @@ export function ApprovalCard({
   /** Account/model combinations offered by an editable card's runtime pickers. */
   accountModels?: readonly AccountModelOption[] | undefined;
   onOpenSession?: ((id: string) => void) | undefined;
+  /**
+   * A Schedule change card's model list as its read stands (`data` is the
+   * same array as `accountModels`). Absent reads as not answered yet, never
+   * as an empty list.
+   */
+  accountModelsState?: LoadState<readonly AccountModelOption[]> | undefined;
+  onRetryAccountModels?: (() => void) | undefined;
+  /** The agent definitions a new-session row's runtime defaults come from. */
+  agentLibrary?: LoadState<EntryLibraryList> | undefined;
+  /** Project names for new-session target lines; a missing one shows its id. */
+  projectNames?: Readonly<Record<string, string>> | undefined;
+  /** Open a Schedule a row wrote. */
+  onOpenSchedule?: ((id: string) => void) | undefined;
 }) {
   usePerfRenderCount("ApprovalCard");
   const [busy, setBusy] = useState<null | BusyDecision>(null);
   // The stored card stays the agent's proposal: adjustments live here until
   // Approve carries them, so a reload shows what was proposed, not a half-edit.
   const [spawnEdits, setSpawnEdits] = useState<SpawnEdits>({});
+  const [scheduleEdits, setScheduleEdits] = useState<ScheduleEditsByRow>({});
   const [grantsSelection, setGrantsSelection] =
     useState<GrantsRequestSelection | null>(null);
   // ANY authoritative card echo ends the local spinner, not just one that
@@ -1563,7 +1606,9 @@ export function ApprovalCard({
       "approved",
       approval.body.kind === "approvalGrantsRequest"
         ? grantsRequestEdits(approval.body, grantsSelection)
-        : spawnResolutionEdits(spawnEdits),
+        : approval.body.kind === "scheduleChange"
+          ? scheduleChangeResolutionEdits(approval.body, scheduleEdits)
+          : spawnResolutionEdits(spawnEdits),
       decision === "approvedForSession",
       decision === "approvedForSession" && inheritable,
     );
@@ -1742,6 +1787,27 @@ export function ApprovalCard({
               [rowId]: { ...current[rowId], ...patch },
             })),
           ...(onOpenSession !== undefined ? { onOpenSession } : {}),
+        }}
+        schedule={{
+          editable: awaitingUser,
+          // A decision in flight takes no edit; only a pending card shows the
+          // drafts, so a resolved card reads the server's values. The drafts
+          // themselves are kept for a refused Approve.
+          locked: busy !== null,
+          edits:
+            approval.status === "pending" ? scheduleEdits : NO_SCHEDULE_EDITS,
+          onEdit: (rowId, patch) => {
+            if (busy !== null) return;
+            setScheduleEdits((current) => ({
+              ...current,
+              [rowId]: { ...current[rowId], ...patch },
+            }));
+          },
+          modelsState: accountModelsState,
+          onRetryModels: onRetryAccountModels,
+          agentLibrary,
+          projectNames,
+          onOpenSchedule,
         }}
         grantsRequest={{
           editable: awaitingUser && busy === null,

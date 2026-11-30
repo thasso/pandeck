@@ -111,7 +111,8 @@ resume never reapplies the definition default.
 the agent picker. A `session_spawn` row overrides it, even when the row is
 higher. With neither, the provider default applies. Direct spawns take the
 current definition; proposals seal the default on the card. Resume does not
-reapply it.
+reapply it. A scheduled session applies that default once during its start. An
+interrupted start never applies it again.
 
 The definition uses the user's range, so Claude clamps a 50,000-token default up
 to 100,000. An empty range drops the default with a note. Each listed model's

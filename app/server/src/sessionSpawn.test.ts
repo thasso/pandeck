@@ -896,6 +896,47 @@ test("valid owner choices are accepted at the approval wire boundary", async () 
     ).toBe(true);
 });
 
+test("approve-time account, model and effort refusals keep the spawn card's wording", async () => {
+  const name = listCredentialProfiles().find(
+    ({ id }) => id === "default",
+  )!.name;
+  const refusal = (card: ApprovalCard) =>
+    prepareSpawnApproval(card, undefined).then(
+      () => "settled",
+      (error: Error) => error.message,
+    );
+
+  expect(
+    await refusal(pendingCard({ provider: "claude-sdk", modelId: "sonnet" })),
+  ).toBe(
+    `"${name}" cannot run claude-sdk models — pick a matching account for "Reviewer".`,
+  );
+  expect(await refusal(pendingCard({ modelId: "gpt-4-retired" }))).toBe(
+    `"${name}" no longer offers openai-codex/gpt-4-retired — pick another model for "Reviewer", or skip that row.`,
+  );
+  expect(await refusal(pendingCard({}, true))).toBe(
+    'The account for "Reviewer" is not marked as enterprise — pick an enterprise account, or skip that row.',
+  );
+  setCredentialProfileEnabled("default", false);
+  try {
+    expect(await refusal(pendingCard({}, true))).toBe(
+      'The account for "Reviewer" is not enabled — pick another one, or skip that row.',
+    );
+  } finally {
+    setCredentialProfileEnabled("default", true);
+  }
+  // Effort is fitted down, never refused, on a spawn card.
+  const body = await prepareSpawnApproval(
+    pendingCard({ thinkingLevel: "max" }),
+    undefined,
+  );
+  expect(body.kind === "sessionSpawn" && body.items[0]).toMatchObject({
+    thinkingLevel: "high",
+    modelName: "GPT-5",
+    accountName: name,
+  });
+});
+
 test("a skipped row is not revalidated: skipping a broken row is the way out", async () => {
   const card = pendingCard({ modelId: "gpt-4-retired" });
 

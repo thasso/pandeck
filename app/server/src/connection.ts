@@ -215,6 +215,9 @@ import {
   setSchedulesPausedAsUser,
   updateScheduleAsUser,
 } from "./schedules/scheduleUserCommands.ts";
+// Registers the scheduleChange executor at startup, so a card raised before a
+// restart can still be decided; `schedule_manage` loads it late (hub cycle).
+import "./schedules/scheduleChangeExecutor.ts";
 import { findSlashCommand, slashCommands } from "./slashCommands.ts";
 import { retitleSession } from "./sessionRetitle.ts";
 import { cancelSessionRetitle } from "./sessionRetitlePending.ts";
@@ -3709,13 +3712,13 @@ export class Connection implements Viewer {
    * the id here would settle a refused write (`scheduleUserConnection.test.ts`
    * asserts both the stamp and the missing settle).
    */
-  private onUpdateSchedule(
+  private async onUpdateSchedule(
     id: string,
     patch: ScheduleUserPatch,
     requestId: string,
-  ): void {
+  ): Promise<void> {
     try {
-      this.sendScheduleSaved(updateScheduleAsUser(id, patch), requestId);
+      this.sendScheduleSaved(await updateScheduleAsUser(id, patch), requestId);
     } catch (err) {
       this.sendScheduleRefusal("update", id, err);
     }
@@ -5043,6 +5046,9 @@ export class Connection implements Viewer {
       (sessionId: string) => projectStore.forgetSessionProject(sessionId),
       // Deleted targets delete the Schedules that target them.
       (sessionId: string) => scheduleStore.deleteForTarget(sessionId),
+      // A session a new-session Schedule started keeps that Schedule and its
+      // history; only the link goes.
+      (sessionId: string) => scheduleStore.unlinkDeletedSession(sessionId),
     ]) {
       try {
         cleanup(id);

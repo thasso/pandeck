@@ -307,6 +307,83 @@ test("without a healthy alternative the router's degraded default still runs", a
   assert.equal(runtime.agent.modelFallbackReason, undefined);
 });
 
+test("strictAccount refuses a degraded pick instead of running it, and without fallback tries nothing else", async () => {
+  write("test-reviewer", reviewer({ models: ["sol", "opus"] }));
+  const picks: string[] = [];
+  setAgentSpawnSourcesForTests({
+    library: () => new LibraryStore(agentKind, root),
+    offers: async () => true,
+    accountFor: ({ model: { provider, modelId } }) => {
+      picks.push(modelId);
+      return { profileId: `acct-${provider}`, degraded: "disabled-default" };
+    },
+  });
+  await assert.rejects(
+    resolveAgentSpawn("test-reviewer", undefined, { strictAccount: true }),
+    (error: Error) =>
+      error instanceof AgentSpawnRefusedError &&
+      error.message ===
+        "No enabled account is available for this agent definition.",
+  );
+  assert.deepEqual(picks, ["gpt-6.1-sol"]);
+});
+
+test("strictAccount with fallback skips any degraded pick, not only a missing account", async () => {
+  write("test-reviewer", reviewer({ models: ["sol", "opus"] }));
+  const picks: string[] = [];
+  setAgentSpawnSourcesForTests({
+    library: () => new LibraryStore(agentKind, root),
+    offers: async () => true,
+    accountFor: ({ model: { provider, modelId } }) => {
+      picks.push(modelId);
+      return provider === "openai-codex"
+        ? { profileId: `acct-${provider}`, degraded: "disabled-default" }
+        : { profileId: `acct-${provider}` };
+    },
+  });
+  const strict = await resolveAgentSpawn("test-reviewer", undefined, {
+    allowModelFallback: true,
+    strictAccount: true,
+  });
+  assert.equal(strict.modelId, "opus");
+  assert.deepEqual(picks, ["gpt-6.1-sol", "opus"]);
+
+  // Existing callers are unchanged: without it, the degraded default runs.
+  picks.length = 0;
+  const lenient = await resolveAgentSpawn("test-reviewer", undefined, {
+    allowModelFallback: true,
+  });
+  assert.equal(lenient.modelId, "gpt-6.1-sol");
+  assert.deepEqual(picks, ["gpt-6.1-sol"]);
+});
+
+test("effort replaces each candidate's own, fitted to its model before the account pick", async () => {
+  models = [
+    model("openai-codex", "gpt-6.1-sol", ["off", "low", "medium"]),
+    model("claude-sdk", "opus", ["off", "low", "medium", "high", "xhigh"]),
+  ];
+  write("test-reviewer", reviewer({ models: ["sol", "opus"] }));
+  const requested: string[] = [];
+  setAgentSpawnSourcesForTests({
+    library: () => new LibraryStore(agentKind, root),
+    offers: async () => true,
+    accountFor: ({ model: { provider, modelId }, thinkingLevel }) => {
+      requested.push(`${modelId}@${thinkingLevel}`);
+      return provider === "openai-codex"
+        ? { profileId: null }
+        : { profileId: `acct-${provider}` };
+    },
+  });
+  const runtime = await resolveAgentSpawn("test-reviewer", undefined, {
+    allowModelFallback: true,
+    strictAccount: true,
+    effort: "xhigh",
+  });
+  assert.deepEqual(requested, ["gpt-6.1-sol@medium", "opus@xhigh"]);
+  assert.equal(runtime.modelId, "opus");
+  assert.equal(runtime.thinkingLevel, "xhigh");
+});
+
 test.each([false, true])(
   "a default with no account falls back within enterprise scope %s, never for pins",
   async (requiresEnterprise) => {

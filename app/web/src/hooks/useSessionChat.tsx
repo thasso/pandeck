@@ -122,6 +122,21 @@ export interface SessionChatHost {
   workflowCards: UIState["workflowCards"];
   view: TranscriptViewPrefs;
   accountModels: NonNullable<MessageListProps["accountModels"]>;
+  /**
+   * What a Schedule change card reads: the model list as its read stands (data
+   * is `accountModels`), its retry, the agent library and Project names. Each
+   * keeps its identity while its content does.
+   */
+  accountModelsState?: MessageListProps["accountModelsState"];
+  onRetryAccountModels?: MessageListProps["onRetryAccountModels"];
+  agentLibrary?: MessageListProps["agentLibrary"];
+  projectNames?: MessageListProps["projectNames"];
+  /**
+   * A chat on screen reports `true` while it draws a new-session Schedule
+   * change card and `false` once it stops: the main connection holds the
+   * Projects and agent library such a card reads, a panel's holds neither.
+   */
+  onScheduleChangeCardShown?: ((shown: boolean) => void) | undefined;
   taskLiveSource: ComponentProps<typeof TaskLiveSourceProvider>["source"];
   credentialProfiles: readonly {
     id: string;
@@ -1317,6 +1332,10 @@ export function useSessionChat({
       approvalGrants,
       onRevokeApprovalGrant: actions.revokeApprovalGrant,
       accountModels: host.accountModels,
+      accountModelsState: host.accountModelsState,
+      onRetryAccountModels: host.onRetryAccountModels,
+      agentLibrary: host.agentLibrary,
+      projectNames: host.projectNames,
       onChoosePullRequestTask: actions.choosePullRequestTask,
       onPullRequestCardAction: runPullRequestCardAction,
       pendingQuestions: session?.pendingQuestions,

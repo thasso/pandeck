@@ -1548,6 +1548,7 @@ export function SessionInspector({
   onStartSessionInWorktree,
   onRemoveWorktree,
   view,
+  scheduleBacklink,
   children,
 }: {
   sessionId: string | undefined;
@@ -1616,6 +1617,11 @@ export function SessionInspector({
   view?:
     | (ChatViewPrefs & { onChange: (patch: Partial<ChatViewPrefs>) => void })
     | undefined;
+  /**
+   * `Started by Schedule {name}` (`ScheduleBacklink`), built by the host only
+   * for a session a Schedule started; it leads Details.
+   */
+  scheduleBacklink?: ReactNode;
   children?: ReactNode;
 }) {
   const relationGroups: ObjectRefGroup[] = [
@@ -1670,33 +1676,36 @@ export function SessionInspector({
           items: [],
           alwaysShown: true,
           content: (
-            <SessionDetails
-              waiting={waitingForSlotLabel(listItem ?? {})}
-              peerTurnCap={listItem?.peerTurnCap}
-              onSetPeerTurnCap={
-                sessionId && onSetPeerTurnCap
-                  ? (cap) => onSetPeerTurnCap(sessionId, cap)
-                  : undefined
-              }
-              project={
-                worktree?.projectId
-                  ? projects.find(
-                      (candidate) => candidate.id === worktree.projectId,
-                    )
-                  : undefined
-              }
-              worktree={worktree}
-              worktreeStatus={worktreeStatus}
-              credentialProfile={
-                runtimeShowsAccount ? undefined : credentialProfile
-              }
-              requiresEnterprise={requiresEnterprise}
-              running={running}
-              onRequireEnterprise={requireEnterprise}
-              model={runtime ? undefined : model}
-              thinkingLevel={runtime ? undefined : thinkingLevel}
-              openers={openers}
-            />
+            <>
+              {scheduleBacklink}
+              <SessionDetails
+                waiting={waitingForSlotLabel(listItem ?? {})}
+                peerTurnCap={listItem?.peerTurnCap}
+                onSetPeerTurnCap={
+                  sessionId && onSetPeerTurnCap
+                    ? (cap) => onSetPeerTurnCap(sessionId, cap)
+                    : undefined
+                }
+                project={
+                  worktree?.projectId
+                    ? projects.find(
+                        (candidate) => candidate.id === worktree.projectId,
+                      )
+                    : undefined
+                }
+                worktree={worktree}
+                worktreeStatus={worktreeStatus}
+                credentialProfile={
+                  runtimeShowsAccount ? undefined : credentialProfile
+                }
+                requiresEnterprise={requiresEnterprise}
+                running={running}
+                onRequireEnterprise={requireEnterprise}
+                model={runtime ? undefined : model}
+                thinkingLevel={runtime ? undefined : thinkingLevel}
+                openers={openers}
+              />
+            </>
           ),
         },
         ...(runtime

@@ -52,9 +52,11 @@ let nextId = 0;
 const releases: Array<() => void> = [];
 export const cleanups: Array<() => void | Promise<void>> = [];
 
-export function seed(): LaneDriver {
-  const id = `scheduled-lane-${nextId++}`;
-  sessionStore.upsert({ id, harness: "pi", agentType: "assistant" });
+/** A fake driver; `existing` names a session whose row is already written. */
+export function seed(existing?: string): LaneDriver {
+  const id = existing ?? `scheduled-lane-${nextId++}`;
+  if (existing === undefined)
+    sessionStore.upsert({ id, harness: "pi", agentType: "assistant" });
   const unsupported = () => {
     throw new Error("Host commands are not used by this fixture");
   };
@@ -92,6 +94,8 @@ export function fixture(
   options: {
     driver?: LaneDriver;
     lanes?: (lanes: Lanes) => Lanes;
+    /** Labelled stand-in for a cold acquisition's await; default: the map. */
+    acquire?: (id: string) => Promise<LaneDriver | undefined>;
   } = {},
 ) {
   const driver = options.driver ?? seed();
@@ -104,7 +108,7 @@ export function fixture(
     ...(options.lanes ? options.lanes(lanes) : lanes),
     runAutoApprovals: async () => {},
     live: (id) => drivers.get(id),
-    acquire: async (id) => drivers.get(id),
+    acquire: options.acquire ?? (async (id) => drivers.get(id)),
     held: hold.automaticTurnsHeld,
     shutdown: () => false,
     reportError: (_id, lane, error) => errors.push({ lane, error }),

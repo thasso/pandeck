@@ -5,6 +5,7 @@ import {
   sessionCompactionWindowState,
   type SessionState,
 } from "@assistant/shared";
+import { scheduleStore } from "./db/scheduleStore.ts";
 import { sessionStore } from "./db/sessionStore.ts";
 import { worktreeIdForSession } from "./db/worktreeStore.ts";
 import { errorText } from "./errors.ts";
@@ -134,6 +135,11 @@ export function buildSessionState(
     () => worktreeIdForSession(sessionId),
     undefined,
   );
+  const startedByScheduleValue = safe(
+    "Schedule link",
+    () => scheduleStore.scheduleIdForSession(sessionId),
+    undefined,
+  );
   const originTaskValue = safe(
     "origin Task",
     () => findOriginTask(sessionId),
@@ -189,6 +195,9 @@ export function buildSessionState(
       [],
     ),
     ...(originTaskValue !== undefined ? { originTask: originTaskValue } : {}),
+    ...(startedByScheduleValue !== undefined
+      ? { startedBySchedule: { scheduleId: startedByScheduleValue } }
+      : {}),
     ...(toolExposureValue !== undefined
       ? { toolExposure: toolExposureValue }
       : {}),

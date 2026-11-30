@@ -28,7 +28,8 @@ export type NodeType =
   | "doc"
   | "worktree"
   | "knowledge"
-  | "initiative";
+  | "initiative"
+  | "schedule";
 
 /**
  * Known relations. Directed from → to:
@@ -60,6 +61,9 @@ export type NodeType =
  *  - `coordinates` session → initiative (the session drives the Initiative:
  *                  written by `session_spawn`'s `initiativeId` or
  *                  `initiative_manage`'s `coordinate`, never inferred)
+ *  - `scheduled_by` session → schedule (a new-session Schedule's occurrence
+ *                  started the session; `{ occurrenceId }` in metadata names
+ *                  which, read by `scheduleStore.linkedSessionForOccurrence`)
  */
 export type Relation =
   | "subtask"
@@ -74,7 +78,8 @@ export type Relation =
   | "blocks"
   | "relates"
   | "member"
-  | "coordinates";
+  | "coordinates"
+  | "scheduled_by";
 
 const RELATIONS: ReadonlySet<Relation> = new Set([
   "subtask",
@@ -90,6 +95,7 @@ const RELATIONS: ReadonlySet<Relation> = new Set([
   "relates",
   "member",
   "coordinates",
+  "scheduled_by",
 ]);
 
 export interface NodeRef {

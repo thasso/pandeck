@@ -222,6 +222,10 @@ export function PanelSessionChat({
       </PanelChatHeader>
       <SessionChat
         chat={chat}
+        // A hidden tab keeps its transcript, but nobody sees its card.
+        onScheduleChangeCardShown={
+          visible ? host.onScheduleChangeCardShown : undefined
+        }
         composer={{
           isModelDisabled,
           accountName: account?.name,

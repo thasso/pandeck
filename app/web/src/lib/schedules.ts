@@ -9,19 +9,26 @@
  *   effect share are decided once and tested without a DOM.
  */
 import {
+  SCHEDULE_INTERRUPTED_START_REASON,
   SCHEDULE_WEEKDAYS,
   formatScheduleDue,
   scheduleTimingError,
+  scheduleTargetSessionId,
   scheduleTimingFutureError,
   scheduleTimingsEqual,
+  type ScheduleNewSessionTarget,
   type ScheduleOccurrenceSummary,
+  type ScheduleRetargetRuntimeResponse,
+  type ScheduleRuntimeOverrides,
   type ScheduleSummary,
   type ScheduleTiming,
   type ScheduleTimingInput,
   type ScheduleUserPatch,
   type ScheduleWeekday,
 } from "@assistant/shared/schedules";
-import type { LoadState } from "./loadState.ts";
+import { dataOf, type LoadState } from "./loadState.ts";
+import { authHeaders, serverHttpOrigin } from "./serverOrigin.ts";
+import { wireValueEqual } from "./wireValueEqual.ts";
 
 /** The page's two exclusive filters (U5). */
 export type ScheduleFilter = "active" | "done";
@@ -218,6 +225,13 @@ export function inStoredZone(
 export function scheduleDraftPatch(
   stored: ScheduleSummary,
   draft: ScheduleUserPatch,
+  /**
+   * A new-session draft's runtime before the user's own runtime edit: the D11
+   * result of its target change ({@link scheduleRetargetRuntime}). A drafted
+   * runtime equal to it is not sent, since the server derives the same,
+   * except for definition → persona, which always sends the runtime shown.
+   */
+  runtimeBase?: ScheduleRuntimeOverrides,
 ): ScheduleUserPatch {
   const patch: ScheduleUserPatch = {};
   if (draft.prompt !== undefined && draft.prompt !== stored.prompt)
@@ -232,10 +246,98 @@ export function scheduleDraftPatch(
   }
   if (
     draft.targetSessionId !== undefined &&
-    draft.targetSessionId !== stored.target.sessionId
+    draft.targetSessionId !== scheduleTargetSessionId(stored.target)
   )
     patch.targetSessionId = draft.targetSessionId;
+  if (stored.target.kind === "newSession") {
+    if (
+      draft.newSessionTarget !== undefined &&
+      !wireValueEqual(
+        newSessionScope(draft.newSessionTarget),
+        newSessionScope(stored.target),
+      )
+    )
+      patch.newSessionTarget = newSessionScope(draft.newSessionTarget);
+    // Definition → persona saves exactly the runtime shown, the user's own
+    // edit or else the ready retarget read, with its pin or none (Automatic):
+    // a target-only save would derive it again, and a definition changed
+    // since the read would store a model the user never saw (user decision,
+    // 2026-11-29). The server checks it as any explicit runtime and refuses
+    // one no longer valid.
+    const toPersona =
+      patch.newSessionTarget !== undefined &&
+      patch.newSessionTarget.agent === undefined &&
+      stored.target.agent !== undefined;
+    const shownRuntime = toPersona ? (draft.runtime ?? runtimeBase) : undefined;
+    if (shownRuntime !== undefined) patch.runtime = shownRuntime;
+    else if (
+      draft.runtime !== undefined &&
+      (runtimeBase === undefined || !wireValueEqual(draft.runtime, runtimeBase))
+    )
+      patch.runtime = draft.runtime;
+  }
   return patch;
+}
+
+/** The fields of a new-session target the user's target edit sends. */
+export type NewSessionScope = NonNullable<
+  ScheduleUserPatch["newSessionTarget"]
+>;
+
+/** A new-session target's agent, Project and Task, without absent keys. */
+export function newSessionScope(target: NewSessionScope): NewSessionScope {
+  return {
+    agentType: target.agentType,
+    ...(target.agent !== undefined ? { agent: target.agent } : {}),
+    projectId: target.projectId,
+    ...(target.taskId !== undefined ? { taskId: target.taskId } : {}),
+  };
+}
+
+/**
+ * The runtime a new-session target change leaves (D11), as the server derives
+ * it when the save carries no runtime: a definition after a definition, or a
+ * persona after a persona, keeps the runtime and its pin; persona → definition
+ * resets every field to the definition's default; definition → persona takes
+ * the server's own derivation (`retargeted`, the retarget-runtime read), which
+ * applies the Schedule's enterprise requirement and leaves no pin. It is
+ * `undefined` while that read has not answered.
+ */
+export function scheduleRetargetRuntime(
+  stored: ScheduleNewSessionTarget,
+  scope: Pick<NewSessionScope, "agent">,
+  retargeted: ScheduleRuntimeOverrides | undefined,
+): ScheduleRuntimeOverrides | undefined {
+  if ((scope.agent === undefined) === (stored.agent === undefined))
+    return stored.runtime;
+  if (scope.agent !== undefined) return {};
+  return retargeted;
+}
+
+/**
+ * The retarget-runtime read (`GET /api/schedules/{id}/retarget-runtime`): what
+ * a target-only save of `scope` would store now. A refusal rejects with the
+ * server's text.
+ */
+export async function fetchScheduleRetargetRuntime(
+  id: string,
+  scope: NewSessionScope,
+  signal?: AbortSignal,
+): Promise<ScheduleRuntimeOverrides> {
+  const url = new URL(
+    `${serverHttpOrigin()}/api/schedules/${encodeURIComponent(id)}/retarget-runtime`,
+  );
+  for (const [key, value] of Object.entries(newSessionScope(scope)))
+    if (value !== undefined) url.searchParams.set(key, value);
+  const res = await fetch(url, {
+    headers: { ...authHeaders() },
+    ...(signal ? { signal } : {}),
+  });
+  const body = (await res.json().catch(() => null)) as
+    (ScheduleRetargetRuntimeResponse & { error?: string }) | null;
+  if (!res.ok || !body?.runtime)
+    throw new Error(body?.error || `Request failed (${res.status})`);
+  return body.runtime;
 }
 
 /**
@@ -269,6 +371,42 @@ export interface ScheduleHistoryEntry {
     /** The held summary revision the attempt was meant to reach. */
     generation: number;
     status: "inflight" | "failed";
+  };
+}
+
+/**
+ * The session inspector's Schedule back-link (`docs/schedules.md`, Web), from
+ * the session state's `startedBySchedule`. The name is the held summary's, or
+ * the id as data when none is held. The occurrence that started this session
+ * is the Schedule's `lastOccurrence` when that names this session; otherwise
+ * it is looked up in the per-Schedule history read, which `readsHistory`
+ * asks for (only for a held Schedule: a gone one has no history to read).
+ * `interrupted` is DERIVED, never stored or sent: that occurrence failed with
+ * exactly the interrupted-start reason. Any other failure, or no occurrence
+ * found, is the plain back-link.
+ */
+export function scheduleBacklinkOf(
+  sessionId: string,
+  scheduleId: string,
+  schedule: ScheduleSummary | undefined,
+  history: ScheduleHistoryEntry | undefined,
+): { name: string; interrupted: boolean; readsHistory: boolean } {
+  const last = schedule?.lastOccurrence;
+  const fromLast = last?.sessionId === sessionId ? last : undefined;
+  const readsHistory = schedule !== undefined && fromLast === undefined;
+  const started =
+    fromLast ??
+    (readsHistory && history
+      ? (dataOf(history.load) ?? undefined)?.find(
+          (item) => item.sessionId === sessionId,
+        )
+      : undefined);
+  return {
+    name: schedule?.name ?? scheduleId,
+    interrupted:
+      started?.state === "failed" &&
+      started.error === SCHEDULE_INTERRUPTED_START_REASON,
+    readsHistory,
   };
 }
 

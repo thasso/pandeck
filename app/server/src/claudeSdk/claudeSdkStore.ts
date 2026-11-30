@@ -22,7 +22,11 @@ import { CLAUDE_SDK_STORE_DIR } from "../sessionStorage.ts";
 import { ClaudeSdkSession } from "./ClaudeSdkSession.ts";
 import { buildRealClaudeSdkSeam, type ClaudeSdkSeam } from "./sdkSeam.ts";
 import { sessionRuntime } from "../session/runtimeInstance.ts";
-import { sessionStore, type SessionUsageTotals } from "../db/sessionStore.ts";
+import {
+  sessionStore,
+  type ScheduledSessionClaim,
+  type SessionUsageTotals,
+} from "../db/sessionStore.ts";
 import type { UsageCounters } from "../db/sessionEngineBinding.ts";
 import { sourceRequiresEnterprise } from "../sessionEnterprise.ts";
 import {
@@ -76,6 +80,13 @@ interface ClaudeAcquireOptions {
    * a live session with no row as the user's.
    */
   scope?: SessionScope;
+  /**
+   * A scheduled creation's claim (`sessionStore.claimScope`): admitted, then
+   * its complete row and link committed, before the session is registered.
+   */
+  scheduled?: ScheduledSessionClaim;
+  /** Creation only: the title of a session with neither binding nor record. */
+  title?: string;
 }
 
 /**
@@ -379,7 +390,7 @@ class ClaudeSdkSessionStore {
       : bound?.switched
         ? bound.providerSessionId
         : record?.providerSessionId;
-    const title = binding?.title ?? record?.title;
+    const title = binding ? binding.title : record ? record.title : opts.title;
     const session = new ClaudeSdkSession(id, {
       buildSessionState: this.requireStateBuilder(),
       seam: () => this.seam(),
@@ -434,6 +445,7 @@ class ClaudeSdkSessionStore {
       agentType: record?.agentType ?? opts.agentType ?? "workshop",
       ...(opts.scope ? { scope: opts.scope } : {}),
       ...(opts.requiresEnterprise ? { requiresEnterprise: true } : {}),
+      ...(opts.scheduled ? { scheduled: opts.scheduled } : {}),
     });
     // The active binding, a session's first, or the one a switch's commit
     // starts.

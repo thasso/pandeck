@@ -184,7 +184,13 @@ for (const bound of ["openai-compatible-0123456789ab", "default"]) {
       ...fixtureState(),
       models: options,
       session: { ...SESSION, model: options[bound === endpoint ? 0 : 1] },
-      messages: [{ role: "user", content: "already started" }],
+      messages: [
+        {
+          id: "m1",
+          role: "user",
+          blocks: [{ kind: "text", text: "already started" }],
+        },
+      ],
     } as unknown as UIState;
     const sessionHost = {
       ...host,
@@ -253,6 +259,164 @@ it("wires the center's approvals and questions to this connection", async () => 
   expect(seen.transcript?.onResolveApproval).toBe(actions.resolveApproval);
   seen.transcript?.onRespondToQuestion?.({ requestId: "q" } as never);
   expect(actions.respondToQuestion).toHaveBeenCalledWith({ requestId: "q" });
+});
+
+it("hands the transcript the host's model-list state and Project names for its cards", async () => {
+  const accountModelsState = { status: "loading" } as const;
+  const onRetryAccountModels = vi.fn();
+  const projectNames = { "proj-1": "Pandeck" };
+  const state = fixtureState();
+  await act(async () => {
+    root.render(
+      <PanelSessionChat
+        state={state}
+        actions={actions}
+        session={state.session ?? SESSION}
+        host={
+          {
+            ...host,
+            accountModelsState,
+            onRetryAccountModels,
+            projectNames,
+          } as unknown as SessionChatHost
+        }
+        visible
+        pinned={false}
+        draftStorageKey="test.panel-draft"
+        title="Title"
+        onOpenInMain={() => {}}
+      />,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const props = seen.transcript as unknown as Record<string, unknown>;
+  expect(props.accountModelsState).toBe(accountModelsState);
+  expect(props.onRetryAccountModels).toBe(onRetryAccountModels);
+  expect(props.projectNames).toBe(projectNames);
+});
+
+it("hands the transcript the host's agent library and Schedule opener for its cards", async () => {
+  const agentLibrary = { status: "loading" } as const;
+  const onOpenSchedule = vi.fn();
+  const state = fixtureState();
+  await act(async () => {
+    root.render(
+      <PanelSessionChat
+        state={state}
+        actions={actions}
+        session={state.session ?? SESSION}
+        host={
+          {
+            ...host,
+            agentLibrary,
+            onOpenSchedule,
+          } as unknown as SessionChatHost
+        }
+        visible
+        pinned={false}
+        draftStorageKey="test.panel-draft"
+        title="Title"
+        onOpenInMain={() => {}}
+      />,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const props = seen.transcript as unknown as Record<string, unknown>;
+  expect(props.agentLibrary).toBe(agentLibrary);
+  expect(props.onOpenSchedule).toBe(onOpenSchedule);
+});
+
+it("reports a shown new-session Schedule change card only while the panel is on screen", async () => {
+  const onScheduleChangeCardShown = vi.fn();
+  const scheduleCard = (targetKind: "newSession" | "session") => ({
+    id: `approval-${targetKind}`,
+    role: "assistant",
+    blocks: [
+      {
+        kind: "approval",
+        approval: {
+          renderKind: "approval",
+          id: `ap_${targetKind}`,
+          sessionId: "s1",
+          kind: "scheduleChange",
+          // Resolved history counts: its target line still names the Project.
+          status: "executed",
+          title: "Create a Schedule",
+          createdAt: 0,
+          body: {
+            kind: "scheduleChange",
+            items: [
+              {
+                rowId: "row_0",
+                operation: "create",
+                authority: "card",
+                after: {
+                  name: "Roadmap",
+                  target:
+                    targetKind === "newSession"
+                      ? {
+                          kind: "newSession",
+                          agentType: "assistant",
+                          projectId: "proj-1",
+                          runtime: {},
+                        }
+                      : { kind: "session", sessionId: "s2" },
+                },
+                nextOccurrences: [],
+              },
+            ],
+          },
+        },
+      },
+    ],
+  });
+  const renderPanel = (
+    messages: unknown[],
+    visible: boolean,
+  ): Promise<void> => {
+    const state = { ...fixtureState(), messages } as unknown as UIState;
+    return act(async () => {
+      root.render(
+        <PanelSessionChat
+          state={state}
+          actions={actions}
+          session={state.session ?? SESSION}
+          host={
+            {
+              ...host,
+              onScheduleChangeCardShown,
+            } as unknown as SessionChatHost
+          }
+          visible={visible}
+          pinned={false}
+          draftStorageKey="test.panel-draft"
+          title="Title"
+          onOpenInMain={() => {}}
+        />,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  };
+  const held = () =>
+    onScheduleChangeCardShown.mock.calls.reduce(
+      (count, [shown]) => count + (shown ? 1 : -1),
+      0,
+    );
+
+  // An other-session target names no Project and no definition.
+  await renderPanel([scheduleCard("session")], true);
+  expect(held()).toBe(0);
+  await renderPanel([scheduleCard("newSession")], true);
+  expect(held()).toBe(1);
+  // A hidden tab keeps its transcript but shows nobody the card.
+  await renderPanel([scheduleCard("newSession")], false);
+  expect(held()).toBe(0);
+  await renderPanel([scheduleCard("newSession")], true);
+  expect(held()).toBe(1);
+  // The card leaving the transcript releases it too.
+  await renderPanel([], true);
+  expect(held()).toBe(0);
+  expect(onScheduleChangeCardShown).toHaveBeenCalled();
 });
 
 it("sends a prompt to the session it shows and follows it", async () => {

@@ -141,6 +141,120 @@ describe("scheduleDraftPatch (R4)", () => {
   });
 });
 
+describe("scheduleDraftPatch for a new-session target (D11, F010)", () => {
+  const sonnetHigh = {
+    provider: "claude-sdk",
+    modelId: "sonnet",
+    thinkingLevel: "high",
+  } as const;
+  const pinned = { ...sonnetHigh, credentialProfileId: "work" } as const;
+  const definition = summary({
+    target: {
+      kind: "newSession",
+      agentType: "assistant",
+      agent: "reviewer",
+      projectId: "p1",
+      runtime: { thinkingLevel: "low", credentialProfileId: "work" },
+    },
+  });
+  const persona = summary({
+    target: {
+      kind: "newSession",
+      agentType: "assistant",
+      projectId: "p1",
+      runtime: pinned,
+    },
+  });
+  const toPersona = { agentType: "assistant", projectId: "p1" } as const;
+
+  // User decision 2026-11-29 (Task 1501, F010): definition→persona Save sends
+  // the ready runtime as shown, even untouched, replacing the earlier
+  // target-only save; the other transitions keep theirs.
+  it("definition→persona sends the ready read's runtime as shown, untouched, with no pin", () => {
+    expect(
+      scheduleDraftPatch(
+        definition,
+        {
+          prompt: definition.prompt,
+          timing: { kind: "daily", time: "11:00" },
+          newSessionTarget: toPersona,
+        },
+        sonnetHigh,
+      ),
+    ).toEqual({ newSessionTarget: toPersona, runtime: sonnetHigh });
+  });
+
+  it("definition→persona sends an authored runtime, even one equal to the read, pin included", () => {
+    expect(
+      scheduleDraftPatch(
+        definition,
+        { newSessionTarget: toPersona, runtime: sonnetHigh },
+        sonnetHigh,
+      ),
+    ).toEqual({ newSessionTarget: toPersona, runtime: sonnetHigh });
+    expect(
+      scheduleDraftPatch(
+        definition,
+        { newSessionTarget: toPersona, runtime: pinned },
+        sonnetHigh,
+      ),
+    ).toEqual({ newSessionTarget: toPersona, runtime: pinned });
+  });
+
+  it("definition→persona before the read answers sends no runtime", () => {
+    expect(
+      scheduleDraftPatch(
+        definition,
+        { newSessionTarget: toPersona },
+        undefined,
+      ),
+    ).toEqual({ newSessionTarget: toPersona });
+  });
+
+  it("the other transitions and an unchanged target send no untouched runtime", () => {
+    const toWriter = {
+      agentType: "assistant",
+      agent: "writer",
+      projectId: "p1",
+    } as const;
+    expect(
+      scheduleDraftPatch(
+        definition,
+        { newSessionTarget: toWriter },
+        definition.target.kind === "newSession"
+          ? definition.target.runtime
+          : undefined,
+      ),
+    ).toEqual({ newSessionTarget: toWriter });
+    expect(
+      scheduleDraftPatch(persona, { newSessionTarget: toWriter }, {}),
+    ).toEqual({ newSessionTarget: toWriter });
+    expect(
+      scheduleDraftPatch(
+        persona,
+        { newSessionTarget: { ...toPersona, taskId: "t1" } },
+        pinned,
+      ),
+    ).toEqual({ newSessionTarget: { ...toPersona, taskId: "t1" } });
+    expect(
+      scheduleDraftPatch(
+        definition,
+        {
+          prompt: "Another prompt",
+          newSessionTarget: {
+            agentType: "assistant",
+            agent: "reviewer",
+            projectId: "p1",
+          },
+        },
+        definition.target.kind === "newSession"
+          ? definition.target.runtime
+          : undefined,
+      ),
+    ).toEqual({ prompt: "Another prompt" });
+  });
+});
+
 describe("scheduleDraftTimingError (AC8)", () => {
   const spent = summary({
     doneAtMs: 5,

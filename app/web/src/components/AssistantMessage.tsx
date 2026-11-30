@@ -5,6 +5,7 @@ import {
   memo,
   useEffect,
   useState,
+  type ComponentProps,
   type ReactNode,
 } from "react";
 import { Bot, PackageCheck, Scissors } from "lucide-react";
@@ -100,7 +101,21 @@ export interface ChatToolCommentTarget {
   blockIndex: number;
 }
 
-interface Props {
+/**
+ * What a Schedule change card reads from the app beyond the card itself: the
+ * account/model list as its read stands, its retry, the agent library and the
+ * Project names. MessageList hands these only to a row drawing such a card, so
+ * a new list redraws that row and none around it.
+ */
+export type ScheduleCardHost = Pick<
+  ComponentProps<typeof import("./ApprovalCard.tsx").ApprovalCard>,
+  | "accountModelsState"
+  | "onRetryAccountModels"
+  | "agentLibrary"
+  | "projectNames"
+>;
+
+interface Props extends ScheduleCardHost {
   message: DisplayMessage;
   /** Visible provenance for a provider-initiated assistant turn. */
   originLabel?: string | undefined;
@@ -153,6 +168,8 @@ interface Props {
   /** Account/model combinations an editable approval card offers per row. */
   accountModels?:
     readonly import("@assistant/shared").AccountModelOption[] | undefined;
+  /** Open a Schedule an approval card wrote. */
+  onOpenSchedule?: ((id: string) => void) | undefined;
   /** Answer a `choosing-task` pull-request card's Task-disambiguation prompt. */
   onChoosePullRequestTask?:
     ((cardId: string, taskId: string | null) => void) | undefined;
@@ -476,6 +493,11 @@ export const AssistantMessage = memo(function AssistantMessage({
   approvalGrants,
   onRevokeApprovalGrant,
   accountModels,
+  accountModelsState,
+  onRetryAccountModels,
+  agentLibrary,
+  projectNames,
+  onOpenSchedule,
   onChoosePullRequestTask,
   onPullRequestCardAction,
   sessionBusy,
@@ -673,6 +695,11 @@ export const AssistantMessage = memo(function AssistantMessage({
             onRevokeGrant={onRevokeApprovalGrant}
             accountModels={accountModels}
             onOpenSession={onOpenSession}
+            accountModelsState={accountModelsState}
+            onRetryAccountModels={onRetryAccountModels}
+            agentLibrary={agentLibrary}
+            projectNames={projectNames}
+            onOpenSchedule={onOpenSchedule}
           />
         </Suspense>
       );

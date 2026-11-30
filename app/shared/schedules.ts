@@ -5,6 +5,8 @@
  * schedule clock arms with it, and the web and the agent tools preview with it.
  */
 import { clampInt } from "./memoryValidation.ts";
+import { isAgentType, type AgentType } from "./protocol.ts";
+import { isThinkingLevel, type ThinkingLevel } from "./thinkingLevels.ts";
 import {
   addDaysToDate,
   localDateOf,
@@ -67,20 +69,147 @@ export type ScheduleTimingInput = WithoutTimeZone<ScheduleTiming>;
 type WithoutTimeZone<T> = T extends unknown ? Omit<T, "timeZone"> : never;
 
 /**
- * Where an occurrence goes. Phase 1 targets an existing session only; the
- * new-session target ([Task-1501](pa://task/1501)) joins this union.
+ * The persona a new-session Schedule starts. Only `developer` is excluded by
+ * type; every other persona is left to the ordinary session-creation guard.
  */
-export type ScheduleTarget = { kind: "session"; sessionId: string };
+export type ScheduleNewSessionPersona = Exclude<AgentType, "developer">;
+
+/**
+ * A new-session Schedule's runtime. Each field is set only when it was chosen
+ * explicitly; for an agent-definition target an absent field is the
+ * definition's default, read at occurrence time.
+ */
+export interface ScheduleRuntimeOverrides {
+  /** Set together with `modelId`, or neither is. */
+  provider?: string;
+  modelId?: string;
+  thinkingLevel?: ThinkingLevel;
+  /** A pinned account; only the user sets one. Absent means Automatic. */
+  credentialProfileId?: string;
+}
+
+/** Each occurrence starts a fresh top-level user session. */
+export interface ScheduleNewSessionTarget {
+  kind: "newSession";
+  /** Equals the definition's persona when `agent` is set. */
+  agentType: ScheduleNewSessionPersona;
+  /** An agent definition's name. */
+  agent?: string;
+  projectId: string;
+  taskId?: string;
+  /** Without `agent`, `provider`, `modelId` and `thinkingLevel` are all set. */
+  runtime: ScheduleRuntimeOverrides;
+}
+
+/** Where an occurrence goes: an existing session, or a new one. */
+export type ScheduleTarget =
+  { kind: "session"; sessionId: string } | ScheduleNewSessionTarget;
+
+/** The existing session a target names; undefined for a new-session target. */
+export function scheduleTargetSessionId(
+  target: ScheduleTarget,
+): string | undefined {
+  return target.kind === "session" ? target.sessionId : undefined;
+}
+
+/** Refusal of a developer-persona new-session target, wherever it is checked. */
+export const SCHEDULE_DEVELOPER_TARGET_REFUSAL =
+  "New-session Schedules can't start developer sessions yet. For developer work, put the Schedule on an existing session.";
+
+/**
+ * The recorded reason of a new-session occurrence whose start ended before its
+ * opening prompt was durably admitted.
+ */
+export const SCHEDULE_INTERRUPTED_START_REASON =
+  "Interrupted while starting the new session. The scheduled prompt was not sent.";
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/**
+ * Why `runtime` is not a well-formed {@link ScheduleRuntimeOverrides}, or null.
+ * With `complete`, the model and effort must both be set (a persona target).
+ */
+function scheduleRuntimeShapeError(
+  runtime: unknown,
+  complete: boolean,
+): string | null {
+  if (typeof runtime !== "object" || runtime === null || Array.isArray(runtime))
+    return "target.runtime must be an object";
+  const value = runtime as Record<string, unknown>;
+  for (const key of ["provider", "modelId", "credentialProfileId"] as const)
+    if (value[key] !== undefined && !isNonEmptyString(value[key]))
+      return `target.runtime.${key} must be a non-empty string`;
+  if ((value.provider === undefined) !== (value.modelId === undefined))
+    return "target.runtime.provider and target.runtime.modelId must be set together";
+  if (
+    value.thinkingLevel !== undefined &&
+    !isThinkingLevel(value.thinkingLevel)
+  )
+    return "target.runtime.thinkingLevel must be a thinking level";
+  if (
+    complete &&
+    (value.provider === undefined || value.thinkingLevel === undefined)
+  )
+    return "target.runtime needs provider, modelId and thinkingLevel without target.agent";
+  return null;
+}
+
+/**
+ * Why `target` is not a well-formed {@link ScheduleTarget}, or null. Shape
+ * only: whether the session, persona, definition, Project, Task or model
+ * exists or may be used is decided where the target is used. A developer
+ * persona is refused here, with {@link SCHEDULE_DEVELOPER_TARGET_REFUSAL}.
+ */
+export function scheduleTargetShapeError(target: unknown): string | null {
+  if (typeof target !== "object" || target === null)
+    return "target must be an object";
+  const value = target as Record<string, unknown>;
+  if (value.kind === "session")
+    return isNonEmptyString(value.sessionId)
+      ? null
+      : "target.sessionId must be a non-empty string";
+  if (value.kind !== "newSession")
+    return "target.kind must be session or newSession";
+  if (typeof value.agentType !== "string" || !isAgentType(value.agentType))
+    return "target.agentType must be a persona";
+  if (value.agentType === "developer") return SCHEDULE_DEVELOPER_TARGET_REFUSAL;
+  if (value.agent !== undefined && !isNonEmptyString(value.agent))
+    return "target.agent must be a non-empty string";
+  if (!isNonEmptyString(value.projectId))
+    return "target.projectId must be a non-empty string";
+  if (value.taskId !== undefined && !isNonEmptyString(value.taskId))
+    return "target.taskId must be a non-empty string";
+  return scheduleRuntimeShapeError(value.runtime, value.agent === undefined);
+}
 
 /**
  * The fields a user edit may change, each only when the user changed it
  * (`updateSchedule`). The name, the zone and every authority field are not
- * among them.
+ * among them. `targetSessionId` applies to an existing-session Schedule,
+ * `newSessionTarget` and `runtime` to a new-session one; none switches the
+ * target's kind.
  */
 export interface ScheduleUserPatch {
   prompt?: string;
   timing?: ScheduleTimingInput;
   targetSessionId?: string;
+  newSessionTarget?: Pick<
+    ScheduleNewSessionTarget,
+    "agentType" | "agent" | "projectId" | "taskId"
+  >;
+  /** Replaces the whole runtime; an absent field is the agent's default. */
+  runtime?: ScheduleRuntimeOverrides;
+}
+
+/**
+ * `GET /api/schedules/{id}/retarget-runtime`: the runtime a target-only save
+ * of that new-session scope would store now (D11), derived by the save's own
+ * code under the Schedule's enterprise requirement. Nothing is written.
+ */
+export interface ScheduleRetargetRuntimeResponse {
+  runtime: ScheduleRuntimeOverrides;
 }
 
 /** Who created a Schedule, or who may change it without a card. */
@@ -129,6 +258,11 @@ export interface ScheduleSummary {
   controlledBy: ScheduleActor;
   /** Created by an agent without a card; counts toward its cardless limit. */
   cardless: boolean;
+  /**
+   * The sealed enterprise requirement: sessions this Schedule starts must run
+   * on an enterprise account. Read-only; once set it is never cleared.
+   */
+  requiresEnterprise?: true;
   /** The next instant the clock claims; absent while disabled or when none is left. */
   nextDueAtMs?: number;
   /** When the Schedule became `done`: it can produce nothing more and its last occurrence is terminal. */
@@ -455,7 +589,19 @@ function scheduleWallClock(atMs: number, timeZone: string) {
  */
 export function formatScheduleDue(dueAtMs: number, timeZone: string): string {
   const wall = scheduleWallClock(dueAtMs, timeZone);
-  return `${wall.weekday} ${wall.day} ${wall.month} ${wall.time}`;
+  return `${scheduleDateText(wall)} ${wall.time}`;
+}
+
+function scheduleDateText(wall: ReturnType<typeof scheduleWallClock>): string {
+  return `${wall.weekday} ${wall.day} ${wall.month}`;
+}
+
+/**
+ * The local date of `atMs` in `timeZone`, without the year, as a new-session
+ * occurrence's title shows it: `Mon 30 Nov`.
+ */
+export function formatScheduleDate(atMs: number, timeZone: string): string {
+  return scheduleDateText(scheduleWallClock(atMs, timeZone));
 }
 
 /**

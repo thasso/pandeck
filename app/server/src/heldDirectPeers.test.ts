@@ -522,6 +522,7 @@ const refusals: Array<{
     arrange: () => {
       vi.spyOn(agentSpawn, "resolveAgentRole").mockResolvedValue({
         role: { persona: "assistant", blob: "blob-1" } as never,
+        effort: "medium",
         listed: [],
       });
     },
@@ -532,6 +533,7 @@ const refusals: Array<{
     arrange: () => {
       vi.spyOn(agentSpawn, "resolveAgentRole").mockResolvedValue({
         role: { persona: "developer", blob: "blob-1" } as never,
+        effort: "medium",
         listed: [
           {
             spec: "terra",
@@ -568,6 +570,7 @@ test.each(refusals)(
 test("an allowed agent child starts; a body-only edit does not refuse it", async () => {
   vi.spyOn(agentSpawn, "resolveAgentRole").mockResolvedValue({
     role: { persona: "developer", body: "edited", blob: "blob-1" } as never,
+    effort: "medium",
     listed: [
       {
         spec: "terra",
@@ -675,6 +678,7 @@ test("an account disabled while discovery is awaited refuses the child", async (
 
 const ALLOWED_ROLE = {
   role: { persona: "developer", blob: "blob-1" } as never,
+  effort: "medium" as const,
   listed: [
     {
       spec: "terra",

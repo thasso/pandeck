@@ -20,6 +20,30 @@ export function approvalCardsOf(
 }
 
 /**
+ * Whether these messages draw a Schedule change card with a new-session target
+ * on either side of a row, pending or resolved. Such a card names the target's
+ * Project and reads the agent definition's runtime defaults, so a chat showing
+ * one holds those two lists (`broadcastTopics.ts`). An other-session target
+ * reads neither.
+ */
+export function newSessionScheduleCardShown(
+  messages: readonly DisplayMessage[],
+): boolean {
+  return messages.some((message) =>
+    message.blocks.some(
+      (block) =>
+        block.kind === "approval" &&
+        block.approval.body.kind === "scheduleChange" &&
+        block.approval.body.items.some(
+          (item) =>
+            item.after.target.kind === "newSession" ||
+            item.before?.target.kind === "newSession",
+        ),
+    ),
+  );
+}
+
+/**
  * The cards still waiting on the user, oldest first: what the strip names. A
  * card a session grant already covers (`autoApproved`) is pending only until
  * the session's next idle edge runs it, so it waits on nobody.

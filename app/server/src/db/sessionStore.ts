@@ -52,6 +52,7 @@ import {
   type ActiveBindingFields,
   type UsageCounters,
 } from "./sessionEngineBinding.ts";
+import { addLink } from "./links.ts";
 import { touchSessionRows } from "./sessionListChanges.ts";
 import { withChangeSet } from "./changeSet.ts";
 
@@ -1788,9 +1789,14 @@ function claimScope(input: {
   agentType: AgentType;
   scope?: SessionScope;
   requiresEnterprise?: boolean;
+  scheduled?: ScheduledSessionClaim;
 }): void {
   const scope = input.scope ?? DEFAULT_SESSION_SCOPE;
   const prev = rawRow(input.id);
+  if (input.scheduled) {
+    claimScheduled(input, input.scheduled, prev !== undefined);
+    return;
+  }
   if (prev) {
     const stored = sessionScopeOrFailClosed(prev.scope);
     if (stored !== scope)
@@ -1815,6 +1821,79 @@ function claimScope(input: {
     throw new Error(
       `Session ${input.id} could not be persisted as ${scope}; refusing to register it live.`,
     );
+}
+
+/**
+ * What a scheduled new session (`docs/schedules.md` "New sessions") commits
+ * when it is claimed: the occurrence's admission, then its complete row and
+ * its `scheduled_by` link in one transaction, before anything live sees it.
+ */
+export interface ScheduledSessionClaim {
+  /**
+   * Runs first, synchronously and outside any transaction (it writes through
+   * a change set): marks the occurrence attempted and THROWS when it is no
+   * longer claimed, so a lost claim writes nothing for the session.
+   */
+  admit(): void;
+  /** The occurrence this session is started by. */
+  link: { scheduleId: string; occurrenceId: string };
+  /** The row fields the creation already knows, written whole. */
+  row: {
+    title: string;
+    provider: string;
+    model: string;
+    thinkingLevel: string;
+    credentialProfileId: string;
+    requiresEnterprise?: boolean;
+    mode?: SessionMode;
+    peerTurnCap?: number;
+  };
+}
+
+/**
+ * {@link claimScope} for a scheduled creation: a fresh id only, the admission
+ * first, then one throwing transaction for the row and the link, so a failure
+ * of either leaves neither and the caller registers nothing.
+ */
+function claimScheduled(
+  input: { id: string; harness: Harness; agentType: AgentType },
+  scheduled: ScheduledSessionClaim,
+  exists: boolean,
+): void {
+  if (exists)
+    throw new Error(
+      `Session ${input.id} already exists; a scheduled session is always new.`,
+    );
+  scheduled.admit();
+  inDbTransaction(() => {
+    const { row, link } = scheduled;
+    const stored = upsert({
+      id: input.id,
+      harness: input.harness,
+      agentType: input.agentType,
+      scope: DEFAULT_SESSION_SCOPE,
+      title: row.title,
+      provider: row.provider,
+      model: row.model,
+      thinkingLevel: row.thinkingLevel,
+      credentialProfileId: row.credentialProfileId,
+      ...(row.requiresEnterprise ? { requiresEnterprise: true } : {}),
+      ...(row.mode !== undefined ? { mode: row.mode } : {}),
+      ...(row.peerTurnCap !== undefined
+        ? { peerTurnCap: row.peerTurnCap }
+        : {}),
+    });
+    if (!stored)
+      throw new Error(
+        `Session ${input.id} could not be persisted; refusing to register it live.`,
+      );
+    addLink(
+      { type: "session", id: input.id },
+      "scheduled_by",
+      { type: "schedule", id: link.scheduleId },
+      { metadata: { occurrenceId: link.occurrenceId } },
+    );
+  });
 }
 
 /**

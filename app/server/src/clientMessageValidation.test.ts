@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
+import { SCHEDULE_DEVELOPER_TARGET_REFUSAL } from "@assistant/shared/schedules";
 import {
   type MessageFieldSpecs,
   validateClientMessage,
@@ -232,6 +233,67 @@ test("updateSchedule takes only the user's editable fields, never authority or a
     reason(updateSchedule({ targetSessionId: "" })),
     "patch.targetSessionId must be a non-empty string",
   );
+});
+
+test("updateSchedule takes a new-session target and runtime, strictly shaped", () => {
+  const target = { agentType: "assistant", agent: "roadmap", projectId: "p" };
+  const runtime = {
+    provider: "claude-sdk",
+    modelId: "opus",
+    thinkingLevel: "high",
+    credentialProfileId: "acct",
+  };
+  for (const patch of [
+    { newSessionTarget: target },
+    { newSessionTarget: { ...target, taskId: "t" }, runtime },
+    { newSessionTarget: { agentType: "assistant", projectId: "p" } },
+    { runtime: {} },
+    { runtime: { thinkingLevel: "low" } },
+    { prompt: "p", runtime },
+  ])
+    assert.equal(updateSchedule(patch).ok, true, JSON.stringify(patch));
+  const refused: [unknown, string][] = [
+    [{ runtime: [] }, "patch.runtime must be an object"],
+    [
+      { runtime: { accountId: "a" } },
+      "patch.runtime.accountId is not editable",
+    ],
+    [
+      { runtime: { provider: "claude-sdk" } },
+      "target.runtime.provider and target.runtime.modelId must be set together",
+    ],
+    [
+      { runtime: { thinkingLevel: "max!" } },
+      "target.runtime.thinkingLevel must be a thinking level",
+    ],
+    [
+      { runtime: { credentialProfileId: "" } },
+      "target.runtime.credentialProfileId must be a non-empty string",
+    ],
+    [{ newSessionTarget: "x" }, "patch.newSessionTarget must be an object"],
+    [
+      { newSessionTarget: { ...target, kind: "session" } },
+      "patch.newSessionTarget.kind is not editable",
+    ],
+    [
+      { newSessionTarget: { ...target, runtime: {} } },
+      "patch.newSessionTarget.runtime is not editable",
+    ],
+    [
+      { newSessionTarget: { ...target, agentType: "developer" } },
+      SCHEDULE_DEVELOPER_TARGET_REFUSAL,
+    ],
+    [
+      { newSessionTarget: { agentType: "assistant" } },
+      "target.projectId must be a non-empty string",
+    ],
+    [
+      { targetSessionId: "s", runtime: {} },
+      "patch.targetSessionId is not editable",
+    ],
+  ];
+  for (const [patch, expected] of refused)
+    assert.equal(reason(updateSchedule(patch)), expected);
 });
 
 test("updateSchedule timings carry exactly their kind's keys", () => {

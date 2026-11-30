@@ -219,6 +219,8 @@ import {
   stopScheduleClock,
 } from "./schedules/scheduleClock.ts";
 import { recoverScheduledPromptsOnBoot } from "./schedules/scheduledPrompts.ts";
+import { startScheduledSession } from "./schedules/scheduledSessions.ts";
+import { answerScheduleRetargetRuntime } from "./schedules/scheduleUserCommands.ts";
 import {
   startOpenAiResetAutoRedeemSweep,
   stopOpenAiResetAutoRedeemSweep,
@@ -1092,6 +1094,29 @@ async function handleRequest(
       res.writeHead(400, corsJsonHeaders(req));
       res.end(JSON.stringify({ error: errorText(err) }));
     }
+    return;
+  }
+
+  // The D11 preview a new-session Schedule's detail page shows before a
+  // target-only save (`docs/schedules.md`, Web).
+  const retarget = requestUrl.pathname.match(
+    /^\/api\/schedules\/([A-Za-z0-9_-]+)\/retarget-runtime$/,
+  );
+  if (retarget) {
+    if (req.method !== "GET") {
+      res.writeHead(405, corsJsonHeaders(req));
+      res.end(JSON.stringify({ error: "Method not allowed" }));
+      return;
+    }
+    const answer = await answerScheduleRetargetRuntime(
+      retarget[1]!,
+      requestUrl.searchParams,
+    );
+    res.writeHead(answer.status, {
+      ...corsJsonHeaders(req),
+      "cache-control": "no-store",
+    });
+    res.end(JSON.stringify(answer.body));
     return;
   }
 
@@ -2350,7 +2375,11 @@ server.listen(PORT, HOST, () => {
   // also deletes Schedules whose target session was deleted while down. Each
   // claim wakes its target's scheduled prompts lane.
   bootStep("schedule clock", () =>
-    startScheduleClock({ claimed: (target) => offerDelivery(target) }),
+    startScheduleClock({
+      claimed: (target) => offerDelivery(target),
+      // Only a claim made while running starts a session; boot never does.
+      claimedNewSession: (occurrence) => void startScheduledSession(occurrence),
+    }),
   );
   // After recovery and the idle wiring: children that waited for a slot across
   // the restart start as the surviving work allows.

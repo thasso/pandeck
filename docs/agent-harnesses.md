@@ -320,6 +320,12 @@ Four layers, each depending only on the ones below it:
    - `harnesses/availability.ts` says whether an existing session may be opened
      now (`existingSessionRefusal`): a Claude session waits on the Claude SDK
      setting, a pi session on its persona's availability.
+   - `harnesses/runtimeSession.ts` (`runtimeSessionSpec`) turns a runtime a
+     caller resolved as harness, provider and model id into the engine's
+     `NewSession`: Claude under a freshly minted id and its model id, pi on the
+     model handle its account resolves (none when the account cannot run it). A
+     scheduled new session builds its creation this way and reports a missing
+     model itself.
    - `harnesses/handoffSession.ts` (`handoffEngine`) is what a review handoff
      asks of the engine it opens a new session on: whether the persona needs the
      existing-session guard, and the account and model checks before

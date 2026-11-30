@@ -29,8 +29,10 @@ export const clock = { now: NOV25_0800 };
 let sequence = 0;
 const seeded: string[] = [];
 
-/** A user-scope session. */
-export function seedSession(): string {
+/** A user-scope session, enterprise-only when asked. */
+export function seedSession(
+  opts: { requiresEnterprise?: boolean } = {},
+): string {
   const id = `schedule-tools-${sequence++}`;
   sessionStore.upsert({
     id,
@@ -38,6 +40,7 @@ export function seedSession(): string {
     agentType: "developer",
     title: id,
     scope: "user",
+    ...(opts.requiresEnterprise ? { requiresEnterprise: true } : {}),
   });
   seeded.push(id);
   return id;

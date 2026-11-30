@@ -32,7 +32,10 @@ import {
   type ScheduleOccurrenceRecord,
 } from "../db/scheduleStore.ts";
 import { errorText } from "../errors.ts";
-import type { ScheduleSettings } from "@assistant/shared/schedules";
+import {
+  scheduleTargetSessionId,
+  type ScheduleSettings,
+} from "@assistant/shared/schedules";
 
 const MINUTE_MS = 60_000;
 /** The longest the timer waits before it reads the wall clock again. */
@@ -78,6 +81,12 @@ interface ScheduleClockOptions {
     targetSessionId: string,
     occurrence: ScheduleOccurrenceRecord,
   ) => void;
+  /**
+   * The same, for a new-session occurrence: there is no session to wake, so
+   * production starts one (`startScheduledSession`). Never called at boot
+   * for a claim made before it.
+   */
+  claimedNewSession?: (occurrence: ScheduleOccurrenceRecord) => void;
 }
 
 export interface ScheduleClock {
@@ -118,6 +127,7 @@ export function createScheduleClock(
   const now = options.now ?? Date.now;
   const timers = options.timers ?? productionTimers;
   const claimed = options.claimed ?? (() => {});
+  const claimedNewSession = options.claimedNewSession ?? (() => {});
 
   let running = false;
   let ticking = false;
@@ -128,8 +138,11 @@ export function createScheduleClock(
   let unsubscribe: Array<() => void> = [];
 
   function claimedNow(occurrence: ScheduleOccurrenceRecord): void {
+    // A new-session occurrence has no existing session to wake: it starts one.
+    const targetSessionId = scheduleTargetSessionId(occurrence.target);
     try {
-      claimed(occurrence.target.sessionId, occurrence);
+      if (targetSessionId === undefined) claimedNewSession(occurrence);
+      else claimed(targetSessionId, occurrence);
     } catch (err) {
       warn(`the claimed hook for ${occurrence.id} failed`, err);
     }
@@ -247,7 +260,7 @@ let production: ScheduleClock | undefined;
  * wakes the target's delivery for every occurrence claimed while it runs.
  */
 export function startScheduleClock(
-  options: Pick<ScheduleClockOptions, "claimed"> = {},
+  options: Pick<ScheduleClockOptions, "claimed" | "claimedNewSession"> = {},
 ): void {
   production ??= createScheduleClock(options);
   production.start();

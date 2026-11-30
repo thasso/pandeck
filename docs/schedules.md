@@ -4,7 +4,7 @@ A Schedule sends a prompt at a wall-clock time, once or repeating, either into
 an existing session or as the first prompt of a new session. The user and agents
 both create them; the user sees and controls every one.
 
-This contract was agreed on 2026-11-25 ([Task-1498](pa://task/1498)). Phase 1 is
+This contract was agreed on 2026-11-25 ([Task-1498](pa://task/1498)). Phase 3 is
 being built ([Implemented so far](#implemented-so-far)); the phases at the end
 say what lands when. The motivating stories:
 
@@ -97,8 +97,16 @@ account (a pinned profile or automatic) and effort.
   Account resolution at occurrence time and session admission enforce it, even
   when the proposing session has since been deleted. A user-authored Schedule
   requires enterprise only when the user sets it.
+- **A pinned account is exact.** If it is disabled, removed, stops offering the
+  model or effort, or is not enterprise where required, at any point before the
+  opening prompt is appended, the occurrence fails with that reason. It never
+  moves to another account. With Automatic, the opening may move off a disabled
+  account to another eligible one for the same model, as any turn does, never to
+  a degraded pick or another model or provider.
 - Title: "<Schedule name> — <local date>", e.g. "Roadmap update — Mon 30 Nov".
-  The session and the Schedule are joined by a `links` edge.
+  The session and the Schedule are joined by a `links` edge. Deleting the
+  session removes only that edge: the Schedule, its occurrences and the session
+  id they recorded stay as history.
 - A linked Task being completed or archived does not affect the Schedule. The
   detail view shows the Task's state.
 
@@ -192,16 +200,28 @@ error.
 - **What keeps it `claimed`.** A running turn, a Stop, a pending runtime
   selection that cannot apply, and a session that cannot be acquired right now
   are holds: the occurrence stays owed and is offered again on the next wake.
+  Before a new session's opening prompt is admitted, only a running turn and a
+  Stop are holds; a pending runtime selection that cannot apply and a session
+  that cannot be acquired fail the occurrence with their concrete reason. No
+  hold survives a restart for a new-session occurrence: recovery records it as
+  an interrupted start.
 - **What makes it `failed`.** A new session that cannot be created (agent
-  definition gone, pinned account unavailable, enterprise requirement unmet);
-  any other refusal or error before the append for an existing session (the
-  bound account no longer offers the model, an unmet enterprise requirement, an
-  unavailable checkout), recorded with its concrete reason; or delivery whose
-  outcome is unknown (below). A runtime that returns without admitting the
-  prompt, with no hold, is a refusal before the append, recorded as
+  definition gone, pinned account unavailable, enterprise requirement unmet); a
+  new session whose start was interrupted: the process died, or creating or
+  initializing the session failed, before its opening prompt was durably
+  admitted, recorded as
+  `Interrupted while starting the new session. The scheduled prompt was not sent.`
+  (a Project or Task deleted before its opening prompt is durably admitted, at
+  any point from creation through the lane's final admission check, keeps its
+  own reason; a done or archived Task still counts); any other refusal or error
+  before the append for an existing session (the bound account no longer offers
+  the model, an unmet enterprise requirement, an unavailable checkout), recorded
+  with its concrete reason; or delivery whose outcome is unknown (below). A
+  runtime that returns without admitting the prompt, with no hold, is a refusal
+  before the append, recorded as
   `delivery failed: the target runtime returned without admitting the scheduled prompt`.
-  Only the four holds above keep an occurrence `claimed`; a recorded reason is
-  at most 500 characters. A failed occurrence is never retried, and its Schedule
+  Only the holds above keep an occurrence `claimed`; a recorded reason is at
+  most 500 characters. A failed occurrence is never retried, and its Schedule
   needs attention.
 
 ### Admission and crash safety
@@ -215,7 +235,9 @@ transcript — not that the session exists, and not that the turn finished.
 - **Final admission check.** The lane rechecks that the occurrence is still
   `claimed` at the last no-await admission boundary, through the lane's
   late-admission guard. A supersede, withdrawal or Stop that commits before that
-  point prevents the append. After the append nothing retracts it: disabling the
+  point prevents the append. For a new-session opening the same check confirms
+  its Project and Task still exist, so a deletion during any earlier await fails
+  it with its own reason. After the append nothing retracts it: disabling the
   Schedule does not stop that turn, and a bookkeeping failure after the append
   never stops it either. If the `delivered` settle at the append rolls back, the
   lane retries it once, right after the turn's receipt, while the occurrence is
@@ -226,17 +248,22 @@ transcript — not that the session exists, and not that the turn finished.
   may have tried before, the server looks for the admission key in the target's
   canonical transcript, as peer-prompt recovery does. It reads complete records
   only; a corrupt or torn record that holds the key makes the outcome unknown.
-  Found: the occurrence is `delivered` or `started`. Absent: retry. Unreadable:
-  the outcome is unknown, never proof of absence, so the occurrence is `failed`
-  with "delivery uncertain" and the Schedule needs attention. It is never sent
-  twice.
-- **New sessions.** Creation is keyed to the occurrence on both harnesses. The
-  Claude harness accepts a supplied session id; pi mints its own. So the
-  occurrence is recorded on the session (its Schedule link, written when the
-  session row is created), and recovery finds the session by that key. A session
-  found without its opening prompt gets the prompt through the same keyed
-  append, rather than a second session being started. Phase 3 picks the creation
-  seam.
+  Found: the occurrence is `delivered` or `started`. Absent: an existing-session
+  occurrence is retried. A new-session occurrence whose start was interrupted is
+  never retried or resumed: recovery does not open, initialize or re-create its
+  session; found, it is `started`; absent, or with no session linked, it is
+  `failed` as an interrupted start. This rule is about an interrupted start and
+  a restart: within one healthy process, an opening held by a running turn or a
+  Stop is offered again when that hold ends. Unreadable: the outcome is unknown,
+  never proof of absence, so the occurrence is `failed` with "delivery
+  uncertain" and the Schedule needs attention. It is never sent twice.
+- **New sessions.** Creation is keyed to the occurrence on both harnesses: the
+  session row and its Schedule link are written in one transaction, and recovery
+  finds the session by that key. The Claude harness accepts a supplied session
+  id; pi mints its own. A new-session occurrence whose opening prompt was not
+  durably admitted is `failed`. Its session is kept and linked; it may not open,
+  and can be deleted. It is never initialized again, its opening prompt is never
+  sent, and no second session is started.
 
 ### Overlap
 
@@ -301,7 +328,12 @@ prompt:
 > Europe/Berlin
 
 For a new-session target the header also links the session the previous
-occurrence started, so the agent can read it with `session_read`.
+occurrence started, so the agent can read it with `session_read`:
+`… Europe/Berlin · previous session pa://session/<id>`. Like the rest of the
+header it is model-only, never in the durable prompt, and it is left out when no
+earlier occurrence started a session. The opening prompt also carries the
+context attachments of the target's Project and Task, as any session's first
+turn does.
 
 ## Who may change what
 
@@ -409,14 +441,15 @@ compaction the session that wrote it may no longer know why ("check CI for PR
 
 ## Web
 
-- **Schedules page** (`/schedules`, a nav item): name, target, timing, next
-  occurrence, last occurrence with its session, creator, on/off, delete, the
-  Done filter and Pause all. Active and Done are exclusive filters: a disabled
-  Schedule that is not `done` stays under Active and shows Off. While paused the
-  page shows the note "Paused. No new occurrences are claimed: due times are
-  recorded as missed and do not catch up on resume. An occurrence already
-  claimed, including one that fell due just before pausing, may still be
-  delivered."
+- **Schedules page** (`/schedules`, a nav item): name, target (for a new-session
+  target the line "New session · {agent | persona display name} · {Project}{ ·
+  Task-N}"), timing, next occurrence, last occurrence with its session, creator,
+  on/off, delete, the Done filter and Pause all. Active and Done are exclusive
+  filters: a disabled Schedule that is not `done` stays under Active and shows
+  Off. While paused the page shows the note "Paused. No new occurrences are
+  claimed: due times are recorded as missed and do not catch up on resume. An
+  occurrence already claimed, including one that fell due just before pausing,
+  may still be delivered."
 - **Needs-attention count** on the nav item: the literal number of Schedules
   whose last occurrence `failed`, `done` and disabled ones included. There is no
   acknowledge action; deleting the Schedule or a later last occurrence clears
@@ -424,9 +457,97 @@ compaction the session that wrote it may no longer know why ("check CI for PR
 - **Detail** (`/schedules/:id`): editable prompt, timing and target, the
   new-session runtime, the next three occurrences, history (the 50 newest). The
   zone is read-only and shown by name ("Time zone"); every instant the detail
-  shows names it through `formatScheduleInstant`.
+  shows names it through `formatScheduleInstant`. A new-session Schedule gets a
+  Target section (Agent, Project, Task) and a Runtime section instead of the
+  session picker, and no kind switch:
+  - Agent offers the server's personas minus developer, then the agent
+    definitions whose persona is not developer. Project is required. Task offers
+    "No Task", the chosen Project's open Tasks, and the Schedule's current Task
+    whatever its state, so a done or archived Task stays shown and selected.
+    This open-only list is a presentation choice: the server still accepts any
+    existing Task of the Project. Picking another Project clears the Task.
+  - The Runtime section is the shared `RuntimeEditor` (`components/common/`),
+    also the spawn card's model and effort controls. Its model list offers
+    Automatic first, then each account's models: an Automatic pick drops a pin,
+    an account's model pins it. For a definition target an unset field shows
+    "Agent default ({value})" marked "from {agent}", a set one "set here", plus
+    "not in {agent}'s models" when the definition does not list it, and "Use
+    agent default" clears it (the model with its pin). A selected model no
+    account offers stays shown by its stored id, never offered. A list still
+    loading says so rather than "No models available"; a failed read shows on
+    the section with Retry. The list arrives as one `LoadState` whose data is
+    the app's account-model array; Retry is a separate callback.
+  - D11 shows exactly what is saved: definition → definition and persona →
+    persona keep the runtime and its pin, persona → definition resets every
+    field to the agent default, and definition → persona shows what a
+    target-only save would store, without a pin. That runtime comes from
+    `GET /api/schedules/{id}/retarget-runtime?agentType=&projectId=[&taskId=]`
+    (`ScheduleRetargetRuntimeResponse`; 400 for a malformed scope, 422 with the
+    save's refusal text), which runs the save's own derivation and runnability
+    check under the stored enterprise requirement and writes nothing. The page
+    reads it keyed by Schedule, scope, `updatedAtMs` and requirement, reads it
+    again when the agent library or the account models change, shows Loading or
+    the refusal with Retry, and keeps Save disabled until the answer is ready.
+    Save sends `newSessionTarget` only when the agent, Project or Task changed
+    and `runtime` only when the user edited it, except definition → persona: its
+    Save always sends the runtime shown, the user's edit or else the ready
+    answer, with its pin or none (Automatic), even when Runtime was not touched
+    (user decision 2026-11-29). The server checks it as any explicit runtime
+    (model offered, effort supported, enterprise requirement, pin) and refuses
+    one no longer valid rather than deriving another, so a configuration change
+    between the read and the write never stores a model the user did not see.
+    The page then shows the persisted target from the saved Schedule, never the
+    preview.
+  - Refusals, the developer-target refusal and the stale-kind refusal included,
+    render on the page as "Couldn't save: {reason}", keeping the draft.
+- **Schedule change card** (`components/ScheduleChangeApprovalBody.tsx`, inside
+  `ApprovalCard`): one region per row, named by the Schedule, with its operation
+  (Create, Change, Switch on, Switch off, Delete), its target (the new-session
+  line, or the target session's title; "Deleted session" when it is gone) and
+  its next three occurrences. An update lists each field it sets, plus each
+  edited one, as Name, Prompt, Timing or Target with the old value struck and
+  the new one beside it. While the card is pending, create and update rows edit
+  the prompt, the timing (`ScheduleTimingFields` with ids namespaced per row)
+  and, for a new-session target, the runtime through the same `RuntimeEditor`; a
+  new-session row always shows one runtime line (model · effort · account,
+  "Automatic" without a pin), "Requires enterprise" shows when the card's source
+  requires it. Nothing edits kind, Agent, Project or Task, and no row is
+  skipped. A definition's default and listed models come from the agent library,
+  so clearing an override shows the real default and a newly picked model is
+  judged against the definition; until the library holds the definition, the
+  row's `runtimePreview` stands in for the fields it did not override. Approve
+  sends `ScheduleChangeResolutionEdits` with only the groups the user set: an
+  untouched card sends none, a timing carries no zone, and a runtime is the
+  whole replacement. Edits survive a refused approval, which keeps the card
+  pending with its reason. Once resolved the card is read-only: each written
+  Schedule's name links to its detail, and a row's own failure shows verbatim in
+  that row.
+  - In a chat (main pane or side panel) the card gets the app's model-list read
+    as a `LoadState` with its retry, the agent library, Project names and the
+    Schedule opener through `SessionChatHost` → `MessageList` →
+    `AssistantMessage`. `MessageList` hands these only to a row that draws a
+    Schedule change card, and the Project names are keyed on their content, so a
+    new list redraws that row alone and an unchanged one redraws nothing.
+  - A chat on screen that draws a card with a new-session target, pending or
+    resolved, reports it to the app (`SessionChat`'s
+    `onScheduleChangeCardShown`; a hidden panel tab reports nothing). While any
+    does, the main connection holds `projects` and `agents`
+    (`scheduleChangeCardVisible` in `lib/broadcastTopics.ts`): the target line
+    names the Project, and the runtime preview does not carry the definition's
+    defaults or model list. An other-session target holds neither.
 - **Session inspector:** the session's Schedules with an on/off switch each. A
-  session a Schedule started links back to it.
+  session a Schedule started leads its Details with "Started by Schedule
+  {name}", the name linked to the detail (the Schedule's id when no summary is
+  held). Its source is the session state's `startedBySchedule: { scheduleId }`,
+  read from the `scheduled_by` link on every state build and never stored on the
+  session row; `SessionListItem` does not carry it. The line reads "Started by
+  Schedule {name} · interrupted" only when the occurrence whose `sessionId` is
+  this session is `failed` with exactly the interrupted-start reason. That
+  occurrence is the Schedule's `lastOccurrence` when it names this session;
+  otherwise the inspector holds the Schedule's history read open, shared with an
+  open detail page (the last holder to close it drops it). No interrupted flag
+  is stored or sent; any other failure, or no matching occurrence, keeps the
+  plain line.
 - **Session header:** a chip with the next occurrence of the earliest enabled
   repeating Schedule targeting the session, linked to its detail; a `once`, a
   disabled or a `done` Schedule shows none.
@@ -458,14 +579,23 @@ The user's commands each carry a `requestId`. `updateSchedule` and
 `scheduleSaved {item, revision, requestId}` before `mutationSettled`, a no-op
 on/off included; `deleteSchedule` settles through `mutationSettled`, and the
 tombstone event follows. A refusal is an error naming the Schedule (target
-`{type: "schedule", id}`) and never settles. `setSchedulesPaused` merges
-`paused` into the current stored Schedules section in the same synchronous step
-that starts the save, so a grace window or limit saved meanwhile survives, and
-settles only once that save has completed; a failed save is an error stamped
-with the request alone, since a `{type: "schedule"}` target without an id names
-the list failure. `getScheduleHistory` answers `scheduleHistory` with the 50
-newest occurrences and the Schedule's revision, read in one step; `items: null`
-once the Schedule is gone, `error` for a failed read.
+`{type: "schedule", id}`) and never settles. On a new-session Schedule,
+`updateSchedule` also takes `newSessionTarget` (persona or definition, Project,
+Task; never a kind) and `runtime`, which replaces the whole runtime and may pin
+an account. It validates them first, which awaits; then, on the re-read
+Schedule, it re-validates once if the enterprise requirement rose meanwhile, and
+checks and writes in one synchronous step. The user's edit never captures or
+clears the requirement. `setSchedulesPaused` merges `paused` into the current
+stored Schedules section in the same synchronous step that starts the save, so a
+grace window or limit saved meanwhile survives, and settles only once that save
+has completed; a failed save is an error stamped with the request alone, since a
+`{type: "schedule"}` target without an id names the list failure.
+`getScheduleHistory` answers `scheduleHistory` with the 50 newest occurrences
+and the Schedule's revision, read in one step; `items: null` once the Schedule
+is gone, `error` for a failed read. The detail page's one HTTP read,
+`GET /api/schedules/{id}/retarget-runtime` behind the `/api/` token and origin
+gate (`answerScheduleRetargetRuntime`), answers the definition → persona runtime
+a target-only save would store (Web, D11); no WebSocket message carries it.
 
 ### Implemented so far
 
@@ -649,6 +779,97 @@ section, the header chip, the transcript label and their state:
   the host's stable `onOpenSchedule`; a modified click is left to the browser.
   The assistant reply's origin badge shows the same text unlinked.
 
+Phase 3 ([Task-1501](pa://task/1501)), in progress:
+
+- The new-session target in the shared model (`ScheduleNewSessionTarget` in
+  `app/shared/schedules.ts`): a persona other than `developer`, or an agent
+  definition, a Project, an optional Task, and runtime overrides, each field set
+  only when chosen. `scheduleTargetShapeError` checks the shape of either kind,
+  refusing a developer persona with the shared refusal text;
+  `formatScheduleDate` gives the date of a new session's title.
+- Migration `0109_schedule_new_session.sql`: the new-session target's columns on
+  `schedules` and `schedule_occurrences` (persona, agent, Project, Task, and the
+  runtime overrides as JSON), the sealed `requires_enterprise` flag on both, and
+  an occurrence's `previous_session_id`. Existing rows read as existing-session
+  targets. A claim freezes the target, its overrides and the requirement into
+  the occurrence. Deleting a session deletes only the Schedules that target it
+  as an existing session.
+- The enterprise requirement is sealed: `schedule_manage` reads the calling
+  session's requirement once per call, before any row, and ORs it into every
+  create and every prompt or target change. No write clears it, a user edit or a
+  target change included.
+- A claimed new-session occurrence freezes `previous_session_id`: the session
+  the newest earlier `started` occurrence of the same Schedule started. Failed
+  and missed occurrences are skipped. Migration `0110_schedule_last_started.sql`
+  keeps that session and its due time on the Schedule
+  (`last_started_session_id`, `last_started_due_at_ms`), moved forward whenever
+  an occurrence ends `started`, so pruning history never loses it; existing
+  Schedules are backfilled from their retained history. A claim first ends the
+  earlier `claimed` occurrence it supersedes, by its admission evidence, and
+  only then freezes the link, so an opening admitted just before is the one
+  linked.
+- The store records the session a new-session occurrence started
+  (`attachOccurrenceSession`, only while it is `claimed`, never replacing
+  another session). Before that, a `session —scheduled_by→ schedule` link whose
+  metadata names the occurrence identifies it (`linkedSessionForOccurrence`).
+  Admission evidence that ends an attempted new-session occurrence settles it
+  `started`, not `delivered`.
+- The owed queries match a new-session opening by its started session, but only
+  for a caller that holds that opening in its process
+  (`schedules/scheduledOpenings.ts`).
+- The clock's claim of a new-session occurrence starts its session in that
+  process (`startScheduledSession`, `schedules/scheduledSessions.ts`): resolve
+  the persona or agent, runtime and account (`schedules/scheduledRuntime.ts`),
+  Project and Task; create the session with its row and `scheduled_by` link in
+  one transaction; initialize it once (Project, Task links, compaction window);
+  check the Project and Task again once initialization's last await is done,
+  then attach it and owe its opening to the scheduled prompts lane with nothing
+  awaited in between. No step is retried. The lane checks the transcript before
+  every send of an opening, adds the Project and Task context and the
+  previous-session link, checks the Project and Task once more in the opening's
+  final synchronous `admit` (`scheduledContextGone`, shared with the start), so
+  the lane's acquisition and the turn door's awaits are covered too, and sends a
+  pinned account's opening with the turn door's `exact` account policy
+  (`session/runtimePrompt.ts`).
+- Boot settles every `claimed` new-session occurrence from its transcript alone,
+  as "Recovery" says, and never opens, offers or re-creates its session.
+- Deleting a session removes its `scheduled_by` link
+  (`scheduleStore.unlinkDeletedSession`); the Schedule and its history stay.
+- The session state's `startedBySchedule` (`app/server/src/sessionState.ts`,
+  through `scheduleStore.scheduleIdForSession`) names the Schedule from that
+  link, and the web inspector derives its back-link and `· interrupted` from it
+  (`components/schedules/ScheduleBacklink.tsx`, `scheduleBacklinkOf` in
+  `lib/schedules.ts`). The history read is held per surface
+  (`openScheduleHistory`/`closeScheduleHistory` count holders).
+- No tool or card creates a new-session Schedule yet.
+- The `scheduleChange` card's wire shape (`ScheduleChangeApprovalBody` and
+  `ScheduleChangeResolutionEdits`, `app/shared/protocol.ts`). Each row seals its
+  `authority` (`card` or `grant`); an update lists the fields it sets in
+  `changes`, so a field it sets counts as a change even when `after` repeats the
+  stored value. Edits carry only a prompt, a zone-less timing and a whole
+  runtime per row, checked for shape at the wire. At execution, an update that
+  writes a target fails alone with the stale-kind refusal if the live target
+  kind differs from the sealed `before` kind. A runtime edit whose target kind
+  changes before approval leaves the card pending with the same refusal. An
+  explicitly authored kind change still works when the live kind matches
+  `before`; this is not a blanket compare-and-swap. `approvalGrantKeys` gives
+  `schedule` only for a card whose rows are all grant rows, so a card-always row
+  is never covered and its card offers no "Approve for session". The `schedule`
+  grant is listed with its agreed label and coverage. The web card renders its
+  rows (Web, "Schedule change card"), in chat too, where the transcript hands it
+  the model-list state, agent library, Project names and Schedule opener and the
+  card on screen holds the `projects` and `agents` topics.
+- `settleApprovedRuntime` (`app/server/src/approvedRuntime.ts`), extracted from
+  the spawn card's approve-time check, proves an approved account, model and
+  effort on exactly that account: enabled, enterprise when required, serving the
+  provider and still offering the model. The spawn card clamps the effort down
+  as before; the schedule card's `prepare` will refuse an effort the model
+  cannot run.
+- `classifyScheduleOperation` (`schedules/scheduleAuthority.ts`) answers the
+  authority table's first matching row (`card`, `cardless` or `grant`) from the
+  stored Schedule and spawn ownership at each call; `schedule_manage` shares its
+  near-target check (`isNearTarget`) but does not route through it yet.
+
 ## Phases
 
 1. **Engine** ([Task-1499](pa://task/1499)), in two pull requests:
@@ -674,3 +895,4 @@ section, the header chip, the transcript label and their state:
 - An overlap check between occurrences.
 - A time zone that follows the user's profile.
 - A failure signal beyond the needs-attention badge.
+- Resuming an interrupted new-session start.

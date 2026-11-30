@@ -2,9 +2,11 @@ import { expect, test } from "vitest";
 import {
   approvalGrantKeys,
   approvalGrantLabel,
+  grantableAheadOfTime,
   GRANTABLE_OPERATIONS,
   requestableUpFront,
 } from "./approvalGrants.ts";
+import type { ScheduleChangeApprovalItem } from "./protocol.ts";
 
 test("a grant key is the operation, never the target", () => {
   expect(
@@ -156,4 +158,72 @@ test("every listed key is requestable up front, card-only ones too; tags and key
     "nope",
   ])
     expect(requestableUpFront(key)).toBeUndefined();
+});
+
+/** One queued Schedule operation with the authority the server sealed on it. */
+function scheduleRow(
+  rowId: string,
+  authority: ScheduleChangeApprovalItem["authority"],
+): ScheduleChangeApprovalItem {
+  return {
+    rowId,
+    operation: "disable",
+    scheduleId: `sched-${rowId}`,
+    authority,
+    after: {
+      name: "Roadmap update",
+      prompt: "Update the roadmap.",
+      timing: {
+        kind: "weekly",
+        days: ["mon"],
+        time: "11:00",
+        timeZone: "Europe/Berlin",
+      },
+      target: { kind: "session", sessionId: "other-session" },
+      enabled: false,
+    },
+    nextOccurrences: [],
+  };
+}
+
+test("a Schedule change card takes the schedule grant only when every row is a grant row", () => {
+  const card = (...items: ScheduleChangeApprovalItem[]) =>
+    approvalGrantKeys({ kind: "scheduleChange", items });
+
+  expect(card(scheduleRow("a", "grant"))).toEqual(["schedule"]);
+  expect(card(scheduleRow("a", "grant"), scheduleRow("b", "grant"))).toEqual([
+    "schedule",
+  ]);
+  // A card-always row (a new-session create, or what one runs) is never
+  // covered by a grant, so neither is the card that carries it.
+  expect(card(scheduleRow("a", "grant"), scheduleRow("b", "card"))).toEqual([]);
+  expect(card(scheduleRow("a", "card"), scheduleRow("b", "grant"))).toEqual([]);
+  expect(card(scheduleRow("a", "card"))).toEqual([]);
+  expect(card()).toEqual([]);
+  // The enterprise requirement does not change what the card performs.
+  expect(
+    approvalGrantKeys({
+      kind: "scheduleChange",
+      requiresEnterprise: true,
+      items: [scheduleRow("a", "grant")],
+    }),
+  ).toEqual(["schedule"]);
+});
+
+test("the schedule grant reads as agreed, and may be granted ahead of time", () => {
+  const schedule = GRANTABLE_OPERATIONS.find(
+    (operation) => operation.key === "schedule",
+  );
+  expect(schedule).toEqual({
+    key: "schedule",
+    label: "Schedules: manage other Schedules",
+    covers:
+      "Create, change, switch on or off and delete Schedules for other sessions, and change any Schedule this session does not control. For new-session Schedules: rename, retime, switch on or off and delete. Never creates a new-session Schedule or changes what one runs — its prompt, target or runtime.",
+    cardOnly: false,
+  });
+  expect(approvalGrantLabel("schedule")).toBe(
+    "Schedules: manage other Schedules",
+  );
+  expect(grantableAheadOfTime("schedule")).toBe(true);
+  expect(requestableUpFront("schedule")).toBe(schedule);
 });

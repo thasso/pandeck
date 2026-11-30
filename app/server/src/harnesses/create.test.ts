@@ -558,3 +558,317 @@ test("an agent row left by a creation that never finished binds its id", async (
   await start("abandoned-same", {});
   assert.equal(acquire.mock.calls.length, 1);
 });
+
+// --- Scheduled creation (Task-1501 §2a): the claim, the complete row and the
+// `scheduled_by` link commit together, before the session is registered.
+
+const { incoming } = await import("../db/links.ts");
+
+type StoreInternalsForScheduled = {
+  openEngine: (
+    spec: import("../piSdk/piEngineHost.ts").PiEngineOpenSpec,
+  ) => Promise<import("../piSdk/piEngineHost.ts").PiEngineOpened>;
+};
+
+/** Every model the canned engine is asked for, as a bare handle. */
+const cannedModels = {
+  models: {
+    findForProfile: async (_profile: string, provider: string, id: string) => ({
+      provider,
+      id,
+      name: id,
+    }),
+    availableForProfile: async () => [],
+  },
+};
+
+/** pi creation on a canned engine that never reaches a provider. */
+function cannedPiEngine(sessionId: string, disposed: () => void) {
+  vi.spyOn(
+    piStore as unknown as StoreInternalsForScheduled,
+    "openEngine",
+  ).mockImplementation((spec) =>
+    openPiEngine(spec, cannedModels as never, async () => ({
+      session: {
+        sessionId,
+        subscribe: () => () => {},
+        setSessionName: () => {},
+        dispose: disposed,
+      } as never,
+      notices: [],
+    })),
+  );
+}
+
+function scheduledLinks(scheduleId: string) {
+  return incoming({ type: "schedule", id: scheduleId }, "scheduled_by").map(
+    (link) => ({ from: link.fromId, metadata: link.metadata }),
+  );
+}
+
+let scheduledSeq = 0;
+function scheduledIds() {
+  scheduledSeq += 1;
+  return {
+    scheduleId: `sch-created-${scheduledSeq}`,
+    occurrenceId: `occ-created-${scheduledSeq}`,
+  };
+}
+
+test("a scheduled Claude creation commits its complete row and link before it registers, titled from the first sync", async () => {
+  const link = scheduledIds();
+  const id = `claude-scheduled-${scheduledSeq}`;
+  const seenAtAdmit: unknown[] = [];
+  const upsert = vi.spyOn(sessionStore, "upsert");
+  const live = await createSession({
+    harness: "claude-sdk",
+    id,
+    agentType: "assistant",
+    modelId: "sonnet",
+    thinkingLevel: "low",
+    credentialProfileId: enterpriseProfileId,
+    requiresEnterprise: true,
+    peerTurnCap: 4,
+    title: "Roadmap update — Mon 30 Nov",
+    promptEvidence: { projectId: "pandeck" },
+    scheduled: {
+      admit: () =>
+        seenAtAdmit.push(
+          sessionStore.get(id),
+          claudeSdkStore.get(id),
+          scheduledLinks(link.scheduleId).length,
+        ),
+      link,
+    },
+  });
+  assert.equal(live.sessionId, id);
+  // Nothing of the session existed when the claim was admitted.
+  assert.deepEqual(seenAtAdmit, [undefined, undefined, 0]);
+  const row = sessionStore.get(id);
+  assert.equal(row?.scope, "user");
+  assert.equal(row?.harness, "claude-sdk");
+  assert.equal(row?.agentType, "assistant");
+  assert.equal(row?.title, "Roadmap update — Mon 30 Nov");
+  assert.equal(row?.provider, "claude");
+  assert.equal(row?.model, "sonnet");
+  assert.equal(row?.thinkingLevel, "low");
+  assert.equal(row?.credentialProfileId, enterpriseProfileId);
+  assert.equal(row?.requiresEnterprise, true);
+  assert.equal(row?.peerTurnCap, 4);
+  assert.deepEqual(scheduledLinks(link.scheduleId), [
+    { from: id, metadata: { occurrenceId: link.occurrenceId } },
+  ]);
+  // The first registry sync (the store's, with its message count) already
+  // carries the scheduled title, before the creation's own `setTitle`.
+  const firstSync = upsert.mock.calls.find(
+    ([input]) => input.id === id && input.messageCount !== undefined,
+  )?.[0];
+  assert.equal(firstSync?.title, "Roadmap update — Mon 30 Nov");
+  // A top-level user session: no worktree edge.
+  assert.equal(worktreeStore.worktreeIdForSession(id), undefined);
+});
+
+test("a lost Claude claim registers nothing and writes no row or link", async () => {
+  const link = scheduledIds();
+  const id = `claude-lost-${scheduledSeq}`;
+  await assert.rejects(
+    createSession({
+      harness: "claude-sdk",
+      id,
+      agentType: "assistant",
+      modelId: "sonnet",
+      thinkingLevel: "low",
+      credentialProfileId: ordinaryProfileId,
+      title: "Lost",
+      scheduled: {
+        admit: () => {
+          throw new Error("claim lost");
+        },
+        link,
+      },
+    }),
+    /claim lost/,
+  );
+  assert.equal(claudeSdkStore.get(id), undefined);
+  assert.equal(sessionStore.get(id), undefined);
+  assert.deepEqual(scheduledLinks(link.scheduleId), []);
+});
+
+test("a Claude row and link write that throws rolls both back and registers nothing", async () => {
+  const link = scheduledIds();
+  const id = `claude-rollback-${scheduledSeq}`;
+  await assert.rejects(
+    createSession({
+      harness: "claude-sdk",
+      id,
+      agentType: "assistant",
+      modelId: "sonnet",
+      thinkingLevel: "low",
+      credentialProfileId: ordinaryProfileId,
+      title: "Rolled back",
+      // An occurrence id the link metadata cannot serialize: the link write
+      // throws after the row write, inside the same transaction.
+      scheduled: {
+        admit: () => {},
+        link: { ...link, occurrenceId: 1n as never },
+      },
+    }),
+  );
+  assert.equal(claudeSdkStore.get(id), undefined);
+  assert.equal(sessionStore.get(id), undefined);
+  assert.deepEqual(scheduledLinks(link.scheduleId), []);
+});
+
+test("a scheduled Claude creation refuses an id that already has a row", async () => {
+  const link = scheduledIds();
+  const id = `claude-existing-${scheduledSeq}`;
+  sessionStore.upsert({ id, harness: "claude-sdk", agentType: "assistant" });
+  let admitted = false;
+  await assert.rejects(
+    createSession({
+      harness: "claude-sdk",
+      id,
+      agentType: "assistant",
+      modelId: "sonnet",
+      thinkingLevel: "low",
+      credentialProfileId: ordinaryProfileId,
+      title: "Existing",
+      scheduled: { admit: () => (admitted = true), link },
+    }),
+  );
+  assert.equal(admitted, false, "never admitted onto an existing row");
+  assert.deepEqual(scheduledLinks(link.scheduleId), []);
+});
+
+test("a scheduled pi creation commits its complete row and link before it registers", async () => {
+  piStore.setHost({
+    sessionRowsChanged: () => {},
+    noteRunStarted: () => {},
+    checkPendingReload: () => {},
+    isReloadQueued: () => false,
+    buildSessionState: () => ({}) as never,
+  } as never);
+  const link = scheduledIds();
+  const id = `pi-scheduled-${scheduledSeq}`;
+  const disposed = vi.fn();
+  cannedPiEngine(id, disposed);
+  const seenAtAdmit: unknown[] = [];
+  const live = await createSession({
+    harness: "pi",
+    agentType: "assistant",
+    model: { provider: "openai-compatible", id: "chosen" } as never,
+    thinkingLevel: "off",
+    credentialProfileId: ordinaryProfileId,
+    peerTurnCap: 3,
+    title: "Standup — Tue 1 Dec",
+    scheduled: {
+      admit: () =>
+        seenAtAdmit.push(sessionStore.get(id), piStore.getLiveById(id)),
+      link,
+    },
+  });
+  assert.equal(live.sessionId, id);
+  assert.deepEqual(seenAtAdmit, [undefined, undefined]);
+  assert.ok(piStore.getLiveById(id));
+  const row = sessionStore.get(id);
+  assert.equal(row?.scope, "user");
+  assert.equal(row?.harness, "pi");
+  assert.equal(row?.title, "Standup — Tue 1 Dec");
+  assert.equal(row?.provider, "openai-compatible");
+  assert.equal(row?.model, "chosen");
+  assert.equal(row?.thinkingLevel, "off");
+  assert.equal(row?.credentialProfileId, ordinaryProfileId);
+  assert.equal(row?.peerTurnCap, 3);
+  assert.deepEqual(scheduledLinks(link.scheduleId), [
+    { from: id, metadata: { occurrenceId: link.occurrenceId } },
+  ]);
+  assert.equal(disposed.mock.calls.length, 0);
+});
+
+test("a lost pi claim or a failed pi row and link write discards the engine and registers nothing", async () => {
+  for (const scheduled of [
+    {
+      admit: () => {
+        throw new Error("claim lost");
+      },
+    },
+    { admit: () => {}, bad: true },
+  ]) {
+    const link = scheduledIds();
+    const id = `pi-refused-${scheduledSeq}`;
+    const disposed = vi.fn();
+    cannedPiEngine(id, disposed);
+    await assert.rejects(
+      createSession({
+        harness: "pi",
+        agentType: "assistant",
+        model: { provider: "openai-compatible", id: "chosen" } as never,
+        thinkingLevel: "off",
+        credentialProfileId: ordinaryProfileId,
+        title: "Refused",
+        scheduled: {
+          admit: scheduled.admit,
+          link:
+            "bad" in scheduled ? { ...link, occurrenceId: 1n as never } : link,
+        },
+      }),
+    );
+    assert.equal(disposed.mock.calls.length, 1, "the engine is discarded");
+    assert.equal(piStore.getLiveById(id), undefined);
+    assert.equal(sessionStore.get(id), undefined);
+    assert.deepEqual(scheduledLinks(link.scheduleId), []);
+    vi.restoreAllMocks();
+  }
+});
+
+// --- The session state's Schedule back-link (Task-1501 M5): read from the
+// durable `scheduled_by` link on every build, never stored on the row.
+
+test("a scheduled session's state names the Schedule that started it, read from its link", async () => {
+  const { buildSessionState } = await import("../sessionState.ts");
+  const { removeLink } = await import("../db/links.ts");
+  const facts = {
+    harness: "claude-sdk",
+    agentType: "assistant",
+    kind: "assistant",
+    thinkingLevel: "low",
+  } as const;
+  const link = scheduledIds();
+  const id = `claude-backlinked-${scheduledSeq}`;
+  await createSession({
+    harness: "claude-sdk",
+    id,
+    agentType: "assistant",
+    modelId: "sonnet",
+    thinkingLevel: "low",
+    credentialProfileId: ordinaryProfileId,
+    title: "Backlinked",
+    scheduled: { admit: () => {}, link },
+  });
+  assert.deepEqual(buildSessionState(id, facts).startedBySchedule, {
+    scheduleId: link.scheduleId,
+  });
+
+  // An ordinary session names none, and carries no key at all.
+  const ordinary = `claude-unscheduled-${scheduledSeq}`;
+  await createSession({
+    harness: "claude-sdk",
+    id: ordinary,
+    agentType: "assistant",
+    modelId: "sonnet",
+    thinkingLevel: "low",
+    credentialProfileId: ordinaryProfileId,
+    title: "Ordinary",
+  });
+  assert.equal(
+    "startedBySchedule" in buildSessionState(ordinary, facts),
+    false,
+  );
+
+  // The link is the only source: once it is gone, so is the back-link.
+  removeLink({ type: "session", id }, "scheduled_by", {
+    type: "schedule",
+    id: link.scheduleId,
+  });
+  assert.equal("startedBySchedule" in buildSessionState(id, facts), false);
+});

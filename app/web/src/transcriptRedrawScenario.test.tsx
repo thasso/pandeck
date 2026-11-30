@@ -57,6 +57,7 @@ class NoopObserver {
 // lazy inside it for the same reason.
 await import("./components/MessageList.tsx");
 await import("./components/PullRequestCard.tsx");
+await import("./components/ApprovalCard.tsx");
 const App = (await import("./App.tsx")).default;
 const { ShortcutsProvider } = await import("./components/common/shortcuts.tsx");
 const { perfSnapshot, setPerfStatsEnabled } =
@@ -934,5 +935,151 @@ describe("live cards", () => {
     await act(async () => socket.receive(snapshotMessage(sessionId(1))));
     await settle();
     expect(cardElement()).toBeNull();
+  });
+});
+
+/**
+ * A Schedule change card reads two lists the chat around it does not: Project
+ * names for a new-session target line, and the agent library for the
+ * definition's defaults. The card on screen is what holds them, not the route,
+ * and the rows around it never redraw for them.
+ */
+describe("Schedule change cards", () => {
+  const scheduleCard = (
+    targetKind: "newSession" | "session",
+    patch: Record<string, unknown> = {},
+  ): ServerMessage =>
+    ({
+      type: "approvalUpdate",
+      sessionId: sessionId(0),
+      approval: {
+        renderKind: "approval",
+        id: `appr_sched_${targetKind}`,
+        sessionId: sessionId(0),
+        kind: "scheduleChange",
+        status: "pending",
+        title: "Create a Schedule",
+        createdAt: 1_700_000_000_500,
+        body: {
+          kind: "scheduleChange",
+          items: [
+            {
+              rowId: "row_0",
+              operation: "create",
+              authority: "card",
+              after: {
+                name: "Roadmap update",
+                prompt: "Update the roadmap.",
+                timing: {
+                  kind: "weekly",
+                  days: ["mon"],
+                  time: "11:00",
+                  timeZone: "Europe/Berlin",
+                },
+                target:
+                  targetKind === "newSession"
+                    ? {
+                        kind: "newSession",
+                        agentType: "assistant",
+                        agent: "roadmap-agent",
+                        projectId: "proj-1",
+                        runtime: {},
+                      }
+                    : { kind: "session", sessionId: sessionId(1) },
+                enabled: true,
+              },
+              nextOccurrences: [],
+            },
+          ],
+        },
+        ...patch,
+      },
+    }) as unknown as ServerMessage;
+  /** What the connection holds, replayed from its subscribe deltas. */
+  const heldTopics = (socket: FakeSocket): Set<string> => {
+    const held = new Set<string>();
+    for (const message of socket.sent as Array<{
+      type: string;
+      topics?: string[];
+    }>) {
+      if (message.type === "subscribe")
+        for (const topic of message.topics ?? []) held.add(topic);
+      if (message.type === "unsubscribe")
+        for (const topic of message.topics ?? []) held.delete(topic);
+    }
+    return held;
+  };
+  const projectList = (seq: number) =>
+    ({
+      type: "projectList",
+      list: {
+        request: { includeArchived: true },
+        projects: [{ id: "proj-1", name: "Pandeck", key: "PD" }],
+        updatedAt: seq,
+      },
+      seq,
+      revisions: [{ id: "proj-1", revision: 1 }],
+    }) as unknown as ServerMessage;
+
+  it("a shown new-session card, even resolved, holds agent definitions until the chat leaves the screen", async () => {
+    const socket = await openChat();
+    expect(heldTopics(socket).has("agents")).toBe(false);
+    await act(async () =>
+      socket.receive(
+        scheduleCard("newSession", {
+          status: "executed",
+          decision: "approved",
+        }),
+      ),
+    );
+    await settle();
+    expect(container!.textContent).toContain("Create a Schedule");
+    // Projects are held here by the session route and the sidebar's browser
+    // anyway; `broadcastTopics.test.ts` covers the card as their only reason.
+    expect(heldTopics(socket).has("agents")).toBe(true);
+    // Another main route: the chat and its card are gone, so is the library.
+    await act(async () => {
+      window.history.pushState({ navIndex: 1 }, "", "/usage");
+      window.dispatchEvent(new PopStateEvent("popstate", { state: null }));
+    });
+    await settle();
+    expect(heldTopics(socket).has("agents")).toBe(false);
+  });
+
+  it("an other-session card holds no agent definitions", async () => {
+    const socket = await openChat();
+    await act(async () => socket.receive(scheduleCard("session")));
+    await settle();
+    expect(container!.textContent).toContain("Create a Schedule");
+    expect(heldTopics(socket).has("agents")).toBe(false);
+  });
+
+  it("a Project list redraws the card's row alone, and an identical one redraws nothing", async () => {
+    const socket = await openChat();
+    await act(async () => socket.receive(scheduleCard("newSession")));
+    await settle();
+    expect(container!.textContent).toContain("Create a Schedule");
+    expect(container!.textContent).not.toContain("Pandeck");
+    setPerfStatsEnabled(true);
+    try {
+      await act(async () => socket.receive(projectList(1)));
+      await settle();
+      expect(container!.textContent).toContain(
+        "New session · roadmap-agent · Pandeck",
+      );
+      expect(countOf(perfSnapshot(), "ApprovalCard")).toBeGreaterThan(0);
+      // The card's row, and none of the 40 transcript rows around it.
+      expect(countOf(perfSnapshot(), "MessageRow")).toBe(1);
+
+      setPerfStatsEnabled(false);
+      setPerfStatsEnabled(true);
+      // The same names in a fresh list object, as the server sends it.
+      await act(async () => socket.receive(projectList(2)));
+      await settle();
+      expect(countOf(perfSnapshot(), "ApprovalCard")).toBe(0);
+      expect(countOf(perfSnapshot(), "MessageRow")).toBe(0);
+    } finally {
+      setPerfStatsEnabled(false);
+    }
   });
 });

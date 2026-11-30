@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Brain, Check, ChevronDown, Gauge } from "lucide-react";
 import {
   type AccountModelOption,
@@ -127,10 +127,14 @@ export interface ModelSelectProps<M extends ModelOption = ModelOption> {
   onChange: (model: M) => void;
   isModelDisabled?: ((model: M) => boolean) | undefined;
   variant?: SelectVariant;
-  placeholder?: string;
+  placeholder?: string | undefined;
   placement?: "top" | "bottom" | "auto";
   className?: string;
   title?: string;
+  /** What an empty list says; a list still loading must not say none exist. */
+  emptyLabel?: ReactNode;
+  /** Shown but not changeable (a decision in flight). */
+  disabled?: boolean | undefined;
 }
 export function ModelSelect<M extends ModelOption>({
   models,
@@ -142,6 +146,8 @@ export function ModelSelect<M extends ModelOption>({
   placement = "auto",
   className,
   title,
+  emptyLabel = "No models available",
+  disabled = false,
 }: ModelSelectProps<M>) {
   const [open, setOpen] = useState(false);
   const selected =
@@ -157,6 +163,7 @@ export function ModelSelect<M extends ModelOption>({
             className={
               className ?? (variant === "field" ? "w-full justify-between" : "")
             }
+            disabled={disabled}
           />
         }
         title={title ?? "Model"}
@@ -182,7 +189,7 @@ export function ModelSelect<M extends ModelOption>({
         <Command>
           <CommandInput placeholder="Search models…" />
           <CommandList>
-            <CommandEmpty>No models available</CommandEmpty>
+            <CommandEmpty>{emptyLabel}</CommandEmpty>
             {groupModels(models).map((group) => (
               <CommandGroup key={group.key} heading={group.label}>
                 {group.models.map((m) => (
@@ -228,6 +235,13 @@ export interface ThinkingSelectProps {
   className?: string;
   title?: string;
   placeholder?: string;
+  /**
+   * Show `value` as stored, even when the model's ladder lacks it or is
+   * unknown; the server judges support. Without it the display clamps.
+   */
+  exact?: boolean | undefined;
+  /** Shown but not changeable (a decision in flight), unlike `locked`. */
+  disabled?: boolean | undefined;
 }
 export function ThinkingSelect({
   model,
@@ -239,13 +253,15 @@ export function ThinkingSelect({
   className,
   title,
   placeholder = "Not set",
+  exact = false,
+  disabled = false,
 }: ThinkingSelectProps) {
   const levels = supportedThinkingLevelsForModel(model);
   // An unset stored selection must never display an approval the user did not make.
   const displayLevel =
     value === undefined
       ? undefined
-      : levels.includes(value)
+      : exact || levels.includes(value)
         ? value
         : clampThinkingLevelForModel(model, value);
   return (
@@ -258,7 +274,7 @@ export function ThinkingSelect({
             className={
               className ?? (variant === "field" ? "w-full justify-between" : "")
             }
-            disabled={locked}
+            disabled={locked || disabled}
           />
         }
         title={

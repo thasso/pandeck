@@ -1,6 +1,6 @@
 /**
- * Schedules and their occurrences (`docs/schedules.md`, migrations 0107 and
- * 0108), and Pause all.
+ * Schedules and their occurrences (`docs/schedules.md`, migrations 0107, 0108
+ * and 0109), and Pause all.
  *
  * Every public write is ONE transaction that stamps each Schedule it touched
  * with one fresh revision from the `schedule_revision` sequence, so a write
@@ -37,11 +37,13 @@ import {
   canonicalScheduleTiming,
   nextOccurrencesAfter,
   SCHEDULE_NO_FUTURE_OCCURRENCE,
+  scheduleTargetShapeError,
   scheduleTimingError,
   scheduleTimingsEqual,
   type ScheduleActor,
   type ScheduleOccurrenceState,
   type ScheduleOccurrenceSummary,
+  type ScheduleRuntimeOverrides,
   type ScheduleSummary,
   type ScheduleTarget,
   type ScheduleTerminalState,
@@ -49,6 +51,7 @@ import {
 } from "@assistant/shared/schedules";
 import { withChangeSet, type StateTopicWrites } from "./changeSet.ts";
 import { getDb, inDbTransaction } from "./index.ts";
+import { incoming, outgoing, removeLink } from "./links.ts";
 import { nextId } from "./sequences.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -60,14 +63,26 @@ export const SCHEDULE_RETENTION_MS = 30 * DAY_MS;
 /** Due times enumerated per step while catching up after downtime. */
 const CATCH_UP_BATCH = 64;
 
-interface ScheduleRow {
+/**
+ * A target as stored, on a Schedule and frozen on an occurrence: `target_kind`
+ * names the kind, and only that kind's columns are set (migration 0109).
+ */
+interface TargetColumns {
+  target_kind: string;
+  target_session_id: string | null;
+  target_agent_type: string | null;
+  target_agent: string | null;
+  target_project_id: string | null;
+  target_task_id: string | null;
+  target_runtime_json: string | null;
+}
+
+interface ScheduleRow extends TargetColumns {
   id: string;
   name: string;
   prompt: string;
   enabled: number;
   timing_json: string;
-  target_kind: string;
-  target_session_id: string | null;
   created_by_json: string;
   controlled_by_json: string;
   cardless: number;
@@ -77,9 +92,13 @@ interface ScheduleRow {
   created_at_ms: number;
   updated_at_ms: number;
   deleted_at_ms: number | null;
+  requires_enterprise: number;
+  /** The previous-session locator (0110); see {@link noteStarted}. */
+  last_started_session_id: string | null;
+  last_started_due_at_ms: number | null;
 }
 
-interface OccurrenceRow {
+interface OccurrenceRow extends TargetColumns {
   id: string;
   schedule_id: string;
   due_at_ms: number;
@@ -88,12 +107,12 @@ interface OccurrenceRow {
   prompt: string;
   name: string;
   time_zone: string;
-  target_kind: string;
-  target_session_id: string | null;
   attempted_at_ms: number | null;
   session_id: string | null;
   error: string | null;
   ended_at_ms: number | null;
+  requires_enterprise: number;
+  previous_session_id: string | null;
 }
 
 /**
@@ -107,6 +126,13 @@ export interface ScheduleOccurrenceRecord extends ScheduleOccurrenceSummary {
   target: ScheduleTarget;
   /** Set when delivery was attempted; recovery checks the transcript first. */
   attemptedAtMs?: number;
+  /** The Schedule's sealed enterprise requirement, frozen at claim. */
+  requiresEnterprise?: true;
+  /**
+   * New-session only: the session the newest earlier `started` occurrence of
+   * the same Schedule started, frozen at claim (D7). Absent when there is none.
+   */
+  previousSessionId?: string;
 }
 
 export interface ScheduleCreateInput {
@@ -119,6 +145,8 @@ export interface ScheduleCreateInput {
   controlledBy?: ScheduleActor;
   cardless?: boolean;
   enabled?: boolean;
+  /** Seals the enterprise requirement; it is never cleared afterwards. */
+  requiresEnterprise?: boolean;
 }
 
 export interface ScheduleUpdate {
@@ -127,6 +155,11 @@ export interface ScheduleUpdate {
   timing?: ScheduleTiming;
   target?: ScheduleTarget;
   controlledBy?: ScheduleActor;
+  /**
+   * OR-ed into the sealed requirement: `true` seals it, and nothing (no
+   * `false`, no target or kind change) ever clears it.
+   */
+  requiresEnterprise?: boolean;
 }
 
 /**
@@ -226,10 +259,97 @@ function occurrenceRow(id: string): OccurrenceRow | undefined {
     .get(id) as OccurrenceRow | undefined;
 }
 
-function targetOf(kind: string, sessionId: string | null): ScheduleTarget {
-  if (kind !== "session" || !sessionId)
-    throw new Error(`Unknown schedule target kind: ${kind}`);
-  return { kind: "session", sessionId };
+/** The runtime overrides in their one stored form: set keys only, fixed order. */
+function canonicalRuntime(
+  runtime: ScheduleRuntimeOverrides,
+): ScheduleRuntimeOverrides {
+  return {
+    ...(runtime.provider !== undefined ? { provider: runtime.provider } : {}),
+    ...(runtime.modelId !== undefined ? { modelId: runtime.modelId } : {}),
+    ...(runtime.thinkingLevel !== undefined
+      ? { thinkingLevel: runtime.thinkingLevel }
+      : {}),
+    ...(runtime.credentialProfileId !== undefined
+      ? { credentialProfileId: runtime.credentialProfileId }
+      : {}),
+  };
+}
+
+/** A well-formed target in its one stored form ({@link scheduleTargetShapeError}). */
+function canonicalTarget(target: ScheduleTarget): ScheduleTarget {
+  if (target.kind === "session")
+    return { kind: "session", sessionId: target.sessionId };
+  return {
+    kind: "newSession",
+    agentType: target.agentType,
+    ...(target.agent !== undefined ? { agent: target.agent } : {}),
+    projectId: target.projectId,
+    ...(target.taskId !== undefined ? { taskId: target.taskId } : {}),
+    runtime: canonicalRuntime(target.runtime),
+  };
+}
+
+function targetOf(row: TargetColumns): ScheduleTarget {
+  const target: unknown =
+    row.target_kind === "newSession"
+      ? {
+          kind: "newSession",
+          agentType: row.target_agent_type,
+          ...(row.target_agent !== null ? { agent: row.target_agent } : {}),
+          projectId: row.target_project_id,
+          ...(row.target_task_id !== null
+            ? { taskId: row.target_task_id }
+            : {}),
+          runtime:
+            row.target_runtime_json === null
+              ? null
+              : (JSON.parse(row.target_runtime_json) as unknown),
+        }
+      : { kind: row.target_kind, sessionId: row.target_session_id };
+  const reason = scheduleTargetShapeError(target);
+  if (reason)
+    throw new Error(
+      `Stored schedule target (${row.target_kind}) is invalid: ${reason}`,
+    );
+  return canonicalTarget(target as ScheduleTarget);
+}
+
+/** The stored columns of a target; the other kind's columns are null. */
+function targetColumns(target: ScheduleTarget): TargetColumns {
+  if (target.kind === "session")
+    return {
+      target_kind: "session",
+      target_session_id: target.sessionId,
+      target_agent_type: null,
+      target_agent: null,
+      target_project_id: null,
+      target_task_id: null,
+      target_runtime_json: null,
+    };
+  return {
+    target_kind: "newSession",
+    target_session_id: null,
+    target_agent_type: target.agentType,
+    target_agent: target.agent ?? null,
+    target_project_id: target.projectId,
+    target_task_id: target.taskId ?? null,
+    target_runtime_json: JSON.stringify(canonicalRuntime(target.runtime)),
+  };
+}
+
+/** Bound in this order wherever a statement writes a target. */
+const TARGET_COLUMN_NAMES = [
+  "target_kind",
+  "target_session_id",
+  "target_agent_type",
+  "target_agent",
+  "target_project_id",
+  "target_task_id",
+  "target_runtime_json",
+] as const satisfies ReadonlyArray<keyof TargetColumns>;
+
+function targetValues(columns: TargetColumns): Array<string | null> {
+  return TARGET_COLUMN_NAMES.map((name) => columns[name]);
 }
 
 function occurrenceSummaryOf(row: OccurrenceRow): ScheduleOccurrenceSummary {
@@ -251,9 +371,15 @@ function occurrenceRecordOf(row: OccurrenceRow): ScheduleOccurrenceRecord {
     prompt: row.prompt,
     name: row.name,
     timeZone: row.time_zone,
-    target: targetOf(row.target_kind, row.target_session_id),
+    target: targetOf(row),
     ...(row.attempted_at_ms !== null
       ? { attemptedAtMs: row.attempted_at_ms }
+      : {}),
+    ...(row.requires_enterprise === 1
+      ? { requiresEnterprise: true as const }
+      : {}),
+    ...(row.previous_session_id !== null
+      ? { previousSessionId: row.previous_session_id }
       : {}),
   };
 }
@@ -270,10 +396,13 @@ function summaryOf(row: ScheduleRow): ScheduleSummary {
     prompt: row.prompt,
     enabled: row.enabled === 1,
     timing: JSON.parse(row.timing_json) as ScheduleTiming,
-    target: targetOf(row.target_kind, row.target_session_id),
+    target: targetOf(row),
     createdBy: JSON.parse(row.created_by_json) as ScheduleActor,
     controlledBy: JSON.parse(row.controlled_by_json) as ScheduleActor,
     cardless: row.cardless === 1,
+    ...(row.requires_enterprise === 1
+      ? { requiresEnterprise: true as const }
+      : {}),
     ...(row.next_due_at_ms !== null ? { nextDueAtMs: row.next_due_at_ms } : {}),
     ...(row.done_at_ms !== null ? { doneAtMs: row.done_at_ms } : {}),
     createdAtMs: row.created_at_ms,
@@ -284,7 +413,7 @@ function summaryOf(row: ScheduleRow): ScheduleSummary {
 
 /* ------------------------------- validation ------------------------------- */
 
-function checkText(value: unknown, field: string): string {
+export function checkText(value: unknown, field: string): string {
   if (typeof value !== "string" || !value.trim())
     throw new Error(`Schedule ${field} must be a non-empty string`);
   return value;
@@ -297,11 +426,11 @@ function checkTiming(timing: ScheduleTiming): ScheduleTiming {
   return canonicalScheduleTiming(timing);
 }
 
+/** A well-formed target of either kind, in its canonical stored form. */
 function checkTarget(target: ScheduleTarget): ScheduleTarget {
-  if (target?.kind !== "session" || typeof target.sessionId !== "string")
-    throw new Error("Schedule target must be an existing session");
-  checkText(target.sessionId, "target session");
-  return { kind: "session", sessionId: target.sessionId };
+  const reason = scheduleTargetShapeError(target);
+  if (reason) throw new Error(reason);
+  return canonicalTarget(target);
 }
 
 function checkActor(actor: ScheduleActor): ScheduleActor {
@@ -490,10 +619,21 @@ function prune(scheduleId: string): number {
 let admissionResolver: ScheduleAdmissionResolver | undefined;
 
 /**
+ * The terminal state an admitted occurrence ends in: `started` when its
+ * opening started a new session, `delivered` into an existing one.
+ */
+export function scheduleAdmittedState(
+  target: ScheduleTarget,
+): "delivered" | "started" {
+  return target.kind === "newSession" ? "started" : "delivered";
+}
+
+/**
  * How an attempted `claimed` occurrence ends when `requested` would end it:
  * its admission evidence decides, read now, inside the caller's transaction.
- * Its key in the target's transcript makes it `delivered`, an unreadable
- * transcript `failed`, and only a key known absent lets `requested` stand.
+ * Its key in the target's transcript makes it admitted (`delivered`, or
+ * `started` for a new session), an unreadable transcript `failed`, and only a
+ * key known absent lets `requested` stand.
  */
 function admissionEnd(
   row: OccurrenceRow,
@@ -501,10 +641,14 @@ function admissionEnd(
 ): { state: ScheduleTerminalState; sessionId?: string; error?: string } {
   if (!admissionResolver)
     throw new ScheduleAdmissionResolverMissingError(row.id);
-  const evidence = admissionResolver(occurrenceRecordOf(row));
+  const record = occurrenceRecordOf(row);
+  const evidence = admissionResolver(record);
   switch (evidence?.kind) {
     case "present":
-      return { state: "delivered", sessionId: evidence.sessionId };
+      return {
+        state: scheduleAdmittedState(record.target),
+        sessionId: evidence.sessionId,
+      };
     case "unknown":
       return { state: "failed", error: evidence.error };
     case "absent":
@@ -517,27 +661,27 @@ function admissionEnd(
 }
 
 /**
- * End every `claimed` occurrence of a Schedule but `exceptId` in `requested`;
- * returns how many ended. One never offered to a runtime (no
- * `attempted_at_ms`) is ended as asked. One that was may already be in its
- * target's transcript, so {@link admissionEnd} decides it from evidence in
- * this same transaction; with no resolver registered the whole write throws
- * and rolls back. A row already terminal is never touched.
+ * End every `claimed` occurrence of a Schedule in `requested`; returns how
+ * many ended. One never offered to a runtime (no `attempted_at_ms`) is ended
+ * as asked. One that was may already be in its target's transcript, so
+ * {@link admissionEnd} decides it from evidence in this same transaction; with
+ * no resolver registered the whole write throws and rolls back. A row already
+ * terminal is never touched. One that ends `started` moves the Schedule's
+ * previous-session locator ({@link noteStarted}).
  */
 function endClaimed(
   scheduleId: string,
   requested: "superseded" | "withdrawn",
   nowMs: number,
-  exceptId?: string,
 ): number {
   const db = getDb();
   const rows = db
     .prepare(
       `SELECT * FROM schedule_occurrences
-       WHERE schedule_id = ? AND state = 'claimed' AND id <> ?
+       WHERE schedule_id = ? AND state = 'claimed'
        ORDER BY due_at_ms, id`,
     )
-    .all(scheduleId, exceptId ?? "") as unknown as OccurrenceRow[];
+    .all(scheduleId) as unknown as OccurrenceRow[];
   const end = db.prepare(
     `UPDATE schedule_occurrences
      SET state = ?, ended_at_ms = ?, session_id = COALESCE(?, session_id),
@@ -563,8 +707,29 @@ function endClaimed(
         row.id,
       ).changes,
     );
+    noteStarted(row.id);
   }
   return ended;
+}
+
+/**
+ * After occurrence `occurrenceId` may have ended `started`, inside the same
+ * transaction: move its Schedule's previous-session locator to the session it
+ * started, unless the locator already names a start due later. The locator
+ * outlives history pruning, so D7 finds the newest started session even when
+ * its occurrence row is gone.
+ */
+function noteStarted(occurrenceId: string): void {
+  const row = occurrenceRow(occurrenceId);
+  if (!row || row.state !== "started" || row.session_id === null) return;
+  getDb()
+    .prepare(
+      `UPDATE schedules
+       SET last_started_session_id = ?, last_started_due_at_ms = ?
+       WHERE id = ? AND (last_started_due_at_ms IS NULL
+                         OR last_started_due_at_ms <= ?)`,
+    )
+    .run(row.session_id, row.due_at_ms, row.schedule_id, row.due_at_ms);
 }
 
 /** Whether a Schedule counts toward its controller's cardless limit. */
@@ -630,6 +795,72 @@ function tombstone(scheduleId: string, nowMs: number): void {
   ).run(nowMs, scheduleId);
 }
 
+/**
+ * The session the newest `started` occurrence of a Schedule due before
+ * `dueAtMs` started (D7); failed, missed and every other state are skipped.
+ * The newer of the retained `started` rows and the Schedule's locator wins, so
+ * a start whose row was pruned from history is still found.
+ */
+function previousStartedSession(
+  scheduleId: string,
+  dueAtMs: number,
+): string | null {
+  const db = getDb();
+  // Read now: an end earlier in this transaction may have moved the locator.
+  const row = db
+    .prepare(
+      "SELECT last_started_session_id, last_started_due_at_ms FROM schedules WHERE id = ?",
+    )
+    .get(scheduleId) as
+    | Pick<ScheduleRow, "last_started_session_id" | "last_started_due_at_ms">
+    | undefined;
+  const retained = db
+    .prepare(
+      `SELECT session_id, due_at_ms FROM schedule_occurrences
+       WHERE schedule_id = ? AND state = 'started' AND session_id IS NOT NULL
+         AND due_at_ms < ?
+       ORDER BY due_at_ms DESC, id DESC LIMIT 1`,
+    )
+    .get(scheduleId, dueAtMs) as
+    { session_id: string; due_at_ms: number } | undefined;
+  const locator =
+    row &&
+    row.last_started_session_id !== null &&
+    row.last_started_due_at_ms !== null &&
+    row.last_started_due_at_ms < dueAtMs
+      ? {
+          session_id: row.last_started_session_id,
+          due_at_ms: row.last_started_due_at_ms,
+        }
+      : undefined;
+  const newest =
+    retained && locator
+      ? retained.due_at_ms >= locator.due_at_ms
+        ? retained
+        : locator
+      : (retained ?? locator);
+  return newest?.session_id ?? null;
+}
+
+/**
+ * Whether a `claimed` row from an owed query is owed: an existing-session one
+ * always, a new-session opening only while `openings` holds it.
+ */
+function isOwed(row: OccurrenceRow, openings?: ReadonlySet<string>): boolean {
+  return row.target_kind !== "newSession" || openings?.has(row.id) === true;
+}
+
+/** Whether Schedule `scheduleId` already has an occurrence due at `dueAtMs`. */
+function occurrenceAt(scheduleId: string, dueAtMs: number): boolean {
+  return (
+    getDb()
+      .prepare(
+        "SELECT 1 FROM schedule_occurrences WHERE schedule_id = ? AND due_at_ms = ?",
+      )
+      .get(scheduleId, dueAtMs) !== undefined
+  );
+}
+
 function insertOccurrence(
   row: ScheduleRow,
   dueAtMs: number,
@@ -637,12 +868,18 @@ function insertOccurrence(
   nowMs: number,
 ): string | undefined {
   const id = `occ_${nextId("schedule_occurrence")}`;
+  // Only a claimed new-session occurrence links back; frozen with the rest.
+  const previousSessionId =
+    state === "claimed" && row.target_kind === "newSession"
+      ? previousStartedSession(row.id, dueAtMs)
+      : null;
   const inserted = getDb()
     .prepare(
       `INSERT OR IGNORE INTO schedule_occurrences (
          id, schedule_id, due_at_ms, claimed_at_ms, state, prompt, name,
-         time_zone, target_kind, target_session_id, ended_at_ms
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         time_zone, ${TARGET_COLUMN_NAMES.join(", ")}, requires_enterprise,
+         previous_session_id, ended_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${TARGET_COLUMN_NAMES.map(() => "?").join(", ")}, ?, ?, ?)`,
     )
     .run(
       id,
@@ -653,8 +890,9 @@ function insertOccurrence(
       row.prompt,
       row.name,
       (JSON.parse(row.timing_json) as ScheduleTiming).timeZone,
-      row.target_kind,
-      row.target_session_id,
+      ...targetValues(row),
+      row.requires_enterprise,
+      previousSessionId,
       state === "claimed" ? null : nowMs,
     );
   return Number(inserted.changes) > 0 ? id : undefined;
@@ -722,12 +960,13 @@ function settleDue(
   const latest = due.at(-1)!;
   const claimable = claim !== null && nowMs - latest <= claim.graceMs;
   let claimedId: string | undefined;
-  if (claimable) {
+  if (claimable && !occurrenceAt(row.id, latest)) {
+    // Supersede first, so an admitted predecessor is `started` (and the
+    // locator moved) before the new claim freezes its previous session (D7).
+    // A due time already recorded is never claimed again, and nothing ends.
+    endClaimed(row.id, "superseded", nowMs);
     claimedId = insertOccurrence(row, latest, "claimed", nowMs);
-    if (claimedId) {
-      endClaimed(row.id, "superseded", nowMs, claimedId);
-      effects.claimed.push(claimedId);
-    }
+    if (claimedId) effects.claimed.push(claimedId);
   }
   let missed = 0;
   for (const at of (claimable ? due.slice(0, -1) : due).slice(
@@ -795,10 +1034,11 @@ export const scheduleStore = {
       getDb()
         .prepare(
           `INSERT INTO schedules (
-             id, name, prompt, enabled, timing_json, target_kind,
-             target_session_id, created_by_json, controlled_by_json, cardless,
-             next_due_at_ms, created_at_ms, updated_at_ms
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             id, name, prompt, enabled, timing_json,
+             ${TARGET_COLUMN_NAMES.join(", ")}, created_by_json,
+             controlled_by_json, cardless, next_due_at_ms, requires_enterprise,
+             created_at_ms, updated_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ${TARGET_COLUMN_NAMES.map(() => "?").join(", ")}, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -806,12 +1046,12 @@ export const scheduleStore = {
           prompt,
           enabled ? 1 : 0,
           JSON.stringify(timing),
-          target.kind,
-          target.sessionId,
+          ...targetValues(targetColumns(target)),
           JSON.stringify(createdBy),
           JSON.stringify(controlledBy),
           input.cardless ? 1 : 0,
           enabled ? first : null,
+          input.requiresEnterprise === true ? 1 : 0,
           nowMs,
           nowMs,
         );
@@ -876,18 +1116,20 @@ export const scheduleStore = {
       getDb()
         .prepare(
           `UPDATE schedules SET name = ?, prompt = ?, timing_json = ?,
-             target_kind = ?, target_session_id = ?, controlled_by_json = ?,
-             next_due_at_ms = ?, updated_at_ms = ?
+             ${TARGET_COLUMN_NAMES.map((column) => `${column} = ?`).join(", ")},
+             controlled_by_json = ?, next_due_at_ms = ?,
+             requires_enterprise = MAX(requires_enterprise, ?),
+             updated_at_ms = ?
            WHERE id = ?`,
         )
         .run(
           name ?? row.name,
           prompt ?? row.prompt,
           timingChanged ? JSON.stringify(timing) : row.timing_json,
-          target?.kind ?? row.target_kind,
-          target?.sessionId ?? row.target_session_id,
+          ...targetValues(target ? targetColumns(target) : row),
           controlledBy ? JSON.stringify(controlledBy) : row.controlled_by_json,
           nextDue,
+          patch.requiresEnterprise === true ? 1 : 0,
           nowMs,
           id,
         );
@@ -992,7 +1234,11 @@ export const scheduleStore = {
     });
   },
 
-  /** Delete every live Schedule that targets `sessionId`; returns their ids. */
+  /**
+   * Delete every live Schedule that targets existing session `sessionId`;
+   * returns their ids. A new-session Schedule is never deleted with a session
+   * it started.
+   */
   deleteForTarget(sessionId: string, nowMs = Date.now()): string[] {
     return write((touched) => {
       const ids = (
@@ -1008,6 +1254,17 @@ export const scheduleStore = {
       }
       return ids;
     });
+  },
+
+  /**
+   * A deleted session loses its `scheduled_by` link, and nothing else: the
+   * new-session Schedule that started it, its occurrences and their recorded
+   * `sessionId` stay as history.
+   */
+  unlinkDeletedSession(sessionId: string): void {
+    const session = { type: "session", id: sessionId } as const;
+    for (const link of outgoing(session, "scheduled_by"))
+      removeLink(session, "scheduled_by", { type: "schedule", id: link.toId });
   },
 
   /**
@@ -1113,6 +1370,7 @@ export const scheduleStore = {
           occurrenceId,
         );
       if (Number(changed.changes) === 0) return false;
+      noteStarted(occurrenceId);
       refreshDone(row.schedule_id, nowMs);
       prune(row.schedule_id);
       touched.add(row.schedule_id);
@@ -1130,6 +1388,36 @@ export const scheduleStore = {
           "UPDATE schedule_occurrences SET attempted_at_ms = ? WHERE id = ? AND state = 'claimed'",
         )
         .run(nowMs, occurrenceId);
+      touched.add(row.schedule_id);
+      return true;
+    });
+  },
+
+  /**
+   * Record the session a `claimed` new-session occurrence started. Idempotent:
+   * true when the occurrence is `claimed` and now holds `sessionId`, writing
+   * (and moving the Schedule's revision) only when the column was empty.
+   * False, changing nothing, for a row that is gone, already terminal, not a
+   * new-session occurrence, or attached to another session.
+   */
+  attachOccurrenceSession(occurrenceId: string, sessionId: string): boolean {
+    return write((touched) => {
+      const row = occurrenceRow(occurrenceId);
+      if (
+        !row ||
+        row.state !== "claimed" ||
+        row.target_kind !== "newSession" ||
+        (row.session_id !== null && row.session_id !== sessionId)
+      )
+        return false;
+      if (row.session_id === sessionId) return true;
+      const changed = getDb()
+        .prepare(
+          `UPDATE schedule_occurrences SET session_id = ?
+           WHERE id = ? AND state = 'claimed' AND session_id IS NULL`,
+        )
+        .run(sessionId, occurrenceId);
+      if (Number(changed.changes) === 0) return false;
       touched.add(row.schedule_id);
       return true;
     });
@@ -1261,28 +1549,82 @@ export const scheduleStore = {
     ).map(occurrenceSummaryOf);
   },
 
-  /** The occurrences still owed to a session, oldest due time first. */
-  owedForTarget(sessionId: string): ScheduleOccurrenceRecord[] {
+  /**
+   * The occurrences still owed to a session, oldest due time first: those
+   * that target it, and the new-session openings attached to it whose ids
+   * `openings` names. Closed by default: without `openings` no opening is
+   * owed, so only a caller that holds an opening in this process sends it.
+   */
+  owedForTarget(
+    sessionId: string,
+    openings?: ReadonlySet<string>,
+  ): ScheduleOccurrenceRecord[] {
     return (
       getDb()
         .prepare(
           `SELECT * FROM schedule_occurrences
-           WHERE target_session_id = ? AND state = 'claimed'
+           WHERE state = 'claimed' AND (target_session_id = ?
+             OR (target_kind = 'newSession' AND session_id = ?))
            ORDER BY due_at_ms, id`,
         )
-        .all(sessionId) as unknown as OccurrenceRow[]
-    ).map(occurrenceRecordOf);
+        .all(sessionId, sessionId) as unknown as OccurrenceRow[]
+    )
+      .filter((row) => isOwed(row, openings))
+      .map(occurrenceRecordOf);
   },
 
-  /** Whether any occurrence is still owed to a session: the lane's cheap check. */
-  owesTarget(sessionId: string): boolean {
-    return (
-      getDb()
+  /**
+   * Whether any occurrence is still owed to a session: the lane's cheap
+   * check, with the same `openings` rule as {@link owedForTarget}.
+   */
+  owesTarget(sessionId: string, openings?: ReadonlySet<string>): boolean {
+    const db = getDb();
+    if (
+      db
         .prepare(
           "SELECT 1 FROM schedule_occurrences WHERE target_session_id = ? AND state = 'claimed' LIMIT 1",
         )
         .get(sessionId) !== undefined
-    );
+    )
+      return true;
+    if (!openings || openings.size === 0) return false;
+    return (
+      db
+        .prepare(
+          `SELECT id FROM schedule_occurrences
+           WHERE session_id = ? AND state = 'claimed' AND target_kind = 'newSession'`,
+        )
+        .all(sessionId) as Array<{ id: string }>
+    ).some((row) => openings.has(row.id));
+  },
+
+  /**
+   * The session a `scheduled_by` link names as started by this occurrence
+   * (its metadata `occurrenceId`), read through `links.ts`; undefined when
+   * the occurrence is gone or nothing links it. Synchronous and read-only.
+   */
+  linkedSessionForOccurrence(occurrenceId: string): string | undefined {
+    const row = occurrenceRow(occurrenceId);
+    if (!row) return undefined;
+    return incoming(
+      { type: "schedule", id: row.schedule_id },
+      "scheduled_by",
+    ).find(
+      (link) =>
+        link.fromType === "session" &&
+        (link.metadata as { occurrenceId?: unknown } | undefined)
+          ?.occurrenceId === occurrenceId,
+    )?.fromId;
+  },
+
+  /**
+   * The Schedule whose occurrence started `sessionId`, read from the session's
+   * `scheduled_by` link: the session state's `startedBySchedule`. Undefined
+   * for a session no Schedule started, or once its link is gone.
+   */
+  scheduleIdForSession(sessionId: string): string | undefined {
+    return outgoing({ type: "session", id: sessionId }, "scheduled_by")[0]
+      ?.toId;
   },
 
   /** Every occurrence still `claimed`, oldest due time first: boot recovery. */

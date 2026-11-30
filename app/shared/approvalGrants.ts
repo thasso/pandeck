@@ -198,6 +198,11 @@ export const GRANTABLE_OPERATIONS: readonly GrantableOperation[] = [
     "Create agent definitions and change the persona they run as (a developer gets Bash, Edit and Write) or the model and effort they run on.",
   ),
   op(
+    "schedule",
+    "Schedules: manage other Schedules",
+    "Create, change, switch on or off and delete Schedules for other sessions, and change any Schedule this session does not control. For new-session Schedules: rename, retime, switch on or off and delete. Never creates a new-session Schedule or changes what one runs — its prompt, target or runtime.",
+  ),
+  op(
     "gmailArchive",
     "Gmail: archive mail",
     "Archive the messages a card lists.",
@@ -291,6 +296,16 @@ export function approvalGrantKeys(body: ApprovalBody): string[] {
       // Never granted: each card moves one child to one model the user has
       // not let it run on, so no earlier decision may answer a later one.
       break;
+    case "scheduleChange":
+      // Only a card of nothing but grant rows: a card-always row (a
+      // new-session create, or a change to what one runs) waits for the
+      // user's click whatever the session holds, and so does its card.
+      if (
+        body.items.length > 0 &&
+        body.items.every((item) => item.authority === "grant")
+      )
+        keys.add("schedule");
+      break;
     case "approvalGrantsRequest":
       // Never granted: only the user's click may grant or raise what a request
       // asks for, so approving one request must never pre-approve the next.
@@ -319,6 +334,7 @@ const KIND_LABELS: Record<string, string> = {
   managedPullRequestMerge: "Merge into default branch",
   projectCreate: "Create project",
   agentDefinition: "Agent definition",
+  scheduleChange: "Schedules",
 };
 
 /** A short human name for a grant key, e.g. "Jira: comment". */
