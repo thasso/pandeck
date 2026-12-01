@@ -3122,8 +3122,8 @@ plus `jira_search_issues` and `jira_lookup` (Task-1439), three Confluence read
 tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
 (Task-1439), one Confluence file tool, `confluence_download_attachment`
 (Task-1441), four Slack read tools: `slack_search`, `slack_conversation_read`,
-`slack_thread_read` and `slack_unread` (Task-1454), and one Jira write tool,
-`jira_mutate_issue` (Task-1463).
+`slack_thread_read` and `slack_unread` (Task-1454), eleven GitHub read tools
+(Task-1449, below), and one Jira write tool, `jira_mutate_issue` (Task-1463).
 
 - **Host** (`gatewayTools/`, loaded only by the edge's composition
   `gatewayEdge.ts`, which both edge entries run): one module per tool
@@ -3386,6 +3386,30 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   otherwise "Slack refused `<method>`.", "Slack answered HTTP `<status>`." or
   "Slack's answer could not be read." As for Jira (D5), a result over 60,000
   characters answers `result_too_large`.
+- **GitHub reads** (Task-1449). `github_list_repositories`,
+  `github_search_repositories`, `github_search_code`, `github_get_content`,
+  `github_search_issues`, `github_get_issue`, `github_get_pull_request`,
+  `github_org_activity`, `github_list_actions_runs`, `github_get_actions_run`
+  and `github_get_actions_job_log` (`gatewayTools/githubReads.ts`, action key
+  `github:read`) run the local tools' read core (`githubRead*.ts`) with their
+  schema and description objects (`githubReadSchemas.ts`), as the calling user
+  with the vault's GitHub access view
+  `{kind: "github-oauth", login, accessToken}` (Task-1448), decoded as the push
+  route does. Each call uses a stateless client config: no ETag, rate entry or
+  login is kept for the token, it goes as `Authorization: Bearer` only to
+  `https://api.github.com`, a redirect is followed only within that origin, and
+  a job log's or a file's storage redirect is fetched without it. Where the edge
+  differs: `github_search_issues` refuses a query that names no type (`is:issue`
+  or `is:pr`, D7) before the vault is read; a bare repository name is refused
+  (no default owner); `github_org_activity` needs `org`, reads the day in
+  `timeZone` (UTC unless given) and uses the view's login; a binary file answers
+  status `binary` with its metadata, never its bytes. Failures are fixed texts
+  by class and HTTP status only (401 is the reconnect text; 403 and 429, 404 and
+  410, other 4xx, and the rest each have one), never GitHub's status line, body
+  or URL. Result limits: 450,000 characters for `github_get_content` and
+  `github_get_pull_request`, 250,000 for `github_get_issue` and the job log,
+  150,000 for the lists, org activity and a run, 60,000 for the searches. Not on
+  the edge: notifications, ref checks and the checks watch.
 - **`/mcp`** on the model port, reached by a harness through the box's relay at
   `http://127.0.0.1:<relay port>/mcp`: stateless Streamable HTTP with JSON
   responses, one fresh SDK server and transport per POST. The gate needs the

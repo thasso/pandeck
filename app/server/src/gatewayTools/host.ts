@@ -51,6 +51,7 @@ import {
 } from "./descriptor.ts";
 import {
   atlassianCredentialFor,
+  githubCredentialFor,
   slackCredentialFor,
   type CredentialSource,
 } from "./toolCredential.ts";
@@ -651,6 +652,13 @@ export function createToolHost(
               deadlineAt,
               ...fileLimit,
               credential: () => slackCredentialFor(caller, signal),
+            });
+          case "github":
+            return tool.execute(params, {
+              signal,
+              deadlineAt,
+              ...fileLimit,
+              credential: () => githubCredentialFor(caller, signal),
             });
           default: {
             const never: never = tool;

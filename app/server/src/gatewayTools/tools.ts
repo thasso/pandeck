@@ -9,6 +9,7 @@ import {
 } from "./confluenceMutatePage.ts";
 import { confluenceSearch } from "./confluenceSearch.ts";
 import type { ToolDescriptor } from "./descriptor.ts";
+import { GITHUB_EDGE_READS } from "./githubReads.ts";
 import { jiraGetIssue } from "./jiraGetIssue.ts";
 import { jiraLookup } from "./jiraLookup.ts";
 import { jiraMutateIssue } from "./jiraMutateIssue.ts";
@@ -37,6 +38,7 @@ export function edgeTools(
     slackConversationRead,
     slackThreadRead,
     slackUnread,
+    ...GITHUB_EDGE_READS,
     jiraMutateIssue,
     confluenceMutatePageTool(
       options.confluenceDeletes ?? confluenceDeleteSwitchFor(undefined),

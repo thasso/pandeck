@@ -366,12 +366,12 @@ async function twoUsers(deadlineMs?: number) {
   return { e, a1, a2, b1, tokens, linkA, linkB };
 }
 
-test("the relay lists Jira's, Confluence's and Slack's read tools as read-only, with their schemas whole, and runs jira_lookup", async () => {
+test("the relay lists Jira's, Confluence's, Slack's and GitHub's read tools as read-only, with their schemas whole, and runs jira_lookup", async () => {
   const { a1, tokens } = await twoUsers();
   const client = await mcpClient(a1.url, tokens.a1);
   const { tools } = await client.listTools();
   // The download is listed with its `/mcp` form (Task-1441 P7b).
-  assert.equal(tools.length, 13);
+  assert.equal(tools.length, 24);
   // Every tool but the write tools (Task-1463) is read-only.
   const writes = new Set(["jira_mutate_issue", "confluence_mutate_page"]);
   for (const tool of tools)
@@ -442,6 +442,17 @@ test("an SDK client lists and calls jira_get_issue through the relay, with its o
       "slack_conversation_read",
       "slack_thread_read",
       "slack_unread",
+      "github_list_repositories",
+      "github_search_repositories",
+      "github_search_code",
+      "github_get_content",
+      "github_search_issues",
+      "github_get_issue",
+      "github_get_pull_request",
+      "github_org_activity",
+      "github_list_actions_runs",
+      "github_get_actions_run",
+      "github_get_actions_job_log",
       "jira_mutate_issue",
       "confluence_mutate_page",
     ],
