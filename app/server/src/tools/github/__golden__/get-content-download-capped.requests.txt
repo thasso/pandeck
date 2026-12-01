@@ -1,0 +1,2 @@
+GET https://api.github.com/repos/acme/app/contents/data/notes.txt accept=application/vnd.github+json auth=token
+GET https://raw.githubusercontent.com/acme/app/main/data/notes.txt accept=- auth=none

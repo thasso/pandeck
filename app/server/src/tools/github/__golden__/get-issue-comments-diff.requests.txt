@@ -1,0 +1,3 @@
+GET https://api.github.com/repos/acme/app/issues/42 accept=application/vnd.github+json auth=token
+GET https://api.github.com/repos/acme/app/issues/42/comments?per_page=2 accept=application/vnd.github+json auth=token
+GET https://api.github.com/repos/acme/app/pulls/42 accept=application/vnd.github.diff auth=token

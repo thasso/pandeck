@@ -1,0 +1,1 @@
+GET https://api.github.com/repos/acme/app/contents/docs/READ%20ME.md?ref=v1.2 accept=application/vnd.github+json auth=token

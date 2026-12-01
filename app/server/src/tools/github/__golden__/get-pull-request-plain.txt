@@ -1,0 +1,1 @@
+{"repo":"acme/app","pullRequest":{"number":43,"title":"Draft change","state":"open","draft":true,"mergeable":false,"url":"https://github.com/acme/app/pull/43","author":"bob","head":{"ref":"draft","sha":"3333333333333333333333333333333333333333"},"base":{"ref":"main"}}}

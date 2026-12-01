@@ -1,0 +1,1 @@
+{"repo":"acme/app","pullRequest":{"number":44,"head":{},"base":{},"reviewThreads":[{"id":"PRRT_three","path":"README.md","line":1,"resolved":false,"diffHunk":"@@ -1 +1 @@","url":"https://github.com/acme/app/pull/44#discussion_r301","comments":[{"id":"301","author":"carol","body":"Typo.","createdAt":1783587600000,"url":"https://github.com/acme/app/pull/44#discussion_r301"}]}]}}

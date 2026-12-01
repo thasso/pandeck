@@ -1,0 +1,1 @@
+{"repo":"acme/app","path":"docs/READ ME.md","ref":"v1.2","sha":"5555555555555555555555555555555555555555","url":"https://github.com/acme/app/blob/v1.2/docs/READ%20ME.md","type":"file","size":26,"status":"content","encoding":"utf-8","content":"# Read me\n\nHällo wörld.\n"}

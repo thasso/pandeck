@@ -1,0 +1,1 @@
+GET https://api.github.com/repos/acme/app/actions/runs?branch=main&head_sha=cccccccccccccccccccccccccccccccccccccccc&event=push&status=failure&created=%3E%3D2026-07-01&per_page=2 accept=application/vnd.github+json auth=token

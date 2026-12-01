@@ -1,0 +1,5 @@
+GET https://api.github.com/repos/acme/app/actions/runs/7 accept=application/vnd.github+json auth=token
+GET https://api.github.com/repos/acme/app/actions/runs/7/jobs?per_page=3 accept=application/vnd.github+json auth=token
+GET https://api.github.com/repos/acme/app/actions/runs/7/jobs?per_page=3&page=2 accept=application/vnd.github+json auth=token
+GET https://api.github.com/repos/acme/app/check-runs/902/annotations?per_page=20 accept=application/vnd.github+json auth=token
+GET https://api.github.com/repos/acme/app/check-runs/903/annotations?per_page=20 accept=application/vnd.github+json auth=token

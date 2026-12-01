@@ -1,0 +1,1 @@
+{"repo":"acme/app","path":"assets/logo.png","sha":"8888888888888888888888888888888888888888","url":"https://github.com/acme/app/blob/main/assets/logo.png","type":"file","size":12,"status":"saved_attachment","attachment":{"id":"att-golden-0001","name":"logo.png","mimeType":"image/png","size":12}}

@@ -1,0 +1,1 @@
+{"repo":"acme/app","issue":{"number":7,"title":"Widget crashes on start","state":"closed","isPullRequest":false,"url":"https://github.com/acme/app/issues/7","author":"bob","labels":["bug"],"comments":0,"createdAt":"2026-05-01T09:00:00Z","closedAt":"2026-05-02T09:00:00Z"}}

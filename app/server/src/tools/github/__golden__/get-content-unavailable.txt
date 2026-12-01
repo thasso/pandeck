@@ -1,0 +1,1 @@
+{"repo":"acme/app","path":"empty.dat","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","type":"file","size":3,"status":"unavailable","note":"GitHub returned no inline content or download URL for this file."}

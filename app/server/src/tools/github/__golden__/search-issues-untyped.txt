@@ -1,0 +1,1 @@
+{"q":"widget crash","totalCount":1,"incompleteResults":true,"returned":1,"maxResults":30,"items":[{"number":7,"title":"Widget crashes on start","state":"closed","isPullRequest":false,"repo":"acme/lib","url":"https://github.com/acme/lib/issues/7","author":"bob","labels":["bug"],"createdAt":"2026-05-01T09:00:00Z"}]}

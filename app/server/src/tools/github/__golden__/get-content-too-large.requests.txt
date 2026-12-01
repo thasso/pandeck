@@ -1,0 +1,1 @@
+GET https://api.github.com/repos/acme/app/contents/big.bin accept=application/vnd.github+json auth=token

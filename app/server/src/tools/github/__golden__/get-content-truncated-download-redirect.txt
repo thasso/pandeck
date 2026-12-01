@@ -1,0 +1,1 @@
+{"repo":"acme/app","path":"docs/big.md","sha":"6666666666666666666666666666666666666666","url":"https://github.com/acme/app/blob/main/docs/big.md","type":"file","size":64,"status":"content","encoding":"utf-8","contentTruncated":true,"content":"Line one of "}

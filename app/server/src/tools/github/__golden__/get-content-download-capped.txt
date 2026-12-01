@@ -1,0 +1,1 @@
+{"repo":"acme/app","path":"data/notes.txt","sha":"7777777777777777777777777777777777777777","type":"file","size":12,"status":"content","encoding":"utf-8","content":"0123456789abcdef"}

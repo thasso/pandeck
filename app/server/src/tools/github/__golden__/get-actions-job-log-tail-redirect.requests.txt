@@ -1,0 +1,2 @@
+GET https://api.github.com/repos/acme/app/actions/jobs/91/logs accept=- auth=token
+GET https://pipelines.actions-storage.test/logs/91.txt?sig=FAKE-SIGNATURE-VALUE accept=- auth=none

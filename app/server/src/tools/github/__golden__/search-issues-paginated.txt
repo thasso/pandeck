@@ -1,0 +1,1 @@
+{"q":"org:acme is:issue is:open","totalCount":250,"incompleteResults":false,"returned":2,"maxResults":100,"items":[{"number":1,"title":"First","state":"open","isPullRequest":false,"repo":"acme/app","url":"https://github.com/acme/app/issues/1","author":"alice"},{"number":2,"title":"Second","state":"open","isPullRequest":false,"url":"https://github.com/acme/app/issues/2"}]}

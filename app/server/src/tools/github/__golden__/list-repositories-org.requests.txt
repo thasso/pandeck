@@ -1,0 +1,1 @@
+GET https://api.github.com/orgs/acme/repos?per_page=50&type=private accept=application/vnd.github+json auth=token
