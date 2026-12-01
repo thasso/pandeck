@@ -11,32 +11,63 @@
  * Payloads are compact JSON with null/empty keys dropped, bounded by
  * conservative limits. Mirrors the Jira family conventions (see `jiraTools.ts`).
  */
-import { defineAgentTool } from "../../mcp/tool.ts";
+import { defineAgentTool, type ToolCallContext } from "../../mcp/tool.ts";
 import {
   getGithubDefaultOwner,
   getGithubToolConfig,
 } from "../../githubSettings.ts";
 import { githubGatewayConfigFor } from "../../remoteGithub.ts";
 import {
-  githubGraphql,
   githubPaginate,
   githubRefChecks,
   githubRateLimit,
-  githubRequest,
-  resolveAuthenticatedLogin,
   type GithubTokenConfig,
-  type GithubResponse,
 } from "../../githubClient.ts";
 import {
   hostingProviderFor,
   githubRefChecksVerdict,
 } from "../../gitHosting.ts";
 import {
+  clamp,
+  DEFAULT_REPO_AFFILIATION,
+  dropNulls,
+  githubGetIssue,
+  githubGetPullRequest,
+  githubListRepositories,
+  GithubReadRefusal,
+  githubRepoOf,
+  githubSearchCode,
+  githubSearchIssues,
+  githubSearchRepositories,
+  type GithubGetIssueParams,
+  type GithubGetPullRequestParams,
+  type GithubListRepositoriesParams,
+  type GithubReadDeps,
+  type GithubSearchCodeParams,
+  type GithubSearchIssuesParams,
+  type GithubSearchRepositoriesParams,
+} from "../../githubRead.ts";
+import {
+  githubOrgActivity,
+  type GithubOrgActivityParams,
+} from "../../githubReadActivity.ts";
+import {
+  githubGetContent,
+  type GithubGetContentParams,
+} from "../../githubReadContent.ts";
+import {
+  githubGetActionsJobLog,
+  githubGetActionsRun,
+  githubListActionsRuns,
+  type GithubGetActionsJobLogParams,
+  type GithubGetActionsRunParams,
+  type GithubListActionsRunsParams,
+} from "../../githubReadActions.ts";
+import {
   executeRefCheckWait,
   refCheckWaitParameters,
   type RefCheckWaitParams,
 } from "../refCheckWait.ts";
-import { localDateOf, localDayBoundsMs } from "@assistant/shared/zonedTime";
 import { userTimeZone } from "../../userProfile.ts";
 import { stageSessionAttachment } from "../../sessionAttachments.ts";
 import { createPullRequestCheckWatchTool } from "../pullRequestCheckWatch.ts";
@@ -47,186 +78,86 @@ type ListNotificationsParams = {
   maxResults?: number;
 };
 
-type SearchIssuesParams = {
-  q: string;
-  sort?: "comments" | "reactions" | "created" | "updated";
-  order?: "asc" | "desc";
-  maxResults?: number;
-};
-
-type GetIssueParams = {
-  repo: string;
-  number: number;
-  includeBody?: boolean;
-  includeComments?: boolean;
-  maxComments?: number;
-  includeDiff?: boolean;
-  maxDiffChars?: number;
-};
-
-type GetPullRequestParams = {
-  repo: string;
-  number: number;
-  includeBody?: boolean;
-  includeCommits?: boolean;
-  includeFiles?: boolean;
-  includePatch?: boolean;
-  includeComments?: boolean;
-  includeReviews?: boolean;
-  includeReviewThreads?: boolean;
-  maxCommits?: number;
-  maxFiles?: number;
-  maxComments?: number;
-  maxReviews?: number;
-  maxPatchChars?: number;
-};
-
-type OrgActivityParams = {
-  org?: string;
-  date?: string;
-  maxEvents?: number;
-};
-
-type ListRepositoriesParams = {
-  org?: string;
-  affiliation?: string;
-  visibility?: "all" | "public" | "private";
-  sort?: "created" | "updated" | "pushed" | "full_name";
-  direction?: "asc" | "desc";
-  maxResults?: number;
-};
-
-type SearchRepositoriesParams = {
-  q: string;
-  sort?: "stars" | "forks" | "help-wanted-issues" | "updated";
-  order?: "asc" | "desc";
-  maxResults?: number;
-};
-
-type SearchCodeParams = {
-  q: string;
-  maxResults?: number;
-};
-
-type GetContentParams = {
-  repo: string;
-  path?: string;
-  ref?: string;
-  maxChars?: number;
-  maxDownloadBytes?: number;
-};
+type SearchIssuesParams = GithubSearchIssuesParams;
+type GetIssueParams = GithubGetIssueParams;
+type GetPullRequestParams = GithubGetPullRequestParams;
+type OrgActivityParams = GithubOrgActivityParams;
+type ListRepositoriesParams = GithubListRepositoriesParams;
+type SearchRepositoriesParams = GithubSearchRepositoriesParams;
+type SearchCodeParams = GithubSearchCodeParams;
+type GetContentParams = GithubGetContentParams;
+type ListActionsRunsParams = GithubListActionsRunsParams;
+type GetActionsRunParams = GithubGetActionsRunParams;
+type GetActionsJobLogParams = GithubGetActionsJobLogParams;
 
 type GetRefChecksParams = RefCheckWaitParams & {
   repo: string;
   ref: string;
 };
 
-type ListActionsRunsParams = {
-  repo: string;
-  branch?: string;
-  headSha?: string;
-  event?: string;
-  status?: string;
-  created?: string;
-  maxResults?: number;
-};
-
-type GetActionsRunParams = {
-  repo: string;
-  runId: number;
-  includeJobs?: boolean;
-  includeAnnotations?: boolean;
-  maxJobs?: number;
-};
-
-type GetActionsJobLogParams = {
-  repo: string;
-  jobId: number;
-  maxChars?: number;
-  fromEnd?: boolean;
-};
-
-/** `/user/repos` affiliations that include private org/member/collaborator repos. */
-const DEFAULT_REPO_AFFILIATION = "owner,collaborator,organization_member";
-
-/** Cap directory listings so a large tree stays compact. */
-const MAX_DIR_ENTRIES = 300;
-
-/** GitHub's Events API returns at most 300 events across 10 pages of 30. */
-const GITHUB_EVENTS_HARD_CAP = 300;
-/** Cap notable per-repo items so the digest stays compact. */
-const MAX_ITEMS_PER_REPO = 20;
-
-/** Shallow-drop null/undefined/empty-string/empty-array keys to keep payloads compact. */
-function dropNulls<T extends Record<string, unknown>>(obj: T): Partial<T> {
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(obj)) {
-    if (value === null || value === undefined) continue;
-    if (typeof value === "string" && value === "") continue;
-    if (Array.isArray(value) && value.length === 0) continue;
-    out[key] = value;
-  }
-  return out as Partial<T>;
-}
-
-function clamp(
-  value: number | undefined,
-  fallback: number,
-  min: number,
-  max: number,
-): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-  return Math.min(max, Math.max(min, Math.trunc(value)));
-}
-
 /** Resolve `owner/repo` (or bare `repo` with the configured default owner) into its parts. */
 export function resolveRepo(repo: string): { owner: string; repo: string } {
-  const trimmed = repo.trim().replace(/^https?:\/\/github\.com\//i, "");
-  const parts = trimmed.split("/").filter(Boolean);
-  if (parts.length >= 2) return { owner: parts[0]!, repo: parts[1]! };
-  const owner = getGithubDefaultOwner();
-  if (parts.length === 1 && owner) return { owner, repo: parts[0]! };
-  throw new Error(
-    `Could not resolve repository "${repo}". Pass it as "owner/repo" or set a default owner in Settings → GitHub.`,
-  );
-}
-
-function compactUser(user: unknown): string | null {
-  if (!user || typeof user !== "object") return null;
-  const login = (user as { login?: unknown }).login;
-  return typeof login === "string" ? login : null;
-}
-
-/** Highest role the token holds on a repo (admin > maintain > push > triage > pull). */
-function highestPermission(perms: unknown): string | null {
-  if (!perms || typeof perms !== "object") return null;
-  const p = perms as Record<string, unknown>;
-  for (const role of ["admin", "maintain", "push", "triage", "pull"]) {
-    if (p[role] === true) return role;
+  try {
+    return githubRepoOf(repo, getGithubDefaultOwner);
+  } catch (err) {
+    throw localRefusal(err, { repo });
   }
-  return null;
 }
 
-/** Compact, normalized repository metadata shared by list/search results. */
-function compactRepo(r: Record<string, any>): Partial<Record<string, unknown>> {
-  return dropNulls({
-    fullName: r.full_name ?? null,
-    owner: compactUser(r.owner),
-    private: r.private === true ? true : null,
-    visibility: r.visibility ?? null,
-    fork: r.fork === true ? true : null,
-    archived: r.archived === true ? true : null,
-    description: r.description ?? null,
-    url: r.html_url ?? null,
-    defaultBranch: r.default_branch ?? null,
-    language: r.language ?? null,
-    topics: Array.isArray(r.topics) ? r.topics : [],
-    permission: highestPermission(r.permissions),
-    pushedAt: r.pushed_at ?? null,
-    updatedAt: r.updated_at ?? null,
-    sshUrl: r.ssh_url ?? null,
-    cloneUrl: r.clone_url ?? null,
-  });
+/** What the local tools hand the read core: the call's signal, Settings' default owner. */
+function localDeps(ctx: ToolCallContext): GithubReadDeps {
+  return {
+    ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+    defaultOwner: getGithubDefaultOwner,
+  };
+}
+
+/** The call's parameters, whose `repo` or `date` a refusal echoes. */
+type RefusalInput = { readonly [key: string]: unknown };
+
+/**
+ * A core refusal in the local tools' words, which point at Settings and echo
+ * the input; any other failure passes through unchanged.
+ */
+function localRefusal(err: unknown, input: RefusalInput): unknown {
+  if (!(err instanceof GithubReadRefusal)) return err;
+  switch (err.kind) {
+    case "repo":
+      return new Error(
+        `Could not resolve repository "${input.repo as string}". Pass it as "owner/repo" or set a default owner in Settings → GitHub.`,
+      );
+    case "org":
+      return new Error(
+        "Provide an org, or set a default owner in Settings → GitHub.",
+      );
+    case "date":
+      return new Error(
+        `date must be YYYY-MM-DD, got "${input.date as string}".`,
+      );
+    default:
+      return new Error(err.message);
+  }
+}
+
+/**
+ * Run one read on the Settings PAT (read first, so its settings hint leads)
+ * and answer the payload as compact JSON text.
+ */
+async function answer<T>(
+  read: (config: GithubTokenConfig) => Promise<T>,
+  input: RefusalInput,
+) {
+  const config = getGithubToolConfig();
+  let payload: T;
+  try {
+    payload = await read(config);
+  } catch (err) {
+    throw localRefusal(err, input);
+  }
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(payload) }],
+    details: payload,
+  };
 }
 
 export const githubListNotificationsTool =
@@ -330,60 +261,11 @@ export const githubSearchIssuesTool = defineAgentTool<SearchIssuesParams>({
       },
     },
   },
-  async execute(params, ctx) {
-    const config = getGithubToolConfig();
-    const q = params.q.trim();
-    if (!q) throw new Error("q must be a non-empty GitHub search query.");
-    const maxResults = clamp(params.maxResults, 30, 1, 100);
-    const res = await githubRequest<{
-      total_count?: number;
-      incomplete_results?: boolean;
-      items?: Record<string, any>[];
-    }>(config, "GET", "/search/issues", {
-      query: {
-        q,
-        sort: params.sort,
-        order: params.order,
-        per_page: maxResults,
-      },
-      ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-    });
-    const items = (res.data.items ?? []).slice(0, maxResults).map((item) =>
-      dropNulls({
-        number: item.number ?? null,
-        title: item.title ?? null,
-        state: item.state ?? null,
-        isPullRequest: Boolean(item.pull_request),
-        draft: item.draft === true ? true : null,
-        repo: repoFromIssueUrl(item.repository_url),
-        url: item.html_url ?? null,
-        author: compactUser(item.user),
-        assignees: Array.isArray(item.assignees)
-          ? item.assignees.map(compactUser).filter(Boolean)
-          : [],
-        labels: Array.isArray(item.labels)
-          ? item.labels
-              .map((l: any) => (typeof l === "string" ? l : l?.name))
-              .filter(Boolean)
-          : [],
-        comments: typeof item.comments === "number" ? item.comments : null,
-        createdAt: item.created_at ?? null,
-        updatedAt: item.updated_at ?? null,
-      }),
-    );
-    const payload = {
-      q,
-      totalCount: res.data.total_count ?? items.length,
-      incompleteResults: res.data.incomplete_results === true,
-      returned: items.length,
-      maxResults,
-      items,
-    };
-    return {
-      content: [{ type: "text", text: JSON.stringify(payload) }],
-      details: payload,
-    };
-  },
+  execute: (params, ctx) =>
+    answer(
+      (config) => githubSearchIssues(config, params, localDeps(ctx)),
+      params,
+    ),
 });
 
 export const githubGetIssueTool = defineAgentTool<GetIssueParams>({
@@ -426,133 +308,9 @@ export const githubGetIssueTool = defineAgentTool<GetIssueParams>({
       },
     },
   },
-  async execute(params, ctx) {
-    const config = getGithubToolConfig();
-    const { owner, repo } = resolveRepo(params.repo);
-    const number = clamp(params.number, 0, 1, Number.MAX_SAFE_INTEGER);
-    const includeBody = params.includeBody !== false;
-    const base = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}`;
-
-    const issueRes = await githubRequest<Record<string, any>>(
-      config,
-      "GET",
-      base,
-      { ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}) },
-    );
-    const issue = issueRes.data;
-    const isPr = Boolean(issue.pull_request);
-
-    const comments =
-      params.includeComments === true
-        ? await fetchComments(
-            config,
-            owner,
-            repo,
-            number,
-            clamp(params.maxComments, 10, 1, 50),
-            ctx.signal,
-          )
-        : null;
-
-    const diff =
-      isPr && params.includeDiff === true
-        ? await fetchPrDiff(
-            config,
-            owner,
-            repo,
-            number,
-            clamp(params.maxDiffChars, 20000, 1000, 100000),
-            ctx.signal,
-          )
-        : null;
-
-    const payload = {
-      repo: `${owner}/${repo}`,
-      issue: dropNulls({
-        number: issue.number ?? number,
-        title: issue.title ?? null,
-        state: issue.state ?? null,
-        isPullRequest: isPr,
-        draft: issue.draft === true ? true : null,
-        url: issue.html_url ?? null,
-        author: compactUser(issue.user),
-        assignees: Array.isArray(issue.assignees)
-          ? issue.assignees.map(compactUser).filter(Boolean)
-          : [],
-        labels: Array.isArray(issue.labels)
-          ? issue.labels
-              .map((l: any) => (typeof l === "string" ? l : l?.name))
-              .filter(Boolean)
-          : [],
-        milestone: issue.milestone?.title ?? null,
-        comments: typeof issue.comments === "number" ? issue.comments : null,
-        createdAt: issue.created_at ?? null,
-        updatedAt: issue.updated_at ?? null,
-        closedAt: issue.closed_at ?? null,
-        ...(includeBody
-          ? { body: typeof issue.body === "string" ? issue.body : null }
-          : {}),
-        ...(comments ? { commentList: comments } : {}),
-        ...(diff ? { diff: diff.text, diffTruncated: diff.truncated } : {}),
-      }),
-    };
-    return {
-      content: [{ type: "text", text: JSON.stringify(payload) }],
-      details: payload,
-    };
-  },
+  execute: (params, ctx) =>
+    answer((config) => githubGetIssue(config, params, localDeps(ctx)), params),
 });
-
-async function fetchComments(
-  config: GithubTokenConfig,
-  owner: string,
-  repo: string,
-  number: number,
-  maxComments: number,
-  signal?: AbortSignal,
-) {
-  const { items } = await githubPaginate<Record<string, any>>(
-    config,
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/comments`,
-    {
-      maxItems: maxComments,
-      ...(signal !== undefined ? { signal } : {}),
-    },
-  );
-  return items.map((comment) =>
-    dropNulls({
-      author: compactUser(comment.user),
-      createdAt: comment.created_at ?? null,
-      body: typeof comment.body === "string" ? comment.body : null,
-      url: comment.html_url ?? null,
-    }),
-  );
-}
-
-async function fetchPrDiff(
-  config: GithubTokenConfig,
-  owner: string,
-  repo: string,
-  number: number,
-  maxDiffChars: number,
-  signal?: AbortSignal,
-): Promise<{ text: string; truncated: boolean }> {
-  const res = await githubRequest<string>(
-    config,
-    "GET",
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${number}`,
-    {
-      accept: "application/vnd.github.diff",
-      ...(signal !== undefined ? { signal } : {}),
-    },
-  );
-  const full = typeof res.data === "string" ? res.data : "";
-  return {
-    text: full.slice(0, maxDiffChars),
-    truncated: full.length > maxDiffChars,
-  };
-}
-
 export const githubGetPullRequestTool = defineAgentTool<GetPullRequestParams>({
   name: "github_get_pull_request",
   label: "GitHub: Get Pull Request",
@@ -628,256 +386,12 @@ export const githubGetPullRequestTool = defineAgentTool<GetPullRequestParams>({
       },
     },
   },
-  async execute(params, ctx) {
-    const config = getGithubToolConfig();
-    const { owner, repo } = resolveRepo(params.repo);
-    const number = clamp(params.number, 0, 1, Number.MAX_SAFE_INTEGER);
-    const includeBody = params.includeBody !== false;
-    const threadProvider =
-      params.includeReviewThreads === true
-        ? hostingProviderFor({ service: "github", owner, repo }, ctx.signal)
-        : null;
-    const prBase = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${number}`;
-
-    const prRes = await githubRequest<Record<string, any>>(
-      config,
-      "GET",
-      prBase,
-      { ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}) },
-    );
-    const pr = prRes.data;
-
-    const [commits, files, comments, reviews, reviewThreads] =
-      await Promise.all([
-        params.includeCommits === true
-          ? fetchPrCommits(
-              config,
-              prBase,
-              clamp(params.maxCommits, 30, 1, 100),
-              ctx.signal,
-            )
-          : Promise.resolve(null),
-        params.includeFiles === true
-          ? fetchPrFiles(
-              config,
-              prBase,
-              clamp(params.maxFiles, 50, 1, 300),
-              params.includePatch === true,
-              clamp(params.maxPatchChars, 6000, 500, 40_000),
-              ctx.signal,
-            )
-          : Promise.resolve(null),
-        params.includeComments === true
-          ? fetchComments(
-              config,
-              owner,
-              repo,
-              number,
-              clamp(params.maxComments, 20, 1, 100),
-              ctx.signal,
-            )
-          : Promise.resolve(null),
-        params.includeReviews === true
-          ? fetchPrReviews(
-              config,
-              owner,
-              repo,
-              number,
-              clamp(params.maxReviews, 30, 1, 100),
-              ctx.signal,
-            )
-          : Promise.resolve(null),
-        threadProvider
-          ? threadProvider.pullRequestConversation(number, {
-              threadsOnly: true,
-            })
-          : Promise.resolve(null),
-      ]);
-
-    const payload = {
-      repo: `${owner}/${repo}`,
-      pullRequest: dropNulls({
-        number: pr.number ?? number,
-        title: pr.title ?? null,
-        state: pr.merged === true ? "merged" : (pr.state ?? null),
-        draft: pr.draft === true ? true : null,
-        merged: pr.merged === true ? true : null,
-        mergeable: typeof pr.mergeable === "boolean" ? pr.mergeable : null,
-        url: pr.html_url ?? null,
-        author: compactUser(pr.user),
-        head: dropNulls({
-          ref: pr.head?.ref ?? null,
-          sha: pr.head?.sha ?? null,
-          repo: pr.head?.repo?.full_name ?? null,
-        }),
-        base: dropNulls({
-          ref: pr.base?.ref ?? null,
-          sha: pr.base?.sha ?? null,
-          repo: pr.base?.repo?.full_name ?? null,
-        }),
-        requestedReviewers: Array.isArray(pr.requested_reviewers)
-          ? pr.requested_reviewers.map(compactUser).filter(Boolean)
-          : [],
-        assignees: Array.isArray(pr.assignees)
-          ? pr.assignees.map(compactUser).filter(Boolean)
-          : [],
-        labels: Array.isArray(pr.labels)
-          ? pr.labels
-              .map((l: any) => (typeof l === "string" ? l : l?.name))
-              .filter(Boolean)
-          : [],
-        milestone: pr.milestone?.title ?? null,
-        commitCount: typeof pr.commits === "number" ? pr.commits : null,
-        changedFiles:
-          typeof pr.changed_files === "number" ? pr.changed_files : null,
-        additions: typeof pr.additions === "number" ? pr.additions : null,
-        deletions: typeof pr.deletions === "number" ? pr.deletions : null,
-        createdAt: pr.created_at ?? null,
-        updatedAt: pr.updated_at ?? null,
-        closedAt: pr.closed_at ?? null,
-        mergedAt: pr.merged_at ?? null,
-        ...(includeBody
-          ? { body: typeof pr.body === "string" ? pr.body : null }
-          : {}),
-        ...(commits ? { commits } : {}),
-        ...(files ? { files } : {}),
-        ...(comments ? { commentList: comments } : {}),
-        ...(reviews ? { reviews } : {}),
-        ...(reviewThreads
-          ? {
-              reviewThreads: reviewThreads.threads.slice(
-                -clamp(params.maxReviews, 30, 1, 100),
-              ),
-              ...((reviewThreads.threadsTotal ?? reviewThreads.threads.length) >
-                clamp(params.maxReviews, 30, 1, 100) ||
-              reviewThreads.threadsTotal !== undefined
-                ? { reviewThreadsTruncated: true }
-                : {}),
-            }
-          : {}),
-      }),
-    };
-    return {
-      content: [{ type: "text", text: JSON.stringify(payload) }],
-      details: payload,
-    };
-  },
+  execute: (params, ctx) =>
+    answer(
+      (config) => githubGetPullRequest(config, params, localDeps(ctx)),
+      params,
+    ),
 });
-
-async function fetchPrCommits(
-  config: GithubTokenConfig,
-  prBase: string,
-  maxCommits: number,
-  signal?: AbortSignal,
-) {
-  const { items } = await githubPaginate<Record<string, any>>(
-    config,
-    `${prBase}/commits`,
-    { maxItems: maxCommits, ...(signal !== undefined ? { signal } : {}) },
-  );
-  return items.map((c) =>
-    dropNulls({
-      sha: typeof c.sha === "string" ? c.sha.slice(0, 12) : null,
-      message:
-        typeof c.commit?.message === "string"
-          ? c.commit.message.split("\n", 1)[0]
-          : null,
-      author: c.author
-        ? compactUser(c.author)
-        : (c.commit?.author?.name ?? null),
-    }),
-  );
-}
-
-async function fetchPrFiles(
-  config: GithubTokenConfig,
-  prBase: string,
-  maxFiles: number,
-  includePatch: boolean,
-  maxPatchChars: number,
-  signal?: AbortSignal,
-) {
-  const { items } = await githubPaginate<Record<string, any>>(
-    config,
-    `${prBase}/files`,
-    { maxItems: maxFiles, ...(signal !== undefined ? { signal } : {}) },
-  );
-  return items.map((f) =>
-    dropNulls({
-      filename: f.filename ?? null,
-      status: f.status ?? null,
-      additions: typeof f.additions === "number" ? f.additions : null,
-      deletions: typeof f.deletions === "number" ? f.deletions : null,
-      ...(includePatch && typeof f.patch === "string"
-        ? {
-            patch: f.patch.slice(0, maxPatchChars),
-            patchTruncated: f.patch.length > maxPatchChars ? true : null,
-          }
-        : {}),
-    }),
-  );
-}
-
-async function fetchPrReviews(
-  config: GithubTokenConfig,
-  owner: string,
-  repo: string,
-  number: number,
-  maxReviews: number,
-  signal?: AbortSignal,
-) {
-  const data = await githubGraphql<{
-    repository?: {
-      pullRequest?: { reviews?: { nodes?: Array<Record<string, any> | null> } };
-    };
-  }>(
-    config,
-    `query($owner: String!, $name: String!, $number: Int!) {
-    repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-      reviews(last: 100, states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]) { nodes { author { login } state body submittedAt url } }
-    } }
-  }`,
-    { owner, name: repo, number },
-    signal,
-  );
-  if (!data.repository?.pullRequest)
-    throw new Error(`Pull request #${number} was not found.`);
-  return (data.repository.pullRequest.reviews?.nodes ?? [])
-    .filter(
-      (r): r is Record<string, any> => r !== null && r.state !== "PENDING",
-    )
-    .slice(-maxReviews)
-    .map((r) =>
-      dropNulls({
-        author: compactUser(r.author),
-        state: r.state ?? null,
-        body: typeof r.body === "string" && r.body ? r.body : null,
-        submittedAt: r.submittedAt ?? null,
-        url: r.url ?? null,
-      }),
-    );
-}
-
-type RepoAggregate = {
-  repo: string;
-  events: number;
-  actors: Set<string>;
-  pushes: number;
-  commits: number;
-  prsOpened: number;
-  prsMerged: number;
-  prsClosed: number;
-  issuesOpened: number;
-  issuesClosed: number;
-  comments: number;
-  reviews: number;
-  branchesCreated: number;
-  tagsCreated: number;
-  releases: number;
-  items: Array<Record<string, unknown>>;
-  itemsTruncated: boolean;
-};
-
 export const githubOrgActivityTool = defineAgentTool<OrgActivityParams>({
   name: "github_org_activity",
   label: "GitHub: Org Activity",
@@ -903,387 +417,16 @@ export const githubOrgActivityTool = defineAgentTool<OrgActivityParams>({
       },
     },
   },
-  async execute(params, ctx) {
-    const config = getGithubToolConfig();
-    const org = (params.org?.trim() || getGithubDefaultOwner()).trim();
-    if (!org)
-      throw new Error(
-        "Provide an org, or set a default owner in Settings → GitHub.",
-      );
-    const timeZone = userTimeZone();
-    const date = normalizeDate(params.date, timeZone);
-    const maxEvents = clamp(
-      params.maxEvents,
-      GITHUB_EVENTS_HARD_CAP,
-      1,
-      GITHUB_EVENTS_HARD_CAP,
-    );
-    const { startMs: fromMs, endMs: toMs } = localDayBoundsMs(date, timeZone);
-
-    const scan = await scanOrgEvents(config, org, {
-      fromMs,
-      toMs,
-      maxEvents,
-      ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-    });
-    const repos = new Map<string, RepoAggregate>();
-    const byType: Record<string, number> = {};
-    const actorTotals = new Map<string, number>();
-
-    for (const event of scan.inWindow) {
-      const type = event.type ?? "UnknownEvent";
-      byType[type] = (byType[type] ?? 0) + 1;
-      const actor = event.actor?.login ?? null;
-      if (actor) actorTotals.set(actor, (actorTotals.get(actor) ?? 0) + 1);
-      const repoName = event.repo?.name;
-      if (!repoName) continue;
-      aggregateEvent(getRepoAggregate(repos, repoName), event, actor);
-    }
-
-    const repoList = [...repos.values()]
-      .sort((a, b) => b.events - a.events || a.repo.localeCompare(b.repo))
-      .map((repo) =>
-        dropNulls({
-          repo: repo.repo,
-          events: repo.events,
-          actors: [...repo.actors].sort(),
-          pushes: repo.pushes || null,
-          commits: repo.commits || null,
-          prsOpened: repo.prsOpened || null,
-          prsMerged: repo.prsMerged || null,
-          prsClosed: repo.prsClosed || null,
-          issuesOpened: repo.issuesOpened || null,
-          issuesClosed: repo.issuesClosed || null,
-          comments: repo.comments || null,
-          reviews: repo.reviews || null,
-          branchesCreated: repo.branchesCreated || null,
-          tagsCreated: repo.tagsCreated || null,
-          releases: repo.releases || null,
-          items: repo.items,
-          itemsTruncated: repo.itemsTruncated ? true : null,
+  execute: (params, ctx) =>
+    answer(
+      (config) =>
+        githubOrgActivity(config, params, {
+          ...localDeps(ctx),
+          timeZone: userTimeZone(),
         }),
-      );
-
-    const notes = [
-      "The Events API is delayed (seconds to hours) and capped at ~300 events / 90 days.",
-      "Only events visible to the authenticated user are included; repos the user cannot access are omitted.",
-    ];
-    if (scan.source === "public-org") {
-      notes.push(
-        `Falling back to the org's PUBLIC events feed (${scan.fallbackReason ?? "user dashboard unavailable"}); private-repo activity is not included. This is usually sparse/stale.`,
-      );
-    }
-    if (!scan.exhausted) {
-      notes.push(
-        `Scan budget (${maxEvents} events) was reached before the start of the day, so older ${date} activity is missing (a busy day can exceed the API's 300-event cap).`,
-      );
-    }
-
-    const payload = {
-      org,
-      date,
-      timeZone,
-      source: scan.source,
-      window: {
-        from: new Date(fromMs).toISOString(),
-        to: new Date(toMs).toISOString(),
-      },
-      eventsScanned: scan.scanned,
-      eventsInWindow: scan.inWindow.length,
-      exhausted: scan.exhausted,
-      byType,
-      topActors: [...actorTotals.entries()]
-        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-        .slice(0, 15)
-        .map(([login, events]) => ({ login, events })),
-      repos: repoList,
-      notes,
-    };
-    return {
-      content: [{ type: "text", text: JSON.stringify(payload) }],
-      details: payload,
-    };
-  },
+      params,
+    ),
 });
-
-type OrgEventSource = "user-dashboard" | "public-org";
-
-/** Raw org-feed event. */
-type OrgEvent = {
-  id?: string;
-  type?: string;
-  actor?: { login?: string };
-  repo?: { name?: string };
-  payload?: Record<string, any>;
-  created_at?: string;
-};
-
-/**
- * Scan org events newest-first, keeping those inside [fromMs, toMs); stop once older.
- *
- * Prefers the authenticated user's org dashboard (`/users/{login}/events/orgs/{org}`),
- * which includes PRIVATE activity the user can see (pushes, PR reviews, etc.) and is
- * near-real-time. The public `/orgs/{org}/events` feed is only used as a fallback for
- * orgs the user is not a member of — it omits pushes and private repos and is stale.
- */
-async function scanOrgEvents(
-  config: GithubTokenConfig,
-  org: string,
-  opts: {
-    fromMs: number;
-    toMs: number;
-    maxEvents: number;
-    signal?: AbortSignal;
-  },
-): Promise<{
-  inWindow: OrgEvent[];
-  scanned: number;
-  exhausted: boolean;
-  source: OrgEventSource;
-  fallbackReason?: string;
-}> {
-  const login = await resolveAuthenticatedLogin(config, opts.signal);
-  if (login) {
-    try {
-      const scan = await pageEvents(
-        config,
-        `/users/${encodeURIComponent(login)}/events/orgs/${encodeURIComponent(org)}`,
-        opts,
-      );
-      return { ...scan, source: "user-dashboard" };
-    } catch (err) {
-      // Not a member of the org (403/404) or dashboard unavailable — fall back to public.
-      const scan = await pageEvents(
-        config,
-        `/orgs/${encodeURIComponent(org)}/events`,
-        opts,
-      );
-      return { ...scan, source: "public-org", fallbackReason: shortError(err) };
-    }
-  }
-  const scan = await pageEvents(
-    config,
-    `/orgs/${encodeURIComponent(org)}/events`,
-    opts,
-  );
-  return {
-    ...scan,
-    source: "public-org",
-    fallbackReason: "could not resolve the authenticated user",
-  };
-}
-
-async function pageEvents(
-  config: GithubTokenConfig,
-  path: string,
-  opts: {
-    fromMs: number;
-    toMs: number;
-    maxEvents: number;
-    signal?: AbortSignal;
-  },
-): Promise<{ inWindow: OrgEvent[]; scanned: number; exhausted: boolean }> {
-  const inWindow: OrgEvent[] = [];
-  let nextUrl: string | null = path;
-  let query: Record<string, string | number | boolean | undefined> | undefined =
-    { per_page: 100 };
-  let scanned = 0;
-  let reachedOlder = false;
-  while (nextUrl && scanned < opts.maxEvents && !reachedOlder) {
-    const res: GithubResponse<OrgEvent[]> = await githubRequest<OrgEvent[]>(
-      config,
-      "GET",
-      nextUrl,
-      {
-        ...(query !== undefined ? { query } : {}),
-        ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
-      },
-    );
-    query = undefined;
-    const batch = Array.isArray(res.data) ? res.data : [];
-    if (batch.length === 0) {
-      nextUrl = null;
-      break;
-    }
-    for (const event of batch) {
-      scanned += 1;
-      const created = event.created_at ? Date.parse(event.created_at) : NaN;
-      if (!Number.isFinite(created)) continue;
-      if (created < opts.fromMs) {
-        reachedOlder = true;
-        break;
-      }
-      if (created >= opts.toMs) continue; // newer than the requested day
-      inWindow.push(event);
-      if (scanned >= opts.maxEvents) break;
-    }
-    nextUrl = res.nextUrl;
-  }
-  // Full day coverage when we saw an event older than the window or ran out of events.
-  return { inWindow, scanned, exhausted: reachedOlder || !nextUrl };
-}
-
-function shortError(err: unknown): string {
-  const msg = err instanceof Error ? err.message : String(err);
-  const status = msg.match(/HTTP (\d{3})/);
-  return status ? `HTTP ${status[1]}` : msg.slice(0, 80);
-}
-
-function getRepoAggregate(
-  repos: Map<string, RepoAggregate>,
-  repo: string,
-): RepoAggregate {
-  let agg = repos.get(repo);
-  if (!agg) {
-    agg = {
-      repo,
-      events: 0,
-      actors: new Set(),
-      pushes: 0,
-      commits: 0,
-      prsOpened: 0,
-      prsMerged: 0,
-      prsClosed: 0,
-      issuesOpened: 0,
-      issuesClosed: 0,
-      comments: 0,
-      reviews: 0,
-      branchesCreated: 0,
-      tagsCreated: 0,
-      releases: 0,
-      items: [],
-      itemsTruncated: false,
-    };
-    repos.set(repo, agg);
-  }
-  return agg;
-}
-
-function pushItem(agg: RepoAggregate, item: Record<string, unknown>): void {
-  if (agg.items.length >= MAX_ITEMS_PER_REPO) {
-    agg.itemsTruncated = true;
-    return;
-  }
-  agg.items.push(dropNulls(item));
-}
-
-function aggregateEvent(
-  agg: RepoAggregate,
-  event: OrgEvent,
-  actor: string | null,
-): void {
-  agg.events += 1;
-  if (actor) agg.actors.add(actor);
-  const p = event.payload ?? {};
-  switch (event.type) {
-    case "PushEvent": {
-      agg.pushes += 1;
-      const size =
-        typeof p.size === "number"
-          ? p.size
-          : Array.isArray(p.commits)
-            ? p.commits.length
-            : 0;
-      agg.commits += size;
-      pushItem(agg, {
-        kind: "push",
-        ref: refName(p.ref),
-        commits: size || null,
-        actor,
-      });
-      break;
-    }
-    case "PullRequestEvent": {
-      const merged = p.pull_request?.merged === true;
-      const action =
-        p.action === "closed" ? (merged ? "merged" : "closed") : p.action;
-      if (action === "opened" || action === "reopened") agg.prsOpened += 1;
-      else if (action === "merged") agg.prsMerged += 1;
-      else if (action === "closed") agg.prsClosed += 1;
-      pushItem(agg, {
-        kind: "pr",
-        action,
-        number: p.pull_request?.number ?? p.number ?? null,
-        title: p.pull_request?.title ?? null,
-        url: p.pull_request?.html_url ?? null,
-        actor,
-      });
-      break;
-    }
-    case "PullRequestReviewEvent":
-      agg.reviews += 1;
-      pushItem(agg, {
-        kind: "review",
-        state: p.review?.state ?? null,
-        number: p.pull_request?.number ?? null,
-        url: p.review?.html_url ?? p.pull_request?.html_url ?? null,
-        actor,
-      });
-      break;
-    case "PullRequestReviewCommentEvent":
-    case "IssueCommentEvent":
-      agg.comments += 1;
-      break;
-    case "IssuesEvent": {
-      if (p.action === "opened" || p.action === "reopened")
-        agg.issuesOpened += 1;
-      else if (p.action === "closed") agg.issuesClosed += 1;
-      pushItem(agg, {
-        kind: "issue",
-        action: p.action ?? null,
-        number: p.issue?.number ?? null,
-        title: p.issue?.title ?? null,
-        url: p.issue?.html_url ?? null,
-        actor,
-      });
-      break;
-    }
-    case "ReleaseEvent":
-      agg.releases += 1;
-      pushItem(agg, {
-        kind: "release",
-        action: p.action ?? null,
-        tag: p.release?.tag_name ?? null,
-        name: p.release?.name ?? null,
-        url: p.release?.html_url ?? null,
-        actor,
-      });
-      break;
-    case "CreateEvent": {
-      if (p.ref_type === "branch") {
-        agg.branchesCreated += 1;
-        pushItem(agg, { kind: "branch", ref: p.ref ?? null, actor });
-      } else if (p.ref_type === "tag") {
-        agg.tagsCreated += 1;
-        pushItem(agg, { kind: "tag", ref: p.ref ?? null, actor });
-      } else if (p.ref_type === "repository")
-        pushItem(agg, { kind: "repo-created", actor });
-      break;
-    }
-    default:
-      break;
-  }
-}
-
-function refName(ref: unknown): string | null {
-  if (typeof ref !== "string") return null;
-  return ref.replace(/^refs\/(heads|tags)\//, "");
-}
-
-/** User-local YYYY-MM-DD; defaults to today in `timeZone`. */
-function normalizeDate(date: string | undefined, timeZone: string): string {
-  const trimmed = date?.trim();
-  if (trimmed && /^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
-  if (trimmed) throw new Error(`date must be YYYY-MM-DD, got "${date}".`);
-  return localDateOf(Date.now(), timeZone);
-}
-
-/** Derive `owner/repo` from a REST `repository_url` (…/repos/owner/repo). */
-function repoFromIssueUrl(url: unknown): string | null {
-  if (typeof url !== "string") return null;
-  const match = url.match(/\/repos\/([^/]+)\/([^/]+)$/);
-  return match ? `${match[1]}/${match[2]}` : null;
-}
 
 /** Best-effort convert a notification subject API URL into a github.com web URL. */
 function subjectWebUrl(apiUrl: unknown, repoHtmlUrl: unknown): string | null {
@@ -1338,49 +481,11 @@ export const githubListRepositoriesTool =
         },
       },
     },
-    async execute(params, ctx) {
-      const config = getGithubToolConfig();
-      const maxResults = clamp(params.maxResults, 50, 1, 200);
-      const org = params.org?.trim();
-      const path = org
-        ? `/orgs/${encodeURIComponent(org)}/repos`
-        : "/user/repos";
-      const query = org
-        ? {
-            type: params.visibility,
-            sort: params.sort,
-            direction: params.direction,
-          }
-        : {
-            affiliation: params.affiliation?.trim() || DEFAULT_REPO_AFFILIATION,
-            visibility: params.visibility ?? "all",
-            sort: params.sort,
-            direction: params.direction,
-          };
-      const { items, pagesFetched, exhausted } = await githubPaginate<
-        Record<string, any>
-      >(config, path, {
-        query,
-        maxItems: maxResults,
-        ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-      });
-      const repositories = items.map(compactRepo);
-      const payload = dropNulls({
-        source: org ? `org:${org}` : "user",
-        affiliation: org
-          ? null
-          : params.affiliation?.trim() || DEFAULT_REPO_AFFILIATION,
-        visibility: params.visibility ?? null,
-        returned: repositories.length,
-        pagesFetched,
-        exhausted,
-        repositories,
-      });
-      return {
-        content: [{ type: "text", text: JSON.stringify(payload) }],
-        details: payload,
-      };
-    },
+    execute: (params, ctx) =>
+      answer(
+        (config) => githubListRepositories(config, params, localDeps(ctx)),
+        params,
+      ),
   });
 
 export const githubSearchRepositoriesTool =
@@ -1416,43 +521,11 @@ export const githubSearchRepositoriesTool =
         },
       },
     },
-    async execute(params, ctx) {
-      const config = getGithubToolConfig();
-      const q = params.q.trim();
-      if (!q)
-        throw new Error(
-          "q must be a non-empty GitHub repository search query.",
-        );
-      const maxResults = clamp(params.maxResults, 30, 1, 100);
-      const res = await githubRequest<{
-        total_count?: number;
-        incomplete_results?: boolean;
-        items?: Record<string, any>[];
-      }>(config, "GET", "/search/repositories", {
-        query: {
-          q,
-          sort: params.sort,
-          order: params.order,
-          per_page: maxResults,
-        },
-        ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-      });
-      const items = (res.data.items ?? [])
-        .slice(0, maxResults)
-        .map(compactRepo);
-      const payload = {
-        q,
-        totalCount: res.data.total_count ?? items.length,
-        incompleteResults: res.data.incomplete_results === true,
-        returned: items.length,
-        maxResults,
-        items,
-      };
-      return {
-        content: [{ type: "text", text: JSON.stringify(payload) }],
-        details: payload,
-      };
-    },
+    execute: (params, ctx) =>
+      answer(
+        (config) => githubSearchRepositories(config, params, localDeps(ctx)),
+        params,
+      ),
   });
 
 export const githubSearchCodeTool = defineAgentTool<SearchCodeParams>({
@@ -1476,61 +549,11 @@ export const githubSearchCodeTool = defineAgentTool<SearchCodeParams>({
       },
     },
   },
-  async execute(params, ctx) {
-    const config = getGithubToolConfig();
-    const q = params.q.trim();
-    if (!q) throw new Error("q must be a non-empty GitHub code search query.");
-    const maxResults = clamp(params.maxResults, 20, 1, 50);
-    const res = await githubRequest<{
-      total_count?: number;
-      incomplete_results?: boolean;
-      items?: Record<string, any>[];
-    }>(config, "GET", "/search/code", {
-      query: { q, per_page: maxResults },
-      accept: "application/vnd.github.text-match+json",
-      ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-    });
-    const items = (res.data.items ?? []).slice(0, maxResults).map((item) =>
-      dropNulls({
-        repo: item.repository?.full_name ?? null,
-        path: item.path ?? null,
-        url: item.html_url ?? null,
-        sha: item.sha ?? null,
-        textMatches: Array.isArray(item.text_matches)
-          ? item.text_matches.slice(0, 3).map((tm: any) =>
-              dropNulls({
-                fragment:
-                  typeof tm.fragment === "string"
-                    ? tm.fragment.slice(0, 400)
-                    : null,
-                matches: Array.isArray(tm.matches)
-                  ? tm.matches
-                      .map((m: any) => m?.text)
-                      .filter(Boolean)
-                      .slice(0, 5)
-                  : [],
-              }),
-            )
-          : [],
-      }),
-    );
-    const payload = {
-      q,
-      totalCount: res.data.total_count ?? items.length,
-      incompleteResults: res.data.incomplete_results === true,
-      returned: items.length,
-      maxResults,
-      items,
-      notes: [
-        "GitHub REST code search indexes only the default branch and files under 384 KB, and is rate-limited to ~10 requests/minute.",
-        "Only repositories the token can access are searched; results may be incomplete.",
-      ],
-    };
-    return {
-      content: [{ type: "text", text: JSON.stringify(payload) }],
-      details: payload,
-    };
-  },
+  execute: (params, ctx) =>
+    answer(
+      (config) => githubSearchCode(config, params, localDeps(ctx)),
+      params,
+    ),
 });
 
 export const githubGetContentTool = defineAgentTool<GetContentParams>({
@@ -1569,197 +592,22 @@ export const githubGetContentTool = defineAgentTool<GetContentParams>({
       },
     },
   },
-  async execute(params, ctx) {
-    const config = getGithubToolConfig();
-    const { owner, repo } = resolveRepo(params.repo);
-    const rawPath = (params.path ?? "").trim().replace(/^\/+/, "");
-    const ref = params.ref?.trim() || undefined;
-    const maxChars = clamp(params.maxChars, 20_000, 1, 200_000);
-    const maxDownloadBytes = clamp(
-      params.maxDownloadBytes,
-      10 * 1024 * 1024,
-      1,
-      25 * 1024 * 1024,
-    );
-    const encodedPath = rawPath
-      .split("/")
-      .filter(Boolean)
-      .map(encodeURIComponent)
-      .join("/");
-    const base = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodedPath}`;
-    const repoFull = `${owner}/${repo}`;
-
-    const res = await githubRequest<any>(config, "GET", base, {
-      query: { ref },
-      ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-    });
-    const data = res.data;
-
-    // Directory: a bounded compact listing.
-    if (Array.isArray(data)) {
-      const entries = data
-        .slice(0, MAX_DIR_ENTRIES)
-        .map((entry: Record<string, any>) =>
-          dropNulls({
-            name: entry.name ?? null,
-            path: entry.path ?? null,
-            type: entry.type ?? null,
-            size:
-              entry.type === "file" && typeof entry.size === "number"
-                ? entry.size
-                : null,
-            sha: entry.sha ?? null,
-            url: entry.html_url ?? null,
-          }),
-        );
-      const payload = dropNulls({
-        repo: repoFull,
-        path: rawPath,
-        ref: ref ?? null,
-        type: "dir",
-        returned: entries.length,
-        truncated: data.length > MAX_DIR_ENTRIES ? true : null,
-        entries,
-      });
-      return {
-        content: [{ type: "text", text: JSON.stringify(payload) }],
-        details: payload,
-      };
-    }
-
-    const meta = {
-      repo: repoFull,
-      path: typeof data.path === "string" ? data.path : rawPath,
-      ref: ref ?? null,
-      sha: data.sha ?? null,
-      url: data.html_url ?? null,
-    };
-
-    // Symlink / submodule: metadata only.
-    if (data.type && data.type !== "file") {
-      const payload = dropNulls({
-        ...meta,
-        type: data.type,
-        size: typeof data.size === "number" ? data.size : null,
-        target: data.target ?? null,
-        submoduleGitUrl: data.submodule_git_url ?? null,
-      });
-      return {
-        content: [{ type: "text", text: JSON.stringify(payload) }],
-        details: payload,
-      };
-    }
-
-    // File.
-    const size = typeof data.size === "number" ? data.size : 0;
-    const fileMeta = { ...meta, type: "file", size };
-    if (size > maxDownloadBytes) {
-      const payload = dropNulls({
-        ...fileMeta,
-        status: "too_large",
-        note: `File is ${size} bytes, above the ${maxDownloadBytes}-byte cap; raise maxDownloadBytes to fetch it.`,
-      });
-      return {
-        content: [{ type: "text", text: JSON.stringify(payload) }],
-        details: payload,
-      };
-    }
-
-    let bytes: Buffer;
-    if (typeof data.content === "string" && data.encoding === "base64") {
-      bytes = Buffer.from(data.content, "base64");
-    } else if (typeof data.download_url === "string" && data.download_url) {
-      bytes = await downloadBounded(
-        data.download_url,
-        maxDownloadBytes,
-        ctx.signal,
-      );
-    } else {
-      const payload = dropNulls({
-        ...fileMeta,
-        status: "unavailable",
-        note: "GitHub returned no inline content or download URL for this file.",
-      });
-      return {
-        content: [{ type: "text", text: JSON.stringify(payload) }],
-        details: payload,
-      };
-    }
-
-    // Binary content stays off-context: stage it as a session attachment BY REFERENCE.
-    if (looksBinary(bytes)) {
-      const name = rawPath.split("/").pop() || repo;
-      const staged = stageSessionAttachment(ctx.session.sessionId, {
-        name,
-        mimeType: "",
-        bytes,
-        source: "agent",
-      });
-      const payload = dropNulls({
-        ...fileMeta,
-        status: "saved_attachment",
-        attachment: {
-          id: staged.id,
-          name: staged.name,
-          mimeType: staged.mimeType,
-          size: staged.size,
-        },
-      });
-      return {
-        content: [{ type: "text", text: JSON.stringify(payload) }],
-        details: payload,
-      };
-    }
-
-    const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-    const payload = dropNulls({
-      ...fileMeta,
-      status: "content",
-      encoding: "utf-8",
-      contentTruncated: text.length > maxChars ? true : null,
-      content: text.slice(0, maxChars),
-    });
-    return {
-      content: [{ type: "text", text: JSON.stringify(payload) }],
-      details: payload,
-    };
-  },
+  execute: (params, ctx) =>
+    answer(
+      (config) =>
+        githubGetContent(config, params, {
+          ...localDeps(ctx),
+          stageBinary: (name, bytes) =>
+            stageSessionAttachment(ctx.session.sessionId, {
+              name,
+              mimeType: "",
+              bytes,
+              source: "agent",
+            }),
+        }),
+      params,
+    ),
 });
-
-/** Stream a signed raw-content URL up to a byte cap (no auth header: the URL is pre-signed). */
-async function downloadBounded(
-  url: string,
-  maxBytes: number,
-  signal?: AbortSignal,
-): Promise<Buffer> {
-  const res = await fetch(url, { ...(signal !== undefined ? { signal } : {}) });
-  if (!res.ok || !res.body)
-    throw new Error(`GitHub raw download failed with HTTP ${res.status}.`);
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  while (total <= maxBytes) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value?.length) {
-      chunks.push(value);
-      total += value.length;
-    }
-  }
-  try {
-    await reader.cancel();
-  } catch {
-    /* already drained */
-  }
-  return Buffer.concat(chunks).subarray(0, maxBytes);
-}
-
-/** Heuristic: a NUL byte in the leading bytes marks the payload as binary. */
-function looksBinary(buf: Buffer): boolean {
-  const n = Math.min(buf.length, 8000);
-  for (let i = 0; i < n; i++) if (buf[i] === 0) return true;
-  return false;
-}
 
 export const githubWatchPullRequestChecksTool = createPullRequestCheckWatchTool(
   {
@@ -1884,62 +732,11 @@ export const githubListActionsRunsTool = defineAgentTool<ListActionsRunsParams>(
         },
       },
     },
-    async execute(params, ctx) {
-      const config = getGithubToolConfig();
-      const { owner, repo } = resolveRepo(params.repo);
-      const maxResults = clamp(params.maxResults, 20, 1, 100);
-      const res = await githubRequest<{
-        total_count?: number;
-        workflow_runs?: Record<string, any>[];
-      }>(
-        config,
-        "GET",
-        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs`,
-        {
-          query: {
-            branch: params.branch,
-            head_sha: params.headSha,
-            event: params.event,
-            status: params.status,
-            created: params.created,
-            per_page: maxResults,
-          },
-          ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-        },
-      );
-      const runs = (res.data.workflow_runs ?? [])
-        .slice(0, maxResults)
-        .map((run) =>
-          dropNulls({
-            id: run.id ?? null,
-            name: run.name ?? run.display_title ?? null,
-            headBranch: run.head_branch ?? null,
-            headSha:
-              typeof run.head_sha === "string"
-                ? run.head_sha.slice(0, 12)
-                : null,
-            event: run.event ?? null,
-            status: run.status ?? null,
-            conclusion: run.conclusion ?? null,
-            runNumber: run.run_number ?? null,
-            actor: compactUser(run.actor),
-            url: run.html_url ?? null,
-            createdAt: run.created_at ?? null,
-            updatedAt: run.updated_at ?? null,
-          }),
-        );
-      const payload = {
-        repo: `${owner}/${repo}`,
-        totalCount: res.data.total_count ?? runs.length,
-        returned: runs.length,
-        maxResults,
-        runs,
-      };
-      return {
-        content: [{ type: "text", text: JSON.stringify(payload) }],
-        details: payload,
-      };
-    },
+    execute: (params, ctx) =>
+      answer(
+        (config) => githubListActionsRuns(config, params, localDeps(ctx)),
+        params,
+      ),
   },
 );
 
@@ -1973,86 +770,11 @@ export const githubGetActionsRunTool = defineAgentTool<GetActionsRunParams>({
       },
     },
   },
-  async execute(params, ctx) {
-    const config = getGithubToolConfig();
-    const { owner, repo } = resolveRepo(params.repo);
-    const runId = clamp(params.runId, 0, 1, Number.MAX_SAFE_INTEGER);
-    const repoBase = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
-    const runRes = await githubRequest<Record<string, any>>(
-      config,
-      "GET",
-      `${repoBase}/actions/runs/${runId}`,
-      { ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}) },
-    );
-    const run = runRes.data;
-
-    let jobs: Array<Record<string, unknown>> | null = null;
-    if (params.includeJobs !== false) {
-      const maxJobs = clamp(params.maxJobs, 30, 1, 100);
-      const { items } = await githubPaginateEnvelope<Record<string, any>>(
-        config,
-        `${repoBase}/actions/runs/${runId}/jobs`,
-        "jobs",
-        maxJobs,
-        ctx.signal,
-      );
-      jobs = [];
-      for (const job of items.slice(0, maxJobs)) {
-        const failed =
-          job.conclusion && FAILING_JOB_CONCLUSIONS.has(job.conclusion);
-        const annotations =
-          params.includeAnnotations === true && failed
-            ? await fetchJobAnnotations(config, repoBase, job.id, ctx.signal)
-            : null;
-        jobs.push(
-          dropNulls({
-            id: job.id ?? null,
-            name: job.name ?? null,
-            status: job.status ?? null,
-            conclusion: job.conclusion ?? null,
-            startedAt: job.started_at ?? null,
-            completedAt: job.completed_at ?? null,
-            url: job.html_url ?? null,
-            steps: Array.isArray(job.steps)
-              ? job.steps.slice(0, 40).map((s: any) =>
-                  dropNulls({
-                    name: s.name ?? null,
-                    status: s.status ?? null,
-                    conclusion: s.conclusion ?? null,
-                    number: s.number ?? null,
-                  }),
-                )
-              : [],
-            ...(annotations && annotations.length ? { annotations } : {}),
-          }),
-        );
-      }
-    }
-
-    const payload = {
-      repo: `${owner}/${repo}`,
-      run: dropNulls({
-        id: run.id ?? runId,
-        name: run.name ?? run.display_title ?? null,
-        headBranch: run.head_branch ?? null,
-        headSha:
-          typeof run.head_sha === "string" ? run.head_sha.slice(0, 12) : null,
-        event: run.event ?? null,
-        status: run.status ?? null,
-        conclusion: run.conclusion ?? null,
-        runNumber: run.run_number ?? null,
-        runAttempt: run.run_attempt ?? null,
-        url: run.html_url ?? null,
-        createdAt: run.created_at ?? null,
-        updatedAt: run.updated_at ?? null,
-        ...(jobs ? { jobs } : {}),
-      }),
-    };
-    return {
-      content: [{ type: "text", text: JSON.stringify(payload) }],
-      details: payload,
-    };
-  },
+  execute: (params, ctx) =>
+    answer(
+      (config) => githubGetActionsRun(config, params, localDeps(ctx)),
+      params,
+    ),
 });
 
 const githubGetActionsJobLogTool = defineAgentTool<GetActionsJobLogParams>({
@@ -2081,157 +803,12 @@ const githubGetActionsJobLogTool = defineAgentTool<GetActionsJobLogParams>({
       },
     },
   },
-  async execute(params, ctx) {
-    const config = getGithubToolConfig();
-    const { owner, repo } = resolveRepo(params.repo);
-    const jobId = clamp(params.jobId, 0, 1, Number.MAX_SAFE_INTEGER);
-    const maxChars = clamp(params.maxChars, 20_000, 1, 100_000);
-    const fromEnd = params.fromEnd !== false;
-    const log = await fetchJobLog(config, owner, repo, jobId, ctx.signal);
-    // When the log was capped at the byte ceiling we only hold its beginning, so a
-    // tail slice is not the true end — surface that instead of implying otherwise.
-    const tailUnavailable = fromEnd && log.cappedAtCeiling;
-    const text =
-      tailUnavailable || !fromEnd
-        ? log.text.slice(0, maxChars)
-        : log.text.slice(Math.max(0, log.text.length - maxChars));
-    const payload = dropNulls({
-      repo: `${owner}/${repo}`,
-      jobId,
-      returnedFrom: !fromEnd ? "start" : tailUnavailable ? "start" : "end",
-      truncated:
-        log.text.length > maxChars || log.cappedAtCeiling ? true : null,
-      note: tailUnavailable
-        ? "Log exceeds the fetch ceiling; returned the beginning instead of the tail. Read a specific failed step or raise maxChars."
-        : null,
-      log: text,
-    });
-    return {
-      content: [{ type: "text", text: JSON.stringify(payload) }],
-      details: payload,
-    };
-  },
-});
-
-/** Actions job conclusions that mean the job did not succeed. */
-const FAILING_JOB_CONCLUSIONS = new Set([
-  "failure",
-  "timed_out",
-  "cancelled",
-  "action_required",
-  "startup_failure",
-]);
-
-/** Page a `{ total_count, <key>: [...] }` Actions envelope up to `maxItems`. */
-async function githubPaginateEnvelope<T>(
-  config: GithubTokenConfig,
-  path: string,
-  key: string,
-  maxItems: number,
-  signal?: AbortSignal,
-): Promise<{ items: T[] }> {
-  const items: T[] = [];
-  let nextUrl: string | null = path;
-  let query: Record<string, string | number | boolean | undefined> | undefined =
-    { per_page: Math.min(100, maxItems) };
-  while (nextUrl && items.length < maxItems) {
-    const res: GithubResponse<Record<string, any>> = await githubRequest<
-      Record<string, any>
-    >(config, "GET", nextUrl, {
-      ...(query !== undefined ? { query } : {}),
-      ...(signal !== undefined ? { signal } : {}),
-    });
-    query = undefined;
-    const batch = Array.isArray(res.data[key]) ? (res.data[key] as T[]) : [];
-    items.push(...batch);
-    nextUrl = res.nextUrl;
-    if (batch.length === 0) break;
-  }
-  return { items: items.slice(0, maxItems) };
-}
-
-/** Bounded error annotations for a failed Actions job (its id doubles as the check-run id). */
-async function fetchJobAnnotations(
-  config: GithubTokenConfig,
-  repoBase: string,
-  jobId: unknown,
-  signal?: AbortSignal,
-): Promise<Array<Record<string, unknown>> | null> {
-  if (typeof jobId !== "number") return null;
-  try {
-    const res = await githubRequest<Record<string, any>[]>(
-      config,
-      "GET",
-      `${repoBase}/check-runs/${jobId}/annotations`,
-      { query: { per_page: 20 }, ...(signal !== undefined ? { signal } : {}) },
-    );
-    return (Array.isArray(res.data) ? res.data : []).slice(0, 20).map((a) =>
-      dropNulls({
-        path: a.path ?? null,
-        startLine: typeof a.start_line === "number" ? a.start_line : null,
-        level: a.annotation_level ?? null,
-        title: a.title ?? null,
-        message: typeof a.message === "string" ? a.message.slice(0, 500) : null,
-      }),
-    );
-  } catch {
-    return null;
-  }
-}
-
-/** Fetch one job's log, following GitHub's redirect to signed storage; bounded at a byte ceiling. */
-async function fetchJobLog(
-  config: GithubTokenConfig,
-  owner: string,
-  repo: string,
-  jobId: number,
-  signal?: AbortSignal,
-): Promise<{ text: string; cappedAtCeiling: boolean }> {
-  const CEILING = 5 * 1024 * 1024;
-  const url = `${config.apiBaseUrl.replace(/\/$/, "")}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/jobs/${jobId}/logs`;
-  // fetch auto-follows the 302 to blob storage and drops Authorization on the
-  // cross-origin hop, so credentials never reach the storage host.
-  const res = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${config.token}`,
-      "User-Agent": "personal-assistant",
-      "X-GitHub-Api-Version": "2022-11-28",
-    },
-    ...(signal !== undefined ? { signal } : {}),
-  });
-  if (!res.ok || !res.body)
-    throw new Error(
-      `GitHub API returned HTTP ${res.status} fetching the job log.`,
-    );
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  let cappedAtCeiling = false;
-  while (total <= CEILING) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value?.length) {
-      chunks.push(value);
-      total += value.length;
-    }
-    if (total > CEILING) {
-      cappedAtCeiling = true;
-      break;
-    }
-  }
-  try {
-    await reader.cancel();
-  } catch {
-    /* already drained */
-  }
-  return {
-    text: new TextDecoder("utf-8", { fatal: false }).decode(
-      Buffer.concat(chunks).subarray(0, CEILING),
+  execute: (params, ctx) =>
+    answer(
+      (config) => githubGetActionsJobLog(config, params, localDeps(ctx)),
+      params,
     ),
-    cappedAtCeiling,
-  };
-}
-
+});
 /** Repository enumeration and metadata/README search (catalog group `github-repositories`). */
 export const githubRepositoryTools = [
   githubListRepositoriesTool,

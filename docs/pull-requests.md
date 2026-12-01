@@ -1655,6 +1655,16 @@ answers carry budgets of their own and are skipped — keeping the lowest
 remainder per window, since parallel reads answer out of order. The GitHub
 provider exposes it as `rateLimit()`.
 
+A stateless token config (`stateless: true`, the gateway edge's per-call user
+token) is the exception: no ETag, rate entry or login is read or kept for it,
+its principal is `"stateless"`, it is sent only to `https://api.github.com`, and
+it is fetched with `redirect: "manual"`, following a GET redirect by code only
+within that origin (at most three hops; anything else is a
+`GithubOriginRefusal`). Pre-signed storage URLs — a file's `download_url`, a job
+log's blob — are fetched for every caller by `fetchRedirectedWithoutCredential`:
+no credential and no copied header on any hop, `https:` only, at most three
+hops. A non-2xx answer throws `GithubHttpError`, which carries the status.
+
 `headRefName` matches same-named branches on every fork, so a full page that
 holds fork pull requests cannot prove ours absent: that branch falls back to the
 owner-filtered REST lookup. A GraphQL answer with any `errors` entry, without a
