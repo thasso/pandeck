@@ -146,6 +146,7 @@ export const settingsFixture: AppSettings = {
     tokenConfigured: true,
     defaultOwner: "example",
     packageProxyEnabled: true,
+    gatewayCoverage: null,
   },
   forgejo: {
     enabled: true,

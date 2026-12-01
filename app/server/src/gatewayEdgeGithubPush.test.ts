@@ -101,9 +101,13 @@ import {
 // V5's providers read a configured GitHub; the real settings stay untouched.
 vi.mock("./githubSettings.ts", async (importActual) => {
   const actual = await importActual<typeof import("./githubSettings.ts")>();
+  const getGithubConfigIfAvailable = vi.fn(actual.getGithubConfigIfAvailable);
   return {
     ...actual,
-    getGithubConfigIfAvailable: vi.fn(actual.getGithubConfigIfAvailable),
+    getGithubConfigIfAvailable,
+    // No `github.api` coverage here: a repository's config is the PAT's, read
+    // through the mock (the real one calls the module's own getter).
+    githubConfigForRepo: () => getGithubConfigIfAvailable(),
   };
 });
 

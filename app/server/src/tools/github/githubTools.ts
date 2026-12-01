@@ -16,6 +16,7 @@ import {
   getGithubDefaultOwner,
   getGithubToolConfig,
 } from "../../githubSettings.ts";
+import { githubGatewayConfigFor } from "../../remoteGithub.ts";
 import {
   githubGraphql,
   githubPaginate,
@@ -23,7 +24,7 @@ import {
   githubRateLimit,
   githubRequest,
   resolveAuthenticatedLogin,
-  type GithubApiConfig,
+  type GithubTokenConfig,
   type GithubResponse,
 } from "../../githubClient.ts";
 import {
@@ -503,7 +504,7 @@ export const githubGetIssueTool = defineAgentTool<GetIssueParams>({
 });
 
 async function fetchComments(
-  config: GithubApiConfig,
+  config: GithubTokenConfig,
   owner: string,
   repo: string,
   number: number,
@@ -529,7 +530,7 @@ async function fetchComments(
 }
 
 async function fetchPrDiff(
-  config: GithubApiConfig,
+  config: GithubTokenConfig,
   owner: string,
   repo: string,
   number: number,
@@ -764,7 +765,7 @@ export const githubGetPullRequestTool = defineAgentTool<GetPullRequestParams>({
 });
 
 async function fetchPrCommits(
-  config: GithubApiConfig,
+  config: GithubTokenConfig,
   prBase: string,
   maxCommits: number,
   signal?: AbortSignal,
@@ -789,7 +790,7 @@ async function fetchPrCommits(
 }
 
 async function fetchPrFiles(
-  config: GithubApiConfig,
+  config: GithubTokenConfig,
   prBase: string,
   maxFiles: number,
   includePatch: boolean,
@@ -818,7 +819,7 @@ async function fetchPrFiles(
 }
 
 async function fetchPrReviews(
-  config: GithubApiConfig,
+  config: GithubTokenConfig,
   owner: string,
   repo: string,
   number: number,
@@ -1026,7 +1027,7 @@ type OrgEvent = {
  * orgs the user is not a member of — it omits pushes and private repos and is stale.
  */
 async function scanOrgEvents(
-  config: GithubApiConfig,
+  config: GithubTokenConfig,
   org: string,
   opts: {
     fromMs: number;
@@ -1073,7 +1074,7 @@ async function scanOrgEvents(
 }
 
 async function pageEvents(
-  config: GithubApiConfig,
+  config: GithubTokenConfig,
   path: string,
   opts: {
     fromMs: number;
@@ -1767,14 +1768,26 @@ export const githubWatchPullRequestChecksTool = createPullRequestCheckWatchTool(
     providerName: "GitHub",
     repoDescription: "Repository as 'owner/repo'.",
     resolve(repoInput, signal) {
-      getGithubToolConfig();
-      const { owner, repo } = resolveRepo(repoInput);
+      let target: { owner: string; repo: string };
+      try {
+        target = resolveRepo(repoInput);
+      } catch (err) {
+        // The settings hint comes first, as it did before routing.
+        getGithubToolConfig();
+        throw err;
+      }
+      const { owner, repo } = target;
+      // A repository the gateway covers (client mode) is watched through it,
+      // like the rest of its pull request work; any other on the PAT.
+      const gateway = githubGatewayConfigFor(owner, repo);
+      if (!gateway) getGithubToolConfig();
       const canonicalRepo = `${owner}/${repo}`;
       return {
         repo: canonicalRepo,
         provider: hostingProviderFor(
           { service: "github", owner, repo },
           signal,
+          gateway ?? undefined,
         ),
         pullRequestUrl: (number) =>
           `https://github.com/${canonicalRepo}/pull/${number}`,
@@ -2111,7 +2124,7 @@ const FAILING_JOB_CONCLUSIONS = new Set([
 
 /** Page a `{ total_count, <key>: [...] }` Actions envelope up to `maxItems`. */
 async function githubPaginateEnvelope<T>(
-  config: GithubApiConfig,
+  config: GithubTokenConfig,
   path: string,
   key: string,
   maxItems: number,
@@ -2139,7 +2152,7 @@ async function githubPaginateEnvelope<T>(
 
 /** Bounded error annotations for a failed Actions job (its id doubles as the check-run id). */
 async function fetchJobAnnotations(
-  config: GithubApiConfig,
+  config: GithubTokenConfig,
   repoBase: string,
   jobId: unknown,
   signal?: AbortSignal,
@@ -2168,7 +2181,7 @@ async function fetchJobAnnotations(
 
 /** Fetch one job's log, following GitHub's redirect to signed storage; bounded at a byte ceiling. */
 async function fetchJobLog(
-  config: GithubApiConfig,
+  config: GithubTokenConfig,
   owner: string,
   repo: string,
   jobId: number,

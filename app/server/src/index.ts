@@ -141,7 +141,10 @@ import {
 import { getJiraCredsIfAvailable } from "./jiraSettings.ts";
 import { jiraIssueUrl, resolveJiraIssueInfos } from "./jiraClient.ts";
 import { resolveGithubLinkedIssues } from "./githubLinkedIssues.ts";
-import { getGithubConfigIfAvailable } from "./githubSettings.ts";
+import {
+  githubConfigForRepo,
+  githubConfigForUnscopedSearch,
+} from "./githubSettings.ts";
 import { searchTickets } from "./ticketSearch.ts";
 import { slackSocketMode } from "./slackSocketMode.ts";
 import {
@@ -827,12 +830,10 @@ async function handleRequest(
     const refs = normalizeGithubIssueRefs(
       (requestUrl.searchParams.get("refs") ?? "").split(","),
     ).slice(0, 20);
-    const config = getGithubConfigIfAvailable();
     const response: GithubLinkedIssuesResponse = {
-      issues:
-        config && refs.length
-          ? await resolveGithubLinkedIssues(config, refs)
-          : [],
+      issues: refs.length
+        ? await resolveGithubLinkedIssues(githubConfigForRepo, refs)
+        : [],
     };
     res.writeHead(200, corsJsonHeaders(req));
     res.end(JSON.stringify(response));
@@ -854,7 +855,10 @@ async function handleRequest(
         repos: list("repos"),
       },
       getJiraCredsIfAvailable(),
-      getGithubConfigIfAvailable(),
+      {
+        forRepo: githubConfigForRepo,
+        unscoped: githubConfigForUnscopedSearch(),
+      },
     );
     res.writeHead(200, corsJsonHeaders(req));
     res.end(JSON.stringify(response));

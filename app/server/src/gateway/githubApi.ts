@@ -1,0 +1,950 @@
+/**
+ * The edge's `github.api` (gateway-client 1.6, Task-1448): Pandeck's own
+ * GitHub REST and GraphQL calls, sent to `api.github.com` with the client's
+ * user's own GitHub token, which never leaves the edge.
+ *
+ * Each call, in this order:
+ *
+ * 1. decodes the request's shape (`decodeGithubApiRequest`), else
+ *    `invalid_params`;
+ * 2. matches the closed allowlist below, on the decoded path segments and
+ *    the query and body rules, else `github_not_allowed`;
+ * 3. takes a slot, at most `perClient` per client and `perEdge` in all, else
+ *    `github_busy`;
+ * 4. reads the user's GitHub view from the vault (`integrations.get`, user
+ *    from the client's registry entry, never the payload), bounded;
+ * 5. sends one HTTPS request to `api.github.com`, its TLS name and `Host`
+ *    fixed (a test endpoint moves only where to connect), its head rebuilt
+ *    from scratch, its path re-encoded from the decoded segments;
+ * 6. follows no redirect, stops at `deadlineMs` from the vault's answer to
+ *    the last byte (`github_unreachable`) and at `maxAnswerBytes`
+ *    (`github_too_large`);
+ * 7. answers GitHub's status, five allowlisted headers, body and the
+ *    user's login, whatever the status;
+ * 8. logs one line, `github.api: <id|none> <status|code> <ms>ms`.
+ *
+ * Steps 1-3 refuse before any vault or GitHub call. A refusal is a typed
+ * method failure (`GITHUB_API_FAILURES`), never a GitHub-shaped answer. No
+ * owner, repository, number, branch, query value, body, header value or
+ * token reaches a log line, and nothing is written.
+ */
+import https from "node:https";
+import type { IncomingMessage } from "node:http";
+import type { TokenEndpoint } from "./claudeRenewal.ts";
+import {
+  GITHUB_API_ANSWER_HEADERS,
+  decodeGithubApiRequest,
+  encodeGithubApiAnswer,
+  githubApiFailure,
+  type GithubApiFailure,
+  type GithubApiMethod,
+  type GithubApiRequest,
+} from "./clientMethods.ts";
+import { githubUserToken, type GithubUserProblem } from "./githubUserToken.ts";
+import type { IntegrationRecord, VaultPort } from "./vaultPort.ts";
+import { DELETE_REF, MARK_READY } from "../githubGraphqlDocuments.ts";
+import { githubSearchType } from "../githubSearchType.ts";
+import {
+  WorkerMethodError,
+  type MethodContext,
+} from "../workerProtocol/connection.ts";
+import type { Payload } from "../workerProtocol/codec.ts";
+
+const API_HOST = "api.github.com";
+const API_VERSION = "2022-11-28";
+const ANSWER_HEADER_MAX = 2048;
+
+export interface GithubApiLimits {
+  /** Calls in flight per client; the next answers `github_busy`. */
+  perClient: number;
+  /** Calls in flight on this edge, all clients. */
+  perEdge: number;
+  /** The vault read's bound. */
+  vaultMs: number;
+  /** From the vault's answer to GitHub's last byte. */
+  deadlineMs: number;
+  /** GitHub's body, in bytes. */
+  maxAnswerBytes: number;
+  /**
+   * How long a written answer may take to drain to the client. Its slot is
+   * held until it has (or is discarded); a client that does not read it in
+   * time is ended.
+   */
+  drainMs: number;
+}
+
+const LIMITS: GithubApiLimits = {
+  perClient: 8,
+  perEdge: 32,
+  vaultMs: 10_000,
+  deadlineMs: 15_000,
+  maxAnswerBytes: 16 * 1024 * 1024,
+  drainMs: 65_000,
+};
+
+// --- the allowlist ---------------------------------------------------------
+
+/** Each allowlist entry's id: what a log line shows. */
+export const GITHUB_API_IDS = [
+  "repo.get",
+  "pulls.list",
+  "pulls.create",
+  "pulls.get",
+  "pulls.update",
+  "pulls.merge",
+  "pulls.mergeStatus",
+  "pulls.reviewers",
+  "pulls.reviews",
+  "stacks.get",
+  "checks.runs",
+  "checks.status",
+  "refs.delete",
+  "issues.get",
+  "issues.comment",
+  "user.teams",
+  "user.installations",
+  "user.installationRepos",
+  "search.issues",
+  "graphql.query",
+  "graphql.markReady",
+  "graphql.deleteRef",
+] as const;
+type GithubApiId = (typeof GITHUB_API_IDS)[number];
+
+const OWNER_RE = /^[A-Za-z0-9._-]{1,100}$/;
+const NUMBER_RE = /^[0-9]{1,12}$/;
+const UUID_RE =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+/** A commit id as Pandeck sends it: 40 lowercase hex, never SHA-256. */
+const OID_RE = /^[0-9a-f]{40}$/;
+const ZERO_OID = "0".repeat(40);
+/** A GraphQL node id. */
+const NODE_ID_RE = /^[A-Za-z0-9_=+/-]{1,256}$/;
+const COUNT_RE = /^[1-9][0-9]{0,2}$/;
+const BRANCH_MAX = 1024;
+const SEARCH_Q_MAX = 1024;
+const GRAPHQL_DOCUMENT_MAX_BYTES = 64 * 1024;
+const GRAPHQL_VARIABLES_MAX = 64;
+const GRAPHQL_ROOTS = new Set(["repository", "viewer"]);
+
+/** What git refuses in a ref name, besides controls and space. */
+const REF_FORBIDDEN = new Set(["~", "^", ":", "?", "*", "[", "\\"]);
+
+const isName = (value: string): boolean =>
+  OWNER_RE.test(value) && value !== "." && value !== "..";
+
+/**
+ * One component of a branch name by git's ref rules, a little stricter:
+ * non-empty, no leading `.` or `-`, no trailing `.` or `.lock`, no `..` or
+ * `@{`, no control character, space or any of `~^:?*[\`, never `@`.
+ */
+function isRefComponent(value: string): boolean {
+  return (
+    value.length > 0 &&
+    value.length <= 255 &&
+    value !== "@" &&
+    !value.startsWith(".") &&
+    !value.startsWith("-") &&
+    !value.endsWith(".") &&
+    !value.endsWith(".lock") &&
+    !value.includes("..") &&
+    !value.includes("@{") &&
+    ![...value].some((ch) => {
+      const code = ch.charCodeAt(0);
+      return code <= 0x20 || code === 0x7f || REF_FORBIDDEN.has(ch);
+    })
+  );
+}
+
+/** A branch name of one or more ref components joined by `/`. */
+function isBranch(value: string): boolean {
+  return value.length <= BRANCH_MAX && value.split("/").every(isRefComponent);
+}
+
+type Segment =
+  | { literal: string }
+  | { class: "o" | "r" | "n" | "id" | "uuid" | "oid" }
+  /** One or more trailing segments, each a ref component. */
+  | { class: "branch" };
+
+function pattern(text: string): Segment[] {
+  return text.split("/").map((part): Segment => {
+    if (part === "{branch…}") return { class: "branch" };
+    const name = /^\{(o|r|n|id|uuid|oid)\}$/.exec(part)?.[1];
+    return name
+      ? { class: name as "o" | "r" | "n" | "id" | "uuid" | "oid" }
+      : { literal: part };
+  });
+}
+
+function segmentMatches(
+  segment: Exclude<Segment, { class: "branch" }>,
+  value: string,
+): boolean {
+  if ("literal" in segment) return value === segment.literal;
+  switch (segment.class) {
+    case "o":
+    case "r":
+      return isName(value);
+    case "n":
+    case "id":
+      return NUMBER_RE.test(value);
+    case "uuid":
+      return UUID_RE.test(value);
+    case "oid":
+      return OID_RE.test(value);
+  }
+}
+
+/** Whether decoded `values` fill `segments` exactly. */
+function pathMatches(segments: Segment[], values: string[]): boolean {
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i]!;
+    if ("class" in segment && segment.class === "branch")
+      return (
+        i === segments.length - 1 &&
+        values.length > i &&
+        isBranch(values.slice(i).join("/"))
+      );
+    if (i >= values.length || !segmentMatches(segment, values[i]!))
+      return false;
+  }
+  return values.length === segments.length;
+}
+
+type QueryRule = (value: string) => boolean;
+const count =
+  (max: number): QueryRule =>
+  (value) =>
+    COUNT_RE.test(value) && Number(value) <= max;
+const oneOf =
+  (...values: string[]): QueryRule =>
+  (value) =>
+    values.includes(value);
+/** `owner:branch`, GitHub's `head` filter. */
+const headFilter: QueryRule = (value) => {
+  const colon = value.indexOf(":");
+  return (
+    colon > 0 &&
+    isName(value.slice(0, colon)) &&
+    isBranch(value.slice(colon + 1))
+  );
+};
+/**
+ * A search with a standalone issue or pull request type qualifier outside
+ * any quoted phrase; ambiguous quoting is refused.
+ */
+const typedSearch: QueryRule = (value) =>
+  value.length <= SEARCH_Q_MAX && githubSearchType(value) === "typed";
+
+type BodyRule = (body: unknown) => boolean;
+
+function plain(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/** Exactly `keys`, each own. */
+function keysExactly(
+  value: Record<string, unknown>,
+  keys: readonly string[],
+): boolean {
+  const own = Object.keys(value);
+  return own.length === keys.length && keys.every((key) => own.includes(key));
+}
+
+const createBody: BodyRule = (body) => {
+  const value = plain(body);
+  if (!value) return false;
+  const types: Record<string, string> = {
+    title: "string",
+    body: "string",
+    head: "string",
+    base: "string",
+    draft: "boolean",
+  };
+  return Object.keys(value).every(
+    (key) => Object.hasOwn(types, key) && typeof value[key] === types[key],
+  );
+};
+const updateBody: BodyRule = (body) => {
+  const value = plain(body);
+  if (!value || Object.keys(value).length !== 1) return false;
+  if (Object.hasOwn(value, "base")) return typeof value.base === "string";
+  if (Object.hasOwn(value, "body")) return typeof value.body === "string";
+  return value.state === "closed";
+};
+const mergeBody: BodyRule = (body) => {
+  const value = plain(body);
+  return (
+    !!value &&
+    keysExactly(value, ["merge_method", "sha", "merge_action"]) &&
+    ["merge", "squash", "rebase"].includes(value.merge_method as string) &&
+    typeof value.sha === "string" &&
+    OID_RE.test(value.sha) &&
+    value.merge_action === "direct_merge"
+  );
+};
+const commentBody: BodyRule = (body) => {
+  const value = plain(body);
+  return (
+    !!value && keysExactly(value, ["body"]) && typeof value.body === "string"
+  );
+};
+
+interface Entry {
+  id: Exclude<GithubApiId, `graphql.${string}`>;
+  method: GithubApiMethod;
+  path: Segment[];
+  query: Readonly<Record<string, QueryRule>>;
+  /** Keys the query must hold. */
+  required?: readonly string[];
+  /** Without one, the request carries no body. */
+  body?: BodyRule;
+}
+
+const PAGED_10 = { per_page: count(100), page: count(10) };
+
+const REST: readonly Entry[] = [
+  { id: "repo.get", method: "GET", path: pattern("repos/{o}/{r}"), query: {} },
+  {
+    id: "pulls.list",
+    method: "GET",
+    path: pattern("repos/{o}/{r}/pulls"),
+    query: {
+      state: oneOf("open", "all"),
+      base: isBranch,
+      head: headFilter,
+      per_page: count(100),
+      page: count(20),
+      sort: oneOf("created", "updated"),
+      direction: oneOf("asc", "desc"),
+    },
+  },
+  {
+    id: "pulls.create",
+    method: "POST",
+    path: pattern("repos/{o}/{r}/pulls"),
+    query: {},
+    body: createBody,
+  },
+  {
+    id: "pulls.get",
+    method: "GET",
+    path: pattern("repos/{o}/{r}/pulls/{n}"),
+    query: {},
+  },
+  {
+    id: "pulls.update",
+    method: "PATCH",
+    path: pattern("repos/{o}/{r}/pulls/{n}"),
+    query: {},
+    body: updateBody,
+  },
+  {
+    id: "pulls.merge",
+    method: "PUT",
+    path: pattern("repos/{o}/{r}/pulls/{n}/merge-async"),
+    query: {},
+    body: mergeBody,
+  },
+  {
+    id: "pulls.mergeStatus",
+    method: "GET",
+    path: pattern("repos/{o}/{r}/pulls/{n}/merge-async/{uuid}"),
+    query: {},
+  },
+  {
+    id: "pulls.reviewers",
+    method: "GET",
+    path: pattern("repos/{o}/{r}/pulls/{n}/requested_reviewers"),
+    query: PAGED_10,
+  },
+  {
+    id: "pulls.reviews",
+    method: "GET",
+    path: pattern("repos/{o}/{r}/pulls/{n}/reviews"),
+    query: PAGED_10,
+  },
+  {
+    id: "stacks.get",
+    method: "GET",
+    path: pattern("repos/{o}/{r}/stacks/{n}"),
+    query: {},
+  },
+  {
+    id: "checks.runs",
+    method: "GET",
+    path: pattern("repos/{o}/{r}/commits/{oid}/check-runs"),
+    query: { per_page: count(100) },
+  },
+  {
+    id: "checks.status",
+    method: "GET",
+    path: pattern("repos/{o}/{r}/commits/{oid}/status"),
+    query: { per_page: count(100) },
+  },
+  {
+    id: "refs.delete",
+    method: "DELETE",
+    path: pattern("repos/{o}/{r}/git/refs/heads/{branch…}"),
+    query: {},
+  },
+  {
+    id: "issues.get",
+    method: "GET",
+    path: pattern("repos/{o}/{r}/issues/{n}"),
+    query: {},
+  },
+  {
+    id: "issues.comment",
+    method: "POST",
+    path: pattern("repos/{o}/{r}/issues/{n}/comments"),
+    query: {},
+    body: commentBody,
+  },
+  {
+    id: "user.teams",
+    method: "GET",
+    path: pattern("user/teams"),
+    query: { per_page: count(100) },
+  },
+  {
+    id: "user.installations",
+    method: "GET",
+    path: pattern("user/installations"),
+    query: { per_page: count(100), page: count(5) },
+  },
+  {
+    id: "user.installationRepos",
+    method: "GET",
+    path: pattern("user/installations/{id}/repositories"),
+    query: { per_page: count(100), page: count(30) },
+  },
+  {
+    id: "search.issues",
+    method: "GET",
+    path: pattern("search/issues"),
+    query: {
+      q: typedSearch,
+      sort: oneOf("updated"),
+      order: oneOf("desc"),
+      per_page: count(10),
+    },
+    required: ["q"],
+  },
+];
+
+const GRAPHQL_PATH = pattern("graphql");
+
+/** The path's segments, percent-decoded one by one; undefined if unsafe. */
+function decodedSegments(path: string): string[] | undefined {
+  const values: string[] = [];
+  for (const raw of path.slice(1).split("/")) {
+    // An encoded slash would make one segment two after decoding.
+    if (raw === "" || /%2f/i.test(raw)) return undefined;
+    let value: string;
+    try {
+      value = decodeURIComponent(raw);
+    } catch {
+      return undefined;
+    }
+    if (value === "" || value.includes("/")) return undefined;
+    values.push(value);
+  }
+  return values;
+}
+
+function queryMatches(
+  entry: Entry,
+  query: Readonly<Record<string, string>>,
+): boolean {
+  for (const [key, value] of Object.entries(query)) {
+    const rule = Object.hasOwn(entry.query, key) ? entry.query[key] : undefined;
+    if (!rule || !rule(value)) return false;
+  }
+  return (entry.required ?? []).every((key) => Object.hasOwn(query, key));
+}
+
+// --- GraphQL ---------------------------------------------------------------
+
+type Token =
+  | { kind: "name"; value: string }
+  | { kind: "punct"; value: string }
+  | { kind: "value" };
+
+/**
+ * GraphQL's tokens, skipping whitespace, commas, comments, strings and block
+ * strings (as one `value` token each, like numbers); undefined for a
+ * character GraphQL has no token for.
+ */
+function lex(source: string): Token[] | undefined {
+  const tokens: Token[] = [];
+  let i = 0;
+  while (i < source.length) {
+    const c = source[i]!;
+    if (
+      c === " " ||
+      c === "\t" ||
+      c === "\n" ||
+      c === "\r" ||
+      c === "," ||
+      c === "﻿"
+    ) {
+      i++;
+    } else if (c === "#") {
+      while (i < source.length && source[i] !== "\n" && source[i] !== "\r") i++;
+    } else if (source.startsWith('"""', i)) {
+      i += 3;
+      for (;;) {
+        if (i >= source.length) return undefined;
+        if (source.startsWith('\\"""', i)) i += 4;
+        else if (source.startsWith('"""', i)) {
+          i += 3;
+          break;
+        } else i++;
+      }
+      tokens.push({ kind: "value" });
+    } else if (c === '"') {
+      i++;
+      for (;;) {
+        if (i >= source.length) return undefined;
+        const d = source[i]!;
+        if (d === "\n" || d === "\r") return undefined;
+        if (d === "\\") i += 2;
+        else if (d === '"') {
+          i++;
+          break;
+        } else i++;
+      }
+      tokens.push({ kind: "value" });
+    } else if (/[_A-Za-z]/.test(c)) {
+      const start = i;
+      while (i < source.length && /[_0-9A-Za-z]/.test(source[i]!)) i++;
+      tokens.push({ kind: "name", value: source.slice(start, i) });
+    } else if (/[-0-9]/.test(c)) {
+      i++;
+      while (i < source.length && /[0-9.eE+-]/.test(source[i]!)) i++;
+      tokens.push({ kind: "value" });
+    } else if (source.startsWith("...", i)) {
+      i += 3;
+      tokens.push({ kind: "punct", value: "..." });
+    } else if ("!$&():=@[]{|}".includes(c)) {
+      i++;
+      tokens.push({ kind: "punct", value: c });
+    } else return undefined;
+  }
+  return tokens;
+}
+
+const isPunct = (token: Token | undefined, value: string): boolean =>
+  token?.kind === "punct" && token.value === value;
+
+/** The index after the group opening at `start`; undefined if unbalanced. */
+function skipGroup(
+  tokens: Token[],
+  start: number,
+  open: string,
+  close: string,
+): number | undefined {
+  let depth = 0;
+  for (let i = start; i < tokens.length; i++) {
+    if (isPunct(tokens[i], open)) depth++;
+    else if (isPunct(tokens[i], close) && --depth === 0) return i + 1;
+  }
+  return undefined;
+}
+
+/** The index after any directives (`@name(args)`) from `i`. */
+function skipDirectives(tokens: Token[], i: number): number | undefined {
+  let at: number | undefined = i;
+  while (at !== undefined && isPunct(tokens[at], "@")) {
+    if (tokens[at + 1]?.kind !== "name") return undefined;
+    at += 2;
+    if (isPunct(tokens[at], "(")) at = skipGroup(tokens, at, "(", ")");
+  }
+  return at;
+}
+
+/**
+ * A read-only document: exactly one operation, `query` or an anonymous
+ * selection set, and no other definition (no `mutation`, `subscription` or
+ * `fragment`); its top-level selections only `repository` and `viewer`
+ * fields, aliased or not, never a fragment spread or inline fragment.
+ */
+function isReadQuery(source: string): boolean {
+  const tokens = lex(source);
+  if (!tokens) return false;
+  let i: number | undefined = 0;
+  const first = tokens[0];
+  if (first?.kind === "name") {
+    if (first.value !== "query") return false;
+    i = 1;
+    if (tokens[i]?.kind === "name") i++;
+    if (isPunct(tokens[i], "(")) i = skipGroup(tokens, i, "(", ")");
+    if (i !== undefined) i = skipDirectives(tokens, i);
+  }
+  if (i === undefined || !isPunct(tokens[i], "{")) return false;
+  const end = skipGroup(tokens, i, "{", "}");
+  // Exactly one definition: nothing after the operation's selection set.
+  if (end === undefined || end !== tokens.length) return false;
+  // The top-level selections, between the outer braces.
+  let at: number | undefined = i + 1;
+  while (at !== undefined && at < end - 1) {
+    let field = tokens[at];
+    if (field?.kind !== "name") return false;
+    if (isPunct(tokens[at + 1], ":")) {
+      at += 2;
+      field = tokens[at];
+      if (field?.kind !== "name") return false;
+    }
+    if (!GRAPHQL_ROOTS.has(field.value)) return false;
+    at++;
+    if (isPunct(tokens[at], "(")) at = skipGroup(tokens, at, "(", ")");
+    if (at !== undefined) at = skipDirectives(tokens, at);
+    if (at !== undefined && isPunct(tokens[at], "{"))
+      at = skipGroup(tokens, at, "{", "}");
+  }
+  return at === end - 1;
+}
+
+/** `graphql.deleteRef`'s variables: exactly one branch deletion. */
+function isDeleteRefVariables(variables: Record<string, unknown>): boolean {
+  if (!keysExactly(variables, ["input"])) return false;
+  const input = plain(variables.input);
+  if (
+    !input ||
+    !keysExactly(input, ["repositoryId", "refUpdates"]) ||
+    typeof input.repositoryId !== "string" ||
+    !NODE_ID_RE.test(input.repositoryId) ||
+    !Array.isArray(input.refUpdates) ||
+    input.refUpdates.length !== 1
+  )
+    return false;
+  const update = plain(input.refUpdates[0]);
+  return (
+    !!update &&
+    keysExactly(update, ["name", "beforeOid", "afterOid", "force"]) &&
+    typeof update.name === "string" &&
+    update.name.startsWith("refs/heads/") &&
+    isBranch(update.name.slice("refs/heads/".length)) &&
+    typeof update.beforeOid === "string" &&
+    OID_RE.test(update.beforeOid) &&
+    update.afterOid === ZERO_OID &&
+    update.force === true
+  );
+}
+
+function graphqlId(body: unknown): GithubApiId | undefined {
+  const value = plain(body);
+  if (!value || !keysExactly(value, ["query", "variables"])) return undefined;
+  const { query } = value;
+  const variables = plain(value.variables);
+  if (typeof query !== "string" || !variables) return undefined;
+  if (query === MARK_READY)
+    return keysExactly(variables, ["id"]) &&
+      typeof variables.id === "string" &&
+      NODE_ID_RE.test(variables.id)
+      ? "graphql.markReady"
+      : undefined;
+  if (query === DELETE_REF)
+    return isDeleteRefVariables(variables) ? "graphql.deleteRef" : undefined;
+  return Buffer.byteLength(query) <= GRAPHQL_DOCUMENT_MAX_BYTES &&
+    Object.keys(variables).length <= GRAPHQL_VARIABLES_MAX &&
+    isReadQuery(query)
+    ? "graphql.query"
+    : undefined;
+}
+
+/** A request the allowlist admits: its id and what goes to GitHub. */
+export interface GithubApiMatch {
+  id: GithubApiId;
+  /** The path, re-encoded from its decoded segments. */
+  path: string;
+  /** The query string, without `?`; empty for none. */
+  search: string;
+}
+
+/**
+ * The allowlist entry `request` matches, or undefined. The path is matched
+ * decoded, segment by segment, never by prefix; only the listed query keys
+ * pass, each by its rule; a body only where the entry takes one, by its
+ * rule; `ifNoneMatch` only on a GET.
+ */
+export function matchGithubApi(
+  request: GithubApiRequest,
+): GithubApiMatch | undefined {
+  const values = decodedSegments(request.path);
+  if (!values) return undefined;
+  if (request.ifNoneMatch !== undefined && request.method !== "GET")
+    return undefined;
+  const path = `/${values.map(encodeURIComponent).join("/")}`;
+  const search = new URLSearchParams(Object.entries(request.query)).toString();
+  if (request.method === "POST" && pathMatches(GRAPHQL_PATH, values)) {
+    if (Object.keys(request.query).length > 0 || !request.body)
+      return undefined;
+    const id = graphqlId(request.body.value);
+    return id ? { id, path, search } : undefined;
+  }
+  for (const entry of REST) {
+    if (entry.method !== request.method || !pathMatches(entry.path, values))
+      continue;
+    if (!queryMatches(entry, request.query)) return undefined;
+    if (
+      entry.body
+        ? !request.body || !entry.body(request.body.value)
+        : request.body
+    )
+      return undefined;
+    return { id: entry.id, path, search };
+  }
+  return undefined;
+}
+
+// --- the call --------------------------------------------------------------
+
+export interface GithubApiDeps {
+  vault: Pick<VaultPort, "integrationGet">;
+  log: (line: string) => void;
+  /** Test seam: where to connect for api.github.com; TLS still checks it. */
+  endpoint?: TokenEndpoint | undefined;
+  /** Test seam: shorter bounds. */
+  limits?: Partial<GithubApiLimits> | undefined;
+}
+
+export interface GithubApi {
+  /** One `github.api` call for `client`, its user from the registry. */
+  call(
+    payload: Payload,
+    client: { id: string; userId: string },
+    signal: AbortSignal,
+    /**
+     * The response's settle hook. With it, a call's slot is held until its
+     * answer has drained to the client (or was discarded), so a client that
+     * stops reading holds at most its slots' answers, and is ended after
+     * `drainMs`. Without it (a direct caller), the slot ends with the call.
+     */
+    output?: MethodContext,
+  ): Promise<Payload>;
+  /** Calls holding a slot, all clients. */
+  readonly inFlight: number;
+}
+
+const VAULT_FAILURES: Record<GithubUserProblem, GithubApiFailure> = {
+  not_connected: "github_not_connected",
+  reconnect: "github_reconnect",
+  vault_locked: "vault_locked",
+  vault_unavailable: "vault_unavailable",
+};
+
+/** Ends a call with `code`; `shown` is what the log line says instead. */
+class CallEnd extends Error {
+  constructor(
+    readonly code: GithubApiFailure,
+    readonly shown: string = code,
+  ) {
+    super(code);
+  }
+}
+
+type Upstream = {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+};
+
+function answerHeaders(response: IncomingMessage): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const name of GITHUB_API_ANSWER_HEADERS) {
+    const value = response.headers[name];
+    if (typeof value === "string" && value.length <= ANSWER_HEADER_MAX)
+      headers[name] = value;
+  }
+  return headers;
+}
+
+export function createGithubApi(deps: GithubApiDeps): GithubApi {
+  const limits = { ...LIMITS, ...deps.limits };
+  const perClient = new Map<string, number>();
+  let inFlight = 0;
+
+  const take = (clientId: string): (() => void) | undefined => {
+    const held = perClient.get(clientId) ?? 0;
+    if (held >= limits.perClient || inFlight >= limits.perEdge)
+      return undefined;
+    perClient.set(clientId, held + 1);
+    inFlight++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      inFlight--;
+      const left = (perClient.get(clientId) ?? 1) - 1;
+      if (left > 0) perClient.set(clientId, left);
+      else perClient.delete(clientId);
+    };
+  };
+
+  /** The vault's record, bounded and settled however the vault behaves. */
+  const readVault = (
+    userId: string,
+    signal: AbortSignal,
+  ): Promise<IntegrationRecord> => {
+    const bound = AbortSignal.any([
+      signal,
+      AbortSignal.timeout(limits.vaultMs),
+    ]);
+    return new Promise((resolve) => {
+      const done = (record: IntegrationRecord): void => {
+        bound.removeEventListener("abort", onAbort);
+        resolve(record);
+      };
+      const onAbort = (): void => done({ ok: false, unavailable: true });
+      if (bound.aborted) return onAbort();
+      bound.addEventListener("abort", onAbort, { once: true });
+      deps.vault
+        .integrationGet(userId, "github", { signal: bound })
+        .catch((): IntegrationRecord => ({ ok: false, unavailable: true }))
+        .then(done, () => done({ ok: false, unavailable: true }));
+    });
+  };
+
+  /** One request to GitHub; settles once, whatever happens. */
+  const send = (
+    request: GithubApiRequest,
+    match: GithubApiMatch,
+    accessToken: string,
+    signal: AbortSignal,
+  ): Promise<Upstream> =>
+    new Promise((resolve, reject) => {
+      let settled = false;
+      const body =
+        request.body !== undefined
+          ? Buffer.from(request.body.text, "utf8")
+          : undefined;
+      const req = https.request({
+        host: deps.endpoint?.connect.host ?? API_HOST,
+        port: deps.endpoint?.connect.port ?? 443,
+        servername: API_HOST,
+        ...(deps.endpoint?.ca ? { ca: deps.endpoint.ca } : {}),
+        agent: false,
+        method: request.method,
+        path: match.search ? `${match.path}?${match.search}` : match.path,
+        // Rebuilt from scratch: nothing of the client's head is copied.
+        headers: {
+          Host: API_HOST,
+          Authorization: `Bearer ${accessToken}`,
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": API_VERSION,
+          "User-Agent": "pandeck-gateway",
+          ...(request.ifNoneMatch !== undefined
+            ? { "If-None-Match": request.ifNoneMatch }
+            : {}),
+          ...(body
+            ? {
+                "Content-Type": "application/json",
+                "Content-Length": body.length,
+              }
+            : {}),
+        },
+      });
+      const finish = (outcome: { ok: Upstream } | { end: CallEnd }): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        req.destroy();
+        if ("ok" in outcome) resolve(outcome.ok);
+        else reject(outcome.end);
+      };
+      const onAbort = (): void =>
+        finish({ end: new CallEnd("github_unreachable", "cancelled") });
+      const timer = setTimeout(
+        () => finish({ end: new CallEnd("github_unreachable", "timeout") }),
+        limits.deadlineMs,
+      );
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) onAbort();
+      req.on("error", () => finish({ end: new CallEnd("github_unreachable") }));
+      req.on("response", (response) => {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        response.on("data", (chunk: Buffer) => {
+          size += chunk.length;
+          if (size > limits.maxAnswerBytes)
+            finish({ end: new CallEnd("github_too_large") });
+          else chunks.push(chunk);
+        });
+        response.on("aborted", () =>
+          finish({ end: new CallEnd("github_unreachable") }),
+        );
+        response.on("error", () =>
+          finish({ end: new CallEnd("github_unreachable") }),
+        );
+        response.on("end", () =>
+          finish({
+            ok: {
+              status: response.statusCode ?? 0,
+              headers: answerHeaders(response),
+              body: Buffer.concat(chunks).toString("utf8"),
+            },
+          }),
+        );
+      });
+      req.end(body);
+    });
+
+  return {
+    async call(payload, client, signal, output) {
+      const started = performance.now();
+      let id: GithubApiId | undefined;
+      let shown = "failed";
+      let release: (() => void) | undefined;
+      try {
+        let request: GithubApiRequest;
+        try {
+          request = decodeGithubApiRequest(payload);
+        } catch (err) {
+          if (err instanceof WorkerMethodError) shown = err.code;
+          throw err;
+        }
+        const match = matchGithubApi(request);
+        if (!match) throw new CallEnd("github_not_allowed");
+        id = match.id;
+        release = take(client.id);
+        if (!release) throw new CallEnd("github_busy");
+        if (output) {
+          // The response, whatever it is, now owns the slot until it settles.
+          output.onSettled(release, {
+            ms: limits.drainMs,
+            reason: "a github.api answer did not drain",
+          });
+          release = undefined;
+        }
+        const record = await readVault(client.userId, signal);
+        if (signal.aborted)
+          throw new CallEnd("github_unreachable", "cancelled");
+        const view = githubUserToken(record);
+        if (!view.ok) throw new CallEnd(VAULT_FAILURES[view.problem]);
+        const answer = await send(request, match, view.accessToken, signal);
+        shown = String(answer.status);
+        return encodeGithubApiAnswer({ ...answer, login: view.login });
+      } catch (err) {
+        if (err instanceof CallEnd) {
+          shown = err.shown;
+          githubApiFailure(err.code);
+        }
+        throw err;
+      } finally {
+        release?.();
+        deps.log(
+          `github.api: ${id ?? "none"} ${shown} ${Math.round(performance.now() - started)}ms`,
+        );
+      }
+    },
+    get inFlight() {
+      return inFlight;
+    },
+  };
+}

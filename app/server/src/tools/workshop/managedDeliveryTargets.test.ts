@@ -14,12 +14,14 @@ vi.mock("../../gitExec.ts", async (original) => {
     }),
   };
 });
-vi.mock("../../githubSettings.ts", () => ({
-  getGithubConfigIfAvailable: () => ({
+vi.mock("../../githubSettings.ts", () => {
+  // Token mode: no repository is covered by the gateway.
+  const config = () => ({
     token: "test",
     apiBaseUrl: "https://api.github.com",
-  }),
-}));
+  });
+  return { getGithubConfigIfAvailable: config, githubConfigForRepo: config };
+});
 vi.mock("../../forgejoSettings.ts", () => ({
   getForgejoConfigIfAvailable: () => ({
     token: "test",

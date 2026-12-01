@@ -32,6 +32,7 @@ import {
   type Context7ConnectionStatus,
   type Context7SettingsPatch,
   type GithubConnectionStatus,
+  type GithubGatewayCoverage,
   type GithubSettingsPatch,
   type ForgejoConnectionStatus,
   type ForgejoSettingsPatch,
@@ -3647,6 +3648,26 @@ function Context7Section({
   );
 }
 
+/**
+ * Client mode: which repositories use the gateway's GitHub connection rather
+ * than the token (Task-1448), or that GitHub is not connected there.
+ */
+function githubGatewayCoverageSentence(
+  coverage: GithubGatewayCoverage[],
+): string {
+  if (coverage.length === 0) return "GitHub is not connected at the gateway.";
+  const owners = coverage.map(({ owner, repositories }) =>
+    repositories === "all"
+      ? `all ${owner} repositories`
+      : `${repositories} selected ${owner} ${repositories === 1 ? "repository" : "repositories"}`,
+  );
+  const scope =
+    owners.length === 1
+      ? owners[0]
+      : `${owners.slice(0, -1).join(", ")} and ${owners.at(-1)}`;
+  return `Pull requests, merges, CI watches and ticket search for ${scope} use the gateway's GitHub connection; the token below serves other repositories and the github_* tools.`;
+}
+
 function GithubSection({
   settings,
   status,
@@ -3706,6 +3727,11 @@ function GithubSection({
         <span className="font-mono">DATA_DIR/settings/github.json</span> and is
         never sent back to the browser.
       </p>
+      {github.gatewayCoverage && (
+        <p className="mt-2 text-sm text-muted-foreground">
+          {githubGatewayCoverageSentence(github.gatewayCoverage)}
+        </p>
+      )}
 
       <SettingsCard className="mt-6">
         <PreferenceToggle

@@ -1,0 +1,934 @@
+/**
+ * V4 (Task-1448, AC6): allowlist completeness. Every GitHub request the
+ * in-scope flows make in client mode passes the REAL edge: the request is
+ * encoded and decoded as on the wire, matched by `matchGithubApi`, answered by
+ * a fake GitHub keyed by allowlist id, and the answer encoded and decoded
+ * back. Expected: no request refused, and every allowlist id hit at least
+ * once.
+ */
+import { applyPatch, type PullRequestCard } from "@assistant/shared";
+import { afterAll, beforeAll, expect, test, vi } from "vitest";
+import {
+  decodeGithubApiAnswer,
+  decodeGithubApiRequest,
+  encodeClientMessage,
+  encodeGithubApiAnswer,
+} from "./gateway/clientMethods.ts";
+import {
+  GITHUB_API_IDS,
+  matchGithubApi,
+  type GithubApiMatch,
+} from "./gateway/githubApi.ts";
+import type { WorktreeRow } from "./db/worktreeStore.ts";
+import type { WorkflowRunRow, WorkflowStepRow } from "./db/workflowStore.ts";
+import {
+  hostingProviderFor,
+  repositoryCapabilitiesFor,
+  setGithubMergeWaitForTests,
+  type GitHostingProvider,
+} from "./gitHosting.ts";
+import { DELETE_REF, MARK_READY } from "./githubGraphqlDocuments.ts";
+import { resolveGithubLinkedIssues } from "./githubLinkedIssues.ts";
+import {
+  githubConfigForRepo,
+  githubConfigForUnscopedSearch,
+  updateGithubSettings,
+} from "./githubSettings.ts";
+import { resetPendingMergesForTests } from "./pendingMerges.ts";
+import {
+  createPullRequestCard,
+  resetPullRequestCardsStoreForTests,
+} from "./pullRequestCards.ts";
+import {
+  runPullRequestCardAction,
+  type PullRequestActionOperations,
+} from "./pullRequestActions.ts";
+import {
+  resetPullRequestWatcherForTests,
+  setPullRequestWatcherProviderResolverForTests,
+  sweepPullRequestWatcherForTests,
+} from "./pullRequestWatcher.ts";
+import { resolvePushLinks } from "./pushLinks.ts";
+import {
+  githubGatewayConfigFor,
+  installRemoteGithub,
+  type RemoteGithubHandle,
+} from "./remoteGithub.ts";
+import { reserveWorktreeForRemoval } from "./session/sessionRunLease.ts";
+import { searchTickets } from "./ticketSearch.ts";
+import { githubWatchPullRequestChecksTool } from "./tools/github/githubTools.ts";
+import {
+  CI_OBSERVATION_OPERATION_ID,
+  operationIdempotencyKey,
+  PUBLISH_PULL_REQUEST_OPERATION_ID,
+} from "./workflow/codeDeliveryRecipe.ts";
+import {
+  createCiObservationOperation,
+  createPublishPullRequestOperation,
+} from "./workflow/deliveryOperations.ts";
+import type { WorkflowStepContext } from "./workflow/executors.ts";
+
+/** A commit id as GitHub answers it: lowercase 40-hex. */
+const HEAD = "0123456789abcdef0123456789abcdef01234567";
+const MERGE_UUID = "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
+const OID_PATH = /\/commits\/([^/]+)\//;
+
+// --- the fake edge and the fake GitHub -------------------------------------
+
+const hits = new Map<string, number>();
+const refusals: string[] = [];
+const oidPaths: string[] = [];
+let login = "octo-user";
+/** When set, `/user/teams` answers under this login (an account switch). */
+let teamsLogin: string | undefined;
+
+interface FakePull {
+  number: number;
+  state: "open" | "closed";
+  merged: boolean;
+  draft: boolean;
+  base: string;
+  body: string;
+}
+const pulls = new Map<number, FakePull>();
+let nextNumber = 7;
+
+const headBranchOf = (number: number) => `feature/n${number}`;
+
+function pullOf(number: number): FakePull {
+  let pull = pulls.get(number);
+  if (!pull) {
+    pull = {
+      number,
+      state: "open",
+      merged: false,
+      draft: false,
+      base: "main",
+      body: "",
+    };
+    pulls.set(number, pull);
+  }
+  return pull;
+}
+
+function pullJson(pull: FakePull) {
+  return {
+    number: pull.number,
+    title: `Pull ${pull.number}`,
+    state: pull.state,
+    draft: pull.draft,
+    merged: pull.merged,
+    merged_at: pull.merged ? "2026-11-30T10:00:00Z" : null,
+    mergeable: true,
+    node_id: `PR_${pull.number}`,
+    body: pull.body,
+    html_url: `https://github.com/acme/web/pull/${pull.number}`,
+    user: { login },
+    head: {
+      ref: headBranchOf(pull.number),
+      sha: HEAD,
+      repo: { full_name: "acme/web", node_id: "R_1" },
+    },
+    base: { ref: pull.base, repo: { full_name: "acme/web" } },
+  };
+}
+
+type Answer = [status: number, body: unknown, headers?: Record<string, string>];
+
+const pullNumber = (path: string) => Number(/\/pulls\/(\d+)/.exec(path)![1]);
+
+function linkTo(path: string, page: number): Record<string, string> {
+  return {
+    link: `<https://api.github.com${path}?per_page=100&page=${page}>; rel="next"`,
+  };
+}
+
+function graphqlQuery(query: string, variables: Record<string, unknown>) {
+  if (query.includes("reviewThreads"))
+    return {
+      data: {
+        repository: {
+          pullRequest: {
+            body: "The description",
+            createdAt: "2026-11-30T09:00:00Z",
+            headRefOid: HEAD,
+            author: { login },
+            assignees: { nodes: [] },
+            reviewRequests: { nodes: [] },
+            comments: { totalCount: 0, nodes: [] },
+            reviews: { totalCount: 0, nodes: [] },
+            reviewThreads: {
+              totalCount: 1,
+              nodes: [
+                {
+                  id: "T1",
+                  isResolved: false,
+                  isOutdated: false,
+                  path: "src/a.ts",
+                  line: 3,
+                  originalLine: 3,
+                  comments: {
+                    totalCount: 1,
+                    nodes: [
+                      {
+                        databaseId: 5,
+                        author: { login: "ada" },
+                        body: "Why?",
+                        createdAt: "2026-11-30T09:30:00Z",
+                        url: "https://github.com/acme/web/pull/7#discussion_r5",
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    };
+  if (/\bviewer\b/.test(query))
+    return {
+      data: {
+        viewer: { login },
+        repository: {
+          pullRequests: {
+            nodes: [
+              {
+                number: 9,
+                title: "Pull 9",
+                url: "https://github.com/acme/web/pull/9",
+                isDraft: false,
+                updatedAt: "2026-11-30T09:00:00Z",
+                mergeable: "MERGEABLE",
+                headRefName: headBranchOf(9),
+                headRefOid: HEAD,
+                baseRefName: "main",
+                author: { login: "someone" },
+                // More requests than listed: settled by the paged REST list.
+                reviewRequests: {
+                  totalCount: 150,
+                  nodes: [{ requestedReviewer: { login: "someone-else" } }],
+                },
+                latestOpinionatedReviews: { nodes: [] },
+                commits: { nodes: [{ commit: { oid: HEAD } }] },
+              },
+            ],
+          },
+        },
+      },
+    };
+  // Branch statuses: one `bN` alias per branch, one `cN` per commit.
+  const repository: Record<string, unknown> = {};
+  for (const key of Object.keys(variables)) {
+    if (/^b\d+$/.test(key))
+      repository[key] = { nodes: [], pageInfo: { hasNextPage: false } };
+    if (/^c\d+$/.test(key)) repository[key] = null;
+  }
+  return { data: { repository } };
+}
+
+function github(match: GithubApiMatch, body: unknown): Answer {
+  const query = new URLSearchParams(match.search);
+  const page = Number(query.get("page") ?? "1");
+  const input = (body ?? {}) as Record<string, unknown>;
+  switch (match.id) {
+    case "repo.get":
+      return [
+        200,
+        {
+          full_name: "acme/web",
+          default_branch: "main",
+          allow_squash_merge: true,
+          allow_merge_commit: true,
+          allow_rebase_merge: true,
+          delete_branch_on_merge: false,
+        },
+      ];
+    case "pulls.list": {
+      const state = query.get("state");
+      const head = query.get("head");
+      const base = query.get("base");
+      const listed = [...pulls.values()].filter(
+        (pull) =>
+          (state === "all" || pull.state === state) &&
+          (!head || head === `acme:${headBranchOf(pull.number)}`) &&
+          (!base || base === pull.base),
+      );
+      return [200, listed.map(pullJson)];
+    }
+    case "pulls.create": {
+      const pull = pullOf(nextNumber++);
+      pull.draft = input.draft === true;
+      pull.base = String(input.base);
+      return [201, pullJson(pull)];
+    }
+    case "pulls.get":
+      return [200, pullJson(pullOf(pullNumber(match.path)))];
+    case "pulls.update": {
+      const pull = pullOf(pullNumber(match.path));
+      if (input.state === "closed") pull.state = "closed";
+      if (typeof input.base === "string") pull.base = input.base;
+      if (typeof input.body === "string") pull.body = input.body;
+      return [200, pullJson(pull)];
+    }
+    case "pulls.merge":
+      expect(input.sha).toBe(HEAD);
+      return [
+        202,
+        {
+          status: "pending",
+          details: {
+            uuid: MERGE_UUID,
+            merge_method: input.merge_method,
+            merge_action: "direct_merge",
+            expected_head_sha: HEAD,
+            message: "Merge request enqueued.",
+          },
+        },
+      ];
+    case "pulls.mergeStatus": {
+      const pull = pullOf(pullNumber(match.path));
+      pull.merged = true;
+      pull.state = "closed";
+      return [200, { status: "merged", details: { uuid: MERGE_UUID } }];
+    }
+    case "pulls.reviewers":
+      // A full first page, then the rest.
+      return [
+        200,
+        {
+          users:
+            page === 1
+              ? Array.from({ length: 100 }, (_, i) => ({ login: `user-${i}` }))
+              : [{ login }],
+          teams: [],
+        },
+      ];
+    case "pulls.reviews":
+      return page === 1
+        ? [
+            200,
+            [
+              {
+                id: 1,
+                user: { login: "ada" },
+                state: "CHANGES_REQUESTED",
+                submitted_at: "2026-11-30T08:00:00Z",
+              },
+            ],
+            linkTo(match.path, 2),
+          ]
+        : [
+            200,
+            [
+              {
+                id: 2,
+                user: { login: "ada" },
+                state: "APPROVED",
+                submitted_at: "2026-11-30T09:00:00Z",
+              },
+            ],
+          ];
+    case "stacks.get":
+      return [200, { pull_requests: [{ number: 7, state: "open" }] }];
+    case "checks.runs":
+      oidPaths.push(match.path);
+      return [
+        200,
+        {
+          total_count: 1,
+          check_runs: [
+            {
+              id: 91,
+              name: "test",
+              status: "completed",
+              conclusion: "success",
+              html_url: "https://github.com/acme/web/runs/91",
+              details_url: "https://github.com/acme/web/runs/91",
+            },
+          ],
+        },
+      ];
+    case "checks.status":
+      oidPaths.push(match.path);
+      return [200, { state: "success", total_count: 0, statuses: [] }];
+    case "refs.delete":
+      return [204, null];
+    case "issues.get":
+      return [
+        200,
+        {
+          number: 5,
+          title: "Fix it",
+          state: "open",
+          html_url: "https://github.com/acme/web/issues/5",
+        },
+      ];
+    case "issues.comment":
+      return [
+        201,
+        { html_url: "https://github.com/acme/web/pull/13#issuecomment-1" },
+      ];
+    case "user.teams":
+      return [200, [{ slug: "core", organization: { login: "acme" } }]];
+    case "user.installations":
+      return page === 1
+        ? [
+            200,
+            {
+              installations: [
+                {
+                  id: 1,
+                  account: { login: "acme" },
+                  repository_selection: "all",
+                },
+              ],
+            },
+            linkTo("/user/installations", 2),
+          ]
+        : [
+            200,
+            {
+              installations: [
+                {
+                  id: 2,
+                  account: { login: "beta" },
+                  repository_selection: "selected",
+                },
+              ],
+            },
+          ];
+    case "user.installationRepos":
+      return page === 1
+        ? [
+            200,
+            { repositories: [{ full_name: "beta/one" }] },
+            linkTo(match.path, 2),
+          ]
+        : [200, { repositories: [{ full_name: "beta/two" }] }];
+    case "search.issues":
+      return [
+        200,
+        {
+          items: [
+            {
+              number: 5,
+              title: "Fix it",
+              state: "open",
+              html_url: "https://github.com/acme/web/issues/5",
+              repository_url: "https://api.github.com/repos/acme/web",
+              updated_at: "2026-11-30T09:00:00Z",
+            },
+          ],
+        },
+      ];
+    case "graphql.query":
+      return [
+        200,
+        graphqlQuery(
+          String(input.query),
+          (input.variables ?? {}) as Record<string, unknown>,
+        ),
+      ];
+    case "graphql.markReady": {
+      expect(input.query).toBe(MARK_READY);
+      const number = Number(
+        /^PR_(\d+)$/.exec(String((input.variables as { id: string }).id))![1],
+      );
+      pullOf(number).draft = false;
+      return [
+        200,
+        {
+          data: {
+            markPullRequestReadyForReview: {
+              pullRequest: { title: `Pull ${number}` },
+            },
+          },
+        },
+      ];
+    }
+    case "graphql.deleteRef":
+      expect(input.query).toBe(DELETE_REF);
+      return [200, { data: { updateRefs: { clientMutationId: null } } }];
+  }
+}
+
+let handle: RemoteGithubHandle;
+
+beforeAll(async () => {
+  // No PAT: everything below can only have gone through the gateway.
+  updateGithubSettings({ enabled: true, clearToken: true });
+  setGithubMergeWaitForTests({ delaysMs: [1], pause: async () => true });
+  handle = installRemoteGithub(
+    {
+      async call(request) {
+        let decoded;
+        try {
+          decoded = decodeGithubApiRequest(encodeClientMessage(request));
+        } catch {
+          refusals.push(`invalid ${JSON.stringify(request)}`);
+          return { ok: false, code: "invalid_params" };
+        }
+        const match = matchGithubApi(decoded);
+        if (!match) {
+          refusals.push(
+            `${decoded.method} ${decoded.path}?${new URLSearchParams(decoded.query).toString()} ${decoded.body?.text ?? ""}`,
+          );
+          return { ok: false, code: "github_not_allowed" };
+        }
+        hits.set(match.id, (hits.get(match.id) ?? 0) + 1);
+        const [status, body, headers = {}] = github(match, decoded.body?.value);
+        return {
+          ok: true,
+          answer: decodeGithubApiAnswer(
+            encodeGithubApiAnswer({
+              status,
+              headers,
+              body: body === null ? "" : JSON.stringify(body),
+              login:
+                match.id === "user.teams" && teamsLogin ? teamsLogin : login,
+            }),
+          ),
+        };
+      },
+    },
+    { limits: { refreshMs: 1e9, disconnectedRefreshMs: 1e9 } },
+  );
+  handle.connected();
+  // The coverage read: an `all` installation and a `selected` one, each listed
+  // over two pages.
+  await vi.waitFor(() => {
+    if (!githubGatewayConfigFor("beta", "two"))
+      throw new Error("the coverage read has not completed");
+  });
+});
+
+afterAll(() => {
+  handle.uninstall();
+  setGithubMergeWaitForTests();
+  resetPendingMergesForTests();
+  resetPullRequestWatcherForTests();
+  resetPullRequestCardsStoreForTests();
+});
+
+function provider(): GitHostingProvider {
+  const config = githubConfigForRepo("acme", "web");
+  expect(config && "gateway" in config).toBe(true);
+  return hostingProviderFor(
+    { service: "github", owner: "acme", repo: "web" },
+    undefined,
+    config!,
+  );
+}
+
+// --- the flows --------------------------------------------------------------
+
+test("the coverage read covers the `all` owner and both pages of the `selected` one", () => {
+  expect(githubGatewayConfigFor("acme", "anything")).not.toBeNull();
+  expect(githubGatewayConfigFor("beta", "one")).not.toBeNull();
+  expect(githubGatewayConfigFor("beta", "two")).not.toBeNull();
+  expect(githubGatewayConfigFor("beta", "three")).toBeNull();
+});
+
+test("create (draft and not), update body, retarget, mark ready", async () => {
+  const hosted = provider();
+  const draft = await hosted.createPullRequest({
+    title: "Draft",
+    head: "feature/n7",
+    base: "main",
+    draft: true,
+  });
+  const ready = await hosted.createPullRequest({
+    title: "Ready",
+    head: "feature/n8",
+    base: "main",
+  });
+  expect([draft.number, ready.number]).toEqual([7, 8]);
+  await hosted.editPullRequestBody(8, "New body");
+  await hosted.retargetPullRequest(8, "release");
+  expect(await hosted.pullRequestBody(8)).toBe("New body");
+  await hosted.markPullRequestReady(7);
+  expect(pullOf(7).draft).toBe(false);
+});
+
+test("finish merge with and without delete, polled at least once", async () => {
+  const hosted = provider();
+  const deleted = await hosted.mergePullRequest(11, {
+    method: "squash",
+    deleteBranch: true,
+    expectedHeadSha: HEAD,
+  });
+  expect(deleted).toMatchObject({ outcome: "merged", branchDeleted: true });
+  const kept = await hosted.mergePullRequest(12, {
+    method: "merge",
+    expectedHeadSha: HEAD,
+  });
+  expect(kept).toMatchObject({ outcome: "merged", branchDeleted: false });
+  expect(await hosted.mergeRequestStatus!(12, MERGE_UUID)).toEqual({
+    status: "merged",
+  });
+});
+
+test("close with comment and delete", async () => {
+  const result = await provider().closePullRequest(13, {
+    expectedHeadSha: HEAD,
+    comment: "Superseded.",
+    deleteBranch: true,
+  });
+  expect(result).toMatchObject({ closed: true, branchDeleted: true });
+});
+
+test("conversation, threads, open pulls with teams, branch statuses in two chunks, stacks", async () => {
+  const hosted = provider();
+  expect((await hosted.pullRequestConversation(7)).threads).toHaveLength(1);
+  await hosted.pullRequestConversation(7, { threadsOnly: true });
+  const open = await hosted.listOpenPullRequests();
+  expect(open?.find((pull) => pull.number === 9)?.reviewRequested).toBe(true);
+  const before = hits.get("graphql.query") ?? 0;
+  const statuses = await hosted.branchStatuses!(
+    Array.from({ length: 11 }, (_, i) => ({
+      branch: `feature/b${i}`,
+      headSha: HEAD,
+    })),
+  );
+  expect(statuses).toHaveLength(11);
+  expect((hits.get("graphql.query") ?? 0) - before).toBe(2);
+  expect(await hosted.stackMembers!(3)).toEqual({
+    number: 3,
+    members: [{ number: 7, state: "open" }],
+  });
+});
+
+test("ciStatus and refChecks with an uppercase oid ask for it lowercase", async () => {
+  const hosted = provider();
+  await hosted.ciStatus(HEAD.toUpperCase());
+  expect((await hosted.refChecks(HEAD.toUpperCase())).state).toBe("success");
+  expect(oidPaths.length).toBeGreaterThan(0);
+  for (const path of oidPaths)
+    expect(OID_PATH.exec(path)?.[1]).toMatch(/^[0-9a-f]{40}$/);
+});
+
+test("capabilities, reviewers and reviews paging", async () => {
+  const hosted = provider();
+  expect(
+    await repositoryCapabilitiesFor(hosted, { fresh: true }),
+  ).toMatchObject({ defaultBranch: "main" });
+  // The later approval on page 2 withdraws page 1's objection.
+  expect(await hosted.pullRequestReview(7)).not.toBeNull();
+});
+
+// --- Workflow code delivery -------------------------------------------------
+
+const WORKTREE: WorktreeRow = {
+  id: "wt-gateway",
+  projectId: "project-one",
+  mainRepoRoot: "/repo/main",
+  path: "/repo/run",
+  branch: headBranchOf(15),
+  baseBranch: "main",
+  baseCommit: "c".repeat(40),
+  status: "active",
+  mergeStateJson: null,
+  createdAt: 1,
+  updatedAt: 1,
+  removedAt: null,
+};
+
+const RUN: WorkflowRunRow = {
+  id: 31,
+  taskId: 371,
+  projectId: WORKTREE.projectId,
+  recipeId: "code-delivery",
+  recipeVersion: 4,
+  worktreeId: WORKTREE.id,
+  branch: WORKTREE.branch,
+  lifecycle: "active",
+  maxIterations: 3,
+  maxReviewPasses: 1,
+  createdAt: 1,
+  updatedAt: 1,
+};
+
+function stepContext(
+  operation:
+    | typeof CI_OBSERVATION_OPERATION_ID
+    | typeof PUBLISH_PULL_REQUEST_OPERATION_ID,
+  reviewedHeadCommit: string,
+): WorkflowStepContext {
+  const step: WorkflowStepRow = {
+    id: 41,
+    runId: RUN.id,
+    kind: "host-operation",
+    payload: {
+      operation,
+      idempotencyKey: operationIdempotencyKey(RUN.id, operation, 40),
+      reviewedHeadCommit,
+    },
+    status: "running",
+    executor: { kind: "operation", id: operation },
+    attempt: 1,
+    predecessorId: 40,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  return { run: RUN, step, actor: { kind: "system" } };
+}
+
+function inspection(head: string) {
+  return {
+    worktree: () => WORKTREE,
+    branch: async () => WORKTREE.branch,
+    status: async () => "",
+    head: async () => head,
+  };
+}
+
+const WORKFLOW_CARD: PullRequestCard = {
+  renderKind: "pullRequest",
+  id: "pr-gateway",
+  sessionId: "implementer-session",
+  status: "open",
+  provider: "github",
+  number: 15,
+  url: "https://github.com/acme/web/pull/15",
+  title: "Task-371",
+  headBranch: WORKTREE.branch,
+  baseBranch: "main",
+  warnings: [],
+  worktreeId: WORKTREE.id,
+  draft: true,
+  createdAt: 1,
+  updatedAt: 1,
+};
+
+test("Workflow code delivery: CI observation on an uppercase reviewed head, then detail and mark ready", async () => {
+  const upper = HEAD.toUpperCase();
+  const before = oidPaths.length;
+  const observe = createCiObservationOperation({
+    ...inspection(upper),
+    push: async () => ({
+      status: "pushed",
+      forced: false,
+      setUpstream: true,
+      output: "pushed",
+    }),
+    cards: () => [WORKFLOW_CARD],
+    card: () => WORKFLOW_CARD,
+    provider: async () => provider(),
+  });
+  const observed = await observe.execute(
+    stepContext(CI_OBSERVATION_OPERATION_ID, upper),
+  );
+  expect(observed.payload).toMatchObject({ outcome: "green" });
+  expect(oidPaths.length).toBeGreaterThan(before);
+  for (const path of oidPaths.slice(before))
+    expect(OID_PATH.exec(path)?.[1]).toBe(HEAD);
+
+  pullOf(15).draft = true;
+  let card = WORKFLOW_CARD;
+  const publish = createPublishPullRequestOperation({
+    ...inspection(HEAD),
+    push: async () => ({
+      status: "up-to-date",
+      forced: false,
+      setUpstream: false,
+      output: "",
+    }),
+    cards: () => [card],
+    card: () => card,
+    beginCard: async () => {
+      throw new Error("must not create another card");
+    },
+    provider: async () => provider(),
+    updateCard: (_id, patch) => (card = applyPatch(card, patch)),
+  });
+  const published = await publish.execute(
+    stepContext(PUBLISH_PULL_REQUEST_OPERATION_ID, HEAD),
+  );
+  expect(published.status).toBe("completed");
+  expect(pullOf(15).draft).toBe(false);
+});
+
+// --- push links, card actions, the watcher ----------------------------------
+
+test("push links find the branch's pull request", async () => {
+  const links = await resolvePushLinks(
+    "server",
+    {
+      status: "pushed",
+      repoRoot: "/repo/main",
+      remote: "origin",
+      branch: "HEAD",
+      publishedBranch: headBranchOf(7),
+      forced: false,
+      setUpstream: false,
+      output: "",
+    },
+    { provider: async () => provider() },
+  );
+  expect(links?.pullRequest?.number).toBe(7);
+});
+
+test("a PR card merge goes through the gateway provider", async () => {
+  pullOf(14);
+  const worktree: WorktreeRow = {
+    ...WORKTREE,
+    id: "wt-card",
+    branch: headBranchOf(14),
+  };
+  const card = createPullRequestCard(
+    {
+      sessionId: "session-1",
+      status: "open",
+      title: "Pull 14",
+      headBranch: headBranchOf(14),
+      baseBranch: "main",
+      provider: "github",
+      number: 14,
+      url: "https://github.com/acme/web/pull/14",
+      worktreeId: worktree.id,
+    },
+    {
+      repoRoot: "/repo/main",
+      sessionKind: "developer",
+      sessionId: "session-1",
+      headBranch: headBranchOf(14),
+      baseBranch: "main",
+      draft: false,
+    },
+  );
+  const operations: PullRequestActionOperations = {
+    resolveProvider: async () => provider(),
+    worktreeRow: async () => worktree,
+    mainRow: async () => ({ ...worktree, id: "main:proj", path: "/repo/main" }),
+    sync: async () => "updated",
+    refreshBase: async () => "refreshed-base-oid",
+    branchContained: async () => true,
+    removeWorktree: async () => {},
+    pushBranch: async () => ({ status: "pushed" }),
+    headCommit: async () => HEAD,
+    sessionSettleBlocker: async () => undefined,
+    reserveWorktreeForRemoval,
+    liveSessionsForWorktree: () => [],
+    settleWorktreeSessions: () => {},
+  };
+  const { card: merged } = await runPullRequestCardAction(
+    card.id,
+    "merge",
+    { mergeMethod: "squash", expectedBaseBranch: "main" },
+    operations,
+  );
+  expect(merged.status).toBe("merged");
+});
+
+test("one watcher poll reads the card's pull request through the gateway", async () => {
+  const before = hits.get("pulls.get") ?? 0;
+  createPullRequestCard(
+    {
+      sessionId: "session-1",
+      status: "open",
+      title: "Pull 7",
+      headBranch: headBranchOf(7),
+      baseBranch: "main",
+      provider: "github",
+      number: 7,
+      url: "https://github.com/acme/web/pull/7",
+    },
+    {
+      repoRoot: "/repo/watched",
+      sessionKind: "developer",
+      sessionId: "session-1",
+      headBranch: headBranchOf(7),
+      baseBranch: "main",
+      draft: false,
+    },
+  );
+  setPullRequestWatcherProviderResolverForTests(async () => provider());
+  await sweepPullRequestWatcherForTests();
+  expect(hits.get("pulls.get") ?? 0).toBeGreaterThan(before);
+});
+
+// --- linked issues, ticket search, the watch tool ---------------------------
+
+test("linked issues and ticket search (text, empty, ref, two repositories near the cap)", async () => {
+  const issues = await resolveGithubLinkedIssues(githubConfigForRepo, [
+    "acme/web#5",
+  ]);
+  expect(issues.map((issue) => issue.ref)).toEqual(["acme/web#5"]);
+  const configs = {
+    forRepo: githubConfigForRepo,
+    unscoped: githubConfigForUnscopedSearch(),
+  };
+  const search = (q: string, repos: string[]) =>
+    searchTickets({ q, jiraProjects: [], repos }, null, configs);
+  for (const [q, repos] of [
+    ["flaky", ["acme/web"]],
+    ["", ["acme/web"]],
+    ["", []],
+    ["acme/web#5", []],
+    // Two repositories, the longer typed query exactly at 1,024 characters.
+    [
+      "a".repeat(1024 - " repo:acme/web repo:beta/one is:issue".length),
+      ["acme/web", "beta/one"],
+    ],
+  ] as const) {
+    const { errors } = await search(q, [...repos]);
+    expect(errors).toEqual([]);
+  }
+});
+
+test("the watch tool's provider for a covered repository", async () => {
+  const result = await githubWatchPullRequestChecksTool.execute(
+    { repo: "acme/web", number: 7 },
+    {
+      toolCallId: "call",
+      session: { sessionId: "watch", harness: "pi", agentType: "assistant" },
+      signal: new AbortController().signal,
+    },
+  );
+  const text = result.content
+    .map((part) => ("text" in part ? part.text : ""))
+    .join("");
+  expect(text).toContain('"state"');
+});
+
+test("the viewer's teams are cached per gateway login", async () => {
+  const hosted = provider();
+  await hosted.listOpenPullRequests();
+  const before = hits.get("user.teams") ?? 0;
+  await hosted.listOpenPullRequests();
+  expect(hits.get("user.teams")).toBe(before);
+  login = "other-user";
+  // One answer under the new login moves the transport's principal.
+  await hosted.pullRequestDetail(7);
+  await hosted.listOpenPullRequests();
+  expect(hits.get("user.teams")).toBe(before + 1);
+  login = "octo-user";
+});
+
+test("F005: teams answered under another login are not kept for the asked one", async () => {
+  const hosted = provider();
+  login = "alice-user";
+  await hosted.pullRequestDetail(7);
+  // Asked as Alice; the gateway's account switched, so Bob's teams answer.
+  teamsLogin = "bob-user";
+  const before = hits.get("user.teams") ?? 0;
+  await hosted.listOpenPullRequests();
+  expect(hits.get("user.teams")).toBe(before + 1);
+  teamsLogin = undefined;
+  // Back to Alice: her teams are asked afresh, never served from Bob's answer.
+  await hosted.pullRequestDetail(7);
+  await hosted.listOpenPullRequests();
+  expect(hits.get("user.teams")).toBe(before + 2);
+  // And now cached as hers.
+  await hosted.listOpenPullRequests();
+  expect(hits.get("user.teams")).toBe(before + 2);
+  login = "octo-user";
+});
+
+// --- the verdict ------------------------------------------------------------
+
+test("no request was refused, and every allowlist id was hit", () => {
+  expect(refusals).toEqual([]);
+  expect(GITHUB_API_IDS.filter((id) => !hits.has(id))).toEqual([]);
+});

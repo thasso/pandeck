@@ -41,6 +41,10 @@
  * push ticket for the calling client and one repository, in edge memory
  * only; no vault call and no GitHub credential.
  *
+ * Gateway client 1.6's `github.api` (Task-1448, `githubApi.ts`) forwards an
+ * allowlisted GitHub API call with the client's user's own GitHub token,
+ * read from the vault per call; it writes its own log line.
+ *
  * Git push (Task-1447): a model-port connection that negotiates ALPN
  * `pandeck-push/1` (the model server alone offers it) goes to the raw push
  * handler (`gitPushRoute.ts`) instead of the HTTP parser; every other offer
@@ -108,6 +112,7 @@ import {
 } from "./clientRegistry.ts";
 import type { DevboxApproval } from "./devboxProof.ts";
 import { createGitCredentialGate, gitCredentialFor } from "./gitCredential.ts";
+import { createGithubApi, type GithubApiLimits } from "./githubApi.ts";
 import {
   createPushTickets,
   gitPushRefusal,
@@ -197,6 +202,13 @@ export const CLIENT_LIMITS: ConnectionLimits = {
   maxPartialMessages: 8,
   maxServing: 256,
 };
+/**
+ * Methods that write their own one line per call (Task-1448 AC4), so the
+ * wrapper adds none.
+ */
+const SELF_LOGGED_METHODS: ReadonlySet<string> = new Set([
+  CLIENT_METHODS.githubApi,
+]);
 /** The one method whose byte stream reaches its handler uncopied (F004a). */
 const UPLOAD_PUT_METHODS: ReadonlySet<string> = new Set([
   CLIENT_METHODS.uploadsPut,
@@ -365,6 +377,13 @@ interface ClientListenerDeps {
   githubGitEndpoint?: TokenEndpoint | undefined;
   /** Test seam: the push route's shorter bounds; no entry passes it. */
   gitPushLimits?: Partial<GitPushLimits> | undefined;
+  /**
+   * Test seam: where `github.api` connects for api.github.com, its TLS name
+   * still `api.github.com`; no entry passes it.
+   */
+  githubApiEndpoint?: TokenEndpoint | undefined;
+  /** Test seam: `github.api`'s shorter bounds; no entry passes it. */
+  githubApiLimits?: Partial<GithubApiLimits> | undefined;
   /** Test seam: the push route's stamps, numbers only. */
   gitPushDebug?: ((event: GitPushEvent) => void) | undefined;
 }
@@ -804,6 +823,16 @@ export async function startClientListener(
    * hashes, each for the calling client and one repository.
    */
   const pushTickets = createPushTickets();
+  /**
+   * `github.api` (Task-1448): its slots are per client and per edge, its
+   * user the client's from the registry, its log line its own.
+   */
+  const githubApi = createGithubApi({
+    vault: deps.vault,
+    log,
+    endpoint: deps.githubApiEndpoint,
+    limits: deps.githubApiLimits,
+  });
 
   const methods: Record<string, ClientMethod> = {
     [CLIENT_METHODS.hello]: (_payload, client) =>
@@ -1084,6 +1113,12 @@ export async function startClientListener(
         client.id,
         decodeGitPushTicketRequest(payload),
       ),
+    // The signal is the client's cancel or the connection's end: either
+    // aborts the request to GitHub. The answer holds its slot until it has
+    // drained, so a client that stops reading cannot pile answers up on the
+    // edge; it is ended after the drain bound.
+    [CLIENT_METHODS.githubApi]: (payload, client, signal, context) =>
+      githubApi.call(payload, client, signal, context),
     [CLIENT_METHODS.removeAccount]: (payload, client) => {
       const accountId = decodeAccountId(payload);
       loginCall(() => userOperations.removeAccount(client.userId, accountId));
@@ -1136,14 +1171,18 @@ export async function startClientListener(
               context,
               uploads,
             );
-            log(`client ${client.id} ${method}: ok`);
+            if (!SELF_LOGGED_METHODS.has(method))
+              log(`client ${client.id} ${method}: ok`);
             return answer;
           } catch (err) {
             const failure =
               err instanceof StateWriteError
                 ? new WorkerMethodError(STATE_WRITE_FAILED, err.message)
                 : err;
-            if (!(err instanceof ClientRegistryLockedError))
+            if (
+              !(err instanceof ClientRegistryLockedError) &&
+              !SELF_LOGGED_METHODS.has(method)
+            )
               log(
                 `client ${client.id} ${method}: ${failure instanceof WorkerMethodError ? failure.code : "failed"}`,
               );

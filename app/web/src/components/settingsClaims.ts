@@ -171,6 +171,8 @@ export const RENDERED_SETTING_PATHS: readonly string[] = [
   "github.token",
   "github.defaultOwner",
   "github.packageProxyEnabled",
+  // The coverage sentence on the GitHub card.
+  "github.gatewayCoverage",
   // forgejo
   "forgejo.enabled",
   "forgejo.baseUrl",

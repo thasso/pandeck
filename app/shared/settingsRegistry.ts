@@ -846,6 +846,12 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "Package proxy for agent builds",
     BOOLEAN,
   ),
+  readonly(
+    "github.gatewayCoverage",
+    "github",
+    "Repositories through the credential gateway",
+    "Client mode: the gateway's GitHub sign-in serves these repositories.",
+  ),
   setting("forgejo.enabled", "forgejo", "Forgejo", BOOLEAN),
   setting("forgejo.baseUrl", "forgejo", "Instance URL", STRING, {
     hint: "Moving to another host clears the saved token.",

@@ -102,6 +102,8 @@ import {
   ToolError,
   type AtlassianToolDescriptor,
 } from "../gatewayTools/descriptor.ts";
+import { startGithubFake, type GithubFake } from "../test/githubFake.ts";
+import type { GithubApiLimits } from "./githubApi.ts";
 import {
   UPLOAD_BUSY,
   UPLOAD_EXPIRED,
@@ -4444,4 +4446,268 @@ test("L-alpn (D14): a push id below the dedup floor counts as a replay: the mark
   };
   await push(rid(5));
   assert.equal(upstream().connections, 1, "the probe sees a connect");
+});
+
+// --- github.api (gateway-client 1.6, Task-1448) ----------------------------
+
+/** The fixture user token; fake and shaped like no real GitHub token. */
+const GITHUB_API_TOKEN = "fake-user-token-0001";
+
+/** The client listener alone, its `github.api` aimed at the loopback fake. */
+async function githubApiListener(
+  vault: ReturnType<typeof stubVault>,
+  fake: GithubFake,
+  logs: string[],
+  limits?: Partial<GithubApiLimits>,
+): Promise<Edge> {
+  const clients = await startClientListener({
+    stateDir: await mkdtemp(join(DATA_DIR, "client-listener-")),
+    leases: new LeaseTable(),
+    profiles: new ProfileRegistry(),
+    needsLogin: () => [],
+    forwarder: () => ({
+      handleRequest: (_req, res) => res.end(),
+      observeLocal: () => ({ refuse: () => {} }),
+      observeRaw: () => {
+        throw new Error("no push route in this test");
+      },
+      refuseConnect: (_req, socket) => socket.destroy(),
+    }),
+    log: (line) => logs.push(line),
+    vault: vault.port,
+    githubApiEndpoint: fake.endpoint,
+    ...(limits ? { githubApiLimits: limits } : {}),
+  });
+  open.push(clients);
+  clients.registry.addUser("u1");
+  clients.registry.addUser("u2");
+  return { clients };
+}
+
+test("github.api over the client port: the registry user's own token on every request, never github.token, never in an answer", async () => {
+  const fake = await startGithubFake();
+  open.push(fake);
+  fake.script.repo = (_seen, res) => {
+    res.raw.writeHead(200, { etag: '"fake-etag"' });
+    res.raw.end('{"full_name":"fake-owner/fake-repo"}');
+  };
+  fake.script.other = (_seen, res) => {
+    res.raw.writeHead(200, { "content-type": "application/json" });
+    res.raw.end('{"data":{"viewer":{"login":"fake-login"}}}');
+  };
+  const vault = stubVault();
+  vault.getAnswer = {
+    ok: true,
+    credential: JSON.stringify({
+      kind: "github-oauth",
+      login: "fake-login",
+      accessToken: GITHUB_API_TOKEN,
+    }),
+  };
+  const logs: string[] = [];
+  const edge = await githubApiListener(vault, fake, logs);
+  const connection = await dialClient(edge, await enroll(edge, "u2"));
+  const call = (json: object, signal?: AbortSignal) =>
+    connection.request(
+      CLIENT_METHODS.githubApi,
+      encodeClientMessage(json),
+      signal,
+    );
+
+  const answers: unknown[] = [];
+  answers.push(
+    (await call({ method: "GET", path: "/repos/fake-owner/fake-repo" })).json,
+  );
+  assert.deepEqual(answers[0], {
+    status: 200,
+    headers: { etag: '"fake-etag"' },
+    body: '{"full_name":"fake-owner/fake-repo"}',
+    login: "fake-login",
+  });
+  answers.push(
+    (
+      await call({
+        method: "POST",
+        path: "/graphql",
+        body: { query: "{ viewer { login } }", variables: {} },
+      })
+    ).json,
+  );
+  // The registry's user, never one the payload names: such a payload is
+  // refused before the vault is asked.
+  assert.deepEqual(vault.calls, ["get u2", "get u2"]);
+  assert.equal(
+    failureOf(
+      await call({
+        method: "GET",
+        path: "/repos/fake-owner/fake-repo",
+        userId: "u1",
+      }).catch((e: unknown) => e),
+    ).code,
+    "invalid_params",
+  );
+  // A request off the allowlist: its code and fixed text, no vault call.
+  assert.deepEqual(
+    failureOf(
+      await call({ method: "GET", path: "/user/emails" }).catch(
+        (e: unknown) => e,
+      ),
+    ),
+    {
+      code: "github_not_allowed",
+      text: "The gateway does not forward this GitHub request.",
+    },
+  );
+  assert.deepEqual(vault.calls, ["get u2", "get u2"]);
+
+  // Every request GitHub saw carried the user's token, by its own head.
+  assert.equal(fake.seen.length, 2);
+  for (const seen of fake.seen) {
+    assert.equal(seen.servername, "api.github.com");
+    assert.equal(seen.headers.authorization, `Bearer ${GITHUB_API_TOKEN}`);
+    assert.equal(seen.headers["user-agent"], "pandeck-gateway");
+  }
+  // No installation token anywhere on this path.
+  assert.equal(vault.githubCalls.length, 0);
+  // The token is in no answer and no log line.
+  assert.equal(JSON.stringify(answers).split(GITHUB_API_TOKEN).length - 1, 0);
+  for (const line of logs) {
+    assert.ok(!line.includes(GITHUB_API_TOKEN), line);
+    assert.doesNotMatch(line, /fake-owner|fake-repo|fake-login/);
+  }
+  // One line per call, `github.api`'s own and without the client or user;
+  // the wrapper adds none for it.
+  const ours = logs.filter((line) => line.includes("github.api"));
+  assert.equal(ours.length, 4);
+  for (const line of ours)
+    assert.match(line, /^github\.api: [a-zA-Z.]+ (\d{3}|[a-z_]+) \d+ms$/);
+
+  // A cancel over the wire aborts the request to GitHub.
+  const held = fake.hold("repo");
+  const cancel = new AbortController();
+  const pending = call(
+    { method: "GET", path: "/repos/fake-owner/fake-repo" },
+    cancel.signal,
+  ).catch((e: unknown) => e);
+  await held.arrived;
+  cancel.abort();
+  assert.equal(failureOf(await pending).code, "github_unreachable");
+  held.release();
+  await vi.waitFor(() =>
+    assert.match(logs.at(-1)!, /^github\.api: repo\.get cancelled \d+ms$/),
+  );
+});
+
+test("F001: a github.api answer holds its slot until it drains; a client that stops reading cannot pile answers up and is ended after the drain bound", async () => {
+  const MiB = 1024 * 1024;
+  const DRAIN_MS = 500;
+  const fake = await startGithubFake();
+  open.push(fake);
+  // Each answer is larger than loopback's socket buffers, so it cannot
+  // flush while the client does not read.
+  const big = JSON.stringify({ blob: "a".repeat(8 * MiB) });
+  fake.script.repo = (_seen, res) => {
+    res.raw.writeHead(200, { "content-type": "application/json" });
+    res.raw.end(big);
+  };
+  const vault = stubVault();
+  vault.getAnswer = {
+    ok: true,
+    credential: JSON.stringify({
+      kind: "github-oauth",
+      login: "fake-login",
+      accessToken: GITHUB_API_TOKEN,
+    }),
+  };
+  const logs: string[] = [];
+  const edge = await githubApiListener(vault, fake, logs, {
+    perClient: 2,
+    perEdge: 2,
+    drainMs: DRAIN_MS,
+  });
+  const a = await enroll(edge, "u1");
+  const socket = tls.connect({
+    host: "127.0.0.1",
+    port: edge.clients!.clientPort,
+    ca: edge.clients!.caPem,
+    key: a.key,
+    cert: a.cert,
+  });
+  await new Promise<void>((resolve, reject) => {
+    socket.once("secureConnect", resolve);
+    socket.once("error", reject);
+  });
+  const stalled = new WorkerConnection(socketEndpoint(socket), {
+    handshake: { role: "worker", workerId: "stalled-client" },
+    protocol: GATEWAY_CLIENT_PROTOCOL,
+  });
+  open.push({ close: () => stalled.end("test done") });
+  const other = await dialClient(edge, await enroll(edge, "u2"));
+  await stalled.request(CLIENT_METHODS.hello, encodeClientMessage({}));
+  socket.pause();
+  const repo = encodeClientMessage({
+    method: "GET",
+    path: "/repos/fake-owner/fake-repo",
+  });
+  const call = (connection: WorkerConnection) =>
+    connection
+      .request(CLIENT_METHODS.githubApi, repo)
+      .then(() => "answered" as const)
+      .catch((e: unknown) =>
+        e instanceof WorkerRequestError ? e.code : "ended",
+      );
+  const pending = [call(stalled), call(stalled)];
+  await waitFor(() => fake.seen.length === 2);
+  await waitFor(
+    () =>
+      logs.filter((line) => /^github\.api: repo\.get 200 /.test(line))
+        .length === 2,
+  );
+  // Both answers are written but cannot drain: their slots stay held, so a
+  // further call from the stalled client, and one from another client on
+  // this edge, are refused without reaching GitHub.
+  pending.push(call(stalled));
+  await waitFor(
+    () => logs.filter((line) => line.includes("github_busy")).length === 1,
+  );
+  assert.equal(await call(other), "github_busy");
+  assert.equal(fake.seen.length, 2);
+  // The drain bound ends the stalled connection, which discards its
+  // answers and frees their slots: only then is the other client served.
+  const before = Date.now();
+  let served = await call(other);
+  while (served !== "answered" && Date.now() - before < 10_000) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    served = await call(other);
+  }
+  assert.equal(served, "answered");
+  assert.ok(Date.now() - before >= DRAIN_MS / 2);
+  socket.resume();
+  await waitFor(() => stalled.isEnded);
+  assert.deepEqual(await Promise.all(pending), ["ended", "ended", "ended"]);
+  assert.equal(fake.seen.length, 3);
+});
+
+test("a gateway-client 1.5 peer still connects to a 1.6 edge and is served", async () => {
+  const fake = await startGithubFake();
+  open.push(fake);
+  const vault = stubVault();
+  const edge = await githubApiListener(vault, fake, []);
+  const connection = await dialClient(
+    edge,
+    await enroll(edge, "u1"),
+    undefined,
+    undefined,
+    {
+      ...GATEWAY_CLIENT_PROTOCOL,
+      version: "gateway-client/1.5",
+    },
+  );
+  const hello = (
+    await connection.request(CLIENT_METHODS.hello, encodeClientMessage({}))
+  ).json as { clientId: string; userId: string };
+  assert.equal(hello.userId, "u1");
+  assert.match(hello.clientId, /^c_/);
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.6");
+  assert.equal(fake.seen.length, 0);
 });

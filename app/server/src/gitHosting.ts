@@ -32,13 +32,11 @@ import {
 } from "@assistant/shared";
 import { checkoutGitOn } from "./gitExec.ts";
 import type { CheckoutSide } from "./workers/placement.ts";
-import {
-  getGithubConfigIfAvailable,
-  getGithubToolConfig,
-} from "./githubSettings.ts";
+import { getGithubToolConfig, githubConfigForRepo } from "./githubSettings.ts";
 import {
   GITHUB_WEB_BASE,
   githubGraphql,
+  githubPrincipal,
   githubRateLimit,
   githubRefChecks,
   githubRequest,
@@ -46,6 +44,7 @@ import {
   type GithubRefChecksSummary,
   type GithubResponse,
 } from "./githubClient.ts";
+import { DELETE_REF, MARK_READY } from "./githubGraphqlDocuments.ts";
 import {
   isFailedGitCheckStatus,
   isTerminalGitCheckStatus,
@@ -1790,18 +1789,21 @@ function standingChangeRequests(reviews: ProviderReview[]): ProviderReview[] {
 /**
  * Build a provider for an explicit integration repository using current tool
  * settings. Throws the integration's settings error, without remote detection
- * or fallback. Construct at the caller's settings-snapshot boundary.
+ * or fallback. Construct at the caller's settings-snapshot boundary. A caller
+ * that resolved a GitHub config itself (the PR check watch on a repository
+ * the gateway covers) passes it as `githubConfig`.
  */
 export function hostingProviderFor(
   input: { service: GitHostingProviderKind; owner: string; repo: string },
   signal?: AbortSignal,
+  githubConfig?: GithubApiConfig,
 ): GitHostingProvider {
   const { owner, repo } = input;
   switch (input.service) {
     case "github":
       return githubProvider(
         { host: "github.com", owner, repo },
-        getGithubToolConfig(),
+        githubConfig ?? getGithubToolConfig(),
         signal,
       );
     case "forgejo": {
@@ -1858,8 +1860,9 @@ export async function hostingProviderForRepo(
     }
   }
   if (ref.host === "github.com") {
-    // Uses the existing GitHub PAT integration; absent/disabled = feature off.
-    const config = getGithubConfigIfAvailable();
+    // The gateway for a repository it covers (client mode), else the GitHub
+    // PAT integration; absent/disabled = feature off.
+    const config = githubConfigForRepo(ref.owner, ref.repo);
     if (config) return githubProvider(ref, config, signal);
   }
   return null;
@@ -2548,13 +2551,20 @@ function githubViewerTeams(
   config: GithubApiConfig,
   signal: AbortSignal,
 ): Promise<Set<string> | null> {
-  const cached = viewerTeamsCache.get(config.token);
+  const principal = githubPrincipal(config);
+  const cached = viewerTeamsCache.get(principal);
   if (cached && Date.now() - cached.at < VIEWER_TEAMS_MS) return cached.teams;
   const teams = githubRequest<
     Array<{ slug?: string; organization?: { login?: string } }>
   >(config, "GET", "/user/teams", { query: { per_page: 100 }, signal }).then(
-    (res) =>
-      Array.isArray(res.data)
+    (res) => {
+      // Answered as someone else (the gateway's account switched): their
+      // teams are neither this principal's to keep nor this caller's.
+      if (res.principal !== principal) {
+        forget();
+        return null;
+      }
+      return Array.isArray(res.data)
         ? new Set(
             res.data
               .filter((team) => team.slug && team.organization?.login)
@@ -2562,14 +2572,19 @@ function githubViewerTeams(
                 `${team.organization!.login}/${team.slug}`.toLowerCase(),
               ),
           )
-        : null,
+        : null;
+    },
     () => {
       // Do not pin a failure for the whole window.
-      viewerTeamsCache.delete(config.token);
+      forget();
       return null;
     },
   );
-  viewerTeamsCache.set(config.token, { at: Date.now(), teams });
+  const forget = (): void => {
+    if (viewerTeamsCache.get(principal)?.teams === teams)
+      viewerTeamsCache.delete(principal);
+  };
+  viewerTeamsCache.set(principal, { at: Date.now(), teams });
   return teams;
 }
 
@@ -2750,7 +2765,7 @@ export async function githubDeleteBranchAt(
 ): Promise<void> {
   await githubGraphql(
     config,
-    `mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }`,
+    DELETE_REF,
     {
       input: {
         repositoryId,
@@ -3050,8 +3065,7 @@ function githubProvider(
         errors?: Array<{ message?: string }>;
       }>(config, "POST", "/graphql", {
         body: {
-          query:
-            "mutation MarkReady($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { title } } }",
+          query: MARK_READY,
           variables: { id: pull.node_id },
         },
         signal: signal(),
@@ -3414,11 +3428,12 @@ function githubProvider(
       };
     },
     async ciStatus(refOid) {
+      // GitHub reads a SHA's case alike; the gateway forwards only lowercase.
       const summary = await githubRefChecks(
         config,
         ref.owner,
         ref.repo,
-        refOid,
+        refOid.toLowerCase(),
         signal(),
       );
       if (!summary) return null;
@@ -3455,7 +3470,7 @@ function githubProvider(
         config,
         ref.owner,
         ref.repo,
-        refOid,
+        refOid.toLowerCase(),
         signal(),
       );
       return githubRefChecksVerdict(summary, config, ref);
