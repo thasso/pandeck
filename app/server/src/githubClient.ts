@@ -405,10 +405,10 @@ export async function githubFetchRedirectedOffApi(
   if (config.stateless && url.origin !== GITHUB_API_BASE)
     throw new GithubOriginRefusal("url");
   const apiOrigin = url.origin;
-  let target = url;
+  let target: URL = url;
   let credentialed = true;
   for (let hops = 0; ; hops++) {
-    const res = await fetch(target, {
+    const res: Response = await fetch(target, {
       headers: credentialed
         ? {
             Authorization: `Bearer ${config.token}`,

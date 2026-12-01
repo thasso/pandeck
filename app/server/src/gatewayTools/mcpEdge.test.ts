@@ -1425,6 +1425,35 @@ test("GitHub records connected in a vault process reach api.github.com as each u
   assert.equal(b.isError, undefined, textOf(b));
   assert.equal(outbound.at(-1)!.auth, `Bearer ${B_ACCESS}`);
 
+  // A forged userId selects nothing (V2h). In the client link's
+  // `tools.call` payload it is ignored: B's call goes out with B's own
+  // token. In the /mcp arguments it is an unknown property, refused before
+  // the vault and any request.
+  outbound = [];
+  const linkB = await clientLink(b1.relay);
+  const forgedLink = await linkB.tool({
+    name: "github_get_issue",
+    args: { repo: "acme/app", number: 8 },
+    userId: "A",
+  });
+  assert.equal(forgedLink.ok, true, JSON.stringify(forgedLink));
+  assert.deepEqual(
+    outbound.map((seen) => [seen.url.pathname, seen.auth]),
+    [["/repos/acme/app/issues/8", `Bearer ${B_ACCESS}`]],
+  );
+  const readsBeforeForged = e.seams.signals.length;
+  const forgedArgs = await clientB.callTool({
+    name: "github_get_issue",
+    arguments: { repo: "acme/app", number: 8, userId: "A" },
+  });
+  assert.equal(forgedArgs.isError, true);
+  assert.equal(
+    textOf(forgedArgs),
+    "Invalid arguments: an unknown property was given.",
+  );
+  assert.equal(e.seams.signals.length, readsBeforeForged);
+  assert.equal(outbound.length, 1);
+
   // D7: refused on /mcp with its text, before the vault and any request.
   outbound = [];
   const reads = e.seams.signals.length;

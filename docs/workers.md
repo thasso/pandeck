@@ -3414,19 +3414,18 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   login is kept for the token, it goes as `Authorization: Bearer` only to
   `https://api.github.com`, a redirect is followed only within that origin, and
   a job log's or a file's storage redirect, and every hop after it, is fetched
-  without it. Where the edge
-  differs: `github_search_issues` refuses a query that names no type (`is:issue`
-  or `is:pr`, D7) before the vault is read; a bare repository name is refused
-  (no default owner); `github_org_activity` needs `org`, reads the day in
-  `timeZone` (UTC unless given) and uses the view's login; a binary file answers
-  status `binary` with its metadata, never its bytes. Failures are fixed texts,
-  answered `tool_error`, by class and HTTP status only (401 is the reconnect
-  text; 403 and 429, 404 and 410, other 4xx, and the rest each have one), never
-  GitHub's status line, body or URL. Result limits: 450,000 characters for
-  `github_get_content` and `github_get_pull_request`, 250,000 for
-  `github_get_issue` and the job log, 150,000 for the lists, org activity and a
-  run, 60,000 for the searches. Not on the edge: notifications, ref checks and
-  the checks watch.
+  without it. Where the edge differs: `github_search_issues` refuses a query
+  that names no type (`is:issue` or `is:pr`, D7) before the vault is read; a
+  bare repository name is refused (no default owner); `github_org_activity`
+  needs `org`, reads the day in `timeZone` (UTC unless given) and uses the
+  view's login; a binary file answers status `binary` with its metadata, never
+  its bytes. Failures are fixed texts, answered `tool_error`, by class and HTTP
+  status only (401 is the reconnect text; 403 and 429, 404 and 410, other 4xx,
+  and the rest each have one), never GitHub's status line, body or URL. Result
+  limits: 450,000 characters for `github_get_content` and
+  `github_get_pull_request`, 250,000 for `github_get_issue` and the job log,
+  150,000 for the lists, org activity and a run, 60,000 for the searches. Not on
+  the edge: notifications, ref checks and the checks watch.
 - **`/mcp`** on the model port, reached by a harness through the box's relay at
   `http://127.0.0.1:<relay port>/mcp`: stateless Streamable HTTP with JSON
   responses, one fresh SDK server and transport per POST. The gate needs the

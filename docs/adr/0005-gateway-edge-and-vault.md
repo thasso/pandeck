@@ -144,10 +144,10 @@ on the edge"):
   the two read GraphQL documents; a redirect is followed only within that
   origin. A file's `download_url` and a job log's storage redirect are reached
   only without any credential (as is any later hop, even one back on the API),
-  and nothing is cached for the token (no ETag,
-  rate entry or login). `github_search_issues` refuses a query that names no
-  type (`is:issue` or `is:pr`, D7) before the vault is read. GitHub itself
-  limits the token to what both the user and the App can see.
+  and nothing is cached for the token (no ETag, rate entry or login).
+  `github_search_issues` refuses a query that names no type (`is:issue` or
+  `is:pr`, D7) before the vault is read. GitHub itself limits the token to what
+  both the user and the App can see.
 - The vault also holds a GitHub App (Task-1444): the user OAuth client of the
   GitHub record and the App's private key, which could mint a token with any
   permission the App has, writes included. So the vault mints only READ

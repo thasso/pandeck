@@ -16,7 +16,11 @@ import {
   type GithubFixtureAnswer,
   type GithubReadCase,
 } from "../tools/github/__golden__/githubReadFixtures.ts";
-import { GITHUB_SEARCH_TYPE_REFUSAL } from "../githubRead.ts";
+import {
+  GITHUB_PR_REVIEWS_QUERY,
+  GITHUB_SEARCH_TYPE_REFUSAL,
+} from "../githubRead.ts";
+import { GITHUB_THREADS_QUERY } from "../githubReviewThreads.ts";
 import { GITHUB_BINARY_NOTE } from "../githubReadContent.ts";
 import * as schemas from "../githubReadSchemas.ts";
 import { githubUserToken } from "../gateway/githubUserToken.ts";
@@ -457,6 +461,7 @@ describe("V2f: parity with the local golden texts", () => {
 describe("V2c: reads only, the token only to the API", () => {
   test("every request is a GET or a known GraphQL read, Bearer to api.github.com only", async () => {
     let total = 0;
+    const documents = new Set<string>();
     for (const [index, readCase] of GITHUB_READ_CASES.entries()) {
       const token = tokenFor(index);
       const requests: string[] = [];
@@ -476,7 +481,13 @@ describe("V2c: reads only, the token only to the API", () => {
             const { query } = JSON.parse(String(init?.body)) as {
               query: string;
             };
-            assert.doesNotMatch(query, /\bmutation\b/, readCase.name);
+            // Each document is EQUAL to one of the two read documents.
+            assert.ok(
+              query === GITHUB_PR_REVIEWS_QUERY ||
+                query === GITHUB_THREADS_QUERY,
+              `${readCase.name}: an unknown GraphQL document`,
+            );
+            documents.add(query);
           }
           return answer(input, init);
         },
@@ -493,6 +504,7 @@ describe("V2c: reads only, the token only to the API", () => {
         );
     }
     assert.ok(total > 40, "the cases sent requests");
+    assert.equal(documents.size, 2, "the cases sent both GraphQL documents");
   });
 });
 
@@ -622,7 +634,9 @@ describe("upstream text stays out of a successful answer", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((input: string | URL | Request) => {
-        const url = new URL(input instanceof Request ? input.url : String(input));
+        const url = new URL(
+          input instanceof Request ? input.url : String(input),
+        );
         requested.push(url.pathname);
         return Promise.resolve(
           url.pathname === "/users/alice/events/orgs/acme"

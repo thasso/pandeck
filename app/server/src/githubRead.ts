@@ -537,7 +537,7 @@ async function fetchPrFiles(
 }
 
 /** The submitted-reviews document: one of the edge's two GraphQL reads. */
-const GITHUB_PR_REVIEWS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+export const GITHUB_PR_REVIEWS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
     repository(owner: $owner, name: $name) { pullRequest(number: $number) {
       reviews(last: 100, states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]) { nodes { author { login } state body submittedAt url } }
     } }
