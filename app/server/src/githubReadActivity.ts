@@ -226,7 +226,13 @@ async function scanOrgEvents(
         `/orgs/${encodeURIComponent(org)}/events`,
         opts,
       );
-      return { ...scan, source: "public-org", fallbackReason: shortError(err) };
+      return {
+        ...scan,
+        source: "public-org",
+        fallbackReason: config.stateless
+          ? statelessFallbackReason(err)
+          : shortError(err),
+      };
     }
   }
   const scan = await pageEvents(
@@ -291,11 +297,19 @@ async function pageEvents(
   return { inWindow, scanned, exhausted: reachedOlder || !nextUrl };
 }
 
-/**
- * Why the dashboard read failed, by class only: its HTTP status, else a
- * fixed reason, never an error's text (the edge answers it, Task-1449).
- */
+/** Why the dashboard read failed, as the local tool has always said it. */
 function shortError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  const status = msg.match(/HTTP (\d{3})/);
+  return status ? `HTTP ${status[1]}` : msg.slice(0, 80);
+}
+
+/**
+ * Why the dashboard read failed, for a stateless (edge) caller: by class
+ * only, its HTTP status or a fixed reason, never an error's text, which can
+ * hold GitHub's body (Task-1449).
+ */
+function statelessFallbackReason(err: unknown): string {
   return err instanceof GithubHttpError
     ? `HTTP ${err.status}`
     : "user dashboard unavailable";

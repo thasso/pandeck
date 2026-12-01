@@ -614,6 +614,53 @@ describe("V2e: failures are fixed texts", () => {
   );
 });
 
+describe("upstream text stays out of a successful answer", () => {
+  test("org activity's fallback names a malformed dashboard body by class only", async () => {
+    const token = tokenFor(0);
+    const sentinel = "UPSTREAM_BODY_SENTINEL_NOT_JSON";
+    const requested: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string | URL | Request) => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        requested.push(url.pathname);
+        return Promise.resolve(
+          url.pathname === "/users/alice/events/orgs/acme"
+            ? new Response(`${sentinel} ${token}`, {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              })
+            : new Response("[]", {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              }),
+        );
+      }),
+    );
+    const { host, lines } = hostOf();
+    const { caller } = callerOf({ ok: true, credential: view(token) });
+    const answer = await host.call(
+      "github_org_activity",
+      { org: "acme", ...BERLIN },
+      caller,
+    );
+    assert.equal(answer.ok, true, JSON.stringify(answer));
+    assert.deepEqual(requested, [
+      "/users/alice/events/orgs/acme",
+      "/orgs/acme/events",
+    ]);
+    const text = answer.ok ? answer.text : "";
+    assert.match(
+      text,
+      /Falling back to the org's PUBLIC events feed \(user dashboard unavailable\)/,
+    );
+    const seen = [JSON.stringify(answer), ...lines].join("\n");
+    assert.ok(!seen.includes(sentinel), "no upstream body text");
+    assert.ok(!seen.includes("UPSTREAM"), "not even a truncated prefix");
+    assert.ok(!seen.includes(token));
+  });
+});
+
 describe("the access view", () => {
   test("the edge decodes a view as the push route and github.api do", () => {
     const cases: unknown[] = [
