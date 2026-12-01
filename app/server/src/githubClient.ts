@@ -101,6 +101,18 @@ export class GithubHttpError extends Error {
 }
 
 /**
+ * A GraphQL answer with `errors`, or without `data`. The message is the
+ * client's own, as before, and carries GitHub's error texts; callers that
+ * must not pass them on key their answer by the class only.
+ */
+export class GithubGraphqlError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GithubGraphqlError";
+  }
+}
+
+/**
  * A request a stateless config, or a credential-free download, refuses to
  * send: a URL off the allowed origin, or a redirect it does not follow.
  * Fixed texts; never a URL.
@@ -623,7 +635,7 @@ export async function githubGraphql<T>(
     ...(signal !== undefined ? { signal } : {}),
   });
   if (Array.isArray(res.data.errors) && res.data.errors.length > 0)
-    throw new Error(
+    throw new GithubGraphqlError(
       `GitHub GraphQL query failed: ${
         res.data.errors
           .map((item) => item?.message)
@@ -631,7 +643,8 @@ export async function githubGraphql<T>(
           .join("; ") || "unspecified error"
       }`,
     );
-  if (!res.data.data) throw new Error("GitHub GraphQL query returned no data.");
+  if (!res.data.data)
+    throw new GithubGraphqlError("GitHub GraphQL query returned no data.");
   return res.data.data;
 }
 

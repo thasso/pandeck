@@ -4,6 +4,7 @@
  */
 import { localDateOf, localDayBoundsMs } from "@assistant/shared/zonedTime";
 import {
+  GithubHttpError,
   githubRequest,
   resolveAuthenticatedLogin,
   type GithubResponse,
@@ -290,10 +291,14 @@ async function pageEvents(
   return { inWindow, scanned, exhausted: reachedOlder || !nextUrl };
 }
 
+/**
+ * Why the dashboard read failed, by class only: its HTTP status, else a
+ * fixed reason, never an error's text (the edge answers it, Task-1449).
+ */
 function shortError(err: unknown): string {
-  const msg = err instanceof Error ? err.message : String(err);
-  const status = msg.match(/HTTP (\d{3})/);
-  return status ? `HTTP ${status[1]}` : msg.slice(0, 80);
+  return err instanceof GithubHttpError
+    ? `HTTP ${err.status}`
+    : "user dashboard unavailable";
 }
 
 function getRepoAggregate(

@@ -16,6 +16,7 @@
  */
 import {
   githubGraphql,
+  GithubHttpError,
   githubPaginate,
   githubRequest,
   type GithubTokenConfig,
@@ -138,19 +139,32 @@ export type GithubSearchIssuesParams = {
   maxResults?: number;
 };
 
-export async function githubSearchIssues(
-  config: GithubTokenConfig,
-  params: GithubSearchIssuesParams,
-  deps: GithubReadDeps & { requireSearchType?: boolean },
-) {
-  const q = params.q.trim();
+/**
+ * An issue search's query, trimmed, or its refusal: empty, or (D7, with
+ * `requireSearchType`) naming no type. Pure, so the edge runs it before it
+ * reads a credential.
+ */
+export function githubIssueQueryOf(
+  raw: string,
+  requireSearchType: boolean,
+): string {
+  const q = raw.trim();
   if (!q)
     throw new GithubReadRefusal(
       "query",
       "q must be a non-empty GitHub search query.",
     );
-  if (deps.requireSearchType && githubSearchType(q) !== "typed")
+  if (requireSearchType && githubSearchType(q) !== "typed")
     throw new GithubReadRefusal("search_type", GITHUB_SEARCH_TYPE_REFUSAL);
+  return q;
+}
+
+export async function githubSearchIssues(
+  config: GithubTokenConfig,
+  params: GithubSearchIssuesParams,
+  deps: GithubReadDeps & { requireSearchType?: boolean },
+) {
+  const q = githubIssueQueryOf(params.q, deps.requireSearchType === true);
   const maxResults = clamp(params.maxResults, 30, 1, 100);
   const res = await githubRequest<{
     total_count?: number;
@@ -542,8 +556,9 @@ async function fetchPrReviews(
       pullRequest?: { reviews?: { nodes?: Array<Record<string, any> | null> } };
     };
   }>(config, GITHUB_PR_REVIEWS_QUERY, { owner, name: repo, number }, signal);
+  // GraphQL answers a missing pull request with null, as REST with a 404.
   if (!data.repository?.pullRequest)
-    throw new Error(`Pull request #${number} was not found.`);
+    throw new GithubHttpError(404, `Pull request #${number} was not found.`);
   return (data.repository.pullRequest.reviews?.nodes ?? [])
     .filter(
       (r): r is Record<string, any> => r !== null && r.state !== "PENDING",
@@ -574,7 +589,8 @@ async function fetchPrReviewThreads(
     } | null;
   }>(config, GITHUB_THREADS_QUERY, { owner, name: repo, number }, signal);
   const pull = data.repository?.pullRequest;
-  if (!pull) throw new Error(`Pull request #${number} was not found.`);
+  if (!pull)
+    throw new GithubHttpError(404, `Pull request #${number} was not found.`);
   return githubReviewThreadsOf(pull.reviewThreads);
 }
 
