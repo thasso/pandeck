@@ -10,6 +10,35 @@ The token does not authenticate `git clone`, `fetch` or `push`. Those use the
 host's own Git credentials (an SSH key, a credential helper), which Pandeck
 neither sets up nor reads.
 
+## Client mode
+
+On a Pandeck server in gateway client mode, the GitHub read tools run on the
+gateway edge with the user's own GitHub connection (Task-1449; contract in
+`docs/workers.md`, "Gateway tools" and "Tools on the edge"), and the box needs
+no token for them. The catalog's `gateway-github` group replaces the four local
+read groups; Settings → GitHub's toggle and the gateway connection gate it.
+Differences from the local tools:
+
+- **Notifications** (`github_list_notifications`) are not offered: a GitHub App
+  cannot read them.
+- **Binary files:** `github_get_content` answers status `binary` with the file's
+  metadata and a note, never its bytes; clone the repository to get it.
+- **Repositories** are named `owner/repo`; there is no default owner.
+- **Org activity** needs `org` and reads the day in an optional `timeZone` (UTC
+  unless given).
+- **Issue search** needs a type in the query (`is:issue` or `is:pr`).
+
+`github_watch_pull_request_checks` and `github_get_ref_checks` stay in Pandeck:
+on a repository the gateway's GitHub App covers they go through the gateway's
+`github.api` forwarder (`docs/pull-requests.md`), on any other the token below.
+The token also still serves pull-request work on uncovered repositories and the
+GitHub write tools.
+
+**Known gap:** a private repository outside the GitHub App's selection is
+unreachable in client mode, both through the read tools and by clone, because
+the gateway holds only the App's view of the user. A gateway-side PAT for such
+repositories is planned follow-up work (Task-1440 PR6b).
+
 ## Which token, and which scopes
 
 Pandeck asks for a **classic** token. Fine-grained tokens cannot read GitHub

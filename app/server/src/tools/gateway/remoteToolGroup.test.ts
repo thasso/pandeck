@@ -1,5 +1,6 @@
 /**
- * The gateway tools (Task-1398, Slack Task-1455, Confluence Task-1439): a call reaches the port
+ * The gateway tools (Task-1398, Slack Task-1455, Confluence Task-1439, GitHub
+ * Task-1449): a call reaches the port
  * only while the gateway is connected, the tool's product is on and the
  * latest listing still offers the tool as a read tool; answers and refusals become fixed text, except the
  * gateway's own `tool_error` and `invalid_params` texts.
@@ -10,6 +11,7 @@ import {
   getConfluenceToolConfig,
   updateConfluenceSettings,
 } from "../../confluenceSettings.ts";
+import { updateGithubSettings } from "../../githubSettings.ts";
 import { updateJiraSettings } from "../../jiraSettings.ts";
 import type { ToolCallContext } from "../../mcp/tool.ts";
 import { updateSlackSettings } from "../../slackSettings.ts";
@@ -272,5 +274,42 @@ test("a Confluence tool follows the Confluence toggle, not Jira's, with its own 
     ]);
   } finally {
     updateConfluenceSettings({ enabled: false });
+  }
+});
+
+test("a GitHub read follows the GitHub toggle, not Jira's, with its own disabled text (Task-1449)", async () => {
+  const read = listed({
+    name: "github_get_issue",
+    description: "github_get_issue.",
+    actionKey: "github:read",
+  });
+  applyListing(acceptRemoteTools([listed(), read]));
+  assert.deepEqual(
+    remoteToolsFor("github").map((t) => [t.name, t.sideEffects]),
+    [["github_get_issue", "none"]],
+  );
+  const tool = remoteToolsFor("github")[0]!;
+  try {
+    // GitHub off, Jira on: refused before any port call.
+    updateGithubSettings({ enabled: false });
+    await assert.rejects(tool.execute({ repo: "acme/web", number: 1 }, ctx()), {
+      message: "GitHub tools are disabled. Enable them in Settings → GitHub.",
+    });
+    assert.equal(calls.length, 0);
+
+    // GitHub on, Jira off: reaches the port with its name and arguments.
+    updateGithubSettings({ enabled: true });
+    await updateJiraSettings({ enabled: false });
+    const signal = new AbortController().signal;
+    await tool.execute({ repo: "acme/web", number: 1 }, ctx(signal));
+    assert.deepEqual(calls, [
+      {
+        name: "github_get_issue",
+        args: { repo: "acme/web", number: 1 },
+        signal,
+      },
+    ]);
+  } finally {
+    updateGithubSettings({ enabled: false });
   }
 });

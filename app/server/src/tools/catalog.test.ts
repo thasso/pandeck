@@ -11,6 +11,7 @@ import {
   toolGroupsFor,
 } from "./catalog.ts";
 import { updateConfluenceSettings } from "../confluenceSettings.ts";
+import { updateGithubSettings } from "../githubSettings.ts";
 import { updateJiraSettings } from "../jiraSettings.ts";
 import { updateSlackSettings } from "../slackSettings.ts";
 import {
@@ -1124,6 +1125,160 @@ describe("client mode: the gateway's Confluence reads (Task-1439)", () => {
 
     markDisconnected();
     assert.ok(!active("assistant").has("confluence_search"));
+  });
+});
+
+describe("client mode: the gateway's GitHub reads (Task-1449)", () => {
+  const GITHUB_READS = [
+    "github_list_repositories",
+    "github_search_repositories",
+    "github_search_code",
+    "github_get_content",
+    "github_search_issues",
+    "github_get_issue",
+    "github_get_pull_request",
+    "github_org_activity",
+    "github_list_actions_runs",
+    "github_get_actions_run",
+    "github_get_actions_job_log",
+  ];
+  const LOCAL_READ_GROUPS = [
+    "github-repositories",
+    "github-code",
+    "github-collaboration",
+    "github-activity",
+  ];
+  const listed = (name: string) => ({
+    name,
+    description: `${name} on the gateway.`,
+    inputSchema: { type: "object", properties: {} },
+    effect: "read",
+    actionKey: name.startsWith("github_") ? "github:read" : "jira:read",
+  });
+  /** The 11 plus what PR6 keeps off the gateway, each validly declared. */
+  const LISTING = [
+    ...GITHUB_READS,
+    "github_list_notifications",
+    "github_get_ref_checks",
+    "github_watch_pull_request_checks",
+  ].map(listed);
+  let uninstall: () => void = () => {};
+  afterEach(() => {
+    uninstall();
+    updateGithubSettings({ enabled: false });
+  });
+
+  const clientMode = (listing: unknown[]) => {
+    uninstall = installRemoteToolPort({
+      callFile: () => Promise.reject(new Error("unused")),
+      uploads: {
+        open: () => Promise.reject(new Error("unused")),
+        put: () => Promise.reject(new Error("unused")),
+        release: () => {},
+      },
+      call: () => Promise.resolve({ ok: true, text: "from the gateway" }),
+      prepare: () => Promise.reject(new Error("unused")),
+      apply: () => Promise.reject(new Error("unused")),
+    });
+    applyListing(acceptRemoteTools(listing));
+  };
+  const active = (agentType: AgentType) => {
+    const tools = agentToolsFor(agentType);
+    return integrationGatedActiveToolNames(
+      agentType,
+      tools,
+      new Set(tools.map((tool) => tool.name)),
+    );
+  };
+
+  test("gateway-github replaces the four local read groups; github-ci keeps the watch and ref checks", () => {
+    const local = new Map(
+      PERSONAS.map((p) => [
+        p,
+        toolGroupsFor(p).map((g) => [g.id, g.tools.map((t) => t.name)]),
+      ]),
+    );
+    clientMode(LISTING);
+    for (const persona of PERSONAS) {
+      const groups = toolGroupsFor(persona);
+      for (const id of LOCAL_READ_GROUPS)
+        assert.equal(
+          groups.find((g) => g.id === id),
+          undefined,
+          `${persona} ${id}`,
+        );
+      const group = groups.find((g) => g.id === "gateway-github");
+      assert.ok(group, persona);
+      assert.equal(group.loading, "deferred");
+      assert.equal(group.family, "integration");
+      assert.equal(group.gate, "gatewayGithub");
+      assert.deepEqual(
+        group.tools.map((t) => [t.name, t.sideEffects, t.description]),
+        GITHUB_READS.map((name) => [name, "none", `${name} on the gateway.`]),
+      );
+      const ci = groups.find((g) => g.id === "github-ci");
+      assert.ok(ci, persona);
+      assert.equal(ci.gate, "github");
+      assert.deepEqual(
+        ci.tools.map((t) => t.name),
+        ["github_watch_pull_request_checks", "github_get_ref_checks"],
+      );
+      // The watch and ref checks are the local tools, not the listed twins.
+      assert.ok(!ci.tools[1]!.description.includes("on the gateway"));
+      const names = agentToolsFor(persona).map((t) => t.name);
+      for (const name of [
+        ...GITHUB_READS,
+        "github_get_ref_checks",
+        "github_watch_pull_request_checks",
+      ])
+        assert.equal(names.filter((n) => n === name).length, 1, name);
+      assert.ok(!names.includes("github_list_notifications"), persona);
+      // Plan keeps the reads.
+      const plan = modeGatedActiveToolNames(
+        "plan",
+        agentToolsFor(persona),
+        new Set(names),
+      );
+      for (const name of GITHUB_READS) assert.ok(plan.has(name), name);
+    }
+    uninstall();
+    // Outside client mode the groups and their tools are as before.
+    for (const persona of PERSONAS)
+      assert.deepEqual(
+        toolGroupsFor(persona).map((g) => [g.id, g.tools.map((t) => t.name)]),
+        local.get(persona),
+      );
+  });
+
+  test("connection and the GitHub toggle gate the group; a vanished name stays in it", () => {
+    clientMode([...LISTING, listed("jira_get_issue")]);
+    updateGithubSettings({ enabled: false });
+    for (const name of [...GITHUB_READS, "github_get_ref_checks"])
+      assert.ok(!active("assistant").has(name), name);
+
+    updateGithubSettings({ enabled: true });
+    for (const name of [
+      ...GITHUB_READS,
+      "github_get_ref_checks",
+      "github_watch_pull_request_checks",
+    ])
+      assert.ok(active("assistant").has(name), name);
+    // The Jira toggle is not GitHub's.
+    assert.ok(!active("assistant").has("jira_get_issue"));
+
+    // A listing without a name keeps it in the group: names stay known.
+    applyListing(acceptRemoteTools(LISTING.slice(1)));
+    const group = toolGroupsFor("assistant").find(
+      (g) => g.id === "gateway-github",
+    )!;
+    assert.ok(group.tools.some((t) => t.name === GITHUB_READS[0]));
+
+    markDisconnected();
+    for (const name of GITHUB_READS)
+      assert.ok(!active("assistant").has(name), name);
+    // The watch and ref checks are local: GitHub's own gate keeps them.
+    assert.ok(active("assistant").has("github_get_ref_checks"));
+    assert.ok(active("assistant").has("github_watch_pull_request_checks"));
   });
 });
 

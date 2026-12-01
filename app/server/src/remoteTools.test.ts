@@ -2,7 +2,7 @@
  * Client mode's gateway tool set (Task-1398): what a listing may add, the
  * per-boot state the catalog's remote group and the gate read, and the pi
  * open's wait for the first listing. Confluence (Task-1439 P3) accepts only
- * its three reads.
+ * its three reads, GitHub (Task-1449) only its eleven.
  */
 import assert from "node:assert/strict";
 import { afterEach, test, vi } from "vitest";
@@ -11,6 +11,7 @@ import {
   CONFLUENCE_DOWNLOAD_DEFAULT_BYTES,
 } from "./confluenceDownload.ts";
 import { updateConfluenceSettings } from "./confluenceSettings.ts";
+import { updateGithubSettings } from "./githubSettings.ts";
 import { GatewayUnavailableError } from "./gatewayLink.ts";
 import { fixtureFileTool } from "./gatewayTools/fileFixtureTool.ts";
 import { createToolHost } from "./gatewayTools/host.ts";
@@ -276,6 +277,91 @@ test("Confluence's tools follow Settings → Confluence, not Jira's toggle", asy
     assert.equal(remoteToolGate("jira"), false);
   } finally {
     updateConfluenceSettings({ enabled: false });
+  }
+});
+
+/** The eleven GitHub reads Pandeck admits (Task-1449). */
+const GITHUB_READ_NAMES = [
+  "github_list_repositories",
+  "github_search_repositories",
+  "github_search_code",
+  "github_get_content",
+  "github_search_issues",
+  "github_get_issue",
+  "github_get_pull_request",
+  "github_org_activity",
+  "github_list_actions_runs",
+  "github_get_actions_run",
+  "github_get_actions_job_log",
+];
+
+test("GitHub accepts the edge's eleven real reads as listed, and only those (Task-1449)", () => {
+  const edge = createEdgeTools({ log: () => {} })
+    .host.list()
+    .filter((t) => t.name.startsWith("github_"));
+  assert.deepEqual(
+    edge.map((t) => t.name).sort(),
+    [...GITHUB_READ_NAMES].sort(),
+  );
+  const reads = edge.map((t) => ({
+    name: t.name,
+    description: t.description,
+    inputSchema: t.inputSchema,
+    effect: t.effect,
+    actionKey: t.actionKey,
+  }));
+  const first = reads[0]!;
+  const listing = [
+    ...reads,
+    // Each validly declared, each dropped: not on the closed list (D3, and
+    // the two that run here), or a write.
+    { ...first, name: "github_list_notifications" },
+    { ...first, name: "github_get_ref_checks" },
+    { ...first, name: "github_watch_pull_request_checks" },
+    { ...first, name: "github_create_issue", effect: "write" },
+    {
+      ...first,
+      name: "github_mutate_issue",
+      effect: "write",
+      actionKey: "github:write",
+    },
+  ];
+  const accepted = acceptRemoteTools(listing);
+  assert.deepEqual(
+    accepted,
+    reads.map((read) => ({ ...read, product: "github" })),
+  );
+  // An admitted name declared as a write is dropped too.
+  assert.deepEqual(
+    acceptRemoteTools([
+      { ...first, effect: "write", actionKey: "github:write" },
+    ]),
+    [],
+  );
+});
+
+test("GitHub's reads follow Settings → GitHub, not Jira's toggle (Task-1449)", async () => {
+  install();
+  const read = createEdgeTools({ log: () => {} })
+    .host.list()
+    .find((t) => t.name === "github_get_issue")!;
+  applyListing(acceptRemoteTools([JIRA_GET_ISSUE, read]));
+  try {
+    updateGithubSettings({ enabled: false });
+    await updateJiraSettings({ enabled: true });
+    assert.equal(remoteToolDispatchable("github_get_issue"), false);
+    assert.equal(remoteToolGate("github"), false);
+
+    updateGithubSettings({ enabled: true });
+    await updateJiraSettings({ enabled: false });
+    assert.equal(remoteToolDispatchable("github_get_issue"), true);
+    assert.equal(remoteToolDispatchable("jira_get_issue"), false);
+    assert.equal(remoteToolGate("github"), true);
+
+    markDisconnected();
+    assert.equal(remoteToolGate("github"), false);
+  } finally {
+    updateGithubSettings({ enabled: false });
   }
 });
 

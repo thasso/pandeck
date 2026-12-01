@@ -8,24 +8,25 @@
  *
  * The link lists on every connect, before it publishes the connection, and
  * hands the listing to {@link applyListing}. The `actionKey` prefix names the
- * product, and {@link PRODUCTS} maps `jira`, `slack` and `confluence` to the
- * Settings toggle that turns their tools on. A name in {@link WRITE_TOOLS} is
- * decided there (Task-1463 P6b): it is accepted only as that row's two-phase
- * write, whose agent tool is the local one behind the local approval card,
- * and is never a read. A name in {@link FILE_TOOLS} is decided next
- * (Task-1441 P7a): it is accepted only as that row's file tool, whose agent
- * tool is the local one and whose answer is staged here, and is never an
- * ordinary read. Every other name is accepted only as a bounded read tool
- * that carries no `file`; a product in {@link PRODUCT_READS} accepts only the
- * names listed there. A name accepted once stays known for the boot, so a pi engine's
- * universe, registered at open, never outgrows the server's binding; a
- * dispatch checks the CURRENT listing, connection and product toggle before
- * any call. A pi open waits for the boot's first listing.
+ * product, and {@link PRODUCTS} maps `jira`, `slack`, `confluence` and
+ * `github` to the Settings toggle that turns their tools on. A name in
+ * {@link WRITE_TOOLS} is decided there (Task-1463 P6b): it is accepted only
+ * as that row's two-phase write, whose agent tool is the local one behind the
+ * local approval card, and is never a read. A name in {@link FILE_TOOLS} is
+ * decided next (Task-1441 P7a): it is accepted only as that row's file tool,
+ * whose agent tool is the local one and whose answer is staged here, and is
+ * never an ordinary read. Every other name is accepted only as a bounded read
+ * tool that carries no `file`; a product in {@link PRODUCT_READS} accepts only
+ * the names listed there. A name accepted once stays known for the boot, so a
+ * pi engine's universe, registered at open, never outgrows the server's
+ * binding; a dispatch checks the CURRENT listing, connection and product
+ * toggle before any call. A pi open waits for the boot's first listing.
  *
  * Types are structural: nothing here imports `gateway/`.
  */
 import { getConfluenceSettings } from "./confluenceSettings.ts";
 import { GatewayUnavailableError } from "./gatewayLink.ts";
+import { getGithubSettings } from "./githubSettings.ts";
 import { notifyIntegrationToolsChanged } from "./integrationToolChanges.ts";
 import { getJiraSettings } from "./jiraSettings.ts";
 import { getSlackRuntimeSettings } from "./slackSettings.ts";
@@ -39,6 +40,7 @@ const PRODUCTS = {
   jira: () => getJiraSettings().enabled,
   slack: () => getSlackRuntimeSettings().enabled,
   confluence: () => getConfluenceSettings().enabled,
+  github: () => getGithubSettings().enabled,
 } as const;
 
 export type RemoteProduct = keyof typeof PRODUCTS;
@@ -54,6 +56,21 @@ const PRODUCT_READS: Partial<Record<RemoteProduct, ReadonlySet<string>>> = {
     "confluence_search",
     "confluence_get_page",
     "confluence_lookup",
+  ]),
+  // The one-shot reads (Task-1449). Notifications (D3), ref checks and the
+  // checks watch stay out: the last two run here, on `github.api`.
+  github: new Set([
+    "github_list_repositories",
+    "github_search_repositories",
+    "github_search_code",
+    "github_get_content",
+    "github_search_issues",
+    "github_get_issue",
+    "github_get_pull_request",
+    "github_org_activity",
+    "github_list_actions_runs",
+    "github_get_actions_run",
+    "github_get_actions_job_log",
   ]),
 };
 

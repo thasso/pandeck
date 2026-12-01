@@ -8,6 +8,10 @@
  *  - `github-collaboration`: github_list_notifications, github_search_issues, github_get_issue
  *  - `github-activity`: github_org_activity
  *
+ * In client mode (Task-1449) the catalog's `gateway-github` group replaces
+ * those four with the gateway's reads, and `github-ci` keeps only the watch
+ * and ref checks, both on `github.api` for a repository the gateway covers.
+ *
  * Payloads are compact JSON with null/empty keys dropped, bounded by
  * conservative limits. Mirrors the Jira family conventions (see `jiraTools.ts`).
  */
@@ -18,9 +22,12 @@ import {
 } from "../../githubSettings.ts";
 import { githubGatewayConfigFor } from "../../remoteGithub.ts";
 import {
+  githubGraphql,
   githubPaginate,
   githubRefChecks,
   githubRateLimit,
+  type GithubApiConfig,
+  type GithubGatewayConfig,
   type GithubTokenConfig,
 } from "../../githubClient.ts";
 import {
@@ -407,6 +414,52 @@ export const githubWatchPullRequestChecksTool = createPullRequestCheckWatchTool(
   },
 );
 
+/** A commit id as the gateway forwards it in a checks path (`OID_RE`). */
+const COMMIT_OID = /^[0-9a-f]{40}$/i;
+
+/**
+ * The commit `ref` names, by its expression: a commit, or an annotated tag
+ * pointing at one. One read-only document the gateway's `graphql.query`
+ * admits (top-level field `repository`).
+ */
+const REF_OID_QUERY =
+  "query($owner:String!,$name:String!,$expr:String!){repository(owner:$owner,name:$name){object(expression:$expr){__typename ... on Commit{oid} ... on Tag{target{__typename ... on Commit{oid}}}}}}";
+
+const REF_NOT_A_COMMIT = "That ref does not name a commit in this repository.";
+
+/** The answer's object: a Commit, a Tag, or another type (tree, blob). */
+interface RefObject {
+  __typename?: string;
+  oid?: string;
+  target?: { __typename?: string; oid?: string } | null;
+}
+
+/**
+ * The 40-hex commit id for `ref` through the gateway, whose checks paths take
+ * only a lowercase commit id (PD2): a commit id is lowercased and used as is;
+ * anything else is resolved by {@link REF_OID_QUERY}. A missing object, a
+ * tag of a tag, a tree or a blob is refused.
+ */
+async function gatewayRefOid(
+  gateway: GithubGatewayConfig,
+  owner: string,
+  repo: string,
+  ref: string,
+  signal: AbortSignal | undefined,
+): Promise<string> {
+  if (COMMIT_OID.test(ref)) return ref.toLowerCase();
+  const data = await githubGraphql<{
+    repository?: { object?: RefObject | null } | null;
+  }>(gateway, REF_OID_QUERY, { owner, name: repo, expr: ref }, signal);
+  const object = data.repository?.object;
+  const commit =
+    object?.__typename === "Tag" ? object.target : (object ?? undefined);
+  const oid = commit?.__typename === "Commit" ? commit.oid : undefined;
+  if (typeof oid !== "string" || !COMMIT_OID.test(oid))
+    throw new Error(REF_NOT_A_COMMIT);
+  return oid.toLowerCase();
+}
+
 export const githubGetRefChecksTool = defineAgentTool<GetRefChecksParams>({
   name: "github_get_ref_checks",
   label: "GitHub: Ref Checks",
@@ -427,19 +480,32 @@ export const githubGetRefChecksTool = defineAgentTool<GetRefChecksParams>({
     const ref = params.ref.trim();
     if (!ref)
       throw new Error("ref must be a non-empty branch, tag, or commit SHA.");
+    // A repository the gateway covers (client mode) is read through it, like
+    // the watch, for the whole call; any other on the PAT, read per poll.
+    const gateway = githubGatewayConfigFor(owner, repo);
+    const config = (): GithubApiConfig => gateway ?? getGithubToolConfig();
     return executeRefCheckWait(params, ctx, {
       toolName: "github_get_ref_checks",
       providerName: "GitHub",
       repo: `${owner}/${repo}`,
       ref,
-      read: (signal) =>
-        githubRefChecks(getGithubToolConfig(), owner, repo, ref, signal),
+      read: async (signal) =>
+        gateway
+          ? githubRefChecks(
+              gateway,
+              owner,
+              repo,
+              // Resolved on every poll, so a branch follows new pushes.
+              await gatewayRefOid(gateway, owner, repo, ref, signal),
+              signal,
+            )
+          : githubRefChecks(getGithubToolConfig(), owner, repo, ref, signal),
       observe: (summary) => {
-        const config = getGithubToolConfig();
-        const remaining = githubRateLimit(config)?.remaining;
+        const current = config();
+        const remaining = githubRateLimit(current)?.remaining;
         return {
           headSha: summary.sha || ref,
-          checks: githubRefChecksVerdict(summary, config, { owner, repo }),
+          checks: githubRefChecksVerdict(summary, current, { owner, repo }),
           ...(remaining !== undefined ? { rateLimitRemaining: remaining } : {}),
         };
       },

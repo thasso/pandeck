@@ -733,3 +733,44 @@ describe("the login dialog in the accounts section", () => {
     },
   );
 });
+
+describe("GitHub client-mode coverage sentence (Task-1449)", () => {
+  const renderGithub = (
+    gatewayCoverage: AppSettings["github"]["gatewayCoverage"],
+  ) =>
+    renderToStaticMarkup(
+      <SettingsPage
+        {...({
+          section: "github",
+          models: [],
+          accountModels: [],
+          credentialProfiles: [],
+          projects: [],
+          settings: {
+            ...settingsFixture,
+            github: { ...settingsFixture.github, gatewayCoverage },
+          },
+          onUpdate: () => {},
+        } as unknown as Parameters<typeof SettingsPage>[0])}
+      />,
+    );
+
+  test("covered owners: the gateway serves their PR work and every read tool; the token the rest", () => {
+    const html = renderGithub([
+      { owner: "acme", repositories: "all" },
+      { owner: "beta", repositories: 2 },
+    ]);
+    expect(html).toContain(
+      "Pull requests, merges, CI watches, ref checks and ticket search for all acme repositories and 2 selected beta repositories use the gateway&#x27;s GitHub connection, as do the GitHub read tools for any repository; the token below serves pull-request work on other repositories and the GitHub write tools.",
+    );
+  });
+
+  test("nothing covered keeps the not-connected sentence; server mode shows none", () => {
+    expect(renderGithub([])).toContain(
+      "GitHub is not connected at the gateway.",
+    );
+    const server = renderGithub(null);
+    expect(server).not.toContain("gateway&#x27;s GitHub connection");
+    expect(server).not.toContain("GitHub is not connected at the gateway.");
+  });
+});

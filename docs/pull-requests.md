@@ -356,12 +356,14 @@ executor, Workflow code delivery (CI observation, pull request detail and mark
 ready), the Pull Requests view and inventory with their merge and checkout, card
 actions and the card watcher, push links, the PR workflow, the merge path,
 managed delivery targets, worktree hosting, `github_watch_pull_request_checks`,
-and the Task inspector's linked GitHub issues and ticket search. The other
-`github_*` tools keep the PAT. Only `api.github.com` is reached and no redirect
-is followed, so a covered repository's remote must name its current name. Every
-write there is the user's own, the merge's REST ref delete and the close's
-GraphQL `updateRefs` delete included; a merge is always `direct_merge`, never a
-rules bypass.
+`github_get_ref_checks` (its ref resolved to a commit on every read, Task-1449),
+and the Task inspector's linked GitHub issues and ticket search. The one-shot
+GitHub read tools run on the gateway edge for every repository instead
+(`docs/github.md`, "Client mode"); the GitHub write tools keep the PAT. Through
+`github.api` only `api.github.com` is reached and no redirect is followed, so a
+covered repository's remote must name its current name. Every write there is the
+user's own, the merge's REST ref delete and the close's GraphQL `updateRefs`
+delete included; a merge is always `direct_merge`, never a rules bypass.
 
 GitHub ticket search is typed in every mode: per config group (covered
 repositories on the gateway, the others on the PAT, in one search) it asks

@@ -138,6 +138,15 @@ on the edge"):
 - A Slack user access token goes only to `https://slack.com/api/<method>` for
   the edge's read methods (Task-1454), as `Authorization: Bearer`, redirects
   refused.
+- A GitHub user access token (the GitHub record's, the user's own) serves the
+  edge's eleven GitHub read tools (Task-1449), read from the vault per call. It
+  goes as `Authorization: Bearer` only to `https://api.github.com`, for GETs and
+  the two read GraphQL documents; a redirect is followed only within that
+  origin. A file's `download_url` and a job log's storage redirect are reached
+  only without any credential, and nothing is cached for the token (no ETag,
+  rate entry or login). `github_search_issues` refuses a query that names no
+  type (`is:issue` or `is:pr`, D7) before the vault is read. GitHub itself
+  limits the token to what both the user and the App can see.
 - The vault also holds a GitHub App (Task-1444): the user OAuth client of the
   GitHub record and the App's private key, which could mint a token with any
   permission the App has, writes included. So the vault mints only READ

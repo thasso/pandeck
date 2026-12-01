@@ -20,6 +20,7 @@ export const DISABLED: Record<RemoteProduct, string> = {
   slack: "Slack tools are disabled. Enable them in Settings → Slack.",
   confluence:
     "Confluence tools are disabled. Enable them in Settings → Confluence.",
+  github: "GitHub tools are disabled. Enable them in Settings → GitHub.",
 };
 
 /** The gateway sent a file this call can't take (`UNEXPECTED_FILE_ANSWER`). */

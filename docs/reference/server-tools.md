@@ -293,6 +293,12 @@ persona toolsets.
     ZIP). Bare `owner`-less repos/orgs resolve against the configured default
     owner. Payloads are compact JSON with null/empty keys dropped and
     conservative bounded limits; no render tables yet.
+  - Client mode (Task-1449): `catalog.ts` swaps the four read groups for the
+    remote `gateway-github` group (gate `gatewayGithub`), whose eleven reads run
+    on the gateway edge, and `github-ci` keeps only the watch and
+    `github_get_ref_checks`; both use `github.api` on a covered repository, ref
+    checks resolving a non-SHA ref to its commit by `graphql.query` on every
+    read.
 - `github/githubPrWriteTools.ts` owns the approval-gated, coding-persona-only PR
   write tools (catalog group `github-pr-writes`, gate `github`):
   `github_create_pull_request`, `github_review_pull_request` (verdict +

@@ -1122,9 +1122,12 @@ export interface GithubSettings {
   /**
    * Client mode only (null otherwise): the owners whose repositories the
    * gateway's GitHub App installation covers, so their pull requests, merges,
-   * CI watches and ticket search use the gateway's GitHub connection rather
-   * than the token above (`docs/pull-requests.md`). Empty when nothing is
-   * covered, GitHub is not connected at the gateway included.
+   * CI watches, ref checks and ticket search use the gateway's GitHub
+   * connection rather than the token above (`docs/pull-requests.md`). The
+   * GitHub read tools run on the gateway for any repository (Task-1449), so
+   * the token serves only other repositories' pull-request work and the GitHub
+   * write tools. Empty when nothing is covered, GitHub is not connected at the
+   * gateway included.
    */
   gatewayCoverage: GithubGatewayCoverage[] | null;
 }

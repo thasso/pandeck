@@ -62,7 +62,9 @@ import {
   githubCiTools,
   githubCodeTools,
   githubCollaborationTools,
+  githubGetRefChecksTool,
   githubRepositoryTools,
+  githubWatchPullRequestChecksTool,
 } from "./github/githubTools.ts";
 import { githubPrWriteTools } from "./github/githubPrWriteTools.ts";
 import { githubIssueWriteTools } from "./github/githubIssueWriteTools.ts";
@@ -743,56 +745,7 @@ function commonToolGroups(agentType: AgentType): UnclassifiedToolGroup[] {
           gate: "slack",
           tools: assistantSlackTools,
         },
-    {
-      id: "github-repositories",
-      label: "GitHub repositories",
-      description:
-        "GitHub: enumerate accessible repositories (incl. private org/collaborator repos) and search repository metadata/README.",
-      loading: "deferred",
-      family: "integration",
-      gate: "github",
-      tools: githubRepositoryTools,
-    },
-    {
-      id: "github-code",
-      label: "GitHub code",
-      description:
-        "GitHub: search code across accessible repositories and read files/directories at a ref.",
-      loading: "deferred",
-      family: "integration",
-      gate: "github",
-      tools: githubCodeTools,
-    },
-    {
-      id: "github-collaboration",
-      label: "GitHub collaboration",
-      description:
-        "GitHub: notifications, issue/PR search, and detailed issue and pull-request reads (commits, files, reviews, inline threads).",
-      loading: "deferred",
-      family: "integration",
-      gate: "github",
-      tools: githubCollaborationTools,
-    },
-    {
-      id: "github-activity",
-      label: "GitHub activity",
-      description:
-        "GitHub: per-repo org/day activity digest (pushes/PRs/issues/releases).",
-      loading: "deferred",
-      family: "integration",
-      gate: "github",
-      tools: githubActivityTools,
-    },
-    {
-      id: "github-ci",
-      label: "GitHub CI",
-      description:
-        "GitHub: watch a pull request until checks finish, inspect ref checks and Actions runs/jobs/steps, and read bounded job logs.",
-      loading: "deferred",
-      family: "integration",
-      gate: "github",
-      tools: githubCiTools,
-    },
+    ...githubReadToolGroups(),
     {
       id: "github-issue-writes",
       label: "GitHub issue writes",
@@ -851,6 +804,94 @@ function commonToolGroups(agentType: AgentType): UnclassifiedToolGroup[] {
  * Assistant only: it is the user's own assistant, the one that should be able
  * to configure the app for them.
  */
+/**
+ * GitHub's read groups. Client mode (Task-1449): the one-shot reads run on
+ * the gateway as `gateway-github`, which replaces the four local read groups
+ * exactly as `gateway-jira` replaces `jira` (a local tool of the same name
+ * would drop its remote twin in {@link classifyToolGroups}); the watch and ref
+ * checks stay here in `github-ci`, on `github.api` for covered repositories.
+ */
+function githubReadToolGroups(): UnclassifiedToolGroup[] {
+  return remoteToolPort()
+    ? [
+        {
+          id: "gateway-github",
+          label: "GitHub (gateway)",
+          description:
+            "GitHub reads through the user's credential gateway with the user's own GitHub account: repositories, code search and files, issue/PR search and detailed issue and pull-request reads, org activity, and Actions runs, jobs and logs.",
+          searchHint:
+            "github repository repo code file content issue pull request pr review org activity actions workflow run job log gateway",
+          loading: "deferred",
+          family: "integration",
+          gate: "gatewayGithub",
+          tools: remoteToolsFor("github"),
+          remote: true,
+        },
+        {
+          id: "github-ci",
+          label: "GitHub CI",
+          description:
+            "GitHub: watch a pull request until checks finish, and inspect ref checks.",
+          loading: "deferred",
+          family: "integration",
+          gate: "github",
+          tools: [githubWatchPullRequestChecksTool, githubGetRefChecksTool],
+        },
+      ]
+    : [
+        {
+          id: "github-repositories",
+          label: "GitHub repositories",
+          description:
+            "GitHub: enumerate accessible repositories (incl. private org/collaborator repos) and search repository metadata/README.",
+          loading: "deferred",
+          family: "integration",
+          gate: "github",
+          tools: githubRepositoryTools,
+        },
+        {
+          id: "github-code",
+          label: "GitHub code",
+          description:
+            "GitHub: search code across accessible repositories and read files/directories at a ref.",
+          loading: "deferred",
+          family: "integration",
+          gate: "github",
+          tools: githubCodeTools,
+        },
+        {
+          id: "github-collaboration",
+          label: "GitHub collaboration",
+          description:
+            "GitHub: notifications, issue/PR search, and detailed issue and pull-request reads (commits, files, reviews, inline threads).",
+          loading: "deferred",
+          family: "integration",
+          gate: "github",
+          tools: githubCollaborationTools,
+        },
+        {
+          id: "github-activity",
+          label: "GitHub activity",
+          description:
+            "GitHub: per-repo org/day activity digest (pushes/PRs/issues/releases).",
+          loading: "deferred",
+          family: "integration",
+          gate: "github",
+          tools: githubActivityTools,
+        },
+        {
+          id: "github-ci",
+          label: "GitHub CI",
+          description:
+            "GitHub: watch a pull request until checks finish, inspect ref checks and Actions runs/jobs/steps, and read bounded job logs.",
+          loading: "deferred",
+          family: "integration",
+          gate: "github",
+          tools: githubCiTools,
+        },
+      ];
+}
+
 function settingsToolGroup(): UnclassifiedToolGroup {
   return {
     id: "settings",
