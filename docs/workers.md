@@ -3413,7 +3413,8 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   route does. Each call uses a stateless client config: no ETag, rate entry or
   login is kept for the token, it goes as `Authorization: Bearer` only to
   `https://api.github.com`, a redirect is followed only within that origin, and
-  a job log's or a file's storage redirect is fetched without it. Where the edge
+  a job log's or a file's storage redirect, and every hop after it, is fetched
+  without it. Where the edge
   differs: `github_search_issues` refuses a query that names no type (`is:issue`
   or `is:pr`, D7) before the vault is read; a bare repository name is refused
   (no default owner); `github_org_activity` needs `org`, reads the day in

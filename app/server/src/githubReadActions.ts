@@ -273,8 +273,8 @@ export async function githubGetActionsJobLog(
 
 /**
  * Fetch one job's log; bounded at a byte ceiling. The API answers with a
- * redirect to signed storage, which the client follows without the token
- * (`githubFetchRedirectedOffApi`, Task-1449).
+ * redirect to signed storage; the client keeps the token only within the
+ * API's origin (`githubFetchRedirectedOffApi`, Task-1449).
  */
 async function fetchJobLog(
   config: GithubTokenConfig,

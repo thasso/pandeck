@@ -341,13 +341,15 @@ async function sendWithToken(
       ...(config.stateless ? { redirect: "manual" as const } : {}),
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
-  let res = await send(url);
+  let current = url;
+  let res = await send(current);
   // Stateless: a redirect is followed here, by code, and only within the
-  // API's origin; the token never goes anywhere else (Task-1449).
+  // API's origin; the token never goes anywhere else (Task-1449). Each
+  // `Location` resolves against the URL of the answer that carried it.
   for (let hops = 0; config.stateless && REDIRECT_STATUSES.has(res.status);) {
     const location = res.headers.get("location");
     await res.body?.cancel();
-    const target = location !== null ? redirectTarget(location, url) : null;
+    const target = location !== null ? redirectTarget(location, current) : null;
     if (
       !target ||
       target.origin !== GITHUB_API_BASE ||
@@ -355,7 +357,8 @@ async function sendWithToken(
       ++hops > MAX_REDIRECT_HOPS
     )
       throw new GithubOriginRefusal("redirect");
-    res = await send(target);
+    current = target;
+    res = await send(current);
   }
   return {
     status: res.status,
@@ -381,11 +384,14 @@ function redirectTarget(location: string, base: URL): URL | null {
 
 /**
  * GET an API `path` whose answer is a redirect to pre-signed storage (a job
- * log): the token goes on this one request only, under `redirect: "manual"`,
- * with no Accept, no ETag and no rate record; the redirect is followed by
- * {@link fetchRedirectedWithoutCredential}, so the token never leaves the
- * API. A stateless config is held to {@link GITHUB_API_BASE} as in
- * {@link githubRequest}. The answer is returned unread, whatever its status.
+ * log), with no Accept, no ETag and no rate record. Redirects are followed by
+ * code under `redirect: "manual"`: at most {@link MAX_REDIRECT_HOPS}, each to
+ * an `https:` URL. A hop within the API request's own origin (a renamed or
+ * transferred repository) keeps the token; the first hop to any other origin
+ * drops it, and every later hop stays credential-free even back on the API
+ * (Task-1449). A stateless config is held to {@link GITHUB_API_BASE} as in
+ * {@link githubRequest}. Refusals never name a URL. The answer is returned
+ * unread, whatever its status.
  */
 export async function githubFetchRedirectedOffApi(
   config: GithubTokenConfig,
@@ -398,25 +404,30 @@ export async function githubFetchRedirectedOffApi(
   const url = new URL(`${base}${path}`);
   if (config.stateless && url.origin !== GITHUB_API_BASE)
     throw new GithubOriginRefusal("url");
-  const res = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${config.token}`,
-      "User-Agent": "personal-assistant",
-      "X-GitHub-Api-Version": GITHUB_API_VERSION,
-    },
-    redirect: "manual",
-    ...(signal !== undefined ? { signal } : {}),
-  });
-  if (!REDIRECT_STATUSES.has(res.status)) return res;
-  const location = res.headers.get("location");
-  await res.body?.cancel();
-  const target = location !== null ? redirectTarget(location, url) : null;
-  if (!target) throw new GithubOriginRefusal("redirect");
-  return fetchRedirectedWithoutCredential(
-    target.href,
-    signal,
-    MAX_REDIRECT_HOPS - 1,
-  );
+  const apiOrigin = url.origin;
+  let target = url;
+  let credentialed = true;
+  for (let hops = 0; ; hops++) {
+    const res = await fetch(target, {
+      headers: credentialed
+        ? {
+            Authorization: `Bearer ${config.token}`,
+            "User-Agent": "personal-assistant",
+            "X-GitHub-Api-Version": GITHUB_API_VERSION,
+          }
+        : { "User-Agent": "personal-assistant" },
+      redirect: "manual",
+      ...(signal !== undefined ? { signal } : {}),
+    });
+    if (!REDIRECT_STATUSES.has(res.status)) return res;
+    const location = res.headers.get("location");
+    await res.body?.cancel();
+    const next = location !== null ? redirectTarget(location, target) : null;
+    if (!next || next.protocol !== "https:" || hops >= MAX_REDIRECT_HOPS)
+      throw new GithubOriginRefusal("redirect");
+    credentialed &&= next.origin === apiOrigin;
+    target = next;
+  }
 }
 
 /**

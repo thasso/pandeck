@@ -1662,10 +1662,15 @@ token) is the exception: no ETag, rate entry or login is read or kept for it,
 its principal is `"stateless"`, it is sent only to `https://api.github.com`, and
 it is fetched with `redirect: "manual"`, following a GET redirect by code only
 within that origin (at most three hops; anything else is a
-`GithubOriginRefusal`). Pre-signed storage URLs — a file's `download_url`, a job
-log's blob — are fetched for every caller by `fetchRedirectedWithoutCredential`:
-no credential and no copied header on any hop, `https:` only, at most three
-hops. A non-2xx answer throws `GithubHttpError`, which carries the status.
+`GithubOriginRefusal`); each `Location` resolves against the URL of the answer
+that carried it. A file's `download_url` is fetched for every caller by
+`fetchRedirectedWithoutCredential`: no credential and no copied header on any
+hop, `https:` only, at most three hops. A job log (`githubFetchRedirectedOffApi`)
+follows its redirects the same way, except that a hop within the API request's
+own origin (a renamed or transferred repository) keeps the token; the first hop
+to any other origin drops it, and every later hop stays credential-free, even
+back on the API. A non-2xx answer throws `GithubHttpError`, which carries the
+status.
 
 `headRefName` matches same-named branches on every fork, so a full page that
 holds fork pull requests cannot prove ours absent: that branch falls back to the

@@ -364,3 +364,129 @@ test("a stateless job log off the API origin is refused before sending", async (
   ).rejects.toMatchObject({ name: "GithubOriginRefusal", kind: "url" });
   expect(calls).toEqual([]);
 });
+
+test("each relative redirect resolves against the answer that carried it (F001)", async () => {
+  const token = "FAKE-GITHUB-TOKEN-SENTINEL-0013";
+  const { calls } = stubFetch((url) => {
+    if (url === "https://api.github.com/repos/acme/old/contents/README.md")
+      return redirect(301, "/repositories/42/contents/README.md");
+    if (url === "https://api.github.com/repositories/42/contents/README.md")
+      return redirect(307, "?ref=main");
+    return json({ type: "file", path: "README.md" });
+  });
+
+  await githubRequest(
+    stateless(token),
+    "GET",
+    "/repos/acme/old/contents/README.md",
+  );
+
+  expect(calls.map((c) => c.url)).toEqual([
+    "https://api.github.com/repos/acme/old/contents/README.md",
+    "https://api.github.com/repositories/42/contents/README.md",
+    "https://api.github.com/repositories/42/contents/README.md?ref=main",
+  ]);
+  for (const call of calls)
+    expect(headerOf(call, "Authorization")).toBe(`Bearer ${token}`);
+});
+
+const pat = (token: string): GithubTokenConfig => ({
+  token,
+  apiBaseUrl: "https://api.github.com",
+});
+
+test.each([
+  ["a local PAT", pat("FAKE-GITHUB-TOKEN-SENTINEL-0014")],
+  ["a stateless config", stateless("FAKE-GITHUB-TOKEN-SENTINEL-0014")],
+])(
+  "%s keeps its token on a same-origin job-log redirect, not on storage (F002)",
+  async (_name, config) => {
+    const token = "FAKE-GITHUB-TOKEN-SENTINEL-0014";
+    const { calls } = stubFetch((url) => {
+      if (url === "https://api.github.com/repos/acme/old/actions/jobs/9/logs")
+        return redirect(301, "/repositories/42/actions/jobs/9/logs");
+      if (url === "https://api.github.com/repositories/42/actions/jobs/9/logs")
+        return redirect(302, "https://blob.example.test/logs/9?sig=fixture");
+      if (url === "https://blob.example.test/logs/9?sig=fixture")
+        return redirect(302, "part-2?sig=fixture");
+      return new Response("step 1\nstep 2\n");
+    });
+
+    const payload = await githubGetActionsJobLog(
+      config,
+      { repo: "acme/old", jobId: 9 },
+      {},
+    );
+
+    expect(payload.log).toBe("step 1\nstep 2\n");
+    expect(calls.map((c) => c.url)).toEqual([
+      "https://api.github.com/repos/acme/old/actions/jobs/9/logs",
+      "https://api.github.com/repositories/42/actions/jobs/9/logs",
+      "https://blob.example.test/logs/9?sig=fixture",
+      "https://blob.example.test/logs/part-2?sig=fixture",
+    ]);
+    expect(headerOf(calls[0], "Authorization")).toBe(`Bearer ${token}`);
+    expect(headerOf(calls[1], "Authorization")).toBe(`Bearer ${token}`);
+    for (const call of calls.slice(2))
+      expect(call.init?.headers).toEqual({
+        "User-Agent": "personal-assistant",
+      });
+    for (const call of calls) expect(call.init?.redirect).toBe("manual");
+    expect(JSON.stringify(payload)).not.toContain(token);
+  },
+);
+
+test("a job-log hop back to the API after storage stays credential-free (F002)", async () => {
+  const token = "FAKE-GITHUB-TOKEN-SENTINEL-0015";
+  const { calls } = stubFetch((url) => {
+    if (url === "https://api.github.com/repos/acme/app/actions/jobs/9/logs")
+      return redirect(302, "https://blob.example.test/logs/9");
+    if (url === "https://blob.example.test/logs/9")
+      return redirect(302, "https://api.github.com/back/9");
+    return new Response("log body");
+  });
+
+  const payload = await githubGetActionsJobLog(
+    stateless(token),
+    { repo: "acme/app", jobId: 9 },
+    {},
+  );
+
+  expect(payload.log).toBe("log body");
+  expect(calls.map((c) => c.url)).toEqual([
+    "https://api.github.com/repos/acme/app/actions/jobs/9/logs",
+    "https://blob.example.test/logs/9",
+    "https://api.github.com/back/9",
+  ]);
+  expect(headerOf(calls[0], "Authorization")).toBe(`Bearer ${token}`);
+  for (const call of calls.slice(1))
+    expect(call.init?.headers).toEqual({ "User-Agent": "personal-assistant" });
+});
+
+test("a job log refuses an http hop and a fourth redirect (F002)", async () => {
+  const { calls } = stubFetch((url) =>
+    url.includes("/jobs/1/")
+      ? redirect(302, "http://blob.example.test/plain")
+      : redirect(301, `/hop/${calls.length}`),
+  );
+
+  await expect(
+    githubGetActionsJobLog(
+      pat("FAKE-GITHUB-TOKEN-SENTINEL-0016"),
+      { repo: "acme/app", jobId: 1 },
+      {},
+    ),
+  ).rejects.toMatchObject({ name: "GithubOriginRefusal", kind: "redirect" });
+  expect(calls).toHaveLength(1);
+
+  calls.length = 0;
+  await expect(
+    githubGetActionsJobLog(
+      pat("FAKE-GITHUB-TOKEN-SENTINEL-0016"),
+      { repo: "acme/app", jobId: 2 },
+      {},
+    ),
+  ).rejects.toMatchObject({ name: "GithubOriginRefusal", kind: "redirect" });
+  // The first request and three followed hops; the fourth is refused.
+  expect(calls).toHaveLength(4);
+});

@@ -143,7 +143,8 @@ on the edge"):
   goes as `Authorization: Bearer` only to `https://api.github.com`, for GETs and
   the two read GraphQL documents; a redirect is followed only within that
   origin. A file's `download_url` and a job log's storage redirect are reached
-  only without any credential, and nothing is cached for the token (no ETag,
+  only without any credential (as is any later hop, even one back on the API),
+  and nothing is cached for the token (no ETag,
   rate entry or login). `github_search_issues` refuses a query that names no
   type (`is:issue` or `is:pr`, D7) before the vault is read. GitHub itself
   limits the token to what both the user and the App can see.

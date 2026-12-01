@@ -192,6 +192,68 @@ test("a job log's redirect reaches storage without the token", async () => {
   assertTokenKept(lines, [answer]);
 });
 
+test("a job log's same-origin API redirect keeps the token, its storage hop drops it", async () => {
+  a.answer = (path) =>
+    path === "/repos/acme/old/actions/jobs/9/logs"
+      ? {
+          status: 301,
+          headers: { location: "/repositories/42/actions/jobs/9/logs" },
+        }
+      : { status: 302, headers: { location: `${B}/logs/9.txt?sig=FAKE` } };
+  b.answer = () => ({ status: 200, body: "renamed repository log\n" });
+  const { lines, call } = edge();
+  const answer = await call("github_get_actions_job_log", {
+    repo: "acme/old",
+    jobId: 9,
+  });
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.match(answer.ok ? answer.text : "", /renamed repository log/);
+  assert.deepEqual(
+    a.seen.map((one) => one.path),
+    [
+      "/repos/acme/old/actions/jobs/9/logs",
+      "/repositories/42/actions/jobs/9/logs",
+    ],
+  );
+  assert.deepEqual(header(a), [
+    { authorizationPresent: true, tokenInHeaders: true },
+    { authorizationPresent: true, tokenInHeaders: true },
+  ]);
+  assert.deepEqual(header(b), [
+    { authorizationPresent: false, tokenInHeaders: false },
+  ]);
+  assertTokenKept(lines, [answer]);
+});
+
+test("a job log's hop back to the API after storage carries no token", async () => {
+  a.answer = (path) =>
+    path === "/repos/acme/app/actions/jobs/9/logs"
+      ? { status: 302, headers: { location: `${B}/logs/9.txt?sig=FAKE` } }
+      : { status: 200, body: "back on the API\n" };
+  b.answer = () => ({
+    status: 302,
+    headers: { location: `${API}/back/9` },
+  });
+  const { lines, call } = edge();
+  const answer = await call("github_get_actions_job_log", {
+    repo: "acme/app",
+    jobId: 9,
+  });
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.deepEqual(
+    a.seen.map((one) => one.path),
+    ["/repos/acme/app/actions/jobs/9/logs", "/back/9"],
+  );
+  assert.deepEqual(header(a), [
+    { authorizationPresent: true, tokenInHeaders: true },
+    { authorizationPresent: false, tokenInHeaders: false },
+  ]);
+  assert.deepEqual(header(b), [
+    { authorizationPresent: false, tokenInHeaders: false },
+  ]);
+  assertTokenKept(lines, [answer]);
+});
+
 test("a file's download_url is fetched, and its redirect followed, without the token", async () => {
   a.answer = () => ({
     status: 200,
