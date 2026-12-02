@@ -216,6 +216,9 @@ function fakeSettings() {
     connectGithub: async () => {},
     clearGithub: async () => {},
     checkGithub: () => Promise.reject(new Error("unused")),
+    githubPatStatus: () => Promise.reject(new Error("unused")),
+    setGithubPat: () => Promise.reject(new Error("unused")),
+    clearGithubPat: () => Promise.reject(new Error("unused")),
   };
   const clients: GatewayWebClients = {
     list: (userId) => {

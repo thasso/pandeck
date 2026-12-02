@@ -50,6 +50,13 @@ export interface GatewayWebConfig {
    * Absent, the page offers no GitHub.
    */
   github?: GithubPreset;
+  /**
+   * GitHub personal access tokens (Task-1566): `true` offers the page's
+   * "Personal access token" section and lets the gateway use a stored
+   * token. Absent or `false` (the default), its routes answer 404 and no
+   * `github-pat` record is read. Read once at edge start.
+   */
+  githubPersonalTokens?: boolean;
 }
 
 interface GithubPreset {
@@ -431,6 +438,10 @@ export function loadGatewayWebConfig(file: string): GatewayWebConfig {
   const issuer = text(oidc.issuer, "oidc.issuer");
   const coder = coderPreset(raw.coder, issuer);
   const github = githubPreset(raw.github);
+  const githubPersonalTokens =
+    raw.githubPersonalTokens === undefined ? false : raw.githubPersonalTokens;
+  if (typeof githubPersonalTokens !== "boolean")
+    refuse("githubPersonalTokens must be true or false");
 
   const certPem = pem(raw.certFile, "certFile");
   const keyPem = pem(raw.keyFile, "keyFile");
@@ -451,6 +462,7 @@ export function loadGatewayWebConfig(file: string): GatewayWebConfig {
     ...(slack ? { slack } : {}),
     ...(coder ? { coder } : {}),
     ...(github ? { github } : {}),
+    githubPersonalTokens,
   };
 }
 

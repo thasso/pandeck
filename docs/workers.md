@@ -3541,9 +3541,11 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   (S1a: 8 hours and 181 days). Then `GET https://api.github.com/user` with the
   new token names the user. The record is
   `{kind: "github-oauth", v: 1, login, githubUserId, refreshToken, refreshExpiresAt}`;
-  a get answers `{kind, login, accessToken, expiresAt}` by the Atlassian rule. A
-  refresh must hand back a new refresh token, as for Slack; GitHub refuses a
-  spent one at once. Only connect writes a GitHub record; a put is refused.
+  a get answers `{kind, login, githubUserId, accessToken, expiresAt}` by the
+  Atlassian rule (`githubUserId` from 1.4, Task-1566: the identity evidence for
+  a personal access token; a 1.3 vault's view lacks it). A refresh must hand
+  back a new refresh token, as for Slack; GitHub refuses a spent one at once.
+  Only connect writes a GitHub record; a put is refused.
   `github.token {userId, owner, repo}` (`gateway/vaultGithubTokens.ts`) answers
   a READ installation token for one repository, and nothing else may be asked
   (an `access` or any other member is `invalid` before any call). Every call
@@ -3579,6 +3581,19 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   budget ran out, whose vault is closing or whose proven token expired meanwhile
   drops the token uncached and unrevoked and answers `unavailable`. GitHub
   writes never use an installation token (R-ME, ADR-0005).
+- **GitHub personal access token** (`github-pat`, 1.4, Task-1566). The edge puts
+  `{kind: "github-pat", v: 1, login, githubUserId, tokenKind, token, addedAt}`
+  (`gateway/githubPat.ts`); the vault keeps it opaque like an Atlassian API
+  token: answered verbatim, never refreshed or connected (a connect is
+  `invalid`), a text claiming an OAuth kind refused on put and malformed on get.
+  Only a sealing vault takes one (PD10): a put on a vault without recipients, or
+  on the in-process vault (no `written` hook), answers `unsealed` (wire code
+  `vault_unsealed`) and writes nothing, so the token is never on disk unsealed.
+  Its directory is its own `integrationDirId(user, "github-pat")`: clearing the
+  GitHub connection leaves it, and the reverse. The edge never sends a
+  `github-pat` request to a vault older than 1.4 (it reads the peer's version
+  from the link's handshake): a get answers `absent`, a put or clear
+  `unavailable`.
 - **Rotation recovery.** Sealing is best-effort, as for every vault writer: the
   rename can succeed while the seal fails (logged, the sweep retries), or the
   vault can die between the two. The rotated record then exists only in the
@@ -4387,7 +4402,12 @@ preset, `GATEWAY_DEV_NO_SLACK=1` a gateway that does not offer Slack and
   key refuses the section with the fixed "github takes only clientId", since the
   App's secret and key stay with the vault ("OAuth client config" under
   Credentials). The App needs the callback URL
-  `<publicOrigin>/auth/github/callback`. An optional
+  `<publicOrigin>/auth/github/callback`. An optional top-level
+  `"githubPersonalTokens": true` (Task-1566, default `false`; any value but a
+  boolean refuses the file with the fixed "githubPersonalTokens must be true or
+  false") lets users store a GitHub personal access token ("GitHub personal
+  access token" below); it is read once at edge start and needs a sealing vault.
+  An optional
   `"coder": {"googleClientId": "<Coder's Google client id>", "automaticApproval": true}`
   (Task-1410 PR2) turns on zero-click enrollment ("Zero-click enrollment" under
   Client mode): `googleClientId` is the OAuth client Coder signs its users in
@@ -4664,7 +4684,46 @@ preset, `GATEWAY_DEV_NO_SLACK=1` a gateway that does not offer Slack and
     `signed_out`, on the sign-in card); a connected record reads "Connected as
     <login>" or "Connected as your GitHub account", Disconnect asks first, and
     "Check repository access" shows "Read access to <owner>/<repo> works; token
-    valid until HH:MM" (local time) or a fixed text per refusal.
+    valid until HH:MM" (local time) or a fixed text per refusal. With the
+    personal-token switch on, the status also carries `patProblem: "other_user"`
+    when a stored personal access token belongs to another GitHub id than the
+    connection's; the connected row says so.
+
+  - **GitHub personal access token** (Task-1566), only with the UI config's
+    top-level `githubPersonalTokens: true` (a boolean; absent is `false`; read
+    once at edge start, so a change needs an edge restart). Off, every route
+    under `/api/integrations/github-pat` answers `404` before the body is read
+    or the vault is asked; on, the routes work with or without
+    `github.clientId`. `GET /api/integrations/github-pat` →
+    `{configured, login?, tokenKind?, addedAt?, problem?}`, never the token;
+    `POST /api/integrations/github-pat/set {token}` (exactly that member, a
+    string of 1-300 characters, else `400 bad_request` with no call) → the same
+    shape; `POST /api/integrations/github-pat/check` → the same shape after one
+    `GET /user` with the token; `POST /api/integrations/github-pat/clear` → 204.
+    A set checks the token's shape first (`ghp_` + 36-251 alphanumerics or
+    `github_pat_` + 22-240 of `A-Za-z0-9_`; anything else is
+    `integration_invalid` with no network call), then
+    `GET https://api.github.com/user` (8 s, 64 KiB, no redirect; 401 is
+    `integration_rejected`, anything else not a login and positive id
+    `integration_unreachable`), then applies the identity proof rule (PD7) to
+    the user's GitHub connection: stored only when the connection is `absent` or
+    its view names the same `githubUserId`. Another id is
+    `409 github_pat_other_user`; a connection that exists but cannot name its id
+    (`rejected`, or a view without `githubUserId`) is
+    `409 github_identity_unproven`; `locked` and `unavailable` are
+    `vault_locked` and `vault_unavailable`. A write the vault cannot seal is
+    `503 vault_unsealed`. The status applies the same rule to the stored record
+    (`problem` `other_user` or `identity_unproven`); a check adds `rejected`
+    (GitHub answered 401) or `other_user` (the token's owner changed), and a
+    check GitHub cannot answer is `502 integration_unreachable`. A set, check or
+    clear shares the user's GitHub writer slot with the connection's connect and
+    clear (`integration_busy`); the plain status never waits. Log lines are
+    `ui integration github-pat: set|check|clear ok|refused (<code>)|failed user=<id>`.
+    The page's GitHub section shows a "Personal access token" part whenever the
+    status route answers, also without "Connect GitHub": a password field
+    emptied as soon as the token is sent, then the owner's login, kind and date
+    with Check, Replace and Remove (asking first), and a fixed text per problem
+    and refusal.
 
   - `GET /api/clients` → `{clients: [{id, label, createdAt, mcpToken}]}`, the
     user's clients that are not revoked, `mcpToken` a boolean.
@@ -4758,11 +4817,12 @@ The vault can run as its own process on another machine (Task-1394, M20), so the
 edge holds no refresh token. Renewal, the token files, the writer lane and the
 login runs then execute in the vault process (`gateway/vaultServer.ts`); the
 edge reaches it through `gateway/remoteVault.ts`, a `VaultPort` over
-**`gateway-vault/1.3`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and an
+**`gateway-vault/1.4`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and an
 edge whose vault lacks `integrations.connect` (1.1), Slack (1.2) or GitHub (1.3)
-gets `unavailable` for it, so upgrade the vault first). `startGateway`'s `vault`
-option selects it; without it the vault runs in the edge's process, as the
-server's local gateway does.
+gets `unavailable` for it, so upgrade the vault first; for a vault without
+`github-pat` (1.4) the edge sends nothing and a get answers `absent`).
+`startGateway`'s `vault` option selects it; without it the vault runs in the
+edge's process, as the server's local gateway does.
 
 - **Link.** Worker-protocol framing over mutual TLS. Each side has its own key
   and self-signed certificate and trusts exactly the other's, inside its dates,
@@ -4783,13 +4843,14 @@ server's local gateway does.
   every change), `credential.for`, `credential.upstream401`, `accounts.discard`,
   `logins.start`, `logins.input`, `logins.cancel`, and `integrations.put`,
   `integrations.get` and `integrations.clear` (a user's integration credential
-  under `integration` `atlassian` or, 1.2, `slack` or, 1.3, `github`, at most 16
-  KiB; an API token stays opaque, an OAuth record answers its access view or
-  `rejected`; a put for `slack` or `github` is refused, since only a connect
-  writes those records), `github.token` (1.3, `{userId, owner, repo}` and
-  nothing else, answering a read installation token, `denied`, `absent`,
-  `rejected`, `locked` or `unavailable`), and `integrations.connect` (1.1,
-  `slack` 1.2, `github` 1.3:
+  under `integration` `atlassian` or, 1.2, `slack` or, 1.3, `github` or, 1.4,
+  `github-pat`, at most 16 KiB; an API token or personal access token record
+  stays opaque, an OAuth record answers its access view or `rejected`; a put for
+  `slack` or `github` is refused, since only a connect writes those records, and
+  a `github-pat` put on a vault that does not seal is `vault_unsealed`),
+  `github.token` (1.3, `{userId, owner, repo}` and nothing else, answering a
+  read installation token, `denied`, `absent`, `rejected`, `locked` or
+  `unavailable`), and `integrations.connect` (1.1, `slack` 1.2, `github` 1.3:
   `{userId, integration, code, redirectUri, site?, team?}`, the code at most
   8,192 characters, the redirect at most 2,048 and an `https:` URL, `site` only
   with `atlassian` and `team` (a Slack team id) only with `slack`, anything else

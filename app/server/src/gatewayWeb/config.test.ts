@@ -575,6 +575,29 @@ test("the github preset takes exactly clientId: anything else refuses, naming th
   }
 });
 
+test("githubPersonalTokens: off unless exactly true; any other value refuses without echoing it (Task-1566)", () => {
+  assert.equal(
+    loadGatewayWebConfig(fixture().file).githubPersonalTokens,
+    false,
+  );
+  for (const value of [true, false])
+    assert.equal(
+      loadGatewayWebConfig(
+        fixture((c) => (c.githubPersonalTokens = value)).file,
+      ).githubPersonalTokens,
+      value,
+    );
+  for (const value of ["true", 1, null, {}, [true], FAKE_MISPLACED_VALUE]) {
+    const message = refusal(
+      fixture((c) => (c.githubPersonalTokens = value)).file,
+    );
+    assert.equal(
+      message,
+      "gateway UI config: githubPersonalTokens must be true or false",
+    );
+  }
+});
+
 test("the port defaults to 443", () => {
   const { file } = fixture((c) => delete c.port);
   assert.equal(loadGatewayWebConfig(file).port, 443);

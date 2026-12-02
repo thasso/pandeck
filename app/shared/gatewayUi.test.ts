@@ -10,6 +10,8 @@ import {
   decodeGatewayUiGithubCheck,
   decodeGatewayUiGithubCheckRequest,
   decodeGatewayUiGithubConnectStart,
+  decodeGatewayUiGithubPat,
+  decodeGatewayUiGithubPatSetRequest,
   decodeGatewayUiMcpToken,
   decodeGatewayUiMe,
   decodeGatewayUiSlack,
@@ -552,6 +554,88 @@ describe("gateway UI wire model", () => {
       expect(
         decodeGatewayUiGithubCheck(value),
         JSON.stringify(value),
+      ).toBeUndefined();
+  });
+
+  test("a GitHub status keeps patProblem only as other_user (Task-1566)", () => {
+    expect(
+      decodeGatewayUiGithub({
+        offered: true,
+        connected: true,
+        login: "acme-dev",
+        patProblem: "other_user",
+      }),
+    ).toEqual({
+      offered: true,
+      connected: true,
+      login: "acme-dev",
+      patProblem: "other_user",
+    });
+    for (const patProblem of ["rejected", "x", true])
+      expect(
+        decodeGatewayUiGithub({ offered: true, connected: true, patProblem }),
+      ).toEqual({ offered: true, connected: true });
+  });
+
+  test("a personal access token status: configured required; unknown or unsafe fields and any token drop (Task-1566)", () => {
+    expect(decodeGatewayUiGithubPat({ configured: false })).toEqual({
+      configured: false,
+    });
+    // Not configured carries nothing else.
+    expect(
+      decodeGatewayUiGithubPat({
+        configured: false,
+        login: "acme-dev",
+        problem: "rejected",
+      }),
+    ).toEqual({ configured: false });
+    const full = {
+      configured: true,
+      login: "acme-dev",
+      tokenKind: "fine-grained",
+      addedAt: 1_900_000_000_000,
+    };
+    for (const problem of ["rejected", "other_user", "identity_unproven"])
+      expect(
+        decodeGatewayUiGithubPat({
+          ...full,
+          problem,
+          token: LEAK_SENTINEL,
+        }),
+      ).toEqual({ ...full, problem });
+    expect(
+      decodeGatewayUiGithubPat({
+        configured: true,
+        login: "a b",
+        tokenKind: "oauth",
+        addedAt: -1,
+        problem: "x",
+      }),
+    ).toEqual({ configured: true });
+    for (const value of [undefined, null, [], "x", { configured: "true" }])
+      expect(decodeGatewayUiGithubPat(value)).toBeUndefined();
+  });
+
+  test("a personal access token set takes exactly a bounded token string (Task-1566)", () => {
+    expect(decodeGatewayUiGithubPatSetRequest({ token: "abc" })).toEqual({
+      token: "abc",
+    });
+    expect(
+      decodeGatewayUiGithubPatSetRequest({ token: "x".repeat(300) }),
+    ).toEqual({ token: "x".repeat(300) });
+    for (const value of [
+      undefined,
+      null,
+      [],
+      {},
+      { token: "" },
+      { token: 7 },
+      { token: "x".repeat(301) },
+      { token: "abc", userId: "u2" },
+    ])
+      expect(
+        decodeGatewayUiGithubPatSetRequest(value),
+        JSON.stringify(value)?.slice(0, 40),
       ).toBeUndefined();
   });
 });

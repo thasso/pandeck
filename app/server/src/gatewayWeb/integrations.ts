@@ -3,11 +3,13 @@
  * defined here as `accounts.ts` defines accounts: the edge's composition
  * adapts its user-scoped operations (`gateway/userOperations.ts`) to it. The
  * Atlassian credential, the Slack record "Sign in with Slack" makes
- * (Task-1453), and the GitHub record "Connect GitHub" makes with its
- * repository check (Task-1445).
+ * (Task-1453), the GitHub record "Connect GitHub" makes with its
+ * repository check (Task-1445), and the user's GitHub personal access token
+ * (Task-1566).
  *
- * The user always comes from the session. The API token is write-only: it
- * reaches `set` and nothing answers it; an authorization code reaches only
+ * The user always comes from the session. The API token and the personal
+ * access token are write-only: they reach `set` and `setGithubPat` and
+ * nothing answers them; an authorization code reaches only
  * `connect`, `connectSlack` or `connectGithub`; the check answers a token's
  * expiry, never the token. A refusal is an `IntegrationsRefusal` with a
  * fixed code; anything else thrown means the gateway is unavailable.
@@ -20,6 +22,7 @@ import {
   type GatewayUiAtlassianSetRequest,
   type GatewayUiGithub,
   type GatewayUiGithubCheckRequest,
+  type GatewayUiGithubPat,
   type GatewayUiSlack,
 } from "@assistant/shared/gatewayUi";
 import { isRecord } from "./accounts.ts";
@@ -37,7 +40,10 @@ export type IntegrationsRefusalCode =
   | "integration_site_ambiguous"
   | "integration_not_configured"
   | "integration_team_mismatch"
-  | "integration_denied";
+  | "integration_denied"
+  | "github_pat_other_user"
+  | "github_identity_unproven"
+  | "vault_unsealed";
 
 export class IntegrationsRefusal extends Error {
   constructor(readonly code: IntegrationsRefusalCode) {
@@ -109,6 +115,22 @@ export interface GatewayWebIntegrations {
     userId: string,
     request: GatewayUiGithubCheckRequest,
   ): Promise<{ expiresAt: number }>;
+  /**
+   * The user's GitHub personal access token (Task-1566), only called where
+   * the switch is on: whether one is stored, its owner's login, kind, date
+   * and why it is not used now. With `check`, one `GET /user` with it.
+   */
+  githubPatStatus(
+    userId: string,
+    options: { check: boolean },
+  ): Promise<GatewayUiGithubPat>;
+  /**
+   * Checks the token's shape and owner, then stores it only when that owner
+   * is the user's GitHub connection's or there is none
+   * (`github_pat_other_user`, `github_identity_unproven` otherwise).
+   */
+  setGithubPat(userId: string, token: string): Promise<GatewayUiGithubPat>;
+  clearGithubPat(userId: string): Promise<void>;
 }
 
 /** Above the parser's own bounds, so it, not this, decides validity. */

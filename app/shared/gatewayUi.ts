@@ -37,6 +37,9 @@ export interface GatewayUiError {
     | "integration_not_configured"
     | "integration_team_mismatch"
     | "integration_denied"
+    | "github_pat_other_user"
+    | "github_identity_unproven"
+    | "vault_unsealed"
     | "unknown_request"
     | "rate_limited";
 }
@@ -290,7 +293,58 @@ export interface GatewayUiGithub {
   connected: boolean;
   login?: string;
   problem?: GatewayUiGithubProblem;
+  /**
+   * The user's stored personal access token belongs to another GitHub
+   * account than this connection, so it is not used (Task-1566).
+   */
+  patProblem?: "other_user";
 }
+
+/**
+ * Why a stored GitHub personal access token is not used now (Task-1566):
+ * GitHub refused it (`rejected`, only a check finds this), it belongs to
+ * another GitHub account than the user's connection (`other_user`), or the
+ * connection exists but cannot prove its account until it is reconnected
+ * (`identity_unproven`).
+ */
+export const GATEWAY_UI_GITHUB_PAT_PROBLEMS = [
+  "rejected",
+  "other_user",
+  "identity_unproven",
+] as const;
+export type GatewayUiGithubPatProblem =
+  (typeof GATEWAY_UI_GITHUB_PAT_PROBLEMS)[number];
+
+/** GitHub's two personal access token formats. */
+export const GATEWAY_UI_GITHUB_PAT_KINDS = ["classic", "fine-grained"] as const;
+export type GatewayUiGithubPatKind =
+  (typeof GATEWAY_UI_GITHUB_PAT_KINDS)[number];
+
+/**
+ * `GET /api/integrations/github-pat` (and the answer to its `set` and
+ * `check`), only where the gateway's `githubPersonalTokens` switch is on
+ * (404 otherwise): whether the user stored a personal access token, its
+ * owner's login, kind, when it was added (epoch milliseconds) and why it is
+ * not used now. Never the token.
+ */
+export interface GatewayUiGithubPat {
+  configured: boolean;
+  login?: string;
+  tokenKind?: GatewayUiGithubPatKind;
+  addedAt?: number;
+  problem?: GatewayUiGithubPatProblem;
+}
+
+/**
+ * `POST /api/integrations/github-pat/set`: exactly the token, at most
+ * `GATEWAY_UI_GITHUB_PAT_MAX_CHARS`; the server checks its shape.
+ */
+export interface GatewayUiGithubPatSetRequest {
+  token: string;
+}
+
+/** Above GitHub's longest personal access token (255). */
+export const GATEWAY_UI_GITHUB_PAT_MAX_CHARS = 300;
 
 /**
  * `POST /api/integrations/github/connect`: where the browser goes to
@@ -767,7 +821,57 @@ export function decodeGatewayUiGithub(
     ...((GATEWAY_UI_GITHUB_PROBLEMS as readonly unknown[]).includes(problem)
       ? { problem: problem as GatewayUiGithubProblem }
       : {}),
+    ...(value.patProblem === "other_user"
+      ? { patProblem: "other_user" as const }
+      : {}),
   };
+}
+
+/**
+ * A well-formed `GatewayUiGithubPat`, or undefined: `configured` required;
+ * a `login` failing `isGatewayUiGithubLogin`, an unknown kind or problem and
+ * an `addedAt` that is not a positive finite number dropped; any other
+ * member (a `token`) never kept.
+ */
+export function decodeGatewayUiGithubPat(
+  value: unknown,
+): GatewayUiGithubPat | undefined {
+  if (!isRecord(value)) return undefined;
+  const { configured, login, tokenKind, addedAt, problem } = value;
+  if (typeof configured !== "boolean") return undefined;
+  if (!configured) return { configured };
+  return {
+    configured,
+    ...(isGatewayUiGithubLogin(login) ? { login } : {}),
+    ...((GATEWAY_UI_GITHUB_PAT_KINDS as readonly unknown[]).includes(tokenKind)
+      ? { tokenKind: tokenKind as GatewayUiGithubPatKind }
+      : {}),
+    ...(typeof addedAt === "number" && Number.isFinite(addedAt) && addedAt > 0
+      ? { addedAt }
+      : {}),
+    ...((GATEWAY_UI_GITHUB_PAT_PROBLEMS as readonly unknown[]).includes(problem)
+      ? { problem: problem as GatewayUiGithubPatProblem }
+      : {}),
+  };
+}
+
+/**
+ * A set request: exactly `token`, a string of 1 to
+ * `GATEWAY_UI_GITHUB_PAT_MAX_CHARS`, or undefined, so a request carrying
+ * any other member (a `userId` or `login`) is refused whole.
+ */
+export function decodeGatewayUiGithubPatSetRequest(
+  value: unknown,
+): GatewayUiGithubPatSetRequest | undefined {
+  if (!isRecord(value)) return undefined;
+  const keys = Object.keys(value);
+  if (keys.length !== 1 || keys[0] !== "token") return undefined;
+  const { token } = value;
+  return typeof token === "string" &&
+    token.length > 0 &&
+    token.length <= GATEWAY_UI_GITHUB_PAT_MAX_CHARS
+    ? { token }
+    : undefined;
 }
 
 /**
