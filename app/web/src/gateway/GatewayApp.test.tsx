@@ -122,7 +122,7 @@ test("a 503 or a malformed answer shows the unavailable state", async () => {
   }
 });
 
-test("signed in: Accounts, Jira, Slack, GitHub, Clients and Requests each load; signed out none is fetched", async () => {
+test("signed in: Accounts, Jira, Slack, GitHub, Google, Clients and Requests each load; signed out none is fetched", async () => {
   const paths = () => fetchMock.mock.calls.map(([input]) => String(input));
   fetchMock.mockResolvedValueOnce(answer(401, { error: "signed_out" }));
   await render("/");
@@ -155,6 +155,15 @@ test("signed in: Accounts, Jira, Slack, GitHub, Clients and Requests each load; 
         return Promise.resolve(
           answer(200, { offered: true, connected: true, login: "fake-login" }),
         );
+      case "/api/integrations/google":
+        return Promise.resolve(
+          answer(200, {
+            offered: true,
+            connected: true,
+            email: "fake.user@example.test",
+            granted: ["drive", "calendar"],
+          }),
+        );
       case "/api/clients":
         return Promise.resolve(
           answer(200, {
@@ -180,6 +189,7 @@ test("signed in: Accounts, Jira, Slack, GitHub, Clients and Requests each load; 
     "/api/integrations/github",
     // Task-1566: asked once; its 404 (switch off) hides the token's part.
     "/api/integrations/github-pat",
+    "/api/integrations/google",
     "/api/integrations/slack",
     "/api/me",
     "/api/requests?after=0",
@@ -193,11 +203,16 @@ test("signed in: Accounts, Jira, Slack, GitHub, Clients and Requests each load; 
     "Jira",
     "Slack",
     "GitHub",
+    "Google",
     "Clients",
     "Requests",
   ]);
   expect(host.textContent).toContain("Connected to Fake");
   expect(host.textContent).toContain("Connected as fake-login");
+  expect(host.textContent).toContain("Connected as fake.user@example.test");
+  expect(host.textContent).toContain(
+    "Granted: Drive and Calendar. Not granted: Gmail and Meet.",
+  );
   expect(host.textContent).toContain("x.atlassian.net");
   expect(host.textContent).toContain("Laptop");
 });
@@ -206,12 +221,13 @@ test("signed in: Accounts, Jira, Slack, GitHub, Clients and Requests each load; 
 
 /**
  * Signed in with nothing stored on a gateway that signs in with Atlassian,
- * and answers `slack` and `github` for their statuses (by default, neither
- * offered).
+ * and answers `slack`, `github` and `google` for their statuses (by default,
+ * none offered).
  */
 function signedInRoutes(
   slack: unknown = { offered: false, connected: false },
   github: unknown = { offered: false, connected: false },
+  google: unknown = { offered: false, connected: false },
 ) {
   fetchMock.mockImplementation((input) => {
     switch (String(input)) {
@@ -233,6 +249,8 @@ function signedInRoutes(
         return Promise.resolve(answer(200, slack));
       case "/api/integrations/github":
         return Promise.resolve(answer(200, github));
+      case "/api/integrations/google":
+        return Promise.resolve(answer(200, google));
       case "/api/clients":
         return Promise.resolve(answer(200, { clients: [] }));
       case "/api/requests?after=0":
@@ -588,3 +606,68 @@ test.each([
     expect(patGroup()?.textContent).toContain(`Token of ${replaced.login}`);
   },
 );
+
+// --- the Google callback's code (Task-1573) -----------------------------------
+
+const googleSection = () => host.querySelector('section[aria-label="Google"]');
+const GOOGLE_OFFERED = { offered: true, connected: false };
+
+test("without Google offered no Google section renders", async () => {
+  signedInRoutes();
+  await render("/");
+  expect(jiraSection()).not.toBeNull();
+  expect(googleSection()).toBeNull();
+});
+
+test("signed in, ?google=account_mismatch shows its text in the Google section and leaves the address", async () => {
+  signedInRoutes(undefined, undefined, GOOGLE_OFFERED);
+  await render("/?google=account_mismatch");
+  expect(window.location.pathname + window.location.search).toBe("/");
+  expect(googleSection()?.textContent).toContain(
+    "You picked a different Google account than the one you sign in to this gateway with.",
+  );
+  expect(googleSection()?.textContent).toContain("Connect Google");
+  expect(jiraSection()?.querySelector('[role="alert"]')).toBeNull();
+});
+
+test("an unknown ?google= value is dropped unshown and leaves the address", async () => {
+  signedInRoutes(undefined, undefined, GOOGLE_OFFERED);
+  await render("/?google=%3Cb%3Egoogle%20says%20no%3C%2Fb%3E");
+  expect(window.location.pathname + window.location.search).toBe("/");
+  expect(googleSection()).not.toBeNull();
+  expect(host.textContent).not.toContain("google says no");
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+});
+
+test("?github=denied&google=failed keeps both codes, each in its own section, and the rest of the address", async () => {
+  signedInRoutes(undefined, GITHUB_OFFERED, GOOGLE_OFFERED);
+  await render("/?github=denied&keep=1&google=failed#x");
+  expect(
+    window.location.pathname + window.location.search + window.location.hash,
+  ).toBe("/?keep=1#x");
+  expect(googleSection()?.textContent).toContain(
+    "Connecting Google did not finish.",
+  );
+  expect(googleSection()?.textContent).not.toContain("GitHub");
+  expect(githubSection()?.textContent).toContain(
+    "Access was not granted on GitHub's page",
+  );
+  expect(githubSection()?.textContent).not.toContain("Google");
+});
+
+test("signed out, ?google=signed_out shows the Google text on the sign-in card; other codes do not", async () => {
+  fetchMock.mockResolvedValueOnce(answer(401, { error: "signed_out" }));
+  await render("/?google=signed_out");
+  expect(window.location.pathname + window.location.search).toBe("/");
+  expect(host.textContent).toContain(
+    "Your gateway session ended before Google answered. Sign in, then use Connect Google again.",
+  );
+  expect(host.textContent).not.toContain("GitHub");
+  expect(host.querySelector("a")?.getAttribute("href")).toBe("/auth/login");
+  act(() => root?.unmount());
+
+  fetchMock.mockResolvedValueOnce(answer(401, { error: "signed_out" }));
+  await render("/?google=expired");
+  expect(window.location.pathname + window.location.search).toBe("/");
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+});

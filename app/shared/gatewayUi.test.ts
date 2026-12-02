@@ -12,15 +12,21 @@ import {
   decodeGatewayUiGithubConnectStart,
   decodeGatewayUiGithubPat,
   decodeGatewayUiGithubPatSetRequest,
+  decodeGatewayUiGoogle,
+  decodeGatewayUiGoogleConnectStart,
   decodeGatewayUiMcpToken,
   decodeGatewayUiMe,
   decodeGatewayUiSlack,
   decodeGatewayUiSlackConnectStart,
   GATEWAY_UI_ATLASSIAN_CONNECT_CODES,
   GATEWAY_UI_GITHUB_CONNECT_CODES,
+  GATEWAY_UI_GOOGLE_AREAS,
+  GATEWAY_UI_GOOGLE_CONNECT_CODES,
   GATEWAY_UI_SIGNIN_CODES,
   GATEWAY_UI_SLACK_CONNECT_CODES,
+  gatewayUiGoogleAreas,
   GITHUB_AUTHORIZE_URL,
+  GOOGLE_AUTHORIZE_URL,
   isGatewayUiDisplayText,
   isGatewayUiGithubLogin,
   isGatewayUiGithubRepoName,
@@ -637,5 +643,144 @@ describe("gateway UI wire model", () => {
         decodeGatewayUiGithubPatSetRequest(value),
         JSON.stringify(value)?.slice(0, 40),
       ).toBeUndefined();
+  });
+});
+
+describe("gateway UI Google wire model (Task-1573)", () => {
+  const auth = (name: string) => `https://www.googleapis.com/auth/${name}`;
+
+  test("the granted areas come from the granted scope string only", () => {
+    expect([...GATEWAY_UI_GOOGLE_AREAS]).toEqual([
+      "gmail",
+      "drive",
+      "calendar",
+      "meet",
+    ]);
+    // AC10's partial-grant fixture: Drive and Calendar, not Gmail or Meet.
+    expect(
+      gatewayUiGoogleAreas(
+        `openid email ${auth("drive.readonly")} ${auth("calendar.readonly")}`,
+      ),
+    ).toEqual(["drive", "calendar"]);
+    expect(
+      gatewayUiGoogleAreas(
+        [
+          "openid",
+          "email",
+          "profile",
+          auth("meetings.space.readonly"),
+          auth("gmail.modify"),
+          auth("drive.readonly"),
+          auth("calendar.readonly"),
+        ].join(" "),
+      ),
+    ).toEqual(["gmail", "drive", "calendar", "meet"]);
+    expect(gatewayUiGoogleAreas(auth("gmail.readonly"))).toEqual(["gmail"]);
+    for (const scope of [
+      "",
+      "openid email",
+      // Short names, other scopes and near misses do not count.
+      "gmail.modify drive.readonly",
+      auth("drive"),
+      auth("drive.file"),
+      auth("calendar"),
+      `${auth("drive.readonly")}x`,
+      `x${auth("drive.readonly")}`,
+      auth("drive.readonly").toUpperCase(),
+    ])
+      expect(gatewayUiGoogleAreas(scope), scope).toEqual([]);
+  });
+
+  test("a Google status needs both booleans; unknown problems and areas, an unsafe email, the scope and any token drop", () => {
+    const LEAK = "fake-t1573-leak-sentinel";
+    expect(
+      decodeGatewayUiGoogle({
+        offered: true,
+        connected: true,
+        email: "fake.user@example.test",
+        granted: ["calendar", "drive", "drive", "docs", 7],
+        scope: LEAK,
+        accessToken: LEAK,
+        refreshToken: LEAK,
+      }),
+    ).toEqual({
+      offered: true,
+      connected: true,
+      email: "fake.user@example.test",
+      granted: ["drive", "calendar"],
+    });
+    expect(
+      decodeGatewayUiGoogle({ offered: true, connected: true, granted: [] }),
+    ).toEqual({ offered: true, connected: true, granted: [] });
+    expect(
+      decodeGatewayUiGoogle({ offered: true, connected: true, granted: "x" }),
+    ).toEqual({ offered: true, connected: true });
+    expect(decodeGatewayUiGoogle({ offered: false, connected: false })).toEqual(
+      { offered: false, connected: false },
+    );
+    for (const problem of [
+      "vault_locked",
+      "vault_unavailable",
+      "invalid",
+      "rejected",
+    ])
+      expect(
+        decodeGatewayUiGoogle({ offered: true, connected: false, problem }),
+      ).toEqual({ offered: true, connected: false, problem });
+    expect(
+      decodeGatewayUiGoogle({ offered: true, connected: false, problem: "x" }),
+    ).toEqual({ offered: true, connected: false });
+    for (const email of ["", "  ", "a\u202e@b", "x".repeat(257), 7])
+      expect(
+        decodeGatewayUiGoogle({ offered: true, connected: true, email }),
+      ).toEqual({ offered: true, connected: true });
+    for (const value of [
+      null,
+      "x",
+      { offered: true },
+      { connected: true },
+      { offered: "true", connected: true },
+    ])
+      expect(decodeGatewayUiGoogle(value)).toBeUndefined();
+  });
+
+  test("a Google connect start decodes only with Google's authorization endpoint", () => {
+    expect(GOOGLE_AUTHORIZE_URL).toBe(
+      "https://accounts.google.com/o/oauth2/v2/auth",
+    );
+    const ok =
+      "https://accounts.google.com/o/oauth2/v2/auth?client_id=FAKE_ID&state=FAKE_STATE&access_type=offline";
+    expect(
+      decodeGatewayUiGoogleConnectStart({ authorizeUrl: ok, token: "x" }),
+    ).toEqual({ authorizeUrl: ok });
+    for (const authorizeUrl of [
+      "http://accounts.google.com/o/oauth2/v2/auth?x=1",
+      "https://accounts.google.com.evil.example/o/oauth2/v2/auth?x=1",
+      "https://u:p@accounts.google.com/o/oauth2/v2/auth?x=1",
+      "https://accounts.google.com/o/oauth2/v2/auth#x",
+      "https://accounts.google.com/o/oauth2/auth?x=1",
+      "https://accounts.google.com:8443/o/oauth2/v2/auth?x=1",
+      "https://oauth2.googleapis.com/o/oauth2/v2/auth?x=1",
+      "https://github.com/login/oauth/authorize?x=1",
+      "not a url",
+      7,
+    ])
+      expect(
+        decodeGatewayUiGoogleConnectStart({ authorizeUrl }),
+        String(authorizeUrl),
+      ).toBeUndefined();
+    expect(decodeGatewayUiGoogleConnectStart(null)).toBeUndefined();
+  });
+
+  test("the Google connect codes are fixed", () => {
+    expect([...GATEWAY_UI_GOOGLE_CONNECT_CODES]).toEqual([
+      "account_mismatch",
+      "not_configured",
+      "unavailable",
+      "signed_out",
+      "expired",
+      "failed",
+      "denied",
+    ]);
   });
 });

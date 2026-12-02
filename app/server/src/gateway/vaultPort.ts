@@ -4,7 +4,7 @@
  * (renewal, credential reads, the writer lane and the login holds) only
  * through `VaultPort`, and the vault reads the edge only through
  * `VaultInputs`. The tiers run in one process (`vault.ts`) or apart, the edge
- * reaching a vault process over `gateway-vault/1.4` (`remoteVault.ts`,
+ * reaching a vault process over `gateway-vault/1.5` (`remoteVault.ts`,
  * `vaultServer.ts`). This module holds types only, so neither tier's code
  * crosses it (`workerBoundary.test.ts`).
  */

@@ -36,6 +36,7 @@ export interface GatewayUiError {
     | "integration_site_ambiguous"
     | "integration_not_configured"
     | "integration_team_mismatch"
+    | "integration_account_mismatch"
     | "integration_denied"
     | "github_pat_other_user"
     | "github_identity_unproven"
@@ -427,6 +428,96 @@ export function isGatewayUiGithubRepoName(
     repo !== ".."
   );
 }
+
+/**
+ * Why a stored Google record cannot be used now; `rejected` is Google
+ * refusing the vault's refresh (Task-1573).
+ */
+export const GATEWAY_UI_GOOGLE_PROBLEMS = [
+  "vault_locked",
+  "vault_unavailable",
+  "invalid",
+  "rejected",
+] as const;
+export type GatewayUiGoogleProblem =
+  (typeof GATEWAY_UI_GOOGLE_PROBLEMS)[number];
+
+/** What a Google grant may cover, in the order the page lists them. */
+export const GATEWAY_UI_GOOGLE_AREAS = [
+  "gmail",
+  "drive",
+  "calendar",
+  "meet",
+] as const;
+export type GatewayUiGoogleArea = (typeof GATEWAY_UI_GOOGLE_AREAS)[number];
+
+const GOOGLE_SCOPE_PREFIX = "https://www.googleapis.com/auth/";
+
+/** The granted scopes, any one of which covers an area. */
+const GOOGLE_AREA_SCOPES: Record<GatewayUiGoogleArea, readonly string[]> = {
+  gmail: ["gmail.modify", "gmail.readonly"],
+  drive: ["drive.readonly"],
+  calendar: ["calendar.readonly"],
+  meet: ["meetings.space.readonly"],
+};
+
+/**
+ * The areas a granted scope string (space-separated, as Google answers it
+ * and the vault stores it) covers, in `GATEWAY_UI_GOOGLE_AREAS` order: what
+ * the user granted, never what the connect asked for.
+ */
+export function gatewayUiGoogleAreas(scope: string): GatewayUiGoogleArea[] {
+  const granted = new Set(scope.split(" "));
+  return GATEWAY_UI_GOOGLE_AREAS.filter((area) =>
+    GOOGLE_AREA_SCOPES[area].some((name) =>
+      granted.has(`${GOOGLE_SCOPE_PREFIX}${name}`),
+    ),
+  );
+}
+
+/**
+ * `GET /api/integrations/google`: whether this gateway offers "Connect
+ * Google" (its UI config names `google.clientId`) and whether the user's
+ * Google record is stored, with the account's email when it passes
+ * `isGatewayUiDisplayText` and the areas its grant covers. Never a token.
+ */
+export interface GatewayUiGoogle {
+  offered: boolean;
+  connected: boolean;
+  email?: string;
+  /** With `connected`: the covered areas, in `GATEWAY_UI_GOOGLE_AREAS` order. */
+  granted?: GatewayUiGoogleArea[];
+  problem?: GatewayUiGoogleProblem;
+}
+
+/**
+ * `POST /api/integrations/google/connect`: where the browser goes to
+ * connect Google. The URL carries this start's state, and only it does.
+ */
+export interface GatewayUiGoogleConnectStart {
+  authorizeUrl: string;
+}
+
+/** Google's authorization endpoint, the only place a start sends to. */
+export const GOOGLE_AUTHORIZE_URL =
+  "https://accounts.google.com/o/oauth2/v2/auth";
+
+/**
+ * Why "Connect Google" did not connect, as `/?google=<code>` after
+ * `/auth/google/callback` (a success goes to `/` with no code). The page
+ * shows only these and ignores any other value.
+ */
+export const GATEWAY_UI_GOOGLE_CONNECT_CODES = [
+  "account_mismatch",
+  "not_configured",
+  "unavailable",
+  "signed_out",
+  "expired",
+  "failed",
+  "denied",
+] as const;
+export type GatewayUiGoogleConnectCode =
+  (typeof GATEWAY_UI_GOOGLE_CONNECT_CODES)[number];
 
 const MAX_DISPLAY_TEXT_UNITS = 256;
 /** Unicode category C (Cc, Cf, Cs, Co, Cn) and the line/paragraph separators. */
@@ -939,6 +1030,59 @@ export function decodeGatewayUiGithubCheck(
     Number.isFinite(expiresAt) &&
     expiresAt > 0
     ? { repository, expiresAt }
+    : undefined;
+}
+
+/**
+ * A well-formed `GatewayUiGoogle`, or undefined: both booleans required, an
+ * unknown problem and an `email` failing `isGatewayUiDisplayText` dropped,
+ * `granted` kept only as known areas in their order, and any other member
+ * (a `scope` or a token) never kept.
+ */
+export function decodeGatewayUiGoogle(
+  value: unknown,
+): GatewayUiGoogle | undefined {
+  if (!isRecord(value)) return undefined;
+  const { offered, connected, email, granted, problem } = value;
+  if (typeof offered !== "boolean" || typeof connected !== "boolean")
+    return undefined;
+  return {
+    offered,
+    connected,
+    ...(isGatewayUiDisplayText(email) ? { email } : {}),
+    ...(Array.isArray(granted)
+      ? {
+          granted: GATEWAY_UI_GOOGLE_AREAS.filter((area) =>
+            granted.includes(area),
+          ),
+        }
+      : {}),
+    ...((GATEWAY_UI_GOOGLE_PROBLEMS as readonly unknown[]).includes(problem)
+      ? { problem: problem as GatewayUiGoogleProblem }
+      : {}),
+  };
+}
+
+/**
+ * A well-formed `GatewayUiGoogleConnectStart`, or undefined: the URL must be
+ * Google's authorization endpoint, so the page never navigates anywhere else.
+ */
+export function decodeGatewayUiGoogleConnectStart(
+  value: unknown,
+): GatewayUiGoogleConnectStart | undefined {
+  if (!isRecord(value) || typeof value.authorizeUrl !== "string")
+    return undefined;
+  let url: URL;
+  try {
+    url = new URL(value.authorizeUrl);
+  } catch {
+    return undefined;
+  }
+  return `${url.origin}${url.pathname}` === GOOGLE_AUTHORIZE_URL &&
+    url.username === "" &&
+    url.password === "" &&
+    url.hash === ""
+    ? { authorizeUrl: url.href }
     : undefined;
 }
 

@@ -13,7 +13,9 @@
  * answers a read token's expiry, never the token; Task-1445), the user's
  * GitHub personal access token (with `githubPersonalTokens`, its status,
  * set, check and clear under `/api/integrations/github-pat`, else 404;
- * Task-1566),
+ * Task-1566), the Google record (with `google.clientId`, "Connect Google"
+ * the same way, `/auth/google/callback`, its status with the granted areas,
+ * and clear; Task-1573),
  * clients and MCP tokens (`/api/clients*`, `GatewayWebClients`), the user's
  * clients' requests (`GET /api/requests`, `GatewayWebRequests`), machines'
  * enrollment requests (`/api/enrollments/*`, Task-1410: looked up and decided
@@ -54,6 +56,8 @@ import {
   type GatewayUiGithubCheck,
   type GatewayUiGithubConnectCode,
   type GatewayUiGithubPat,
+  type GatewayUiGoogle,
+  type GatewayUiGoogleConnectCode,
   type GatewayUiLogin,
   type GatewayUiLoginStart,
   type GatewayUiMcpToken,
@@ -64,6 +68,7 @@ import {
   type GatewayUiSlackConnectCode,
   decodeGatewayUiGithubCheckRequest,
   decodeGatewayUiGithubPatSetRequest,
+  gatewayUiGoogleAreas,
   isGatewayUiDisplayText,
   isGatewayUiGithubLogin,
 } from "@assistant/shared/gatewayUi";
@@ -95,6 +100,7 @@ import {
   atlassianAuthorizeUrl,
   decodeAtlassianSet,
   githubAuthorizeUrl,
+  googleAuthorizeUrl,
   IntegrationsRefusal,
   slackAuthorizeUrl,
   type GatewayWebIntegrations,
@@ -131,6 +137,10 @@ const GITHUB_CONNECT_PATH = "/api/integrations/github/connect";
 const GITHUB_CALLBACK_PATH = "/auth/github/callback";
 const GITHUB_CHECK_PATH = "/api/integrations/github/check";
 const GITHUB_PAT_PATH = "/api/integrations/github-pat";
+/** Binds a "Connect Google" start to its browser (Task-1573). */
+const GOOGLE_COOKIE = "__Host-pgw_google";
+const GOOGLE_CONNECT_PATH = "/api/integrations/google/connect";
+const GOOGLE_CALLBACK_PATH = "/auth/google/callback";
 /**
  * A provider's authorization code, printable ASCII only. Atlassian's grows with
  * the scopes granted (2,581 characters for the 29-scope list), so the bound is
@@ -173,6 +183,7 @@ const INTEGRATION_STATUS: Record<IntegrationsRefusalCode, number> = {
   integration_site_ambiguous: 422,
   integration_not_configured: 503,
   integration_team_mismatch: 422,
+  integration_account_mismatch: 422,
   integration_denied: 403,
   github_pat_other_user: 409,
   github_identity_unproven: 409,
@@ -220,6 +231,21 @@ const GITHUB_CONNECT_CODE: Partial<
   integration_busy: "busy",
 };
 
+/**
+ * A connect refusal as the callback's `?google=` code: Google or the vault
+ * not reached, and the vault locked, read as `unavailable`; anything else
+ * (Google refusing the code or the account check, a busy slot) is `failed`.
+ */
+const GOOGLE_CONNECT_CODE: Partial<
+  Record<IntegrationsRefusalCode, GatewayUiGoogleConnectCode>
+> = {
+  integration_account_mismatch: "account_mismatch",
+  integration_not_configured: "not_configured",
+  integration_unreachable: "unavailable",
+  vault_locked: "unavailable",
+  vault_unavailable: "unavailable",
+};
+
 /** The callback codes every provider's sign-in answers itself. */
 type SignInCode = "signed_out" | "expired" | "failed" | "denied";
 
@@ -230,13 +256,14 @@ type SignInCode = "signed_out" | "expired" | "failed" | "denied";
  */
 interface OAuthSignIn<Code extends string> {
   /** As log lines name it: `ui <name> connect: …`. */
-  name: "atlassian" | "slack" | "github";
+  name: "atlassian" | "slack" | "github" | "google";
   cookie: string;
   callbackPath: string;
-  queryKey: "atlassian" | "slack" | "github";
+  queryKey: "atlassian" | "slack" | "github" | "google";
   /** A connect refusal as a callback code; anything else is `failed`. */
   codes: Partial<Record<IntegrationsRefusalCode, Code>>;
-  authorizeUrl(state: string, redirectUri: string): string;
+  /** `userId` is the session's, for a hint the edge holds about the user. */
+  authorizeUrl(state: string, redirectUri: string, userId: string): string;
   connect(userId: string, code: string, redirectUri: string): Promise<unknown>;
 }
 
@@ -531,7 +558,7 @@ export async function startGatewayWeb(
         json(
           res,
           200,
-          { authorizeUrl: provider.authorizeUrl(state, redirectUri) },
+          { authorizeUrl: provider.authorizeUrl(state, redirectUri, userId) },
           {
             "set-cookie": cookie(
               provider.cookie,
@@ -675,6 +702,45 @@ export async function startGatewayWeb(
           connect: (userId, code, redirectUri) =>
             integrations.connectGithub(userId, { code, redirectUri }),
         });
+
+  const google = config.google;
+  const googleClientId = google?.clientId;
+  /**
+   * "Connect Google" (Task-1573): with `google.clientId`. The `login_hint`
+   * is the session user's Google subject as the edge's users port answers
+   * it, never an email; the account the vault checks is read by the edge,
+   * never sent from here.
+   */
+  const googleSignIn =
+    google === undefined || googleClientId === undefined
+      ? undefined
+      : oauthSignIn({
+          name: "google",
+          cookie: GOOGLE_COOKIE,
+          callbackPath: GOOGLE_CALLBACK_PATH,
+          queryKey: "google",
+          codes: GOOGLE_CONNECT_CODE,
+          authorizeUrl: (state, redirectUri, userId) =>
+            googleAuthorizeUrl({
+              clientId: googleClientId,
+              scopes: google.scopes,
+              redirectUri,
+              state,
+              loginHint: googleSubjectOf(userId),
+            }),
+          connect: (userId, code, redirectUri) =>
+            integrations.connectGoogle(userId, { code, redirectUri }),
+        });
+
+  /** The user's Google subject, or none when unknown or unreadable. */
+  function googleSubjectOf(userId: string): string | undefined {
+    try {
+      return users.user(userId)?.googleSubject;
+    } catch {
+      // The hint is optional; the connect itself needs the registry.
+      return undefined;
+    }
+  }
 
   const me = (req: IncomingMessage, res: ServerResponse): void => {
     const userId = sessions.lookup(cookieOf(req, SESSION_COOKIE))?.userId;
@@ -956,6 +1022,11 @@ export async function startGatewayWeb(
             return text(res, 404, "not found");
           return githubSignIn.start(userId, res);
         }
+        if (path === GOOGLE_CONNECT_PATH) {
+          if (method !== "POST" || googleSignIn === undefined)
+            return text(res, 404, "not found");
+          return googleSignIn.start(userId, res);
+        }
         // Atlassian and the vault may take longer than the idle bound: the
         // socket has the longer one while the adapter runs, and the baseline
         // back before the response, so keep-alive handling is as for any route.
@@ -1038,6 +1109,40 @@ export async function startGatewayWeb(
         if (
           path === "/api/integrations/github" ||
           path.startsWith("/api/integrations/github/")
+        )
+          return text(res, 404, "not found");
+        if (path === "/api/integrations/google" && method === "GET") {
+          // Answered without a vault call where Google is not offered.
+          if (googleSignIn === undefined)
+            return json(res, 200, { offered: false, connected: false });
+          const status = await held(() => integrations.googleStatus(userId));
+          // The granted areas come from the record's scope, never from what
+          // the connect asked for; an email the page could not show safely
+          // is dropped.
+          const answer: GatewayUiGoogle = {
+            offered: true,
+            connected: status.connected,
+            ...(isGatewayUiDisplayText(status.email)
+              ? { email: status.email }
+              : {}),
+            ...(status.connected
+              ? { granted: gatewayUiGoogleAreas(status.scope ?? "") }
+              : {}),
+            ...(status.problem !== undefined
+              ? { problem: status.problem }
+              : {}),
+          };
+          return json(res, 200, answer);
+        }
+        if (path === "/api/integrations/google/clear" && method === "POST") {
+          if (googleSignIn === undefined) return text(res, 404, "not found");
+          await held(() => integrations.clearGoogle(userId));
+          log(`ui integration google: cleared user=${userId}`);
+          return noContent(res);
+        }
+        if (
+          path === "/api/integrations/google" ||
+          path.startsWith("/api/integrations/google/")
         )
           return text(res, 404, "not found");
         // The deployment's fixed site and sign-in email win over the request.
@@ -1210,6 +1315,10 @@ export async function startGatewayWeb(
     if (method === "GET" && path === GITHUB_CALLBACK_PATH) {
       if (githubSignIn === undefined) return text(res, 404, "not found");
       return githubSignIn.callback(req, url, res);
+    }
+    if (method === "GET" && path === GOOGLE_CALLBACK_PATH) {
+      if (googleSignIn === undefined) return text(res, 404, "not found");
+      return googleSignIn.callback(req, url, res);
     }
     if (method === "GET" && path === "/api/me") return me(req, res);
     if (

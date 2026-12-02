@@ -198,6 +198,9 @@ function fakeIntegrations() {
       calls.push({ op: "clearGithubPat", userId });
       fail();
     },
+    googleStatus: unused,
+    connectGoogle: unused,
+    clearGoogle: unused,
   };
   return {
     integrations,

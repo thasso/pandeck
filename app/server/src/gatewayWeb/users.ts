@@ -10,5 +10,13 @@ export interface GatewayWebUsers {
     userId: string;
     outcome: "existing" | "created" | "bound";
   };
-  user(id: string): { id: string; label: string; email?: string } | undefined;
+  /**
+   * The user's id, label and email; `googleSubject` only for a user signed
+   * in with Google (`https://accounts.google.com`), its account's `sub`.
+   */
+  user(
+    id: string,
+  ):
+    | { id: string; label: string; email?: string; googleSubject?: string }
+    | undefined;
 }

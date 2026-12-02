@@ -123,15 +123,18 @@ on the edge"):
   (`gateway/edgeTools.ts`, types only). A boundary test pins both directions.
 - A user's integration credential is a vault record, sealed like a token file:
   the pilot's Atlassian API token, or an OAuth record the vault wrote itself,
-  Atlassian's (Task-1411), Slack's (Task-1452) or GitHub's (Task-1444). For an
-  OAuth record the vault holds the confidential client, exchanges the code, does
-  every refresh as the record's only writer and seals each rotated refresh token
-  before answering; the refresh token and the client secret never leave it. The
-  edge gets only a short-lived access token and the record's ids: Atlassian's
-  cloud id and site, Slack's team, user and workspace host, or GitHub's login.
-  It reads that view from the vault for one tool call, or one set or status
-  check, and never caches, logs or writes it. Every vault integration call is
-  bounded, and a late answer is dropped.
+  Atlassian's (Task-1411), Slack's (Task-1452), GitHub's (Task-1444) or Google's
+  (Task-1573). For an OAuth record the vault holds the confidential client,
+  exchanges the code, does every refresh as the record's only writer and seals
+  each rotated refresh token before answering; the refresh token and the client
+  secret never leave it. The edge gets only a short-lived access token and the
+  record's ids: Atlassian's cloud id and site, Slack's team, user and workspace
+  host, GitHub's login, or Google's subject, email and granted scope. It reads
+  that view from the vault for one tool call, or one set or status check, and
+  never caches, logs or writes it. Every vault integration call is bounded, and
+  a late answer is dropped. A Google connect names the registry user's Google
+  subject, never one from the request, so a grant for another Google account is
+  refused.
 - An Atlassian OAuth access token goes only to
   `https://api.atlassian.com/ex/<product>/ <cloudId>` with a site-relative path,
   checked before the request; the site makes only browse URLs.
