@@ -19,6 +19,10 @@ import { AGENT_TYPES } from "../agentTypes.ts";
 import { withoutDeniedTools } from "../agents/agentDefinitionPolicy.ts";
 import type { SessionAgent } from "../agents/sessionAgent.ts";
 import type { AgentTool } from "../mcp/tool.ts";
+import {
+  createPiCompactionPreconditionsExtension,
+  type PiCompactionPreconditions,
+} from "./compactionPreconditions.ts";
 import { createPiOutputPolicyExtension } from "./outputPolicyExtension.ts";
 
 // Never discover ~/.pi resources/settings. Each loader receives its profile's
@@ -158,6 +162,8 @@ export async function buildPiEngineOptions(input: {
   materializeSkills: PiSkillMaterialize;
   agent: SessionAgent | undefined;
   persistOutput: PiOutputPersist;
+  /** Set once a manual compaction passed pi's own preconditions. */
+  compactionPreconditions: PiCompactionPreconditions;
 }): Promise<AgentSessionOptions> {
   const { persona } = input;
   // The persona's tools from the registry the server's app-tool binding
@@ -173,6 +179,13 @@ export async function buildPiEngineOptions(input: {
       factory: createPiOutputPolicyExtension({
         persistOutput: input.persistOutput,
       }),
+      hidden: true,
+    },
+    {
+      name: "compaction-preconditions",
+      factory: createPiCompactionPreconditionsExtension(
+        input.compactionPreconditions,
+      ),
       hidden: true,
     },
   ];

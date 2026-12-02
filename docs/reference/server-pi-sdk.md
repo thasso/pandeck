@@ -47,9 +47,10 @@ and headless one-shot utility runs.
   upserting the scope afterwards, a fork inherits its parent's scope, and a
   claim that contradicts the stored scope throws instead of registering.
 - `options.ts` owns pi session options: resource loaders per persona, the
-  always-loaded hidden `outputPolicyExtension.ts` inline extension, the manager
-  sub-variant, tool policy (`agentTools` from the persona registry plus the
-  catalog's `eagerToolNames`/`deferToolLoading`; assistant personas use
+  always-loaded hidden `outputPolicyExtension.ts` and
+  `compactionPreconditions.ts` inline extensions, the manager sub-variant, tool
+  policy (`agentTools` from the persona registry plus the catalog's
+  `eagerToolNames`/`deferToolLoading`; assistant personas use
   `noTools: "builtin"`, NEVER a `tools:` allowlist — pi force-re-activates every
   allowlisted tool on registry refresh, defeating the deferred active set), and
   session store directories. `extraBuiltinToolNames` carries the pi BUILTINS a

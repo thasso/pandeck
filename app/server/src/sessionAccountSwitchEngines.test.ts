@@ -2303,6 +2303,210 @@ test("/compact failing in its provider call keeps the provider's classification"
   }
 });
 
+/**
+ * A real pi session on "usage limit 401 account" behind the real runtime and
+ * health tracker, its provider scripted: each call answers with
+ * `answers.shift()`, a text or `{ error }` as the provider's failure.
+ */
+async function piCompactFixture() {
+  const bound = account("openai-codex", "usage limit 401 account");
+  const answers: Array<string | { error: string }> = [];
+  let providerCalls = 0;
+  const internals = piStore as unknown as {
+    openEngine: (
+      spec: PiEngineOpenSpec,
+    ) => Promise<{ engine: PiEngineHandle; info: unknown }>;
+  };
+  const original = internals.openEngine.bind(piStore);
+  const factory = vi
+    .spyOn(internals, "openEngine")
+    .mockImplementation(async (spec) => {
+      const opened = await original(spec);
+      const session = nativePiSessionForTests(opened.engine);
+      session.setAutoRetryEnabled(false);
+      session.settingsManager.applyOverrides({
+        compaction: { keepRecentTokens: 1 },
+      });
+      session.agent.streamFunction = (model) => {
+        providerCalls += 1;
+        const answer = answers.shift() ?? "Answer";
+        const failed = typeof answer !== "string";
+        const message: AssistantMessage = {
+          role: "assistant",
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          content: [{ type: "text", text: failed ? "" : answer }],
+          stopReason: failed ? "error" : "stop",
+          ...(failed ? { errorMessage: answer.error } : {}),
+          timestamp: Date.now(),
+          usage: {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 0,
+            cost: {
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+              total: 0,
+            },
+          },
+        };
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          stream.push({ type: "start", partial: message });
+          stream.push(
+            failed
+              ? { type: "error", reason: "error", error: message }
+              : { type: "done", reason: "stop", message },
+          );
+          stream.end();
+        });
+        return stream;
+      };
+      return opened;
+    });
+  const spyHealth = {
+    observe: vi.fn(health.observeAccountHealth),
+    failed: vi.fn(),
+    working: vi.fn(),
+  };
+  const spyTracker = health.trackSessionRunHealth(
+    {
+      session: sessionStore.get,
+      subscribeStarted: lifecycle.subscribeSessionRunStarted,
+      subscribeFailed: lifecycle.subscribeSessionRunFailed,
+      subscribeClosed: lifecycle.subscribeSessionTurnClosed,
+    },
+    spyHealth,
+  );
+  const live = await createSession({
+    harness: "pi",
+    agentType: "assistant",
+    credentialProfileId: bound,
+    model: await piModelForAccount(bound, "openai-codex", "gpt-5.5"),
+    thinkingLevel: "off",
+    title: "Pi compact",
+  });
+  const id = live.id;
+  const reports: import("./session/runtime/liveSession.ts").RunFailureReport[] =
+    [];
+  const offFailed = lifecycle.subscribeSessionRunFailed((report) => {
+    if (report.sessionId === id) reports.push(report);
+  });
+  ensureRuntimeSessionWithRuntime(sessionRuntime, live);
+  return {
+    bound,
+    live,
+    answers,
+    reports,
+    spyHealth,
+    providerCalls: () => providerCalls,
+    /** Turns enough for pi to have something to summarize. */
+    async history() {
+      for (const text of ["First", "Second", "Third"])
+        await promptRuntimeSessionWithRuntime(sessionRuntime, live, text);
+      reports.splice(0);
+      spyHealth.failed.mockClear();
+      spyHealth.working.mockClear();
+    },
+    assertNoEvidence() {
+      assert.equal(spyHealth.failed.mock.calls.length, 0);
+      assert.equal(spyHealth.working.mock.calls.length, 0);
+      assert.equal(health.readAccountBench(bound, "gpt-5.5"), undefined);
+      assert.notEqual(
+        profiles.credentialProfileSummaryById(bound)?.health.state,
+        "needs-login",
+      );
+      assert.equal(sessionStore.get(id)?.credentialProfileId, bound);
+      assert.ok(
+        !JSON.stringify(
+          sessionRuntime.get(id)?.clientTimeline() ?? [],
+        ).includes("Switched from"),
+      );
+    },
+    async dispose() {
+      offFailed();
+      spyTracker.dispose();
+      factory.mockRestore();
+      await sessionRuntime.disposeSession(id);
+      piStore.evict(id);
+      profiles.setCredentialProfileEnabled(bound, false);
+    },
+  };
+}
+
+test("pi refusing /compact before its preconditions pass is local policy end to end", async () => {
+  const f = await piCompactFixture();
+  try {
+    const { runCompactForHost } = await import("./hostSlashCommands.ts");
+    await runCompactForHost(f.live, "");
+    assert.deepEqual(
+      f.reports.map((report) => report.failure),
+      [{ kind: "unknown", localPolicy: true }],
+    );
+    assert.equal(
+      f.reports[0]?.errorMessage,
+      "Nothing to compact (session too small)",
+    );
+    assert.equal(f.providerCalls(), 0, "no provider call");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    f.assertNoEvidence();
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("pi /compact failing in its summarization call keeps the provider's classification", async () => {
+  const f = await piCompactFixture();
+  try {
+    await f.history();
+    const calls = f.providerCalls();
+    f.answers.push({ error: "Usage limit reached" });
+    const { runCompactForHost } = await import("./hostSlashCommands.ts");
+    await runCompactForHost(f.live, "");
+    assert.ok(f.providerCalls() > calls, "the compaction asked the provider");
+    assert.equal(f.reports.length, 1);
+    const failure = f.reports[0]?.failure;
+    assert.equal(failure?.kind, "quota");
+    assert.equal(failure?.localPolicy, undefined);
+    assert.equal(f.spyHealth.failed.mock.calls.length, 1);
+    assert.equal(f.spyHealth.failed.mock.calls[0]?.[0], f.bound);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("an unrecognized pi /compact failure after its preconditions keeps today's text classification", async () => {
+  const f = await piCompactFixture();
+  try {
+    await f.history();
+    f.answers.push({ error: "Summarizer hiccup 7f3a" });
+    const { runCompactForHost } = await import("./hostSlashCommands.ts");
+    await runCompactForHost(f.live, "");
+    assert.equal(f.reports.length, 1);
+    const [report] = f.reports;
+    assert.match(report!.errorMessage ?? "", /Summarizer hiccup 7f3a/);
+    const { analyzeProviderError, runFailureFacts } =
+      await import("./providerErrors.ts");
+    assert.deepEqual(
+      report!.failure,
+      runFailureFacts(
+        analyzeProviderError(report!.errorMessage!, {
+          provider: "openai-codex",
+          model: "gpt-5.5",
+        }),
+      ),
+    );
+    assert.equal(report!.failure?.localPolicy, undefined);
+  } finally {
+    await f.dispose();
+  }
+});
+
 test.each(["at the pre-check", "at the open"] as const)(
   "/compact refused %s leaves the delivered memory snapshot as it was",
   async (when) => {

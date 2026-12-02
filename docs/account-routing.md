@@ -195,9 +195,13 @@ Evidence rules (a gateway-served account's login evidence follows
   helper agent's error (that helper's one-shot records its own account's
   evidence). A harness refusal inside the compaction step made before any
   provider call is typed (`HostCommandRefusalError`,
-  `ModelUnavailableOnAccountError`) and local too. pi's own compaction refusals
-  ("Nothing to compact", "Already compacted") are untyped upstream errors: they
-  classify from their text, which names no account.
+  `ModelUnavailableOnAccountError`) and local too. pi raises its own refusals as
+  plain errors, so its engine observes `session_before_compact`
+  (`piSdk/compactionPreconditions.ts`), which pi emits after its preconditions
+  (a model, something to compact) and before request auth, routing and the
+  summary call. A failure before it is returned as a structured refusal across
+  the Worker and is local; any failure after it, auth included, keeps its
+  provider classification.
 - A provider refusing the model itself is evidence about that model on that
   account only, never about the login: `model_unavailable`. Claude's signal is
   structured: the CLI's synthetic assistant `error: "model_not_found"`, or a
