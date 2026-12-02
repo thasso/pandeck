@@ -13,7 +13,6 @@ import {
   formatScheduleInstant,
   nextOccurrencesAfter,
   scheduleTimingError,
-  scheduleTimingFutureError,
   type ScheduleNewSessionTarget,
   type ScheduleRuntimeOverrides,
   type ScheduleTarget,
@@ -36,7 +35,10 @@ import { openInApp } from "./schedules/scheduleLinks.ts";
 import { useScheduleSessionTitles } from "./schedules/useScheduleSessionTitles.ts";
 import { schedulePath } from "../hooks/useSessionRouting.ts";
 import { useNow } from "../hooks/useNow.ts";
-import { describeScheduleTiming } from "../lib/schedules.ts";
+import {
+  describeScheduleTiming,
+  scheduleTimingReason,
+} from "../lib/schedules.ts";
 import { dataOf, type LoadState } from "../lib/loadState.ts";
 import { wireValueEqual } from "../lib/wireValueEqual.ts";
 
@@ -320,8 +322,7 @@ function ScheduleChangeRow({
   const timingInvalid =
     editedTiming !== undefined && scheduleTimingError(editedTiming) !== null;
   const timingNote = editedTiming
-    ? (scheduleTimingError(editedTiming) ??
-      scheduleTimingFutureError(editedTiming, nowMs))
+    ? scheduleTimingReason(editedTiming, nowMs)
     : null;
   const occurrences = editedTiming
     ? timingInvalid

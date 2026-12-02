@@ -5,6 +5,7 @@ import {
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
 import { OverflowMenu } from "../common/OverflowMenu.tsx";
+import { InlineCount } from "../UnreadDot.tsx";
 import {
   Item,
   ItemContent,
@@ -19,6 +20,8 @@ interface SectionOverflowItem<Id extends string = string> {
   label: string;
   icon: ReactNode;
   accessibleLabel?: string | undefined;
+  /** Shown after the label, never over the icon (`InlineCount`). */
+  count?: number | undefined;
 }
 
 interface Props<Id extends string> {
@@ -50,6 +53,7 @@ export function OverflowList<Id extends string>({
     run: () => void,
     active = false,
     accessibleLabel?: string,
+    count = 0,
   ) => (
     <Item
       key={key}
@@ -70,6 +74,7 @@ export function OverflowList<Id extends string>({
           <span className="truncate">{label}</span>
         </ItemTitle>
       </ItemContent>
+      <InlineCount count={count} />
     </Item>
   );
   return (
@@ -82,6 +87,7 @@ export function OverflowList<Id extends string>({
           () => onSelect(item.id),
           item.id === activeId,
           item.accessibleLabel,
+          item.count,
         ),
       )}
       {onCustomize ? (
@@ -129,6 +135,7 @@ export function SectionOverflow<Id extends string>({
         >
           {item.icon}
           {item.label}
+          <InlineCount count={item.count ?? 0} className="ms-auto" />
         </DropdownMenuItem>
       ))}
       {onCustomize ? (

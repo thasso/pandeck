@@ -19,8 +19,23 @@ const plan = (width: number, activeId: Section = "sessions") =>
   planNavSlots<Section>({ width, sectionIds: SECTIONS, activeId });
 
 describe("planNavSlots", () => {
-  it("keeps only the active pill and one slot at the minimum sidebar width", () => {
+  it("keeps only the active pill and More at the minimum sidebar width", () => {
     expect(plan(220)).toEqual({
+      visible: ["sessions"],
+      overflow: [
+        "tasks",
+        "worktrees",
+        "projects",
+        "knowledge",
+        "reports",
+        "usage",
+        "settings",
+      ],
+    });
+  });
+
+  it("shows the active pill and one slot at the default sidebar width", () => {
+    expect(plan(256)).toEqual({
       visible: ["sessions", "tasks"],
       overflow: [
         "worktrees",
@@ -33,15 +48,12 @@ describe("planNavSlots", () => {
     });
   });
 
-  it("shows the active pill and two slots at the default sidebar width", () => {
-    expect(plan(256)).toEqual({
-      visible: ["sessions", "tasks", "worktrees"],
-      overflow: ["projects", "knowledge", "reports", "usage", "settings"],
+  it("fits every section without a More control once the bar is wide enough", () => {
+    // pill + 7 slots + 7 gaps = 130 + 252 + 14 = 396 (+ padding).
+    expect(plan(396 + NAV_BAR_PADDING)).toEqual({
+      visible: [...SECTIONS],
+      overflow: [],
     });
-  });
-
-  it("fits every section without a More control on a phone-width overlay", () => {
-    expect(plan(390)).toEqual({ visible: [...SECTIONS], overflow: [] });
   });
 
   it("fits every section on a widened panel", () => {
@@ -50,8 +62,15 @@ describe("planNavSlots", () => {
 
   it("keeps the active section visible in its configured position when it would otherwise overflow", () => {
     expect(plan(256, "usage")).toEqual({
-      visible: ["sessions", "tasks", "usage"],
-      overflow: ["worktrees", "projects", "knowledge", "reports", "settings"],
+      visible: ["sessions", "usage"],
+      overflow: [
+        "tasks",
+        "worktrees",
+        "projects",
+        "knowledge",
+        "reports",
+        "settings",
+      ],
     });
   });
 
@@ -72,8 +91,15 @@ describe("planNavSlots", () => {
         activeId: "sessions",
       }),
     ).toEqual({
-      visible: ["knowledge", "reports", "sessions"],
-      overflow: ["tasks", "worktrees", "projects", "usage", "settings"],
+      visible: ["knowledge", "sessions"],
+      overflow: [
+        "reports",
+        "tasks",
+        "worktrees",
+        "projects",
+        "usage",
+        "settings",
+      ],
     });
   });
 
@@ -116,9 +142,9 @@ describe("planNavSlots", () => {
   });
 
   it("adds no More control at the exact width where the last slot fits", () => {
-    // 4 sections: pill + 3 slots + 3 gaps = 104 + 108 + 6 = 218 (+ padding).
+    // 4 sections: pill + 3 slots + 3 gaps = 130 + 108 + 6 = 244 (+ padding).
     const four = ["sessions", "tasks", "worktrees", "projects"] as const;
-    const exact = 218 + NAV_BAR_PADDING;
+    const exact = 244 + NAV_BAR_PADDING;
     expect(
       planNavSlots({ width: exact, sectionIds: four, activeId: "sessions" })
         .overflow,

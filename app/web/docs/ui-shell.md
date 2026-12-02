@@ -190,14 +190,17 @@ its singleton is absent from session lists, so an absolute icon overlay signals
 unseen content without changing slot width. It also appears on the folded icon
 in the overflow menu. `docs/notifications.md` owns its read and Slack rules.
 Schedules is the one count exception: the number of Schedules whose last
-occurrence failed sits in an absolute badge on its icon (`CountIcon`), hidden at
-zero, so the slot keeps its width; the slot's accessible name carries the count,
-in the bar and in the overflow (`docs/schedules.md`). The active section renders
-as an icon + label pill, every other slot is icon-only, and whatever does not
-fit at the bar's current width folds away. The bar measures itself, so a
-resizable desktop panel and a full-width mobile browser screen share one
-presentation; the active section is never folded away. Slot order is a
-browser-local user preference edited in Settings → Appearance.
+occurrence failed sits in an absolute badge on an icon-only slot's icon
+(`CountIcon`), so the slot keeps its width, and after the label wherever the
+label shows (`InlineCount`: the active pill, the overflow), where an overlay
+would cover the label. It is hidden at zero; the slot's accessible name carries
+the count, in the bar and in the overflow (`docs/schedules.md`). The active
+section renders as an icon + label pill (130px, room for "Schedules" and its
+count), every other slot is icon-only, and whatever does not fit at the bar's
+current width folds away. The bar measures itself, so a resizable desktop panel
+and a full-width mobile browser screen share one presentation; the active
+section is never folded away. Slot order is a browser-local user preference
+edited in Settings → Appearance.
 
 Where the folded slots live differs by viewport, and only there. A wide layout
 puts them behind a trailing **More** popover. A phone has no More control at

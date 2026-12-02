@@ -49,7 +49,7 @@ import {
 } from "./worktree/WorktreeFileTree.tsx";
 import { navigableSettingsGroups } from "./settingsSections.tsx";
 import { PRIMARY_NAV_SLOTS } from "./primaryNavSections.tsx";
-import { CountIcon, UnreadIcon } from "./UnreadDot.tsx";
+import { UnreadIcon } from "./UnreadDot.tsx";
 import { SchedulesBrowser } from "./schedules/SchedulesBrowser.tsx";
 import { needsAttentionCount } from "../lib/schedules.ts";
 import type { ScheduleSummary } from "@assistant/shared/schedules";
@@ -897,15 +897,11 @@ function SidebarImpl({
             ),
           }
         : {}),
-      // The one counted slot (U1): an overlay, so the slot keeps its width.
+      // The one counted slot (U1): the nav draws it where it cannot cover
+      // the label, and the slot keeps its width.
       ...(id === "schedules" && scheduleAttention > 0
         ? {
-            icon: (
-              <CountIcon
-                icon={PRIMARY_NAV_SLOTS[id].icon}
-                count={scheduleAttention}
-              />
-            ),
+            count: scheduleAttention,
             accessibleLabel: `Schedules, ${scheduleAttention} need attention`,
           }
         : {}),

@@ -1,15 +1,16 @@
 // @vitest-environment jsdom
 /**
  * The Schedules nav count (`app/web/docs/ui-shell.md`, the one count
- * exception): a badge over the icon that takes no slot width, hidden at zero,
- * and spoken through the slot's accessible name in the bar and the overflow.
+ * exception): a badge over an icon-only slot's icon that takes no slot width,
+ * a chip after the label wherever the label shows (the active pill, the
+ * overflow), hidden at zero, and spoken through the slot's accessible name.
  *   cd app/web && pnpm exec vitest run src/components/shell/navCount.test.tsx
  */
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { CalendarClock, Inbox } from "lucide-react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { CountIcon } from "../UnreadDot.tsx";
+import { CountIcon, InlineCount } from "../UnreadDot.tsx";
 import { PrimaryNav, type PrimaryNavSection } from "./PrimaryNav.tsx";
 import { OverflowList } from "./SectionOverflow.tsx";
 
@@ -40,7 +41,8 @@ function sections(
     {
       id: "schedules",
       label: "Schedules",
-      icon: <CountIcon icon={<CalendarClock size={17} />} count={count} />,
+      icon: <CalendarClock size={17} />,
+      count,
       ...(count > 0
         ? { accessibleLabel: `Schedules, ${count} need attention` }
         : {}),
@@ -57,9 +59,24 @@ it("renders the count over the icon, hidden from the accessible tree, and nothin
   expect(badge.className).toContain("absolute");
   act(() => root.render(<CountIcon icon={<CalendarClock />} count={0} />));
   expect(container.querySelector("[data-nav-count]")).toBeNull();
+  act(() => root.render(<InlineCount count={0} />));
+  expect(container.querySelector("[data-nav-count]")).toBeNull();
 });
 
-it("names the count on the bar's slot, active or not", () => {
+/** The count after the label, in the flow: it cannot cover the label. */
+function expectCountAfterLabel(scope: Element, count: string) {
+  const badge = scope.querySelector("[data-nav-count]")!;
+  expect(badge.textContent).toBe(count);
+  expect(badge.className).not.toContain("absolute");
+  const label = [...scope.querySelectorAll("span")].find(
+    (span) => span.textContent === "Schedules",
+  )!;
+  expect(
+    label.compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+}
+
+it("names the count on the bar's slot, active or not, and keeps it off the label", () => {
   vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({
     width: 1000,
   } as DOMRect);
@@ -73,9 +90,13 @@ it("names the count on the bar's slot, active or not", () => {
       />,
     ),
   );
-  expect(
-    container.querySelector('[aria-label="Schedules, 2 need attention"]'),
-  ).not.toBeNull();
+  const slot = container.querySelector(
+    '[aria-label="Schedules, 2 need attention"]',
+  )!;
+  // An icon-only slot: the badge overlays the icon and takes no width.
+  expect(slot.querySelector("[data-nav-count]")?.className).toContain(
+    "absolute",
+  );
   act(() =>
     root.render(
       <PrimaryNav
@@ -88,6 +109,8 @@ it("names the count on the bar's slot, active or not", () => {
   );
   const active = container.querySelector('[aria-current="true"]')!;
   expect(active.getAttribute("aria-label")).toBe("Schedules, 2 need attention");
+  // The active pill shows the label, so the count follows it.
+  expectCountAfterLabel(active, "2");
   act(() =>
     root.render(
       <PrimaryNav
@@ -116,5 +139,5 @@ it("keeps the count and its name when the slot folds into the overflow", () => {
   const row = container.querySelector(
     '[aria-label="Schedules, 4 need attention"]',
   )!;
-  expect(row.querySelector("[data-nav-count]")?.textContent).toBe("4");
+  expectCountAfterLabel(row, "4");
 });
