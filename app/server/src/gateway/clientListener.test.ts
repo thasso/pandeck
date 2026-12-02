@@ -104,6 +104,7 @@ import {
 } from "../gatewayTools/descriptor.ts";
 import { startGithubFake, type GithubFake } from "../test/githubFake.ts";
 import type { GithubApiLimits } from "./githubApi.ts";
+import { encodeGithubPatRecord, githubPatKind } from "./githubPat.ts";
 import {
   UPLOAD_BUSY,
   UPLOAD_EXPIRED,
@@ -968,7 +969,7 @@ function fakeTools(
 }
 
 function mcpRequest(
-  gateway: RunningGateway,
+  gateway: Edge,
   identity: Identity,
   headers: Record<string, string>,
 ): Promise<{ status: number; text: string }> {
@@ -1235,7 +1236,7 @@ async function listenerWith(
   vault: ReturnType<typeof stubVault>,
   tools: EdgeTools | undefined,
   integrationCheckMs?: number,
-  options: { atlassianSignIn?: boolean } = {},
+  options: { atlassianSignIn?: boolean; githubPersonalTokens?: boolean } = {},
   fileOutputMs?: number,
   logs?: string[],
 ): Promise<Edge> {
@@ -4459,25 +4460,29 @@ async function githubApiListener(
   fake: GithubFake,
   logs: string[],
   limits?: Partial<GithubApiLimits>,
+  options: { githubPersonalTokens?: boolean } = {},
 ): Promise<Edge> {
-  const clients = await startClientListener({
-    stateDir: await mkdtemp(join(DATA_DIR, "client-listener-")),
-    leases: new LeaseTable(),
-    profiles: new ProfileRegistry(),
-    needsLogin: () => [],
-    forwarder: () => ({
-      handleRequest: (_req, res) => res.end(),
-      observeLocal: () => ({ refuse: () => {} }),
-      observeRaw: () => {
-        throw new Error("no push route in this test");
-      },
-      refuseConnect: (_req, socket) => socket.destroy(),
-    }),
-    log: (line) => logs.push(line),
-    vault: vault.port,
-    githubApiEndpoint: fake.endpoint,
-    ...(limits ? { githubApiLimits: limits } : {}),
-  });
+  const clients = await startClientListener(
+    {
+      stateDir: await mkdtemp(join(DATA_DIR, "client-listener-")),
+      leases: new LeaseTable(),
+      profiles: new ProfileRegistry(),
+      needsLogin: () => [],
+      forwarder: () => ({
+        handleRequest: (_req, res) => res.end(),
+        observeLocal: () => ({ refuse: () => {} }),
+        observeRaw: () => {
+          throw new Error("no push route in this test");
+        },
+        refuseConnect: (_req, socket) => socket.destroy(),
+      }),
+      log: (line) => logs.push(line),
+      vault: vault.port,
+      githubApiEndpoint: fake.endpoint,
+      ...(limits ? { githubApiLimits: limits } : {}),
+    },
+    options,
+  );
   open.push(clients);
   clients.registry.addUser("u1");
   clients.registry.addUser("u2");
@@ -4580,7 +4585,10 @@ test("github.api over the client port: the registry user's own token on every re
   const ours = logs.filter((line) => line.includes("github.api"));
   assert.equal(ours.length, 4);
   for (const line of ours)
-    assert.match(line, /^github\.api: [a-zA-Z.]+ (\d{3}|[a-z_]+) \d+ms$/);
+    assert.match(
+      line,
+      /^github\.api: [a-zA-Z.]+ (\d{3}|[a-z_]+) \d+ms via (user|none)$/,
+    );
 
   // A cancel over the wire aborts the request to GitHub.
   const held = fake.hold("repo");
@@ -4594,7 +4602,10 @@ test("github.api over the client port: the registry user's own token on every re
   assert.equal(failureOf(await pending).code, "github_unreachable");
   held.release();
   await vi.waitFor(() =>
-    assert.match(logs.at(-1)!, /^github\.api: repo\.get cancelled \d+ms$/),
+    assert.match(
+      logs.at(-1)!,
+      /^github\.api: repo\.get cancelled \d+ms via user$/,
+    ),
   );
 });
 
@@ -4688,7 +4699,7 @@ test("F001: a github.api answer holds its slot until it drains; a client that st
   assert.equal(fake.seen.length, 3);
 });
 
-test("a gateway-client 1.5 peer still connects to a 1.6 edge and is served", async () => {
+test("a gateway-client 1.6 peer still connects to a 1.7 edge and is served", async () => {
   const fake = await startGithubFake();
   open.push(fake);
   const vault = stubVault();
@@ -4700,7 +4711,7 @@ test("a gateway-client 1.5 peer still connects to a 1.6 edge and is served", asy
     undefined,
     {
       ...GATEWAY_CLIENT_PROTOCOL,
-      version: "gateway-client/1.5",
+      version: "gateway-client/1.6",
     },
   );
   const hello = (
@@ -4708,6 +4719,136 @@ test("a gateway-client 1.5 peer still connects to a 1.6 edge and is served", asy
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.6");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.7");
   assert.equal(fake.seen.length, 0);
 });
+
+// --- the githubPersonalTokens switch (Task-1566 M2, V3f, V4) ----------------
+
+/** A classic token's shape, its prefix joined at run time; fake. */
+const SWITCH_PAT =
+  ["gh", "p_"].join("") + "FAKEPATLISTENERSENTINEL".padEnd(40, "0");
+const SWITCH_USER_TOKEN = "FAKE-USER-TOKEN-LISTENER-SENTINEL";
+
+/** A vault answering u1's connection and token record apart. */
+function switchVault(): {
+  vault: ReturnType<typeof stubVault>;
+  reads: string[];
+} {
+  const vault = stubVault();
+  const reads: string[] = [];
+  vault.port.integrationGet = (
+    userId: string,
+    integration?: string,
+  ): Promise<IntegrationRecord> => {
+    reads.push(`${userId} ${integration}`);
+    return Promise.resolve(
+      integration === "github-pat"
+        ? {
+            ok: true,
+            credential: encodeGithubPatRecord({
+              login: "acme-dev",
+              githubUserId: 101,
+              tokenKind: githubPatKind(SWITCH_PAT)!,
+              token: SWITCH_PAT,
+              addedAt: 1_900_000_000_000,
+            }),
+          }
+        : {
+            ok: true,
+            credential: JSON.stringify({
+              kind: "github-oauth",
+              login: "acme-dev",
+              githubUserId: 101,
+              accessToken: SWITCH_USER_TOKEN,
+            }),
+          },
+    );
+  };
+  return { vault, reads };
+}
+
+test.each([true, false])(
+  "githubPersonalTokens %s: tools.call and /mcp get the token read exactly when on, for the registry's user",
+  async (on) => {
+    const { vault, reads } = switchVault();
+    const callers: string[] = [];
+    const record = async (
+      route: string,
+      caller: { githubPat?: (signal: AbortSignal) => Promise<unknown> },
+    ) => {
+      callers.push(`${route} ${caller.githubPat ? "pat" : "none"}`);
+      await caller.githubPat?.(new AbortController().signal);
+    };
+    const tools = fakeTools(() => Promise.resolve({ ok: true }), {
+      callForClient: async (_name, _args, caller) => {
+        await record("tools", caller);
+        return { ok: true, text: "ok" };
+      },
+    });
+    tools.handleMcp = (_req, res, caller) => {
+      void record("mcp", caller).then(() => res.end("mcp"));
+    };
+    const edge = await listenerWith(vault, tools, undefined, {
+      githubPersonalTokens: on,
+    });
+    const identity = await enroll(edge, "u2");
+    const connection = await dialClient(edge, identity);
+    await connection.request(
+      CLIENT_METHODS.toolsCall,
+      encodeClientMessage({ name: "stub_read" }),
+    );
+    const token = edge.clients!.registry.setMcpToken(identity.clientId);
+    assert.equal(
+      (await mcpRequest(edge, identity, { authorization: `Bearer ${token}` }))
+        .text,
+      "mcp",
+    );
+    const word = on ? "pat" : "none";
+    assert.deepEqual(callers, [`tools ${word}`, `mcp ${word}`]);
+    // Read for the registry's user; never with the switch off.
+    assert.deepEqual(reads, on ? ["u2 github-pat", "u2 github-pat"] : []);
+  },
+);
+
+test.each([true, false])(
+  'githubPersonalTokens %s: github.api\'s credential "pat" sends the token only when on',
+  async (on) => {
+    const fake = await startGithubFake();
+    open.push(fake);
+    fake.script.repo = (_seen, res) => {
+      res.raw.writeHead(200, { "content-type": "application/json" });
+      res.raw.end("{}");
+    };
+    const { vault, reads } = switchVault();
+    const logs: string[] = [];
+    const edge = await githubApiListener(vault, fake, logs, undefined, {
+      githubPersonalTokens: on,
+    });
+    const connection = await dialClient(edge, await enroll(edge, "u2"));
+    const answer = (
+      await connection.request(
+        CLIENT_METHODS.githubApi,
+        encodeClientMessage({
+          method: "GET",
+          path: "/repos/acme/app",
+          credential: "pat",
+        }),
+      )
+    ).json as { login: string };
+    assert.equal(answer.login, "acme-dev");
+    assert.equal(fake.seen.length, 1);
+    assert.equal(fake.seen[0]!.bearer, on ? SWITCH_PAT : SWITCH_USER_TOKEN);
+    assert.deepEqual(
+      reads,
+      on ? ["u2 github-pat", "u2 github"] : ["u2 github"],
+    );
+    const line = logs.filter((l) => l.startsWith("github.api: "));
+    assert.equal(line.length, 1);
+    assert.match(line[0]!, new RegExp(`via ${on ? "pat" : "user"}$`));
+    for (const text of [...logs, JSON.stringify(answer)]) {
+      assert.ok(!text.includes(SWITCH_PAT));
+      assert.ok(!text.includes(SWITCH_USER_TOKEN));
+    }
+  },
+);

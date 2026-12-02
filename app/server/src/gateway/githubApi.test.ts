@@ -40,7 +40,8 @@ const UUID = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d";
 const NODE = "PR_fakeNode01";
 const REPO_NODE = "R_fakeRepo01";
 const SECRET_QUERY = "fake-query-text";
-const LOG_RE = /^github\.api: [a-zA-Z.]+ (\d{3}|[a-z_]+) \d+ms$/;
+const LOG_RE =
+  /^github\.api: [a-zA-Z.]+ (\d{3}|[a-z_]+) \d+ms via (user|none)$/;
 
 const view = (login = LOGIN, accessToken = TOKEN): IntegrationRecord => ({
   ok: true,
@@ -979,7 +980,10 @@ test("the call rebuilds the head from scratch with the user's token and answers 
   assert.equal(seen.headers["x-github-api-version"], "2022-11-28");
   assert.equal(seen.headers["user-agent"], "pandeck-gateway");
   assert.equal(seen.headers["if-none-match"], '"prior"');
-  assert.match(logs.join("\n"), /^github\.api: pulls\.list 200 \d+ms$/);
+  assert.match(
+    logs.join("\n"),
+    /^github\.api: pulls\.list 200 \d+ms via user$/,
+  );
 
   // A body goes as JSON with its type and length; GraphQL included.
   await api.call(
@@ -1054,7 +1058,7 @@ test("each vault outcome maps to its code with its fixed text, and GitHub is nev
     );
     assert.equal(vault.calls.length, 1, name);
     assert.deepEqual(
-      logs.map((line) => line.replace(/\d+ms$/, "")),
+      logs.map((line) => line.replace(/\d+ms via none$/, "")),
       [`github.api: repo.get ${code} `],
     );
   }
@@ -1129,7 +1133,10 @@ test("an answer over the cap is github_too_large; one at the cap passes", async 
     ),
   );
   assert.equal(refused.code, "github_too_large");
-  assert.match(logs.at(-1)!, /^github\.api: repo\.get github_too_large \d+ms$/);
+  assert.match(
+    logs.at(-1)!,
+    /^github\.api: repo\.get github_too_large \d+ms via user$/,
+  );
   assert.equal(api.inFlight, 0);
 });
 
@@ -1145,7 +1152,7 @@ test("the deadline ends a silent GitHub: github_unreachable, logged as timeout",
   );
   held.release();
   assert.equal(refused.code, "github_unreachable");
-  assert.match(logs.at(-1)!, /^github\.api: repo\.get timeout \d+ms$/);
+  assert.match(logs.at(-1)!, /^github\.api: repo\.get timeout \d+ms via user$/);
   assert.equal(api.inFlight, 0);
 });
 
@@ -1162,7 +1169,10 @@ test("a cancel aborts the request to GitHub and frees the slot", async () => {
   const refused = await call;
   held.release();
   assert.equal(refused.code, "github_unreachable");
-  assert.match(logs.at(-1)!, /^github\.api: repo\.get cancelled \d+ms$/);
+  assert.match(
+    logs.at(-1)!,
+    /^github\.api: repo\.get cancelled \d+ms via user$/,
+  );
   assert.equal(api.inFlight, 0);
 
   // Cancelled while the vault answers: GitHub is never called.
@@ -1257,7 +1267,7 @@ test("every refusal costs 0 vault and 0 GitHub calls, is a typed failure without
   for (const line of logs)
     assert.match(
       line,
-      /^github\.api: none (github_not_allowed|invalid_params) \d+ms$/,
+      /^github\.api: none (github_not_allowed|invalid_params) \d+ms via none$/,
     );
   for (const text of Object.values(GITHUB_API_FAILURES))
     assert.ok(!text.includes(GATEWAY_REFUSAL_MARKER));
@@ -1319,7 +1329,7 @@ test("F002: a `__proto__` query key, alone or beside an allowed one, is refused 
   assert.equal(vault.calls.length, 0);
   assert.equal(fake.seen.length, 0);
   assert.deepEqual(
-    logs.map((line) => line.replace(/\d+ms$/, "ms")),
+    logs.map((line) => line.replace(/\d+ms via none$/, "ms")),
     [
       "github.api: none github_not_allowed ms",
       "github.api: none github_not_allowed ms",

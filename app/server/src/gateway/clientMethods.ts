@@ -124,18 +124,27 @@
  * GraphQL calls, with the client's user's own GitHub token added on the edge
  * (`githubApi.ts`).
  *
- * - `github.api {method, path, query?, body?, ifNoneMatch?}`, exactly these
- *   keys and no stream: `method` one of GET, POST, PATCH, PUT and DELETE;
- *   `path` relative to the API root, with no scheme, host, query or
- *   fragment; `query` a flat object of strings; `body` a JSON value of at
- *   most 1 MiB encoded; `ifNoneMatch` a quoted ETag. Anything else is
- *   `invalid_params`. The edge serves only its closed allowlist and refuses
- *   the rest `github_not_allowed`, before any vault or GitHub call.
+ * - `github.api {method, path, query?, body?, ifNoneMatch?, credential?}`,
+ *   exactly these keys and no stream: `method` one of GET, POST, PATCH, PUT
+ *   and DELETE; `path` relative to the API root, with no scheme, host,
+ *   query or fragment; `query` a flat object of strings; `body` a JSON
+ *   value of at most 1 MiB encoded; `ifNoneMatch` a quoted ETag;
+ *   `credential` (1.7) only `"pat"`. Anything else is `invalid_params`. The
+ *   edge serves only its closed allowlist and refuses the rest
+ *   `github_not_allowed`, before any vault or GitHub call.
  * - It answers `{status, headers, body, login}` for whatever status GitHub
  *   gave (2xx, 304, 3xx, 4xx and 5xx alike; no redirect is followed):
  *   `headers` only `etag`, `link` and the three `x-ratelimit-*` fields,
  *   `body` GitHub's body text, at most 16 MiB, and `login` the user's GitHub
- *   login. Never the token. A `cancel` aborts the request to GitHub.
+ *   login, or the personal access token's owner when it was sent with that
+ *   token. Never a token. A `cancel` aborts the request to GitHub.
+ * - `credential: "pat"` (1.7, Task-1566), with the edge's
+ *   `githubPersonalTokens` switch on: sent with the user's personal access
+ *   token on the gateway when its identity is proven (the GitHub connection
+ *   absent, or naming the same GitHub user id); else
+ *   `github_pat_other_user`, `github_identity_unproven` or the vault's
+ *   code, with nothing sent. No token record, or the switch off: the user's
+ *   connection exactly as without the key.
  * - A local refusal is only ever one of `GITHUB_API_FAILURES` with its fixed
  *   text, or `invalid_params`: the edge never makes up a GitHub-shaped status
  *   or body, so `GATEWAY_REFUSAL_MARKER` does not apply.
@@ -167,9 +176,10 @@ import type {
  * 1.1 (Task-1463 P6a) adds `tools.prepare` and `tools.apply`, 1.2 (Task-1441
  * P7a) file answers, 1.3 (Task-1441 P8a) the upload methods and fields, 1.4
  * (Task-1446) adds `git.credential`, 1.5 (Task-1447) adds `git.pushTicket`,
- * 1.6 (Task-1448) adds `github.api`; every 1.x peer still connects.
+ * 1.6 (Task-1448) adds `github.api`, 1.7 (Task-1566) its `credential:
+ * "pat"`; every 1.x peer still connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.6";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.7";
 
 const CLIENT_VERSION_RE =
   /^gateway-client\/(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
@@ -286,6 +296,11 @@ export const GITHUB_API_FAILURES = {
     "Too many GitHub requests through the gateway at once; try again.",
   github_unreachable: "The gateway could not reach GitHub; try again.",
   github_too_large: "GitHub's answer is too large for the gateway to forward.",
+  // 1.7 (Task-1566): a `credential: "pat"` call whose identity is not proven.
+  github_pat_other_user:
+    "The personal access token on the gateway belongs to another GitHub account than your GitHub connection; replace or remove it on the gateway page.",
+  github_identity_unproven:
+    "Your GitHub connection on the gateway needs to be connected again before its personal access token can be used; reconnect or remove GitHub on the gateway page.",
 } as const;
 export type GithubApiFailure = keyof typeof GITHUB_API_FAILURES;
 
@@ -948,6 +963,7 @@ const GITHUB_API_KEYS = new Set([
   "query",
   "body",
   "ifNoneMatch",
+  "credential",
 ]);
 /** Printable ASCII after the root, no query or fragment, never `//`. */
 const GITHUB_API_PATH_RE = /^\/(?!\/)[\x21-\x22\x24-\x3e\x40-\x7e]{0,2047}$/;
@@ -967,6 +983,12 @@ export interface GithubApiRequest {
   /** The JSON body, encoded once here; absent when the request has none. */
   body?: { value: unknown; text: string };
   ifNoneMatch?: string;
+  /**
+   * 1.7 (Task-1566): send with the user's personal access token on the
+   * gateway, under the identity rule (`githubApi.ts`); absent, the user's
+   * GitHub connection.
+   */
+  credential?: "pat";
 }
 
 function githubApiQuery(value: unknown): Record<string, string> {
@@ -997,7 +1019,7 @@ function githubApiQuery(value: unknown): Record<string, string> {
 }
 
 /**
- * `github.api` (1.6): the request's shape only, before the allowlist and
+ * `github.api` (1.6; `credential` 1.7): the request's shape only, before the allowlist and
  * before anything is asked of the vault or GitHub. Exactly the known keys,
  * `method` and `path` required, and no stream; anything else is
  * `invalid_params`.
@@ -1033,12 +1055,15 @@ export function decodeGithubApiRequest(payload: Payload): GithubApiRequest {
       !GITHUB_API_ETAG_RE.test(etag))
   )
     invalid("GitHub API request");
+  if (Object.hasOwn(request, "credential") && request.credential !== "pat")
+    invalid("GitHub API request");
   return {
     method: request.method as GithubApiMethod,
     path: request.path,
     query,
     ...(body ? { body } : {}),
     ...(etag !== undefined ? { ifNoneMatch: etag } : {}),
+    ...(request.credential === "pat" ? { credential: "pat" as const } : {}),
   };
 }
 

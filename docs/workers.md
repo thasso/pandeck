@@ -2004,16 +2004,17 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.6`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.7`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
-  Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, and a
-  peer of any 1.x connects), on the worker protocol's framing: `client.hello`,
-  `accounts.list` and the gateway's `accounts.changed`, `leases.grant`,
-  `leases.client` (the server's own requests, one lease per account and client),
-  `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
-  calling client's leases and its user's accounts only; `accounts.remove`; and
-  the login API below.
+  Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
+  its `credential: "pat"`, Task-1566, and a peer of any 1.x connects), on the
+  worker protocol's framing: `client.hello`, `accounts.list` and the gateway's
+  `accounts.changed`, `leases.grant`, `leases.client` (the server's own
+  requests, one lease per account and client), `leases.bindSession`,
+  `leases.revoke` and `leases.reconcileWorker`, all on the calling client's
+  leases and its user's accounts only; `accounts.remove`; and the login API
+  below.
 - **Logins** (Task-1385, M11; the edge's `gateway/logins.ts`, the vault's
   `gateway/vaultLogins.ts` behind `VaultPort.login`):
   `logins.start {kind, accountId?, name?}` answers `{loginId, accountId}`; the
@@ -3426,6 +3427,52 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   `github_get_pull_request`, 250,000 for `github_get_issue` and the job log,
   150,000 for the lists, org activity and a run, 60,000 for the searches. Not on
   the edge: notifications, ref checks and the checks watch.
+
+  **Which credential** (Task-1566, `gatewayTools/github.ts` `githubRoute`). A
+  GitHub tool gets `ctx.github`, never `ctx.credential`: reads of the user's
+  connection (U, the view above, with `githubUserId` since vault 1.4) and, with
+  the edge's `githubPersonalTokens` switch, of their personal access token
+  record (P, `github-pat`), each at most once per call. Each call sends every
+  request, GraphQL included, with one credential. The token is used only when
+  identity is proven: U absent, or U's `githubUserId` equal to the record's. A
+  view without the id never proves it.
+
+  | U \ P                 | off or absent        | ok, same id                    | ok, other id                                | locked or unavailable                        |
+  | --------------------- | -------------------- | ------------------------------ | ------------------------------------------- | -------------------------------------------- |
+  | ok                    | user, no preflight   | scoped: preflight; unscoped: P | scoped: preflight, 404/401 T2; unscoped: T2 | scoped: user, a 404 answers T5; unscoped: T4 |
+  | absent                | "not connected" text | P, no preflight                | P, no preflight                             | T4                                           |
+  | rejected              | reconnect text       | T3                             | T3                                          | T4                                           |
+  | locked or unavailable | U's own text         | U's own text                   | U's own text                                | U's own text                                 |
+
+  A repository-scoped read (`github_get_issue`, `github_get_pull_request`,
+  `github_get_content` and the three Actions reads) first sends a preflight
+  `GET /repos/{owner}/{repo}` with the user token, never the token: 2xx reads
+  with the user token (U4: a repository the connection sees stays the user's);
+  404 or 401 reads with the token (or answers T2 when it is another account's);
+  any other status answers its usual text and sends no token request. The five
+  unscoped reads (the three searches, `github_list_repositories`,
+  `github_org_activity`, the last as the routed credential's login) have no
+  preflight; `github_search_issues` refuses a typeless query before any
+  credential read. An unusable token never falls back to the user token for an
+  unscoped read. A view that does not decode keeps its "stored credential is
+  invalid" text whatever P is; a U ok view without `githubUserId` beside a
+  usable token answers T4's unavailable text. Texts:
+
+  | Text | When                                  | Says                                                                                                                                                                |
+  | ---- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | T1   | 401 under the token                   | "GitHub rejected the personal access token; replace it on the gateway's page."                                                                                      |
+  | T2   | the token is another account's        | "The personal access token on the gateway belongs to another GitHub account than your GitHub connection; replace or remove it on the gateway's page."               |
+  | T3   | U rejected, a token stored            | "Your GitHub connection on the gateway needs to be connected again before its personal access token can be used; reconnect or remove GitHub on the gateway's page." |
+  | T4   | the token's record locked/unavailable | the vault's own "The vault is locked." / "The vault did not answer; try again."                                                                                     |
+  | T5   | 404 with the token unavailable        | "GitHub found nothing there, or your GitHub connection cannot see it, and the personal access token on the gateway is unavailable right now."                       |
+  | T6   | any other 404 or 410                  | "GitHub found nothing there, or your GitHub credentials on the gateway cannot see it."                                                                              |
+
+  Each routed call logs
+  `github route <tool> client <id> user|pat|none|other_user|unproven|pat_unavailable`
+  (`none` also when the preflight itself fails). The switch reaches `tools.*`
+  and `/mcp` as the caller's optional `githubPat` read: without it (the switch
+  off) no `github-pat` record is read and the reads run exactly as above.
+
 - **`/mcp`** on the model port, reached by a harness through the box's relay at
   `http://127.0.0.1:<relay port>/mcp`: stateless Streamable HTTP with JSON
   responses, one fresh SDK server and transport per POST. The gate needs the
@@ -4135,9 +4182,9 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
 - **GitHub API forwarding** (`gateway-client/1.6`, Task-1448;
   `gateway/githubApi.ts`, decoded in `gateway/clientMethods.ts`, Pandeck's side
   in `remoteGithub.ts`).
-  `github.api {method, path, query?, body?, ifNoneMatch?}` carries one of
-  Pandeck's own GitHub REST or GraphQL calls; the edge adds the client user's
-  own GitHub token (R-ME), sends it to `api.github.com` and answers
+  `github.api {method, path, query?, body?, ifNoneMatch?, credential?}` carries
+  one of Pandeck's own GitHub REST or GraphQL calls; the edge adds the client
+  user's own GitHub token (R-ME), sends it to `api.github.com` and answers
   `{status, headers, body, login}` whatever GitHub's status (2xx, 304, 3xx, 4xx,
   5xx; no redirect is followed). `headers` holds only `etag`, `link` and the
   three `x-ratelimit-*` fields, `body` GitHub's text, `login` the user's GitHub
@@ -4152,6 +4199,25 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   the payload (a payload `userId` is refused, not ignored), and each call reads
   the vault's cached view of the user's GitHub record (`integrations.get`), as
   `git.credential` does.
+
+  `credential` (1.7, Task-1566) is exactly `"pat"`, any other value
+  `invalid_params`. With the edge's `githubPersonalTokens` switch, the call
+  reads the user's `github-pat` record first, then the connection, and sends
+  with the token only under the identity rule of "Which credential" above; a
+  refusal sends nothing and never falls back to the user's token. Without the
+  switch, or without the key, the call is exactly the user's path.
+
+  | Token record                   | Connection                              | Answer                             |
+  | ------------------------------ | --------------------------------------- | ---------------------------------- |
+  | absent (or a vault before 1.4) | any                                     | the connection, as without the key |
+  | locked                         | not read                                | `vault_locked`                     |
+  | unavailable or malformed       | not read                                | `vault_unavailable`                |
+  | ok                             | ok, same `githubUserId`                 | the token; `login` is the token's  |
+  | ok                             | absent                                  | the token                          |
+  | ok                             | ok, other id                            | `github_pat_other_user`            |
+  | ok                             | rejected                                | `github_identity_unproven`         |
+  | ok                             | locked                                  | `vault_locked`                     |
+  | ok                             | unavailable, malformed or without an id | `vault_unavailable`                |
 
   The allowlist is closed and matched on the decoded path, segment by segment,
   then on the exact query keys and body rules of each entry; the path is
@@ -4186,23 +4252,25 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   vault read 10 s; 15 s from the vault's answer to GitHub's last byte (else
   `github_unreachable`); GitHub's body at most 16 MiB, collected rather than
   piped (else `github_too_large`); each passed header at most 2 KiB. Each call
-  logs `github.api: <id|none> <status|code> <ms>ms`, never an owner, repository,
-  number, branch, query value, body, header value or token, and writes nothing.
-  Pandeck queues its calls FIFO, 8 in flight and 256 waiting (else
-  `queue_full`), bounds each at 20 s (`timeout`), and retries `github_busy`
-  after 250, 500 and 1,000 ms.
+  logs `github.api: <id|none> <status|code> <ms>ms via user|pat|none` (`none`
+  when no credential was chosen), never an owner, repository, number, branch,
+  query value, body, header value or token, and writes nothing. Pandeck queues
+  its calls FIFO, 8 in flight and 256 waiting (else `queue_full`), bounds each
+  at 20 s (`timeout`), and retries `github_busy` after 250, 500 and 1,000 ms.
 
-  | Code                   | When                                                        |
-  | ---------------------- | ----------------------------------------------------------- |
-  | `invalid_params`       | the request's shape, before anything else                   |
-  | `github_not_allowed`   | no allowlist entry matches, before any vault or GitHub call |
-  | `github_busy`          | 8 calls of this client or 32 of the edge in flight          |
-  | `github_not_connected` | the vault holds no GitHub record for the user               |
-  | `github_reconnect`     | the record's sign-in was refused                            |
-  | `vault_locked`         | the vault is locked                                         |
-  | `vault_unavailable`    | any other vault answer, or the vault read's 10 s            |
-  | `github_unreachable`   | no connection to GitHub, or the 15 s bound                  |
-  | `github_too_large`     | GitHub's body over 16 MiB                                   |
+  | Code                       | When                                                        |
+  | -------------------------- | ----------------------------------------------------------- |
+  | `invalid_params`           | the request's shape, before anything else                   |
+  | `github_not_allowed`       | no allowlist entry matches, before any vault or GitHub call |
+  | `github_busy`              | 8 calls of this client or 32 of the edge in flight          |
+  | `github_not_connected`     | the vault holds no GitHub record for the user               |
+  | `github_reconnect`         | the record's sign-in was refused                            |
+  | `github_pat_other_user`    | `credential: "pat"`: the token is another GitHub account's  |
+  | `github_identity_unproven` | `credential: "pat"`: the connection needs reconnecting      |
+  | `vault_locked`             | the vault is locked                                         |
+  | `vault_unavailable`        | any other vault answer, or the vault read's 10 s            |
+  | `github_unreachable`       | no connection to GitHub, or the 15 s bound                  |
+  | `github_too_large`         | GitHub's body over 16 MiB                                   |
 
   These are typed method failures (`GITHUB_API_FAILURES`, each with its fixed
   text), not `GATEWAY_REFUSAL_MARKER` refusals: the edge never makes up a

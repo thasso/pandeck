@@ -289,8 +289,10 @@ export interface ClientListenerOptions {
   /**
    * The edge's `githubPersonalTokens` switch (Task-1566), read once at edge
    * start from the page's config: on, the page may store and check a user's
-   * GitHub personal access token (`userOperations.ts`). Off (the default),
-   * no `github-pat` record is read, written or used.
+   * GitHub personal access token (`userOperations.ts`), the GitHub tools
+   * on `tools.call` and `/mcp` route to it (`gatewayTools/github.ts`) and
+   * `github.api` takes `credential: "pat"` (`githubApi.ts`). Off (the
+   * default), no `github-pat` record is read, written or used.
    */
   githubPersonalTokens?: boolean;
   /**
@@ -736,10 +738,11 @@ export async function startClientListener(
   const checkSignal = (): AbortSignal =>
     AbortSignal.timeout(deps.integrationCheckMs ?? INTEGRATION_CHECK_MS);
 
+  const githubPersonalTokens = options.githubPersonalTokens === true;
   const userOperations = createUserOperations({
     vault: deps.vault,
     atlassianSignIn: options.atlassianSignIn === true,
-    githubPersonalTokens: options.githubPersonalTokens === true,
+    githubPersonalTokens,
     githubEndpoint: deps.githubApiEndpoint,
     now,
     integrations: () => deps.tools?.integrations,
@@ -808,6 +811,22 @@ export async function startClientListener(
       deps.vault
         .integrationGet(client.userId, integration, { signal })
         .catch(() => ({ ok: false, unavailable: true }));
+  /**
+   * A tool caller's credential reads: the user's integration credential,
+   * and with the switch on (Task-1566) their GitHub personal access token
+   * record; with it off the caller has no token read at all.
+   */
+  const toolCredentials = (client: GatewayClient) => ({
+    credential: vaultCredential(client),
+    ...(githubPersonalTokens
+      ? {
+          githubPat: (signal: AbortSignal): Promise<CredentialOutcome> =>
+            deps.vault
+              .integrationGet(client.userId, "github-pat", { signal })
+              .catch(() => ({ ok: false, unavailable: true })),
+        }
+      : {}),
+  });
   /** The edge's tool host, or the fixed refusal. */
   const toolHost = (): EdgeTools["host"] =>
     deps.tools?.host ?? integrationFailure("tools_unavailable");
@@ -839,6 +858,7 @@ export async function startClientListener(
    */
   const githubApi = createGithubApi({
     vault: deps.vault,
+    githubPersonalTokens,
     log,
     endpoint: deps.githubApiEndpoint,
     limits: deps.githubApiLimits,
@@ -999,7 +1019,7 @@ export async function startClientListener(
       };
       const answer = await toolHost().callForClient(name, args, {
         clientId: client.id,
-        credential: vaultCredential(client),
+        ...toolCredentials(client),
         signal,
         ...(context ? { onSettled: (fn) => context.onSettled(fn, drain) } : {}),
       });
@@ -1019,7 +1039,7 @@ export async function startClientListener(
           args,
           {
             clientId: client.id,
-            credential: vaultCredential(client),
+            ...toolCredentials(client),
             signal,
           },
           ...(uploads ? [{ uploads }] : []),
@@ -1050,7 +1070,7 @@ export async function startClientListener(
           request,
           {
             clientId: client.id,
-            credential: vaultCredential(client),
+            ...toolCredentials(client),
             signal,
             ...(scope && context
               ? {
@@ -1275,7 +1295,7 @@ export async function startClientListener(
     }
     tools.handleMcp(req, res, {
       clientId: client.id,
-      credential: vaultCredential(client),
+      ...toolCredentials(client),
     });
   };
 
