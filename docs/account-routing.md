@@ -204,6 +204,15 @@ Evidence rules (a gateway-served account's login evidence follows
   summary call. A failure before it is returned as a structured refusal across
   the Worker and is local; any failure after it, auth included, keeps its
   provider classification.
+- A Claude compaction (retained or standalone) fails, never skips, on any frame
+  an ordinary turn reads as a provider failure (`frameProviderFailure` in
+  `ClaudeSdkSession.ts`: an error `result`, a synthetic assistant `error`, an
+  assistant refusal, `model_refusal_no_fallback`). It keeps the same structured
+  facts (status, refusal category, `model_unavailable` with the executing id) a
+  turn would, so health and model memory follow as for a turn. Only the failure
+  is read; the frame is not replayed into the transcript. Whether the CLI's
+  `/compact` emits the non-result frames is unconfirmed (its native binary is
+  opaque); handling them is defensive.
 - A provider refusing the model itself is evidence about that model on that
   account only, never about the login: `model_unavailable`. Claude's signal is
   structured: the CLI's synthetic assistant `error: "model_not_found"`, or a

@@ -2331,3 +2331,117 @@ for (const ending of ["ends", "throws its wrapper"] as const) {
     session.dispose();
   });
 }
+
+/* ---- a failure stated before a compaction's result is kept (F003) ---- */
+
+/**
+ * Frames an ordinary turn already reads as a provider failure, arriving before
+ * a compaction's generic error result. Whether `/compact` itself emits them is
+ * not observable from outside the CLI; the SDK's message union allows them.
+ */
+const compactSignals = [
+  {
+    name: "a structured cyber refusal",
+    frame: {
+      type: "system",
+      subtype: "model_refusal_no_fallback",
+      api_refusal_category: "cyber",
+      content: "Request declined.",
+      session_id: "provider-window",
+      uuid: "compact-refusal",
+    },
+    output: "Request declined.",
+    expect: { kind: "content_policy", cyberRefusal: true },
+  },
+  {
+    name: "a synthetic assistant model_not_found",
+    frame: {
+      type: "assistant",
+      error: "model_not_found",
+      parent_tool_use_id: null,
+      session_id: "provider-window",
+      uuid: "compact-assistant-error",
+      message: {
+        model: "<synthetic>",
+        content: [{ type: "text", text: "Request failed." }],
+        stop_reason: "stop_sequence",
+      },
+    },
+    output: "Request failed.",
+    expect: {
+      kind: "model_unavailable",
+      unavailableModelId: "claude-opus-5-5",
+    },
+  },
+  {
+    name: "a streamed refusal",
+    frame: {
+      type: "assistant",
+      parent_tool_use_id: null,
+      session_id: "provider-window",
+      uuid: "compact-streamed-refusal",
+      // A concrete model a turn would reconcile to; a compaction must not.
+      message: {
+        model: "claude-haiku-4-5",
+        content: [{ type: "text", text: "I can't summarize this." }],
+        stop_reason: "refusal",
+      },
+    },
+    output: "I can't summarize this.",
+    expect: { kind: "content_policy" },
+  },
+] as const;
+
+for (const path of ["retained", "standalone"] as const)
+  for (const ending of ["ends", "throws its wrapper"] as const)
+    for (const signal of compactSignals)
+      test(`a ${path} /compact keeps ${signal.name} before its error result when the iterator ${ending}`, async () => {
+        const { runCompactForHost } = await import("../hostSlashCommands.ts");
+        const retained =
+          path === "retained" ? await retainedWindow() : undefined;
+        const standalone = retained ? undefined : makeHarness();
+        const session = (retained ?? standalone)!.session;
+        const { finish, completed } = compactEnd(session);
+        const events: string[] = [];
+        session.subscribeAdapterEvents((event) => events.push(event.type));
+        try {
+          const compact = runCompactForHost(session, "");
+          await until(() =>
+            retained
+              ? retained.query.inputs.length === 2
+              : standalone!.queries.length === 1,
+          );
+          const output = (retained?.query ?? standalone!.queries[0]!).output;
+          const modelBefore = session.toRecord().modelId;
+          output.emit(signal.frame as unknown as ClaudeSdkMessage);
+          output.emit({
+            ...(result(`compact-${signal.name}`) as object),
+            is_error: true,
+            result: "Request failed.",
+          } as unknown as ClaudeSdkMessage);
+          if (ending === "ends") output.close();
+          else
+            output.failAfterQueued(
+              new Error(
+                "Claude Code returned an error result: Request failed.",
+              ),
+            );
+          await compact;
+          assert.equal(finish.mock.calls.length, 1);
+          const [, text, isError, failure] = finish.mock.calls[0]!;
+          assert.equal(text, signal.output);
+          assert.equal(isError, true);
+          assert.partialDeepStrictEqual(failure, signal.expect);
+          assert.equal(
+            (failure as { localPolicy?: true })?.localPolicy,
+            undefined,
+          );
+          assert.deepEqual(completed.at(-1)?.failure, failure);
+          // Only the failure is read: the frame reaches no transcript or model.
+          assert.ok(!events.includes("messageDelta"), events.join(", "));
+          assert.equal(session.toRecord().modelId, modelBefore);
+        } finally {
+          if (retained) await disposeRetained(retained);
+          else session.dispose();
+        }
+      });

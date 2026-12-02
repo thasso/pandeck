@@ -1931,6 +1931,8 @@ async function mythosFixture({ refuseQueries = false } = {}) {
   let providerFailure: string | undefined;
   /** Fields the next query's `result` carries: an error answer, ending cleanly. */
   let resultFields: Record<string, unknown> | undefined;
+  /** Frames the next query yields before that `result`. */
+  let leadFrames: readonly Record<string, unknown>[] = [];
   const seam: ClaudeSdkSeam = {
     query(params) {
       queries.push(params);
@@ -1939,6 +1941,8 @@ async function mythosFixture({ refuseQueries = false } = {}) {
       providerFailure = undefined;
       const answer = resultFields;
       resultFields = undefined;
+      const lead = leadFrames;
+      leadFrames = [];
       return {
         async *[Symbol.asyncIterator]() {
           if (failure !== undefined) throw new Error(failure);
@@ -1953,6 +1957,12 @@ async function mythosFixture({ refuseQueries = false } = {}) {
             session_id: providerId,
             uuid: randomUUID(),
           } as ClaudeSdkMessage;
+          for (const frame of lead)
+            yield {
+              session_id: providerId,
+              uuid: randomUUID(),
+              ...frame,
+            } as unknown as ClaudeSdkMessage;
           yield {
             type: "result",
             subtype: "success",
@@ -2027,8 +2037,12 @@ async function mythosFixture({ refuseQueries = false } = {}) {
     failNextQuery: (message: string) => {
       providerFailure = message;
     },
-    answerNextQueryWith: (fields: Record<string, unknown>) => {
+    answerNextQueryWith: (
+      fields: Record<string, unknown>,
+      before: readonly Record<string, unknown>[] = [],
+    ) => {
       resultFields = fields;
+      leadFrames = before;
     },
     toPrivate,
     /** Native history without a provider call: the session resumes this id. */
@@ -2538,6 +2552,46 @@ test("/compact answered with an error result is the provider's failure, with its
     assert.equal(failure?.localPolicy, undefined);
     assert.equal(f.spyHealth.failed.mock.calls.length, 1);
     assert.equal(f.spyHealth.failed.mock.calls[0]?.[0], f.bound);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("/compact the API refused for the model marks it unavailable on the bound account, as a turn does", async () => {
+  const { modelMarkedUnavailable } =
+    await import("./harnesses/modelUnavailability.ts");
+  const f = await mythosFixture();
+  try {
+    await promptRuntimeSessionWithRuntime(sessionRuntime, f.live, "First");
+    // The real account evidence, so the refusal reaches the model memory.
+    f.spyHealth.failed.mockClear();
+    f.spyHealth.failed.mockImplementation(health.reportAccountRunFailure);
+    // The captured refusal shape: a synthetic assistant `model_not_found`,
+    // then a result that restates it generically.
+    f.answerNextQueryWith({ is_error: true, result: "Request failed." }, [
+      {
+        type: "assistant",
+        error: "model_not_found",
+        parent_tool_use_id: null,
+        message: {
+          model: "<synthetic>",
+          content: [{ type: "text", text: "Request failed." }],
+          stop_reason: "stop_sequence",
+        },
+      },
+    ]);
+    const { runCompactForHost } = await import("./hostSlashCommands.ts");
+    await runCompactForHost(f.live, "");
+    assert.equal(f.queries.length, 2, "the compaction asked the provider");
+    assert.equal(f.reports.length, 1);
+    const failure = f.reports[0]?.failure;
+    assert.equal(failure?.kind, "model_unavailable");
+    assert.equal(failure?.localPolicy, undefined);
+    const refused = failure?.unavailableModelId;
+    assert.ok(refused, "the executing model is named");
+    assert.equal(f.spyHealth.failed.mock.calls[0]?.[0], f.bound);
+    assert.equal(modelMarkedUnavailable(f.bound, "claude-sdk", refused), true);
+    assert.equal(modelMarkedUnavailable(f.z, "claude-sdk", refused), false);
   } finally {
     await f.dispose();
   }

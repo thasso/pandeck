@@ -524,6 +524,45 @@ function providerFailureMessage(failure: ProviderFailure): string {
   return failure.text.trim() || `Claude returned an error (${failure.reason}).`;
 }
 
+/**
+ * The provider failure one SDK frame states: an error `result`, a synthetic
+ * assistant `error`, a top-level assistant refusal, or the CLI's
+ * `model_refusal_no_fallback`. Ordinary turns and both compaction paths note
+ * failures only through this, so a frame classifies the same in either.
+ */
+function frameProviderFailure(
+  message: import("./sdkSeam.ts").ClaudeSdkMessage,
+): ProviderFailure | undefined {
+  switch (message.type) {
+    case "result":
+      return resultProviderError(message);
+    case "assistant": {
+      const failure = assistantProviderError(message);
+      const refused = assistantRefused(message);
+      if (failure)
+        return {
+          reason: failure.kind,
+          text: failure.text,
+          ...(refused ? { refusal: {} } : {}),
+        };
+      return refused
+        ? { reason: "refusal", text: assistantText(message), refusal: {} }
+        : undefined;
+    }
+    case "system": {
+      if (message.subtype !== "model_refusal_no_fallback") return undefined;
+      const category = message.api_refusal_category?.trim();
+      return {
+        reason: "refusal",
+        text: message.content ?? "",
+        refusal: category ? { category } : {},
+      };
+    }
+    default:
+      return undefined;
+  }
+}
+
 export interface ClaudeSdkSessionDeps {
   /** Required app-owned projection; the engine never assembles state itself. */
   buildSessionState: HarnessHost["buildSessionState"];
@@ -3530,6 +3569,12 @@ export class ClaudeSdkSession implements LiveSession {
     if (sessionId) this.providerSessionId = sessionId;
     const boundary = compactBoundaryMetadata(message);
     if (boundary) operation.boundary = boundary;
+    // A failure stated before the result (a synthetic assistant error, a
+    // refusal) is noted as a turn notes it; the frame itself is not replayed.
+    if (message.type !== "result") {
+      const failure = frameProviderFailure(message);
+      if (failure) this.noteProviderFailure(failure);
+    }
     if (message.type === "result") {
       this.handleSdkMessage(message);
       if ("result" in message && typeof message.result === "string")
@@ -4180,6 +4225,11 @@ export class ClaudeSdkSession implements LiveSession {
           if (sessionId) this.providerSessionId = sessionId;
           const meta = compactBoundaryMetadata(message);
           if (meta) boundary = meta;
+          if (message.type !== "result") {
+            // Noted as a turn notes it, without replaying the frame.
+            const failure = frameProviderFailure(message);
+            if (failure) this.noteProviderFailure(failure);
+          }
           if (message.type === "result") {
             // Keep session-cumulative usage honest: summarizing costs tokens.
             this.handleSdkMessage(message);
@@ -4558,7 +4608,7 @@ export class ClaudeSdkSession implements LiveSession {
         this.handleUserMessage(message);
         return;
       case "result": {
-        const failure = resultProviderError(message);
+        const failure = frameProviderFailure(message);
         if (failure) this.noteProviderFailure(failure);
         // Read the epoch's TRUE per-model running total (summed from
         // `modelUsage`) — NOT the top-level `result.usage`, which is only the
@@ -4584,12 +4634,8 @@ export class ClaudeSdkSession implements LiveSession {
           // The structured refusal of the open turn; `isTurnTranscriptMessage`
           // keeps a closing epoch's from reaching here while another runs.
           if (this.running && this.liveTurn) {
-            const category = message.api_refusal_category?.trim();
-            this.noteProviderFailure({
-              reason: "refusal",
-              text: message.content ?? "",
-              refusal: category ? { category } : {},
-            });
+            const failure = frameProviderFailure(message);
+            if (failure) this.noteProviderFailure(failure);
           }
           return;
         }
@@ -4939,25 +4985,14 @@ export class ClaudeSdkSession implements LiveSession {
     // CLI never streams. Capture it as the turn's error rather than as turn text:
     // visible text belongs to the live-delta path, and this wording is the only
     // statement of WHICH limit or fault was hit.
-    const failure = assistantProviderError(message);
-    const refused = assistantRefused(message);
-    if (failure) {
-      this.noteProviderFailure({
-        reason: failure.kind,
-        text: failure.text,
-        ...(refused ? { refusal: {} } : {}),
-      });
+    // A refusal the model streamed as ordinary text fails the turn too: its
+    // words are already live, so only the failure is noted.
+    const failure = frameProviderFailure(message);
+    if (failure) this.noteProviderFailure(failure);
+    if (assistantProviderError(message)) {
       this.streamSubIndex += 1;
       return;
     }
-    // A refusal the model streamed as ordinary text still fails the turn: its
-    // words are already live, so only the failure is noted here.
-    if (refused)
-      this.noteProviderFailure({
-        reason: "refusal",
-        text: assistantText(message),
-        refusal: {},
-      });
     // The `command` load's confirmation: a native model answer — neither a
     // recognised provider failure nor the CLI's synthetic sentinel, which can
     // arrive without `error` — to a command that expanded.
