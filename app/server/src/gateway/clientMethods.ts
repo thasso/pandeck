@@ -184,6 +184,18 @@ export const GATEWAY_CLIENT_VERSION = "gateway-client/1.7";
 const CLIENT_VERSION_RE =
   /^gateway-client\/(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 
+/** Whether a peer's handshake `version` speaks gateway client 1.`minor`. */
+export function gatewayClientSpeaks(
+  version: string | undefined,
+  minor: number,
+): boolean {
+  const match = CLIENT_VERSION_RE.exec(version ?? "");
+  return match?.[1] === "1" && Number(match[2]) >= minor;
+}
+
+/** The minor that adds `github.api`'s `credential: "pat"` (Task-1566). */
+export const GITHUB_API_PAT_MINOR = 7;
+
 export const GATEWAY_CLIENT_PROTOCOL: ConnectionProtocol = {
   version: GATEWAY_CLIENT_VERSION,
   compatible: (version) => CLIENT_VERSION_RE.exec(version)?.[1] === "1",

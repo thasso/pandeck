@@ -5,6 +5,10 @@
  * a fake GitHub keyed by allowlist id, and the answer encoded and decoded
  * back. Expected: no request refused, and every allowlist id hit at least
  * once.
+ *
+ * V5 (Task-1566): the edge speaks gateway client 1.7, so a repository the
+ * coverage does not hold, and an unscoped search, go through the same
+ * allowlist with `credential: "pat"`; a covered one never carries the key.
  */
 import { applyPatch, type PullRequestCard } from "@assistant/shared";
 import { afterAll, beforeAll, expect, test, vi } from "vitest";
@@ -77,6 +81,8 @@ const OID_PATH = /\/commits\/([^/]+)\//;
 
 const hits = new Map<string, number>();
 const refusals: string[] = [];
+/** Each admitted request: its repository path and whether it asked for the PAT. */
+const sent: Array<{ id: string; path: string; pat: boolean }> = [];
 const oidPaths: string[] = [];
 let login = "octo-user";
 /** When set, `/user/teams` answers under this login (an account switch). */
@@ -477,6 +483,11 @@ beforeAll(async () => {
           return { ok: false, code: "github_not_allowed" };
         }
         hits.set(match.id, (hits.get(match.id) ?? 0) + 1);
+        sent.push({
+          id: match.id,
+          path: match.path,
+          pat: decoded.credential === "pat",
+        });
         const [status, body, headers = {}] = github(match, decoded.body?.value);
         return {
           ok: true,
@@ -494,7 +505,7 @@ beforeAll(async () => {
     },
     { limits: { refreshMs: 1e9, disconnectedRefreshMs: 1e9 } },
   );
-  handle.connected();
+  handle.connected(true);
   // The coverage read: an `all` installation and a `selected` one, each listed
   // over two pages.
   await vi.waitFor(() => {
@@ -924,6 +935,61 @@ test("F005: teams answered under another login are not kept for the asked one", 
   await hosted.listOpenPullRequests();
   expect(hits.get("user.teams")).toBe(before + 2);
   login = "octo-user";
+});
+
+// --- V5: the gateway's personal access token (1.7) ---------------------------
+
+test("V5: a covered repository's requests never carry the key; an uncovered one's and an unscoped search's always do", async () => {
+  sent.length = 0;
+  const covered = githubConfigForRepo("acme", "web")!;
+  const uncovered = githubConfigForRepo("gamma", "app")!;
+  expect("gateway" in covered && covered.credential).toBe(undefined);
+  expect("gateway" in uncovered && uncovered.credential).toBe("pat");
+  const issues = await resolveGithubLinkedIssues(githubConfigForRepo, [
+    "acme/web#5",
+    "gamma/app#5",
+  ]);
+  expect(issues.map((issue) => issue.ref).sort()).toEqual([
+    "acme/web#5",
+    "gamma/app#5",
+  ]);
+  const { errors } = await searchTickets(
+    { q: "flaky", jiraProjects: [], repos: [] },
+    null,
+    { forRepo: githubConfigForRepo, unscoped: githubConfigForUnscopedSearch() },
+  );
+  expect(errors).toEqual([]);
+  expect(sent.length).toBeGreaterThan(2);
+  for (const request of sent)
+    expect([request.path, request.pat]).toEqual([
+      request.path,
+      !request.path.startsWith("/repos/acme/"),
+    ]);
+  expect(sent.some((r) => r.id === "search.issues" && r.pat)).toBe(true);
+});
+
+test("V5: the watch tool on an uncovered repository goes through the PAT config", async () => {
+  sent.length = 0;
+  const result = await githubWatchPullRequestChecksTool.execute(
+    { repo: "gamma/app", number: 7 },
+    {
+      toolCallId: "call",
+      session: {
+        sessionId: "watch-pat",
+        harness: "pi",
+        agentType: "assistant",
+      },
+      signal: new AbortController().signal,
+    },
+  );
+  const text = result.content
+    .map((part) => ("text" in part ? part.text : ""))
+    .join("");
+  expect(text).toContain('"state"');
+  expect(sent.length).toBeGreaterThan(0);
+  expect(
+    sent.every((r) => r.pat && r.path.startsWith("/repos/gamma/app")),
+  ).toBe(true);
 });
 
 // --- the verdict ------------------------------------------------------------

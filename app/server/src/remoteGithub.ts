@@ -19,6 +19,15 @@
  *   GitHub is not connected, reads run every 60 s. An installation removed
  *   between the two reads (a 404) keeps the coverage and earns exactly one
  *   immediate re-read.
+ * - **Personal access token (1.7, Task-1566).** A second config,
+ *   `githubGatewayPatConfig()`, sends every request with `credential:
+ *   "pat"` on the same transport and queue, and keeps its own login, so its
+ *   principal (`gateway-pat:<login>`) never mixes with the user config's.
+ *   The client link says on every connect whether the edge speaks 1.7; an
+ *   edge known to be older gets no such config, and the link never sends it
+ *   the key. Before the first connect the version is unknown, the config
+ *   exists, and its calls fail as the link is not connected; this server's
+ *   own token never serves that work in client mode.
  *
  * Refusal texts are fixed here; the gateway's own text never shows.
  */
@@ -36,8 +45,10 @@ export type RemoteGithubResult =
   | { ok: true; answer: GithubGatewayAnswer }
   /**
    * The edge's failure code, `unknown_method` from an edge before 1.6,
-   * `gateway_unavailable` when the link could not make the call or read its
-   * answer, or `aborted` once the call's signal fired.
+   * `pat_unsupported` for a `credential: "pat"` request the link did not
+   * send because the edge is older than 1.7, `gateway_unavailable` when the
+   * link could not make the call or read its answer, or `aborted` once the
+   * call's signal fired.
    */
   | { ok: false; code: string };
 
@@ -96,6 +107,12 @@ const FAILURES = {
     "Too many GitHub requests through the gateway at once; try again.",
   github_unreachable: "The gateway could not reach GitHub; try again.",
   github_too_large: "GitHub's answer is too large for the gateway to forward.",
+  github_pat_other_user:
+    "The personal access token on the gateway belongs to another GitHub account than your GitHub connection; replace or remove it on the gateway page.",
+  github_identity_unproven:
+    "Your GitHub connection on the gateway needs to be connected again before its personal access token can be used; reconnect or remove GitHub on the gateway page.",
+  pat_unsupported:
+    "The gateway does not forward GitHub requests with its personal access token; update the gateway.",
   unknown_method:
     "The gateway does not forward GitHub requests; update the gateway.",
   gateway_unavailable:
@@ -147,6 +164,14 @@ interface Installed {
   onCoverageChanged: () => void;
   config: GithubGatewayConfig;
   login: string | null;
+  /** The personal access token config (`credential: "pat"`). */
+  patConfig: GithubGatewayConfig;
+  patLogin: string | null;
+  /**
+   * Whether the edge of the latest connect speaks 1.7; undefined before the
+   * first connect.
+   */
+  patSupported: boolean | undefined;
   coverage: Coverage | null;
   /** Cleared because GitHub is not connected at the gateway: 60 s reads. */
   disconnected: boolean;
@@ -164,8 +189,11 @@ let installed: Installed | undefined;
 
 /** Starts or restarts the port's reads; ends it on uninstall. */
 export interface RemoteGithubHandle {
-  /** The link (re)connected: read the coverage now. */
-  connected(): void;
+  /**
+   * The link (re)connected: read the coverage now. `patSupported` says
+   * whether this edge speaks gateway client 1.7 (`credential: "pat"`).
+   */
+  connected(patSupported: boolean): void;
   uninstall(): void;
 }
 
@@ -186,6 +214,9 @@ export function installRemoteGithub(
     onCoverageChanged: options.onCoverageChanged ?? (() => {}),
     config: undefined as unknown as GithubGatewayConfig,
     login: null,
+    patConfig: undefined as unknown as GithubGatewayConfig,
+    patLogin: null,
+    patSupported: undefined,
     coverage: null,
     disconnected: false,
     outdated: false,
@@ -204,11 +235,23 @@ export function installRemoteGithub(
       send: (request, signal) => send(state, request, signal),
     },
   };
+  state.patConfig = {
+    apiBaseUrl: GITHUB_API_BASE,
+    credential: "pat",
+    gateway: {
+      get login() {
+        return state.patLogin;
+      },
+      send: (request, signal) =>
+        send(state, { ...request, credential: "pat" }, signal),
+    },
+  };
   installed = state;
   return {
-    connected() {
+    connected(patSupported) {
       if (installed !== state) return;
       state.outdated = false;
+      state.patSupported = patSupported;
       startRead(state, false);
     },
     uninstall() {
@@ -249,6 +292,18 @@ export function githubGatewayConfigIfCovering(): GithubGatewayConfig | null {
     : null;
 }
 
+/**
+ * The gateway's personal access token config (1.7) for a repository the
+ * coverage does not hold and for unscoped searches; null outside client
+ * mode, and for an edge known to be older than 1.7 or without `github.api`.
+ */
+export function githubGatewayPatConfig(): GithubGatewayConfig | null {
+  const state = installed;
+  return state && state.patSupported !== false && !state.outdated
+    ? state.patConfig
+    : null;
+}
+
 /** What Settings shows: null outside client mode, `[]` when nothing is covered. */
 export function githubGatewayCoverage(): GatewayCoverageEntry[] | null {
   if (!installed) return null;
@@ -271,7 +326,8 @@ async function send(
     for (let attempt = 0; ; attempt += 1) {
       const result = await callOnce(state, request, stopped, signal);
       if (result.ok) {
-        state.login = result.answer.login;
+        if (request.credential === "pat") state.patLogin = result.answer.login;
+        else state.login = result.answer.login;
         return result.answer;
       }
       const code = failureOf(result.code);
@@ -320,6 +376,9 @@ function failed(state: Installed, code: GithubGatewayFailure): void {
     voidRead(state);
     clearCoverage(state);
     schedule(state);
+  } else if (code === "pat_unsupported") {
+    // The link found this edge older than 1.7 (a connect raced the call).
+    state.patSupported = false;
   } else if (code === "unknown_method") {
     state.outdated = true;
     voidRead(state);

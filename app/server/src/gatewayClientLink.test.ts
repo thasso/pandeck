@@ -528,8 +528,14 @@ type StubHandler = (
   signal: AbortSignal,
 ) => Promise<{ json?: unknown }>;
 
-/** A stub edge on a Unix socket: hello, accounts and reconcile, plus `handlers`. */
-async function stubEdge(handlers: Record<string, StubHandler>): Promise<{
+/**
+ * A stub edge on a Unix socket: hello, accounts and reconcile, plus
+ * `handlers`; its handshake names `version` (default: this side's).
+ */
+async function stubEdge(
+  handlers: Record<string, StubHandler>,
+  version?: string,
+): Promise<{
   socketPath: string;
   connections: InstanceType<typeof WorkerConnection>[];
 }> {
@@ -539,7 +545,9 @@ async function stubEdge(handlers: Record<string, StubHandler>): Promise<{
   const server = net.createServer((socket) => {
     connections.push(
       new WorkerConnection(socketEndpoint(socket), {
-        protocol: GATEWAY_CLIENT_PROTOCOL,
+        protocol: version
+          ? { ...GATEWAY_CLIENT_PROTOCOL, version }
+          : GATEWAY_CLIENT_PROTOCOL,
         handshake: { role: "server", admit: () => undefined },
         handlers: {
           [CLIENT_METHODS.hello]: () =>
@@ -1355,4 +1363,63 @@ test("the upload methods: exact requests, the chunk as the one bytes stream, ref
   assert.equal(failed, false);
   await vi.advanceTimersByTimeAsync(1);
   await assert.rejects(silent);
+});
+
+test("github.api with credential pat: sent to a 1.7 edge; never to a 1.6 edge, whose link gets no PAT config (Task-1566 V5)", async () => {
+  const { githubGatewayPatConfig } = await import("./remoteGithub.ts");
+  const { githubRequest } = await import("./githubClient.ts");
+  const { encodeGithubApiAnswer } = await import("./gateway/clientMethods.ts");
+  for (const version of ["gateway-client/1.7", "gateway-client/1.6"]) {
+    const seen: Array<{ path: unknown; credential: unknown }> = [];
+    const edge = await stubEdge(
+      {
+        [CLIENT_METHODS.githubApi]: (payload) => {
+          const request = payload.json as Record<string, unknown>;
+          seen.push({ path: request.path, credential: request.credential });
+          return Promise.resolve(
+            encodeGithubApiAnswer({
+              status: 200,
+              headers: {},
+              body:
+                request.path === "/user/installations"
+                  ? JSON.stringify({ installations: [] })
+                  : "{}",
+              login: "octo-user",
+            }),
+          );
+        },
+      },
+      version,
+    );
+    const link = linkTo(edge.socketPath);
+    // Before the first connect the edge's version is unknown.
+    const early = githubGatewayPatConfig();
+    assert.ok(early);
+    assert.equal(await link.ready, true);
+    await vi.waitFor(() =>
+      assert.ok(seen.some((r) => r.path === "/user/installations")),
+    );
+    if (version.endsWith("1.7")) {
+      const pat = githubGatewayPatConfig();
+      assert.ok(pat);
+      await githubRequest(pat, "GET", "/repos/gamma/web");
+      assert.deepEqual(seen.at(-1), {
+        path: "/repos/gamma/web",
+        credential: "pat",
+      });
+    } else {
+      assert.equal(githubGatewayPatConfig(), null);
+      // A config taken before the connect is refused by the link itself.
+      await assert.rejects(
+        githubRequest(early, "GET", "/repos/gamma/web"),
+        /does not forward GitHub requests with its personal access token/,
+      );
+      assert.ok(!seen.some((r) => r.path === "/repos/gamma/web"));
+    }
+    assert.ok(
+      seen.every((r) => r.credential === undefined || version.endsWith("1.7")),
+    );
+    await link.close();
+    open.splice(open.indexOf(link), 1);
+  }
 });

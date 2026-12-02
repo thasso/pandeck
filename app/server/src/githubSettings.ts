@@ -29,6 +29,7 @@ import {
   githubGatewayConfigFor,
   githubGatewayConfigIfCovering,
   githubGatewayCoverage,
+  githubGatewayPatConfig,
 } from "./remoteGithub.ts";
 import { deadlineSignal } from "./httpRetry.ts";
 
@@ -119,22 +120,34 @@ export function getGithubConfigIfAvailable(): GithubTokenConfig | null {
 /**
  * The config for `owner/repo`'s pull requests, CI, issues and ticket search:
  * in client mode the gateway's for a repository its GitHub App installation
- * covers (`remoteGithub.ts`), never falling back to the PAT; else the PAT
- * when enabled and configured; else null.
+ * covers (`remoteGithub.ts`), never falling back to the PAT; any other
+ * repository through the gateway's personal access token config (an edge of
+ * gateway client 1.7, Task-1566), never this server's token; else (server
+ * mode, or an older edge) the Settings PAT when enabled and configured;
+ * else null.
  */
 export function githubConfigForRepo(
   owner: string,
   repo: string,
 ): GithubApiConfig | null {
-  return githubGatewayConfigFor(owner, repo) ?? getGithubConfigIfAvailable();
+  return (
+    githubGatewayConfigFor(owner, repo) ??
+    githubGatewayPatConfig() ??
+    getGithubConfigIfAvailable()
+  );
 }
 
 /**
  * The config for a GitHub search scoped to no repository (`involves:@me`):
- * the PAT when configured, else the gateway when it covers anything.
+ * in client mode the gateway's personal access token config (1.7); else the
+ * Settings PAT when configured, else the gateway when it covers anything.
  */
 export function githubConfigForUnscopedSearch(): GithubApiConfig | null {
-  return getGithubConfigIfAvailable() ?? githubGatewayConfigIfCovering();
+  return (
+    githubGatewayPatConfig() ??
+    getGithubConfigIfAvailable() ??
+    githubGatewayConfigIfCovering()
+  );
 }
 
 /** Full GitHub config for tools. Throws a Settings hint when disabled or missing the token. */

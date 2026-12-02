@@ -30,9 +30,12 @@ Differences from the local tools:
 
 `github_watch_pull_request_checks` and `github_get_ref_checks` stay in Pandeck:
 on a repository the gateway's GitHub App covers they go through the gateway's
-`github.api` forwarder (`docs/pull-requests.md`), on any other the token below.
-The token also still serves pull-request work on uncovered repositories and the
-GitHub write tools.
+`github.api` forwarder (`docs/pull-requests.md`) with the user's connection; on
+any other, with an edge of `gateway-client/1.7`, through the same forwarder with
+the personal access token stored on the gateway page (Task-1566). Pull-request
+work on uncovered repositories and unscoped ticket search go the same way. The
+token below then serves only the GitHub write tools, container pulls and package
+pulls; with an older edge it still serves the uncovered work too.
 
 **Known gap:** a private repository outside the GitHub App's selection is
 unreachable in client mode, both through the read tools and by clone, because

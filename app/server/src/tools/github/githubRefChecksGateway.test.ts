@@ -4,8 +4,10 @@
  * on the wire and matched by the REAL edge allowlist (`matchGithubApi`); a
  * ref that is not a commit id is resolved to one by a `graphql.query` on
  * every read, so the checks paths carry the 40-hex oid the allowlist takes
- * and a branch wait follows new pushes. An uncovered repository keeps the
- * PAT path.
+ * and a branch wait follows new pushes. With an edge before gateway client
+ * 1.7 an uncovered repository keeps the PAT path; with a 1.7 edge it goes
+ * through the gateway with `credential: "pat"` (Task-1566 V5), never this
+ * server's token.
  */
 import { readFileSync } from "node:fs";
 import {
@@ -56,6 +58,7 @@ let edgeRequests: Array<{
   id: string;
   path: string;
   variables?: Record<string, unknown>;
+  credential?: "pat";
 }> = [];
 const refusals: string[] = [];
 
@@ -150,6 +153,7 @@ beforeAll(async () => {
           ...(match.id === "graphql.query"
             ? { variables: value?.variables ?? {} }
             : {}),
+          ...(decoded.credential ? { credential: decoded.credential } : {}),
         });
         const [status, answer] = github(match, decoded.body?.value);
         return {
@@ -167,7 +171,8 @@ beforeAll(async () => {
     },
     { limits: { refreshMs: 1e9, disconnectedRefreshMs: 1e9 } },
   );
-  handle.connected();
+  // An edge before 1.7 (PR5's routing) unless a test says otherwise.
+  handle.connected(false);
   await vi.waitFor(() => {
     if (!githubGatewayConfigFor("acme", "web"))
       throw new Error("the coverage read has not completed");
@@ -391,6 +396,40 @@ test("an uncovered repository without a PAT gets the Settings hint", async () =>
     "Missing GitHub token. Add a personal access token in Settings → GitHub.",
   );
   expect(edgeRequests).toEqual([]);
+});
+
+test('V5, 1.7 edge: an uncovered repository goes through the gateway with credential "pat", never this server\'s token', async () => {
+  updateGithubSettings({ token: FAKE_PAT });
+  handle.connected(true);
+  try {
+    // The connect's coverage read, before the call under test.
+    await vi.waitFor(() =>
+      expect(edgeRequests.map((r) => r.id)).toContain("user.installations"),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    edgeRequests = [];
+    checksOf.set(OID_X, "success");
+    const payload = await refChecks({ repo: "other/app", ref: "main" });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(edgeRequests.map((r) => [r.id, r.credential ?? "user"])).toEqual([
+      ["graphql.query", "pat"],
+      ["checks.runs", "pat"],
+      ["checks.status", "pat"],
+    ]);
+    expect(checksPaths()).toEqual([
+      `/repos/other/app/commits/${OID_X}/check-runs`,
+      `/repos/other/app/commits/${OID_X}/status`,
+    ]);
+    expect(payload).toMatchObject({ repo: "other/app", state: "success" });
+    // A covered repository keeps the user config.
+    edgeRequests = [];
+    await refChecks({ repo: "acme/web", ref: OID_X });
+    expect(edgeRequests.every((r) => r.credential === undefined)).toBe(true);
+    expect(edgeRequests.length).toBe(2);
+  } finally {
+    updateGithubSettings({ clearToken: true });
+    handle.connected(false);
+  }
 });
 
 // A refused request also fails its own test (the tool throws the forwarder's

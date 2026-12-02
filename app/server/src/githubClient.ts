@@ -12,7 +12,11 @@ import {
  * In client mode a repository the gateway's GitHub App installation covers
  * goes through the gateway instead (Task-1448, `remoteGithub.ts`): the config
  * carries a {@link GithubGatewayTransport}, this server holds no token, and
- * the edge adds the user's own one to an allowlisted request.
+ * the edge adds the user's own one to an allowlisted request. Any other
+ * repository, and an unscoped search, goes through the gateway with
+ * `credential: "pat"` (gateway client 1.7, Task-1566): the edge sends the
+ * personal access token stored there, when its owner is proven to be the
+ * user's GitHub connection, else the user's own token or a refusal.
  */
 export type GithubApiConfig = GithubTokenConfig | GithubGatewayConfig;
 
@@ -36,6 +40,12 @@ export interface GithubGatewayConfig {
   gateway: GithubGatewayTransport;
   /** Always {@link GITHUB_API_BASE}: the edge forwards only there. */
   apiBaseUrl: string;
+  /**
+   * The gateway's personal access token config (1.7, Task-1566): its
+   * transport sends every request with `credential: "pat"`, and its
+   * principal is `gateway-pat:<login>`, never the user config's.
+   */
+  credential?: "pat";
 }
 
 /** One `github.api` request: a path relative to the API root. */
@@ -45,6 +55,8 @@ export interface GithubGatewayRequest {
   query: Record<string, string>;
   body?: unknown;
   ifNoneMatch?: string;
+  /** 1.7: the edge's personal access token route; only that config sets it. */
+  credential?: "pat";
 }
 
 /** GitHub's answer as the edge passes it on, under the user's login. */
@@ -71,11 +83,13 @@ export interface GithubGatewayTransport {
 
 /**
  * Who a config's requests are made as, for the state keyed by it (ETag cache,
- * rate map, viewer teams): the token itself, or `gateway:<login>`, so two
- * logins never share an entry.
+ * rate map, viewer teams): the token itself, or `gateway:<login>` (the
+ * gateway's personal access token config: `gateway-pat:<login>`), so two
+ * logins or two gateway credentials never share an entry.
  */
 export function githubPrincipal(config: GithubApiConfig): string {
-  if (!("token" in config)) return gatewayPrincipal(config.gateway.login);
+  if (!("token" in config))
+    return gatewayPrincipal(config, config.gateway.login);
   return config.stateless ? STATELESS_PRINCIPAL : config.token;
 }
 
@@ -130,8 +144,12 @@ export class GithubOriginRefusal extends Error {
   }
 }
 
-function gatewayPrincipal(login: string | null): string {
-  return `gateway:${login?.toLowerCase() ?? ""}`;
+function gatewayPrincipal(
+  config: GithubGatewayConfig,
+  login: string | null,
+): string {
+  const prefix = config.credential === "pat" ? "gateway-pat" : "gateway";
+  return `${prefix}:${login?.toLowerCase() ?? ""}`;
 }
 
 export const GITHUB_API_BASE = "https://api.github.com";
@@ -512,7 +530,7 @@ async function sendThroughGateway(
     query,
     ...(options.body !== undefined ? { body: options.body } : {}),
   };
-  const asked = gatewayPrincipal(config.gateway.login);
+  const asked = gatewayPrincipal(config, config.gateway.login);
   const cacheKey = cacheKeyOf(asked);
   let cached = cacheKey ? conditionalCache.get(cacheKey) : undefined;
   let answer = await config.gateway.send(
@@ -521,7 +539,7 @@ async function sendThroughGateway(
   );
   if (
     answer.status === 304 &&
-    (!cached || gatewayPrincipal(answer.login) !== asked)
+    (!cached || gatewayPrincipal(config, answer.login) !== asked)
   ) {
     cached = undefined;
     answer = await config.gateway.send(request, options.signal);
@@ -532,7 +550,7 @@ async function sendThroughGateway(
     header: (name) =>
       Object.hasOwn(headers, name) ? (headers[name] ?? null) : null,
     text: answer.body,
-    principal: gatewayPrincipal(answer.login),
+    principal: gatewayPrincipal(config, answer.login),
     cached,
   };
 }

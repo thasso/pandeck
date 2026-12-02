@@ -3656,7 +3656,12 @@ function Context7Section({
 function githubGatewayCoverageSentence(
   coverage: GithubGatewayCoverage[],
 ): string {
-  if (coverage.length === 0) return "GitHub is not connected at the gateway.";
+  // Task-1566: in client mode the local token no longer serves pull-request
+  // work; the gateway's personal access token does, where the App does not.
+  const rest =
+    "the personal access token stored at the gateway serves pull-request work on other repositories and unscoped ticket search; the token below serves only the GitHub write tools, container pulls and package pulls.";
+  if (coverage.length === 0)
+    return `GitHub is not connected at the gateway; ${rest}`;
   const owners = coverage.map(({ owner, repositories }) =>
     repositories === "all"
       ? `all ${owner} repositories`
@@ -3666,7 +3671,7 @@ function githubGatewayCoverageSentence(
     owners.length === 1
       ? owners[0]
       : `${owners.slice(0, -1).join(", ")} and ${owners.at(-1)}`;
-  return `Pull requests, merges, CI watches, ref checks and ticket search for ${scope} use the gateway's GitHub connection, as do the GitHub read tools for any repository; the token below serves pull-request work on other repositories and the GitHub write tools.`;
+  return `Pull requests, merges, CI watches, ref checks and ticket search for ${scope} use the gateway's GitHub connection, as do the GitHub read tools for any repository; ${rest}`;
 }
 
 function GithubSection({
