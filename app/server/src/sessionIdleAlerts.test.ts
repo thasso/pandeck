@@ -334,3 +334,54 @@ test("flush does not wait past its timeout for a stuck push service", async () =
   await flushed;
   assert.equal(done, true);
 });
+
+// Review C5: shutdown must not report a chain finished while it still works.
+test("flush drops a chain that resumes on boot instead of calling it finished", async () => {
+  const { world, gate } = setup();
+  run(gate, world, alert("Turn finished"));
+  // An approved mutation is executing when shutdown starts.
+  world.autoApprovalExecuting = true;
+  const flushed = gate.flush(15_000);
+  await advance(2_000);
+  assert.deepEqual(titles(world), []);
+  // It settles; its outcome is a durable handoff the restart delivers.
+  world.autoApprovalExecuting = false;
+  world.deliveryOwed = true;
+  await advance(1_000);
+  await flushed;
+  assert.deepEqual(titles(world), []);
+  assert.equal(gate.holds("s1"), false);
+});
+
+test("flush never sends while an approval is still executing at the deadline", async () => {
+  const { world, gate } = setup();
+  run(gate, world, alert("Turn finished"));
+  world.autoApprovalExecuting = true;
+  const flushed = gate.flush(15_000);
+  await advance(15_000);
+  await flushed;
+  assert.deepEqual(titles(world), []);
+});
+
+test("flush waits for awaited background work the drain lets finish", async () => {
+  const { world, gate } = setup();
+  world.background = [{ label: "pnpm test" }];
+  run(gate, world, alert("Turn finished"));
+  const flushed = gate.flush(15_000);
+  await advance(5_000);
+  assert.deepEqual(titles(world), []);
+  world.background = []; // finished within the drain's natural grace
+  await advance(500);
+  await flushed;
+  assert.deepEqual(titles(world), ["Turn finished"]);
+});
+
+test("flush announces background work still active at the deadline as waiting", async () => {
+  const { world, gate } = setup();
+  world.background = [{ label: "pnpm test" }];
+  run(gate, world, alert("Turn finished"));
+  const flushed = gate.flush(15_000);
+  await advance(15_000);
+  await flushed;
+  assert.deepEqual(titles(world), ["Waiting on background work"]);
+});

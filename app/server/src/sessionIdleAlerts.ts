@@ -19,8 +19,9 @@
  * - The chain carries one alert; a failure in it is never downgraded.
  * - A session someone is looking at in a visible, focused window drops its
  *   alert: they saw it. So do a Stop, deletion, and a block alert.
- * - Shutdown and reload flush held alerts (`flush`): restart resumes nothing,
- *   so the chain is over and the result must not vanish with the process.
+ * - Shutdown and reload flush held alerts (`flush`): a chain that resumes on
+ *   boot is dropped (its resumed turn alerts), one parked on background work
+ *   waits for the background drain, and a settled one goes out before exit.
  *
  * Only the turn-result alert is gated. Block alerts stay immediate.
  */
@@ -28,6 +29,8 @@ import type { AgentStopReason } from "@assistant/shared/session";
 import type { AppWebPushNotification } from "./webPush.ts";
 
 export const IDLE_ALERT_GRACE_MS = 5_000;
+/** How often a shutdown flush re-checks chains it is waiting on. */
+const FLUSH_POLL_MS = 250;
 
 /** One awaited background item still running for the session. */
 export interface AwaitedBackgroundWork {
@@ -220,22 +223,56 @@ export function createIdleAlertGate(host: IdleAlertHost, clock = systemClock) {
       drop(sessionId);
     },
     /**
-     * Reload or shutdown: nothing resumes after a restart, so every held chain
-     * is over. Send what is still wanted, bounded so a slow push service cannot
-     * hold the exit.
+     * Reload or shutdown. A held chain goes one of three ways:
+     *
+     * - It RESUMES after the restart: owed delivery and auto-approvals are
+     *   durable rows delivered on boot, and that turn earns its own alert. The
+     *   held one is dropped, never sent as "finished" for work still going.
+     *   An executing auto-approval is waited out first, within the timeout.
+     * - It is parked on awaited background work, which the background drain
+     *   (running beside this one) lets finish or stops, and which does NOT
+     *   wake the session after a restart. Wait for that drain, then send; work
+     *   still active at the timeout is announced as still waiting.
+     * - It is settled: send it now.
+     *
+     * Bounded, so neither a stuck drain nor a slow push service holds the exit.
      */
     async flush(timeoutMs: number): Promise<void> {
-      const entries = [...pending];
-      for (const [, entry] of entries) disarm(entry);
-      pending.clear();
-      const sends = entries
-        .filter(([id]) => host.exists(id) && !host.attended(id))
-        .map(([, entry]) => host.send(entry.notification).catch(warn));
+      const deadline = clock.now() + timeoutMs;
+      for (const entry of pending.values()) disarm(entry);
+      const sleep = (ms: number) =>
+        new Promise<void>((resolve) => {
+          clock.setTimeout(resolve, ms);
+        });
+      const unsettled = () =>
+        [...pending.keys()].some(
+          (id) =>
+            hardBusy(id) ||
+            (!softBusy(id) && host.awaitedBackgroundWork(id).length > 0),
+        );
+      while (clock.now() < deadline && unsettled())
+        await sleep(Math.min(FLUSH_POLL_MS, deadline - clock.now()));
+      const sends: Promise<void>[] = [];
+      for (const [id, entry] of [...pending]) {
+        pending.delete(id);
+        disarm(entry);
+        if (hardBusy(id) || softBusy(id)) continue;
+        if (!host.exists(id) || host.attended(id)) continue;
+        const waitingOn = host.awaitedBackgroundWork(id)[0];
+        sends.push(
+          host
+            .send(
+              waitingOn ? entry.waiting(waitingOn.label) : entry.notification,
+            )
+            .catch(warn),
+        );
+      }
+      const left = Math.max(0, deadline - clock.now());
       let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
         Promise.all(sends),
         new Promise<void>((resolve) => {
-          timer = clock.setTimeout(resolve, timeoutMs);
+          timer = clock.setTimeout(resolve, left);
         }),
       ]);
       if (timer !== undefined) clock.clearTimeout(timer);

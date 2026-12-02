@@ -64,8 +64,14 @@ holds that alert and decides WHEN it goes out:
   completed), by an aborted run, by the session's deletion, and by a block alert
   for the same session: one wait, one alert.
 - Reload and graceful shutdown flush held alerts through a lifecycle drain
-  participant, bounded at 5 seconds: restart resumes nothing, so the chain is
-  over and its result must not vanish with the process.
+  participant, bounded at 15 seconds (past the background drain's 10-second
+  natural-completion grace). A chain that resumes after the restart (owed
+  delivery and auto-approval outcomes are durable and delivered on boot) is
+  dropped, after waiting out an executing auto-approval; the resumed turn earns
+  its own alert. A chain parked on awaited background work, which does not wake
+  the session after a restart, waits for that drain and then alerts, as
+  **Waiting on background work** if the work is still active at the deadline. A
+  settled chain alerts at once.
 
 Block alerts are never gated: they are the reason to interrupt. CI-conclusion
 alerts are skipped while the owning session is busy by the same measure

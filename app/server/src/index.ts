@@ -394,8 +394,12 @@ const AUTH_TOKEN = resolveAuthToken();
 const portForwardGrants = new PortForwardGrantStore();
 
 const shutdownGraceEnv = Number(process.env.ASSISTANT_SHUTDOWN_GRACE_MS);
-/** How long shutdown waits for held alerts to reach the push services. */
-const IDLE_ALERT_FLUSH_TIMEOUT_MS = 5_000;
+/**
+ * How long shutdown spends on held alerts: past the background drain's natural
+ * completion grace, so a chain parked on that work sees how it ended, plus
+ * time for the push services.
+ */
+const IDLE_ALERT_FLUSH_TIMEOUT_MS = 15_000;
 const GRACEFUL_SHUTDOWN_TIMEOUT_MS =
   Number.isFinite(shutdownGraceEnv) && shutdownGraceEnv > 0
     ? shutdownGraceEnv
