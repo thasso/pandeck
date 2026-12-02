@@ -1,8 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { WebPushSubscriptionInput } from "@assistant/shared";
 import { DATA_DIR } from "./config.ts";
-import { createPrivateJsonFile } from "./privateJsonFile.ts";
+import { createPrivateJsonFile, readTextIfPresent } from "./privateJsonFile.ts";
 
 const STORE_VERSION = 1;
 const WEB_PUSH_DIR = join(DATA_DIR, "web-push");
@@ -126,10 +125,11 @@ function normalizeVapidKeys(value: unknown): StoredVapidKeys {
 export function getOrCreateVapidKeys(
   generate: () => StoredVapidKeys,
 ): StoredVapidKeys {
-  if (existsSync(VAPID_PATH))
-    return normalizeVapidKeys(
-      JSON.parse(readFileSync(VAPID_PATH, "utf8")) as unknown,
-    );
+  // Only a missing file mints new keys: replacing keys that were merely
+  // unreadable would orphan every subscription signed with them.
+  const text = readTextIfPresent(VAPID_PATH);
+  if (text !== undefined)
+    return normalizeVapidKeys(JSON.parse(text) as unknown);
   const keys = normalizeVapidKeys(generate());
   vapidFile.write(keys);
   return keys;
@@ -157,9 +157,9 @@ function normalizeStoredSubscription(
 }
 
 function readSubscriptionsFile(): StoredSubscriptionsFile {
-  if (!existsSync(SUBSCRIPTIONS_PATH))
-    return { version: STORE_VERSION, subscriptions: [] };
-  const parsed = JSON.parse(readFileSync(SUBSCRIPTIONS_PATH, "utf8")) as {
+  const text = readTextIfPresent(SUBSCRIPTIONS_PATH);
+  if (text === undefined) return { version: STORE_VERSION, subscriptions: [] };
+  const parsed = JSON.parse(text) as {
     version?: unknown;
     subscriptions?: unknown;
   };

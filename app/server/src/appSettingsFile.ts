@@ -1,14 +1,9 @@
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { AppSettings } from "@assistant/shared";
 import { DATA_DIR } from "./config.ts";
 import { fileReadErrorText } from "./errors.ts";
+import { readTextIfPresent } from "./privateJsonFile.ts";
 
 /**
  * User-editable settings are live runtime state, so they live under `DATA_DIR`
@@ -22,13 +17,16 @@ import { fileReadErrorText } from "./errors.ts";
  */
 export const APP_SETTINGS_PATH = join(DATA_DIR, "settings", "app.json");
 
-/** Read the persisted settings; empty object if the file is absent. */
+/**
+ * Read the persisted settings; empty object only if the file does not exist.
+ * An unreadable file throws rather than reading as absent, so a later save
+ * cannot replace settings that were merely inaccessible.
+ */
 export function readStoredAppSettings(): Partial<AppSettings> {
-  if (!existsSync(APP_SETTINGS_PATH)) return {};
   try {
-    const parsed = JSON.parse(
-      readFileSync(APP_SETTINGS_PATH, "utf8"),
-    ) as Partial<AppSettings>;
+    const text = readTextIfPresent(APP_SETTINGS_PATH);
+    if (text === undefined) return {};
+    const parsed = JSON.parse(text) as Partial<AppSettings>;
     return parsed ?? {};
   } catch (err) {
     throw new Error(

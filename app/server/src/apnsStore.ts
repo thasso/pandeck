@@ -7,11 +7,10 @@
  * imposes — a signing key we cannot generate for ourselves (unlike VAPID), and a
  * token that is only valid against ONE of Apple's two hosts.
  */
-import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ApnsEnvironment } from "@assistant/shared";
 import { APNS_CREDENTIAL_PATH, DATA_DIR } from "./config.ts";
-import { createPrivateJsonFile } from "./privateJsonFile.ts";
+import { createPrivateJsonFile, readTextIfPresent } from "./privateJsonFile.ts";
 
 const STORE_VERSION = 1;
 const APNS_DIR = join(DATA_DIR, "apns");
@@ -128,17 +127,17 @@ function normalizeCredential(value: unknown): ApnsCredential {
 /**
  * The stored credential, or null when push is simply not set up.
  *
- * A malformed file is null too rather than a throw: a notification is
+ * A malformed or unreadable file is null too, with a warning, rather than a
+ * throw: a notification is
  * best-effort, and a server that refused to start — or to answer the settings
  * page — because a push key was mistyped would be worse than one that reports
  * push as unconfigured.
  */
 export function getApnsCredential(): ApnsCredential | null {
-  if (!existsSync(CREDENTIAL_PATH)) return null;
   try {
-    return normalizeCredential(
-      JSON.parse(readFileSync(CREDENTIAL_PATH, "utf8")) as unknown,
-    );
+    const text = readTextIfPresent(CREDENTIAL_PATH);
+    if (text === undefined) return null;
+    return normalizeCredential(JSON.parse(text) as unknown);
   } catch (error) {
     console.warn(
       "[apns] ignoring the stored credential:",
@@ -175,8 +174,9 @@ function normalizeStoredDevice(value: unknown): StoredApnsDevice {
 }
 
 function readDevicesFile(): StoredDevicesFile {
-  if (!existsSync(DEVICES_PATH)) return { version: STORE_VERSION, devices: [] };
-  const parsed = JSON.parse(readFileSync(DEVICES_PATH, "utf8")) as {
+  const text = readTextIfPresent(DEVICES_PATH);
+  if (text === undefined) return { version: STORE_VERSION, devices: [] };
+  const parsed = JSON.parse(text) as {
     version?: unknown;
     devices?: unknown;
   };

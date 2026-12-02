@@ -326,11 +326,19 @@ The Brave, Confluence, Context7, Forgejo, GitHub, Google, Jira, Slack and Tempo
 stores, and each OpenAI-compatible account's endpoint, use
 `app/server/src/privateJsonFile.ts` for private JSON persistence. The helper
 owns the path and error label, passes missing files to the caller's normalizer
-as `undefined`, and does not cache. Its write path is also shared by Web Push,
-APNs device lists, account health and benches, usage snapshots and Jira caches.
-Those stores keep their own read paths and error handling. Settings modules keep
-their domain normalization, validation and public projections. Forgejo keeps its
-cache and updates it only after a successful write.
+as `undefined`, and does not cache. Only `ENOENT` counts as missing: a file that
+exists but cannot be read, including one behind a directory without search
+permission (which `existsSync` reports as absent), throws the labelled error, so
+no store saves its defaults over data it merely could not read. Its exported
+`readTextIfPresent` applies the same rule to the stores that keep their own read
+paths: the app settings file (`appSettingsFile.ts`), the account registry,
+`config/app.json`, Web Push VAPID keys and subscriptions, and the APNs device
+list and credential (still best-effort: an unreadable credential warns and
+reports push as unconfigured). Its write path is also shared by Web Push, APNs
+device lists, account health and benches, usage snapshots and Jira caches. Those
+stores keep their own error handling. Settings modules keep their domain
+normalization, validation and public projections. Forgejo keeps its cache and
+updates it only after a successful write.
 
 Writes create the parent directory, open `<path>.tmp` with mode `0600`, and
 `fchmod` the open file to `0600` before writing any JSON. This also tightens a
