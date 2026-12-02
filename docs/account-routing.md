@@ -210,9 +210,13 @@ Evidence rules (a gateway-served account's login evidence follows
   assistant refusal, `model_refusal_no_fallback`). It keeps the same structured
   facts (status, refusal category, `model_unavailable` with the executing id) a
   turn would, so health and model memory follow as for a turn. Only the failure
-  is read; the frame is not replayed into the transcript. Whether the CLI's
-  `/compact` emits the non-result frames is unconfirmed (its native binary is
-  opaque); handling them is defensive.
+  is read; the frame is not replayed into the transcript. After its
+  `compact_boundary` the CLI replays the history it kept under the uuids the
+  boundary lists in `preserved_messages.uuids`; a frame with one of those uuids
+  is old history and never counts, while any other frame after the boundary
+  still does (`noteCompactionFrameFailure`). Whether the CLI's `/compact` emits
+  the non-result frames is unconfirmed (its native binary is opaque); handling
+  them is defensive.
 - A provider refusing the model itself is evidence about that model on that
   account only, never about the login: `model_unavailable`. Claude's signal is
   structured: the CLI's synthetic assistant `error: "model_not_found"`, or a

@@ -2597,6 +2597,54 @@ test("/compact the API refused for the model marks it unavailable on the bound a
   }
 });
 
+test("/compact replaying a preserved old model error after its boundary marks nothing and fails nothing", async () => {
+  const { modelMarkedUnavailable, unavailableModelIds } =
+    await import("./harnesses/modelUnavailability.ts");
+  const f = await mythosFixture();
+  try {
+    await promptRuntimeSessionWithRuntime(sessionRuntime, f.live, "First");
+    f.spyHealth.failed.mockClear();
+    f.spyHealth.failed.mockImplementation(health.reportAccountRunFailure);
+    // History the boundary preserved, replayed under its own uuid: an old
+    // refusal of the model, not this compaction's.
+    f.answerNextQueryWith({}, [
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        compact_metadata: {
+          trigger: "manual",
+          pre_tokens: 1000,
+          post_tokens: 500,
+          preserved_messages: { uuids: ["old-model-error"] },
+        },
+      },
+      {
+        type: "assistant",
+        uuid: "old-model-error",
+        error: "model_not_found",
+        parent_tool_use_id: null,
+        message: {
+          model: "<synthetic>",
+          content: [{ type: "text", text: "Request failed." }],
+          stop_reason: "stop_sequence",
+        },
+      },
+    ]);
+    const { runCompactForHost } = await import("./hostSlashCommands.ts");
+    await runCompactForHost(f.live, "");
+    assert.equal(f.queries.length, 2, "the compaction asked the provider");
+    assert.deepEqual(f.reports, []);
+    assert.equal(f.spyHealth.failed.mock.calls.length, 0);
+    assert.deepEqual([...unavailableModelIds(f.bound, "claude-sdk")], []);
+    assert.equal(
+      modelMarkedUnavailable(f.bound, "claude-sdk", "mythos"),
+      false,
+    );
+  } finally {
+    await f.dispose();
+  }
+});
+
 test.each(["at the pre-check", "at the open"] as const)(
   "/compact refused %s leaves the delivered memory snapshot as it was",
   async (when) => {

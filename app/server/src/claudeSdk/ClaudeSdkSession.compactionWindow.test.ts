@@ -2445,3 +2445,119 @@ for (const path of ["retained", "standalone"] as const)
           else session.dispose();
         }
       });
+
+/* ---- preserved history replayed after the boundary is not new (F004) ---- */
+
+/** A manual boundary preserving `uuids`, which the CLI then replays. */
+function preservingBoundary(uuids: string[]): ClaudeSdkMessage {
+  return {
+    type: "system",
+    subtype: "compact_boundary",
+    session_id: "provider-window",
+    uuid: "compact-boundary",
+    compact_metadata: {
+      trigger: "manual",
+      pre_tokens: 1000,
+      post_tokens: 500,
+      preserved_messages: { anchor_uuid: "compact-boundary", uuids },
+    },
+  } as unknown as ClaudeSdkMessage;
+}
+
+/** An assistant message from history: answer, refusal or model error. */
+function historyAssistant(
+  uuid: string,
+  kind: "answer" | "refusal" | "model error",
+): ClaudeSdkMessage {
+  return {
+    type: "assistant",
+    parent_tool_use_id: null,
+    session_id: "provider-window",
+    uuid,
+    ...(kind === "model error" ? { error: "model_not_found" } : {}),
+    message: {
+      model: kind === "model error" ? "<synthetic>" : "claude-haiku-4-5",
+      content: [{ type: "text", text: `Earlier ${kind}.` }],
+      stop_reason: kind === "refusal" ? "refusal" : "end_turn",
+    },
+  } as unknown as ClaudeSdkMessage;
+}
+
+async function startCompaction(path: "retained" | "standalone") {
+  const { runCompactForHost } = await import("../hostSlashCommands.ts");
+  const retained = path === "retained" ? await retainedWindow() : undefined;
+  const standalone = retained ? undefined : makeHarness();
+  const session = (retained ?? standalone)!.session;
+  const card = vi.spyOn(session, "finishSyntheticCard");
+  const { finish, completed } = compactEnd(session);
+  const compact = runCompactForHost(session, "");
+  await until(() =>
+    retained
+      ? retained.query.inputs.length === 2
+      : standalone!.queries.length === 1,
+  );
+  return {
+    session,
+    card,
+    finish,
+    completed,
+    compact,
+    output: (retained?.query ?? standalone!.queries[0]!).output,
+    dispose: () =>
+      retained ? disposeRetained(retained) : Promise.resolve(session.dispose()),
+  };
+}
+
+for (const path of ["retained", "standalone"] as const) {
+  for (const kind of ["answer", "refusal", "model error"] as const)
+    test(`a ${path} /compact that replays a preserved ${kind} after its boundary is the compaction card`, async () => {
+      const c = await startCompaction(path);
+      try {
+        const modelBefore = c.session.toRecord().modelId;
+        c.output.emit(preservingBoundary(["kept-user", "kept-assistant"]));
+        c.output.emit(historyAssistant("kept-assistant", kind));
+        c.output.emit(result(`replay-${kind}`));
+        c.output.close();
+        await c.compact;
+        assert.equal(
+          c.finish.mock.calls.length,
+          0,
+          JSON.stringify(c.finish.mock.calls),
+        );
+        assert.equal(c.card.mock.calls.length, 1);
+        assert.equal(c.card.mock.calls[0]?.[0].kind, "compaction");
+        assert.ok(c.completed.every((end) => end.failure === undefined));
+        assert.equal(c.session.toRecord().modelId, modelBefore);
+      } finally {
+        await c.dispose();
+      }
+    });
+
+  test(`a ${path} /compact still fails on a new model error after its boundary`, async () => {
+    const c = await startCompaction(path);
+    try {
+      c.output.emit(preservingBoundary(["kept-assistant"]));
+      c.output.emit(historyAssistant("kept-assistant", "refusal"));
+      // Not among the preserved uuids: this compaction's own failure.
+      c.output.emit(historyAssistant("fresh-error", "model error"));
+      c.output.emit({
+        ...(result("fresh-error-result") as object),
+        is_error: true,
+        result: "Request failed.",
+      } as unknown as ClaudeSdkMessage);
+      c.output.close();
+      await c.compact;
+      assert.equal(c.card.mock.calls.length, 0);
+      assert.equal(c.finish.mock.calls.length, 1);
+      const [, text, isError, failure] = c.finish.mock.calls[0]!;
+      assert.equal(text, "Earlier model error.");
+      assert.equal(isError, true);
+      assert.partialDeepStrictEqual(failure, {
+        kind: "model_unavailable",
+        unavailableModelId: "claude-opus-5-5",
+      });
+    } finally {
+      await c.dispose();
+    }
+  });
+}

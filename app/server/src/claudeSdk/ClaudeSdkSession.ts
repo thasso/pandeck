@@ -3569,12 +3569,7 @@ export class ClaudeSdkSession implements LiveSession {
     if (sessionId) this.providerSessionId = sessionId;
     const boundary = compactBoundaryMetadata(message);
     if (boundary) operation.boundary = boundary;
-    // A failure stated before the result (a synthetic assistant error, a
-    // refusal) is noted as a turn notes it; the frame itself is not replayed.
-    if (message.type !== "result") {
-      const failure = frameProviderFailure(message);
-      if (failure) this.noteProviderFailure(failure);
-    }
+    this.noteCompactionFrameFailure(message, operation.boundary);
     if (message.type === "result") {
       this.handleSdkMessage(message);
       if ("result" in message && typeof message.result === "string")
@@ -3885,6 +3880,25 @@ export class ClaudeSdkSession implements LiveSession {
           : {},
       ),
     };
+  }
+
+  /**
+   * Note the failure a compaction's non-result frame states (a synthetic
+   * assistant error, a refusal) as a turn notes it, without replaying the
+   * frame. History the boundary preserved is not this compaction's: the CLI
+   * replays `preserved_messages` after the boundary under their own uuids, and
+   * an old refusal or model error among them is no evidence now. A new frame
+   * after the boundary still counts.
+   */
+  private noteCompactionFrameFailure(
+    message: import("./sdkSeam.ts").ClaudeSdkMessage,
+    boundary: CompactBoundary | undefined,
+  ): void {
+    if (message.type === "result") return;
+    const uuid = (message as { uuid?: unknown }).uuid;
+    if (typeof uuid === "string" && boundary?.preserved?.includes(uuid)) return;
+    const failure = frameProviderFailure(message);
+    if (failure) this.noteProviderFailure(failure);
   }
 
   /**
@@ -4225,11 +4239,7 @@ export class ClaudeSdkSession implements LiveSession {
           if (sessionId) this.providerSessionId = sessionId;
           const meta = compactBoundaryMetadata(message);
           if (meta) boundary = meta;
-          if (message.type !== "result") {
-            // Noted as a turn notes it, without replaying the frame.
-            const failure = frameProviderFailure(message);
-            if (failure) this.noteProviderFailure(failure);
-          }
+          this.noteCompactionFrameFailure(message, boundary);
           if (message.type === "result") {
             // Keep session-cumulative usage honest: summarizing costs tokens.
             this.handleSdkMessage(message);
