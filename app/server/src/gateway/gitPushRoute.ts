@@ -585,15 +585,22 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
       const probe = bodyTracker(framing, { trailers: false });
       return probe.done || (probe.feed(leftover) >= 0 && !probe.error);
     };
+    /**
+     * No client byte goes upstream from here: chunks already transformed
+     * for it are dropped, and those still queued in the tracker are
+     * discarded as it reads them. What GitHub got stays a byte-exact
+     * prefix of git's request.
+     */
+    const stopUpstream = (): void => {
+      if (!forwarding) return;
+      forwarding = false;
+      if (upstreamSink) requestPipe.unpipe(upstreamSink);
+      requestPipe.resume();
+    };
     /** Client bytes stop going upstream; the tracker keeps counting. */
     const stopForwarding = (): void => {
       capArmed = false;
-      if (forwarding) {
-        forwarding = false;
-        if (upstreamSink) requestPipe.unpipe(upstreamSink);
-        // Chunks already transformed for the upstream are dropped.
-        requestPipe.resume();
-      }
+      stopUpstream();
       if (capPaused) {
         capPaused = false;
         socket.pipe(requestPipe);
@@ -621,9 +628,16 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
     };
 
     // --- the cap (§2.5) -----------------------------------------------
+    /**
+     * The crossing chunk is the first one GitHub never gets, and so is
+     * every later one, those the tracker already queued included (a gap
+     * there is bad framing GitHub would answer). git waits paused for the
+     * grace: GitHub's own answer within it wins, else the local 413.
+     */
     const capCrossed = (): void => {
       capArmed = false;
       stamp("cap");
+      stopUpstream();
       socket.unpipe(requestPipe);
       socket.pause();
       capPaused = true;
