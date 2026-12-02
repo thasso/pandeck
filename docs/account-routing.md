@@ -432,9 +432,11 @@ existence of another enterprise session does not constrain its refinement.
 Automatic candidates must be enabled, serve the model (`accountServesModel`),
 not need login, offer the exact model and requested effort, and not be benched.
 A Claude account offers the curated models its subscription lists through the
-gateway (`GET /v1/models`, `docs/agent-harnesses.md` models port); while its
-listing is unknown it offers the whole curated list. pi availability comes from
-each account's isolated SDK runtime.
+gateway (`GET /v1/models`) or, with the gateway off, its own CLI's answer for a
+subscription login, which only grants gated models and never narrows the others
+(`docs/agent-harnesses.md` models port); while its listing is unknown it offers
+the curated list except the gated `mythos`. pi availability comes from each
+account's isolated SDK runtime.
 
 Entitlement is a hard filter, applied before every ranking tier and fallback: a
 Claude account that cannot run the model (`lacksModel`, the per-account rule in
@@ -470,8 +472,9 @@ An unpinned one-shot refused this way retries once on another account; a pinned
 one does not. The marks live in memory, are empty at boot, and never expire on a
 timer. Only these clear them:
 
-- a successful Claude listing naming the id whose read started after the mark
-  (one that started before it, failed, or lacks the id clears nothing);
+- a successful gateway listing naming the id whose read started after the mark
+  (one that started before it, failed, or lacks the id clears nothing; CLI
+  grants never clear a mark, so with the gateway off only the cases below do);
 - a successful own-subscription run on that exact (provider, id);
 - the account's completed login (all its marks);
 - the user's model Refresh (every mark);

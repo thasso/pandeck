@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "vitest";
 import { COMPANY, PRIVATE, Y, Z } from "../test/claudeListings.ts";
-import { resolveClaudeSdkModel } from "./modelResolution.ts";
+import { ClaudeModelGrants, resolveClaudeSdkModel } from "./modelResolution.ts";
 
 const set = (ids: readonly string[]): ReadonlySet<string> => new Set(ids);
 
@@ -221,4 +221,94 @@ describe("refused ids (Task-1483)", () => {
       "claude-mythos-5-1",
     );
   });
+});
+
+test("grants resolve as an unknown account, except that a gated alias runs exactly what they name", () => {
+  const grants = (ids: readonly string[]) => new ClaudeModelGrants(set(ids));
+  const generic = grants([
+    "claude-opus-5-5",
+    "claude-fable-5-2",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+  ]);
+  const entitled = grants([...COMPANY]);
+  // A gated alias: only granted candidates, newest first, pins exactly.
+  assert.equal(resolveClaudeSdkModel("mythos", entitled), "claude-mythos-5-2");
+  assert.equal(
+    resolveClaudeSdkModel("mythos", grants(["claude-mythos-5-1"])),
+    "claude-mythos-5-1",
+  );
+  assert.equal(resolveClaudeSdkModel("mythos", generic), undefined);
+  assert.equal(
+    resolveClaudeSdkModel("mythos", entitled, "claude-mythos-5-1"),
+    "claude-mythos-5-1",
+  );
+  assert.equal(
+    resolveClaudeSdkModel(
+      "mythos",
+      grants(["claude-mythos-5-2"]),
+      "claude-mythos-5-1",
+    ),
+    undefined,
+  );
+  // An older id of the gated alias runs when granted, as a listing runs it.
+  assert.equal(
+    resolveClaudeSdkModel(
+      "mythos",
+      grants(["claude-mythos-5", "claude-mythos-5-2"]),
+      "claude-mythos-5",
+    ),
+    "claude-mythos-5",
+  );
+  // Ungated aliases never narrow to what the rows name: as unknown.
+  assert.equal(resolveClaudeSdkModel("fable", generic), "claude-fable-5-2");
+  assert.equal(
+    resolveClaudeSdkModel("fable", generic, "claude-fable-5-1"),
+    "claude-fable-5-1",
+  );
+  // A session's own stored legacy pin still runs, as on an unknown account…
+  assert.equal(
+    resolveClaudeSdkModel("opus", generic, "claude-opus-5", "claude-opus-5"),
+    "claude-opus-5",
+  );
+  // …but a new legacy pin and a gated pin under another alias do not.
+  assert.equal(
+    resolveClaudeSdkModel("opus", generic, "claude-opus-5"),
+    undefined,
+  );
+  assert.equal(
+    resolveClaudeSdkModel("opus", entitled, "claude-mythos-5-2"),
+    undefined,
+  );
+});
+
+test("a refused granted id never runs: the gated alias falls back to its next granted candidate", () => {
+  const granted = new ClaudeModelGrants(
+    set(["claude-opus-5-5", "claude-mythos-5-2", "claude-mythos-5-1"]),
+  );
+  const refused = new Set(["claude-mythos-5-2"]);
+  assert.equal(
+    resolveClaudeSdkModel("mythos", granted, undefined, undefined, refused),
+    "claude-mythos-5-1",
+  );
+  assert.equal(
+    resolveClaudeSdkModel(
+      "mythos",
+      granted,
+      "claude-mythos-5-2",
+      undefined,
+      refused,
+    ),
+    undefined,
+  );
+  assert.equal(
+    resolveClaudeSdkModel(
+      "mythos",
+      new ClaudeModelGrants(set(["claude-mythos-5-2"])),
+      undefined,
+      undefined,
+      refused,
+    ),
+    undefined,
+  );
 });

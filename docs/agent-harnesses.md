@@ -231,30 +231,56 @@ Four layers, each depending only on the ones below it:
    - A Claude account offers the curated options its subscription lists:
      `harnesses/claudeAccountModels.ts` keeps, in memory, the model ids each
      enabled Claude account's `GET /v1/models` returned through the gateway on
-     its server lease. An account with no successful read (gateway off, never
-     read, every read failed) is unknown and offers the whole curated list; a
-     failed or implausible read (no curated id) keeps the last success, and a
-     listing saying more pages follow counts as failed. Reads run at startup,
-     hourly, on the user's Refresh and on any credential change; a routing or
-     admission check waits at most 10 seconds (lease and fetch) for an unknown
-     account's first read, and after a failure or a stalled read it waits again
-     only after 60 seconds. Every read carries a generation, so a read started
-     before a login or deletion never publishes over a later one. Each curated
-     alias lists ordered concrete candidates, newest first (`fable` =
-     [`claude-fable-5-2`, `claude-fable-5-1`]; `mythos` = [`claude-mythos-5-2`,
-     `claude-mythos-5-1`]; the others one id), and a flag saying whether an
-     unknown account offers it (`mythos` does not). The pure rule
-     `resolveClaudeSdkModel` (`claudeSdk/modelResolution.ts`) picks the concrete
-     id an account runs: a known account runs the first candidate it lists, or a
-     pin only if it lists that pin; an unknown account runs the first candidate
-     of an alias offered without a listing, a pin that is one of the alias's
-     candidates (D1), or the session's own STORED pin of the same family
-     (D1-legacy, an older id such as `claude-opus-5`), and never mythos. Only
-     existing-session checks pass the stored pin: turn admission
-     (`assertSessionModelEntitled` in `session/runtimePrompt.ts`), the
-     `/compact` pre-check, the query open, switches and explicit moves. A new
-     start, helper, one-shot or `setModel` passes none, so a legacy id is
-     refused as a new pin. The bound resolver
+     its server lease. With the gateway off, the account's own CLI answers
+     instead (`claudeCliModels.ts`): one `initialize` control request on
+     stream-json stdin, then EOF, run through the spawn broker in the profile's
+     minimal login environment (no turn, no token in the server), one read at a
+     time; a timeout or failed exit voids it whatever it printed. It counts only
+     for a subscription login: a logged-out CLI still lists generic rows, so an
+     answer whose `account` names no `subscriptionType` is SIGNED-OUT, which
+     makes the account unknown again (dropping its grants) and holds the
+     60-second retry floor until a login (a credential change) reads at once; a
+     profile holding no credential (no credential file, no confirmed Keychain
+     login) is signed-out without starting a CLI. Remembered refusals apply on
+     grants too, and only a gateway listing (never CLI grants, which may come
+     from the CLI's cached catalog) clears them. A logged-in CLI lists its
+     account's catalog, `mythos` where entitled, but one that could not fetch
+     the catalog may answer generic rows, so its concrete `claude-` ids (a
+     `[1m]` suffix dropped) are only GRANTS (`ClaudeModelGrants`): the account
+     resolves as unknown, legacy stored pins included, except that a gated alias
+     runs its granted candidates (or a granted older id of it, as a listing
+     would). Each successful read replaces the grants, so a generic answer
+     withdraws `mythos` until the next read, and a completed login (the
+     `login-completed` change reason, possibly another subscription) fences
+     older reads and drops them at once, before its read and even while the
+     account is disabled (it reads once enabled), while other account changes
+     keep them until a read replaces them. An answer whose `account` is
+     malformed is a failed read, never signed-out. Failures log fixed texts
+     only. Test suites start with no CLI runner (`test/setup.ts`), so no read
+     happens unless a test injects one. An account with no successful read
+     (never read, every read failed, signed out) is unknown and offers the
+     curated list except the gated `mythos`; a failed or implausible read (no
+     curated id) keeps the last success, and a listing saying more pages follow
+     counts as failed. Reads run at startup, hourly, on the user's Refresh and
+     on any credential change; a routing or admission check waits at most 10
+     seconds (lease and fetch) for an unknown account's first read, and after a
+     failure or a stalled read it waits again only after 60 seconds. Every read
+     carries a generation, so a read started before a login or deletion never
+     publishes over a later one. Each curated alias lists ordered concrete
+     candidates, newest first (`fable` = [`claude-fable-5-2`,
+     `claude-fable-5-1`]; `mythos` = [`claude-mythos-5-2`, `claude-mythos-5-1`];
+     the others one id), and a flag saying whether an unknown account offers it
+     (`mythos` does not). The pure rule `resolveClaudeSdkModel`
+     (`claudeSdk/modelResolution.ts`) picks the concrete id an account runs: a
+     known account runs the first candidate it lists, or a pin only if it lists
+     that pin; an unknown account runs the first candidate of an alias offered
+     without a listing, a pin that is one of the alias's candidates (D1), or the
+     session's own STORED pin of the same family (D1-legacy, an older id such as
+     `claude-opus-5`), and never mythos. Only existing-session checks pass the
+     stored pin: turn admission (`assertSessionModelEntitled` in
+     `session/runtimePrompt.ts`), the `/compact` pre-check, the query open,
+     switches and explicit moves. A new start, helper, one-shot or `setModel`
+     passes none, so a legacy id is refused as a new pin. The bound resolver
      (`harnesses/claudeModelResolution.ts`, which loads no engine SDK) waits the
      bounded first read, then resolves on the session's CURRENT account at every
      query open (the turn and the standalone compact), on `setModel` before

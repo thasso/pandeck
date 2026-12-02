@@ -11,8 +11,24 @@ import {
 } from "./modelSettings.ts";
 
 /**
+ * Positive evidence without a complete listing: the ids an account's own CLI
+ * names for its subscription login (`claudeCliModels.ts`). Its picker proves
+ * what it names, not what it omits, so the account otherwise stays UNKNOWN;
+ * the grants only let a gated alias run the candidates they name.
+ */
+export class ClaudeModelGrants {
+  constructor(readonly ids: ReadonlySet<string>) {}
+}
+
+/** What is known of an account's models: a listing, grants, or nothing. */
+export type ClaudeAccountModelEvidence =
+  ReadonlySet<string> | ClaudeModelGrants | undefined;
+
+/**
  * The concrete id `alias` runs on an account whose listing is `listed`
  * (undefined: unknown), or undefined when that account does not offer it.
+ * Grants resolve as unknown, except that a gated alias runs exactly the
+ * granted candidates (a pin only when granted and of that alias).
  *
  * - `pin` is the effective pinned id (a spawned agent's exact version), kept
  *   across accounts and never repointed.
@@ -30,19 +46,38 @@ import {
  */
 export function resolveClaudeSdkModel(
   aliasOrId: string,
-  listed: ReadonlySet<string> | undefined,
+  evidence: ClaudeAccountModelEvidence,
   pin?: string,
   persistedPin?: string,
   refused?: ReadonlySet<string>,
 ): string | undefined {
   const model = claudeSdkModel(aliasOrId);
-  if (pin !== undefined)
-    return refused?.has(pin)
-      ? undefined
-      : resolvePin(model, listed, pin, persistedPin);
+  // A refused id never runs, whatever the evidence: a pin is not offered and
+  // an alias falls back to its next candidate.
+  if (pin !== undefined && refused?.has(pin)) return undefined;
   const runs = (id: string): boolean => !refused?.has(id);
+  if (evidence instanceof ClaudeModelGrants && !model.offeredWhenUnknown)
+    return resolveGranted(model, evidence.ids, pin, runs);
+  const listed = evidence instanceof ClaudeModelGrants ? undefined : evidence;
+  if (pin !== undefined) return resolvePin(model, listed, pin, persistedPin);
   if (listed) return model.sdkModelIds.find((id) => listed.has(id) && runs(id));
   return model.offeredWhenUnknown ? model.sdkModelIds.find(runs) : undefined;
+}
+
+/** A gated alias on grants: its newest granted candidate, or a granted pin of it. */
+function resolveGranted(
+  model: CuratedClaudeModel,
+  granted: ReadonlySet<string>,
+  pin: string | undefined,
+  runs: (id: string) => boolean,
+): string | undefined {
+  if (pin === undefined)
+    return model.sdkModelIds.find((id) => granted.has(id) && runs(id));
+  // Any granted id of this alias, an older one (`claude-mythos-5`) included,
+  // as a known listing runs it.
+  return granted.has(pin) && knownClaudeSdkModelAlias(pin) === model.id
+    ? pin
+    : undefined;
 }
 
 function resolvePin(

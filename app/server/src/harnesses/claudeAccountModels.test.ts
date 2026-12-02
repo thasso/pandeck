@@ -10,12 +10,15 @@ import {
   createClaudeAccountModelCache,
   type ClaudeAccountModelCache,
   type ClaudeAccountModelsDeps,
+  type ClaudeModelsRead,
 } from "./claudeAccountModels.ts";
 import {
   markModelUnavailable,
   modelMarkedUnavailable,
   resetModelUnavailabilityForTests,
 } from "./modelUnavailability.ts";
+import { ClaudeModelGrants } from "../claudeSdk/modelResolution.ts";
+import { listedSet } from "../test/claudeListings.ts";
 
 const ALL = [
   "claude-opus-5-5",
@@ -26,7 +29,7 @@ const ALL = [
 const NO_HAIKU = ALL.filter((id) => id !== "claude-haiku-5-5");
 
 interface Deferred {
-  resolve: (ids: string[] | undefined) => void;
+  resolve: (read: ClaudeModelsRead) => void;
   reject: (err: Error) => void;
 }
 
@@ -41,7 +44,7 @@ function harness(overrides: Partial<ClaudeAccountModelsDeps> = {}): {
   const clock = { now: 1_000_000 };
   const cache = createClaudeAccountModelCache({
     read: () =>
-      new Promise<string[] | undefined>((resolve, reject) =>
+      new Promise<ClaudeModelsRead>((resolve, reject) =>
         calls.push({ resolve, reject }),
       ),
     readable: () => true,
@@ -64,7 +67,7 @@ test("a successful read publishes once; an identical later read is no change", a
   const first = cache.refresh({ profileIds: ["c1"], force: false });
   calls[0]!.resolve(NO_HAIKU);
   await first;
-  assert.deepEqual([...cache.ids("c1")!], NO_HAIKU);
+  assert.deepEqual([...listedSet(cache.ids("c1"))!], NO_HAIKU);
   assert.deepEqual(changes, ["c1"]);
 
   const again = cache.refresh({ profileIds: ["c1"], force: false });
@@ -76,7 +79,7 @@ test("a successful read publishes once; an identical later read is no change", a
   calls[2]!.resolve(ALL);
   await changed;
   assert.deepEqual(changes, ["c1", "c1"]);
-  assert.ok(cache.ids("c1")!.has("claude-haiku-5-5"));
+  assert.ok(listedSet(cache.ids("c1"))!.has("claude-haiku-5-5"));
 });
 
 test("a failed or implausible read keeps the last success; a first failure stays unknown", async () => {
@@ -97,7 +100,11 @@ test("a failed or implausible read keeps the last success; a first failure stays
     const next = cache.refresh({ profileIds: ["c1"], force: true });
     outcome();
     await next;
-    assert.deepEqual([...cache.ids("c1")!], ALL, "never narrowed by a failure");
+    assert.deepEqual(
+      [...listedSet(cache.ids("c1"))!],
+      ALL,
+      "never narrowed by a failure",
+    );
   }
   assert.deepEqual(changes, ["c1"]);
 });
@@ -107,7 +114,7 @@ test("a listing naming any candidate is plausible: only the newest fable", async
   const read = cache.refresh({ profileIds: ["c1"], force: false });
   calls[0]!.resolve(["claude-fable-5-2"]);
   await read;
-  assert.deepEqual([...cache.ids("c1")!], ["claude-fable-5-2"]);
+  assert.deepEqual([...listedSet(cache.ids("c1"))!], ["claude-fable-5-2"]);
   assert.deepEqual(changes, ["c1"]);
 });
 
@@ -123,6 +130,73 @@ test("no gateway: nothing is read and no attempt counts against the floor", asyn
   await cache.ensure("c1");
   assert.equal(reads, 2, "each wait asks again; nothing is held as a failure");
   assert.equal(cache.ids("c1"), undefined);
+});
+
+const MYTHOS = ["claude-mythos-5-2", "claude-mythos-5-1"];
+
+const grantsOf = (cache: ClaudeAccountModelCache): string[] => {
+  const evidence = cache.ids("c1");
+  assert.ok(evidence instanceof ClaudeModelGrants, "held as grants");
+  return [...evidence.ids];
+};
+
+test("CLI grants are held as grants; a failure keeps them; a signed-out answer drops them and holds the floor", async () => {
+  const { cache, calls, clock, changes } = harness();
+  const first = cache.refresh({ profileIds: ["c1"], force: false });
+  calls[0]!.resolve({ granted: [...ALL, ...MYTHOS] });
+  await first;
+  assert.deepEqual(grantsOf(cache), [...ALL, ...MYTHOS]);
+  assert.deepEqual(changes, ["c1"]);
+
+  const failed = cache.refresh({ profileIds: ["c1"], force: true });
+  calls[1]!.reject(new Error("Claude model listing from the CLI failed."));
+  await failed;
+  assert.deepEqual(grantsOf(cache), [...ALL, ...MYTHOS], "transient: kept");
+
+  const signedOut = cache.refresh({ profileIds: ["c1"], force: true });
+  calls[2]!.resolve("signed-out");
+  await signedOut;
+  assert.equal(cache.ids("c1"), undefined, "unknown again, grants gone");
+  assert.deepEqual(changes, ["c1", "c1"]);
+
+  // Routing never starts a CLI per pick while it stays signed out…
+  await cache.ensure("c1");
+  assert.equal(calls.length, 3);
+  // …only after the floor, or at once on a login (a credential change).
+  clock.now += 60_001;
+  const late = cache.ensure("c1");
+  assert.equal(calls.length, 4);
+  calls[3]!.resolve("signed-out");
+  await late;
+  cache.credentialChanged("c1");
+  assert.equal(calls.length, 5);
+  calls[4]!.resolve({ granted: ALL });
+  await flush();
+  assert.deepEqual(grantsOf(cache), ALL);
+});
+
+test("a later CLI read replaces the grants: an entitled read then a generic one drops mythos", async () => {
+  const { cache, calls, changes } = harness();
+  const entitled = cache.refresh({ profileIds: ["c1"], force: false });
+  calls[0]!.resolve({ granted: [...ALL, ...MYTHOS] });
+  await entitled;
+  const generic = cache.refresh({ profileIds: ["c1"], force: false });
+  calls[1]!.resolve({ granted: NO_HAIKU });
+  await generic;
+  assert.deepEqual(grantsOf(cache), NO_HAIKU);
+  assert.deepEqual(changes, ["c1", "c1"]);
+});
+
+test("a listing and grants of the same ids are different evidence", async () => {
+  const { cache, calls, changes } = harness();
+  const listing = cache.refresh({ profileIds: ["c1"], force: false });
+  calls[0]!.resolve(ALL);
+  await listing;
+  const grants = cache.refresh({ profileIds: ["c1"], force: true });
+  calls[1]!.resolve({ granted: ALL });
+  await grants;
+  assert.deepEqual(grantsOf(cache), ALL);
+  assert.deepEqual(changes, ["c1", "c1"]);
 });
 
 test("ensure: a known account never reads; callers join one read; a failure waits out the floor", async () => {
@@ -169,7 +243,7 @@ test("(a) a login during a lazy read discards the older read; the post-login rea
   calls[1]!.resolve(NO_HAIKU);
   await lazy;
   await flush();
-  assert.deepEqual([...cache.ids("c1")!], NO_HAIKU);
+  assert.deepEqual([...listedSet(cache.ids("c1"))!], NO_HAIKU);
   assert.deepEqual(changes, ["c1"]);
 });
 
@@ -195,7 +269,7 @@ test("(c) reversed completion of overlapping reads publishes only the newest gen
   await newer;
   calls[0]!.resolve(ALL);
   await older;
-  assert.deepEqual([...cache.ids("c1")!], NO_HAIKU);
+  assert.deepEqual([...listedSet(cache.ids("c1"))!], NO_HAIKU);
 });
 
 test("(d) a rejecting read clears its in-flight state; the next call reads again after the floor", async () => {
@@ -291,6 +365,32 @@ test("a later listing that lacks the refused id leaves it marked", async () => {
     assert.equal(
       modelMarkedUnavailable("c1", "claude-sdk", "claude-haiku-5-5"),
       true,
+    );
+  } finally {
+    resetModelUnavailabilityForTests();
+  }
+});
+
+test("CLI grants naming a refused id never clear its refusal; a later gateway listing does", async () => {
+  const { cache, calls, clock } = harness();
+  resetModelUnavailabilityForTests({ now: () => clock.now });
+  try {
+    markModelUnavailable("c1", "claude-sdk", "claude-mythos-5-2");
+    clock.now += 1;
+    const grants = cache.refresh({ profileIds: ["c1"], force: false });
+    calls[0]!.resolve({ granted: [...ALL, "claude-mythos-5-2"] });
+    await grants;
+    assert.equal(
+      modelMarkedUnavailable("c1", "claude-sdk", "claude-mythos-5-2"),
+      true,
+      "a picker row may be the CLI's cached catalog",
+    );
+    const listing = cache.refresh({ profileIds: ["c1"], force: true });
+    calls[1]!.resolve([...ALL, "claude-mythos-5-2"]);
+    await listing;
+    assert.equal(
+      modelMarkedUnavailable("c1", "claude-sdk", "claude-mythos-5-2"),
+      false,
     );
   } finally {
     resetModelUnavailabilityForTests();

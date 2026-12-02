@@ -22,7 +22,10 @@ import {
   CLAUDE_SDK_MODELS,
   type CuratedClaudeModel,
 } from "../claudeSdk/modelSettings.ts";
-import { resolveClaudeSdkModel } from "../claudeSdk/modelResolution.ts";
+import {
+  resolveClaudeSdkModel,
+  type ClaudeAccountModelEvidence,
+} from "../claudeSdk/modelResolution.ts";
 import {
   credentialProfileById,
   listCredentialProfiles,
@@ -68,7 +71,7 @@ function claudeOption({
  * while unknown) and the ids the provider refused to run on it.
  */
 interface ClaudeAccountView {
-  listed: ReadonlySet<string> | undefined;
+  listed: ClaudeAccountModelEvidence;
   refused: ReadonlySet<string>;
 }
 
