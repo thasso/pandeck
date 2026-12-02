@@ -3,7 +3,8 @@
  * session cookie and, on every POST, the CSRF header. No Pandeck token and no
  * `serverOrigin`. Answers are checked with the shared decoders; any other
  * answer is a `GatewayApiError` carrying the status and the fixed code.
- * Secrets (the Atlassian token, enrollment codes, MCP tokens) and a machine's
+ * Secrets (the Atlassian token, a GitHub personal access token, enrollment
+ * codes, MCP tokens) and a machine's
  * user code travel only in POST bodies and their answers, never in a URL.
  */
 import {
@@ -16,6 +17,7 @@ import {
   decodeGatewayUiGithub,
   decodeGatewayUiGithubCheck,
   decodeGatewayUiGithubConnectStart,
+  decodeGatewayUiGithubPat,
   decodeGatewayUiLogin,
   decodeGatewayUiLoginStart,
   decodeGatewayUiMcpToken,
@@ -33,6 +35,7 @@ import {
   type GatewayUiGithub,
   type GatewayUiGithubCheck,
   type GatewayUiGithubCheckRequest,
+  type GatewayUiGithubPat,
   type GatewayUiLogin,
   type GatewayUiLoginStart,
   type GatewayUiLoginStartRequest,
@@ -225,6 +228,45 @@ export async function checkGithub(
 ): Promise<GatewayUiGithubCheck> {
   const response = await post("/api/integrations/github/check", request);
   return decoded(decodeGatewayUiGithubCheck(await response.json()));
+}
+
+/**
+ * The user's GitHub personal access token (Task-1566); `null` where the
+ * gateway does not offer one (its routes answer 404).
+ */
+export async function fetchGithubPat(
+  _key: string,
+  signal: AbortSignal,
+): Promise<GatewayUiGithubPat | null> {
+  try {
+    return decoded(
+      decodeGatewayUiGithubPat(
+        await get("/api/integrations/github-pat", signal),
+      ),
+    );
+  } catch (err) {
+    if (err instanceof GatewayApiError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+/**
+ * Stores the token after the gateway checked it with GitHub; the token goes
+ * only in this POST body and comes back in no answer.
+ */
+export async function setGithubPat(token: string): Promise<GatewayUiGithubPat> {
+  const response = await post("/api/integrations/github-pat/set", { token });
+  return decoded(decodeGatewayUiGithubPat(await response.json()));
+}
+
+/** Asks GitHub whether the stored token still works and whose it is. */
+export async function checkGithubPat(): Promise<GatewayUiGithubPat> {
+  const response = await post("/api/integrations/github-pat/check", {});
+  return decoded(decodeGatewayUiGithubPat(await response.json()));
+}
+
+export async function clearGithubPat(): Promise<void> {
+  await post("/api/integrations/github-pat/clear", {});
 }
 
 export async function fetchClients(

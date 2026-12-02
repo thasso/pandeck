@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   decodeGatewayUiMe,
   GATEWAY_UI_ATLASSIAN_CONNECT_CODES,
@@ -16,8 +16,10 @@ import {
 import { useFetchState } from "../hooks/useFetchState.ts";
 import {
   checkGithub,
+  checkGithubPat,
   clearAtlassian,
   clearGithub,
+  clearGithubPat,
   clearSlack,
   createEnrollmentCode,
   decideEnrollment,
@@ -25,6 +27,7 @@ import {
   fetchAtlassian,
   fetchClients,
   fetchGithub,
+  fetchGithubPat,
   fetchRequests,
   fetchSlack,
   lookupEnrollment,
@@ -33,6 +36,7 @@ import {
   revokeClient,
   revokeMcpToken,
   setAtlassian,
+  setGithubPat,
   startAtlassianConnect,
   startGithubConnect,
   startSlackConnect,
@@ -174,6 +178,10 @@ export function GatewayApp({
     signedIn ? "github" : null,
     fetchGithub,
   );
+  const { state: githubPat, reload: reloadGithubPat } = useFetchState(
+    signedIn ? "github-pat" : null,
+    fetchGithubPat,
+  );
   const { state: clients, reload: reloadClients } = useFetchState(
     signedIn ? "clients" : null,
     fetchClients,
@@ -198,7 +206,26 @@ export function GatewayApp({
   const removeGithub = useCallback(async () => {
     await clearGithub();
     reloadGithub();
-  }, [reloadGithub]);
+    reloadGithubPat();
+  }, [reloadGithub, reloadGithubPat]);
+  /** A token change, then both statuses again, whether or not it was done. */
+  const thenReloadGithub = useCallback(
+    <T,>(run: Promise<T>): Promise<T> =>
+      run.finally(() => {
+        reloadGithubPat();
+        reloadGithub();
+      }),
+    [reloadGithub, reloadGithubPat],
+  );
+  const githubPatProps = useMemo(
+    () => ({
+      status: githubPat,
+      set: (token: string) => thenReloadGithub(setGithubPat(token)),
+      check: () => thenReloadGithub(checkGithubPat()),
+      clear: () => thenReloadGithub(clearGithubPat()),
+    }),
+    [githubPat, thenReloadGithub],
+  );
   /** A client mutation, then the list again, whether or not it was done. */
   const thenReload = useCallback(
     <T,>(run: Promise<T>): Promise<T> => run.finally(reloadClients),
@@ -288,6 +315,7 @@ export function GatewayApp({
           connect: startGithubConnect,
           check: checkGithub,
           callback: githubConnectCode,
+          pat: githubPatProps,
         }}
         clients={clientsProps}
         requests={{ fetchRequests }}

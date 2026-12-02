@@ -1,8 +1,10 @@
 /**
  * The signed-in user's GitHub connection on the gateway page (Task-1445),
- * shown only where the gateway offers "Connect GitHub". The button asks the
- * gateway for GitHub's authorize URL and the browser goes there; no token is
- * ever typed or shown. A connected record reads as its GitHub login, already
+ * shown where the gateway offers "Connect GitHub" or personal access tokens
+ * (Task-1566, `GatewayGithubPat.tsx`, which may stand alone). The button asks
+ * the gateway for GitHub's authorize URL and the browser goes there; the
+ * connection's token is never typed or shown, and a personal access token
+ * only typed, never shown. A connected record reads as its GitHub login, already
  * checked by the shared decoder, or as "your GitHub account". Disconnect asks
  * first and says the App stays authorized at GitHub. "Check repository access"
  * asks whether the vault hands the user read access to one `owner/repo` and
@@ -35,6 +37,10 @@ import { Field, FieldLabel } from "../components/ui/field.tsx";
 import { Input } from "../components/ui/input.tsx";
 import type { LoadState } from "../lib/loadState.ts";
 import { GatewayApiError } from "./gatewayApi.ts";
+import {
+  GatewayGithubPat,
+  type GatewayGithubPatProps,
+} from "./GatewayGithubPat.tsx";
 import { goTo } from "./navigate.ts";
 import { GatewayRow } from "./GatewayRow.tsx";
 
@@ -51,6 +57,8 @@ export interface GatewayGithubProps {
   navigate?: (url: string) => void;
   /** The connect's result code the page came back with, if any. */
   callback?: GatewayUiGithubConnectCode | undefined;
+  /** The personal access token's part (Task-1566), where the page has it. */
+  pat?: GatewayGithubPatProps | undefined;
 }
 
 /**
@@ -85,6 +93,10 @@ const PROBLEM_TEXT: Record<GatewayUiGithubProblem, string> = {
   invalid: "The stored connection cannot be read. Connect GitHub again.",
   rejected: "GitHub no longer accepts this connection. Connect GitHub again.",
 };
+
+/** A stored personal access token of another account (Task-1566). */
+const PAT_OTHER_USER_TEXT =
+  "Your personal access token belongs to another GitHub account, so it is not used.";
 
 /** Fixed text per connect or Disconnect refusal. */
 const REFUSAL_TEXT: Partial<Record<GatewayUiError["error"], string>> = {
@@ -155,6 +167,7 @@ export function GatewayGithub({
   check,
   navigate = goTo,
   callback,
+  pat,
 }: GatewayGithubProps) {
   const [clearing, setClearing] = useState(false);
   const [clearBusy, setClearBusy] = useState(false);
@@ -274,9 +287,18 @@ export function GatewayGithub({
     status.status === "idle" || status.status === "loading"
       ? undefined
       : status.data;
+  // A personal access token's part shows once the gateway answered for it,
+  // also where it offers no "Connect GitHub".
+  const patShown =
+    pat !== undefined &&
+    (pat.status.status === "error" ||
+      ((pat.status.status === "ready" || pat.status.status === "refreshing") &&
+        pat.status.data !== null));
   // Until the gateway says it offers GitHub, the section stays away: a
-  // gateway without it shows nothing at all.
-  if (status.status !== "error" && !current?.offered) return null;
+  // gateway with neither shows nothing at all.
+  if (status.status !== "error" && !current?.offered && !patShown) return null;
+  // The connection's own part only where it is offered (or its status failed).
+  const connection = status.status === "error" || current?.offered === true;
 
   const busy = clearBusy || starting;
   const stored = Boolean(current?.connected || current?.problem);
@@ -292,11 +314,11 @@ export function GatewayGithub({
       {status.status === "error" ? (
         <ErrorNote message="The GitHub connection could not be loaded. Reload the page to try again." />
       ) : null}
-      {callback && callbackShown ? (
+      {connection && callback && callbackShown ? (
         <ErrorNote message={CONNECT_TEXT[callback]} />
       ) : null}
       {startError ? <ErrorNote message={startError} /> : null}
-      {current && stored ? (
+      {connection && current && stored ? (
         <div role="list">
           <GatewayRow
             title={
@@ -305,7 +327,11 @@ export function GatewayGithub({
                 : "GitHub connection"
             }
             subtitle={
-              current.problem ? PROBLEM_TEXT[current.problem] : undefined
+              current.problem
+                ? PROBLEM_TEXT[current.problem]
+                : current.patProblem === "other_user"
+                  ? PAT_OTHER_USER_TEXT
+                  : undefined
             }
             status={
               current.connected ? (
@@ -338,10 +364,10 @@ export function GatewayGithub({
           />
         </div>
       ) : null}
-      {current && !stored ? (
+      {connection && current && !stored ? (
         <EmptyBox>GitHub is not connected.</EmptyBox>
       ) : null}
-      {current ? (
+      {connection && current ? (
         <form
           aria-label="Check repository access"
           className="flex flex-col gap-2"
@@ -381,7 +407,8 @@ export function GatewayGithub({
           ) : null}
         </form>
       ) : null}
-      {current && !stored ? (
+      {pat && patShown ? <GatewayGithubPat {...pat} /> : null}
+      {connection && current && !stored ? (
         <div className="-mx-5 -mb-5 mt-1 flex items-center gap-3 rounded-b-xl border-t border-border bg-muted/40 px-5 py-4">
           <h3 className="flex-1 text-sm font-semibold">Your GitHub account</h3>
           <Button

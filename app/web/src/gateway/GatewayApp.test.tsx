@@ -178,10 +178,13 @@ test("signed in: Accounts, Jira, Slack, GitHub, Clients and Requests each load; 
     "/api/clients",
     "/api/integrations/atlassian",
     "/api/integrations/github",
+    // Task-1566: asked once; its 404 (switch off) hides the token's part.
+    "/api/integrations/github-pat",
     "/api/integrations/slack",
     "/api/me",
     "/api/requests?after=0",
   ]);
+  expect(host.querySelector('[aria-label="Personal access token"]')).toBeNull();
   const sections = [...host.querySelectorAll("section")].map((section) =>
     section.getAttribute("aria-label"),
   );
