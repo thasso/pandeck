@@ -9,6 +9,7 @@ import {
   type GatewayUiAtlassianConnectCode,
   type GatewayUiAtlassianSetRequest,
   type GatewayUiGithubConnectCode,
+  type GatewayUiGithubPat,
   type GatewayUiMe,
   type GatewayUiSigninCode,
   type GatewayUiSlackConnectCode,
@@ -203,7 +204,14 @@ export function GatewayApp({
     await clearSlack();
     reloadSlack();
   }, [reloadSlack]);
+  /**
+   * The last Check's answer (F002): what the token's row shows until the next
+   * explicit change to the token or the connection, since the plain status
+   * reloaded beside it never asks GitHub and cannot know a rejection.
+   */
+  const [checkedPat, setCheckedPat] = useState<GatewayUiGithubPat | null>(null);
   const removeGithub = useCallback(async () => {
+    setCheckedPat(null);
     await clearGithub();
     reloadGithub();
     reloadGithubPat();
@@ -217,14 +225,36 @@ export function GatewayApp({
       }),
     [reloadGithub, reloadGithubPat],
   );
+  const patStatus = useMemo(
+    () =>
+      checkedPat &&
+      (githubPat.status === "ready" || githubPat.status === "refreshing")
+        ? { ...githubPat, data: checkedPat }
+        : githubPat,
+    [checkedPat, githubPat],
+  );
   const githubPatProps = useMemo(
     () => ({
-      status: githubPat,
-      set: (token: string) => thenReloadGithub(setGithubPat(token)),
-      check: () => thenReloadGithub(checkGithubPat()),
-      clear: () => thenReloadGithub(clearGithubPat()),
+      status: patStatus,
+      set: (token: string) => {
+        setCheckedPat(null);
+        return thenReloadGithub(setGithubPat(token));
+      },
+      check: () => {
+        setCheckedPat(null);
+        return thenReloadGithub(
+          checkGithubPat().then((answer) => {
+            setCheckedPat(answer);
+            return answer;
+          }),
+        );
+      },
+      clear: () => {
+        setCheckedPat(null);
+        return thenReloadGithub(clearGithubPat());
+      },
     }),
-    [githubPat, thenReloadGithub],
+    [patStatus, thenReloadGithub],
   );
   /** A client mutation, then the list again, whether or not it was done. */
   const thenReload = useCallback(

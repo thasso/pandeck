@@ -879,6 +879,22 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
           tokenKind: stored.tokenKind,
           addedAt: stored.addedAt,
         };
+        // PD7 first: the stored token goes to GitHub only with its identity
+        // proven; otherwise the connection's problem answers, nothing sent.
+        const identity = githubPatIdentity(
+          await githubConnection(userId),
+          stored.githubUserId,
+        );
+        if (identity === "locked")
+          throw new UserOperationRefusal("vault_locked");
+        if (identity === "unavailable")
+          throw new UserOperationRefusal("vault_unavailable");
+        if (identity !== "proven")
+          return {
+            ...status,
+            problem:
+              identity === "other_user" ? "other_user" : "identity_unproven",
+          };
         if (check) {
           const user = await githubPatUser(
             stored.token,
@@ -892,21 +908,7 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
           if (user.githubUserId !== stored.githubUserId)
             return { ...status, problem: "other_user" };
         }
-        const identity = githubPatIdentity(
-          await githubConnection(userId),
-          stored.githubUserId,
-        );
-        if (identity === "locked")
-          throw new UserOperationRefusal("vault_locked");
-        if (identity === "unavailable")
-          throw new UserOperationRefusal("vault_unavailable");
-        return identity === "proven"
-          ? status
-          : {
-              ...status,
-              problem:
-                identity === "other_user" ? "other_user" : "identity_unproven",
-            };
+        return status;
       };
       // A check sends the token to GitHub: one at a time with set and clear.
       return check ? alone("github", userId, run) : run();

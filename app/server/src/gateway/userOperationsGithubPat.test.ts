@@ -601,7 +601,7 @@ test("the status through the token's lifecycle: every later change of either rec
   assert.equal(seen.length, 0);
 });
 
-test("a check asks GitHub once: rejected, another owner, unreachable, then the connection's rule", async () => {
+test("a check proves the connection's identity first, then asks GitHub once: rejected, another owner, unreachable", async () => {
   const stored = {
     configured: true,
     login: ME.login,
@@ -611,42 +611,92 @@ test("a check asks GitHub once: rejected, another owner, unreachable, then the c
   const cases: [
     label: string,
     pat: IntegrationRecord,
-    github: IntegrationRecord,
+    github: IntegrationRecord | "throw",
     outcome: object | string,
+    /** GET /user requests with the stored token: none unless proven. */
+    requests: 0 | 1,
   ][] = [
-    ["GitHub accepts it", patRecord(MINE), githubView(), stored],
+    ["GitHub accepts it", patRecord(MINE), githubView(), stored, 1],
+    [
+      "GitHub accepts it, no connection",
+      patRecord(MINE),
+      { ok: false, absent: true },
+      stored,
+      1,
+    ],
     [
       "GitHub refuses it",
       patRecord(DEAD),
       githubView(),
       { ...stored, problem: "rejected" },
+      1,
     ],
     [
       "it now belongs to another account",
       patRecord(OTHERS),
       githubView(),
       { ...stored, problem: "other_user" },
+      1,
     ],
     [
       "GitHub unreachable",
       patRecord(BROKEN),
       githubView(),
       "integration_unreachable",
+      1,
     ],
+    // F001: an unproven identity sends the stored token nowhere.
     [
-      "accepted, but the connection is another account",
+      "the connection is another account",
       patRecord(MINE),
       githubView({ githubUserId: SOMEONE.id }),
       { ...stored, problem: "other_user" },
+      0,
     ],
     [
-      "accepted, but the connection needs reconnecting",
+      "the connection needs reconnecting",
       patRecord(MINE),
       { ok: false, rejected: true },
       { ...stored, problem: "identity_unproven" },
+      0,
+    ],
+    [
+      "the connection's view is malformed",
+      patRecord(MINE),
+      { ok: true, credential: "{" },
+      { ...stored, problem: "identity_unproven" },
+      0,
+    ],
+    [
+      "the connection's view has no id",
+      patRecord(MINE),
+      githubView({ githubUserId: undefined }),
+      { ...stored, problem: "identity_unproven" },
+      0,
+    ],
+    [
+      "the connection locked",
+      patRecord(MINE),
+      { ok: false, locked: true },
+      "vault_locked",
+      0,
+    ],
+    [
+      "the connection unavailable",
+      patRecord(MINE),
+      { ok: false, unavailable: true },
+      "vault_unavailable",
+      0,
+    ],
+    [
+      "the connection's read fails",
+      patRecord(MINE),
+      "throw",
+      "vault_unavailable",
+      0,
     ],
   ];
-  for (const [label, pat, github, outcome] of cases) {
+  for (const [label, pat, github, outcome, requests] of cases) {
     const { stub, vault } = stubVault();
     stub.pat = pat;
     stub.github = github;
@@ -654,7 +704,7 @@ test("a check asks GitHub once: rejected, another owner, unreachable, then the c
     if (typeof outcome === "string")
       assert.equal(await refusal(run), outcome, label);
     else assert.deepEqual(await answered(run), outcome, label);
-    assert.equal(seen.length, 1, label);
+    assert.equal(seen.length, requests, label);
     seen.length = 0;
     // A check never writes.
     assert.ok(!stub.calls.some((call) => call.startsWith("put")), label);

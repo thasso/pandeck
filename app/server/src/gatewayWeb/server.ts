@@ -999,7 +999,8 @@ export async function startGatewayWeb(
           path === GITHUB_PAT_PATH ||
           path.startsWith(`${GITHUB_PAT_PATH}/`)
         ) {
-          // Off: 404 before any body is read or the vault is asked.
+          // Off: 404 after the session check, before the body is parsed or
+          // the vault is asked (`handle` has already read it, bounded).
           if (!githubPats) return text(res, 404, "not found");
           return await githubPat(method, path, body, userId, res, held);
         }

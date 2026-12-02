@@ -414,3 +414,74 @@ test("signed out, ?github=signed_out shows the GitHub text on the sign-in card; 
   expect(window.location.pathname + window.location.search).toBe("/");
   expect(host.querySelector('[role="alert"]')).toBeNull();
 });
+
+// --- the personal access token's Check (Task-1566 F002) ---------------------
+
+const STORED_PAT = {
+  configured: true,
+  login: "fake-login",
+  tokenKind: "classic",
+  addedAt: 1_900_000_000_000,
+};
+const patGroup = () =>
+  host.querySelector('[role="group"][aria-label="Personal access token"]');
+
+async function chooseInPatMenu(label: string): Promise<void> {
+  const menu = [...host.querySelectorAll("button")].find(
+    (b) =>
+      b.getAttribute("aria-label") ===
+      "More actions for the personal access token",
+  );
+  await act(async () => menu!.click());
+  const item = [
+    ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+  ].find((node) => node.textContent === label);
+  expect(item, label).toBeDefined();
+  await act(async () => item!.click());
+  await act(async () => {});
+}
+
+test.each([
+  ["rejected", "GitHub no longer accepts this token."],
+  ["other_user", "This token belongs to another GitHub account"],
+] as const)(
+  "Check answering %s shows that problem, not the plain status's Stored",
+  async (problem, shown) => {
+    let fixed = false;
+    signedInRoutes(undefined, {
+      offered: true,
+      connected: true,
+      login: "fake-login",
+    });
+    const routes = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((input, init) => {
+      const path = String(input);
+      if (path === "/api/integrations/github-pat") {
+        // The plain status never checks: it still says stored, no problem.
+        return Promise.resolve(answer(200, STORED_PAT));
+      }
+      if (path === "/api/integrations/github-pat/check") {
+        expect(init?.method).toBe("POST");
+        return Promise.resolve(
+          answer(200, fixed ? STORED_PAT : { ...STORED_PAT, problem }),
+        );
+      }
+      return routes(input, init);
+    });
+    await render("/");
+    await act(async () => {});
+    expect(patGroup()?.textContent).toContain("Stored");
+    expect(patGroup()?.textContent).not.toContain(shown);
+
+    await chooseInPatMenu("Check");
+    expect(patGroup()?.textContent).toContain(shown);
+    expect(patGroup()?.textContent).toContain("Not used");
+    expect(patGroup()?.textContent).not.toContain("Stored");
+
+    // The next explicit Check replaces it.
+    fixed = true;
+    await chooseInPatMenu("Check");
+    expect(patGroup()?.textContent).toContain("Stored");
+    expect(patGroup()?.textContent).not.toContain(shown);
+  },
+);

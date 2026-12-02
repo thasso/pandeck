@@ -305,6 +305,24 @@ test("the switch off: every route answers 404 and the seam is never called", asy
         404,
         path,
       );
+    // F003: after the session check, before the body is parsed: a body that
+    // is no JSON still answers 404, never 400; signed out it is 401.
+    const unparsed = await request(port, SET_PATH, {
+      method: "POST",
+      headers: {
+        ...MUTATION,
+        cookie: session,
+        "content-type": "application/json",
+      },
+      body: "{not json",
+    });
+    assert.equal(unparsed.status, 404);
+    const signedOut = await request(port, SET_PATH, {
+      method: "POST",
+      headers: { ...MUTATION, "content-type": "application/json" },
+      body: "{not json",
+    });
+    assert.equal(signedOut.status, 401);
     assert.deepEqual(
       fake.calls.filter((call) => call.op !== "githubStatus"),
       [],

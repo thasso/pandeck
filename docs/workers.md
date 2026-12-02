@@ -4760,15 +4760,18 @@ preset, `GATEWAY_DEV_NO_SLACK=1` a gateway that does not offer Slack and
   - **GitHub personal access token** (Task-1566), only with the UI config's
     top-level `githubPersonalTokens: true` (a boolean; absent is `false`; read
     once at edge start, so a change needs an edge restart). Off, every route
-    under `/api/integrations/github-pat` answers `404` before the body is read
-    or the vault is asked; on, the routes work with or without
-    `github.clientId`. `GET /api/integrations/github-pat` →
+    under `/api/integrations/github-pat` answers a signed-in page `404` before
+    the body is parsed or the vault is asked (signed out it is `401`, as every
+    integration route); on, the routes work with or without `github.clientId`.
+    `GET /api/integrations/github-pat` →
     `{configured, login?, tokenKind?, addedAt?, problem?}`, never the token;
     `POST /api/integrations/github-pat/set {token}` (exactly that member, a
     string of 1-300 characters, else `400 bad_request` with no call) → the same
-    shape; `POST /api/integrations/github-pat/check` → the same shape after one
-    `GET /user` with the token; `POST /api/integrations/github-pat/clear` → 204.
-    A set checks the token's shape first (`ghp_` + 36-251 alphanumerics or
+    shape; `POST /api/integrations/github-pat/check` → the same shape after the
+    identity rule and then, only with the identity proven, one `GET /user` with
+    the token (another id, a connection needing reconnecting or a vault refusal
+    answers with no request); `POST /api/integrations/github-pat/clear` → 204. A
+    set checks the token's shape first (`ghp_` + 36-251 alphanumerics or
     `github_pat_` + 22-240 of `A-Za-z0-9_`; anything else is
     `integration_invalid` with no network call), then
     `GET https://api.github.com/user` (8 s, 64 KiB, no redirect; 401 is
