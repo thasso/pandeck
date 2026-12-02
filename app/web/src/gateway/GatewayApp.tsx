@@ -49,6 +49,36 @@ import {
 import { GatewayPage, type GatewayPageState } from "./GatewayPage.tsx";
 import { useGatewayLogin } from "./useGatewayLogin.ts";
 
+/** The problems only a Check finds: they come from asking GitHub live. */
+function isCheckOnlyProblem(
+  problem: GatewayUiGithubPat["problem"],
+): problem is "rejected" | "other_user" {
+  return problem === "rejected" || problem === "other_user";
+}
+
+/**
+ * What the token's row shows given the plain status and the last Check's
+ * answer (F002, F006). The plain status is authoritative. The Check only adds
+ * its live problem (`rejected`, `other_user`), and only while the plain status
+ * names the same stored record and has no problem of its own. A removed,
+ * replaced or newly refused token, or a connection that no longer proves the
+ * identity, shows as the plain status says.
+ */
+function withCheckAnswer(
+  status: GatewayUiGithubPat | null,
+  checked: GatewayUiGithubPat,
+): GatewayUiGithubPat | null {
+  if (!status || status.problem !== undefined) return status;
+  const sameRecord =
+    status.configured === checked.configured &&
+    status.login === checked.login &&
+    status.tokenKind === checked.tokenKind &&
+    status.addedAt === checked.addedAt;
+  return sameRecord && isCheckOnlyProblem(checked.problem)
+    ? { ...status, problem: checked.problem }
+    : status;
+}
+
 /**
  * The signed-in user, or null when signed out. The page talks only to its own
  * origin with its session cookie: it has no Pandeck token and no
@@ -205,9 +235,10 @@ export function GatewayApp({
     reloadSlack();
   }, [reloadSlack]);
   /**
-   * The last Check's answer (F002): what the token's row shows until the next
-   * explicit change to the token or the connection, since the plain status
-   * reloaded beside it never asks GitHub and cannot know a rejection.
+   * The last Check's answer (F002). The plain status reloaded beside it never
+   * asks GitHub and cannot know a rejection, so the row adds the Check's
+   * problem to it (`withCheckAnswer`), until the next explicit change to the
+   * token or the connection.
    */
   const [checkedPat, setCheckedPat] = useState<GatewayUiGithubPat | null>(null);
   const removeGithub = useCallback(async () => {
@@ -229,7 +260,7 @@ export function GatewayApp({
     () =>
       checkedPat &&
       (githubPat.status === "ready" || githubPat.status === "refreshing")
-        ? { ...githubPat, data: checkedPat }
+        ? { ...githubPat, data: withCheckAnswer(githubPat.data, checkedPat) }
         : githubPat,
     [checkedPat, githubPat],
   );

@@ -485,3 +485,106 @@ test.each([
     expect(patGroup()?.textContent).not.toContain(shown);
   },
 );
+
+// --- the Check answer never hides a newer plain status (Task-1566 F006) -----
+
+/**
+ * The page against a PAT status that changes once the Check has answered:
+ * `before` until then, `after` for every later plain reload.
+ */
+function patRoutesChangingAtCheck(
+  before: unknown,
+  check: unknown,
+  after: unknown,
+): void {
+  let checked = false;
+  signedInRoutes(undefined, {
+    offered: true,
+    connected: true,
+    login: "fake-login",
+  });
+  const routes = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation((input, init) => {
+    const path = String(input);
+    if (path === "/api/integrations/github-pat")
+      return Promise.resolve(answer(200, checked ? after : before));
+    if (path === "/api/integrations/github-pat/check") {
+      checked = true;
+      return Promise.resolve(answer(200, check));
+    }
+    return routes(input, init);
+  });
+}
+
+const REJECTED_TEXT = "GitHub no longer accepts this token.";
+
+test("a successful Check, then the reload answers identity_unproven: the identity warning shows", async () => {
+  patRoutesChangingAtCheck(STORED_PAT, STORED_PAT, {
+    ...STORED_PAT,
+    problem: "identity_unproven",
+  });
+  await render("/");
+  await act(async () => {});
+  expect(patGroup()?.textContent).toContain("Stored");
+
+  await chooseInPatMenu("Check");
+  expect(patGroup()?.textContent).toContain(
+    "Your GitHub connection needs reconnecting before the gateway can confirm this token is yours.",
+  );
+  expect(patGroup()?.textContent).toContain("Not used");
+  expect(patGroup()?.textContent).not.toContain("Stored");
+});
+
+test("a rejecting Check, then the reload answers the same record's identity_unproven: the status problem wins", async () => {
+  patRoutesChangingAtCheck(
+    STORED_PAT,
+    { ...STORED_PAT, problem: "rejected" },
+    { ...STORED_PAT, problem: "identity_unproven" },
+  );
+  await render("/");
+  await act(async () => {});
+
+  await chooseInPatMenu("Check");
+  expect(patGroup()?.textContent).toContain(
+    "Your GitHub connection needs reconnecting",
+  );
+  expect(patGroup()?.textContent).not.toContain(REJECTED_TEXT);
+});
+
+test("a rejecting Check, then the reload answers no token: the row shows none", async () => {
+  patRoutesChangingAtCheck(
+    STORED_PAT,
+    { ...STORED_PAT, problem: "rejected" },
+    { configured: false },
+  );
+  await render("/");
+  await act(async () => {});
+  expect(patGroup()?.textContent).toContain("Token of fake-login");
+
+  await chooseInPatMenu("Check");
+  expect(patGroup()?.textContent).not.toContain("Token of fake-login");
+  expect(patGroup()?.textContent).not.toContain(REJECTED_TEXT);
+  expect(patGroup()?.textContent).not.toContain("Not used");
+});
+
+test.each([
+  ["another addedAt", { ...STORED_PAT, addedAt: STORED_PAT.addedAt + 1 }],
+  ["another login", { ...STORED_PAT, login: "fake-other-login" }],
+  ["another kind", { ...STORED_PAT, tokenKind: "fine-grained" }],
+])(
+  "a rejecting Check, then the reload answers a different record (%s): that record shows without the stale rejection",
+  async (_name, replaced) => {
+    patRoutesChangingAtCheck(
+      STORED_PAT,
+      { ...STORED_PAT, problem: "rejected" },
+      replaced,
+    );
+    await render("/");
+    await act(async () => {});
+
+    await chooseInPatMenu("Check");
+    expect(patGroup()?.textContent).toContain("Stored");
+    expect(patGroup()?.textContent).not.toContain(REJECTED_TEXT);
+    expect(patGroup()?.textContent).toContain(`Token of ${replaced.login}`);
+  },
+);
