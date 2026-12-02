@@ -49,10 +49,16 @@ export function UnreadIcon({
   );
 }
 
+/** The count's chip, shared by the overlay and the inline form. */
+const COUNT_CHIP =
+  "flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-xs font-medium text-primary-foreground tabular-nums";
+
 /**
  * An icon-sized count overlay, the numeric sibling of `UnreadIcon`: absolute,
  * so the slot it sits in keeps its width whatever the number. Nothing renders
- * at 0. The host names the count in its own accessible label.
+ * at 0. The host names the count in its own accessible label. Only for an icon
+ * with no label beside it: the overlay reaches past the glyph and would cover
+ * the label's start, so a labelled row puts `InlineCount` after its label.
  */
 export function CountIcon({ icon, count }: { icon: ReactNode; count: number }) {
   return (
@@ -62,11 +68,35 @@ export function CountIcon({ icon, count }: { icon: ReactNode; count: number }) {
         <span
           aria-hidden="true"
           data-nav-count=""
-          className="absolute -top-1.5 -right-2 z-20 flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-xs font-medium text-primary-foreground tabular-nums"
+          className={`absolute -top-1.5 -right-2 z-20 ${COUNT_CHIP}`}
         >
           {count}
         </span>
       ) : null}
+    </span>
+  );
+}
+
+/**
+ * The same count as a chip in the flow, for a row that shows its label: it
+ * follows the label instead of overlaying the icon. Nothing renders at 0, and
+ * the host names the count in its own accessible label.
+ */
+export function InlineCount({
+  count,
+  className = "",
+}: {
+  count: number;
+  className?: string;
+}) {
+  if (count <= 0) return null;
+  return (
+    <span
+      aria-hidden="true"
+      data-nav-count=""
+      className={`shrink-0 ${COUNT_CHIP} ${className}`}
+    >
+      {count}
     </span>
   );
 }

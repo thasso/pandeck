@@ -10,14 +10,19 @@
  * fold point drift with label length and the `--text-scale` preference.
  *
  * The px constants mirror the bar's Tailwind classes in `PrimaryNav.tsx`
- * (`size-9` = 36px, `w-26` = 104px, `gap-0.5` = 2px, `px-2` = 8px per side) and
+ * (`size-9` = 36px, `w-32.5` = 130px, `gap-0.5` = 2px, `px-2` = 8px per side) and
  * are text-scale independent, like every other geometry value in the shell.
  */
 
 /** Width of one icon-only section slot. */
 const NAV_SLOT_WIDTH = 36;
-/** Width reserved for the active section's icon + truncated label pill. */
-const NAV_ACTIVE_WIDTH = 104;
+/**
+ * Width reserved for the active section's icon + label pill. With the pill's
+ * tighter `gap-1 px-2`, "Schedules" and its count (measured in Geist at the
+ * default text scale) fit in 130px, the widest pill that still leaves a phone
+ * its seven slots. Every label but the Personal Assistant's fits; it truncates.
+ */
+const NAV_ACTIVE_WIDTH = 130;
 /** Width of the trailing More control; only present when something overflows. */
 const NAV_MORE_WIDTH = 36;
 /** Gap between adjacent controls in the bar. */

@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { IconButton } from "../common/IconButton.tsx";
+import { CountIcon, InlineCount } from "../UnreadDot.tsx";
 import { BottomCard, bottomCardInset } from "./BottomCard.tsx";
 import { planNavSlots } from "./navOverflow.ts";
 import { OverflowList, SectionOverflow } from "./SectionOverflow.tsx";
@@ -11,10 +12,15 @@ export interface PrimaryNavSection<Id extends string = string> {
   label: string;
   icon: ReactNode;
   /**
-   * What assistive technology hears instead of `label` when the icon carries
+   * What assistive technology hears instead of `label` when the slot carries
    * more than the name (the Schedules count).
    */
   accessibleLabel?: string;
+  /**
+   * The slot's count (only Schedules has one), hidden at 0: a badge over an
+   * icon-only slot's icon, a chip after the label wherever the label shows.
+   */
+  count?: number;
 }
 
 interface Props<Id extends string> {
@@ -97,7 +103,7 @@ export function PrimaryNav<Id extends string>({
     <>
       {visible.map((section) =>
         section.id === activeId ? (
-          // The 36px slots and the 104px pill are mirrored by `navOverflow.ts`.
+          // The 36px slots and the 130px pill are mirrored by `navOverflow.ts`.
           <Button
             key={section.id}
             variant="secondary"
@@ -106,10 +112,11 @@ export function PrimaryNav<Id extends string>({
             onClick={() => select(section.id)}
             title={section.label}
             aria-label={section.accessibleLabel}
-            className="w-26 justify-start"
+            className="w-32.5 justify-start gap-1 px-2"
           >
             {section.icon}
             <span className="min-w-0 truncate">{section.label}</span>
+            <InlineCount count={section.count ?? 0} />
           </Button>
         ) : (
           <IconButton
@@ -118,7 +125,11 @@ export function PrimaryNav<Id extends string>({
             size="icon-lg"
             onClick={() => select(section.id)}
           >
-            {section.icon}
+            {section.count ? (
+              <CountIcon icon={section.icon} count={section.count} />
+            ) : (
+              section.icon
+            )}
           </IconButton>
         ),
       )}

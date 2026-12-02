@@ -752,7 +752,8 @@ section, the header chip, the transcript label and their state:
   the page. On a phone the browser screen IS the full page (responsive rows, the
   Active/Done filter, Pause all, each row's switch and delete), so nothing is
   reachable only behind an inert pane; a detail is an ordinary phone screen. The
-  nav slot carries the needs-attention count, the one count the bar shows.
+  nav slot carries the needs-attention count, the one count the bar shows: over
+  the icon of an icon-only slot, after the label wherever the label shows.
 - Each row's switch is named by the Schedule's name and the "On" column, and its
   delete by "Delete Schedule" and the name; the Active/Done filter is named
   "Schedules".
