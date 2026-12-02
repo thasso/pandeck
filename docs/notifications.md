@@ -120,11 +120,15 @@ support, so a browser that never opens it never gets a dev worker. Push needs a
 secure context: HTTPS, or `localhost`.
 
 A subscription stores the origin its notifications navigate within: the page
-that subscribed, taken from the subscribe request's `Origin` when the CORS guard
-admits it, and otherwise the request's public base URL
-(`webPushInstallationOrigin` in `app/server/src/webPushHttp.ts`). The two differ
-whenever the page and the API are on different origins, as with the Vite dev
-server, and the push worker refuses a target on any origin but its own. It also
+that subscribed, not the API that stored it. The page states it in the subscribe
+body (`origin`), because the request's `Origin` cannot always say it:
+`VITE_SERVER_PROXY` rewrites that header to the API's own. The claim is
+validated like any stored origin (HTTPS, or HTTP on loopback) and refused when
+invalid. Trusting it is safe because it only aims the caller's own
+token-authenticated subscription, and the push worker refuses any target outside
+its own origin. A client that sends none falls back to the admitted browser
+`Origin`, then to the request's public base URL (`subscriptionOrigin` and
+`webPushInstallationOrigin` in `app/server/src/webPushHttp.ts`). The worker also
 refuses a same-origin path starting `//`, which would resolve to another host
 once handed on as a path.
 

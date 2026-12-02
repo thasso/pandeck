@@ -142,7 +142,11 @@ export async function registerWebPushSubscription(
     {
       method: "POST",
       headers: { "content-type": "application/json", ...authHeaders() },
-      body: JSON.stringify(serializeWebPushSubscription(subscription)),
+      body: JSON.stringify({
+        ...serializeWebPushSubscription(subscription),
+        // Where its notifications land: this page, whatever the API's origin.
+        origin: window.location.origin,
+      } satisfies WebPushSubscriptionInput),
     },
   );
   await jsonResponse<{ ok: true }>(response);

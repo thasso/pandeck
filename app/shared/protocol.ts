@@ -1593,6 +1593,13 @@ export interface WebPushSubscriptionInput {
     p256dh: string;
     auth: string;
   };
+  /**
+   * The subscribing page's own origin, which its notifications navigate
+   * within. Sent because the request's `Origin` cannot always say it: a dev
+   * proxy rewrites that to the API's. Validated like a stored origin; absent,
+   * the server falls back to the request's.
+   */
+  origin?: string;
 }
 
 /**
