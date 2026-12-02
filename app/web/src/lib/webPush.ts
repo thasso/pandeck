@@ -12,7 +12,25 @@ export type WebPushBrowserSupport =
   | { supported: true; pushManager: PushManager }
   | { supported: false; reason: string };
 
-export function webPushBrowserSupport(): WebPushBrowserSupport {
+/**
+ * The worker that receives pushes where the browser does not show Declarative
+ * Web Push by itself. Production's `sw.js` imports the push handlers beside its
+ * caching; dev registers them ALONE, since a caching worker would serve stale
+ * modules under the Vite dev server.
+ */
+const PUSH_SERVICE_WORKER = import.meta.env.PROD ? "/sw.js" : "/push-sw.js";
+
+/** Must match `PUSH_OPEN_TARGET_MESSAGE` in `public/push-sw.js`. */
+const PUSH_OPEN_TARGET_MESSAGE = "pa-open-target";
+
+/**
+ * Where this browser takes push subscriptions, if anywhere.
+ *
+ * Safari 18.4+ offers Declarative Web Push on the window and needs no worker.
+ * Chrome, Edge, Firefox and older Safari subscribe through a service worker,
+ * which shows the same payload (`public/push-sw.js`).
+ */
+export async function webPushBrowserSupport(): Promise<WebPushBrowserSupport> {
   if (!window.isSecureContext)
     return {
       supported: false,
@@ -23,15 +41,54 @@ export function webPushBrowserSupport(): WebPushBrowserSupport {
       supported: false,
       reason: "This browser does not support notifications.",
     };
-  const pushManager = (window as DeclarativePushWindow).pushManager;
-  if (!pushManager) {
+  const declarative = (window as DeclarativePushWindow).pushManager;
+  if (declarative) return { supported: true, pushManager: declarative };
+  if (!("serviceWorker" in navigator) || !("PushManager" in window))
     return {
       supported: false,
       reason:
-        "Declarative Web Push is unavailable here. On iPhone, update iOS and open the app from its Home Screen icon.",
+        "This browser cannot receive push notifications. On iPhone, update iOS and open the app from its Home Screen icon.",
+    };
+  try {
+    // Idempotent for the same script and scope: production has usually
+    // registered it already at load.
+    await navigator.serviceWorker.register(PUSH_SERVICE_WORKER, {
+      updateViaCache: "none",
+    });
+    const registration = await navigator.serviceWorker.ready;
+    return { supported: true, pushManager: registration.pushManager };
+  } catch (error) {
+    return {
+      supported: false,
+      reason: `Notifications could not be set up in this browser: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
     };
   }
-  return { supported: true, pushManager };
+}
+
+/**
+ * A notification tapped while the app is open: the push worker focuses this
+ * window and hands it the target instead of loading a fresh page. The target
+ * still goes through `lib/openTarget.ts` like every outside open request.
+ */
+export function onPushOpenTarget(
+  handler: (target: string) => void,
+): () => void {
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator))
+    return () => {};
+  const listener = (event: MessageEvent) => {
+    const data = event.data as { type?: unknown; target?: unknown } | null;
+    if (
+      data?.type === PUSH_OPEN_TARGET_MESSAGE &&
+      typeof data.target === "string"
+    )
+      handler(data.target);
+  };
+  navigator.serviceWorker.addEventListener("message", listener);
+  // `addEventListener` alone does not enable the client's message queue.
+  navigator.serviceWorker.startMessages();
+  return () => navigator.serviceWorker.removeEventListener("message", listener);
 }
 
 async function jsonResponse<T>(response: Response): Promise<T> {

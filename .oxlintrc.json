@@ -358,10 +358,14 @@
     },
 
     // ---------------------------------------------------- plain JavaScript
-    // Scripts and the production service worker: the rest of ESLint's
+    // Scripts and the service workers: the rest of ESLint's
     // `js/recommended`, which tsc covers for TypeScript.
     {
-      "files": ["scripts/**/*.mjs", "app/web/public/sw.js"],
+      "files": [
+        "scripts/**/*.mjs",
+        "app/web/public/sw.js",
+        "app/web/public/push-sw.js"
+      ],
       "rules": {
         "constructor-super": "error",
         "getter-return": "error",
@@ -395,11 +399,12 @@
       }
     },
     {
-      "files": ["app/web/public/sw.js"],
+      "files": ["app/web/public/sw.js", "app/web/public/push-sw.js"],
       "globals": {
         "caches": "readonly",
         "clients": "readonly",
         "fetch": "readonly",
+        "importScripts": "readonly",
         "Response": "readonly",
         "self": "readonly",
         "skipWaiting": "readonly",

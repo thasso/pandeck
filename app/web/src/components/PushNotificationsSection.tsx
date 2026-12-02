@@ -230,15 +230,13 @@ export function PushNotificationsSection() {
   useEffect(() => {
     if (native) return;
     let active = true;
-    const support = webPushBrowserSupport();
-    if (!support.supported) {
-      setState({ support, config: null, subscription: null });
-      return () => {
-        active = false;
-      };
-    }
-
     void (async () => {
+      const support = await webPushBrowserSupport();
+      if (!active) return;
+      if (!support.supported) {
+        setState({ support, config: null, subscription: null });
+        return;
+      }
       try {
         const [config, subscription] = await Promise.all([
           fetchWebPushConfig(),
