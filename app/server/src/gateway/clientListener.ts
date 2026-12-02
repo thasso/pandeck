@@ -354,7 +354,7 @@ interface ClientListenerDeps {
     | "integrationConnect"
     | "githubToken"
   >;
-  /** The edge's tools; without them `/mcp` is 404 and integrations refuse. */
+  /** The edge's tools; without them `/mcp` answers 400 and integrations refuse. */
   tools?: EdgeTools | undefined;
   /** Test seam: shorter model-port deadlines; no entry passes it. */
   modelDeadlines?: ModelDeadlines | undefined;
