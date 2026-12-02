@@ -1,7 +1,7 @@
 /**
  * The vault as its own process (plan Task-1394, ADR-0005): today's
  * `createVault` (renewal, token files, the writer lane, login runs) served to
- * one edge over `gateway-vault/1.3` (`vaultMethods.ts`) on mutual TLS. Each
+ * one edge over `gateway-vault/1.4` (`vaultMethods.ts`) on mutual TLS. Each
  * side trusts exactly the other's self-signed certificate, also checked by
  * fingerprint. A newer edge connection replaces the older one.
  *
@@ -68,6 +68,7 @@ import {
   VAULT_LIMITS,
   VAULT_INVALID_PARAMS,
   VAULT_LOCKED,
+  VAULT_UNSEALED,
   VAULT_METHODS,
   accountTokenFile,
   isAtlassianSite,
@@ -301,6 +302,11 @@ export async function startVaultServer(
     if (outcome.ok) return {};
     if ("locked" in outcome)
       throw new WorkerMethodError(VAULT_LOCKED, "The vault is locked.");
+    if ("unsealed" in outcome)
+      throw new WorkerMethodError(
+        VAULT_UNSEALED,
+        "The vault keeps no sealed store.",
+      );
     throw new WorkerMethodError("failed", "The vault request failed.");
   };
 
@@ -442,8 +448,10 @@ export async function startVaultServer(
     [VAULT_METHODS.integrationPut]: async (body) => {
       const { userId, integration } = integrationOf(body);
       const { credential } = body;
-      // Only a connect writes a Slack or GitHub record.
-      if (integration !== "atlassian") throw invalid("integration");
+      // Only a connect writes a Slack or GitHub record; the edge puts an
+      // Atlassian API token or a GitHub personal access token (1.4).
+      if (integration !== "atlassian" && integration !== "github-pat")
+        throw invalid("integration");
       if (
         typeof credential !== "string" ||
         credential.length === 0 ||
@@ -469,6 +477,8 @@ export async function startVaultServer(
     [VAULT_METHODS.integrationConnect]: async (body) => {
       const { userId, integration } = integrationOf(body);
       const { code, redirectUri, site, team } = body;
+      // A personal access token is put, never connected.
+      if (integration === "github-pat") throw invalid("integration connect");
       if (
         typeof code !== "string" ||
         code.length > MAX_CONNECT_CODE_CHARS ||

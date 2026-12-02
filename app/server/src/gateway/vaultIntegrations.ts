@@ -25,9 +25,16 @@
  *   cached and the get answers unavailable. A put for Slack is refused.
  * - GitHub (Task-1444): `{kind: "github-oauth", v: 1, login, githubUserId,
  *   refreshToken, refreshExpiresAt}`, access view `{kind, login,
- *   accessToken, expiresAt}`. A connect reads the identity from `GET /user`;
- *   a refresh must hand back a new refresh token (`vaultGithub.ts`), as for
- *   Slack. A put for GitHub is refused.
+ *   githubUserId, accessToken, expiresAt}` (`githubUserId` from 1.4). A
+ *   connect reads the identity from `GET /user`; a refresh must hand back a
+ *   new refresh token (`vaultGithub.ts`), as for Slack. A put for GitHub is
+ *   refused.
+ * - GitHub personal access token (`github-pat`, Task-1566): put by the edge,
+ *   kept opaque and answered verbatim like an Atlassian API token, never
+ *   refreshed or connected. Only a sealing vault (`written`) takes one: a put
+ *   without it answers `unsealed` and writes nothing, so the token is never
+ *   on disk unsealed. A text claiming an OAuth kind is refused on put and
+ *   malformed on get.
  *
  * Only these records are parsed; a record of another provider's kind, or a
  * non-record under Slack, is malformed. The access token lives only in
@@ -87,6 +94,7 @@ import {
 } from "./vaultMethods.ts";
 import type {
   Integration,
+  OAuthIntegration,
   IntegrationConnect,
   IntegrationConnectRequests,
   IntegrationRecord,
@@ -184,13 +192,19 @@ type OAuthRecord = AtlassianRecord | SlackRecord | GithubRecord;
  * record may stand in its place.
  */
 const PROVIDERS: Record<
-  Integration,
+  OAuthIntegration,
   { kind: OAuthRecord["kind"]; tokenRecords: boolean }
 > = {
   atlassian: { kind: ATLASSIAN_KIND, tokenRecords: true },
   slack: { kind: SLACK_KIND, tokenRecords: false },
   github: { kind: GITHUB_KIND, tokenRecords: false },
 };
+
+/**
+ * The token-only integration (Task-1566): no OAuth record, no refresh, and
+ * kept only by a sealing vault.
+ */
+const GITHUB_PAT = "github-pat";
 
 /** The in-memory half of an OAuth record. */
 interface AccessView {
@@ -310,6 +324,8 @@ function oauthRecordOf(
   text: string,
   integration: Integration,
 ): OAuthRecord | "malformed" | undefined {
+  if (integration === GITHUB_PAT)
+    return claimsOAuth(text) ? "malformed" : undefined;
   const provider = PROVIDERS[integration];
   const fields = fieldsOf(text);
   if (!OAUTH_KINDS.has(fields?.kind))
@@ -331,7 +347,11 @@ function viewCredential(view: AccessView): IntegrationRecord {
     record.kind === ATLASSIAN_KIND
       ? { kind: record.kind, site: record.site, cloudId: record.cloudId }
       : record.kind === GITHUB_KIND
-        ? { kind: record.kind, login: record.login }
+        ? {
+            kind: record.kind,
+            login: record.login,
+            githubUserId: record.githubUserId,
+          }
         : {
             kind: record.kind,
             teamId: record.teamId,
@@ -712,7 +732,7 @@ export function createVaultIntegrations(
 
   /** Each integration's connect, run in the record's lane. */
   const connects: {
-    [I in Integration]: (
+    [I in OAuthIntegration]: (
       userId: string,
       request: IntegrationConnectRequests[I],
     ) => Promise<IntegrationConnect<I>>;
@@ -918,8 +938,13 @@ export function createVaultIntegrations(
       if (!stateDir) return Promise.resolve(UNAVAILABLE);
       // Only a connect writes an OAuth record: an edge cannot plant one, and
       // a Slack credential is never anything else.
-      if (!PROVIDERS[integration].tokenRecords || claimsOAuth(credential))
+      if (integration === GITHUB_PAT) {
+        // PD10: a personal access token is never on disk unsealed.
+        if (!options.written)
+          return Promise.resolve({ ok: false, unsealed: true } as const);
+      } else if (!PROVIDERS[integration].tokenRecords)
         return Promise.resolve(UNAVAILABLE);
+      if (claimsOAuth(credential)) return Promise.resolve(UNAVAILABLE);
       const { dirId, dir, file } = locate(userId, integration);
       return enqueue<IntegrationWrite>(
         dirId,

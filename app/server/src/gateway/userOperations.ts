@@ -42,9 +42,9 @@ import { isGithubLogin } from "./vaultMethods.ts";
 import type {
   GithubToken,
   GithubTokenRequest,
-  Integration,
   IntegrationConnect,
   IntegrationWrite,
+  OAuthIntegration,
   VaultPort,
 } from "./vaultPort.ts";
 
@@ -445,13 +445,13 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
    * for another. Reads are never refused; another integration's record is
    * another slot.
    */
-  const writing: Record<Integration, Set<string>> = {
+  const writing: Record<OAuthIntegration, Set<string>> = {
     atlassian: new Set(),
     slack: new Set(),
     github: new Set(),
   };
   const alone = async <T>(
-    integration: Integration,
+    integration: OAuthIntegration,
     userId: string,
     run: () => Promise<T>,
   ): Promise<T> => {

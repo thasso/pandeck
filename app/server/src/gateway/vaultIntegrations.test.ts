@@ -10,7 +10,10 @@
  * integrations side by side. GitHub OAuth records (Task-1444): connect,
  * refresh with rotation, clear and the 1.3 wire's refusals against a loopback
  * GitHub fake, and both skew directions against a `gateway-vault/1.2` peer.
- * Every value is fake.
+ * GitHub personal access tokens (`github-pat`, Task-1566, V1): put, get and
+ * clear verbatim and sealed, refused by a vault that does not seal, apart
+ * from the GitHub connection's record, and never asked of a 1.3 vault (O2).
+ * Every value is fake; a token with a real prefix is built at run time.
  */
 import assert from "node:assert/strict";
 import { X509Certificate, generateKeyPairSync } from "node:crypto";
@@ -1424,12 +1427,19 @@ test("GitHub over the link: connect seals a record without the access token; the
   const view = JSON.parse((record as { credential: string }).credential) as {
     accessToken: string;
   };
+  // 1.4 (Task-1566): the view names the GitHub user id, the identity
+  // evidence for a personal access token.
   assert.deepEqual(Object.keys(view), [
     "kind",
     "login",
+    "githubUserId",
     "accessToken",
     "expiresAt",
   ]);
+  assert.equal(
+    (view as unknown as { githubUserId: number }).githubUserId,
+    FAKE_GITHUB_USER.id,
+  );
   assert.equal(view.accessToken, github.issuedAccess.at(-1));
   assert.doesNotMatch(JSON.stringify(record), /fake-gh-refresh/);
   assert.deepEqual(githubRefreshesSent(), []);
@@ -1631,6 +1641,200 @@ test("GitHub connect answers decode: a login, or a shared failure; any other sha
     );
 });
 
+// --- github-pat (Task-1566, plan v03 §1, V1) --------------------------------
+
+/** A fake personal access token: its prefix joined at run time. */
+const FAKE_PAT =
+  ["gh", "p_"].join("") + "FAKEVAULTT1566SENTINEL".padEnd(40, "0");
+/** The edge's record, opaque to the vault. */
+const PAT_RECORD = JSON.stringify({
+  kind: "github-pat",
+  v: 1,
+  login: FAKE_GITHUB_USER.login,
+  githubUserId: FAKE_GITHUB_USER.id,
+  tokenKind: "classic",
+  token: FAKE_PAT,
+  addedAt: 1_900_000_000_000,
+});
+const PAT_DIR_ID = integrationDirId("u1", "github-pat");
+const patPlaintextOf = (dir: string): string =>
+  join(dir, "accounts", PAT_DIR_ID, INTEGRATION_FILE);
+const patSealedOf = (dir: string): string =>
+  join(dir, "sealed", PAT_DIR_ID, `${INTEGRATION_FILE}.sealed`);
+
+test("github-pat over the link: locked until unlock; put, get and clear verbatim, sealed; apart from the GitHub connection", async () => {
+  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.4");
+  assert.notEqual(PAT_DIR_ID, GH_DIR_ID);
+  const { dir } = sealingDir();
+  const v = await githubVault(dir);
+  const remote = await link(v.port);
+  // Locked: every operation says so and nothing is written.
+  assert.deepEqual(
+    await remote.integrationPut("u1", "github-pat", PAT_RECORD),
+    {
+      ok: false,
+      locked: true,
+    },
+  );
+  assert.deepEqual(await remote.integrationGet("u1", "github-pat"), {
+    ok: false,
+    locked: true,
+  });
+  assert.deepEqual(await remote.integrationClear("u1", "github-pat"), {
+    ok: false,
+    locked: true,
+  });
+  assert.equal(existsSync(patSealedOf(dir)), false);
+  await unlock(v.control);
+
+  assert.deepEqual(await remote.integrationGet("u1", "github-pat"), {
+    ok: false,
+    absent: true,
+  });
+  assert.deepEqual(
+    await remote.integrationPut("u1", "github-pat", PAT_RECORD),
+    {
+      ok: true,
+    },
+  );
+  // Sealed at once; the plaintext only under accounts/ (tmpfs).
+  assert.ok(existsSync(patSealedOf(dir)));
+  assert.ok(!readFileSync(patSealedOf(dir), "utf8").includes(FAKE_PAT));
+  assert.equal(readFileSync(patPlaintextOf(dir), "utf8"), PAT_RECORD);
+  assert.deepEqual(await remote.integrationGet("u1", "github-pat"), {
+    ok: true,
+    credential: PAT_RECORD,
+  });
+  // Never refreshed, never sent anywhere.
+  assert.equal(github.seen.length, 0);
+
+  // The connection beside it: clearing either leaves the other.
+  assert.deepEqual(await connectGithubU1(remote), {
+    ok: true,
+    login: FAKE_GITHUB_USER.login,
+  });
+  assert.deepEqual(await remote.integrationClear("u1", "github"), { ok: true });
+  assert.deepEqual(await remote.integrationGet("u1", "github-pat"), {
+    ok: true,
+    credential: PAT_RECORD,
+  });
+  assert.deepEqual(await connectGithubU1(remote), {
+    ok: true,
+    login: FAKE_GITHUB_USER.login,
+  });
+  assert.deepEqual(await remote.integrationClear("u1", "github-pat"), {
+    ok: true,
+  });
+  assert.equal(existsSync(patSealedOf(dir)), false);
+  assert.equal(existsSync(patPlaintextOf(dir)), false);
+  assert.deepEqual(await remote.integrationGet("u1", "github-pat"), {
+    ok: false,
+    absent: true,
+  });
+  const connection = await remote.integrationGet("u1", "github");
+  assert.equal(connection.ok, true);
+
+  // A restart: the token comes back only sealed, opened by unlock.
+  assert.deepEqual(
+    await remote.integrationPut("u1", "github-pat", PAT_RECORD),
+    {
+      ok: true,
+    },
+  );
+  remote.close();
+  await v.close();
+  open.length = 0;
+  const { v: again, remote: relinked } = await githubRestarted(dir);
+  assert.deepEqual(await relinked.integrationGet("u1", "github-pat"), {
+    ok: true,
+    credential: PAT_RECORD,
+  });
+  for (const line of [...v.lines, ...again.lines])
+    assert.ok(!line.includes(FAKE_PAT), line);
+});
+
+test("github-pat: a vault that does not seal refuses the put and writes nothing (PD10)", async () => {
+  // No recipients: this vault keeps Atlassian API tokens in the clear, but
+  // never a personal access token.
+  const dir = mkdtempSync(join(root, "vault-plain-"));
+  const v = await vault(dir);
+  const remote = await link(v.port);
+  assert.deepEqual(
+    await remote.integrationPut("u1", "github-pat", PAT_RECORD),
+    {
+      ok: false,
+      unsealed: true,
+    },
+  );
+  assert.equal(existsSync(join(dir, "accounts", PAT_DIR_ID)), false);
+  assert.deepEqual(await remote.integrationGet("u1", "github-pat"), {
+    ok: false,
+    absent: true,
+  });
+  assert.deepEqual(await remote.integrationPut("u1", "atlassian", CREDENTIAL), {
+    ok: true,
+  });
+
+  // The in-process vault's integrations (no `written` hook) refuse it too.
+  const inProcess = createVaultIntegrations({ stateDir: dir });
+  assert.deepEqual(
+    await inProcess.integrationPut("u2", "github-pat", PAT_RECORD),
+    { ok: false, unsealed: true },
+  );
+  assert.equal(
+    existsSync(join(dir, "accounts", integrationDirId("u2", "github-pat"))),
+    false,
+  );
+  await inProcess.close();
+  for (const line of v.lines) assert.ok(!line.includes(FAKE_PAT), line);
+});
+
+test("github-pat on the wire: an oversize, empty or OAuth-shaped put and a connect are refused before any effect", async () => {
+  const { dir } = sealingDir();
+  const v = await githubVault(dir);
+  await unlock(v.control);
+  const raw = await rawLink(v.port);
+  const before = accountsSnapshot(dir);
+  for (const [method, body] of [
+    [
+      VAULT_METHODS.integrationPut,
+      {
+        userId: "u1",
+        integration: "github-pat",
+        credential: "x".repeat(MAX_INTEGRATION_CREDENTIAL + 1),
+      },
+    ],
+    [
+      VAULT_METHODS.integrationPut,
+      { userId: "u1", integration: "github-pat", credential: "" },
+    ],
+    [
+      VAULT_METHODS.integrationPut,
+      {
+        userId: "u1",
+        integration: "github-pat",
+        credential: JSON.stringify({ kind: "github-oauth", v: 1 }),
+      },
+    ],
+    [
+      VAULT_METHODS.integrationConnect,
+      {
+        userId: "u1",
+        integration: "github-pat",
+        code: FAKE_GITHUB_CODE,
+        redirectUri: FAKE_GITHUB_REDIRECT,
+      },
+    ],
+  ] as const)
+    assert.equal(
+      await raw(method, body),
+      "refused",
+      JSON.stringify(body).slice(0, 80),
+    );
+  assert.equal(accountsSnapshot(dir), before, "nothing written");
+  assert.equal(github.seen.length, 0, "nobody called");
+});
+
 // --- version skew: gateway-vault/1.3 is additive (Task-1444 AC7, F14) ------
 
 const VAULT_1_2: ConnectionProtocol = {
@@ -1643,12 +1847,15 @@ const VAULT_1_2: ConnectionProtocol = {
  * are 1.2's, so a GitHub integration is refused as invalid and `github.token`
  * is an unknown method. It answers each Atlassian and Slack get with a record.
  */
-async function vault12(): Promise<{ port: number; asked: string[] }> {
+async function vault12(
+  protocol: ConnectionProtocol = VAULT_1_2,
+  integrations: readonly string[] = ["atlassian", "slack"],
+): Promise<{ port: number; asked: string[] }> {
   const asked: string[] = [];
   const pinned = new X509Certificate(edgeId.certPem).fingerprint256;
   const integration = (body: Record<string, unknown>): string => {
     const { integration } = body;
-    if (integration !== "atlassian" && integration !== "slack")
+    if (typeof integration !== "string" || !integrations.includes(integration))
       throw new WorkerMethodError("invalid_params", "Invalid integration.");
     return integration;
   };
@@ -1668,20 +1875,19 @@ async function vault12(): Promise<{ port: number; asked: string[] }> {
       const handle =
         (method: string, answer: (which: string) => unknown) =>
         (payload: ReturnType<typeof vaultMessage>) => {
-          asked.push(method);
-          return Promise.resolve(
-            vaultMessage(answer(integration(vaultBody(payload)))),
-          );
+          const body = vaultBody(payload);
+          asked.push(`${method} ${String(body.integration)}`);
+          return Promise.resolve(vaultMessage(answer(integration(body))));
         };
       const connection = new WorkerConnection(socketEndpoint(socket), {
-        protocol: VAULT_1_2,
+        protocol,
         handshake: { role: "server", admit: () => undefined },
         limits: VAULT_LIMITS,
         handlers: {
           [VAULT_METHODS.hello]: () =>
             Promise.resolve(
               vaultMessage({
-                version: VAULT_1_2.version,
+                version: protocol.version,
                 needsLogin: [],
                 locked: false,
                 accountsDir: "/nowhere",
@@ -1790,4 +1996,76 @@ test("a 1.2 edge links to a 1.3 vault: its Atlassian and Slack operations work",
   })) as { record: { ok: boolean } };
   assert.equal(slackRecord.record.ok, true);
   assert.equal(github.seen.length, 0, "an old edge sends no GitHub request");
+});
+
+test("a 1.4 edge links to a 1.3 vault (O2): no github-pat request is sent; get answers absent, put and clear unavailable; GitHub still works", async () => {
+  const old = await vault12(
+    {
+      version: "gateway-vault/1.3",
+      compatible: GATEWAY_VAULT_PROTOCOL.compatible,
+    },
+    ["atlassian", "slack", "github"],
+  );
+  const remote = await link(old.port);
+  assert.deepEqual(await remote.integrationGet("u1", "github-pat"), {
+    ok: false,
+    absent: true,
+  });
+  assert.deepEqual(
+    await remote.integrationPut("u1", "github-pat", PAT_RECORD),
+    {
+      ok: false,
+      unavailable: true,
+    },
+  );
+  assert.deepEqual(await remote.integrationClear("u1", "github-pat"), {
+    ok: false,
+    unavailable: true,
+  });
+  assert.deepEqual(old.asked, [], "nothing reached the old vault");
+  // The connection's record is 1.3's and still answers.
+  assert.deepEqual(await remote.integrationGet("u1", "github"), {
+    ok: true,
+    credential: '{"which":"github"}',
+  });
+  assert.deepEqual(old.asked, [`${VAULT_METHODS.integrationGet} github`]);
+  assert.ok(remote.connected(), "the link stays up");
+});
+
+test("without a link the edge cannot tell the vault's version: github-pat answers unavailable, never absent", async () => {
+  // A port nothing listens on: the remote vault never links.
+  const probe = tls.createServer();
+  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const port = (probe.address() as { port: number }).port;
+  await new Promise((done) => probe.close(done));
+  const remote = createRemoteVault(
+    {
+      host: "127.0.0.1",
+      port,
+      tls: {
+        keyPem: edgeId.keyPem,
+        certPem: edgeId.certPem,
+        peerCertPem: vaultId.certPem,
+      },
+    },
+    {
+      profiles: () => [],
+      liveLeases: () => [],
+      report: () => {},
+      log: () => {},
+    },
+  );
+  open.push(remote);
+  assert.equal(remote.connected(), false);
+  assert.deepEqual(await remote.integrationGet("u1", "github-pat"), {
+    ok: false,
+    unavailable: true,
+  });
+  assert.deepEqual(
+    await remote.integrationPut("u1", "github-pat", PAT_RECORD),
+    {
+      ok: false,
+      unavailable: true,
+    },
+  );
 });
