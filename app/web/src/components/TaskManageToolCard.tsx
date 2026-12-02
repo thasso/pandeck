@@ -365,7 +365,7 @@ function TaskChip({
     <Button
       variant="ghost"
       size="xs"
-      className="min-w-0 max-w-full"
+      className="min-w-0 max-w-full shrink"
       onClick={() => onOpenTask(id)}
       title="Open task details"
     >

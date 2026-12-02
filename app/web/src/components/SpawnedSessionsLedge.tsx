@@ -162,7 +162,7 @@ export function SpawnedSessionsLedge({
       <Button
         variant="secondary"
         size="xs"
-        className="min-w-0"
+        className="min-w-0 shrink"
         title={`Open “${stallTitle(view.stall)}”`}
         aria-label={`Stalled: ${stallLabel(view.stall)}`}
         onClick={() => {

@@ -242,7 +242,12 @@ function AnswerLine({
       {labels.length > 0 && (
         <div className="flex flex-wrap gap-1">
           {labels.map((label, i) => (
-            <Badge key={i} variant="secondary">
+            // An answer is a sentence the user chose: wrap it, never clip it.
+            <Badge
+              key={i}
+              variant="secondary"
+              className="h-auto max-w-full justify-start whitespace-normal"
+            >
               <Markdown text={label} inline />
             </Badge>
           ))}

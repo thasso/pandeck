@@ -76,6 +76,10 @@ import {
   PullRequestStory,
   type PullRequestStoryProps,
 } from "./stories/worktree/PullRequests.stories.tsx";
+import {
+  ChatPhoneLongContentStory,
+  PhoneDark as LongContentPhoneDark,
+} from "./stories/chat/ChatPhoneLongContent.stories.tsx";
 import type { StoryPreviewId } from "./storyCatalog.ts";
 
 function argsOf(story: {
@@ -160,6 +164,9 @@ const storyRenderers: Record<StoryPreviewId, () => ReactElement> = {
   ),
   "chat-activity-transcript--expanded": () => (
     <ChatActivityTranscript {...TranscriptExpanded.args} />
+  ),
+  "chat-phone-long-content--phone-dark": () => (
+    <ChatPhoneLongContentStory {...LongContentPhoneDark.args} />
   ),
   "chat-activity-transcript--phone": () => (
     <ChatActivityTranscript {...TranscriptPhone.args} />
