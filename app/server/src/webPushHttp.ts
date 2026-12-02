@@ -13,6 +13,32 @@ import {
 
 const MAX_BODY_BYTES = 16_384;
 
+/**
+ * The origin a subscription's notifications navigate within: the INSTALLATION
+ * that subscribed, not the server that stored it. Those differ whenever the
+ * page and the API are on different origins (the Vite dev server beside the
+ * API), and a click target on the API's origin is one the push worker must
+ * refuse. The browser sets `Origin` on the subscribe request, so it names the
+ * installation; it is used only when the CORS guard admitted it. Without one
+ * (same-origin requests may omit it) the request's public base URL stands in.
+ */
+export function webPushInstallationOrigin(
+  originHeader: string | string[] | undefined,
+  originAllowed: boolean,
+  requestBaseUrl: string | undefined,
+): string | undefined {
+  const value = Array.isArray(originHeader) ? originHeader[0] : originHeader;
+  if (value && value !== "null" && originAllowed) {
+    try {
+      const origin = new URL(value).origin;
+      if (origin !== "null") return origin;
+    } catch {
+      // Malformed: fall back to the request's own base URL.
+    }
+  }
+  return requestBaseUrl;
+}
+
 /** Authenticated HTTP surface for one installation's Declarative Web Push subscription. */
 export async function handleWebPushApi(
   req: IncomingMessage,

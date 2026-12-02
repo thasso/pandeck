@@ -110,3 +110,29 @@ describe("push service worker", () => {
     expect(sw.openWindow).toHaveBeenCalledWith("/");
   });
 });
+
+// Review C2: a same-origin URL whose path starts `//` passes the origin check
+// but would resolve to another host when handed on as a path.
+describe("push service worker: protocol-relative paths", () => {
+  const crafted = { navigate: "https://pa.example.test//evil.example/phish" };
+
+  it("opens the root, not another host, when no window is open", async () => {
+    const sw = worker();
+    await sw.dispatch("notificationclick", {
+      notification: { close: vi.fn(), data: crafted },
+    });
+    expect(sw.openWindow).toHaveBeenCalledWith("/");
+  });
+
+  it("hands an open window the root, not the crafted path", async () => {
+    const open = client(true);
+    const sw = worker([open]);
+    await sw.dispatch("notificationclick", {
+      notification: { close: vi.fn(), data: crafted },
+    });
+    expect(open.postMessage).toHaveBeenCalledWith({
+      type: "pa-open-target",
+      target: "/",
+    });
+  });
+});

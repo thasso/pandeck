@@ -44,7 +44,10 @@ function readNotification(event) {
   };
 }
 
-// Only this origin's paths: anything else opens the app's root instead.
+// Only this origin's paths: anything else opens the app's root instead. A
+// pathname starting `//` (or carrying `\`, which browsers normalize to `/`)
+// passes the origin check here but is a protocol-relative URL once handed on
+// as a path, so it is refused too (the same rule as `lib/openTarget.ts`).
 function sameOriginPath(value) {
   try {
     const url = new URL(
@@ -52,7 +55,9 @@ function sameOriginPath(value) {
       self.location.origin,
     );
     if (url.origin !== self.location.origin) return "/";
-    return `${url.pathname}${url.search}${url.hash}`;
+    const path = `${url.pathname}${url.search}${url.hash}`;
+    if (path.startsWith("//") || path.includes("\\")) return "/";
+    return path;
   } catch {
     return "/";
   }

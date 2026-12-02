@@ -100,8 +100,11 @@ The server sends every subscription the same Declarative Web Push payload
 subscription comes from depends on the browser (`webPushBrowserSupport` in
 `app/web/src/lib/webPush.ts`):
 
-- **Safari 18.4+** offers `window.pushManager` and shows the payload itself. No
-  service worker is involved.
+- **Safari 18.4+** offers `window.pushManager`, so subscribing needs no service
+  worker and Safari can show the payload by itself. Production still installs
+  the root worker, which WebKit shares with the window subscription: its `push`
+  handler shows the notification, and a shown replacement suppresses Safari's
+  own copy, so it appears once.
 - **Chrome, Edge, Firefox and older Safari** subscribe through a service
   worker's `pushManager`. `app/web/public/push-sw.js` handles `push` by showing
   the payload's notification and `notificationclick` by routing to its
@@ -115,6 +118,15 @@ Production's caching `sw.js` imports `push-sw.js`. The dev server registers
 Either way the worker is registered when the Notifications settings page checks
 support, so a browser that never opens it never gets a dev worker. Push needs a
 secure context: HTTPS, or `localhost`.
+
+A subscription stores the origin its notifications navigate within: the page
+that subscribed, taken from the subscribe request's `Origin` when the CORS guard
+admits it, and otherwise the request's public base URL
+(`webPushInstallationOrigin` in `app/server/src/webPushHttp.ts`). The two differ
+whenever the page and the API are on different origins, as with the Vite dev
+server, and the push worker refuses a target on any origin but its own. It also
+refuses a same-origin path starting `//`, which would resolve to another host
+once handed on as a path.
 
 ## Private push state
 
