@@ -5,10 +5,7 @@
  * needs are inverted behind {@link HarnessHost}, so this module must never
  * import hub.ts.
  */
-import type {
-  AgentSessionEvent,
-  CompactionResult,
-} from "@earendil-works/pi-coding-agent";
+import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type {
   AgentType,
   DisplayAttachment,
@@ -41,6 +38,7 @@ import { memoryScheduler } from "../memory/memoryScheduler.ts";
 import { buildModelPromptWithAttachments } from "../promptAttachments.ts";
 import { findModel, toModelOption, type PiModel } from "./models.ts";
 import {
+  localPolicyRunFailure,
   providerErrorDisplayText,
   runFailureFacts,
   shouldSuppressProviderRetry,
@@ -84,6 +82,7 @@ import {
   finishHostCommandCard,
   finishHostCommandTool,
   hostCommandTurn,
+  HostCommandRefusalError,
   openHostCommandTurn,
   updateHostCommandTool,
   type HostCommandResult,
@@ -1112,7 +1111,14 @@ export class PiLiveSession implements LiveSession {
         commit: toCommitDisplay(result),
       });
     } catch (err) {
-      this.finishSyntheticTool(toolId, errorText(err), true);
+      // Accepting commits the dry run's stored message: no provider call, so
+      // its failure is PA's own, never the account's evidence.
+      this.finishSyntheticTool(
+        toolId,
+        errorText(err),
+        true,
+        localPolicyRunFailure(),
+      );
     }
   }
 
@@ -1636,15 +1642,19 @@ export class PiLiveSession implements LiveSession {
 
   /**
    * The {@link SyntheticToolHost} compaction step: pi's own `AgentSession`
-   * compaction. pi never declines, so this always reports `compacted`; its
+   * compaction. pi's refusal before its preconditions passed made no provider
+   * call, so it throws {@link HostCommandRefusalError} (local policy); any later
+   * failure rejects as pi raised it and keeps its provider classification. Its
    * `compaction_end` event handles the memory reset for automatic compaction,
    * and the host command path resets again (idempotent) for this manual one.
    */
   async compactContext(
     customInstructions?: string,
   ): Promise<HostCompactionOutcome> {
-    const result: CompactionResult =
-      await this.engine.compact(customInstructions);
+    const outcome = await this.engine.compact(customInstructions);
+    if (outcome.kind === "refused")
+      throw new HostCommandRefusalError(outcome.reason);
+    const { result } = outcome;
     return {
       kind: "compacted",
       summary: result.summary,

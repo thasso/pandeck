@@ -275,5 +275,6 @@ export async function buildAgentOptions(
     materializeSkills: materializeSkillsThroughWorker,
     agent,
     persistOutput: persistSessionOutput,
+    compactionPreconditions: { passed: false },
   });
 }

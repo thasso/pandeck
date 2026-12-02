@@ -42,7 +42,7 @@ const { createSession } = await import("./harnesses/create.ts");
 const { updateSettings, getSettings } = await import("./settings.ts");
 updateSettings({ claudeSdk: { enabled: true } });
 const { sessionRuntime } = await import("./session/runtimeInstance.ts");
-const { promptRuntimeSessionWithRuntime } =
+const { ensureRuntimeSessionWithRuntime, promptRuntimeSessionWithRuntime } =
   await import("./session/runtimePrompt.ts");
 const lifecycle = await import("./session/runtime/liveSession.ts");
 const health = await import("./accountHealth.ts");
@@ -1927,12 +1927,25 @@ async function mythosFixture({ refuseQueries = false } = {}) {
   });
   const providerId = randomUUID();
   const queries: ClaudeQueryParams[] = [];
+  /** The next query's stream fails with this, as a provider call would. */
+  let providerFailure: string | undefined;
+  /** Fields the next query's `result` carries: an error answer, ending cleanly. */
+  let resultFields: Record<string, unknown> | undefined;
+  /** Frames the next query yields before that `result`. */
+  let leadFrames: readonly Record<string, unknown>[] = [];
   const seam: ClaudeSdkSeam = {
     query(params) {
       queries.push(params);
       if (refuseQueries) throw new Error("no provider call may happen");
+      const failure = providerFailure;
+      providerFailure = undefined;
+      const answer = resultFields;
+      resultFields = undefined;
+      const lead = leadFrames;
+      leadFrames = [];
       return {
         async *[Symbol.asyncIterator]() {
+          if (failure !== undefined) throw new Error(failure);
           if (typeof params.prompt !== "string") {
             const iterator = params.prompt[Symbol.asyncIterator]();
             await iterator.next();
@@ -1944,6 +1957,12 @@ async function mythosFixture({ refuseQueries = false } = {}) {
             session_id: providerId,
             uuid: randomUUID(),
           } as ClaudeSdkMessage;
+          for (const frame of lead)
+            yield {
+              session_id: providerId,
+              uuid: randomUUID(),
+              ...frame,
+            } as unknown as ClaudeSdkMessage;
           yield {
             type: "result",
             subtype: "success",
@@ -1952,6 +1971,7 @@ async function mythosFixture({ refuseQueries = false } = {}) {
             uuid: randomUUID(),
             total_cost_usd: 0,
             modelUsage: {},
+            ...answer,
           } as unknown as ClaudeSdkMessage;
         },
       };
@@ -2013,6 +2033,16 @@ async function mythosFixture({ refuseQueries = false } = {}) {
     runStarts: () => runStarts,
     flipOnNextRun: () => {
       flipOnStart = true;
+    },
+    failNextQuery: (message: string) => {
+      providerFailure = message;
+    },
+    answerNextQueryWith: (
+      fields: Record<string, unknown>,
+      before: readonly Record<string, unknown>[] = [],
+    ) => {
+      resultFields = fields;
+      leadFrames = before;
     },
     toPrivate,
     /** Native history without a provider call: the session resumes this id. */
@@ -2141,6 +2171,479 @@ test.each(["before the turn", "at the open"] as const)(
     }
   },
 );
+
+/**
+ * Worded like a quota failure and naming the bound account, whose own name
+ * reads like one: only explicit local-policy facts keep the runtime from
+ * classifying it as that account's provider failure.
+ */
+const QUOTA_WORDING =
+  "usage limit 401 account: usage limit reached, try again later.";
+
+type MythosFixture = Awaited<ReturnType<typeof mythosFixture>>;
+
+/** Every host-command error PA decides itself, set up on a live Claude session. */
+const LOCAL_HOST_COMMAND_FAILURES: ReadonlyArray<{
+  site: string;
+  run: (f: MythosFixture) => Promise<unknown>;
+  error: string;
+}> = [
+  ...(["/commit", "/push", "/pr"] as const).map((command) => ({
+    site: `${command} refused in Plan`,
+    run: async (f: MythosFixture) => {
+      (f.live as unknown as { mode: string }).mode = "plan";
+      const host = await import("./hostSlashCommands.ts");
+      const runner = host.hostSlashCommandRunner(command.slice(1));
+      await runner!(f.live, "");
+    },
+    error: `This session is in Plan, so ${command} did not run. Switch the session to Build first.`,
+  })),
+  ...(["/commit", "/push", "/pr"] as const).map((command) => ({
+    site: `${command} failing in its workflow`,
+    run: async (f: MythosFixture) => {
+      vi.spyOn(f.live, "commitWorkflowContext").mockImplementation(() => {
+        throw new Error(QUOTA_WORDING);
+      });
+      const host = await import("./hostSlashCommands.ts");
+      const runner = host.hostSlashCommandRunner(command.slice(1));
+      await runner!(f.live, "");
+    },
+    error: QUOTA_WORDING,
+  })),
+  {
+    site: "/clear failing in the harness",
+    run: async (f) => {
+      vi.spyOn(f.live, "clearContext").mockRejectedValue(
+        new Error(QUOTA_WORDING),
+      );
+      const { runClearForHost } = await import("./hostSlashCommands.ts");
+      await runClearForHost(f.live);
+    },
+    error: QUOTA_WORDING,
+  },
+  {
+    site: "/compact refused for a personal account",
+    run: async (f) => {
+      const read = sessionStore.getIncludingDeleted.bind(sessionStore);
+      vi.spyOn(sessionStore, "getIncludingDeleted").mockImplementation(
+        (sessionId) => {
+          const row = read(sessionId);
+          return row && sessionId === f.id
+            ? { ...row, requiresEnterprise: true }
+            : row;
+        },
+      );
+      const { runCompactForHost } = await import("./hostSlashCommands.ts");
+      await runCompactForHost(f.live, "");
+    },
+    error:
+      "This session requires an enterprise account, but its bound account usage limit 401 account is not marked as enterprise.",
+  },
+  {
+    site: "/compact failing in its memory flush",
+    run: async (f) => {
+      const { memoryScheduler } = await import("./memory/memoryScheduler.ts");
+      vi.spyOn(memoryScheduler, "flushBeforeReset").mockRejectedValue(
+        new Error(QUOTA_WORDING),
+      );
+      const { runCompactForHost } = await import("./hostSlashCommands.ts");
+      await runCompactForHost(f.live, "");
+    },
+    error: QUOTA_WORDING,
+  },
+  {
+    site: "/compact refused by the harness",
+    run: async (f) => {
+      const { HostCommandRefusalError } =
+        await import("./sessionKit/hostCommandTurn.ts");
+      vi.spyOn(f.live, "compactContext").mockRejectedValue(
+        new HostCommandRefusalError(QUOTA_WORDING),
+      );
+      const { runCompactForHost } = await import("./hostSlashCommands.ts");
+      await runCompactForHost(f.live, "");
+    },
+    error: QUOTA_WORDING,
+  },
+];
+
+test("the quota-like wording would be account evidence if it were read", async () => {
+  const { analyzeProviderError, runFailureFacts } =
+    await import("./providerErrors.ts");
+  for (const text of [QUOTA_WORDING, "usage limit 401 account"]) {
+    const { kind } = runFailureFacts(
+      analyzeProviderError(text, { provider: "claude-sdk" }),
+    );
+    // A limit benches the account; a 401 reads as a dead login.
+    assert.ok(kind === "quota" || kind === "auth", `${text}: ${kind}`);
+  }
+});
+
+test.each(LOCAL_HOST_COMMAND_FAILURES)(
+  "$site is local policy end to end: no health, bench or switch",
+  async ({ run, error }) => {
+    const f = await mythosFixture();
+    try {
+      // A viewed session's harness is bound to its runtime, as the command
+      // dispatcher's `ensureViewingHarness` leaves it.
+      ensureRuntimeSessionWithRuntime(sessionRuntime, f.live);
+      await run(f);
+      assert.equal(f.runStarts(), 1, "the command ran as one synthetic turn");
+      assert.deepEqual(
+        f.reports.map((report) => report.failure),
+        [{ kind: "unknown", localPolicy: true }],
+      );
+      assert.equal(f.reports[0]?.errorMessage, error);
+      assert.equal(f.queries.length, 0, "no provider call");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      f.assertNoEvidence();
+    } finally {
+      vi.restoreAllMocks();
+      await f.dispose();
+    }
+  },
+);
+
+test("/compact failing in its provider call keeps the provider's classification", async () => {
+  const f = await mythosFixture();
+  try {
+    // A first turn gives the session native history to compact.
+    await promptRuntimeSessionWithRuntime(sessionRuntime, f.live, "First");
+    f.spyHealth.failed.mockClear();
+    f.spyHealth.working.mockClear();
+    f.failNextQuery("Claude AI usage limit reached, try again later.");
+    const { runCompactForHost } = await import("./hostSlashCommands.ts");
+    await runCompactForHost(f.live, "");
+    assert.equal(f.queries.length, 2, "the compaction asked the provider");
+    assert.equal(f.reports.length, 1);
+    const failure = f.reports[0]?.failure;
+    assert.equal(failure?.kind, "quota");
+    assert.equal(failure?.localPolicy, undefined);
+    assert.equal(f.spyHealth.failed.mock.calls.length, 1);
+    assert.equal(f.spyHealth.failed.mock.calls[0]?.[0], f.bound);
+  } finally {
+    await f.dispose();
+  }
+});
+
+/**
+ * A real pi session on "usage limit 401 account" behind the real runtime and
+ * health tracker, its provider scripted: each call answers with
+ * `answers.shift()`, a text or `{ error }` as the provider's failure.
+ */
+async function piCompactFixture() {
+  const bound = account("openai-codex", "usage limit 401 account");
+  const answers: Array<string | { error: string }> = [];
+  let providerCalls = 0;
+  const internals = piStore as unknown as {
+    openEngine: (
+      spec: PiEngineOpenSpec,
+    ) => Promise<{ engine: PiEngineHandle; info: unknown }>;
+  };
+  const original = internals.openEngine.bind(piStore);
+  const factory = vi
+    .spyOn(internals, "openEngine")
+    .mockImplementation(async (spec) => {
+      const opened = await original(spec);
+      const session = nativePiSessionForTests(opened.engine);
+      session.setAutoRetryEnabled(false);
+      session.settingsManager.applyOverrides({
+        compaction: { keepRecentTokens: 1 },
+      });
+      session.agent.streamFunction = (model) => {
+        providerCalls += 1;
+        const answer = answers.shift() ?? "Answer";
+        const failed = typeof answer !== "string";
+        const message: AssistantMessage = {
+          role: "assistant",
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          content: [{ type: "text", text: failed ? "" : answer }],
+          stopReason: failed ? "error" : "stop",
+          ...(failed ? { errorMessage: answer.error } : {}),
+          timestamp: Date.now(),
+          usage: {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 0,
+            cost: {
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+              total: 0,
+            },
+          },
+        };
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          stream.push({ type: "start", partial: message });
+          stream.push(
+            failed
+              ? { type: "error", reason: "error", error: message }
+              : { type: "done", reason: "stop", message },
+          );
+          stream.end();
+        });
+        return stream;
+      };
+      return opened;
+    });
+  const spyHealth = {
+    observe: vi.fn(health.observeAccountHealth),
+    failed: vi.fn(),
+    working: vi.fn(),
+  };
+  const spyTracker = health.trackSessionRunHealth(
+    {
+      session: sessionStore.get,
+      subscribeStarted: lifecycle.subscribeSessionRunStarted,
+      subscribeFailed: lifecycle.subscribeSessionRunFailed,
+      subscribeClosed: lifecycle.subscribeSessionTurnClosed,
+    },
+    spyHealth,
+  );
+  const live = await createSession({
+    harness: "pi",
+    agentType: "assistant",
+    credentialProfileId: bound,
+    model: await piModelForAccount(bound, "openai-codex", "gpt-5.5"),
+    thinkingLevel: "off",
+    title: "Pi compact",
+  });
+  const id = live.id;
+  const reports: import("./session/runtime/liveSession.ts").RunFailureReport[] =
+    [];
+  const offFailed = lifecycle.subscribeSessionRunFailed((report) => {
+    if (report.sessionId === id) reports.push(report);
+  });
+  ensureRuntimeSessionWithRuntime(sessionRuntime, live);
+  return {
+    bound,
+    live,
+    answers,
+    reports,
+    spyHealth,
+    providerCalls: () => providerCalls,
+    /** Turns enough for pi to have something to summarize. */
+    async history() {
+      for (const text of ["First", "Second", "Third"])
+        await promptRuntimeSessionWithRuntime(sessionRuntime, live, text);
+      reports.splice(0);
+      spyHealth.failed.mockClear();
+      spyHealth.working.mockClear();
+    },
+    assertNoEvidence() {
+      assert.equal(spyHealth.failed.mock.calls.length, 0);
+      assert.equal(spyHealth.working.mock.calls.length, 0);
+      assert.equal(health.readAccountBench(bound, "gpt-5.5"), undefined);
+      assert.notEqual(
+        profiles.credentialProfileSummaryById(bound)?.health.state,
+        "needs-login",
+      );
+      assert.equal(sessionStore.get(id)?.credentialProfileId, bound);
+      assert.ok(
+        !JSON.stringify(
+          sessionRuntime.get(id)?.clientTimeline() ?? [],
+        ).includes("Switched from"),
+      );
+    },
+    async dispose() {
+      offFailed();
+      spyTracker.dispose();
+      factory.mockRestore();
+      await sessionRuntime.disposeSession(id);
+      piStore.evict(id);
+      profiles.setCredentialProfileEnabled(bound, false);
+    },
+  };
+}
+
+test("pi refusing /compact before its preconditions pass is local policy end to end", async () => {
+  const f = await piCompactFixture();
+  try {
+    const { runCompactForHost } = await import("./hostSlashCommands.ts");
+    await runCompactForHost(f.live, "");
+    assert.deepEqual(
+      f.reports.map((report) => report.failure),
+      [{ kind: "unknown", localPolicy: true }],
+    );
+    assert.equal(
+      f.reports[0]?.errorMessage,
+      "Nothing to compact (session too small)",
+    );
+    assert.equal(f.providerCalls(), 0, "no provider call");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    f.assertNoEvidence();
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("pi /compact failing in its summarization call keeps the provider's classification", async () => {
+  const f = await piCompactFixture();
+  try {
+    await f.history();
+    const calls = f.providerCalls();
+    f.answers.push({ error: "Usage limit reached" });
+    const { runCompactForHost } = await import("./hostSlashCommands.ts");
+    await runCompactForHost(f.live, "");
+    assert.ok(f.providerCalls() > calls, "the compaction asked the provider");
+    assert.equal(f.reports.length, 1);
+    const failure = f.reports[0]?.failure;
+    assert.equal(failure?.kind, "quota");
+    assert.equal(failure?.localPolicy, undefined);
+    assert.equal(f.spyHealth.failed.mock.calls.length, 1);
+    assert.equal(f.spyHealth.failed.mock.calls[0]?.[0], f.bound);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("an unrecognized pi /compact failure after its preconditions keeps today's text classification", async () => {
+  const f = await piCompactFixture();
+  try {
+    await f.history();
+    f.answers.push({ error: "Summarizer hiccup 7f3a" });
+    const { runCompactForHost } = await import("./hostSlashCommands.ts");
+    await runCompactForHost(f.live, "");
+    assert.equal(f.reports.length, 1);
+    const [report] = f.reports;
+    assert.match(report!.errorMessage ?? "", /Summarizer hiccup 7f3a/);
+    const { analyzeProviderError, runFailureFacts } =
+      await import("./providerErrors.ts");
+    assert.deepEqual(
+      report!.failure,
+      runFailureFacts(
+        analyzeProviderError(report!.errorMessage!, {
+          provider: "openai-codex",
+          model: "gpt-5.5",
+        }),
+      ),
+    );
+    assert.equal(report!.failure?.localPolicy, undefined);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("/compact answered with an error result is the provider's failure, with its status, and account evidence", async () => {
+  const f = await mythosFixture();
+  try {
+    await promptRuntimeSessionWithRuntime(sessionRuntime, f.live, "First");
+    f.spyHealth.failed.mockClear();
+    f.spyHealth.working.mockClear();
+    // No iterator throw: the result alone says the call failed, and only its
+    // status says how.
+    f.answerNextQueryWith({
+      is_error: true,
+      api_error_status: 429,
+      result: "Request failed.",
+    });
+    const { runCompactForHost } = await import("./hostSlashCommands.ts");
+    await runCompactForHost(f.live, "");
+    assert.equal(f.queries.length, 2, "the compaction asked the provider");
+    assert.equal(f.reports.length, 1);
+    assert.equal(f.reports[0]?.errorMessage, "Request failed.");
+    const failure = f.reports[0]?.failure;
+    assert.equal(failure?.kind, "rate_limit");
+    assert.equal(failure?.localPolicy, undefined);
+    assert.equal(f.spyHealth.failed.mock.calls.length, 1);
+    assert.equal(f.spyHealth.failed.mock.calls[0]?.[0], f.bound);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("/compact the API refused for the model marks it unavailable on the bound account, as a turn does", async () => {
+  const { modelMarkedUnavailable } =
+    await import("./harnesses/modelUnavailability.ts");
+  const f = await mythosFixture();
+  try {
+    await promptRuntimeSessionWithRuntime(sessionRuntime, f.live, "First");
+    // The real account evidence, so the refusal reaches the model memory.
+    f.spyHealth.failed.mockClear();
+    f.spyHealth.failed.mockImplementation(health.reportAccountRunFailure);
+    // The captured refusal shape: a synthetic assistant `model_not_found`,
+    // then a result that restates it generically.
+    f.answerNextQueryWith({ is_error: true, result: "Request failed." }, [
+      {
+        type: "assistant",
+        error: "model_not_found",
+        parent_tool_use_id: null,
+        message: {
+          model: "<synthetic>",
+          content: [{ type: "text", text: "Request failed." }],
+          stop_reason: "stop_sequence",
+        },
+      },
+    ]);
+    const { runCompactForHost } = await import("./hostSlashCommands.ts");
+    await runCompactForHost(f.live, "");
+    assert.equal(f.queries.length, 2, "the compaction asked the provider");
+    assert.equal(f.reports.length, 1);
+    const failure = f.reports[0]?.failure;
+    assert.equal(failure?.kind, "model_unavailable");
+    assert.equal(failure?.localPolicy, undefined);
+    const refused = failure?.unavailableModelId;
+    assert.ok(refused, "the executing model is named");
+    assert.equal(f.spyHealth.failed.mock.calls[0]?.[0], f.bound);
+    assert.equal(modelMarkedUnavailable(f.bound, "claude-sdk", refused), true);
+    assert.equal(modelMarkedUnavailable(f.z, "claude-sdk", refused), false);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("/compact replaying a preserved old model error after its boundary marks nothing and fails nothing", async () => {
+  const { modelMarkedUnavailable, unavailableModelIds } =
+    await import("./harnesses/modelUnavailability.ts");
+  const f = await mythosFixture();
+  try {
+    await promptRuntimeSessionWithRuntime(sessionRuntime, f.live, "First");
+    f.spyHealth.failed.mockClear();
+    f.spyHealth.failed.mockImplementation(health.reportAccountRunFailure);
+    // History the boundary preserved, replayed under its own uuid: an old
+    // refusal of the model, not this compaction's.
+    f.answerNextQueryWith({}, [
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        compact_metadata: {
+          trigger: "manual",
+          pre_tokens: 1000,
+          post_tokens: 500,
+          preserved_messages: { uuids: ["old-model-error"] },
+        },
+      },
+      {
+        type: "assistant",
+        uuid: "old-model-error",
+        error: "model_not_found",
+        parent_tool_use_id: null,
+        message: {
+          model: "<synthetic>",
+          content: [{ type: "text", text: "Request failed." }],
+          stop_reason: "stop_sequence",
+        },
+      },
+    ]);
+    const { runCompactForHost } = await import("./hostSlashCommands.ts");
+    await runCompactForHost(f.live, "");
+    assert.equal(f.queries.length, 2, "the compaction asked the provider");
+    assert.deepEqual(f.reports, []);
+    assert.equal(f.spyHealth.failed.mock.calls.length, 0);
+    assert.deepEqual([...unavailableModelIds(f.bound, "claude-sdk")], []);
+    assert.equal(
+      modelMarkedUnavailable(f.bound, "claude-sdk", "mythos"),
+      false,
+    );
+  } finally {
+    await f.dispose();
+  }
+});
 
 test.each(["at the pre-check", "at the open"] as const)(
   "/compact refused %s leaves the delivered memory snapshot as it was",

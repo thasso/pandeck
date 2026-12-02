@@ -39,6 +39,7 @@ import type {
 } from "../harness.ts";
 import type { ToolSessionManager } from "../mcp/tool.ts";
 import type { IntegrationToolGates } from "../tools/toolPolicy.ts";
+import type { PiCompactionPreconditions } from "./compactionPreconditions.ts";
 import { compactionWindowFor } from "./compactionWindow.ts";
 import { modelRegistry, type PiModel } from "./models.ts";
 import {
@@ -72,6 +73,15 @@ type PiCommitSessionManager = ToolSessionManager &
 
 type PiClearContextResult =
   { kind: "skipped" } | { kind: "cleared"; tokensBefore?: number };
+
+/**
+ * A manual compaction's outcome. `refused` is pi's own refusal before its
+ * preconditions passed (`compactionPreconditions.ts`): no provider call was
+ * made. A failure after them rejects, as pi raised it.
+ */
+type PiCompactOutcome =
+  | { kind: "compacted"; result: CompactionResult }
+  | { kind: "refused"; reason: string };
 
 /**
  * What the engine did with a submit or a continuation, and when pi settled it.
@@ -135,7 +145,7 @@ export interface PiEngineHandle {
   /** Omit opaque OpenAI reasoning from context; `false` while streaming. */
   dropEncryptedReasoning(): Promise<boolean>;
   abort(): Promise<void>;
-  compact(instructions?: string): Promise<CompactionResult>;
+  compact(instructions?: string): Promise<PiCompactOutcome>;
   clearContext(): Promise<PiClearContextResult>;
   setModel(model: PiEngineModel): Promise<void>;
   setThinkingLevel(level: PiEngineThinkingLevel): Promise<void>;
@@ -285,6 +295,7 @@ const toolActivations = new WeakMap<PiEngineHandle, PiToolActivation>();
 export function localPiEngine(
   session: AgentSession,
   tools?: PiEngineTools,
+  compactionPreconditions?: PiCompactionPreconditions,
 ): PiEngineHandle {
   const listeners: Array<(event: AgentSessionEvent) => void> = [];
   let retrySettingsBeforeSuppression:
@@ -479,7 +490,21 @@ export function localPiEngine(
       await session.abort();
     },
     async compact(instructions) {
-      return session.compact(instructions);
+      // Without the observer (a suite's stand-in session) every error rethrows.
+      if (compactionPreconditions) compactionPreconditions.passed = false;
+      try {
+        return {
+          kind: "compacted",
+          result: await session.compact(instructions),
+        };
+      } catch (err) {
+        if (!compactionPreconditions || compactionPreconditions.passed)
+          throw err;
+        return {
+          kind: "refused",
+          reason: err instanceof Error ? err.message : String(err),
+        };
+      }
     },
     async clearContext() {
       if (session.messages.length === 0) return { kind: "skipped" };

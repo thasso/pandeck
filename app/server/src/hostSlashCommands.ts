@@ -3,7 +3,11 @@ import type {
   SessionMode,
   WorktreeProvisionDisplay,
 } from "@assistant/shared";
-import type { HostCommandResult } from "./sessionKit/hostCommandTurn.ts";
+import {
+  HostCommandProviderError,
+  HostCommandRefusalError,
+  type HostCommandResult,
+} from "./sessionKit/hostCommandTurn.ts";
 import type { RunFailureFacts } from "./session/adapters/contract.ts";
 import { localPolicyRunFailure } from "./providerErrors.ts";
 import { assertSessionModelEntitled } from "./sessionAccount.ts";
@@ -96,7 +100,8 @@ export interface SyntheticToolHost {
   updateSyntheticTool(output: string): void;
   /**
    * Finish the synthetic turn with plain tool output. `failure` classifies an
-   * error the caller knows the cause of (a local policy refusal).
+   * error the caller decided locally (`localPolicyRunFailure`); without it the
+   * runtime reads the error as the session's provider failure.
    */
   finishSyntheticTool(
     toolId: string,
@@ -139,6 +144,27 @@ export interface SyntheticToolHost {
 }
 
 /**
+ * End a host command's turn with an error Pandeck decided itself. Host commands
+ * make no call on the session's own provider except the harness's compaction
+ * step ({@link runCompactForHost}), so a refusal, a git or workflow failure, or
+ * a helper agent's error (accounted per attempt on the helper's own account,
+ * `harnesses/oneShot.ts`) is never the session account's provider evidence:
+ * its local-policy facts keep the runtime from re-reading the text.
+ */
+function finishWithLocalError(
+  host: SyntheticToolHost,
+  toolId: string,
+  err: unknown,
+): void {
+  host.finishSyntheticTool(
+    toolId,
+    err instanceof Error ? err.message : String(err),
+    true,
+    localPolicyRunFailure(),
+  );
+}
+
+/**
  * Refuse a git-writing host command while the session is in Plan, as a finished
  * error tool turn so the refusal is legible in the transcript. Deliberately
  * neutral wording: v1 Plan is a convention (the shell stays), so the message
@@ -156,10 +182,10 @@ function refusedInPlan(
     command: commandText,
     rawArgs,
   });
-  host.finishSyntheticTool(
+  finishWithLocalError(
+    host,
     toolId,
     `This session is in Plan, so ${name} did not run. Switch the session to Build first.`,
-    true,
   );
   return true;
 }
@@ -204,11 +230,7 @@ export async function runCommitForHost(
       commit: toCommitDisplay(result),
     });
   } catch (err) {
-    host.finishSyntheticTool(
-      toolId,
-      err instanceof Error ? err.message : String(err),
-      true,
-    );
+    finishWithLocalError(host, toolId, err);
   }
 }
 
@@ -246,11 +268,7 @@ export async function runPushForHost(
       push: await toLinkedPushDisplay(side, result),
     });
   } catch (err) {
-    host.finishSyntheticTool(
-      toolId,
-      err instanceof Error ? err.message : String(err),
-      true,
-    );
+    finishWithLocalError(host, toolId, err);
   }
 }
 
@@ -312,16 +330,17 @@ export async function runPrForHost(
         // The rich pull-request card lives in the store (`pullRequestCards.ts`),
         // injected like an approval; this turn just finishes with plain text.
         finishPullRequestTool(message, isError) {
-          if (activeToolId)
-            host.finishSyntheticTool(activeToolId, message, isError);
+          if (activeToolId) {
+            if (isError) finishWithLocalError(host, activeToolId, message);
+            else host.finishSyntheticTool(activeToolId, message, false);
+          }
           activeToolId = undefined;
         },
       },
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
     if (activeToolId) {
-      host.finishSyntheticTool(activeToolId, message, true);
+      finishWithLocalError(host, activeToolId, err);
       return;
     }
     try {
@@ -329,7 +348,7 @@ export async function runPrForHost(
         command: commandText,
         rawArgs,
       });
-      host.finishSyntheticTool(fallback.toolId, message, true);
+      finishWithLocalError(host, fallback.toolId, err);
     } catch {
       // Another run claimed the idle gap between phases. Preserve the original
       // workflow failure for Connection's outer error handler.
@@ -402,6 +421,9 @@ export async function runCompactForHost(
     command: commandText,
     rawArgs,
   });
+  // Set only while the harness compacts: the one step that may ask the
+  // session's provider, so the only one whose failure is provider evidence.
+  let compacting = false;
   try {
     assertSessionEnterpriseAccount(host);
     host.updateSyntheticTool("Compacting session context…");
@@ -411,7 +433,9 @@ export async function runCompactForHost(
     await memoryScheduler.flushBeforeReset(host.sessionId);
     // Setup may have finished during the flush; compaction is model-backed.
     assertNotFinishedSetup(host.sessionId);
+    compacting = true;
     const result = await host.compactContext(customInstructions);
+    compacting = false;
     if (result.kind === "skipped") {
       host.finishSyntheticTool(toolId, result.reason, false);
       return;
@@ -431,15 +455,28 @@ export async function runCompactForHost(
       },
     });
   } catch (err) {
+    // Everything around the compaction step is PA's own: the enterprise
+    // refusal, the memory flush, the setup check, the card. Inside it, the
+    // harness's typed refusals (the listing changed after the check above, a
+    // compaction already running, a Stop) are still PA's, made before any
+    // provider call; any other error is the provider's, classified as such.
+    if (
+      !compacting ||
+      err instanceof ModelUnavailableOnAccountError ||
+      err instanceof HostCommandRefusalError
+    ) {
+      finishWithLocalError(host, toolId, err);
+      return;
+    }
+    // The harness read the provider's structured answer: keep its facts.
+    if (err instanceof HostCommandProviderError) {
+      host.finishSyntheticTool(toolId, err.message, true, err.failure);
+      return;
+    }
     host.finishSyntheticTool(
       toolId,
       err instanceof Error ? err.message : String(err),
       true,
-      // The listing changed after the check above: still PA's refusal, made
-      // before any provider call, never provider evidence.
-      err instanceof ModelUnavailableOnAccountError
-        ? localPolicyRunFailure()
-        : undefined,
     );
   }
 }
@@ -479,11 +516,7 @@ export async function runClearForHost(host: SyntheticToolHost): Promise<void> {
           : {},
     });
   } catch (err) {
-    host.finishSyntheticTool(
-      toolId,
-      err instanceof Error ? err.message : String(err),
-      true,
-    );
+    finishWithLocalError(host, toolId, err);
   }
 }
 

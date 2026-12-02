@@ -75,6 +75,7 @@ import {
   type PiEngineTools,
 } from "./piEngine.ts";
 import { createPiBackgroundTools } from "./backgroundWorkExecutor.ts";
+import type { PiCompactionPreconditions } from "./compactionPreconditions.ts";
 
 /** Which transcript an engine runs on. */
 type PiEngineTranscript =
@@ -210,6 +211,8 @@ interface PiEngineStarted {
   session: AgentSession;
   /** Absent only for a suite's stand-in session. */
   tools?: PiEngineTools;
+  /** Absent only for a suite's stand-in session: compaction errors then rethrow. */
+  compactionPreconditions?: PiCompactionPreconditions;
   notices: PiEngineOpenInfo["notices"];
 }
 
@@ -414,11 +417,15 @@ export async function openPiEngine(
       );
   }
   const { sm, cwd } = await openTranscript(spec);
-  const { session, tools, notices } = await start(spec, ctx, {
-    sm,
-    cwd,
-    ...(model ? { model } : {}),
-  });
+  const { session, tools, compactionPreconditions, notices } = await start(
+    spec,
+    ctx,
+    {
+      sm,
+      cwd,
+      ...(model ? { model } : {}),
+    },
+  );
   try {
     assertAccountServesStartedModel(spec.credentialProfileId, session);
     if (spec.canonicalize) canonicalizeCreatedPiSession(session);
@@ -429,7 +436,7 @@ export async function openPiEngine(
   }
   const sessionFile = session.sessionFile;
   return {
-    engine: localPiEngine(session, tools),
+    engine: localPiEngine(session, tools, compactionPreconditions),
     info: {
       sessionId: session.sessionId,
       ...(sessionFile !== undefined ? { sessionFile } : {}),
@@ -568,6 +575,7 @@ const startPiSession: PiEngineStart = async (spec, ctx, { sm, cwd, model }) => {
         modelId,
       );
   }
+  const compactionPreconditions: PiCompactionPreconditions = { passed: false };
   const opts = await buildPiEngineOptions({
     kind,
     cwd,
@@ -577,6 +585,7 @@ const startPiSession: PiEngineStart = async (spec, ctx, { sm, cwd, model }) => {
     materializeSkills: ctx.materializeSkills,
     agent,
     persistOutput: ctx.persistOutput,
+    compactionPreconditions,
   });
   const activeSessionId = sm.getSessionId();
   // The engine's own Build/Plan copy; the server keeps it in step.
@@ -747,5 +756,10 @@ const startPiSession: PiEngineStart = async (spec, ctx, { sm, cwd, model }) => {
       message: `Extension "${err.path}" failed to load: ${err.error}`,
     });
   }
-  return { session, tools: { activation, mode }, notices };
+  return {
+    session,
+    tools: { activation, mode },
+    compactionPreconditions,
+    notices,
+  };
 };

@@ -62,6 +62,12 @@ class OutputQueue implements AsyncIterable<ClaudeSdkMessage> {
     (result: IteratorResult<ClaudeSdkMessage>) => void
   > = [];
   private closed = false;
+  private terminalFailure: Error | undefined;
+
+  /** Once the queued messages are read, the iterator throws `error`. */
+  failAfterQueued(error: Error): void {
+    this.terminalFailure = error;
+  }
 
   emit(message: ClaudeSdkMessage): void {
     const waiter = this.waiters.shift();
@@ -80,6 +86,7 @@ class OutputQueue implements AsyncIterable<ClaudeSdkMessage> {
       next: () => {
         const value = this.values.shift();
         if (value) return Promise.resolve({ value, done: false });
+        if (this.terminalFailure) return Promise.reject(this.terminalFailure);
         if (this.closed)
           return Promise.resolve({ value: undefined, done: true });
         return new Promise((resolve) => this.waiters.push(resolve));
@@ -1787,7 +1794,11 @@ test("an aborted compaction wait cannot clear its successor's reservation", asyn
     interrupted.resolve(undefined);
     assert.equal(await oldCompact, "Compaction was stopped.");
     await until(() => h.query.inputs.length === 3);
-    await assert.rejects(h.session.compactContext(), /already running/);
+    // PA's own refusal, typed so `/compact` never reads it as the provider's.
+    await assert.rejects(h.session.compactContext(), {
+      name: "HostCommandRefusalError",
+      message: /already running/,
+    });
     h.query.output.emit(result("successor-compact-result"));
     assert.equal(((await newCompact) as { kind?: string }).kind, "skipped");
     h.session.finishSyntheticTool(toolId, "settled", false);
@@ -2228,3 +2239,325 @@ test("the standalone /compact query starts with the stored window too", async ()
   await compact;
   session.dispose();
 });
+
+/* ------- a compaction's error result is the provider's failure (F001) ------- */
+
+/** A result reporting a provider failure, with its structured fields. */
+function errorResult(
+  uuid: string,
+  fields: { status: number; type?: string; text: string },
+): ClaudeSdkMessage {
+  return {
+    ...(result(uuid) as object),
+    is_error: true,
+    api_error_status: fields.status,
+    ...(fields.type !== undefined ? { api_error_type: fields.type } : {}),
+    result: fields.text,
+  } as unknown as ClaudeSdkMessage;
+}
+
+/** How the synthetic `/compact` turn ended, as the runtime hears it. */
+function compactEnd(session: InstanceType<typeof ClaudeSdkSession>) {
+  const finish = vi.spyOn(session, "finishSyntheticTool");
+  const completed: Array<{ error: string | undefined; failure: unknown }> = [];
+  session.subscribeAdapterEvents((event) => {
+    if (event.type === "messageCompleted")
+      completed.push({ error: event.error, failure: event.failure });
+  });
+  return { finish, completed };
+}
+
+test("a retained /compact answered with an error result fails with the result's provider facts, not a skip", async () => {
+  const { runCompactForHost } = await import("../hostSlashCommands.ts");
+  const h = await retainedWindow();
+  const { finish, completed } = compactEnd(h.session);
+  try {
+    const compact = runCompactForHost(h.session, "");
+    await until(() => h.query.inputs.length === 2);
+    h.query.output.emit(
+      errorResult("quota-compact", {
+        status: 429,
+        text: "Claude AI usage limit reached, try again later.",
+      }),
+    );
+    // The SDK's generic wrapper, thrown after the result was read.
+    h.query.output.failAfterQueued(
+      new Error(
+        "Claude Code returned an error result: Claude AI usage limit reached, try again later.",
+      ),
+    );
+    await compact;
+    assert.equal(finish.mock.calls.length, 1);
+    const [, output, isError, failure] = finish.mock.calls[0]!;
+    assert.equal(output, "Claude AI usage limit reached, try again later.");
+    assert.equal(isError, true);
+    assert.equal((failure as { kind?: string })?.kind, "quota");
+    assert.equal((failure as { localPolicy?: true })?.localPolicy, undefined);
+    assert.deepEqual(completed.at(-1)?.failure, failure);
+  } finally {
+    await disposeRetained(h);
+  }
+});
+
+for (const ending of ["ends", "throws its wrapper"] as const) {
+  test(`a standalone /compact whose error result the iterator ${ending} after keeps its structured facts`, async () => {
+    const { runCompactForHost } = await import("../hostSlashCommands.ts");
+    const { session, queries } = makeHarness();
+    const { finish, completed } = compactEnd(session);
+    const compact = runCompactForHost(session, "");
+    await until(() => queries.length === 1);
+    // Only the status and type say this account cannot run the model: the
+    // wording alone reads as nothing in particular.
+    queries[0]!.output.emit(
+      errorResult("not-found-compact", {
+        status: 404,
+        type: "not_found_error",
+        text: "Request failed.",
+      }),
+    );
+    if (ending === "ends") queries[0]!.output.close();
+    else
+      queries[0]!.output.failAfterQueued(
+        new Error("Claude Code returned an error result: Request failed."),
+      );
+    await compact;
+    assert.equal(finish.mock.calls.length, 1);
+    const [, output, isError, failure] = finish.mock.calls[0]!;
+    assert.equal(output, "Request failed.");
+    assert.equal(isError, true);
+    assert.equal((failure as { kind?: string })?.kind, "model_unavailable");
+    assert.equal((failure as { localPolicy?: true })?.localPolicy, undefined);
+    assert.deepEqual(completed.at(-1)?.failure, failure);
+    session.dispose();
+  });
+}
+
+/* ---- a failure stated before a compaction's result is kept (F003) ---- */
+
+/**
+ * Frames an ordinary turn already reads as a provider failure, arriving before
+ * a compaction's generic error result. Whether `/compact` itself emits them is
+ * not observable from outside the CLI; the SDK's message union allows them.
+ */
+const compactSignals = [
+  {
+    name: "a structured cyber refusal",
+    frame: {
+      type: "system",
+      subtype: "model_refusal_no_fallback",
+      api_refusal_category: "cyber",
+      content: "Request declined.",
+      session_id: "provider-window",
+      uuid: "compact-refusal",
+    },
+    output: "Request declined.",
+    expect: { kind: "content_policy", cyberRefusal: true },
+  },
+  {
+    name: "a synthetic assistant model_not_found",
+    frame: {
+      type: "assistant",
+      error: "model_not_found",
+      parent_tool_use_id: null,
+      session_id: "provider-window",
+      uuid: "compact-assistant-error",
+      message: {
+        model: "<synthetic>",
+        content: [{ type: "text", text: "Request failed." }],
+        stop_reason: "stop_sequence",
+      },
+    },
+    output: "Request failed.",
+    expect: {
+      kind: "model_unavailable",
+      unavailableModelId: "claude-opus-5-5",
+    },
+  },
+  {
+    name: "a streamed refusal",
+    frame: {
+      type: "assistant",
+      parent_tool_use_id: null,
+      session_id: "provider-window",
+      uuid: "compact-streamed-refusal",
+      // A concrete model a turn would reconcile to; a compaction must not.
+      message: {
+        model: "claude-haiku-4-5",
+        content: [{ type: "text", text: "I can't summarize this." }],
+        stop_reason: "refusal",
+      },
+    },
+    output: "I can't summarize this.",
+    expect: { kind: "content_policy" },
+  },
+] as const;
+
+for (const path of ["retained", "standalone"] as const)
+  for (const ending of ["ends", "throws its wrapper"] as const)
+    for (const signal of compactSignals)
+      test(`a ${path} /compact keeps ${signal.name} before its error result when the iterator ${ending}`, async () => {
+        const { runCompactForHost } = await import("../hostSlashCommands.ts");
+        const retained =
+          path === "retained" ? await retainedWindow() : undefined;
+        const standalone = retained ? undefined : makeHarness();
+        const session = (retained ?? standalone)!.session;
+        const { finish, completed } = compactEnd(session);
+        const events: string[] = [];
+        session.subscribeAdapterEvents((event) => events.push(event.type));
+        try {
+          const compact = runCompactForHost(session, "");
+          await until(() =>
+            retained
+              ? retained.query.inputs.length === 2
+              : standalone!.queries.length === 1,
+          );
+          const output = (retained?.query ?? standalone!.queries[0]!).output;
+          const modelBefore = session.toRecord().modelId;
+          output.emit(signal.frame as unknown as ClaudeSdkMessage);
+          output.emit({
+            ...(result(`compact-${signal.name}`) as object),
+            is_error: true,
+            result: "Request failed.",
+          } as unknown as ClaudeSdkMessage);
+          if (ending === "ends") output.close();
+          else
+            output.failAfterQueued(
+              new Error(
+                "Claude Code returned an error result: Request failed.",
+              ),
+            );
+          await compact;
+          assert.equal(finish.mock.calls.length, 1);
+          const [, text, isError, failure] = finish.mock.calls[0]!;
+          assert.equal(text, signal.output);
+          assert.equal(isError, true);
+          assert.partialDeepStrictEqual(failure, signal.expect);
+          assert.equal(
+            (failure as { localPolicy?: true })?.localPolicy,
+            undefined,
+          );
+          assert.deepEqual(completed.at(-1)?.failure, failure);
+          // Only the failure is read: the frame reaches no transcript or model.
+          assert.ok(!events.includes("messageDelta"), events.join(", "));
+          assert.equal(session.toRecord().modelId, modelBefore);
+        } finally {
+          if (retained) await disposeRetained(retained);
+          else session.dispose();
+        }
+      });
+
+/* ---- preserved history replayed after the boundary is not new (F004) ---- */
+
+/** A manual boundary preserving `uuids`, which the CLI then replays. */
+function preservingBoundary(uuids: string[]): ClaudeSdkMessage {
+  return {
+    type: "system",
+    subtype: "compact_boundary",
+    session_id: "provider-window",
+    uuid: "compact-boundary",
+    compact_metadata: {
+      trigger: "manual",
+      pre_tokens: 1000,
+      post_tokens: 500,
+      preserved_messages: { anchor_uuid: "compact-boundary", uuids },
+    },
+  } as unknown as ClaudeSdkMessage;
+}
+
+/** An assistant message from history: answer, refusal or model error. */
+function historyAssistant(
+  uuid: string,
+  kind: "answer" | "refusal" | "model error",
+): ClaudeSdkMessage {
+  return {
+    type: "assistant",
+    parent_tool_use_id: null,
+    session_id: "provider-window",
+    uuid,
+    ...(kind === "model error" ? { error: "model_not_found" } : {}),
+    message: {
+      model: kind === "model error" ? "<synthetic>" : "claude-haiku-4-5",
+      content: [{ type: "text", text: `Earlier ${kind}.` }],
+      stop_reason: kind === "refusal" ? "refusal" : "end_turn",
+    },
+  } as unknown as ClaudeSdkMessage;
+}
+
+async function startCompaction(path: "retained" | "standalone") {
+  const { runCompactForHost } = await import("../hostSlashCommands.ts");
+  const retained = path === "retained" ? await retainedWindow() : undefined;
+  const standalone = retained ? undefined : makeHarness();
+  const session = (retained ?? standalone)!.session;
+  const card = vi.spyOn(session, "finishSyntheticCard");
+  const { finish, completed } = compactEnd(session);
+  const compact = runCompactForHost(session, "");
+  await until(() =>
+    retained
+      ? retained.query.inputs.length === 2
+      : standalone!.queries.length === 1,
+  );
+  return {
+    session,
+    card,
+    finish,
+    completed,
+    compact,
+    output: (retained?.query ?? standalone!.queries[0]!).output,
+    dispose: () =>
+      retained ? disposeRetained(retained) : Promise.resolve(session.dispose()),
+  };
+}
+
+for (const path of ["retained", "standalone"] as const) {
+  for (const kind of ["answer", "refusal", "model error"] as const)
+    test(`a ${path} /compact that replays a preserved ${kind} after its boundary is the compaction card`, async () => {
+      const c = await startCompaction(path);
+      try {
+        const modelBefore = c.session.toRecord().modelId;
+        c.output.emit(preservingBoundary(["kept-user", "kept-assistant"]));
+        c.output.emit(historyAssistant("kept-assistant", kind));
+        c.output.emit(result(`replay-${kind}`));
+        c.output.close();
+        await c.compact;
+        assert.equal(
+          c.finish.mock.calls.length,
+          0,
+          JSON.stringify(c.finish.mock.calls),
+        );
+        assert.equal(c.card.mock.calls.length, 1);
+        assert.equal(c.card.mock.calls[0]?.[0].kind, "compaction");
+        assert.ok(c.completed.every((end) => end.failure === undefined));
+        assert.equal(c.session.toRecord().modelId, modelBefore);
+      } finally {
+        await c.dispose();
+      }
+    });
+
+  test(`a ${path} /compact still fails on a new model error after its boundary`, async () => {
+    const c = await startCompaction(path);
+    try {
+      c.output.emit(preservingBoundary(["kept-assistant"]));
+      c.output.emit(historyAssistant("kept-assistant", "refusal"));
+      // Not among the preserved uuids: this compaction's own failure.
+      c.output.emit(historyAssistant("fresh-error", "model error"));
+      c.output.emit({
+        ...(result("fresh-error-result") as object),
+        is_error: true,
+        result: "Request failed.",
+      } as unknown as ClaudeSdkMessage);
+      c.output.close();
+      await c.compact;
+      assert.equal(c.card.mock.calls.length, 0);
+      assert.equal(c.finish.mock.calls.length, 1);
+      const [, text, isError, failure] = c.finish.mock.calls[0]!;
+      assert.equal(text, "Earlier model error.");
+      assert.equal(isError, true);
+      assert.partialDeepStrictEqual(failure, {
+        kind: "model_unavailable",
+        unavailableModelId: "claude-opus-5-5",
+      });
+    } finally {
+      await c.dispose();
+    }
+  });
+}

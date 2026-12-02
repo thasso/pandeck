@@ -138,6 +138,11 @@ export interface CompactBoundary {
   post?: number;
   /** First message the CLI kept verbatim after the boundary, when it names one. */
   firstKept?: string;
+  /**
+   * The uuids of the history the CLI kept (`preserved_messages.uuids`), which it
+   * replays after the boundary under those same uuids.
+   */
+  preserved?: readonly string[];
 }
 
 /**
@@ -159,6 +164,9 @@ export function compactBoundaryMetadata(
     return undefined;
   const meta = (maybe.compact_metadata ?? {}) as Record<string, unknown>;
   const preserved = meta.preserved_messages as { uuids?: unknown } | undefined;
+  const uuids = Array.isArray(preserved?.uuids)
+    ? preserved.uuids.filter((uuid): uuid is string => typeof uuid === "string")
+    : [];
   const firstKept =
     Array.isArray(preserved?.uuids) && typeof preserved.uuids[0] === "string"
       ? preserved.uuids[0]
@@ -168,6 +176,7 @@ export function compactBoundaryMetadata(
     pre: typeof meta.pre_tokens === "number" ? meta.pre_tokens : 0,
     ...(typeof meta.post_tokens === "number" ? { post: meta.post_tokens } : {}),
     ...(firstKept ? { firstKept } : {}),
+    ...(uuids.length ? { preserved: uuids } : {}),
   };
 }
 

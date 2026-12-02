@@ -256,9 +256,10 @@ function refusalCategoryOf(
  * (`resetAt`), never derived from a relative duration or from wording.
  */
 /**
- * The facts of a run PA itself refused before any provider call: never
- * re-analyzed from its text, and `kind: "unknown"` keeps every kind-keyed
- * consumer inert even where it ignores the marker.
+ * The facts of a run whose failure PA decided itself, without the session's
+ * provider (`RunFailureFacts.localPolicy`): never re-analyzed from its text,
+ * and `kind: "unknown"` keeps every kind-keyed consumer inert even where it
+ * ignores the marker.
  */
 export function localPolicyRunFailure(): RunFailureFacts {
   return { kind: "unknown", localPolicy: true };

@@ -180,7 +180,8 @@ test("with no account at all, a helper refuses before any run and makes no defau
         modelId: "sonnet",
         thinkingLevel: "off",
       }),
-    /No account is available/,
+    // A Claude helper names where to add one (Task-1488).
+    /^NoEnabledAccountError: No Claude account is set up\. Add one in Settings > Claude SDK > Claude profiles\.$/,
   );
   await assert.rejects(
     () =>

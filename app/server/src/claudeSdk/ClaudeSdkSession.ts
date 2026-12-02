@@ -40,6 +40,7 @@ import type {
   Harness,
   ModelOption,
   PromptAttachment,
+  ProviderErrorInfo,
   SessionForkOrigin,
   SessionMode,
   SessionNamingSettings,
@@ -133,6 +134,8 @@ import {
   discardHostCommandTurn,
   finishHostCommandCard,
   finishHostCommandTool,
+  HostCommandProviderError,
+  HostCommandRefusalError,
   hostCommandTurn,
   openHostCommandTurn,
   updateHostCommandTool,
@@ -519,6 +522,45 @@ interface ProviderFailure {
  */
 function providerFailureMessage(failure: ProviderFailure): string {
   return failure.text.trim() || `Claude returned an error (${failure.reason}).`;
+}
+
+/**
+ * The provider failure one SDK frame states: an error `result`, a synthetic
+ * assistant `error`, a top-level assistant refusal, or the CLI's
+ * `model_refusal_no_fallback`. Ordinary turns and both compaction paths note
+ * failures only through this, so a frame classifies the same in either.
+ */
+function frameProviderFailure(
+  message: import("./sdkSeam.ts").ClaudeSdkMessage,
+): ProviderFailure | undefined {
+  switch (message.type) {
+    case "result":
+      return resultProviderError(message);
+    case "assistant": {
+      const failure = assistantProviderError(message);
+      const refused = assistantRefused(message);
+      if (failure)
+        return {
+          reason: failure.kind,
+          text: failure.text,
+          ...(refused ? { refusal: {} } : {}),
+        };
+      return refused
+        ? { reason: "refusal", text: assistantText(message), refusal: {} }
+        : undefined;
+    }
+    case "system": {
+      if (message.subtype !== "model_refusal_no_fallback") return undefined;
+      const category = message.api_refusal_category?.trim();
+      return {
+        reason: "refusal",
+        text: message.content ?? "",
+        refusal: category ? { category } : {},
+      };
+    }
+    default:
+      return undefined;
+  }
 }
 
 export interface ClaudeSdkSessionDeps {
@@ -3527,11 +3569,16 @@ export class ClaudeSdkSession implements LiveSession {
     if (sessionId) this.providerSessionId = sessionId;
     const boundary = compactBoundaryMetadata(message);
     if (boundary) operation.boundary = boundary;
+    this.noteCompactionFrameFailure(message, operation.boundary);
     if (message.type === "result") {
       this.handleSdkMessage(message);
       if ("result" in message && typeof message.result === "string")
         operation.resultText = message.result.trim();
-      operation.completion.resolve(undefined);
+      // A result is not proof of success: an error one fails the compaction
+      // with the provider's facts before anything can read it as a skip.
+      const failed = this.compactionProviderError();
+      if (failed) operation.completion.reject(failed);
+      else operation.completion.resolve(undefined);
     }
     return true;
   }
@@ -3733,7 +3780,7 @@ export class ClaudeSdkSession implements LiveSession {
       // new may enter this query: the interrupt would land on that turn instead.
       this.trackStopInterrupt(interrupted, epochKey);
       this.compactOperation?.completion.reject(
-        new Error("Compaction was stopped."),
+        new HostCommandRefusalError("Compaction was stopped."),
       );
       this.compactOperation = undefined;
       this.compactOperationEpochKey = undefined;
@@ -3793,6 +3840,81 @@ export class ClaudeSdkSession implements LiveSession {
       : { stopReason: "end" };
   }
 
+  /**
+   * Classify a provider failure this run saw, with the structured evidence
+   * {@link noteProviderFailure} kept: a refusal or the API's model-not-found
+   * answer decides the classification, not its prose, and so does the status.
+   */
+  private providerFailureFacts(
+    errorMessage: string,
+    statusCode: number | undefined,
+  ): { errorInfo: ProviderErrorInfo; failure: RunFailureFacts } {
+    const refusal = this.pendingProviderError?.refusal;
+    // This account cannot run the id the query executed.
+    const modelNotFound =
+      this.pendingProviderError !== undefined &&
+      claudeModelNotFound(this.pendingProviderError);
+    const errorInfo = analyzeProviderError(errorMessage, {
+      provider: "anthropic",
+      model: this.modelId,
+      ...(refusal
+        ? {
+            structuredRefusal: true,
+            ...(refusal.category !== undefined
+              ? { refusalCategory: refusal.category }
+              : {}),
+          }
+        : {}),
+      ...(statusCode !== undefined ? { statusCode } : {}),
+      ...(modelNotFound ? { modelUnavailable: true } : {}),
+      // A credential profile is a CLI OAuth login with inherited
+      // credential variables scrubbed; otherwise an API key may answer.
+      authMode: this.credentialProfileId ? "subscription" : "unknown",
+    });
+    return {
+      errorInfo,
+      failure: runFailureFacts(
+        errorInfo,
+        this.queryModelId !== undefined
+          ? { executingModelId: this.queryModelId }
+          : {},
+      ),
+    };
+  }
+
+  /**
+   * Note the failure a compaction's non-result frame states (a synthetic
+   * assistant error, a refusal) as a turn notes it, without replaying the
+   * frame. History the boundary preserved is not this compaction's: the CLI
+   * replays `preserved_messages` after the boundary under their own uuids, and
+   * an old refusal or model error among them is no evidence now. A new frame
+   * after the boundary still counts.
+   */
+  private noteCompactionFrameFailure(
+    message: import("./sdkSeam.ts").ClaudeSdkMessage,
+    boundary: CompactBoundary | undefined,
+  ): void {
+    if (message.type === "result") return;
+    const uuid = (message as { uuid?: unknown }).uuid;
+    if (typeof uuid === "string" && boundary?.preserved?.includes(uuid)) return;
+    const failure = frameProviderFailure(message);
+    if (failure) this.noteProviderFailure(failure);
+  }
+
+  /**
+   * The provider failure a compaction's `result` reported, as the typed error
+   * `/compact` keeps the facts of; undefined when it reported none.
+   */
+  private compactionProviderError(): HostCommandProviderError | undefined {
+    const pending = this.pendingProviderError;
+    if (!pending) return undefined;
+    const message = providerFailureMessage(pending);
+    return new HostCommandProviderError(
+      message,
+      this.providerFailureFacts(message, pending.statusCode).failure,
+    );
+  }
+
   /** Commit the live turn and broadcast the turn-end envelopes (idempotent). */
   private finishTurn(result: {
     stopReason: "end" | "error" | "aborted";
@@ -3804,49 +3926,16 @@ export class ClaudeSdkSession implements LiveSession {
     if (!this.running && !this.liveTurn) return;
     const errorMessage =
       result.stopReason === "error" ? result.errorMessage : undefined;
-    // A refusal this turn saw decides the classification, not its prose.
-    const refusal = this.pendingProviderError?.refusal;
-    // So does the API's model-not-found answer: this account cannot run the
-    // id the query executed.
-    const modelNotFound =
-      this.pendingProviderError !== undefined &&
-      claudeModelNotFound(this.pendingProviderError);
     // A local refusal is never classified from its text: it carries its own
     // facts and no provider error info.
     const localFailure =
       errorMessage && result.localPolicy ? localPolicyRunFailure() : undefined;
-    const errorInfo =
+    const provider =
       errorMessage && !localFailure
-        ? analyzeProviderError(errorMessage, {
-            provider: "anthropic",
-            model: this.modelId,
-            ...(refusal
-              ? {
-                  structuredRefusal: true,
-                  ...(refusal.category !== undefined
-                    ? { refusalCategory: refusal.category }
-                    : {}),
-                }
-              : {}),
-            ...(result.statusCode !== undefined
-              ? { statusCode: result.statusCode }
-              : {}),
-            ...(modelNotFound ? { modelUnavailable: true } : {}),
-            // A credential profile is a CLI OAuth login with inherited
-            // credential variables scrubbed; otherwise an API key may answer.
-            authMode: this.credentialProfileId ? "subscription" : "unknown",
-          })
+        ? this.providerFailureFacts(errorMessage, result.statusCode)
         : undefined;
-    const failure =
-      localFailure ??
-      (errorInfo
-        ? runFailureFacts(
-            errorInfo,
-            this.queryModelId !== undefined
-              ? { executingModelId: this.queryModelId }
-              : {},
-          )
-        : undefined);
+    const errorInfo = provider?.errorInfo;
+    const failure = localFailure ?? provider?.failure;
     // The runtime receives the structured failure before viewers see the end.
     if (errorMessage && failure)
       this.adapterEvents.runFailing(errorMessage, failure);
@@ -4090,6 +4179,8 @@ export class ClaudeSdkSession implements LiveSession {
     const abortController = new AbortController();
     this.abortController = abortController;
     this.abortingTurn = false;
+    // Only this compaction's own result may fail it.
+    this.resetTurnFailureState();
     try {
       await this.seamFactory();
       // The same per-account resolution as a turn; a refusal here (the listing
@@ -4142,19 +4233,27 @@ export class ClaudeSdkSession implements LiveSession {
       });
       this.activeQuery = query;
       this.queryModelId = sdkModelId;
-      for await (const message of query) {
-        const sessionId = captureSessionId(message);
-        if (sessionId) this.providerSessionId = sessionId;
-        const meta = compactBoundaryMetadata(message);
-        if (meta) boundary = meta;
-        if (message.type === "result") {
-          // Keep session-cumulative usage honest: summarizing costs tokens.
-          this.handleSdkMessage(message);
-          resultText =
-            "result" in message && typeof message.result === "string"
-              ? message.result.trim()
-              : undefined;
+      try {
+        for await (const message of query) {
+          const sessionId = captureSessionId(message);
+          if (sessionId) this.providerSessionId = sessionId;
+          const meta = compactBoundaryMetadata(message);
+          if (meta) boundary = meta;
+          this.noteCompactionFrameFailure(message, boundary);
+          if (message.type === "result") {
+            // Keep session-cumulative usage honest: summarizing costs tokens.
+            this.handleSdkMessage(message);
+            resultText =
+              "result" in message && typeof message.result === "string"
+                ? message.result.trim()
+                : undefined;
+          }
         }
+      } catch (error) {
+        // What the iterator throws after an error result is the SDK's generic
+        // wrapper around that same failure; the result's facts decide.
+        if (abortController.signal.aborted || this.abortingTurn) throw error;
+        throw this.compactionProviderError() ?? error;
       }
     } finally {
       this.activeQuery = undefined;
@@ -4162,7 +4261,10 @@ export class ClaudeSdkSession implements LiveSession {
     }
 
     if (abortController.signal.aborted || this.abortingTurn)
-      throw new Error("Compaction was stopped.");
+      throw new HostCommandRefusalError("Compaction was stopped.");
+    // An error result the iterator did not also throw for.
+    const failed = this.compactionProviderError();
+    if (failed) throw failed;
     if (!boundary) {
       return {
         kind: "skipped",
@@ -4239,13 +4341,15 @@ export class ClaudeSdkSession implements LiveSession {
         reason: "The retained Claude host is unavailable.",
       };
     if (this.compactOperationEpochKey)
-      throw new Error("Claude compaction is already running.");
+      throw new HostCommandRefusalError(
+        "Claude compaction is already running.",
+      );
     if (this.skillSubmission)
-      throw new Error(
+      throw new HostCommandRefusalError(
         "A skill command is being sent to Claude; compact after it starts.",
       );
     if (this.providerResultBlocksCompact)
-      throw new Error(
+      throw new HostCommandRefusalError(
         "Claude is still settling an interrupted background turn; compact after it finishes.",
       );
     const epochKey = this.queryEpochKey;
@@ -4270,12 +4374,14 @@ export class ClaudeSdkSession implements LiveSession {
         this.processClosing ||
         !this.inputQueue
       )
-        throw new Error("Compaction was stopped.");
+        throw new HostCommandRefusalError("Compaction was stopped.");
       if (this.skillSubmission)
-        throw new Error(
+        throw new HostCommandRefusalError(
           "A skill command is being sent to Claude; compact after it starts.",
         );
       operation = { completion: deferred<void>() };
+      // Only this compaction's own result may fail it.
+      this.resetTurnFailureState();
       this.compactOperation = operation;
       this.inputQueue.push(
         sdkUserMessage(
@@ -4512,7 +4618,7 @@ export class ClaudeSdkSession implements LiveSession {
         this.handleUserMessage(message);
         return;
       case "result": {
-        const failure = resultProviderError(message);
+        const failure = frameProviderFailure(message);
         if (failure) this.noteProviderFailure(failure);
         // Read the epoch's TRUE per-model running total (summed from
         // `modelUsage`) — NOT the top-level `result.usage`, which is only the
@@ -4538,12 +4644,8 @@ export class ClaudeSdkSession implements LiveSession {
           // The structured refusal of the open turn; `isTurnTranscriptMessage`
           // keeps a closing epoch's from reaching here while another runs.
           if (this.running && this.liveTurn) {
-            const category = message.api_refusal_category?.trim();
-            this.noteProviderFailure({
-              reason: "refusal",
-              text: message.content ?? "",
-              refusal: category ? { category } : {},
-            });
+            const failure = frameProviderFailure(message);
+            if (failure) this.noteProviderFailure(failure);
           }
           return;
         }
@@ -4893,25 +4995,14 @@ export class ClaudeSdkSession implements LiveSession {
     // CLI never streams. Capture it as the turn's error rather than as turn text:
     // visible text belongs to the live-delta path, and this wording is the only
     // statement of WHICH limit or fault was hit.
-    const failure = assistantProviderError(message);
-    const refused = assistantRefused(message);
-    if (failure) {
-      this.noteProviderFailure({
-        reason: failure.kind,
-        text: failure.text,
-        ...(refused ? { refusal: {} } : {}),
-      });
+    // A refusal the model streamed as ordinary text fails the turn too: its
+    // words are already live, so only the failure is noted.
+    const failure = frameProviderFailure(message);
+    if (failure) this.noteProviderFailure(failure);
+    if (assistantProviderError(message)) {
       this.streamSubIndex += 1;
       return;
     }
-    // A refusal the model streamed as ordinary text still fails the turn: its
-    // words are already live, so only the failure is noted here.
-    if (refused)
-      this.noteProviderFailure({
-        reason: "refusal",
-        text: assistantText(message),
-        refusal: {},
-      });
     // The `command` load's confirmation: a native model answer — neither a
     // recognised provider failure nor the CLI's synthetic sentinel, which can
     // arrive without `error` — to a command that expanded.
