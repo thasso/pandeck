@@ -1,12 +1,12 @@
 /**
  * The vault's OAuth clients for users' integrations (Task-1411, Task-1452,
- * Task-1444): read once at start from `vault --integrations-config <file>`, a
- * JSON object keyed by provider. `atlassian` and `slack` are each `{clientId,
- * clientSecret}`; `github` is the GitHub App, `{appId, clientId,
- * clientSecret, privateKeyFile}`, `appId` a positive integer. Other provider
- * keys are ignored, so a file can name a later provider before this vault
- * knows it. The file must be a regular file nobody but its owner may read
- * (mode without group or other bits).
+ * Task-1444, Task-1573): read once at start from `vault --integrations-config
+ * <file>`, a JSON object keyed by provider. `atlassian`, `slack` and `google`
+ * are each `{clientId, clientSecret}`; `github` is the GitHub App,
+ * `{appId, clientId, clientSecret, privateKeyFile}`, `appId` a positive
+ * integer. Other provider keys are ignored, so a file can name a later
+ * provider before this vault knows it. The file must be a regular file
+ * nobody but its owner may read (mode without group or other bits).
  *
  * The App's private key is a separate PEM file, `privateKeyFile` (absolute,
  * or relative to the config file's directory), held to the same rules and at
@@ -16,8 +16,8 @@
  *
  * The client secret lives only in the vault's memory: it is sent only to the
  * provider's fixed token endpoint (`vaultAtlassian.ts`, `vaultSlack.ts`,
- * `vaultGithub.ts`), never logged, never answered to the edge. A refusal is a
- * fixed text holding no value from either file.
+ * `vaultGithub.ts`, `vaultGoogle.ts`), never logged, never answered to the
+ * edge. A refusal is a fixed text holding no value from either file.
  */
 import { createPrivateKey, sign, type KeyObject } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
@@ -43,9 +43,10 @@ export interface IntegrationClients {
   atlassian?: OAuthClient | undefined;
   slack?: OAuthClient | undefined;
   github?: GithubAppClient | undefined;
+  google?: OAuthClient | undefined;
 }
 
-const PROVIDERS = ["atlassian", "slack"] as const;
+const PROVIDERS = ["atlassian", "slack", "google"] as const;
 
 /** Why a config file was refused; the text holds nothing from the file. */
 export class IntegrationClientsRefusal extends Error {}

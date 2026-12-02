@@ -1378,6 +1378,6 @@ test("log lines meet AC4 and hold no owner, repository, number, branch, id, quer
     assert.equal(seen.headers.authorization, `Bearer ${TOKEN}`);
 });
 
-test("github.api needs no vault change: the vault protocol is gateway-vault/1.4, raised only for the github-pat record (V7, Task-1566)", () => {
-  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.4");
+test("github.api needs no vault change of its own (V7): the vault protocol is gateway-vault/1.5, raised for the github-pat record (1.4, Task-1566) and Google (1.5, Task-1573)", () => {
+  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.5");
 });

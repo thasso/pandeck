@@ -529,6 +529,7 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     atlassian: new Set(),
     slack: new Set(),
     github: new Set(),
+    google: new Set(),
   };
   const alone = async <T>(
     integration: OAuthIntegration,

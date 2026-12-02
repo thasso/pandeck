@@ -4,8 +4,9 @@
  * before answering, a caller's abort that loses nothing, rejected and
  * transient refreshes, one writer per record (put, clear, connect, refresh),
  * and a close that refuses queued work and waits for the running item. Slack
- * records share the lane and the stop (Task-1452, AC4). An injected clock;
- * loopback Atlassian and Slack fakes; every value fake.
+ * records share the lane and the stop (Task-1452, AC4), and so do Google's
+ * (Task-1573, plan v02 AC14). An injected clock; loopback Atlassian, Slack
+ * and Google fakes; every value fake.
  */
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
@@ -41,6 +42,14 @@ import {
   type SlackFake,
 } from "../test/slackFake.ts";
 import {
+  FAKE_GOOGLE_CLIENT,
+  FAKE_GOOGLE_CODE,
+  FAKE_GOOGLE_REDIRECT,
+  FAKE_GOOGLE_SUB,
+  startGoogleOAuthFake,
+  type GoogleOAuthFake,
+} from "../test/googleOAuthFake.ts";
+import {
   createSealedStore,
   recipientOf,
   writeRecipients,
@@ -56,21 +65,25 @@ const root = mkdtempSync(join(tmpdir(), "vault-lanes-"));
 let fake: AtlassianFake;
 let defaultToken: AtlassianFake["token"];
 let slack: SlackFake;
+let google: GoogleOAuthFake;
 
 beforeAll(async () => {
   fake = await startAtlassianFake();
   defaultToken = fake.token;
   slack = await startSlackFake();
+  google = await startGoogleOAuthFake();
 });
 afterEach(() => {
   fake.seen.length = 0;
   fake.token = defaultToken;
   fake.expiresInS = 3600;
   slack.reset();
+  google.reset();
 });
 afterAll(async () => {
   await fake.close();
   await slack.close();
+  await google.close();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -603,6 +616,129 @@ test("Slack: close waits for a connect held at auth.test, which writes and seals
         dir,
         "sealed",
         integrationDirId("u1", "slack"),
+        `${INTEGRATION_FILE}.sealed`,
+      ),
+    ),
+    true,
+  );
+  assert.deepEqual(await sealed.flush(), []);
+});
+
+// --- Google records share the lane and the stop (Task-1573, AC14) ---------
+
+/** `expires_in` less four minutes: inside the five-minute refresh margin. */
+const GOOGLE_DUE_MS = (3599 - 4 * 60) * 1000;
+
+function googleHarness(
+  dir = mkdtempSync(join(root, "g-")),
+  hooks: Pick<VaultIntegrationOptions, "written" | "discarded"> = {},
+) {
+  const clock = { now: 1_000_000_000 };
+  const port = createVaultIntegrations(
+    {
+      stateDir: dir,
+      clients: { google: FAKE_GOOGLE_CLIENT },
+      googleEndpoint: google.endpoint,
+      ...hooks,
+    },
+    () => {},
+    () => clock.now,
+  );
+  const file = join(
+    dir,
+    "accounts",
+    integrationDirId("u1", "google"),
+    INTEGRATION_FILE,
+  );
+  return {
+    clock,
+    port,
+    file,
+    stored: (): Record<string, unknown> =>
+      JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>,
+    connect: () =>
+      port.integrationConnect("u1", "google", {
+        code: FAKE_GOOGLE_CODE,
+        redirectUri: FAKE_GOOGLE_REDIRECT,
+        subject: FAKE_GOOGLE_SUB,
+      }),
+    get: () => port.integrationGet("u1", "google"),
+  };
+}
+
+test("Google: a clear behind a held refresh wins and the record stays absent", async () => {
+  const g = googleHarness();
+  assert.equal((await g.connect()).ok, true);
+  g.clock.now += GOOGLE_DUE_MS;
+  const held = google.hold("token");
+  const refreshed = g.get();
+  await held.arrived;
+  const cleared = g.port.integrationClear("u1", "google");
+  held.release();
+  view(await refreshed);
+  assert.deepEqual(await cleared, { ok: true });
+  assert.equal(existsSync(g.file), false);
+  assert.deepEqual(await g.get(), { ok: false, absent: true });
+  assert.equal(google.refreshesSent().length, 1);
+  await g.port.close();
+});
+
+test("Google: close waits for a connect held at userinfo, which writes and seals its record; queued and later work is refused", async () => {
+  const dir = mkdtempSync(join(root, "google-sealed-"));
+  const { publicKey, privateKey } = generateKeyPairSync("ec", {
+    namedCurve: "prime256v1",
+  });
+  const privateKeyFile = join(dir, "fake-software-key.pem");
+  writeFileSync(
+    privateKeyFile,
+    privateKey.export({ type: "pkcs8", format: "pem" }),
+    { mode: 0o600 },
+  );
+  writeRecipients(dir, [
+    recipientOf(publicKey.export({ type: "spki", format: "pem" }) as string, {
+      privateKeyFile,
+    }),
+  ]);
+  const sealed = createSealedStore({ stateDir: dir, log: () => {} })!;
+  await sealed.unlock("unused");
+  const g = googleHarness(dir, {
+    written: sealed.written,
+    discarded: sealed.discarded,
+  });
+  const held = google.hold("userinfo");
+  const connected = g.connect();
+  await held.arrived;
+  // Queued behind the running connect: refused unrun by the close.
+  const queuedClear = g.port.integrationClear("u1", "google");
+  const queuedConnect = g.connect();
+  let closed = false;
+  const closing = g.port.close().then(() => (closed = true));
+  assert.deepEqual(await queuedClear, { ok: false, unavailable: true });
+  assert.deepEqual(await queuedConnect, { ok: false, unavailable: true });
+  // Nothing later is admitted while the connect runs.
+  assert.deepEqual(await g.port.integrationClear("u1", "google"), {
+    ok: false,
+    unavailable: true,
+  });
+  assert.deepEqual(
+    await g.port.integrationPut("u1", "google", '{"token":"FAKE-SENTINEL"}'),
+    { ok: false, unavailable: true },
+  );
+  assert.deepEqual(await g.connect(), { ok: false, unavailable: true });
+  await delay(50);
+  assert.equal(closed, false);
+  held.release();
+  assert.equal((await connected).ok, true);
+  await closing;
+  assert.equal(google.on("token").length, 1, "the queued connect never ran");
+  assert.equal(g.stored().kind, "google-oauth");
+  assert.equal(g.stored().refreshToken, google.issuedRefresh.at(-1));
+  assert.equal(
+    existsSync(
+      join(
+        dir,
+        "sealed",
+        integrationDirId("u1", "google"),
         `${INTEGRATION_FILE}.sealed`,
       ),
     ),

@@ -36,6 +36,8 @@ import {
   isCloudId,
   isGithubLogin,
   isGithubTokenRequest,
+  isGoogleEmail,
+  isGoogleScope,
   isSlackTeamId,
   isSlackTeamName,
   isPinnedPeer,
@@ -539,6 +541,16 @@ export function createRemoteVault(
           : { ok: false, unavailable: true };
       return connectFailure(a) ?? { ok: false, unavailable: true };
     },
+    google: (body) => {
+      const a = connectAnswer(body);
+      if (!a) return { ok: false, unavailable: true };
+      if (a.ok === true)
+        return isGoogleEmail(a.email) && isGoogleScope(a.scope)
+          ? { ok: true, email: a.email, scope: a.scope }
+          : { ok: false, unavailable: true };
+      if (a.account === "mismatch") return { ok: false, account: "mismatch" };
+      return connectFailure(a) ?? { ok: false, unavailable: true };
+    },
   };
   /** A `github.token` answer; any other shape is unavailable. */
   const decodeGithubToken = (body: Record<string, unknown>): GithubToken => {
@@ -607,6 +619,19 @@ export function createRemoteVault(
         VAULT_METHODS.integrationConnect,
         { userId, integration: "github", code, redirectUri },
         decodeConnect.github,
+        INTEGRATION_CONNECT_TIMEOUT_MS,
+      ),
+    google: (userId, { code, redirectUri, subject }) =>
+      integrationCall(
+        VAULT_METHODS.integrationConnect,
+        {
+          userId,
+          integration: "google",
+          code,
+          redirectUri,
+          ...(subject !== undefined ? { subject } : {}),
+        },
+        decodeConnect.google,
         INTEGRATION_CONNECT_TIMEOUT_MS,
       ),
   };

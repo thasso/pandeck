@@ -17,7 +17,9 @@ type VaultHost =
   | "api.atlassian.com"
   | "slack.com"
   | "github.com"
-  | "api.github.com";
+  | "api.github.com"
+  | "oauth2.googleapis.com"
+  | "openidconnect.googleapis.com";
 
 /** Each call's deadline, connect to last byte. */
 const VAULT_HTTP_TIMEOUT_MS = 8_000;
