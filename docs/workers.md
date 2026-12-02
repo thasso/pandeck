@@ -2337,22 +2337,23 @@ path above.
   `github-ci` keeps only `github_watch_pull_request_checks` and
   `github_get_ref_checks`, which run here, on `github.api` for a covered
   repository ("GitHub API forwarding"); `github_list_notifications` is not
-  offered (D3). Known gap until the gateway also holds the user's PAT (planned
-  follow-up, Task-1440 PR6b): a private repository outside the GitHub App's
-  selection is unreachable in client mode, by these tools and by clone. A
-  connect, a lost connection and a product's toggle reach live sessions as
-  `tools/list_changed` and pi's gate command. The read tools are
-  `sideEffects: "none"`, so Plan keeps them, and a remote name equal to another
-  tool of the persona is left out. Before every call the tool checks the
-  connection, its product's toggle and that the latest listing still offers it,
-  with no gateway call otherwise; then `tools.call` goes out on the link's
-  connection, bounded at 40 s by a cancel (the request stays until the edge
-  answers or the connection ends; that late answer is dropped). Only the edge's
-  `tool_error` and `invalid_params` texts reach the agent; every other failure
-  is Pandeck's fixed text. A pi open (new, existing, fork or staged replacement)
-  waits up to 10 s for the boot's first listing and is otherwise refused with
-  the gateway-unavailable text, so its up-front tool registration holds the
-  gateway's tools.
+  offered (D3). `gateway-github` also holds the file tool `github_download_file`
+  (below); in server mode its local twin sits in `github-code`. A private
+  repository outside the GitHub App's selection is reached by these tools only
+  through the user's personal access token on the gateway ("Tools on the edge",
+  Task-1566); git for it is a known gap (Task-1567). A connect, a lost
+  connection and a product's toggle reach live sessions as `tools/list_changed`
+  and pi's gate command. The read tools are `sideEffects: "none"`, so Plan keeps
+  them, and a remote name equal to another tool of the persona is left out.
+  Before every call the tool checks the connection, its product's toggle and
+  that the latest listing still offers it, with no gateway call otherwise; then
+  `tools.call` goes out on the link's connection, bounded at 40 s by a cancel
+  (the request stays until the edge answers or the connection ends; that late
+  answer is dropped). Only the edge's `tool_error` and `invalid_params` texts
+  reach the agent; every other failure is Pandeck's fixed text. A pi open (new,
+  existing, fork or staged replacement) waits up to 10 s for the boot's first
+  listing and is otherwise refused with the gateway-unavailable text, so its
+  up-front tool registration holds the gateway's tools.
 - **Gateway writes** (Task-1463 P6b, `WRITE_TOOLS` in `remoteTools.ts`,
   `tools/gateway/remoteWrites.ts`, `tools/gateway/remoteApply.ts`).
   `jira_mutate_issue` and `confluence_mutate_page`, listed by the edge as
@@ -2433,18 +2434,26 @@ path above.
   long non-Latin name percent-encoded; the edge does not bound it, so a longer
   one arrives with its file and is refused), stages the bytes once into the
   session's attachments under the edge's name and MIME type, and answers the
-  local tool's result byte for byte (`test/confluenceDownloadOracle.ts`). A
-  plain success is refused: the local tool has none. Every refusal stages
-  nothing. The edge's `tool_error` texts (not found, too large, busy and the
-  rest) reach the agent; Pandeck's own texts are "The gateway sent a file this
-  server can't accept; nothing was saved." for a file it can't take, including a
-  stream on any other call's answer, "The file arrived damaged; nothing was
-  saved. Try again." for a digest mismatch, and "A gateway download is already
-  running; try again when it finishes." One file call runs per Pandeck process.
-  Its slot is held until the request retires: the answer arrived and was staged
-  or refused, or the connection ended. A local timeout or cancel answers the
-  agent at once but keeps the slot, and a late answer is dropped unread. If a
-  request has not retired 300 s after it was sent, the link logs
+  local tool's result byte for byte (`test/confluenceDownloadOracle.ts`).
+  `github_download_file` (Task-1566), listed with `actionKey: "github:read"` and
+  the same `file` shape, joins `gateway-github` the same way under the
+  definition its server-mode twin shares (`githubDownload.ts`, class `local`).
+  Its adapter checks the edge's text exactly: `status: "saved_file"`,
+  `repository` of 1 to 201 characters, `path` of 1 to 4,096, `ref` null or 1 to
+  255, `sha` 40 lowercase hex characters, `size` a safe integer and `lfsPointer`
+  a boolean, and nothing else; it stages the bytes under source `github` and
+  answers `githubDownloadResult`, the twin's result. A plain success is refused:
+  neither local tool has one. Every refusal stages nothing. The edge's
+  `tool_error` texts (not found, too large, busy and the rest) reach the agent;
+  Pandeck's own texts are "The gateway sent a file this server can't accept;
+  nothing was saved." for a file it can't take, including a stream on any other
+  call's answer, "The file arrived damaged; nothing was saved. Try again." for a
+  digest mismatch, and "A gateway download is already running; try again when it
+  finishes." One file call runs per Pandeck process. Its slot is held until the
+  request retires: the answer arrived and was staged or refused, or the
+  connection ended. A local timeout or cancel answers the agent at once but
+  keeps the slot, and a late answer is dropped unread. If a request has not
+  retired 300 s after it was sent, the link logs
   `tools.call: a file answer did not retire` and ends its connection; the redial
   starts a new one. The link's connection takes a message of at most 102 MiB,
   106 MiB buffered across partial messages; a bigger answer ends it.
@@ -2496,25 +2505,26 @@ path above.
   applied, without reopening (D8). This includes tools added after an empty
   first listing. The follow-up, named and not built: "pi late registration or
   reopen on listing change". A changed schema of a known name reaches pi at its
-  next open too; the edge checks arguments either way. Only Jira, Slack and
-  Confluence are mapped: a gateway tool of another product needs a Pandeck
-  change (table row, disabled text, gate and catalog group) before it appears.
-  Confluence offers its three reads, `confluence_download_attachment` and
-  `confluence_mutate_page`, which the edge lists ("Tools on the edge"). Settings
-  → Confluence answers `credentialStore: "gateway"` and `credentialsAvailable`
-  from the gateway's last Atlassian status (stored, not verified); its
-  connection test makes no call and points to Settings → Jira, which tests the
-  shared Atlassian connection. `slack_file_read` is not offered in client mode
-  until the edge runs it with its own adapter. Settings → Slack shows no gateway
-  Slack connection status (Task-1464); a Slack tool called without a Slack
-  connection on the gateway answers the edge's fixed text, which says to connect
-  it on the gateway's page. Pandeck's local Jira and Confluence tools are not
-  offered in client mode; their gateway groups replace them. The edge lists its
-  file tools, and sends file answers, to every `gateway-client/1.x` peer
-  whatever version it announced: a peer before 1.2 sees
-  `confluence_download_attachment` but cannot take its answer. A Pandeck from
-  before P7a drops the entry at admission (it is not a mapped read), so only
-  other pre-1.2 clients see a tool they cannot use.
+  next open too; the edge checks arguments either way. Only Jira, Slack,
+  Confluence and GitHub are mapped: a gateway tool of another product needs a
+  Pandeck change (table row, disabled text, gate and catalog group) before it
+  appears. Confluence offers its three reads, `confluence_download_attachment`
+  and `confluence_mutate_page`, which the edge lists ("Tools on the edge").
+  Settings → Confluence answers `credentialStore: "gateway"` and
+  `credentialsAvailable` from the gateway's last Atlassian status (stored, not
+  verified); its connection test makes no call and points to Settings → Jira,
+  which tests the shared Atlassian connection. `slack_file_read` is not offered
+  in client mode until the edge runs it with its own adapter. Settings → Slack
+  shows no gateway Slack connection status (Task-1464); a Slack tool called
+  without a Slack connection on the gateway answers the edge's fixed text, which
+  says to connect it on the gateway's page. Pandeck's local Jira and Confluence
+  tools are not offered in client mode; their gateway groups replace them. The
+  edge lists its file tools, and sends file answers, to every
+  `gateway-client/1.x` peer whatever version it announced: a peer before 1.2
+  sees `confluence_download_attachment` and `github_download_file` but cannot
+  take their answers. A Pandeck from before P7a drops the entry at admission (it
+  is not a mapped read), so only other pre-1.2 clients see a tool they cannot
+  use.
 - **Local live test.**
   `pnpm --filter @assistant/server gateway:dev --state-dir <dir>`
   (`gatewayDevMain.ts`) runs the edge's composition (`gatewayEdge.ts`) with the
@@ -3136,10 +3146,11 @@ The edge runs integration tools for its clients' users (Task-1397, M22): a tool
 host and a standalone MCP endpoint, three Jira read tools: `jira_get_issue`,
 plus `jira_search_issues` and `jira_lookup` (Task-1439), three Confluence read
 tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
-(Task-1439), one Confluence file tool, `confluence_download_attachment`
-(Task-1441), four Slack read tools: `slack_search`, `slack_conversation_read`,
-`slack_thread_read` and `slack_unread` (Task-1454), eleven GitHub read tools
-(Task-1449, below), and one Jira write tool, `jira_mutate_issue` (Task-1463).
+(Task-1439), two file tools, `confluence_download_attachment` (Task-1441) and
+`github_download_file` (Task-1566), four Slack read tools: `slack_search`,
+`slack_conversation_read`, `slack_thread_read` and `slack_unread` (Task-1454),
+eleven GitHub read tools (Task-1449, below), and one Jira write tool,
+`jira_mutate_issue` (Task-1463).
 
 - **Host** (`gatewayTools/`, loaded only by the edge's composition
   `gatewayEdge.ts`, which both edge entries run): one module per tool
@@ -3475,6 +3486,29 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   and `/mcp` as the caller's optional `githubPat` read: without it (the switch
   off) no `github-pat` record is read and the reads run exactly as above.
 
+  **`github_download_file`** (Task-1566, `gatewayTools/githubDownload.ts`, core
+  `githubDownload.ts`, shared with the server-mode twin) is the GitHub file
+  tool: `repo` (`owner/repo`), `path`, optional `ref`, and `maxBytes` (25 MiB
+  default, 100 MiB cap; 150 s deadline). It routes as a repository-scoped read
+  (the preflight above, R1) and checks its input before any credential read. It
+  reads the Contents API's metadata and accepts only `type: "file"`; a
+  directory, symlink or submodule is refused. A declared `size` over the limit
+  is refused before any byte is fetched. The bytes are the inline base64 when it
+  decodes to exactly `size`, else the file's `download_url`, fetched by
+  `fetchRedirectedWithoutCredential` (no credential, `https:` only, at most
+  three hops) and read to at most the limit. Their count must equal `size` and
+  their git blob SHA-1 the metadata's `sha`; any other answer is refused, never
+  truncated. A file of at most 1,024 bytes that starts with Git LFS's pointer
+  line is saved as it is, with `lfsPointer: true`. The file's MIME type comes
+  from its name's extension (`mimeByName.ts`), else `text/plain` for UTF-8 bytes
+  without a NUL. The text is
+  `{status: "saved_file", repository, path, ref, sha, size, lfsPointer}`. The
+  `download_url`, its host and its query (a private repository's carries a
+  short-lived token) appear in no result, text, URI or log line. Failures are
+  fixed texts: not a file, too large (naming the limit and the cap of the spec
+  in effect), the bytes not matching size and sha, the raw download failing, and
+  the read tools' texts above.
+
 - **`/mcp`** on the model port, reached by a harness through the box's relay at
   `http://127.0.0.1:<relay port>/mcp`: stateless Streamable HTTP with JSON
   responses, one fresh SDK server and transport per POST. The gate needs the
@@ -3780,9 +3814,10 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   failure's effects as `possible` unless it says `none`.
 - **File answers** (`gateway-client/1.2`, Task-1441 P7a). A file tool's
   descriptor declares `file: {limitParam, defaultBytes, maxBytes}`, which
-  `tools.list` carries; today only `confluence_download_attachment` (`maxBytes`,
-  50 MiB default, 100 MiB cap, a 150 s deadline). Its `tools.call` answers one
-  of three shapes: a file,
+  `tools.list` carries: `confluence_download_attachment` (`maxBytes`, 50 MiB
+  default, 100 MiB cap, a 150 s deadline) and `github_download_file`
+  (`maxBytes`, 25 MiB default, 100 MiB cap, a 150 s deadline). Its `tools.call`
+  answers one of three shapes: a file,
   `{ok: true, text, file: {name, mimeType, size, sha256}}` with exactly one byte
   stream `file` (`size` its length, `sha256` its lowercase hex digest); a plain
   success, `{ok: true, text}` with no stream; or a failure. A client reads a
@@ -3824,10 +3859,11 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   status or reason, never by a message (`gatewayTools/confluenceDownload.ts`).
 
 - **`/mcp` file results** (Task-1441 P7b; `gatewayTools/mcpFileResult.ts`,
-  `gatewayTools/mcp.ts`). On `/mcp`, `confluence_download_attachment` is listed
-  with its own description and `maxBytes` text (`file.mcp`) and answers the file
-  inside the `tools/call` result: no `gateway-client` wire changes, and the
-  client listing never carries `file.mcp`.
+  `gatewayTools/mcp.ts`). On `/mcp`, `confluence_download_attachment` and
+  `github_download_file` are listed with their own description and `maxBytes`
+  text (`file.mcp`) and answer the file inside the `tools/call` result: no
+  `gateway-client` wire changes, and the client listing never carries
+  `file.mcp`.
   - **Limits.** The `/mcp` cap and default are both 11,534,336 bytes
     (`MCP_FILE_MAX_BYTES`); P7a's metadata precheck and streamed check enforce
     it before any classification, and an over-limit call answers P7a's text with
@@ -3843,7 +3879,10 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
     typed `application/octet-stream`. Its `uri` is
     `pandeck-gateway://confluence/attachment/<attachment id>`. The media type is
     the attachment's own (`mediaType`, else the download's `Content-Type`),
-    never guessed from its name.
+    never guessed from its name. `github_download_file`'s projection is
+    `{status: "downloaded_file", repository, path, ref, sha, size, lfsPointer}`,
+    its `uri` `pandeck-gateway://github/blob/<blob sha>`, and its media type the
+    tool's own (by name, else `text/plain` for UTF-8 without a NUL).
   - **Streaming.** An image or blob part leaves the SDK holding a per-call
     64-character placeholder. The serialized body must hold it exactly once, or
     the answer is a fixed 500 "Internal error." with no file byte. The body is

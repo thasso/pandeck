@@ -17,6 +17,12 @@ import {
 } from "../../remoteTools.ts";
 import { listSessionAttachments } from "../../sessionAttachments.ts";
 import { CONFLUENCE_DOWNLOAD_URL_MAX_CHARS } from "../../confluenceDownload.ts";
+import {
+  GITHUB_DOWNLOAD_DESCRIPTION,
+  GITHUB_DOWNLOAD_SCHEMA,
+  githubDownloadResult,
+} from "../../githubDownload.ts";
+import { updateGithubSettings } from "../../githubSettings.ts";
 import { FILE_ADAPTERS, effectiveFileBytes } from "./remoteFiles.ts";
 import {
   DISABLED,
@@ -355,4 +361,135 @@ test("the Confluence file text is checked exactly: each extra, missing or out-of
       }),
     ),
   );
+});
+
+// --- github_download_file (Task-1566 plan-v03 §6, V6b) ----------------------
+
+const GITHUB_NAME = "github_download_file";
+const GITHUB_SHA = "a".repeat(40);
+const GITHUB_FIELDS = {
+  status: "saved_file",
+  repository: "acme/app",
+  path: "img/logo.png",
+  ref: null,
+  sha: GITHUB_SHA,
+  size: 5,
+  lfsPointer: false,
+};
+
+const githubListed = () => ({
+  name: GITHUB_NAME,
+  description: "ignored",
+  inputSchema: { type: "object" },
+  effect: "read",
+  actionKey: "github:read",
+  file: { limitParam: "maxBytes", defaultBytes: 25 * MiB, maxBytes: 100 * MiB },
+});
+
+const githubAnswer = (text: unknown = GITHUB_FIELDS): RemoteFileAnswer => ({
+  kind: "file",
+  text: typeof text === "string" ? text : JSON.stringify(text),
+  file: { name: "logo.png", mimeType: "", size: 5, sha256: "0".repeat(64) },
+  bytes: new TextEncoder().encode("hello"),
+});
+
+test("GitHub: a file answer is staged once as a github attachment, in the local tool's shape", async () => {
+  applyListing(acceptRemoteTools([listed(), githubListed()]));
+  updateGithubSettings({ enabled: true });
+  try {
+    respond = (use) => Promise.resolve(use(githubAnswer()));
+    const found = remoteToolsFor("github").find((t) => t.name === GITHUB_NAME);
+    assert.ok(found, "gateway-github lists the download");
+    assert.equal(found.parameters, GITHUB_DOWNLOAD_SCHEMA);
+    assert.equal(found.description, GITHUB_DOWNLOAD_DESCRIPTION);
+    const sessionId = `t1566-files-${sessions++}`;
+    const result = await found.execute(
+      { repo: "acme/app", path: "img/logo.png", maxBytes: 10 ** 12 },
+      { session: { sessionId } } as never,
+    );
+    // E clamped to the listing's 100 MiB.
+    assert.equal(seen.at(-1)?.maxBytes, 100 * MiB);
+    const records = listSessionAttachments(sessionId);
+    assert.equal(records.length, 1);
+    const [record] = records;
+    assert.equal(record!.source, "github");
+    assert.equal(record!.name, "logo.png");
+    assert.equal(record!.mimeType, "image/png");
+    const text =
+      result.content[0]?.type === "text" ? result.content[0].text : "";
+    // The local twin's builder, so both modes answer the same shape.
+    assert.equal(
+      text,
+      JSON.stringify(
+        githubDownloadResult(GITHUB_FIELDS as never, record!),
+        null,
+        2,
+      ),
+    );
+    assert.deepEqual(Object.keys(JSON.parse(text)), [
+      ...Object.keys(GITHUB_FIELDS),
+      "sessionAttachment",
+    ]);
+  } finally {
+    updateGithubSettings({ enabled: false });
+  }
+});
+
+test("GitHub: the file text is checked exactly; each refusal stages nothing", async () => {
+  const { validateFileText } = FILE_ADAPTERS[GITHUB_NAME].adapter;
+  assert.deepEqual(
+    validateFileText(JSON.stringify(GITHUB_FIELDS)),
+    GITHUB_FIELDS,
+  );
+  assert.deepEqual(
+    validateFileText(JSON.stringify({ ...GITHUB_FIELDS, ref: "main" })),
+    { ...GITHUB_FIELDS, ref: "main" },
+  );
+  const { status: _status, ...noStatus } = GITHUB_FIELDS;
+  const refused: Array<[string, unknown]> = [
+    ["not JSON", "{"],
+    ["an array", [GITHUB_FIELDS]],
+    ["an extra key", { ...GITHUB_FIELDS, download_url: "https://x" }],
+    ["a missing key", noStatus],
+    ["another status", { ...GITHUB_FIELDS, status: "saved_attachment" }],
+    ["a non-hex sha", { ...GITHUB_FIELDS, sha: "g".repeat(40) }],
+    ["an upper-case sha", { ...GITHUB_FIELDS, sha: "A".repeat(40) }],
+    ["a short sha", { ...GITHUB_FIELDS, sha: "a".repeat(39) }],
+    ["an oversize path", { ...GITHUB_FIELDS, path: "p".repeat(4097) }],
+    ["an empty path", { ...GITHUB_FIELDS, path: "" }],
+    [
+      "an oversize repository",
+      { ...GITHUB_FIELDS, repository: "r".repeat(202) },
+    ],
+    ["an oversize ref", { ...GITHUB_FIELDS, ref: "r".repeat(256) }],
+    ["a fractional size", { ...GITHUB_FIELDS, size: 1.5 }],
+    ["a negative size", { ...GITHUB_FIELDS, size: -1 }],
+    ["a string lfsPointer", { ...GITHUB_FIELDS, lfsPointer: "false" }],
+  ];
+  for (const [label, value] of refused)
+    assert.equal(
+      validateFileText(
+        typeof value === "string" ? value : JSON.stringify(value),
+      ),
+      undefined,
+      label,
+    );
+  // Through the tool: an extra key is refused and nothing is staged.
+  applyListing(acceptRemoteTools([listed(), githubListed()]));
+  updateGithubSettings({ enabled: true });
+  try {
+    respond = (use) =>
+      Promise.resolve(use(githubAnswer({ ...GITHUB_FIELDS, extra: 1 })));
+    const found = remoteToolsFor("github").find((t) => t.name === GITHUB_NAME)!;
+    const sessionId = `t1566-files-${sessions++}`;
+    await assert.rejects(
+      found.execute({ repo: "acme/app", path: "img/logo.png" }, {
+        session: { sessionId },
+      } as never),
+      { message: UNEXPECTED_FILE_ANSWER },
+    );
+    assert.deepEqual(listSessionAttachments(sessionId), []);
+  } finally {
+    updateGithubSettings({ enabled: false });
+  }
 });

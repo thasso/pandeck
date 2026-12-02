@@ -18,6 +18,10 @@ import {
   CONFLUENCE_DOWNLOAD_SCHEMA,
 } from "../confluenceDownload.ts";
 import {
+  GITHUB_DOWNLOAD_DESCRIPTION,
+  GITHUB_DOWNLOAD_MAX_BYTES,
+} from "../githubDownload.ts";
+import {
   DOWNLOAD_ORACLE,
   ORACLE_SITE,
   oracleFetch,
@@ -300,6 +304,7 @@ test("the /mcp listing has the download in descriptor order with its /mcp descri
       "github_list_actions_runs",
       "github_get_actions_run",
       "github_get_actions_job_log",
+      "github_download_file",
       "jira_mutate_issue",
       "confluence_mutate_page",
     ],
@@ -314,6 +319,17 @@ test("the /mcp listing has the download in descriptor order with its /mcp descri
     "Largest file downloaded. Defaults to 11534336 bytes, at most 11534336.",
   );
   assert.ok(!JSON.stringify(entry).includes(String(CLIENT_CAP)));
+  // The GitHub download too (Task-1566): its /mcp description and limit.
+  const github = tools.find((tool) => tool.name === "github_download_file")!;
+  assert.notEqual(github.description, GITHUB_DOWNLOAD_DESCRIPTION);
+  assert.match(github.description, /return its bytes in this result/);
+  assert.equal(
+    github.inputSchema.properties.maxBytes!.description,
+    "Largest file downloaded. Defaults to 11534336 bytes, at most 11534336.",
+  );
+  assert.ok(
+    !JSON.stringify(github).includes(String(GITHUB_DOWNLOAD_MAX_BYTES)),
+  );
 });
 
 test("a /mcp call of the download reaches the host's /mcp entry and answers the file in the result", async () => {

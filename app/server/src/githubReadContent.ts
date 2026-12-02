@@ -20,11 +20,11 @@ const MAX_DIR_ENTRIES = 300;
 
 /**
  * What a binary file's answer says where no session can hold the bytes
- * (the gateway edge, PR6-D2): one constant, so the download tool that
- * follows can be named here.
+ * (the gateway edge, PR6-D2): the download tool that fetches it whole
+ * (Task-1566 AC9).
  */
 export const GITHUB_BINARY_NOTE =
-  "Binary file; its contents are not returned here. Clone the repository to get it.";
+  "Binary file; its contents are not returned here. Download it with github_download_file.";
 
 export type GithubGetContentParams = {
   repo: string;

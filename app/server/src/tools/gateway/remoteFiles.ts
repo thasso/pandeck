@@ -32,6 +32,16 @@ import {
 } from "../../confluenceDownload.ts";
 import { clamp } from "../../confluenceRead.ts";
 import {
+  GITHUB_DOWNLOAD_DESCRIPTION,
+  GITHUB_DOWNLOAD_LABEL,
+  GITHUB_DOWNLOAD_PATH_MAX_CHARS,
+  GITHUB_DOWNLOAD_REF_MAX_CHARS,
+  GITHUB_DOWNLOAD_SCHEMA,
+  GITHUB_DOWNLOAD_SEARCH_HINT,
+  githubDownloadResult,
+  type GithubDownloadJson,
+} from "../../githubDownload.ts";
+import {
   jsonResult,
   type AgentTool,
   type ToolCallContext,
@@ -167,6 +177,44 @@ function confluenceFileFields(text: string): ConfluenceFileFields | undefined {
   };
 }
 
+/** "owner/repo": GitHub's 39-character logins and 100-character names. */
+const GITHUB_REPOSITORY_MAX_CHARS = 201;
+const GITHUB_SHA_RE = /^[0-9a-f]{40}$/;
+
+const GITHUB_FILE_KEYS = [
+  "status",
+  "repository",
+  "path",
+  "ref",
+  "sha",
+  "size",
+  "lfsPointer",
+] as const;
+
+/** The edge's GitHub file text, exactly (Task-1566 plan-v03 §6). */
+function githubFileFields(text: string): GithubDownloadJson | undefined {
+  const value = parsed(text);
+  if (!isRecord(value) || !hasExactly(value, GITHUB_FILE_KEYS))
+    return undefined;
+  const { status, repository, path, ref, sha, size, lfsPointer } = value;
+  if (
+    status !== "saved_file" ||
+    !boundedString(repository, GITHUB_REPOSITORY_MAX_CHARS) ||
+    !repository ||
+    !boundedString(path, GITHUB_DOWNLOAD_PATH_MAX_CHARS) ||
+    !path ||
+    !orNull(ref, (v): v is string =>
+      boundedString(v, GITHUB_DOWNLOAD_REF_MAX_CHARS),
+    ) ||
+    typeof sha !== "string" ||
+    !GITHUB_SHA_RE.test(sha) ||
+    !safeCount(size) ||
+    typeof lfsPointer !== "boolean"
+  )
+    return undefined;
+  return { status, repository, path, ref, sha, size, lfsPointer };
+}
+
 /** What the local tool around each adapter shows the agent. */
 interface FileToolDefinition {
   label: string;
@@ -175,11 +223,20 @@ interface FileToolDefinition {
   parameters: Record<string, unknown>;
 }
 
+/** One row: the local definition and its adapter for the row's fields. */
+type FileToolRow<Fields> = FileToolDefinition & {
+  adapter: FileAdapter<Fields>;
+};
+
+/** Each admitted file tool's checked fields. */
+interface FileFieldsByName {
+  confluence_download_attachment: ConfluenceFileFields;
+  github_download_file: GithubDownloadJson;
+}
+
 /** The trusted adapters, by the tool names FILE_TOOLS admits; read only here and by tests. */
 export const FILE_ADAPTERS: {
-  [Name in RemoteFileName]: FileToolDefinition & {
-    adapter: FileAdapter<ConfluenceFileFields>;
-  };
+  [Name in RemoteFileName]: FileToolRow<FileFieldsByName[Name]>;
 } = {
   confluence_download_attachment: {
     label: CONFLUENCE_DOWNLOAD_LABEL,
@@ -201,6 +258,19 @@ export const FILE_ADAPTERS: {
           path: staged.path,
         },
       }),
+      // The local tool has no success without a file.
+      validatePlainText: () => undefined,
+    },
+  },
+  github_download_file: {
+    label: GITHUB_DOWNLOAD_LABEL,
+    description: GITHUB_DOWNLOAD_DESCRIPTION,
+    searchHint: GITHUB_DOWNLOAD_SEARCH_HINT,
+    parameters: GITHUB_DOWNLOAD_SCHEMA,
+    adapter: {
+      source: "github",
+      validateFileText: githubFileFields,
+      buildFileResult: githubDownloadResult,
       // The local tool has no success without a file.
       validatePlainText: () => undefined,
     },
@@ -302,7 +372,8 @@ export function remoteFileTool(
 ): RemoteFileAgentTool {
   // The name from the accepted listing, never from an answer.
   const { name, product } = descriptor;
-  const { adapter, ...definition } = FILE_ADAPTERS[name];
+  // A row's adapter checks and builds its own fields (`FileToolRow`).
+  const { adapter, ...definition }: FileToolRow<unknown> = FILE_ADAPTERS[name];
   /** The gate, before the call and again on its answer. */
   const gate = (): RemoteFileLimits => {
     if (!remoteToolsConnected()) throw new Error(UNREACHABLE);

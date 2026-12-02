@@ -170,6 +170,22 @@ on the edge"):
   client mode, writes included, go through the edge's `github.api` forwarder
   with the user's token, again read per request and never handed out, only for a
   closed allowlist and never with an installation token (Task-1448).
+- The user's GitHub personal access token (Task-1566) is a second sealed vault
+  record, `github-pat` (`gateway-vault/1.4`), stored from the gateway page after
+  GitHub's `/user` names the same account as the user's connection. The edge
+  reads it per call, like the connection's view, and never caches, logs, returns
+  or hands it out (U3). It serves the edge's GitHub tools where the user's
+  connection cannot see a repository (a repository it sees stays the
+  connection's, U4) or where no connection exists, and Pandeck's `github.api`
+  calls (`credential: "pat"`, `gateway-client/1.7`) for a repository the GitHub
+  App does not cover; git never sees it. Its use is off unless the edge's
+  `githubPersonalTokens` switch, read at edge start, is on. Identity fails
+  closed: the token is used only when no connection exists or the connection's
+  `githubUserId` equals the record's; a connection that cannot be read whole, or
+  that names another account, refuses the call with a fixed text instead of
+  falling back. The token reaches `https://api.github.com` only; a file's
+  `download_url` (`github_download_file`) and every later hop are fetched
+  without it.
 - The gateway hands tools typed credential outcomes and never builds a tool
   error; only fixed, edge-owned tool texts reach a caller. Two exceptions, each
   sanitized and capped and reaching only that user's caller:

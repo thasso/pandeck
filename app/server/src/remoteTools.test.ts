@@ -296,13 +296,16 @@ const GITHUB_READ_NAMES = [
 ];
 
 test("GitHub accepts the edge's eleven real reads as listed, and only those (Task-1449)", () => {
-  const edge = createEdgeTools({ log: () => {} })
+  const github = createEdgeTools({ log: () => {} })
     .host.list()
     .filter((t) => t.name.startsWith("github_"));
+  // Beside the reads, the edge lists one GitHub file tool (Task-1566), which
+  // Pandeck admits only as its FILE_TOOLS row (the file test below).
   assert.deepEqual(
-    edge.map((t) => t.name).sort(),
-    [...GITHUB_READ_NAMES].sort(),
+    github.map((t) => t.name).sort(),
+    [...GITHUB_READ_NAMES, "github_download_file"].sort(),
   );
+  const edge = github.filter((t) => t.name !== "github_download_file");
   const reads = edge.map((t) => ({
     name: t.name,
     description: t.description,
@@ -808,6 +811,58 @@ test("a file entry failing any one condition is dropped, never read as a read to
     ]).map((tool) => "file" in tool && tool.file),
     [{ limitParam: "maxBytes", maxBytes: 1, defaultBytes: 1 }],
   );
+});
+
+/** The edge's real GitHub download entry (Task-1566), as listed. */
+const edgeGithubDownload = (): Record<string, unknown> => {
+  const listed = createEdgeTools({ log: () => {} })
+    .host.list()
+    .find((entry) => entry.name === "github_download_file");
+  assert.ok(listed);
+  return JSON.parse(JSON.stringify(listed)) as Record<string, unknown>;
+};
+
+const GITHUB_LIMITS = {
+  limitParam: "maxBytes",
+  defaultBytes: 25 * 1024 * 1024,
+  maxBytes: 100 * 1024 * 1024,
+};
+
+test("the edge's real GitHub download is accepted as a file tool: github:read, maxBytes, 100 MiB at most (Task-1566 V6b)", () => {
+  const entry = edgeGithubDownload();
+  assert.deepEqual(entry.file, GITHUB_LIMITS);
+  assert.deepEqual(acceptRemoteTools([entry]), [
+    {
+      name: "github_download_file",
+      effect: "read",
+      actionKey: "github:read",
+      product: "github",
+      file: GITHUB_LIMITS,
+    },
+  ]);
+  const variants: Array<[string, Record<string, unknown>]> = [
+    ["a write", { ...entry, effect: "write" }],
+    ["the write key", { ...entry, actionKey: "github:write" }],
+    ["another product's key", { ...entry, actionKey: "confluence:read" }],
+    ["no file", { ...entry, file: undefined }],
+    [
+      "another limit argument",
+      { ...entry, file: { ...GITHUB_LIMITS, limitParam: "maxDownloadBytes" } },
+    ],
+    [
+      "maxBytes over 100 MiB",
+      {
+        ...entry,
+        file: { ...GITHUB_LIMITS, maxBytes: 100 * 1024 * 1024 + 1 },
+      },
+    ],
+    [
+      "defaultBytes over maxBytes",
+      { ...entry, file: { ...GITHUB_LIMITS, maxBytes: 10, defaultBytes: 11 } },
+    ],
+  ];
+  for (const [label, variant] of variants)
+    assert.deepEqual(acceptRemoteTools([variant]), [], label);
 });
 
 test("an entry that is not a file tool but carries `file` is dropped (R4 fail-closed)", () => {

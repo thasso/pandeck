@@ -121,12 +121,14 @@ const READ_NAMES = [
 ];
 
 describe("V2a: the registry", () => {
-  test("the edge serves the 11 reads, read-only under github:read, and not notifications, ref checks or the watch", () => {
-    const github = EDGE_TOOLS.filter((tool) => tool.name.startsWith("github_"));
+  test("the edge serves the 11 reads, read-only under github:read, then only the download file tool, and not notifications, ref checks or the watch", () => {
+    const all = EDGE_TOOLS.filter((tool) => tool.name.startsWith("github_"));
+    // Task-1566 M4: the one file tool follows the reads (githubDownload.test.ts).
     assert.deepEqual(
-      github.map((tool) => tool.name),
-      READ_NAMES,
+      all.map((tool) => tool.name),
+      [...READ_NAMES, "github_download_file"],
     );
+    const github = all.slice(0, READ_NAMES.length);
     assert.deepEqual(github, GITHUB_EDGE_READS);
     for (const tool of github) {
       assert.equal(tool.effect, "read", tool.name);

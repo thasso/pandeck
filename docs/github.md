@@ -22,7 +22,8 @@ Differences from the local tools:
 - **Notifications** (`github_list_notifications`) are not offered: a GitHub App
   cannot read them.
 - **Binary files:** `github_get_content` answers status `binary` with the file's
-  metadata and a note, never its bytes; clone the repository to get it.
+  metadata and a note, never its bytes; `github_download_file` fetches the whole
+  file into the session's attachments (below).
 - **Repositories** are named `owner/repo`; there is no default owner.
 - **Org activity** needs `org` and reads the day in an optional `timeZone` (UTC
   unless given).
@@ -32,15 +33,49 @@ Differences from the local tools:
 on a repository the gateway's GitHub App covers they go through the gateway's
 `github.api` forwarder (`docs/pull-requests.md`) with the user's connection; on
 any other, with an edge of `gateway-client/1.7`, through the same forwarder with
-the personal access token stored on the gateway page (Task-1566). Pull-request
-work on uncovered repositories and unscoped ticket search go the same way. The
-token below then serves only the GitHub write tools, container pulls and package
-pulls; with an older edge it still serves the uncovered work too.
+the personal access token stored on the gateway page (below). Pull-request work
+on uncovered repositories and unscoped ticket search go the same way. The
+Settings token (`github.token`) then serves only the GitHub write tools,
+container pulls and package pulls; with an older edge it still serves the
+uncovered work too.
 
-**Known gap:** a private repository outside the GitHub App's selection is
-unreachable in client mode, both through the read tools and by clone, because
-the gateway holds only the App's view of the user. A gateway-side PAT for such
-repositories is planned follow-up work (Task-1440 PR6b).
+### The personal access token on the gateway
+
+The user stores a classic or fine-grained personal access token on the gateway
+page, beside their GitHub connection (Task-1566). The vault seals it as its own
+record; the edge reads it per call and never hands it out, so the box never sees
+it. The gateway uses it only when its operator turned on `githubPersonalTokens`
+in the edge's config (read at edge start; contract in `docs/workers.md`, "Tools
+on the edge" and "GitHub API forwarding").
+
+It is the fallback for what the user's connection cannot reach, not a second way
+to the same repositories:
+
+- **Read tools:** a repository-scoped read first asks GitHub whether the
+  connection sees the repository. If it does, the read uses the connection; if
+  GitHub answers 404 or 401, the read uses the token. The searches,
+  `github_list_repositories` and `github_org_activity` use the token whenever
+  one is stored. With no connection at all, every read uses the token.
+- **Pull-request work** (`github.api`) decides by the App's coverage instead: a
+  repository the App covers uses the connection, any other the token, without
+  asking GitHub first.
+- **When it is not used:** the token belongs to a different GitHub account than
+  the connection (the call says to replace or remove it), the connection needs
+  reconnecting (the call says to reconnect first), or the vault cannot read it.
+  None of these falls back to the other credential.
+
+**`github_download_file`** (client mode: on the edge; server mode: on
+`github.token`) saves one whole file as a session attachment, checked against
+GitHub's size and blob sha and never truncated: 25 MiB by default, `maxBytes` up
+to 100 MiB (11 MiB on the edge's `/mcp`). A Git LFS file arrives as its pointer,
+marked `lfsPointer: true`. The bytes come from the file's raw `download_url`
+without any credential, following at most three `https` redirects.
+
+**Known gap:** git (clone, fetch, push) on a private repository outside the
+GitHub App's selection is unavailable in client mode, because the gateway hands
+out only installation tokens, and those cover only the App's repositories. The
+tools above reach such a repository through the token; git for it is follow-up
+work (Task-1567).
 
 ## Which token, and which scopes
 

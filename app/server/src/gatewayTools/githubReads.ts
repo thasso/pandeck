@@ -15,7 +15,8 @@
  * - `github_org_activity` needs `org` and reads the day in `timeZone`, UTC
  *   unless given, as the routed credential's login;
  * - `github_get_content` answers a binary file with status `binary` and its
- *   metadata, never the bytes (PR6-D2);
+ *   metadata, never the bytes (PR6-D2), and names `github_download_file`,
+ *   the edge's file tool (`githubDownload.ts`), for them;
  * - failures are fixed texts (`githubEdgeRead.ts`).
  */
 import {
@@ -238,7 +239,7 @@ const githubSearchCodeEdge: GithubToolDescriptor = {
 
 /** The local description, with what a binary file answers here. */
 export const GITHUB_EDGE_GET_CONTENT_DESCRIPTION =
-  "Read a file or list a directory in a repository at an optional ref via the Contents API. Read-only. Text files return bounded UTF-8 content with `contentTruncated`; binary files return status 'binary' with their metadata and no contents; oversized files return status 'too_large'.";
+  "Read a file or list a directory in a repository at an optional ref via the Contents API. Read-only. Text files return bounded UTF-8 content with `contentTruncated`; binary files return status 'binary' with their metadata and no contents (download them with github_download_file); oversized files return status 'too_large'.";
 
 const githubGetContentEdge: GithubToolDescriptor = {
   ...READ,

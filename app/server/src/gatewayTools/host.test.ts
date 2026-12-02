@@ -94,6 +94,7 @@ test("the registry lists Jira's, Confluence's, Slack's and GitHub's read tools w
       ["github_list_actions_runs", "read", "github:read"],
       ["github_get_actions_run", "read", "github:read"],
       ["github_get_actions_job_log", "read", "github:read"],
+      ["github_download_file", "read", "github:read"],
       ["jira_mutate_issue", "write", "jira:write"],
       ["confluence_mutate_page", "write", "confluence:write"],
     ],
@@ -587,7 +588,11 @@ test("the effective and longest deadlines", () => {
 test("the /mcp bound counts only the tools /mcp lists: a file tool without file.mcp is left out (P7b N2a)", () => {
   const writes = EDGE_TOOLS.filter((tool) => !tool.file);
   const download = EDGE_TOOLS.filter((tool) => tool.file);
-  assert.equal(download.length, 1);
+  // The Confluence and GitHub downloads, both 150 s (Task-1566).
+  assert.deepEqual(
+    download.map((tool) => tool.name),
+    ["confluence_download_attachment", "github_download_file"],
+  );
   const hidden = fixtureFileTool({ deadlineMs: 200_000 });
   assert.equal(longestDeadlineMs([...writes, hidden]), 200_000);
   assert.equal(mcpDeadlineMs([...writes, hidden]), 45_000);
