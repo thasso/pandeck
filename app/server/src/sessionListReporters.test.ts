@@ -573,6 +573,7 @@ const CLASSIFIED: Record<
       approvalForId: "read",
       subscribePendingApprovalChanges: "read",
       hasAutoApprovalPending: "read",
+      isAutoApprovalExecuting: "read",
       hasPendingApproval: "read",
       pendingApprovalSessionIds: "read",
       approvalsForSession: "read",

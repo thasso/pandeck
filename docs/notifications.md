@@ -41,24 +41,31 @@ at once and runs auto-approvals whose outcomes become the next turn, so the
 completion only decides WHETHER a turn earns an alert. `sessionIdleAlerts.ts`
 holds that alert and decides WHEN it goes out:
 
-- It is sent after the session has stayed quiet for 5 seconds: no run in flight,
-  no delivery pass running or lane owing a turn (reminders excepted; a Stop hold
-  counts as idle), and no auto-approved card waiting to execute.
-- A later run starting pauses it, and it carries forward. A chain of turns ends
-  in one alert, and a failure in the chain is never downgraded by a later
-  success. A completion that earns nothing still re-arms a held alert.
-- Awaited background work (`intent: "awaited"`, excluding work whose requester
-  asked it to stop) holds the alert until its wake-up turn ends, up to
-  `notificationBackgroundHoldMinutes` (default 10) after the chain's latest
-  completion. At that cap the alert goes out as **Waiting on background work**
-  with the work's label; the wake-up turn later alerts on its own. Service work
-  never holds. The same cap bounds owed delivery that never admits a turn.
+- A held alert always has a timer and goes out once the session has shown no
+  activity for 5 seconds. Run starts, completions and closed turns (synthetic
+  host commands, which end without a provider completion, included) refresh that
+  window; a missed event can delay an alert but never strand it.
+- **Hard busy** always waits, with no cap: a run in flight, a delivery pass
+  queued or running, an auto-approval executing. That is the chain still
+  working.
+- **Soft busy** waits up to `notificationBackgroundHoldMinutes` (default 10)
+  after the chain's latest completion: a lane owing a turn (reminders excepted;
+  a Stop hold owes nothing), an auto-approved card not yet executing, and
+  awaited background work (`intent: "awaited"`, excluding work whose requester
+  asked it to stop). If awaited work is still running at the cap, the alert goes
+  out as **Waiting on background work** with the work's label; its wake-up turn
+  later alerts on its own. Service work never holds.
+- The chain carries one alert, and a failure in it is never downgraded by a
+  later success. A completion that earns nothing still refreshes a held alert.
 - It is dropped when some client shows the session in a window it reported as
-  visible and focused (`clientPresence`, sent by the socket on connect and on
-  every visibility or focus change). A client that never reported counts as
-  away.
-- It is dropped by a Stop, by the session's deletion, and by a block alert for
-  the same session: one wait, one alert.
+  visible and focused (`clientPresence`, sent by the socket only when that state
+  changes, against the away state every connection starts in).
+- It is dropped by Stop (`holdAutomaticTurns`, even when the run had already
+  completed), by an aborted run, by the session's deletion, and by a block alert
+  for the same session: one wait, one alert.
+- Reload and graceful shutdown flush held alerts through a lifecycle drain
+  participant, bounded at 5 seconds: restart resumes nothing, so the chain is
+  over and its result must not vanish with the process.
 
 Block alerts are never gated: they are the reason to interrupt. CI-conclusion
 alerts are skipped while the owning session is busy by the same measure

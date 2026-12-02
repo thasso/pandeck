@@ -478,7 +478,9 @@ test("completions hold through the installed idle gate; a block clears it", asyn
   const gate = createIdleAlertGate({
     exists: () => true,
     running: () => false,
-    deliveryPending: () => false,
+    deliveryInFlight: () => false,
+    autoApprovalExecuting: () => false,
+    deliveryOwed: () => false,
     autoApprovalPending: () => false,
     awaitedBackgroundWork: () => [],
     attended: () => false,

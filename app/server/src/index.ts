@@ -315,6 +315,7 @@ import {
   recoverAutoApprovalsOnBoot,
   runAutoApprovals,
   hasAutoApprovalPending,
+  isAutoApprovalExecuting,
 } from "./pendingApprovals.ts";
 import { backgroundWorkStore } from "./db/backgroundWorkStore.ts";
 import {
@@ -393,6 +394,8 @@ const AUTH_TOKEN = resolveAuthToken();
 const portForwardGrants = new PortForwardGrantStore();
 
 const shutdownGraceEnv = Number(process.env.ASSISTANT_SHUTDOWN_GRACE_MS);
+/** How long shutdown waits for held alerts to reach the push services. */
+const IDLE_ALERT_FLUSH_TIMEOUT_MS = 5_000;
 const GRACEFUL_SHUTDOWN_TIMEOUT_MS =
   Number.isFinite(shutdownGraceEnv) && shutdownGraceEnv > 0
     ? shutdownGraceEnv
@@ -2205,14 +2208,16 @@ server.listen(PORT, HOST, () => {
     );
   startMemoryMaintenance();
   stampSwitchedBindingRuns();
-  // The delivery predicate is filled in once the scheduler exists, below.
+  // The delivery predicates are filled in once the scheduler exists, below.
   const idleAlertHost: IdleAlertHost = {
     exists: (sessionId) => {
       const session = sessionStore.get(sessionId);
       return session !== undefined && session.deletedAt === undefined;
     },
     running: (sessionId) => hub.getLiveById(sessionId)?.isRunning === true,
-    deliveryPending: () => false,
+    deliveryInFlight: () => false,
+    deliveryOwed: () => false,
+    autoApprovalExecuting: isAutoApprovalExecuting,
     autoApprovalPending: hasAutoApprovalPending,
     awaitedBackgroundWork: (sessionId) =>
       backgroundWorkStore
@@ -2233,6 +2238,13 @@ server.listen(PORT, HOST, () => {
   const idleAlerts = createIdleAlertGate(idleAlertHost);
   installIdleAlertGate(idleAlerts);
   subscribeSessionRunStarted((sessionId) => idleAlerts.runStarted(sessionId));
+  // Synthetic host commands close their turn without a provider completion.
+  subscribeSessionTurnClosed((sessionId) => idleAlerts.turnClosed(sessionId));
+  // Reload and shutdown resume nothing: a held result goes out before exit.
+  hub.registerLifecycleDrainParticipant({
+    closeAdmissions: () => {},
+    drain: () => idleAlerts.flush(IDLE_ALERT_FLUSH_TIMEOUT_MS),
+  });
   trackSessionRunHealth({
     session: (sessionId) => sessionStore.get(sessionId),
     subscribeStarted: subscribeSessionRunStarted,
@@ -2340,8 +2352,9 @@ server.listen(PORT, HOST, () => {
       console.warn(`[delivery] ${lane} for ${sessionId} failed`),
   });
   // Turn-result alerts wait for the session to settle (`docs/notifications.md`).
-  idleAlertHost.deliveryPending = (sessionId) =>
-    deliveryScheduler.pending(sessionId);
+  idleAlertHost.deliveryInFlight = (sessionId) =>
+    deliveryScheduler.inFlight(sessionId);
+  idleAlertHost.deliveryOwed = (sessionId) => deliveryScheduler.owes(sessionId);
   // Collect cheap pending-agent offers before admission, but never wait for
   // workflow operation recovery. True idle/Resume offers retain reminders.
   const deliveryBoot = createDeliveryBoot(deliveryScheduler);

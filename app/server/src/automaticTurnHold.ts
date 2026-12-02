@@ -27,6 +27,7 @@
 import { automaticTurnHoldStore } from "./db/automaticTurnHoldStore.ts";
 import { backgroundDeliveryOutboxStore } from "./db/backgroundDeliveryOutboxStore.ts";
 import { SessionBusyError } from "./session/runtime/errors.ts";
+import { idleAlertGate } from "./sessionIdleAlerts.ts";
 
 /**
  * A turn refused because the session is held. It IS busy to every caller: each
@@ -91,6 +92,9 @@ export function captureHumanResume(sessionId: string): HumanResumeToken {
 export function holdAutomaticTurns(sessionId: string): void {
   const wasHeld = automaticTurnHoldStore.isHeld(sessionId);
   automaticTurnHoldStore.hold(sessionId);
+  // Stop is the user present and acting: a result held for the idle edge is
+  // moot, even when the run had already completed before Stop arrived.
+  idleAlertGate()?.stopped(sessionId);
   // What the session is owed now waits on the user, so it must outlive a
   // restart until it is delivered — also after they resume (a completion that
   // arrives later is retained as it is saved, while the hold stands).

@@ -13,7 +13,9 @@ const HOLD_MS = 10 * 60_000;
 
 interface World {
   running: boolean;
-  deliveryPending: boolean;
+  deliveryInFlight: boolean;
+  autoApprovalExecuting: boolean;
+  deliveryOwed: boolean;
   autoApprovalPending: boolean;
   background: AwaitedBackgroundWork[];
   attended: boolean;
@@ -24,7 +26,9 @@ interface World {
 function setup() {
   const world: World = {
     running: false,
-    deliveryPending: false,
+    deliveryInFlight: false,
+    autoApprovalExecuting: false,
+    deliveryOwed: false,
     autoApprovalPending: false,
     background: [],
     attended: false,
@@ -34,7 +38,9 @@ function setup() {
   const host: IdleAlertHost = {
     exists: () => world.exists,
     running: () => world.running,
-    deliveryPending: () => world.deliveryPending,
+    deliveryInFlight: () => world.deliveryInFlight,
+    autoApprovalExecuting: () => world.autoApprovalExecuting,
+    deliveryOwed: () => world.deliveryOwed,
     autoApprovalPending: () => world.autoApprovalPending,
     awaitedBackgroundWork: () => world.background,
     attended: () => world.attended,
@@ -135,11 +141,11 @@ test("owed delivery and pending auto-approvals keep the alert held", async () =>
   assert.deepEqual(titles(world), []);
   // The approval executed and its outcome is queued for the agent.
   world.autoApprovalPending = false;
-  world.deliveryPending = true;
+  world.deliveryOwed = true;
   await advance(IDLE_ALERT_GRACE_MS);
   assert.deepEqual(titles(world), []);
   // The outcome turn runs; that is the end of the chain.
-  world.deliveryPending = false;
+  world.deliveryOwed = false;
   run(gate, world, alert("Turn finished"));
   await advance(IDLE_ALERT_GRACE_MS);
   assert.deepEqual(titles(world), ["Turn finished"]);
@@ -148,7 +154,7 @@ test("owed delivery and pending auto-approvals keep the alert held", async () =>
 test("delivery that never admits a turn cannot hold the alert past the cap", async () => {
   const { world, gate } = setup();
   run(gate, world, alert("Turn finished"));
-  world.deliveryPending = true;
+  world.deliveryOwed = true;
   await advance(HOLD_MS - IDLE_ALERT_GRACE_MS);
   assert.deepEqual(titles(world), []);
   await advance(IDLE_ALERT_GRACE_MS);
@@ -201,7 +207,7 @@ test("a session someone is watching in a focused window drops its alert", async 
   assert.equal(gate.holds("s1"), false);
 });
 
-test("a block alert, a Stop, or a deleted session clears the held alert", async () => {
+test("a block alert, an aborted run, or a deleted session clears the held alert", async () => {
   const { world, gate } = setup();
   run(gate, world, alert("Turn finished"));
   gate.blocked("s1");
@@ -223,7 +229,9 @@ test("busy covers running, owed delivery, auto-approvals and awaited work", () =
   assert.equal(gate.busy("s1"), false);
   for (const key of [
     "running",
-    "deliveryPending",
+    "deliveryInFlight",
+    "autoApprovalExecuting",
+    "deliveryOwed",
     "autoApprovalPending",
   ] as const) {
     world[key] = true;
@@ -232,4 +240,97 @@ test("busy covers running, owed delivery, auto-approvals and awaited work", () =
   }
   world.background = [{ label: "check watch" }];
   assert.equal(gate.busy("s1"), true);
+});
+
+// Review C1: a synthetic host command (/commit, /push) opens a turn and closes
+// it without a provider completion. The held alert must still go out.
+test("a turn that closes without a provider completion cannot strand the alert", async () => {
+  const { world, gate } = setup();
+  run(gate, world, alert("Turn finished"));
+  world.running = true;
+  gate.runStarted("s1");
+  await advance(3 * IDLE_ALERT_GRACE_MS);
+  assert.deepEqual(titles(world), []);
+  world.running = false;
+  gate.turnClosed("s1");
+  await advance(IDLE_ALERT_GRACE_MS);
+  assert.deepEqual(titles(world), ["Turn finished"]);
+});
+
+test("even a turn end the gate never hears about only delays the alert", async () => {
+  const { world, gate } = setup();
+  run(gate, world, alert("Turn finished"));
+  world.running = true;
+  gate.runStarted("s1");
+  await advance(2 * IDLE_ALERT_GRACE_MS);
+  world.running = false; // no event at all
+  await advance(2 * IDLE_ALERT_GRACE_MS);
+  assert.deepEqual(titles(world), ["Turn finished"]);
+});
+
+// Review C2: the cap bounds WAITING, never work that is executing.
+test("an executing auto-approval or delivery pass holds the alert past the cap", async () => {
+  const { world, gate } = setup();
+  run(gate, world, alert("Turn finished"));
+  world.deliveryInFlight = true;
+  world.autoApprovalExecuting = true;
+  await advance(HOLD_MS + 3 * IDLE_ALERT_GRACE_MS);
+  assert.deepEqual(titles(world), []);
+  // The executor finished and its outcome turn runs: one alert, at the end.
+  world.autoApprovalExecuting = false;
+  world.deliveryInFlight = false;
+  run(gate, world, alert("Turn finished"));
+  await advance(IDLE_ALERT_GRACE_MS);
+  assert.deepEqual(titles(world), ["Turn finished"]);
+});
+
+// Review C4: Stop can reach the server after the run already completed.
+test("a Stop after the run completed drops the held alert", async () => {
+  const { world, gate } = setup();
+  run(gate, world, alert("Turn finished"));
+  gate.stopped("s1");
+  await advance(IDLE_ALERT_GRACE_MS);
+  assert.deepEqual(titles(world), []);
+});
+
+// Review C3: reload and shutdown resume nothing, so held results go out.
+test("flush sends every held alert still wanted, and is bounded", async () => {
+  const { world, gate } = setup();
+  run(gate, world, alert("Turn finished"));
+  await gate.flush(1_000);
+  assert.deepEqual(titles(world), ["Turn finished"]);
+  assert.equal(gate.holds("s1"), false);
+  await advance(IDLE_ALERT_GRACE_MS);
+  assert.deepEqual(titles(world), ["Turn finished"]);
+
+  // A session on screen is still not alerted.
+  world.attended = true;
+  run(gate, world, alert("Turn finished"));
+  await gate.flush(1_000);
+  assert.deepEqual(titles(world), ["Turn finished"]);
+});
+
+test("flush does not wait past its timeout for a stuck push service", async () => {
+  const stuck = createIdleAlertGate({
+    exists: () => true,
+    running: () => false,
+    deliveryInFlight: () => false,
+    autoApprovalExecuting: () => false,
+    deliveryOwed: () => false,
+    autoApprovalPending: () => false,
+    awaitedBackgroundWork: () => [],
+    attended: () => false,
+    backgroundHoldMs: () => HOLD_MS,
+    send: () => new Promise<void>(() => {}),
+  });
+  stuck.hold("s1", alert("Turn finished"));
+  let done = false;
+  const flushed = stuck.flush(1_000).then(() => {
+    done = true;
+  });
+  await advance(999);
+  assert.equal(done, false);
+  await advance(1);
+  await flushed;
+  assert.equal(done, true);
 });

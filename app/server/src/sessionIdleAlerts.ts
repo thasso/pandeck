@@ -6,19 +6,21 @@
  * prompts) and runs auto-approvals whose outcomes become the next turn. Pushing
  * on each completion therefore buzzed once per turn of a chain the user never
  * had to touch. This gate HOLDS the alert a completion earned and sends it only
- * after the session has stayed quiet for {@link IDLE_ALERT_GRACE_MS}:
+ * after the session has shown no activity for {@link IDLE_ALERT_GRACE_MS}:
  *
- * - A later run starting pauses the gate; the held alert carries forward, so a
- *   chain of turns ends in ONE alert. A failure anywhere in the chain is never
- *   downgraded by a later success.
- * - Delivery still owed or in flight, and auto-approvals still pending, are
- *   busy: they are about to become a turn.
- * - Awaited background work holds the alert until its wake-up turn ends, up to
- *   the `notificationBackgroundHoldMinutes` cap. At the cap the alert goes out
- *   anyway, worded as waiting on that work. Service work never holds.
+ * - A held alert always has a timer. Run starts, completions and closed turns
+ *   (synthetic host commands included) only refresh its quiet window; a missed
+ *   event can delay an alert, never strand it.
+ * - HARD busy — a run, a delivery pass, an executing auto-approval — always
+ *   waits: it is the chain still working. SOFT busy — delivery owed, an
+ *   auto-approval not yet executing, awaited background work — waits up to the
+ *   `notificationBackgroundHoldMinutes` cap. Awaited background work at the
+ *   cap is announced as still waiting. Service work never holds.
+ * - The chain carries one alert; a failure in it is never downgraded.
  * - A session someone is looking at in a visible, focused window drops its
- *   alert: they saw it.
- * - A block alert (approval, question) supersedes whatever is held.
+ *   alert: they saw it. So do a Stop, deletion, and a block alert.
+ * - Shutdown and reload flush held alerts (`flush`): restart resumes nothing,
+ *   so the chain is over and the result must not vanish with the process.
  *
  * Only the turn-result alert is gated. Block alerts stay immediate.
  */
@@ -35,17 +37,21 @@ export interface AwaitedBackgroundWork {
 export interface IdleAlertHost {
   /** The session still exists and is not deleted. */
   exists(sessionId: string): boolean;
-  /** A provider run is in flight. */
+  /** HARD: a provider run or synthetic turn is in flight. */
   running(sessionId: string): boolean;
-  /** Queued delivery is in flight or owed: it is about to become a turn. */
-  deliveryPending(sessionId: string): boolean;
-  /** An auto-approved card has not finished executing. */
+  /** HARD: a delivery pass (auto-approvals included) is queued or running. */
+  deliveryInFlight(sessionId: string): boolean;
+  /** HARD: an auto-approved card is executing right now. */
+  autoApprovalExecuting(sessionId: string): boolean;
+  /** SOFT: a delivery lane owes a turn it may still take. */
+  deliveryOwed(sessionId: string): boolean;
+  /** SOFT: an auto-approved card waits for its idle-edge execution. */
   autoApprovalPending(sessionId: string): boolean;
-  /** Awaited (not service) background work still running. */
+  /** SOFT: awaited (not service) background work still running. */
   awaitedBackgroundWork(sessionId: string): AwaitedBackgroundWork[];
   /** Someone has this session open in a visible, focused window. */
   attended(sessionId: string): boolean;
-  /** The background hold cap, read fresh so a Settings edit applies at once. */
+  /** The soft-busy cap, read fresh so a Settings edit applies at once. */
   backgroundHoldMs(): number;
   send(notification: AppWebPushNotification): Promise<void>;
 }
@@ -59,8 +65,10 @@ export interface HeldAlert {
 }
 
 interface Pending extends HeldAlert {
-  /** The latest completion in the chain; the background cap counts from it. */
+  /** The latest completion in the chain; the soft-busy cap counts from it. */
   completedAt: number;
+  /** The last activity observed; the quiet window counts from it. */
+  activeAt: number;
   timer: ReturnType<typeof setTimeout> | undefined;
 }
 
@@ -80,6 +88,13 @@ const systemClock: Clock = {
   clearTimeout: (timer) => clearTimeout(timer),
 };
 
+function warn(err: unknown): void {
+  console.warn(
+    "[web-push] idle alert delivery failed:",
+    err instanceof Error ? err.message : String(err),
+  );
+}
+
 export function createIdleAlertGate(host: IdleAlertHost, clock = systemClock) {
   const pending = new Map<string, Pending>();
 
@@ -90,10 +105,13 @@ export function createIdleAlertGate(host: IdleAlertHost, clock = systemClock) {
 
   function arm(sessionId: string, entry: Pending, ms: number): void {
     disarm(entry);
-    entry.timer = clock.setTimeout(() => {
-      entry.timer = undefined;
-      void evaluate(sessionId, entry);
-    }, ms);
+    entry.timer = clock.setTimeout(
+      () => {
+        entry.timer = undefined;
+        evaluate(sessionId, entry);
+      },
+      Math.max(0, ms),
+    );
   }
 
   function drop(sessionId: string): void {
@@ -103,51 +121,52 @@ export function createIdleAlertGate(host: IdleAlertHost, clock = systemClock) {
     pending.delete(sessionId);
   }
 
-  async function deliver(
-    sessionId: string,
-    notification: AppWebPushNotification,
-  ): Promise<void> {
-    pending.delete(sessionId);
-    try {
-      await host.send(notification);
-    } catch (err) {
-      console.warn(
-        "[web-push] idle alert delivery failed:",
-        err instanceof Error ? err.message : String(err),
-      );
-    }
+  /** Activity: the quiet window starts over. */
+  function touch(sessionId: string): void {
+    const entry = pending.get(sessionId);
+    if (!entry) return;
+    entry.activeAt = clock.now();
+    arm(sessionId, entry, IDLE_ALERT_GRACE_MS);
   }
 
-  async function evaluate(sessionId: string, entry: Pending): Promise<void> {
-    // A newer completion replaced this entry, or a block/abort cleared it.
+  function hardBusy(sessionId: string): boolean {
+    return (
+      host.running(sessionId) ||
+      host.deliveryInFlight(sessionId) ||
+      host.autoApprovalExecuting(sessionId)
+    );
+  }
+
+  function softBusy(sessionId: string): boolean {
+    return host.deliveryOwed(sessionId) || host.autoApprovalPending(sessionId);
+  }
+
+  function evaluate(sessionId: string, entry: Pending): void {
+    // A newer completion replaced this entry, or something cleared it.
     if (pending.get(sessionId) !== entry) return;
-    // The next completion re-arms; nothing to decide while a run is live.
-    if (host.running(sessionId)) return;
-    const elapsed = clock.now() - entry.completedAt;
-    const cap = host.backgroundHoldMs();
-    const capReached = elapsed >= cap;
-    if (
-      !capReached &&
-      (host.deliveryPending(sessionId) || host.autoApprovalPending(sessionId))
-    ) {
+    const now = clock.now();
+    if (hardBusy(sessionId)) {
+      entry.activeAt = now;
       arm(sessionId, entry, IDLE_ALERT_GRACE_MS);
       return;
     }
+    const quietFor = now - entry.activeAt;
+    if (quietFor < IDLE_ALERT_GRACE_MS) {
+      arm(sessionId, entry, IDLE_ALERT_GRACE_MS - quietFor);
+      return;
+    }
+    const capReached = now - entry.completedAt >= host.backgroundHoldMs();
     const background = host.awaitedBackgroundWork(sessionId);
-    if (background.length > 0 && !capReached) {
-      // Its wake-up turn will carry the alert forward. Check again at the cap.
-      arm(sessionId, entry, cap - elapsed);
+    if (!capReached && (softBusy(sessionId) || background.length > 0)) {
+      arm(sessionId, entry, IDLE_ALERT_GRACE_MS);
       return;
     }
-    if (!host.exists(sessionId) || host.attended(sessionId)) {
-      pending.delete(sessionId);
-      return;
-    }
+    pending.delete(sessionId);
+    if (!host.exists(sessionId) || host.attended(sessionId)) return;
     const waitingOn = background[0];
-    await deliver(
-      sessionId,
-      waitingOn ? entry.waiting(waitingOn.label) : entry.notification,
-    );
+    host
+      .send(waitingOn ? entry.waiting(waitingOn.label) : entry.notification)
+      .catch(warn);
   }
 
   return {
@@ -156,23 +175,31 @@ export function createIdleAlertGate(host: IdleAlertHost, clock = systemClock) {
       const previous = pending.get(sessionId);
       if (previous) disarm(previous);
       const keepFailure = previous?.failed === true && !alert.failed;
+      const now = clock.now();
       const entry: Pending = {
         ...(keepFailure ? previous : alert),
-        completedAt: clock.now(),
+        completedAt: now,
+        activeAt: now,
         timer: undefined,
       };
       pending.set(sessionId, entry);
       arm(sessionId, entry, IDLE_ALERT_GRACE_MS);
     },
-    /** Every run start: the chain continues, so the held alert waits. */
+    /** Every run start: the chain continues. */
     runStarted(sessionId: string): void {
-      const entry = pending.get(sessionId);
-      if (entry) disarm(entry);
+      touch(sessionId);
     },
     /**
-     * Every run completion, before {@link hold} is offered one. A completion
-     * that earns nothing still ends a link of the chain; a Stop is the user
-     * present and acting, so whatever was held is moot.
+     * Every turn close, synthetic host commands included, which end without a
+     * provider completion. It awards nothing; it only marks activity.
+     */
+    turnClosed(sessionId: string): void {
+      touch(sessionId);
+    },
+    /**
+     * Every provider run completion, before {@link hold} is offered one. One
+     * that earns nothing still ends a link of the chain; an aborted one is the
+     * user present and acting, so whatever was held is moot.
      */
     runCompleted(sessionId: string, stopReason: AgentStopReason): void {
       if (stopReason === "aborted") {
@@ -182,15 +209,36 @@ export function createIdleAlertGate(host: IdleAlertHost, clock = systemClock) {
       const entry = pending.get(sessionId);
       if (!entry) return;
       entry.completedAt = clock.now();
-      arm(sessionId, entry, IDLE_ALERT_GRACE_MS);
+      touch(sessionId);
+    },
+    /** The user pressed Stop, whether or not a run was still live to abort. */
+    stopped(sessionId: string): void {
+      drop(sessionId);
     },
     /** A block alert went out: it is the one alert for this wait. */
     blocked(sessionId: string): void {
       drop(sessionId);
     },
-    /** The session is gone. */
-    forget(sessionId: string): void {
-      drop(sessionId);
+    /**
+     * Reload or shutdown: nothing resumes after a restart, so every held chain
+     * is over. Send what is still wanted, bounded so a slow push service cannot
+     * hold the exit.
+     */
+    async flush(timeoutMs: number): Promise<void> {
+      const entries = [...pending];
+      for (const [, entry] of entries) disarm(entry);
+      pending.clear();
+      const sends = entries
+        .filter(([id]) => host.exists(id) && !host.attended(id))
+        .map(([, entry]) => host.send(entry.notification).catch(warn));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.all(sends),
+        new Promise<void>((resolve) => {
+          timer = clock.setTimeout(resolve, timeoutMs);
+        }),
+      ]);
+      if (timer !== undefined) clock.clearTimeout(timer);
     },
     /**
      * The session is mid-chain: running, about to run, or parked on awaited
@@ -199,9 +247,8 @@ export function createIdleAlertGate(host: IdleAlertHost, clock = systemClock) {
      */
     busy(sessionId: string): boolean {
       return (
-        host.running(sessionId) ||
-        host.deliveryPending(sessionId) ||
-        host.autoApprovalPending(sessionId) ||
+        hardBusy(sessionId) ||
+        softBusy(sessionId) ||
         host.awaitedBackgroundWork(sessionId).length > 0
       );
     },
