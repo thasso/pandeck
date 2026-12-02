@@ -72,11 +72,18 @@ Without an account of the kind a run needs, nothing runs unauthenticated, and no
 directory or record is made for a missing default:
 
 - Interactive creation and Automatic picks fail with "No enabled … account is
-  available"; helper and background runs refuse with "No account is available
-  for this background model" before any engine starts.
+  available"; helper and background runs refuse with `NoEnabledAccountError`
+  before any engine starts. A Claude slot says which case it is and where to fix
+  it: "No Claude account is set up. Add one in Settings > Claude SDK > Claude
+  profiles." or "Every Claude account is disabled. Enable one in Settings >
+  Claude SDK > Claude profiles."; other kinds say "No account is available for
+  this background model". A disabled protected default still runs as
+  `disabled-default` first. The scanned-PDF fallback degrades with either Claude
+  sentence as its note.
 - An unbound session's turn, fork or reopen refuses with `noAccountError` ("No …
-  account is set up"). Its interrupted-turn evidence and saved cost state read
-  nothing, and a finished run marks no account's usage.
+  account is set up. Add one in Settings > Claude SDK > Claude profiles." or
+  "... Settings > OpenAI > OpenAI profiles."). Its interrupted-turn evidence and
+  saved cost state read nothing, and a finished run marks no account's usage.
 - The usage and reset-credit routes without a `profileId` use the first enabled
   account of the kind, then the protected default, else refuse.
 - The pickers offer Codex models once any OpenAI account has a login. Without
@@ -178,6 +185,19 @@ Evidence rules (a gateway-served account's login evidence follows
   client. Read-only expiry and forbidden usage remain non-evidence. The same
   status-aware predicate sets the login-death fact; auth classification alone
   does not. Only the classifier sees provider wording, in memory.
+- A host command's synthetic turn (`hostSlashCommands.ts`) asks the session's
+  provider only in `/compact`'s compaction step, so only that step's failure is
+  classified as provider evidence. Every other error such a turn ends with is
+  Pandeck's own and carries `RunFailureFacts`
+  `{kind: "unknown", localPolicy: true}`, whatever its wording or the account's
+  name: a Plan, enterprise or entitlement refusal, the Claude SDK disabled, a
+  git, workflow or memory-flush failure, `/clear`, a pi dry-run accept, and a
+  helper agent's error (that helper's one-shot records its own account's
+  evidence). A harness refusal inside the compaction step made before any
+  provider call is typed (`HostCommandRefusalError`,
+  `ModelUnavailableOnAccountError`) and local too. pi's own compaction refusals
+  ("Nothing to compact", "Already compacted") are untyped upstream errors: they
+  classify from their text, which names no account.
 - A provider refusing the model itself is evidence about that model on that
   account only, never about the login: `model_unavailable`. Claude's signal is
   structured: the CLI's synthetic assistant `error: "model_not_found"`, or a
@@ -459,7 +479,9 @@ degradation names the cause. Nothing runs. An entitlement refusal is a local
 policy decision, never health, bench or switch evidence: a run it ends carries
 `RunFailureFacts` `{kind: "unknown", localPolicy: true}`, which the health
 tracker, the switch's `recoverable` check and failure classification ignore.
-Only a PA refusal made before any provider call may set `localPolicy`.
+Only a failure Pandeck decided without the session's provider may set
+`localPolicy`: a refusal before any provider call, or a host command's own
+failure (the health evidence rules above).
 
 A remembered provider refusal (`model_unavailable`, see the evidence rules
 above; `harnesses/modelUnavailability.ts`) is the same hard filter for exactly

@@ -695,10 +695,22 @@ export function legacyDefaultProfileId(
   return credentialProfileById(id)?.provider === provider ? id : undefined;
 }
 
+/**
+ * Where Settings manages a login kind's accounts: the web section's label, then
+ * its `CredentialProfilesSection` title (`app/web` `settingsSections.tsx`).
+ */
+export function accountSettingsLocation(
+  provider: "openai-codex" | "claude",
+): string {
+  return provider === "claude"
+    ? "Settings > Claude SDK > Claude profiles"
+    : "Settings > OpenAI > OpenAI profiles";
+}
+
 /** The refusal for work that needs an account of `provider` and has none. */
 export function noAccountError(provider: "openai-codex" | "claude"): Error {
   return new Error(
-    `No ${ACCOUNT_KINDS[provider].label} account is set up. Add one in Settings → Accounts.`,
+    `No ${ACCOUNT_KINDS[provider].label} account is set up. Add one in ${accountSettingsLocation(provider)}.`,
   );
 }
 

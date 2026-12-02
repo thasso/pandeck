@@ -1787,7 +1787,11 @@ test("an aborted compaction wait cannot clear its successor's reservation", asyn
     interrupted.resolve(undefined);
     assert.equal(await oldCompact, "Compaction was stopped.");
     await until(() => h.query.inputs.length === 3);
-    await assert.rejects(h.session.compactContext(), /already running/);
+    // PA's own refusal, typed so `/compact` never reads it as the provider's.
+    await assert.rejects(h.session.compactContext(), {
+      name: "HostCommandRefusalError",
+      message: /already running/,
+    });
     h.query.output.emit(result("successor-compact-result"));
     assert.equal(((await newCompact) as { kind?: string }).kind, "skipped");
     h.session.finishSyntheticTool(toolId, "settled", false);

@@ -41,6 +41,7 @@ import { memoryScheduler } from "../memory/memoryScheduler.ts";
 import { buildModelPromptWithAttachments } from "../promptAttachments.ts";
 import { findModel, toModelOption, type PiModel } from "./models.ts";
 import {
+  localPolicyRunFailure,
   providerErrorDisplayText,
   runFailureFacts,
   shouldSuppressProviderRetry,
@@ -1112,7 +1113,14 @@ export class PiLiveSession implements LiveSession {
         commit: toCommitDisplay(result),
       });
     } catch (err) {
-      this.finishSyntheticTool(toolId, errorText(err), true);
+      // Accepting commits the dry run's stored message: no provider call, so
+      // its failure is PA's own, never the account's evidence.
+      this.finishSyntheticTool(
+        toolId,
+        errorText(err),
+        true,
+        localPolicyRunFailure(),
+      );
     }
   }
 

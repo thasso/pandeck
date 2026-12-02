@@ -22,7 +22,12 @@ import {
   type CredentialProfileSlotUsage,
   type ThinkingLevel,
 } from "@assistant/shared";
-import { credentialProfileById } from "./credentialProfiles.ts";
+import {
+  accountSettingsLocation,
+  credentialProfileById,
+  listCredentialProfiles,
+  noAccountError,
+} from "./credentialProfiles.ts";
 
 /** The model reference carried by every slot. */
 export type SettingsModelSlot = CredentialProfilePin & {
@@ -134,6 +139,28 @@ export class ModelUnavailableOnAccountError extends Error {
   }
 }
 
+/**
+ * Automatic found no enabled account of the slot's kind, and no disabled
+ * default it may fall back to: nothing ran. A Claude slot says whether no
+ * Claude account is set up or every one is disabled, and where to fix it.
+ */
+export class NoEnabledAccountError extends Error {
+  constructor(provider: string) {
+    super(noEnabledAccountMessage(provider));
+    this.name = "NoEnabledAccountError";
+  }
+}
+
+function noEnabledAccountMessage(provider: string): string {
+  if (accountKindForModelProvider(provider) !== "claude")
+    return "No account is available for this background model.";
+  if (
+    !listCredentialProfiles().some((profile) => profile.provider === "claude")
+  )
+    return noAccountError("claude").message;
+  return `Every Claude account is disabled. Enable one in ${accountSettingsLocation("claude")}.`;
+}
+
 async function modelName(provider: string, modelId: string): Promise<string> {
   const { storedSessionModelOption } = await import("./harnesses/models.ts");
   return (
@@ -237,8 +264,7 @@ export async function resolveSlotAccount(
     throw await noAccountCanRunModelError(slot.provider, slot.modelId);
   if (slot.requiresEnterprise && (!picked.profileId || picked.degraded))
     throw new EnterpriseAccountRequiredError();
-  if (!picked.profileId)
-    throw new Error("No account is available for this background model.");
+  if (!picked.profileId) throw new NoEnabledAccountError(slot.provider);
   return {
     profileId: picked.profileId,
     ...(degraded && pinned

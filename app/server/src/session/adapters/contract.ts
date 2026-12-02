@@ -262,10 +262,12 @@ export interface RunFailureFacts {
    */
   unavailableModelId?: string;
   /**
-   * PA refused the run before any provider call (an account not entitled to
-   * the model): this is not provider evidence. Health, benches, switches and
-   * retries ignore such a run's failure. Only a PA refusal made before the
-   * provider was asked may set it; never a real provider failure.
+   * PA decided the run's failure itself, without the session's provider: a
+   * refusal before any provider call (an account not entitled to the model),
+   * or a host command's own failure (`hostSlashCommands.ts`). This is not
+   * provider evidence. Health, benches, switches and retries ignore such a
+   * run's failure. Never set it on a failure of the session's own provider
+   * call.
    */
   localPolicy?: true;
 }

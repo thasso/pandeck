@@ -13,6 +13,19 @@ import { updateTool } from "../session/runtime/liveBlocks.ts";
 
 type WithoutId<T> = T extends unknown ? Omit<T, "id"> : never;
 
+/**
+ * A host-command step PA itself refused before asking the session's provider
+ * (a compaction already running, a Stop, a busy retained host). Its error turn
+ * carries local-policy failure facts (`hostSlashCommands.ts`), so its wording
+ * is never read as the account's provider failure.
+ */
+export class HostCommandRefusalError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "HostCommandRefusalError";
+  }
+}
+
 /** The card a host command ends its turn with, before it takes the turn's id. */
 export type HostCommandResult = WithoutId<HostCommandCard>;
 
@@ -118,8 +131,10 @@ export function discardHostCommandTurn(
 
 /**
  * End the turn with plain tool output; an error output is the turn's error.
- * `failure` is that error's classification when the caller knows it (a local
- * policy refusal), so the runtime never re-reads the text.
+ * `failure` is that error's classification when the caller decided it locally
+ * (`localPolicyRunFailure`), so the runtime never re-reads the text. Without
+ * it the runtime classifies the text as the session's provider failure, which
+ * only an error of the session's own provider call may be.
  */
 export function finishHostCommandTool(
   target: HostCommandTurnTarget,

@@ -38,7 +38,11 @@ import {
 } from "./claudeSdk/sdkSeam.ts";
 import { updateSettings } from "./settings.ts";
 import { CREDENTIAL_PROFILES_ROOT } from "./credentialProfilePaths.ts";
-import { listCredentialProfiles } from "./credentialProfiles.ts";
+import {
+  createCredentialProfile,
+  listCredentialProfiles,
+  setCredentialProfileEnabled,
+} from "./credentialProfiles.ts";
 import { seedLegacyDefaultAccounts } from "./test/legacyDefaultAccounts.ts";
 
 const CLAUDE_DEFAULTS = {
@@ -270,7 +274,7 @@ describe("registerPdfClaudeFallback", () => {
         assert.equal(
           result.note,
           sdkEnabled
-            ? "PDF text layer looks empty (likely scanned); the Claude fallback could not run. No Claude account is configured. Add or sign in to a Claude account in Settings > Accounts, then retry."
+            ? "PDF text layer looks empty (likely scanned); the Claude fallback could not run. No Claude account is set up. Add one in Settings > Claude SDK > Claude profiles."
             : 'PDF text layer looks empty (likely scanned); the Claude fallback could not run. Claude SDK is disabled in settings. Turn on "Enable Claude SDK sessions" in Settings > Claude SDK to run Claude models.',
         );
         assert.equal(vi.mocked(router.pickAccount).mock.calls.length, 0);
@@ -292,4 +296,64 @@ describe("registerPdfClaudeFallback", () => {
       }
     });
   }
+
+  test("degrades, naming where to enable one, when every Claude account is disabled", async () => {
+    updateSettings({
+      pdfConversion: { fallbackEnabled: true, ...CLAUDE_DEFAULTS },
+    });
+    const registry = join(CREDENTIAL_PROFILES_ROOT, "profiles.json");
+    const originalRegistry = readFileSync(registry, "utf8");
+    // No protected default either: a disabled one is still Automatic's
+    // fallback, which is routing policy and runs.
+    writeFileSync(
+      registry,
+      `${JSON.stringify(
+        (
+          JSON.parse(originalRegistry) as Array<{
+            id: string;
+            provider: string;
+          }>
+        ).filter((profile) => profile.provider !== "claude"),
+        null,
+        2,
+      )}\n`,
+      { mode: 0o600 },
+    );
+    try {
+      const off = createCredentialProfile({ name: "Off", provider: "claude" });
+      setCredentialProfileEnabled(off.id, false);
+      assert.deepEqual(
+        listCredentialProfiles()
+          .filter((profile) => profile.provider === "claude")
+          .map((profile) => [profile.id, profile.enabled]),
+        [[off.id, false]],
+      );
+
+      const state = { called: false };
+      setClaudeSdkOneShotSeam(() =>
+        Promise.resolve(fakeSeam("should not run", state)),
+      );
+      registerPdfClaudeFallback();
+      vi.mocked(health.observeAccountHealth).mockClear();
+      vi.mocked(health.reportAccountRunFailure).mockClear();
+
+      const result = await convertPdfToMarkdown({
+        bytes: buildTestPdf({ pages: 2 }),
+      });
+      assert.equal(state.called, false, "Claude is never called");
+      assert.equal(result.engine, "pdf2md");
+      assert.equal(result.usedClaudeFallback, false);
+      assert.equal(
+        result.note,
+        "PDF text layer looks empty (likely scanned); the Claude fallback could not run. Every Claude account is disabled. Enable one in Settings > Claude SDK > Claude profiles.",
+      );
+      assert.equal(vi.mocked(health.observeAccountHealth).mock.calls.length, 0);
+      assert.equal(
+        vi.mocked(health.reportAccountRunFailure).mock.calls.length,
+        0,
+      );
+    } finally {
+      writeFileSync(registry, originalRegistry, { mode: 0o600 });
+    }
+  });
 });

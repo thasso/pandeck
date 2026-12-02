@@ -126,23 +126,31 @@ test("an accepted dry run streams progress and ends with the commit card", async
   live.beginSyntheticTool("/commit", {});
 });
 
-test("a failed accept ends the turn with the error", async () => {
+test("a failed accept ends the turn with the error, as PA's own failure", async () => {
   const { live, sent, events } = viewedSession();
-  accept.mockRejectedValue(new Error("the dry run is stale"));
+  // Worded like a quota failure: only local-policy facts keep the runtime
+  // from reading it as the account's.
+  accept.mockRejectedValue(
+    new Error("usage limit reached: the dry run is stale"),
+  );
 
   await live.acceptCommitDryRun("entry-2");
 
   assert.deepEqual(turnMessages(sent).slice(-2), [
-    "toolEnd:the dry run is stale:true",
-    "assistantEnd:the dry run is stale",
+    "toolEnd:usage limit reached: the dry run is stale:true",
+    "assistantEnd:usage limit reached: the dry run is stale",
   ]);
   // The failure is the turn's durable error, not a card.
   const completed = events.find((e) => e.type === "messageCompleted");
   assert.deepEqual(
     completed?.type === "messageCompleted"
-      ? [completed.stopReason, completed.error]
+      ? [completed.stopReason, completed.error, completed.failure]
       : undefined,
-    ["error", "the dry run is stale"],
+    [
+      "error",
+      "usage limit reached: the dry run is stale",
+      { kind: "unknown", localPolicy: true },
+    ],
   );
   assert.ok(!events.some((e) => e.type === "hostCommandResult"));
   assert.equal(live.isRunning, false);

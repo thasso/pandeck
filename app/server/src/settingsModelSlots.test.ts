@@ -380,6 +380,47 @@ test("background slots retain disabled-default degradation and refuse an empty s
   );
 });
 
+test("a Claude background slot with no enabled Claude account says why and where to fix it", async () => {
+  const claude = { provider: CLAUDE_SDK_PROVIDER, modelId: "sonnet" };
+  const empty = { profileId: null, degraded: "no-enabled-account" } as const;
+  // A fresh install: no Claude account at all, not even a protected default.
+  rmSync(join(dataDir, "credential-profiles"), {
+    recursive: true,
+    force: true,
+  });
+  vi.mocked(pickAccount).mockResolvedValue(empty);
+  await assert.rejects(resolveSlotAccount(claude), {
+    name: "NoEnabledAccountError",
+    message:
+      "No Claude account is set up. Add one in Settings > Claude SDK > Claude profiles.",
+  });
+
+  // Claude accounts exist, every one disabled (the pin falls back to
+  // Automatic, which finds no enabled one either).
+  const off = createCredentialProfile({ name: "Off", provider: "claude" });
+  const alsoOff = createCredentialProfile({
+    name: "Also off",
+    provider: "claude",
+  });
+  setCredentialProfileEnabled(off.id, false);
+  setCredentialProfileEnabled(alsoOff.id, false);
+  for (const slot of [claude, { ...claude, credentialProfileId: off.id }])
+    await assert.rejects(resolveSlotAccount(slot), {
+      name: "NoEnabledAccountError",
+      message:
+        "Every Claude account is disabled. Enable one in Settings > Claude SDK > Claude profiles.",
+    });
+
+  // Routing is unchanged: a non-Claude slot keeps its generic refusal.
+  await assert.rejects(
+    resolveSlotAccount({ provider: "openai-codex", modelId: "gpt-test" }),
+    {
+      name: "NoEnabledAccountError",
+      message: "No account is available for this background model.",
+    },
+  );
+});
+
 test("enterprise helpers refuse personal explicit pins without automatic substitution", async () => {
   const personal = createCredentialProfile({
     name: "Personal",

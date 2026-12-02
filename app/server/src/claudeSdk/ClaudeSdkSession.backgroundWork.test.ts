@@ -990,10 +990,11 @@ test("compact stays loudly refused while armed and guarded auto-compaction is re
   await until(() => query.interruptCalls === 1);
 
   session.beginSyntheticTool("/compact", { command: "/compact", rawArgs: "" });
-  await assert.rejects(
-    session.compactContext(),
-    /still settling an interrupted background/,
-  );
+  // PA's own refusal, typed so `/compact` never reads it as the provider's.
+  await assert.rejects(session.compactContext(), {
+    name: "HostCommandRefusalError",
+    message: /still settling an interrupted background/,
+  });
   session.discardSyntheticTool();
   await new Promise<void>((resolve) => setTimeout(resolve, 75));
   session.beginSyntheticTool("/compact", { command: "/compact", rawArgs: "" });

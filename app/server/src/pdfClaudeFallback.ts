@@ -11,8 +11,14 @@ import { CLAUDE_SDK_DISABLED_MESSAGE } from "./harnesses/claudeModelResolution.t
 import { runOneShot } from "./harnesses/oneShot.ts";
 import { PDF_MIME, setPdfClaudeFallback } from "./documentConversion.ts";
 import { getSettings } from "./settings.ts";
-import { listCredentialProfiles } from "./credentialProfiles.ts";
-import { ModelUnavailableOnAccountError } from "./settingsModelSlots.ts";
+import {
+  listCredentialProfiles,
+  noAccountError,
+} from "./credentialProfiles.ts";
+import {
+  ModelUnavailableOnAccountError,
+  NoEnabledAccountError,
+} from "./settingsModelSlots.ts";
 
 const SYSTEM_PROMPT = `You transcribe a PDF document into clean, faithful GitHub-flavored Markdown.
 
@@ -24,8 +30,6 @@ const SYSTEM_PROMPT = `You transcribe a PDF document into clean, faithful GitHub
 
 const USER_PROMPT =
   "Transcribe the attached PDF document to Markdown, following the rules exactly.";
-const NO_CLAUDE_ACCOUNT =
-  "No Claude account is configured. Add or sign in to a Claude account in Settings > Accounts, then retry.";
 
 /** Register the Claude document-block fallback used for scanned/image PDFs. */
 export function registerPdfClaudeFallback(): void {
@@ -38,7 +42,7 @@ export function registerPdfClaudeFallback(): void {
     if (
       !listCredentialProfiles().some((profile) => profile.provider === "claude")
     )
-      return { unavailable: NO_CLAUDE_ACCOUNT };
+      return { unavailable: noAccountError("claude").message };
     let run: Awaited<ReturnType<typeof runOneShot>>;
     try {
       run = await runOneShot({
@@ -57,9 +61,13 @@ export function registerPdfClaudeFallback(): void {
         timeoutMessage: "PDF Claude fallback timed out.",
       });
     } catch (err) {
-      // PA refused before any provider call (the Claude SDK is off, or no
-      // account can run the model): the conversion degrades and says why.
-      if (err instanceof ModelUnavailableOnAccountError)
+      // PA refused before any provider call (the Claude SDK is off, no account
+      // can run the model, or every Claude account is disabled): the
+      // conversion degrades and says why.
+      if (
+        err instanceof ModelUnavailableOnAccountError ||
+        err instanceof NoEnabledAccountError
+      )
         return { unavailable: err.message };
       throw err;
     }

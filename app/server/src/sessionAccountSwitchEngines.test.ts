@@ -42,7 +42,7 @@ const { createSession } = await import("./harnesses/create.ts");
 const { updateSettings, getSettings } = await import("./settings.ts");
 updateSettings({ claudeSdk: { enabled: true } });
 const { sessionRuntime } = await import("./session/runtimeInstance.ts");
-const { promptRuntimeSessionWithRuntime } =
+const { ensureRuntimeSessionWithRuntime, promptRuntimeSessionWithRuntime } =
   await import("./session/runtimePrompt.ts");
 const lifecycle = await import("./session/runtime/liveSession.ts");
 const health = await import("./accountHealth.ts");
@@ -1927,12 +1927,17 @@ async function mythosFixture({ refuseQueries = false } = {}) {
   });
   const providerId = randomUUID();
   const queries: ClaudeQueryParams[] = [];
+  /** The next query's stream fails with this, as a provider call would. */
+  let providerFailure: string | undefined;
   const seam: ClaudeSdkSeam = {
     query(params) {
       queries.push(params);
       if (refuseQueries) throw new Error("no provider call may happen");
+      const failure = providerFailure;
+      providerFailure = undefined;
       return {
         async *[Symbol.asyncIterator]() {
+          if (failure !== undefined) throw new Error(failure);
           if (typeof params.prompt !== "string") {
             const iterator = params.prompt[Symbol.asyncIterator]();
             await iterator.next();
@@ -2013,6 +2018,9 @@ async function mythosFixture({ refuseQueries = false } = {}) {
     runStarts: () => runStarts,
     flipOnNextRun: () => {
       flipOnStart = true;
+    },
+    failNextQuery: (message: string) => {
+      providerFailure = message;
     },
     toPrivate,
     /** Native history without a provider call: the session resumes this id. */
@@ -2141,6 +2149,159 @@ test.each(["before the turn", "at the open"] as const)(
     }
   },
 );
+
+/**
+ * Worded like a quota failure and naming the bound account, whose own name
+ * reads like one: only explicit local-policy facts keep the runtime from
+ * classifying it as that account's provider failure.
+ */
+const QUOTA_WORDING =
+  "usage limit 401 account: usage limit reached, try again later.";
+
+type MythosFixture = Awaited<ReturnType<typeof mythosFixture>>;
+
+/** Every host-command error PA decides itself, set up on a live Claude session. */
+const LOCAL_HOST_COMMAND_FAILURES: ReadonlyArray<{
+  site: string;
+  run: (f: MythosFixture) => Promise<unknown>;
+  error: string;
+}> = [
+  ...(["/commit", "/push", "/pr"] as const).map((command) => ({
+    site: `${command} refused in Plan`,
+    run: async (f: MythosFixture) => {
+      (f.live as unknown as { mode: string }).mode = "plan";
+      const host = await import("./hostSlashCommands.ts");
+      const runner = host.hostSlashCommandRunner(command.slice(1));
+      await runner!(f.live, "");
+    },
+    error: `This session is in Plan, so ${command} did not run. Switch the session to Build first.`,
+  })),
+  ...(["/commit", "/push", "/pr"] as const).map((command) => ({
+    site: `${command} failing in its workflow`,
+    run: async (f: MythosFixture) => {
+      vi.spyOn(f.live, "commitWorkflowContext").mockImplementation(() => {
+        throw new Error(QUOTA_WORDING);
+      });
+      const host = await import("./hostSlashCommands.ts");
+      const runner = host.hostSlashCommandRunner(command.slice(1));
+      await runner!(f.live, "");
+    },
+    error: QUOTA_WORDING,
+  })),
+  {
+    site: "/clear failing in the harness",
+    run: async (f) => {
+      vi.spyOn(f.live, "clearContext").mockRejectedValue(
+        new Error(QUOTA_WORDING),
+      );
+      const { runClearForHost } = await import("./hostSlashCommands.ts");
+      await runClearForHost(f.live);
+    },
+    error: QUOTA_WORDING,
+  },
+  {
+    site: "/compact refused for a personal account",
+    run: async (f) => {
+      const read = sessionStore.getIncludingDeleted.bind(sessionStore);
+      vi.spyOn(sessionStore, "getIncludingDeleted").mockImplementation(
+        (sessionId) => {
+          const row = read(sessionId);
+          return row && sessionId === f.id
+            ? { ...row, requiresEnterprise: true }
+            : row;
+        },
+      );
+      const { runCompactForHost } = await import("./hostSlashCommands.ts");
+      await runCompactForHost(f.live, "");
+    },
+    error:
+      "This session requires an enterprise account, but its bound account usage limit 401 account is not marked as enterprise.",
+  },
+  {
+    site: "/compact failing in its memory flush",
+    run: async (f) => {
+      const { memoryScheduler } = await import("./memory/memoryScheduler.ts");
+      vi.spyOn(memoryScheduler, "flushBeforeReset").mockRejectedValue(
+        new Error(QUOTA_WORDING),
+      );
+      const { runCompactForHost } = await import("./hostSlashCommands.ts");
+      await runCompactForHost(f.live, "");
+    },
+    error: QUOTA_WORDING,
+  },
+  {
+    site: "/compact refused by the harness",
+    run: async (f) => {
+      const { HostCommandRefusalError } =
+        await import("./sessionKit/hostCommandTurn.ts");
+      vi.spyOn(f.live, "compactContext").mockRejectedValue(
+        new HostCommandRefusalError(QUOTA_WORDING),
+      );
+      const { runCompactForHost } = await import("./hostSlashCommands.ts");
+      await runCompactForHost(f.live, "");
+    },
+    error: QUOTA_WORDING,
+  },
+];
+
+test("the quota-like wording would be account evidence if it were read", async () => {
+  const { analyzeProviderError, runFailureFacts } =
+    await import("./providerErrors.ts");
+  for (const text of [QUOTA_WORDING, "usage limit 401 account"]) {
+    const { kind } = runFailureFacts(
+      analyzeProviderError(text, { provider: "claude-sdk" }),
+    );
+    // A limit benches the account; a 401 reads as a dead login.
+    assert.ok(kind === "quota" || kind === "auth", `${text}: ${kind}`);
+  }
+});
+
+test.each(LOCAL_HOST_COMMAND_FAILURES)(
+  "$site is local policy end to end: no health, bench or switch",
+  async ({ run, error }) => {
+    const f = await mythosFixture();
+    try {
+      // A viewed session's harness is bound to its runtime, as the command
+      // dispatcher's `ensureViewingHarness` leaves it.
+      ensureRuntimeSessionWithRuntime(sessionRuntime, f.live);
+      await run(f);
+      assert.equal(f.runStarts(), 1, "the command ran as one synthetic turn");
+      assert.deepEqual(
+        f.reports.map((report) => report.failure),
+        [{ kind: "unknown", localPolicy: true }],
+      );
+      assert.equal(f.reports[0]?.errorMessage, error);
+      assert.equal(f.queries.length, 0, "no provider call");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      f.assertNoEvidence();
+    } finally {
+      vi.restoreAllMocks();
+      await f.dispose();
+    }
+  },
+);
+
+test("/compact failing in its provider call keeps the provider's classification", async () => {
+  const f = await mythosFixture();
+  try {
+    // A first turn gives the session native history to compact.
+    await promptRuntimeSessionWithRuntime(sessionRuntime, f.live, "First");
+    f.spyHealth.failed.mockClear();
+    f.spyHealth.working.mockClear();
+    f.failNextQuery("Claude AI usage limit reached, try again later.");
+    const { runCompactForHost } = await import("./hostSlashCommands.ts");
+    await runCompactForHost(f.live, "");
+    assert.equal(f.queries.length, 2, "the compaction asked the provider");
+    assert.equal(f.reports.length, 1);
+    const failure = f.reports[0]?.failure;
+    assert.equal(failure?.kind, "quota");
+    assert.equal(failure?.localPolicy, undefined);
+    assert.equal(f.spyHealth.failed.mock.calls.length, 1);
+    assert.equal(f.spyHealth.failed.mock.calls[0]?.[0], f.bound);
+  } finally {
+    await f.dispose();
+  }
+});
 
 test.each(["at the pre-check", "at the open"] as const)(
   "/compact refused %s leaves the delivered memory snapshot as it was",

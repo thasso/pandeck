@@ -133,6 +133,7 @@ import {
   discardHostCommandTurn,
   finishHostCommandCard,
   finishHostCommandTool,
+  HostCommandRefusalError,
   hostCommandTurn,
   openHostCommandTurn,
   updateHostCommandTool,
@@ -3733,7 +3734,7 @@ export class ClaudeSdkSession implements LiveSession {
       // new may enter this query: the interrupt would land on that turn instead.
       this.trackStopInterrupt(interrupted, epochKey);
       this.compactOperation?.completion.reject(
-        new Error("Compaction was stopped."),
+        new HostCommandRefusalError("Compaction was stopped."),
       );
       this.compactOperation = undefined;
       this.compactOperationEpochKey = undefined;
@@ -4162,7 +4163,7 @@ export class ClaudeSdkSession implements LiveSession {
     }
 
     if (abortController.signal.aborted || this.abortingTurn)
-      throw new Error("Compaction was stopped.");
+      throw new HostCommandRefusalError("Compaction was stopped.");
     if (!boundary) {
       return {
         kind: "skipped",
@@ -4239,13 +4240,15 @@ export class ClaudeSdkSession implements LiveSession {
         reason: "The retained Claude host is unavailable.",
       };
     if (this.compactOperationEpochKey)
-      throw new Error("Claude compaction is already running.");
+      throw new HostCommandRefusalError(
+        "Claude compaction is already running.",
+      );
     if (this.skillSubmission)
-      throw new Error(
+      throw new HostCommandRefusalError(
         "A skill command is being sent to Claude; compact after it starts.",
       );
     if (this.providerResultBlocksCompact)
-      throw new Error(
+      throw new HostCommandRefusalError(
         "Claude is still settling an interrupted background turn; compact after it finishes.",
       );
     const epochKey = this.queryEpochKey;
@@ -4270,9 +4273,9 @@ export class ClaudeSdkSession implements LiveSession {
         this.processClosing ||
         !this.inputQueue
       )
-        throw new Error("Compaction was stopped.");
+        throw new HostCommandRefusalError("Compaction was stopped.");
       if (this.skillSubmission)
-        throw new Error(
+        throw new HostCommandRefusalError(
           "A skill command is being sent to Claude; compact after it starts.",
         );
       operation = { completion: deferred<void>() };
