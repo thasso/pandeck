@@ -11,7 +11,10 @@ import {
   type Harness,
   type ThinkingLevel,
 } from "@assistant/shared";
-import { credentialProfileById } from "./credentialProfiles.ts";
+import {
+  accountSettingsLocation,
+  credentialProfileById,
+} from "./credentialProfiles.ts";
 import { pickAccount } from "./accountRouter.ts";
 import { sessionStore } from "./db/sessionStore.ts";
 import { sessionClaudePin } from "./harnesses/curatedModels.ts";
@@ -130,8 +133,8 @@ export async function resolveSessionAccount(
     provider: selection.modelProvider ?? defaultModel.provider,
     modelId: selection.modelId ?? defaultModel.modelId,
   };
-  const label =
-    ACCOUNT_KINDS[accountKindForModelProvider(model.provider)].label;
+  const kind = accountKindForModelProvider(model.provider);
+  const label = ACCOUNT_KINDS[kind].label;
   if (harnessForModelProvider(model.provider) !== harness)
     throw new Error(`Select an enabled ${label} credential profile.`);
   // A new session: its pin, never a stored one (`claudeSdk/modelResolution.ts`).
@@ -188,12 +191,19 @@ export async function resolveSessionAccount(
   });
   if (!picked.profileId && picked.degraded === "model-unavailable")
     throw await noAccountCanRunModelError(model.provider, model.modelId);
-  if (!picked.profileId)
+  if (!picked.profileId) {
+    // A Claude refusal says where accounts are added, enabled and marked
+    // enterprise.
+    const where =
+      kind === "claude"
+        ? ` Add or enable one in ${accountSettingsLocation("claude")}.`
+        : "";
     throw new Error(
       selection.requiresEnterprise
-        ? `No enabled enterprise ${label} account is available.`
-        : `No enabled ${label} account is available.`,
+        ? `No enabled enterprise ${label} account is available.${where}`
+        : `No enabled ${label} account is available.${where}`,
     );
+  }
   return picked.profileId;
 }
 

@@ -72,7 +72,9 @@ Without an account of the kind a run needs, nothing runs unauthenticated, and no
 directory or record is made for a missing default:
 
 - Interactive creation and Automatic picks fail with "No enabled … account is
-  available"; helper and background runs refuse with `NoEnabledAccountError`
+  available" ("No enabled enterprise …" under an enterprise requirement); a
+  Claude one adds "Add or enable one in Settings > Claude SDK > Claude
+  profiles.". Helper and background runs refuse with `NoEnabledAccountError`
   before any engine starts. A Claude slot says which case it is and where to fix
   it: "No Claude account is set up. Add one in Settings > Claude SDK > Claude
   profiles." or "Every Claude account is disabled. Enable one in Settings >

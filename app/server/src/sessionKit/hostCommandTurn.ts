@@ -26,6 +26,23 @@ export class HostCommandRefusalError extends Error {
   }
 }
 
+/**
+ * The session's provider failed a harness step a host command drove (Claude's
+ * `/compact` answering with an error `result`). It carries the facts the
+ * harness read from the provider's structured answer (status, refusal, model
+ * evidence), exactly as a failed turn would, so the synthetic turn reports
+ * them instead of having its wording classified again.
+ */
+export class HostCommandProviderError extends Error {
+  constructor(
+    message: string,
+    readonly failure: RunFailureFacts,
+  ) {
+    super(message);
+    this.name = "HostCommandProviderError";
+  }
+}
+
 /** The card a host command ends its turn with, before it takes the turn's id. */
 export type HostCommandResult = WithoutId<HostCommandCard>;
 

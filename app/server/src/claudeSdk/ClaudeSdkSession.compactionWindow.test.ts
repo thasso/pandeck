@@ -62,6 +62,12 @@ class OutputQueue implements AsyncIterable<ClaudeSdkMessage> {
     (result: IteratorResult<ClaudeSdkMessage>) => void
   > = [];
   private closed = false;
+  private terminalFailure: Error | undefined;
+
+  /** Once the queued messages are read, the iterator throws `error`. */
+  failAfterQueued(error: Error): void {
+    this.terminalFailure = error;
+  }
 
   emit(message: ClaudeSdkMessage): void {
     const waiter = this.waiters.shift();
@@ -80,6 +86,7 @@ class OutputQueue implements AsyncIterable<ClaudeSdkMessage> {
       next: () => {
         const value = this.values.shift();
         if (value) return Promise.resolve({ value, done: false });
+        if (this.terminalFailure) return Promise.reject(this.terminalFailure);
         if (this.closed)
           return Promise.resolve({ value: undefined, done: true });
         return new Promise((resolve) => this.waiters.push(resolve));
@@ -2232,3 +2239,95 @@ test("the standalone /compact query starts with the stored window too", async ()
   await compact;
   session.dispose();
 });
+
+/* ------- a compaction's error result is the provider's failure (F001) ------- */
+
+/** A result reporting a provider failure, with its structured fields. */
+function errorResult(
+  uuid: string,
+  fields: { status: number; type?: string; text: string },
+): ClaudeSdkMessage {
+  return {
+    ...(result(uuid) as object),
+    is_error: true,
+    api_error_status: fields.status,
+    ...(fields.type !== undefined ? { api_error_type: fields.type } : {}),
+    result: fields.text,
+  } as unknown as ClaudeSdkMessage;
+}
+
+/** How the synthetic `/compact` turn ended, as the runtime hears it. */
+function compactEnd(session: InstanceType<typeof ClaudeSdkSession>) {
+  const finish = vi.spyOn(session, "finishSyntheticTool");
+  const completed: Array<{ error: string | undefined; failure: unknown }> = [];
+  session.subscribeAdapterEvents((event) => {
+    if (event.type === "messageCompleted")
+      completed.push({ error: event.error, failure: event.failure });
+  });
+  return { finish, completed };
+}
+
+test("a retained /compact answered with an error result fails with the result's provider facts, not a skip", async () => {
+  const { runCompactForHost } = await import("../hostSlashCommands.ts");
+  const h = await retainedWindow();
+  const { finish, completed } = compactEnd(h.session);
+  try {
+    const compact = runCompactForHost(h.session, "");
+    await until(() => h.query.inputs.length === 2);
+    h.query.output.emit(
+      errorResult("quota-compact", {
+        status: 429,
+        text: "Claude AI usage limit reached, try again later.",
+      }),
+    );
+    // The SDK's generic wrapper, thrown after the result was read.
+    h.query.output.failAfterQueued(
+      new Error(
+        "Claude Code returned an error result: Claude AI usage limit reached, try again later.",
+      ),
+    );
+    await compact;
+    assert.equal(finish.mock.calls.length, 1);
+    const [, output, isError, failure] = finish.mock.calls[0]!;
+    assert.equal(output, "Claude AI usage limit reached, try again later.");
+    assert.equal(isError, true);
+    assert.equal((failure as { kind?: string })?.kind, "quota");
+    assert.equal((failure as { localPolicy?: true })?.localPolicy, undefined);
+    assert.deepEqual(completed.at(-1)?.failure, failure);
+  } finally {
+    await disposeRetained(h);
+  }
+});
+
+for (const ending of ["ends", "throws its wrapper"] as const) {
+  test(`a standalone /compact whose error result the iterator ${ending} after keeps its structured facts`, async () => {
+    const { runCompactForHost } = await import("../hostSlashCommands.ts");
+    const { session, queries } = makeHarness();
+    const { finish, completed } = compactEnd(session);
+    const compact = runCompactForHost(session, "");
+    await until(() => queries.length === 1);
+    // Only the status and type say this account cannot run the model: the
+    // wording alone reads as nothing in particular.
+    queries[0]!.output.emit(
+      errorResult("not-found-compact", {
+        status: 404,
+        type: "not_found_error",
+        text: "Request failed.",
+      }),
+    );
+    if (ending === "ends") queries[0]!.output.close();
+    else
+      queries[0]!.output.failAfterQueued(
+        new Error("Claude Code returned an error result: Request failed."),
+      );
+    await compact;
+    assert.equal(finish.mock.calls.length, 1);
+    const [, output, isError, failure] = finish.mock.calls[0]!;
+    assert.equal(output, "Request failed.");
+    assert.equal(isError, true);
+    assert.equal((failure as { kind?: string })?.kind, "model_unavailable");
+    assert.equal((failure as { localPolicy?: true })?.localPolicy, undefined);
+    assert.deepEqual(completed.at(-1)?.failure, failure);
+    session.dispose();
+  });
+}

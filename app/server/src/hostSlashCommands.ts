@@ -4,6 +4,7 @@ import type {
   WorktreeProvisionDisplay,
 } from "@assistant/shared";
 import {
+  HostCommandProviderError,
   HostCommandRefusalError,
   type HostCommandResult,
 } from "./sessionKit/hostCommandTurn.ts";
@@ -465,6 +466,11 @@ export async function runCompactForHost(
       err instanceof HostCommandRefusalError
     ) {
       finishWithLocalError(host, toolId, err);
+      return;
+    }
+    // The harness read the provider's structured answer: keep its facts.
+    if (err instanceof HostCommandProviderError) {
+      host.finishSyntheticTool(toolId, err.message, true, err.failure);
       return;
     }
     host.finishSyntheticTool(

@@ -1929,12 +1929,16 @@ async function mythosFixture({ refuseQueries = false } = {}) {
   const queries: ClaudeQueryParams[] = [];
   /** The next query's stream fails with this, as a provider call would. */
   let providerFailure: string | undefined;
+  /** Fields the next query's `result` carries: an error answer, ending cleanly. */
+  let resultFields: Record<string, unknown> | undefined;
   const seam: ClaudeSdkSeam = {
     query(params) {
       queries.push(params);
       if (refuseQueries) throw new Error("no provider call may happen");
       const failure = providerFailure;
       providerFailure = undefined;
+      const answer = resultFields;
+      resultFields = undefined;
       return {
         async *[Symbol.asyncIterator]() {
           if (failure !== undefined) throw new Error(failure);
@@ -1957,6 +1961,7 @@ async function mythosFixture({ refuseQueries = false } = {}) {
             uuid: randomUUID(),
             total_cost_usd: 0,
             modelUsage: {},
+            ...answer,
           } as unknown as ClaudeSdkMessage;
         },
       };
@@ -2021,6 +2026,9 @@ async function mythosFixture({ refuseQueries = false } = {}) {
     },
     failNextQuery: (message: string) => {
       providerFailure = message;
+    },
+    answerNextQueryWith: (fields: Record<string, unknown>) => {
+      resultFields = fields;
     },
     toPrivate,
     /** Native history without a provider call: the session resumes this id. */
@@ -2502,6 +2510,34 @@ test("an unrecognized pi /compact failure after its preconditions keeps today's 
       ),
     );
     assert.equal(report!.failure?.localPolicy, undefined);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("/compact answered with an error result is the provider's failure, with its status, and account evidence", async () => {
+  const f = await mythosFixture();
+  try {
+    await promptRuntimeSessionWithRuntime(sessionRuntime, f.live, "First");
+    f.spyHealth.failed.mockClear();
+    f.spyHealth.working.mockClear();
+    // No iterator throw: the result alone says the call failed, and only its
+    // status says how.
+    f.answerNextQueryWith({
+      is_error: true,
+      api_error_status: 429,
+      result: "Request failed.",
+    });
+    const { runCompactForHost } = await import("./hostSlashCommands.ts");
+    await runCompactForHost(f.live, "");
+    assert.equal(f.queries.length, 2, "the compaction asked the provider");
+    assert.equal(f.reports.length, 1);
+    assert.equal(f.reports[0]?.errorMessage, "Request failed.");
+    const failure = f.reports[0]?.failure;
+    assert.equal(failure?.kind, "rate_limit");
+    assert.equal(failure?.localPolicy, undefined);
+    assert.equal(f.spyHealth.failed.mock.calls.length, 1);
+    assert.equal(f.spyHealth.failed.mock.calls[0]?.[0], f.bound);
   } finally {
     await f.dispose();
   }
