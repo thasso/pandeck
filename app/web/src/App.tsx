@@ -148,6 +148,7 @@ import {
   PERMANENT_ASSISTANT_PATH,
   projectPath,
   pullRequestPath,
+  routeInspectsSession,
   settingsPath,
   taskPath,
   usagePath,
@@ -7360,13 +7361,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       <KnowledgeInspector
         status={state.worktreeStatuses[KNOWLEDGE_WORKTREE_ID]}
       />
-    ) : route.name === "settings" ||
-      route.name === "initiatives" ||
-      route.name === "knowledge" ||
-      route.name === "usage" ||
-      route.name === "backgroundTasks" ||
-      route.name === "files" ||
-      route.name === "artifacts" ? (
+    ) : !routeInspectsSession(route) ? (
       <Inspector relations={[]} actions={[]} />
     ) : (
       <SessionInspector

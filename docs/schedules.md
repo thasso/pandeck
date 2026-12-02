@@ -723,15 +723,17 @@ section, the header chip, the transcript label and their state:
   while a staged first send is claiming untargeted errors. The open detail
   claims its Schedule's id for object failures. Each surface (the phone page,
   the wide page, the detail, the inspector section) reports its own claimed keys
-  and the shell claims their union, so the inspector open beside the page or a
-  detail neither replaces nor drops the other's claim. A claim needs the control
-  ON SCREEN, not merely mounted: the shell frames that keep content mounted
-  while hidden (the right panel, its tabs, and a phone's main pane under the
-  expanded dock's sheet, a screen or an overlay) say so through `useOnScreen`
-  (`components/shell/onScreen.tsx`), and a surface hidden that way claims and
-  owns nothing, exactly as if it had closed. So a Save or no-answer outcome
-  landing while a phone's detail is covered is announced, and uncovering it
-  while the write is pending adopts it. The detail's draft is its own whether
+  and the shell claims their union, so two surfaces mounted at once neither
+  replace nor drop each other's claim. The Inspector never shows a session
+  beside a Schedules route: it inspects the main-pane object, and with no
+  Schedule inspector it stays empty there (`routeInspectsSession`). A claim
+  needs the control ON SCREEN, not merely mounted: the shell frames that keep
+  content mounted while hidden (the right panel, its tabs, and a phone's main
+  pane under the expanded dock's sheet, a screen or an overlay) say so through
+  `useOnScreen` (`components/shell/onScreen.tsx`), and a surface hidden that way
+  claims and owns nothing, exactly as if it had closed. So a Save or no-answer
+  outcome landing while a phone's detail is covered is announced, and uncovering
+  it while the write is pending adopts it. The detail's draft is its own whether
   covered or not: a save it saw pending still updates the draft when it settles.
   A delete dialog is portaled above any cover and keeps its claim.
 - A surface owns a write's outcome once it sent that write, or once it saw it

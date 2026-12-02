@@ -13,6 +13,7 @@ import {
   PERMANENT_ASSISTANT_PATH,
   projectPath,
   pullRequestPath,
+  routeInspectsSession,
   SCHEDULES_PATH,
   schedulePath,
   sessionArtifactPath,
@@ -193,6 +194,33 @@ describe("parseRoute", () => {
     expect(parseRoute("/")).toEqual({ name: "new" });
     expect(parseRoute("/todos/task_1")).toEqual({ name: "new" });
     expect(parseRoute("/c/abc")).toEqual({ name: "new" });
+  });
+});
+
+describe("routeInspectsSession", () => {
+  it("inspects the session only where the main pane shows one", () => {
+    for (const path of [
+      sessionPath("s1"),
+      PERMANENT_ASSISTANT_PATH,
+      "/sessions",
+      "/sessions/create",
+    ])
+      expect(routeInspectsSession(parseRoute(path)), path).toBe(true);
+  });
+
+  it("never inspects the last session beside a page of its own", () => {
+    for (const path of [
+      SCHEDULES_PATH,
+      schedulePath("sch_1"),
+      "/tasks",
+      "/projects",
+      INITIATIVES_PATH,
+      "/pull-requests",
+      knowledgePath(),
+      settingsPath("agents"),
+      backgroundTasksPath(),
+    ])
+      expect(routeInspectsSession(parseRoute(path)), path).toBe(false);
   });
 });
 
