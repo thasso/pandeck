@@ -345,20 +345,36 @@ function isTimeZone(value: unknown): value is string {
   }
 }
 
-/** Why `timing` is not a valid {@link ScheduleTiming}, or null. */
-export function scheduleTimingError(timing: unknown): string | null {
-  if (typeof timing !== "object" || timing === null)
-    return "timing must be an object";
+/**
+ * Which rule an invalid `timing` breaks first, or null when it is a valid
+ * {@link ScheduleTiming}. Callers word it for their reader:
+ * {@link scheduleTimingError} for agents and the server, the web editor for the
+ * user.
+ */
+export type ScheduleTimingProblem =
+  | "notObject"
+  | "time"
+  | "timeZone"
+  | "date"
+  | "days"
+  | "day"
+  | "kind"
+  | "startsOn"
+  | "endsOn"
+  | "endsBeforeStarts";
+
+/** The first rule `timing` breaks, or null when it is valid. */
+export function scheduleTimingProblem(
+  timing: unknown,
+): ScheduleTimingProblem | null {
+  if (typeof timing !== "object" || timing === null) return "notObject";
   const value = timing as Record<string, unknown>;
   if (typeof value.time !== "string" || !TIME_OF_DAY_RE.test(value.time))
-    return "timing.time must be HH:MM (24-hour)";
-  if (!isTimeZone(value.timeZone))
-    return "timing.timeZone must be an IANA time zone";
+    return "time";
+  if (!isTimeZone(value.timeZone)) return "timeZone";
   switch (value.kind) {
     case "once":
-      return isCalendarDate(value.date)
-        ? null
-        : "timing.date must be a YYYY-MM-DD date";
+      return isCalendarDate(value.date) ? null : "date";
     case "daily":
     case "weekdays":
       break;
@@ -372,7 +388,7 @@ export function scheduleTimingError(timing: unknown): string | null {
         ) ||
         new Set(days).size !== days.length
       )
-        return `timing.days must be distinct weekdays (${SCHEDULE_WEEKDAYS.join(", ")})`;
+        return "days";
       break;
     }
     case "monthly":
@@ -382,21 +398,39 @@ export function scheduleTimingError(timing: unknown): string | null {
         value.day < 1 ||
         value.day > 31
       )
-        return "timing.day must be a whole number from 1 to 31";
+        return "day";
       break;
     default:
-      return "timing.kind must be once, daily, weekdays, weekly or monthly";
+      return "kind";
   }
   for (const key of ["startsOn", "endsOn"] as const)
-    if (value[key] !== undefined && !isCalendarDate(value[key]))
-      return `timing.${key} must be a YYYY-MM-DD date`;
+    if (value[key] !== undefined && !isCalendarDate(value[key])) return key;
   if (
     typeof value.startsOn === "string" &&
     typeof value.endsOn === "string" &&
     value.startsOn > value.endsOn
   )
-    return "timing.endsOn must not be before timing.startsOn";
+    return "endsBeforeStarts";
   return null;
+}
+
+const SCHEDULE_TIMING_ERRORS: Record<ScheduleTimingProblem, string> = {
+  notObject: "timing must be an object",
+  time: "timing.time must be HH:MM (24-hour)",
+  timeZone: "timing.timeZone must be an IANA time zone",
+  date: "timing.date must be a YYYY-MM-DD date",
+  days: `timing.days must be distinct weekdays (${SCHEDULE_WEEKDAYS.join(", ")})`,
+  day: "timing.day must be a whole number from 1 to 31",
+  kind: "timing.kind must be once, daily, weekdays, weekly or monthly",
+  startsOn: "timing.startsOn must be a YYYY-MM-DD date",
+  endsOn: "timing.endsOn must be a YYYY-MM-DD date",
+  endsBeforeStarts: "timing.endsOn must not be before timing.startsOn",
+};
+
+/** Why `timing` is not a valid {@link ScheduleTiming}, or null. */
+export function scheduleTimingError(timing: unknown): string | null {
+  const problem = scheduleTimingProblem(timing);
+  return problem === null ? null : SCHEDULE_TIMING_ERRORS[problem];
 }
 
 /**

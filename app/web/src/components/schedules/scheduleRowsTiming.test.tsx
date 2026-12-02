@@ -18,7 +18,6 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PaObjectLinkResolution } from "@assistant/shared/objectLinks";
 import {
-  scheduleTimingError,
   scheduleTimingFutureError,
   type ScheduleSummary,
   type ScheduleTiming,
@@ -310,40 +309,27 @@ describe("an invalid changed timing says why (F104)", () => {
   it("weekly with no days", () => {
     renderDetail(summary());
     click(buttonNamed("Mon"));
-    expectReason(scheduleTimingError({ ...WEEKLY, days: [] }));
+    expectReason("Choose at least one day.");
   });
 
   it("a cleared time", () => {
     renderDetail(summary());
     setValue("schedule-timing-time", "");
-    expectReason(scheduleTimingError({ ...WEEKLY, time: "" }));
+    expectReason("Choose a time.");
   });
 
   it("a monthly day out of range", () => {
     renderDetail(summary());
     setValue("schedule-timing-kind", "monthly");
     setValue("schedule-timing-day", "32");
-    expectReason(
-      scheduleTimingError({
-        kind: "monthly",
-        day: 32,
-        time: "11:00",
-        timeZone: "Europe/Berlin",
-      }),
-    );
+    expectReason("Choose a day of the month from 1 to 31.");
   });
 
   it("a reversed date window", () => {
     renderDetail(summary());
     setValue("schedule-timing-starts", "2026-12-31");
     setValue("schedule-timing-ends", "2026-12-01");
-    expectReason(
-      scheduleTimingError({
-        ...WEEKLY,
-        startsOn: "2026-12-31",
-        endsOn: "2026-12-01",
-      }),
-    );
+    expectReason("Ends on can't be before Starts on.");
   });
 
   it("a valid timing with no future occurrence keeps the approved text", () => {
@@ -416,7 +402,7 @@ describe("an emptied prompt cannot be saved (F110)", () => {
 });
 
 describe("the monthly day can be emptied (F112)", () => {
-  it("shows the cleared field empty, with the shared reason, and Save off", () => {
+  it("shows the cleared field empty, with the user-facing reason, and Save off", () => {
     renderDetail(summary());
     setValue("schedule-timing-kind", "monthly");
     setValue("schedule-timing-day", "");
@@ -424,14 +410,7 @@ describe("the monthly day can be emptied (F112)", () => {
       "schedule-timing-day",
     ) as HTMLInputElement;
     expect(day.value).toBe("");
-    expectReason(
-      scheduleTimingError({
-        kind: "monthly",
-        day: Number.NaN,
-        time: "11:00",
-        timeZone: "Europe/Berlin",
-      }),
-    );
+    expectReason("Choose a day of the month from 1 to 31.");
     setValue("schedule-timing-day", "15");
     expect(day.value).toBe("15");
     expect(document.getElementById("schedule-timing-error")).toBeNull();

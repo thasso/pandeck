@@ -15,6 +15,7 @@ import {
   scheduleTimingError,
   scheduleTargetSessionId,
   scheduleTimingFutureError,
+  scheduleTimingProblem,
   scheduleTimingsEqual,
   type ScheduleNewSessionTarget,
   type ScheduleOccurrenceSummary,
@@ -23,6 +24,7 @@ import {
   type ScheduleSummary,
   type ScheduleTiming,
   type ScheduleTimingInput,
+  type ScheduleTimingProblem,
   type ScheduleUserPatch,
   type ScheduleWeekday,
 } from "@assistant/shared/schedules";
@@ -341,6 +343,38 @@ export async function fetchScheduleRetargetRuntime(
 }
 
 /**
+ * What the user reads for each broken timing rule: the form's own field names,
+ * never the agent-facing `scheduleTimingError` text. A time zone or repeat
+ * kind the form cannot produce falls back to one generic line.
+ */
+const SCHEDULE_TIMING_REASONS: Record<ScheduleTimingProblem, string> = {
+  notObject: "This timing isn't valid.",
+  time: "Choose a time.",
+  timeZone: "This timing isn't valid.",
+  date: "Choose a date.",
+  days: "Choose at least one day.",
+  day: "Choose a day of the month from 1 to 31.",
+  kind: "This timing isn't valid.",
+  startsOn: "Enter a full start date, or clear it.",
+  endsOn: "Enter a full end date, or clear it.",
+  endsBeforeStarts: "Ends on can't be before Starts on.",
+};
+
+/**
+ * Why an edited `timing` cannot be saved at `nowMs`, worded for the user, or
+ * null: the Schedule page's editor and the change approval card share it.
+ */
+export function scheduleTimingReason(
+  timing: ScheduleTiming,
+  nowMs: number,
+): string | null {
+  const problem = scheduleTimingProblem(timing);
+  return problem !== null
+    ? SCHEDULE_TIMING_REASONS[problem]
+    : scheduleTimingFutureError(timing, nowMs);
+}
+
+/**
  * Why the changed timing in `patch` cannot be saved at `nowMs`, or null. An
  * untouched timing is never judged, so a done Schedule's expired timing does
  * not block a prompt-only edit (AC8).
@@ -352,9 +386,7 @@ export function scheduleDraftTimingError(
 ): string | null {
   if (!patch.timing) return null;
   const timing = inStoredZone(patch.timing, stored);
-  return (
-    scheduleTimingError(timing) ?? scheduleTimingFutureError(timing, nowMs)
-  );
+  return scheduleTimingReason(timing, nowMs);
 }
 
 /**

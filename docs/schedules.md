@@ -699,11 +699,13 @@ section, the header chip, the transcript label and their state:
   draft and goes with the next Save. A refusal puts the sent fields back under
   any newer edit. The fields stay editable while a save is pending.
 - An invalid changed timing shows its reason under the timing fields, described
-  on the fieldset (`aria-describedby`), and Save stays off: the shared
-  `scheduleTimingError` reason, or the approved no-future text from
-  `scheduleTimingFutureError`. An unchanged timing is not checked, so an expired
-  `once` Schedule can still save a prompt-only edit. A cleared Day of month
-  stays empty and shows that reason; it is never day 0.
+  on the fieldset (`aria-describedby`), and Save stays off. The reason is the
+  user's wording of the shared rule it breaks (`scheduleTimingProblem`, worded
+  by `scheduleTimingReason` in the detail and the change approval card), never
+  the agent-facing `scheduleTimingError` text, or the approved no-future text
+  from `scheduleTimingFutureError`. An unchanged timing is not checked, so an
+  expired `once` Schedule can still save a prompt-only edit. A cleared Day of
+  month stays empty and shows that reason; it is never day 0.
 - A changed prompt that is empty or only whitespace keeps Save off and marks the
   prompt field invalid (`aria-invalid`), with no reason text, as the other
   required-text editors do; the server refuses it too.

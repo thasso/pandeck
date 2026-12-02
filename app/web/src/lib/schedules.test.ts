@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { ScheduleSummary } from "@assistant/shared/schedules";
+import type {
+  ScheduleSummary,
+  ScheduleTiming,
+} from "@assistant/shared/schedules";
 import { idle, loading, ready } from "./loadState.ts";
 import {
   describeScheduleTiming,
@@ -13,6 +16,7 @@ import {
   scheduleDraftTimingError,
   scheduleFailureReason,
   scheduleNextLabel,
+  scheduleTimingReason,
   schedulesForSession,
   visibleSchedules,
   withScheduleClaim,
@@ -283,6 +287,59 @@ describe("scheduleDraftTimingError (AC8)", () => {
     expect(scheduleDraftTimingError(spent, patch, now)).toBe(
       "Schedule timing has no future occurrence",
     );
+  });
+});
+
+describe("scheduleTimingReason (Task-1537)", () => {
+  const now = Date.UTC(2026, 9, 15);
+  const clock = { time: "11:00", timeZone: "Europe/Berlin" };
+  const broken = (timing: Record<string, unknown>) =>
+    scheduleTimingReason(timing as unknown as ScheduleTiming, now);
+
+  it("words every rule the form can break for the user, never the agent text", () => {
+    expect(broken({ kind: "daily", time: "", timeZone: "Europe/Berlin" })).toBe(
+      "Choose a time.",
+    );
+    expect(broken({ kind: "once", date: "", ...clock })).toBe("Choose a date.");
+    expect(broken({ kind: "weekly", days: [], ...clock })).toBe(
+      "Choose at least one day.",
+    );
+    expect(broken({ kind: "monthly", day: 32, ...clock })).toBe(
+      "Choose a day of the month from 1 to 31.",
+    );
+    expect(broken({ kind: "monthly", day: Number.NaN, ...clock })).toBe(
+      "Choose a day of the month from 1 to 31.",
+    );
+    expect(broken({ kind: "daily", startsOn: "2026-12", ...clock })).toBe(
+      "Enter a full start date, or clear it.",
+    );
+    expect(broken({ kind: "daily", endsOn: "2026-12", ...clock })).toBe(
+      "Enter a full end date, or clear it.",
+    );
+    expect(
+      broken({
+        kind: "daily",
+        startsOn: "2026-12-31",
+        endsOn: "2026-12-01",
+        ...clock,
+      }),
+    ).toBe("Ends on can't be before Starts on.");
+  });
+
+  it("falls back to one generic line for what the form cannot produce", () => {
+    expect(broken({ kind: "daily", time: "11:00", timeZone: "Nowhere" })).toBe(
+      "This timing isn't valid.",
+    );
+    expect(broken({ kind: "hourly", ...clock })).toBe(
+      "This timing isn't valid.",
+    );
+  });
+
+  it("keeps the approved no-future-occurrence text and passes a good timing", () => {
+    expect(broken({ kind: "once", date: "2021-01-01", ...clock })).toBe(
+      "Schedule timing has no future occurrence",
+    );
+    expect(broken({ kind: "daily", ...clock })).toBeNull();
   });
 });
 
