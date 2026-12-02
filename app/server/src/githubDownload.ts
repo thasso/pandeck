@@ -4,17 +4,33 @@
  * Boundary-clean: it imports no session store, so the edge's tools may use
  * it (`workerBoundary.test.ts`).
  *
- * 1. The Contents API's metadata with the caller's config; only `type: "file"`.
- * 2. Its `size` over the limit is refused before any byte is fetched.
- * 3. The bytes: inline base64 only when it decodes to exactly `size` bytes,
+ * 1. The Contents API's metadata with the caller's config; only `type: "file"`
+ *    without `submodule_git_url`.
+ * 2. Proof of a regular file (`regularFileEntry`): the Git trees API, walked
+ *    from the ref's root tree (the repository's default branch, read from
+ *    `GET /repos/{owner}/{repo}`, when no ref is given) one non-recursive tree
+ *    per directory, must hold the path as a blob of mode 100644 or 100755.
+ *    Contents follows a symlink to its target and may answer a submodule as
+ *    `type: "file"`; the entry's mode tells them apart (120000, 160000 →
+ *    not a file). The entry's sha must equal the Contents `sha` (a branch that
+ *    moved between the reads is an integrity refusal). A truncated tree that
+ *    does not show the entry is refused, never guessed.
+ * 3. Its `size` over the limit is refused before any byte is fetched.
+ * 4. The bytes: inline base64 only when it decodes to exactly `size` bytes,
  *    else the `download_url` through `fetchRedirectedWithoutCredential` (no
  *    credential, `https:` only, at most 3 hops), reading at most limit + 1.
- * 4. The byte count must equal `size` and the git blob SHA-1 must equal
+ * 5. The byte count must equal `size` and the git blob SHA-1 must equal
  *    `sha`; anything else is refused, never truncated.
- * 5. A small file starting with Git LFS's pointer line is flagged.
- * 6. The MIME type comes from the name's extension (`mimeByName.ts`); a name
+ * 6. A small file starting with Git LFS's pointer line is flagged.
+ * 7. The MIME type comes from the name's extension (`mimeByName.ts`); a name
  *    it does not know, or an LFS pointer, is `text/plain` when the bytes are
  *    UTF-8 without a NUL, so `/mcp` can answer a small source file as text.
+ *    The UTF-8 check decodes in 64 KiB chunks, never the whole file at once.
+ *
+ * Requests per download: 1 (Contents) + 1 (the repository, only without a
+ * ref) + one tree per path segment (the root and each directory above the
+ * file) + the raw download when the content is not inline (at most 4 hops),
+ * all API requests with the call's one credential, the raw ones with none.
  *
  * Never returned, thrown or logged: the `download_url`, its host or query (a
  * private repository's carries a short-lived `?token=`), or a redirect's
@@ -199,10 +215,11 @@ export async function downloadRepoFile(
     .filter(Boolean)
     .map(encodeURIComponent)
     .join("/");
+  const repoPath = `/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}`;
   const res = await githubRequest<unknown>(
     config,
     "GET",
-    `/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/contents/${encodedPath}`,
+    `${repoPath}/contents/${encodedPath}`,
     {
       query: { ref: target.ref },
       ...(deps.signal !== undefined ? { signal: deps.signal } : {}),
@@ -212,7 +229,8 @@ export async function downloadRepoFile(
   if (typeof data !== "object" || data === null || Array.isArray(data))
     throw new GithubDownloadRefusal("not_file");
   const meta = data as Record<string, unknown>;
-  if (meta.type !== "file") throw new GithubDownloadRefusal("not_file");
+  if (meta.type !== "file" || meta.submodule_git_url != null)
+    throw new GithubDownloadRefusal("not_file");
   const { size, sha } = meta;
   if (
     !Number.isSafeInteger(size) ||
@@ -221,6 +239,8 @@ export async function downloadRepoFile(
     !SHA1_RE.test(sha)
   )
     throw new GithubDownloadRefusal("integrity");
+  const entrySha = await regularFileEntry(config, repoPath, target, deps);
+  if (entrySha !== sha) throw new GithubDownloadRefusal("integrity");
   const declared = size as number;
   if (declared > limit) throw new GithubDownloadRefusal("too_large");
 
@@ -251,7 +271,88 @@ export async function downloadRepoFile(
   };
 }
 
+/** A regular file's Git modes: plain and executable. */
+const REGULAR_FILE_MODES = new Set(["100644", "100755"]);
+const TREE_MODE = "040000";
+
+interface TreeEntry {
+  path: string;
+  mode: string;
+  type: string;
+  sha: string;
+}
+
+/**
+ * The blob sha of `target.path`'s entry at its ref, proven a regular file
+ * by the Git trees: the root tree of the ref (or of the default branch), then
+ * each directory's tree by its sha. Any other entry (a symlink 120000, a
+ * submodule 160000, a tree), a path that is not there, or a truncated tree
+ * without the entry is `not_file`; a malformed answer is `download_failed`.
+ */
+async function regularFileEntry(
+  config: GithubApiConfig,
+  repoPath: string,
+  target: GithubDownloadTarget,
+  deps: Pick<GithubReadDeps, "signal">,
+): Promise<string> {
+  const options = deps.signal !== undefined ? { signal: deps.signal } : {};
+  let treeish = target.ref;
+  if (treeish === undefined) {
+    const repo = await githubRequest<unknown>(config, "GET", repoPath, options);
+    const branch = isRecord(repo.data) ? repo.data.default_branch : undefined;
+    if (typeof branch !== "string" || !branch)
+      throw new GithubDownloadRefusal("download_failed");
+    treeish = branch;
+  }
+  const segments = target.path.split("/").filter(Boolean);
+  let tree = encodeURIComponent(treeish);
+  for (const [index, segment] of segments.entries()) {
+    const res = await githubRequest<unknown>(
+      config,
+      "GET",
+      `${repoPath}/git/trees/${tree}`,
+      options,
+    );
+    const entry = treeEntryOf(res.data, segment);
+    const last = index === segments.length - 1;
+    if (
+      last
+        ? entry.type !== "blob" || !REGULAR_FILE_MODES.has(entry.mode)
+        : entry.type !== "tree" || entry.mode !== TREE_MODE
+    )
+      throw new GithubDownloadRefusal("not_file");
+    if (last) return entry.sha;
+    tree = entry.sha;
+  }
+  throw new GithubDownloadRefusal("not_file");
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** `name`'s entry in one tree answer; refused when absent or malformed. */
+function treeEntryOf(data: unknown, name: string): TreeEntry {
+  if (!isRecord(data) || !Array.isArray(data.tree))
+    throw new GithubDownloadRefusal("download_failed");
+  for (const one of data.tree as unknown[]) {
+    if (!isRecord(one) || one.path !== name) continue;
+    const { mode, type, sha } = one;
+    if (
+      typeof mode !== "string" ||
+      typeof type !== "string" ||
+      typeof sha !== "string" ||
+      !SHA1_RE.test(sha)
+    )
+      throw new GithubDownloadRefusal("download_failed");
+    return { path: name, mode, type, sha };
+  }
+  // Absent, in a whole tree or a truncated one: never assumed a file.
+  throw new GithubDownloadRefusal("not_file");
+}
+
 const OCTET_STREAM = "application/octet-stream";
+/** The UTF-8 check's chunk: each decode holds at most this many bytes. */
+const UTF8_CHECK_CHUNK_BYTES = 64 * 1024;
 
 /** The type by name, else `text/plain` for UTF-8 bytes without a NUL. */
 function fileMimeType(
@@ -261,11 +362,27 @@ function fileMimeType(
 ): string {
   const byName = lfsPointer ? OCTET_STREAM : inferMimeFromName(name);
   if (byName !== OCTET_STREAM || bytes.includes(0)) return byName;
+  return isUtf8InChunks(bytes) ? "text/plain" : OCTET_STREAM;
+}
+
+/**
+ * Whether `bytes` are valid UTF-8, decided in bounded chunks: a fatal
+ * streaming decoder sees at most 64 KiB at a time (a sequence split across
+ * chunks carries over; one cut short at the end fails the final flush), and
+ * each chunk's text is dropped at once, so the check never holds a string of
+ * the whole file.
+ */
+function isUtf8InChunks(bytes: Uint8Array): boolean {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
   try {
-    new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    return "text/plain";
+    for (let at = 0; at < bytes.byteLength; at += UTF8_CHECK_CHUNK_BYTES)
+      decoder.decode(bytes.subarray(at, at + UTF8_CHECK_CHUNK_BYTES), {
+        stream: true,
+      });
+    decoder.decode();
+    return true;
   } catch {
-    return OCTET_STREAM;
+    return false;
   }
 }
 

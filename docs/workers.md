@@ -3491,17 +3491,28 @@ eleven GitHub read tools (Task-1449, below), and one Jira write tool,
   tool: `repo` (`owner/repo`), `path`, optional `ref`, and `maxBytes` (25 MiB
   default, 100 MiB cap; 150 s deadline). It routes as a repository-scoped read
   (the preflight above, R1) and checks its input before any credential read. It
-  reads the Contents API's metadata and accepts only `type: "file"`; a
-  directory, symlink or submodule is refused. A declared `size` over the limit
-  is refused before any byte is fetched. The bytes are the inline base64 when it
-  decodes to exactly `size`, else the file's `download_url`, fetched by
-  `fetchRedirectedWithoutCredential` (no credential, `https:` only, at most
-  three hops) and read to at most the limit. Their count must equal `size` and
-  their git blob SHA-1 the metadata's `sha`; any other answer is refused, never
-  truncated. A file of at most 1,024 bytes that starts with Git LFS's pointer
-  line is saved as it is, with `lfsPointer: true`. The file's MIME type comes
-  from its name's extension (`mimeByName.ts`), else `text/plain` for UTF-8 bytes
-  without a NUL. The text is
+  reads the Contents API's metadata and accepts only `type: "file"` without
+  `submodule_git_url`; a directory, symlink or submodule is refused. Contents
+  follows a symlink to its target and may show a submodule as a file, so the Git
+  trees then prove a regular file: from the ref's root tree (the default branch,
+  read from `GET /repos/{owner}/{repo}`, without a ref), one non-recursive tree
+  per directory, the path's entry must be a blob of mode 100644 or 100755 (any
+  other mode, a missing entry, or a truncated tree without it is "not a file"; a
+  malformed tree answer is the download-failed text), and its sha must equal the
+  Contents `sha` (else the integrity text: the branch moved between the reads).
+  Requests: Contents, the repository without a ref, one tree per path segment,
+  all with the call's one credential, then the raw download (up to four hops,
+  none). A declared `size` over the limit is refused before any byte is fetched.
+  The bytes are the inline base64 when it decodes to exactly `size`, else the
+  file's `download_url`, fetched by `fetchRedirectedWithoutCredential` (no
+  credential, `https:` only, at most three hops) and read to at most the limit.
+  Their count must equal `size` and their git blob SHA-1 the metadata's `sha`;
+  any other answer is refused, never truncated. A file of at most 1,024 bytes
+  that starts with Git LFS's pointer line is saved as it is, with
+  `lfsPointer: true`. The file's MIME type comes from its name's extension
+  (`mimeByName.ts`), else `text/plain` for UTF-8 bytes without a NUL, checked by
+  a streaming decoder in 64 KiB chunks so no whole-file string is made (the
+  "File answers" budget holds). The text is
   `{status: "saved_file", repository, path, ref, sha, size, lfsPointer}`. The
   `download_url`, its host and its query (a private repository's carries a
   short-lived token) appear in no result, text, URI or log line. Failures are

@@ -67,7 +67,7 @@ interface Fake {
   origin: string;
   port: number;
   seen: Seen[];
-  answer: (path: string) => Reply;
+  answer: (path: string, who: string) => Reply;
   server: http.Server;
 }
 
@@ -79,20 +79,21 @@ async function startFake(origin: string): Promise<Fake> {
   fake.server = http.createServer((req, res) => {
     const authorization = req.headers.authorization;
     const headers = Object.values(req.headers).flat().join("\n");
+    const who =
+      authorization === undefined
+        ? "none"
+        : authorization === `Bearer ${USER_TOKEN}`
+          ? "user"
+          : authorization === `Bearer ${PAT}`
+            ? "pat"
+            : "other";
     fake.seen.push({
       path: req.url ?? "",
-      who:
-        authorization === undefined
-          ? "none"
-          : authorization === `Bearer ${USER_TOKEN}`
-            ? "user"
-            : authorization === `Bearer ${PAT}`
-              ? "pat"
-              : "other",
+      who,
       tokenInHeaders: headers.includes(USER_TOKEN) || headers.includes(PAT),
     });
     req.resume();
-    const reply = fake.answer(req.url ?? "");
+    const reply = fake.answer(req.url ?? "", who);
     res.writeHead(reply.status, reply.headers ?? {});
     res.end(reply.body ?? "");
   });
@@ -266,21 +267,113 @@ function fileAnswer(
   };
 }
 
-/** The API answers `contents` for the file's path, 200 for the preflight. */
+const TREES = `/repos/${REPO}/git/trees/`;
+/** A directory's fake tree sha, from its path. */
+const treeSha = (dir: string) =>
+  createHash("sha1").update(`tree ${dir}`).digest("hex");
+const json = (body: unknown): Reply => ({
+  status: 200,
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify(body),
+});
+
+/** How the Git trees show the Contents answer's path (F009). */
+interface TreeShape {
+  /** The file's entry: a regular blob with the Contents sha unless set. */
+  mode?: string;
+  type?: string;
+  sha?: string;
+  /** The file's tree answers `truncated: true` without the entry. */
+  truncated?: boolean;
+  /** A directory on the way is this mode instead of a tree. */
+  dirMode?: string;
+  /** The trees answer this body instead. */
+  malformed?: boolean;
+}
+
+/**
+ * The Git trees for `path`: the root (any ref name) and each directory by
+ * its fake sha, the file's own entry last, each beside an unrelated entry.
+ */
+function treesFor(
+  path: string,
+  sha: string,
+  shape: TreeShape,
+): (id: string) => Reply {
+  const segments = path.split("/").filter(Boolean);
+  const trees = new Map<string, unknown[]>();
+  let id = "";
+  for (const [index, segment] of segments.entries()) {
+    const dir = segments.slice(0, index + 1).join("/");
+    const last = index === segments.length - 1;
+    const entry = last
+      ? {
+          path: segment,
+          mode: shape.mode ?? "100644",
+          type: shape.type ?? "blob",
+          sha: shape.sha ?? sha,
+          size: 1,
+        }
+      : {
+          path: segment,
+          mode: shape.dirMode ?? "040000",
+          type: shape.dirMode ? "blob" : "tree",
+          sha: treeSha(dir),
+        };
+    const other = {
+      path: `${segment}.other`,
+      mode: "100644",
+      type: "blob",
+      sha: "1".repeat(40),
+    };
+    trees.set(
+      id,
+      last && shape.truncated
+        ? [other]
+        : [other, entry, { ...other, path: "zz" }],
+    );
+    id = treeSha(dir);
+  }
+  const fileTree =
+    segments.length > 1 ? treeSha(segments.slice(0, -1).join("/")) : "";
+  return (requested) => {
+    if (shape.malformed) return json({ message: "odd" });
+    const key = trees.has(requested) ? requested : "";
+    return json({
+      sha: key || "f".repeat(40),
+      tree: trees.get(key) ?? [],
+      truncated: key === fileTree && shape.truncated === true,
+    });
+  };
+}
+
+/**
+ * The API answers `contents` for the file's path, the repository (with its
+ * default branch `main`) for the preflight, and the Git trees of the
+ * Contents answer's path. The preflight's status applies to the user token.
+ */
 function serveContents(
   contents: Reply,
-  options: { preflight?: number } = {},
+  options: { preflight?: number; tree?: TreeShape } = {},
 ): void {
-  api.answer = (path) => {
-    if (path === `/repos/${REPO}`)
-      return {
-        status: options.preflight ?? 200,
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(
-          (options.preflight ?? 200) === 200 ? { full_name: REPO } : {},
-        ),
-      };
+  let trees: ((id: string) => Reply) | undefined;
+  try {
+    const body = JSON.parse(String(contents.body)) as Record<string, unknown>;
+    if (typeof body.path === "string" && typeof body.sha === "string")
+      trees = treesFor(body.path, body.sha, options.tree ?? {});
+  } catch {
+    // Not JSON: no trees.
+  }
+  api.answer = (path, who) => {
+    if (path === `/repos/${REPO}`) {
+      const status = who === "user" ? (options.preflight ?? 200) : 200;
+      return status === 200
+        ? json({ full_name: REPO, default_branch: "main" })
+        : { status, body: "{}" };
+    }
     if (path.startsWith(CONTENTS)) return contents;
+    if (path.startsWith(TREES) && trees)
+      return trees(decodeURIComponent(path.slice(TREES.length)));
     return notFound();
   };
 }
@@ -371,7 +464,11 @@ test("an inline binary with NULs: the byte stream equals the source and the sha 
   assert.equal(JSON.parse(answer.text).ref, "v1.2");
   assert.deepEqual(
     api.seen.map((one) => one.path),
-    [`${CONTENTS}img/logo.png?ref=v1.2`],
+    [
+      `${CONTENTS}img/logo.png?ref=v1.2`,
+      `${TREES}v1.2`,
+      `${TREES}${treeSha("img")}`,
+    ],
   );
 });
 
@@ -384,9 +481,19 @@ test('encoding "none": the bytes come from download_url without a credential, wh
   if (!answer.ok) return;
   assert.deepEqual(Buffer.from(answer.file!.bytes), bytes);
   assert.equal(answer.file!.sha256, sha256(bytes));
+  // Contents, the default branch, the root tree, data/'s tree: one token.
   assert.deepEqual(
-    api.seen.map(({ who, tokenInHeaders }) => ({ who, tokenInHeaders })),
-    [{ who: "user", tokenInHeaders: true }],
+    api.seen.map(({ path, who, tokenInHeaders }) => ({
+      path,
+      who,
+      tokenInHeaders,
+    })),
+    [
+      `${CONTENTS}data/blob.bin`,
+      `/repos/${REPO}`,
+      `${TREES}main`,
+      `${TREES}${treeSha("data")}`,
+    ].map((path) => ({ path, who: "user", tokenInHeaders: true })),
   );
   assert.deepEqual(raw.seen, [
     {
@@ -589,6 +696,134 @@ test("404 answers the not-found text", async () => {
   });
 });
 
+// --- F009: a regular Git file, proven by the trees ----------------------------
+
+test("a symlink Contents follows (type file, the target's bytes and sha) is refused: its entry is mode 120000", async () => {
+  const target = Buffer.from("the target's text\n");
+  serveContents(fileAnswer("docs/link.md", target, { inline: true }), {
+    tree: { mode: "120000" },
+  });
+  const answer = await edge().call({ repo: REPO, path: "docs/link.md" });
+  assert.deepEqual(answer, {
+    ok: false,
+    code: "tool_error",
+    message: NOT_FILE,
+  });
+  assert.deepEqual(raw.seen, []);
+});
+
+test("a symlinked directory on the way is refused", async () => {
+  const bytes = Buffer.from("x\n");
+  serveContents(fileAnswer("linked/dir/a.txt", bytes, { inline: true }), {
+    tree: { dirMode: "120000" },
+  });
+  const answer = await edge().call({ repo: REPO, path: "linked/dir/a.txt" });
+  assert.deepEqual(answer, {
+    ok: false,
+    code: "tool_error",
+    message: NOT_FILE,
+  });
+});
+
+test("a submodule answered as type file is refused: by submodule_git_url before any tree, or by its 160000 entry", async () => {
+  serveContents(
+    json({
+      type: "file",
+      name: "lib",
+      path: "vendor/lib",
+      sha: "2".repeat(40),
+      size: 0,
+      download_url: null,
+      submodule_git_url: "https://github.com/acme/lib.git",
+    }),
+  );
+  const first = await edge().call({ repo: REPO, path: "vendor/lib" });
+  assert.deepEqual(first, { ok: false, code: "tool_error", message: NOT_FILE });
+  assert.deepEqual(
+    api.seen.filter((one) => one.path.startsWith(TREES)),
+    [],
+    "refused on the Contents answer",
+  );
+
+  api.seen = [];
+  serveContents(
+    json({
+      type: "file",
+      name: "lib",
+      path: "vendor/lib",
+      sha: "2".repeat(40),
+      size: 0,
+      download_url: null,
+    }),
+    { tree: { mode: "160000", type: "commit" } },
+  );
+  const second = await edge().call({ repo: REPO, path: "vendor/lib" });
+  assert.deepEqual(second, {
+    ok: false,
+    code: "tool_error",
+    message: NOT_FILE,
+  });
+  assert.deepEqual(raw.seen, []);
+});
+
+test("an entry sha other than the Contents sha (the branch moved between reads) is an integrity refusal", async () => {
+  const bytes = binary(5000);
+  serveContents(fileAnswer("a.bin", bytes), { tree: { sha: "3".repeat(40) } });
+  serveRaw(raw, bytes);
+  const answer = await edge().call({ repo: REPO, path: "a.bin" });
+  assert.deepEqual(answer, {
+    ok: false,
+    code: "tool_error",
+    message: INTEGRITY,
+  });
+  assert.deepEqual(raw.seen, [], "nothing downloaded");
+});
+
+test("a truncated tree without the entry fails closed as not a file", async () => {
+  const bytes = binary(5000);
+  serveContents(fileAnswer("big/dir/a.bin", bytes), {
+    tree: { truncated: true },
+  });
+  serveRaw(raw, bytes);
+  const answer = await edge().call({ repo: REPO, path: "big/dir/a.bin" });
+  assert.deepEqual(answer, {
+    ok: false,
+    code: "tool_error",
+    message: NOT_FILE,
+  });
+  assert.deepEqual(raw.seen, []);
+});
+
+test("a malformed tree answer is the download-failed text", async () => {
+  const bytes = Buffer.from("x\n");
+  serveContents(fileAnswer("a.txt", bytes, { inline: true }), {
+    tree: { malformed: true },
+  });
+  const answer = await edge().call({ repo: REPO, path: "a.txt" });
+  assert.deepEqual(answer, {
+    ok: false,
+    code: "tool_error",
+    message: DOWNLOAD_FAILED,
+  });
+});
+
+test("request counts: a root file at a ref with a slash is Contents and one tree; an executable file is regular", async () => {
+  const bytes = Buffer.from("#!/bin/sh\ntrue\n");
+  serveContents(fileAnswer("run.sh", bytes, { inline: true }), {
+    tree: { mode: "100755" },
+  });
+  const answer = await edge().call({
+    repo: REPO,
+    path: "run.sh",
+    ref: "feature/x",
+  });
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.deepEqual(
+    api.seen.map((one) => one.path),
+    [`${CONTENTS}run.sh?ref=feature%2Fx`, `${TREES}feature%2Fx`],
+  );
+});
+
 test("an uncovered private repository goes through the personal access token (R1); the raw origin sees neither token", async () => {
   const bytes = binary(80_000);
   serveContents(fileAnswer("private.bin", bytes), { preflight: 404 });
@@ -600,7 +835,12 @@ test("an uncovered private repository goes through the personal access token (R1
   if (answer.ok) assert.deepEqual(Buffer.from(answer.file!.bytes), bytes);
   assert.deepEqual(
     api.seen.map(({ path, who }) => `${who} ${path}`),
-    [`user /repos/${REPO}`, `pat ${CONTENTS}private.bin`],
+    [
+      `user /repos/${REPO}`,
+      `pat ${CONTENTS}private.bin`,
+      `pat /repos/${REPO}`,
+      `pat ${TREES}main`,
+    ],
   );
   assert.deepEqual(
     raw.seen.map(({ who, tokenInHeaders }) => ({ who, tokenInHeaders })),
@@ -687,6 +927,59 @@ test("the file's MIME type: by its name, else text/plain for UTF-8 without a NUL
     assert.equal(answer.ok, true, JSON.stringify(answer));
     if (!answer.ok) return;
     assert.equal(answer.file!.mimeType, mimeType, path);
+  }
+});
+
+/**
+ * F008: `size` bytes of ASCII with a two-byte U+0100 split across the first
+ * 64 KiB boundary, then `tail`. The UTF-8 check must see the file in chunks.
+ */
+function chunkedText(size: number, tail: number[] = []): Buffer {
+  const bytes = Buffer.alloc(size, 0x61);
+  bytes[65_535] = 0xc4;
+  bytes[65_536] = 0x80;
+  Buffer.from(tail).copy(bytes, size - tail.length);
+  return bytes;
+}
+
+test("F008: the UTF-8 check decodes in bounded chunks, never the whole file, with the same types", async () => {
+  const decode = vi.spyOn(TextDecoder.prototype, "decode");
+  try {
+    const cases: [string, Buffer, string][] = [
+      ["data/whole.dat", chunkedText(200_000), "text/plain"],
+      // Invalid UTF-8 after the first chunk, and a sequence cut at the end.
+      [
+        "data/bad.dat",
+        chunkedText(200_000, [0xff, 0x61]),
+        "application/octet-stream",
+      ],
+      [
+        "data/cut.dat",
+        chunkedText(200_000, [0xc4]),
+        "application/octet-stream",
+      ],
+    ];
+    for (const [path, bytes, mimeType] of cases) {
+      raw.seen = [];
+      serveContents(fileAnswer(path, bytes));
+      serveRaw(raw, bytes);
+      decode.mockClear();
+      const answer = await edge().call({ repo: REPO, path });
+      assert.equal(answer.ok, true, JSON.stringify(answer));
+      if (!answer.ok) return;
+      assert.equal(answer.file!.mimeType, mimeType, path);
+      assert.deepEqual(Buffer.from(answer.file!.bytes), bytes);
+      const sizes = decode.mock.calls.map(([input]) =>
+        input instanceof ArrayBuffer || ArrayBuffer.isView(input)
+          ? input.byteLength
+          : 0,
+      );
+      const largest = Math.max(0, ...sizes);
+      assert.ok(largest <= 65_536, `${path}: one decode saw ${largest} bytes`);
+      assert.ok(sizes.includes(65_536), `${path}: the check ran in chunks`);
+    }
+  } finally {
+    decode.mockRestore();
   }
 });
 

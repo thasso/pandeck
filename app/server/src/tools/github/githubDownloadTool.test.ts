@@ -102,12 +102,26 @@ function binary(size: number): Buffer {
   return bytes;
 }
 
+/** The file the last Contents answer described, for the Git trees. */
+let treeFile: { path: string; sha: string; mode: string } | undefined;
+const TREES = `/repos/${REPO}/git/trees/`;
+
 /** The Contents answer for `bytes` (F5 shape unless inline). */
 function contents(
   path: string,
   bytes: Buffer,
-  options: { inline?: boolean; size?: number; sha?: string } = {},
+  options: {
+    inline?: boolean;
+    size?: number;
+    sha?: string;
+    mode?: string;
+  } = {},
 ): Response {
+  treeFile = {
+    path,
+    sha: options.sha ?? gitBlobSha(bytes),
+    mode: options.mode ?? "100644",
+  };
   return new Response(
     JSON.stringify({
       type: "file",
@@ -123,10 +137,51 @@ function contents(
   );
 }
 
+/**
+ * The API's other answers: the repository (default branch `main`) and the
+ * Git trees of `treeFile`, the root under any ref and each directory under
+ * a fake sha made from its path.
+ */
+function apiAnswer(url: URL): Response {
+  const dirSha = (dir: string) =>
+    Buffer.from(dir).toString("hex").padEnd(40, "0").slice(0, 40);
+  if (url.pathname === `/repos/${REPO}`)
+    return Response.json({ full_name: REPO, default_branch: "main" });
+  if (url.pathname.startsWith(TREES) && treeFile) {
+    const id = decodeURIComponent(url.pathname.slice(TREES.length));
+    const segments = treeFile.path.split("/");
+    // The root under any ref; directory i's tree under its sha.
+    const index =
+      segments
+        .slice(0, -1)
+        .findIndex(
+          (_, i) => dirSha(segments.slice(0, i + 1).join("/")) === id,
+        ) + 1;
+    const last = index === segments.length - 1;
+    const name = segments[index]!;
+    return Response.json({
+      sha: "f".repeat(40),
+      truncated: false,
+      tree: [
+        last
+          ? { path: name, mode: treeFile.mode, type: "blob", sha: treeFile.sha }
+          : {
+              path: name,
+              mode: "040000",
+              type: "tree",
+              sha: dirSha(segments.slice(0, index + 1).join("/")),
+            },
+      ],
+    });
+  }
+  return new Response("{}", { status: 404 });
+}
+
 /** The API answers `meta`; the raw origin `raw` (or redirects to RAW2). */
 function serve(meta: Response, raw?: Buffer, redirect = false): void {
   answer = (url) => {
     if (url.origin === API && url.pathname.startsWith(CONTENTS)) return meta;
+    if (url.origin === API) return apiAnswer(url);
     if (url.origin === RAW && redirect)
       return new Response(null, {
         status: 302,
@@ -196,6 +251,10 @@ test("a binary with NULs via download_url: bytes whole, sha checked, staged once
       pat: authorization === `Bearer ${PAT}`,
     })),
     [
+      // Contents, the default branch, the root tree, img/'s tree, the bytes.
+      { origin: API, pat: true },
+      { origin: API, pat: true },
+      { origin: API, pat: true },
       { origin: API, pat: true },
       { origin: RAW, pat: false },
     ],
@@ -213,7 +272,7 @@ test("inline base64 text, a bare repository name with the default owner, and a r
   assert.equal(json.ref, "v2");
   assert.deepEqual(
     seen.map((s) => s.path),
-    [`${CONTENTS}README.md?ref=v2`],
+    [`${CONTENTS}README.md?ref=v2`, `${TREES}v2`],
   );
 });
 
@@ -224,7 +283,7 @@ test("a redirect of download_url is followed without the PAT", async () => {
   assert.equal(JSON.parse(textOf(result)).size, 5000);
   assert.deepEqual(
     seen.map((s) => s.origin),
-    [API, RAW, RAW2],
+    [API, API, API, RAW, RAW2],
   );
   assertCustody([textOf(result)]);
 });
@@ -279,11 +338,24 @@ test("refusals: not a file, too large, integrity, a failed raw download; nothing
   serve(contents("x.bin", binary(3000), { sha: "0".repeat(40) }), binary(3000));
   await refuse({ repo: REPO, path: "x.bin" }, INTEGRITY);
 
+  serve(contents("x.bin", binary(3000)));
+  const served = answer;
   answer = (url) =>
     url.origin === API
-      ? contents("x.bin", binary(3000))
+      ? served(url)
       : new Response(`denied ${QUERY_TOKEN}`, { status: 403 });
   await refuse({ repo: REPO, path: "x.bin" }, DOWNLOAD_FAILED);
+
+  // F009: a symlink Contents follows, and a submodule shown as type file.
+  serve(
+    contents("docs/link.md", Buffer.from("target\n"), {
+      inline: true,
+      mode: "120000",
+    }),
+  );
+  await refuse({ repo: REPO, path: "docs/link.md" }, NOT_FILE);
+  serve(contents("vendor/lib", Buffer.alloc(0), { mode: "160000" }));
+  await refuse({ repo: REPO, path: "vendor/lib" }, NOT_FILE);
   assertCustody(texts);
 });
 
@@ -294,4 +366,27 @@ test("a Git LFS pointer is saved as the file with lfsPointer true", async () => 
   serve(contents("assets/a.psd", pointer, { inline: true }));
   const result = await run({ repo: REPO, path: "assets/a.psd" });
   assert.equal(JSON.parse(textOf(result)).lfsPointer, true);
+});
+
+test("F008 locally: the UTF-8 check decodes in bounded chunks with the same type", async () => {
+  const bytes = Buffer.alloc(200_000, 0x61);
+  bytes[65_535] = 0xc4;
+  bytes[65_536] = 0x80;
+  serve(contents("data/whole.dat", bytes), bytes);
+  const decode = vi.spyOn(TextDecoder.prototype, "decode");
+  try {
+    const context = ctx();
+    await run({ repo: REPO, path: "data/whole.dat" }, context);
+    const [record] = listSessionAttachments(context.sessionId);
+    assert.equal(record!.mimeType, "text/plain");
+    const sizes = decode.mock.calls.map(([input]) =>
+      input instanceof ArrayBuffer || ArrayBuffer.isView(input)
+        ? input.byteLength
+        : 0,
+    );
+    assert.ok(Math.max(0, ...sizes) <= 65_536, `largest ${Math.max(...sizes)}`);
+    assert.ok(sizes.includes(65_536), "the check ran in chunks");
+  } finally {
+    decode.mockRestore();
+  }
 });

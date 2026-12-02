@@ -60,16 +60,25 @@ to the same repositories:
   repository the App covers uses the connection, any other the token, without
   asking GitHub first.
 - **When it is not used:** the token belongs to a different GitHub account than
-  the connection (the call says to replace or remove it), the connection needs
-  reconnecting (the call says to reconnect first), or the vault cannot read it.
-  None of these falls back to the other credential.
+  the connection, the connection needs reconnecting, or the vault cannot read
+  it. A call the token would serve (a search, `github_list_repositories`,
+  `github_org_activity`, pull-request work on an uncovered repository, or a
+  repository-scoped read the connection cannot see) then fails with a text that
+  says what to do (replace or remove the token, reconnect, try again); it does
+  not fall back to the connection. A repository-scoped read of a repository the
+  connection sees keeps using the connection, except while the connection needs
+  reconnecting, which stops every read until it is reconnected or the token is
+  removed.
 
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against
 GitHub's size and blob sha and never truncated: 25 MiB by default, `maxBytes` up
 to 100 MiB (11 MiB on the edge's `/mcp`). A Git LFS file arrives as its pointer,
-marked `lfsPointer: true`. The bytes come from the file's raw `download_url`
-without any credential, following at most three `https` redirects.
+marked `lfsPointer: true`. Only a regular file is downloaded: the Git trees at
+the ref must show the path as a plain or executable file with the same blob sha,
+so a symlink (which the Contents API follows to its target) or a submodule is
+refused. The bytes come from the file's raw `download_url` without any
+credential, following at most three `https` redirects.
 
 **Known gap:** git (clone, fetch, push) on a private repository outside the
 GitHub App's selection is unavailable in client mode, because the gateway hands
