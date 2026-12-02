@@ -100,8 +100,10 @@ function SessionScheduleRows({
     own(scheduleMutationKey(id, "enabled"));
     onSetEnabled(id, enabled);
   };
+  // Inset like the sections' property lists (`PropertyList`'s `px-1`), so
+  // the rows line up under Details and Runtime rather than the panel edge.
   return (
-    <div className="-mx-3">
+    <div>
       {schedules.map((schedule) => {
         const key = scheduleMutationKey(schedule.id, "enabled");
         const attempt = attempts[key];
@@ -146,7 +148,7 @@ function SessionScheduleRow({
       interaction="content"
       rowProps={{ "data-list-row-id": schedule.id }}
     >
-      <div className="flex w-full min-w-0 flex-col gap-1 py-1">
+      <div className="flex w-full min-w-0 flex-col gap-1 px-1 py-1">
         <div className="flex min-w-0 items-center gap-2 text-sm">
           <a
             id={nameId}
