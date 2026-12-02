@@ -9,6 +9,7 @@ import { sendApnsNotification } from "./apns.ts";
 import { PUBLIC_BASE_URL } from "./config.ts";
 import { sessionStore, type SessionMeta } from "./db/sessionStore.ts";
 import { getSettings } from "./settings.ts";
+import { idleAlertGate, type HeldAlert } from "./sessionIdleAlerts.ts";
 import {
   sessionIsDirectlyOwned,
   sessionRunOutcomeNeedsUser,
@@ -304,6 +305,8 @@ export async function notifySessionBlocked(
   // The run this block ends is about to report completion for the same wait —
   // possibly before the delivery below resolves — so the mark goes down FIRST.
   blockedCompletions.add(sessionId);
+  // A result held for the idle edge is part of the same wait: this alert is it.
+  idleAlertGate()?.blocked(sessionId);
   const send = dependencies.send ?? deliverAppNotification;
   try {
     await send(
@@ -396,7 +399,10 @@ export function clearBlockedCompletionMarks(): void {
   blockedCompletions.clear();
 }
 
-/** Best-effort adapter from a normalized user-visible session turn to Web Push. */
+/**
+ * Best-effort adapter from a normalized user-visible session turn to an alert.
+ * Decides WHETHER the turn earns one; the idle gate decides WHEN it goes out.
+ */
 export async function notifySessionTurnCompleted(
   sessionId: string,
   stopReason: AgentStopReason,
@@ -419,14 +425,73 @@ export async function notifySessionTurnCompleted(
     )
   )
     return;
-  const send = dependencies.send ?? deliverAppNotification;
+  const alert = turnAlert(sessionId, session, stopReason, dependencies);
+  // An explicit sink (tests) delivers at once. Otherwise the alert waits for
+  // the session to settle (`sessionIdleAlerts.ts`); before boot installs that
+  // gate it goes out at once, as it always did.
+  if (dependencies.send) return dependencies.send(alert.notification);
+  const gate = idleAlertGate();
+  if (gate) {
+    gate.hold(sessionId, alert);
+    return;
+  }
+  await deliverAppNotification(alert.notification);
+}
+
+function turnAlert(
+  sessionId: string,
+  session: SessionMeta,
+  stopReason: AgentStopReason,
+  dependencies: CompletionDependencies,
+): HeldAlert {
+  const failed = stopReason === "error";
   if (session.agentType === PERSONAL_ASSISTANT_AGENT_TYPE) {
     const assistantName = (
       dependencies.getPermanentAssistantName ??
       (() => getSettings().permanentAssistant.name)
     )();
-    await send(permanentAssistantTurnNotification(assistantName, stopReason));
-    return;
+    return {
+      notification: permanentAssistantTurnNotification(
+        assistantName,
+        stopReason,
+      ),
+      failed,
+      waiting: (label) => ({
+        title: boundedText(
+          assistantName,
+          "Personal Assistant",
+          MAX_TITLE_CHARS,
+        ),
+        body: boundedText(
+          `Still waiting on ${label}.`,
+          "Still waiting on background work.",
+          MAX_BODY_CHARS,
+        ),
+        navigatePath: PERMANENT_ASSISTANT_PATH,
+      }),
+    };
   }
-  await send(sessionTurnNotification(sessionId, session.title, stopReason));
+  return {
+    notification: sessionTurnNotification(sessionId, session.title, stopReason),
+    failed,
+    waiting: (label) =>
+      sessionWaitingNotification(sessionId, session.title, label),
+  };
+}
+
+/**
+ * The background hold cap ran out: the turn is over but the session is still
+ * parked on awaited background work. Worded so the user can tell parked from
+ * finished.
+ */
+function sessionWaitingNotification(
+  sessionId: string,
+  sessionTitle: string,
+  label: string,
+): AppWebPushNotification {
+  return {
+    title: "Waiting on background work",
+    body: boundedText(`${sessionTitle} — ${label}`, "Session", MAX_BODY_CHARS),
+    navigatePath: paObjectPath("session", sessionId),
+  };
 }

@@ -88,6 +88,12 @@ export interface Viewer {
    */
   viewingSessionId?(): string | undefined;
   /**
+   * The session this viewer is showing in a window the client reported as
+   * visible AND focused (`clientPresence`). Absent until the client reports:
+   * an unknown window never counts as watched (`sessionIdleAlerts.ts`).
+   */
+  attendedSessionId?(): string | undefined;
+  /**
    * Whether this viewer is currently showing a domain list (`BroadcastTopic`).
    * A viewer that does not implement it receives no list traffic, which is
    * correct: subscribing is what delivers the snapshot in the first place.

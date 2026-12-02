@@ -66,6 +66,7 @@ import {
   updatePendingMerge,
 } from "./pendingMerges.ts";
 import { pullRequestKey } from "./pullRequestIdentity.ts";
+import { idleAlertGate } from "./sessionIdleAlerts.ts";
 import type { CheckoutSide } from "./workers/placement.ts";
 import {
   deliverAppNotification,
@@ -393,7 +394,10 @@ async function pollCard(cardId: string): Promise<void> {
     shouldNotify &&
     ci &&
     !workflowObservation.suppressCiNotification &&
-    isSessionDirectlyOwned(updated.sessionId)
+    isSessionDirectlyOwned(updated.sessionId) &&
+    // An agent driving this PR hears the result itself; the session's own
+    // idle alert reports what it did with it.
+    !idleAlertGate()?.busy(updated.sessionId)
   ) {
     await notify(pullRequestCiConclusionNotification(updated, ci)).catch(
       () => undefined,

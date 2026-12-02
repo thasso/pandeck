@@ -185,6 +185,7 @@ export const settingsFixture: AppSettings = {
   ],
   sessionPeerPromptMaxHops: 10,
   sessionPeerPromptReminderLimit: 3,
+  notificationBackgroundHoldMinutes: 10,
   skills: {},
   appearance: {
     separatorBeforeFinalResponse: true,

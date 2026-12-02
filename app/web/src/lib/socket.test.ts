@@ -83,6 +83,7 @@ beforeEach(() => {
 
 afterEach(() => {
   socket.dispose();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -216,5 +217,42 @@ describe("AssistantSocket liveness probe", () => {
     socket.dispose();
     resume();
     expect(ws.sent).toEqual([]);
+  });
+});
+
+describe("AssistantSocket presence", () => {
+  const presence = (ws: FakeSocket) =>
+    ws.sent.filter((msg) => msg.type === "clientPresence");
+
+  it("reports only changes to whether the window is watched", () => {
+    const ws = latest();
+    // A window that is not focused matches the server's away default.
+    expect(presence(ws)).toEqual([]);
+
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    window.dispatchEvent(new Event("focus"));
+    window.dispatchEvent(new Event("focus"));
+    expect(presence(ws)).toEqual([
+      { type: "clientPresence", visible: true, focused: true },
+    ]);
+
+    hasFocus.mockReturnValue(false);
+    window.dispatchEvent(new Event("blur"));
+    expect(presence(ws)).toEqual([
+      { type: "clientPresence", visible: true, focused: true },
+      { type: "clientPresence", visible: true, focused: false },
+    ]);
+  });
+
+  it("re-reports a watched window to every new connection", () => {
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    window.dispatchEvent(new Event("focus"));
+    latest().drop();
+    vi.advanceTimersByTime(1_000);
+    const next = latest();
+    next.accept();
+    expect(presence(next)).toEqual([
+      { type: "clientPresence", visible: true, focused: true },
+    ]);
   });
 });

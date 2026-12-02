@@ -5,7 +5,7 @@ has. This is a contract because the same alert is offered to several clients at
 once and exactly one of them may raise it — a mistake in that choice is not an
 error anywhere, just a phone that buzzes twice or never.
 
-## The three routes
+## What earns an alert
 
 The server builds one payload — `{ title, body, navigatePath }` — and sends it
 by every route it has (`deliverAppNotification` in `app/server/src/webPush.ts`).
@@ -32,8 +32,42 @@ quiet here too; their parent owns the loop. A peer send refused at the
 causal-chain hop limit needs the human even when its sender is
 coordinator-owned: it pushes once per sender and chain, links to that sender,
 and leaves a durable `needs-you` condition until a human resets the chain.
-Repeated refusals of the same chain do not push again. No single route reaches
-every client:
+Repeated refusals of the same chain do not push again.
+
+## A turn result waits for the session to settle
+
+A run completing is not the session finishing. Its idle edge drains queued work
+at once and runs auto-approvals whose outcomes become the next turn, so the
+completion only decides WHETHER a turn earns an alert. `sessionIdleAlerts.ts`
+holds that alert and decides WHEN it goes out:
+
+- It is sent after the session has stayed quiet for 5 seconds: no run in flight,
+  no delivery pass running or lane owing a turn (reminders excepted; a Stop hold
+  counts as idle), and no auto-approved card waiting to execute.
+- A later run starting pauses it, and it carries forward. A chain of turns ends
+  in one alert, and a failure in the chain is never downgraded by a later
+  success. A completion that earns nothing still re-arms a held alert.
+- Awaited background work (`intent: "awaited"`, excluding work whose requester
+  asked it to stop) holds the alert until its wake-up turn ends, up to
+  `notificationBackgroundHoldMinutes` (default 10) after the chain's latest
+  completion. At that cap the alert goes out as **Waiting on background work**
+  with the work's label; the wake-up turn later alerts on its own. Service work
+  never holds. The same cap bounds owed delivery that never admits a turn.
+- It is dropped when some client shows the session in a window it reported as
+  visible and focused (`clientPresence`, sent by the socket on connect and on
+  every visibility or focus change). A client that never reported counts as
+  away.
+- It is dropped by a Stop, by the session's deletion, and by a block alert for
+  the same session: one wait, one alert.
+
+Block alerts are never gated: they are the reason to interrupt. CI-conclusion
+alerts are skipped while the owning session is busy by the same measure
+(running, delivery owed, auto-approvals pending, awaited background work); its
+own settled alert reports what the agent did with the result.
+
+## The three routes
+
+No single route reaches every client:
 
 | Route                               | Reaches                                 | When the app is closed |
 | ----------------------------------- | --------------------------------------- | ---------------------- |

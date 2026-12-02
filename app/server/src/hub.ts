@@ -644,6 +644,13 @@ class SessionHub {
    * Number of sessions with an active turn — pi agents AND in-process Claude SDK
    * sessions. A dev reload must wait for any streaming turn to finish.
    */
+  /** Someone is looking at this session in a visible, focused window. */
+  sessionAttended(sessionId: string): boolean {
+    for (const viewer of this.connections)
+      if (viewer.attendedSessionId?.() === sessionId) return true;
+    return false;
+  }
+
   runningCount(): number {
     return harnessRegistry.resident().filter((session) => session.isRunning)
       .length;

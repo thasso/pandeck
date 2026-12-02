@@ -28,6 +28,7 @@ import {
 import {
   BACKGROUND_WORK_SETTINGS_RANGES,
   MAX_WORKTREE_REMOTE_FETCH_MINUTES,
+  NOTIFICATION_BACKGROUND_HOLD_MINUTES,
   SPEECH_TO_TEXT_LIMITS,
   SPEECH_CONVERSATION_LIMITS,
 } from "./protocol.ts";
@@ -560,6 +561,18 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
       SPEECH_SYNTHESIS_LIMITS.idleShutdownSeconds.max,
     ),
     { hint: "Seconds; 0 keeps Kokoro loaded." },
+  ),
+  setting(
+    "notificationBackgroundHoldMinutes",
+    "notifications",
+    "Hold finished-turn alerts for background work",
+    integer(
+      NOTIFICATION_BACKGROUND_HOLD_MINUTES.min,
+      NOTIFICATION_BACKGROUND_HOLD_MINUTES.max,
+    ),
+    {
+      hint: "Minutes. A turn alert waits this long for awaited background work before going out as still waiting.",
+    },
   ),
 
   // Developer workflow

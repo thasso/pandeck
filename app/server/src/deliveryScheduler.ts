@@ -228,6 +228,17 @@ export function createDeliveryScheduler<Session extends DeliverySession>(
 
   return {
     wake,
+    /**
+     * A pass for this session is running, or a lane owes it a turn it may
+     * still take (`sessionIdleAlerts.ts`). Reminders are left out: they nudge
+     * an unanswered peer request a bounded number of times and may owe
+     * indefinitely after that. A held session owes nothing it can deliver.
+     */
+    pending(sessionId: string): boolean {
+      if (passes.has(sessionId)) return true;
+      if (options.held(sessionId)) return false;
+      return options.lanes.some((lane) => lane.owes(sessionId));
+    },
     /** Only real idle edges, Resume and the reminder's own re-offer call this. */
     offerReminders(sessionId: string, endedRunId?: string): Promise<void> {
       reminders.add(sessionId);

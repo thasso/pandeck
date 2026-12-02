@@ -314,7 +314,14 @@ import {
 import {
   recoverAutoApprovalsOnBoot,
   runAutoApprovals,
+  hasAutoApprovalPending,
 } from "./pendingApprovals.ts";
+import { backgroundWorkStore } from "./db/backgroundWorkStore.ts";
+import {
+  createIdleAlertGate,
+  installIdleAlertGate,
+  type IdleAlertHost,
+} from "./sessionIdleAlerts.ts";
 import { createDeliveryScheduler } from "./deliveryScheduler.ts";
 import { createDeliveryBoot } from "./deliveryBoot.ts";
 import { setDeliveryWake } from "./deliveryWake.ts";
@@ -329,7 +336,10 @@ import {
   subscribeSessionTurnClosed,
   subscribeSessionToolCompleted,
 } from "./session/runtime/liveSession.ts";
-import { notifySessionTurnCompleted } from "./webPush.ts";
+import {
+  deliverAppNotification,
+  notifySessionTurnCompleted,
+} from "./webPush.ts";
 import {
   subscribeAccountHealthChanges,
   trackSessionRunHealth,
@@ -2195,6 +2205,34 @@ server.listen(PORT, HOST, () => {
     );
   startMemoryMaintenance();
   stampSwitchedBindingRuns();
+  // The delivery predicate is filled in once the scheduler exists, below.
+  const idleAlertHost: IdleAlertHost = {
+    exists: (sessionId) => {
+      const session = sessionStore.get(sessionId);
+      return session !== undefined && session.deletedAt === undefined;
+    },
+    running: (sessionId) => hub.getLiveById(sessionId)?.isRunning === true,
+    deliveryPending: () => false,
+    autoApprovalPending: hasAutoApprovalPending,
+    awaitedBackgroundWork: (sessionId) =>
+      backgroundWorkStore
+        .listItems({ ownerSessionId: sessionId, state: "active" })
+        // A Stop the requester asked for defers its fact instead of waking
+        // (`backgroundWork/deliveryPolicy.ts`), so it will not end the wait.
+        .filter(
+          (item) =>
+            item.intent === "awaited" &&
+            (item.stopState === "none" || item.stopOrigin !== "requester"),
+        )
+        .map((item) => ({ label: item.label })),
+    attended: (sessionId) => hub.sessionAttended(sessionId),
+    backgroundHoldMs: () =>
+      getSettings().notificationBackgroundHoldMinutes * 60_000,
+    send: deliverAppNotification,
+  };
+  const idleAlerts = createIdleAlertGate(idleAlertHost);
+  installIdleAlertGate(idleAlerts);
+  subscribeSessionRunStarted((sessionId) => idleAlerts.runStarted(sessionId));
   trackSessionRunHealth({
     session: (sessionId) => sessionStore.get(sessionId),
     subscribeStarted: subscribeSessionRunStarted,
@@ -2204,6 +2242,9 @@ server.listen(PORT, HOST, () => {
   // Declarative Web Push is driven by a real normalized run completion, not a
   // generic idle transition or synthetic host command.
   subscribeSessionRunCompleted((sessionId, stopReason, origin, engine) => {
+    // Every completion ends one link of a possible chain; the gate re-arms
+    // before the completion below decides whether it earns an alert itself.
+    idleAlerts.runCompleted(sessionId, stopReason);
     void notifySessionTurnCompleted(sessionId, stopReason, {
       ...(origin ? { origin } : {}),
     }).catch((err) => {
@@ -2298,6 +2339,9 @@ server.listen(PORT, HOST, () => {
     reportError: (sessionId, lane) =>
       console.warn(`[delivery] ${lane} for ${sessionId} failed`),
   });
+  // Turn-result alerts wait for the session to settle (`docs/notifications.md`).
+  idleAlertHost.deliveryPending = (sessionId) =>
+    deliveryScheduler.pending(sessionId);
   // Collect cheap pending-agent offers before admission, but never wait for
   // workflow operation recovery. True idle/Resume offers retain reminders.
   const deliveryBoot = createDeliveryBoot(deliveryScheduler);

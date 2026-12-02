@@ -276,6 +276,11 @@ export function hasPendingApproval(sessionId: string): boolean {
   return approvalStore.sessionAwaits(sessionId);
 }
 
+/** True while an auto-approved card still waits to execute on the idle edge. */
+export function hasAutoApprovalPending(sessionId: string): boolean {
+  return approvalStore.autoApprovalIds(sessionId).length > 0;
+}
+
 /**
  * Every session currently blocked on an approval, in ONE query over the pending
  * rows. The session-list projection needs this per row; asking

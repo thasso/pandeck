@@ -537,6 +537,8 @@ function sessionContextRequest(
 export class Connection implements Viewer {
   /** The session this connection is currently displaying (pi or Claude SDK). */
   private viewing: HarnessDriver | undefined;
+  /** The client's last `clientPresence`; unknown until it reports. */
+  private presence: { visible: boolean; focused: boolean } | undefined;
   /**
    * The connection renders viewed sessions through the normalized runtime +
    * transport. Holds the prompt/abort/model handle for the active view.
@@ -614,6 +616,12 @@ export class Connection implements Viewer {
 
   viewingSessionId(): string | undefined {
     return this.viewing?.id;
+  }
+
+  attendedSessionId(): string | undefined {
+    return this.presence?.visible && this.presence.focused
+      ? this.viewing?.id
+      : undefined;
   }
 
   wantsTopic(topic: BroadcastTopic): boolean {
@@ -1059,6 +1067,9 @@ export class Connection implements Viewer {
         return this.onLoadArchivedSessions(msg.requestId);
       case "ping":
         this.send({ type: "pong", id: msg.id });
+        return;
+      case "clientPresence":
+        this.presence = { visible: msg.visible, focused: msg.focused };
         return;
       case "resolveObjectLinks":
         return this.onResolveObjectLinks(msg.requestId, msg.uris);
