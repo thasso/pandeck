@@ -123,8 +123,12 @@ type GithubUser =
   | { kind: "absent" }
   | { kind: "rejected" }
   | { kind: "locked" }
+  /** No answer, or (with the token switch on) a view that does not decode. */
   | { kind: "unavailable" }
-  /** A view that does not decode: PR6's own text, never the token. */
+  /**
+   * A view that does not decode with the switch off: PR6's own text. With
+   * the switch on it reads as `unavailable` (plan-v03 §3 "U").
+   */
   | { kind: "malformed" };
 
 /** The personal access token for one call (plan-v03 §3 "P"). */
@@ -178,9 +182,8 @@ export function githubAccessOf(
         (outcome): GithubUser => {
           if (outcome.ok) {
             const credential = decodeGithubCredential(outcome.credential);
-            return credential
-              ? { kind: "ok", credential }
-              : { kind: "malformed" };
+            if (credential) return { kind: "ok", credential };
+            return githubPat ? { kind: "unavailable" } : { kind: "malformed" };
           }
           if ("absent" in outcome) return { kind: "absent" };
           if ("rejected" in outcome) return { kind: "rejected" };
@@ -298,7 +301,10 @@ function refuse(
   throw new ToolError(text);
 }
 
-/** U's own failure text: locked, unavailable or a view that does not decode. */
+/**
+ * U's own failure text: locked, unavailable or (switch off, PR6) a view that
+ * does not decode.
+ */
 function userFailureText(user: GithubUser): string | undefined {
   switch (user.kind) {
     case "locked":

@@ -16,6 +16,7 @@
  */
 import https from "node:https";
 import type { TokenEndpoint } from "./claudeRenewal.ts";
+import { decodeGithubAccessView, isGithubId } from "./githubUserToken.ts";
 import { isGithubLogin } from "./vaultMethods.ts";
 import type { IntegrationRecord } from "./vaultPort.ts";
 
@@ -36,11 +37,6 @@ export function githubPatKind(token: unknown): GithubPatKind | undefined {
   if (CLASSIC_RE.test(token)) return "classic";
   if (FINE_GRAINED_RE.test(token)) return "fine-grained";
   return undefined;
-}
-
-/** A GitHub numeric id: a positive safe integer. */
-function isGithubId(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
 /** The `github-pat` record, written and read by the edge only. */
@@ -119,8 +115,10 @@ export function githubPatOf(record: IntegrationRecord): GithubPatRead {
 
 /**
  * The user's GitHub connection as identity evidence: its id when the view
- * is ok and carries one, else exactly what the vault said. A view without a
- * usable `githubUserId` (an older vault's, a corrupt one) is `malformed`.
+ * is ok, decodes whole as every user call takes it (`githubUserToken.ts`
+ * `decodeGithubAccessView`: kind, login, token shape) and carries an id,
+ * else exactly what the vault said. Any other view (no usable
+ * `githubUserId`, no or a bad token, another kind or login) is `malformed`.
  */
 export type GithubConnection =
   | { kind: "ok"; login: string; githubUserId: number }
@@ -139,19 +137,9 @@ export function githubConnectionOf(
     if ("locked" in record) return { kind: "locked" };
     return { kind: "unavailable" };
   }
-  let view: unknown;
-  try {
-    view = JSON.parse(record.credential);
-  } catch {
-    return { kind: "malformed" };
-  }
-  if (typeof view !== "object" || view === null || Array.isArray(view))
-    return { kind: "malformed" };
-  const { kind, login, githubUserId } = view as Record<string, unknown>;
-  return kind === "github-oauth" &&
-    isGithubLogin(login) &&
-    isGithubId(githubUserId)
-    ? { kind: "ok", login, githubUserId }
+  const view = decodeGithubAccessView(record.credential);
+  return view?.githubUserId !== undefined
+    ? { kind: "ok", login: view.login, githubUserId: view.githubUserId }
     : { kind: "malformed" };
 }
 

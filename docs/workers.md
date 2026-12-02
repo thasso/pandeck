@@ -3454,9 +3454,11 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   `github_org_activity`, the last as the routed credential's login) have no
   preflight; `github_search_issues` refuses a typeless query before any
   credential read. An unusable token never falls back to the user token for an
-  unscoped read. A view that does not decode keeps its "stored credential is
-  invalid" text whatever P is; a U ok view without `githubUserId` beside a
-  usable token answers T4's unavailable text. Texts:
+  unscoped read. With the switch on, a view that does not decode (kind, login
+  and token shape, as `github.api` and the push route take it) counts as
+  unavailable and answers its text whatever P is; with the switch off it keeps
+  PR6's "stored credential is invalid" text. A U ok view without `githubUserId`
+  beside a usable token answers T4's unavailable text. Texts:
 
   | Text | When                                  | Says                                                                                                                                                                |
   | ---- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -4218,6 +4220,10 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   | ok                             | rejected                                | `github_identity_unproven`         |
   | ok                             | locked                                  | `vault_locked`                     |
   | ok                             | unavailable, malformed or without an id | `vault_unavailable`                |
+
+  A connection is ok only when its view decodes whole, as the user's own path
+  takes it (kind, login, token shape) and names an id; every other view is
+  malformed, whatever id it names.
 
   The allowlist is closed and matched on the decoded path, segment by segment,
   then on the exact query keys and body rules of each entry; the path is

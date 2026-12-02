@@ -382,6 +382,17 @@ test("a set by every outcome of the connection's read (PD7): stored only with it
       { ok: true, credential: "not json" },
       "github_identity_unproven",
     ],
+    // F005: the same id, but a view no user call takes.
+    [
+      "a view of the same id without an access token",
+      githubView({ accessToken: undefined }),
+      "github_identity_unproven",
+    ],
+    [
+      "a view of the same id with an invalid access token",
+      githubView({ accessToken: `${VIEW_SENTINEL} with spaces` }),
+      "github_identity_unproven",
+    ],
     ["a locked vault", { ok: false, locked: true }, "vault_locked"],
     [
       "an unavailable vault",
@@ -550,6 +561,12 @@ test("the status through the token's lifecycle: every later change of either rec
       { ...stored, problem: "identity_unproven" },
     ],
     [
+      "the connection's view has no access token (F005)",
+      patRecord(MINE),
+      githubView({ accessToken: undefined }),
+      { ...stored, problem: "identity_unproven" },
+    ],
+    [
       "the connection unreadable: locked",
       patRecord(MINE),
       { ok: false, locked: true },
@@ -671,6 +688,13 @@ test("a check proves the connection's identity first, then asks GitHub once: rej
       "the connection's view has no id",
       patRecord(MINE),
       githubView({ githubUserId: undefined }),
+      { ...stored, problem: "identity_unproven" },
+      0,
+    ],
+    [
+      "the connection's view has no access token (F005)",
+      patRecord(MINE),
+      githubView({ accessToken: undefined }),
       { ...stored, problem: "identity_unproven" },
       0,
     ],

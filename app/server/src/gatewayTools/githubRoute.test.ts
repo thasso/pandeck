@@ -19,6 +19,7 @@ import {
 } from "../tools/github/__golden__/githubReadFixtures.ts";
 import {
   decodeGithubPatRecord,
+  githubConnectionOf,
   encodeGithubPatRecord,
   githubPatKind,
 } from "../gateway/githubPat.ts";
@@ -81,7 +82,13 @@ const patRecordOf = (user: { login: string; id: number } = ME) =>
   });
 
 type UserKey =
-  "ok" | "absent" | "rejected" | "locked" | "unavailable" | "malformed";
+  | "ok"
+  | "absent"
+  | "rejected"
+  | "locked"
+  | "unavailable"
+  | "malformed"
+  | "incomplete";
 type PatKey =
   | "off"
   | "absent"
@@ -98,6 +105,15 @@ const USER: Record<UserKey, CredentialOutcome> = {
   locked: { ok: false, locked: true },
   unavailable: { ok: false, unavailable: true },
   malformed: { ok: true, credential: "{" },
+  // The token's id, but no access token: it decodes for nobody.
+  incomplete: {
+    ok: true,
+    credential: JSON.stringify({
+      kind: "github-oauth",
+      login: ME.login,
+      githubUserId: ME.id,
+    }),
+  },
 };
 
 const PATS: Record<Exclude<PatKey, "off">, CredentialOutcome> = {
@@ -501,6 +517,31 @@ const R1_ROWS: RowCase[] = [
     user: "malformed",
     pat: "ok_same",
     requests: [],
+    text: UNAVAILABLE,
+    word: "none",
+  },
+  {
+    row: "unavailable (view without a token, same id) | ok",
+    user: "incomplete",
+    pat: "ok_same",
+    requests: [],
+    text: UNAVAILABLE,
+    word: "none",
+  },
+  {
+    row: "unavailable (malformed view) | absent",
+    user: "malformed",
+    pat: "absent",
+    requests: [],
+    text: UNAVAILABLE,
+    word: "none",
+  },
+  // V3f: the switch off keeps PR6's own text for a view that does not decode.
+  {
+    row: "malformed view | off → PR6's invalid text",
+    user: "malformed",
+    pat: "off",
+    requests: [],
     text: INVALID,
     word: "none",
   },
@@ -660,6 +701,31 @@ const R3_ROWS: RowCase[] = [
     row: "unavailable (malformed view) | ok",
     user: "malformed",
     pat: "ok_same",
+    requests: [],
+    text: UNAVAILABLE,
+    word: "none",
+  },
+  {
+    row: "unavailable (view without a token, same id) | ok",
+    user: "incomplete",
+    pat: "ok_same",
+    requests: [],
+    text: UNAVAILABLE,
+    word: "none",
+  },
+  {
+    row: "unavailable (malformed view) | absent",
+    user: "malformed",
+    pat: "absent",
+    requests: [],
+    text: UNAVAILABLE,
+    word: "none",
+  },
+  // V3f: the switch off keeps PR6's own text for a view that does not decode.
+  {
+    row: "malformed view | off → PR6's invalid text",
+    user: "malformed",
+    pat: "off",
     requests: [],
     text: INVALID,
     word: "none",
@@ -1070,11 +1136,43 @@ test("the edge's decoders take exactly what the gateway's do", () => {
       accessToken: USER_TOKEN,
     }),
     "{",
+    // F005: the token's id with a view no user call takes.
+    JSON.stringify({
+      kind: "github-oauth",
+      login: "acme-dev",
+      githubUserId: 101,
+    }),
+    JSON.stringify({
+      kind: "github-oauth",
+      login: "acme-dev",
+      githubUserId: 101,
+      accessToken: `${USER_TOKEN} with spaces`,
+    }),
+    JSON.stringify({
+      kind: "github-app",
+      login: "acme-dev",
+      githubUserId: 101,
+      accessToken: USER_TOKEN,
+    }),
+    JSON.stringify({
+      kind: "github-oauth",
+      githubUserId: 101,
+      accessToken: USER_TOKEN,
+    }),
+    "[]",
   ];
   for (const text of views) {
     const ours = decodeGithubCredential(text);
     const theirs = githubUserToken({ ok: true, credential: text });
     assert.equal(ours !== undefined, theirs.ok, text);
+    // The token's identity check proves an id only from a view that decodes
+    // whole, the same one every user call takes.
+    const connection = githubConnectionOf({ ok: true, credential: text });
+    assert.equal(
+      connection.kind === "ok",
+      ours?.githubUserId !== undefined,
+      text,
+    );
   }
   assert.equal(decodeGithubCredential(viewOf())?.githubUserId, ME.id);
   // A non-numeric id is left out: identity stays unproven.

@@ -298,6 +298,52 @@ describe('V4: github.api credential "pat", one case per §4 row', () => {
 });
 
 describe("V4: around the matrix", () => {
+  /**
+   * F005: an ok view that names the token's id but would not decode for a
+   * user call is no identity proof either; every request is refused, a
+   * write included, before anything reaches GitHub.
+   */
+  const view = {
+    kind: "github-oauth",
+    login: ME.login,
+    githubUserId: ME.id,
+    accessToken: USER_TOKEN,
+  };
+  const INCOMPLETE: [string, Record<string, unknown>][] = [
+    ["no accessToken", { ...view, accessToken: undefined }],
+    [
+      "an invalid accessToken",
+      { ...view, accessToken: `${USER_TOKEN} with spaces` },
+    ],
+    ["another kind", { ...view, kind: "github-app" }],
+    ["no login", { ...view, login: undefined }],
+  ];
+  test.each(INCOMPLETE)(
+    "P ok | U ok with %s, same id → vault_unavailable, nothing sent",
+    async (_name, incomplete) => {
+      for (const request of [
+        REPO_GET,
+        {
+          method: "POST",
+          path: `${REPO}/pulls`,
+          body: { title: "t", head: "feature/x", base: "main" },
+          credential: "pat",
+        },
+      ]) {
+        const vault = stubVault({
+          github: { ok: true, credential: JSON.stringify(incomplete) },
+          pat: patOf(ME),
+        });
+        const result = await callOf(vault, request);
+        seen.push(...result.logs, result.login ?? "", result.code ?? "");
+        assert.equal(result.code, "vault_unavailable");
+        assert.deepEqual(vault.calls, ["github-pat", "github"]);
+        assert.match(result.logs[0]!, / vault_unavailable \d+ms via none$/);
+      }
+      assert.equal(fake.seen.length, 0, "a refusal sent a request");
+    },
+  );
+
   test("r2's write sequence: U rejected with a token of id 1 refuses pulls.create and graphql, nothing sent", async () => {
     for (const request of [
       {
