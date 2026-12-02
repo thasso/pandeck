@@ -38,6 +38,16 @@ import {
   type LoginProfile,
   type ProfileRegistry,
 } from "./profiles.ts";
+import type { TokenEndpoint } from "./claudeRenewal.ts";
+import {
+  encodeGithubPatRecord,
+  githubConnectionOf,
+  githubPatIdentity,
+  githubPatKind,
+  githubPatOf,
+  githubPatUser,
+  type GithubPatKind,
+} from "./githubPat.ts";
 import { isGithubLogin } from "./vaultMethods.ts";
 import type {
   GithubToken,
@@ -60,6 +70,7 @@ export class UserOperationRefusal extends Error {
       | SlackConnectFailure
       | GithubConnectFailure
       | GithubCheckFailure
+      | GithubPatFailure
       | "unknown_client"
       | "limit_reached"
       | "unknown_request",
@@ -123,6 +134,18 @@ type GithubConnectFailure = "integration_not_configured";
  * grant this user, or the App, read access to that repository.
  */
 type GithubCheckFailure = "integration_denied";
+
+/**
+ * A personal access token's refusals that only the page sees (Task-1566):
+ * it belongs to another GitHub account than the connection; the connection
+ * exists but cannot prove its account (needs reconnecting); the vault keeps
+ * no sealed store; the edge's switch is off.
+ */
+type GithubPatFailure =
+  | "github_pat_other_user"
+  | "github_identity_unproven"
+  | "vault_unsealed"
+  | "integration_not_configured";
 
 /** How an Atlassian credential was made, or how a new one is made. */
 type AtlassianKind = "token" | "oauth";
@@ -208,8 +231,34 @@ type GithubProblem =
  * vault holds, or not, with why a stored one cannot be used.
  */
 export type GithubStatus =
-  | { connected: true; login: string }
+  | {
+      connected: true;
+      login: string;
+      /**
+       * The stored personal access token belongs to another GitHub account
+       * (Task-1566); only with `githubPersonalTokens`.
+       */
+      patProblem?: "other_user";
+    }
   | { connected: false; problem?: GithubProblem };
+
+/** Why a stored personal access token is not used now (Task-1566). */
+type GithubPatProblem = "rejected" | "other_user" | "identity_unproven";
+
+/**
+ * The user's GitHub personal access token: whether one is stored, its
+ * owner's login, kind and when it was added, and why it is not used now.
+ * Never the token.
+ */
+export type GithubPatStatus =
+  | { configured: false }
+  | {
+      configured: true;
+      login: string;
+      tokenKind: GithubPatKind;
+      addedAt: number;
+      problem?: GithubPatProblem;
+    };
 
 interface UserOperationsDeps {
   vault: Pick<
@@ -232,6 +281,16 @@ interface UserOperationsDeps {
   integrations(): EdgeTools["integrations"] | undefined;
   /** A fresh deadline for one Atlassian check, created as the check starts. */
   checkSignal(): AbortSignal;
+  /**
+   * The edge's `githubPersonalTokens` switch (Task-1566), read once at edge
+   * start: off, every personal access token operation is refused and no
+   * `github-pat` record is read.
+   */
+  githubPersonalTokens: boolean;
+  /** Test seam: where `GET /user` connects for api.github.com. */
+  githubEndpoint?: TokenEndpoint | undefined;
+  /** Test seam: the clock that stamps `addedAt`. */
+  now?: () => number;
   registry: Pick<
     ClientRegistry,
     | "clients"
@@ -341,12 +400,33 @@ export interface UserOperations {
   connectGithub(
     userId: string,
     request: { code: string; redirectUri: string },
-  ): Promise<{ connected: true; login: string }>;
+  ): Promise<{ connected: true; login: string; patProblem?: "other_user" }>;
   /**
    * Deletes the user's GitHub record in the vault. The App stays authorized
    * at GitHub until the user revokes it there.
    */
   clearGithub(userId: string): Promise<void>;
+  /**
+   * The user's personal access token (Task-1566) with the identity proof
+   * rule applied: `other_user` when the connection names another id,
+   * `identity_unproven` when it exists but cannot name one. With `check`,
+   * one `GET /user` adds `rejected` (401) or `other_user` (the token's owner
+   * changed). A locked or unavailable read is a refusal.
+   */
+  githubPatStatus(
+    userId: string,
+    options: { check: boolean },
+  ): Promise<GithubPatStatus>;
+  /**
+   * Checks the token's shape (no network on a wrong one), asks GitHub whose
+   * it is, then stores it only when its identity is proven: the connection
+   * is absent, or answers the same GitHub user id. A replace is a set.
+   */
+  setGithubPat(
+    userId: string,
+    token: unknown,
+  ): Promise<Extract<GithubPatStatus, { configured: true }>>;
+  clearGithubPat(userId: string): Promise<void>;
   /** The user's clients that are not revoked. */
   clients(userId: string): UserClient[];
   /**
@@ -519,8 +599,55 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
   const wrote = (outcome: IntegrationWrite): void => {
     if (outcome.ok) return;
     throw new UserOperationRefusal(
-      "locked" in outcome ? "vault_locked" : "vault_unavailable",
+      "locked" in outcome
+        ? "vault_locked"
+        : "unsealed" in outcome
+          ? "vault_unsealed"
+          : "vault_unavailable",
     );
+  };
+
+  const now = deps.now ?? Date.now;
+  /** The switch, checked first: off, nothing reads a `github-pat` record. */
+  const patsOn = (): void => {
+    if (!deps.githubPersonalTokens)
+      throw new UserOperationRefusal("integration_not_configured");
+  };
+  /** The connection as identity evidence; a vault failure is unavailable. */
+  const githubConnection = async (userId: string) =>
+    githubConnectionOf(
+      await deps.vault
+        .integrationGet(userId, "github", {})
+        .catch(() => ({ ok: false, unavailable: true }) as const),
+    );
+  /** The stored token; a locked or unreadable one is a refusal. */
+  const storedPat = async (userId: string) => {
+    const read = githubPatOf(
+      await deps.vault
+        .integrationGet(userId, "github-pat", {})
+        .catch(() => ({ ok: false, unavailable: true }) as const),
+    );
+    if (read.kind === "locked") throw new UserOperationRefusal("vault_locked");
+    if (read.kind === "unavailable")
+      throw new UserOperationRefusal("vault_unavailable");
+    return read.kind === "ok" ? read.record : undefined;
+  };
+  /**
+   * Whether the stored token's owner differs from the connection's
+   * `githubUserId`; any failure to read either says nothing here (the token's
+   * own status reports it).
+   */
+  const patOtherUser = async (
+    userId: string,
+    githubUserId: number,
+  ): Promise<boolean> => {
+    if (!deps.githubPersonalTokens) return false;
+    const read = githubPatOf(
+      await deps.vault
+        .integrationGet(userId, "github-pat", {})
+        .catch(() => ({ ok: false, unavailable: true }) as const),
+    );
+    return read.kind === "ok" && read.record.githubUserId !== githubUserId;
   };
 
   return {
@@ -712,8 +839,11 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
       }
       // Only the login leaves this function; the view's token is dropped.
       const login = githubViewLogin(record.credential);
-      return login === undefined
-        ? { connected: false, problem: "invalid" }
+      if (login === undefined) return { connected: false, problem: "invalid" };
+      const connection = githubConnectionOf(record);
+      return connection.kind === "ok" &&
+        (await patOtherUser(userId, connection.githubUserId))
+        ? { connected: true, login, patProblem: "other_user" }
         : { connected: true, login };
     },
     async connectGithub(userId, { code, redirectUri }) {
@@ -723,8 +853,122 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
           redirectUri,
         });
         if (!outcome.ok) throw githubConnectRefusal(outcome);
-        return { connected: true as const, login: outcome.login };
+        // A stored token of another account shows at once; its use is
+        // refused either way (plan §3).
+        const connection = deps.githubPersonalTokens
+          ? await githubConnection(userId)
+          : undefined;
+        return connection?.kind === "ok" &&
+          (await patOtherUser(userId, connection.githubUserId))
+          ? {
+              connected: true as const,
+              login: outcome.login,
+              patProblem: "other_user" as const,
+            }
+          : { connected: true as const, login: outcome.login };
       });
+    },
+    async githubPatStatus(userId, { check }) {
+      patsOn();
+      const run = async (): Promise<GithubPatStatus> => {
+        const stored = await storedPat(userId);
+        if (!stored) return { configured: false };
+        const status = {
+          configured: true as const,
+          login: stored.login,
+          tokenKind: stored.tokenKind,
+          addedAt: stored.addedAt,
+        };
+        if (check) {
+          const user = await githubPatUser(
+            stored.token,
+            deps.githubEndpoint,
+            deps.checkSignal(),
+          );
+          if (user.kind === "rejected")
+            return { ...status, problem: "rejected" };
+          if (user.kind === "unreachable")
+            throw new UserOperationRefusal("integration_unreachable");
+          if (user.githubUserId !== stored.githubUserId)
+            return { ...status, problem: "other_user" };
+        }
+        const identity = githubPatIdentity(
+          await githubConnection(userId),
+          stored.githubUserId,
+        );
+        if (identity === "locked")
+          throw new UserOperationRefusal("vault_locked");
+        if (identity === "unavailable")
+          throw new UserOperationRefusal("vault_unavailable");
+        return identity === "proven"
+          ? status
+          : {
+              ...status,
+              problem:
+                identity === "other_user" ? "other_user" : "identity_unproven",
+            };
+      };
+      // A check sends the token to GitHub: one at a time with set and clear.
+      return check ? alone("github", userId, run) : run();
+    },
+    async setGithubPat(userId, token) {
+      patsOn();
+      // The shape first: a wrong one never reaches the network.
+      const tokenKind = githubPatKind(token);
+      if (!tokenKind || typeof token !== "string")
+        throw new UserOperationRefusal("integration_invalid");
+      return alone("github", userId, async () => {
+        const user = await githubPatUser(
+          token,
+          deps.githubEndpoint,
+          deps.checkSignal(),
+        );
+        if (user.kind === "rejected")
+          throw new UserOperationRefusal("integration_rejected");
+        if (user.kind === "unreachable")
+          throw new UserOperationRefusal("integration_unreachable");
+        // PD7: stored only with its identity proven.
+        const identity = githubPatIdentity(
+          await githubConnection(userId),
+          user.githubUserId,
+        );
+        if (identity !== "proven")
+          throw new UserOperationRefusal(
+            identity === "other_user"
+              ? "github_pat_other_user"
+              : identity === "unproven"
+                ? "github_identity_unproven"
+                : identity === "locked"
+                  ? "vault_locked"
+                  : "vault_unavailable",
+          );
+        const addedAt = now();
+        wrote(
+          await deps.vault.integrationPut(
+            userId,
+            "github-pat",
+            encodeGithubPatRecord({
+              login: user.login,
+              githubUserId: user.githubUserId,
+              tokenKind,
+              token,
+              addedAt,
+            }),
+          ),
+        );
+        return {
+          configured: true as const,
+          login: user.login,
+          tokenKind,
+          addedAt,
+        };
+      });
+    },
+    async clearGithubPat(userId) {
+      patsOn();
+      await alone("github", userId, async () =>
+        wrote(await deps.vault.integrationClear(userId, "github-pat")),
+      );
     },
     async clearGithub(userId) {
       await alone("github", userId, async () =>

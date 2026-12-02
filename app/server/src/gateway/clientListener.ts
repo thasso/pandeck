@@ -287,6 +287,13 @@ export interface ClientListenerOptions {
    */
   atlassianSignIn?: boolean;
   /**
+   * The edge's `githubPersonalTokens` switch (Task-1566), read once at edge
+   * start from the page's config: on, the page may store and check a user's
+   * GitHub personal access token (`userOperations.ts`). Off (the default),
+   * no `github-pat` record is read, written or used.
+   */
+  githubPersonalTokens?: boolean;
+  /**
    * Zero-click enrollment (Task-1410 PR2), only with `approvalOrigin`: a
    * start's devbox proof is checked and, when it holds, the request approved
    * at once. Without it a proof is ignored (`not_configured`).
@@ -732,6 +739,9 @@ export async function startClientListener(
   const userOperations = createUserOperations({
     vault: deps.vault,
     atlassianSignIn: options.atlassianSignIn === true,
+    githubPersonalTokens: options.githubPersonalTokens === true,
+    githubEndpoint: deps.githubApiEndpoint,
+    now,
     integrations: () => deps.tools?.integrations,
     checkSignal,
     registry,

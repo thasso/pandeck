@@ -555,7 +555,7 @@ const GATEWAY_VAULT = [
   // their OAuth records' lanes, refresh and stop (Task-1411, Task-1452).
   "vaultIntegrations",
   "vaultLogins",
-  // The vault in its own process, serving gateway-vault/1.3.
+  // The vault in its own process, serving gateway-vault/1.4.
   "vaultServer",
   // Slack's OAuth and auth.test endpoints, from the vault only (Task-1452).
   "vaultSlack",
@@ -579,6 +579,9 @@ const GATEWAY_EDGE = [
   "githubApi",
   // The user's GitHub view, for the push route and `github.api` (Task-1448).
   "githubUserToken",
+  // The user's GitHub personal access token: shape, record, `GET /user`
+  // and the identity proof rule (Task-1566).
+  "githubPat",
   // The model port's git push route and its tickets (Task-1447).
   "gitPush",
   // Its import-free head and framing parsers, and its raw handler.
@@ -590,7 +593,7 @@ const GATEWAY_EDGE = [
   "machinePool",
   // The token routes' machine rules: floors, mode, listed templates (Task-1430).
   "machinePaths",
-  // The edge's VaultPort over gateway-vault/1.3.
+  // The edge's VaultPort over gateway-vault/1.4.
   "remoteVault",
   // Client-scoped relay identity and observation ingest (Task-1430 PR2a).
   "relayDedup",

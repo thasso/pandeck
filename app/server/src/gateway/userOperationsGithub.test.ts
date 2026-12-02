@@ -115,6 +115,7 @@ function operations(vault: UserOpsVault): UserOperations {
   const ops = createUserOperations({
     vault,
     atlassianSignIn: false,
+    githubPersonalTokens: false,
     // GitHub's operations need no edge tools.
     integrations: () => undefined,
     checkSignal: () => new AbortController().signal,
