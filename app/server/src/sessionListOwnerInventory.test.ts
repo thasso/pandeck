@@ -402,8 +402,8 @@ const owners: Record<string, Owner> = {
       ),
       group(
         "nonprojected",
-        "resetTurnFailureState resetSkillTurnState reachTurnBoundary noteProviderFailure beginUsageEpoch applyResultTotals handleBackgroundSystemMessage handleAutoCompaction",
-        "Failure/usage/context/task bookkeeping is absent from listItem; indexed background effects own their DB touches.",
+        "resetTurnFailureState resetSkillTurnState reachTurnBoundary noteProviderFailure providerFailureFacts noteCompactionFrameFailure compactionProviderError beginUsageEpoch applyResultTotals handleBackgroundSystemMessage handleAutoCompaction",
+        "Failure classification and usage/context/task bookkeeping are absent from listItem; compaction failures update turn-local provider facts, while any public turn change is owned by finishTurn. Indexed background effects own their DB touches.",
       ),
       group(
         "nonprojected",
