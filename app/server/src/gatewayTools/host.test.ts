@@ -67,7 +67,7 @@ function caller(
   };
 }
 
-test("the registry lists Jira's, Confluence's and Slack's read tools with their schemas, effect and action key", () => {
+test("the registry lists Jira's, Confluence's, Slack's and GitHub's read tools with their schemas, effect and action key", () => {
   const host = createToolHost(EDGE_TOOLS, { log: () => {} });
   assert.deepEqual(
     host.list().map((t) => [t.name, t.effect, t.actionKey]),
@@ -83,6 +83,17 @@ test("the registry lists Jira's, Confluence's and Slack's read tools with their 
       ["slack_conversation_read", "read", "slack:read"],
       ["slack_thread_read", "read", "slack:read"],
       ["slack_unread", "read", "slack:read"],
+      ["github_list_repositories", "read", "github:read"],
+      ["github_search_repositories", "read", "github:read"],
+      ["github_search_code", "read", "github:read"],
+      ["github_get_content", "read", "github:read"],
+      ["github_search_issues", "read", "github:read"],
+      ["github_get_issue", "read", "github:read"],
+      ["github_get_pull_request", "read", "github:read"],
+      ["github_org_activity", "read", "github:read"],
+      ["github_list_actions_runs", "read", "github:read"],
+      ["github_get_actions_run", "read", "github:read"],
+      ["github_get_actions_job_log", "read", "github:read"],
       ["jira_mutate_issue", "write", "jira:write"],
       ["confluence_mutate_page", "write", "confluence:write"],
     ],

@@ -2299,32 +2299,47 @@ path above.
   runtime/transcript directories: Pandeck's one-time Default transcript import
   and startup gate still apply before the client link starts
   (`docs/credential-distribution.md`).
-- **Gateway tools** (Task-1398, Slack Task-1455, Confluence Task-1439,
-  `remoteTools.ts`, `tools/gateway/remoteToolGroup.ts`). On every connect the
-  link calls `tools.list` after `accounts.list` and the first reconcile, and
-  publishes the connection and resolves `ready` only after it applied that
-  listing, never for a closing link or a dial that ended meanwhile. An edge
-  without tools (`tools_unavailable` or an unknown method) counts as an empty
-  listing. Pandeck accepts at most 64 entries, each a read tool
+- **Gateway tools** (Task-1398, Slack Task-1455, Confluence Task-1439, GitHub
+  Task-1449, `remoteTools.ts`, `tools/gateway/remoteToolGroup.ts`). On every
+  connect the link calls `tools.list` after `accounts.list` and the first
+  reconcile, and publishes the connection and resolves `ready` only after it
+  applied that listing, never for a closing link or a dial that ended meanwhile.
+  An edge without tools (`tools_unavailable` or an unknown method) counts as an
+  empty listing. Pandeck accepts at most 64 entries, each a read tool
   (`effect: "read"`) whose `actionKey` prefix names a mapped product, within the
   bounds the edge's `gatewayTools/tools.test.ts` checks (name, 1,024-character
   description, 4,096-character object schema), a write named in `WRITE_TOOLS` or
   a file tool named in `FILE_TOOLS` (both below); a name listed twice is
   dropped, and so is any other entry that carries a `file` key. One table in
-  `remoteTools.ts` maps the products, `jira`, `slack` and `confluence`, each to
-  its Settings toggle (`jira.enabled`, `slack.enabled`, `confluence.enabled`);
-  any other prefix is dropped. A product with a read-name list (`PRODUCT_READS`)
-  accepts only those names: Confluence accepts `confluence_search`,
-  `confluence_get_page` and `confluence_lookup` as reads, so any later
-  Confluence tool stays out until a change admits it. Jira and Slack have no
-  list. Every name accepted in a boot stays in the catalog for that boot. Each
-  product has a deferred catalog group that replaces its local group:
-  `gateway-jira` replaces `jira` and is gated by `gatewayJira` (connected and
-  Settings → Jira enabled); `gateway-slack` replaces `slack` and is gated by
-  `gatewaySlack` (connected and Settings → Slack enabled); `gateway-confluence`
-  replaces `confluence` and is gated by `gatewayConfluence` (connected and
-  Settings → Confluence enabled, independent of Jira's toggle). A connect, a
-  lost connection and a product's toggle reach live sessions as
+  `remoteTools.ts` maps the products, `jira`, `slack`, `confluence` and
+  `github`, each to its Settings toggle (`jira.enabled`, `slack.enabled`,
+  `confluence.enabled`, `github.enabled`); any other prefix is dropped. A
+  product with a read-name list (`PRODUCT_READS`) accepts only those names:
+  Confluence accepts `confluence_search`, `confluence_get_page` and
+  `confluence_lookup` as reads, and GitHub the edge's eleven one-shot reads
+  (`github_list_repositories`, `github_search_repositories`,
+  `github_search_code`, `github_get_content`, `github_search_issues`,
+  `github_get_issue`, `github_get_pull_request`, `github_org_activity`,
+  `github_list_actions_runs`, `github_get_actions_run`,
+  `github_get_actions_job_log`), so any later tool of theirs, notifications
+  included, stays out until a change admits it. Jira and Slack have no list.
+  Every name accepted in a boot stays in the catalog for that boot. Each product
+  has a deferred catalog group that replaces its local group: `gateway-jira`
+  replaces `jira` and is gated by `gatewayJira` (connected and Settings → Jira
+  enabled); `gateway-slack` replaces `slack` and is gated by `gatewaySlack`
+  (connected and Settings → Slack enabled); `gateway-confluence` replaces
+  `confluence` and is gated by `gatewayConfluence` (connected and Settings →
+  Confluence enabled, independent of Jira's toggle); `gateway-github` replaces
+  the four local read groups `github-repositories`, `github-code`,
+  `github-collaboration` and `github-activity` and is gated by `gatewayGithub`
+  (connected and Settings → GitHub enabled; no PAT needed). In client mode
+  `github-ci` keeps only `github_watch_pull_request_checks` and
+  `github_get_ref_checks`, which run here, on `github.api` for a covered
+  repository ("GitHub API forwarding"); `github_list_notifications` is not
+  offered (D3). Known gap until the gateway also holds the user's PAT (planned
+  follow-up, Task-1440 PR6b): a private repository outside the GitHub App's
+  selection is unreachable in client mode, by these tools and by clone. A
+  connect, a lost connection and a product's toggle reach live sessions as
   `tools/list_changed` and pi's gate command. The read tools are
   `sideEffects: "none"`, so Plan keeps them, and a remote name equal to another
   tool of the persona is left out. Before every call the tool checks the
@@ -3122,8 +3137,8 @@ plus `jira_search_issues` and `jira_lookup` (Task-1439), three Confluence read
 tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
 (Task-1439), one Confluence file tool, `confluence_download_attachment`
 (Task-1441), four Slack read tools: `slack_search`, `slack_conversation_read`,
-`slack_thread_read` and `slack_unread` (Task-1454), and one Jira write tool,
-`jira_mutate_issue` (Task-1463).
+`slack_thread_read` and `slack_unread` (Task-1454), eleven GitHub read tools
+(Task-1449, below), and one Jira write tool, `jira_mutate_issue` (Task-1463).
 
 - **Host** (`gatewayTools/`, loaded only by the edge's composition
   `gatewayEdge.ts`, which both edge entries run): one module per tool
@@ -3386,6 +3401,31 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   otherwise "Slack refused `<method>`.", "Slack answered HTTP `<status>`." or
   "Slack's answer could not be read." As for Jira (D5), a result over 60,000
   characters answers `result_too_large`.
+- **GitHub reads** (Task-1449). `github_list_repositories`,
+  `github_search_repositories`, `github_search_code`, `github_get_content`,
+  `github_search_issues`, `github_get_issue`, `github_get_pull_request`,
+  `github_org_activity`, `github_list_actions_runs`, `github_get_actions_run`
+  and `github_get_actions_job_log` (`gatewayTools/githubReads.ts`, action key
+  `github:read`) run the local tools' read core (`githubRead*.ts`) with their
+  schema and description objects (`githubReadSchemas.ts`), as the calling user
+  with the vault's GitHub access view
+  `{kind: "github-oauth", login, accessToken}` (Task-1448), decoded as the push
+  route does. Each call uses a stateless client config: no ETag, rate entry or
+  login is kept for the token, it goes as `Authorization: Bearer` only to
+  `https://api.github.com`, a redirect is followed only within that origin, and
+  a job log's or a file's storage redirect, and every hop after it, is fetched
+  without it. Where the edge differs: `github_search_issues` refuses a query
+  that names no type (`is:issue` or `is:pr`, D7) before the vault is read; a
+  bare repository name is refused (no default owner); `github_org_activity`
+  needs `org`, reads the day in `timeZone` (UTC unless given) and uses the
+  view's login; a binary file answers status `binary` with its metadata, never
+  its bytes. Failures are fixed texts, answered `tool_error`, by class and HTTP
+  status only (401 is the reconnect text; 403 and 429, 404 and 410, other 4xx,
+  and the rest each have one), never GitHub's status line, body or URL. Result
+  limits: 450,000 characters for `github_get_content` and
+  `github_get_pull_request`, 250,000 for `github_get_issue` and the job log,
+  150,000 for the lists, org activity and a run, 60,000 for the searches. Not on
+  the edge: notifications, ref checks and the checks watch.
 - **`/mcp`** on the model port, reached by a harness through the box's relay at
   `http://127.0.0.1:<relay port>/mcp`: stateless Streamable HTTP with JSON
   responses, one fresh SDK server and transport per POST. The gate needs the
@@ -4183,6 +4223,21 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   answer's login, and so are the viewer's teams (an answer under another login
   is not kept). Timers are unref'd and stop, with any running read aborted, when
   the link closes.
+
+  Ref checks (Task-1449, PD2): `github_get_ref_checks` joins the watch on a
+  covered repository, with no new allowlist entry. The checks paths take only a
+  40-hex commit id, so on every read (each poll of a wait or background run) a
+  ref is resolved first: a commit id is lowercased and used as is; anything else
+  goes as one `graphql.query`,
+  `repository(owner, name) { object(expression: ref) }` with inline fragments
+  for `Commit { oid }` and `Tag { target { … on Commit { oid } } }`. A commit
+  gives its oid, an annotated tag pointing at a commit gives the target's; a
+  missing object, a tag of a tag, a tree or a blob is refused with "That ref
+  does not name a commit in this repository." Then `checks.runs` and
+  `checks.status` run on that oid. Resolving per read lets a branch wait follow
+  new pushes; the payload keeps the caller's ref. A ref with no checks answers
+  `neutral` with total 0, as on the PAT. The route is chosen once per call; an
+  uncovered repository keeps the PAT, read per poll, or the Settings hint.
 
   Accepted exposure (P5-D4, as D-4): any process that can open the relay's
   socket, that is Pandeck's account and its agents (M17), can call `github.api`.

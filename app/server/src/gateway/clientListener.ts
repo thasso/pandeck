@@ -792,7 +792,7 @@ export async function startClientListener(
   const vaultCredential =
     (client: GatewayClient) =>
     (
-      integration: "atlassian" | "slack",
+      integration: "atlassian" | "slack" | "github",
       signal: AbortSignal,
     ): Promise<CredentialOutcome> =>
       deps.vault

@@ -356,12 +356,14 @@ executor, Workflow code delivery (CI observation, pull request detail and mark
 ready), the Pull Requests view and inventory with their merge and checkout, card
 actions and the card watcher, push links, the PR workflow, the merge path,
 managed delivery targets, worktree hosting, `github_watch_pull_request_checks`,
-and the Task inspector's linked GitHub issues and ticket search. The other
-`github_*` tools keep the PAT. Only `api.github.com` is reached and no redirect
-is followed, so a covered repository's remote must name its current name. Every
-write there is the user's own, the merge's REST ref delete and the close's
-GraphQL `updateRefs` delete included; a merge is always `direct_merge`, never a
-rules bypass.
+`github_get_ref_checks` (its ref resolved to a commit on every read, Task-1449),
+and the Task inspector's linked GitHub issues and ticket search. The one-shot
+GitHub read tools run on the gateway edge for every repository instead
+(`docs/github.md`, "Client mode"); the GitHub write tools keep the PAT. Through
+`github.api` only `api.github.com` is reached and no redirect is followed, so a
+covered repository's remote must name its current name. Every write there is the
+user's own, the merge's REST ref delete and the close's GraphQL `updateRefs`
+delete included; a merge is always `direct_merge`, never a rules bypass.
 
 GitHub ticket search is typed in every mode: per config group (covered
 repositories on the gateway, the others on the PAT, in one search) it asks
@@ -1654,6 +1656,21 @@ The client also records each token's CORE REST budget from
 answers carry budgets of their own and are skipped — keeping the lowest
 remainder per window, since parallel reads answer out of order. The GitHub
 provider exposes it as `rateLimit()`.
+
+A stateless token config (`stateless: true`, the gateway edge's per-call user
+token) is the exception: no ETag, rate entry or login is read or kept for it,
+its principal is `"stateless"`, it is sent only to `https://api.github.com`, and
+it is fetched with `redirect: "manual"`, following a GET redirect by code only
+within that origin (at most three hops; anything else is a
+`GithubOriginRefusal`); each `Location` resolves against the URL of the answer
+that carried it. A file's `download_url` is fetched for every caller by
+`fetchRedirectedWithoutCredential`: no credential and no copied header on any
+hop, `https:` only, at most three hops. A job log
+(`githubFetchRedirectedOffApi`) follows its redirects the same way, except that
+a hop within the API request's own origin (a renamed or transferred repository)
+keeps the token; the first hop to any other origin drops it, and every later hop
+stays credential-free, even back on the API. A non-2xx answer throws
+`GithubHttpError`, which carries the status.
 
 `headRefName` matches same-named branches on every fork, so a full page that
 holds fork pull requests cannot prove ours absent: that branch falls back to the

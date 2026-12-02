@@ -1,0 +1,2 @@
+GET https://api.github.com/user/repos?per_page=3&affiliation=owner%2Ccollaborator%2Corganization_member&visibility=all&sort=pushed&direction=desc accept=application/vnd.github+json auth=token
+GET https://api.github.com/user/repos?per_page=3&page=2 accept=application/vnd.github+json auth=token

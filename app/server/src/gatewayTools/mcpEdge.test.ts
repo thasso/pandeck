@@ -10,6 +10,10 @@
  * by an edge on that vault's link for an MCP call that reaches the stubbed
  * Jira with Bearer on the fixed API base; a refused refresh becomes the
  * fixed reconnect text and the status problem `rejected`.
+ *
+ * And GitHub records (Task-1449): connected in a vault process against the
+ * loopback GitHub fake, read per call by the edge for each user's
+ * `github_get_issue` on `/mcp`, with Bearer to `api.github.com` only.
  */
 import assert from "node:assert/strict";
 import {
@@ -72,6 +76,15 @@ import {
   slackJson,
   startSlackFake,
 } from "../test/slackFake.ts";
+import {
+  FAKE_GITHUB_CODE,
+  FAKE_GITHUB_OTHER,
+  FAKE_GITHUB_REDIRECT,
+  FAKE_GITHUB_USER,
+  fakeGithubApp,
+  startGithubFake,
+} from "../test/githubFake.ts";
+import { GITHUB_SEARCH_TYPE_REFUSAL } from "../githubRead.ts";
 import { clearSlackMetadataCaches } from "../slackRead.ts";
 import { createEdgeTools } from "./index.ts";
 
@@ -366,12 +379,12 @@ async function twoUsers(deadlineMs?: number) {
   return { e, a1, a2, b1, tokens, linkA, linkB };
 }
 
-test("the relay lists Jira's, Confluence's and Slack's read tools as read-only, with their schemas whole, and runs jira_lookup", async () => {
+test("the relay lists Jira's, Confluence's, Slack's and GitHub's read tools as read-only, with their schemas whole, and runs jira_lookup", async () => {
   const { a1, tokens } = await twoUsers();
   const client = await mcpClient(a1.url, tokens.a1);
   const { tools } = await client.listTools();
   // The download is listed with its `/mcp` form (Task-1441 P7b).
-  assert.equal(tools.length, 13);
+  assert.equal(tools.length, 24);
   // Every tool but the write tools (Task-1463) is read-only.
   const writes = new Set(["jira_mutate_issue", "confluence_mutate_page"]);
   for (const tool of tools)
@@ -442,6 +455,17 @@ test("an SDK client lists and calls jira_get_issue through the relay, with its o
       "slack_conversation_read",
       "slack_thread_read",
       "slack_unread",
+      "github_list_repositories",
+      "github_search_repositories",
+      "github_search_code",
+      "github_get_content",
+      "github_search_issues",
+      "github_get_issue",
+      "github_get_pull_request",
+      "github_org_activity",
+      "github_list_actions_runs",
+      "github_get_actions_run",
+      "github_get_actions_job_log",
       "jira_mutate_issue",
       "confluence_mutate_page",
     ],
@@ -1278,6 +1302,201 @@ test("Slack records connected in a vault process reach slack.com/api as each use
   for (const file of files(e.stateDir)) {
     const text = readFileSync(file, "utf8");
     for (const secret of [SENTINEL, A_ACCESS, B_ACCESS])
+      assert.ok(!text.includes(secret), `${file} holds ${secret}`);
+  }
+});
+
+test("GitHub records connected in a vault process reach api.github.com as each user through /mcp, and D7 sends nothing", async () => {
+  const github = await startGithubFake();
+  open.push({ close: () => github.close() });
+  const vaultId = selfSignedIdentity("pandeck-gateway-vault", "server", [
+    "localhost",
+    "127.0.0.1",
+  ]);
+  const edgeId = selfSignedIdentity("pandeck-gateway-edge", "client");
+  const vaultLines: string[] = [];
+  const vaultDir = mkdtempSync(join(relayRoot, "vault-"));
+  const app = fakeGithubApp();
+  const vault = await startVaultServer({
+    stateDir: vaultDir,
+    port: 0,
+    tls: {
+      keyPem: vaultId.keyPem,
+      certPem: vaultId.certPem,
+      peerCertPem: edgeId.certPem,
+    },
+    controlSocket: join(vaultDir, "control.sock"),
+    log: (line) => vaultLines.push(line),
+    integrationClients: { github: app.client },
+    githubEndpoint: github.endpoint,
+  });
+  open.push(vault);
+  const link = {
+    host: "127.0.0.1",
+    port: vault.port,
+    tls: {
+      keyPem: edgeId.keyPem,
+      certPem: edgeId.certPem,
+      peerCertPem: vaultId.certPem,
+    },
+  };
+  // The code goes in over the vault link, as the gateway page's connect
+  // sends it; A as one GitHub user, B as another.
+  const connector = createRemoteVault(link, {
+    profiles: () => [],
+    liveLeases: () => [],
+    report: () => {},
+    log: () => {},
+  });
+  for (let i = 0; i < 200 && !connector.connected(); i++) await delay(25);
+  for (const [userId, as] of [
+    ["A", FAKE_GITHUB_USER],
+    ["B", FAKE_GITHUB_OTHER],
+  ] as const) {
+    github.identity = as;
+    assert.deepEqual(
+      await connector.integrationConnect(userId, "github", {
+        code: FAKE_GITHUB_CODE,
+        redirectUri: FAKE_GITHUB_REDIRECT,
+      }),
+      { ok: true, login: as.login },
+    );
+  }
+  connector.close();
+  const [A_ACCESS, B_ACCESS] = github.issuedAccess;
+  assert.ok(A_ACCESS && B_ACCESS && A_ACCESS !== B_ACCESS);
+
+  const e = await edgeWith({ vault: link });
+  const a1 = await e.relay("A");
+  const b1 = await e.relay("B");
+  const registry = e.gateway.clients!.registry;
+  const clientA = await mcpClient(a1.url, registry.setMcpToken(a1.clientId));
+  const clientB = await mcpClient(b1.url, registry.setMcpToken(b1.clientId));
+  onIssue = (url) =>
+    Promise.resolve(
+      url.origin === "https://api.github.com" &&
+        url.pathname === "/repos/acme/app/issues/8"
+        ? new Response(
+            JSON.stringify({
+              number: 8,
+              title: "Widget crashes",
+              state: "open",
+              html_url: "https://github.com/acme/app/issues/8",
+              user: { login: "alice" },
+              body: "",
+            }),
+          )
+        : new Response("{}", { status: 404 }),
+    );
+
+  const listed = await clientA.listTools();
+  const getIssue = listed.tools.find(
+    (tool) => tool.name === "github_get_issue",
+  );
+  assert.ok(getIssue);
+  assert.equal(getIssue.annotations?.readOnlyHint, true);
+  assert.deepEqual(getIssue.inputSchema.required, ["repo", "number"]);
+
+  // The edge's vault link comes up after the edge: the first calls may
+  // find the vault not yet answering.
+  const get = (client: Client) =>
+    client.callTool({
+      name: "github_get_issue",
+      arguments: { repo: "acme/app", number: 8 },
+    });
+  let a = await get(clientA);
+  for (let i = 0; i < 200 && a.isError; i++) {
+    assert.equal(textOf(a), "The vault did not answer; try again.");
+    await delay(25);
+    a = await get(clientA);
+  }
+  assert.equal(a.isError, undefined, textOf(a));
+  assert.equal(
+    (JSON.parse(textOf(a)) as { issue: { title: string } }).issue.title,
+    "Widget crashes",
+  );
+  assert.equal(
+    `${outbound.at(-1)!.url.origin}${outbound.at(-1)!.url.pathname}`,
+    "https://api.github.com/repos/acme/app/issues/8",
+  );
+  assert.equal(outbound.at(-1)!.auth, `Bearer ${A_ACCESS}`);
+
+  const b = await get(clientB);
+  assert.equal(b.isError, undefined, textOf(b));
+  assert.equal(outbound.at(-1)!.auth, `Bearer ${B_ACCESS}`);
+
+  // A forged userId selects nothing (V2h). In the client link's
+  // `tools.call` payload it is ignored: B's call goes out with B's own
+  // token. In the /mcp arguments it is an unknown property, refused before
+  // the vault and any request.
+  outbound = [];
+  const linkB = await clientLink(b1.relay);
+  const forgedLink = await linkB.tool({
+    name: "github_get_issue",
+    args: { repo: "acme/app", number: 8 },
+    userId: "A",
+  });
+  assert.equal(forgedLink.ok, true, JSON.stringify(forgedLink));
+  assert.deepEqual(
+    outbound.map((seen) => [seen.url.pathname, seen.auth]),
+    [["/repos/acme/app/issues/8", `Bearer ${B_ACCESS}`]],
+  );
+  const readsBeforeForged = e.seams.signals.length;
+  const forgedArgs = await clientB.callTool({
+    name: "github_get_issue",
+    arguments: { repo: "acme/app", number: 8, userId: "A" },
+  });
+  assert.equal(forgedArgs.isError, true);
+  assert.equal(
+    textOf(forgedArgs),
+    "Invalid arguments: an unknown property was given.",
+  );
+  assert.equal(e.seams.signals.length, readsBeforeForged);
+  assert.equal(outbound.length, 1);
+
+  // D7: refused on /mcp with its text, before the vault and any request.
+  outbound = [];
+  const reads = e.seams.signals.length;
+  const untyped = await clientA.callTool({
+    name: "github_search_issues",
+    arguments: { q: "repo:acme/app widget" },
+  });
+  assert.equal(untyped.isError, true);
+  assert.equal(textOf(untyped), GITHUB_SEARCH_TYPE_REFUSAL);
+  assert.equal(e.seams.signals.length, reads);
+  assert.equal(outbound.length, 0);
+
+  // GitHub's error body with the token in it never reaches an answer.
+  onIssue = () =>
+    Promise.resolve(
+      new Response(JSON.stringify({ message: `bad ${A_ACCESS}` }), {
+        status: 403,
+      }),
+    );
+  const refused = await get(clientA);
+  assert.equal(refused.isError, true);
+  assert.equal(
+    textOf(refused),
+    "GitHub refused the request: permission, SSO or rate limit.",
+  );
+
+  const seen = [
+    ...e.lines,
+    ...vaultLines,
+    JSON.stringify([a, b, untyped, refused]),
+  ].join("\n");
+  for (const secret of [A_ACCESS, B_ACCESS])
+    assert.ok(!seen.includes(secret), secret);
+  assert.doesNotMatch(seen, /fake-gh-refresh/);
+  assert.ok(!seen.includes(app.client.clientSecret));
+  const files = (dir: string): string[] =>
+    readdirSync(dir).flatMap((name) => {
+      const path = join(dir, name);
+      return statSync(path).isDirectory() ? files(path) : [path];
+    });
+  for (const file of files(e.stateDir)) {
+    const text = readFileSync(file, "utf8");
+    for (const secret of [A_ACCESS, B_ACCESS])
       assert.ok(!text.includes(secret), `${file} holds ${secret}`);
   }
 });

@@ -77,7 +77,7 @@ test("every edge tool's descriptor is within the client's bounds", () => {
     // The prefix names the product Pandeck maps the tool to.
     assert.match(
       tool.actionKey,
-      /^(jira|slack|confluence):[a-z_]{1,32}$/,
+      /^(jira|slack|confluence|github):[a-z_]{1,32}$/,
       tool.name,
     );
   }
@@ -99,6 +99,17 @@ test("the edge's tools offer the host's listing", () => {
       "slack_conversation_read",
       "slack_thread_read",
       "slack_unread",
+      "github_list_repositories",
+      "github_search_repositories",
+      "github_search_code",
+      "github_get_content",
+      "github_search_issues",
+      "github_get_issue",
+      "github_get_pull_request",
+      "github_org_activity",
+      "github_list_actions_runs",
+      "github_get_actions_run",
+      "github_get_actions_job_log",
       "jira_mutate_issue",
       "confluence_mutate_page",
     ],

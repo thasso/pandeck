@@ -1,0 +1,1 @@
+GET https://api.github.com/repos/acme/app/actions/jobs/94/logs accept=- auth=token

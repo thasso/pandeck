@@ -678,9 +678,11 @@ test("the gateway's edge reaches the vault only through its port", () => {
 });
 
 /**
- * The edge's tools (Task-1397, Task-1439, Task-1454, Task-1463): beyond
- * `node:`, themselves and the MCP SDK, only the shared Jira client, the shared
- * Jira, Confluence and Slack read modules, the shared Jira mutation core
+ * The edge's tools (Task-1397, Task-1439, Task-1449, Task-1454, Task-1463):
+ * beyond `node:`, themselves and the MCP SDK, only the shared Jira client, the
+ * shared Jira, Confluence and Slack read modules, the shared GitHub client and
+ * GitHub read core (its stateless config, the review-thread leaf, the search
+ * type rule and the check-status leaf), the shared Jira mutation core
  * (prepare, apply, rank, sprint, permissions and their typed errors), the
  * shared Confluence mutation core (prepare, apply, attachment change and their
  * typed errors) and their helpers, the applies' import-free write hooks
@@ -709,6 +711,15 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "confluenceMutationErrors.ts",
   "confluenceMutationResult.ts",
   "confluenceRead.ts",
+  "gitCheckStatus.ts",
+  "githubClient.ts",
+  "githubRead.ts",
+  "githubReadActions.ts",
+  "githubReadActivity.ts",
+  "githubReadContent.ts",
+  "githubReadSchemas.ts",
+  "githubReviewThreads.ts",
+  "githubSearchType.ts",
   "httpRetry.ts",
   "jiraClient.ts",
   "jiraFields.ts",

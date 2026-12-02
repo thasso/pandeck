@@ -16,11 +16,19 @@ import {
  */
 export type GithubApiConfig = GithubTokenConfig | GithubGatewayConfig;
 
-/** A token this server holds: the Settings PAT. */
+/** A token this server holds: the Settings PAT, or the edge's user token. */
 export interface GithubTokenConfig {
   token: string;
   /** API root, e.g. https://api.github.com (fixed for github.com). */
   apiBaseUrl: string;
+  /**
+   * A token read for one call (the gateway edge's, Task-1449): no module
+   * state reads or keeps anything keyed by it (no ETag, no rate entry, no
+   * login), its principal is {@link STATELESS_PRINCIPAL}, it is sent only to
+   * {@link GITHUB_API_BASE}, and a redirect is followed only within that
+   * origin ({@link GithubOriginRefusal}).
+   */
+  stateless?: true;
 }
 
 /** Requests forwarded by the gateway (`github.api`, gateway client 1.6). */
@@ -67,9 +75,59 @@ export interface GithubGatewayTransport {
  * logins never share an entry.
  */
 export function githubPrincipal(config: GithubApiConfig): string {
-  return "token" in config
-    ? config.token
-    : gatewayPrincipal(config.gateway.login);
+  if (!("token" in config)) return gatewayPrincipal(config.gateway.login);
+  return config.stateless ? STATELESS_PRINCIPAL : config.token;
+}
+
+/** The principal of every stateless config: never its token. */
+const STATELESS_PRINCIPAL = "stateless";
+
+/** Redirects a stateless request follows within the API's origin. */
+const MAX_REDIRECT_HOPS = 3;
+const REDIRECT_STATUSES = new Set([301, 302, 307, 308]);
+
+/**
+ * GitHub answered outside the 2xx range (and the caller did not accept the
+ * status). The message is the client's own, as before; callers that must
+ * not pass GitHub's text on key their answer by {@link status} only.
+ */
+export class GithubHttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "GithubHttpError";
+    this.status = status;
+  }
+}
+
+/**
+ * A GraphQL answer with `errors`, or without `data`. The message is the
+ * client's own, as before, and carries GitHub's error texts; callers that
+ * must not pass them on key their answer by the class only.
+ */
+export class GithubGraphqlError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GithubGraphqlError";
+  }
+}
+
+/**
+ * A request a stateless config, or a credential-free download, refuses to
+ * send: a URL off the allowed origin, or a redirect it does not follow.
+ * Fixed texts; never a URL.
+ */
+export class GithubOriginRefusal extends Error {
+  readonly kind: "url" | "redirect";
+  constructor(kind: "url" | "redirect") {
+    super(
+      kind === "url"
+        ? "The GitHub client sends this token only to https://api.github.com."
+        : "GitHub answered with a redirect that is not followed.",
+    );
+    this.name = "GithubOriginRefusal";
+    this.kind = kind;
+  }
 }
 
 function gatewayPrincipal(login: string | null): string {
@@ -121,6 +179,7 @@ const rateLimits = new Map<string, { remaining: number; resetAt: number }>();
 export function githubRateLimit(
   config: GithubApiConfig,
 ): { remaining: number; resetAt: number } | null {
+  if (isStateless(config)) return null;
   const entry = rateLimits.get(githubPrincipal(config));
   if (!entry) return null;
   // A window that has reset is a full budget again, not the stale remainder.
@@ -147,18 +206,25 @@ export async function githubRequest<T>(
   if ("token" in config && !config.token) {
     throw new Error("Missing GitHub token. Configure it in Settings → GitHub.");
   }
+  const stateless = isStateless(config);
   const base = config.apiBaseUrl.replace(/\/$/, "");
+  if (stateless && base !== GITHUB_API_BASE)
+    throw new GithubOriginRefusal("url");
   const url = new URL(
     path.startsWith("http")
       ? path
       : `${base}${path.startsWith("/") ? "" : "/"}${path}`,
   );
+  if (stateless && url.origin !== GITHUB_API_BASE)
+    throw new GithubOriginRefusal("url");
   for (const [key, value] of Object.entries(options.query ?? {})) {
     if (value !== undefined) url.searchParams.set(key, String(value));
   }
   const accept = options.accept ?? DEFAULT_ACCEPT;
   const cacheKeyOf = (principal: string): string | null =>
-    method === "GET" ? `${principal}\n${accept}\n${url.href}` : null;
+    method === "GET" && !stateless
+      ? `${principal}\n${accept}\n${url.href}`
+      : null;
   const sent =
     "token" in config
       ? await sendWithToken(config, method, url, accept, cacheKeyOf, options)
@@ -176,7 +242,7 @@ export async function githubRequest<T>(
   const cached = sent.cached;
   const rateRemaining = numberOrNull(header("x-ratelimit-remaining"));
   const rateReset = numberOrNull(header("x-ratelimit-reset"));
-  if (rateRemaining !== null && rateReset !== null)
+  if (!stateless && rateRemaining !== null && rateReset !== null)
     recordCoreRateLimit(
       principal,
       header("x-ratelimit-resource") ??
@@ -196,7 +262,8 @@ export async function githubRequest<T>(
     ({ text, link } = cached);
     scopes ??= cached.scopes;
   } else if (!ok && !options.acceptStatuses?.includes(status)) {
-    throw new Error(
+    throw new GithubHttpError(
+      status,
       `GitHub API returned HTTP ${status} for ${method} ${url.pathname}: ${text.slice(0, 400)}`,
     );
   } else if (cacheKey && ok) {
@@ -252,32 +319,161 @@ async function sendWithToken(
   cacheKeyOf: (principal: string) => string | null,
   options: RequestOptions,
 ): Promise<SentRequest> {
-  const cacheKey = cacheKeyOf(config.token);
+  const principal = githubPrincipal(config);
+  const cacheKey = cacheKeyOf(principal);
   const cached = cacheKey ? conditionalCache.get(cacheKey) : undefined;
-  const res = await fetch(url, {
-    method,
-    headers: {
-      Authorization: `Bearer ${config.token}`,
-      Accept: accept,
-      "X-GitHub-Api-Version": GITHUB_API_VERSION,
-      "User-Agent": "personal-assistant",
-      ...(cached ? { "If-None-Match": cached.etag } : {}),
-      ...(options.body === undefined
-        ? {}
-        : { "Content-Type": "application/json" }),
-    },
-    ...(!(options.body === undefined)
-      ? { body: JSON.stringify(options.body) }
-      : {}),
-    ...(options.signal !== undefined ? { signal: options.signal } : {}),
-  });
+  const send = (target: URL) =>
+    fetch(target, {
+      method,
+      headers: {
+        Authorization: `Bearer ${config.token}`,
+        Accept: accept,
+        "X-GitHub-Api-Version": GITHUB_API_VERSION,
+        "User-Agent": "personal-assistant",
+        ...(cached ? { "If-None-Match": cached.etag } : {}),
+        ...(options.body === undefined
+          ? {}
+          : { "Content-Type": "application/json" }),
+      },
+      ...(!(options.body === undefined)
+        ? { body: JSON.stringify(options.body) }
+        : {}),
+      ...(config.stateless ? { redirect: "manual" as const } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
+  let current = url;
+  let res = await send(current);
+  // Stateless: a redirect is followed here, by code, and only within the
+  // API's origin; the token never goes anywhere else (Task-1449). Each
+  // `Location` resolves against the URL of the answer that carried it.
+  for (let hops = 0; config.stateless && REDIRECT_STATUSES.has(res.status);) {
+    const location = res.headers.get("location");
+    await res.body?.cancel();
+    const target = location !== null ? redirectTarget(location, current) : null;
+    if (
+      !target ||
+      target.origin !== GITHUB_API_BASE ||
+      method !== "GET" ||
+      ++hops > MAX_REDIRECT_HOPS
+    )
+      throw new GithubOriginRefusal("redirect");
+    current = target;
+    res = await send(current);
+  }
   return {
     status: res.status,
     header: (name) => res.headers.get(name),
     text: await res.text(),
-    principal: config.token,
+    principal,
     cached,
   };
+}
+
+function isStateless(config: GithubApiConfig): boolean {
+  return "token" in config && config.stateless === true;
+}
+
+/** A redirect's `Location` against the URL it answered; null if unparsable. */
+function redirectTarget(location: string, base: URL): URL | null {
+  try {
+    return new URL(location, base);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * GET an API `path` whose answer is a redirect to pre-signed storage (a job
+ * log), with no Accept, no ETag and no rate record. Redirects are followed by
+ * code under `redirect: "manual"`: at most {@link MAX_REDIRECT_HOPS}, each to
+ * an `https:` URL. A hop within the API request's own origin (a renamed or
+ * transferred repository) keeps the token; the first hop to any other origin
+ * drops it, and every later hop stays credential-free even back on the API
+ * (Task-1449). A stateless config is held to {@link GITHUB_API_BASE} as in
+ * {@link githubRequest}. Refusals never name a URL. The answer is returned
+ * unread, whatever its status.
+ */
+export async function githubFetchRedirectedOffApi(
+  config: GithubTokenConfig,
+  path: string,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const base = config.apiBaseUrl.replace(/\/$/, "");
+  if (config.stateless && base !== GITHUB_API_BASE)
+    throw new GithubOriginRefusal("url");
+  const url = new URL(`${base}${path}`);
+  if (config.stateless && url.origin !== GITHUB_API_BASE)
+    throw new GithubOriginRefusal("url");
+  const apiOrigin = url.origin;
+  let target: URL = url;
+  let credentialed = true;
+  for (let hops = 0; ; hops++) {
+    const res: Response = await fetch(target, {
+      headers: credentialed
+        ? {
+            Authorization: `Bearer ${config.token}`,
+            "User-Agent": "personal-assistant",
+            "X-GitHub-Api-Version": GITHUB_API_VERSION,
+          }
+        : { "User-Agent": "personal-assistant" },
+      redirect: "manual",
+      ...(signal !== undefined ? { signal } : {}),
+    });
+    if (!REDIRECT_STATUSES.has(res.status)) return res;
+    const location = res.headers.get("location");
+    await res.body?.cancel();
+    const next = location !== null ? redirectTarget(location, target) : null;
+    if (!next || next.protocol !== "https:" || hops >= MAX_REDIRECT_HOPS)
+      throw new GithubOriginRefusal("redirect");
+    credentialed &&= next.origin === apiOrigin;
+    target = next;
+  }
+}
+
+/**
+ * Fetch `url` with no credential and no header copied from anywhere, under
+ * `redirect: "manual"`, following at most {@link MAX_REDIRECT_HOPS}
+ * redirects by code; every URL it requests must be `https:`. For pre-signed
+ * storage URLs: a job log's blob, a file's `download_url` (Task-1449). Logs
+ * nothing, and its refusals never name a URL. A body of a redirect it
+ * follows is discarded.
+ */
+export async function fetchRedirectedWithoutCredential(
+  url: string,
+  signal?: AbortSignal,
+  hopsLeft: number = MAX_REDIRECT_HOPS,
+): Promise<Response> {
+  let target = redirectTarget(url, new URL(GITHUB_API_BASE));
+  for (let hops = 0; ; hops++) {
+    if (!target || target.protocol !== "https:")
+      throw new GithubOriginRefusal("redirect");
+    const res = await fetch(target, {
+      headers: { "User-Agent": "personal-assistant" },
+      redirect: "manual",
+      ...(signal !== undefined ? { signal } : {}),
+    });
+    if (!REDIRECT_STATUSES.has(res.status)) return res;
+    const location = res.headers.get("location");
+    await res.body?.cancel();
+    if (location === null || hops >= hopsLeft)
+      throw new GithubOriginRefusal("redirect");
+    target = redirectTarget(location, target);
+  }
+}
+
+/**
+ * Whether any of this module's state (the ETag cache, the rate map, the
+ * cached login) holds `text`: the custody tests' inspector for a stateless
+ * token (Task-1449 V1b).
+ */
+export function githubClientStateHolds(text: string): boolean {
+  for (const [key, entry] of conditionalCache)
+    if (key.includes(text) || JSON.stringify(entry).includes(text)) return true;
+  for (const key of rateLimits.keys()) if (key.includes(text)) return true;
+  return (
+    cachedLogin !== null &&
+    (cachedLogin.token.includes(text) || cachedLogin.login.includes(text))
+  );
 }
 
 /**
@@ -385,7 +581,7 @@ export async function resolveAuthenticatedLogin(
   config: GithubTokenConfig,
   signal?: AbortSignal,
 ): Promise<string | null> {
-  if (cachedLogin && cachedLogin.token === config.token)
+  if (!config.stateless && cachedLogin && cachedLogin.token === config.token)
     return cachedLogin.login;
   try {
     const res = await githubRequest<{ login?: string }>(
@@ -395,7 +591,8 @@ export async function resolveAuthenticatedLogin(
       { ...(signal !== undefined ? { signal } : {}) },
     );
     const login = typeof res.data?.login === "string" ? res.data.login : null;
-    if (login) cachedLogin = { token: config.token, login };
+    if (login && !config.stateless)
+      cachedLogin = { token: config.token, login };
     return login;
   } catch {
     return null;
@@ -449,7 +646,7 @@ export async function githubGraphql<T>(
     ...(signal !== undefined ? { signal } : {}),
   });
   if (Array.isArray(res.data.errors) && res.data.errors.length > 0)
-    throw new Error(
+    throw new GithubGraphqlError(
       `GitHub GraphQL query failed: ${
         res.data.errors
           .map((item) => item?.message)
@@ -457,7 +654,8 @@ export async function githubGraphql<T>(
           .join("; ") || "unspecified error"
       }`,
     );
-  if (!res.data.data) throw new Error("GitHub GraphQL query returned no data.");
+  if (!res.data.data)
+    throw new GithubGraphqlError("GitHub GraphQL query returned no data.");
   return res.data.data;
 }
 

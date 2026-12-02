@@ -1,0 +1,2 @@
+GET https://api.github.com/repos/acme/app/pulls/44 accept=application/vnd.github+json auth=token
+POST https://api.github.com/graphql threads accept=application/vnd.github+json auth=token

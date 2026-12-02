@@ -46,6 +46,18 @@ import {
 } from "./githubClient.ts";
 import { DELETE_REF, MARK_READY } from "./githubGraphqlDocuments.ts";
 import {
+  CONVERSATION_THREADS,
+  GITHUB_THREADS_QUERY,
+  THREAD_COMMENTS,
+  boundedBody,
+  boundedHunk,
+  githubCommentOf,
+  githubReviewThreadsOf,
+  parsedTime,
+  type GithubConversationComment,
+  type GithubReviewThreadConnection,
+} from "./githubReviewThreads.ts";
+import {
   isFailedGitCheckStatus,
   isTerminalGitCheckStatus,
 } from "./gitCheckStatus.ts";
@@ -545,31 +557,11 @@ interface ProviderPullRequestConversation {
   threadsTotal?: number;
 }
 
-/** Per-section bounds for the conversation read. */
+/**
+ * Per-section bounds for the conversation read; the thread bounds and the
+ * body and hunk cuts live with the thread parse (`githubReviewThreads.ts`).
+ */
 const CONVERSATION_ENTRIES = 50;
-const CONVERSATION_THREADS = 50;
-const THREAD_COMMENTS = 20;
-/** One body's characters; a longer one is cut with a note. */
-const CONVERSATION_BODY_CHARS = 20_000;
-const DIFF_HUNK_CHARS = 600;
-
-function boundedBody(raw: unknown): string {
-  const text = typeof raw === "string" ? raw : "";
-  return text.length > CONVERSATION_BODY_CHARS
-    ? `${text.slice(0, CONVERSATION_BODY_CHARS)}\n\n_… cut here; the rest is on the provider._`
-    : text;
-}
-
-function parsedTime(raw: string | null | undefined): { createdAt?: number } {
-  const parsed = raw ? Date.parse(raw) || undefined : undefined;
-  return parsed !== undefined ? { createdAt: parsed } : {};
-}
-
-function boundedHunk(raw: unknown): { diffHunk?: string } {
-  return typeof raw === "string" && raw
-    ? { diffHunk: raw.slice(-DIFF_HUNK_CHARS) }
-    : {};
-}
 
 /**
  * A "commented" review with no body is only the envelope of inline comments,
@@ -591,14 +583,6 @@ function byCreatedAt(
 }
 
 /* ---------------------- GitHub conversation (GraphQL) ---------------------- */
-
-interface GithubConversationComment {
-  databaseId?: number | null;
-  author?: { login?: string } | null;
-  body?: string | null;
-  createdAt?: string | null;
-  url?: string | null;
-}
 
 interface GithubConversationPull {
   body?: string | null;
@@ -630,26 +614,7 @@ interface GithubConversationPull {
       | null
     >;
   };
-  reviewThreads?: {
-    totalCount?: number;
-    nodes?: Array<{
-      id?: string;
-      isResolved?: boolean;
-      isOutdated?: boolean;
-      path?: string | null;
-      line?: number | null;
-      originalLine?: number | null;
-      comments?: {
-        totalCount?: number;
-        nodes?: Array<
-          | (GithubConversationComment & {
-              diffHunk?: string | null;
-            })
-          | null
-        >;
-      };
-    } | null>;
-  };
+  reviewThreads?: GithubReviewThreadConnection;
 }
 
 /**
@@ -670,33 +635,12 @@ const GITHUB_CONVERSATION_QUERY = `query($owner: String!, $name: String!, $numbe
   }
 }`;
 
-const GITHUB_THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      reviewThreads(last: ${CONVERSATION_THREADS}) { totalCount nodes { id isResolved isOutdated path line originalLine comments(first: ${THREAD_COMMENTS}) { totalCount nodes { databaseId author { login } body createdAt url diffHunk } } } }
-    }
-  }
-}`;
-
 const GITHUB_VERDICT: Record<string, PullRequestReviewVerdict> = {
   APPROVED: "approved",
   CHANGES_REQUESTED: "changes-requested",
   COMMENTED: "commented",
   DISMISSED: "dismissed",
 };
-
-function githubCommentOf(
-  node: GithubConversationComment,
-  createdAt?: string | null,
-) {
-  return {
-    id: String(node.databaseId ?? ""),
-    ...(node.author?.login ? { author: node.author.login } : {}),
-    body: boundedBody(node.body),
-    ...parsedTime(createdAt ?? node.createdAt),
-    ...(node.url ? { url: node.url } : {}),
-  };
-}
 
 async function githubPullRequestConversation(
   config: GithubApiConfig,
@@ -732,29 +676,7 @@ async function githubPullRequestConversation(
     });
   }
   timeline.sort(byCreatedAt);
-  const threads: PullRequestReviewThread[] = [];
-  for (const node of pull.reviewThreads?.nodes ?? []) {
-    if (!node?.id) continue;
-    const comments = (node.comments?.nodes ?? []).filter(
-      (comment): comment is NonNullable<typeof comment> => comment !== null,
-    );
-    const line = node.line ?? node.originalLine ?? undefined;
-    threads.push({
-      id: node.id,
-      path: node.path ?? "",
-      ...(line ? { line } : {}),
-      ...(typeof node.isResolved === "boolean"
-        ? { resolved: node.isResolved }
-        : {}),
-      ...(node.isOutdated ? { outdated: true } : {}),
-      ...boundedHunk(comments[0]?.diffHunk),
-      ...(comments[0]?.url ? { url: comments[0].url } : {}),
-      comments: comments.map((comment) => githubCommentOf(comment)),
-      ...((node.comments?.totalCount ?? 0) > comments.length
-        ? { truncated: true }
-        : {}),
-    });
-  }
+  const { threads, threadsTotal } = githubReviewThreadsOf(pull.reviewThreads);
   const users: string[] = [];
   const teams: string[] = [];
   for (const request of pull.reviewRequests?.nodes ?? []) {
@@ -766,7 +688,6 @@ async function githubPullRequestConversation(
   }
   const entriesTotal =
     (pull.comments?.totalCount ?? 0) + (pull.reviews?.totalCount ?? 0);
-  const threadsTotal = pull.reviewThreads?.totalCount ?? threads.length;
   return {
     ...(pull.headRefOid ? { headSha: pull.headRefOid } : {}),
     body: boundedBody(pull.body),
@@ -783,7 +704,7 @@ async function githubPullRequestConversation(
       ? { timelineTruncated: entriesTotal > 0 }
       : {}),
     threads,
-    ...(threadsTotal > threads.length ? { threadsTotal } : {}),
+    ...(threadsTotal !== undefined ? { threadsTotal } : {}),
   };
 }
 

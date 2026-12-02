@@ -12,6 +12,7 @@ import {
   raceAbort,
   type AtlassianCredential,
 } from "./descriptor.ts";
+import { decodeGithubCredential, type GithubCredential } from "./github.ts";
 import { decodeSlackAccessView, type SlackAccessView } from "./slack.ts";
 
 /** Structurally `gateway/edgeTools.ts`'s; nothing here imports `gateway/`. */
@@ -25,7 +26,7 @@ export type CredentialOutcome =
 export interface CredentialSource {
   /** Asks the vault once; never rejects. */
   credential(
-    integration: "atlassian" | "slack",
+    integration: "atlassian" | "slack" | "github",
     signal: AbortSignal,
   ): Promise<CredentialOutcome>;
 }
@@ -37,7 +38,7 @@ export interface CredentialSource {
  */
 async function outcomeFor(
   source: CredentialSource,
-  integration: "atlassian" | "slack",
+  integration: "atlassian" | "slack" | "github",
   signal: AbortSignal,
 ): Promise<
   | { ok: true; credential: string }
@@ -100,4 +101,31 @@ export async function slackCredentialFor(
       "Slack is not connected for this user; connect it on the gateway's page.",
     );
   throw new ToolError(SLACK_REJECTED_TEXT);
+}
+
+/**
+ * GitHub's `rejected` text; the GitHub reads also answer it for a 401, a
+ * token GitHub no longer takes.
+ */
+export const GITHUB_REJECTED_TEXT =
+  "GitHub rejected the credential; reconnect GitHub on the gateway's page.";
+
+export async function githubCredentialFor(
+  source: CredentialSource,
+  signal: AbortSignal,
+): Promise<GithubCredential> {
+  const outcome = await outcomeFor(source, "github", signal);
+  if (outcome.ok) {
+    const credential = decodeGithubCredential(outcome.credential);
+    if (!credential)
+      throw new ToolError(
+        "The stored GitHub credential is invalid; reconnect GitHub on the gateway's page.",
+      );
+    return credential;
+  }
+  if ("absent" in outcome)
+    throw new ToolError(
+      "GitHub is not connected for this user; connect it on the gateway's page.",
+    );
+  throw new ToolError(GITHUB_REJECTED_TEXT);
 }

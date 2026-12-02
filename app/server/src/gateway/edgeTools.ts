@@ -22,7 +22,7 @@ interface McpCaller {
   clientId: string;
   /** Asks the vault on every call and keeps nothing; never rejects. */
   credential(
-    integration: "atlassian" | "slack",
+    integration: "atlassian" | "slack" | "github",
     signal: AbortSignal,
   ): Promise<CredentialOutcome>;
 }

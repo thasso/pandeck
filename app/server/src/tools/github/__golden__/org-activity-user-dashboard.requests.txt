@@ -1,0 +1,3 @@
+GET https://api.github.com/user accept=application/vnd.github+json auth=token
+GET https://api.github.com/users/alice/events/orgs/acme?per_page=100 accept=application/vnd.github+json auth=token
+GET https://api.github.com/users/alice/events/orgs/acme?per_page=100&page=2 accept=application/vnd.github+json auth=token

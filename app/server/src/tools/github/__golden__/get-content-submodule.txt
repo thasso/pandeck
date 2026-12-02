@@ -1,0 +1,1 @@
+{"repo":"acme/app","path":"vendor/lib","ref":"main","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/acme/lib/tree/aaaaaaa","type":"submodule","size":0,"submoduleGitUrl":"https://github.com/acme/lib.git"}

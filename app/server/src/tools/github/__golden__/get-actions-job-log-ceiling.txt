@@ -1,0 +1,1 @@
+{"repo":"acme/app","jobId":93,"returnedFrom":"start","truncated":true,"note":"Log exceeds the fetch ceiling; returned the beginning instead of the tail. Read a specific failed step or raise maxChars.","log":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}

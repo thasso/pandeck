@@ -1,0 +1,3 @@
+GET https://api.github.com/repos/acme/app/contents/docs/big.md accept=application/vnd.github+json auth=token
+GET https://objects.raw-storage.test/acme/app/big.md?sig=FAKE accept=- auth=none
+GET https://raw.githubusercontent.com/acme/app/main/docs/big.md?token=FAKE-RAW-QUERY-VALUE accept=- auth=none

@@ -35,6 +35,8 @@ export interface IntegrationToolGates {
   /** Client mode: the gateway is connected and Slack is turned on. */
   gatewaySlack: boolean;
   github: boolean;
+  /** Client mode: the gateway is connected and GitHub is turned on. */
+  gatewayGithub: boolean;
   /** Self-hosted Forgejo instance (enabled + a base URL configured). */
   forgejo: boolean;
   /** Raw Playwright MCP passthrough escape hatch (workshop/developer only). */
@@ -56,6 +58,7 @@ export function currentIntegrationToolGates(): IntegrationToolGates {
     slack: slack.enabled,
     gatewaySlack: remoteToolGate("slack"),
     github: getGithubSettings().enabled,
+    gatewayGithub: remoteToolGate("github"),
     forgejo: isForgejoConfigured(),
     browserRawMcp: getBrowserToolSettings().rawMcpEnabled,
     knowledgeBase: knowledgeBaseEnabled(),

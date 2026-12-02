@@ -18,6 +18,7 @@
  *   401/403 keep the fixed credential text; 5xx, network errors and timeouts
  *   stay fixed.
  */
+import type { GithubCredential } from "./github.ts";
 import type { SlackAccessView } from "./slack.ts";
 import type { AttachedUpload, UploadEntry } from "./uploads.ts";
 import type {
@@ -327,11 +328,22 @@ export type SlackToolDescriptor = ToolDescriptorBase & {
   ): Promise<unknown>;
 };
 
+/** A read run with the user's GitHub access view (Task-1449). */
+export type GithubToolDescriptor = ToolDescriptorBase & {
+  integration: "github";
+  /** Answers a JSON-serializable result; params passed the schema. */
+  execute(
+    params: Record<string, unknown>,
+    ctx: ToolContext<GithubCredential>,
+  ): Promise<unknown>;
+};
+
 /**
  * One edge tool. `integration` selects the credential its `execute` gets, so
  * the host's dispatch is typed per integration without casts.
  */
-export type ToolDescriptor = AtlassianToolDescriptor | SlackToolDescriptor;
+export type ToolDescriptor =
+  AtlassianToolDescriptor | SlackToolDescriptor | GithubToolDescriptor;
 
 /**
  * A failure whose fixed, edge-owned text the caller sees; `invalid_params`

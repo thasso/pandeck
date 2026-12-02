@@ -301,6 +301,28 @@ describe("github_org_activity", () => {
     ).toBe(true);
   });
 
+  test("names a non-HTTP dashboard failure in the fallback note, as before", async () => {
+    vi.mocked(getGithubToolConfig).mockReturnValue(config);
+    const failure = `socket hang up ${"x".repeat(100)}`;
+    globalThis.fetch = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/user")) return jsonResponse({ login: "alice" });
+      if (url.includes("/users/alice/events/orgs/other"))
+        throw new TypeError(failure);
+      if (url.includes("/orgs/other/events")) return jsonResponse([]);
+      throw new Error(`unexpected url ${url}`);
+    }) as unknown as typeof fetch;
+
+    const result = await githubOrgActivityTool.execute(
+      { org: "other", date: "2026-07-13" } as never,
+      {} as never,
+    );
+    // The local wording is byte-stable: the error's first 80 characters.
+    expect(parse(result).notes).toContain(
+      `Falling back to the org's PUBLIC events feed (${failure.slice(0, 80)}); private-repo activity is not included. This is usually sparse/stale.`,
+    );
+  });
+
   test("falls back to the default owner when org is omitted", async () => {
     vi.mocked(getGithubToolConfig).mockReturnValue(config);
     vi.mocked(getGithubDefaultOwner).mockReturnValue("acme");

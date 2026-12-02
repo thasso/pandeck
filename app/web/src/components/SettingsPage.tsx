@@ -3649,8 +3649,9 @@ function Context7Section({
 }
 
 /**
- * Client mode: which repositories use the gateway's GitHub connection rather
- * than the token (Task-1448), or that GitHub is not connected there.
+ * Client mode: which repositories' pull-request work uses the gateway's GitHub
+ * connection rather than the token (Task-1448), that the GitHub read tools use
+ * it for any repository (Task-1449), or that GitHub is not connected there.
  */
 function githubGatewayCoverageSentence(
   coverage: GithubGatewayCoverage[],
@@ -3665,7 +3666,7 @@ function githubGatewayCoverageSentence(
     owners.length === 1
       ? owners[0]
       : `${owners.slice(0, -1).join(", ")} and ${owners.at(-1)}`;
-  return `Pull requests, merges, CI watches and ticket search for ${scope} use the gateway's GitHub connection; the token below serves other repositories and the github_* tools.`;
+  return `Pull requests, merges, CI watches, ref checks and ticket search for ${scope} use the gateway's GitHub connection, as do the GitHub read tools for any repository; the token below serves pull-request work on other repositories and the GitHub write tools.`;
 }
 
 function GithubSection({
