@@ -234,15 +234,12 @@ Evidence rules (a gateway-served account's login evidence follows
   account's current login generation, marks that (account, model provider, id);
   it changes no health, bench, alert or switch, and `localPolicy` never marks.
   The routing hard filter below reads the marks.
-- Accepted residual (Task-1512, `pa://task/1512`): the Claude CLI reports EVERY
-  404 as `model_not_found` and drops the response body, so the gateway's own
-  `unknown-prefix` 404 (a Claude base path Pandeck misconfigured) reaches the
-  turn without its marker and classifies, and marks, as a model refusal on the
-  account. The gateway path carries no `api_error_origin` to tell them apart.
-  Pandeck sets that path itself, so this would be an install-wide fault; the
-  mark is in memory and clears on Refresh, login or restart. The engine contract
-  case "Task-1483 residual (Task-1512)" pins today's behaviour, and Task-1512's
-  hardening is expected to flip it.
+- Task-1512 (`pa://task/1512`): a local `unknown-prefix` refusal uses HTTP 400
+  `invalid_request_error`, preserving its marker so it is not classified or
+  stored as a model refusal. The real-CLI engine-contract regression exercises
+  an actual unmatched route; the CLI may make up to six fast local attempts
+  within ten seconds. See `docs/workers.md` for the gateway contract and retry
+  bound.
 - Sessions and one-shots count only when their actual model provider is the
   account's own subscription provider: `openai-codex` or `claude-sdk`. Copilot,
   compatible-key and other pi providers can share the account directory, but

@@ -1008,7 +1008,7 @@ test("without tools /mcp is an unknown path and the integration methods refuse",
   const answer = await mcpRequest(gateway, identity, {
     authorization: `Bearer ${token}`,
   });
-  assert.equal(answer.status, 404);
+  assert.equal(answer.status, 400);
   const connection = await dialClient(gateway, identity);
   await assert.rejects(
     connection.request(
