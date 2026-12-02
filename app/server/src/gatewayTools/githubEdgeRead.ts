@@ -1,28 +1,32 @@
 /**
- * What the edge's GitHub reads share (Task-1449): the stateless config for
- * the calling user's token, input checks before the credential read, and
- * every failure as a fixed text keyed by its class and status only.
+ * What the edge's GitHub reads share (Task-1449, Task-1566): input checks
+ * before any credential read, the call's one route (`github.ts`), and every
+ * failure as a fixed text keyed by its class, its status and the route
+ * only.
  *
- * The token is held for one call in a `stateless` config: the shared client
- * keeps no ETag, rate entry or login for it, sends it only to
+ * The routed token is held for one call in a `stateless` config: the shared
+ * client keeps no ETag, rate entry or login for it, sends it only to
  * `https://api.github.com`, and follows a redirect elsewhere only without it
  * (`githubClient.ts`). A caller sees only the texts below: never a GitHub
- * status line, body, URL, input string or the token.
+ * status line, body, URL, input string or a token.
  */
 import {
-  GITHUB_API_BASE,
   GithubGraphqlError,
   GithubHttpError,
   GithubOriginRefusal,
   type GithubTokenConfig,
 } from "../githubClient.ts";
-import { GithubReadRefusal } from "../githubRead.ts";
-import { ToolError, type ToolContext } from "./descriptor.ts";
-import type { GithubCredential } from "./github.ts";
-import { GITHUB_REJECTED_TEXT } from "./toolCredential.ts";
+import { GithubReadRefusal, githubRepoOf } from "../githubRead.ts";
+import { ToolError, type GithubToolContext } from "./descriptor.ts";
+import {
+  GITHUB_NOT_FOUND_PAT_UNAVAILABLE_TEXT,
+  GITHUB_NOT_FOUND_TEXT,
+  GITHUB_PAT_REJECTED_TEXT,
+  GITHUB_REJECTED_TEXT,
+  githubRoute,
+  type GithubRoute,
+} from "./github.ts";
 
-const NOT_FOUND_TEXT =
-  "GitHub found nothing there, or neither you nor the gateway's GitHub App can see it.";
 const REFUSED_TEXT =
   "GitHub refused the request: permission, SSO or rate limit.";
 const UNPROCESSABLE_TEXT =
@@ -34,11 +38,21 @@ const ORIGIN_TEXT = "The gateway sends the GitHub token only to GitHub's API.";
 const GRAPHQL_TEXT =
   "GitHub's GraphQL API refused the read; try again, or leave out reviews and review threads.";
 
-/** The text for a GitHub HTTP status. */
-function statusText(status: number): string {
-  if (status === 401) return GITHUB_REJECTED_TEXT;
+/**
+ * The text for a GitHub HTTP status under `route`: a 401 names the token
+ * that GitHub refused (T1), a 404 the unusable personal access token when
+ * the user token stood in for it (T5); otherwise credential-neutral (T6).
+ */
+function statusText(status: number, route: GithubRoute | undefined): string {
+  if (status === 401)
+    return route?.via === "pat"
+      ? GITHUB_PAT_REJECTED_TEXT
+      : GITHUB_REJECTED_TEXT;
   if (status === 403 || status === 429) return REFUSED_TEXT;
-  if (status === 404 || status === 410) return NOT_FOUND_TEXT;
+  if (status === 404 || status === 410)
+    return route?.patUnavailable
+      ? GITHUB_NOT_FOUND_PAT_UNAVAILABLE_TEXT
+      : GITHUB_NOT_FOUND_TEXT;
   if (status >= 400 && status < 500) return UNPROCESSABLE_TEXT;
   return NO_ANSWER_TEXT;
 }
@@ -49,11 +63,16 @@ function statusText(status: number): string {
  * which answers by its signal. Anything else, a network failure included,
  * did not get an answer.
  */
-function githubFailure(err: unknown, signal: AbortSignal): never {
+function githubFailure(
+  err: unknown,
+  signal: AbortSignal,
+  route?: GithubRoute,
+): never {
   if (signal.aborted) throw err;
+  if (err instanceof ToolError) throw err;
   if (err instanceof GithubReadRefusal) throw new ToolError(err.message);
   if (err instanceof GithubHttpError)
-    throw new ToolError(statusText(err.status));
+    throw new ToolError(statusText(err.status, route));
   if (err instanceof GithubOriginRefusal)
     throw new ToolError(err.kind === "redirect" ? REDIRECT_TEXT : ORIGIN_TEXT);
   if (err instanceof GithubGraphqlError) throw new ToolError(GRAPHQL_TEXT);
@@ -62,30 +81,32 @@ function githubFailure(err: unknown, signal: AbortSignal): never {
 
 /**
  * Runs one core read as the calling user: `check` first (input refusals,
- * D7), before the credential read and any request; then the vault's view,
- * then the read on a stateless config; failures become fixed texts.
+ * D7), before any credential read and request; then the call's one route
+ * (`repo` makes it repository-scoped, R1), then the read on its stateless
+ * config; failures become fixed texts. A preflight's own failure answers
+ * the user token's PR6 text.
  */
 export async function runEdgeGithubRead<T>(
-  ctx: ToolContext<GithubCredential>,
-  read: (config: GithubTokenConfig, credential: GithubCredential) => Promise<T>,
-  check?: () => void,
+  ctx: GithubToolContext,
+  read: (config: GithubTokenConfig, route: GithubRoute) => Promise<T>,
+  options: { check?: () => void; repo?: string } = {},
 ): Promise<T> {
+  let target: { owner: string; repo: string } | undefined;
   try {
-    check?.();
+    options.check?.();
+    if (options.repo !== undefined) target = githubRepoOf(options.repo);
   } catch (err) {
     githubFailure(err, ctx.signal);
   }
-  const credential = await ctx.credential();
+  let route: GithubRoute;
   try {
-    return await read(
-      {
-        token: credential.accessToken,
-        apiBaseUrl: GITHUB_API_BASE,
-        stateless: true,
-      },
-      credential,
-    );
+    route = await githubRoute(ctx.github, ctx.signal, target);
   } catch (err) {
     githubFailure(err, ctx.signal);
+  }
+  try {
+    return await read(route.config, route);
+  } catch (err) {
+    githubFailure(err, ctx.signal, route);
   }
 }

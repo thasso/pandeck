@@ -49,9 +49,9 @@ import {
   type ToolDescriptor,
   type TwoPhaseTool,
 } from "./descriptor.ts";
+import { githubAccessOf } from "./github.ts";
 import {
   atlassianCredentialFor,
-  githubCredentialFor,
   slackCredentialFor,
   type CredentialSource,
 } from "./toolCredential.ts";
@@ -658,7 +658,11 @@ export function createToolHost(
               signal,
               deadlineAt,
               ...fileLimit,
-              credential: () => githubCredentialFor(caller, signal),
+              github: githubAccessOf(caller, signal, (word) =>
+                log(
+                  `github route ${tool.name} client ${caller.clientId} ${word}`,
+                ),
+              ),
             });
           default: {
             const never: never = tool;

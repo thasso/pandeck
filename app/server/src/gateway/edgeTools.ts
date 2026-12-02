@@ -25,6 +25,12 @@ interface McpCaller {
     integration: "atlassian" | "slack" | "github",
     signal: AbortSignal,
   ): Promise<CredentialOutcome>;
+  /**
+   * The user's GitHub personal access token record (Task-1566), asked of the
+   * vault on every call; never rejects. Given only when the edge's
+   * `githubPersonalTokens` switch is on.
+   */
+  githubPat?(signal: AbortSignal): Promise<CredentialOutcome>;
 }
 
 type ToolCaller = McpCaller & {

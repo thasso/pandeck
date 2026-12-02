@@ -353,6 +353,7 @@ export function createMcpHandler(
           content: [{ type: "text", text: NO_SUCH_TOOL }],
           isError: true,
         };
+      const githubPat = caller.githubPat;
       const answer = await host.mcpCall(
         request.params.name,
         request.params.arguments,
@@ -360,6 +361,13 @@ export function createMcpHandler(
           clientId: caller.clientId,
           credential: (integration, signal) =>
             caller.credential(integration, signal),
+          // Only with the edge's switch on (Task-1566); never made up here.
+          ...(githubPat
+            ? {
+                githubPat: (signal: AbortSignal) =>
+                  githubPat.call(caller, signal),
+              }
+            : {}),
           signal: AbortSignal.any([controller.signal, extra.signal]),
           // The file permit's output hold: this response's end (v08 T3).
           onSettled: output.onSettled,

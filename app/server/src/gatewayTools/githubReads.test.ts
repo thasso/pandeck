@@ -40,8 +40,9 @@ const GOLDEN_DIR = new URL("../tools/github/__golden__/", import.meta.url);
 const golden = (file: string) =>
   readFileSync(new URL(file, GOLDEN_DIR), "utf8");
 
+/** T6 (Task-1566): credential-neutral. */
 const NOT_FOUND =
-  "GitHub found nothing there, or neither you nor the gateway's GitHub App can see it.";
+  "GitHub found nothing there, or your GitHub credentials on the gateway cannot see it.";
 const REFUSED = "GitHub refused the request: permission, SSO or rate limit.";
 const UNPROCESSABLE =
   "GitHub could not process the request; check the query or parameters.";
