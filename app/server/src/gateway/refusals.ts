@@ -113,7 +113,8 @@ const STATUS: Record<Refusal["case"], number> = {
   "unknown-lease": 401,
   "revoked-lease": 401,
   forbidden: 403,
-  "unknown-prefix": 404,
+  // A 404 loses the marker in Claude CLI; a 403 becomes an auth failure.
+  "unknown-prefix": 400,
   "duplicate-rid": 409,
   websocket: 403,
   credential: 401,
@@ -195,7 +196,10 @@ export function refusalResponse(
   shape: RefusalShape,
 ): { status: number; body: string; retryAfter?: number } {
   const status = STATUS[refusal.case];
-  const type = ERROR_TYPE[status] ?? "api_error";
+  const type =
+    refusal.case === "unknown-prefix"
+      ? "invalid_request_error"
+      : (ERROR_TYPE[status] ?? "api_error");
   const message = refusalText(refusal);
   const body =
     shape === "claude"

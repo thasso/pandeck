@@ -276,12 +276,36 @@ describe.runIf(ENABLED)("the Claude engine through the gateway", () => {
     credentialProfileId?: string;
     /** The concrete id to run, as a session resolves it for its account. */
     sdkModelId?: string;
+    /** Deliberately misconfigure the CLI's base path, after lease setup. */
+    unknownGatewayPrefix?: boolean;
     beforePrompt?: (sessionId: string) => Promise<void>;
   }) {
     serial += 1;
     const sessionId = `engine-contract-${serial}`;
     const release = env.registerClaudeHostedSession(sessionId, {
-      seam: env.buildRealClaudeSdkSeam,
+      seam: async () => {
+        const seam = await env.buildRealClaudeSdkSeam();
+        if (!options.unknownGatewayPrefix) return seam;
+        return {
+          ...seam,
+          query: (params) => {
+            assert.equal(
+              params.options?.env?.ANTHROPIC_BASE_URL,
+              `${env.gateway.link.gateway!.url}/anthropic`,
+            );
+            return seam.query({
+              ...params,
+              options: {
+                ...params.options,
+                env: {
+                  ...params.options?.env,
+                  ANTHROPIC_BASE_URL: `${env.gateway.link.gateway!.url}/unknown`,
+                },
+              },
+            });
+          },
+        };
+      },
       toolServer: () => undefined,
     });
     const abort = new AbortController();
@@ -713,81 +737,126 @@ describe.runIf(ENABLED)("the Claude engine through the gateway", () => {
     CASE_MS * 2,
   );
 
-  // ACCEPTED RESIDUAL (plan v03 Risks; hardening is Task-1512). This case pins
-  // what the installed CLI does TODAY with the gateway's own `unknown-prefix`
-  // 404 body: it reports every 404 as `model_not_found` and drops the body, so
-  // the marker never reaches the turn and the failure classifies as a model
-  // refusal. Task-1512 is expected to flip these expectations.
   test(
-    "Task-1483 residual (Task-1512): the gateway's unknown-prefix 404 body reaches the turn as model_not_found without its marker",
+    "Task-1512: an actual unknown-prefix refusal keeps its marker, without model/auth failure or stored model refusal, within six fast local attempts",
     async () => {
-      const { GATEWAY_REFUSAL_MARKER, refusalResponse, refusalText } =
+      const { GATEWAY_REFUSAL_MARKER, refusalText } =
         await import("../gateway/refusals.ts");
-      const refusal = refusalResponse({ case: "unknown-prefix" }, "claude");
-      assert.equal(refusal.status, 404);
-      assert.ok(refusal.body.includes(GATEWAY_REFUSAL_MARKER));
-      env.upstream.reset();
-      env.setResponder((_seen, res) => {
-        res.writeHead(refusal.status, { "content-type": "application/json" });
-        res.end(refusal.body);
+      const { AccountHealthStore } = await import("../accountHealth.ts");
+      const { unavailableModelIds } =
+        await import("../harnesses/modelUnavailability.ts");
+      const health = new AccountHealthStore({
+        profiles: () =>
+          health.summaries(() => env.profiles.listCredentialProfiles()),
+        hasCredential: () => true,
+        now: Date.now,
+        persistPath: join(env.work, "unknown-prefix-health.json"),
+        push: async () => {},
       });
+      health.summaries(() => env.profiles.listCredentialProfiles());
+      const refusedIds = () => [
+        ...unavailableModelIds(env.named, "claude-sdk"),
+      ];
+      const storeBefore = refusedIds();
+      assert.deepEqual(storeBefore, []);
+      const serverLeases = () =>
+        env.gateway.link
+          .gateway!.leases.records()
+          .filter((lease) => lease.kind === "server")
+          .map((lease) => lease.leaseId);
+      const leasesBefore = serverLeases();
+      env.upstream.reset();
+      env.setResponder(() =>
+        assert.fail("a local refusal must not reach upstream"),
+      );
       const modelId = "claude-fable-5-2";
       const before = identity(env.namedFile);
+      const from = env.gateway.lines.length;
       try {
         const ran = await turn({
           credentialProfileId: env.named,
           sdkModelId: modelId,
+          unknownGatewayPrefix: true,
         });
         assert.equal(ran.aborted, false, "the turn ended on its own");
-        assert.ok(env.upstream.anthropic.length >= 1, "the upstream was asked");
+        assert.equal(initVersion(ran.messages), env.lock.cli);
+        const lines = requestLines(from);
+        assert.ok(lines.length >= 1 && lines.length <= 6, lines.join("\n"));
+        // Observed below one second. Ten seconds tolerates loaded CLI startup
+        // but catches a multi-attempt exponential-backoff regression.
+        assert.ok(ran.elapsedMs < 10_000, `${ran.elapsedMs}ms`);
+        for (const line of lines)
+          assert.match(
+            line,
+            /^- POST "\/unknown\/v1\/messages" refused unknown-prefix 400 \d+ms outcome=refused via=gateway$/,
+          );
+        assert.ok(
+          !env.gateway.lines
+            .slice(from)
+            .some((line) =>
+              /internal error|authentication|needs-login|upstream error|outcome=failed/.test(
+                line,
+              ),
+            ),
+        );
         const assistants = ran.messages.filter((m) => m.type === "assistant");
         const synthetic = assistants
           .map((m) => env.assistantProviderError(m as never))
           .find((failure) => failure !== undefined);
         assert.ok(synthetic, JSON.stringify(assistants));
-        assert.equal(synthetic.kind, "model_not_found");
+        assert.equal(synthetic.kind, "unknown");
+        assert.ok(synthetic.text.includes(GATEWAY_REFUSAL_MARKER));
+        assert.equal(
+          env.claudeModelNotFound({ reason: synthetic.kind }),
+          false,
+        );
         const result = resultOf(ran.messages) as Record<string, unknown>;
         assert.equal(result.is_error, true);
-        assert.equal(result.api_error_status, 404);
-        assert.equal(result.api_error_type, "not_found_error");
+        assert.equal(result.api_error_status, 400);
+        assert.equal(result.api_error_type, "invalid_request_error");
         const failed = env.resultProviderError(result as never);
         assert.ok(failed);
-        assert.equal(failed.statusCode, 404);
-        assert.equal(env.claudeModelNotFound(failed), true);
-        // The marker and the gateway's wording are gone from everything the
-        // turn produced.
+        assert.equal(failed.statusCode, 400);
+        assert.equal(env.claudeModelNotFound(failed), false);
         const text = errorText(ran);
-        const produced = JSON.stringify(ran.messages) + text;
-        assert.equal(produced.includes(GATEWAY_REFUSAL_MARKER), false, text);
-        assert.equal(
-          produced.includes(refusalText({ case: "unknown-prefix" })),
-          false,
-          text,
-        );
-        // So today the turn reads as a model refusal on the account.
+        assert.ok(text.includes(refusalText({ case: "unknown-prefix" })), text);
         const facts = env.runFailureFacts(
           env.analyzeProviderError(synthetic.text || text, {
             provider: "claude-sdk",
             statusCode: failed.statusCode,
-            modelUnavailable: true,
+            modelUnavailable:
+              env.claudeModelNotFound({ reason: synthetic.kind }) ||
+              env.claudeModelNotFound(failed),
           }),
           { executingModelId: modelId },
         );
-        assert.deepEqual(facts, {
-          kind: "model_unavailable",
-          unavailableModelId: modelId,
-        });
-        // Never a dead login, a renewal or a credential change.
+        assert.deepEqual(facts, { kind: "unknown" });
+        health.runFailure(env.named, facts, "claude-sdk");
+        assert.deepEqual(refusedIds(), storeBefore, "nothing recorded");
+        assert.equal(env.isLoginDeath(text), false, text);
         assert.equal(env.loginEnded(facts, true), false, text);
         assert.equal(env.loginEnded(facts, false), false, text);
         assert.notEqual(
           env.gateway.link.credentialStatus(env.named)?.needsLogin,
           true,
         );
+        assert.equal(env.upstream.anthropic.length, 0, "no Messages upstream");
         assert.equal(env.upstream.platform.length, 0, "no renewal");
+        assert.deepEqual(
+          serverLeases(),
+          leasesBefore,
+          "no server lease created",
+        );
         assert.deepEqual(identity(env.namedFile), before);
         assert.deepEqual(env.egress.seen, []);
         assertNoTokenLogged([ran.leaseToken]);
+        console.info(
+          "unknown-prefix contract",
+          JSON.stringify({
+            attempts: lines.length,
+            elapsedMs: ran.elapsedMs,
+          }),
+        );
       } finally {
         env.setResponder(env.fakeClaudeStream(REPLY));
       }

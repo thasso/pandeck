@@ -414,7 +414,7 @@ test("refusals: one record each, with the fixed case and the bytes of the refusa
   });
   assert.equal(origin.status, 403);
   const unknown = await send(gw, m, `/nowhere/x?token=${SENTINEL}`);
-  assert.equal(unknown.status, 404);
+  assert.equal(unknown.status, 400);
   await vi.waitFor(() => assert.equal(recordsOf(gw, "thasso").length, 2));
   const [first, second] = recordsOf(gw, "thasso");
   assert.deepEqual(
@@ -426,7 +426,7 @@ test("refusals: one record each, with the fixed case and the bytes of the refusa
   assert.equal(first!.requestBytes, 0);
   assert.deepEqual(
     [second!.outcome, second!.reason, second!.status, second!.host],
-    ["refused", "unknown-prefix", 404, ""],
+    ["refused", "unknown-prefix", 400, ""],
   );
   assert.equal(second!.path, "/nowhere/x");
   assert.equal(second!.session, undefined);

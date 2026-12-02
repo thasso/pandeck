@@ -881,7 +881,7 @@ test("a lease covers only its own provider's allowlisted route", async () => {
       "POST",
       "/other/v1/messages",
       claude,
-      404,
+      400,
       "claude",
       refusalText({ case: "unknown-prefix" }),
     ],
@@ -893,7 +893,7 @@ test("a lease covers only its own provider's allowlisted route", async () => {
       ...(method === "POST" ? { body: "{}" } : {}),
     });
     assert.equal(reply.status, status, `${method} ${path}`);
-    const type = status === 404 ? "not_found_error" : "permission_error";
+    const type = status === 400 ? "invalid_request_error" : "permission_error";
     assert.equal(refusalMessage(reply, shape, type), text, `${method} ${path}`);
   }
   assert.equal(upstreamRequests(), 0);

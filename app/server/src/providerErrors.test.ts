@@ -593,17 +593,22 @@ describe("model unavailable on the account (Task-1483)", () => {
   test("a gateway refusal, a bare 404, a structured refusal and known statuses keep their kinds", () => {
     const unknownPrefix = refusalText({ case: "unknown-prefix" });
     assert.ok(unknownPrefix.includes(GATEWAY_REFUSAL_MARKER));
-    const body = refusalResponse({ case: "unknown-prefix" }, "claude").body;
-    for (const text of [unknownPrefix, `API Error: 404 ${body}`]) {
+    const { status, body } = refusalResponse(
+      { case: "unknown-prefix" },
+      "claude",
+    );
+    assert.equal(status, 400);
+    for (const text of [unknownPrefix, `API Error: ${status} ${body}`]) {
       const info = analyzeProviderError(text, {
         ...CLAUDE,
-        statusCode: 404,
+        statusCode: status,
         ...MODEL_UNAVAILABLE,
       });
-      assert.notEqual(info.kind, "model_unavailable", text);
+      assert.equal(info.kind, "unknown", text);
+      assert.equal(isLoginDeath(text), false);
       assert.equal(
         info.kind,
-        analyzeProviderError(text, { ...CLAUDE, statusCode: 404 }).kind,
+        analyzeProviderError(text, { ...CLAUDE, statusCode: status }).kind,
       );
     }
     const bare = analyzeProviderError("API Error: 404 Not Found", {
