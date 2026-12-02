@@ -567,6 +567,36 @@ export function canonicalizeEmptySessionToCreate(
   return evidence.sessionListFresh;
 }
 
+/**
+ * Whether the right panel's Inspector inspects the current session on this
+ * route: only where the main pane shows a session. The object panel belongs to
+ * the main-pane object (`docs/ui-shell.md`), so a page with an object of its
+ * own gets that object's inspector and any other page an empty one — never the
+ * last session's, whose controls would act on a session that is not on screen.
+ */
+export function routeInspectsSession(route: Route): boolean {
+  switch (route.name) {
+    case "session":
+    case "sessions":
+    case "new":
+    case "permanentAssistant":
+      return true;
+    case "settings":
+    case "tasks":
+    case "projects":
+    case "initiatives":
+    case "schedules":
+    case "pullRequests":
+    case "worktrees":
+    case "knowledge":
+    case "usage":
+    case "backgroundTasks":
+    case "files":
+    case "artifacts":
+      return false;
+  }
+}
+
 function routeMatchesServer(
   route: Route,
   currentId: string | undefined,
