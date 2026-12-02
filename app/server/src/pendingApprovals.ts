@@ -276,6 +276,23 @@ export function hasPendingApproval(sessionId: string): boolean {
   return approvalStore.sessionAwaits(sessionId);
 }
 
+/** True while an auto-approved card still waits to execute on the idle edge. */
+export function hasAutoApprovalPending(sessionId: string): boolean {
+  return approvalStore.autoApprovalIds(sessionId).length > 0;
+}
+
+/**
+ * Auto-approvals executing right now, by session. Once execution starts the
+ * card leaves `pending`, so the store alone cannot answer this; boot recovery
+ * runs them outside any delivery pass, so neither can the scheduler.
+ */
+const executingAutoApprovals = new Map<string, number>();
+
+/** True while an auto-approved card of this session is executing. */
+export function isAutoApprovalExecuting(sessionId: string): boolean {
+  return (executingAutoApprovals.get(sessionId) ?? 0) > 0;
+}
+
 /**
  * Every session currently blocked on an approval, in ONE query over the pending
  * rows. The session-list projection needs this per row; asking
@@ -1006,6 +1023,22 @@ function requireGrant(card: ApprovalCard): InheritedCoverage {
  * the user.
  */
 async function autoApprove(approvalId: string): Promise<boolean> {
+  const sessionId = getRecord(approvalId)?.card.sessionId;
+  if (sessionId === undefined) return autoApproveCard(approvalId);
+  executingAutoApprovals.set(
+    sessionId,
+    (executingAutoApprovals.get(sessionId) ?? 0) + 1,
+  );
+  try {
+    return await autoApproveCard(approvalId);
+  } finally {
+    const left = (executingAutoApprovals.get(sessionId) ?? 1) - 1;
+    if (left > 0) executingAutoApprovals.set(sessionId, left);
+    else executingAutoApprovals.delete(sessionId);
+  }
+}
+
+async function autoApproveCard(approvalId: string): Promise<boolean> {
   // Loaded BEFORE the decision, so queuing the outcome needs no await after
   // the terminal state is written. The module is imported lazily for the
   // same reason `hub.ts` is: it pulls in the runtime, which reads this store.

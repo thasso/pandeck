@@ -51,6 +51,12 @@ export class AssistantSocket {
   /** Set while a liveness probe waits for proof the open socket still works. */
   private probe: { id: string; timer: number } | undefined;
   private removeLifecycleListeners: (() => void) | undefined;
+  /**
+   * What the CURRENT socket's server last heard about this window. A new
+   * connection starts as away, so only a window that is actually watched has
+   * anything to say.
+   */
+  private reportedAttended = false;
 
   constructor(private readonly url: string | (() => string)) {}
 
@@ -98,10 +104,12 @@ export class AssistantSocket {
       typeof this.url === "function" ? this.url() : this.url,
     );
     this.ws = ws;
+    this.reportedAttended = false;
 
     ws.onopen = () => {
       if (this.ws !== ws) return;
       this.emitStatus(true);
+      this.sendPresence();
       const pending = this.queue;
       this.queue = [];
       for (const msg of pending) this.send(msg);
@@ -214,6 +222,7 @@ export class AssistantSocket {
 
   private socketProvedAlive(): void {
     this.endProbe();
+    this.sendPresence();
     const pending = this.queue;
     this.queue = [];
     for (const msg of pending) this.send(msg);
@@ -242,17 +251,49 @@ export class AssistantSocket {
     if (this.removeLifecycleListeners || typeof document === "undefined")
       return;
     const onVisibility = () => {
+      this.sendPresence();
       if (document.visibilityState === "visible") this.checkLiveness();
     };
     const onResume = () => this.checkLiveness();
+    const onFocusChange = () => this.sendPresence();
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pageshow", onResume);
     window.addEventListener("online", onResume);
+    window.addEventListener("focus", onFocusChange);
+    window.addEventListener("blur", onFocusChange);
     this.removeLifecycleListeners = () => {
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pageshow", onResume);
       window.removeEventListener("online", onResume);
+      window.removeEventListener("focus", onFocusChange);
+      window.removeEventListener("blur", onFocusChange);
     };
+  }
+
+  /**
+   * Tell the server when this window starts or stops being visible and
+   * focused, so it can skip a finished-turn alert for a session the user is
+   * watching. Only CHANGES are sent, against the away state every new
+   * connection starts in. Written straight to a working socket and never
+   * queued: a stale queued copy could land after a fresh one. A (re)connect
+   * and a proven probe re-check it.
+   */
+  private sendPresence(): void {
+    if (typeof document === "undefined") return;
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN || this.probe) return;
+    const visible = document.visibilityState === "visible";
+    const focused = document.hasFocus();
+    const attended = visible && focused;
+    if (attended === this.reportedAttended) return;
+    this.reportedAttended = attended;
+    ws.send(
+      JSON.stringify({
+        type: "clientPresence",
+        visible,
+        focused,
+      } satisfies ClientMessage),
+    );
   }
 
   send(msg: ClientMessage): void {

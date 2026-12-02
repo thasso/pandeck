@@ -228,6 +228,22 @@ export function createDeliveryScheduler<Session extends DeliverySession>(
 
   return {
     wake,
+    /**
+     * A pass for this session is queued or running: it may be executing
+     * auto-approvals or preparing a turn right now (`sessionIdleAlerts.ts`).
+     */
+    inFlight(sessionId: string): boolean {
+      return passes.has(sessionId);
+    },
+    /**
+     * A lane owes this session a turn it may still take. Reminders are left
+     * out: they nudge an unanswered peer request a bounded number of times and
+     * may owe indefinitely after that. A held session owes nothing deliverable.
+     */
+    owes(sessionId: string): boolean {
+      if (options.held(sessionId)) return false;
+      return options.lanes.some((lane) => lane.owes(sessionId));
+    },
     /** Only real idle edges, Resume and the reminder's own re-offer call this. */
     offerReminders(sessionId: string, endedRunId?: string): Promise<void> {
       reminders.add(sessionId);

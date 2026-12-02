@@ -1718,6 +1718,12 @@ export interface AppSettings {
    */
   sessionPeerPromptReminderLimit: number;
   /**
+   * How long a turn-result alert waits for a session's awaited background
+   * work before going out anyway, worded as still waiting
+   * (`docs/notifications.md`). Minutes.
+   */
+  notificationBackgroundHoldMinutes: number;
+  /**
    * Global on/off state for the user-owned skills library
    * ([Task-613](pa://task/613)), keyed by declared skill name. Sparse: a name
    * with no entry is OFF, so this section names what the user turned ON rather
@@ -6970,6 +6976,13 @@ export type BackgroundWorkBackend =
   "claude-query" | "host-process" | "server-task";
 
 /** How much of a command line the registry row keeps; the rest is cut. */
+/** Bounds for `AppSettings.notificationBackgroundHoldMinutes`. */
+export const NOTIFICATION_BACKGROUND_HOLD_MINUTES = {
+  min: 1,
+  default: 10,
+  max: 120,
+} as const;
+
 export const BACKGROUND_WORK_COMMAND_MAX_CHARS = 4_096;
 
 /**
@@ -8174,6 +8187,12 @@ export type ClientMessage =
    * still be waiting in the browser's event queue.
    */
   | { type: "ping"; id: string }
+  /**
+   * Whether this client's window is visible and focused, sent on connect and
+   * on every change. The server skips a turn-result alert for a session some
+   * client shows in a visible, focused window (`docs/notifications.md`).
+   */
+  | { type: "clientPresence"; visible: boolean; focused: boolean }
   /** Resolve compact metadata for generic pa:// object links. */
   | { type: "resolveObjectLinks"; requestId: string; uris: string[] }
   | { type: "deleteSession"; id: string; requestId?: string }

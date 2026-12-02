@@ -7,6 +7,7 @@ import {
   DEFAULT_HELPER_MODEL,
   DEFAULT_PERMANENT_ASSISTANT_NAME,
   DEFAULT_SESSION_PEER_PROMPT_MAX_HOPS,
+  NOTIFICATION_BACKGROUND_HOLD_MINUTES,
   DEFAULT_SESSION_PEER_PROMPT_REMINDER_LIMIT,
   MAX_OPEN_COMMENT_TARGETS,
   isPersonalAssistantAgentType,
@@ -232,6 +233,8 @@ const defaultSettings: AppSettings = {
   peerSpawnRuntimes: [],
   sessionPeerPromptMaxHops: DEFAULT_SESSION_PEER_PROMPT_MAX_HOPS,
   sessionPeerPromptReminderLimit: DEFAULT_SESSION_PEER_PROMPT_REMINDER_LIMIT,
+  notificationBackgroundHoldMinutes:
+    NOTIFICATION_BACKGROUND_HOLD_MINUTES.default,
   // Sparse and empty until the Settings page fetches the real object: every
   // skill reads OFF, which is what an unanswered settings read may claim.
   skills: {},

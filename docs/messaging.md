@@ -417,18 +417,23 @@ evidence or a completed login clears the state, permitting a later genuinely new
 failure to push. A tap opens that account's provider settings. Delivery uses the
 existing app-notification routes and foreground policy.
 
-That admits an owned turn that finished or failed; CI concluding on a pull
-request the agent opened; a workflow run reaching a merge decision or needing
-attention; and an owned agent blocked on an approval or a question. A turn the
-user stopped is not news. A coordinator-owned peer session reports to its parent
-instead, and a successful agent-driven parent wake stays intermediate while
-another requested peer reply is outstanding. It excludes every mutation outcome
-and every condition that leaves the work running. An unconfigured integration or
-a failed list is found when the user arrives, not announced to them elsewhere.
+That admits an owned session settling idle after a turn finished or failed (one
+alert per chain of turns, sent only once queued work, auto-approvals and awaited
+background work are done); CI concluding on a pull request the agent opened
+while no turn of its session is running or about to run; a workflow run reaching
+a merge decision or needing attention; and an owned agent blocked on an approval
+or a question. A turn the user stopped is not news. A coordinator-owned peer
+session reports to its parent instead, and a successful agent-driven parent wake
+stays intermediate while another requested peer reply is outstanding. It
+excludes every mutation outcome and every condition that leaves the work
+running. An unconfigured integration or a failed list is found when the user
+arrives, not announced to them elsewhere.
 
-`docs/notifications.md` owns delivery: the three routes for one payload, which
-runtime may raise the socket copy, and where a tap lands. A client whose app is
-in front raises nothing itself; presence is the OS's judgement, not the page's.
+`docs/notifications.md` owns delivery: when a turn result is idle enough to
+send, the three routes for one payload, which runtime may raise the socket copy,
+and where a tap lands. A turn-result alert for a session the user shows in a
+visible, focused window is not sent; beyond that, a client whose app is in front
+raises nothing itself, and presence is the OS's judgement, not the page's.
 
 ## Alignment with loading states
 

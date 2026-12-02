@@ -572,6 +572,8 @@ const CLASSIFIED: Record<
       reconcileLegacyPartialApprovalCard: "read",
       approvalForId: "read",
       subscribePendingApprovalChanges: "read",
+      hasAutoApprovalPending: "read",
+      isAutoApprovalExecuting: "read",
       hasPendingApproval: "read",
       pendingApprovalSessionIds: "read",
       approvalsForSession: "read",

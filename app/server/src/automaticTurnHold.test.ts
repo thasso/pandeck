@@ -21,6 +21,9 @@ process.env.DATA_DIR = dataDir;
 process.env.ASSISTANT_CWD = dataDir;
 
 const hold = await import("./automaticTurnHold.ts");
+// The SAME instance `hold` imports: a later test reloads every module.
+const { createIdleAlertGate, installIdleAlertGate } =
+  await import("./sessionIdleAlerts.ts");
 const queue = await import("./promptQueue.ts");
 const { installDeliveryTestScheduler } =
   await import("./test/deliveryScheduler.ts");
@@ -434,4 +437,38 @@ test("a typed message captures its resume authority before anything is awaited",
     );
   assert.ok(prompt, "the prompt case opens by capturing resume authority");
   assert.doesNotMatch(prompt[1]!, /\bawait\b/);
+});
+
+// Stop can reach the server after the run already completed and its result
+// was held for the idle edge: Stop is the user present, so the alert is moot.
+test("Stop drops a result alert already held for the idle edge", async () => {
+  const sent: string[] = [];
+  const gate = createIdleAlertGate({
+    exists: () => true,
+    running: () => false,
+    deliveryInFlight: () => false,
+    autoApprovalExecuting: () => false,
+    deliveryOwed: () => false,
+    autoApprovalPending: () => false,
+    awaitedBackgroundWork: () => [],
+    attended: () => false,
+    backgroundHoldMs: () => 60_000,
+    send: async (notification) => {
+      sent.push(notification.title);
+    },
+  });
+  installIdleAlertGate(gate);
+  try {
+    const s = session();
+    gate.hold(s.id, {
+      notification: { title: "Turn finished", body: "", navigatePath: "/" },
+      failed: false,
+      waiting: () => ({ title: "Waiting", body: "", navigatePath: "/" }),
+    });
+    hold.holdAutomaticTurns(s.id);
+    assert.equal(gate.holds(s.id), false);
+    assert.deepEqual(sent, []);
+  } finally {
+    installIdleAlertGate(null);
+  }
 });

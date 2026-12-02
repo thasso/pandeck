@@ -45,6 +45,7 @@ import {
   MEMORY_SETTINGS_LIMITS,
   MIN_SESSION_PEER_PROMPT_MAX_HOPS,
   MIN_SESSION_PEER_PROMPT_REMINDER_LIMIT,
+  NOTIFICATION_BACKGROUND_HOLD_MINUTES,
   SPEECH_TO_TEXT_LIMITS,
   SPEECH_CONVERSATION_LIMITS,
   DEFAULT_SPEECH_CONVERSATION_SETTINGS,
@@ -459,6 +460,15 @@ function normalizeSessionPeerPromptReminderLimit(value: unknown): number {
   );
 }
 
+function normalizeNotificationBackgroundHoldMinutes(value: unknown): number {
+  return clampInt(
+    value,
+    NOTIFICATION_BACKGROUND_HOLD_MINUTES.min,
+    NOTIFICATION_BACKGROUND_HOLD_MINUTES.max,
+    NOTIFICATION_BACKGROUND_HOLD_MINUTES.default,
+  );
+}
+
 /**
  * Approved peer runtimes ([Task-595](pa://task/595)): exact rows, kept in the
  * user's order.
@@ -705,6 +715,10 @@ export function getSettings(publicBaseUrl?: string): AppSettings {
     sessionPeerPromptReminderLimit: normalizeSessionPeerPromptReminderLimit(
       stored.sessionPeerPromptReminderLimit,
     ),
+    notificationBackgroundHoldMinutes:
+      normalizeNotificationBackgroundHoldMinutes(
+        stored.notificationBackgroundHoldMinutes,
+      ),
     skills: normalizeSkillToggles(stored.skills),
     appearance: normalizeAppearanceSettings(stored.appearance),
     profile: profileSettingsProjection(stored.profile),
@@ -859,6 +873,14 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
           sessionPeerPromptReminderLimit:
             normalizeSessionPeerPromptReminderLimit(
               patch.sessionPeerPromptReminderLimit,
+            ),
+        }
+      : {}),
+    ...(patch.notificationBackgroundHoldMinutes !== undefined
+      ? {
+          notificationBackgroundHoldMinutes:
+            normalizeNotificationBackgroundHoldMinutes(
+              patch.notificationBackgroundHoldMinutes,
             ),
         }
       : {}),

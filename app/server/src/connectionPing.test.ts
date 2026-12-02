@@ -32,3 +32,36 @@ test("a liveness ping is answered with exactly one pong echoing its id", async (
   await conn.handle(validated.msg);
   assert.deepEqual(sent, [{ type: "pong", id: "probe-1" }]);
 });
+
+test("a session counts as attended only while its window is visible and focused", async () => {
+  assert.equal(
+    validateClientMessage({ type: "clientPresence", visible: true }).ok,
+    false,
+  );
+  const conn = new (
+    Connection as unknown as new (ws: unknown) => {
+      handle(msg: ClientMessage): Promise<void>;
+      attendedSessionId(): string | undefined;
+      viewing: { id: string } | undefined;
+    }
+  )({ OPEN: 1, readyState: 1, send: () => {} });
+  conn.viewing = { id: "session-1" };
+  // Unknown until the client reports: never treated as watched.
+  assert.equal(conn.attendedSessionId(), undefined);
+
+  const report = async (visible: boolean, focused: boolean) => {
+    const validated = validateClientMessage({
+      type: "clientPresence",
+      visible,
+      focused,
+    });
+    assert.ok(validated.ok);
+    await conn.handle(validated.msg);
+  };
+  await report(true, true);
+  assert.equal(conn.attendedSessionId(), "session-1");
+  await report(true, false);
+  assert.equal(conn.attendedSessionId(), undefined);
+  await report(false, true);
+  assert.equal(conn.attendedSessionId(), undefined);
+});

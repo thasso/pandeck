@@ -66,6 +66,8 @@ test("voice settings are claimed by their dedicated UI", () => {
   expect(unclaimed).toEqual([
     "accountRouting.openAiResetAutoRedeemHours",
     "sessionSwitching.handoffTokenCap",
+    // Rendered from the registry below the push-subscription controls.
+    "notificationBackgroundHoldMinutes",
     // The Schedules section has no hand-written UI: its registry fields are it.
     "schedules.graceWindowMinutes",
     "schedules.cardlessLimit",

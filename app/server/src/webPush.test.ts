@@ -468,3 +468,46 @@ test("does not silence a different session's completion", async () => {
     ["Question waiting", "Turn finished"],
   );
 });
+
+// Booted, a completion is held for the idle edge rather than sent; the block
+// alert for the same wait supersedes it.
+test("completions hold through the installed idle gate; a block clears it", async () => {
+  clearBlockedCompletionMarks();
+  const { createIdleAlertGate, installIdleAlertGate } =
+    await import("./sessionIdleAlerts.ts");
+  const gate = createIdleAlertGate({
+    exists: () => true,
+    running: () => false,
+    deliveryInFlight: () => false,
+    autoApprovalExecuting: () => false,
+    deliveryOwed: () => false,
+    autoApprovalPending: () => false,
+    awaitedBackgroundWork: () => [],
+    attended: () => false,
+    backgroundHoldMs: () => 60_000,
+    send: async () => {},
+  });
+  installIdleAlertGate(gate);
+  try {
+    await notifySessionTurnCompletedImpl("session-1", "end", {
+      ...directOutcomePolicy,
+      getSession: () => session(),
+    });
+    assert.equal(gate.holds("session-1"), true);
+    const sent: AppWebPushNotification[] = [];
+    await notifySessionBlocked("session-1", "approval", "Create PR", {
+      getSession: () => session(),
+      send: async (value) => {
+        sent.push(value);
+      },
+    });
+    assert.equal(gate.holds("session-1"), false);
+    assert.deepEqual(
+      sent.map((n) => n.title),
+      ["Approval needed"],
+    );
+  } finally {
+    installIdleAlertGate(null);
+    clearBlockedCompletionMarks();
+  }
+});
