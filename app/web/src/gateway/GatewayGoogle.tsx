@@ -57,7 +57,7 @@ const CONNECT_TEXT: Record<GatewayUiGoogleConnectCode, string> = {
   not_configured:
     "This gateway is not set up to finish Google connections. Ask its operator.",
   unavailable:
-    "Google or the gateway's vault could not be reached, so the connection was not kept. Try again.",
+    "Google or the gateway's vault could not be reached. Reload the page to see whether the connection was kept, and connect again if it was not.",
   signed_out:
     "Your gateway session ended before Google answered. Sign in, then use Connect Google again.",
   expired:

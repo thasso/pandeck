@@ -4602,10 +4602,11 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub and
   grant: the page's own sign-in keeps `oidc.*` and `scope=openid email`.
   `clientSecret` follows the vault's topology as Atlassian's and Slack's do
   ("OAuth client config" under Credentials). `scopes` overrides the scopes asked
-  for: 1-64 entries, each 1-128 printable characters without spaces, duplicates
-  dropped, `openid` and `email` always added when missing, refused with a fixed
-  text naming only the field. Without it the gateway asks for `openid`, `email`,
-  `profile`, `https://www.googleapis.com/auth/calendar.readonly`,
+  for: at most 64 entries, each 1-128 printable characters without spaces,
+  duplicates dropped, `openid` and `email` always added when missing (so `[]`
+  asks for those two only), refused with a fixed text naming only the field.
+  Without it the gateway asks for `openid`, `email`, `profile`,
+  `https://www.googleapis.com/auth/calendar.readonly`,
   `https://www.googleapis.com/auth/drive.readonly`,
   `https://www.googleapis.com/auth/gmail.modify` and
   `https://www.googleapis.com/auth/meetings.space.readonly`, in that order. The
@@ -4969,16 +4970,18 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub and
     `303 /` on success, else `303 /?google=<code>` with `code` one of
     `account_mismatch` (the grant is for another Google account than the page's
     sign-in), `not_configured` (the vault has no Google client), `unavailable`
-    (Google unreachable, the vault locked or unavailable), `signed_out`,
-    `expired`, `failed` (Google or the vault refused it, a busy record, anything
-    else) or `denied`. Log lines are `ui google connect: started|ok user=<id>`,
-    `refused, busy user=<id>` and `failed (<code>|state)[ user=<id>]`; no email,
-    scope, Google text, code or state. The page reads `?google=` once,
-    independently of the other codes, and shows it in the Google section (signed
-    out, only `signed_out`, on the sign-in card); a connected record reads
-    "Connected as <email>" or "Connected as your Google account" with "Granted:
-    …" and, for a partial grant, "Not granted: …. Connect again to grant them.",
-    and Disconnect asks first.
+    (Google unreachable, the vault locked or unavailable; the result is unknown,
+    since a connect the edge stopped waiting for may still finish in the vault
+    and store its record, so the page asks the user to reload and check the
+    status), `signed_out`, `expired`, `failed` (Google or the vault refused it,
+    a busy record, anything else) or `denied`. Log lines are
+    `ui google connect: started|ok user=<id>`, `refused, busy user=<id>` and
+    `failed (<code>|state)[ user=<id>]`; no email, scope, Google text, code or
+    state. The page reads `?google=` once, independently of the other codes, and
+    shows it in the Google section (signed out, only `signed_out`, on the
+    sign-in card); a connected record reads "Connected as <email>" or "Connected
+    as your Google account" with "Granted: …" and, for a partial grant, "Not
+    granted: …. Connect again to grant them.", and Disconnect asks first.
 
   - `GET /api/clients` → `{clients: [{id, label, createdAt, mcpToken}]}`, the
     user's clients that are not revoked, `mcpToken` a boolean.

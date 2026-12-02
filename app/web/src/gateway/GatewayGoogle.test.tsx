@@ -252,6 +252,15 @@ test.each(CALLBACK_TEXT)(
   },
 );
 
+test("the unavailable note makes no claim about the outcome and points to the status", () => {
+  // A connect the edge stopped waiting for may still finish in the vault.
+  mount(<GatewayGoogle {...props({ callback: "unavailable" })} />);
+  expect(text()).toContain(
+    "Google or the gateway's vault could not be reached. Reload the page to see whether the connection was kept, and connect again if it was not.",
+  );
+  expect(text()).not.toMatch(/was not kept|not stored|nothing was/);
+});
+
 test("the callback's note stays until the user acts", async () => {
   mount(<GatewayGoogle {...props({ callback: "account_mismatch" })} />);
   expect(text()).toContain("different Google account");
