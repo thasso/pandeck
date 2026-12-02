@@ -3976,15 +3976,17 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   discarded (GitHub's answer wins), after a local one git's socket is cut (D12).
   An answer is whole when its last byte's write completes (a close-delimited one
   at GitHub's EOF, by the edge's FIN); then git's upload drains until its
-  message end, its FIN or 2 s, and the edge ends. GitHub's answer wins over the
-  512 MiB cap for 250 ms plus one I/O turn, else 413. Timers: head 60 s, body
-  300 s, no progress (a read, a completed write or a drain on either socket) 120
-  s, total 15 min; 504 before an answer, else both sockets go. A framed answer
-  cut short destroys git's socket; once an answer's last bytes are written (a
-  bodiless one at its head), GitHub's reset no longer cuts it, however late the
-  write completes. The slot frees once both sockets closed. Each push is one
-  request record under a fixed path (`/github-git/info-refs`, `/receive-pack` or
-  `/other`); its log line adds `upstreamConnectMs=<ms|-1>`.
+  message end, its FIN or 2 s, and the edge ends. At the 512 MiB cap nothing
+  more goes to GitHub, client bytes already queued in the edge included, so
+  GitHub holds a byte-exact prefix of git's request (Task-1563); GitHub's answer
+  wins over the cap for 250 ms plus one I/O turn, else 413. Timers: head 60 s,
+  body 300 s, no progress (a read, a completed write or a drain on either
+  socket) 120 s, total 15 min; 504 before an answer, else both sockets go. A
+  framed answer cut short destroys git's socket; once an answer's last bytes are
+  written (a bodiless one at its head), GitHub's reset no longer cuts it,
+  however late the write completes. The slot frees once both sockets closed.
+  Each push is one request record under a fixed path (`/github-git/info-refs`,
+  `/receive-pack` or `/other`); its log line adds `upstreamConnectMs=<ms|-1>`.
 
 - **Git push: hops, refusals, limits and risks** (Task-1447). Each hop has one
   owner: the relay's helper asks for tickets and its tunnel moves bytes; the

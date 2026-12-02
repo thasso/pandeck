@@ -13,7 +13,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { Readable, Writable } from "node:stream";
 import tls from "node:tls";
-import { afterEach, beforeEach, test } from "vitest";
+import { afterEach, beforeEach, test, vi } from "vitest";
 import {
   chunkedBody,
   connectPushClient,
@@ -1396,6 +1396,118 @@ test("E-race: GitHub answering before the cap while git floods is never a 413", 
   await flooding.stop();
   assert.equal(reply.status, 403);
   assert.equal(edge.stamp("cap"), undefined);
+});
+
+/**
+ * Holds the route's body writes to github.com (write → false, no drain)
+ * until `release()`: GitHub's TLS writer falling behind git, made exact.
+ * Only that connection is wrapped; its head goes on at once. `restore()`
+ * puts `tls.connect` back.
+ */
+function holdGithubWrites() {
+  const real = tls.connect;
+  let holding = true;
+  let up: tls.TLSSocket | undefined;
+  const held: [Buffer, ((err?: Error | null) => void) | undefined][] = [];
+  const spy = vi.spyOn(tls, "connect").mockImplementation(((
+    ...args: Parameters<typeof tls.connect>
+  ) => {
+    const socket = real(...args);
+    const options = args[0] as tls.ConnectionOptions | undefined;
+    if (options?.servername !== "github.com") return socket;
+    up = socket;
+    const write = socket.write.bind(socket) as (
+      chunk: Buffer,
+      callback?: (err?: Error | null) => void,
+    ) => boolean;
+    let writes = 0;
+    socket.write = ((
+      chunk: Buffer,
+      callback?: (err?: Error | null) => void,
+    ) => {
+      if (writes++ === 0 || !holding) return write(chunk, callback);
+      held.push([chunk, callback]);
+      return false;
+    }) as typeof socket.write;
+    return socket;
+  }) as typeof tls.connect);
+  return {
+    release() {
+      holding = false;
+      for (const [chunk, callback] of held.splice(0))
+        up?.write(chunk, callback);
+      up?.emit("drain");
+    },
+    restore: () => spy.mockRestore(),
+  };
+}
+
+test("E-race (Task-1563): client chunks already queued in the tracker when the cap is crossed never go on; GitHub holds a byte-exact prefix of git's request and git gets the local 413", async () => {
+  const maxBytes = 96 * 1024;
+  let edgeSide: tls.TLSSocket | undefined;
+  const edge = await startEdge({ maxBytes }, (socket) => (edgeSide = socket));
+  upstream.onConnection = () => {};
+  const hold = holdGithubWrites();
+  try {
+    const client = await connect(edge);
+    client.socket.write(postHead(edge.ticket(), "chunked"));
+    // 1000-byte chunk units, each written once the last one's write
+    // completed: one TLS record each, so the edge reads ~1 KiB at a time
+    // and the tracker's queue behind its 64 KiB marks spans the cap.
+    const payload = randomBytes(256 * 1000);
+    const units = Array.from({ length: 256 }, (_, i) =>
+      Buffer.concat([
+        Buffer.from("3e8\r\n"),
+        payload.subarray(i * 1000, (i + 1) * 1000),
+        Buffer.from("\r\n"),
+      ]),
+    );
+    let issued = 0;
+    let stop = false;
+    const writing = (async () => {
+      for (const unit of units) {
+        if (stop || client.socket.destroyed || client.socket.writableEnded)
+          return;
+        issued++;
+        await new Promise<void>((done) =>
+          client.socket.write(unit, () => done()),
+        );
+      }
+    })();
+    // GitHub stalled, git's socket is paused by the tracker's backpressure:
+    // client chunks are queued in it, none past the cap yet.
+    await until(
+      () =>
+        edge.stamp("upstream-connect") !== undefined &&
+        edgeSide?.readableFlowing === false,
+      10_000,
+    );
+    const stalled = edge.route.connections()[0]!.payload;
+    assert.equal(edge.stamp("cap"), undefined, "no cap while GitHub is held");
+    assert.ok(stalled > 0 && stalled < maxBytes - 16 * 1024, `${stalled}`);
+    hold.release();
+    const reply = await answer(client);
+    stop = true;
+    assert.equal(reply.status, 413);
+    assert.equal(reply.body.toString(), marked("too-large"));
+    assert.ok(edge.stamp("cap") !== undefined);
+    assert.equal(edge.stamp("upstream-head"), undefined);
+    const github = upstream.connections.at(-1)!;
+    await github.closed;
+    const got = github.body();
+    const sent = Buffer.concat(units.slice(0, issued));
+    let same = 0;
+    while (same < got.length && got[same] === sent[same]) same++;
+    assert.equal(
+      same,
+      got.length,
+      `GitHub's ${got.length} body bytes leave git's request at ${same}`,
+    );
+    assert.ok(edge.observed[0]!.request <= maxBytes);
+    await writing;
+  } finally {
+    hold.restore();
+  }
 });
 
 // --- E-conn, E-time, E-gate ---------------------------------------------
