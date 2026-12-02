@@ -2094,7 +2094,7 @@ test("AC1, AC2: /anthropic-mcp reaches only its fixed host with the account's be
   // An unknown prefix that only starts like the MCP one.
   assert.equal(
     (await machineSend(rig, "POST", "/anthropic-mcpX/v1")).status,
-    404,
+    400,
   );
   assert.deepEqual(rig.pins(), [], "a session-less account call pins nothing");
 

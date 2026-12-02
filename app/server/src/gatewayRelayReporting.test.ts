@@ -549,7 +549,7 @@ test("I001: CONNECT shares ordinary and fallback ids but never reserves ingest t
     direct: true,
     headers: ["x-pandeck-relay-id", rid(1)],
   });
-  assert.equal(ordinary.status, 404);
+  assert.equal(ordinary.status, 400);
   assert.match(
     await connectRaw(r, ["x-pandeck-relay-id", rid(1)]),
     /^HTTP\/1\.1 409 /,
@@ -931,7 +931,7 @@ test.each([
 );
 
 test.each([
-  ["/unknown-route", [], 404],
+  ["/unknown-route", [], 400],
   ["/anthropic/v1/messages", [], 403],
   ["/mcp", [], 401],
   ["/mcp", ["origin", "https://example.test"], 403],
@@ -1067,7 +1067,7 @@ test("T2 malformed or repeated ids are ignored, served and diagnosed without ech
     ["x-pandeck-relay-id", rid(1), "X-Pandeck-Relay-Id", rid(1)],
   ]) {
     const answer = await send(r, "/unknown", { direct: true, headers });
-    assert.equal(answer.status, 404);
+    assert.equal(answer.status, 400);
   }
   const rows = r.records().filter((row) => row.via === "gateway");
   assert.equal(rows.length, 2);
@@ -1098,7 +1098,7 @@ test.each([
     open.push(() => agent.destroy());
     assert.equal(
       (await send(r, "/unknown", { direct: true, agent })).status,
-      404,
+      400,
     );
     const file = join(r.stateDir, "clients.json");
     const good = readFileSync(file, "utf8");
@@ -1277,7 +1277,7 @@ test("T7 compaction drops a genuine missing fallback with a count, but serves th
     direct: true,
     headers: ["x-pandeck-relay-id", rid(2)],
   });
-  assert.equal(live.status, 404);
+  assert.equal(live.status, 400);
   assert.equal(r.records().filter((row) => row.rid === rid(2)).length, 1);
   assert.ok(r.lines.some((line) => line.includes("rid=below-floor")));
 });
@@ -1490,7 +1490,7 @@ test("T5 edge dedup survives eviction of the original record from the entire UI 
     for (let n = 0; n < 5001; n++)
       assert.equal(
         (await send(r, "/evict", { direct: true, agent })).status,
-        404,
+        400,
       );
   } finally {
     agent.destroy();
@@ -1789,7 +1789,7 @@ test("T6 real out-of-order relay completions deliver rid 3 before rid 1 without 
   first.on("error", () => {});
   await r.until(() => r.proxy.held > held);
   r.proxy.holdUp = false;
-  assert.equal((await send(r, "/two")).status, 404);
+  assert.equal((await send(r, "/two")).status, 400);
   held = r.proxy.held;
   r.proxy.holdUp = true;
   const third = http.get(`${r.relay.url}/three`);

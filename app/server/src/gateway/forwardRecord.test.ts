@@ -332,15 +332,15 @@ test.each([
     "/anthropic-mcpX/v1/messages?q=SENTINEL",
     "",
     "/anthropic-mcpX/v1/messages",
-    404,
+    400,
   ],
   [
     "/anthropic-mcp.evil/v1/messages",
     "",
     "/anthropic-mcp.evil/v1/messages",
-    404,
+    400,
   ],
-  ["/ANTHROPIC-MCP/v1/messages", "", "/ANTHROPIC-MCP/v1/messages", 404],
+  ["/ANTHROPIC-MCP/v1/messages", "", "/ANTHROPIC-MCP/v1/messages", 400],
   [
     "/anthropic/v1/messages?q=SENTINEL",
     "api.anthropic.com",
@@ -375,7 +375,7 @@ test.each([
         path,
         status,
         "refused",
-        status === 404 ? "unknown-prefix" : "unknown-lease",
+        status === 400 ? "unknown-prefix" : "unknown-lease",
         undefined,
       ],
     );

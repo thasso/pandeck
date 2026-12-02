@@ -111,6 +111,21 @@ test("1424: machine-session-limited takes Anthropic's rate-limit type", () => {
   );
 });
 
+test("1512: only unknown-prefix is a marked 400 invalid_request_error in both shapes", () => {
+  const refusal: Refusal = { case: "unknown-prefix" };
+  for (const shape of ["claude", "codex"] as const) {
+    const response = refusalResponse(refusal, shape);
+    assert.equal(response.status, 400);
+    assert.equal(response.retryAfter, undefined);
+    const error = JSON.parse(response.body).error;
+    assert.equal(error.type, "invalid_request_error");
+    if (shape === "codex") assert.equal(error.code, "invalid_request_error");
+    assert.equal(error.message, refusalText(refusal));
+    assert.ok(isGatewayRefusal(error.message));
+    assert.equal(isNeedsLoginRefusal(error.message), false);
+  }
+});
+
 test("1430 PR3: the floors' refusals are marked 403s in each shape and echo nothing", () => {
   for (const refusal of [
     { case: "denied", id: "method" },

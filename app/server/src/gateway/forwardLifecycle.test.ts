@@ -136,7 +136,7 @@ for (const abort of [false, true])
       [refused.status, refused.outcome, refused.reason],
       abort
         ? [null, "failed", "client-closed"]
-        : [404, "refused", "unknown-prefix"],
+        : [400, "refused", "unknown-prefix"],
     );
     assert.equal(forwarded.account, "Account a");
     assert.equal(refused.account, undefined);

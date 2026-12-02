@@ -1231,8 +1231,21 @@ ships in phase 2, on the server's host. Its same-host form:
   message starts with "Pandeck gateway:". The server's error classifier never
   counts a marked message as a dead login (`providerErrors.ts`). An upstream 401
   passes through unchanged and still counts as today until G5c reads the
-  gateway's login state ("Renewal" below).
-- Remote Workers reach it over TLS from phase 4.
+  gateway's login state ("Renewal" below). An unknown path prefix gets a local
+  400 `invalid_request_error`, not a 404: the Claude CLI bundled with SDK
+  0.3.329 (CLI 2.1.329) drops a 404's body and reports `model_not_found`, while
+  403 becomes `authentication_failed`. The 400 preserves the marker and stays an
+  unknown failure, never a stored model refusal. Its bounded fast local retries
+  are accepted: the engine contract allows one to six attempts within ten
+  seconds, with no upstream request, renewal, credential use or server lease.
+  Each attempt writes an ordinary unknown-prefix refusal log entry, without an
+  account binding. `x-should-retry: false` does not stop these attempts, so the
+  gateway does not add it. Upstream 404s still pass through and can identify a
+  model the account cannot use.
+- Remote Workers reach it over TLS from phase 4. The unknown-prefix status fix
+  needs an updated gateway binary in remote and client mode too, but no worker,
+  gateway-control or gateway-client protocol bump: it changes only the HTTP
+  refusal status/type, not any method, field, framing or lease semantics.
 
 The server drives the gateway over its control channel, **gateway control 1.4**:
 the worker protocol's codec and connection framing under a version of its own,
