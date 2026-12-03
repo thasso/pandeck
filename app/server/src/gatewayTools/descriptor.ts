@@ -18,7 +18,7 @@
  *   401/403 keep the fixed credential text; 5xx, network errors and timeouts
  *   stay fixed.
  */
-import type { GithubCredential } from "./github.ts";
+import type { GithubAccess } from "./github.ts";
 import type { SlackAccessView } from "./slack.ts";
 import type { AttachedUpload, UploadEntry } from "./uploads.ts";
 import type {
@@ -328,13 +328,22 @@ export type SlackToolDescriptor = ToolDescriptorBase & {
   ): Promise<unknown>;
 };
 
-/** A read run with the user's GitHub access view (Task-1449). */
+/**
+ * A GitHub tool's context (Task-1566 O1): instead of one credential, the
+ * call-scoped composite of the user's GitHub connection and personal access
+ * token, from which `githubRoute` picks exactly one per call.
+ */
+export type GithubToolContext = Omit<ToolContext<never>, "credential"> & {
+  github: GithubAccess;
+};
+
+/** A read run as the calling user on GitHub (Task-1449, Task-1566). */
 export type GithubToolDescriptor = ToolDescriptorBase & {
   integration: "github";
   /** Answers a JSON-serializable result; params passed the schema. */
   execute(
     params: Record<string, unknown>,
-    ctx: ToolContext<GithubCredential>,
+    ctx: GithubToolContext,
   ): Promise<unknown>;
 };
 

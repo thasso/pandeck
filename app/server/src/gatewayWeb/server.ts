@@ -10,7 +10,10 @@
  * `/auth/slack/callback`, its status and clear; Task-1453), the GitHub record
  * (with `github.clientId`, "Connect GitHub" the same way,
  * `/auth/github/callback`, its status, clear and a repository check that
- * answers a read token's expiry, never the token; Task-1445),
+ * answers a read token's expiry, never the token; Task-1445), the user's
+ * GitHub personal access token (with `githubPersonalTokens`, its status,
+ * set, check and clear under `/api/integrations/github-pat`, else 404;
+ * Task-1566),
  * clients and MCP tokens (`/api/clients*`, `GatewayWebClients`), the user's
  * clients' requests (`GET /api/requests`, `GatewayWebRequests`), machines'
  * enrollment requests (`/api/enrollments/*`, Task-1410: looked up and decided
@@ -50,6 +53,7 @@ import {
   type GatewayUiGithub,
   type GatewayUiGithubCheck,
   type GatewayUiGithubConnectCode,
+  type GatewayUiGithubPat,
   type GatewayUiLogin,
   type GatewayUiLoginStart,
   type GatewayUiMcpToken,
@@ -59,6 +63,7 @@ import {
   type GatewayUiSlack,
   type GatewayUiSlackConnectCode,
   decodeGatewayUiGithubCheckRequest,
+  decodeGatewayUiGithubPatSetRequest,
   isGatewayUiDisplayText,
   isGatewayUiGithubLogin,
 } from "@assistant/shared/gatewayUi";
@@ -125,6 +130,7 @@ const GITHUB_COOKIE = "__Host-pgw_github";
 const GITHUB_CONNECT_PATH = "/api/integrations/github/connect";
 const GITHUB_CALLBACK_PATH = "/auth/github/callback";
 const GITHUB_CHECK_PATH = "/api/integrations/github/check";
+const GITHUB_PAT_PATH = "/api/integrations/github-pat";
 /**
  * A provider's authorization code, printable ASCII only. Atlassian's grows with
  * the scopes granted (2,581 characters for the 29-scope list), so the bound is
@@ -168,6 +174,9 @@ const INTEGRATION_STATUS: Record<IntegrationsRefusalCode, number> = {
   integration_not_configured: 503,
   integration_team_mismatch: 422,
   integration_denied: 403,
+  github_pat_other_user: 409,
+  github_identity_unproven: 409,
+  vault_unsealed: 503,
 };
 
 /** A connect refusal as the callback's `?atlassian=` code. */
@@ -389,6 +398,7 @@ export async function startGatewayWeb(
       | GatewayUiRequests
       | GatewayUiSlack
       | GatewayUiGithub
+      | GatewayUiGithubPat
       | GatewayUiGithubCheck,
     headers: Record<string, string> = {},
   ): void =>
@@ -639,6 +649,8 @@ export async function startGatewayWeb(
             }),
         });
 
+  /** Task-1566: off, every personal access token route answers 404. */
+  const githubPats = config.githubPersonalTokens === true;
   const githubClientId = config.github?.clientId;
   /**
    * "Connect GitHub" (Task-1445): with `github.clientId`. The App's secret
@@ -823,6 +835,98 @@ export async function startGatewayWeb(
   };
 
   /**
+   * The user's GitHub personal access token (Task-1566), only with the
+   * switch: `GET` its status, `POST /set` exactly `{token}` (else
+   * `bad_request` with no call), `POST /check` (one `GET /user`), `POST
+   * /clear`. Every answer is built here from fixed fields, never the token;
+   * a log line names the operation, the user and a fixed outcome only.
+   */
+  const githubPat = async (
+    method: string,
+    path: string,
+    body: Buffer,
+    userId: string,
+    res: ServerResponse,
+    held: <T>(run: () => Promise<T>) => Promise<T>,
+  ): Promise<void> => {
+    const answer = (status: GatewayUiGithubPat): GatewayUiGithubPat =>
+      status.configured
+        ? {
+            configured: true,
+            ...(isGatewayUiGithubLogin(status.login)
+              ? { login: status.login }
+              : {}),
+            ...(status.tokenKind !== undefined
+              ? { tokenKind: status.tokenKind }
+              : {}),
+            ...(status.addedAt !== undefined
+              ? { addedAt: status.addedAt }
+              : {}),
+            ...(status.problem !== undefined
+              ? { problem: status.problem }
+              : {}),
+          }
+        : { configured: false };
+    /** Runs `run` under the longer bound, logging its fixed outcome. */
+    const logged = async <T>(
+      operation: "set" | "check" | "clear",
+      run: () => Promise<T>,
+    ): Promise<T> => {
+      try {
+        const result = await held(run);
+        log(`ui integration github-pat: ${operation} ok user=${userId}`);
+        return result;
+      } catch (err) {
+        log(
+          err instanceof IntegrationsRefusal
+            ? `ui integration github-pat: ${operation} refused (${err.code}) user=${userId}`
+            : `ui integration github-pat: ${operation} failed user=${userId}`,
+        );
+        throw err;
+      }
+    };
+    if (path === GITHUB_PAT_PATH && method === "GET")
+      return json(
+        res,
+        200,
+        answer(
+          await held(() =>
+            integrations.githubPatStatus(userId, { check: false }),
+          ),
+        ),
+      );
+    if (method !== "POST") return text(res, 404, "not found");
+    if (path === `${GITHUB_PAT_PATH}/set`) {
+      const request = decodeGatewayUiGithubPatSetRequest(parseJson(body));
+      if (!request) return json(res, 400, { error: "bad_request" });
+      return json(
+        res,
+        200,
+        answer(
+          await logged("set", () =>
+            integrations.setGithubPat(userId, request.token),
+          ),
+        ),
+      );
+    }
+    if (path === `${GITHUB_PAT_PATH}/check`)
+      return json(
+        res,
+        200,
+        answer(
+          await logged("check", () =>
+            integrations.githubPatStatus(userId, { check: true }),
+          ),
+        ),
+      );
+    if (path === `${GITHUB_PAT_PATH}/clear`) {
+      await logged("clear", () => integrations.clearGithubPat(userId));
+      return noContent(res);
+    }
+    return text(res, 404, "not found");
+  };
+
+  /**
    * `/api/integrations/*` and `/api/clients*`, behind the session; the user
    * comes only from it. Log lines name the user and client ids only.
    */
@@ -891,6 +995,15 @@ export async function startGatewayWeb(
           path.startsWith("/api/integrations/slack/")
         )
           return text(res, 404, "not found");
+        if (
+          path === GITHUB_PAT_PATH ||
+          path.startsWith(`${GITHUB_PAT_PATH}/`)
+        ) {
+          // Off: 404 after the session check, before the body is parsed or
+          // the vault is asked (`handle` has already read it, bounded).
+          if (!githubPats) return text(res, 404, "not found");
+          return await githubPat(method, path, body, userId, res, held);
+        }
         if (path === "/api/integrations/github" && method === "GET") {
           // Answered without a vault call where GitHub is not offered.
           if (githubSignIn === undefined)
@@ -905,6 +1018,9 @@ export async function startGatewayWeb(
               : {}),
             ...(status.problem !== undefined
               ? { problem: status.problem }
+              : {}),
+            ...(status.patProblem !== undefined
+              ? { patProblem: status.patProblem }
               : {}),
           };
           return json(res, 200, answer);

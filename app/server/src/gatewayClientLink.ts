@@ -33,16 +33,20 @@
  * for its bytes, `uploadApplyCallMs(W)`, at most 155 s. GitHub work for a
  * repository the gateway's GitHub App installation covers (gateway client
  * 1.6, Task-1448) goes out as `github.api` through `remoteGithub.ts`, which
- * reads the coverage after every connect.
+ * reads the coverage after every connect; any other repository's, with
+ * `credential: "pat"` (1.7, Task-1566), only to an edge whose handshake
+ * named 1.7 or later.
  */
 import {
   mirrorRemoteCredentialProfiles,
   type RemoteCredentialProfile,
 } from "./credentialProfiles.ts";
 import { errorText } from "./errors.ts";
+import type { GithubGatewayRequest } from "./githubClient.ts";
 import {
   CLIENT_METHODS,
   GATEWAY_CLIENT_PROTOCOL,
+  GITHUB_API_PAT_MINOR,
   FileAnswerRefusal,
   decodeAccounts,
   decodeClientIdentity,
@@ -58,6 +62,7 @@ import {
   decodeUploadOpenAnswer,
   decodeUploadPutAnswer,
   decodeUploadReleaseAnswer,
+  gatewayClientSpeaks,
   encodeClientMessage,
   UNKNOWN_LOGIN,
   type ClientAccount,
@@ -314,7 +319,9 @@ export function startGatewayClientLink(
       remoteLoginsReconnected();
       resolveReady(true);
       void readIntegrationStatus(opened);
-      github.connected();
+      github.connected(
+        gatewayClientSpeaks(opened.peerVersion, GITHUB_API_PAT_MINOR),
+      );
     } catch (err) {
       log(`unavailable: ${failure(err)}`);
       // An unpublished dial goes with its failed connect; the redial replaces it.
@@ -489,13 +496,21 @@ export function startGatewayClientLink(
    * and settles it at once; the edge's late answer retires the request
    * unread. It never throws: a failure is the edge's code, or
    * `gateway_unavailable` when the link could not ask or read the answer.
+   * A `credential: "pat"` request goes only to an edge whose handshake
+   * named 1.7 or later; an older one never sees the key
+   * (`pat_unsupported`).
    */
   const githubCall = async (
-    request: object,
+    request: GithubGatewayRequest,
     signal: AbortSignal,
   ): Promise<RemoteGithubResult> => {
     const opened = connection;
     if (!opened) return { ok: false, code: "gateway_unavailable" };
+    if (
+      request.credential !== undefined &&
+      !gatewayClientSpeaks(opened.peerVersion, GITHUB_API_PAT_MINOR)
+    )
+      return { ok: false, code: "pat_unsupported" };
     const aborted: RemoteGithubResult = { ok: false, code: "aborted" };
     let stop = (): void => {};
     const stopped = new Promise<RemoteGithubResult>((resolve) => {

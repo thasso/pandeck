@@ -11,6 +11,7 @@ import {
   toolGroupsFor,
 } from "./catalog.ts";
 import { updateConfluenceSettings } from "../confluenceSettings.ts";
+import { GITHUB_DOWNLOAD_DESCRIPTION } from "../githubDownload.ts";
 import { updateGithubSettings } from "../githubSettings.ts";
 import { updateJiraSettings } from "../jiraSettings.ts";
 import { updateSlackSettings } from "../slackSettings.ts";
@@ -1248,6 +1249,53 @@ describe("client mode: the gateway's GitHub reads (Task-1449)", () => {
         toolGroupsFor(persona).map((g) => [g.id, g.tools.map((t) => t.name)]),
         local.get(persona),
       );
+  });
+
+  test("github_download_file: the gateway's in gateway-github in client mode, the local twin in github-code only in server mode (Task-1566 V6b)", () => {
+    // Server mode: the local twin in github-code, a local side effect.
+    for (const persona of PERSONAS) {
+      const code = toolGroupsFor(persona).find((g) => g.id === "github-code");
+      assert.ok(code, persona);
+      const twin = code.tools.find((t) => t.name === "github_download_file");
+      assert.ok(twin, persona);
+      assert.equal(twin.sideEffects, "local");
+      assert.equal(twin.description, GITHUB_DOWNLOAD_DESCRIPTION);
+    }
+    clientMode([
+      ...LISTING,
+      {
+        name: "github_download_file",
+        description: "ignored",
+        inputSchema: { type: "object" },
+        effect: "read",
+        actionKey: "github:read",
+        file: {
+          limitParam: "maxBytes",
+          defaultBytes: 25 * 1024 * 1024,
+          maxBytes: 100 * 1024 * 1024,
+        },
+      },
+    ]);
+    for (const persona of PERSONAS) {
+      const groups = toolGroupsFor(persona);
+      assert.equal(
+        groups.find((g) => g.id === "github-code"),
+        undefined,
+        persona,
+      );
+      const group = groups.find((g) => g.id === "gateway-github")!;
+      const remote = group.tools.find((t) => t.name === "github_download_file");
+      assert.ok(remote, persona);
+      assert.equal(remote.sideEffects, "local");
+      // The local definition, not the listing's text.
+      assert.equal(remote.description, GITHUB_DOWNLOAD_DESCRIPTION);
+      const names = agentToolsFor(persona).map((t) => t.name);
+      assert.equal(
+        names.filter((n) => n === "github_download_file").length,
+        1,
+        persona,
+      );
+    }
   });
 
   test("connection and the GitHub toggle gate the group; a vanished name stays in it", () => {

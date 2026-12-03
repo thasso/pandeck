@@ -1,5 +1,5 @@
 /**
- * `gateway-vault/1.3` (plan Task-1394, ADR-0005): what the edge and a vault
+ * `gateway-vault/1.4` (plan Task-1394, ADR-0005): what the edge and a vault
  * running as its own process send each other over the worker protocol's
  * framing, on mutual TLS where each side trusts exactly the other's
  * self-signed certificate. The edge dials (`remoteVault.ts`); the vault
@@ -20,12 +20,19 @@
  *   `integrations.clear {userId, integration}` answer `{}`, or fail with
  *   `VAULT_LOCKED`; `integrations.get {userId, integration}` answers
  *   `{record}`, an `IntegrationRecord`. `integration` is `atlassian`, (1.2)
- *   `slack` or (1.3) `github`. A put credential is opaque JSON, at most
+ *   `slack`, (1.3) `github` or (1.4, Task-1566) `github-pat`. A put credential is opaque JSON, at most
  *   `MAX_INTEGRATION_CREDENTIAL` characters (Task-1397); a put for `slack` or
  *   `github` is refused as invalid, since only a connect writes those
  *   records. For an OAuth record the vault answers the access view instead,
  *   or `rejected` once the provider refused its refresh (Task-1411,
- *   Task-1452, Task-1444).
+ *   Task-1452, Task-1444); from 1.4 GitHub's view also carries
+ *   `githubUserId`, and `rejected` still carries no identity.
+ * - (1.4) A `github-pat` record is the user's GitHub personal access token,
+ *   put by the edge and answered verbatim like an Atlassian API token. Only a
+ *   sealing vault takes one: a put to a vault without recipients fails with
+ *   `VAULT_UNSEALED` and writes nothing (no unsealed fallback). It has no
+ *   connect, refresh or `github.token`. An edge never sends `github-pat` to
+ *   a vault that answered an older version (`vaultSpeaks`).
  * - `integrations.connect {userId, integration, code, redirectUri, site?,
  *   team?}` (1.1; `slack` and `team` 1.2, `github` 1.3) answers `{connect}`, an
  *   `IntegrationConnect` of that integration: the vault exchanges the code
@@ -67,9 +74,21 @@ import type {
 } from "../workerProtocol/connection.ts";
 import type { LeaseProvider } from "./leases.ts";
 
-export const GATEWAY_VAULT_VERSION = "gateway-vault/1.3";
+export const GATEWAY_VAULT_VERSION = "gateway-vault/1.4";
 
 const VAULT_VERSION_RE = /^gateway-vault\/(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
+
+/**
+ * Whether a peer that named `version` speaks at least `1.<minor>`: an edge
+ * asks an older vault nothing it cannot answer. Undefined is no.
+ */
+export function vaultSpeaks(
+  version: string | undefined,
+  minor: number,
+): boolean {
+  const match = VAULT_VERSION_RE.exec(version ?? "");
+  return match?.[1] === "1" && Number(match[2]) >= minor;
+}
 
 export const GATEWAY_VAULT_PROTOCOL: ConnectionProtocol = {
   version: GATEWAY_VAULT_VERSION,
@@ -150,6 +169,8 @@ export const LOGIN_UNAVAILABLE = "login_unavailable";
 export const VAULT_INVALID_PARAMS = "invalid_params";
 /** A sealing vault no human has unlocked since it started. */
 export const VAULT_LOCKED = "vault_locked";
+/** A `github-pat` put to a vault that keeps no sealed store (1.4). */
+export const VAULT_UNSEALED = "vault_unsealed";
 
 /** The file a user's integration credential lives in, in its directory. */
 export const INTEGRATION_FILE = "integration.json";
@@ -158,12 +179,13 @@ const INTEGRATIONS: ReadonlySet<unknown> = new Set([
   "atlassian",
   "slack",
   "github",
+  "github-pat",
 ]);
 
 /** Whether the vault keeps credentials of this integration. */
 export function isIntegration(
   value: unknown,
-): value is "atlassian" | "slack" | "github" {
+): value is "atlassian" | "slack" | "github" | "github-pat" {
   return INTEGRATIONS.has(value);
 }
 

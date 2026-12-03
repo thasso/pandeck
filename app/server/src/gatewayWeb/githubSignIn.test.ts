@@ -310,6 +310,9 @@ function fakeIntegrations() {
       // As the edge does: the expiry only, never the token.
       return { expiresAt: EXPIRES_AT };
     },
+    githubPatStatus: () => Promise.reject(new Error("unused")),
+    setGithubPat: () => Promise.reject(new Error("unused")),
+    clearGithubPat: () => Promise.reject(new Error("unused")),
   };
   return {
     integrations,

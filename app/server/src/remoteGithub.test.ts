@@ -13,12 +13,13 @@ import type {
   GithubGatewayConfig,
   GithubGatewayRequest,
 } from "./githubClient.ts";
-import { githubRequest } from "./githubClient.ts";
+import { githubPrincipal, githubRequest } from "./githubClient.ts";
 import { resolveGithubLinkedIssues } from "./githubLinkedIssues.ts";
 import {
   githubGatewayConfigFor,
   githubGatewayConfigIfCovering,
   githubGatewayCoverage,
+  githubGatewayPatConfig,
   installRemoteGithub,
   type RemoteGithubHandle,
   type RemoteGithubLimits,
@@ -145,7 +146,7 @@ const reads = (calls: GithubGatewayRequest[]) =>
 
 async function connectAndRead(calls: GithubGatewayRequest[]): Promise<void> {
   const before = reads(calls);
-  handle!.connected();
+  handle!.connected(false);
   await vi.waitFor(() => expect(reads(calls)).toBeGreaterThan(before));
   await idle();
 }
@@ -410,7 +411,7 @@ for (const code of [
     expect(githubGatewayCoverage()).toEqual(FULL);
     const config = coveredConfig();
     hold = true;
-    handle!.connected();
+    handle!.connected(false);
     await vi.waitFor(() => expect(arrived).toBe(true));
     cleared = true;
     await expect(
@@ -444,7 +445,7 @@ test("O9: a 404 on page 1 of a selected installation keeps the coverage and runs
   await connectAndRead(calls);
   gone = true;
   const before = reads(calls);
-  handle!.connected();
+  handle!.connected(false);
   await vi.waitFor(() => expect(reads(calls)).toBe(before + 2));
   await new Promise((resolve) => setTimeout(resolve, 100));
   expect(reads(calls)).toBe(before + 2);
@@ -460,12 +461,12 @@ test("O10: after uninstall no timer is pending, the running read is aborted and 
       holdRead ? hang(request, signal) : handler(request, signal),
     { refreshMs: 10 * 60_000, disconnectedRefreshMs: 60_000 },
   );
-  handle!.connected();
+  handle!.connected(false);
   await vi.waitFor(() => expect(githubGatewayCoverage()).toEqual(FULL));
   // The 10-minute read is scheduled; hold the next read open.
   expect(vi.getTimerCount()).toBe(1);
   holdRead = true;
-  handle!.connected();
+  handle!.connected(false);
   await vi.waitFor(() => expect(signals.length).toBe(4));
   const running = signals.at(-1)!;
   expect(running.aborted).toBe(false);
@@ -655,3 +656,101 @@ test("the 20 s bound settles a hung call with a fixed text and cancels it", asyn
   );
   expect(signals.at(-1)?.aborted).toBe(true);
 });
+
+/* ------------------- the personal access token config (1.7) ------------------- */
+
+test("V5: the PAT config exists in client mode unless the edge is known older than 1.7, or has no github.api", async () => {
+  expect(githubGatewayPatConfig()).toBeNull();
+  const handler = github();
+  let code = "";
+  const { calls } = install((request, signal) =>
+    code && request.path.startsWith("/repos/")
+      ? refused(code)
+      : handler(request, signal),
+  );
+  // Before the first connect the version is unknown.
+  expect(githubGatewayPatConfig()?.credential).toBe("pat");
+  handle!.connected(false);
+  expect(githubGatewayPatConfig()).toBeNull();
+  await idle();
+  handle!.connected(true);
+  expect(githubGatewayPatConfig()?.credential).toBe("pat");
+  await connectAndRead(calls);
+  // `connectAndRead` reconnects as 1.6.
+  expect(githubGatewayPatConfig()).toBeNull();
+  handle!.connected(true);
+  await idle();
+  const pat = githubGatewayPatConfig()!;
+  code = "unknown_method";
+  await expect(githubRequest(pat, "GET", "/repos/gamma/web")).rejects.toThrow(
+    "update the gateway",
+  );
+  expect(githubGatewayPatConfig()).toBeNull();
+  handle!.connected(true);
+  expect(githubGatewayPatConfig()).not.toBeNull();
+  handle!.uninstall();
+  handle = undefined;
+  expect(githubGatewayPatConfig()).toBeNull();
+});
+
+test("V5: the PAT config sends credential pat and keeps its own login and principal", async () => {
+  const handler = github();
+  const { calls } = install((request, signal) =>
+    request.path === "/repos/gamma/web"
+      ? answer(200, {}, {}, request.credential === "pat" ? "octo-pat" : LOGIN)
+      : handler(request, signal),
+  );
+  handle!.connected(true);
+  await vi.waitFor(() => expect(githubGatewayCoverage()).toEqual(FULL));
+  const pat = githubGatewayPatConfig()!;
+  const user = githubGatewayConfigFor("acme", "web")!;
+  expect(pat.gateway.login).toBeNull();
+  calls.length = 0;
+  const viaPat = await githubRequest(pat, "GET", "/repos/gamma/web");
+  expect(calls.map((call) => call.credential)).toEqual(["pat"]);
+  expect(viaPat.principal).toBe("gateway-pat:octo-pat");
+  expect(githubPrincipal(pat)).toBe("gateway-pat:octo-pat");
+  expect(githubPrincipal(user)).toBe(`gateway:${LOGIN}`);
+  calls.length = 0;
+  const viaUser = await githubRequest(user, "GET", "/repos/gamma/web");
+  expect(calls.map((call) => call.credential)).toEqual([undefined]);
+  expect(viaUser.principal).toBe(`gateway:${LOGIN}`);
+  // The same login under both credentials still names two principals.
+  expect(githubPrincipal({ ...pat, gateway: user.gateway })).toBe(
+    `gateway-pat:${LOGIN}`,
+  );
+  expect(pat.gateway.login).toBe("octo-pat");
+});
+
+test.each([
+  [
+    "github_pat_other_user",
+    "The personal access token on the gateway belongs to another GitHub account than your GitHub connection; replace or remove it on the gateway page.",
+  ],
+  [
+    "github_identity_unproven",
+    "Your GitHub connection on the gateway needs to be connected again before its personal access token can be used; reconnect or remove GitHub on the gateway page.",
+  ],
+  [
+    "pat_unsupported",
+    "The gateway does not forward GitHub requests with its personal access token; update the gateway.",
+  ],
+])(
+  "V5: %s answers its fixed text and keeps the coverage",
+  async (code, text) => {
+    const handler = github();
+    install((request, signal) =>
+      request.credential === "pat" ? refused(code) : handler(request, signal),
+    );
+    handle!.connected(true);
+    await vi.waitFor(() => expect(githubGatewayCoverage()).toEqual(FULL));
+    const pat = githubGatewayPatConfig()!;
+    await expect(
+      githubRequest(pat, "GET", "/repos/gamma/web/issues/1"),
+    ).rejects.toThrow(text);
+    expect(githubGatewayCoverage()).toEqual(FULL);
+    // An edge the link found older than 1.7 gets no PAT config until the
+    // next connect says otherwise.
+    expect(githubGatewayPatConfig() === null).toBe(code === "pat_unsupported");
+  },
+);

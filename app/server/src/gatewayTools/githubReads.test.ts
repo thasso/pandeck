@@ -40,8 +40,9 @@ const GOLDEN_DIR = new URL("../tools/github/__golden__/", import.meta.url);
 const golden = (file: string) =>
   readFileSync(new URL(file, GOLDEN_DIR), "utf8");
 
+/** T6 (Task-1566): credential-neutral. */
 const NOT_FOUND =
-  "GitHub found nothing there, or neither you nor the gateway's GitHub App can see it.";
+  "GitHub found nothing there, or your GitHub credentials on the gateway cannot see it.";
 const REFUSED = "GitHub refused the request: permission, SSO or rate limit.";
 const UNPROCESSABLE =
   "GitHub could not process the request; check the query or parameters.";
@@ -120,12 +121,14 @@ const READ_NAMES = [
 ];
 
 describe("V2a: the registry", () => {
-  test("the edge serves the 11 reads, read-only under github:read, and not notifications, ref checks or the watch", () => {
-    const github = EDGE_TOOLS.filter((tool) => tool.name.startsWith("github_"));
+  test("the edge serves the 11 reads, read-only under github:read, then only the download file tool, and not notifications, ref checks or the watch", () => {
+    const all = EDGE_TOOLS.filter((tool) => tool.name.startsWith("github_"));
+    // Task-1566 M4: the one file tool follows the reads (githubDownload.test.ts).
     assert.deepEqual(
-      github.map((tool) => tool.name),
-      READ_NAMES,
+      all.map((tool) => tool.name),
+      [...READ_NAMES, "github_download_file"],
     );
+    const github = all.slice(0, READ_NAMES.length);
     assert.deepEqual(github, GITHUB_EDGE_READS);
     for (const tool of github) {
       assert.equal(tool.effect, "read", tool.name);

@@ -85,6 +85,7 @@ import { assistantGoogleMeetTools } from "./google/googleMeetTools.ts";
 import { assistantConfluenceTools } from "./confluence/confluenceTools.ts";
 import { assistantJiraTools } from "./jira/jiraTools.ts";
 import { remoteToolsFor } from "./gateway/remoteToolGroup.ts";
+import { githubDownloadFileTool } from "./github/githubDownloadTool.ts";
 import { remoteToolPort } from "../remoteTools.ts";
 import { assistantAttachmentTools } from "./knowledge/attachmentTools.ts";
 import { assistantDocumentTools } from "./knowledge/documentTools.ts";
@@ -265,6 +266,7 @@ const TOOL_SIDE_EFFECTS: Record<string, ToolSideEffects> = {
   github_search_repositories: "none",
   github_search_code: "none",
   github_get_content: "none",
+  github_download_file: "local",
   github_list_notifications: "none",
   github_search_issues: "none",
   github_get_issue: "none",
@@ -818,9 +820,9 @@ function githubReadToolGroups(): UnclassifiedToolGroup[] {
           id: "gateway-github",
           label: "GitHub (gateway)",
           description:
-            "GitHub reads through the user's credential gateway with the user's own GitHub account: repositories, code search and files, issue/PR search and detailed issue and pull-request reads, org activity, and Actions runs, jobs and logs.",
+            "GitHub reads through the user's credential gateway with the user's own GitHub account: repositories, code search and files, whole-file downloads into the session, issue/PR search and detailed issue and pull-request reads, org activity, and Actions runs, jobs and logs.",
           searchHint:
-            "github repository repo code file content issue pull request pr review org activity actions workflow run job log gateway",
+            "github repository repo code file content download binary issue pull request pr review org activity actions workflow run job log gateway",
           loading: "deferred",
           family: "integration",
           gate: "gatewayGithub",
@@ -853,11 +855,11 @@ function githubReadToolGroups(): UnclassifiedToolGroup[] {
           id: "github-code",
           label: "GitHub code",
           description:
-            "GitHub: search code across accessible repositories and read files/directories at a ref.",
+            "GitHub: search code across accessible repositories, read files/directories at a ref, and download a whole file into the session.",
           loading: "deferred",
           family: "integration",
           gate: "github",
-          tools: githubCodeTools,
+          tools: [...githubCodeTools, githubDownloadFileTool],
         },
         {
           id: "github-collaboration",

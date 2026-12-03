@@ -188,6 +188,7 @@ describe("integration tool exposure", () => {
     assert.deepEqual(
       [...github].filter((name) => name.startsWith("github_")).sort(),
       [
+        "github_download_file",
         "github_get_actions_job_log",
         "github_get_actions_run",
         "github_get_content",

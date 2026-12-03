@@ -92,6 +92,8 @@ export type RemoteWriteName = keyof typeof WRITE_TOOLS;
 
 /** The local `confluence_download_attachment`'s cap, 100 MiB (OD-7a1 (a)). */
 const CONFLUENCE_FILE_MAX_BYTES = 100 * 1024 * 1024;
+/** The local `github_download_file`'s cap, 100 MiB (Task-1566 PD5). */
+const GITHUB_FILE_MAX_BYTES = 100 * 1024 * 1024;
 
 /**
  * The gateway file tools Pandeck offers (Task-1441 P7a, AC7 and H3), by tool
@@ -110,6 +112,12 @@ const FILE_TOOLS = {
     actionKey: "confluence:read",
     limitParam: "maxBytes",
     hardMaxBytes: CONFLUENCE_FILE_MAX_BYTES,
+  },
+  github_download_file: {
+    product: "github",
+    actionKey: "github:read",
+    limitParam: "maxBytes",
+    hardMaxBytes: GITHUB_FILE_MAX_BYTES,
   },
 } as const satisfies Record<
   string,

@@ -2017,16 +2017,17 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.6`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.7`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
-  Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, and a
-  peer of any 1.x connects), on the worker protocol's framing: `client.hello`,
-  `accounts.list` and the gateway's `accounts.changed`, `leases.grant`,
-  `leases.client` (the server's own requests, one lease per account and client),
-  `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
-  calling client's leases and its user's accounts only; `accounts.remove`; and
-  the login API below.
+  Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
+  its `credential: "pat"`, Task-1566, and a peer of any 1.x connects), on the
+  worker protocol's framing: `client.hello`, `accounts.list` and the gateway's
+  `accounts.changed`, `leases.grant`, `leases.client` (the server's own
+  requests, one lease per account and client), `leases.bindSession`,
+  `leases.revoke` and `leases.reconcileWorker`, all on the calling client's
+  leases and its user's accounts only; `accounts.remove`; and the login API
+  below.
 - **Logins** (Task-1385, M11; the edge's `gateway/logins.ts`, the vault's
   `gateway/vaultLogins.ts` behind `VaultPort.login`):
   `logins.start {kind, accountId?, name?}` answers `{loginId, accountId}`; the
@@ -2349,22 +2350,23 @@ path above.
   `github-ci` keeps only `github_watch_pull_request_checks` and
   `github_get_ref_checks`, which run here, on `github.api` for a covered
   repository ("GitHub API forwarding"); `github_list_notifications` is not
-  offered (D3). Known gap until the gateway also holds the user's PAT (planned
-  follow-up, Task-1440 PR6b): a private repository outside the GitHub App's
-  selection is unreachable in client mode, by these tools and by clone. A
-  connect, a lost connection and a product's toggle reach live sessions as
-  `tools/list_changed` and pi's gate command. The read tools are
-  `sideEffects: "none"`, so Plan keeps them, and a remote name equal to another
-  tool of the persona is left out. Before every call the tool checks the
-  connection, its product's toggle and that the latest listing still offers it,
-  with no gateway call otherwise; then `tools.call` goes out on the link's
-  connection, bounded at 40 s by a cancel (the request stays until the edge
-  answers or the connection ends; that late answer is dropped). Only the edge's
-  `tool_error` and `invalid_params` texts reach the agent; every other failure
-  is Pandeck's fixed text. A pi open (new, existing, fork or staged replacement)
-  waits up to 10 s for the boot's first listing and is otherwise refused with
-  the gateway-unavailable text, so its up-front tool registration holds the
-  gateway's tools.
+  offered (D3). `gateway-github` also holds the file tool `github_download_file`
+  (below); in server mode its local twin sits in `github-code`. A private
+  repository outside the GitHub App's selection is reached by these tools only
+  through the user's personal access token on the gateway ("Tools on the edge",
+  Task-1566); git for it is a known gap (Task-1567). A connect, a lost
+  connection and a product's toggle reach live sessions as `tools/list_changed`
+  and pi's gate command. The read tools are `sideEffects: "none"`, so Plan keeps
+  them, and a remote name equal to another tool of the persona is left out.
+  Before every call the tool checks the connection, its product's toggle and
+  that the latest listing still offers it, with no gateway call otherwise; then
+  `tools.call` goes out on the link's connection, bounded at 40 s by a cancel
+  (the request stays until the edge answers or the connection ends; that late
+  answer is dropped). Only the edge's `tool_error` and `invalid_params` texts
+  reach the agent; every other failure is Pandeck's fixed text. A pi open (new,
+  existing, fork or staged replacement) waits up to 10 s for the boot's first
+  listing and is otherwise refused with the gateway-unavailable text, so its
+  up-front tool registration holds the gateway's tools.
 - **Gateway writes** (Task-1463 P6b, `WRITE_TOOLS` in `remoteTools.ts`,
   `tools/gateway/remoteWrites.ts`, `tools/gateway/remoteApply.ts`).
   `jira_mutate_issue` and `confluence_mutate_page`, listed by the edge as
@@ -2445,18 +2447,26 @@ path above.
   long non-Latin name percent-encoded; the edge does not bound it, so a longer
   one arrives with its file and is refused), stages the bytes once into the
   session's attachments under the edge's name and MIME type, and answers the
-  local tool's result byte for byte (`test/confluenceDownloadOracle.ts`). A
-  plain success is refused: the local tool has none. Every refusal stages
-  nothing. The edge's `tool_error` texts (not found, too large, busy and the
-  rest) reach the agent; Pandeck's own texts are "The gateway sent a file this
-  server can't accept; nothing was saved." for a file it can't take, including a
-  stream on any other call's answer, "The file arrived damaged; nothing was
-  saved. Try again." for a digest mismatch, and "A gateway download is already
-  running; try again when it finishes." One file call runs per Pandeck process.
-  Its slot is held until the request retires: the answer arrived and was staged
-  or refused, or the connection ended. A local timeout or cancel answers the
-  agent at once but keeps the slot, and a late answer is dropped unread. If a
-  request has not retired 300 s after it was sent, the link logs
+  local tool's result byte for byte (`test/confluenceDownloadOracle.ts`).
+  `github_download_file` (Task-1566), listed with `actionKey: "github:read"` and
+  the same `file` shape, joins `gateway-github` the same way under the
+  definition its server-mode twin shares (`githubDownload.ts`, class `local`).
+  Its adapter checks the edge's text exactly: `status: "saved_file"`,
+  `repository` of 1 to 201 characters, `path` of 1 to 4,096, `ref` null or 1 to
+  255, `sha` 40 lowercase hex characters, `size` a safe integer and `lfsPointer`
+  a boolean, and nothing else; it stages the bytes under source `github` and
+  answers `githubDownloadResult`, the twin's result. A plain success is refused:
+  neither local tool has one. Every refusal stages nothing. The edge's
+  `tool_error` texts (not found, too large, busy and the rest) reach the agent;
+  Pandeck's own texts are "The gateway sent a file this server can't accept;
+  nothing was saved." for a file it can't take, including a stream on any other
+  call's answer, "The file arrived damaged; nothing was saved. Try again." for a
+  digest mismatch, and "A gateway download is already running; try again when it
+  finishes." One file call runs per Pandeck process. Its slot is held until the
+  request retires: the answer arrived and was staged or refused, or the
+  connection ended. A local timeout or cancel answers the agent at once but
+  keeps the slot, and a late answer is dropped unread. If a request has not
+  retired 300 s after it was sent, the link logs
   `tools.call: a file answer did not retire` and ends its connection; the redial
   starts a new one. The link's connection takes a message of at most 102 MiB,
   106 MiB buffered across partial messages; a bigger answer ends it.
@@ -2508,25 +2518,26 @@ path above.
   applied, without reopening (D8). This includes tools added after an empty
   first listing. The follow-up, named and not built: "pi late registration or
   reopen on listing change". A changed schema of a known name reaches pi at its
-  next open too; the edge checks arguments either way. Only Jira, Slack and
-  Confluence are mapped: a gateway tool of another product needs a Pandeck
-  change (table row, disabled text, gate and catalog group) before it appears.
-  Confluence offers its three reads, `confluence_download_attachment` and
-  `confluence_mutate_page`, which the edge lists ("Tools on the edge"). Settings
-  → Confluence answers `credentialStore: "gateway"` and `credentialsAvailable`
-  from the gateway's last Atlassian status (stored, not verified); its
-  connection test makes no call and points to Settings → Jira, which tests the
-  shared Atlassian connection. `slack_file_read` is not offered in client mode
-  until the edge runs it with its own adapter. Settings → Slack shows no gateway
-  Slack connection status (Task-1464); a Slack tool called without a Slack
-  connection on the gateway answers the edge's fixed text, which says to connect
-  it on the gateway's page. Pandeck's local Jira and Confluence tools are not
-  offered in client mode; their gateway groups replace them. The edge lists its
-  file tools, and sends file answers, to every `gateway-client/1.x` peer
-  whatever version it announced: a peer before 1.2 sees
-  `confluence_download_attachment` but cannot take its answer. A Pandeck from
-  before P7a drops the entry at admission (it is not a mapped read), so only
-  other pre-1.2 clients see a tool they cannot use.
+  next open too; the edge checks arguments either way. Only Jira, Slack,
+  Confluence and GitHub are mapped: a gateway tool of another product needs a
+  Pandeck change (table row, disabled text, gate and catalog group) before it
+  appears. Confluence offers its three reads, `confluence_download_attachment`
+  and `confluence_mutate_page`, which the edge lists ("Tools on the edge").
+  Settings → Confluence answers `credentialStore: "gateway"` and
+  `credentialsAvailable` from the gateway's last Atlassian status (stored, not
+  verified); its connection test makes no call and points to Settings → Jira,
+  which tests the shared Atlassian connection. `slack_file_read` is not offered
+  in client mode until the edge runs it with its own adapter. Settings → Slack
+  shows no gateway Slack connection status (Task-1464); a Slack tool called
+  without a Slack connection on the gateway answers the edge's fixed text, which
+  says to connect it on the gateway's page. Pandeck's local Jira and Confluence
+  tools are not offered in client mode; their gateway groups replace them. The
+  edge lists its file tools, and sends file answers, to every
+  `gateway-client/1.x` peer whatever version it announced: a peer before 1.2
+  sees `confluence_download_attachment` and `github_download_file` but cannot
+  take their answers. A Pandeck from before P7a drops the entry at admission (it
+  is not a mapped read), so only other pre-1.2 clients see a tool they cannot
+  use.
 - **Local live test.**
   `pnpm --filter @assistant/server gateway:dev --state-dir <dir>`
   (`gatewayDevMain.ts`) runs the edge's composition (`gatewayEdge.ts`) with the
@@ -3148,10 +3159,11 @@ The edge runs integration tools for its clients' users (Task-1397, M22): a tool
 host and a standalone MCP endpoint, three Jira read tools: `jira_get_issue`,
 plus `jira_search_issues` and `jira_lookup` (Task-1439), three Confluence read
 tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
-(Task-1439), one Confluence file tool, `confluence_download_attachment`
-(Task-1441), four Slack read tools: `slack_search`, `slack_conversation_read`,
-`slack_thread_read` and `slack_unread` (Task-1454), eleven GitHub read tools
-(Task-1449, below), and one Jira write tool, `jira_mutate_issue` (Task-1463).
+(Task-1439), two file tools, `confluence_download_attachment` (Task-1441) and
+`github_download_file` (Task-1566), four Slack read tools: `slack_search`,
+`slack_conversation_read`, `slack_thread_read` and `slack_unread` (Task-1454),
+eleven GitHub read tools (Task-1449, below), and one Jira write tool,
+`jira_mutate_issue` (Task-1463).
 
 - **Host** (`gatewayTools/`, loaded only by the edge's composition
   `gatewayEdge.ts`, which both edge entries run): one module per tool
@@ -3439,6 +3451,88 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   `github_get_pull_request`, 250,000 for `github_get_issue` and the job log,
   150,000 for the lists, org activity and a run, 60,000 for the searches. Not on
   the edge: notifications, ref checks and the checks watch.
+
+  **Which credential** (Task-1566, `gatewayTools/github.ts` `githubRoute`). A
+  GitHub tool gets `ctx.github`, never `ctx.credential`: reads of the user's
+  connection (U, the view above, with `githubUserId` since vault 1.4) and, with
+  the edge's `githubPersonalTokens` switch, of their personal access token
+  record (P, `github-pat`), each at most once per call. Each call sends every
+  request, GraphQL included, with one credential. The token is used only when
+  identity is proven: U absent, or U's `githubUserId` equal to the record's. A
+  view without the id never proves it.
+
+  | U \ P                 | off or absent        | ok, same id                    | ok, other id                                | locked or unavailable                        |
+  | --------------------- | -------------------- | ------------------------------ | ------------------------------------------- | -------------------------------------------- |
+  | ok                    | user, no preflight   | scoped: preflight; unscoped: P | scoped: preflight, 404/401 T2; unscoped: T2 | scoped: user, a 404 answers T5; unscoped: T4 |
+  | absent                | "not connected" text | P, no preflight                | P, no preflight                             | T4                                           |
+  | rejected              | reconnect text       | T3                             | T3                                          | T4                                           |
+  | locked or unavailable | U's own text         | U's own text                   | U's own text                                | U's own text                                 |
+
+  A repository-scoped read (`github_get_issue`, `github_get_pull_request`,
+  `github_get_content` and the three Actions reads) first sends a preflight
+  `GET /repos/{owner}/{repo}` with the user token, never the token: 2xx reads
+  with the user token (U4: a repository the connection sees stays the user's);
+  404 or 401 reads with the token (or answers T2 when it is another account's);
+  any other status answers its usual text and sends no token request. The five
+  unscoped reads (the three searches, `github_list_repositories`,
+  `github_org_activity`, the last as the routed credential's login) have no
+  preflight; `github_search_issues` refuses a typeless query before any
+  credential read. An unusable token never falls back to the user token for an
+  unscoped read. With the switch on, a view that does not decode (kind, login
+  and token shape, as `github.api` and the push route take it) counts as
+  unavailable and answers its text whatever P is; with the switch off it keeps
+  PR6's "stored credential is invalid" text. A U ok view without `githubUserId`
+  beside a usable token answers T4's unavailable text. Texts:
+
+  | Text | When                                  | Says                                                                                                                                                                |
+  | ---- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | T1   | 401 under the token                   | "GitHub rejected the personal access token; replace it on the gateway's page."                                                                                      |
+  | T2   | the token is another account's        | "The personal access token on the gateway belongs to another GitHub account than your GitHub connection; replace or remove it on the gateway's page."               |
+  | T3   | U rejected, a token stored            | "Your GitHub connection on the gateway needs to be connected again before its personal access token can be used; reconnect or remove GitHub on the gateway's page." |
+  | T4   | the token's record locked/unavailable | the vault's own "The vault is locked." / "The vault did not answer; try again."                                                                                     |
+  | T5   | 404 with the token unavailable        | "GitHub found nothing there, or your GitHub connection cannot see it, and the personal access token on the gateway is unavailable right now."                       |
+  | T6   | any other 404 or 410                  | "GitHub found nothing there, or your GitHub credentials on the gateway cannot see it."                                                                              |
+
+  Each routed call logs
+  `github route <tool> client <id> user|pat|none|other_user|unproven|pat_unavailable`
+  (`none` also when the preflight itself fails). The switch reaches `tools.*`
+  and `/mcp` as the caller's optional `githubPat` read: without it (the switch
+  off) no `github-pat` record is read and the reads run exactly as above.
+
+  **`github_download_file`** (Task-1566, `gatewayTools/githubDownload.ts`, core
+  `githubDownload.ts`, shared with the server-mode twin) is the GitHub file
+  tool: `repo` (`owner/repo`), `path`, optional `ref`, and `maxBytes` (25 MiB
+  default, 100 MiB cap; 150 s deadline). It routes as a repository-scoped read
+  (the preflight above, R1) and checks its input before any credential read. It
+  reads the Contents API's metadata and accepts only `type: "file"` without
+  `submodule_git_url`; a directory, symlink or submodule is refused. Contents
+  follows a symlink to its target and may show a submodule as a file, so the Git
+  trees then prove a regular file: from the ref's root tree (the default branch,
+  read from `GET /repos/{owner}/{repo}`, without a ref), one non-recursive tree
+  per directory, the path's entry must be a blob of mode 100644 or 100755 (any
+  other mode, a missing entry, or a truncated tree without it is "not a file"; a
+  malformed tree answer is the download-failed text), and its sha must equal the
+  Contents `sha` (else the integrity text: the branch moved between the reads).
+  Requests: Contents, the repository without a ref, one tree per path segment,
+  all with the call's one credential, then the raw download (up to four hops,
+  none). A declared `size` over the limit is refused before any byte is fetched.
+  The bytes are the inline base64 when it decodes to exactly `size`, else the
+  file's `download_url`, fetched by `fetchRedirectedWithoutCredential` (no
+  credential, `https:` only, at most three hops) and read to at most the limit.
+  Their count must equal `size` and their git blob SHA-1 the metadata's `sha`;
+  any other answer is refused, never truncated. A file of at most 1,024 bytes
+  that starts with Git LFS's pointer line is saved as it is, with
+  `lfsPointer: true`. The file's MIME type comes from its name's extension
+  (`mimeByName.ts`), else `text/plain` for UTF-8 bytes without a NUL, checked by
+  a streaming decoder in 64 KiB chunks so no whole-file string is made (the
+  "File answers" budget holds). The text is
+  `{status: "saved_file", repository, path, ref, sha, size, lfsPointer}`. The
+  `download_url`, its host and its query (a private repository's carries a
+  short-lived token) appear in no result, text, URI or log line. Failures are
+  fixed texts: not a file, too large (naming the limit and the cap of the spec
+  in effect), the bytes not matching size and sha, the raw download failing, and
+  the read tools' texts above.
+
 - **`/mcp`** on the model port, reached by a harness through the box's relay at
   `http://127.0.0.1:<relay port>/mcp`: stateless Streamable HTTP with JSON
   responses, one fresh SDK server and transport per POST. The gate needs the
@@ -3554,9 +3648,11 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   (S1a: 8 hours and 181 days). Then `GET https://api.github.com/user` with the
   new token names the user. The record is
   `{kind: "github-oauth", v: 1, login, githubUserId, refreshToken, refreshExpiresAt}`;
-  a get answers `{kind, login, accessToken, expiresAt}` by the Atlassian rule. A
-  refresh must hand back a new refresh token, as for Slack; GitHub refuses a
-  spent one at once. Only connect writes a GitHub record; a put is refused.
+  a get answers `{kind, login, githubUserId, accessToken, expiresAt}` by the
+  Atlassian rule (`githubUserId` from 1.4, Task-1566: the identity evidence for
+  a personal access token; a 1.3 vault's view lacks it). A refresh must hand
+  back a new refresh token, as for Slack; GitHub refuses a spent one at once.
+  Only connect writes a GitHub record; a put is refused.
   `github.token {userId, owner, repo}` (`gateway/vaultGithubTokens.ts`) answers
   a READ installation token for one repository, and nothing else may be asked
   (an `access` or any other member is `invalid` before any call). Every call
@@ -3592,6 +3688,19 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   budget ran out, whose vault is closing or whose proven token expired meanwhile
   drops the token uncached and unrevoked and answers `unavailable`. GitHub
   writes never use an installation token (R-ME, ADR-0005).
+- **GitHub personal access token** (`github-pat`, 1.4, Task-1566). The edge puts
+  `{kind: "github-pat", v: 1, login, githubUserId, tokenKind, token, addedAt}`
+  (`gateway/githubPat.ts`); the vault keeps it opaque like an Atlassian API
+  token: answered verbatim, never refreshed or connected (a connect is
+  `invalid`), a text claiming an OAuth kind refused on put and malformed on get.
+  Only a sealing vault takes one (PD10): a put on a vault without recipients, or
+  on the in-process vault (no `written` hook), answers `unsealed` (wire code
+  `vault_unsealed`) and writes nothing, so the token is never on disk unsealed.
+  Its directory is its own `integrationDirId(user, "github-pat")`: clearing the
+  GitHub connection leaves it, and the reverse. The edge never sends a
+  `github-pat` request to a vault older than 1.4 (it reads the peer's version
+  from the link's handshake): a get answers `absent`, a put or clear
+  `unavailable`.
 - **Rotation recovery.** Sealing is best-effort, as for every vault writer: the
   rename can succeed while the seal fails (logged, the sweep retries), or the
   vault can die between the two. The rotated record then exists only in the
@@ -3729,9 +3838,10 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   failure's effects as `possible` unless it says `none`.
 - **File answers** (`gateway-client/1.2`, Task-1441 P7a). A file tool's
   descriptor declares `file: {limitParam, defaultBytes, maxBytes}`, which
-  `tools.list` carries; today only `confluence_download_attachment` (`maxBytes`,
-  50 MiB default, 100 MiB cap, a 150 s deadline). Its `tools.call` answers one
-  of three shapes: a file,
+  `tools.list` carries: `confluence_download_attachment` (`maxBytes`, 50 MiB
+  default, 100 MiB cap, a 150 s deadline) and `github_download_file`
+  (`maxBytes`, 25 MiB default, 100 MiB cap, a 150 s deadline). Its `tools.call`
+  answers one of three shapes: a file,
   `{ok: true, text, file: {name, mimeType, size, sha256}}` with exactly one byte
   stream `file` (`size` its length, `sha256` its lowercase hex digest); a plain
   success, `{ok: true, text}` with no stream; or a failure. A client reads a
@@ -3773,10 +3883,11 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   status or reason, never by a message (`gatewayTools/confluenceDownload.ts`).
 
 - **`/mcp` file results** (Task-1441 P7b; `gatewayTools/mcpFileResult.ts`,
-  `gatewayTools/mcp.ts`). On `/mcp`, `confluence_download_attachment` is listed
-  with its own description and `maxBytes` text (`file.mcp`) and answers the file
-  inside the `tools/call` result: no `gateway-client` wire changes, and the
-  client listing never carries `file.mcp`.
+  `gatewayTools/mcp.ts`). On `/mcp`, `confluence_download_attachment` and
+  `github_download_file` are listed with their own description and `maxBytes`
+  text (`file.mcp`) and answer the file inside the `tools/call` result: no
+  `gateway-client` wire changes, and the client listing never carries
+  `file.mcp`.
   - **Limits.** The `/mcp` cap and default are both 11,534,336 bytes
     (`MCP_FILE_MAX_BYTES`); P7a's metadata precheck and streamed check enforce
     it before any classification, and an over-limit call answers P7a's text with
@@ -3792,7 +3903,10 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
     typed `application/octet-stream`. Its `uri` is
     `pandeck-gateway://confluence/attachment/<attachment id>`. The media type is
     the attachment's own (`mediaType`, else the download's `Content-Type`),
-    never guessed from its name.
+    never guessed from its name. `github_download_file`'s projection is
+    `{status: "downloaded_file", repository, path, ref, sha, size, lfsPointer}`,
+    its `uri` `pandeck-gateway://github/blob/<blob sha>`, and its media type the
+    tool's own (by name, else `text/plain` for UTF-8 without a NUL).
   - **Streaming.** An image or blob part leaves the SDK holding a per-call
     64-character placeholder. The serialized body must hold it exactly once, or
     the answer is a fixed 500 "Internal error." with no file byte. The body is
@@ -4135,9 +4249,9 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
 - **GitHub API forwarding** (`gateway-client/1.6`, Task-1448;
   `gateway/githubApi.ts`, decoded in `gateway/clientMethods.ts`, Pandeck's side
   in `remoteGithub.ts`).
-  `github.api {method, path, query?, body?, ifNoneMatch?}` carries one of
-  Pandeck's own GitHub REST or GraphQL calls; the edge adds the client user's
-  own GitHub token (R-ME), sends it to `api.github.com` and answers
+  `github.api {method, path, query?, body?, ifNoneMatch?, credential?}` carries
+  one of Pandeck's own GitHub REST or GraphQL calls; the edge adds the client
+  user's own GitHub token (R-ME), sends it to `api.github.com` and answers
   `{status, headers, body, login}` whatever GitHub's status (2xx, 304, 3xx, 4xx,
   5xx; no redirect is followed). `headers` holds only `etag`, `link` and the
   three `x-ratelimit-*` fields, `body` GitHub's text, `login` the user's GitHub
@@ -4152,6 +4266,29 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   the payload (a payload `userId` is refused, not ignored), and each call reads
   the vault's cached view of the user's GitHub record (`integrations.get`), as
   `git.credential` does.
+
+  `credential` (1.7, Task-1566) is exactly `"pat"`, any other value
+  `invalid_params`. With the edge's `githubPersonalTokens` switch, the call
+  reads the user's `github-pat` record first, then the connection, and sends
+  with the token only under the identity rule of "Which credential" above; a
+  refusal sends nothing and never falls back to the user's token. Without the
+  switch, or without the key, the call is exactly the user's path.
+
+  | Token record                   | Connection                              | Answer                             |
+  | ------------------------------ | --------------------------------------- | ---------------------------------- |
+  | absent (or a vault before 1.4) | any                                     | the connection, as without the key |
+  | locked                         | not read                                | `vault_locked`                     |
+  | unavailable or malformed       | not read                                | `vault_unavailable`                |
+  | ok                             | ok, same `githubUserId`                 | the token; `login` is the token's  |
+  | ok                             | absent                                  | the token                          |
+  | ok                             | ok, other id                            | `github_pat_other_user`            |
+  | ok                             | rejected                                | `github_identity_unproven`         |
+  | ok                             | locked                                  | `vault_locked`                     |
+  | ok                             | unavailable, malformed or without an id | `vault_unavailable`                |
+
+  A connection is ok only when its view decodes whole, as the user's own path
+  takes it (kind, login, token shape) and names an id; every other view is
+  malformed, whatever id it names.
 
   The allowlist is closed and matched on the decoded path, segment by segment,
   then on the exact query keys and body rules of each entry; the path is
@@ -4186,23 +4323,25 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   vault read 10 s; 15 s from the vault's answer to GitHub's last byte (else
   `github_unreachable`); GitHub's body at most 16 MiB, collected rather than
   piped (else `github_too_large`); each passed header at most 2 KiB. Each call
-  logs `github.api: <id|none> <status|code> <ms>ms`, never an owner, repository,
-  number, branch, query value, body, header value or token, and writes nothing.
-  Pandeck queues its calls FIFO, 8 in flight and 256 waiting (else
-  `queue_full`), bounds each at 20 s (`timeout`), and retries `github_busy`
-  after 250, 500 and 1,000 ms.
+  logs `github.api: <id|none> <status|code> <ms>ms via user|pat|none` (`none`
+  when no credential was chosen), never an owner, repository, number, branch,
+  query value, body, header value or token, and writes nothing. Pandeck queues
+  its calls FIFO, 8 in flight and 256 waiting (else `queue_full`), bounds each
+  at 20 s (`timeout`), and retries `github_busy` after 250, 500 and 1,000 ms.
 
-  | Code                   | When                                                        |
-  | ---------------------- | ----------------------------------------------------------- |
-  | `invalid_params`       | the request's shape, before anything else                   |
-  | `github_not_allowed`   | no allowlist entry matches, before any vault or GitHub call |
-  | `github_busy`          | 8 calls of this client or 32 of the edge in flight          |
-  | `github_not_connected` | the vault holds no GitHub record for the user               |
-  | `github_reconnect`     | the record's sign-in was refused                            |
-  | `vault_locked`         | the vault is locked                                         |
-  | `vault_unavailable`    | any other vault answer, or the vault read's 10 s            |
-  | `github_unreachable`   | no connection to GitHub, or the 15 s bound                  |
-  | `github_too_large`     | GitHub's body over 16 MiB                                   |
+  | Code                       | When                                                        |
+  | -------------------------- | ----------------------------------------------------------- |
+  | `invalid_params`           | the request's shape, before anything else                   |
+  | `github_not_allowed`       | no allowlist entry matches, before any vault or GitHub call |
+  | `github_busy`              | 8 calls of this client or 32 of the edge in flight          |
+  | `github_not_connected`     | the vault holds no GitHub record for the user               |
+  | `github_reconnect`         | the record's sign-in was refused                            |
+  | `github_pat_other_user`    | `credential: "pat"`: the token is another GitHub account's  |
+  | `github_identity_unproven` | `credential: "pat"`: the connection needs reconnecting      |
+  | `vault_locked`             | the vault is locked                                         |
+  | `vault_unavailable`        | any other vault answer, or the vault read's 10 s            |
+  | `github_unreachable`       | no connection to GitHub, or the 15 s bound                  |
+  | `github_too_large`         | GitHub's body over 16 MiB                                   |
 
   These are typed method failures (`GITHUB_API_FAILURES`, each with its fixed
   text), not `GATEWAY_REFUSAL_MARKER` refusals: the edge never makes up a
@@ -4221,23 +4360,29 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   the gateway's GitHub App installation, as the user's token sees it, covers it:
   an `all` installation covers every repository of its owner, a `selected` one
   its listed repositories (`GET /user/installations`, then each selected
-  installation's repositories, at most 5 and 30 pages). Any other repository
-  uses the local PAT, or nothing. Coverage is held in memory, empty at start,
-  and Settings → GitHub names it. A complete read replaces it. The
-  credential-clear codes `github_not_connected` and `github_reconnect` (from any
-  call), a 401 on the read and `unknown_method` clear it, and a clear voids the
-  read then in flight, so its late answer neither restores the coverage nor
-  resets the cadence. A reconnect of the link keeps it, and every other failure
-  keeps it too, so a running flow does not switch principal. A 404 on a selected
-  installation's repositories keeps it and re-reads once at once. The read runs
-  on every connect, then every 10 minutes, every 60 s while cleared, and after
-  `unknown_method` only on the next connect; a page cap reached logs one fixed
-  line and keeps the coverage. Each read is answered 304 when the page fits the
-  ETag cache (bodies up to 256 K characters; a larger page costs a full
-  request), so most reads spend no rate limit; the cache is keyed by the
-  answer's login, and so are the viewer's teams (an answer under another login
-  is not kept). Timers are unref'd and stop, with any running read aborted, when
-  the link closes.
+  installation's repositories, at most 5 and 30 pages). Any other repository,
+  and a search scoped to no repository, goes through `github.api` with
+  `credential: "pat"` when the link's handshake named 1.7 or later (Task-1566;
+  `githubGatewayPatConfig()`, its own login and the principal
+  `gateway-pat:<login>`); before 1.7 it uses the local PAT, or nothing. The link
+  never sends `credential` to an edge whose handshake named less than 1.7: such
+  a request fails locally as `pat_unsupported` ("update the gateway") and drops
+  the PAT config until the next connect (`docs/pull-requests.md`). Coverage is
+  held in memory, empty at start, and Settings → GitHub names it. A complete
+  read replaces it. The credential-clear codes `github_not_connected` and
+  `github_reconnect` (from any call), a 401 on the read and `unknown_method`
+  clear it, and a clear voids the read then in flight, so its late answer
+  neither restores the coverage nor resets the cadence. A reconnect of the link
+  keeps it, and every other failure keeps it too, so a running flow does not
+  switch principal. A 404 on a selected installation's repositories keeps it and
+  re-reads once at once. The read runs on every connect, then every 10 minutes,
+  every 60 s while cleared, and after `unknown_method` only on the next connect;
+  a page cap reached logs one fixed line and keeps the coverage. Each read is
+  answered 304 when the page fits the ETag cache (bodies up to 256 K characters;
+  a larger page costs a full request), so most reads spend no rate limit; the
+  cache is keyed by the answer's login, and so are the viewer's teams (an answer
+  under another login is not kept). Timers are unref'd and stop, with any
+  running read aborted, when the link closes.
 
   Ref checks (Task-1449, PD2): `github_get_ref_checks` joins the watch on a
   covered repository, with no new allowlist entry. The checks paths take only a
@@ -4252,7 +4397,9 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
   `checks.status` run on that oid. Resolving per read lets a branch wait follow
   new pushes; the payload keeps the caller's ref. A ref with no checks answers
   `neutral` with total 0, as on the PAT. The route is chosen once per call; an
-  uncovered repository keeps the PAT, read per poll, or the Settings hint.
+  uncovered repository takes the PAT config with a 1.7 edge (the same resolution
+  and allowlist, `credential: "pat"`), and otherwise keeps the local PAT, read
+  per poll, or the Settings hint.
 
   Accepted exposure (P5-D4, as D-4): any process that can open the relay's
   socket, that is Pandeck's account and its agents (M17), can call `github.api`.
@@ -4402,7 +4549,12 @@ preset, `GATEWAY_DEV_NO_SLACK=1` a gateway that does not offer Slack and
   key refuses the section with the fixed "github takes only clientId", since the
   App's secret and key stay with the vault ("OAuth client config" under
   Credentials). The App needs the callback URL
-  `<publicOrigin>/auth/github/callback`. An optional
+  `<publicOrigin>/auth/github/callback`. An optional top-level
+  `"githubPersonalTokens": true` (Task-1566, default `false`; any value but a
+  boolean refuses the file with the fixed "githubPersonalTokens must be true or
+  false") lets users store a GitHub personal access token ("GitHub personal
+  access token" below); it is read once at edge start and needs a sealing vault.
+  An optional
   `"coder": {"googleClientId": "<Coder's Google client id>", "automaticApproval": true}`
   (Task-1410 PR2) turns on zero-click enrollment ("Zero-click enrollment" under
   Client mode): `googleClientId` is the OAuth client Coder signs its users in
@@ -4679,7 +4831,49 @@ preset, `GATEWAY_DEV_NO_SLACK=1` a gateway that does not offer Slack and
     `signed_out`, on the sign-in card); a connected record reads "Connected as
     <login>" or "Connected as your GitHub account", Disconnect asks first, and
     "Check repository access" shows "Read access to <owner>/<repo> works; token
-    valid until HH:MM" (local time) or a fixed text per refusal.
+    valid until HH:MM" (local time) or a fixed text per refusal. With the
+    personal-token switch on, the status also carries `patProblem: "other_user"`
+    when a stored personal access token belongs to another GitHub id than the
+    connection's; the connected row says so.
+
+  - **GitHub personal access token** (Task-1566), only with the UI config's
+    top-level `githubPersonalTokens: true` (a boolean; absent is `false`; read
+    once at edge start, so a change needs an edge restart). Off, every route
+    under `/api/integrations/github-pat` answers a signed-in page `404` before
+    the body is parsed or the vault is asked (signed out it is `401`, as every
+    integration route); on, the routes work with or without `github.clientId`.
+    `GET /api/integrations/github-pat` →
+    `{configured, login?, tokenKind?, addedAt?, problem?}`, never the token;
+    `POST /api/integrations/github-pat/set {token}` (exactly that member, a
+    string of 1-300 characters, else `400 bad_request` with no call) → the same
+    shape; `POST /api/integrations/github-pat/check` → the same shape after the
+    identity rule and then, only with the identity proven, one `GET /user` with
+    the token (another id, a connection needing reconnecting or a vault refusal
+    answers with no request); `POST /api/integrations/github-pat/clear` → 204. A
+    set checks the token's shape first (`ghp_` + 36-251 alphanumerics or
+    `github_pat_` + 22-240 of `A-Za-z0-9_`; anything else is
+    `integration_invalid` with no network call), then
+    `GET https://api.github.com/user` (8 s, 64 KiB, no redirect; 401 is
+    `integration_rejected`, anything else not a login and positive id
+    `integration_unreachable`), then applies the identity proof rule (PD7) to
+    the user's GitHub connection: stored only when the connection is `absent` or
+    its view names the same `githubUserId`. Another id is
+    `409 github_pat_other_user`; a connection that exists but cannot name its id
+    (`rejected`, or a view without `githubUserId`) is
+    `409 github_identity_unproven`; `locked` and `unavailable` are
+    `vault_locked` and `vault_unavailable`. A write the vault cannot seal is
+    `503 vault_unsealed`. The status applies the same rule to the stored record
+    (`problem` `other_user` or `identity_unproven`); a check adds `rejected`
+    (GitHub answered 401) or `other_user` (the token's owner changed), and a
+    check GitHub cannot answer is `502 integration_unreachable`. A set, check or
+    clear shares the user's GitHub writer slot with the connection's connect and
+    clear (`integration_busy`); the plain status never waits. Log lines are
+    `ui integration github-pat: set|check|clear ok|refused (<code>)|failed user=<id>`.
+    The page's GitHub section shows a "Personal access token" part whenever the
+    status route answers, also without "Connect GitHub": a password field
+    emptied as soon as the token is sent, then the owner's login, kind and date
+    with Check, Replace and Remove (asking first), and a fixed text per problem
+    and refusal.
 
   - `GET /api/clients` → `{clients: [{id, label, createdAt, mcpToken}]}`, the
     user's clients that are not revoked, `mcpToken` a boolean.
@@ -4773,11 +4967,12 @@ The vault can run as its own process on another machine (Task-1394, M20), so the
 edge holds no refresh token. Renewal, the token files, the writer lane and the
 login runs then execute in the vault process (`gateway/vaultServer.ts`); the
 edge reaches it through `gateway/remoteVault.ts`, a `VaultPort` over
-**`gateway-vault/1.3`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and an
+**`gateway-vault/1.4`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and an
 edge whose vault lacks `integrations.connect` (1.1), Slack (1.2) or GitHub (1.3)
-gets `unavailable` for it, so upgrade the vault first). `startGateway`'s `vault`
-option selects it; without it the vault runs in the edge's process, as the
-server's local gateway does.
+gets `unavailable` for it, so upgrade the vault first; for a vault without
+`github-pat` (1.4) the edge sends nothing and a get answers `absent`).
+`startGateway`'s `vault` option selects it; without it the vault runs in the
+edge's process, as the server's local gateway does.
 
 - **Link.** Worker-protocol framing over mutual TLS. Each side has its own key
   and self-signed certificate and trusts exactly the other's, inside its dates,
@@ -4798,13 +4993,14 @@ server's local gateway does.
   every change), `credential.for`, `credential.upstream401`, `accounts.discard`,
   `logins.start`, `logins.input`, `logins.cancel`, and `integrations.put`,
   `integrations.get` and `integrations.clear` (a user's integration credential
-  under `integration` `atlassian` or, 1.2, `slack` or, 1.3, `github`, at most 16
-  KiB; an API token stays opaque, an OAuth record answers its access view or
-  `rejected`; a put for `slack` or `github` is refused, since only a connect
-  writes those records), `github.token` (1.3, `{userId, owner, repo}` and
-  nothing else, answering a read installation token, `denied`, `absent`,
-  `rejected`, `locked` or `unavailable`), and `integrations.connect` (1.1,
-  `slack` 1.2, `github` 1.3:
+  under `integration` `atlassian` or, 1.2, `slack` or, 1.3, `github` or, 1.4,
+  `github-pat`, at most 16 KiB; an API token or personal access token record
+  stays opaque, an OAuth record answers its access view or `rejected`; a put for
+  `slack` or `github` is refused, since only a connect writes those records, and
+  a `github-pat` put on a vault that does not seal is `vault_unsealed`),
+  `github.token` (1.3, `{userId, owner, repo}` and nothing else, answering a
+  read installation token, `denied`, `absent`, `rejected`, `locked` or
+  `unavailable`), and `integrations.connect` (1.1, `slack` 1.2, `github` 1.3:
   `{userId, integration, code, redirectUri, site?, team?}`, the code at most
   8,192 characters, the redirect at most 2,048 and an `https:` URL, `site` only
   with `atlassian` and `team` (a Slack team id) only with `slack`, anything else

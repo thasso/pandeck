@@ -42,6 +42,7 @@ import {
   UserOperationRefusal,
   type AtlassianStatus,
   type GithubCheck,
+  type GithubPatStatus,
   type GithubStatus,
   type SlackStatus,
   type UserOperations,
@@ -278,11 +279,35 @@ function browserGithub(
   status: GithubStatus,
 ): Awaited<ReturnType<GatewayWebIntegrations["githubStatus"]>> {
   return status.connected
-    ? { connected: true, login: status.login }
+    ? {
+        connected: true,
+        login: status.login,
+        ...(status.patProblem !== undefined
+          ? { patProblem: status.patProblem }
+          : {}),
+      }
     : {
         connected: false,
         ...(status.problem !== undefined ? { problem: status.problem } : {}),
       };
+}
+
+/**
+ * What the page gets of the user's personal access token: login, kind, date
+ * and problem, built fresh; never the token.
+ */
+function browserGithubPat(
+  status: GithubPatStatus,
+): Awaited<ReturnType<GatewayWebIntegrations["githubPatStatus"]>> {
+  return status.configured
+    ? {
+        configured: true,
+        login: status.login,
+        tokenKind: status.tokenKind,
+        addedAt: status.addedAt,
+        ...(status.problem !== undefined ? { problem: status.problem } : {}),
+      }
+    : { configured: false };
 }
 
 /**
@@ -324,6 +349,16 @@ function webIntegrations(
       github
         .checkGithub(userId, request)
         .then(({ expiresAt }) => ({ expiresAt }), settingsRefusal),
+    githubPatStatus: (userId, options) =>
+      operations
+        .githubPatStatus(userId, options)
+        .then(browserGithubPat, settingsRefusal),
+    setGithubPat: (userId, token) =>
+      operations
+        .setGithubPat(userId, token)
+        .then(browserGithubPat, settingsRefusal),
+    clearGithubPat: (userId) =>
+      operations.clearGithubPat(userId).catch(settingsRefusal),
   };
 }
 
@@ -514,6 +549,11 @@ export async function startEdge(
       // connect Jira; new API tokens are refused on page and client.
       ...(ui?.atlassian?.clientId !== undefined
         ? { atlassianSignIn: true }
+        : {}),
+      // Task-1566: personal access tokens only with the page's switch, read
+      // here once; a change needs an edge restart.
+      ...(ui?.githubPersonalTokens === true
+        ? { githubPersonalTokens: true }
         : {}),
       // Zero-click enrollment (Task-1410 PR2): a devbox's Google token for
       // Coder's client, admitted by the page's own allow rule, approves its

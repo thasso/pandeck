@@ -1,5 +1,5 @@
 /**
- * The edge's `VaultPort` over `gateway-vault/1.3` (plan Task-1394,
+ * The edge's `VaultPort` over `gateway-vault/1.4` (plan Task-1394,
  * `vaultMethods.ts`): a vault in its own process, dialed over mutual TLS
  * with each side's self-signed certificate pinned. The edge then holds no
  * refresh token. It dials at once and again with backoff whenever the link
@@ -30,6 +30,7 @@ import {
   VAULT_LIMITS,
   VAULT_LOCKED,
   VAULT_METHODS,
+  VAULT_UNSEALED,
   accountTokenFile,
   isAtlassianSite,
   isCloudId,
@@ -40,6 +41,7 @@ import {
   isPinnedPeer,
   vaultBody,
   vaultMessage,
+  vaultSpeaks,
   type LoginFailure,
   type VaultLinkTls,
 } from "./vaultMethods.ts";
@@ -47,7 +49,7 @@ import type { CredentialProblem } from "./refusals.ts";
 import type {
   ConnectFailure,
   GithubToken,
-  Integration,
+  OAuthIntegration,
   IntegrationConnect,
   IntegrationConnectRequests,
   IntegrationRecord,
@@ -429,6 +431,8 @@ export function createRemoteVault(
     decode: (body: Record<string, unknown>) => T,
     timeoutMs: number,
     signal?: AbortSignal,
+    /** Sees a refusal's code before it becomes unavailable. */
+    refused?: (code: string) => void,
   ): Promise<
     T | { ok: false; locked: true } | { ok: false; unavailable: true }
   > => {
@@ -452,6 +456,7 @@ export function createRemoteVault(
         giveUp,
       ]);
     } catch (err) {
+      if (err instanceof WorkerRequestError) refused?.(err.code);
       return err instanceof WorkerRequestError && err.code === VAULT_LOCKED
         ? { ok: false, locked: true }
         : unavailable;
@@ -496,7 +501,7 @@ export function createRemoteVault(
   };
   /** Each integration's connect answer; any other shape is unavailable. */
   const decodeConnect: {
-    [I in Integration]: (
+    [I in OAuthIntegration]: (
       body: Record<string, unknown>,
     ) => IntegrationConnect<I>;
   } = {
@@ -555,9 +560,18 @@ export function createRemoteVault(
     return { ok: false, unavailable: true };
   };
   const written = (): IntegrationWrite => ({ ok: true });
+  /**
+   * The linked vault answered a version older than 1.4, so it keeps no
+   * `github-pat` record. Without a link (or before its handshake) this is
+   * false and the call answers `unavailable` as any other.
+   */
+  const oldVault = (): boolean => {
+    const version = connection?.peerVersion;
+    return version !== undefined && !vaultSpeaks(version, 4);
+  };
   /** Each integration's connect over the link. */
   const connects: {
-    [I in Integration]: (
+    [I in OAuthIntegration]: (
       userId: string,
       request: IntegrationConnectRequests[I],
     ) => Promise<IntegrationConnect<I>>;
@@ -680,28 +694,43 @@ export function createRemoteVault(
         log(`vault discard of account ${accountId} not delivered`),
       );
     },
-    integrationPut: (userId, integration, credential) =>
-      integrationCall(
+    // A vault older than 1.4 is never asked about a personal access token
+    // (Task-1566 O2): it keeps none, so a get is absent and a write fails.
+    integrationPut: async (userId, integration, credential) => {
+      if (integration === "github-pat" && oldVault())
+        return { ok: false, unavailable: true };
+      let unsealed = false;
+      const outcome = await integrationCall(
         VAULT_METHODS.integrationPut,
         { userId, integration, credential },
         written,
         INTEGRATION_WRITE_TIMEOUT_MS,
-      ),
+        undefined,
+        (code) => {
+          unsealed = code === VAULT_UNSEALED;
+        },
+      );
+      return unsealed ? { ok: false, unsealed: true } : outcome;
+    },
     integrationGet: (userId, integration, { signal } = {}) =>
-      integrationCall(
-        VAULT_METHODS.integrationGet,
-        { userId, integration },
-        decodeRecord,
-        INTEGRATION_GET_TIMEOUT_MS,
-        signal,
-      ),
+      integration === "github-pat" && oldVault()
+        ? Promise.resolve({ ok: false, absent: true })
+        : integrationCall(
+            VAULT_METHODS.integrationGet,
+            { userId, integration },
+            decodeRecord,
+            INTEGRATION_GET_TIMEOUT_MS,
+            signal,
+          ),
     integrationClear: (userId, integration) =>
-      integrationCall(
-        VAULT_METHODS.integrationClear,
-        { userId, integration },
-        written,
-        INTEGRATION_WRITE_TIMEOUT_MS,
-      ),
+      integration === "github-pat" && oldVault()
+        ? Promise.resolve({ ok: false, unavailable: true })
+        : integrationCall(
+            VAULT_METHODS.integrationClear,
+            { userId, integration },
+            written,
+            INTEGRATION_WRITE_TIMEOUT_MS,
+          ),
     integrationConnect: (userId, integration, request) =>
       connects[integration](userId, request),
     // A 1.2 vault answers `unknown_method`: unavailable, like any request

@@ -1,6 +1,7 @@
 /**
  * The one place a gateway credential outcome becomes a tool's credential
- * (Task-1397), per integration (Task-1454). The gateway hands typed outcomes and never builds a tool
+ * (Task-1397), per integration (Task-1454); GitHub's two credentials are
+ * routed per call in `github.ts` (Task-1566). The gateway hands typed outcomes and never builds a tool
  * error; this module turns each into a fixed `ToolError` text or the decoded
  * credential. The wait is raced against the call's signal: a credential that
  * arrives after the abort is dropped unread, before any upstream request.
@@ -12,7 +13,6 @@ import {
   raceAbort,
   type AtlassianCredential,
 } from "./descriptor.ts";
-import { decodeGithubCredential, type GithubCredential } from "./github.ts";
 import { decodeSlackAccessView, type SlackAccessView } from "./slack.ts";
 
 /** Structurally `gateway/edgeTools.ts`'s; nothing here imports `gateway/`. */
@@ -29,6 +29,13 @@ export interface CredentialSource {
     integration: "atlassian" | "slack" | "github",
     signal: AbortSignal,
   ): Promise<CredentialOutcome>;
+  /**
+   * The user's GitHub personal access token record (Task-1566), asked of
+   * the vault once; never rejects. Present exactly when the edge's
+   * `githubPersonalTokens` switch is on: without it the GitHub reads route
+   * as PR6 did and nothing reads a token record.
+   */
+  githubPat?(signal: AbortSignal): Promise<CredentialOutcome>;
 }
 
 /**
@@ -101,31 +108,4 @@ export async function slackCredentialFor(
       "Slack is not connected for this user; connect it on the gateway's page.",
     );
   throw new ToolError(SLACK_REJECTED_TEXT);
-}
-
-/**
- * GitHub's `rejected` text; the GitHub reads also answer it for a 401, a
- * token GitHub no longer takes.
- */
-export const GITHUB_REJECTED_TEXT =
-  "GitHub rejected the credential; reconnect GitHub on the gateway's page.";
-
-export async function githubCredentialFor(
-  source: CredentialSource,
-  signal: AbortSignal,
-): Promise<GithubCredential> {
-  const outcome = await outcomeFor(source, "github", signal);
-  if (outcome.ok) {
-    const credential = decodeGithubCredential(outcome.credential);
-    if (!credential)
-      throw new ToolError(
-        "The stored GitHub credential is invalid; reconnect GitHub on the gateway's page.",
-      );
-    return credential;
-  }
-  if ("absent" in outcome)
-    throw new ToolError(
-      "GitHub is not connected for this user; connect it on the gateway's page.",
-    );
-  throw new ToolError(GITHUB_REJECTED_TEXT);
 }

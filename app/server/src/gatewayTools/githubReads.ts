@@ -1,17 +1,22 @@
 /**
  * The edge's 11 GitHub reads (Task-1449): Pandeck's own `github_*` reads,
  * with the same schemas, descriptions and payloads where the contracts are
- * the same (`githubReadSchemas.ts`), run as the calling user with the GitHub
- * access view the vault hands the edge. Read-only, no approval.
+ * the same (`githubReadSchemas.ts`), run as the calling user with one
+ * credential per call: their GitHub connection's token or, under the
+ * identity rule, their personal access token (Task-1566, `githubRoute` in
+ * `github.ts`). The six repository-scoped reads name their repository so the
+ * route can preflight it; the five unscoped ones route without. Read-only,
+ * no approval.
  *
  * Where the edge differs from the local tools (plan-v02 §3):
  * - `github_search_issues` refuses a query that names no type (D7), before
  *   the credential read;
  * - a bare repository name is refused: the edge has no default owner;
  * - `github_org_activity` needs `org` and reads the day in `timeZone`, UTC
- *   unless given, as the calling user's login;
+ *   unless given, as the routed credential's login;
  * - `github_get_content` answers a binary file with status `binary` and its
- *   metadata, never the bytes (PR6-D2);
+ *   metadata, never the bytes (PR6-D2), and names `github_download_file`,
+ *   the edge's file tool (`githubDownload.ts`), for them;
  * - failures are fixed texts (`githubEdgeRead.ts`).
  */
 import {
@@ -19,7 +24,6 @@ import {
   githubGetPullRequest,
   githubIssueQueryOf,
   githubListRepositories,
-  githubRepoOf,
   githubSearchCode,
   githubSearchIssues,
   githubSearchRepositories,
@@ -82,11 +86,6 @@ const READ = {
   integration: "github",
 } as const;
 
-/** A repository-scoped read's input check: `owner/repo`, never a bare name. */
-const repoCheck = (params: Record<string, unknown>) => () => {
-  githubRepoOf(params.repo as string);
-};
-
 /** The D7 rule, which a description of the edge's issue search states. */
 export const GITHUB_EDGE_SEARCH_ISSUES_DESCRIPTION = `${GITHUB_SEARCH_ISSUES_DESCRIPTION} Through the gateway the query must name its type, is:issue or is:pr, one search per type.`;
 
@@ -103,8 +102,10 @@ const githubSearchIssuesEdge: GithubToolDescriptor = {
           signal: ctx.signal,
           requireSearchType: true,
         }),
-      () => {
-        githubIssueQueryOf(params.q as string, true);
+      {
+        check: () => {
+          githubIssueQueryOf(params.q as string, true);
+        },
       },
     ),
 };
@@ -122,7 +123,7 @@ const githubGetIssueEdge: GithubToolDescriptor = {
         githubGetIssue(config, params as GithubGetIssueParams, {
           signal: ctx.signal,
         }),
-      repoCheck(params),
+      { repo: params.repo as string },
     ),
 };
 
@@ -139,7 +140,7 @@ const githubGetPullRequestEdge: GithubToolDescriptor = {
         githubGetPullRequest(config, params as GithubGetPullRequestParams, {
           signal: ctx.signal,
         }),
-      repoCheck(params),
+      { repo: params.repo as string },
     ),
 };
 
@@ -176,7 +177,7 @@ const githubOrgActivityEdge: GithubToolDescriptor = {
       timeZone?: string;
       maxEvents?: number;
     };
-    return runEdgeGithubRead(ctx, (config, credential) =>
+    return runEdgeGithubRead(ctx, (config, route) =>
       githubOrgActivity(
         config,
         {
@@ -187,7 +188,7 @@ const githubOrgActivityEdge: GithubToolDescriptor = {
         {
           signal: ctx.signal,
           timeZone: timeZone?.trim() || "UTC",
-          login: credential.login,
+          login: route.login,
         },
       ),
     );
@@ -238,7 +239,7 @@ const githubSearchCodeEdge: GithubToolDescriptor = {
 
 /** The local description, with what a binary file answers here. */
 export const GITHUB_EDGE_GET_CONTENT_DESCRIPTION =
-  "Read a file or list a directory in a repository at an optional ref via the Contents API. Read-only. Text files return bounded UTF-8 content with `contentTruncated`; binary files return status 'binary' with their metadata and no contents; oversized files return status 'too_large'.";
+  "Read a file or list a directory in a repository at an optional ref via the Contents API. Read-only. Text files return bounded UTF-8 content with `contentTruncated`; binary files return status 'binary' with their metadata and no contents (download them with github_download_file); oversized files return status 'too_large'.";
 
 const githubGetContentEdge: GithubToolDescriptor = {
   ...READ,
@@ -253,7 +254,7 @@ const githubGetContentEdge: GithubToolDescriptor = {
         githubGetContent(config, params as GithubGetContentParams, {
           signal: ctx.signal,
         }),
-      repoCheck(params),
+      { repo: params.repo as string },
     ),
 };
 
@@ -270,7 +271,7 @@ const githubListActionsRunsEdge: GithubToolDescriptor = {
         githubListActionsRuns(config, params as GithubListActionsRunsParams, {
           signal: ctx.signal,
         }),
-      repoCheck(params),
+      { repo: params.repo as string },
     ),
 };
 
@@ -287,7 +288,7 @@ const githubGetActionsRunEdge: GithubToolDescriptor = {
         githubGetActionsRun(config, params as GithubGetActionsRunParams, {
           signal: ctx.signal,
         }),
-      repoCheck(params),
+      { repo: params.repo as string },
     ),
 };
 
@@ -304,7 +305,7 @@ const githubGetActionsJobLogEdge: GithubToolDescriptor = {
         githubGetActionsJobLog(config, params as GithubGetActionsJobLogParams, {
           signal: ctx.signal,
         }),
-      repoCheck(params),
+      { repo: params.repo as string },
     ),
 };
 

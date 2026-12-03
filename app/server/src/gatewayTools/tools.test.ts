@@ -110,6 +110,7 @@ test("the edge's tools offer the host's listing", () => {
       "github_list_actions_runs",
       "github_get_actions_run",
       "github_get_actions_job_log",
+      "github_download_file",
       "jira_mutate_issue",
       "confluence_mutate_page",
     ],

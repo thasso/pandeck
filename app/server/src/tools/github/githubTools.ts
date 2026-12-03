@@ -20,7 +20,10 @@ import {
   getGithubDefaultOwner,
   getGithubToolConfig,
 } from "../../githubSettings.ts";
-import { githubGatewayConfigFor } from "../../remoteGithub.ts";
+import {
+  githubGatewayConfigFor,
+  githubGatewayPatConfig,
+} from "../../remoteGithub.ts";
 import {
   githubGraphql,
   githubPaginate,
@@ -396,8 +399,11 @@ export const githubWatchPullRequestChecksTool = createPullRequestCheckWatchTool(
       }
       const { owner, repo } = target;
       // A repository the gateway covers (client mode) is watched through it,
-      // like the rest of its pull request work; any other on the PAT.
-      const gateway = githubGatewayConfigFor(owner, repo);
+      // like the rest of its pull request work; any other in client mode
+      // through the gateway's personal access token (1.7, Task-1566), and
+      // on the PAT otherwise.
+      const gateway =
+        githubGatewayConfigFor(owner, repo) ?? githubGatewayPatConfig();
       if (!gateway) getGithubToolConfig();
       const canonicalRepo = `${owner}/${repo}`;
       return {
@@ -481,8 +487,11 @@ export const githubGetRefChecksTool = defineAgentTool<GetRefChecksParams>({
     if (!ref)
       throw new Error("ref must be a non-empty branch, tag, or commit SHA.");
     // A repository the gateway covers (client mode) is read through it, like
-    // the watch, for the whole call; any other on the PAT, read per poll.
-    const gateway = githubGatewayConfigFor(owner, repo);
+    // the watch, for the whole call, and any other in client mode through
+    // the gateway's personal access token (1.7, Task-1566); otherwise on the
+    // PAT, read per poll.
+    const gateway =
+      githubGatewayConfigFor(owner, repo) ?? githubGatewayPatConfig();
     const config = (): GithubApiConfig => gateway ?? getGithubToolConfig();
     return executeRefCheckWait(params, ctx, {
       toolName: "github_get_ref_checks",

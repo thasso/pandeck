@@ -255,7 +255,10 @@ persona toolsets.
     files staged into `sessionAttachments` BY REFERENCE — status
     `saved_attachment`, bytes off-context, matching `slack_file_read`;
     symlink/submodule metadata; an oversized-file `too_large` guard that never
-    downloads past `maxDownloadBytes`).
+    downloads past `maxDownloadBytes`). The catalog adds
+    `github/githubDownloadTool.ts`'s `github_download_file` (Task-1566: one
+    whole file, blob-sha checked and never truncated, 25 MiB default and 100 MiB
+    cap, staged under source `github`; core `githubDownload.ts`).
   - `github-collaboration`: `github_list_notifications` (the user's notification
     inbox), `github_search_issues` (GitHub issue/PR search syntax),
     `github_get_issue` (one issue/PR by `owner/repo` + number, with opt-in
@@ -294,11 +297,11 @@ persona toolsets.
     owner. Payloads are compact JSON with null/empty keys dropped and
     conservative bounded limits; no render tables yet.
   - Client mode (Task-1449): `catalog.ts` swaps the four read groups for the
-    remote `gateway-github` group (gate `gatewayGithub`), whose eleven reads run
-    on the gateway edge, and `github-ci` keeps only the watch and
-    `github_get_ref_checks`; both use `github.api` on a covered repository, ref
-    checks resolving a non-SHA ref to its commit by `graphql.query` on every
-    read.
+    remote `gateway-github` group (gate `gatewayGithub`), whose eleven reads and
+    the edge's `github_download_file` file tool run on the gateway edge, and
+    `github-ci` keeps only the watch and `github_get_ref_checks`; both use
+    `github.api` on a covered repository, ref checks resolving a non-SHA ref to
+    its commit by `graphql.query` on every read.
 - `github/githubPrWriteTools.ts` owns the approval-gated, coding-persona-only PR
   write tools (catalog group `github-pr-writes`, gate `github`):
   `github_create_pull_request`, `github_review_pull_request` (verdict +

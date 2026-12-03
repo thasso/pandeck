@@ -187,6 +187,7 @@ export class WorkerConnection {
   private endReason: string | undefined;
   private resolveEnded!: (reason: string) => void;
   private open = false;
+  private peer: string | undefined;
   private readonly decoder = new FrameDecoder();
   private readonly assembler: MessageAssembler;
   private readonly handlers: MethodHandlers;
@@ -230,6 +231,14 @@ export class WorkerConnection {
           version: this.protocol.version,
         }),
       );
+  }
+
+  /**
+   * The version the peer's handshake named (its `hello`, or the `welcome`
+   * a dialer accepted); undefined until the handshake completed.
+   */
+  get peerVersion(): string | undefined {
+    return this.peer;
   }
 
   get isEnded(): boolean {
@@ -438,6 +447,7 @@ export class WorkerConnection {
         return;
       }
     }
+    this.peer = frame.version;
     this.open = true;
     clearTimeout(this.handshakeTimer);
     for (const entry of this.unsent.splice(0)) this.send(entry);

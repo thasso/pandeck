@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   decodeGatewayUiMe,
   GATEWAY_UI_ATLASSIAN_CONNECT_CODES,
@@ -9,6 +9,7 @@ import {
   type GatewayUiAtlassianConnectCode,
   type GatewayUiAtlassianSetRequest,
   type GatewayUiGithubConnectCode,
+  type GatewayUiGithubPat,
   type GatewayUiMe,
   type GatewayUiSigninCode,
   type GatewayUiSlackConnectCode,
@@ -16,8 +17,10 @@ import {
 import { useFetchState } from "../hooks/useFetchState.ts";
 import {
   checkGithub,
+  checkGithubPat,
   clearAtlassian,
   clearGithub,
+  clearGithubPat,
   clearSlack,
   createEnrollmentCode,
   decideEnrollment,
@@ -25,6 +28,7 @@ import {
   fetchAtlassian,
   fetchClients,
   fetchGithub,
+  fetchGithubPat,
   fetchRequests,
   fetchSlack,
   lookupEnrollment,
@@ -33,6 +37,7 @@ import {
   revokeClient,
   revokeMcpToken,
   setAtlassian,
+  setGithubPat,
   startAtlassianConnect,
   startGithubConnect,
   startSlackConnect,
@@ -43,6 +48,36 @@ import {
 } from "./GatewayEnrollApproval.tsx";
 import { GatewayPage, type GatewayPageState } from "./GatewayPage.tsx";
 import { useGatewayLogin } from "./useGatewayLogin.ts";
+
+/** The problems only a Check finds: they come from asking GitHub live. */
+function isCheckOnlyProblem(
+  problem: GatewayUiGithubPat["problem"],
+): problem is "rejected" | "other_user" {
+  return problem === "rejected" || problem === "other_user";
+}
+
+/**
+ * What the token's row shows given the plain status and the last Check's
+ * answer (F002, F006). The plain status is authoritative. The Check only adds
+ * its live problem (`rejected`, `other_user`), and only while the plain status
+ * names the same stored record and has no problem of its own. A removed,
+ * replaced or newly refused token, or a connection that no longer proves the
+ * identity, shows as the plain status says.
+ */
+function withCheckAnswer(
+  status: GatewayUiGithubPat | null,
+  checked: GatewayUiGithubPat,
+): GatewayUiGithubPat | null {
+  if (!status || status.problem !== undefined) return status;
+  const sameRecord =
+    status.configured === checked.configured &&
+    status.login === checked.login &&
+    status.tokenKind === checked.tokenKind &&
+    status.addedAt === checked.addedAt;
+  return sameRecord && isCheckOnlyProblem(checked.problem)
+    ? { ...status, problem: checked.problem }
+    : status;
+}
 
 /**
  * The signed-in user, or null when signed out. The page talks only to its own
@@ -174,6 +209,10 @@ export function GatewayApp({
     signedIn ? "github" : null,
     fetchGithub,
   );
+  const { state: githubPat, reload: reloadGithubPat } = useFetchState(
+    signedIn ? "github-pat" : null,
+    fetchGithubPat,
+  );
   const { state: clients, reload: reloadClients } = useFetchState(
     signedIn ? "clients" : null,
     fetchClients,
@@ -195,10 +234,59 @@ export function GatewayApp({
     await clearSlack();
     reloadSlack();
   }, [reloadSlack]);
+  /**
+   * The last Check's answer (F002). The plain status reloaded beside it never
+   * asks GitHub and cannot know a rejection, so the row adds the Check's
+   * problem to it (`withCheckAnswer`), until the next explicit change to the
+   * token or the connection.
+   */
+  const [checkedPat, setCheckedPat] = useState<GatewayUiGithubPat | null>(null);
   const removeGithub = useCallback(async () => {
+    setCheckedPat(null);
     await clearGithub();
     reloadGithub();
-  }, [reloadGithub]);
+    reloadGithubPat();
+  }, [reloadGithub, reloadGithubPat]);
+  /** A token change, then both statuses again, whether or not it was done. */
+  const thenReloadGithub = useCallback(
+    <T,>(run: Promise<T>): Promise<T> =>
+      run.finally(() => {
+        reloadGithubPat();
+        reloadGithub();
+      }),
+    [reloadGithub, reloadGithubPat],
+  );
+  const patStatus = useMemo(
+    () =>
+      checkedPat &&
+      (githubPat.status === "ready" || githubPat.status === "refreshing")
+        ? { ...githubPat, data: withCheckAnswer(githubPat.data, checkedPat) }
+        : githubPat,
+    [checkedPat, githubPat],
+  );
+  const githubPatProps = useMemo(
+    () => ({
+      status: patStatus,
+      set: (token: string) => {
+        setCheckedPat(null);
+        return thenReloadGithub(setGithubPat(token));
+      },
+      check: () => {
+        setCheckedPat(null);
+        return thenReloadGithub(
+          checkGithubPat().then((answer) => {
+            setCheckedPat(answer);
+            return answer;
+          }),
+        );
+      },
+      clear: () => {
+        setCheckedPat(null);
+        return thenReloadGithub(clearGithubPat());
+      },
+    }),
+    [patStatus, thenReloadGithub],
+  );
   /** A client mutation, then the list again, whether or not it was done. */
   const thenReload = useCallback(
     <T,>(run: Promise<T>): Promise<T> => run.finally(reloadClients),
@@ -288,6 +376,7 @@ export function GatewayApp({
           connect: startGithubConnect,
           check: checkGithub,
           callback: githubConnectCode,
+          pat: githubPatProps,
         }}
         clients={clientsProps}
         requests={{ fetchRequests }}

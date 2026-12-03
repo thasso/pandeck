@@ -28,9 +28,10 @@ import { open } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import type { AttachmentRole } from "@assistant/shared";
 import { DATA_DIR } from "./config.ts";
+import { inferMimeFromName } from "./mimeByName.ts";
 
 export type SessionAttachmentSource =
-  "upload" | "slack" | "confluence" | "agent";
+  "upload" | "slack" | "confluence" | "github" | "agent";
 
 /** One addressable attachment stored for a session. */
 export interface SessionAttachmentRecord {
@@ -351,40 +352,4 @@ function isContained(dir: string, path: string): boolean {
 
 function normalizeMime(value?: string): string {
   return value?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-}
-
-const MIME_BY_EXTENSION: Record<string, string> = {
-  pdf: "application/pdf",
-  txt: "text/plain",
-  md: "text/markdown",
-  markdown: "text/markdown",
-  csv: "text/csv",
-  json: "application/json",
-  jsonl: "application/x-ndjson",
-  xml: "application/xml",
-  yaml: "application/yaml",
-  yml: "application/yaml",
-  html: "text/html",
-  htm: "text/html",
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  gif: "image/gif",
-  webp: "image/webp",
-  svg: "image/svg+xml",
-  heic: "image/heic",
-  doc: "application/msword",
-  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  xls: "application/vnd.ms-excel",
-  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  ppt: "application/vnd.ms-powerpoint",
-  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  zip: "application/zip",
-};
-
-function inferMimeFromName(name: string): string {
-  const ext = name.includes(".")
-    ? name.slice(name.lastIndexOf(".") + 1).toLowerCase()
-    : "";
-  return MIME_BY_EXTENSION[ext] ?? "application/octet-stream";
 }

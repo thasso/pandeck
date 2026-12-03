@@ -231,6 +231,9 @@ function fakeIntegrations() {
     connectGithub: () => Promise.reject(new Error("unused")),
     clearGithub: () => Promise.reject(new Error("unused")),
     checkGithub: () => Promise.reject(new Error("unused")),
+    githubPatStatus: () => Promise.reject(new Error("unused")),
+    setGithubPat: () => Promise.reject(new Error("unused")),
+    clearGithubPat: () => Promise.reject(new Error("unused")),
   };
   return {
     integrations,

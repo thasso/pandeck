@@ -1,7 +1,8 @@
 /**
  * The edge's `github.api` (gateway-client 1.6, Task-1448): Pandeck's own
  * GitHub REST and GraphQL calls, sent to `api.github.com` with the client's
- * user's own GitHub token, which never leaves the edge.
+ * user's own GitHub token, or with `credential: "pat"` (1.7, Task-1566) the
+ * user's personal access token on the gateway; neither leaves the edge.
  *
  * Each call, in this order:
  *
@@ -12,7 +13,10 @@
  * 3. takes a slot, at most `perClient` per client and `perEdge` in all, else
  *    `github_busy`;
  * 4. reads the user's GitHub view from the vault (`integrations.get`, user
- *    from the client's registry entry, never the payload), bounded;
+ *    from the client's registry entry, never the payload), bounded; with
+ *    `credential: "pat"` and the edge's switch on, first the user's
+ *    `github-pat` record, then the view, and sends with the token only when
+ *    its identity is proven (the table at `patCredential`);
  * 5. sends one HTTPS request to `api.github.com`, its TLS name and `Host`
  *    fixed (a test endpoint moves only where to connect), its head rebuilt
  *    from scratch, its path re-encoded from the decoded segments;
@@ -20,8 +24,9 @@
  *    the last byte (`github_unreachable`) and at `maxAnswerBytes`
  *    (`github_too_large`);
  * 7. answers GitHub's status, five allowlisted headers, body and the
- *    user's login, whatever the status;
- * 8. logs one line, `github.api: <id|none> <status|code> <ms>ms`.
+ *    login of the credential sent, whatever the status;
+ * 8. logs one line, `github.api: <id|none> <status|code> <ms>ms via
+ *    <user|pat|none>`: the credential sent, `none` when nothing was.
  *
  * Steps 1-3 refuse before any vault or GitHub call. A refusal is a typed
  * method failure (`GITHUB_API_FAILURES`), never a GitHub-shaped answer. No
@@ -40,6 +45,7 @@ import {
   type GithubApiMethod,
   type GithubApiRequest,
 } from "./clientMethods.ts";
+import { githubConnectionOf, githubPatOf } from "./githubPat.ts";
 import { githubUserToken, type GithubUserProblem } from "./githubUserToken.ts";
 import type { IntegrationRecord, VaultPort } from "./vaultPort.ts";
 import { DELETE_REF, MARK_READY } from "../githubGraphqlDocuments.ts";
@@ -706,6 +712,12 @@ export function matchGithubApi(
 
 export interface GithubApiDeps {
   vault: Pick<VaultPort, "integrationGet">;
+  /**
+   * The edge's `githubPersonalTokens` switch (Task-1566), read at edge
+   * start: off, `credential: "pat"` is served exactly as without it and no
+   * `github-pat` record is read.
+   */
+  githubPersonalTokens?: boolean;
   log: (line: string) => void;
   /** Test seam: where to connect for api.github.com; TLS still checks it. */
   endpoint?: TokenEndpoint | undefined;
@@ -790,6 +802,7 @@ export function createGithubApi(deps: GithubApiDeps): GithubApi {
   const readVault = (
     userId: string,
     signal: AbortSignal,
+    integration: "github" | "github-pat" = "github",
   ): Promise<IntegrationRecord> => {
     const bound = AbortSignal.any([
       signal,
@@ -804,10 +817,67 @@ export function createGithubApi(deps: GithubApiDeps): GithubApi {
       if (bound.aborted) return onAbort();
       bound.addEventListener("abort", onAbort, { once: true });
       deps.vault
-        .integrationGet(userId, "github", { signal: bound })
+        .integrationGet(userId, integration, { signal: bound })
         .catch((): IntegrationRecord => ({ ok: false, unavailable: true }))
         .then(done, () => done({ ok: false, unavailable: true }));
     });
+  };
+
+  /**
+   * The credential a `credential: "pat"` call sends (plan-v03 §4), read
+   * after the slot. The token's record first:
+   *
+   * | token record          | GitHub connection   | answer                   |
+   * | --------------------- | ------------------- | ------------------------ |
+   * | absent (or vault 1.3) | any                 | the connection, as today |
+   * | locked                | any                 | `vault_locked`           |
+   * | unavailable/malformed | any                 | `vault_unavailable`      |
+   * | ok                    | ok, same id         | the token                |
+   * | ok                    | absent              | the token                |
+   * | ok                    | ok, other id        | `github_pat_other_user`  |
+   * | ok                    | rejected            | `github_identity_unproven` |
+   * | ok                    | locked              | `vault_locked`           |
+   * | ok                    | unavailable/malformed | `vault_unavailable`    |
+   *
+   * A refusal sends nothing, and never falls back to the user's token (PD11).
+   */
+  const patCredential = async (
+    userId: string,
+    signal: AbortSignal,
+  ): Promise<{ login: string; token: string; via: "user" | "pat" }> => {
+    const pat = githubPatOf(await readVault(userId, signal, "github-pat"));
+    if (signal.aborted) throw new CallEnd("github_unreachable", "cancelled");
+    if (pat.kind === "locked") throw new CallEnd("vault_locked");
+    if (pat.kind === "unavailable") throw new CallEnd("vault_unavailable");
+    const record = await readVault(userId, signal);
+    if (signal.aborted) throw new CallEnd("github_unreachable", "cancelled");
+    if (pat.kind === "absent") return userCredential(record);
+    const connection = githubConnectionOf(record);
+    switch (connection.kind) {
+      case "absent":
+        break;
+      case "ok":
+        if (connection.githubUserId !== pat.record.githubUserId)
+          throw new CallEnd("github_pat_other_user");
+        break;
+      case "rejected":
+        throw new CallEnd("github_identity_unproven");
+      case "locked":
+        throw new CallEnd("vault_locked");
+      case "malformed":
+      case "unavailable":
+        throw new CallEnd("vault_unavailable");
+    }
+    return { login: pat.record.login, token: pat.record.token, via: "pat" };
+  };
+
+  /** The user's own token from the connection's record, as PR5 reads it. */
+  const userCredential = (
+    record: IntegrationRecord,
+  ): { login: string; token: string; via: "user" } => {
+    const view = githubUserToken(record);
+    if (!view.ok) throw new CallEnd(VAULT_FAILURES[view.problem]);
+    return { login: view.login, token: view.accessToken, via: "user" };
   };
 
   /** One request to GitHub; settles once, whatever happens. */
@@ -900,6 +970,7 @@ export function createGithubApi(deps: GithubApiDeps): GithubApi {
       const started = performance.now();
       let id: GithubApiId | undefined;
       let shown = "failed";
+      let via: "user" | "pat" | "none" = "none";
       let release: (() => void) | undefined;
       try {
         let request: GithubApiRequest;
@@ -922,14 +993,19 @@ export function createGithubApi(deps: GithubApiDeps): GithubApi {
           });
           release = undefined;
         }
-        const record = await readVault(client.userId, signal);
-        if (signal.aborted)
-          throw new CallEnd("github_unreachable", "cancelled");
-        const view = githubUserToken(record);
-        if (!view.ok) throw new CallEnd(VAULT_FAILURES[view.problem]);
-        const answer = await send(request, match, view.accessToken, signal);
+        let credential: { login: string; token: string; via: "user" | "pat" };
+        if (request.credential === "pat" && deps.githubPersonalTokens) {
+          credential = await patCredential(client.userId, signal);
+        } else {
+          const record = await readVault(client.userId, signal);
+          if (signal.aborted)
+            throw new CallEnd("github_unreachable", "cancelled");
+          credential = userCredential(record);
+        }
+        via = credential.via;
+        const answer = await send(request, match, credential.token, signal);
         shown = String(answer.status);
-        return encodeGithubApiAnswer({ ...answer, login: view.login });
+        return encodeGithubApiAnswer({ ...answer, login: credential.login });
       } catch (err) {
         if (err instanceof CallEnd) {
           shown = err.shown;
@@ -939,7 +1015,7 @@ export function createGithubApi(deps: GithubApiDeps): GithubApi {
       } finally {
         release?.();
         deps.log(
-          `github.api: ${id ?? "none"} ${shown} ${Math.round(performance.now() - started)}ms`,
+          `github.api: ${id ?? "none"} ${shown} ${Math.round(performance.now() - started)}ms via ${via}`,
         );
       }
     },

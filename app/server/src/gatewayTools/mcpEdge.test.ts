@@ -383,8 +383,9 @@ test("the relay lists Jira's, Confluence's, Slack's and GitHub's read tools as r
   const { a1, tokens } = await twoUsers();
   const client = await mcpClient(a1.url, tokens.a1);
   const { tools } = await client.listTools();
-  // The download is listed with its `/mcp` form (Task-1441 P7b).
-  assert.equal(tools.length, 24);
+  // The downloads are listed with their `/mcp` form (Task-1441 P7b,
+  // Task-1566 github_download_file).
+  assert.equal(tools.length, 25);
   // Every tool but the write tools (Task-1463) is read-only.
   const writes = new Set(["jira_mutate_issue", "confluence_mutate_page"]);
   for (const tool of tools)
@@ -466,6 +467,7 @@ test("an SDK client lists and calls jira_get_issue through the relay, with its o
       "github_list_actions_runs",
       "github_get_actions_run",
       "github_get_actions_job_log",
+      "github_download_file",
       "jira_mutate_issue",
       "confluence_mutate_page",
     ],

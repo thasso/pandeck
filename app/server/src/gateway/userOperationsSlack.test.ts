@@ -109,6 +109,7 @@ function operations(
   const ops = createUserOperations({
     vault,
     atlassianSignIn: false,
+    githubPersonalTokens: false,
     integrations: () => tools,
     checkSignal: () => new AbortController().signal,
     registry: {
