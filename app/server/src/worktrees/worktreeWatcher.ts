@@ -1167,6 +1167,8 @@ async function scanRepo(
 async function pushChanges(row: WorktreeRow): Promise<void> {
   const tree = treeWatches.get(row.id);
   try {
+    // Superproject-only, like `scanTreeEvent`'s: the web refetches the
+    // (submodule-expanded) list over HTTP on the paired status move.
     const changes = await getWorktreeChanges(row, { kind: "workingTree" });
     worktreeBroadcaster().broadcastWorktree(changes.worktreeId, {
       type: "worktreeChanges",

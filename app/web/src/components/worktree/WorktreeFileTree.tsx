@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   WorktreeChangeFile,
   WorktreeChangeStatus,
+  WorktreeChangesResponse,
   WorktreeRecord,
+  WorktreeSubmoduleChange,
   WorktreeTreeEntry,
 } from "@assistant/shared";
 import { ErrorNote } from "../common/load.tsx";
@@ -227,10 +229,16 @@ export type WorktreeFileTreeState = ReturnType<typeof useWorktreeFileTree>;
  * against the base (the Review tab's "Whole branch"), or against HEAD on a
  * main checkout, which has no base of its own. Re-read when the status moves.
  */
+/** What the file browser marks: the changed files and the submodules among them. */
+export type WorktreeFileChanges = Pick<
+  WorktreeChangesResponse,
+  "files" | "submodules"
+>;
+
 export function useWorktreeFileChanges(
   worktree: WorktreeRecord,
   refreshToken: number,
-): readonly WorktreeChangeFile[] | undefined {
+): WorktreeFileChanges | undefined {
   const key = `${worktree.id}\n${worktree.isMain ? "head" : worktree.baseCommit}`;
   const { state, reload } = useFetchState(key, () =>
     fetchWorktreeChanges(
@@ -238,7 +246,10 @@ export function useWorktreeFileChanges(
       worktree.isMain
         ? { kind: "workingTree" }
         : { kind: "range", from: worktree.baseCommit },
-    ).then((response) => response.files),
+    ).then(({ files, submodules }) => ({
+      files,
+      ...(submodules ? { submodules } : {}),
+    })),
   );
   useReloadOnToken(key, refreshToken, reload);
   // Marks are a nicety over the tree: a failed read leaves it unmarked.
@@ -252,13 +263,29 @@ export function useWorktreeFileChanges(
  * back where they were. A deleted folder's contents are all known, so it is
  * reported as loaded and never asks the server for a listing it cannot give.
  */
-function overlayChanges(
+export function overlayChanges(
   entries: WorktreeNavigatorEntry[],
   loadedDirs: string[],
   changes: readonly WorktreeChangeFile[],
+  submodules: readonly WorktreeSubmoduleChange[] = [],
 ): { entries: WorktreeNavigatorEntry[]; syntheticDirs: string[] } {
   const byPath = new Map(changes.map((file) => [file.path, file]));
+  const roots = new Map(submodules.map((entry) => [entry.path, entry]));
   const marked = entries.map((entry) => {
+    // A submodule folder whose inner files are not listed has a single change
+    // row AT its own path, which no descendant prefix would find.
+    const own = entry.kind === "dir" ? byPath.get(entry.path) : undefined;
+    if (own) {
+      const root = roots.get(entry.path);
+      return {
+        ...entry,
+        status: own.status,
+        additions: own.additions,
+        deletions: own.deletions,
+        files: 1,
+        ...(root ? { submodule: root } : {}),
+      } satisfies WorktreeNavigatorEntry;
+    }
     if (entry.kind === "file") {
       const change = byPath.get(entry.path);
       return change
@@ -283,12 +310,14 @@ function overlayChanges(
       statuses.add(change.status);
     }
     if (files === 0) return entry;
+    const root = roots.get(entry.path);
     return {
       ...entry,
       additions,
       deletions,
       files,
       status: statuses.size === 1 ? [...statuses][0]! : "modified",
+      ...(root ? { submodule: root } : {}),
     } satisfies WorktreeNavigatorEntry;
   });
 
@@ -314,14 +343,28 @@ function overlayChanges(
       }
     }
     const parent = parts.slice(0, -1).join("/");
-    if (reachable && known.has(parent) && !present.has(`file:${change.path}`)) {
-      present.add(`file:${change.path}`);
+    // A removed submodule was a folder, never a file: put it back as one, and
+    // as loaded, since there is nothing to list.
+    const root = roots.get(change.path);
+    const kind = root ? "dir" : "file";
+    if (
+      reachable &&
+      known.has(parent) &&
+      !present.has(`file:${change.path}`) &&
+      !present.has(`dir:${change.path}`)
+    ) {
+      present.add(`${kind}:${change.path}`);
+      if (root) {
+        known.add(change.path);
+        syntheticDirs.push(change.path);
+      }
       added.push({
-        kind: "file",
+        kind,
         path: change.path,
         status: "deleted",
         additions: change.additions,
         deletions: change.deletions,
+        ...(root ? { submodule: root, files: 1 } : {}),
       });
     }
   }
@@ -342,7 +385,7 @@ export function WorktreeFileTree({
 }: {
   tree: WorktreeFileTreeState;
   /** The branch's changes, marked on the files (`useWorktreeFileChanges`). */
-  changes?: readonly WorktreeChangeFile[] | undefined;
+  changes?: WorktreeFileChanges | undefined;
   selectedPath?: string | undefined;
   onSelectFile: (entry: WorktreeNavigatorEntry) => void;
   ariaLabel: string;
@@ -351,8 +394,13 @@ export function WorktreeFileTree({
   const { treeError, rootLoaded } = tree;
   const overlay = useMemo(
     () =>
-      changes && changes.length > 0
-        ? overlayChanges(tree.entries, tree.loadedDirs, changes)
+      changes && changes.files.length > 0
+        ? overlayChanges(
+            tree.entries,
+            tree.loadedDirs,
+            changes.files,
+            changes.submodules,
+          )
         : { entries: tree.entries, syntheticDirs: [] },
     [changes, tree.entries, tree.loadedDirs],
   );

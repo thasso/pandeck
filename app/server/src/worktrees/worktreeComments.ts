@@ -20,6 +20,7 @@
  * when HEAD moved since the last pass.
  */
 import { randomUUID } from "node:crypto";
+import { KNOWLEDGE_WORKTREE_ID } from "@assistant/shared";
 import type {
   NewWorktreeCommentAnchor,
   ReviewSeverity,
@@ -56,6 +57,7 @@ import {
 } from "../db/worktreeStore.ts";
 import { onWorktreeGitStateChange } from "./worktreeWatcher.ts";
 import { isSafeRef } from "./worktreeDiff.ts";
+import { assertCommentablePath } from "./worktreeSubmodules.ts";
 import {
   isMainWorktreeId,
   mainWorktreeId,
@@ -502,6 +504,17 @@ async function buildAnchor(
   anchor: NewWorktreeCommentAnchor,
 ): Promise<Partial<WorktreeCommentRow>> {
   const { gitOptional } = checkoutGitOn(checkoutSideOf(row));
+  if (anchor.ref !== undefined && !isSafeRef(anchor.ref))
+    throw new Error("Invalid anchor revision.");
+  // Anchoring resolves blobs, HEAD and renames in the superproject only: a
+  // path below a gitlink in the source this anchor reads (the ref's tree,
+  // HEAD's for an old side, the index for a working file; checked out or
+  // not) would orphan at once (`docs/worktree-submodules.md`).
+  if (row.id !== KNOWLEDGE_WORKTREE_ID)
+    await assertCommentablePath(row, anchor.path, {
+      ...(anchor.ref !== undefined ? { ref: anchor.ref } : {}),
+      side: anchor.side,
+    });
   // Ref anchors: the commented surface showed content at an older commit (e.g.
   // reviewing one of several commits an agent made). Snapshot the anchor at
   // exactly that commit; the ordinary re-anchor pass maps it forward from

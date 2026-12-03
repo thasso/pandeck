@@ -114,10 +114,10 @@ submodules.
   Submodule paths come from `.gitmodules`. A submodule is its own repository,
   and the parent's status sees it through its gitlink, which the git-state tier
   sees move. A user's edit inside a submodule's files is not picked up by the
-  watch. It shows at the next tool call, commit or view. The git-state tier
-  likewise skips every object store (`objects`, `lfs`, and each submodule's
-  under `modules/`), where no ref or HEAD lives. It holds most of that
-  directory's watches.
+  watch. It shows at the next tool call, commit or view; how those files are
+  listed is `worktree-submodules.md`. The git-state tier likewise skips every
+  object store (`objects`, `lfs`, and each submodule's under `modules/`), where
+  no ref or HEAD lives. It holds most of that directory's watches.
 - **Every entry is an explicit PATH, never a glob.** @parcel/watcher matches a
   glob as a regex against every path it crawls. Four `**` globs made four
   concurrent subscribes of a 17,000-directory checkout take 2.96 s and held a

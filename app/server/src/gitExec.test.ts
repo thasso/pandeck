@@ -283,6 +283,76 @@ test("gitBoundedStdout bounds retained output while reporting the true total", a
   assert.ok(result.totalChars > 1_000_000);
 });
 
+test("gitBoundedStdout can stop git at the cap and answer truncated, not failed", async () => {
+  const root = await bigDiffRepository();
+  // Same race as the cancel test: a stopped read settles before a full one.
+  const whole = gitBoundedStdout(["diff"], root, 500);
+  const stopped = gitBoundedStdout(["diff"], root, 500, undefined, {
+    stopWhenTruncated: true,
+  });
+  const first = await Promise.race([
+    stopped.then(() => "stopped" as const),
+    whole.then(() => "whole diff" as const),
+  ]);
+  const result = await stopped;
+  assert.equal(first, "stopped");
+  assert.equal(result.truncated, true);
+  assert.equal(result.patch.length, 500);
+  assert.ok(result.totalChars < (await whole).totalChars);
+});
+
+test("gitBoundedStdout's stop-at-cap counts raw bytes, not characters", async () => {
+  const root = join(tmpdir(), `bounded-bytes-${randomUUID()}`);
+  mkdirSync(root, { recursive: true });
+  try {
+    await git(["init", "-q"], root);
+    // 1,000 characters, 2,000 bytes.
+    writeFileSync(join(root, "wide.txt"), "é".repeat(1000));
+    await git(["add", "wide.txt"], root);
+    await git(
+      ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "wide"],
+      root,
+    );
+    const result = await gitBoundedStdout(
+      ["show", "HEAD:wide.txt"],
+      root,
+      1500,
+      undefined,
+      { stopWhenTruncated: true },
+    );
+    assert.equal(result.truncated, true);
+    const plain = await gitBoundedStdout(["show", "HEAD:wide.txt"], root, 1500);
+    assert.equal(plain.truncated, false, "without the stop, characters count");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("gitBoundedStdout env overrides reach git, including removals", async () => {
+  // With literal pathspecs a `:(glob)` spec matches nothing; removing the
+  // variable for one call brings the magic back.
+  process.env.GIT_LITERAL_PATHSPECS = "1";
+  try {
+    const spec = [":(glob)package.json"];
+    const literal = await gitBoundedStdout(
+      ["ls-files", "--", ...spec],
+      process.cwd(),
+      1000,
+    );
+    assert.equal(literal.patch, "");
+    const magic = await gitBoundedStdout(
+      ["ls-files", "--", ...spec],
+      process.cwd(),
+      1000,
+      undefined,
+      { env: { GIT_LITERAL_PATHSPECS: undefined } },
+    );
+    assert.equal(magic.patch.trim(), "package.json");
+  } finally {
+    delete process.env.GIT_LITERAL_PATHSPECS;
+  }
+});
+
 test("concurrent streaming reads all complete under the shared fan-out bound", async () => {
   const results = await Promise.all(
     Array.from({ length: 12 }, () =>

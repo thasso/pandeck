@@ -135,6 +135,7 @@ export const workerGitRunner = {
         ...command(location, req),
         maxChars: req.maxChars,
         maxStderr: req.maxStderr,
+        ...(req.stopWhenTruncated ? { stopWhenTruncated: true } : {}),
       }),
       req.signal,
       () => ({

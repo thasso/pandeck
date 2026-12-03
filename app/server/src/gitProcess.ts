@@ -50,6 +50,8 @@ export interface GitRawRequest extends GitRunBase {
 export interface GitBoundedRequest extends GitRunBase {
   maxChars: number;
   maxStderr: number;
+  /** End git once stdout passes `maxChars` (`BrokerBoundedRequest`). */
+  stopWhenTruncated?: boolean;
 }
 
 /** What the executor family runs over. A failure to run at all rejects. */
@@ -117,6 +119,7 @@ export function runGitBounded(
     cwd: req.cwd,
     maxChars: req.maxChars,
     maxStderr: req.maxStderr,
+    ...(req.stopWhenTruncated ? { stopWhenTruncated: true } : {}),
     ...(req.signal ? { signal: req.signal } : {}),
     env: childEnv(baseEnv, req.env),
     ...(req.awaitExit ? { awaitExit: true } : {}),

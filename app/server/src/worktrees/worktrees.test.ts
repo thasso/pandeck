@@ -1804,7 +1804,7 @@ test("status, changes, file diffs, log, and tree read surfaces", async () => {
   await removeWorktree(record.id, { force: true, deleteBranch: true });
 });
 
-test("shared v2 tree snapshot matches v1 changes for renames and exact paths", async () => {
+test("shared tree snapshot matches HTTP changes for renames and exact paths", async () => {
   const record = await createWorktree({
     projectId: "wt-proj",
     name: "snapshot-paths",
@@ -1828,6 +1828,13 @@ test("shared v2 tree snapshot matches v1 changes for renames and exact paths", a
 
   assert.deepEqual(v2.changes?.files, v1.files);
   assert.deepEqual(v2.changes?.totals, v1.totals);
+  // No submodule here: the HTTP expansion is a no-op and answers the same.
+  const expanded = await getWorktreeChanges(
+    row,
+    { kind: "workingTree" },
+    { expandSubmodules: true },
+  );
+  assert.deepEqual(expanded.files, v1.files);
   assert.deepEqual(v2.changes?.totals, {
     files: 2,
     additions: 3,

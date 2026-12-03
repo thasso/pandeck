@@ -21,7 +21,8 @@ vi.mock("../lib/worktrees.ts", async (importOriginal) => ({
     }),
 }));
 
-const { useWorktreeChangeSets } = await import("./WorktreeSections.tsx");
+const { useWorktreeChangeSets, WorktreeChangeList } =
+  await import("./WorktreeSections.tsx");
 
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -110,4 +111,62 @@ it("keeps the newer change list when an older request answers last", async () =>
     after && "response" in after ? after.response.files[0]?.path : null,
   ).toBe("newest.ts");
   act(() => root.unmount());
+});
+
+it("draws a listed submodule as one marked folder and an unlisted one as its marked row", async () => {
+  const response: WorktreeChangesResponse = {
+    ...changes("vendor/lib/a.ts"),
+    files: [
+      {
+        path: "vendor/lib/a.ts",
+        status: "modified",
+        additions: 1,
+        deletions: 0,
+        binary: false,
+        submodule: "vendor/lib",
+      },
+      {
+        path: "vendor/other",
+        status: "modified",
+        additions: 0,
+        deletions: 0,
+        binary: false,
+      },
+    ],
+    submodules: [
+      { path: "vendor/lib", files: 1, subtreeFiles: 1, dirty: true },
+      {
+        path: "vendor/other",
+        files: 0,
+        subtreeFiles: 0,
+        unexpanded: "commits-missing",
+      },
+    ],
+  };
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  await act(async () => {
+    root.render(
+      <WorktreeChangeList
+        entry={{ key: "k", response }}
+        onSelectFile={() => {}}
+      />,
+    );
+  });
+  const marked = [...host.querySelectorAll("[title^='Submodule ']")].map(
+    (row) => row.getAttribute("title")!,
+  );
+  expect(marked).toHaveLength(2);
+  expect(marked[0]).toMatch(
+    /^Submodule vendor\/lib\. Uncommitted changes inside\./,
+  );
+  expect(marked[1]).toMatch(
+    /^Submodule vendor\/other\..*commits are not available locally/,
+  );
+  // One glyph per root, never a plain folder or file icon for them.
+  expect(host.querySelectorAll(".lucide-folder-git-2")).toHaveLength(2);
+  expect(host.textContent).toContain("a.ts");
+  act(() => root.unmount());
+  host.remove();
 });

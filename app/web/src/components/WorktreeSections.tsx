@@ -140,10 +140,13 @@ export function WorktreeChangeList({
   selectedPath?: string | undefined;
   onSelectFile: (path: string) => void;
 }) {
-  const files = entry && "response" in entry ? entry.response.files : null;
+  const response = entry && "response" in entry ? entry.response : null;
   const entries = useMemo(
-    () => (files ? buildChangeNavigatorEntries(files) : []),
-    [files],
+    () =>
+      response
+        ? buildChangeNavigatorEntries(response.files, response.submodules)
+        : [],
+    [response],
   );
   const [expandedDirs, setExpandedDirs] = useState<string[]>([]);
   useEffect(() => {

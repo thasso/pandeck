@@ -152,7 +152,13 @@ function Probe() {
   return null;
 }
 
+// jsdom has no `scrollIntoView`. The Changes view keeps a picked file in view
+// on animation frames for about a second and a half, so on a slow runner a
+// frame could land after a test's last await and throw an unhandled error.
+const realScrollIntoView = Element.prototype.scrollIntoView;
+
 beforeEach(() => {
+  Element.prototype.scrollIntoView = () => {};
   window.localStorage.clear();
   window.sessionStorage.clear();
   changesRequests.length = 0;
@@ -172,6 +178,7 @@ afterEach(() => {
   root = null;
   container?.remove();
   container = null;
+  Element.prototype.scrollIntoView = realScrollIntoView;
 });
 
 async function show(props: {

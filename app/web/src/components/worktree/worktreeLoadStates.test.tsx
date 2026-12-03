@@ -60,6 +60,23 @@ vi.mock("../../lib/worktrees.ts", () => ({
       `tree:${id}:${dir}${includeIgnored ? ":ignored" : ""}`,
     ),
   fetchWorktreeLog: () => new Promise<never>(() => {}),
+  fetchWorktreeFileLog: (id: string, path: string) =>
+    Promise.resolve({
+      worktreeId: id,
+      path,
+      entries: [
+        {
+          oid: "b".repeat(40),
+          shortOid: "bbbbbbb",
+          subject: "Earlier change",
+          author: "t",
+          authoredAt: 1,
+          path,
+          parentOid: "a".repeat(40),
+        },
+      ],
+      truncated: false,
+    }),
   hashContent: (value: string) => `hash:${value.length}`,
   worktreeFileRawUrl: (id: string, path: string) => `raw:${id}/${path}`,
 }));
@@ -579,4 +596,80 @@ it("marks a refetch of the Files view's vs-base pivot", async () => {
 
   await answer(diffRequests, fileDiff("alpha.ts", "alpha base patch v2"));
   expect(text()).toContain("alpha base patch v2");
+});
+
+it("keeps History disabled until the file is classified, and drops it inside a submodule", async () => {
+  const history = () => document.querySelector("[aria-label='History']");
+  const disabled = (element: Element | null) =>
+    element !== null &&
+    (element.hasAttribute("disabled") ||
+      element.hasAttribute("data-disabled") ||
+      element.getAttribute("aria-disabled") === "true");
+  await show({
+    view: "files",
+    filePath: "vendor/lib/a.ts",
+    statusUpdatedAt: 1,
+  });
+  // Not answered yet: in place but not usable, so it never blinks out.
+  expect(disabled(history())).toBe(true);
+  await answer(fileRequests, {
+    ...fileContent("vendor/lib/a.ts", "inner source"),
+    submodule: "vendor/lib",
+  });
+  expect(text()).toContain("inner source");
+  expect(history()).toBeNull();
+  expect(text()).toContain("File history and comments aren't available");
+
+  // Another file of the same submodule: History stays gone while it loads.
+  await show({
+    view: "files",
+    filePath: "vendor/lib/b.ts",
+    statusUpdatedAt: 1,
+  });
+  expect(history()).toBeNull();
+  await answer(fileRequests, {
+    ...fileContent("vendor/lib/b.ts", "other inner"),
+    submodule: "vendor/lib",
+  });
+  expect(history()).toBeNull();
+
+  // An ordinary file in the same worktree gets it back, usable.
+  await show({ view: "files", filePath: "alpha.ts", statusUpdatedAt: 1 });
+  await answer(fileRequests, fileContent("alpha.ts", "alpha source"));
+  expect(history()).not.toBeNull();
+  expect(disabled(history())).toBe(false);
+});
+
+it("leaves an open History commit once the file turns out to be in a submodule", async () => {
+  await show({
+    view: "files",
+    filePath: "vendor/lib/a.ts",
+    statusUpdatedAt: 1,
+  });
+  await answer(fileRequests, fileContent("vendor/lib/a.ts", "inner source"));
+  await click("[aria-label='History']");
+  const entry = [...document.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("Earlier change"),
+  );
+  expect(entry, "a history entry").toBeDefined();
+  await act(async () => entry!.click());
+  // On the commit's diff now.
+  expect(
+    diffRequests.some((request) => request.key.endsWith(":vendor/lib/a.ts")),
+  ).toBe(true);
+
+  // A refresh classifies the same file as inside a submodule.
+  await show({
+    view: "files",
+    filePath: "vendor/lib/a.ts",
+    statusUpdatedAt: 2,
+  });
+  await answer(fileRequests, {
+    ...fileContent("vendor/lib/a.ts", "inner source"),
+    submodule: "vendor/lib",
+  });
+  expect(document.querySelector("[aria-label='History']")).toBeNull();
+  // Back on the file itself, with no History sheet reopened.
+  expect(text()).toContain("inner source");
+  expect(document.body.textContent).not.toContain("Earlier change");
 });
