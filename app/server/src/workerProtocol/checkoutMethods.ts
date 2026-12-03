@@ -61,6 +61,7 @@ export interface CheckoutGitRun extends CheckoutGitCommand {
 export interface CheckoutGitBounded extends CheckoutGitCommand {
   maxChars: number;
   maxStderr: number;
+  stopWhenTruncated?: boolean;
 }
 
 function invalid(what: string): never {
@@ -175,6 +176,7 @@ export function encodeBounded(bounded: CheckoutGitBounded): Payload {
       ...encodeCommand(bounded),
       maxChars: bounded.maxChars,
       maxStderr: bounded.maxStderr,
+      ...(bounded.stopWhenTruncated ? { stopWhenTruncated: true } : {}),
     },
   };
 }
@@ -186,6 +188,7 @@ export function decodeBounded(payload: Payload): CheckoutGitBounded {
     ...command,
     maxChars: count(params.maxChars, "maxChars"),
     maxStderr: count(params.maxStderr, "maxStderr"),
+    ...(params.stopWhenTruncated === true ? { stopWhenTruncated: true } : {}),
   };
 }
 
@@ -271,6 +274,7 @@ export function encodeBoundedOutcome(outcome: BrokerBoundedOutcome): Payload {
     json: {
       code: outcome.code,
       aborted: outcome.aborted,
+      ...(outcome.stopped ? { stopped: true } : {}),
       totalChars: outcome.totalChars,
     },
     text: {
@@ -290,6 +294,7 @@ export function decodeBoundedOutcome(payload: Payload): BrokerBoundedOutcome {
     json === null ||
     (typeof json.code !== "number" && json.code !== null) ||
     typeof json.aborted !== "boolean" ||
+    (json.stopped !== undefined && json.stopped !== true) ||
     typeof json.totalChars !== "number"
   )
     malformed("bounded git outcome");
@@ -298,6 +303,7 @@ export function decodeBoundedOutcome(payload: Payload): BrokerBoundedOutcome {
     ...(spawnError !== undefined ? { spawnError } : {}),
     code: json.code,
     aborted: json.aborted,
+    ...(json.stopped === true ? { stopped: true } : {}),
     patch: text(payload, "patch"),
     totalChars: json.totalChars,
     stderr: text(payload, "stderr"),

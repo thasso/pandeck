@@ -236,6 +236,10 @@ only binding rules; everything else lives here.
   Task-context rules, repository merge capabilities, the default-branch merge
   approval, dedicated draft agent, and canonical live card (storage and the
   one-time JSON import, states, observer, actions, and CI-conclusion push).
+- `worktree-submodules.md` — files changed inside git submodules (nested too) in
+  worktree change lists, diffs and trees: superproject-relative paths, the
+  gitlink-row rule, which sides are compared, identity checks before any git
+  runs in a submodule, caps and fallbacks, and what submodule files do not get.
 - `worktree-ownership.md` — which sessions a managed worktree belongs to: the
   `in_worktree` and `created_worktree` edges, the spawn-tree ownership rule
   shared by server and browser, the `worktree_status` tree read, a tree's pull

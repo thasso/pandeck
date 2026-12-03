@@ -8,6 +8,7 @@ import type {
   IdleWorktreesResponse,
   WorktreeAutoCommitRequest,
   WorktreeAutoCommitResponse,
+  WorktreeChangeFile,
   WorktreeChangesResponse,
   WorktreeCleanResponse,
   WorktreeCommitRequest,
@@ -86,13 +87,21 @@ export function fetchWorktreeChanges(
   );
 }
 
+/**
+ * One file's diff. `hints` are the change-list row's own `oldPath`/`status`:
+ * for a file inside a submodule they spare the server a rename search, and it
+ * uses them only where git confirms them (`docs/worktree-submodules.md`).
+ */
 export function fetchWorktreeFileDiff(
   worktreeId: string,
   path: string,
   scope: WorktreeDiffScope,
+  hints?: Pick<WorktreeChangeFile, "oldPath" | "status">,
 ): Promise<WorktreeFileDiffResponse> {
   const params = scopeParams(scope);
   params.set("path", path);
+  if (hints?.oldPath) params.set("oldPath", hints.oldPath);
+  if (hints?.status) params.set("status", hints.status);
   return getJson(
     `/api/worktrees/${encodeURIComponent(worktreeId)}/file-diff?${params.toString()}`,
   );

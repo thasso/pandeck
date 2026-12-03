@@ -15,6 +15,7 @@ import type {
   WorktreeChangeFile,
   WorktreeDiffScope,
   WorktreeFileDiffResponse,
+  WorktreeSubmoduleChange,
 } from "@assistant/shared";
 import type { Prefs } from "../../hooks/usePrefs.ts";
 import { DiffSurface } from "../diff/DiffSurface.tsx";
@@ -26,6 +27,7 @@ import { Spinner } from "../common/load.tsx";
 import { ListGroupSection } from "../ListGroupSection.tsx";
 import { fileIconFor } from "./WorktreeFileNavigator.tsx";
 import { Checkbox } from "../ui/checkbox.tsx";
+import { SUBMODULE_ICON, SubmoduleMark } from "./SubmoduleMark.tsx";
 
 /** Diffs beyond this many changed lines start collapsed. */
 const LARGE_DIFF_LINES = 600;
@@ -34,6 +36,8 @@ export interface WorktreeChangesetListProps {
   worktreeId: string;
   scope: WorktreeDiffScope;
   files: WorktreeChangeFile[];
+  /** The response's submodules: who a file belongs to, a gitlink row's why. */
+  submodules?: readonly WorktreeSubmoduleChange[];
   prefs: Prefs;
   refreshToken: number;
   /** Comment config for a file: `current` = new side shows the working tree. */
@@ -57,6 +61,7 @@ export function WorktreeChangesetList({
   worktreeId,
   scope,
   files,
+  submodules,
   prefs,
   refreshToken,
   commentsConfigFor,
@@ -66,6 +71,7 @@ export function WorktreeChangesetList({
   lineAnchor,
   reveal,
 }: WorktreeChangesetListProps) {
+  const roots = new Map((submodules ?? []).map((entry) => [entry.path, entry]));
   if (files.length === 0) {
     return (
       <div className="p-6 text-sm text-muted-foreground">
@@ -81,6 +87,12 @@ export function WorktreeChangesetList({
           worktreeId={worktreeId}
           scope={scope}
           file={file}
+          // The innermost submodule holding the file, or the submodule this
+          // gitlink row stands for when its inner files are not listed.
+          submodule={
+            roots.get(file.path) ??
+            (file.submodule ? roots.get(file.submodule) : undefined)
+          }
           prefs={prefs}
           refreshToken={refreshToken}
           commentsConfigFor={commentsConfigFor}
@@ -107,6 +119,7 @@ function ChangesetFileSection({
   worktreeId,
   scope,
   file,
+  submodule,
   prefs,
   refreshToken,
   commentsConfigFor,
@@ -119,6 +132,7 @@ function ChangesetFileSection({
   worktreeId: string;
   scope: WorktreeDiffScope;
   file: WorktreeChangeFile;
+  submodule: WorktreeSubmoduleChange | undefined;
   prefs: Prefs;
   refreshToken: number;
   commentsConfigFor: (
@@ -165,7 +179,10 @@ function ChangesetFileSection({
     if (!shouldLoad) return;
     let cancelled = false;
     setFailed(false);
-    fetchWorktreeFileDiff(worktreeId, file.path, scope)
+    fetchWorktreeFileDiff(worktreeId, file.path, scope, {
+      ...(file.oldPath !== undefined ? { oldPath: file.oldPath } : {}),
+      status: file.status,
+    })
       .then((payload) => {
         if (!cancelled) setDiff(payload);
       })
@@ -180,7 +197,15 @@ function ChangesetFileSection({
     return () => {
       cancelled = true;
     };
-  }, [shouldLoad, worktreeId, file.path, scope, refreshToken]);
+  }, [
+    shouldLoad,
+    worktreeId,
+    file.path,
+    file.oldPath,
+    file.status,
+    scope,
+    refreshToken,
+  ]);
 
   const toggleViewed = () => {
     // Marking viewed collapses the section (GitHub behavior); unmarking reopens.
@@ -189,6 +214,10 @@ function ChangesetFileSection({
   };
 
   const parts = splitPath(file.path);
+  // This row IS a submodule root (its inner files are not listed), or sits
+  // inside one.
+  const gitlinkRow = submodule !== undefined && submodule.path === file.path;
+  const markRoot = gitlinkRow ? file.path : file.submodule;
   const current = scope.kind === "workingTree" || !scope.to;
   const cacheKey = diff
     ? `${worktreeId}:${diff.path}:${hashContent(diff.diff)}`
@@ -201,11 +230,14 @@ function ChangesetFileSection({
         open={!collapsed}
         onOpenChange={(open) => setCollapsed(!open)}
         // `createElement`: the glyph is looked up, not a component of ours.
-        icon={createElement(fileIconFor(file.path), {
-          size: 14,
-          "aria-hidden": true,
-          className: "shrink-0 opacity-70",
-        })}
+        icon={createElement(
+          gitlinkRow ? SUBMODULE_ICON : fileIconFor(file.path),
+          {
+            size: 14,
+            "aria-hidden": true,
+            className: "shrink-0 opacity-70",
+          },
+        )}
         title={parts.name}
         detail={
           parts.dir ? (
@@ -216,6 +248,12 @@ function ChangesetFileSection({
         }
         actions={
           <>
+            {/* Beside the header button, never inside it: a focusable chip
+              (and its description) inside the trigger would nest an
+              interactive element and swell every file's accessible name. */}
+            {markRoot ? (
+              <SubmoduleMark path={markRoot} info={submodule} />
+            ) : null}
             <span className="shrink-0 whitespace-nowrap font-mono text-xs">
               {file.additions > 0 ? (
                 <span className="text-success">+{file.additions}</span>
@@ -260,7 +298,12 @@ function ChangesetFileSection({
             }}
             newFile={{ name: diff.path, contents: diff.newContent }}
             cacheKey={cacheKey}
-            comments={commentsConfigFor(diff.path, current, diff.newOid)}
+            comments={
+              // Comment anchoring is the superproject's: none inside a submodule.
+              file.submodule
+                ? undefined
+                : commentsConfigFor(diff.path, current, diff.newOid)
+            }
             lineAnchor={lineAnchor}
           />
         )}

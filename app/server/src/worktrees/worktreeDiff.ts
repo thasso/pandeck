@@ -9,19 +9,21 @@
  * the Knowledge Base row reads on the server.
  */
 import { extname, join } from "node:path";
-import type {
-  WorktreeChangeStatus,
-  WorktreeChangeFile,
-  WorktreeChangesResponse,
-  WorktreeCommitLogEntry,
-  WorktreeDiffScope,
-  WorktreeFileDiffResponse,
-  WorktreeFileResponse,
-  WorktreeGitStatus,
-  WorktreeFileLogEntry,
-  WorktreeFileLogResponse,
-  WorktreeLogResponse,
-  WorktreeTreeEntry,
+import {
+  KNOWLEDGE_WORKTREE_ID,
+  type WorktreeChangeStatus,
+  type WorktreeChangeFile,
+  type WorktreeChangesResponse,
+  type WorktreeCommitLogEntry,
+  type WorktreeDiffScope,
+  type WorktreeFileDiffResponse,
+  type WorktreeFileResponse,
+  type WorktreeGitStatus,
+  type WorktreeFileLogEntry,
+  type WorktreeFileLogResponse,
+  type WorktreeLogResponse,
+  type WorktreeSubmoduleChange,
+  type WorktreeTreeEntry,
 } from "@assistant/shared";
 import {
   checkLexicalPath,
@@ -32,6 +34,25 @@ import {
 import { checkoutGitOn } from "../gitExec.ts";
 import type { WorktreeRow } from "../db/worktreeStore.ts";
 import { checkoutSideOf } from "./knowledgeCheckout.ts";
+import {
+  expandSubmoduleChanges,
+  gitlinkFromPorcelainV2,
+  gitlinkFromRaw,
+  labelGitlinks,
+  parseNumstatZ,
+  parseRawZ,
+  prefixPatchHeader,
+  resolveDirRepo,
+  resolveSubmoduleFile,
+  statusFromLetter,
+  submoduleGit,
+  submoduleGitBounded,
+  submoduleOfWorkingFile,
+  type GitlinkRow,
+  type SubmoduleFileHints,
+  type SubmoduleFileSource,
+  type SubmoduleNewSide,
+} from "./worktreeSubmodules.ts";
 
 type CheckoutGit = ReturnType<typeof checkoutGitOn>;
 
@@ -42,6 +63,7 @@ function sideOf(row: WorktreeRow) {
 }
 
 const MAX_TEXT_BYTES = 512 * 1024;
+const GITLINK_MODE = "160000";
 const MAX_DIFF_CHARS = 700_000;
 
 /** A ref must look like a git rev; blocks option injection (`--foo`) and paths. */
@@ -61,15 +83,41 @@ function assertScope(scope: WorktreeDiffScope): void {
 
 /* --------------------------------- changes -------------------------------- */
 
+/** A scope's listing before submodule expansion, with its gitlink rows. */
+interface ScopeListing {
+  files: WorktreeChangeFile[];
+  gitlinks: GitlinkRow[];
+  newSide: SubmoduleNewSide;
+}
+
+export interface WorktreeChangesOptions {
+  /**
+   * List the files changed inside submodules in place of their gitlink rows
+   * (`docs/worktree-submodules.md`). Only the HTTP reads ask: the watcher's
+   * pushes and the status scan stay superproject-only.
+   */
+  expandSubmodules?: boolean;
+}
+
 export async function getWorktreeChanges(
   row: WorktreeRow,
   scope: WorktreeDiffScope,
+  options: WorktreeChangesOptions = {},
 ): Promise<WorktreeChangesResponse> {
   assertScope(scope);
-  const files =
-    scope.kind === "workingTree"
-      ? await workingTreeFiles(row)
-      : await rangeFiles(row, scope.from, scope.to);
+  const listing = await scopeListing(row, scope);
+  let files = listing.files;
+  let submodules: WorktreeSubmoduleChange[] = [];
+  if (options.expandSubmodules && row.id !== KNOWLEDGE_WORKTREE_ID) {
+    const access = sideOf(row).files;
+    ({ files, submodules } = await expandSubmoduleChanges(
+      row,
+      files,
+      listing.gitlinks,
+      listing.newSide,
+      { untrackedStats: (path) => untrackedStats(access, row.path, path) },
+    ));
+  }
   const { gitOptional } = sideOf(row);
   const [branchRes, headRes] = await Promise.all([
     gitOptional(["rev-parse", "--abbrev-ref", "HEAD"], row.path),
@@ -82,7 +130,17 @@ export async function getWorktreeChanges(
     files,
     branchRaw && branchRaw !== "HEAD" ? branchRaw : null,
     headRes.code === 0 ? headRes.stdout.trim() || null : null,
+    submodules,
   );
+}
+
+function scopeListing(
+  row: WorktreeRow,
+  scope: WorktreeDiffScope,
+): Promise<ScopeListing> {
+  return scope.kind === "workingTree"
+    ? workingTreeFiles(row)
+    : rangeFiles(row, scope.from, scope.to);
 }
 
 /** Build a working-tree response from the status watcher's shared git reads. */
@@ -106,6 +164,7 @@ function changesResponse(
   files: WorktreeChangeFile[],
   branch: string | null,
   head: string | null,
+  submodules: WorktreeSubmoduleChange[] = [],
 ): WorktreeChangesResponse {
   files.sort((a, b) => a.path.localeCompare(b.path));
   const totals = files.reduce(
@@ -123,23 +182,27 @@ function changesResponse(
     scope,
     files,
     totals,
+    ...(submodules.length > 0 ? { submodules } : {}),
     updatedAt: Date.now(),
   };
 }
 
-async function workingTreeFiles(
-  row: WorktreeRow,
-): Promise<WorktreeChangeFile[]> {
+async function workingTreeFiles(row: WorktreeRow): Promise<ScopeListing> {
   const { git, gitOptional } = sideOf(row);
   const [statusRes, numstatRes] = await Promise.all([
-    git(["status", "--porcelain=v1", "--untracked-files=all", "-z"], row.path),
+    git(["status", "--porcelain=v2", "--untracked-files=all", "-z"], row.path),
     gitOptional(["diff", "--numstat", "-z", "HEAD", "--"], row.path),
   ]);
-  return hydrateWorkingTreeFiles(
-    row,
-    parsePorcelainV1Z(statusRes.stdout),
-    parseNumstatZ(numstatRes.code === 0 ? numstatRes.stdout : ""),
-  );
+  const { files, gitlinks } = parsePorcelainV2Z(statusRes.stdout);
+  return {
+    files: await hydrateWorkingTreeFiles(
+      row,
+      files,
+      parseNumstatZ(numstatRes.code === 0 ? numstatRes.stdout : ""),
+    ),
+    gitlinks,
+    newSide: "worktree",
+  };
 }
 
 /** Parse the v2 `-z` snapshot already read by worktreeStatus. */
@@ -150,7 +213,7 @@ export async function workingTreeFilesFromPorcelainV2(
 ): Promise<WorktreeChangeFile[]> {
   return hydrateWorkingTreeFiles(
     row,
-    parsePorcelainV2Z(statusStdout),
+    parsePorcelainV2Z(statusStdout).files,
     parseNumstatZ(numstatStdout),
   );
 }
@@ -181,22 +244,46 @@ async function rangeFiles(
   row: WorktreeRow,
   from: string,
   to?: string,
-): Promise<WorktreeChangeFile[]> {
+): Promise<ScopeListing> {
   const range = to ? [from, to] : [from];
   const { git, gitOptional } = sideOf(row);
-  const [nameStatusRes, numstatRes] = await Promise.all([
-    git(["diff", "--name-status", "--find-renames", ...range, "--"], row.path),
-    gitOptional(["diff", "--numstat", ...range, "--"], row.path),
+  const [rawRes, numstatRes] = await Promise.all([
+    git(
+      [
+        "diff",
+        "--raw",
+        "-z",
+        "--no-abbrev",
+        "--find-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        ...range,
+        "--",
+      ],
+      row.path,
+    ),
+    gitOptional(
+      ["diff", "--numstat", "-z", "--find-renames", ...range, "--"],
+      row.path,
+    ),
   ]);
-  const files = parseNameStatus(nameStatusRes.stdout);
-  const stats = parseNumstat(numstatRes.code === 0 ? numstatRes.stdout : "");
-  for (const file of files) {
-    const found =
-      stats.get(file.path) ??
-      (file.oldPath ? stats.get(file.oldPath) : undefined);
-    if (found) Object.assign(file, found);
+  const stats = parseNumstatZ(numstatRes.code === 0 ? numstatRes.stdout : "");
+  const files: WorktreeChangeFile[] = [];
+  const gitlinks: GitlinkRow[] = [];
+  for (const raw of parseRawZ(rawRes.stdout)) {
+    const link = gitlinkFromRaw(raw, to !== undefined);
+    if (link) gitlinks.push(link);
+    files.push({
+      path: raw.path,
+      ...(raw.oldPath !== undefined ? { oldPath: raw.oldPath } : {}),
+      status: statusFromLetter(raw.status),
+      additions: 0,
+      deletions: 0,
+      binary: false,
+      ...(stats.get(raw.path) ?? {}),
+    });
   }
-  return files;
+  return { files, gitlinks, newSide: to ? "commit" : "range-worktree" };
 }
 
 function statusFromPorcelain(xy: string): WorktreeChangeStatus {
@@ -224,23 +311,12 @@ function changeFile(
   };
 }
 
-function parsePorcelainV1Z(stdout: string): WorktreeChangeFile[] {
+function parsePorcelainV2Z(stdout: string): {
+  files: WorktreeChangeFile[];
+  gitlinks: GitlinkRow[];
+} {
   const files: WorktreeChangeFile[] = [];
-  const records = stdout.split("\0");
-  for (let index = 0; index < records.length; index += 1) {
-    const record = records[index]!;
-    if (!record) continue;
-    const xy = record.slice(0, 2);
-    const path = record.slice(3);
-    const renamed = xy.includes("R") || xy.includes("C");
-    const oldPath = renamed ? records[(index += 1)] : undefined;
-    files.push(changeFile(xy, path, oldPath));
-  }
-  return files;
-}
-
-function parsePorcelainV2Z(stdout: string): WorktreeChangeFile[] {
-  const files: WorktreeChangeFile[] = [];
+  const gitlinks: GitlinkRow[] = [];
   const records = stdout.split("\0");
   for (let index = 0; index < records.length; index += 1) {
     const record = records[index]!;
@@ -249,6 +325,8 @@ function parsePorcelainV2Z(stdout: string): WorktreeChangeFile[] {
       files.push(changeFile("??", record.slice(2)));
       continue;
     }
+    const link = gitlinkFromPorcelainV2(record);
+    if (link) gitlinks.push(link);
 
     const ordinary = /^1 (\S{2}) (?:\S+ ){6}(.*)$/s.exec(record);
     if (ordinary) {
@@ -263,114 +341,40 @@ function parsePorcelainV2Z(stdout: string): WorktreeChangeFile[] {
     const unmerged = /^u (\S{2}) (?:\S+ ){8}(.*)$/s.exec(record);
     if (unmerged) files.push(changeFile(unmerged[1]!, unmerged[2]!));
   }
-  return files;
-}
-
-function parseNameStatus(stdout: string): WorktreeChangeFile[] {
-  const files: WorktreeChangeFile[] = [];
-  for (const line of stdout.split("\n")) {
-    if (!line.trim()) continue;
-    const [code, a, b] = line.split("\t");
-    if (!code || !a) continue;
-    const letter = code[0];
-    const status: WorktreeChangeStatus =
-      letter === "A"
-        ? "added"
-        : letter === "D"
-          ? "deleted"
-          : letter === "R"
-            ? "renamed"
-            : letter === "C"
-              ? "copied"
-              : letter === "M"
-                ? "modified"
-                : "changed";
-    const renamed = letter === "R" || letter === "C";
-    files.push({
-      path: renamed && b ? b : a,
-      ...(renamed && b ? { oldPath: a } : {}),
-      status,
-      additions: 0,
-      deletions: 0,
-      binary: false,
-    });
-  }
-  return files;
-}
-
-function parseNumstat(
-  stdout: string,
-): Map<string, Pick<WorktreeChangeFile, "additions" | "deletions" | "binary">> {
-  const stats = new Map<
-    string,
-    Pick<WorktreeChangeFile, "additions" | "deletions" | "binary">
-  >();
-  for (const line of stdout.split("\n")) {
-    if (!line.trim()) continue;
-    const [a, d, ...pathParts] = line.split("\t");
-    const path = pathParts.join("\t");
-    if (!path) continue;
-    stats.set(normalizeNumstatPath(path), fileStats(a, d));
-  }
-  return stats;
-}
-
-function parseNumstatZ(
-  stdout: string,
-): Map<string, Pick<WorktreeChangeFile, "additions" | "deletions" | "binary">> {
-  const stats = new Map<
-    string,
-    Pick<WorktreeChangeFile, "additions" | "deletions" | "binary">
-  >();
-  const records = stdout.split("\0");
-  for (let index = 0; index < records.length; index += 1) {
-    const record = records[index]!;
-    if (!record) continue;
-    const [a, d, ...pathParts] = record.split("\t");
-    let path = pathParts.join("\t");
-    if (!path) {
-      index += 1; // rename/copy old path
-      path = records[(index += 1)] ?? ""; // rename/copy destination
-    }
-    if (path) stats.set(path, fileStats(a, d));
-  }
-  return stats;
-}
-
-function fileStats(
-  additions: string | undefined,
-  deletions: string | undefined,
-): Pick<WorktreeChangeFile, "additions" | "deletions" | "binary"> {
-  return {
-    additions: additions === "-" ? 0 : Number(additions) || 0,
-    deletions: deletions === "-" ? 0 : Number(deletions) || 0,
-    binary: additions === "-" || deletions === "-",
-  };
-}
-
-function normalizeNumstatPath(path: string): string {
-  // Git prints simple renames as e.g. app/{old.ts => new.ts}. Fall back to the
-  // post-rename side, which is the path the UI opens.
-  const brace = path.match(/^(.*)\{.* => (.*)\}(.*)$/);
-  if (brace) return `${brace[1] ?? ""}${brace[2] ?? ""}${brace[3] ?? ""}`;
-  const arrow = path.match(/^.* => (.*)$/);
-  return arrow?.[1] ?? path;
+  return { files, gitlinks };
 }
 
 /* -------------------------------- file diff -------------------------------- */
 
+/**
+ * One changed file's diff. A file inside a submodule is resolved hop by hop
+ * through its gitlinks (`resolveSubmoduleFile`), never by re-expanding whole
+ * submodules; `hints` are the listing row's own `oldPath`/`status`, used only
+ * where git confirms them.
+ */
 export async function getWorktreeFileDiff(
   row: WorktreeRow,
   path: string,
   scope: WorktreeDiffScope,
+  hints: SubmoduleFileHints = {},
 ): Promise<WorktreeFileDiffResponse> {
   assertScope(scope);
   checkLexicalPath(row.path, path);
   const { gitOptional, files } = sideOf(row);
-  const changes = await getWorktreeChanges(row, scope);
-  const file = changes.files.find(
+  const listing = await scopeListing(row, scope);
+  const file = listing.files.find(
     (item) => item.path === path || item.oldPath === path,
   );
+  if (!file && row.id !== KNOWLEDGE_WORKTREE_ID) {
+    const source = await resolveSubmoduleFile(
+      row,
+      listing.gitlinks,
+      listing.newSide,
+      path,
+      hints,
+    );
+    if (source) return submoduleFileDiff(row, source);
+  }
   if (!file) throw new Error("File is not changed in this scope.");
 
   const oldRef = scope.kind === "workingTree" ? "HEAD" : scope.from;
@@ -413,6 +417,9 @@ export async function getWorktreeFileDiff(
           "--no-ext-diff",
           "--no-color",
           "--find-renames",
+          // A gitlink row's patch is its pointer line, whatever
+          // `diff.submodule` the user configured.
+          "--submodule=short",
           ...range,
           "--",
           file.path,
@@ -449,6 +456,131 @@ export async function getWorktreeFileDiff(
     ...(newOid ? { newOid } : {}),
     updatedAt: Date.now(),
   };
+}
+
+/**
+ * A submodule file's diff, read in its verified repository: blobs by the
+ * gitlink oids, the working side from the checkout (a symlink as its link
+ * text, which is what git's blob holds), and a patch whose every path is
+ * superproject-relative like any other patch.
+ */
+async function submoduleFileDiff(
+  row: WorktreeRow,
+  source: SubmoduleFileSource,
+): Promise<WorktreeFileDiffResponse> {
+  const { files } = sideOf(row);
+  const { repo, relPath, oldRelPath, status, oldRev, newRev } = source;
+  const path = `${repo.prefix}/${relPath}`;
+  const oldPath =
+    oldRelPath !== undefined ? `${repo.prefix}/${oldRelPath}` : undefined;
+  const bounded = (args: string[], maxChars: number) =>
+    submoduleGitBounded(row, repo, args, maxChars);
+  // A nested gitlink row (its submodule not listed) has no file content on
+  // either side: its patch is the pointer line, as at the top level.
+  const gitlink =
+    source.oldMode === GITLINK_MODE || source.newMode === GITLINK_MODE;
+  const show = async (spec: string): Promise<TextContent> => {
+    const res = await bounded(["show", spec], MAX_TEXT_BYTES);
+    if ("code" in res) return EMPTY_TEXT;
+    const text = asText(res.stdout);
+    return res.truncated ? { ...text, truncated: true } : text;
+  };
+  const oldContent =
+    gitlink || status === "added" || status === "untracked"
+      ? EMPTY_TEXT
+      : await show(`${oldRev}:${oldRelPath ?? relPath}`);
+  const newContent =
+    gitlink || status === "deleted"
+      ? EMPTY_TEXT
+      : newRev
+        ? await show(`${newRev}:${relPath}`)
+        : await readWorkingSide(files, row.path, path);
+  const binary = oldContent.binary || newContent.binary;
+  let diff = "";
+  let patchTruncated = false;
+  if (!binary) {
+    if (status === "untracked") {
+      diff = untrackedDiff(path, newContent.text);
+    } else {
+      const res = await bounded(
+        [
+          // `prefixPatchHeader` quotes as git does by default.
+          "-c",
+          "core.quotePath=true",
+          "diff",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--no-color",
+          "--find-renames",
+          // A nested gitlink row's patch is its pointer line, as at the top.
+          "--submodule=short",
+          `--src-prefix=a/${repo.prefix}/`,
+          `--dst-prefix=b/${repo.prefix}/`,
+          oldRev,
+          ...(newRev ? [newRev] : []),
+          "--",
+          relPath,
+          ...(oldRelPath !== undefined ? [oldRelPath] : []),
+        ],
+        MAX_DIFF_CHARS,
+      );
+      if (!("code" in res)) {
+        patchTruncated = res.truncated;
+        diff = prefixPatchHeader(res.stdout, repo.prefix);
+        if (res.truncated) diff = `${diff}\n… diff truncated …\n`;
+      }
+    }
+  }
+  return {
+    worktreeId: row.id,
+    path,
+    ...(oldPath !== undefined ? { oldPath } : {}),
+    status,
+    language: languageForPath(path),
+    binary,
+    truncated: oldContent.truncated || newContent.truncated || patchTruncated,
+    diff,
+    oldContent: binary ? "" : oldContent.text,
+    newContent: binary ? "" : newContent.text,
+    submodule: repo.prefix,
+    updatedAt: Date.now(),
+  };
+}
+
+const EMPTY_TEXT: TextContent = { text: "", binary: false, truncated: false };
+
+function asText(stdout: string): TextContent {
+  const truncated = stdout.length > MAX_TEXT_BYTES;
+  const text = truncated ? stdout.slice(0, MAX_TEXT_BYTES) : stdout;
+  if (text.includes("\0")) return { text: "", binary: true, truncated };
+  return { text, binary: false, truncated };
+}
+
+/**
+ * A diff's working-tree side: a symlink is its link TEXT (git's blob for a
+ * link), anything else the contained file content. Diff-only: the Files view
+ * keeps reading through {@link readWorkingFile}.
+ */
+async function readWorkingSide(
+  files: CheckoutFiles,
+  root: string,
+  relPath: string,
+): Promise<TextContent> {
+  const slash = relPath.lastIndexOf("/");
+  try {
+    const parent =
+      slash < 0
+        ? await files.realpath(root, root)
+        : await files.containedRealPath(root, relPath.slice(0, slash));
+    const leaf = join(parent, relPath.slice(slash + 1));
+    const info = await files.inspect(root, leaf, { follow: false });
+    if (info.kind === "symlink")
+      return asText(await files.readLink(root, leaf));
+  } catch (error) {
+    const origin = checkoutFailureOf(error);
+    if (origin !== "filesystem" && origin !== "verdict") throw error;
+  }
+  return readWorkingFile(files, root, relPath);
 }
 
 function truncateDiff(diff: string): string {
@@ -552,13 +684,21 @@ export async function getWorktreeFileContent(
     throw new Error("Invalid revision.");
   checkLexicalPath(row.path, path);
   const { gitOptional, files } = sideOf(row);
-  const content = ref
-    ? await showFile(gitOptional, row.path, `${ref}:${path}`)
-    : await readWorkingFile(files, row.path, path);
+  const [content, submodule] = await Promise.all([
+    ref
+      ? showFile(gitOptional, row.path, `${ref}:${path}`)
+      : readWorkingFile(files, row.path, path),
+    // Comments and history are not offered inside a submodule; say so here
+    // so a direct open never depends on the tree or a change list.
+    ref || row.id === KNOWLEDGE_WORKTREE_ID
+      ? undefined
+      : submoduleOfWorkingFile(row, path),
+  ]);
   return {
     worktreeId: row.id,
     path,
     ...(ref ? { ref } : {}),
+    ...(submodule ? { submodule } : {}),
     language: languageForPath(path),
     mimeType: mimeForPath(path),
     binary: content.binary,
@@ -759,27 +899,37 @@ export async function getWorktreeFileLog(
 /* ---------------------------------- tree ----------------------------------- */
 
 /**
- * A tree entry's size, or undefined when the filesystem cannot say. lstat,
- * not stat: a repo symlink must not disclose metadata (size / existence) of a
- * target outside the worktree.
+ * A tree entry's kind and size, or undefined when the filesystem cannot say.
+ * lstat, not stat: a repo symlink must not disclose metadata (size /
+ * existence) of a target outside the worktree.
  */
-async function entrySize(
+async function entryInfo(
   files: CheckoutFiles,
   root: string,
   path: string,
-): Promise<number | undefined> {
+): Promise<{ kind: string; size: number } | undefined> {
   try {
-    return Number((await files.inspect(root, path, { follow: false })).size);
+    const info = await files.inspect(root, path, { follow: false });
+    return { kind: info.kind, size: Number(info.size) };
   } catch (error) {
     if (checkoutFailureOf(error) !== "filesystem") throw error;
     return undefined;
   }
 }
 
+function sortTree(entries: WorktreeTreeEntry[]): WorktreeTreeEntry[] {
+  return entries.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === "dir" ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+}
+
 /**
  * One directory level of the worktree's working tree. The default is
  * gitignore-aware; `includeIgnored` adds ignored files to the same tracked and
- * untracked listing.
+ * untracked listing. A gitlink is a directory marked `submodule`, and a
+ * directory inside a submodule is listed by that submodule's own index once
+ * the walk down to it has verified every boundary (`resolveDirRepo`).
  */
 export async function getWorktreeTree(
   row: WorktreeRow,
@@ -789,6 +939,11 @@ export async function getWorktreeTree(
   const normalizedDir = dir.replace(/\/+$/, "");
   const prefix = normalizedDir ? `${normalizedDir}/` : "";
   const { git, files: access } = sideOf(row);
+  if (normalizedDir) checkLexicalPath(row.path, normalizedDir);
+  const where =
+    row.id === KNOWLEDGE_WORKTREE_ID
+      ? { rel: normalizedDir }
+      : await resolveDirRepo(row, normalizedDir);
   if (includeIgnored) {
     // Git can include ignored files only by recursively enumerating every path.
     // Read the requested directory directly instead: the HTTP contract asks for
@@ -799,59 +954,141 @@ export async function getWorktreeTree(
     const entries = (await access.readDir(row.path, absoluteDir)).filter(
       (entry) => entry.name !== ".git",
     );
-    const sizes = await Promise.all(
+    const infos = await Promise.all(
       entries.map(async (entry) =>
         entry.directory
           ? undefined
-          : entrySize(access, row.path, join(absoluteDir, entry.name)),
+          : entryInfo(access, row.path, join(absoluteDir, entry.name)),
       ),
     );
-    const visible = entries.map((entry, index): WorktreeTreeEntry => ({
-      name: entry.name,
-      path: `${prefix}${entry.name}`,
-      kind: entry.directory ? "dir" : "file",
-      ...(sizes[index] !== undefined ? { size: sizes[index] } : {}),
-    }));
-    return visible.sort((a, b) => {
-      if (a.kind !== b.kind) return a.kind === "dir" ? -1 : 1;
-      return a.name.localeCompare(b.name);
-    });
+    // A directory is a submodule only when its repository's index says so,
+    // populated or not: one probe for the level's directories.
+    const dirNames = entries
+      .filter((entry) => entry.directory)
+      .map((entry) => entry.name);
+    // Blocked (an untracked clone, a submodule failing verification): the
+    // filesystem still lists it, as it always did; only no git runs there.
+    const inRepo = "blocked" in where ? undefined : where;
+    const relDir = inRepo?.rel ? `${inRepo.rel}/` : "";
+    const labels =
+      row.id === KNOWLEDGE_WORKTREE_ID || dirNames.length === 0 || !inRepo
+        ? new Map<string, { checkedOut: boolean }>()
+        : new Map(
+            [
+              ...(
+                await labelGitlinks(
+                  row,
+                  inRepo.repo?.dir ?? row.path,
+                  inRepo.rel,
+                  dirNames.map((name) => `${relDir}${name}`),
+                )
+              ).entries(),
+            ].map(([path, label]) => [path.slice(relDir.length), label]),
+          );
+    return sortTree(
+      entries.map((entry, index): WorktreeTreeEntry => {
+        const submodule = labels.get(entry.name);
+        const size = infos[index]?.size;
+        return {
+          name: entry.name,
+          path: `${prefix}${entry.name}`,
+          kind: entry.directory ? "dir" : "file",
+          ...(size !== undefined ? { size } : {}),
+          ...(submodule ? { submodule } : {}),
+        };
+      }),
+    );
   }
 
-  if (normalizedDir) checkLexicalPath(row.path, normalizedDir);
-  const res = await git(
-    [
-      "ls-files",
-      "-co",
-      "--exclude-standard",
-      "-z",
-      "--",
-      ...(prefix ? [prefix] : []),
-    ],
-    row.path,
-  );
+  // Under an untracked nested repository, or a submodule that failed
+  // verification: nothing to list, and no git runs in there.
+  if ("blocked" in where) return [];
+  const repoDir = where.repo?.dir ?? row.path;
+  const relPrefix = where.rel ? `${where.rel}/` : "";
+  // `-t` tags each path (`?` untracked, anything else tracked): one process
+  // still answers which entries the index holds. Documented as semi-deprecated
+  // but stable.
+  const args = [
+    "ls-files",
+    "-co",
+    "-t",
+    "--exclude-standard",
+    "-z",
+    "--",
+    ...(relPrefix ? [relPrefix] : []),
+  ];
+  let stdout: string;
+  if (where.repo) {
+    // A submodule git cannot list answers an empty folder, like an
+    // unverified one.
+    const res = await submoduleGit(row, where.repo, args);
+    stdout = res.code === 0 ? res.stdout : "";
+  } else {
+    stdout = (await git(args, row.path)).stdout;
+  }
   const dirs = new Set<string>();
-  const files: WorktreeTreeEntry[] = [];
-  for (const path of res.stdout.split("\0")) {
-    if (!path || !path.startsWith(prefix)) continue;
-    const rest = path.slice(prefix.length);
+  const files: { name: string; tracked: boolean }[] = [];
+  const seen = new Set<string>();
+  for (const record of stdout.split("\0")) {
+    if (record.length < 3 || record[1] !== " ") continue;
+    const tracked = record[0] !== "?";
+    const path = record.slice(2);
+    if (!path.startsWith(relPrefix)) continue;
+    const rest = path.slice(relPrefix.length);
     const slash = rest.indexOf("/");
     if (slash >= 0) {
       dirs.add(rest.slice(0, slash));
-    } else {
-      files.push({ name: rest, path, kind: "file" });
+    } else if (!seen.has(rest)) {
+      // A conflicted path is listed once per stage.
+      seen.add(rest);
+      files.push({ name: rest, tracked });
     }
   }
-  const sizes = await Promise.all(
-    files.map((file) => entrySize(access, row.path, join(row.path, file.path))),
+  const infos = await Promise.all(
+    files.map((file) =>
+      entryInfo(access, repoDir, join(repoDir, relPrefix, file.name)),
+    ),
   );
+  // A tracked path that is not a regular file on disk (a directory, a
+  // symlink, missing) may be a gitlink, populated or not; the index decides,
+  // in one probe.
+  const candidates = files
+    .filter(
+      (file, index) =>
+        file.tracked &&
+        row.id !== KNOWLEDGE_WORKTREE_ID &&
+        infos[index]?.kind !== "file",
+    )
+    .map((file) => `${relPrefix}${file.name}`);
+  const labels =
+    candidates.length > 0
+      ? await labelGitlinks(row, repoDir, where.rel, candidates)
+      : new Map<string, { checkedOut: boolean }>();
+  const entries: WorktreeTreeEntry[] = [...dirs].map((name) => ({
+    name,
+    path: `${prefix}${name}`,
+    kind: "dir",
+  }));
   files.forEach((file, index) => {
-    if (sizes[index] !== undefined) file.size = sizes[index];
+    const submodule = labels.get(`${relPrefix}${file.name}`);
+    if (submodule) {
+      entries.push({
+        name: file.name,
+        path: `${prefix}${file.name}`,
+        kind: "dir",
+        submodule,
+      });
+      return;
+    }
+    const info = infos[index];
+    entries.push({
+      name: file.name,
+      path: `${prefix}${file.name}`,
+      kind: "file",
+      ...(info !== undefined ? { size: info.size } : {}),
+    });
   });
-  const dirEntries: WorktreeTreeEntry[] = [...dirs]
-    .sort()
-    .map((name) => ({ name, path: `${prefix}${name}`, kind: "dir" }));
-  return [...dirEntries, ...files.sort((a, b) => a.name.localeCompare(b.name))];
+  return sortTree(entries);
 }
 
 /* --------------------------------- language -------------------------------- */

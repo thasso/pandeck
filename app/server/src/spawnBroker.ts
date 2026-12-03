@@ -197,6 +197,9 @@ const HANDLER_SOURCE = String.raw`(function createSpawnHandler(require, send) {
   function bounded(m) {
     let done = false;
     let aborted = false;
+    // The child was ended HERE because its output passed the cap the caller
+    // asked to stop at: a truncation answer, never a cancel or a failure.
+    let stopped = false;
     let patch = "";
     let totalChars = 0;
     let stderr = "";
@@ -204,7 +207,7 @@ const HANDLER_SOURCE = String.raw`(function createSpawnHandler(require, send) {
     const finish = (reply) => {
       if (done) return;
       done = true;
-      const message = Object.assign({ id: m.id, patch, totalChars, stderr, aborted }, reply);
+      const message = Object.assign({ id: m.id, patch, totalChars, stderr, aborted, stopped }, reply);
       if (receipt) return receipt.settle(message);
       running.delete(m.id);
       send(message);
@@ -234,10 +237,24 @@ const HANDLER_SOURCE = String.raw`(function createSpawnHandler(require, send) {
       totalChars += text.length;
       if (patch.length < m.maxChars) patch += text.slice(0, m.maxChars - patch.length);
     };
+    // stopWhenTruncated counts raw stdout BYTES against the cap, so a cap
+    // bounds the work whatever the encoding of what git prints.
+    let bytes = 0;
+    const stopPastCap = (chunk) => {
+      bytes += chunk.length;
+      if (m.stopWhenTruncated && !stopped && !aborted && bytes > m.maxChars) {
+        stopped = true;
+        child.kill("SIGTERM");
+        if (receipt) receipt.escalate();
+      }
+    };
     const keepErr = (text) => {
       if (stderr.length < m.maxStderr) stderr += text.slice(0, m.maxStderr - stderr.length);
     };
-    child.stdout.on("data", (chunk) => consume(out.write(chunk)));
+    child.stdout.on("data", (chunk) => {
+      consume(out.write(chunk));
+      stopPastCap(chunk);
+    });
     child.stderr.on("data", (chunk) => keepErr(err.write(chunk)));
     child.on("error", (e) => finish({ spawnError: errorOf(e).message, code: null }));
     child.on("close", (code) => {
@@ -336,6 +353,12 @@ export interface BrokerBoundedRequest {
   env: NodeJS.ProcessEnv;
   maxChars: number;
   maxStderr: number;
+  /**
+   * End the child (SIGTERM) as soon as its raw stdout passes `maxChars` BYTES,
+   * answering `stopped` instead of draining the rest: a cap that bounds time
+   * and bytes, not just retained characters.
+   */
+  stopWhenTruncated?: boolean;
   signal?: AbortSignal;
   /** Reply only once the child has exited, escalating a cancel to SIGKILL. */
   awaitExit?: boolean;
@@ -345,6 +368,8 @@ export interface BrokerBoundedOutcome {
   spawnError?: string;
   code: number | null;
   aborted: boolean;
+  /** Ended by {@link BrokerBoundedRequest.stopWhenTruncated}, past the cap. */
+  stopped?: boolean;
   patch: string;
   totalChars: number;
   stderr: string;
@@ -358,6 +383,7 @@ interface WireReply {
   spawnError?: string;
   code?: number | null;
   aborted?: boolean;
+  stopped?: boolean;
   patch?: string;
   totalChars?: number;
 }
@@ -843,6 +869,7 @@ export async function brokerBoundedStdout(
       env: req.env,
       maxChars: req.maxChars,
       maxStderr: req.maxStderr,
+      ...(req.stopWhenTruncated ? { stopWhenTruncated: true } : {}),
       ...(req.awaitExit ? { awaitExit: true } : {}),
     },
     req.signal,
@@ -851,6 +878,7 @@ export async function brokerBoundedStdout(
     ...(reply.spawnError !== undefined ? { spawnError: reply.spawnError } : {}),
     code: reply.code ?? null,
     aborted: reply.aborted === true,
+    ...(reply.stopped === true ? { stopped: true } : {}),
     patch: reply.patch ?? "",
     totalChars: reply.totalChars ?? 0,
     stderr: reply.stderr,

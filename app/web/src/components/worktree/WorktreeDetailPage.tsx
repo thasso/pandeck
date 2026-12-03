@@ -53,6 +53,7 @@ import {
 } from "@assistant/shared/documentTargets";
 import type {
   WorktreeChangeFile,
+  WorktreeSubmoduleChange,
   WorktreeChangesResponse,
   WorktreeComment,
   WorktreeDiffScope,
@@ -113,6 +114,7 @@ import {
   runExternalDocumentAction,
 } from "../../lib/documentActions.ts";
 import { FileHistoryList } from "./FileHistoryList.tsx";
+import { SubmoduleMark } from "./SubmoduleMark.tsx";
 import {
   Item,
   ItemContent,
@@ -266,6 +268,7 @@ function isUnchangedPathError(error: string | undefined): boolean {
 
 /** One identity for "no changed files yet" (see `changeFiles` below). */
 const NO_CHANGE_FILES: WorktreeChangeFile[] = [];
+const NO_SUBMODULES: WorktreeSubmoduleChange[] = [];
 
 function ChangesView({
   worktree,
@@ -331,9 +334,10 @@ function ChangesView({
   // directories, which renders again — a render loop that spun for as long as
   // the fetch took.
   const changeFiles = changes?.files ?? NO_CHANGE_FILES;
+  const changeSubmodules = changes?.submodules ?? NO_SUBMODULES;
   const changeEntries = useMemo(
-    () => buildChangeNavigatorEntries(changeFiles),
-    [changeFiles],
+    () => buildChangeNavigatorEntries(changeFiles, changeSubmodules),
+    [changeFiles, changeSubmodules],
   );
 
   useEffect(() => {
@@ -442,6 +446,7 @@ function ChangesView({
           worktreeId={worktree.id}
           scope={scope}
           files={changeFiles}
+          submodules={changeSubmodules}
           prefs={prefs}
           refreshToken={refreshToken}
           commentsConfigFor={commentsConfigFor}
@@ -886,9 +891,30 @@ function FilesView({
     textRoot.current = node;
     if (node) setTextRootVersion((version) => version + 1);
   }, []);
+  // Inside a submodule there are no comments (their anchoring is the
+  // superproject's) and no history; the file's own answer says, so neither
+  // is offered before it arrives (`docs/worktree-submodules.md`).
+  const classified = file !== undefined && file.path === filePath;
+  // The latest "vs base" answer for THIS checkout's open file, positive or
+  // not: a later negative answer clears an earlier positive one.
+  const [diffSubmodule, setDiffSubmodule] = useState<{
+    key: string;
+    root: string | undefined;
+  } | null>(null);
+  const fileMembershipKey = `${worktree.id}\n${filePath ?? ""}`;
+  const submodule = classified
+    ? (file.submodule ??
+      (diffSubmodule?.key === fileMembershipKey
+        ? diffSubmodule.root
+        : undefined))
+    : undefined;
+  const commentsAllowed = classified && submodule === undefined;
   const commentDocument = useMemo(
-    () => (filePath && documentComments ? documentComments(filePath) : null),
-    [documentComments, filePath],
+    () =>
+      filePath && documentComments && commentsAllowed
+        ? documentComments(filePath)
+        : null,
+    [documentComments, filePath, commentsAllowed],
   );
 
   // The diff a pivot shows: the file against the base, or one commit's change
@@ -924,6 +950,22 @@ function FilesView({
   useReloadOnToken(pivotKey, refreshToken, pivotFetch.reload);
   const pivotDiff = dataOf(pivotFetch.state);
   const pivotError = errorOf(pivotFetch.state);
+  // The "vs base" diff names the submodule too, for a file the working tree
+  // read could not place (its checkout metadata gone): keep that answer.
+  const pivotSubmodule = pivotDiff?.submodule;
+  const pivotDiffFor = pivotDiff
+    ? `${pivotDiff.worktreeId}\n${pivotDiff.path}`
+    : null;
+  useEffect(() => {
+    if (pivotDiffFor !== null)
+      setDiffSubmodule({ key: pivotDiffFor, root: pivotSubmodule });
+  }, [pivotSubmodule, pivotDiffFor]);
+  // History is not offered inside a submodule: an open History view leaves
+  // the way picking "the file itself" does (closing the sheet, dropping the
+  // commit), never through the pivot toggle, which would reopen the sheet.
+  useEffect(() => {
+    if (submodule !== undefined && pivot === "history") onHistoryPick(null);
+  }, [submodule, pivot, onHistoryPick]);
 
   // Raster images render as the image directly (source is meaningless); svg,
   // markdown, and html keep source as "File" and add a rendered "Preview".
@@ -935,7 +977,26 @@ function FilesView({
       : pivot === "file" && previewKind !== "raster" && file && !file.binary
         ? "code"
         : undefined;
-  const pivots = filePivotsFor(worktree.isMain);
+  // History stays in place (disabled) until the file says where it lives, so
+  // the toggle never blinks out on a file switch; inside a submodule it goes.
+  // Moving within the submodule last seen, it stays gone while the new file
+  // answers, so it does not blink back in either.
+  const [lastRoot, setLastRoot] = useState<{
+    worktreeId: string;
+    root: string | undefined;
+  } | null>(null);
+  useEffect(() => {
+    if (classified) setLastRoot({ worktreeId: worktree.id, root: submodule });
+  }, [classified, submodule, worktree.id]);
+  const likelyInLastRoot =
+    !classified &&
+    lastRoot?.worktreeId === worktree.id &&
+    lastRoot.root !== undefined &&
+    filePath?.startsWith(`${lastRoot.root}/`) === true;
+  const pivots = filePivotsFor(worktree.isMain).filter(
+    ({ id }) =>
+      id !== "history" || (submodule === undefined && !likelyInLastRoot),
+  );
   // Content/diff-derived, memoized pierre cache keys (see ChangesView).
   const pivotDiffPath = pivotDiff?.path;
   const pivotDiffText = pivotDiff?.diff;
@@ -980,7 +1041,13 @@ function FilesView({
         }}
       >
         {pivots.map(({ id, label, icon }) => (
-          <ToggleGroupItem key={id} value={id} aria-label={label} title={label}>
+          <ToggleGroupItem
+            key={id}
+            value={id}
+            aria-label={label}
+            title={label}
+            disabled={id === "history" && !classified}
+          >
             {icon}
           </ToggleGroupItem>
         ))}
@@ -1009,6 +1076,7 @@ function FilesView({
                   <span dir="ltr">{selectedParts.dir}</span>
                 </span>
               ) : null}
+              {submodule ? <SubmoduleMark path={submodule} forFile /> : null}
               {shownRefresh !== null ? (
                 <RefreshIndicator className="shrink-0" label={shownRefresh} />
               ) : null}
@@ -1149,7 +1217,11 @@ function FilesView({
                         name={file.path}
                         contents={file.content}
                         cacheKey={fileCacheKey}
-                        comments={commentsConfigFor(file.path, true)}
+                        comments={
+                          commentsAllowed
+                            ? commentsConfigFor(file.path, true)
+                            : undefined
+                        }
                         lineAnchor={anchor}
                       />
                     )}

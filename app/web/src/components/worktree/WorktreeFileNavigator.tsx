@@ -19,11 +19,17 @@ import {
 import type {
   WorktreeChangeFile,
   WorktreeChangeStatus,
+  WorktreeSubmoduleChange,
   WorktreeTreeEntry,
 } from "@assistant/shared";
 import { Tree, type TreeNode, type TreeNodeState } from "../common/Tree.tsx";
 import { Skeleton, Spinner } from "../common/load.tsx";
 import { formatFileSize } from "../../lib/servedFiles.ts";
+import {
+  SUBMODULE_ICON,
+  submoduleDescription,
+  type SubmoduleInfo,
+} from "./SubmoduleMark.tsx";
 
 /**
  * @component WorktreeFileNavigator
@@ -54,6 +60,11 @@ export interface WorktreeNavigatorEntry {
   oldPath?: string;
   /** True when this directory can load children lazily if expanded. */
   deferred?: boolean;
+  /**
+   * A submodule root: a decorated directory, or the single gitlink row of a
+   * submodule whose inner files are not listed.
+   */
+  submodule?: SubmoduleInfo;
 }
 
 interface NavigatorNodeData {
@@ -68,6 +79,7 @@ interface NavigatorNodeData {
   size?: number;
   oldPath?: string;
   deferred?: boolean;
+  submodule?: SubmoduleInfo;
 }
 
 interface TreeBuildResult {
@@ -133,6 +145,7 @@ function entryFromData(data: NavigatorNodeData): WorktreeNavigatorEntry {
     ...(data.size !== undefined ? { size: data.size } : {}),
     ...(data.oldPath !== undefined ? { oldPath: data.oldPath } : {}),
     ...(data.deferred !== undefined ? { deferred: data.deferred } : {}),
+    ...(data.submodule !== undefined ? { submodule: data.submodule } : {}),
   };
 }
 
@@ -269,6 +282,9 @@ function buildNodes(
           ? { deletions: entry.deletions }
           : {}),
         ...(entry.files !== undefined ? { files: entry.files } : {}),
+        ...(entry.submodule !== undefined
+          ? { submodule: entry.submodule }
+          : {}),
         deferred: entry.deferred ?? !loaded,
       };
       continue;
@@ -289,6 +305,9 @@ function buildNodes(
           ...(entry.binary !== undefined ? { binary: entry.binary } : {}),
           ...(entry.size !== undefined ? { size: entry.size } : {}),
           ...(entry.oldPath !== undefined ? { oldPath: entry.oldPath } : {}),
+          ...(entry.submodule !== undefined
+            ? { submodule: entry.submodule }
+            : {}),
         },
       },
     ];
@@ -329,18 +348,34 @@ function buildNodes(
   return { items, byId };
 }
 
+/**
+ * A change list as navigator entries. With `submodules`, a submodule whose
+ * inner files are listed is one decorated folder (nested ones nest inside it);
+ * one whose files are not keeps its single gitlink row, decorated with why
+ * (`docs/worktree-submodules.md`). A root is never both.
+ */
 export function buildChangeNavigatorEntries(
   files: WorktreeChangeFile[],
+  submodules: readonly WorktreeSubmoduleChange[] = [],
 ): WorktreeNavigatorEntry[] {
-  return files.map((file) => ({
-    kind: "file",
-    path: file.path,
-    ...(file.oldPath !== undefined ? { oldPath: file.oldPath } : {}),
-    status: file.status,
-    additions: file.additions,
-    deletions: file.deletions,
-    binary: file.binary,
-  }));
+  const byRoot = new Map(submodules.map((entry) => [entry.path, entry]));
+  const entries: WorktreeNavigatorEntry[] = files.map((file) => {
+    const submodule = byRoot.get(file.path);
+    return {
+      kind: "file",
+      path: file.path,
+      ...(file.oldPath !== undefined ? { oldPath: file.oldPath } : {}),
+      status: file.status,
+      additions: file.additions,
+      deletions: file.deletions,
+      binary: file.binary,
+      ...(submodule ? { submodule } : {}),
+    };
+  });
+  for (const submodule of submodules)
+    if (!submodule.unexpanded && submodule.subtreeFiles > 0)
+      entries.push({ kind: "dir", path: submodule.path, submodule });
+  return entries;
 }
 
 export function buildLoadedTreeNavigatorEntries(
@@ -354,6 +389,9 @@ export function buildLoadedTreeNavigatorEntries(
         path: entry.path,
         name: entry.name,
         ...(entry.size !== undefined ? { size: entry.size } : {}),
+        ...(entry.submodule !== undefined
+          ? { submodule: entry.submodule }
+          : {}),
       });
     }
   }
@@ -592,7 +630,11 @@ function EntryParts({
   children: ReactNode;
 }) {
   const isDir = data.kind === "dir";
-  const icon = isDir ? Folder : fileIconFor(data.path);
+  const icon = data.submodule
+    ? SUBMODULE_ICON
+    : isDir
+      ? Folder
+      : fileIconFor(data.path);
   // A change list colours its status letter: the glyph stays grey beside it.
   const color = showChangeStats ? undefined : ICON_COLOR.get(icon);
   return (
@@ -611,6 +653,7 @@ function EntryParts({
         </span>
       ) : null}
       {children}
+      {data.submodule ? <span className="sr-only">(submodule)</span> : null}
       {loading ? <Spinner size="sm" className="text-muted-foreground" /> : null}
       {(isDir ? data.files > 0 : data.status !== undefined) ? (
         <ChangeStats data={data} isDir={isDir} />
@@ -654,7 +697,11 @@ function NavigatorRow({
   return (
     <span
       className={`flex min-w-0 items-center gap-2 text-sm ${state.selected ? "text-foreground" : "text-muted-foreground"}`}
-      title={data.path}
+      title={
+        data.submodule
+          ? submoduleDescription(data.path, data.submodule)
+          : data.path
+      }
     >
       <EntryParts
         data={data}

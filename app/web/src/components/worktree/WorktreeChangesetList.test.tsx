@@ -16,9 +16,16 @@ import type { Prefs } from "../../hooks/usePrefs.ts";
  */
 
 const requested: string[] = [];
+const hintsSent: unknown[] = [];
 vi.mock("../../lib/worktrees.ts", () => ({
-  fetchWorktreeFileDiff: (_id: string, path: string) => {
+  fetchWorktreeFileDiff: (
+    _id: string,
+    path: string,
+    _scope: unknown,
+    hints?: unknown,
+  ) => {
     requested.push(path);
+    hintsSent.push(hints);
     return Promise.resolve({
       worktreeId: "wt-1",
       path,
@@ -36,15 +43,19 @@ vi.mock("../../lib/worktrees.ts", () => ({
 }));
 
 const anchors: Array<DocumentLineAnchor | undefined> = [];
+const commented: boolean[] = [];
 vi.mock("../diff/DiffSurface.tsx", () => ({
   DiffSurface: ({
     patch,
     lineAnchor,
+    comments,
   }: {
     patch: string;
     lineAnchor?: DocumentLineAnchor;
+    comments?: unknown;
   }) => {
     anchors.push(lineAnchor);
+    commented.push(comments !== undefined);
     return <div>{patch}</div>;
   },
 }));
@@ -69,6 +80,8 @@ const scrolled: string[] = [];
 
 beforeEach(() => {
   requested.length = 0;
+  hintsSent.length = 0;
+  commented.length = 0;
   anchors.length = 0;
   scrolled.length = 0;
   // Nothing is ever near the viewport: only an explicit request loads a diff.
@@ -138,4 +151,67 @@ it("opens a followed comment's file, and again for a new follow", async () => {
   const before = scrolled.length;
   await show({ reveal: { path: "far.ts", nonce: 2 } });
   expect(scrolled.length).toBeGreaterThan(before);
+});
+
+it("marks submodule files, sends the row's hints and offers them no comments", async () => {
+  const inner: WorktreeChangeFile = {
+    path: "vendor/lib/a.ts",
+    oldPath: "vendor/lib/old.ts",
+    status: "renamed",
+    additions: 1,
+    deletions: 0,
+    binary: false,
+    submodule: "vendor/lib",
+  };
+  const gitlink: WorktreeChangeFile = {
+    path: "vendor/other",
+    status: "modified",
+    additions: 0,
+    deletions: 0,
+    binary: false,
+  };
+  await show({
+    files: [inner, gitlink],
+    viewedPaths: new Set(),
+    submodules: [
+      { path: "vendor/lib", files: 1, subtreeFiles: 1, dirty: true },
+      {
+        path: "vendor/other",
+        files: 0,
+        subtreeFiles: 0,
+        unexpanded: "commits-missing",
+      },
+    ],
+    commentsConfigFor: () => ({}) as never,
+    lineAnchor: { path: inner.path, anchor: { start: 1, end: 1 } },
+  });
+  expect(hintsSent).toEqual([
+    { oldPath: "vendor/lib/old.ts", status: "renamed" },
+  ]);
+  expect(commented).toEqual([false]);
+  const marks = [
+    ...container.querySelectorAll("[data-slot='tooltip-trigger']"),
+  ];
+  expect(
+    marks.map((mark) => mark.querySelector(".truncate")?.textContent),
+  ).toEqual(["vendor/lib", "vendor/other"]);
+  expect(marks[0]!.textContent).toContain(
+    "aren't included in this worktree's Commit",
+  );
+  expect(marks[1]!.textContent).toContain("commits are not available locally");
+  expect(marks.every((mark) => mark.getAttribute("tabindex") === "0")).toBe(
+    true,
+  );
+  // Beside each section's header button, never nested inside it.
+  expect(marks.every((mark) => mark.closest("button") === null)).toBe(true);
+  // Named by the submodule, described by a hidden node: the heading around it
+  // never reads the long text as its own.
+  for (const mark of marks) {
+    expect(mark.getAttribute("aria-label")).toMatch(/^Submodule /);
+    const description = document.getElementById(
+      mark.getAttribute("aria-describedby")!,
+    );
+    expect(description?.hidden).toBe(true);
+    expect(description?.textContent).toContain("Submodule");
+  }
 });

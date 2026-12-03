@@ -332,6 +332,16 @@ export function createGitFamily(runner: GitRunner, reads: GitFamilyReads) {
     cwd: string,
     maxChars: number,
     signal?: AbortSignal,
+    options: {
+      /** Overrides over {@link READ_ONLY_GIT_ENV}; `undefined` removes a name. */
+      env?: NodeJS.ProcessEnv;
+      /**
+       * End git as soon as its raw stdout passes `maxChars` BYTES and answer
+       * truncated, so the cap bounds the work too: a non-zero exit from that
+       * SIGTERM is the truncation, not a failure.
+       */
+      stopWhenTruncated?: boolean;
+    } = {},
   ): Promise<{ patch: string; totalChars: number; truncated: boolean }> {
     return withReadOnlySlot(
       async () => {
@@ -346,8 +356,9 @@ export function createGitFamily(runner: GitRunner, reads: GitFamilyReads) {
             mode: "readOnly",
             maxChars,
             maxStderr: MAX_EXEC_BUFFER,
+            ...(options.stopWhenTruncated ? { stopWhenTruncated: true } : {}),
             ...(signal ? { signal } : {}),
-            env: READ_ONLY_GIT_ENV,
+            env: { ...READ_ONLY_GIT_ENV, ...options.env },
           }),
         );
         const { patch, totalChars, stderr } = outcome;
@@ -361,6 +372,10 @@ export function createGitFamily(runner: GitRunner, reads: GitFamilyReads) {
             },
             "execution",
           );
+        // Ended here at the caller's cap (not by the caller's cancel): the kept
+        // prefix is the answer.
+        if (outcome.stopped && !signal?.aborted)
+          return { patch, totalChars, truncated: true };
         if (outcome.aborted) throw abortedGitError(args);
         if (outcome.code !== 0)
           throw new GitCommandError(

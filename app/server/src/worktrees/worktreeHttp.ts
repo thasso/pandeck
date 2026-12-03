@@ -12,6 +12,7 @@ import { KNOWLEDGE_WORKTREE_ID } from "@assistant/shared";
 import type {
   IdleWorktreesResponse,
   WorktreeAutoCommitRequest,
+  WorktreeChangeStatus,
   WorktreeCommitRequest,
   WorktreeCreatePrRequest,
   WorktreeDiffScope,
@@ -37,6 +38,7 @@ import {
   getWorktreeTree,
   isSafeRef,
 } from "./worktreeDiff.ts";
+import type { SubmoduleFileHints } from "./worktreeSubmodules.ts";
 import { cleanWorktree, commitWorktree } from "./worktreeWrite.ts";
 import { autoCommitWorktree, pushWorktree } from "./worktreeWorkflowWrite.ts";
 import {
@@ -348,6 +350,29 @@ function scopeFromParams(params: URLSearchParams): WorktreeDiffScope {
   return { kind: "range", from, ...(to ? { to } : {}) };
 }
 
+const CHANGE_STATUSES = new Set<WorktreeChangeStatus>([
+  "added",
+  "modified",
+  "deleted",
+  "renamed",
+  "copied",
+  "untracked",
+  "changed",
+]);
+
+/**
+ * The change list row's own `oldPath`/`status`, sent back with a file-diff
+ * request: hints only, which the server uses where git confirms them.
+ */
+function fileDiffHints(params: URLSearchParams): SubmoduleFileHints {
+  const oldPath = params.get("oldPath") ?? undefined;
+  const status = params.get("status") as WorktreeChangeStatus | null;
+  return {
+    ...(oldPath ? { oldPath } : {}),
+    ...(status && CHANGE_STATUSES.has(status) ? { status } : {}),
+  };
+}
+
 async function dispatch(
   row: WorktreeRow,
   verb: string,
@@ -359,12 +384,15 @@ async function dispatch(
     case "hosting":
       return worktreeHostingStatus(row);
     case "changes":
-      return getWorktreeChanges(row, scopeFromParams(params));
+      return getWorktreeChanges(row, scopeFromParams(params), {
+        expandSubmodules: true,
+      });
     case "file-diff":
       return getWorktreeFileDiff(
         row,
         params.get("path") ?? "",
         scopeFromParams(params),
+        fileDiffHints(params),
       );
     case "file":
       return getWorktreeFileContent(

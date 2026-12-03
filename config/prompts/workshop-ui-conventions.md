@@ -841,9 +841,12 @@ Guidelines for briefs:
   cursor handling, and separator styling. Worktree file/change navigation should
   use the reusable tree-based `WorktreeFileNavigator` so Changes, Files,
   History-adjacent surfaces, and Inspector summaries show folder context
-  consistently while callers still own what selecting a file does. Keep the
-  right Inspector for object summary, relationships, status, and next actions
-  rather than making it the only navigation tree.
+  consistently while callers still own what selecting a file does. A git
+  submodule root, or a file inside one, is marked with `SubmoduleMark` (its
+  `FolderGit2` glyph and `submoduleDescription` wording) on every such surface,
+  never an ad hoc badge. Keep the right Inspector for object summary,
+  relationships, status, and next actions rather than making it the only
+  navigation tree.
 - Use `ChatWideCard` for rich chat widgets that intentionally break out of the
   normal message column. It clamps width against the chat area using
   `--chat-area-width`, so avoid copying viewport-width calculations into

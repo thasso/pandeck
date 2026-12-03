@@ -297,7 +297,9 @@ test("every checkout surface reads a checkout's files through the Worker", async
       "alpha",
       // The add asks the repo key, remembered by now: identity reads only.
       // Cold main resolution moves its localPath existence check and four stamp stats onto the Worker.
-      { ...contained, ...read, exists: 1, inspect: 6 },
+      // The submodule guard resolves the anchor once more (root + contained
+      // path), so an in-tree alias into a submodule cannot be commented on.
+      { ...read, realpath: 5, exists: 1, inspect: 6 },
     ],
     [
       "a worktreeFile grant",

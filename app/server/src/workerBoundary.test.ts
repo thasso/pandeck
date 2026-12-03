@@ -112,6 +112,7 @@ const MIGRATED_CHECKOUT_READERS = [
   "worktrees/worktreeMerge.ts",
   "worktrees/worktreeResolve.ts",
   "worktrees/worktreeStatus.ts",
+  "worktrees/worktreeSubmodules.ts",
   "worktrees/worktreeSync.ts",
   "worktrees/worktreeWatcher.ts",
   "worktrees/worktrees.ts",
@@ -1338,6 +1339,7 @@ const SIDE_BOUND_MODULES = [
   "worktrees/worktreeFetch.ts",
   "worktrees/worktreeRemote.ts",
   "worktrees/worktreeStatus.ts",
+  "worktrees/worktreeSubmodules.ts",
   "worktrees/worktreeWatcher.ts",
   "worktrees/worktreeWrite.ts",
 ];

@@ -6586,12 +6586,58 @@ export type WorktreeDiffScope =
   { kind: "workingTree" } | { kind: "range"; from: string; to?: string };
 
 export interface WorktreeChangeFile {
+  /** Superproject-relative, also for a file inside a submodule. */
   path: string;
   oldPath?: string;
   status: WorktreeChangeStatus;
   additions: number;
   deletions: number;
   binary: boolean;
+  /**
+   * Superproject-relative root of the INNERMOST submodule holding this file;
+   * absent for the superproject's own files (`docs/worktree-submodules.md`).
+   * The nesting chain is in {@link WorktreeChangesResponse.submodules}.
+   */
+  submodule?: string;
+}
+
+/** Why a submodule's own changed files are not listed. */
+export type WorktreeSubmoduleFallback =
+  | "not-checked-out"
+  | "unverified"
+  | "commits-missing"
+  | "added"
+  | "deleted"
+  | "conflicted"
+  | "type-changed"
+  | "renamed"
+  | "too-many-files"
+  | "too-many-submodules"
+  | "too-deep";
+
+/**
+ * A submodule that differs in this scope. Its gitlink row stays in `files`
+ * exactly when `unexpanded` is set or `subtreeFiles` is 0; otherwise its inner
+ * files replace that row.
+ */
+export interface WorktreeSubmoduleChange {
+  /** Superproject-relative root. */
+  path: string;
+  /** The enclosing submodule's root, when nested. */
+  parent?: string;
+  /** Recorded commit on the old side (HEAD, or `from`); absent when added. */
+  oldOid?: string;
+  /** Recorded commit on the new side: `to`'s gitlink, or the INDEX's. */
+  newOid?: string;
+  /** The checkout's HEAD, when the new side is the working tree. */
+  checkoutOid?: string;
+  /** Uncommitted edits or untracked files inside (working-tree scope). */
+  dirty?: boolean;
+  /** Rows listed at this root, nested roots excluded. */
+  files: number;
+  /** Rows listed at this root and every nested root below it. */
+  subtreeFiles: number;
+  unexpanded?: WorktreeSubmoduleFallback;
 }
 
 export interface WorktreeChangesResponse {
@@ -6601,6 +6647,8 @@ export interface WorktreeChangesResponse {
   scope: WorktreeDiffScope;
   files: WorktreeChangeFile[];
   totals: { files: number; additions: number; deletions: number };
+  /** Submodules differing in this scope, outer before nested; absent if none. */
+  submodules?: WorktreeSubmoduleChange[];
   updatedAt: number;
 }
 
@@ -6625,8 +6673,11 @@ export interface WorktreeFileDiffResponse {
    * explicit `to` (the new side is committed content, not the working tree).
    * Absent when the new side shows current working-tree content. The client
    * uses it to anchor review comments at that commit (`NewWorktreeCommentAnchor.ref`).
+   * Absent for a file inside a submodule: no superproject commit holds it.
    */
   newOid?: string;
+  /** The innermost submodule root holding this file, as in the change list. */
+  submodule?: string;
   updatedAt: number;
 }
 
@@ -6635,6 +6686,11 @@ export interface WorktreeFileResponse {
   path: string;
   /** The ref the content was read at; absent = working tree. */
   ref?: string;
+  /**
+   * The innermost submodule root holding this working-tree file: comments and
+   * file history are not offered there (`docs/worktree-submodules.md`).
+   */
+  submodule?: string;
   language: string;
   mimeType: string;
   binary: boolean;
@@ -6688,6 +6744,11 @@ export interface WorktreeTreeEntry {
   path: string;
   kind: "file" | "dir";
   size?: number;
+  /**
+   * A gitlink (submodule root), listed as a directory. `checkedOut` false: the
+   * submodule is not populated, so it lists empty.
+   */
+  submodule?: { checkedOut: boolean };
 }
 
 /** Where a worktree merge-back currently stands. */
