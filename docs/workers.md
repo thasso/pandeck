@@ -4491,7 +4491,9 @@ the config offers "Sign in with Slack"), GitHub connection (where it offers
 clients, and reaches only its own origin with its session cookie. The Jira,
 Slack, GitHub and Google sections are lazy chunks of their own (Task-1573), so
 every chunk stays under the 500 kB budget; they are ordinary `assets/` files the
-entry script loads from the same origin, under the page's CSP.
+entry script loads from the same origin, under the page's CSP. If one of them
+fails to load, the page shows an error with a Reload action where the sections
+would be, and keeps its header, sign-out, accounts, clients and requests.
 `pnpm --filter @assistant/web dev:gateway` serves the page on port 5180 over a
 dev-only fake `/api` and `/auth` (`app/web/gatewayDevApi.ts`, in-memory sample
 data, never in a build; the default shows a deployment that signs in with

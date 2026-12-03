@@ -7,9 +7,10 @@
  * Dynamic imports: only the literal local form `import("./Name.tsx")`, to a
  * module in this directory that the static rules admit. The page lazy-loads
  * its integration sections that way to keep every chunk under the 500 kB
- * budget (Task-1573); any other `import(` (a variable, a template, another
- * directory, a package, a space before the parenthesis) fails, comments
- * included.
+ * budget (Task-1573). Any other dynamic import fails: a variable, a template,
+ * another directory, a package, or whitespace or a comment between `import`
+ * and its parenthesis. The check reads raw source text, so a dynamic import
+ * inside a comment fails too.
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { expect, test } from "vitest";
@@ -32,8 +33,12 @@ const ALLOWED = [
   /^\.\.\/\.\.\/public\/icon\.svg$/,
 ];
 
-/** Any dynamic import, however spelled. */
-const ANY_DYNAMIC_IMPORT = /\bimport\s*\(/g;
+/**
+ * Any dynamic import: `import`, then any mix of whitespace, block comments
+ * and line comments, then `(`.
+ */
+const ANY_DYNAMIC_IMPORT =
+  /\bimport(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*(?:\n|$))*\(/g;
 /** The one admitted form: a literal `./Name.tsx` in this directory. */
 const LOCAL_LAZY_IMPORT = /\bimport\("(\.\/[A-Za-z]+\.tsx)"\)/g;
 
@@ -81,6 +86,12 @@ test("dynamic imports: only a literal local ./Name.tsx that exists passes", () =
     'import("../components/ui/button.tsx")',
     'import("react")',
     "// import(x) in a comment",
+    'import/*c*/("../lib/serverOrigin.ts")',
+    "import/**/(name)",
+    'import/**/("./GatewaySlack.tsx")',
+    'import /* a */ /* b */ ("./GatewaySlack.tsx")',
+    'import// line\n("../lib/serverOrigin.ts")',
+    "import/*\n multi\n line\n*/(name)",
   ])
     expect(dynamicImportOffences("bad.tsx", bad, exists), bad).not.toEqual([]);
 });

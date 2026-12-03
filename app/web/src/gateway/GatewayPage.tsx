@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { Component, lazy, Suspense, type ReactNode } from "react";
 import type {
   GatewayUiMe,
   GatewayUiSigninCode,
@@ -51,6 +51,34 @@ const GatewayGithub = lazy(() =>
 const GatewayGoogle = lazy(() =>
   import("./GatewayGoogle.tsx").then((m) => ({ default: m.GatewayGoogle })),
 );
+
+/**
+ * A section chunk that fails to load (a network blip, an old chunk URL after
+ * a redeploy) says so in place of the sections; the header, sign-out and the
+ * eager sections stay. A rejected lazy import stays rejected until the page
+ * reloads, so the one action is Reload.
+ */
+class SectionsBoundary extends Component<
+  { children: ReactNode },
+  { failed: boolean }
+> {
+  override state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  override render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <ErrorNote
+        message="The integration sections could not be loaded. Reload the page to try again."
+        retryLabel="Reload"
+        onRetry={() => window.location.reload()}
+      />
+    );
+  }
+}
 
 export type GatewayPageState =
   | { kind: "loading" }
@@ -215,12 +243,14 @@ export function GatewayPage({
           <GatewayAccounts {...accounts} />
         ) : null}
         {state.kind === "signedIn" ? (
-          <Suspense fallback={<PaneLoading label={SECTIONS_LOADING} />}>
-            {atlassian ? <GatewayAtlassian {...atlassian} /> : null}
-            {slack ? <GatewaySlack {...slack} /> : null}
-            {github ? <GatewayGithub {...github} /> : null}
-            {google ? <GatewayGoogle {...google} /> : null}
-          </Suspense>
+          <SectionsBoundary>
+            <Suspense fallback={<PaneLoading label={SECTIONS_LOADING} />}>
+              {atlassian ? <GatewayAtlassian {...atlassian} /> : null}
+              {slack ? <GatewaySlack {...slack} /> : null}
+              {github ? <GatewayGithub {...github} /> : null}
+              {google ? <GatewayGoogle {...google} /> : null}
+            </Suspense>
+          </SectionsBoundary>
         ) : null}
         {state.kind === "signedIn" && clients ? (
           <GatewayClients {...clients} />
