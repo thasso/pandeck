@@ -791,18 +791,18 @@ const ForkBoundaryMarker = memo(function ForkBoundaryMarker({
 }) {
   return (
     <div data-fork-boundary className="flex items-center gap-2">
-      <hr className="flex-1 border-border/60" />
+      <hr className="min-w-4 flex-1 border-border/60" />
       <Button
         variant="ghost"
         size="sm"
         onClick={onOpen}
         title="Open the message this session was forked from"
-        className="min-w-0"
+        className="min-w-0 shrink"
       >
         <GitFork size={12} className="shrink-0" />
         <span className="truncate">Forked from {parentTitle}</span>
       </Button>
-      <hr className="flex-1 border-border/60" />
+      <hr className="min-w-4 flex-1 border-border/60" />
     </div>
   );
 });

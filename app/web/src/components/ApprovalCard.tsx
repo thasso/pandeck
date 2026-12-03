@@ -1821,7 +1821,9 @@ export function ApprovalCard({
           <LinkButton
             variant="link"
             size="sm"
-            className="self-start px-0"
+            // A sentence that may name a long repo, branch or tag: wrap it, and
+            // break an unbroken name rather than clip it at the card edge.
+            className="h-auto max-w-full self-start px-0 text-left whitespace-normal wrap-anywhere"
             href={approval.resultUrl}
             target="_blank"
             rel="noreferrer"
@@ -1830,7 +1832,7 @@ export function ApprovalCard({
             {approval.resultSummary ?? "View result"}
           </LinkButton>
         ) : (
-          <p className="text-success">{approval.resultSummary}</p>
+          <p className="text-success wrap-anywhere">{approval.resultSummary}</p>
         ))}
       {approval.status === "failed" && (
         <ErrorNote message={approval.error ?? "The action failed."} />

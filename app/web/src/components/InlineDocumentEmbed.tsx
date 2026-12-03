@@ -299,8 +299,10 @@ function GrantedMediaPlayer({
         size="lg"
         onClick={() => setActivated(true)}
         aria-label={`Play ${label}`}
+        className="max-w-full"
       >
-        <Play data-icon="inline-start" /> Play {label}
+        <Play data-icon="inline-start" />
+        <span className="truncate">Play {label}</span>
       </Button>
     );
   }

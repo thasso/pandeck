@@ -39,6 +39,14 @@ export const storyCatalog = {
     theme: "dark",
     textScale: "100",
   },
+  "chat-phone-long-content--phone-dark": {
+    title: "Chat with long titles and labels, phone",
+    frameWidth: 390,
+    canvasWidth: 390,
+    canvasHeight: 1600,
+    theme: "dark",
+    textScale: "100",
+  },
   "chat-activity-transcript--phone": {
     title: "Integrated chat activity, phone",
     frameWidth: 390,

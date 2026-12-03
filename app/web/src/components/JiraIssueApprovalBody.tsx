@@ -192,13 +192,16 @@ function CreateItem({
   const fields = createFields(item);
   return (
     <div className="flex flex-col items-start gap-2">
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex w-full flex-wrap items-center gap-2">
         <IssueKind item={item} />
-        <span className="min-w-0 flex-1 font-medium text-foreground">
+        <span className="min-w-0 flex-1 font-medium text-foreground wrap-anywhere">
           {item.createSummary}
         </span>
       </div>
-      <FieldRows rows={fields} className="flex flex-wrap gap-x-4 gap-y-0.5" />
+      <FieldRows
+        rows={fields}
+        className="flex w-full flex-wrap gap-x-4 gap-y-0.5"
+      />
       {item.createDescription ? (
         <ClippedMarkdown text={item.createDescription} />
       ) : (
