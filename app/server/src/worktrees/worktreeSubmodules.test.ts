@@ -501,20 +501,69 @@ test("a nested gitlink row diffs as its pointer line, whatever diff.submodule sa
 
 test("a submodule git is told to ignore stays ignored, as in git status", async () => {
   const row = await worktree("wt-ignore");
-  // In `.gitmodules`: `git config` in a linked worktree would write the
-  // repository's SHARED config and leak into every other worktree here.
+  ignoreLib(row, "dirty");
+  writeFileSync(join(row.path, "vendor/lib/lib.txt"), "dirty\n");
+  const changes = await getWorktreeChanges(row, WT, { expandSubmodules: true });
+  assert.deepEqual(paths(changes), [[".gitmodules", "modified", undefined]]);
+  assert.equal(changes.submodules, undefined);
+});
+
+/** Set `ignore` for vendor/lib in the worktree's `.gitmodules` (uncommitted):
+ * `git config` in a linked worktree would write the SHARED repository config. */
+function ignoreLib(row: Row, mode: string): void {
   const gitmodules = join(row.path, ".gitmodules");
   writeFileSync(
     gitmodules,
     readFileSync(gitmodules, "utf8").replace(
       /(path = vendor\/lib\n)/,
-      "$1\tignore = dirty\n",
+      `$1\tignore = ${mode}\n`,
     ),
   );
-  writeFileSync(join(row.path, "vendor/lib/lib.txt"), "dirty\n");
+}
+
+test("ignore=dirty lists only what the submodule's commits changed, as git status does", async () => {
+  const row = await worktree("wt-ignore-dirty");
+  const lib = join(row.path, "vendor/lib");
+  ignoreLib(row, "dirty");
+  writeFileSync(join(lib, "a.txt"), "a\ncommitted\n");
+  sh(lib, "commit", "-qam", "inner commit");
+  // Dirt git status does not report under ignore=dirty.
+  writeFileSync(join(lib, "a.txt"), "a\ncommitted\nand later\n");
+  writeFileSync(join(lib, "lib.txt"), "lib\nedited\n");
+  writeFileSync(join(lib, "u.txt"), "untracked\n");
   const changes = await getWorktreeChanges(row, WT, { expandSubmodules: true });
-  assert.deepEqual(paths(changes), [[".gitmodules", "modified", undefined]]);
-  assert.equal(changes.submodules, undefined);
+  assert.deepEqual(
+    paths(changes).filter(([path]) => String(path).startsWith("vendor/")),
+    [["vendor/lib/a.txt", "modified", "vendor/lib"]],
+  );
+  const lib0 = changes.submodules?.find((entry) => entry.path === "vendor/lib");
+  assert.equal(lib0?.dirty, undefined);
+  // The file opens at the checkout's HEAD, the way it was listed.
+  const diff = await getWorktreeFileDiff(row, "vendor/lib/a.txt", WT, {
+    status: "modified",
+  });
+  assert.equal(diff.newContent, "a\ncommitted\n");
+  await assert.rejects(
+    () => getWorktreeFileDiff(row, "vendor/lib/u.txt", WT),
+    /not changed/,
+  );
+});
+
+test("ignore=untracked drops the submodule's untracked files and keeps its edits", async () => {
+  const row = await worktree("wt-ignore-untracked");
+  const lib = join(row.path, "vendor/lib");
+  ignoreLib(row, "untracked");
+  writeFileSync(join(lib, "lib.txt"), "lib\nedited\n");
+  writeFileSync(join(lib, "u.txt"), "untracked\n");
+  const changes = await getWorktreeChanges(row, WT, { expandSubmodules: true });
+  assert.deepEqual(
+    paths(changes).filter(([path]) => String(path).startsWith("vendor/")),
+    [["vendor/lib/lib.txt", "modified", "vendor/lib"]],
+  );
+  await assert.rejects(
+    () => getWorktreeFileDiff(row, "vendor/lib/u.txt", WT),
+    /not changed/,
+  );
 });
 
 test("an added submodule keeps its row; a broken git dir is unverified, not missing commits", async () => {

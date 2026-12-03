@@ -99,22 +99,12 @@ export interface WorktreeChangesOptions {
   expandSubmodules?: boolean;
 }
 
-export function getWorktreeChanges(
+export async function getWorktreeChanges(
   row: WorktreeRow,
   scope: WorktreeDiffScope,
   options: WorktreeChangesOptions = {},
 ): Promise<WorktreeChangesResponse> {
   assertScope(scope);
-  // Never shared with a read already in flight: a refetch follows a status
-  // move, and a scan that started before that change would answer stale.
-  return readWorktreeChanges(row, scope, options);
-}
-
-async function readWorktreeChanges(
-  row: WorktreeRow,
-  scope: WorktreeDiffScope,
-  options: WorktreeChangesOptions,
-): Promise<WorktreeChangesResponse> {
   const listing = await scopeListing(row, scope);
   let files = listing.files;
   let submodules: WorktreeSubmoduleChange[] = [];

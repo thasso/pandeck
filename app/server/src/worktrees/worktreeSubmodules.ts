@@ -129,11 +129,18 @@ interface Ctx {
   row: WorktreeRow;
   git: Git;
   files: CheckoutFiles;
+  /** Each parent repository's `submodule.<name>.ignore` map, read once. */
+  ignores: Map<string, Promise<Map<string, IgnoreMode>>>;
 }
 
 function ctxOf(row: WorktreeRow): Ctx {
   const side = checkoutSideOf(row);
-  return { row, git: checkoutGitOn(side), files: checkoutFilesOn(side) };
+  return {
+    row,
+    git: checkoutGitOn(side),
+    files: checkoutFilesOn(side),
+    ignores: new Map(),
+  };
 }
 
 /* ------------------------------- primitives -------------------------------- */
@@ -645,6 +652,79 @@ export function parseNumstatZ(stdout: string): Map<string, Stats> {
   return stats;
 }
 
+/* ------------------------------ ignore settings ------------------------------ */
+
+/** `submodule.<name>.ignore`, as `git status` and `git diff` read it. */
+type IgnoreMode = "none" | "untracked" | "dirty" | "all";
+
+const IGNORE_MODES = new Set<string>(["none", "untracked", "dirty", "all"]);
+
+/** `git config -z --get-regexp` output: `key\nvalue` records. */
+function parseConfigZ(stdout: string): Map<string, string> {
+  const values = new Map<string, string>();
+  for (const record of stdout.split("\0")) {
+    const newline = record.indexOf("\n");
+    if (newline > 0)
+      values.set(record.slice(0, newline), record.slice(newline + 1));
+  }
+  return values;
+}
+
+/**
+ * `parent`'s submodule paths mapped to their `ignore` mode, as git resolves
+ * it: the repository's config (`.git/config`, global) over `.gitmodules`.
+ */
+async function readIgnoreSettings(
+  ctx: Ctx,
+  parent: RepoRef,
+): Promise<Map<string, IgnoreMode>> {
+  const read = async (args: string[]) => {
+    const res = await gitIn(ctx, parent, ["config", "-z", ...args]);
+    return res.code === 0
+      ? parseConfigZ(res.stdout)
+      : new Map<string, string>();
+  };
+  const [paths, fileIgnore, repoIgnore] = await Promise.all([
+    read([
+      "-f",
+      ".gitmodules",
+      "--get-regexp",
+      String.raw`^submodule\..*\.path$`,
+    ]),
+    read([
+      "-f",
+      ".gitmodules",
+      "--get-regexp",
+      String.raw`^submodule\..*\.ignore$`,
+    ]),
+    read(["--get-regexp", String.raw`^submodule\..*\.ignore$`]),
+  ]);
+  const modes = new Map<string, IgnoreMode>();
+  for (const [key, path] of paths) {
+    const name = key.slice("submodule.".length, -".path".length);
+    const mode =
+      repoIgnore.get(`submodule.${name}.ignore`) ??
+      fileIgnore.get(`submodule.${name}.ignore`);
+    if (mode !== undefined && IGNORE_MODES.has(mode))
+      modes.set(path, mode as IgnoreMode);
+  }
+  return modes;
+}
+
+/** The `ignore` mode `parent` sets for its submodule at `rel`. */
+async function submoduleIgnore(
+  ctx: Ctx,
+  parent: RepoRef,
+  rel: string,
+): Promise<IgnoreMode> {
+  let settings = ctx.ignores.get(parent.dir);
+  if (!settings) {
+    settings = readIgnoreSettings(ctx, parent);
+    ctx.ignores.set(parent.dir, settings);
+  }
+  return (await settings).get(rel) ?? "none";
+}
+
 /* --------------------------------- expansion -------------------------------- */
 
 /** Untracked files read at once for their line counts, per root. */
@@ -783,17 +863,32 @@ async function expandLevel(
       fail(repo);
       continue;
     }
-    const committed = newSide === "commit";
-    if (committed && !gitlink.newOid) {
+    if (newSide === "commit" && !gitlink.newOid) {
       fail("unverified");
       continue;
     }
-    if (!committed) {
+    if (newSide !== "commit") {
       const head = await gitIn(ctx, repo, ["rev-parse", "--verify", "HEAD"]);
       const oid = head.stdout.trim();
       if (head.code === 0 && OID.test(oid)) entry.checkoutOid = oid;
     }
-    const range = [gitlink.oldOid!, ...(committed ? [gitlink.newOid!] : [])];
+    // The parent's `submodule.<name>.ignore` for this root, as git status
+    // applies it: `dirty` (or `all`) compares the recorded commit with the
+    // checkout's HEAD, never its working tree; `untracked` drops untracked
+    // files. A commit range compares commits anyway.
+    const ignore =
+      newSide === "commit"
+        ? "none"
+        : await submoduleIgnore(ctx, parent, gitlink.path);
+    const side: SubmoduleNewSide =
+      ignore === "dirty" || ignore === "all" ? "commit" : newSide;
+    const newOid = newSide === "commit" ? gitlink.newOid : entry.checkoutOid;
+    if (side === "commit" && !newOid) {
+      fail("unverified");
+      continue;
+    }
+    const committed = side === "commit";
+    const range = [gitlink.oldOid!, ...(committed ? [newOid!] : [])];
 
     // Count pass: no rename detection, stopped at the cap.
     const count = await boundedPass(
@@ -837,7 +932,7 @@ async function expandLevel(
     const conflicted = new Set<string>();
     const conflictedOnly: string[] = [];
     const dirtyLinks = new Set<string>();
-    if (newSide === "worktree") {
+    if (side === "worktree") {
       const status = await boundedPass(
         ctx,
         repo,
@@ -857,7 +952,7 @@ async function expandLevel(
       for (let index = 0; index < records.length; index += 1) {
         const record = records[index]!;
         if (record.startsWith("? ")) {
-          untracked.push(record.slice(2));
+          if (ignore !== "untracked") untracked.push(record.slice(2));
           continue;
         }
         const link = gitlinkFromPorcelainV2(record);
@@ -866,7 +961,8 @@ async function expandLevel(
         if (link.kind === "conflicted") conflicted.add(link.path);
         else if (link.kind === "modified" && link.dirty) {
           dirtyLinks.add(link.path);
-          if (!listed.has(link.path)) untrackedOnly.push(link.path);
+          if (!listed.has(link.path) && ignore !== "untracked")
+            untrackedOnly.push(link.path);
         }
       }
       // An unresolved nested gitlink the raw diff did not list still shows,
@@ -1012,7 +1108,7 @@ async function expandLevel(
     );
     budget.files -= inner.length;
 
-    const below = await expandLevel(ctx, repo, nested, newSide, budget, hooks);
+    const below = await expandLevel(ctx, repo, nested, side, budget, hooks);
     const kept = inner.filter(
       (file) => !below.replaced.has(file.path.slice(root.length + 1)),
     );
@@ -1109,18 +1205,34 @@ export async function resolveSubmoduleFile(
   const ctx = ctxOf(row);
   const superproject = await resolveRowRepo(row);
   if (!superproject) throw notChanged();
-  const committed = newSide === "commit";
   let repo = await verifySubmodule(ctx, superproject, top.path);
   if (typeof repo === "string") throw notChanged();
   let oldRev = top.oldOid!;
-  let newRev = committed ? top.newOid : undefined;
-  if (committed && !newRev) throw notChanged();
+  let newRev = newSide === "commit" ? top.newOid : undefined;
+  if (newSide === "commit" && !newRev) throw notChanged();
+  // Each hop compares the way the change list did: the parent's
+  // `submodule.<name>.ignore` of `dirty`/`all` compares the recorded commit
+  // with the checkout's HEAD; `untracked` drops untracked files.
+  let side: SubmoduleNewSide = newSide;
+  let ignore = "none" as IgnoreMode;
+  const applyIgnore = async (parent: RepoRef, rel: string, at: RepoRef) => {
+    if (side === "commit") return;
+    ignore = await submoduleIgnore(ctx, parent, rel);
+    if (ignore !== "dirty" && ignore !== "all") return;
+    const head = await gitIn(ctx, at, ["rev-parse", "--verify", "HEAD"]);
+    const oid = head.stdout.trim();
+    if (head.code !== 0 || !OID.test(oid)) throw notChanged();
+    side = "commit";
+    newRev = oid;
+  };
+  await applyIgnore(superproject, top.path, repo);
 
   // Descend through nested gitlinks along the path.
   for (;;) {
     const rest = path.slice(repo.prefix.length + 1);
     const ancestors = ancestorsOf(rest);
     if (ancestors.length === 0) break;
+    const committed = side === "commit";
     const oldLinks = await treeGitlinks(ctx, repo, oldRev, ancestors);
     const newLinks = committed
       ? await treeGitlinks(ctx, repo, newRev!, ancestors)
@@ -1149,9 +1261,11 @@ export async function resolveSubmoduleFile(
       indexChecked: !committed,
     });
     if (typeof nested === "string") throw notChanged();
+    const parentRepo = repo;
     repo = nested;
     oldRev = nextOld;
     newRev = nextNew;
+    await applyIgnore(parentRepo, next, nested);
   }
 
   const relPath = path.slice(repo.prefix.length + 1);
@@ -1206,7 +1320,11 @@ export async function resolveSubmoduleFile(
     return source(own);
   // A file recreated untracked at a rename's (or delete's) old path is that
   // untracked file, the row the list shows under this path.
-  if ((!own || own.status === "D") && newSide === "worktree") {
+  if (
+    (!own || own.status === "D") &&
+    side === "worktree" &&
+    ignore !== "untracked"
+  ) {
     const others = await gitIn(ctx, repo, [
       "ls-files",
       "-o",
@@ -1225,7 +1343,7 @@ export async function resolveSubmoduleFile(
   }
   // A nested gitlink kept as one row (dirt the raw diff hides, a conflict,
   // a cap) opens as that pointer row: status, scoped to it, says so.
-  if (!own && newSide === "worktree") {
+  if (!own && side === "worktree") {
     const status = await gitIn(ctx, repo, [
       "status",
       "--porcelain=v2",

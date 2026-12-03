@@ -41,8 +41,12 @@ files all show in one list.
 - `from..to`: both gitlink oids from `diff --raw`; content read at those
   commits, whatever the checkout holds now.
 - `from` only: old side the `from` gitlink, new side the checkout.
-- The repo's own `submodule.<name>.ignore` / `diff.ignoreSubmodules` is
-  followed, never overridden, so the list agrees with `git status`.
+- The parent repository's `submodule.<name>.ignore` (its config over
+  `.gitmodules`, as git resolves it) is followed, never overridden, both for
+  whether the gitlink row appears and for what its expansion lists: `dirty` or
+  `all` compares the recorded commit with the checkout's HEAD, never its working
+  tree (no dirt, no untracked files); `untracked` drops untracked files. Opening
+  a file compares the same way. So the list agrees with `git status`.
 - Nested gitlinks come from the raw diff AND from `git status` in their
   repository (which alone reports untracked-only dirt and unresolved conflicts);
   a conflicted one always keeps its one row.
@@ -97,15 +101,14 @@ claimed to be prevented.
 
 Expansion runs only for HTTP reads (`changes`, `file-diff`, `tree`). The status
 scan and the watcher's `worktreeChanges` push stay superproject-only; the web
-drops that push and refetches the HTTP list on the paired status move. A read
-never joins one already in flight: that scan may predate the change the refetch
-is for. Per change list: at most 2,000 inner rows (tracked plus untracked,
-counted BEFORE any stat work), 32 submodule roots, 4 nesting levels, and 1 MiB
-of git output per pass and 8 MiB in total (raw output bytes). A pass past its
-cap is stopped (`gitBoundedStdout`'s `stopWhenTruncated`), and the root falls
-back; the superproject's rows and the other roots survive. Roots are expanded in
-sorted order, so the same ones fall back each time. Cost when no gitlink
-differs: zero extra processes.
+drops that push and refetches the HTTP list on the paired status move. Per
+change list: at most 2,000 inner rows (tracked plus untracked, counted BEFORE
+any stat work), 32 submodule roots, 4 nesting levels, and 1 MiB of git output
+per pass and 8 MiB in total (raw output bytes). A pass past its cap is stopped
+(`gitBoundedStdout`'s `stopWhenTruncated`), and the root falls back; the
+superproject's rows and the other roots survive. Roots are expanded in sorted
+order, so the same ones fall back each time. Cost when no gitlink differs: zero
+extra processes.
 
 ## One file
 
