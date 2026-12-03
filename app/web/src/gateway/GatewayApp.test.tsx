@@ -31,6 +31,11 @@ async function render(path: string, reload = () => {}): Promise<void> {
     root = createRoot(host);
     root.render(<GatewayApp reload={reload} />);
   });
+  // The integration sections are lazy (Task-1573): wait for their chunks.
+  await vi.waitFor(async () => {
+    await act(async () => {});
+    expect(host.textContent).not.toContain("Loading integrations…");
+  });
 }
 
 beforeEach(() => {

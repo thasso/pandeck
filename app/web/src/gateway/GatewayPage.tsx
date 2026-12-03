@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import type {
   GatewayUiMe,
   GatewayUiSigninCode,
@@ -17,20 +18,39 @@ import {
   GatewayAccounts,
   type GatewayAccountsProps,
 } from "./GatewayAccounts.tsx";
-import {
-  GatewayAtlassian,
-  type GatewayAtlassianProps,
-} from "./GatewayAtlassian.tsx";
+import type { GatewayAtlassianProps } from "./GatewayAtlassian.tsx";
 import { GatewayClients, type GatewayClientsProps } from "./GatewayClients.tsx";
 import {
   GatewayRequests,
   type GatewayRequestsProps,
 } from "./GatewayRequests.tsx";
-import { GatewayGithub, type GatewayGithubProps } from "./GatewayGithub.tsx";
-import { GatewayGoogle, type GatewayGoogleProps } from "./GatewayGoogle.tsx";
-import { GatewaySlack, type GatewaySlackProps } from "./GatewaySlack.tsx";
+import type { GatewayGithubProps } from "./GatewayGithub.tsx";
+import type { GatewayGoogleProps } from "./GatewayGoogle.tsx";
+import type { GatewaySlackProps } from "./GatewaySlack.tsx";
 import logoUrl from "../../public/icon.svg";
 import { LogOut } from "lucide-react";
+
+/**
+ * The integration sections load on demand (Task-1573): with them the page's
+ * one chunk passed the 500 kB chunk budget (`app/web/CLAUDE.md`). Each comes
+ * in by a literal local path (`gatewayImports.test.ts`), emitted under `assets/`
+ * and served from the page's own origin like the entry.
+ */
+const SECTIONS_LOADING = "Loading integrations…";
+const GatewayAtlassian = lazy(() =>
+  import("./GatewayAtlassian.tsx").then((m) => ({
+    default: m.GatewayAtlassian,
+  })),
+);
+const GatewaySlack = lazy(() =>
+  import("./GatewaySlack.tsx").then((m) => ({ default: m.GatewaySlack })),
+);
+const GatewayGithub = lazy(() =>
+  import("./GatewayGithub.tsx").then((m) => ({ default: m.GatewayGithub })),
+);
+const GatewayGoogle = lazy(() =>
+  import("./GatewayGoogle.tsx").then((m) => ({ default: m.GatewayGoogle })),
+);
 
 export type GatewayPageState =
   | { kind: "loading" }
@@ -194,17 +214,13 @@ export function GatewayPage({
         {state.kind === "signedIn" && accounts ? (
           <GatewayAccounts {...accounts} />
         ) : null}
-        {state.kind === "signedIn" && atlassian ? (
-          <GatewayAtlassian {...atlassian} />
-        ) : null}
-        {state.kind === "signedIn" && slack ? (
-          <GatewaySlack {...slack} />
-        ) : null}
-        {state.kind === "signedIn" && github ? (
-          <GatewayGithub {...github} />
-        ) : null}
-        {state.kind === "signedIn" && google ? (
-          <GatewayGoogle {...google} />
+        {state.kind === "signedIn" ? (
+          <Suspense fallback={<PaneLoading label={SECTIONS_LOADING} />}>
+            {atlassian ? <GatewayAtlassian {...atlassian} /> : null}
+            {slack ? <GatewaySlack {...slack} /> : null}
+            {github ? <GatewayGithub {...github} /> : null}
+            {google ? <GatewayGoogle {...google} /> : null}
+          </Suspense>
         ) : null}
         {state.kind === "signedIn" && clients ? (
           <GatewayClients {...clients} />

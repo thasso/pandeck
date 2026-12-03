@@ -4488,7 +4488,10 @@ both bundles); under a top bar with the signed-in email and Sign out it shows
 the user's Claude and ChatGPT accounts, Jira credential, Slack connection (where
 the config offers "Sign in with Slack"), GitHub connection (where it offers
 "Connect GitHub"), Google connection (where it offers "Connect Google") and
-clients, and reaches only its own origin with its session cookie.
+clients, and reaches only its own origin with its session cookie. The Jira,
+Slack, GitHub and Google sections are lazy chunks of their own (Task-1573), so
+every chunk stays under the 500 kB budget; they are ordinary `assets/` files the
+entry script loads from the same origin, under the page's CSP.
 `pnpm --filter @assistant/web dev:gateway` serves the page on port 5180 over a
 dev-only fake `/api` and `/auth` (`app/web/gatewayDevApi.ts`, in-memory sample
 data, never in a build; the default shows a deployment that signs in with

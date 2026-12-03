@@ -327,6 +327,11 @@ beforeAll(async () => {
   );
   mkdirSync(join(distDir, "assets"));
   writeFileSync(join(distDir, "assets", "gateway-abc123.js"), "export {};");
+  // A lazy section's chunk (Task-1573): named by no page, only by the entry.
+  writeFileSync(
+    join(distDir, "assets", "GatewayGoogle-def456.js"),
+    "export const lazy = 1;",
+  );
   writeFileSync(join(distDir, "clients.json"), "{}");
 });
 
@@ -1072,6 +1077,18 @@ test("AC10: only the page and its enumerated assets are served, with the securit
   assert.equal(asset.status, 200);
   assert.equal(asset.body, "export {};");
   assert.match(asset.headers["cache-control"]!, /immutable/);
+  // Every file in `assets/` is served, a lazy chunk the page never names too,
+  // as JavaScript under the page's CSP (Task-1573).
+  const chunk = await request(gateway.web, "/assets/GatewayGoogle-def456.js");
+  assert.equal(chunk.status, 200);
+  assert.equal(chunk.body, "export const lazy = 1;");
+  assert.equal(chunk.headers["content-type"], "text/javascript; charset=utf-8");
+  assert.match(chunk.headers["cache-control"]!, /immutable/);
+  assert.equal(
+    chunk.headers["content-security-policy"],
+    page.headers["content-security-policy"],
+  );
+  assert.equal(chunk.headers["x-content-type-options"], "nosniff");
   for (const path of [
     "/assets/../clients.json",
     "/%2e%2e/clients.json",
