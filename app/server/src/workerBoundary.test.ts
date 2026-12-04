@@ -550,6 +550,8 @@ const GATEWAY_VAULT = [
   "vaultGithub",
   // `github.token`'s caches, budget and generation fence (Task-1444).
   "vaultGithubTokens",
+  // Google's token endpoint and userinfo, from the vault only (Task-1573).
+  "vaultGoogle",
   // The one HTTPS call the vault's OAuth clients make (Task-1452).
   "vaultHttps",
   // Users' integration credentials (Task-1397), sealed like token files, and

@@ -4,12 +4,14 @@ import {
   GATEWAY_UI_ATLASSIAN_CONNECT_CODES,
   GATEWAY_UI_CSRF_HEADER,
   GATEWAY_UI_GITHUB_CONNECT_CODES,
+  GATEWAY_UI_GOOGLE_CONNECT_CODES,
   GATEWAY_UI_SIGNIN_CODES,
   GATEWAY_UI_SLACK_CONNECT_CODES,
   type GatewayUiAtlassianConnectCode,
   type GatewayUiAtlassianSetRequest,
   type GatewayUiGithubConnectCode,
   type GatewayUiGithubPat,
+  type GatewayUiGoogleConnectCode,
   type GatewayUiMe,
   type GatewayUiSigninCode,
   type GatewayUiSlackConnectCode,
@@ -21,6 +23,7 @@ import {
   clearAtlassian,
   clearGithub,
   clearGithubPat,
+  clearGoogle,
   clearSlack,
   createEnrollmentCode,
   decideEnrollment,
@@ -29,6 +32,7 @@ import {
   fetchClients,
   fetchGithub,
   fetchGithubPat,
+  fetchGoogle,
   fetchRequests,
   fetchSlack,
   lookupEnrollment,
@@ -40,6 +44,7 @@ import {
   setGithubPat,
   startAtlassianConnect,
   startGithubConnect,
+  startGoogleConnect,
   startSlackConnect,
 } from "./gatewayApi.ts";
 import {
@@ -146,6 +151,18 @@ function githubCode(search: string): GatewayUiGithubConnectCode | undefined {
     : undefined;
 }
 
+/**
+ * The Google callback's `?google=` code (Task-1573), kept as `slackCode`
+ * keeps its own: only a fixed code, any other value dropped unread.
+ */
+function googleCode(search: string): GatewayUiGoogleConnectCode | undefined {
+  const code = new URLSearchParams(search).get("google");
+  return code !== null &&
+    (GATEWAY_UI_GOOGLE_CONNECT_CODES as readonly string[]).includes(code)
+    ? (code as GatewayUiGoogleConnectCode)
+    : undefined;
+}
+
 /** Takes the query parameter `key` out of the address, keeping the rest. */
 function dropQueryKey(key: string): void {
   const { pathname, search, hash } = window.location;
@@ -183,10 +200,14 @@ export function GatewayApp({
   const [githubConnectCode] = useState(() =>
     githubCode(window.location.search),
   );
+  const [googleConnectCode] = useState(() =>
+    googleCode(window.location.search),
+  );
   useEffect(() => {
     dropQueryKey("atlassian");
     dropQueryKey("slack");
     dropQueryKey("github");
+    dropQueryKey("google");
   }, []);
   const { state } = useFetchState("me", fetchMe);
   const [signingOut, setSigningOut] = useState(false);
@@ -212,6 +233,10 @@ export function GatewayApp({
   const { state: githubPat, reload: reloadGithubPat } = useFetchState(
     signedIn ? "github-pat" : null,
     fetchGithubPat,
+  );
+  const { state: google, reload: reloadGoogle } = useFetchState(
+    signedIn ? "google" : null,
+    fetchGoogle,
   );
   const { state: clients, reload: reloadClients } = useFetchState(
     signedIn ? "clients" : null,
@@ -287,6 +312,10 @@ export function GatewayApp({
     }),
     [patStatus, thenReloadGithub],
   );
+  const removeGoogle = useCallback(async () => {
+    await clearGoogle();
+    reloadGoogle();
+  }, [reloadGoogle]);
   /** A client mutation, then the list again, whether or not it was done. */
   const thenReload = useCallback(
     <T,>(run: Promise<T>): Promise<T> => run.finally(reloadClients),
@@ -346,6 +375,9 @@ export function GatewayApp({
               ...(githubConnectCode === "signed_out"
                 ? { githubSignedOut: true }
                 : {}),
+              ...(googleConnectCode === "signed_out"
+                ? { googleSignedOut: true }
+                : {}),
               ...(enrollCode ? { enrollmentWaiting: true } : {}),
             }
         : { kind: "loading" };
@@ -377,6 +409,12 @@ export function GatewayApp({
           check: checkGithub,
           callback: githubConnectCode,
           pat: githubPatProps,
+        }}
+        google={{
+          status: google,
+          clear: removeGoogle,
+          connect: startGoogleConnect,
+          callback: googleConnectCode,
         }}
         clients={clientsProps}
         requests={{ fetchRequests }}

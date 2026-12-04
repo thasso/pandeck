@@ -1,6 +1,6 @@
 /**
  * The vault's integration credentials (Task-1397, Task-1411, Task-1452,
- * Task-1444): one record per user and integration at
+ * Task-1444, Task-1573): one record per user and integration at
  * `<stateDir>/accounts/<int-…>/integration.json` (0600, by temp file and
  * rename), the directory named by `integrationDirId`.
  * A sealing vault seals it right after each write (`written`) and deletes its
@@ -35,6 +35,15 @@
  *   without it answers `unsealed` and writes nothing, so the token is never
  *   on disk unsealed. A text claiming an OAuth kind is refused on put and
  *   malformed on get.
+ * - Google (Task-1573): `{kind: "google-oauth", v: 1, subject, email,
+ *   refreshToken, scope}`, access view `{kind, subject, email, scope,
+ *   accessToken, expiresAt}`. A connect exchanges the code, reads userinfo
+ *   (`sub` and a verified `email`) and, when the request names a `subject`,
+ *   refuses any other account. Google does not rotate: a refresh keeps the
+ *   stored refresh token unless a different one comes back, and the stored
+ *   scope unless one comes back (`vaultGoogle.ts`). Only `invalid_grant`
+ *   answers rejected; Google refusing the client answers unavailable. A put
+ *   for Google is refused.
  *
  * Only these records are parsed; a record of another provider's kind, or a
  * non-record under Slack, is malformed. The access token lives only in
@@ -47,7 +56,7 @@
  * Every write to a record (put, clear, connect, refresh) runs in its lane,
  * one at a time and in order. A refresh is single-flight per record, re-reads
  * the record in the lane, and writes the rotated refresh token before it
- * caches or answers anything: both providers rotate it on every use. Neither
+ * caches or answers anything: Slack and GitHub rotate it on every use. Neither
  * a refresh nor a connect follows a caller's signal; a caller that stops
  * waiting only stops its own wait.
  *
@@ -85,11 +94,20 @@ import {
 } from "./vaultGithub.ts";
 import { createGithubTokens, type GithubAccess } from "./vaultGithubTokens.ts";
 import {
+  exchangeGoogleCode,
+  googleUserinfo,
+  refreshGoogle,
+  type GoogleEndpoint,
+} from "./vaultGoogle.ts";
+import {
   INTEGRATION_FILE,
   integrationDirId,
   isAtlassianSite,
   isCloudId,
   isGithubLogin,
+  isGoogleEmail,
+  isGoogleScope,
+  isGoogleSubject,
   isSlackTeamId,
 } from "./vaultMethods.ts";
 import type {
@@ -115,10 +133,12 @@ const REFRESH_MARGIN_MS = 5 * 60_000;
 const ATLASSIAN_KIND = "atlassian-oauth";
 const SLACK_KIND = "slack-oauth";
 const GITHUB_KIND = "github-oauth";
+const GOOGLE_KIND = "google-oauth";
 const OAUTH_KINDS: ReadonlySet<unknown> = new Set([
   ATLASSIAN_KIND,
   SLACK_KIND,
   GITHUB_KIND,
+  GOOGLE_KIND,
 ]);
 
 export interface VaultIntegrationOptions {
@@ -135,6 +155,8 @@ export interface VaultIntegrationOptions {
   slackEndpoint?: SlackEndpoint | undefined;
   /** Test seam: where GitHub is reached (`vaultGithub.ts`). */
   githubEndpoint?: GithubEndpoint | undefined;
+  /** Test seam: where Google is reached (`vaultGoogle.ts`). */
+  googleEndpoint?: GoogleEndpoint | undefined;
   /** Test seam: `github.token`'s whole budget (`vaultGithubTokens.ts`). */
   githubTokenBudgetMs?: number | undefined;
 }
@@ -185,7 +207,18 @@ interface GithubRecord {
   refreshExpiresAt: number;
 }
 
-type OAuthRecord = AtlassianRecord | SlackRecord | GithubRecord;
+interface GoogleRecord {
+  kind: typeof GOOGLE_KIND;
+  v: 1;
+  /** Userinfo's `sub`: whose grant this is. */
+  subject: string;
+  email: string;
+  refreshToken: string;
+  /** The granted scopes, space-separated, as Google last named them. */
+  scope: string;
+}
+
+type OAuthRecord = AtlassianRecord | SlackRecord | GithubRecord | GoogleRecord;
 
 /**
  * Each integration's OAuth record kind, and whether an edge's API token
@@ -198,6 +231,7 @@ const PROVIDERS: Record<
   atlassian: { kind: ATLASSIAN_KIND, tokenRecords: true },
   slack: { kind: SLACK_KIND, tokenRecords: false },
   github: { kind: GITHUB_KIND, tokenRecords: false },
+  google: { kind: GOOGLE_KIND, tokenRecords: false },
 };
 
 /**
@@ -300,6 +334,20 @@ function githubRecordOf(
     : undefined;
 }
 
+function googleRecordOf(
+  fields: Record<string, unknown>,
+): GoogleRecord | undefined {
+  const { v, subject, email, refreshToken, scope } = fields;
+  return v === 1 &&
+    isGoogleSubject(subject) &&
+    isGoogleEmail(email) &&
+    typeof refreshToken === "string" &&
+    refreshToken.length > 0 &&
+    isGoogleScope(scope)
+    ? { kind: GOOGLE_KIND, v: 1, subject, email, refreshToken, scope }
+    : undefined;
+}
+
 /** `text`'s JSON object, if it is one. */
 function fieldsOf(text: string): Record<string, unknown> | undefined {
   try {
@@ -336,7 +384,9 @@ function oauthRecordOf(
       ? atlassianRecordOf(fields!)
       : provider.kind === SLACK_KIND
         ? slackRecordOf(fields!)
-        : githubRecordOf(fields!);
+        : provider.kind === GITHUB_KIND
+          ? githubRecordOf(fields!)
+          : googleRecordOf(fields!);
   return record ?? "malformed";
 }
 
@@ -352,16 +402,23 @@ function viewCredential(view: AccessView): IntegrationRecord {
             login: record.login,
             githubUserId: record.githubUserId,
           }
-        : {
-            kind: record.kind,
-            teamId: record.teamId,
-            ...(record.teamName !== undefined
-              ? { teamName: record.teamName }
-              : {}),
-            workspaceHost: record.workspaceHost,
-            userId: record.userId,
-            scope: record.scope,
-          };
+        : record.kind === GOOGLE_KIND
+          ? {
+              kind: record.kind,
+              subject: record.subject,
+              email: record.email,
+              scope: record.scope,
+            }
+          : {
+              kind: record.kind,
+              teamId: record.teamId,
+              ...(record.teamName !== undefined
+                ? { teamName: record.teamName }
+                : {}),
+              workspaceHost: record.workspaceHost,
+              userId: record.userId,
+              scope: record.scope,
+            };
   return {
     ok: true,
     credential: JSON.stringify({
@@ -597,6 +654,50 @@ export function createVaultIntegrations(
     };
   };
 
+  const refreshGoogleRecord = async (
+    dirId: string,
+    stored: GoogleRecord,
+  ): Promise<Refreshed> => {
+    const client = options.clients?.google;
+    if (!client) {
+      log(`integration ${dirId}: no Google OAuth client to refresh with`);
+      return { kind: "unavailable" };
+    }
+    const result = await refreshGoogle(
+      client,
+      stored.refreshToken,
+      options.googleEndpoint,
+    );
+    if (result.kind === "rejected") {
+      log(`integration ${dirId}: Google rejected the refresh`);
+      return { kind: "rejected" };
+    }
+    if (result.kind === "clientRefused") {
+      // An operator's problem, not the user's: connecting again cannot help.
+      log(`integration ${dirId}: Google refused the OAuth client`);
+      return { kind: "unavailable" };
+    }
+    if (result.kind === "unreachable") {
+      log(`integration ${dirId}: refresh failed (${result.code})`);
+      return { kind: "unavailable" };
+    }
+    if (result.kind === "unusable") {
+      // No rotation: the stored token is still good for the next get.
+      log(`integration ${dirId}: Google refresh answer unusable`);
+      return { kind: "unavailable" };
+    }
+    return {
+      kind: "ok",
+      record: {
+        ...stored,
+        refreshToken: result.tokens.refreshToken ?? stored.refreshToken,
+        scope: result.tokens.scope ?? stored.scope,
+      },
+      accessToken: result.tokens.accessToken,
+      expiresInS: result.tokens.expiresInS,
+    };
+  };
+
   /**
    * In the lane: the record as it is now, refreshed when still due. A forced
    * refresh (`stale`, the access token GitHub refused) skips the "still fresh"
@@ -630,7 +731,9 @@ export function createVaultIntegrations(
         ? await refreshAtlassianRecord(dirId, stored)
         : stored.kind === SLACK_KIND
           ? await refreshSlackRecord(dirId, stored)
-          : await refreshGithubRecord(dirId, stored);
+          : stored.kind === GITHUB_KIND
+            ? await refreshGithubRecord(dirId, stored)
+            : await refreshGoogleRecord(dirId, stored);
     if (result.kind === "rejected") {
       bump(dirId);
       return { ok: false, rejected: true };
@@ -927,6 +1030,78 @@ export function createVaultIntegrations(
           };
           if (!store(dirId, dir, file, view)) return UNAVAILABLE;
           return { ok: true, login: identity.login };
+        },
+        UNAVAILABLE,
+      );
+    },
+
+    google(userId, request) {
+      const client = options.clients?.google;
+      if (!client) return Promise.resolve({ ok: false, notConfigured: true });
+      const { dirId, dir, file } = locate(userId, "google");
+      const endpoint = options.googleEndpoint;
+      return enqueue<IntegrationConnect<"google">>(
+        dirId,
+        async () => {
+          cache.delete(dirId);
+          const issuedAt = now();
+          const exchanged = await exchangeGoogleCode(client, request, endpoint);
+          if (exchanged.kind === "unreachable") {
+            log(
+              `integration ${dirId}: code exchange failed (${exchanged.code})`,
+            );
+            return { ok: false, unreachable: true };
+          }
+          if (exchanged.kind !== "ok") {
+            log(
+              exchanged.kind === "noRefreshToken"
+                ? `integration ${dirId}: Google granted no refresh token`
+                : exchanged.kind === "unusable"
+                  ? `integration ${dirId}: Google exchange answer unusable`
+                  : exchanged.kind === "clientRefused"
+                    ? `integration ${dirId}: Google refused the OAuth client`
+                    : `integration ${dirId}: code exchange rejected`,
+            );
+            return { ok: false, rejected: true };
+          }
+          const { tokens } = exchanged;
+          const identity = await googleUserinfo(tokens.accessToken, endpoint);
+          if (identity.kind === "unreachable") {
+            log(
+              `integration ${dirId}: identity check failed (${identity.code})`,
+            );
+            return { ok: false, unreachable: true };
+          }
+          if (identity.kind !== "ok") {
+            log(
+              identity.kind === "rejected"
+                ? `integration ${dirId}: identity check rejected`
+                : `integration ${dirId}: Google identity answer unusable`,
+            );
+            return { ok: false, rejected: true };
+          }
+          if (
+            request.subject !== undefined &&
+            identity.subject !== request.subject
+          ) {
+            log(`integration ${dirId}: Google granted another account`);
+            return { ok: false, account: "mismatch" };
+          }
+          const record: GoogleRecord = {
+            kind: GOOGLE_KIND,
+            v: 1,
+            subject: identity.subject,
+            email: identity.email,
+            refreshToken: tokens.refreshToken,
+            scope: tokens.scope,
+          };
+          const view: AccessView = {
+            record,
+            accessToken: tokens.accessToken,
+            expiresAt: issuedAt + tokens.expiresInS * 1000,
+          };
+          if (!store(dirId, dir, file, view)) return UNAVAILABLE;
+          return { ok: true, email: identity.email, scope: tokens.scope };
         },
         UNAVAILABLE,
       );

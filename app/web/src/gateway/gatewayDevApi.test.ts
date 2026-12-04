@@ -1,6 +1,7 @@
 /**
  * The dev server's "Sign in with Atlassian" (Task-1411), "Sign in with Slack"
- * (Task-1453) and "Connect GitHub" (Task-1445) stay on localhost: the serve-only plugin replaces
+ * (Task-1453), "Connect GitHub" (Task-1445) and "Connect Google" (Task-1573)
+ * stay on localhost: the serve-only plugin replaces
  * `navigate.ts`, and that replacement turns each start answer (which the
  * shared decoder still pins to its provider) into this server's callback for
  * that provider, which finishes a fake sign-in. No network, no browser.
@@ -13,6 +14,8 @@ import {
   decodeGatewayUiGithub,
   decodeGatewayUiGithubCheck,
   decodeGatewayUiGithubConnectStart,
+  decodeGatewayUiGoogle,
+  decodeGatewayUiGoogleConnectStart,
   decodeGatewayUiSlack,
   decodeGatewayUiSlackConnectStart,
 } from "@assistant/shared/gatewayUi";
@@ -295,5 +298,66 @@ test("a dev callback's ?github= code replays a failure; GATEWAY_DEV_NO_GITHUB hi
   for (const path of ["connect", "clear", "check"])
     expect(
       await request(handler, "POST", `/api/integrations/github/${path}`),
+    ).toMatchObject({ status: 404 });
+});
+
+test("Connect Google on the dev page ends on the Google dev callback with a partial grant", async () => {
+  vi.stubEnv("GATEWAY_DEV_NO_GOOGLE", "");
+  const { handler } = devServer();
+  const before = await request(handler, "GET", "/api/integrations/google");
+  expect(decodeGatewayUiGoogle(before.body)).toEqual({
+    offered: true,
+    connected: false,
+  });
+  const start = await request(
+    handler,
+    "POST",
+    "/api/integrations/google/connect",
+  );
+  const decoded = decodeGatewayUiGoogleConnectStart(start.body);
+  expect(decoded).toBeDefined();
+  const went = await devGoTo(decoded!.authorizeUrl);
+  expect(went).toHaveLength(1);
+  const target = new URL(went[0]!, "http://localhost:5180");
+  expect(target.pathname).toBe("/auth/google/callback");
+  expect(target.searchParams.get("state")).toBe("FAKE_DEV_STATE");
+  expect(
+    await request(handler, "GET", `${target.pathname}${target.search}`),
+  ).toMatchObject({ status: 303, location: "/" });
+  const status = await request(handler, "GET", "/api/integrations/google");
+  expect(decodeGatewayUiGoogle(status.body)).toEqual({
+    offered: true,
+    connected: true,
+    email: "dev-user@example.test",
+    granted: ["drive", "calendar"],
+  });
+  expect(
+    await request(handler, "POST", "/api/integrations/google/clear"),
+  ).toMatchObject({ status: 204 });
+  const after = await request(handler, "GET", "/api/integrations/google");
+  expect(decodeGatewayUiGoogle(after.body)).toEqual({
+    offered: true,
+    connected: false,
+  });
+});
+
+test("a dev callback's ?google= code replays a failure; GATEWAY_DEV_NO_GOOGLE hides Google", async () => {
+  const { handler } = devServer();
+  expect(
+    await request(
+      handler,
+      "GET",
+      "/auth/google/callback?google=account_mismatch",
+    ),
+  ).toMatchObject({ status: 303, location: "/?google=account_mismatch" });
+  const status = await request(handler, "GET", "/api/integrations/google");
+  expect(status.body).toMatchObject({ connected: false });
+  vi.stubEnv("GATEWAY_DEV_NO_GOOGLE", "1");
+  expect(
+    (await request(handler, "GET", "/api/integrations/google")).body,
+  ).toEqual({ offered: false, connected: false });
+  for (const path of ["connect", "clear"])
+    expect(
+      await request(handler, "POST", `/api/integrations/google/${path}`),
     ).toMatchObject({ status: 404 });
 });

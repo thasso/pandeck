@@ -1,7 +1,7 @@
 /**
  * The vault as its own process (plan Task-1394, ADR-0005): today's
  * `createVault` (renewal, token files, the writer lane, login runs) served to
- * one edge over `gateway-vault/1.4` (`vaultMethods.ts`) on mutual TLS. Each
+ * one edge over `gateway-vault/1.5` (`vaultMethods.ts`) on mutual TLS. Each
  * side trusts exactly the other's self-signed certificate, also checked by
  * fingerprint. A newer edge connection replaces the older one.
  *
@@ -51,6 +51,7 @@ import type { IntegrationClients } from "./integrationClients.ts";
 import { createSealedStore } from "./sealedStore.ts";
 import type { AtlassianEndpoint } from "./vaultAtlassian.ts";
 import type { GithubEndpoint } from "./vaultGithub.ts";
+import type { GoogleEndpoint } from "./vaultGoogle.ts";
 import type { SlackEndpoint } from "./vaultSlack.ts";
 import { createVault } from "./vault.ts";
 import { startVaultControl, type VaultControl } from "./vaultControl.ts";
@@ -73,6 +74,7 @@ import {
   accountTokenFile,
   isAtlassianSite,
   isGithubTokenRequest,
+  isGoogleSubject,
   isSlackTeamId,
   isIntegration,
   isPinnedPeer,
@@ -129,6 +131,8 @@ export interface VaultServerOptions {
   slackEndpoint?: SlackEndpoint;
   /** Test seam: where GitHub is reached (`vaultGithub.ts`). */
   githubEndpoint?: GithubEndpoint;
+  /** Test seam: where Google is reached (`vaultGoogle.ts`). */
+  googleEndpoint?: GoogleEndpoint;
 }
 
 export interface RunningVaultServer {
@@ -279,6 +283,7 @@ export async function startVaultServer(
       atlassianEndpoint: options.atlassianEndpoint,
       slackEndpoint: options.slackEndpoint,
       githubEndpoint: options.githubEndpoint,
+      googleEndpoint: options.googleEndpoint,
     },
   });
 
@@ -448,8 +453,8 @@ export async function startVaultServer(
     [VAULT_METHODS.integrationPut]: async (body) => {
       const { userId, integration } = integrationOf(body);
       const { credential } = body;
-      // Only a connect writes a Slack or GitHub record; the edge puts an
-      // Atlassian API token or a GitHub personal access token (1.4).
+      // Only a connect writes a Slack, GitHub or Google record; the edge puts
+      // an Atlassian API token or a GitHub personal access token (1.4).
       if (integration !== "atlassian" && integration !== "github-pat")
         throw invalid("integration");
       if (
@@ -476,7 +481,7 @@ export async function startVaultServer(
     },
     [VAULT_METHODS.integrationConnect]: async (body) => {
       const { userId, integration } = integrationOf(body);
-      const { code, redirectUri, site, team } = body;
+      const { code, redirectUri, site, team, subject } = body;
       // A personal access token is put, never connected.
       if (integration === "github-pat") throw invalid("integration connect");
       if (
@@ -490,7 +495,9 @@ export async function startVaultServer(
         (site !== undefined &&
           (integration !== "atlassian" || !isAtlassianSite(site))) ||
         (team !== undefined &&
-          (integration !== "slack" || !isSlackTeamId(team)))
+          (integration !== "slack" || !isSlackTeamId(team))) ||
+        (subject !== undefined &&
+          (integration !== "google" || !isGoogleSubject(subject)))
       )
         throw invalid("integration connect");
       refuseLocked();
@@ -507,11 +514,17 @@ export async function startVaultServer(
                   code,
                   redirectUri,
                 })
-              : await vault.integrationConnect(userId, "atlassian", {
-                  code,
-                  redirectUri,
-                  ...(site !== undefined ? { site } : {}),
-                }),
+              : integration === "google"
+                ? await vault.integrationConnect(userId, "google", {
+                    code,
+                    redirectUri,
+                    ...(subject !== undefined ? { subject } : {}),
+                  })
+                : await vault.integrationConnect(userId, "atlassian", {
+                    code,
+                    redirectUri,
+                    ...(site !== undefined ? { site } : {}),
+                  }),
       };
     },
     [VAULT_METHODS.githubToken]: async (body) => {

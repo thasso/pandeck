@@ -13,7 +13,11 @@
  * GitHub personal access tokens (`github-pat`, Task-1566, V1): put, get and
  * clear verbatim and sealed, refused by a vault that does not seal, apart
  * from the GitHub connection's record, and never asked of a 1.3 vault (O2).
- * Every value is fake; a token with a real prefix is built at run time.
+ * Google OAuth records (Task-1573): connect with the subject, refresh
+ * without rotation, rejected, clear, the 1.5 wire's refusals and answer
+ * decoding against a loopback Google fake, and an older vault answering
+ * unavailable. Every value is fake; a token with a real prefix is built at
+ * run time.
  */
 import assert from "node:assert/strict";
 import { X509Certificate, generateKeyPairSync } from "node:crypto";
@@ -66,8 +70,20 @@ import {
   type SlackFake,
 } from "../test/slackFake.ts";
 import {
+  FAKE_GOOGLE_CLIENT,
+  FAKE_GOOGLE_CODE,
+  FAKE_GOOGLE_EMAIL,
+  FAKE_GOOGLE_REDIRECT,
+  FAKE_GOOGLE_SCOPE,
+  FAKE_GOOGLE_SUB,
+  googleJson,
+  startGoogleOAuthFake,
+  type GoogleOAuthFake,
+} from "../test/googleOAuthFake.ts";
+import {
   WorkerConnection,
   WorkerMethodError,
+  WorkerRequestError,
   type ConnectionProtocol,
 } from "../workerProtocol/connection.ts";
 import { socketEndpoint } from "../workerProtocol/unixSocketTransport.ts";
@@ -80,6 +96,7 @@ import {
   GATEWAY_VAULT_VERSION,
   INTEGRATION_FILE,
   MAX_INTEGRATION_CREDENTIAL,
+  VAULT_INVALID_PARAMS,
   VAULT_LIMITS,
   VAULT_METHODS,
   integrationDirId,
@@ -116,11 +133,13 @@ let atl: AtlassianFake;
 let atlToken: AtlassianFake["token"];
 let slack: SlackFake;
 let github: GithubFake;
+let google: GoogleOAuthFake;
 beforeAll(async () => {
   atl = await startAtlassianFake();
   atlToken = atl.token;
   slack = await startSlackFake();
   github = await startGithubFake();
+  google = await startGoogleOAuthFake();
 });
 afterEach(async () => {
   while (open.length) await open.pop()!.close();
@@ -128,11 +147,13 @@ afterEach(async () => {
   atl.expiresInS = 3600;
   slack.reset();
   github.reset();
+  google.reset();
 });
 afterAll(async () => {
   await atl.close();
   await slack.close();
   await github.close();
+  await google.close();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -1326,6 +1347,332 @@ async function githubRestarted(dir: string) {
 
 const GITHUB_REPO = { owner: "fake-owner", repo: "fake-repo" };
 
+// --- Google OAuth records (Task-1573) --------------------------------------
+
+const GOOGLE_DIR_ID = integrationDirId("u1", "google");
+const googlePlaintextOf = (dir: string): string =>
+  join(dir, "accounts", GOOGLE_DIR_ID, INTEGRATION_FILE);
+const googleSealedOf = (dir: string): string =>
+  join(dir, "sealed", GOOGLE_DIR_ID, `${INTEGRATION_FILE}.sealed`);
+const googleStored = (dir: string): Record<string, unknown> =>
+  JSON.parse(readFileSync(googlePlaintextOf(dir), "utf8")) as Record<
+    string,
+    unknown
+  >;
+const connectGoogleU1 = (remote: RemoteVault, subject?: string) =>
+  remote.integrationConnect("u1", "google", {
+    code: FAKE_GOOGLE_CODE,
+    redirectUri: FAKE_GOOGLE_REDIRECT,
+    ...(subject !== undefined ? { subject } : {}),
+  });
+const noGoogleSecretsIn = (lines: string[]): void => {
+  for (const line of lines)
+    assert.doesNotMatch(
+      line,
+      /SENTINEL|FAKE-|@|example\.test|invalid_grant|invalid_client|(?<![A-Za-z0-9])u1(?![A-Za-z0-9])/,
+      line,
+    );
+};
+
+async function googleVault(dir: string) {
+  return vault(dir, {
+    integrationClients: {
+      atlassian: FAKE_CLIENT,
+      slack: FAKE_SLACK_CLIENT,
+      google: FAKE_GOOGLE_CLIENT,
+    },
+    atlassianEndpoint: atl.endpoint,
+    slackEndpoint: slack.endpoint,
+    googleEndpoint: google.endpoint,
+  });
+}
+
+/**
+ * A bare `gateway-vault` client on the pinned link that answers each
+ * request's body, or the request error's code.
+ */
+async function rawCodeLink(
+  port: number,
+): Promise<(method: string, json: unknown) => Promise<unknown>> {
+  const socket = await new Promise<tls.TLSSocket>((resolve, reject) => {
+    const dialed = tls.connect({
+      host: "127.0.0.1",
+      port,
+      key: edgeId.keyPem,
+      cert: edgeId.certPem,
+      ca: vaultId.certPem,
+      rejectUnauthorized: false,
+    });
+    dialed.once("secureConnect", () => resolve(dialed));
+    dialed.once("error", reject);
+  });
+  const connection = new WorkerConnection(socketEndpoint(socket), {
+    handshake: { role: "worker", workerId: "pandeck-gateway-edge" },
+    protocol: GATEWAY_VAULT_PROTOCOL,
+    handlers: {
+      [VAULT_METHODS.report]: () => Promise.resolve(vaultMessage({})),
+    },
+    limits: VAULT_LIMITS,
+  });
+  open.push({ close: () => connection.end("test done") });
+  await connection.request(VAULT_METHODS.hello, vaultMessage({}));
+  return (method, json) =>
+    connection.request(method, vaultMessage(json)).then(
+      (payload) => vaultBody(payload),
+      (err: unknown) =>
+        err instanceof WorkerRequestError ? err.code : "no request error",
+    );
+}
+
+test("Google over the link: connect seals a record without the access token; get refreshes keeping the refresh token; rejected keeps the record; clear deletes", async () => {
+  const { dir } = sealingDir();
+  const v = await googleVault(dir);
+  const remote = await link(v.port);
+  assert.deepEqual(await connectGoogleU1(remote, FAKE_GOOGLE_SUB), {
+    ok: false,
+    locked: true,
+  });
+  assert.equal(google.seen.length, 0, "a locked vault calls nobody");
+  await unlock(v.control);
+  google.expiresInS = 60;
+  assert.deepEqual(await connectGoogleU1(remote, FAKE_GOOGLE_SUB), {
+    ok: true,
+    email: FAKE_GOOGLE_EMAIL,
+    scope: FAKE_GOOGLE_SCOPE,
+  });
+  assert.ok(existsSync(googleSealedOf(dir)));
+  assert.doesNotMatch(readFileSync(googleSealedOf(dir), "utf8"), /SENTINEL/);
+  const exchanged = google.issuedRefresh.at(-1);
+  assert.deepEqual(googleStored(dir), {
+    kind: "google-oauth",
+    v: 1,
+    subject: FAKE_GOOGLE_SUB,
+    email: FAKE_GOOGLE_EMAIL,
+    refreshToken: exchanged,
+    scope: FAKE_GOOGLE_SCOPE,
+  });
+  assert.doesNotMatch(
+    readFileSync(googlePlaintextOf(dir), "utf8"),
+    /ACCESS|accessToken/,
+  );
+  // Due within the margin: the get refreshes, and the view crosses the link.
+  google.expiresInS = 3599;
+  const record = await remote.integrationGet("u1", "google");
+  assert.equal(record.ok, true, JSON.stringify(record));
+  const view = JSON.parse((record as { credential: string }).credential) as {
+    accessToken: string;
+  };
+  assert.deepEqual(Object.keys(view), [
+    "kind",
+    "subject",
+    "email",
+    "scope",
+    "accessToken",
+    "expiresAt",
+  ]);
+  assert.equal(view.accessToken, google.issuedAccess.at(-1));
+  assert.doesNotMatch(JSON.stringify(record), /REFRESH/);
+  assert.deepEqual(google.refreshesSent(), [exchanged]);
+  assert.equal(googleStored(dir).refreshToken, exchanged, "no rotation");
+  assert.ok(existsSync(googleSealedOf(dir)));
+  // Expired again, then Google says the grant is dead: rejected, kept.
+  google.token = googleJson(400, { error: "invalid_grant" });
+  const restarted = await googleVault(dir);
+  await unlock(restarted.control);
+  const second = await link(restarted.port);
+  assert.deepEqual(await second.integrationGet("u1", "google"), {
+    ok: false,
+    rejected: true,
+  });
+  assert.ok(existsSync(googlePlaintextOf(dir)), "kept until connect or clear");
+  assert.deepEqual(await second.integrationClear("u1", "google"), { ok: true });
+  assert.equal(existsSync(googlePlaintextOf(dir)), false);
+  assert.equal(existsSync(googleSealedOf(dir)), false);
+  assert.deepEqual(await second.integrationGet("u1", "google"), {
+    ok: false,
+    absent: true,
+  });
+  noGoogleSecretsIn([...v.lines, ...restarted.lines]);
+});
+
+test("Google over the link: another account stores nothing; malformed connect params and a put are invalid_params before any effect", async () => {
+  const { dir } = sealingDir();
+  const v = await googleVault(dir);
+  const remote = await link(v.port);
+  await unlock(v.control);
+  assert.deepEqual(
+    await connectGoogleU1(remote, "FAKE-GOOGLE-SUB-SENTINEL-OTHER"),
+    { ok: false, account: "mismatch" },
+  );
+  assert.equal(existsSync(googlePlaintextOf(dir)), false);
+  assert.deepEqual(await remote.integrationPut("u1", "google", CREDENTIAL), {
+    ok: false,
+    unavailable: true,
+  });
+  // One edge at a time: the remote's redial would replace the raw link.
+  remote.close();
+  const raw = await rawCodeLink(v.port);
+  const connect = {
+    userId: "u1",
+    integration: "google",
+    code: FAKE_GOOGLE_CODE,
+    redirectUri: FAKE_GOOGLE_REDIRECT,
+  };
+  google.reset();
+  const called = slack.seen.length + atl.seen.length;
+  for (const body of [
+    { ...connect, subject: "" },
+    { ...connect, subject: 7 },
+    { ...connect, subject: "has space" },
+    { ...connect, subject: "s".repeat(256) },
+    { ...connect, subject: null },
+    // Each preset only with its own integration.
+    { ...connect, site: FAKE_SITE },
+    { ...connect, team: FAKE_TEAM_ID },
+    { ...connect, integration: "slack", subject: FAKE_GOOGLE_SUB },
+    { ...connect, integration: "atlassian", subject: FAKE_GOOGLE_SUB },
+    { ...connect, integration: "github", subject: FAKE_GOOGLE_SUB },
+    { ...connect, code: undefined },
+    { ...connect, code: "has space" },
+    {
+      ...connect,
+      redirectUri: "http://gateway.example.test/auth/google/callback",
+    },
+    { ...connect, userId: "not a user" },
+  ])
+    assert.equal(
+      await raw(VAULT_METHODS.integrationConnect, body),
+      VAULT_INVALID_PARAMS,
+      JSON.stringify(body),
+    );
+  assert.equal(
+    await raw(VAULT_METHODS.integrationPut, {
+      userId: "u1",
+      integration: "google",
+      credential: CREDENTIAL,
+    }),
+    VAULT_INVALID_PARAMS,
+  );
+  assert.equal(google.seen.length, 0, "Google never called");
+  assert.equal(slack.seen.length + atl.seen.length, called);
+  assert.equal(existsSync(join(dir, "accounts", GOOGLE_DIR_ID)), false);
+  // A well-formed one still connects on the same link.
+  assert.deepEqual(
+    await raw(VAULT_METHODS.integrationConnect, {
+      ...connect,
+      subject: FAKE_GOOGLE_SUB,
+    }),
+    {
+      connect: { ok: true, email: FAKE_GOOGLE_EMAIL, scope: FAKE_GOOGLE_SCOPE },
+    },
+  );
+  noGoogleSecretsIn(v.lines);
+});
+
+test("a Google connect without the vault's Google client answers notConfigured and calls nobody", async () => {
+  const { dir } = sealingDir();
+  const v = await bothVault(dir);
+  const remote = await link(v.port);
+  await unlock(v.control);
+  assert.deepEqual(await connectGoogleU1(remote, FAKE_GOOGLE_SUB), {
+    ok: false,
+    notConfigured: true,
+  });
+  assert.equal(google.seen.length, 0);
+});
+
+test("Google connect answers decode: an address and scopes, a mismatch or a shared failure; any other shape is unavailable", async () => {
+  const answers: [unknown, unknown][] = [
+    [
+      { ok: true, email: FAKE_GOOGLE_EMAIL, scope: FAKE_GOOGLE_SCOPE },
+      { ok: true, email: FAKE_GOOGLE_EMAIL, scope: FAKE_GOOGLE_SCOPE },
+    ],
+    [
+      { ok: true, email: FAKE_GOOGLE_EMAIL, scope: "" },
+      { ok: true, email: FAKE_GOOGLE_EMAIL, scope: "" },
+    ],
+    [
+      { ok: false, account: "mismatch" },
+      { ok: false, account: "mismatch" },
+    ],
+    [
+      { ok: false, rejected: true },
+      { ok: false, rejected: true },
+    ],
+    [
+      { ok: false, unreachable: true },
+      { ok: false, unreachable: true },
+    ],
+    [
+      { ok: false, notConfigured: true },
+      { ok: false, notConfigured: true },
+    ],
+    [
+      { ok: false, locked: true },
+      { ok: false, locked: true },
+    ],
+    [
+      { ok: true, email: "no-at-sign", scope: FAKE_GOOGLE_SCOPE },
+      { ok: false, unavailable: true },
+    ],
+    [
+      { ok: true, email: FAKE_GOOGLE_EMAIL },
+      { ok: false, unavailable: true },
+    ],
+    [
+      { ok: true, email: FAKE_GOOGLE_EMAIL, scope: "s".repeat(2049) },
+      { ok: false, unavailable: true },
+    ],
+    [
+      { ok: true, scope: FAKE_GOOGLE_SCOPE },
+      { ok: false, unavailable: true },
+    ],
+    [
+      { ok: false, account: "other" },
+      { ok: false, unavailable: true },
+    ],
+    [
+      { ok: false, team: "mismatch" },
+      { ok: false, unavailable: true },
+    ],
+    [
+      { ok: true, login: "fake-user" },
+      { ok: false, unavailable: true },
+    ],
+    ["ok", { ok: false, unavailable: true }],
+  ];
+  const held = await holdingVault(answers.map(([answer]) => answer));
+  const remote = await link(held.port);
+  for (const [answer, decoded] of answers)
+    assert.deepEqual(
+      await connectGoogleU1(remote, FAKE_GOOGLE_SUB),
+      decoded,
+      JSON.stringify(answer),
+    );
+});
+
+test("a 1.5 edge links to an older vault: Google answers unavailable, never absent; the link stays up", async () => {
+  const old = await vault12();
+  const remote = await link(old.port);
+  assert.deepEqual(await remote.integrationGet("u1", "google"), {
+    ok: false,
+    unavailable: true,
+  });
+  assert.deepEqual(await remote.integrationClear("u1", "google"), {
+    ok: false,
+    unavailable: true,
+  });
+  assert.deepEqual(await connectGoogleU1(remote, FAKE_GOOGLE_SUB), {
+    ok: false,
+    unavailable: true,
+  });
+  assert.deepEqual(await remote.integrationGet("u1", "slack"), {
+    ok: true,
+    credential: '{"which":"slack"}',
+  });
+  assert.ok(remote.connected(), "the link stays up");
+});
+
 test("github.token over the link: locked, then a proven read token; invalid is never sent; denied and absent cross", async () => {
   const { dir } = sealingDir();
   const v = await githubVault(dir);
@@ -1663,7 +2010,7 @@ const patSealedOf = (dir: string): string =>
   join(dir, "sealed", PAT_DIR_ID, `${INTEGRATION_FILE}.sealed`);
 
 test("github-pat over the link: locked until unlock; put, get and clear verbatim, sealed; apart from the GitHub connection", async () => {
-  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.4");
+  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.5");
   assert.notEqual(PAT_DIR_ID, GH_DIR_ID);
   const { dir } = sealingDir();
   const v = await githubVault(dir);

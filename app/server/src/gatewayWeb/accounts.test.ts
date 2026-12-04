@@ -264,6 +264,9 @@ async function startUi(fake = fakeAccounts()) {
       githubPatStatus: () => Promise.reject(new Error("unused")),
       setGithubPat: () => Promise.reject(new Error("unused")),
       clearGithubPat: () => Promise.reject(new Error("unused")),
+      googleStatus: () => Promise.reject(new Error("unused")),
+      connectGoogle: () => Promise.reject(new Error("unused")),
+      clearGoogle: () => Promise.reject(new Error("unused")),
     },
     requests: { since: () => ({ epoch: "", requests: [] }) },
     clients: {

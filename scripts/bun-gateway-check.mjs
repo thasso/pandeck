@@ -1319,7 +1319,23 @@ export async function checkEdgeEntry(runtimeRoot) {
       ),
     ];
     assert(assets.length > 0, "gateway.html references no asset.");
-    for (const asset of assets) {
+    // The lazy sections' chunks (Task-1573) are named only by the entry
+    // script: every packaged asset must be served, not just the page's.
+    const packagedAssets = readdirSync(
+      join(runtimeRoot, "gateway-web", "assets"),
+    ).map((name) => `/assets/${name}`);
+    for (const asset of assets)
+      assert(
+        packagedAssets.includes(asset),
+        `${asset} is referenced but not packaged.`,
+      );
+    assert(
+      packagedAssets.some((asset) =>
+        /^\/assets\/Gateway[A-Za-z]+-.*\.js$/.test(asset),
+      ),
+      "The package has no lazy gateway section chunk.",
+    );
+    for (const asset of packagedAssets) {
       const served = await ui(asset);
       assert(
         served.status === 200 &&

@@ -3701,6 +3701,42 @@ eleven GitHub read tools (Task-1449, below), and one Jira write tool,
   `github-pat` request to a vault older than 1.4 (it reads the peer's version
   from the link's handshake): a get answers `absent`, a put or clear
   `unavailable`.
+- **Google OAuth records** (Task-1573, Task-1458 plan v02 PR1). The vault holds
+  a user's offline Google grant (`gateway/vaultGoogle.ts`), started only by
+  "Connect Google" on the gateway's page ("Google connection" under "The
+  gateway's sign-in and UI"). Connect posts the code, the redirect URI and the
+  client (in the form body) to `https://oauth2.googleapis.com/token`, then calls
+  `GET https://openidconnect.googleapis.com/v1/userinfo` with the new access
+  token as Bearer; both through `vaultHttps.ts` (fixed host, no redirect
+  followed, 8 s each). The token endpoint classifies: a 2xx JSON object is ok;
+  HTTP 400 with `error: "invalid_grant"` is `rejected` (the code or refresh
+  token is dead); any other 4xx is the OAuth client refused (`rejected` at
+  connect, `unavailable` at refresh, logged "Google refused the OAuth client":
+  the operator's problem); 3xx, 429, 5xx, a network error, the deadline or an
+  unreadable body are `unreachable` at connect and `unavailable` at refresh.
+  Userinfo: a 2xx JSON object is ok, any 4xx `rejected`, the rest `unreachable`.
+  An ok exchange needs header-safe access and refresh tokens, `expires_in` a
+  positive integer of at most a day, `token_type` Bearer (any case) and a
+  bounded `scope`; no refresh token is `rejected` ("Google granted no refresh
+  token"). Userinfo must answer a `sub`, an `email` and `email_verified: true`.
+  When the connect names a `subject` (the edge's registry user's Google `sub`,
+  only for a user signed in with `https://accounts.google.com`), another `sub`
+  is `account: "mismatch"` ("Google granted another account") and nothing is
+  written. The record is
+  `{kind: "google-oauth", v: 1, subject, email, refreshToken, scope}`, `scope`
+  the space-separated scopes Google GRANTED (the consent screen lets a user
+  leave some out); a get answers the access view
+  `{kind, subject, email, scope, accessToken, expiresAt}` and refreshes by the
+  Atlassian rule (5-minute margin, single-flight, written and sealed before
+  cached or answered). Google does not rotate refresh tokens: a refresh answer
+  without one keeps the stored token, one with a new one stores it, and a
+  `scope` it names replaces the stored one. `invalid_grant` on refresh answers
+  `rejected` and keeps the record ("Google rejected the refresh"); an answer
+  outside the documented shape writes and caches nothing, answers `unavailable`
+  ("Google refresh answer unusable"). The protocol is documented but first
+  observed by the live smoke, so every shape outside it fails closed. Only
+  connect writes a Google record; a put is refused. Nothing revokes the grant at
+  Google: a clear deletes the record only.
 - **Rotation recovery.** Sealing is best-effort, as for every vault writer: the
   rename can succeed while the seal fails (logged, the sweep retries), or the
   vault can die between the two. The rotated record then exists only in the
@@ -3712,10 +3748,11 @@ eleven GitHub read tools (Task-1449, below), and one Jira write tool,
   the next get's refresh may still succeed with the stored token, after it Slack
   refuses it and the user reconnects; it never counts as a success. GitHub
   refuses a spent refresh token at once (S1a), so a lost GitHub seal means a
-  reconnect.
+  reconnect. Google does not rotate: a lost seal loses only a fresher access
+  token.
 - **OAuth client config.** A remote vault reads its OAuth clients from
   `--integrations-config <file>` (`gateway/integrationClients.ts`), a regular
-  0600 JSON file keyed by provider, `atlassian` and `slack`, each
+  0600 JSON file keyed by provider, `atlassian`, `slack` and `google`, each
   `{"clientId": "…", "clientSecret": "…"}`: both printable non-empty strings,
   other provider keys ignored, refusals fixed (naming the provider) and holding
   no value from the file. `github` is the GitHub App:
@@ -3723,17 +3760,18 @@ eleven GitHub read tools (Task-1449, below), and one Jira write tool,
   the key file (relative to the config file's directory) a regular 0600 file of
   at most 16 KiB holding an RSA private key. Without a provider's client its
   connect answers `notConfigured`. The edge's UI config may carry
-  `atlassian.clientId` and `atlassian.clientSecret`, and `slack.clientId` and
-  `slack.clientSecret`, each checked alone; what they do depends on where the
-  vault runs, per provider (`gatewayEdge.ts` `integrationClientFor`): with the
-  vault in the edge's process both or neither (half a client refuses the start
-  with a fixed text before anything listens) and the pair goes to that vault;
-  with a remote vault the edge keeps only the id, for the page's sign-in link,
-  never passes or uses a secret, and logs one fixed line per provider at start
-  while the file still holds one. For GitHub the edge's UI config carries only
-  `github.clientId` (any other key refuses it), for the page's connect link; the
-  App's secret and key live only in the vault's `--integrations-config`, so an
-  in-process dev vault has no GitHub App and its connect is `not_configured`.
+  `atlassian.clientId` and `atlassian.clientSecret`, `slack.clientId` and
+  `slack.clientSecret`, and `google.clientId` and `google.clientSecret`, each
+  checked alone; what they do depends on where the vault runs, per provider
+  (`gatewayEdge.ts` `integrationClientFor`): with the vault in the edge's
+  process both or neither (half a client refuses the start with a fixed text
+  before anything listens) and the pair goes to that vault; with a remote vault
+  the edge keeps only the id, for the page's sign-in link, never passes or uses
+  a secret, and logs one fixed line per provider at start while the file still
+  holds one. For GitHub the edge's UI config carries only `github.clientId` (any
+  other key refuses it), for the page's connect link; the App's secret and key
+  live only in the vault's `--integrations-config`, so an in-process dev vault
+  has no GitHub App and its connect is `not_configured`.
 - **Bearer destinations.** On an OAuth view the tools call Jira with
   `Authorization: Bearer` at `https://api.atlassian.com/ex/jira/<cloudId>`
   (`atlassian/atlassianFetch.ts`), and Confluence at
@@ -4449,19 +4487,27 @@ The page is `app/web/gateway.html`, its own React entry, built by
 both bundles); under a top bar with the signed-in email and Sign out it shows
 the user's Claude and ChatGPT accounts, Jira credential, Slack connection (where
 the config offers "Sign in with Slack"), GitHub connection (where it offers
-"Connect GitHub") and clients, and reaches only its own origin with its session
-cookie. `pnpm --filter @assistant/web dev:gateway` serves the page on port 5180
-over a dev-only fake `/api` and `/auth` (`app/web/gatewayDevApi.ts`, in-memory
-sample data, never in a build; the default shows a deployment that signs in with
+"Connect GitHub"), Google connection (where it offers "Connect Google") and
+clients, and reaches only its own origin with its session cookie. The Jira,
+Slack, GitHub and Google sections are lazy chunks of their own (Task-1573), so
+every chunk stays under the 500 kB budget; they are ordinary `assets/` files the
+entry script loads from the same origin, under the page's CSP. If one of them
+fails to load, the page shows an error with a Reload action where the sections
+would be, and keeps its header, sign-out, accounts, clients and requests.
+`pnpm --filter @assistant/web dev:gateway` serves the page on port 5180 over a
+dev-only fake `/api` and `/auth` (`app/web/gatewayDevApi.ts`, in-memory sample
+data, never in a build; the default shows a deployment that signs in with
 Atlassian: the plugin also serves its own `src/gateway/navigate.ts`, so "Sign in
 with Atlassian" goes to the dev `/auth/atlassian/callback` instead of Atlassian
 and finishes a fake sign-in without leaving localhost, "Sign in with Slack"
-likewise goes to the dev `/auth/slack/callback` and "Connect GitHub" to the dev
-`/auth/github/callback`, whose fake check answers `integration_denied` for
-`castlabs/pandeck-gateway-s1-noapp` and read access for any other repository,
-`GATEWAY_DEV_GENERIC=1` shows the generic gateway with the token form and no
-preset, `GATEWAY_DEV_NO_SLACK=1` a gateway that does not offer Slack and
-`GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub).
+likewise goes to the dev `/auth/slack/callback`, "Connect Google" to the dev
+`/auth/google/callback` (a fake grant of Drive and Calendar only) and "Connect
+GitHub" to the dev `/auth/github/callback`, whose fake check answers
+`integration_denied` for `castlabs/pandeck-gateway-s1-noapp` and read access for
+any other repository, `GATEWAY_DEV_GENERIC=1` shows the generic gateway with the
+token form and no preset, `GATEWAY_DEV_NO_SLACK=1` a gateway that does not offer
+Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub and
+`GATEWAY_DEV_NO_GOOGLE=1` one that does not offer Google).
 
 - **Config.** One JSON file, refused unless mode 0600 (no group or other bits),
   so the client secret stays out of argv. Every refusal is a fixed message
@@ -4555,6 +4601,22 @@ preset, `GATEWAY_DEV_NO_SLACK=1` a gateway that does not offer Slack and
   false") lets users store a GitHub personal access token ("GitHub personal
   access token" below); it is read once at edge start and needs a sealing vault.
   An optional
+  `"google": {"clientId": "<Google OAuth client id>", "clientSecret"?: "…", "scopes"?: […]}`
+  (Task-1573) turns on "Connect Google" with `clientId` ("Google connection"
+  below); without `clientId` nothing Google shows. It is a second, separate
+  grant: the page's own sign-in keeps `oidc.*` and `scope=openid email`.
+  `clientSecret` follows the vault's topology as Atlassian's and Slack's do
+  ("OAuth client config" under Credentials). `scopes` overrides the scopes asked
+  for: at most 64 entries, each 1-128 printable characters without spaces,
+  duplicates dropped, `openid` and `email` always added when missing (so `[]`
+  asks for those two only), refused with a fixed text naming only the field.
+  Without it the gateway asks for `openid`, `email`, `profile`,
+  `https://www.googleapis.com/auth/calendar.readonly`,
+  `https://www.googleapis.com/auth/drive.readonly`,
+  `https://www.googleapis.com/auth/gmail.modify` and
+  `https://www.googleapis.com/auth/meetings.space.readonly`, in that order. The
+  Google client needs the redirect URI `<publicOrigin>/auth/google/callback` and
+  every scope asked for on its consent screen. An optional
   `"coder": {"googleClientId": "<Coder's Google client id>", "automaticApproval": true}`
   (Task-1410 PR2) turns on zero-click enrollment ("Zero-click enrollment" under
   Client mode): `googleClientId` is the OAuth client Coder signs its users in
@@ -4875,6 +4937,57 @@ preset, `GATEWAY_DEV_NO_SLACK=1` a gateway that does not offer Slack and
     with Check, Replace and Remove (asking first), and a fixed text per problem
     and refusal.
 
+  - **Google connection** (Task-1573), the same flow with its own pending table,
+    cookie and codes, so no other provider's state completes a Google callback
+    or the other way round. `GET /api/integrations/google` →
+    `{offered, connected, email?, granted?, problem?}`: `offered` is whether the
+    config names `google.clientId` (if not, the answer is
+    `{offered: false, connected: false}` without a vault call, and every other
+    Google route is `404`); `problem` one of `vault_locked`,
+    `vault_unavailable`, `invalid` (the vault's view did not decode), `rejected`
+    (Google refused the vault's refresh). `email` is the connected account's
+    address as the vault holds it, answered only when it passes
+    `isGatewayUiDisplayText`. `granted` lists the areas the record's GRANTED
+    scope covers (`gatewayUiGoogleAreas`, never the requested list), in the
+    order `gmail` (`gmail.modify` or `gmail.readonly`), `drive`
+    (`drive.readonly`), `calendar` (`calendar.readonly`) and `meet`
+    (`meetings.space.readonly`), each the full
+    `https://www.googleapis.com/auth/…` name; any other scope counts for none.
+    The scope string itself and every token stay on the edge. Reading the status
+    may refresh the token in the vault. `POST /api/integrations/google/clear` →
+    204 (log line `ui integration google: cleared user=<id>`), refused as the
+    Atlassian clear. It deletes only the vault's record and revokes nothing: the
+    grant stays under the user's Google account until they remove it there,
+    which the page's Disconnect dialog says.
+    `POST /api/integrations/google/connect {}` → `{authorizeUrl}`, Google's
+    `https://accounts.google.com/o/oauth2/v2/auth` with `client_id`,
+    `redirect_uri=<publicOrigin>/auth/google/callback`, `response_type=code`,
+    `scope` (the scopes space-joined), `access_type=offline`, `prompt=consent`
+    (so Google hands the vault a refresh token on every connect),
+    `include_granted_scopes=true`, a fresh `state` and, only for a user signed
+    in to the page with issuer `https://accounts.google.com`, `login_hint` set
+    to their Google `sub` (never an email); the cookie is `__Host-pgw_google`,
+    the table, bounds and state rule as Atlassian's. `GET /auth/google/callback`
+    checks as Atlassian's does, then hands the code and the same redirect URI to
+    the vault's connect (`UserOperations.connectGoogle`), which adds the
+    registry user's Google `sub` as `subject` only when that user signed in with
+    Google's issuer; nothing in the request can name a subject. It answers
+    `303 /` on success, else `303 /?google=<code>` with `code` one of
+    `account_mismatch` (the grant is for another Google account than the page's
+    sign-in), `not_configured` (the vault has no Google client), `unavailable`
+    (Google unreachable, the vault locked or unavailable; the result is unknown,
+    since a connect the edge stopped waiting for may still finish in the vault
+    and store its record, so the page asks the user to reload and check the
+    status), `signed_out`, `expired`, `failed` (Google or the vault refused it,
+    a busy record, anything else) or `denied`. Log lines are
+    `ui google connect: started|ok user=<id>`, `refused, busy user=<id>` and
+    `failed (<code>|state)[ user=<id>]`; no email, scope, Google text, code or
+    state. The page reads `?google=` once, independently of the other codes, and
+    shows it in the Google section (signed out, only `signed_out`, on the
+    sign-in card); a connected record reads "Connected as <email>" or "Connected
+    as your Google account" with "Granted: …" and, for a partial grant, "Not
+    granted: …. Connect again to grant them.", and Disconnect asks first.
+
   - `GET /api/clients` → `{clients: [{id, label, createdAt, mcpToken}]}`, the
     user's clients that are not revoked, `mcpToken` a boolean.
     `POST /api/clients/code {label}` → `{code, validForSeconds: 900}`;
@@ -4945,16 +5058,16 @@ preset, `GATEWAY_DEV_NO_SLACK=1` a gateway that does not offer Slack and
   `ui clients: client <id> revoked user=<id>`,
   `ui clients: client <id> mcp token minted|revoked user=<id>` and
   `ui integration atlassian: set|cleared user=<id>`,
-  `ui integration slack: cleared user=<id>`,
+  `ui integration slack|github|google: cleared user=<id>`,
   `ui enrollments: request approved|denied user=<id>`,
   `ui enrollments: refused, budget spent|miss cap reached user=<id>` and
   `ui enrollments: miss cap reached`, and the sign-ins'
-  `ui atlassian|slack connect: …` lines above, beside the login manager's own
-  `login <id> (account <id>): <state>`; never an email, code, state, nonce,
-  verifier, token, cookie, secret, query, pasted code, login URL, workspace name
-  or output. Provider error text is never echoed. A reverse proxy in front of
-  the page should not log query strings under `/auth/`: the callbacks carry
-  one-use authorization codes and states there.
+  `ui atlassian|slack|github|google connect: …` lines above, beside the login
+  manager's own `login <id> (account <id>): <state>`; never an email, code,
+  state, nonce, verifier, token, cookie, secret, query, pasted code, login URL,
+  workspace name, Google scope or output. Provider error text is never echoed. A
+  reverse proxy in front of the page should not log query strings under
+  `/auth/`: the callbacks carry one-use authorization codes and states there.
 - **Packaged entry (Task-1401).** Both edge entries start the UI through
   `gatewayEdge.ts`, with a `GatewayWebUsers` adapter over the running gateway's
   own `ClientRegistry` and `GatewayWebAccounts`, `GatewayWebIntegrations` and
@@ -4967,12 +5080,12 @@ The vault can run as its own process on another machine (Task-1394, M20), so the
 edge holds no refresh token. Renewal, the token files, the writer lane and the
 login runs then execute in the vault process (`gateway/vaultServer.ts`); the
 edge reaches it through `gateway/remoteVault.ts`, a `VaultPort` over
-**`gateway-vault/1.4`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and an
-edge whose vault lacks `integrations.connect` (1.1), Slack (1.2) or GitHub (1.3)
-gets `unavailable` for it, so upgrade the vault first; for a vault without
-`github-pat` (1.4) the edge sends nothing and a get answers `absent`).
-`startGateway`'s `vault` option selects it; without it the vault runs in the
-edge's process, as the server's local gateway does.
+**`gateway-vault/1.5`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and an
+edge whose vault lacks `integrations.connect` (1.1), Slack (1.2), GitHub (1.3)
+or Google (1.5) gets `unavailable` for it, so upgrade the vault first; for a
+vault without `github-pat` (1.4) the edge sends nothing and a get answers
+`absent`). `startGateway`'s `vault` option selects it; without it the vault runs
+in the edge's process, as the server's local gateway does.
 
 - **Link.** Worker-protocol framing over mutual TLS. Each side has its own key
   and self-signed certificate and trusts exactly the other's, inside its dates,
@@ -4994,21 +5107,24 @@ edge's process, as the server's local gateway does.
   `logins.start`, `logins.input`, `logins.cancel`, and `integrations.put`,
   `integrations.get` and `integrations.clear` (a user's integration credential
   under `integration` `atlassian` or, 1.2, `slack` or, 1.3, `github` or, 1.4,
-  `github-pat`, at most 16 KiB; an API token or personal access token record
-  stays opaque, an OAuth record answers its access view or `rejected`; a put for
-  `slack` or `github` is refused, since only a connect writes those records, and
-  a `github-pat` put on a vault that does not seal is `vault_unsealed`),
-  `github.token` (1.3, `{userId, owner, repo}` and nothing else, answering a
-  read installation token, `denied`, `absent`, `rejected`, `locked` or
-  `unavailable`), and `integrations.connect` (1.1, `slack` 1.2, `github` 1.3:
-  `{userId, integration, code, redirectUri, site?, team?}`, the code at most
-  8,192 characters, the redirect at most 2,048 and an `https:` URL, `site` only
-  with `atlassian` and `team` (a Slack team id) only with `slack`, anything else
-  refused before any effect; Atlassian answers `{ok, site, cloudId}` or
+  `github-pat` or, 1.5, `google`, at most 16 KiB; an API token or personal
+  access token record stays opaque, an OAuth record answers its access view or
+  `rejected`; a put for `slack`, `github` or `google` is refused, since only a
+  connect writes those records, and a `github-pat` put on a vault that does not
+  seal is `vault_unsealed`), `github.token` (1.3, `{userId, owner, repo}` and
+  nothing else, answering a read installation token, `denied`, `absent`,
+  `rejected`, `locked` or `unavailable`), and `integrations.connect` (1.1,
+  `slack` 1.2, `github` 1.3, `google` 1.5:
+  `{userId, integration, code, redirectUri, site?, team?, subject?}`, the code
+  at most 8,192 characters, the redirect at most 2,048 and an `https:` URL,
+  `site` only with `atlassian`, `team` (a Slack team id) only with `slack` and
+  `subject` (a Google `sub`) only with `google`, anything else refused before
+  any effect; Atlassian answers `{ok, site, cloudId}` or
   `site: missing|ambiguous`, Slack `{ok, teamId, teamName?}` or
-  `team: mismatch`, GitHub `{ok, login}`, all also `rejected`, `unreachable`,
-  `notConfigured`, `locked`, `unavailable`; the edge decodes each integration's
-  answer on its own, and any other shape is `unavailable`). Vault to edge:
+  `team: mismatch`, GitHub `{ok, login}`, Google `{ok, email, scope}` or
+  `account: mismatch`, all also `rejected`, `unreachable`, `notConfigured`,
+  `locked`, `unavailable`; the edge decodes each integration's answer on its
+  own, and any other shape is `unavailable`). Vault to edge:
   `credential.report`, `logins.event`, `logins.done` (a failure code, never
   driver text) and `logins.commit`.
 - **Rules.** The vault answers an access token and headers only, never a refresh
@@ -5032,7 +5148,7 @@ edge's process, as the server's local gateway does.
   told. A login needs the link. No access token is cached on the edge: one round
   trip per forwarded request. Every integration call is bounded: a put or clear
   at 10 s, a get at 20 s (it may wait for a refresh, at most 8 s plus its lane),
-  a connect at 30 s (two 8 s Atlassian or Slack calls plus its lane), a
+  a connect at 30 s (two 8 s Atlassian, Slack or Google calls plus its lane), a
   `github.token` at 30 s (25 s in the vault); a get, a connect and a
   `github.token` also by the caller's signal. No link, the deadline, the abort
   or any request error answers `unavailable`, and a late reply settles a promise

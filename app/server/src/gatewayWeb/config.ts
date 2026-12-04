@@ -57,6 +57,12 @@ export interface GatewayWebConfig {
    * `github-pat` record is read. Read once at edge start.
    */
   githubPersonalTokens?: boolean;
+  /**
+   * "Connect Google" (Task-1573): the Google OAuth client and the scopes the
+   * connect asks for. Absent, or without `clientId`, the page offers no
+   * Google. The page's own sign-in (`oidc`) is unchanged by it.
+   */
+  google?: GooglePreset;
 }
 
 interface GithubPreset {
@@ -168,6 +174,40 @@ export function requestedAtlassianScopes(ui?: GatewayWebConfig): string[] {
 
 const SCOPE = /^[\x21-\x7e]{1,128}$/;
 const MAX_SCOPES = 64;
+
+export interface GooglePreset {
+  /**
+   * The Google OAuth client, each checked alone like Slack's: whether the
+   * pair is needed depends on the vault's topology (`gatewayEdge.ts`).
+   * Neither reaches the page. `clientId` turns "Connect Google" on.
+   */
+  clientId?: string;
+  clientSecret?: string;
+  /**
+   * The scopes "Connect Google" asks for: the configured list or
+   * `DEFAULT_GOOGLE_SCOPES`, always with `openid` and `email`, which the
+   * vault's identity check needs.
+   */
+  scopes: string[];
+}
+
+/**
+ * Asked for when the file names no `google.scopes` (Task-1573, D-S1): the
+ * account's identity, and what Pandeck's Google tools read (Calendar, Drive,
+ * Meet) plus Gmail's read and archive. No Docs scope.
+ */
+const DEFAULT_GOOGLE_SCOPES: readonly string[] = [
+  "openid",
+  "email",
+  "profile",
+  "https://www.googleapis.com/auth/calendar.readonly",
+  "https://www.googleapis.com/auth/drive.readonly",
+  "https://www.googleapis.com/auth/gmail.modify",
+  "https://www.googleapis.com/auth/meetings.space.readonly",
+];
+
+/** What the vault's identity check needs of every Google grant. */
+const GOOGLE_IDENTITY_SCOPES = ["openid", "email"] as const;
 
 /**
  * Asked for when the file names no `slack.userScopes`: what Pandeck's Slack
@@ -398,6 +438,44 @@ function githubPreset(value: unknown): GithubPreset | undefined {
   return { clientId: text(raw.clientId, "github.clientId") };
 }
 
+/**
+ * `google.scopes`: up to 64 printable-ASCII strings without spaces, case
+ * kept, duplicates dropped, `openid` and `email` put first when missing. The
+ * refusal names the field only, never an entry.
+ */
+function googleScopes(value: unknown): string[] {
+  if (value === undefined) return [...DEFAULT_GOOGLE_SCOPES];
+  if (
+    !Array.isArray(value) ||
+    value.length > MAX_SCOPES ||
+    value.some((v) => typeof v !== "string" || !SCOPE.test(v))
+  )
+    refuse(
+      `google.scopes must be a list of at most ${MAX_SCOPES} scopes, each 1-128 printable characters without spaces`,
+    );
+  const scopes = [...new Set(value as string[])];
+  return [
+    ...GOOGLE_IDENTITY_SCOPES.filter((scope) => !scopes.includes(scope)),
+    ...scopes,
+  ];
+}
+
+function googlePreset(value: unknown): GooglePreset | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    refuse("google must be an object");
+  const raw = value as Record<string, unknown>;
+  return {
+    ...(raw.clientId !== undefined
+      ? { clientId: text(raw.clientId, "google.clientId") }
+      : {}),
+    ...(raw.clientSecret !== undefined
+      ? { clientSecret: text(raw.clientSecret, "google.clientSecret") }
+      : {}),
+    scopes: googleScopes(raw.scopes),
+  };
+}
+
 /** Reads and checks the UI config at `file`; throws `GatewayWebConfigError`. */
 export function loadGatewayWebConfig(file: string): GatewayWebConfig {
   let mode: number;
@@ -442,6 +520,7 @@ export function loadGatewayWebConfig(file: string): GatewayWebConfig {
     raw.githubPersonalTokens === undefined ? false : raw.githubPersonalTokens;
   if (typeof githubPersonalTokens !== "boolean")
     refuse("githubPersonalTokens must be true or false");
+  const google = googlePreset(raw.google);
 
   const certPem = pem(raw.certFile, "certFile");
   const keyPem = pem(raw.keyFile, "keyFile");
@@ -463,6 +542,7 @@ export function loadGatewayWebConfig(file: string): GatewayWebConfig {
     ...(coder ? { coder } : {}),
     ...(github ? { github } : {}),
     githubPersonalTokens,
+    ...(google ? { google } : {}),
   };
 }
 

@@ -1,5 +1,5 @@
 /**
- * `gateway-vault/1.4` (plan Task-1394, ADR-0005): what the edge and a vault
+ * `gateway-vault/1.5` (plan Task-1394, ADR-0005): what the edge and a vault
  * running as its own process send each other over the worker protocol's
  * framing, on mutual TLS where each side trusts exactly the other's
  * self-signed certificate. The edge dials (`remoteVault.ts`); the vault
@@ -20,12 +20,13 @@
  *   `integrations.clear {userId, integration}` answer `{}`, or fail with
  *   `VAULT_LOCKED`; `integrations.get {userId, integration}` answers
  *   `{record}`, an `IntegrationRecord`. `integration` is `atlassian`, (1.2)
- *   `slack`, (1.3) `github` or (1.4, Task-1566) `github-pat`. A put credential is opaque JSON, at most
- *   `MAX_INTEGRATION_CREDENTIAL` characters (Task-1397); a put for `slack` or
- *   `github` is refused as invalid, since only a connect writes those
+ *   `slack`, (1.3) `github`, (1.4, Task-1566) `github-pat` or (1.5,
+ *   Task-1573) `google`. A put credential is opaque JSON, at most
+ *   `MAX_INTEGRATION_CREDENTIAL` characters (Task-1397); a put for `slack`,
+ *   `github` or `google` is refused as invalid, since only a connect writes those
  *   records. For an OAuth record the vault answers the access view instead,
  *   or `rejected` once the provider refused its refresh (Task-1411,
- *   Task-1452, Task-1444); from 1.4 GitHub's view also carries
+ *   Task-1452, Task-1444, Task-1573); from 1.4 GitHub's view also carries
  *   `githubUserId`, and `rejected` still carries no identity.
  * - (1.4) A `github-pat` record is the user's GitHub personal access token,
  *   put by the edge and answered verbatim like an Atlassian API token. Only a
@@ -34,11 +35,14 @@
  *   connect, refresh or `github.token`. An edge never sends `github-pat` to
  *   a vault that answered an older version (`vaultSpeaks`).
  * - `integrations.connect {userId, integration, code, redirectUri, site?,
- *   team?}` (1.1; `slack` and `team` 1.2, `github` 1.3) answers `{connect}`, an
- *   `IntegrationConnect` of that integration: the vault exchanges the code
- *   with its own OAuth client, picks the Atlassian site (`site`, only with
- *   `atlassian`) or checks the Slack workspace (`team`, only with `slack`)
- *   and stores the sealed record. Never a refresh token or the client
+ *   team?, subject?}` (1.1; `slack` and `team` 1.2, `github` 1.3, `google`
+ *   and `subject` 1.5) answers `{connect}`, an `IntegrationConnect` of that
+ *   integration: the vault exchanges the code with its own OAuth client,
+ *   picks the Atlassian site (`site`, only with `atlassian`), checks the
+ *   Slack workspace (`team`, only with `slack`) or the Google account
+ *   (`subject`, userinfo's `sub`, only with `google`) and stores the sealed
+ *   record. A Google connect answers `{ok: true, email, scope}`, or
+ *   `{ok: false, account: "mismatch"}` for another account. Never a refresh token or the client
  *   secret. Fails with `VAULT_LOCKED` when locked.
  * - `github.token {userId, owner, repo}` (1.3) answers `{token}`, a
  *   `GithubToken`: a READ installation token for that one repository,
@@ -74,7 +78,7 @@ import type {
 } from "../workerProtocol/connection.ts";
 import type { LeaseProvider } from "./leases.ts";
 
-export const GATEWAY_VAULT_VERSION = "gateway-vault/1.4";
+export const GATEWAY_VAULT_VERSION = "gateway-vault/1.5";
 
 const VAULT_VERSION_RE = /^gateway-vault\/(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 
@@ -180,12 +184,13 @@ const INTEGRATIONS: ReadonlySet<unknown> = new Set([
   "slack",
   "github",
   "github-pat",
+  "google",
 ]);
 
 /** Whether the vault keeps credentials of this integration. */
 export function isIntegration(
   value: unknown,
-): value is "atlassian" | "slack" | "github" | "github-pat" {
+): value is "atlassian" | "slack" | "github" | "github-pat" | "google" {
   return INTEGRATIONS.has(value);
 }
 
@@ -218,6 +223,32 @@ export function isSlackTeamName(value: unknown): value is string {
     value.length > 0 &&
     value.length <= MAX_SLACK_TEAM_NAME_CHARS
   );
+}
+
+const GOOGLE_SUBJECT_RE = /^[\x21-\x7e]{1,255}$/;
+const MAX_GOOGLE_EMAIL_CHARS = 320;
+const GOOGLE_EMAIL_RE = /^[^\s@]+@[^\s@]+$/u;
+const CONTROL_RE = /\p{Cc}/u;
+const MAX_GOOGLE_SCOPE_CHARS = 2_048;
+
+/** A Google account's OIDC subject (`sub`): printable, at most 255. */
+export function isGoogleSubject(value: unknown): value is string {
+  return typeof value === "string" && GOOGLE_SUBJECT_RE.test(value);
+}
+
+/** A Google account's address as userinfo, a record and a connect carry it. */
+export function isGoogleEmail(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= MAX_GOOGLE_EMAIL_CHARS &&
+    GOOGLE_EMAIL_RE.test(value) &&
+    !CONTROL_RE.test(value)
+  );
+}
+
+/** A Google grant's space-separated scopes, bounded; may be empty. */
+export function isGoogleScope(value: unknown): value is string {
+  return typeof value === "string" && value.length <= MAX_GOOGLE_SCOPE_CHARS;
 }
 
 const GITHUB_LOGIN_RE = /^[A-Za-z0-9-]{1,39}$/;

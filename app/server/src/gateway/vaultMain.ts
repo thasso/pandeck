@@ -21,8 +21,9 @@
  * Linux service's runtime directory) on Linux, `<state-dir>/control.sock`
  * elsewhere (`vaultControlSocketPath`), where only unsealed vaults run.
  * `--integrations-config` names a 0600 JSON file of users' OAuth clients,
- * `{"atlassian" | "slack": {"clientId", "clientSecret"}}` plus the GitHub
- * App, `{"github": {"appId", "clientId", "clientSecret", "privateKeyFile"}}`
+ * `{"atlassian" | "slack" | "google": {"clientId", "clientSecret"}}` plus
+ * the GitHub App, `{"github": {"appId", "clientId", "clientSecret",
+ * "privateKeyFile"}}`
  * (`integrationClients.ts`): with a provider's client the vault exchanges its
  * codes and refreshes those records itself, and with the App's key it mints
  * `github.token`'s read installation tokens. A file it refuses stops the

@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { afterAll, test } from "vitest";
 import { FAKE_CLIENT } from "../test/atlassianFake.ts";
 import { FAKE_GITHUB_APP_ID, FAKE_GITHUB_CLIENT } from "../test/githubFake.ts";
+import { FAKE_GOOGLE_CLIENT } from "../test/googleOAuthFake.ts";
 import { FAKE_SLACK_CLIENT } from "../test/slackFake.ts";
 import {
   IntegrationClientsRefusal,
@@ -100,6 +101,71 @@ test("an unusable slack entry refuses with a fixed text naming slack and nothing
       "the integrations config's slack entry needs a non-empty clientId and clientSecret",
     );
     assert.doesNotMatch(message, /fake-|sentinel/);
+  }
+});
+
+test("a google entry loads beside the others as {clientId, clientSecret}; unknown keys are still ignored", () => {
+  const file = configFile(
+    JSON.stringify({
+      atlassian: { clientId: ID, clientSecret: SECRET },
+      slack: FAKE_SLACK_CLIENT,
+      google: { ...FAKE_GOOGLE_CLIENT, redirectUris: ["ignored"] },
+      gitlab: { clientId: "fake-gitlab-id" },
+    }),
+  );
+  assert.deepEqual(loadIntegrationClients(file), {
+    atlassian: { clientId: ID, clientSecret: SECRET },
+    slack: FAKE_SLACK_CLIENT,
+    google: FAKE_GOOGLE_CLIENT,
+  });
+  assert.deepEqual(
+    loadIntegrationClients(
+      configFile(JSON.stringify({ google: FAKE_GOOGLE_CLIENT })),
+    ),
+    { google: FAKE_GOOGLE_CLIENT },
+  );
+  // Absent is "not configured": no client, no refusal.
+  assert.equal(
+    loadIntegrationClients(
+      configFile(JSON.stringify({ slack: FAKE_SLACK_CLIENT })),
+    ).google,
+    undefined,
+  );
+  // Printable ASCII up to 1024 characters.
+  const long = { clientId: "i".repeat(1024), clientSecret: "s".repeat(1024) };
+  assert.deepEqual(
+    loadIntegrationClients(configFile(JSON.stringify({ google: long }))),
+    { google: long },
+  );
+});
+
+test("an unusable google entry refuses the whole file with a fixed text naming google and nothing from it", () => {
+  const { clientId, clientSecret } = FAKE_GOOGLE_CLIENT;
+  for (const google of [
+    { clientId },
+    { clientSecret },
+    { clientId: "", clientSecret },
+    { clientId, clientSecret: "" },
+    { clientId: `${clientId} with spaces`, clientSecret },
+    { clientId, clientSecret: `${clientSecret}\u0007` },
+    { clientId, clientSecret: "s".repeat(1025) },
+    { clientId: 7, clientSecret },
+    clientSecret,
+    null,
+  ]) {
+    const message = refusal(
+      configFile(
+        JSON.stringify({
+          atlassian: { clientId: ID, clientSecret: SECRET },
+          google,
+        }),
+      ),
+    );
+    assert.equal(
+      message,
+      "the integrations config's google entry needs a non-empty clientId and clientSecret",
+    );
+    assert.doesNotMatch(message, /FAKE-|SENTINEL|fake-/);
   }
 });
 

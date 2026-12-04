@@ -48,7 +48,7 @@ import {
   githubPatUser,
   type GithubPatKind,
 } from "./githubPat.ts";
-import { isGithubLogin } from "./vaultMethods.ts";
+import { isGithubLogin, isGoogleEmail, isGoogleScope } from "./vaultMethods.ts";
 import type {
   GithubToken,
   GithubTokenRequest,
@@ -71,6 +71,7 @@ export class UserOperationRefusal extends Error {
       | GithubConnectFailure
       | GithubCheckFailure
       | GithubPatFailure
+      | GoogleConnectFailure
       | "unknown_client"
       | "limit_reached"
       | "unknown_request",
@@ -128,6 +129,14 @@ type SlackConnectFailure =
  * a vault without the GitHub App's client.
  */
 type GithubConnectFailure = "integration_not_configured";
+
+/**
+ * A Google connect's refusals that only the page's callback sees (Task-1573):
+ * the vault's `account: "mismatch"` (another Google account than the user
+ * signs in with), or a vault without Google's OAuth client.
+ */
+type GoogleConnectFailure =
+  "integration_account_mismatch" | "integration_not_configured";
 
 /**
  * The page's repository check's own refusal (Task-1445): GitHub does not
@@ -260,6 +269,25 @@ export type GithubPatStatus =
       problem?: GithubPatProblem;
     };
 
+/** Why a stored Google record is not usable now. */
+type GoogleProblem =
+  "vault_locked" | "vault_unavailable" | "invalid" | "rejected";
+
+/**
+ * The user's Google record (Task-1573): connected with the Google account's
+ * email and the granted scope string as the vault holds them, or not, with
+ * why a stored one cannot be used.
+ */
+export type GoogleStatus =
+  | { connected: true; email: string; scope: string }
+  | { connected: false; problem?: GoogleProblem };
+
+/**
+ * The only issuer whose registry subject is a Google account's `sub`: a
+ * user signed in there binds the Google record to that account.
+ */
+export const GOOGLE_ISSUER = "https://accounts.google.com";
+
 interface UserOperationsDeps {
   vault: Pick<
     VaultPort,
@@ -300,6 +328,7 @@ interface UserOperationsDeps {
     | "clearMcpToken"
     | "enrollmentRequest"
     | "decide"
+    | "user"
   >;
   /**
    * A client was revoked: its connections end and its logins and leases go
@@ -427,6 +456,27 @@ export interface UserOperations {
     token: unknown,
   ): Promise<Extract<GithubPatStatus, { configured: true }>>;
   clearGithubPat(userId: string): Promise<void>;
+  /**
+   * The user's Google record as the vault reads it (a read may refresh it
+   * there): the account's email and granted scope, never a token.
+   */
+  googleStatus(userId: string): Promise<GoogleStatus>;
+  /**
+   * Hands an authorization code from the page's Google callback to the
+   * vault, which exchanges it, reads the account and stores the user's
+   * record; one at a time with the user's Google clear. The account the
+   * vault must find is the registry user's own Google subject, read here,
+   * and only for a user signed in with Google: no request names it.
+   */
+  connectGoogle(
+    userId: string,
+    request: { code: string; redirectUri: string },
+  ): Promise<{ connected: true; email: string; scope: string }>;
+  /**
+   * Deletes the user's Google record in the vault. The grant stays at
+   * Google until the user revokes it there (D-R2).
+   */
+  clearGoogle(userId: string): Promise<void>;
   /** The user's clients that are not revoked. */
   clients(userId: string): UserClient[];
   /**
@@ -529,6 +579,7 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     atlassian: new Set(),
     slack: new Set(),
     github: new Set(),
+    google: new Set(),
   };
   const alone = async <T>(
     integration: OAuthIntegration,
@@ -596,6 +647,32 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
               ? "vault_locked"
               : "vault_unavailable",
     );
+  /** A Google connect's refusal as its fixed code, every outcome named. */
+  const googleConnectRefusal = (
+    outcome: Exclude<IntegrationConnect<"google">, { ok: true }>,
+  ): UserOperationRefusal =>
+    new UserOperationRefusal(
+      "rejected" in outcome
+        ? "integration_rejected"
+        : "unreachable" in outcome
+          ? "integration_unreachable"
+          : "account" in outcome
+            ? "integration_account_mismatch"
+            : "notConfigured" in outcome
+              ? "integration_not_configured"
+              : "locked" in outcome
+                ? "vault_locked"
+                : "vault_unavailable",
+    );
+  /**
+   * The Google subject the vault binds the record to: the registry user's
+   * OIDC subject when Google is its issuer, else none (the connect then
+   * binds whichever account the user grants). Read only here.
+   */
+  const googleSubjectOf = (userId: string): string | undefined => {
+    const oidc = deps.registry.user(userId)?.oidc;
+    return oidc?.issuer === GOOGLE_ISSUER ? oidc.subject : undefined;
+  };
   const wrote = (outcome: IntegrationWrite): void => {
     if (outcome.ok) return;
     throw new UserOperationRefusal(
@@ -977,6 +1054,45 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
         wrote(await deps.vault.integrationClear(userId, "github")),
       );
     },
+    async googleStatus(userId) {
+      const record = await deps.vault.integrationGet(userId, "google", {});
+      if (!record.ok) {
+        if ("absent" in record) return { connected: false };
+        // The vault's refresh was refused: connect Google again.
+        if ("rejected" in record)
+          return { connected: false, problem: "rejected" };
+        return {
+          connected: false,
+          problem: "locked" in record ? "vault_locked" : "vault_unavailable",
+        };
+      }
+      // Only the email and scope leave this function; the token is dropped.
+      const account = googleViewAccount(record.credential);
+      return account === undefined
+        ? { connected: false, problem: "invalid" }
+        : { connected: true, ...account };
+    },
+    async connectGoogle(userId, { code, redirectUri }) {
+      return alone("google", userId, async () => {
+        const subject = googleSubjectOf(userId);
+        const outcome = await deps.vault.integrationConnect(userId, "google", {
+          code,
+          redirectUri,
+          ...(subject !== undefined ? { subject } : {}),
+        });
+        if (!outcome.ok) throw googleConnectRefusal(outcome);
+        return {
+          connected: true as const,
+          email: outcome.email,
+          scope: outcome.scope,
+        };
+      });
+    },
+    async clearGoogle(userId) {
+      await alone("google", userId, async () =>
+        wrote(await deps.vault.integrationClear(userId, "google")),
+      );
+    },
     clients: (userId) =>
       deps.registry
         .clients()
@@ -1045,6 +1161,29 @@ function githubViewLogin(credential: string): string | undefined {
     return undefined;
   const { kind, login } = view as Record<string, unknown>;
   return kind === "github-oauth" && isGithubLogin(login) ? login : undefined;
+}
+
+/**
+ * The email and scope of a Google access view (`{kind: "google-oauth",
+ * email, scope, …}`), or undefined for anything else: not JSON, another
+ * kind, or either field failing the vault's own rule. Nothing else of the
+ * view is read.
+ */
+function googleViewAccount(
+  credential: string,
+): { email: string; scope: string } | undefined {
+  let view: unknown;
+  try {
+    view = JSON.parse(credential);
+  } catch {
+    return undefined;
+  }
+  if (typeof view !== "object" || view === null || Array.isArray(view))
+    return undefined;
+  const { kind, email, scope } = view as Record<string, unknown>;
+  return kind === "google-oauth" && isGoogleEmail(email) && isGoogleScope(scope)
+    ? { email, scope }
+    : undefined;
 }
 
 /** The page's repository check (Task-1445), over the vault's `github.token`. */

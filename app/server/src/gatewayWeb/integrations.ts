@@ -4,25 +4,27 @@
  * adapts its user-scoped operations (`gateway/userOperations.ts`) to it. The
  * Atlassian credential, the Slack record "Sign in with Slack" makes
  * (Task-1453), the GitHub record "Connect GitHub" makes with its
- * repository check (Task-1445), and the user's GitHub personal access token
- * (Task-1566).
+ * repository check (Task-1445), the user's GitHub personal access token
+ * (Task-1566), and the Google record "Connect Google" makes (Task-1573).
  *
  * The user always comes from the session. The API token and the personal
  * access token are write-only: they reach `set` and `setGithubPat` and
  * nothing answers them; an authorization code reaches only
- * `connect`, `connectSlack` or `connectGithub`; the check answers a token's
+ * `connect`, `connectSlack`, `connectGithub` or `connectGoogle`; the check answers a token's
  * expiry, never the token. A refusal is an `IntegrationsRefusal` with a
  * fixed code; anything else thrown means the gateway is unavailable.
  */
 import {
   ATLASSIAN_AUTHORIZE_URL,
   GITHUB_AUTHORIZE_URL,
+  GOOGLE_AUTHORIZE_URL,
   SLACK_AUTHORIZE_URL,
   type GatewayUiAtlassian,
   type GatewayUiAtlassianSetRequest,
   type GatewayUiGithub,
   type GatewayUiGithubCheckRequest,
   type GatewayUiGithubPat,
+  type GatewayUiGoogleProblem,
   type GatewayUiSlack,
 } from "@assistant/shared/gatewayUi";
 import { isRecord } from "./accounts.ts";
@@ -40,6 +42,7 @@ export type IntegrationsRefusalCode =
   | "integration_site_ambiguous"
   | "integration_not_configured"
   | "integration_team_mismatch"
+  | "integration_account_mismatch"
   | "integration_denied"
   | "github_pat_other_user"
   | "github_identity_unproven"
@@ -49,6 +52,18 @@ export class IntegrationsRefusal extends Error {
   constructor(readonly code: IntegrationsRefusalCode) {
     super(code);
   }
+}
+
+/**
+ * The user's Google record as the edge reads it: the account's email and the
+ * granted scope string (the route derives the page's areas), or why a stored
+ * one cannot be used. Never a token.
+ */
+export interface GatewayWebGoogleStatus {
+  connected: boolean;
+  email?: string;
+  scope?: string;
+  problem?: GatewayUiGoogleProblem;
 }
 
 export interface GatewayWebIntegrations {
@@ -131,6 +146,24 @@ export interface GatewayWebIntegrations {
    */
   setGithubPat(userId: string, token: string): Promise<GatewayUiGithubPat>;
   clearGithubPat(userId: string): Promise<void>;
+  /**
+   * The user's Google record: whether it is stored, the account's email and
+   * granted scope as the vault holds them, or why it cannot be used. A read
+   * may refresh the record in the vault.
+   */
+  googleStatus(userId: string): Promise<GatewayWebGoogleStatus>;
+  /**
+   * Hands the Google callback's authorization code to the vault, which
+   * exchanges it with the same `redirectUri` the authorize URL named, checks
+   * the account and stores the record; refused
+   * `integration_account_mismatch` for another account than the user signs
+   * in with. The account to check is the edge's, never the page's.
+   */
+  connectGoogle(
+    userId: string,
+    request: { code: string; redirectUri: string },
+  ): Promise<void>;
+  clearGoogle(userId: string): Promise<void>;
 }
 
 /** Above the parser's own bounds, so it, not this, decides validity. */
@@ -221,6 +254,40 @@ export function githubAuthorizeUrl(request: {
     client_id: request.clientId,
     redirect_uri: request.redirectUri,
     state: request.state,
+  }).toString();
+  return url.href;
+}
+
+/**
+ * Where "Connect Google" sends the browser (Google's web-server OAuth flow,
+ * Task-1573): the client id, the callback on the public origin, the
+ * space-joined scopes, this start's state, `access_type=offline` and
+ * `prompt=consent` so the vault gets a refresh token, and
+ * `include_granted_scopes=true` so the grant adds to the page sign-in's.
+ * `login_hint` is the user's Google subject, only when the edge knows one;
+ * never an email. No PKCE: the vault exchanges the code with its client
+ * secret.
+ */
+export function googleAuthorizeUrl(request: {
+  clientId: string;
+  scopes: readonly string[];
+  redirectUri: string;
+  state: string;
+  loginHint?: string | undefined;
+}): string {
+  const url = new URL(GOOGLE_AUTHORIZE_URL);
+  url.search = new URLSearchParams({
+    client_id: request.clientId,
+    redirect_uri: request.redirectUri,
+    response_type: "code",
+    scope: request.scopes.join(" "),
+    access_type: "offline",
+    prompt: "consent",
+    include_granted_scopes: "true",
+    state: request.state,
+    ...(request.loginHint !== undefined
+      ? { login_hint: request.loginHint }
+      : {}),
   }).toString();
   return url.href;
 }

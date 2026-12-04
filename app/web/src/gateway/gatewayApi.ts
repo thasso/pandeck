@@ -18,6 +18,8 @@ import {
   decodeGatewayUiGithubCheck,
   decodeGatewayUiGithubConnectStart,
   decodeGatewayUiGithubPat,
+  decodeGatewayUiGoogle,
+  decodeGatewayUiGoogleConnectStart,
   decodeGatewayUiLogin,
   decodeGatewayUiLoginStart,
   decodeGatewayUiMcpToken,
@@ -36,6 +38,7 @@ import {
   type GatewayUiGithubCheck,
   type GatewayUiGithubCheckRequest,
   type GatewayUiGithubPat,
+  type GatewayUiGoogle,
   type GatewayUiLogin,
   type GatewayUiLoginStart,
   type GatewayUiLoginStartRequest,
@@ -267,6 +270,30 @@ export async function checkGithubPat(): Promise<GatewayUiGithubPat> {
 
 export async function clearGithubPat(): Promise<void> {
   await post("/api/integrations/github-pat/clear", {});
+}
+
+/** The user's Google connection, and whether this gateway offers it. */
+export async function fetchGoogle(
+  _key: string,
+  signal: AbortSignal,
+): Promise<GatewayUiGoogle> {
+  return decoded(
+    decodeGatewayUiGoogle(await get("/api/integrations/google", signal)),
+  );
+}
+
+/**
+ * Starts "Connect Google": the URL the browser goes to next, accepted only on
+ * Google's authorize endpoint.
+ */
+export async function startGoogleConnect(): Promise<string> {
+  const response = await post("/api/integrations/google/connect", {});
+  return decoded(decodeGatewayUiGoogleConnectStart(await response.json()))
+    .authorizeUrl;
+}
+
+export async function clearGoogle(): Promise<void> {
+  await post("/api/integrations/google/clear", {});
 }
 
 export async function fetchClients(

@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, test } from "vitest";
 import { FAKE_CLIENT } from "../test/atlassianFake.ts";
 import { FAKE_GITHUB_CLIENT } from "../test/githubFake.ts";
+import { FAKE_GOOGLE_CLIENT } from "../test/googleOAuthFake.ts";
 import { FAKE_SLACK_CLIENT } from "../test/slackFake.ts";
 import {
   admittedEmail,
@@ -595,6 +596,87 @@ test("githubPersonalTokens: off unless exactly true; any other value refuses wit
       message,
       "gateway UI config: githubPersonalTokens must be true or false",
     );
+  }
+});
+
+/** D-S1 (Task-1573), in that order: the default "Connect Google" scopes. */
+const D_S1_GOOGLE_SCOPES = [
+  "openid",
+  "email",
+  "profile",
+  "https://www.googleapis.com/auth/calendar.readonly",
+  "https://www.googleapis.com/auth/drive.readonly",
+  "https://www.googleapis.com/auth/gmail.modify",
+  "https://www.googleapis.com/auth/meetings.space.readonly",
+];
+
+test("the Google OAuth client: clientId and clientSecret each load alone or together; empty ones refuse without echoing", () => {
+  const { clientId, clientSecret } = FAKE_GOOGLE_CLIENT;
+  const scopes = D_S1_GOOGLE_SCOPES;
+  const load = (google: unknown) =>
+    loadGatewayWebConfig(fixture((c) => (c.google = google)).file).google;
+  assert.equal(loadGatewayWebConfig(fixture().file).google, undefined);
+  assert.deepEqual(load({}), { scopes });
+  assert.deepEqual(load({ clientId }), { clientId, scopes });
+  assert.deepEqual(load({ clientSecret }), { clientSecret, scopes });
+  assert.deepEqual(load({ clientId, clientSecret }), {
+    clientId,
+    clientSecret,
+    scopes,
+  });
+  // The page's own sign-in client is untouched beside it.
+  const both = loadGatewayWebConfig(
+    fixture((c) => (c.google = { clientId })).file,
+  );
+  assert.deepEqual(both.google, { clientId, scopes });
+  assert.equal(both.oidc.clientId, "client");
+  for (const [google, field] of [
+    [{ clientId: "", clientSecret }, /google\.clientId/],
+    [{ clientId: " ", clientSecret }, /google\.clientId/],
+    [{ clientId, clientSecret: "" }, /google\.clientSecret/],
+    [{ clientId, clientSecret: 7 }, /google\.clientSecret/],
+    ["x", /google must be an object/],
+    [[clientId], /google must be an object/],
+  ] as const) {
+    const message = refusal(fixture((c) => (c.google = google)).file);
+    assert.match(message, field);
+    assert.doesNotMatch(message, new RegExp(`${clientId}|${clientSecret}`));
+  }
+});
+
+test("google.scopes: absent gives D-S1; a list keeps case, drops duplicates and always has openid and email; a bad one refuses naming the field only", () => {
+  const { clientId } = FAKE_GOOGLE_CLIENT;
+  const load = (scopes: unknown) =>
+    loadGatewayWebConfig(fixture((c) => (c.google = { clientId, scopes })).file)
+      .google?.scopes;
+  assert.deepEqual(load(undefined), D_S1_GOOGLE_SCOPES);
+  // The default list fits the vault's 2,048-character scope bound.
+  assert.ok(D_S1_GOOGLE_SCOPES.join(" ").length <= 2_048);
+  const drive = "https://www.googleapis.com/auth/drive.readonly";
+  // openid and email are put first when missing, kept where given.
+  assert.deepEqual(load([drive]), ["openid", "email", drive]);
+  assert.deepEqual(load([drive, "email"]), ["openid", drive, "email"]);
+  assert.deepEqual(load(["email", "openid", drive, drive]), [
+    "email",
+    "openid",
+    drive,
+  ]);
+  assert.deepEqual(load([]), ["openid", "email"]);
+  const SENTINEL = "FAKE_GOOGLE_SCOPE_SENTINEL";
+  for (const value of [
+    SENTINEL,
+    [SENTINEL, ""],
+    [SENTINEL, `${SENTINEL} x`],
+    [SENTINEL, 7],
+    [`${SENTINEL}\u00e9`],
+    [`${SENTINEL}${"x".repeat(128)}`],
+    Array.from({ length: 65 }, (_, i) => `${SENTINEL}${i}`),
+  ]) {
+    const message = refusal(
+      fixture((c) => (c.google = { clientId, scopes: value })).file,
+    );
+    assert.match(message, /^gateway UI config: google\.scopes /);
+    assert.doesNotMatch(message, new RegExp(SENTINEL));
   }
 });
 

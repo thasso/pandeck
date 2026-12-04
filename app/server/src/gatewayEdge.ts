@@ -10,13 +10,13 @@
  * drivers, and, with `--ui-config`, the gateway's sign-in and page
  * (`gatewayWeb/`) over the running gateway's own client registry and its
  * user-scoped operations (`gateway/userOperations.ts`: accounts, logins, the
- * Atlassian credential, the Slack and GitHub records, clients and MCP
- * tokens), so the page and enrolled clients run the same implementation. The
+ * Atlassian credential, the Slack, GitHub and Google records, clients and
+ * MCP tokens), so the page and enrolled clients run the same implementation. The
  * page's GitHub repository check (Task-1445) runs over the gateway's
  * `githubToken` (`createGithubCheck`) and drops the token it answers.
  *
- * The UI config's OAuth clients (Atlassian, Task-1411; Slack, Task-1452)
- * follow the vault's topology, each on its own (`integrationClientFor`): the
+ * The UI config's OAuth clients (Atlassian, Task-1411; Slack, Task-1452;
+ * Google, Task-1573) follow the vault's topology, each on its own (`integrationClientFor`): the
  * in-process vault takes a provider's `clientId` and `clientSecret` together
  * or neither; a remote vault holds its own clients, so the edge keeps only
  * the id (for the page's sign-in link) and never passes or uses a secret it
@@ -33,17 +33,20 @@ import type { TokenEndpoint } from "./gateway/claudeRenewal.ts";
 import { devboxApproval, type DevboxEndpoints } from "./gateway/devboxProof.ts";
 import type { GitPushEvent, GitPushLimits } from "./gateway/gitPushRoute.ts";
 import { startGateway, type RunningGateway } from "./gateway/gateway.ts";
+import type { GatewayUser } from "./gateway/clientRegistry.ts";
 import { LoginRefusal, type LoginActor } from "./gateway/logins.ts";
 import type { MachinePathMode } from "./gateway/machinePaths.ts";
 import type { CodexRenewPort } from "./gateway/renewal.ts";
 import { readEdgeVaultLink } from "./gateway/vaultMethods.ts";
 import {
   createGithubCheck,
+  GOOGLE_ISSUER,
   UserOperationRefusal,
   type AtlassianStatus,
   type GithubCheck,
   type GithubPatStatus,
   type GithubStatus,
+  type GoogleStatus,
   type SlackStatus,
   type UserOperations,
 } from "./gateway/userOperations.ts";
@@ -74,6 +77,7 @@ import {
 } from "./gatewayWeb/integrations.ts";
 import type { OidcTestOptions } from "./gatewayWeb/oidc.ts";
 import { startGatewayWeb } from "./gatewayWeb/server.ts";
+import type { GatewayWebUsers } from "./gatewayWeb/users.ts";
 
 /** The vault's port when `--vault-port` is not given. */
 const VAULT_PORT = 8794;
@@ -311,8 +315,26 @@ function browserGithubPat(
 }
 
 /**
- * The page's Atlassian credential, Slack and GitHub records over the edge's
- * user-scoped operations, and the GitHub repository check over `github`.
+ * What the page's status gets of the user's Google record: connected with
+ * the account's email and granted scope string (the route applies the
+ * display rule and derives the areas), or a stored record's problem; never
+ * a token.
+ */
+function browserGoogle(
+  status: GoogleStatus,
+): Awaited<ReturnType<GatewayWebIntegrations["googleStatus"]>> {
+  return status.connected
+    ? { connected: true, email: status.email, scope: status.scope }
+    : {
+        connected: false,
+        ...(status.problem !== undefined ? { problem: status.problem } : {}),
+      };
+}
+
+/**
+ * The page's Atlassian credential, Slack, GitHub and Google records over the
+ * edge's user-scoped operations, and the GitHub repository check over
+ * `github`.
  */
 function webIntegrations(
   operations: UserOperations,
@@ -344,6 +366,12 @@ function webIntegrations(
       operations.connectGithub(userId, request).then(() => {}, settingsRefusal),
     clearGithub: (userId) =>
       operations.clearGithub(userId).catch(settingsRefusal),
+    googleStatus: (userId) =>
+      operations.googleStatus(userId).then(browserGoogle, settingsRefusal),
+    connectGoogle: (userId, request) =>
+      operations.connectGoogle(userId, request).then(() => {}, settingsRefusal),
+    clearGoogle: (userId) =>
+      operations.clearGoogle(userId).catch(settingsRefusal),
     // Only the expiry, built fresh: the check's answer never holds the token.
     checkGithub: (userId, request) =>
       github
@@ -408,11 +436,37 @@ function webClients(operations: UserOperations): GatewayWebClients {
   };
 }
 
+/**
+ * What the page sees of a registry user: id, label and email, and the
+ * Google subject only for a user signed in with Google (Task-1573), which
+ * "Connect Google" names as its `login_hint`. Nothing else of the user.
+ */
+export function webUser(
+  user: GatewayUser | undefined,
+): ReturnType<GatewayWebUsers["user"]> {
+  if (!user) return undefined;
+  return {
+    id: user.id,
+    label: user.label,
+    ...(user.email !== undefined ? { email: user.email } : {}),
+    ...(user.oidc?.issuer === GOOGLE_ISSUER
+      ? { googleSubject: user.oidc.subject }
+      : {}),
+  };
+}
+
 /** A start the operator must fix (exit 2): not paired, a bad UI config. */
 export class EdgeStartRefusal extends Error {}
 
 /** The OAuth providers whose client the UI config may name. */
-type OAuthProvider = "atlassian" | "slack";
+type OAuthProvider = "atlassian" | "slack" | "google";
+
+/** As a provider's text names it. */
+const PROVIDER_NAME: Record<OAuthProvider, string> = {
+  atlassian: "Atlassian",
+  slack: "Slack",
+  google: "Google",
+};
 
 /**
  * The UI config's OAuth client of `provider` for this vault topology: with
@@ -428,7 +482,7 @@ export function integrationClientFor(
 ): { integrationClients?: IntegrationClients; warning?: string } {
   const clientId = preset?.clientId;
   const clientSecret = preset?.clientSecret;
-  const name = provider === "atlassian" ? "Atlassian" : "Slack";
+  const name = PROVIDER_NAME[provider];
   if (remoteVault)
     return clientSecret !== undefined
       ? {
@@ -453,7 +507,7 @@ export function integrationClientsFor(
   >,
   remoteVault: boolean,
 ): { integrationClients?: IntegrationClients; warnings: string[] } {
-  const each = (["atlassian", "slack"] as const).map((provider) =>
+  const each = (["atlassian", "slack", "google"] as const).map((provider) =>
     integrationClientFor(provider, presets[provider], remoteVault),
   );
   const clients: IntegrationClients = Object.assign(
@@ -593,7 +647,7 @@ export async function startEdge(
           config: ui,
           users: {
             signIn: (identity) => registry.signIn(identity),
-            user: (id) => registry.user(id),
+            user: (id) => webUser(registry.user(id)),
           },
           accounts: webAccounts(edge.userOperations),
           integrations: webIntegrations(

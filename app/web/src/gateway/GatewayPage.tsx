@@ -1,3 +1,4 @@
+import { Component, lazy, Suspense, type ReactNode } from "react";
 import type {
   GatewayUiMe,
   GatewayUiSigninCode,
@@ -17,19 +18,67 @@ import {
   GatewayAccounts,
   type GatewayAccountsProps,
 } from "./GatewayAccounts.tsx";
-import {
-  GatewayAtlassian,
-  type GatewayAtlassianProps,
-} from "./GatewayAtlassian.tsx";
+import type { GatewayAtlassianProps } from "./GatewayAtlassian.tsx";
 import { GatewayClients, type GatewayClientsProps } from "./GatewayClients.tsx";
 import {
   GatewayRequests,
   type GatewayRequestsProps,
 } from "./GatewayRequests.tsx";
-import { GatewayGithub, type GatewayGithubProps } from "./GatewayGithub.tsx";
-import { GatewaySlack, type GatewaySlackProps } from "./GatewaySlack.tsx";
+import type { GatewayGithubProps } from "./GatewayGithub.tsx";
+import type { GatewayGoogleProps } from "./GatewayGoogle.tsx";
+import type { GatewaySlackProps } from "./GatewaySlack.tsx";
 import logoUrl from "../../public/icon.svg";
 import { LogOut } from "lucide-react";
+
+/**
+ * The integration sections load on demand (Task-1573): with them the page's
+ * one chunk passed the 500 kB chunk budget (`app/web/CLAUDE.md`). Each comes
+ * in by a literal local path (`gatewayImports.test.ts`), emitted under `assets/`
+ * and served from the page's own origin like the entry.
+ */
+const SECTIONS_LOADING = "Loading integrations…";
+const GatewayAtlassian = lazy(() =>
+  import("./GatewayAtlassian.tsx").then((m) => ({
+    default: m.GatewayAtlassian,
+  })),
+);
+const GatewaySlack = lazy(() =>
+  import("./GatewaySlack.tsx").then((m) => ({ default: m.GatewaySlack })),
+);
+const GatewayGithub = lazy(() =>
+  import("./GatewayGithub.tsx").then((m) => ({ default: m.GatewayGithub })),
+);
+const GatewayGoogle = lazy(() =>
+  import("./GatewayGoogle.tsx").then((m) => ({ default: m.GatewayGoogle })),
+);
+
+/**
+ * A section chunk that fails to load (a network blip, an old chunk URL after
+ * a redeploy) says so in place of the sections; the header, sign-out and the
+ * eager sections stay. A rejected lazy import stays rejected until the page
+ * reloads, so the one action is Reload.
+ */
+class SectionsBoundary extends Component<
+  { children: ReactNode },
+  { failed: boolean }
+> {
+  override state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  override render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <ErrorNote
+        message="The integration sections could not be loaded. Reload the page to try again."
+        retryLabel="Reload"
+        onRetry={() => window.location.reload()}
+      />
+    );
+  }
+}
 
 export type GatewayPageState =
   | { kind: "loading" }
@@ -44,6 +93,8 @@ export type GatewayPageState =
       slackSignedOut?: boolean;
       /** GitHub answered after the gateway session had ended. */
       githubSignedOut?: boolean;
+      /** Google answered after the gateway session had ended. */
+      googleSignedOut?: boolean;
     }
   | { kind: "signedIn"; me: GatewayUiMe }
   | { kind: "unavailable" };
@@ -65,6 +116,10 @@ const ATLASSIAN_SIGNED_OUT_TEXT =
 const SLACK_SIGNED_OUT_TEXT =
   "Your gateway session ended before Slack answered. Sign in, then use Sign in with Slack again.";
 
+/** The one Google callback code shown signed out (Task-1573). */
+const GOOGLE_SIGNED_OUT_TEXT =
+  "Your gateway session ended before Google answered. Sign in, then use Connect Google again.";
+
 /** The one GitHub callback code shown signed out (Task-1445). */
 const GITHUB_SIGNED_OUT_TEXT =
   "Your gateway session ended before GitHub answered. Sign in, then use Connect GitHub again.";
@@ -81,6 +136,8 @@ export interface GatewayPageProps {
   slack?: GatewaySlackProps | undefined;
   /** The signed-in user's GitHub connection (Task-1445). */
   github?: GatewayGithubProps | undefined;
+  /** The signed-in user's Google connection (Task-1573). */
+  google?: GatewayGoogleProps | undefined;
   /** The signed-in user's clients and MCP tokens (Task-1405). */
   clients?: GatewayClientsProps | undefined;
   /** The signed-in user's clients' request log (Task-1430). */
@@ -89,9 +146,9 @@ export interface GatewayPageProps {
 
 /**
  * The gateway's own page (Task-1402, Task-1405, Task-1430, Task-1453,
- * Task-1445): sign in with the deployment's provider, see who you are, your
- * accounts, your Jira credential, your Slack and GitHub connections where the
- * gateway offers them, your clients and their requests, sign out. Its own entry, served by the edge; no
+ * Task-1445, Task-1573): sign in with the deployment's provider, see who you
+ * are, your accounts, your Jira credential, your Slack, GitHub and Google
+ * connections where the gateway offers them, your clients and their requests, sign out. Its own entry, served by the edge; no
  * Pandeck store, socket, router or token.
  */
 export function GatewayPage({
@@ -102,6 +159,7 @@ export function GatewayPage({
   atlassian,
   slack,
   github,
+  google,
   clients,
   requests,
 }: GatewayPageProps) {
@@ -165,6 +223,9 @@ export function GatewayPage({
               {state.githubSignedOut ? (
                 <ErrorNote message={GITHUB_SIGNED_OUT_TEXT} />
               ) : null}
+              {state.googleSignedOut ? (
+                <ErrorNote message={GOOGLE_SIGNED_OUT_TEXT} />
+              ) : null}
               <p className="text-sm text-muted-foreground">
                 {state.enrollmentWaiting
                   ? "A machine is waiting for your approval. Sign in to review it."
@@ -181,14 +242,15 @@ export function GatewayPage({
         {state.kind === "signedIn" && accounts ? (
           <GatewayAccounts {...accounts} />
         ) : null}
-        {state.kind === "signedIn" && atlassian ? (
-          <GatewayAtlassian {...atlassian} />
-        ) : null}
-        {state.kind === "signedIn" && slack ? (
-          <GatewaySlack {...slack} />
-        ) : null}
-        {state.kind === "signedIn" && github ? (
-          <GatewayGithub {...github} />
+        {state.kind === "signedIn" ? (
+          <SectionsBoundary>
+            <Suspense fallback={<PaneLoading label={SECTIONS_LOADING} />}>
+              {atlassian ? <GatewayAtlassian {...atlassian} /> : null}
+              {slack ? <GatewaySlack {...slack} /> : null}
+              {github ? <GatewayGithub {...github} /> : null}
+              {google ? <GatewayGoogle {...google} /> : null}
+            </Suspense>
+          </SectionsBoundary>
         ) : null}
         {state.kind === "signedIn" && clients ? (
           <GatewayClients {...clients} />

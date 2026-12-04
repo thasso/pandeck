@@ -9,8 +9,8 @@ const NAVIGATE = normalizePath(
 
 /**
  * What the dev server serves in its place: instead of a provider's authorize
- * URL (Atlassian's, Slack's on `slack.com` or GitHub's on `github.com`), the
- * browser goes to this
+ * URL (Atlassian's, Slack's on `slack.com`, GitHub's on `github.com` or
+ * Google's on `accounts.google.com`), the browser goes to this
  * server's callback for that provider with a fake code, as if the provider
  * had answered, and never leaves localhost.
  */
@@ -22,7 +22,9 @@ export const DEV_NAVIGATE = `export const goTo = (url) => {
       ? "slack"
       : target.hostname === "github.com"
         ? "github"
-        : "atlassian";
+        : target.hostname === "accounts.google.com"
+          ? "google"
+          : "atlassian";
   window.location.assign(
     "/auth/" + provider + "/callback?" +
       new URLSearchParams({ code: "FAKE_DEV_CODE", state }),
@@ -76,6 +78,10 @@ export function gatewayDevApi(): Plugin {
   // "Connect GitHub" (no section at all).
   const githubOffered = () => process.env.GATEWAY_DEV_NO_GITHUB !== "1";
   let github: Record<string, unknown> = { connected: false };
+  // Offered unless GATEWAY_DEV_NO_GOOGLE=1, which shows a gateway without
+  // "Connect Google" (no section at all).
+  const googleOffered = () => process.env.GATEWAY_DEV_NO_GOOGLE !== "1";
+  let google: Record<string, unknown> = { connected: false };
   let clients = [
     {
       id: "c_1",
@@ -196,6 +202,25 @@ export function gatewayDevApi(): Plugin {
           res.setHeader(
             "location",
             code === null ? "/" : `/?${new URLSearchParams({ github: code })}`,
+          );
+          res.end();
+          return;
+        }
+        // The dev page's "Connect Google" lands here (`DEV_NAVIGATE`); open
+        // this path with `?google=<code>` to replay a failure instead. The
+        // fake grant leaves Gmail and Meet out, so the page shows both lists.
+        if (path === "/auth/google/callback") {
+          const code = url.searchParams.get("google");
+          if (code === null)
+            google = {
+              connected: true,
+              email: "dev-user@example.test",
+              granted: ["drive", "calendar"],
+            };
+          res.statusCode = 303;
+          res.setHeader(
+            "location",
+            code === null ? "/" : `/?${new URLSearchParams({ google: code })}`,
           );
           res.end();
           return;
@@ -367,6 +392,30 @@ export function gatewayDevApi(): Plugin {
                 },
               )}`,
             });
+          case "/api/integrations/google":
+            return json(
+              res,
+              200,
+              googleOffered()
+                ? { offered: true, ...google }
+                : { offered: false, connected: false },
+            );
+          case "/api/integrations/google/connect":
+            if (!googleOffered()) return json(res, 404, { error: "not_found" });
+            return json(res, 200, {
+              authorizeUrl: `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams(
+                {
+                  client_id: "FAKE_DEV_CLIENT",
+                  redirect_uri: "http://localhost/auth/google/callback",
+                  response_type: "code",
+                  state: "FAKE_DEV_STATE",
+                },
+              )}`,
+            });
+          case "/api/integrations/google/clear":
+            if (!googleOffered()) return json(res, 404, { error: "not_found" });
+            google = { connected: false };
+            return json(res, 204);
           case "/api/integrations/github/clear":
             if (!githubOffered()) return json(res, 404, { error: "not_found" });
             github = { connected: false };

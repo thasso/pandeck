@@ -4,7 +4,7 @@
  * (renewal, credential reads, the writer lane and the login holds) only
  * through `VaultPort`, and the vault reads the edge only through
  * `VaultInputs`. The tiers run in one process (`vault.ts`) or apart, the edge
- * reaching a vault process over `gateway-vault/1.4` (`remoteVault.ts`,
+ * reaching a vault process over `gateway-vault/1.5` (`remoteVault.ts`,
  * `vaultServer.ts`). This module holds types only, so neither tier's code
  * crosses it (`workerBoundary.test.ts`).
  */
@@ -39,13 +39,13 @@ export interface VaultPort {
    * A user's integration credential (Task-1397): an opaque JSON string the
    * vault stores, sealed when it has recipients. The vault parses only the
    * OAuth records it writes itself (Atlassian, Task-1411; Slack, Task-1452;
-   * GitHub, Task-1444): for those a get answers the access view, refreshing
-   * first when due. A Slack or GitHub credential is only ever such a record:
-   * a put of one is refused. A `github-pat` record (Task-1566) is put by the
-   * edge and answered verbatim, but only a sealing vault takes one
-   * (`unsealed` otherwise); a vault older than `gateway-vault/1.4` is never
-   * asked about one: its get answers `absent`, its put and clear
-   * `unavailable`.
+   * GitHub, Task-1444; Google, Task-1573): for those a get answers the access
+   * view, refreshing first when due. A Slack, GitHub or Google credential is
+   * only ever such a record: a put of one is refused. A `github-pat` record
+   * (Task-1566) is put by the edge and answered verbatim, but only a sealing
+   * vault takes one (`unsealed` otherwise); a vault older than
+   * `gateway-vault/1.4` is never asked about one: its get answers `absent`,
+   * its put and clear `unavailable`.
    * None of these rejects; a remote vault bounds each call.
    */
   integrationPut(
@@ -108,7 +108,7 @@ export type GithubToken =
   | { ok: false; unavailable: true };
 
 /** The integrations whose OAuth records a vault connect writes. */
-export type OAuthIntegration = "atlassian" | "slack" | "github";
+export type OAuthIntegration = "atlassian" | "slack" | "github" | "google";
 
 /**
  * The integrations whose credentials the vault keeps: the OAuth ones, and
@@ -121,9 +121,10 @@ export type Integration = OAuthIntegration | "github-pat";
  * A get's answer. For an OAuth record `credential` is the access view, never
  * the refresh token: JSON `{kind: "atlassian-oauth", site, cloudId,
  * accessToken, expiresAt}`, `{kind: "slack-oauth", teamId, teamName?,
- * workspaceHost, userId, scope, accessToken, expiresAt}` or `{kind:
+ * workspaceHost, userId, scope, accessToken, expiresAt}`, `{kind:
  * "github-oauth", login, githubUserId, accessToken, expiresAt}`
- * (`githubUserId` from 1.4). `rejected` is the provider refusing its
+ * (`githubUserId` from 1.4) or (1.5) `{kind: "google-oauth", subject, email,
+ * scope, accessToken, expiresAt}`. `rejected` is the provider refusing its
  * refresh, and carries no identity.
  */
 export type IntegrationRecord =
@@ -148,6 +149,15 @@ export interface IntegrationConnectRequests {
     team?: string | undefined;
   };
   github: { code: string; redirectUri: string };
+  google: {
+    code: string;
+    redirectUri: string;
+    /**
+     * The signed-in user's Google `sub`, from the registry only; without it
+     * any Google account is taken.
+     */
+    subject?: string | undefined;
+  };
 }
 
 /**
@@ -166,7 +176,8 @@ export type ConnectFailure =
 /**
  * A connect's answer, by integration: Atlassian's chosen site and its cloud
  * id, Slack's workspace (`team` naming another one is `mismatch`), the
- * GitHub user's login, or why not.
+ * GitHub user's login, the Google account's address and granted scopes
+ * (`subject` naming another account is `mismatch`), or why not.
  */
 interface IntegrationConnects {
   atlassian:
@@ -178,6 +189,10 @@ interface IntegrationConnects {
     | { ok: false; team: "mismatch" }
     | ConnectFailure;
   github: { ok: true; login: string } | ConnectFailure;
+  google:
+    | { ok: true; email: string; scope: string }
+    | { ok: false; account: "mismatch" }
+    | ConnectFailure;
 }
 
 export type IntegrationConnect<I extends OAuthIntegration> =
