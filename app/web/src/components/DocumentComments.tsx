@@ -45,7 +45,10 @@ import {
   useBrowserDraft,
 } from "../hooks/useBrowserDraft.ts";
 import { ChatCommentChip } from "./ChatCommentChip.tsx";
-import { usePublishCommentActuation } from "./review/CommentActuation.tsx";
+import {
+  usePublishCommentActuation,
+  useSelectionCommentShortcut,
+} from "./review/CommentActuation.tsx";
 import {
   SendCommentsSheet,
   type SendCommentsSession,
@@ -523,6 +526,11 @@ function DocumentCommentLayerBody({
     submitLabel: "Send comments",
     composerOpen: composer.open,
   });
+  // The key needs a selection; the button alone also covers the whole document.
+  useSelectionCommentShortcut(
+    Boolean(selection) && !composer.open,
+    openNewComment,
+  );
 
   const passage = composer.open && !("editId" in composer);
   const placeholder = editing

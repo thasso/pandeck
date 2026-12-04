@@ -9,9 +9,11 @@ import {
   RoutePrimaryActionProvider,
   type RoutePrimaryAction,
 } from "../shell/RoutePrimaryAction.tsx";
+import { ShortcutsProvider } from "../common/shortcuts.tsx";
 import {
   CommentActuationProvider,
   usePublishCommentActuation,
+  useSelectionCommentShortcut,
 } from "./CommentActuation.tsx";
 
 (
@@ -277,4 +279,75 @@ it("renders disabled tooltips and pending badges in dock controls", async () => 
   });
   expect(pointerDown.defaultPrevented).toBe(true);
   expect(onRun).toHaveBeenCalledOnce();
+});
+
+function ShortcutSurface({
+  active,
+  onComment,
+}: {
+  active: boolean;
+  onComment: () => void;
+}) {
+  useSelectionCommentShortcut(active, onComment);
+  return null;
+}
+
+function pressKey(key: string, target: EventTarget = document.body) {
+  const event = new KeyboardEvent("keydown", {
+    key,
+    bubbles: true,
+    cancelable: true,
+  });
+  target.dispatchEvent(event);
+  return event;
+}
+
+it("C comments on the surface holding the selection, and only that one", async () => {
+  const selected = vi.fn();
+  const other = vi.fn();
+  const render = (active: boolean) =>
+    act(async () =>
+      reactRoot.render(
+        <ShortcutsProvider>
+          <ShortcutSurface active={active} onComment={selected} />
+          <ShortcutSurface active={false} onComment={other} />
+          <input aria-label="Field" />
+        </ShortcutsProvider>,
+      ),
+    );
+
+  await render(false);
+  await act(async () => void pressKey("c"));
+  expect(selected).not.toHaveBeenCalled();
+
+  await render(true);
+  let event!: KeyboardEvent;
+  await act(async () => void (event = pressKey("c")));
+  expect(selected).toHaveBeenCalledTimes(1);
+  expect(other).not.toHaveBeenCalled();
+  // The key must not land as text in the composer that just took focus.
+  expect(event.defaultPrevented).toBe(true);
+
+  // Typing a "c" stays typing, and the copy chord stays copy.
+  await act(async () => void pressKey("c", container.querySelector("input")!));
+  await act(
+    async () =>
+      void document.body.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "c",
+          ctrlKey: true,
+          bubbles: true,
+        }),
+      ),
+  );
+  expect(selected).toHaveBeenCalledTimes(1);
+
+  // Two commentable surfaces mounted at once list the key once in help.
+  await act(async () => void pressKey("?"));
+  const popup = document.querySelector<HTMLElement>(
+    '[data-slot="dialog-content"]',
+  )!;
+  expect(
+    popup.textContent?.match(/Comment on selected text/g) ?? [],
+  ).toHaveLength(1);
 });

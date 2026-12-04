@@ -19,7 +19,10 @@ import type { WorktreeComment } from "@assistant/shared";
 import type { SelectorBundle } from "@assistant/shared/comments";
 import { bundleFromOffsets } from "../../lib/describeAnchor.ts";
 import { showToast } from "../../lib/toast.ts";
-import { usePublishCommentActuation } from "../review/CommentActuation.tsx";
+import {
+  usePublishCommentActuation,
+  useSelectionCommentShortcut,
+} from "../review/CommentActuation.tsx";
 import { CommentBody } from "../common/CommentBody.tsx";
 import { CommentComposer as CommentComposerRow } from "../common/CommentComposer.tsx";
 import { IconButton } from "../common/IconButton.tsx";
@@ -99,6 +102,7 @@ export function DiffCommentBarProvider({
     [onComment, onSubmitReview, pendingCount, target],
   );
   usePublishCommentActuation(enabled ? actuation : null);
+  useSelectionCommentShortcut(enabled && target !== null, onComment);
   return (
     <DiffCommentActuationContext.Provider value={contextValue}>
       {children}

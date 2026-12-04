@@ -8,6 +8,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { useShortcuts, type ShortcutGroup } from "../common/shortcuts.tsx";
 
 /** Domain-neutral comment affordances published by the active route surface. */
 export interface CommentActuation {
@@ -82,6 +83,36 @@ export function CommentActuationProvider({
 /** The affordances currently published by the active route surface. */
 export function useCommentActuation(): CommentActuation | null {
   return useContext(CommentActuationContext)?.current ?? null;
+}
+
+/**
+ * `C` opens the comment composer for the text selected on this surface — the
+ * same call its Add-comment button makes. Pass `active` only while THIS surface
+ * holds a captured selection: every commentable surface registers the key, and
+ * the selection belongs to exactly one of them, so only that one answers.
+ */
+export function useSelectionCommentShortcut(
+  active: boolean,
+  onComment: () => void,
+) {
+  const latest = useRef(onComment);
+  latest.current = onComment;
+  const run = useCallback(() => latest.current(), []);
+  const group = useMemo<ShortcutGroup>(
+    () => ({
+      title: "Comments",
+      shortcuts: [
+        {
+          keys: ["c"],
+          label: "Comment on selected text",
+          enabled: active,
+          run,
+        },
+      ],
+    }),
+    [active, run],
+  );
+  useShortcuts(group);
 }
 
 /** Publish a surface's affordances for as long as that surface remains mounted. */
