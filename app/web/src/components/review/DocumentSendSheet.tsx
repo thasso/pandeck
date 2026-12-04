@@ -1,5 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
-import { MessagesSquare, Plus, Search, Sparkles } from "lucide-react";
+import {
+  MessagesSquare,
+  Plus,
+  Search,
+  SendHorizontal,
+  Sparkles,
+} from "lucide-react";
+import { Textarea } from "../ui/textarea.tsx";
 import {
   KNOWLEDGE_WORKTREE_ID,
   type SessionListItem,
@@ -103,17 +110,22 @@ export function DocumentSendSheet({
   currentId,
   onClose,
   onSend,
+  onSubmit,
 }: {
   count: number;
   document: CommentDocument;
   sessions: readonly SessionListItem[];
   currentId: string | null;
   onClose: () => void;
+  /** Move the comments into a composer (the only way into a new session). */
   onSend: (target: SendCommentsTarget) => void;
+  /** Send the comments to an existing session as its next prompt. */
+  onSubmit: (sessionId: string, message: string) => void;
 }) {
   const mobile = useMobileLayout();
   const [scope, setScope] = useState<Scope>("attention");
   const [query, setQuery] = useState("");
+  const [message, setMessage] = useState("");
   const [showAllRecent, setShowAllRecent] = useState(false);
   const touches = useDocumentTouches(document, sessions);
 
@@ -276,21 +288,45 @@ export function DocumentSendSheet({
         ) : null}
       </div>
 
+      {selected !== NEW ? (
+        <Textarea
+          rows={2}
+          value={message}
+          onChange={(event) => setMessage(event.target.value)}
+          placeholder="Add a message to send with the comments (optional)"
+          aria-label="Message to send with the comments"
+        />
+      ) : null}
+
       <div className="flex flex-wrap items-center justify-end gap-2">
-        <Button variant="outline" onClick={onClose}>
+        <Button variant="ghost" className="mr-auto" onClick={onClose}>
           Cancel
         </Button>
-        <Button
-          onClick={() =>
-            send(
-              selected === NEW
-                ? { kind: "new" }
-                : { kind: "existing", sessionId: selected },
-            )
-          }
-        >
-          {selected === NEW ? "Continue to new session" : "Move to composer"}
-        </Button>
+        {selected === NEW ? (
+          <Button onClick={() => send({ kind: "new" })}>
+            Continue to new session
+          </Button>
+        ) : (
+          <>
+            <Button
+              variant="outline"
+              title="Open the session with the comments in its composer"
+              onClick={() => send({ kind: "existing", sessionId: selected })}
+            >
+              Move to composer
+            </Button>
+            <Button
+              title="Send now, or right after its current turn"
+              onClick={() => {
+                onSubmit(selected, message);
+                onClose();
+              }}
+            >
+              <SendHorizontal data-icon="inline-start" />
+              Send
+            </Button>
+          </>
+        )}
       </div>
     </div>
   );

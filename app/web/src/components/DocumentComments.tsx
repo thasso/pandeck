@@ -86,6 +86,15 @@ export interface DocumentCommentHost {
    * nothing moved, for the tray to report in place, or null.
    */
   send: (trayKey: string, target: SendCommentsTarget) => Promise<string | null>;
+  /**
+   * Send the tray to an existing session as its next prompt, without leaving
+   * the document. Returns why nothing was sent, or null.
+   */
+  submit: (
+    trayKey: string,
+    sessionId: string,
+    message: string,
+  ) => Promise<string | null>;
   composer?: {
     refine?: CommentRefineOptions;
     dictation?: CommentDictationOptions;
@@ -612,6 +621,12 @@ function DocumentCommentLayerBody({
           onSend={(target) => {
             setSending(false);
             void host.send(tray.trayKey, target).then(setTrayError);
+          }}
+          onSubmit={(sessionId, message) => {
+            setSending(false);
+            void host
+              .submit(tray.trayKey, sessionId, message)
+              .then(setTrayError);
           }}
         />
       ) : null}

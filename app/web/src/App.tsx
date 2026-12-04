@@ -276,7 +276,12 @@ import {
   DocumentCommentHostProvider,
   type DocumentCommentHost,
 } from "./components/DocumentComments.tsx";
-import { moveTrayToOutbox } from "./lib/pendingCommentStore.ts";
+import {
+  clearPendingComments,
+  moveTrayToOutbox,
+  readPendingComments,
+} from "./lib/pendingCommentStore.ts";
+import { serializeChatCommentPrompt } from "./lib/chatCommentPrompt.ts";
 import {
   CommentActuationProvider,
   useCommentActuation,
@@ -4167,6 +4172,40 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   );
 
   /**
+   * Submit a document's comment tray straight to an existing session: the
+   * comments (and an optional message) become its next prompt through the
+   * prompt queue — at once when it is idle, after the running turn otherwise.
+   * The tray empties and the reader stays where they are.
+   */
+  const submitDocumentComments = useCallback(
+    async (
+      trayKey: string,
+      sessionId: string,
+      message: string,
+    ): Promise<string | null> => {
+      const comments = readPendingComments(trayKey);
+      if (comments.length === 0) return "Nothing to send.";
+      actions.promptQueue({
+        type: "queuePrompt",
+        sessionId,
+        text: serializeChatCommentPrompt(message, comments),
+      });
+      await clearPendingComments(
+        trayKey,
+        comments.map((comment) => comment.id),
+      );
+      const title =
+        state.sessions.find((session) => session.id === sessionId)?.title ||
+        "the session";
+      showToast(
+        `Sent ${comments.length} comment${comments.length === 1 ? "" : "s"} to ${title}.`,
+      );
+      return null;
+    },
+    [actions, state.sessions],
+  );
+
+  /**
    * Submitting a worktree review: the ONE path, shared by the page's roster and the
    * dock's action.
    */
@@ -5581,12 +5620,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       sessionItems: state.sessions,
       currentSessionId: current,
       send: sendDocumentComments,
+      submit: submitDocumentComments,
       composer: { refine: {}, dictation: composerDictation },
     };
   }, [
     composerDictation,
     displayCurrentId,
     sendDocumentComments,
+    submitDocumentComments,
     state.sessions,
   ]);
   const openWorkspaceFile = useCallback(
