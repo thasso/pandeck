@@ -473,6 +473,218 @@ function moveUnderLock(
   return { moved };
 }
 
+/* ------------------------- sends to an existing session ------------------------- */
+
+const SEND_PREFIX = "assistant.commentSends#";
+
+/**
+ * A tray's comments on their way to a session as its next prompt: claimed
+ * from the tray and written here in one locked step, kept until the server
+ * confirms the queued prompt (or refuses it, which puts them back). The
+ * `clientRequestId` is the server's idempotency key, so a replay after a lost
+ * answer queues the prompt once.
+ */
+export interface CommentSendRecord {
+  clientRequestId: string;
+  sessionId: string;
+  /** For the toast that reports a replay; the id is the address. */
+  sessionTitle: string;
+  trayKey: string;
+  /** The prompt exactly as claimed: a replay sends the same text. */
+  text: string;
+  /** The claimed comments with their tray positions, for a refusal to restore. */
+  comments: { order: number; comment: PendingChatComment }[];
+}
+
+const STORAGE_REFUSED_SEND =
+  "Couldn't send these comments: this browser's storage is full or unavailable.";
+
+function sendKey(clientRequestId: string): string {
+  return `${SEND_PREFIX}${clientRequestId}`;
+}
+
+function parseSendRecord(raw: string | null): CommentSendRecord | null {
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as Partial<CommentSendRecord>;
+    if (
+      typeof value.clientRequestId !== "string" ||
+      typeof value.sessionId !== "string" ||
+      typeof value.sessionTitle !== "string" ||
+      typeof value.trayKey !== "string" ||
+      typeof value.text !== "string" ||
+      !Array.isArray(value.comments)
+    )
+      return null;
+    const comments = value.comments.filter(
+      (item): item is { order: number; comment: PendingChatComment } =>
+        typeof item?.order === "number" && isPendingComment(item.comment),
+    );
+    return { ...(value as CommentSendRecord), comments };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Claim a tray for a send, under the store lock and as ONE step: snapshot its
+ * comments, write the send record, then remove exactly those comment versions
+ * from the tray (same id AND body, so an edit that landed is not taken). A
+ * refused write leaves the tray as it was; a refused removal undoes the claim,
+ * since a comment both sent and still pending would be sent twice.
+ */
+export function claimTrayForSend(input: {
+  trayKey: string;
+  sessionId: string;
+  sessionTitle: string;
+  text: (comments: readonly PendingChatComment[]) => string;
+  clientRequestId?: string;
+}): Promise<{ record: CommentSendRecord } | { error: string }> {
+  return withStoreLock(() => claimUnderLock(input));
+}
+
+function claimUnderLock(input: {
+  trayKey: string;
+  sessionId: string;
+  sessionTitle: string;
+  text: (comments: readonly PendingChatComment[]) => string;
+  clientRequestId?: string;
+}): { record: CommentSendRecord } | { error: string } {
+  const { trayKey } = input;
+  if (!migrateLegacyList(trayKey)) return { error: STORAGE_REFUSED_SEND };
+  const claimed: { key: string; raw: string; record: StoredRecord }[] = [];
+  for (const key of recordKeysOf(trayKey)) {
+    let raw: string | null = null;
+    try {
+      raw = window.localStorage.getItem(key);
+    } catch {
+      raw = null;
+    }
+    const record = parseRecord(raw);
+    if (raw !== null && record && isDocumentComment(record.comment))
+      claimed.push({ key, raw, record });
+  }
+  if (claimed.length === 0) return { error: "Nothing to send." };
+  claimed.sort(
+    (a, b) =>
+      a.record.order - b.record.order ||
+      a.record.comment.id.localeCompare(b.record.comment.id),
+  );
+  const record: CommentSendRecord = {
+    clientRequestId: input.clientRequestId ?? newPendingCommentId(),
+    sessionId: input.sessionId,
+    sessionTitle: input.sessionTitle,
+    trayKey,
+    text: input.text(claimed.map((item) => item.record.comment)),
+    comments: claimed.map((item) => item.record),
+  };
+  try {
+    window.localStorage.setItem(
+      sendKey(record.clientRequestId),
+      JSON.stringify(record),
+    );
+  } catch {
+    return { error: STORAGE_REFUSED_SEND };
+  }
+  const removed: { key: string; raw: string }[] = [];
+  let refused = false;
+  for (const item of claimed) {
+    try {
+      // Only the version snapshotted: anything else stored there now stays.
+      const current = parseRecord(window.localStorage.getItem(item.key));
+      if (current?.comment.body !== item.record.comment.body) continue;
+      window.localStorage.removeItem(item.key);
+      removed.push(item);
+    } catch {
+      refused = true;
+      break;
+    }
+  }
+  if (refused) {
+    try {
+      for (const item of removed)
+        window.localStorage.setItem(item.key, item.raw);
+      window.localStorage.removeItem(sendKey(record.clientRequestId));
+    } catch {
+      // Best effort: what could not be undone is reported below either way.
+    }
+    notify(trayKey);
+    return { error: STORAGE_REFUSED_SEND };
+  }
+  notify(trayKey);
+  return { record };
+}
+
+/** Every send still waiting for the server's answer, oldest first. */
+export function readCommentSends(): CommentSendRecord[] {
+  const records: CommentSendRecord[] = [];
+  try {
+    for (let index = 0; index < window.localStorage.length; index += 1) {
+      const key = window.localStorage.key(index);
+      if (!key?.startsWith(SEND_PREFIX)) continue;
+      const record = parseSendRecord(window.localStorage.getItem(key));
+      if (record) records.push(record);
+    }
+  } catch {
+    // Storage unavailable: nothing to replay.
+  }
+  return records.sort(
+    (a, b) => (a.comments[0]?.order ?? 0) - (b.comments[0]?.order ?? 0),
+  );
+}
+
+/** The server took it: forget the send. Resolves to whether storage agreed. */
+export function dropCommentSend(clientRequestId: string): Promise<boolean> {
+  return withStoreLock(() => {
+    try {
+      window.localStorage.removeItem(sendKey(clientRequestId));
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * The server refused it: put the claimed comments back into their tray at
+ * their old positions (an id the tray holds again is left as it is), then
+ * forget the send. Resolves to whether storage accepted all of it; on a
+ * refusal the record stays, so nothing is lost.
+ */
+export function restoreCommentSend(clientRequestId: string): Promise<boolean> {
+  return withStoreLock(() => {
+    let raw: string | null;
+    try {
+      raw = window.localStorage.getItem(sendKey(clientRequestId));
+    } catch {
+      return false;
+    }
+    const record = parseSendRecord(raw);
+    if (!record) return raw === null;
+    let restored = true;
+    for (const item of record.comments) {
+      let present = false;
+      try {
+        present =
+          window.localStorage.getItem(
+            recordKey(record.trayKey, item.comment.id),
+          ) !== null;
+      } catch {
+        present = false;
+      }
+      if (!present && !putRecord(record.trayKey, item)) restored = false;
+    }
+    notify(record.trayKey);
+    if (!restored) return false;
+    try {
+      window.localStorage.removeItem(sendKey(clientRequestId));
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
 export function newPendingCommentId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto)
     return crypto.randomUUID();

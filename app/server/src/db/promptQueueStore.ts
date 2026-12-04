@@ -14,7 +14,7 @@ import type {
   QueuedPrompt,
   QueuedPromptAttachment,
 } from "@assistant/shared";
-import { getDb, withDbTransaction } from "./index.ts";
+import { getDb, inDbTransaction, withDbTransaction } from "./index.ts";
 
 interface Row {
   id: string;
@@ -78,6 +78,19 @@ export interface QueuedPromptInsert {
   command?: { name: string; rawArgs: string };
 }
 
+/**
+ * How long an HTTP request's idempotency key is kept: far beyond any client
+ * retry (an offline browser replays on reconnect or its next start), bounded so
+ * the table does not grow without end.
+ */
+const CLIENT_REQUEST_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** What an idempotency key resolved to. */
+export interface ClientRequestRecord {
+  sessionId: string;
+  queuedId: string;
+}
+
 export const promptQueueStore = {
   list(sessionId: string): QueuedPrompt[] {
     return (
@@ -121,7 +134,7 @@ export const promptQueueStore = {
   append(input: QueuedPromptInsert, kind: "queued" | "held" = "queued"): void {
     const db = getDb();
     const now = Date.now();
-    withDbTransaction(() => {
+    inDbTransaction(() => {
       const last = db
         .prepare(
           "SELECT MAX(position) AS p FROM session_prompt_queue WHERE session_id=?",
@@ -140,6 +153,46 @@ export const promptQueueStore = {
         now,
         kind,
       );
+    });
+  },
+
+  /** The row an HTTP request's idempotency key already queued, if kept. */
+  clientRequest(clientRequestId: string): ClientRequestRecord | undefined {
+    const row = getDb()
+      .prepare(
+        "SELECT session_id, queued_id FROM prompt_queue_client_requests WHERE client_request_id=? AND created_at_ms>=?",
+      )
+      .get(
+        clientRequestId,
+        Date.now() - CLIENT_REQUEST_WINDOW_MS,
+      ) as unknown as { session_id: string; queued_id: string } | undefined;
+    return row
+      ? { sessionId: row.session_id, queuedId: row.queued_id }
+      : undefined;
+  },
+
+  /**
+   * Append a queued row under an idempotency key, both in ONE transaction: a
+   * key already kept appends nothing and answers the row it queued first.
+   * Expired keys are pruned here.
+   */
+  appendOnce(
+    input: QueuedPromptInsert,
+    clientRequestId: string,
+  ): ClientRequestRecord & { created: boolean } {
+    const db = getDb();
+    return withDbTransaction(() => {
+      const now = Date.now();
+      db.prepare(
+        "DELETE FROM prompt_queue_client_requests WHERE created_at_ms<?",
+      ).run(now - CLIENT_REQUEST_WINDOW_MS);
+      const kept = this.clientRequest(clientRequestId);
+      if (kept) return { ...kept, created: false };
+      this.append(input);
+      db.prepare(
+        "INSERT INTO prompt_queue_client_requests(client_request_id,session_id,queued_id,created_at_ms) VALUES(?,?,?,?)",
+      ).run(clientRequestId, input.sessionId, input.id, now);
+      return { sessionId: input.sessionId, queuedId: input.id, created: true };
     });
   },
 

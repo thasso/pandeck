@@ -786,6 +786,22 @@ export interface SessionStatusRefreshRequest {
 }
 
 /**
+ * POST `/api/sessions/<id>/queued-prompts`: queue `text` as the session's next
+ * prompt, sent at once when it is idle and after the running turn otherwise.
+ * `clientRequestId` makes the request idempotent: a repeat with the same id
+ * queues nothing and answers the first request's result.
+ */
+export interface QueuedPromptCreateRequest {
+  text: string;
+  clientRequestId: string;
+}
+
+/** The answer once the queued row is persisted. */
+export interface QueuedPromptCreateResponse {
+  queuedId: string;
+}
+
+/**
  * Settings for the `convert_pdf` tool's Claude fallback (scanned/image PDFs
  * transcribed via a document block). The offline pdf2md path needs no settings;
  * only the Claude fallback has a controllable model/thinking level. Document
