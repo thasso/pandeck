@@ -6,8 +6,7 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
 
 - `gateway/` imports only `node:`, itself and the closed import-free
   `GATEWAY_ALLOWED`; only `gatewayLink.ts`, `gatewayClientLink.ts`,
-  `gatewayEdge.ts` and `providerErrors.ts` import it (pinned:
-  `workerBoundary.test.ts`).
+  `gatewayEdge.ts` and `providerErrors.ts` import it (`workerBoundary.test.ts`).
 - Only a control or client connection grants a lease, or the edge a machine
   lease to its pool's pick of the client user's registry accounts; a grant binds
   provider and a login's token file from the registry, never the request.
@@ -26,17 +25,18 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
   finishes the running one and refuses the rest.
 - No tool code or package here: only the injected `EdgeTools`, given typed
   credential outcomes, no gateway-built tool errors. `/mcp` and `/github-git/`
-  need the client's certificate, no `Origin`, and the MCP token or push ticket
-  (hashed; tickets memory only); they, `tools.*` and `github.api` read the
-  registry user's credential per call. An enrollment collect never sets,
-  restores or replaces a token. Vault integration calls are bounded and typed.
-  GitHub installation tokens only read one proven repository; every GitHub write
-  uses the user's token; a push's framing is parsed, its pack never inspected.
+  need the client's certificate, no `Origin`, and the MCP token or ticket
+  (hashed); they, `tools.*` and `github.api` read the registry user's credential
+  per call. An enrollment collect never writes a token. Vault integration calls
+  are bounded and typed. GitHub installation tokens only read one proven repo;
+  every GitHub write uses the user's own credential: App token or R0-proven
+  `github-pat` (git: C′-uncovered only); git framing is parsed, packs never
+  inspected.
 - Outside the page, only `approveAutomatically` decides an enrollment request,
   after a devbox proof: a Google token for Coder's client that the allow rule
   admits, still before the `notAfter` fixed at token info when the registry lock
   is held, and once per token (hash kept 61 min). It finds or creates the user
-  like sign-in, binds no claim, uses the token once, in memory.
+  like sign-in, binds no claim, keeps the token in memory.
 - A vault with recipients keeps credentials on disk only sealed
   (`sealedStore.ts`), plaintext only under its tmpfs `accounts/`, written by
   unlock. Each writer seals in its lane; the sweep never overwrites a record

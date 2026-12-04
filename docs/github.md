@@ -8,7 +8,8 @@ passed to agent shells or sent back to the browser.
 
 The token does not authenticate `git clone`, `fetch` or `push`. Those use the
 host's own Git credentials (an SSH key, a credential helper), which Pandeck
-neither sets up nor reads.
+neither sets up nor reads. In gateway client mode git goes through the gateway
+instead ("Git through the gateway" below).
 
 ## Client mode
 
@@ -36,8 +37,8 @@ any other, with an edge of `gateway-client/1.7`, through the same forwarder with
 the personal access token stored on the gateway page (below). Pull-request work
 on uncovered repositories and unscoped ticket search go the same way. The
 Settings token (`github.token`) then serves only the GitHub write tools,
-container pulls and package pulls; with an older edge it still serves the
-uncovered work too.
+container pulls and package pulls; with an edge older than `gateway-client/1.7`
+it still serves the uncovered work too. Git never uses it.
 
 ### The personal access token on the gateway
 
@@ -46,7 +47,7 @@ page, beside their GitHub connection (Task-1566). The vault seals it as its own
 record; the edge reads it per call and never hands it out, so the box never sees
 it. The gateway uses it only when its operator turned on `githubPersonalTokens`
 in the edge's config (read at edge start; contract in `docs/workers.md`, "Tools
-on the edge" and "GitHub API forwarding").
+on the edge", "GitHub API forwarding" and "Git route: credential").
 
 It is the fallback for what the user's connection cannot reach, not a second way
 to the same repositories:
@@ -59,6 +60,9 @@ to the same repositories:
 - **Pull-request work** (`github.api`) decides by the App's coverage instead: a
   repository the App covers uses the connection, any other the token, without
   asking GitHub first.
+- **Git** (clone, fetch, push through the edge's git route) uses the token only
+  for a repository the edge has found the App does not cover ("Git through the
+  gateway" below).
 - **When it is not used:** the token belongs to a different GitHub account than
   the connection, the connection needs reconnecting, or the vault cannot read
   it. A call the token would serve (a search, `github_list_repositories`,
@@ -81,11 +85,67 @@ so a symlink (which the Contents API follows to its target) or a submodule is
 refused. The bytes come from the file's raw `download_url` without any
 credential, following at most three `https` redirects.
 
-**Known gap:** git (clone, fetch, push) on a private repository outside the
-GitHub App's selection is unavailable in client mode, because the gateway hands
-out only installation tokens, and those cover only the App's repositories. The
-tools above reach such a repository through the token; git for it is follow-up
-work (Task-1567).
+### Git through the gateway
+
+In client mode git reaches GitHub through the relay on the box and the edge's
+git route (Task-1567; contract in `docs/workers.md`, "Namespace block and route
+URLs" and "Git route: credential"). The relay's credential helper hands git a
+short-lived ticket. The edge adds the GitHub credential, so the box needs no
+GitHub token for git.
+
+The remote URL decides whether a repository takes the route:
+
+- **Your own namespace** (`github.com/<login>/…`) takes it once the namespace
+  block from `docs/workers.md` is in the account's `~/.gitconfig`, for https,
+  scp (`git@github.com:`) and ssh remotes alike, including repositories the App
+  covers.
+- **An uncovered repository under another owner**, `castlabs` included, takes it
+  only through its explicit route URL. Clone it with
+
+  ```sh
+  git clone http://127.0.0.1:<relay port>/github-git/castlabs/<repo>.git
+  ```
+
+  or point an existing clone at it:
+
+  ```sh
+  git remote set-url origin http://127.0.0.1:<relay port>/github-git/castlabs/<repo>.git
+  ```
+
+  `<relay port>` is the relay's `--port`; the push config's `pushInsteadOf`
+  lines name it (`git config --global --get-regexp '^url\..*pushinsteadof$'`).
+  Pandeck reads such a remote as the github.com repository it names. A prefix
+  `insteadOf` line would not work here, because it would also catch every
+  repository whose name starts the same way.
+
+- **Covered `castlabs` repositories** stay as they are: fetches go straight to
+  GitHub with a read installation token, pushes take the route through
+  `pushInsteadOf`.
+
+The edge picks one credential for every request. A fetch of a repository the App
+covers uses a read installation token for that one repository, also with
+`githubPersonalTokens` off. A push of a covered repository uses your GitHub
+connection. The personal access token is used only when all of these hold:
+
+- the switch is on, a token is stored, and your GitHub connection works;
+- the edge found the repository uncovered: GitHub answered 404 when the edge
+  looked it up with your connection, or, for a public repository, the complete
+  lists of your App installations' repositories leave it out;
+- the token belongs to your connection's GitHub account.
+
+Anything the edge cannot decide (a 403, a rate limit, a redirect, a timeout)
+never uses the token. A fetch then fails with "The gateway could not check
+whether its GitHub App covers this repository; try again.", and a push uses your
+connection as it would without a token. Without a GitHub connection the route
+refuses, even with a token stored. With the switch off or no token stored, a
+fetch of an uncovered repository fails with "Repository not found through the
+gateway: the gateway's GitHub App does not cover it (or you have no access), and
+no personal access token is in use."
+
+A classic token with `workflow` lets a route push change files under
+`.github/workflows/` in an uncovered repository; without that scope GitHub
+refuses such a push. The App holds the same permission on the repositories it
+covers.
 
 ## Which token, and which scopes
 
