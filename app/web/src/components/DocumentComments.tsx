@@ -49,11 +49,12 @@ import {
   usePublishCommentActuation,
   useSelectionCommentShortcut,
 } from "./review/CommentActuation.tsx";
-import {
-  SendCommentsSheet,
-  type SendCommentsSession,
-  type SendCommentsTarget,
+import type { SessionListItem } from "@assistant/shared";
+import type {
+  SendCommentsSession,
+  SendCommentsTarget,
 } from "./review/SendCommentsSheet.tsx";
+import { DocumentSendSheet } from "./review/DocumentSendSheet.tsx";
 import { useMobileLayout } from "./shell/useMobileLayout.ts";
 import { ErrorNote } from "./common/load.tsx";
 import { Button } from "./ui/button.tsx";
@@ -75,6 +76,10 @@ import {
 export interface DocumentCommentHost {
   /** Sessions the tray can go to; `linked` ones are offered first. */
   sessions: SendCommentsSession[];
+  /** Every session row the browser holds, for the session-row picker. */
+  sessionItems: readonly SessionListItem[];
+  /** The session on screen, if any. */
+  currentSessionId: string | null;
   /**
    * Move the tray's comments into that session's composer and take the reader
    * there. A new session receives them in the new-session draft. Returns why
@@ -598,21 +603,11 @@ function DocumentCommentLayerBody({
         />
       ) : null}
       {sending ? (
-        <SendCommentsSheet
+        <DocumentSendSheet
           count={count}
-          sessions={host.sessions}
-          initialTarget={
-            host.sessions[0]?.linked
-              ? { kind: "existing", sessionId: host.sessions[0].id }
-              : { kind: "new" }
-          }
-          intro="The comments move into that session's composer, where you add a message and send them."
-          linkedDetail="Current session"
-          withMessage={false}
-          verb="Send"
-          newDetail="Opens the new-session page with these comments staged"
-          newSubmitLabel="Continue to new session"
-          submitLabel="Move to composer"
+          document={document}
+          sessions={host.sessionItems}
+          currentId={host.currentSessionId}
           onClose={() => setSending(false)}
           onSend={(target) => {
             setSending(false);

@@ -5578,6 +5578,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           title: session.title || session.id,
           linked: session.id === current,
         })),
+      sessionItems: state.sessions,
+      currentSessionId: current,
       send: sendDocumentComments,
       composer: { refine: {}, dictation: composerDictation },
     };

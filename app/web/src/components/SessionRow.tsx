@@ -27,12 +27,15 @@ interface SessionRowContentProps {
   session: SessionListItem;
   unread?: boolean | undefined;
   density?: RowDensity;
+  /** A second muted line, such as why this row is offered. */
+  details?: string | undefined;
 }
 
 function SessionRowContentImpl({
   session,
   unread,
   density = "tight",
+  details,
 }: SessionRowContentProps) {
   // The attention cards' state, with the host's word on unread: the open
   // session reads as read even before the server says so.
@@ -44,6 +47,7 @@ function SessionRowContentImpl({
     <ListRowContent
       density={density}
       identity={<SessionTitleRow session={session} status={status} />}
+      details={details}
       trailing={
         <>
           <SessionDeliveryMark session={session} variant="glyph" />
