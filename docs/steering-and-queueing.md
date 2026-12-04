@@ -148,7 +148,10 @@ comments to an existing session is the one caller
   the session was archived since. Keys are kept 30 days, pruned on insert.
 - **Errors**, all `{ error }`: `400` for a bad body or path id; `404` for an
   unknown, deleted, archived, internal or permanent-Assistant session; `405` for
-  any method but POST; `409` for a key already used for another session.
+  any method but POST; `409` for a key already used for another session; `500`
+  when the row could not be written. The raw body is capped at 1 MiB. Token
+  authentication and CORS (including the `OPTIONS` preflight) are the shared
+  `/api` handling, not this route's.
 
 ### Delivery scheduler
 

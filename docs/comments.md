@@ -282,7 +282,7 @@ read-modify-writes lands first. An append writes a key no one else writes.
 Everything that reads before it writes — an edit, a removal, a clear, a move —
 holds one cross-tab lock (the Web Locks API, `assistant.pendingComments`), since
 localStorage has no compare-and-set; where the API is missing the operation runs
-unlocked. Four rules follow from it:
+unlocked. These rules follow from it:
 
 - **A move is per comment, durable before it is a move.** Each comment is
   written under the outbox's key for it and only then removed from the tray. A
@@ -352,7 +352,7 @@ worktree review's Submit review alike.
   never an empty list before it answered.
 - **A stable recipient.** The selection is the reader's pick, never the list's
   top row: a live re-sort cannot retarget Send, and a pick the search or scope
-  hides leaves nothing selected (Send disabled) until the reader picks again.
+  hides leaves nothing selected, and Send disabled, while it is hidden.
   Suggestions that arrive after the sheet opened may select the first one ONCE,
   only from the untouched New session default and only before the reader did
   anything.
