@@ -20,6 +20,9 @@
  *   warm pushes on one stack and the fitted slope; a separate gate, not a
  *   V7 run) and `stamp` (D52: the D16 keep-alive row repeated under
  *   different polling intervals, proving its start stamp ignores them).
+ *   Task-1567 V7 adds the fetch row, last before the model rows of `gate`
+ *   and `quick`, and `fetch` (that row alone at gate sizes; a shakedown,
+ *   never a gate result).
  * - `fake`: a raw TLS stand-in for github.com's receive-pack, its leaf issued
  *   by a throwaway CA (Bun rejects a self-signed leaf as its own anchor). It
  *   parses HTTP itself, hashes each request's raw bytes after the head
@@ -53,6 +56,11 @@
  * body, `trunc-early` at the head (F001); `probe401` parks git's probe POST
  * until `release`. Every GET `info/refs` gets an empty repository's
  * advertisement, every probe POST (length 4) a bodiless 200.
+ *
+ * Upload-pack (Task-1567 V7): `up-chunked` and `up-length` answer a POST
+ * with the row's 512 MiB of seeded bytes in that framing, written
+ * race-free with its progress and drain waits stamped; `clone` is a real
+ * bare repository served by `git http-backend`; anything else is a 404.
  */
 // D28/D34: first, before any other module's top-level code, the measured
 // roles run the production allocator guard (`bun-git-push-allocator.ts`).
@@ -148,6 +156,10 @@ interface Sizes {
   warm: number;
   ghEach: number;
   controls: number;
+  /** Task-1567 V7: each upload-pack answer's size and its reader's pace. */
+  answerBytes: number;
+  answerStallMs: number;
+  answerPauseMs: number;
 }
 const SIZES: Record<string, Sizes> = {
   gate: {
@@ -157,6 +169,9 @@ const SIZES: Record<string, Sizes> = {
     warm: 100,
     ghEach: 4,
     controls: 2,
+    answerBytes: 512 * MIB,
+    answerStallMs: 10_000,
+    answerPauseMs: 100,
   },
   quick: {
     selftestBodies: 3,
@@ -165,6 +180,9 @@ const SIZES: Record<string, Sizes> = {
     warm: 5,
     ghEach: 1,
     controls: 1,
+    answerBytes: 64 * MIB,
+    answerStallMs: 4_000,
+    answerPauseMs: 20,
   },
 };
 
@@ -412,7 +430,23 @@ interface FakeRecord {
   answerLastAt: number | undefined;
   authSha: string;
   ticketSeen: boolean;
+  /** Task-1567: which git service, and the fields git's fetch sends. */
+  service: "receive-pack" | "upload-pack" | "?";
+  path: string;
+  query: string;
+  contentType: string;
+  contentEncoding: string;
+  gitProtocol: string;
 }
+
+/** Task-1567 V7: the 512 MiB upload-pack answers, by repository. */
+const BIG_ANSWERS: Record<string, "chunked" | "length"> = {
+  "up-chunked": "chunked",
+  "up-length": "length",
+};
+const UPLOAD_PACK_RESULT = "application/x-git-upload-pack-result";
+/** The real repository the fetch row clones (`git http-backend`). */
+const CLONE_REPO = "clone";
 
 async function roleFake(): Promise<void> {
   const material = edgeTlsFor(["github.com"], undefined);
@@ -420,6 +454,9 @@ async function roleFake(): Promise<void> {
   const held: (() => void)[] = [];
   const sockets = new Set<net.Socket>();
   let emit: (event: Message) => void = () => {};
+  /** Task-1567 V7, set by `configure`: the big answers' size, the clone root. */
+  let answerBytes = 0;
+  let cloneRoot = "";
 
   const server = tls.createServer(
     {
@@ -441,6 +478,8 @@ async function roleFake(): Promise<void> {
     let left = 0;
     /** After an early answer: read on, never answer again. */
     let answered = false;
+    /** The clone repository's request bodies, for `git http-backend`. */
+    const collected = new Map<FakeRecord, Buffer[]>();
     socket.on("end", () => {
       if (record && !record.complete) record.closedAt ??= now();
     });
@@ -512,8 +551,160 @@ async function roleFake(): Promise<void> {
       if (["gha", "ghb", "ghc", "e403c", "e403close"].includes(r.repo))
         early(r, r.repo);
     };
+    /**
+     * Task-1567 V7: a 512 MiB upload-pack answer of seeded bytes, written
+     * race-free (a `false` write waits for `drain`), hashed as written, its
+     * progress per MiB and every drain wait of 1 s or more stamped.
+     */
+    const bigAnswer = async (r: FakeRecord, framing: "chunked" | "length") => {
+      const raw = createHash("sha256");
+      const payloadHash = createHash("sha256");
+      const next = seeded(`v7-${r.repo}`);
+      let rawBytes = 0;
+      let payloadBytes = 0;
+      let falseWrites = 0;
+      let drainWaitMs = 0;
+      let longestDrainMs = 0;
+      const longWaits: { from: number; ms: number; raw: number }[] = [];
+      const progress: [number, number][] = [];
+      let nextMark = MIB;
+      const startAt = now();
+      r.answerStatus = 200;
+      r.answerFirstAt = startAt;
+      socket.write(
+        `HTTP/1.1 200 OK\r\ncontent-type: ${UPLOAD_PACK_RESULT}\r\n` +
+          (framing === "chunked"
+            ? "transfer-encoding: chunked\r\n"
+            : `content-length: ${answerBytes}\r\n`) +
+          "cache-control: no-cache\r\n\r\n",
+      );
+      const put = async (part: Buffer) => {
+        raw.update(part);
+        rawBytes += part.length;
+        const ok = socket.write(part);
+        if (rawBytes >= nextMark) {
+          progress.push([now(), rawBytes]);
+          nextMark += MIB;
+        }
+        if (!ok) {
+          falseWrites += 1;
+          const from = now();
+          await drained(socket);
+          const ms = now() - from;
+          drainWaitMs += ms;
+          longestDrainMs = Math.max(longestDrainMs, ms);
+          if (ms >= 1_000) longWaits.push({ from, ms, raw: rawBytes });
+        }
+      };
+      let left = answerBytes;
+      while (left > 0 && !socket.destroyed) {
+        const data = next().subarray(0, Math.min(64 * 1024, left));
+        left -= data.length;
+        payloadHash.update(data);
+        payloadBytes += data.length;
+        await put(
+          framing === "chunked"
+            ? Buffer.concat([
+                Buffer.from(`${data.length.toString(16)}\r\n`),
+                data,
+                Buffer.from("\r\n"),
+              ])
+            : Buffer.from(data),
+        );
+      }
+      if (left === 0 && framing === "chunked" && !socket.destroyed)
+        await put(Buffer.from("0\r\n\r\n"));
+      const lastWriteAt = now();
+      r.answerLastAt = lastWriteAt;
+      const rawSha = raw.digest("hex");
+      r.answerBodySha = rawSha;
+      if (!socket.destroyed) socket.end();
+      emit({
+        ev: "answered",
+        n: r.n,
+        repo: r.repo,
+        framing,
+        complete: left === 0,
+        rawBytes,
+        payloadBytes,
+        rawSha,
+        payloadSha: payloadHash.digest("hex"),
+        falseWrites,
+        drainWaitMs: Math.round(drainWaitMs),
+        longestDrainMs: Math.round(longestDrainMs),
+        longWaits,
+        progress,
+        startAt,
+        lastWriteAt,
+      });
+    };
+    /**
+     * Task-1567 V7: the clone repository through `git http-backend` (v0 and
+     * v2, a gzip request body), its CGI answer sent with a length.
+     */
+    const backend = (r: FakeRecord, body: Buffer) => {
+      const env: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH ?? "",
+        HOME: process.cwd(),
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_PROJECT_ROOT: cloneRoot,
+        GIT_HTTP_EXPORT_ALL: "1",
+        REQUEST_METHOD: r.method,
+        PATH_INFO: r.path,
+        QUERY_STRING: r.query,
+        CONTENT_TYPE: r.contentType,
+        ...(r.method === "POST" ? { CONTENT_LENGTH: String(body.length) } : {}),
+        ...(r.contentEncoding
+          ? { HTTP_CONTENT_ENCODING: r.contentEncoding }
+          : {}),
+        ...(r.gitProtocol ? { GIT_PROTOCOL: r.gitProtocol } : {}),
+      };
+      const child = spawn("git", ["http-backend"], {
+        env,
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+      const out: Buffer[] = [];
+      child.stdout.on("data", (data: Buffer) => out.push(data));
+      child.stdin.on("error", () => {});
+      child.stdin.end(body);
+      child.on("close", () => {
+        const all = Buffer.concat(out);
+        let end = all.indexOf("\r\n\r\n");
+        let skip = 4;
+        if (end < 0) {
+          end = all.indexOf("\n\n");
+          skip = 2;
+        }
+        const head = end < 0 ? "" : all.subarray(0, end).toString("latin1");
+        const field = (name: string) =>
+          new RegExp(`^${name}:\\s*(.*?)\\s*$`, "im").exec(head)?.[1];
+        const status = Number(/^(\d{3})/.exec(field("status") ?? "200")?.[1]);
+        const answer = end < 0 ? Buffer.alloc(0) : all.subarray(end + skip);
+        r.answerStatus = status;
+        r.answerBodySha = sha(answer);
+        r.answerFirstAt = now();
+        socket.write(
+          `HTTP/1.1 ${status} X\r\ncontent-type: ${field("content-type") ?? "text/plain"}\r\ncache-control: no-cache\r\ncontent-length: ${answer.length}\r\n\r\n`,
+        );
+        socket.write(answer);
+        r.answerLastAt = now();
+      });
+    };
+    const uploadPack = (r: FakeRecord) => {
+      const framing = BIG_ANSWERS[r.repo];
+      if (framing && r.method === "POST" && answerBytes > 0)
+        return void bigAnswer(r, framing);
+      if (r.repo === CLONE_REPO && cloneRoot !== "")
+        return backend(r, Buffer.concat(collected.get(r) ?? []));
+      plain(r, 404, "text/plain", "fake: no such repository\n");
+    };
     const onEnd = (r: FakeRecord) => {
       if (answered) return;
+      if (r.service === "upload-pack") {
+        uploadPack(r);
+        collected.delete(r);
+        return;
+      }
       if (r.method === "GET")
         return plain(r, 200, ADVERTISEMENT_TYPE, EMPTY_ADVERTISEMENT);
       if (r.contentLength === 4) {
@@ -544,6 +735,8 @@ async function roleFake(): Promise<void> {
       const r = record!;
       r.payload += part.length;
       payload!.update(part);
+      const keep = collected.get(r);
+      if (keep && r.payload <= 16 * MIB) keep.push(Buffer.from(part));
       onPayload(r);
     };
     const endBody = () => {
@@ -579,9 +772,18 @@ async function roleFake(): Promise<void> {
             );
           }
           const match =
-            /^\/([^/]+)\/([^/]+?)(?:\.git)?\/(info\/refs|git-receive-pack)/.exec(
+            /^\/([^/]+)\/([^/]+?)(?:\.git)?\/(info\/refs|git-receive-pack|git-upload-pack)/.exec(
               target,
             );
+          const [path = "", query = ""] = target.split("?");
+          const service =
+            match?.[3] === "git-upload-pack" ||
+            (match?.[3] === "info/refs" &&
+              /service=git-upload-pack/.test(query))
+              ? "upload-pack"
+              : match
+                ? "receive-pack"
+                : "?";
           const length = headers.get("content-length");
           const r: FakeRecord = {
             n: records.length + 1,
@@ -605,8 +807,16 @@ async function roleFake(): Promise<void> {
             answerLastAt: undefined,
             authSha: sha(headers.get("authorization") ?? ""),
             ticketSeen: lines.some((line) => line.includes("pdpt_")),
+            service,
+            path,
+            query,
+            contentType: headers.get("content-type") ?? "",
+            contentEncoding: headers.get("content-encoding") ?? "",
+            gitProtocol: headers.get("git-protocol") ?? "",
           };
           records.push(r);
+          if (r.service === "upload-pack" && r.repo === CLONE_REPO)
+            collected.set(r, []);
           record = r;
           raw = createHash("sha256");
           payload = createHash("sha256");
@@ -727,6 +937,12 @@ async function roleFake(): Promise<void> {
     totals: () => ({
       bytes: records.reduce((sum, one) => sum + one.rawBytes, 0),
     }),
+    /** Task-1567 V7: the big answers' size and the clone repository's root. */
+    configure: (message) => {
+      answerBytes = message.answerBytes as number;
+      cloneRoot = message.cloneRoot as string;
+      return {};
+    },
     release: () => {
       const count = held.length;
       for (const one of held.splice(0)) one();
@@ -758,16 +974,88 @@ async function roleFake(): Promise<void> {
 /**
  * github.com's OAuth exchange and api.github.com's `/user`, enough for the
  * in-process vault's connect; the token it issues is this process's alone.
+ * Task-1567 V7: also the vault's read mint for a fetch (the repository as
+ * the user's token sees it, its installation, and `access_tokens` naming
+ * exactly that repository with read permissions), answering
+ * `installationToken`; `counts` are the mints and repository checks.
  */
-async function oauthStandIn(accessToken: string, refreshToken: string) {
+async function oauthStandIn(
+  accessToken: string,
+  refreshToken: string,
+  installationToken: string,
+) {
   const material = edgeTlsFor(["github.com", "api.github.com"], undefined);
+  const counts = { repoChecks: 0, installations: 0, mints: 0, revokes: 0 };
+  const ids = new Map<string, number>();
+  const idOf = (repo: string) => {
+    if (!ids.has(repo)) ids.set(repo, 9_300 + ids.size);
+    return ids.get(repo)!;
+  };
+  const INSTALLATION = 77;
   const server = https.createServer(
     { key: material.serverKeyPem, cert: material.serverCertPem },
     (req, res) => {
-      req.resume();
+      const parts: Buffer[] = [];
+      req.on("data", (part: Buffer) => parts.push(part));
       req.on("end", () => {
-        const path = (req.url ?? "").split("?")[0];
+        const path = (req.url ?? "").split("?")[0] ?? "";
+        const bearer = req.headers.authorization ?? "";
         res.setHeader("content-type", "application/json");
+        const repo = /^\/repos\/castlabs\/([^/]+)(\/installation)?$/.exec(path);
+        if (req.method === "GET" && repo && !repo[2]) {
+          counts.repoChecks += 1;
+          if (bearer !== `Bearer ${accessToken}`) {
+            res.statusCode = 401;
+            res.end("{}");
+            return;
+          }
+          res.end(
+            JSON.stringify({
+              id: idOf(repo[1]!),
+              full_name: `${OWNER}/${repo[1]!}`,
+              private: true,
+              permissions: { pull: true, push: true },
+            }),
+          );
+          return;
+        }
+        if (req.method === "GET" && repo?.[2]) {
+          counts.installations += 1;
+          res.end(JSON.stringify({ id: INSTALLATION }));
+          return;
+        }
+        if (
+          req.method === "POST" &&
+          path === `/app/installations/${INSTALLATION}/access_tokens`
+        ) {
+          counts.mints += 1;
+          const asked = JSON.parse(Buffer.concat(parts).toString("utf8")) as {
+            repository_ids?: number[];
+          };
+          const rid = asked.repository_ids?.[0];
+          const name = [...ids].find(([, id]) => id === rid)?.[0];
+          if (asked.repository_ids?.length !== 1 || name === undefined) {
+            res.statusCode = 422;
+            res.end("{}");
+            return;
+          }
+          res.statusCode = 201;
+          res.end(
+            JSON.stringify({
+              token: installationToken,
+              expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+              permissions: { contents: "read", metadata: "read" },
+              repositories: [{ id: rid, full_name: `${OWNER}/${name}` }],
+            }),
+          );
+          return;
+        }
+        if (req.method === "DELETE" && path === "/installation/token") {
+          counts.revokes += 1;
+          res.statusCode = 204;
+          res.end();
+          return;
+        }
         if (path === "/login/oauth/access_token") {
           res.end(
             JSON.stringify({
@@ -793,6 +1081,7 @@ async function oauthStandIn(accessToken: string, refreshToken: string) {
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   const port = (server.address() as net.AddressInfo).port;
   return {
+    counts,
     endpoint: {
       connect: { host: "127.0.0.1", port },
       ca: material.caCertPem,
@@ -820,7 +1109,10 @@ async function roleEdge(dir: string): Promise<void> {
     refreshToken: randomBytes(20).toString("hex"),
     clientSecret: randomBytes(20).toString("hex"),
     code: randomBytes(10).toString("hex"),
+    /** Task-1567 V7: the read installation token the stand-in mints. */
+    installationToken: `ghs_${randomBytes(18).toString("hex")}`,
   };
+  let standIn: { repoChecks: number; mints: number } | undefined;
   let edgeStateDir = "";
   let requests:
     | {
@@ -832,7 +1124,12 @@ async function roleEdge(dir: string): Promise<void> {
   const emit = serveControl({
     start: async (message) => {
       const { accessToken } = secrets;
-      const oauth = await oauthStandIn(accessToken, secrets.refreshToken);
+      const oauth = await oauthStandIn(
+        accessToken,
+        secrets.refreshToken,
+        secrets.installationToken,
+      );
+      standIn = oauth.counts;
       const stateDir = mkdtempSync(join(dir, "edge-"));
       edgeStateDir = stateDir;
       const fake = message.fake as { port: number; ca: string };
@@ -882,10 +1179,15 @@ async function roleEdge(dir: string): Promise<void> {
         authSha: sha(
           `Basic ${Buffer.from(`${LOGIN}:${accessToken}`).toString("base64")}`,
         ),
+        installSha: sha(
+          `Basic ${Buffer.from(`x-access-token:${secrets.installationToken}`).toString("base64")}`,
+        ),
         stateDir,
       };
     },
     inFlight: () => ({ n: route?.inFlight ?? -1 }),
+    /** Task-1567 V7: the stand-in's counts (numbers only). */
+    standIn: () => ({ ...standIn }),
     /** F023: the model requests the edge recorded since `since` (epoch ms). */
     modelRequests: (message) => ({
       records: (
@@ -921,6 +1223,10 @@ async function roleEdge(dir: string): Promise<void> {
       const basicValue = Buffer.from(
         `${LOGIN}:${secrets.accessToken}`,
       ).toString("base64");
+      // Task-1567 (V5): the read installation token, as sent and encoded.
+      const installBasic = Buffer.from(
+        `x-access-token:${secrets.installationToken}`,
+      ).toString("base64");
       const all = [
         secrets.accessToken,
         secrets.refreshToken,
@@ -929,6 +1235,9 @@ async function roleEdge(dir: string): Promise<void> {
         basicValue,
         Buffer.from(secrets.accessToken).toString("base64"),
         `Basic ${basicValue}`,
+        secrets.installationToken,
+        installBasic,
+        Buffer.from(secrets.installationToken).toString("base64"),
       ];
       const noRefresh = all.filter((one) => one !== secrets.refreshToken);
       const hits = (text: string, needles: string[]) =>
@@ -968,7 +1277,8 @@ async function roleEdge(dir: string): Promise<void> {
       // Nonvacuous: the same matcher finds the Basic form in a line made here.
       const control =
         hits(`authorization: Basic ${basicValue}`, all) &&
-        hits(`x ${secrets.refreshToken} x`, all);
+        hits(`x ${secrets.refreshToken} x`, all) &&
+        hits(`authorization: Basic ${installBasic}`, all);
       return {
         needles: all.length,
         lines: scanned.length,
@@ -1528,6 +1838,8 @@ interface Stack {
   relayPort: number;
   socketPath: string;
   authSha: string;
+  /** Task-1567 V7: sha256 of the `Basic` form of the edge's read installation token. */
+  installSha: string;
   edgeStateDir: string;
   relayDir: string;
   /** The fake's listening port: the edge upstream's peer (J-3). */
@@ -3628,6 +3940,599 @@ async function connectionCost(s: Stack, since: number) {
   };
 }
 
+// --- Task-1567 V7: the fetch row (upload-pack through edge and relay) -------------
+
+/** Streaming de-chunker: payload bytes out, `whole` at the last chunk's CRLF. */
+function dechunker() {
+  let state: "size" | "data" | "crlf" | "trailer" | "done" = "size";
+  let line = "";
+  let left = 0;
+  const out = { whole: false, error: false };
+  return {
+    out,
+    feed(data: Buffer, onPayload: (part: Buffer) => void): void {
+      let at = 0;
+      while (at < data.length && state !== "done" && !out.error) {
+        if (state === "size" || state === "trailer") {
+          const nl = data.indexOf(0x0a, at);
+          const end = nl < 0 ? data.length : nl + 1;
+          line += data.subarray(at, end).toString("latin1");
+          at = end;
+          if (nl < 0) break;
+          const text = line.replace(/\r?\n$/, "");
+          line = "";
+          if (state === "trailer") {
+            if (text === "") {
+              state = "done";
+              out.whole = true;
+            }
+            continue;
+          }
+          const size = parseInt(text.split(";")[0]!, 16);
+          if (Number.isNaN(size)) {
+            out.error = true;
+            break;
+          }
+          if (size === 0) state = "trailer";
+          else {
+            left = size;
+            state = "data";
+          }
+        } else if (state === "data") {
+          const take = Math.min(left, data.length - at);
+          onPayload(data.subarray(at, at + take));
+          at += take;
+          left -= take;
+          if (!left) state = "crlf";
+        } else {
+          // The CRLF after a chunk, possibly split across reads.
+          line += data.subarray(at, at + 1).toString("latin1");
+          at += 1;
+          if (line.length === 2) {
+            if (line !== "\r\n") out.error = true;
+            line = "";
+            state = "size";
+          }
+        }
+      }
+    },
+  };
+}
+
+interface FetchRead {
+  status: number;
+  head: string;
+  rawSha: string;
+  payloadSha: string;
+  rawBytes: number;
+  payloadBytes: number;
+  whole: boolean;
+  framing: string;
+  startAt: number;
+  headAt: number | undefined;
+  wholeAt: number | undefined;
+  closeAt: number | undefined;
+  stall: { from: number; to: number } | undefined;
+  pauses: number;
+  pausedMs: number;
+  /** [epoch ms, raw answer bytes consumed] at every read. */
+  timeline: [number, number][];
+  error: string | undefined;
+}
+
+/**
+ * One upload-pack POST through the relay with a ticket (a protocol v2
+ * `command=fetch` request), its answer read slowly: a full stall of
+ * `stallMs` once the head is in, then `pauseMs` per whole MiB consumed (the
+ * sink's pacing rule). Ends when the answer is whole (then closes), at
+ * close, or rejects past `ms`.
+ */
+function slowFetch(
+  s: Stack,
+  repo: string,
+  ticket: string,
+  pacing: { stallMs: number; pauseMs: number },
+  ms: number,
+): Promise<FetchRead> {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ port: s.relayPort, host: "127.0.0.1" });
+    const raw = createHash("sha256");
+    const payload = createHash("sha256");
+    const chunked = dechunker();
+    const r: FetchRead = {
+      status: 0,
+      head: "",
+      rawSha: "",
+      payloadSha: "",
+      rawBytes: 0,
+      payloadBytes: 0,
+      whole: false,
+      framing: "",
+      startAt: now(),
+      headAt: undefined,
+      wholeAt: undefined,
+      closeAt: undefined,
+      stall: undefined,
+      pauses: 0,
+      pausedMs: 0,
+      timeline: [],
+      error: undefined,
+    };
+    let headBuf = Buffer.alloc(0);
+    let length: number | undefined;
+    let quantum = 0;
+    let settled = false;
+    const timer = setTimeout(() => {
+      socket.destroy();
+      finish(new Error(`${repo}: no end within ${ms} ms`));
+    }, ms);
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      r.rawSha = raw.digest("hex");
+      r.payloadSha = payload.digest("hex");
+      if (error) reject(error);
+      else resolve(r);
+    };
+    const body = (data: Buffer) => {
+      raw.update(data);
+      r.rawBytes += data.length;
+      r.timeline.push([now(), r.rawBytes]);
+      if (r.framing === "chunked")
+        chunked.feed(data, (part) => {
+          payload.update(part);
+          r.payloadBytes += part.length;
+        });
+      else {
+        payload.update(data);
+        r.payloadBytes += data.length;
+      }
+      if (chunked.out.error) r.error = "bad chunk framing";
+      const whole =
+        r.framing === "chunked"
+          ? chunked.out.whole
+          : length !== undefined && r.payloadBytes >= length;
+      if (whole && !r.whole) {
+        r.whole = true;
+        r.wholeAt = now();
+        socket.end();
+        return;
+      }
+      quantum += data.length;
+      const due = Math.floor(quantum / MIB);
+      if (due > 0 && r.stall) {
+        quantum -= due * MIB;
+        r.pauses += due;
+        socket.pause();
+        const from = now();
+        setTimeout(() => {
+          r.pausedMs += now() - from;
+          socket.resume();
+        }, due * pacing.pauseMs);
+      }
+    };
+    socket.on("data", (data: Buffer) => {
+      if (r.headAt !== undefined) return body(data);
+      headBuf = Buffer.concat([headBuf, data]);
+      const end = headBuf.indexOf("\r\n\r\n");
+      if (end < 0) return;
+      r.headAt = now();
+      r.head = headBuf.subarray(0, end).toString("latin1");
+      r.status = Number(/^HTTP\/1\.1 (\d{3})/.exec(r.head)?.[1] ?? 0);
+      const field = (name: string) =>
+        new RegExp(`^${name}:\\s*(.*)$`, "im").exec(r.head)?.[1]?.trim();
+      const cl = field("content-length");
+      if (/chunked/i.test(field("transfer-encoding") ?? ""))
+        r.framing = "chunked";
+      else if (cl !== undefined) {
+        r.framing = "length";
+        length = Number(cl);
+      } else r.framing = "close";
+      const rest = headBuf.subarray(end + 4);
+      headBuf = Buffer.alloc(0);
+      if (rest.length) body(rest);
+      // The full stall, once, right after the head.
+      if (pacing.stallMs > 0 && !r.whole) {
+        const from = now();
+        socket.pause();
+        setTimeout(() => {
+          r.stall = { from, to: now() };
+          socket.resume();
+        }, pacing.stallMs);
+      } else r.stall = { from: now(), to: now() };
+    });
+    socket.on("error", (err) => {
+      r.error ??= err.message;
+    });
+    socket.on("close", () => {
+      r.closeAt = now();
+      finish();
+    });
+    const request = pkt("command=fetch\n") + "0001" + pkt("done\n") + "0000";
+    socket.write(
+      `POST /github-git/${OWNER}/${repo}.git/git-upload-pack HTTP/1.1\r\n` +
+        `Host: 127.0.0.1:${s.relayPort}\r\n` +
+        `Authorization: ${basic(ticket)}\r\n` +
+        "Content-Type: application/x-git-upload-pack-request\r\n" +
+        `Accept: ${UPLOAD_PACK_RESULT}\r\n` +
+        "Git-Protocol: version=2\r\n" +
+        `Content-Length: ${Buffer.byteLength(request)}\r\n` +
+        "\r\n" +
+        request,
+    );
+  });
+}
+
+/** git with its stdout, for the fetch row's real clone. */
+function gitOut(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  args: string[],
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((done) => {
+    execFile(
+      "git",
+      args,
+      { cwd, env, timeout: GIT_BOUND_MS + 5_000, killSignal: "SIGKILL" },
+      (err, stdout, stderr) => {
+        const failure = err as (Error & { code?: unknown }) | null;
+        done({
+          code: failure
+            ? typeof failure.code === "number"
+              ? failure.code
+              : -1
+            : 0,
+          stdout: stdout.trim(),
+          stderr,
+        });
+      },
+    );
+  });
+}
+
+const mibOne = (bytes: number) => +(bytes / MIB).toFixed(1);
+
+/**
+ * Task-1567 V7, the fetch row on its own stack `f` (production limits, the
+ * switch off, so every fetch carries the vault's read installation token):
+ *
+ * 1. A real small `git clone` (protocol v2) and a protocol v0 fetch of a
+ *    new commit through the route, against `git http-backend` behind the
+ *    stand-in.
+ * 2. Two 512 MiB upload-pack answers (chunked, then Content-Length), each
+ *    read by a slow client: byte parity (raw and payload sha256), the
+ *    reader at its pacing floor, backpressure (a `false` write, a drain wait
+ *    over the stall, no progress over its second half, the stand-in never
+ *    more than 64 MiB ahead), and edge and relay within 64 MiB of their
+ *    idle baseline in the stream's window.
+ * 3. The stack's peak, and its residual `QUIESCENT_MS` after the streams,
+ *    within 64 MiB of that baseline, whatever the load class (strict).
+ * 4. The stand-in saw only the installation token's `Basic` form, never a
+ *    ticket; every edge line that chose a credential chose `installation`.
+ */
+async function phaseFetch(s: Stack, fake: Child, work: string, sizes: Sizes) {
+  const since = now();
+  const fromRecord = await fakeCount(fake);
+  // The real repository: two commits with 1 MiB of seeded data each.
+  const gitDir = mkdtempSync(join(work, "fetch-git-"));
+  for (const sub of ["home", "xdg"]) mkdirSync(join(gitDir, sub));
+  const shim = join(gitDir, "helper.sh");
+  writeFileSync(
+    shim,
+    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(process.argv[1]!)} git-credential ${JSON.stringify(s.socketPath)} "$1"\n`,
+  );
+  chmodSync(shim, 0o700);
+  const config = join(gitDir, "config");
+  writeFileSync(
+    config,
+    [
+      `[credential "http://127.0.0.1:${s.relayPort}"]`,
+      "\thelper =",
+      `\thelper = "!${shim}"`,
+      "\tuseHttpPath = true",
+      "[user]",
+      "\temail = test@example.org",
+      "\tname = Test",
+      "",
+    ].join("\n"),
+  );
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH,
+    HOME: join(gitDir, "home"),
+    XDG_CONFIG_HOME: join(gitDir, "xdg"),
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: config,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_ALLOW_PROTOCOL: "file:http",
+  };
+  const ok = async (cwd: string, args: string[]) => {
+    const result = await gitOut(cwd, env, args);
+    assert.equal(result.code, 0, `git ${args[0]}: ${result.stderr}`);
+    return result.stdout;
+  };
+  const root = join(work, "upstream");
+  const bare = join(root, OWNER, `${CLONE_REPO}.git`);
+  mkdirSync(join(root, OWNER), { recursive: true });
+  await ok(work, ["init", "-q", "--bare", "-b", "main", bare]);
+  const seed = join(gitDir, "seed");
+  await ok(gitDir, ["init", "-q", "-b", "main", seed]);
+  const next = seeded("v7-clone");
+  const commit = async (name: string) => {
+    writeFileSync(
+      join(seed, name),
+      Buffer.concat(Array.from({ length: 16 }, () => next())),
+    );
+    await ok(seed, ["add", name]);
+    await ok(seed, ["commit", "-q", "-m", name]);
+    await ok(seed, ["push", "-q", bare, "HEAD:refs/heads/main"]);
+    return ok(seed, ["rev-parse", "HEAD"]);
+  };
+  const first = await commit("one.bin");
+  await fake.ask("configure", {
+    answerBytes: sizes.answerBytes,
+    cloneRoot: root,
+  });
+
+  const route = `http://127.0.0.1:${s.relayPort}/github-git/${OWNER}/${CLONE_REPO}.git`;
+  const dest = join(gitDir, "clone");
+  const cloneStart = now();
+  const cloned = await gitOut(gitDir, env, ["clone", "-q", route, dest]);
+  const cloneMs = Math.round(now() - cloneStart);
+  check(
+    cloned.code === 0,
+    `fetch: the real clone failed (code ${cloned.code}): ${cloned.stderr
+      .split("\n")
+      .filter((line) => line && !line.includes("pdpt_"))
+      .join(" | ")}`,
+  );
+  const cloneHead =
+    cloned.code === 0 ? await ok(dest, ["rev-parse", "HEAD"]) : "";
+  check(cloneHead === first, "fetch: the clone's HEAD is not the repository's");
+  // A commit the clone lacks, fetched with protocol v0.
+  const second = await commit("two.bin");
+  const fetched =
+    cloned.code === 0
+      ? await gitOut(dest, env, [
+          "-c",
+          "protocol.version=0",
+          "fetch",
+          "-q",
+          "origin",
+        ])
+      : { code: -1, stdout: "", stderr: "" };
+  check(
+    fetched.code === 0,
+    `fetch: the v0 fetch failed (code ${fetched.code})`,
+  );
+  const fetchedHead =
+    fetched.code === 0 ? await ok(dest, ["rev-parse", "origin/main"]) : "";
+  check(fetchedHead === second, "fetch: the v0 fetch did not bring the commit");
+  const cloneRecords = (await records(fake, fromRecord)).filter(
+    (one) => one.repo === CLONE_REPO,
+  );
+  const authed = cloneRecords.filter((one) => one.authSha !== sha(""));
+  const posts = authed.filter((one) => one.method === "POST");
+  check(
+    authed.length >= 4 && posts.length >= 2,
+    `fetch: the clone and fetch reached the stand-in ${authed.length} times (${posts.length} POST)`,
+  );
+  check(
+    cloneRecords.every((one) => one.service === "upload-pack"),
+    "fetch: a clone request was not upload-pack",
+  );
+  check(
+    authed.every((one) => one.authSha === s.installSha),
+    "fetch: a clone request carried another credential than the installation token",
+  );
+  check(
+    cloneRecords.every((one) => !one.ticketSeen),
+    "fetch: a ticket reached the stand-in",
+  );
+  check(
+    authed.some((one) => one.gitProtocol === "version=2") &&
+      authed.some((one) => !one.gitProtocol.includes("version=2")),
+    "fetch: the clone and fetch did not use protocol v2 and v0",
+  );
+  const clone = {
+    cloneMs,
+    cloneCode: cloned.code,
+    fetchCode: fetched.code,
+    headMatches: cloneHead === first,
+    fetchedMatches: fetchedHead === second,
+    requests: cloneRecords.map(
+      (one) =>
+        `${one.method} ${one.path.split("/").pop()} ${one.gitProtocol || "-"} ${one.contentEncoding || "-"} ${one.answerStatus ?? "-"} ${one.authSha === s.installSha ? "installation" : one.authSha === sha("") ? "none" : "other"}`,
+    ),
+  };
+
+  // The 512 MiB answers.
+  const answered = async (repo: string, from: number) => {
+    const deadline = now() + 60_000;
+    for (;;) {
+      const hit = fake.events.find(
+        (one, i) => i >= from && one.ev === "answered" && one.repo === repo,
+      );
+      if (hit) return hit;
+      if (now() > deadline)
+        throw new Error(`fake: no answered event for ${repo}`);
+      await delay(20);
+    }
+  };
+  const pacing = { stallMs: sizes.answerStallMs, pauseMs: sizes.answerPauseMs };
+  const streams: Message[] = [];
+  for (const [repo, framing] of Object.entries(BIG_ANSWERS)) {
+    const ticket = await ticketFor(s, repo);
+    const fromEvent = fake.events.length;
+    const fromRecords = await fakeCount(fake);
+    const window = s.rss!.segment();
+    const startAt = now();
+    const result = await slowFetch(s, repo, ticket, pacing, 900_000);
+    const over = window.stop();
+    const durationMs = Math.round(now() - startAt);
+    const a = await answered(repo, fromEvent);
+    const request = (await records(fake, fromRecords)).find(
+      (one) => one.repo === repo,
+    );
+    const timeline = result.timeline;
+    const consumedAt = (t: number) => {
+      let lo = 0;
+      let hi = timeline.length - 1;
+      let best = 0;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (timeline[mid]![0] <= t) {
+          best = timeline[mid]![1];
+          lo = mid + 1;
+        } else hi = mid - 1;
+      }
+      return best;
+    };
+    const progress = a.progress as [number, number][];
+    let maxLead = 0;
+    for (const [t, written] of progress)
+      maxLead = Math.max(maxLead, written - consumedAt(t));
+    const writtenBy = (t: number) =>
+      progress.reduce((m, [at, w]) => (at <= t ? Math.max(m, w) : m), 0);
+    const stall = result.stall;
+    const plateau =
+      stall !== undefined &&
+      writtenBy(stall.from + pacing.stallMs / 2) === writtenBy(stall.to);
+    const longWaits = a.longWaits as { from: number; ms: number }[];
+    const stallWait = stall
+      ? longWaits.find(
+          (one) => one.from < stall.to && one.from + one.ms > stall.from,
+        )
+      : undefined;
+    const parity =
+      result.status === 200 &&
+      result.whole &&
+      a.complete === true &&
+      result.rawSha === a.rawSha &&
+      result.payloadSha === a.payloadSha &&
+      result.payloadBytes === sizes.answerBytes &&
+      result.rawBytes === a.rawBytes;
+    const name = `fetch ${repo}`;
+    check(
+      parity,
+      `${name}: status/whole/sha256 parity (status ${result.status}, whole ${result.whole}, client ${result.payloadBytes} B, stand-in ${String(a.payloadBytes)} B)`,
+    );
+    check(result.framing === framing, `${name}: framing ${result.framing}`);
+    check(
+      new RegExp(`^content-type:\\s*${UPLOAD_PACK_RESULT}\\s*$`, "im").test(
+        result.head,
+      ),
+      `${name}: the upload-pack content-type did not arrive`,
+    );
+    check(result.error === undefined, `${name}: client error ${result.error}`);
+    check(
+      request?.authSha === s.installSha && request.ticketSeen === false,
+      `${name}: the stand-in did not see the installation token alone`,
+    );
+    check(
+      result.pausedMs >= result.pauses * pacing.pauseMs * 0.95 &&
+        durationMs >= result.pauses * pacing.pauseMs + pacing.stallMs,
+      `${name}: the reader was not at its pacing floor`,
+    );
+    check(
+      (a.falseWrites as number) > 0,
+      `${name}: the stand-in never met backpressure`,
+    );
+    check(plateau, `${name}: the stand-in kept writing through the stall`);
+    check(
+      stallWait !== undefined && stallWait.ms >= pacing.stallMs / 2,
+      `${name}: no stand-in drain wait covering the stall`,
+    );
+    check(
+      maxLead <= RSS_LIMIT,
+      `${name}: the stand-in ran ${mibOne(maxLead)} MiB ahead of the reader (bound 64)`,
+    );
+    for (const proc of ["edge", "relay"])
+      check(
+        (over[proc] ?? Infinity) <= RSS_LIMIT,
+        `${name}: ${proc} ${mibOne(over[proc] ?? Number.NaN)} MiB over its idle baseline (bound 64)`,
+      );
+    rssBound(`fetch-${repo}`, true);
+    streams.push({
+      repo,
+      framing: result.framing,
+      status: result.status,
+      whole: result.whole,
+      payloadBytes: result.payloadBytes,
+      rawParity: result.rawSha === a.rawSha,
+      payloadParity: result.payloadSha === a.payloadSha,
+      durationMs,
+      slowReader: {
+        stallMs: pacing.stallMs,
+        pauseMsPerMiB: pacing.pauseMs,
+        pauses: result.pauses,
+        pausedMs: Math.round(result.pausedMs),
+      },
+      backpressure: {
+        falseWrites: a.falseWrites,
+        drainWaitMs: a.drainWaitMs,
+        longestDrainMs: a.longestDrainMs,
+        waitDuringStallMs: stallWait ? Math.round(stallWait.ms) : null,
+        plateau,
+        maxLeadMiB: mibOne(maxLead),
+      },
+      windowOverBaselineMiB: mibOf(over),
+    });
+  }
+
+  const inFlight = (await s.edge.ask("inFlight")).n;
+  check(
+    inFlight === 0,
+    `fetch: the edge has ${String(inFlight)} requests in flight`,
+  );
+  const standIn = await s.edge.ask("standIn");
+  check(
+    (standIn.mints as number) >= 1,
+    "fetch: the vault never minted a read installation token",
+  );
+  // The edge's lines for this row: every one that chose a credential chose
+  // the installation token, and was forwarded.
+  const lines = (
+    (await s.edge.ask("lines", { since })).lines as string[]
+  ).filter((line) => /credential=/.test(line) && !/credential=none/.test(line));
+  check(
+    lines.length >= posts.length + Object.keys(BIG_ANSWERS).length,
+    `fetch: ${lines.length} edge lines chose a credential`,
+  );
+  check(
+    lines.every(
+      (line) =>
+        line.includes("credential=installation") &&
+        line.includes("outcome=forwarded"),
+    ),
+    "fetch: an edge line chose another credential, or was not forwarded",
+  );
+
+  // Quiescent residual and the stack's peak, both strictly within 64 MiB.
+  await delay(QUIESCENT_MS);
+  const residual = residualCheck(s.rss!.residual(), ["relay", "edge"]);
+  for (const failure of residual.failures) check(false, `fetch ${failure}`);
+  const final = s.rss!.final();
+  for (const [proc, over] of Object.entries(final.peakOver))
+    check(
+      over <= RSS_LIMIT,
+      `rss f: ${proc} peak ${mibOne(over)} MiB over its run baseline (bound 64, strict)`,
+    );
+  note("fetch", {
+    clone,
+    streams,
+    standIn,
+    edgeLines: lines.length,
+    rss: {
+      baselineMiB: final.baselineMiB,
+      peakOverMiB: final.peakOverMiB,
+      residualAfterMs: QUIESCENT_MS,
+      residual: residual.byProcess,
+      boundMiB: RSS_LIMIT / MIB,
+    },
+  });
+}
+
 // --- hygiene -------------------------------------------------------------------
 
 function filesUnder(dir: string): string[] {
@@ -3771,6 +4676,7 @@ async function main(
         relayPort: port as number,
         socketPath,
         authSha: startedEdge.authSha as string,
+        installSha: startedEdge.installSha as string,
         edgeStateDir: startedEdge.stateDir as string,
         relayDir,
         fakePort: fakeAt.port,
@@ -3838,6 +4744,26 @@ async function main(
     }
 
     const sizes = SIZES[mode === "quick" ? "quick" : "gate"]!;
+    // Task-1567 V7: the fetch row on its own stack, closing every V7 run;
+    // alone (gate sizes) in `fetch` mode, a shakedown and never a gate result.
+    const fetchRow = async () => {
+      const f = await stack("f", {});
+      f.rss = await rssBaseline([f.relay, f.edge]);
+      await phaseFetch(f, fake, work, sizes);
+      await hygiene(f, work);
+      await stop(f);
+    };
+    if (mode === "fetch") {
+      await fetchRow();
+      note("rssBounds", rssBounds);
+      await fake.stop();
+      note("allocator", allocator);
+      if (failures.length) throw new Error(failures.join("; "));
+      note("durationS", Math.round((now() - started) / 1000));
+      console.log(`report ${JSON.stringify(report)}`);
+      console.log(SUCCESS);
+      return;
+    }
     // J-1 Full: before every series; a failure is a harness defect.
     const self = await selftest(fake, {
       bodies: sizes.selftestBodies,
@@ -3948,6 +4874,7 @@ async function main(
     await phaseD16(d, fake);
     rssFinal("d", d);
     await stop(d);
+    await fetchRow();
     note("rssBounds", rssBounds);
     await relayModel();
 

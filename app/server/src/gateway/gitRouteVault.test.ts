@@ -74,7 +74,8 @@ const PAT_VIEW = encodeGithubPatRecord({
 async function scriptedVault(script: {
   hold: boolean;
   connectionWithId?: boolean;
-  pat?: boolean;
+  /** `error`: an old vault (< 1.4) that does not know `github-pat`. */
+  pat?: boolean | "error";
 }) {
   const releases: (() => void)[] = [];
   const state = { held: 0, tokenCalls: 0, patReads: 0 };
@@ -114,6 +115,10 @@ async function scriptedVault(script: {
           [VAULT_METHODS.integrationGet]: (payload) => {
             if (vaultBody(payload).integration === "github-pat") {
               state.patReads++;
+              if (script.pat === "error")
+                return Promise.reject(
+                  new WorkerMethodError("bad_request", "unknown integration"),
+                );
               return Promise.resolve(
                 script.pat
                   ? record(PAT_VIEW)
@@ -287,4 +292,49 @@ test("V3 through the real link: an id-less legacy connection pushes with its own
     refusal: "identity-unproven",
   });
   assert.equal(vault.state.tokenCalls, 0, "no installation token for a push");
+});
+
+test("V6(3) through the real link: an id-less legacy connection with the switch on and no PAT (an old vault's absent or unknown answer) pushes with its own token; C′ is never asked", async () => {
+  for (const pat of [false, "error"] as const) {
+    const vault = await scriptedVault({
+      hold: false,
+      connectionWithId: false,
+      pat,
+    });
+    const remote = await link(vault.port);
+    let coverageCalls = 0;
+    const resolve = (service: "receive-pack" | "upload-pack") =>
+      resolveGitRouteCredential(
+        {
+          vault: remote,
+          githubPersonalTokens: true,
+          coverage: () => {
+            coverageCalls++;
+            return Promise.resolve("uncovered");
+          },
+        },
+        "user-1",
+        NAME,
+        service,
+        new AbortController().signal,
+      );
+    const what = `P ${String(pat)}`;
+    assert.deepEqual(
+      await resolve("receive-pack"),
+      { kind: "user", authorization: basic("octo", ACCESS) },
+      what,
+    );
+    // A fetch with no PAT is the read installation token (T), as today.
+    assert.deepEqual(
+      await resolve("upload-pack"),
+      {
+        kind: "installation",
+        authorization: basic("x-access-token", INSTALLATION),
+      },
+      what,
+    );
+    assert.equal(coverageCalls, 0, `${what}: no C′ without a PAT`);
+    assert.equal(vault.state.patReads, 2, `${what}: P read once per request`);
+    assert.equal(vault.state.tokenCalls, 1, `${what}: T only for the fetch`);
+  }
 });

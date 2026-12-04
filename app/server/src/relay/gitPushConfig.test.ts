@@ -29,13 +29,14 @@ const seen: { method: string; url: string }[] = [];
 function run(
   args: string[],
   extra: NodeJS.ProcessEnv = {},
+  cwd = repo,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((done) => {
     execFile(
       "git",
       args,
       {
-        cwd: repo,
+        cwd,
         env: {
           PATH: process.env.PATH,
           HOME: join(dir, "home"),
@@ -250,4 +251,277 @@ test("V6: both credential blocks' helper lines come last, from the global file",
     new RegExp(`credential\\.http://127\\.0\\.0\\.1:${port}\\.helper $`),
   );
   assert.match(lines[3]!, /push-helper$/);
+});
+
+// --- Task-1567 V8 (F3, O7): the combined block with the namespace lines -----
+
+/** The user's lower-case GitHub login in the namespace block. */
+const LOGIN = "me";
+
+/**
+ * Task-1567 §6 on top of the blocks above, in its own global file and
+ * repository: the namespace `insteadOf` lines for `LOGIN`, which rewrite
+ * fetch and push.
+ */
+async function namespaceGit() {
+  const global = join(dir, "global-namespace");
+  const cwd = mkdtempSync(join(dir, "repo-namespace-"));
+  const route = `http://127.0.0.1:${port}/github-git/`;
+  writeFileSync(
+    global,
+    [
+      '[credential "https://github.com"]',
+      "\thelper =",
+      `\thelper = "!${quietHelper("read-helper")}"`,
+      "\tuseHttpPath = true",
+      '[url "https://github.com/"]',
+      "\tinsteadOf = git@github.com:",
+      `[credential "http://127.0.0.1:${port}"]`,
+      "\thelper =",
+      `\thelper = "!${quietHelper("push-helper")}"`,
+      "\tuseHttpPath = true",
+      `[url "${route}castlabs/"]`,
+      "\tpushInsteadOf = https://github.com/castlabs/",
+      "\tpushInsteadOf = git@github.com:castlabs/",
+      "\tpushInsteadOf = ssh://git@github.com/castlabs/",
+      `[url "${route}${LOGIN}/"]`,
+      `\tinsteadOf = https://github.com/${LOGIN}/`,
+      `\tinsteadOf = git@github.com:${LOGIN}/`,
+      `\tinsteadOf = ssh://git@github.com/${LOGIN}/`,
+      "",
+    ].join("\n"),
+  );
+  const env = { GIT_CONFIG_GLOBAL: global };
+  const git = async (...args: string[]) => {
+    const result = await run(args, env, cwd);
+    assert.equal(result.code, 0, `git ${args.join(" ")}: ${result.stderr}`);
+    return result.stdout.trim();
+  };
+  await git("init", "-q", "-b", "main");
+  await git("config", "user.email", "test@example.org");
+  await git("config", "user.name", "Test");
+  await git("commit", "-q", "--allow-empty", "-m", "one");
+  return {
+    route,
+    git,
+    run: (args: string[], extra: NodeJS.ProcessEnv = {}) =>
+      run(args, { ...env, ...extra }, cwd),
+  };
+}
+
+test("V8: the namespace block moves the user's https, scp and ssh remotes onto the route for fetch and push; a neighbour login, another casing and castlabs fetches stay", async (ctx) => {
+  if (skipReason) return ctx.skip(skipReason);
+  const ns = await namespaceGit();
+  const mine = `${ns.route}${LOGIN}/`;
+  const castlabs = `${ns.route}castlabs/`;
+  const remotes: [string, string, string, string][] = [
+    // name, url, push URL, fetch URL
+    [
+      "me-https",
+      `https://github.com/${LOGIN}/r.git`,
+      `${mine}r.git`,
+      `${mine}r.git`,
+    ],
+    // Longer than Task-1451's `git@github.com:` read rewrite, so it wins.
+    ["me-scp", `git@github.com:${LOGIN}/r.git`, `${mine}r.git`, `${mine}r.git`],
+    ["me-ssh", `ssh://git@github.com/${LOGIN}/r`, `${mine}r`, `${mine}r`],
+    // The prefix ends in `/`: a login that only starts with `me` stays.
+    [
+      "neighbour-https",
+      `https://github.com/${LOGIN}-other/r.git`,
+      `https://github.com/${LOGIN}-other/r.git`,
+      `https://github.com/${LOGIN}-other/r.git`,
+    ],
+    [
+      "neighbour-scp",
+      `git@github.com:${LOGIN}-other/r.git`,
+      `https://github.com/${LOGIN}-other/r.git`,
+      `https://github.com/${LOGIN}-other/r.git`,
+    ],
+    [
+      "neighbour-ssh",
+      `ssh://git@github.com/${LOGIN}-other/r.git`,
+      `ssh://git@github.com/${LOGIN}-other/r.git`,
+      `ssh://git@github.com/${LOGIN}-other/r.git`,
+    ],
+    // Only GitHub's lower-case login, byte for byte.
+    [
+      "cased",
+      "https://github.com/Me/r.git",
+      "https://github.com/Me/r.git",
+      "https://github.com/Me/r.git",
+    ],
+    [
+      "cased-scp",
+      "git@github.com:Me/r.git",
+      "https://github.com/Me/r.git",
+      "https://github.com/Me/r.git",
+    ],
+    // castlabs: fetch stays direct, push goes to the route, as today.
+    [
+      "castlabs-https",
+      "https://github.com/castlabs/r.git",
+      `${castlabs}r.git`,
+      "https://github.com/castlabs/r.git",
+    ],
+    [
+      "castlabs-scp",
+      "git@github.com:castlabs/r.git",
+      `${castlabs}r.git`,
+      "https://github.com/castlabs/r.git",
+    ],
+    [
+      "castlabs-ssh",
+      "ssh://git@github.com/castlabs/r",
+      `${castlabs}r`,
+      "ssh://git@github.com/castlabs/r",
+    ],
+  ];
+  for (const [name, url] of remotes) await ns.git("remote", "add", name, url);
+  for (const [name, , push, fetch] of remotes) {
+    assert.equal(await ns.git("remote", "get-url", "--push", name), push, name);
+    assert.equal(await ns.git("remote", "get-url", name), fetch, name);
+  }
+});
+
+test("V8 (F3): per-repository selection is an explicit route URL, never a prefix rule: castlabs/foo on the route verbatim, its neighbour castlabs/foo-bar fetches direct", async (ctx) => {
+  if (skipReason) return ctx.skip(skipReason);
+  const ns = await namespaceGit();
+  const explicit = `${ns.route}castlabs/foo.git`;
+  await ns.git("remote", "add", "foo", explicit);
+  await ns.git(
+    "remote",
+    "add",
+    "foo-bar",
+    "https://github.com/castlabs/foo-bar.git",
+  );
+  assert.equal(await ns.git("remote", "get-url", "foo"), explicit);
+  assert.equal(await ns.git("remote", "get-url", "--push", "foo"), explicit);
+  assert.equal(
+    await ns.git("remote", "get-url", "foo-bar"),
+    "https://github.com/castlabs/foo-bar.git",
+  );
+  assert.equal(
+    await ns.git("remote", "get-url", "--push", "foo-bar"),
+    `${ns.route}castlabs/foo-bar.git`,
+  );
+  // The explicit remote's fetch reaches the relay's listener as upload-pack;
+  // the neighbour's fetch never does (https is not allowed here).
+  seen.length = 0;
+  const fetched = await ns.run(["ls-remote", "foo"], {
+    GIT_ALLOW_PROTOCOL: "http",
+  });
+  assert.notEqual(fetched.code, 0);
+  assert.deepEqual(seen, [
+    {
+      method: "GET",
+      url: "/github-git/castlabs/foo.git/info/refs?service=git-upload-pack",
+    },
+  ]);
+  seen.length = 0;
+  const neighbour = await ns.run(["ls-remote", "foo-bar"], {
+    GIT_ALLOW_PROTOCOL: "http",
+  });
+  assert.notEqual(neighbour.code, 0);
+  assert.deepEqual(seen, []);
+});
+
+test("V8: a namespace fetch reaches the relay's listener as upload-pack, its push as receive-pack", async (ctx) => {
+  if (skipReason) return ctx.skip(skipReason);
+  const ns = await namespaceGit();
+  for (const [args, url] of [
+    [
+      ["ls-remote", `git@github.com:${LOGIN}/r.git`],
+      `/github-git/${LOGIN}/r.git/info/refs?service=git-upload-pack`,
+    ],
+    [
+      [
+        "push",
+        "--dry-run",
+        `https://github.com/${LOGIN}/r.git`,
+        "HEAD:refs/heads/t1",
+      ],
+      `/github-git/${LOGIN}/r.git/info/refs?service=git-receive-pack`,
+    ],
+  ] as const) {
+    seen.length = 0;
+    const result = await ns.run([...args], { GIT_ALLOW_PROTOCOL: "http" });
+    assert.notEqual(result.code, 0);
+    assert.deepEqual(seen, [{ method: "GET", url }]);
+    assert.match(result.stderr, /remote: Pandeck gateway: stand-in/);
+  }
+});
+
+test("V8 (O7): an explicit pushurl outside the namespace is kept; one under https://github.com/<login>/ is rewritten by insteadOf", async (ctx) => {
+  if (skipReason) return ctx.skip(skipReason);
+  const ns = await namespaceGit();
+  await ns.git("remote", "add", "outside", `https://github.com/${LOGIN}/r.git`);
+  await ns.git(
+    "remote",
+    "set-url",
+    "--push",
+    "outside",
+    "https://github.com/other/r.git",
+  );
+  assert.equal(
+    await ns.git("remote", "get-url", "--push", "outside"),
+    "https://github.com/other/r.git",
+  );
+  assert.equal(
+    await ns.git("remote", "get-url", "outside"),
+    `${ns.route}${LOGIN}/r.git`,
+  );
+  await ns.git("remote", "add", "inside", "https://github.com/other/r.git");
+  await ns.git(
+    "remote",
+    "set-url",
+    "--push",
+    "inside",
+    `https://github.com/${LOGIN}/r2.git`,
+  );
+  assert.equal(
+    await ns.git("remote", "get-url", "--push", "inside"),
+    `${ns.route}${LOGIN}/r2.git`,
+  );
+});
+
+test("V6(1) skew: an old route that refuses upload-pack gives git its fixed 403 line; git sends no POST", async (ctx) => {
+  if (skipReason) return ctx.skip(skipReason);
+  // The route before Task-1567 refused every upload-pack target with this
+  // fixed text (`gitPush.ts` "not-push" at 4639178a).
+  const text =
+    "Pandeck gateway: This route serves git push to github.com only.\n";
+  const old = http.createServer((req, res) => {
+    oldSeen.push({ method: req.method ?? "", url: req.url ?? "" });
+    req.resume();
+    res.writeHead(403, {
+      "content-type": "text/plain; charset=utf-8",
+      "content-length": Buffer.byteLength(text),
+      connection: "close",
+    });
+    res.end(text);
+  });
+  const oldSeen: { method: string; url: string }[] = [];
+  await new Promise<void>((resolve) => old.listen(0, "127.0.0.1", resolve));
+  try {
+    const oldPort = (old.address() as { port: number }).port;
+    const result = await run(
+      ["ls-remote", `http://127.0.0.1:${oldPort}/github-git/me/r.git`],
+      { GIT_ALLOW_PROTOCOL: "http" },
+    );
+    assert.notEqual(result.code, 0);
+    assert.match(
+      result.stderr,
+      /remote: Pandeck gateway: This route serves git push to github\.com only\./,
+    );
+    assert.match(result.stderr, /403/);
+    assert.deepEqual(oldSeen, [
+      {
+        method: "GET",
+        url: "/github-git/me/r.git/info/refs?service=git-upload-pack",
+      },
+    ]);
+  } finally {
+    await new Promise<void>((resolve) => old.close(() => resolve()));
+  }
 });
