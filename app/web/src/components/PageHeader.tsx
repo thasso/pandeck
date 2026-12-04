@@ -16,7 +16,7 @@ import {
   useRouteSecondaryActions,
 } from "./shell/RoutePrimaryAction.tsx";
 import { IconButton } from "./common/IconButton.tsx";
-import { Badge } from "@/components/ui/badge";
+import { CornerCountBadge } from "@/components/common/CornerCountBadge";
 import { Button } from "@/components/ui/button";
 import {
   actionMenuItems,
@@ -244,7 +244,7 @@ function PageHeaderObjectActions() {
           className="relative"
         >
           <SendHorizontal />
-          <Badge className="absolute -right-1 -top-1">{pendingCount}</Badge>
+          <CornerCountBadge>{pendingCount}</CornerCountBadge>
         </IconButton>
       ) : primary ? (
         <IconButton label={primary.label} size="icon" onClick={primary.onRun}>

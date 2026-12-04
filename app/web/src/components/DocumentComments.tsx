@@ -18,6 +18,7 @@ import {
   commentDocumentKey,
   isDocumentComment,
   type CommentDocument,
+  type PendingChatComment,
   type PendingDocumentComment,
 } from "../lib/chatCommentPrompt.ts";
 import {
@@ -49,11 +50,11 @@ import {
   usePublishCommentActuation,
   useSelectionCommentShortcut,
 } from "./review/CommentActuation.tsx";
-import {
-  SendCommentsSheet,
-  type SendCommentsSession,
-  type SendCommentsTarget,
-} from "./review/SendCommentsSheet.tsx";
+import type { SessionListItem } from "@assistant/shared";
+import type { SendCommentsTarget } from "./review/SessionTargetSheet.tsx";
+import type { CommentSendResult } from "../lib/commentSends.ts";
+import type { ArchivedTargetsRead } from "./schedules/ScheduleTargetPicker.tsx";
+import { DocumentSendSheet } from "./review/DocumentSendSheet.tsx";
 import { useMobileLayout } from "./shell/useMobileLayout.ts";
 import { ErrorNote } from "./common/load.tsx";
 import { Button } from "./ui/button.tsx";
@@ -73,14 +74,32 @@ import {
  * outside this provider shows no comment controls at all.
  */
 export interface DocumentCommentHost {
-  /** Sessions the tray can go to; `linked` ones are offered first. */
-  sessions: SendCommentsSession[];
+  /** Every session row the browser holds, archived ones once read. */
+  sessions: readonly SessionListItem[];
+  /** The session on screen, if any. */
+  currentSessionId: string | null;
+  /** The archive read the picker's All waits on. */
+  archived: ArchivedTargetsRead;
+  onRequestArchived: () => void;
   /**
    * Move the tray's comments into that session's composer and take the reader
    * there. A new session receives them in the new-session draft. Returns why
    * nothing moved, for the tray to report in place, or null.
    */
   send: (trayKey: string, target: SendCommentsTarget) => Promise<string | null>;
+  /**
+   * Send these tray comments to an existing session as its next prompt,
+   * without leaving the document, and resolve with the server's answer. Only
+   * a confirmed send removes them; `clientRequestId` lets a retry of an
+   * unanswered send be queued once.
+   */
+  submit: (
+    trayKey: string,
+    sessionId: string,
+    message: string,
+    comments: readonly PendingChatComment[],
+    clientRequestId: string,
+  ) => Promise<CommentSendResult>;
   composer?: {
     refine?: CommentRefineOptions;
     dictation?: CommentDictationOptions;
@@ -258,6 +277,9 @@ function DocumentCommentLayerBody({
   const composerNow = useRef(composer);
   composerNow.current = composer;
   const [sending, setSending] = useState(false);
+  /** The tray on show, for a send that resolves after a document switch. */
+  const trayKeyNow = useRef(tray.trayKey);
+  trayKeyNow.current = tray.trayKey;
   /** A write or send storage refused, reported on the tray itself. */
   const [trayError, setTrayError] = useState<string | null>(null);
   /** Why the composer could not save; its text stays in the field. */
@@ -527,8 +549,9 @@ function DocumentCommentLayerBody({
     composerOpen: composer.open,
   });
   // The key needs a selection; the button alone also covers the whole document.
+  // Not under the send sheet: a key on its rows would open the composer behind it.
   useSelectionCommentShortcut(
-    Boolean(selection) && !composer.open,
+    Boolean(selection) && !composer.open && !sending,
     openNewComment,
   );
 
@@ -598,25 +621,35 @@ function DocumentCommentLayerBody({
         />
       ) : null}
       {sending ? (
-        <SendCommentsSheet
+        <DocumentSendSheet
           count={count}
+          document={document}
           sessions={host.sessions}
-          initialTarget={
-            host.sessions[0]?.linked
-              ? { kind: "existing", sessionId: host.sessions[0].id }
-              : { kind: "new" }
-          }
-          intro="The comments move into that session's composer, where you add a message and send them."
-          linkedDetail="Current session"
-          withMessage={false}
-          verb="Send"
-          newDetail="Opens the new-session page with these comments staged"
-          newSubmitLabel="Continue to new session"
-          submitLabel="Move to composer"
+          currentId={host.currentSessionId}
+          archived={host.archived}
+          onRequestArchived={host.onRequestArchived}
           onClose={() => setSending(false)}
           onSend={(target) => {
             setSending(false);
             void host.send(tray.trayKey, target).then(setTrayError);
+          }}
+          comments={tray.comments}
+          onSubmit={async (sessionId, message, comments, clientRequestId) => {
+            const trayKey = tray.trayKey;
+            const result = await host.submit(
+              trayKey,
+              sessionId,
+              message,
+              comments,
+              clientRequestId,
+            );
+            if (!result.ok) return result;
+            // Sent: the sheet closes; a tray left uncleared says so here —
+            // unless the reader moved on to another document meanwhile, whose
+            // tray this is not about (the send itself still cleaned up its own).
+            if (trayKeyNow.current === trayKey)
+              setTrayError(result.trayError ?? null);
+            return { ok: true };
           }}
         />
       ) : null}

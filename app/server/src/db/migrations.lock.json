@@ -108,5 +108,6 @@
   "0107_schedules.sql": "5846314ee2f87f94e9021025dae45d5e516884d708da70aaeeffe39b92e7d923",
   "0108_schedule_pause.sql": "6880ba5123761a155ac1f6a8d5515e30dbef862f928bd24f6d7130b44871f50e",
   "0109_schedule_new_session.sql": "8e6f1ce2c3a0732db6da5310cca6934e4cd73b01b17791bb420377ad055b611f",
-  "0110_schedule_last_started.sql": "9e7d1ac6f8fc31b5ea29a8ddc91e65ea608016ec4dc471890c7967e8a9eeab72"
+  "0110_schedule_last_started.sql": "9e7d1ac6f8fc31b5ea29a8ddc91e65ea608016ec4dc471890c7967e8a9eeab72",
+  "0111_prompt_queue_client_requests.sql": "733a887d6ff855e900d8adffec729850abf4522bccce828d720e8305a7736cd8"
 }

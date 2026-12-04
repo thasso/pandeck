@@ -65,19 +65,23 @@ document comment trays (`../DocumentComments.tsx`) reuse.
   `[data-comment-actuation]` and prevents the pointer-down default: selection
   hooks exempt that marker from outside-press dismissal so the following click
   can consume the captured target before the browser collapses it.
-- `SendCommentsSheet.tsx` owns SUBMITTING a review: the target picker (new
-  session, or one already running with the ones already linked to this object
-  first) plus one optional **message** covering the batch — the review body. A
-  bottom `ui/Sheet` on a phone and a centered card on a wide layout; the caller
-  resolves the session list and owns what submitting does. The message is
-  offered for an EXISTING session in every domain, because that send is
-  immediate and there is nowhere else to say anything; a NEW session instead
-  stages an editable draft on the new-session page, where the prompt is written
-  anyway — which is what `newLabel`/`newDetail`/ `newSubmitLabel` exist to say
-  in the domain's own words, keeping ONE picker rather than two that drift.
-  `startWithout` is the way out that is not a review: the object's own action,
-  which this sheet's slot took while comments were waiting, so a pending review
-  is never the only thing a reader can start.
+- `SessionTargetSheet.tsx` owns picking where a bundle of comments goes — a
+  document tray and a worktree review alike (`docs/comments.md`, "Sending
+  comments to a session"). A radio group of shared session rows: a Suggested
+  group (New session plus the caller's suggestions), then the user's other
+  sessions by recency when `offerOthers`; Attention by default, All reading the
+  archive on demand; a search; group bands that never collapse. The recipient is
+  the reader's pick, never the list's top row. A NEW session always goes through
+  its composer; an EXISTING one gets Send with one optional message, plus Move
+  to composer when the caller can. `onSend` may return a promise: the sheet then
+  stays open and busy until it answers, closes on ok, and keeps the error,
+  message and selection on failure. `startWithout` is the way out that is not a
+  review: the object's own action, which this sheet's slot took while comments
+  were waiting, so a pending review is never the only thing a reader can start.
+  A bottom sheet on a phone, a centered dialog on a wide layout.
+- `DocumentSendSheet.tsx` wraps it for a document tray: it suggests the sessions
+  that last edited the entry (newest edit first, matched by commit author title)
+  and derives the content-addressed request id of a Send.
 
 - Submitting is a LIST action, never a per-comment one: a thread card offers
   reply, resolve and delete, and nothing that hands one comment to an agent. One

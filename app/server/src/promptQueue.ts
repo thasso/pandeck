@@ -194,6 +194,37 @@ export function queuePrompt(
   if (options.note) promptQueueStore.setError(sessionId, id, options.note);
   // Held: the turn it was meant for was stopped, and a Stop sends nothing.
   if (options.paused) promptQueueStore.setPaused(sessionId, true);
+  queued(sessionId);
+}
+
+/**
+ * Queue plain `text` once per `clientRequestId` (the HTTP queue endpoint): the
+ * row and its key commit together, so a client retrying a request whose answer
+ * it lost gets the first row's id back and queues nothing. Delivery is the
+ * same as {@link queuePrompt}'s. Returns once the row is persisted.
+ */
+export function queuePromptOnce(
+  sessionId: string,
+  text: string,
+  clientRequestId: string,
+): { sessionId: string; queuedId: string } {
+  const result = promptQueueStore.appendOnce(
+    { id: randomUUID(), sessionId, text },
+    clientRequestId,
+  );
+  if (result.created) queued(sessionId);
+  return { sessionId: result.sessionId, queuedId: result.queuedId };
+}
+
+/** What an earlier {@link queuePromptOnce} under this key queued, if kept. */
+export function queuedPromptForRequest(
+  clientRequestId: string,
+): { sessionId: string; queuedId: string } | undefined {
+  return promptQueueStore.clientRequest(clientRequestId);
+}
+
+/** A row was added: tell the viewers, and send it if the session is idle. */
+function queued(sessionId: string): void {
   publish(sessionId);
   // The turn the user queued behind may have ended while this was in flight.
   void drainPromptQueue(sessionId);

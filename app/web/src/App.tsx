@@ -271,12 +271,17 @@ import {
   type SessionActionInputs,
 } from "./components/objectInspectors.tsx";
 import { PullRequestActionsProvider } from "./components/pullRequest/PullRequestActions.tsx";
-import type { SendCommentsTarget } from "./components/review/SendCommentsSheet.tsx";
+import type { SendCommentsTarget } from "./components/review/SessionTargetSheet.tsx";
 import {
   DocumentCommentHostProvider,
   type DocumentCommentHost,
 } from "./components/DocumentComments.tsx";
 import { moveTrayToOutbox } from "./lib/pendingCommentStore.ts";
+import type { PendingChatComment } from "./lib/chatCommentPrompt.ts";
+import {
+  sendCommentsToSession,
+  type CommentSendResult,
+} from "./lib/commentSends.ts";
 import {
   CommentActuationProvider,
   useCommentActuation,
@@ -4167,6 +4172,42 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   );
 
   /**
+   * Submit a document's comment tray straight to an existing session: the
+   * comments (and an optional message) become its next prompt through the
+   * server's prompt queue — at once when it is idle, after the running turn
+   * otherwise. The sheet waits for the server's answer; only a confirmed send
+   * removes the comments it sent (`lib/commentSends.ts`), and the reader stays
+   * where they are.
+   */
+  const submitDocumentComments = useCallback(
+    async (
+      trayKey: string,
+      sessionId: string,
+      message: string,
+      comments: readonly PendingChatComment[],
+      clientRequestId: string,
+    ): Promise<CommentSendResult> => {
+      const result = await sendCommentsToSession({
+        trayKey,
+        sessionId,
+        message,
+        comments,
+        clientRequestId,
+      });
+      if (result.ok) {
+        const title =
+          state.sessions.find((session) => session.id === sessionId)?.title ||
+          "the session";
+        showToast(
+          `Sent ${comments.length} comment${comments.length === 1 ? "" : "s"} to ${title}.`,
+        );
+      }
+      return result;
+    },
+    [state.sessions],
+  );
+
+  /**
    * Submitting a worktree review: the ONE path, shared by the page's roster and the
    * dock's action.
    */
@@ -5560,33 +5601,29 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   // (`hooks/useCommentWatch.ts`).
   const worktreeCommentWatch = useWorktreeCommentWatch(actions);
   /**
-   * Where any document's comment tray can go: the session on screen first, then
-   * the rest by recency.
+   * Where any document's comment tray can go: every session row, with the
+   * session on screen named so the picker can mark it.
    */
-  const documentCommentHost = useMemo<DocumentCommentHost>(() => {
-    const available = state.sessions.filter((session) => !session.archived);
-    const current = displayCurrentId ?? null;
-    return {
-      sessions: [...available]
-        .sort(
-          (a, b) =>
-            Number(b.id === current) - Number(a.id === current) ||
-            b.updatedAt - a.updatedAt,
-        )
-        .map((session) => ({
-          id: session.id,
-          title: session.title || session.id,
-          linked: session.id === current,
-        })),
+  const documentCommentHost = useMemo<DocumentCommentHost>(
+    () => ({
+      sessions: state.sessions,
+      currentSessionId: displayCurrentId ?? null,
+      archived: archivedTargets,
+      onRequestArchived: actions.loadArchivedSessions,
       send: sendDocumentComments,
+      submit: submitDocumentComments,
       composer: { refine: {}, dictation: composerDictation },
-    };
-  }, [
-    composerDictation,
-    displayCurrentId,
-    sendDocumentComments,
-    state.sessions,
-  ]);
+    }),
+    [
+      actions.loadArchivedSessions,
+      archivedTargets,
+      composerDictation,
+      displayCurrentId,
+      sendDocumentComments,
+      submitDocumentComments,
+      state.sessions,
+    ],
+  );
   const openWorkspaceFile = useCallback(
     (path: string) => {
       const worktreeId = displaySession?.worktreeId;
@@ -8338,6 +8375,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                         worktree={worktree}
                         commentIds={worktreeSubmission.commentIds}
                         sessions={state.sessions}
+                        archived={archivedTargets}
+                        onRequestArchived={actions.loadArchivedSessions}
                         onClose={() => setWorktreeSubmission(null)}
                         onSubmit={(commentIds, target) => {
                           submitWorktreeReview(worktree.id, commentIds, target);

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Badge } from "@/components/ui/badge";
+import { CornerCountBadge } from "@/components/common/CornerCountBadge";
 import { Button } from "@/components/ui/button";
 import { InputGroup } from "@/components/ui/input-group";
 import { UnreadDot } from "../UnreadDot.tsx";
@@ -198,7 +198,7 @@ export function DockAction({
         {/* A count is news; a zero is not. An action whose badge is 0 wears
             whatever it would wear without one. */}
         {badge ? (
-          <Badge className="absolute -right-1 -top-1">{badge}</Badge>
+          <CornerCountBadge>{badge}</CornerCountBadge>
         ) : marked ? (
           <UnreadDot title={label} />
         ) : null}

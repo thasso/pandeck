@@ -15,6 +15,12 @@ export interface PendingTranscriptComment {
     blockIndex: number;
   };
   entryCreatedAt?: string;
+  /**
+   * Which stored version this is: a fresh id on every add and edit, even an
+   * edit back to earlier text, so a send can name exactly what it took.
+   * Absent on records stored before it existed (read as "").
+   */
+  revision?: string;
 }
 
 /**
@@ -39,6 +45,12 @@ export interface PendingDocumentComment {
   lines?: { start: number; end: number };
   body: string;
   createdAt: string;
+  /**
+   * Which stored version this is: a fresh id on every add and edit, even an
+   * edit back to earlier text, so a send can name exactly what it took.
+   * Absent on records stored before it existed (read as "").
+   */
+  revision?: string;
 }
 
 /** Everything a composer can carry into its next prompt. */

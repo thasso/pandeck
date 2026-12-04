@@ -91,7 +91,7 @@ import {
   InputGroupButton,
   InputGroupTextarea,
 } from "./ui/input-group.tsx";
-import { Badge } from "./ui/badge.tsx";
+import { CornerCountBadge } from "./common/CornerCountBadge.tsx";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip.tsx";
 import { Item } from "./ui/item.tsx";
 import { IconButton } from "./common/IconButton.tsx";
@@ -2474,9 +2474,7 @@ export const Composer = memo(function Composer({
                     >
                       <GitFork size={15} />
                       {branchCount > 1 && (
-                        <Badge className="absolute -right-1 -top-1">
-                          {branchCount}
-                        </Badge>
+                        <CornerCountBadge>{branchCount}</CornerCountBadge>
                       )}
                     </IconButton>
                   )}

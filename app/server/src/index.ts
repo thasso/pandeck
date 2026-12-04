@@ -253,6 +253,10 @@ import { attachClientMessageSocket } from "./clientMessageSocket.ts";
 import { handleWorktreeApi } from "./worktrees/worktreeHttp.ts";
 import { handlePullRequestApi } from "./pullRequestHttp.ts";
 import { handleSessionStatusApi } from "./sessionStatus/sessionStatusHttp.ts";
+import {
+  handleQueuedPromptsApi,
+  isQueuedPromptsPath,
+} from "./queuedPromptsHttp.ts";
 import { handleLibraryApi } from "./library/libraryHttp.ts";
 import { skillLibraryStore } from "./skills/skillLibrary.ts";
 import { agentLibraryStore } from "./agents/agentLibrary.ts";
@@ -773,6 +777,11 @@ async function handleRequest(
     requestUrl.pathname.startsWith("/api/session-status/")
   ) {
     await handleSessionStatusApi(req, res, requestUrl, corsJsonHeaders);
+    return;
+  }
+
+  if (isQueuedPromptsPath(requestUrl.pathname)) {
+    await handleQueuedPromptsApi(req, res, requestUrl, corsJsonHeaders);
     return;
   }
 

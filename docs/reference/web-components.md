@@ -16,8 +16,11 @@ settings, backlog/tasks, project pages, rich tool cards, and reusable widgets.
 - `PageHeader.tsx`'s trailing cluster is shell-owned on wide layouts: Add
   comment (disabled until the surface has a target) and then the primary SLOT —
   the route's primary action (`shell/RoutePrimaryAction.tsx`), or Submit review
-  badged with the count while comments are pending. A phone renders none of it
-  (`hidden md:flex`): the object dock's action row draws the same pair there.
+  badged with the count while comments are pending. Every count pinned to an
+  icon button's corner (that badge, conversation branches, dock badges) is
+  `common/CornerCountBadge.tsx`: one compact `text-xs` size. A phone renders
+  none of it (`hidden md:flex`): the object dock's action row draws the same
+  pair there.
 - `Composer.tsx` owns both the prompt draft and the separate, transient
   chat-comment draft. `MessageList.tsx` captures transcript anchors and hands
   them to that one composer; it never renders a floating comment editor. On
@@ -2263,7 +2266,7 @@ settings, backlog/tasks, project pages, rich tool cards, and reusable widgets.
   `WorktreeCommentsPanel.tsx` is gone, and reviewing a diff and reviewing a
   Knowledge entry are the same shape at every width: the object PANEL's Comments
   section (`objectInspectors.tsx`'s `WorktreeReviewSection`, over the same
-  `review/ReviewCommentList` + `review/SendCommentsSheet` a Knowledge entry's
+  `review/ReviewCommentList` + `review/SessionTargetSheet` a Knowledge entry's
   panel uses) is the one place a worktree's comments are listed. Its rows are
   LINKS (`onOpen`) — a diff comment is read and answered ON its line, so the
   roster carries no thread actions of its own, only the review bar. Following a
