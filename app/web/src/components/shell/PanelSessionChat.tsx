@@ -21,6 +21,7 @@ import { visibleModels } from "../../lib/models.ts";
 import { startedModelDisabled } from "../../lib/sessionCapabilities.ts";
 import { sessionPath } from "../../lib/sessionRoutes.ts";
 import { IconButton } from "../common/IconButton.tsx";
+import { useSelectionCommentShortcut } from "../review/CommentActuation.tsx";
 import { SessionChat } from "../SessionChat.tsx";
 
 /** Width-clamped transcript content measures the panel, not the main pane. */
@@ -194,6 +195,9 @@ export function PanelSessionChat({
     [session.harness, started, account, accountModels],
   );
   const commentSelection = chat.commentSelection;
+  useSelectionCommentShortcut(Boolean(commentSelection), () =>
+    commentSelection?.onComment(),
+  );
   return (
     <div
       className="@container flex h-full min-h-0 flex-col"

@@ -280,6 +280,7 @@ import { moveTrayToOutbox } from "./lib/pendingCommentStore.ts";
 import {
   CommentActuationProvider,
   useCommentActuation,
+  useSelectionCommentShortcut,
 } from "./components/review/CommentActuation.tsx";
 import type { CommentActions } from "./components/diff/comments.tsx";
 import { WorktreeReviewSubmitSheet } from "./components/worktree/worktreeReview.tsx";
@@ -6053,6 +6054,10 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     if (mobileLayout) openComposerRef.current?.();
     chatCommentSelection?.onComment();
   }, [chatCommentSelection, mobileLayout, setInspectorOpen]);
+  useSelectionCommentShortcut(
+    Boolean(chatCommentSelection),
+    commentOnSelection,
+  );
 
   // The expanded composer's mic hands over to the dock's row: it has already
   // remembered its caret and dropped focus, so closing it reveals the row and this

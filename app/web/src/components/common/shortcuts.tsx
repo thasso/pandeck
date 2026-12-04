@@ -134,6 +134,35 @@ function displayCombo(def: ShortcutDef): string[] {
 }
 
 /**
+ * The groups the help overlay lists, newest first. Surfaces of the same kind
+ * mounted side by side (a document route beside the Knowledge panel) register
+ * the same group; it is listed once, enabled when any copy is.
+ */
+function helpSnapshot(groups: Map<string, RegisteredGroup>): RegisteredGroup[] {
+  const listed = new Map<string, RegisteredGroup>();
+  for (const group of [...groups.values()].sort((a, b) => b.order - a.order)) {
+    const key = JSON.stringify([
+      group.title,
+      group.shortcuts.map((s) => [s.label, s.keys, s.keyHint]),
+    ]);
+    const seen = listed.get(key);
+    if (!seen) {
+      listed.set(key, group);
+      continue;
+    }
+    listed.set(key, {
+      ...seen,
+      shortcuts: seen.shortcuts.map((shortcut, index) =>
+        group.shortcuts[index]?.enabled === false
+          ? shortcut
+          : { ...shortcut, enabled: true },
+      ),
+    });
+  }
+  return [...listed.values()];
+}
+
+/**
  * Register a shortcut group for as long as the calling component is mounted.
  * Pass `null` to register nothing (keeps hook order stable in conditional cases).
  * `order` biases key-conflict resolution — higher wins; defaults to mount order.
@@ -197,9 +226,7 @@ export function ShortcutsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const openHelp = useCallback(() => {
-    setHelpGroups(
-      [...groupsRef.current.values()].sort((a, b) => b.order - a.order),
-    );
+    setHelpGroups(helpSnapshot(groupsRef.current));
     setHelpOpen(true);
   }, []);
 
@@ -216,10 +243,7 @@ export function ShortcutsProvider({ children }: { children: ReactNode }) {
       if (event.key === "?" && !editable) {
         event.preventDefault();
         setHelpOpen((open) => {
-          if (!open)
-            setHelpGroups(
-              [...groupsRef.current.values()].sort((a, b) => b.order - a.order),
-            );
+          if (!open) setHelpGroups(helpSnapshot(groupsRef.current));
           return !open;
         });
         return;
