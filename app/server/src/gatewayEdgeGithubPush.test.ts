@@ -32,6 +32,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import {
   chmodSync,
   mkdirSync,
@@ -338,6 +339,11 @@ async function setUp(
     limits?: Partial<GitPushLimits>;
     /** The page's `githubPersonalTokens` switch (Task-1567 V4). */
     personalTokens?: boolean;
+    /**
+     * Leave the `githubApiEndpoint` seam unset, as production does: the
+     * edge's api.github.com reads then dial their default.
+     */
+    defaultApiEndpoint?: boolean;
   } = {},
 ) {
   const fake: GithubFake = await startGithubFake();
@@ -470,7 +476,9 @@ async function setUp(
       },
       githubGitEndpoint: fake.endpoint,
       // Rule C′, `github.api` and the PAT check reach the fake, never GitHub.
-      githubApiEndpoint: fake.endpoint,
+      ...(options.defaultApiEndpoint
+        ? {}
+        : { githubApiEndpoint: fake.endpoint }),
       ...(options.limits ? { gitPushLimits: options.limits } : {}),
       gitPushDebug: (event) => pushEvents.push(event),
     },
@@ -2422,3 +2430,32 @@ test("V4e: a PAT of another account than the connection gets the fixed T2 line, 
     "no git request reached GitHub",
   );
 }, 90_000);
+
+test("V4 seam: without `githubApiEndpoint`, the edge's PAT check dials api.github.com:443, its production default", async () => {
+  const f = await setUp({ personalTokens: true, defaultApiEndpoint: true });
+  const pat = f.fake.addPat(FAKE_GITHUB_USER);
+  // From here, every dial for the TLS name api.github.com is recorded, and
+  // one to the host api.github.com is failed here: nothing leaves the
+  // machine. Anything else (the page, the vault's fake) is real.
+  const dialed: { host: unknown; port: unknown; ca: boolean }[] = [];
+  const real = https.request.bind(https);
+  vi.spyOn(https, "request").mockImplementation(((...args: unknown[]) => {
+    const options = args[0] as https.RequestOptions;
+    if (typeof options === "object" && options.servername === "api.github.com")
+      dialed.push({ host: options.host, port: options.port, ca: !!options.ca });
+    if (typeof options !== "object" || options.host !== "api.github.com")
+      return (real as (...all: unknown[]) => http.ClientRequest)(...args);
+    // A request that never dials and fails at once.
+    const req = Object.assign(new EventEmitter(), {
+      end: () => setImmediate(() => req.emit("error", new Error("caught"))),
+      destroy: () => {},
+    });
+    return req as unknown as http.ClientRequest;
+  }) as typeof https.request);
+  const set = await f.setPat(pat);
+  assert.notEqual(set.status, 200, set.body);
+  assert.ok(!set.body.includes(pat));
+  assert.deepEqual(dialed, [{ host: "api.github.com", port: 443, ca: false }]);
+  // The fake was never asked for the PAT.
+  assert.equal(f.fake.byCredential("pat").length, 0);
+});

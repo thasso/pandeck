@@ -7,7 +7,7 @@
  * `createGitPushRoute`) and the credential helper below are production code,
  * bundled as `relay.js` and `gateway-edge.js` are.
  *
- * One bundle, five roles, each its own Bun process:
+ * One bundle, six roles, each its own Bun process:
  *
  * - `main <dir> <mode>`: the orchestrator. It starts the others, samples
  *   their RSS from outside (`/proc/<pid>/status`, every 20 ms), mints push
@@ -20,9 +20,10 @@
  *   warm pushes on one stack and the fitted slope; a separate gate, not a
  *   V7 run) and `stamp` (D52: the D16 keep-alive row repeated under
  *   different polling intervals, proving its start stamp ignores them).
- *   Task-1567 V7 adds the fetch row, last before the model rows of `gate`
- *   and `quick`, and `fetch` (that row alone at gate sizes; a shakedown,
- *   never a gate result).
+ *   Task-1567 V7 adds the fetch row, before the model rows of `gate` and
+ *   `quick`, and `fetch` (that row alone at gate sizes; a shakedown, never
+ *   a gate result). Task-1567 V5 adds the PAT row after it, and `pat` (that
+ *   row alone; a shakedown, never a gate result).
  * - `fake`: a raw TLS stand-in for github.com's receive-pack, its leaf issued
  *   by a throwaway CA (Bun rejects a self-signed leaf as its own anchor). It
  *   parses HTTP itself, hashes each request's raw bytes after the head
@@ -36,6 +37,11 @@
  * - `relay`: the production `startRelay`, enrolled to that edge. The role
  *   wraps `tls.connect` only to stamp each push connection's connect and
  *   handshake and to read its socket counts (J-3); nothing is changed.
+ * - `vault` (Task-1567 V5, stack `p` only): the production
+ *   `startVaultServer` in its own process, sealing (one software recipient,
+ *   unlocked over its control socket), linked to that stack's edge as
+ *   production links them. Every other stack's vault is in the edge's
+ *   process and does not seal, so it refuses a PAT (PD10).
  * - `git-credential <socket> <op>`: git's credential helper, the production
  *   `runGitCredential`, reached through a `#!/bin/sh` shim that holds the
  *   socket path and nothing else.
@@ -43,7 +49,10 @@
  * No ticket or token is ever in a file, argv, environment value or printed
  * line: tickets cross only memory and git's credential exchange, and the
  * user's token appears only as a sha256 compared between the edge and the
- * fake. Children talk JSON lines on stdin and stdout. Everything is local
+ * fake. The one exception is the vault's own integration records, by
+ * contract: the refresh token and, on stack `p`, the PAT in the plaintext
+ * `accounts/` record (a tmpfs in production) and in its `sealed/` form.
+ * Children talk JSON lines on stdin and stdout. Everything is local
  * and fake. Output is counts, booleans, hashes of fake bytes and timings.
  *
  * Fake repositories (`castlabs/<name>`): `sink` answers 200 after the body;
@@ -61,6 +70,8 @@
  * with the row's 512 MiB of seeded bytes in that framing, written
  * race-free with its progress and drain waits stamped; `clone` is a real
  * bare repository served by `git http-backend`; anything else is a 404.
+ * `noapp-pat` (V5) is a real bare repository served by `git http-backend`
+ * for fetch and push alike.
  */
 // D28/D34: first, before any other module's top-level code, the measured
 // roles run the production allocator guard (`bun-git-push-allocator.ts`).
@@ -70,6 +81,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import {
   createCipheriv,
   createHash,
+  generateKeyPairSync,
   randomBytes,
   type Hash,
 } from "node:crypto";
@@ -86,7 +98,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { loadavg } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { Readable, Writable } from "node:stream";
@@ -97,7 +109,16 @@ import type {
   GitPushLimits,
 } from "../../app/server/src/gateway/gitPushRoute.ts";
 import { GATEWAY_REFUSAL_MARKER } from "../../app/server/src/gateway/refusals.ts";
-import { edgeTlsFor } from "../../app/server/src/gateway/x509.ts";
+import {
+  recipientOf,
+  writeRecipients,
+} from "../../app/server/src/gateway/sealedStore.ts";
+import { askVaultControl } from "../../app/server/src/gateway/vaultControl.ts";
+import { startVaultServer } from "../../app/server/src/gateway/vaultServer.ts";
+import {
+  edgeTlsFor,
+  selfSignedIdentity,
+} from "../../app/server/src/gateway/x509.ts";
 import { runGitCredential } from "../../app/server/src/relay/gitCredential.ts";
 import { loadInterceptCa } from "../../app/server/src/relay/interceptCa.ts";
 import { pushAnswerOrigins } from "../../app/server/src/test/pushAnswerOrigin.ts";
@@ -447,6 +468,16 @@ const BIG_ANSWERS: Record<string, "chunked" | "length"> = {
 const UPLOAD_PACK_RESULT = "application/x-git-upload-pack-result";
 /** The real repository the fetch row clones (`git http-backend`). */
 const CLONE_REPO = "clone";
+/**
+ * Task-1567 V5, the PAT row: a real repository off the App (the stand-in's
+ * user-token check answers 404, so C′ says `uncovered` and the route sends
+ * the PAT), served by `git http-backend` for fetch and push alike; and one
+ * whose user-token check answers 403 (C′ `unknown`: refused, never sent).
+ */
+const PAT_REPO = "noapp-pat";
+const FORBIDDEN_REPO = "forbid";
+/** The repositories `git http-backend` serves, once `configure` names a root. */
+const BACKEND_REPOS = new Set([CLONE_REPO, PAT_REPO]);
 
 async function roleFake(): Promise<void> {
   const material = edgeTlsFor(["github.com"], undefined);
@@ -694,12 +725,18 @@ async function roleFake(): Promise<void> {
       const framing = BIG_ANSWERS[r.repo];
       if (framing && r.method === "POST" && answerBytes > 0)
         return void bigAnswer(r, framing);
-      if (r.repo === CLONE_REPO && cloneRoot !== "")
+      if (BACKEND_REPOS.has(r.repo) && cloneRoot !== "")
         return backend(r, Buffer.concat(collected.get(r) ?? []));
       plain(r, 404, "text/plain", "fake: no such repository\n");
     };
     const onEnd = (r: FakeRecord) => {
       if (answered) return;
+      // Task-1567 V5: the PAT row's push lands in a real repository.
+      if (r.service === "receive-pack" && r.repo === PAT_REPO && cloneRoot) {
+        backend(r, Buffer.concat(collected.get(r) ?? []));
+        collected.delete(r);
+        return;
+      }
       if (r.service === "upload-pack") {
         uploadPack(r);
         collected.delete(r);
@@ -815,7 +852,10 @@ async function roleFake(): Promise<void> {
             gitProtocol: headers.get("git-protocol") ?? "",
           };
           records.push(r);
-          if (r.service === "upload-pack" && r.repo === CLONE_REPO)
+          if (
+            (r.service === "upload-pack" && BACKEND_REPOS.has(r.repo)) ||
+            (r.service === "receive-pack" && r.repo === PAT_REPO)
+          )
             collected.set(r, []);
           record = r;
           raw = createHash("sha256");
@@ -978,14 +1018,28 @@ async function roleFake(): Promise<void> {
  * the user's token sees it, its installation, and `access_tokens` naming
  * exactly that repository with read permissions), answering
  * `installationToken`; `counts` are the mints and repository checks.
+ * Task-1567 V5: `GET /user` answers the user's token and `pat` only (the
+ * PAT check), and the user's token sees `PAT_REPO` as GitHub shows an App
+ * user token a repository off the App (404) and `FORBIDDEN_REPO` as 403.
  */
 async function oauthStandIn(
   accessToken: string,
   refreshToken: string,
   installationToken: string,
+  pat: string,
 ) {
   const material = edgeTlsFor(["github.com", "api.github.com"], undefined);
-  const counts = { repoChecks: 0, installations: 0, mints: 0, revokes: 0 };
+  const counts = {
+    repoChecks: 0,
+    installations: 0,
+    mints: 0,
+    revokes: 0,
+    userByToken: 0,
+    userByPat: 0,
+    userRefused: 0,
+    repoHidden: 0,
+    repoForbidden: 0,
+  };
   const ids = new Map<string, number>();
   const idOf = (repo: string) => {
     if (!ids.has(repo)) ids.set(repo, 9_300 + ids.size);
@@ -1007,6 +1061,18 @@ async function oauthStandIn(
           if (bearer !== `Bearer ${accessToken}`) {
             res.statusCode = 401;
             res.end("{}");
+            return;
+          }
+          if (repo[1] === PAT_REPO) {
+            counts.repoHidden += 1;
+            res.statusCode = 404;
+            res.end('{"message":"Not Found"}');
+            return;
+          }
+          if (repo[1] === FORBIDDEN_REPO) {
+            counts.repoForbidden += 1;
+            res.statusCode = 403;
+            res.end('{"message":"Resource not accessible by integration"}');
             return;
           }
           res.end(
@@ -1070,6 +1136,14 @@ async function oauthStandIn(
           return;
         }
         if (path === "/user") {
+          if (bearer === `Bearer ${accessToken}`) counts.userByToken += 1;
+          else if (bearer === `Bearer ${pat}`) counts.userByPat += 1;
+          else {
+            counts.userRefused += 1;
+            res.statusCode = 401;
+            res.end("{}");
+            return;
+          }
           res.end(JSON.stringify({ login: LOGIN, id: 501 }));
           return;
         }
@@ -1111,7 +1185,32 @@ async function roleEdge(dir: string): Promise<void> {
     code: randomBytes(10).toString("hex"),
     /** Task-1567 V7: the read installation token the stand-in mints. */
     installationToken: `ghs_${randomBytes(18).toString("hex")}`,
+    /**
+     * Task-1567 V5: the user's personal access token (classic shape), put
+     * through the page's operation into the sealing vault of stack `p`.
+     */
+    pat: `ghp_${randomBytes(18).toString("hex")}`,
   };
+  /**
+   * Stack `p` only (`prepare`): the stand-in, started before the vault
+   * process that reaches it, and this edge's half of the vault link (its
+   * key never leaves this process; the certificate is public).
+   */
+  let prepared:
+    | {
+        oauth: Awaited<ReturnType<typeof oauthStandIn>>;
+        link: { keyPem: string; certPem: string };
+      }
+    | undefined;
+  const newStandIn = () =>
+    oauthStandIn(
+      secrets.accessToken,
+      secrets.refreshToken,
+      secrets.installationToken,
+      secrets.pat,
+    );
+  /** Stack `p`: the sealing vault's state dir, for the privacy scan. */
+  let vaultStateDir = "";
   let standIn: { repoChecks: number; mints: number } | undefined;
   let edgeStateDir = "";
   let requests:
@@ -1122,30 +1221,69 @@ async function roleEdge(dir: string): Promise<void> {
       }
     | undefined;
   const emit = serveControl({
+    /** Task-1567 V5, stack `p`: the stand-in and the link identity first. */
+    prepare: async () => {
+      prepared = {
+        oauth: await newStandIn(),
+        link: selfSignedIdentity("pandeck-gateway-edge", "client"),
+      };
+      return {
+        github: prepared.oauth.endpoint,
+        certPem: prepared.link.certPem,
+      };
+    },
     start: async (message) => {
       const { accessToken } = secrets;
-      const oauth = await oauthStandIn(
-        accessToken,
-        secrets.refreshToken,
-        secrets.installationToken,
-      );
+      const oauth = prepared?.oauth ?? (await newStandIn());
       standIn = oauth.counts;
       const stateDir = mkdtempSync(join(dir, "edge-"));
       edgeStateDir = stateDir;
       const fake = message.fake as { port: number; ca: string };
+      /**
+       * Stack `p`: the vault in its own sealing process, linked as
+       * production links it; the page's `githubPersonalTokens` switch on;
+       * the PAT check and C′ reach the stand-in through the seam.
+       */
+      const remote = message.vault as
+        { port: number; certPem: string; stateDir: string } | undefined;
+      if (remote && !prepared) throw new Error("stack p: start before prepare");
+      vaultStateDir = remote?.stateDir ?? "";
+      /**
+       * The unsealed control (`unsealedPat`): this edge's in-process vault,
+       * which does not seal, with the switch on; its PAT put must be
+       * refused `vault_unsealed` (PD10) and the PAT reach no file.
+       */
+      const unsealedPat = message.unsealedPat === true;
+      const personal = remote !== undefined || unsealedPat;
       const gateway = await startGateway({
         stateDir,
-        clients: {},
+        clients: personal ? { githubPersonalTokens: true } : {},
         log: (line) => lines.push({ at: now(), line }),
-        integrationClients: {
-          github: {
-            appId: 4242,
-            clientId: "fake-github-client-id",
-            clientSecret: secrets.clientSecret,
-            sign: () => Buffer.alloc(0),
-          },
-        },
-        githubEndpoint: oauth.endpoint,
+        ...(remote && prepared
+          ? {
+              vault: {
+                host: "127.0.0.1",
+                port: remote.port,
+                tls: {
+                  keyPem: prepared.link.keyPem,
+                  certPem: prepared.link.certPem,
+                  peerCertPem: remote.certPem,
+                },
+              },
+              githubApiEndpoint: oauth.endpoint,
+            }
+          : {
+              integrationClients: {
+                github: {
+                  appId: 4242,
+                  clientId: "fake-github-client-id",
+                  clientSecret: secrets.clientSecret,
+                  sign: () => Buffer.alloc(0),
+                },
+              },
+              githubEndpoint: oauth.endpoint,
+              ...(unsealedPat ? { githubApiEndpoint: oauth.endpoint } : {}),
+            }),
         githubGitEndpoint: {
           connect: { host: "127.0.0.1", port: fake.port },
           ca: fake.ca,
@@ -1157,11 +1295,49 @@ async function roleEdge(dir: string): Promise<void> {
       const clients = gateway.clients!;
       requests = gateway.requests;
       clients.registry.addUser("u1");
-      const connected = await clients.userOperations.connectGithub("u1", {
-        code: secrets.code,
-        redirectUri: "https://gateway.example.test/auth/github/callback",
-      });
+      const connectOnce = () =>
+        clients.userOperations.connectGithub("u1", {
+          code: secrets.code,
+          redirectUri: "https://gateway.example.test/auth/github/callback",
+        });
+      let connected: Awaited<ReturnType<typeof connectOnce>> | undefined;
+      // A remote vault answers once its link is up (`vault_unavailable` before).
+      for (let i = 0; !connected; i++)
+        try {
+          connected = await connectOnce();
+        } catch (error) {
+          const code = (error as { code?: unknown }).code;
+          if (!remote || code !== "vault_unavailable" || i >= 200) throw error;
+          await delay(25);
+        }
       assert.equal(connected.login, LOGIN);
+      /** Stack `p`: the PAT, its identity proven, stored sealed (PD7, PD10). */
+      let pat: Message = {};
+      if (remote) {
+        const set = await clients.userOperations.setGithubPat(
+          "u1",
+          secrets.pat,
+        );
+        assert.equal(set.configured, true);
+        assert.equal(set.login, LOGIN);
+        assert.ok(!JSON.stringify(set).includes(secrets.pat));
+        pat = {
+          patSha: sha(
+            `Basic ${Buffer.from(`${LOGIN}:${secrets.pat}`).toString("base64")}`,
+          ),
+          patKind: set.tokenKind,
+        };
+      }
+      if (unsealedPat)
+        pat = {
+          patRefusal: await clients.userOperations
+            .setGithubPat("u1", secrets.pat)
+            .then(
+              () => "stored",
+              (error: unknown) =>
+                String((error as { code?: unknown }).code ?? "unknown"),
+            ),
+        };
       for (const relayDir of message.relayDirs as string[])
         await enrollRelay({
           stateDir: relayDir,
@@ -1183,6 +1359,7 @@ async function roleEdge(dir: string): Promise<void> {
           `Basic ${Buffer.from(`x-access-token:${secrets.installationToken}`).toString("base64")}`,
         ),
         stateDir,
+        ...pat,
       };
     },
     inFlight: () => ({ n: route?.inFlight ?? -1 }),
@@ -1218,6 +1395,14 @@ async function roleEdge(dir: string): Promise<void> {
      * is the vault's own integration record (`accounts/int-…/
      * integration.json` in this edge's state dir), which stores the refresh
      * token by contract; it is still scanned for everything else.
+     *
+     * Task-1567 V5: the PAT, its `Basic` header and base64 forms too, and
+     * `texts` (git's output, the vault's lines, the stand-in's records) as
+     * lines. On stack `p` the records are the sealing vault's: its plaintext
+     * `accounts/int-…/integration.json` (a tmpfs in production) may hold the
+     * refresh token and the PAT, and nothing else; its `sealed/` files hold
+     * neither. `patHeld` counts the records the PAT was found in: the scan
+     * reads the very file the PAT went to (nonvacuous).
      */
     privacy: (message) => {
       const basicValue = Buffer.from(
@@ -1227,6 +1412,9 @@ async function roleEdge(dir: string): Promise<void> {
       const installBasic = Buffer.from(
         `x-access-token:${secrets.installationToken}`,
       ).toString("base64");
+      const patBasic = Buffer.from(`${LOGIN}:${secrets.pat}`).toString(
+        "base64",
+      );
       const all = [
         secrets.accessToken,
         secrets.refreshToken,
@@ -1238,23 +1426,38 @@ async function roleEdge(dir: string): Promise<void> {
         secrets.installationToken,
         installBasic,
         Buffer.from(secrets.installationToken).toString("base64"),
+        secrets.pat,
+        patBasic,
+        `Basic ${patBasic}`,
+        Buffer.from(secrets.pat).toString("base64"),
       ];
-      const noRefresh = all.filter((one) => one !== secrets.refreshToken);
+      // What a plaintext vault record may hold by contract: the refresh
+      // token, and on stack `p` the PAT (its own record).
+      const allowed = vaultStateDir
+        ? [secrets.refreshToken, secrets.pat]
+        : [secrets.refreshToken];
+      const inRecord = all.filter((one) => !allowed.includes(one));
       const hits = (text: string, needles: string[]) =>
         needles.some((one) => text.includes(one));
       const relayLines = message.relayLines as string[];
+      const texts = (message.texts as string[] | undefined) ?? [];
       const scanned = [...lines.map((one) => one.line), ...relayLines];
       const lineHits = scanned.filter((line) => hits(line, all)).length;
       const basicLines = scanned.filter((line) =>
         line.includes("Basic "),
       ).length;
+      const textHits = texts.filter((text) => hits(text, all)).length;
       let files = 0;
       let fileHits = 0;
       let exempt = 0;
-      const accounts = join(edgeStateDir, "accounts");
+      let patHeld = 0;
+      let sealedFiles = 0;
+      // The plaintext records: the in-process vault's (this edge's state
+      // dir), or on stack `p` the sealing vault's, never both.
+      const recordRoot = vaultStateDir || edgeStateDir;
+      const accounts = join(recordRoot, "accounts");
       const isRecord = (file: string) => {
-        if (edgeStateDir === "" || !file.startsWith(`${accounts}/`))
-          return false;
+        if (recordRoot === "" || !file.startsWith(`${accounts}/`)) return false;
         const parts = file.slice(accounts.length + 1).split("/");
         return (
           parts.length === 2 &&
@@ -1270,23 +1473,32 @@ async function roleEdge(dir: string): Promise<void> {
           continue;
         }
         files += 1;
+        if (vaultStateDir && file.startsWith(join(vaultStateDir, "sealed/")))
+          sealedFiles += 1;
         const own = isRecord(file);
         if (own) exempt += 1;
-        if (hits(text, own ? noRefresh : all)) fileHits += 1;
+        if (own && text.includes(secrets.pat)) patHeld += 1;
+        if (hits(text, own ? inRecord : all)) fileHits += 1;
       }
       // Nonvacuous: the same matcher finds the Basic form in a line made here.
       const control =
         hits(`authorization: Basic ${basicValue}`, all) &&
         hits(`x ${secrets.refreshToken} x`, all) &&
-        hits(`authorization: Basic ${installBasic}`, all);
+        hits(`authorization: Basic ${installBasic}`, all) &&
+        hits(`authorization: Basic ${patBasic}`, all) &&
+        hits(`x ${secrets.pat} x`, all);
       return {
         needles: all.length,
         lines: scanned.length,
         lineHits,
         basicLines,
+        texts: texts.length,
+        textHits,
         files,
         fileHits,
         exempt,
+        patHeld,
+        sealedFiles,
         control,
       };
     },
@@ -1298,6 +1510,118 @@ async function roleEdge(dir: string): Promise<void> {
   });
   // Only whether the guard's setting is in effect (D34).
   emit({ ev: "ready", purgeDelay0: process.env.MIMALLOC_PURGE_DELAY === "0" });
+}
+
+// --- role: vault (Task-1567 V5) ---------------------------------------------
+
+/**
+ * Stack `p`'s vault: the production `startVaultServer` (the code `vault.js`
+ * runs, unchanged) in its own process, SEALING: one software recipient is
+ * written before it starts and it is unlocked over its control socket, so
+ * it admits a PAT put, which an unsealed vault refuses (PD10). It holds the
+ * App's OAuth client, whose secret is generated here and never sent, and
+ * reaches the edge's stand-in for GitHub. Its link key stays here; only its
+ * certificate is answered. `privacy` scans the handed lines and every file
+ * under `work` for that secret: counts only.
+ */
+async function roleVault(work: string): Promise<void> {
+  const lines: string[] = [];
+  const clientSecret = randomBytes(20).toString("hex");
+  let close: (() => Promise<void>) | undefined;
+  const emit = serveControl({
+    start: async (message) => {
+      const stateDir = mkdtempSync(join(work, "vault-p-"));
+      const { publicKey, privateKey } = generateKeyPairSync("ec", {
+        namedCurve: "prime256v1",
+      });
+      const privateKeyFile = join(stateDir, "software-key.pem");
+      writeFileSync(
+        privateKeyFile,
+        privateKey.export({ type: "pkcs8", format: "pem" }) as string,
+        { mode: 0o600 },
+      );
+      writeRecipients(stateDir, [
+        recipientOf(
+          publicKey.export({ type: "spki", format: "pem" }) as string,
+          { privateKeyFile },
+        ),
+      ]);
+      // Relative to this role's directory, `work`: a socket path is bounded
+      // (108 bytes) and the scratch path is long.
+      const controlSocket = relative(
+        process.cwd(),
+        join(stateDir, "control.sock"),
+      );
+      const identity = selfSignedIdentity("pandeck-gateway-vault", "server", [
+        "localhost",
+        "127.0.0.1",
+      ]);
+      const vault = await startVaultServer({
+        stateDir,
+        port: 0,
+        tls: {
+          keyPem: identity.keyPem,
+          certPem: identity.certPem,
+          peerCertPem: message.edgeCertPem as string,
+        },
+        controlSocket,
+        log: (line) => lines.push(line),
+        integrationClients: {
+          github: {
+            appId: 4242,
+            clientId: "fake-github-client-id",
+            clientSecret,
+            sign: () => Buffer.alloc(0),
+          },
+        },
+        githubEndpoint: message.github as {
+          connect: { host: string; port: number };
+          ca: string;
+        },
+      });
+      close = () => vault.close();
+      const unlocked = await askVaultControl(controlSocket, {
+        method: "unlock",
+        pin: "unused",
+      });
+      return {
+        port: vault.port,
+        certPem: identity.certPem,
+        stateDir,
+        unlocked: unlocked.ok === true,
+      };
+    },
+    allLines: () => ({ lines }),
+    privacy: (message) => {
+      const hits = (text: string) => text.includes(clientSecret);
+      const scanned = message.lines as string[];
+      let files = 0;
+      let fileHits = 0;
+      for (const file of filesUnder(message.work as string)) {
+        let text = "";
+        try {
+          text = readFileSync(file, "latin1");
+        } catch {
+          continue;
+        }
+        files += 1;
+        if (hits(text)) fileHits += 1;
+      }
+      return {
+        lines: scanned.length,
+        lineHits: scanned.filter(hits).length,
+        files,
+        fileHits,
+        control: hits(`client_secret=${clientSecret}&x`),
+      };
+    },
+    exit: async () => {
+      await close?.();
+      setTimeout(() => process.exit(0), 10);
+      return {};
+    },
+  });
+  emit({ ev: "ready" });
 }
 
 // --- role: relay ------------------------------------------------------------
@@ -1848,6 +2172,10 @@ interface Stack {
   rss?: RssBaseline;
   /** The relay's interception CA certificate, when it intercepts (F023). */
   interceptCaPem?: string;
+  /** Task-1567 V5, stack `p`: the sealing vault's process. */
+  vault?: Child;
+  /** Stack `p`: sha256 of the `Basic` form of the user's PAT. */
+  patSha?: string;
 }
 
 const report: Record<string, unknown> = {};
@@ -4194,28 +4522,10 @@ function gitOut(
 const mibOne = (bytes: number) => +(bytes / MIB).toFixed(1);
 
 /**
- * Task-1567 V7, the fetch row on its own stack `f` (production limits, the
- * switch off, so every fetch carries the vault's read installation token):
- *
- * 1. A real small `git clone` (protocol v2) and a protocol v0 fetch of a
- *    new commit through the route, against `git http-backend` behind the
- *    stand-in.
- * 2. Two 512 MiB upload-pack answers (chunked, then Content-Length), each
- *    read by a slow client: byte parity (raw and payload sha256), the
- *    reader at its pacing floor, backpressure (a `false` write, a drain wait
- *    over the stall, no progress over its second half, the stand-in never
- *    more than 64 MiB ahead), and edge and relay within 64 MiB of their
- *    idle baseline in the stream's window.
- * 3. The stack's peak, and its residual `QUIESCENT_MS` after the streams,
- *    within 64 MiB of that baseline, whatever the load class (strict).
- * 4. The stand-in saw only the installation token's `Basic` form, never a
- *    ticket; every edge line that chose a credential chose `installation`.
+ * Real git through stack `s`'s route: its own home, the production helper
+ * behind a shim holding only the socket path, nothing else configured.
  */
-async function phaseFetch(s: Stack, fake: Child, work: string, sizes: Sizes) {
-  const since = now();
-  const fromRecord = await fakeCount(fake);
-  // The real repository: two commits with 1 MiB of seeded data each.
-  const gitDir = mkdtempSync(join(work, "fetch-git-"));
+function routeGit(s: Stack, gitDir: string) {
   for (const sub of ["home", "xdg"]) mkdirSync(join(gitDir, sub));
   const shim = join(gitDir, "helper.sh");
   writeFileSync(
@@ -4251,6 +4561,33 @@ async function phaseFetch(s: Stack, fake: Child, work: string, sizes: Sizes) {
     assert.equal(result.code, 0, `git ${args[0]}: ${result.stderr}`);
     return result.stdout;
   };
+  return { env, ok };
+}
+
+/**
+ * Task-1567 V7, the fetch row on its own stack `f` (production limits, the
+ * switch off, so every fetch carries the vault's read installation token):
+ *
+ * 1. A real small `git clone` (protocol v2) and a protocol v0 fetch of a
+ *    new commit through the route, against `git http-backend` behind the
+ *    stand-in.
+ * 2. Two 512 MiB upload-pack answers (chunked, then Content-Length), each
+ *    read by a slow client: byte parity (raw and payload sha256), the
+ *    reader at its pacing floor, backpressure (a `false` write, a drain wait
+ *    over the stall, no progress over its second half, the stand-in never
+ *    more than 64 MiB ahead), and edge and relay within 64 MiB of their
+ *    idle baseline in the stream's window.
+ * 3. The stack's peak, and its residual `QUIESCENT_MS` after the streams,
+ *    within 64 MiB of that baseline, whatever the load class (strict).
+ * 4. The stand-in saw only the installation token's `Basic` form, never a
+ *    ticket; every edge line that chose a credential chose `installation`.
+ */
+async function phaseFetch(s: Stack, fake: Child, work: string, sizes: Sizes) {
+  const since = now();
+  const fromRecord = await fakeCount(fake);
+  // The real repository: two commits with 1 MiB of seeded data each.
+  const gitDir = mkdtempSync(join(work, "fetch-git-"));
+  const { env, ok } = routeGit(s, gitDir);
   const root = join(work, "upstream");
   const bare = join(root, OWNER, `${CLONE_REPO}.git`);
   mkdirSync(join(root, OWNER), { recursive: true });
@@ -4533,6 +4870,232 @@ async function phaseFetch(s: Stack, fake: Child, work: string, sizes: Sizes) {
   });
 }
 
+/** An edge line's chosen credential word, or none (git's ticketless ask). */
+const chosenCredentials = (lines: string[]) =>
+  lines.filter(
+    (line) => /credential=/.test(line) && !/credential=none/.test(line),
+  );
+
+/**
+ * Task-1567 V5, the PAT row on its own stack `p`: the vault in its own
+ * SEALING process (production `startVaultServer`, unchanged), linked to the
+ * edge as production links it; the switch on; the user's PAT stored through
+ * the page's operation (identity proven, sealed). Real git, through relay
+ * and edge to `git http-backend` behind the stand-in:
+ *
+ * 1. `PAT_REPO`, off the App (C′ `uncovered`): a clone (protocol v2) and a
+ *    push that lands. Every request the stand-in sees carries the PAT's
+ *    `Basic` form and no ticket; every edge line that chose a credential
+ *    chose `pat` and was forwarded.
+ * 2. `CLONE_REPO`, covered: a clone with the read installation token, the
+ *    PAT stored but not sent.
+ * 3. `FORBIDDEN_REPO`, its user-token check 403 (C′ `unknown`): the fixed
+ *    coverage refusal; nothing reaches the stand-in's git side.
+ *
+ * Returns git's output, for the hygiene scan.
+ */
+async function phasePat(
+  s: Stack,
+  fake: Child,
+  work: string,
+): Promise<string[]> {
+  const fromRecord = await fakeCount(fake);
+  const gitDir = mkdtempSync(join(work, "pat-git-"));
+  const { env, ok } = routeGit(s, gitDir);
+  const texts: string[] = [];
+  const run = async (cwd: string, args: string[]) => {
+    const result = await gitOut(cwd, env, args);
+    texts.push(result.stdout, result.stderr);
+    return result;
+  };
+  const shown = (text: string) =>
+    text
+      .split("\n")
+      .filter((line) => line && !line.includes("pdpt_"))
+      .join(" | ");
+  const root = join(work, "upstream-pat");
+  mkdirSync(join(root, OWNER), { recursive: true });
+  const bare = (repo: string) => join(root, OWNER, `${repo}.git`);
+  for (const repo of [PAT_REPO, CLONE_REPO])
+    await ok(work, ["init", "-q", "--bare", "-b", "main", bare(repo)]);
+  await ok(work, [
+    "--git-dir",
+    bare(PAT_REPO),
+    "config",
+    "http.receivepack",
+    "true",
+  ]);
+  const seed = join(gitDir, "seed");
+  await ok(gitDir, ["init", "-q", "-b", "main", seed]);
+  writeFileSync(join(seed, "one.txt"), "one\n");
+  await ok(seed, ["add", "one.txt"]);
+  await ok(seed, ["commit", "-q", "-m", "one"]);
+  for (const repo of [PAT_REPO, CLONE_REPO])
+    await ok(seed, ["push", "-q", bare(repo), "HEAD:refs/heads/main"]);
+  const first = await ok(seed, ["rev-parse", "HEAD"]);
+  await fake.ask("configure", { answerBytes: 0, cloneRoot: root });
+  const route = (repo: string) =>
+    `http://127.0.0.1:${s.relayPort}/github-git/${OWNER}/${repo}.git`;
+
+  // 1. The PAT: a clone and a push, the repository off the App.
+  const patSince = now();
+  const dest = join(gitDir, "pat-clone");
+  const cloned = await run(gitDir, ["clone", "-q", route(PAT_REPO), dest]);
+  check(
+    cloned.code === 0,
+    `pat: the clone failed (code ${cloned.code}): ${shown(cloned.stderr)}`,
+  );
+  const cloneHead =
+    cloned.code === 0 ? await ok(dest, ["rev-parse", "HEAD"]) : "";
+  check(cloneHead === first, "pat: the clone's HEAD is not the repository's");
+  let pushed = { code: -1, stdout: "", stderr: "" };
+  let pushedHead = "";
+  let landed = "";
+  if (cloned.code === 0) {
+    writeFileSync(join(dest, "two.txt"), "two\n");
+    await ok(dest, ["add", "two.txt"]);
+    await ok(dest, ["commit", "-q", "-m", "two"]);
+    pushedHead = await ok(dest, ["rev-parse", "HEAD"]);
+    pushed = await run(dest, ["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    landed = await ok(work, ["--git-dir", bare(PAT_REPO), "rev-parse", "main"]);
+  }
+  check(
+    pushed.code === 0,
+    `pat: the push failed (code ${pushed.code}): ${shown(pushed.stderr)}`,
+  );
+  check(
+    landed !== "" && landed === pushedHead,
+    "pat: the push did not land upstream",
+  );
+  const patLines = chosenCredentials(
+    (await s.edge.ask("lines", { since: patSince })).lines as string[],
+  );
+
+  // 2. A covered repository: the installation token, the PAT not sent.
+  const coveredSince = now();
+  const coveredDest = join(gitDir, "covered-clone");
+  const covered = await run(gitDir, [
+    "clone",
+    "-q",
+    route(CLONE_REPO),
+    coveredDest,
+  ]);
+  check(
+    covered.code === 0,
+    `pat: the covered clone failed (code ${covered.code}): ${shown(covered.stderr)}`,
+  );
+  const coveredLines = chosenCredentials(
+    (await s.edge.ask("lines", { since: coveredSince })).lines as string[],
+  );
+
+  // 3. C′ `unknown`: the fixed refusal, nothing sent upstream.
+  const refusedSince = now();
+  const refused = await run(gitDir, ["ls-remote", route(FORBIDDEN_REPO)]);
+  check(refused.code !== 0, "pat: the coverage-unknown fetch succeeded");
+  check(
+    refused.stderr.includes(
+      "could not check whether its GitHub App covers this repository",
+    ),
+    `pat: the coverage-unknown fetch lacked its fixed line: ${shown(refused.stderr)}`,
+  );
+  const refusedLines = (
+    (await s.edge.ask("lines", { since: refusedSince })).lines as string[]
+  ).filter((line) => /credential=/.test(line));
+
+  const seen = await records(fake, fromRecord);
+  const authed = (repo: string) =>
+    seen.filter((one) => one.repo === repo && one.authSha !== sha(""));
+  const patSeen = authed(PAT_REPO);
+  const coveredSeen = authed(CLONE_REPO);
+  check(
+    patSeen.some((one) => one.service === "upload-pack") &&
+      patSeen.some(
+        (one) => one.service === "receive-pack" && one.method === "POST",
+      ),
+    `pat: the stand-in saw ${patSeen.length} PAT requests, not both services`,
+  );
+  check(
+    patSeen.every((one) => one.authSha === s.patSha),
+    "pat: a request off the App carried another credential than the PAT",
+  );
+  check(
+    coveredSeen.length >= 2 &&
+      coveredSeen.every((one) => one.authSha === s.installSha),
+    "pat: the covered clone carried another credential than the installation token",
+  );
+  check(
+    seen.every((one) => one.authSha !== s.patSha || one.repo === PAT_REPO),
+    "pat: the PAT reached the stand-in for a covered repository",
+  );
+  check(
+    !seen.some((one) => one.repo === FORBIDDEN_REPO),
+    "pat: the refused fetch reached the stand-in",
+  );
+  check(
+    seen.every((one) => !one.ticketSeen),
+    "pat: a ticket reached the stand-in",
+  );
+  check(
+    patLines.length >= patSeen.length &&
+      patLines.every(
+        (line) =>
+          line.includes("credential=pat") && line.includes("outcome=forwarded"),
+      ),
+    `pat: ${patLines.length} edge lines for the PAT repository, not all pat and forwarded`,
+  );
+  check(
+    coveredLines.length >= coveredSeen.length &&
+      coveredLines.every(
+        (line) =>
+          line.includes("credential=installation") &&
+          line.includes("outcome=forwarded"),
+      ),
+    "pat: a covered clone's edge line chose another credential than installation",
+  );
+  check(
+    refusedLines.length >= 1 &&
+      refusedLines.every((line) => /credential=none/.test(line)),
+    "pat: the refused fetch's edge line chose a credential",
+  );
+  const inFlight = (await s.edge.ask("inFlight")).n;
+  check(
+    inFlight === 0,
+    `pat: the edge has ${String(inFlight)} requests in flight`,
+  );
+  const standIn = await s.edge.ask("standIn");
+  check(standIn.userByPat === 1, "pat: the PAT check did not run once");
+  check(standIn.userRefused === 0, "pat: the stand-in refused a /user");
+  check(
+    (standIn.repoHidden as number) >= 1 &&
+      (standIn.repoForbidden as number) >= 1,
+    "pat: C′ did not ask about both test repositories",
+  );
+  check(
+    (standIn.mints as number) >= 1,
+    "pat: the covered clone minted nothing",
+  );
+  note("pat", {
+    cloneCode: cloned.code,
+    pushCode: pushed.code,
+    headMatches: cloneHead === first,
+    landed: landed !== "" && landed === pushedHead,
+    coveredCode: covered.code,
+    refusedCode: refused.code,
+    requests: seen.map(
+      (one) =>
+        `${one.repo} ${one.method} ${one.path.split("/").pop()} ${one.service} ${one.answerStatus ?? "-"} ${one.authSha === s.patSha ? "pat" : one.authSha === s.installSha ? "installation" : one.authSha === sha("") ? "none" : "other"}`,
+    ),
+    edgeLines: {
+      pat: patLines.length,
+      covered: coveredLines.length,
+      refused: refusedLines.length,
+    },
+    standIn,
+  });
+  texts.push(JSON.stringify(seen));
+  return texts;
+}
+
 // --- hygiene -------------------------------------------------------------------
 
 function filesUnder(dir: string): string[] {
@@ -4545,16 +5108,37 @@ function filesUnder(dir: string): string[] {
   return out;
 }
 
-async function hygiene(s: Stack, work: string): Promise<void> {
-  const relayLines = (await s.relay.ask("allLines")).lines as string[];
+/**
+ * Task-1567 V5: on stack `p`, `texts` is git's output, and the sealing
+ * vault's lines join the relay's (scanned as lines, `Basic ` included); its
+ * plaintext records are the github and github-pat ones, the PAT found in one
+ * of them only, and its `sealed/` files are scanned like any other file. The
+ * vault scans the same lines, texts and files for its own client secret.
+ */
+async function hygiene(
+  s: Stack,
+  work: string,
+  texts: string[] = [],
+): Promise<void> {
+  const vaultLines = s.vault
+    ? ((await s.vault.ask("allLines")).lines as string[])
+    : [];
+  const relayLines = [
+    ...((await s.relay.ask("allLines")).lines as string[]),
+    ...vaultLines,
+  ];
   const lines = [
     ...((await s.edge.ask("allLines")).lines as string[]),
     ...relayLines,
   ];
   // F030: the user token, its Basic forms, the refresh token, the OAuth
   // client secret and code, scanned inside the edge that holds them.
-  const privacy = await s.edge.ask("privacy", { relayLines, work });
+  const privacy = await s.edge.ask("privacy", { relayLines, work, texts });
   check(privacy.control === true, "privacy scan control did not match");
+  check(
+    privacy.textHits === 0,
+    `privacy: ${String(privacy.textHits)} git outputs or records hold a credential`,
+  );
   check(
     privacy.lineHits === 0,
     `privacy: ${String(privacy.lineHits)} log lines hold a credential`,
@@ -4567,14 +5151,35 @@ async function hygiene(s: Stack, work: string): Promise<void> {
     privacy.fileHits === 0,
     `privacy: ${String(privacy.fileHits)} files hold a credential`,
   );
+  const records = s.vault ? 2 : 1;
   check(
-    privacy.exempt === 1,
-    `privacy: ${String(privacy.exempt)} integration records, not 1`,
+    privacy.exempt === records,
+    `privacy: ${String(privacy.exempt)} integration records, not ${records}`,
   );
+  if (s.vault) {
+    check(
+      privacy.patHeld === 1,
+      `privacy: the PAT is in ${String(privacy.patHeld)} plaintext vault records, not 1`,
+    );
+    check(
+      (privacy.sealedFiles as number) >= 2,
+      `privacy: ${String(privacy.sealedFiles)} sealed files, not the two records'`,
+    );
+    const vault = await s.vault.ask("privacy", {
+      lines: [...lines, ...texts],
+      work,
+    });
+    check(vault.control === true, "vault privacy scan control did not match");
+    check(
+      vault.lineHits === 0 && vault.fileHits === 0,
+      `vault privacy: ${String(vault.lineHits)} lines, ${String(vault.fileHits)} files hold its client secret`,
+    );
+    privacy.vault = vault;
+  }
   const scans = (report.privacy as Message[] | undefined) ?? [];
   scans.push({ ...privacy });
   note("privacy", scans);
-  for (const line of lines) {
+  for (const line of [...lines, ...texts]) {
     check(!line.includes("pdpt_"), "a log line holds a ticket shape");
     check(
       !tickets.some((one) => line.includes(one)),
@@ -4655,13 +5260,34 @@ async function main(
       name: string,
       limits: Partial<GitPushLimits>,
       relayOptions: Message = {},
+      sealingVault = false,
     ): Promise<Stack> => {
       const relayDir = mkdtempSync(join(work, `relay-${name}-`));
       const edge = await spawnRole("edge", `edge-${name}`);
+      // Task-1567 V5: the vault in its own sealing process, which reaches
+      // the edge's stand-in; certificates cross here, keys never.
+      let vault: Child | undefined;
+      let remote: Message | undefined;
+      if (sealingVault) {
+        const prepared = await edge.ask("prepare");
+        vault = await spawnRole("vault", `vault-${name}`);
+        const started = await vault.ask("start", {
+          github: prepared.github,
+          edgeCertPem: prepared.certPem,
+        });
+        if (started.unlocked !== true)
+          throw new Error(`vault-${name} did not unlock`);
+        remote = {
+          port: started.port,
+          certPem: started.certPem,
+          stateDir: started.stateDir,
+        };
+      }
       const startedEdge = await edge.ask("start", {
         fake: fakeAt,
         limits,
         relayDirs: [relayDir],
+        ...(remote ? { vault: remote } : {}),
       });
       const relay = await spawnRole("relay", `relay-${name}`);
       const socketPath = join(relayDir, "relay.sock");
@@ -4681,11 +5307,18 @@ async function main(
         relayDir,
         fakePort: fakeAt.port,
         ...(typeof interceptCaPem === "string" ? { interceptCaPem } : {}),
+        ...(vault
+          ? {
+              vault: Object.assign(vault, { name: "vault" }) as Child,
+              patSha: startedEdge.patSha as string,
+            }
+          : {}),
       };
     };
     const stop = async (s: Stack) => {
       await s.relay.stop();
       await s.edge.stop();
+      await s.vault?.stop();
     };
 
     if (mode === "stamp") {
@@ -4753,6 +5386,54 @@ async function main(
       await hygiene(f, work);
       await stop(f);
     };
+    // Task-1567 V5: the PAT row on its own stack with a sealing vault
+    // process; after the fetch row in every V7 run, before the model rows
+    // (D39); alone in `pat` mode, a shakedown and never a gate result.
+    const patRow = async () => {
+      // The control first: the in-process vault, which does not seal,
+      // refuses the PAT, and the PAT reaches no file.
+      const unsealed = await spawnRole("edge", "edge-pu");
+      const control = await unsealed.ask("start", {
+        fake: fakeAt,
+        limits: {},
+        relayDirs: [],
+        unsealedPat: true,
+      });
+      check(
+        control.patRefusal === "vault_unsealed",
+        `pat: the unsealed vault answered the PAT put ${String(control.patRefusal)}`,
+      );
+      const scan = await unsealed.ask("privacy", { relayLines: [], work });
+      check(
+        scan.control === true &&
+          scan.lineHits === 0 &&
+          scan.fileHits === 0 &&
+          scan.patHeld === 0 &&
+          scan.exempt === 1,
+        `pat: the unsealed control's scan: ${JSON.stringify(scan)}`,
+      );
+      const standIn = await unsealed.ask("standIn");
+      check(
+        standIn.userByPat === 1,
+        "pat: the unsealed control's PAT check did not run",
+      );
+      note("patUnsealed", { refusal: control.patRefusal, scan, standIn });
+      await unsealed.stop();
+      const p = await stack("p", {}, {}, true);
+      const texts = await phasePat(p, fake, work);
+      await hygiene(p, work, texts);
+      await stop(p);
+    };
+    if (mode === "pat") {
+      await patRow();
+      await fake.stop();
+      note("allocator", allocator);
+      if (failures.length) throw new Error(failures.join("; "));
+      note("durationS", Math.round((now() - started) / 1000));
+      console.log(`report ${JSON.stringify(report)}`);
+      console.log(SUCCESS);
+      return;
+    }
     if (mode === "fetch") {
       await fetchRow();
       note("rssBounds", rssBounds);
@@ -4875,6 +5556,7 @@ async function main(
     rssFinal("d", d);
     await stop(d);
     await fetchRow();
+    await patRow();
     note("rssBounds", rssBounds);
     await relayModel();
 
@@ -4917,6 +5599,9 @@ switch (role) {
     break;
   case "relay":
     await roleRelay();
+    break;
+  case "vault":
+    await roleVault(rest[0]!);
     break;
   case "git-credential":
     await roleGitCredential(rest[0]!, rest[1]!);
