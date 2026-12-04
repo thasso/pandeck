@@ -50,10 +50,8 @@ import {
   useSelectionCommentShortcut,
 } from "./review/CommentActuation.tsx";
 import type { SessionListItem } from "@assistant/shared";
-import type {
-  SendCommentsSession,
-  SendCommentsTarget,
-} from "./review/SendCommentsSheet.tsx";
+import type { SendCommentsTarget } from "./review/SessionTargetSheet.tsx";
+import type { ArchivedTargetsRead } from "./schedules/ScheduleTargetPicker.tsx";
 import { DocumentSendSheet } from "./review/DocumentSendSheet.tsx";
 import { useMobileLayout } from "./shell/useMobileLayout.ts";
 import { ErrorNote } from "./common/load.tsx";
@@ -74,12 +72,13 @@ import {
  * outside this provider shows no comment controls at all.
  */
 export interface DocumentCommentHost {
-  /** Sessions the tray can go to; `linked` ones are offered first. */
-  sessions: SendCommentsSession[];
-  /** Every session row the browser holds, for the session-row picker. */
-  sessionItems: readonly SessionListItem[];
+  /** Every session row the browser holds, archived ones once read. */
+  sessions: readonly SessionListItem[];
   /** The session on screen, if any. */
   currentSessionId: string | null;
+  /** The archive read the picker's All waits on. */
+  archived: ArchivedTargetsRead;
+  onRequestArchived: () => void;
   /**
    * Move the tray's comments into that session's composer and take the reader
    * there. A new session receives them in the new-session draft. Returns why
@@ -615,8 +614,10 @@ function DocumentCommentLayerBody({
         <DocumentSendSheet
           count={count}
           document={document}
-          sessions={host.sessionItems}
+          sessions={host.sessions}
           currentId={host.currentSessionId}
+          archived={host.archived}
+          onRequestArchived={host.onRequestArchived}
           onClose={() => setSending(false)}
           onSend={(target) => {
             setSending(false);

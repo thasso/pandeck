@@ -61,7 +61,7 @@ export interface EdgeSwipeState {
  *   listens on the DOM instead.
  * - An IN-TREE layer over the screen is `position: fixed` — that is what makes
  *   it a layer rather than page content (`WorktreeDialogs`, the Usage export
- *   dialog, `SendCommentsSheet`, the dock's backdrop, floating chrome).
+ *   dialog, `SessionTargetSheet`, the dock's backdrop, floating chrome).
  *
  * The walk costs a `getComputedStyle` per ancestor, and runs only for a touch
  * that already landed in the leading strip — not on the scroll path.

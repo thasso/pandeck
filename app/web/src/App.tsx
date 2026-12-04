@@ -271,7 +271,7 @@ import {
   type SessionActionInputs,
 } from "./components/objectInspectors.tsx";
 import { PullRequestActionsProvider } from "./components/pullRequest/PullRequestActions.tsx";
-import type { SendCommentsTarget } from "./components/review/SendCommentsSheet.tsx";
+import type { SendCommentsTarget } from "./components/review/SessionTargetSheet.tsx";
 import {
   DocumentCommentHostProvider,
   type DocumentCommentHost,
@@ -5599,37 +5599,29 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   // (`hooks/useCommentWatch.ts`).
   const worktreeCommentWatch = useWorktreeCommentWatch(actions);
   /**
-   * Where any document's comment tray can go: the session on screen first, then
-   * the rest by recency.
+   * Where any document's comment tray can go: every session row, with the
+   * session on screen named so the picker can mark it.
    */
-  const documentCommentHost = useMemo<DocumentCommentHost>(() => {
-    const available = state.sessions.filter((session) => !session.archived);
-    const current = displayCurrentId ?? null;
-    return {
-      sessions: [...available]
-        .sort(
-          (a, b) =>
-            Number(b.id === current) - Number(a.id === current) ||
-            b.updatedAt - a.updatedAt,
-        )
-        .map((session) => ({
-          id: session.id,
-          title: session.title || session.id,
-          linked: session.id === current,
-        })),
-      sessionItems: state.sessions,
-      currentSessionId: current,
+  const documentCommentHost = useMemo<DocumentCommentHost>(
+    () => ({
+      sessions: state.sessions,
+      currentSessionId: displayCurrentId ?? null,
+      archived: archivedTargets,
+      onRequestArchived: actions.loadArchivedSessions,
       send: sendDocumentComments,
       submit: submitDocumentComments,
       composer: { refine: {}, dictation: composerDictation },
-    };
-  }, [
-    composerDictation,
-    displayCurrentId,
-    sendDocumentComments,
-    submitDocumentComments,
-    state.sessions,
-  ]);
+    }),
+    [
+      actions.loadArchivedSessions,
+      archivedTargets,
+      composerDictation,
+      displayCurrentId,
+      sendDocumentComments,
+      submitDocumentComments,
+      state.sessions,
+    ],
+  );
   const openWorkspaceFile = useCallback(
     (path: string) => {
       const worktreeId = displaySession?.worktreeId;
@@ -8381,6 +8373,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                         worktree={worktree}
                         commentIds={worktreeSubmission.commentIds}
                         sessions={state.sessions}
+                        archived={archivedTargets}
+                        onRequestArchived={actions.loadArchivedSessions}
                         onClose={() => setWorktreeSubmission(null)}
                         onSubmit={(commentIds, target) => {
                           submitWorktreeReview(worktree.id, commentIds, target);

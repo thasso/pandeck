@@ -1,16 +1,23 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { CommentThread } from "../../../src/components/diff/comments.tsx";
 import { ReviewCommentList } from "../../../src/components/review/ReviewCommentList.tsx";
-import { SendCommentsSheet } from "../../../src/components/review/SendCommentsSheet.tsx";
+import { SessionTargetSheet } from "../../../src/components/review/SessionTargetSheet.tsx";
 import { worktreeReviewThreads } from "../../../src/components/worktree/worktreeReview.tsx";
 import { ChatCommentChip } from "../../../src/components/ChatCommentChip.tsx";
 import type { PendingChatComment } from "../../../src/lib/chatCommentPrompt.ts";
+import { session } from "../../fixtures/shell.ts";
 import { reviewComments } from "../../fixtures/worktree.ts";
 
 export interface ReviewCommentsStoryProps {
   frameWidth: number;
   surface: "page-list" | "panel-list" | "empty" | "send" | "chat-chip";
 }
+
+const NOW = Date.UTC(2026, 10, 20, 12);
+const SEND_SESSIONS = [
+  session(NOW, "s-impl", "Implement retry backoff"),
+  session(NOW, "s-review", "Review the retry change"),
+];
 
 const COMMENT_ACTIONS = {
   onAddComment: () => {},
@@ -91,20 +98,22 @@ export function ReviewCommentsStory({
             labelSources
           />
         ) : (
-          <SendCommentsSheet
+          <SessionTargetSheet
             count={2}
-            sessions={[
-              { id: "s-impl", title: "Implement retry backoff", linked: true },
-              { id: "s-review", title: "Review the retry change" },
+            intro="The session can reply to, edit and resolve the threads you send."
+            sessions={SEND_SESSIONS}
+            suggested={[
+              { sessionId: "s-impl", detail: "Runs in this worktree" },
+              { sessionId: "s-review", detail: "Runs in this worktree" },
             ]}
-            newLabel="New session in this worktree"
-            newDetail="Continue on the new-session page to pick the model and edit the prompt"
-            newSubmitLabel="Continue to session draft"
+            offerOthers={false}
+            newDetail="A draft in this worktree, to pick the model and edit the prompt"
             startWithout={{
               label: "Start session with this worktree",
               onRun: () => {},
             }}
             onClose={() => {}}
+            onNew={() => {}}
             onSend={() => {}}
           />
         )}

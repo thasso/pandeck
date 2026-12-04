@@ -11,8 +11,11 @@ import type {
   WorktreeComment,
   WorktreeRecord,
 } from "@assistant/shared";
-import type { SendCommentsTarget } from "../review/SendCommentsSheet.tsx";
-import { SessionTargetSheet } from "../review/SessionTargetSheet.tsx";
+import type { ArchivedTargetsRead } from "../schedules/ScheduleTargetPicker.tsx";
+import {
+  SessionTargetSheet,
+  type SendCommentsTarget,
+} from "../review/SessionTargetSheet.tsx";
 import { useRoutePrimaryAction } from "../shell/RoutePrimaryAction.tsx";
 import {
   firstLineOf,
@@ -70,12 +73,16 @@ export function WorktreeReviewSubmitSheet({
   worktree,
   commentIds,
   sessions,
+  archived,
+  onRequestArchived,
   onClose,
   onSubmit,
 }: {
   worktree: WorktreeRecord;
   commentIds: string[];
   sessions: SessionListItem[];
+  archived: ArchivedTargetsRead;
+  onRequestArchived: () => void;
   onClose: () => void;
   onSubmit: (commentIds: string[], target: SendCommentsTarget) => void;
 }) {
@@ -91,6 +98,8 @@ export function WorktreeReviewSubmitSheet({
       // The server only hands a worktree's threads to sessions running in it.
       offerOthers={false}
       newDetail="A draft in this worktree, to pick the model and edit the prompt"
+      archived={archived}
+      onRequestArchived={onRequestArchived}
       onClose={onClose}
       onNew={() => onSubmit(commentIds, { kind: "new" })}
       onSend={(sessionId, message) =>

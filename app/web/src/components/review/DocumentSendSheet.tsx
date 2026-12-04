@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
-import {
-  KNOWLEDGE_WORKTREE_ID,
-  type SessionListItem,
-} from "@assistant/shared";
+import { KNOWLEDGE_WORKTREE_ID, type SessionListItem } from "@assistant/shared";
 import type { CommentDocument } from "../../lib/chatCommentPrompt.ts";
 import { fetchWorktreeFileLog } from "../../lib/worktrees.ts";
 import { relativeTime } from "../../lib/sessionRows.ts";
-import type { SendCommentsTarget } from "./SendCommentsSheet.tsx";
-import { SessionTargetSheet } from "./SessionTargetSheet.tsx";
+import type { ArchivedTargetsRead } from "../schedules/ScheduleTargetPicker.tsx";
+import {
+  SessionTargetSheet,
+  type SendCommentsTarget,
+} from "./SessionTargetSheet.tsx";
 
 /**
  * When each session last committed to this document, newest first. The file
@@ -77,6 +77,8 @@ export function DocumentSendSheet({
   document,
   sessions,
   currentId,
+  archived,
+  onRequestArchived,
   onClose,
   onSend,
   onSubmit,
@@ -85,6 +87,8 @@ export function DocumentSendSheet({
   document: CommentDocument;
   sessions: readonly SessionListItem[];
   currentId: string | null;
+  archived: ArchivedTargetsRead;
+  onRequestArchived: () => void;
   onClose: () => void;
   /** Move the comments into a composer (the only way into a new session). */
   onSend: (target: SendCommentsTarget) => void;
@@ -107,6 +111,8 @@ export function DocumentSendSheet({
       suggested={suggested}
       currentId={currentId}
       newDetail="Starts with these comments staged"
+      archived={archived}
+      onRequestArchived={onRequestArchived}
       onClose={onClose}
       onNew={() => onSend({ kind: "new" })}
       onSend={onSubmit}

@@ -2474,9 +2474,7 @@ export const Composer = memo(function Composer({
                     >
                       <GitFork size={15} />
                       {branchCount > 1 && (
-                        <CornerCountBadge>
-                          {branchCount}
-                        </CornerCountBadge>
+                        <CornerCountBadge>{branchCount}</CornerCountBadge>
                       )}
                     </IconButton>
                   )}

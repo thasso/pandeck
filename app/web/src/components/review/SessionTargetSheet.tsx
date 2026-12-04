@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   MessagesSquare,
   Plus,
@@ -8,8 +8,10 @@ import {
 } from "lucide-react";
 import type { SessionListItem } from "@assistant/shared";
 import { EdgeSheet } from "../common/EdgeSheet.tsx";
+import { ErrorNote, PaneLoading } from "../common/load.tsx";
 import { ListRow } from "../common/ListRow.tsx";
 import { ListGroupSection } from "../ListGroupSection.tsx";
+import type { ArchivedTargetsRead } from "../schedules/ScheduleTargetPicker.tsx";
 import { SessionRowContent } from "../SessionRow.tsx";
 import { useMobileLayout } from "../shell/useMobileLayout.ts";
 import { Button } from "../ui/button.tsx";
@@ -39,10 +41,33 @@ function inAttention(session: SessionListItem): boolean {
   return !session.archived && session.settledAt === undefined;
 }
 
+/** Where a bundle of review comments is being sent. */
+export type SendCommentsTarget =
+  | { kind: "new" }
+  /** `additionalPrompt` is the caller's opt-in extra instruction for that session. */
+  | { kind: "existing"; sessionId: string; additionalPrompt?: string };
+
 /** A session offered first, with why. Order is the caller's. */
 export interface SuggestedSessionTarget {
   sessionId: string;
   detail?: string;
+}
+
+/**
+ * The recipient selected when the sheet opens: the first suggested session in
+ * the opening (Attention, unsearched) list, else New session. Read ONCE, so a
+ * list re-sorting under the reader never retargets Send.
+ */
+function openingTarget(
+  sessions: readonly SessionListItem[],
+  suggested: readonly SuggestedSessionTarget[],
+): string {
+  const byId = new Map(sessions.map((session) => [session.id, session]));
+  for (const item of suggested) {
+    const session = byId.get(item.sessionId);
+    if (session && inAttention(session)) return session.id;
+  }
+  return NEW;
 }
 
 /**
@@ -53,9 +78,11 @@ export interface SuggestedSessionTarget {
  * @intent One picker for every comment hand-off. A "Suggested" group holds New
  *   session and the caller's suggested sessions; the rest follow by recency
  *   when `offerOthers`. Attention (nothing settled or archived) by default,
- *   one toggle for all. A new session always goes through its composer so it
- *   can be configured; an existing one gets Send, plus Move to composer when
- *   the caller can do that.
+ *   one toggle for all, which reads the archive. A new session always goes
+ *   through its composer so it can be configured; an existing one gets Send,
+ *   plus Move to composer when the caller can do that. The recipient is the
+ *   reader's pick, never the list's current top row: a pick the search or the
+ *   scope hides leaves nothing selected rather than falling to another row.
  */
 export function SessionTargetSheet({
   count,
@@ -65,6 +92,8 @@ export function SessionTargetSheet({
   offerOthers = true,
   currentId = null,
   newDetail,
+  archived,
+  onRequestArchived,
   onClose,
   onNew,
   onSend,
@@ -73,6 +102,7 @@ export function SessionTargetSheet({
 }: {
   count: number;
   intro: string;
+  /** Every row the browser holds, archived ones once `archived` loaded. */
   sessions: readonly SessionListItem[];
   suggested: readonly SuggestedSessionTarget[];
   /** List every other session below the suggested ones. */
@@ -80,6 +110,9 @@ export function SessionTargetSheet({
   currentId?: string | null;
   /** The New session row's second line. */
   newDetail: string;
+  /** The archive read All waits on; its rows arrive through `sessions`. */
+  archived?: ArchivedTargetsRead | undefined;
+  onRequestArchived?: (() => void) | undefined;
   onClose: () => void;
   onNew: () => void;
   /** Deliver to an existing session now, or after its running turn. */
@@ -94,29 +127,42 @@ export function SessionTargetSheet({
   const [query, setQuery] = useState("");
   const [message, setMessage] = useState("");
   const [showAllRecent, setShowAllRecent] = useState(false);
+  const [picked, setPicked] = useState(() =>
+    openingTarget(sessions, suggested),
+  );
+  const listRef = useRef<HTMLDivElement>(null);
 
   const { picks, recent, hiddenByScope } = useMemo(() => {
     const needle = query.trim().toLowerCase();
+    const matches = (session: SessionListItem) =>
+      !needle || (session.title || session.id).toLowerCase().includes(needle);
     const shown = (session: SessionListItem) =>
-      (!needle ||
-        (session.title || session.id).toLowerCase().includes(needle)) &&
-      (scope === "all" || inAttention(session));
+      matches(session) && (scope === "all" || inAttention(session));
+    // Only rows All would show: a row the search hides is not the scope's.
+    let hidden = 0;
+    const countHidden = (session: SessionListItem) => {
+      if (scope === "attention" && matches(session) && !inAttention(session))
+        hidden += 1;
+    };
     const byId = new Map(sessions.map((session) => [session.id, session]));
     const suggestedIds = new Set(suggested.map((item) => item.sessionId));
-    let hidden = 0;
     const picks: { session: SessionListItem; detail?: string }[] = [];
     for (const item of suggested) {
       const session = byId.get(item.sessionId);
       if (!session) continue;
-      if (shown(session)) picks.push({ session, detail: item.detail });
-      else if (scope === "attention") hidden += 1;
+      if (shown(session))
+        picks.push({
+          session,
+          ...(item.detail !== undefined ? { detail: item.detail } : {}),
+        });
+      else countHidden(session);
     }
     const recent = offerOthers
       ? sessions
           .filter((session) => {
             if (suggestedIds.has(session.id)) return false;
             if (shown(session)) return true;
-            if (scope === "attention" && !inAttention(session)) hidden += 1;
+            countHidden(session);
             return false;
           })
           .sort(
@@ -128,31 +174,65 @@ export function SessionTargetSheet({
     return { picks, recent, hiddenByScope: hidden };
   }, [sessions, suggested, offerOthers, scope, query, currentId]);
 
-  const [picked, setPicked] = useState<string | null>(null);
-  // A pick hidden by the search or the scope no longer counts.
-  const isListed = (id: string) =>
-    id === NEW ||
-    picks.some((item) => item.session.id === id) ||
-    recent.some((session) => session.id === id);
-  const selected =
-    (picked && isListed(picked) ? picked : null) ??
-    picks[0]?.session.id ??
-    NEW;
+  const recentShown = showAllRecent ? recent : recent.slice(0, RECENT_LIMIT);
+  // The rows on show, in order: arrow keys walk them, and a pick that is not
+  // among them selects nothing.
+  const order = [
+    NEW,
+    ...picks.map((item) => item.session.id),
+    ...recentShown.map((session) => session.id),
+  ];
+  const selected = order.includes(picked) ? picked : null;
+  const focusable = selected ?? NEW;
+
+  const pickSibling = (from: string, delta: 1 | -1) => {
+    const index = order.indexOf(from);
+    const next = order[Math.min(order.length - 1, Math.max(0, index + delta))];
+    if (next === undefined) return;
+    setPicked(next);
+    for (const element of listRef.current?.querySelectorAll<HTMLElement>(
+      "[data-target-id]",
+    ) ?? [])
+      if (element.dataset.targetId === next) element.focus();
+  };
+
+  const radio = (id: string) => ({
+    role: "radio",
+    "aria-checked": selected === id,
+    tabIndex: focusable === id ? 0 : -1,
+    rowProps: { "data-target-id": id },
+    active: selected === id,
+    onOpen: () => setPicked(id),
+    onFocusSibling: (delta: 1 | -1) => pickSibling(id, delta),
+  });
+
+  const chooseScope = (next: Scope) => {
+    setScope(next);
+    if (next === "all" && archived && !archived.loaded && !archived.pending)
+      onRequestArchived?.();
+  };
+  const archiveLoading =
+    scope === "all" &&
+    archived !== undefined &&
+    !archived.loaded &&
+    (archived.pending || archived.error === null);
+  const archiveError =
+    scope === "all" &&
+    archived !== undefined &&
+    !archived.loaded &&
+    !archived.pending
+      ? archived.error
+      : null;
 
   const done = (run: () => void) => {
     run();
     onClose();
   };
 
-  const recentShown = showAllRecent ? recent : recent.slice(0, RECENT_LIMIT);
   const label = `${count} comment${count === 1 ? "" : "s"}`;
 
   const row = (session: SessionListItem, detail?: string) => (
-    <ListRow
-      key={session.id}
-      active={selected === session.id}
-      onOpen={() => setPicked(session.id)}
-    >
+    <ListRow key={session.id} {...radio(session.id)}>
       <SessionRowContent session={session} density="tight" details={detail} />
     </ListRow>
   );
@@ -180,7 +260,7 @@ export function SessionTargetSheet({
           value={[scope]}
           onValueChange={(next) => {
             const value = next[0] as Scope | undefined;
-            if (value) setScope(value);
+            if (value) chooseScope(value);
           }}
         >
           <ToggleGroupItem value="attention" title="Unsettled sessions only">
@@ -192,15 +272,19 @@ export function SessionTargetSheet({
         </ToggleGroup>
       </div>
 
-      <div className="flex max-h-[min(28rem,60vh)] flex-col overflow-y-auto rounded-lg border border-border *:shrink-0">
+      <div
+        ref={listRef}
+        role="radiogroup"
+        aria-label="Send to"
+        className="flex max-h-96 flex-col overflow-y-auto rounded-lg border border-border *:shrink-0"
+      >
         <ListGroupSection
           id="send-sheet-suggested"
           title="Suggested"
           icon={<Sparkles size={14} className="shrink-0" aria-hidden />}
         >
           <ListRow
-            active={selected === NEW}
-            onOpen={() => setPicked(NEW)}
+            {...radio(NEW)}
             onDoubleClick={() => done(onNew)}
             leading={<Plus />}
             title="New session"
@@ -232,7 +316,24 @@ export function SessionTargetSheet({
           </ListGroupSection>
         ) : null}
 
-        {query.trim() && picks.length === 0 && recent.length === 0 ? (
+        {archiveLoading ? (
+          <PaneLoading
+            label="Loading archived sessions…"
+            className="flex-none p-3"
+          />
+        ) : null}
+        {archiveError !== null ? (
+          <ErrorNote
+            message={archiveError}
+            onRetry={onRequestArchived}
+            className="m-2"
+          />
+        ) : null}
+
+        {query.trim() &&
+        !archiveLoading &&
+        picks.length === 0 &&
+        recent.length === 0 ? (
           <p className="px-2 py-4 text-sm text-muted-foreground">
             No {scope === "attention" ? "unsettled " : ""}sessions match “
             {query.trim()}”.
@@ -244,7 +345,7 @@ export function SessionTargetSheet({
             variant="link"
             size="sm"
             className="self-start text-muted-foreground"
-            onClick={() => setScope("all")}
+            onClick={() => chooseScope("all")}
           >
             {hiddenByScope} settled or archived hidden — show all
           </Button>
@@ -278,14 +379,25 @@ export function SessionTargetSheet({
               <Button
                 variant="outline"
                 title="Open the session with the comments in its composer"
-                onClick={() => done(() => onMoveToComposer(selected))}
+                disabled={selected === null}
+                onClick={() => {
+                  if (selected !== null) done(() => onMoveToComposer(selected));
+                }}
               >
                 Move to composer
               </Button>
             ) : null}
             <Button
-              title="Send now, or right after its current turn"
-              onClick={() => done(() => onSend(selected, message.trim()))}
+              title={
+                selected === null
+                  ? "Pick a session first"
+                  : "Send now, or right after its current turn"
+              }
+              disabled={selected === null}
+              onClick={() => {
+                if (selected !== null)
+                  done(() => onSend(selected, message.trim()));
+              }}
             >
               <SendHorizontal data-icon="inline-start" />
               Send
