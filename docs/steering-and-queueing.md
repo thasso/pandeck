@@ -126,6 +126,30 @@ CLI's cannot be edited or reliably withdrawn, and pi's dies with its process.
 The permanent Assistant has its own intake queue and does not offer this one; it
 only shares the Stop hold and its Resume.
 
+### Queueing over HTTP
+
+A client that must know its message was taken queues it through
+`POST /api/sessions/<id>/queued-prompts` (`queuedPromptsHttp.ts`, token-gated
+like every `/api/` route) instead of the socket command. Sending a document's
+comments to an existing session is the one caller
+([comments](comments.md#sending-comments-to-a-session)).
+
+- **Request** `{ text, clientRequestId }` (`QueuedPromptCreateRequest`). `text`
+  is trimmed and must be non-empty and at most 200,000 characters;
+  `clientRequestId` is 8–128 characters of `[A-Za-z0-9._:-]`.
+- **Answer** `200 { queuedId }` (`QueuedPromptCreateResponse`), sent only once
+  the row is committed. Delivery is the queue's own: at once when the session is
+  idle, after the running turn otherwise.
+- **Idempotent by `clientRequestId`.** The key is written in the same
+  transaction as the row, to `prompt_queue_client_requests`
+  (`0111_prompt_queue_client_requests.sql`), and outlives the row, which is
+  deleted once sent. A repeat of a known key answers the first request's
+  `queuedId` and queues nothing — after delivery, after a restart, and even if
+  the session was archived since. Keys are kept 30 days, pruned on insert.
+- **Errors**, all `{ error }`: `400` for a bad body or path id; `404` for an
+  unknown, deleted, archived, internal or permanent-Assistant session; `405` for
+  any method but POST; `409` for a key already used for another session.
+
 ### Delivery scheduler
 
 `deliveryScheduler.ts` owns one admission gate per session. Producers call

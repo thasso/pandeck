@@ -51,7 +51,9 @@ only binding rules; everything else lives here.
 - `comments.md` — the one comment anchor model shared by documents, worktree
   diffs and chat: the selector bundle, the resolution ladder and its two
   refusals (ambiguity, the short-quote guard), the raw-offsets/normalized-
-  comparison contract, derived lines, and the lifetime class per target.
+  comparison contract, derived lines, and the lifetime class per target; and the
+  one session picker comments are sent through, with the server-confirmed
+  document Send and its content-addressed request id.
 - `agent-memory.md` — the agent memory system: card storage/lifecycle,
   multidimensional scope, the singleton `personal-assistant` persona
   distinction, temporal semantics, selection and sticky-snapshot delivery,
@@ -114,14 +116,14 @@ only binding rules; everything else lives here.
   the same run, or withdrawn on Stop), why Claude never offers `steerOnly`, and
   the `delivery` marker the transcript renders; and the user's server-side
   prompt queue: ordering ahead of agent traffic, Stop and failure pauses, queued
-  commands, and the composer's per-device Steer/Queue choice; and the durable
-  hold a Stop puts on every turn the user did not just ask for (automatic work
-  and their own older queued work), its generations and resume authority, and
-  the outbox that keeps background facts a Stop touched across a restart until
-  they are delivered; and why a delivered background fact is not a handled one:
-  its claim before exposure, its binding to the run it reached, settlement only
-  by that run's clean end, interruption on any other end or a restart, and the
-  user's explicit Recover and Dismiss.
+  commands, the idempotent HTTP queueing endpoint, and the composer's per-device
+  Steer/Queue choice; and the durable hold a Stop puts on every turn the user
+  did not just ask for (automatic work and their own older queued work), its
+  generations and resume authority, and the outbox that keeps background facts a
+  Stop touched across a restart until they are delivered; and why a delivered
+  background fact is not a handled one: its claim before exposure, its binding
+  to the run it reached, settlement only by that run's clean end, interruption
+  on any other end or a restart, and the user's explicit Recover and Dismiss.
 - `delegation-failure-notices.md` — what a coordinator is told when work it
   delegated stops on a failure: which failures count (and which never do: a
   retry, an abort, a Stop, a stand-down), the spawn/request/delivery routes to

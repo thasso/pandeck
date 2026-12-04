@@ -264,13 +264,16 @@ its quote, else at the quote's first occurrence; one that no longer renders is
 simply not painted, and is still sent by its quote. Tapping a painted passage
 opens its comment for editing.
 
-Sending a tray MOVES its comments into a session composer's outbox — the session
-on screen is offered first, a new session receives them on the new-session page
-— and takes the reader there. They ride the next prompt with any transcript
-comments: one section per document, headed by the file path (a KB file by its KB
-path, its `pa://knowledge` link and `kb_read`), each comment as its lines and
-quote or "the whole document", numbered across every section. The agent reads
-the document itself; no comment tool exists or is needed.
+A tray is sent through the session picker (see
+[Sending comments to a session](#sending-comments-to-a-session)) in one of two
+ways. **Move to composer** MOVES its comments into that session composer's
+outbox — a new session receives them on the new-session page — and takes the
+reader there. **Send** delivers them, with an optional message, as the session's
+next prompt while the reader stays on the document. Either way the prompt holds
+one section per document, headed by the file path (a KB file by its KB path, its
+`pa://knowledge` link and `kb_read`), each comment as its lines and quote or
+"the whole document", numbered across every section. The agent reads the
+document itself; no comment tool exists or is needed.
 
 Every pending comment is its own localStorage record, `<list key>#<comment id>`,
 never an element of one shared array: tabs share that storage with no lock of
@@ -298,6 +301,10 @@ unlocked. Four rules follow from it:
   A save whose comment another view changed is refused once with the draft kept,
   and a second save overwrites deliberately; a save whose comment was sent or
   removed meanwhile keeps its draft and says so.
+- **Every stored version has its own revision.** Each add and each saved edit
+  gives the comment a fresh `revision` id, persisted with it, even an edit back
+  to text it had before. A send names the exact versions it took by id, revision
+  and body; records stored before revisions existed count as revision `""`.
 - **Text leaves a field only once it is stored.** A new comment or an edit
   storage refuses keeps the field open with its text and the reason beside it —
   the document composer and the chat composer alike — since a tray with nothing
@@ -329,3 +336,57 @@ A comment BODY is Markdown wherever it is shown, at one size, through
 and agents write it, so a surface that rendered it as literal text was the app
 disagreeing with itself. The exception is a roster row, which shows a plain
 first line because it is an index, not the comment.
+
+## Sending comments to a session
+
+One picker, `review/SessionTargetSheet.tsx`, hands a bundle of comments to a
+session: a document's tray (through `review/DocumentSendSheet.tsx`) and a
+worktree review's Submit review alike.
+
+- **Rows.** A **Suggested** group holds New session and the caller's
+  suggestions; the user's other sessions follow by recency, drawn with the
+  shared session rows. The list is a radio group: one recipient, arrow keys move
+  it, and its group bands never collapse. A search filters by title.
+- **Scope.** **Attention** (nothing settled or archived) is the default; **All**
+  reads the archived sessions on demand and shows the read loading or failed,
+  never an empty list before it answered.
+- **A stable recipient.** The selection is the reader's pick, never the list's
+  top row: a live re-sort cannot retarget Send, and a pick the search or scope
+  hides leaves nothing selected (Send disabled) until the reader picks again.
+  Suggestions that arrive after the sheet opened may select the first one ONCE,
+  only from the untouched New session default and only before the reader did
+  anything.
+- **New session always goes through its composer**, so it can be configured.
+- **Documents** offer Send and Move to composer for an existing session and
+  suggest the sessions that last edited the entry, newest edit first. A
+  **worktree review** offers Send only, and only the sessions running in that
+  worktree, because the server hands a worktree's threads to those alone; its
+  sheet also offers the route's own action without the comments.
+
+### Document Send is confirmed by the server
+
+Send waits in the open sheet (busy, inputs disabled, 15 s timeout) for
+[`POST /api/sessions/<id>/queued-prompts`](steering-and-queueing.md#queueing-over-http),
+and the tray is not touched before the answer.
+
+- **2xx** removes exactly the sent versions — same id, revision AND body — under
+  the store lock, closes the sheet and names the session in a toast. A comment
+  edited meanwhile stays. A removal storage refuses is reported on the tray, and
+  nothing is resent.
+- **Any failure** (network, timeout, 4xx, 5xx) removes nothing; the sheet stays
+  open with the error, the message, the recipient and the selection.
+- **The request id is content-addressed:** `cs2:` + SHA-256 hex of the JSON
+  `["cs2", sessionId, trimmed message, [[id, revision, body], …] sorted by id]`
+  (`commentSendRequestId` in `lib/commentSends.ts`). The same bundle gives the
+  same id on a retry, after reopening, after a reload or in another tab, so the
+  server queues a send whose 2xx was lost only once; any change, including an
+  edit back to earlier text, is a new request. SHA-256 is computed in script
+  because `crypto.subtle` is missing outside secure contexts.
+- **A late answer belongs to its own document.** An answer that arrives after
+  the sheet closed or the reader switched documents still clears the tray it was
+  sent from, but closes no other picker and reports on no other tray.
+
+**Known limitation.** "Edited this entry" for a Knowledge Base entry matches the
+file log's commit author — the session's title at commit time — against current
+session titles. A renamed session loses its suggestion, and two sessions sharing
+a title resolve to the most recent one, until the log carries a session id.
