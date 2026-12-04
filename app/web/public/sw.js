@@ -1,3 +1,6 @@
+// Push and notification clicks for browsers without Declarative Web Push.
+importScripts("/push-sw.js");
+
 const CACHE_VERSION = "assistant-pwa-v3";
 const SHELL_CACHE = `${CACHE_VERSION}:shell`;
 const ASSET_CACHE = `${CACHE_VERSION}:assets`;

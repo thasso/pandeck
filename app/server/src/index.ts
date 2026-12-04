@@ -257,7 +257,7 @@ import { handleLibraryApi } from "./library/libraryHttp.ts";
 import { skillLibraryStore } from "./skills/skillLibrary.ts";
 import { agentLibraryStore } from "./agents/agentLibrary.ts";
 import { handleApnsApi } from "./apnsHttp.ts";
-import { handleWebPushApi } from "./webPushHttp.ts";
+import { handleWebPushApi, webPushInstallationOrigin } from "./webPushHttp.ts";
 import { errorText } from "./errors.ts";
 import { reconcileMissingPiSessionMetadata } from "./sessions.ts";
 import { startSocketHeartbeat } from "./socketHeartbeat.ts";
@@ -788,7 +788,11 @@ async function handleRequest(
       res,
       requestUrl,
       corsJsonHeaders,
-      requestPublicBaseUrl(req),
+      webPushInstallationOrigin(
+        req.headers.origin,
+        isOriginAllowed(req),
+        requestPublicBaseUrl(req),
+      ),
     );
     return;
   }

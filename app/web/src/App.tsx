@@ -86,6 +86,7 @@ import {
   ownsScreenEdgeGestures,
 } from "./lib/nativeShell.ts";
 import { pathFromOpenTarget } from "./lib/openTarget.ts";
+import { onPushOpenTarget } from "./lib/webPush.ts";
 import { PerfHud } from "./components/PerfHud.tsx";
 import { usePerfRenderCount } from "./lib/perfStats.ts";
 import {
@@ -1342,7 +1343,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       const path = pathFromOpenTarget(target);
       if (path) navigate(path);
     };
-    return onNativeOpenUrl(open);
+    // A browser push tapped while this window is open arrives from the push
+    // service worker instead (`lib/webPush.ts`), through the same gate.
+    const stopNative = onNativeOpenUrl(open);
+    const stopPush = onPushOpenTarget(open);
+    return () => {
+      stopNative();
+      stopPush();
+    };
   }, [navigate]);
   /**
    * A native shell window is created hidden, so this is what reveals it — and

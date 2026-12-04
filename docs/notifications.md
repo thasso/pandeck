@@ -84,7 +84,7 @@ No single route reaches every client:
 
 | Route                               | Reaches                                 | When the app is closed |
 | ----------------------------------- | --------------------------------------- | ---------------------- |
-| Declarative Web Push                | Browsers and installed Home Screen apps | Yes                    |
+| Web Push                            | Browsers and installed Home Screen apps | Yes                    |
 | APNs (`app/server/src/apns.ts`)     | The native iOS app                      | Yes                    |
 | The live socket (`appNotification`) | Whatever is connected right now         | No                     |
 
@@ -92,6 +92,45 @@ The socket copy exists for the runtimes that can have no push subscription at
 all: the native shell is a WKWebView, which implements neither `Notification`
 nor `PushManager`, so the Declarative Web Push flow Settings offers cannot even
 subscribe there. On macOS that is the only route the app has.
+
+## Web Push in the browser
+
+The server sends every subscription the same Declarative Web Push payload
+(`{ web_push: 8030, notification: { title, body, navigate } }`). Where the
+subscription comes from depends on the browser (`webPushBrowserSupport` in
+`app/web/src/lib/webPush.ts`):
+
+- **Safari 18.4+** offers `window.pushManager`, so subscribing needs no service
+  worker and Safari can show the payload by itself. Production still installs
+  the root worker, which WebKit shares with the window subscription: its `push`
+  handler shows the notification, and a shown replacement suppresses Safari's
+  own copy, so it appears once.
+- **Chrome, Edge, Firefox and older Safari** subscribe through a service
+  worker's `pushManager`. `app/web/public/push-sw.js` handles `push` by showing
+  the payload's notification and `notificationclick` by routing to its
+  `navigate` path. An open window is focused and handed the path as a
+  `pa-open-target` message, which goes through `lib/openTarget.ts` like any
+  outside open request; with no window, a new one opens on that path. A target
+  on another origin opens `/` instead.
+
+Production's caching `sw.js` imports `push-sw.js`. The dev server registers
+`push-sw.js` alone, since a caching worker would serve stale modules under Vite.
+Either way the worker is registered when the Notifications settings page checks
+support, so a browser that never opens it never gets a dev worker. Push needs a
+secure context: HTTPS, or `localhost`.
+
+A subscription stores the origin its notifications navigate within: the page
+that subscribed, not the API that stored it. The page states it in the subscribe
+body (`origin`), because the request's `Origin` cannot always say it:
+`VITE_SERVER_PROXY` rewrites that header to the API's own. The claim is
+validated like any stored origin (HTTPS, or HTTP on loopback) and refused when
+invalid. Trusting it is safe because it only aims the caller's own
+token-authenticated subscription, and the push worker refuses any target outside
+its own origin. A client that sends none falls back to the admitted browser
+`Origin`, then to the request's public base URL (`subscriptionOrigin` and
+`webPushInstallationOrigin` in `app/server/src/webPushHttp.ts`). The worker also
+refuses a same-origin path starting `//`, which would resolve to another host
+once handed on as a path.
 
 ## Private push state
 

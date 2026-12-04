@@ -129,7 +129,9 @@ function staticCacheControl(
   if (
     historyFallback ||
     servedPath === "/index.html" ||
-    servedPath === "/sw.js"
+    servedPath === "/sw.js" ||
+    // Imported by `sw.js` and registered alone in dev: worker code too.
+    servedPath === "/push-sw.js"
   )
     return STATIC_CACHE.shell;
   if (servedPath.startsWith("/assets/")) return STATIC_CACHE.immutable;
