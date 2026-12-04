@@ -4,7 +4,7 @@
  *
  * The tray is not touched until the server answers: the caller passes the
  * comment versions it is sending, and only a 2xx removes exactly those (same
- * id AND body), so a comment edited meanwhile stays. Any failure removes
+ * id, revision AND body), so a comment edited meanwhile stays. Any failure removes
  * nothing; the caller keeps its dialog open and may retry. The request id is
  * derived from what is sent ({@link commentSendRequestId}), so a retry — from
  * the same sheet, a reopened one, a reload or another tab — is queued once
@@ -29,11 +29,13 @@ const SEND_TIMEOUT_MS = 15_000;
  * The server's idempotency key for sending these comments, with this message,
  * to this session: the same bundle gives the same id in every view, tab and
  * reload, with nothing stored. After a confirmed send those exact versions
- * leave the tray, and new comments get fresh ids, so a later deliberate send
- * always differs.
+ * leave the tray, and every add or edit stores a fresh revision, so a later
+ * deliberate send always differs — even of text edited back to what an
+ * earlier send carried.
  *
- * Encoding: `cs1:` + SHA-256 hex of the JSON array
- * `["cs1", sessionId, trimmed message, [[id, body], …] sorted by id]`. JSON
+ * Encoding: `cs2:` + SHA-256 hex of the JSON array
+ * `["cs2", sessionId, trimmed message, [[id, revision, body], …] sorted by id]`
+ * (a record stored before revisions existed counts as revision ""). JSON
  * quotes and escapes every string, so no two bundles share an encoding; the
  * version tag changes if the encoding ever does. 68 characters of
  * `[a-z0-9:]`, within the server's 8–128 `[A-Za-z0-9._:-]` rule.
@@ -41,12 +43,12 @@ const SEND_TIMEOUT_MS = 15_000;
 export function commentSendRequestId(
   sessionId: string,
   message: string,
-  comments: readonly { id: string; body: string }[],
+  comments: readonly { id: string; body: string; revision?: string }[],
 ): string {
   const versions = comments
-    .map((comment) => [comment.id, comment.body])
+    .map((comment) => [comment.id, comment.revision ?? "", comment.body])
     .sort(([a], [b]) => (a! < b! ? -1 : a! > b! ? 1 : 0));
-  return `cs1:${sha256Hex(JSON.stringify(["cs1", sessionId, message.trim(), versions]))}`;
+  return `cs2:${sha256Hex(JSON.stringify(["cs2", sessionId, message.trim(), versions]))}`;
 }
 
 export type CommentSendResult =

@@ -81,7 +81,11 @@ function isPendingComment(value: unknown): value is PendingChatComment {
     transcriptPosition?: Record<string, unknown>;
     lines?: Record<string, unknown>;
   };
-  if (typeof item.id !== "string" || typeof item.body !== "string")
+  if (
+    typeof item.id !== "string" ||
+    typeof item.body !== "string" ||
+    (item.revision !== undefined && typeof item.revision !== "string")
+  )
     return false;
   if (item.anchor?.kind === "session")
     return (
@@ -279,7 +283,10 @@ export function addPendingComment(
   listKey: string,
   comment: PendingChatComment,
 ): boolean {
-  const stored = putRecord(listKey, { order: nextOrder(), comment });
+  const stored = putRecord(listKey, {
+    order: nextOrder(),
+    comment: { ...comment, revision: newPendingCommentId() },
+  });
   notify(listKey);
   return stored;
 }
@@ -329,7 +336,7 @@ function updateUnderLock(
   }
   const stored = putRecord(listKey, {
     order,
-    comment: { ...current, body: body.trim() },
+    comment: { ...current, body: body.trim(), revision: newPendingCommentId() },
   });
   notify(listKey);
   return stored ? { status: "saved" } : { status: "failed" };
@@ -475,13 +482,14 @@ function moveUnderLock(
 
 /**
  * Remove exactly these comment versions from a list, under the store lock: a
- * record goes only while it still holds the same id AND body, so a comment
- * edited since the versions were read stays. For a send the server confirmed.
+ * record goes only while it still holds the same id, revision AND body, so a
+ * comment edited since the versions were read stays — even one edited back to
+ * the same text. For a send the server confirmed.
  * Resolves to whether storage accepted every removal.
  */
 export function removePendingCommentVersions(
   listKey: string,
-  versions: readonly { id: string; body: string }[],
+  versions: readonly { id: string; body: string; revision?: string }[],
 ): Promise<boolean> {
   return withStoreLock(() => {
     let removed = migrateLegacyList(listKey);
@@ -489,7 +497,11 @@ export function removePendingCommentVersions(
       const key = recordKey(listKey, version.id);
       try {
         const current = parseRecord(window.localStorage.getItem(key));
-        if (current?.comment.body === version.body)
+        if (
+          current &&
+          current.comment.body === version.body &&
+          (current.comment.revision ?? "") === (version.revision ?? "")
+        )
           window.localStorage.removeItem(key);
       } catch {
         removed = false;

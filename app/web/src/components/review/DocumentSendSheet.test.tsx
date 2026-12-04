@@ -203,7 +203,7 @@ it("derives the same request id for the same bundle, in any sheet, and a new one
 
   await sendFromNewSheet("alpha", "Please address these.");
   const id = lastId();
-  expect(id).toMatch(/^cs1:[0-9a-f]{64}$/);
+  expect(id).toMatch(/^cs2:[0-9a-f]{64}$/);
   // Retry in place.
   act(() => button("Send").click());
   await answer({ ok: false, error: "Couldn't reach the server." });

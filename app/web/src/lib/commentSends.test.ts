@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PendingDocumentComment } from "./chatCommentPrompt.ts";
-import { sendCommentsToSession } from "./commentSends.ts";
+import { commentSendRequestId, sendCommentsToSession } from "./commentSends.ts";
 import {
+  addPendingComment,
   readPendingComments,
   trayStorageKey,
   updatePendingComment,
@@ -170,5 +171,99 @@ describe("sending tray comments to a session", () => {
     expect(result.ok).toBe(true);
     expect(result.ok && result.trayError).toMatch(/were sent/);
     expect(requests).toHaveLength(1);
+  });
+});
+
+describe("revisions: a send names exactly the stored version it took", () => {
+  /** The server's idempotency: a known request id queues nothing. */
+  function serverShapedQueue() {
+    const queued = new Map<string, string>();
+    let count = 0;
+    const edits: (() => Promise<unknown>)[] = [];
+    respond = async (init) => {
+      // Another tab edits while the request is in flight.
+      await edits.shift()?.();
+      const { clientRequestId } = JSON.parse(String(init.body)) as {
+        clientRequestId: string;
+      };
+      if (!queued.has(clientRequestId)) {
+        count += 1;
+        queued.set(clientRequestId, `q${count}`);
+      }
+      return new Response(
+        JSON.stringify({ queuedId: queued.get(clientRequestId) }),
+        { status: 200 },
+      );
+    };
+    return { edits, prompts: () => count };
+  }
+
+  async function sendTray() {
+    const comments = readPendingComments(TRAY);
+    const clientRequestId = commentSendRequestId("s1", "", comments);
+    const result = await sendCommentsToSession({
+      trayKey: TRAY,
+      sessionId: "s1",
+      message: "",
+      comments,
+      clientRequestId,
+    });
+    return { result, clientRequestId };
+  }
+
+  it("queues old -> new -> old as three prompts and removes only the last", async () => {
+    const server = serverShapedQueue();
+    addPendingComment(TRAY, note("a", "old"));
+    server.edits.push(() => updatePendingComment(TRAY, "a", "new", "old"));
+    server.edits.push(() => updatePendingComment(TRAY, "a", "old", "new"));
+
+    const first = await sendTray();
+    // Edited to "new" meanwhile: kept.
+    expect(bodies()).toEqual(["new"]);
+    const second = await sendTray();
+    // Edited back to "old" meanwhile: kept, as a NEW version of the text.
+    expect(bodies()).toEqual(["old"]);
+    const third = await sendTray();
+
+    expect([first, second, third].map((send) => send.result.ok)).toEqual([
+      true,
+      true,
+      true,
+    ]);
+    expect(
+      new Set([first, second, third].map((send) => send.clientRequestId)).size,
+    ).toBe(3);
+    expect(server.prompts()).toBe(3);
+    expect(bodies()).toEqual([]);
+  });
+
+  it("gives every view the same id for the same stored version, and a new one per edit", () => {
+    addPendingComment(TRAY, note("a"));
+    const id = () => commentSendRequestId("s1", "m", readPendingComments(TRAY));
+    const first = id();
+    // Another view, or after a reload: the revision is stored with the comment.
+    const stored = JSON.parse(window.localStorage.getItem(`${TRAY}#a`)!) as {
+      comment: PendingDocumentComment;
+    };
+    expect(stored.comment.revision).toEqual(expect.any(String));
+    expect(id()).toBe(first);
+    return updatePendingComment(TRAY, "a", "note a", "note a").then(() => {
+      // Saved with the same text: still a new version.
+      expect(id()).not.toBe(first);
+    });
+  });
+
+  it("still sends and cleans up a comment stored before revisions", async () => {
+    serverShapedQueue();
+    window.localStorage.setItem(
+      `${TRAY}#legacy`,
+      JSON.stringify({ order: 1, comment: note("legacy") }),
+    );
+    expect(readPendingComments(TRAY)[0]?.revision).toBeUndefined();
+
+    const { result } = await sendTray();
+
+    expect(result).toEqual({ ok: true });
+    expect(bodies()).toEqual([]);
   });
 });
