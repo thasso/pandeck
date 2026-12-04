@@ -34,9 +34,31 @@ const edit = commit("extend notes");
 sh("mv", "notes.md", "plan.md");
 const rename = commit("rename to plan");
 
+// A Knowledge Base-shaped history on its own file: a hand edit, a tool commit
+// naming its session, and one whose trailer is not a plausible id.
+writeFileSync(join(repo, "kb.md"), "a\n");
+commit("hand edit");
+writeFileSync(join(repo, "kb.md"), "a\nb\n");
+commit("kb: add b\n\nKB-Session: 01a24115-2959-747c-bc31-67600b6d65f4");
+writeFileSync(join(repo, "kb.md"), "a\nb\nc\n");
+commit("kb: add c\n\nKB-Session: ../not an id");
+
 const row = { id: "wt-file-log", path: repo } as WorktreeRow;
 
 describe("getWorktreeFileLog", () => {
+  test("names the session from a plausible KB-Session trailer only", async () => {
+    const log = await getWorktreeFileLog(row, "kb.md", 50);
+    assert.deepEqual(
+      log.entries.map((entry) => [entry.subject, entry.sessionId]),
+      [
+        ["kb: add c", undefined],
+        ["kb: add b", "01a24115-2959-747c-bc31-67600b6d65f4"],
+        ["hand edit", undefined],
+      ],
+    );
+    assert.equal("sessionId" in log.entries[2]!, false);
+  });
+
   test("lists the commits that touched the file, across a rename", async () => {
     const log = await getWorktreeFileLog(row, "plan.md", 50);
     assert.equal(log.truncated, false);

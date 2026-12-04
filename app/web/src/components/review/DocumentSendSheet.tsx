@@ -15,53 +15,36 @@ import {
 } from "./SessionTargetSheet.tsx";
 
 /**
- * When each session last committed to this document, newest first. The file
- * log names a commit by its author (the session's title at the time), so this
- * matches titles for now — a server-side session id on the entry replaces it.
+ * When each session last committed to this document. The file log names the
+ * session behind each Knowledge Base commit (its `KB-Session` trailer); hand
+ * edits name none and suggest nobody.
  */
-function useDocumentTouches(
-  document: CommentDocument,
-  sessions: readonly SessionListItem[],
-): Map<string, number> {
-  const [log, setLog] = useState<{ author: string; at: number }[]>([]);
+function useDocumentTouches(document: CommentDocument): Map<string, number> {
+  const [touches, setTouches] = useState<Map<string, number>>(NO_TOUCHES);
   useEffect(() => {
-    setLog([]);
+    setTouches(NO_TOUCHES);
     if (document.kind !== "knowledgeFile") return;
     let live = true;
     fetchWorktreeFileLog(KNOWLEDGE_WORKTREE_ID, document.path)
       .then((response) => {
-        if (live)
-          setLog(
-            response.entries.map((entry) => ({
-              author: entry.author,
-              at: entry.authoredAt,
-            })),
-          );
+        if (!live) return;
+        const next = new Map<string, number>();
+        for (const entry of response.entries) {
+          if (!entry.sessionId) continue;
+          if ((next.get(entry.sessionId) ?? 0) < entry.authoredAt)
+            next.set(entry.sessionId, entry.authoredAt);
+        }
+        setTouches(next);
       })
       .catch(() => undefined);
     return () => {
       live = false;
     };
   }, [document.kind, document.path]);
-  return useMemo(() => {
-    const byTitle = new Map<string, SessionListItem>();
-    for (const session of sessions) {
-      const title = session.title.trim();
-      if (!title) continue;
-      const known = byTitle.get(title);
-      if (!known || known.updatedAt < session.updatedAt)
-        byTitle.set(title, session);
-    }
-    const touches = new Map<string, number>();
-    for (const entry of log) {
-      const session = byTitle.get(entry.author.trim());
-      if (!session) continue;
-      if ((touches.get(session.id) ?? 0) < entry.at)
-        touches.set(session.id, entry.at);
-    }
-    return touches;
-  }, [log, sessions]);
+  return touches;
 }
+
+const NO_TOUCHES: Map<string, number> = new Map();
 
 /** "Edited this entry 3d ago", or "… on Nov 21" once the age is a date. */
 function editedLabel(at: number): string {
@@ -112,7 +95,7 @@ export function DocumentSendSheet({
     clientRequestId: string,
   ) => Promise<SessionSendResult>;
 }) {
-  const touches = useDocumentTouches(document, sessions);
+  const touches = useDocumentTouches(document);
   const suggested = useMemo(
     () =>
       [...touches]

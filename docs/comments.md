@@ -386,7 +386,7 @@ and the tray is not touched before the answer.
   the sheet closed or the reader switched documents still clears the tray it was
   sent from, but closes no other picker and reports on no other tray.
 
-**Known limitation.** "Edited this entry" for a Knowledge Base entry matches the
-file log's commit author — the session's title at commit time — against current
-session titles. A renamed session loses its suggestion, and two sessions sharing
-a title resolve to the most recent one, until the log carries a session id.
+"Edited this entry" for a Knowledge Base entry comes from the file log's
+`sessionId`: the `KB-Session` trailer every KB tool commit carries. Hand edits
+name no session and suggest nobody; a session the browser does not hold (an
+unloaded archived one) is left out until All loads it.
