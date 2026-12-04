@@ -549,8 +549,9 @@ function DocumentCommentLayerBody({
     composerOpen: composer.open,
   });
   // The key needs a selection; the button alone also covers the whole document.
+  // Not under the send sheet: a key on its rows would open the composer behind it.
   useSelectionCommentShortcut(
-    Boolean(selection) && !composer.open,
+    Boolean(selection) && !composer.open && !sending,
     openNewComment,
   );
 
