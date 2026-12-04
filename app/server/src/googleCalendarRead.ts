@@ -6,16 +6,56 @@
  * tool's payload.
  */
 import {
+  GoogleAnswerError,
   type GoogleReadContext,
   GoogleReadRefusal,
   googleGetJson,
 } from "./googleApi.ts";
+import { isIanaTimeZone } from "./googleAnswerShapes.ts";
 import {
   formatLocalDateTime,
   localDayRange,
   normalizeRfc3339,
 } from "./googleReadTime.ts";
 import { findMeetRecordsForCalendarEvent } from "./googleWorkspaceLinking.ts";
+
+const ZONE_CACHE_TTL_MS = 10 * 60 * 1000;
+const ZONE_CACHE_MAX_KEYS = 256;
+/** The Calendar zone setting per `cacheKey` (the edge's per-user key). */
+const zoneCaches = new Map<string, { fetchedAt: number; timeZone: string }>();
+
+/**
+ * The user's Google Calendar time zone setting (the edge's zone when the
+ * call names none), cached per `ctx.cacheKey` for 10 minutes, at most 256
+ * keys with the oldest evicted. A value `Intl` does not know is unreadable.
+ */
+export async function readCalendarTimeZoneSetting(
+  ctx: GoogleReadContext,
+): Promise<string> {
+  const cached = zoneCaches.get(ctx.cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < ZONE_CACHE_TTL_MS)
+    return cached.timeZone;
+  const setting = await googleGetJson<{ value?: unknown }>(
+    ctx,
+    "calendarTimeZone",
+    "users/me/settings/timezone",
+  );
+  if (!isIanaTimeZone(setting.value)) throw new GoogleAnswerError();
+  const timeZone = setting.value;
+  zoneCaches.delete(ctx.cacheKey);
+  zoneCaches.set(ctx.cacheKey, { fetchedAt: Date.now(), timeZone });
+  while (zoneCaches.size > ZONE_CACHE_MAX_KEYS) {
+    const oldest = zoneCaches.keys().next().value;
+    if (oldest === undefined) break;
+    zoneCaches.delete(oldest);
+  }
+  return timeZone;
+}
+
+/** Forgets every cached zone setting (tests). */
+export function clearCalendarTimeZoneCaches(): void {
+  zoneCaches.clear();
+}
 
 type CalendarEventDateTime = {
   date?: string;
@@ -262,6 +302,7 @@ async function listEvents({
   let summary: string | undefined;
   let timeZone: string | undefined;
   let pageToken: string | undefined;
+  const pages = ctx.policy.pages();
   do {
     const params = new URLSearchParams({
       timeMin: from,
@@ -278,7 +319,7 @@ async function listEvents({
 
     const page = await googleGetJson<CalendarEventsPage>(
       ctx,
-      "calendar",
+      "calendarEvents",
       `calendars/${encodeURIComponent(calendarId)}/events?${params}`,
     );
     summary = page.summary ?? summary;
@@ -292,7 +333,7 @@ async function listEvents({
           items: out,
         };
     }
-    pageToken = page.nextPageToken;
+    pageToken = pages.next(page.nextPageToken);
   } while (pageToken);
   return {
     ...(summary !== undefined ? { summary } : {}),

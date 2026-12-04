@@ -1,0 +1,363 @@
+/**
+ * The Google read core's two policies (Task-1574 plan v03 AC1b, AC6, AC6b,
+ * AC8): the edge's URL check, its bounded readers and strict JSON, against
+ * the local policy's unchanged behavior. Every value is fake.
+ */
+import assert from "node:assert/strict";
+import { afterEach, describe, test, vi } from "vitest";
+import {
+  GoogleAnswerError,
+  GoogleHttpError,
+  GoogleReadRefusal,
+  GoogleTooLargeError,
+  LOCAL_POLICY,
+  edgeReadPolicy,
+  googleGetJson,
+  googleGetText,
+  type GoogleReadContext,
+  type GoogleReadPolicy,
+} from "./googleApi.ts";
+import { hasEndpointShape, isMeetResourceName } from "./googleAnswerShapes.ts";
+import {
+  clearGmailLabelCaches,
+  runGmailRead,
+  type GmailReadParams,
+} from "./googleGmailRead.ts";
+import { stubGoogleFetch } from "./test/googleReadFixtures.ts";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+const edge = (): GoogleReadPolicy =>
+  edgeReadPolicy({
+    signal: new AbortController().signal,
+    describeFailure: () => "fixed",
+  });
+
+const ctxOf = (policy: GoogleReadPolicy): GoogleReadContext => ({
+  accessToken: "fake-token",
+  timeZone: "UTC",
+  cacheKey: "subject-a",
+  policy,
+});
+
+/** A streamed body from `chunks`, counting pulls and noting a cancel. */
+function streamed(chunks: Uint8Array[], failAfter = false) {
+  const state = { pulled: 0, cancelled: false };
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const chunk = chunks[state.pulled];
+      state.pulled += 1;
+      if (chunk) controller.enqueue(chunk);
+      else if (failAfter) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        controller.error(new Error("stream reset"));
+      } else controller.close();
+    },
+    cancel() {
+      state.cancelled = true;
+    },
+  });
+  return { response: new Response(body, { status: 200 }), state };
+}
+
+const bytes = (text: string) => new TextEncoder().encode(text);
+
+/** `text`'s bytes split into chunks at the given byte offsets. */
+function split(text: string, ...at: number[]): Uint8Array[] {
+  const all = bytes(text);
+  const cuts = [0, ...at, all.byteLength];
+  return cuts.slice(1).map((end, i) => all.slice(cuts[i]!, end));
+}
+
+async function edgeText(response: Response, maxChars: number) {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => response),
+  );
+  return googleGetText(ctxOf(edge()), "drive", "files/x?alt=media", maxChars);
+}
+
+describe("the edge's text reader", () => {
+  test("a body of exactly maxChars is read whole; maxChars + 1 stops at the prefix", async () => {
+    assert.equal(
+      await edgeText(new Response("a".repeat(10)), 10),
+      "a".repeat(10),
+    );
+    assert.equal(
+      await edgeText(new Response("a".repeat(11)), 10),
+      "a".repeat(11),
+    );
+    assert.equal(
+      await edgeText(new Response("a".repeat(50)), 10),
+      "a".repeat(11),
+    );
+  });
+
+  test("a 300,000-char body pulls at most one chunk past the prefix and is cancelled", async () => {
+    const chunk = bytes("z".repeat(16_384));
+    const { response, state } = streamed(Array(19).fill(chunk));
+    const text = await edgeText(response, 12_000);
+    assert.equal(text, "z".repeat(12_001));
+    assert.ok(state.pulled <= 2, `pulled ${state.pulled}`);
+    assert.ok(state.cancelled);
+  });
+
+  for (const [label, char] of [
+    ["é (2 bytes)", "é"],
+    ["an emoji (4 bytes)", "😀"],
+  ] as const)
+    test(`${label} split across chunks decodes as res.text() does`, async () => {
+      const text = `${"a".repeat(5)}${char}${"b".repeat(10)}`;
+      for (let cut = 1; cut < bytes(char).byteLength; cut += 1) {
+        const expected = (await new Response(text).text()).slice(0, 9);
+        const { response } = streamed(split(text, 5 + cut));
+        assert.equal(await edgeText(response, 8), expected, `cut ${cut}`);
+      }
+    });
+
+  test("prefix then error: EDGE returns the prefix, body cancelled; LOCAL throws", async () => {
+    const edgeStream = streamed([bytes("p".repeat(12_002))], true);
+    assert.equal(
+      await edgeText(edgeStream.response, 12_000),
+      "p".repeat(12_001),
+    );
+    assert.ok(edgeStream.state.cancelled);
+
+    const local = streamed([bytes("p".repeat(12_002))], true);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => local.response),
+    );
+    await assert.rejects(
+      googleGetText(ctxOf(LOCAL_POLICY), "drive", "files/x?alt=media", 12_000),
+      /stream reset/,
+    );
+  });
+
+  test("an error before the prefix is complete is thrown", async () => {
+    const { response } = streamed([bytes("p".repeat(100))], true);
+    await assert.rejects(edgeText(response, 12_000), /stream reset/);
+  });
+});
+
+describe("the edge's terminal latch", () => {
+  const terminal: Array<[string, unknown]> = [
+    ["a 401", new GoogleHttpError("meet", 401, "{}")],
+    [
+      "missing scope",
+      new GoogleHttpError(
+        "meet",
+        403,
+        JSON.stringify({
+          error: { errors: [{ reason: "insufficientPermissions" }] },
+        }),
+      ),
+    ],
+    ["a too-large answer", new GoogleTooLargeError()],
+    ["an AbortError", Object.assign(new Error("x"), { name: "AbortError" })],
+  ];
+  for (const [label, err] of terminal)
+    test(`after ${label}, even a swallowed one, no request starts`, () => {
+      const policy = edge();
+      policy.beforeRequest(undefined);
+      policy.afterFailure(err);
+      assert.equal(policy.isTerminal(err), true);
+      assert.throws(
+        () => policy.beforeRequest(undefined),
+        (thrown) => thrown === err,
+      );
+    });
+
+  test("other failures leave later requests open", () => {
+    const policy = edge();
+    for (const err of [
+      new GoogleHttpError("meet", 500, "{}"),
+      new GoogleHttpError("meet", 403, "{}"),
+      new GoogleAnswerError(),
+      new TypeError("fetch failed"),
+    ]) {
+      policy.afterFailure(err);
+      assert.equal(policy.isTerminal(err), false);
+      policy.beforeRequest(undefined);
+    }
+  });
+
+  test("an aborted call sends nothing more", () => {
+    const controller = new AbortController();
+    const policy = edgeReadPolicy({
+      signal: controller.signal,
+      describeFailure: () => "fixed",
+    });
+    policy.beforeRequest(undefined);
+    controller.abort(new Error("gone"));
+    assert.throws(() => policy.beforeRequest(undefined), /gone/);
+  });
+
+  test("the 201st request of a call is refused, and stays refused", () => {
+    const policy = edge();
+    for (let i = 0; i < 200; i += 1) policy.beforeRequest(undefined);
+    assert.throws(() => policy.beforeRequest(undefined), GoogleTooLargeError);
+    assert.throws(() => policy.beforeRequest(undefined), GoogleTooLargeError);
+  });
+
+  test("export fallback: EDGE only after HTTP 400; LOCAL after anything", () => {
+    const policy = edge();
+    assert.equal(
+      policy.exportFallback(new GoogleHttpError("drive", 400, "{}")),
+      true,
+    );
+    for (const err of [
+      new GoogleHttpError("drive", 500, "{}"),
+      new GoogleHttpError("drive", 401, "{}"),
+      new GoogleHttpError("drive", 404, "{}"),
+      new TypeError("fetch failed"),
+    ]) {
+      assert.equal(policy.exportFallback(err), false);
+      assert.equal(LOCAL_POLICY.exportFallback(err), true);
+    }
+  });
+});
+
+describe("the edge's URLs", () => {
+  const refused = [
+    "https://attacker.invalid/x",
+    "http://www.googleapis.com/drive/v3/files",
+    "//attacker.invalid/x",
+    "/files",
+    "../gmail/v1/users/me/labels",
+    "files/../../gmail",
+    "files/%2e%2e/x",
+    "files/%2E/x",
+    "files\\x",
+    "javascript:alert(1)",
+    "",
+  ];
+  for (const path of refused)
+    test(`refuses ${JSON.stringify(path)}`, () => {
+      assert.throws(
+        () => edge().resolveUrl("drive", path),
+        (err: unknown) =>
+          err instanceof GoogleReadRefusal &&
+          err.edgeText === "That is not a Google id the gateway can read.",
+      );
+    });
+
+  test("joins a core-built path to its API's base", () => {
+    assert.equal(
+      edge().resolveUrl(
+        "meet",
+        "conferenceRecords/r-1/transcripts?pageSize=100",
+      ),
+      "https://meet.googleapis.com/v2/conferenceRecords/r-1/transcripts?pageSize=100",
+    );
+    assert.equal(
+      edge().resolveUrl("gmail", "threads/a%2F..%2Fb"),
+      "https://gmail.googleapis.com/gmail/v1/users/me/threads/a%2F..%2Fb",
+    );
+  });
+
+  test("LOCAL keeps today's handling", () => {
+    assert.equal(
+      LOCAL_POLICY.resolveUrl(
+        "drive",
+        "https://www.googleapis.com/drive/v3/files?q=1",
+      ),
+      "https://www.googleapis.com/drive/v3/files?q=1",
+    );
+    assert.equal(
+      LOCAL_POLICY.resolveUrl("drive", "/files"),
+      "https://www.googleapis.com/drive/v3/files",
+    );
+    assert.deepEqual(LOCAL_POLICY.requestInit, {});
+    assert.equal(edge().requestInit.redirect, "manual");
+  });
+});
+
+describe("JSON parsing", () => {
+  test("EDGE: an empty, invalid or misshapen body is an answer error", () => {
+    const policy = edge();
+    for (const text of ["", "{", "null", "[]", '{"files":5}'])
+      assert.throws(
+        () => policy.parseJson(text, "driveFiles"),
+        GoogleAnswerError,
+        text,
+      );
+    assert.deepEqual(policy.parseJson("{}", "driveFiles"), {});
+  });
+
+  test("LOCAL: today's casts, an empty body is {}", () => {
+    assert.deepEqual(LOCAL_POLICY.parseJson("", "driveFiles"), {});
+    assert.deepEqual(LOCAL_POLICY.parseJson('{"files":5}', "driveFiles"), {
+      files: 5,
+    });
+    assert.equal(LOCAL_POLICY.isTerminal(new Error("x")), false);
+    assert.equal(LOCAL_POLICY.exportFallback(new Error("x")), true);
+  });
+
+  test("the attachment endpoint stays fail-closed, though no edge tool reads it", () => {
+    assert.ok(hasEndpointShape("gmailAttachment", { data: "YWJj" }));
+    for (const value of [{}, { data: 5 }, [], null, "YWJj"])
+      assert.ok(!hasEndpointShape("gmailAttachment", value), String(value));
+  });
+
+  test("Meet resource names", () => {
+    for (const name of [
+      "conferenceRecords/r-1",
+      "spaces/abc_DEF~1.2",
+      "conferenceRecords/r-1/participants/p-1/participantSessions/s-1",
+      "conferenceRecords/r-1/transcripts/t-1/entries/e-1",
+    ])
+      assert.ok(isMeetResourceName(name), name);
+    for (const name of [
+      "conferenceRecords",
+      "conferenceRecords/",
+      "conferenceRecords/..",
+      "conferenceRecords/./participants/p",
+      "conferenceRecords/r/participants/..",
+      "users/1",
+      "spaces/a?b",
+      "spaces/a#b",
+      "spaces/a/b",
+      "conferenceRecords/r-1/secrets/x",
+      "https://attacker.invalid/x",
+      5,
+    ])
+      assert.ok(!isMeetResourceName(name), String(name));
+  });
+
+  test("a 2xx JSON answer goes through the policy's parser", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("")),
+    );
+    await assert.rejects(
+      googleGetJson(ctxOf(edge()), "gmailLabels", "labels"),
+      GoogleAnswerError,
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("")),
+    );
+    assert.deepEqual(
+      await googleGetJson(ctxOf(LOCAL_POLICY), "gmailLabels", "labels"),
+      {},
+    );
+  });
+});
+
+describe("AC8 LOCAL label caching is unchanged", () => {
+  test("two local reads within 10 minutes read the labels once", async () => {
+    clearGmailLabelCaches();
+    const stub = stubGoogleFetch();
+    const ctx = { ...ctxOf(LOCAL_POLICY), cacheKey: "local" };
+    const params: GmailReadParams = { mode: "search", labelIds: ["Label_1"] };
+    await runGmailRead(params, ctx);
+    await runGmailRead(params, ctx);
+    assert.equal(
+      stub.seen.filter((r) => r.url.pathname.endsWith("/labels")).length,
+      1,
+    );
+  });
+});

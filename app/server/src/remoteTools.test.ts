@@ -920,3 +920,51 @@ test("the test-only file tool is never admitted, under its own key or a mapped p
       actionKey,
     );
 });
+
+test("the edge's five Google reads are not admitted in client mode: no remote tool, no change to what a listing adds (Task-1574 AC9)", () => {
+  const listed = createEdgeTools({ log: () => {} }).host.list();
+  const google = listed.filter((t) => t.name.startsWith("google_"));
+  assert.deepEqual(
+    google.map((t) => t.name),
+    [
+      "google_calendar_list_events",
+      "google_drive_search_files",
+      "google_drive_get_file",
+      "google_gmail_read",
+      "google_meet_list_records",
+    ],
+  );
+  // `google` is no remote product: alone, the five add nothing.
+  assert.deepEqual(acceptRemoteTools(google), []);
+  // Beside the other tools, the accepted set is the one without them.
+  const without = listed.filter((t) => !t.name.startsWith("google_"));
+  assert.deepEqual(acceptRemoteTools(listed), acceptRemoteTools(without));
+
+  install();
+  let changes = 0;
+  const unsubscribe = subscribeIntegrationToolChanges(() => changes++);
+  try {
+    applyListing(acceptRemoteTools(without));
+    const known = JSON.stringify(
+      (["jira", "confluence", "slack", "github"] as const).map((product) =>
+        knownRemoteTools(product).map((t) => t.name),
+      ),
+    );
+    assert.equal(changes, 1);
+    applyListing(acceptRemoteTools(listed));
+    // The listing's own one notification, with nothing new behind it.
+    assert.equal(changes, 2);
+    assert.equal(
+      JSON.stringify(
+        (["jira", "confluence", "slack", "github"] as const).map((product) =>
+          knownRemoteTools(product).map((t) => t.name),
+        ),
+      ),
+      known,
+    );
+    for (const tool of google)
+      assert.equal(remoteToolDispatchable(tool.name), false, tool.name);
+  } finally {
+    unsubscribe();
+  }
+});

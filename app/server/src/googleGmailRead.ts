@@ -9,6 +9,7 @@ import {
   GoogleReadRefusal,
   googleGetJson,
 } from "./googleApi.ts";
+import type { GoogleJsonEndpoint } from "./googleAnswerShapes.ts";
 import { formatLocalDateTime } from "./googleReadTime.ts";
 
 type GmailReadMode = "search" | "thread" | "message";
@@ -188,12 +189,7 @@ export async function runGmailRead(
   }
 
   if (params.mode === "thread") {
-    const threadId = params.threadId?.trim();
-    if (!threadId)
-      throw new GoogleReadRefusal(
-        "input",
-        "threadId is required when mode=thread.",
-      );
+    const threadId = threadIdOf(params);
     const maxChars = clamp(params.maxChars ?? 12_000, 1_000, 100_000);
     const payload = await getGmailThreadPreview(
       threadId,
@@ -205,12 +201,7 @@ export async function runGmailRead(
   }
 
   if (params.mode === "message") {
-    const messageId = params.messageId?.trim();
-    if (!messageId)
-      throw new GoogleReadRefusal(
-        "input",
-        "messageId is required when mode=message.",
-      );
+    const messageId = messageIdOf(params);
     const maxChars = clamp(params.maxChars ?? 12_000, 1_000, 100_000);
     const message = await getMessageFull(messageId, ctx);
     const normalized = normalizeMessageFull(
@@ -231,10 +222,51 @@ export async function runGmailRead(
     return payload;
   }
 
-  throw new GoogleReadRefusal(
+  throw unsupportedMode(params);
+}
+
+function threadIdOf(params: GmailReadParams): string {
+  const threadId = params.threadId?.trim();
+  if (!threadId)
+    throw new GoogleReadRefusal(
+      "input",
+      "threadId is required when mode=thread.",
+    );
+  return threadId;
+}
+
+function messageIdOf(params: GmailReadParams): string {
+  const messageId = params.messageId?.trim();
+  if (!messageId)
+    throw new GoogleReadRefusal(
+      "input",
+      "messageId is required when mode=message.",
+    );
+  return messageId;
+}
+
+function unsupportedMode(params: GmailReadParams): GoogleReadRefusal {
+  return new GoogleReadRefusal(
     "input",
     `Unsupported Gmail read mode: ${(params as { mode?: string }).mode ?? "(missing)"}`,
+    "Unsupported Gmail read mode.",
   );
+}
+
+/**
+ * `runGmailRead`'s input refusals without a request: the edge raises them
+ * before its credential read (the local tool, after the labels, as today).
+ */
+export function checkGmailReadParams(params: GmailReadParams): void {
+  if (params.mode === "search") return;
+  if (params.mode === "thread") threadIdOf(params);
+  else if (params.mode === "message") messageIdOf(params);
+  else throw unsupportedMode(params);
+}
+
+/** Forgets every cached label map (tests). */
+export function clearGmailLabelCaches(): void {
+  labelCaches.clear();
 }
 
 /** The thread preview: the thread with its readable attachments' text. */
@@ -249,8 +281,12 @@ export async function readGmailThreadPreview(
   });
 }
 
-function gmailJson<T>(pathOrUrl: string, ctx: GoogleReadContext): Promise<T> {
-  return googleGetJson<T>(ctx, "gmail", pathOrUrl);
+function gmailJson<T>(
+  endpoint: GoogleJsonEndpoint,
+  pathOrUrl: string,
+  ctx: GoogleReadContext,
+): Promise<T> {
+  return googleGetJson<T>(ctx, endpoint, pathOrUrl);
 }
 
 async function getGmailThreadPreview(
@@ -332,7 +368,11 @@ async function searchThreads({
     const clean = labelId.trim();
     if (clean) params.append("labelIds", clean);
   }
-  return gmailJson<GmailListThreadsPage>(`threads?${params}`, ctx);
+  return gmailJson<GmailListThreadsPage>(
+    "gmailThreads",
+    `threads?${params}`,
+    ctx,
+  );
 }
 
 async function getThreadMetadata(
@@ -341,6 +381,7 @@ async function getThreadMetadata(
 ): Promise<GmailThread> {
   const params = metadataParams();
   return gmailJson<GmailThread>(
+    "gmailThread",
     `threads/${encodeURIComponent(threadId)}?${params}`,
     ctx,
   );
@@ -351,6 +392,7 @@ async function getThreadFull(
   ctx: GoogleReadContext,
 ): Promise<GmailThread> {
   return gmailJson<GmailThread>(
+    "gmailThread",
     `threads/${encodeURIComponent(threadId)}?format=full`,
     ctx,
   );
@@ -361,6 +403,7 @@ async function getMessageFull(
   ctx: GoogleReadContext,
 ): Promise<GmailMessage> {
   return gmailJson<GmailMessage>(
+    "gmailMessage",
     `messages/${encodeURIComponent(messageId)}?format=full`,
     ctx,
   );
@@ -372,6 +415,7 @@ async function getMessageAttachment(
   ctx: GoogleReadContext,
 ): Promise<GmailAttachmentResponse> {
   return gmailJson<GmailAttachmentResponse>(
+    "gmailAttachment",
     `messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`,
     ctx,
   );
@@ -392,7 +436,7 @@ async function getLabelMap(
     return cached.labels;
   const response = await googleGetJson<GmailLabelsResponse>(
     ctx,
-    "gmail",
+    "gmailLabels",
     "labels",
   );
   const map = new Map<string, string>();

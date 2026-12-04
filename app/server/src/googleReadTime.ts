@@ -1,3 +1,4 @@
+import { GoogleReadRefusal } from "./googleApi.ts";
 import {
   localDateOf as sharedLocalDateOf,
   localDayBoundsMs,
@@ -48,6 +49,9 @@ export function formatLocalDateTime(
 export function normalizeRfc3339(value: string, field: string): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime()))
-    throw new Error(`${field} must be an RFC3339 date/time.`);
+    throw new GoogleReadRefusal(
+      "input",
+      `${field} must be an RFC3339 date/time.`,
+    );
   return date.toISOString();
 }

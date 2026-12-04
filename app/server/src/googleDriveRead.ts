@@ -201,6 +201,7 @@ async function searchFiles({
 }): Promise<{ files: DriveFile[]; nextPageToken: string | null }> {
   const out: DriveFile[] = [];
   let pageToken = startPageToken;
+  const pages = ctx.policy.pages();
   do {
     const params = new URLSearchParams({
       q: query,
@@ -213,16 +214,16 @@ async function searchFiles({
     if (pageToken) params.set("pageToken", pageToken);
     const page = await googleGetJson<DriveFilesPage>(
       ctx,
-      "drive",
+      "driveFiles",
       `files?${params}`,
     );
     out.push(...(page.files ?? []));
-    pageToken = page.nextPageToken;
     if (out.length >= maxResults)
       return {
         files: out.slice(0, maxResults),
-        nextPageToken: pageToken ?? null,
+        nextPageToken: page.nextPageToken ?? null,
       };
+    pageToken = pages.next(page.nextPageToken);
   } while (pageToken);
   return { files: out, nextPageToken: null };
 }
@@ -234,7 +235,7 @@ export async function getDriveFileMetadata(
 ): Promise<DriveFile> {
   return googleGetJson<DriveFile>(
     ctx,
-    "drive",
+    "driveFile",
     `files/${encodeURIComponent(fileId)}?fields=${encodeURIComponent(driveFileFields)}&supportsAllDrives=true`,
   );
 }
@@ -293,6 +294,15 @@ async function exportReadableFile(
   );
 }
 
+/**
+ * `runDriveSearch`'s input refusals without a request: the edge raises them
+ * before its credential read (the local tool, after its token, as today).
+ */
+export function checkDriveSearchParams(params: SearchDriveFilesParams): void {
+  extractDriveId(params.folderId);
+  buildDriveQuery(params, "UTC");
+}
+
 function hasTextCriteria(params: SearchDriveFilesParams): boolean {
   return Boolean(
     params.query?.trim() || params.name?.trim() || params.fullText?.trim(),
@@ -306,7 +316,11 @@ export function extractDriveId(value: string | undefined): string | null {
   const match =
     /\/(?:folders|d)\/([\w-]+)/.exec(raw) ?? /[?&]id=([\w-]+)/.exec(raw);
   if (!match?.[1])
-    throw new Error(`Could not read a Google Drive id from "${raw}".`);
+    throw new GoogleReadRefusal(
+      "input",
+      `Could not read a Google Drive id from "${raw}".`,
+      "Could not read a Google Drive id from that value.",
+    );
   return match[1];
 }
 

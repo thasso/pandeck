@@ -50,8 +50,10 @@ import {
   type TwoPhaseTool,
 } from "./descriptor.ts";
 import { githubAccessOf } from "./github.ts";
+import { googleExpiryText } from "./google.ts";
 import {
   atlassianCredentialFor,
+  googleCredentialFor,
   slackCredentialFor,
   type CredentialSource,
 } from "./toolCredential.ts";
@@ -663,6 +665,21 @@ export function createToolHost(
                   `github route ${tool.name} client ${caller.clientId} ${word}`,
                 ),
               ),
+            });
+          case "google":
+            return tool.execute(params, {
+              signal,
+              deadlineAt,
+              ...fileLimit,
+              // Logged once the view decodes, before any Google request: the
+              // expiry is the vault's refresh evidence, never a secret.
+              credential: async () => {
+                const view = await googleCredentialFor(caller, signal);
+                log(
+                  `google view ${tool.name} client ${caller.clientId} expires ${googleExpiryText(view.expiresAt)}`,
+                );
+                return view;
+              },
             });
           default: {
             const never: never = tool;

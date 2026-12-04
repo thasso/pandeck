@@ -167,7 +167,7 @@ export async function runMeetRecordsRead(
   for (const record of records) {
     const space =
       (includeSpaceDetails || includeCalendarMatches) && record.space
-        ? await googleGetJson<MeetSpace>(ctx, "meet", record.space)
+        ? await googleGetJson<MeetSpace>(ctx, "meetSpace", record.space)
         : null;
     let participants: MeetParticipant[] = [];
     if (includeParticipants && record.name) {
@@ -296,18 +296,19 @@ async function listConferenceRecords(
   const params = new URLSearchParams({ filter, pageSize: "100" });
   const records: MeetRecord[] = [];
   let pageToken: string | undefined;
+  const pages = ctx.policy.pages();
   do {
     const path = `conferenceRecords?${params}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""}`;
     const page = await googleGetJson<MeetListPage<MeetRecord>>(
       ctx,
-      "meet",
+      "meetRecords",
       path,
     );
     for (const record of page.conferenceRecords ?? []) {
       records.push(record);
       if (records.length >= maxRecords) return records;
     }
-    pageToken = page.nextPageToken;
+    pageToken = pages.next(page.nextPageToken);
   } while (pageToken);
   return records;
 }
@@ -318,12 +319,18 @@ async function listAll<T>(
   ctx: GoogleReadContext,
 ): Promise<T[]> {
   const out: T[] = [];
+  const pages = ctx.policy.pages();
   let next = path;
   while (next) {
-    const page = await googleGetJson<MeetListPage<T>>(ctx, "meet", next);
+    const page = await googleGetJson<MeetListPage<T>>(
+      ctx,
+      field === "participants" ? "meetParticipants" : "meetParticipantSessions",
+      next,
+    );
     out.push(...(page[field] ?? []));
-    next = page.nextPageToken
-      ? `${path}${path.includes("?") ? "&" : "?"}pageToken=${encodeURIComponent(page.nextPageToken)}`
+    const token = pages.next(page.nextPageToken);
+    next = token
+      ? `${path}${path.includes("?") ? "&" : "?"}pageToken=${encodeURIComponent(token)}`
       : "";
   }
   return out;

@@ -1,7 +1,8 @@
 /**
  * The one place a gateway credential outcome becomes a tool's credential
  * (Task-1397), per integration (Task-1454); GitHub's two credentials are
- * routed per call in `github.ts` (Task-1566). The gateway hands typed outcomes and never builds a tool
+ * routed per call in `github.ts` (Task-1566), Google's view decoded here
+ * (Task-1574). The gateway hands typed outcomes and never builds a tool
  * error; this module turns each into a fixed `ToolError` text or the decoded
  * credential. The wait is raced against the call's signal: a credential that
  * arrives after the abort is dropped unread, before any upstream request.
@@ -13,6 +14,7 @@ import {
   raceAbort,
   type AtlassianCredential,
 } from "./descriptor.ts";
+import { decodeGoogleAccessView, type GoogleAccessView } from "./google.ts";
 import { decodeSlackAccessView, type SlackAccessView } from "./slack.ts";
 
 /** Structurally `gateway/edgeTools.ts`'s; nothing here imports `gateway/`. */
@@ -26,7 +28,7 @@ export type CredentialOutcome =
 export interface CredentialSource {
   /** Asks the vault once; never rejects. */
   credential(
-    integration: "atlassian" | "slack" | "github",
+    integration: "atlassian" | "slack" | "github" | "google",
     signal: AbortSignal,
   ): Promise<CredentialOutcome>;
   /**
@@ -45,7 +47,7 @@ export interface CredentialSource {
  */
 async function outcomeFor(
   source: CredentialSource,
-  integration: "atlassian" | "slack" | "github",
+  integration: "atlassian" | "slack" | "github" | "google",
   signal: AbortSignal,
 ): Promise<
   | { ok: true; credential: string }
@@ -108,4 +110,28 @@ export async function slackCredentialFor(
       "Slack is not connected for this user; connect it on the gateway's page.",
     );
   throw new ToolError(SLACK_REJECTED_TEXT);
+}
+
+/** Google's `rejected` text; the Google reads also answer it for a 401. */
+export const GOOGLE_REJECTED_TEXT =
+  "Google rejected the credential; connect Google again on the gateway's page.";
+
+export async function googleCredentialFor(
+  source: CredentialSource,
+  signal: AbortSignal,
+): Promise<GoogleAccessView> {
+  const outcome = await outcomeFor(source, "google", signal);
+  if (outcome.ok) {
+    const view = decodeGoogleAccessView(outcome.credential);
+    if (!view)
+      throw new ToolError(
+        "The stored Google credential is invalid; connect Google again on the gateway's page.",
+      );
+    return view;
+  }
+  if ("absent" in outcome)
+    throw new ToolError(
+      "Google is not connected for this user; connect it on the gateway's page.",
+    );
+  throw new ToolError(GOOGLE_REJECTED_TEXT);
 }

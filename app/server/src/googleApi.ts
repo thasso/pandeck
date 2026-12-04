@@ -7,9 +7,24 @@
  *
  * `LOCAL_POLICY` is today's local behavior exactly: a `pathOrUrl` that
  * starts with `http` is fetched as given, redirects follow, bodies are read
- * whole, a nested failure is recorded with its message, and the Drive export
- * tries the next format after any failure.
+ * whole and parsed as cast, listings are unbounded, a nested failure is
+ * recorded with its message, and the Drive export tries the next format
+ * after any failure.
+ *
+ * `edgeReadPolicy` is the edge's, fresh per call (plan v03 AC1b, AC4b, AC6,
+ * AC6b): requests go only to the four API bases, redirects are never
+ * followed, a 2xx answer must have its endpoint's minimum shape, an answer is
+ * read up to 16 MiB and Drive text only up to the prefix it needs, a call
+ * sends at most 200 requests and reads at most 48 MiB, a listing reads at
+ * most 50 pages and never the same page token twice, and an abort, a 401, an
+ * insufficient scope or an over-limit read ends the whole call with no
+ * further request.
  */
+import {
+  endpointApi,
+  hasEndpointShape,
+  type GoogleJsonEndpoint,
+} from "./googleAnswerShapes.ts";
 
 export type GoogleApi = "calendar" | "drive" | "gmail" | "meet";
 
@@ -31,6 +46,12 @@ const API_ERROR_TEXT: Readonly<
   meet: { label: "Google Meet API", bodyChars: 500 },
 };
 
+/** Checks one listing's page tokens; see `GoogleReadPolicy.pages`. */
+interface GooglePageGuard {
+  /** The token to read the next page with, after one more page was read. */
+  next(token: string | undefined): string | undefined;
+}
+
 /**
  * Where a read differs between the local tools and the edge. Each core
  * call site asks the policy instead of deciding itself.
@@ -40,10 +61,18 @@ export interface GoogleReadPolicy {
   resolveUrl(api: GoogleApi, pathOrUrl: string): string;
   /** Extra `fetch` options (the token and Accept headers are the core's). */
   readonly requestInit: Readonly<RequestInit>;
+  /** Runs before each request; throws to send none. */
+  beforeRequest(signal: AbortSignal | undefined): void;
+  /** Sees every failed request's error, once, before it is thrown on. */
+  afterFailure(err: unknown): void;
   /** Reads a JSON answer's body, or an error answer's body, as text. */
   readBody(res: Response): Promise<string>;
   /** Reads a 2xx text answer (Drive content and export); `maxChars` is the caller's limit. */
   readText(res: Response, maxChars: number): Promise<string>;
+  /** Parses a 2xx JSON answer of `endpoint`. */
+  parseJson(text: string, endpoint: GoogleJsonEndpoint): unknown;
+  /** A fresh guard for one paginated listing. */
+  pages(): GooglePageGuard;
   /** Whether a catch that would record `err` must rethrow it instead. */
   isTerminal(err: unknown): boolean;
   /** The text a nested catch records for `err`, after its fixed prefix. */
@@ -59,7 +88,7 @@ export interface GoogleReadContext {
   timeZone: string;
   /** Aborts every request of the call when set. */
   signal?: AbortSignal;
-  /** Keys per-user caches (the Gmail label cache). */
+  /** Keys per-user caches (the Gmail labels, the Calendar zone setting). */
   cacheKey: string;
   policy: GoogleReadPolicy;
 }
@@ -69,25 +98,34 @@ function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+const LOCAL_PAGES: GooglePageGuard = Object.freeze({
+  next: (token: string | undefined) => token,
+});
+
 export const LOCAL_POLICY: GoogleReadPolicy = Object.freeze({
   resolveUrl: (api: GoogleApi, pathOrUrl: string) =>
     pathOrUrl.startsWith("http")
       ? pathOrUrl
       : `${GOOGLE_API_BASE[api]}${pathOrUrl.replace(/^\//, "")}`,
   requestInit: Object.freeze({}),
+  beforeRequest: () => {},
+  afterFailure: () => {},
   readBody: (res: Response) => res.text(),
   readText: (res: Response) => res.text(),
+  parseJson: (text: string) => (text ? JSON.parse(text) : {}),
+  pages: () => LOCAL_PAGES,
   isTerminal: () => false,
   describeFailure: messageOf,
   exportFallback: () => true,
 });
 
 /**
- * A non-2xx Google answer. `message` is today's local text, which quotes
- * the start of Google's body: only the local policy shows it. Not exported
- * until a policy inspects it (the edge, M3).
+ * A non-2xx Google answer, a 3xx included under the edge's manual redirects.
+ * `message` is today's local text, which quotes the start of Google's body:
+ * only the local policy shows it. The edge reads `api`, `status` and
+ * `reasons`.
  */
-class GoogleHttpError extends Error {
+export class GoogleHttpError extends Error {
   readonly api: GoogleApi;
   readonly status: number;
   /** `error.errors[].reason` and `error.details[].reason` from the body. */
@@ -102,16 +140,67 @@ class GoogleHttpError extends Error {
   }
 }
 
+/** A 403 that says the token lacks the scope this read needs. */
+export function isInsufficientScope(err: unknown): boolean {
+  return (
+    err instanceof GoogleHttpError &&
+    err.status === 403 &&
+    err.reasons.some(
+      (reason) =>
+        reason === "insufficientPermissions" ||
+        reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+    )
+  );
+}
+
+/** A 429, or a 403 whose reason is a rate limit. */
+export function isRateLimited(err: unknown): boolean {
+  return (
+    err instanceof GoogleHttpError &&
+    (err.status === 429 ||
+      (err.status === 403 &&
+        err.reasons.some(
+          (reason) =>
+            reason === "rateLimitExceeded" ||
+            reason === "userRateLimitExceeded",
+        )))
+  );
+}
+
 /** Why the core will not read: bad input, a folder, a non-text file, a failed export. */
 export type GoogleReadRefusalCode = "input" | "folder" | "not-text" | "export";
 
-/** A refusal the core raises before or instead of a read; `message` is today's local text. */
+/**
+ * A refusal the core raises before or instead of a read; `message` is
+ * today's local text. `edgeText` is the same wording without any input, which
+ * is what the edge answers for an `input` refusal.
+ */
 export class GoogleReadRefusal extends Error {
   readonly code: GoogleReadRefusalCode;
+  readonly edgeText: string;
 
-  constructor(code: GoogleReadRefusalCode, message: string) {
+  constructor(
+    code: GoogleReadRefusalCode,
+    message: string,
+    edgeText = message,
+  ) {
     super(message);
     this.code = code;
+    this.edgeText = edgeText;
+  }
+}
+
+/** A 2xx answer the edge cannot use: not JSON, empty, or outside its shape. */
+export class GoogleAnswerError extends Error {
+  constructor() {
+    super("Google's answer could not be read.");
+  }
+}
+
+/** An answer, a call or a listing past the edge's limits. */
+export class GoogleTooLargeError extends Error {
+  constructor() {
+    super("Google's answer was too large to read.");
   }
 }
 
@@ -150,6 +239,7 @@ async function googleFetch(
   pathOrUrl: string,
   accept: string,
 ): Promise<Response> {
+  ctx.policy.beforeRequest(ctx.signal);
   return fetch(ctx.policy.resolveUrl(api, pathOrUrl), {
     headers: {
       Authorization: `Bearer ${ctx.accessToken}`,
@@ -160,16 +250,22 @@ async function googleFetch(
   });
 }
 
-/** GETs a JSON answer; an empty 2xx body reads as `{}`. */
+/** GETs `endpoint`'s JSON answer, parsed as the policy parses it. */
 export async function googleGetJson<T>(
   ctx: GoogleReadContext,
-  api: GoogleApi,
+  endpoint: GoogleJsonEndpoint,
   pathOrUrl: string,
 ): Promise<T> {
-  const res = await googleFetch(ctx, api, pathOrUrl, "application/json");
-  const text = await ctx.policy.readBody(res);
-  if (!res.ok) throw new GoogleHttpError(api, res.status, text);
-  return text ? (JSON.parse(text) as T) : ({} as T);
+  const api = endpointApi(endpoint);
+  try {
+    const res = await googleFetch(ctx, api, pathOrUrl, "application/json");
+    const text = await ctx.policy.readBody(res);
+    if (!res.ok) throw new GoogleHttpError(api, res.status, text);
+    return ctx.policy.parseJson(text, endpoint) as T;
+  } catch (err) {
+    ctx.policy.afterFailure(err);
+    throw err;
+  }
 }
 
 /** GETs a text answer (Drive content or export), read as the policy reads text. */
@@ -179,13 +275,214 @@ export async function googleGetText(
   pathOrUrl: string,
   maxChars: number,
 ): Promise<string> {
-  const res = await googleFetch(
-    ctx,
-    api,
-    pathOrUrl,
-    "text/plain,text/markdown,text/html,*/*",
+  try {
+    const res = await googleFetch(
+      ctx,
+      api,
+      pathOrUrl,
+      "text/plain,text/markdown,text/html,*/*",
+    );
+    if (!res.ok)
+      throw new GoogleHttpError(
+        api,
+        res.status,
+        await ctx.policy.readBody(res),
+      );
+    return await ctx.policy.readText(res, maxChars);
+  } catch (err) {
+    ctx.policy.afterFailure(err);
+    throw err;
+  }
+}
+
+/** One answer's limit on the edge. */
+const EDGE_MAX_ANSWER_BYTES = 16 * 1024 * 1024;
+/** One call's limits on the edge. */
+const EDGE_MAX_CALL_REQUESTS = 200;
+const EDGE_MAX_CALL_BYTES = 48 * 1024 * 1024;
+/** One listing's page limit on the edge. */
+const EDGE_MAX_LIST_PAGES = 50;
+
+function isAbort(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    (err as { name?: unknown }).name === "AbortError"
   );
-  if (!res.ok)
-    throw new GoogleHttpError(api, res.status, await ctx.policy.readBody(res));
-  return ctx.policy.readText(res, maxChars);
+}
+
+/**
+ * The URL for a core-built relative path, or a refusal: only a path under
+ * the API's base, with no scheme, no leading slash, no backslash and no `.`
+ * or `..` segment. Answer-taken names are checked by their shape first.
+ */
+function edgeUrl(api: GoogleApi, path: string): string {
+  const base = GOOGLE_API_BASE[api];
+  const pathPart = path.split("?", 1)[0] ?? "";
+  if (
+    !/^[A-Za-z0-9]/.test(path) ||
+    /^[A-Za-z][A-Za-z0-9+.-]*:/.test(path) ||
+    path.includes("\\") ||
+    pathPart.split("/").some((segment) => {
+      const plain = segment.replace(/%2e/gi, ".");
+      return plain === "." || plain === "..";
+    })
+  )
+    throw new GoogleReadRefusal(
+      "input",
+      "That is not a Google id the gateway can read.",
+    );
+  const url = `${base}${path}`;
+  const parsed = new URL(url);
+  const baseUrl = new URL(base);
+  if (
+    parsed.origin !== baseUrl.origin ||
+    !parsed.pathname.startsWith(baseUrl.pathname)
+  )
+    throw new GoogleReadRefusal(
+      "input",
+      "That is not a Google id the gateway can read.",
+    );
+  return url;
+}
+
+/**
+ * Reads a whole body, failing past `maxBytes` (or the call's budget, which
+ * `take` enforces) with the body cancelled.
+ */
+async function readBounded(
+  res: Response,
+  maxBytes: number,
+  take: (bytes: number) => void,
+): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) throw new GoogleTooLargeError();
+      take(value.byteLength);
+      chunks.push(value);
+    }
+  } catch (err) {
+    reader.cancel().catch(() => {});
+    throw err;
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+/**
+ * Reads the body's first `units` UTF-16 code units, decoding UTF-8 across
+ * chunk boundaries, then cancels the rest unread. A body that ends first is
+ * returned whole; a stream error before that is thrown on.
+ */
+async function readPrefix(
+  res: Response,
+  units: number,
+  take: (bytes: number) => void,
+): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      take(value.byteLength);
+      text += decoder.decode(value, { stream: true });
+      if (text.length >= units) {
+        reader.cancel().catch(() => {});
+        return text.slice(0, units);
+      }
+    }
+  } catch (err) {
+    reader.cancel().catch(() => {});
+    throw err;
+  }
+}
+
+function edgePages(): GooglePageGuard {
+  let pages = 0;
+  const seen = new Set<string>();
+  return {
+    next(token) {
+      pages += 1;
+      if (!token) return token;
+      if (pages >= EDGE_MAX_LIST_PAGES) throw new GoogleTooLargeError();
+      if (seen.has(token)) throw new GoogleAnswerError();
+      seen.add(token);
+      return token;
+    },
+  };
+}
+
+/**
+ * The edge's policy for one call; `describeFailure` is the edge's fixed text
+ * for a nested failure, `signal` the call's.
+ */
+export function edgeReadPolicy(options: {
+  signal: AbortSignal;
+  describeFailure(err: unknown): string;
+}): GoogleReadPolicy {
+  const { signal } = options;
+  let requests = 0;
+  let bytes = 0;
+  let stopped: { err: unknown } | undefined;
+  const isTerminal = (err: unknown): boolean =>
+    signal.aborted ||
+    isAbort(err) ||
+    (err instanceof GoogleHttpError && err.status === 401) ||
+    isInsufficientScope(err) ||
+    err instanceof GoogleTooLargeError;
+  const take = (count: number): void => {
+    bytes += count;
+    if (bytes > EDGE_MAX_CALL_BYTES) throw new GoogleTooLargeError();
+  };
+  return {
+    resolveUrl: edgeUrl,
+    requestInit: Object.freeze({ redirect: "manual" as const }),
+    beforeRequest(requestSignal) {
+      if (requestSignal?.aborted) throw requestSignal.reason;
+      if (signal.aborted) throw signal.reason;
+      if (stopped) throw stopped.err;
+      if (requests >= EDGE_MAX_CALL_REQUESTS) {
+        const err = new GoogleTooLargeError();
+        stopped = { err };
+        throw err;
+      }
+      requests += 1;
+    },
+    afterFailure(err) {
+      if (!stopped && isTerminal(err)) stopped = { err };
+    },
+    readBody: (res) => readBounded(res, EDGE_MAX_ANSWER_BYTES, take),
+    readText: (res, maxChars) => readPrefix(res, maxChars + 1, take),
+    parseJson(text, endpoint) {
+      if (!text) throw new GoogleAnswerError();
+      let value: unknown;
+      try {
+        value = JSON.parse(text);
+      } catch {
+        throw new GoogleAnswerError();
+      }
+      if (!hasEndpointShape(endpoint, value)) throw new GoogleAnswerError();
+      return value;
+    },
+    pages: edgePages,
+    isTerminal,
+    describeFailure: options.describeFailure,
+    exportFallback: (err) =>
+      err instanceof GoogleHttpError && err.status === 400,
+  };
 }

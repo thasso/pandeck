@@ -67,7 +67,7 @@ function caller(
   };
 }
 
-test("the registry lists Jira's, Confluence's, Slack's and GitHub's read tools with their schemas, effect and action key", () => {
+test("the registry lists Jira's, Confluence's, Slack's, GitHub's and Google's read tools with their schemas, effect and action key", () => {
   const host = createToolHost(EDGE_TOOLS, { log: () => {} });
   assert.deepEqual(
     host.list().map((t) => [t.name, t.effect, t.actionKey]),
@@ -95,6 +95,11 @@ test("the registry lists Jira's, Confluence's, Slack's and GitHub's read tools w
       ["github_get_actions_run", "read", "github:read"],
       ["github_get_actions_job_log", "read", "github:read"],
       ["github_download_file", "read", "github:read"],
+      ["google_calendar_list_events", "read", "google:calendar_list_events"],
+      ["google_drive_search_files", "read", "google:drive_search_files"],
+      ["google_drive_get_file", "read", "google:drive_get_file"],
+      ["google_gmail_read", "read", "google:gmail_read"],
+      ["google_meet_list_records", "read", "google:meet_list_records"],
       ["jira_mutate_issue", "write", "jira:write"],
       ["confluence_mutate_page", "write", "confluence:write"],
     ],

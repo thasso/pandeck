@@ -390,14 +390,15 @@ async function getFileMetadata(
   return getDriveFileMetadata(downloadContext(accessToken, signal), fileId);
 }
 
-async function googleDriveGet<T>(
+/** The download's folder listing: one Drive files page. */
+async function listDriveFilesPage(
   pathOrUrl: string,
   accessToken: string,
   signal?: AbortSignal,
-): Promise<T> {
-  return googleGetJson<T>(
+): Promise<DriveFilesPage> {
+  return googleGetJson<DriveFilesPage>(
     downloadContext(accessToken, signal),
-    "drive",
+    "driveFiles",
     pathOrUrl,
   );
 }
@@ -434,7 +435,7 @@ async function listFolderChildren(
       supportsAllDrives: "true",
     });
     if (pageToken) params.set("pageToken", pageToken);
-    const page = await googleDriveGet<DriveFilesPage>(
+    const page = await listDriveFilesPage(
       `files?${params}`,
       accessToken,
       signal,

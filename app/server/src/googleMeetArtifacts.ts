@@ -197,18 +197,30 @@ function normalizeRecording(
   };
 }
 
+const MEET_ARTIFACT_ENDPOINT = {
+  transcripts: "meetTranscripts",
+  recordings: "meetRecordings",
+  transcriptEntries: "meetTranscriptEntries",
+} as const;
+
 async function listAllMeet<T>(
   path: string,
   field: "transcripts" | "recordings" | "transcriptEntries",
   ctx: GoogleReadContext,
 ): Promise<T[]> {
   const out: T[] = [];
+  const pages = ctx.policy.pages();
   let next = path;
   while (next) {
-    const page = await googleGetJson<MeetListPage<T>>(ctx, "meet", next);
+    const page = await googleGetJson<MeetListPage<T>>(
+      ctx,
+      MEET_ARTIFACT_ENDPOINT[field],
+      next,
+    );
     out.push(...(page[field] ?? []));
-    next = page.nextPageToken
-      ? `${path}${path.includes("?") ? "&" : "?"}pageToken=${encodeURIComponent(page.nextPageToken)}`
+    const token = pages.next(page.nextPageToken);
+    next = token
+      ? `${path}${path.includes("?") ? "&" : "?"}pageToken=${encodeURIComponent(token)}`
       : "";
   }
   return out;

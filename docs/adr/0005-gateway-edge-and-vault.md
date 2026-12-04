@@ -151,6 +151,11 @@ on the edge"):
   `github_search_issues` refuses a query that names no type (`is:issue` or
   `is:pr`, D7) before the vault is read. GitHub itself limits the token to what
   both the user and the App can see.
+- A Google access token serves the edge's five Google read tools (Task-1574),
+  read from the vault per call. It goes as `Authorization: Bearer` only to the
+  Calendar, Drive, Gmail and Meet API bases, with core-built relative paths;
+  redirects are never followed. A call reads only areas the view's granted scope
+  covers, checked before any request.
 - The vault also holds a GitHub App (Task-1444): the user OAuth client of the
   GitHub record and the App's private key, which could mint a token with any
   permission the App has, writes included. So the vault mints only READ
