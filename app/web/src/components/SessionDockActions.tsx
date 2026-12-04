@@ -168,7 +168,8 @@ export function SessionDockActions({
   });
 
   // Shown only when the user has dictation on AND the server can transcribe.
-  const available = dictationShown(dictation);
+  // A dictation under way keeps its controls until it ends (see Composer).
+  const available = dictationShown(dictation) || speech.phase !== "idle";
   const disabledReason =
     speech.unavailableReason ??
     (speech.busyElsewhere

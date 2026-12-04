@@ -1423,7 +1423,10 @@ export const Composer = memo(function Composer({
 
   // Shown only when the user has dictation on AND the server can transcribe; an
   // unconfigured instance explains itself on the Voice settings page instead.
-  const dictationAvailable = dictationShown(dictation);
+  // A dictation already under way keeps its controls until it ends, so losing
+  // the setting or the host model mid-recording never hides Stop and discard.
+  const dictationAvailable =
+    dictationShown(dictation) || speech.phase !== "idle";
   const dictationDisabledReason =
     speech.unavailableReason ??
     (speech.busyElsewhere

@@ -245,6 +245,23 @@ describe("SessionDockActions states", () => {
     ]);
   });
 
+  it("keeps Stop and discard while recording after the host loses its model", () => {
+    speech.phase = "recording";
+    const host = row({
+      dictation: {
+        enabled: true,
+        status: {
+          configured: false,
+          reason: "No speech model deployed.",
+          availableModelIds: [],
+          maxUtteranceSeconds: 120,
+        },
+      },
+    });
+    expect(controls(host)).toContain("Discard recording");
+    expect(control(host, "Stop recording and transcribe").disabled).toBe(false);
+  });
+
   it("hides the mic when the server cannot dictate", () => {
     const host = row({
       dictation: {

@@ -143,6 +143,32 @@ describe("CommentComposer", () => {
     ).toBeNull();
   });
 
+  it("keeps Stop while recording after the host loses its model", () => {
+    recorder.phase = "recording";
+    act(() =>
+      root.render(
+        <CommentComposer
+          onSubmit={() => {}}
+          dictation={{
+            enabled: true,
+            status: {
+              configured: false,
+              reason: "No speech model is deployed.",
+              availableModelIds: [],
+              maxUtteranceSeconds: 120,
+            },
+          }}
+        />,
+      ),
+    );
+
+    const stop = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Stop recording and transcribe"]',
+    );
+    expect(stop).not.toBeNull();
+    expect(stop!.disabled).toBe(false);
+  });
+
   it("omits optional controls when their capabilities are not supplied", () => {
     act(() => root.render(<CommentComposer onSubmit={() => {}} />));
 

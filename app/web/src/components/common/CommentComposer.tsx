@@ -238,7 +238,8 @@ export function CommentComposer({
       });
     },
   });
-  const dictationVisible = dictationShown(dictation);
+  // A dictation under way keeps its controls until it ends (see Composer).
+  const dictationVisible = dictationShown(dictation) || speech.phase !== "idle";
   const recording = isDictationRecording(speech.phase);
   const dictationDisabledReason =
     speech.unavailableReason ??
