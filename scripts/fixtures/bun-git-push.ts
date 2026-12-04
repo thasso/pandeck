@@ -1735,7 +1735,8 @@ async function roleRelay(): Promise<void> {
      * F032's reference: a natively LISTENING http.Server in this same
      * runtime, with the timeouts given and the relay's own `clientError`
      * destroy, answering as the edge does behind the relay: a GET at once,
-     * a POST at once (404) before its body is whole.
+     * a POST at once (400, the edge's unknown-prefix refusal status since
+     * #405) before its body is whole.
      */
     reference: async (message) => {
       const server = http.createServer(
@@ -1743,7 +1744,7 @@ async function roleRelay(): Promise<void> {
         (req, res) => {
           req.resume();
           const body = req.method === "GET" ? "answer" : "no";
-          res.writeHead(req.method === "GET" ? 200 : 404, {
+          res.writeHead(req.method === "GET" ? 200 : 400, {
             "content-length": String(body.length),
           });
           res.end(body);
@@ -4016,8 +4017,9 @@ async function phaseD16(stack: Stack, fake: Child): Promise<void> {
         "POST /v1/messages HTTP/1.1\r\n{host}Content-Length: 100\r\n\r\nabc",
       keptAlive: false,
       deadline: D16_TIMEOUTS.requestTimeout,
-      // Exactly the native reference's early answer (F032).
-      answer: "404",
+      // Exactly the native reference's early answer (F032): the edge's
+      // unknown-prefix 400 (refusals.ts, #405), as the relay hands it on.
+      answer: "400",
     },
     {
       name: "keepAliveTimeout",
