@@ -23,6 +23,7 @@ import {
   runGmailRead,
   type GmailReadParams,
 } from "./googleGmailRead.ts";
+import { listMeetArtifactsForConferenceRecord } from "./googleMeetArtifacts.ts";
 import { stubGoogleFetch } from "./test/googleReadFixtures.ts";
 
 afterEach(() => {
@@ -139,6 +140,120 @@ describe("the edge's text reader", () => {
   test("an error before the prefix is complete is thrown", async () => {
     const { response } = streamed([bytes("p".repeat(100))], true);
     await assert.rejects(edgeText(response, 12_000), /stream reset/);
+  });
+});
+
+/** An error answer whose body fails before any byte. */
+function failedBody(status: number, err: unknown = new Error("body reset")) {
+  return new Response(
+    new ReadableStream({
+      pull(controller) {
+        controller.error(err);
+      },
+    }),
+    { status },
+  );
+}
+
+/** An error answer whose body runs past the edge's 16 MiB answer limit. */
+function oversizedBody(status: number) {
+  const chunk = new Uint8Array(1024 * 1024);
+  let sent = 0;
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      pull(controller) {
+        sent += 1;
+        if (sent > 17) controller.close();
+        else controller.enqueue(chunk);
+      },
+    }),
+    { status },
+  );
+}
+
+const answering = (response: () => Response) =>
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => response()),
+  );
+
+const getJson = (policy: GoogleReadPolicy) =>
+  googleGetJson(ctxOf(policy), "driveFiles", "files");
+const getText = (policy: GoogleReadPolicy) =>
+  googleGetText(ctxOf(policy), "drive", "files/x?alt=media", 100);
+
+describe("F001 an error answer's failed body on the edge", () => {
+  for (const [label, read] of [
+    ["JSON", getJson],
+    ["text", getText],
+  ] as const) {
+    test(`${label}: a 401 keeps its status and latches the call`, async () => {
+      answering(() => failedBody(401));
+      const policy = edge();
+      await assert.rejects(
+        read(policy),
+        (err: unknown) =>
+          err instanceof GoogleHttpError &&
+          err.status === 401 &&
+          err.reasons.length === 0,
+      );
+      assert.throws(
+        () => policy.beforeRequest(undefined),
+        (err: unknown) => err instanceof GoogleHttpError && err.status === 401,
+      );
+    });
+
+    test(`${label}: a 403 keeps its status, with no reason invented`, async () => {
+      answering(() => failedBody(403));
+      const policy = edge();
+      await assert.rejects(read(policy), (err: unknown) => {
+        assert.ok(err instanceof GoogleHttpError);
+        assert.equal(err.status, 403);
+        assert.deepEqual(err.reasons, []);
+        assert.equal(policy.isTerminal(err), false);
+        return true;
+      });
+      policy.beforeRequest(undefined);
+    });
+
+    test(`${label}: an abort while the body is read stays an abort`, async () => {
+      const abort = new DOMException("aborted", "AbortError");
+      answering(() => failedBody(401, abort));
+      await assert.rejects(read(edge()), (err: unknown) => err === abort);
+    });
+
+    test(`${label}: an oversized 500 body is too large; an oversized 401 body stays a 401`, async () => {
+      answering(() => oversizedBody(500));
+      await assert.rejects(read(edge()), GoogleTooLargeError);
+      answering(() => oversizedBody(401));
+      const policy = edge();
+      await assert.rejects(
+        read(policy),
+        (err: unknown) => err instanceof GoogleHttpError && err.status === 401,
+      );
+      assert.throws(() => policy.beforeRequest(undefined));
+    });
+
+    test(`${label}: LOCAL still throws the body's own failure`, async () => {
+      answering(() => failedBody(401));
+      await assert.rejects(read(LOCAL_POLICY), /^Error: body reset$/);
+    });
+  }
+
+  test("LOCAL Meet artifacts still record the failure and read the recordings", async () => {
+    const stub = stubGoogleFetch((url) =>
+      url.pathname.endsWith("/transcripts") ? failedBody(401) : undefined,
+    );
+    const result = await listMeetArtifactsForConferenceRecord({
+      ctx: { ...ctxOf(LOCAL_POLICY), cacheKey: "local" },
+      recordName: "conferenceRecords/rec-1",
+      includeTranscriptEntries: true,
+    });
+    assert.deepEqual(result.errors, ["transcripts: body reset"]);
+    assert.deepEqual(
+      stub.seen.map((r) => r.url.pathname.split("/").at(-1)),
+      ["transcripts", "recordings"],
+    );
   });
 });
 

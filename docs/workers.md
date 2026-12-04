@@ -3626,9 +3626,13 @@ below), and one Jira write tool, `jira_mutate_issue` (Task-1463).
   an error after that prefix is never seen. An abort, a 401, missing scope and a
   too-large answer end the call: no later request starts, also from the nested
   catches (transcripts, recordings, transcript entries), which record any other
-  failure as their fixed prefix plus the text below. A Drive export tries the
-  next format only after HTTP 400. Result limits: 150,000 characters for
-  `google_drive_search_files`, 250,000 for the others.
+  failure as their fixed prefix plus the text below. An error answer keeps its
+  status when its body cannot be read: the body counts as empty, so a 401 still
+  ends the call and a 403 is never taken for missing scope without a readable
+  reason. Only an abort, or a too-large body on a status other than 401, takes
+  precedence over the status. A Drive export tries the next format only after
+  HTTP 400. Result limits: 150,000 characters for `google_drive_search_files`,
+  250,000 for the others.
 
   **Texts**, answered `tool_error`, never Google's status line, body, reason, a
   header or an input value: input refusals use the local wording without the

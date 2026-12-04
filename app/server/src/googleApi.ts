@@ -65,8 +65,15 @@ export interface GoogleReadPolicy {
   beforeRequest(signal: AbortSignal | undefined): void;
   /** Sees every failed request's error, once, before it is thrown on. */
   afterFailure(err: unknown): void;
-  /** Reads a JSON answer's body, or an error answer's body, as text. */
+  /** Reads a 2xx JSON answer's body as text. */
   readBody(res: Response): Promise<string>;
+  /**
+   * Reads a non-2xx answer's body for its error reasons. The edge answers ""
+   * when the body cannot be read, so the known status still classifies the
+   * failure; an abort, and a too-large body of a status other than 401, are
+   * thrown on.
+   */
+  readErrorBody(res: Response): Promise<string>;
   /** Reads a 2xx text answer (Drive content and export); `maxChars` is the caller's limit. */
   readText(res: Response, maxChars: number): Promise<string>;
   /** Parses a 2xx JSON answer of `endpoint`. */
@@ -111,6 +118,7 @@ export const LOCAL_POLICY: GoogleReadPolicy = Object.freeze({
   beforeRequest: () => {},
   afterFailure: () => {},
   readBody: (res: Response) => res.text(),
+  readErrorBody: (res: Response) => res.text(),
   readText: (res: Response) => res.text(),
   parseJson: (text: string) => (text ? JSON.parse(text) : {}),
   pages: () => LOCAL_PAGES,
@@ -259,9 +267,13 @@ export async function googleGetJson<T>(
   const api = endpointApi(endpoint);
   try {
     const res = await googleFetch(ctx, api, pathOrUrl, "application/json");
-    const text = await ctx.policy.readBody(res);
-    if (!res.ok) throw new GoogleHttpError(api, res.status, text);
-    return ctx.policy.parseJson(text, endpoint) as T;
+    if (!res.ok)
+      throw new GoogleHttpError(
+        api,
+        res.status,
+        await ctx.policy.readErrorBody(res),
+      );
+    return ctx.policy.parseJson(await ctx.policy.readBody(res), endpoint) as T;
   } catch (err) {
     ctx.policy.afterFailure(err);
     throw err;
@@ -286,7 +298,7 @@ export async function googleGetText(
       throw new GoogleHttpError(
         api,
         res.status,
-        await ctx.policy.readBody(res),
+        await ctx.policy.readErrorBody(res),
       );
     return await ctx.policy.readText(res, maxChars);
   } catch (err) {
@@ -467,6 +479,15 @@ export function edgeReadPolicy(options: {
       if (!stopped && isTerminal(err)) stopped = { err };
     },
     readBody: (res) => readBounded(res, EDGE_MAX_ANSWER_BYTES, take),
+    async readErrorBody(res) {
+      try {
+        return await readBounded(res, EDGE_MAX_ANSWER_BYTES, take);
+      } catch (err) {
+        if (signal.aborted || isAbort(err)) throw err;
+        if (err instanceof GoogleTooLargeError && res.status !== 401) throw err;
+        return "";
+      }
+    },
     readText: (res, maxChars) => readPrefix(res, maxChars + 1, take),
     parseJson(text, endpoint) {
       if (!text) throw new GoogleAnswerError();

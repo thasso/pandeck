@@ -977,6 +977,171 @@ describe("AC4b nested failures, aborts and the export fallback", () => {
   });
 });
 
+/** A Google answer with `status` whose body stream fails before any byte. */
+const failedBody = (status: number) =>
+  new Response(
+    new ReadableStream({
+      pull(controller) {
+        controller.error(new Error("sentinel-body-reset"));
+      },
+    }),
+    { status },
+  );
+
+const failBodyAt =
+  (
+    suffix: string,
+    status = 401,
+    match: (url: URL) => boolean = () => true,
+  ): GoogleResponder =>
+  (url) =>
+    url.pathname.endsWith(suffix) && match(url)
+      ? failedBody(status)
+      : undefined;
+
+/** No request starts after the answer, even a tick later. */
+async function assertLastRequest(stub: GoogleFetchStub, suffix: string) {
+  const sent = stub.seen.length;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(stub.seen.length, sent);
+  assert.ok(
+    stub.seen.at(-1)!.url.pathname.endsWith(suffix),
+    stub.requestLines(),
+  );
+}
+
+describe("F001 an error answer whose body fails keeps its known status", () => {
+  for (const path of ["/transcripts", "/recordings", "/entries"])
+    test(`a 401 at ${path} with a failed body ends the whole call`, async () => {
+      const stub = stubGoogleFetch(failBodyAt(path));
+      await failsWith(
+        "google_meet_list_records",
+        { date: GOOGLE_TEST_DATE, ...MEET_FULL, ...BERLIN },
+        REJECTED,
+      );
+      await assertLastRequest(stub, path);
+    });
+
+  test("Calendar's Meet enrichment: a 401 with a failed body ends the call", async () => {
+    const stub = stubGoogleFetch(failBodyAt("/transcripts"));
+    await failsWith(
+      "google_calendar_list_events",
+      {
+        date: GOOGLE_TEST_DATE,
+        includeMeetRecords: true,
+        includeMeetArtifacts: true,
+        ...BERLIN,
+      },
+      REJECTED,
+    );
+    await assertLastRequest(stub, "/transcripts");
+  });
+
+  test("a top-level JSON 401 with a failed body answers the rejected text", async () => {
+    const stub = stubGoogleFetch(failBodyAt("/files"));
+    await failsWith("google_drive_search_files", BERLIN, REJECTED);
+    await assertLastRequest(stub, "/files");
+    const meet = stubGoogleFetch(failBodyAt("/conferenceRecords"));
+    await failsWith(
+      "google_meet_list_records",
+      { date: GOOGLE_TEST_DATE, ...MEET_FULL, ...BERLIN },
+      REJECTED,
+    );
+    await assertLastRequest(meet, "/conferenceRecords");
+  });
+
+  test("a Drive text 401 with a failed body answers the rejected text", async () => {
+    const stub = stubGoogleFetch(
+      failBodyAt(
+        "/files/txt-1",
+        401,
+        (url) => url.searchParams.get("alt") === "media",
+      ),
+    );
+    await failsWith(
+      "google_drive_get_file",
+      { fileId: "txt-1", ...BERLIN },
+      REJECTED,
+    );
+    await assertLastRequest(stub, "/files/txt-1");
+  });
+
+  test("an export 401 with a failed body tries no other format", async () => {
+    const stub = stubGoogleFetch(failBodyAt("/export"));
+    await failsWith(
+      "google_drive_get_file",
+      { fileId: "doc-1", ...BERLIN },
+      REJECTED,
+    );
+    await assertLastRequest(stub, "/export");
+    assert.equal(
+      stub.seen.filter((r) => r.url.pathname.endsWith("/export")).length,
+      1,
+    );
+  });
+
+  test("an unreadable 403 body is not taken for a missing scope", async () => {
+    stubGoogleFetch(failBodyAt("/files", 403));
+    await failsWith(
+      "google_drive_search_files",
+      BERLIN,
+      "Google refused the Drive read.",
+    );
+    const stub = stubGoogleFetch(failBodyAt("/transcripts", 403));
+    assert.deepEqual(
+      await payload("google_meet_list_records", {
+        date: GOOGLE_TEST_DATE,
+        ...MEET_FULL,
+        ...BERLIN,
+      }),
+      edited(L.MEET_TRANSCRIPTS_500, (v) => {
+        v.records[0].artifactErrors = [
+          "transcripts: Google refused the Meet read.",
+        ];
+      }),
+    );
+    assert.ok(stub.seen.some((r) => r.url.pathname.endsWith("/recordings")));
+  });
+
+  test("a 429 or 500 with a failed body keeps its own text", async () => {
+    stubGoogleFetch(failBodyAt("/files", 429));
+    await failsWith(
+      "google_drive_search_files",
+      BERLIN,
+      "Google is rate-limiting the Drive API; try again in a minute.",
+    );
+    stubGoogleFetch(failBodyAt("/files", 500));
+    await failsWith(
+      "google_drive_search_files",
+      BERLIN,
+      "Google answered HTTP 500.",
+    );
+  });
+
+  test("an abort while a 401 body is read still answers cancelled", async () => {
+    const controller = new AbortController();
+    const stub = stubGoogleFetch((url) => {
+      if (!url.pathname.endsWith("/transcripts")) return undefined;
+      return new Response(
+        new ReadableStream({
+          pull(body) {
+            controller.abort();
+            body.error(new DOMException("aborted", "AbortError"));
+          },
+        }),
+        { status: 401 },
+      );
+    });
+    const answer = await call(
+      "google_meet_list_records",
+      { date: GOOGLE_TEST_DATE, ...MEET_FULL, ...BERLIN },
+      callerOf(viewOf(), controller.signal),
+    );
+    assert.equal(!answer.ok && answer.code, "cancelled");
+    await assertLastRequest(stub, "/transcripts");
+  });
+});
+
 // ---------------------------------------------------------------- AC5
 
 describe("AC5 the zone", () => {
