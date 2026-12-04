@@ -166,10 +166,10 @@ export const Memory: Story = { args: { section: "memory" } };
 export const KnowledgeBase: Story = { args: { section: "knowledge-base" } };
 export const Naming: Story = { args: { section: "naming" } };
 export const Refinement: Story = { args: { section: "refinement" } };
-export const Dictation: Story = { args: { section: "dictation" } };
+export const Dictation: Story = { args: { section: "voice" } };
 export const DictationEmpty: Story = {
   args: {
-    section: "dictation",
+    section: "voice",
     settings: {
       ...settingsFixture,
       speechToText: { ...settingsFixture.speechToText, vocabulary: [] },

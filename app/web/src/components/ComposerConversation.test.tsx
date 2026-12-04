@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   DEFAULT_SPEECH_CONVERSATION_SETTINGS,
   DEFAULT_SPEECH_SYNTHESIS_SETTINGS,
+  type SpeechToTextStatus,
 } from "@assistant/shared";
 import type { ConversationOptions } from "../hooks/useConversation.ts";
 import { mount } from "../test/mount.tsx";
@@ -236,10 +237,65 @@ it("preserves the draft on toggle-off and switches storage without saving partia
   expect(options.onSend).not.toHaveBeenCalled();
 });
 
+const CAPABLE_HOST: SpeechToTextStatus = {
+  configured: true,
+  availableModelIds: [],
+  maxUtteranceSeconds: 120,
+  conversation: { configured: true, availableModelIds: [] },
+  tts: { configured: true, availableVoices: [] },
+};
+
+it("shows the Conversation icon only when switched on and the host can run it", () => {
+  const options = props();
+  const view = mount();
+  const button = () =>
+    view.container.querySelector('button[aria-label="Conversation"]');
+
+  view.render(
+    <Composer
+      {...options}
+      dictation={{ enabled: false, status: CAPABLE_HOST }}
+    />,
+  );
+  expect(button()).not.toBeNull();
+  expect(view.container.textContent).not.toContain("Conversation");
+
+  view.render(
+    <Composer
+      {...options}
+      dictation={{
+        enabled: false,
+        status: {
+          ...CAPABLE_HOST,
+          tts: { configured: false, availableVoices: [] },
+        },
+      }}
+    />,
+  );
+  expect(button()).toBeNull();
+
+  view.render(
+    <Composer
+      {...options}
+      dictation={{ enabled: false, status: CAPABLE_HOST }}
+      conversation={{
+        ...options.conversation!,
+        settings: {
+          ...options.conversation!.settings,
+          speechConversation: {
+            ...DEFAULT_SPEECH_CONVERSATION_SETTINGS,
+            enabled: false,
+          },
+        },
+      }}
+    />,
+  );
+  expect(button()).toBeNull();
+});
+
 it("sends a final through the normal send path with a short voice hint", () => {
   const options = props();
-  const { container } = mount(<Composer {...options} />);
-  expect(container.textContent).toContain("Conversation");
+  mount(<Composer {...options} />);
   let sent = false;
   act(() => {
     sent = conversation.options!.onFinal("Hello there");

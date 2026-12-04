@@ -15,6 +15,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import {
+  AudioLines,
   Check,
   ChevronDown,
   CornerDownRight,
@@ -53,6 +54,7 @@ import { insertTranscript } from "../lib/insertTranscript.ts";
 import { refineText } from "../lib/refineText.ts";
 import { showToast, TOAST_DWELL_MS } from "../lib/toast.ts";
 import { useDictation } from "../hooks/useDictation.ts";
+import { conversationShown, dictationShown } from "../lib/voiceAvailability.ts";
 import { useConversation } from "../hooks/useConversation.ts";
 import { VOICE_REPLY_HINT } from "../lib/conversationText.ts";
 import { useTouchComposerMode } from "../hooks/useTouchComposerMode.ts";
@@ -326,10 +328,9 @@ interface Props {
    */
   collapseWhenBlurred?: boolean;
   /**
-   * Dictation availability. `enabled` is the user setting (hides the mic button);
-   * `status` is what the server reported at connect — an unconfigured instance
-   * (no model deployed, e.g. a PR preview) shows the button disabled with the
-   * reason rather than failing at the first press.
+   * Dictation availability. `enabled` is the user setting and `status` what the
+   * server reported at connect; the mic shows only when both allow it
+   * (`lib/voiceAvailability.ts`).
    */
   dictation?: { enabled: boolean; status: SpeechToTextStatus | null };
   /** Only the active chat supplies prose; secondary composers never speak it. */
@@ -1420,17 +1421,14 @@ export const Composer = memo(function Composer({
       }),
   });
 
-  // Shown whenever the USER has dictation on. An instance with no model deployed
-  // (a PR preview) must still show the button, disabled, carrying the reason —
-  // hiding it there looks like the feature was never built, and the reason below
-  // exists precisely to be read.
-  const dictationAvailable = Boolean(dictation?.enabled);
+  // Shown only when the user has dictation on AND the server can transcribe; an
+  // unconfigured instance explains itself on the Voice settings page instead.
+  // A dictation already under way keeps its controls until it ends, so losing
+  // the setting or the host model mid-recording never hides Stop and discard.
+  const dictationAvailable =
+    dictationShown(dictation) || speech.phase !== "idle";
   const dictationDisabledReason =
     speech.unavailableReason ??
-    (dictation?.status?.configured === false
-      ? (dictation.status.reason ??
-        "Dictation is not configured on this server.")
-      : undefined) ??
     (speech.busyElsewhere
       ? "Dictation is in use in another composer"
       : undefined);
@@ -2497,23 +2495,30 @@ export const Composer = memo(function Composer({
                       <WandSparkles />
                     </IconButton>
                   )}
-                  {conversation && !inert && (
-                    <Button
-                      variant={voice.active ? "secondary" : "ghost"}
-                      size="sm"
-                      aria-pressed={voice.active}
-                      onClick={voice.toggle}
-                      disabled={
-                        !voice.active && Boolean(voice.unavailableReason)
-                      }
-                      title={
-                        voice.unavailableReason ??
-                        "Hands-free conversation. Pausing sends your words automatically."
-                      }
-                    >
-                      Conversation
-                    </Button>
-                  )}
+                  {conversation &&
+                    conversationShown(
+                      conversation.settings,
+                      dictation?.status,
+                    ) &&
+                    !inert && (
+                      <IconButton
+                        label={
+                          voice.active ? "Stop conversation" : "Conversation"
+                        }
+                        variant={voice.active ? "secondary" : "ghost"}
+                        aria-pressed={voice.active}
+                        onClick={voice.toggle}
+                        disabled={
+                          !voice.active && Boolean(voice.unavailableReason)
+                        }
+                        title={
+                          voice.unavailableReason ??
+                          "Hands-free conversation. Pausing sends your words automatically."
+                        }
+                      >
+                        <AudioLines />
+                      </IconButton>
+                    )}
                   {dictationAvailable && !inert && (
                     <IconButton
                       label="Start dictation"

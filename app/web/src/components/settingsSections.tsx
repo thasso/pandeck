@@ -118,7 +118,7 @@ export const SETTINGS_GROUPS: SettingsSectionGroup[] = [
         label: "Prompt refinement",
         icon: <WandSparkles size={15} />,
       },
-      { id: "dictation", label: "Dictation", icon: <Mic size={15} /> },
+      { id: "voice", label: "Voice", icon: <Mic size={15} /> },
       { id: "notifications", label: "Notifications", icon: <Bell size={15} /> },
     ],
   },

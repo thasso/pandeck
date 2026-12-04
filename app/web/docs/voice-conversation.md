@@ -1,9 +1,13 @@
 # Voice conversation
 
-The main chat composer offers Conversation beside dictation. It requires an
-existing session, a secure microphone-capable browser, streaming recognition and
-speech synthesis on the host, and both conversation and spoken replies enabled
-in Settings. The disabled button explains the missing capability. Offline
+The main chat composer offers Conversation as an icon button beside dictation.
+It appears only when conversation and spoken replies are both enabled in Voice
+settings and the host has streaming recognition and speech synthesis; the
+dictation mic likewise appears only when it is enabled and the host has a
+recognition model (`lib/voiceAvailability.ts`). Voice settings explain a missing
+host capability. A shown button that cannot start (no existing session, sending
+disabled, an insecure or microphone-less browser, the microphone in use
+elsewhere) stays visible, disabled, with the reason. Offline
 tap-to-start/tap-to-stop dictation remains separate and never auto-sends. All
 composers share microphone admission, including the mobile dock.
 
@@ -26,7 +30,7 @@ comments, send restrictions, queueing and permanent-session steering. Edits made
 during recognition are included. Empty finals and stopping mid-utterance leave
 the typed draft intact; changing sessions restores that session's own draft. A
 refused send keeps the combined draft and final locally so it can be retried.
-The silence threshold is configured in Dictation settings; the recognizer also
+The silence threshold is configured in Voice settings; the recognizer also
 forces a final after two minutes of uninterrupted speech. Empty finals do not
 send or consume a segment number: the recognizer can reuse that number after a
 silence-only endpoint. The ordinary prompt API has no independent per-message
@@ -89,13 +93,14 @@ remains.
 
 ## Settings and preview
 
-The Dictation section owns conversation enablement, installed-model selection,
-silence, threads and idle release, plus spoken-reply enablement, the shared 28
-English Kokoro voice names, speed, synthesis threads and idle release. Numeric
-bounds come from the settings registry. Voice preview uses local picker/speed
-values as request overrides, without waiting for a settings echo. Stop preview,
-page hide or leaving Settings cancels its request and playback. Preview and
-conversation use the same globally single-flight endpoint, so another client can
-make synthesis busy. See
+The Voice section (`/settings/voice`) opens with the Dictation and Conversation
+switches; turning Conversation on also enables spoken replies. Below them it
+owns installed-model selection, silence, threads and idle release, plus
+spoken-reply enablement, the shared 28 English Kokoro voice names, speed,
+synthesis threads and idle release. Numeric bounds come from the settings
+registry. Voice preview uses local picker/speed values as request overrides,
+without waiting for a settings echo. Stop preview, page hide or leaving Settings
+cancels its request and playback. Preview and conversation use the same globally
+single-flight endpoint, so another client can make synthesis busy. See
 [settings](../../../docs/settings.md#speech-conversation) and
 [server speech](../../../docs/reference/server-speech.md).

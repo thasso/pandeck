@@ -5,13 +5,18 @@ import { settingBounds } from "@assistant/shared/settingsRegistry";
 import { SpeechPlayer } from "../lib/speechPlayer.ts";
 import { Button } from "./ui/button.tsx";
 import { Card, CardContent } from "./ui/card.tsx";
-import { Field, FieldLabel, FieldDescription } from "./ui/field.tsx";
+import {
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldLabel,
+} from "./ui/field.tsx";
 import { Input } from "./ui/input.tsx";
 import { NativeSelect } from "./ui/native-select.tsx";
 import { Switch } from "./ui/switch.tsx";
 import { ErrorNote } from "./common/load.tsx";
 
-/** Conversation and synthesis own their registry fields in the Dictation section. */
+/** Conversation and synthesis own their registry fields in the Voice section. */
 export function VoiceSettings({
   settings,
   status,
@@ -100,21 +105,6 @@ export function VoiceSettings({
             Keep the microphone open, send after a pause and hear replies aloud.
             Talking over a reply stops its audio, not the agent.
           </p>
-          {status?.conversation && !status.conversation.configured && (
-            <p className="text-sm text-muted-foreground">
-              {status.conversation.reason}
-            </p>
-          )}
-          <Field orientation="horizontal">
-            <FieldLabel htmlFor="conversation-enabled">
-              Show conversation in the composer
-            </FieldLabel>
-            <Switch
-              id="conversation-enabled"
-              checked={conversation.enabled}
-              onCheckedChange={(enabled) => saveConversation({ enabled })}
-            />
-          </Field>
           <Field>
             <FieldLabel htmlFor="conversation-model">
               Conversation model
@@ -192,9 +182,15 @@ export function VoiceSettings({
         <CardContent className="space-y-4 pt-6">
           <h3 className="text-sm font-semibold">Spoken replies</h3>
           <Field orientation="horizontal">
-            <FieldLabel htmlFor="synthesis-enabled">
-              Enable spoken replies
-            </FieldLabel>
+            <FieldContent>
+              <FieldLabel htmlFor="synthesis-enabled">
+                Enable spoken replies
+              </FieldLabel>
+              <FieldDescription>
+                Conversation reads replies aloud; turning this off also hides
+                Conversation.
+              </FieldDescription>
+            </FieldContent>
             <Switch
               id="synthesis-enabled"
               checked={synthesis.enabled}
