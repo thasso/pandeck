@@ -73,7 +73,7 @@ import {
   useDocumentScrollRestoration,
 } from "../DocumentNavigationShell.tsx";
 import { Button } from "../ui/button.tsx";
-import { Badge } from "../ui/badge.tsx";
+import { CornerCountBadge } from "../common/CornerCountBadge.tsx";
 import { useCommentActuation } from "../review/CommentActuation.tsx";
 import { useWorktreeDelivery } from "./WorktreeDelivery.tsx";
 import { useWorktreeRetire } from "./useWorktreeRetire.tsx";
@@ -1456,7 +1456,7 @@ function WorktreeHeaderButtons({
           className="relative"
         >
           <SendHorizontal />
-          <Badge className="absolute -right-1 -top-1">{pendingCount}</Badge>
+          <CornerCountBadge>{pendingCount}</CornerCountBadge>
         </IconButton>
       ) : null}
     </div>
