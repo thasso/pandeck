@@ -755,9 +755,16 @@ describe("GitHub client-mode coverage sentence (Task-1449)", () => {
       />,
     );
 
-  /** V7 (Task-1566): what the gateway's token and the local one serve. */
+  /**
+   * V7 (Task-1566, Task-1578): what the gateway's token and the local one
+   * serve. The gateway's token does that work only on an updated gateway, so
+   * the sentence names the local token as the fallback for an older one.
+   */
   const REST =
-    "the personal access token stored at the gateway serves pull-request work on other repositories and unscoped ticket search; the token below serves only the GitHub write tools, container pulls and package pulls.";
+    "pull-request work on other repositories and unscoped ticket search use the personal access token stored on the gateway's page, or, on a gateway that has not been updated for it, the token below; the token below always serves the GitHub write tools, container pulls and package pulls.".replaceAll(
+      "'",
+      "&#x27;",
+    );
 
   test("covered owners: the gateway serves their PR work and every read tool; its personal access token the rest; the local token its own uses", () => {
     const html = renderGithub([
@@ -776,6 +783,6 @@ describe("GitHub client-mode coverage sentence (Task-1449)", () => {
     const server = renderGithub(null);
     expect(server).not.toContain("gateway&#x27;s GitHub connection");
     expect(server).not.toContain("GitHub is not connected at the gateway");
-    expect(server).not.toContain("stored at the gateway");
+    expect(server).not.toContain("stored on the gateway&#x27;s page");
   });
 });

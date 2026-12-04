@@ -67,8 +67,9 @@ to the same repositories:
   says what to do (replace or remove the token, reconnect, try again); it does
   not fall back to the connection. A repository-scoped read of a repository the
   connection sees keeps using the connection, except while the connection needs
-  reconnecting, which stops every read until it is reconnected or the token is
-  removed.
+  reconnecting, which stops every read until it is reconnected or the GitHub
+  connection is removed on the gateway's page. The token stays stored: removing
+  the token does not repair the connection.
 
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against
