@@ -143,11 +143,12 @@ describe("CommentComposer", () => {
     ).toBeNull();
   });
 
-  it("keeps Stop while recording after the host loses its model", () => {
+  it("keeps the card's Stop while recording after the host loses its model", () => {
     recorder.phase = "recording";
     act(() =>
       root.render(
         <CommentComposer
+          layout="card"
           onSubmit={() => {}}
           dictation={{
             enabled: true,
