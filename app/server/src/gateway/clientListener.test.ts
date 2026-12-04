@@ -4224,7 +4224,7 @@ test("L-alpn: /github-git/ over the HTTP parser is not-push with only the fixed 
   const model = await dialAlpn(gateway, identity, ["http/1.1"]);
   model.socket.write(PUSH_INFO);
   await vi.waitFor(() => assert.match(model.text(), /^HTTP\/1\.1 403 /));
-  assert.match(model.text(), /serves git push to github\.com only/);
+  assert.match(model.text(), /serves git fetch and push for github\.com only/);
   const lines = pushPaths(logs);
   assert.equal(lines.length, 1);
   assert.match(lines[0]!, /GET "?\/github-git\/info-refs"? /);
@@ -4315,6 +4315,7 @@ async function pushListener(relayDedupIntervals?: number) {
         countRequest: () => {},
         countResponse: () => {},
         upstreamConnectMs: () => {},
+        credential: () => {},
         complete: () => {},
         failed: () => {},
       }),

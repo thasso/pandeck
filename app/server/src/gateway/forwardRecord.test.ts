@@ -1026,7 +1026,7 @@ test("a model run or a session key is pinned, never fresh", async () => {
   assert.equal(r.fresh.released, 2);
 });
 
-test("observeRaw: a push is recorded and logged under its fixed path only, upstreamConnectMs on the line, never the target or authorization", async () => {
+test("observeRaw: a push is recorded and logged under its fixed path only, upstreamConnectMs and the credential class on the line, never the target or authorization", async () => {
   const r = await rig();
   const authorization = `Basic ${Buffer.from(`pandeck-push:${randomUUID()}`).toString("base64")}`;
   const socket = new net.Socket();
@@ -1040,6 +1040,7 @@ test("observeRaw: a push is recorded and logged under its fixed path only, upstr
   const shown = "/github-git/receive-pack";
   const pushed = r.forwarder.observeRaw(request(shown), ADMITTED, shown);
   pushed.upstreamConnectMs(37);
+  pushed.credential("pat");
   pushed.status(200);
   pushed.countRequest(1000);
   pushed.countResponse(4);
@@ -1059,15 +1060,15 @@ test("observeRaw: a push is recorded and logged under its fixed path only, upstr
   assert.equal(lines.length, 3);
   assert.match(
     lines[0]!,
-    /POST "\/github-git\/receive-pack" .* 200 \d+ms outcome=forwarded via=gateway upstreamConnectMs=37$/,
+    /POST "\/github-git\/receive-pack" .* 200 \d+ms outcome=forwarded via=gateway upstreamConnectMs=37 credential=pat$/,
   );
   assert.match(
     lines[1]!,
-    /refused git-push-ticket 401 .*outcome=refused via=gateway upstreamConnectMs=-1$/,
+    /refused git-push-ticket 401 .*outcome=refused via=gateway upstreamConnectMs=-1 credential=none$/,
   );
   assert.match(
     lines[2]!,
-    /POST "\/github-git\/info-refs" .*client closed .*outcome=failed via=gateway upstreamConnectMs=-1$/,
+    /POST "\/github-git\/info-refs" .*client closed .*outcome=failed via=gateway upstreamConnectMs=-1 credential=none$/,
   );
   const [ok, no, closed] = r.entries;
   assert.equal(ok!.outcome, "forwarded");
@@ -1077,5 +1078,7 @@ test("observeRaw: a push is recorded and logged under its fixed path only, upstr
   const all = JSON.stringify([r.entries, r.lines]);
   assert.ok(!all.includes(authorization.slice(6)), "no authorization");
   assert.doesNotMatch(JSON.stringify(r.entries), /upstreamConnectMs/);
+  // The credential class is the line's only (Task-1567): the record schema is unchanged.
+  assert.doesNotMatch(JSON.stringify(r.entries), /credential|"pat"/);
   socket.destroy();
 });

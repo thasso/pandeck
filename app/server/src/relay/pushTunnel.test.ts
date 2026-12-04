@@ -963,6 +963,7 @@ test("R-path: pushes are recorded under the edge's fixed shown paths with the ed
     ["GET", INFO, ""],
     ["POST", `${RECEIVE}`, "0000"],
     ["POST", "/github-git/o/r.git/git-upload-pack", "0000"],
+    ["POST", "/github-git/o/r.git/git-upload-archive", "0000"],
   ] as const) {
     const client = await connectRawClient(r.relay.port);
     client.socket.write(
@@ -977,7 +978,7 @@ test("R-path: pushes are recorded under the edge's fixed shown paths with the ed
     );
     await client.closed;
   }
-  await until(() => r.pushRecords().length === 3);
+  await until(() => r.pushRecords().length === 4);
   assert.deepEqual(
     r
       .pushRecords()
@@ -985,6 +986,7 @@ test("R-path: pushes are recorded under the edge's fixed shown paths with the ed
     [
       ["GET", "/github-git/info-refs", 401],
       ["POST", "/github-git/receive-pack", 200],
+      ["POST", "/github-git/upload-pack", 200],
       ["POST", "/github-git/other", 200],
     ],
   );

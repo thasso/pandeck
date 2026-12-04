@@ -56,9 +56,15 @@ import {
   type Framing,
   type RequestHead,
 } from "./gitPushFraming.ts";
+import { WorkerMethodError } from "../workerProtocol/connection.ts";
+import type { GithubCoverage } from "./githubCoverage.ts";
+import {
+  resolveGitRouteCredential,
+  type GitRouteCredential,
+  type GitRouteCredentialKind,
+} from "./gitRouteCredential.ts";
 import { refusalResponse } from "./refusals.ts";
-import { githubUserToken, type GithubUserProblem } from "./githubUserToken.ts";
-import type { IntegrationRecord, VaultPort } from "./vaultPort.ts";
+import type { VaultPort } from "./vaultPort.ts";
 
 /** The ALPN protocol that routes a model-port connection here. */
 export const PUSH_ALPN = "pandeck-push/1";
@@ -69,9 +75,15 @@ const MAX_INTERIM = 4;
 const PIPE_HWM = 64 * 1024;
 
 const GITHUB_HOST = "github.com";
-const RECEIVE_PACK_REQUEST = "application/x-git-receive-pack-request";
-const RECEIVE_PACK_ADVERTISEMENT =
-  "application/x-git-receive-pack-advertisement";
+/** Each service's POST content type and info/refs answer type, exactly. */
+const REQUEST_TYPES = {
+  "receive-pack": "application/x-git-receive-pack-request",
+  "upload-pack": "application/x-git-upload-pack-request",
+} as const;
+const ADVERTISEMENT_TYPES = {
+  "receive-pack": "application/x-git-receive-pack-advertisement",
+  "upload-pack": "application/x-git-upload-pack-advertisement",
+} as const;
 const BASIC_RE = /^Basic ([A-Za-z0-9+/]{1,1024}={0,2})$/;
 const TICKET_CHALLENGE = 'Basic realm="Pandeck gateway push"';
 const EMPTY: Buffer = Buffer.alloc(0);
@@ -185,7 +197,27 @@ export interface GitPushRoute {
 }
 
 export interface GitPushRouteDeps {
-  vault: Pick<VaultPort, "integrationGet">;
+  vault: Pick<VaultPort, "integrationGet" | "githubToken">;
+  /** The edge's `githubPersonalTokens` switch (Task-1566). */
+  githubPersonalTokens?: boolean | undefined;
+  /** Where rule C′ connects for api.github.com (tests). */
+  githubApiEndpoint?: TokenEndpoint | undefined;
+  /** Test seam: rule C′ (`githubCoverage.ts`). */
+  coverage?:
+    | ((
+        accessToken: string,
+        name: { owner: string; repo: string },
+        signal: AbortSignal,
+      ) => Promise<GithubCoverage>)
+    | undefined;
+  /**
+   * The per-client gate `git.credential` uses (P-8, Task-1567 F5): the
+   * credential work runs inside it, its slot held until the vault answers or
+   * times out; over the limit it throws `git_busy` before any vault call.
+   */
+  gitCredentials: {
+    run<T>(clientId: string, work: () => Promise<T>): Promise<T>;
+  };
   tickets: PushTickets;
   admit(socket: tls.TLSSocket): PushAdmission;
   /**
@@ -217,34 +249,37 @@ function basicPassword(values: readonly string[]): string | undefined {
   return colon < 0 ? undefined : text.slice(colon + 1);
 }
 
-/** The push refusal for each reason the vault gave no usable view. */
-const VAULT_REFUSALS: Record<GithubUserProblem, GitPushRefusal> = {
-  not_connected: "not-connected",
-  reconnect: "reconnect",
-  vault_locked: "vault-locked",
-  vault_unavailable: "vault-unavailable",
-};
-
 /** The refusal GitHub's final status maps to, or undefined to pass it on. */
 function upstreamRefusal(
-  op: GitPushTarget["op"],
+  target: GitPushTarget,
+  credential: GitRouteCredentialKind,
   status: number,
   rawHeaders: readonly string[],
 ): GitPushRefusal | undefined {
-  if (status === 401) return "github-refused";
+  // Per credential (Task-1567 §4): a 401 under the PAT names the PAT; under
+  // an installation token a 401 or 403 is the gateway's own trouble, and a
+  // retry gets a fresh credential decision.
+  if (status === 401)
+    return credential === "pat"
+      ? "pat-rejected"
+      : credential === "installation"
+        ? "upstream"
+        : "github-refused";
+  if (status === 403 && credential === "installation") return "upstream";
   // 304 is no redirect: forwarded bodiless on GET and POST (D13).
   if (status === 304) return undefined;
   if (status >= 300 && status < 400) return "moved";
-  if (op === "receive-pack") return undefined;
+  if (target.op !== "info-refs") return undefined;
   if (status === 200) {
     const types = headerValues(rawHeaders, "content-type");
     return types.length === 1 &&
       types[0]!.split(";")[0]!.trim().toLowerCase() ===
-        RECEIVE_PACK_ADVERTISEMENT
+        ADVERTISEMENT_TYPES[target.service]
       ? undefined
       : "upstream";
   }
-  if (status === 403) return "no-push";
+  if (status === 403)
+    return target.service === "receive-pack" ? "no-push" : "no-read";
   if (status === 404) return "not-found";
   return "upstream";
 }
@@ -278,8 +313,8 @@ function upstreamRequestHead(
 ): Buffer {
   const path =
     target.op === "info-refs"
-      ? `/${target.owner}/${target.repo}.git/info/refs?service=git-receive-pack`
-      : `/${target.owner}/${target.repo}.git/git-receive-pack`;
+      ? `/${target.owner}/${target.repo}.git/info/refs?service=git-${target.service}`
+      : `/${target.owner}/${target.repo}.git/git-${target.service}`;
   const lines = [
     `${target.op === "info-refs" ? "GET" : "POST"} ${path} HTTP/1.1`,
     `host: ${GITHUB_HOST}`,
@@ -456,6 +491,8 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
     let release: (() => void) | undefined;
     let released = false;
     let discarded = 0;
+    /** The credential this request's upstream carries, once resolved. */
+    let credential: GitRouteCredentialKind | undefined;
     let lastProgress = performance.now();
     let bodyTimer: NodeJS.Timeout | undefined;
     let drainTimer: NodeJS.Timeout | undefined;
@@ -825,7 +862,12 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
         up.resume();
         return;
       }
-      const refusal = upstreamRefusal(target.op, status, rawHeaders);
+      const refusal = upstreamRefusal(
+        target,
+        credential ?? "user",
+        status,
+        rawHeaders,
+      );
       const framing = responseFraming(status, rawHeaders);
       if (refusal || !framing) {
         destroyUpstream();
@@ -993,8 +1035,8 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
       if ("refusal" in target) return refuse("not-push", target.status);
       const types = headerValues(rawHeaders, "content-type");
       if (
-        target.op === "receive-pack" &&
-        (types.length !== 1 || types[0] !== RECEIVE_PACK_REQUEST)
+        target.op !== "info-refs" &&
+        (types.length !== 1 || types[0] !== REQUEST_TYPES[target.service])
       )
         return refuse("content-type");
       const ticket = basicPassword(headerValues(rawHeaders, "authorization"));
@@ -1007,19 +1049,36 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
       if (!release) return refuse("busy");
       if (framing.kind === "length" && framing.length > limits.maxBytes)
         return refuse("too-large");
-      void deps.vault
-        .integrationGet(client.userId, "github", { signal: abort.signal })
-        .catch((): IntegrationRecord => ({ ok: false, unavailable: true }))
-        .then((record) => {
-          if (answered || clientClosed) return;
-          const view = githubUserToken(record);
-          if (!view.ok) return refuse(VAULT_REFUSALS[view.problem]);
-          connect(
+      // Rule G inside the client's `git.credential` gate (F5): its vault
+      // calls take no signal, so the slot lasts until the vault answers or
+      // times out, also when this client has gone; only C′'s own sockets
+      // end with the connection. Over the gate's limit: `busy`.
+      void deps.gitCredentials
+        .run(client.id, () =>
+          resolveGitRouteCredential(
+            {
+              vault: deps.vault,
+              githubPersonalTokens: deps.githubPersonalTokens === true,
+              coverage: deps.coverage,
+              githubApiEndpoint: deps.githubApiEndpoint,
+            },
+            client.userId,
             target,
-            head,
-            `Basic ${Buffer.from(`${view.login}:${view.accessToken}`).toString("base64")}`,
-            expect.length === 1,
-          );
+            target.service,
+            abort.signal,
+          ),
+        )
+        .catch((err: unknown): GitRouteCredential =>
+          err instanceof WorkerMethodError && err.code === "git_busy"
+            ? { refusal: "busy" }
+            : { refusal: "vault-unavailable" },
+        )
+        .then((result) => {
+          if (answered || clientClosed) return;
+          if ("refusal" in result) return refuse(result.refusal);
+          credential = result.kind;
+          obs?.credential(result.kind);
+          connect(target, head, result.authorization, expect.length === 1);
         });
     };
 

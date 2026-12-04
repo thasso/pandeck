@@ -38,15 +38,24 @@ import {
   type GitPushRoute,
   type PushAdmission,
 } from "./gitPushRoute.ts";
+import { createGitCredentialGate } from "./gitCredential.ts";
+import type { GithubCoverage } from "./githubCoverage.ts";
+import { encodeGithubPatRecord } from "./githubPat.ts";
 import { GATEWAY_REFUSAL_MARKER } from "./refusals.ts";
 import { edgeTlsFor } from "./x509.ts";
-import type { IntegrationRecord } from "./vaultPort.ts";
+import type { GithubToken, IntegrationRecord } from "./vaultPort.ts";
 
 const OWNER = "castlabs";
 const REPO = "fake-repo";
 const LOGIN = "octo-user";
+const GITHUB_ID = 5150;
+const INSTALLATION_TOKEN = "ghs_" + randomBytes(18).toString("hex");
+const PAT_LOGIN = "octo-pat";
+const PAT_TOKEN = "ghp_" + randomBytes(18).toString("hex");
 const RECEIVE = `/github-git/${OWNER}/${REPO}.git/git-receive-pack`;
 const INFO = `/github-git/${OWNER}/${REPO}.git/info/refs?service=git-receive-pack`;
+const UPLOAD = `/github-git/${OWNER}/${REPO}.git/git-upload-pack`;
+const UPLOAD_INFO = `/github-git/${OWNER}/${REPO}.git/info/refs?service=git-upload-pack`;
 const PACK_TYPE = "application/x-git-receive-pack-request";
 const MIB = 1024 * 1024;
 const CLIENT_A = { id: "c_a", userId: "u_a", label: "a" };
@@ -62,6 +71,7 @@ interface Observed {
   request: number;
   response: number;
   connectMs?: number;
+  credential?: string;
   ended?: string;
 }
 
@@ -70,13 +80,27 @@ interface Edge {
   route: GitPushRoute;
   events: GitPushEvent[];
   observed: Observed[];
-  vaultCalls: { userId: string; signal: AbortSignal | undefined }[];
-  /** The next vault answer; a function answers per call. */
+  vaultCalls: {
+    method: "integrationGet" | "githubToken";
+    integration?: string;
+    userId: string;
+    signal: AbortSignal | undefined;
+  }[];
+  /** The next vault answers; a function answers per call. */
   vault: {
+    /** The user's `github` connection (U). */
     record:
       | IntegrationRecord
       | ((signal?: AbortSignal) => Promise<IntegrationRecord>);
+    /** The `github-pat` record (P); absent by default. */
+    pat: IntegrationRecord;
+    /** `githubToken` (T); a read installation token by default. */
+    token: GithubToken | (() => Promise<GithubToken>);
   };
+  /** C′'s next answer, and every call's access token. */
+  coverage: GithubCoverage;
+  coverageCalls: string[];
+  gate: ReturnType<typeof createGitCredentialGate>;
   admission: PushAdmission;
   duplicate: boolean;
   token: string;
@@ -112,11 +136,13 @@ async function startEdge(
   limits: Partial<GitPushLimits> = {},
   onAccept?: (socket: tls.TLSSocket) => void,
   tickets = createPushTickets(),
+  githubPersonalTokens = false,
 ): Promise<Edge> {
   const token = randomBytes(20).toString("hex");
   const events: GitPushEvent[] = [];
   const observed: Observed[] = [];
   const vaultCalls: Edge["vaultCalls"] = [];
+  const gate = createGitCredentialGate(8);
   const edge = {
     events,
     observed,
@@ -127,21 +153,48 @@ async function startEdge(
         credential: JSON.stringify({
           kind: "github-oauth",
           login: LOGIN,
+          githubUserId: GITHUB_ID,
           accessToken: token,
         }),
       },
+      pat: { ok: false, absent: true },
+      token: { ok: true, token: INSTALLATION_TOKEN, expiresAt: 1 },
     },
+    coverage: "covered",
+    coverageCalls: [],
+    gate,
     admission: admitted(CLIENT_A),
     duplicate: false,
     token,
   } as Partial<Edge> as Edge;
   const route = createGitPushRoute({
     vault: {
-      integrationGet: async (userId, _integration, options) => {
-        vaultCalls.push({ userId, signal: options?.signal });
+      integrationGet: async (userId, integration, options) => {
+        vaultCalls.push({
+          method: "integrationGet",
+          integration,
+          userId,
+          signal: options?.signal,
+        });
+        if (integration === "github-pat") return edge.vault.pat;
         const { record } = edge.vault;
         return typeof record === "function" ? record(options?.signal) : record;
       },
+      githubToken: async (userId, _name, options) => {
+        vaultCalls.push({
+          method: "githubToken",
+          userId,
+          signal: options?.signal,
+        });
+        const answer = edge.vault.token;
+        return typeof answer === "function" ? answer() : answer;
+      },
+    },
+    gitCredentials: gate,
+    githubPersonalTokens,
+    coverage: async (accessToken) => {
+      edge.coverageCalls.push(accessToken);
+      return edge.coverage;
     },
     tickets,
     admit: () => edge.admission,
@@ -155,6 +208,7 @@ async function startEdge(
         countRequest: (n) => (entry.request += n),
         countResponse: (n) => (entry.response += n),
         upstreamConnectMs: (ms) => (entry.connectMs = ms),
+        credential: (kind) => (entry.credential = kind),
         complete: () => (entry.ended ??= "complete"),
         failed: (reason) => (entry.ended ??= reason),
       };
@@ -216,12 +270,14 @@ function postHead(
   ticket: string | undefined,
   framing: "chunked" | number,
   extra: string[] = [],
+  path = RECEIVE,
+  type = PACK_TYPE,
 ): string {
   return [
-    `POST ${RECEIVE} HTTP/1.1`,
+    `POST ${path} HTTP/1.1`,
     "Host: 127.0.0.1:9999",
     "User-Agent: git/2.47.0",
-    `Content-Type: ${PACK_TYPE}`,
+    `Content-Type: ${type}`,
     "Accept: application/x-git-receive-pack-result",
     ...(ticket ? [`Authorization: ${basic(ticket)}`] : []),
     framing === "chunked"
@@ -233,9 +289,13 @@ function postHead(
   ].join("\r\n");
 }
 
-function infoHead(ticket: string | undefined, extra: string[] = []): string {
+function infoHead(
+  ticket: string | undefined,
+  extra: string[] = [],
+  path = INFO,
+): string {
   return [
-    `GET ${INFO} HTTP/1.1`,
+    `GET ${path} HTTP/1.1`,
     "Host: 127.0.0.1:9999",
     ...(ticket ? [`Authorization: ${basic(ticket)}`] : []),
     ...extra,
@@ -772,7 +832,7 @@ test("E-map: an info/refs advertisement passes with only the allowlisted fields 
   );
 });
 
-test("E-vault: each vault refusal has its answer; a client gone during the vault wait aborts it and frees the slot", async () => {
+test("E-vault: each vault refusal has its answer; a client gone during the vault wait frees the route slot, while the gate slot holds until the vault answers", async () => {
   const cases: [
     IntegrationRecord,
     number,
@@ -795,22 +855,63 @@ test("E-vault: each vault refusal has its answer; a client gone during the vault
     assert.equal(upstream.connections.length, 0);
     await edge.close();
   }
+  // Task-1567 V9: the vault read takes no signal (as `git.credential`'s);
+  // its gate slot lasts until the vault answers, after the client is gone.
   const edge = await startEdge();
-  let aborted = false;
-  edge.vault.record = (signal) =>
-    new Promise<IntegrationRecord>((resolve) =>
-      signal?.addEventListener("abort", () => {
-        aborted = true;
-        resolve({ ok: false, unavailable: true });
-      }),
+  const record = edge.vault.record as IntegrationRecord;
+  let release!: () => void;
+  edge.vault.record = (signal) => {
+    assert.equal(signal, undefined, "no abort signal on a vault call");
+    return new Promise<IntegrationRecord>(
+      (resolve) => (release = () => resolve(record)),
     );
+  };
   const client = await connect(edge);
   client.socket.write(postHead(edge.ticket(), "chunked"));
   await until(() => edge.vaultCalls.length === 1 && edge.route.inFlight === 1);
+  assert.equal(edge.gate.size, 1);
   client.reset();
-  await until(() => aborted && edge.route.inFlight === 0);
-  assert.equal(upstream.connections.length, 0);
+  await until(() => edge.route.inFlight === 0);
   assert.equal(edge.observed[0]!.ended, "client-closed");
+  await delay(50);
+  assert.equal(edge.gate.size, 1, "the gate slot holds while the vault works");
+  release();
+  await until(() => edge.gate.size === 0);
+  await delay(50);
+  assert.equal(upstream.connections.length, 0);
+  assert.ok(edge.vaultCalls.every((call) => call.signal === undefined));
+});
+
+test("V9: a full credential gate answers busy 503 without a vault call; the slots are the client's own", async () => {
+  const edge = await startEdge();
+  const held: (() => void)[] = [];
+  const holding = Array.from({ length: 8 }, () =>
+    edge.gate.run(
+      CLIENT_A.id,
+      () => new Promise<void>((resolve) => held.push(resolve)),
+    ),
+  );
+  for (const [path, head] of [
+    ["push", postHead(edge.ticket(), "chunked")],
+    ["fetch", infoHead(edge.ticket(), [], UPLOAD_INFO)],
+  ] as const) {
+    const client = await connect(edge);
+    client.socket.write(head);
+    const reply = await answer(client);
+    assert.equal(reply.status, 503, path);
+    assert.equal(reply.body.toString(), marked("busy"), path);
+  }
+  assert.equal(edge.vaultCalls.length, 0);
+  assert.equal(upstream.connections.length, 0);
+  // Another client's slots are separate.
+  edge.admission = admitted(CLIENT_B);
+  upstream.onConnection = (connection) => connection.send(ADVERTISEMENT);
+  const other = await connect(edge);
+  other.socket.write(infoHead(edge.ticket(CLIENT_B.id)));
+  assert.equal((await answer(other)).status, 200);
+  for (const resolve of held) resolve();
+  await Promise.all(holding);
+  assert.equal(edge.gate.size, 0);
 });
 
 // --- E-bytes ------------------------------------------------------------
@@ -2090,4 +2191,313 @@ test("connections(): counts and socket states only, for J-3", async () => {
     "writableNeedDrain",
   ]);
   await flooding.stop();
+});
+
+// --- Task-1567 V3: fetch and the per-request credential -------------------
+
+const UPLOAD_ADVERTISEMENT = Buffer.from(
+  "HTTP/1.1 200 OK\r\ncontent-type: application/x-git-upload-pack-advertisement\r\ncontent-length: 4\r\n\r\n0000",
+);
+const UPLOAD_TYPE = "application/x-git-upload-pack-request";
+const userAuthorization = (edge: Edge) =>
+  `Basic ${Buffer.from(`${LOGIN}:${edge.token}`).toString("base64")}`;
+const PAT_AUTHORIZATION = `Basic ${Buffer.from(`${PAT_LOGIN}:${PAT_TOKEN}`).toString("base64")}`;
+const INSTALLATION_AUTHORIZATION = `Basic ${Buffer.from(`x-access-token:${INSTALLATION_TOKEN}`).toString("base64")}`;
+const patRecord = (githubUserId = GITHUB_ID): IntegrationRecord => ({
+  ok: true,
+  credential: encodeGithubPatRecord({
+    login: PAT_LOGIN,
+    githubUserId,
+    tokenKind: "classic",
+    token: PAT_TOKEN,
+    addedAt: 1,
+  }),
+});
+/** Every secret a log line or refusal must never hold. */
+const secretsOf = (edge: Edge) => [
+  edge.token,
+  PAT_TOKEN,
+  INSTALLATION_TOKEN,
+  Buffer.from(`${LOGIN}:${edge.token}`).toString("base64"),
+  Buffer.from(`${PAT_LOGIN}:${PAT_TOKEN}`).toString("base64"),
+  Buffer.from(`x-access-token:${INSTALLATION_TOKEN}`).toString("base64"),
+];
+
+/** One request through the route; GitHub answers `response` when asked. */
+async function through(
+  edge: Edge,
+  head: string,
+  response: Buffer | string = ADVERTISEMENT,
+  body?: Buffer,
+) {
+  upstream.onConnection = answerAfterBody(response);
+  const before = upstream.connections.length;
+  const client = await connect(edge);
+  client.socket.write(body ? Buffer.concat([Buffer.from(head), body]) : head);
+  const reply = await answer(client);
+  const opened = upstream.connections.slice(before);
+  const authorization =
+    opened.length === 1
+      ? /^authorization: (.*)$/im.exec(await opened[0]!.head)?.[1]
+      : undefined;
+  return { reply, opened: opened.length, authorization };
+}
+
+test("V3: uncovered push and fetch carry the proven PAT; GitHub sees only that credential", async () => {
+  const edge = await startEdge({}, undefined, undefined, true);
+  edge.vault.pat = patRecord();
+  edge.coverage = "uncovered";
+  for (const [what, head, response] of [
+    ["push info/refs", infoHead(edge.ticket()), ADVERTISEMENT],
+    [
+      "fetch info/refs",
+      infoHead(edge.ticket(), [], UPLOAD_INFO),
+      UPLOAD_ADVERTISEMENT,
+    ],
+  ] as const) {
+    const run = await through(edge, head, response);
+    assert.equal(run.reply.status, 200, what);
+    assert.equal(run.authorization, PAT_AUTHORIZATION, what);
+  }
+  const pack = Buffer.from("0000");
+  const run = await through(
+    edge,
+    postHead(edge.ticket(), pack.length, [], UPLOAD, UPLOAD_TYPE),
+    "HTTP/1.1 200 OK\r\ncontent-type: application/x-git-upload-pack-result\r\ncontent-length: 4\r\n\r\n0008",
+    pack,
+  );
+  assert.equal(run.reply.status, 200);
+  assert.equal(run.authorization, PAT_AUTHORIZATION);
+  assert.ok(upstream.connections.length >= 3);
+  const firstPath = /^(\S+) (\S+)/.exec(
+    await upstream.connections.at(-1)!.head,
+  )!;
+  assert.deepEqual(
+    [firstPath[1], firstPath[2]],
+    ["POST", `/${OWNER}/${REPO}.git/git-upload-pack`],
+  );
+  assert.deepEqual(
+    edge.observed.map((one) => one.credential),
+    ["pat", "pat", "pat"],
+  );
+  assert.deepEqual(edge.coverageCalls, [edge.token, edge.token, edge.token]);
+  assert.equal(
+    edge.vaultCalls.filter((call) => call.method === "githubToken").length,
+    0,
+  );
+});
+
+test("V3: a covered push uses the user's token, a covered fetch a read installation token (switch on or off); never an installation token for push", async () => {
+  for (const switchOn of [true, false]) {
+    const edge = await startEdge({}, undefined, undefined, switchOn);
+    edge.vault.pat = patRecord();
+    edge.coverage = "covered";
+    const push = await through(edge, infoHead(edge.ticket()));
+    assert.equal(push.authorization, userAuthorization(edge));
+    const fetch = await through(
+      edge,
+      infoHead(edge.ticket(), [], UPLOAD_INFO),
+      UPLOAD_ADVERTISEMENT,
+    );
+    assert.equal(fetch.reply.status, 200);
+    assert.equal(fetch.authorization, INSTALLATION_AUTHORIZATION);
+    assert.deepEqual(
+      edge.observed.map((one) => one.credential),
+      ["user", "installation"],
+    );
+    assert.equal(
+      edge.vaultCalls.filter((call) => call.method === "githubToken").length,
+      1,
+      "githubToken only for the fetch",
+    );
+    if (!switchOn) {
+      assert.equal(edge.coverageCalls.length, 0, "switch off: no C′");
+      assert.equal(
+        edge.vaultCalls.filter((call) => call.integration === "github-pat")
+          .length,
+        0,
+        "switch off: no PAT read",
+      );
+    }
+    await edge.close();
+  }
+});
+
+test("V3: C′ unknown and an unproven PAT refuse before any upstream connection; an unknown push uses the user's token", async () => {
+  const cases: [
+    string,
+    (edge: Edge) => void,
+    "push" | "fetch",
+    Parameters<typeof gitPushRefusal>[0] | "user",
+  ][] = [
+    [
+      "fetch, unknown",
+      (edge) => (edge.coverage = "unknown"),
+      "fetch",
+      "coverage-unknown",
+    ],
+    ["push, unknown", (edge) => (edge.coverage = "unknown"), "push", "user"],
+    [
+      "push, another account",
+      (edge) => {
+        edge.coverage = "uncovered";
+        edge.vault.pat = patRecord(GITHUB_ID + 1);
+      },
+      "push",
+      "pat-other-user",
+    ],
+    [
+      "fetch, id-less legacy U",
+      (edge) => {
+        edge.coverage = "uncovered";
+        edge.vault.record = {
+          ok: true,
+          credential: JSON.stringify({
+            kind: "github-oauth",
+            login: LOGIN,
+            accessToken: edge.token,
+          }),
+        };
+      },
+      "fetch",
+      "identity-unproven",
+    ],
+    [
+      "push, U absent with an uncovered PAT",
+      (edge) => {
+        edge.coverage = "uncovered";
+        edge.vault.record = { ok: false, absent: true };
+      },
+      "push",
+      "not-connected",
+    ],
+  ];
+  for (const [what, prepare, service, expected] of cases) {
+    const edge = await startEdge({}, undefined, undefined, true);
+    edge.vault.pat = patRecord();
+    prepare(edge);
+    const run = await through(
+      edge,
+      service === "push"
+        ? infoHead(edge.ticket())
+        : infoHead(edge.ticket(), [], UPLOAD_INFO),
+    );
+    if (expected === "user") {
+      assert.equal(run.authorization, userAuthorization(edge), what);
+    } else {
+      assert.equal(run.reply.status, gitPushRefusal(expected).status, what);
+      assert.equal(run.reply.body.toString(), marked(expected), what);
+      assert.equal(run.opened, 0, `${what}: no upstream`);
+      assert.equal(edge.observed[0]!.refused, `git-push-${expected}`, what);
+      assert.equal(edge.observed[0]!.credential, undefined, what);
+    }
+    await edge.close();
+  }
+});
+
+test("V3: the switch off with an uncovered fetch is `uncovered`, reading neither the PAT nor C′", async () => {
+  const edge = await startEdge();
+  edge.vault.pat = patRecord();
+  edge.vault.token = { ok: false, denied: true };
+  const run = await through(edge, infoHead(edge.ticket(), [], UPLOAD_INFO));
+  assert.equal(run.reply.status, 404);
+  assert.equal(run.reply.body.toString(), marked("uncovered"));
+  assert.equal(run.opened, 0);
+  assert.equal(edge.coverageCalls.length, 0);
+  assert.deepEqual(
+    edge.vaultCalls.map((call) => call.integration ?? call.method),
+    ["github", "githubToken"],
+  );
+});
+
+test("V3: GitHub's 401, 403 and 404 map per credential and per service", async () => {
+  const status = (code: number) =>
+    `HTTP/1.1 ${code} X\r\ncontent-type: text/plain\r\ncontent-length: 4\r\n\r\nnope`;
+  const rows: [
+    string,
+    "user" | "pat" | "installation",
+    "push" | "fetch",
+    number,
+    Parameters<typeof gitPushRefusal>[0],
+  ][] = [
+    ["user 401", "user", "push", 401, "github-refused"],
+    ["user 403 push", "user", "push", 403, "no-push"],
+    ["user 404 push", "user", "push", 404, "not-found"],
+    ["pat 401 push", "pat", "push", 401, "pat-rejected"],
+    ["pat 401 fetch", "pat", "fetch", 401, "pat-rejected"],
+    ["pat 403 push", "pat", "push", 403, "no-push"],
+    ["pat 403 fetch", "pat", "fetch", 403, "no-read"],
+    ["pat 404 fetch", "pat", "fetch", 404, "not-found"],
+    ["installation 401", "installation", "fetch", 401, "upstream"],
+    ["installation 403", "installation", "fetch", 403, "upstream"],
+    ["installation 404", "installation", "fetch", 404, "not-found"],
+  ];
+  for (const [what, credential, service, code, expected] of rows) {
+    const edge = await startEdge({}, undefined, undefined, true);
+    if (credential === "pat") {
+      edge.vault.pat = patRecord();
+      edge.coverage = "uncovered";
+    }
+    const run = await through(
+      edge,
+      service === "push"
+        ? infoHead(edge.ticket())
+        : infoHead(edge.ticket(), [], UPLOAD_INFO),
+      status(code),
+    );
+    assert.equal(run.opened, 1, what);
+    assert.equal(edge.observed[0]!.credential, credential, what);
+    assert.equal(run.reply.status, gitPushRefusal(expected).status, what);
+    assert.equal(run.reply.body.toString(), marked(expected), what);
+    for (const secret of secretsOf(edge))
+      assert.ok(!run.reply.body.toString().includes(secret), what);
+    await edge.close();
+  }
+});
+
+test("V3: an upload-pack POST needs its own request type; an upload-pack info/refs needs the upload-pack advertisement", async () => {
+  const edge = await startEdge();
+  const wrong = await through(
+    edge,
+    postHead(edge.ticket(), 4, [], UPLOAD, PACK_TYPE),
+    undefined,
+    Buffer.from("0000"),
+  );
+  assert.equal(wrong.reply.status, 415);
+  assert.equal(wrong.opened, 0);
+  // GitHub's 200 with the receive-pack type on a fetch is no advertisement.
+  const mismatched = await through(
+    edge,
+    infoHead(edge.ticket(), [], UPLOAD_INFO),
+    ADVERTISEMENT,
+  );
+  assert.equal(mismatched.reply.body.toString(), marked("upstream"));
+  // And the reverse for a push.
+  const reverse = await through(
+    edge,
+    infoHead(edge.ticket()),
+    UPLOAD_ADVERTISEMENT,
+  );
+  assert.equal(reverse.reply.body.toString(), marked("upstream"));
+});
+
+test("V3: no event, observation or refusal holds a credential", async () => {
+  const edge = await startEdge({}, undefined, undefined, true);
+  edge.vault.pat = patRecord();
+  edge.coverage = "uncovered";
+  await through(edge, infoHead(edge.ticket()));
+  edge.coverage = "covered";
+  await through(
+    edge,
+    infoHead(edge.ticket(), [], UPLOAD_INFO),
+    UPLOAD_ADVERTISEMENT,
+  );
+  edge.coverage = "unknown";
+  await through(edge, infoHead(edge.ticket(), [], UPLOAD_INFO));
+  const seen = JSON.stringify({ events: edge.events, observed: edge.observed });
+  for (const secret of secretsOf(edge)) assert.ok(!seen.includes(secret));
+  assert.deepEqual(
+    edge.observed.map((one) => one.credential ?? "none"),
+    ["pat", "installation", "none"],
+  );
 });
