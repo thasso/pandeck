@@ -4,11 +4,11 @@ import type { GithubBranchDeleteApprovalBody } from "@assistant/shared";
 
 vi.mock("../../githubSettings.ts", async (importActual) => ({
   ...(await importActual<typeof import("../../githubSettings.ts")>()),
-  getGithubToolConfig: vi.fn(),
+  githubWriteConfigFor: vi.fn(),
   getGithubDefaultOwner: vi.fn(() => ""),
 }));
 
-const { getGithubToolConfig } = await import("../../githubSettings.ts");
+const { githubWriteConfigFor } = await import("../../githubSettings.ts");
 // Importing the tools module also registers the "githubBranchDelete" executor.
 const { githubRerunActionsRunTool, githubDeleteBranchTool } =
   await import("./githubRepoWriteTools.ts");
@@ -68,7 +68,7 @@ const runJson = (status: string, conclusion: string | null) => () =>
   });
 
 beforeEach(() => {
-  vi.mocked(getGithubToolConfig).mockReturnValue(config);
+  vi.mocked(githubWriteConfigFor).mockReturnValue(config);
   setApprovalBroadcastForTests(() => {});
 });
 afterEach(() => {

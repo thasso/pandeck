@@ -3685,20 +3685,21 @@ function Context7Section({
 }
 
 /**
- * Client mode: which repositories' pull-request work uses the gateway's GitHub
- * connection rather than the token (Task-1448), that the GitHub read tools use
- * it for any repository (Task-1449), or that GitHub is not connected there.
+ * Client mode: which repositories' pull-request work and GitHub writes use the
+ * gateway's GitHub connection rather than the token (Task-1448, Task-1450),
+ * that the GitHub read tools use it for any repository (Task-1449), or that
+ * GitHub is not connected there.
  */
 function githubGatewayCoverageSentence(
   coverage: GithubGatewayCoverage[],
 ): string {
-  // Task-1566: in client mode the personal access token stored on the gateway
-  // serves pull-request work where the App does not and unscoped ticket
-  // search, once the gateway is updated for it; until then the token below
-  // serves that work too. The token below always serves the write tools,
-  // container pulls and package pulls.
+  // Task-1566, Task-1450: in client mode the personal access token stored on
+  // the gateway serves the write tools and pull-request work where the App
+  // does not, and unscoped ticket search, once the gateway is updated for it;
+  // until then the token below serves that work too. The token below always
+  // serves container pulls and package pulls.
   const rest =
-    "pull-request work on other repositories and unscoped ticket search use the personal access token stored on the gateway's page, or, on a gateway that has not been updated for it, the token below; the token below always serves the GitHub write tools, container pulls and package pulls.";
+    "the GitHub write tools, pull-request work on other repositories and unscoped ticket search use the personal access token stored on the gateway's page, or, on a gateway that has not been updated for it, the token below; the token below always serves container pulls and package pulls.";
   if (coverage.length === 0)
     return `GitHub is not connected at the gateway; ${rest}`;
   const owners = coverage.map(({ owner, repositories }) =>
@@ -3710,7 +3711,7 @@ function githubGatewayCoverageSentence(
     owners.length === 1
       ? owners[0]
       : `${owners.slice(0, -1).join(", ")} and ${owners.at(-1)}`;
-  return `Pull requests, merges, CI watches, ref checks and ticket search for ${scope} use the gateway's GitHub connection, as do the GitHub read tools for any repository; ${rest}`;
+  return `Pull requests, merges, CI watches, ref checks, ticket search and the GitHub write tools for ${scope} use the gateway's GitHub connection, as do the GitHub read tools for any repository; ${rest}`;
 }
 
 function GithubSection({

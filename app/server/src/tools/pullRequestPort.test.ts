@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import {
-  getGithubToolConfig,
+  githubWriteConfigFor,
   getGithubDefaultOwner,
 } from "../githubSettings.ts";
 import {
@@ -27,7 +27,7 @@ import {
 
 vi.mock("../githubSettings.ts", async (importActual) => ({
   ...(await importActual<typeof import("../githubSettings.ts")>()),
-  getGithubToolConfig: vi.fn(),
+  githubWriteConfigFor: vi.fn(),
   getGithubDefaultOwner: vi.fn(() => "acme"),
 }));
 vi.mock("../forgejoSettings.ts", async (importActual) => ({
@@ -74,7 +74,7 @@ const cases = [
 ] as const;
 
 beforeEach(() => {
-  vi.mocked(getGithubToolConfig).mockReturnValue({
+  vi.mocked(githubWriteConfigFor).mockReturnValue({
     token: "gh-old",
     apiBaseUrl: "https://api.github.com",
   });
@@ -130,7 +130,7 @@ for (const entry of cases) {
           ? getGithubDefaultOwner
           : getForgejoDefaultOwner,
       ).toHaveBeenCalled();
-      vi.mocked(getGithubToolConfig).mockReturnValue({
+      vi.mocked(githubWriteConfigFor).mockReturnValue({
         token: "gh-new",
         apiBaseUrl: "https://new-api.example.invalid",
       });

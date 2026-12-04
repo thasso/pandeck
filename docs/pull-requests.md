@@ -377,7 +377,8 @@ managed delivery targets, worktree hosting, `github_watch_pull_request_checks`,
 `github_get_ref_checks` (its ref resolved to a commit on every read, Task-1449),
 and the Task inspector's linked GitHub issues and ticket search. The one-shot
 GitHub read tools run on the gateway edge for every repository instead
-(`docs/github.md`, "Client mode"); the GitHub write tools keep the PAT. Through
+(`docs/github.md`, "Client mode"); the GitHub write tools follow this routing
+(`docs/github.md`, "Write tools in client mode", Task-1450). Through
 `github.api` only `api.github.com` is reached and no redirect is followed, so a
 covered repository's remote must name its current name. Every write there is the
 user's own, the merge's REST ref delete and the close's GraphQL `updateRefs`
@@ -1947,9 +1948,13 @@ newest submitted reviews, oldest first within the retained window, up to
 `github:comment`, so an existing or inherited comment grant covers them. The
 executor checks the thread's repository and PR by node id before calling GraphQL
 `resolveReviewThread` or `unresolveReviewThread`. A thread already in the
-requested state is a read-only success. The approval card shows the PR, thread
-id and requested action; the tool does not claim completion before the approval
-outcome.
+requested state is a read-only success. The three GraphQL documents (the
+thread's ownership read and the two mutations) live in the import-free
+`githubGraphqlDocuments.ts`, shared with the gateway, whose `github.api`
+allowlist admits exactly those texts (`docs/workers.md`, "GitHub API
+forwarding"); in client mode the executor sends them through the gateway. The
+approval card shows the PR, thread id and requested action; the tool does not
+claim completion before the approval outcome.
 
 Forgejo's API v1 exposes review comments and their resolver but no operation to
 resolve or reopen conversations, so there is no equivalent Forgejo write tool.

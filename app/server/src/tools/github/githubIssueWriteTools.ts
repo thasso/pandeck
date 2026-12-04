@@ -7,9 +7,8 @@
  * user approves.
  */
 import { defineAgentTool } from "../../mcp/tool.ts";
-import { getGithubToolConfig } from "../../githubSettings.ts";
+import { githubWriteConfigFor } from "../../githubSettings.ts";
 import {
-  githubPaginate,
   githubRequest,
   readIssueText,
   resolveAuthenticatedLogin,
@@ -81,8 +80,20 @@ function missing(
   return (requested ?? []).filter((name) => !present.has(name.toLowerCase()));
 }
 
-/** Enough for any real repository's label set; the check only warns. */
-const MAX_REPO_LABELS = 500;
+const LABEL_PAGE_SIZE = 100;
+/** 500 labels, enough for any real repository's set; the check only warns. */
+const MAX_LABEL_PAGES = 5;
+
+/** The longest label name the gateway forwards in a remove-label path. */
+const MAX_LABEL_CHARS = 256;
+
+/** Whether `name` holds a C0 control character or DEL. */
+function hasControlChar(name: string): boolean {
+  return [...name].some((ch) => {
+    const code = ch.charCodeAt(0);
+    return code <= 0x1f || code === 0x7f;
+  });
+}
 
 /** Trimmed, de-duplicated case-insensitively (GitHub label names are). */
 function cleanLabels(values: readonly string[] | undefined): string[] {
@@ -106,14 +117,24 @@ async function resolveLabels(
   signal: AbortSignal | undefined,
 ): Promise<{ labels: string[]; missing: string[] }> {
   if (!requested.length) return { labels: [], missing: [] };
-  const { items } = await githubPaginate<{ name?: string }>(
-    config,
-    `${repoPath}/labels`,
-    {
-      maxItems: MAX_REPO_LABELS,
-      ...(signal !== undefined ? { signal } : {}),
-    },
-  );
+  // Explicit pages on the repository's own path, not GitHub's `Link`: that
+  // may name `/repositories/{id}/labels`, which the gateway does not forward
+  // (Task-1450). A short page is the last; a missing `Link` alone is not.
+  const items: Array<{ name?: string }> = [];
+  for (let page = 1; page <= MAX_LABEL_PAGES; page++) {
+    const res = await githubRequest<Array<{ name?: string }>>(
+      config,
+      "GET",
+      `${repoPath}/labels`,
+      {
+        query: { per_page: LABEL_PAGE_SIZE, page },
+        ...(signal !== undefined ? { signal } : {}),
+      },
+    );
+    const batch = Array.isArray(res.data) ? res.data : [];
+    items.push(...batch);
+    if (batch.length < LABEL_PAGE_SIZE) break;
+  }
   const known = new Map(
     items
       .map((item) => item.name)
@@ -212,8 +233,8 @@ export const githubMutateIssueTool = defineAgentTool<MutateIssueParams>({
     },
   },
   async execute(params, ctx) {
-    const config = getGithubToolConfig();
     const { owner, repo } = resolveRepo(params.repo);
+    const config = githubWriteConfigFor(owner, repo);
     const repoName = `${owner}/${repo}`;
     const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
     const operation = params.operation;
@@ -274,6 +295,15 @@ export const githubMutateIssueTool = defineAgentTool<MutateIssueParams>({
       if (unaddressable.length)
         throw new Error(
           `Cannot remove label ${unaddressable.map((name) => `'${name}'`).join(", ")}: GitHub's remove-label URL cannot address a name of only dots. Remove it in the GitHub UI.`,
+        );
+      // The gateway forwards no such name (Task-1450): refused here, before a
+      // card whose earlier steps would land and this one fail.
+      const unforwardable = removeLabels.filter(
+        (name) => [...name].length > MAX_LABEL_CHARS || hasControlChar(name),
+      );
+      if (unforwardable.length)
+        throw new Error(
+          `Cannot remove label ${unforwardable.map((name) => JSON.stringify(name)).join(", ")}: a label to remove must have at most ${MAX_LABEL_CHARS} characters and no control characters.`,
         );
       if (removeLabels.length) body.removeLabels = removeLabels;
       if (operation === "edit") {
@@ -407,8 +437,8 @@ registerApprovalExecutor("githubIssue", {
 });
 
 async function executeApprovedIssueWrite(b: GithubIssueApprovalBody) {
-  const config = getGithubToolConfig();
   const [owner, repoName] = b.repo.split("/");
+  const config = githubWriteConfigFor(owner!, repoName!);
   const repoPath = `/repos/${encodeURIComponent(owner!)}/${encodeURIComponent(repoName!)}`;
   const webUrl = (number: number) =>
     `https://github.com/${b.repo}/issues/${number}`;

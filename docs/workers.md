@@ -4563,6 +4563,17 @@ eleven GitHub read tools (Task-1449, below), and one Jira write tool,
   fields (aliases included) only `repository` and `viewer`, at most 64 KiB and
   at most 64 variables.
 
+  Pandeck's GitHub write tools (Task-1450, `docs/github.md`, "Write tools in
+  client mode") send their proposal reads and approved writes through this
+  method on the repository's route; `user.get` is their `@me`, sent on every
+  proposal and accepted only when GitHub's login equals the answer's `login`.
+  The approval card lives in Pandeck: the edge forwards an allowlisted request
+  from an enrolled client without knowing whether a card approved it, as it does
+  for the pull-request flows and `tools.apply`. `github.api` is a client-link
+  method, not a tool, and the edge's tools add no GitHub write: `/mcp` and
+  `tools.list` list none, and calling `github_mutate_issue` there answers "No
+  such tool." before any vault read or GitHub request.
+
   Bounds: 8 calls per client and 32 per edge hold a slot (else `github_busy`),
   each from its start until its answer has drained to the client or was
   discarded, so a client that stops reading holds at most 8 answers (32 × 16 MiB

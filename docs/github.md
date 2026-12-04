@@ -36,10 +36,63 @@ on a repository the gateway's GitHub App covers they go through the gateway's
 `github.api` forwarder (`docs/pull-requests.md`) with the user's connection; on
 any other, with an edge of `gateway-client/1.7`, through the same forwarder with
 the personal access token stored on the gateway page (below). Pull-request work
-on uncovered repositories and unscoped ticket search go the same way. The
-Settings token (`github.token`) then serves only the GitHub write tools,
+on uncovered repositories, unscoped ticket search and the GitHub write tools
+(below) go the same way. The Settings token (`github.token`) then serves only
 container pulls and package pulls; with an edge older than `gateway-client/1.7`
 it still serves the uncovered work too. Git never uses it.
+
+### Write tools in client mode
+
+The GitHub write tools
+(`github_{create,edit,ready,review,comment,assign,close}_pull_request`,
+`github_resolve_review_thread`, `github_mutate_issue`, `github_delete_branch`
+and `github_rerun_actions_run`) stay in Pandeck with their cards, grants and
+texts unchanged (Task-1450). Their requests take the pull-request work's route
+per repository (`githubWriteConfigFor`, the `githubConfigForRepo` choice), the
+proposal's reads and the executor's writes alike:
+
+- **Server mode:** the Settings token, as before.
+- **Client mode, an edge with `gateway-client/1.7` or newer:** a repository the
+  gateway's GitHub App covers writes as the user's GitHub connection; any other
+  through the token stored on the gateway page, under its identity proof
+  (above). The Settings token is not used. Before the first connect after a
+  start, and while GitHub is not connected at the gateway, every repository
+  takes the gateway's token route. While the link is down, the call fails with
+  the gateway's text; it never falls back to the Settings token.
+- **Client mode, an older edge:** a covered repository still writes as the
+  connection; any other uses the Settings token.
+- **Settings → GitHub off** refuses the tools in every mode, before any request.
+
+`@me` resolves on every proposal through `GET /user` on the same route, never
+cached, and only when GitHub's login equals the login the gateway reports for
+that answer; otherwise the tool answers that it could not resolve `@me`. So
+`@me` names the account that will write. An edge that does not yet forward a
+request a tool needs refuses it with "The gateway does not forward this GitHub
+request." before anything is written: on such an edge, creating, editing,
+commenting on, readying and closing a pull request (without deleting its branch)
+and commenting on an issue work; labels, assignees, reviews, review requests,
+replies, thread resolution, issue create and edit, branch deletes, re-runs and
+`@me` do not.
+
+The card carries no route: it holds the same operation on either route, and the
+executor picks the route when it runs. A card proposed on one route and approved
+after the route changed (the gateway's GitHub connection added or removed, the
+edge updated) writes as the route's account at execution. The Settings token's
+account and the gateway's are not proven to be the same GitHub user.
+
+**Trust.** The user decides each card in Pandeck; the edge never sees the card.
+It authenticates the client's enrolled identity and forwards that client's
+allowlisted `github.api` requests (`docs/workers.md`, "GitHub API forwarding"),
+the same trust the pull-request flows and the Jira and Confluence `tools.apply`
+writes have. A process that can reach the client's link can therefore send an
+allowlisted write without a card and without the executors' checks (default
+branch and protection, the job belonging to the run, ignored edits, thread
+membership); the allowlist, GitHub's own permissions and rulesets, and the
+edge's per-call log still apply. On a box whose Settings token is the same
+account and reaches the same repositories, that adds nothing the token did not
+already allow; on a box without one, it adds the write tools' operations.
+Edge-side approval is follow-up work (Task-1551). The edge's `/mcp` has no
+GitHub write tool, so an agent calling it directly cannot write to GitHub there.
 
 ### The personal access token on the gateway
 
@@ -58,23 +111,24 @@ to the same repositories:
   GitHub answers 404 or 401, the read uses the token. The searches,
   `github_list_repositories` and `github_org_activity` use the token whenever
   one is stored. With no connection at all, every read uses the token.
-- **Pull-request work** (`github.api`) decides by the App's coverage instead: a
-  repository the App covers uses the connection, any other the token, without
-  asking GitHub first.
+- **Pull-request work and the write tools** (`github.api`) decide by the App's
+  coverage instead: a repository the App covers uses the connection, any other
+  the token, without asking GitHub first.
 - **Git** (clone, fetch, push through the edge's git route) uses the token only
   for a repository the edge has found the App does not cover ("Git through the
   gateway" below).
 - **When it is not used:** the token belongs to a different GitHub account than
   the connection, the connection needs reconnecting, or the vault cannot read
   it. A call the token would serve (a search, `github_list_repositories`,
-  `github_org_activity`, pull-request work on an uncovered repository, or a
-  repository-scoped read the connection cannot see) then fails with a text that
-  says what to do (replace or remove the token, reconnect, try again); it does
-  not fall back to the connection. A repository-scoped read of a repository the
-  connection sees keeps using the connection, except while the connection needs
-  reconnecting, which stops every read until it is reconnected or the GitHub
-  connection is removed on the gateway's page. The token stays stored: removing
-  the token does not repair the connection.
+  `github_org_activity`, pull-request work or a write tool's request on an
+  uncovered repository, or a repository-scoped read the connection cannot see)
+  then fails with a text that says what to do (replace or remove the token,
+  reconnect, try again); it does not fall back to the connection. A
+  repository-scoped read of a repository the connection sees keeps using the
+  connection, except while the connection needs reconnecting, which stops every
+  read until it is reconnected or the GitHub connection is removed on the
+  gateway's page. The token stays stored: removing the token does not repair the
+  connection.
 
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against

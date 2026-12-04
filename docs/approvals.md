@@ -72,6 +72,16 @@ checks each response: an ignored edit step fails the card and names the steps
 that landed, and a create that lost labels or assignees stays executed with a
 warning, because the issue exists.
 
+In gateway client mode the GitHub cards are the same cards (Task-1450): the
+proposal's reads and the executor's writes go through the gateway's `github.api`
+forwarder per repository (`docs/github.md`, "Write tools in client mode"), with
+the user's GitHub connection or the token stored on the gateway page added on
+the edge. The card records no `context.via`; the executor picks the route when
+it runs. `github_rerun_actions_run` stays card-free. An edge that does not
+forward a request a card needs fails it with "The gateway does not forward this
+GitHub request." at proposal, or at execution before that request; an executor
+that had already landed steps names them, as for any partial failure.
+
 A card may record the route it was prepared for in its server-only context
 (`context.via`, Task-1463). An executor lists the routes it applies in `routes`;
 at the start of a resolution, before `prepare` or `execute` runs and whether a

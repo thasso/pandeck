@@ -9,7 +9,7 @@
  * `githubTools.ts`.
  */
 import { defineAgentTool } from "../../mcp/tool.ts";
-import { getGithubToolConfig } from "../../githubSettings.ts";
+import { githubWriteConfigFor } from "../../githubSettings.ts";
 import { resolveAuthenticatedLogin } from "../../githubClient.ts";
 import {
   approvalCardReference,
@@ -123,8 +123,8 @@ export const githubCreatePullRequestTool =
       },
     },
     async execute(params, ctx) {
-      getGithubToolConfig();
       const { owner, repo } = resolveRepo(params.repo);
+      githubWriteConfigFor(owner, repo);
       const title = params.title.trim();
       const head = params.head.trim();
       const base = params.base.trim();
@@ -189,8 +189,8 @@ export const githubEditPullRequestTool = defineAgentTool<EditPullRequestParams>(
       },
     },
     async execute(params, ctx) {
-      const config = getGithubToolConfig();
       const { owner, repo } = resolveRepo(params.repo);
+      const config = githubWriteConfigFor(owner, repo);
       if (!Number.isInteger(params.number) || params.number < 1)
         throw new Error("number must be a valid pull-request number.");
       const edit = pullRequestEdit(params);
@@ -253,8 +253,8 @@ export const githubReadyPullRequestTool =
       },
     },
     async execute(params, ctx) {
-      getGithubToolConfig();
       const { owner, repo } = resolveRepo(params.repo);
+      githubWriteConfigFor(owner, repo);
       if (!Number.isInteger(params.number) || params.number < 1)
         throw new Error("number must be a valid pull-request number.");
       const body: GithubPullRequestApprovalBody = {
@@ -338,8 +338,8 @@ export const githubReviewPullRequestTool =
       },
     },
     async execute(params, ctx) {
-      getGithubToolConfig();
       const { owner, repo } = resolveRepo(params.repo);
+      githubWriteConfigFor(owner, repo);
       if (!Number.isFinite(params.number) || params.number < 1)
         throw new Error("number must be a valid pull-request number.");
       const pullNumber = Math.trunc(params.number);
@@ -406,8 +406,8 @@ export const githubCommentPullRequestTool =
       },
     },
     async execute(params, ctx) {
-      getGithubToolConfig();
       const { owner, repo } = resolveRepo(params.repo);
+      githubWriteConfigFor(owner, repo);
       if (!Number.isFinite(params.number) || params.number < 1)
         throw new Error("number must be a valid pull-request number.");
       const pullNumber = Math.trunc(params.number);
@@ -478,8 +478,8 @@ export const githubResolveReviewThreadTool =
       },
     },
     async execute(params, ctx) {
-      getGithubToolConfig();
       const { owner, repo } = resolveRepo(params.repo);
+      githubWriteConfigFor(owner, repo);
       if (!Number.isSafeInteger(params.number) || params.number < 1)
         throw new Error("number must be a valid pull-request number.");
       if (typeof params.threadId !== "string" || !params.threadId.trim())
@@ -653,8 +653,8 @@ export const githubAssignPullRequestTool =
       },
     },
     async execute(params, ctx) {
-      const config = getGithubToolConfig();
       const { owner, repo } = resolveRepo(params.repo);
+      const config = githubWriteConfigFor(owner, repo);
       if (!Number.isFinite(params.number) || params.number < 1)
         throw new Error("number must be a valid pull-request number.");
       const pullNumber = Math.trunc(params.number);
@@ -749,11 +749,11 @@ export const githubClosePullRequestTool =
       },
     },
     async execute(params, ctx) {
-      getGithubToolConfig();
       const { owner, repo } = resolveRepo(params.repo);
       const provider = hostingProviderFor(
         { service: "github", owner, repo },
         ctx.signal,
+        githubWriteConfigFor(owner, repo),
       );
       const fields = await pullRequestCloseProposal(provider, params);
       const body: GithubPullRequestApprovalBody = {
@@ -809,11 +809,11 @@ registerApprovalExecutor("githubPullRequest", {
 
 async function executeApprovedWrite(b: GithubPullRequestApprovalBody) {
   const [owner, repoName] = b.repo.split("/");
-  const provider = hostingProviderFor({
-    service: "github",
-    owner: owner!,
-    repo: repoName!,
-  });
+  const provider = hostingProviderFor(
+    { service: "github", owner: owner!, repo: repoName! },
+    undefined,
+    githubWriteConfigFor(owner!, repoName!),
+  );
 
   if (b.operation === "create") {
     const created = await provider.createPullRequest({

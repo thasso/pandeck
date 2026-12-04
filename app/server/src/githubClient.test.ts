@@ -4,6 +4,7 @@ import {
   githubPrincipal,
   githubRateLimit,
   githubRequest,
+  resolveAuthenticatedLogin,
   type GithubGatewayConfig,
   type GithubGatewayRequest,
   type GithubGatewayTransport,
@@ -385,4 +386,94 @@ test("the rate map and ETag cache are keyed by principal: a gateway login never 
   expect(
     (init.headers as Record<string, string>)["If-None-Match"],
   ).toBeUndefined();
+});
+
+/* ----------------------- gateway `@me` (Task-1450 §1) ----------------------- */
+
+test("gateway @me: GET /user through the transport, on first use with no prior answer, never conditional and never direct", async () => {
+  const fetchMock = vi.fn(async () => {
+    throw new Error("direct fetch");
+  });
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  const gw = gateway(() => ({ status: 200, body: { login: "Octo-User" } }));
+  expect(gw.config.gateway.login).toBeNull();
+  expect(await resolveAuthenticatedLogin(gw.config)).toBe("Octo-User");
+  expect(
+    gw.sent.map((r) => [r.method, r.path, r.query, r.ifNoneMatch]),
+  ).toEqual([["GET", "/user", {}, undefined]]);
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+test("gateway @me is never cached: a login changed between two calls is the new one", async () => {
+  let who = "octo-user";
+  const gw = gateway(() => ({
+    status: 200,
+    body: { login: who },
+    headers: { etag: '"u1"' },
+    login: who,
+  }));
+  expect(await resolveAuthenticatedLogin(gw.config)).toBe("octo-user");
+  who = "other-user";
+  expect(await resolveAuthenticatedLogin(gw.config)).toBe("other-user");
+  expect(gw.sent).toHaveLength(2);
+  expect(gw.sent.every((r) => r.ifNoneMatch === undefined)).toBe(true);
+});
+
+test("gateway @me: a body login other than the answer's, a missing one, a non-2xx status, a broken body or a refusal is null", async () => {
+  const cases: Array<() => { status: number; body?: unknown; login?: string }> =
+    [
+      () => ({ status: 200, body: { login: "someone-else" } }),
+      () => ({ status: 200, body: {} }),
+      () => ({ status: 200, body: { login: 7 } }),
+      () => ({ status: 401, body: { login: "octo-user" } }),
+      () => ({ status: 304 }),
+    ];
+  for (const reply of cases)
+    expect(await resolveAuthenticatedLogin(gateway(reply).config)).toBeNull();
+  const broken: GithubGatewayConfig = {
+    apiBaseUrl: "https://api.github.com",
+    gateway: {
+      login: null,
+      send: async () => ({
+        status: 200,
+        headers: {},
+        body: "not json",
+        login: "octo-user",
+      }),
+    },
+  };
+  expect(await resolveAuthenticatedLogin(broken)).toBeNull();
+  const refused: GithubGatewayConfig = {
+    apiBaseUrl: "https://api.github.com",
+    gateway: {
+      login: null,
+      send: async () => {
+        throw new Error("The gateway does not forward this GitHub request.");
+      },
+    },
+  };
+  expect(await resolveAuthenticatedLogin(refused)).toBeNull();
+});
+
+test("gateway @me sends with the PAT route's credential through its own transport", async () => {
+  const seen: GithubGatewayRequest[] = [];
+  const pat: GithubGatewayConfig = {
+    apiBaseUrl: "https://api.github.com",
+    credential: "pat",
+    gateway: {
+      login: null,
+      send: async (request) => {
+        // As `remoteGithub.ts`'s PAT transport adds it.
+        seen.push({ ...request, credential: "pat" });
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({ login: "octo-pat" }),
+          login: "octo-pat",
+        };
+      },
+    },
+  };
+  expect(await resolveAuthenticatedLogin(pat)).toBe("octo-pat");
+  expect(seen.map((r) => [r.path, r.credential])).toEqual([["/user", "pat"]]);
 });
