@@ -41,6 +41,7 @@ export function ListGroupSection({
   sticky = true,
   compact = false,
   card = false,
+  collapsible = true,
   children,
 }: {
   /** Stable per group: keys the remembered open state and the heading id. */
@@ -74,6 +75,12 @@ export function ListGroupSection({
    * still pins against the page.
    */
   card?: boolean;
+  /**
+   * Off for a band that only labels its rows (a picker's groups): always open,
+   * no chevron or toggle, no remembered state — so what is focusable and what
+   * arrow keys walk is exactly what is on screen.
+   */
+  collapsible?: boolean;
   children: ReactNode;
 }) {
   const [storedOpen, setStoredOpen] = useSessionStorageState(
@@ -81,18 +88,34 @@ export function ListGroupSection({
     defaultOpen,
     decodeBoolean,
   );
-  const open = controlledOpen ?? storedOpen;
+  const open = !collapsible || (controlledOpen ?? storedOpen);
   const setOpen = useCallback(
     (next: boolean) => {
+      if (!collapsible) return;
       if (controlledOpen === undefined) setStoredOpen(next);
       onOpenChange?.(next);
     },
-    [controlledOpen, setStoredOpen, onOpenChange],
+    [collapsible, controlledOpen, setStoredOpen, onOpenChange],
   );
   useEffect(() => {
     if (containsSelected) setOpen(true);
   }, [containsSelected, setOpen]);
   const headingId = `list-group-${id}`;
+  const bandClass = `flex min-w-0 flex-1 items-center gap-2 self-stretch px-2 text-left ${compact ? "py-0.5 text-xs" : "py-1.5 text-sm"} ${emphasis ? "font-bold" : compact ? "font-medium" : "font-semibold"}`;
+  const band = (
+    <>
+      {icon}
+      <span className="min-w-0 flex-1 truncate">
+        {title}
+        {detail}
+      </span>
+      {count !== undefined ? (
+        <span className="shrink-0 font-normal opacity-70 tabular-nums">
+          {count}
+        </span>
+      ) : null}
+    </>
+  );
   return (
     <Collapsible
       open={open}
@@ -104,27 +127,20 @@ export function ListGroupSection({
         id={headingId}
         // The hover covers the WHOLE band, actions included: it is one
         // row, whichever part of it the pointer is over.
-        className={`${sticky ? "sticky top-0 z-10" : ""} flex min-w-0 items-center ${card ? "" : "border-b border-border/60"} group-header-surface text-foreground transition-colors hover:bg-accent hover:bg-none hover:text-accent-foreground ${compact ? "min-h-6" : "min-h-8"}`}
+        className={`${sticky ? "sticky top-0 z-10" : ""} flex min-w-0 items-center ${card ? "" : "border-b border-border/60"} group-header-surface text-foreground ${collapsible ? "transition-colors hover:bg-accent hover:bg-none hover:text-accent-foreground" : ""} ${compact ? "min-h-6" : "min-h-8"}`}
       >
-        <CollapsibleTrigger
-          className={`flex min-w-0 flex-1 items-center gap-2 self-stretch px-2 text-left ${compact ? "py-0.5 text-xs" : "py-1.5 text-sm"} ${emphasis ? "font-bold" : compact ? "font-medium" : "font-semibold"}`}
-        >
-          <ChevronRight
-            size={12}
-            aria-hidden
-            className={`shrink-0 opacity-70 transition-transform ${open ? "rotate-90" : ""}`}
-          />
-          {icon}
-          <span className="min-w-0 flex-1 truncate">
-            {title}
-            {detail}
-          </span>
-          {count !== undefined ? (
-            <span className="shrink-0 font-normal opacity-70 tabular-nums">
-              {count}
-            </span>
-          ) : null}
-        </CollapsibleTrigger>
+        {collapsible ? (
+          <CollapsibleTrigger className={bandClass}>
+            <ChevronRight
+              size={12}
+              aria-hidden
+              className={`shrink-0 opacity-70 transition-transform ${open ? "rotate-90" : ""}`}
+            />
+            {band}
+          </CollapsibleTrigger>
+        ) : (
+          <div className={bandClass}>{band}</div>
+        )}
         {actions ? (
           <span
             className={`flex shrink-0 items-center gap-1 pr-1.5 font-normal ${compact ? "text-xs" : "text-sm"}`}

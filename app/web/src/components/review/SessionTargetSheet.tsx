@@ -47,6 +47,9 @@ export type SendCommentsTarget =
   /** `additionalPrompt` is the caller's opt-in extra instruction for that session. */
   | { kind: "existing"; sessionId: string; additionalPrompt?: string };
 
+/** What an awaited Send answered: the sheet closes on ok, else shows `error`. */
+export type SessionSendResult = { ok: true } | { ok: false; error: string };
+
 /** A session offered first, with why. Order is the caller's. */
 export interface SuggestedSessionTarget {
   sessionId: string;
@@ -115,8 +118,15 @@ export function SessionTargetSheet({
   onRequestArchived?: (() => void) | undefined;
   onClose: () => void;
   onNew: () => void;
-  /** Deliver to an existing session now, or after its running turn. */
-  onSend: (sessionId: string, message: string) => void;
+  /**
+   * Deliver to an existing session now, or after its running turn. A promise
+   * keeps the sheet open and busy until it answers: ok closes it, a failure
+   * stays with its error and everything the reader set, ready to retry.
+   */
+  onSend: (
+    sessionId: string,
+    message: string,
+  ) => void | Promise<SessionSendResult>;
   /** Open the session with the comments in its composer, when possible. */
   onMoveToComposer?: (sessionId: string) => void;
   /** The route's own action, kept reachable while comments are pending. */
@@ -149,6 +159,12 @@ export function SessionTargetSheet({
     setPicked(id);
   };
   const listRef = useRef<HTMLDivElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  // Nothing closes the sheet under a send in flight: its answer decides.
+  const close = () => {
+    if (!busy) onClose();
+  };
 
   const { picks, recent, hiddenByScope } = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -220,8 +236,13 @@ export function SessionTargetSheet({
     tabIndex: focusable === id ? 0 : -1,
     rowProps: { "data-target-id": id },
     active: selected === id,
-    onOpen: () => choose(id),
-    onFocusSibling: (delta: 1 | -1) => pickSibling(id, delta),
+    ...(busy ? { "aria-disabled": true } : {}),
+    onOpen: () => {
+      if (!busy) choose(id);
+    },
+    onFocusSibling: (delta: 1 | -1) => {
+      if (!busy) pickSibling(id, delta);
+    },
   });
 
   const chooseScope = (next: Scope) => {
@@ -247,6 +268,26 @@ export function SessionTargetSheet({
     run();
     onClose();
   };
+  const send = (sessionId: string) => {
+    const answer = onSend(sessionId, message.trim());
+    if (!answer) {
+      onClose();
+      return;
+    }
+    setBusy(true);
+    setSendError(null);
+    void answer.then(
+      (result) => {
+        setBusy(false);
+        if (result.ok) onClose();
+        else setSendError(result.error);
+      },
+      (err: unknown) => {
+        setBusy(false);
+        setSendError(err instanceof Error ? err.message : String(err));
+      },
+    );
+  };
 
   const label = `${count} comment${count === 1 ? "" : "s"}`;
 
@@ -266,6 +307,7 @@ export function SessionTargetSheet({
           </InputGroupAddon>
           <InputGroupInput
             autoFocus={!mobile}
+            disabled={busy}
             value={query}
             onChange={(event) => {
               touched();
@@ -279,6 +321,7 @@ export function SessionTargetSheet({
           variant="outline"
           spacing={0}
           aria-label="Which sessions"
+          disabled={busy}
           value={[scope]}
           onValueChange={(next) => {
             const value = next[0] as Scope | undefined;
@@ -302,12 +345,15 @@ export function SessionTargetSheet({
       >
         <ListGroupSection
           id="send-sheet-suggested"
+          collapsible={false}
           title="Suggested"
           icon={<Sparkles size={14} className="shrink-0" aria-hidden />}
         >
           <ListRow
             {...radio(NEW)}
-            onDoubleClick={() => done(onNew)}
+            onDoubleClick={() => {
+              if (!busy) done(onNew);
+            }}
             leading={<Plus />}
             title="New session"
             details={newDetail}
@@ -318,6 +364,7 @@ export function SessionTargetSheet({
         {recentShown.length > 0 ? (
           <ListGroupSection
             id="send-sheet-recent"
+            collapsible={false}
             title="Other sessions"
             icon={<MessagesSquare size={14} className="shrink-0" aria-hidden />}
             count={recent.length}
@@ -377,6 +424,7 @@ export function SessionTargetSheet({
       {selected !== NEW ? (
         <Textarea
           rows={2}
+          disabled={busy}
           value={message}
           onChange={(event) => {
             touched();
@@ -387,13 +435,24 @@ export function SessionTargetSheet({
         />
       ) : null}
 
+      {sendError !== null ? <ErrorNote message={sendError} /> : null}
+
       <div className="flex flex-wrap items-center justify-end gap-2">
         {startWithout ? (
-          <Button variant="ghost" onClick={() => done(startWithout.onRun)}>
+          <Button
+            variant="ghost"
+            disabled={busy}
+            onClick={() => done(startWithout.onRun)}
+          >
             {startWithout.label}
           </Button>
         ) : null}
-        <Button variant="ghost" className="mr-auto" onClick={onClose}>
+        <Button
+          variant="ghost"
+          className="mr-auto"
+          disabled={busy}
+          onClick={onClose}
+        >
           Cancel
         </Button>
         {selected === NEW ? (
@@ -404,7 +463,7 @@ export function SessionTargetSheet({
               <Button
                 variant="outline"
                 title="Open the session with the comments in its composer"
-                disabled={selected === null}
+                disabled={selected === null || busy}
                 onClick={() => {
                   if (selected !== null) done(() => onMoveToComposer(selected));
                 }}
@@ -419,9 +478,9 @@ export function SessionTargetSheet({
                   : "Send now, or right after its current turn"
               }
               disabled={selected === null}
+              busy={busy}
               onClick={() => {
-                if (selected !== null)
-                  done(() => onSend(selected, message.trim()));
+                if (selected !== null) send(selected);
               }}
             >
               <SendHorizontal data-icon="inline-start" />
@@ -435,13 +494,13 @@ export function SessionTargetSheet({
 
   if (mobile) {
     return (
-      <EdgeSheet open title={`Send ${label}`} onClose={onClose}>
+      <EdgeSheet open title={`Send ${label}`} onClose={close}>
         {body}
       </EdgeSheet>
     );
   }
   return (
-    <Dialog open onOpenChange={(open) => (open ? undefined : onClose())}>
+    <Dialog open onOpenChange={(open) => (open ? undefined : close())}>
       <DialogContent showCloseButton={false} className="sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>Send {label}</DialogTitle>

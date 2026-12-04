@@ -277,11 +277,10 @@ import {
   type DocumentCommentHost,
 } from "./components/DocumentComments.tsx";
 import { moveTrayToOutbox } from "./lib/pendingCommentStore.ts";
-import { serializeChatCommentPrompt } from "./lib/chatCommentPrompt.ts";
+import type { PendingChatComment } from "./lib/chatCommentPrompt.ts";
 import {
-  replayCommentSends,
-  sendTrayToSession,
-  type CommentSendOutcome,
+  sendCommentsToSession,
+  type CommentSendResult,
 } from "./lib/commentSends.ts";
 import {
   CommentActuationProvider,
@@ -911,20 +910,6 @@ export default function App() {
       <IdleDiffPool />
     </LayoutProvider>
   );
-}
-
-/** A send's outcome as a toast that names the session it was for. */
-function commentSendToast(outcome: CommentSendOutcome): string {
-  if (outcome.kind === "failed") return outcome.error;
-  const comments = `${outcome.count} comment${outcome.count === 1 ? "" : "s"}`;
-  switch (outcome.kind) {
-    case "sent":
-      return `Sent ${comments} to ${outcome.sessionTitle}.`;
-    case "pending":
-      return `Couldn't reach the server: ${comments} for ${outcome.sessionTitle} will be sent once it is back.`;
-    case "refused":
-      return `Couldn't send ${comments} to ${outcome.sessionTitle}: ${outcome.error} They are back in the document's comments.`;
-  }
 }
 
 function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
@@ -4190,37 +4175,37 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
    * Submit a document's comment tray straight to an existing session: the
    * comments (and an optional message) become its next prompt through the
    * server's prompt queue — at once when it is idle, after the running turn
-   * otherwise. They leave the tray into a durable send record that only the
-   * server's answer clears (`lib/commentSends.ts`), and the reader stays where
-   * they are. A refusal puts them back and is reported on the tray.
+   * otherwise. The sheet waits for the server's answer; only a confirmed send
+   * removes the comments it sent (`lib/commentSends.ts`), and the reader stays
+   * where they are.
    */
   const submitDocumentComments = useCallback(
     async (
       trayKey: string,
       sessionId: string,
       message: string,
-    ): Promise<string | null> => {
-      const outcome = await sendTrayToSession({
+      comments: readonly PendingChatComment[],
+      clientRequestId: string,
+    ): Promise<CommentSendResult> => {
+      const result = await sendCommentsToSession({
         trayKey,
         sessionId,
-        sessionTitle:
-          state.sessions.find((session) => session.id === sessionId)?.title ||
-          "the session",
-        text: (comments) => serializeChatCommentPrompt(message, comments),
+        message,
+        comments,
+        clientRequestId,
       });
-      if (outcome.kind === "failed") return outcome.error;
-      if (outcome.kind === "refused") return outcome.error;
-      showToast(commentSendToast(outcome));
-      return null;
+      if (result.ok) {
+        const title =
+          state.sessions.find((session) => session.id === sessionId)?.title ||
+          "the session";
+        showToast(
+          `Sent ${comments.length} comment${comments.length === 1 ? "" : "s"} to ${title}.`,
+        );
+      }
+      return result;
     },
     [state.sessions],
   );
-  // Sends left unanswered (offline, a restart) retry on every (re)connect,
-  // with the request id the server already knows.
-  useEffect(() => {
-    if (!state.connected) return;
-    void replayCommentSends((outcome) => showToast(commentSendToast(outcome)));
-  }, [state.connected]);
 
   /**
    * Submitting a worktree review: the ONE path, shared by the page's roster and the

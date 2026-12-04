@@ -18,6 +18,7 @@ import {
   commentDocumentKey,
   isDocumentComment,
   type CommentDocument,
+  type PendingChatComment,
   type PendingDocumentComment,
 } from "../lib/chatCommentPrompt.ts";
 import {
@@ -51,6 +52,7 @@ import {
 } from "./review/CommentActuation.tsx";
 import type { SessionListItem } from "@assistant/shared";
 import type { SendCommentsTarget } from "./review/SessionTargetSheet.tsx";
+import type { CommentSendResult } from "../lib/commentSends.ts";
 import type { ArchivedTargetsRead } from "./schedules/ScheduleTargetPicker.tsx";
 import { DocumentSendSheet } from "./review/DocumentSendSheet.tsx";
 import { useMobileLayout } from "./shell/useMobileLayout.ts";
@@ -86,14 +88,18 @@ export interface DocumentCommentHost {
    */
   send: (trayKey: string, target: SendCommentsTarget) => Promise<string | null>;
   /**
-   * Send the tray to an existing session as its next prompt, without leaving
-   * the document. Returns why nothing was sent, or null.
+   * Send these tray comments to an existing session as its next prompt,
+   * without leaving the document, and resolve with the server's answer. Only
+   * a confirmed send removes them; `clientRequestId` lets a retry of an
+   * unanswered send be queued once.
    */
   submit: (
     trayKey: string,
     sessionId: string,
     message: string,
-  ) => Promise<string | null>;
+    comments: readonly PendingChatComment[],
+    clientRequestId: string,
+  ) => Promise<CommentSendResult>;
   composer?: {
     refine?: CommentRefineOptions;
     dictation?: CommentDictationOptions;
@@ -623,11 +629,19 @@ function DocumentCommentLayerBody({
             setSending(false);
             void host.send(tray.trayKey, target).then(setTrayError);
           }}
-          onSubmit={(sessionId, message) => {
-            setSending(false);
-            void host
-              .submit(tray.trayKey, sessionId, message)
-              .then(setTrayError);
+          comments={tray.comments}
+          onSubmit={async (sessionId, message, comments, clientRequestId) => {
+            const result = await host.submit(
+              tray.trayKey,
+              sessionId,
+              message,
+              comments,
+              clientRequestId,
+            );
+            if (!result.ok) return result;
+            // Sent: the sheet closes; a tray left uncleared says so here.
+            setTrayError(result.trayError ?? null);
+            return { ok: true };
           }}
         />
       ) : null}

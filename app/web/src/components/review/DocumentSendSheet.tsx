@@ -1,12 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
 import { KNOWLEDGE_WORKTREE_ID, type SessionListItem } from "@assistant/shared";
-import type { CommentDocument } from "../../lib/chatCommentPrompt.ts";
+import type {
+  CommentDocument,
+  PendingChatComment,
+} from "../../lib/chatCommentPrompt.ts";
+import { newPendingCommentId } from "../../lib/pendingCommentStore.ts";
 import { fetchWorktreeFileLog } from "../../lib/worktrees.ts";
 import { relativeTime } from "../../lib/sessionRows.ts";
 import type { ArchivedTargetsRead } from "../schedules/ScheduleTargetPicker.tsx";
 import {
   SessionTargetSheet,
   type SendCommentsTarget,
+  type SessionSendResult,
 } from "./SessionTargetSheet.tsx";
 
 /**
@@ -71,10 +76,14 @@ function editedLabel(at: number): string {
  * @component DocumentSendSheet
  * @purpose Send a document's comment tray through `SessionTargetSheet`,
  *   suggesting the sessions that edited this document, newest edit first.
+ * @intent Send waits for the server; a retry of the same recipient, message
+ *   and comments reuses its request id, so a send whose answer was lost is
+ *   queued once. Anything changed is a new request.
  */
 export function DocumentSendSheet({
   count,
   document,
+  comments,
   sessions,
   currentId,
   archived,
@@ -85,6 +94,8 @@ export function DocumentSendSheet({
 }: {
   count: number;
   document: CommentDocument;
+  /** The tray as it stands; Send sends these versions. */
+  comments: readonly PendingChatComment[];
   sessions: readonly SessionListItem[];
   currentId: string | null;
   archived: ArchivedTargetsRead;
@@ -93,9 +104,18 @@ export function DocumentSendSheet({
   /** Move the comments into a composer (the only way into a new session). */
   onSend: (target: SendCommentsTarget) => void;
   /** Send the comments to an existing session as its next prompt. */
-  onSubmit: (sessionId: string, message: string) => void;
+  onSubmit: (
+    sessionId: string,
+    message: string,
+    comments: readonly PendingChatComment[],
+    clientRequestId: string,
+  ) => Promise<SessionSendResult>;
 }) {
   const touches = useDocumentTouches(document, sessions);
+  // The request a retry repeats: same recipient, message and comment versions.
+  const [request, setRequest] = useState<{ key: string; id: string } | null>(
+    null,
+  );
   const suggested = useMemo(
     () =>
       [...touches]
@@ -115,7 +135,17 @@ export function DocumentSendSheet({
       onRequestArchived={onRequestArchived}
       onClose={onClose}
       onNew={() => onSend({ kind: "new" })}
-      onSend={onSubmit}
+      onSend={(sessionId, message) => {
+        const snapshot = [...comments];
+        const key = JSON.stringify([
+          sessionId,
+          message,
+          snapshot.map((comment) => [comment.id, comment.body]),
+        ]);
+        const id = request?.key === key ? request.id : newPendingCommentId();
+        if (request?.key !== key) setRequest({ key, id });
+        return onSubmit(sessionId, message, snapshot, id);
+      }}
       onMoveToComposer={(sessionId) => onSend({ kind: "existing", sessionId })}
     />
   );

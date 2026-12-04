@@ -290,3 +290,21 @@ it("keeps New session when the reader typed before suggestions arrived", () => {
   );
   expect(radio("New session").getAttribute("aria-checked")).toBe("true");
 });
+
+it("draws its group bands as labels, never as toggles that could hide rows", () => {
+  render({
+    sessions: [session({ id: "alpha" }), session({ id: "beta" })],
+    suggested: [{ sessionId: "alpha" }],
+  });
+
+  const group = document.querySelector('[role="radiogroup"]')!;
+  expect(group.querySelectorAll("[aria-expanded]")).toHaveLength(0);
+  const headings = [...group.querySelectorAll("h2")];
+  expect(headings.map((heading) => heading.textContent)).toEqual([
+    "Suggested",
+    "Other sessions1",
+  ]);
+  for (const heading of headings)
+    expect(heading.querySelector("button")).toBeNull();
+  expect(radios()).toHaveLength(3);
+});

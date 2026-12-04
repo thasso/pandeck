@@ -2,137 +2,89 @@
  * Sending a document's comment tray to an existing session as its next prompt,
  * confirmed by the server (`POST /api/sessions/<id>/queued-prompts`).
  *
- * The comments leave the tray only into a durable send record
- * (`pendingCommentStore.claimTrayForSend`), and the record goes only on the
- * server's answer: a 2xx forgets it, a 4xx puts the comments back into the
- * tray, and anything else — offline, a 5xx, a lost answer — keeps it for
- * {@link replayCommentSends} to retry with the SAME `clientRequestId`, which
- * the server uses to queue the prompt once.
+ * The tray is not touched until the server answers: the caller passes the
+ * comment versions it is sending, and only a 2xx removes exactly those (same
+ * id AND body), so a comment edited meanwhile stays. Any failure removes
+ * nothing; the caller keeps its dialog open and may retry with the same
+ * `clientRequestId`, which the server uses to queue the prompt once even when
+ * an earlier 2xx was lost on the way back.
  */
 import type {
   QueuedPromptCreateRequest,
   QueuedPromptCreateResponse,
 } from "@assistant/shared";
-import type { PendingChatComment } from "./chatCommentPrompt.ts";
 import {
-  claimTrayForSend,
-  dropCommentSend,
-  readCommentSends,
-  restoreCommentSend,
-  type CommentSendRecord,
-} from "./pendingCommentStore.ts";
+  serializeChatCommentPrompt,
+  type PendingChatComment,
+} from "./chatCommentPrompt.ts";
+import { removePendingCommentVersions } from "./pendingCommentStore.ts";
 import { authHeaders, serverHttpOrigin } from "./serverOrigin.ts";
 
-/** How one attempt ended, for the caller to report. */
-export type CommentSendOutcome =
-  | { kind: "sent"; count: number; sessionTitle: string }
-  /** Not answered: kept, and retried on reconnect and at the next start. */
-  | { kind: "pending"; count: number; sessionTitle: string }
-  /** The server refused it: the comments are back in their tray. */
-  | { kind: "refused"; count: number; sessionTitle: string; error: string }
-  /** Nothing was sent, or storage would not record the outcome. */
-  | { kind: "failed"; error: string };
+/** How long a send may wait for the server before it counts as failed. */
+const SEND_TIMEOUT_MS = 15_000;
 
-/** Sends with a request in flight in this tab, so a replay never doubles one. */
-const inFlight = new Set<string>();
+export type CommentSendResult =
+  /** Queued. `trayError`: delivered, but the tray could not be cleared. */
+  { ok: true; trayError?: string } | { ok: false; error: string };
 
-/**
- * Claim `trayKey`'s comments for `sessionId` and send them. The prompt text is
- * built from the claimed comments, so it names exactly what left the tray.
- */
-export async function sendTrayToSession(input: {
+export async function sendCommentsToSession(input: {
   trayKey: string;
   sessionId: string;
-  sessionTitle: string;
-  text: (comments: readonly PendingChatComment[]) => string;
-}): Promise<CommentSendOutcome> {
-  const claimed = await claimTrayForSend(input);
-  if ("error" in claimed) return { kind: "failed", error: claimed.error };
-  return deliver(claimed.record);
-}
-
-/** Retry every send still waiting for an answer; reports each outcome. */
-export async function replayCommentSends(
-  report: (outcome: CommentSendOutcome) => void,
-): Promise<void> {
-  for (const record of readCommentSends()) {
-    if (inFlight.has(record.clientRequestId)) continue;
-    const outcome = await deliver(record);
-    // A replay that is still unanswered stays quiet: it was reported once.
-    if (outcome.kind !== "pending") report(outcome);
-  }
-}
-
-async function deliver(record: CommentSendRecord): Promise<CommentSendOutcome> {
-  const count = record.comments.length;
-  const { sessionTitle } = record;
-  inFlight.add(record.clientRequestId);
-  try {
-    const answer = await post(record);
-    if (answer.kind === "ok") {
-      return (await dropCommentSend(record.clientRequestId))
-        ? { kind: "sent", count, sessionTitle }
-        : {
-            kind: "failed",
-            error: `The comments reached ${sessionTitle}, but this browser's storage would not record it; they may be sent again.`,
-          };
-    }
-    if (answer.kind === "refused") {
-      return (await restoreCommentSend(record.clientRequestId))
-        ? { kind: "refused", count, sessionTitle, error: answer.error }
-        : {
-            kind: "failed",
-            error: `${answer.error} The comments could not be put back here: this browser's storage is full or unavailable.`,
-          };
-    }
-    return { kind: "pending", count, sessionTitle };
-  } finally {
-    inFlight.delete(record.clientRequestId);
-  }
-}
-
-type PostAnswer =
-  { kind: "ok" } | { kind: "refused"; error: string } | { kind: "unanswered" };
-
-async function post(record: CommentSendRecord): Promise<PostAnswer> {
+  message: string;
+  /** The tray's comments as the reader sent them. */
+  comments: readonly PendingChatComment[];
+  clientRequestId: string;
+  timeoutMs?: number;
+}): Promise<CommentSendResult> {
+  if (input.comments.length === 0)
+    return { ok: false, error: "Nothing to send." };
   const request: QueuedPromptCreateRequest = {
-    text: record.text,
-    clientRequestId: record.clientRequestId,
+    text: serializeChatCommentPrompt(input.message, input.comments),
+    clientRequestId: input.clientRequestId,
   };
   let res: Response;
   try {
     res = await fetch(
-      `${serverHttpOrigin()}/api/sessions/${encodeURIComponent(record.sessionId)}/queued-prompts`,
+      `${serverHttpOrigin()}/api/sessions/${encodeURIComponent(input.sessionId)}/queued-prompts`,
       {
         method: "POST",
         headers: { "content-type": "application/json", ...authHeaders() },
         body: JSON.stringify(request),
+        signal: AbortSignal.timeout(input.timeoutMs ?? SEND_TIMEOUT_MS),
       },
     );
-  } catch {
-    return { kind: "unanswered" };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        (err as { name?: unknown } | null)?.name === "TimeoutError"
+          ? "The server did not answer in time. The comments were not removed; try again."
+          : "Couldn't reach the server. The comments were not removed; try again.",
+    };
   }
   const body: unknown = await res.json().catch(() => ({}));
-  if (res.ok) {
-    const queuedId = (body as Partial<QueuedPromptCreateResponse>).queuedId;
-    return typeof queuedId === "string"
-      ? { kind: "ok" }
-      : { kind: "unanswered" };
-  }
-  // A timeout or rate limit is worth retrying; any other 4xx is an answer.
   if (
-    res.status >= 400 &&
-    res.status < 500 &&
-    ![408, 429].includes(res.status)
+    !res.ok ||
+    typeof (body as Partial<QueuedPromptCreateResponse>).queuedId !== "string"
   ) {
     const error = (body as { error?: unknown }).error;
     return {
-      kind: "refused",
+      ok: false,
       error:
         typeof error === "string"
           ? error
-          : `The server refused the comments (${res.status}).`,
+          : `The server could not take the comments (${res.status}).`,
     };
   }
-  return { kind: "unanswered" };
+  const cleared = await removePendingCommentVersions(
+    input.trayKey,
+    input.comments,
+  );
+  return cleared
+    ? { ok: true }
+    : {
+        ok: true,
+        trayError:
+          "The comments were sent, but this browser's storage would not remove them here. Remove them before sending again.",
+      };
 }
