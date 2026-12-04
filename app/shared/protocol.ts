@@ -6751,6 +6751,12 @@ export interface WorktreeFileLogEntry {
    * empty tree for a root commit. `parentOid..oid` is the diff range.
    */
   parentOid: string;
+  /**
+   * The agent session that made this commit, from its `KB-Session` trailer.
+   * Only Knowledge Base commits written through the KB tools carry one; absent
+   * for hand edits and every other repository.
+   */
+  sessionId?: string;
 }
 
 /** The commits reachable from HEAD that touched one file, newest first. */

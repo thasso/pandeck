@@ -2,10 +2,18 @@
 import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { SessionListItem } from "@assistant/shared";
+import type {
+  SessionListItem,
+  WorktreeFileLogResponse,
+} from "@assistant/shared";
 import type { PendingDocumentComment } from "../../lib/chatCommentPrompt.ts";
+import { fetchWorktreeFileLog } from "../../lib/worktrees.ts";
 import { DocumentSendSheet } from "./DocumentSendSheet.tsx";
 import type { SessionSendResult } from "./SessionTargetSheet.tsx";
+
+vi.mock("../../lib/worktrees.ts", () => ({
+  fetchWorktreeFileLog: vi.fn(),
+}));
 
 /**
  * Sending a document's comments waits for the server in the open sheet: busy
@@ -231,4 +239,48 @@ it("derives the same request id for the same bundle, in any sheet, and a new one
   expect(
     new Set([id, changedMessage, changedRecipient, changedBody]).size,
   ).toBe(4);
+});
+
+it("suggests the sessions a Knowledge Base entry's log names, newest edit first", async () => {
+  const entry = (sessionId: string | undefined, authoredAt: number) => ({
+    oid: `oid-${authoredAt}`,
+    shortOid: "abc1234",
+    subject: "kb: edit",
+    // The author is the title at commit time; it must play no part.
+    author: "beta",
+    authoredAt,
+    path: "notes/plan.md",
+    parentOid: "parent",
+    ...(sessionId ? { sessionId } : {}),
+  });
+  const log: WorktreeFileLogResponse = {
+    worktreeId: "knowledge",
+    path: "notes/plan.md",
+    entries: [
+      entry(undefined, NOW - 1_000),
+      entry("gamma", NOW - 60_000),
+      entry("alpha", NOW - 3_600_000),
+      entry("gamma", NOW - 7_200_000),
+    ],
+    truncated: false,
+  };
+  vi.mocked(fetchWorktreeFileLog).mockResolvedValueOnce(log);
+  await act(async () => {
+    render({
+      document: { kind: "knowledgeFile", path: "notes/plan.md" },
+      sessions: [session("alpha"), session("beta"), session("gamma")],
+      currentId: null,
+    });
+    await Promise.resolve();
+  });
+  const suggested = [
+    ...document.querySelectorAll<HTMLElement>('[role="radio"]'),
+  ].filter((row) => row.textContent?.includes("Edited this entry"));
+  expect(
+    suggested.map((row) => row.textContent?.match(/alpha|beta|gamma/)?.[0]),
+  ).toEqual(["gamma", "alpha"]);
+  expect(fetchWorktreeFileLog).toHaveBeenCalledWith(
+    "knowledge",
+    "notes/plan.md",
+  );
 });

@@ -833,6 +833,9 @@ const EMPTY_TREE_OID = {
   64: "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
 } as const;
 
+/** What a `KB-Session` trailer value must look like to be reported. */
+const SESSION_ID_TRAILER = /^[A-Za-z0-9_-]{1,128}$/;
+
 /**
  * The commits reachable from HEAD that touched one file, newest first,
  * following renames so the history does not stop at the last move. Each entry
@@ -854,7 +857,9 @@ export async function getWorktreeFileLog(
       "log",
       "--follow",
       "--name-status",
-      "--format=%x1e%H%x00%h%x00%s%x00%an%x00%at%x00%P",
+      // The last field is the Knowledge Base's `KB-Session` trailer: which
+      // agent session made the commit, when one did.
+      "--format=%x1e%H%x00%h%x00%s%x00%an%x00%at%x00%P%x00%(trailers:key=KB-Session,valueonly,unfold,separator=%x20)",
       "-n",
       String(capped + 1),
       "HEAD",
@@ -869,7 +874,8 @@ export async function getWorktreeFileLog(
   for (const record of res.stdout.split("\x1e")) {
     const [header, ...statusLines] = record.split("\n");
     if (!header?.trim()) continue;
-    const [oid, shortOid, subject, author, at, parents] = header.split("\0");
+    const [oid, shortOid, subject, author, at, parents, kbSession] =
+      header.split("\0");
     if (!oid || !shortOid) continue;
     // `--name-status` names the file at this commit; a rename's line ends in
     // the new name, which is the one this commit's tree holds.
@@ -878,6 +884,8 @@ export async function getWorktreeFileLog(
     const parentOid =
       parents?.trim().split(" ")[0] ||
       EMPTY_TREE_OID[oid.length === 64 ? 64 : 40];
+    // First value only, and only a plausible id: the trailer is commit text.
+    const sessionId = kbSession?.trim().split(" ")[0];
     entries.push({
       oid,
       shortOid,
@@ -886,6 +894,7 @@ export async function getWorktreeFileLog(
       authoredAt: (Number(at) || 0) * 1000,
       path: pathAtCommit,
       parentOid,
+      ...(sessionId && SESSION_ID_TRAILER.test(sessionId) ? { sessionId } : {}),
     });
   }
   return {
