@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   MessagesSquare,
   Plus,
@@ -54,9 +54,9 @@ export interface SuggestedSessionTarget {
 }
 
 /**
- * The recipient selected when the sheet opens: the first suggested session in
- * the opening (Attention, unsearched) list, else New session. Read ONCE, so a
- * list re-sorting under the reader never retargets Send.
+ * The first suggested session in the opening (Attention, unsearched) list,
+ * else New session: the recipient selected when the sheet opens, and the one
+ * suggestions arriving later may still select ONCE (see `defaultOpen`).
  */
 function openingTarget(
   sessions: readonly SessionListItem[],
@@ -130,6 +130,24 @@ export function SessionTargetSheet({
   const [picked, setPicked] = useState(() =>
     openingTarget(sessions, suggested),
   );
+  // Suggestions may arrive after the sheet opens (a document's file log). Until
+  // the reader does anything, the untouched New session default may still
+  // become the first suggestion — once, and only from New, so a re-sort or a
+  // later batch never moves Send from one session to another.
+  const [defaultOpen, setDefaultOpen] = useState(() => picked === NEW);
+  const suggestedTarget = defaultOpen
+    ? openingTarget(sessions, suggested)
+    : NEW;
+  useEffect(() => {
+    if (suggestedTarget === NEW) return;
+    setPicked(suggestedTarget);
+    setDefaultOpen(false);
+  }, [suggestedTarget]);
+  const touched = () => setDefaultOpen(false);
+  const choose = (id: string) => {
+    touched();
+    setPicked(id);
+  };
   const listRef = useRef<HTMLDivElement>(null);
 
   const { picks, recent, hiddenByScope } = useMemo(() => {
@@ -189,7 +207,7 @@ export function SessionTargetSheet({
     const index = order.indexOf(from);
     const next = order[Math.min(order.length - 1, Math.max(0, index + delta))];
     if (next === undefined) return;
-    setPicked(next);
+    choose(next);
     for (const element of listRef.current?.querySelectorAll<HTMLElement>(
       "[data-target-id]",
     ) ?? [])
@@ -202,11 +220,12 @@ export function SessionTargetSheet({
     tabIndex: focusable === id ? 0 : -1,
     rowProps: { "data-target-id": id },
     active: selected === id,
-    onOpen: () => setPicked(id),
+    onOpen: () => choose(id),
     onFocusSibling: (delta: 1 | -1) => pickSibling(id, delta),
   });
 
   const chooseScope = (next: Scope) => {
+    touched();
     setScope(next);
     if (next === "all" && archived && !archived.loaded && !archived.pending)
       onRequestArchived?.();
@@ -248,7 +267,10 @@ export function SessionTargetSheet({
           <InputGroupInput
             autoFocus={!mobile}
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            onChange={(event) => {
+              touched();
+              setQuery(event.target.value);
+            }}
             placeholder="Find a session"
             aria-label="Find a session"
           />
@@ -356,7 +378,10 @@ export function SessionTargetSheet({
         <Textarea
           rows={2}
           value={message}
-          onChange={(event) => setMessage(event.target.value)}
+          onChange={(event) => {
+            touched();
+            setMessage(event.target.value);
+          }}
           placeholder="Add a message to send with the comments (optional)"
           aria-label="Message to send with the comments"
         />

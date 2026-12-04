@@ -244,3 +244,49 @@ it("reads the archive on All and shows it loading, not empty", () => {
   expect(document.body.textContent).not.toContain("Loading archived");
   expect(radio("zzz-archived")).toBeTruthy();
 });
+
+it("selects the first suggestion once when suggestions arrive late, then never moves", () => {
+  const onSend = vi.fn();
+  const sessions = [session({ id: "alpha" }), session({ id: "beta" })];
+  const props = render({ sessions, suggested: [], onSend });
+  expect(radio("New session").getAttribute("aria-checked")).toBe("true");
+
+  const rerender = (suggested: Props["suggested"]) =>
+    act(() =>
+      root.render(<SessionTargetSheet {...props} suggested={suggested} />),
+    );
+  rerender([{ sessionId: "alpha" }]);
+  expect(radio("alpha").getAttribute("aria-checked")).toBe("true");
+
+  // A re-sort or a second batch never moves Send to another session.
+  rerender([{ sessionId: "beta" }, { sessionId: "alpha" }]);
+  expect(radio("alpha").getAttribute("aria-checked")).toBe("true");
+  act(() => button("Send")!.click());
+  expect(onSend).toHaveBeenCalledWith("alpha", "");
+});
+
+it("keeps New session when the reader picked it before suggestions arrived", () => {
+  const props = render({ sessions: [session({ id: "alpha" })], suggested: [] });
+  act(() => radio("New session").click());
+
+  act(() =>
+    root.render(
+      <SessionTargetSheet {...props} suggested={[{ sessionId: "alpha" }]} />,
+    ),
+  );
+  expect(radio("New session").getAttribute("aria-checked")).toBe("true");
+  expect(button("Continue to new session")).toBeTruthy();
+});
+
+it("keeps New session when the reader typed before suggestions arrived", () => {
+  const props = render({ sessions: [session({ id: "alpha" })], suggested: [] });
+  search("al");
+  search("");
+
+  act(() =>
+    root.render(
+      <SessionTargetSheet {...props} suggested={[{ sessionId: "alpha" }]} />,
+    ),
+  );
+  expect(radio("New session").getAttribute("aria-checked")).toBe("true");
+});
