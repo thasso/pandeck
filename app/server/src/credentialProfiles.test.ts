@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { afterAll, beforeEach, test } from "vitest";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -220,6 +221,32 @@ test("a fresh registry stays empty after listing: no default account, no directo
   assert.equal(defaultClaudeProfileId(), undefined);
   assert.equal(existsSync(join(root, "claude-default")), false);
 });
+
+// Root reads through any mode, so there is nothing to deny.
+test.skipIf(process.getuid?.() === 0)(
+  "an unreadable registry throws instead of reading as empty, so no save replaces it",
+  () => {
+    const kept = createCredentialProfile({ name: "Kept", provider: "claude" });
+    // Without search permission existsSync calls the registry absent.
+    chmodSync(root, 0o600);
+    try {
+      assert.equal(existsSync(join(root, "profiles.json")), false);
+      assert.throws(() => listCredentialProfiles(), {
+        message: /^Failed to read the account registry at .*: EACCES/,
+      });
+      assert.throws(
+        () => createCredentialProfile({ name: "New", provider: "claude" }),
+        /Failed to read the account registry/,
+      );
+    } finally {
+      chmodSync(root, 0o700);
+    }
+    assert.deepEqual(
+      listCredentialProfiles().map((profile) => profile.id),
+      [kept.id],
+    );
+  },
+);
 
 test("an existing install keeps its default accounts exactly as they were", async () => {
   await seedLegacyDefaultAccounts();

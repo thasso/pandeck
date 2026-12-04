@@ -1,7 +1,8 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CORE_INTEGRATION_SECRETS } from "./integrationSecrets.ts";
+import { readTextIfPresent } from "./privateJsonFile.ts";
 import {
   IS_PACKAGED_RUNTIME,
   PACKAGED_CONFIG_DIR,
@@ -242,11 +243,12 @@ const CONFIG_PATH =
   (existsSync(cwdConfigPath) ? cwdConfigPath : bundledConfigPath);
 
 function loadConfigFile(): AppConfigFile {
-  if (!existsSync(CONFIG_PATH)) return {};
   try {
-    const parsed = JSON.parse(
-      readFileSync(CONFIG_PATH, "utf8"),
-    ) as AppConfigFile;
+    // Only a missing file falls back to defaults: an unreadable one must not
+    // quietly move the data dir.
+    const text = readTextIfPresent(CONFIG_PATH);
+    if (text === undefined) return {};
+    const parsed = JSON.parse(text) as AppConfigFile;
     return parsed ?? {};
   } catch (err) {
     throw new Error(

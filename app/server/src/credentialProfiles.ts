@@ -30,6 +30,8 @@ import {
   writeOpenAiCompatibleEndpoint,
   type OpenAiCompatibleEndpointPatch,
 } from "./openAiCompatibleAccounts.ts";
+import { errorText } from "./errors.ts";
+import { readTextIfPresent } from "./privateJsonFile.ts";
 import { childProcessEnv } from "./subprocessEnv.ts";
 import {
   claudeChildEnvironment,
@@ -308,9 +310,19 @@ export function remoteOpenAiAccountReady(): boolean {
 
 function readRegistry(): CredentialProfile[] {
   if (remoteProfiles) return remoteProfiles.map((profile) => ({ ...profile }));
-  if (!existsSync(REGISTRY)) return [];
+  // Only a missing registry is empty: an unreadable one throws, or the next
+  // write would replace every account with just the one being saved.
+  let text: string | undefined;
   try {
-    const raw = JSON.parse(readFileSync(REGISTRY, "utf8")) as unknown;
+    text = readTextIfPresent(REGISTRY);
+  } catch (err) {
+    throw new Error(
+      `Failed to read the account registry at ${REGISTRY}: ${errorText(err)}`,
+    );
+  }
+  if (text === undefined) return [];
+  try {
+    const raw = JSON.parse(text) as unknown;
     if (!Array.isArray(raw)) return [];
     return raw.flatMap((item): CredentialProfile[] => {
       if (!item || typeof item !== "object") return [];

@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test, vi } from "vitest";
-import { createPrivateJsonFile } from "./privateJsonFile.ts";
+import { createPrivateJsonFile, readTextIfPresent } from "./privateJsonFile.ts";
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof fs>();
@@ -52,6 +52,41 @@ test("names corrupt files without quoting their contents", () => {
     message: `Failed to read Example settings at ${path}: the file is not valid JSON`,
   });
 });
+
+test("only a missing file reads as absent", () => {
+  assert.equal(readTextIfPresent(path), undefined);
+  fs.writeFileSync(join(directory, "settings"), "a file, not a directory");
+  assert.throws(() => readTextIfPresent(path), { code: "ENOTDIR" });
+});
+
+// Root reads through any mode, so there is nothing to deny.
+test.skipIf(process.getuid?.() === 0)(
+  "a file behind an unsearchable directory throws instead of reading as absent",
+  () => {
+    const file = createPrivateJsonFile(path, "Example settings");
+    file.write({ token: "fake-secret" });
+    const parent = join(directory, "settings");
+    // existsSync reports this file as absent; reading it is EACCES.
+    fs.chmodSync(parent, 0o600);
+    const normalize = vi.fn((value: unknown) => value);
+    try {
+      assert.equal(fs.existsSync(path), false);
+      assert.throws(() => readTextIfPresent(path), { code: "EACCES" });
+      assert.throws(() => file.read(normalize), {
+        message: new RegExp(
+          `^Failed to read Example settings at ${path}: EACCES`,
+        ),
+      });
+      assert.equal(normalize.mock.calls.length, 0);
+    } finally {
+      fs.chmodSync(parent, 0o700);
+    }
+    assert.deepEqual(
+      file.read((value) => value),
+      { token: "fake-secret" },
+    );
+  },
+);
 
 test("keeps the named error for normalization failures", () => {
   const file = createPrivateJsonFile(path, "Example config");

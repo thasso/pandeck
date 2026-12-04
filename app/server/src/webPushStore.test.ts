@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "vitest";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DATA_DIR } from "./config.ts";
 import {
@@ -19,7 +19,14 @@ const subscription = {
 };
 
 beforeEach(() => rmSync(storeDir, { recursive: true, force: true }));
-afterEach(() => rmSync(storeDir, { recursive: true, force: true }));
+afterEach(() => {
+  try {
+    chmodSync(storeDir, 0o700);
+  } catch {
+    // Already gone.
+  }
+  rmSync(storeDir, { recursive: true, force: true });
+});
 
 test("persists one VAPID key pair", () => {
   let generated = 0;
@@ -35,6 +42,33 @@ test("persists one VAPID key pair", () => {
   assert.deepEqual(first, second);
   assert.equal(generated, 1);
 });
+
+// Root reads through any mode, so there is nothing to deny.
+test.skipIf(process.getuid?.() === 0)(
+  "unreadable VAPID keys throw instead of being replaced",
+  () => {
+    const keys = { publicKey: "public_123", privateKey: "private_456" };
+    getOrCreateVapidKeys(() => keys);
+    chmodSync(storeDir, 0o600);
+    let generated = 0;
+    assert.throws(
+      () =>
+        getOrCreateVapidKeys(() => {
+          generated += 1;
+          return { publicKey: "other", privateKey: "other" };
+        }),
+      { code: "EACCES" },
+    );
+    assert.equal(generated, 0);
+    chmodSync(storeDir, 0o700);
+    assert.deepEqual(
+      getOrCreateVapidKeys(() => {
+        throw new Error("must not mint");
+      }),
+      keys,
+    );
+  },
+);
 
 test("upserts and removes subscriptions idempotently", () => {
   const first = upsertWebPushSubscription(
