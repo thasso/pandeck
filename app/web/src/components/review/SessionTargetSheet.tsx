@@ -161,6 +161,15 @@ export function SessionTargetSheet({
   const listRef = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  // Which send may still act on this sheet: bumped per send and on unmount, so
+  // an answer arriving after the sheet went (or was replaced) closes nothing.
+  const sendGeneration = useRef(0);
+  useEffect(
+    () => () => {
+      sendGeneration.current += 1;
+    },
+    [],
+  );
   // Nothing closes the sheet under a send in flight: its answer decides.
   const close = () => {
     if (!busy) onClose();
@@ -274,15 +283,18 @@ export function SessionTargetSheet({
       onClose();
       return;
     }
+    const generation = ++sendGeneration.current;
     setBusy(true);
     setSendError(null);
     void answer.then(
       (result) => {
+        if (generation !== sendGeneration.current) return;
         setBusy(false);
         if (result.ok) onClose();
         else setSendError(result.error);
       },
       (err: unknown) => {
+        if (generation !== sendGeneration.current) return;
         setBusy(false);
         setSendError(err instanceof Error ? err.message : String(err));
       },

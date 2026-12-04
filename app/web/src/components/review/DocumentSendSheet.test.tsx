@@ -182,41 +182,53 @@ it("keeps the sheet, the message and the pick on failure, with the error in plac
   expect(button("Send").disabled).toBe(false);
 });
 
-it("retries an unchanged send under the same request id, and a changed one under a new id", async () => {
+it("derives the same request id for the same bundle, in any sheet, and a new one for any change", async () => {
   const { onSubmit, answer } = controlledSubmit();
-  const props = render({ onSubmit });
-  act(() => radio("alpha").click());
-  type("Please address these.");
+  const sessions = [session("alpha"), session("beta")];
+  /** A fresh sheet — a reopen, a reload or another tab: nothing carried over. */
+  const sendFromNewSheet = async (
+    pick: string,
+    message: string,
+    comments: readonly PendingDocumentComment[] = [note("a"), note("b")],
+  ) => {
+    act(() => root.unmount());
+    root = createRoot(container);
+    render({ onSubmit, sessions, comments });
+    act(() => radio(pick).click());
+    type(message);
+    act(() => button("Send").click());
+    await answer({ ok: false, error: "Couldn't reach the server." });
+  };
+  const lastId = () => onSubmit.mock.calls.at(-1)?.[3];
 
+  await sendFromNewSheet("alpha", "Please address these.");
+  const id = lastId();
+  expect(id).toMatch(/^cs1:[0-9a-f]{64}$/);
+  // Retry in place.
   act(() => button("Send").click());
   await answer({ ok: false, error: "Couldn't reach the server." });
-  act(() => button("Send").click());
-  await answer({ ok: false, error: "Couldn't reach the server." });
-  const [first, second] = onSubmit.mock.calls.map((call) => call[3]);
-  expect(second).toBe(first);
+  expect(lastId()).toBe(id);
+  // Reopened.
+  await sendFromNewSheet("alpha", "Please address these.");
+  expect(lastId()).toBe(id);
+  // Another tab, which lists the same tray in another order.
+  await sendFromNewSheet("alpha", "Please address these.", [
+    note("b"),
+    note("a"),
+  ]);
+  expect(lastId()).toBe(id);
 
-  // A different message is a different request.
-  type("Please address these, and the intro.");
-  act(() => button("Send").click());
-  await answer({ ok: false, error: "Couldn't reach the server." });
-  expect(onSubmit.mock.calls[2]?.[3]).not.toBe(first);
-
-  // So is a comment edited in the tray meanwhile.
-  act(() =>
-    root.render(
-      <DocumentSendSheet
-        {...props}
-        onSubmit={onSubmit}
-        comments={[note("a"), note("b", "edited b")]}
-      />,
-    ),
-  );
-  act(() => button("Send").click());
-  await answer({ ok: true });
-  const ids = new Set(onSubmit.mock.calls.map((call) => call[3]));
-  expect(ids.size).toBe(3);
-  expect(onSubmit.mock.calls[3]?.[2]).toEqual([
+  // A different message, recipient or comment body is a different request.
+  await sendFromNewSheet("alpha", "Please address these, too.");
+  const changedMessage = lastId();
+  await sendFromNewSheet("beta", "Please address these.");
+  const changedRecipient = lastId();
+  await sendFromNewSheet("alpha", "Please address these.", [
     note("a"),
     note("b", "edited b"),
   ]);
+  const changedBody = lastId();
+  expect(
+    new Set([id, changedMessage, changedRecipient, changedBody]).size,
+  ).toBe(4);
 });

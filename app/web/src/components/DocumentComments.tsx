@@ -277,6 +277,9 @@ function DocumentCommentLayerBody({
   const composerNow = useRef(composer);
   composerNow.current = composer;
   const [sending, setSending] = useState(false);
+  /** The tray on show, for a send that resolves after a document switch. */
+  const trayKeyNow = useRef(tray.trayKey);
+  trayKeyNow.current = tray.trayKey;
   /** A write or send storage refused, reported on the tray itself. */
   const [trayError, setTrayError] = useState<string | null>(null);
   /** Why the composer could not save; its text stays in the field. */
@@ -631,16 +634,20 @@ function DocumentCommentLayerBody({
           }}
           comments={tray.comments}
           onSubmit={async (sessionId, message, comments, clientRequestId) => {
+            const trayKey = tray.trayKey;
             const result = await host.submit(
-              tray.trayKey,
+              trayKey,
               sessionId,
               message,
               comments,
               clientRequestId,
             );
             if (!result.ok) return result;
-            // Sent: the sheet closes; a tray left uncleared says so here.
-            setTrayError(result.trayError ?? null);
+            // Sent: the sheet closes; a tray left uncleared says so here —
+            // unless the reader moved on to another document meanwhile, whose
+            // tray this is not about (the send itself still cleaned up its own).
+            if (trayKeyNow.current === trayKey)
+              setTrayError(result.trayError ?? null);
             return { ok: true };
           }}
         />

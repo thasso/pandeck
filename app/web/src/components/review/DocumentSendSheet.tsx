@@ -4,7 +4,7 @@ import type {
   CommentDocument,
   PendingChatComment,
 } from "../../lib/chatCommentPrompt.ts";
-import { newPendingCommentId } from "../../lib/pendingCommentStore.ts";
+import { commentSendRequestId } from "../../lib/commentSends.ts";
 import { fetchWorktreeFileLog } from "../../lib/worktrees.ts";
 import { relativeTime } from "../../lib/sessionRows.ts";
 import type { ArchivedTargetsRead } from "../schedules/ScheduleTargetPicker.tsx";
@@ -76,9 +76,10 @@ function editedLabel(at: number): string {
  * @component DocumentSendSheet
  * @purpose Send a document's comment tray through `SessionTargetSheet`,
  *   suggesting the sessions that edited this document, newest edit first.
- * @intent Send waits for the server; a retry of the same recipient, message
- *   and comments reuses its request id, so a send whose answer was lost is
- *   queued once. Anything changed is a new request.
+ * @intent Send waits for the server. Its request id is derived from the
+ *   recipient, message and comment versions, so a retry of the same bundle
+ *   (here, after reopening, or in another tab) is queued once; anything
+ *   changed is a new request.
  */
 export function DocumentSendSheet({
   count,
@@ -112,10 +113,6 @@ export function DocumentSendSheet({
   ) => Promise<SessionSendResult>;
 }) {
   const touches = useDocumentTouches(document, sessions);
-  // The request a retry repeats: same recipient, message and comment versions.
-  const [request, setRequest] = useState<{ key: string; id: string } | null>(
-    null,
-  );
   const suggested = useMemo(
     () =>
       [...touches]
@@ -137,14 +134,12 @@ export function DocumentSendSheet({
       onNew={() => onSend({ kind: "new" })}
       onSend={(sessionId, message) => {
         const snapshot = [...comments];
-        const key = JSON.stringify([
+        return onSubmit(
           sessionId,
           message,
-          snapshot.map((comment) => [comment.id, comment.body]),
-        ]);
-        const id = request?.key === key ? request.id : newPendingCommentId();
-        if (request?.key !== key) setRequest({ key, id });
-        return onSubmit(sessionId, message, snapshot, id);
+          snapshot,
+          commentSendRequestId(sessionId, message, snapshot),
+        );
       }}
       onMoveToComposer={(sessionId) => onSend({ kind: "existing", sessionId })}
     />
