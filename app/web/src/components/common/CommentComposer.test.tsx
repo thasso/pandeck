@@ -93,8 +93,7 @@ describe("CommentComposer", () => {
           dictation={{
             enabled: true,
             status: {
-              configured: false,
-              reason: "No speech model is deployed.",
+              configured: true,
               availableModelIds: [],
               maxUtteranceSeconds: 120,
             },
@@ -115,10 +114,33 @@ describe("CommentComposer", () => {
       "Add a comment",
     ]);
     expect(buttons[0]?.title).toBe("Enter a comment to refine");
-    expect(buttons[1]?.title).toBe("No speech model is deployed.");
+    expect(buttons[1]?.title).toBe("Dictate");
 
     setDraft("A comment");
     expect(buttons[0]?.hasAttribute("disabled")).toBe(false);
+  });
+
+  it("omits the mic when the server cannot dictate", () => {
+    act(() =>
+      root.render(
+        <CommentComposer
+          onSubmit={() => {}}
+          dictation={{
+            enabled: true,
+            status: {
+              configured: false,
+              reason: "No speech model is deployed.",
+              availableModelIds: [],
+              maxUtteranceSeconds: 120,
+            },
+          }}
+        />,
+      ),
+    );
+
+    expect(
+      container.querySelector('button[aria-label="Start dictation"]'),
+    ).toBeNull();
   });
 
   it("omits optional controls when their capabilities are not supplied", () => {

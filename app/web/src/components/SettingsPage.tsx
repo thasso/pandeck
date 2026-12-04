@@ -425,8 +425,8 @@ export function SettingsPage({
                 onUpdate={onUpdate}
               />
             )}
-            {section === "dictation" && (
-              <DictationSection
+            {section === "voice" && (
+              <VoiceSection
                 settings={settings}
                 status={speechToText}
                 onUpdate={onUpdate}
@@ -2293,13 +2293,14 @@ function PdfConversionSection({
 }
 
 /**
- * Dictation settings. The vocabulary editor is the substantive part: decoder-level
+ * Voice settings: the composer's dictation and conversation switches, then their
+ * details. The dictation vocabulary editor is the substantive part: decoder-level
  * hotword biasing is unavailable for the shipped model, so domain jargon is fixed
  * by post-decode rewrites, and those are only useful if you can author them
  * confidently. Hence the live preview — it runs `applySpeechVocabulary`, the SAME
  * function the server applies, so what you see here is what dictation will do.
  */
-function DictationSection({
+export function VoiceSection({
   settings,
   status,
   onUpdate,
@@ -2311,6 +2312,18 @@ function DictationSection({
   const speech = settings.speechToText;
   const save = (patch: Partial<typeof speech>) =>
     onUpdate({ speechToText: { ...speech, ...patch } });
+  // Conversation also needs spoken replies; switching it on turns both on.
+  const conversation = settings.speechConversation;
+  const synthesis = settings.speechSynthesis;
+  const conversationOn = conversation.enabled && synthesis.enabled;
+  const conversationUnavailable = !status
+    ? undefined
+    : !status.conversation?.configured
+      ? (status.conversation?.reason ??
+        "streaming recognition is not installed.")
+      : !status.tts?.configured
+        ? (status.tts?.reason ?? "speech synthesis is not installed.")
+        : undefined;
 
   /**
    * Rows live in local draft state, NOT directly on the persisted settings. A
@@ -2374,41 +2387,58 @@ function DictationSection({
 
   return (
     <div className="mx-auto max-w-2xl px-6 py-6">
-      <h2 className="text-sm font-semibold">Dictation</h2>
+      <h2 className="text-sm font-semibold">Voice</h2>
       <p className="mt-1 text-sm text-muted-foreground">
-        The composer mic button transcribes speech locally on this machine — no
-        audio goes to an external service. Tap to start, then tap to stop. The
-        transcript lands in the draft and is never sent for you. Conversation
-        mode below sends automatically instead.
+        Speech is recognized and synthesized on this machine; no audio goes to
+        an external service. A composer button shows only when it is switched on
+        here and this server can run it.
       </p>
-
-      {status && (
-        <Alert className="mt-4">
-          <AlertDescription>
-            {status.configured ? (
-              <>
-                Ready, using{" "}
-                <span className="text-foreground">{status.modelId}</span>. The
-                recognizer starts on first use (about two seconds to load) and
-                releases its memory after an idle period.
-              </>
-            ) : (
-              <>
-                {status.reason ?? "Dictation is not configured on this server."}
-              </>
-            )}
-          </AlertDescription>
-        </Alert>
-      )}
 
       <SettingsCard className="mt-6">
         <PreferenceToggle
           checked={speech.enabled}
           onChange={(enabled) => save({ enabled })}
-          label="Show the dictation button"
-          description="Turn this off to hide the microphone from the composer entirely."
+          label="Dictation"
+          description={
+            status?.configured === false
+              ? `Not available on this server: ${status.reason ?? "no recognition model is installed."}`
+              : "The mic button. Tap to start, tap to stop; the transcript lands in the draft and is never sent for you."
+          }
         />
+        <PreferenceToggle
+          checked={conversationOn}
+          onChange={(enabled) =>
+            onUpdate(
+              enabled
+                ? {
+                    speechConversation: { ...conversation, enabled },
+                    speechSynthesis: { ...synthesis, enabled },
+                  }
+                : { speechConversation: { ...conversation, enabled } },
+            )
+          }
+          label="Conversation"
+          description={
+            conversationUnavailable
+              ? `Not available on this server: ${conversationUnavailable}`
+              : "Hands-free talking: the mic stays open, a pause sends your words and replies are read aloud."
+          }
+        />
+      </SettingsCard>
 
+      <h3 className="mt-8 text-sm font-semibold">Dictation</h3>
+      <SettingsCard className="mt-3">
+        {status?.configured ? (
+          <p className="text-sm text-muted-foreground">
+            Using <span className="text-foreground">{status.modelId}</span>. The
+            recognizer starts on first use (about two seconds to load) and
+            releases its memory after an idle period.
+          </p>
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            {status?.reason ?? "Dictation is not available on this server."}
+          </p>
+        )}
         {models.length > 1 && (
           <Field label="Model">
             <NativeSelect

@@ -1126,26 +1126,27 @@ settings, backlog/tasks, project pages, rich tool cards, and reusable widgets.
   the bundle's version — the whole point of the surface is that the three can
   differ — and the copy button yields all rows as one pasteable block, unknowns
   included.
-- `SettingsPage.tsx`'s `DictationSection` (settings section id `dictation`,
-  "Dictation") owns the composer-dictation surface backed by
-  `AppSettings.speechToText`: the show-the-button toggle, a model picker
-  rendered ONLY when the server reports more than one installed model, a health
-  line from the `SpeechToTextStatus` prop (`configured`/`reason`, so an instance
-  without a deployed model explains itself here as well as on the button), the
-  Advanced `Disclosure` for threads/idle-release/max-utterance, and the
-  vocabulary editor. Vocabulary rows are LOCAL DRAFT state, not a direct
-  projection of the persisted array: the server's normalizer drops rules with an
-  empty spoken form, so rendering straight from settings deletes a freshly added
-  blank row before it can be typed into — making it impossible to add a rule at
-  all. The draft is initialised once per mount (an external edit therefore
-  appears on the next visit rather than yanking the row being typed in), and
-  only complete rules are persisted. The "Try it" preview runs
-  `applySpeechVocabulary` from `@assistant/shared` — the same function the
-  server applies after decoding, deliberately shared so the preview cannot lie —
-  against the DRAFT, so a rule can be tested mid-edit. A **Recent dictations**
-  card (from `lib/recentTranscripts.ts`, browser-local, hidden when empty) lists
-  what the recognizer actually wrote with a relative age; tapping a row loads it
-  into "Try it" and focuses it, which is how you author a rule without having to
+- `SettingsPage.tsx`'s `VoiceSection` (settings section id `voice`, "Voice")
+  opens with the Dictation and Conversation switches (Conversation on also
+  enables spoken replies), then owns the dictation surface backed by
+  `AppSettings.speechToText`: a model picker rendered ONLY when the server
+  reports more than one installed model, a health line from the
+  `SpeechToTextStatus` prop (`configured`/`reason`, so an instance without a
+  deployed model explains itself here; the composer hides the mic), the Advanced
+  `Disclosure` for threads/idle-release/max-utterance, and the vocabulary
+  editor. Vocabulary rows are LOCAL DRAFT state, not a direct projection of the
+  persisted array: the server's normalizer drops rules with an empty spoken
+  form, so rendering straight from settings deletes a freshly added blank row
+  before it can be typed into — making it impossible to add a rule at all. The
+  draft is initialised once per mount (an external edit therefore appears on the
+  next visit rather than yanking the row being typed in), and only complete
+  rules are persisted. The "Try it" preview runs `applySpeechVocabulary` from
+  `@assistant/shared` — the same function the server applies after decoding,
+  deliberately shared so the preview cannot lie — against the DRAFT, so a rule
+  can be tested mid-edit. A **Recent dictations** card (from
+  `lib/recentTranscripts.ts`, browser-local, hidden when empty) lists what the
+  recognizer actually wrote with a relative age; tapping a row loads it into
+  "Try it" and focuses it, which is how you author a rule without having to
   remember the misheard wording. Its copy must keep stating that the text is
   kept in this browser only, since that is the honest description of where
   dictated text lives.
@@ -2049,33 +2050,32 @@ settings, backlog/tasks, project pages, rich tool cards, and reusable widgets.
   flow. Recording therefore FORCES `compact` wherever the bar is the surface,
   including the desktop chat composer that never collapses otherwise — one flow,
   one state machine, and the waveform gets the row's width. `Composer` is gated
-  by the `dictation` prop (`{ enabled, status }`): the user setting hides the
-  mic, the server-reported `SpeechToTextStatus` disables it with a real reason,
-  so an instance without a deployed model (e.g. a PR preview) explains itself
-  instead of failing at the first press. The composer pins itself open
-  (`composerPinnedOpen`, set by `onPointerDownCapture`) ONLY while it is ALREADY
-  expanded, where that pin stops a chrome tap from collapsing it
-  mid-interaction. Pinning while it is compact is actively harmful and must not
-  be reintroduced: it flips `compact` synchronously inside the same gesture, so
-  the collapsed bar becomes `inert` before the click lands and the tap is
-  swallowed — the mic tap merely expanded the composer instead of recording, and
-  the compact bar's abort tap did nothing at all. The bar's own controls expand
-  explicitly (`onExpandPointer`) when they mean to, so nothing in it needs the
-  pin. Dictation failures (no speech detected, denied permission, no device) are
-  TOASTS (`lib/toast.ts`, key `dictation`) rather than the composer's
-  attachment-error slot under the bar: they are transient feedback about a
-  gesture, while that slot belongs to the draft being sent and persists until
-  something replaces it. On a finished transcript the text is appended at the
-  caret remembered when dictation started (the collapse discards the live
-  selection) via `lib/insertTranscript.ts`, never auto-sent, and the composer
-  expands so it can be corrected. That focus is NOT inside a user gesture — the
-  transcript arrives from the network — and iOS Safari only raises the keyboard
-  for gesture-initiated focus, so expect the expansion to be reliable and the
-  keyboard to sometimes need one tap; keeping the textarea focused throughout
-  recording would restore exactly the keyboard thrash this design removes. There
-  is no hold-to-talk: one gesture (tap to start, tap to stop) serves pointer,
-  keyboard and assistive tech, and the button you press to start is no longer
-  the button you press to stop.
+  by the `dictation` prop (`{ enabled, status }`): the mic shows only when the
+  user setting is on and the server-reported `SpeechToTextStatus` is configured
+  (`lib/voiceAvailability.ts`); transient blockers disable it with a reason. The
+  composer pins itself open (`composerPinnedOpen`, set by
+  `onPointerDownCapture`) ONLY while it is ALREADY expanded, where that pin
+  stops a chrome tap from collapsing it mid-interaction. Pinning while it is
+  compact is actively harmful and must not be reintroduced: it flips `compact`
+  synchronously inside the same gesture, so the collapsed bar becomes `inert`
+  before the click lands and the tap is swallowed — the mic tap merely expanded
+  the composer instead of recording, and the compact bar's abort tap did nothing
+  at all. The bar's own controls expand explicitly (`onExpandPointer`) when they
+  mean to, so nothing in it needs the pin. Dictation failures (no speech
+  detected, denied permission, no device) are TOASTS (`lib/toast.ts`, key
+  `dictation`) rather than the composer's attachment-error slot under the bar:
+  they are transient feedback about a gesture, while that slot belongs to the
+  draft being sent and persists until something replaces it. On a finished
+  transcript the text is appended at the caret remembered when dictation started
+  (the collapse discards the live selection) via `lib/insertTranscript.ts`,
+  never auto-sent, and the composer expands so it can be corrected. That focus
+  is NOT inside a user gesture — the transcript arrives from the network — and
+  iOS Safari only raises the keyboard for gesture-initiated focus, so expect the
+  expansion to be reliable and the keyboard to sometimes need one tap; keeping
+  the textarea focused throughout recording would restore exactly the keyboard
+  thrash this design removes. There is no hold-to-talk: one gesture (tap to
+  start, tap to stop) serves pointer, keyboard and assistive tech, and the
+  button you press to start is no longer the button you press to stop.
 - On MOBILE the composer has no collapsed bar at all: the object dock's action
   row is the resting bottom edge there (`../docs/ui-shell.md`, Small Screens),
   and a collapsed composer under it would be two bottom bars with the same job.

@@ -55,7 +55,7 @@ export const SETTINGS_SECTION_IDS = [
   "naming",
   "session-status",
   "refinement",
-  "dictation",
+  "voice",
   "notifications",
   "worktrees",
   "skills",
@@ -465,50 +465,45 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
   ...modelSlot("sessionNaming", "naming", "Session naming"),
   ...modelSlot("sessionStatus", "session-status", "Session status"),
   ...modelSlot("promptRefinement", "refinement", "Prompt refinement"),
-  setting("speechToText.enabled", "dictation", "Dictation", BOOLEAN),
-  setting("speechToText.modelId", "dictation", "Recognition model", STRING, {
+  setting("speechToText.enabled", "voice", "Dictation", BOOLEAN),
+  setting("speechToText.modelId", "voice", "Recognition model", STRING, {
     hint: "Installed model directory; empty means the first installed model.",
   }),
   setting(
     "speechToText.numThreads",
-    "dictation",
+    "voice",
     "Recognizer threads",
     integer(stt.numThreads.min, stt.numThreads.max),
   ),
   setting(
     "speechToText.idleShutdownSeconds",
-    "dictation",
+    "voice",
     "Unload after idle",
     integer(stt.idleShutdownSeconds.min, stt.idleShutdownSeconds.max),
     { hint: "Seconds; 0 keeps the recognizer loaded." },
   ),
   setting(
     "speechToText.maxUtteranceSeconds",
-    "dictation",
+    "voice",
     "Longest utterance",
     integer(stt.maxUtteranceSeconds.min, stt.maxUtteranceSeconds.max),
     { hint: "Seconds." },
   ),
-  setting("speechToText.vocabulary", "dictation", "Vocabulary corrections", {
+  setting("speechToText.vocabulary", "voice", "Vocabulary corrections", {
     kind: "json",
     shape: `array of { from, to } replacements, at most ${stt.vocabularyEntries}`,
   }),
 
-  setting(
-    "speechConversation.enabled",
-    "dictation",
-    "Voice conversation",
-    BOOLEAN,
-  ),
+  setting("speechConversation.enabled", "voice", "Voice conversation", BOOLEAN),
   setting(
     "speechConversation.modelId",
-    "dictation",
+    "voice",
     "Streaming recognition model",
     STRING,
   ),
   setting(
     "speechConversation.numThreads",
-    "dictation",
+    "voice",
     "Streaming recognizer threads",
     integer(
       SPEECH_CONVERSATION_LIMITS.numThreads.min,
@@ -517,7 +512,7 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
   ),
   setting(
     "speechConversation.idleShutdownSeconds",
-    "dictation",
+    "voice",
     "Unload streaming recognizer after idle",
     integer(
       SPEECH_CONVERSATION_LIMITS.idleShutdownSeconds.min,
@@ -526,26 +521,26 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
   ),
   setting(
     "speechConversation.endpointSilenceSeconds",
-    "dictation",
+    "voice",
     "Conversation trailing silence",
     { kind: "number", ...SPEECH_CONVERSATION_LIMITS.endpointSilenceSeconds },
     { hint: "Seconds of silence before sending a spoken turn." },
   ),
 
-  setting("speechSynthesis.enabled", "dictation", "Spoken replies", BOOLEAN),
+  setting("speechSynthesis.enabled", "voice", "Spoken replies", BOOLEAN),
   setting(
     "speechSynthesis.voice",
-    "dictation",
+    "voice",
     "Kokoro voice",
     oneOf(KOKORO_ENGLISH_VOICES.map((voice) => voice.name)),
   ),
-  setting("speechSynthesis.speed", "dictation", "Speaking speed", {
+  setting("speechSynthesis.speed", "voice", "Speaking speed", {
     kind: "number",
     ...SPEECH_SYNTHESIS_LIMITS.speed,
   }),
   setting(
     "speechSynthesis.numThreads",
-    "dictation",
+    "voice",
     "Synthesis threads",
     integer(
       SPEECH_SYNTHESIS_LIMITS.numThreads.min,
@@ -554,7 +549,7 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
   ),
   setting(
     "speechSynthesis.idleShutdownSeconds",
-    "dictation",
+    "voice",
     "Unload voice model after idle",
     integer(
       SPEECH_SYNTHESIS_LIMITS.idleShutdownSeconds.min,

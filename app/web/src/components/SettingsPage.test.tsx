@@ -16,6 +16,7 @@ import {
   credentialProfilesForProvider,
   ModelsSection,
   SettingsPage,
+  VoiceSection,
 } from "./SettingsPage.tsx";
 import { settingsFixture } from "../../component-preview/fixtures/settings.ts";
 
@@ -784,5 +785,66 @@ describe("GitHub client-mode coverage sentence (Task-1449)", () => {
     expect(server).not.toContain("gateway&#x27;s GitHub connection");
     expect(server).not.toContain("GitHub is not connected at the gateway");
     expect(server).not.toContain("stored on the gateway&#x27;s page");
+  });
+});
+
+describe("voice settings", () => {
+  const settings = settingsFixture;
+  const toggle = (container: HTMLElement, label: string) =>
+    Array.from(container.querySelectorAll("label"))
+      .find((node) => node.textContent === label)!
+      .closest('[data-slot="field"]')!
+      .querySelector<HTMLButtonElement>('[role="switch"]')!;
+
+  it("switches Conversation on together with the spoken replies it needs", () => {
+    const onUpdate = vi.fn();
+    const { container } = mount(
+      <VoiceSection
+        settings={{
+          ...settings,
+          speechConversation: {
+            ...settings.speechConversation,
+            enabled: false,
+          },
+          speechSynthesis: { ...settings.speechSynthesis, enabled: false },
+        }}
+        status={null}
+        onUpdate={onUpdate}
+      />,
+    );
+
+    act(() => toggle(container, "Conversation").click());
+
+    expect(onUpdate).toHaveBeenCalledWith({
+      speechConversation: { ...settings.speechConversation, enabled: true },
+      speechSynthesis: { ...settings.speechSynthesis, enabled: true },
+    });
+  });
+
+  it("says why a feature is unavailable on this server", () => {
+    const { container } = mount(
+      <VoiceSection
+        settings={settings}
+        status={{
+          configured: false,
+          reason: "No speech model is deployed.",
+          availableModelIds: [],
+          maxUtteranceSeconds: 120,
+          conversation: {
+            configured: false,
+            reason: "No streaming model.",
+            availableModelIds: [],
+          },
+        }}
+        onUpdate={() => {}}
+      />,
+    );
+
+    expect(container.textContent).toContain(
+      "Not available on this server: No speech model is deployed.",
+    );
+    expect(container.textContent).toContain(
+      "Not available on this server: No streaming model.",
+    );
   });
 });

@@ -245,7 +245,7 @@ describe("SessionDockActions states", () => {
     ]);
   });
 
-  it("shows the mic disabled — never absent — when the server cannot dictate", () => {
+  it("hides the mic when the server cannot dictate", () => {
     const host = row({
       dictation: {
         enabled: true,
@@ -257,8 +257,6 @@ describe("SessionDockActions states", () => {
         },
       },
     });
-    const mic = control(host, "Start dictation");
-    expect(mic.disabled).toBe(true);
-    expect(mic.getAttribute("title")).toBe("No speech model deployed.");
+    expect(controls(host)).not.toContain("Start dictation");
   });
 });

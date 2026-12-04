@@ -132,18 +132,21 @@ What a test persists, such as discovered models, reaches every client.
 
 ## Speech conversation
 
-The Dictation page groups conversation controls separately from offline
-push-to-talk. It offers an installed streaming-model picker, endpoint silence,
-threads and idle release. The composer's Conversation toggle combines this
-settings group's enablement with independent streaming STT and TTS capabilities
-and synthesis enablement. Unavailable hosts show the reason. See the
+The Voice page (section id `voice`) starts with the Dictation and Conversation
+switches, each naming a missing host capability, then groups conversation
+controls separately from offline push-to-talk: an installed streaming-model
+picker, endpoint silence, threads and idle release. Switching Conversation on
+also enables spoken replies. The composer shows its Conversation button only
+when this group and synthesis are enabled and the host has streaming STT and
+TTS; it shows the dictation mic only when `speechToText.enabled` holds and the
+host has a recognition model. See the
 [web conversation contract](../app/web/docs/voice-conversation.md) for
 auto-send, spoken content and interruption behavior.
 
 `speechConversation` is independent of offline dictation's `speechToText` group.
-Its registry entries use the Dictation section. It defaults to enabled, the
-first installed streaming model, four threads, a 600-second idle shutdown, and
-1.2 seconds of trailing silence before the recognizer finalizes a segment. The
+Its registry entries use the Voice section. It defaults to enabled, the first
+installed streaming model, four threads, a 600-second idle shutdown, and 1.2
+seconds of trailing silence before the recognizer finalizes a segment. The
 silence setting accepts 0.3 to 5 seconds and applies to both silence-based
 endpoint rules; zero idle shutdown keeps the model resident. The intentional
 exception is the 120-second hard segment cap: unbroken speech forces a final
@@ -167,12 +170,12 @@ and final results use the same one-pass replacement engine as dictation.
 
 ## Speech synthesis
 
-`speechSynthesis` uses the Dictation registry section independently of STT.
-Defaults are enabled, `af_heart`, speed 1, eight CPU threads and a 600-second
-idle shutdown. Speed accepts 0.5 to 2; threads accept 1 to 32; idle shutdown
-accepts 0 to 86400 seconds, with zero keeping the model resident. Normalization
-clamps numeric bounds and replaces unknown persisted voices with `af_heart`.
-Registry writes reject unknown voices or out-of-range numbers before saving.
+`speechSynthesis` uses the Voice registry section independently of STT. Defaults
+are enabled, `af_heart`, speed 1, eight CPU threads and a 600-second idle
+shutdown. Speed accepts 0.5 to 2; threads accept 1 to 32; idle shutdown accepts
+0 to 86400 seconds, with zero keeping the model resident. Normalization clamps
+numeric bounds and replaces unknown persisted voices with `af_heart`. Registry
+writes reject unknown voices or out-of-range numbers before saving.
 
 The shared `KOKORO_ENGLISH_VOICES` list contains the 28 named English speakers
 from sherpa-onnx's Kokoro v1.0 table, with explicit speaker ids and a pinned
@@ -182,9 +185,9 @@ unavailable and the voice names for the picker. User enablement is separate from
 host capability. Thread changes reload the model on the next request; voice and
 speed changes reuse it. Preview requests may override voice/speed without saving
 settings, using
-[the synthesis endpoint](reference/server-speech.md#kokoro-synthesis). The
-Dictation page provides the named voice picker, speed and Preview voice. Preview
-uses current local voice/speed values even before a settings echo; stopping it,
+[the synthesis endpoint](reference/server-speech.md#kokoro-synthesis). The Voice
+page provides the named voice picker, speed and Preview voice. Preview uses
+current local voice/speed values even before a settings echo; stopping it,
 hiding the page or leaving Settings cancels fetch and playback.
 
 ## Personal Assistant working directory

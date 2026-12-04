@@ -86,9 +86,9 @@ function conversationUnavailable(
   >,
 ): string | undefined {
   if (!options.settings?.speechConversation.enabled)
-    return "Enable conversation in Dictation settings.";
+    return "Enable conversation in Voice settings.";
   if (!options.settings.speechSynthesis.enabled)
-    return "Enable spoken replies in Dictation settings.";
+    return "Enable spoken replies in Voice settings.";
   if (!options.status?.conversation?.configured)
     return (
       options.status?.conversation?.reason ??

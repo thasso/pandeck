@@ -7,6 +7,7 @@ import { useTouchComposerMode } from "../../hooks/useTouchComposerMode.ts";
 import { insertTranscript } from "../../lib/insertTranscript.ts";
 import { refineText, type RefineTextOptions } from "../../lib/refineText.ts";
 import { showToast, TOAST_DWELL_MS } from "../../lib/toast.ts";
+import { dictationShown } from "../../lib/voiceAvailability.ts";
 import {
   DictationDiscardButton,
   DictationLiveRegion,
@@ -41,7 +42,7 @@ export interface CommentRefineOptions extends RefineTextOptions {
 }
 
 export interface CommentDictationOptions {
-  /** The user setting: false omits the mic rather than leaving a broken control. */
+  /** The user setting; the mic shows only when it and the server allow it. */
   enabled: boolean;
   /** Deployment availability and recording limit reported by the server. */
   status: SpeechToTextStatus | null;
@@ -237,15 +238,11 @@ export function CommentComposer({
       });
     },
   });
-  const dictationVisible = Boolean(dictation?.enabled);
+  const dictationVisible = dictationShown(dictation);
   const recording = isDictationRecording(speech.phase);
   const dictationDisabledReason =
     speech.unavailableReason ??
     dictation?.disabledReason ??
-    (dictation?.status?.configured === false
-      ? (dictation.status.reason ??
-        "Dictation is not configured on this server.")
-      : undefined) ??
     (speech.busyElsewhere
       ? "Dictation is in use in another composer"
       : undefined) ??

@@ -12,6 +12,7 @@ import {
 import type { SpeechToTextStatus } from "@assistant/shared";
 import { useDictation } from "../hooks/useDictation.ts";
 import { showToast, TOAST_DWELL_MS } from "../lib/toast.ts";
+import { dictationShown } from "../lib/voiceAvailability.ts";
 import { COMPOSER_PLACEHOLDER, COMPOSER_STREAMING_LABEL } from "./Composer.tsx";
 import { Button } from "@/components/ui/button";
 import {
@@ -166,16 +167,10 @@ export function SessionDockActions({
       }),
   });
 
-  // The user setting hides the mic; a server that cannot dictate (no model
-  // deployed, e.g. a PR preview) shows it DISABLED with the reason instead. An
-  // absent button reads as an unbuilt feature.
-  const available = Boolean(dictation.enabled);
+  // Shown only when the user has dictation on AND the server can transcribe.
+  const available = dictationShown(dictation);
   const disabledReason =
     speech.unavailableReason ??
-    (dictation.status?.configured === false
-      ? (dictation.status.reason ??
-        "Dictation is not configured on this server.")
-      : undefined) ??
     (speech.busyElsewhere
       ? "Dictation is in use in another composer"
       : undefined);
