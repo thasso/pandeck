@@ -11,11 +11,8 @@ import type {
   WorktreeComment,
   WorktreeRecord,
 } from "@assistant/shared";
-import {
-  SendCommentsSheet,
-  type SendCommentsSession,
-  type SendCommentsTarget,
-} from "../review/SendCommentsSheet.tsx";
+import type { SendCommentsTarget } from "../review/SendCommentsSheet.tsx";
+import { SessionTargetSheet } from "../review/SessionTargetSheet.tsx";
 import { useRoutePrimaryAction } from "../shell/RoutePrimaryAction.tsx";
 import {
   firstLineOf,
@@ -86,34 +83,40 @@ export function WorktreeReviewSubmitSheet({
   // sheet does: every way in owes the reader the action the slot displaced.
   const primary = useRoutePrimaryAction();
   return (
-    <SendCommentsSheet
+    <SessionTargetSheet
       count={commentIds.length}
-      sessions={worktreeSendSessions(worktree, sessions)}
-      newLabel="New session in this worktree"
-      newDetail="Continue on the new-session page to pick the model and edit the prompt"
-      newSubmitLabel="Continue to session draft"
+      intro="The session can reply to, edit and resolve the threads you send."
+      sessions={sessions}
+      suggested={worktreeSendSessions(worktree, sessions)}
+      // The server only hands a worktree's threads to sessions running in it.
+      offerOthers={false}
+      newDetail="A draft in this worktree, to pick the model and edit the prompt"
       onClose={onClose}
-      onSend={(target) => onSubmit(commentIds, target)}
-      {...(primary
-        ? { startWithout: { label: primary.label, onRun: primary.onRun } }
-        : {})}
+      onNew={() => onSubmit(commentIds, { kind: "new" })}
+      onSend={(sessionId, message) =>
+        onSubmit(commentIds, {
+          kind: "existing",
+          sessionId,
+          ...(message ? { additionalPrompt: message } : {}),
+        })
+      }
+      startWithout={
+        primary ? { label: primary.label, onRun: primary.onRun } : undefined
+      }
     />
   );
 }
 
-/** Sessions already executing in this worktree are the natural targets. */
+/** Sessions running in this worktree, most recently active first. */
 function worktreeSendSessions(
   worktree: WorktreeRecord,
   sessions: SessionListItem[],
-): SendCommentsSession[] {
+) {
   return sessions
-    .filter(
-      (session) =>
-        worktree.sessionIds.includes(session.id) && !session.archived,
-    )
+    .filter((session) => worktree.sessionIds.includes(session.id))
+    .sort((a, b) => b.updatedAt - a.updatedAt)
     .map((session) => ({
-      id: session.id,
-      title: session.title || session.id,
-      linked: true,
+      sessionId: session.id,
+      detail: "Runs in this worktree",
     }));
 }
