@@ -171,12 +171,14 @@ on the edge"):
   git on that machine; the user's token stays in the gateway. Pushes go through
   the edge's git route with the user's token, which the edge reads per request
   and never hands out; a client receives only a ticket (Task-1447). Fetches
-  through the same route use a read installation token for the one repository,
-  minted per request at the edge and never handed out (Task-1567). Pandeck's own
-  GitHub API calls in client mode, writes included, go through the edge's
-  `github.api` forwarder with the user's token, again read per request and never
-  handed out, only for a closed allowlist and never with an installation token
-  (Task-1448).
+  through the same route use a read installation token for the one repository:
+  per request the edge asks the vault for it, and the vault answers only after
+  the user's token proves that call's repository, from its cache or by a fresh
+  mint. The edge holds that token for the request and never hands it out, and
+  never mints one (Task-1567). Pandeck's own GitHub API calls in client mode,
+  writes included, go through the edge's `github.api` forwarder with the user's
+  token, again read per request and never handed out, only for a closed
+  allowlist and never with an installation token (Task-1448).
 - The user's GitHub personal access token (Task-1566) is a second sealed vault
   record, `github-pat` (`gateway-vault/1.4`), stored from the gateway page after
   GitHub's `/user` names the same account as the user's connection. The edge

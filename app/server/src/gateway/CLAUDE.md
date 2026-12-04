@@ -34,9 +34,9 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
   inspected.
 - Outside the page, only `approveAutomatically` decides an enrollment request,
   after a devbox proof: a Google token for Coder's client that the allow rule
-  admits, still before the `notAfter` fixed at token info when the registry lock
-  is held, and once per token (hash kept 61 min). It finds or creates the user
-  like sign-in, binds no claim, keeps the token in memory.
+  admits, still before the `notAfter` fixed at token info under the registry
+  lock, and once per token (hash kept 61 min). It finds or creates the user like
+  sign-in, binds no claim, uses the token once, in memory.
 - A vault with recipients keeps credentials on disk only sealed
   (`sealedStore.ts`), plaintext only under its tmpfs `accounts/`, written by
   unlock. Each writer seals in its lane; the sweep never overwrites a record

@@ -21,7 +21,8 @@ read groups; Settings → GitHub's toggle and the gateway connection gate it.
 Differences from the local tools:
 
 - **Notifications** (`github_list_notifications`) are not offered: a GitHub App
-  cannot read them.
+  cannot read them. The local tool reads the Settings token, so in server mode
+  it works only with Settings → GitHub enabled and a token stored.
 - **Binary files:** `github_get_content` answers status `binary` with the file's
   metadata and a note, never its bytes; `github_download_file` fetches the whole
   file into the session's attachments (below).
