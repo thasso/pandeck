@@ -1,14 +1,16 @@
 /**
- * The edge's git push route (Task-1447): `git push` to github.com with the
- * user's own GitHub token, which never leaves the gateway (R-ME). git on an
- * enrolled machine pushes to the relay's loopback listener, which carries the
- * request to the edge's model port.
+ * The edge's git route (Task-1447, fetches Task-1567): `git push`, `fetch`
+ * and `clone` to github.com with a credential that never leaves the gateway
+ * (`gitRouteCredential.ts`; R-ME). git on an enrolled machine talks to the
+ * relay's loopback listener, which carries the request to the edge's model
+ * port.
  *
  * This module holds what the route's transport is built on:
  *
  * - the targets: only
- *   `GET /github-git/<owner>/<repo>[.git]/info/refs?service=git-receive-pack`
- *   and `POST /github-git/<owner>/<repo>[.git]/git-receive-pack`
+ *   `GET /github-git/<owner>/<repo>[.git]/info/refs?service=<service>` and
+ *   `POST /github-git/<owner>/<repo>[.git]/<service>`, `<service>` being
+ *   `git-receive-pack` (push) or `git-upload-pack` (fetch)
  *   ({@link parseGitPushTarget}), and the fixed path logs and records show for
  *   any target under the prefix ({@link gitPushShownPath});
  * - push tickets: `git.pushTicket` on the client socket mints one for the
@@ -35,6 +37,7 @@ export const GIT_PUSH_PREFIX = "/github-git/";
 export const GIT_PUSH_SHOWN_PATHS = {
   infoRefs: "/github-git/info-refs",
   receivePack: "/github-git/receive-pack",
+  uploadPack: "/github-git/upload-pack",
   other: "/github-git/other",
 } as const;
 const TICKET_TTL_MS = 600_000;
@@ -43,17 +46,25 @@ const TICKETS_PER_CLIENT = 32;
 export const PUSH_TICKET_RE = /^pdpt_[A-Za-z0-9_-]{43}$/;
 
 const GITHUB_HOST = "github.com";
-const INFO_REFS_QUERY = "service=git-receive-pack";
+/** The info/refs query for each service, exactly. */
+const INFO_REFS_QUERIES = {
+  "service=git-receive-pack": "receive-pack",
+  "service=git-upload-pack": "upload-pack",
+} as const satisfies Record<string, GitService>;
 const PATH_RE = /^([^/]+)\/([^/]+)$/;
 
 // --- targets ------------------------------------------------------------
 
-type GitPushOp = "info-refs" | "receive-pack";
+/** The git service a request is for: push or fetch. */
+export type GitService = "receive-pack" | "upload-pack";
+type GitPushOp = "info-refs" | GitService;
 
 export interface GitPushTarget {
   owner: string;
   repo: string;
+  /** `info-refs` (a GET), or the POST of its service. */
   op: GitPushOp;
+  service: GitService;
 }
 
 /**
@@ -76,10 +87,10 @@ function githubRepository(
 }
 
 /**
- * The push a target asks for, or `not-push` with its status: 404 for a path
- * that names no git operation, 403 for anything else this route refuses
- * (upload-pack, another method or query, an escape, an extra or empty
- * segment, a name outside the vault's rules).
+ * The git request a target asks for, or `not-push` with its status: 404 for
+ * a path that names no git operation, 403 for anything else this route
+ * refuses (another method or query, an escape, an extra or empty segment, a
+ * name outside the vault's rules).
  */
 export function parseGitPushTarget(
   method: string | undefined,
@@ -91,7 +102,7 @@ export function parseGitPushTarget(
   const mark = url.indexOf("?");
   const path = mark < 0 ? url : url.slice(0, mark);
   const query = mark < 0 ? undefined : url.slice(mark + 1);
-  const op: GitPushOp | "upload-pack" | undefined = path.endsWith("/info/refs")
+  const op: GitPushOp | undefined = path.endsWith("/info/refs")
     ? "info-refs"
     : path.endsWith("/git-receive-pack")
       ? "receive-pack"
@@ -99,14 +110,21 @@ export function parseGitPushTarget(
         ? "upload-pack"
         : undefined;
   if (op === undefined) return notPush(404);
-  if (op === "upload-pack" || path.includes("%")) return notPush(403);
+  if (path.includes("%")) return notPush(403);
   const parts = path.slice(GIT_PUSH_PREFIX.length).split("/");
+  const service: GitService | undefined =
+    op !== "info-refs"
+      ? op
+      : query !== undefined && Object.hasOwn(INFO_REFS_QUERIES, query)
+        ? INFO_REFS_QUERIES[query as keyof typeof INFO_REFS_QUERIES]
+        : undefined;
   const shaped =
-    op === "info-refs"
-      ? parts.length === 4 && method === "GET" && query === INFO_REFS_QUERY
-      : parts.length === 3 && method === "POST" && query === undefined;
+    service !== undefined &&
+    (op === "info-refs"
+      ? parts.length === 4 && method === "GET"
+      : parts.length === 3 && method === "POST" && query === undefined);
   const name = shaped ? githubRepository(parts[0]!, parts[1]!) : undefined;
-  return name ? { ...name, op } : notPush(403);
+  return name && service ? { ...name, op, service } : notPush(403);
 }
 
 /**
@@ -119,6 +137,7 @@ export function gitPushShownPath(url: string): string | undefined {
   if (path.endsWith("/info/refs")) return GIT_PUSH_SHOWN_PATHS.infoRefs;
   if (path.endsWith("/git-receive-pack"))
     return GIT_PUSH_SHOWN_PATHS.receivePack;
+  if (path.endsWith("/git-upload-pack")) return GIT_PUSH_SHOWN_PATHS.uploadPack;
   return GIT_PUSH_SHOWN_PATHS.other;
 }
 
@@ -247,9 +266,18 @@ export function pushTicketFor(
  */
 const REFUSALS = {
   origin: [403, "Requests from a browser are refused."],
-  "not-push": [403, "This route serves git push to github.com only."],
-  "content-type": [415, "This route serves git push to github.com only."],
-  "bad-request": [400, "This route serves git push to github.com only."],
+  "not-push": [
+    403,
+    "This route serves git fetch and push for github.com only.",
+  ],
+  "content-type": [
+    415,
+    "This route serves git fetch and push for github.com only.",
+  ],
+  "bad-request": [
+    400,
+    "This route serves git fetch and push for github.com only.",
+  ],
   ticket: [
     401,
     "This push needs a ticket from the relay's git credential helper.",
@@ -285,6 +313,28 @@ const REFUSALS = {
     403,
     "GitHub redirected this repository; update the remote URL to its new name.",
   ],
+  // Task-1567: the credential rule's refusals (`gitRouteCredential.ts`).
+  uncovered: [
+    404,
+    "Repository not found through the gateway: the gateway's GitHub App does not cover it (or you have no access), and no personal access token is in use.",
+  ],
+  "coverage-unknown": [
+    503,
+    "The gateway could not check whether its GitHub App covers this repository; try again.",
+  ],
+  "pat-other-user": [
+    403,
+    "The personal access token on the gateway belongs to another GitHub account than your GitHub connection; replace or remove it on the gateway page.",
+  ],
+  "identity-unproven": [
+    403,
+    "Your GitHub connection on the gateway needs to be connected again before its personal access token can be used; reconnect or remove GitHub on the gateway page.",
+  ],
+  "pat-rejected": [
+    403,
+    "GitHub rejected the personal access token; replace it on the gateway page.",
+  ],
+  "no-read": [403, "No read access to this repository through the gateway."],
   upstream: [502, "GitHub did not answer the push; try again."],
   timeout: [504, "GitHub did not answer the push in time."],
 } as const satisfies Record<string, readonly [number, string]>;

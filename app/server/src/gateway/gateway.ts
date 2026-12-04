@@ -150,6 +150,11 @@ export interface GatewayOptions {
   githubGitEndpoint?: TokenEndpoint;
   gitPushLimits?: Partial<GitPushLimits>;
   gitPushDebug?: (event: GitPushEvent) => void;
+  /**
+   * Test seam (Task-1567): where the client listener reaches api.github.com
+   * (its TLS name unchanged): rule C′, `github.api` and the PAT check.
+   */
+  githubApiEndpoint?: TokenEndpoint;
 }
 
 export interface RunningGateway {
@@ -363,6 +368,7 @@ export async function startGateway(
         modelDeadlines: options.modelDeadlines,
         enrollIdle: options.enrollIdle,
         githubGitEndpoint: options.githubGitEndpoint,
+        githubApiEndpoint: options.githubApiEndpoint,
         gitPushLimits: options.gitPushLimits,
         gitPushDebug: options.gitPushDebug,
       },

@@ -23,35 +23,72 @@ const OWNER = "castlabs";
 const REPO = "fake-repo";
 const RECEIVE = `/github-git/${OWNER}/${REPO}.git/git-receive-pack`;
 const INFO = `/github-git/${OWNER}/${REPO}.git/info/refs?service=git-receive-pack`;
+const UPLOAD = `/github-git/${OWNER}/${REPO}.git/git-upload-pack`;
+const UPLOAD_INFO = `/github-git/${OWNER}/${REPO}.git/info/refs?service=git-upload-pack`;
 
 /** A ticket in the edge's shape that no store minted. */
 const unminted = (): string => `pdpt_${randomBytes(32).toString("base64url")}`;
 
-test("E-shape: the parser accepts exactly the two push shapes and names the op", () => {
+test("E-shape: the parser accepts exactly the push and fetch shapes and names op and service (Task-1567 V1)", () => {
   assert.deepEqual(parseGitPushTarget("GET", INFO), {
     owner: OWNER,
     repo: REPO,
     op: "info-refs",
+    service: "receive-pack",
   });
   assert.deepEqual(
     parseGitPushTarget(
       "GET",
       "/github-git/o/r/info/refs?service=git-receive-pack",
     ),
-    { owner: "o", repo: "r", op: "info-refs" },
+    { owner: "o", repo: "r", op: "info-refs", service: "receive-pack" },
   );
   assert.deepEqual(parseGitPushTarget("POST", RECEIVE), {
     owner: OWNER,
     repo: REPO,
     op: "receive-pack",
+    service: "receive-pack",
   });
   assert.deepEqual(
     parseGitPushTarget("POST", "/github-git/o/x.git.git/git-receive-pack"),
-    { owner: "o", repo: "x.git", op: "receive-pack" },
+    { owner: "o", repo: "x.git", op: "receive-pack", service: "receive-pack" },
+  );
+  // Fetch: both forms, with and without `.git`, names kept as written.
+  assert.deepEqual(parseGitPushTarget("GET", UPLOAD_INFO), {
+    owner: OWNER,
+    repo: REPO,
+    op: "info-refs",
+    service: "upload-pack",
+  });
+  assert.deepEqual(
+    parseGitPushTarget(
+      "GET",
+      "/github-git/O/Rr/info/refs?service=git-upload-pack",
+    ),
+    { owner: "O", repo: "Rr", op: "info-refs", service: "upload-pack" },
+  );
+  assert.deepEqual(parseGitPushTarget("POST", UPLOAD), {
+    owner: OWNER,
+    repo: REPO,
+    op: "upload-pack",
+    service: "upload-pack",
+  });
+  assert.deepEqual(
+    parseGitPushTarget("POST", "/github-git/o/r/git-upload-pack"),
+    { owner: "o", repo: "r", op: "upload-pack", service: "upload-pack" },
   );
   const refused: [string, string, 403 | 404][] = [
-    ["GET", "/github-git/o/r.git/info/refs?service=git-upload-pack", 403],
-    ["POST", "/github-git/o/r.git/git-upload-pack", 403],
+    ["GET", `${UPLOAD_INFO}&x=1`, 403],
+    ["GET", "/github-git/o/r.git/info/refs?service=git-upload-pac", 403],
+    ["GET", "/github-git/o/r.git/info/refs?service=GIT-UPLOAD-PACK", 403],
+    ["GET", "/github-git/o/r.git/info/refs?service=git-upload-archive", 403],
+    ["GET", "/github-git/o/r.git/info/refs?service=__proto__", 403],
+    ["POST", UPLOAD_INFO, 403],
+    ["GET", UPLOAD, 403],
+    ["POST", `${UPLOAD}?x=1`, 403],
+    ["POST", "/github-git/o/%2e%2e/git-upload-pack", 403],
+    ["POST", "/github-git/o/x/r.git/git-upload-pack", 403],
+    ["POST", "/github-git/o/.git/git-upload-pack", 403],
     ["GET", `${INFO}&x=1`, 403],
     ["GET", "/github-git/o/r.git/info/refs", 403],
     ["POST", `${RECEIVE}?x=1`, 403],
@@ -79,16 +116,24 @@ test("E-shape: the parser accepts exactly the two push shapes and names the op",
       "POST",
       `/github-git/${"a".repeat(39)}/r/git-receive-pack`,
     ),
-    { owner: "a".repeat(39), repo: "r", op: "receive-pack" },
+    {
+      owner: "a".repeat(39),
+      repo: "r",
+      op: "receive-pack",
+      service: "receive-pack",
+    },
   );
 });
 
-test("E-shape: the shown path is one of three fixed paths for any target under the prefix", () => {
+test("E-shape: the shown path is one of four fixed paths for any target under the prefix", () => {
   assert.equal(gitPushShownPath(INFO), GIT_PUSH_SHOWN_PATHS.infoRefs);
+  assert.equal(gitPushShownPath(UPLOAD_INFO), GIT_PUSH_SHOWN_PATHS.infoRefs);
   assert.equal(gitPushShownPath(RECEIVE), GIT_PUSH_SHOWN_PATHS.receivePack);
+  assert.equal(gitPushShownPath(UPLOAD), GIT_PUSH_SHOWN_PATHS.uploadPack);
+  assert.equal(GIT_PUSH_SHOWN_PATHS.uploadPack, "/github-git/upload-pack");
   for (const url of [
     "/github-git/",
-    "/github-git/o/r.git/git-upload-pack",
+    "/github-git/o/r.git/git-upload-archive",
     "/github-git/%zz/../?x=y",
     `/github-git/${"x".repeat(5000)}`,
   ])
@@ -189,6 +234,12 @@ test("E-map: every refusal has its status and the marked fixed text, the ticket'
     moved: 403,
     upstream: 502,
     timeout: 504,
+    uncovered: 404,
+    "coverage-unknown": 503,
+    "pat-other-user": 403,
+    "identity-unproven": 403,
+    "pat-rejected": 403,
+    "no-read": 403,
   };
   for (const [code, status] of Object.entries(expected) as [
     GitPushRefusal,
@@ -202,7 +253,16 @@ test("E-map: every refusal has its status and the marked fixed text, the ticket'
       code,
     );
     // Fixed texts: no request, repository or upstream string.
-    for (const word of [OWNER, REPO, "github-git", "pdpt_", "Basic"])
+    for (const word of [
+      OWNER,
+      REPO,
+      "github-git",
+      "pdpt_",
+      "Basic",
+      "ghp_",
+      "github_pat_",
+      "x-access-token",
+    ])
       assert.ok(!refusal.body.includes(word), `${code}: ${word}`);
   }
   assert.equal(

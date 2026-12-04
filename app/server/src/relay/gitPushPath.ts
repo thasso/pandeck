@@ -17,6 +17,7 @@ export const PUSH_ALPN = "pandeck-push/1";
 export const GIT_PUSH_SHOWN_PATHS = {
   infoRefs: "/github-git/info-refs",
   receivePack: "/github-git/receive-pack",
+  uploadPack: "/github-git/upload-pack",
   other: "/github-git/other",
 } as const;
 
@@ -27,5 +28,6 @@ export function gitPushShownPath(url: string): string | undefined {
   if (path.endsWith("/info/refs")) return GIT_PUSH_SHOWN_PATHS.infoRefs;
   if (path.endsWith("/git-receive-pack"))
     return GIT_PUSH_SHOWN_PATHS.receivePack;
+  if (path.endsWith("/git-upload-pack")) return GIT_PUSH_SHOWN_PATHS.uploadPack;
   return GIT_PUSH_SHOWN_PATHS.other;
 }

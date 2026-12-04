@@ -112,8 +112,10 @@ async function inspectTarget(
       "Tag publication requires exactly one push URL for the upstream remote.",
     );
   // A push-route URL (Task-1447) binds, shows and reaches its real
-  // destination: ls-remote takes the https read path, and the push is
-  // rewritten onto the route again by the account's pushInsteadOf.
+  // destination: ls-remote takes the https read path, which the account's
+  // namespace insteadOf rewrites onto the route for its own login (castlabs
+  // stays direct), and the push is rewritten onto the route again by the
+  // account's push config (pushInsteadOf for castlabs, insteadOf for login).
   const pushUrl = canonicalGithubPushUrl(pushUrls[0]);
   return {
     side,

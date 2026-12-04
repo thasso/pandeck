@@ -160,19 +160,25 @@ on the edge"):
   `{contents: read, metadata: read}`, and hands it out only when GitHub's answer
   proves both. A token that fails the proof is revoked; a call whose record
   changed meanwhile drops its token. R-ME: every GitHub write uses the user's
-  own token on the gateway, never an installation token. GitHub does not enforce
-  this; the vault's lack of any write path and its proof of every token do. The
-  gateway page connects GitHub through the vault's connect (Task-1445), and its
-  "Check repository access" is the edge's first `github.token` caller: the edge
-  drops the token at once and answers only its expiry. Through `git.credential`
-  (Task-1446), the read installation token for one repository is the first
-  gateway-held credential a client receives, for git on that machine; the user's
-  token stays in the gateway. Pushes go through the edge's push route with the
-  user's token, which the edge reads per request and never hands out; a client
-  receives only a push ticket (Task-1447). Pandeck's own GitHub API calls in
-  client mode, writes included, go through the edge's `github.api` forwarder
-  with the user's token, again read per request and never handed out, only for a
-  closed allowlist and never with an installation token (Task-1448).
+  own credential on the gateway (their connection's token, or their personal
+  access token where the identity rule below allows it), never an installation
+  token. GitHub does not enforce this; the vault's lack of any write path and
+  its proof of every token do. The gateway page connects GitHub through the
+  vault's connect (Task-1445), and its "Check repository access" is the edge's
+  first `github.token` caller: the edge drops the token at once and answers only
+  its expiry. Through `git.credential` (Task-1446), the read installation token
+  for one repository is the first gateway-held credential a client receives, for
+  git on that machine; the user's token stays in the gateway. Pushes go through
+  the edge's git route with the user's token, which the edge reads per request
+  and never hands out; a client receives only a ticket (Task-1447). Fetches
+  through the same route use a read installation token for the one repository:
+  per request the edge asks the vault for it, and the vault answers only after
+  the user's token proves that call's repository, from its cache or by a fresh
+  mint. The edge holds that token for the request and never hands it out, and
+  never mints one (Task-1567). Pandeck's own GitHub API calls in client mode,
+  writes included, go through the edge's `github.api` forwarder with the user's
+  token, again read per request and never handed out, only for a closed
+  allowlist and never with an installation token (Task-1448).
 - The user's GitHub personal access token (Task-1566) is a second sealed vault
   record, `github-pat` (`gateway-vault/1.4`), stored from the gateway page after
   GitHub's `/user` names the same account as the user's connection. The edge
@@ -181,14 +187,20 @@ on the edge"):
   connection cannot see a repository (a repository it sees stays the
   connection's, U4) or where no connection exists, and Pandeck's `github.api`
   calls (`credential: "pat"`, `gateway-client/1.7`) for a repository the GitHub
-  App does not cover; git never sees it. Its use is off unless the edge's
-  `githubPersonalTokens` switch, read at edge start, is on. Identity fails
-  closed: the token is used only when no connection exists or the connection's
-  `githubUserId` equals the record's; a connection that cannot be read whole, or
-  that names another account, refuses the call with a fixed text instead of
-  falling back. The token reaches `https://api.github.com` only; a file's
-  `download_url` (`github_download_file`) and every later hop are fetched
-  without it.
+  App does not cover. It also authenticates the edge's git route, read per
+  request, for fetch and push of a repository the edge has proven uncovered
+  (Task-1567): the edge asks GitHub with the user's own token, and only a 404
+  for the repository, or a public repository missing from complete listings of
+  the user's App installations, counts as uncovered; anything it cannot decide
+  never uses the token. Git on the client never sees the token. Its use is off
+  unless the edge's `githubPersonalTokens` switch, read at edge start, is on.
+  Identity fails closed: the token is used only when no connection exists (never
+  on the git route, whose coverage check needs the connection) or the
+  connection's `githubUserId` equals the record's; a connection that cannot be
+  read whole, or that names another account, refuses the call with a fixed text
+  instead of falling back. The token reaches `https://api.github.com` and, for
+  the git route, `https://github.com` only; a file's `download_url`
+  (`github_download_file`) and every later hop are fetched without it.
 - The gateway hands tools typed credential outcomes and never builds a tool
   error; only fixed, edge-owned tool texts reach a caller. Two exceptions, each
   sanitized and capped and reaching only that user's caller:

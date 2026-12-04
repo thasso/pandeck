@@ -545,6 +545,12 @@ export interface EdgeExtras {
   githubGitEndpoint?: TokenEndpoint;
   gitPushLimits?: Partial<GitPushLimits>;
   gitPushDebug?: (event: GitPushEvent) => void;
+  /**
+   * Tests only, as `oidcTestOptions`: where the client listener reaches
+   * api.github.com (its TLS name stays `api.github.com`): the git route's
+   * coverage reads (Task-1567), `github.api` and the PAT check.
+   */
+  githubApiEndpoint?: TokenEndpoint;
 }
 
 export interface RunningEdge {
@@ -634,6 +640,9 @@ export async function startEdge(
       : {}),
     ...(extras.githubGitEndpoint
       ? { githubGitEndpoint: extras.githubGitEndpoint }
+      : {}),
+    ...(extras.githubApiEndpoint
+      ? { githubApiEndpoint: extras.githubApiEndpoint }
       : {}),
     ...(extras.gitPushLimits ? { gitPushLimits: extras.gitPushLimits } : {}),
     ...(extras.gitPushDebug ? { gitPushDebug: extras.gitPushDebug } : {}),

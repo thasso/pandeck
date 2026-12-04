@@ -22,7 +22,12 @@
  * 32 MiB pushes on one stack and each process's fitted slope; a separate
  * gate run once per head, never a V7 run, never retried) or `stamp` (D52: the
  * D16 keep-alive row repeated with its answer noticed on the event and by
- * 20 and 200 ms polling; the close times must not move). Everything it
+ * 20 and 200 ms polling; the close times must not move) or `fetch`
+ * (Task-1567 V7: only the fetch row, which `gate` and `quick` run before
+ * the model rows; a shakedown, never a gate result) or `pat` (Task-1567 V5:
+ * only the PAT row, its vault a sealing process of its own, which `gate` and
+ * `quick` run after the fetch row; a shakedown, never a gate result).
+ * Everything it
  * writes, the bundle included, stays under the scratch directory. It exits non-zero unless the
  * bundle holds no unbundled import and the fixture prints its success line
  * within the mode's deadline; a late child is killed and awaited.
@@ -62,6 +67,10 @@ const DEADLINES_MS = {
   // 500 pushes of at most 5 s each, the self-test and the 10 s residual.
   soak: 75 * 60_000,
   stamp: 5 * 60_000,
+  // Two slow 512 MiB answers (about 62 s each), a clone, the 10 s residual.
+  fetch: 10 * 60_000,
+  // Three small real git runs and a refused one on one stack.
+  pat: 5 * 60_000,
 };
 
 function fail(message) {
@@ -73,7 +82,7 @@ const scratch = process.argv[2];
 const mode = process.argv[3] ?? "gate";
 if (!scratch)
   fail(
-    "usage: bun scripts/bun-git-push-check.mjs <dir> [gate|selftest|regression|quick|model|soak|stamp]",
+    "usage: bun scripts/bun-git-push-check.mjs <dir> [gate|selftest|regression|quick|model|soak|stamp|fetch|pat]",
   );
 if (!(mode in DEADLINES_MS)) fail(`unknown mode ${JSON.stringify(mode)}.`);
 if (!process.versions.bun)

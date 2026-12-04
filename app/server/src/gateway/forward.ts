@@ -193,6 +193,11 @@ export interface RawObservation {
   countResponse(bytes: number): void;
   /** Shown on the line only, never recorded. */
   upstreamConnectMs(ms: number): void;
+  /**
+   * The credential class the upstream got (Task-1567), shown on the line
+   * only, never recorded: a fixed word, never a value.
+   */
+  credential(kind: "user" | "pat" | "installation"): void;
   complete(): void;
   /** Closed before whole, with a fixed reason. */
   failed(reason: string): void;
@@ -1451,11 +1456,17 @@ export function createForwarder(deps: ForwarderDeps): {
      * A git push connection the raw handler answers (`gitPushRoute.ts`):
      * classed as `observeLocal`'s answers are, its refusal's code winning,
      * and failed when it closed before whole. The line carries
-     * `upstreamConnectMs`, -1 until an upstream connected.
+     * `upstreamConnectMs`, -1 until an upstream connected, and the
+     * credential class, `none` until one was chosen.
      */
     observeRaw(req, admitted, shownPath) {
       const trace = startTrace(req, undefined, admitted, shownPath);
-      trace.lineExtra = " upstreamConnectMs=-1";
+      let connectMs = -1;
+      let credential = "none";
+      const extra = () => {
+        trace.lineExtra = ` upstreamConnectMs=${connectMs} credential=${credential}`;
+      };
+      extra();
       let refused: string | undefined;
       let status: number | null = null;
       return {
@@ -1473,7 +1484,12 @@ export function createForwarder(deps: ForwarderDeps): {
           trace.responseBytes += bytes;
         },
         upstreamConnectMs(ms) {
-          trace.lineExtra = ` upstreamConnectMs=${ms}`;
+          connectMs = ms;
+          extra();
+        },
+        credential(kind) {
+          credential = kind;
+          extra();
         },
         complete() {
           if (refused === undefined)
