@@ -366,3 +366,193 @@ test("C′ step 2: an installation listing error, invalid installation ids and t
   );
   assert.equal(await check({ totalMs: 200 }), "unknown", "total deadline");
 });
+
+test("C′ step 2 (F001): a repeated id makes a listing unknown, within or across pages, for installations and repositories", async () => {
+  routes.set(REPO_PATH, json(200, repoBody({ private: false })));
+  const one = (id: number) =>
+    json(200, { total_count: 1, installations: [{ id }] });
+
+  // Repositories, across pages: total 101, page 1 ids 100..199, page 2
+  // repeats 199. Only 100 distinct repositories were seen.
+  routes.set(installationsPath(1), one(7));
+  routes.set(
+    reposPath(7, 1),
+    json(200, { total_count: 101, repositories: ids(100, 100) }),
+  );
+  routes.set(
+    reposPath(7, 2),
+    json(200, { total_count: 101, repositories: [{ id: 199 }] }),
+  );
+  assert.equal(await check(), "unknown", "repositories: across pages");
+  // Control: the same listing with a distinct last id is complete.
+  routes.set(
+    reposPath(7, 2),
+    json(200, { total_count: 101, repositories: [{ id: 200 }] }),
+  );
+  assert.equal(await check(), "uncovered", "repositories: distinct control");
+
+  // Repositories, within one page that meets total_count.
+  routes.set(
+    reposPath(7, 1),
+    json(200, { total_count: 2, repositories: [{ id: 1 }, { id: 1 }] }),
+  );
+  assert.equal(await check(), "unknown", "repositories: within a page");
+  // Within a full page whose count the repeat would otherwise complete.
+  routes.set(
+    reposPath(7, 1),
+    json(200, {
+      total_count: 100,
+      repositories: [...ids(300, 99), { id: 300 }],
+    }),
+  );
+  assert.equal(await check(), "unknown", "repositories: within a full page");
+
+  // Installations, within a page: [7, 7] with total 2, 7 listing nothing.
+  routes.set(
+    installationsPath(1),
+    json(200, { total_count: 2, installations: [{ id: 7 }, { id: 7 }] }),
+  );
+  routes.set(reposPath(7, 1), json(200, { total_count: 0, repositories: [] }));
+  assert.equal(await check(), "unknown", "installations: within a page");
+  routes.set(
+    installationsPath(1),
+    json(200, { total_count: 2, installations: [{ id: 7 }, { id: 8 }] }),
+  );
+  routes.set(reposPath(8, 1), json(200, { total_count: 0, repositories: [] }));
+  assert.equal(await check(), "uncovered", "installations: distinct control");
+
+  // Installations, across pages: total 101, page 2 repeats an id. The
+  // request bound is raised so only the repeat can make it unknown.
+  routes.set(
+    installationsPath(1),
+    json(200, { total_count: 101, installations: ids(1000, 100) }),
+  );
+  routes.set(
+    installationsPath(2),
+    json(200, { total_count: 101, installations: [{ id: 1099 }] }),
+  );
+  for (let id = 1000; id < 1101; id++)
+    routes.set(
+      reposPath(id, 1),
+      json(200, { total_count: 0, repositories: [] }),
+    );
+  seen.length = 0;
+  assert.equal(
+    await check({ requests: 200, totalMs: 60_000 }),
+    "unknown",
+    "installations: across pages",
+  );
+  assert.equal(
+    seen.filter((one) => one.path.includes("/repositories")).length > 0,
+    false,
+    "no repository listing after a repeated installation",
+  );
+
+  // A repeat of the requested repository itself still proves cover: its
+  // first sighting answers before the repeat is read.
+  routes.set(installationsPath(1), one(7));
+  routes.set(
+    reposPath(7, 1),
+    json(200, {
+      total_count: 2,
+      repositories: [{ id: REPO_ID }, { id: REPO_ID }],
+    }),
+  );
+  assert.equal(await check(), "covered", "the repository listed twice");
+});
+
+test("C′ (F001) composed with rule G: a repeated listing id is unknown, so fetch refuses and push keeps the user's token; the PAT is never chosen", async () => {
+  const { resolveGitRouteCredential } = await import("./gitRouteCredential.ts");
+  const { encodeGithubPatRecord } = await import("./githubPat.ts");
+  const GITHUB_ID = 1001;
+  const access = TOKEN;
+  const vault = {
+    integrationGet: (_user: string, integration: string) =>
+      Promise.resolve(
+        integration === "github"
+          ? {
+              ok: true as const,
+              credential: JSON.stringify({
+                kind: "github-oauth",
+                login: "octo",
+                accessToken: access,
+                expiresAt: Date.now() + 3_600_000,
+                githubUserId: GITHUB_ID,
+              }),
+            }
+          : {
+              ok: true as const,
+              credential: encodeGithubPatRecord({
+                login: "octo-pat",
+                githubUserId: GITHUB_ID,
+                tokenKind: "classic",
+                token: "ghp_" + "p".repeat(36),
+                addedAt: 1,
+              }),
+            },
+      ),
+    githubToken: () =>
+      Promise.resolve({
+        ok: true as const,
+        token: "ghs_" + "i".repeat(36),
+        expiresAt: Date.now() + 3_600_000,
+      }),
+  };
+  const resolve = (service: "upload-pack" | "receive-pack") =>
+    resolveGitRouteCredential(
+      { vault, githubPersonalTokens: true, githubApiEndpoint: endpoint() },
+      "user-1",
+      NAME,
+      service,
+      new AbortController().signal,
+    );
+  const outcome = (result: Awaited<ReturnType<typeof resolve>>) =>
+    "refusal" in result ? `refusal:${result.refusal}` : result.kind;
+
+  routes.set(REPO_PATH, json(200, repoBody({ private: false })));
+  const fixtures: [string, () => void][] = [
+    [
+      "repositories repeated across pages",
+      () => {
+        routes.set(
+          installationsPath(1),
+          json(200, { total_count: 1, installations: [{ id: 7 }] }),
+        );
+        routes.set(
+          reposPath(7, 1),
+          json(200, { total_count: 101, repositories: ids(100, 100) }),
+        );
+        routes.set(
+          reposPath(7, 2),
+          json(200, { total_count: 101, repositories: [{ id: 199 }] }),
+        );
+      },
+    ],
+    [
+      "installations repeated within a page",
+      () => {
+        routes.set(
+          installationsPath(1),
+          json(200, { total_count: 2, installations: [{ id: 7 }, { id: 7 }] }),
+        );
+        routes.set(
+          reposPath(7, 1),
+          json(200, { total_count: 0, repositories: [] }),
+        );
+      },
+    ],
+  ];
+  for (const [what, prepare] of fixtures) {
+    prepare();
+    assert.equal(
+      outcome(await resolve("upload-pack")),
+      "refusal:coverage-unknown",
+      `${what}: fetch`,
+    );
+    assert.equal(
+      outcome(await resolve("receive-pack")),
+      "user",
+      `${what}: push`,
+    );
+  }
+});

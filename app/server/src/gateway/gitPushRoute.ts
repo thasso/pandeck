@@ -43,6 +43,7 @@ import {
   parseGitPushTarget,
   type GitPushRefusal,
   type GitPushTarget,
+  type GitService,
   type PushTickets,
 } from "./gitPush.ts";
 import {
@@ -266,6 +267,10 @@ function upstreamRefusal(
         ? "upstream"
         : "github-refused";
   if (status === 403 && credential === "installation") return "upstream";
+  // Under the PAT, a 403 or 404 on any request (a POST included) is the
+  // fixed refusal; the user's token keeps today's POST pass-through.
+  if (credential === "pat" && (status === 403 || status === 404))
+    return refusalOf(target.service, status);
   // 304 is no redirect: forwarded bodiless on GET and POST (D13).
   if (status === 304) return undefined;
   if (status >= 300 && status < 400) return "moved";
@@ -278,10 +283,15 @@ function upstreamRefusal(
       ? undefined
       : "upstream";
   }
-  if (status === 403)
-    return target.service === "receive-pack" ? "no-push" : "no-read";
-  if (status === 404) return "not-found";
+  if (status === 403 || status === 404)
+    return refusalOf(target.service, status);
   return "upstream";
+}
+
+/** GitHub's 403 or 404, as the service's fixed refusal. */
+function refusalOf(service: GitService, status: 403 | 404): GitPushRefusal {
+  if (status === 404) return "not-found";
+  return service === "receive-pack" ? "no-push" : "no-read";
 }
 
 /** The framing field as received, for a rebuilt head. */

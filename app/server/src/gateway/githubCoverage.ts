@@ -14,7 +14,7 @@
  *    listing complete without it → `uncovered`. A listing is complete only
  *    when its pages reach `total_count` and no page names a `rel="next"`:
  *    a short page never overrides either (O5). Any non-200, malformed page,
- *    missing or invalid id, or a bound reached → `unknown`.
+ *    missing, invalid or repeated id, or a bound reached → `unknown`.
  *
  * Only `uncovered` may admit the personal access token; `unknown` never
  * does. Fixed host and TLS name (`endpoint` moves only where to connect,
@@ -166,6 +166,9 @@ async function listAll(
   stop?: (id: number) => boolean,
 ): Promise<number[] | undefined> {
   const ids: number[] = [];
+  // Completeness counts distinct ids: a repeat (within a page or across
+  // pages, which moving pagination produces) means some item went unseen.
+  const seen = new Set<number>();
   let total: number | undefined;
   for (let n = 1; ; n++) {
     if (n > maxPages) return undefined;
@@ -188,7 +191,8 @@ async function listAll(
     total = count;
     for (const item of items) {
       const id = isObject(item) ? item.id : undefined;
-      if (!isGithubId(id)) return undefined;
+      if (!isGithubId(id) || seen.has(id)) return undefined;
+      seen.add(id);
       ids.push(id);
       if (stop?.(id)) return ids;
     }

@@ -2501,3 +2501,72 @@ test("V3: no event, observation or refusal holds a credential", async () => {
     ["pat", "installation", "none"],
   );
 });
+
+test("V3 (F002): GitHub's 401, 403 and 404 on a POST map per credential and per service; the user token's POST answers still pass through", async () => {
+  const body = "upstream says no";
+  const status = (code: number) =>
+    `HTTP/1.1 ${code} X\r\ncontent-type: text/plain\r\ncontent-length: ${body.length}\r\n\r\n${body}`;
+  const rows: [
+    string,
+    "user" | "pat" | "installation",
+    "push" | "fetch",
+    number,
+    Parameters<typeof gitPushRefusal>[0] | "forwarded",
+  ][] = [
+    // The PAT (plan v02 §4): no POST exemption.
+    ["pat 401 push POST", "pat", "push", 401, "pat-rejected"],
+    ["pat 401 fetch POST", "pat", "fetch", 401, "pat-rejected"],
+    ["pat 403 push POST", "pat", "push", 403, "no-push"],
+    ["pat 403 fetch POST", "pat", "fetch", 403, "no-read"],
+    ["pat 404 push POST", "pat", "push", 404, "not-found"],
+    ["pat 404 fetch POST", "pat", "fetch", 404, "not-found"],
+    // The installation token: 401/403 are the gateway's own trouble; its
+    // 404 POST keeps today's pass-through.
+    ["installation 401 POST", "installation", "fetch", 401, "upstream"],
+    ["installation 403 POST", "installation", "fetch", 403, "upstream"],
+    ["installation 404 POST", "installation", "fetch", 404, "forwarded"],
+    // The user's token: today's mapping, unchanged (only 401 is refused).
+    ["user 401 push POST", "user", "push", 401, "github-refused"],
+    ["user 403 push POST", "user", "push", 403, "forwarded"],
+    ["user 404 push POST", "user", "push", 404, "forwarded"],
+  ];
+  for (const [what, credential, service, code, expected] of rows) {
+    const edge = await startEdge({}, undefined, undefined, true);
+    if (credential === "pat") {
+      edge.vault.pat = patRecord();
+      edge.coverage = "uncovered";
+    }
+    const pack = Buffer.from("0000");
+    const run = await through(
+      edge,
+      service === "push"
+        ? postHead(edge.ticket(), pack.length)
+        : postHead(edge.ticket(), pack.length, [], UPLOAD, UPLOAD_TYPE),
+      status(code),
+      pack,
+    );
+    assert.equal(run.opened, 1, what);
+    assert.equal(edge.observed[0]!.credential, credential, what);
+    const text = run.reply.body.toString();
+    if (expected === "forwarded") {
+      assert.equal(run.reply.status, code, what);
+      assert.equal(text, body, what);
+      assert.equal(edge.observed[0]!.refused, undefined, what);
+    } else {
+      // A fixed refusal: the gateway's own status and body, never GitHub's.
+      assert.equal(run.reply.status, gitPushRefusal(expected).status, what);
+      assert.equal(text, marked(expected), what);
+      assert.ok(!text.includes(body), what);
+      assert.equal(edge.observed[0]!.refused, `git-push-${expected}`, what);
+    }
+    for (const secret of secretsOf(edge))
+      assert.ok(!text.includes(secret), what);
+    const seen = JSON.stringify({
+      events: edge.events,
+      observed: edge.observed,
+    });
+    for (const secret of secretsOf(edge))
+      assert.ok(!seen.includes(secret), `${what}: events and observation`);
+    await edge.close();
+  }
+});
