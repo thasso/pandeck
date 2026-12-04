@@ -36,6 +36,7 @@ import {
   type GmailReadParams,
 } from "../googleGmailRead.ts";
 import {
+  meetRecordsFilter,
   prepareMeetRecordsRead,
   runMeetRecordsRead,
   type ListMeetRecordsParams,
@@ -242,7 +243,7 @@ const googleMeetListRecordsEdge: GoogleToolDescriptor = {
       areas:
         input.includeCalendarMatches === true ? ["meet", "calendar"] : ["meet"],
       check: () => {
-        prepareMeetRecordsRead(input, "UTC");
+        meetRecordsFilter(prepareMeetRecordsRead(input, "UTC"));
       },
       run: (google) =>
         runMeetRecordsRead(

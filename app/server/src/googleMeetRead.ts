@@ -148,17 +148,7 @@ export async function runMeetRecordsRead(
     includeTranscriptEntries,
     calendarId,
   } = read;
-  const filter = buildFilter({
-    ...range,
-    ...(params.meetingCode !== undefined
-      ? { meetingCode: params.meetingCode }
-      : {}),
-  });
-  if (!filter)
-    throw new GoogleReadRefusal(
-      "input",
-      "Provide at least date, from/to, or meetingCode to avoid an unbounded Google Meet query.",
-    );
+  const filter = meetRecordsFilter(read);
 
   const records = await listConferenceRecords(filter, ctx, maxRecords);
   const enriched = [];
@@ -269,6 +259,26 @@ function normalizeRange(
     ...(params.from ? { from: normalizeRfc3339(params.from, "from") } : {}),
     ...(params.to ? { to: normalizeRfc3339(params.to, "to") } : {}),
   };
+}
+
+/**
+ * The normalized Meet query filter, shared by EDGE preflight and the read.
+ * LOCAL calls this from `runMeetRecordsRead`, after its token read as before.
+ */
+export function meetRecordsFilter(read: MeetRecordsRead): string {
+  const { params, range } = read;
+  const filter = buildFilter({
+    ...range,
+    ...(params.meetingCode !== undefined
+      ? { meetingCode: params.meetingCode }
+      : {}),
+  });
+  if (!filter)
+    throw new GoogleReadRefusal(
+      "input",
+      "Provide at least date, from/to, or meetingCode to avoid an unbounded Google Meet query.",
+    );
+  return filter;
 }
 
 function buildFilter({

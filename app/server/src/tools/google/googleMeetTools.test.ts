@@ -6,11 +6,11 @@
  * `textPreview`. Later commits keep these expectations; only the mock wiring
  * may move.
  */
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 vi.mock("../../googleSettings.ts", () => ({
   getGoogleToolConfig: () => ({ enabled: true }),
-  ensureGoogleAccessToken: async () => "google-test-token",
+  ensureGoogleAccessToken: vi.fn(async () => "google-test-token"),
 }));
 vi.mock("../../userProfile.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../userProfile.ts")>()),
@@ -29,6 +29,7 @@ import {
   failPath,
   stubGoogleFetch,
 } from "../../test/googleReadFixtures.ts";
+import { ensureGoogleAccessToken } from "../../googleSettings.ts";
 import { assistantGoogleMeetTools } from "./googleMeetTools.ts";
 
 const tool = assistantGoogleMeetTools[0]!;
@@ -60,11 +61,24 @@ function expectRouted(stub: GoogleFetchStub): void {
     expect(request.auth).toBe("Bearer google-test-token");
 }
 
+beforeEach(() => {
+  vi.clearAllMocks();
+});
+
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
 describe("google_meet_list_records literals", () => {
+  test("LOCAL still reads the token before refusing a missing filter", async () => {
+    const stub = stubGoogleFetch();
+    await expect(tool.execute({}, context)).rejects.toThrow(
+      "Provide at least date, from/to, or meetingCode to avoid an unbounded Google Meet query.",
+    );
+    expect(ensureGoogleAccessToken).toHaveBeenCalledOnce();
+    expect(stub.seen).toEqual([]);
+  });
+
   test("RFC3339 range", async () => {
     const stub = stubGoogleFetch();
     expect(

@@ -587,6 +587,70 @@ describe("AC1b destinations and redirects", () => {
     });
 });
 
+// ---------------------------------------------------------------- F002 edge preflight
+
+describe("Meet missing-filter preflight precedes credentials and timezone", () => {
+  const guidance =
+    "Provide at least date, from/to, or meetingCode to avoid an unbounded Google Meet query.";
+
+  for (const meetingCode of [undefined, "   "]) {
+    const args = meetingCode === undefined ? {} : { meetingCode };
+    test(`rejects ${meetingCode === undefined ? "an absent" : "a blank"} meetingCode before any effects`, async () => {
+      const stub = stubGoogleFetch(() => {
+        throw new Error("Google fetch must not run");
+      });
+      let credentialReads = 0;
+      const caller: ToolCaller = {
+        clientId: "client-google-1",
+        credential: () => {
+          credentialReads += 1;
+          throw new Error("credential read must not run");
+        },
+      };
+
+      await failsWith("google_meet_list_records", args, guidance, caller);
+      assert.equal(credentialReads, 0);
+      assert.deepEqual(stub.seen, []);
+      assert.ok(!lines.some((line) => line.startsWith("google view")));
+    });
+  }
+
+  for (const [label, outcome] of [
+    ["absent credential", { ok: false, absent: true }],
+    ["rejected credential", { ok: false, rejected: true }],
+  ] as const)
+    test(`${label} is not consulted for an empty filter`, async () => {
+      const stub = stubGoogleFetch();
+      let credentialReads = 0;
+      const caller: ToolCaller = {
+        clientId: "client-google-1",
+        credential: () => {
+          credentialReads += 1;
+          return Promise.resolve(outcome);
+        },
+      };
+      await failsWith("google_meet_list_records", {}, guidance, caller);
+      assert.equal(credentialReads, 0);
+      assert.deepEqual(stub.seen, []);
+      assert.ok(!lines.some((line) => line.startsWith("google view")));
+    });
+
+  test("Calendar timezone failures are not reached for an empty filter", async () => {
+    const stub = stubGoogleFetch(() => {
+      throw new Error("Calendar timezone request must not run");
+    });
+    const caller = callerOf(
+      viewOf({
+        scope: `openid ${SCOPE("meetings.space.readonly", "calendar.readonly")}`,
+      }),
+    );
+    await failsWith("google_meet_list_records", {}, guidance, caller);
+    assert.deepEqual(caller.reads, []);
+    assert.deepEqual(stub.seen, []);
+    assert.ok(!lines.some((line) => line.startsWith("google view")));
+  });
+});
+
 // ---------------------------------------------------------------- AC2
 
 /** Arguments each tool's own input checks accept. */
