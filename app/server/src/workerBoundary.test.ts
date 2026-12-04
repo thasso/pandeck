@@ -689,11 +689,14 @@ test("the gateway's edge reaches the vault only through its port", () => {
 });
 
 /**
- * The edge's tools (Task-1397, Task-1439, Task-1449, Task-1454, Task-1463):
+ * The edge's tools (Task-1397, Task-1439, Task-1449, Task-1454, Task-1463,
+ * Task-1574):
  * beyond `node:`, themselves and the MCP SDK, only the shared Jira client, the
  * shared Jira, Confluence and Slack read modules, the shared GitHub client and
  * GitHub read core (its stateless config, the review-thread leaf, the search
- * type rule and the check-status leaf), the shared Jira mutation core
+ * type rule and the check-status leaf), the Google read core (its request
+ * layer, zone-explicit time, schemas, the four reads, Meet artifacts and
+ * Calendar-Meet linking), the shared Jira mutation core
  * (prepare, apply, rank, sprint, permissions and their typed errors), the
  * shared Confluence mutation core (prepare, apply, attachment change and their
  * typed errors) and their helpers, the applies' import-free write hooks
@@ -723,6 +726,15 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "confluenceMutationResult.ts",
   "confluenceRead.ts",
   "gitCheckStatus.ts",
+  "googleApi.ts",
+  "googleCalendarRead.ts",
+  "googleDriveRead.ts",
+  "googleGmailRead.ts",
+  "googleMeetArtifacts.ts",
+  "googleMeetRead.ts",
+  "googleReadSchemas.ts",
+  "googleReadTime.ts",
+  "googleWorkspaceLinking.ts",
   "githubClient.ts",
   "githubDownload.ts",
   "githubRead.ts",

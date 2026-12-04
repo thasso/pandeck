@@ -6,66 +6,37 @@ import {
   getGoogleToolConfig,
 } from "../../googleSettings.ts";
 import {
-  formatLocalDateTime,
-  localDayRange,
-  normalizeRfc3339,
-} from "../../googleTime.ts";
+  GOOGLE_API_BASE,
+  type GoogleReadContext,
+  googleGetJson,
+} from "../../googleApi.ts";
+import {
+  type DriveFile,
+  type DriveFilesPage,
+  type GetDriveFileParams,
+  GOOGLE_FOLDER_MIME,
+  type SearchDriveFilesParams,
+  clamp,
+  driveFileFields,
+  escapeDriveString,
+  extractDriveId,
+  getDriveFileMetadata,
+  markdownLink,
+  normalizeFile,
+  prepareDriveGet,
+  readDriveFileTextPreview,
+  runDriveGet,
+  runDriveSearch,
+} from "../../googleDriveRead.ts";
 import { stageSessionArtifactFile } from "../../mcp/toolGroups/packRuntime.ts";
-
-type DriveUser = {
-  displayName?: string;
-  emailAddress?: string;
-  photoLink?: string;
-};
-
-type DriveFile = {
-  id?: string;
-  name?: string;
-  mimeType?: string;
-  description?: string;
-  webViewLink?: string;
-  webContentLink?: string;
-  iconLink?: string;
-  parents?: string[];
-  createdTime?: string;
-  modifiedTime?: string;
-  size?: string;
-  owners?: DriveUser[];
-  lastModifyingUser?: DriveUser;
-  exportLinks?: Record<string, string>;
-  shortcutDetails?: { targetId?: string; targetMimeType?: string };
-};
-
-type DriveFilesPage = {
-  nextPageToken?: string;
-  files?: DriveFile[];
-};
-
-type SearchDriveFilesParams = {
-  query?: string;
-  name?: string;
-  fullText?: string;
-  folderId?: string;
-  foldersOnly?: boolean;
-  mimeType?: string;
-  mimeTypes?: string[];
-  date?: string;
-  createdFrom?: string;
-  createdTo?: string;
-  modifiedFrom?: string;
-  modifiedTo?: string;
-  meetingArtifactsOnly?: boolean;
-  includeTrashed?: boolean;
-  maxResults?: number;
-  pageToken?: string;
-};
-
-type GetDriveFileParams = {
-  fileId: string;
-  exportMimeType?: string;
-  maxChars?: number;
-  render?: boolean;
-};
+import {
+  GOOGLE_DRIVE_GET_FILE_DESCRIPTION,
+  GOOGLE_DRIVE_SEARCH_FILES_DESCRIPTION,
+  googleDriveGetFileParamsSchema,
+  googleDriveSearchFilesParamsSchema,
+} from "../../googleReadSchemas.ts";
+import { userTimeZone } from "../../userProfile.ts";
+import { localGoogleContext } from "./googleLocalContext.ts";
 
 type DownloadDriveFileParams = {
   fileId: string;
@@ -102,23 +73,29 @@ type DriveFolderDownloadState = {
   activeFolderIds: Set<string>;
 };
 
-const DRIVE_API_BASE = "https://www.googleapis.com/drive/v3/";
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const GOOGLE_DOC_MIME = "application/vnd.google-apps.document";
-const GOOGLE_FOLDER_MIME = "application/vnd.google-apps.folder";
 const GOOGLE_SHORTCUT_MIME = "application/vnd.google-apps.shortcut";
+
 const MIB = 1024 * 1024;
+
 const GIB = 1024 * MIB;
+
 const DEFAULT_DOWNLOAD_BYTES = 1 * GIB;
+
 const MAX_DOWNLOAD_BYTES = 20 * GIB;
 // Stored ZIP without ZIP64: every offset must fit in 32 bits. The headroom
 // covers local and central headers for the most entries a folder may hold.
+
 const ZIP_MAX_OFFSET = 0xffffffff;
+
 const MAX_FOLDER_DOWNLOAD_BYTES = 4 * GIB - 256 * MIB;
+
 const MIN_FREE_DISK_BYTES = 2 * GIB;
 // Re-checked while streaming, for exports and chunked responses of unknown size.
+
 const DISK_CHECK_INTERVAL_BYTES = 64 * MIB;
+
 const PROGRESS_INTERVAL_MS = 5_000;
+
 const MAX_FOLDER_COUNT = 1_000;
 
 const EXPORT_MIME_PREFERENCES: Record<string, string[]> = {
@@ -170,114 +147,47 @@ const EXPORT_EXTENSION: Record<string, string> = {
   "video/mp4": ".mp4",
 };
 
-const driveFileFields =
-  "id,name,mimeType,description,webViewLink,webContentLink,iconLink,createdTime,modifiedTime,size,parents,owners(displayName,emailAddress),lastModifyingUser(displayName,emailAddress),exportLinks,shortcutDetails";
+export const googleDriveSearchFilesTool =
+  defineAgentTool<SearchDriveFilesParams>({
+    name: "google_drive_search_files",
+    label: "Google Drive: Search Files",
+    description: GOOGLE_DRIVE_SEARCH_FILES_DESCRIPTION,
+    parameters: googleDriveSearchFilesParamsSchema,
+    async execute(params) {
+      const timeZone = userTimeZone();
+      const config = getGoogleToolConfig();
+      const accessToken = await ensureGoogleAccessToken(config);
+      const payload = await runDriveSearch(
+        params,
+        localGoogleContext(accessToken, timeZone),
+      );
+      return {
+        content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+        details: payload,
+      };
+    },
+  });
 
-const searchDriveFilesParamsSchema = {
-  type: "object",
-  additionalProperties: false,
-  properties: {
-    query: {
-      type: "string",
-      description:
-        "Simple text query matched against Drive file name and full text. Best for titles, meeting names, or distinctive phrases.",
-    },
-    name: {
-      type: "string",
-      description: "Substring that must appear in the file name.",
-    },
-    fullText: {
-      type: "string",
-      description: "Text that must appear in indexed file content/full text.",
-    },
-    folderId: {
-      type: "string",
-      description:
-        "Folder id or folder URL whose direct children are listed. Alone it enumerates the whole folder in natural name order; combined with the other filters it searches inside that folder only. Subfolders come back interleaved with files, as entries with the folder MIME type — list one of them to descend. Find a folder id with foldersOnly=true.",
-    },
-    foldersOnly: {
-      type: "boolean",
-      description:
-        "Return only folders. Use it to locate a folder by name before listing it with folderId. Defaults to false.",
-    },
-    mimeType: {
-      type: "string",
-      description:
-        "Restrict to one MIME type, e.g. application/vnd.google-apps.document.",
-    },
-    mimeTypes: {
-      type: "array",
-      items: { type: "string" },
-      description: "Restrict to any of these MIME types.",
-    },
-    date: {
-      type: "string",
-      description:
-        "User-local YYYY-MM-DD day. Searches files created or modified during that day.",
-    },
-    createdFrom: {
-      type: "string",
-      description: "RFC3339 lower bound for createdTime.",
-    },
-    createdTo: {
-      type: "string",
-      description: "RFC3339 upper bound for createdTime.",
-    },
-    modifiedFrom: {
-      type: "string",
-      description: "RFC3339 lower bound for modifiedTime.",
-    },
-    modifiedTo: {
-      type: "string",
-      description: "RFC3339 upper bound for modifiedTime.",
-    },
-    meetingArtifactsOnly: {
-      type: "boolean",
-      description:
-        "Restrict to likely meeting notes/transcripts/recordings documents. Defaults to false.",
-    },
-    includeTrashed: {
-      type: "boolean",
-      description: "Include trashed files. Defaults to false.",
-    },
-    maxResults: {
-      type: "number",
-      description: "Maximum files to return. Defaults to 20, maximum 100.",
-    },
-    pageToken: {
-      type: "string",
-      description:
-        "nextPageToken from a previous call, to continue enumerating with the same filters.",
-    },
+export const googleDriveGetFileTool = defineAgentTool<GetDriveFileParams>({
+  name: "google_drive_get_file",
+  label: "Google Drive: Get File",
+  description: GOOGLE_DRIVE_GET_FILE_DESCRIPTION,
+  parameters: googleDriveGetFileParamsSchema,
+  async execute(params) {
+    const timeZone = userTimeZone();
+    const read = prepareDriveGet(params);
+    const config = getGoogleToolConfig();
+    const accessToken = await ensureGoogleAccessToken(config);
+    const payload = await runDriveGet(
+      read,
+      localGoogleContext(accessToken, timeZone),
+    );
+    return {
+      content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+      details: payload,
+    };
   },
-} as const;
-
-const getDriveFileParamsSchema = {
-  type: "object",
-  additionalProperties: false,
-  required: ["fileId"],
-  properties: {
-    fileId: {
-      type: "string",
-      description: "Google Drive file id or file URL to retrieve/export.",
-    },
-    exportMimeType: {
-      type: "string",
-      description:
-        "Export MIME type for Google Workspace files. Defaults to text/markdown with fallback to text/plain for Google Docs.",
-    },
-    maxChars: {
-      type: "number",
-      description:
-        "Maximum extracted text characters to return. Defaults to 12000, maximum 100000.",
-    },
-    render: {
-      type: "boolean",
-      description:
-        "Set true when the user explicitly asks to display/render the document nicely in the UI. The UI then shows a document preview: answer or summarize instead of repeating the full document in prose.",
-    },
-  },
-} as const;
+});
 
 const downloadDriveFileParamsSchema = {
   type: "object",
@@ -306,92 +216,6 @@ const downloadDriveFileParamsSchema = {
     },
   },
 } as const;
-
-export const googleDriveSearchFilesTool =
-  defineAgentTool<SearchDriveFilesParams>({
-    name: "google_drive_search_files",
-    label: "Google Drive: Search Files",
-    description:
-      "Search read-only Google Drive files, including Google Docs such as Meet notes and transcripts — use it to find documents, meeting minutes, notes, or recordings, and to list what a folder contains via folderId. Results are one page: follow nextPageToken to enumerate the rest. For minutes, prefer a known Calendar attachment first, otherwise search the meeting title with its user-local date and meetingArtifactsOnly=true. Search is index-based, so very new or inaccessible documents can be missing. Retrieve a chosen document with google_drive_get_file before summarizing it, and cite files with markdownLink/webViewLink, never a placeholder like [title](...).",
-    parameters: searchDriveFilesParamsSchema,
-    async execute(params) {
-      const maxResults = clamp(params.maxResults, 20, 1, 100);
-      const config = getGoogleToolConfig();
-      const accessToken = await ensureGoogleAccessToken(config);
-      const folderId = extractDriveId(params.folderId);
-      const driveQuery = buildDriveQuery(params);
-      const listing = folderId !== null && !hasTextCriteria(params);
-      const { files, nextPageToken } = await searchFiles({
-        accessToken,
-        query: driveQuery,
-        maxResults,
-        orderBy: listing ? "name_natural" : "modifiedTime desc",
-        pageToken: params.pageToken?.trim() || undefined,
-      });
-      const normalized = files.map(normalizeFileCompact);
-      const payload = {
-        query: params.query ?? null,
-        driveQuery,
-        folderId,
-        date: params.date ?? null,
-        meetingArtifactsOnly: params.meetingArtifactsOnly === true,
-        fileCount: normalized.length,
-        nextPageToken,
-        presentationGuidance:
-          "Use webViewLink/markdownLink for user-facing links. To read a document, call google_drive_get_file with its fileId; do not infer contents from the file name alone.",
-        files: normalized,
-      };
-      return {
-        content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-        details: payload,
-      };
-    },
-  });
-
-export const googleDriveGetFileTool = defineAgentTool<GetDriveFileParams>({
-  name: "google_drive_get_file",
-  label: "Google Drive: Get File",
-  description:
-    "Retrieve Drive file metadata and export/download readable document text into assistant context. Google Docs export as text/markdown (falling back to text/plain); other files download only when their MIME type is text-like. Use google_drive_download when the user wants the actual file or a folder ZIP. Cite the document with markdownLink/webViewLink, never a placeholder like [title](...).",
-  parameters: getDriveFileParamsSchema,
-  async execute(params) {
-    const fileId = extractDriveId(params.fileId);
-    if (!fileId) throw new Error("fileId is required.");
-    const maxChars = clamp(params.maxChars, 12_000, 1_000, 100_000);
-    const config = getGoogleToolConfig();
-    const accessToken = await ensureGoogleAccessToken(config);
-    const file = await getFileMetadata(fileId, accessToken);
-    if (file.mimeType === GOOGLE_FOLDER_MIME)
-      throw new Error(
-        `${file.name ?? fileId} is a Drive folder. List its contents with google_drive_search_files folderId="${fileId}", or fetch the whole folder with google_drive_download.`,
-      );
-    const exported = await exportReadableFile(
-      file,
-      accessToken,
-      params.exportMimeType,
-    );
-    const text =
-      exported.text.length > maxChars
-        ? `${exported.text.slice(0, maxChars)}…`
-        : exported.text;
-    const payload = {
-      file: normalizeFile(file),
-      exportMimeType: exported.mimeType,
-      truncated: exported.text.length > maxChars,
-      textCharCount: text.length,
-      renderRequested: params.render === true,
-      presentationGuidance:
-        params.render === true
-          ? "The UI will render this Drive document preview. Do not duplicate the full text in prose; summarize or answer the user's question. Use markdownLink/webViewLink for citation when needed."
-          : "The text field is available as context. Summarize or answer from it, and cite markdownLink/webViewLink when useful.",
-      text,
-    };
-    return {
-      content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-      details: payload,
-    };
-  },
-});
 
 export const googleDriveDownloadTool = defineAgentTool<DownloadDriveFileParams>(
   {
@@ -502,7 +326,7 @@ export const googleDriveDownloadTool = defineAgentTool<DownloadDriveFileParams>(
       );
       const payload = {
         status: "saved_artifact",
-        file: normalizeFile(file),
+        file: normalizeFile(file, userTimeZone()),
         folder: isFolder,
         fileCount,
         folderCount,
@@ -540,62 +364,22 @@ export async function getGoogleDriveFileTextPreview(
 }> {
   const cleanFileId = fileId.trim();
   if (!cleanFileId) throw new Error("fileId is required.");
+  const timeZone = userTimeZone();
   const config = getGoogleToolConfig();
   const accessToken = await ensureGoogleAccessToken(config);
-  const file = await getFileMetadata(cleanFileId, accessToken);
-  const exported = await exportReadableFile(file, accessToken);
-  const limit = clamp(maxChars, 20_000, 1_000, 100_000);
-  const text =
-    exported.text.length > limit
-      ? `${exported.text.slice(0, limit)}…`
-      : exported.text;
-  return {
-    file: normalizeFile(file),
-    exportMimeType: exported.mimeType,
-    truncated: exported.text.length > limit,
-    textCharCount: text.length,
-    text,
-  };
+  return readDriveFileTextPreview(
+    localGoogleContext(accessToken, timeZone),
+    cleanFileId,
+    maxChars,
+  );
 }
 
-async function searchFiles({
-  accessToken,
-  query,
-  maxResults,
-  orderBy,
-  pageToken: startPageToken,
-}: {
-  accessToken: string;
-  query: string;
-  maxResults: number;
-  orderBy: string;
-  pageToken?: string | undefined;
-}): Promise<{ files: DriveFile[]; nextPageToken: string | null }> {
-  const out: DriveFile[] = [];
-  let pageToken = startPageToken;
-  do {
-    const params = new URLSearchParams({
-      q: query,
-      pageSize: String(Math.min(100, maxResults - out.length)),
-      fields: `nextPageToken,files(${driveFileFields})`,
-      orderBy,
-      includeItemsFromAllDrives: "true",
-      supportsAllDrives: "true",
-    });
-    if (pageToken) params.set("pageToken", pageToken);
-    const page = await googleDriveGet<DriveFilesPage>(
-      `files?${params}`,
-      accessToken,
-    );
-    out.push(...(page.files ?? []));
-    pageToken = page.nextPageToken;
-    if (out.length >= maxResults)
-      return {
-        files: out.slice(0, maxResults),
-        nextPageToken: pageToken ?? null,
-      };
-  } while (pageToken);
-  return { files: out, nextPageToken: null };
+/** The download's context: the local token, and `signal` when it has one. */
+function downloadContext(
+  accessToken: string,
+  signal?: AbortSignal,
+): GoogleReadContext {
+  return localGoogleContext(accessToken, userTimeZone(), signal);
 }
 
 async function getFileMetadata(
@@ -603,10 +387,18 @@ async function getFileMetadata(
   accessToken: string,
   signal?: AbortSignal,
 ): Promise<DriveFile> {
-  return googleDriveGet<DriveFile>(
-    `files/${encodeURIComponent(fileId)}?fields=${encodeURIComponent(driveFileFields)}&supportsAllDrives=true`,
-    accessToken,
-    signal,
+  return getDriveFileMetadata(downloadContext(accessToken, signal), fileId);
+}
+
+async function googleDriveGet<T>(
+  pathOrUrl: string,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  return googleGetJson<T>(
+    downloadContext(accessToken, signal),
+    "drive",
+    pathOrUrl,
   );
 }
 
@@ -787,6 +579,7 @@ function chooseExportMimeType(
 }
 
 /** Stream one Drive download into `sink`; returns the byte count. */
+
 async function streamDriveContent(
   plan: DriveDownloadPlan,
   accessToken: string,
@@ -800,7 +593,7 @@ async function streamDriveContent(
     throw new Error(
       `Drive file ${plan.name} is ${plan.declaredSize} bytes, above the remaining ${maxBytes}-byte maxDownloadBytes limit.`,
     );
-  const response = await fetch(`${DRIVE_API_BASE}${plan.apiPath}`, {
+  const response = await fetch(`${GOOGLE_API_BASE.drive}${plan.apiPath}`, {
     headers: {
       Authorization: `Bearer ${accessToken}`,
       Accept: "*/*",
@@ -854,6 +647,7 @@ async function streamDriveContent(
 }
 
 /** Refuse to write `pendingBytes` more when that would leave the disk under its reserve. */
+
 async function assertFreeDiskSpace(
   directory: string,
   name: string,
@@ -905,242 +699,6 @@ function downloadProgress(
 
 function formatMiB(bytes: number): string {
   return `${(bytes / MIB).toFixed(1)} MiB`;
-}
-
-async function exportReadableFile(
-  file: DriveFile,
-  accessToken: string,
-  requestedMimeType?: string,
-): Promise<{ mimeType: string; text: string }> {
-  const mimeType = file.mimeType ?? "";
-  if (mimeType.startsWith("application/vnd.google-apps.")) {
-    const exportTypes = unique(
-      [requestedMimeType, "text/markdown", "text/plain"].filter(
-        Boolean,
-      ) as string[],
-    );
-    const errors: string[] = [];
-    for (const exportMimeType of exportTypes) {
-      try {
-        return {
-          mimeType: exportMimeType,
-          text: await googleDriveText(
-            `files/${encodeURIComponent(file.id ?? "")}/export?mimeType=${encodeURIComponent(exportMimeType)}`,
-            accessToken,
-          ),
-        };
-      } catch (err) {
-        errors.push(
-          `${exportMimeType}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
-    throw new Error(
-      `Could not export Google Workspace file ${file.id}. Tried ${errors.join("; ")}`,
-    );
-  }
-
-  if (isTextLikeMime(mimeType)) {
-    return {
-      mimeType,
-      text: await googleDriveText(
-        `files/${encodeURIComponent(file.id ?? "")}?alt=media&supportsAllDrives=true`,
-        accessToken,
-      ),
-    };
-  }
-
-  throw new Error(
-    `File ${file.name ?? file.id} has MIME type ${mimeType || "unknown"}, which is not readable as text. Use google_drive_download to retrieve the file, or open webViewLink.`,
-  );
-}
-
-async function googleDriveGet<T>(
-  pathOrUrl: string,
-  accessToken: string,
-  signal?: AbortSignal,
-): Promise<T> {
-  const url = pathOrUrl.startsWith("http")
-    ? pathOrUrl
-    : `${DRIVE_API_BASE}${pathOrUrl.replace(/^\//, "")}`;
-  const res = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      Accept: "application/json",
-    },
-    ...(signal ? { signal } : {}),
-  });
-  const text = await res.text();
-  if (!res.ok)
-    throw new Error(
-      `Google Drive API returned HTTP ${res.status}: ${text.slice(0, 500)}`,
-    );
-  return text ? (JSON.parse(text) as T) : ({} as T);
-}
-
-async function googleDriveText(
-  pathOrUrl: string,
-  accessToken: string,
-): Promise<string> {
-  const url = pathOrUrl.startsWith("http")
-    ? pathOrUrl
-    : `${DRIVE_API_BASE}${pathOrUrl.replace(/^\//, "")}`;
-  const res = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      Accept: "text/plain,text/markdown,text/html,*/*",
-    },
-  });
-  const text = await res.text();
-  if (!res.ok)
-    throw new Error(
-      `Google Drive API returned HTTP ${res.status}: ${text.slice(0, 500)}`,
-    );
-  return text;
-}
-
-function hasTextCriteria(params: SearchDriveFilesParams): boolean {
-  return Boolean(
-    params.query?.trim() || params.name?.trim() || params.fullText?.trim(),
-  );
-}
-
-function extractDriveId(value: string | undefined): string | null {
-  const raw = value?.trim();
-  if (!raw) return null;
-  if (!raw.includes("/") && !raw.includes("?")) return raw;
-  const match =
-    /\/(?:folders|d)\/([\w-]+)/.exec(raw) ?? /[?&]id=([\w-]+)/.exec(raw);
-  if (!match?.[1])
-    throw new Error(`Could not read a Google Drive id from "${raw}".`);
-  return match[1];
-}
-
-function buildDriveQuery(params: SearchDriveFilesParams): string {
-  const clauses: string[] = [];
-  if (params.includeTrashed !== true) clauses.push("trashed = false");
-
-  if (params.query?.trim()) {
-    const q = escapeDriveString(params.query.trim());
-    clauses.push(`(name contains '${q}' or fullText contains '${q}')`);
-  }
-  if (params.name?.trim())
-    clauses.push(`name contains '${escapeDriveString(params.name.trim())}'`);
-  if (params.fullText?.trim())
-    clauses.push(
-      `fullText contains '${escapeDriveString(params.fullText.trim())}'`,
-    );
-
-  const folderId = extractDriveId(params.folderId);
-  if (folderId) clauses.push(`'${escapeDriveString(folderId)}' in parents`);
-  if (params.foldersOnly === true)
-    clauses.push(`mimeType = '${GOOGLE_FOLDER_MIME}'`);
-
-  const mimeTypes = unique(
-    [params.mimeType, ...(params.mimeTypes ?? [])].filter(Boolean) as string[],
-  );
-  if (mimeTypes.length === 1)
-    clauses.push(`mimeType = '${escapeDriveString(mimeTypes[0]!)}'`);
-  if (mimeTypes.length > 1)
-    clauses.push(
-      `(${mimeTypes.map((mimeType) => `mimeType = '${escapeDriveString(mimeType)}'`).join(" or ")})`,
-    );
-
-  if (params.meetingArtifactsOnly === true) {
-    clauses.push(
-      `(mimeType = '${GOOGLE_DOC_MIME}' or mimeType = 'application/pdf' or mimeType contains 'video/')`,
-    );
-    clauses.push(
-      "(name contains 'notes' or name contains 'transcript' or name contains 'Transcript' or fullText contains 'Meeting notes' or fullText contains 'Transcript')",
-    );
-  }
-
-  if (params.date && !ISO_DATE_RE.test(params.date))
-    throw new Error("date must be a YYYY-MM-DD date.");
-  const dateRange = params.date ? localDayRange(params.date) : null;
-  if (dateRange)
-    clauses.push(
-      `((createdTime >= '${dateRange.from}' and createdTime < '${dateRange.to}') or (modifiedTime >= '${dateRange.from}' and modifiedTime < '${dateRange.to}'))`,
-    );
-  if (params.createdFrom)
-    clauses.push(
-      `createdTime >= '${normalizeRfc3339(params.createdFrom, "createdFrom")}'`,
-    );
-  if (params.createdTo)
-    clauses.push(
-      `createdTime < '${normalizeRfc3339(params.createdTo, "createdTo")}'`,
-    );
-  if (params.modifiedFrom)
-    clauses.push(
-      `modifiedTime >= '${normalizeRfc3339(params.modifiedFrom, "modifiedFrom")}'`,
-    );
-  if (params.modifiedTo)
-    clauses.push(
-      `modifiedTime < '${normalizeRfc3339(params.modifiedTo, "modifiedTo")}'`,
-    );
-
-  return clauses.length > 0 ? clauses.join(" and ") : "trashed = false";
-}
-
-function normalizeFileCompact(file: DriveFile) {
-  return {
-    id: file.id ?? null,
-    name: file.name ?? "(untitled)",
-    mimeType: file.mimeType ?? null,
-    webViewLink: file.webViewLink ?? null,
-    markdownLink: file.webViewLink
-      ? markdownLink(file.name ?? "(untitled)", file.webViewLink)
-      : null,
-    modifiedTime: file.modifiedTime ?? null,
-    localModified: formatLocalDateTime(file.modifiedTime),
-    size: file.size ? Number(file.size) : null,
-  };
-}
-
-function normalizeFile(file: DriveFile) {
-  return {
-    id: file.id ?? null,
-    name: file.name ?? "(untitled)",
-    mimeType: file.mimeType ?? null,
-    description: file.description ?? null,
-    webViewLink: file.webViewLink ?? null,
-    webContentLink: file.webContentLink ?? null,
-    markdownLink: file.webViewLink
-      ? markdownLink(file.name ?? "(untitled)", file.webViewLink)
-      : null,
-    iconLink: file.iconLink ?? null,
-    createdTime: file.createdTime ?? null,
-    modifiedTime: file.modifiedTime ?? null,
-    localCreated: formatLocalDateTime(file.createdTime),
-    localModified: formatLocalDateTime(file.modifiedTime),
-    size: file.size ? Number(file.size) : null,
-    parents: file.parents ?? [],
-    owners: (file.owners ?? []).map((owner) => ({
-      displayName: owner.displayName ?? null,
-      emailAddress: owner.emailAddress ?? null,
-    })),
-    lastModifyingUser: file.lastModifyingUser
-      ? {
-          displayName: file.lastModifyingUser.displayName ?? null,
-          emailAddress: file.lastModifyingUser.emailAddress ?? null,
-        }
-      : null,
-    exportMimeTypes: Object.keys(file.exportLinks ?? {}),
-    shortcutTargetId: file.shortcutDetails?.targetId ?? null,
-    shortcutTargetMimeType: file.shortcutDetails?.targetMimeType ?? null,
-  };
-}
-
-function isTextLikeMime(mimeType: string): boolean {
-  return (
-    mimeType.startsWith("text/") ||
-    [
-      "application/json",
-      "application/xml",
-      "application/javascript",
-      "application/x-ndjson",
-    ].includes(mimeType)
-  );
 }
 
 function cleanDownloadName(name: string): string {
@@ -1195,6 +753,7 @@ function withExportExtension(name: string, mimeType: string): string {
  * header is written first and patched with its CRC and size once the bytes are
  * down, so no entry is ever held in memory.
  */
+
 class DriveZipWriter {
   private offset = 0;
   private readonly central: Buffer[] = [];
@@ -1297,6 +856,7 @@ const CRC32_TABLE = new Uint32Array(256).map((_, index) => {
 });
 
 /** CRC-32 of `bytes`, continuing from `previous` for a streamed entry. */
+
 function crc32(bytes: Uint8Array, previous = 0): number {
   let value = (previous ^ 0xffffffff) >>> 0;
   for (let index = 0; index < bytes.length; index += 1)
@@ -1316,26 +876,4 @@ function zipDosDateTime(value?: string): { date: number; time: number } {
       (source.getMinutes() << 5) |
       Math.floor(source.getSeconds() / 2),
   };
-}
-
-function unique<T>(values: T[]): T[] {
-  return [...new Set(values)];
-}
-
-function markdownLink(label: string, href: string): string {
-  return `[${label.replace(/[\\[\]]/g, "\\$&")}](${href})`;
-}
-
-function escapeDriveString(value: string): string {
-  return value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-}
-
-function clamp(
-  value: number | undefined,
-  defaultValue: number,
-  min: number,
-  max: number,
-): number {
-  if (value === undefined || !Number.isFinite(value)) return defaultValue;
-  return Math.min(max, Math.max(min, Math.floor(value)));
 }
