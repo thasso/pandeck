@@ -179,11 +179,17 @@ const BackgroundWorkLedgeRow = memo(function BackgroundWorkLedgeRow({
           }
         >
           <Chevron aria-hidden="true" className={command ? "" : "invisible"} />
-          <span className="min-w-0 truncate text-foreground">{item.label}</span>
+          <span className="min-w-0 truncate text-foreground" title={item.label}>
+            {item.label}
+          </span>
         </Button>
         <ItemActions className="gap-1.5">
+          {/* On a phone the title needs the room: only the time left stays,
+              the age returns from `sm` up. */}
           <span className="text-xs whitespace-nowrap tabular-nums">
-            {backgroundWorkAgeLabel(item, now)} ·{" "}
+            <span className="hidden sm:inline">
+              {backgroundWorkAgeLabel(item, now)} ·{" "}
+            </span>
             {backgroundWorkDeadlineLabel(item, now)}
           </span>
           <IconButton

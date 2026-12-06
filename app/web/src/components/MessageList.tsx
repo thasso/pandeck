@@ -843,7 +843,31 @@ function promptOriginLabel(origin: DisplayMessage["promptOrigin"]): string {
   if (origin.kind === "schedule") return "⏰ Scheduled prompt";
   // Delivered through the durable handoff queue since a Stop can hold it.
   if (origin.source === "post-reload-continuation") return "Agent continuation";
-  return origin.source ? `System prompt · ${origin.source}` : "System prompt";
+  const source = origin.source;
+  if (!source) return "System prompt";
+  // A turn Claude opened after its own background work reported. The server
+  // names the job when it knows which one woke the turn (`source` then carries
+  // its id), else says how many might have; older rows carry no label.
+  if (source === "claude-background" || source.startsWith("claude-background:"))
+    return origin.label
+      ? `${source === "claude-background" ? "Background jobs" : "Background job"} · ${origin.label}`
+      : "Background job";
+  return `System prompt · ${origin.label ?? systemSourceWords(source)}`;
+}
+
+/** Overrides where a source id's own words would mislead. */
+const SYSTEM_SOURCE_WORDS: Readonly<Record<string, string>> = {
+  "spawn-hand-back": "Peer hand-back",
+  "agent-question-response": "Question answered",
+  "pull-request-task-decision": "Pull request decision",
+};
+
+/** A machine source id (`worktree-merge`) as words (`Worktree merge`). */
+function systemSourceWords(source: string): string {
+  const known = SYSTEM_SOURCE_WORDS[source];
+  if (known) return known;
+  const words = source.replace(/[-_:]+/g, " ").trim();
+  return words ? words[0]!.toUpperCase() + words.slice(1) : source;
 }
 
 interface Props extends ScheduleCardHost {

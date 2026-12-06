@@ -38,7 +38,23 @@ interface HostState {
   announcedTasks: Map<string, { taskType: string; description: string }>;
   completedProviderTasks: Set<string>;
   lastCompletedItemId?: string;
+  /**
+   * The item whose terminal notification arrived while no turn ran: the CLI
+   * answers it with a turn of its own, which this item started. Taken by that
+   * turn; cleared when a running turn read a later notification instead.
+   */
+  reportedItemId?: string | undefined;
   stopAllRequested: boolean;
+}
+
+/**
+ * Which item a provider-initiated turn answers. `itemId` is set only when that
+ * is known (a fresh report) or unambiguous (the host's only item); otherwise
+ * `activeCount` says how many items might have woken it.
+ */
+interface ClaudeProviderTurnOrigin {
+  itemId?: string;
+  activeCount: number;
 }
 
 function key(ownerSessionId: string, hostEpochKey: string): string {
@@ -220,6 +236,42 @@ class ClaudeBackgroundWorkBackend implements BackgroundWorkBackendPort {
   ): string | undefined {
     const host = this.hosts.get(key(ownerSessionId, hostEpochKey));
     return host?.items.keys().next().value ?? host?.lastCompletedItemId;
+  }
+
+  /**
+   * Records that an item's terminal notification arrived. Only one that came
+   * while idle can start a provider turn; one a running turn read clears any
+   * earlier report, since that turn answered it.
+   */
+  noteItemReported(
+    ownerSessionId: string,
+    hostEpochKey: string,
+    itemId: string,
+    turnRunning: boolean,
+  ): void {
+    const host = this.hosts.get(key(ownerSessionId, hostEpochKey));
+    if (!host) return;
+    host.reportedItemId = turnRunning ? undefined : itemId;
+  }
+
+  /** Attributes the provider turn opening now, consuming any fresh report. */
+  takeProviderTurnOrigin(
+    ownerSessionId: string,
+    hostEpochKey: string,
+  ): ClaudeProviderTurnOrigin {
+    const host = this.hosts.get(key(ownerSessionId, hostEpochKey));
+    if (!host) return { activeCount: 0 };
+    const activeCount = host.items.size;
+    const reported = host.reportedItemId;
+    host.reportedItemId = undefined;
+    const itemId =
+      reported ??
+      (activeCount === 1
+        ? host.items.keys().next().value
+        : activeCount === 0
+          ? host.lastCompletedItemId
+          : undefined);
+    return itemId ? { itemId, activeCount } : { activeCount };
   }
 
   /**

@@ -52,6 +52,11 @@ export type PromptOrigin =
   | {
       kind: "system";
       source?: string;
+      /**
+       * Human words for WHAT started the turn (a background job's title),
+       * shown after the origin's kind; `source` stays the machine id.
+       */
+      label?: string;
       /** Browser-only summary; model-only detail travels through contextBlock. */
       presentation?: SystemPromptPresentation;
     } // automation (cron, relay, command seed); optional label

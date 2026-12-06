@@ -402,6 +402,11 @@ const owners: Record<string, Owner> = {
       ),
       group(
         "nonprojected",
+        "providerTurnOrigin",
+        "Builds a provider turn's prompt origin from backend attribution and a registry read; the origin lives on the transcript entry, never on listItem, and the turn itself opens through openProviderTurn.",
+      ),
+      group(
+        "nonprojected",
         "resetTurnFailureState resetSkillTurnState reachTurnBoundary noteProviderFailure providerFailureFacts noteCompactionFrameFailure compactionProviderError beginUsageEpoch applyResultTotals handleBackgroundSystemMessage handleAutoCompaction",
         "Failure classification and usage/context/task bookkeeping are absent from listItem; compaction failures update turn-local provider facts, while any public turn change is owned by finishTurn. Indexed background effects own their DB touches.",
       ),
