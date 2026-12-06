@@ -200,9 +200,7 @@ function AccountGlyph({
         className="shrink-0 text-muted-foreground"
       />
       {label ? (
-        // `leading-none` centres the capitals on the icon and bars; the
-        // default line box rides them high once the text scale grows.
-        <span className="text-xs leading-none font-medium text-muted-foreground">
+        <span className="text-xs font-medium text-muted-foreground">
           {label}
         </span>
       ) : null}
