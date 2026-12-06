@@ -1026,6 +1026,15 @@ describe("Settings Automatic account preview", () => {
     );
 
     expect(fullUsageRefreshes(socket)).toBeGreaterThan(0);
+    // Another metering section asks again: the topic stays held throughout,
+    // so no subscribe would announce the arrival.
+    const beforeNaming = fullUsageRefreshes(socket);
+    await act(async () => {
+      window.history.pushState(null, "", "/settings/naming");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await settle();
+    expect(fullUsageRefreshes(socket)).toBe(beforeNaming + 1);
     await act(async () => {
       window.history.pushState(null, "", "/settings/appearance");
       window.dispatchEvent(new PopStateEvent("popstate"));

@@ -1752,10 +1752,9 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
 
   // Usage heartbeat: while meters or a Settings slot preview render AND this tab is
   // visible, nudge the server to revalidate. A metering page asks for anything
-  // no longer fresh, at once on arrival too (the header may already hold the
-  // topic, so no subscribe announces it); the header's meters alone ask only
-  // AMBIENTLY. A hidden tab stops, and a nudge costs nothing while the cache is
-  // fresh — the server owns freshness, min interval and backoff (`docs/usage.md`).
+  // no longer fresh; the header's meters alone ask only AMBIENTLY. A hidden tab
+  // stops, and a nudge costs nothing while the cache is fresh — the server owns
+  // freshness, min interval and backoff (`docs/usage.md`).
   const usageVisible = activeTopics.includes("usage");
   const usageMetering =
     usageVisible &&
@@ -1771,7 +1770,6 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       if (document.visibilityState === "visible")
         actions.refreshUsage(usageMetering ? undefined : { ambient: true });
     };
-    if (usageMetering) ping();
     const timer = setInterval(ping, USAGE_HEARTBEAT_MS);
     document.addEventListener("visibilitychange", ping);
     return () => {
@@ -1779,6 +1777,20 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       document.removeEventListener("visibilitychange", ping);
     };
   }, [actions, usageVisible, usageMetering]);
+  // A metering surface asks for the full rule at once — on arrival, on moving
+  // to ANOTHER metering surface, and on every reconnect — because the header
+  // may already hold the topic, and its subscribe answers only ambiently.
+  const usageMeteringKey = usageMetering
+    ? [
+        route.name,
+        route.name === "settings" ? (route.section ?? "") : "",
+        workflowStartTaskId ?? "",
+      ].join(":")
+    : null;
+  useEffect(() => {
+    if (usageMeteringKey === null || !state.connected) return;
+    if (document.visibilityState === "visible") actions.refreshUsage();
+  }, [actions, usageMeteringKey, state.connected]);
 
   // Which screens get an object dock: every object screen except the two with
   // nothing to inspect. Session screens included — their dock's action row is the

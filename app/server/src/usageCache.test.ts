@@ -180,6 +180,8 @@ interface Harness {
 }
 
 let clock = 1_000_000;
+/** The installed run-end delay; a test may change it after `install`. */
+let turnEndDelay = TURN_END_DEBOUNCE_MS;
 let harness: Harness;
 let claudeResult: () => Promise<ClaudeUsageSnapshot>;
 let openAiResult: () => Promise<OpenAiUsageSnapshot>;
@@ -189,11 +191,12 @@ function install(
   hasClients = true,
 ): void {
   resetUsageCacheForTests();
+  turnEndDelay = TURN_END_DEBOUNCE_MS;
   harness = { claudeCalls: [], openAiCalls: [], broadcasts: [] };
   setUsageCacheDepsForTests({
     listProfiles: () => profiles,
     now: () => clock,
-    turnEndDelayMs: () => TURN_END_DEBOUNCE_MS,
+    turnEndDelayMs: () => turnEndDelay,
     fetchClaude: (profileId) => {
       harness.claudeCalls.push(profileId);
       return claudeResult();
@@ -869,5 +872,46 @@ describe("ambient revalidation (header meters, subscribe)", () => {
     revalidateUsage({ ambient: true });
     await flush();
     expect(harness.claudeCalls).toHaveLength(2);
+  });
+
+  test("leaves a dirty account to its pending run-end refresh", async () => {
+    vi.useFakeTimers();
+    try {
+      install([profile("claude", "claude")]);
+      await readUsageSnapshot("claude", "claude");
+      clock += 2 * 60_000;
+      markUsageProfileDirty("claude");
+
+      // The header's minute heartbeat does not undercut the configured delay.
+      revalidateUsage({ ambient: true });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(harness.claudeCalls).toHaveLength(1);
+      // A metering page's full rule still refreshes it.
+      revalidateUsage();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(harness.claudeCalls).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a run-end refresh the min interval blocks retries once allowed", async () => {
+    vi.useFakeTimers();
+    try {
+      install([profile("claude", "claude")]);
+      turnEndDelay = 0;
+      await readUsageSnapshot("claude", "claude");
+      clock += 10_000;
+      markUsageProfileDirty("claude");
+      await vi.advanceTimersByTimeAsync(1);
+      // Inside the 60 s min interval: nothing yet, but nothing dropped either.
+      expect(harness.claudeCalls).toHaveLength(1);
+
+      clock += 50_000;
+      await vi.advanceTimersByTimeAsync(50_000);
+      expect(harness.claudeCalls).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

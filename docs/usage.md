@@ -122,11 +122,13 @@ never blocks a render.
 | Hard-invalid → `—`               | 60 min | 30 min |
 
 The **ambient** rule is what the header meters and every subscribe ask for. It
-refreshes an account only when a finished run left it dirty, when one of its
-cached windows has passed its own `resetsAt` (the meter would otherwise sit on
-`—`), or when it is about to dim as stale. An idle account therefore costs one
-fetch per ambient interval while a tab is visible, not one per freshness
-interval, and the busy accounts are refreshed by the turn-end trigger anyway.
+refreshes an account only when a finished run left it dirty and that run's own
+refresh (below) is no longer pending — so the minute heartbeat never undercuts
+the configured delay — when one of its cached windows has passed its own
+`resetsAt` (the meter would otherwise sit on `—`), or when it is about to dim as
+stale. An idle account therefore costs one fetch per ambient interval while a
+tab is visible, not one per freshness interval, and the busy accounts are
+refreshed by the turn-end trigger anyway.
 
 The fetch half of that table lives in `usageCache.ts`; the display half
 (`USAGE_STALE_MS`, `USAGE_HARD_INVALID_MS`) lives in `app/shared/usage.ts`,
@@ -146,20 +148,23 @@ it safe.
 1. **Page open** — the primary path. Render from cache; subscribing kicks an
    ambient refresh, and a metering surface (Usage page, new-session cards,
    desktop `/sessions` quick start, workflow start sheet, Settings model slots)
-   sends `refreshUsage` as it arrives, refreshing whatever is not fresh.
+   sends `refreshUsage` as it arrives, on moving to another metering surface and
+   on every reconnect, refreshing whatever is not fresh.
 2. **Turn end** — `subscribeSessionRunCompleted` fires once per provider run:
    the run's bound credential profile is marked dirty and refreshed after a
    debounce, still respecting the min interval, but **only while a client is
    connected**. The debounce is
    `AppSettings.accountRouting.usageRefreshAfterRunMinutes` (Settings → Models,
    0–60, default 5): runs ending while one is pending share it, so a busy
-   account costs one fetch per interval. Legacy unbound sessions dirty the
-   protected default their engine reopens them on: `claude-default` for Claude
-   or `default` for pi, where the install has it, else nothing. This fallback is
-   for usage only; account health still requires an explicit binding. With no
-   client attached nothing is fetched for any provider; the account stays dirty
-   and the next page open pays for the refresh. The cache itself therefore never
-   does headless work (the auto-redeem sweep below is the bounded, OpenAI-only
+   account costs one fetch per interval. A refresh the min interval, backoff or
+   a running fetch blocks re-arms for the moment a fetch is allowed rather than
+   being dropped. Legacy unbound sessions dirty the protected default their
+   engine reopens them on: `claude-default` for Claude or `default` for pi,
+   where the install has it, else nothing. This fallback is for usage only;
+   account health still requires an explicit binding. With no client attached
+   nothing is fetched for any provider; the account stays dirty and the next
+   page open pays for the refresh. The cache itself therefore never does
+   headless work (the auto-redeem sweep below is the bounded, OpenAI-only
    exception), which is also why persisting it matters.
 3. **Session end** needs no trigger: a session's last turn is already a run
    completion. `setSessionIdleHook` is deliberately **not** used — it is a

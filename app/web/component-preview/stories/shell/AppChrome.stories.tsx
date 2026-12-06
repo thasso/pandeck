@@ -14,11 +14,13 @@ interface AppChromeStoryProps {
   status: "live" | "restart-queued" | "restarting" | "reconnecting";
   /** Raise a toast of this tone on mount. */
   toast: "none" | "default" | "success" | "error";
-  /** Which subscription accounts the header meters. */
-  usage?: "none" | "single" | "several";
+  /** Which subscription accounts the header meters, and in what state. */
+  usage?: "none" | UsageScenario;
 }
 
 const HOUR = 3_600_000;
+
+type UsageScenario = "single" | "several" | "stale" | "loading";
 
 /** Usage windows for the header meters, relative to the story's load time. */
 function usageIndicator(
@@ -26,13 +28,14 @@ function usageIndicator(
   provider: HeaderUsageAccount["provider"],
   shortPct: number | null,
   longPct: number | null,
+  ageMinutes = 2,
 ): UsageIndicator {
   const now = Date.now();
   return {
     profileId,
     provider,
     refreshing: false,
-    fetchedAt: now - 2 * 60_000,
+    fetchedAt: now - ageMinutes * 60_000,
     limitsAvailable: true,
     short:
       shortPct === null
@@ -51,26 +54,39 @@ function usageIndicator(
   };
 }
 
+const SEVERAL_ACCOUNTS: HeaderUsageAccount[] = [
+  { id: "claude", name: "Default", provider: "claude" },
+  { id: "claude-private", name: "Private account", provider: "claude" },
+  { id: "codex", name: "Work", provider: "openai-codex" },
+];
+
 const USAGE_ACCOUNTS: Record<
-  "single" | "several",
-  { accounts: HeaderUsageAccount[]; indicators: UsageIndicator[] }
+  UsageScenario,
+  { accounts: HeaderUsageAccount[]; indicators: UsageIndicator[] | null }
 > = {
   single: {
     accounts: [{ id: "claude", name: "Default", provider: "claude" }],
     indicators: [usageIndicator("claude", "claude", 34, 58)],
   },
   several: {
-    accounts: [
-      { id: "claude", name: "Default", provider: "claude" },
-      { id: "claude-private", name: "Private account", provider: "claude" },
-      { id: "codex", name: "Work", provider: "openai-codex" },
-    ],
+    accounts: SEVERAL_ACCOUNTS,
     indicators: [
       usageIndicator("claude", "claude", 34, 58),
       usageIndicator("claude-private", "claude", 92, 76),
       usageIndicator("codex", "openai-codex", 8, 21),
     ],
   },
+  // The Claude default's last read is 20 minutes old: dimmed, not hidden.
+  stale: {
+    accounts: SEVERAL_ACCOUNTS,
+    indicators: [
+      usageIndicator("claude", "claude", 34, 58, 20),
+      usageIndicator("claude-private", "claude", 92, 76),
+      usageIndicator("codex", "openai-codex", 8, 21),
+    ],
+  },
+  // The `usage` topic snapshot has not landed yet.
+  loading: { accounts: SEVERAL_ACCOUNTS, indicators: null },
 };
 
 const RELOADING: Record<AppChromeStoryProps["status"], AppReloadState | null> =
@@ -152,7 +168,7 @@ const meta = {
     },
     usage: {
       control: "inline-radio",
-      options: ["none", "single", "several"],
+      options: ["none", "single", "several", "stale", "loading"],
     },
   },
 } satisfies Meta<typeof AppChromeStory>;
@@ -199,6 +215,20 @@ export const HeaderUsage: Story = {
 export const HeaderUsageDark: Story = {
   ...HeaderUsage,
   globals: { theme: "dark" },
+};
+
+export const HeaderUsageSingle: Story = {
+  args: { status: "live", toast: "none", usage: "single" },
+};
+
+/** One account's last read is old (dimmed); one window runs high (red/amber). */
+export const HeaderUsageStale: Story = {
+  args: { status: "live", toast: "none", usage: "stale" },
+};
+
+/** No snapshot yet: every meter shimmers. */
+export const HeaderUsageLoading: Story = {
+  args: { status: "live", toast: "none", usage: "loading" },
 };
 
 /** Too narrow for the bars: each account folds to a double ring. */

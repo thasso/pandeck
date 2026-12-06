@@ -314,7 +314,11 @@ function shouldRevalidate(
   const policy = USAGE_POLICY[entry.provider];
   const age = ageOf(entry, now);
   if (age < policy.minIntervalMs) return false;
-  if (entry.dirty) return true;
+  // The ambient heartbeat leaves a dirty account to its run-end refresh while
+  // that is still pending, or it would undercut the configured delay every
+  // minute; dirtiness accumulated with no client attached has no such timer.
+  if (entry.dirty && !(ambient && dirtyTimers.has(entry.profileId)))
+    return true;
   if (!ambient) return age >= policy.freshMs;
   // A window past its own reset renders `—` until someone looks again, and
   // the header is the surface that would sit on it.
@@ -437,13 +441,39 @@ export function markUsageProfileDirty(profileId: string): void {
   entryFor(profile.id, profile.provider).dirty = true;
   if (!broadcaster?.hasClients()) return;
   if (dirtyTimers.has(profileId)) return;
-  const timer = setTimeout(() => {
-    dirtyTimers.delete(profileId);
-    if (!broadcaster?.hasClients()) return;
-    revalidateUsage({ profileIds: [profileId] });
-  }, deps.turnEndDelayMs());
+  armDirtyRefresh(profileId, deps.turnEndDelayMs());
+}
+
+/** One pending run-end refresh per account; runs ending meanwhile join it. */
+function armDirtyRefresh(profileId: string, delayMs: number): void {
+  const timer = setTimeout(() => runDirtyRefresh(profileId), delayMs);
   timer.unref?.();
   dirtyTimers.set(profileId, timer);
+}
+
+/**
+ * The run-end refresh itself. When the min interval, backoff or a fetch
+ * already running blocks it, it re-arms for the moment a fetch is allowed, so
+ * the run's numbers still arrive without anyone having to look (a 0-minute
+ * delay inside the min interval would otherwise be dropped).
+ */
+function runDirtyRefresh(profileId: string): void {
+  dirtyTimers.delete(profileId);
+  if (!broadcaster?.hasClients()) return;
+  const profile = enabledProfiles().find((item) => item.id === profileId);
+  if (!profile) return;
+  const entry = entryFor(profile.id, profile.provider);
+  if (!entry.dirty) return;
+  const now = deps.now();
+  if (shouldRevalidate(entry, now)) {
+    void runFetch(entry).catch(() => {});
+    return;
+  }
+  const allowedAt = Math.max(
+    entry.nextAttemptAt,
+    entry.fetchedAt + USAGE_POLICY[entry.provider].minIntervalMs,
+  );
+  armDirtyRefresh(profileId, Math.max(allowedAt - now, 1_000));
 }
 
 /**

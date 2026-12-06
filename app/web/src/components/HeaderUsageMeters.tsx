@@ -130,7 +130,10 @@ export function HeaderUsageMeters({
                 size="sm"
                 aria-label={summaryLabel(rows, now)}
                 onClick={onOpenUsage}
-                className="h-7 shrink-0 gap-3 px-2"
+                // No hover fill: the card opening is the feedback, and a
+                // filled pill around the whole strip reads as a box. Keyboard
+                // focus keeps the ring every header button shows.
+                className="h-7 shrink-0 gap-3 px-2 hover:bg-transparent dark:hover:bg-transparent"
               />
             }
           >
@@ -143,7 +146,14 @@ export function HeaderUsageMeters({
               />
             ))}
           </HoverCardTrigger>
-          <HoverCardContent align="end" className="w-64">
+          {/* Flush with the strip's right edge (the primitive's default
+              alignOffset nudges it inward), and clear of the bar's border. */}
+          <HoverCardContent
+            align="end"
+            alignOffset={0}
+            sideOffset={8}
+            className="w-64"
+          >
             <UsageDetails rows={rows} now={now} />
           </HoverCardContent>
         </HoverCard>
@@ -190,7 +200,9 @@ function AccountGlyph({
         className="shrink-0 text-muted-foreground"
       />
       {label ? (
-        <span className="text-xs font-medium text-muted-foreground">
+        // `leading-none` centres the capitals on the icon and bars; the
+        // default line box rides them high once the text scale grows.
+        <span className="text-xs leading-none font-medium text-muted-foreground">
           {label}
         </span>
       ) : null}
