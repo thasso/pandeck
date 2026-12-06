@@ -500,6 +500,7 @@ test("existing slot pins survive reads and unrelated writes until saved as Autom
       fiveHourUsedThreshold: 85,
       weeklyUsedThreshold: 90,
       openAiResetAutoRedeemHours: 6,
+      usageRefreshAfterRunMinutes: 5,
     },
   });
 

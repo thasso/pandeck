@@ -22,8 +22,10 @@ import type {
 const tmp = mkdtempSync(join(tmpdir(), "usage-cache-test-"));
 process.env.DATA_DIR = join(tmp, "data");
 
+/** The run-end debounce the tests install; production reads it from Settings. */
+const TURN_END_DEBOUNCE_MS = 5 * 60_000;
+
 const {
-  TURN_END_DEBOUNCE_MS,
   forgetUsageProfile,
   markUsageProfileDirty,
   peekUsageSnapshot,
@@ -191,6 +193,7 @@ function install(
   setUsageCacheDepsForTests({
     listProfiles: () => profiles,
     now: () => clock,
+    turnEndDelayMs: () => TURN_END_DEBOUNCE_MS,
     fetchClaude: (profileId) => {
       harness.claudeCalls.push(profileId);
       return claudeResult();
@@ -803,5 +806,68 @@ test("a malformed OpenAI secondary slot is an unknown weekly window, not no cap"
   ).toMatchObject({
     short: { usedPct: 3 },
     long: { usedPct: null, resetsAt: null },
+  });
+});
+
+describe("ambient revalidation (header meters, subscribe)", () => {
+  test("skips an idle account a metering page would refresh, until it nears stale", async () => {
+    install([profile("claude", "claude"), profile("openai", "openai-codex")]);
+    await readUsageSnapshot("claude", "claude");
+    await readUsageSnapshot("openai", "openai-codex");
+
+    // Past both providers' freshness, but neither is about to dim.
+    clock += 6 * 60_000;
+    revalidateUsage({ ambient: true });
+    await flush();
+    expect(harness.claudeCalls).toHaveLength(1);
+    expect(harness.openAiCalls).toHaveLength(1);
+
+    // OpenAI dims at 10 min, so the ambient rule refreshes it at 8.
+    clock += 2 * 60_000;
+    revalidateUsage({ ambient: true });
+    await flush();
+    expect(harness.claudeCalls).toHaveLength(1);
+    expect(harness.openAiCalls).toHaveLength(2);
+
+    // Claude dims at 15 min, so it refreshes at 12.
+    clock += 4 * 60_000;
+    revalidateUsage({ ambient: true });
+    await flush();
+    expect(harness.claudeCalls).toHaveLength(2);
+  });
+
+  test("refreshes an account a finished run made dirty", async () => {
+    install([profile("claude", "claude")], false);
+    await readUsageSnapshot("claude", "claude");
+    // No client attached: the run only marks the account.
+    markUsageProfileDirty("claude");
+    clock += 61_000;
+    revalidateUsage({ ambient: true });
+    await flush();
+    expect(harness.claudeCalls).toHaveLength(2);
+  });
+
+  test("refreshes an account whose window rolled over", async () => {
+    install([profile("claude", "claude")]);
+    claudeResult = () =>
+      Promise.resolve(
+        claudeSnapshot({
+          fiveHour: {
+            utilizationPct: 80,
+            resetsAt: new Date(clock + 3 * 60_000).toISOString(),
+          },
+        }),
+      );
+    await readUsageSnapshot("claude", "claude");
+
+    clock += 2 * 60_000;
+    revalidateUsage({ ambient: true });
+    await flush();
+    expect(harness.claudeCalls).toHaveLength(1);
+
+    clock += 2 * 60_000;
+    revalidateUsage({ ambient: true });
+    await flush();
+    expect(harness.claudeCalls).toHaveLength(2);
   });
 });

@@ -153,6 +153,12 @@ route-, session- or workflow-specific belongs in it (that is what the local page
 header, session header, composer and dock are for). It survives on wide layouts
 because a closed sidebar cannot host the control that reopens it.
 
+Between the centred app status slot and the theme switch sit the subscription
+usage meters (`HeaderUsageMeters`, `docs/usage.md` "What the header shows"):
+app-wide state, not page content, so they qualify. They take the flexible
+stretch right of the status slot, never the bar's height, and fold to rings when
+that stretch is too narrow. Settings → Appearance can turn them off.
+
 The history arrows are the one navigation control in the app that retraces steps
 rather than addressing a place, which is why they are here and not among the nav
 bar's slots — and why they are the only thing that may call `history.back()`,

@@ -1500,6 +1500,12 @@ function AppearanceSection({
             <option value="mobile">Mobile</option>
           </NativeSelect>
         </Field>
+        <PreferenceToggle
+          checked={prefs.headerUsage}
+          onChange={(checked) => onUpdate({ headerUsage: checked })}
+          label="Show usage in the header"
+          description="Small meters for each subscription account's 5-hour and weekly usage in the desktop header. Hover one for details; click to open Usage."
+        />
       </SettingsCard>
 
       <SettingsCard className="mt-5">

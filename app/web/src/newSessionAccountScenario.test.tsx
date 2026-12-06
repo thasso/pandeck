@@ -290,6 +290,30 @@ const json = (value: unknown) =>
     headers: { "Content-Type": "application/json" },
   });
 
+/** `refreshUsage` nudges asking for the full rule, i.e. from a metering page. */
+const fullUsageRefreshes = (socket: ScenarioSocket) =>
+  socket.sent.filter(
+    (message) => message.type === "refreshUsage" && !message.ambient,
+  ).length;
+
+/**
+ * Away from the metering page, the desktop header's meters still hold `usage`
+ * (ambiently, sending no full-rule refresh of their own); turning them off in
+ * Appearance releases it.
+ */
+async function expectOnlyHeaderHoldsUsage(socket: ScenarioSocket) {
+  expect(socket.subscribedTopics.has("usage")).toBe(true);
+  const before = fullUsageRefreshes(socket);
+  const label = [...container!.querySelectorAll("label")].find(
+    (item) => item.textContent === "Show usage in the header",
+  );
+  expect(label).toBeDefined();
+  await act(async () => label!.click());
+  await settle();
+  expect(socket.subscribedTopics.has("usage")).toBe(false);
+  expect(fullUsageRefreshes(socket)).toBe(before);
+}
+
 /** Pick-preview requests the page made, as sent. */
 let previews: Array<Record<string, unknown>> = [];
 /** Prompt-refinement requests the page made, as sent. */
@@ -871,6 +895,8 @@ describe("a picked role keeps what the user picks to run it", () => {
 
 describe("desktop Sessions quick-start usage", () => {
   it("subscribes on a cold /sessions load, updates meters and Automatic, and unsubscribes away", async () => {
+    // The Appearance section turns the header meters off at the end.
+    await import("./components/SettingsPage.tsx");
     let picked = PERSONAL.id;
     const socket = await openNewSession([PERSONAL, WORK], () => picked, {
       path: "/sessions",
@@ -928,12 +954,13 @@ describe("desktop Sessions quick-start usage", () => {
     );
     expect(previews).toHaveLength(beforeUsage + 2);
     expect(previews.at(-1)).toEqual(intent);
+    expect(fullUsageRefreshes(socket)).toBeGreaterThan(0);
     await act(async () => {
       window.history.pushState(null, "", "/settings/appearance");
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
     await settle();
-    expect(socket.subscribedTopics.has("usage")).toBe(false);
+    await expectOnlyHeaderHoldsUsage(socket);
     expect(() =>
       socket.receive({ type: "usageIndicators", indicators: [indicator] }),
     ).toThrow("The server only sends usage to subscribers.");
@@ -998,12 +1025,13 @@ describe("Settings Automatic account preview", () => {
       "Automatic runs this on “Work Enterprise” right now.",
     );
 
+    expect(fullUsageRefreshes(socket)).toBeGreaterThan(0);
     await act(async () => {
       window.history.pushState(null, "", "/settings/appearance");
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
     await settle();
-    expect(socket.subscribedTopics.has("usage")).toBe(false);
+    await expectOnlyHeaderHoldsUsage(socket);
   });
 });
 

@@ -3,18 +3,20 @@ import { test } from "vitest";
 import { getSettings, updateSettings } from "./settings.ts";
 import { appSettingsPatchError } from "./validateClientMessage.ts";
 
-test("account routing settings default to 90/95/6h and round-trip through storage", () => {
+test("account routing settings default to 90/95/6h/5min and round-trip through storage", () => {
   const original = getSettings().accountRouting;
   assert.deepEqual(original, {
     fiveHourUsedThreshold: 90,
     weeklyUsedThreshold: 95,
     openAiResetAutoRedeemHours: 6,
+    usageRefreshAfterRunMinutes: 5,
   });
   try {
     const value = {
       fiveHourUsedThreshold: 75.5,
       weeklyUsedThreshold: 85,
       openAiResetAutoRedeemHours: 0,
+      usageRefreshAfterRunMinutes: 0,
     };
     assert.equal(appSettingsPatchError({ accountRouting: value }), null);
     assert.deepEqual(
@@ -28,12 +30,14 @@ test("account routing settings default to 90/95/6h and round-trip through storag
           fiveHourUsedThreshold: -10,
           weeklyUsedThreshold: 105,
           openAiResetAutoRedeemHours: 1000,
+          usageRefreshAfterRunMinutes: 1000,
         },
       }).accountRouting,
       {
         fiveHourUsedThreshold: 0,
         weeklyUsedThreshold: 100,
         openAiResetAutoRedeemHours: 168,
+        usageRefreshAfterRunMinutes: 60,
       },
     );
     assert.deepEqual(
@@ -42,6 +46,7 @@ test("account routing settings default to 90/95/6h and round-trip through storag
           fiveHourUsedThreshold: NaN,
           weeklyUsedThreshold: Infinity,
           openAiResetAutoRedeemHours: NaN,
+          usageRefreshAfterRunMinutes: NaN,
         },
       }).accountRouting,
       original,

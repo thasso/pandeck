@@ -1194,7 +1194,7 @@ export class Connection implements Viewer {
         return;
       }
       case "refreshUsage":
-        return revalidateUsage();
+        return revalidateUsage(msg.ambient ? { ambient: true } : {});
       case "listTasks":
         return this.onListTasks(msg.request);
       case "getStateItems":
@@ -1874,11 +1874,12 @@ export class Connection implements Viewer {
       if (topic === "agents") void publishAgentLibrary();
       if (topic === "workflow") this.send(workflowRunListMessage());
       if (topic === "usage") {
-        // Page open = subscribe: the cached numbers render immediately and a
-        // background refresh (if the cache is not fresh) pushes to every
-        // subscriber later. Nothing here blocks on a provider.
+        // Subscribe = the cached numbers, immediately. The desktop header holds
+        // this topic on every route, so subscribing alone refreshes only by the
+        // AMBIENT rule; a metering page asks for the full one with its own
+        // `refreshUsage` when it mounts. Nothing here blocks on a provider.
         this.send({ type: "usageIndicators", indicators: usageIndicators() });
-        revalidateUsage();
+        revalidateUsage({ ambient: true });
       }
     }
   }

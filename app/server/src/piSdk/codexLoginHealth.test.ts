@@ -22,7 +22,6 @@ import {
   withAccountHealthProfiles,
 } from "../accountHealth.ts";
 import {
-  TURN_END_DEBOUNCE_MS,
   forgetUsageProfile,
   markUsageProfileDirty,
   readUsageSnapshot,
@@ -267,11 +266,15 @@ for (const [status, body, mortal] of [
   });
 }
 
+/** The run-end debounce this test installs; production reads it from Settings. */
+const TURN_END_DEBOUNCE_MS = 30_000;
+
 test("a connected client's failed Codex run revalidates usage and publishes its 401 rejection", async () => {
   vi.useFakeTimers();
   setUsageCacheDepsForTests({
     listProfiles: () => rows,
     now: Date.now,
+    turnEndDelayMs: () => TURN_END_DEBOUNCE_MS,
     fetchOpenAi: () =>
       fetchOpenAiUsage({
         now: Date.now,

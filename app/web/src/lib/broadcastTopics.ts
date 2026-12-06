@@ -30,6 +30,12 @@ export interface TopicSurface {
   sessionsQuickStartVisible?: boolean;
   /** The workflow start sheet is open and reads usage plus worktree branches. */
   workflowStartOpen?: boolean;
+  /**
+   * The desktop header draws its usage meters. They hold `usage` on every
+   * route, but only AMBIENTLY: `meteringUsageSurface` says whether a page that
+   * wants the full refresh rule is on screen too (`docs/usage.md`).
+   */
+  headerUsageVisible?: boolean;
   /** The Projects route has a selected document (the index does not). */
   projectSelected?: boolean;
   /**
@@ -116,6 +122,7 @@ export function topicsForSurface({
   taskPickerOpen = false,
   sessionsQuickStartVisible = false,
   workflowStartOpen = false,
+  headerUsageVisible = false,
   projectSelected = false,
   initiativeTaskSelected = false,
   sessionInspectorVisible = false,
@@ -222,16 +229,17 @@ export function topicsForSurface({
   )
     topics.add("agents");
   // Usage supplies account meters and Settings slots' Automatic previews.
-  // Subscribing drives cache refresh (`docs/usage.md`), so hold it only while
-  // those surfaces render, never for the Settings browser or other sections.
+  // A metering surface drives the full refresh rule (`docs/usage.md`), so it
+  // holds the topic only while it renders; the header's meters hold it on
+  // every route, ambiently.
   if (
-    routeName === "new" ||
-    sessionsQuickStartVisible ||
-    routeName === "usage" ||
-    workflowStartOpen ||
-    (routeName === "settings" &&
-      settingsSection !== undefined &&
-      MODEL_SLOT_SETTINGS.has(settingsSection))
+    headerUsageVisible ||
+    meteringUsageSurface({
+      routeName,
+      sessionsQuickStartVisible,
+      workflowStartOpen,
+      settingsSection,
+    })
   )
     topics.add("usage");
   // The background registry is held by its OWN route, by the one inspector
@@ -276,6 +284,36 @@ export function topicsForSurface({
  * (`backgroundWorkRegistry.ts` sends every live row): subscribing less often
  * reduces how OFTEN it is paid, never its size.
  */
+/**
+ * Whether a surface that meters accounts in DETAIL is on screen: the Usage
+ * page, the new-session cards (and desktop /sessions' quick start), the
+ * workflow start sheet, or a Settings section with Automatic previews. Those
+ * ask for the full refresh rule; the header's meters alone ask only for the
+ * ambient one.
+ */
+export function meteringUsageSurface({
+  routeName,
+  sessionsQuickStartVisible = false,
+  workflowStartOpen = false,
+  settingsSection,
+}: Pick<
+  TopicSurface,
+  | "routeName"
+  | "sessionsQuickStartVisible"
+  | "workflowStartOpen"
+  | "settingsSection"
+>): boolean {
+  return (
+    routeName === "new" ||
+    sessionsQuickStartVisible ||
+    routeName === "usage" ||
+    workflowStartOpen ||
+    (routeName === "settings" &&
+      settingsSection !== undefined &&
+      MODEL_SLOT_SETTINGS.has(settingsSection))
+  );
+}
+
 export function backgroundInspectorSubscribes(input: {
   routeName: RouteName;
   /** The session the route addresses; absent for a draft or a non-session route. */

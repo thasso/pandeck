@@ -35,6 +35,7 @@ import {
 import { SCHEDULE_SETTINGS_RANGES } from "./schedules.ts";
 import { SESSION_HANDOFF_TOKEN_CAP_LIMITS } from "./sessionRuntime.ts";
 import { THINKING_LEVELS } from "./thinkingLevels.ts";
+import { USAGE_REFRESH_AFTER_RUN_LIMITS } from "./usage.ts";
 import {
   KOKORO_ENGLISH_VOICES,
   SPEECH_SYNTHESIS_LIMITS,
@@ -372,6 +373,19 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     { kind: "number", min: 0, max: 168 },
     {
       hint: "An unspent reset credit is redeemed this many hours before it expires. 0 turns auto-redeem off.",
+    },
+  ),
+  setting(
+    "accountRouting.usageRefreshAfterRunMinutes",
+    "models",
+    "Refresh account usage after a run (minutes)",
+    {
+      kind: "integer",
+      min: USAGE_REFRESH_AFTER_RUN_LIMITS.min,
+      max: USAGE_REFRESH_AFTER_RUN_LIMITS.max,
+    },
+    {
+      hint: "How long after a run finishes its account's usage is fetched again. Runs that end in the meantime share that one refresh.",
     },
   ),
   setting(

@@ -5,14 +5,73 @@ import { AppStatus } from "../../../src/components/AppStatus.tsx";
 import { ToastViewport } from "../../../src/components/ToastViewport.tsx";
 import { dismissToast, showToast } from "../../../src/lib/toast.ts";
 import type { AppReloadState } from "../../../src/lib/appStatus.ts";
+import type { UsageIndicator } from "@assistant/shared/usage";
 import { shellPrefs } from "../../fixtures/shell.ts";
+import type { HeaderUsageAccount } from "../../../src/components/HeaderUsageMeters.tsx";
 
 interface AppChromeStoryProps {
   /** What the app-wide status slot says. */
   status: "live" | "restart-queued" | "restarting" | "reconnecting";
   /** Raise a toast of this tone on mount. */
   toast: "none" | "default" | "success" | "error";
+  /** Which subscription accounts the header meters. */
+  usage?: "none" | "single" | "several";
 }
+
+const HOUR = 3_600_000;
+
+/** Usage windows for the header meters, relative to the story's load time. */
+function usageIndicator(
+  profileId: string,
+  provider: HeaderUsageAccount["provider"],
+  shortPct: number | null,
+  longPct: number | null,
+): UsageIndicator {
+  const now = Date.now();
+  return {
+    profileId,
+    provider,
+    refreshing: false,
+    fetchedAt: now - 2 * 60_000,
+    limitsAvailable: true,
+    short:
+      shortPct === null
+        ? null
+        : {
+            usedPct: shortPct,
+            resetsAt: new Date(now + 2 * HOUR).toISOString(),
+          },
+    long:
+      longPct === null
+        ? null
+        : {
+            usedPct: longPct,
+            resetsAt: new Date(now + 60 * HOUR).toISOString(),
+          },
+  };
+}
+
+const USAGE_ACCOUNTS: Record<
+  "single" | "several",
+  { accounts: HeaderUsageAccount[]; indicators: UsageIndicator[] }
+> = {
+  single: {
+    accounts: [{ id: "claude", name: "Default", provider: "claude" }],
+    indicators: [usageIndicator("claude", "claude", 34, 58)],
+  },
+  several: {
+    accounts: [
+      { id: "claude", name: "Default", provider: "claude" },
+      { id: "claude-private", name: "Private account", provider: "claude" },
+      { id: "codex", name: "Work", provider: "openai-codex" },
+    ],
+    indicators: [
+      usageIndicator("claude", "claude", 34, 58),
+      usageIndicator("claude-private", "claude", 92, 76),
+      usageIndicator("codex", "openai-codex", 8, 21),
+    ],
+  },
+};
 
 const RELOADING: Record<AppChromeStoryProps["status"], AppReloadState | null> =
   {
@@ -32,7 +91,11 @@ const TOAST_TEXT = {
  * The desktop top bar with the app status slot centred in it, the phone's
  * floating placement of the same slot, and the toast viewport.
  */
-function AppChromeStory({ status, toast }: AppChromeStoryProps) {
+function AppChromeStory({
+  status,
+  toast,
+  usage = "none",
+}: AppChromeStoryProps) {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   useEffect(() => {
@@ -60,6 +123,7 @@ function AppChromeStory({ status, toast }: AppChromeStoryProps) {
         connected={connected}
         reloading={RELOADING[status]}
         hydrationSource="live"
+        usage={usage === "none" ? undefined : USAGE_ACCOUNTS[usage]}
       />
       <AppStatus
         connected={connected}
@@ -85,6 +149,10 @@ const meta = {
     toast: {
       control: "inline-radio",
       options: ["none", "default", "success", "error"],
+    },
+    usage: {
+      control: "inline-radio",
+      options: ["none", "single", "several"],
     },
   },
 } satisfies Meta<typeof AppChromeStory>;
@@ -121,6 +189,28 @@ export const PhoneErrorToastDark: Story = {
 /** Appears after the reconnect grace period. */
 export const Reconnecting: Story = {
   args: { status: "reconnecting", toast: "error" },
+};
+
+/** Subscription usage meters: initials only where a provider has several accounts. */
+export const HeaderUsage: Story = {
+  args: { status: "live", toast: "none", usage: "several" },
+};
+
+export const HeaderUsageDark: Story = {
+  ...HeaderUsage,
+  globals: { theme: "dark" },
+};
+
+/** Too narrow for the bars: each account folds to a double ring. */
+export const HeaderUsageNarrow: Story = {
+  args: { status: "restart-queued", toast: "none", usage: "several" },
+  decorators: [
+    (Story) => (
+      <div style={{ width: 640 }}>
+        <Story />
+      </div>
+    ),
+  ],
 };
 
 export const PhoneStatus: Story = {

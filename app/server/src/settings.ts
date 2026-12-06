@@ -59,7 +59,10 @@ import {
   normalizeBackgroundWorkSettings,
   SESSION_HANDOFF_TOKEN_CAP_LIMITS,
 } from "@assistant/shared";
-import { OPENAI_RESET_AUTO_REDEEM_LEAD_HOURS } from "@assistant/shared/usage";
+import {
+  OPENAI_RESET_AUTO_REDEEM_LEAD_HOURS,
+  USAGE_REFRESH_AFTER_RUN_LIMITS,
+} from "@assistant/shared/usage";
 import {
   normalizeScheduleSettings,
   type ScheduleSettings,
@@ -109,6 +112,12 @@ function normalizeAccountRoutingSettings(
       0,
       168,
       OPENAI_RESET_AUTO_REDEEM_LEAD_HOURS,
+    ),
+    usageRefreshAfterRunMinutes: clampInt(
+      value?.usageRefreshAfterRunMinutes,
+      USAGE_REFRESH_AFTER_RUN_LIMITS.min,
+      USAGE_REFRESH_AFTER_RUN_LIMITS.max,
+      USAGE_REFRESH_AFTER_RUN_LIMITS.default,
     ),
   };
 }

@@ -351,6 +351,20 @@ export interface OpenAiResetRedeemResult {
 export const OPENAI_RESET_AUTO_REDEEM_LEAD_HOURS = 6;
 
 /**
+ * Bounds and default of `AppSettings.accountRouting.usageRefreshAfterRunMinutes`:
+ * how long after a run finishes its account's usage is fetched again
+ * (`docs/usage.md#triggers`). The refresh is a debounce, not a reset timer — a
+ * run ending while one is pending joins it — so the default trades five minutes
+ * of lag on the header meters for one fetch per busy account per five minutes.
+ * 0 refreshes as soon as the provider's minimum interval allows.
+ */
+export const USAGE_REFRESH_AFTER_RUN_LIMITS = {
+  min: 0,
+  max: 60,
+  default: 5,
+} as const;
+
+/**
  * How urgently a reset credit's expiry should read.
  *
  * - `ok`: more than five days out.

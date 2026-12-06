@@ -10,8 +10,11 @@
  * Best-effort persistence to `DATA_DIR/cache/usage/<profileId>.json` (tmp+rename,
  * tolerant of corrupt files, mirroring `jiraFieldCache.ts`) so a restart does
  * not blank every card. Nothing here is fetched while no client is connected:
- * a finished turn only marks the account dirty, and the next page open pays for
- * the refresh. The one headless reader is the OpenAI reset-credit auto-redeem
+ * a finished turn only marks the account dirty, and the next client to look
+ * pays for the refresh. Two read rules exist: a metering page revalidates
+ * whatever is no longer fresh, while the always-on desktop header (and every
+ * subscribe) uses the AMBIENT rule — only dirty, rolled-over or nearly stale
+ * accounts — so holding the topic everywhere does not multiply fetches. The one headless reader is the OpenAI reset-credit auto-redeem
  * sweep (`openaiResetAutoRedeem.ts`), which decides for itself, and only for
  * the sub-second OpenAI GET, when a fetch is worth it.
  */
@@ -29,8 +32,9 @@ import type {
   UsageIndicator,
   UsageIndicatorWindow,
 } from "@assistant/shared/usage";
-import { USAGE_HARD_INVALID_MS } from "@assistant/shared/usage";
+import { USAGE_HARD_INVALID_MS, usageWindowPct } from "@assistant/shared/usage";
 import { DATA_DIR } from "./config.ts";
+import { getSettings } from "./settings.ts";
 import { createPrivateJsonFile } from "./privateJsonFile.ts";
 import {
   listCredentialProfiles,
@@ -61,6 +65,12 @@ export type UsageSnapshot = ClaudeUsageSnapshot | OpenAiUsageSnapshot;
 interface UsagePolicy {
   /** Serve without revalidating below this age. */
   freshMs: number;
+  /**
+   * The ambient rule's age limit (header meters, subscribe): refresh an idle
+   * account just before the client would dim it as stale (`USAGE_STALE_MS`),
+   * leaving a heartbeat plus a queued fetch of margin.
+   */
+  ambientMs: number;
   /** Never fetch the same account more often than this (force excepted). */
   minIntervalMs: number;
   /** Beyond this age a read no longer serves the cache, it fetches. */
@@ -78,6 +88,7 @@ interface UsagePolicy {
 const USAGE_POLICY: Record<SubscriptionAccountKind, UsagePolicy> = {
   claude: {
     freshMs: 5 * 60_000,
+    ambientMs: 12 * 60_000,
     minIntervalMs: 60_000,
     hardInvalidMs: USAGE_HARD_INVALID_MS.claude,
     fetchTimeoutMs: 20_000,
@@ -85,6 +96,7 @@ const USAGE_POLICY: Record<SubscriptionAccountKind, UsagePolicy> = {
   },
   "openai-codex": {
     freshMs: 2 * 60_000,
+    ambientMs: 8 * 60_000,
     minIntervalMs: 20_000,
     hardInvalidMs: USAGE_HARD_INVALID_MS["openai-codex"],
     fetchTimeoutMs: 10_000,
@@ -94,9 +106,6 @@ const USAGE_POLICY: Record<SubscriptionAccountKind, UsagePolicy> = {
 
 /** Failure backoff, indexed by consecutive-failure count and then capped. */
 const BACKOFF_MS = [60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000];
-
-/** Debounce between a finished run and its refresh, so a burst costs one fetch. */
-export const TURN_END_DEBOUNCE_MS = 30_000;
 
 /** One pending turn-end refresh per account at a time. */
 const dirtyTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -135,6 +144,11 @@ export interface UsageCacheDeps {
   fetchOpenAi: (profileId: string) => Promise<OpenAiUsageSnapshot>;
   listProfiles: () => CredentialProfileSummary[];
   now: () => number;
+  /**
+   * Debounce between a finished run and its account's refresh, so a burst
+   * costs one fetch (`accountRouting.usageRefreshAfterRunMinutes`).
+   */
+  turnEndDelayMs: () => number;
 }
 
 const realDeps: UsageCacheDeps = {
@@ -142,6 +156,8 @@ const realDeps: UsageCacheDeps = {
   fetchOpenAi: fetchOpenAiAccountUsage,
   listProfiles: () => listCredentialProfiles(),
   now: () => Date.now(),
+  turnEndDelayMs: () =>
+    getSettings().accountRouting.usageRefreshAfterRunMinutes * 60_000,
 };
 
 let deps: UsageCacheDeps = realDeps;
@@ -288,14 +304,35 @@ function ageOf(entry: CacheEntry, now: number): number {
 }
 
 /** Whether a non-forced fetch may start right now (freshness, min interval, backoff). */
-function shouldRevalidate(entry: CacheEntry, now: number): boolean {
+function shouldRevalidate(
+  entry: CacheEntry,
+  now: number,
+  ambient = false,
+): boolean {
   if (entry.inFlight) return false;
   if (now < entry.nextAttemptAt) return false;
   const policy = USAGE_POLICY[entry.provider];
   const age = ageOf(entry, now);
   if (age < policy.minIntervalMs) return false;
   if (entry.dirty) return true;
-  return age >= policy.freshMs;
+  if (!ambient) return age >= policy.freshMs;
+  // A window past its own reset renders `—` until someone looks again, and
+  // the header is the surface that would sit on it.
+  return age >= policy.ambientMs || windowRolledOver(entry, now);
+}
+
+/** Whether a cached window has passed its reset, so its percent is known-wrong. */
+function windowRolledOver(entry: CacheEntry, now: number): boolean {
+  const indicator = cachedUsageIndicator({
+    id: entry.profileId,
+    provider: entry.provider,
+  });
+  return [indicator.short, indicator.long].some(
+    (window) =>
+      window !== null &&
+      window.usedPct !== null &&
+      usageWindowPct(window, now) === null,
+  );
 }
 
 async function runFetch(entry: CacheEntry): Promise<UsageSnapshot> {
@@ -367,10 +404,11 @@ function broadcastIndicators(): void {
 /**
  * Kick a background revalidation of every enabled account that needs one, and
  * of nothing else. Fire-and-forget: failures live in the entry's backoff, and
- * the cards keep showing the last good numbers.
+ * the cards keep showing the last good numbers. `ambient` applies the header's
+ * cheaper rule (dirty, rolled over, or about to dim) instead of freshness.
  */
 export function revalidateUsage(
-  options: { force?: boolean; profileIds?: string[] } = {},
+  options: { force?: boolean; ambient?: boolean; profileIds?: string[] } = {},
 ): void {
   const now = deps.now();
   const wanted = options.profileIds ? new Set(options.profileIds) : null;
@@ -382,7 +420,8 @@ export function revalidateUsage(
       void runFetch(entry).catch(() => {});
       continue;
     }
-    if (shouldRevalidate(entry, now)) void runFetch(entry).catch(() => {});
+    if (shouldRevalidate(entry, now, options.ambient === true))
+      void runFetch(entry).catch(() => {});
   }
 }
 
@@ -402,7 +441,7 @@ export function markUsageProfileDirty(profileId: string): void {
     dirtyTimers.delete(profileId);
     if (!broadcaster?.hasClients()) return;
     revalidateUsage({ profileIds: [profileId] });
-  }, TURN_END_DEBOUNCE_MS);
+  }, deps.turnEndDelayMs());
   timer.unref?.();
   dirtyTimers.set(profileId, timer);
 }

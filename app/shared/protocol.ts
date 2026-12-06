@@ -1767,6 +1767,11 @@ export interface AppSettings {
      * credit on its own (`docs/usage.md#auto-redeem`); 0 turns it off.
      */
     openAiResetAutoRedeemHours: number;
+    /**
+     * Minutes between a finished run and the refresh of its account's usage
+     * (`docs/usage.md#triggers`); runs ending meanwhile share that refresh.
+     */
+    usageRefreshAfterRunMinutes: number;
   };
   /** Moving a started session to another harness (`docs/session-runtime-switching.md`). */
   sessionSwitching: {
@@ -8555,9 +8560,11 @@ export type ClientMessage =
    * Ask the server to revalidate the subscription-usage cache for every enabled
    * account that is no longer fresh. A hint, not a command: the cache enforces
    * its own freshness, min-interval and backoff, so a heartbeat from a visible
-   * page costs nothing while the numbers are fresh.
+   * page costs nothing while the numbers are fresh. `ambient` is the header
+   * meters' heartbeat: it refreshes only an account a run made dirty, whose
+   * window rolled over, or that is about to dim as stale (`docs/usage.md`).
    */
-  | { type: "refreshUsage" }
+  | { type: "refreshUsage"; ambient?: boolean }
   | { type: "listTasks"; request: TaskListRequest }
   | { type: "saveTask"; request: TaskSaveRequest; requestId?: string }
   | {
