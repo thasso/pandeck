@@ -1430,8 +1430,9 @@ APIs, agent/tool integrations, settings, tasks and persistence.
   record actually has — Jira precedence only with Jira links, the alias rule
   only with aliases — while the hint-not-instruction rule, the override rule,
   the deferred `project_registry_*` tool names and the one-line Project
-  knowledge pointer are unconditional; `docs/reference/prompts.md` owns the
-  rationale and the measured sizes.
+  knowledge pointer are unconditional, and the parent chain plus sibling and
+  child ids render only when the Project has them; `docs/reference/prompts.md`
+  owns the rationale and the measured sizes.
 - `textBudget.ts` owns the app's single truncation vocabulary for model-facing
   text — the marker and the clip shared by `taskContext.ts` and the bounded
   `task_read` payload in `tools/tasks/taskTools.ts`. Clipping counts UTF-16 code

@@ -1,6 +1,7 @@
 import type { PromptAttachment } from "@assistant/shared";
 import {
   getProject,
+  listProjects,
   type ProjectJiraLink,
   type ProjectLocalPath,
   type ProjectRecord,
@@ -18,6 +19,7 @@ export interface SessionProjectContextInfo {
 const TEXT_LIMIT = 1200;
 const NOTE_LIMIT = 500;
 const LIST_LIMIT = 12;
+const HIERARCHY_LIMIT = 20;
 
 function cleanText(
   value: string | undefined,
@@ -77,6 +79,49 @@ function formatLocalPath(path: ProjectLocalPath): string {
 }
 
 /**
+ * Where the Project sits in the registry tree: the parent chain up to the root,
+ * then sibling and child ids. Ids only — names, paths and descriptions are one
+ * `project_registry_read get` away — so a 19-Project family costs ~105 tokens.
+ * A root Project lists no siblings: every other root is not a family, just the
+ * rest of the registry. Archived Projects are left out of siblings/children.
+ */
+function hierarchyLines(project: ProjectRecord): string[] {
+  const lines: string[] = [];
+  const parents: ProjectRecord[] = [];
+  const seen = new Set([project.id]);
+  for (
+    let parentId = project.parentId;
+    parentId && !seen.has(parentId);
+    parentId = parents.at(-1)?.parentId
+  ) {
+    const parent = getProject(parentId);
+    if (!parent) break;
+    seen.add(parent.id);
+    parents.push(parent);
+  }
+  if (parents.length)
+    lines.push(
+      `- Parents: ${parents.map((p) => `${p.name} (${inlineCode(p.id)})`).join(" → ")}`,
+    );
+
+  const active = listProjects();
+  const idsUnder = (parentId: string) =>
+    active
+      .filter((p) => p.parentId === parentId && p.id !== project.id)
+      .map((p) => p.id)
+      .sort();
+  const idList = (label: string, ids: string[]) => {
+    if (!ids.length) return;
+    const shown = ids.slice(0, HIERARCHY_LIMIT).map(inlineCode).join(", ");
+    const more = ids.length - HIERARCHY_LIMIT;
+    lines.push(`- ${label}: ${shown}${more > 0 ? ` and ${more} more` : ""}`);
+  };
+  if (project.parentId) idList("Siblings", idsUnder(project.parentId));
+  idList("Children", idsUnder(project.id));
+  return lines;
+}
+
+/**
  * One line, not the three-bullet section it replaced (Task 309): the kb_* tool
  * descriptions already own how to search and write entries, so the only thing
  * this block has to carry is the Project's own coordinates — the tag to search
@@ -118,6 +163,7 @@ export function buildProjectContext(projectId: string): string {
     "## Project context",
     "",
     `- Project: ${project.name} (${inlineCode(project.id)})`,
+    ...hierarchyLines(project),
   ];
 
   const description = cleanText(project.description);
