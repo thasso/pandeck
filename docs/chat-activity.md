@@ -18,6 +18,13 @@ The rule applies to incoming automation prompts, not the assistant's answers to
 those prompts. Assistant answers remain visible. Hidden approval/question
 handoffs stay hidden, rather than gaining duplicate receipts.
 
+An assistant turn nobody prompted (Claude answering its own background work)
+carries a one-line source chip instead, in words: "Background job · <job
+title>" when the server knows which job's report woke the turn, "Background jobs
+· N running" when several were running and none reported, never an item id.
+Other system sources read as words too ("System prompt · Worktree merge"). The
+chip truncates at phone widths and keeps the full words on hover.
+
 ## Disclosure behavior
 
 Each row identifies its source, previews its content, and shows its status where

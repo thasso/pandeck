@@ -717,7 +717,9 @@ export const AssistantMessage = memo(function AssistantMessage({
           turn renders as one streaming message or splits into committed rows. */}
       <div className="assistant-message-content flex min-w-0 flex-1 flex-col gap-3 [&>*]:!my-0">
         {originLabel ? (
-          <Badge variant="secondary" className="max-w-full">
+          // A job title can outrun a phone's width: the chip truncates and the
+          // full words stay on hover.
+          <Badge variant="secondary" className="max-w-full" title={originLabel}>
             <Bot />
             <span className="min-w-0 truncate">{originLabel}</span>
           </Badge>

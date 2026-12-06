@@ -815,9 +815,12 @@ test("background admission lazily retains one query and binds after the level si
       : undefined,
     {
       kind: "system",
-      source: `claude-background:${retainedOriginItemId}`,
+      source: `claude-background:${completedItem.id}`,
+      label: completedItem.label,
     },
+    "the provider turn names the job whose report woke it, by its title",
   );
+  assert.equal(retainedOriginItemId, completedItem.id);
   backgroundWorkSupervisor.setOrdinaryTurnActiveHandler(() => false);
   session.dispose();
 });

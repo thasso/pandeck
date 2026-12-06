@@ -62,6 +62,7 @@ import type {
   AgentContentBlock,
   AgentUsage,
   PromptDelivery,
+  PromptOrigin,
 } from "@assistant/shared/session";
 import type {
   ClientTimelineEntry,
@@ -3088,7 +3089,7 @@ export class ClaudeSdkSession implements LiveSession {
       this.cancelQuietClose();
       this.providerTurnRelease = await beginRuntimeProviderTurn(
         this as RuntimePromptDriver,
-        { kind: "system", source: `claude-background:${itemId}` },
+        this.providerTurnOrigin(epochKey),
       );
     } catch (error) {
       this.markProviderResultForDiscard();
@@ -3103,6 +3104,28 @@ export class ClaudeSdkSession implements LiveSession {
     }
     this.openProviderTurn(epochKey);
     return true;
+  }
+
+  /**
+   * The origin a provider-initiated turn carries: the job that woke it, named
+   * by its registry title, when that is known; otherwise how many running jobs
+   * might have, rather than a guess at one of them.
+   */
+  private providerTurnOrigin(epochKey: string): PromptOrigin {
+    const { itemId, activeCount } =
+      claudeBackgroundWorkBackend.takeProviderTurnOrigin(this.id, epochKey);
+    if (!itemId)
+      return {
+        kind: "system",
+        source: "claude-background",
+        ...(activeCount > 1 ? { label: `${activeCount} running` } : {}),
+      };
+    const label = backgroundWorkStore.getItem(itemId)?.label;
+    return {
+      kind: "system",
+      source: `claude-background:${itemId}`,
+      ...(label ? { label } : {}),
+    };
   }
 
   private openProviderTurn(epochKey: string): void {
@@ -4784,6 +4807,12 @@ export class ClaudeSdkSession implements LiveSession {
         }
         if (!itemId) return true;
         this.missingProviderTasks.delete(message.task_id);
+        claudeBackgroundWorkBackend.noteItemReported(
+          this.id,
+          epochKey,
+          itemId,
+          this.running,
+        );
         const summary = [
           message.summary.trim(),
           message.output_file ? "Claude reported separate task output." : "",

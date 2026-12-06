@@ -1104,23 +1104,55 @@ describe("MessageList prompt origins", () => {
     );
   }
 
-  it("labels a provider-initiated assistant turn with its system origin", () => {
-    const message: DisplayMessage = {
+  function originChip(promptOrigin: DisplayMessage["promptOrigin"]) {
+    render({
       id: "provider-turn",
       role: "assistant",
-      promptOrigin: {
+      ...(promptOrigin ? { promptOrigin } : {}),
+      blocks: [{ kind: "text", text: "Background work finished." }],
+    });
+    expect(container.textContent).toContain("Background work finished.");
+    const chip = container.querySelector<HTMLElement>('[class*="group/badge"]');
+    return { text: chip?.textContent, title: chip?.title };
+  }
+
+  it("names the background job that started a provider turn, never its id", () => {
+    const title = "Score CVVDP and BusterNet on the plateau run";
+    expect(
+      originChip({
         kind: "system",
         source: "claude-background:item-1",
-      },
-      blocks: [{ kind: "text", text: "Background work finished." }],
-    };
+        label: title,
+      }),
+    ).toEqual({
+      text: `Background job · ${title}`,
+      // The chip truncates on a phone; hover keeps the whole title.
+      title: `Background job · ${title}`,
+    });
+    expect(container.textContent).not.toContain("item-1");
+  });
 
-    render(message);
+  it("says how many jobs might have started a turn it cannot attribute", () => {
+    expect(
+      originChip({
+        kind: "system",
+        source: "claude-background",
+        label: "3 running",
+      }).text,
+    ).toBe("Background jobs · 3 running");
+    // A row recorded before labels existed still reads as words.
+    expect(
+      originChip({ kind: "system", source: "claude-background:item-1" }).text,
+    ).toBe("Background job");
+  });
 
-    expect(container.textContent).toContain(
-      "System prompt · claude-background:item-1",
+  it("turns other system source ids into words", () => {
+    expect(originChip({ kind: "system", source: "worktree-merge" }).text).toBe(
+      "System prompt · Worktree merge",
     );
-    expect(container.textContent).toContain("Background work finished.");
+    expect(originChip({ kind: "system", source: "spawn-hand-back" }).text).toBe(
+      "System prompt · Peer hand-back",
+    );
   });
 
   function scheduledMessage(scheduleId: string): DisplayMessage {
