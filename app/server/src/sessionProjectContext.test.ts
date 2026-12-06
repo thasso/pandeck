@@ -22,7 +22,7 @@ process.env.ASSISTANT_CWD = tmp;
 const { buildProjectContext, resolveSessionProject } =
   await import("./sessionProjectContext.ts");
 const { projectStore } = await import("./db/projectStore.ts");
-const { upsertProject } = await import("./projectRegistry.ts");
+const { archiveProject, upsertProject } = await import("./projectRegistry.ts");
 const { createTask, linkSessionToTask } = await import("./tasks.ts");
 const { closeDb } = await import("./db/index.ts");
 
@@ -124,6 +124,59 @@ test("a Project WITH Jira links and aliases still gets the full precedence guida
   assert.match(block, /override registry hints, including Jira links/);
   assert.match(block, /RICH \(role: primary\)/);
   assert.match(block, /OLD \(role: historical\)/);
+});
+
+/** A registry entry placed in the tree; `key` is required, so derive one. */
+function node(id: string, name: string, parentId?: string) {
+  upsertProject({
+    id,
+    key: id.replace(/-/g, "").toUpperCase(),
+    name,
+    ...(parentId ? { parentId } : {}),
+  });
+}
+
+test("a nested Project names its parent chain, sibling ids and child ids", () => {
+  node("fam-root", "Family Root");
+  node("fam-mid", "Family Mid", "fam-root");
+  node("fam-leaf", "Leaf", "fam-mid");
+  node("fam-sib-a", "Sib A", "fam-mid");
+  node("fam-sib-b", "Sib B", "fam-mid");
+  node("fam-gone", "Gone", "fam-mid");
+  archiveProject("fam-gone");
+  node("fam-kid", "Kid", "fam-leaf");
+
+  const leaf = buildProjectContext("fam-leaf");
+  assert.match(
+    leaf,
+    /- Parents: Family Mid \(`fam-mid`\) → Family Root \(`fam-root`\)/,
+  );
+  assert.match(leaf, /- Siblings: `fam-sib-a`, `fam-sib-b`\n/);
+  assert.doesNotMatch(leaf, /fam-gone/, "archived Projects are not listed");
+  assert.match(leaf, /- Children: `fam-kid`/);
+
+  const mid = buildProjectContext("fam-mid");
+  assert.match(mid, /- Parents: Family Root \(`fam-root`\)\n/);
+  assert.match(mid, /- Children: `fam-leaf`, `fam-sib-a`, `fam-sib-b`/);
+  assert.doesNotMatch(mid, /- Siblings:/, "its parent has no other children");
+
+  const root = buildProjectContext("fam-root");
+  assert.doesNotMatch(root, /- Parents:/);
+  assert.doesNotMatch(
+    root,
+    /- Siblings:/,
+    "the other roots are the rest of the registry, not a family",
+  );
+  assert.match(root, /- Children: `fam-mid`\n/);
+});
+
+test("a large family lists the first sibling ids and counts the rest", () => {
+  node("big-root", "Big Root");
+  for (let i = 0; i < 25; i += 1)
+    node(`big-${String(i).padStart(2, "0")}`, `Big ${i}`, "big-root");
+  const block = buildProjectContext("big-00");
+  assert.match(block, /`big-20` and 4 more\n/);
+  assert.doesNotMatch(block, /`big-21`/);
 });
 
 test("an unknown project id warns and points at the Knowledge Base, nothing more", () => {

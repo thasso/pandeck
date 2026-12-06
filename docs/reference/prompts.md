@@ -135,7 +135,11 @@ Agent persona prompts, project prompts, and workshop UI/tool widget conventions.
   persona-level KB guidance and the kb_* tool descriptions own the rest. For a
   Jira-less, alias-less Project (every record in the registry today) the block
   went from 1,681 B to 935 B, and the unknown-project warning branch from 834 B
-  to 307 B.
+  to 307 B. Under the Project line the block places it in the registry tree: the
+  parent chain by name and id, then sibling and child ids only (first 20, then a
+  count; archived Projects left out). A root Project lists no siblings — the
+  other roots are the rest of the registry, not a family. The largest family
+  today (`oriproof`, 19 children) costs about 420 B, roughly 105 tokens.
 - Prompt changes are product behavior changes; keep them explicit, concise, and
   aligned with available tools.
 - Do not instruct agents to expose secrets or bypass confirmation gates in code.
