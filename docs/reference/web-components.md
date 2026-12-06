@@ -1384,6 +1384,12 @@ settings, backlog/tasks, project pages, rich tool cards, and reusable widgets.
   `updatedAt`, falling back to the record's own timestamp — synthetic mains
   carry `updatedAt: 0` so they rank by session activity only); App pre-sorts ONE
   ordered list used by both the hero row and the context sheet.
+- `HeaderUsageMeters.tsx` draws the desktop header's subscription usage: per
+  account the provider icon, initials when a provider has several accounts
+  (`lib/accountAcronyms.ts`), and two stacked micro bars (5-hour over weekly)
+  that fold to a double ring when the header is narrow. A hover card lists each
+  account's `UsageCycleMeters`; click opens Usage. It holds the `usage` topic
+  ambiently (`docs/usage.md`).
 - `Topbar.tsx` is what is LEFT of the app header: on wide layouts only, and
   holding the leading back/forward history arrows plus, at the trailing edge,
   the theme toggle and the grouped `PanelLeft`/`PanelRight` pair. Everything

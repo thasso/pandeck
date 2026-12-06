@@ -1432,7 +1432,7 @@ const REGISTRY = defineRegistry({
   unsubscribe: fields({ topics: ARRAY }, {}, validateTopics),
   stopBackgroundWork: fields({ itemId: STRING, requestId: STRING }),
   stopAllBackgroundWork: fields({ ownerSessionId: STRING, requestId: STRING }),
-  refreshUsage: NONE,
+  refreshUsage: fields({}, { ambient: BOOLEAN }),
   listTasks: fields({ request: OBJECT }),
   getStateItems: fields(
     { topic: STRING, ids: STRING_ARRAY, requestId: STRING },

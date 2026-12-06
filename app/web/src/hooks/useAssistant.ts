@@ -399,6 +399,7 @@ const defaultSettings: AppSettings = {
     fiveHourUsedThreshold: 90,
     weeklyUsedThreshold: 95,
     openAiResetAutoRedeemHours: 6,
+    usageRefreshAfterRunMinutes: 5,
   },
   sessionSwitching: { handoffTokenCap: 16_000 },
 };
@@ -7719,7 +7720,8 @@ export interface AssistantActions {
    * Ask the server to revalidate stale subscription-usage numbers. A hint the
    * cache is free to ignore, so a visible page may ping it on a heartbeat.
    */
-  refreshUsage: () => void;
+  /** Usage heartbeat; `ambient` is the header meters' cheaper rule. */
+  refreshUsage: (options?: { ambient: true }) => void;
   listTasks: (request: TaskListRequest) => void;
   saveTask: (
     request: TaskSaveRequest,
@@ -9989,7 +9991,11 @@ export function useAssistant({
           );
         if (removed.length > 0) send({ type: "unsubscribe", topics: removed });
       },
-      refreshUsage: () => send({ type: "refreshUsage" }),
+      refreshUsage: (options) =>
+        send({
+          type: "refreshUsage",
+          ...(options?.ambient ? { ambient: true } : {}),
+        }),
       setCredentialProfileProjection: (projection) =>
         dispatch({ kind: "credentialProfileProjection", projection }),
       listTasks: (request) => {

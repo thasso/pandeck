@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { AccountLoginAlert, GatewayStatusState } from "@assistant/shared";
+import type { UsageIndicator } from "@assistant/shared/usage";
 import {
   ArrowLeft,
   ArrowRight,
@@ -19,6 +20,10 @@ import type { AppReloadState } from "../lib/appStatus.ts";
 import { usesOverlayTitlebar } from "../lib/nativeShell.ts";
 import { AppHeaderBar } from "./AppHeaderBar.tsx";
 import { AppStatus } from "./AppStatus.tsx";
+import {
+  HeaderUsageMeters,
+  type HeaderUsageAccount,
+} from "./HeaderUsageMeters.tsx";
 import { UnreadDot } from "./UnreadDot.tsx";
 import { IconButton } from "./common/IconButton.tsx";
 
@@ -47,7 +52,11 @@ import { IconButton } from "./common/IconButton.tsx";
  * one (macOS draws its window controls over the page), so it drags the window and
  * keeps its leading edge clear of them. That is why the shell costs no extra
  * chrome height: there was already a bar here, and it absorbed the job.
- * @related AppHeaderBar, Sidebar, shell/PrimaryNav, lib/nativeShell.
+ * Subscription usage meters sit between the status slot and the theme switch
+ * (`HeaderUsageMeters`): app-wide like everything else here, and quiet enough
+ * to stay on screen — they never add height and fold to rings when narrow.
+ * @related AppHeaderBar, Sidebar, shell/PrimaryNav, lib/nativeShell,
+ * HeaderUsageMeters.
  */
 interface Props {
   prefs: Prefs;
@@ -67,6 +76,16 @@ interface Props {
   accountLoginAlerts?: AccountLoginAlert[] | undefined;
   gatewayStatus?: GatewayStatusState | undefined;
   onNavigate?: ((path: string) => void) | undefined;
+  /**
+   * The usage meters' accounts and the `usage` snapshot; absent when the
+   * preference is off or no subscription account is enabled.
+   */
+  usage?:
+    | {
+        accounts: readonly HeaderUsageAccount[];
+        indicators: readonly UsageIndicator[] | null;
+      }
+    | undefined;
 }
 
 /** Shared shape of every header action: a muted icon button. */
@@ -83,6 +102,7 @@ export function Topbar({
   accountLoginAlerts,
   gatewayStatus,
   onNavigate,
+  usage,
 }: Props) {
   const dragRegion = usesOverlayTitlebar();
   // Read through an external store rather than state: the position changes from
@@ -131,10 +151,16 @@ export function Topbar({
       {/* The app status slot (`docs/messaging.md`): app-wide lifecycle state
           only, centred in the space the bar already had spare. It replaces the
           plain spacer rather than adding height, which is the reason this
-          placement exists — a banner would push every pane down on each blip. */}
+          placement exists — a banner would push every pane down on each blip.
+          Two equal flexible stretches flank it, so it stays centred while the
+          right-hand one hosts the usage meters. */}
       <div
         data-tauri-drag-region={dragRegion || undefined}
-        className="flex min-w-0 flex-1 items-center justify-center"
+        className="min-w-0 flex-1 self-stretch"
+      />
+      <div
+        data-tauri-drag-region={dragRegion || undefined}
+        className="flex min-w-0 items-center justify-center"
       >
         <AppStatus
           connected={connected}
@@ -146,6 +172,19 @@ export function Topbar({
           placement="bar"
         />
       </div>
+      {usage ? (
+        <HeaderUsageMeters
+          accounts={usage.accounts}
+          indicators={usage.indicators}
+          onOpenUsage={() => onNavigate?.("/usage")}
+          dragRegion={dragRegion}
+        />
+      ) : (
+        <div
+          data-tauri-drag-region={dragRegion || undefined}
+          className="min-w-0 flex-1 self-stretch"
+        />
+      )}
 
       <IconButton
         label="Toggle theme"

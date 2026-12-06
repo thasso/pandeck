@@ -53,6 +53,7 @@ import {
   taskSummaryOf,
   type ThinkingLevel,
   UNLABELED_SESSION_TITLE,
+  isSubscriptionAccountKind,
   type WorktreeChangeFile,
   type WorktreeChangesResponse,
   type WorktreeComment,
@@ -78,6 +79,7 @@ import { backlogSessionsKey } from "./lib/sessionRows.ts";
 import { chatRouteFailure, chatRoutePending } from "./lib/chatRouteStage.ts";
 import {
   backgroundInspectorSubscribes,
+  meteringUsageSurface,
   topicsForSurface,
 } from "./lib/broadcastTopics.ts";
 import {
@@ -257,6 +259,7 @@ import {
 } from "./hooks/useSidebarSection.ts";
 import { PRIMARY_NAV_SLOTS } from "./components/primaryNavSections.tsx";
 import { Topbar } from "./components/Topbar.tsx";
+import type { HeaderUsageAccount } from "./components/HeaderUsageMeters.tsx";
 import {
   ProjectInspector,
   PullRequestInspector,
@@ -1454,6 +1457,29 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     [],
   );
   const scheduleChangeCardVisible = scheduleCardChats > 0;
+  // The desktop header meters every enabled subscription account; with none
+  // to meter (or the preference off) it holds nothing.
+  const headerUsageAccounts = useMemo(
+    (): HeaderUsageAccount[] =>
+      activeCredentialProfiles.flatMap((profile) =>
+        isSubscriptionAccountKind(profile.provider)
+          ? [{ id: profile.id, name: profile.name, provider: profile.provider }]
+          : [],
+      ),
+    [activeCredentialProfiles],
+  );
+  const headerUsageVisible =
+    !mobileLayout && prefs.headerUsage && headerUsageAccounts.length > 0;
+  const headerUsage = useMemo(
+    () =>
+      headerUsageVisible
+        ? {
+            accounts: headerUsageAccounts,
+            indicators: state.usageIndicators,
+          }
+        : undefined,
+    [headerUsageVisible, headerUsageAccounts, state.usageIndicators],
+  );
   const activeTopics = useMemo(
     () =>
       topicsForSurface({
@@ -1463,6 +1489,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         sessionsQuickStartVisible: route.name === "sessions" && !mobileLayout,
         // The workflow start sheet meters accounts and offers Project branches.
         workflowStartOpen: workflowStartTaskId !== null,
+        headerUsageVisible,
         projectSelected: route.name === "projects" && Boolean(route.id),
         initiativeTaskSelected:
           route.name === "initiatives" &&
@@ -1545,6 +1572,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       newSessionScheduleOpen,
       newSessionSchedulesListed,
       scheduleChangeCardVisible,
+      headerUsageVisible,
     ],
   );
   useEffect(() => {
@@ -1723,14 +1751,24 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   const workflowIndicators = useWorkflowIndicators(state.workflowRuns ?? []);
 
   // Usage heartbeat: while meters or a Settings slot preview render AND this tab is
-  // visible, nudge the server to revalidate anything no longer fresh. A hidden
-  // tab stops, and the nudge costs nothing while the cache is fresh — the
-  // server owns freshness, min interval and backoff (`docs/usage.md`).
+  // visible, nudge the server to revalidate. A metering page asks for anything
+  // no longer fresh; the header's meters alone ask only AMBIENTLY. A hidden tab
+  // stops, and a nudge costs nothing while the cache is fresh — the server owns
+  // freshness, min interval and backoff (`docs/usage.md`).
   const usageVisible = activeTopics.includes("usage");
+  const usageMetering =
+    usageVisible &&
+    meteringUsageSurface({
+      routeName: route.name,
+      sessionsQuickStartVisible: route.name === "sessions" && !mobileLayout,
+      workflowStartOpen: workflowStartTaskId !== null,
+      settingsSection: route.name === "settings" ? route.section : undefined,
+    });
   useEffect(() => {
     if (!usageVisible) return;
     const ping = () => {
-      if (document.visibilityState === "visible") actions.refreshUsage();
+      if (document.visibilityState === "visible")
+        actions.refreshUsage(usageMetering ? undefined : { ambient: true });
     };
     const timer = setInterval(ping, USAGE_HEARTBEAT_MS);
     document.addEventListener("visibilitychange", ping);
@@ -1738,7 +1776,21 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", ping);
     };
-  }, [actions, usageVisible]);
+  }, [actions, usageVisible, usageMetering]);
+  // A metering surface asks for the full rule at once — on arrival, on moving
+  // to ANOTHER metering surface, and on every reconnect — because the header
+  // may already hold the topic, and its subscribe answers only ambiently.
+  const usageMeteringKey = usageMetering
+    ? [
+        route.name,
+        route.name === "settings" ? (route.section ?? "") : "",
+        workflowStartTaskId ?? "",
+      ].join(":")
+    : null;
+  useEffect(() => {
+    if (usageMeteringKey === null || !state.connected) return;
+    if (document.visibilityState === "visible") actions.refreshUsage();
+  }, [actions, usageMeteringKey, state.connected]);
 
   // Which screens get an object dock: every object screen except the two with
   // nothing to inspect. Session screens included — their dock's action row is the
@@ -7726,6 +7778,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                         accountLoginAlerts={state.accountLoginAlerts}
                         gatewayStatus={state.gatewayStatus}
                         onNavigate={navigate}
+                        usage={headerUsage}
                       />
                     )
                   }

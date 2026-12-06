@@ -207,6 +207,7 @@ export const settingsFixture: AppSettings = {
     fiveHourUsedThreshold: 90,
     weeklyUsedThreshold: 95,
     openAiResetAutoRedeemHours: 6,
+    usageRefreshAfterRunMinutes: 5,
   },
   sessionSwitching: { handoffTokenCap: 16_000 },
 };
@@ -226,6 +227,7 @@ export const settingsPrefs: Prefs = {
   animateLeftSidebar: true,
   animateRightDrawer: true,
   animateListChanges: true,
+  headerUsage: true,
   backlogStatusFilter: ["todo", "doing", "done"],
   backlogView: "backlog",
   backlogViewMode: "normal",

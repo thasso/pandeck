@@ -117,24 +117,7 @@ function UsageCycleRow({
   /** Keep the reason out of the visible slot (already stated on the row above). */
   reasonInTitleOnly?: boolean;
 }) {
-  // `hollow` outranks any cached number: an account the provider says has no
-  // plan limits must not render one it reported earlier.
-  const pct =
-    hollow || state === "unknown" ? null : usageWindowPct(window, now);
-  // Three mutually exclusive readings, in this order: a stated reason there is
-  // no meter, nothing known yet (the only one that shimmers), or a number.
-  // Order matters — without a trustworthy snapshot an absent window means "not
-  // fetched yet", NOT "this account has no such limit".
-  const kind = hollow
-    ? "reason"
-    : state === "unknown"
-      ? "unknown"
-      : window === null
-        ? "reason"
-        : pct === null
-          ? "unknown"
-          : "meter";
-  const stale = state === "stale" && kind === "meter";
+  const { kind, pct, stale } = cycleReading({ window, state, now, hollow });
   const reading =
     kind === "meter"
       ? `${Math.round(pct as number)}%`
@@ -197,8 +180,57 @@ function UsageCycleRow({
   );
 }
 
+/** What one cycle slot can honestly show (`docs/usage.md`, "What the card shows"). */
+export interface CycleReading {
+  /**
+   * `reason`: there is no such meter (no plan limits, or the provider reports
+   * no such window); `unknown`: nothing trustworthy yet; `meter`: a number.
+   */
+  kind: "reason" | "unknown" | "meter";
+  /** The used percent, set only for `meter`. */
+  pct: number | null;
+  /** A `meter` past the staleness threshold, drawn dimmed. */
+  stale: boolean;
+}
+
+export function cycleReading({
+  window,
+  state,
+  now,
+  hollow = false,
+}: {
+  window: UsageIndicatorWindow | null | undefined;
+  state: UsageIndicatorState;
+  now: number;
+  /** The account has no plan limits at all. */
+  hollow?: boolean;
+}): CycleReading {
+  // `hollow` outranks any cached number: an account the provider says has no
+  // plan limits must not render one it reported earlier.
+  const pct =
+    hollow || state === "unknown" ? null : usageWindowPct(window, now);
+  // Three mutually exclusive readings, in this order: a stated reason there is
+  // no meter, nothing known yet (the only one that shimmers), or a number.
+  // Order matters — without a trustworthy snapshot an absent window means "not
+  // fetched yet", NOT "this account has no such limit".
+  const kind = hollow
+    ? "reason"
+    : state === "unknown"
+      ? "unknown"
+      : window === null
+        ? "reason"
+        : pct === null
+          ? "unknown"
+          : "meter";
+  return {
+    kind,
+    pct: kind === "meter" ? pct : null,
+    stale: state === "stale" && kind === "meter",
+  };
+}
+
 /** Green under 70, amber to 90, red above — the thresholds the Usage page uses. */
-function meterFill(pct: number): string {
+export function meterFill(pct: number): string {
   const level = usageLevel(pct);
   if (level === "critical") return "bg-destructive";
   if (level === "warn") return "bg-warning";

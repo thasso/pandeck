@@ -137,6 +137,11 @@ export interface Prefs {
    * order it happens in, are identical with it off.
    */
   animateListChanges: boolean;
+  /**
+   * Draw subscription-usage meters in the desktop app header. Holding them
+   * keeps the `usage` topic on every route, but only ambiently (`docs/usage.md`).
+   */
+  headerUsage: boolean;
   /** Backlog status filter: the statuses shown. Empty or all-three = no filter. */
   backlogStatusFilter: TaskStatus[];
   /** Which Backlog view is on screen: the hand-arranged tree, or when-grouped Focus. */
@@ -238,6 +243,7 @@ const defaults: Prefs = {
   animateLeftSidebar: true,
   animateRightDrawer: true,
   animateListChanges: true,
+  headerUsage: true,
   backlogStatusFilter: ["todo", "doing", "done"],
   backlogView: "backlog",
   backlogViewMode: "normal",

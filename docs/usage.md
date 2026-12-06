@@ -1,11 +1,12 @@
 # Subscription usage
 
-Three surfaces show how much of a provider subscription an account has consumed:
+Four surfaces show how much of a provider subscription an account has consumed:
 the **Usage page** (full detail per account), the **new-session provider cards**
-(a two-row meter per account) and the **workflow start sheet's** expanded
-runtime row, which offers the same account cards. They read one server-owned
-cache; none queries a provider on render. This document is the contract for that
-cache — ownership, delivery, refresh policy, and what each state means.
+(a two-row meter per account), the **workflow start sheet's** expanded runtime
+row, which offers the same account cards, and the desktop **header meters** (two
+micro bars per account on every route). They read one server-owned cache; none
+queries a provider on render. This document is the contract for that cache —
+ownership, delivery, refresh policy, and what each state means.
 
 Automatic account selection also reads this cache (`account-routing.md`). It
 never synchronously fetches usage when a session or background run starts. The
@@ -79,11 +80,15 @@ tokens.
 
 ## Delivery
 
-`usage` is a `BroadcastTopic`. Subscribing is the authoritative read, so page
-open = subscribe = instant cached snapshot, and every later refresh pushes to
-all subscribers with no polling and no extra HTTP round trip. Metering surfaces
-and Settings sections with agent model slots subscribe
-(`lib/broadcastTopics.ts`). Desktop `/sessions` also holds `usage` for its
+`usage` is a `BroadcastTopic`. Subscribing is the authoritative read, so
+subscribe = instant cached snapshot, and every later refresh pushes to all
+subscribers with no polling and no extra HTTP round trip. Metering surfaces and
+Settings sections with agent model slots subscribe (`lib/broadcastTopics.ts`),
+and so do the desktop header meters, on every route, while Settings → Appearance
+→ "Show usage in the header" is on and an enabled subscription account exists.
+Because the header holds the topic everywhere, subscribing alone revalidates
+only by the AMBIENT rule (below); a metering surface asks for the full rule
+itself when it arrives. Desktop `/sessions` also holds `usage` for its
 quick-start cards and Automatic preview; the mobile Sessions inbox does not.
 Navigating away releases that hold. The workflow start sheet adds `usage` to the
 route's topics while open and drops it when closed. Settings slots use snapshot
@@ -111,9 +116,19 @@ never blocks a render.
 |                                  | Claude | OpenAI |
 | -------------------------------- | ------ | ------ |
 | Fresh (serve, no revalidate)     | 5 min  | 2 min  |
+| Ambient refresh after            | 12 min | 8 min  |
 | Stale badge (dimmed + `⟳`) after | 15 min | 10 min |
 | Min interval between fetches     | 60 s   | 20 s   |
 | Hard-invalid → `—`               | 60 min | 30 min |
+
+The **ambient** rule is what the header meters and every subscribe ask for. It
+refreshes an account only when a finished run left it dirty and that run's own
+refresh (below) is no longer pending — so the minute heartbeat never undercuts
+the configured delay — when one of its cached windows has passed its own
+`resetsAt` (the meter would otherwise sit on `—`), or when it is about to dim as
+stale. An idle account therefore costs one fetch per ambient interval while a
+tab is visible, not one per freshness interval, and the busy accounts are
+refreshed by the turn-end trigger anyway.
 
 The fetch half of that table lives in `usageCache.ts`; the display half
 (`USAGE_STALE_MS`, `USAGE_HARD_INVALID_MS`) lives in `app/shared/usage.ts`,
@@ -130,25 +145,35 @@ it safe.
 
 ### Triggers
 
-1. **Page open** — the primary path. Render from cache, kick a background
-   refresh when not fresh.
+1. **Page open** — the primary path. Render from cache; subscribing kicks an
+   ambient refresh, and a metering surface (Usage page, new-session cards,
+   desktop `/sessions` quick start, workflow start sheet, Settings model slots)
+   sends `refreshUsage` as it arrives, on moving to another metering surface and
+   on every reconnect, refreshing whatever is not fresh.
 2. **Turn end** — `subscribeSessionRunCompleted` fires once per provider run:
-   the run's bound credential profile is marked dirty and refreshed after a 30 s
+   the run's bound credential profile is marked dirty and refreshed after a
    debounce, still respecting the min interval, but **only while a client is
-   connected**. Legacy unbound sessions dirty the protected default their engine
-   reopens them on: `claude-default` for Claude or `default` for pi, where the
-   install has it, else nothing. This fallback is for usage only; account health
-   still requires an explicit binding. With no client attached nothing is
-   fetched for any provider; the account stays dirty and the next page open pays
-   for the refresh. The cache itself therefore never does headless work (the
-   auto-redeem sweep below is the bounded, OpenAI-only exception), which is also
-   why persisting it matters.
+   connected**. The debounce is
+   `AppSettings.accountRouting.usageRefreshAfterRunMinutes` (Settings → Models,
+   0–60, default 5): runs ending while one is pending share it, so a busy
+   account costs one fetch per interval. A refresh the min interval, backoff or
+   a running fetch blocks re-arms for the moment a fetch is allowed rather than
+   being dropped. Legacy unbound sessions dirty the protected default their
+   engine reopens them on: `claude-default` for Claude or `default` for pi,
+   where the install has it, else nothing. This fallback is for usage only;
+   account health still requires an explicit binding. With no client attached
+   nothing is fetched for any provider; the account stays dirty and the next
+   page open pays for the refresh. The cache itself therefore never does
+   headless work (the auto-redeem sweep below is the bounded, OpenAI-only
+   exception), which is also why persisting it matters.
 3. **Session end** needs no trigger: a session's last turn is already a run
    completion. `setSessionIdleHook` is deliberately **not** used — it is a
    superset (host commands included) and would double-fetch.
 4. **Visible heartbeat** — while a usage-subscribing surface is mounted and
    `document.visibilityState === "visible"`, the client nudges the server once a
-   minute. It is only a hint: the cache no-ops while fresh. Hidden tabs stop.
+   minute: with the full rule while a metering surface is on screen, with
+   `ambient: true` while only the header meters are. It is only a hint: the
+   cache no-ops while fresh. Hidden tabs stop.
 5. **Manual** — the Usage page's refresh button (`?refresh=1`) bypasses
    freshness and writes through. Redeeming an OpenAI reset credit forces the
    same, since it resets a window.
@@ -252,6 +277,27 @@ exactly what a client-driven refresh never sees. Its cost is bounded:
   reset window. Claude accounts are never touched.
 
 The outcome is logged (`[usage] auto-redeemed …`); there is no separate journal.
+
+## What the header shows
+
+`HeaderUsageMeters` sits in the desktop app header between the status slot and
+the theme switch, in the bar's existing height. Per shown account: the provider
+icon, then initials only when the provider has several shown accounts
+(`lib/accountAcronyms.ts`: "Default" → `D`, "Private account" → `PA`), then two
+stacked micro bars, 5-hour above weekly. No numbers are printed: two per account
+read as noise and one chosen percentage misleads. When the bars do not fit the
+space right of the status slot, each account folds into a double ring (inner
+5-hour, outer weekly) with the same icon and initials.
+
+- Fill, colour thresholds, stale dimming and the pending shimmer follow the card
+  rules below; a window the provider does not report draws an empty track.
+- Accounts that report no plan limits (`limitsAvailable: false`) are left out;
+  the Usage page explains them.
+- Hovering or focusing it opens a card with every shown account's name and full
+  `UsageCycleMeters` rows; clicking opens the Usage page. The button's
+  accessible name spells out each account's percentages, since the bar has no
+  text.
+- Phones have no app header, so they have no header meters.
 
 ## What the card shows
 

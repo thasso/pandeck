@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   backgroundInspectorSubscribes,
+  meteringUsageSurface,
   topicsForSurface,
   type TopicSurface,
 } from "./broadcastTopics.ts";
@@ -418,6 +419,34 @@ describe("topicsForSurface", () => {
         routeName: "session",
       }).sort(),
     ).not.toContain("usage");
+  });
+
+  it("the header's meters hold usage on any route, without counting as metering", () => {
+    const surface = {
+      sidebarVisible: false,
+      sidebarSection: "sessions",
+      routeName: "session",
+      headerUsageVisible: true,
+    } as const;
+    expect(domainTopics(surface)).toContain("usage");
+    expect(
+      domainTopics({ ...surface, headerUsageVisible: false }),
+    ).not.toContain("usage");
+    // Only a metering page asks the server for the full refresh rule.
+    expect(meteringUsageSurface(surface)).toBe(false);
+    expect(meteringUsageSurface({ ...surface, routeName: "usage" })).toBe(true);
+    expect(
+      meteringUsageSurface({
+        routeName: "settings",
+        settingsSection: "naming",
+      }),
+    ).toBe(true);
+    expect(
+      meteringUsageSurface({
+        routeName: "settings",
+        settingsSection: "skills",
+      }),
+    ).toBe(false);
   });
 
   it("adds usage and worktrees while the workflow start sheet is open", () => {
