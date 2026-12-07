@@ -71,6 +71,8 @@ function ok(body: unknown, login = "octo-user"): RemoteGithubResult {
 
 function github(request: GithubGatewayRequest): RemoteGithubResult {
   if (notConnected) return { ok: false, code: "github_not_connected" };
+  // Before any success, so no route's send gets through a lost link.
+  if (linkLost) return { ok: false, code: "gateway_unavailable" };
   if (request.path === "/user/installations")
     return ok({
       installations: [
@@ -83,7 +85,6 @@ function github(request: GithubGatewayRequest): RemoteGithubResult {
   if (request.path === "/repos/gamma/web")
     // The PAT's owner may be another login than the connection's.
     return ok({}, request.credential === "pat" ? "octo-pat" : "octo-user");
-  if (linkLost) return { ok: false, code: "gateway_unavailable" };
   if (/^\/repos\/[^/]+\/[^/]+$/.test(request.path)) return ok({});
   return { ok: false, code: "github_not_allowed" };
 }
@@ -326,20 +327,30 @@ test("V1 1.7 edge, connected: covered → the App user route, uncovered → the 
   }
 });
 
-test("V1 1.7 edge, link lost: the last routes stay, a send fails gateway_unavailable, no outage fallback to the local token", async () => {
+test("V1 1.7 edge, link lost: the last routes stay, a send on either fails gateway_unavailable, no outage fallback to the local token", async () => {
   updateGithubSettings({ token: SENTINEL });
   await clientMode("1.7");
   linkLost = true;
   const fetch = stubFetch();
   try {
     expect(writeRoutes()).toEqual(["gateway", "gateway-pat"]);
-    await expect(
-      githubRequest(
-        githubWriteConfigFor("acme", "web"),
-        "GET",
-        "/repos/acme/web",
-      ),
-    ).rejects.toThrow("The credential gateway is unreachable");
+    sent.length = 0;
+    for (const [owner, repo] of [
+      ["acme", "web"],
+      ["gamma", "web"],
+    ] as const)
+      await expect(
+        githubRequest(
+          githubWriteConfigFor(owner, repo),
+          "GET",
+          `/repos/${owner}/${repo}`,
+        ),
+      ).rejects.toThrow("The credential gateway is unreachable");
+    expect(sent.map((r) => [r.path, r.credential])).toEqual([
+      ["/repos/acme/web", undefined],
+      ["/repos/gamma/web", "pat"],
+    ]);
+    expect(JSON.stringify(sent)).not.toContain(SENTINEL);
     expect(writeRoutes()).toEqual(["gateway", "gateway-pat"]);
     expect(fetch).not.toHaveBeenCalled();
   } finally {
