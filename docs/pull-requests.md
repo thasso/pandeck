@@ -153,15 +153,19 @@ the repository lock. If a push fails after creation, the local tag remains for a
 safe retry. A concurrent remote branch rewrite between the remote-head check and
 tag push cannot be ruled out; the approval pins the commit, not a future branch
 state. A push-route destination is shown, fingerprinted and pushed as
-`https://github.com/<owner>/<repo>.git`, which git's `pushInsteadOf` rewrites
-again at push time, so a changed relay port neither changes the card nor
-invalidates its approval, and the tag's `ls-remote` reads take the https read
-path, never the push route. An approval made before the account's push config
-was applied, whose push URL was not already that https form (an SSH form, say),
-is refused once as "The checkout or push destination changed since tag
-approval."; approve again. A route-form remote for an owner the push config does
-not rewrite exists only if set by hand; its canonical push goes to github.com
-directly, outside the route, and fails without the account's own credentials.
+`https://github.com/<owner>/<repo>.git`, which the account's push config
+rewrites again at push time (`pushInsteadOf` for `castlabs`, the namespace
+`insteadOf` for the user's own login), so a changed relay port neither changes
+the card nor invalidates its approval. The tag's `ls-remote` reads take the
+https read path, which the namespace `insteadOf` rewrites onto the route for the
+user's own lower-case login (`docs/workers.md`, "Namespace block and route
+URLs"); a `castlabs` repository's read stays direct. An approval made before the
+account's push config was applied, whose push URL was not already that https
+form (an SSH form, say), is refused once as "The checkout or push destination
+changed since tag approval."; approve again. A route-form remote for an owner
+the push config does not rewrite exists only if set by hand; its canonical push
+goes to github.com directly, outside the route, and fails without the account's
+own credentials.
 
 ## Agent-facing managed creation
 

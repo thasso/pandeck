@@ -34,8 +34,22 @@
  * `git receive-pack` as it arrives, so a cut upload reaches it as a cut pack
  * and the bare repository's refs show what was applied.
  *
- * Every token, code, secret and id here is fake, and none is shaped like a
- * real GitHub token.
+ * Task-1567 (V4) adds the user's side of the App and a personal access
+ * token: `/repos/{o}/{r}` carries `private` and the user's `pull`; with
+ * `appUserRepoView` it answers as GitHub does to the App user token, a
+ * private repository off the App 404 (the default keeps S1a's answer, as
+ * the vault's tests expect); `forbiddenRepoChecks` makes it 403;
+ * `/user/installations` and `/user/installations/{id}/repositories` list
+ * the user's installation and its repositories (paged), and `addPat` issues
+ * a personal access token that `GET /user` names and the git routes accept
+ * as Basic on every repository its owner may read or push, `noApp`
+ * included. An installation token never reads a `noApp` repository. Every
+ * request records the `credential` kind it carried.
+ *
+ * Every token, code, secret and id here is fake. A personal access token
+ * has the classic shape `githubPatKind` accepts, built at run time from
+ * parts so no file holds a literal with the real prefix; no other value is
+ * shaped like a real GitHub token.
  */
 import {
   createHash,
@@ -115,6 +129,8 @@ export interface FakeRepository {
   pushers: Set<string>;
   /** Off the App's installation: its installation lookup is 404. */
   noApp?: boolean;
+  /** Public: its repository answer says `private: false`. Private by default. */
+  public?: boolean;
 }
 
 export type GithubRoute =
@@ -125,6 +141,8 @@ export type GithubRoute =
   | "mint"
   | "installationRepos"
   | "revoke"
+  | "userInstallations"
+  | "userInstallationRepos"
   | "gitInfoRefs"
   | "gitReceivePack"
   | "gitUploadInfoRefs"
@@ -162,7 +180,16 @@ export interface SeenGithubRequest {
   complete?: boolean;
   /** A `Basic` credential's login and password, if any. */
   basic?: { login: string; password: string } | undefined;
+  /**
+   * The kind of credential the request carried (Bearer or Basic password):
+   * a live or revoked user token, a personal access token, an installation
+   * token, none, or anything else (Task-1567 V4).
+   */
+  credential?: FakeCredentialKind;
 }
+
+export type FakeCredentialKind =
+  "user" | "pat" | "installation" | "none" | "other";
 
 export type GithubResponder = (
   seen: SeenGithubRequest,
@@ -192,6 +219,27 @@ export interface GithubFake {
   readonly issuedRefresh: string[];
   /** Installation tokens minted, in order. */
   readonly minted: string[];
+  /** Personal access tokens issued by `addPat`, in order. */
+  readonly issuedPats: string[];
+  /**
+   * Issues a classic-shaped personal access token for `user` (Task-1567):
+   * `GET /user` names its owner, and the git routes accept it as Basic
+   * `<login>:<token>` on every repository its owner may read or push.
+   */
+  addPat(user: FakeGithubUser): string;
+  /**
+   * Repositories (lower-case `owner/repo`) whose user-token
+   * `GET /repos/{o}/{r}` answers 403, as for an SSO or policy block; their
+   * git routes are unchanged. Empty.
+   */
+  readonly forbiddenRepoChecks: Set<string>;
+  /**
+   * Opt-in (Task-1567): the user-token repository answer is the App user
+   * token's view, so a private `noApp` repository is 404. false.
+   */
+  appUserRepoView: boolean;
+  /** The requests that carried each credential kind. */
+  byCredential(kind: FakeCredentialKind): SeenGithubRequest[];
   /**
    * Opt-in (F008): the read side answers as for a private repository. Basic
    * is required, and only an installation token minted for that repository
@@ -447,6 +495,13 @@ function routeOf(hostField: string | undefined, method: string, path: string) {
   if (method === "GET" && bare === "/installation/repositories")
     return "installationRepos";
   if (method === "DELETE" && bare === "/installation/token") return "revoke";
+  if (method === "GET" && bare === "/user/installations")
+    return "userInstallations";
+  if (
+    method === "GET" &&
+    /^\/user\/installations\/\d+\/repositories$/.test(bare)
+  )
+    return "userInstallationRepos";
   return "other";
 }
 
@@ -474,6 +529,21 @@ export async function startGithubFake(): Promise<GithubFake> {
   const revokedInstall = new Set<string>();
   /** User tokens `revokeAccess` revoked. */
   const revoked = new Set<string>();
+  /** Personal access tokens, by value, to their owner. */
+  const patUsers = new Map<string, FakeGithubUser>();
+  const issuedPats: string[] = [];
+  const forbiddenRepoChecks = new Set<string>();
+  /** The kind of credential `token` is, as the fake issued it. */
+  const credentialKind = (token: string | undefined): FakeCredentialKind =>
+    token === undefined
+      ? "none"
+      : patUsers.has(token)
+        ? "pat"
+        : accessUsers.has(token)
+          ? "user"
+          : mintedRepos.has(token)
+            ? "installation"
+            : "other";
   const holds = new Map<
     GithubRoute,
     { arrived: () => void; released: Promise<void> }
@@ -512,11 +582,22 @@ export async function startGithubFake(): Promise<GithubFake> {
   ): { dir: string } | { status: number; text: string } => {
     const login = request.basic?.login;
     const token = request.basic?.password ?? "";
-    const user = revoked.has(token) ? undefined : accessUsers.get(token);
+    const pat = patUsers.get(token);
+    const user =
+      pat ?? (revoked.has(token) ? undefined : accessUsers.get(token));
     if (!user || user.login !== login)
       return { status: 401, text: "Invalid username or token." };
     const repo = repositories.get(gitRepositoryKey(request.path));
-    if (!repo || repo.noApp)
+    // A personal access token reaches what its owner may, App or not.
+    if (
+      pat &&
+      repo &&
+      (repo.pullers.has(user.login) || repo.pushers.has(user.login))
+    )
+      return repo.pushers.has(user.login)
+        ? { dir: bareDir(repo.fullName) }
+        : { status: 403, text: "Permission denied." };
+    if (!repo || repo.noApp || pat)
       return { status: 404, text: "Repository not found." };
     if (!repo.pushers.has(user.login))
       return { status: 403, text: "Permission denied." };
@@ -548,6 +629,17 @@ export async function startGithubFake(): Promise<GithubFake> {
   ): { dir: string } | { status: number; text: string } => {
     const token = request.basic?.password;
     const refused = { status: 401, text: "Invalid username or token." };
+    // A personal access token reads what its owner may, App or not
+    // (Task-1567); with or without `privateReads`.
+    const pat = token === undefined ? undefined : patUsers.get(token);
+    if (pat) {
+      if (request.basic?.login !== pat.login) return refused;
+      const repo = repositories.get(gitRepositoryKey(request.path));
+      return repo &&
+        (repo.pullers.has(pat.login) || repo.pushers.has(pat.login))
+        ? { dir: bareDir(repo.fullName) }
+        : { status: 404, text: "Repository not found." };
+    }
     const live =
       token !== undefined &&
       ((!revoked.has(token) && accessUsers.has(token)) ||
@@ -708,6 +800,21 @@ export async function startGithubFake(): Promise<GithubFake> {
     };
   };
 
+  /** A live App user token's owner (never a personal access token). */
+  const liveUser = (token: string | undefined): FakeGithubUser | undefined =>
+    token === undefined || revoked.has(token)
+      ? undefined
+      : accessUsers.get(token);
+  const userMay = (repo: FakeRepository, user: FakeGithubUser): boolean =>
+    repo.pullers.has(user.login) || repo.pushers.has(user.login);
+  /** One page of `all` by the path's `per_page` (≤ 100) and `page`. */
+  const paged = <T>(path: string, all: T[]): { page: number; items: T[] } => {
+    const query = new URLSearchParams(path.split("?")[1] ?? "");
+    const perPage = Math.min(Number(query.get("per_page") ?? 30) || 30, 100);
+    const page = Math.max(Number(query.get("page") ?? 1) || 1, 1);
+    return { page, items: all.slice((page - 1) * perPage, page * perPage) };
+  };
+
   const defaults: Record<GithubRoute, GithubResponder> = {
     token(request, res) {
       if (request.form.grant_type === "refresh_token") {
@@ -735,9 +842,11 @@ export async function startGithubFake(): Promise<GithubFake> {
       res.status(200, issueUserTokens(fake.identity));
     },
     user(request, res) {
-      const user = revoked.has(request.bearer ?? "")
-        ? undefined
-        : accessUsers.get(request.bearer ?? "");
+      const user =
+        patUsers.get(request.bearer ?? "") ??
+        (revoked.has(request.bearer ?? "")
+          ? undefined
+          : accessUsers.get(request.bearer ?? ""));
       if (!user) res.status(401, { message: "Bad credentials" });
       else
         res.status(200, {
@@ -758,13 +867,20 @@ export async function startGithubFake(): Promise<GithubFake> {
         res.status(401, { message: "Bad credentials" });
         return;
       }
-      if (!repo) {
+      // The App user token sees a private repository only through the
+      // App's installation (Task-1567).
+      if (!repo || (fake.appUserRepoView && repo.noApp && !repo.public)) {
         res.status(404, { message: "Not Found" });
+        return;
+      }
+      if (forbiddenRepoChecks.has(key)) {
+        res.status(403, { message: "Resource not accessible by integration" });
         return;
       }
       res.status(200, {
         id: repo.id,
         full_name: repo.fullName,
+        private: !repo.public,
         default_branch: "main",
         permissions: {
           admin: false,
@@ -804,6 +920,39 @@ export async function startGithubFake(): Promise<GithubFake> {
     revoke(request, res) {
       if (request.bearer !== undefined) revokedInstall.add(request.bearer);
       res.status(204);
+    },
+    userInstallations(request, res) {
+      const user = liveUser(request.bearer);
+      if (!user) return res.status(401, { message: "Bad credentials" });
+      const installed = [...repositories.values()].some(
+        (repo) => !repo.noApp && userMay(repo, user),
+      );
+      const all = installed
+        ? [{ id: FAKE_INSTALLATION_ID, app_id: FAKE_GITHUB_APP_ID }]
+        : [];
+      const { items } = paged(request.path, all);
+      res.status(200, {
+        total_count: all.length,
+        installations: items,
+      });
+    },
+    userInstallationRepos(request, res) {
+      const user = liveUser(request.bearer);
+      if (!user) return res.status(401, { message: "Bad credentials" });
+      const id = Number(
+        /\/user\/installations\/(\d+)\//.exec(request.path)?.[1],
+      );
+      if (id !== FAKE_INSTALLATION_ID)
+        return res.status(404, { message: "Not Found" });
+      const all = [...repositories.values()]
+        .filter((repo) => !repo.noApp && userMay(repo, user))
+        .map((repo) => ({ id: repo.id, full_name: repo.fullName }));
+      const { items } = paged(request.path, all);
+      res.status(200, {
+        total_count: all.length,
+        repository_selection: "selected",
+        repositories: items,
+      });
     },
     gitInfoRefs(request, res) {
       const access = gitAccess(request);
@@ -854,6 +1003,19 @@ export async function startGithubFake(): Promise<GithubFake> {
     issuedAccess,
     issuedRefresh,
     minted,
+    issuedPats,
+    forbiddenRepoChecks,
+    appUserRepoView: false,
+    addPat(user) {
+      const token =
+        ["gh", "p_"].join("") +
+        `FAKEPAT${issuedPats.length + 1}T1567SENTINEL`.padEnd(40, "0");
+      patUsers.set(token, user);
+      issuedPats.push(token);
+      return token;
+    },
+    byCredential: (kind) =>
+      seen.filter((request) => request.credential === kind),
     privateReads: false,
     early: {},
     streamReceivePack: false,
@@ -895,6 +1057,10 @@ export async function startGithubFake(): Promise<GithubFake> {
       repositories.clear();
       revoked.clear();
       revokedInstall.clear();
+      patUsers.clear();
+      issuedPats.length = 0;
+      forbiddenRepoChecks.clear();
+      fake.appUserRepoView = false;
       holds.clear();
       fake.privateReads = false;
       for (const route of Object.keys(fake.early) as GithubRoute[])
@@ -984,6 +1150,7 @@ export async function startGithubFake(): Promise<GithubFake> {
             form: {},
             bearer: undefined,
             ...gitRecord(false),
+            credential: credentialKind(basic?.password),
           });
         });
       req.on("end", () => {
@@ -1010,6 +1177,9 @@ export async function startGithubFake(): Promise<GithubFake> {
               : undefined,
           ...(git ? gitRecord(true) : { basic }),
         };
+        request.credential = credentialKind(
+          request.bearer ?? request.basic?.password,
+        );
         seen.push(request);
         const answer = {
           raw: res,

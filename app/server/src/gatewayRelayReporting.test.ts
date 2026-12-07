@@ -16,7 +16,14 @@ import net from "node:net";
 import tls from "node:tls";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  onTestFinished,
+  test,
+  vi,
+} from "vitest";
 import type { GatewayOptions, RunningGateway } from "./gateway/gateway.ts";
 import type { ObservationsCommitted } from "./gateway/relayObservations.ts";
 import type { RequestRecord } from "./gateway/requestLog.ts";
@@ -25,6 +32,9 @@ import { createObservations, type Observation } from "./relay/observations.ts";
 import { createModelTraffic } from "./relay/modelTraffic.ts";
 import { MACHINE_PLACEHOLDER } from "./relay/credentialClass.ts";
 
+// Captured before any case can stub it, so a stub always delegates to the
+// real resolver, never to an earlier stub that is still installed.
+const realLookup = dns.lookup;
 const home = mkdtempSync(join(tmpdir(), "relay-real-edge-home-"));
 process.env.HOME = home;
 const { startGateway } = await import("./gateway/gateway.ts");
@@ -66,6 +76,77 @@ afterAll(async () => {
   await upstreams.close();
   rmSync(home, { recursive: true, force: true });
 });
+/** Listens, rejecting on a bind error rather than leaving it unhandled. */
+function listen(server: net.Server, port: number, host: string) {
+  return new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => {
+      server.removeListener("error", reject);
+      resolve();
+    });
+  });
+}
+/**
+ * Test transport only: resolves the loopback names to 127.0.0.1 and passes
+ * every other host to the real resolver. Restored when the case finishes,
+ * registered before the case awaits anything.
+ */
+function stubLoopbackLookup() {
+  const lookup = vi.spyOn(dns, "lookup").mockImplementation(((
+    host: string,
+    options: dns.LookupOptions | number,
+    callback: (
+      err: NodeJS.ErrnoException | null,
+      address: string | dns.LookupAddress[],
+      family?: number,
+    ) => void,
+  ) => {
+    if (
+      ["localhost", "a.relay.localhost"].includes(
+        host.toLowerCase().replace(/\.$/, ""),
+      )
+    ) {
+      if (typeof options === "object" && options.all)
+        callback(null, [{ address: "127.0.0.1", family: 4 }]);
+      else callback(null, "127.0.0.1", 4);
+    } else Reflect.apply(realLookup, dns, [host, options, callback]);
+  }) as typeof dns.lookup);
+  onTestFinished(() => lookup.mockRestore());
+  return lookup;
+}
+/** Listening TCP and Unix-socket servers, once closed handles are released. */
+async function listeners(): Promise<number> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  return process
+    .getActiveResourcesInfo()
+    .filter((kind) => kind === "TCPServerWrap" || kind === "PipeWrap").length;
+}
+/** Fails a promise that has not settled in `ms`, instead of hanging the case. */
+async function settled<T>(promise: Promise<T>, ms = 5000): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Did not settle within ${ms} ms.`)),
+          ms,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+/** A server holding a port on `host`, closed after the case. */
+async function holdPort(host: string): Promise<number> {
+  const blocker = net.createServer();
+  open.push(
+    () => new Promise<void>((resolve) => blocker.close(() => resolve())),
+  );
+  await listen(blocker, 0, host);
+  return (blocker.address() as net.AddressInfo).port;
+}
 const boot = "c".repeat(32);
 const rid = (n: number) => `${boot}:${n}`;
 const hash = (value: string | Buffer) =>
@@ -82,6 +163,9 @@ async function rig(
     hosts?: string[];
     relayHost?: string;
     bindHost?: string;
+    /** Fault injection: bind the proxy or relay to a held port. */
+    proxyPort?: number;
+    relayPort?: number;
   } = {},
 ) {
   const root = mkdtempSync(join(tmpdir(), "relay-real-edge-"));
@@ -105,6 +189,7 @@ async function rig(
     };
   }
   let gateway: RunningGateway;
+  let relay: RunningRelay;
   const pairs = new Set<{
     local: net.Socket;
     edge: net.Socket;
@@ -176,10 +261,28 @@ async function rig(
     edge.on("close", end);
     events.emit("change");
   });
-  await new Promise<void>((resolve) =>
-    server.listen(0, extra.bindHost ?? "127.0.0.1", resolve),
-  );
-  const proxyPort = (server.address() as { port: number }).port;
+  // Each resource is owned from the moment it exists: a failed or abandoned
+  // setup must not leave a listener, relay or state directory to later cases.
+  const live = { proxy: false, gateway: false, relay: false };
+  let disposing: Promise<void> | undefined;
+  const dispose = () =>
+    (disposing ??= (async () => {
+      if (live.relay) await relay.close();
+      proxy.reset();
+      if (live.proxy)
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (live.gateway) await gateway.close();
+      rmSync(root, { recursive: true, force: true });
+    })());
+  open.push(dispose);
+  const adopt = async (resource: keyof typeof live) => {
+    live[resource] = true;
+    if (!disposing) return;
+    // The case ended while this resource was starting: close it as well.
+    disposing = undefined;
+    await dispose();
+    throw new Error("Real-edge rig was disposed during setup.");
+  };
   let edgeOptions: GatewayOptions;
   const makeGateway = async () => startGateway(edgeOptions);
   edgeOptions = {
@@ -208,26 +311,9 @@ async function rig(
       events.emit("change");
     },
   };
-  gateway = await makeGateway();
-  gateway.clients!.registry.addUser("thasso");
-  const clientId = await enrollRelay({
-    stateDir: dir,
-    host: extra.relayHost ?? "127.0.0.1",
-    enrollPort: gateway.clients!.enrollPort,
-    caPem: gateway.clients!.caPem,
-    code: gateway.clients!.registry.createCode("thasso", "reporting devbox"),
-  });
-  const address = JSON.parse(
-    readFileSync(join(dir, "edge.json"), "utf8"),
-  ) as Record<string, unknown>;
-  writeFileSync(
-    join(dir, "edge.json"),
-    JSON.stringify({ ...address, modelPort: proxyPort }),
-  );
-  let relay: RunningRelay;
   const relayOptions = {
     stateDir: dir,
-    port: 0,
+    port: extra.relayPort ?? 0,
     socketPath: join(root, "relay.sock"),
     observations: {
       ...(extra.capacity ? { capacity: extra.capacity } : {}),
@@ -242,14 +328,35 @@ async function rig(
       events.emit("change");
     },
   };
-  relay = await startRelay(relayOptions);
-  open.push(async () => {
-    await relay.close();
-    proxy.reset();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    await gateway.close();
-    rmSync(root, { recursive: true, force: true });
-  });
+  let clientId: string;
+  try {
+    await listen(server, extra.proxyPort ?? 0, extra.bindHost ?? "127.0.0.1");
+    await adopt("proxy");
+    const proxyPort = (server.address() as { port: number }).port;
+    gateway = await makeGateway();
+    await adopt("gateway");
+    gateway.clients!.registry.addUser("thasso");
+    clientId = await enrollRelay({
+      stateDir: dir,
+      host: extra.relayHost ?? "127.0.0.1",
+      enrollPort: gateway.clients!.enrollPort,
+      caPem: gateway.clients!.caPem,
+      code: gateway.clients!.registry.createCode("thasso", "reporting devbox"),
+    });
+    const address = JSON.parse(
+      readFileSync(join(dir, "edge.json"), "utf8"),
+    ) as Record<string, unknown>;
+    writeFileSync(
+      join(dir, "edge.json"),
+      JSON.stringify({ ...address, modelPort: proxyPort }),
+    );
+    relay = await startRelay(relayOptions);
+    await adopt("relay");
+    await until(() => commits.length >= (extra.dropFirstAck ? 2 : 1));
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
   async function until(predicate: () => boolean): Promise<void> {
     if (predicate()) return;
     await new Promise<void>((resolve, reject) => {
@@ -282,7 +389,6 @@ async function rig(
       after = page.at(-1)!.seq;
     }
   };
-  await until(() => commits.length >= (extra.dropFirstAck ? 2 : 1));
   const tlsOptions = () => ({
     host: "127.0.0.1",
     port: gateway.clients!.modelPort,
@@ -754,7 +860,7 @@ test("F004 every Node method and M-SEARCH fallback preserve a genuine GET batch 
     },
   });
   const unused = net.createServer();
-  await new Promise<void>((resolve) => unused.listen(0, "127.0.0.1", resolve));
+  await listen(unused, 0, "127.0.0.1");
   const closedPort = (unused.address() as net.AddressInfo).port;
   await new Promise<void>((resolve) => unused.close(() => resolve()));
   const traffic = createModelTraffic({
@@ -781,8 +887,7 @@ test("F004 every Node method and M-SEARCH fallback preserve a genuine GET batch 
       text: "reserved",
     }),
   );
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = (server.address() as net.AddressInfo).port;
+  // Owned before it listens, so a bind failure still closes the queue.
   open.push(async () => {
     release();
     traffic.beginClose();
@@ -791,6 +896,8 @@ test("F004 every Node method and M-SEARCH fallback preserve a genuine GET batch 
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
+  await listen(server, 0, "127.0.0.1");
+  const port = (server.address() as net.AddressInfo).port;
   async function raw(method: string, path: string): Promise<string> {
     return new Promise((resolve, reject) => {
       const socket = net.connect(port, "127.0.0.1");
@@ -889,46 +996,81 @@ test.each([
 ] as const)(
   "F007 enrolled host %s / %s retains relay reports",
   async (hosts, relayHost, bindHost) => {
-    const original = dns.lookup;
     // Test transport only. Ownership validation must never resolve a host.
-    const lookup = vi.spyOn(dns, "lookup").mockImplementation(((
-      host: string,
-      options: dns.LookupOptions | number,
-      callback: (
-        err: NodeJS.ErrnoException | null,
-        address: string | dns.LookupAddress[],
-        family?: number,
-      ) => void,
-    ) => {
-      if (
-        ["localhost", "a.relay.localhost"].includes(
-          host.toLowerCase().replace(/\.$/, ""),
-        )
-      ) {
-        if (typeof options === "object" && options.all)
-          callback(null, [{ address: "127.0.0.1", family: 4 }]);
-        else callback(null, "127.0.0.1", 4);
-      } else Reflect.apply(original, dns, [host, options, callback]);
-    }) as typeof dns.lookup);
-    try {
-      const r = await rig({
-        ...(hosts ? { hosts: [...hosts] } : {}),
-        relayHost,
-        bindHost,
-      });
-      assert.equal((await send(r, "/relay/x")).status, 403);
-      await r.relay.close();
-      const row = r.records().find((entry) => entry.path === "/relay/x");
-      assert.ok(row);
-      assert.equal(row.client.id, r.clientId);
-      assert.equal(row.reason, "reserved-path");
-      assert.equal(row.host, relayHost.toLowerCase());
-      assert.ok(!r.lines.some((line) => line.includes("invalid batch")));
-    } finally {
-      lookup.mockRestore();
-    }
+    stubLoopbackLookup();
+    const r = await rig({
+      ...(hosts ? { hosts: [...hosts] } : {}),
+      relayHost,
+      bindHost,
+    });
+    assert.equal((await send(r, "/relay/x")).status, 403);
+    await r.relay.close();
+    const row = r.records().find((entry) => entry.path === "/relay/x");
+    assert.ok(row);
+    assert.equal(row.client.id, r.clientId);
+    assert.equal(row.reason, "reserved-path");
+    assert.equal(row.host, relayHost.toLowerCase());
+    assert.ok(!r.lines.some((line) => line.includes("invalid batch")));
   },
 );
+
+// Base harness regressions: the F007 `::` cases once hung 30 s on an
+// unhandled proxy EADDRINUSE (host ephemeral-port exhaustion), leaked their
+// lookup stub, and the next stub recursed into it. Held ports make each
+// failure deterministic.
+test("rig: a held wildcard IPv6 proxy port rejects promptly and leaves no listener", async () => {
+  stubLoopbackLookup();
+  // `::` cannot bind a port another socket listens on at `::1`.
+  const held = await holdPort("::1");
+  const before = await listeners();
+  await assert.rejects(
+    settled(
+      rig({
+        hosts: ["::1"],
+        relayHost: "::1",
+        bindHost: "::",
+        proxyPort: held,
+      }),
+    ),
+    { code: "EADDRINUSE", address: "::", port: held },
+  );
+  assert.equal(await listeners(), before);
+});
+
+test("rig: the previous case's lookup stub is restored and a re-stub never recurses", async () => {
+  assert.equal(dns.lookup, realLookup);
+  assert.ok(!vi.isMockFunction(dns.lookup));
+  // A second spy on a spied property is the same spy; it must still reach
+  // the real resolver for `::`, the host `listen(0, "::")` looks up.
+  stubLoopbackLookup();
+  const lookup = stubLoopbackLookup();
+  const resolved = await new Promise<string>((resolve, reject) =>
+    dns.lookup("::", {}, (error, address) =>
+      error ? reject(error) : resolve(address),
+    ),
+  );
+  assert.equal(resolved, "::");
+  assert.ok(lookup.mock.calls.some(([host]) => host === "::"));
+});
+
+test("rig: a relay bind failure closes the started proxy and gateway before rejecting", async () => {
+  const held = await holdPort("127.0.0.1");
+  const before = await listeners();
+  await assert.rejects(settled(rig({ relayPort: held })), {
+    code: "EADDRINUSE",
+    port: held,
+  });
+  assert.equal(await listeners(), before);
+});
+
+test("rig: a case ending mid-setup also closes what starts afterwards", async () => {
+  const before = await listeners();
+  const pending = rig();
+  // What afterEach runs once a case is abandoned while `rig` still awaits.
+  await open.pop()!();
+  await assert.rejects(settled(pending), /disposed during setup/);
+  assert.equal(await listeners(), before);
+});
 
 test.each([
   ["/unknown-route", [], 400],

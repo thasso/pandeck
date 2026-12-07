@@ -31,7 +31,8 @@
  */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import {
   chmodSync,
   mkdirSync,
@@ -47,6 +48,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
+import { gunzipSync } from "node:zlib";
 import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
 import { DATA_DIR } from "./config.ts";
 import { gitPushRefusal } from "./gateway/gitPush.ts";
@@ -63,6 +65,8 @@ import { resolveManagedHosting } from "./tools/workshop/managedDeliveryTargets.t
 import { DEFAULT_WORKER_SIDE } from "./workers/placement.ts";
 import { GATEWAY_REFUSAL_MARKER } from "./gateway/refusals.ts";
 import { edgeVaultLinkFile } from "./gateway/vaultMethods.ts";
+import { recipientOf, writeRecipients } from "./gateway/sealedStore.ts";
+import { askVaultControl } from "./gateway/vaultControl.ts";
 import { startVaultServer } from "./gateway/vaultServer.ts";
 import { edgeTlsFor, selfSignedIdentity } from "./gateway/x509.ts";
 import { startEdge } from "./gatewayEdge.ts";
@@ -78,6 +82,7 @@ import {
 import {
   FAKE_GITHUB_CLIENT,
   FAKE_GITHUB_CODE,
+  FAKE_GITHUB_OTHER,
   FAKE_GITHUB_USER,
   fakeGithubApp,
   startGithubFake,
@@ -329,7 +334,18 @@ async function startHop(
  * connected; and a relay enrolled for that user. `limits` is the push
  * route's seam; its debug stamps are kept.
  */
-async function setUp(options: { limits?: Partial<GitPushLimits> } = {}) {
+async function setUp(
+  options: {
+    limits?: Partial<GitPushLimits>;
+    /** The page's `githubPersonalTokens` switch (Task-1567 V4). */
+    personalTokens?: boolean;
+    /**
+     * Leave the `githubApiEndpoint` seam unset, as production does: the
+     * edge's api.github.com reads then dial their default.
+     */
+    defaultApiEndpoint?: boolean;
+  } = {},
+) {
   const fake: GithubFake = await startGithubFake();
   open.push({ close: () => fake.close() });
   fake.addRepository(`${OWNER}/${REPO}`, 9_101, [LOGIN], [LOGIN]);
@@ -348,6 +364,31 @@ async function setUp(options: { limits?: Partial<GitPushLimits> } = {}) {
   open.push({
     close: () => rmSync(vaultStateDir, { recursive: true, force: true }),
   });
+  if (options.personalTokens) {
+    // A personal access token is stored only by a sealing vault (PD10): one
+    // software recipient, unlocked below before anything is connected.
+    const { publicKey, privateKey } = generateKeyPairSync("ec", {
+      namedCurve: "prime256v1",
+    });
+    const privateKeyFile = join(vaultStateDir, "software-key.pem");
+    writeFileSync(
+      privateKeyFile,
+      privateKey.export({ type: "pkcs8", format: "pem" }) as string,
+      { mode: 0o600 },
+    );
+    writeRecipients(vaultStateDir, [
+      recipientOf(publicKey.export({ type: "spki", format: "pem" }) as string, {
+        privateKeyFile,
+      }),
+    ]);
+  }
+  // A short path: a socket path is bounded (108 bytes), and the sealing
+  // vault listens on it.
+  const controlDir = mkdtempSync(join(tmpdir(), "vc-"));
+  open.push({
+    close: () => rmSync(controlDir, { recursive: true, force: true }),
+  });
+  const controlSocket = join(controlDir, "control.sock");
   const vaultLines: string[] = [];
   const vault = await startVaultServer({
     stateDir: vaultStateDir,
@@ -357,12 +398,22 @@ async function setUp(options: { limits?: Partial<GitPushLimits> } = {}) {
       certPem: vaultId.certPem,
       peerCertPem: edgeId.certPem,
     },
-    controlSocket: join(vaultStateDir, "control.sock"),
+    controlSocket,
     log: (line) => vaultLines.push(line),
     integrationClients: { github: fakeGithubApp().client },
     githubEndpoint: fake.endpoint,
   });
   open.push(vault);
+  if (options.personalTokens)
+    assert.equal(
+      (
+        await askVaultControl(controlSocket, {
+          method: "unlock",
+          pin: "unused",
+        })
+      ).ok,
+      true,
+    );
 
   const issuer = await startFakeIssuer({
     advertised: EDGE_ISSUER,
@@ -389,6 +440,7 @@ async function setUp(options: { limits?: Partial<GitPushLimits> } = {}) {
       },
       allow: { emailDomains: ["example.org"] },
       github: { clientId: FAKE_GITHUB_CLIENT.clientId },
+      ...(options.personalTokens ? { githubPersonalTokens: true } : {}),
     }),
     { mode: 0o600 },
   );
@@ -423,6 +475,10 @@ async function setUp(options: { limits?: Partial<GitPushLimits> } = {}) {
           fetch(url.replace(EDGE_ISSUER, issuer.listening), init),
       },
       githubGitEndpoint: fake.endpoint,
+      // Rule C′, `github.api` and the PAT check reach the fake, never GitHub.
+      ...(options.defaultApiEndpoint
+        ? {}
+        : { githubApiEndpoint: fake.endpoint }),
       ...(options.limits ? { gitPushLimits: options.limits } : {}),
       gitPushDebug: (event) => pushEvents.push(event),
     },
@@ -525,6 +581,9 @@ async function setUp(options: { limits?: Partial<GitPushLimits> } = {}) {
   };
   const clear = async () =>
     (await post("/api/integrations/github/clear")).status;
+  /** The page's personal access token set (Task-1566), with the switch on. */
+  const setPat = (token: string) =>
+    post("/api/integrations/github-pat/set", { token });
   await connect();
 
   const clients = edge.gateway.clients!;
@@ -592,6 +651,8 @@ async function setUp(options: { limits?: Partial<GitPushLimits> } = {}) {
     helper = true,
     readPort?: number,
     readHelper = false,
+    /** Task-1567 §6: the namespace `insteadOf` lines for this login. */
+    namespace?: string,
   ) => {
     const text = [
       // F008: PR3's read block, before the push block as the docs place it,
@@ -616,6 +677,14 @@ async function setUp(options: { limits?: Partial<GitPushLimits> } = {}) {
       "\tpushInsteadOf = https://github.com/castlabs/",
       "\tpushInsteadOf = git@github.com:castlabs/",
       "\tpushInsteadOf = ssh://git@github.com/castlabs/",
+      ...(namespace
+        ? [
+            `[url "http://127.0.0.1:${port}/github-git/${namespace}/"]`,
+            `\tinsteadOf = https://github.com/${namespace}/`,
+            `\tinsteadOf = git@github.com:${namespace}/`,
+            `\tinsteadOf = ssh://git@github.com/${namespace}/`,
+          ]
+        : []),
       ...(readPort
         ? [
             `[url "https://github.com:${readPort}/"]`,
@@ -746,6 +815,7 @@ async function setUp(options: { limits?: Partial<GitPushLimits> } = {}) {
     enroll,
     clear,
     connect,
+    setPat,
     configure,
     git,
     gitOk,
@@ -809,6 +879,7 @@ function assertRedacted(f: Fixture): void {
     ...f.fake.issuedAccess,
     ...f.fake.issuedRefresh,
     ...f.fake.minted,
+    ...f.fake.issuedPats,
     ...f.tickets,
   ];
   for (const line of [...f.edgeLines, ...f.vaultLines, ...f.relayLines]) {
@@ -2037,3 +2108,354 @@ test("V5/F1: with §6 active the resolvers name github.com/castlabs/<repo>, and 
   });
   assert.equal(again.status, "already-published");
 }, 60_000);
+
+// --- Task-1567 V4: fetch and the PAT through the real route ------------------
+
+/** A repository under the user's own namespace, off the App (§6 block). */
+const MINE_NOAPP = "fake-mine-noapp";
+
+/**
+ * The switch on, the App user token's repository view, and a personal
+ * access token of the connection's own account stored through the page
+ * (its identity proven, PD7). `castlabs/fake-push-noapp` and the user's
+ * `fake-mine-noapp` are private and off the App.
+ */
+async function patSetUp() {
+  const f = await setUp({ personalTokens: true });
+  f.fake.appUserRepoView = true;
+  f.fake.addRepository(`${LOGIN}/${MINE_NOAPP}`, 9_201, [LOGIN], [LOGIN]);
+  f.fake.repositories.get(`${LOGIN}/${MINE_NOAPP}`)!.noApp = true;
+  const pat = f.fake.addPat(FAKE_GITHUB_USER);
+  const set = await f.setPat(pat);
+  assert.equal(set.status, 200, set.body);
+  assert.ok(!set.body.includes(pat));
+  f.fake.seen.length = 0;
+  return f;
+}
+
+/** The explicit route URL of one repository (§6, per-repository form). */
+const routeUrl = (f: Fixture, owner: string, repo: string) =>
+  `http://127.0.0.1:${f.relay.port}/github-git/${owner}/${repo}.git`;
+
+/** Commits `name` in `writer` and puts it on the fake's bare `ref`. */
+async function landOnFake(
+  f: Fixture,
+  writer: string,
+  fullName: string,
+  name: string,
+  ref = "refs/heads/main",
+) {
+  const sha = await f.commit(writer, name, `${name}\n`);
+  await f.gitOk(writer, [
+    "push",
+    "-q",
+    f.fake.bareDir(fullName),
+    `HEAD:${ref}`,
+  ]);
+  return sha;
+}
+
+/** The fake's read requests from index `from` on. */
+const readsFrom = (f: Fixture, from: number) =>
+  f.fake.seen
+    .slice(from)
+    .filter(
+      (one) =>
+        one.route === "gitUploadInfoRefs" || one.route === "gitUploadPack",
+    );
+
+/** A git request body as git meant it (gzip decoded). */
+const gitText = (one: SeenGithubRequest) =>
+  (one.headers["content-encoding"] === "gzip"
+    ? gunzipSync(one.bodyBytes ?? Buffer.alloc(0))
+    : (one.bodyBytes ?? Buffer.alloc(0))
+  ).toString("latin1");
+
+test("V4a/b: a private repository off the App clones and fetches through the route with the proven PAT (protocol v2 and v0, a gzip request); a pushed branch lands under the PAT's login; no installation token is ever used", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await patSetUp();
+  const fullName = `${OWNER}/${REPO_NOAPP}`;
+  const writer = await f.clone(REPO_NOAPP);
+  const first = await landOnFake(f, writer, fullName, "a.txt");
+  const dest = join(f.gitDir, "noapp-clone");
+  await f.gitOk(f.gitDir, [
+    "clone",
+    "-q",
+    routeUrl(f, OWNER, REPO_NOAPP),
+    dest,
+  ]);
+  assert.equal(await f.gitOk(dest, ["rev-parse", "HEAD"]), first);
+
+  for (const version of [2, 0] as const) {
+    const from = f.fake.seen.length;
+    const next = await landOnFake(f, writer, fullName, `v${version}.txt`);
+    await f.gitOk(dest, [
+      "-c",
+      `protocol.version=${version}`,
+      "fetch",
+      "-q",
+      "origin",
+    ]);
+    // The object the clone lacked arrived.
+    await f.gitOk(dest, ["cat-file", "-e", `${next}^{commit}`]);
+    assert.equal(await f.gitOk(dest, ["rev-parse", "origin/main"]), next);
+    const reads = readsFrom(f, from);
+    const posts = reads.filter((one) => one.route === "gitUploadPack");
+    assert.ok(posts.length >= 1, `v${version}: an upload-pack POST`);
+    for (const one of reads) {
+      assert.equal(one.credential, "pat", `v${version}`);
+      assert.equal(one.basic?.login, LOGIN, `v${version}`);
+      const protocol = String(one.headers["git-protocol"] ?? "");
+      if (version === 2) assert.equal(protocol, "version=2");
+      else assert.ok(!protocol.includes("version=2"), protocol);
+    }
+    const commands = posts.map(gitText).join("\n");
+    if (version === 2) {
+      assert.match(commands, /command=ls-refs/);
+      assert.match(commands, /command=fetch/);
+    } else assert.doesNotMatch(commands, /command=/);
+  }
+
+  // O1: a request over git's gzip threshold (forty wants) goes gzip-encoded
+  // and is answered.
+  const from = f.fake.seen.length;
+  for (let i = 0; i < 40; i++) {
+    await f.gitOk(writer, ["commit", "-q", "--allow-empty", "-m", `b${i}`]);
+    await f.gitOk(writer, [
+      "push",
+      "-q",
+      f.fake.bareDir(fullName),
+      `HEAD:refs/heads/b${i}`,
+    ]);
+  }
+  await f.gitOk(dest, ["fetch", "-q", "origin"]);
+  const branches = await f.gitOk(dest, [
+    "for-each-ref",
+    "--format=%(refname)",
+    "refs/remotes/origin/b*",
+  ]);
+  assert.equal(branches.split("\n").length, 40);
+  const gzipped = readsFrom(f, from).filter(
+    (one) =>
+      one.route === "gitUploadPack" &&
+      one.headers["content-encoding"] === "gzip",
+  );
+  assert.ok(gzipped.length >= 1, "a gzip-encoded upload-pack request");
+  for (const one of gzipped) assert.equal(one.credential, "pat");
+
+  // V4b: a new branch pushed through the route lands, under the PAT's login.
+  const pushed = await f.commit(dest, "pat.txt", "pat\n");
+  await f.gitOk(dest, ["push", "-q", "origin", "HEAD:refs/heads/pat-branch"]);
+  assert.equal(await f.bareRef("refs/heads/pat-branch", REPO_NOAPP), pushed);
+  const pushes = f.fake.on("gitReceivePack");
+  assert.ok(pushes.length >= 1);
+  for (const one of [...pushes, ...f.fake.on("gitInfoRefs")]) {
+    assert.equal(one.credential, "pat");
+    assert.equal(one.basic?.login, LOGIN);
+  }
+
+  // Never an installation token for a repository off the App: no mint, no
+  // installation-token git request.
+  assert.equal(f.fake.on("mint").length, 0);
+  assert.equal(f.fake.byCredential("installation").length, 0);
+  // C′ read with the user's token only: a step-1 404 each time.
+  for (const one of f.fake.on("repo")) assert.equal(one.credential, "user");
+  // Every line that chose a credential chose the PAT (`none` is git's
+  // first, ticketless request, answered by the ticket challenge).
+  const routeLines = f.edgeLines.filter(
+    (line) => /credential=/.test(line) && !/credential=none/.test(line),
+  );
+  assert.ok(routeLines.length >= 1);
+  for (const line of routeLines) assert.match(line, /credential=pat/);
+}, 180_000);
+
+test("V4a (§6): the user's own namespace block clones and pushes a private repository off the App by its github.com URL, in https and scp form", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await patSetUp();
+  f.configure(f.relay.port, true, undefined, false, LOGIN);
+  const fullName = `${LOGIN}/${MINE_NOAPP}`;
+  const writer = await f.clone(REPO);
+  const head = await landOnFake(f, writer, fullName, "mine.txt");
+  for (const [form, url] of [
+    ["https", `https://github.com/${LOGIN}/${MINE_NOAPP}.git`],
+    ["scp", `git@github.com:${LOGIN}/${MINE_NOAPP}.git`],
+  ] as const) {
+    const dest = join(f.gitDir, `mine-${form}`);
+    await f.gitOk(f.gitDir, ["clone", "-q", url, dest]);
+    assert.equal(await f.gitOk(dest, ["rev-parse", "HEAD"]), head, form);
+    const pushed = await f.commit(dest, `${form}.txt`, `${form}\n`);
+    await f.gitOk(dest, ["push", "-q", "origin", `HEAD:refs/heads/${form}`]);
+    const ref = await f.git(f.gitDir, [
+      "--git-dir",
+      f.fake.bareDir(fullName),
+      "rev-parse",
+      `refs/heads/${form}`,
+    ]);
+    assert.equal(ref.stdout.trim(), pushed, form);
+  }
+  const git = f.fake.seen.filter((one) => one.route.startsWith("git"));
+  assert.ok(git.length >= 4);
+  for (const one of git) assert.equal(one.credential, "pat", one.route);
+}, 120_000);
+
+test("V4c: a covered repository on the route fetches with a read installation token and pushes with the user's token; the direct read helper is unchanged; no PAT request", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await patSetUp();
+  const fullName = `${OWNER}/${REPO}`;
+  const writer = await f.clone(REPO);
+  const head = await landOnFake(f, writer, fullName, "c.txt");
+  // Route fetch by the explicit route URL.
+  const dest = join(f.gitDir, "covered-clone");
+  await f.gitOk(f.gitDir, ["clone", "-q", routeUrl(f, OWNER, REPO), dest]);
+  assert.equal(await f.gitOk(dest, ["rev-parse", "HEAD"]), head);
+  const reads = readsFrom(f, 0);
+  assert.ok(reads.length >= 2);
+  for (const one of reads) {
+    assert.equal(one.credential, "installation");
+    assert.equal(one.basic?.login, "x-access-token");
+  }
+  assert.ok(f.fake.on("mint").length >= 1);
+  // Route push (castlabs `pushInsteadOf`) with the user's token.
+  const pushed = await f.commit(writer, "push.txt", "push\n");
+  await f.gitOk(writer, ["push", "-q", "origin", "HEAD:refs/heads/covered"]);
+  assert.equal(await f.bareRef("refs/heads/covered"), pushed);
+  const pushes = [...f.fake.on("gitInfoRefs"), ...f.fake.on("gitReceivePack")];
+  assert.ok(pushes.length >= 2);
+  for (const one of pushes) {
+    assert.equal(one.credential, "user");
+    assert.equal(one.basic?.login, LOGIN);
+  }
+  // The direct https read through PR3's helper: a scoped read token at
+  // github.com itself, the helper's own path.
+  f.fake.privateReads = true;
+  const readPort = f.fake.endpoint.connect.port;
+  f.configure(f.relay.port, true, readPort, true);
+  const from = f.fake.seen.length;
+  const listed = await gitRun(
+    writer,
+    { ...f.env, GIT_ALLOW_PROTOCOL: "file:http:https" },
+    ["ls-remote", `https://github.com/${OWNER}/${REPO}.git`],
+  );
+  assert.equal(listed.code, 0, listed.stderr);
+  assert.ok(f.helperCalls().includes("read get"));
+  const direct = readsFrom(f, from).filter((one) => one.basic !== undefined);
+  assert.ok(direct.length >= 1);
+  for (const one of direct) assert.equal(one.credential, "installation");
+  assert.equal(f.fake.byCredential("pat").length, 0);
+  const routeLines = f.edgeLines.filter((line) => /credential=/.test(line));
+  assert.ok(
+    routeLines.some((line) => line.includes("credential=installation")),
+  );
+  assert.ok(routeLines.some((line) => line.includes("credential=user")));
+  assert.ok(!routeLines.some((line) => line.includes("credential=pat")));
+}, 120_000);
+
+test("V4d (F2): an installed repository whose user-token repository check answers 403: a route fetch is coverage-unknown, a push uses the user's token; GitHub sees no PAT", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await patSetUp();
+  f.fake.forbiddenRepoChecks.add(`${OWNER}/${REPO}`.toLowerCase());
+  const writer = await f.clone(REPO);
+  await landOnFake(f, writer, `${OWNER}/${REPO}`, "d.txt");
+  const fetched = await f.git(f.gitDir, [
+    "ls-remote",
+    routeUrl(f, OWNER, REPO),
+  ]);
+  assert.notEqual(fetched.code, 0);
+  assert.equal(fetched.killed, false);
+  assert.ok(
+    fetched.stderr.includes(
+      `${GATEWAY_REFUSAL_MARKER} The gateway could not check whether its GitHub App covers this repository`,
+    ),
+    fetched.stderr,
+  );
+  assert.equal(readsFrom(f, 0).length, 0, "no upstream read");
+  const pushed = await f.commit(writer, "d2.txt", "d2\n");
+  await f.gitOk(writer, ["push", "-q", "origin", "HEAD:refs/heads/d"]);
+  assert.equal(await f.bareRef("refs/heads/d"), pushed);
+  for (const one of f.fake.on("gitReceivePack"))
+    assert.equal(one.credential, "user");
+  assert.ok(f.fake.on("repo").length >= 2, "C′ asked for each request");
+  assert.equal(f.fake.byCredential("pat").length, 0);
+  assert.equal(f.fake.on("mint").length, 0);
+}, 90_000);
+
+test("V4e: a PAT of another account than the connection gets the fixed T2 line, and with the connection cleared the not-connected line; GitHub sees no PAT", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await patSetUp();
+  // The connection moves to another account; the stored PAT stays.
+  f.fake.identity = FAKE_GITHUB_OTHER;
+  await f.connect();
+  f.fake.repositories
+    .get(`${OWNER}/${REPO_NOAPP}`)!
+    .pullers.add(FAKE_GITHUB_OTHER.login);
+  const writer = await f.clone(REPO_NOAPP);
+  await f.commit(writer, "e.txt", "e\n");
+  const cases: [string, string[], string][] = [
+    [
+      "push",
+      ["push", "origin", "HEAD:refs/heads/e"],
+      `${GATEWAY_REFUSAL_MARKER} The personal access token on the gateway belongs to another GitHub account`,
+    ],
+    [
+      "fetch",
+      ["ls-remote", routeUrl(f, OWNER, REPO_NOAPP)],
+      `${GATEWAY_REFUSAL_MARKER} The personal access token on the gateway belongs to another GitHub account`,
+    ],
+  ];
+  for (const [what, args, text] of cases) {
+    const result = await f.git(writer, args);
+    assert.notEqual(result.code, 0, what);
+    assert.ok(result.stderr.includes(text), `${what}: ${result.stderr}`);
+  }
+  assert.equal(await f.bareRef("refs/heads/e", REPO_NOAPP), "");
+  // The connection cleared, the PAT still stored.
+  assert.equal(await f.clear(), 204);
+  for (const args of [
+    ["push", "origin", "HEAD:refs/heads/e"],
+    ["ls-remote", routeUrl(f, OWNER, REPO_NOAPP)],
+  ]) {
+    const result = await f.git(writer, args);
+    assert.notEqual(result.code, 0);
+    assert.ok(
+      result.stderr.includes(
+        `${GATEWAY_REFUSAL_MARKER} GitHub is not connected at the gateway`,
+      ),
+      result.stderr,
+    );
+  }
+  assert.equal(f.fake.byCredential("pat").length, 0);
+  assert.equal(
+    f.fake.seen.filter((one) => one.route.startsWith("git")).length,
+    0,
+    "no git request reached GitHub",
+  );
+}, 90_000);
+
+test("V4 seam: without `githubApiEndpoint`, the edge's PAT check dials api.github.com:443, its production default", async () => {
+  const f = await setUp({ personalTokens: true, defaultApiEndpoint: true });
+  const pat = f.fake.addPat(FAKE_GITHUB_USER);
+  // From here, every dial for the TLS name api.github.com is recorded, and
+  // one to the host api.github.com is failed here: nothing leaves the
+  // machine. Anything else (the page, the vault's fake) is real.
+  const dialed: { host: unknown; port: unknown; ca: boolean }[] = [];
+  const real = https.request.bind(https);
+  vi.spyOn(https, "request").mockImplementation(((...args: unknown[]) => {
+    const options = args[0] as https.RequestOptions;
+    if (typeof options === "object" && options.servername === "api.github.com")
+      dialed.push({ host: options.host, port: options.port, ca: !!options.ca });
+    if (typeof options !== "object" || options.host !== "api.github.com")
+      return (real as (...all: unknown[]) => http.ClientRequest)(...args);
+    // A request that never dials and fails at once.
+    const req = Object.assign(new EventEmitter(), {
+      end: () => setImmediate(() => req.emit("error", new Error("caught"))),
+      destroy: () => {},
+    });
+    return req as unknown as http.ClientRequest;
+  }) as typeof https.request);
+  const set = await f.setPat(pat);
+  assert.notEqual(set.status, 200, set.body);
+  assert.ok(!set.body.includes(pat));
+  assert.deepEqual(dialed, [{ host: "api.github.com", port: 443, ca: false }]);
+  // The fake was never asked for the PAT.
+  assert.equal(f.fake.byCredential("pat").length, 0);
+});

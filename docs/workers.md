@@ -2094,13 +2094,13 @@ path above.
     failure's message stream but never prints it: every stderr line comes from
     the helper's own table, one per code, plus a generic line for a socket or
     protocol error and hints for a missing `path` (`useHttpPath`) or a request
-    that is neither `github.com` over https nor the push route below. Every
-    other operation (`store`, `erase`) reads its input and prints nothing,
-    without opening the socket. It retries only `git_busy`, at most three times
-    with jittered 250, 500 and 1,000 ms waits, all inside a 45 s deadline. It
-    always exits 0, needs no state directory, and writes no file and no log; the
-    token reaches git only on stdout, never in argv, the environment, stderr or
-    a file. Requests the edge sends on that connection (an `accounts.changed`
+    that is neither `github.com` over https nor the git route below. Every other
+    operation (`store`, `erase`) reads its input and prints nothing, without
+    opening the socket. It retries only `git_busy`, at most three times with
+    jittered 250, 500 and 1,000 ms waits, all inside a 45 s deadline. It always
+    exits 0, needs no state directory, and writes no file and no log; the token
+    reaches git only on stdout, never in argv, the environment, stderr or a
+    file. Requests the edge sends on that connection (an `accounts.changed`
     racing in) are skipped unanswered, within the frame caps and 4 MiB in all;
     when the helper closes, the edge logs
     `client <id> accounts.changed: failed`, which is harmless. Whoever can open
@@ -2129,8 +2129,9 @@ path above.
     `/run/pandeck-relay/client.sock`, a path that survives `pandeck-update`;
     configuring it is Task-1451.
 
-    **Push branch** (Task-1447, `gateway-client/1.5`). For the relay's push
-    route, `protocol=http`, `host=127.0.0.1:<port>` (no other host; a port of
+    **Route branch** (Task-1447, `gateway-client/1.5`; fetches Task-1567). For
+    the relay's git route, which serves fetch, clone and push (one ticket serves
+    both), `protocol=http`, `host=127.0.0.1:<port>` (no other host; a port of
     one to five digits, no leading zero) and
     `path=github-git/<owner>/<repo>[.git]` (exactly two segments after the
     prefix), `get` sends
@@ -2182,6 +2183,43 @@ path above.
     credential block's two helper lines come last, from the account's
     `~/.gitconfig`. The empty `helper =` for the loopback URL means a `store` of
     a ticket reaches only this helper, which ignores it.
+
+    **Namespace block and route URLs** (Task-1567). Fetch, clone and push of the
+    user's own repositories, and of repositories the gateway's GitHub App does
+    not cover, also take the route; the edge picks the credential per request
+    (Git route below). The namespace block goes after the push blocks, in the
+    same file and under the same placement rule:
+
+    ```ini
+    [url "http://127.0.0.1:<relay port>/github-git/<login>/"]
+        insteadOf = https://github.com/<login>/
+        insteadOf = git@github.com:<login>/
+        insteadOf = ssh://git@github.com/<login>/
+    ```
+
+    `<login>` is the user's GitHub login in lower case, matched byte for byte as
+    `castlabs` is, so a remote spelled with other casing stays direct. The
+    trailing `/` keeps `<login>-other/…` off the route. `insteadOf` rewrites
+    fetches and pushes, so every repository under `<login>` takes the route,
+    covered ones included: those fetch with a read installation token and push
+    with the user token, never the personal access token. The prefix is longer
+    than Task-1451's `git@github.com:` read rewrite, so it wins for the scp
+    form. An explicit `pushurl` under `https://github.com/<login>/` is rewritten
+    too (unlike `pushInsteadOf`, `insteadOf` applies to it); one outside the
+    namespace stays as written. `castlabs` keeps its split: direct fetch with
+    the read helper, push through `pushInsteadOf`.
+
+    An uncovered repository under any other owner (an App owner such as
+    `castlabs` included) is selected per repository by its explicit route URL,
+    `http://127.0.0.1:<relay port>/github-git/<owner>/<repo>.git`, as the clone
+    URL or set with `git remote set-url origin <route URL>`. There is no
+    per-repository `insteadOf` line, because `insteadOf` matches a prefix: a
+    line for `castlabs/foo` would also rewrite `castlabs/foo-bar`.
+    `gitHosting.ts` reads the route URL as its github.com repository. Without
+    the block or a route URL, a direct fetch of such a repository ends in the
+    read helper's `git_denied`, since a credential helper cannot redirect a URL.
+    `git ls-remote --get-url <url>` shows where a URL goes;
+    `relay/gitPushConfig.test.ts` runs all the blocks together with real git.
 
   - **Push tunnel** (Task-1447 M3, `relay/pushTunnel.ts`). The loopback port is
     one `net` listener (startup error, address, close and the drain are its). It
@@ -2284,10 +2322,13 @@ path above.
     are read and discarded until its request message ends (the relay's tracker
     copy, only here), git ends its side, or 2 s pass; then FIN, and destroy 500
     ms later. Once body bytes went to the edge only git's FIN or the 2 s end it.
-    Each admitted push (a full queue is only counted) is one record under a
-    fixed path (`/github-git/info-refs`, `/receive-pack` or `/other`):
-    `observed` with the edge's status; `refused` for the 400 and 421; `failed`
-    with the connect error code or `edge-unreachable` (also for a too-old edge),
+    The tunnel does not look at the service, so it carries fetches (upload-pack)
+    exactly as pushes; its local texts still say "push" for both. Each admitted
+    request (a full queue is only counted) is one record under a fixed path
+    (`/github-git/info-refs`, `/receive-pack`, `/upload-pack` or `/other`; a
+    relay before Task-1567 shows an upload-pack POST as `/other`): `observed`
+    with the edge's status; `refused` for the 400 and 421; `failed` with the
+    connect error code or `edge-unreachable` (also for a too-old edge),
     `client-closed` when git went before the answer was whole, or
     `relay-closing`. The edge ignores relay records whose rid it saw. Nothing
     logs a request string, header value or body byte.
@@ -2354,19 +2395,20 @@ path above.
   (below); in server mode its local twin sits in `github-code`. A private
   repository outside the GitHub App's selection is reached by these tools only
   through the user's personal access token on the gateway ("Tools on the edge",
-  Task-1566); git for it is a known gap (Task-1567). A connect, a lost
-  connection and a product's toggle reach live sessions as `tools/list_changed`
-  and pi's gate command. The read tools are `sideEffects: "none"`, so Plan keeps
-  them, and a remote name equal to another tool of the persona is left out.
-  Before every call the tool checks the connection, its product's toggle and
-  that the latest listing still offers it, with no gateway call otherwise; then
-  `tools.call` goes out on the link's connection, bounded at 40 s by a cancel
-  (the request stays until the edge answers or the connection ends; that late
-  answer is dropped). Only the edge's `tool_error` and `invalid_params` texts
-  reach the agent; every other failure is Pandeck's fixed text. A pi open (new,
-  existing, fork or staged replacement) waits up to 10 s for the boot's first
-  listing and is otherwise refused with the gateway-unavailable text, so its
-  up-front tool registration holds the gateway's tools.
+  Task-1566); git for it goes through the edge's git route with that token
+  (Task-1567, "Git route: credential"). A connect, a lost connection and a
+  product's toggle reach live sessions as `tools/list_changed` and pi's gate
+  command. The read tools are `sideEffects: "none"`, so Plan keeps them, and a
+  remote name equal to another tool of the persona is left out. Before every
+  call the tool checks the connection, its product's toggle and that the latest
+  listing still offers it, with no gateway call otherwise; then `tools.call`
+  goes out on the link's connection, bounded at 40 s by a cancel (the request
+  stays until the edge answers or the connection ends; that late answer is
+  dropped). Only the edge's `tool_error` and `invalid_params` texts reach the
+  agent; every other failure is Pandeck's fixed text. A pi open (new, existing,
+  fork or staged replacement) waits up to 10 s for the boot's first listing and
+  is otherwise refused with the gateway-unavailable text, so its up-front tool
+  registration holds the gateway's tools.
 - **Gateway writes** (Task-1463 P6b, `WRITE_TOOLS` in `remoteTools.ts`,
   `tools/gateway/remoteWrites.ts`, `tools/gateway/remoteApply.ts`).
   `jira_mutate_issue` and `confluence_mutate_page`, listed by the edge as
@@ -3479,7 +3521,7 @@ eleven GitHub read tools (Task-1449, below), and one Jira write tool,
   preflight; `github_search_issues` refuses a typeless query before any
   credential read. An unusable token never falls back to the user token for an
   unscoped read. With the switch on, a view that does not decode (kind, login
-  and token shape, as `github.api` and the push route take it) counts as
+  and token shape, as `github.api` and the git route take it) counts as
   unavailable and answers its text whatever P is; with the switch off it keeps
   PR6's "stored credential is invalid" text. A U ok view without `githubUserId`
   beside a usable token answers T4's unavailable text. Texts:
@@ -4084,7 +4126,8 @@ eleven GitHub read tools (Task-1449, below), and one Jira write tool,
   | `locked`                                   | `vault_locked`      | The vault is locked.                                                                    |
   | `unavailable`, an old vault, anything else | `vault_unavailable` | The gateway could not get a git credential; try again.                                  |
 
-  At most 8 calls per client are in flight; one more answers `git_busy` ("Too
+  At most 8 calls per client are in flight, counted together with the git
+  route's credential work (Git route below); one more answers `git_busy` ("Too
   many git credential requests from this machine at once; try again.") before
   the vault is asked, and the helper retries it. A slot is held until the vault
   answers or the edge's vault timeout (30 s, `remoteVault.ts`) fires, also when
@@ -4095,137 +4138,270 @@ eleven GitHub read tools (Task-1449, below), and one Jira write tool,
   logged like any other. Passing a cancel through to the vault is
   [Task-1528](pa://task/1528). Each call logs `client <id> git.credential: ok`
   or `: <code>`, never the host, path or token. The token is the only
-  gateway-held credential a client receives; the user's token never leaves the
-  gateway: the vault and, for a push, the edge (Git push route below).
+  gateway-held credential a client receives; the user's token and personal
+  access token never leave the gateway: the vault and, for the git route, the
+  edge (Git route below). The route's credential work runs in this same gate.
 
 - **Git push tickets** (`gateway-client/1.5`, Task-1447; `gateway/gitPush.ts`,
   decoded in `gateway/clientMethods.ts`). `git.pushTicket {host, path}` answers
-  `{ticket, expiresAt}`: a push ticket for the calling client and one
-  repository, for the edge's git push route, which adds the user's own GitHub
-  token on the edge (R-ME). The request has exactly those two string members and
-  no stream, under `git.credential`'s `host` and `path` rules; anything else, an
-  `access` or `userId` member included, answers `invalid_params`. There is no
-  vault call, no gate and no GitHub credential in the answer. A ticket is
-  `pdpt_` and 32 random bytes in base64url, valid for 10 minutes (`expiresAt` in
-  epoch milliseconds) and reusable until then; owner and repository compare
-  lower-cased. The edge keeps only its sha256, in memory, at most 32 per client
-  (the oldest dropped first), so a restart forgets every ticket. Each call logs
+  `{ticket, expiresAt}`: a ticket for the calling client and one repository, for
+  the edge's git route, which adds the GitHub credential on the edge (R-ME). A
+  ticket is bound to no operation: it serves fetches and pushes. The request has
+  exactly those two string members and no stream, under `git.credential`'s
+  `host` and `path` rules; anything else, an `access` or `userId` member
+  included, answers `invalid_params`. There is no vault call, no gate and no
+  GitHub credential in the answer. A ticket is `pdpt_` and 32 random bytes in
+  base64url, valid for 10 minutes (`expiresAt` in epoch milliseconds) and
+  reusable until then; owner and repository compare lower-cased. The edge keeps
+  only its sha256, in memory, at most 32 per client (the oldest dropped first),
+  so a restart forgets every ticket. Each call logs
   `client <id> git.pushTicket: ok` or `: <code>`, never the host, path or
   ticket.
 
-- **Git push route** (Task-1447 M2; `gateway/gitPushRoute.ts`, framing in the
-  import-free `gateway/gitPushFraming.ts`). The model port alone offers ALPN
-  `pandeck-push/1` next to `http/1.1`; a connection that negotiates it goes to
-  the raw handler, every other one (no ALPN, `http/1.1`, or none agreed) to the
-  model parser as before, where a `/github-git/` target answers the marked 403
-  `not-push`. One request per connection, every answer with `connection: close`;
-  bytes after the message end are drained, never sent. The head needs exactly
-  one well-formed relay id not seen before and above the dedup floor (D14; else
-  the marked 400, logged with the existing `rid=` diagnostic), its admission is
-  rechecked (a client revoked since the handshake gets the forbidden refusal),
-  then shape, `Expect` (only `100-continue`, which the edge answers once GitHub
-  is connected; else 417), origin, target, content type, ticket, slots (4 per
-  client, 16 per edge), declared length and vault. A missing or wrong ticket
-  answers 401 with `www-authenticate: Basic realm="Pandeck gateway push"` and a
-  marked text/plain body (D10), so git asks its credential helper again. GitHub
-  gets a fresh TLS connection to `github.com` with the validated path, an
-  allowlist of fields, the framing field as received and the user's token per
-  request; its answer comes back byte for byte with an allowlisted head, except
-  a 401, 3xx other than 304, or info/refs refusal, which become marked local
-  refusals (a 304 is forwarded bodiless, D13). Raw sockets pipe through bounded
-  Transforms that only track framing, never read pack content; a request's
-  chunk-size or trailer line goes on only once its unit is valid, the last-chunk
-  only with the empty line that ends the message (at most two 4 KiB lines and an
-  LF held, `MAX_PENDING`), so bad framing never reaches GitHub. It answers the
-  marked 400 before any answer; after GitHub's answer started it is only
-  discarded (GitHub's answer wins), after a local one git's socket is cut (D12).
-  An answer is whole when its last byte's write completes (a close-delimited one
-  at GitHub's EOF, by the edge's FIN); then git's upload drains until its
-  message end, its FIN or 2 s, and the edge ends. At the 512 MiB cap nothing
-  more goes to GitHub, client bytes already queued in the edge included, so
-  GitHub holds a byte-exact prefix of git's request (Task-1563); GitHub's answer
-  wins over the cap for 250 ms plus one I/O turn, else 413. Timers: head 60 s,
-  body 300 s, no progress (a read, a completed write or a drain on either
-  socket) 120 s, total 15 min; 504 before an answer, else both sockets go. A
-  framed answer cut short destroys git's socket; once an answer's last bytes are
-  written (a bodiless one at its head), GitHub's reset no longer cuts it,
-  however late the write completes. The slot frees once both sockets closed.
-  Each push is one request record under a fixed path (`/github-git/info-refs`,
-  `/receive-pack` or `/other`); its log line adds `upstreamConnectMs=<ms|-1>`.
+- **Git route** (Task-1447 M2 for push, Task-1567 for fetch;
+  `gateway/gitPushRoute.ts`, framing in the import-free
+  `gateway/gitPushFraming.ts`, targets in `gateway/gitPush.ts`). It serves
+  exactly four targets, `<o>/<r>` being a repository under `git.credential`'s
+  name rules with an optional `.git`:
+  `GET /github-git/<o>/<r>/info/refs?service=git-receive-pack` and
+  `POST /github-git/<o>/<r>/git-receive-pack` (push), and
+  `GET /github-git/<o>/<r>/info/refs?service=git-upload-pack` and
+  `POST /github-git/<o>/<r>/git-upload-pack` (fetch and clone). The query is
+  exactly that one parameter, and a POST's `Content-Type` exactly git's request
+  type for its service. The model port alone offers ALPN `pandeck-push/1` next
+  to `http/1.1`; a connection that negotiates it goes to the raw handler, every
+  other one (no ALPN, `http/1.1`, or none agreed) to the model parser as before,
+  where a `/github-git/` target answers the marked 403 `not-push`. One request
+  per connection, every answer with `connection: close`; bytes after the message
+  end are drained, never sent. The head needs exactly one well-formed relay id
+  not seen before and above the dedup floor (D14; else the marked 400, logged
+  with the existing `rid=` diagnostic), its admission is rechecked (a client
+  revoked since the handshake gets the forbidden refusal), then shape, `Expect`
+  (only `100-continue`, which the edge answers once GitHub is connected; else
+  417), origin, target, content type, ticket, slots (4 per client, 16 per edge),
+  declared length and credential (Git route: credential below). A missing or
+  wrong ticket answers 401 with
+  `www-authenticate: Basic realm="Pandeck gateway push"` and a marked text/plain
+  body (D10), so git asks its credential helper again. GitHub gets a fresh TLS
+  connection to `github.com` with the validated path, an allowlist of fields,
+  the framing field as received and the one credential chosen for this request;
+  its answer comes back byte for byte with an allowlisted head, except a 401,
+  3xx other than 304, info/refs refusal or another mapped status (the refusal
+  table below), which become marked local refusals (a 304 is forwarded bodiless,
+  D13). An info/refs 200 must carry its service's advertisement type
+  (`application/x-git-receive-pack-advertisement` or
+  `application/x-git-upload-pack-advertisement`), else `upstream`. The request
+  allowlist carries `git-protocol` (protocol v2), `content-encoding` and
+  `accept-encoding`. Raw sockets pipe through bounded Transforms that only track
+  framing, never read pack content; a request's chunk-size or trailer line goes
+  on only once its unit is valid, the last-chunk only with the empty line that
+  ends the message (at most two 4 KiB lines and an LF held, `MAX_PENDING`), so
+  bad framing never reaches GitHub. It answers the marked 400 before any answer;
+  after GitHub's answer started it is only discarded (GitHub's answer wins),
+  after a local one git's socket is cut (D12). An answer is whole when its last
+  byte's write completes (a close-delimited one at GitHub's EOF, by the edge's
+  FIN); then git's upload drains until its message end, its FIN or 2 s, and the
+  edge ends. At the 512 MiB cap nothing more goes to GitHub, client bytes
+  already queued in the edge included, so GitHub holds a byte-exact prefix of
+  git's request (Task-1563); GitHub's answer wins over the cap for 250 ms plus
+  one I/O turn, else 413. Timers: head 60 s, body 300 s, no progress (a read, a
+  completed write or a drain on either socket) 120 s, total 15 min; 504 before
+  an answer, else both sockets go. A framed answer cut short destroys git's
+  socket; once an answer's last bytes are written (a bodiless one at its head),
+  GitHub's reset no longer cuts it, however late the write completes. The slot
+  frees once both sockets closed. Each request is one request record under a
+  fixed path (`/github-git/info-refs`, `/receive-pack`, `/upload-pack` or
+  `/other`); its log line adds `upstreamConnectMs=<ms|-1> credential=<word>`,
+  the word being `user`, `pat`, `installation` or `none` (no credential was
+  chosen: a refusal before or during the credential step). The word is on the
+  line only, never in the record, and names the kind, never a value. A refusal
+  logs `refused git-push-<code> <status>` for every code below, fetches
+  included; no line names the repository, owner, query or credential.
 
-- **Git push: hops, refusals, limits and risks** (Task-1447). Each hop has one
-  owner: the relay's helper asks for tickets and its tunnel moves bytes; the
-  edge checks tickets, adds the user's token and talks to GitHub; the vault
-  keeps the GitHub record and answers its access view; GitHub decides what the
-  user may push.
+- **Git route: credential** (Task-1567; `gateway/gitRouteCredential.ts`, rule C′
+  in `gateway/githubCoverage.ts`). The edge chooses one credential per request
+  and decides again on every request, with no cache: info/refs and each POST are
+  separate connections, so a change in between (a coverage change, a stored or
+  removed token) can make one request differ, git fails and a retry works.
 
-  | Hop                                           | Carries                                                                                                                                                                                                                                         | Never carries                                                                 |
-  | --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-  | git → helper (stdin)                          | `protocol=http`, `host=127.0.0.1:<port>`, `path=github-git/<owner>/<repo>.git`                                                                                                                                                                  | —                                                                             |
-  | helper ↔ relay socket ↔ edge client port      | `git.pushTicket {host, path}` → `{ticket, expiresAt}`                                                                                                                                                                                           | a user id, any GitHub token                                                   |
-  | helper → git (stdout)                         | `username=pandeck-push`, `password=<ticket>`, `password_expiry_utc`                                                                                                                                                                             | a GitHub token                                                                |
-  | git → relay loopback (plain HTTP)             | one request per connection: the `/github-git/…` target, `Basic` with the ticket after the 401, git's fields, the pack body                                                                                                                      | a GitHub token                                                                |
-  | relay → edge model port                       | a fresh mutual-TLS connection, ALPN `pandeck-push/1`, one request: git's head rebuilt with one `x-pandeck-relay-id`, body bytes unchanged                                                                                                       | a GitHub token                                                                |
-  | edge ↔ vault (`gateway-vault/1.3`, unchanged) | `integration.get {userId, "github"}` → the access view, held in edge memory for one request                                                                                                                                                     | the refresh token, the ticket, the body                                       |
-  | edge → github.com                             | a fresh TLS connection (ALPN `http/1.1`), one request: info/refs for `git-receive-pack` or the receive-pack POST, `Basic base64(<login>:<token>)`, allowlisted fields, the framing field as received, `connection: close`, body bytes unchanged | the ticket, `x-pandeck-*`, cookies, `Origin`, `Expect`, git's `Authorization` |
-  | github.com → edge → relay → git               | status, allowlisted fields and body bytes unchanged, or a fixed refusal                                                                                                                                                                         | GitHub's `www-authenticate`, `location`, `set-cookie`                         |
+  _When the personal access token is a candidate._ Only when all three hold: the
+  edge's `githubPersonalTokens` switch is on, the user's `github-pat` record (P)
+  decodes `ok`, and the user's GitHub connection (U) reads `ok`. Otherwise the
+  edge makes no coverage read and takes the "no candidate" rows below. With the
+  switch off it reads no `github-pat` record and makes no coverage read; a vault
+  before 1.4 answers P absent.
+
+  _U first, for both services._ U absent → `not-connected` (with a token stored
+  too: absent U never falls to the token), rejected → `reconnect`, locked →
+  `vault-locked`, unavailable or undecodable → `vault-unavailable`. U's token is
+  decoded as before Task-1567, so a valid view from before vault 1.4, which
+  carries no `githubUserId`, still pushes with the user token; its identity is
+  decoded only when the identity rule must run.
+
+  _Rule C′: is the repository covered?_ Only for a candidate token. The edge
+  asks `api.github.com` itself with U's App user token, which sees a private
+  repository only through an installation of the App and a public one
+  regardless. Fixed host and TLS name, no redirect followed, 8 s per request, 20
+  s and 40 requests per check; cancelled when git's connection closes.
+
+  | Step                                                                                                 | Answer                                                                                                                                                                                                             | Coverage    |
+  | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------- |
+  | 1. `GET /repos/{owner}/{repo}`                                                                       | 404                                                                                                                                                                                                                | `uncovered` |
+  |                                                                                                      | 200 naming the same repository (any case), `private: true`, `permissions.pull: true`                                                                                                                               | `covered`   |
+  |                                                                                                      | 200 naming the same repository, `private: false`                                                                                                                                                                   | step 2      |
+  |                                                                                                      | anything else: 401, 403 (rate limit, SSO, policy), any 3xx (renamed or moved), 5xx, another status, timeout, connection error, a body over 1 MiB, unparsable or other-shaped, another name, private without `pull` | `unknown`   |
+  | 2. `GET /user/installations` (≤ 5 pages), then each one's `/repositories` (≤ 30 pages), 100 per page | the repository's id listed                                                                                                                                                                                         | `covered`   |
+  |                                                                                                      | every listing complete without it                                                                                                                                                                                  | `uncovered` |
+  |                                                                                                      | a non-200 or malformed page, a missing, invalid or repeated id, a moving `total_count`, a bound reached (pages, 40 requests, 20 s, 2 MiB per page)                                                                 | `unknown`   |
+
+  Exactly two answers mean `uncovered`: step 1's 404, and step 2's complete
+  listing without the repository. A listing is complete only when its distinct
+  ids reach `total_count` and no page names a `rel="next"`; a short page never
+  overrides either. A 404 to the user token means the App is not installed on
+  the repository or the user has no access (or it does not exist; the token then
+  gets GitHub's own 404, `not-found`). Vault `github.token`'s `denied` is not
+  used for this: it also answers a 403 repository check, a redirect and a name
+  or id mismatch. Only `uncovered` may admit the token; `unknown` never does.
+
+  _Rule G: one credential per request._ R0 is the identity rule of "Tools on the
+  edge": the token only for the account U names (`githubUserId` equal to the
+  record's); a U view without `githubUserId` is unproven. For a push
+  (receive-pack):
+
+  | Case                                                       | Credential                                                 |
+  | ---------------------------------------------------------- | ---------------------------------------------------------- |
+  | no candidate (switch off; P absent, locked or unavailable) | user token, no coverage read                               |
+  | candidate, C′ `covered` or `unknown`                       | user token                                                 |
+  | candidate, C′ `uncovered`, R0 proven                       | the personal access token                                  |
+  | candidate, C′ `uncovered`, R0 another account / unproven   | `pat-other-user` / `identity-unproven` (no GitHub request) |
+
+  For a fetch or clone (upload-pack), T is the vault's `github.token` for the
+  one repository, a read installation token:
+
+  | Case                      | Credential                                                                                                                                                     |
+  | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | no candidate              | T `ok` → installation token; `denied` → `uncovered`; `absent` → `not-connected`; `rejected` → `reconnect`; `locked` → `vault-locked`; else `vault-unavailable` |
+  | candidate, C′ `covered`   | T as above, except `denied` → `no-read`                                                                                                                        |
+  | candidate, C′ `unknown`   | `coverage-unknown` (no T, no token)                                                                                                                            |
+  | candidate, C′ `uncovered` | as for a push: the token under R0, else its refusal                                                                                                            |
+
+  So a covered repository's fetch uses a read installation token also with the
+  switch off, a push never uses an installation token, and the token is sent
+  only in a row that names it. The authorization is rebuilt per request and
+  never logged: user `Basic base64(<login>:<token>)`, token
+  `Basic base64(<record login>:<token>)`, installation
+  `Basic base64(x-access-token:<token>)`.
+
+  GitHub's answers per credential: under the token, 401 → `pat-rejected`, 403 →
+  `no-push` (push) or `no-read` (fetch) and 404 → `not-found`, on any request, a
+  POST included; under an installation token, 401 or 403 → `upstream` (a retry
+  makes a fresh decision); under the user token, as before Task-1567: 401 →
+  `github-refused`, and on info/refs 403 → `no-push`, 404 → `not-found`, while a
+  POST's other statuses pass through.
+
+  _Shared gate._ The whole credential step runs inside the client's
+  `git.credential` gate (Git credentials above; 8 per client, counted with
+  `git.credential` calls). Its vault calls carry no abort, so a slot is held
+  until the vault answers or its 30 s timeout fires, also after git's connection
+  closed (the edge then drops the result); only C′'s own sockets close with the
+  connection. A request over the gate's limit gets `busy` 503 before any vault
+  call. The gate also bounds the push path as before Task-1567, which adds no
+  other change to it.
+
+- **Git route: hops, refusals, limits and risks** (Task-1447, fetches and the
+  personal access token Task-1567). Each hop has one owner: the relay's helper
+  asks for tickets and its tunnel moves bytes; the edge checks tickets, chooses
+  and adds the credential and talks to GitHub; the vault keeps the GitHub
+  records and mints read installation tokens; GitHub decides what the credential
+  may fetch or push.
+
+  | Hop                                      | Carries                                                                                                                                                                                                                                                                                    | Never carries                                                                 |
+  | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- |
+  | git → helper (stdin)                     | `protocol=http`, `host=127.0.0.1:<port>`, `path=github-git/<owner>/<repo>.git`                                                                                                                                                                                                             | —                                                                             |
+  | helper ↔ relay socket ↔ edge client port | `git.pushTicket {host, path}` → `{ticket, expiresAt}`                                                                                                                                                                                                                                      | a user id, any GitHub token                                                   |
+  | helper → git (stdout)                    | `username=pandeck-push`, `password=<ticket>`, `password_expiry_utc`                                                                                                                                                                                                                        | a GitHub token                                                                |
+  | git → relay loopback (plain HTTP)        | one request per connection: the `/github-git/…` target, `Basic` with the ticket after the 401, git's fields, the pack body                                                                                                                                                                 | a GitHub token                                                                |
+  | relay → edge model port                  | a fresh mutual-TLS connection, ALPN `pandeck-push/1`, one request: git's head rebuilt with one `x-pandeck-relay-id`, body bytes unchanged                                                                                                                                                  | a GitHub token                                                                |
+  | edge ↔ vault (unchanged protocol)        | `integration.get {userId, "github"}` → the access view; with the switch on `integration.get {userId, "github-pat"}` (1.4); for a fetch `github.token {userId, owner, repo}` (1.3) → a read installation token; each held in edge memory for one request                                    | the refresh token, the ticket, the body                                       |
+  | edge → api.github.com                    | only for a candidate token: rule C′'s reads (`GET /repos/{owner}/{repo}`, for a public repository the installation listings) with `Authorization: Bearer <user token>`                                                                                                                     | the personal access token, the ticket, the body                               |
+  | edge → github.com                        | a fresh TLS connection (ALPN `http/1.1`), one request: info/refs or the POST of the request's service, one `Basic` credential (user token, personal access token or read installation token), allowlisted fields, the framing field as received, `connection: close`, body bytes unchanged | the ticket, `x-pandeck-*`, cookies, `Origin`, `Expect`, git's `Authorization` |
+  | github.com → edge → relay → git          | status, allowlisted fields and body bytes unchanged, or a fixed refusal                                                                                                                                                                                                                    | GitHub's `www-authenticate`, `location`, `set-cookie`                         |
 
   Only tickets reach the enrolled machine, each worthless outside its edge,
-  client and repository and for at most 10 minutes. Authorization runs in this
-  order: the client certificate (model-port admission, rechecked per request); a
-  push ticket for this client and repository; the registry user's GitHub
-  connection; then GitHub itself, where the user token acts with the App's and
-  the user's rights together, so only repositories where the App is installed
-  and the user can write. There is no separate permission check: GitHub's answer
-  to info/refs decides. The upstream path is built only from the validated owner
-  and repository, and only receive-pack is served; reads stay on
-  `git.credential`.
+  client and repository and for at most 10 minutes. The routed personal access
+  token and the routed installation token exist only in edge memory for one
+  request and in the upstream `authorization` to `github.com`; neither reaches a
+  line, record, refusal, ticket, relay hop or file on the machine
+  (`git.credential` still hands read installation tokens to the machine's direct
+  reads). Authorization runs in this order: the client certificate (model-port
+  admission, rechecked per request); a ticket for this client and repository;
+  the registry user's GitHub connection; the credential rule (Git route:
+  credential); then GitHub itself. The user token acts with the App's and the
+  user's rights together, so only on repositories where the App is installed;
+  the installation token only reads its one repository; the personal access
+  token acts with the account's own rights, on a repository rule C′ found
+  uncovered. There is no separate permission check: GitHub's answer decides. The
+  upstream path is built only from the validated owner and repository.
 
   Fixed refusals, each `text/plain` with `Pandeck gateway: <text>` (only the
   ticket 401 also carries a challenge):
 
-  | Code                | Status    | When                                                                                                                                                   | Text                                                                                                                          |
-  | ------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
-  | `bad-request`       | 400 / 417 | a head refusal (relay id, framing fields, obs-fold, a GET with a body), bad framing found before any answer; 417 for another `Expect`                  | This route serves git push to github.com only.                                                                                |
-  | `origin`            | 403       | the request has an `Origin` field                                                                                                                      | Requests from a browser are refused.                                                                                          |
-  | `not-push`          | 403 / 404 | not a receive-pack target: upload-pack, another method or query, an escaped, extra or invalid segment; 404 when no git operation is named              | This route serves git push to github.com only.                                                                                |
-  | `content-type`      | 415       | a POST whose `Content-Type` is not exactly git's receive-pack request type                                                                             | This route serves git push to github.com only.                                                                                |
-  | `ticket`            | 401       | no ticket, or one not for this client and repository, or expired                                                                                       | This push needs a ticket from the relay's git credential helper.                                                              |
-  | `busy`              | 503       | 4 pushes of this client or 16 of the edge already in flight                                                                                            | Too many pushes from this machine at once; try again.                                                                         |
-  | `too-large`         | 413       | a declared length over 512 MiB, or counted payload past it with no GitHub answer within the grace                                                      | The push is larger than the gateway's 512 MiB limit.                                                                          |
-  | `not-connected`     | 403       | the vault holds no GitHub record for the user                                                                                                          | GitHub is not connected at the gateway; connect it on the gateway page.                                                       |
-  | `reconnect`         | 403       | the record's sign-in was refused                                                                                                                       | The gateway's GitHub sign-in no longer works; connect GitHub again on the gateway page.                                       |
-  | `vault-locked`      | 503       | the vault is locked                                                                                                                                    | The vault is locked.                                                                                                          |
-  | `vault-unavailable` | 503       | any other vault answer                                                                                                                                 | The gateway could not use your GitHub sign-in; try again.                                                                     |
-  | `github-refused`    | 403       | GitHub answers 401                                                                                                                                     | GitHub did not accept this push with your gateway sign-in; if you have push access, connect GitHub again on the gateway page. |
-  | `no-push`           | 403       | GitHub answers info/refs with 403                                                                                                                      | No push access to this repository with your GitHub account through the gateway.                                               |
-  | `not-found`         | 404       | GitHub answers info/refs with 404                                                                                                                      | Repository not found through the gateway: no access, or the gateway's GitHub App is not installed on it.                      |
-  | `moved`             | 403       | GitHub answers 3xx other than 304: the repository was renamed or moved                                                                                 | GitHub redirected this repository; update the remote URL to its new name.                                                     |
-  | `upstream`          | 502       | no connection to GitHub, another info/refs status or content type, a response head over 64 KiB, a `101` or a fifth `1xx`, no head after a failed write | GitHub did not answer the push; try again.                                                                                    |
-  | `timeout`           | 504       | the body (300 s), no-progress (120 s) or total (15 min) timer fires before any answer                                                                  | GitHub did not answer the push in time.                                                                                       |
+  | Code                | Status    | When                                                                                                                                                                                          | Text                                                                                                                                                            |
+  | ------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `bad-request`       | 400 / 417 | a head refusal (relay id, framing fields, obs-fold, a GET with a body), bad framing found before any answer; 417 for another `Expect`                                                         | This route serves git fetch and push for github.com only.                                                                                                       |
+  | `origin`            | 403       | the request has an `Origin` field                                                                                                                                                             | Requests from a browser are refused.                                                                                                                            |
+  | `not-push`          | 403 / 404 | none of the four targets: another method or query, an escaped, extra or invalid segment; 404 when no git operation is named                                                                   | This route serves git fetch and push for github.com only.                                                                                                       |
+  | `content-type`      | 415       | a POST whose `Content-Type` is not exactly git's request type for its service                                                                                                                 | This route serves git fetch and push for github.com only.                                                                                                       |
+  | `ticket`            | 401       | no ticket, or one not for this client and repository, or expired                                                                                                                              | This push needs a ticket from the relay's git credential helper.                                                                                                |
+  | `busy`              | 503       | 4 route requests of this client or 16 of the edge already in flight, or the client's `git.credential` gate full                                                                               | Too many pushes from this machine at once; try again.                                                                                                           |
+  | `too-large`         | 413       | a declared length over 512 MiB, or counted payload past it with no GitHub answer within the grace                                                                                             | The push is larger than the gateway's 512 MiB limit.                                                                                                            |
+  | `not-connected`     | 403       | the vault holds no GitHub record for the user (a stored personal access token does not help), or T answers `absent`                                                                           | GitHub is not connected at the gateway; connect it on the gateway page.                                                                                         |
+  | `reconnect`         | 403       | the record's sign-in was refused                                                                                                                                                              | The gateway's GitHub sign-in no longer works; connect GitHub again on the gateway page.                                                                         |
+  | `vault-locked`      | 503       | the vault is locked                                                                                                                                                                           | The vault is locked.                                                                                                                                            |
+  | `vault-unavailable` | 503       | any other vault answer                                                                                                                                                                        | The gateway could not use your GitHub sign-in; try again.                                                                                                       |
+  | `uncovered`         | 404       | a fetch with no candidate token whose T answers `denied`                                                                                                                                      | Repository not found through the gateway: the gateway's GitHub App does not cover it (or you have no access), and no personal access token is in use.           |
+  | `coverage-unknown`  | 503       | a fetch with a candidate token whose C′ answer is `unknown`                                                                                                                                   | The gateway could not check whether its GitHub App covers this repository; try again.                                                                           |
+  | `pat-other-user`    | 403       | C′ `uncovered`, and the token belongs to another account than the connection                                                                                                                  | The personal access token on the gateway belongs to another GitHub account than your GitHub connection; replace or remove it on the gateway page.               |
+  | `identity-unproven` | 403       | C′ `uncovered`, and the connection cannot name its account (no `githubUserId`)                                                                                                                | Your GitHub connection on the gateway needs to be connected again before its personal access token can be used; reconnect or remove GitHub on the gateway page. |
+  | `pat-rejected`      | 403       | GitHub answers 401 to the personal access token                                                                                                                                               | GitHub rejected the personal access token; replace it on the gateway page.                                                                                      |
+  | `github-refused`    | 403       | GitHub answers 401 to the user token                                                                                                                                                          | GitHub did not accept this push with your gateway sign-in; if you have push access, connect GitHub again on the gateway page.                                   |
+  | `no-push`           | 403       | a push: GitHub answers info/refs under the user token with 403, or any request under the personal access token with 403                                                                       | No push access to this repository with your GitHub account through the gateway.                                                                                 |
+  | `no-read`           | 403       | a fetch: GitHub answers any request under the personal access token with 403, or C′ `covered` and T `denied`                                                                                  | No read access to this repository through the gateway.                                                                                                          |
+  | `not-found`         | 404       | GitHub answers info/refs with 404 (user token or installation token), or any request under the personal access token with 404                                                                 | Repository not found through the gateway: no access, or the gateway's GitHub App is not installed on it.                                                        |
+  | `moved`             | 403       | GitHub answers 3xx other than 304: the repository was renamed or moved                                                                                                                        | GitHub redirected this repository; update the remote URL to its new name.                                                                                       |
+  | `upstream`          | 502       | no connection to GitHub, another info/refs status or content type, a 401 or 403 to an installation token, a response head over 64 KiB, a `101` or a fifth `1xx`, no head after a failed write | GitHub did not answer the push; try again.                                                                                                                      |
+  | `timeout`           | 504       | the body (300 s), no-progress (120 s) or total (15 min) timer fires before any answer                                                                                                         | GitHub did not answer the push in time.                                                                                                                         |
+
+  The `busy`, `too-large`, `ticket`, `github-refused`, `upstream` and `timeout`
+  texts, and the relay's own texts (Push tunnel above), say "push" but answer
+  fetches too; the codes are the same for both services.
 
   An unavailable client registry and a client revoked since its handshake get
   the model port's own answers. Every other GitHub status passes through
   unchanged, GitHub's own early receive-pack answers included.
 
-  Limits: 512 MiB of counted payload per push; 4 pushes in flight per client and
-  16 per edge, a slot per connection, freed once both sockets closed; push
-  sockets count toward the model port's 64 connections, so at most 16 of them;
-  request head 16 KiB and 100 lines within 60 s; response head 64 KiB and at
-  most 4 interim answers; body 300 s; no progress on either socket 120 s; 15
-  minutes in all; a drain of at most 2 s after the answer, then FIN and destroy
-  500 ms later; GitHub's answer wins over the cap if it arrives within 250 ms
-  and one more I/O turn; tickets last 10 minutes, at most 32 per client. A
-  client that stops sending mid-upload is answered 504 after 120 s without
-  progress, which bounds a silent client; an upload that GitHub stops reading is
-  idle by the same rule. With no answer, both end in the 504 at 120 s, and
-  GitHub, which saw a truncated pack, updates no ref. That is intended. A longer
-  upload or a larger push fails with its fixed status; raising either bound is a
-  later decision. After the body, the 120 s bound relies on GitHub sending
-  progress while it processes a large pack: `receive-pack` sends side-band
-  keepalive packets every `receive.keepAlive` seconds (git's default 5 s) when
-  the client asked for side-band-64k, as git does. A GitHub that stopped sending
-  them would turn a long server-side pack check into the 504.
+  Limits, shared by fetches and pushes: 512 MiB of counted payload per request,
+  which bounds what git sends, never GitHub's answer; 4 route requests in flight
+  per client and 16 per edge, fetches and pushes together, a slot per
+  connection, freed once both sockets closed; the client's `git.credential` gate
+  of 8 (Git route: credential); route sockets count toward the model port's 64
+  connections, so at most 16 of them; request head 16 KiB and 100 lines within
+  60 s; response head 64 KiB and at most 4 interim answers; body 300 s; no
+  progress on either socket 120 s; 15 minutes in all per request (each POST is
+  its own connection, so the 15 minutes bound one request, and one very large
+  pack answer can hit them); a drain of at most 2 s after the answer, then FIN
+  and destroy 500 ms later; GitHub's answer wins over the cap if it arrives
+  within 250 ms and one more I/O turn; tickets last 10 minutes, at most 32 per
+  client. A client that stops sending mid-upload is answered 504 after 120 s
+  without progress, which bounds a silent client; an upload that GitHub stops
+  reading is idle by the same rule. With no answer, both end in the 504 at 120
+  s, and GitHub, which saw a truncated pack, updates no ref. That is intended. A
+  longer upload or a larger push fails with its fixed status; raising either
+  bound is a later decision. After the body, the 120 s bound relies on GitHub
+  sending progress while it processes a large pack: `receive-pack` sends
+  side-band keepalive packets every `receive.keepAlive` seconds (git's default 5
+  s) when the client asked for side-band-64k, as git does. A GitHub that stopped
+  sending them would turn a long server-side pack check into the 504.
 
   Answers: every answer is whole on the wire before the drain, and only the
   connection's end waits for the drain. A local answer is one write; a
@@ -4270,16 +4446,27 @@ eleven GitHub read tools (Task-1449, below), and one Jira write tool,
   the user has write: force pushes, branch and tag deletions, default-branch
   updates and workflow changes included. The gateway cannot limit refs, since
   the ref commands are inside the pack it never reads; GitHub rulesets and
-  branch protection are the only ref guard. The castlabs-only rewrite scopes the
-  route to that owner but not within it. An edge-side repository allowlist would
-  be a path-only follow-up, since the route parses `owner/repo` before any vault
-  call.
+  branch protection are the only ref guard. With the switch on and a token
+  stored, the same processes can also fetch and push with the user's personal
+  access token on any repository rule C′ finds uncovered and the token can
+  reach; a classic token's `workflow` scope lets such a push change workflows, a
+  power the App's own Workflows permission already gives on covered
+  repositories. The gitconfig rewrites only choose what git sends to the route;
+  they are no guard, since such a process can name any route URL. An edge-side
+  repository allowlist would be a path-only follow-up, since the route parses
+  `owner/repo` before any vault call.
 
   Rollout and status: deploy the edge first. An edge before `gateway-client/1.5`
   answers the ticket request `unknown_method` (the helper's "too old" line), and
   an edge without the route negotiates no push ALPN (the relay's 502 "too old").
-  A restart of the edge or relay drops its tickets or in-flight pushes; nothing
-  is persisted. Neither the packaged-Bun gate series
+  An edge from before Task-1567 refuses every fetch target as `not-push` 403
+  with its old text "This route serves git push to github.com only.", so the
+  edge deploys before any namespace block or route URL; rolling the edge back
+  gives those fetches the same 403. A relay from before Task-1567 still tunnels
+  fetches and only shows the upload-pack POST as `/github-git/other`. The vault
+  is unchanged; one before 1.4 answers P absent, so no token is used. A restart
+  of the edge or relay drops its tickets or in-flight requests; nothing is
+  persisted. Neither the packaged-Bun gate series
   (`scripts/bun-git-push-check.mjs`, `docs/deployment.md`) nor live acceptance
   against GitHub has passed yet; until they do, the behavior above is the
   contract, not a verified result on the packaged runtime.

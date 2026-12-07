@@ -22,6 +22,7 @@
  * fake.
  */
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import {
   mkdirSync,
   mkdtempSync,
@@ -76,6 +77,37 @@ import {
   WorkerRequestError,
 } from "./workerProtocol/connection.ts";
 import { dialUnixSocket } from "./workerProtocol/unixSocketTransport.ts";
+
+/**
+ * Collision-free random draws. `assertRedacted` bans the JWT prefix `eyJ` in
+ * every answer, and the answers carry the page's own random values: the
+ * connect `state` and the cookie ids, each `randomBytes(32)` as base64url.
+ * About one such value in 6,400 holds `eyJ` by chance (one in 4,592 draws
+ * when measured), which failed G4e once. So here a draw whose base64 form
+ * holds it is drawn again. The ban itself is unchanged, and a JWT is never a
+ * `randomBytes` draw.
+ */
+const draws = vi.hoisted(() => ({ redrawn: 0 }));
+vi.mock("node:crypto", async (importOriginal) => {
+  const crypto = await importOriginal<typeof import("node:crypto")>();
+  const banned = (bytes: Buffer) =>
+    bytes.toString("base64url").includes("eyJ") ||
+    bytes.toString("base64").includes("eyJ");
+  const randomBytes = ((size: number, callback?: unknown) => {
+    if (callback !== undefined)
+      return (crypto.randomBytes as (...args: unknown[]) => unknown)(
+        size,
+        callback,
+      );
+    let bytes = crypto.randomBytes(size);
+    while (banned(bytes)) {
+      draws.redrawn += 1;
+      bytes = crypto.randomBytes(size);
+    }
+    return bytes;
+  }) as typeof crypto.randomBytes;
+  return { ...crypto, default: { ...crypto, randomBytes }, randomBytes };
+});
 
 const EDGE_ISSUER = "https://issuer.test";
 const CALLBACK = `${PUBLIC_ORIGIN}/auth/github/callback`;
@@ -1094,4 +1126,15 @@ test("G9. a stopped vault: quit=1 with the vault_unavailable line within the dea
     refused("vault_unavailable"),
   );
   assert.ok(Date.now() - started < 30_000);
+});
+
+test("the fixture's random draws never hold the banned `eyJ`, and the guard is live", () => {
+  const before = draws.redrawn;
+  // About 32 expected redraws: none at all would mean the guard is not live.
+  for (let i = 0; i < 200_000; i++) {
+    const bytes = randomBytes(32);
+    assert.ok(!bytes.toString("base64url").includes("eyJ"));
+    assert.ok(!bytes.toString("base64").includes("eyJ"));
+  }
+  assert.ok(draws.redrawn > before, "no draw was redrawn");
 });

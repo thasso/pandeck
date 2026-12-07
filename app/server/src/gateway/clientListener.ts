@@ -1505,6 +1505,11 @@ export async function startClientListener(
   };
   const pushRoute = createGitPushRoute({
     vault: deps.vault,
+    // Task-1567: the route's credential work shares `git.credential`'s
+    // per-client gate, and the PAT is a candidate only with the switch on.
+    gitCredentials,
+    githubPersonalTokens,
+    githubApiEndpoint: deps.githubApiEndpoint,
     tickets: pushTickets,
     admit: (socket) => {
       const { client, admitted, registryUnavailable } = modelAdmission(socket);

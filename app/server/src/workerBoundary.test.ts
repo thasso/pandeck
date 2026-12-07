@@ -580,6 +580,9 @@ const GATEWAY_EDGE = [
   "gitCredential",
   // `github.api`'s allowlist and forwarder (Task-1448).
   "githubApi",
+  // Rule C′: whether the App covers a repository, asked with the user's
+  // token (Task-1567).
+  "githubCoverage",
   // The user's GitHub view, for the push route and `github.api` (Task-1448).
   "githubUserToken",
   // The user's GitHub personal access token: shape, record, `GET /user`
@@ -590,6 +593,8 @@ const GATEWAY_EDGE = [
   // Its import-free head and framing parsers, and its raw handler.
   "gitPushFraming",
   "gitPushRoute",
+  // Rule G: the git route's per-request credential (Task-1567).
+  "gitRouteCredential",
   "leases",
   "logins",
   // Machine pools: a client's harness sessions pinned to accounts (Task-1424).

@@ -22,7 +22,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import tls from "node:tls";
-import { afterAll, afterEach, beforeAll, test } from "vitest";
+import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
 import { RELAY_RID } from "../gateway/relayDedup.ts";
 import { edgeTlsFor, issueClientCertificate } from "../gateway/x509.ts";
 import {
@@ -44,6 +44,30 @@ import type {
   ObservationBatch,
 } from "./observations.ts";
 import { startRelay, type RelayOptions, type RunningRelay } from "./relay.ts";
+
+/**
+ * Task-1567 V6(2): a relay older than the route's upload-pack targets knew
+ * only these shown paths (`gitPushPath.ts` at 4639178a). The switch puts
+ * that table back for one test; everything else uses today's.
+ */
+const legacyShownPaths = vi.hoisted(() => ({ on: false }));
+vi.mock("./gitPushPath.ts", async (importActual) => {
+  const actual = await importActual<typeof import("./gitPushPath.ts")>();
+  const legacy = (url: string): string | undefined => {
+    if (!url.startsWith(actual.GIT_PUSH_PREFIX)) return undefined;
+    const path = url.split("?")[0]!;
+    if (path.endsWith("/info/refs"))
+      return actual.GIT_PUSH_SHOWN_PATHS.infoRefs;
+    if (path.endsWith("/git-receive-pack"))
+      return actual.GIT_PUSH_SHOWN_PATHS.receivePack;
+    return actual.GIT_PUSH_SHOWN_PATHS.other;
+  };
+  return {
+    ...actual,
+    gitPushShownPath: (url: string) =>
+      legacyShownPaths.on ? legacy(url) : actual.gitPushShownPath(url),
+  };
+});
 
 const CRLF2 = Buffer.from("\r\n\r\n");
 const RECEIVE = "/github-git/o/r.git/git-receive-pack";
@@ -963,6 +987,7 @@ test("R-path: pushes are recorded under the edge's fixed shown paths with the ed
     ["GET", INFO, ""],
     ["POST", `${RECEIVE}`, "0000"],
     ["POST", "/github-git/o/r.git/git-upload-pack", "0000"],
+    ["POST", "/github-git/o/r.git/git-upload-archive", "0000"],
   ] as const) {
     const client = await connectRawClient(r.relay.port);
     client.socket.write(
@@ -977,7 +1002,7 @@ test("R-path: pushes are recorded under the edge's fixed shown paths with the ed
     );
     await client.closed;
   }
-  await until(() => r.pushRecords().length === 3);
+  await until(() => r.pushRecords().length === 4);
   assert.deepEqual(
     r
       .pushRecords()
@@ -985,6 +1010,7 @@ test("R-path: pushes are recorded under the edge's fixed shown paths with the ed
     [
       ["GET", "/github-git/info-refs", 401],
       ["POST", "/github-git/receive-pack", 200],
+      ["POST", "/github-git/upload-pack", 200],
       ["POST", "/github-git/other", 200],
     ],
   );
@@ -1420,4 +1446,80 @@ test("R-sniff: a taken port fails startup and leaves nothing listening", async (
   );
   // The first relay still serves.
   assert.equal((await exchange(r.relay, "/v1/models")).status, 201);
+});
+
+// --- Task-1567 V6(2): an old relay's shown paths still tunnel upload-pack ----
+
+test("V6(2) skew: with an old relay's shown paths, upload-pack info/refs and POST still tunnel byte for byte both ways, recorded under info-refs and other", async () => {
+  legacyShownPaths.on = true;
+  try {
+    const r = await rig();
+    const advertisement = Buffer.from(
+      "001e# service=git-upload-pack\n0000" + "0000",
+    );
+    const result = Buffer.from("0008NAK\n");
+    const answers: Buffer[] = [];
+    r.edge.state.onPush = (push) =>
+      void (async () => {
+        const head = await push.head;
+        const get = head.startsWith("GET");
+        if (!get) await push.bodyBytes(4);
+        const body = get ? advertisement : result;
+        const answer = Buffer.concat([
+          Buffer.from(
+            `HTTP/1.1 200 OK\r\ncontent-type: application/x-git-upload-pack-${get ? "advertisement" : "result"}\r\ncontent-length: ${body.length}\r\nconnection: close\r\n\r\n`,
+          ),
+          body,
+        ]);
+        answers.push(answer);
+        push.send(answer);
+        push.end();
+      })();
+    const requests: [string, string, string][] = [
+      ["GET", "/github-git/o/r.git/info/refs?service=git-upload-pack", ""],
+      ["POST", "/github-git/o/r.git/git-upload-pack", "0000"],
+    ];
+    const received: Buffer[] = [];
+    for (const [method, path, body] of requests) {
+      const client = await connectRawClient(r.relay.port);
+      client.socket.write(
+        Buffer.concat([
+          requestHead(
+            method,
+            path,
+            body
+              ? [
+                  `Content-Length: ${body.length}`,
+                  "Content-Type: application/x-git-upload-pack-request",
+                ]
+              : [],
+          ),
+          Buffer.from(body),
+        ]),
+      );
+      await client.closed;
+      received.push(client.received());
+    }
+    assert.equal(r.edge.pushes.length, 2);
+    for (const [n, push] of r.edge.pushes.entries()) {
+      const [method, path, body] = requests[n]!;
+      assert.equal(push.alpn, PUSH_ALPN);
+      assert.ok((await push.head).startsWith(`${method} ${path} HTTP/1.1\r\n`));
+      assert.equal(push.body().toString(), body);
+      assert.equal(sha(received[n]!), sha(answers[n]!), `${method} answer`);
+    }
+    await until(() => r.pushRecords().length === 2);
+    assert.deepEqual(
+      r
+        .pushRecords()
+        .map((record) => [record.method, record.path, record.status]),
+      [
+        ["GET", "/github-git/info-refs", 200],
+        ["POST", "/github-git/other", 200],
+      ],
+    );
+    assert.ok(!JSON.stringify(r.edge.records).includes("o/r"));
+  } finally {
+    legacyShownPaths.on = false;
+  }
 });
