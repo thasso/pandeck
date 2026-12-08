@@ -679,49 +679,7 @@ function commonToolGroups(agentType: AgentType): UnclassifiedToolGroup[] {
       gate: "tempo",
       tools: [...assistantTempoTools, ...assistantTempoExportTools],
     },
-    {
-      id: "google-calendar",
-      label: "Google Calendar",
-      description:
-        "Google Calendar events: agendas, attendees, and Meet conference details.",
-      loading: "deferred",
-      family: "integration",
-      gate: "google",
-      tools: assistantGoogleCalendarTools,
-    },
-    {
-      id: "google-drive",
-      label: "Google Drive",
-      description:
-        "Google Drive: search, read/export document text, and download files or zipped folders.",
-      loading: "deferred",
-      family: "integration",
-      gate: "google",
-      tools: assistantGoogleDriveTools,
-    },
-    {
-      id: "google-gmail",
-      label: "Gmail",
-      description:
-        "Gmail: search email threads, read messages, and prepare approval-gated archives.",
-      loading: "deferred",
-      family: "integration",
-      gate: "google",
-      tools: [
-        ...assistantGoogleGmailTools,
-        ...assistantGoogleGmailArchiveTools,
-      ],
-    },
-    {
-      id: "google-meet",
-      label: "Google Meet",
-      description:
-        "Google Meet conference records, participants, and attendance evidence.",
-      loading: "deferred",
-      family: "integration",
-      gate: "google",
-      tools: assistantGoogleMeetTools,
-    },
+    ...googleToolGroups(),
     // Client mode: Slack runs on the gateway, which lists its tools.
     remoteToolPort()
       ? {
@@ -799,6 +757,78 @@ function commonToolGroups(agentType: AgentType): UnclassifiedToolGroup[] {
       tools: forgejoCiTools,
     },
   ];
+}
+
+/**
+ * Google Workspace's groups. Client mode (Task-1575): the five reads run on
+ * the gateway as `gateway-google`, which replaces the four local groups
+ * exactly as `gateway-github` replaces GitHub's read groups (a local tool of
+ * the same name would drop its remote twin in {@link classifyToolGroups}), so
+ * no agent path reads or refreshes the local Google token. The Gmail archive
+ * and the Drive download are absent there until Task-1576.
+ */
+function googleToolGroups(): UnclassifiedToolGroup[] {
+  return remoteToolPort()
+    ? [
+        {
+          id: "gateway-google",
+          label: "Google Workspace (gateway)",
+          description:
+            "Google Workspace reads through the user's credential gateway with the user's own Google account: Calendar events with Meet details, Drive search and document text, Gmail search and threads, and Meet conference records.",
+          searchHint:
+            "google workspace calendar event agenda meet drive file document doc gmail email mail thread conference record gateway",
+          loading: "deferred",
+          family: "integration",
+          gate: "gatewayGoogle",
+          tools: remoteToolsFor("google"),
+          remote: true,
+        },
+      ]
+    : [
+        {
+          id: "google-calendar",
+          label: "Google Calendar",
+          description:
+            "Google Calendar events: agendas, attendees, and Meet conference details.",
+          loading: "deferred",
+          family: "integration",
+          gate: "google",
+          tools: assistantGoogleCalendarTools,
+        },
+        {
+          id: "google-drive",
+          label: "Google Drive",
+          description:
+            "Google Drive: search, read/export document text, and download files or zipped folders.",
+          loading: "deferred",
+          family: "integration",
+          gate: "google",
+          tools: assistantGoogleDriveTools,
+        },
+        {
+          id: "google-gmail",
+          label: "Gmail",
+          description:
+            "Gmail: search email threads, read messages, and prepare approval-gated archives.",
+          loading: "deferred",
+          family: "integration",
+          gate: "google",
+          tools: [
+            ...assistantGoogleGmailTools,
+            ...assistantGoogleGmailArchiveTools,
+          ],
+        },
+        {
+          id: "google-meet",
+          label: "Google Meet",
+          description:
+            "Google Meet conference records, participants, and attendance evidence.",
+          loading: "deferred",
+          family: "integration",
+          gate: "google",
+          tools: assistantGoogleMeetTools,
+        },
+      ];
 }
 
 /**

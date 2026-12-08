@@ -324,6 +324,7 @@ const defaultSettings: AppSettings = {
     oauthClientConfigured: false,
     refreshTokenConfigured: false,
     gmailArchiveAuthorized: false,
+    credentialStore: "local",
   },
   slack: {
     enabled: false,

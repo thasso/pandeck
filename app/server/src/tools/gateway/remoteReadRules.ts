@@ -21,6 +21,9 @@ export const DISABLED: Record<RemoteProduct, string> = {
   confluence:
     "Confluence tools are disabled. Enable them in Settings → Confluence.",
   github: "GitHub tools are disabled. Enable them in Settings → GitHub.",
+  // The local tools' own text, so both modes say the same.
+  google:
+    "Google Workspace tools are disabled. Enable them in Settings → Google Workspace.",
 };
 
 /** The gateway sent a file this call can't take (`UNEXPECTED_FILE_ANSWER`). */

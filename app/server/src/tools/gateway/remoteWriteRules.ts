@@ -40,6 +40,7 @@ export const DISABLED: Record<RemoteProduct, string> = {
   slack: `Slack tools are disabled. Enable them in Settings → Slack. ${NOTHING_WRITTEN}`,
   confluence: `Confluence tools are disabled. Enable them in Settings → Confluence. ${NOTHING_WRITTEN}`,
   github: `GitHub tools are disabled. Enable them in Settings → GitHub. ${NOTHING_WRITTEN}`,
+  google: `Google Workspace tools are disabled. Enable them in Settings → Google Workspace. ${NOTHING_WRITTEN}`,
 };
 
 /**

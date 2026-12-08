@@ -71,8 +71,10 @@ import { memoryLogLine, startMemoryLog } from "./memoryLog.ts";
 import { assertPromptAssets } from "./promptAssets.ts";
 import { verifyRequiredHostTools } from "./hostTools.ts";
 import { Connection } from "./connection.ts";
-import { getGoogleDriveFileTextPreview } from "./tools/google/googleDriveTools.ts";
-import { getGmailThreadTextPreview } from "./tools/google/googleGmailTools.ts";
+import {
+  handleGooglePreviewRequest,
+  isGooglePreviewPath,
+} from "./googlePreviewHttp.ts";
 import {
   redeemOpenAiResetCredit,
   usageProfileForSession,
@@ -1369,51 +1371,9 @@ async function handleRequest(
     return;
   }
 
-  if (
-    requestUrl.pathname.startsWith("/api/google/drive/file/") &&
-    requestUrl.pathname.endsWith("/preview")
-  ) {
-    try {
-      const fileId = decodeURIComponent(
-        requestUrl.pathname.slice(
-          "/api/google/drive/file/".length,
-          -"/preview".length,
-        ),
-      );
-      const maxChars = Number(
-        requestUrl.searchParams.get("maxChars") ?? 20_000,
-      );
-      const payload = await getGoogleDriveFileTextPreview(fileId, maxChars);
-      res.writeHead(200, corsJsonHeaders(req));
-      res.end(JSON.stringify(payload));
-    } catch (err) {
-      res.writeHead(500, corsJsonHeaders(req));
-      res.end(JSON.stringify({ error: errorText(err) }));
-    }
-    return;
-  }
-
-  if (
-    requestUrl.pathname.startsWith("/api/google/gmail/thread/") &&
-    requestUrl.pathname.endsWith("/preview")
-  ) {
-    try {
-      const threadId = decodeURIComponent(
-        requestUrl.pathname.slice(
-          "/api/google/gmail/thread/".length,
-          -"/preview".length,
-        ),
-      );
-      const maxChars = Number(
-        requestUrl.searchParams.get("maxChars") ?? 30_000,
-      );
-      const payload = await getGmailThreadTextPreview(threadId, maxChars);
-      res.writeHead(200, corsJsonHeaders(req));
-      res.end(JSON.stringify(payload));
-    } catch (err) {
-      res.writeHead(500, corsJsonHeaders(req));
-      res.end(JSON.stringify({ error: errorText(err) }));
-    }
+  // Drive and Gmail text previews; 409 in client mode (googlePreviewHttp.ts).
+  if (isGooglePreviewPath(requestUrl.pathname)) {
+    await handleGooglePreviewRequest(res, requestUrl, corsJsonHeaders(req));
     return;
   }
 

@@ -50,6 +50,7 @@ test("outside client mode an open does not wait", async () => {
   assert.equal(started.integrationGates.gatewayJira, false);
   assert.equal(started.integrationGates.gatewaySlack, false);
   assert.equal(started.integrationGates.gatewayConfluence, false);
+  assert.equal(started.integrationGates.gatewayGoogle, false);
 });
 
 test("an open before the first listing waits for it, and then sees its tools", async () => {

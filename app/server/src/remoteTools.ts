@@ -8,8 +8,8 @@
  *
  * The link lists on every connect, before it publishes the connection, and
  * hands the listing to {@link applyListing}. The `actionKey` prefix names the
- * product, and {@link PRODUCTS} maps `jira`, `slack`, `confluence` and
- * `github` to the Settings toggle that turns their tools on. A name in
+ * product, and {@link PRODUCTS} maps `jira`, `slack`, `confluence`, `github`
+ * and `google` to the Settings toggle that turns their tools on. A name in
  * {@link WRITE_TOOLS} is decided there (Task-1463 P6b): it is accepted only
  * as that row's two-phase write, whose agent tool is the local one behind the
  * local approval card, and is never a read. A name in {@link FILE_TOOLS} is
@@ -27,6 +27,7 @@
 import { getConfluenceSettings } from "./confluenceSettings.ts";
 import { GatewayUnavailableError } from "./gatewayLink.ts";
 import { getGithubSettings } from "./githubSettings.ts";
+import { getGoogleSettings } from "./googleSettings.ts";
 import { notifyIntegrationToolsChanged } from "./integrationToolChanges.ts";
 import { getJiraSettings } from "./jiraSettings.ts";
 import { getSlackRuntimeSettings } from "./slackSettings.ts";
@@ -41,6 +42,7 @@ const PRODUCTS = {
   slack: () => getSlackRuntimeSettings().enabled,
   confluence: () => getConfluenceSettings().enabled,
   github: () => getGithubSettings().enabled,
+  google: () => getGoogleSettings().enabled,
 } as const;
 
 export type RemoteProduct = keyof typeof PRODUCTS;
@@ -71,6 +73,15 @@ const PRODUCT_READS: Partial<Record<RemoteProduct, ReadonlySet<string>>> = {
     "github_list_actions_runs",
     "github_get_actions_run",
     "github_get_actions_job_log",
+  ]),
+  // The five reads (Task-1575). The Gmail archive and the Drive download
+  // stay out until their client half admits them (Task-1576).
+  google: new Set([
+    "google_calendar_list_events",
+    "google_drive_search_files",
+    "google_drive_get_file",
+    "google_gmail_read",
+    "google_meet_list_records",
   ]),
 };
 
