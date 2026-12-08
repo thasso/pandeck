@@ -155,6 +155,20 @@ const FILES: Record<string, Record<string, unknown>> = {
     mimeType: "application/pdf",
     size: "11",
   },
+  // Names the shared plan keeps whole, longer than the on-disk name allows:
+  // 304 UTF-8 bytes, and an emoji across the old 180-unit cut.
+  "bin-cjk": {
+    id: "bin-cjk",
+    name: `${"\u4e2d".repeat(100)}.pdf`,
+    mimeType: "application/pdf",
+    size: "11",
+  },
+  "bin-emoji": {
+    id: "bin-emoji",
+    name: `${"a".repeat(179)}\u{1F600}.pdf`,
+    mimeType: "application/pdf",
+    size: "11",
+  },
   "folder-1": {
     id: "folder-1",
     name: "Reports",
@@ -371,6 +385,18 @@ for (const [label, args, name, bytes] of [
     "an overlong binary name truncated around its extension",
     { fileId: "bin-long-pdf" },
     `${"x".repeat(236)}.pdf`,
+    BIN_BYTES,
+  ],
+  [
+    "a 100-character CJK name",
+    { fileId: "bin-cjk" },
+    `${"\u4e2d".repeat(100)}.pdf`,
+    BIN_BYTES,
+  ],
+  [
+    "179 ASCII characters and an emoji",
+    { fileId: "bin-emoji" },
+    `${"a".repeat(179)}\u{1F600}.pdf`,
     BIN_BYTES,
   ],
 ] as const)
