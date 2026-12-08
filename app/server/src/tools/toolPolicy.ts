@@ -31,6 +31,8 @@ export interface IntegrationToolGates {
   gatewayConfluence: boolean;
   tempo: boolean;
   google: boolean;
+  /** Client mode: the gateway is connected and Google Workspace is turned on. */
+  gatewayGoogle: boolean;
   slack: boolean;
   /** Client mode: the gateway is connected and Slack is turned on. */
   gatewaySlack: boolean;
@@ -55,6 +57,7 @@ export function currentIntegrationToolGates(): IntegrationToolGates {
     gatewayConfluence: remoteToolGate("confluence"),
     tempo: getTempoSettings().enabled,
     google: getGoogleSettings().enabled,
+    gatewayGoogle: remoteToolGate("google"),
     slack: slack.enabled,
     gatewaySlack: remoteToolGate("slack"),
     github: getGithubSettings().enabled,

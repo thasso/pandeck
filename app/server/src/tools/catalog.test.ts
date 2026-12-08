@@ -13,6 +13,7 @@ import {
 import { updateConfluenceSettings } from "../confluenceSettings.ts";
 import { GITHUB_DOWNLOAD_DESCRIPTION } from "../githubDownload.ts";
 import { updateGithubSettings } from "../githubSettings.ts";
+import { updateGoogleSettings } from "../googleSettings.ts";
 import { updateJiraSettings } from "../jiraSettings.ts";
 import { updateSlackSettings } from "../slackSettings.ts";
 import {
@@ -1327,6 +1328,183 @@ describe("client mode: the gateway's GitHub reads (Task-1449)", () => {
     // The watch and ref checks are local: GitHub's own gate keeps them.
     assert.ok(active("assistant").has("github_get_ref_checks"));
     assert.ok(active("assistant").has("github_watch_pull_request_checks"));
+  });
+});
+
+describe("client mode: the gateway's Google reads (Task-1575)", () => {
+  const GOOGLE_READS = [
+    "google_calendar_list_events",
+    "google_drive_search_files",
+    "google_drive_get_file",
+    "google_gmail_read",
+    "google_meet_list_records",
+  ];
+  const LOCAL_GROUPS = [
+    "google-calendar",
+    "google-drive",
+    "google-gmail",
+    "google-meet",
+  ];
+  const listed = (name: string) => ({
+    name,
+    description: `${name} on the gateway.`,
+    inputSchema: { type: "object", properties: {} },
+    effect: "read",
+    actionKey: name.startsWith("google_")
+      ? `google:${name.slice("google_".length)}`
+      : "jira:read",
+  });
+  /** The five plus what stays local until Task-1576, each validly declared. */
+  const LISTING = [
+    ...GOOGLE_READS.map(listed),
+    {
+      ...listed("google_gmail_archive"),
+      effect: "write",
+      actionKey: "google:write",
+      twoPhase: true,
+    },
+    {
+      ...listed("google_drive_download"),
+      file: { limitParam: "maxBytes", defaultBytes: 1024, maxBytes: 2048 },
+    },
+  ];
+  let uninstall: () => void = () => {};
+  afterEach(() => {
+    uninstall();
+    updateGoogleSettings({ enabled: false });
+  });
+
+  const clientMode = (listing: unknown[]) => {
+    uninstall = installRemoteToolPort({
+      callFile: () => Promise.reject(new Error("unused")),
+      uploads: {
+        open: () => Promise.reject(new Error("unused")),
+        put: () => Promise.reject(new Error("unused")),
+        release: () => {},
+      },
+      call: () => Promise.reject(new Error("unused")),
+      prepare: () => Promise.reject(new Error("unused")),
+      apply: () => Promise.reject(new Error("unused")),
+    });
+    applyListing(acceptRemoteTools(listing));
+  };
+  const active = (agentType: AgentType) => {
+    const tools = agentToolsFor(agentType);
+    return integrationGatedActiveToolNames(
+      agentType,
+      tools,
+      new Set(tools.map((tool) => tool.name)),
+    );
+  };
+
+  test("gateway-google replaces the four local groups and holds exactly the five reads", () => {
+    const local = new Map(
+      PERSONAS.map((p) => [
+        p,
+        toolGroupsFor(p).map((g) => [
+          g.id,
+          g.loading,
+          g.gate,
+          g.tools.map((t) => t.name),
+        ]),
+      ]),
+    );
+    // Server mode: the four local groups, no gateway group.
+    for (const persona of PERSONAS) {
+      const groups = toolGroupsFor(persona);
+      assert.deepEqual(
+        groups
+          .filter((g) => g.id.startsWith("google-"))
+          .map((g) => [g.id, g.loading, g.gate]),
+        LOCAL_GROUPS.map((id) => [id, "deferred", "google"]),
+        persona,
+      );
+      assert.equal(
+        groups.find((g) => g.id === "gateway-google"),
+        undefined,
+        persona,
+      );
+    }
+    clientMode(LISTING);
+    for (const persona of PERSONAS) {
+      const groups = toolGroupsFor(persona);
+      for (const id of LOCAL_GROUPS)
+        assert.equal(
+          groups.find((g) => g.id === id),
+          undefined,
+          `${persona} ${id}`,
+        );
+      const group = groups.find((g) => g.id === "gateway-google");
+      assert.ok(group, persona);
+      assert.equal(group.label, "Google Workspace (gateway)");
+      assert.equal(group.loading, "deferred");
+      assert.equal(group.family, "integration");
+      assert.equal(group.gate, "gatewayGoogle");
+      for (const word of ["Calendar", "Drive", "Gmail", "Meet", "gateway"])
+        assert.ok(group.description.includes(word), word);
+      for (const word of ["calendar", "drive", "gmail", "meet", "gateway"])
+        assert.ok(group.searchHint?.includes(word), word);
+      assert.deepEqual(
+        group.tools.map((t) => [t.name, t.sideEffects, t.description]),
+        GOOGLE_READS.map((name) => [name, "none", `${name} on the gateway.`]),
+      );
+      const names = agentToolsFor(persona).map((t) => t.name);
+      for (const name of GOOGLE_READS)
+        assert.equal(names.filter((n) => n === name).length, 1, name);
+      // No archive or download in client mode until Task-1576.
+      assert.ok(!names.includes("google_gmail_archive"), persona);
+      assert.ok(!names.includes("google_drive_download"), persona);
+      // Plan keeps the reads.
+      const plan = modeGatedActiveToolNames(
+        "plan",
+        agentToolsFor(persona),
+        new Set(names),
+      );
+      for (const name of GOOGLE_READS) assert.ok(plan.has(name), name);
+    }
+    uninstall();
+    // Outside client mode the groups and their tools are as before.
+    for (const persona of PERSONAS)
+      assert.deepEqual(
+        toolGroupsFor(persona).map((g) => [
+          g.id,
+          g.loading,
+          g.gate,
+          g.tools.map((t) => t.name),
+        ]),
+        local.get(persona),
+      );
+  });
+
+  test("connection and the Google toggle gate the group; the Jira toggle does not", async () => {
+    clientMode([...LISTING, listed("jira_get_issue")]);
+    await updateJiraSettings({ enabled: true });
+    updateGoogleSettings({ enabled: false });
+    for (const name of GOOGLE_READS)
+      assert.ok(!active("assistant").has(name), name);
+    assert.ok(active("assistant").has("jira_get_issue"));
+
+    updateGoogleSettings({ enabled: true });
+    await updateJiraSettings({ enabled: false });
+    for (const name of GOOGLE_READS)
+      assert.ok(active("assistant").has(name), name);
+    assert.ok(!active("assistant").has("jira_get_issue"));
+
+    markDisconnected();
+    for (const name of GOOGLE_READS)
+      assert.ok(!active("assistant").has(name), name);
+  });
+
+  test("server mode: the local groups keep Google's own gate", () => {
+    updateGoogleSettings({ enabled: false });
+    assert.ok(!active("assistant").has("google_gmail_archive"));
+    updateGoogleSettings({ enabled: true });
+    for (const name of [
+      ...GOOGLE_READS,
+      "google_gmail_archive",
+      "google_drive_download",
+    ])
+      assert.ok(active("assistant").has(name), name);
   });
 });
 

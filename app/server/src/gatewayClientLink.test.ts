@@ -838,6 +838,98 @@ test("a gateway tool call: the edge's answer, a caller's cancel, and the 40 s bo
   );
 });
 
+test("Google Calendar and Meet reads use the extended deadline, with ordinary reads unchanged", async () => {
+  const calls: { name: string; signal: AbortSignal; answer: () => void }[] = [];
+  const names = [
+    "google_calendar_list_events",
+    "google_meet_list_records",
+    "jira_stub_read",
+  ];
+  const edge = await stubEdge({
+    [CLIENT_METHODS.toolsList]: () =>
+      Promise.resolve(
+        encodeClientMessage({
+          tools: names.map((name) => ({ ...STUB_TOOL, name })),
+        }),
+      ),
+    [CLIENT_METHODS.toolsCall]: (payload, signal) =>
+      new Promise((resolve) => {
+        const name = (payload.json as { name: string }).name;
+        calls.push({
+          name,
+          signal,
+          answer: () =>
+            resolve(encodeClientMessage({ ok: true, text: `answer:${name}` })),
+        });
+        signal.addEventListener("abort", () =>
+          resolve(encodeClientMessage({ ok: true, text: "late" })),
+        );
+      }),
+  });
+  const link = linkTo(edge.socketPath);
+  assert.equal(await link.ready, true);
+  const port = remoteTools.remoteToolPort()!;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  open.push({ close: () => vi.useRealTimers() });
+
+  for (const name of names.slice(0, 2)) {
+    const result = port.call(name, {}, new AbortController().signal);
+    while (calls.length < names.indexOf(name) + 1)
+      await new Promise((resolve) => setImmediate(resolve));
+    let settled = false;
+    void result.then(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(40_000);
+    assert.equal(settled, false, `${name} must survive the old 40 s bound`);
+    calls.at(-1)!.answer();
+    assert.deepEqual(await result, { ok: true, text: `answer:${name}` });
+  }
+
+  const timed = port.call(
+    "google_calendar_list_events",
+    {},
+    new AbortController().signal,
+  );
+  while (calls.length < 3)
+    await new Promise((resolve) => setImmediate(resolve));
+  let timedSettled = false;
+  void timed.then(() => (timedSettled = true));
+  await vi.advanceTimersByTimeAsync(129_999);
+  assert.equal(timedSettled, false);
+  await vi.advanceTimersByTimeAsync(1);
+  assert.deepEqual(await timed, { ok: false, code: "timeout", message: "" });
+  assert.equal(calls[2]!.signal.aborted, true);
+  calls[2]!.answer();
+  await Promise.resolve();
+  assert.equal(timedSettled, true);
+  assert.equal(remoteTools.remoteToolsConnected(), true);
+
+  const ordinary = port.call(
+    "jira_stub_read",
+    {},
+    new AbortController().signal,
+  );
+  while (calls.length < 4)
+    await new Promise((resolve) => setImmediate(resolve));
+  await vi.advanceTimersByTimeAsync(39_999);
+  assert.equal(calls[3]!.signal.aborted, false);
+  await vi.advanceTimersByTimeAsync(1);
+  assert.deepEqual(await ordinary, { ok: false, code: "timeout", message: "" });
+  assert.equal(calls[3]!.signal.aborted, true);
+
+  const caller = new AbortController();
+  const cancelled = port.call("google_meet_list_records", {}, caller.signal);
+  while (calls.length < 5)
+    await new Promise((resolve) => setImmediate(resolve));
+  caller.abort();
+  assert.deepEqual(await cancelled, {
+    ok: false,
+    code: "cancelled",
+    message: "",
+  });
+  while (!calls[4]!.signal.aborted)
+    await new Promise((resolve) => setImmediate(resolve));
+});
+
 test("a malformed listing fails that connect: its dial ends and the redial publishes", async () => {
   let lists = 0;
   const edge = await stubEdge({

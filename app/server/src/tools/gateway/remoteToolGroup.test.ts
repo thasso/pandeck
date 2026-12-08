@@ -1,17 +1,26 @@
 /**
  * The gateway tools (Task-1398, Slack Task-1455, Confluence Task-1439, GitHub
- * Task-1449): a call reaches the port
+ * Task-1449, Google Task-1575): a call reaches the port
  * only while the gateway is connected, the tool's product is on and the
  * latest listing still offers the tool as a read tool; answers and refusals become fixed text, except the
  * gateway's own `tool_error` and `invalid_params` texts.
  */
 import assert from "node:assert/strict";
-import { afterEach, beforeEach, test } from "vitest";
+import { afterEach, beforeEach, test, vi } from "vitest";
+
+// A configured OAuth client, so a local Google path would refresh the stale
+// token and the oracle would see it (`test/googleUseOracle.ts`).
+vi.mock("../../config.ts", async (importActual) => ({
+  ...(await importActual<typeof import("../../config.ts")>()),
+  GOOGLE_OAUTH_CLIENT_ID: "test-client",
+  GOOGLE_OAUTH_CLIENT_SECRET: "test-client-value",
+}));
 import {
   getConfluenceToolConfig,
   updateConfluenceSettings,
 } from "../../confluenceSettings.ts";
 import { updateGithubSettings } from "../../githubSettings.ts";
+import { updateGoogleSettings } from "../../googleSettings.ts";
 import { updateJiraSettings } from "../../jiraSettings.ts";
 import type { ToolCallContext } from "../../mcp/tool.ts";
 import { updateSlackSettings } from "../../slackSettings.ts";
@@ -23,6 +32,12 @@ import {
   markDisconnected,
   type RemoteToolAnswer,
 } from "../../remoteTools.ts";
+import {
+  assertNoLocalGoogleUse,
+  clearGoogleCredential,
+  observeGoogleUse,
+  seedStaleGoogleCredential,
+} from "../../test/googleUseOracle.ts";
 import { remoteToolsFor } from "./remoteToolGroup.ts";
 
 const listed = (overrides: Record<string, unknown> = {}) => ({
@@ -311,5 +326,77 @@ test("a GitHub read follows the GitHub toggle, not Jira's, with its own disabled
     ]);
   } finally {
     updateGithubSettings({ enabled: false });
+  }
+});
+
+test("a Google read passes its arguments and the edge's text through, with the local disabled text, and uses no local Google credential (Task-1575 AC3, AC6)", async () => {
+  const read = listed({
+    name: "google_drive_get_file",
+    description: "google_drive_get_file.",
+    actionKey: "google:drive_get_file",
+  });
+  applyListing(acceptRemoteTools([listed(), read]));
+  assert.deepEqual(
+    remoteToolsFor("google").map((t) => [t.name, t.sideEffects]),
+    [["google_drive_get_file", "none"]],
+  );
+  const tool = remoteToolsFor("google")[0]!;
+  // An old local credential, Google on: any local use would show.
+  seedStaleGoogleCredential();
+  const edgeText =
+    '{"file":{"id":"x"},"text":"t1574 fixture line","timeZone":"Europe/Berlin"}\n';
+  try {
+    await updateJiraSettings({ enabled: false });
+    answer = () => Promise.resolve({ ok: true, text: edgeText });
+    const signal = new AbortController().signal;
+    const ok = await observeGoogleUse(() =>
+      tool.execute({ fileId: "x", maxChars: 2000 }, ctx(signal)),
+    );
+    assertNoLocalGoogleUse(ok);
+    assert.deepEqual(ok.requests, []);
+    assert.ok(ok.outcome.ok);
+    assert.deepEqual(ok.outcome.value, {
+      content: [{ type: "text", text: edgeText }],
+    });
+    assert.deepEqual(calls, [
+      {
+        name: "google_drive_get_file",
+        args: { fileId: "x", maxChars: 2000 },
+        signal,
+      },
+    ]);
+
+    // The edge's own failure text reaches the agent unchanged.
+    answer = () =>
+      Promise.resolve({
+        ok: false,
+        code: "tool_error",
+        message: "Google found no such item, or this user cannot read it.",
+      });
+    const failed = await observeGoogleUse(() =>
+      tool.execute({ fileId: "t1575-no-such-file" }, ctx()),
+    );
+    assertNoLocalGoogleUse(failed);
+    assert.equal(failed.outcome.ok, false);
+    assert.equal(
+      (failed.outcome as { error: Error }).error.message,
+      "Google found no such item, or this user cannot read it.",
+    );
+
+    // Google off: the local tools' text, before any port call.
+    calls = [];
+    updateGoogleSettings({ enabled: false });
+    const off = await observeGoogleUse(() =>
+      tool.execute({ fileId: "x" }, ctx()),
+    );
+    assertNoLocalGoogleUse(off);
+    assert.equal(off.outcome.ok, false);
+    assert.equal(
+      (off.outcome as { error: Error }).error.message,
+      "Google Workspace tools are disabled. Enable them in Settings → Google Workspace.",
+    );
+    assert.equal(calls.length, 0);
+  } finally {
+    clearGoogleCredential();
   }
 });

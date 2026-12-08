@@ -14,6 +14,7 @@ import {
 } from "./config.ts";
 import { errorText } from "./errors.ts";
 import { createPrivateJsonFile } from "./privateJsonFile.ts";
+import { remoteIntegrationPort } from "./remoteIntegrations.ts";
 
 const GOOGLE_SETTINGS_PATH = join(DATA_DIR, "settings", "google.json");
 const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -162,6 +163,8 @@ function publicSettings(
     oauthClientConfigured: oauthClient.configured,
     refreshTokenConfigured: Boolean(settings.refreshToken),
     gmailArchiveAuthorized: settings.grantedScopes.includes(GMAIL_MODIFY_SCOPE),
+    // Client mode (Task-1575): the agents' Google tools run on the gateway.
+    credentialStore: remoteIntegrationPort() ? "gateway" : "local",
   };
 }
 
@@ -302,6 +305,20 @@ export async function handleGoogleOAuthCallback(
 }
 
 export async function testGoogleSettings(): Promise<GoogleConnectionStatus> {
+  // Client mode (Task-1575): the gateway holds the Google connection, so this
+  // reads only `enabled`, calls no Google, and leaves a stored local token
+  // unread, unrefreshed and unwritten.
+  if (remoteIntegrationPort()) {
+    const checkedAt = Date.now();
+    return readPrivate().enabled
+      ? {
+          ok: true,
+          checkedAt,
+          message:
+            "Google tools are on. They run on your credential gateway; this machine does not check the Google connection.",
+        }
+      : { ok: false, checkedAt, message: "Google is disabled." };
+  }
   const settings = readPrivate();
   const checkedAt = Date.now();
   const details: GoogleConnectionStatus = {

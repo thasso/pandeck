@@ -748,6 +748,12 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "google",
     "Gmail archiving authorized",
   ),
+  readonly(
+    "google.credentialStore",
+    "google",
+    "Credential store",
+    "This server, or the credential gateway in client mode.",
+  ),
   setting("slack.enabled", "slack", "Slack", BOOLEAN),
   secret(
     "slack.userToken",

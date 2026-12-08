@@ -142,6 +142,8 @@ export const RENDERED_SETTING_PATHS: readonly string[] = [
   "google.accountEmail",
   "google.oauthClientConfigured",
   "google.gmailArchiveAuthorized",
+  // Client mode renders the gateway panel instead of the local sign-in.
+  "google.credentialStore",
   // slack
   "slack.enabled",
   "slack.connection",

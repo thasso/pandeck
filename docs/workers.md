@@ -2355,60 +2355,74 @@ path above.
   and startup gate still apply before the client link starts
   (`docs/credential-distribution.md`).
 - **Gateway tools** (Task-1398, Slack Task-1455, Confluence Task-1439, GitHub
-  Task-1449, `remoteTools.ts`, `tools/gateway/remoteToolGroup.ts`). On every
-  connect the link calls `tools.list` after `accounts.list` and the first
-  reconcile, and publishes the connection and resolves `ready` only after it
-  applied that listing, never for a closing link or a dial that ended meanwhile.
-  An edge without tools (`tools_unavailable` or an unknown method) counts as an
-  empty listing. Pandeck accepts at most 64 entries, each a read tool
-  (`effect: "read"`) whose `actionKey` prefix names a mapped product, within the
-  bounds the edge's `gatewayTools/tools.test.ts` checks (name, 1,024-character
-  description, 4,096-character object schema), a write named in `WRITE_TOOLS` or
-  a file tool named in `FILE_TOOLS` (both below); a name listed twice is
-  dropped, and so is any other entry that carries a `file` key. One table in
-  `remoteTools.ts` maps the products, `jira`, `slack`, `confluence` and
-  `github`, each to its Settings toggle (`jira.enabled`, `slack.enabled`,
-  `confluence.enabled`, `github.enabled`); any other prefix is dropped. A
-  product with a read-name list (`PRODUCT_READS`) accepts only those names:
-  Confluence accepts `confluence_search`, `confluence_get_page` and
-  `confluence_lookup` as reads, and GitHub the edge's eleven one-shot reads
+  Task-1449, Google Task-1575, `remoteTools.ts`,
+  `tools/gateway/remoteToolGroup.ts`). On every connect the link calls
+  `tools.list` after `accounts.list` and the first reconcile, and publishes the
+  connection and resolves `ready` only after it applied that listing, never for
+  a closing link or a dial that ended meanwhile. An edge without tools
+  (`tools_unavailable` or an unknown method) counts as an empty listing. Pandeck
+  accepts at most 64 entries, each a read tool (`effect: "read"`) whose
+  `actionKey` prefix names a mapped product, within the bounds the edge's
+  `gatewayTools/tools.test.ts` checks (name, 1,024-character description,
+  4,096-character object schema), a write named in `WRITE_TOOLS` or a file tool
+  named in `FILE_TOOLS` (both below); a name listed twice is dropped, and so is
+  any other entry that carries a `file` key. One table in `remoteTools.ts` maps
+  the products, `jira`, `slack`, `confluence`, `github` and `google`, each to
+  its Settings toggle (`jira.enabled`, `slack.enabled`, `confluence.enabled`,
+  `github.enabled`, `google.enabled`); any other prefix is dropped. A product
+  with a read-name list (`PRODUCT_READS`) accepts only those names: Confluence
+  accepts `confluence_search`, `confluence_get_page` and `confluence_lookup` as
+  reads, and GitHub the edge's eleven one-shot reads
   (`github_list_repositories`, `github_search_repositories`,
   `github_search_code`, `github_get_content`, `github_search_issues`,
   `github_get_issue`, `github_get_pull_request`, `github_org_activity`,
   `github_list_actions_runs`, `github_get_actions_run`,
-  `github_get_actions_job_log`), so any later tool of theirs, notifications
-  included, stays out until a change admits it. Jira and Slack have no list.
-  Every name accepted in a boot stays in the catalog for that boot. Each product
-  has a deferred catalog group that replaces its local group: `gateway-jira`
-  replaces `jira` and is gated by `gatewayJira` (connected and Settings → Jira
-  enabled); `gateway-slack` replaces `slack` and is gated by `gatewaySlack`
-  (connected and Settings → Slack enabled); `gateway-confluence` replaces
-  `confluence` and is gated by `gatewayConfluence` (connected and Settings →
-  Confluence enabled, independent of Jira's toggle); `gateway-github` replaces
-  the four local read groups `github-repositories`, `github-code`,
-  `github-collaboration` and `github-activity` and is gated by `gatewayGithub`
-  (connected and Settings → GitHub enabled; no PAT needed). In client mode
-  `github-ci` keeps only `github_watch_pull_request_checks` and
-  `github_get_ref_checks`, which run here, on `github.api` for a covered
-  repository ("GitHub API forwarding"); `github_list_notifications` is not
-  offered (D3). `gateway-github` also holds the file tool `github_download_file`
-  (below); in server mode its local twin sits in `github-code`. A private
-  repository outside the GitHub App's selection is reached by these tools only
-  through the user's personal access token on the gateway ("Tools on the edge",
-  Task-1566); git for it goes through the edge's git route with that token
-  (Task-1567, "Git route: credential"). A connect, a lost connection and a
-  product's toggle reach live sessions as `tools/list_changed` and pi's gate
-  command. The read tools are `sideEffects: "none"`, so Plan keeps them, and a
-  remote name equal to another tool of the persona is left out. Before every
-  call the tool checks the connection, its product's toggle and that the latest
-  listing still offers it, with no gateway call otherwise; then `tools.call`
-  goes out on the link's connection, bounded at 40 s by a cancel (the request
-  stays until the edge answers or the connection ends; that late answer is
-  dropped). Only the edge's `tool_error` and `invalid_params` texts reach the
-  agent; every other failure is Pandeck's fixed text. A pi open (new, existing,
-  fork or staged replacement) waits up to 10 s for the boot's first listing and
-  is otherwise refused with the gateway-unavailable text, so its up-front tool
-  registration holds the gateway's tools.
+  `github_get_actions_job_log`), and Google the edge's five reads
+  (`google_calendar_list_events`, `google_drive_search_files`,
+  `google_drive_get_file`, `google_gmail_read`, `google_meet_list_records`), so
+  any later tool of theirs, notifications included, stays out until a change
+  admits it. `google_gmail_archive` and `google_drive_download` are not admitted
+  until Task-1576: the archive is no `WRITE_TOOLS` entry and the download no
+  `FILE_TOOLS` entry. Jira and Slack have no list. Every name accepted in a boot
+  stays in the catalog for that boot. Each product has a deferred catalog group
+  that replaces its local group: `gateway-jira` replaces `jira` and is gated by
+  `gatewayJira` (connected and Settings → Jira enabled); `gateway-slack`
+  replaces `slack` and is gated by `gatewaySlack` (connected and Settings →
+  Slack enabled); `gateway-confluence` replaces `confluence` and is gated by
+  `gatewayConfluence` (connected and Settings → Confluence enabled, independent
+  of Jira's toggle); `gateway-github` replaces the four local read groups
+  `github-repositories`, `github-code`, `github-collaboration` and
+  `github-activity` and is gated by `gatewayGithub` (connected and Settings →
+  GitHub enabled; no PAT needed); `gateway-google` replaces the four local
+  groups `google-calendar`, `google-drive`, `google-gmail` and `google-meet` and
+  is gated by `gatewayGoogle` (connected and Settings → Google Workspace
+  enabled; no local Google token needed or read). Its results show as generic
+  tool output, without the local Google cards, since the edge's schemas have no
+  `render`. In client mode `github-ci` keeps only
+  `github_watch_pull_request_checks` and `github_get_ref_checks`, which run
+  here, on `github.api` for a covered repository ("GitHub API forwarding");
+  `github_list_notifications` is not offered (D3). `gateway-github` also holds
+  the file tool `github_download_file` (below); in server mode its local twin
+  sits in `github-code`. A private repository outside the GitHub App's selection
+  is reached by these tools only through the user's personal access token on the
+  gateway ("Tools on the edge", Task-1566); git for it goes through the edge's
+  git route with that token (Task-1567, "Git route: credential"). A connect, a
+  lost connection and a product's toggle reach live sessions as
+  `tools/list_changed` and pi's gate command. The read tools are
+  `sideEffects: "none"`, so Plan keeps them, and a remote name equal to another
+  tool of the persona is left out. Before every call the tool checks the
+  connection, its product's toggle and that the latest listing still offers it,
+  with no gateway call otherwise; then `tools.call` goes out on the link's
+  connection, bounded at 40 s by a cancel (the request stays until the edge
+  answers or the connection ends; that late answer is dropped), except
+  `google_calendar_list_events` and `google_meet_list_records`, bounded at 130 s
+  to outlast the edge's 120 s Calendar and Meet deadlines. Both bounds preserve
+  caller cancellation and drop late answers. Only the edge's `tool_error` and
+  `invalid_params` texts reach the agent; every other failure is Pandeck's fixed
+  text. A pi open (new, existing, fork or staged replacement) waits up to 10 s
+  for the boot's first listing and is otherwise refused with the
+  gateway-unavailable text, so its up-front tool registration holds the
+  gateway's tools.
 - **Gateway writes** (Task-1463 P6b, `WRITE_TOOLS` in `remoteTools.ts`,
   `tools/gateway/remoteWrites.ts`, `tools/gateway/remoteApply.ts`).
   `jira_mutate_issue` and `confluence_mutate_page`, listed by the edge as
@@ -2538,9 +2552,11 @@ path above.
     MB/s. A write that succeeded then fails its card as may have written
     (`docs/approvals.md` "Gateway-prepared cards"). Nothing is lost or written
     twice. Check the site before asking again.
-  - Reads and prepares have 40 s (`TOOL_CALL_MS`). At 1.7 MB/s they are late
-    behind a download above about 65 MiB, and behind a 100 MiB download on any
-    link below about 2.6 MB/s. Retry a read that timed out.
+  - Ordinary reads and prepares have 40 s (`TOOL_CALL_MS`); Google Calendar and
+    Meet reads have 130 s (`GOOGLE_READ_CALL_MS`) to exceed the edge's 120 s
+    deadline. At 1.7 MB/s ordinary reads and prepares are late behind a download
+    above about 65 MiB, and behind a 100 MiB download on any link below about
+    2.6 MB/s. Retry a read that timed out.
   - Each figure holds for a call sent as the file starts out. A call that had
     already run t seconds is late once the file takes longer than its limit
     minus t. The edge lets a read run up to 30 s and an apply up to 45 s. A file
@@ -2561,25 +2577,29 @@ path above.
   first listing. The follow-up, named and not built: "pi late registration or
   reopen on listing change". A changed schema of a known name reaches pi at its
   next open too; the edge checks arguments either way. Only Jira, Slack,
-  Confluence and GitHub are mapped: a gateway tool of another product needs a
-  Pandeck change (table row, disabled text, gate and catalog group) before it
-  appears. Confluence offers its three reads, `confluence_download_attachment`
-  and `confluence_mutate_page`, which the edge lists ("Tools on the edge").
-  Settings → Confluence answers `credentialStore: "gateway"` and
-  `credentialsAvailable` from the gateway's last Atlassian status (stored, not
-  verified); its connection test makes no call and points to Settings → Jira,
-  which tests the shared Atlassian connection. `slack_file_read` is not offered
-  in client mode until the edge runs it with its own adapter. Settings → Slack
-  shows no gateway Slack connection status (Task-1464); a Slack tool called
-  without a Slack connection on the gateway answers the edge's fixed text, which
-  says to connect it on the gateway's page. Pandeck's local Jira and Confluence
-  tools are not offered in client mode; their gateway groups replace them. The
-  edge lists its file tools, and sends file answers, to every
-  `gateway-client/1.x` peer whatever version it announced: a peer before 1.2
-  sees `confluence_download_attachment` and `github_download_file` but cannot
-  take their answers. A Pandeck from before P7a drops the entry at admission (it
-  is not a mapped read), so only other pre-1.2 clients see a tool they cannot
-  use.
+  Confluence, GitHub and Google are mapped: a gateway tool of another product
+  needs a Pandeck change (table row, disabled text, gate and catalog group)
+  before it appears. Confluence offers its three reads,
+  `confluence_download_attachment` and `confluence_mutate_page`, which the edge
+  lists ("Tools on the edge"). Settings → Confluence answers
+  `credentialStore: "gateway"` and `credentialsAvailable` from the gateway's
+  last Atlassian status (stored, not verified); its connection test makes no
+  call and points to Settings → Jira, which tests the shared Atlassian
+  connection. `slack_file_read` is not offered in client mode until the edge
+  runs it with its own adapter. Settings → Slack shows no gateway Slack
+  connection status (Task-1464); a Slack tool called without a Slack connection
+  on the gateway answers the edge's fixed text, which says to connect it on the
+  gateway's page. Settings → Google Workspace shows no gateway Google connection
+  status either, and a Google read without a Google connection on the gateway
+  answers the edge's fixed text. Gmail archive, Drive download and the Drive and
+  Gmail previews are not offered in client mode until Task-1576 and Task-1577.
+  Pandeck's local Jira, Confluence and Google tools are not offered in client
+  mode; their gateway groups replace them. The edge lists its file tools, and
+  sends file answers, to every `gateway-client/1.x` peer whatever version it
+  announced: a peer before 1.2 sees `confluence_download_attachment` and
+  `github_download_file` but cannot take their answers. A Pandeck from before
+  P7a drops the entry at admission (it is not a mapped read), so only other
+  pre-1.2 clients see a tool they cannot use.
 - **Local live test.**
   `pnpm --filter @assistant/server gateway:dev --state-dir <dir>`
   (`gatewayDevMain.ts`) runs the edge's composition (`gatewayEdge.ts`) with the
@@ -3654,8 +3674,8 @@ below), and one Jira write tool, `jira_mutate_issue` (Task-1463).
   `google view <tool> client <clientId> expires <YYYY-MM-DDTHH:MM:SSZ>` (the
   view's `expiresAt`, UTC, to the second), then the call's usual
   `tool <name> client <clientId> ok|<code> <ms>ms` line. Neither holds the
-  token, email, scope, zone or input. Client mode does not offer the five:
-  `google` is no remote product, so Pandeck drops them from the edge's listing.
+  token, email, scope, zone or input. Pandeck in client mode offers the five as
+  the `google` product's `gateway-google` group ("Gateway tools", Task-1575).
 
 - **`/mcp`** on the model port, reached by a harness through the box's relay at
   `http://127.0.0.1:<relay port>/mcp`: stateless Streamable HTTP with JSON

@@ -2,7 +2,8 @@
  * Client mode's gateway tool set (Task-1398): what a listing may add, the
  * per-boot state the catalog's remote group and the gate read, and the pi
  * open's wait for the first listing. Confluence (Task-1439 P3) accepts only
- * its three reads, GitHub (Task-1449) only its eleven.
+ * its three reads, GitHub (Task-1449) only its eleven, Google (Task-1575)
+ * only its five.
  */
 import assert from "node:assert/strict";
 import { afterEach, test, vi } from "vitest";
@@ -12,6 +13,7 @@ import {
 } from "./confluenceDownload.ts";
 import { updateConfluenceSettings } from "./confluenceSettings.ts";
 import { updateGithubSettings } from "./githubSettings.ts";
+import { updateGoogleSettings } from "./googleSettings.ts";
 import { GatewayUnavailableError } from "./gatewayLink.ts";
 import { fixtureFileTool } from "./gatewayTools/fileFixtureTool.ts";
 import { createToolHost } from "./gatewayTools/host.ts";
@@ -921,50 +923,93 @@ test("the test-only file tool is never admitted, under its own key or a mapped p
     );
 });
 
-test("the edge's five Google reads are not admitted in client mode: no remote tool, no change to what a listing adds (Task-1574 AC9)", () => {
-  const listed = createEdgeTools({ log: () => {} }).host.list();
-  const google = listed.filter((t) => t.name.startsWith("google_"));
-  assert.deepEqual(
-    google.map((t) => t.name),
-    [
-      "google_calendar_list_events",
-      "google_drive_search_files",
-      "google_drive_get_file",
-      "google_gmail_read",
-      "google_meet_list_records",
-    ],
-  );
-  // `google` is no remote product: alone, the five add nothing.
-  assert.deepEqual(acceptRemoteTools(google), []);
-  // Beside the other tools, the accepted set is the one without them.
-  const without = listed.filter((t) => !t.name.startsWith("google_"));
-  assert.deepEqual(acceptRemoteTools(listed), acceptRemoteTools(without));
+const GOOGLE_READ_NAMES = [
+  "google_calendar_list_events",
+  "google_drive_search_files",
+  "google_drive_get_file",
+  "google_gmail_read",
+  "google_meet_list_records",
+];
 
+/** The edge's five real Google reads, as the listing carries them. */
+function edgeGoogleReads() {
+  const listed = createEdgeTools({ log: () => {} })
+    .host.list()
+    .filter((t) => t.name.startsWith("google_"));
+  assert.deepEqual(
+    listed.map((t) => t.name),
+    GOOGLE_READ_NAMES,
+  );
+  return listed.map(
+    (t) => JSON.parse(JSON.stringify(t)) as Record<string, unknown>,
+  );
+}
+
+test("Google accepts the edge's five real reads as listed, and only those (Task-1575 AC1)", () => {
+  const reads = edgeGoogleReads();
+  const first = reads[0]!;
+  const listing = [
+    ...reads,
+    // Each dropped: the archive is a write not in WRITE_TOOLS, the download
+    // carries `file` and is not in FILE_TOOLS (both Task-1576), and a read
+    // not on the closed list.
+    {
+      ...first,
+      name: "google_gmail_archive",
+      effect: "write",
+      actionKey: "google:write",
+      twoPhase: true,
+    },
+    {
+      ...first,
+      name: "google_drive_download",
+      actionKey: "google:drive_download",
+      file: { limitParam: "maxBytes", defaultBytes: 1024, maxBytes: 2048 },
+    },
+    { ...first, name: "google_drive_list_comments" },
+  ];
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  assert.deepEqual(
+    acceptRemoteTools(listing),
+    reads.map((read) => ({ ...read, product: "google" })),
+  );
+  assert.deepEqual(log.mock.calls, [
+    ["[remote-tools] dropped 3 gateway tool(s)"],
+  ]);
+  // An admitted name declared as a write is dropped too.
+  assert.deepEqual(
+    acceptRemoteTools([
+      { ...first, effect: "write", actionKey: "google:write" },
+    ]),
+    [],
+  );
+});
+
+test("Google's reads follow Settings → Google Workspace and the connection, without a new listing (Task-1575 AC1)", async () => {
   install();
-  let changes = 0;
-  const unsubscribe = subscribeIntegrationToolChanges(() => changes++);
+  await updateJiraSettings({ enabled: false });
+  applyListing(acceptRemoteTools([JIRA_GET_ISSUE, ...edgeGoogleReads()]));
+  assert.deepEqual(
+    knownRemoteTools("google").map((t) => t.name),
+    GOOGLE_READ_NAMES,
+  );
   try {
-    applyListing(acceptRemoteTools(without));
-    const known = JSON.stringify(
-      (["jira", "confluence", "slack", "github"] as const).map((product) =>
-        knownRemoteTools(product).map((t) => t.name),
-      ),
-    );
-    assert.equal(changes, 1);
-    applyListing(acceptRemoteTools(listed));
-    // The listing's own one notification, with nothing new behind it.
-    assert.equal(changes, 2);
-    assert.equal(
-      JSON.stringify(
-        (["jira", "confluence", "slack", "github"] as const).map((product) =>
-          knownRemoteTools(product).map((t) => t.name),
-        ),
-      ),
-      known,
-    );
-    for (const tool of google)
-      assert.equal(remoteToolDispatchable(tool.name), false, tool.name);
+    updateGoogleSettings({ enabled: false });
+    assert.equal(remoteToolGate("google"), false);
+    for (const name of GOOGLE_READ_NAMES)
+      assert.equal(remoteToolDispatchable(name), false, name);
+
+    updateGoogleSettings({ enabled: true });
+    assert.equal(remoteToolGate("google"), true);
+    for (const name of GOOGLE_READ_NAMES)
+      assert.equal(remoteToolDispatchable(name), true, name);
+    // Not Jira's toggle.
+    assert.equal(remoteToolDispatchable("jira_get_issue"), false);
+
+    markDisconnected();
+    assert.equal(remoteToolGate("google"), false);
+    assert.equal(remoteToolDispatchable("google_gmail_read"), false);
   } finally {
-    unsubscribe();
+    updateGoogleSettings({ enabled: false });
   }
 });

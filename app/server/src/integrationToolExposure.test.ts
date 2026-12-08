@@ -39,6 +39,7 @@ const ALL_OFF = {
   gatewayConfluence: false,
   tempo: false,
   google: false,
+  gatewayGoogle: false,
   slack: false,
   gatewaySlack: false,
   github: false,

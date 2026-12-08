@@ -123,8 +123,14 @@ const READY_TIMEOUT_MS = 10_000;
 /** The in-process Worker's id, as `gatewayLink.ts` names it. */
 const IN_PROCESS_WORKER_ID = "local";
 const REDIAL_MS = 2_000;
-/** Bounds an agent's gateway tool call beyond the edge's own 30 s. */
+/** Bounds ordinary gateway reads beyond the edge's own 30 s. */
 const TOOL_CALL_MS = 40_000;
+/** Google Calendar and Meet reads need to outlast the edge's 120 s deadline. */
+const GOOGLE_LONG_READS = new Set([
+  "google_calendar_list_events",
+  "google_meet_list_records",
+]);
+const GOOGLE_READ_CALL_MS = 130_000;
 /**
  * Bounds an approved gateway write beyond the edge's own 45 s apply deadline
  * (Task-1463 P6b); it has no caller signal.
@@ -747,6 +753,7 @@ export function startGatewayClientLink(
           signal,
           decodeToolAnswer,
           (code) => ({ ok: false, code, message: "" }),
+          GOOGLE_LONG_READS.has(name) ? GOOGLE_READ_CALL_MS : TOOL_CALL_MS,
         );
       } catch (err) {
         throw toolRefusal(CLIENT_METHODS.toolsCall, err);

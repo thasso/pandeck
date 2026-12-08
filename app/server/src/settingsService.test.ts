@@ -484,6 +484,17 @@ describe("saveSettings", () => {
     await saveSettings({ sessionStatus: before });
   });
 
+  test("saving Google's toggle tells live sessions their tools changed (Task-1575 AC2)", async () => {
+    const before = getSettings().google.enabled;
+    let changes = 0;
+    cleanups.push(subscribeIntegrationToolChanges(() => changes++));
+    await saveSettings({ google: { enabled: !before } });
+    assert.equal(changes, 1);
+    assert.equal(getSettings().google.enabled, !before);
+    await saveSettings({ google: { enabled: before } });
+    assert.equal(changes, 2);
+  });
+
   test("a failing effect or listener skips nothing after it", async () => {
     cleanups.push(
       subscribeIntegrationToolChanges(() => {

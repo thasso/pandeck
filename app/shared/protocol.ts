@@ -1413,6 +1413,11 @@ export interface GoogleSettings {
   refreshTokenConfigured: boolean;
   /** Whether the connected grant includes the Gmail permission needed to archive. */
   gmailArchiveAuthorized: boolean;
+  /**
+   * Where Google's agent tools get the user's Google connection: this server,
+   * or the credential gateway in client mode.
+   */
+  credentialStore: "local" | "gateway";
 }
 
 /** Patch sent by the settings UI for runtime Google Workspace preferences/authorization state. */

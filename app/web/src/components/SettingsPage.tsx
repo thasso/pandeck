@@ -3195,6 +3195,7 @@ export function GoogleWorkspaceSection({
   const externalOAuth = useRef(false);
   const [oauthOpening, setOauthOpening] = useState(false);
   const [oauthError, setOauthError] = useState<string | null>(null);
+  const gateway = google.credentialStore === "gateway";
 
   useEffect(() => {
     setEnabled(google.enabled);
@@ -3202,8 +3203,10 @@ export function GoogleWorkspaceSection({
 
   const checkedOnOpen = useRef(false);
   useEffect(() => {
+    // Client mode: the gateway holds Google; an old local token is not checked.
     if (
       checkedOnOpen.current ||
+      gateway ||
       !google.oauthClientConfigured ||
       !google.refreshTokenConfigured
     )
@@ -3211,6 +3214,7 @@ export function GoogleWorkspaceSection({
     checkedOnOpen.current = true;
     onTestGoogle();
   }, [
+    gateway,
     google.oauthClientConfigured,
     google.refreshTokenConfigured,
     onTestGoogle,
@@ -3296,6 +3300,31 @@ export function GoogleWorkspaceSection({
       setOauthOpening(false);
     }
   };
+
+  if (gateway)
+    return (
+      <div className="mx-auto max-w-xl px-6 py-8">
+        <div>
+          <h2 className="text-base font-semibold">Google Workspace</h2>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Google is connected through your gateway's page: use Connect Google
+            there. Nothing is entered on this machine.
+          </p>
+        </div>
+        <SettingsCard className="mt-6">
+          <PreferenceToggle
+            label="Use Google Workspace"
+            description="Allow the Assistant to use the Google account you connected on your gateway."
+            checked={enabled}
+            ariaLabel="Enable Google Workspace"
+            onChange={toggleEnabled}
+          />
+          <div className="text-sm text-muted-foreground">
+            Whether Google is connected shows on your gateway's page.
+          </div>
+        </SettingsCard>
+      </div>
+    );
 
   const visibleStatus =
     oauthStartedAt !== null && status && status.checkedAt < oauthStartedAt
