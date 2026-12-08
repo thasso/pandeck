@@ -51,7 +51,7 @@ import {
   EXPORT_MIME_TYPE_MAX_CHARS,
   GOOGLE_DRIVE_DOWNLOAD_LABEL,
   checkDriveFileProjection,
-  isDriveDownloadPlanName,
+  driveDownloadName,
   type DriveFileProjection,
 } from "../../googleDriveDownload.ts";
 import { markdownLink, normalizeFile } from "../../googleDriveRead.ts";
@@ -299,7 +299,8 @@ function driveFileFields(text: string): DriveFileFields | undefined {
  * Stages a Drive file as the local tool does, a session artifact, and
  * answers its single-file result (`googleDriveTools.ts`), `file` normalized
  * in the user's zone. The file must be the one the text describes: its byte
- * count, an exported file's type, and a name already clean.
+ * count, an exported file's type, and exactly the name the shared plan gives
+ * `driveFile` (`driveDownloadName`).
  */
 async function stageDriveFile(
   fields: DriveFileFields,
@@ -310,7 +311,7 @@ async function stageDriveFile(
   if (
     fields.sourceBytes !== bytes.byteLength ||
     (fields.exportMimeType !== null && fields.exportMimeType !== mimeType) ||
-    !isDriveDownloadPlanName(name, fields.exportMimeType)
+    name !== driveDownloadName(fields.driveFile, fields.exportMimeType)
   )
     throw new Error(UNEXPECTED_FILE_ANSWER);
   const { artifact, path } = await stageSessionArtifactFile(sessionId, {

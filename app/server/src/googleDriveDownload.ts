@@ -124,26 +124,20 @@ export function withExportExtension(name: string, mimeType: string): string {
 }
 
 /**
- * A planned export name may be up to the source-name limit plus its extension:
- * driveDownloadPlan cleans the source first, then appends the extension. Keep
- * the client check aligned with that ordering without accepting an unsafe or
- * overlong source name.
+ * The name `driveDownloadPlan` saves `file` under: its name (else its id)
+ * cleaned, then the export's extension when `exportMimeType` is not null.
+ * The client derives the edge's name from the same metadata with it and
+ * accepts exactly that name: cleaning is not idempotent (a truncation may end
+ * on a space), so the name is compared, never re-cleaned.
  */
-export function isDriveDownloadPlanName(
-  name: string,
+export function driveDownloadName(
+  file: { id: string; name?: string },
   exportMimeType: string | null,
-): boolean {
-  if (cleanDownloadName(name) === name) return true;
-  if (exportMimeType === null) return false;
-
-  const extension = EXPORT_EXTENSION[exportMimeType] ?? ".bin";
-  if (!name.toLocaleLowerCase().endsWith(extension.toLocaleLowerCase()))
-    return false;
-  const sourceName = name.slice(0, -extension.length);
-  return (
-    cleanDownloadName(sourceName) === sourceName &&
-    withExportExtension(sourceName, exportMimeType) === name
-  );
+): string {
+  const name = cleanDownloadName(file.name ?? file.id);
+  return exportMimeType === null
+    ? name
+    : withExportExtension(name, exportMimeType);
 }
 
 function chooseExportMimeType(
@@ -181,10 +175,7 @@ export function driveDownloadPlan(
   if (file.mimeType?.startsWith("application/vnd.google-apps.")) {
     const exportMimeType = chooseExportMimeType(file, requestedMimeType);
     return {
-      name: withExportExtension(
-        cleanDownloadName(file.name ?? fileId),
-        exportMimeType,
-      ),
+      name: driveDownloadName({ ...file, id: fileId }, exportMimeType),
       mimeType: exportMimeType,
       apiPath: `files/${encodedId}/export?mimeType=${encodeURIComponent(exportMimeType)}`,
       declaredSize: null,
@@ -193,7 +184,7 @@ export function driveDownloadPlan(
   }
   const declaredSize = Number(file.size);
   return {
-    name: cleanDownloadName(file.name ?? fileId),
+    name: driveDownloadName({ ...file, id: fileId }, null),
     mimeType: file.mimeType || "application/octet-stream",
     apiPath: `files/${encodedId}?alt=media&supportsAllDrives=true`,
     declaredSize: Number.isFinite(declaredSize) ? declaredSize : null,

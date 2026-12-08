@@ -15,7 +15,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, test, vi } from "vitest";
-import type { EdgeTools } from "./gateway/edgeTools.ts";
+import type { EdgeTools, ToolAnswer } from "./gateway/edgeTools.ts";
 import type { ToolCaller } from "./gatewayTools/host.ts";
 
 const fakes = vi.hoisted(() => ({ local: "fake-drive-chain-local" }));
@@ -40,6 +40,8 @@ const { EDGE_TOOLS } = await import("./gatewayTools/tools.ts");
 const { DRIVE_DOWNLOAD_TEXT } =
   await import("./gatewayTools/googleDriveDownload.ts");
 const { remoteToolsFor } = await import("./tools/gateway/remoteToolGroup.ts");
+const { UNEXPECTED_FILE_ANSWER } =
+  await import("./tools/gateway/remoteReadRules.ts");
 const { listSessionArtifacts } =
   await import("./mcp/toolGroups/packRuntime.ts");
 const { googleDriveDownloadTool } =
@@ -62,6 +64,8 @@ const DOCX =
 const open: { close(): unknown }[] = [];
 const edgeLines: string[] = [];
 let googleReads = 0;
+/** Rewrites the edge's answer before it leaves; a refusal row sets it. */
+let tamper: ((answer: ToolAnswer) => ToolAnswer) | undefined;
 
 // --- the fake Drive ----------------------------------------------------------
 
@@ -118,6 +122,39 @@ const FILES: Record<string, Record<string, unknown>> = {
         "https://docs.google.com/feeds/download/documents/export/Export?id=doc-long-240&exportFormat=docx",
     },
   },
+  // Truncation to 240 characters ends on the space: the planned name keeps it.
+  "doc-space-241": {
+    id: "doc-space-241",
+    name: `${"x".repeat(239)} y`,
+    mimeType: DOC_MIME,
+    exportLinks: {
+      [DOCX]:
+        "https://docs.google.com/feeds/download/documents/export/Export?id=doc-space-241&exportFormat=docx",
+    },
+  },
+  "bin-space-241": {
+    id: "bin-space-241",
+    name: `${"x".repeat(239)} y`,
+    mimeType: "application/octet-stream",
+    size: "11",
+  },
+  // A name already carrying the export's extension keeps it, once.
+  "doc-named-docx": {
+    id: "doc-named-docx",
+    name: "Report.DOCX",
+    mimeType: DOC_MIME,
+    exportLinks: {
+      [DOCX]:
+        "https://docs.google.com/feeds/download/documents/export/Export?id=doc-named-docx&exportFormat=docx",
+    },
+  },
+  // Truncation keeps a binary's own extension.
+  "bin-long-pdf": {
+    id: "bin-long-pdf",
+    name: `${"x".repeat(300)}.pdf`,
+    mimeType: "application/pdf",
+    size: "11",
+  },
   "folder-1": {
     id: "folder-1",
     name: "Reports",
@@ -128,16 +165,19 @@ const FILES: Record<string, Record<string, unknown>> = {
 /** 300,000 bytes, more than one chunk on every hop. */
 const PDF_BYTES = Buffer.alloc(300_000).map((_, i) => (i * 13 + 5) % 256);
 const DOCX_BYTES = Buffer.from("PK\u0003\u0004 a docx export");
+/** Eleven bytes, each `bin-*` file's own. */
+const BIN_BYTES = Buffer.from("binary-body");
 
 function driveFetch(input: URL | string): Response {
   const url = new URL(String(input));
   if (url.origin !== "https://www.googleapis.com")
     throw new Error(`unexpected request ${url.href}`);
   const path = url.pathname.replace(/^\/drive\/v3\/files\//, "");
-  if (/^doc-(?:1|long-\d+)\/export$/.test(path))
-    return new Response(DOCX_BYTES);
+  if (/^doc-[\w-]+\/export$/.test(path)) return new Response(DOCX_BYTES);
   if (url.searchParams.get("alt") === "media" && path === "pdf-1")
     return new Response(PDF_BYTES);
+  if (url.searchParams.get("alt") === "media" && path.startsWith("bin-"))
+    return new Response(BIN_BYTES);
   const file = FILES[decodeURIComponent(path)];
   if (file && url.searchParams.has("fields")) return Response.json(file);
   return Response.json({ error: { code: 404 } }, { status: 404 });
@@ -166,7 +206,10 @@ beforeAll(async () => {
       ...host,
       callForClient: (
         ...[name, args, caller]: Parameters<typeof host.callForClient>
-      ) => host.callForClient(name, args, withGoogle(caller)),
+      ) =>
+        host
+          .callForClient(name, args, withGoogle(caller))
+          .then((answer) => (tamper ? tamper(answer) : answer)),
     },
   };
   mkdirSync(DATA_DIR, { recursive: true });
@@ -306,6 +349,30 @@ for (const [label, args, name, bytes] of [
     `${"x".repeat(240)}.docx`,
     DOCX_BYTES,
   ],
+  [
+    "a Doc name truncated to a final space, exported to docx",
+    { fileId: "doc-space-241" },
+    `${"x".repeat(239)} .docx`,
+    DOCX_BYTES,
+  ],
+  [
+    "a binary name truncated to a final space",
+    { fileId: "bin-space-241" },
+    `${"x".repeat(239)} `,
+    BIN_BYTES,
+  ],
+  [
+    "a Doc name already ending in the export's extension",
+    { fileId: "doc-named-docx" },
+    "Report.DOCX",
+    DOCX_BYTES,
+  ],
+  [
+    "an overlong binary name truncated around its extension",
+    { fileId: "bin-long-pdf" },
+    `${"x".repeat(236)}.pdf`,
+    BIN_BYTES,
+  ],
 ] as const)
   test(`the client's result is the local tool's: ${label}`, async () => {
     googleReads = 0;
@@ -353,5 +420,53 @@ for (const [label, args, message] of [
       remoteDownload().execute(args as never, context(sessionId) as never),
       { message },
     );
+    assert.deepEqual(listSessionArtifacts(sessionId), []);
+  });
+
+/** The edge's file answer with `change` applied to its file. */
+const fileChanged =
+  (change: { name?: string; mimeType?: string }) =>
+  (answer: ToolAnswer): ToolAnswer =>
+    answer.ok && answer.file
+      ? { ...answer, file: { ...answer.file, ...change } }
+      : answer;
+
+for (const [label, fileId, change] of [
+  ["a traversal name", "doc-1", { name: "../Plan.docx" }],
+  ["a control character in the name", "doc-1", { name: "Pl\nan.docx" }],
+  ["a safe name not the plan's", "doc-1", { name: "Other.docx" }],
+  ["the export's extension doubled", "doc-1", { name: "Plan.docx.docx" }],
+  [
+    "a truncated export name with its final space trimmed",
+    "doc-space-241",
+    { name: `${"x".repeat(239)}.docx` },
+  ],
+  [
+    "a truncated binary name with its final space trimmed",
+    "bin-space-241",
+    { name: "x".repeat(239) },
+  ],
+  [
+    "the source name not truncated",
+    "bin-space-241",
+    { name: `${"x".repeat(239)} y` },
+  ],
+  ["a binary traversal name", "pdf-1", { name: "Q4/plan.pdf" }],
+  ["an export type not the answer's", "doc-1", { mimeType: "application/pdf" }],
+] as const)
+  test(`a file answer whose name or type is not the shared plan's stages nothing: ${label}`, async () => {
+    const sessionId = `drive-chain-${sessions++}`;
+    tamper = fileChanged(change);
+    try {
+      await assert.rejects(
+        remoteDownload().execute(
+          { fileId } as never,
+          context(sessionId) as never,
+        ),
+        { message: UNEXPECTED_FILE_ANSWER },
+      );
+    } finally {
+      tamper = undefined;
+    }
     assert.deepEqual(listSessionArtifacts(sessionId), []);
   });

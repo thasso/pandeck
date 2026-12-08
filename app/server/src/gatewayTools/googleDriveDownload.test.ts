@@ -13,7 +13,7 @@ import { afterEach, beforeEach, test, vi } from "vitest";
 import {
   GATEWAY_DRIVE_DOWNLOAD_MAX_BYTES,
   checkDriveFileProjection,
-  isDriveDownloadPlanName,
+  driveDownloadName,
 } from "../googleDriveDownload.ts";
 import { driveFileFields } from "../googleDriveRead.ts";
 import { GOOGLE_TEST_TOKEN } from "../test/googleReadFixtures.ts";
@@ -32,18 +32,30 @@ const DOCX =
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 const CAP = GATEWAY_DRIVE_DOWNLOAD_MAX_BYTES;
 
-test("export-name validation admits the longest safe appended extension only", () => {
-  const name = `${"x".repeat(240)}.pptx`;
-  const presentationMime =
+test("the planned name: cleaned, at most 240 characters, then the export's extension", () => {
+  const PPTX =
     "application/vnd.openxmlformats-officedocument.presentationml.presentation";
-  assert.equal(name.length, 245);
-  assert.equal(isDriveDownloadPlanName(name, presentationMime), true);
-  assert.equal(isDriveDownloadPlanName(`${name}x`, presentationMime), false);
-  assert.equal(
-    isDriveDownloadPlanName(`../${"x".repeat(238)}.pptx`, presentationMime),
-    false,
-  );
-  assert.equal(isDriveDownloadPlanName(name, null), false);
+  const cases: Array<[{ id: string; name?: string }, string | null, string]> = [
+    [{ id: "f", name: "x".repeat(240) }, PPTX, `${"x".repeat(240)}.pptx`],
+    // Truncation may end on a space, which the extension then follows.
+    [
+      { id: "f", name: `${"x".repeat(239)} y` },
+      DOCX,
+      `${"x".repeat(239)} .docx`,
+    ],
+    [{ id: "f", name: `${"x".repeat(239)} y` }, null, `${"x".repeat(239)} `],
+    [
+      { id: "f", name: `${"x".repeat(300)}.pdf` },
+      null,
+      `${"x".repeat(236)}.pdf`,
+    ],
+    [{ id: "f", name: "Report.DOCX" }, DOCX, "Report.DOCX"],
+    [{ id: "f", name: "../a\\b\nc" }, null, ".._a_b_c"],
+    [{ id: "f", name: ".." }, "text/x-unknown", "download.bin"],
+    [{ id: "doc-9" }, DOCX, "doc-9.docx"],
+  ];
+  for (const [file, exportMimeType, expected] of cases)
+    assert.equal(driveDownloadName(file, exportMimeType), expected);
 });
 
 const SCOPE = (...names: string[]) =>

@@ -2531,16 +2531,18 @@ path above.
   `size` a decimal string, people only `displayName` and `emailAddress`);
   `exportMimeType` null or a MIME type of at most 255 characters; `sourceBytes`
   a safe integer; and nothing else. Before staging, `sourceBytes` must equal the
-  file's length, an export's type the file's MIME type, and the edge's name one
-  `cleanDownloadName` leaves as it is. The bytes are staged as the local tool
-  stages them: a session artifact (kind `download`, directory `google-drive`),
-  not a session attachment. The answer is the local single-file result in its
-  key order, with `file` normalized in the user's time zone
-  (`FileAdapter.stage`). A plain success is refused: no local tool has one.
-  Every refusal stages nothing. The edge's `tool_error` texts (not found, too
-  large, busy and the rest) reach the agent; Pandeck's own texts are "The
-  gateway sent a file this server can't accept; nothing was saved." for a file
-  it can't take, including a stream on any other call's answer, "The file
+  file's length, an export's type the file's MIME type, and the edge's name
+  exactly the one the shared plan derives from `driveFile`'s name (else id) and
+  `exportMimeType` (`driveDownloadName`: cleaned, then the export's extension);
+  it is compared, never cleaned again, since a truncation may end on a space.
+  The bytes are staged as the local tool stages them: a session artifact (kind
+  `download`, directory `google-drive`), not a session attachment. The answer is
+  the local single-file result in its key order, with `file` normalized in the
+  user's time zone (`FileAdapter.stage`). A plain success is refused: no local
+  tool has one. Every refusal stages nothing. The edge's `tool_error` texts (not
+  found, too large, busy and the rest) reach the agent; Pandeck's own texts are
+  "The gateway sent a file this server can't accept; nothing was saved." for a
+  file it can't take, including a stream on any other call's answer, "The file
   arrived damaged; nothing was saved. Try again." for a digest mismatch, and "A
   gateway download is already running; try again when it finishes." One file
   call runs per Pandeck process. Its slot is held until the request retires: the
