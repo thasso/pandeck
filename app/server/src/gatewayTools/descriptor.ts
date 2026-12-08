@@ -19,6 +19,7 @@
  *   stay fixed.
  */
 import type { GithubAccess } from "./github.ts";
+import type { GoogleAccessView } from "./google.ts";
 import type { SlackAccessView } from "./slack.ts";
 import type { AttachedUpload, UploadEntry } from "./uploads.ts";
 import type {
@@ -347,12 +348,25 @@ export type GithubToolDescriptor = ToolDescriptorBase & {
   ): Promise<unknown>;
 };
 
+/** A read run with the user's Google access view (Task-1574). */
+export type GoogleToolDescriptor = ToolDescriptorBase & {
+  integration: "google";
+  /** Answers a JSON-serializable result; params passed the schema. */
+  execute(
+    params: Record<string, unknown>,
+    ctx: ToolContext<GoogleAccessView>,
+  ): Promise<unknown>;
+};
+
 /**
  * One edge tool. `integration` selects the credential its `execute` gets, so
  * the host's dispatch is typed per integration without casts.
  */
 export type ToolDescriptor =
-  AtlassianToolDescriptor | SlackToolDescriptor | GithubToolDescriptor;
+  | AtlassianToolDescriptor
+  | SlackToolDescriptor
+  | GithubToolDescriptor
+  | GoogleToolDescriptor;
 
 /**
  * A failure whose fixed, edge-owned text the caller sees; `invalid_params`

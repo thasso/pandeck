@@ -689,11 +689,14 @@ test("the gateway's edge reaches the vault only through its port", () => {
 });
 
 /**
- * The edge's tools (Task-1397, Task-1439, Task-1449, Task-1454, Task-1463):
+ * The edge's tools (Task-1397, Task-1439, Task-1449, Task-1454, Task-1463,
+ * Task-1574):
  * beyond `node:`, themselves and the MCP SDK, only the shared Jira client, the
  * shared Jira, Confluence and Slack read modules, the shared GitHub client and
  * GitHub read core (its stateless config, the review-thread leaf, the search
- * type rule and the check-status leaf), the shared Jira mutation core
+ * type rule and the check-status leaf), the Google read core (its request
+ * layer, the import-free answer shapes, zone-explicit time, schemas, the four
+ * reads, Meet artifacts and Calendar-Meet linking), the shared Jira mutation core
  * (prepare, apply, rank, sprint, permissions and their typed errors), the
  * shared Confluence mutation core (prepare, apply, attachment change and their
  * typed errors) and their helpers, the applies' import-free write hooks
@@ -702,8 +705,8 @@ test("the gateway's edge reaches the vault only through its port", () => {
  * packages the ADF converter uses and Turndown, which the Confluence client
  * brings for the storage fallback; never a tool under `tools/`, settings, a
  * cache file, approvals, the session attachment store or `@assistant/shared`
- * beyond the import-free `zonedTime`, `jiraMutation` and `confluenceMutation`
- * leaves. They import nothing from `gateway/`, which reaches them only through
+ * beyond the import-free `zonedTime`, `jiraMutation`, `confluenceMutation`
+ * and `gatewayUi` (the Google scope-to-area map) leaves. They import nothing from `gateway/`, which reaches them only through
  * `EdgeTools`, and only the edge's entry loads them, so the vault process
  * never does.
  */
@@ -723,6 +726,16 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "confluenceMutationResult.ts",
   "confluenceRead.ts",
   "gitCheckStatus.ts",
+  "googleAnswerShapes.ts",
+  "googleApi.ts",
+  "googleCalendarRead.ts",
+  "googleDriveRead.ts",
+  "googleGmailRead.ts",
+  "googleMeetArtifacts.ts",
+  "googleMeetRead.ts",
+  "googleReadSchemas.ts",
+  "googleReadTime.ts",
+  "googleWorkspaceLinking.ts",
   "githubClient.ts",
   "githubDownload.ts",
   "githubRead.ts",
@@ -756,6 +769,7 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "slackUrls.ts",
   "writeScope.ts",
   "@assistant/shared/confluenceMutation",
+  "@assistant/shared/gatewayUi",
   "@assistant/shared/jiraMutation",
   "@assistant/shared/zonedTime",
   "mdast-util-from-markdown",
@@ -766,6 +780,7 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
 /** Allowed specifiers outside this package: scanned on their own below. */
 const GATEWAY_TOOLS_SHARED = new Set([
   "@assistant/shared/confluenceMutation",
+  "@assistant/shared/gatewayUi",
   "@assistant/shared/jiraMutation",
   "@assistant/shared/zonedTime",
 ]);

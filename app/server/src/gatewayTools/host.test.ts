@@ -21,6 +21,7 @@ import {
 } from "./host.ts";
 import { fixtureFileTool } from "./fileFixtureTool.ts";
 import { EDGE_TOOLS } from "./tools.ts";
+import { GOOGLE_EDGE_READS } from "./googleReads.ts";
 
 const SENTINEL = "SENTINEL-do-not-echo";
 const FAKE = { site: "acme.atlassian.net", email: "a@x.test", token: "fake-1" };
@@ -67,7 +68,7 @@ function caller(
   };
 }
 
-test("the registry lists Jira's, Confluence's, Slack's and GitHub's read tools with their schemas, effect and action key", () => {
+test("the registry lists Jira's, Confluence's, Slack's, GitHub's and Google's read tools with their schemas, effect and action key", () => {
   const host = createToolHost(EDGE_TOOLS, { log: () => {} });
   assert.deepEqual(
     host.list().map((t) => [t.name, t.effect, t.actionKey]),
@@ -95,6 +96,11 @@ test("the registry lists Jira's, Confluence's, Slack's and GitHub's read tools w
       ["github_get_actions_run", "read", "github:read"],
       ["github_get_actions_job_log", "read", "github:read"],
       ["github_download_file", "read", "github:read"],
+      ["google_calendar_list_events", "read", "google:calendar_list_events"],
+      ["google_drive_search_files", "read", "google:drive_search_files"],
+      ["google_drive_get_file", "read", "google:drive_get_file"],
+      ["google_gmail_read", "read", "google:gmail_read"],
+      ["google_meet_list_records", "read", "google:meet_list_records"],
       ["jira_mutate_issue", "write", "jira:write"],
       ["confluence_mutate_page", "write", "confluence:write"],
     ],
@@ -585,6 +591,24 @@ test("the effective and longest deadlines", () => {
   assert.equal(mcpDeadlineMs(EDGE_TOOLS), 150_000);
 });
 
+test("the two enriched Google reads extend /mcp's bound; other Google reads stay at 30 s", () => {
+  const deadlines = GOOGLE_EDGE_READS.map((tool) => [
+    tool.name,
+    effectiveDeadlineMs(tool),
+  ]);
+  assert.deepEqual(deadlines, [
+    ["google_calendar_list_events", 120_000],
+    ["google_drive_search_files", 30_000],
+    ["google_drive_get_file", 30_000],
+    ["google_gmail_read", 30_000],
+    ["google_meet_list_records", 120_000],
+  ]);
+  assert.equal(mcpDeadlineMs(GOOGLE_EDGE_READS), 120_000);
+  // createEdgeTools passes this effective maximum to MCP; mcp.ts adds its
+  // existing 5 s lifecycle margin, without a wall-clock wait in this test.
+  assert.equal(mcpDeadlineMs(GOOGLE_EDGE_READS) + 5_000, 125_000);
+});
+
 test("the /mcp bound counts only the tools /mcp lists: a file tool without file.mcp is left out (P7b N2a)", () => {
   const writes = EDGE_TOOLS.filter((tool) => !tool.file);
   const download = EDGE_TOOLS.filter((tool) => tool.file);
@@ -595,6 +619,8 @@ test("the /mcp bound counts only the tools /mcp lists: a file tool without file.
   );
   const hidden = fixtureFileTool({ deadlineMs: 200_000 });
   assert.equal(longestDeadlineMs([...writes, hidden]), 200_000);
-  assert.equal(mcpDeadlineMs([...writes, hidden]), 45_000);
+  // The visible Google enrichment reads make this 120 s; the hidden file
+  // tool still does not affect the /mcp deadline.
+  assert.equal(mcpDeadlineMs([...writes, hidden]), 120_000);
   assert.equal(mcpDeadlineMs([...writes, ...download, hidden]), 150_000);
 });

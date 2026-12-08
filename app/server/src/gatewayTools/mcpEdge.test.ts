@@ -14,6 +14,11 @@
  * And GitHub records (Task-1449): connected in a vault process against the
  * loopback GitHub fake, read per call by the edge for each user's
  * `github_get_issue` on `/mcp`, with Bearer to `api.github.com` only.
+ *
+ * And a Google record (Task-1574): connected in a vault process against the
+ * loopback Google OAuth fake, read by the edge for `google_drive_search_files`
+ * on `/mcp`, with Bearer to Google's Drive API only and the `google view`
+ * line logged.
  */
 import assert from "node:assert/strict";
 import {
@@ -85,6 +90,14 @@ import {
   startGithubFake,
 } from "../test/githubFake.ts";
 import { GITHUB_SEARCH_TYPE_REFUSAL } from "../githubRead.ts";
+import {
+  FAKE_GOOGLE_CLIENT,
+  FAKE_GOOGLE_CODE,
+  FAKE_GOOGLE_EMAIL,
+  FAKE_GOOGLE_REDIRECT,
+  FAKE_GOOGLE_SUB,
+  startGoogleOAuthFake,
+} from "../test/googleOAuthFake.ts";
 import { clearSlackMetadataCaches } from "../slackRead.ts";
 import { createEdgeTools } from "./index.ts";
 
@@ -379,13 +392,13 @@ async function twoUsers(deadlineMs?: number) {
   return { e, a1, a2, b1, tokens, linkA, linkB };
 }
 
-test("the relay lists Jira's, Confluence's, Slack's and GitHub's read tools as read-only, with their schemas whole, and runs jira_lookup", async () => {
+test("the relay lists Jira's, Confluence's, Slack's, GitHub's and Google's read tools as read-only, with their schemas whole, and runs jira_lookup", async () => {
   const { a1, tokens } = await twoUsers();
   const client = await mcpClient(a1.url, tokens.a1);
   const { tools } = await client.listTools();
   // The downloads are listed with their `/mcp` form (Task-1441 P7b,
-  // Task-1566 github_download_file).
-  assert.equal(tools.length, 25);
+  // Task-1566 github_download_file); Google's five reads (Task-1574).
+  assert.equal(tools.length, 30);
   // Every tool but the write tools (Task-1463) is read-only.
   const writes = new Set(["jira_mutate_issue", "confluence_mutate_page"]);
   for (const tool of tools)
@@ -468,6 +481,11 @@ test("an SDK client lists and calls jira_get_issue through the relay, with its o
       "github_get_actions_run",
       "github_get_actions_job_log",
       "github_download_file",
+      "google_calendar_list_events",
+      "google_drive_search_files",
+      "google_drive_get_file",
+      "google_gmail_read",
+      "google_meet_list_records",
       "jira_mutate_issue",
       "confluence_mutate_page",
     ],
@@ -1501,4 +1519,147 @@ test("GitHub records connected in a vault process reach api.github.com as each u
     for (const secret of [A_ACCESS, B_ACCESS])
       assert.ok(!text.includes(secret), `${file} holds ${secret}`);
   }
+});
+
+test("a Google record connected in a vault process reaches Google's Drive API through /mcp, with the google view line", async () => {
+  const google = await startGoogleOAuthFake();
+  open.push({ close: () => google.close() });
+  const vaultId = selfSignedIdentity("pandeck-gateway-vault", "server", [
+    "localhost",
+    "127.0.0.1",
+  ]);
+  const edgeId = selfSignedIdentity("pandeck-gateway-edge", "client");
+  const vaultLines: string[] = [];
+  const vaultDir = mkdtempSync(join(relayRoot, "vault-"));
+  const vault = await startVaultServer({
+    stateDir: vaultDir,
+    port: 0,
+    tls: {
+      keyPem: vaultId.keyPem,
+      certPem: vaultId.certPem,
+      peerCertPem: edgeId.certPem,
+    },
+    controlSocket: join(vaultDir, "control.sock"),
+    log: (line) => vaultLines.push(line),
+    integrationClients: { google: FAKE_GOOGLE_CLIENT },
+    googleEndpoint: google.endpoint,
+  });
+  open.push(vault);
+  const link = {
+    host: "127.0.0.1",
+    port: vault.port,
+    tls: {
+      keyPem: edgeId.keyPem,
+      certPem: edgeId.certPem,
+      peerCertPem: vaultId.certPem,
+    },
+  };
+  const connector = createRemoteVault(link, {
+    profiles: () => [],
+    liveLeases: () => [],
+    report: () => {},
+    log: () => {},
+  });
+  for (let i = 0; i < 200 && !connector.connected(); i++) await delay(25);
+  const connected = await connector.integrationConnect("A", "google", {
+    code: FAKE_GOOGLE_CODE,
+    redirectUri: FAKE_GOOGLE_REDIRECT,
+  });
+  assert.equal(connected.ok, true, JSON.stringify(connected));
+  connector.close();
+  const [ACCESS] = google.issuedAccess;
+  assert.ok(ACCESS);
+
+  const e = await edgeWith({ vault: link });
+  const a1 = await e.relay("A");
+  const client = await mcpClient(
+    a1.url,
+    e.gateway.clients!.registry.setMcpToken(a1.clientId),
+  );
+  onIssue = (url) =>
+    Promise.resolve(
+      url.origin === "https://www.googleapis.com" &&
+        url.pathname === "/drive/v3/files"
+        ? new Response(
+            JSON.stringify({
+              files: [
+                {
+                  id: "file-1",
+                  name: "Plan",
+                  mimeType: "text/plain",
+                  modifiedTime: "2026-07-06T08:00:00Z",
+                },
+              ],
+            }),
+          )
+        : new Response("{}", { status: 404 }),
+    );
+
+  const { tools } = await client.listTools();
+  const google5 = tools.filter((tool) => tool.name.startsWith("google_"));
+  assert.deepEqual(
+    google5.map((tool) => [tool.name, tool.annotations?.readOnlyHint]),
+    [
+      ["google_calendar_list_events", true],
+      ["google_drive_search_files", true],
+      ["google_drive_get_file", true],
+      ["google_gmail_read", true],
+      ["google_meet_list_records", true],
+    ],
+  );
+
+  const search = () =>
+    client.callTool({
+      name: "google_drive_search_files",
+      arguments: { query: "Plan", timeZone: "Europe/Berlin" },
+    });
+  let answer = await search();
+  for (let i = 0; i < 200 && answer.isError; i++) {
+    assert.equal(textOf(answer), "The vault did not answer; try again.");
+    await delay(25);
+    answer = await search();
+  }
+  assert.equal(answer.isError, undefined, textOf(answer));
+  const result = JSON.parse(textOf(answer)) as {
+    files: Array<{ id: string }>;
+    timeZone: string;
+  };
+  assert.deepEqual(
+    result.files.map((file) => file.id),
+    ["file-1"],
+  );
+  assert.equal(result.timeZone, "Europe/Berlin");
+  assert.deepEqual(
+    outbound.map((seen) => [
+      `${seen.url.origin}${seen.url.pathname}`,
+      seen.auth,
+    ]),
+    [["https://www.googleapis.com/drive/v3/files", `Bearer ${ACCESS}`]],
+  );
+
+  const viewLines = e.lines.filter((line) => line.startsWith("google view"));
+  assert.equal(viewLines.length, 1);
+  assert.match(
+    viewLines[0]!,
+    new RegExp(
+      `^google view google_drive_search_files client ${a1.clientId} expires \\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$`,
+    ),
+  );
+  const at = e.lines.indexOf(viewLines[0]!);
+  assert.match(
+    e.lines[at + 1] ?? "",
+    new RegExp(
+      `^tool google_drive_search_files client ${a1.clientId} ok \\d+ms$`,
+    ),
+  );
+  const seen = [...e.lines, ...vaultLines].join("\n");
+  for (const secret of [
+    ACCESS,
+    ...google.issuedRefresh,
+    FAKE_GOOGLE_EMAIL,
+    FAKE_GOOGLE_SUB,
+    FAKE_GOOGLE_CLIENT.clientSecret,
+    "auth/drive.readonly",
+  ])
+    assert.ok(!seen.includes(secret), secret);
 });

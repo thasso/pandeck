@@ -2,14 +2,12 @@ import {
   listMeetArtifactsForConferenceRecord,
   type MeetArtifact,
 } from "./googleMeetArtifacts.ts";
+import { type GoogleReadContext, googleGetJson } from "./googleApi.ts";
 import {
   formatLocalDateTime,
   localDateOf,
   localDayRange,
-} from "./googleTime.ts";
-
-const CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3/";
-const MEET_API_BASE = "https://meet.googleapis.com/v2/";
+} from "./googleReadTime.ts";
 
 type AnyEvent = Record<string, any>;
 type AnyRecord = Record<string, any>;
@@ -83,14 +81,14 @@ export interface MeetRecordForCalendarEvent {
 }
 
 export async function findCalendarMatchesForMeet({
-  accessToken,
+  ctx,
   calendarId = "primary",
   meetingCode,
   startTime,
   endTime,
   includeDescriptions = true,
 }: {
-  accessToken: string;
+  ctx: GoogleReadContext;
   calendarId?: string;
   meetingCode: string | null | undefined;
   startTime: string | null | undefined;
@@ -99,9 +97,9 @@ export async function findCalendarMatchesForMeet({
 }): Promise<CalendarMatchForMeet[]> {
   const code = normalizeMeetCode(meetingCode);
   if (!code || !startTime) return [];
-  const range = localDayRangeForInstant(startTime);
+  const range = localDayRangeForInstant(startTime, ctx.timeZone);
   const events = await listCalendarEvents(
-    accessToken,
+    ctx,
     calendarId,
     range.from,
     range.to,
@@ -115,6 +113,7 @@ export async function findCalendarMatchesForMeet({
         startTime,
         endTime,
         includeDescriptions,
+        ctx.timeZone,
       ),
     )
     .sort(
@@ -127,13 +126,13 @@ export async function findCalendarMatchesForMeet({
 }
 
 export async function findMeetRecordsForCalendarEvent({
-  accessToken,
+  ctx,
   event,
   includeParticipants = true,
   includeParticipantSessions = true,
   includeArtifacts = true,
 }: {
-  accessToken: string;
+  ctx: GoogleReadContext;
   event: AnyEvent;
   includeParticipants?: boolean;
   includeParticipantSessions?: boolean;
@@ -143,29 +142,24 @@ export async function findMeetRecordsForCalendarEvent({
   const eventStart = event.start?.dateTime ?? event.start?.date;
   const eventEnd = event.end?.dateTime ?? event.end?.date;
   if (!code || !eventStart) return [];
-  const range = localDayRangeForEventStart(event.start);
-  const records = await listMeetRecords(
-    accessToken,
-    code,
-    range.from,
-    range.to,
-  );
+  const range = localDayRangeForEventStart(event.start, ctx.timeZone);
+  const records = await listMeetRecords(ctx, code, range.from, range.to);
   const out: MeetRecordForCalendarEvent[] = [];
   for (const record of records) {
     const space = record.space
-      ? await meetGet<AnySpace>(record.space, accessToken)
+      ? await googleGetJson<AnySpace>(ctx, "meetSpace", record.space)
       : null;
     const participants =
       includeParticipants && record.name
         ? await listMeetParticipants(
-            accessToken,
+            ctx,
             record.name,
             includeParticipantSessions,
           )
         : [];
     const artifactResult = includeArtifacts
       ? await listMeetArtifactsForConferenceRecord({
-          accessToken,
+          ctx,
           recordName: record.name,
         })
       : { artifacts: [], errors: [] };
@@ -179,6 +173,7 @@ export async function findMeetRecordsForCalendarEvent({
         eventEnd,
         artifactResult.artifacts,
         artifactResult.errors,
+        ctx.timeZone,
       ),
     );
   }
@@ -351,13 +346,14 @@ export function readMeetLink(value: string | null | undefined): MeetLinkRef {
 }
 
 async function listCalendarEvents(
-  accessToken: string,
+  ctx: GoogleReadContext,
   calendarId: string,
   from: string,
   to: string,
 ): Promise<AnyEvent[]> {
   const out: AnyEvent[] = [];
   let pageToken: string | undefined;
+  const pages = ctx.policy.pages();
   do {
     const params = new URLSearchParams({
       timeMin: from,
@@ -370,18 +366,19 @@ async function listCalendarEvents(
       supportsAttachments: "true",
     });
     if (pageToken) params.set("pageToken", pageToken);
-    const page = await calendarGet<CalendarEventsPage>(
-      `${CALENDAR_API_BASE}calendars/${encodeURIComponent(calendarId)}/events?${params}`,
-      accessToken,
+    const page = await googleGetJson<CalendarEventsPage>(
+      ctx,
+      "calendarEvents",
+      `calendars/${encodeURIComponent(calendarId)}/events?${params}`,
     );
     out.push(...(page.items ?? []));
-    pageToken = page.nextPageToken;
+    pageToken = pages.next(page.nextPageToken);
   } while (pageToken);
   return out;
 }
 
 async function listMeetRecords(
-  accessToken: string,
+  ctx: GoogleReadContext,
   meetingCode: string,
   from: string,
   to: string,
@@ -389,28 +386,30 @@ async function listMeetRecords(
   const filter = `space.meeting_code = "${escapeFilterString(meetingCode)}" AND start_time >= "${from}" AND start_time < "${to}"`;
   const records: AnyRecord[] = [];
   let pageToken: string | undefined;
+  const pages = ctx.policy.pages();
   do {
     const params = new URLSearchParams({ filter, pageSize: "100" });
     if (pageToken) params.set("pageToken", pageToken);
-    const page = await meetGet<MeetListPage<AnyRecord>>(
+    const page = await googleGetJson<MeetListPage<AnyRecord>>(
+      ctx,
+      "meetRecords",
       `conferenceRecords?${params}`,
-      accessToken,
     );
     records.push(...(page.conferenceRecords ?? []));
-    pageToken = page.nextPageToken;
+    pageToken = pages.next(page.nextPageToken);
   } while (pageToken);
   return records;
 }
 
 async function listMeetParticipants(
-  accessToken: string,
+  ctx: GoogleReadContext,
   recordName: string,
   includeSessions: boolean,
 ): Promise<AnyParticipant[]> {
   const participants = await listAllMeet<AnyParticipant>(
     `${recordName}/participants?pageSize=100`,
     "participants",
-    accessToken,
+    ctx,
   );
   if (!includeSessions) return participants;
   for (const participant of participants) {
@@ -418,7 +417,7 @@ async function listMeetParticipants(
       participant.participantSessions = await listAllMeet<AnySession>(
         `${participant.name}/participantSessions?pageSize=100`,
         "participantSessions",
-        accessToken,
+        ctx,
       );
     }
   }
@@ -428,51 +427,24 @@ async function listMeetParticipants(
 async function listAllMeet<T>(
   path: string,
   field: "participants" | "participantSessions",
-  accessToken: string,
+  ctx: GoogleReadContext,
 ): Promise<T[]> {
   const out: T[] = [];
+  const pages = ctx.policy.pages();
   let next = path;
   while (next) {
-    const page = await meetGet<MeetListPage<T>>(next, accessToken);
+    const page = await googleGetJson<MeetListPage<T>>(
+      ctx,
+      field === "participants" ? "meetParticipants" : "meetParticipantSessions",
+      next,
+    );
     out.push(...(page[field] ?? []));
-    next = page.nextPageToken
-      ? `${path}${path.includes("?") ? "&" : "?"}pageToken=${encodeURIComponent(page.nextPageToken)}`
+    const token = pages.next(page.nextPageToken);
+    next = token
+      ? `${path}${path.includes("?") ? "&" : "?"}pageToken=${encodeURIComponent(token)}`
       : "";
   }
   return out;
-}
-
-async function calendarGet<T>(url: string, accessToken: string): Promise<T> {
-  const res = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      Accept: "application/json",
-    },
-  });
-  const text = await res.text();
-  if (!res.ok)
-    throw new Error(
-      `Google Calendar API returned HTTP ${res.status}: ${text.slice(0, 500)}`,
-    );
-  return text ? (JSON.parse(text) as T) : ({} as T);
-}
-
-async function meetGet<T>(pathOrUrl: string, accessToken: string): Promise<T> {
-  const url = pathOrUrl.startsWith("http")
-    ? pathOrUrl
-    : `${MEET_API_BASE}${pathOrUrl.replace(/^\//, "")}`;
-  const res = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      Accept: "application/json",
-    },
-  });
-  const text = await res.text();
-  if (!res.ok)
-    throw new Error(
-      `Google Meet API returned HTTP ${res.status}: ${text.slice(0, 500)}`,
-    );
-  return text ? (JSON.parse(text) as T) : ({} as T);
 }
 
 function normalizeCalendarMatch(
@@ -481,6 +453,7 @@ function normalizeCalendarMatch(
   meetStart: string | null | undefined,
   meetEnd: string | null | undefined,
   includeDescription: boolean,
+  timeZone: string,
 ): CalendarMatchForMeet {
   const start = event.start?.dateTime ?? event.start?.date ?? null;
   const end = event.end?.dateTime ?? event.end?.date ?? null;
@@ -499,10 +472,10 @@ function normalizeCalendarMatch(
     end,
     localStart: event.start?.date
       ? event.start.date
-      : formatLocalDateTime(event.start?.dateTime),
+      : formatLocalDateTime(event.start?.dateTime, timeZone),
     localEnd: event.end?.date
       ? event.end.date
-      : formatLocalDateTime(event.end?.dateTime),
+      : formatLocalDateTime(event.end?.dateTime, timeZone),
     meetingCode: code,
     responseStatus: selfAttendee(event)?.responseStatus ?? null,
     overlapSeconds: overlap,
@@ -523,6 +496,7 @@ function normalizeMeetRecordMatch(
   eventEnd: string | null | undefined,
   artifacts: MeetArtifact[],
   artifactErrors: string[],
+  timeZone: string,
 ): MeetRecordForCalendarEvent {
   const overlap = overlapSeconds(
     eventStart,
@@ -536,8 +510,8 @@ function normalizeMeetRecordMatch(
     meetingUri: space?.meetingUri ?? null,
     startTime: record.startTime ?? null,
     endTime: record.endTime ?? null,
-    localStart: formatLocalDateTime(record.startTime),
-    localEnd: formatLocalDateTime(record.endTime),
+    localStart: formatLocalDateTime(record.startTime, timeZone),
+    localEnd: formatLocalDateTime(record.endTime, timeZone),
     overlapSeconds: overlap,
     overlap: formatDuration(overlap),
     participantCount: participants.length,
@@ -554,8 +528,8 @@ function normalizeMeetRecordMatch(
         (session: AnySession) => ({
           startTime: session.startTime ?? null,
           endTime: session.endTime ?? null,
-          localStart: formatLocalDateTime(session.startTime),
-          localEnd: formatLocalDateTime(session.endTime),
+          localStart: formatLocalDateTime(session.startTime, timeZone),
+          localEnd: formatLocalDateTime(session.endTime, timeZone),
           durationSeconds: durationSeconds(session.startTime, session.endTime),
           duration: formatDuration(
             durationSeconds(session.startTime, session.endTime),
@@ -602,11 +576,17 @@ function participantDisplayName(participant: AnyParticipant): string | null {
   );
 }
 
-function localDayRangeForInstant(value: string): { from: string; to: string } {
-  return localDayRange(localDateOf(value));
+function localDayRangeForInstant(
+  value: string,
+  timeZone: string,
+): { from: string; to: string } {
+  return localDayRange(localDateOf(value, timeZone), timeZone);
 }
 
-function localDayRangeForEventStart(start: AnyEvent): {
+function localDayRangeForEventStart(
+  start: AnyEvent,
+  timeZone: string,
+): {
   from: string;
   to: string;
 } {
@@ -614,8 +594,8 @@ function localDayRangeForEventStart(start: AnyEvent): {
     start?.dateTime ??
     (start?.date ? `${start.date}T00:00:00Z` : new Date().toISOString());
   return start?.date
-    ? localDayRange(start.date)
-    : localDayRangeForInstant(value);
+    ? localDayRange(start.date, timeZone)
+    : localDayRangeForInstant(value, timeZone);
 }
 
 function epochMs(value: string | null | undefined): number | null {

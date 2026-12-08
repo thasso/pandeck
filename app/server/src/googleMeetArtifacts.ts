@@ -1,6 +1,5 @@
-import { errorText } from "./errors.ts";
-import { formatLocalDateTime } from "./googleTime.ts";
-const MEET_API_BASE = "https://meet.googleapis.com/v2/";
+import { type GoogleReadContext, googleGetJson } from "./googleApi.ts";
+import { formatLocalDateTime } from "./googleReadTime.ts";
 
 type MeetArtifactKind = "transcript" | "recording";
 
@@ -70,12 +69,12 @@ type MeetListPage<T> = {
 };
 
 export async function listMeetArtifactsForConferenceRecord({
-  accessToken,
+  ctx,
   recordName,
   includeTranscriptEntries = false,
   transcriptPreviewChars = 2000,
 }: {
-  accessToken: string;
+  ctx: GoogleReadContext;
   recordName: string | null | undefined;
   includeTranscriptEntries?: boolean;
   transcriptPreviewChars?: number;
@@ -88,32 +87,34 @@ export async function listMeetArtifactsForConferenceRecord({
     const transcripts = await listAllMeet<MeetTranscript>(
       `${recordName}/transcripts?pageSize=100`,
       "transcripts",
-      accessToken,
+      ctx,
     );
     for (const transcript of transcripts) {
       artifacts.push(
         await normalizeTranscript(
           transcript,
-          accessToken,
+          ctx,
           includeTranscriptEntries,
           transcriptPreviewChars,
         ),
       );
     }
   } catch (err) {
-    errors.push(`transcripts: ${errorText(err)}`);
+    if (ctx.policy.isTerminal(err)) throw err;
+    errors.push(`transcripts: ${ctx.policy.describeFailure(err)}`);
   }
 
   try {
     const recordings = await listAllMeet<MeetRecording>(
       `${recordName}/recordings?pageSize=100`,
       "recordings",
-      accessToken,
+      ctx,
     );
     for (const recording of recordings)
-      artifacts.push(normalizeRecording(recording));
+      artifacts.push(normalizeRecording(recording, ctx.timeZone));
   } catch (err) {
-    errors.push(`recordings: ${errorText(err)}`);
+    if (ctx.policy.isTerminal(err)) throw err;
+    errors.push(`recordings: ${ctx.policy.describeFailure(err)}`);
   }
 
   return { artifacts, errors };
@@ -121,7 +122,7 @@ export async function listMeetArtifactsForConferenceRecord({
 
 async function normalizeTranscript(
   transcript: MeetTranscript,
-  accessToken: string,
+  ctx: GoogleReadContext,
   includeEntries: boolean,
   previewChars: number,
 ): Promise<MeetArtifact> {
@@ -132,7 +133,7 @@ async function normalizeTranscript(
       const entries = await listAllMeet<MeetTranscriptEntry>(
         `${transcript.name}/entries?pageSize=100`,
         "transcriptEntries",
-        accessToken,
+        ctx,
       );
       entryCount = entries.length;
       const text = entries
@@ -142,7 +143,8 @@ async function normalizeTranscript(
       textPreview =
         text.length > previewChars ? `${text.slice(0, previewChars)}…` : text;
     } catch (err) {
-      textPreview = `Could not load transcript entries: ${errorText(err)}`;
+      if (ctx.policy.isTerminal(err)) throw err;
+      textPreview = `Could not load transcript entries: ${ctx.policy.describeFailure(err)}`;
     }
   }
 
@@ -156,8 +158,8 @@ async function normalizeTranscript(
     state: transcript.state ?? null,
     startTime: transcript.startTime ?? null,
     endTime: transcript.endTime ?? null,
-    localStart: formatLocalDateTime(transcript.startTime),
-    localEnd: formatLocalDateTime(transcript.endTime),
+    localStart: formatLocalDateTime(transcript.startTime, ctx.timeZone),
+    localEnd: formatLocalDateTime(transcript.endTime, ctx.timeZone),
     driveFileId,
     documentId: driveFileId,
     webViewLink: driveFileId
@@ -170,7 +172,10 @@ async function normalizeTranscript(
   };
 }
 
-function normalizeRecording(recording: MeetRecording): MeetArtifact {
+function normalizeRecording(
+  recording: MeetRecording,
+  timeZone: string,
+): MeetArtifact {
   const file = recording.driveDestination?.file ?? null;
   const exportUri = recording.driveDestination?.exportUri ?? null;
   const driveFileId = extractDriveFileId(file) ?? extractDriveFileId(exportUri);
@@ -180,8 +185,8 @@ function normalizeRecording(recording: MeetRecording): MeetArtifact {
     state: recording.state ?? null,
     startTime: recording.startTime ?? null,
     endTime: recording.endTime ?? null,
-    localStart: formatLocalDateTime(recording.startTime),
-    localEnd: formatLocalDateTime(recording.endTime),
+    localStart: formatLocalDateTime(recording.startTime, timeZone),
+    localEnd: formatLocalDateTime(recording.endTime, timeZone),
     driveFileId,
     documentId: null,
     webViewLink: driveFileId
@@ -192,39 +197,33 @@ function normalizeRecording(recording: MeetRecording): MeetArtifact {
   };
 }
 
+const MEET_ARTIFACT_ENDPOINT = {
+  transcripts: "meetTranscripts",
+  recordings: "meetRecordings",
+  transcriptEntries: "meetTranscriptEntries",
+} as const;
+
 async function listAllMeet<T>(
   path: string,
   field: "transcripts" | "recordings" | "transcriptEntries",
-  accessToken: string,
+  ctx: GoogleReadContext,
 ): Promise<T[]> {
   const out: T[] = [];
+  const pages = ctx.policy.pages();
   let next = path;
   while (next) {
-    const page = await meetGet<MeetListPage<T>>(next, accessToken);
+    const page = await googleGetJson<MeetListPage<T>>(
+      ctx,
+      MEET_ARTIFACT_ENDPOINT[field],
+      next,
+    );
     out.push(...(page[field] ?? []));
-    next = page.nextPageToken
-      ? `${path}${path.includes("?") ? "&" : "?"}pageToken=${encodeURIComponent(page.nextPageToken)}`
+    const token = pages.next(page.nextPageToken);
+    next = token
+      ? `${path}${path.includes("?") ? "&" : "?"}pageToken=${encodeURIComponent(token)}`
       : "";
   }
   return out;
-}
-
-async function meetGet<T>(pathOrUrl: string, accessToken: string): Promise<T> {
-  const url = pathOrUrl.startsWith("http")
-    ? pathOrUrl
-    : `${MEET_API_BASE}${pathOrUrl.replace(/^\//, "")}`;
-  const res = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      Accept: "application/json",
-    },
-  });
-  const text = await res.text();
-  if (!res.ok)
-    throw new Error(
-      `Google Meet API returned HTTP ${res.status}: ${text.slice(0, 500)}`,
-    );
-  return text ? (JSON.parse(text) as T) : ({} as T);
 }
 
 function extractDriveFileId(value: string | null | undefined): string | null {

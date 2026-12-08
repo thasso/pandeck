@@ -3204,8 +3204,8 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
 (Task-1439), two file tools, `confluence_download_attachment` (Task-1441) and
 `github_download_file` (Task-1566), four Slack read tools: `slack_search`,
 `slack_conversation_read`, `slack_thread_read` and `slack_unread` (Task-1454),
-eleven GitHub read tools (Task-1449, below), and one Jira write tool,
-`jira_mutate_issue` (Task-1463).
+eleven GitHub read tools (Task-1449, below), five Google read tools (Task-1574,
+below), and one Jira write tool, `jira_mutate_issue` (Task-1463).
 
 - **Host** (`gatewayTools/`, loaded only by the edge's composition
   `gatewayEdge.ts`, which both edge entries run): one module per tool
@@ -3575,6 +3575,88 @@ eleven GitHub read tools (Task-1449, below), and one Jira write tool,
   in effect), the bytes not matching size and sha, the raw download failing, and
   the read tools' texts above.
 
+- **Google reads** (Task-1574, Task-1458 plan v03 PR2).
+  `google_calendar_list_events`, `google_drive_search_files`,
+  `google_drive_get_file`, `google_gmail_read` and `google_meet_list_records`
+  (`gatewayTools/googleReads.ts`, action key `google:<name without google_>`,
+  read-only) run the local tools' state-free read core (`googleApi.ts`,
+  `googleAnswerShapes.ts`, `googleReadTime.ts`, `googleReadSchemas.ts`,
+  `googleCalendarRead.ts`, `googleDriveRead.ts`, `googleGmailRead.ts`,
+  `googleMeetRead.ts`, `googleMeetArtifacts.ts`, `googleWorkspaceLinking.ts`) as
+  the calling user with the vault's Google access view (`gatewayTools/google.ts`
+  decodes it with the vault's bounds). Where the edge differs from the local
+  tools: no `render` (the edge has no cards); every schema gains an optional
+  IANA `timeZone`, and the answer's top-level `timeZone` names the zone used;
+  `google_drive_get_file`'s description does not name `google_drive_download`; a
+  folder or a non-text file answers the edge's own text. Otherwise an answer is
+  the local tool's payload with only `timeZone` added.
+
+  **Order.** Input checks (`timeZone`, then the core's own refusals) run before
+  the vault read; then the area gate; then the zone; then the read. The gate
+  needs every area the call reads in `gatewayUiGoogleAreas(view.scope)`
+  (`@assistant/shared/gatewayUi`, exact scope membership): Calendar (plus Meet
+  with `includeMeetRecords` or `includeMeetArtifacts`), Drive, Gmail, Meet (plus
+  Calendar with `includeCalendarMatches`). The first missing area, in Gmail,
+  Drive, Calendar, Meet order, answers "Google did not grant `<Area>`; connect
+  Google again on the gateway's page and allow it." with no Google request. The
+  zone is the input, else the user's Calendar setting
+  (`users/me/settings/timezone`, only with Calendar granted, cached per the
+  view's `subject` for 10 minutes, at most 256 users), else UTC. `timeZone` is
+  captured at call start; a settings change during an in-flight call takes
+  effect on the next call. Gmail's label cache is also keyed by `subject`
+  (local: one key, as before).
+
+  **Edge policy** (`edgeReadPolicy`, fresh per call; the local tools keep
+  `LOCAL_POLICY`, today's behavior). Requests go only to
+  `https://www.googleapis.com/calendar/v3/`,
+  `https://www.googleapis.com/drive/v3/`,
+  `https://gmail.googleapis.com/gmail/v1/users/me/` and
+  `https://meet.googleapis.com/v2/`, joined with a relative path the core builds
+  (caller ids encoded; no scheme, leading slash, backslash, `.` or `..`
+  segment), the token only as `Authorization: Bearer`, redirects never followed
+  (`redirect: "manual"`, a 3xx answers its status). A Meet resource name from an
+  answer must match
+  `^(conferenceRecords|spaces)/[A-Za-z0-9._~-]+(/(participants|participantSessions|transcripts|recordings|entries)/[A-Za-z0-9._~-]+)*$`
+  without a `.` or `..` segment before any request uses it. Every 2xx JSON
+  answer must have its endpoint's minimum shape (`googleAnswerShapes.ts`; an
+  empty body fails); the attachment endpoint is checked too, though no edge tool
+  reads it. Limits: 16 MiB per JSON answer, 200 requests and 48 MiB per call, 50
+  pages per listing, and a repeated page token is unreadable. Drive text is read
+  only up to `maxChars + 1` decoded UTF-16 units, then the body is cancelled, so
+  an error after that prefix is never seen. An abort, a 401, missing scope and a
+  too-large answer end the call: no later request starts, also from the nested
+  catches (transcripts, recordings, transcript entries), which record any other
+  failure as their fixed prefix plus the text below. An error answer keeps its
+  status when its body cannot be read: the body counts as empty, so a 401 still
+  ends the call and a 403 is never taken for missing scope without a readable
+  reason. Only an abort, or a too-large body on a status other than 401, takes
+  precedence over the status. A Drive export tries the next format only after
+  HTTP 400. Result limits: 150,000 characters for `google_drive_search_files`,
+  250,000 for the others.
+
+  **Texts**, answered `tool_error`, never Google's status line, body, reason, a
+  header or an input value: input refusals use the local wording without the
+  value; 401 is "Google rejected the credential; connect Google again on the
+  gateway's page."; a 403 with `insufficientPermissions` or
+  `ACCESS_TOKEN_SCOPE_INSUFFICIENT` is that API's area text; a 429, or a 403 for
+  `rateLimitExceeded` or `userRateLimitExceeded`, is "Google is rate-limiting
+  the `<API>` API; try again in a minute."; 404 is "Google found no such item,
+  or this user cannot read it."; another 4xx is "Google refused the `<API>`
+  read."; 3xx and 5xx are "Google answered HTTP `<status>`."; a misshapen answer
+  is "Google's answer could not be read."; a limit is "Google's answer was too
+  large to read."; a network or body-stream failure is "Google did not answer;
+  try again." Credential outcomes: "Google is not connected for this user;
+  connect it on the gateway's page.", the rejected text above, "The stored
+  Google credential is invalid; connect Google again on the gateway's page." and
+  the vault's own locked and unavailable texts.
+
+  **Log.** Once the view decodes, before any Google request, the host logs
+  `google view <tool> client <clientId> expires <YYYY-MM-DDTHH:MM:SSZ>` (the
+  view's `expiresAt`, UTC, to the second), then the call's usual
+  `tool <name> client <clientId> ok|<code> <ms>ms` line. Neither holds the
+  token, email, scope, zone or input. Client mode does not offer the five:
+  `google` is no remote product, so Pandeck drops them from the edge's listing.
+
 - **`/mcp`** on the model port, reached by a harness through the box's relay at
   `http://127.0.0.1:<relay port>/mcp`: stateless Streamable HTTP with JSON
   responses, one fresh SDK server and transport per POST. The gate needs the
@@ -3778,7 +3860,10 @@ eleven GitHub read tools (Task-1449, below), and one Jira write tool,
   ("Google refresh answer unusable"). The protocol is documented but first
   observed by the live smoke, so every shape outside it fails closed. Only
   connect writes a Google record; a put is refused. Nothing revokes the grant at
-  Google: a clear deletes the record only.
+  Google: a clear deletes the record only. The edge's Google reads ("Google
+  reads" under "Tools on the edge") read this view per call; a Google 401 there
+  answers the reconnect text but does not invalidate the vault's cached view,
+  which the vault refreshes by its own rule.
 - **Rotation recovery.** Sealing is best-effort, as for every vault writer: the
   rename can succeed while the seal fails (logged, the sweep retries), or the
   vault can die between the two. The rotated record then exists only in the
