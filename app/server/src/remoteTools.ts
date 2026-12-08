@@ -74,8 +74,9 @@ const PRODUCT_READS: Partial<Record<RemoteProduct, ReadonlySet<string>>> = {
     "github_get_actions_run",
     "github_get_actions_job_log",
   ]),
-  // The five reads (Task-1575). The Gmail archive and the Drive download
-  // stay out until their client half admits them (Task-1576).
+  // The five reads (Task-1575). The Gmail archive is a write
+  // ({@link WRITE_TOOLS}, Task-1576), decided before this list; the Drive
+  // download stays out until its client half admits it.
   google: new Set([
     "google_calendar_list_events",
     "google_drive_search_files",
@@ -94,9 +95,13 @@ const PRODUCT_READS: Partial<Record<RemoteProduct, ReadonlySet<string>>> = {
 const WRITE_TOOLS = {
   jira_mutate_issue: { product: "jira", kind: "jiraIssue" },
   confluence_mutate_page: { product: "confluence", kind: "confluencePage" },
+  google_gmail_archive: { product: "google", kind: "gmailArchive" },
 } as const satisfies Record<
   string,
-  { product: RemoteProduct; kind: "jiraIssue" | "confluencePage" }
+  {
+    product: RemoteProduct;
+    kind: "jiraIssue" | "confluencePage" | "gmailArchive";
+  }
 >;
 
 export type RemoteWriteName = keyof typeof WRITE_TOOLS;

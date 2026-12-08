@@ -931,18 +931,23 @@ const GOOGLE_READ_NAMES = [
   "google_meet_list_records",
 ];
 
-/** The edge's five real Google reads, as the listing carries them. */
-function edgeGoogleReads() {
+/** The edge's real Google listing: the five reads, then the archive. */
+function edgeGoogleListing() {
   const listed = createEdgeTools({ log: () => {} })
     .host.list()
     .filter((t) => t.name.startsWith("google_"));
   assert.deepEqual(
     listed.map((t) => t.name),
-    GOOGLE_READ_NAMES,
+    [...GOOGLE_READ_NAMES, "google_gmail_archive"],
   );
   return listed.map(
     (t) => JSON.parse(JSON.stringify(t)) as Record<string, unknown>,
   );
+}
+
+/** The edge's five real Google reads, as the listing carries them. */
+function edgeGoogleReads() {
+  return edgeGoogleListing().filter((t) => t.effect === "read");
 }
 
 test("Google accepts the edge's five real reads as listed, and only those (Task-1575 AC1)", () => {
@@ -950,16 +955,10 @@ test("Google accepts the edge's five real reads as listed, and only those (Task-
   const first = reads[0]!;
   const listing = [
     ...reads,
-    // Each dropped: the archive is a write not in WRITE_TOOLS, the download
-    // carries `file` and is not in FILE_TOOLS (both Task-1576), and a read
-    // not on the closed list.
-    {
-      ...first,
-      name: "google_gmail_archive",
-      effect: "write",
-      actionKey: "google:write",
-      twoPhase: true,
-    },
+    // Each dropped: the archive declared as a read (Task-1576 admits it
+    // only as its write), the download, which carries `file` and is not in
+    // FILE_TOOLS (Task-1576 M3), and a read not on the closed list.
+    { ...first, name: "google_gmail_archive" },
     {
       ...first,
       name: "google_drive_download",
@@ -982,6 +981,41 @@ test("Google accepts the edge's five real reads as listed, and only those (Task-
       { ...first, effect: "write", actionKey: "google:write" },
     ]),
     [],
+  );
+});
+
+test("Google accepts the edge's real archive as its two-phase write, after the reads, and only so (Task-1576 AC10)", () => {
+  const listing = edgeGoogleListing();
+  const archive = listing.at(-1)!;
+  assert.deepEqual(
+    acceptRemoteTools(listing).map((t) => t.name),
+    [...GOOGLE_READ_NAMES, "google_gmail_archive"],
+  );
+  assert.deepEqual(acceptRemoteTools([archive]), [
+    {
+      name: "google_gmail_archive",
+      effect: "write",
+      actionKey: "google:write",
+      product: "google",
+      kind: "gmailArchive",
+      twoPhase: true,
+    },
+  ]);
+  const { twoPhase: _twoPhase, ...oneCall } = archive;
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  log.mockClear();
+  for (const variant of [
+    { ...archive, actionKey: "google:read" },
+    { ...archive, effect: "read" },
+    { ...archive, actionKey: "jira:write" },
+    oneCall,
+  ])
+    assert.deepEqual(acceptRemoteTools([variant]), [], JSON.stringify(variant));
+  assert.deepEqual(
+    log.mock.calls,
+    Array.from({ length: 4 }, () => [
+      "[remote-tools] dropped 1 gateway tool(s)",
+    ]),
   );
 });
 

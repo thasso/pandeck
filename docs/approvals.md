@@ -88,31 +88,34 @@ at the start of a resolution, before `prepare` or `execute` runs and whether a
 click or a grant approved it, a card whose route its executor does not list
 fails with "This change was prepared for a route this server version can't
 apply. Nothing was written; ask for it again." A card without a route runs as
-before, and a rejection never consults the executor. The `jiraIssue` and
-`confluencePage` executors list `gateway` (below); a routed card left behind by
-a release that no longer lists its route fails closed.
+before, and a rejection never consults the executor. The `jiraIssue`,
+`confluencePage` and `gmailArchive` executors list `gateway` (below); a routed
+card left behind by a release that no longer lists its route fails closed.
 
 ## Gateway-prepared cards
 
-In gateway client mode (`docs/workers.md` "Client mode"), `jira_mutate_issue`
-and `confluence_mutate_page` prepare on the gateway and raise the same
-`jiraIssue` or `confluencePage` card as the local tools, with context
-`{via: "gateway"}` (Task-1463 P6b). The card, its grant keys and the idle and
-boot paths are unchanged. Approved, by a click or a grant, the kind's executor
-sends the card's items to the gateway's `tools.apply`
+In gateway client mode (`docs/workers.md` "Client mode"), `jira_mutate_issue`,
+`confluence_mutate_page` and `google_gmail_archive` prepare on the gateway and
+raise the same `jiraIssue`, `confluencePage` or `gmailArchive` card as the local
+tools, with context `{via: "gateway"}` (Task-1463 P6b, Task-1576); the Gmail
+card's context also holds `googleSubject`, the gateway's Google account id,
+which is its apply's `site`. The card, its grant keys and the idle and boot
+paths are unchanged. Approved, by a click or a grant, the kind's executor sends
+the card's items to the gateway's `tools.apply`
 (`tools/gateway/remoteApply.ts`); it never reads local credentials, on any path.
 
 Before it sends, in order: the body's kind; client mode, else "This change was
 prepared on the credential gateway, which this server no longer uses. Nothing
 was written; ask for it again."; the items without result fields through the
-closed proposal check and the Atlassian site pattern, else "This proposal can't
-be sent to the gateway. Nothing was written; ask for it again."; then a wait of
-up to 15 s for the link's first listing after a boot. With nothing awaited
-between check and send it then rechecks the connection ("The credential gateway
-is unreachable. Nothing was written; ask for the change again."), the product's
-toggle (its disabled text plus "Nothing was written.") and the listing's
-two-phase offer ("The gateway no longer offers this change. Nothing was
-written."). After the wait there is no reconnect wait.
+closed proposal check and the Atlassian site pattern (for Gmail, a
+`googleSubject` of printable ASCII up to 253 characters), else "This proposal
+can't be sent to the gateway. Nothing was written; ask for it again."; then a
+wait of up to 15 s for the link's first listing after a boot. With nothing
+awaited between check and send it then rechecks the connection ("The credential
+gateway is unreachable. Nothing was written; ask for the change again."), the
+product's toggle (its disabled text plus "Nothing was written.") and the
+listing's two-phase offer ("The gateway no longer offers this change. Nothing
+was written."). After the wait there is no reconnect wait.
 
 After the send, one table decides the card:
 
@@ -129,16 +132,22 @@ After the send, one table decides the card:
 "May have written" reads: "The gateway did not confirm the result. Changes may
 have been written, and a change already sent can still finish within about a
 minute. Wait a minute, then check the site; ask again only for what is missing.
-Don't approve the same change again unchecked." A summary gains "Some result
-details were too long to return." when the edge trimmed results, and "Some
-failed changes may have been partly written before they failed; …" when an item
-that failed may have written. An all-failed card ends "Nothing was written."
-only when the edge certifies no write left it. Only a request never sent, or an
-answer certified `effects: "none"`, claims nothing was written; an item's error
-can still quote Jira's or Confluence's own reason, whatever it says, and that
-quote never decides a claim. Every record is checked before any is merged, so a
-card is never half-merged. An answer that arrives after the 55 s bound is
-dropped and never changes the decided card.
+Don't approve the same change again unchecked." A Gmail card's reads: "The
+gateway did not confirm the archive. Some of these emails may already be
+archived, and an archive already sent can still finish within about a minute.
+Wait a minute, then check the inbox; ask again only for what is still there.
+Don't approve the same archive again unchecked." Its records must each be
+exactly `{messageId, effects: "possible"}` for the item sent, and success shows
+the local "Archived N emails". A summary gains "Some result details were too
+long to return." when the edge trimmed results, and "Some failed changes may
+have been partly written before they failed; …" when an item that failed may
+have written. An all-failed card ends "Nothing was written." only when the edge
+certifies no write left it. Only a request never sent, or an answer certified
+`effects: "none"`, claims nothing was written; an item's error can still quote
+Jira's or Confluence's own reason, whatever it says, and that quote never
+decides a claim. Every record is checked before any is merged, so a card is
+never half-merged. An answer that arrives after the 55 s bound is dropped and
+never changes the decided card.
 
 **Upload cards** (Task-1441 P8a, `docs/workers.md` "Gateway uploads"). A
 `confluencePage` card with `uploadAttachment` items is the local card: it shows

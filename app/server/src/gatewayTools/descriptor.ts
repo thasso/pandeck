@@ -283,8 +283,13 @@ export type AtlassianToolDescriptor = ToolDescriptorBase & {
   phases?: TwoPhaseTool;
 };
 
-/** A two-phase tool's prepare context (Task-1441 P8a, v09 P1(b)). */
-export interface PrepareContext extends ToolContext<AtlassianCredential> {
+/**
+ * A two-phase tool's prepare context (Task-1441 P8a, v09 P1(b)), generic in
+ * the integration's credential (Task-1576: Google's access view).
+ */
+export interface PrepareContext<
+  C = AtlassianCredential,
+> extends ToolContext<C> {
   /**
    * The upload sources a client connection's `tools.prepare` declared, by
    * `stagedAttachmentId`; set only by the host from that option, never from
@@ -294,7 +299,7 @@ export interface PrepareContext extends ToolContext<AtlassianCredential> {
 }
 
 /** What a two-phase tool's apply runs with besides its request deadline. */
-export interface ApplyContext extends ToolContext<AtlassianCredential> {
+export interface ApplyContext<C = AtlassianCredential> extends ToolContext<C> {
   /** Aborts only at the deadline: a cancel never aborts a running request. */
   signal: AbortSignal;
   /** The caller's cancel or connection end: no further item starts. */
@@ -308,15 +313,15 @@ export interface ApplyContext extends ToolContext<AtlassianCredential> {
   upload?: AttachedUpload;
 }
 
-/** A write tool's two phases (Task-1463 P6a). */
-export interface TwoPhaseTool {
+/** A write tool's two phases (Task-1463 P6a), `C` its credential. */
+export interface TwoPhaseTool<C = AtlassianCredential> {
   /** Gates, then the credential, then the shared prepare; sends no write. */
   prepare(
     params: Record<string, unknown>,
-    ctx: PrepareContext,
+    ctx: PrepareContext<C>,
   ): Promise<PreparedProposal>;
   /** Gates, credential, site, closed check, then the shared apply. */
-  apply(request: ApplyRequest, ctx: ApplyContext): Promise<ApplyAnswer>;
+  apply(request: ApplyRequest, ctx: ApplyContext<C>): Promise<ApplyAnswer>;
 }
 
 /** A tool run with the user's Slack access view (Task-1454). */
@@ -348,7 +353,7 @@ export type GithubToolDescriptor = ToolDescriptorBase & {
   ): Promise<unknown>;
 };
 
-/** A read run with the user's Google access view (Task-1574). */
+/** A tool run with the user's Google access view (Task-1574). */
 export type GoogleToolDescriptor = ToolDescriptorBase & {
   integration: "google";
   /** Answers a JSON-serializable result; params passed the schema. */
@@ -356,6 +361,11 @@ export type GoogleToolDescriptor = ToolDescriptorBase & {
     params: Record<string, unknown>,
     ctx: ToolContext<GoogleAccessView>,
   ): Promise<unknown>;
+  /**
+   * A write's two phases for a client connection (Task-1576, the Gmail
+   * archive); `/mcp` keeps `execute`.
+   */
+  phases?: TwoPhaseTool<GoogleAccessView>;
 };
 
 /**

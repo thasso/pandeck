@@ -776,6 +776,7 @@ test("the gateway write and file tools and the card leaves reach no catalog, too
     "tools/gateway/remoteToolGroup.ts",
     "tools/jira/jiraTools.ts",
     "tools/confluence/confluenceTools.ts",
+    "tools/google/googleGmailArchiveTools.ts",
   ];
   for (const entry of [
     "tools/gateway/remoteWrites.ts",
@@ -783,6 +784,7 @@ test("the gateway write and file tools and the card leaves reach no catalog, too
     "tools/gateway/remoteFiles.ts",
     "tools/jira/jiraProposalCard.ts",
     "tools/confluence/confluenceProposalCard.ts",
+    "gmailArchive.ts",
   ]) {
     const reach = staticReach(entry);
     assert.ok(reach.modules.length > 1, `the walk from ${entry} imports`);
@@ -798,6 +800,11 @@ test("the gateway write and file tools and the card leaves reach no catalog, too
     ),
     "the walk reaches the leaves",
   );
+  // The Gmail archive leaf (Task-1576) loads only the closed rule kit.
+  assert.deepEqual(staticReach("gmailArchive.ts").modules.toSorted(), [
+    "gmailArchive.ts",
+    "mutationCheckRules.ts",
+  ]);
   // The texts both share load nothing at all.
   assert.deepEqual(staticReach("tools/gateway/remoteWriteRules.ts").modules, [
     "tools/gateway/remoteWriteRules.ts",
@@ -817,6 +824,7 @@ test("each product's apply summary is defined exactly once", () => {
   for (const name of [
     "summarizeJiraApplication",
     "summarizeConfluenceApplication",
+    "summarizeGmailArchive",
   ]) {
     const definitions: string[] = [];
     for (const path of sourceFiles(SRC_ROOT)) {

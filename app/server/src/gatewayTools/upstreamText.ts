@@ -13,6 +13,12 @@
 import type { AtlassianCredential } from "./descriptor.ts";
 
 /**
+ * Whose secret a text is checked against: an Atlassian credential, or any
+ * bearer view (Task-1576: Google's access view) by its access token.
+ */
+type SecretHolder = AtlassianCredential | { accessToken: string };
+
+/**
  * Words that mark a header or scheme; a text holding one is never shown.
  * `bearer`/`basic` count when any whitespace or control character (C0, DEL,
  * C1) follows, so `Bearer\tX` or `Bearer\u0085X` cannot slip past once the
@@ -35,7 +41,7 @@ export function withoutControls(text: string): string {
 }
 
 /** Every form the call's secret could take in a text. */
-export function secretForms(credential: AtlassianCredential): string[] {
+export function secretForms(credential: SecretHolder): string[] {
   if ("accessToken" in credential) return [credential.accessToken];
   const basic = Buffer.from(`${credential.email}:${credential.token}`).toString(
     "base64",
@@ -55,10 +61,7 @@ export function hasAuthMarker(value: string): boolean {
  * marker, any secret form, or any piece of 16 or more characters of one,
  * anywhere in it or in its control-stripped form.
  */
-export function holdsSecret(
-  value: string,
-  credential: AtlassianCredential,
-): boolean {
+export function holdsSecret(value: string, credential: SecretHolder): boolean {
   return [value, withoutControls(value)].some(
     (form) => secretSpans(form, credential).length > 0,
   );
@@ -77,7 +80,7 @@ export function holdsSecret(
  */
 export function carriesSecret(
   value: unknown,
-  credential: AtlassianCredential,
+  credential: SecretHolder,
 ): boolean {
   const parts = secretParts(credential);
   const holds = (text: string) =>
@@ -102,7 +105,7 @@ export function carriesSecret(
 }
 
 /** The call's secret forms and every 16-character piece of them. */
-function secretParts(credential: AtlassianCredential): {
+function secretParts(credential: SecretHolder): {
   secrets: string[];
   pieces: Set<string>;
 } {
@@ -122,7 +125,7 @@ function secretParts(credential: AtlassianCredential): {
  */
 function secretSpans(
   text: string,
-  credential: AtlassianCredential,
+  credential: SecretHolder,
   markers = true,
   { secrets, pieces } = secretParts(credential),
 ): Array<[number, number]> {
@@ -144,7 +147,7 @@ function secretSpans(
 }
 
 /** `text` with each run of overlapping or touching secret spans as `REDACTED`. */
-function redacted(text: string, credential: AtlassianCredential): string {
+function redacted(text: string, credential: SecretHolder): string {
   let out = "";
   let from = 0;
   let end = -1;
@@ -224,7 +227,7 @@ const ESCAPINGS = 2;
  */
 export function leaks(
   text: string,
-  credential: AtlassianCredential,
+  credential: SecretHolder,
   escapings = ESCAPINGS,
 ): boolean {
   let form = text;
@@ -246,7 +249,7 @@ export function leaks(
  */
 export function vettedText(
   text: string,
-  credential: AtlassianCredential,
+  credential: SecretHolder,
   options: { max: number; fallback: string },
 ): string {
   const shown = cappedRedacted(

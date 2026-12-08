@@ -9,6 +9,7 @@ import {
 } from "./confluenceMutatePage.ts";
 import { confluenceSearch } from "./confluenceSearch.ts";
 import type { ToolDescriptor } from "./descriptor.ts";
+import { googleGmailArchive } from "./gmailArchive.ts";
 import { githubDownloadFile } from "./githubDownload.ts";
 import { GITHUB_EDGE_READS } from "./githubReads.ts";
 import { GOOGLE_EDGE_READS } from "./googleReads.ts";
@@ -47,6 +48,7 @@ export function edgeTools(
     confluenceMutatePageTool(
       options.confluenceDeletes ?? confluenceDeleteSwitchFor(undefined),
     ),
+    googleGmailArchive,
   ];
 }
 

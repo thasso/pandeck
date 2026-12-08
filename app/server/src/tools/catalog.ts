@@ -765,7 +765,8 @@ function commonToolGroups(agentType: AgentType): UnclassifiedToolGroup[] {
  * exactly as `gateway-github` replaces GitHub's read groups (a local tool of
  * the same name would drop its remote twin in {@link classifyToolGroups}), so
  * no agent path reads or refreshes the local Google token. The Gmail archive
- * and the Drive download are absent there until Task-1576.
+ * (Task-1576) joins it as the gateway's two-phase write behind the local
+ * `gmailArchive` card; the Drive download stays absent until Task-1576 M3.
  */
 function googleToolGroups(): UnclassifiedToolGroup[] {
   return remoteToolPort()
@@ -774,9 +775,9 @@ function googleToolGroups(): UnclassifiedToolGroup[] {
           id: "gateway-google",
           label: "Google Workspace (gateway)",
           description:
-            "Google Workspace reads through the user's credential gateway with the user's own Google account: Calendar events with Meet details, Drive search and document text, Gmail search and threads, and Meet conference records.",
+            "Google Workspace through the user's credential gateway with the user's own Google account: Calendar events with Meet details, Drive search and document text, Gmail search and threads, Meet conference records, and Gmail archiving on an approval card.",
           searchHint:
-            "google workspace calendar event agenda meet drive file document doc gmail email mail thread conference record gateway",
+            "google workspace calendar event agenda meet drive file document doc gmail email mail thread conference record archive inbox gateway",
           loading: "deferred",
           family: "integration",
           gate: "gatewayGoogle",

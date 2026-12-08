@@ -118,6 +118,7 @@ test("the edge's tools offer the host's listing", () => {
       "google_meet_list_records",
       "jira_mutate_issue",
       "confluence_mutate_page",
+      "google_gmail_archive",
     ],
   );
   assert.deepEqual(

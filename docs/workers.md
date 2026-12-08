@@ -2381,34 +2381,34 @@ path above.
   (`google_calendar_list_events`, `google_drive_search_files`,
   `google_drive_get_file`, `google_gmail_read`, `google_meet_list_records`), so
   any later tool of theirs, notifications included, stays out until a change
-  admits it. `google_gmail_archive` and `google_drive_download` are not admitted
-  until Task-1576: the archive is no `WRITE_TOOLS` entry and the download no
-  `FILE_TOOLS` entry. Jira and Slack have no list. Every name accepted in a boot
-  stays in the catalog for that boot. Each product has a deferred catalog group
-  that replaces its local group: `gateway-jira` replaces `jira` and is gated by
-  `gatewayJira` (connected and Settings → Jira enabled); `gateway-slack`
-  replaces `slack` and is gated by `gatewaySlack` (connected and Settings →
-  Slack enabled); `gateway-confluence` replaces `confluence` and is gated by
-  `gatewayConfluence` (connected and Settings → Confluence enabled, independent
-  of Jira's toggle); `gateway-github` replaces the four local read groups
-  `github-repositories`, `github-code`, `github-collaboration` and
-  `github-activity` and is gated by `gatewayGithub` (connected and Settings →
-  GitHub enabled; no PAT needed); `gateway-google` replaces the four local
-  groups `google-calendar`, `google-drive`, `google-gmail` and `google-meet` and
-  is gated by `gatewayGoogle` (connected and Settings → Google Workspace
-  enabled; no local Google token needed or read). Its results show as generic
-  tool output, without the local Google cards, since the edge's schemas have no
-  `render`. In client mode `github-ci` keeps only
-  `github_watch_pull_request_checks` and `github_get_ref_checks`, which run
-  here, on `github.api` for a covered repository ("GitHub API forwarding");
-  `github_list_notifications` is not offered (D3). `gateway-github` also holds
-  the file tool `github_download_file` (below); in server mode its local twin
-  sits in `github-code`. A private repository outside the GitHub App's selection
-  is reached by these tools only through the user's personal access token on the
-  gateway ("Tools on the edge", Task-1566); git for it goes through the edge's
-  git route with that token (Task-1567, "Git route: credential"). A connect, a
-  lost connection and a product's toggle reach live sessions as
-  `tools/list_changed` and pi's gate command. The read tools are
+  admits it. `google_gmail_archive` is admitted only as a two-phase write
+  ("Gateway writes"); `google_drive_download` is not admitted until Task-1576's
+  download change: it is no `FILE_TOOLS` entry. Jira and Slack have no list.
+  Every name accepted in a boot stays in the catalog for that boot. Each product
+  has a deferred catalog group that replaces its local group: `gateway-jira`
+  replaces `jira` and is gated by `gatewayJira` (connected and Settings → Jira
+  enabled); `gateway-slack` replaces `slack` and is gated by `gatewaySlack`
+  (connected and Settings → Slack enabled); `gateway-confluence` replaces
+  `confluence` and is gated by `gatewayConfluence` (connected and Settings →
+  Confluence enabled, independent of Jira's toggle); `gateway-github` replaces
+  the four local read groups `github-repositories`, `github-code`,
+  `github-collaboration` and `github-activity` and is gated by `gatewayGithub`
+  (connected and Settings → GitHub enabled; no PAT needed); `gateway-google`
+  replaces the four local groups `google-calendar`, `google-drive`,
+  `google-gmail` and `google-meet` and is gated by `gatewayGoogle` (connected
+  and Settings → Google Workspace enabled; no local Google token needed or
+  read). Its results show as generic tool output, without the local Google
+  cards, since the edge's schemas have no `render`. In client mode `github-ci`
+  keeps only `github_watch_pull_request_checks` and `github_get_ref_checks`,
+  which run here, on `github.api` for a covered repository ("GitHub API
+  forwarding"); `github_list_notifications` is not offered (D3).
+  `gateway-github` also holds the file tool `github_download_file` (below); in
+  server mode its local twin sits in `github-code`. A private repository outside
+  the GitHub App's selection is reached by these tools only through the user's
+  personal access token on the gateway ("Tools on the edge", Task-1566); git for
+  it goes through the edge's git route with that token (Task-1567, "Git route:
+  credential"). A connect, a lost connection and a product's toggle reach live
+  sessions as `tools/list_changed` and pi's gate command. The read tools are
   `sideEffects: "none"`, so Plan keeps them, and a remote name equal to another
   tool of the persona is left out. Before every call the tool checks the
   connection, its product's toggle and that the latest listing still offers it,
@@ -2425,16 +2425,21 @@ path above.
   gateway's tools.
 - **Gateway writes** (Task-1463 P6b, `WRITE_TOOLS` in `remoteTools.ts`,
   `tools/gateway/remoteWrites.ts`, `tools/gateway/remoteApply.ts`).
-  `jira_mutate_issue` and `confluence_mutate_page`, listed by the edge as
-  two-phase writes, join their product's gateway group under the local tool's
-  name, description, schema and `sideEffects` class, so Plan leaves them out. A
-  call rechecks the connection, the toggle and the listing, then runs
-  `tools.prepare`, which writes nothing; it checks the proposal and raises the
-  local `jiraIssue` or `confluencePage` card with context `{via: "gateway"}`.
-  Only that kind's executor applies it, through `tools.apply` bounded at 55 s
-  (an upload's at `uploadApplyCallMs(W)`, below), never with local credentials
-  and never locally as a fallback. Its guards, outcome table, texts and rollback
-  are in `docs/approvals.md` "Gateway-prepared cards".
+  `jira_mutate_issue`, `confluence_mutate_page` and `google_gmail_archive`
+  (Task-1576), listed by the edge as two-phase writes, join their product's
+  gateway group under the local tool's name, description, schema and
+  `sideEffects` class, so Plan leaves them out. A call rechecks the connection,
+  the toggle and the listing, then runs `tools.prepare`, which writes nothing;
+  it checks the proposal and raises the local `jiraIssue`, `confluencePage` or
+  `gmailArchive` card with context `{via: "gateway"}`. The Gmail card also
+  carries the gateway's Google account id as `googleSubject` (server-only
+  context, printable ASCII up to 253 characters), its apply's `site`; the card's
+  title, summary, items and the tool's text are the local tool's
+  (`gmailArchive.ts`, shared by both modes). Only that kind's executor applies
+  it, through `tools.apply` bounded at 55 s (an upload's at
+  `uploadApplyCallMs(W)`, below), never with local credentials and never locally
+  as a fallback. Its guards, outcome table, texts and rollback are in
+  `docs/approvals.md` "Gateway-prepared cards".
 - **Gateway uploads** (Task-1441 P8a, `tools/gateway/remoteUploads.ts`, the
   edge's side under "Client-mode uploads"). `confluence_mutate_page`'s
   `uploadAttachment` items keep the local schema, `sourceAttachmentId` or
@@ -2591,15 +2596,16 @@ path above.
   on the gateway answers the edge's fixed text, which says to connect it on the
   gateway's page. Settings → Google Workspace shows no gateway Google connection
   status either, and a Google read without a Google connection on the gateway
-  answers the edge's fixed text. Gmail archive, Drive download and the Drive and
-  Gmail previews are not offered in client mode until Task-1576 and Task-1577.
-  Pandeck's local Jira, Confluence and Google tools are not offered in client
-  mode; their gateway groups replace them. The edge lists its file tools, and
-  sends file answers, to every `gateway-client/1.x` peer whatever version it
-  announced: a peer before 1.2 sees `confluence_download_attachment` and
-  `github_download_file` but cannot take their answers. A Pandeck from before
-  P7a drops the entry at admission (it is not a mapped read), so only other
-  pre-1.2 clients see a tool they cannot use.
+  answers the edge's fixed text. The Gmail archive runs on the gateway behind
+  the local card ("Gateway writes"). Drive download and the Drive and Gmail
+  previews are not offered in client mode until Task-1576's download change and
+  Task-1577. Pandeck's local Jira, Confluence and Google tools are not offered
+  in client mode; their gateway groups replace them. The edge lists its file
+  tools, and sends file answers, to every `gateway-client/1.x` peer whatever
+  version it announced: a peer before 1.2 sees `confluence_download_attachment`
+  and `github_download_file` but cannot take their answers. A Pandeck from
+  before P7a drops the entry at admission (it is not a mapped read), so only
+  other pre-1.2 clients see a tool they cannot use.
 - **Local live test.**
   `pnpm --filter @assistant/server gateway:dev --state-dir <dir>`
   (`gatewayDevMain.ts`) runs the edge's composition (`gatewayEdge.ts`) with the
@@ -3225,7 +3231,8 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
 `github_download_file` (Task-1566), four Slack read tools: `slack_search`,
 `slack_conversation_read`, `slack_thread_read` and `slack_unread` (Task-1454),
 eleven GitHub read tools (Task-1449, below), five Google read tools (Task-1574,
-below), and one Jira write tool, `jira_mutate_issue` (Task-1463).
+below), and three write tools: `jira_mutate_issue` (Task-1463),
+`confluence_mutate_page` and `google_gmail_archive` (Task-1576, below).
 
 - **Host** (`gatewayTools/`, loaded only by the edge's composition
   `gatewayEdge.ts`, which both edge entries run): one module per tool
@@ -3677,6 +3684,49 @@ below), and one Jira write tool, `jira_mutate_issue` (Task-1463).
   token, email, scope, zone or input. Pandeck in client mode offers the five as
   the `google` product's `gateway-google` group ("Gateway tools", Task-1575).
 
+- **Gmail archive** (Task-1576, `gatewayTools/gmailArchive.ts`, effect `write`,
+  action key `google:write`, deadline 45 s). `google_gmail_archive` takes the
+  local schema (`threadIds`, 1 to 100) and removes only the `INBOX` label from
+  the inbox messages of those threads, in one `batchModify`. A client runs it in
+  two phases (`twoPhase: true`); `/mcp` runs it in one call with no approval
+  step, and its description says so and asks the model to call it only on the
+  user's explicit request. Pure rules shared with the local tool live in the
+  dependency-free leaf `gmailArchive.ts` (schema, texts, inbox collection, the
+  closed item and result checks).
+
+  **Prepare**, writing nothing: the ids trimmed, deduplicated and of Gmail's
+  form (`[A-Za-z0-9_-]{1,128}`, else "threadIds must hold Gmail thread ids from
+  google_gmail_read."), before the vault read; then the view; its `subject` must
+  be printable ASCII of at most 253 characters (the client's `site` bound), else
+  a fixed refusal; then the exact `https://www.googleapis.com/auth/gmail.modify`
+  scope (the read gate's `gmail.readonly` is not enough), else "Google did not
+  grant Gmail archive permission; connect Google again on the gateway's page and
+  allow it."; then one `threads/<id>?format=metadata` read per thread under the
+  edge read policy and texts above. Each inbox message becomes the local card
+  item; the shown sender and subject have lone surrogates replaced by U+FFFD and
+  control characters by spaces, are trimmed and are cut to 320 and 500 UTF-16
+  units with "…", never inside a surrogate pair. No inbox message, or more than
+  200, is the local refusal. The answer's `site` is the subject; a proposal that
+  would carry the token is withheld.
+
+  **Apply**: the view; `site` still its subject, else "The gateway's Google
+  account changed since this proposal was prepared; nothing was written. Ask for
+  a new proposal."; the scope again; the closed item check (`invalid_params`).
+  Then one synchronous fence with nothing awaited before `fetch`: the caller's
+  cancel answers the stopped text, the deadline an abort, past 38 s the
+  stop-cutoff text, all with nothing sent; then every item is marked `possible`
+  and the one POST leaves (Gmail's base only, `redirect: "manual"`, the token
+  only as `Authorization: Bearer`). A cancel after that does not stop it; only
+  the deadline aborts it. Gmail must answer 2xx with an empty or `{}` body (read
+  up to 4 KiB). Every other outcome after the send is "Gmail did not confirm the
+  archive; some of these emails may already be archived. Check the inbox before
+  asking again." with every item `possible`; the deadline is the host's write
+  timeout, also `possible`. Success answers each id with `effects: "possible"`
+  (the root too): the edge never certifies an archive it cannot read back.
+  `/mcp` answers `{status: "archived", messages, threads}`. The log is the
+  `google view` line, then
+  `tool google_gmail_archive prepare|apply client <id> …`.
+
 - **`/mcp`** on the model port, reached by a harness through the box's relay at
   `http://127.0.0.1:<relay port>/mcp`: stateless Streamable HTTP with JSON
   responses, one fresh SDK server and transport per POST. The gate needs the
@@ -3974,7 +4024,8 @@ below), and one Jira write tool, `jira_mutate_issue` (Task-1463).
   `jira_mutate_issue` or `confluence_mutate_page` through `tools.call` must move
   to the two phases. `/mcp` keeps its one-call writes.
 - **Two-phase writes** (`gateway-client/1.1`, Task-1463 P6a). `tools.list` marks
-  `jira_mutate_issue` and `confluence_mutate_page` `twoPhase: true`.
+  `jira_mutate_issue`, `confluence_mutate_page` and `google_gmail_archive` (its
+  own order under "Gmail archive" above) `twoPhase: true`.
   `tools.prepare {name, args}` checks `args` against the tool's schema, runs the
   Confluence gates, reads the credential and runs the shared prepare under 30 s,
   writing nothing. It answers `{ok: true, site, items, warnings}`: `site` the

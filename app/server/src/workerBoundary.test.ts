@@ -726,6 +726,7 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "confluenceMutationResult.ts",
   "confluenceRead.ts",
   "gitCheckStatus.ts",
+  "gmailArchive.ts",
   "googleAnswerShapes.ts",
   "googleApi.ts",
   "googleCalendarRead.ts",
@@ -841,7 +842,8 @@ test("only the edge's entry loads its tools, and they reach no server state", ()
 });
 
 /**
- * The two-phase proposal checks and result contracts (Task-1463 P6a): both
+ * The two-phase proposal checks and result contracts (Task-1463 P6a; the
+ * Gmail archive leaf, Task-1576): both
  * sides of `tools.prepare`/`tools.apply` load them, so they reach nothing but
  * each other and the import-free shared mutation leaves, never a transport,
  * a credential or the shared cores they describe.
@@ -849,6 +851,7 @@ test("only the edge's entry loads its tools, and they reach no server state", ()
 const CONTRACT_MODULES = new Set([
   "confluenceMutationCheck.ts",
   "confluenceMutationResult.ts",
+  "gmailArchive.ts",
   "jiraMutationCheck.ts",
   "jiraMutationResult.ts",
   "mutationCheckRules.ts",

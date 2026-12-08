@@ -13,6 +13,7 @@ import {
 import { updateConfluenceSettings } from "../confluenceSettings.ts";
 import { GITHUB_DOWNLOAD_DESCRIPTION } from "../githubDownload.ts";
 import { updateGithubSettings } from "../githubSettings.ts";
+import { GMAIL_ARCHIVE_DESCRIPTION } from "../gmailArchive.ts";
 import { updateGoogleSettings } from "../googleSettings.ts";
 import { updateJiraSettings } from "../jiraSettings.ts";
 import { updateSlackSettings } from "../slackSettings.ts";
@@ -1354,7 +1355,10 @@ describe("client mode: the gateway's Google reads (Task-1575)", () => {
       ? `google:${name.slice("google_".length)}`
       : "jira:read",
   });
-  /** The five plus what stays local until Task-1576, each validly declared. */
+  /**
+   * The five, the archive (Task-1576) and the download, which stays local
+   * until Task-1576 M3, each validly declared.
+   */
   const LISTING = [
     ...GOOGLE_READS.map(listed),
     {
@@ -1397,7 +1401,7 @@ describe("client mode: the gateway's Google reads (Task-1575)", () => {
     );
   };
 
-  test("gateway-google replaces the four local groups and holds exactly the five reads", () => {
+  test("gateway-google replaces the four local groups and holds exactly the five reads and the archive", () => {
     const local = new Map(
       PERSONAS.map((p) => [
         p,
@@ -1444,23 +1448,31 @@ describe("client mode: the gateway's Google reads (Task-1575)", () => {
         assert.ok(group.description.includes(word), word);
       for (const word of ["calendar", "drive", "gmail", "meet", "gateway"])
         assert.ok(group.searchHint?.includes(word), word);
+      // The archive is the local definition (Task-1576 AC14), external.
       assert.deepEqual(
         group.tools.map((t) => [t.name, t.sideEffects, t.description]),
-        GOOGLE_READS.map((name) => [name, "none", `${name} on the gateway.`]),
+        [
+          ...GOOGLE_READS.map((name) => [
+            name,
+            "none",
+            `${name} on the gateway.`,
+          ]),
+          ["google_gmail_archive", "external", GMAIL_ARCHIVE_DESCRIPTION],
+        ],
       );
       const names = agentToolsFor(persona).map((t) => t.name);
-      for (const name of GOOGLE_READS)
+      for (const name of [...GOOGLE_READS, "google_gmail_archive"])
         assert.equal(names.filter((n) => n === name).length, 1, name);
-      // No archive or download in client mode until Task-1576.
-      assert.ok(!names.includes("google_gmail_archive"), persona);
+      // No download in client mode until Task-1576 M3.
       assert.ok(!names.includes("google_drive_download"), persona);
-      // Plan keeps the reads.
+      // Plan keeps the reads and leaves the archive out.
       const plan = modeGatedActiveToolNames(
         "plan",
         agentToolsFor(persona),
         new Set(names),
       );
       for (const name of GOOGLE_READS) assert.ok(plan.has(name), name);
+      assert.ok(!plan.has("google_gmail_archive"), persona);
     }
     uninstall();
     // Outside client mode the groups and their tools are as before.
@@ -1520,6 +1532,8 @@ describe("client mode: reserved gateway writes in the catalog and Plan (Task-146
   const RESERVED = [
     { name: "jira_mutate_issue", product: "jira", other: "confluence" },
     { name: "confluence_mutate_page", product: "confluence", other: "jira" },
+    // Task-1576 AC14.
+    { name: "google_gmail_archive", product: "google", other: "jira" },
   ] as const;
   const entry = (
     name: string,
@@ -1557,9 +1571,10 @@ describe("client mode: reserved gateway writes in the catalog and Plan (Task-146
     uninstall();
     await updateJiraSettings({ enabled: false });
     updateConfluenceSettings({ enabled: false });
+    updateGoogleSettings({ enabled: false });
   });
 
-  /** Each case gets its own port and listing, connected with both products on. */
+  /** Each case gets its own port and listing, connected with every product on. */
   const clientMode = async (listing: unknown[]) => {
     uninstall = installRemoteToolPort({
       callFile: () => Promise.reject(new Error("unused")),
@@ -1574,6 +1589,7 @@ describe("client mode: reserved gateway writes in the catalog and Plan (Task-146
     });
     await updateJiraSettings({ enabled: true });
     updateConfluenceSettings({ enabled: true });
+    updateGoogleSettings({ enabled: true });
     applyListing(acceptRemoteTools(listing));
   };
   const planNames = (persona: AgentType) => {

@@ -312,6 +312,7 @@ test("the /mcp listing has the download in descriptor order with its /mcp descri
       "google_meet_list_records",
       "jira_mutate_issue",
       "confluence_mutate_page",
+      "google_gmail_archive",
     ],
   );
   const entry = tools.find(
