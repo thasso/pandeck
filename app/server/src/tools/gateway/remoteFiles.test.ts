@@ -722,6 +722,10 @@ test("Google: the file text is checked exactly; each refusal stages nothing", as
       driveAnswer({ ...DRIVE_FIELDS, exportMimeType: "text/plain" }),
     ],
     ["an unclean name", driveAnswer(DRIVE_FIELDS, { name: "../plan.pdf" })],
+    [
+      "an overlong binary name",
+      driveAnswer(DRIVE_FIELDS, { name: `${"x".repeat(241)}.pdf` }),
+    ],
   ];
   for (const [label, answer] of throughTool) {
     respond = (use) => Promise.resolve(use(answer));

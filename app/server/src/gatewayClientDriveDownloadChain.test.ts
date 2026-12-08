@@ -100,6 +100,24 @@ const FILES: Record<string, Record<string, unknown>> = {
         "https://docs.google.com/feeds/download/documents/export/Export?id=doc-1&exportFormat=pdf",
     },
   },
+  "doc-long-236": {
+    id: "doc-long-236",
+    name: "x".repeat(236),
+    mimeType: DOC_MIME,
+    exportLinks: {
+      [DOCX]:
+        "https://docs.google.com/feeds/download/documents/export/Export?id=doc-long-236&exportFormat=docx",
+    },
+  },
+  "doc-long-240": {
+    id: "doc-long-240",
+    name: "x".repeat(240),
+    mimeType: DOC_MIME,
+    exportLinks: {
+      [DOCX]:
+        "https://docs.google.com/feeds/download/documents/export/Export?id=doc-long-240&exportFormat=docx",
+    },
+  },
   "folder-1": {
     id: "folder-1",
     name: "Reports",
@@ -116,7 +134,8 @@ function driveFetch(input: URL | string): Response {
   if (url.origin !== "https://www.googleapis.com")
     throw new Error(`unexpected request ${url.href}`);
   const path = url.pathname.replace(/^\/drive\/v3\/files\//, "");
-  if (path === "doc-1/export") return new Response(DOCX_BYTES);
+  if (/^doc-(?:1|long-\d+)\/export$/.test(path))
+    return new Response(DOCX_BYTES);
   if (url.searchParams.get("alt") === "media" && path === "pdf-1")
     return new Response(PDF_BYTES);
   const file = FILES[decodeURIComponent(path)];
@@ -273,6 +292,18 @@ for (const [label, args, name, bytes] of [
     "a shortcut to a Doc, exported to docx",
     { fileId: "https://drive.google.com/file/d/short-1/view" },
     "Plan shortcut.docx",
+    DOCX_BYTES,
+  ],
+  [
+    "a 236-character Doc name exported to docx",
+    { fileId: "doc-long-236" },
+    `${"x".repeat(236)}.docx`,
+    DOCX_BYTES,
+  ],
+  [
+    "a 240-character Doc name exported to docx",
+    { fileId: "doc-long-240" },
+    `${"x".repeat(240)}.docx`,
     DOCX_BYTES,
   ],
 ] as const)

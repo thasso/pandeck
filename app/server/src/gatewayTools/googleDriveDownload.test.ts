@@ -13,6 +13,7 @@ import { afterEach, beforeEach, test, vi } from "vitest";
 import {
   GATEWAY_DRIVE_DOWNLOAD_MAX_BYTES,
   checkDriveFileProjection,
+  isDriveDownloadPlanName,
 } from "../googleDriveDownload.ts";
 import { driveFileFields } from "../googleDriveRead.ts";
 import { GOOGLE_TEST_TOKEN } from "../test/googleReadFixtures.ts";
@@ -30,6 +31,20 @@ const SHORTCUT_MIME = "application/vnd.google-apps.shortcut";
 const DOCX =
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 const CAP = GATEWAY_DRIVE_DOWNLOAD_MAX_BYTES;
+
+test("export-name validation admits the longest safe appended extension only", () => {
+  const name = `${"x".repeat(240)}.pptx`;
+  const presentationMime =
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+  assert.equal(name.length, 245);
+  assert.equal(isDriveDownloadPlanName(name, presentationMime), true);
+  assert.equal(isDriveDownloadPlanName(`${name}x`, presentationMime), false);
+  assert.equal(
+    isDriveDownloadPlanName(`../${"x".repeat(238)}.pptx`, presentationMime),
+    false,
+  );
+  assert.equal(isDriveDownloadPlanName(name, null), false);
+});
 
 const SCOPE = (...names: string[]) =>
   names.map((name) => `https://www.googleapis.com/auth/${name}`).join(" ");

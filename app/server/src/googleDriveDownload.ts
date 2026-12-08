@@ -123,6 +123,29 @@ export function withExportExtension(name: string, mimeType: string): string {
     : `${name}${extension}`;
 }
 
+/**
+ * A planned export name may be up to the source-name limit plus its extension:
+ * driveDownloadPlan cleans the source first, then appends the extension. Keep
+ * the client check aligned with that ordering without accepting an unsafe or
+ * overlong source name.
+ */
+export function isDriveDownloadPlanName(
+  name: string,
+  exportMimeType: string | null,
+): boolean {
+  if (cleanDownloadName(name) === name) return true;
+  if (exportMimeType === null) return false;
+
+  const extension = EXPORT_EXTENSION[exportMimeType] ?? ".bin";
+  if (!name.toLocaleLowerCase().endsWith(extension.toLocaleLowerCase()))
+    return false;
+  const sourceName = name.slice(0, -extension.length);
+  return (
+    cleanDownloadName(sourceName) === sourceName &&
+    withExportExtension(sourceName, exportMimeType) === name
+  );
+}
+
 function chooseExportMimeType(
   file: DriveFile,
   requestedMimeType?: string,

@@ -51,7 +51,7 @@ import {
   EXPORT_MIME_TYPE_MAX_CHARS,
   GOOGLE_DRIVE_DOWNLOAD_LABEL,
   checkDriveFileProjection,
-  cleanDownloadName,
+  isDriveDownloadPlanName,
   type DriveFileProjection,
 } from "../../googleDriveDownload.ts";
 import { markdownLink, normalizeFile } from "../../googleDriveRead.ts";
@@ -310,7 +310,7 @@ async function stageDriveFile(
   if (
     fields.sourceBytes !== bytes.byteLength ||
     (fields.exportMimeType !== null && fields.exportMimeType !== mimeType) ||
-    cleanDownloadName(name) !== name
+    !isDriveDownloadPlanName(name, fields.exportMimeType)
   )
     throw new Error(UNEXPECTED_FILE_ANSWER);
   const { artifact, path } = await stageSessionArtifactFile(sessionId, {

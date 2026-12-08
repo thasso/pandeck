@@ -2438,8 +2438,10 @@ path above.
   (`gmailArchive.ts`, shared by both modes). Only that kind's executor applies
   it, through `tools.apply` bounded at 55 s (an upload's at
   `uploadApplyCallMs(W)`, below), never with local credentials and never locally
-  as a fallback. Its guards, outcome table, texts and rollback are in
-  `docs/approvals.md` "Gateway-prepared cards".
+  as a fallback. The shallow prepare, apply and failure-`itemEffects` decoders
+  accept up to 200 records; each product keeps its own closed check: Atlassian
+  proposals allow 10 and Gmail archive allows 200. Its guards, outcome table,
+  texts and rollback are in `docs/approvals.md` "Gateway-prepared cards".
 - **Gateway uploads** (Task-1441 P8a, `tools/gateway/remoteUploads.ts`, the
   edge's side under "Client-mode uploads"). `confluence_mutate_page`'s
   `uploadAttachment` items keep the local schema, `sourceAttachmentId` or
