@@ -385,6 +385,24 @@ visibility return from the external browser. Connection cards use the same
 sign-in helper and resolve through the server's connection announcement. No
 native rebuild is required for shells with the foreign-navigation guard.
 
+In gateway client mode (Task-1575, `docs/workers.md` "Client mode") the agents'
+Google tools are the gateway's `gateway-google` group, run with the Google
+account the user connected with "Connect Google" on the gateway's page.
+`GoogleSettings.credentialStore` is then `"gateway"` (otherwise `"local"`), and
+Settings → Google Workspace shows a client-mode panel: the "Use Google
+Workspace" toggle, usable without a local token, with no local sign-in, account,
+connection badge or status, and a line saying the connection shows on the
+gateway's page. Opening the panel runs no connection test. The connection test
+calls no Google API and uses no local token: it answers "Google is disabled."
+while off and, while on, "Google tools are on. They run on your credential
+gateway; this machine does not check the Google connection." The Drive and Gmail
+preview routes (`/api/google/drive/file/<id>/preview`,
+`/api/google/gmail/thread/<id>/preview`, `googlePreviewHttp.ts`) answer HTTP 409
+`{"error":"Google previews are not available in client mode."}` until Task-1577
+routes them through the gateway. A local Google token stays stored and unread by
+the agent tools; the local OAuth routes are unchanged, so a settings card or
+`settings_request_input` can still store one, as for Slack.
+
 ## Cards for secrets and connections
 
 `settings_request_input` raises a `settingsInput` approval card for a `secret`
