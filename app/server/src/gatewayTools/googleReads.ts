@@ -60,6 +60,8 @@ import { runEdgeGoogleRead } from "./googleRead.ts";
 const TEXT_RESULT_CHARS = 250_000;
 /** A page of at most 100 files. */
 const LIST_RESULT_CHARS = 150_000;
+/** The two optionally enriched reads need more time than the host default. */
+const ENRICHED_READ_DEADLINE_MS = 120_000;
 
 const READ = { effect: "read", integration: "google" } as const;
 
@@ -158,6 +160,7 @@ const googleCalendarListEventsEdge: GoogleToolDescriptor = {
   description: GOOGLE_CALENDAR_LIST_EVENTS_DESCRIPTION,
   inputSchema: GOOGLE_EDGE_CALENDAR_SCHEMA,
   maxResultChars: TEXT_RESULT_CHARS,
+  deadlineMs: ENRICHED_READ_DEADLINE_MS,
   execute: (params, ctx) => {
     const input = params as ListCalendarEventsParams;
     return runEdgeGoogleRead(ctx, params, {
@@ -237,6 +240,7 @@ const googleMeetListRecordsEdge: GoogleToolDescriptor = {
   description: GOOGLE_MEET_LIST_RECORDS_DESCRIPTION,
   inputSchema: GOOGLE_EDGE_MEET_SCHEMA,
   maxResultChars: TEXT_RESULT_CHARS,
+  deadlineMs: ENRICHED_READ_DEADLINE_MS,
   execute: (params, ctx) => {
     const input = params as ListMeetRecordsParams;
     return runEdgeGoogleRead(ctx, params, {

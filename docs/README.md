@@ -80,6 +80,8 @@ only binding rules; everything else lives here.
   chat with the Personal Assistant (its frozen setup prompt, `models_read`, the
   Git, GitHub and folder steps, `onboarding_finish`, Finish setup), and the
   focused shell (no panels, top bar or edge-back) while it lasts.
+- `google-read-tools.md` — edge Google read deadlines and the MCP lifecycle
+  margin.
 - `github.md` — the one GitHub token: why a classic token, what each scope
   (`repo`, `workflow`, `read:packages`, `notifications`) is for and which are
   not needed, which account a classic token belongs to, what the connection test
