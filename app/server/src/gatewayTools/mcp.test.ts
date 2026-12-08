@@ -11,9 +11,13 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { afterEach, test, vi } from "vitest";
 import type { ToolDescriptor } from "./descriptor.ts";
-import { createToolHost, type ToolHost } from "./host.ts";
+import { createToolHost, NO_SUCH_TOOL, type ToolHost } from "./host.ts";
 import { createEdgeTools } from "./index.ts";
-import { createMcpHandler, type McpHandlerOptions } from "./mcp.ts";
+import {
+  createMcpHandler,
+  type McpCaller,
+  type McpHandlerOptions,
+} from "./mcp.ts";
 
 const open: { close(): unknown }[] = [];
 
@@ -43,14 +47,13 @@ const listedHost = (
 async function serve(
   host: Pick<ToolHost, "mcpList" | "mcpCall">,
   options: McpHandlerOptions = {},
+  credential: McpCaller["credential"] = () =>
+    Promise.resolve({ ok: false, absent: true }),
 ): Promise<{ url: string; lines: string[] }> {
   const lines: string[] = [];
   const handle = createMcpHandler(host, (line) => lines.push(line), options);
   const server = http.createServer((req, res) =>
-    handle(req, res, {
-      clientId: "client-1",
-      credential: () => Promise.resolve({ ok: false, absent: true }),
-    }),
+    handle(req, res, { clientId: "client-1", credential }),
   );
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   open.push({
@@ -319,6 +322,62 @@ async function listedBy(atlassianScopes?: readonly string[]) {
     }
   ).result.tools;
 }
+
+test("`/mcp` has no GitHub write tool: none is listed, and github_mutate_issue is an unknown tool with no vault read and no GitHub request (Task-1450 V5)", async () => {
+  const fetched = vi.spyOn(globalThis, "fetch");
+  const credential = vi.fn<McpCaller["credential"]>(() =>
+    Promise.resolve({ ok: false, absent: true }),
+  );
+  const { host } = createEdgeTools({ log: () => {} });
+  const github = host
+    .mcpList()
+    .filter((tool) => tool.name.startsWith("github_"));
+  assert.deepEqual(
+    github.filter((tool) => tool.effect !== "read").map((tool) => tool.name),
+    [],
+  );
+  const { url } = await serve(host, {}, credential);
+  const version = { "mcp-protocol-version": "2025-06-18" };
+  const listed = await post(
+    url,
+    { jsonrpc: "2.0", id: 1, method: "tools/list" },
+    version,
+  );
+  const names = (
+    JSON.parse(listed.text) as { result: { tools: Array<{ name: string }> } }
+  ).result.tools.map((tool) => tool.name);
+  assert.deepEqual(
+    names.filter((name) => name.startsWith("github_")),
+    github.map((tool) => tool.name),
+  );
+  assert.ok(!names.includes("github_mutate_issue"));
+  const called = await post(
+    url,
+    {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "github_mutate_issue",
+        arguments: {
+          repo: "acme/web",
+          operation: "comment",
+          number: 1,
+          comment: "Through /mcp",
+        },
+      },
+    },
+    version,
+  );
+  assert.equal(called.status, 200);
+  assert.deepEqual(JSON.parse(called.text), {
+    jsonrpc: "2.0",
+    id: 2,
+    result: { content: [{ type: "text", text: NO_SUCH_TOOL }], isError: true },
+  });
+  assert.equal(credential.mock.calls.length, 0);
+  assert.equal(fetched.mock.calls.length, 0);
+});
 
 test("confluence_mutate_page is listed not read-only, the same whether deletes are on or off (Task-1463 P5b)", async () => {
   const on = await listedBy([

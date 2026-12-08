@@ -4,7 +4,7 @@ import type { GithubPullRequestApprovalBody } from "@assistant/shared";
 
 vi.mock("../../githubSettings.ts", async (importActual) => ({
   ...(await importActual<typeof import("../../githubSettings.ts")>()),
-  getGithubToolConfig: vi.fn(),
+  githubWriteConfigFor: vi.fn(),
   getGithubDefaultOwner: vi.fn(() => ""),
 }));
 
@@ -13,7 +13,7 @@ vi.mock("../../pullRequestInventorySync.ts", async (importActual) => ({
   invalidateGithubPullRequestWrite: vi.fn(),
 }));
 
-const { getGithubToolConfig } = await import("../../githubSettings.ts");
+const { githubWriteConfigFor } = await import("../../githubSettings.ts");
 const { invalidateGithubPullRequestWrite } =
   await import("../../pullRequestInventorySync.ts");
 // Importing the tools module also registers the "githubPullRequest" approval executor.
@@ -57,7 +57,7 @@ const ctxFor = (sessionId: string) => ({
 const latest = (sessionId: string) => approvalsForSession(sessionId).at(-1)!;
 
 beforeEach(() => {
-  vi.mocked(getGithubToolConfig).mockReturnValue(config);
+  vi.mocked(githubWriteConfigFor).mockReturnValue(config);
   setApprovalBroadcastForTests(() => {});
 });
 afterEach(() => {

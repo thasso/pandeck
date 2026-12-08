@@ -80,6 +80,30 @@ const OID_PATH = /\/commits\/([^/]+)\//;
 // --- the fake edge and the fake GitHub -------------------------------------
 
 const hits = new Map<string, number>();
+/**
+ * The GitHub write tools' ids (Task-1450): those tools send them, never the
+ * flows here, so a flow that sends one fails. Their V2 inventory
+ * (`tools/github/githubWritesGateway.test.ts`) hits each.
+ */
+const WRITE_TOOL_IDS = new Set<(typeof GITHUB_API_IDS)[number]>([
+  "user.get",
+  "pulls.reviewCreate",
+  "pulls.commentReply",
+  "pulls.reviewersSet",
+  "issues.assignees",
+  "issues.create",
+  "issues.update",
+  "issues.labelsAdd",
+  "issues.labelRemove",
+  "repo.labels",
+  "branches.get",
+  "actions.run",
+  "actions.job",
+  "actions.rerun",
+  "graphql.reviewThread",
+  "graphql.resolveThread",
+  "graphql.unresolveThread",
+]);
 const refusals: string[] = [];
 /** Each admitted request: its repository path and whether it asked for the PAT. */
 const sent: Array<{ id: string; path: string; pat: boolean }> = [];
@@ -456,6 +480,26 @@ function github(match: GithubApiMatch, body: unknown): Answer {
     case "graphql.deleteRef":
       expect(input.query).toBe(DELETE_REF);
       return [200, { data: { updateRefs: { clientMutationId: null } } }];
+    case "user.get":
+    case "pulls.reviewCreate":
+    case "pulls.commentReply":
+    case "pulls.reviewersSet":
+    case "issues.assignees":
+    case "issues.create":
+    case "issues.update":
+    case "issues.labelsAdd":
+    case "issues.labelRemove":
+    case "repo.labels":
+    case "branches.get":
+    case "actions.run":
+    case "actions.job":
+    case "actions.rerun":
+    case "graphql.reviewThread":
+    case "graphql.resolveThread":
+    case "graphql.unresolveThread":
+      throw new Error(
+        `${match.id} is a write tool's request, not a pull-request flow's`,
+      );
   }
 }
 
@@ -996,5 +1040,11 @@ test("V5: the watch tool on an uncovered repository goes through the PAT config"
 
 test("no request was refused, and every allowlist id was hit", () => {
   expect(refusals).toEqual([]);
-  expect(GITHUB_API_IDS.filter((id) => !hits.has(id))).toEqual([]);
+  // PR5's 22 ids, each hit here; the write tools' 17 belong to their V2.
+  expect(WRITE_TOOL_IDS.size).toBe(17);
+  expect(GITHUB_API_IDS.length - WRITE_TOOL_IDS.size).toBe(22);
+  expect(
+    GITHUB_API_IDS.filter((id) => !hits.has(id) && !WRITE_TOOL_IDS.has(id)),
+  ).toEqual([]);
+  expect([...WRITE_TOOL_IDS].filter((id) => hits.has(id))).toEqual([]);
 });

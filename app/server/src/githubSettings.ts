@@ -150,18 +150,35 @@ export function githubConfigForUnscopedSearch(): GithubApiConfig | null {
   );
 }
 
+const TOOLS_DISABLED =
+  "GitHub tools are disabled. Enable them in Settings → GitHub.";
+const TOKEN_MISSING =
+  "Missing GitHub token. Add a personal access token in Settings → GitHub.";
+
 /** Full GitHub config for tools. Throws a Settings hint when disabled or missing the token. */
 export function getGithubToolConfig(): GithubTokenConfig {
   const settings = readPrivate();
-  if (!settings.enabled)
-    throw new Error(
-      "GitHub tools are disabled. Enable them in Settings → GitHub.",
-    );
-  if (!settings.token)
-    throw new Error(
-      "Missing GitHub token. Add a personal access token in Settings → GitHub.",
-    );
+  if (!settings.enabled) throw new Error(TOOLS_DISABLED);
+  if (!settings.token) throw new Error(TOKEN_MISSING);
   return { token: settings.token, apiBaseUrl: GITHUB_API_BASE };
+}
+
+/**
+ * The config for a GitHub write tool's requests on `owner/repo`, proposal and
+ * executor alike (Task-1450): {@link githubConfigForRepo}'s route, so in
+ * client mode the gateway's (the App user token for a covered repository,
+ * the gateway's personal access token for any other), and the Settings PAT
+ * only in server mode or behind an older edge. Throws the Settings hints of
+ * {@link getGithubToolConfig} when the integration is off or no route exists.
+ */
+export function githubWriteConfigFor(
+  owner: string,
+  repo: string,
+): GithubApiConfig {
+  if (!readPrivate().enabled) throw new Error(TOOLS_DISABLED);
+  const config = githubConfigForRepo(owner, repo);
+  if (!config) throw new Error(TOKEN_MISSING);
+  return config;
 }
 
 /**

@@ -44,7 +44,13 @@ import {
   type GithubRefChecksSummary,
   type GithubResponse,
 } from "./githubClient.ts";
-import { DELETE_REF, MARK_READY } from "./githubGraphqlDocuments.ts";
+import {
+  DELETE_REF,
+  MARK_READY,
+  RESOLVE_REVIEW_THREAD,
+  REVIEW_THREAD_OF,
+  UNRESOLVE_REVIEW_THREAD,
+} from "./githubGraphqlDocuments.ts";
 import {
   CONVERSATION_THREADS,
   GITHUB_THREADS_QUERY,
@@ -733,16 +739,7 @@ async function githubSetReviewThreadResolved(
         repository?: { nameWithOwner?: string };
       };
     } | null;
-  }>(
-    config,
-    `query($id: ID!) {
-    node(id: $id) { __typename ... on PullRequestReviewThread {
-      id isResolved pullRequest { number repository { nameWithOwner } }
-    } }
-  }`,
-    { id: threadId },
-    requestSignal(signal),
-  );
+  }>(config, REVIEW_THREAD_OF, { id: threadId }, requestSignal(signal));
   const node = data.node;
   if (
     node?.__typename !== "PullRequestReviewThread" ||
@@ -760,7 +757,7 @@ async function githubSetReviewThreadResolved(
     Record<string, { thread?: { id?: string; isResolved?: boolean } } | null>
   >(
     config,
-    `mutation($threadId: ID!) { ${field}(input: {threadId: $threadId}) { thread { id isResolved } } }`,
+    resolved ? RESOLVE_REVIEW_THREAD : UNRESOLVE_REVIEW_THREAD,
     { threadId },
     requestSignal(signal),
   );

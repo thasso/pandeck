@@ -10,12 +10,18 @@
  * and every unscoped search takes the gateway's personal access token
  * config, whether or not this server holds a token; a covered one keeps the
  * user config.
+ *
+ * V1 (Task-1450 plan-v03 §1): the GitHub write tools' resolver
+ * `githubWriteConfigFor` takes exactly that route, so in client mode with an
+ * edge of 1.7 or newer the local token is never selected nor sent; it adds
+ * only the Settings texts for a disabled integration and a missing route.
  */
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import {
   getGithubSettings,
   githubConfigForRepo,
   githubConfigForUnscopedSearch,
+  githubWriteConfigFor,
   updateGithubSettings,
 } from "./githubSettings.ts";
 import {
@@ -34,11 +40,14 @@ import {
 const PAT = "fake-pat-0001";
 let handle: RemoteGithubHandle | undefined;
 let notConnected = false;
+/** The client link is down: every call after the coverage read fails. */
+let linkLost = false;
 /** Every request the fake edge saw. */
 let sent: GithubGatewayRequest[] = [];
 
 beforeEach(() => {
   notConnected = false;
+  linkLost = false;
   sent = [];
   updateGithubSettings({ enabled: true, token: PAT });
 });
@@ -62,6 +71,8 @@ function ok(body: unknown, login = "octo-user"): RemoteGithubResult {
 
 function github(request: GithubGatewayRequest): RemoteGithubResult {
   if (notConnected) return { ok: false, code: "github_not_connected" };
+  // Before any success, so no route's send gets through a lost link.
+  if (linkLost) return { ok: false, code: "gateway_unavailable" };
   if (request.path === "/user/installations")
     return ok({
       installations: [
@@ -74,6 +85,7 @@ function github(request: GithubGatewayRequest): RemoteGithubResult {
   if (request.path === "/repos/gamma/web")
     // The PAT's owner may be another login than the connection's.
     return ok({}, request.credential === "pat" ? "octo-pat" : "octo-user");
+  if (/^\/repos\/[^/]+\/[^/]+$/.test(request.path)) return ok({});
   return { ok: false, code: "github_not_allowed" };
 }
 
@@ -217,4 +229,178 @@ test('V5: the PAT config sends `credential: "pat"`, the user config never; their
 test("V5: server mode has no PAT config", () => {
   expect(githubGatewayPatConfig()).toBeNull();
   expect(via(githubConfigForRepo("gamma", "web"))).toBe(PAT);
+});
+
+// --- V1: the write tools' resolver (Task-1450) --------------------------------
+
+const SENTINEL = "local-settings-sentinel-v1";
+const DISABLED = "GitHub tools are disabled. Enable them in Settings → GitHub.";
+const MISSING =
+  "Missing GitHub token. Add a personal access token in Settings → GitHub.";
+
+/** Each route for a covered and an uncovered repository. */
+const writeRoutes = () => [
+  via(githubWriteConfigFor("acme", "web")),
+  via(githubWriteConfigFor("gamma", "web")),
+];
+
+/**
+ * Sends one request through each route's config and returns what reached the
+ * fake edge; global `fetch` throws, so a direct request fails the test.
+ */
+async function sendThroughBoth(): Promise<GithubGatewayRequest[]> {
+  sent = [];
+  for (const [owner, repo] of [
+    ["acme", "web"],
+    ["gamma", "web"],
+  ] as const)
+    await githubRequest(
+      githubWriteConfigFor(owner, repo),
+      "GET",
+      `/repos/${owner}/${repo}`,
+    );
+  return sent;
+}
+
+function stubFetch() {
+  return vi
+    .spyOn(globalThis, "fetch")
+    .mockRejectedValue(new Error("direct fetch in client mode"));
+}
+
+test("V1 server mode: the Settings token for every repository", () => {
+  updateGithubSettings({ token: SENTINEL });
+  expect(writeRoutes()).toEqual([SENTINEL, SENTINEL]);
+});
+
+test("V1 server mode: disabled and missing-token texts, unchanged", () => {
+  updateGithubSettings({ clearToken: true });
+  expect(() => githubWriteConfigFor("acme", "web")).toThrow(MISSING);
+  updateGithubSettings({ enabled: false, token: SENTINEL });
+  expect(() => githubWriteConfigFor("acme", "web")).toThrow(DISABLED);
+});
+
+test("V1 before the first connect: the gateway PAT route for covered and uncovered, never the local token, zero direct fetches", async () => {
+  updateGithubSettings({ token: SENTINEL });
+  const fetch = stubFetch();
+  try {
+    handle = installRemoteGithub(
+      {
+        async call(request) {
+          sent.push(request);
+          return { ok: false, code: "gateway_unavailable" };
+        },
+      },
+      { limits: { refreshMs: 1e9, disconnectedRefreshMs: 1e9 } },
+    );
+    expect(writeRoutes()).toEqual(["gateway-pat", "gateway-pat"]);
+    await expect(
+      githubRequest(
+        githubWriteConfigFor("acme", "web"),
+        "GET",
+        "/repos/acme/web",
+      ),
+    ).rejects.toThrow("The credential gateway is unreachable");
+    expect(sent.map((r) => r.credential)).toEqual(["pat"]);
+    expect(JSON.stringify(sent)).not.toContain(SENTINEL);
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+test("V1 1.7 edge, connected: covered → the App user route, uncovered → the gateway PAT route; nothing direct, the token never sent", async () => {
+  updateGithubSettings({ token: SENTINEL });
+  await clientMode("1.7");
+  const fetch = stubFetch();
+  try {
+    expect(writeRoutes()).toEqual(["gateway", "gateway-pat"]);
+    const seen = await sendThroughBoth();
+    expect(seen.map((r) => [r.path, r.credential])).toEqual([
+      ["/repos/acme/web", undefined],
+      ["/repos/gamma/web", "pat"],
+    ]);
+    expect(JSON.stringify(seen)).not.toContain(SENTINEL);
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+test("V1 1.7 edge, link lost: the last routes stay, a send on either fails gateway_unavailable, no outage fallback to the local token", async () => {
+  updateGithubSettings({ token: SENTINEL });
+  await clientMode("1.7");
+  linkLost = true;
+  const fetch = stubFetch();
+  try {
+    expect(writeRoutes()).toEqual(["gateway", "gateway-pat"]);
+    sent.length = 0;
+    for (const [owner, repo] of [
+      ["acme", "web"],
+      ["gamma", "web"],
+    ] as const)
+      await expect(
+        githubRequest(
+          githubWriteConfigFor(owner, repo),
+          "GET",
+          `/repos/${owner}/${repo}`,
+        ),
+      ).rejects.toThrow("The credential gateway is unreachable");
+    expect(sent.map((r) => [r.path, r.credential])).toEqual([
+      ["/repos/acme/web", undefined],
+      ["/repos/gamma/web", "pat"],
+    ]);
+    expect(JSON.stringify(sent)).not.toContain(SENTINEL);
+    expect(writeRoutes()).toEqual(["gateway", "gateway-pat"]);
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+test("V1 1.7 edge, GitHub not connected at the gateway: the gateway PAT route for both, nothing direct", async () => {
+  updateGithubSettings({ token: SENTINEL });
+  await clientMode("1.7");
+  notConnected = true;
+  handle!.connected(true);
+  await vi.waitFor(() =>
+    expect(getGithubSettings().gatewayCoverage).toEqual([]),
+  );
+  notConnected = false;
+  const fetch = stubFetch();
+  try {
+    expect(writeRoutes()).toEqual(["gateway-pat", "gateway-pat"]);
+    const seen = await sendThroughBoth();
+    expect(seen.map((r) => r.credential)).toEqual(["pat", "pat"]);
+    expect(JSON.stringify(seen)).not.toContain(SENTINEL);
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+test("V1 edge older than 1.7 and a 1.7 → 1.6 reconnect: covered → the gateway, uncovered → the Settings token (inherited fallback)", async () => {
+  updateGithubSettings({ token: SENTINEL });
+  await clientMode("1.6");
+  expect(writeRoutes()).toEqual(["gateway", SENTINEL]);
+  handle!.uninstall();
+  await clientMode("1.7");
+  expect(writeRoutes()).toEqual(["gateway", "gateway-pat"]);
+  handle!.connected(false);
+  expect(writeRoutes()).toEqual(["gateway", SENTINEL]);
+});
+
+test("V1 client mode with Settings → GitHub off: the disabled text, nothing sent", async () => {
+  await clientMode("1.7");
+  updateGithubSettings({ enabled: false, token: SENTINEL });
+  sent = [];
+  expect(() => githubWriteConfigFor("acme", "web")).toThrow(DISABLED);
+  expect(() => githubWriteConfigFor("gamma", "web")).toThrow(DISABLED);
+  expect(sent).toEqual([]);
+});
+
+test("V1 client mode without a local token: every route still resolves through the gateway", async () => {
+  updateGithubSettings({ clearToken: true });
+  await clientMode("1.7");
+  expect(writeRoutes()).toEqual(["gateway", "gateway-pat"]);
 });

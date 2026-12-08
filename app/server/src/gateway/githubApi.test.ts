@@ -9,7 +9,13 @@ import assert from "node:assert/strict";
 import { afterAll, afterEach, beforeAll, test } from "vitest";
 import { WorkerMethodError } from "../workerProtocol/connection.ts";
 import type { Payload } from "../workerProtocol/codec.ts";
-import { DELETE_REF, MARK_READY } from "../githubGraphqlDocuments.ts";
+import {
+  DELETE_REF,
+  MARK_READY,
+  RESOLVE_REVIEW_THREAD,
+  REVIEW_THREAD_OF,
+  UNRESOLVE_REVIEW_THREAD,
+} from "../githubGraphqlDocuments.ts";
 import {
   githubJson,
   startGithubFake,
@@ -26,6 +32,7 @@ import {
   matchGithubApi,
   type GithubApiLimits,
 } from "./githubApi.ts";
+import { encodeGithubPatRecord, githubPatKind } from "./githubPat.ts";
 import { GATEWAY_REFUSAL_MARKER } from "./refusals.ts";
 import { GATEWAY_VAULT_VERSION } from "./vaultMethods.ts";
 import type { IntegrationRecord } from "./vaultPort.ts";
@@ -40,6 +47,8 @@ const UUID = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d";
 const NODE = "PR_fakeNode01";
 const REPO_NODE = "R_fakeRepo01";
 const SECRET_QUERY = "fake-query-text";
+const THREAD = "PRRT_fakeThread01";
+const LABEL = "fake-label";
 const LOG_RE =
   /^github\.api: [a-zA-Z.]+ (\d{3}|[a-z_]+) \d+ms via (user|none)$/;
 
@@ -306,6 +315,216 @@ query Named { r: repository(owner: "o", name: "n") { description(text: "mutation
   ],
   ["graphql.markReady", gql(MARK_READY, { id: NODE })],
   ["graphql.deleteRef", gql(DELETE_REF, deleteRefInput())],
+  // Task-1450: Pandeck's GitHub write tools, as they send.
+  ["user.get", { method: "GET", path: "/user" }],
+  [
+    "pulls.reviewCreate",
+    {
+      method: "POST",
+      path: `${repo}/pulls/12/reviews`,
+      body: {
+        event: "COMMENT",
+        body: "fake review",
+        comments: [
+          { path: "src/a.ts", line: 3, side: "RIGHT", body: "fake" },
+          { path: "src/b.ts", line: 1, side: "LEFT", body: "fake" },
+        ],
+      },
+    },
+  ],
+  [
+    "pulls.reviewCreate",
+    {
+      method: "POST",
+      path: `${repo}/pulls/12/reviews`,
+      body: { event: "APPROVE" },
+    },
+  ],
+  [
+    "pulls.reviewCreate",
+    {
+      method: "POST",
+      path: `${repo}/pulls/12/reviews`,
+      body: {
+        event: "REQUEST_CHANGES",
+        body: "x",
+        comments: Array.from({ length: 100 }, (_, i) => ({
+          path: "a",
+          line: i + 1,
+          body: "c",
+        })),
+      },
+    },
+  ],
+  [
+    "pulls.commentReply",
+    {
+      method: "POST",
+      path: `${repo}/pulls/12/comments/9001/replies`,
+      body: { body: "fake reply" },
+    },
+  ],
+  [
+    "pulls.reviewersSet",
+    {
+      method: "POST",
+      path: `${repo}/pulls/12/requested_reviewers`,
+      body: { reviewers: ["fake-user"], team_reviewers: ["fake-team"] },
+    },
+  ],
+  [
+    "pulls.reviewersSet",
+    {
+      method: "DELETE",
+      path: `${repo}/pulls/12/requested_reviewers`,
+      body: { team_reviewers: ["fake-team"] },
+    },
+  ],
+  [
+    "pulls.reviewersSet",
+    {
+      method: "POST",
+      path: `${repo}/pulls/12/requested_reviewers`,
+      body: { reviewers: Array.from({ length: 100 }, (_, i) => `u${i}`) },
+    },
+  ],
+  [
+    "issues.assignees",
+    {
+      method: "POST",
+      path: `${repo}/issues/12/assignees`,
+      body: { assignees: ["fake-user"] },
+    },
+  ],
+  [
+    "issues.assignees",
+    {
+      method: "DELETE",
+      path: `${repo}/issues/12/assignees`,
+      body: { assignees: Array.from({ length: 10 }, (_, i) => `u${i}`) },
+    },
+  ],
+  [
+    "issues.create",
+    {
+      method: "POST",
+      path: `${repo}/issues`,
+      body: {
+        title: "fake title",
+        body: "",
+        labels: [LABEL, "area/ui"],
+        assignees: ["fake-user"],
+      },
+    },
+  ],
+  [
+    "issues.create",
+    {
+      method: "POST",
+      path: `${repo}/issues`,
+      body: { title: "fake title", body: "fake body" },
+    },
+  ],
+  [
+    "issues.update",
+    {
+      method: "PATCH",
+      path: `${repo}/issues/12`,
+      body: {
+        title: "t",
+        body: "",
+        state: "closed",
+        state_reason: "not_planned",
+      },
+    },
+  ],
+  [
+    "issues.update",
+    { method: "PATCH", path: `${repo}/issues/12`, body: { state: "open" } },
+  ],
+  [
+    "issues.update",
+    { method: "PATCH", path: `${repo}/issues/12`, body: { title: "t" } },
+  ],
+  [
+    "issues.labelsAdd",
+    {
+      method: "POST",
+      path: `${repo}/issues/12/labels`,
+      body: { labels: [LABEL, "area/ui"] },
+    },
+  ],
+  [
+    "issues.labelRemove",
+    { method: "DELETE", path: `${repo}/issues/12/labels/${LABEL}` },
+  ],
+  [
+    "issues.labelRemove",
+    { method: "DELETE", path: `${repo}/issues/12/labels/area%2Fui` },
+  ],
+  [
+    "issues.labelRemove",
+    { method: "DELETE", path: `${repo}/issues/12/labels/with%20space` },
+  ],
+  [
+    "issues.labelRemove",
+    {
+      method: "DELETE",
+      path: `${repo}/issues/12/labels/${encodeURIComponent("ünïcode")}`,
+    },
+  ],
+  [
+    "issues.labelRemove",
+    { method: "DELETE", path: `${repo}/issues/12/labels/100%25` },
+  ],
+  [
+    "issues.labelRemove",
+    {
+      method: "DELETE",
+      path: `${repo}/issues/12/labels/${"x".repeat(256)}`,
+    },
+  ],
+  [
+    "issues.labelRemove",
+    { method: "DELETE", path: `${repo}/issues/12/labels/...` },
+  ],
+  [
+    "repo.labels",
+    { method: "GET", path: `${repo}/labels`, query: { per_page: "100" } },
+  ],
+  [
+    "repo.labels",
+    {
+      method: "GET",
+      path: `${repo}/labels`,
+      query: { per_page: "100", page: "5" },
+    },
+  ],
+  ["branches.get", { method: "GET", path: `${repo}/branches/${BRANCH}` }],
+  ["actions.run", { method: "GET", path: `${repo}/actions/runs/9002` }],
+  ["actions.job", { method: "GET", path: `${repo}/actions/jobs/9003` }],
+  [
+    "actions.rerun",
+    { method: "POST", path: `${repo}/actions/runs/9002/rerun`, body: {} },
+  ],
+  [
+    "actions.rerun",
+    {
+      method: "POST",
+      path: `${repo}/actions/runs/9002/rerun-failed-jobs`,
+      body: {},
+    },
+  ],
+  [
+    "actions.rerun",
+    { method: "POST", path: `${repo}/actions/jobs/9003/rerun`, body: {} },
+  ],
+  ["graphql.reviewThread", gql(REVIEW_THREAD_OF, { id: THREAD })],
+  ["graphql.resolveThread", gql(RESOLVE_REVIEW_THREAD, { threadId: THREAD })],
+  [
+    "graphql.unresolveThread",
+    gql(UNRESOLVE_REVIEW_THREAD, { threadId: THREAD }),
+  ],
 ];
 
 test("every allowlist entry accepts what gitHosting sends, and every id is covered", () => {
@@ -315,6 +534,42 @@ test("every allowlist entry accepts what gitHosting sends, and every id is cover
     [...new Set(ACCEPTED.map(([id]) => id))].sort(),
     [...GITHUB_API_IDS].sort(),
   );
+  // PR5's 22 and Task-1450's 17.
+  assert.equal(GITHUB_API_IDS.length, 39);
+  assert.equal(new Set(GITHUB_API_IDS).size, 39);
+});
+
+test("a label is one segment: an encoded `/` is data there and re-encoded as sent, and nowhere else", () => {
+  const matched = (path: string, method = "DELETE") =>
+    matchGithubApi(decodeGithubApiRequest(payloadOf({ method, path })));
+  const label = `${repo}/issues/12/labels`;
+  for (const [raw, sent] of [
+    ["area%2Fui", "area%2Fui"],
+    ["area%2fui", "area%2Fui"],
+    ["with%20space", "with%20space"],
+    ["%C3%BCn%C3%AFcode", "%C3%BCn%C3%AFcode"],
+    ["100%25", "100%25"],
+    // Characters a URL leaves raw are encoded as `encodeURIComponent` does.
+    ["a:b", "a%3Ab"],
+    ["%2F", "%2F"],
+  ])
+    assert.deepEqual(
+      matched(`${label}/${raw}`),
+      { id: "issues.labelRemove", path: `${label}/${sent}`, search: "" },
+      raw,
+    );
+  // The encoded slash stays refused everywhere else, last segment included.
+  for (const [method, path] of [
+    ["DELETE", `${repo}/git/refs/heads/feat%2Fx`],
+    ["GET", `${repo}/branches/feat%2Fx`],
+    ["GET", `${repo}%2Fx`],
+    ["POST", `/graphql%2F`],
+    ["GET", `${repo}/labels%2Fx`],
+    ["POST", `${label}%2Fx`],
+    ["DELETE", `${repo}/issues/12%2F1/labels/${LABEL}`],
+    ["DELETE", `/repos/${OWNER}%2Fx/${REPO}/issues/12/labels/${LABEL}`],
+  ] as const)
+    assert.equal(matched(path, method), undefined, `${method} ${path}`);
 });
 
 test("the matched path is re-encoded from its decoded segments, the query rebuilt", () => {
@@ -377,7 +632,7 @@ const NEAR_MISSES: [string, Request][] = [
   ["trailing slash", { method: "GET", path: `${repo}/` }],
   ["bad escape", { method: "GET", path: "/repos/o%zz/r" }],
   ["root", { method: "GET", path: "/" }],
-  ["other API", { method: "GET", path: "/user" }],
+  ["other API", { method: "GET", path: "/user/emails" }],
   ["admin API", { method: "DELETE", path: repo }],
   ["wrong method", { method: "POST", path: `${repo}/pulls/12` }],
   ["owner too long", { method: "GET", path: `/repos/${"o".repeat(101)}/r` }],
@@ -712,6 +967,331 @@ const NEAR_MISSES: [string, Request][] = [
     },
   ],
   ["graphql GET", { method: "GET", path: "/graphql" }],
+  // Task-1450's entries: only their shapes.
+  [
+    "user.get with a query",
+    { method: "GET", path: "/user", query: { a: "1" } },
+  ],
+  ["PATCH user", { method: "PATCH", path: "/user", body: { name: "x" } }],
+  ["user's repositories", { method: "GET", path: "/user/repos" }],
+  [
+    "review without an event (a pending draft)",
+    { method: "POST", path: `${repo}/pulls/12/reviews`, body: { body: "x" } },
+  ],
+  [
+    "review with event PENDING",
+    {
+      method: "POST",
+      path: `${repo}/pulls/12/reviews`,
+      body: { event: "PENDING" },
+    },
+  ],
+  [
+    "review with an extra key",
+    {
+      method: "POST",
+      path: `${repo}/pulls/12/reviews`,
+      body: { event: "COMMENT", commit_id: OID },
+    },
+  ],
+  ...[
+    { path: "a", line: 0, body: "c" },
+    { path: "a", line: 1.5, body: "c" },
+    { path: "a", line: "3", body: "c" },
+    { path: "a", body: "c" },
+    { line: 1, body: "c" },
+    { path: "a", line: 1 },
+    { path: "a", line: 1, side: "UP", body: "c" },
+    { path: "a", line: 1, body: "c", start_line: 1 },
+    "c",
+  ].map((comment): [string, Request] => [
+    `review comment ${JSON.stringify(comment)}`,
+    {
+      method: "POST",
+      path: `${repo}/pulls/12/reviews`,
+      body: { event: "COMMENT", comments: [comment] },
+    },
+  ]),
+  [
+    "review with empty comments",
+    {
+      method: "POST",
+      path: `${repo}/pulls/12/reviews`,
+      body: { event: "COMMENT", comments: [] },
+    },
+  ],
+  [
+    "review with 101 comments",
+    {
+      method: "POST",
+      path: `${repo}/pulls/12/reviews`,
+      body: {
+        event: "COMMENT",
+        comments: Array.from({ length: 101 }, () => ({
+          path: "a",
+          line: 1,
+          body: "c",
+        })),
+      },
+    },
+  ],
+  [
+    "submit a pending review",
+    {
+      method: "POST",
+      path: `${repo}/pulls/12/reviews/5/events`,
+      body: { event: "APPROVE" },
+    },
+  ],
+  [
+    "dismiss a review",
+    {
+      method: "PUT",
+      path: `${repo}/pulls/12/reviews/5/dismissals`,
+      body: { message: "x" },
+    },
+  ],
+  [
+    "reply with an extra key",
+    {
+      method: "POST",
+      path: `${repo}/pulls/12/comments/9001/replies`,
+      body: { body: "x", in_reply_to: 1 },
+    },
+  ],
+  [
+    "reply to a non-numeric comment",
+    {
+      method: "POST",
+      path: `${repo}/pulls/12/comments/x/replies`,
+      body: { body: "x" },
+    },
+  ],
+  ...[
+    {},
+    { reviewers: [] },
+    { reviewers: ["a"], team_reviewers: [] },
+    { reviewers: ["org/team"] },
+    { reviewers: ["a b"] },
+    { reviewers: Array.from({ length: 101 }, (_, i) => `u${i}`) },
+    { reviewers: ["a"], extra: ["b"] },
+    { reviewers: "a" },
+  ].map((body): [string, Request] => [
+    `reviewers ${JSON.stringify(body).slice(0, 60)}`,
+    { method: "POST", path: `${repo}/pulls/12/requested_reviewers`, body },
+  ]),
+  [
+    "reviewers without a body",
+    { method: "DELETE", path: `${repo}/pulls/12/requested_reviewers` },
+  ],
+  [
+    "PUT reviewers",
+    {
+      method: "PUT",
+      path: `${repo}/pulls/12/requested_reviewers`,
+      body: { reviewers: ["a"] },
+    },
+  ],
+  ...[
+    {},
+    { assignees: [] },
+    { assignees: Array.from({ length: 11 }, (_, i) => `u${i}`) },
+    { assignees: ["a"], extra: 1 },
+    { assignees: [1] },
+  ].map((body): [string, Request] => [
+    `assignees ${JSON.stringify(body).slice(0, 60)}`,
+    { method: "POST", path: `${repo}/issues/12/assignees`, body },
+  ]),
+  ...[
+    { body: "no title" },
+    { title: 1 },
+    { title: "t", milestone: 1 },
+    { title: "t", type: "Bug" },
+    { title: "t", labels: Array.from({ length: 101 }, (_, i) => `l${i}`) },
+    { title: "t", labels: [1] },
+    { title: "t", assignees: Array.from({ length: 11 }, (_, i) => `u${i}`) },
+    { title: "t", assignees: ["a/b"] },
+  ].map((body): [string, Request] => [
+    `issue create ${JSON.stringify(body).slice(0, 60)}`,
+    { method: "POST", path: `${repo}/issues`, body },
+  ]),
+  ...[
+    {},
+    { state: "merged" },
+    { state: "closed", state_reason: "duplicate" },
+    { labels: ["a"] },
+    { assignees: ["a"] },
+    { milestone: 1 },
+    { title: 1 },
+  ].map((body): [string, Request] => [
+    `issue update ${JSON.stringify(body)}`,
+    { method: "PATCH", path: `${repo}/issues/12`, body },
+  ]),
+  ...[
+    {},
+    { labels: [] },
+    { labels: Array.from({ length: 101 }, (_, i) => `l${i}`) },
+    { labels: [1] },
+    { labels: ["a"], extra: 1 },
+  ].map((body): [string, Request] => [
+    `labels add ${JSON.stringify(body).slice(0, 60)}`,
+    { method: "POST", path: `${repo}/issues/12/labels`, body },
+  ]),
+  [
+    "replace all labels",
+    {
+      method: "PUT",
+      path: `${repo}/issues/12/labels`,
+      body: { labels: ["a"] },
+    },
+  ],
+  ["remove all labels", { method: "DELETE", path: `${repo}/issues/12/labels` }],
+  [
+    "create a repository label",
+    { method: "POST", path: `${repo}/labels`, body: { name: "x" } },
+  ],
+  [
+    "delete a repository label",
+    { method: "DELETE", path: `${repo}/labels/${LABEL}` },
+  ],
+  ...[
+    ".",
+    "..",
+    "%2E",
+    "%2e%2E",
+    ".%2E",
+    "%00",
+    "a%0Ab",
+    "%1F",
+    "%7F",
+    "a%09b",
+    "x".repeat(257),
+    "%E0%A4%A",
+  ].map((raw): [string, Request] => [
+    `label ${raw.slice(0, 20)}`,
+    { method: "DELETE", path: `${repo}/issues/12/labels/${raw}` },
+  ]),
+  [
+    "label removal with an empty label",
+    { method: "DELETE", path: `${repo}/issues/12/labels/` },
+  ],
+  [
+    "a segment after the label",
+    { method: "DELETE", path: `${repo}/issues/12/labels/area%2Fui/x` },
+  ],
+  [
+    "a raw slash in the label",
+    { method: "DELETE", path: `${repo}/issues/12/labels/area/ui` },
+  ],
+  [
+    "label removal with a body",
+    {
+      method: "DELETE",
+      path: `${repo}/issues/12/labels/${LABEL}`,
+      body: {},
+    },
+  ],
+  [
+    "label removal with a query",
+    {
+      method: "DELETE",
+      path: `${repo}/issues/12/labels/${LABEL}`,
+      query: { name: "x" },
+    },
+  ],
+  [
+    "GET an issue's label",
+    { method: "GET", path: `${repo}/issues/12/labels/${LABEL}` },
+  ],
+  [
+    "repo.labels page=6",
+    { method: "GET", path: `${repo}/labels`, query: { page: "6" } },
+  ],
+  [
+    "repo.labels per_page=101",
+    { method: "GET", path: `${repo}/labels`, query: { per_page: "101" } },
+  ],
+  [
+    "repo.labels sort",
+    { method: "GET", path: `${repo}/labels`, query: { sort: "name" } },
+  ],
+  ["branch ..", { method: "GET", path: `${repo}/branches/a/../b` }],
+  ["branch none", { method: "GET", path: `${repo}/branches` }],
+  [
+    "branch protection",
+    { method: "PUT", path: `${repo}/branches/main/protection`, body: {} },
+  ],
+  [
+    "rename a branch",
+    { method: "POST", path: `${repo}/branches/main/rename`, body: {} },
+  ],
+  ["non-numeric run", { method: "GET", path: `${repo}/actions/runs/x` }],
+  [
+    "run with a query",
+    {
+      method: "GET",
+      path: `${repo}/actions/runs/1`,
+      query: { exclude_pull_requests: "true" },
+    },
+  ],
+  ["run's jobs", { method: "GET", path: `${repo}/actions/runs/1/jobs` }],
+  ["job logs", { method: "GET", path: `${repo}/actions/jobs/1/logs` }],
+  ...[
+    { body: { enable_debug_logging: true } },
+    { body: [] },
+    { body: null },
+    {},
+  ].map((extra): [string, Request] => [
+    `rerun ${JSON.stringify(extra)}`,
+    { method: "POST", path: `${repo}/actions/runs/1/rerun`, ...extra },
+  ]),
+  [
+    "rerun with a query",
+    {
+      method: "POST",
+      path: `${repo}/actions/runs/1/rerun`,
+      query: { a: "1" },
+      body: {},
+    },
+  ],
+  [
+    "rerun-failed-jobs on a job",
+    {
+      method: "POST",
+      path: `${repo}/actions/jobs/1/rerun-failed-jobs`,
+      body: {},
+    },
+  ],
+  [
+    "cancel a run",
+    { method: "POST", path: `${repo}/actions/runs/1/cancel`, body: {} },
+  ],
+  ["delete a run", { method: "DELETE", path: `${repo}/actions/runs/1` }],
+  [
+    "dispatch a workflow",
+    {
+      method: "POST",
+      path: `${repo}/actions/workflows/1/dispatches`,
+      body: { ref: "main" },
+    },
+  ],
+  // AC7: no contents write.
+  [
+    "a contents write",
+    {
+      method: "PUT",
+      path: `${repo}/contents/README.md`,
+      body: { message: "x", content: "eA==" },
+    },
+  ],
+  [
+    "a contents delete",
+    {
+      method: "DELETE",
+      path: `${repo}/contents/README.md`,
+      body: { message: "x", sha: OID },
+    },
+  ],
 ];
 
 test("near misses are refused, each before any effect", () => {
@@ -768,6 +1348,71 @@ const REFUSED_GRAPHQL: [string, Request][] = [
     gql(`{ viewer { login } }${" ".repeat(64 * 1024 - 19)}`),
   ],
   ["array variables", gql(`{ viewer { login } }`, [])],
+  // Task-1450: the thread documents match by exact text and variables only.
+  ["ReviewThread, one more byte", gql(`${REVIEW_THREAD_OF} `, { id: THREAD })],
+  [
+    "ReviewThread, other spacing",
+    gql(REVIEW_THREAD_OF.replace(/\s+/g, " "), { id: THREAD }),
+  ],
+  [
+    "ReviewThread with an extra variable",
+    gql(REVIEW_THREAD_OF, { id: THREAD, x: 1 }),
+  ],
+  ["ReviewThread with threadId", gql(REVIEW_THREAD_OF, { threadId: THREAD })],
+  ["ReviewThread with a non-string id", gql(REVIEW_THREAD_OF, { id: 1 })],
+  ["ReviewThread with a bad id", gql(REVIEW_THREAD_OF, { id: "a b" })],
+  ["ReviewThread without variables", gql(REVIEW_THREAD_OF, {})],
+  [
+    "another node query",
+    gql(`query($id: ID!) { node(id: $id) { id } }`, { id: THREAD }),
+  ],
+  [
+    "a node query reading more of the thread",
+    gql(
+      REVIEW_THREAD_OF.replace(
+        "id isResolved",
+        "id isResolved comments(first: 100) { nodes { body } }",
+      ),
+      { id: THREAD },
+    ),
+  ],
+  [
+    "a node query on another type",
+    gql(REVIEW_THREAD_OF.replace("PullRequestReviewThread", "Repository"), {
+      id: THREAD,
+    }),
+  ],
+  [
+    "Resolve, one more byte",
+    gql(`${RESOLVE_REVIEW_THREAD} `, { threadId: THREAD }),
+  ],
+  [
+    "Resolve with an extra variable",
+    gql(RESOLVE_REVIEW_THREAD, { threadId: THREAD, x: 1 }),
+  ],
+  ["Resolve with id", gql(RESOLVE_REVIEW_THREAD, { id: THREAD })],
+  ["Unresolve with id", gql(UNRESOLVE_REVIEW_THREAD, { id: THREAD })],
+  [
+    "Unresolve with a non-string threadId",
+    gql(UNRESOLVE_REVIEW_THREAD, { threadId: [THREAD] }),
+  ],
+  [
+    "a resolve mutation selecting more",
+    gql(
+      RESOLVE_REVIEW_THREAD.replace(
+        "{ id isResolved }",
+        "{ id isResolved comments(first: 1) { nodes { body } } }",
+      ),
+      { threadId: THREAD },
+    ),
+  ],
+  [
+    "the review-comment mutation",
+    gql(
+      `mutation($threadId: ID!) { addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: "x"}) { comment { id } } }`,
+      { threadId: THREAD },
+    ),
+  ],
 ];
 
 test("GraphQL: only exact shared mutations; queries read only repository and viewer", () => {
@@ -1340,6 +1985,7 @@ test("F002: a `__proto__` query key, alone or beside an allowed one, is refused 
 test("log lines meet AC4 and hold no owner, repository, number, branch, id, query or token", async () => {
   fake.script.other = githubJson(200, { ok: true });
   fake.script.repo = githubJson(200, { ok: true });
+  fake.script.user = githubJson(200, { login: LOGIN });
   const vault = stubVault();
   const { api, logs } = edge(vault);
   for (const [, request] of ACCEPTED)
@@ -1364,6 +2010,12 @@ test("log lines meet AC4 and hold no owner, repository, number, branch, id, quer
       REPO_NODE,
       "7001",
       SECRET_QUERY,
+      THREAD,
+      LABEL,
+      "area",
+      "9001",
+      "9002",
+      "9003",
       TOKEN,
       LOGIN,
       CLIENT.id,
@@ -1376,6 +2028,186 @@ test("log lines meet AC4 and hold no owner, repository, number, branch, id, quer
   assert.equal(fake.seen.length, ACCEPTED.length);
   for (const seen of fake.seen)
     assert.equal(seen.headers.authorization, `Bearer ${TOKEN}`);
+});
+
+test("Task-1450: DELETE bodies go with their type and length, a label's `/` arrives encoded, and each write carries the user's token", async () => {
+  fake.script.other = githubJson(200, { ok: true });
+  const vault = stubVault();
+  const { api, logs } = edge(vault);
+  const requests: Request[] = [
+    {
+      method: "DELETE",
+      path: `${repo}/pulls/12/requested_reviewers`,
+      body: { reviewers: ["fake-user"], team_reviewers: ["fake-team"] },
+    },
+    {
+      method: "DELETE",
+      path: `${repo}/issues/12/assignees`,
+      body: { assignees: ["fake-user"] },
+    },
+    { method: "DELETE", path: `${repo}/issues/12/labels/area%2Fui` },
+    {
+      method: "DELETE",
+      path: `${repo}/issues/12/labels/${encodeURIComponent("ünïcode 100%")}`,
+    },
+    gql(RESOLVE_REVIEW_THREAD, { threadId: THREAD }),
+    { method: "POST", path: `${repo}/actions/runs/9002/rerun`, body: {} },
+  ];
+  for (const request of requests)
+    await api.call(payloadOf(request), CLIENT, new AbortController().signal);
+  assert.equal(fake.seen.length, requests.length);
+  const [reviewers, assignees, slash, unicode, resolve, rerun] = fake.seen;
+  for (const [seen, request] of [
+    [reviewers!, requests[0]!],
+    [assignees!, requests[1]!],
+  ] as const) {
+    assert.equal(seen.method, "DELETE");
+    assert.equal(seen.path, request.path);
+    assert.deepEqual(JSON.parse(seen.body), request.body);
+    assert.equal(seen.headers["content-type"], "application/json");
+    assert.equal(
+      seen.headers["content-length"],
+      String(Buffer.byteLength(seen.body)),
+    );
+  }
+  assert.equal(slash!.path, `${repo}/issues/12/labels/area%2Fui`);
+  assert.equal(
+    unicode!.path,
+    `${repo}/issues/12/labels/%C3%BCn%C3%AFcode%20100%25`,
+  );
+  for (const seen of [slash!, unicode!]) {
+    assert.equal(seen.body, "");
+    assert.equal(seen.headers["content-type"], undefined);
+  }
+  assert.deepEqual(JSON.parse(resolve!.body), {
+    query: RESOLVE_REVIEW_THREAD,
+    variables: { threadId: THREAD },
+  });
+  assert.equal(rerun!.body, "{}");
+  for (const seen of fake.seen) assert.equal(seen.bearer, TOKEN);
+  assert.equal(vault.calls.length, requests.length);
+  assert.deepEqual(
+    logs.map((line) => line.replace(/ \d+ms /, " ms ")),
+    [
+      "github.api: pulls.reviewersSet 200 ms via user",
+      "github.api: issues.assignees 200 ms via user",
+      "github.api: issues.labelRemove 200 ms via user",
+      "github.api: issues.labelRemove 200 ms via user",
+      "github.api: graphql.resolveThread 200 ms via user",
+      "github.api: actions.rerun 200 ms via user",
+    ],
+  );
+});
+
+test("Task-1450: a new write id on the PAT route follows the identity table; a refusal sends nothing", async () => {
+  // A classic token's shape, its prefix joined at run time.
+  const pat = ["gh", "p_"].join("") + "FAKEPATAPIT1450SENTINEL".padEnd(40, "0");
+  const me = { login: LOGIN, id: 101 };
+  const connection = (githubUserId: number): IntegrationRecord => ({
+    ok: true,
+    credential: JSON.stringify({
+      kind: "github-oauth",
+      login: LOGIN,
+      githubUserId,
+      accessToken: TOKEN,
+    }),
+  });
+  const patRecord: IntegrationRecord = {
+    ok: true,
+    credential: encodeGithubPatRecord({
+      login: me.login,
+      githubUserId: me.id,
+      tokenKind: githubPatKind(pat)!,
+      token: pat,
+      addedAt: 1_900_000_000_000,
+    }),
+  };
+  const request: Request & { credential: "pat" } = {
+    method: "POST",
+    path: `${repo}/pulls/12/reviews`,
+    body: { event: "APPROVE" },
+    credential: "pat",
+  };
+  const cases: {
+    name: string;
+    pat: IntegrationRecord;
+    github: IntegrationRecord;
+    sent?: string;
+    code?: string;
+  }[] = [
+    { name: "same id", pat: patRecord, github: connection(me.id), sent: pat },
+    {
+      name: "no connection",
+      pat: patRecord,
+      github: { ok: false, absent: true },
+      sent: pat,
+    },
+    {
+      name: "no token: the connection",
+      pat: { ok: false, absent: true },
+      github: connection(me.id),
+      sent: TOKEN,
+    },
+    {
+      name: "other id",
+      pat: patRecord,
+      github: connection(202),
+      code: "github_pat_other_user",
+    },
+    {
+      name: "rejected connection",
+      pat: patRecord,
+      github: { ok: false, rejected: true },
+      code: "github_identity_unproven",
+    },
+  ];
+  fake.script.other = githubJson(200, { ok: true });
+  for (const row of cases) {
+    fake.reset();
+    fake.script.other = githubJson(200, { ok: true });
+    const reads: string[] = [];
+    const logs: string[] = [];
+    const api = createGithubApi({
+      vault: {
+        integrationGet: async (_userId: string, integration: string) => {
+          reads.push(integration);
+          return integration === "github-pat" ? row.pat : row.github;
+        },
+      },
+      githubPersonalTokens: true,
+      log: (line) => logs.push(line),
+      endpoint: fake.endpoint,
+    });
+    const call = api.call(
+      payloadOf(request),
+      CLIENT,
+      new AbortController().signal,
+    );
+    if (row.code) {
+      assert.equal((await failure(call)).code, row.code, row.name);
+      assert.equal(fake.seen.length, 0, row.name);
+      assert.match(
+        logs[0]!,
+        new RegExp(
+          `^github\\.api: pulls\\.reviewCreate ${row.code} \\d+ms via none$`,
+        ),
+        row.name,
+      );
+    } else {
+      await call;
+      assert.equal(fake.seen.length, 1, row.name);
+      assert.equal(fake.seen[0]!.bearer, row.sent, row.name);
+      assert.match(
+        logs[0]!,
+        new RegExp(
+          `^github\\.api: pulls\\.reviewCreate 200 \\d+ms via ${row.sent === pat ? "pat" : "user"}$`,
+        ),
+        row.name,
+      );
+    }
+    assert.deepEqual(reads, ["github-pat", "github"], row.name);
+    for (const line of logs) assert.ok(!line.includes(pat), row.name);
+  }
 });
 
 test("github.api needs no vault change of its own (V7): the vault protocol is gateway-vault/1.5, raised for the github-pat record (1.4, Task-1566) and Google (1.5, Task-1573)", () => {

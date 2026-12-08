@@ -9,7 +9,9 @@
  * 1. decodes the request's shape (`decodeGithubApiRequest`), else
  *    `invalid_params`;
  * 2. matches the closed allowlist below, on the decoded path segments and
- *    the query and body rules, else `github_not_allowed`;
+ *    the query and body rules, else `github_not_allowed`; an encoded `/` is
+ *    refused in every segment but `issues.labelRemove`'s last, the label
+ *    name, where it is data (Task-1450);
  * 3. takes a slot, at most `perClient` per client and `perEdge` in all, else
  *    `github_busy`;
  * 4. reads the user's GitHub view from the vault (`integrations.get`, user
@@ -48,7 +50,13 @@ import {
 import { githubConnectionOf, githubPatOf } from "./githubPat.ts";
 import { githubUserToken, type GithubUserProblem } from "./githubUserToken.ts";
 import type { IntegrationRecord, VaultPort } from "./vaultPort.ts";
-import { DELETE_REF, MARK_READY } from "../githubGraphqlDocuments.ts";
+import {
+  DELETE_REF,
+  MARK_READY,
+  RESOLVE_REVIEW_THREAD,
+  REVIEW_THREAD_OF,
+  UNRESOLVE_REVIEW_THREAD,
+} from "../githubGraphqlDocuments.ts";
 import { githubSearchType } from "../githubSearchType.ts";
 import {
   WorkerMethodError,
@@ -114,6 +122,24 @@ export const GITHUB_API_IDS = [
   "graphql.query",
   "graphql.markReady",
   "graphql.deleteRef",
+  // Pandeck's GitHub write tools in client mode (Task-1450).
+  "user.get",
+  "pulls.reviewCreate",
+  "pulls.commentReply",
+  "pulls.reviewersSet",
+  "issues.assignees",
+  "issues.create",
+  "issues.update",
+  "issues.labelsAdd",
+  "issues.labelRemove",
+  "repo.labels",
+  "branches.get",
+  "actions.run",
+  "actions.job",
+  "actions.rerun",
+  "graphql.reviewThread",
+  "graphql.resolveThread",
+  "graphql.unresolveThread",
 ] as const;
 type GithubApiId = (typeof GITHUB_API_IDS)[number];
 
@@ -128,6 +154,7 @@ const ZERO_OID = "0".repeat(40);
 const NODE_ID_RE = /^[A-Za-z0-9_=+/-]{1,256}$/;
 const COUNT_RE = /^[1-9][0-9]{0,2}$/;
 const BRANCH_MAX = 1024;
+const LABEL_MAX = 256;
 const SEARCH_Q_MAX = 1024;
 const GRAPHQL_DOCUMENT_MAX_BYTES = 64 * 1024;
 const GRAPHQL_VARIABLES_MAX = 64;
@@ -167,20 +194,45 @@ function isBranch(value: string): boolean {
   return value.length <= BRANCH_MAX && value.split("/").every(isRefComponent);
 }
 
+/**
+ * A label name as a path segment: 1-256 characters, any `/` in it data, no
+ * C0 control character or DEL, never `.` or `..` (a URL parser collapses
+ * those, encoded or not, into another endpoint).
+ */
+function isLabel(value: string): boolean {
+  const length = [...value].length;
+  return (
+    length >= 1 &&
+    length <= LABEL_MAX &&
+    value !== "." &&
+    value !== ".." &&
+    ![...value].some((ch) => {
+      const code = ch.charCodeAt(0);
+      return code <= 0x1f || code === 0x7f;
+    })
+  );
+}
+
+type SegmentClass = "o" | "r" | "n" | "id" | "uuid" | "oid" | "label";
+
 type Segment =
   | { literal: string }
-  | { class: "o" | "r" | "n" | "id" | "uuid" | "oid" }
+  | { class: SegmentClass }
   /** One or more trailing segments, each a ref component. */
   | { class: "branch" };
 
 function pattern(text: string): Segment[] {
   return text.split("/").map((part): Segment => {
     if (part === "{branch…}") return { class: "branch" };
-    const name = /^\{(o|r|n|id|uuid|oid)\}$/.exec(part)?.[1];
-    return name
-      ? { class: name as "o" | "r" | "n" | "id" | "uuid" | "oid" }
-      : { literal: part };
+    const name = /^\{(o|r|n|id|uuid|oid|label)\}$/.exec(part)?.[1];
+    return name ? { class: name as SegmentClass } : { literal: part };
   });
+}
+
+/** Whether `segments` ends in `{label}`, the one place a `/` is data. */
+function endsInLabel(segments: Segment[]): boolean {
+  const last = segments.at(-1);
+  return !!last && "class" in last && last.class === "label";
 }
 
 function segmentMatches(
@@ -199,6 +251,8 @@ function segmentMatches(
       return UUID_RE.test(value);
     case "oid":
       return OID_RE.test(value);
+    case "label":
+      return isLabel(value);
   }
 }
 
@@ -297,6 +351,122 @@ const commentBody: BodyRule = (body) => {
   return (
     !!value && keysExactly(value, ["body"]) && typeof value.body === "string"
   );
+};
+
+/** Every own key among `keys`. */
+function keysWithin(
+  value: Record<string, unknown>,
+  keys: readonly string[],
+): boolean {
+  return Object.keys(value).every((key) => keys.includes(key));
+}
+
+/** An array of `min` to `max` strings, each passing `each`. */
+function stringsOf(
+  value: unknown,
+  min: number,
+  max: number,
+  each: (item: string) => boolean = () => true,
+): boolean {
+  return (
+    Array.isArray(value) &&
+    value.length >= min &&
+    value.length <= max &&
+    value.every((item) => typeof item === "string" && each(item))
+  );
+}
+
+/** Absent, or a string. */
+const optionalString = (value: Record<string, unknown>, key: string) =>
+  !Object.hasOwn(value, key) || typeof value[key] === "string";
+
+/** One inline review comment: a path, a positive line, an optional side. */
+const reviewComment = (item: unknown): boolean => {
+  const value = plain(item);
+  return (
+    !!value &&
+    keysWithin(value, ["path", "line", "side", "body"]) &&
+    typeof value.path === "string" &&
+    typeof value.body === "string" &&
+    Number.isSafeInteger(value.line) &&
+    (value.line as number) >= 1 &&
+    (!Object.hasOwn(value, "side") ||
+      value.side === "LEFT" ||
+      value.side === "RIGHT")
+  );
+};
+/** A submitted review: its event always, never a pending draft. */
+const reviewBody: BodyRule = (body) => {
+  const value = plain(body);
+  return (
+    !!value &&
+    keysWithin(value, ["event", "body", "comments"]) &&
+    ["COMMENT", "APPROVE", "REQUEST_CHANGES"].includes(value.event as string) &&
+    optionalString(value, "body") &&
+    (!Object.hasOwn(value, "comments") ||
+      (Array.isArray(value.comments) &&
+        value.comments.length >= 1 &&
+        value.comments.length <= 100 &&
+        value.comments.every(reviewComment)))
+  );
+};
+/** Users, teams or both to request or cancel; each list 1-100 names. */
+const reviewersBody: BodyRule = (body) => {
+  const value = plain(body);
+  return (
+    !!value &&
+    Object.keys(value).length > 0 &&
+    keysWithin(value, ["reviewers", "team_reviewers"]) &&
+    Object.values(value).every((list) => stringsOf(list, 1, 100, isName))
+  );
+};
+const assigneesBody: BodyRule = (body) => {
+  const value = plain(body);
+  return (
+    !!value &&
+    keysExactly(value, ["assignees"]) &&
+    stringsOf(value.assignees, 1, 10, isName)
+  );
+};
+const issueCreateBody: BodyRule = (body) => {
+  const value = plain(body);
+  return (
+    !!value &&
+    keysWithin(value, ["title", "body", "labels", "assignees"]) &&
+    typeof value.title === "string" &&
+    optionalString(value, "body") &&
+    (!Object.hasOwn(value, "labels") || stringsOf(value.labels, 0, 100)) &&
+    (!Object.hasOwn(value, "assignees") ||
+      stringsOf(value.assignees, 0, 10, isName))
+  );
+};
+const issueUpdateBody: BodyRule = (body) => {
+  const value = plain(body);
+  return (
+    !!value &&
+    Object.keys(value).length > 0 &&
+    keysWithin(value, ["title", "body", "state", "state_reason"]) &&
+    optionalString(value, "title") &&
+    optionalString(value, "body") &&
+    (!Object.hasOwn(value, "state") ||
+      value.state === "open" ||
+      value.state === "closed") &&
+    (!Object.hasOwn(value, "state_reason") ||
+      ["completed", "not_planned", "reopened"].includes(
+        value.state_reason as string,
+      ))
+  );
+};
+const labelsAddBody: BodyRule = (body) => {
+  const value = plain(body);
+  return (
+    !!value && keysExactly(value, ["labels"]) && stringsOf(value.labels, 1, 100)
+  );
+};
+/** Exactly `{}`: a re-run takes no options. */
+const emptyBody: BodyRule = (body) => {
+  const value = plain(body);
+  return !!value && Object.keys(value).length === 0;
 };
 
 interface Entry {
@@ -440,26 +610,131 @@ const REST: readonly Entry[] = [
     },
     required: ["q"],
   },
+  // Pandeck's GitHub write tools in client mode (Task-1450): their cards'
+  // writes and the reads their proposals and executors make.
+  { id: "user.get", method: "GET", path: pattern("user"), query: {} },
+  {
+    id: "pulls.reviewCreate",
+    method: "POST",
+    path: pattern("repos/{o}/{r}/pulls/{n}/reviews"),
+    query: {},
+    body: reviewBody,
+  },
+  {
+    id: "pulls.commentReply",
+    method: "POST",
+    path: pattern("repos/{o}/{r}/pulls/{n}/comments/{id}/replies"),
+    query: {},
+    body: commentBody,
+  },
+  ...(["POST", "DELETE"] as const).map((method): Entry => ({
+    id: "pulls.reviewersSet",
+    method,
+    path: pattern("repos/{o}/{r}/pulls/{n}/requested_reviewers"),
+    query: {},
+    body: reviewersBody,
+  })),
+  ...(["POST", "DELETE"] as const).map((method): Entry => ({
+    id: "issues.assignees",
+    method,
+    path: pattern("repos/{o}/{r}/issues/{n}/assignees"),
+    query: {},
+    body: assigneesBody,
+  })),
+  {
+    id: "issues.create",
+    method: "POST",
+    path: pattern("repos/{o}/{r}/issues"),
+    query: {},
+    body: issueCreateBody,
+  },
+  {
+    id: "issues.update",
+    method: "PATCH",
+    path: pattern("repos/{o}/{r}/issues/{n}"),
+    query: {},
+    body: issueUpdateBody,
+  },
+  {
+    id: "issues.labelsAdd",
+    method: "POST",
+    path: pattern("repos/{o}/{r}/issues/{n}/labels"),
+    query: {},
+    body: labelsAddBody,
+  },
+  {
+    id: "issues.labelRemove",
+    method: "DELETE",
+    path: pattern("repos/{o}/{r}/issues/{n}/labels/{label}"),
+    query: {},
+  },
+  {
+    id: "repo.labels",
+    method: "GET",
+    path: pattern("repos/{o}/{r}/labels"),
+    query: { per_page: count(100), page: count(5) },
+  },
+  {
+    id: "branches.get",
+    method: "GET",
+    path: pattern("repos/{o}/{r}/branches/{branch…}"),
+    query: {},
+  },
+  {
+    id: "actions.run",
+    method: "GET",
+    path: pattern("repos/{o}/{r}/actions/runs/{id}"),
+    query: {},
+  },
+  {
+    id: "actions.job",
+    method: "GET",
+    path: pattern("repos/{o}/{r}/actions/jobs/{id}"),
+    query: {},
+  },
+  ...[
+    "repos/{o}/{r}/actions/runs/{id}/rerun",
+    "repos/{o}/{r}/actions/runs/{id}/rerun-failed-jobs",
+    "repos/{o}/{r}/actions/jobs/{id}/rerun",
+  ].map((path): Entry => ({
+    id: "actions.rerun",
+    method: "POST",
+    path: pattern(path),
+    query: {},
+    body: emptyBody,
+  })),
 ];
 
 const GRAPHQL_PATH = pattern("graphql");
 
-/** The path's segments, percent-decoded one by one; undefined if unsafe. */
-function decodedSegments(path: string): string[] | undefined {
+/**
+ * The path's segments, percent-decoded one by one; undefined if unsafe. An
+ * encoded slash would make one segment two after decoding, so it is refused
+ * in every segment but the last; there it is marked (`slashInLast`), and only
+ * an entry ending in `{label}` takes it, as data.
+ */
+function decodedSegments(
+  path: string,
+): { values: string[]; slashInLast: boolean } | undefined {
+  const raws = path.slice(1).split("/");
   const values: string[] = [];
-  for (const raw of path.slice(1).split("/")) {
-    // An encoded slash would make one segment two after decoding.
-    if (raw === "" || /%2f/i.test(raw)) return undefined;
+  let slashInLast = false;
+  for (const [i, raw] of raws.entries()) {
+    if (raw === "") return undefined;
+    if (/%2f/i.test(raw)) {
+      if (i !== raws.length - 1) return undefined;
+      slashInLast = true;
+    }
     let value: string;
     try {
       value = decodeURIComponent(raw);
     } catch {
       return undefined;
     }
-    if (value === "" || value.includes("/")) return undefined;
+    if (value === "") return undefined;
     values.push(value);
   }
-  return values;
+  return { values, slashInLast };
 }
 
 function queryMatches(
@@ -642,6 +917,22 @@ function isDeleteRefVariables(variables: Record<string, unknown>): boolean {
   );
 }
 
+/** The exact thread documents: their id and their one node-id variable. */
+const THREAD_DOCUMENTS = new Map<
+  string,
+  { id: GithubApiId; variable: "id" | "threadId" }
+>([
+  [REVIEW_THREAD_OF, { id: "graphql.reviewThread", variable: "id" }],
+  [
+    RESOLVE_REVIEW_THREAD,
+    { id: "graphql.resolveThread", variable: "threadId" },
+  ],
+  [
+    UNRESOLVE_REVIEW_THREAD,
+    { id: "graphql.unresolveThread", variable: "threadId" },
+  ],
+]);
+
 function graphqlId(body: unknown): GithubApiId | undefined {
   const value = plain(body);
   if (!value || !keysExactly(value, ["query", "variables"])) return undefined;
@@ -656,6 +947,15 @@ function graphqlId(body: unknown): GithubApiId | undefined {
       : undefined;
   if (query === DELETE_REF)
     return isDeleteRefVariables(variables) ? "graphql.deleteRef" : undefined;
+  // The thread documents, by exact text before the read lexer: the lexer
+  // admits no `node` root, and no other `node` query is forwarded.
+  const thread = THREAD_DOCUMENTS.get(query);
+  if (thread)
+    return keysExactly(variables, [thread.variable]) &&
+      typeof variables[thread.variable] === "string" &&
+      NODE_ID_RE.test(variables[thread.variable] as string)
+      ? thread.id
+      : undefined;
   return Buffer.byteLength(query) <= GRAPHQL_DOCUMENT_MAX_BYTES &&
     Object.keys(variables).length <= GRAPHQL_VARIABLES_MAX &&
     isReadQuery(query)
@@ -681,20 +981,29 @@ export interface GithubApiMatch {
 export function matchGithubApi(
   request: GithubApiRequest,
 ): GithubApiMatch | undefined {
-  const values = decodedSegments(request.path);
-  if (!values) return undefined;
+  const decoded = decodedSegments(request.path);
+  if (!decoded) return undefined;
+  const { values, slashInLast } = decoded;
   if (request.ifNoneMatch !== undefined && request.method !== "GET")
     return undefined;
   const path = `/${values.map(encodeURIComponent).join("/")}`;
   const search = new URLSearchParams(Object.entries(request.query)).toString();
-  if (request.method === "POST" && pathMatches(GRAPHQL_PATH, values)) {
+  if (
+    request.method === "POST" &&
+    !slashInLast &&
+    pathMatches(GRAPHQL_PATH, values)
+  ) {
     if (Object.keys(request.query).length > 0 || !request.body)
       return undefined;
     const id = graphqlId(request.body.value);
     return id ? { id, path, search } : undefined;
   }
   for (const entry of REST) {
-    if (entry.method !== request.method || !pathMatches(entry.path, values))
+    if (
+      entry.method !== request.method ||
+      (slashInLast && !endsInLabel(entry.path)) ||
+      !pathMatches(entry.path, values)
+    )
       continue;
     if (!queryMatches(entry, request.query)) return undefined;
     if (

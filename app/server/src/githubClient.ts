@@ -592,13 +592,17 @@ function recordCoreRateLimit(
 let cachedLogin: { token: string; login: string } | null = null;
 
 /**
- * Resolve (and cache per token) the authenticated user's login via `/user`.
- * A token config only: the gateway names its login on every answer.
+ * Resolve the authenticated user's login via `/user`. A token config caches
+ * it per token. A gateway config (Task-1450) asks the edge every time, never
+ * cached, so a changed GitHub connection or personal access token is seen at
+ * once: the login is the body's only when it equals, ignoring case, the login
+ * the gateway answered under; else null, as for any failure.
  */
 export async function resolveAuthenticatedLogin(
-  config: GithubTokenConfig,
+  config: GithubApiConfig,
   signal?: AbortSignal,
 ): Promise<string | null> {
+  if (!("token" in config)) return gatewayLogin(config, signal);
   if (!config.stateless && cachedLogin && cachedLogin.token === config.token)
     return cachedLogin.login;
   try {
@@ -612,6 +616,33 @@ export async function resolveAuthenticatedLogin(
     if (login && !config.stateless)
       cachedLogin = { token: config.token, login };
     return login;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `GET /user` through the gateway, sent straight to the transport: no ETag,
+ * so no 304 can answer from a cached body of another login. The status and
+ * body are checked as {@link githubRequest} checks them.
+ */
+async function gatewayLogin(
+  config: GithubGatewayConfig,
+  signal: AbortSignal | undefined,
+): Promise<string | null> {
+  try {
+    const answer = await config.gateway.send(
+      { method: "GET", path: "/user", query: {} },
+      signal,
+    );
+    if (answer.status < 200 || answer.status >= 300) return null;
+    const body = parseBody(answer.body, true) as { login?: unknown } | null;
+    const login = body?.login;
+    return typeof login === "string" &&
+      login !== "" &&
+      login.toLowerCase() === answer.login.toLowerCase()
+      ? login
+      : null;
   } catch {
     return null;
   }

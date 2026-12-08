@@ -4517,29 +4517,62 @@ eleven GitHub read tools (Task-1449, below), and one Jira write tool,
 
   The allowlist is closed and matched on the decoded path, segment by segment,
   then on the exact query keys and body rules of each entry; the path is
-  re-encoded from its segments. Its 22 ids: `repo.get`, `pulls.list`,
-  `pulls.create`, `pulls.get`, `pulls.update` (exactly one of `base`, `body` or
-  `state: "closed"`), `pulls.merge` (`merge-async` with exactly `merge_method`,
-  a lowercase 40-hex `sha` and `merge_action: "direct_merge"`),
-  `pulls.mergeStatus`, `pulls.reviewers`, `pulls.reviews`, `stacks.get`,
-  `checks.runs`, `checks.status` (a lowercase 40-hex commit id; Pandeck
-  lowercases it), `refs.delete` (DELETE of `git/refs/heads/{branch…}`),
-  `issues.get`, `issues.comment`, `user.teams`, `user.installations`,
-  `user.installationRepos`, `search.issues` (a query of at most 1,024 characters
-  naming a standalone `is:issue`, `is:pr`, `is:pull-request`, `type:issue` or
-  `type:pr` outside every quoted phrase; an unmatched `"` or a `\"` is refused,
-  and ticket search refuses the same text before asking; the rule is the
-  import-free `githubSearchType.ts`, shared by both sides), `graphql.query`,
-  `graphql.markReady` and `graphql.deleteRef`; page and `per_page` values are
-  bounded per entry. The GraphQL rules: a mutation passes only as the exact
-  document Pandeck sends, shared through the import-free
-  `githubGraphqlDocuments.ts` (`MARK_READY` with exactly `{id}`; `DELETE_REF`
-  with one ref update whose `afterOid` is 40 zeros, so `updateRefs` only
-  deletes). Any other document goes through a lexer that skips strings, block
-  strings and comments and requires one `query` (or anonymous) operation, no
-  `mutation`, `subscription` or `fragment` definition, top-level fields (aliases
-  included) only `repository` and `viewer`, at most 64 KiB and at most 64
-  variables.
+  re-encoded from its segments. An encoded `/` is refused in every segment but
+  one: the label name of `issues.labelRemove`, the last of exactly seven, where
+  it is data. Its 39 ids, 22 for the pull-request flows (Task-1448): `repo.get`,
+  `pulls.list`, `pulls.create`, `pulls.get`, `pulls.update` (exactly one of
+  `base`, `body` or `state: "closed"`), `pulls.merge` (`merge-async` with
+  exactly `merge_method`, a lowercase 40-hex `sha` and
+  `merge_action: "direct_merge"`), `pulls.mergeStatus`, `pulls.reviewers`,
+  `pulls.reviews`, `stacks.get`, `checks.runs`, `checks.status` (a lowercase
+  40-hex commit id; Pandeck lowercases it), `refs.delete` (DELETE of
+  `git/refs/heads/{branch…}`), `issues.get`, `issues.comment`, `user.teams`,
+  `user.installations`, `user.installationRepos`, `search.issues` (a query of at
+  most 1,024 characters naming a standalone `is:issue`, `is:pr`,
+  `is:pull-request`, `type:issue` or `type:pr` outside every quoted phrase; an
+  unmatched `"` or a `\"` is refused, and ticket search refuses the same text
+  before asking; the rule is the import-free `githubSearchType.ts`, shared by
+  both sides), `graphql.query`, `graphql.markReady` and `graphql.deleteRef`; and
+  17 for Pandeck's GitHub write tools (Task-1450): `user.get` (`GET /user`, for
+  `@me`), `pulls.reviewCreate` (a submitted review: `event` one of `COMMENT`,
+  `APPROVE` or `REQUEST_CHANGES`, an optional `body`, at most 100 inline
+  `comments` of `path`, a positive integer `line`, an optional `side` and
+  `body`), `pulls.commentReply` (exactly `{body}`), `pulls.reviewersSet` (POST
+  or DELETE of `requested_reviewers`: `reviewers`, `team_reviewers` or both,
+  each 1-100 names), `issues.assignees` (POST or DELETE: exactly 1-10
+  `assignees`), `issues.create` (a `title`, optional `body`, at most 100
+  `labels` and 10 `assignees`), `issues.update` (a non-empty subset of `title`,
+  `body`, `state` `open` or `closed`, and `state_reason` `completed`,
+  `not_planned` or `reopened`), `issues.labelsAdd` (exactly 1-100 `labels`),
+  `issues.labelRemove` (the label 1-256 characters, no control character, never
+  `.` or `..`), `repo.labels` (at most 5 pages of 100), `branches.get`,
+  `actions.run`, `actions.job`, `actions.rerun` (a run's `rerun` or
+  `rerun-failed-jobs`, or a job's `rerun`, the body exactly `{}`),
+  `graphql.reviewThread`, `graphql.resolveThread` and `graphql.unresolveThread`.
+  No entry writes contents or workflows. Page and `per_page` values are bounded
+  per entry. The GraphQL rules: a mutation passes only as the exact document
+  Pandeck sends, shared through the import-free `githubGraphqlDocuments.ts`
+  (`MARK_READY` with exactly `{id}`; `DELETE_REF` with one ref update whose
+  `afterOid` is 40 zeros, so `updateRefs` only deletes; `RESOLVE_REVIEW_THREAD`
+  and `UNRESOLVE_REVIEW_THREAD` with exactly `{threadId}`). One `node` read
+  passes the same way, before the lexer: `REVIEW_THREAD_OF` with exactly `{id}`,
+  one review thread's ownership fields, so no general `node` root reads any
+  object by its global id. Any other document goes through a lexer that skips
+  strings, block strings and comments and requires one `query` (or anonymous)
+  operation, no `mutation`, `subscription` or `fragment` definition, top-level
+  fields (aliases included) only `repository` and `viewer`, at most 64 KiB and
+  at most 64 variables.
+
+  Pandeck's GitHub write tools (Task-1450, `docs/github.md`, "Write tools in
+  client mode") send their proposal reads and approved writes through this
+  method on the repository's route; `user.get` is their `@me`, sent on every
+  proposal and accepted only when GitHub's login equals the answer's `login`.
+  The approval card lives in Pandeck: the edge forwards an allowlisted request
+  from an enrolled client without knowing whether a card approved it, as it does
+  for the pull-request flows and `tools.apply`. `github.api` is a client-link
+  method, not a tool, and the edge's tools add no GitHub write: `/mcp` and
+  `tools.list` list none, and calling `github_mutate_issue` there answers "No
+  such tool." before any vault read or GitHub request.
 
   Bounds: 8 calls per client and 32 per edge hold a slot (else `github_busy`),
   each from its start until its answer has drained to the client or was

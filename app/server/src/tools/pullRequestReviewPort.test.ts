@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { PullRequestReviewCommentInput } from "../gitHosting.ts";
 import * as hosting from "../gitHosting.ts";
-import { getGithubToolConfig } from "../githubSettings.ts";
+import {
+  getGithubToolConfig,
+  githubWriteConfigFor,
+} from "../githubSettings.ts";
 import { getForgejoToolConfig } from "../forgejoSettings.ts";
 import {
   invalidateGithubPullRequestWrite,
@@ -28,7 +31,10 @@ import {
 
 vi.mock("../githubSettings.ts", async (importActual) => ({
   ...(await importActual<typeof import("../githubSettings.ts")>()),
+  // The tools resolve `githubWriteConfigFor`; a provider built here without a
+  // config falls back to `getGithubToolConfig` (`hostingProviderFor`).
   getGithubToolConfig: vi.fn(),
+  githubWriteConfigFor: vi.fn(),
 }));
 vi.mock("../forgejoSettings.ts", async (importActual) => ({
   ...(await importActual<typeof import("../forgejoSettings.ts")>()),
@@ -71,20 +77,22 @@ const invalidator = (service: Service) =>
     ? invalidateGithubPullRequestWrite
     : invalidateForgejoPullRequestWrite;
 function newSettings() {
-  vi.mocked(getGithubToolConfig).mockReturnValue({
-    token: "gh-new",
-    apiBaseUrl: "https://new-api.example.invalid",
-  });
+  for (const github of [getGithubToolConfig, githubWriteConfigFor])
+    vi.mocked(github).mockReturnValue({
+      token: "gh-new",
+      apiBaseUrl: "https://new-api.example.invalid",
+    });
   vi.mocked(getForgejoToolConfig).mockReturnValue({
     token: "fj-new",
     baseUrl: "https://new-forgejo.example.invalid:8443/root",
   });
 }
 beforeEach(() => {
-  vi.mocked(getGithubToolConfig).mockReturnValue({
-    token: "gh-old",
-    apiBaseUrl: "https://api.github.com",
-  });
+  for (const github of [getGithubToolConfig, githubWriteConfigFor])
+    vi.mocked(github).mockReturnValue({
+      token: "gh-old",
+      apiBaseUrl: "https://api.github.com",
+    });
   vi.mocked(getForgejoToolConfig).mockReturnValue({
     token: "fj-old",
     baseUrl: "https://git.example.com",
@@ -818,7 +826,7 @@ test.each(["github", "forgejo"] as const)(
     const fetch = vi.spyOn(globalThis, "fetch");
     await stageReview(service, ctx, "COMMENT");
     const getter =
-      service === "github" ? getGithubToolConfig : getForgejoToolConfig;
+      service === "github" ? githubWriteConfigFor : getForgejoToolConfig;
     vi.mocked(getter).mockImplementation(() => {
       throw new Error("integration unavailable");
     });

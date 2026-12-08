@@ -11,7 +11,7 @@
  *    moved since the proposal is not deleted.
  */
 import { defineAgentTool } from "../../mcp/tool.ts";
-import { getGithubToolConfig } from "../../githubSettings.ts";
+import { githubWriteConfigFor } from "../../githubSettings.ts";
 import { githubRequest, type GithubApiConfig } from "../../githubClient.ts";
 import { githubDeleteBranchAt } from "../../gitHosting.ts";
 import {
@@ -76,8 +76,8 @@ export const githubRerunActionsRunTool = defineAgentTool<RerunParams>({
     },
   },
   async execute(params, ctx) {
-    const config = getGithubToolConfig();
     const { owner, repo } = resolveRepo(params.repo);
+    const config = githubWriteConfigFor(owner, repo);
     const repoPath = repoPathOf(owner, repo);
     const runId = positiveId(params.runId, "runId");
     const jobId =
@@ -252,8 +252,8 @@ export const githubDeleteBranchTool = defineAgentTool<DeleteBranchParams>({
     },
   },
   async execute(params, ctx) {
-    const config = getGithubToolConfig();
     const { owner, repo } = resolveRepo(params.repo);
+    const config = githubWriteConfigFor(owner, repo);
     const repoPath = repoPathOf(owner, repo);
     const branches = [
       ...new Set(
@@ -327,8 +327,8 @@ registerApprovalExecutor("githubBranchDelete", {
     if (card.body.kind !== "githubBranchDelete")
       throw new Error("Mismatched approval body for githubBranchDelete.");
     const b = card.body;
-    const config = getGithubToolConfig();
     const [owner, repo] = b.repo.split("/");
+    const config = githubWriteConfigFor(owner!, repo!);
     const repoPath = repoPathOf(owner!, repo!);
     // Re-checked now: protection or the default may have changed while the
     // card waited.

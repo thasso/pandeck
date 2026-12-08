@@ -757,23 +757,25 @@ describe("GitHub client-mode coverage sentence (Task-1449)", () => {
     );
 
   /**
-   * V7 (Task-1566, Task-1578): what the gateway's token and the local one
-   * serve. The gateway's token does that work only on an updated gateway, so
-   * the sentence names the local token as the fallback for an older one.
+   * V7 (Task-1566, Task-1578, Task-1450): what the gateway's token and the
+   * local one serve. The gateway's token does that work only on an updated
+   * gateway, so the sentence names the local token as the fallback for an
+   * older one. The write tools follow the gateway's routing (Task-1450), so
+   * the local token always serves only container and package pulls.
    */
   const REST =
-    "pull-request work on other repositories and unscoped ticket search use the personal access token stored on the gateway's page, or, on a gateway that has not been updated for it, the token below; the token below always serves the GitHub write tools, container pulls and package pulls.".replaceAll(
+    "the GitHub write tools, pull-request work on other repositories and unscoped ticket search use the personal access token stored on the gateway's page, or, on a gateway that has not been updated for it, the token below; the token below always serves container pulls and package pulls.".replaceAll(
       "'",
       "&#x27;",
     );
 
-  test("covered owners: the gateway serves their PR work and every read tool; its personal access token the rest; the local token its own uses", () => {
+  test("covered owners: the gateway serves their PR work, their writes and every read tool; its personal access token the rest; the local token its own uses", () => {
     const html = renderGithub([
       { owner: "acme", repositories: "all" },
       { owner: "beta", repositories: 2 },
     ]);
     expect(html).toContain(
-      `Pull requests, merges, CI watches, ref checks and ticket search for all acme repositories and 2 selected beta repositories use the gateway&#x27;s GitHub connection, as do the GitHub read tools for any repository; ${REST}`,
+      `Pull requests, merges, CI watches, ref checks, ticket search and the GitHub write tools for all acme repositories and 2 selected beta repositories use the gateway&#x27;s GitHub connection, as do the GitHub read tools for any repository; ${REST}`,
     );
   });
 
