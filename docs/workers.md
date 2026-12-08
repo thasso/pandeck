@@ -2414,11 +2414,14 @@ path above.
   connection, its product's toggle and that the latest listing still offers it,
   with no gateway call otherwise; then `tools.call` goes out on the link's
   connection, bounded at 40 s by a cancel (the request stays until the edge
-  answers or the connection ends; that late answer is dropped). Only the edge's
-  `tool_error` and `invalid_params` texts reach the agent; every other failure
-  is Pandeck's fixed text. A pi open (new, existing, fork or staged replacement)
-  waits up to 10 s for the boot's first listing and is otherwise refused with
-  the gateway-unavailable text, so its up-front tool registration holds the
+  answers or the connection ends; that late answer is dropped), except
+  `google_calendar_list_events` and `google_meet_list_records`, bounded at 130 s
+  to outlast the edge's 120 s Calendar and Meet deadlines. Both bounds preserve
+  caller cancellation and drop late answers. Only the edge's `tool_error` and
+  `invalid_params` texts reach the agent; every other failure is Pandeck's fixed
+  text. A pi open (new, existing, fork or staged replacement) waits up to 10 s
+  for the boot's first listing and is otherwise refused with the
+  gateway-unavailable text, so its up-front tool registration holds the
   gateway's tools.
 - **Gateway writes** (Task-1463 P6b, `WRITE_TOOLS` in `remoteTools.ts`,
   `tools/gateway/remoteWrites.ts`, `tools/gateway/remoteApply.ts`).
@@ -2549,9 +2552,11 @@ path above.
     MB/s. A write that succeeded then fails its card as may have written
     (`docs/approvals.md` "Gateway-prepared cards"). Nothing is lost or written
     twice. Check the site before asking again.
-  - Reads and prepares have 40 s (`TOOL_CALL_MS`). At 1.7 MB/s they are late
-    behind a download above about 65 MiB, and behind a 100 MiB download on any
-    link below about 2.6 MB/s. Retry a read that timed out.
+  - Ordinary reads and prepares have 40 s (`TOOL_CALL_MS`); Google Calendar and
+    Meet reads have 130 s (`GOOGLE_READ_CALL_MS`) to exceed the edge's 120 s
+    deadline. At 1.7 MB/s ordinary reads and prepares are late behind a download
+    above about 65 MiB, and behind a 100 MiB download on any link below about
+    2.6 MB/s. Retry a read that timed out.
   - Each figure holds for a call sent as the file starts out. A call that had
     already run t seconds is late once the file takes longer than its limit
     minus t. The edge lets a read run up to 30 s and an apply up to 45 s. A file
