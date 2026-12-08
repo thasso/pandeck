@@ -2382,33 +2382,33 @@ path above.
   `google_drive_get_file`, `google_gmail_read`, `google_meet_list_records`), so
   any later tool of theirs, notifications included, stays out until a change
   admits it. `google_gmail_archive` is admitted only as a two-phase write
-  ("Gateway writes"); `google_drive_download` is not admitted until Task-1576's
-  download change: it is no `FILE_TOOLS` entry. Jira and Slack have no list.
-  Every name accepted in a boot stays in the catalog for that boot. Each product
-  has a deferred catalog group that replaces its local group: `gateway-jira`
-  replaces `jira` and is gated by `gatewayJira` (connected and Settings → Jira
-  enabled); `gateway-slack` replaces `slack` and is gated by `gatewaySlack`
-  (connected and Settings → Slack enabled); `gateway-confluence` replaces
-  `confluence` and is gated by `gatewayConfluence` (connected and Settings →
-  Confluence enabled, independent of Jira's toggle); `gateway-github` replaces
-  the four local read groups `github-repositories`, `github-code`,
-  `github-collaboration` and `github-activity` and is gated by `gatewayGithub`
-  (connected and Settings → GitHub enabled; no PAT needed); `gateway-google`
-  replaces the four local groups `google-calendar`, `google-drive`,
-  `google-gmail` and `google-meet` and is gated by `gatewayGoogle` (connected
-  and Settings → Google Workspace enabled; no local Google token needed or
-  read). Its results show as generic tool output, without the local Google
-  cards, since the edge's schemas have no `render`. In client mode `github-ci`
-  keeps only `github_watch_pull_request_checks` and `github_get_ref_checks`,
-  which run here, on `github.api` for a covered repository ("GitHub API
-  forwarding"); `github_list_notifications` is not offered (D3).
-  `gateway-github` also holds the file tool `github_download_file` (below); in
-  server mode its local twin sits in `github-code`. A private repository outside
-  the GitHub App's selection is reached by these tools only through the user's
-  personal access token on the gateway ("Tools on the edge", Task-1566); git for
-  it goes through the edge's git route with that token (Task-1567, "Git route:
-  credential"). A connect, a lost connection and a product's toggle reach live
-  sessions as `tools/list_changed` and pi's gate command. The read tools are
+  ("Gateway writes"), and `google_drive_download` only as a file tool ("Gateway
+  file tools"). Jira and Slack have no list. Every name accepted in a boot stays
+  in the catalog for that boot. Each product has a deferred catalog group that
+  replaces its local group: `gateway-jira` replaces `jira` and is gated by
+  `gatewayJira` (connected and Settings → Jira enabled); `gateway-slack`
+  replaces `slack` and is gated by `gatewaySlack` (connected and Settings →
+  Slack enabled); `gateway-confluence` replaces `confluence` and is gated by
+  `gatewayConfluence` (connected and Settings → Confluence enabled, independent
+  of Jira's toggle); `gateway-github` replaces the four local read groups
+  `github-repositories`, `github-code`, `github-collaboration` and
+  `github-activity` and is gated by `gatewayGithub` (connected and Settings →
+  GitHub enabled; no PAT needed); `gateway-google` replaces the four local
+  groups `google-calendar`, `google-drive`, `google-gmail` and `google-meet` and
+  is gated by `gatewayGoogle` (connected and Settings → Google Workspace
+  enabled; no local Google token needed or read). Its results show as generic
+  tool output, without the local Google cards, since the edge's schemas have no
+  `render`. In client mode `github-ci` keeps only
+  `github_watch_pull_request_checks` and `github_get_ref_checks`, which run
+  here, on `github.api` for a covered repository ("GitHub API forwarding");
+  `github_list_notifications` is not offered (D3). `gateway-github` also holds
+  the file tool `github_download_file` (below); in server mode its local twin
+  sits in `github-code`. A private repository outside the GitHub App's selection
+  is reached by these tools only through the user's personal access token on the
+  gateway ("Tools on the edge", Task-1566); git for it goes through the edge's
+  git route with that token (Task-1567, "Git route: credential"). A connect, a
+  lost connection and a product's toggle reach live sessions as
+  `tools/list_changed` and pi's gate command. The read tools are
   `sideEffects: "none"`, so Plan keeps them, and a remote name equal to another
   tool of the persona is left out. Before every call the tool checks the
   connection, its product's toggle and that the latest listing still offers it,
@@ -2516,21 +2516,39 @@ path above.
   `repository` of 1 to 201 characters, `path` of 1 to 4,096, `ref` null or 1 to
   255, `sha` 40 lowercase hex characters, `size` a safe integer and `lfsPointer`
   a boolean, and nothing else; it stages the bytes under source `github` and
-  answers `githubDownloadResult`, the twin's result. A plain success is refused:
-  neither local tool has one. Every refusal stages nothing. The edge's
-  `tool_error` texts (not found, too large, busy and the rest) reach the agent;
-  Pandeck's own texts are "The gateway sent a file this server can't accept;
-  nothing was saved." for a file it can't take, including a stream on any other
-  call's answer, "The file arrived damaged; nothing was saved. Try again." for a
-  digest mismatch, and "A gateway download is already running; try again when it
-  finishes." One file call runs per Pandeck process. Its slot is held until the
-  request retires: the answer arrived and was staged or refused, or the
-  connection ended. A local timeout or cancel answers the agent at once but
-  keeps the slot, and a late answer is dropped unread. If a request has not
-  retired 300 s after it was sent, the link logs
-  `tools.call: a file answer did not retire` and ends its connection; the redial
-  starts a new one. The link's connection takes a message of at most 102 MiB,
-  106 MiB buffered across partial messages; a bigger answer ends it.
+  answers `githubDownloadResult`, the twin's result. `google_drive_download`
+  (Task-1576), listed with `actionKey: "google:drive_download"` and
+  `file: {limitParam: "maxDownloadBytes", defaultBytes, maxBytes}` (50 MiB
+  default, cap 100 MiB, `GOOGLE_DRIVE_FILE_MAX_BYTES`), joins `gateway-google`
+  under the gateway definition in `googleDriveDownload.ts` (label "Google Drive:
+  Download", class `local`): one file, with no folder, ZIP or `maxFiles`; the
+  server-mode tool keeps its own definition. Its adapter checks the edge's text
+  exactly: `status: "downloaded_file"`; `driveFile`, the closed projection
+  (`checkDriveFileProjection`: only the local metadata fields, `id` required,
+  each value within its bound, links `https://` of at most 2,048 characters,
+  `size` a decimal string, people only `displayName` and `emailAddress`);
+  `exportMimeType` null or a MIME type of at most 255 characters; `sourceBytes`
+  a safe integer; and nothing else. Before staging, `sourceBytes` must equal the
+  file's length, an export's type the file's MIME type, and the edge's name one
+  `cleanDownloadName` leaves as it is. The bytes are staged as the local tool
+  stages them: a session artifact (kind `download`, directory `google-drive`),
+  not a session attachment. The answer is the local single-file result in its
+  key order, with `file` normalized in the user's time zone
+  (`FileAdapter.stage`). A plain success is refused: no local tool has one.
+  Every refusal stages nothing. The edge's `tool_error` texts (not found, too
+  large, busy and the rest) reach the agent; Pandeck's own texts are "The
+  gateway sent a file this server can't accept; nothing was saved." for a file
+  it can't take, including a stream on any other call's answer, "The file
+  arrived damaged; nothing was saved. Try again." for a digest mismatch, and "A
+  gateway download is already running; try again when it finishes." One file
+  call runs per Pandeck process. Its slot is held until the request retires: the
+  answer arrived and was staged or refused, or the connection ended. A local
+  timeout or cancel answers the agent at once but keeps the slot, and a late
+  answer is dropped unread. If a request has not retired 300 s after it was
+  sent, the link logs `tools.call: a file answer did not retire` and ends its
+  connection; the redial starts a new one. The link's connection takes a message
+  of at most 102 MiB, 106 MiB buffered across partial messages; a bigger answer
+  ends it.
 - **Operator actions for file calls.** No action releases bytes still owned or
   calls for repeated retries.
   - The edge logs `file call not settled after abort: <tool> client <id>`: its
@@ -2597,15 +2615,16 @@ path above.
   gateway's page. Settings → Google Workspace shows no gateway Google connection
   status either, and a Google read without a Google connection on the gateway
   answers the edge's fixed text. The Gmail archive runs on the gateway behind
-  the local card ("Gateway writes"). Drive download and the Drive and Gmail
-  previews are not offered in client mode until Task-1576's download change and
-  Task-1577. Pandeck's local Jira, Confluence and Google tools are not offered
-  in client mode; their gateway groups replace them. The edge lists its file
-  tools, and sends file answers, to every `gateway-client/1.x` peer whatever
-  version it announced: a peer before 1.2 sees `confluence_download_attachment`
-  and `github_download_file` but cannot take their answers. A Pandeck from
-  before P7a drops the entry at admission (it is not a mapped read), so only
-  other pre-1.2 clients see a tool they cannot use.
+  the local card ("Gateway writes"), and the Drive download as a gateway file
+  tool ("Gateway file tools"), one file at a time. The Drive and Gmail previews
+  are not offered in client mode until Task-1577. Pandeck's local Jira,
+  Confluence and Google tools are not offered in client mode; their gateway
+  groups replace them. The edge lists its file tools, and sends file answers, to
+  every `gateway-client/1.x` peer whatever version it announced: a peer before
+  1.2 sees `confluence_download_attachment`, `github_download_file` and
+  `google_drive_download` but cannot take their answers. A Pandeck from before
+  P7a drops the entry at admission (it is not a mapped read), so only other
+  pre-1.2 clients see a tool they cannot use.
 - **Local live test.**
   `pnpm --filter @assistant/server gateway:dev --state-dir <dir>`
   (`gatewayDevMain.ts`) runs the edge's composition (`gatewayEdge.ts`) with the
@@ -3227,12 +3246,13 @@ The edge runs integration tools for its clients' users (Task-1397, M22): a tool
 host and a standalone MCP endpoint, three Jira read tools: `jira_get_issue`,
 plus `jira_search_issues` and `jira_lookup` (Task-1439), three Confluence read
 tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
-(Task-1439), two file tools, `confluence_download_attachment` (Task-1441) and
-`github_download_file` (Task-1566), four Slack read tools: `slack_search`,
-`slack_conversation_read`, `slack_thread_read` and `slack_unread` (Task-1454),
-eleven GitHub read tools (Task-1449, below), five Google read tools (Task-1574,
-below), and three write tools: `jira_mutate_issue` (Task-1463),
-`confluence_mutate_page` and `google_gmail_archive` (Task-1576, below).
+(Task-1439), three file tools, `confluence_download_attachment` (Task-1441),
+`github_download_file` (Task-1566) and `google_drive_download` (Task-1576,
+below), four Slack read tools: `slack_search`, `slack_conversation_read`,
+`slack_thread_read` and `slack_unread` (Task-1454), eleven GitHub read tools
+(Task-1449, below), five Google read tools (Task-1574, below), and three write
+tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
+`google_gmail_archive` (Task-1576, below).
 
 - **Host** (`gatewayTools/`, loaded only by the edge's composition
   `gatewayEdge.ts`, which both edge entries run): one module per tool
@@ -3727,6 +3747,35 @@ below), and three write tools: `jira_mutate_issue` (Task-1463),
   `google view` line, then
   `tool google_gmail_archive prepare|apply client <id> …`.
 
+- **Drive download** (Task-1576, `gatewayTools/googleDriveDownload.ts`, core
+  `googleDriveDownload.ts`, shared with the local tool; effect `read`, action
+  key `google:drive_download`, deadline 150 s). `google_drive_download` takes
+  `fileId` (an id or a Drive URL, at most 2,048 characters), an optional
+  `exportMimeType` (a MIME type of at most 255 characters) and
+  `maxDownloadBytes` (50 MiB default, 100 MiB cap). The schema refuses a
+  malformed value before the vault read (`invalid_params`). Order: the id; the
+  view; the Drive area gate (the reads' text); the metadata; a shortcut resolved
+  once and named as the shortcut (a shortcut to a shortcut is not followed); a
+  folder refused ("That id is a Drive folder; the gateway downloads single files
+  only. List its files with google_drive_search_files and folderId, then
+  download each one."); the closed projection of the metadata (`driveFile`, out
+  of bounds is "Google's answer could not be read.", never clipped); the local
+  plan (a Workspace file's default export and requested type, the local names
+  with their extensions); a declared size over the limit refused unread; then
+  one byte request. That request counts against the call's 200-request budget,
+  goes to the Drive base only with `redirect: "manual"` (a 3xx answers its
+  status), and its bytes count against the limit, not the 48 MiB JSON budget: a
+  `content-length` over the limit is refused unread, and a body crossing it is
+  cancelled at that chunk (`googleGetDriveBytes` in `googleApi.ts`). The text is
+  `{status: "downloaded_file", driveFile, exportMimeType, sourceBytes}`, and the
+  file the local name and MIME type. Over the limit answers "The file is larger
+  than the `<limit>`-byte limit; nothing was saved. Raise maxDownloadBytes (at
+  most `<cap>`) to fetch it.", or at the cap "The file is larger than `<cap>`
+  bytes, the most the gateway downloads; nothing was saved. Open its webViewLink
+  to get it from Drive." An export Drive does not offer, no export at all and a
+  shortcut without a target have their own fixed texts; every other failure is
+  the reads' text. The log is the `google view` line, then the call's line.
+
 - **`/mcp`** on the model port, reached by a harness through the box's relay at
   `http://127.0.0.1:<relay port>/mcp`: stateless Streamable HTTP with JSON
   responses, one fresh SDK server and transport per POST. The gate needs the
@@ -4075,9 +4124,10 @@ below), and three write tools: `jira_mutate_issue` (Task-1463),
 - **File answers** (`gateway-client/1.2`, Task-1441 P7a). A file tool's
   descriptor declares `file: {limitParam, defaultBytes, maxBytes}`, which
   `tools.list` carries: `confluence_download_attachment` (`maxBytes`, 50 MiB
-  default, 100 MiB cap, a 150 s deadline) and `github_download_file`
-  (`maxBytes`, 25 MiB default, 100 MiB cap, a 150 s deadline). Its `tools.call`
-  answers one of three shapes: a file,
+  default, 100 MiB cap, a 150 s deadline), `github_download_file` (`maxBytes`,
+  25 MiB default, 100 MiB cap, a 150 s deadline) and `google_drive_download`
+  (`maxDownloadBytes`, 50 MiB default, 100 MiB cap, a 150 s deadline). Its
+  `tools.call` answers one of three shapes: a file,
   `{ok: true, text, file: {name, mimeType, size, sha256}}` with exactly one byte
   stream `file` (`size` its length, `sha256` its lowercase hex digest); a plain
   success, `{ok: true, text}` with no stream; or a failure. A client reads a
@@ -4119,11 +4169,11 @@ below), and three write tools: `jira_mutate_issue` (Task-1463),
   status or reason, never by a message (`gatewayTools/confluenceDownload.ts`).
 
 - **`/mcp` file results** (Task-1441 P7b; `gatewayTools/mcpFileResult.ts`,
-  `gatewayTools/mcp.ts`). On `/mcp`, `confluence_download_attachment` and
-  `github_download_file` are listed with their own description and `maxBytes`
-  text (`file.mcp`) and answer the file inside the `tools/call` result: no
-  `gateway-client` wire changes, and the client listing never carries
-  `file.mcp`.
+  `gatewayTools/mcp.ts`). On `/mcp`, `confluence_download_attachment`,
+  `github_download_file` and `google_drive_download` are listed with their own
+  description and limit text (`file.mcp`) and answer the file inside the
+  `tools/call` result: no `gateway-client` wire changes, and the client listing
+  never carries `file.mcp`.
   - **Limits.** The `/mcp` cap and default are both 11,534,336 bytes
     (`MCP_FILE_MAX_BYTES`); P7a's metadata precheck and streamed check enforce
     it before any classification, and an over-limit call answers P7a's text with
@@ -4143,6 +4193,11 @@ below), and three write tools: `jira_mutate_issue` (Task-1463),
     `{status: "downloaded_file", repository, path, ref, sha, size, lfsPointer}`,
     its `uri` `pandeck-gateway://github/blob/<blob sha>`, and its media type the
     tool's own (by name, else `text/plain` for UTF-8 without a NUL).
+    `google_drive_download`'s projection is
+    `{status: "downloaded_file", file: {id, name, mimeType, size, modifiedTime}, exportMimeType, sourceBytes}`
+    (never a link, owner or parent), its `uri`
+    `pandeck-gateway://google/drive/<file id>`, and its media type the file's or
+    the export's.
   - **Streaming.** An image or blob part leaves the SDK holding a per-call
     64-character placeholder. The serialized body must hold it exactly once, or
     the answer is a fixed 500 "Internal error." with no file byte. The body is

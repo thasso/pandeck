@@ -134,6 +134,21 @@ export function edgeGoogleContext(
   };
 }
 
+/**
+ * The areas `view` grants, once every one in `areas` is among them; the
+ * first ungranted one, in the gate's order, is refused with its text.
+ */
+export function requireGoogleAreas(
+  view: GoogleAccessView,
+  areas: readonly GatewayUiGoogleArea[],
+): ReadonlySet<GatewayUiGoogleArea> {
+  const granted = new Set(gatewayUiGoogleAreas(view.scope));
+  for (const area of GATEWAY_UI_GOOGLE_AREAS)
+    if (areas.includes(area) && !granted.has(area))
+      throw new ToolError(areaText(area));
+  return granted;
+}
+
 /** Runs one read as the calling user; see the module comment for its order. */
 export async function runEdgeGoogleRead(
   ctx: ToolContext<GoogleAccessView>,
@@ -149,10 +164,7 @@ export async function runEdgeGoogleRead(
     googleFailure(err, ctx.signal);
   }
   const view = await ctx.credential();
-  const granted = new Set(gatewayUiGoogleAreas(view.scope));
-  for (const area of GATEWAY_UI_GOOGLE_AREAS)
-    if (read.areas.includes(area) && !granted.has(area))
-      throw new ToolError(areaText(area));
+  const granted = requireGoogleAreas(view, read.areas);
   const base = edgeGoogleContext(view, ctx.signal);
   try {
     const timeZone =

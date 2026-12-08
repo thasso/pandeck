@@ -1,10 +1,12 @@
 /**
  * The client-mode file tool's own checks (Task-1441 P7a, H3), over a stub
  * port: the gate before and after the call, E from the listing and the
- * call's limit argument, each refusal's fixed text, and the Confluence
- * adapter's exact file text (G4 step 6, R6b). Nothing refused is staged.
+ * call's limit argument, each refusal's fixed text, and the Confluence,
+ * GitHub and Google Drive adapters' exact file texts (G4 step 6, R6b,
+ * Task-1576 D-STAGE). Nothing refused is staged.
  */
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, test } from "vitest";
 import { updateConfluenceSettings } from "../../confluenceSettings.ts";
 import {
@@ -23,6 +25,12 @@ import {
   githubDownloadResult,
 } from "../../githubDownload.ts";
 import { updateGithubSettings } from "../../githubSettings.ts";
+import {
+  GATEWAY_DRIVE_DOWNLOAD_DESCRIPTION,
+  GATEWAY_DRIVE_DOWNLOAD_SCHEMA,
+} from "../../googleDriveDownload.ts";
+import { updateGoogleSettings } from "../../googleSettings.ts";
+import { listSessionArtifacts } from "../../mcp/toolGroups/packRuntime.ts";
 import { FILE_ADAPTERS, effectiveFileBytes } from "./remoteFiles.ts";
 import {
   DISABLED,
@@ -491,5 +499,240 @@ test("GitHub: the file text is checked exactly; each refusal stages nothing", as
     assert.deepEqual(listSessionAttachments(sessionId), []);
   } finally {
     updateGithubSettings({ enabled: false });
+  }
+});
+
+// --- google_drive_download (Task-1576 AC13, D-STAGE) -------------------------
+
+const DRIVE_NAME = "google_drive_download";
+const DRIVE_FILE = {
+  id: "pdf-1",
+  name: "plan.pdf",
+  mimeType: "application/pdf",
+  webViewLink: "https://drive.google.com/file/d/pdf-1/view",
+  modifiedTime: "2026-12-01T09:30:00.000Z",
+  size: "5",
+};
+const DRIVE_FIELDS = {
+  status: "downloaded_file",
+  driveFile: DRIVE_FILE,
+  exportMimeType: null,
+  sourceBytes: 5,
+};
+
+const driveListed = () => ({
+  name: DRIVE_NAME,
+  description: "ignored",
+  inputSchema: { type: "object" },
+  effect: "read",
+  actionKey: "google:drive_download",
+  file: {
+    limitParam: "maxDownloadBytes",
+    defaultBytes: 50 * MiB,
+    maxBytes: 100 * MiB,
+  },
+});
+
+const driveAnswer = (
+  text: unknown = DRIVE_FIELDS,
+  file: { name?: string; mimeType?: string } = {},
+): RemoteFileAnswer => ({
+  kind: "file",
+  text: typeof text === "string" ? text : JSON.stringify(text),
+  file: {
+    name: file.name ?? "plan.pdf",
+    mimeType: file.mimeType ?? "application/pdf",
+    size: 5,
+    sha256: "0".repeat(64),
+  },
+  bytes: new TextEncoder().encode("%PDF-"),
+});
+
+/** Runs the client's Drive download in a fresh session, with Google on. */
+async function runDrive(args: Record<string, unknown>) {
+  applyListing(acceptRemoteTools([listed(), driveListed()]));
+  updateGoogleSettings({ enabled: true });
+  try {
+    const found = remoteToolsFor("google").find((t) => t.name === DRIVE_NAME);
+    assert.ok(found, "gateway-google lists the download");
+    const sessionId = `t1576-files-${sessions++}`;
+    const attempt = found.execute(args, {
+      session: { sessionId },
+    } as never);
+    return {
+      outcome: await attempt.then(
+        (result) => ({ ok: true as const, result }),
+        (err: unknown) => ({ ok: false as const, err }),
+      ),
+      sessionId,
+    };
+  } finally {
+    updateGoogleSettings({ enabled: false });
+  }
+}
+
+test("Google: the gateway definition, E within 100 MiB, and a session artifact in the local single-file shape", async () => {
+  respond = (use) => Promise.resolve(use(driveAnswer()));
+  applyListing(acceptRemoteTools([listed(), driveListed()]));
+  updateGoogleSettings({ enabled: true });
+  try {
+    const found = remoteToolsFor("google").find((t) => t.name === DRIVE_NAME);
+    assert.ok(found);
+    assert.equal(found.parameters, GATEWAY_DRIVE_DOWNLOAD_SCHEMA);
+    assert.equal(found.description, GATEWAY_DRIVE_DOWNLOAD_DESCRIPTION);
+  } finally {
+    updateGoogleSettings({ enabled: false });
+  }
+  const limits = driveListed().file;
+  for (const [asked, expected] of [
+    [undefined, 50 * MiB],
+    [1000.9, 1000],
+    [0, 1],
+    [10 ** 12, 100 * MiB],
+  ] as const)
+    assert.equal(
+      effectiveFileBytes(
+        DRIVE_NAME,
+        limits,
+        asked === undefined ? {} : { maxDownloadBytes: asked },
+      ),
+      expected,
+      String(asked),
+    );
+  // Another argument is not the limit.
+  assert.equal(
+    effectiveFileBytes(DRIVE_NAME, limits, { maxBytes: 5 }),
+    50 * MiB,
+  );
+
+  const { outcome, sessionId } = await runDrive({
+    fileId: "pdf-1",
+    maxDownloadBytes: 10 ** 12,
+  });
+  assert.ok(outcome.ok, String(!outcome.ok && outcome.err));
+  assert.deepEqual(seen.at(-1), {
+    maxBytes: 100 * MiB,
+    args: { fileId: "pdf-1", maxDownloadBytes: 10 ** 12 },
+  });
+  const text =
+    outcome.result.content[0]?.type === "text"
+      ? outcome.result.content[0].text
+      : "";
+  const json = JSON.parse(text) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(json), [
+    "status",
+    "file",
+    "folder",
+    "fileCount",
+    "folderCount",
+    "sourceBytes",
+    "archiveBytes",
+    "artifact",
+    "localPath",
+    "markdownDownloadLink",
+    "presentationGuidance",
+  ]);
+  assert.equal(json.status, "saved_artifact");
+  assert.equal(json.folder, false);
+  assert.equal(json.sourceBytes, 5);
+  assert.equal(json.archiveBytes, null);
+  assert.equal((json.file as { size: unknown }).size, 5);
+  // A session artifact, not a session attachment.
+  assert.deepEqual(listSessionAttachments(sessionId), []);
+  const [artifact] = listSessionArtifacts(sessionId);
+  assert.ok(artifact);
+  assert.equal(artifact.kind, "download");
+  assert.equal(artifact.sourceTool, DRIVE_NAME);
+  assert.equal(artifact.name, "plan.pdf");
+  assert.deepEqual(
+    readFileSync(json.localPath as string),
+    Buffer.from("%PDF-"),
+  );
+});
+
+test("Google: the file text is checked exactly; each refusal stages nothing", async () => {
+  const { validateFileText } = FILE_ADAPTERS[DRIVE_NAME].adapter;
+  const { status: _status, ...noStatus } = DRIVE_FIELDS;
+  // The status is checked, not carried.
+  assert.deepEqual(validateFileText(JSON.stringify(DRIVE_FIELDS)), noStatus);
+  const { id: _id, ...noId } = DRIVE_FILE;
+  const refused: Array<[string, unknown]> = [
+    ["not JSON", "{"],
+    ["an array", [DRIVE_FIELDS]],
+    ["an extra key", { ...DRIVE_FIELDS, file: DRIVE_FILE }],
+    ["a missing key", noStatus],
+    ["another status", { ...DRIVE_FIELDS, status: "saved_artifact" }],
+    [
+      "an extra driveFile key",
+      { ...DRIVE_FIELDS, driveFile: { ...DRIVE_FILE, thumbnailLink: "x" } },
+    ],
+    ["a driveFile without id", { ...DRIVE_FIELDS, driveFile: noId }],
+    [
+      "a 2,049-character link",
+      {
+        ...DRIVE_FIELDS,
+        driveFile: {
+          ...DRIVE_FILE,
+          webViewLink: `https://drive.google.com/${"a".repeat(2049 - 25)}`,
+        },
+      },
+    ],
+    [
+      "a non-https link",
+      {
+        ...DRIVE_FIELDS,
+        driveFile: { ...DRIVE_FILE, webViewLink: "http://drive.google.com/x" },
+      },
+    ],
+    [
+      "a non-numeric size",
+      { ...DRIVE_FIELDS, driveFile: { ...DRIVE_FILE, size: "5 bytes" } },
+    ],
+    ["a non-numeric sourceBytes", { ...DRIVE_FIELDS, sourceBytes: "5" }],
+    ["a fractional sourceBytes", { ...DRIVE_FIELDS, sourceBytes: 1.5 }],
+    ["a negative sourceBytes", { ...DRIVE_FIELDS, sourceBytes: -1 }],
+    ["a malformed exportMimeType", { ...DRIVE_FIELDS, exportMimeType: "pdf" }],
+    [
+      "an oversize exportMimeType",
+      { ...DRIVE_FIELDS, exportMimeType: `text/${"x".repeat(251)}` },
+    ],
+  ];
+  assert.equal(
+    `https://drive.google.com/${"a".repeat(2049 - 25)}`.length,
+    2049,
+  );
+  for (const [label, value] of refused)
+    assert.equal(
+      validateFileText(
+        typeof value === "string" ? value : JSON.stringify(value),
+      ),
+      undefined,
+      label,
+    );
+
+  // Through the tool: each staging check refuses before anything is staged.
+  const throughTool: Array<[string, RemoteFileAnswer]> = [
+    ["an extra key", driveAnswer({ ...DRIVE_FIELDS, extra: 1 })],
+    [
+      "a sourceBytes mismatch",
+      driveAnswer({ ...DRIVE_FIELDS, sourceBytes: 6 }),
+    ],
+    [
+      "an export type not the file's",
+      driveAnswer({ ...DRIVE_FIELDS, exportMimeType: "text/plain" }),
+    ],
+    ["an unclean name", driveAnswer(DRIVE_FIELDS, { name: "../plan.pdf" })],
+  ];
+  for (const [label, answer] of throughTool) {
+    respond = (use) => Promise.resolve(use(answer));
+    const { outcome, sessionId } = await runDrive({ fileId: "pdf-1" });
+    assert.equal(outcome.ok, false, label);
+    assert.equal(
+      !outcome.ok && (outcome.err as Error).message,
+      UNEXPECTED_FILE_ANSWER,
+      label,
+    );
+    assert.deepEqual(listSessionArtifacts(sessionId), [], label);
+    assert.deepEqual(listSessionAttachments(sessionId), [], label);
   }
 });

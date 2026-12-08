@@ -37,6 +37,7 @@ import {
 } from "../jiraMutate.ts";
 import { createEdgeTools } from "./index.ts";
 import { jiraLookup } from "./jiraLookup.ts";
+import { googleDriveDownload } from "./googleDriveDownload.ts";
 import { WRITE_DEADLINE_MS, jiraMutateIssue } from "./jiraMutateIssue.ts";
 import { jiraSearchIssues } from "./jiraSearchIssues.ts";
 import {
@@ -116,6 +117,7 @@ test("the edge's tools offer the host's listing", () => {
       "google_drive_get_file",
       "google_gmail_read",
       "google_meet_list_records",
+      "google_drive_download",
       "jira_mutate_issue",
       "confluence_mutate_page",
       "google_gmail_archive",
@@ -377,4 +379,40 @@ test("docs/workers.md names confluence_mutate_page under the interrupt limitatio
     "An interrupted write therefore keeps running until it completes or reaches its 45 s deadline",
   ])
     assert.ok(docs.includes(clause), clause);
+});
+
+test("google_drive_download is the edge's Drive file tool, single files within the gateway's cap (Task-1576 AC7)", () => {
+  assert.equal(googleDriveDownload.name, "google_drive_download");
+  assert.equal(googleDriveDownload.integration, "google");
+  assert.equal(googleDriveDownload.effect, "read");
+  assert.equal(googleDriveDownload.actionKey, "google:drive_download");
+  assert.equal(googleDriveDownload.deadlineMs, 150_000);
+  assert.equal(googleDriveDownload.maxResultChars, 60_000);
+  assert.equal(googleDriveDownload.phases, undefined);
+  assert.ok(EDGE_TOOLS.includes(googleDriveDownload));
+  const schema = googleDriveDownload.inputSchema;
+  assert.deepEqual(Object.keys(schema.properties), [
+    "fileId",
+    "exportMimeType",
+    "maxDownloadBytes",
+  ]);
+  assert.deepEqual(schema.required, ["fileId"]);
+  assert.equal(schema.additionalProperties, false);
+  assert.equal(schema.properties.maxDownloadBytes?.type, "number");
+  assert.ok(JSON.stringify(schema).length <= 4_096);
+  assert.ok(googleDriveDownload.description.length <= 1_024);
+  assert.doesNotMatch(googleDriveDownload.description, /ZIP|maxFiles/);
+  const { mcp, ...file } = googleDriveDownload.file!;
+  assert.deepEqual(file, {
+    limitParam: "maxDownloadBytes",
+    defaultBytes: 50 * 1024 * 1024,
+    maxBytes: 100 * 1024 * 1024,
+  });
+  assert.equal(mcp?.defaultBytes, 11_534_336);
+  assert.equal(mcp?.maxBytes, 11_534_336);
+  const listed = createEdgeTools({ log: () => {} })
+    .host.list()
+    .find((tool) => tool.name === "google_drive_download");
+  assert.deepEqual(listed?.file, file);
+  assert.equal(listed?.twoPhase, undefined);
 });

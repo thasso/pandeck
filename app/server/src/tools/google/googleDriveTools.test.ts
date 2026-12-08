@@ -23,6 +23,8 @@ vi.mock("../../googleSettings.ts", () => ({
 }));
 
 import { DATA_DIR } from "../../config.ts";
+import { formatLocalDateTime } from "../../googleReadTime.ts";
+import { userTimeZone } from "../../userProfile.ts";
 import {
   deleteSessionArtifacts,
   listSessionArtifacts,
@@ -206,6 +208,222 @@ describe("google_drive_download", () => {
     );
     assert.deepEqual([...artifactBytes(payload.artifact.url)], [0, 1, 2, 255]);
     assert.equal(listSessionArtifacts("drive-binary").length, 1);
+  });
+
+  // Task-1576 AC16: the single-file result, literally, before its helpers move.
+  test("answers the single-file result literally, in its key order", async () => {
+    const requests: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      requests.push(url.href);
+      if (url.searchParams.get("alt") === "media")
+        return new Response(Buffer.from([37, 80, 68, 70]), {
+          status: 200,
+          headers: { "content-length": "4" },
+        });
+      return jsonResponse({
+        id: "pdf-1",
+        name: "Q4/plan.pdf",
+        mimeType: "application/pdf",
+        description: "Quarter plan",
+        webViewLink: "https://drive.google.com/file/d/pdf-1/view",
+        webContentLink: "https://drive.google.com/uc?id=pdf-1&export=download",
+        iconLink: "https://drive-thirdparty.googleusercontent.com/16/pdf",
+        createdTime: "2026-11-02T08:00:00.000Z",
+        modifiedTime: "2026-12-01T09:30:00.000Z",
+        size: "4",
+        parents: ["folder-1"],
+        owners: [{ displayName: "Ada", emailAddress: "ada@example.test" }],
+        lastModifyingUser: {
+          displayName: "Bo",
+          emailAddress: "bo@example.test",
+        },
+      });
+    });
+
+    const result = await googleDriveDownloadTool.execute(
+      { fileId: "https://drive.google.com/file/d/pdf-1/view" },
+      context("drive-literal"),
+    );
+    const text = result.content[0]?.type === "text" ? result.content[0] : null;
+    const payload = JSON.parse(text?.text ?? "null") as Record<string, unknown>;
+    const artifact = payload.artifact as { url: string; path?: string };
+    const zone = userTimeZone();
+
+    assert.deepEqual(Object.keys(payload), [
+      "status",
+      "file",
+      "folder",
+      "fileCount",
+      "folderCount",
+      "sourceBytes",
+      "archiveBytes",
+      "artifact",
+      "localPath",
+      "markdownDownloadLink",
+      "presentationGuidance",
+    ]);
+    assert.deepEqual(
+      {
+        ...payload,
+        artifact: "<artifact>",
+        localPath: "<localPath>",
+        markdownDownloadLink: (payload.markdownDownloadLink as string).replace(
+          artifact.url,
+          "<url>",
+        ),
+      },
+      {
+        status: "saved_artifact",
+        file: {
+          id: "pdf-1",
+          name: "Q4/plan.pdf",
+          mimeType: "application/pdf",
+          description: "Quarter plan",
+          webViewLink: "https://drive.google.com/file/d/pdf-1/view",
+          webContentLink:
+            "https://drive.google.com/uc?id=pdf-1&export=download",
+          markdownLink:
+            "[Q4/plan.pdf](https://drive.google.com/file/d/pdf-1/view)",
+          iconLink: "https://drive-thirdparty.googleusercontent.com/16/pdf",
+          createdTime: "2026-11-02T08:00:00.000Z",
+          modifiedTime: "2026-12-01T09:30:00.000Z",
+          localCreated: formatLocalDateTime("2026-11-02T08:00:00.000Z", zone),
+          localModified: formatLocalDateTime("2026-12-01T09:30:00.000Z", zone),
+          size: 4,
+          parents: ["folder-1"],
+          owners: [{ displayName: "Ada", emailAddress: "ada@example.test" }],
+          lastModifyingUser: {
+            displayName: "Bo",
+            emailAddress: "bo@example.test",
+          },
+          exportMimeTypes: [],
+          shortcutTargetId: null,
+          shortcutTargetMimeType: null,
+        },
+        folder: false,
+        fileCount: 1,
+        folderCount: 0,
+        sourceBytes: 4,
+        archiveBytes: null,
+        artifact: "<artifact>",
+        localPath: "<localPath>",
+        markdownDownloadLink: "[Download Q4_plan.pdf](<url>)",
+        presentationGuidance:
+          "Give the user markdownDownloadLink. It points to the authenticated session artifact and downloads with the original file name.",
+      },
+    );
+    assert.deepEqual(
+      Object.fromEntries(
+        Object.entries(payload.artifact as Record<string, unknown>).filter(
+          ([key]) =>
+            [
+              "kind",
+              "label",
+              "name",
+              "mimeType",
+              "size",
+              "sourceTool",
+            ].includes(key),
+        ),
+      ),
+      {
+        kind: "download",
+        label: "Google Drive download: Q4_plan.pdf",
+        name: "Q4_plan.pdf",
+        mimeType: "application/pdf",
+        size: 4,
+        sourceTool: "google_drive_download",
+      },
+    );
+    assert.match(
+      payload.localPath as string,
+      /\/session-artifacts\/drive-literal\/google-drive\/\d+-[0-9a-f]{10}-Q4_plan\.pdf$/,
+    );
+    assert.deepEqual(requests, [
+      "https://www.googleapis.com/drive/v3/files/pdf-1?fields=id%2Cname%2CmimeType%2Cdescription%2CwebViewLink%2CwebContentLink%2CiconLink%2CcreatedTime%2CmodifiedTime%2Csize%2Cparents%2Cowners(displayName%2CemailAddress)%2ClastModifyingUser(displayName%2CemailAddress)%2CexportLinks%2CshortcutDetails&supportsAllDrives=true",
+      "https://www.googleapis.com/drive/v3/files/pdf-1?alt=media&supportsAllDrives=true",
+    ]);
+  });
+
+  // Task-1576 AC16: a shortcut to a Workspace file, exported by default.
+  test("resolves a shortcut once and exports a Doc to docx under the shortcut's name", async () => {
+    const requests: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      requests.push(url.href);
+      if (url.pathname.endsWith("/export"))
+        return new Response(Buffer.from("docx"), { status: 200 });
+      if (url.pathname.endsWith("/files/short-1"))
+        return jsonResponse({
+          id: "short-1",
+          name: "Plan shortcut",
+          mimeType: "application/vnd.google-apps.shortcut",
+          shortcutDetails: {
+            targetId: "doc-9",
+            targetMimeType: "application/vnd.google-apps.document",
+          },
+        });
+      return jsonResponse({
+        id: "doc-9",
+        name: "Plan",
+        mimeType: "application/vnd.google-apps.document",
+        exportLinks: {
+          "application/pdf": "https://docs.google.com/feeds/pdf",
+          "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+            "https://docs.google.com/feeds/docx",
+        },
+      });
+    });
+
+    const result = await googleDriveDownloadTool.execute(
+      { fileId: "short-1" },
+      context("drive-shortcut-doc"),
+    );
+    const payload = result.details as {
+      file: { id: string; name: string; exportMimeTypes: string[] };
+      sourceBytes: number;
+      artifact: { name: string; mimeType: string; url: string };
+    };
+    assert.equal(payload.file.id, "doc-9");
+    assert.equal(payload.file.name, "Plan shortcut");
+    assert.deepEqual(payload.file.exportMimeTypes, [
+      "application/pdf",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ]);
+    assert.equal(payload.sourceBytes, 4);
+    assert.equal(payload.artifact.name, "Plan shortcut.docx");
+    assert.equal(
+      payload.artifact.mimeType,
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    );
+    assert.equal(artifactBytes(payload.artifact.url).toString(), "docx");
+    assert.equal(requests.length, 3);
+    assert.equal(
+      requests[2],
+      "https://www.googleapis.com/drive/v3/files/doc-9/export?mimeType=application%2Fvnd.openxmlformats-officedocument.wordprocessingml.document",
+    );
+  });
+
+  test("names the offered export types when exportMimeType is not offered", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      jsonResponse({
+        id: "doc-2",
+        name: "Plan",
+        mimeType: "application/vnd.google-apps.document",
+        exportLinks: { "application/pdf": "https://docs.google.com/feeds/pdf" },
+      }),
+    );
+    await assert.rejects(
+      googleDriveDownloadTool.execute(
+        { fileId: "doc-2", exportMimeType: "text/csv" },
+        context("drive-export-refused"),
+      ),
+      {
+        message:
+          "Google Drive cannot export Plan as text/csv. Available export MIME types: application/pdf.",
+      },
+    );
   });
 
   test("streams a multi-chunk file to disk and returns its local path", async () => {

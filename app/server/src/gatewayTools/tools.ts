@@ -12,6 +12,7 @@ import type { ToolDescriptor } from "./descriptor.ts";
 import { googleGmailArchive } from "./gmailArchive.ts";
 import { githubDownloadFile } from "./githubDownload.ts";
 import { GITHUB_EDGE_READS } from "./githubReads.ts";
+import { googleDriveDownload } from "./googleDriveDownload.ts";
 import { GOOGLE_EDGE_READS } from "./googleReads.ts";
 import { jiraGetIssue } from "./jiraGetIssue.ts";
 import { jiraLookup } from "./jiraLookup.ts";
@@ -44,6 +45,7 @@ export function edgeTools(
     ...GITHUB_EDGE_READS,
     githubDownloadFile,
     ...GOOGLE_EDGE_READS,
+    googleDriveDownload,
     jiraMutateIssue,
     confluenceMutatePageTool(
       options.confluenceDeletes ?? confluenceDeleteSwitchFor(undefined),

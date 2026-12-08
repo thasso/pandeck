@@ -730,6 +730,7 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "googleAnswerShapes.ts",
   "googleApi.ts",
   "googleCalendarRead.ts",
+  "googleDriveDownload.ts",
   "googleDriveRead.ts",
   "googleGmailRead.ts",
   "googleMeetArtifacts.ts",

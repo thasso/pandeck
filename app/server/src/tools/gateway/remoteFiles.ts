@@ -12,8 +12,10 @@
  * 3. `callFile`, which decodes the answer against E (`decodeFileAnswer`);
  * 4. the abort fence;
  * 5. the gate again, with the same `file` limits;
- * 6. a file: the adapter's `validateFileText`, `stageSessionAttachment` once,
- *    then `buildFileResult`; a plain answer: `validatePlainText`.
+ * 6. a file: the adapter's `validateFileText`, then `stageSessionAttachment`
+ *    once and `buildFileResult`, or the adapter's own `stage` (the Drive
+ *    download's session artifact, Task-1576 D-STAGE); a plain answer:
+ *    `validatePlainText`.
  *
  * The adapters are code, never data from the listing. The texts are this
  * server's own (`remoteReadRules.ts`); only the edge's `tool_error` and
@@ -41,6 +43,19 @@ import {
   githubDownloadResult,
   type GithubDownloadJson,
 } from "../../githubDownload.ts";
+import { writeFile } from "node:fs/promises";
+import {
+  GATEWAY_DRIVE_DOWNLOAD_DESCRIPTION,
+  GATEWAY_DRIVE_DOWNLOAD_SCHEMA,
+  DRIVE_DOWNLOAD_PRESENTATION_GUIDANCE,
+  EXPORT_MIME_TYPE_MAX_CHARS,
+  GOOGLE_DRIVE_DOWNLOAD_LABEL,
+  checkDriveFileProjection,
+  cleanDownloadName,
+  type DriveFileProjection,
+} from "../../googleDriveDownload.ts";
+import { markdownLink, normalizeFile } from "../../googleDriveRead.ts";
+import { stageSessionArtifactFile } from "../../mcp/toolGroups/packRuntime.ts";
 import {
   jsonResult,
   type AgentTool,
@@ -74,20 +89,49 @@ import {
   failureText,
   noLongerOffered,
 } from "./remoteReadRules.ts";
+import { userTimeZone } from "../../userProfile.ts";
 
 const CANCELLED = "The call was cancelled.";
 
-/** How one file tool's answer becomes the local tool's result. */
-export interface FileAdapter<Fields> {
-  /** The staged attachment's source in the session store. */
-  source: SessionAttachmentSource;
+/** A file answer's file, as the link decoded and verified it. */
+interface AnsweredFile {
+  name: string;
+  mimeType: string;
+  bytes: Uint8Array;
+}
+
+interface FileAdapterBase<Fields> {
   /** The file text's exact fields, or undefined to refuse it. */
   validateFileText(text: string): Fields | undefined;
-  /** The local tool's result JSON, in its key order. */
-  buildFileResult(fields: Fields, staged: SessionAttachmentRecord): unknown;
   /** A plain answer's result JSON, or undefined to refuse it. */
   validatePlainText(text: string): unknown;
 }
+
+/** Stages the file as a session attachment, once, then builds the result. */
+interface AttachmentFileAdapter<Fields> extends FileAdapterBase<Fields> {
+  /** The staged attachment's source in the session store. */
+  source: SessionAttachmentSource;
+  /** The local tool's result JSON, in its key order. */
+  buildFileResult(fields: Fields, staged: SessionAttachmentRecord): unknown;
+  stage?: never;
+}
+
+/**
+ * Stages the file itself, once, in place of the session attachment, and
+ * answers the local tool's result JSON in its key order (Task-1576
+ * D-STAGE). Throws, staging nothing, to refuse the file.
+ */
+interface StagingFileAdapter<Fields> extends FileAdapterBase<Fields> {
+  stage(
+    fields: Fields,
+    file: AnsweredFile,
+    sessionId: string,
+  ): Promise<unknown>;
+}
+
+/** How one file tool's answer becomes the local tool's result. */
+export type FileAdapter<Fields> =
+  AttachmentFileAdapter<Fields> | StagingFileAdapter<Fields>;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -215,6 +259,85 @@ function githubFileFields(text: string): GithubDownloadJson | undefined {
   return { status, repository, path, ref, sha, size, lfsPointer };
 }
 
+/** The edge's Drive download text: `driveFile` is the closed projection. */
+interface DriveFileFields {
+  driveFile: DriveFileProjection;
+  exportMimeType: string | null;
+  sourceBytes: number;
+}
+
+const DRIVE_FILE_ANSWER_KEYS = [
+  "status",
+  "driveFile",
+  "exportMimeType",
+  "sourceBytes",
+] as const;
+const MIME_TYPE_RE = /^[\w.+-]+\/[\w.+-]+$/;
+
+/** The edge's Drive download text, exactly (Task-1576 AC13, D-FIELDS). */
+function driveFileFields(text: string): DriveFileFields | undefined {
+  const value = parsed(text);
+  if (!isRecord(value) || !hasExactly(value, DRIVE_FILE_ANSWER_KEYS))
+    return undefined;
+  const { status, exportMimeType, sourceBytes } = value;
+  const driveFile = checkDriveFileProjection(value.driveFile);
+  if (
+    status !== "downloaded_file" ||
+    !driveFile ||
+    !orNull(
+      exportMimeType,
+      (v): v is string =>
+        boundedString(v, EXPORT_MIME_TYPE_MAX_CHARS) && MIME_TYPE_RE.test(v),
+    ) ||
+    !safeCount(sourceBytes)
+  )
+    return undefined;
+  return { driveFile, exportMimeType, sourceBytes };
+}
+
+/**
+ * Stages a Drive file as the local tool does, a session artifact, and
+ * answers its single-file result (`googleDriveTools.ts`), `file` normalized
+ * in the user's zone. The file must be the one the text describes: its byte
+ * count, an exported file's type, and a name already clean.
+ */
+async function stageDriveFile(
+  fields: DriveFileFields,
+  file: AnsweredFile,
+  sessionId: string,
+): Promise<unknown> {
+  const { name, mimeType, bytes } = file;
+  if (
+    fields.sourceBytes !== bytes.byteLength ||
+    (fields.exportMimeType !== null && fields.exportMimeType !== mimeType) ||
+    cleanDownloadName(name) !== name
+  )
+    throw new Error(UNEXPECTED_FILE_ANSWER);
+  const { artifact, path } = await stageSessionArtifactFile(sessionId, {
+    name,
+    mimeType,
+    kind: "download",
+    label: `Google Drive download: ${name}`,
+    sourceTool: "google_drive_download",
+    directory: "google-drive",
+    download: true,
+    write: (target) => writeFile(target, bytes),
+  });
+  return {
+    status: "saved_artifact",
+    file: normalizeFile(fields.driveFile, userTimeZone()),
+    folder: false,
+    fileCount: 1,
+    folderCount: 0,
+    sourceBytes: fields.sourceBytes,
+    archiveBytes: null,
+    artifact,
+    localPath: path,
+    markdownDownloadLink: markdownLink(`Download ${name}`, artifact.url),
+    presentationGuidance: DRIVE_DOWNLOAD_PRESENTATION_GUIDANCE,
+  };
+}
+
 /** What the local tool around each adapter shows the agent. */
 interface FileToolDefinition {
   label: string;
@@ -232,12 +355,11 @@ type FileToolRow<Fields> = FileToolDefinition & {
 interface FileFieldsByName {
   confluence_download_attachment: ConfluenceFileFields;
   github_download_file: GithubDownloadJson;
+  google_drive_download: DriveFileFields;
 }
 
 /** The trusted adapters, by the tool names FILE_TOOLS admits; read only here and by tests. */
-export const FILE_ADAPTERS: {
-  [Name in RemoteFileName]: FileToolRow<FileFieldsByName[Name]>;
-} = {
+export const FILE_ADAPTERS = {
   confluence_download_attachment: {
     label: CONFLUENCE_DOWNLOAD_LABEL,
     description: CONFLUENCE_DOWNLOAD_DESCRIPTION,
@@ -275,6 +397,21 @@ export const FILE_ADAPTERS: {
       validatePlainText: () => undefined,
     },
   },
+  // The gateway definition, not the local one (D-DEF): one file, no
+  // folders, ZIP or `maxFiles`, at most 100 MiB.
+  google_drive_download: {
+    label: GOOGLE_DRIVE_DOWNLOAD_LABEL,
+    description: GATEWAY_DRIVE_DOWNLOAD_DESCRIPTION,
+    parameters: GATEWAY_DRIVE_DOWNLOAD_SCHEMA,
+    adapter: {
+      validateFileText: driveFileFields,
+      stage: stageDriveFile,
+      // The local tool has no success without a file.
+      validatePlainText: () => undefined,
+    },
+  },
+} satisfies {
+  [Name in RemoteFileName]: FileToolRow<FileFieldsByName[Name]>;
 };
 
 /**
@@ -282,12 +419,12 @@ export const FILE_ADAPTERS: {
  * text, a file staged exactly once into `sessionId`'s store, or a plain
  * answer, each through `adapter`. Throws, staging nothing, on any refusal.
  */
-export function settleFileAnswer<Fields>(
+export async function settleFileAnswer<Fields>(
   name: string,
   adapter: FileAdapter<Fields>,
   answer: RemoteFileAnswer,
   sessionId: string,
-): ToolResult {
+): Promise<ToolResult> {
   switch (answer.kind) {
     case "failure":
       throw new Error(
@@ -305,6 +442,18 @@ export function settleFileAnswer<Fields>(
     case "file": {
       const fields = adapter.validateFileText(answer.text);
       if (fields === undefined) throw new Error(UNEXPECTED_FILE_ANSWER);
+      if (adapter.stage)
+        return jsonResult(
+          await adapter.stage(
+            fields,
+            {
+              name: answer.file.name,
+              mimeType: answer.file.mimeType,
+              bytes: answer.bytes,
+            },
+            sessionId,
+          ),
+        );
       const staged = stageSessionAttachment(sessionId, {
         name: answer.file.name,
         mimeType: answer.file.mimeType,

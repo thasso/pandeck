@@ -14,6 +14,7 @@ import { updateConfluenceSettings } from "../confluenceSettings.ts";
 import { GITHUB_DOWNLOAD_DESCRIPTION } from "../githubDownload.ts";
 import { updateGithubSettings } from "../githubSettings.ts";
 import { GMAIL_ARCHIVE_DESCRIPTION } from "../gmailArchive.ts";
+import { GATEWAY_DRIVE_DOWNLOAD_DESCRIPTION } from "../googleDriveDownload.ts";
 import { updateGoogleSettings } from "../googleSettings.ts";
 import { updateJiraSettings } from "../jiraSettings.ts";
 import { updateSlackSettings } from "../slackSettings.ts";
@@ -1355,21 +1356,22 @@ describe("client mode: the gateway's Google reads (Task-1575)", () => {
       ? `google:${name.slice("google_".length)}`
       : "jira:read",
   });
-  /**
-   * The five, the archive (Task-1576) and the download, which stays local
-   * until Task-1576 M3, each validly declared.
-   */
+  /** The five, the download and the archive (Task-1576), in the edge's order. */
   const LISTING = [
     ...GOOGLE_READS.map(listed),
+    {
+      ...listed("google_drive_download"),
+      file: {
+        limitParam: "maxDownloadBytes",
+        defaultBytes: 50 * 1024 * 1024,
+        maxBytes: 100 * 1024 * 1024,
+      },
+    },
     {
       ...listed("google_gmail_archive"),
       effect: "write",
       actionKey: "google:write",
       twoPhase: true,
-    },
-    {
-      ...listed("google_drive_download"),
-      file: { limitParam: "maxBytes", defaultBytes: 1024, maxBytes: 2048 },
     },
   ];
   let uninstall: () => void = () => {};
@@ -1401,7 +1403,7 @@ describe("client mode: the gateway's Google reads (Task-1575)", () => {
     );
   };
 
-  test("gateway-google replaces the four local groups and holds exactly the five reads and the archive", () => {
+  test("gateway-google replaces the four local groups and holds exactly the five reads, the download and the archive (Task-1576 AC14)", () => {
     const local = new Map(
       PERSONAS.map((p) => [
         p,
@@ -1446,9 +1448,18 @@ describe("client mode: the gateway's Google reads (Task-1575)", () => {
       assert.equal(group.gate, "gatewayGoogle");
       for (const word of ["Calendar", "Drive", "Gmail", "Meet", "gateway"])
         assert.ok(group.description.includes(word), word);
-      for (const word of ["calendar", "drive", "gmail", "meet", "gateway"])
+      for (const word of [
+        "calendar",
+        "drive",
+        "gmail",
+        "meet",
+        "download",
+        "gateway",
+      ])
         assert.ok(group.searchHint?.includes(word), word);
-      // The archive is the local definition (Task-1576 AC14), external.
+      assert.ok(group.description.includes("file downloads"));
+      // The download is the gateway definition, staging a local artifact;
+      // the archive the local definition, external (Task-1576 AC14).
       assert.deepEqual(
         group.tools.map((t) => [t.name, t.sideEffects, t.description]),
         [
@@ -1457,21 +1468,29 @@ describe("client mode: the gateway's Google reads (Task-1575)", () => {
             "none",
             `${name} on the gateway.`,
           ]),
+          [
+            "google_drive_download",
+            "local",
+            GATEWAY_DRIVE_DOWNLOAD_DESCRIPTION,
+          ],
           ["google_gmail_archive", "external", GMAIL_ARCHIVE_DESCRIPTION],
         ],
       );
       const names = agentToolsFor(persona).map((t) => t.name);
-      for (const name of [...GOOGLE_READS, "google_gmail_archive"])
+      for (const name of [
+        ...GOOGLE_READS,
+        "google_drive_download",
+        "google_gmail_archive",
+      ])
         assert.equal(names.filter((n) => n === name).length, 1, name);
-      // No download in client mode until Task-1576 M3.
-      assert.ok(!names.includes("google_drive_download"), persona);
-      // Plan keeps the reads and leaves the archive out.
+      // Plan keeps the reads and leaves the download and the archive out.
       const plan = modeGatedActiveToolNames(
         "plan",
         agentToolsFor(persona),
         new Set(names),
       );
       for (const name of GOOGLE_READS) assert.ok(plan.has(name), name);
+      assert.ok(!plan.has("google_drive_download"), persona);
       assert.ok(!plan.has("google_gmail_archive"), persona);
     }
     uninstall();
