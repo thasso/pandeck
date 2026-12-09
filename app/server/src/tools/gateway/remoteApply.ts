@@ -1,7 +1,7 @@
 /**
- * Applying a gateway-prepared card (Task-1463 P6b): what the `jiraIssue` and
- * `confluencePage` executors run for a card whose context says
- * `via: "gateway"`. The card's items go to the gateway's `tools.apply` and
+ * Applying a gateway-prepared card (Task-1463 P6b): what the `jiraIssue`,
+ * `confluencePage` and `gmailArchive` (Task-1576) executors run for a card
+ * whose context says `via: "gateway"`. The card's items go to the gateway's `tools.apply` and
  * never to local credentials, whatever happens.
  *
  * Before the send, in order (P6-O4): the body's kind, client mode, the
@@ -25,6 +25,11 @@
  * Every merge runs inside the executor's awaited path, before it returns or
  * throws; a late answer never reaches here (the link drops it).
  *
+ * A Gmail card's site is the Google account id the card's server-only
+ * context binds (`googleSubject`, D-BIND), never a body field; its records
+ * are exactly `{messageId, effects}` and merge nothing, and its
+ * {@link MAY_HAVE_WRITTEN} is {@link MAY_HAVE_ARCHIVED} (D-TEXT).
+ *
  * A Confluence card with upload items (Task-1441 P8a, v02 AC5, v03 K1/K3)
  * first sends its approved bytes. After the bounded wait, the route is
  * checked once so an unavailable route reads no file. Then `uploads.open`
@@ -46,6 +51,7 @@
 import type {
   ApprovalCard,
   ConfluencePageMutationItemDisplay,
+  GmailArchiveApprovalItem,
   JiraIssueMutationItemDisplay,
 } from "@assistant/shared";
 import { summarizeConfluenceApplication } from "../../confluenceMutateApply.ts";
@@ -56,6 +62,13 @@ import {
   mergeConfluenceResult,
   type ConfluenceResultRecord,
 } from "../../confluenceMutationResult.ts";
+import {
+  GOOGLE_SUBJECT_RE,
+  checkGmailArchiveItems,
+  checkGmailArchiveRecord,
+  summarizeGmailArchive,
+  type GmailArchiveRecord,
+} from "../../gmailArchive.ts";
 import { summarizeJiraApplication } from "../../jiraMutateApply.ts";
 import { checkJiraIssueItems } from "../../jiraMutationCheck.ts";
 import {
@@ -105,6 +118,9 @@ const CANNOT_SEND =
 /** Nothing confirmed what happened: the transport or the answer failed. */
 const MAY_HAVE_WRITTEN =
   "The gateway did not confirm the result. Changes may have been written, and a change already sent can still finish within about a minute. Wait a minute, then check the site; ask again only for what is missing. Don't approve the same change again unchecked.";
+/** {@link MAY_HAVE_WRITTEN} for a Gmail archive card (D-TEXT, O002). */
+const MAY_HAVE_ARCHIVED =
+  "The gateway did not confirm the archive. Some of these emails may already be archived, and an archive already sent can still finish within about a minute. Wait a minute, then check the inbox; ask again only for what is still there. Don't approve the same archive again unchecked.";
 /**
  * {@link MAY_HAVE_WRITTEN} for a card that uploads (v02 AC9): the edge's
  * apply may run up to 145 s after it admits the request.
@@ -121,12 +137,22 @@ interface Applied {
   resultUrl?: string;
 }
 
-/** What differs between the two products. */
+/** What differs between the products. */
 interface GatewayKind<Item, Rec extends object> {
   name: RemoteWriteName;
   product: RemoteProduct;
-  /** The card's site and items, or undefined for another body kind. */
-  body(card: ApprovalCard): { site?: string; items: Item[] } | undefined;
+  /**
+   * The card's site and items, or undefined for another body kind. The
+   * context is the card's server-only approval context.
+   */
+  body(
+    card: ApprovalCard,
+    context: Record<string, unknown>,
+  ): { site?: string; items: Item[] } | undefined;
+  /** Whether `site` is one this product's apply may send. */
+  siteOk(site: string): boolean;
+  /** The card's text when nothing confirmed what happened. */
+  uncertain: string;
   proposalOf(item: Item): Item;
   checkProposal(items: unknown): items is Item[];
   checkResult(record: unknown, sent: Item, site: string): record is Rec;
@@ -140,6 +166,8 @@ interface GatewayKind<Item, Rec extends object> {
 const JIRA: GatewayKind<JiraIssueMutationItemDisplay, JiraResultRecord> = {
   name: "jira_mutate_issue",
   product: "jira",
+  siteOk: (site) => ATLASSIAN_SITE_RE.test(site),
+  uncertain: MAY_HAVE_WRITTEN,
   body: (card) =>
     card.body.kind === "jiraIssue"
       ? {
@@ -162,6 +190,8 @@ const CONFLUENCE: GatewayKind<
 > = {
   name: "confluence_mutate_page",
   product: "confluence",
+  siteOk: (site) => ATLASSIAN_SITE_RE.test(site),
+  uncertain: MAY_HAVE_WRITTEN,
   body: (card) =>
     card.body.kind === "confluencePage"
       ? {
@@ -179,33 +209,61 @@ const CONFLUENCE: GatewayKind<
   uploads: cardUploads,
 };
 
+const GMAIL: GatewayKind<GmailArchiveApprovalItem, GmailArchiveRecord> = {
+  name: "google_gmail_archive",
+  product: "google",
+  siteOk: (site) => GOOGLE_SUBJECT_RE.test(site),
+  uncertain: MAY_HAVE_ARCHIVED,
+  body: (card, context) =>
+    card.body.kind === "gmailArchive"
+      ? {
+          ...(typeof context.googleSubject === "string"
+            ? { site: context.googleSubject }
+            : {}),
+          items: card.body.items,
+        }
+      : undefined,
+  proposalOf: (item) => ({ ...item }),
+  checkProposal: checkGmailArchiveItems,
+  checkResult: (record, sent): record is GmailArchiveRecord =>
+    checkGmailArchiveRecord(record, sent.messageId),
+  // The local card has no per-item outcome.
+  merge: () => {},
+  summarize: (items) => ({
+    resultSummary: summarizeGmailArchive(items.length),
+  }),
+};
+
 /**
  * Applies a gateway-prepared card of `kind` through the gateway; the card's
  * items get the per-item results. Throws the card's error text.
  */
 export function applyOnGateway(
   card: ApprovalCard,
-  kind: "jiraIssue" | "confluencePage",
+  kind: "jiraIssue" | "confluencePage" | "gmailArchive",
+  context: Record<string, unknown> = {},
 ): Promise<Applied> {
-  return kind === "jiraIssue"
-    ? applyWith(JIRA, card)
-    : applyWith(CONFLUENCE, card);
+  switch (kind) {
+    case "jiraIssue":
+      return applyWith(JIRA, card, context);
+    case "confluencePage":
+      return applyWith(CONFLUENCE, card, context);
+    case "gmailArchive":
+      return applyWith(GMAIL, card, context);
+  }
 }
 
 async function applyWith<Item, Rec extends object>(
   kind: GatewayKind<Item, Rec>,
   card: ApprovalCard,
+  context: Record<string, unknown>,
 ): Promise<Applied> {
-  const body = kind.body(card);
+  const body = kind.body(card, context);
   if (!body) throw new Error(`Mismatched approval body for ${card.kind}.`);
   if (!remoteToolPort()) throw new Error(NOT_CLIENT_MODE);
   const { site, items } = body;
   const sent = items.map((item) => kind.proposalOf(item));
-  if (
-    site === undefined ||
-    !ATLASSIAN_SITE_RE.test(site) ||
-    !kind.checkProposal(sent)
-  )
+  if (site === undefined || !kind.siteOk(site) || !kind.checkProposal(sent))
     throw new Error(CANNOT_SEND);
   const sources = kind.uploads?.(sent);
   try {
@@ -239,7 +297,7 @@ async function applyWith<Item, Rec extends object>(
     sent,
     site,
     outcome,
-    upload ? MAY_HAVE_WRITTEN_UPLOAD : MAY_HAVE_WRITTEN,
+    upload ? MAY_HAVE_WRITTEN_UPLOAD : kind.uncertain,
   );
 }
 

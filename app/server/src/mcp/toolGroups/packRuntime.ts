@@ -383,7 +383,7 @@ export async function stageSessionArtifactFile(
   input: StagedArtifactInput & { write: (path: string) => Promise<void> },
 ): Promise<{ artifact: SessionArtifact; path: string }> {
   const path = sessionArtifactTarget(sessionId, input);
-  const partial = `${path}.partial`;
+  const partial = `${path}${PARTIAL_SUFFIX}`;
   try {
     await input.write(partial);
     renameSync(partial, path);
@@ -415,10 +415,16 @@ function sessionArtifactTarget(
     directory === ".."
   )
     throw new Error("Invalid artifact directory.");
-  const name = safeArtifactFileName(input.name);
+  const prefix = `${Date.now()}-${randomBytes(5).toString("hex")}-`;
+  const name = safeArtifactFileName(
+    input.name,
+    FILE_NAME_MAX_BYTES -
+      Buffer.byteLength(prefix) -
+      Buffer.byteLength(PARTIAL_SUFFIX),
+  );
   const root = join(DATA_DIR, "session-artifacts", sessionId, directory);
   mkdirSync(root, { recursive: true });
-  return join(root, `${Date.now()}-${randomBytes(5).toString("hex")}-${name}`);
+  return join(root, `${prefix}${name}`);
 }
 
 function registerStagedArtifact(
@@ -457,7 +463,20 @@ function encodeArtifactUrlPart(value: string): string {
   );
 }
 
-function safeArtifactFileName(name: string): string {
+/** A path component's limit on Linux and macOS, in UTF-8 bytes. */
+const FILE_NAME_MAX_BYTES = 255;
+const PARTIAL_SUFFIX = ".partial";
+/** The on-disk name's own cut, in UTF-16 units, as before the byte bound. */
+const ARTIFACT_FILE_NAME_MAX_UNITS = 180;
+
+/**
+ * The on-disk name only (the artifact keeps `name`): separators and control
+ * characters replaced, leading dots dropped, then cut on whole code points to
+ * at most 180 UTF-16 units and `maxBytes` UTF-8 bytes, so the component with
+ * its prefix and `.partial` fits the filesystem and URL encoding never meets
+ * half a surrogate pair.
+ */
+function safeArtifactFileName(name: string, maxBytes: number): string {
   const cleaned = [...name]
     .map((char) => {
       const code = char.charCodeAt(0);
@@ -466,9 +485,17 @@ function safeArtifactFileName(name: string): string {
         : char;
     })
     .join("")
-    .replace(/^\.+/, "")
-    .slice(0, 180);
-  return cleaned || "download";
+    .replace(/^\.+/, "");
+  let units = 0;
+  let bytes = 0;
+  let kept = "";
+  for (const char of cleaned) {
+    units += char.length;
+    bytes += Buffer.byteLength(char);
+    if (units > ARTIFACT_FILE_NAME_MAX_UNITS || bytes > maxBytes) break;
+    kept += char;
+  }
+  return kept || "download";
 }
 
 /** All files currently under `root` (recursive), for before/after diffing. */

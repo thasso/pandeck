@@ -1,5 +1,26 @@
-import type { ApprovalCard, GmailArchiveApprovalItem } from "@assistant/shared";
+import type { ApprovalCard } from "@assistant/shared";
 import { errorText } from "../../errors.ts";
+import {
+  GMAIL_ARCHIVE_DESCRIPTION,
+  GMAIL_ARCHIVE_LABEL,
+  GMAIL_ARCHIVE_TOOL,
+  GMAIL_BATCH_MODIFY_PATH,
+  GMAIL_MODIFY_SCOPE,
+  MAX_ARCHIVE_MESSAGES,
+  MAX_ARCHIVE_THREADS,
+  NO_INBOX_MESSAGES,
+  collectInboxItems,
+  distinctThreadIds,
+  gmailArchiveParamsSchema,
+  gmailArchiveProposalText,
+  gmailArchiveRequestBody,
+  gmailArchiveSummary,
+  gmailArchiveTitle,
+  summarizeGmailArchive,
+  tooManyMessagesText,
+  type GmailArchiveItem,
+  type GmailThreadMetadata,
+} from "../../gmailArchive.ts";
 import {
   ensureGoogleAccessToken,
   getGoogleToolConfig,
@@ -10,47 +31,14 @@ import {
   createApproval,
   registerApprovalExecutor,
 } from "../../pendingApprovals.ts";
+import { applyOnGateway } from "../gateway/remoteApply.ts";
+import { GATEWAY_ROUTE } from "../gateway/remoteWriteRules.ts";
 
 const GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me/";
-const MAX_ARCHIVE_THREADS = 100;
-// Approval cards are permanent audit records in one JSON store. Keep a batch
-// large enough for cleanup, but small enough to review and re-read cheaply.
-const MAX_ARCHIVE_MESSAGES = 200;
-const GMAIL_MODIFY_SCOPE = "https://www.googleapis.com/auth/gmail.modify";
 
 type GmailArchiveParams = {
   threadIds?: string[];
 };
-
-interface GmailMessageMetadata {
-  id?: string;
-  threadId?: string;
-  labelIds?: string[];
-  payload?: {
-    headers?: Array<{ name?: string; value?: string }>;
-  };
-}
-
-interface GmailThreadMetadata {
-  id?: string;
-  messages?: GmailMessageMetadata[];
-}
-
-const gmailArchiveParamsSchema = {
-  type: "object",
-  additionalProperties: false,
-  required: ["threadIds"],
-  properties: {
-    threadIds: {
-      type: "array",
-      minItems: 1,
-      maxItems: MAX_ARCHIVE_THREADS,
-      items: { type: "string" },
-      description:
-        "Gmail thread ids returned by google_gmail_read. Every message currently carrying the INBOX label in these threads is listed on one all-or-nothing approval card; later mail in the same threads is not included.",
-    },
-  },
-} as const;
 
 /**
  * Resolve thread ids into frozen message ids before asking. Approving can then
@@ -58,10 +46,9 @@ const gmailArchiveParamsSchema = {
  * while the card was waiting.
  */
 export const googleGmailArchiveTool = defineAgentTool<GmailArchiveParams>({
-  name: "google_gmail_archive",
-  label: "Gmail: Archive Emails",
-  description:
-    "Prepare an all-or-nothing Gmail archive proposal, only when the user explicitly asks to archive email. First use google_gmail_read to identify the exact thread ids, then pass all intended threads in one call. This tool fetches metadata, lists the sender and subject of every inbox message on a confirmation card, and stops. Nothing is archived until the user approves the card. Approval removes only the INBOX label from the message ids shown; it never trashes or deletes mail, and mail arriving in those threads after the proposal stays in the inbox.",
+  name: GMAIL_ARCHIVE_TOOL,
+  label: GMAIL_ARCHIVE_LABEL,
+  description: GMAIL_ARCHIVE_DESCRIPTION,
   parameters: gmailArchiveParamsSchema,
   async execute(params, ctx) {
     const threadIds = normalizeThreadIds(params.threadIds);
@@ -71,42 +58,23 @@ export const googleGmailArchiveTool = defineAgentTool<GmailArchiveParams>({
         "Gmail archive permission is not granted. Reauthorize Google Workspace in Settings before preparing an archive approval.",
       );
     const accessToken = await ensureGoogleAccessToken(config);
-    const items: GmailArchiveApprovalItem[] = [];
+    const items: GmailArchiveItem[] = [];
     const seenMessageIds = new Set<string>();
 
     for (const threadId of threadIds) {
       const thread = await getThreadMetadata(threadId, accessToken, ctx.signal);
-      for (const message of thread.messages ?? []) {
-        if (!message.id || !message.labelIds?.includes("INBOX")) continue;
-        if (seenMessageIds.has(message.id)) continue;
-        seenMessageIds.add(message.id);
-        items.push({
-          messageId: message.id,
-          threadId: message.threadId ?? thread.id ?? threadId,
-          sender: header(message, "From") || "(unknown sender)",
-          subject: header(message, "Subject") || "(no subject)",
-          gmailUrl: gmailThreadUrl(message.threadId ?? thread.id ?? threadId),
-        });
-      }
+      collectInboxItems(thread, threadId, seenMessageIds, items);
     }
 
-    if (items.length === 0)
-      throw new Error(
-        "None of the selected Gmail threads contains a message in the inbox.",
-      );
+    if (items.length === 0) throw new Error(NO_INBOX_MESSAGES);
     if (items.length > MAX_ARCHIVE_MESSAGES)
-      throw new Error(
-        `The selected threads contain ${items.length} inbox messages. Gmail allows at most ${MAX_ARCHIVE_MESSAGES} messages in one archive approval; narrow the selection and try again.`,
-      );
+      throw new Error(tooManyMessagesText(items.length));
 
-    const title =
-      items.length === 1 ? "Archive 1 email" : `Archive ${items.length} emails`;
-    const summary = `${items.length} email${items.length === 1 ? "" : "s"} in ${threadIds.length} thread${threadIds.length === 1 ? "" : "s"}`;
     const card = createApproval({
       sessionId: ctx.session.sessionId,
       kind: "gmailArchive",
-      title,
-      summary,
+      title: gmailArchiveTitle(items.length),
+      summary: gmailArchiveSummary(items.length, threadIds.length),
       sourceToolCallId: ctx.toolCallId,
       body: { kind: "gmailArchive", items },
     });
@@ -115,7 +83,10 @@ export const googleGmailArchiveTool = defineAgentTool<GmailArchiveParams>({
       content: [
         {
           type: "text",
-          text: `Prepared one Gmail approval for ${items.length} email${items.length === 1 ? "" : "s"}. Nothing has been archived yet. Do not claim the archive happened until the approved result appears. ${approvalCardReference(card)}`,
+          text: gmailArchiveProposalText(
+            items.length,
+            approvalCardReference(card),
+          ),
         },
       ],
       terminate: true,
@@ -123,8 +94,13 @@ export const googleGmailArchiveTool = defineAgentTool<GmailArchiveParams>({
   },
 });
 
+// A gateway-prepared card (`context.via`) applies only through the gateway
+// (Task-1576 AC12), never with the local Google credential.
 registerApprovalExecutor("gmailArchive", {
-  async execute(card: ApprovalCard) {
+  routes: [GATEWAY_ROUTE],
+  async execute(card: ApprovalCard, context) {
+    if (context.via === GATEWAY_ROUTE)
+      return applyOnGateway(card, "gmailArchive", context);
     if (card.body.kind !== "gmailArchive")
       throw new Error("Mismatched approval body for gmailArchive.");
     if (card.body.items.length === 0)
@@ -141,22 +117,18 @@ registerApprovalExecutor("gmailArchive", {
       );
     const accessToken = await ensureGoogleAccessToken(config);
     await gmailRequest(
-      "messages/batchModify",
+      GMAIL_BATCH_MODIFY_PATH,
       accessToken,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ids: card.body.items.map((item) => item.messageId),
-          removeLabelIds: ["INBOX"],
-        }),
+        body: gmailArchiveRequestBody(
+          card.body.items.map((item) => item.messageId),
+        ),
       },
       "archive email",
     );
-    const count = card.body.items.length;
-    return {
-      resultSummary: `Archived ${count} email${count === 1 ? "" : "s"}`,
-    };
+    return { resultSummary: summarizeGmailArchive(card.body.items.length) };
   },
 });
 
@@ -169,7 +141,7 @@ function normalizeThreadIds(value: string[] | undefined): string[] {
     throw new Error(
       `threadIds accepts at most ${MAX_ARCHIVE_THREADS} Gmail threads.`,
     );
-  const ids = [...new Set(value.map((id) => id.trim()).filter(Boolean))];
+  const ids = distinctThreadIds(value);
   if (ids.length === 0)
     throw new Error("threadIds must contain at least one Gmail thread id.");
   return ids;
@@ -225,16 +197,4 @@ async function gmailRequest<T = Record<string, never>>(
   } catch (err) {
     throw new Error(`Gmail returned an invalid response: ${errorText(err)}`);
   }
-}
-
-function header(message: GmailMessageMetadata, name: string): string {
-  return (
-    message.payload?.headers
-      ?.find((entry) => entry.name?.toLowerCase() === name.toLowerCase())
-      ?.value?.trim() ?? ""
-  );
-}
-
-function gmailThreadUrl(threadId: string): string {
-  return `https://mail.google.com/mail/u/0/#all/${encodeURIComponent(threadId)}`;
 }

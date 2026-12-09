@@ -1381,7 +1381,8 @@ export function decodeUploadReleaseAnswer(
  */
 export const APPLY_ANSWER_MAX_BYTES = 524_288;
 export const PREPARE_ANSWER_MAX_BYTES = 1_048_576 + 32_768;
-const PHASE_ITEMS_MAX = 10;
+/** Each product's closed check applies its own item bound (Atlassian 10, Gmail 200). */
+const PHASE_ITEMS_MAX = 200;
 const PREPARE_WARNINGS_MAX = 10;
 
 function withinCap(payload: Payload, max: number, what: string): void {
@@ -1389,7 +1390,7 @@ function withinCap(payload: Payload, max: number, what: string): void {
     malformed(`${what} (over its size)`);
 }
 
-/** Up to ten plain objects, else undefined. */
+/** Up to 200 plain objects, else undefined. */
 function records(value: unknown): Record<string, unknown>[] | undefined {
   if (!Array.isArray(value) || value.length > PHASE_ITEMS_MAX) return undefined;
   const out: Record<string, unknown>[] = [];

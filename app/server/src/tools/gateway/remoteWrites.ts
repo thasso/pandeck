@@ -2,9 +2,11 @@
  * The gateway's writes in client mode (Task-1463 P6b): one `AgentTool` per
  * accepted `WRITE_TOOLS` entry (`remoteTools.ts`), the LOCAL tool by name, label,
  * description, schema and search hint. A call proposes with the gateway's
- * `tools.prepare`, which writes nothing, checks the answer with P6a's closed
- * proposal validators and the Atlassian site pattern, and raises the local
- * approval card with the server-only context {@link GATEWAY_CONTEXT}. Only
+ * `tools.prepare`, which writes nothing, checks the answer with the row's
+ * closed proposal validator and site predicate (the Atlassian site pattern;
+ * for Gmail, Task-1576, the Google account id pattern), and raises the local
+ * approval card with the server-only context {@link GATEWAY_CONTEXT} (for
+ * Gmail plus `googleSubject`, the account the apply must match, D-BIND). Only
  * that kind's executor applies it, through the gateway; it never reaches
  * local credentials.
  *
@@ -30,12 +32,26 @@ import {
 } from "../../confluenceMutate.ts";
 import { checkConfluencePageItems } from "../../confluenceMutationCheck.ts";
 import {
+  GMAIL_ARCHIVE_DESCRIPTION,
+  GMAIL_ARCHIVE_LABEL,
+  GOOGLE_SUBJECT_RE,
+  checkGmailArchiveItems,
+  distinctThreadIds,
+  gmailArchiveParamsSchema,
+  gmailArchiveProposalText,
+  gmailArchiveSummary,
+  gmailArchiveTitle,
+} from "../../gmailArchive.ts";
+import {
   JIRA_MUTATE_ISSUE_DESCRIPTION,
   mutateIssueParamsSchema,
 } from "../../jiraMutate.ts";
 import { checkJiraIssueItems } from "../../jiraMutationCheck.ts";
 import type { AgentTool, ToolCallContext, ToolResult } from "../../mcp/tool.ts";
-import { createApproval } from "../../pendingApprovals.ts";
+import {
+  approvalCardReference,
+  createApproval,
+} from "../../pendingApprovals.ts";
 import type { ConfluencePageMutationItemDisplay } from "@assistant/shared";
 import {
   RemoteToolRefusal,
@@ -114,8 +130,12 @@ interface Proposal {
   title: string;
   summary: string;
   body: Parameters<typeof createApproval>[0]["body"];
+  /** Server-only context beyond {@link GATEWAY_CONTEXT}. */
+  context?: Record<string, unknown>;
   text(card: Card): string;
 }
+
+const isAtlassianSite = (site: string) => ATLASSIAN_SITE_RE.test(site);
 
 /** What each write builds its card from: the local tool's definition and text. */
 const WRITES: Record<
@@ -125,15 +145,19 @@ const WRITES: Record<
     description: string;
     searchHint?: string;
     parameters: Record<string, unknown>;
+    /** Whether the answer's `site` is one this row's card may carry. */
+    siteOk(site: string): boolean;
     /**
      * The proposal, or undefined when the items fail the closed check or
-     * are not bound to the call's frozen upload sources.
+     * are not bound to the call's frozen upload sources. `params` are the
+     * call's arguments as sent.
      */
     proposal(
       site: string,
       items: unknown,
       warnings: string[],
       uploads: Uploads,
+      params: Record<string, unknown>,
     ): Proposal | undefined;
     /** Whether the call may upload (Confluence only). */
     uploads?: true;
@@ -143,6 +167,7 @@ const WRITES: Record<
     label: JIRA_MUTATE_ISSUE_LABEL,
     description: JIRA_MUTATE_ISSUE_DESCRIPTION,
     parameters: mutateIssueParamsSchema,
+    siteOk: isAtlassianSite,
     proposal(site, items, warnings) {
       if (!checkJiraIssueItems(items)) return undefined;
       return {
@@ -159,6 +184,7 @@ const WRITES: Record<
     searchHint: CONFLUENCE_MUTATE_PAGE_SEARCH_HINT,
     parameters: confluenceMutateParamsSchema,
     uploads: true,
+    siteOk: isAtlassianSite,
     proposal(site, items, warnings, uploads) {
       if (
         !checkConfluencePageItems(items) ||
@@ -174,6 +200,34 @@ const WRITES: Record<
         summary: confluenceProposalSummary(items, warnings),
         body: { kind: "confluencePage", confluenceHost: site, items },
         text: (card) => confluenceProposalText(items, warnings, card),
+      };
+    },
+  },
+  google_gmail_archive: {
+    label: GMAIL_ARCHIVE_LABEL,
+    description: GMAIL_ARCHIVE_DESCRIPTION,
+    parameters: gmailArchiveParamsSchema,
+    siteOk: (site) => GOOGLE_SUBJECT_RE.test(site),
+    // The local card and text (D-LEAF); the edge sends no warnings, and the
+    // summary counts the threads the call named, as the local tool does.
+    proposal(site, items, warnings, _uploads, params) {
+      const { threadIds } = params;
+      if (
+        warnings.length > 0 ||
+        !checkGmailArchiveItems(items) ||
+        !Array.isArray(threadIds) ||
+        !threadIds.every((id) => typeof id === "string")
+      )
+        return undefined;
+      const threads = distinctThreadIds(threadIds).length;
+      if (threads === 0) return undefined;
+      return {
+        title: gmailArchiveTitle(items.length),
+        summary: gmailArchiveSummary(items.length, threads),
+        body: { kind: "gmailArchive", items },
+        context: { googleSubject: site },
+        text: (card) =>
+          gmailArchiveProposalText(items.length, approvalCardReference(card)),
       };
     },
   },
@@ -260,8 +314,8 @@ export function remoteWriteTool(
     }
     if (!answer.ok) throw new Error(prepareFailureText(name, answer));
     const { site, items, warnings } = answer;
-    const built = ATLASSIAN_SITE_RE.test(site)
-      ? write.proposal(site, items, warnings, uploads)
+    const built = write.siteOk(site)
+      ? write.proposal(site, items, warnings, uploads, args)
       : undefined;
     if (!built) throw new Error(UNEXPECTED_ANSWER);
     const card = createApproval({
@@ -271,7 +325,7 @@ export function remoteWriteTool(
       ...(built.summary ? { summary: built.summary } : {}),
       sourceToolCallId: ctx.toolCallId,
       body: built.body,
-      context: { ...GATEWAY_CONTEXT },
+      context: { ...built.context, ...GATEWAY_CONTEXT },
     });
     return {
       content: [{ type: "text", text: built.text(card) }],

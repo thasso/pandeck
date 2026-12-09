@@ -97,7 +97,11 @@ export function googleFailureText(err: unknown): string {
   return "Google did not answer; try again.";
 }
 
-function googleFailure(err: unknown, signal: AbortSignal): never {
+/**
+ * Rethrows a core failure for the host: an abort or a `ToolError` as it is,
+ * anything else as its fixed text.
+ */
+export function googleFailure(err: unknown, signal: AbortSignal): never {
   if (signal.aborted) throw err;
   if (err instanceof ToolError) throw err;
   throw new ToolError(googleFailureText(err));
@@ -111,6 +115,38 @@ export interface EdgeGoogleRead {
   check(): void;
   /** The read in the call's zone; its payload gains `timeZone`. */
   run(ctx: GoogleReadContext): Promise<object>;
+}
+
+/**
+ * The edge's read context for one call as `view`'s user: the policy is
+ * fresh, so the call's request and byte budgets start here.
+ */
+export function edgeGoogleContext(
+  view: GoogleAccessView,
+  signal: AbortSignal,
+): GoogleReadContext {
+  return {
+    accessToken: view.accessToken,
+    timeZone: "UTC",
+    signal,
+    cacheKey: view.subject,
+    policy: edgeReadPolicy({ signal, describeFailure: googleFailureText }),
+  };
+}
+
+/**
+ * The areas `view` grants, once every one in `areas` is among them; the
+ * first ungranted one, in the gate's order, is refused with its text.
+ */
+export function requireGoogleAreas(
+  view: GoogleAccessView,
+  areas: readonly GatewayUiGoogleArea[],
+): ReadonlySet<GatewayUiGoogleArea> {
+  const granted = new Set(gatewayUiGoogleAreas(view.scope));
+  for (const area of GATEWAY_UI_GOOGLE_AREAS)
+    if (areas.includes(area) && !granted.has(area))
+      throw new ToolError(areaText(area));
+  return granted;
 }
 
 /** Runs one read as the calling user; see the module comment for its order. */
@@ -128,20 +164,8 @@ export async function runEdgeGoogleRead(
     googleFailure(err, ctx.signal);
   }
   const view = await ctx.credential();
-  const granted = new Set(gatewayUiGoogleAreas(view.scope));
-  for (const area of GATEWAY_UI_GOOGLE_AREAS)
-    if (read.areas.includes(area) && !granted.has(area))
-      throw new ToolError(areaText(area));
-  const base: GoogleReadContext = {
-    accessToken: view.accessToken,
-    timeZone: "UTC",
-    signal: ctx.signal,
-    cacheKey: view.subject,
-    policy: edgeReadPolicy({
-      signal: ctx.signal,
-      describeFailure: googleFailureText,
-    }),
-  };
+  const granted = requireGoogleAreas(view, read.areas);
+  const base = edgeGoogleContext(view, ctx.signal);
   try {
     const timeZone =
       requested !== undefined

@@ -26,6 +26,10 @@ import {
   ORACLE_SITE,
   oracleFetch,
 } from "../test/confluenceDownloadOracle.ts";
+import {
+  GATEWAY_DRIVE_DOWNLOAD_DESCRIPTION,
+  GATEWAY_DRIVE_DOWNLOAD_MAX_BYTES,
+} from "../googleDriveDownload.ts";
 import { pngOf } from "../test/imageHeaders.ts";
 import { encodeAtlassianCredential } from "./atlassian.ts";
 import {
@@ -310,8 +314,10 @@ test("the /mcp listing has the download in descriptor order with its /mcp descri
       "google_drive_get_file",
       "google_gmail_read",
       "google_meet_list_records",
+      "google_drive_download",
       "jira_mutate_issue",
       "confluence_mutate_page",
+      "google_gmail_archive",
     ],
   );
   const entry = tools.find(
@@ -334,6 +340,18 @@ test("the /mcp listing has the download in descriptor order with its /mcp descri
   );
   assert.ok(
     !JSON.stringify(github).includes(String(GITHUB_DOWNLOAD_MAX_BYTES)),
+  );
+  // The Drive download too (Task-1576 AC9): its /mcp description and limit,
+  // never the client's 100 MiB maximum.
+  const drive = tools.find((tool) => tool.name === "google_drive_download")!;
+  assert.notEqual(drive.description, GATEWAY_DRIVE_DOWNLOAD_DESCRIPTION);
+  assert.match(drive.description, /return its bytes in this result/);
+  assert.equal(
+    drive.inputSchema.properties.maxDownloadBytes!.description,
+    "Largest file downloaded. Defaults to 11534336 bytes, at most 11534336.",
+  );
+  assert.ok(
+    !JSON.stringify(drive).includes(String(GATEWAY_DRIVE_DOWNLOAD_MAX_BYTES)),
   );
 });
 

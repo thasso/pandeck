@@ -1,7 +1,8 @@
 /**
  * The Google read core's request layer (Task-1574): every Calendar, Drive,
  * Gmail and Meet read the local tools and the edge share goes through
- * `googleGetJson` or `googleGetText` with an explicit `GoogleReadContext`.
+ * `googleGetJson` or `googleGetText` with an explicit `GoogleReadContext`,
+ * and the edge's Drive download through `googleGetDriveBytes` (Task-1576).
  * The core holds no state of its own beyond what a module names: the caller
  * supplies the access token, the zone, the cache key and the policy.
  *
@@ -305,6 +306,76 @@ export async function googleGetText(
     ctx.policy.afterFailure(err);
     throw err;
   }
+}
+
+/** A Drive file past the download's byte limit (Task-1576 AC8b). */
+export class GoogleFileTooLargeError extends Error {
+  constructor() {
+    super("The file is larger than the download's limit.");
+  }
+}
+
+/**
+ * GETs one Drive file's bytes for the edge's download (Task-1576 AC8b):
+ * only under the Drive API base, one request of the call's budget, under the
+ * policy's redirects. The bytes count against `maxBytes`, not the call's
+ * JSON budget: a `content-length` over it is refused unread, and a body
+ * that grows past it is cancelled at the chunk that crosses it.
+ */
+export async function googleGetDriveBytes(
+  ctx: GoogleReadContext,
+  path: string,
+  maxBytes: number,
+): Promise<Uint8Array> {
+  try {
+    if (!ctx.policy.resolveUrl("drive", path).startsWith(GOOGLE_API_BASE.drive))
+      throw new GoogleReadRefusal(
+        "input",
+        "That is not a Google id the gateway can read.",
+      );
+    const res = await googleFetch(ctx, "drive", path, "*/*");
+    if (!res.ok)
+      throw new GoogleHttpError(
+        "drive",
+        res.status,
+        await ctx.policy.readErrorBody(res),
+      );
+    return await readBytes(res, maxBytes);
+  } catch (err) {
+    ctx.policy.afterFailure(err);
+    throw err;
+  }
+}
+
+async function readBytes(res: Response, maxBytes: number): Promise<Uint8Array> {
+  const length = res.headers.get("content-length")?.trim();
+  if (length && /^\d+$/.test(length) && Number(length) > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new GoogleFileTooLargeError();
+  }
+  if (!res.body) return new Uint8Array(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) throw new GoogleFileTooLargeError();
+      chunks.push(value);
+    }
+  } catch (err) {
+    reader.cancel().catch(() => {});
+    throw err;
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
 }
 
 /** One answer's limit on the edge. */

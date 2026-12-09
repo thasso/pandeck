@@ -2866,7 +2866,11 @@ const TWO_PHASE_CREDENTIAL = encodeAtlassianCredential({
   email: "me@x.test",
   token: "FAKE-P6A-TOKEN-0123456789",
 });
-const TWO_PHASE_TOOLS = ["confluence_mutate_page", "jira_mutate_issue"];
+const TWO_PHASE_TOOLS = [
+  "confluence_mutate_page",
+  "google_gmail_archive",
+  "jira_mutate_issue",
+];
 
 /** The real edge tools over a stub vault holding u1's Atlassian credential. */
 async function twoPhaseEdge() {

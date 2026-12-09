@@ -931,17 +931,30 @@ const GOOGLE_READ_NAMES = [
   "google_meet_list_records",
 ];
 
-/** The edge's five real Google reads, as the listing carries them. */
-function edgeGoogleReads() {
+/** The edge's real Google listing: the five reads, the download, the archive. */
+const GOOGLE_EDGE_NAMES = [
+  ...GOOGLE_READ_NAMES,
+  "google_drive_download",
+  "google_gmail_archive",
+];
+
+function edgeGoogleListing() {
   const listed = createEdgeTools({ log: () => {} })
     .host.list()
     .filter((t) => t.name.startsWith("google_"));
   assert.deepEqual(
     listed.map((t) => t.name),
-    GOOGLE_READ_NAMES,
+    GOOGLE_EDGE_NAMES,
   );
   return listed.map(
     (t) => JSON.parse(JSON.stringify(t)) as Record<string, unknown>,
+  );
+}
+
+/** The edge's five real Google reads, as the listing carries them. */
+function edgeGoogleReads() {
+  return edgeGoogleListing().filter(
+    (t) => t.effect === "read" && !("file" in t),
   );
 }
 
@@ -950,16 +963,11 @@ test("Google accepts the edge's five real reads as listed, and only those (Task-
   const first = reads[0]!;
   const listing = [
     ...reads,
-    // Each dropped: the archive is a write not in WRITE_TOOLS, the download
-    // carries `file` and is not in FILE_TOOLS (both Task-1576), and a read
-    // not on the closed list.
-    {
-      ...first,
-      name: "google_gmail_archive",
-      effect: "write",
-      actionKey: "google:write",
-      twoPhase: true,
-    },
+    // Each dropped: the archive declared as a read (Task-1576 admits it
+    // only as its write), the download under another limit argument
+    // (Task-1576 admits it only as its file tool), and a read not on the
+    // closed list.
+    { ...first, name: "google_gmail_archive" },
     {
       ...first,
       name: "google_drive_download",
@@ -983,6 +991,92 @@ test("Google accepts the edge's five real reads as listed, and only those (Task-
     ]),
     [],
   );
+});
+
+test("Google accepts the edge's real archive as its two-phase write, after the reads, and only so (Task-1576 AC10)", () => {
+  const listing = edgeGoogleListing();
+  const archive = listing.at(-1)!;
+  assert.deepEqual(
+    acceptRemoteTools(listing).map((t) => t.name),
+    GOOGLE_EDGE_NAMES,
+  );
+  assert.deepEqual(acceptRemoteTools([archive]), [
+    {
+      name: "google_gmail_archive",
+      effect: "write",
+      actionKey: "google:write",
+      product: "google",
+      kind: "gmailArchive",
+      twoPhase: true,
+    },
+  ]);
+  const { twoPhase: _twoPhase, ...oneCall } = archive;
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  log.mockClear();
+  for (const variant of [
+    { ...archive, actionKey: "google:read" },
+    { ...archive, effect: "read" },
+    { ...archive, actionKey: "jira:write" },
+    oneCall,
+  ])
+    assert.deepEqual(acceptRemoteTools([variant]), [], JSON.stringify(variant));
+  assert.deepEqual(
+    log.mock.calls,
+    Array.from({ length: 4 }, () => [
+      "[remote-tools] dropped 1 gateway tool(s)",
+    ]),
+  );
+});
+
+test("Google accepts the edge's real Drive download as its file tool, within the 100 MiB cap, and only so (Task-1576 AC10)", () => {
+  const download = edgeGoogleListing().find(
+    (t) => t.name === "google_drive_download",
+  )!;
+  assert.deepEqual(acceptRemoteTools([download]), [
+    {
+      name: "google_drive_download",
+      effect: "read",
+      actionKey: "google:drive_download",
+      product: "google",
+      file: {
+        limitParam: "maxDownloadBytes",
+        defaultBytes: 52_428_800,
+        maxBytes: 104_857_600,
+      },
+    },
+  ]);
+  const file = download.file as Record<string, unknown>;
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  log.mockClear();
+  const variants = [
+    { ...download, file: { ...file, limitParam: "maxBytes" } },
+    { ...download, file: { ...file, maxBytes: 104_857_601 } },
+    {
+      ...download,
+      file: { ...file, defaultBytes: 2048, maxBytes: 1024 },
+    },
+    { ...download, actionKey: "google:read" },
+    { ...download, effect: "write" },
+    { ...download, file: undefined },
+  ];
+  for (const variant of variants)
+    assert.deepEqual(acceptRemoteTools([variant]), [], JSON.stringify(variant));
+  assert.deepEqual(
+    log.mock.calls,
+    Array.from({ length: variants.length }, () => [
+      "[remote-tools] dropped 1 gateway tool(s)",
+    ]),
+  );
+  // A smaller edge cap is kept as listed.
+  const [smaller] = acceptRemoteTools([
+    { ...download, file: { ...file, defaultBytes: 1024, maxBytes: 2048 } },
+  ]);
+  assert.ok(smaller && "file" in smaller);
+  assert.deepEqual(smaller.file, {
+    limitParam: "maxDownloadBytes",
+    defaultBytes: 1024,
+    maxBytes: 2048,
+  });
 });
 
 test("Google's reads follow Settings → Google Workspace and the connection, without a new listing (Task-1575 AC1)", async () => {

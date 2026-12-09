@@ -6,7 +6,9 @@
  * A client connection never runs a write in one call (Task-1463 P6a):
  * `callForClient`, which only `clientListener.ts` uses, refuses a write tool
  * with `TWO_PHASE_ONLY` before any credential read, and the write tools run
- * there as `prepare` and `apply` (`twoPhase.ts`). `/mcp` has its own entry,
+ * there as `prepare` and `apply` (`twoPhase.ts`; Atlassian's writes and,
+ * Task-1576, Google's Gmail archive, each phase with its integration's
+ * credential). `/mcp` has its own entry,
  * `mcpCall`, which runs a write in one call. No request argument chooses the
  * path. `prepare` and `apply` never throw;
  * their log lines carry the registry's tool name, never request content.
@@ -44,13 +46,14 @@ import {
   raceAbort,
   type AtlassianToolDescriptor,
   type FileSpec,
+  type GoogleToolDescriptor,
   type ObjectSchema,
   type ToolContext,
   type ToolDescriptor,
   type TwoPhaseTool,
 } from "./descriptor.ts";
 import { githubAccessOf } from "./github.ts";
-import { googleExpiryText } from "./google.ts";
+import { googleExpiryText, type GoogleAccessView } from "./google.ts";
 import {
   atlassianCredentialFor,
   googleCredentialFor,
@@ -122,6 +125,11 @@ type ToolAnswer<F extends AnswerFile = AnswerFile> =
 
 /** Which entry runs a call: `/mcp`'s, or a client connection's (v09 U1). */
 type Route = "mcp" | "client";
+
+/** A tool that runs in two phases on a client connection, per integration. */
+type TwoPhaseDescriptor =
+  | (AtlassianToolDescriptor & { phases: TwoPhaseTool })
+  | (GoogleToolDescriptor & { phases: TwoPhaseTool<GoogleAccessView> });
 
 /** One run's answer, with a `/mcp` file answer's URI beside it. */
 interface Ran {
@@ -671,15 +679,7 @@ export function createToolHost(
               signal,
               deadlineAt,
               ...fileLimit,
-              // Logged once the view decodes, before any Google request: the
-              // expiry is the vault's refresh evidence, never a secret.
-              credential: async () => {
-                const view = await googleCredentialFor(caller, signal);
-                log(
-                  `google view ${tool.name} client ${caller.clientId} expires ${googleExpiryText(view.expiresAt)}`,
-                );
-                return view;
-              },
+              credential: googleViewFor(tool, caller, signal),
             });
           default: {
             const never: never = tool;
@@ -724,18 +724,37 @@ export function createToolHost(
     }
   };
 
+  /**
+   * A Google call's credential: the view, logged once it decodes and before
+   * any Google request. The expiry is the vault's refresh evidence, never a
+   * secret.
+   */
+  const googleViewFor =
+    (
+      tool: GoogleToolDescriptor,
+      caller: ToolCaller,
+      signal: AbortSignal,
+    ): (() => Promise<GoogleAccessView>) =>
+    async () => {
+      const view = await googleCredentialFor(caller, signal);
+      log(
+        `google view ${tool.name} client ${caller.clientId} expires ${googleExpiryText(view.expiresAt)}`,
+      );
+      return view;
+    };
+
   /** The two-phase tool named `name`, from the registry. */
-  const twoPhaseTool = (
-    name: string,
-  ): (AtlassianToolDescriptor & { phases: TwoPhaseTool }) | undefined => {
+  const twoPhaseTool = (name: string): TwoPhaseDescriptor | undefined => {
     const tool = byName.get(name);
-    return tool?.integration === "atlassian" && tool.phases
-      ? (tool as AtlassianToolDescriptor & { phases: TwoPhaseTool })
+    return (tool?.integration === "atlassian" ||
+      tool?.integration === "google") &&
+      tool.phases
+      ? (tool as TwoPhaseDescriptor)
       : undefined;
   };
 
   const runPrepare = async (
-    tool: AtlassianToolDescriptor & { phases: TwoPhaseTool },
+    tool: TwoPhaseDescriptor,
     args: unknown,
     caller: ToolCaller,
     uploads: readonly UploadEntry[] | undefined,
@@ -753,10 +772,9 @@ export function createToolHost(
       const proposal = await raceAbort(
         Promise.resolve().then(() => {
           if (signal.aborted) throw abortError();
-          return tool.phases.prepare(checked.params, {
+          const context = {
             signal,
             deadlineAt,
-            credential: () => atlassianCredentialFor(caller, signal),
             ...(uploads
               ? {
                   uploads: new Map(
@@ -764,7 +782,16 @@ export function createToolHost(
                   ),
                 }
               : {}),
-          });
+          };
+          return tool.integration === "google"
+            ? tool.phases.prepare(checked.params, {
+                ...context,
+                credential: googleViewFor(tool, caller, signal),
+              })
+            : tool.phases.prepare(checked.params, {
+                ...context,
+                credential: () => atlassianCredentialFor(caller, signal),
+              });
         }),
         signal,
       );
@@ -783,7 +810,7 @@ export function createToolHost(
   };
 
   const runApply = async (
-    tool: AtlassianToolDescriptor & { phases: TwoPhaseTool },
+    tool: TwoPhaseDescriptor,
     request: ApplyRequest,
     caller: ToolCaller,
     upload?: AttachedUpload,
@@ -803,14 +830,22 @@ export function createToolHost(
     try {
       const executing = Promise.resolve().then(() => {
         if (signal.aborted) throw abortError();
-        return tool.phases.apply(request, {
+        const context = {
           signal,
           deadlineAt,
           cancel: caller.signal ?? new AbortController().signal,
           ledger,
-          credential: () => atlassianCredentialFor(caller, signal),
           ...(upload ? { upload } : {}),
-        });
+        };
+        return tool.integration === "google"
+          ? tool.phases.apply(request, {
+              ...context,
+              credential: googleViewFor(tool, caller, signal),
+            })
+          : tool.phases.apply(request, {
+              ...context,
+              credential: () => atlassianCredentialFor(caller, signal),
+            });
       });
       // The execution hold: the tool's own promise, not the race below,
       // which a deadline settles while a request may still be running.
@@ -937,7 +972,9 @@ export function createToolHost(
         inputSchema: tool.inputSchema,
         effect: tool.effect,
         actionKey: tool.actionKey,
-        ...(tool.integration === "atlassian" && tool.phases
+        ...((tool.integration === "atlassian" ||
+          tool.integration === "google") &&
+        tool.phases
           ? { twoPhase: true as const }
           : {}),
         ...(tool.file

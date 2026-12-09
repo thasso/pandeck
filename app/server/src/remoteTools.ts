@@ -74,8 +74,9 @@ const PRODUCT_READS: Partial<Record<RemoteProduct, ReadonlySet<string>>> = {
     "github_get_actions_run",
     "github_get_actions_job_log",
   ]),
-  // The five reads (Task-1575). The Gmail archive and the Drive download
-  // stay out until their client half admits them (Task-1576).
+  // The five reads (Task-1575). The Gmail archive is a write
+  // ({@link WRITE_TOOLS}) and the Drive download a file tool
+  // ({@link FILE_TOOLS}, Task-1576), both decided before this list.
   google: new Set([
     "google_calendar_list_events",
     "google_drive_search_files",
@@ -94,9 +95,13 @@ const PRODUCT_READS: Partial<Record<RemoteProduct, ReadonlySet<string>>> = {
 const WRITE_TOOLS = {
   jira_mutate_issue: { product: "jira", kind: "jiraIssue" },
   confluence_mutate_page: { product: "confluence", kind: "confluencePage" },
+  google_gmail_archive: { product: "google", kind: "gmailArchive" },
 } as const satisfies Record<
   string,
-  { product: RemoteProduct; kind: "jiraIssue" | "confluencePage" }
+  {
+    product: RemoteProduct;
+    kind: "jiraIssue" | "confluencePage" | "gmailArchive";
+  }
 >;
 
 export type RemoteWriteName = keyof typeof WRITE_TOOLS;
@@ -105,6 +110,8 @@ export type RemoteWriteName = keyof typeof WRITE_TOOLS;
 const CONFLUENCE_FILE_MAX_BYTES = 100 * 1024 * 1024;
 /** The local `github_download_file`'s cap, 100 MiB (Task-1566 PD5). */
 const GITHUB_FILE_MAX_BYTES = 100 * 1024 * 1024;
+/** The gateway's Drive download cap, 100 MiB (Task-1576 D-CAP). */
+const GOOGLE_DRIVE_FILE_MAX_BYTES = 100 * 1024 * 1024;
 
 /**
  * The gateway file tools Pandeck offers (Task-1441 P7a, AC7 and H3), by tool
@@ -112,8 +119,9 @@ const GITHUB_FILE_MAX_BYTES = 100 * 1024 * 1024;
  * Pandeck verifies and stages. A listed entry of one of these names is
  * accepted only as this row's file tool: a `read` of the row's `actionKey`
  * whose `file` names the row's `limitParam` and stays within `hardMaxBytes`,
- * the local definition's cap. The agent-facing half of each row, the local
- * definition and its result builder, is `FILE_ADAPTERS` in
+ * the local definition's cap (the Drive download's: the gateway definition's,
+ * Task-1576 D-DEF). The agent-facing half of each row, its definition and
+ * its result builder, is `FILE_ADAPTERS` in
  * `tools/gateway/remoteFiles.ts`, keyed by the same names; this half stays
  * here, dependency-light, so admission loads nothing of the tool graph.
  */
@@ -129,6 +137,12 @@ const FILE_TOOLS = {
     actionKey: "github:read",
     limitParam: "maxBytes",
     hardMaxBytes: GITHUB_FILE_MAX_BYTES,
+  },
+  google_drive_download: {
+    product: "google",
+    actionKey: "google:drive_download",
+    limitParam: "maxDownloadBytes",
+    hardMaxBytes: GOOGLE_DRIVE_FILE_MAX_BYTES,
   },
 } as const satisfies Record<
   string,

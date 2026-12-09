@@ -44,6 +44,7 @@ import {
   runPrepare,
   type ApplyAnswer,
   type ApplyProduct,
+  type ApplyRequest,
   type PrepareProduct,
 } from "./twoPhase.ts";
 import { carriesSecret, holdsSecret } from "./upstreamText.ts";
@@ -417,7 +418,10 @@ describe("F004: a failure after the apply started keeps its records", () => {
           ...jiraMutateIssue,
           phases: {
             ...jiraMutateIssue.phases!,
-            apply: (request, ctx) => runApply(ctx, product, request),
+            // Typed: the Google two-phase member (Task-1576) leaves a
+            // spread descriptor's `phases` without a contextual type.
+            apply: (request: ApplyRequest, ctx: ApplyContext) =>
+              runApply(ctx, product, request),
           },
         },
       ],

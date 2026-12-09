@@ -28,6 +28,14 @@ import {
   runDriveGet,
   runDriveSearch,
 } from "../../googleDriveRead.ts";
+import {
+  DRIVE_DOWNLOAD_PRESENTATION_GUIDANCE,
+  type DriveDownloadPlan,
+  cleanDownloadName,
+  driveDownloadPlan,
+  resolveDriveShortcut as resolveShortcutTarget,
+  withExportExtension,
+} from "../../googleDriveDownload.ts";
 import { stageSessionArtifactFile } from "../../mcp/toolGroups/packRuntime.ts";
 import {
   GOOGLE_DRIVE_GET_FILE_DESCRIPTION,
@@ -43,13 +51,6 @@ type DownloadDriveFileParams = {
   exportMimeType?: string;
   maxDownloadBytes?: number;
   maxFiles?: number;
-};
-
-type DriveDownloadPlan = {
-  name: string;
-  mimeType: string;
-  apiPath: string;
-  declaredSize: number | null;
 };
 
 type DriveContentSink = {
@@ -73,8 +74,6 @@ type DriveFolderDownloadState = {
   activeFolderIds: Set<string>;
 };
 
-const GOOGLE_SHORTCUT_MIME = "application/vnd.google-apps.shortcut";
-
 const MIB = 1024 * 1024;
 
 const GIB = 1024 * MIB;
@@ -97,55 +96,6 @@ const DISK_CHECK_INTERVAL_BYTES = 64 * MIB;
 const PROGRESS_INTERVAL_MS = 5_000;
 
 const MAX_FOLDER_COUNT = 1_000;
-
-const EXPORT_MIME_PREFERENCES: Record<string, string[]> = {
-  "application/vnd.google-apps.document": [
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "application/pdf",
-    "text/plain",
-  ],
-  "application/vnd.google-apps.spreadsheet": [
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "application/pdf",
-    "text/csv",
-  ],
-  "application/vnd.google-apps.presentation": [
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    "application/pdf",
-  ],
-  "application/vnd.google-apps.drawing": [
-    "application/pdf",
-    "image/png",
-    "image/svg+xml",
-  ],
-  "application/vnd.google-apps.script": [
-    "application/vnd.google-apps.script+json",
-  ],
-  "application/vnd.google-apps.jam": ["application/pdf"],
-  "application/vnd.google-apps.vid": ["video/mp4"],
-};
-
-const EXPORT_EXTENSION: Record<string, string> = {
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
-    ".docx",
-  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
-  "application/vnd.openxmlformats-officedocument.presentationml.presentation":
-    ".pptx",
-  "application/vnd.google-apps.script+json": ".json",
-  "application/pdf": ".pdf",
-  "application/rtf": ".rtf",
-  "application/epub+zip": ".epub",
-  "application/zip": ".zip",
-  "text/plain": ".txt",
-  "text/csv": ".csv",
-  "text/tab-separated-values": ".tsv",
-  "text/html": ".html",
-  "text/markdown": ".md",
-  "image/png": ".png",
-  "image/jpeg": ".jpg",
-  "image/svg+xml": ".svg",
-  "video/mp4": ".mp4",
-};
 
 export const googleDriveSearchFilesTool =
   defineAgentTool<SearchDriveFilesParams>({
@@ -335,8 +285,7 @@ export const googleDriveDownloadTool = defineAgentTool<DownloadDriveFileParams>(
         artifact,
         localPath: path,
         markdownDownloadLink,
-        presentationGuidance:
-          "Give the user markdownDownloadLink. It points to the authenticated session artifact and downloads with the original file name.",
+        presentationGuidance: DRIVE_DOWNLOAD_PRESENTATION_GUIDANCE,
       };
       return {
         content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
@@ -403,18 +352,13 @@ async function listDriveFilesPage(
   );
 }
 
+/** The core's shortcut resolution with the download's context. */
 async function resolveDriveShortcut(
   file: DriveFile,
   accessToken: string,
   signal?: AbortSignal,
 ): Promise<DriveFile> {
-  if (file.mimeType !== GOOGLE_SHORTCUT_MIME) return file;
-  const targetId = file.shortcutDetails?.targetId;
-  if (!targetId)
-    throw new Error(`Drive shortcut ${file.name ?? file.id} has no target id.`);
-  const target = await getFileMetadata(targetId, accessToken, signal);
-  const name = file.name ?? target.name;
-  return { ...target, ...(name ? { name } : {}) };
+  return resolveShortcutTarget(downloadContext(accessToken, signal), file);
 }
 
 async function listFolderChildren(
@@ -527,56 +471,6 @@ async function collectDriveFolder(
     state.fileCount += 1;
   }
   state.activeFolderIds.delete(folderId);
-}
-
-function driveDownloadPlan(
-  file: DriveFile,
-  requestedMimeType?: string,
-): DriveDownloadPlan {
-  const fileId = file.id;
-  if (!fileId) throw new Error("Google Drive returned a file without an id.");
-  const encodedId = encodeURIComponent(fileId);
-  if (file.mimeType?.startsWith("application/vnd.google-apps.")) {
-    const exportMimeType = chooseExportMimeType(file, requestedMimeType);
-    return {
-      name: withExportExtension(
-        cleanDownloadName(file.name ?? fileId),
-        exportMimeType,
-      ),
-      mimeType: exportMimeType,
-      apiPath: `files/${encodedId}/export?mimeType=${encodeURIComponent(exportMimeType)}`,
-      declaredSize: null,
-    };
-  }
-  const declaredSize = Number(file.size);
-  return {
-    name: cleanDownloadName(file.name ?? fileId),
-    mimeType: file.mimeType || "application/octet-stream",
-    apiPath: `files/${encodedId}?alt=media&supportsAllDrives=true`,
-    declaredSize: Number.isFinite(declaredSize) ? declaredSize : null,
-  };
-}
-
-function chooseExportMimeType(
-  file: DriveFile,
-  requestedMimeType?: string,
-): string {
-  const available = Object.keys(file.exportLinks ?? {});
-  const requested = requestedMimeType?.trim();
-  if (requested) {
-    if (!available.includes(requested))
-      throw new Error(
-        `Google Drive cannot export ${file.name ?? file.id} as ${requested}. Available export MIME types: ${available.join(", ") || "none"}.`,
-      );
-    return requested;
-  }
-  const preferences = EXPORT_MIME_PREFERENCES[file.mimeType ?? ""] ?? [];
-  const selected = preferences.find((mimeType) => available.includes(mimeType));
-  if (selected) return selected;
-  if (available[0]) return available[0];
-  throw new Error(
-    `Google Drive does not offer an export format for ${file.name ?? file.id}.`,
-  );
 }
 
 /** Stream one Drive download into `sink`; returns the byte count. */
@@ -702,27 +596,6 @@ function formatMiB(bytes: number): string {
   return `${(bytes / MIB).toFixed(1)} MiB`;
 }
 
-function cleanDownloadName(name: string): string {
-  const cleaned = [...name]
-    .map((char) => {
-      const code = char.charCodeAt(0);
-      return char === "/" || char === "\\" || code < 32 || code === 127
-        ? "_"
-        : char;
-    })
-    .join("")
-    .trim()
-    .replace(/^\.+$/, "");
-  if (!cleaned) return "download";
-  const characters = [...cleaned];
-  if (characters.length <= 240) return cleaned;
-  const dot = cleaned.lastIndexOf(".");
-  const extension = dot > 0 ? cleaned.slice(dot) : "";
-  const extensionCharacters = [...extension];
-  if (extensionCharacters.length > 20) return characters.slice(0, 240).join("");
-  return `${characters.slice(0, 240 - extensionCharacters.length).join("")}${extension}`;
-}
-
 function uniqueSiblingName(name: string, used: Set<string>): string {
   const key = name.toLocaleLowerCase();
   if (!used.has(key)) {
@@ -740,13 +613,6 @@ function uniqueSiblingName(name: string, used: Set<string>): string {
       return candidate;
     }
   }
-}
-
-function withExportExtension(name: string, mimeType: string): string {
-  const extension = EXPORT_EXTENSION[mimeType] ?? ".bin";
-  return name.toLocaleLowerCase().endsWith(extension.toLocaleLowerCase())
-    ? name
-    : `${name}${extension}`;
 }
 
 /**

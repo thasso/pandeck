@@ -139,13 +139,44 @@ describe("the client's answer decoders", () => {
       { ...proposal, site: 1 },
       { ...proposal, items: "x" },
       { ...proposal, items: [1] },
-      { ...proposal, items: Array.from({ length: 11 }, () => ({})) },
+      { ...proposal, items: Array.from({ length: 201 }, () => ({})) },
       { ...proposal, warnings: [1] },
       { ...proposal, warnings: Array.from({ length: 11 }, () => "w") },
       { ...proposal, warnings: undefined },
       null,
     ])
       expect(() => decodePrepareAnswer({ json })).toThrow(/malformed/);
+  });
+
+  test("decodes 200 records for prepare, apply, and failure item effects", () => {
+    const items = Array.from({ length: 200 }, (_, index) => ({ index }));
+    const prepared = decodePrepareAnswer({
+      json: { ok: true, site: "google", items, warnings: [] },
+    });
+    expect(prepared.ok).toBe(true);
+    if (prepared.ok) expect(prepared.items).toHaveLength(200);
+
+    const applied = decodeApplyAnswer({
+      json: {
+        ok: true,
+        results: items.map((item) => ({ ...item, effects: "none" })),
+        effects: "none",
+      },
+    });
+    expect(applied.ok).toBe(true);
+    if (applied.ok) expect(applied.results).toHaveLength(200);
+
+    const failed = decodeApplyAnswer({
+      json: {
+        ok: false,
+        code: "timeout",
+        message: "late",
+        effects: "none",
+        itemEffects: Array.from({ length: 200 }, () => "none"),
+      },
+    });
+    expect(failed.ok).toBe(false);
+    if (!failed.ok) expect(failed.itemEffects).toHaveLength(200);
   });
 
   test("an apply answer: the records as sent, or a failure whose effects read possible unless none", () => {
@@ -195,7 +226,7 @@ describe("the client's answer decoders", () => {
       { ok: true, results: [1], effects: "none" },
       {
         ok: true,
-        results: Array.from({ length: 11 }, () => ({})),
+        results: Array.from({ length: 201 }, () => ({})),
         effects: "none",
       },
       { ok: "true", results, effects: "none" },
@@ -224,7 +255,7 @@ describe("the client's answer decoders", () => {
       decodeApplyAnswer({ json: { ...failure, results, trimmed: true } }),
     ).toEqual({ ...failure, results, trimmed: true });
     // Records that are not records are left out; the failure stays.
-    for (const bad of ["x", [1], Array.from({ length: 11 }, () => ({}))])
+    for (const bad of ["x", [1], Array.from({ length: 201 }, () => ({}))])
       expect(
         decodeApplyAnswer({
           json: { ...failure, results: bad, trimmed: true },

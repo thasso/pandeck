@@ -397,10 +397,15 @@ test("the relay lists Jira's, Confluence's, Slack's, GitHub's and Google's read 
   const client = await mcpClient(a1.url, tokens.a1);
   const { tools } = await client.listTools();
   // The downloads are listed with their `/mcp` form (Task-1441 P7b,
-  // Task-1566 github_download_file); Google's five reads (Task-1574).
-  assert.equal(tools.length, 30);
-  // Every tool but the write tools (Task-1463) is read-only.
-  const writes = new Set(["jira_mutate_issue", "confluence_mutate_page"]);
+  // Task-1566 github_download_file, Task-1576 google_drive_download);
+  // Google's five reads (Task-1574) and the Gmail archive (Task-1576).
+  assert.equal(tools.length, 32);
+  // Every tool but the write tools (Task-1463, Task-1576) is read-only.
+  const writes = new Set([
+    "jira_mutate_issue",
+    "confluence_mutate_page",
+    "google_gmail_archive",
+  ]);
   for (const tool of tools)
     assert.equal(
       tool.annotations?.readOnlyHint,
@@ -486,8 +491,10 @@ test("an SDK client lists and calls jira_get_issue through the relay, with its o
       "google_drive_get_file",
       "google_gmail_read",
       "google_meet_list_records",
+      "google_drive_download",
       "jira_mutate_issue",
       "confluence_mutate_page",
+      "google_gmail_archive",
     ],
   );
   assert.deepEqual(listed.tools[0]!.inputSchema.required, ["issue"]);
@@ -1597,6 +1604,8 @@ test("a Google record connected in a vault process reaches Google's Drive API th
 
   const { tools } = await client.listTools();
   const google5 = tools.filter((tool) => tool.name.startsWith("google_"));
+  // The five reads, the Drive download, then the archive (Task-1576), the
+  // one write.
   assert.deepEqual(
     google5.map((tool) => [tool.name, tool.annotations?.readOnlyHint]),
     [
@@ -1605,6 +1614,8 @@ test("a Google record connected in a vault process reaches Google's Drive API th
       ["google_drive_get_file", true],
       ["google_gmail_read", true],
       ["google_meet_list_records", true],
+      ["google_drive_download", true],
+      ["google_gmail_archive", false],
     ],
   );
 

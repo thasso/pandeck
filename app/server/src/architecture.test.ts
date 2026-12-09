@@ -768,7 +768,9 @@ test("only tests and the probe set the gateway's Claude token endpoint", () => {
  * The gateway write modules are leaves of the tool graph (Task-1463 P6b,
  * P6B-F1): `catalog → remoteToolGroup → remoteWrites → card leaves`, the
  * local executors reach `remoteApply` (M2), and both share only the leaves,
- * so no load order can meet a cycle.
+ * so no load order can meet a cycle. The Drive download's client staging
+ * and the local tool share only the core `googleDriveDownload.ts`
+ * (Task-1576 D-CORE).
  */
 test("the gateway write and file tools and the card leaves reach no catalog, tool group or local tool module", () => {
   const FORBIDDEN = [
@@ -776,6 +778,8 @@ test("the gateway write and file tools and the card leaves reach no catalog, too
     "tools/gateway/remoteToolGroup.ts",
     "tools/jira/jiraTools.ts",
     "tools/confluence/confluenceTools.ts",
+    "tools/google/googleGmailArchiveTools.ts",
+    "tools/google/googleDriveTools.ts",
   ];
   for (const entry of [
     "tools/gateway/remoteWrites.ts",
@@ -783,6 +787,8 @@ test("the gateway write and file tools and the card leaves reach no catalog, too
     "tools/gateway/remoteFiles.ts",
     "tools/jira/jiraProposalCard.ts",
     "tools/confluence/confluenceProposalCard.ts",
+    "gmailArchive.ts",
+    "googleDriveDownload.ts",
   ]) {
     const reach = staticReach(entry);
     assert.ok(reach.modules.length > 1, `the walk from ${entry} imports`);
@@ -798,6 +804,11 @@ test("the gateway write and file tools and the card leaves reach no catalog, too
     ),
     "the walk reaches the leaves",
   );
+  // The Gmail archive leaf (Task-1576) loads only the closed rule kit.
+  assert.deepEqual(staticReach("gmailArchive.ts").modules.toSorted(), [
+    "gmailArchive.ts",
+    "mutationCheckRules.ts",
+  ]);
   // The texts both share load nothing at all.
   assert.deepEqual(staticReach("tools/gateway/remoteWriteRules.ts").modules, [
     "tools/gateway/remoteWriteRules.ts",
@@ -817,6 +828,7 @@ test("each product's apply summary is defined exactly once", () => {
   for (const name of [
     "summarizeJiraApplication",
     "summarizeConfluenceApplication",
+    "summarizeGmailArchive",
   ]) {
     const definitions: string[] = [];
     for (const path of sourceFiles(SRC_ROOT)) {
