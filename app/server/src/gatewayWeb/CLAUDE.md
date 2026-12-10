@@ -2,9 +2,10 @@
 
 Contract: `docs/workers.md` "The gateway's sign-in and UI".
 
-- Imports only `node:`, itself, `oauth4webapi`, `@assistant/shared/gatewayUi`
-  and `webStatic.ts`; only `gatewayEdge.ts` (both edge entries) imports it, and
-  nothing else imports `oauth4webapi` (`workerBoundary.test.ts`).
+- Imports only `node:`, itself, `oauth4webapi`, `webStatic.ts` and
+  `@assistant/shared`'s `gatewayUi` and `forgejoInstance`; only `gatewayEdge.ts`
+  (both edge entries) imports it, and nothing else imports `oauth4webapi`
+  (`workerBoundary.test.ts`).
 - The user comes only from the session (integration callbacks too), the session
   only from a validated callback; never from a query, header or body. The allow
   rule runs before the registry sees an identity.

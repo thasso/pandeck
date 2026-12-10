@@ -198,9 +198,16 @@ function isRef(value: string): boolean {
   );
 }
 
-/** One segment of a file path: no controls, no `/`, never `.` or `..`. */
-const isPathSegment = (value: string): boolean =>
-  value !== "." && value !== ".." && !value.includes("/") && !hasControl(value);
+/**
+ * One decoded segment of a rest path (`{path…}`, `{branch…}`). It may hold an
+ * encoded `/` (plan v03 R3: a `download_url` keeps Forgejo's own encoding),
+ * but no control, and no empty, `.` or `..` component on either side of one.
+ */
+const isRestSegment = (value: string): boolean =>
+  !hasControl(value) &&
+  value
+    .split("/")
+    .every((part) => part !== "" && part !== "." && part !== "..");
 
 type SegmentClass = "o" | "r" | "n" | "diff" | "ref";
 type RestClass = "branch" | "path";
@@ -249,7 +256,7 @@ function pathMatches(segments: Segment[], values: string[]): boolean {
     if ("rest" in segment) {
       const rest = values.slice(i);
       if (i !== segments.length - 1 || rest.length === 0) return false;
-      if (!rest.every(isPathSegment)) return false;
+      if (!rest.every(isRestSegment)) return false;
       return segment.rest === "branch" ? isRef(rest.join("/")) : true;
     }
     if (i >= values.length || !segmentMatches(segment, values[i]!))
@@ -371,7 +378,8 @@ export interface ForgejoApiMatch {
 /**
  * The path's segments, percent-decoded one by one; undefined if unsafe: an
  * empty segment, a bad escape, or `.`/`..` after decoding. An encoded `/`
- * stays inside its segment, which only a `{ref}` takes.
+ * stays inside its segment, which only a `{ref}` or a rest segment takes; the
+ * match re-encodes each segment, so Forgejo gets the same spelling.
  */
 function decodedSegments(path: string): string[] | undefined {
   const values: string[] = [];

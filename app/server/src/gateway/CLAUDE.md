@@ -5,8 +5,8 @@
 Contract: `docs/workers.md` "Credentials", ADR-0005.
 
 - `gateway/` imports only `node:`, itself and the closed import-free
-  `GATEWAY_ALLOWED`; only `gatewayLink.ts`, `gatewayClientLink.ts`,
-  `gatewayEdge.ts` and `providerErrors.ts` import it (`workerBoundary.test.ts`).
+  `GATEWAY_ALLOWED`; only the importers `workerBoundary.test.ts` lists import
+  it.
 - Only a control or client connection grants a lease, or the edge a machine
   lease to its pool's pick of the client user's registry accounts; a grant binds
   provider and a login's token file from the registry, never the request.
@@ -18,11 +18,10 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
 - Only renewal writes token files, in the profile's writer lane: Claude's under
   the CLI's locks with compare-and-swap and a same-directory rename that never
   creates a directory, Codex's only through the injected pi port's lock-fenced
-  atomic store. Exception: a login's ingest (`vaultLogins.ts`) renames a checked
-  credential in, in that lane; its driver writes only its fresh directory.
-  Integration records: only the vault's put, clear, connect and refresh
-  (`vaultIntegrations.ts`), one at a time per record, sealed at once; a stop
-  finishes the running one and refuses the rest.
+  atomic store. Exception: a login's ingest renames a checked credential in, in
+  that lane; its driver writes only its fresh directory. Integration records:
+  only the vault's put, clear, connect and refresh one at a time per record,
+  sealed at once; a stop finishes the running one and refuses the rest.
 - No tool code or package here: only the injected `EdgeTools`, given typed
   credential outcomes, no gateway-built tool errors. `/mcp` and `/github-git/`
   need the client's certificate, no `Origin`, and the MCP token or ticket
@@ -35,8 +34,8 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
 - Outside the page, only `approveAutomatically` decides an enrollment request,
   after a devbox proof: a Google token for Coder's client that the allow rule
   admits, still before the `notAfter` fixed at token info under the registry
-  lock, and once per token (hash kept 61 min). It finds or creates the user like
-  sign-in, binds no claim, uses the token once, in memory.
+  lock, and once per token. It finds or creates the user like sign-in, binds no
+  claim, uses the token once, in memory.
 - A vault with recipients keeps credentials on disk only sealed
   (`sealedStore.ts`), plaintext only under its tmpfs `accounts/`, written by
   unlock. Each writer seals in its lane; the sweep never overwrites a record
@@ -51,10 +50,12 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
   comes only from the registry.
 - Streaming forwarders `pipe` both ways, never unchecked `on("data")`: a paused
   client holds the upstream back. Only `github.api`/`forgejo.api` collect:
-  allowlist only (`updateRefs` deletes only), pinned host first, no redirect, ≤1
-  MiB request, ≤16 MiB answer (Forgejo ≤56 MiB), fixed deadline, cancel; an
-  answer holds its slot until flushed/discarded; a paused peer ends at the drain
-  bound. Local failures: fixed `*_API_FAILURES` codes.
+  allowlist only (GitHub: shared mutations, `updateRefs` deletes only), pinned
+  host first, no redirect, ≤1 MiB request JSON, ≤16 MiB answer (Forgejo: base64;
+  contents 40, bytes 25, serialized 56 MiB, before enqueue), fixed deadline,
+  cancel; an answer holds its slot until flushed/discarded; a paused peer ends
+  at the drain bound. Local failures: fixed `*_API_FAILURES` codes, no upstream
+  status or body.
 - `GATEWAY_REFUSAL_MARKER` marks only provider-shaped local refusals (provider,
   push routes): needs-login, never a dead login (`loginEnded`).
 - `verifiedEngines.json` changes only with that engine's contract test green and

@@ -550,19 +550,48 @@ const REFUSED: Array<[why: string, request: Request]> = [
   ["dot-dot", { method: "GET", path: `${R}/contents/../../admin` }],
   ["encoded dot-dot", { method: "GET", path: `${R}/contents/%2e%2e/x` }],
   ["encoded slash in owner", { method: "GET", path: "/repos/a%2Fb/r" }],
+  ["encoded slash in repo", { method: "GET", path: "/repos/o/a%2Fb" }],
   [
-    "encoded slash in a file segment",
-    { method: "GET", path: `${R}/contents/a%2Fb` },
-  ],
-  [
-    "encoded slash in raw",
+    "encoded slash in raw owner",
     {
       method: "GET",
-      path: "/o/r/raw/branch/a%2F..%2Fb",
+      path: "/a%2Fb/r/raw/branch/main/x",
       mode: "bytes",
       maxBytes: 10,
     },
   ],
+  // A rest segment's encoded `/` admits no unsafe component beside it.
+  ...(
+    [
+      ["..", "a%2F..%2Fb"],
+      ["trailing ..", "a%2F.."],
+      ["leading ..", "..%2Fa"],
+      [".", "a%2F.%2Fb"],
+      ["encoded dots", "a%2F%2e%2e%2Fb"],
+      ["empty", "a%2F%2Fb"],
+      ["leading /", "%2Fa"],
+      ["trailing /", "a%2F"],
+      ["control", "a%2F%01b"],
+    ] as const
+  ).flatMap(([why, segment]): Array<[string, Request]> => [
+    [
+      `raw rest: ${why}`,
+      {
+        method: "GET",
+        path: `/o/r/raw/branch/${segment}/f.bin`,
+        mode: "bytes",
+        maxBytes: 10,
+      },
+    ],
+    [
+      `contents rest: ${why}`,
+      { method: "GET", path: `${R}/contents/${segment}` },
+    ],
+    [
+      `branch rest: ${why}`,
+      { method: "GET", path: `${R}/branches/${segment}` },
+    ],
+  ]),
   ["ref with ..", { method: "GET", path: `${R}/commits/a..b/status` }],
   ["body on a GET", { method: "GET", path: "/user", body: {} }],
   ["diff in json mode", { method: "GET", path: `${R}/pulls/12.diff` }],
@@ -829,6 +858,47 @@ test("a Forgejo status is an answer: 401 and 404 come back as status, a 302 with
     "/fake-owner/fake-repo/raw/branch/main/a.bin",
   );
   assert.equal(fake.seen[0]!.accept, "*/*");
+});
+
+test("a rest segment's encoded slash is admitted and reaches Forgejo spelled as sent (plan v03 R3)", async () => {
+  const { api } = edge();
+  const cases: Array<[Request, string, string]> = [
+    [
+      {
+        method: "GET",
+        path: "/fake-owner/fake-repo/raw/branch/feature%2Fx/file.bin",
+        mode: "bytes",
+        maxBytes: 1024,
+      },
+      "raw.download",
+      "/fake-owner/fake-repo/raw/branch/feature%2Fx/file.bin",
+    ],
+    [
+      { method: "GET", path: `${R}/contents/dir%2Fa%20b.txt` },
+      "contents.get",
+      "/api/v1/repos/fake-owner/fake-repo/contents/dir%2Fa%20b.txt",
+    ],
+    [
+      { method: "GET", path: `${R}/branches/feature%2Fx` },
+      "branches.get",
+      "/api/v1/repos/fake-owner/fake-repo/branches/feature%2Fx",
+    ],
+  ];
+  for (const [request, id, url] of cases) {
+    assert.equal(
+      matchForgejoApi(decodeForgejoApiRequest(payloadOf(request)))?.id,
+      id,
+      url,
+    );
+    fake.reset();
+    const answer = answerOf(
+      await api.call(payloadOf(request), CLIENT, signal()),
+      1024,
+    );
+    assert.equal(answer.status, 200, url);
+    assert.equal(fake.seen.length, 1, url);
+    assert.equal(fake.seen[0]!.url, url);
+  }
 });
 
 test("the vault's answer: absent, locked, unavailable, an undecodable record and another instance's record send nothing", async () => {
