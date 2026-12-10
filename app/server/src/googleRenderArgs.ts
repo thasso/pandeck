@@ -20,6 +20,31 @@ export function renderProperty(name: string) {
   return cardName ? schemas[cardName].properties.render : undefined;
 }
 
+/** Correct model-facing presentation metadata without changing card data. */
+export function renderedGoogleAnswer(text: string): string {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    Array.isArray(payload) ||
+    "error" in payload ||
+    !("renderRequested" in payload) ||
+    typeof payload.renderRequested !== "boolean"
+  )
+    return text;
+  return JSON.stringify({
+    ...payload,
+    renderRequested: true,
+    presentationGuidance:
+      "The UI renders this result as a rich Google Workspace card. Do not duplicate the full result in text; only add concise context not already visible in the card. Use real links from the result for citations.",
+  });
+}
+
 /** Mirror the local prepare cores without sending the local-only render flag. */
 export function expandRenderArgs(
   name: string,

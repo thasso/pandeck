@@ -5,8 +5,8 @@
 - Helper runs go through `runOneShot` (`harnesses/oneShot.ts`) and are no-tool
   by default: a helper may receive only an explicit bounded allowlist, never a
   persona's whole toolset.
-- Rich web cards parse a JSON payload out of the tool's TEXT output, so keep
-  result text byte-stable unless the web renderer changes with it.
+- Cards parse tool TEXT as JSON: keep bytes unless the renderer changes. Gateway
+  Google render may normalize presentation metadata, not card data.
 - Failure THROWS — never encode an error in the result content. Exception: a
   tool of independent rows reports each row's failure in its result, throwing
   only for bad top-level input or when every row failed; its row schema is

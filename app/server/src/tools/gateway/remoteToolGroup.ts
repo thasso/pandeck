@@ -13,9 +13,14 @@
  * gateway's `tool_error` and `invalid_params` texts reach the agent; every
  * other failure is fixed text (`remoteReadRules.ts`). A byte stream on a
  * read's answer is refused as an unexpected file: nothing is kept.
- * Google cards add local render syntax, expanded to the edge's detail flags.
+ * Google cards add local render syntax, expanded to the edge's detail flags,
+ * and correct presentation metadata so the model knows the UI renders a card.
  */
-import { expandRenderArgs, renderProperty } from "../../googleRenderArgs.ts";
+import {
+  expandRenderArgs,
+  renderedGoogleAnswer,
+  renderProperty,
+} from "../../googleRenderArgs.ts";
 import type { AgentTool } from "../../mcp/tool.ts";
 import {
   RemoteToolRefusal,
@@ -87,7 +92,11 @@ function remoteTool(descriptor: RemoteReadDescriptor): RemoteReadAgentTool {
         throw new Error(UNREACHABLE);
       }
       if (!answer.ok) throw new Error(failureText(name, answer));
-      return { content: [{ type: "text", text: answer.text }] };
+      const text =
+        render !== undefined && params.render === true
+          ? renderedGoogleAnswer(answer.text)
+          : answer.text;
+      return { content: [{ type: "text", text }] };
     },
   };
 }

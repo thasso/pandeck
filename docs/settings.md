@@ -390,18 +390,20 @@ Google tools are the gateway's `gateway-google` group, run with the Google
 account the user connected with "Connect Google" on the gateway's page.
 Calendar, Meet, Drive get and Gmail accept optional `render` for the local
 cards; Pandeck strips it and expands Calendar/Meet detail flags before the
-gateway call. Gmail search uses compact rows without per-message summaries, an
-accepted client-mode exception documented in `docs/workers.md`.
-`GoogleSettings.credentialStore` is then `"gateway"` (otherwise `"local"`), and
-Settings → Google Workspace shows a client-mode panel: the "Use Google
-Workspace" toggle, usable without a local token, with no local sign-in, account,
-connection badge or status, and a line saying the connection shows on the
-gateway's page. Opening the panel runs no connection test. The connection test
-calls no Google API and uses no local token: it answers "Google is disabled."
-while off and, while on, "Google tools are on. They run on your credential
-gateway; this machine does not check the Google connection." The Drive and Gmail
-preview routes (`/api/google/drive/file/<id>/preview`,
-`/api/google/gmail/thread/<id>/preview`, `googlePreviewHttp.ts`) answer HTTP 409
+gateway call. Rendered JSON replies carry local card presentation guidance so
+agents know not to repeat the full result beneath the card. Gmail search uses
+compact rows without per-message summaries, an accepted client-mode exception
+documented in `docs/workers.md`. `GoogleSettings.credentialStore` is then
+`"gateway"` (otherwise `"local"`), and Settings → Google Workspace shows a
+client-mode panel: the "Use Google Workspace" toggle, usable without a local
+token, with no local sign-in, account, connection badge or status, and a line
+saying the connection shows on the gateway's page. Opening the panel runs no
+connection test. The connection test calls no Google API and uses no local
+token: it answers "Google is disabled." while off and, while on, "Google tools
+are on. They run on your credential gateway; this machine does not check the
+Google connection." The Drive and Gmail preview routes
+(`/api/google/drive/file/<id>/preview`, `/api/google/gmail/thread/<id>/preview`,
+`googlePreviewHttp.ts`) answer HTTP 409
 `{"error":"Google previews are not available in client mode."}` until Task-1577
 routes them through the gateway. A local Google token stays stored and unread by
 the agent tools; the local OAuth routes are unchanged, so a settings card or

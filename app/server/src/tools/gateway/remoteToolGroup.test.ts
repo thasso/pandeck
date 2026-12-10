@@ -331,7 +331,7 @@ test("a GitHub read follows the GitHub toggle, not Jira's, with its own disabled
   }
 });
 
-test("Google card schemas and calls adapt render without changing edge text", async () => {
+test("Google card schemas and calls adapt render without changing unmarked text", async () => {
   const listings = GOOGLE_EDGE_READS.map((edge) =>
     listed({
       name: edge.name,
@@ -341,7 +341,7 @@ test("Google card schemas and calls adapt render without changing edge text", as
   );
   applyListing(acceptRemoteTools([listed(), ...listings]));
   updateGoogleSettings({ enabled: true });
-  const text = ' {"timeZone":"UTC","renderRequested":false}\n';
+  const text = ' {"timeZone":"UTC"}\n';
   answer = () => Promise.resolve({ ok: true, text });
   seedStaleGoogleCredential();
   try {
@@ -420,6 +420,92 @@ test("Google card schemas and calls adapt render without changing edge text", as
     assert.deepEqual(calls.at(-1)!.args, { render: true });
   } finally {
     clearGoogleCredential();
+  }
+});
+
+test("rendered Google answers correct guidance, preserve payload, and never turn errors into success (F001)", async () => {
+  updateGoogleSettings({ enabled: true });
+  const guidance =
+    "The UI renders this result as a rich Google Workspace card. Do not duplicate the full result in text; only add concise context not already visible in the card. Use real links from the result for citations.";
+  for (const nativeRender of [false, true]) {
+    for (const edge of GOOGLE_EDGE_READS.filter((edge) =>
+      renderProperty(edge.name),
+    )) {
+      applyListing(
+        acceptRemoteTools([
+          listed({
+            name: edge.name,
+            actionKey: `google:${edge.name.slice(7)}`,
+            inputSchema: nativeRender
+              ? {
+                  ...edge.inputSchema,
+                  properties: {
+                    ...edge.inputSchema.properties,
+                    render: { type: "boolean" },
+                  },
+                }
+              : edge.inputSchema,
+          }),
+        ]),
+      );
+      const tool = remoteToolsFor("google").find((t) => t.name === edge.name)!;
+      for (const mode of edge.name === "google_gmail_read"
+        ? ["search", "thread", "message"]
+        : [undefined]) {
+        const payload = {
+          mode,
+          timeZone: "UTC",
+          renderRequested: false,
+          presentationGuidance: "Compact results are returned by default.",
+          events: [{ title: "Fixture", nested: { retained: true } }],
+          records: [],
+          file: { id: "file-1" },
+          text: "Document body",
+          threads: [{ id: "thread-1", labels: ["STARRED"] }],
+          messages: [{ id: "message-1" }],
+        };
+        const text = ` ${JSON.stringify(payload)}\n`;
+        answer = () => Promise.resolve({ ok: true, text });
+        const result = await tool.execute({ render: true, mode }, ctx());
+        assert.deepEqual(
+          result.content.map((block) =>
+            block.type === "text" ? JSON.parse(block.text) : null,
+          ),
+          [
+            {
+              ...JSON.parse(text),
+              renderRequested: true,
+              presentationGuidance: guidance,
+            },
+          ],
+        );
+        for (const render of [undefined, false]) {
+          assert.deepEqual(await tool.execute({ render, mode }, ctx()), {
+            content: [{ type: "text", text }],
+          });
+        }
+      }
+      for (const text of [
+        "SDK overflow: result saved to file",
+        "null",
+        "[]",
+        '"text"',
+        '{"error":"fixture refusal"}',
+        '{"error":"fixture refusal","renderRequested":false}',
+      ]) {
+        answer = () => Promise.resolve({ ok: true, text });
+        assert.deepEqual(await tool.execute({ render: true }, ctx()), {
+          content: [{ type: "text", text }],
+        });
+      }
+      for (const code of ["tool_error", "invalid_params"] as const) {
+        answer = () =>
+          Promise.resolve({ ok: false, code, message: "Fixture refusal" });
+        await assert.rejects(tool.execute({ render: true }, ctx()), {
+          message: "Fixture refusal",
+        });
+      }
+    }
   }
 });
 

@@ -2405,33 +2405,38 @@ path above.
   Calendar matches and artifacts. Both default to full detail while preserving
   an explicit `detailLevel`. Drive get and Gmail only strip the flag. If the
   edge schema itself declares `render`, Pandeck leaves schema and args
-  unchanged. Answer text is unchanged. Gmail search is an accepted client-mode
-  exception: its compact rows retain label icons but omit per-message summaries
-  from the payload. Drive and Gmail row-expansion previews still answer 409
-  until Task-1577 routes them through the gateway. In client mode `github-ci`
-  keeps only `github_watch_pull_request_checks` and `github_get_ref_checks`,
-  which run here, on `github.api` for a covered repository ("GitHub API
-  forwarding"); `github_list_notifications` is not offered (D3).
-  `gateway-github` also holds the file tool `github_download_file` (below); in
-  server mode its local twin sits in `github-code`. A private repository outside
-  the GitHub App's selection is reached by these tools only through the user's
-  personal access token on the gateway ("Tools on the edge", Task-1566); git for
-  it goes through the edge's git route with that token (Task-1567, "Git route:
-  credential"). A connect, a lost connection and a product's toggle reach live
-  sessions as `tools/list_changed` and pi's gate command. The read tools are
-  `sideEffects: "none"`, so Plan keeps them, and a remote name equal to another
-  tool of the persona is left out. Before every call the tool checks the
-  connection, its product's toggle and that the latest listing still offers it,
-  with no gateway call otherwise; then `tools.call` goes out on the link's
-  connection, bounded at 40 s by a cancel (the request stays until the edge
-  answers or the connection ends; that late answer is dropped), except
-  `google_calendar_list_events` and `google_meet_list_records`, bounded at 130 s
-  to outlast the edge's 120 s Calendar and Meet deadlines. Both bounds preserve
-  caller cancellation and drop late answers. Only the edge's `tool_error` and
-  `invalid_params` texts reach the agent; every other failure is Pandeck's fixed
-  text. A pi open (new, existing, fork or staged replacement) waits up to 10 s
-  for the boot's first listing and is otherwise refused with the
-  gateway-unavailable text, so its up-front tool registration holds the
+  unchanged. For successful rendered reads with a JSON object and boolean
+  `renderRequested`, Pandeck sets `renderRequested: true` and replaces
+  `presentationGuidance` with local card guidance telling the agent not to
+  repeat the full result in text. All other payload fields are preserved. This
+  also applies when the edge declares `render`. Errors, non-JSON answers,
+  unmarked payloads and non-rendered calls stay unchanged. Gmail search is an
+  accepted client-mode exception: its compact rows retain label icons but omit
+  per-message summaries from the payload. Drive and Gmail row-expansion previews
+  still answer 409 until Task-1577 routes them through the gateway. In client
+  mode `github-ci` keeps only `github_watch_pull_request_checks` and
+  `github_get_ref_checks`, which run here, on `github.api` for a covered
+  repository ("GitHub API forwarding"); `github_list_notifications` is not
+  offered (D3). `gateway-github` also holds the file tool `github_download_file`
+  (below); in server mode its local twin sits in `github-code`. A private
+  repository outside the GitHub App's selection is reached by these tools only
+  through the user's personal access token on the gateway ("Tools on the edge",
+  Task-1566); git for it goes through the edge's git route with that token
+  (Task-1567, "Git route: credential"). A connect, a lost connection and a
+  product's toggle reach live sessions as `tools/list_changed` and pi's gate
+  command. The read tools are `sideEffects: "none"`, so Plan keeps them, and a
+  remote name equal to another tool of the persona is left out. Before every
+  call the tool checks the connection, its product's toggle and that the latest
+  listing still offers it, with no gateway call otherwise; then `tools.call`
+  goes out on the link's connection, bounded at 40 s by a cancel (the request
+  stays until the edge answers or the connection ends; that late answer is
+  dropped), except `google_calendar_list_events` and `google_meet_list_records`,
+  bounded at 130 s to outlast the edge's 120 s Calendar and Meet deadlines. Both
+  bounds preserve caller cancellation and drop late answers. Only the edge's
+  `tool_error` and `invalid_params` texts reach the agent; every other failure
+  is Pandeck's fixed text. A pi open (new, existing, fork or staged replacement)
+  waits up to 10 s for the boot's first listing and is otherwise refused with
+  the gateway-unavailable text, so its up-front tool registration holds the
   gateway's tools.
 - **Gateway writes** (Task-1463 P6b, `WRITE_TOOLS` in `remoteTools.ts`,
   `tools/gateway/remoteWrites.ts`, `tools/gateway/remoteApply.ts`).
