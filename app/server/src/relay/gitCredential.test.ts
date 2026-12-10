@@ -189,7 +189,7 @@ test("ok: exactly the three lines, the expiry in whole seconds, nothing on stder
   });
 });
 
-test("the request: hello as git-credential at 1.7, then exactly {host, path, access: read} with no stream", async () => {
+test("the request: hello as git-credential at 1.8, then exactly {host, path, access: read} with no stream", async () => {
   const edge = await fakeEdge(() => okAnswer());
   await helper(edge.path);
   assert.equal(edge.hellos.length, 1);
