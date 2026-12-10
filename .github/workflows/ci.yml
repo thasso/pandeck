@@ -206,6 +206,9 @@ jobs:
             .#checks.x86_64-linux.personal-assistant-gateway-unit \
             .#checks.x86_64-linux.personal-assistant-gateway-off \
             .#checks.x86_64-linux.personal-assistant-preview-ports \
+            .#checks.x86_64-linux.personal-assistant-own-gateway-units \
+            .#checks.x86_64-linux.personal-assistant-own-gateway-off \
+            .#checks.x86_64-linux.personal-assistant-own-gateway-scripts \
             --print-build-logs
 
       - name: Record the package's NAR hash

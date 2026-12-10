@@ -105,28 +105,32 @@ both spawn once per renewal (`codexRenewMain.ts`); `claude-login.js` and
 (`claudeLoginMain.ts`, `codexLoginMain.ts`; ADR-0005 "The login children"); and
 `gateway-admin.js` and `relay.js` for client mode. Only `codex-renew.js` and
 `codex-login.js` load pi. `gateway-edge.js`, `vault.js`, `gateway-admin.js` and
-`relay.js` have no wrapper; the YubiKey helper `pivHelper.py` sits beside
-`vault.js` and `gateway-admin.js`, which resolve it next to themselves. The
-gateway reads only its environment: `DATA_DIR` (state in `DATA_DIR/gateway/`),
-`ASSISTANT_GATEWAY_PORT` (8788) and `ASSISTANT_GATEWAY_SOCKET` (the control
-socket, `DATA_DIR/gateway/control.sock` by default). The optional
-`ASSISTANT_GATEWAY_CLIENTS` holds the client listener's options as JSON; client
-mode belongs to the IDB pilot and the self-hosted default leaves this unset,
-with no client listener. With `ASSISTANT_GATEWAY_CLIENTS` set, the packaged
-entry runs client mode without logins. It supplies no login drivers, preserving
-its closed, pi-free import boundary; packaged logins run on `vault.js`, and a
-single-process client gateway with logins remains the development entry
-`gatewayDevMain.ts` (`pnpm --filter @assistant/server gateway:dev`). SIGTERM
-stops it: it closes the control socket, refuses new model requests and lets open
-streams finish for up to two minutes. In development,
-`pnpm --filter ./app/server gateway` runs the same entry. The NixOS module runs
-it as its own unit, on by default ("Credential gateway unit"). With
-`ASSISTANT_GATEWAY=1`, setting `ASSISTANT_GATEWAY_SOCKET` makes the server dial
-that process and reconnect with backoff; without it the in-process boot stays
-one-shot. Outside the module both modes stay off unless explicitly enabled.
-After 10 seconds without a ready socket connection the app shows "Credential
-gateway not running"; a refused or incompatible control handshake shows
-"Credential gateway incompatible". The server logs the existing explanations:
+`relay.js` have their own wrappers, `$out/bin/pandeck-gateway-edge`,
+`pandeck-vault`, `pandeck-gateway-admin` and `pandeck-relay`, with the same
+environment as `pandeck-gateway`; the install check runs each without arguments
+and expects its entry's usage and exit 2. The YubiKey helper `pivHelper.py` sits
+beside `vault.js` and `gateway-admin.js`, which resolve it next to themselves.
+The gateway reads only its environment: `DATA_DIR` (state in
+`DATA_DIR/gateway/`), `ASSISTANT_GATEWAY_PORT` (8788) and
+`ASSISTANT_GATEWAY_SOCKET` (the control socket, `DATA_DIR/gateway/control.sock`
+by default). The optional `ASSISTANT_GATEWAY_CLIENTS` holds the client
+listener's options as JSON; client mode belongs to the IDB pilot and the
+self-hosted default leaves this unset, with no client listener. With
+`ASSISTANT_GATEWAY_CLIENTS` set, the packaged entry runs client mode without
+logins. It supplies no login drivers, preserving its closed, pi-free import
+boundary; packaged logins run on `vault.js`, and a single-process client gateway
+with logins remains the development entry `gatewayDevMain.ts`
+(`pnpm --filter @assistant/server gateway:dev`). SIGTERM stops it: it closes the
+control socket, refuses new model requests and lets open streams finish for up
+to two minutes. In development, `pnpm --filter ./app/server gateway` runs the
+same entry. The NixOS module runs it as its own unit, on by default ("Credential
+gateway unit"). With `ASSISTANT_GATEWAY=1`, setting `ASSISTANT_GATEWAY_SOCKET`
+makes the server dial that process and reconnect with backoff; without it the
+in-process boot stays one-shot. Outside the module both modes stay off unless
+explicitly enabled. After 10 seconds without a ready socket connection the app
+shows "Credential gateway not running"; a refused or incompatible control
+handshake shows "Credential gateway incompatible". The server logs the existing
+explanations:
 
 - "Pandeck's credential gateway isn't reachable, so this session can't start a
   model request. It restarts automatically; try again shortly."
@@ -1263,6 +1267,136 @@ gateway that is gone. Restart each one with
 `sudo pa-pr deploy <n>`. Token files keep their format, so both directions read
 them. Switch-off rollback and the CLI-compatible credential locks remain until
 slice 5's encrypted store.
+
+## Own gateway units
+
+A plain NixOS host can run its own client-mode gateway: the packaged edge and
+vault (`docs/workers.md` "Client mode", "Remote vault") under a dedicated system
+user, apart from the service user. It is off by default
+(`services.personal-assistant.ownGateway.enable`). Off, the module renders
+exactly what it renders without it. On, the production server, the local gateway
+unit and the previews are unchanged: pointing a Pandeck at this gateway as a
+client is a separate step (enrollment and the relay, Task-1613).
+
+**User and state.** The units run as `ownGateway.user`/`group`
+(`pandeck-gateway`) with the fixed `uid` and `gid` you set, which are required.
+The vault's `accounts/` tmpfs is owned by those ids. State lives under
+`ownGateway.stateDir` (`/var/lib/pandeck-gateway`, root's, 0755): `edge/`,
+`vault/` and `seal/` are 0700 and the gateway user's. `ui-tls/` is 0755, so a
+reverse proxy can read its certificate. The service user cannot read any of it.
+
+**Units.** Everything binds to 127.0.0.1.
+
+- `pandeck-gateway-setup`, a oneshot that stays active. It makes the software
+  seal key `vault.recipientKeyFile` (`seal/recipient-key.pem`, P-256, 0600) if
+  it is absent, and never replaces it. It adds the key as the vault's `software`
+  recipient. It pairs the vault and the edge (`vault-init`, `vault-pair`,
+  `vault-init --edge-cert`). With the page on and no `ui.certFile`, it makes a
+  self-signed pair for `localhost`/`127.0.0.1` in `ui-tls/` once. Every step
+  reuses what exists, and it prints no key.
+- `pandeck-vault`: `pandeck-vault --state-dir <stateDir>/vault` on `vault.port`
+  (8794). It has a private tmpfs over `vault/accounts` (`TemporaryFileSystem=`),
+  its control socket in `/run/pandeck-vault` (0700) and
+  `KillMode=control-group`.
+- `pandeck-gateway-edge`: `pandeck-gateway-edge --state-dir <stateDir>/edge`
+  with fixed `edge.port` (8789), `edge.modelPort` (8790), `edge.clientPort`
+  (8791) and `edge.enrollPort` (8792), because enrollment tells clients those
+  ports. It reaches the vault over the pinned link and stops with
+  `KillMode=mixed`.
+
+Vault and edge both require setup and start after it, and the edge wants the
+vault and starts after it. Both are wanted by `multi-user.target`, so boot and
+the activation that enables the option start all three. Both restart on failure
+after 2 seconds, give up after five starts in five minutes and are killed 3
+minutes after a stop. Both run with `UMask=0077`, `ProtectHome`,
+`NoNewPrivileges` and `PrivateTmp`.
+
+**Only the operator restarts them.** All three units have
+`restartIfChanged = false`. The whole `Requires=` chain needs it, because NixOS
+stops a unit whose required unit it stops. A deploy therefore never stops or
+restarts any of them, and model streams and page sessions survive it. Apply a
+release or a changed vault or edge definition with
+`sudo systemctl restart pandeck-vault` or `pandeck-gateway-edge`. A changed
+setup input such as the TLS directory takes
+`sudo systemctl restart pandeck-gateway-setup`, which by `Requires=` also
+restarts the vault and the edge. A deploy never reruns setup, which is safe
+because nothing in it depends on the package version.
+
+`vault.recipientKeyFile` is immutable after first setup. Setup refuses a
+conflicting persisted software recipient path or a missing/changed registered
+key before adding recipients or making a replacement key. Moving the same key is
+not supported by setup, and adding a fresh key does not reseal existing records.
+Keep the original key, path and configuration. If setup refuses after a path
+change, restore the original configuration and key at its registered path before
+restarting. Key relocation or rotation requires a separately reviewed manual
+relocation/rotation/reseal procedure; this module provides none. Do not delete
+the old key or edit recipient metadata to bypass the refusal. Changing
+`stateDir` also changes the default key path; it is not a data migration.
+
+`stateDir` and file paths must be absolute and use only letters, digits, dot,
+underscore, slash and hyphen. Whitespace, systemd specifiers and other field
+syntax are refused at evaluation.
+
+**Automatic unlock.** A sealed vault starts locked. After each vault start
+(`ExecStartPost`) a helper waits up to 30 seconds for the control socket, then
+lists the recipients. It unlocks only when the listing succeeds and holds at
+least one row, every row a well-formed `software` row. A `piv` (YubiKey)
+recipient leaves the vault locked for `gateway-admin unlock` by hand. A missing
+socket, a failed or empty listing, or any unexpected row is a failure that does
+not unlock, and the unit restarts. The listing and the unlock are separate
+reads, so change recipients only while the vault is unlocked, never during a
+vault (re)start. The software seal protects against other OS users and against a
+copy of the state directory without the key. It does not protect against root.
+
+**Back up the seal key.** Copy `seal/recipient-key.pem` as root after the first
+start. Without it every sealed record is lost: accounts need a new login and
+integrations a reconnect.
+
+**The page** (`ui.enable`). The edge gets `--ui-config` with a config rendered
+from options: `ui.port` (8793), `ui.publicOrigin` (canonical
+`https://lowercase-host[:port]`, with no path, query, userinfo or fragment; omit
+`:443`, and use no leading zeros in ports or IPv4 addresses), the certificate
+pair (`ui.certFile`/`ui.keyFile`, or the generated one),
+`ui.oidc.{issuer,clientId}` (Google by default), the allow rule
+(`ui.allow.{emails,emailDomains,claims}`, at least one email or domain; the
+first admitted sign-in creates its user), `ui.githubPersonalTokens` and an
+optional `ui.atlassian.{site,emailFromSignIn}`. With `google.clientId` the page
+offers "Connect Google", and the vault gets `--integrations-config` with that
+client. The client secret stays with the vault. Put the page behind a reverse
+proxy on the same host that trusts `ui-tls/cert.pem` with server name
+`localhost`. Add `<origin>/auth/callback` and, for Google,
+`<origin>/auth/google/callback` to the OAuth client's redirect URIs.
+
+**Secrets.** `ui.oidc.clientSecretFile` and `google.clientSecretFile` are
+absolute runtime paths outside the Nix store, such as a root-owned 0600 file
+from the host's secret manager. They are strings, never Nix paths, so they are
+not copied into the store. Each reaches only its unit, through
+`LoadCredential=`. At each start an `ExecStartPre` helper reads the credential
+and writes the page config (`/run/pandeck-gateway-edge/ui.json`) or the vault's
+`/run/pandeck-vault/integrations.json` as a 0600 file from a secret-free store
+base. A missing or empty credential fails the start and leaves no file. No
+helper prints a secret.
+
+**Guards.** Evaluation refuses, with messages starting
+`services.personal-assistant.ownGateway:`, any of these: `uid` or `gid` unset; a
+port of 0 or a duplicate among the six; a port equal to `port` or
+`gateway.port`, or at or above `prDeployments.portBase` with previews on; a page
+whose origin is not `https://host[:port]`, or that lacks the OIDC client id, its
+secret file or an allow rule; only one of `ui.certFile` and `ui.keyFile`; a
+`google.clientId` without a secret file or the reverse; and any secret file
+(`vault.recipientKeyFile`, `ui.keyFile`, both client secrets) that is relative
+or under the store.
+
+**Admin.** `pandeck-gateway-admin` is on the system path. Run it as the gateway
+user with that state, for example
+`sudo -u pandeck-gateway pandeck-gateway-admin --state-dir /var/lib/pandeck-gateway/vault vault-recipient list`.
+Check the units with `systemctl status pandeck-vault pandeck-gateway-edge` and
+`journalctl -u pandeck-vault -u pandeck-gateway-edge`. A healthy start logs
+`unlocked: …` from the vault's unlock and `vault link up` from the edge.
+
+**Rollback.** Set `ownGateway.enable = false` and deploy. That removes the
+units, the user and the tmpfiles rules. `/var/lib/pandeck-gateway` stays, seal
+key included.
 
 ## Host tools
 
