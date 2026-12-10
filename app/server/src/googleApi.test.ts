@@ -36,6 +36,20 @@ const edge = (): GoogleReadPolicy =>
     describeFailure: () => "fixed",
   });
 
+test("attachment preflight preserves hard answer, call and request bounds", async () => {
+  const policy = edge();
+  assert.equal(policy.attachmentFits(1024), true);
+  assert.equal(policy.attachmentFits(13 * 1024 * 1024), false);
+  assert.equal(policy.attachmentFits(null), true);
+  for (let i = 0; i < 3; i++)
+    await policy.readBody(new Response("x".repeat(16 * 1024 * 1024 - 1024)));
+  assert.equal(policy.attachmentFits(1024), false);
+  const requests = edge();
+  for (let i = 0; i < 200; i++) requests.beforeRequest(undefined);
+  assert.equal(requests.attachmentFits(1), false);
+  assert.equal(LOCAL_POLICY.attachmentFits(10 * 1024 ** 3), true);
+});
+
 const ctxOf = (policy: GoogleReadPolicy): GoogleReadContext => ({
   accessToken: "fake-token",
   timeZone: "UTC",

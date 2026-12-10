@@ -266,6 +266,8 @@ interface ToolDescriptorBase {
    * only with `file.mcp` (P7b).
    */
   file?: FileSpec;
+  /** Client-link only: neither listed nor runnable on `/mcp`, unlike file.mcp's opt-in. */
+  clientOnly?: true;
 }
 
 /** A tool run with the user's Atlassian credential. */

@@ -718,6 +718,21 @@ async function appendReadableAttachmentText(
       !isReadableAttachment(attachment.filename, attachment.mimeType)
     )
       continue;
+    if (!ctx.policy.attachmentFits(attachment.size)) {
+      const note = `Attachment: ${attachment.filename} (not read through the gateway: too large)`;
+      const separatorChars = blocks.length || message.text ? 7 : 0;
+      const block = note.slice(
+        0,
+        Math.max(0, budget.remaining - separatorChars),
+      );
+      budget.remaining = Math.max(
+        0,
+        budget.remaining - separatorChars - block.length,
+      );
+      if (block) blocks.push(block);
+      attachmentTruncated = true;
+      continue;
+    }
     const response = await getMessageAttachment(
       raw.id,
       attachment.attachmentId,
@@ -746,7 +761,10 @@ async function appendReadableAttachmentText(
     );
     blocks.push(`${header}\n${body}`);
   }
-  if (!blocks.length) return;
+  if (!blocks.length) {
+    message.truncated ||= attachmentTruncated;
+    return;
+  }
   const appended = `${message.text ? `${message.text}\n\n---\n\n` : ""}${blocks.join("\n\n---\n\n")}`;
   message.text = appended;
   message.textCharCount = appended.length;

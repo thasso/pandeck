@@ -296,10 +296,12 @@ export function effectiveFileLimit(
 
 /**
  * Whether `/mcp` lists and runs `tool` (P7b, v07 R2): every tool without
- * `file`, and a file tool only with `file.mcp`.
+ * `file`, and a file tool only with `file.mcp`; never a client-only tool.
  */
-function mcpVisible(tool: Pick<ToolDescriptor, "file">): boolean {
-  return !tool.file || tool.file.mcp !== undefined;
+function mcpVisible(
+  tool: Pick<ToolDescriptor, "file" | "clientOnly">,
+): boolean {
+  return !tool.clientOnly && (!tool.file || tool.file.mcp !== undefined);
 }
 
 /** The spec a file tool's call runs under on `route` (v09 U1). */
@@ -452,7 +454,7 @@ export function createToolHost(
     route: Route,
   ): Promise<Ran> => {
     const spec = tool.file ? specOn(tool.file, route) : undefined;
-    if (tool.file && !spec)
+    if ((route === "mcp" && !mcpVisible(tool)) || (tool.file && !spec))
       return {
         answer: { ok: false, code: "unknown_tool", message: NO_SUCH_TOOL },
       };

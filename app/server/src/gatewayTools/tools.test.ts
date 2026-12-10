@@ -117,6 +117,8 @@ test("the edge's tools offer the host's listing", () => {
       "google_drive_get_file",
       "google_gmail_read",
       "google_meet_list_records",
+      "google_drive_preview",
+      "google_gmail_thread_preview",
       "google_drive_download",
       "jira_mutate_issue",
       "confluence_mutate_page",

@@ -125,10 +125,11 @@ const IN_PROCESS_WORKER_ID = "local";
 const REDIAL_MS = 2_000;
 /** Bounds ordinary gateway reads beyond the edge's own 30 s. */
 const TOOL_CALL_MS = 40_000;
-/** Google Calendar and Meet reads need to outlast the edge's 120 s deadline. */
+/** Enriched Google reads need to outlast the edge's 120 s deadline. */
 const GOOGLE_LONG_READS = new Set([
   "google_calendar_list_events",
   "google_meet_list_records",
+  "google_gmail_thread_preview",
 ]);
 const GOOGLE_READ_CALL_MS = 130_000;
 /**

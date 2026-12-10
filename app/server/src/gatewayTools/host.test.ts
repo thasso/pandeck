@@ -101,6 +101,8 @@ test("the registry lists Jira's, Confluence's, Slack's, GitHub's and Google's re
       ["google_drive_get_file", "read", "google:drive_get_file"],
       ["google_gmail_read", "read", "google:gmail_read"],
       ["google_meet_list_records", "read", "google:meet_list_records"],
+      ["google_drive_preview", "read", "google:drive_preview"],
+      ["google_gmail_thread_preview", "read", "google:gmail_thread_preview"],
       ["google_drive_download", "read", "google:drive_download"],
       ["jira_mutate_issue", "write", "jira:write"],
       ["confluence_mutate_page", "write", "confluence:write"],
