@@ -1317,10 +1317,25 @@ stops a unit whose required unit it stops. A deploy therefore never stops or
 restarts any of them, and model streams and page sessions survive it. Apply a
 release or a changed vault or edge definition with
 `sudo systemctl restart pandeck-vault` or `pandeck-gateway-edge`. A changed
-setup input (state directory, key file, TLS directory) takes
+setup input such as the TLS directory takes
 `sudo systemctl restart pandeck-gateway-setup`, which by `Requires=` also
 restarts the vault and the edge. A deploy never reruns setup, which is safe
 because nothing in it depends on the package version.
+
+`vault.recipientKeyFile` is immutable after first setup. Setup refuses a
+conflicting persisted software recipient path or a missing/changed registered
+key before adding recipients or making a replacement key. Moving the same key is
+not supported by setup, and adding a fresh key does not reseal existing records.
+Keep the original key, path and configuration. If setup refuses after a path
+change, restore the original configuration and key at its registered path before
+restarting. Key relocation or rotation requires a separately reviewed manual
+relocation/rotation/reseal procedure; this module provides none. Do not delete
+the old key or edit recipient metadata to bypass the refusal. Changing
+`stateDir` also changes the default key path; it is not a data migration.
+
+`stateDir` and file paths must be absolute and use only letters, digits, dot,
+underscore, slash and hyphen. Whitespace, systemd specifiers and other field
+syntax are refused at evaluation.
 
 **Automatic unlock.** A sealed vault starts locked. After each vault start
 (`ExecStartPost`) a helper waits up to 30 seconds for the control socket, then
@@ -1338,8 +1353,10 @@ start. Without it every sealed record is lost: accounts need a new login and
 integrations a reconnect.
 
 **The page** (`ui.enable`). The edge gets `--ui-config` with a config rendered
-from options: `ui.port` (8793), `ui.publicOrigin` (`https://host[:port]`), the
-certificate pair (`ui.certFile`/`ui.keyFile`, or the generated one),
+from options: `ui.port` (8793), `ui.publicOrigin` (canonical
+`https://lowercase-host[:port]`, with no path, query, userinfo or fragment; omit
+`:443`, and use no leading zeros in ports or IPv4 addresses), the certificate
+pair (`ui.certFile`/`ui.keyFile`, or the generated one),
 `ui.oidc.{issuer,clientId}` (Google by default), the allow rule
 (`ui.allow.{emails,emailDomains,claims}`, at least one email or domain; the
 first admitted sign-in creates its user), `ui.githubPersonalTokens` and an

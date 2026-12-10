@@ -67,6 +67,34 @@
             umask 077
             work=$(mktemp -d)
             trap 'rm -rf "$work"' EXIT
+            # Inspect persisted recipients BEFORE making a key or writing any
+            # metadata. Adding a recipient is not relocation or resealing.
+            if ! listing=$("$admin" --state-dir "$state/vault" vault-recipient list); then
+              echo "setup: cannot read recipients; no changes made" >&2
+              exit 1
+            fi
+            software=$'^[0-9a-f]{64}\tsoftware\t(/[^\t]+)$'
+            piv=$'^[0-9a-f]{64}\tpiv\tslot [^\t]+$'
+            registeredKid=
+            if [ -n "$listing" ]; then
+              while IFS= read -r row; do
+                if [[ "$row" =~ $software ]]; then
+                  if [ "''${BASH_REMATCH[1]}" != "$key" ] || [ ! -f "$key" ]; then
+                    echo "setup: software recipient key path is fixed after first setup; restore the registered key and configuration" >&2
+                    exit 1
+                  fi
+                  rowKid="''${row%%$'\t'*}"
+                  if [ -n "$registeredKid" ] && [ "$registeredKid" != "$rowKid" ]; then
+                    echo "setup: conflicting software recipients; no changes made" >&2
+                    exit 1
+                  fi
+                  registeredKid="$rowKid"
+                elif ! [[ "$row" =~ $piv ]]; then
+                  echo "setup: unexpected recipient row; no changes made" >&2
+                  exit 1
+                fi
+              done <<< "$listing"
+            fi
             if [ ! -e "$key" ]; then
               openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
                 -out "$work/recipient-key.pem"
@@ -75,6 +103,13 @@
               echo "setup: made the vault's software seal key"
             fi
             openssl pkey -in "$key" -pubout -out "$work/recipient.pub"
+            if [ -n "$registeredKid" ]; then
+              fingerprint=$(openssl pkey -pubin -in "$work/recipient.pub" -outform DER | openssl dgst -sha256 -r)
+              if [ "''${fingerprint%% *}" != "$registeredKid" ]; then
+                echo "setup: registered software key changed; restore the original key before restarting" >&2
+                exit 1
+              fi
+            fi
             "$admin" --state-dir "$state/vault" vault-recipient add \
               --pem "$work/recipient.pub" --private-key "$key"
             "$admin" --state-dir "$state/vault" vault-init \
@@ -997,6 +1032,30 @@
             assert refusesOwnGateway (withOwn { ui.publicOrigin = "https://gateway.example.invalid/path"; });
             assert refusesOwnGateway (withOwn { ui.publicOrigin = "http://gateway.example.invalid"; });
             assert refusesOwnGateway (withOwn { ui.publicOrigin = null; });
+            assert lib.all (origin: refusesOwnGateway (withOwn { ui.publicOrigin = origin; })) [
+              "https://gateway.example.invalid:443"
+              "https://Gateway.example.invalid"
+              "https://gateway.example.invalid?x"
+              "https://u@gateway.example.invalid"
+              "https://gateway.example.invalid#x"
+              "https://gateway.example.invalid:0444"
+              "https://gateway.example.invalid:65536"
+              "https://127.1"
+            ];
+            assert lib.all (origin: !(refusesOwnGateway (withOwn { ui.publicOrigin = origin; }))) [
+              "https://gateway.example.invalid:8443"
+              "https://localhost"
+              "https://127.0.0.1:8443"
+            ];
+            assert lib.all (path: refusesOwnGateway (withOwn { stateDir = path; })) [
+              "relative" "/var/lib/pandeck gateway" "/var/lib/gateway%h"
+              "/var/lib/gateway:opts" "/var/lib/gateway\nextra"
+              "/var/lib/gateway\\escape" "/var/lib/gateway\"quote"
+            ];
+            assert refusesOwnGateway (withOwn { user = "gateway user"; });
+            assert refusesOwnGateway (withOwn { group = "gateway%h"; });
+            assert refusesOwnGateway (withOwn { google.clientSecretFile = "/run/secrets/google%h"; });
+            assert refusesOwnGateway (withOwn { ui.certFile = "/run/cert\nextra"; ui.keyFile = "/run/key"; });
             assert refusesOwnGateway (withOwn { ui.oidc.clientSecretFile = null; });
             assert refusesOwnGateway (withOwn { ui.allow.emails = [ ]; });
             assert refusesOwnGateway (withOwn { ui.certFile = "/run/secrets/ui-cert.pem"; });
@@ -1053,6 +1112,8 @@
             key="$state/seal/recipient-key.pem"
             export STUB_DIR="$TMPDIR/setup"
             mkdir "$STUB_DIR"
+            : > "$STUB_DIR/list"
+            echo 0 > "$STUB_DIR/list-status"
             for run in 1 2; do
               "$setup" "$stub" "$state" "$key" "$state/ui-tls" > "$STUB_DIR/out$run" 2>&1
               [ "$(stat -c %a "$key")" = 600 ] || fail "seal key mode"
@@ -1074,13 +1135,73 @@
             [ "$(count "^--state-dir $state/vault vault-init --host 127\.0\.0\.1 --host localhost$")" = 2 ] || fail "vault-init"
             [ "$(count "^--state-dir $state/edge vault-pair --vault-cert /.*/vault-cert\.pem$")" = 2 ] || fail "vault-pair"
             [ "$(count "^--state-dir $state/vault vault-init --edge-cert /.*/edge-cert\.pem$")" = 2 ] || fail "vault-init --edge-cert"
-            [ "$(wc -l < "$STUB_DIR/calls")" = 8 ] || fail "setup made other admin calls"
+            [ "$(count "^--state-dir $state/vault vault-recipient list$")" = 2 ] || fail "setup did not inspect recipients"
+            [ "$(wc -l < "$STUB_DIR/calls")" = 10 ] || fail "setup made other admin calls"
             if cat "$STUB_DIR"/out* | grep -q 'PRIVATE KEY'; then fail "setup printed key material"; fi
             # Without a TLS directory there is no page pair to make.
             state2="$TMPDIR/state2"
             mkdir -p "$state2/seal" "$state2/ui-tls"
             "$setup" "$stub" "$state2" "$state2/seal/recipient-key.pem" - > /dev/null
             [ -z "$(ls -A "$state2/ui-tls")" ] || fail "setup made a page pair without a TLS directory"
+
+            # A bad/failed listing must stop setup before any write command.
+            for badList in malformed failed; do
+              export STUB_DIR="$TMPDIR/setup-$badList"
+              mkdir "$STUB_DIR"
+              echo unexpected > "$STUB_DIR/list"
+              if [ "$badList" = failed ]; then echo 1; else echo 0; fi > "$STUB_DIR/list-status"
+              if "$setup" "$stub" "$state2" "$state2/seal/absent.pem" - > "$STUB_DIR/out" 2>&1; then
+                fail "setup accepted $badList listing"
+              fi
+              [ ! -e "$state2/seal/absent.pem" ] || fail "setup generated a key after $badList listing"
+              [ "$(wc -l < "$STUB_DIR/calls")" = 1 ] || fail "setup wrote after $badList listing"
+            done
+
+            # Real admin persistence: setup must refuse before generating a
+            # new key or changing metadata when an operator changes its path.
+            realAdmin=${package}/bin/pandeck-gateway-admin
+            realState="$TMPDIR/real-state"
+            mkdir -p "$realState"/{vault,edge,seal}
+            realKey="$realState/seal/key.pem"
+            "$setup" "$realAdmin" "$realState" "$realKey" - > real-setup.log 2>&1
+            cp "$realState/vault/vault-recipients.json" recipients.before
+            cp "$realKey" key.before
+            "$setup" "$realAdmin" "$realState" "$realKey" - >> real-setup.log 2>&1
+            cmp recipients.before "$realState/vault/vault-recipients.json"
+            cmp key.before "$realKey"
+            refuse_setup() {
+              if "$setup" "$realAdmin" "$realState" "$1" - >> real-setup.log 2>&1; then
+                fail "setup accepted a changed recipient key"
+              fi
+              cmp recipients.before "$realState/vault/vault-recipients.json"
+            }
+            moved="$realState/seal/moved.pem"
+            mv "$realKey" "$moved"
+            refuse_setup "$moved"
+            cmp key.before "$moved"
+            refuse_setup "$realState/seal/fresh.pem"
+            [ ! -e "$realState/seal/fresh.pem" ] || fail "setup generated a replacement key"
+            refuse_setup "$realKey"
+            [ ! -e "$realKey" ] || fail "setup replaced a missing registered key"
+            mv "$moved" "$realKey"
+            openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$moved" 2>/dev/null
+            cp "$moved" fresh.before
+            refuse_setup "$moved"
+            cmp fresh.before "$moved"
+            # A different key at the SAME registered path also cannot rotate.
+            mv "$realKey" "$realState/seal/original.pem"
+            cp "$moved" "$realKey"
+            refuse_setup "$realKey"
+            cmp fresh.before "$realKey"
+            mv "$realState/seal/original.pem" "$realKey"
+            # Invalid on-disk list: the real reader must fail closed.
+            printf 'invalid\n' > "$realState/vault/vault-recipients.json"
+            if "$setup" "$realAdmin" "$realState" "$realState/seal/absent.pem" - >> real-setup.log 2>&1; then
+              fail "setup accepted an unreadable recipient list"
+            fi
+            [ ! -e "$realState/seal/absent.pem" ] || fail "setup made a key after list failure"
+            grep -qx invalid "$realState/vault/vault-recipients.json"
+            if grep -q 'PRIVATE KEY' real-setup.log; then fail "setup printed a private key"; fi
 
             # --- unlock: only a provably software-only vault ---
             sock="$TMPDIR/control.sock"
@@ -1394,6 +1515,28 @@
             og.edge.enrollPort
             og.ui.port
           ];
+          # These paths enter systemd argv, credential and tmpfiles fields.
+          # Refuse specifiers, field delimiters and whitespace rather than
+          # applying several different escaping grammars.
+          ogSafePath = path: builtins.match "/[A-Za-z0-9._/-]+" path != null;
+          # A deliberately canonical subset of URL hosts. WHATWG URL
+          # normalizes numeric hosts and default/zero-padded ports; reject
+          # those spellings here rather than failing at edge startup.
+          ogCanonicalOrigin = origin:
+            let
+              parts = lib.splitString ":" (lib.removePrefix "https://" origin);
+              host = builtins.head parts;
+              labels = lib.splitString "." host;
+              decimal = value: builtins.match "(0|[1-9][0-9]*)" value != null;
+              ipv4 = lib.length labels == 4 && lib.all
+                (v: decimal v && builtins.stringLength v <= 3 && builtins.fromJSON v <= 255) labels;
+              dns = builtins.match "[a-z0-9]([a-z0-9.-]*[a-z0-9])?" host != null
+                && builtins.match "([0-9]+|0x[0-9a-f]+)" (lib.last labels) == null;
+              port = builtins.elemAt parts 1;
+            in lib.hasPrefix "https://" origin && (ipv4 || dns)
+              && (lib.length parts == 1 || (lib.length parts == 2
+                && decimal port && builtins.stringLength port <= 5
+                && builtins.fromJSON port <= 65535 && port != "443"));
           ogSecretFiles = lib.filter (file: file != null) [
             og.vault.recipientKeyFile
             og.ui.keyFile
@@ -2076,8 +2219,12 @@ EOF
                   defaultText = lib.literalExpression ''"''${stateDir}/seal/recipient-key.pem"'';
                   description = ''
                     The software seal key (a P-256 private key PEM). Setup makes
-                    it when absent and never replaces it. Losing it loses every
-                    sealed credential; back it up as root.
+                    it on first setup and never replaces it. The path is immutable
+                    afterward: setup refuses conflicting persisted software key
+                    paths or a missing/changed registered key. Relocation/rotation
+                    needs a separately reviewed manual reseal procedure, not a
+                    setup restart. Losing the key loses every sealed credential;
+                    back it up as root.
                   '';
                 };
               };
@@ -2114,7 +2261,7 @@ EOF
                   type = lib.types.nullOr lib.types.str;
                   default = null;
                   example = "https://gateway.example.net";
-                  description = "`https://host[:port]` the browser uses; the OIDC redirect URIs' base.";
+                  description = "Canonical `https://lowercase-host[:port]` the browser uses; omit :443, zero-padded ports, userinfo, path, query and fragment. The OIDC redirect URIs' base.";
                 };
                 certFile = lib.mkOption {
                   type = lib.types.nullOr lib.types.str;
@@ -2573,6 +2720,10 @@ EOF
             (lib.mkIf og.enable {
               assertions = map (a: a // { message = "services.personal-assistant.ownGateway: ${a.message}"; }) ([
                 {
+                  assertion = lib.all (name: builtins.match "[A-Za-z_][A-Za-z0-9_-]*" name != null) [ og.user og.group ];
+                  message = "user and group must be plain account names using letters, digits, underscore or hyphen, starting with a letter or underscore";
+                }
+                {
                   assertion = og.uid != null && og.gid != null;
                   message = "set uid and gid; the vault's accounts/ tmpfs is owned by them numerically";
                 }
@@ -2589,8 +2740,9 @@ EOF
                   message = "set ui.certFile and ui.keyFile together, or neither";
                 }
                 {
-                  assertion = og.ui.certFile == null || lib.hasPrefix "/" og.ui.certFile;
-                  message = "ui.certFile must be an absolute path";
+                  assertion = lib.all ogSafePath ([ og.stateDir ] ++ ogSecretFiles
+                    ++ lib.optional (og.ui.certFile != null) og.ui.certFile);
+                  message = "stateDir and file paths must be absolute and contain only letters, digits, dot, underscore, slash or hyphen (no whitespace or systemd specifiers)";
                 }
                 {
                   assertion = (og.google.clientId == null) == (og.google.clientSecretFile == null);
@@ -2605,8 +2757,8 @@ EOF
               ] ++ lib.optionals og.ui.enable [
                 {
                   assertion = og.ui.publicOrigin != null
-                    && builtins.match "https://[^/]+" og.ui.publicOrigin != null;
-                  message = "ui.publicOrigin must be https://host[:port] with no path";
+                    && ogCanonicalOrigin og.ui.publicOrigin;
+                  message = "ui.publicOrigin must be canonical https://lowercase-host[:port], with no userinfo, path, query or fragment; omit :443 and leading zeros in ports and IPv4 addresses";
                 }
                 {
                   assertion = og.ui.oidc.clientId != null && og.ui.oidc.clientSecretFile != null;
