@@ -7,7 +7,6 @@ import {
   getJiraReadConfig,
   getJiraSettings,
   getJiraToolConfig,
-  isJiraConfigured,
   testJiraSettings,
   updateJiraSettings,
 } from "./jiraSettings.ts";
@@ -127,22 +126,19 @@ test("getJiraToolConfig throws when disabled and returns creds when enabled+conf
   assert.equal(config.jiraHost, getJiraSettings().jiraHost);
 });
 
-test("getJiraCredsIfAvailable and isJiraConfigured reflect enable + creds", async () => {
+test("getJiraCredsIfAvailable reflects enable + creds", async () => {
   await updateJiraSettings({
     enabled: false,
     atlassianEmail: "me@example.com",
     atlassianToken: "t",
   });
   assert.equal(getJiraCredsIfAvailable(), null);
-  assert.equal(isJiraConfigured(), false);
 
   await updateJiraSettings({ enabled: true });
   assert.ok(getJiraCredsIfAvailable());
-  assert.equal(isJiraConfigured(), true);
 
   await updateJiraSettings({ clearAtlassianToken: true });
   assert.equal(getJiraCredsIfAvailable(), null);
-  assert.equal(isJiraConfigured(), false);
 });
 
 test("testJiraSettings reports the authenticated user on success and failure otherwise", async () => {
@@ -258,7 +254,6 @@ test("client mode: a token goes to the gateway with the deployment's site; jira.
       /In gateway client mode Jira runs on the gateway\./,
     );
     assert.equal(getJiraCredsIfAvailable(), null);
-    assert.equal(isJiraConfigured(), false);
 
     await updateJiraSettings({ clearAtlassianToken: true });
     assert.equal(port.calls.at(-1)!.method, "clear");

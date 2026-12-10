@@ -226,11 +226,6 @@ export async function getJiraReadConfig(): Promise<JiraConfig | null> {
   return cachedJiraReadConfig();
 }
 
-/** Cached readiness, without starting a status request. */
-export function isJiraConfigured(): boolean {
-  return cachedJiraReadConfig() !== null;
-}
-
 /** The remedy where the gateway signs in with Atlassian on its own page. */
 const SIGN_IN_AGAIN =
   "Atlassian no longer accepts the gateway's sign-in; sign in with Atlassian again on the gateway's page.";
