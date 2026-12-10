@@ -113,9 +113,6 @@ Runtime settings (`jira.json`, owned by `jiraSettings.ts`):
   `enabled`/`atlassianEmail`/`atlassianToken` (with `clearAtlassianToken`).
 - `testJiraSettings()` — `GET /rest/api/3/myself` with Basic auth; resolves and
   reports display name + `accountId`.
-- `isJiraConfigured()` — background-workflow predicate (`enabled` + `jiraHost` +
-  `atlassianEmail` + `atlassianToken`) for code that needs to know whether Jira
-  is ready without throwing.
 
 Jira has no OAuth; the token approach stays for now (Atlassian OAuth deferred).
 
