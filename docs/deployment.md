@@ -1455,10 +1455,26 @@ later repository, worktree or command-line credential helper may follow the
 generated blocks.
 
 The generated file reaches the exported environment as `GIT_CONFIG_GLOBAL` only
-with `git.enable`. Leave this off without a GitHub App until PAT git support,
-Task-1612, lands: the current read helper otherwise refuses fetches instead of
-using local credentials. Nothing writes `/etc/gitconfig`.
-`gatewayClient.environment` is read-only and always exports
+with `git.enable`. This overlay is read-only. Normal Git lookups follow its
+includes; file-scoped reads must opt in with
+`git config --global --includes --get user.name` or `user.email`. Pandeck's
+read-only `git_setup_read` does so. Bare `git config --global --get` does not
+follow includes, and `git config --global` writes cannot lock the Nix-store
+overlay. To change native user settings, the operator runs, outside the injected
+environment, for example
+`env -u GIT_CONFIG_GLOBAL git config --global user.name "Your Name"` and the
+same command for `user.email`. The overlay then reads those updated native
+values. Arbitrary tools that insist on writing the injected global file are not
+supported; configure them outside that environment, not by making the overlay
+writable. Do not move the generated blocks into `GIT_CONFIG_SYSTEM`: system
+config precedes user globals, so later native helpers could be reintroduced
+after the reset and store gateway credentials. Keeping native includes before
+the reset is part of the credential-safety contract.
+
+Leave this off without a GitHub App until PAT git support, Task-1612, lands: the
+current read helper otherwise refuses fetches instead of using local
+credentials. Nothing writes `/etc/gitconfig`. `gatewayClient.environment` is
+read-only and always exports
 `ASSISTANT_GATEWAY_RELAY = "/run/pandeck-relay/client.sock,8795"`, using the
 configured port. `applyToServer = true` gives that environment to the production
 unit before `extraEnvironment` overrides and adds relay wants/after ordering. PR

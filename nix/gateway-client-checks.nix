@@ -13,7 +13,7 @@ let
   refuses = system: builtins.any (a: !a.assertion && lib.hasPrefix "services.personal-assistant.gatewayClient:" a.message) system.config.assertions;
   noPreviewEnv = system: let env = system.config.systemd.services."pa-pr@".environment; in !(env ? ASSISTANT_GATEWAY_RELAY) && !(env ? GIT_CONFIG_GLOBAL);
   gitFile = owners: pkgs.writeText "client-gitconfig" (helpers.gitConfig {
-    home = "/build/home"; relayBin = "/run/current-system/sw/bin/pandeck-relay";
+    home = "/build/home"; relayBin = "/build/relay-helper";
     socket = "/run/pandeck-relay/client.sock"; port = 8795; pushOwners = owners;
   });
 in {

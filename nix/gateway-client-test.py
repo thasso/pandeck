@@ -87,8 +87,12 @@ for case in ["one", "zero", "unbound", "two", "enrolled", "unready"]:
 
 home = root / "home"
 home.mkdir()
-(home / ".gitconfig").write_text('[user]\nname = Included\n[credential]\nhelper = store\n')
-env = os.environ | {"HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": git_config}
+(home / "identity").write_text('[user]\nname = Included\nemail = included@example.invalid\n')
+(home / ".gitconfig").write_text(f'[include]\npath = {home}/identity\n[credential]\nhelper = !echo native-helper >> {root}/helper-operations\n')
+# Recording-only helpers never answer Git with credential protocol output.
+executable(root / "relay-helper", 'echo "relay ${@: -1}" >> /build/helper-operations\ncat > /dev/null\n')
+env = os.environ | {"HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": git_config,
+                    "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
 
 
 def git(*args, check=True):
@@ -96,9 +100,41 @@ def git(*args, check=True):
 
 
 assert git("config", "user.name").stdout.strip() == "Included"
+# Bare --global deliberately does not follow includes. The app must opt in.
+for key, value in [("user.name", "Included"), ("user.email", "included@example.invalid")]:
+    assert git("config", "--global", "--get", key, check=False).returncode == 1
+    assert git("config", "--global", "--includes", "--get", key).stdout.strip() == value
+    assert git("config", "--global", key, "Blocked", check=False).returncode != 0
+# Operators write the native global file, never the read-only generated overlay.
+for key, value in [("user.name", "Native Updated"), ("user.email", "updated@example.invalid")]:
+    env["GIT_CONFIG_GLOBAL"] = str(home / ".gitconfig")
+    git("config", "--global", key, value)
+    assert git("config", "--global", "--get", key).stdout.strip() == value
+    env["GIT_CONFIG_GLOBAL"] = git_config
+    assert git("config", "--global", "--includes", "--get", key).stdout.strip() == value
+    assert git("config", key).stdout.strip() == value
+operations = root / "helper-operations"
+for protocol, host, path in [("https", "github.com", "castlabs/x.git"), ("http", "127.0.0.1:8795", "github-git/castlabs/x.git")]:
+    request = f"protocol={protocol}\nhost={host}\npath={path}\n\n"
+    # Control: the native helper would run without the overlay's reset.
+    env["GIT_CONFIG_GLOBAL"] = str(home / ".gitconfig")
+    result = subprocess.run(["git", "credential", "fill"], input=request, env=env, text=True, capture_output=True)
+    assert result.returncode != 0 and result.stdout == ""
+    subprocess.run(["git", "credential", "reject"], input=request, env=env, text=True, capture_output=True, check=True)
+    assert operations.read_text().splitlines() == ["native-helper get", "native-helper erase"]
+    operations.unlink()
+    env["GIT_CONFIG_GLOBAL"] = git_config
+    result = subprocess.run(["git", "credential", "fill"], input=request, env=env, text=True, capture_output=True)
+    assert result.returncode != 0 and result.stdout == "", "recording-only get must fail noninteractively"
+    subprocess.run(["git", "credential", "reject"], input=request, env=env, text=True, capture_output=True, check=True)
+    assert operations.read_text().splitlines() == ["relay get", "relay erase"], "reset must remove native helpers entirely"
+    # Git skips approve without a complete credential. Do not claim a store dispatch.
+    subprocess.run(["git", "credential", "approve"], input=request, env=env, text=True, capture_output=True, check=True)
+    assert operations.read_text().splitlines() == ["relay get", "relay erase"]
+    operations.unlink()
 helpers = git("config", "--show-origin", "--get-regexp", r"^credential\..*helper$").stdout.splitlines()
 assert len(helpers) == 5, helpers
-assert helpers[0].endswith("credential.helper store")
+assert "credential.helper !echo native-helper" in helpers[0]
 helpers = helpers[1:]
 assert all(git_config in line for line in helpers)
 assert helpers[0].endswith("credential.https://github.com.helper ")

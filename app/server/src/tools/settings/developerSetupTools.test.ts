@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, test, vi } from "vitest";
@@ -14,7 +15,7 @@ type GitAnswer = GitResult | Error;
 const answers = new Map<string, GitAnswer>();
 const calls: Array<{ args: string[]; cwd: string }> = [];
 /** Run the real git on the real Worker instead of the scripted answers. */
-const git = vi.hoisted(() => ({ real: false }));
+const git = vi.hoisted(() => ({ real: false, globalFile: "" }));
 
 vi.mock("../../gitExec.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../gitExec.ts")>();
@@ -26,6 +27,19 @@ vi.mock("../../gitExec.ts", async (importOriginal) => {
         : {
             gitReadOnlyOptionalExit: async (args: string[], cwd: string) => {
               calls.push({ args, cwd });
+              if (git.globalFile) {
+                const result = spawnSync("git", args, {
+                  cwd,
+                  encoding: "utf8",
+                  env: {
+                    ...process.env,
+                    GIT_CONFIG_NOSYSTEM: "1",
+                    GIT_CONFIG_GLOBAL: git.globalFile,
+                  },
+                });
+                if (result.error) throw result.error;
+                return { stdout: result.stdout, code: result.status ?? -1 };
+              }
               const answer = answers.get(args.join(" "));
               if (!answer) throw new Error(`unexpected git ${args.join(" ")}`);
               if (answer instanceof Error) throw answer;
@@ -52,13 +66,14 @@ const gitSetupRead = (cwd = sessionDir) =>
 const ok = (stdout: string): GitResult => ({ stdout, stderr: "", code: 0 });
 const unset: GitResult = { stdout: "", stderr: "", code: 1 };
 const VERSION = "--version";
-const NAME = "config --global --get user.name";
-const EMAIL = "config --global --get user.email";
+const NAME = "config --global --includes --get user.name";
+const EMAIL = "config --global --includes --get user.email";
 
 beforeEach(() => {
   answers.clear();
   calls.length = 0;
   git.real = false;
+  git.globalFile = "";
 });
 
 describe("git_setup_read", () => {
@@ -84,6 +99,47 @@ describe("git_setup_read", () => {
           call.args[0] === "--version" ||
           (call.args[0] === "config" && call.args.includes("--get")),
       ),
+    );
+  });
+
+  test("reads real global includes without substituting repository identity", async () => {
+    const dir = mkdtempSync(join(sessionDir, "included-"));
+    const native = join(dir, "native.gitconfig");
+    const overlay = join(dir, "overlay.gitconfig");
+    writeFileSync(
+      native,
+      "[user]\nname = Included Author\nemail = included@example.invalid\n",
+    );
+    writeFileSync(overlay, `[include]\npath = ${native}\n`);
+    git.globalFile = overlay;
+    const setup = spawnSync("git", ["init", dir]);
+    assert.equal(setup.status, 0);
+    for (const [key, value] of [
+      ["user.name", "Repository Author"],
+      ["user.email", "repository@example.invalid"],
+    ] as const) {
+      assert.equal(
+        spawnSync("git", ["-C", dir, "config", key, value]).status,
+        0,
+      );
+    }
+    const oldRead = spawnSync(
+      "git",
+      ["config", "--global", "--get", "user.name"],
+      {
+        cwd: dir,
+        env: { ...process.env, GIT_CONFIG_GLOBAL: overlay },
+      },
+    );
+    assert.equal(oldRead.status, 1, "old lookup misses included identity");
+    const result = await gitSetupRead(dir);
+    assert.deepEqual(
+      (result.details as { globalIdentity: unknown }).globalIdentity,
+      {
+        configured: true,
+        name: "Included Author",
+        email: "included@example.invalid",
+      },
     );
   });
 
