@@ -19,6 +19,7 @@ import {
   type GatewayAccountsProps,
 } from "./GatewayAccounts.tsx";
 import type { GatewayAtlassianProps } from "./GatewayAtlassian.tsx";
+import type { GatewayForgejoProps } from "./GatewayForgejo.tsx";
 import { GatewayClients, type GatewayClientsProps } from "./GatewayClients.tsx";
 import {
   GatewayRequests,
@@ -50,6 +51,9 @@ const GatewayGithub = lazy(() =>
 );
 const GatewayGoogle = lazy(() =>
   import("./GatewayGoogle.tsx").then((m) => ({ default: m.GatewayGoogle })),
+);
+const GatewayForgejo = lazy(() =>
+  import("./GatewayForgejo.tsx").then((m) => ({ default: m.GatewayForgejo })),
 );
 
 /**
@@ -138,6 +142,8 @@ export interface GatewayPageProps {
   github?: GatewayGithubProps | undefined;
   /** The signed-in user's Google connection (Task-1573). */
   google?: GatewayGoogleProps | undefined;
+  /** The signed-in user's Forgejo token (Task-1607). */
+  forgejo?: GatewayForgejoProps | undefined;
   /** The signed-in user's clients and MCP tokens (Task-1405). */
   clients?: GatewayClientsProps | undefined;
   /** The signed-in user's clients' request log (Task-1430). */
@@ -146,9 +152,10 @@ export interface GatewayPageProps {
 
 /**
  * The gateway's own page (Task-1402, Task-1405, Task-1430, Task-1453,
- * Task-1445, Task-1573): sign in with the deployment's provider, see who you
- * are, your accounts, your Jira credential, your Slack, GitHub and Google
- * connections where the gateway offers them, your clients and their requests, sign out. Its own entry, served by the edge; no
+ * Task-1445, Task-1573, Task-1607): sign in with the deployment's provider,
+ * see who you are, your accounts, your Jira credential, your Slack, GitHub
+ * and Google connections and your Forgejo token where the gateway offers
+ * them, your clients and their requests, sign out. Its own entry, served by the edge; no
  * Pandeck store, socket, router or token.
  */
 export function GatewayPage({
@@ -160,6 +167,7 @@ export function GatewayPage({
   slack,
   github,
   google,
+  forgejo,
   clients,
   requests,
 }: GatewayPageProps) {
@@ -249,6 +257,7 @@ export function GatewayPage({
               {slack ? <GatewaySlack {...slack} /> : null}
               {github ? <GatewayGithub {...github} /> : null}
               {google ? <GatewayGoogle {...google} /> : null}
+              {forgejo ? <GatewayForgejo {...forgejo} /> : null}
             </Suspense>
           </SectionsBoundary>
         ) : null}

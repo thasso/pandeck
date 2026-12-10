@@ -4932,8 +4932,20 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   too, and a timeout or network error `forgejo_unreachable`. A slot is held
   until the answer is flushed or discarded, at most the 65 s drain bound; a
   cancel aborts the upstream. One log line per call:
-  `forgejo.api: <id|none> <status|code> <ms>ms`. Pandeck's side (the Settings
-  card, `remoteForgejo.ts`, client-mode routing) is Task-1607 milestone 2.
+  `forgejo.api: <id|none> <status|code> <ms>ms`.
+
+  Pandeck in client mode (`remoteForgejo.ts`, installed by
+  `gatewayClientLink.ts`) sends every Forgejo call through `forgejo.api`;
+  `docs/pull-requests.md`, "Forgejo through the gateway (client mode)", has the
+  routing. The link sends `forgejo.api` only to an edge whose handshake names
+  1.8 (`FORGEJO_API_MINOR`); with an older edge every call fails with "update
+  the gateway" and nothing is sent. At most 8 calls are in flight, 2 of them
+  large (`contents.get` and byte downloads), and 256 wait in order. An ordinary
+  call is bounded at 20 s and a large one at 90 s. Only a `GET` the edge found
+  busy is asked again, up to 3 times. The link decodes each answer for that
+  call's body bound: 16 MiB, 40 MiB for `contents.get`, `maxBytes` for a
+  download. Every edge code has a fixed text naming the gateway page; the edge's
+  own text never shows.
 
 - **Pandeck in client mode** (`remoteIntegrations.ts`, installed by
   `gatewayClientLink.ts`): Settings → Jira sends a newly entered token with the
@@ -5469,6 +5481,34 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub and
     sign-in card); a connected record reads "Connected as <email>" or "Connected
     as your Google account" with "Granted: …" and, for a partial grant, "Not
     granted: …. Connect again to grant them.", and Disconnect asks first.
+
+  - **Forgejo token** (Task-1607), only with the UI config's `forgejo.baseUrl`
+    (read once at edge start). Without it every route under
+    `/api/integrations/forgejo` answers a signed-in page `404` before the body
+    is parsed or the vault is asked. `GET /api/integrations/forgejo` →
+    `{baseUrl, configured, login?, addedAt?, problem?}`, never the token;
+    `POST /api/integrations/forgejo/set {token}` (exactly that member, 1-300
+    characters, else `400 bad_request` with no call) → the same shape;
+    `POST /api/integrations/forgejo/check` → the same shape after one
+    `GET /api/v1/user` with the stored token on the configured instance;
+    `POST /api/integrations/forgejo/clear` → 204. A set checks the token's shape
+    first (`integration_invalid`, no network call), then asks `/user` on the
+    configured instance (`forgejoTokenUser`: 8 s, 64 KiB, no redirect; 401 is
+    `422 integration_rejected`, anything else that is not a login and positive
+    id `502 integration_unreachable`) and stores the sealed `forgejo` record
+    `{baseUrl, login, forgejoUserId, token, addedAt}`. The status reads the
+    record without sending it: a record that does not decode, or names another
+    instance than the configured one, has `problem: "reconnect"` and is never
+    sent anywhere; a check adds `rejected` (Forgejo answered 401). `locked` and
+    `unavailable` are `vault_locked` and `vault_unavailable`. A set, check or
+    clear runs one at a time per user (`integration_busy`); the plain status
+    never waits. Log lines are
+    `ui integration forgejo: set|check|clear ok|refused (<code>)|failed user=<id>`.
+    The page's Forgejo section (`GatewayForgejo.tsx`) names the instance, then
+    either an add form (a password field emptied as soon as the token is sent)
+    or the owner's login and date with Check, Replace and Remove (asking first),
+    and a fixed text per problem and refusal. A Check's `rejected` stays on the
+    row until the token changes.
 
   - `GET /api/clients` → `{clients: [{id, label, createdAt, mcpToken}]}`, the
     user's clients that are not revoked, `mcpToken` a boolean.

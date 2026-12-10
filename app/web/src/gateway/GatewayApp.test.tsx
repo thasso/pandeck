@@ -187,18 +187,22 @@ test("signed in: Accounts, Jira, Slack, GitHub, Google, Clients and Requests eac
   document.body.append(host);
   await render("/");
   await act(async () => {});
-  expect(paths().sort()).toEqual([
-    "/api/accounts",
-    "/api/clients",
-    "/api/integrations/atlassian",
-    "/api/integrations/github",
-    // Task-1566: asked once; its 404 (switch off) hides the token's part.
-    "/api/integrations/github-pat",
-    "/api/integrations/google",
-    "/api/integrations/slack",
-    "/api/me",
-    "/api/requests?after=0",
-  ]);
+  expect(paths().sort()).toEqual(
+    [
+      "/api/accounts",
+      "/api/clients",
+      "/api/integrations/atlassian",
+      "/api/integrations/github",
+      // Task-1566: asked once; its 404 (switch off) hides the token's part.
+      "/api/integrations/github-pat",
+      "/api/integrations/google",
+      "/api/integrations/slack",
+      "/api/me",
+      "/api/requests?after=0",
+      // Task-1607: asked once; its 404 (no instance) hides the section.
+      "/api/integrations/forgejo",
+    ].sort(),
+  );
   expect(host.querySelector('[aria-label="Personal access token"]')).toBeNull();
   const sections = [...host.querySelectorAll("section")].map((section) =>
     section.getAttribute("aria-label"),

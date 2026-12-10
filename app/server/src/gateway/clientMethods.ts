@@ -219,6 +219,9 @@ export function gatewayClientSpeaks(
 /** The minor that adds `github.api`'s `credential: "pat"` (Task-1566). */
 export const GITHUB_API_PAT_MINOR = 7;
 
+/** The minor that adds `forgejo.api` (Task-1607): Pandeck sends it to no older edge. */
+export const FORGEJO_API_MINOR = 8;
+
 export const GATEWAY_CLIENT_PROTOCOL: ConnectionProtocol = {
   version: GATEWAY_CLIENT_VERSION,
   compatible: (version) => CLIENT_VERSION_RE.exec(version)?.[1] === "1",

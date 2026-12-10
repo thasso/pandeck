@@ -35,22 +35,28 @@
  * 1.6, Task-1448) goes out as `github.api` through `remoteGithub.ts`, which
  * reads the coverage after every connect; any other repository's, with
  * `credential: "pat"` (1.7, Task-1566), only to an edge whose handshake
- * named 1.7 or later.
+ * named 1.7 or later. Every Forgejo request (gateway client 1.8, Task-1607)
+ * goes out as `forgejo.api` through `remoteForgejo.ts`, only to an edge
+ * whose handshake named 1.8 or later; its answer is decoded for the call's
+ * own body bound.
  */
 import {
   mirrorRemoteCredentialProfiles,
   type RemoteCredentialProfile,
 } from "./credentialProfiles.ts";
 import { errorText } from "./errors.ts";
+import type { ForgejoGatewayRequest } from "./forgejoClient.ts";
 import type { GithubGatewayRequest } from "./githubClient.ts";
 import {
   CLIENT_METHODS,
+  FORGEJO_API_MINOR,
   GATEWAY_CLIENT_PROTOCOL,
   GITHUB_API_PAT_MINOR,
   FileAnswerRefusal,
   decodeAccounts,
   decodeClientIdentity,
   decodeFileAnswer,
+  decodeForgejoApiAnswer,
   decodeGithubApiAnswer,
   decodeIntegrationStatus,
   decodeLoginEvent,
@@ -86,6 +92,10 @@ import {
   isIntegrationRefusalCode,
   rememberAtlassianStatus,
 } from "./remoteIntegrations.ts";
+import {
+  installRemoteForgejo,
+  type RemoteForgejoResult,
+} from "./remoteForgejo.ts";
 import {
   installRemoteGithub,
   type RemoteGithubResult,
@@ -328,6 +338,9 @@ export function startGatewayClientLink(
       github.connected(
         gatewayClientSpeaks(opened.peerVersion, GITHUB_API_PAT_MINOR),
       );
+      forgejo.connected(
+        gatewayClientSpeaks(opened.peerVersion, FORGEJO_API_MINOR),
+      );
     } catch (err) {
       log(`unavailable: ${failure(err)}`);
       // An unpublished dial goes with its failed connect; the redial replaces it.
@@ -565,6 +578,59 @@ export function startGatewayClientLink(
       },
     },
   );
+  /**
+   * One `forgejo.api` call on the current connection, as `githubCall`: its
+   * signal cancels and settles it at once, and it never throws. Only an
+   * edge whose handshake named 1.8 or later is asked (`unknown_method`
+   * otherwise, nothing sent); the answer is decoded for at most
+   * `maxBodyBytes` of body.
+   */
+  const forgejoCall = async (
+    request: ForgejoGatewayRequest,
+    maxBodyBytes: number,
+    signal: AbortSignal,
+  ): Promise<RemoteForgejoResult> => {
+    const opened = connection;
+    if (!opened) return { ok: false, code: "gateway_unavailable" };
+    if (!gatewayClientSpeaks(opened.peerVersion, FORGEJO_API_MINOR))
+      return { ok: false, code: "unknown_method" };
+    const aborted: RemoteForgejoResult = { ok: false, code: "aborted" };
+    let stop = (): void => {};
+    const stopped = new Promise<RemoteForgejoResult>((resolve) => {
+      stop = () => resolve(aborted);
+      signal.addEventListener("abort", stop, { once: true });
+    });
+    if (signal.aborted) return aborted;
+    try {
+      return await Promise.race([
+        opened
+          .request(
+            CLIENT_METHODS.forgejoApi,
+            encodeClientMessage(request),
+            signal,
+          )
+          .then((answer): RemoteForgejoResult =>
+            signal.aborted
+              ? aborted
+              : {
+                  ok: true,
+                  answer: decodeForgejoApiAnswer(answer, maxBodyBytes),
+                },
+          ),
+        stopped,
+      ]);
+    } catch (err) {
+      if (err instanceof WorkerRequestNotSentError && signal.aborted)
+        return aborted;
+      if (err instanceof WorkerRequestError)
+        return { ok: false, code: err.code };
+      log(`${CLIENT_METHODS.forgejoApi}: ${failure(err)}`);
+      return { ok: false, code: "gateway_unavailable" };
+    } finally {
+      signal.removeEventListener("abort", stop);
+    }
+  };
+  const forgejo = installRemoteForgejo({ call: forgejoCall });
   const uninstallIntegrations = installRemoteIntegrationPort({
     async set(input) {
       return decodeIntegrationStatus(
@@ -990,6 +1056,7 @@ export function startGatewayClientLink(
       uninstallLogins();
       uninstallIntegrations();
       github.uninstall();
+      forgejo.uninstall();
       uninstallTools();
       if (redial) clearTimeout(redial);
       connection?.end("the server link closed");

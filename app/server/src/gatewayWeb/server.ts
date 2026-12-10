@@ -15,7 +15,9 @@
  * set, check and clear under `/api/integrations/github-pat`, else 404;
  * Task-1566), the Google record (with `google.clientId`, "Connect Google"
  * the same way, `/auth/google/callback`, its status with the granted areas,
- * and clear; Task-1573),
+ * and clear; Task-1573), the user's Forgejo access token for the page
+ * config's instance (with `forgejo.baseUrl`, its status, set, check and
+ * clear under `/api/integrations/forgejo`, else 404; Task-1607),
  * clients and MCP tokens (`/api/clients*`, `GatewayWebClients`), the user's
  * clients' requests (`GET /api/requests`, `GatewayWebRequests`), machines'
  * enrollment requests (`/api/enrollments/*`, Task-1410: looked up and decided
@@ -52,6 +54,7 @@ import {
   type GatewayUiEnrollmentCode,
   type GatewayUiEnrollmentRequest,
   type GatewayUiError,
+  type GatewayUiForgejo,
   type GatewayUiGithub,
   type GatewayUiGithubCheck,
   type GatewayUiGithubConnectCode,
@@ -66,6 +69,8 @@ import {
   type GatewayUiSigninCode,
   type GatewayUiSlack,
   type GatewayUiSlackConnectCode,
+  decodeGatewayUiForgejo,
+  decodeGatewayUiForgejoSetRequest,
   decodeGatewayUiGithubCheckRequest,
   decodeGatewayUiGithubPatSetRequest,
   gatewayUiGoogleAreas,
@@ -137,6 +142,7 @@ const GITHUB_CONNECT_PATH = "/api/integrations/github/connect";
 const GITHUB_CALLBACK_PATH = "/auth/github/callback";
 const GITHUB_CHECK_PATH = "/api/integrations/github/check";
 const GITHUB_PAT_PATH = "/api/integrations/github-pat";
+const FORGEJO_PATH = "/api/integrations/forgejo";
 /** Binds a "Connect Google" start to its browser (Task-1573). */
 const GOOGLE_COOKIE = "__Host-pgw_google";
 const GOOGLE_CONNECT_PATH = "/api/integrations/google/connect";
@@ -426,6 +432,7 @@ export async function startGatewayWeb(
       | GatewayUiSlack
       | GatewayUiGithub
       | GatewayUiGithubPat
+      | GatewayUiForgejo
       | GatewayUiGithubCheck,
     headers: Record<string, string> = {},
   ): void =>
@@ -678,6 +685,8 @@ export async function startGatewayWeb(
 
   /** Task-1566: off, every personal access token route answers 404. */
   const githubPats = config.githubPersonalTokens === true;
+  /** Task-1607: without an instance, every Forgejo route answers 404. */
+  const forgejoOffered = config.forgejo !== undefined;
   const githubClientId = config.github?.clientId;
   /**
    * "Connect GitHub" (Task-1445): with `github.clientId`. The App's secret
@@ -993,6 +1002,71 @@ export async function startGatewayWeb(
   };
 
   /**
+   * The user's Forgejo token (Task-1607), only with the page config's
+   * instance: `GET` its status, `POST /set` exactly `{token}` (else
+   * `bad_request` with no call), `POST /check` (one `GET /api/v1/user`),
+   * `POST /clear`. Every answer is rebuilt by the shared decoder, so only
+   * its fixed fields leave, never the token; a log line names the
+   * operation, the user and a fixed outcome only.
+   */
+  const forgejo = async (
+    method: string,
+    path: string,
+    body: Buffer,
+    userId: string,
+    res: ServerResponse,
+    held: <T>(run: () => Promise<T>) => Promise<T>,
+  ): Promise<void> => {
+    const answer = (status: GatewayUiForgejo): void => {
+      const safe = decodeGatewayUiForgejo(status);
+      if (!safe) throw new Error("the Forgejo status did not decode");
+      json(res, 200, safe);
+    };
+    const logged = async <T>(
+      operation: "set" | "check" | "clear",
+      run: () => Promise<T>,
+    ): Promise<T> => {
+      try {
+        const result = await held(run);
+        log(`ui integration forgejo: ${operation} ok user=${userId}`);
+        return result;
+      } catch (err) {
+        log(
+          err instanceof IntegrationsRefusal
+            ? `ui integration forgejo: ${operation} refused (${err.code}) user=${userId}`
+            : `ui integration forgejo: ${operation} failed user=${userId}`,
+        );
+        throw err;
+      }
+    };
+    if (path === FORGEJO_PATH && method === "GET")
+      return answer(
+        await held(() => integrations.forgejoStatus(userId, { check: false })),
+      );
+    if (method !== "POST") return text(res, 404, "not found");
+    if (path === `${FORGEJO_PATH}/set`) {
+      const request = decodeGatewayUiForgejoSetRequest(parseJson(body));
+      if (!request) return json(res, 400, { error: "bad_request" });
+      return answer(
+        await logged("set", () =>
+          integrations.setForgejo(userId, request.token),
+        ),
+      );
+    }
+    if (path === `${FORGEJO_PATH}/check`)
+      return answer(
+        await logged("check", () =>
+          integrations.forgejoStatus(userId, { check: true }),
+        ),
+      );
+    if (path === `${FORGEJO_PATH}/clear`) {
+      await logged("clear", () => integrations.clearForgejo(userId));
+      return noContent(res);
+    }
+    return text(res, 404, "not found");
+  };
+
+  /**
    * `/api/integrations/*` and `/api/clients*`, behind the session; the user
    * comes only from it. Log lines name the user and client ids only.
    */
@@ -1074,6 +1148,12 @@ export async function startGatewayWeb(
           // the vault is asked (`handle` has already read it, bounded).
           if (!githubPats) return text(res, 404, "not found");
           return await githubPat(method, path, body, userId, res, held);
+        }
+        if (path === FORGEJO_PATH || path.startsWith(`${FORGEJO_PATH}/`)) {
+          // No instance: 404 after the session check, before the body is
+          // parsed or the vault is asked.
+          if (!forgejoOffered) return text(res, 404, "not found");
+          return await forgejo(method, path, body, userId, res, held);
         }
         if (path === "/api/integrations/github" && method === "GET") {
           // Answered without a vault call where GitHub is not offered.

@@ -43,6 +43,7 @@ import {
   GOOGLE_ISSUER,
   UserOperationRefusal,
   type AtlassianStatus,
+  type ForgejoStatus,
   type GithubCheck,
   type GithubPatStatus,
   type GithubStatus,
@@ -315,6 +316,25 @@ function browserGithubPat(
 }
 
 /**
+ * What the page gets of the user's Forgejo token (Task-1607): the instance,
+ * whether one is stored, its owner's login, date and problem; never the
+ * token.
+ */
+function browserForgejo(
+  status: ForgejoStatus,
+): Awaited<ReturnType<GatewayWebIntegrations["forgejoStatus"]>> {
+  return status.configured
+    ? {
+        baseUrl: status.baseUrl,
+        configured: true,
+        ...(status.login !== undefined ? { login: status.login } : {}),
+        ...(status.addedAt !== undefined ? { addedAt: status.addedAt } : {}),
+        ...(status.problem !== undefined ? { problem: status.problem } : {}),
+      }
+    : { baseUrl: status.baseUrl, configured: false };
+}
+
+/**
  * What the page's status gets of the user's Google record: connected with
  * the account's email and granted scope string (the route applies the
  * display rule and derives the areas), or a stored record's problem; never
@@ -332,7 +352,7 @@ function browserGoogle(
 }
 
 /**
- * The page's Atlassian credential, Slack, GitHub and Google records over the
+ * The page's Atlassian credential, Slack, GitHub, Google and Forgejo records over the
  * edge's user-scoped operations, and the GitHub repository check over
  * `github`.
  */
@@ -387,6 +407,16 @@ function webIntegrations(
         .then(browserGithubPat, settingsRefusal),
     clearGithubPat: (userId) =>
       operations.clearGithubPat(userId).catch(settingsRefusal),
+    forgejoStatus: (userId, options) =>
+      operations
+        .forgejoStatus(userId, options)
+        .then(browserForgejo, settingsRefusal),
+    setForgejo: (userId, token) =>
+      operations
+        .setForgejoToken(userId, token)
+        .then(browserForgejo, settingsRefusal),
+    clearForgejo: (userId) =>
+      operations.clearForgejoToken(userId).catch(settingsRefusal),
   };
 }
 

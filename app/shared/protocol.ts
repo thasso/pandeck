@@ -1186,6 +1186,12 @@ export interface ForgejoSettings {
   tokenConfigured: boolean;
   /** Optional default owner (org or user) used when a tool call omits one. */
   defaultOwner: string;
+  /**
+   * Where the token is kept: this server's data, or the credential gateway
+   * (client mode, Task-1607), whose page takes it; then no token is entered
+   * here and a local one is never used.
+   */
+  credentialStore: "local" | "gateway";
 }
 
 /** Patch sent by the settings UI. The token is write-only and never echoed back. */

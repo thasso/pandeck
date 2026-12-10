@@ -180,6 +180,8 @@ export const RENDERED_SETTING_PATHS: readonly string[] = [
   "forgejo.baseUrl",
   "forgejo.token",
   "forgejo.defaultOwner",
+  // Client mode hides the token field and points at the gateway page.
+  "forgejo.credentialStore",
   // web-search
   "brave.enabled",
   "brave.apiKey",

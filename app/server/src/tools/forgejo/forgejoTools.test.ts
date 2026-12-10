@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import type { ForgejoApiConfig } from "../../forgejoClient.ts";
+import { createHash } from "node:crypto";
+import type {
+  ForgejoApiConfig,
+  ForgejoGatewayAnswer,
+  ForgejoGatewayRequest,
+} from "../../forgejoClient.ts";
 import type { ToolCallContext } from "../../mcp/tool.ts";
-import { listSessionAttachments } from "../../sessionAttachments.ts";
+import {
+  listSessionAttachments,
+  readSessionAttachmentBytes,
+} from "../../sessionAttachments.ts";
 
 // Override only the settings accessors; keep the client and tools real.
 vi.mock("../../forgejoSettings.ts", async (importActual) => ({
@@ -773,6 +781,137 @@ describe("forgejo_get_content", () => {
       ctxFor("content-download"),
     );
     expect(parse(result).content).toBe("plain text");
+  });
+});
+
+describe("forgejo_get_content through the gateway (Task-1607 AC8)", () => {
+  /** Every byte value, NULs and invalid UTF-8 sequences included. */
+  const binary = Buffer.concat([
+    Buffer.from([0x00, 0xff, 0xc3, 0x28, 0xe2, 0x82, 0x00, 0xf0, 0x28]),
+    Buffer.from(Array.from({ length: 4096 }, (_, i) => i % 256)),
+  ]);
+  const sha = (bytes: Buffer) =>
+    createHash("sha256").update(bytes).digest("hex");
+  const answer = (
+    status: number,
+    body: Buffer | string,
+    location: string | null = null,
+  ): ForgejoGatewayAnswer => ({
+    status,
+    totalCount: null,
+    location,
+    body: Buffer.isBuffer(body) ? body : Buffer.from(body),
+    truncated: false,
+    login: "alice",
+  });
+  const contentsAnswer = answer(
+    200,
+    JSON.stringify({
+      type: "file",
+      path: "assets/blob.bin",
+      size: binary.length,
+      sha: "a",
+      download_url:
+        "https://git.example.com/acme/app/raw/branch/main/assets/blob.bin",
+    }),
+  );
+
+  function gatewayConfig(
+    rawAnswer: (request: ForgejoGatewayRequest) => ForgejoGatewayAnswer,
+  ) {
+    const sent: ForgejoGatewayRequest[] = [];
+    const gateway: ForgejoApiConfig = {
+      baseUrl: "https://git.example.com",
+      gateway: {
+        login: "alice",
+        send: (request) => {
+          sent.push(request);
+          return Promise.resolve(
+            request.mode === "bytes" ? rawAnswer(request) : contentsAnswer,
+          );
+        },
+      },
+    };
+    vi.mocked(getForgejoToolConfig).mockReturnValue(gateway);
+    return sent;
+  }
+
+  test("a non-inlined file arrives as bytes mode and is staged byte for byte, no fetch", async () => {
+    const sent = gatewayConfig(() => answer(200, binary));
+    const fetchMock = vi.fn();
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const result = await forgejoGetContentTool.execute(
+      { repo: "acme/app", path: "assets/blob.bin" } as never,
+      ctxFor("content-gateway-bytes"),
+    );
+    const payload = parse(result);
+    expect(payload.status).toBe("saved_attachment");
+    const staged = readSessionAttachmentBytes(
+      "content-gateway-bytes",
+      payload.attachment.id,
+    );
+    expect(staged && sha(staged.bytes)).toBe(sha(binary));
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(sent.map((r) => [r.mode, r.path, r.maxBytes])).toEqual([
+      ["json", "/repos/acme/app/contents/assets/blob.bin", undefined],
+      ["bytes", "/acme/app/raw/branch/main/assets/blob.bin", 10 * 1024 * 1024],
+    ]);
+    expect(sent.every((r) => r.instance === "https://git.example.com")).toBe(
+      true,
+    );
+  });
+
+  test("an off-instance redirect is fetched here without Authorization", async () => {
+    const sent = gatewayConfig(() =>
+      answer(302, "", "https://lfs.example.net/objects/abc?sig=x"),
+    );
+    const fetchMock = vi.fn(
+      async (_input: string | URL | Request, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        expect(headers.has("authorization")).toBe(false);
+        return new Response(binary, { status: 200 });
+      },
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const result = await forgejoGetContentTool.execute(
+      { repo: "acme/app", path: "assets/blob.bin" } as never,
+      ctxFor("content-gateway-lfs"),
+    );
+    const payload = parse(result);
+    expect(payload.status).toBe("saved_attachment");
+    const staged = readSessionAttachmentBytes(
+      "content-gateway-lfs",
+      payload.attachment.id,
+    );
+    expect(staged && sha(staged.bytes)).toBe(sha(binary));
+    expect(urlsFrom(fetchMock)).toEqual([
+      "https://lfs.example.net/objects/abc?sig=x",
+    ]);
+    // One bytes call through the gateway; the redirect went nowhere else.
+    expect(sent.filter((r) => r.mode === "bytes")).toHaveLength(1);
+  });
+
+  test("an on-instance redirect is asked again once, in bytes mode", async () => {
+    const sent = gatewayConfig((request) =>
+      request.path.includes("/raw/branch/")
+        ? answer(307, "", "/acme/app/raw/commit/0123abcd/assets/blob.bin")
+        : answer(200, binary),
+    );
+    const fetchMock = vi.fn();
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const result = await forgejoGetContentTool.execute(
+      { repo: "acme/app", path: "assets/blob.bin" } as never,
+      ctxFor("content-gateway-hop"),
+    );
+    expect(parse(result).status).toBe("saved_attachment");
+    expect(sent.filter((r) => r.mode === "bytes").map((r) => r.path)).toEqual([
+      "/acme/app/raw/branch/main/assets/blob.bin",
+      "/acme/app/raw/commit/0123abcd/assets/blob.bin",
+    ]);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 

@@ -354,6 +354,7 @@ const defaultSettings: AppSettings = {
     baseUrl: "",
     tokenConfigured: false,
     defaultOwner: "",
+    credentialStore: "local",
   },
   claudeSdk: { enabled: false },
   worktrees: {

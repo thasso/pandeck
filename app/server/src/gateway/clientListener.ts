@@ -764,6 +764,8 @@ export async function startClientListener(
     atlassianSignIn: options.atlassianSignIn === true,
     githubPersonalTokens,
     githubEndpoint: deps.githubApiEndpoint,
+    forgejoBaseUrl: options.forgejoBaseUrl,
+    forgejoEndpoint: deps.forgejoApiEndpoint,
     now,
     integrations: () => deps.tools?.integrations,
     checkSignal,

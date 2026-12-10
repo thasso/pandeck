@@ -409,6 +409,16 @@ routes them through the gateway. A local Google token stays stored and unread by
 the agent tools; the local OAuth routes are unchanged, so a settings card or
 `settings_request_input` can still store one, as for Slack.
 
+In gateway client mode (Task-1607, `docs/pull-requests.md` "Forgejo through the
+gateway (client mode)") Forgejo runs with the token the user stored on the
+gateway's page. `ForgejoSettings.credentialStore` is then `"gateway"` (otherwise
+`"local"`). Settings → Forgejo keeps the toggle, base URL and default owner and
+hides the token field. It says the token is kept on the gateway, and that the
+base URL must name the gateway's instance. A save sends no token, and the server
+refuses a patch carrying one before anything is read or written. Test asks the
+gateway for `/version` and `/user` and calls no Forgejo directly. A local token
+stays stored and unread, as for Google.
+
 ## Cards for secrets and connections
 
 `settings_request_input` raises a `settingsInput` approval card for a `secret`

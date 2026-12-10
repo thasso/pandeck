@@ -201,6 +201,9 @@ function fakeIntegrations() {
     googleStatus: unused,
     connectGoogle: unused,
     clearGoogle: unused,
+    forgejoStatus: unused,
+    setForgejo: unused,
+    clearForgejo: unused,
   };
   return {
     integrations,

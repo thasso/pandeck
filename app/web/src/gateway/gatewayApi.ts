@@ -3,7 +3,8 @@
  * session cookie and, on every POST, the CSRF header. No Pandeck token and no
  * `serverOrigin`. Answers are checked with the shared decoders; any other
  * answer is a `GatewayApiError` carrying the status and the fixed code.
- * Secrets (the Atlassian token, a GitHub personal access token, enrollment
+ * Secrets (the Atlassian token, a GitHub personal access token, a Forgejo
+ * token, enrollment
  * codes, MCP tokens) and a machine's
  * user code travel only in POST bodies and their answers, never in a URL.
  */
@@ -14,6 +15,7 @@ import {
   decodeGatewayUiClients,
   decodeGatewayUiEnrollmentCode,
   decodeGatewayUiEnrollmentRequest,
+  decodeGatewayUiForgejo,
   decodeGatewayUiGithub,
   decodeGatewayUiGithubCheck,
   decodeGatewayUiGithubConnectStart,
@@ -34,6 +36,7 @@ import {
   type GatewayUiEnrollmentCode,
   type GatewayUiEnrollmentRequest,
   type GatewayUiError,
+  type GatewayUiForgejo,
   type GatewayUiGithub,
   type GatewayUiGithubCheck,
   type GatewayUiGithubCheckRequest,
@@ -270,6 +273,43 @@ export async function checkGithubPat(): Promise<GatewayUiGithubPat> {
 
 export async function clearGithubPat(): Promise<void> {
   await post("/api/integrations/github-pat/clear", {});
+}
+
+/**
+ * The user's Forgejo token (Task-1607) for the gateway's one instance;
+ * `null` where the gateway names no instance (its routes answer 404).
+ */
+export async function fetchForgejo(
+  _key: string,
+  signal: AbortSignal,
+): Promise<GatewayUiForgejo | null> {
+  try {
+    return decoded(
+      decodeGatewayUiForgejo(await get("/api/integrations/forgejo", signal)),
+    );
+  } catch (err) {
+    if (err instanceof GatewayApiError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+/**
+ * Stores the token after the gateway checked it with its Forgejo instance;
+ * the token goes only in this POST body and comes back in no answer.
+ */
+export async function setForgejo(token: string): Promise<GatewayUiForgejo> {
+  const response = await post("/api/integrations/forgejo/set", { token });
+  return decoded(decodeGatewayUiForgejo(await response.json()));
+}
+
+/** Asks Forgejo whether the stored token still works. */
+export async function checkForgejo(): Promise<GatewayUiForgejo> {
+  const response = await post("/api/integrations/forgejo/check", {});
+  return decoded(decodeGatewayUiForgejo(await response.json()));
+}
+
+export async function clearForgejo(): Promise<void> {
+  await post("/api/integrations/forgejo/clear", {});
 }
 
 /** The user's Google connection, and whether this gateway offers it. */

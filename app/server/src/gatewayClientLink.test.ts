@@ -1457,6 +1457,75 @@ test("the upload methods: exact requests, the chunk as the one bytes stream, ref
   await assert.rejects(silent);
 });
 
+test("forgejo.api: sent to a 1.8 edge with its bytes intact; never to a 1.7 edge, whose calls say to update the gateway (Task-1607)", async () => {
+  const { forgejoGatewayTransport } = await import("./remoteForgejo.ts");
+  const { forgejoRequest, forgejoDownloadBytes } =
+    await import("./forgejoClient.ts");
+  const { encodeForgejoApiAnswer } = await import("./gateway/clientMethods.ts");
+  const bytes = Buffer.from([0x00, 0xff, 0xc3, 0x28, 0x0a, 0x00]);
+  for (const version of ["gateway-client/1.8", "gateway-client/1.7"]) {
+    const seen: Array<Record<string, unknown>> = [];
+    const edge = await stubEdge(
+      {
+        [CLIENT_METHODS.forgejoApi]: (payload) => {
+          const request = payload.json as Record<string, unknown>;
+          seen.push(request);
+          return Promise.resolve(
+            encodeForgejoApiAnswer({
+              status: 200,
+              totalCount: 3,
+              location: null,
+              body:
+                request.mode === "bytes"
+                  ? bytes
+                  : Buffer.from(JSON.stringify([{ id: 1 }])),
+              truncated: false,
+              login: "fake-forgejo-user",
+            }),
+          );
+        },
+      },
+      version,
+    );
+    const link = linkTo(edge.socketPath);
+    assert.equal(await link.ready, true);
+    const gateway = forgejoGatewayTransport();
+    assert.ok(gateway);
+    const config = { baseUrl: "https://git.example.test", gateway };
+    if (version.endsWith("1.8")) {
+      const res = await forgejoRequest(config, "GET", "/repos/a/b/pulls", {
+        query: { state: "open" },
+      });
+      assert.deepEqual(res.data, [{ id: 1 }]);
+      assert.equal(res.totalCount, 3);
+      assert.deepEqual(seen.at(-1), {
+        instance: "https://git.example.test",
+        method: "GET",
+        path: "/repos/a/b/pulls",
+        query: { state: ["open"] },
+        mode: "json",
+      });
+      const got = await forgejoDownloadBytes(
+        config,
+        "https://git.example.test/a/b/raw/branch/main/x.bin",
+        1024,
+      );
+      assert.deepEqual([...got], [...bytes]);
+      assert.equal(gateway.login, "fake-forgejo-user");
+    } else {
+      await assert.rejects(
+        forgejoRequest(config, "GET", "/repos/a/b/pulls"),
+        /does not forward Forgejo requests; update the gateway/,
+      );
+      assert.equal(seen.length, 0);
+    }
+    await link.close();
+    open.splice(open.indexOf(link), 1);
+    // Closing the link (shutdown) uninstalls its transport.
+    assert.equal(forgejoGatewayTransport(), null);
+  }
+});
+
 test("github.api with credential pat: sent to a 1.7 edge; never to a 1.6 edge, whose link gets no PAT config (Task-1566 V5)", async () => {
   const { githubGatewayPatConfig } = await import("./remoteGithub.ts");
   const { githubRequest } = await import("./githubClient.ts");

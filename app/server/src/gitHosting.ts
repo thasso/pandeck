@@ -78,6 +78,8 @@ import {
   forgejoRefChecks,
   forgejoRequest,
   normalizeForgejoBaseUrl,
+  forgejoPrincipal,
+  hasForgejoCredential,
   resolveForgejoLogin,
 } from "./forgejoClient.ts";
 import { errorText } from "./errors.ts";
@@ -3513,7 +3515,10 @@ interface ForgejoPull {
   updated_at?: string;
 }
 
-/** Forgejo twin of {@link githubViewerTeams}: the user's team ids. */
+/**
+ * Forgejo twin of {@link githubViewerTeams}: the user's team ids, cached per
+ * principal ({@link forgejoPrincipal}), never under another login's.
+ */
 const forgejoTeamsCache = new Map<
   string,
   { at: number; teams: Promise<Set<number> | null> }
@@ -3523,7 +3528,7 @@ function forgejoViewerTeams(
   config: ForgejoApiConfig,
   signal: AbortSignal,
 ): Promise<Set<number> | null> {
-  const key = `${config.baseUrl}#${config.token ?? ""}`;
+  const key = forgejoPrincipal(config);
   const cached = forgejoTeamsCache.get(key);
   if (cached && Date.now() - cached.at < VIEWER_TEAMS_MS) return cached.teams;
   const teams = forgejoRequest<Array<{ id?: number }>>(
@@ -3532,19 +3537,31 @@ function forgejoViewerTeams(
     "/user/teams",
     { query: { limit: 100 }, signal },
   ).then(
-    (res) =>
-      res && Array.isArray(res.data)
+    (res) => {
+      // Answered as someone else (the gateway's token changed owner): their
+      // teams are neither this principal's to keep nor this caller's.
+      if (res.principal !== key) {
+        forget();
+        return null;
+      }
+      return Array.isArray(res.data)
         ? new Set(
             res.data
               .map((team) => team.id)
               .filter((id): id is number => typeof id === "number"),
           )
-        : null,
+        : null;
+    },
     () => {
-      forgejoTeamsCache.delete(key);
+      // Do not pin a failure for the whole window.
+      forget();
       return null;
     },
   );
+  const forget = (): void => {
+    if (forgejoTeamsCache.get(key)?.teams === teams)
+      forgejoTeamsCache.delete(key);
+  };
   forgejoTeamsCache.set(key, { at: Date.now(), teams });
   return teams;
 }
@@ -3837,7 +3854,7 @@ function forgejoProvider(
       );
     },
     async createPullRequest(input) {
-      if (!config.token)
+      if (!hasForgejoCredential(config))
         throw new Error(
           "A Forgejo access token is not configured. Add one in Settings → Forgejo.",
         );
@@ -3858,7 +3875,7 @@ function forgejoProvider(
       return toPullRequestInfo(res.data);
     },
     async markPullRequestReady(prNumber) {
-      if (!config.token)
+      if (!hasForgejoCredential(config))
         throw new Error(
           "A Forgejo access token is not configured. Add one in Settings → Forgejo.",
         );
@@ -3885,7 +3902,7 @@ function forgejoProvider(
       return { title };
     },
     async retargetPullRequest(prNumber, base) {
-      if (!config.token)
+      if (!hasForgejoCredential(config))
         throw new Error(
           "A Forgejo access token is not configured. Add one in Settings → Forgejo.",
         );
@@ -3904,7 +3921,7 @@ function forgejoProvider(
       return res.data?.body ?? "";
     },
     async editPullRequestBody(prNumber, body) {
-      if (!config.token)
+      if (!hasForgejoCredential(config))
         throw new Error(
           "A Forgejo access token is not configured. Add one in Settings → Forgejo.",
         );
@@ -3961,7 +3978,7 @@ function forgejoProvider(
       };
     },
     async mergePullRequest(prNumber, options) {
-      if (!config.token)
+      if (!hasForgejoCredential(config))
         throw new Error(
           "A Forgejo access token is not configured. Add one in Settings → Forgejo.",
         );
@@ -4029,7 +4046,7 @@ function forgejoProvider(
       };
     },
     async closePullRequest(prNumber, options) {
-      if (!config.token)
+      if (!hasForgejoCredential(config))
         throw new Error(
           "A Forgejo access token is not configured. Add one in Settings → Forgejo.",
         );

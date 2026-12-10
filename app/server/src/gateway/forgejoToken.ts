@@ -22,7 +22,7 @@ const TOKEN_RE = /^[\x21-\x7e]{1,255}$/;
 const LOGIN_RE = /^[A-Za-z0-9._-]{1,255}$/;
 
 /** Whether `token` has an access token's shape, checked before any request. */
-function isForgejoToken(token: unknown): token is string {
+export function isForgejoToken(token: unknown): token is string {
   return typeof token === "string" && TOKEN_RE.test(token);
 }
 
