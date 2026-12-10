@@ -2383,55 +2383,62 @@ path above.
   any later tool of theirs, notifications included, stays out until a change
   admits it. `google_gmail_archive` is admitted only as a two-phase write
   ("Gateway writes"), and `google_drive_download` only as a file tool ("Gateway
-  file tools"). Jira and Slack have no list. Every name accepted in a boot stays
-  in the catalog for that boot. Each product has a deferred catalog group that
-  replaces its local group: `gateway-jira` replaces `jira` and is gated by
-  `gatewayJira` (connected and Settings → Jira enabled); `gateway-slack`
-  replaces `slack` and is gated by `gatewaySlack` (connected and Settings →
-  Slack enabled); `gateway-confluence` replaces `confluence` and is gated by
-  `gatewayConfluence` (connected and Settings → Confluence enabled, independent
-  of Jira's toggle); `gateway-github` replaces the four local read groups
-  `github-repositories`, `github-code`, `github-collaboration` and
-  `github-activity` and is gated by `gatewayGithub` (connected and Settings →
-  GitHub enabled; no PAT needed); `gateway-google` replaces the four local
-  groups `google-calendar`, `google-drive`, `google-gmail` and `google-meet` and
-  is gated by `gatewayGoogle` (connected and Settings → Google Workspace
-  enabled; no local Google token needed or read). The four local card reads,
-  `google_calendar_list_events`, `google_meet_list_records`,
-  `google_drive_get_file` and `google_gmail_read`, accept optional `render` in
-  Pandeck and show the local Google cards. Pandeck strips `render` before the
-  gateway call. With `render: true`, Calendar enables descriptions, Meet records
-  and artifacts; Meet enables space details, participants, participant sessions,
-  Calendar matches and artifacts. Both default to full detail while preserving
-  an explicit `detailLevel`. Drive get and Gmail only strip the flag. If the
-  edge schema itself declares `render`, Pandeck leaves schema and args
-  unchanged. For successful rendered reads with a JSON object and boolean
-  `renderRequested`, Pandeck sets `renderRequested: true` and replaces
-  `presentationGuidance` with local card guidance telling the agent not to
-  repeat the full result in text. All other payload fields are preserved. This
-  also applies when the edge declares `render`. Errors, non-JSON answers,
-  unmarked payloads and non-rendered calls stay unchanged. Gmail search is an
-  accepted client-mode exception: its compact rows retain label icons but omit
-  per-message summaries from the payload. Drive and Gmail row-expansion previews
-  still answer 409 until Task-1577 routes them through the gateway. In client
-  mode `github-ci` keeps only `github_watch_pull_request_checks` and
-  `github_get_ref_checks`, which run here, on `github.api` for a covered
-  repository ("GitHub API forwarding"); `github_list_notifications` is not
-  offered (D3). `gateway-github` also holds the file tool `github_download_file`
-  (below); in server mode its local twin sits in `github-code`. A private
-  repository outside the GitHub App's selection is reached by these tools only
-  through the user's personal access token on the gateway ("Tools on the edge",
-  Task-1566); git for it goes through the edge's git route with that token
-  (Task-1567, "Git route: credential"). A connect, a lost connection and a
-  product's toggle reach live sessions as `tools/list_changed` and pi's gate
-  command. The read tools are `sideEffects: "none"`, so Plan keeps them, and a
-  remote name equal to another tool of the persona is left out. Before every
-  call the tool checks the connection, its product's toggle and that the latest
-  listing still offers it, with no gateway call otherwise; then `tools.call`
-  goes out on the link's connection, bounded at 40 s by a cancel (the request
-  stays until the edge answers or the connection ends; that late answer is
-  dropped), except `google_calendar_list_events` and `google_meet_list_records`,
-  bounded at 130 s to outlast the edge's 120 s Calendar and Meet deadlines. Both
+  file tools"). The two reserved server-only reads, `google_drive_preview` and
+  `google_gmail_thread_preview` (`SERVER_READS`), require their exact
+  `google:drive_preview` / `google:gmail_thread_preview` action key, read
+  effect, no `file` key and bounded description/object schema. They can be
+  dispatched privately but never enter any agent catalog. Jira and Slack have no
+  list. Every agent-visible name accepted in a boot stays in the catalog for
+  that boot. Each product has a deferred catalog group that replaces its local
+  group: `gateway-jira` replaces `jira` and is gated by `gatewayJira` (connected
+  and Settings → Jira enabled); `gateway-slack` replaces `slack` and is gated by
+  `gatewaySlack` (connected and Settings → Slack enabled); `gateway-confluence`
+  replaces `confluence` and is gated by `gatewayConfluence` (connected and
+  Settings → Confluence enabled, independent of Jira's toggle); `gateway-github`
+  replaces the four local read groups `github-repositories`, `github-code`,
+  `github-collaboration` and `github-activity` and is gated by `gatewayGithub`
+  (connected and Settings → GitHub enabled; no PAT needed); `gateway-google`
+  replaces the four local groups `google-calendar`, `google-drive`,
+  `google-gmail` and `google-meet` and is gated by `gatewayGoogle` (connected
+  and Settings → Google Workspace enabled; no local Google token needed or
+  read). The four local card reads, `google_calendar_list_events`,
+  `google_meet_list_records`, `google_drive_get_file` and `google_gmail_read`,
+  accept optional `render` in Pandeck and show the local Google cards. Pandeck
+  strips `render` before the gateway call. With `render: true`, Calendar enables
+  descriptions, Meet records and artifacts; Meet enables space details,
+  participants, participant sessions, Calendar matches and artifacts. Both
+  default to full detail while preserving an explicit `detailLevel`. Drive get
+  and Gmail only strip the flag. If the edge schema itself declares `render`,
+  Pandeck leaves schema and args unchanged. For successful rendered reads with a
+  JSON object and boolean `renderRequested`, Pandeck sets
+  `renderRequested: true` and replaces `presentationGuidance` with local card
+  guidance telling the agent not to repeat the full result in text. All other
+  payload fields are preserved. This also applies when the edge declares
+  `render`. Errors, non-JSON answers, unmarked payloads and non-rendered calls
+  stay unchanged. Gmail search is an accepted client-mode exception: its compact
+  rows retain label icons but omit per-message summaries from the payload. Gmail
+  row expansion and Drive card links load their previews through the gateway's
+  server-only reads, without a local Google token (`googlePreviewHttp.ts`,
+  `docs/settings.md`). In client mode `github-ci` keeps only
+  `github_watch_pull_request_checks` and `github_get_ref_checks`, which run
+  here, on `github.api` for a covered repository ("GitHub API forwarding");
+  `github_list_notifications` is not offered (D3). `gateway-github` also holds
+  the file tool `github_download_file` (below); in server mode its local twin
+  sits in `github-code`. A private repository outside the GitHub App's selection
+  is reached by these tools only through the user's personal access token on the
+  gateway ("Tools on the edge", Task-1566); git for it goes through the edge's
+  git route with that token (Task-1567, "Git route: credential"). A connect, a
+  lost connection and a product's toggle reach live sessions as
+  `tools/list_changed` and pi's gate command. The read tools are
+  `sideEffects: "none"`, so Plan keeps them, and a remote name equal to another
+  tool of the persona is left out. Before every call the tool checks the
+  connection, its product's toggle and that the latest listing still offers it,
+  with no gateway call otherwise; then `tools.call` goes out on the link's
+  connection, bounded at 40 s by a cancel (the request stays until the edge
+  answers or the connection ends; that late answer is dropped), except
+  `google_calendar_list_events`, `google_meet_list_records` and the server-only
+  `google_gmail_thread_preview`, bounded at 130 s to outlast their 120 s edge
+  deadlines. Drive preview keeps 30 s on the edge / 40 s on the link. Both
   bounds preserve caller cancellation and drop late answers. Only the edge's
   `tool_error` and `invalid_params` texts reach the agent; every other failure
   is Pandeck's fixed text. A pi open (new, existing, fork or staged replacement)
@@ -2594,11 +2601,11 @@ path above.
     MB/s. A write that succeeded then fails its card as may have written
     (`docs/approvals.md` "Gateway-prepared cards"). Nothing is lost or written
     twice. Check the site before asking again.
-  - Ordinary reads and prepares have 40 s (`TOOL_CALL_MS`); Google Calendar and
-    Meet reads have 130 s (`GOOGLE_READ_CALL_MS`) to exceed the edge's 120 s
-    deadline. At 1.7 MB/s ordinary reads and prepares are late behind a download
-    above about 65 MiB, and behind a 100 MiB download on any link below about
-    2.6 MB/s. Retry a read that timed out.
+  - Ordinary reads and prepares have 40 s (`TOOL_CALL_MS`); Google Calendar,
+    Meet and Gmail thread preview reads have 130 s (`GOOGLE_READ_CALL_MS`) to
+    exceed the edge's 120 s deadline. At 1.7 MB/s ordinary reads and prepares
+    are late behind a download above about 65 MiB, and behind a 100 MiB download
+    on any link below about 2.6 MB/s. Retry a read that timed out.
   - Each figure holds for a call sent as the file starts out. A call that had
     already run t seconds is late once the file takes longer than its limit
     minus t. The edge lets a read run up to 30 s and an apply up to 45 s. A file
@@ -2635,15 +2642,18 @@ path above.
   status either, and a Google read without a Google connection on the gateway
   answers the edge's fixed text. The Gmail archive runs on the gateway behind
   the local card ("Gateway writes"), and the Drive download as a gateway file
-  tool ("Gateway file tools"), one file at a time. The Drive and Gmail previews
-  are not offered in client mode until Task-1577. Pandeck's local Jira,
-  Confluence and Google tools are not offered in client mode; their gateway
-  groups replace them. The edge lists its file tools, and sends file answers, to
-  every `gateway-client/1.x` peer whatever version it announced: a peer before
-  1.2 sees `confluence_download_attachment`, `github_download_file` and
-  `google_drive_download` but cannot take their answers. A Pandeck from before
-  P7a drops the entry at admission (it is not a mapped read), so only other
-  pre-1.2 clients see a tool they cannot use.
+  tool ("Gateway file tools"), one file at a time. Drive and Gmail previews run
+  through server-only gateway reads. The client-mode attachment/extraction
+  exception is detailed under "Google reads": preserve bounded opening text with
+  truncation, or a skip note when no usable bounded extraction is possible;
+  declared over-bound attachments are skipped before fetching. Pandeck's local
+  Jira, Confluence and Google tools are not offered in client mode; their
+  gateway groups replace them. The edge lists its file tools, and sends file
+  answers, to every `gateway-client/1.x` peer whatever version it announced: a
+  peer before 1.2 sees `confluence_download_attachment`, `github_download_file`
+  and `google_drive_download` but cannot take their answers. A Pandeck from
+  before P7a drops the entry at admission (it is not a mapped read), so only
+  other pre-1.2 clients see a tool they cannot use.
 - **Local live test.**
   `pnpm --filter @assistant/server gateway:dev --state-dir <dir>`
   (`gatewayDevMain.ts`) runs the edge's composition (`gatewayEdge.ts`) with the
@@ -3657,6 +3667,19 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   folder or a non-text file answers the edge's own text. Otherwise an answer is
   the local tool's payload with only `timeZone` added.
 
+  Card previews use two additional client-only reads in
+  `gatewayTools/googlePreviews.ts`: `google_drive_preview` needs Drive and
+  `google_gmail_thread_preview` needs Gmail. Both reuse the preview cores; Gmail
+  includes readable attachments. Descriptor `clientOnly` excludes them from
+  `/mcp` listing, deadline aggregation and execution, with execution refused
+  before argument validation or vault access. Pandeck accepts them only as
+  server-only reads, never agent tools. Their edge deadlines are 30 s and 120 s
+  respectively. The HTTP routes send the user's local time zone, enforce
+  connection/toggle/current-listing guards, and strip top-level `timeZone` from
+  a successful JSON-object answer. Older edges answer the routes' 409 "This
+  credential gateway does not offer Google previews." rather than using a local
+  token.
+
   **Order.** Input checks (`timeZone`, then the core's own refusals) run before
   the vault read; then the area gate; then the zone; then the read. The gate
   needs every area the call reads in `gatewayUiGoogleAreas(view.scope)`
@@ -3685,8 +3708,8 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   `^(conferenceRecords|spaces)/[A-Za-z0-9._~-]+(/(participants|participantSessions|transcripts|recordings|entries)/[A-Za-z0-9._~-]+)*$`
   without a `.` or `..` segment before any request uses it. Every 2xx JSON
   answer must have its endpoint's minimum shape (`googleAnswerShapes.ts`; an
-  empty body fails); the attachment endpoint is checked too, though no edge tool
-  reads it. Limits: 16 MiB per JSON answer, 200 requests and 48 MiB per call, 50
+  empty body fails); Gmail previews also read the shape-checked attachment
+  endpoint. Limits: 16 MiB per JSON answer, 200 requests and 48 MiB per call, 50
   pages per listing, and a repeated page token is unreadable. Drive text is read
   only up to `maxChars + 1` decoded UTF-16 units, then the body is cancelled, so
   an error after that prefix is never seen. An abort, a 401, missing scope and a
@@ -3699,6 +3722,37 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   precedence over the status. A Drive export tries the next format only after
   HTTP 400. Result limits: 150,000 characters for `google_drive_search_files`,
   250,000 for the others.
+
+  **Attachment and extraction bounds** (client-mode exception, Task-1577).
+  Before fetching a readable attachment, `attachmentFits` estimates its base64
+  JSON answer as `ceil(declaredBytes / 3) * 4 + 4096`. If that exceeds 16 MiB,
+  the remaining 48 MiB call budget, or the 200-request allowance is exhausted,
+  it is not fetched. Unknown declared sizes remain eligible, with the hard
+  network bounds still authoritative. The preview appends
+  `Attachment: <name> (not read through the gateway: too large)`, counted
+  against the shared text budget including separators, and marks message and
+  payload truncated. Actual answers that violate hard network bounds still fail
+  the call.
+
+  The edge alone uses `googleAttachmentRead.ts` for DOCX and HTML extraction.
+  DOCX filters required document/header/footer XML before asynchronous
+  inflation, processes document first, and inspects at most 256
+  central-directory entries, including irrelevant members. It consumes at most
+  256 KiB expanded bytes per XML entry and 2 MiB cumulatively per attachment, in
+  16 KiB inflation chunks. HTML bodies and attachments use the same 256 KiB
+  per-part / 2 MiB cumulative budgets; multipart HTML body normalization debits
+  its cumulative budget across parts. Linear markup scanning retains bounded
+  tag/entity state, suppresses script/style raw text until its matching closing
+  marker, and yields/checks cancellation every 16,384 input code units. Streams
+  are destroyed on early completion or abort. Scanning/inflation stops at
+  resource or preview text limits, retaining usable opening text and marking
+  truncation. Large ordinary documents are not skipped merely because their XML
+  exceeds 256 KiB. Markup overhead can mean fewer text characters than
+  requested. Only if no usable bounded extraction is possible does an attachment
+  get the same skip note; examples include no usable prefix before a cap, a
+  central-entry count breach or missing/unreadable document entry. Malformed
+  markup is bounded best effort, not a full document validator. Local DOCX/HTML
+  parsing remains unchanged.
 
   **Texts**, answered `tool_error`, never Google's status line, body, reason, a
   header or an input value: input refusals use the local wording without the

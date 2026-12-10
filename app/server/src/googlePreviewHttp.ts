@@ -1,12 +1,22 @@
 import type { ServerResponse } from "node:http";
 import { errorText } from "./errors.ts";
 import { remoteIntegrationPort } from "./remoteIntegrations.ts";
+import {
+  RemoteToolRefusal,
+  remoteToolPort,
+  remoteToolsConnected,
+  remoteProductEnabled,
+  remoteToolDispatchable,
+} from "./remoteTools.ts";
+import {
+  DISABLED,
+  NO_TOOLS,
+  UNREACHABLE,
+  failureText,
+} from "./tools/gateway/remoteReadRules.ts";
+import { userTimeZone } from "./userProfile.ts";
 import { getGoogleDriveFileTextPreview } from "./tools/google/googleDriveTools.ts";
 import { getGmailThreadTextPreview } from "./tools/google/googleGmailTools.ts";
-
-/** The client-mode answer of both previews (Task-1575, U3). */
-export const GOOGLE_PREVIEW_UNAVAILABLE =
-  "Google previews are not available in client mode.";
 
 const SUFFIX = "/preview";
 
@@ -15,11 +25,15 @@ const ROUTES = [
   {
     prefix: "/api/google/drive/file/",
     defaultMaxChars: 20_000,
+    tool: "google_drive_preview",
+    idArg: "fileId",
     preview: getGoogleDriveFileTextPreview,
   },
   {
     prefix: "/api/google/gmail/thread/",
     defaultMaxChars: 30_000,
+    tool: "google_gmail_thread_preview",
+    idArg: "threadId",
     preview: getGmailThreadTextPreview,
   },
 ] as const;
@@ -37,10 +51,8 @@ export function isGooglePreviewPath(pathname: string): boolean {
 
 /**
  * The Drive file and Gmail thread text previews the web's Google cards open.
- * They run with the local Google token, so in client mode (Task-1575) both
- * answer 409 with {@link GOOGLE_PREVIEW_UNAVAILABLE} before reading the id:
- * the gateway holds the Google connection there, and previews through it are
- * Task-1577. Otherwise 200 with the preview, or 500 with the error's text.
+ * Client mode uses server-only gateway reads, never the local Google token.
+ * Server mode retains the local preview and its error handling.
  */
 export async function handleGooglePreviewRequest(
   res: ServerResponse,
@@ -53,9 +65,23 @@ export async function handleGooglePreviewRequest(
   };
   const route = routeOf(requestUrl.pathname);
   if (!route) throw new Error("Not a Google preview route.");
-  if (remoteIntegrationPort()) {
-    answer(409, { error: GOOGLE_PREVIEW_UNAVAILABLE });
-    return;
+  const clientMode = Boolean(remoteIntegrationPort());
+  const port = clientMode ? remoteToolPort() : undefined;
+  if (clientMode) {
+    if (!port || !remoteToolsConnected()) {
+      answer(503, { error: UNREACHABLE });
+      return;
+    }
+    if (!remoteProductEnabled("google")) {
+      answer(409, { error: DISABLED.google });
+      return;
+    }
+    if (!remoteToolDispatchable(route.tool)) {
+      answer(409, {
+        error: "This credential gateway does not offer Google previews.",
+      });
+      return;
+    }
   }
   try {
     const id = decodeURIComponent(
@@ -64,7 +90,60 @@ export async function handleGooglePreviewRequest(
     const maxChars = Number(
       requestUrl.searchParams.get("maxChars") ?? route.defaultMaxChars,
     );
-    answer(200, await route.preview(id, maxChars));
+    if (!clientMode) {
+      answer(200, await route.preview(id, maxChars));
+      return;
+    }
+    const controller = new AbortController();
+    const onClose = () => controller.abort();
+    res.once("close", onClose);
+    try {
+      let result;
+      try {
+        result = await port!.call(
+          route.tool,
+          {
+            [route.idArg]: id,
+            maxChars: Number.isFinite(maxChars)
+              ? maxChars
+              : route.defaultMaxChars,
+            timeZone: userTimeZone(),
+          },
+          controller.signal,
+        );
+      } catch (err) {
+        answer(503, {
+          error:
+            err instanceof RemoteToolRefusal && err.code === "tools_unavailable"
+              ? NO_TOOLS
+              : UNREACHABLE,
+        });
+        return;
+      }
+      if (!result.ok) {
+        answer(502, { error: failureText(route.tool, result) });
+        return;
+      }
+      let payload: unknown;
+      try {
+        payload = JSON.parse(result.text);
+      } catch {
+        /* Invalid answers share the fixed shape error below. */
+      }
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+        answer(502, {
+          error: "The gateway answered something this server can't show.",
+        });
+        return;
+      }
+      const { timeZone: _timeZone, ...preview } = payload as Record<
+        string,
+        unknown
+      >;
+      answer(200, preview);
+    } finally {
+      res.off("close", onClose);
+    }
   } catch (err) {
     answer(500, { error: errorText(err) });
   }
