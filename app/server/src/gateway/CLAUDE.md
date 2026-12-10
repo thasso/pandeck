@@ -50,11 +50,11 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
   value or body, nor a refusal any request or upstream string; a profile name
   comes only from the registry.
 - Streaming forwarders `pipe` both ways, never unchecked `on("data")`: a paused
-  client holds the upstream back. Only `github.api` collects: its allowlist only
-  (shared mutations; `updateRefs` deletes only): ≤1 MiB request JSON, ≤16 MiB
-  answer, fixed deadline, cancel; an answer keeps its slot until flushed or
-  discarded; a paused peer ends at the drain bound. Local failures: fixed
-  `GITHUB_API_FAILURES` codes, no GitHub status or body.
+  client holds the upstream back. Only `github.api`/`forgejo.api` collect:
+  allowlist only (`updateRefs` deletes only), pinned host first, no redirect, ≤1
+  MiB request, ≤16 MiB answer (Forgejo ≤56 MiB), fixed deadline, cancel; an
+  answer holds its slot until flushed/discarded; a paused peer ends at the drain
+  bound. Local failures: fixed `*_API_FAILURES` codes.
 - `GATEWAY_REFUSAL_MARKER` marks only provider-shaped local refusals (provider,
   push routes): needs-login, never a dead login (`loginEnded`).
 - `verifiedEngines.json` changes only with that engine's contract test green and

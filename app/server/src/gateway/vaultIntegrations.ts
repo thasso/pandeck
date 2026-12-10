@@ -235,10 +235,13 @@ const PROVIDERS: Record<
 };
 
 /**
- * The token-only integration (Task-1566): no OAuth record, no refresh, and
- * kept only by a sealing vault.
+ * The token-only integrations (`github-pat` Task-1566, `forgejo` Task-1607):
+ * no OAuth record, no refresh, and kept only by a sealing vault.
  */
-const GITHUB_PAT = "github-pat";
+const TOKEN_ONLY: ReadonlySet<Integration> = new Set(["github-pat", "forgejo"]);
+const isTokenOnly = (
+  integration: Integration,
+): integration is "github-pat" | "forgejo" => TOKEN_ONLY.has(integration);
 
 /** The in-memory half of an OAuth record. */
 interface AccessView {
@@ -372,7 +375,7 @@ function oauthRecordOf(
   text: string,
   integration: Integration,
 ): OAuthRecord | "malformed" | undefined {
-  if (integration === GITHUB_PAT)
+  if (isTokenOnly(integration))
     return claimsOAuth(text) ? "malformed" : undefined;
   const provider = PROVIDERS[integration];
   const fields = fieldsOf(text);
@@ -1113,8 +1116,8 @@ export function createVaultIntegrations(
       if (!stateDir) return Promise.resolve(UNAVAILABLE);
       // Only a connect writes an OAuth record: an edge cannot plant one, and
       // a Slack credential is never anything else.
-      if (integration === GITHUB_PAT) {
-        // PD10: a personal access token is never on disk unsealed.
+      if (isTokenOnly(integration)) {
+        // PD10: a token-only record is never on disk unsealed.
         if (!options.written)
           return Promise.resolve({ ok: false, unsealed: true } as const);
       } else if (!PROVIDERS[integration].tokenRecords)

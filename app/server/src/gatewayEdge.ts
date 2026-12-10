@@ -615,6 +615,9 @@ export async function startEdge(
       ...(ui?.githubPersonalTokens === true
         ? { githubPersonalTokens: true }
         : {}),
+      // Task-1607: the one Forgejo instance `forgejo.api` sends a token to,
+      // read here once; a change needs an edge restart.
+      ...(ui?.forgejo ? { forgejoBaseUrl: ui.forgejo.baseUrl } : {}),
       // Zero-click enrollment (Task-1410 PR2): a devbox's Google token for
       // Coder's client, admitted by the page's own allow rule, approves its
       // request; the users it finds or creates are the page issuer's. One

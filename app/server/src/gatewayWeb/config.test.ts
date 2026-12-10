@@ -599,6 +599,31 @@ test("githubPersonalTokens: off unless exactly true; any other value refuses wit
   }
 });
 
+test("forgejo: absent by default; baseUrl normalized; anything else refuses without echoing it (Task-1607)", () => {
+  assert.equal(loadGatewayWebConfig(fixture().file).forgejo, undefined);
+  assert.deepEqual(
+    loadGatewayWebConfig(
+      fixture(
+        (c) => (c.forgejo = { baseUrl: "https://Git.Example.test/forgejo/" }),
+      ).file,
+    ).forgejo,
+    { baseUrl: "https://git.example.test/forgejo" },
+  );
+  for (const value of [
+    "https://git.example.test",
+    [],
+    { baseUrl: "http://git.example.test" },
+    { baseUrl: "https://u:p@git.example.test" },
+    { baseUrl: "https://git.example.test/?q=1" },
+    { baseUrl: FAKE_MISPLACED_VALUE },
+    { baseUrl: "https://git.example.test", token: FAKE_MISPLACED_VALUE },
+  ]) {
+    const message = refusal(fixture((c) => (c.forgejo = value)).file);
+    assert.match(message, /^gateway UI config: forgejo/);
+    assert.ok(!message.includes(String(FAKE_MISPLACED_VALUE)), message);
+  }
+});
+
 /** D-S1 (Task-1573), in that order: the default "Connect Google" scopes. */
 const D_S1_GOOGLE_SCOPES = [
   "openid",

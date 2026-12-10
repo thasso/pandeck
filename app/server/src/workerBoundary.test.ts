@@ -375,6 +375,7 @@ const scans = new Map(
     ...sourceModules(),
     resolve(SRC_ROOT, "../../shared/openAiCompatibleValidation.ts"),
     resolve(SRC_ROOT, "../../shared/accountRanking.ts"),
+    resolve(SRC_ROOT, "../../shared/forgejoInstance.ts"),
   ].map((file) => [relative(SRC_ROOT, file), scanModule(file)]),
 );
 
@@ -460,6 +461,8 @@ test("the Worker side reaches no server state", () => {
  */
 const GATEWAY_ALLOWED = new Set([
   "../../shared/accountRanking.ts",
+  // The Forgejo instance rule the page, the edge and Pandeck share (Task-1607).
+  "../../shared/forgejoInstance.ts",
   "../../shared/openAiCompatibleValidation.ts",
   "errors.ts",
   // The GraphQL mutations `github.api` matches by exact document (Task-1448).
@@ -588,6 +591,10 @@ const GATEWAY_EDGE = [
   // The user's GitHub personal access token: shape, record, `GET /user`
   // and the identity proof rule (Task-1566).
   "githubPat",
+  // `forgejo.api`'s allowlist and forwarder, and the user's Forgejo token:
+  // shape, record and `GET /api/v1/user` (Task-1607).
+  "forgejoApi",
+  "forgejoToken",
   // The model port's git push route and its tickets (Task-1447).
   "gitPush",
   // Its import-free head and framing parsers, and its raw handler.
@@ -895,6 +902,7 @@ test("the edge's result vetting is imported only from its tools", () => {
 const GATEWAY_WEB_ALLOWED = new Set([
   "oauth4webapi",
   "@assistant/shared/gatewayUi",
+  "@assistant/shared/forgejoInstance",
   "webStatic.ts",
 ]);
 
@@ -929,6 +937,14 @@ test("only the edge's entry loads its sign-in, which alone uses the OIDC library
     assert.ok(target.startsWith("node:"), `webStatic.ts imports ${target}`);
   const shared = scanModule(resolve(SRC_ROOT, "../../shared/gatewayUi.ts"));
   assert.deepEqual([...shared.imports], [], "the shared leaf imports nothing");
+  const instance = scanModule(
+    resolve(SRC_ROOT, "../../shared/forgejoInstance.ts"),
+  );
+  assert.deepEqual(
+    [...instance.imports],
+    [],
+    "the Forgejo instance rule imports nothing",
+  );
 });
 
 test("only the server links and the error classifier import the gateway", () => {

@@ -453,8 +453,8 @@ describe("V4: around the matrix", () => {
     },
   );
 
-  test('credential "pat" decodes, and the protocol is gateway-client/1.7', () => {
-    assert.equal(GATEWAY_CLIENT_VERSION, "gateway-client/1.7");
+  test('credential "pat" decodes, and the protocol is at least gateway-client/1.7 (1.8 adds forgejo.api)', () => {
+    assert.equal(GATEWAY_CLIENT_VERSION, "gateway-client/1.8");
     assert.deepEqual(decodeGithubApiRequest(payloadOf(REPO_GET)), {
       method: "GET",
       path: REPO,
