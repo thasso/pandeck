@@ -37,6 +37,14 @@
  * `prepare` takes the declared sources only as a host option, and `apply`
  * consumes the connection's sealed upload synchronously before its timer is
  * armed, which then runs to the upload deadline.
+ *
+ * The user's tool exposure policy (Task-1551) reaches the host only as the
+ * caller's `exposed` predicate, for the caller's channel. The listings drop
+ * what it turns off, and every entry (`call`, `callForClient`, `prepare`,
+ * `apply`, `mcpCall`) refuses such a tool right after the registry lookup,
+ * before arguments, file permits, uploads and any credential read, with
+ * `PANDECK_TOOL_OFF` or `MCP_TOOL_OFF`, logged as `off`. An apply refused
+ * so says `effects: "none"`.
  */
 import { createHash } from "node:crypto";
 import {
@@ -87,6 +95,12 @@ const DEFAULT_MAX_RESULT_CHARS = 60_000;
 export interface ToolCaller extends CredentialSource {
   /** The calling client, from the registry; only logged. */
   clientId: string;
+  /**
+   * Whether the user's tool exposure policy (Task-1551) offers `name` on
+   * this caller's channel; the gateway supplies it and the host refuses an
+   * unexposed tool before any credential read.
+   */
+  exposed(name: string): boolean;
   /** Aborts when the caller goes away. */
   signal?: AbortSignal;
   /**
@@ -165,10 +179,15 @@ export interface ToolHost {
     request: import("./jiraApi.ts").JiraApiRequest,
     caller: ToolCaller,
   ): Promise<import("./jiraApi.ts").JiraApiAnswer>;
-  /** The gateway client's listing: every registered tool. */
-  list(): ListedTool[];
-  /** `/mcp`'s listing: the tools `mcpVisible` admits (P7b, v07 R2). */
-  mcpList(): McpListedTool[];
+  /** The gateway client's listing: every registered tool `exposed` offers. */
+  list(exposed: (name: string) => boolean): ListedTool[];
+  /**
+   * `/mcp`'s listing: the tools `mcpVisible` admits (P7b, v07 R2) and
+   * `exposed` offers (Task-1551).
+   */
+  mcpList(exposed: (name: string) => boolean): McpListedTool[];
+  /** The names `/mcp` admits, whatever any policy says. */
+  mcpNames(): string[];
   /**
    * `/mcp`'s one call, a write included (v09 U1). A file tool runs under its
    * `file.mcp` spec; one without it is "No such tool.".
@@ -217,6 +236,10 @@ interface ApplyOptions {
 }
 
 export const NO_SUCH_TOOL = "No such tool.";
+/** A tool the user turned off for the caller's channel (Task-1551). */
+const PANDECK_TOOL_OFF =
+  "This tool is turned off for Pandeck on the gateway page.";
+const MCP_TOOL_OFF = "This tool is turned off for /mcp on the gateway page.";
 const PREPARE_TIMEOUT =
   "Preparing the changes took too long; nothing was written. Send fewer items.";
 const PREPARE_CANCELLED = "The call was cancelled; nothing was written.";
@@ -928,6 +951,22 @@ export function createToolHost(
       `tool ${name ?? "(unknown)"}${phase} client ${caller.clientId} ${answer.ok ? "ok" : answer.code} ${Date.now() - started}ms`,
     );
 
+  /**
+   * The policy's refusal on `route` (Task-1551): a fixed text, built and
+   * logged here, never by the gateway; nothing was read or sent.
+   */
+  const offAnswer = (route: Route) => ({
+    ok: false as const,
+    code: "tool_error" as const,
+    message: route === "mcp" ? MCP_TOOL_OFF : PANDECK_TOOL_OFF,
+  });
+  const loggedOff = (
+    tool: ToolDescriptor,
+    phase: string,
+    caller: ToolCaller,
+    started: number,
+  ) => logged(tool.name, phase, caller, started, { ok: false, code: "off" });
+
   /** One call on `route`, logged; never throws. */
   const callOn = async (
     name: string,
@@ -937,6 +976,15 @@ export function createToolHost(
   ): Promise<Ran> => {
     const started = Date.now();
     const tool = byName.get(name);
+    // On `/mcp` a file tool without `file.mcp` stays unknown (`run`).
+    if (
+      tool &&
+      (route === "client" || mcpVisible(tool)) &&
+      !caller.exposed(tool.name)
+    ) {
+      loggedOff(tool, "", caller, started);
+      return { answer: offAnswer(route) };
+    }
     const ran: Ran = tool
       ? await run(tool, args, caller, route).catch((): Ran => ({
           answer: {
@@ -974,29 +1022,32 @@ export function createToolHost(
 
   return {
     jiraApi: createJiraApi(log),
-    list: () =>
-      tools.map((tool) => ({
-        name: tool.name,
-        description: tool.description,
-        inputSchema: tool.inputSchema,
-        effect: tool.effect,
-        actionKey: tool.actionKey,
-        ...((tool.integration === "atlassian" ||
-          tool.integration === "google") &&
-        tool.phases
-          ? { twoPhase: true as const }
-          : {}),
-        ...(tool.file
-          ? {
-              file: {
-                limitParam: tool.file.limitParam,
-                defaultBytes: tool.file.defaultBytes,
-                maxBytes: tool.file.maxBytes,
-              },
-            }
-          : {}),
-      })),
-    mcpList: () => [...mcpListed],
+    list: (exposed) =>
+      tools
+        .filter((tool) => exposed(tool.name))
+        .map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          inputSchema: tool.inputSchema,
+          effect: tool.effect,
+          actionKey: tool.actionKey,
+          ...((tool.integration === "atlassian" ||
+            tool.integration === "google") &&
+          tool.phases
+            ? { twoPhase: true as const }
+            : {}),
+          ...(tool.file
+            ? {
+                file: {
+                  limitParam: tool.file.limitParam,
+                  defaultBytes: tool.file.defaultBytes,
+                  maxBytes: tool.file.maxBytes,
+                },
+              }
+            : {}),
+        })),
+    mcpList: (exposed) => mcpListed.filter((tool) => exposed(tool.name)),
+    mcpNames: () => mcpListed.map((tool) => tool.name),
     async mcpCall(name, args, caller) {
       const { answer, uri } = await callOn(name, args, caller, "mcp");
       if (!answer.ok) return answer;
@@ -1015,7 +1066,9 @@ export function createToolHost(
     call,
     async callForClient(name, args, caller) {
       const tool = byName.get(name);
-      if (tool?.effect !== "write") return call(name, args, caller);
+      // An off write is refused as off (`callOn`), before its phase rule.
+      if (tool?.effect !== "write" || !caller.exposed(tool.name))
+        return call(name, args, caller);
       const answer: ToolAnswer = {
         ok: false,
         code: "invalid_params",
@@ -1027,6 +1080,10 @@ export function createToolHost(
     async prepare(name, args, caller, prepareOptions) {
       const started = Date.now();
       const tool = twoPhaseTool(name);
+      if (tool && !caller.exposed(tool.name)) {
+        loggedOff(tool, " prepare", caller, started);
+        return offAnswer("client");
+      }
       const answer: PrepareAnswer = tool
         ? await runPrepare(tool, args, caller, prepareOptions?.uploads).catch(
             (): PrepareAnswer => ({
@@ -1041,8 +1098,13 @@ export function createToolHost(
     },
     async apply(name, request, caller, applyOptions) {
       const started = Date.now();
-      // An unknown name never consumes the upload (v09 P1(c) step 1).
+      // An unknown name never consumes the upload (v09 P1(c) step 1), nor
+      // does an off one (Task-1551): nothing is read, consumed or sent.
       const tool = twoPhaseTool(name);
+      if (tool && !caller.exposed(tool.name)) {
+        loggedOff(tool, " apply", caller, started);
+        return { ...offAnswer("client"), effects: "none" };
+      }
       const consumed = tool ? consumeUpload(applyOptions, request, caller) : {};
       const ran: ApplyAnswer = !tool
         ? {

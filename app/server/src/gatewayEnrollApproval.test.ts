@@ -147,6 +147,7 @@ const TOOLS: EdgeTools = {
   host: {
     jiraApi: () => Promise.reject(new Error("unused")),
     list: () => [],
+    mcpNames: () => [],
     callForClient: () => Promise.reject(new Error("unused")),
     prepare: () => Promise.reject(new Error("unused")),
     apply: () => Promise.reject(new Error("unused")),

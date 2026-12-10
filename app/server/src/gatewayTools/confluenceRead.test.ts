@@ -144,6 +144,7 @@ afterEach(() => {
 function tokenCaller(signal?: AbortSignal): ToolCaller {
   return {
     clientId: "client-1",
+    exposed: () => true,
     credential: () =>
       Promise.resolve({
         ok: true,
@@ -156,6 +157,7 @@ function tokenCaller(signal?: AbortSignal): ToolCaller {
 function oauthCaller(): ToolCaller {
   return {
     clientId: "client-1",
+    exposed: () => true,
     credential: () =>
       Promise.resolve({
         ok: true,

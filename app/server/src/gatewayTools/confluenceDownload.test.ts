@@ -57,6 +57,7 @@ function caller(
     : encodeAtlassianCredential(FAKE);
   const result = {
     clientId: "client-1",
+    exposed: () => true,
     reads: 0,
     credential: () => {
       result.reads += 1;
@@ -136,7 +137,7 @@ test("the edge tool has the local tool's schema and description, a 150 s deadlin
   // Its `/mcp` form (Task-1441 P7b), pinned in `mcpFiles.test.ts`.
   assert.ok(mcp);
   const listed = createToolHost(EDGE_TOOLS, { log: () => {} })
-    .list()
+    .list(() => true)
     .find((tool) => tool.name === "confluence_download_attachment");
   assert.ok(listed?.file);
 });

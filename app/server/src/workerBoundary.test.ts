@@ -618,6 +618,8 @@ const GATEWAY_EDGE = [
   // The client model port's request log and its credential classes (Task-1430).
   "requestCredential",
   "requestLog",
+  // Each user's tool exposure policy (Task-1551): data only, no tool code.
+  "toolExposure",
   "upstreams",
   // The user-scoped account and login operations both renderers call.
   "userOperations",

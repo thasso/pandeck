@@ -327,6 +327,7 @@ test("a write while the gateway runs another for the user: integration_busy reac
     host: {
       jiraApi: () => Promise.reject(new Error("unused")),
       list: () => [],
+      mcpNames: () => [],
       callForClient: () => Promise.reject(new Error("unused")),
       prepare: () => Promise.reject(new Error("unused")),
       apply: () => Promise.reject(new Error("unused")),
@@ -599,7 +600,7 @@ test("the real edge listing gives client mode exactly the three Confluence reads
   const { host } = createEdgeTools({ log: () => {} });
   const edge = await stubEdge({
     [CLIENT_METHODS.toolsList]: () =>
-      Promise.resolve(encodeClientMessage({ tools: host.list() })),
+      Promise.resolve(encodeClientMessage({ tools: host.list(() => true) })),
   });
   const link = linkTo(edge.socketPath);
   assert.equal(await link.ready, true);
@@ -1211,7 +1212,7 @@ test("a gateway card whose apply times out fails MAY_HAVE_WRITTEN; a late answer
   let answerLate!: () => void;
   const edge = await stubEdge({
     [CLIENT_METHODS.toolsList]: () =>
-      Promise.resolve(encodeClientMessage({ tools: host.list() })),
+      Promise.resolve(encodeClientMessage({ tools: host.list(() => true) })),
     [CLIENT_METHODS.toolsApply]: () => {
       applies++;
       return new Promise((resolve) => {

@@ -6,7 +6,9 @@
  * the integrations' credential checks. The edge's entry
  * injects them (`gatewayTools/index.ts`); `gateway/` holds no tool code or
  * package. The gateway hands tools typed credential outcomes and never
- * builds a tool error. Types only (`workerBoundary.test.ts`).
+ * builds a tool error; the user's tool exposure policy (Task-1551) reaches
+ * the host only as the caller's `exposed` predicate. Types only
+ * (`workerBoundary.test.ts`).
  */
 import type http from "node:http";
 
@@ -20,6 +22,12 @@ export type CredentialOutcome =
 
 interface McpCaller {
   clientId: string;
+  /**
+   * Whether the user's tool exposure policy (Task-1551) offers `name` on
+   * the caller's channel. The gateway only supplies it from its store; the
+   * host lists and refuses by it.
+   */
+  exposed(name: string): boolean;
   /** Asks the vault on every call and keeps nothing; never rejects. */
   credential(
     integration: "atlassian" | "slack" | "github" | "google",
@@ -172,7 +180,10 @@ export interface EdgeTools {
     ): Promise<
       { ok: true; body: string } | { ok: false; code: string; status?: number }
     >;
-    list(): ListedTool[];
+    /** Every tool `exposed` offers. */
+    list(exposed: (name: string) => boolean): ListedTool[];
+    /** The names `/mcp` admits, whatever any policy says. */
+    mcpNames(): string[];
     /** A client's `tools.call`: a write tool is refused before any read. */
     callForClient(
       name: string,

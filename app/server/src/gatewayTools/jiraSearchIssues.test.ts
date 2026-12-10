@@ -57,6 +57,7 @@ afterEach(() => {
 function tokenCaller(signal?: AbortSignal): ToolCaller {
   return {
     clientId: "client-1",
+    exposed: () => true,
     credential: () =>
       Promise.resolve({
         ok: true,
@@ -69,6 +70,7 @@ function tokenCaller(signal?: AbortSignal): ToolCaller {
 function oauthCaller(): ToolCaller {
   return {
     clientId: "client-1",
+    exposed: () => true,
     credential: () =>
       Promise.resolve({
         ok: true,
@@ -525,6 +527,7 @@ test("D4 is unchanged by the write tool's stricter check: a reason that is only 
   const credential = { ...FAKE, token: "zzSLICEKEY-1234567890zz" };
   const caller: ToolCaller = {
     clientId: "client-1",
+    exposed: () => true,
     credential: () =>
       Promise.resolve({
         ok: true,

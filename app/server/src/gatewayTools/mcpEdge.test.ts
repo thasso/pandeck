@@ -207,6 +207,8 @@ async function edgeWith({
     handleMcp: (req, res, caller) =>
       inner.handleMcp(req, res, {
         clientId: caller.clientId,
+        // The listener's per-user `/mcp` predicate, passed through.
+        exposed: (name) => caller.exposed(name),
         credential: async (integration, signal) => {
           seams.signals.push(signal);
           if (seams.locked) return { ok: false, locked: true };
@@ -533,6 +535,56 @@ test("an SDK client lists and calls jira_get_issue through the relay, with its o
   });
   assert.equal(refused.status, 401);
   assert.deepEqual(JSON.parse(refused.text), { error: "mcp token required" });
+});
+
+test("Task-1551: a tool A turned off for /mcp is gone from A's tools/list and refused unread; B, and A's Pandeck channel, still run it", async () => {
+  const { e, a1, b1, tokens, linkA } = await twoUsers();
+  assert.deepEqual(
+    e.gateway.clients!.toolExposure.set("A", "jira_get_issue", "mcp", false),
+    { ok: true },
+  );
+  const clientA = await mcpClient(a1.url, tokens.a1);
+  const namesA = (await clientA.listTools()).tools.map((tool) => tool.name);
+  assert.equal(namesA.includes("jira_get_issue"), false);
+  assert.ok(namesA.includes("jira_search_issues"));
+  const before = e.seams.signals.length;
+  const refused = await clientA.callTool({
+    name: "jira_get_issue",
+    arguments: { issue: "OPS-73" },
+  });
+  assert.equal(refused.isError, true);
+  assert.equal(
+    textOf(refused),
+    "This tool is turned off for /mcp on the gateway page.",
+  );
+  // No credential was asked for and nothing went out.
+  assert.equal(e.seams.signals.length, before);
+  assert.equal(outbound.length, 0);
+  assert.ok(
+    e.lines.some((line) =>
+      new RegExp(`^tool jira_get_issue client ${a1.clientId} off \\d+ms$`).test(
+        line,
+      ),
+    ),
+  );
+
+  const clientB = await mcpClient(b1.url, tokens.b1);
+  const namesB = (await clientB.listTools()).tools.map((tool) => tool.name);
+  assert.ok(namesB.includes("jira_get_issue"));
+  const b = await clientB.callTool({
+    name: "jira_get_issue",
+    arguments: { issue: "X-1" },
+  });
+  assert.equal(b.isError, undefined);
+  assert.equal(outbound.at(-1)!.url.host, B_SITE);
+
+  // A's Pandeck channel is its own switch: still on.
+  const viaLink = await linkA.tool({
+    name: "jira_get_issue",
+    args: { issue: "OPS-73" },
+  });
+  assert.equal(viaLink.ok, true);
+  assert.equal(outbound.at(-1)!.url.host, A_SITE);
 });
 
 test("a userId in an integration payload is ignored: only the client's user is touched", async () => {

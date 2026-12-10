@@ -780,6 +780,7 @@ async function observeGateway(oracle: UploadCase): Promise<Observed> {
       host,
       () => ({
         clientId: "oracle-client",
+        exposed: () => true,
         credential: () => Promise.resolve({ ok: true as const, credential }),
       }),
       linkDecoders,
@@ -788,7 +789,7 @@ async function observeGateway(oracle: UploadCase): Promise<Observed> {
   );
   updateConfluenceSettings({ enabled: true });
   try {
-    applyListing(acceptRemoteTools(host.list()));
+    applyListing(acceptRemoteTools(host.list(() => true)));
     const tool = remoteToolsFor("confluence").find(
       (candidate) => candidate.name === "confluence_mutate_page",
     )!;

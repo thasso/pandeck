@@ -92,6 +92,7 @@ function callerOf(
   const reads: string[] = [];
   return {
     clientId: "client-google-1",
+    exposed: () => true,
     reads,
     ...(signal ? { signal } : {}),
     credential: (integration) => {

@@ -12,6 +12,8 @@
  *    the query and body rules, else `github_not_allowed`; an encoded `/` is
  *    refused in every segment but `issues.labelRemove`'s last, the label
  *    name, where it is data (Task-1450);
+ *    then, for a request tagged `tool` (1.8, Task-1551) with a tool the
+ *    user turned off for Pandeck, `github_tool_off`;
  * 3. takes a slot, at most `perClient` per client and `perEdge` in all, else
  *    `github_busy`;
  * 4. reads the user's GitHub view from the vault (`integrations.get`, user
@@ -1027,6 +1029,12 @@ export interface GithubApiDeps {
    * `github-pat` record is read.
    */
   githubPersonalTokens?: boolean;
+  /**
+   * Whether the user turned the Pandeck-hosted `tool` off for Pandeck
+   * (Task-1551, the edge's tool exposure store): a request tagged with it is
+   * refused `github_tool_off` before its slot and any vault read.
+   */
+  toolOff: (userId: string, tool: string) => boolean;
   log: (line: string) => void;
   /** Test seam: where to connect for api.github.com; TLS still checks it. */
   endpoint?: TokenEndpoint | undefined;
@@ -1292,6 +1300,12 @@ export function createGithubApi(deps: GithubApiDeps): GithubApi {
         const match = matchGithubApi(request);
         if (!match) throw new CallEnd("github_not_allowed");
         id = match.id;
+        // Attribution only: the tag never changes routing or credential.
+        if (
+          request.tool !== undefined &&
+          deps.toolOff(client.userId, request.tool)
+        )
+          throw new CallEnd("github_tool_off");
         release = take(client.id);
         if (!release) throw new CallEnd("github_busy");
         if (output) {

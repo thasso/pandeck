@@ -55,6 +55,7 @@ afterEach(() => {
 
 const caller: ToolCaller = {
   clientId: "client-1",
+  exposed: () => true,
   credential: () =>
     Promise.resolve({ ok: true, credential: JSON.stringify(VIEW) }),
 };

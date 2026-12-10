@@ -253,6 +253,7 @@ function callerOf(
   const reads: string[] = [];
   return {
     clientId: "client-google-1",
+    exposed: () => true,
     reads,
     ...(signal ? { signal } : {}),
     credential: (integration) => {
@@ -270,6 +271,7 @@ function heldCaller(signal?: AbortSignal) {
   let release: () => void = () => {};
   const caller: ToolCaller = {
     clientId: "client-google-1",
+    exposed: () => true,
     ...(signal ? { signal } : {}),
     credential: () =>
       new Promise<CredentialOutcome>((resolve) => {
@@ -887,13 +889,13 @@ describe("google_gmail_archive routes (AC1, AC5)", () => {
 
   test("the client listing is two-phase with the local description; /mcp's says no approval", () => {
     const listed = host()
-      .list()
+      .list(() => true)
       .find((tool) => tool.name === NAME);
     assert.equal(listed?.twoPhase, true);
     assert.equal(listed?.effect, "write");
     assert.equal(listed?.actionKey, "google:write");
     const mcp = host()
-      .mcpList()
+      .mcpList(() => true)
       .find((tool) => tool.name === NAME);
     assert.ok(
       mcp?.description.startsWith(

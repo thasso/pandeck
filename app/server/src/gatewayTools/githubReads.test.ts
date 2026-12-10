@@ -62,6 +62,7 @@ function callerOf(outcome: CredentialOutcome) {
   const reads: string[] = [];
   const caller: ToolCaller = {
     clientId: "client-github-1",
+    exposed: () => true,
     credential: (integration) => {
       reads.push(integration);
       return Promise.resolve(outcome);
@@ -147,7 +148,7 @@ describe("V2a: the registry", () => {
     const { host } = hostOf();
     for (const name of READ_NAMES)
       assert.ok(
-        host.mcpList().some((tool) => tool.name === name),
+        host.mcpList(() => true).some((tool) => tool.name === name),
         `${name} on /mcp`,
       );
   });

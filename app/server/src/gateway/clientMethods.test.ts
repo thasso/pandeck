@@ -30,13 +30,17 @@ import {
   isCompatFailure,
   GATEWAY_CLIENT_PROTOCOL,
   GATEWAY_CLIENT_VERSION,
+  GITHUB_API_FAILURES,
   GIT_CREDENTIAL_FAILURES,
   PREPARE_ANSWER_MAX_BYTES,
+  TOOLS_CHANGED_MINOR,
   base64Length,
   decodeApplyAnswer,
   decodeForgejoApiAnswer,
   decodeForgejoApiRequest,
   encodeForgejoApiAnswer,
+  gatewayClientSpeaks,
+  shownClientVersion,
   decodeGitCredentialRequest,
   decodeGitPushTicketRequest,
   encodeGitCredential,
@@ -79,6 +83,24 @@ describe("the version", () => {
     expect(compatible("gateway-client/2.0")).toBe(false);
     expect(compatible("gateway-client/0.9")).toBe(false);
     expect(compatible("gateway-control/1.1")).toBe(false);
+  });
+
+  test("1.8 (Task-1551): tools.changed, its minor, and the shown handshake version", () => {
+    expect(CLIENT_METHODS.toolsChanged).toBe("tools.changed");
+    expect(TOOLS_CHANGED_MINOR).toBe(8);
+    expect(gatewayClientSpeaks("gateway-client/1.8", TOOLS_CHANGED_MINOR)).toBe(
+      true,
+    );
+    expect(gatewayClientSpeaks("gateway-client/1.7", TOOLS_CHANGED_MINOR)).toBe(
+      false,
+    );
+    expect(GITHUB_API_FAILURES.github_tool_off).toBe(
+      "This tool is turned off for Pandeck on the gateway page.",
+    );
+    expect(shownClientVersion("gateway-client/1.8")).toBe("gateway-client/1.8");
+    expect(shownClientVersion("gateway-client/1.8 <script>")).toBe("unknown");
+    expect(shownClientVersion("gateway-client/01.8")).toBe("unknown");
+    expect(shownClientVersion(undefined)).toBe("unknown");
   });
 
   test("names both new methods", () => {
