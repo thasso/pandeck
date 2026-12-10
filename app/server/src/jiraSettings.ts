@@ -5,13 +5,15 @@ import type {
   JiraSettingsPatch,
 } from "@assistant/shared";
 import { DATA_DIR, JIRA_HOST } from "./config.ts";
-import type { JiraApiConfig } from "./jiraClient.ts";
+import type { JiraApiConfig, JiraConfig } from "./jiraClient.ts";
+import { remoteJiraPort } from "./remoteJira.ts";
 import { createPrivateJsonFile } from "./privateJsonFile.ts";
 import { deadlineSignal } from "./httpRetry.ts";
 import {
   IntegrationRefusal,
   forgetAtlassianStatus,
   lastAtlassianStatus,
+  requestAtlassianStatusRefresh,
   rememberAtlassianStatus,
   remoteIntegrationPort,
   type IntegrationStatus,
@@ -191,16 +193,41 @@ export function getJiraCredsIfAvailable(): JiraApiConfig | null {
   };
 }
 
-/** Background-workflow readiness predicate, the Jira analog of isGoogleConfigured(). */
+function cachedJiraReadConfig(): JiraConfig | null {
+  if (!remoteIntegrationPort()) return getJiraCredsIfAvailable();
+  const site = JIRA_HOST.toLowerCase()
+    .replace(/^https:\/\//, "")
+    .replace(/\/$/, "");
+  const last = lastAtlassianStatus();
+  return readPrivate().enabled &&
+    /^[a-z0-9][a-z0-9-]{0,62}\.atlassian\.net$/.test(site) &&
+    remoteJiraPort()?.available() &&
+    last.stored &&
+    last.site === site
+    ? { jiraHost: site, gateway: true }
+    : null;
+}
+
+export async function getJiraReadConfig(): Promise<JiraConfig | null> {
+  const cached = cachedJiraReadConfig();
+  const site = JIRA_HOST.toLowerCase()
+    .replace(/^https:\/\//, "")
+    .replace(/\/$/, "");
+  if (
+    cached ||
+    !remoteIntegrationPort() ||
+    !readPrivate().enabled ||
+    !/^[a-z0-9][a-z0-9-]{0,62}\.atlassian\.net$/.test(site) ||
+    !remoteJiraPort()?.available()
+  )
+    return cached;
+  await requestAtlassianStatusRefresh();
+  return cachedJiraReadConfig();
+}
+
+/** Cached readiness, without starting a status request. */
 export function isJiraConfigured(): boolean {
-  if (remoteIntegrationPort()) return false;
-  const settings = readPrivate();
-  return Boolean(
-    settings.enabled &&
-    JIRA_HOST &&
-    settings.atlassianEmail &&
-    settings.atlassianToken,
-  );
+  return cachedJiraReadConfig() !== null;
 }
 
 /** The remedy where the gateway signs in with Atlassian on its own page. */

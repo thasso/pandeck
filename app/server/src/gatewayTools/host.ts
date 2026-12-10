@@ -79,6 +79,8 @@ import {
   type PrepareAnswer,
 } from "./twoPhase.ts";
 
+import { createJiraApi } from "./jiraApi.ts";
+
 const DEFAULT_DEADLINE_MS = 30_000;
 const DEFAULT_MAX_RESULT_CHARS = 60_000;
 
@@ -159,6 +161,10 @@ type McpListedTool = Pick<
 >;
 
 export interface ToolHost {
+  jiraApi(
+    request: import("./jiraApi.ts").JiraApiRequest,
+    caller: ToolCaller,
+  ): Promise<import("./jiraApi.ts").JiraApiAnswer>;
   /** The gateway client's listing: every registered tool. */
   list(): ListedTool[];
   /** `/mcp`'s listing: the tools `mcpVisible` admits (P7b, v07 R2). */
@@ -967,6 +973,7 @@ export function createToolHost(
   });
 
   return {
+    jiraApi: createJiraApi(log),
     list: () =>
       tools.map((tool) => ({
         name: tool.name,

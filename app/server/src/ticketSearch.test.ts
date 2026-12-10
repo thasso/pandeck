@@ -13,7 +13,43 @@ import type {
 } from "./githubClient.ts";
 import { searchTickets, type GithubSearchConfigs } from "./ticketSearch.ts";
 
+import { installRemoteJiraPort } from "./remoteJira.ts";
+
 const originalFetch = globalThis.fetch;
+
+test("Jira ticket search uses the gateway and configured-site browse URLs", async () => {
+  const fetch = vi.fn();
+  globalThis.fetch = fetch;
+  const call = vi.fn(async () => ({
+    ok: true as const,
+    body: JSON.stringify({
+      issues: [{ key: "A-1", fields: { summary: "Gateway result" } }],
+    }),
+  }));
+  const uninstall = installRemoteJiraPort({ available: () => true, call });
+  try {
+    const result = await searchTickets(
+      { q: "A-1", jiraProjects: [], repos: [] },
+      { jiraHost: "a.atlassian.net", gateway: true },
+      { forRepo: () => null, unscoped: null },
+    );
+    expect(result.results[0]).toMatchObject({
+      title: "Gateway result",
+      url: "https://a.atlassian.net/browse/A-1",
+    });
+    expect(call).toHaveBeenCalledWith(
+      expect.objectContaining({
+        site: "a.atlassian.net",
+        method: "POST",
+        path: "/rest/api/3/search/jql",
+      }),
+      expect.any(AbortSignal),
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    uninstall();
+  }
+});
 afterEach(() => {
   globalThis.fetch = originalFetch;
 });

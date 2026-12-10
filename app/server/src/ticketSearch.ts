@@ -5,7 +5,11 @@ import {
   type TicketSearchResult,
 } from "@assistant/shared";
 import { githubSearchType } from "./githubSearchType.ts";
-import { jiraIssueUrl, jiraPost, type JiraApiConfig } from "./jiraClient.ts";
+import {
+  jiraIssueUrl,
+  jiraPost,
+  type JiraConfig as JiraApiConfig,
+} from "./jiraClient.ts";
 import {
   githubPrincipal,
   githubRequest,

@@ -24,7 +24,7 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
 - No tool code or package here: only injected `EdgeTools` with typed credential
   outcomes; no gateway-built tool errors. `/mcp` and `/github-git/` need the
   client certificate, no `Origin`, and the MCP token or ticket (hashed); they,
-  `tools.*` and `github.api` read the registry user's credential per call. An
+  `tools.*`, `github.api`, `jira.api` read the registry user's credential per call. An
   enrollment collect never writes a token. Vault integration calls: bounded,
   typed. GitHub installation tokens only read one proven repo; GitHub writes use
   the user's own App token or R0-proven `github-pat` (git: C′-uncovered only);
@@ -45,16 +45,16 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
 - Logs/refusals hold no credential, PIN, lease token, secret, query value or
   body; refusals hold no request or upstream string; profile names only from the
   registry.
-- Forwarders `pipe` both ways, never unchecked `on("data")`: paused clients
-  backpressure upstream. Only these collect: `github.api`/`forgejo.api`,
-  allowlist only (GitHub: shared mutations, `updateRefs` deletes only), pinned
-  host first, no redirect, ≤1 MiB request JSON, ≤16 MiB answer (Forgejo: base64;
-  contents 40, bytes 25, serialized 56 MiB pre-enqueue); keyed `/compat`
-  non-2xx, ≤64 KiB in 10 s or destroyed, never drained, client close cancels,
-  status kept, notice no refusal. All collectors: fixed deadline, cancel;
-  answers hold their slots until flushed/discarded; paused peers end at the
-  drain bound. Local failures: fixed `*_API_FAILURES` codes, no upstream status
-  or body.
+- `pipe` both ways, never unchecked `on("data")`: paused peers backpressure
+  upstream. Only these collect: `github.api`/`forgejo.api`, allowlist only,
+  pinned host first, no redirect, ≤1 MiB request JSON, ≤16 MiB answer (Forgejo:
+  base64; contents 40, bytes 25, serialized 56 MiB pre-enqueue; GitHub: shared
+  mutations, `updateRefs` deletes only); host `jira.api`, allowlist, bounded
+  JSON/answer; keyed `/compat` non-2xx, ≤64 KiB in 10 s or destroyed, never
+  drained, client close cancels, status kept, notice no refusal. All: fixed
+  deadline, cancel; slots held until flush/discard; end paused peers at drain
+  bound. Local failures: fixed `*_API_FAILURES` codes, no upstream text/body;
+  GitHub/Forgejo: no upstream status.
 - `GATEWAY_REFUSAL_MARKER` marks only provider-shaped local refusals (provider,
   push routes): needs-login, never a dead login (`loginEnded`).
 - `verifiedEngines.json` changes only with its engine's contract test green and

@@ -5,6 +5,26 @@ import {
   type AtlassianQuery,
 } from "./atlassian/atlassianFetch.ts";
 
+/** Injected by the client-only port, so the edge transport has no server-state imports. */
+let gatewayFetch:
+  | (<T>(
+      site: string,
+      method: "GET" | "POST",
+      path: string,
+      query: Record<string, string | string[]>,
+      body: unknown,
+      signal?: AbortSignal,
+    ) => Promise<T>)
+  | undefined;
+export function installJiraGatewayFetch(
+  send: NonNullable<typeof gatewayFetch>,
+): () => void {
+  gatewayFetch = send;
+  return () => {
+    if (gatewayFetch === send) gatewayFetch = undefined;
+  };
+}
+
 /** An API token (Basic) to the site. */
 export interface JiraApiConfig {
   jiraHost: string;
@@ -24,7 +44,8 @@ interface JiraBearerConfig {
 }
 
 /** What the calls below take: either credential. */
-export type JiraConfig = JiraApiConfig | JiraBearerConfig;
+export type JiraConfig =
+  JiraApiConfig | JiraBearerConfig | { jiraHost: string; gateway: true };
 
 export interface JiraIssueInfo {
   id: string;
@@ -194,6 +215,32 @@ async function jiraFetch<T>(
   query?: AtlassianQuery,
   options: JiraCallOptions = {},
 ): Promise<T> {
+  if ("gateway" in config) {
+    if (method !== "GET" && method !== "POST")
+      throw new Error("Gateway Jira requests are read-only.");
+    const [pathname, inline = ""] = path.split("?", 2);
+    const params = new URLSearchParams(inline);
+    const values: Record<string, string | string[]> = {};
+    for (const key of params.keys()) {
+      const all = params.getAll(key);
+      values[key] = all.length === 1 ? all[0]! : all;
+    }
+    for (const [key, value] of Object.entries(query ?? {}))
+      if (value !== undefined && value !== null)
+        values[key] = Array.isArray(value) ? value.map(String) : String(value);
+    if (!gatewayFetch)
+      throw new Error(
+        "The credential gateway is unreachable; try again shortly.",
+      );
+    return gatewayFetch<T>(
+      config.jiraHost,
+      method,
+      pathname!,
+      values,
+      body,
+      options.signal,
+    );
+  }
   return atlassianFetch<T>(
     "bearerToken" in config
       ? {
@@ -223,9 +270,11 @@ export async function resolveJiraIssueInfos(
   const out = new Map<string, JiraIssueInfo>();
   if (ids.length === 0) return out;
   if (
-    "bearerToken" in config
-      ? !config.bearerToken
-      : !config.atlassianEmail || !config.atlassianToken
+    "gateway" in config
+      ? false
+      : "bearerToken" in config
+        ? !config.bearerToken
+        : !config.atlassianEmail || !config.atlassianToken
   )
     return out;
 

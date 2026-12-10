@@ -92,6 +92,8 @@ export function installRemoteIntegrationPort(
   next: RemoteIntegrationPort,
 ): () => void {
   port = next;
+  refresh = undefined;
+  refreshedAt = -Infinity;
   last = { stored: false };
   return () => {
     if (port !== next) return;
@@ -103,6 +105,40 @@ export function installRemoteIntegrationPort(
 /** The installed port, in client mode only. */
 export function remoteIntegrationPort(): RemoteIntegrationPort | undefined {
   return port;
+}
+
+let refresh: Promise<void> | undefined;
+let refreshedAt = -Infinity;
+
+/** A bounded single-flight read; late answers still update the same port's cache. */
+export function requestAtlassianStatusRefresh(
+  options: { force?: boolean } = {},
+): Promise<void> {
+  if (refresh) return refresh;
+  const current = port;
+  if (!current || (!options.force && Date.now() - refreshedAt < 60_000))
+    return Promise.resolve();
+  refreshedAt = Date.now();
+  const answer = current.status(false).then(
+    (status) => {
+      if (port === current) rememberAtlassianStatus(status);
+    },
+    () => {},
+  );
+  let timer: ReturnType<typeof setTimeout>;
+  const bounded = Promise.race([
+    answer,
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, 5_000);
+    }),
+  ]).finally(() => {
+    clearTimeout(timer);
+  });
+  refresh = bounded;
+  void bounded.finally(() => {
+    if (refresh === bounded) refresh = undefined;
+  });
+  return bounded;
 }
 
 export function lastAtlassianStatus(): AtlassianStatus {

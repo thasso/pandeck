@@ -917,6 +917,7 @@ const NO_SUCH_TOOL = {
   message: "No such tool.",
 } as const;
 const NO_HOST: EdgeTools["host"] = {
+  jiraApi: () => Promise.reject(new Error("unused")),
   list: () => [],
   callForClient: () => Promise.resolve(NO_SUCH_TOOL),
   prepare: () => Promise.resolve(NO_SUCH_TOOL),
@@ -4618,6 +4619,64 @@ test("github.api over the client port: the registry user's own token on every re
   );
 });
 
+test("jira.api holds answer ownership until a paused peer hits the drain bound", async () => {
+  let held = 0;
+  let releases = 0;
+  const body = JSON.stringify({ blob: "a".repeat(4 * 1024 * 1024 - 20) });
+  const edge = await listenerWith(
+    stubVault(),
+    fakeTools(async () => ({ ok: true }), {
+      jiraApi: async (_request, caller) => {
+        held++;
+        caller.onSettled!(() => {
+          held--;
+          releases++;
+        });
+        return { ok: true, body };
+      },
+    }),
+    undefined,
+    {},
+    500,
+  );
+  const a = await enroll(edge, "u1");
+  const socket = tls.connect({
+    host: "127.0.0.1",
+    port: edge.clients!.clientPort,
+    ca: edge.clients!.caPem,
+    key: a.key,
+    cert: a.cert,
+  });
+  await new Promise<void>((resolve, reject) => {
+    socket.once("secureConnect", resolve);
+    socket.once("error", reject);
+  });
+  const stalled = new WorkerConnection(socketEndpoint(socket), {
+    handshake: { role: "worker", workerId: "jira-stalled" },
+    protocol: GATEWAY_CLIENT_PROTOCOL,
+  });
+  open.push({ close: () => stalled.end("test done") });
+  await stalled.request(CLIENT_METHODS.hello, encodeClientMessage({}));
+  socket.pause();
+  const pending = stalled
+    .request(
+      CLIENT_METHODS.jiraApi,
+      encodeClientMessage({
+        site: "a.atlassian.net",
+        method: "GET",
+        path: "/rest/api/3/myself",
+      }),
+    )
+    .catch(() => "ended");
+  await waitFor(() => held === 1);
+  assert.equal(releases, 0);
+  await waitFor(() => releases === 1, 10000);
+  assert.equal(held, 0);
+  socket.resume();
+  await waitFor(() => stalled.isEnded);
+  assert.equal(await pending, "ended");
+});
+
 test("F001: a github.api answer holds its slot until it drains; a client that stops reading cannot pile answers up and is ended after the drain bound", async () => {
   const MiB = 1024 * 1024;
   const DRAIN_MS = 500;
@@ -4708,7 +4767,7 @@ test("F001: a github.api answer holds its slot until it drains; a client that st
   assert.equal(fake.seen.length, 3);
 });
 
-test("a gateway-client 1.6 peer still connects to a 1.9 edge and is served", async () => {
+test("a gateway-client 1.6 peer still connects to a 1.10 edge and is served", async () => {
   const fake = await startGithubFake();
   open.push(fake);
   const vault = stubVault();

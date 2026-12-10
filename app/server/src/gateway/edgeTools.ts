@@ -160,6 +160,18 @@ export interface EdgeTools {
   ): void;
   /** The host `/mcp` runs on, for gateway client 1.x's `tools.*`; never throws. */
   host: {
+    jiraApi(
+      request: {
+        site: string;
+        method: "GET" | "POST";
+        path: string;
+        query?: Record<string, string | string[]>;
+        body?: unknown;
+      },
+      caller: ToolCaller,
+    ): Promise<
+      { ok: true; body: string } | { ok: false; code: string; status?: number }
+    >;
     list(): ListedTool[];
     /** A client's `tools.call`: a write tool is refused before any read. */
     callForClient(

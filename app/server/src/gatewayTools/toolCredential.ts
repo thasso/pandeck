@@ -66,20 +66,55 @@ async function outcomeFor(
   throw new ToolError("The vault did not answer; try again.");
 }
 
+export async function atlassianCredentialOutcome(
+  source: CredentialSource,
+  signal: AbortSignal,
+): Promise<
+  | { ok: true; credential: AtlassianCredential }
+  | {
+      ok: false;
+      reason: "absent" | "rejected" | "invalid" | "locked" | "unavailable";
+    }
+> {
+  if (signal.aborted) throw abortError();
+  const outcome = await raceAbort(
+    source.credential("atlassian", signal),
+    signal,
+  );
+  if (signal.aborted) throw abortError();
+  if (outcome.ok) {
+    const credential = decodeAtlassianCredential(outcome.credential);
+    return credential
+      ? { ok: true, credential }
+      : { ok: false, reason: "invalid" };
+  }
+  return {
+    ok: false,
+    reason:
+      "absent" in outcome
+        ? "absent"
+        : "rejected" in outcome
+          ? "rejected"
+          : "locked" in outcome
+            ? "locked"
+            : "unavailable",
+  };
+}
+
 export async function atlassianCredentialFor(
   source: CredentialSource,
   signal: AbortSignal,
 ): Promise<AtlassianCredential> {
-  const outcome = await outcomeFor(source, "atlassian", signal);
-  if (outcome.ok) {
-    const credential = decodeAtlassianCredential(outcome.credential);
-    if (!credential)
-      throw new ToolError(
-        "The stored Jira credential is invalid; reconnect Jira in Pandeck's Settings.",
-      );
-    return credential;
-  }
-  if ("absent" in outcome)
+  const outcome = await atlassianCredentialOutcome(source, signal);
+  if (outcome.ok) return outcome.credential;
+  if (outcome.reason === "locked") throw new ToolError("The vault is locked.");
+  if (outcome.reason === "unavailable")
+    throw new ToolError("The vault did not answer; try again.");
+  if (outcome.reason === "invalid")
+    throw new ToolError(
+      "The stored Jira credential is invalid; reconnect Jira in Pandeck's Settings.",
+    );
+  if (outcome.reason === "absent")
     throw new ToolError(
       "Jira is not connected for this user; connect it in Pandeck's Settings.",
     );

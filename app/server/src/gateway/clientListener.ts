@@ -96,6 +96,7 @@ import {
   decodeIntegrationStatusRequest,
   decodeToolApply,
   decodeToolCall,
+  decodeJiraApiRequest,
   decodeToolPrepare,
   decodeUploadOpen,
   decodeUploadPut,
@@ -1069,6 +1070,23 @@ export async function startClientListener(
         ),
       );
     },
+    [CLIENT_METHODS.jiraApi]: async (payload, client, signal, context) =>
+      encodeClientMessage(
+        await toolHost().jiraApi(decodeJiraApiRequest(payload), {
+          clientId: client.id,
+          ...toolCredentials(client),
+          signal,
+          ...(context
+            ? {
+                onSettled: (fn: () => void) =>
+                  context.onSettled(fn, {
+                    ms: deps.fileOutputMs ?? FILE_OUTPUT_MS,
+                    reason: "a jira.api answer did not drain",
+                  }),
+              }
+            : {}),
+        }),
+      ),
     [CLIENT_METHODS.toolsList]: () =>
       encodeClientMessage({ tools: toolHost().list() }),
     // The tool's own failure is an answer, not a failed call; the user is

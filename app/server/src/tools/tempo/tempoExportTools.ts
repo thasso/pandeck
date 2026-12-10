@@ -13,7 +13,7 @@ import {
 import { directFileUrlPath } from "../../directFileHttp.ts";
 import { errorText } from "../../errors.ts";
 import { getJiraFieldMap } from "../../jiraFieldCache.ts";
-import type { JiraApiConfig } from "../../jiraClient.ts";
+import type { JiraConfig as JiraApiConfig } from "../../jiraClient.ts";
 import {
   getTempoToolConfig,
   resolveTempoAuthorAccountId,
