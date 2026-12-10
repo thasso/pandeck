@@ -3,6 +3,289 @@
 All notable changes to Pandeck are recorded here. Releases use Semantic
 Versioning and tags add a leading `v` to the declared version.
 
+## [0.70.0] - 2026-12-10
+
+### Upgrade notes
+
+- This release adds SQLite migrations `0100` to `0111` (peer prompt withdrawal,
+  session runtime and engine bindings, session errors, schedules and
+  prompt-queue request ids). An older version does not reverse them. Back up
+  `DATA_DIR` before upgrading if you may need to roll back to 0.65.0.
+- The NixOS module now runs the credential gateway by default, as its own unit
+  `personal-assistant-gateway` (model port `127.0.0.1:8788`), and points the
+  server at its control socket. Claude, Codex and OpenAI-compatible model
+  traffic, token renewal and usage reads go through it. A deploy never restarts
+  that unit: after a release that changes the gateway, run
+  `sudo systemctl restart personal-assistant-gateway`. The only supported
+  rollback is `services.personal-assistant.gateway.enable = false`, never
+  `ASSISTANT_GATEWAY=0` in `tokenFile` or `extraEnvironment`
+  (`docs/deployment.md`, "Credential gateway unit"). Outside the NixOS module
+  the gateway stays off unless `ASSISTANT_GATEWAY=1` is set.
+- Default Claude (`claude-default`) now runs from
+  `DATA_DIR/credential-profiles/claude-default/claude/` and no longer inherits
+  anything from the service user's `~/.claude`: log in again from Settings →
+  Claude SDK. Personal `~/.claude` settings, `CLAUDE.md`, skills, agents,
+  plugins and hooks no longer apply to its sessions; copy any you want into that
+  directory by hand. On first boot Pandeck copies its own Default Claude
+  transcripts from `~/.claude/projects` once and never writes home. Until that
+  copy has recorded its state the service refuses to start; the journal line
+  `[home-transcript-import] startup refused:` names the cause
+  (`docs/deployment.md`, "Default Claude transcript import").
+- A fresh install no longer creates "Default Claude" or "Default OpenAI".
+  Existing installs keep theirs unchanged.
+
+### Other changes
+
+- Run Gmail archive and Drive downloads through the gateway
+  ([PR #429](https://github.com/thasso/pandeck/pull/429))
+- Route Google reads through the gateway in client mode
+  ([PR #428](https://github.com/thasso/pandeck/pull/428))
+- Run five Google read tools on the gateway edge
+  ([PR #426](https://github.com/thasso/pandeck/pull/426))
+- Route GitHub write tools through the edge behind Pandeck cards
+  ([PR #427](https://github.com/thasso/pandeck/pull/427))
+- Route Git fetches and gateway PAT credentials through the edge
+  ([PR #418](https://github.com/thasso/pandeck/pull/418))
+- Name the background job behind a Claude provider turn
+  ([PR #425](https://github.com/thasso/pandeck/pull/425))
+- Show a Project's place in the hierarchy in its context block
+  ([PR #424](https://github.com/thasso/pandeck/pull/424))
+- Show subscription usage meters in the desktop header
+  ([PR #423](https://github.com/thasso/pandeck/pull/423))
+- Suggest KB editors by session id, not title
+  ([PR #422](https://github.com/thasso/pandeck/pull/422))
+- One session picker for comments, with server-confirmed Send
+  ([PR #421](https://github.com/thasso/pandeck/pull/421))
+- feat(web): press C to comment on selected text
+  ([PR #419](https://github.com/thasso/pandeck/pull/419))
+- Hide unconfigured voice controls, add Conversation icon and Voice settings
+  page ([PR #420](https://github.com/thasso/pandeck/pull/420))
+- fix(server): treat only ENOENT as a missing store file (Task-1511)
+  ([PR #412](https://github.com/thasso/pandeck/pull/412))
+- Deliver Web Push in Chrome, Edge and Firefox
+  ([PR #413](https://github.com/thasso/pandeck/pull/413))
+- Correct PR6b client-mode Settings sentence and T3 remedy (Task-1578)
+  ([PR #417](https://github.com/thasso/pandeck/pull/417))
+- Google via the gateway, PR1: vault Google record and Connect Google on the
+  gateway page ([PR #415](https://github.com/thasso/pandeck/pull/415))
+- Show files changed inside submodules in worktree change lists
+  ([PR #416](https://github.com/thasso/pandeck/pull/416))
+- Gateway-held GitHub PAT with identity proof, plus github_download_file
+  (Task-1566) ([PR #408](https://github.com/thasso/pandeck/pull/408))
+- Keep long titles inside chat cards on phones
+  ([PR #414](https://github.com/thasso/pandeck/pull/414))
+- Fix stale 404 in gateway tools comment (Task-1579)
+  ([PR #411](https://github.com/thasso/pandeck/pull/411))
+- Polish Schedules: inspector inset, nav count placement, user-worded timing
+  reasons ([PR #410](https://github.com/thasso/pandeck/pull/410))
+- fix(web): keep the session Inspector off pages that show no session
+  ([PR #409](https://github.com/thasso/pandeck/pull/409))
+- Keep unknown-prefix gateway refusals out of model refusal memory
+  ([PR #405](https://github.com/thasso/pandeck/pull/405))
+- Keep local host-command refusals out of account health
+  ([PR #406](https://github.com/thasso/pandeck/pull/406))
+- fix(gateway): send GitHub nothing after the push cap (Task-1563)
+  ([PR #407](https://github.com/thasso/pandeck/pull/407))
+- Alert when a session settles idle, not after every turn
+  ([PR #404](https://github.com/thasso/pandeck/pull/404))
+- Offer entitled Mythos without the gateway via the CLI's model grants
+  ([PR #401](https://github.com/thasso/pandeck/pull/401))
+- GitHub read tools on the gateway edge with the user's token (Task-1449)
+  ([PR #403](https://github.com/thasso/pandeck/pull/403))
+- Pandeck's own GitHub work through the gateway edge with the user's token
+  (Task-1448) ([PR #400](https://github.com/thasso/pandeck/pull/400))
+- Fix Codex picker catalogs on fresh installs
+  ([PR #402](https://github.com/thasso/pandeck/pull/402))
+- Schedules P3: add new-session targets and approval editing
+  ([PR #399](https://github.com/thasso/pandeck/pull/399))
+- Git push through the edge push proxy with the user's own token (Task-1447)
+  ([PR #398](https://github.com/thasso/pandeck/pull/398))
+- feat(schedules): add schedule management UI
+  ([PR #397](https://github.com/thasso/pandeck/pull/397))
+- test: drop off-host env in server test setup; add pnpm test:loopback
+  ([PR #396](https://github.com/thasso/pandeck/pull/396))
+- fix(web): mark the peer that runs a job in the composer's session strip
+  ([PR #395](https://github.com/thasso/pandeck/pull/395))
+- Add scheduled prompt delivery, recovery and tools
+  ([PR #394](https://github.com/thasso/pandeck/pull/394))
+- Keep CLAUDE.md harness-neutral: drop the Claude-only subagent rule
+  ([PR #393](https://github.com/thasso/pandeck/pull/393))
+- feat(gateway): git read credentials through the edge and the relay helper
+  (Task-1446) ([PR #392](https://github.com/thasso/pandeck/pull/392))
+- feat(gateway): /mcp file results and the /mcp upload refusal (Task-1441 P7b)
+  ([PR #390](https://github.com/thasso/pandeck/pull/390))
+- fix(web): show a session's account once, in Runtime (Task-1526)
+  ([PR #391](https://github.com/thasso/pandeck/pull/391))
+- Connect GitHub on the gateway page, with the first edge read mint (Task-1445)
+  ([PR #384](https://github.com/thasso/pandeck/pull/384))
+- feat(gateway): client-mode Confluence uploads through the edge (Task-1441 P8a)
+  ([PR #389](https://github.com/thasso/pandeck/pull/389))
+- feat(schedules): add inert schedule engine and settings
+  ([PR #386](https://github.com/thasso/pandeck/pull/386))
+- Return gateway file results and download Confluence attachments in client mode
+  (Task-1441) ([PR #387](https://github.com/thasso/pandeck/pull/387))
+- Remember account-specific model refusals across both harnesses
+  ([PR #385](https://github.com/thasso/pandeck/pull/385))
+- Add the Schedules contract (Task-1498)
+  ([PR #383](https://github.com/thasso/pandeck/pull/383))
+- Client-mode Jira and Confluence writes behind Pandeck's approval cards
+  (Task-1463 P6b) ([PR #382](https://github.com/thasso/pandeck/pull/382))
+- In-session model, effort, account and provider switching (Task-1485)
+  ([PR #381](https://github.com/thasso/pandeck/pull/381))
+- Fix macOS filesystem and runtime compatibility
+  ([PR #379](https://github.com/thasso/pandeck/pull/379))
+- Resolve Claude aliases per account and add entitled Mythos
+  ([PR #374](https://github.com/thasso/pandeck/pull/374))
+- Gate Claude model availability by per-account gateway listings
+  ([PR #372](https://github.com/thasso/pandeck/pull/372))
+- Gateway client 1.1: two-phase tools.prepare and tools.apply for the edge write
+  tools (Task-1463 P6a) ([PR #371](https://github.com/thasso/pandeck/pull/371))
+- feat(gateway): vault GitHub App core with read-only github.token
+  (gateway-vault/1.3) ([PR #370](https://github.com/thasso/pandeck/pull/370))
+- Report pi's own version from the Bun bundle and refresh model catalogs in the
+  background ([PR #353](https://github.com/thasso/pandeck/pull/353))
+- Update pi to 1.6.0 and the Claude agent SDK to 0.3.329
+  ([PR #352](https://github.com/thasso/pandeck/pull/352))
+- Edge confluence_mutate_page write tool on /mcp (Task-1463 P5b)
+  ([PR #369](https://github.com/thasso/pandeck/pull/369))
+- Confluence mutate core into shared modules; deletes require status current
+  (Task-1463 P5a) ([PR #368](https://github.com/thasso/pandeck/pull/368))
+- fix(gateway): accept Atlassian authorization codes up to 8,192 characters
+  ([PR #367](https://github.com/thasso/pandeck/pull/367))
+- feat(gateway-tools): Confluence read tools on the edge (Task-1439 P2)
+  ([PR #359](https://github.com/thasso/pandeck/pull/359))
+- feat(gateway): request the Atlassian track's full scope list (Task-1439 P1)
+  ([PR #354](https://github.com/thasso/pandeck/pull/354))
+- Guided setup: integrations and memory opt-in (onboarding step 3c)
+  ([PR #366](https://github.com/thasso/pandeck/pull/366))
+- Guided setup: Git check, GitHub token and folders (onboarding step 3b)
+  ([PR #365](https://github.com/thasso/pandeck/pull/365))
+- Guided first-run setup with Larry (onboarding step 3a)
+  ([PR #364](https://github.com/thasso/pandeck/pull/364))
+- feat(gateway-tools): jira_mutate_issue on the edge (Task-1463 P4b2)
+  ([PR #363](https://github.com/thasso/pandeck/pull/363))
+- First-run welcome screen, with first run owned by the server
+  ([PR #362](https://github.com/thasso/pandeck/pull/362))
+- A fresh install creates no default accounts
+  ([PR #361](https://github.com/thasso/pandeck/pull/361))
+- feat(client-mode): Confluence reads through the gateway (Task-1439 P3)
+  ([PR #360](https://github.com/thasso/pandeck/pull/360))
+- refactor(jira): split jira_mutate_issue prepare/apply into boundary-clean
+  modules (Task-1463 P4b1)
+  ([PR #358](https://github.com/thasso/pandeck/pull/358))
+- feat(dev): pnpm dev:sandbox, a first run with none of your data
+  ([PR #357](https://github.com/thasso/pandeck/pull/357))
+- fix(claude): always run the Claude CLI the Agent SDK ships
+  ([PR #356](https://github.com/thasso/pandeck/pull/356))
+- feat(gateway-tools): nested write schemas in the edge's closed argument
+  checker (Task-1463 P4a)
+  ([PR #355](https://github.com/thasso/pandeck/pull/355))
+- feat(client-mode): Slack read tools through the gateway (Task-1455)
+  ([PR #351](https://github.com/thasso/pandeck/pull/351))
+- Run Pandeck locally from the macOS app
+  ([PR #349](https://github.com/thasso/pandeck/pull/349))
+- feat(gateway-tools): Slack read tools on the edge (Task-1454)
+  ([PR #350](https://github.com/thasso/pandeck/pull/350))
+- feat(gateway): Sign in with Slack on the gateway page (Task-1453)
+  ([PR #348](https://github.com/thasso/pandeck/pull/348))
+- feat(gateway-tools): jira_search_issues and jira_lookup on the edge (Task-1439
+  PR1) ([PR #347](https://github.com/thasso/pandeck/pull/347))
+- feat(gateway): vault-side Slack OAuth record over gateway-vault/1.2
+  (Task-1452) ([PR #346](https://github.com/thasso/pandeck/pull/346))
+- Peer prompts: batch a sender's backlog, show senders the queue, replace unread
+  messages ([PR #345](https://github.com/thasso/pandeck/pull/345))
+- fix(relay): refuse unforwardable transfer codings, count early-answer bytes
+  once; list 2.1.328 machine paths and an mcp-token class (Task-1436, Task-1437)
+  ([PR #344](https://github.com/thasso/pandeck/pull/344))
+- feat(relay): observe all named Claude hosts through the relay (Task-1430 PR4)
+  ([PR #343](https://github.com/thasso/pandeck/pull/343))
+- fix(gateway-ui): let the gateway page scroll
+  ([PR #342](https://github.com/thasso/pandeck/pull/342))
+- Open machine token routes with deny floors and request marking
+  ([PR #339](https://github.com/thasso/pandeck/pull/339))
+- feat(relay): intercept token-host TLS with reserved traffic reporting
+  ([PR #341](https://github.com/thasso/pandeck/pull/341))
+- feat(gateway): add relay reporting and edge ingest deduplication
+  ([PR #340](https://github.com/thasso/pandeck/pull/340))
+- feat(gateway): add private request log and Requests view
+  ([PR #338](https://github.com/thasso/pandeck/pull/338))
+- fix(gateway): require stated Anthropic 429 limit evidence
+  ([PR #337](https://github.com/thasso/pandeck/pull/337))
+- Let requesters and users withdraw open peer reply requests
+  ([PR #335](https://github.com/thasso/pandeck/pull/335))
+- Preserve loaded deferred tools when reopening pi 1.5 sessions
+  ([PR #334](https://github.com/thasso/pandeck/pull/334))
+- Gateway: pool and pin accounts for standalone harnesses (Task-1424 PR1)
+  ([PR #333](https://github.com/thasso/pandeck/pull/333))
+- Gateway: zero-click devbox enrollment with the owner's Google token (Task-1410
+  PR2) ([PR #332](https://github.com/thasso/pandeck/pull/332))
+- Move an existing session to any eligible account
+  ([PR #331](https://github.com/thasso/pandeck/pull/331))
+- Gateway: Sign in with Atlassian on the gateway page (Task-1411 PR2)
+  ([PR #330](https://github.com/thasso/pandeck/pull/330))
+- Move sessions to an enterprise account after a cyber-safety refusal
+  ([PR #328](https://github.com/thasso/pandeck/pull/328))
+- Accept uutils coreutils in the host-tool check
+  ([PR #329](https://github.com/thasso/pandeck/pull/329))
+- Add vault-side Atlassian OAuth credentials and Bearer transport
+  ([PR #327](https://github.com/thasso/pandeck/pull/327))
+- Add browser-approved gateway machine enrollment
+  ([PR #326](https://github.com/thasso/pandeck/pull/326))
+- Gateway UI: top bar, row actions, Jira in a dialog, deployment Atlassian
+  preset ([PR #325](https://github.com/thasso/pandeck/pull/325))
+- fix: give gateway client ids a c_ prefix so admin commands never read them as
+  options ([PR #324](https://github.com/thasso/pandeck/pull/324))
+- Gateway UI: post the OIDC client secret when the provider offers it
+  ([PR #323](https://github.com/thasso/pandeck/pull/323))
+- Fix Claude Keychain login detection and pasted callback URLs
+  ([PR #321](https://github.com/thasso/pandeck/pull/321))
+- Route an account with no reported 5h window as having room
+  ([PR #322](https://github.com/thasso/pandeck/pull/322))
+- Gateway UI: Jira credential, clients and MCP tokens on the gateway's own page
+  ([PR #320](https://github.com/thasso/pandeck/pull/320))
+- Gateway UI: accounts and logins on the gateway's own web page
+  ([PR #319](https://github.com/thasso/pandeck/pull/319))
+- Simplify the login dialog: copy link, Cancel only, close on own cancel
+  ([PR #318](https://github.com/thasso/pandeck/pull/318))
+- One login dialog for Claude and ChatGPT accounts, with a run-scoped Cancel
+  ([PR #317](https://github.com/thasso/pandeck/pull/317))
+- Package gateway-edge with remote vault, edge tools and optional UI
+  ([PR #316](https://github.com/thasso/pandeck/pull/316))
+- Add generic OIDC sign-in and a standalone gateway UI
+  ([PR #315](https://github.com/thasso/pandeck/pull/315))
+- Package the vault with isolated Claude and Codex login children
+  ([PR #314](https://github.com/thasso/pandeck/pull/314))
+- Expose gateway Jira tools to Pandeck agents in client mode
+  ([PR #313](https://github.com/thasso/pandeck/pull/313))
+- Add edge tool host and standalone MCP endpoint with jira_get_issue
+  ([PR #312](https://github.com/thasso/pandeck/pull/312))
+- Seal gateway vault credentials to YubiKey recipients
+  ([PR #311](https://github.com/thasso/pandeck/pull/311))
+- Run the gateway vault as a separate process over pinned mutual TLS
+  ([PR #310](https://github.com/thasso/pandeck/pull/310))
+- Run the credential gateway in NixOS and preview units
+  ([PR #308](https://github.com/thasso/pandeck/pull/308))
+- Make the gateway the only refresher and source of login health
+  ([PR #309](https://github.com/thasso/pandeck/pull/309))
+- Offer a gateway account's models in client mode
+  ([PR #307](https://github.com/thasso/pandeck/pull/307))
+- Harden gateway enrollment and client revocation
+  ([PR #306](https://github.com/thasso/pandeck/pull/306))
+- Run the credential gateway as a standalone process
+  ([PR #305](https://github.com/thasso/pandeck/pull/305))
+- Move Default Claude into DATA_DIR and import its app transcripts
+  ([PR #303](https://github.com/thasso/pandeck/pull/303))
+- Let the dev gateway bind beyond loopback for the IDB pilot
+  ([PR #304](https://github.com/thasso/pandeck/pull/304))
+- Run Claude and Codex logins in the gateway, driven from a client-mode Pandeck
+  ([PR #302](https://github.com/thasso/pandeck/pull/302))
+- Gateway client mode: mutual-TLS enrollment, the relay and a remote link
+  ([PR #300](https://github.com/thasso/pandeck/pull/300))
+- Split the gateway into an edge and a vault behind one port
+  ([PR #301](https://github.com/thasso/pandeck/pull/301))
+- Reject gateway-incompatible endpoint edits at save time
+  ([PR #299](https://github.com/thasso/pandeck/pull/299))
+
 ## [0.65.0] - 2026-11-06
 
 ### Upgrade notes
