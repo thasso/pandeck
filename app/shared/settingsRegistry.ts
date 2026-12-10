@@ -892,6 +892,12 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "clearToken",
   ),
   setting("forgejo.defaultOwner", "forgejo", "Default owner", STRING),
+  readonly(
+    "forgejo.credentialStore",
+    "forgejo",
+    "Credential store",
+    "This server, or the credential gateway in client mode.",
+  ),
   setting("brave.enabled", "web-search", "Web search", BOOLEAN),
   secret(
     "brave.apiKey",

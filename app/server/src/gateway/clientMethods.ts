@@ -149,6 +149,29 @@
  *   text, or `invalid_params`: the edge never makes up a GitHub-shaped status
  *   or body, so `GATEWAY_REFUSAL_MARKER` does not apply.
  *
+ * Forgejo API forwarding (1.8, Task-1607): Pandeck's own Forgejo calls, with
+ * the user's Forgejo access token from the vault added on the edge and sent
+ * only to the edge's configured instance (`forgejoApi.ts`).
+ *
+ * - `forgejo.api {instance, method, path, query?, body?, mode?, maxBytes?}`,
+ *   exactly these keys and no stream: `instance` the base URL Pandeck
+ *   expects, checked against the pinned one and never a destination;
+ *   `method` as `github.api`'s; `path` relative to `<baseUrl>/api/v1`, or in
+ *   mode `bytes` to `<baseUrl>`; `query` a flat object of at most 16 keys,
+ *   each a string or 1-16 strings (repeated keys); `body` JSON of at most
+ *   1 MiB encoded; `mode` `json` (default), `text` or `bytes`, and
+ *   `maxBytes` (1 B-25 MiB) exactly with `bytes`. Anything else is
+ *   `invalid_params`.
+ * - It answers `{status, totalCount, location, body, truncated, login}` for
+ *   whatever status Forgejo gave (no redirect is followed): `totalCount`
+ *   from `X-Total-Count` or null, `location` a 3xx's target or null, `body`
+ *   ALWAYS the base64 of Forgejo's bytes, `truncated` whether a `bytes`
+ *   body went past `maxBytes`, `login` the token's owner. Never a token.
+ *   The whole serialized answer is at most `FORGEJO_API_ANSWER_MAX`.
+ * - A local refusal is only ever one of `FORGEJO_API_FAILURES` with its
+ *   fixed text, or `invalid_params`; a Forgejo status, 401 included, is an
+ *   answer, never a refusal.
+ *
  * Gateway → client: `accounts.changed {accounts}`, the full list after any
  * change, and `logins.event {loginId, accountId, event}`, each answered `{}`.
  */
@@ -177,9 +200,9 @@ import type {
  * P7a) file answers, 1.3 (Task-1441 P8a) the upload methods and fields, 1.4
  * (Task-1446) adds `git.credential`, 1.5 (Task-1447) adds `git.pushTicket`,
  * 1.6 (Task-1448) adds `github.api`, 1.7 (Task-1566) its `credential:
- * "pat"`; every 1.x peer still connects.
+ * "pat"`, 1.8 (Task-1607) `forgejo.api`; every 1.x peer still connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.7";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.8";
 
 const CLIENT_VERSION_RE =
   /^gateway-client\/(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
@@ -195,6 +218,9 @@ export function gatewayClientSpeaks(
 
 /** The minor that adds `github.api`'s `credential: "pat"` (Task-1566). */
 export const GITHUB_API_PAT_MINOR = 7;
+
+/** The minor that adds `forgejo.api` (Task-1607): Pandeck sends it to no older edge. */
+export const FORGEJO_API_MINOR = 8;
 
 export const GATEWAY_CLIENT_PROTOCOL: ConnectionProtocol = {
   version: GATEWAY_CLIENT_VERSION,
@@ -226,6 +252,7 @@ export const CLIENT_METHODS = {
   gitCredential: "git.credential",
   gitPushTicket: "git.pushTicket",
   githubApi: "github.api",
+  forgejoApi: "forgejo.api",
   /** Gateway → client. */
   accountsChanged: "accounts.changed",
   loginEvent: "logins.event",
@@ -318,6 +345,35 @@ export type GithubApiFailure = keyof typeof GITHUB_API_FAILURES;
 
 export function githubApiFailure(code: GithubApiFailure): never {
   throw new WorkerMethodError(code, GITHUB_API_FAILURES[code]);
+}
+
+/**
+ * `forgejo.api`'s failures (1.8, Task-1607), each with one fixed text that
+ * names the gateway page where it helps. Never a made-up Forgejo status or
+ * body.
+ */
+export const FORGEJO_API_FAILURES = {
+  forgejo_not_allowed: "The gateway does not forward this Forgejo request.",
+  forgejo_not_configured:
+    "This gateway has no Forgejo instance configured; ask its operator to set one.",
+  forgejo_other_instance:
+    "The gateway forwards Forgejo requests only to its configured instance, and Settings → Forgejo names another one.",
+  forgejo_busy:
+    "Too many Forgejo requests through the gateway at once; try again.",
+  forgejo_not_connected:
+    "Forgejo is not connected at the gateway; enter an access token on the gateway page.",
+  forgejo_reconnect:
+    "The gateway's Forgejo token no longer fits its instance; enter it again on the gateway page.",
+  vault_locked: "The vault is locked.",
+  vault_unavailable: "The gateway could not read its Forgejo token; try again.",
+  forgejo_unreachable: "The gateway could not reach Forgejo; try again.",
+  forgejo_too_large:
+    "Forgejo's answer is too large for the gateway to forward.",
+} as const;
+export type ForgejoApiFailure = keyof typeof FORGEJO_API_FAILURES;
+
+export function forgejoApiFailure(code: ForgejoApiFailure): never {
+  throw new WorkerMethodError(code, FORGEJO_API_FAILURES[code]);
 }
 
 /** Why a status answer is not connected. */
@@ -1147,6 +1203,245 @@ export function decodeGithubApiAnswer(payload: Payload): {
     status: answer.status as number,
     headers: { ...(headers as Record<string, string>) },
     body: answer.body,
+    login: answer.login,
+  };
+}
+
+// --- forgejo.api (1.8, Task-1607) --------------------------------------------
+
+/** How Pandeck reads a `forgejo.api` answer's body. */
+export type ForgejoApiMode = "json" | "text" | "bytes";
+const FORGEJO_API_MODES = new Set<string>(["json", "text", "bytes"]);
+const FORGEJO_API_KEYS = new Set([
+  "instance",
+  "method",
+  "path",
+  "query",
+  "body",
+  "mode",
+  "maxBytes",
+]);
+const FORGEJO_API_INSTANCE_MAX = 2048;
+/** Forgejo's query keys: `status-types`, `created_by`, `q`. */
+const FORGEJO_API_QUERY_KEY_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const FORGEJO_API_QUERY_KEYS_MAX = 16;
+const FORGEJO_API_QUERY_VALUES_MAX = 16;
+const FORGEJO_API_QUERY_VALUE_MAX = 2048;
+const FORGEJO_API_BODY_MAX_BYTES = 1024 * 1024;
+/** The most a `bytes` call may ask for: the content tool's cap. */
+export const FORGEJO_API_BYTES_MAX = 25 * 1024 * 1024;
+/**
+ * The most a serialized `forgejo.api` answer may take (R5): below the
+ * client's 102 MiB message limit with room for other answers' frames; the
+ * edge refuses a larger one `forgejo_too_large` before it is enqueued.
+ */
+export const FORGEJO_API_ANSWER_MAX = 56 * 1024 * 1024;
+const FORGEJO_API_LOCATION_MAX = 2048;
+const FORGEJO_API_LOGIN_RE = /^[A-Za-z0-9._-]{1,255}$/;
+const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+
+/** A `forgejo.api` request whose shape decoded; the allowlist is the edge's. */
+export interface ForgejoApiRequest {
+  /** The instance Pandeck expects, as sent; checked, never routed. */
+  instance: string;
+  method: GithubApiMethod;
+  path: string;
+  /** Each key once, its values in order (a repeated key has several). */
+  query: Readonly<Record<string, readonly string[]>>;
+  /** The JSON body, encoded once here; absent when the request has none. */
+  body?: { value: unknown; text: string };
+  mode: ForgejoApiMode;
+  /** Exactly in mode `bytes`. */
+  maxBytes?: number;
+}
+
+function forgejoApiQuery(value: unknown): Record<string, readonly string[]> {
+  if (value === undefined) return {};
+  const query = record(value);
+  if (!query) invalid("Forgejo API request");
+  const keys = Object.keys(query);
+  if (keys.length > FORGEJO_API_QUERY_KEYS_MAX) invalid("Forgejo API request");
+  const isValue = (item: unknown): item is string =>
+    typeof item === "string" && item.length <= FORGEJO_API_QUERY_VALUE_MAX;
+  const out: Record<string, readonly string[]> = {};
+  for (const key of keys) {
+    const item = query[key];
+    const values = Array.isArray(item) ? (item as unknown[]) : [item];
+    if (
+      !FORGEJO_API_QUERY_KEY_RE.test(key) ||
+      values.length === 0 ||
+      values.length > FORGEJO_API_QUERY_VALUES_MAX ||
+      !values.every(isValue)
+    )
+      invalid("Forgejo API request");
+    // Defined, not assigned, as `githubApiQuery` does.
+    Object.defineProperty(out, key, {
+      value: [...values],
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
+/**
+ * `forgejo.api` (1.8): the request's shape only, before the allowlist and
+ * the instance check, and before anything is asked of the vault or Forgejo.
+ * Exactly the known keys, `instance`, `method` and `path` required, no
+ * stream, `maxBytes` exactly with mode `bytes`; anything else is
+ * `invalid_params`.
+ */
+export function decodeForgejoApiRequest(payload: Payload): ForgejoApiRequest {
+  const request = record(payload.json);
+  if (
+    !request ||
+    hasOtherStreams(payload) ||
+    Object.keys(request).some((key) => !FORGEJO_API_KEYS.has(key)) ||
+    typeof request.instance !== "string" ||
+    request.instance.length === 0 ||
+    request.instance.length > FORGEJO_API_INSTANCE_MAX ||
+    typeof request.method !== "string" ||
+    !GITHUB_API_METHODS.has(request.method) ||
+    typeof request.path !== "string" ||
+    !GITHUB_API_PATH_RE.test(request.path)
+  )
+    invalid("Forgejo API request");
+  const query = forgejoApiQuery(request.query);
+  let body: ForgejoApiRequest["body"];
+  if (Object.hasOwn(request, "body")) {
+    const text = JSON.stringify(request.body);
+    if (
+      typeof text !== "string" ||
+      Buffer.byteLength(text) > FORGEJO_API_BODY_MAX_BYTES
+    )
+      invalid("Forgejo API request");
+    body = { value: request.body, text };
+  }
+  const mode = request.mode ?? "json";
+  if (typeof mode !== "string" || !FORGEJO_API_MODES.has(mode))
+    invalid("Forgejo API request");
+  const { maxBytes } = request;
+  if (
+    mode === "bytes"
+      ? !Number.isSafeInteger(maxBytes) ||
+        (maxBytes as number) < 1 ||
+        (maxBytes as number) > FORGEJO_API_BYTES_MAX
+      : maxBytes !== undefined
+  )
+    invalid("Forgejo API request");
+  return {
+    instance: request.instance,
+    method: request.method as GithubApiMethod,
+    path: request.path,
+    query,
+    ...(body ? { body } : {}),
+    mode: mode as ForgejoApiMode,
+    ...(mode === "bytes" ? { maxBytes: maxBytes as number } : {}),
+  };
+}
+
+/** `forgejo.api`'s answer, its body still bytes. */
+export interface ForgejoApiAnswer {
+  status: number;
+  totalCount: number | null;
+  location: string | null;
+  body: Buffer;
+  truncated: boolean;
+  login: string;
+}
+
+/**
+ * `forgejo.api`'s answer: a fresh object of exactly its six members, the
+ * body as base64 (standard alphabet, no line breaks), which never needs JSON
+ * escaping, so {@link forgejoApiAnswerBytes} is exact.
+ */
+export function encodeForgejoApiAnswer(answer: ForgejoApiAnswer): Payload {
+  return {
+    json: {
+      status: answer.status,
+      totalCount: answer.totalCount,
+      location: answer.location,
+      body: answer.body.toString("base64"),
+      truncated: answer.truncated,
+      login: answer.login,
+    },
+  };
+}
+
+/**
+ * The UTF-8 length of the JSON the codec sends for an encoded answer
+ * (`JSON.stringify`, as `codec.ts` does), without serializing its body
+ * twice: a base64 body is its own length in JSON, plus nothing escaped.
+ */
+export function forgejoApiAnswerBytes(payload: Payload): number {
+  const json = payload.json as Record<string, unknown>;
+  const body = json.body as string;
+  return Buffer.byteLength(JSON.stringify({ ...json, body: "" })) + body.length;
+}
+
+/** The base64 length of `bytes` bytes. */
+export function base64Length(bytes: number): number {
+  return 4 * Math.ceil(bytes / 3);
+}
+
+/**
+ * Pandeck's read of a `forgejo.api` answer: exactly its six members, a
+ * status Forgejo could send, a `location` only for a 3xx, a base64 body of
+ * at most `maxBodyBytes` decoded, and a Forgejo login; anything else is
+ * malformed.
+ */
+export function decodeForgejoApiAnswer(
+  payload: Payload,
+  maxBodyBytes: number,
+): ForgejoApiAnswer {
+  const answer = record(payload.json);
+  const status = answer?.status;
+  const location = answer?.location;
+  const totalCount = answer?.totalCount;
+  const body = answer?.body;
+  if (
+    !answer ||
+    hasOtherStreams(payload) ||
+    !exactKeys(answer, [
+      "status",
+      "totalCount",
+      "location",
+      "body",
+      "truncated",
+      "login",
+    ]) ||
+    !Number.isInteger(status) ||
+    (status as number) < 100 ||
+    (status as number) > 599 ||
+    !(
+      totalCount === null ||
+      (Number.isSafeInteger(totalCount) && (totalCount as number) >= 0)
+    ) ||
+    !(
+      location === null ||
+      (typeof location === "string" &&
+        location.length <= FORGEJO_API_LOCATION_MAX &&
+        (status as number) >= 300 &&
+        (status as number) < 400)
+    ) ||
+    typeof body !== "string" ||
+    body.length % 4 !== 0 ||
+    body.length > base64Length(maxBodyBytes) ||
+    !BASE64_RE.test(body) ||
+    typeof answer.truncated !== "boolean" ||
+    typeof answer.login !== "string" ||
+    !FORGEJO_API_LOGIN_RE.test(answer.login)
+  )
+    malformed("forgejo.api answer");
+  const bytes = Buffer.from(body, "base64");
+  if (bytes.length > maxBodyBytes) malformed("forgejo.api answer");
+  return {
+    status: status as number,
+    totalCount: totalCount as number | null,
+    location: location as string | null,
+    body: bytes,
+    truncated: answer.truncated,
     login: answer.login,
   };
 }

@@ -7,6 +7,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { normalizeForgejoInstance } from "@assistant/shared/forgejoInstance";
 
 /** Which accounts the deployment admits; see `admittedEmail`. */
 export interface AllowRule {
@@ -63,6 +64,18 @@ export interface GatewayWebConfig {
    * Google. The page's own sign-in (`oidc`) is unchanged by it.
    */
   google?: GooglePreset;
+  /**
+   * Forgejo by access token (Task-1607): the one instance the gateway sends
+   * a user's Forgejo token to, normalized (`shared/forgejoInstance.ts`).
+   * Absent, the page offers no Forgejo and `forgejo.api` answers
+   * `forgejo_not_configured`. Read once at edge start.
+   */
+  forgejo?: ForgejoPreset;
+}
+
+interface ForgejoPreset {
+  /** `https://host[:port][/path]`, normalized. */
+  baseUrl: string;
 }
 
 interface GithubPreset {
@@ -428,6 +441,21 @@ function coderPreset(value: unknown, issuer: string): CoderPreset | undefined {
  * here by mistake refuses rather than sits unread. The refusal names the
  * field, never a value.
  */
+function forgejoPreset(value: unknown): ForgejoPreset | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    refuse("forgejo must be an object");
+  const raw = value as Record<string, unknown>;
+  for (const key of Object.keys(raw))
+    if (key !== "baseUrl") refuse("forgejo takes only baseUrl");
+  const baseUrl = normalizeForgejoInstance(raw.baseUrl);
+  if (baseUrl === undefined)
+    refuse(
+      "forgejo.baseUrl must be an https:// URL with no user, query or fragment",
+    );
+  return { baseUrl };
+}
+
 function githubPreset(value: unknown): GithubPreset | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "object" || value === null || Array.isArray(value))
@@ -521,6 +549,7 @@ export function loadGatewayWebConfig(file: string): GatewayWebConfig {
   if (typeof githubPersonalTokens !== "boolean")
     refuse("githubPersonalTokens must be true or false");
   const google = googlePreset(raw.google);
+  const forgejo = forgejoPreset(raw.forgejo);
 
   const certPem = pem(raw.certFile, "certFile");
   const keyPem = pem(raw.keyFile, "keyFile");
@@ -543,6 +572,7 @@ export function loadGatewayWebConfig(file: string): GatewayWebConfig {
     ...(github ? { github } : {}),
     githubPersonalTokens,
     ...(google ? { google } : {}),
+    ...(forgejo ? { forgejo } : {}),
   };
 }
 

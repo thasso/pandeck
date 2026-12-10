@@ -6,6 +6,13 @@
  * never echoed back to the browser (the public projection exposes only
  * `tokenConfigured`). This is the sole source of the config — no static/env
  * fallback. Mirrors `githubSettings.ts`.
+ *
+ * In gateway client mode (Task-1607, `remoteForgejo.ts` installed) the token
+ * lives in the gateway's vault, entered on its page: both config getters
+ * answer the gateway's transport, so the local token is never read for a
+ * request, a token patch is refused and nothing is written, and the public
+ * projection says `credentialStore: "gateway"`. Enable, base URL and
+ * default owner stay local; the local file's token stays where it is.
  */
 import { join } from "node:path";
 import type {
@@ -20,6 +27,7 @@ import {
   normalizeForgejoBaseUrl,
 } from "./forgejoClient.ts";
 import { createPrivateJsonFile } from "./privateJsonFile.ts";
+import { forgejoGatewayTransport } from "./remoteForgejo.ts";
 import { deadlineSignal } from "./httpRetry.ts";
 import { sameOrigin } from "./urlOrigin.ts";
 
@@ -82,7 +90,20 @@ function publicSettings(settings: StoredForgejoSettings): ForgejoSettings {
     baseUrl: settings.baseUrl,
     tokenConfigured: Boolean(settings.token),
     defaultOwner: settings.defaultOwner,
+    credentialStore: forgejoGatewayTransport() ? "gateway" : "local",
   };
+}
+
+/** The fixed refusal of a token entered here in client mode. */
+const GATEWAY_TOKEN_TEXT =
+  "In client mode the Forgejo token lives on the gateway. Enter it on the gateway's page.";
+
+/** The request config: the gateway's transport in client mode, else the token. */
+function configOf(settings: StoredForgejoSettings): ForgejoApiConfig {
+  const gateway = forgejoGatewayTransport();
+  return gateway
+    ? { baseUrl: settings.baseUrl, gateway }
+    : { baseUrl: settings.baseUrl, token: settings.token };
 }
 
 export function getForgejoSettings(): ForgejoSettings {
@@ -92,6 +113,8 @@ export function getForgejoSettings(): ForgejoSettings {
 export function updateForgejoSettings(
   patch: ForgejoSettingsPatch,
 ): ForgejoSettings {
+  if (forgejoGatewayTransport() && patch.token?.trim())
+    throw new Error(GATEWAY_TOKEN_TEXT);
   const current = readPrivate();
   const baseUrl =
     patch.baseUrl !== undefined
@@ -128,7 +151,7 @@ export function getForgejoDefaultOwner(): string {
 export function getForgejoConfigIfAvailable(): ForgejoApiConfig | null {
   const settings = readPrivate();
   if (!settings.enabled || !settings.baseUrl) return null;
-  return { baseUrl: settings.baseUrl, token: settings.token };
+  return configOf(settings);
 }
 
 /** Full Forgejo config for tools. Throws a Settings hint when disabled or missing the base URL. */
@@ -140,10 +163,14 @@ export function getForgejoToolConfig(): ForgejoApiConfig {
     );
   if (!settings.baseUrl)
     throw new Error("Missing Forgejo base URL. Set it in Settings → Forgejo.");
-  return { baseUrl: settings.baseUrl, token: settings.token };
+  return configOf(settings);
 }
 
-/** Validate the saved config with a `/version` probe plus an authenticated `/user` call when a token is set. */
+/**
+ * Validate the saved config with a `/version` probe plus an authenticated
+ * `/user` call when a token is set; through the gateway in client mode,
+ * always both, so the check proves the gateway's path and token.
+ */
 export async function testForgejoSettings(
   signal?: AbortSignal,
 ): Promise<ForgejoConnectionStatus> {
@@ -157,10 +184,8 @@ export async function testForgejoSettings(
       checkedAt,
       message: "A Forgejo instance base URL is required.",
     };
-  const config: ForgejoApiConfig = {
-    baseUrl: settings.baseUrl,
-    token: settings.token,
-  };
+  const config = configOf(settings);
+  const anonymous = !("gateway" in config) && !config.token;
   try {
     const versionRes = await forgejoRequest<{ version?: string }>(
       config,
@@ -171,7 +196,7 @@ export async function testForgejoSettings(
       },
     );
     const version = versionRes.data?.version;
-    if (!settings.token) {
+    if (anonymous) {
       return {
         ok: true,
         checkedAt,

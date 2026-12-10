@@ -105,6 +105,54 @@ afterEach(() => {
 });
 
 describe("project_create", () => {
+  test.each(["replacement", "rename"])(
+    "F002/F004: the first proposal after a gateway account %s uses the current owner",
+    async (change) => {
+      let login = "proposal-alice";
+      let lastLogin: string | null = null;
+      const sent: string[] = [];
+      const config = {
+        baseUrl: forgejo.baseUrl,
+        gateway: {
+          get login() {
+            return lastLogin;
+          },
+          async send(
+            request: import("../../forgejoClient.ts").ForgejoGatewayRequest,
+          ) {
+            sent.push(request.path);
+            lastLogin = change === "rename" ? "proposal-alice" : login;
+            return {
+              status: request.path === "/user" ? 200 : 404,
+              totalCount: null,
+              location: null,
+              truncated: false,
+              login: lastLogin,
+              body: Buffer.from(JSON.stringify({ login })),
+            };
+          },
+        },
+      };
+      vi.mocked(forgejoSettings.getForgejoToolConfig).mockReturnValue(config);
+      const { resolveForgejoLogin } = await import("../../forgejoClient.ts");
+      expect(await resolveForgejoLogin(config)).toBe("proposal-alice");
+      login = "proposal-bob";
+      await propose(`pc-swapped-${change}`, {
+        project: { name: "Swapped Owner", key: "SW" },
+        repository: { provider: "forgejo" },
+        clone: false,
+      });
+      expect(
+        (latest(`pc-swapped-${change}`).body as ProjectCreateApprovalBody)
+          .repository,
+      ).toMatchObject({ owner: "proposal-bob" });
+      expect(sent).toEqual([
+        "/user",
+        "/user",
+        "/repos/proposal-bob/swapped-owner",
+      ]);
+    },
+  );
   test("stages a pending card and writes nothing", async () => {
     const calls = stubApi({ "GET /user": [200, { login: "alice" }] });
 
@@ -288,6 +336,78 @@ describe("project_create", () => {
     await expect(noMainRepoMessage(project)).resolves.toMatch(
       /has no commits yet/,
     );
+  });
+});
+
+describe("project_create in client mode (Task-1607)", () => {
+  test("creating and seeding go through the gateway, the README as a POST, nothing by fetch", async () => {
+    const sent: Array<{ method: string; path: string; body?: unknown }> = [];
+    const routes: Record<string, [number, unknown]> = {
+      "GET /user": [200, { login: "alice" }],
+      "GET /repos/acme/gw-seed": [200, { empty: true }],
+      "POST /repos/acme/gw-seed/contents/README.md": [201, {}],
+      "POST /user/repos": [
+        201,
+        { clone_url: "https://git.example.com/alice/gw-fresh.git" },
+      ],
+    };
+    const gateway = {
+      baseUrl: "https://git.example.com",
+      gateway: {
+        login: "alice",
+        send: async (request: {
+          method: string;
+          path: string;
+          body?: unknown;
+        }) => {
+          sent.push({
+            method: request.method,
+            path: request.path,
+            body: request.body,
+          });
+          const [status, body] = routes[
+            `${request.method} ${request.path}`
+          ] ?? [404, { message: "Not Found" }];
+          return {
+            status,
+            totalCount: null,
+            location: null,
+            body: Buffer.from(JSON.stringify(body)),
+            truncated: false,
+            login: "alice",
+          };
+        },
+      },
+    };
+    vi.mocked(forgejoSettings.getForgejoToolConfig).mockReturnValue(gateway);
+    vi.mocked(forgejoSettings.getForgejoConfigIfAvailable).mockReturnValue(
+      gateway,
+    );
+    const fetchMock = vi.fn();
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    await propose("pc-gw-seed", {
+      project: { name: "GW Seed", key: "GS" },
+      repository: { url: "https://git.example.com/acme/gw-seed.git" },
+      clone: false,
+    });
+    expect((await approve("pc-gw-seed")).card.status).toBe("executed");
+    await propose("pc-gw-fresh", {
+      project: { name: "GW Fresh", key: "GF" },
+      repository: { provider: "forgejo" },
+      clone: false,
+    });
+    expect((await approve("pc-gw-fresh")).card.status).toBe("executed");
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(
+      sent
+        .filter((call) => call.method !== "GET")
+        .map((call) => `${call.method} ${call.path}`),
+    ).toEqual([
+      "POST /repos/acme/gw-seed/contents/README.md",
+      "POST /user/repos",
+    ]);
   });
 });
 

@@ -16,11 +16,17 @@ import { WorkerMethodError } from "../workerProtocol/connection.ts";
 import {
   APPLY_ANSWER_MAX_BYTES,
   CLIENT_METHODS,
+  FORGEJO_API_ANSWER_MAX,
+  FORGEJO_API_BYTES_MAX,
   GATEWAY_CLIENT_PROTOCOL,
   GATEWAY_CLIENT_VERSION,
   GIT_CREDENTIAL_FAILURES,
   PREPARE_ANSWER_MAX_BYTES,
+  base64Length,
   decodeApplyAnswer,
+  decodeForgejoApiAnswer,
+  decodeForgejoApiRequest,
+  encodeForgejoApiAnswer,
   decodeGitCredentialRequest,
   decodeGitPushTicketRequest,
   encodeGitCredential,
@@ -44,8 +50,8 @@ function invalidParams(run: () => unknown): void {
 }
 
 describe("the version", () => {
-  test("is 1.7; every 1.x peer is compatible, another major is not", () => {
-    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.7");
+  test("is 1.8; every 1.x peer is compatible, another major is not", () => {
+    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.8");
     const { compatible } = GATEWAY_CLIENT_PROTOCOL;
     expect(compatible("gateway-client/1.0")).toBe(true);
     expect(compatible("gateway-client/1.1")).toBe(true);
@@ -415,5 +421,154 @@ describe("git.pushTicket (1.5, Task-1447)", () => {
     const payload = encodeGitPushTicket(minted);
     expect(payload.json).toEqual({ ticket, expiresAt: 5 });
     expect(payload.json).not.toBe(minted);
+  });
+});
+
+describe("forgejo.api's codecs (1.8, Task-1607)", () => {
+  const instance = "https://git.example.test";
+  const decode = (json: unknown) => decodeForgejoApiRequest({ json });
+
+  test("the method is forgejo.api and the bounds are the plan's", () => {
+    expect(CLIENT_METHODS.forgejoApi).toBe("forgejo.api");
+    expect(FORGEJO_API_BYTES_MAX).toBe(25 * 1024 * 1024);
+    expect(FORGEJO_API_ANSWER_MAX).toBe(56 * 1024 * 1024);
+    // The largest valid body (contents.get, 40 MiB) fits with room to spare.
+    expect(base64Length(40 * 1024 * 1024)).toBeLessThan(
+      FORGEJO_API_ANSWER_MAX - 1024 * 1024,
+    );
+  });
+
+  test("a request decodes to exactly its fields, json mode by default, repeated keys as lists", () => {
+    expect(
+      decode({
+        instance,
+        method: "GET",
+        path: "/notifications",
+        query: { "status-types": ["unread", "pinned"], all: "true" },
+      }),
+    ).toEqual({
+      instance,
+      method: "GET",
+      path: "/notifications",
+      query: { "status-types": ["unread", "pinned"], all: ["true"] },
+      mode: "json",
+    });
+    expect(
+      decode({
+        instance,
+        method: "GET",
+        path: "/o/r/raw/a",
+        mode: "bytes",
+        maxBytes: 25 * 1024 * 1024,
+      }),
+    ).toMatchObject({ mode: "bytes", maxBytes: 25 * 1024 * 1024 });
+    expect(
+      decode({ instance, method: "POST", path: "/x", body: { a: 1 } }).body,
+    ).toEqual({ value: { a: 1 }, text: '{"a":1}' });
+    // `__proto__` is no query key Forgejo reads: refused, never dropped.
+    invalidParams(() =>
+      decode({
+        instance,
+        method: "GET",
+        path: "/x",
+        query: JSON.parse('{"__proto__":"x"}'),
+      }),
+    );
+  });
+
+  test("every other shape is invalid_params", () => {
+    const base = { instance, method: "GET", path: "/user" };
+    for (const json of [
+      null,
+      [],
+      { ...base, extra: 1 },
+      { ...base, userId: "u2" },
+      { method: "GET", path: "/user" },
+      { ...base, instance: "" },
+      { ...base, instance: "x".repeat(2049) },
+      { ...base, instance: 1 },
+      { ...base, method: "get" },
+      { ...base, path: "user" },
+      { ...base, path: "//evil.test/user" },
+      { ...base, path: "/user#x" },
+      { ...base, path: "/user?x=1" },
+      { ...base, path: "/u ser" },
+      { ...base, query: [] },
+      { ...base, query: { q: 1 } },
+      { ...base, query: { q: ["a", 1] } },
+      { ...base, query: { q: Array(17).fill("a") } },
+      { ...base, query: { q: "x".repeat(2049) } },
+      { ...base, query: { "1q": "x" } },
+      {
+        ...base,
+        query: Object.fromEntries(
+          Array.from({ length: 17 }, (_, i) => [`k${i}`, "v"]),
+        ),
+      },
+      { ...base, body: "x".repeat(1024 * 1024) },
+      { ...base, mode: "raw" },
+      { ...base, mode: "text", maxBytes: 1 },
+      { ...base, mode: "bytes" },
+      { ...base, mode: "bytes", maxBytes: 0 },
+      { ...base, mode: "bytes", maxBytes: 1.5 },
+      { ...base, mode: "bytes", maxBytes: 25 * 1024 * 1024 + 1 },
+    ])
+      invalidParams(() => decode(json));
+    invalidParams(() =>
+      decodeForgejoApiRequest({ json: base, text: { s: "x" } }),
+    );
+  });
+
+  const answer = {
+    status: 200,
+    totalCount: 3,
+    location: null,
+    body: Buffer.from([0, 255, 0xc3, 0x28]),
+    truncated: false,
+    login: "fake.user-1",
+  };
+
+  test("an answer round-trips with its body as standard base64", () => {
+    const payload = encodeForgejoApiAnswer(answer);
+    expect((payload.json as { body: string }).body).toBe("AP/DKA==");
+    expect(decodeForgejoApiAnswer(payload, 4)).toEqual(answer);
+    const moved = {
+      ...answer,
+      status: 302,
+      location: "https://elsewhere.example/x",
+      body: Buffer.alloc(0),
+    };
+    expect(decodeForgejoApiAnswer(encodeForgejoApiAnswer(moved), 0)).toEqual(
+      moved,
+    );
+  });
+
+  test("a malformed answer is refused: keys, status, totalCount, location only on a 3xx, base64 alphabet and length, the bound, login", () => {
+    const json = encodeForgejoApiAnswer(answer).json as Record<string, unknown>;
+    for (const bad of [
+      { ...json, extra: 1 },
+      { ...json, status: 99 },
+      { ...json, status: 600 },
+      { ...json, totalCount: -1 },
+      { ...json, totalCount: "3" },
+      { ...json, location: "https://x" },
+      { ...json, status: 301, location: "x".repeat(2049) },
+      { ...json, body: "AP/DKA=" },
+      { ...json, body: "AP_DKA==" },
+      { ...json, body: "AP/D\nKA==" },
+      { ...json, body: 1 },
+      { ...json, truncated: "no" },
+      { ...json, login: "" },
+      { ...json, login: "a b" },
+      { ...json, token: "x" },
+    ])
+      expect(() => decodeForgejoApiAnswer({ json: bad }, 4)).toThrow(
+        /forgejo\.api answer is malformed/,
+      );
+    // Over the caller's bound, encoded or decoded.
+    expect(() => decodeForgejoApiAnswer({ json }, 3)).toThrow(/malformed/);
+    expect(() =>
+      decodeForgejoApiAnswer({ json, bytes: { b: new Uint8Array(1) } }, 4),
+    ).toThrow(/malformed/);
   });
 });

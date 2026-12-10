@@ -530,7 +530,9 @@ function forgejoHost(config: ForgejoApiConfig): HostApi {
       const login = await resolveForgejoLogin(config, signal);
       if (!login)
         throw new Error(
-          "Could not resolve the Forgejo account of the configured token. Creating a repository needs a token in Settings → Forgejo.",
+          "gateway" in config
+            ? "Could not resolve the Forgejo account of the gateway's token. Creating a repository needs a Forgejo token on the gateway's page."
+            : "Could not resolve the Forgejo account of the configured token. Creating a repository needs a token in Settings → Forgejo.",
         );
       return login;
     },

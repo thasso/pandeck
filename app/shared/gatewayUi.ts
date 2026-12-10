@@ -348,6 +348,48 @@ export interface GatewayUiGithubPatSetRequest {
 export const GATEWAY_UI_GITHUB_PAT_MAX_CHARS = 300;
 
 /**
+ * Why a stored Forgejo token is not used now (Task-1607): Forgejo refused
+ * it (`rejected`, only a check finds this), or the record no longer fits
+ * the gateway's configured instance (`reconnect`: the operator changed the
+ * instance, or the record does not decode).
+ */
+export const GATEWAY_UI_FORGEJO_PROBLEMS = ["rejected", "reconnect"] as const;
+export type GatewayUiForgejoProblem =
+  (typeof GATEWAY_UI_FORGEJO_PROBLEMS)[number];
+
+/**
+ * `GET /api/integrations/forgejo` (and the answer to its `set` and `check`),
+ * only where the gateway's page config names a Forgejo instance (404
+ * otherwise): the instance, whether the user stored an access token for
+ * it, its owner's login, when it was added (epoch milliseconds) and why it
+ * is not used now. Never the token.
+ */
+export interface GatewayUiForgejo {
+  /** The configured instance, `https://host[:port][/path]`. */
+  baseUrl: string;
+  configured: boolean;
+  login?: string;
+  addedAt?: number;
+  problem?: GatewayUiForgejoProblem;
+}
+
+/**
+ * `POST /api/integrations/forgejo/set`: exactly the token, at most
+ * `GATEWAY_UI_FORGEJO_TOKEN_MAX_CHARS`; the server checks its shape.
+ */
+export interface GatewayUiForgejoSetRequest {
+  token: string;
+}
+
+/** Above the edge's longest accepted Forgejo token (255). */
+export const GATEWAY_UI_FORGEJO_TOKEN_MAX_CHARS = 300;
+
+/** A Forgejo user name as the edge accepts one. */
+const FORGEJO_LOGIN_RE = /^[A-Za-z0-9._-]{1,255}$/;
+/** An `https://` instance, printable ASCII; the edge normalized it. */
+const FORGEJO_BASE_URL_RE = /^https:\/\/[\x21-\x7e]{1,2040}$/;
+
+/**
  * `POST /api/integrations/github/connect`: where the browser goes to
  * authorize the gateway's GitHub App. The URL carries this start's state,
  * and only it does.
@@ -961,6 +1003,58 @@ export function decodeGatewayUiGithubPatSetRequest(
   return typeof token === "string" &&
     token.length > 0 &&
     token.length <= GATEWAY_UI_GITHUB_PAT_MAX_CHARS
+    ? { token }
+    : undefined;
+}
+
+/**
+ * A well-formed `GatewayUiForgejo`, or undefined: an `https://` `baseUrl`
+ * and `configured` required; a login of another shape, an unknown problem
+ * and an `addedAt` that is not a positive finite number dropped; any other
+ * member (a `token`) never kept.
+ */
+export function decodeGatewayUiForgejo(
+  value: unknown,
+): GatewayUiForgejo | undefined {
+  if (!isRecord(value)) return undefined;
+  const { baseUrl, configured, login, addedAt, problem } = value;
+  if (
+    typeof baseUrl !== "string" ||
+    !FORGEJO_BASE_URL_RE.test(baseUrl) ||
+    typeof configured !== "boolean"
+  )
+    return undefined;
+  if (!configured) return { baseUrl, configured };
+  return {
+    baseUrl,
+    configured,
+    ...(typeof login === "string" && FORGEJO_LOGIN_RE.test(login)
+      ? { login }
+      : {}),
+    ...(typeof addedAt === "number" && Number.isFinite(addedAt) && addedAt > 0
+      ? { addedAt }
+      : {}),
+    ...((GATEWAY_UI_FORGEJO_PROBLEMS as readonly unknown[]).includes(problem)
+      ? { problem: problem as GatewayUiForgejoProblem }
+      : {}),
+  };
+}
+
+/**
+ * A Forgejo set request: exactly `token`, a string of 1 to
+ * `GATEWAY_UI_FORGEJO_TOKEN_MAX_CHARS`, or undefined, so a request carrying
+ * any other member (a `userId` or `baseUrl`) is refused whole.
+ */
+export function decodeGatewayUiForgejoSetRequest(
+  value: unknown,
+): GatewayUiForgejoSetRequest | undefined {
+  if (!isRecord(value)) return undefined;
+  const keys = Object.keys(value);
+  if (keys.length !== 1 || keys[0] !== "token") return undefined;
+  const { token } = value;
+  return typeof token === "string" &&
+    token.length > 0 &&
+    token.length <= GATEWAY_UI_FORGEJO_TOKEN_MAX_CHARS
     ? { token }
     : undefined;
 }

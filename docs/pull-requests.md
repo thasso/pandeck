@@ -393,6 +393,51 @@ sent. A search scoped to no repository (`githubConfigForUnscopedSearch`) takes
 the gateway's PAT config with a 1.7 edge; otherwise the local PAT, else the
 gateway when it covers anything.
 
+## Forgejo through the gateway (client mode)
+
+On a Pandeck server in gateway client mode, every Forgejo call goes through the
+gateway edge's `forgejo.api` forwarder (Task-1607; contract in
+`docs/workers.md`, "Forgejo API forwarding"). The edge sends it with the token
+the user stored on the gateway's page, and only to the instance the gateway's
+config names. That covers the pull-request provider (`gitHosting.ts`), the
+Forgejo tools and project creation alike. This server holds no Forgejo token in
+client mode and never falls back to the local one: a gateway failure is reported
+with its fixed text. Server mode is unchanged.
+
+- **Config.** `getForgejoToolConfig()` answers the gateway config
+  (`{baseUrl, gateway}`) whenever the client link is installed, whatever the
+  local token. `baseUrl` stays the Settings value: a request is sent only when
+  it names the gateway's instance after normalization, else the edge answers
+  `forgejo_other_instance` before any vault or network I/O and the call fails
+  with "Settings → Forgejo names another one."
+- **Requests.** `forgejoRequest` sends
+  `{instance, method, path, query, body?, mode}` and maps the answer as the
+  fetch leg maps a `Response`: the same `ForgejoHttpError` text for a non-2xx,
+  `totalCount`, raw text for `.diff` and `.patch`. A path's own `?query` is
+  split into lists, keeping repeated keys; an option replaces the path's value,
+  as `searchParams.set` does. The repository root's `contents/` is sent as
+  `contents`. An absolute URL is accepted only on the instance under `/api/v1`;
+  any other URL is refused here with nothing sent.
+- **Downloads.** `forgejoDownloadBytes` fetches a contents answer's
+  `download_url`. On the instance it uses mode `bytes` on the raw route, with
+  `maxBytes` and the bytes kept exactly (base64 on the wire). One on-instance
+  redirect is asked again; a second one fails. A URL or redirect off the
+  instance (LFS object storage) is fetched here with no credential, as the token
+  leg does.
+- **Principal.** A gateway principal is `gateway:<normalized-instance>#<login>`.
+  Response principals use the vault record's login and the same instance scope.
+  Login resolution probes `/user` every time because replacing the token at the
+  edge sends no invalidation to Pandeck. The authenticated body supplies the
+  current login even if the record's label predates an account rename. The first
+  PR list or project-owner proposal after replacement or rename therefore uses
+  the current login. The gateway page keeps the stored label until replacement;
+  Check validates the token without rewriting the record. Team caches are keyed
+  by instance and login; an answer under another principal is neither kept nor
+  used. Local-token login caching is unchanged.
+- **Settings.** Settings → Forgejo keeps the base URL, default owner and toggle.
+  The token field is hidden, and a token patch is refused before anything is
+  read or written (`docs/settings.md`).
+
 ## Repository pull-request capabilities
 
 What a repository ALLOWS is read from provider metadata, never assumed:

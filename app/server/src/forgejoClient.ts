@@ -1,3 +1,4 @@
+import { forgejoInstanceOf } from "@assistant/shared/forgejoInstance";
 import { isFailedGitCheckStatus } from "./gitCheckStatus.ts";
 
 /**
@@ -9,13 +10,97 @@ import { isFailedGitCheckStatus } from "./gitCheckStatus.ts";
  * write endpoints (PR creation) fail with a clear message.
  *
  * Callers pass API-root-relative paths (e.g. `/user`, `/repos/{owner}/{repo}`).
+ *
+ * In gateway client mode (Task-1607) the config carries the gateway's
+ * transport instead of a token (`remoteForgejo.ts`): every request goes out
+ * as `forgejo.api`, the edge adds the user's token from its vault and sends
+ * it only to its configured instance. This server then holds no Forgejo
+ * token and never falls back to the local one.
  */
-export interface ForgejoApiConfig {
+export type ForgejoApiConfig = ForgejoTokenConfig | ForgejoGatewayConfig;
+
+interface ForgejoTokenConfig {
   /** Instance base URL, e.g. https://git.example.com (no trailing slash, no /api/v1). */
   baseUrl: string;
   /** Forgejo access token, or empty for anonymous public reads. */
   token: string;
 }
+
+/** Requests forwarded by the gateway (`forgejo.api`, gateway client 1.8). */
+interface ForgejoGatewayConfig {
+  /** The instance Settings → Forgejo names; the edge checks it is its own. */
+  baseUrl: string;
+  gateway: ForgejoGatewayTransport;
+}
+
+/** How the gateway reads Forgejo's body for this server. */
+type ForgejoGatewayMode = "json" | "text" | "bytes";
+
+/** One `forgejo.api` request (`gateway/clientMethods.ts` has the wire). */
+export interface ForgejoGatewayRequest {
+  /** The normalized instance this server expects; checked, never routed. */
+  instance: string;
+  method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+  /** Relative to `<baseUrl>/api/v1`, or in mode `bytes` to `<baseUrl>`. */
+  path: string;
+  /** Each key once; a repeated key has several values. */
+  query: Record<string, string[]>;
+  body?: unknown;
+  mode: ForgejoGatewayMode;
+  /** Exactly in mode `bytes`. */
+  maxBytes?: number;
+}
+
+/** Forgejo's answer as the edge passes it on, under the token's owner. */
+export interface ForgejoGatewayAnswer {
+  status: number;
+  totalCount: number | null;
+  /** A 3xx's target, as Forgejo sent it; the edge follows none. */
+  location: string | null;
+  body: Buffer;
+  /** A `bytes` body went past `maxBytes`. */
+  truncated: boolean;
+  /** The Forgejo login of the gateway's stored token. */
+  login: string;
+}
+
+/**
+ * The gateway's Forgejo forwarder. `send` throws an `Error` with a fixed
+ * text when the gateway refuses or cannot answer; any Forgejo status is an
+ * answer.
+ */
+export interface ForgejoGatewayTransport {
+  /** The login of the gateway's latest answer; null before any. */
+  readonly login: string | null;
+  send(
+    request: ForgejoGatewayRequest,
+    signal?: AbortSignal,
+  ): Promise<ForgejoGatewayAnswer>;
+}
+
+/** Whether requests carry a credential: a non-empty token, or the gateway's. */
+export function hasForgejoCredential(config: ForgejoApiConfig): boolean {
+  return "gateway" in config || Boolean(config.token);
+}
+
+/**
+ * Who a config's requests are made as, for state keyed by it (the login and
+ * team caches): the instance and token, or the normalized instance and
+ * gateway login, so neither instances nor logins share an entry.
+ */
+export function forgejoPrincipal(config: ForgejoApiConfig): string {
+  return "gateway" in config
+    ? gatewayPrincipal(config.baseUrl, config.gateway.login)
+    : `${normalizeForgejoBaseUrl(config.baseUrl)}#${config.token}`;
+}
+
+function gatewayPrincipal(baseUrl: string, login: string | null): string {
+  return `gateway:${gatewayInstance(baseUrl).baseUrl}#${login?.toLowerCase() ?? ""}`;
+}
+
+/** The fixed text for a request the gateway would never forward. */
+const OTHER_ORIGIN_TEXT =
+  "The gateway forwards Forgejo requests only to the configured instance.";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 
@@ -46,6 +131,11 @@ export interface ForgejoResponse<T> {
   status: number;
   /** Total item count reported by the `X-Total-Count` header, when present. */
   totalCount: number | null;
+  /**
+   * Who answered ({@link forgejoPrincipal}): through the gateway, the login
+   * it answered under, which may differ from the one asked.
+   */
+  principal: string;
 }
 
 export async function forgejoRequest<T>(
@@ -66,6 +156,8 @@ export async function forgejoRequest<T>(
       "Missing Forgejo base URL. Configure it in Settings → Forgejo.",
     );
   }
+  if ("gateway" in config)
+    return gatewayRequest<T>(config, base, method, path, options);
   const url = new URL(
     path.startsWith("http")
       ? path
@@ -102,26 +194,242 @@ export async function forgejoRequest<T>(
     data,
     status: res.status,
     totalCount: numberOrNull(res.headers.get("x-total-count")),
+    principal: forgejoPrincipal(config),
   };
 }
 
-/** Page through a Gitea list endpoint (`?page=&limit=`) up to `maxItems`. */
+/** The instance a gateway request names, or the fixed refusal. */
+function gatewayInstance(base: string) {
+  const instance = forgejoInstanceOf(base);
+  if (!instance)
+    throw new Error(
+      "The gateway forwards Forgejo requests only to an https:// instance; check the base URL in Settings → Forgejo.",
+    );
+  return instance;
+}
+
+/**
+ * `path` split into its path and query: an absolute URL only on the
+ * instance under `prefix` (else the fixed refusal, nothing sent), a `?…`
+ * suffix read with every repeated key kept.
+ */
+function splitGatewayPath(
+  path: string,
+  instanceUrl: { origin: string; prefix: string },
+): { path: string; query: Record<string, string[]> } {
+  let pathname: string;
+  let search: string;
+  if (/^https?:/i.test(path)) {
+    let url: URL;
+    try {
+      url = new URL(path);
+    } catch {
+      throw new Error(OTHER_ORIGIN_TEXT);
+    }
+    if (
+      url.origin !== instanceUrl.origin ||
+      url.username !== "" ||
+      url.password !== "" ||
+      !url.pathname.startsWith(`${instanceUrl.prefix}/`)
+    )
+      throw new Error(OTHER_ORIGIN_TEXT);
+    pathname = url.pathname.slice(instanceUrl.prefix.length);
+    search = url.search;
+  } else {
+    const at = path.indexOf("?");
+    const bare = at < 0 ? path : path.slice(0, at);
+    pathname = bare.startsWith("/") ? bare : `/${bare}`;
+    search = at < 0 ? "" : path.slice(at);
+  }
+  const query: Record<string, string[]> = {};
+  for (const [key, value] of new URLSearchParams(search))
+    (query[key] ??= []).push(value);
+  return { path: pathname, query };
+}
+
+/**
+ * The gateway's leg of {@link forgejoRequest}: the same request as
+ * `forgejo.api`, its answer mapped exactly as the fetch leg maps a
+ * `Response` (a non-2xx is a {@link ForgejoHttpError} with the same message
+ * shape). The repository root's `contents/` is sent as `contents`, the only
+ * spelling the edge's allowlist takes.
+ */
+async function gatewayRequest<T>(
+  config: ForgejoGatewayConfig,
+  base: string,
+  method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE",
+  rawPath: string,
+  options: {
+    query?: Record<string, string | number | boolean | undefined>;
+    body?: unknown;
+    raw?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<ForgejoResponse<T>> {
+  const instance = gatewayInstance(base);
+  const split = splitGatewayPath(rawPath, {
+    origin: new URL(instance.baseUrl).origin,
+    prefix: `${instance.basePath}/api/v1`,
+  });
+  const path = split.path.replace(/\/contents\/$/, "/contents");
+  const query = split.query;
+  // As `searchParams.set` in the fetch leg: an option replaces the path's.
+  for (const [key, value] of Object.entries(options.query ?? {}))
+    if (value !== undefined) query[key] = [String(value)];
+  const answer = await config.gateway.send(
+    {
+      instance: instance.baseUrl,
+      method,
+      path,
+      query,
+      ...(options.body !== undefined ? { body: options.body } : {}),
+      mode: options.raw ? "text" : "json",
+    },
+    options.signal,
+  );
+  const text = answer.body.toString("utf8");
+  if (answer.status < 200 || answer.status >= 300) {
+    const detail = parseErrorMessage(text);
+    throw new ForgejoHttpError(
+      `Forgejo API returned HTTP ${answer.status} for ${method} ${instance.basePath}/api/v1${path}${detail ? `: ${detail}` : ""}`,
+      answer.status,
+    );
+  }
+  const data = (options.raw ? text : text ? JSON.parse(text) : {}) as T;
+  return {
+    data,
+    status: answer.status,
+    totalCount: answer.totalCount,
+    principal: gatewayPrincipal(base, answer.login),
+  };
+}
+
+/** How many on-instance redirects a gateway download follows. */
+const DOWNLOAD_REDIRECTS = 1;
+
+/**
+ * A file's bytes from a contents answer's `download_url`, at most
+ * `maxBytes` (the first `maxBytes` of a longer file). With a token config,
+ * a plain fetch that sends the token only when the URL is on the instance,
+ * so a redirect elsewhere never leaks it. Through the gateway (Task-1607
+ * R3), mode `bytes` on the instance's raw route: an on-instance redirect is
+ * asked again once, and a URL or redirect off the instance (LFS object
+ * storage) is fetched here with no credential, as the token leg does.
+ */
+export async function forgejoDownloadBytes(
+  config: ForgejoApiConfig,
+  url: string,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  const base = normalizeForgejoBaseUrl(config.baseUrl);
+  if (!("gateway" in config)) {
+    const onInstance = Boolean(base) && url.startsWith(`${base}/`);
+    return fetchBounded(
+      url,
+      maxBytes,
+      onInstance && config.token
+        ? { Authorization: `token ${config.token}` }
+        : {},
+      signal,
+    );
+  }
+  const instance = gatewayInstance(base);
+  const origin = new URL(instance.baseUrl).origin;
+  let target = url;
+  for (let hop = 0; ; hop += 1) {
+    let split: { path: string; query: Record<string, string[]> };
+    try {
+      split = splitGatewayPath(target, { origin, prefix: instance.basePath });
+    } catch {
+      // Off the instance: nothing of the gateway's goes there.
+      return fetchBounded(target, maxBytes, {}, signal);
+    }
+    const answer = await config.gateway.send(
+      {
+        instance: instance.baseUrl,
+        method: "GET",
+        path: split.path,
+        query: split.query,
+        mode: "bytes",
+        maxBytes,
+      },
+      signal,
+    );
+    if (answer.status >= 200 && answer.status < 300)
+      return answer.body.subarray(0, maxBytes);
+    if (
+      answer.status >= 300 &&
+      answer.status < 400 &&
+      answer.location !== null &&
+      hop < DOWNLOAD_REDIRECTS
+    ) {
+      try {
+        target = new URL(answer.location, target).href;
+      } catch {
+        break;
+      }
+      continue;
+    }
+    throw new Error(`Forgejo raw download failed with HTTP ${answer.status}.`);
+  }
+  throw new Error("Forgejo raw download failed with an unreadable redirect.");
+}
+
+/** Stream `url` up to `maxBytes`, following redirects as `fetch` does. */
+async function fetchBounded(
+  url: string,
+  maxBytes: number,
+  headers: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  const res = await fetch(url, {
+    ...(signal !== undefined ? { signal } : {}),
+    headers,
+  });
+  if (!res.ok || !res.body)
+    throw new Error(`Forgejo raw download failed with HTTP ${res.status}.`);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (total <= maxBytes) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value?.length) {
+      chunks.push(value);
+      total += value.length;
+    }
+  }
+  try {
+    await reader.cancel();
+  } catch {
+    /* already drained */
+  }
+  return Buffer.concat(chunks).subarray(0, maxBytes);
+}
+
 let cachedLogin: { key: string; login: string } | null = null;
 
 /**
- * The login the configured token belongs to, cached per base URL + token so a
- * list that has to ask "is this mine?" for every pull request costs one probe.
- * `null` when anonymous or unreachable — callers must degrade rather than
- * treating an unknown identity as "everything is mine".
+ * The login the config's requests are made as. Local-token logins are cached
+ * per principal ({@link forgejoPrincipal}). Gateway identity is probed on every
+ * call because the token can change at the edge without notifying this server.
+ * A list still costs one probe, not one per pull request. The authenticated
+ * `/user` body is authoritative for this call: the vault record's login was
+ * captured when the token was stored and may predate an account rename.
+ * Gateway logins are not cached.
+ * `null` when anonymous or unreachable — callers must degrade
+ * rather than treating an unknown identity as "everything is mine".
  */
 export async function resolveForgejoLogin(
   config: ForgejoApiConfig,
   signal?: AbortSignal,
 ): Promise<string | null> {
-  if (!config.token) return null;
-  const key = `${normalizeForgejoBaseUrl(config.baseUrl)}::${config.token}`;
-  if (cachedLogin && cachedLogin.key === key) return cachedLogin.login;
+  if (!hasForgejoCredential(config)) return null;
   try {
+    const key = forgejoPrincipal(config);
+    if (!("gateway" in config) && cachedLogin?.key === key)
+      return cachedLogin.login;
     const res = await forgejoRequest<{ login?: string }>(
       config,
       "GET",
@@ -129,12 +437,15 @@ export async function resolveForgejoLogin(
       { ...(signal !== undefined ? { signal } : {}) },
     );
     const login = typeof res.data?.login === "string" ? res.data.login : null;
-    if (login) cachedLogin = { key, login };
+    if (!login) return null;
+    if (!("gateway" in config)) cachedLogin = { key, login };
     return login;
   } catch {
     return null;
   }
 }
+
+/** Page through a Gitea list endpoint (`?page=&limit=`) up to `maxItems`. */
 
 export async function forgejoPaginate<T>(
   config: ForgejoApiConfig,

@@ -45,6 +45,11 @@
  * allowlisted GitHub API call with the client's user's own GitHub token,
  * read from the vault per call; it writes its own log line.
  *
+ * Gateway client 1.8's `forgejo.api` (Task-1607, `forgejoApi.ts`) forwards
+ * an allowlisted Forgejo API call to the instance the page config pins, with
+ * the client's user's Forgejo token read from the vault per call; it writes
+ * its own log line.
+ *
  * Git push (Task-1447): a model-port connection that negotiates ALPN
  * `pandeck-push/1` (the model server alone offers it) goes to the raw push
  * handler (`gitPushRoute.ts`) instead of the HTTP parser; every other offer
@@ -113,6 +118,7 @@ import {
 import type { DevboxApproval } from "./devboxProof.ts";
 import { createGitCredentialGate, gitCredentialFor } from "./gitCredential.ts";
 import { createGithubApi, type GithubApiLimits } from "./githubApi.ts";
+import { createForgejoApi, type ForgejoApiLimits } from "./forgejoApi.ts";
 import {
   createPushTickets,
   gitPushRefusal,
@@ -208,6 +214,7 @@ export const CLIENT_LIMITS: ConnectionLimits = {
  */
 const SELF_LOGGED_METHODS: ReadonlySet<string> = new Set([
   CLIENT_METHODS.githubApi,
+  CLIENT_METHODS.forgejoApi,
 ]);
 /** The one method whose byte stream reaches its handler uncopied (F004a). */
 const UPLOAD_PUT_METHODS: ReadonlySet<string> = new Set([
@@ -295,6 +302,12 @@ export interface ClientListenerOptions {
    * default), no `github-pat` record is read, written or used.
    */
   githubPersonalTokens?: boolean;
+  /**
+   * The page config's Forgejo instance (Task-1607), read once at edge start:
+   * the only place `forgejo.api` sends a user's Forgejo token. Absent, it
+   * answers `forgejo_not_configured`.
+   */
+  forgejoBaseUrl?: string;
   /**
    * Zero-click enrollment (Task-1410 PR2), only with `approvalOrigin`: a
    * start's devbox proof is checked and, when it holds, the request approved
@@ -393,6 +406,13 @@ interface ClientListenerDeps {
   githubApiEndpoint?: TokenEndpoint | undefined;
   /** Test seam: `github.api`'s shorter bounds; no entry passes it. */
   githubApiLimits?: Partial<GithubApiLimits> | undefined;
+  /**
+   * Test seam: where `forgejo.api` connects for the pinned instance, its TLS
+   * name still the instance's; no entry passes it.
+   */
+  forgejoApiEndpoint?: TokenEndpoint | undefined;
+  /** Test seam: `forgejo.api`'s other bounds; no entry passes it. */
+  forgejoApiLimits?: Partial<ForgejoApiLimits> | undefined;
   /** Test seam: the push route's stamps, numbers only. */
   gitPushDebug?: ((event: GitPushEvent) => void) | undefined;
 }
@@ -744,6 +764,8 @@ export async function startClientListener(
     atlassianSignIn: options.atlassianSignIn === true,
     githubPersonalTokens,
     githubEndpoint: deps.githubApiEndpoint,
+    forgejoBaseUrl: options.forgejoBaseUrl,
+    forgejoEndpoint: deps.forgejoApiEndpoint,
     now,
     integrations: () => deps.tools?.integrations,
     checkSignal,
@@ -862,6 +884,17 @@ export async function startClientListener(
     log,
     endpoint: deps.githubApiEndpoint,
     limits: deps.githubApiLimits,
+  });
+  /**
+   * `forgejo.api` (Task-1607): as `github.api`, with the pinned instance
+   * and a large-answer sub-pool.
+   */
+  const forgejoApi = createForgejoApi({
+    vault: deps.vault,
+    instance: options.forgejoBaseUrl,
+    log,
+    endpoint: deps.forgejoApiEndpoint,
+    limits: deps.forgejoApiLimits,
   });
 
   const methods: Record<string, ClientMethod> = {
@@ -1149,6 +1182,10 @@ export async function startClientListener(
     // edge; it is ended after the drain bound.
     [CLIENT_METHODS.githubApi]: (payload, client, signal, context) =>
       githubApi.call(payload, client, signal, context),
+    // As `github.api`: cancel aborts the request to Forgejo, and the answer
+    // holds its slots until it has drained.
+    [CLIENT_METHODS.forgejoApi]: (payload, client, signal, context) =>
+      forgejoApi.call(payload, client, signal, context),
     [CLIENT_METHODS.removeAccount]: (payload, client) => {
       const accountId = decodeAccountId(payload);
       loginCall(() => userOperations.removeAccount(client.userId, accountId));

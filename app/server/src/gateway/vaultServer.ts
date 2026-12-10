@@ -1,7 +1,7 @@
 /**
  * The vault as its own process (plan Task-1394, ADR-0005): today's
  * `createVault` (renewal, token files, the writer lane, login runs) served to
- * one edge over `gateway-vault/1.5` (`vaultMethods.ts`) on mutual TLS. Each
+ * one edge over `gateway-vault/1.6` (`vaultMethods.ts`) on mutual TLS. Each
  * side trusts exactly the other's self-signed certificate, also checked by
  * fingerprint. A newer edge connection replaces the older one.
  *
@@ -454,8 +454,13 @@ export async function startVaultServer(
       const { userId, integration } = integrationOf(body);
       const { credential } = body;
       // Only a connect writes a Slack, GitHub or Google record; the edge puts
-      // an Atlassian API token or a GitHub personal access token (1.4).
-      if (integration !== "atlassian" && integration !== "github-pat")
+      // an Atlassian API token, a GitHub personal access token (1.4) or a
+      // Forgejo access token (1.6).
+      if (
+        integration !== "atlassian" &&
+        integration !== "github-pat" &&
+        integration !== "forgejo"
+      )
         throw invalid("integration");
       if (
         typeof credential !== "string" ||
@@ -482,8 +487,9 @@ export async function startVaultServer(
     [VAULT_METHODS.integrationConnect]: async (body) => {
       const { userId, integration } = integrationOf(body);
       const { code, redirectUri, site, team, subject } = body;
-      // A personal access token is put, never connected.
-      if (integration === "github-pat") throw invalid("integration connect");
+      // A token-only record is put, never connected.
+      if (integration === "github-pat" || integration === "forgejo")
+        throw invalid("integration connect");
       if (
         typeof code !== "string" ||
         code.length > MAX_CONNECT_CODE_CHARS ||

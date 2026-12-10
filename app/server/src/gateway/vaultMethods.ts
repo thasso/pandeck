@@ -1,5 +1,5 @@
 /**
- * `gateway-vault/1.5` (plan Task-1394, ADR-0005): what the edge and a vault
+ * `gateway-vault/1.6` (plan Task-1394, ADR-0005): what the edge and a vault
  * running as its own process send each other over the worker protocol's
  * framing, on mutual TLS where each side trusts exactly the other's
  * self-signed certificate. The edge dials (`remoteVault.ts`); the vault
@@ -20,8 +20,8 @@
  *   `integrations.clear {userId, integration}` answer `{}`, or fail with
  *   `VAULT_LOCKED`; `integrations.get {userId, integration}` answers
  *   `{record}`, an `IntegrationRecord`. `integration` is `atlassian`, (1.2)
- *   `slack`, (1.3) `github`, (1.4, Task-1566) `github-pat` or (1.5,
- *   Task-1573) `google`. A put credential is opaque JSON, at most
+ *   `slack`, (1.3) `github`, (1.4, Task-1566) `github-pat`, (1.5,
+ *   Task-1573) `google` or (1.6, Task-1607) `forgejo`. A put credential is opaque JSON, at most
  *   `MAX_INTEGRATION_CREDENTIAL` characters (Task-1397); a put for `slack`,
  *   `github` or `google` is refused as invalid, since only a connect writes those
  *   records. For an OAuth record the vault answers the access view instead,
@@ -34,6 +34,10 @@
  *   `VAULT_UNSEALED` and writes nothing (no unsealed fallback). It has no
  *   connect, refresh or `github.token`. An edge never sends `github-pat` to
  *   a vault that answered an older version (`vaultSpeaks`).
+ * - (1.6) A `forgejo` record is the user's Forgejo access token for the
+ *   edge's configured instance, kept exactly like `github-pat`: put by the
+ *   edge, answered verbatim, only by a sealing vault, never connected. An
+ *   edge never sends `forgejo` to a vault before 1.6.
  * - `integrations.connect {userId, integration, code, redirectUri, site?,
  *   team?, subject?}` (1.1; `slack` and `team` 1.2, `github` 1.3, `google`
  *   and `subject` 1.5) answers `{connect}`, an `IntegrationConnect` of that
@@ -78,7 +82,7 @@ import type {
 } from "../workerProtocol/connection.ts";
 import type { LeaseProvider } from "./leases.ts";
 
-export const GATEWAY_VAULT_VERSION = "gateway-vault/1.5";
+export const GATEWAY_VAULT_VERSION = "gateway-vault/1.6";
 
 const VAULT_VERSION_RE = /^gateway-vault\/(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 
@@ -173,7 +177,7 @@ export const LOGIN_UNAVAILABLE = "login_unavailable";
 export const VAULT_INVALID_PARAMS = "invalid_params";
 /** A sealing vault no human has unlocked since it started. */
 export const VAULT_LOCKED = "vault_locked";
-/** A `github-pat` put to a vault that keeps no sealed store (1.4). */
+/** A token-only put (`github-pat` 1.4, `forgejo` 1.6) to a vault that keeps no sealed store. */
 export const VAULT_UNSEALED = "vault_unsealed";
 
 /** The file a user's integration credential lives in, in its directory. */
@@ -185,12 +189,14 @@ const INTEGRATIONS: ReadonlySet<unknown> = new Set([
   "github",
   "github-pat",
   "google",
+  "forgejo",
 ]);
 
 /** Whether the vault keeps credentials of this integration. */
 export function isIntegration(
   value: unknown,
-): value is "atlassian" | "slack" | "github" | "github-pat" | "google" {
+): value is
+  "atlassian" | "slack" | "github" | "github-pat" | "google" | "forgejo" {
   return INTEGRATIONS.has(value);
 }
 

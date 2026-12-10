@@ -18,9 +18,11 @@ import {
 } from "@assistant/shared/gatewayUi";
 import { useFetchState } from "../hooks/useFetchState.ts";
 import {
+  checkForgejo,
   checkGithub,
   checkGithubPat,
   clearAtlassian,
+  clearForgejo,
   clearGithub,
   clearGithubPat,
   clearGoogle,
@@ -30,6 +32,7 @@ import {
   fetchAccounts,
   fetchAtlassian,
   fetchClients,
+  fetchForgejo,
   fetchGithub,
   fetchGithubPat,
   fetchGoogle,
@@ -41,6 +44,7 @@ import {
   revokeClient,
   revokeMcpToken,
   setAtlassian,
+  setForgejo,
   setGithubPat,
   startAtlassianConnect,
   startGithubConnect,
@@ -238,6 +242,10 @@ export function GatewayApp({
     signedIn ? "google" : null,
     fetchGoogle,
   );
+  const { state: forgejo, reload: reloadForgejo } = useFetchState(
+    signedIn ? "forgejo" : null,
+    fetchForgejo,
+  );
   const { state: clients, reload: reloadClients } = useFetchState(
     signedIn ? "clients" : null,
     fetchClients,
@@ -311,6 +319,17 @@ export function GatewayApp({
       },
     }),
     [patStatus, thenReloadGithub],
+  );
+  /** A set or clear, then the status again, whether or not it was done. */
+  const forgejoProps = useMemo(
+    () => ({
+      status: forgejo,
+      set: (token: string) => setForgejo(token).finally(reloadForgejo),
+      // The answer is the status; the card keeps its problem on the row.
+      check: checkForgejo,
+      clear: () => clearForgejo().finally(reloadForgejo),
+    }),
+    [forgejo, reloadForgejo],
   );
   const removeGoogle = useCallback(async () => {
     await clearGoogle();
@@ -416,6 +435,7 @@ export function GatewayApp({
           connect: startGoogleConnect,
           callback: googleConnectCode,
         }}
+        forgejo={forgejoProps}
         clients={clientsProps}
         requests={{ fetchRequests }}
       />

@@ -1,5 +1,5 @@
 /**
- * The edge's `VaultPort` over `gateway-vault/1.5` (plan Task-1394,
+ * The edge's `VaultPort` over `gateway-vault/1.6` (plan Task-1394,
  * `vaultMethods.ts`): a vault in its own process, dialed over mutual TLS
  * with each side's self-signed certificate pinned. The edge then holds no
  * refresh token. It dials at once and again with backoff whenever the link
@@ -51,6 +51,7 @@ import type { CredentialProblem } from "./refusals.ts";
 import type {
   ConnectFailure,
   GithubToken,
+  Integration,
   OAuthIntegration,
   IntegrationConnect,
   IntegrationConnectRequests,
@@ -87,6 +88,11 @@ const INTEGRATION_CONNECT_TIMEOUT_MS = 30_000;
 const INTEGRATION_TOKEN_TIMEOUT_MS = 30_000;
 /** What the edge takes as a token: header-safe and bounded. */
 const TOKEN_RE = /^[\x21-\x7e]{1,8192}$/;
+/** Each token-only record's first vault minor (`vaultSpeaks`). */
+const TOKEN_ONLY_SINCE: Partial<Record<Integration, number>> = {
+  "github-pat": 4,
+  forgejo: 6,
+};
 
 const UNAVAILABLE: VaultCredential = {
   ok: false,
@@ -573,13 +579,16 @@ export function createRemoteVault(
   };
   const written = (): IntegrationWrite => ({ ok: true });
   /**
-   * The linked vault answered a version older than 1.4, so it keeps no
-   * `github-pat` record. Without a link (or before its handshake) this is
-   * false and the call answers `unavailable` as any other.
+   * The linked vault answered a version older than the one that added this
+   * token-only record (`github-pat` 1.4, `forgejo` 1.6), so it keeps none.
+   * Without a link (or before its handshake) this is false and the call
+   * answers `unavailable` as any other.
    */
-  const oldVault = (): boolean => {
+  const oldVault = (integration: Integration): boolean => {
+    const since = TOKEN_ONLY_SINCE[integration];
+    if (since === undefined) return false;
     const version = connection?.peerVersion;
-    return version !== undefined && !vaultSpeaks(version, 4);
+    return version !== undefined && !vaultSpeaks(version, since);
   };
   /** Each integration's connect over the link. */
   const connects: {
@@ -719,11 +728,11 @@ export function createRemoteVault(
         log(`vault discard of account ${accountId} not delivered`),
       );
     },
-    // A vault older than 1.4 is never asked about a personal access token
-    // (Task-1566 O2): it keeps none, so a get is absent and a write fails.
+    // A vault older than a token-only record's version is never asked about
+    // it (Task-1566 O2, Task-1607): it keeps none, so a get is absent and a
+    // write fails.
     integrationPut: async (userId, integration, credential) => {
-      if (integration === "github-pat" && oldVault())
-        return { ok: false, unavailable: true };
+      if (oldVault(integration)) return { ok: false, unavailable: true };
       let unsealed = false;
       const outcome = await integrationCall(
         VAULT_METHODS.integrationPut,
@@ -738,7 +747,7 @@ export function createRemoteVault(
       return unsealed ? { ok: false, unsealed: true } : outcome;
     },
     integrationGet: (userId, integration, { signal } = {}) =>
-      integration === "github-pat" && oldVault()
+      oldVault(integration)
         ? Promise.resolve({ ok: false, absent: true })
         : integrationCall(
             VAULT_METHODS.integrationGet,
@@ -748,7 +757,7 @@ export function createRemoteVault(
             signal,
           ),
     integrationClear: (userId, integration) =>
-      integration === "github-pat" && oldVault()
+      oldVault(integration)
         ? Promise.resolve({ ok: false, unavailable: true })
         : integrationCall(
             VAULT_METHODS.integrationClear,

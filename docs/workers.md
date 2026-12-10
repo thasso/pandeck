@@ -2017,17 +2017,17 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.7`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.8`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
-  its `credential: "pat"`, Task-1566, and a peer of any 1.x connects), on the
-  worker protocol's framing: `client.hello`, `accounts.list` and the gateway's
-  `accounts.changed`, `leases.grant`, `leases.client` (the server's own
-  requests, one lease per account and client), `leases.bindSession`,
-  `leases.revoke` and `leases.reconcileWorker`, all on the calling client's
-  leases and its user's accounts only; `accounts.remove`; and the login API
-  below.
+  its `credential: "pat"`, Task-1566, 1.8 `forgejo.api`, Task-1607, and a peer
+  of any 1.x connects), on the worker protocol's framing: `client.hello`,
+  `accounts.list` and the gateway's `accounts.changed`, `leases.grant`,
+  `leases.client` (the server's own requests, one lease per account and client),
+  `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
+  calling client's leases and its user's accounts only; `accounts.remove`; and
+  the login API below.
 - **Logins** (Task-1385, M11; the edge's `gateway/logins.ts`, the vault's
   `gateway/vaultLogins.ts` behind `VaultPort.login`):
   `logins.start {kind, accountId?, name?}` answers `{loginId, accountId}`; the
@@ -4903,6 +4903,64 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   Rollout: deploy the edge first. Pandeck against an edge before 1.6 gets
   `unknown_method`, covers nothing and behaves as before.
 
+- **Forgejo API forwarding** (`gateway-client/1.8`, Task-1607;
+  `gateway/forgejoApi.ts`, decoded in `gateway/clientMethods.ts`, the record and
+  token check in `gateway/forgejoToken.ts`, the instance rule in
+  `app/shared/forgejoInstance.ts`). The edge's page config may pin one instance,
+  `forgejo: {baseUrl}`: `https:` only, no user, query or fragment, lowercase
+  host, default port, trailing `/` and one `/api/v1` dropped, a subpath kept.
+  `forgejo.api {instance, method, path, query?, body?, mode?, maxBytes?}`
+  carries one of Pandeck's Forgejo calls. In order, the edge decodes it
+  (`invalid_params`), matches the closed allowlist (`forgejo_not_allowed`;
+  `FORGEJO_API_IDS`, API paths relative to `/api/v1`, plus `raw.download` on
+  `/{owner}/{repo}/raw/{path…}`; `sudo`, `token` and `access_token` query keys
+  are refused), compares `instance` with the pinned one
+  (`forgejo_not_configured`, `forgejo_other_instance`), takes a slot (8 per
+  client, 32 per edge; contents and raw downloads also one of 2 per client, 4
+  per edge; else `forgejo_busy`), all before any vault or network I/O. It then
+  reads the vault's `forgejo` record (sealed, token-only;
+  `forgejo_not_connected`, `forgejo_reconnect` for a record that does not decode
+  or names another instance, `vault_locked`, `vault_unavailable`), sends one
+  HTTPS request to the pinned host with a head rebuilt from scratch and
+  `Authorization: token <token>`, and follows no redirect. Answers:
+  `{status, totalCount, location, body, truncated, login}` whatever Forgejo's
+  status, `location` only on a 3xx, `body` base64 in every mode. Bounds: 16 MiB
+  and 15 s; contents 40 MiB and 60 s; `mode: "bytes"` (raw downloads) takes
+  `maxBytes` (at most 25 MiB) and answers the bytes as received, `truncated`
+  past it. The serialized answer is at most 56 MiB, checked exactly before it is
+  queued (`forgejo_too_large`); larger upstream bodies are `forgejo_too_large`
+  too, and a timeout or network error `forgejo_unreachable`. A slot is held
+  until the answer is flushed or discarded, at most the 65 s drain bound; a
+  cancel aborts the upstream. One log line per call:
+  `forgejo.api: <id|none> <status|code> <ms>ms`.
+
+  Accepted exposure (D-C, alongside P5-D4 above): any process that can reach the
+  client link, including Pandeck's account and its agents, can invoke
+  `forgejo.api` as the user without Pandeck's approval cards. The allowlist
+  restricts methods and paths, with no additional query or body policy beyond
+  the refused credential query keys and README-only contents writes described
+  above. Unlike `github.api`, there is no merge-style restriction. On any
+  repository the token reaches, an allowed call can merge into the default
+  branch, close, edit or retarget PRs, delete branches, comment and review,
+  create tags and releases, or create repositories. Forgejo branch protection
+  remains the authority. Before local credentials are removed in SC7, these
+  processes can already read the local token and do anything it permits;
+  afterward, the token stays off the client and the allowlist bounds this
+  capability.
+
+  Pandeck in client mode (`remoteForgejo.ts`, installed by
+  `gatewayClientLink.ts`) sends every Forgejo call through `forgejo.api`;
+  `docs/pull-requests.md`, "Forgejo through the gateway (client mode)", has the
+  routing. The link sends `forgejo.api` only to an edge whose handshake names
+  1.8 (`FORGEJO_API_MINOR`); with an older edge every call fails with "update
+  the gateway" and nothing is sent. At most 8 calls are in flight, 2 of them
+  large (`contents.get` and byte downloads), and 256 wait in order. An ordinary
+  call is bounded at 20 s and a large one at 90 s. Only a `GET` the edge found
+  busy is asked again, up to 3 times. The link decodes each answer for that
+  call's body bound: 16 MiB, 40 MiB for `contents.get`, `maxBytes` for a
+  download. Every edge code has a fixed text naming the gateway page; the edge's
+  own text never shows.
+
 - **Pandeck in client mode** (`remoteIntegrations.ts`, installed by
   `gatewayClientLink.ts`): Settings → Jira sends a newly entered token with the
   email and `JIRA_HOST` through `integrations.set`, a clear through
@@ -5438,6 +5496,35 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub and
     as your Google account" with "Granted: …" and, for a partial grant, "Not
     granted: …. Connect again to grant them.", and Disconnect asks first.
 
+  - **Forgejo token** (Task-1607), only with the UI config's `forgejo.baseUrl`
+    (read once at edge start). Without it every route under
+    `/api/integrations/forgejo` answers a signed-in page `404` before the body
+    is parsed or the vault is asked. `GET /api/integrations/forgejo` →
+    `{baseUrl, configured, login?, addedAt?, problem?}`, never the token;
+    `POST /api/integrations/forgejo/set {token}` (exactly that member, 1-300
+    characters, else `400 bad_request` with no call) → the same shape;
+    `POST /api/integrations/forgejo/check` → the same shape after one
+    `GET /api/v1/user` with the stored token on the configured instance;
+    `POST /api/integrations/forgejo/clear` → 204. A set checks the token's shape
+    first (`integration_invalid`, no network call), then asks `/user` on the
+    configured instance (`forgejoTokenUser`: 8 s, 64 KiB, no redirect; 401 is
+    `422 integration_rejected`, anything else that is not a login and positive
+    id `502 integration_unreachable`) and stores the sealed `forgejo` record
+    `{baseUrl, login, forgejoUserId, token, addedAt}`. The status reads the
+    record without sending it: a record that does not decode, or names another
+    instance than the configured one, has `problem: "reconnect"` and is never
+    sent anywhere; a check adds `rejected` (Forgejo answered 401). `locked` and
+    `unavailable` are `vault_locked` and `vault_unavailable`. A set, check or
+    clear runs one at a time per user (`integration_busy`), and a set the vault
+    cannot seal is `503 vault_unsealed`; the plain status never waits. Log lines
+    are
+    `ui integration forgejo: set|check|clear ok|refused (<code>)|failed user=<id>`.
+    The page's Forgejo section (`GatewayForgejo.tsx`) names the instance, then
+    either an add form (a password field emptied as soon as the token is sent)
+    or the owner's login and date with Check, Replace and Remove (asking first),
+    and a fixed text per problem and refusal. A Check's `rejected` stays on the
+    row until the token changes.
+
   - `GET /api/clients` → `{clients: [{id, label, createdAt, mcpToken}]}`, the
     user's clients that are not revoked, `mcpToken` a boolean.
     `POST /api/clients/code {label}` → `{code, validForSeconds: 900}`;
@@ -5530,12 +5617,12 @@ The vault can run as its own process on another machine (Task-1394, M20), so the
 edge holds no refresh token. Renewal, the token files, the writer lane and the
 login runs then execute in the vault process (`gateway/vaultServer.ts`); the
 edge reaches it through `gateway/remoteVault.ts`, a `VaultPort` over
-**`gateway-vault/1.5`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and an
+**`gateway-vault/1.6`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and an
 edge whose vault lacks `integrations.connect` (1.1), Slack (1.2), GitHub (1.3)
 or Google (1.5) gets `unavailable` for it, so upgrade the vault first; for a
-vault without `github-pat` (1.4) the edge sends nothing and a get answers
-`absent`). `startGateway`'s `vault` option selects it; without it the vault runs
-in the edge's process, as the server's local gateway does.
+vault without `github-pat` (1.4) or `forgejo` (1.6) the edge sends nothing and a
+get answers `absent`). `startGateway`'s `vault` option selects it; without it
+the vault runs in the edge's process, as the server's local gateway does.
 
 - **Link.** Worker-protocol framing over mutual TLS. Each side has its own key
   and self-signed certificate and trusts exactly the other's, inside its dates,
@@ -5557,14 +5644,15 @@ in the edge's process, as the server's local gateway does.
   `logins.start`, `logins.input`, `logins.cancel`, and `integrations.put`,
   `integrations.get` and `integrations.clear` (a user's integration credential
   under `integration` `atlassian` or, 1.2, `slack` or, 1.3, `github` or, 1.4,
-  `github-pat` or, 1.5, `google`, at most 16 KiB; an API token or personal
-  access token record stays opaque, an OAuth record answers its access view or
-  `rejected`; a put for `slack`, `github` or `google` is refused, since only a
-  connect writes those records, and a `github-pat` put on a vault that does not
-  seal is `vault_unsealed`), `github.token` (1.3, `{userId, owner, repo}` and
-  nothing else, answering a read installation token, `denied`, `absent`,
-  `rejected`, `locked` or `unavailable`), and `integrations.connect` (1.1,
-  `slack` 1.2, `github` 1.3, `google` 1.5:
+  `github-pat` or, 1.5, `google` or, 1.6, `forgejo`, at most 16 KiB; an API
+  token or personal access token record stays opaque, an OAuth record answers
+  its access view or `rejected`; a put for `slack`, `github` or `google` is
+  refused, since only a connect writes those records, and a `github-pat` or
+  `forgejo` put on a vault that does not seal is `vault_unsealed`),
+  `github.token` (1.3, `{userId, owner, repo}` and nothing else, answering a
+  read installation token, `denied`, `absent`, `rejected`, `locked` or
+  `unavailable`), and `integrations.connect` (1.1, `slack` 1.2, `github` 1.3,
+  `google` 1.5:
   `{userId, integration, code, redirectUri, site?, team?, subject?}`, the code
   at most 8,192 characters, the redirect at most 2,048 and an `https:` URL,
   `site` only with `atlassian`, `team` (a Slack team id) only with `slack` and

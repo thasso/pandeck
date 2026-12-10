@@ -154,6 +154,7 @@ export const settingsFixture: AppSettings = {
     tokenConfigured: true,
     baseUrl: "https://git.example.com",
     defaultOwner: "example",
+    credentialStore: "local",
   },
   claudeSdk: { enabled: true },
   worktrees: {

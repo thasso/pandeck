@@ -34,9 +34,10 @@ import {
   getForgejoToolConfig,
 } from "../../forgejoSettings.ts";
 import {
+  forgejoDownloadBytes,
   forgejoPaginate,
   forgejoRequest,
-  normalizeForgejoBaseUrl,
+  hasForgejoCredential,
   resolveForgejoLogin,
   type ForgejoApiConfig,
 } from "../../forgejoClient.ts";
@@ -212,7 +213,7 @@ function repoBase(owner: string, repo: string): string {
  * the sentence, so it is capitalized.
  */
 function requireToken(config: ForgejoApiConfig, what: string): void {
-  if (!config.token)
+  if (!hasForgejoCredential(config))
     throw new Error(
       `${what} needs a Forgejo access token; add one in Settings → Forgejo.`,
     );
@@ -1468,10 +1469,10 @@ export const forgejoGetContentTool = defineAgentTool<GetContentParams>({
     if (typeof data.content === "string" && data.encoding === "base64") {
       bytes = Buffer.from(data.content, "base64");
     } else if (typeof data.download_url === "string" && data.download_url) {
-      bytes = await downloadBounded(
+      bytes = await forgejoDownloadBytes(
+        config,
         data.download_url,
         maxDownloadBytes,
-        config,
         ctx.signal,
       );
     } else {
@@ -1525,48 +1526,6 @@ export const forgejoGetContentTool = defineAgentTool<GetContentParams>({
     };
   },
 });
-
-/**
- * Stream a raw-content URL up to a byte cap. Unlike GitHub's pre-signed
- * download URLs, Forgejo's `download_url` points back at the instance and needs
- * the token for a private repository — sent only when the URL really is on the
- * configured instance, so a redirect elsewhere never leaks it.
- */
-async function downloadBounded(
-  url: string,
-  maxBytes: number,
-  config: ForgejoApiConfig,
-  signal?: AbortSignal,
-): Promise<Buffer> {
-  const instance = normalizeForgejoBaseUrl(config.baseUrl);
-  const onInstance = Boolean(instance) && url.startsWith(`${instance}/`);
-  const res = await fetch(url, {
-    ...(signal !== undefined ? { signal } : {}),
-    headers:
-      onInstance && config.token
-        ? { Authorization: `token ${config.token}` }
-        : {},
-  });
-  if (!res.ok || !res.body)
-    throw new Error(`Forgejo raw download failed with HTTP ${res.status}.`);
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  while (total <= maxBytes) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value?.length) {
-      chunks.push(value);
-      total += value.length;
-    }
-  }
-  try {
-    await reader.cancel();
-  } catch {
-    /* already drained */
-  }
-  return Buffer.concat(chunks).subarray(0, maxBytes);
-}
 
 /** Heuristic: a NUL byte in the leading bytes marks the payload as binary. */
 function looksBinary(buf: Buffer): boolean {

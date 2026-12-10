@@ -5,10 +5,12 @@
  * Atlassian credential, the Slack record "Sign in with Slack" makes
  * (Task-1453), the GitHub record "Connect GitHub" makes with its
  * repository check (Task-1445), the user's GitHub personal access token
- * (Task-1566), and the Google record "Connect Google" makes (Task-1573).
+ * (Task-1566), the Google record "Connect Google" makes (Task-1573), and
+ * the user's Forgejo access token for the configured instance (Task-1607).
  *
  * The user always comes from the session. The API token and the personal
- * access token are write-only: they reach `set` and `setGithubPat` and
+ * access tokens are write-only: they reach `set`, `setGithubPat` and
+ * `setForgejo` and
  * nothing answers them; an authorization code reaches only
  * `connect`, `connectSlack`, `connectGithub` or `connectGoogle`; the check answers a token's
  * expiry, never the token. A refusal is an `IntegrationsRefusal` with a
@@ -21,6 +23,7 @@ import {
   SLACK_AUTHORIZE_URL,
   type GatewayUiAtlassian,
   type GatewayUiAtlassianSetRequest,
+  type GatewayUiForgejo,
   type GatewayUiGithub,
   type GatewayUiGithubCheckRequest,
   type GatewayUiGithubPat,
@@ -164,6 +167,19 @@ export interface GatewayWebIntegrations {
     request: { code: string; redirectUri: string },
   ): Promise<void>;
   clearGoogle(userId: string): Promise<void>;
+  /**
+   * The user's Forgejo token (Task-1607), only called where the page config
+   * names an instance: the instance, whether one is stored, its owner's
+   * login, date and why it is not used now. With `check`, one `GET
+   * /api/v1/user` with it.
+   */
+  forgejoStatus(
+    userId: string,
+    options: { check: boolean },
+  ): Promise<GatewayUiForgejo>;
+  /** Checks the token's shape and owner with the instance, then stores it. */
+  setForgejo(userId: string, token: string): Promise<GatewayUiForgejo>;
+  clearForgejo(userId: string): Promise<void>;
 }
 
 /** Above the parser's own bounds, so it, not this, decides validity. */

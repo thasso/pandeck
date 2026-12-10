@@ -3879,6 +3879,8 @@ function ForgejoSection({
   onTestForgejo: () => void;
 }) {
   const forgejo = settings.forgejo;
+  // Client mode (Task-1607): the token lives on the gateway, whose page takes it.
+  const gateway = forgejo.credentialStore === "gateway";
   const [enabled, setEnabled] = useState(forgejo.enabled);
   const [baseUrl, setBaseUrl] = useState(forgejo.baseUrl);
   const [token, setToken] = useState("");
@@ -3894,7 +3896,7 @@ function ForgejoSection({
     enabled,
     baseUrl: baseUrl.trim(),
     defaultOwner: defaultOwner.trim(),
-    ...(token.trim() ? { token: token.trim() } : {}),
+    ...(!gateway && token.trim() ? { token: token.trim() } : {}),
   });
 
   const saveAndTest = () => {
@@ -3912,9 +3914,22 @@ function ForgejoSection({
         read/write scope. Repositories whose{" "}
         <span className="font-mono">origin</span> remote host matches the base
         URL below resolve to this provider. The base URL is stored server-side;
-        the token is stored privately in{" "}
-        <span className="font-mono">DATA_DIR/settings/forgejo.json</span> and is
-        never sent back to the browser.
+        {gateway ? (
+          <>
+            {" "}
+            the access token is kept on the credential gateway. Enter or change
+            it on the gateway&apos;s page.
+          </>
+        ) : (
+          <>
+            {" "}
+            the token is stored privately in{" "}
+            <span className="font-mono">
+              DATA_DIR/settings/forgejo.json
+            </span>{" "}
+            and is never sent back to the browser.
+          </>
+        )}
       </p>
 
       <SettingsCard className="mt-6">
@@ -3932,16 +3947,20 @@ function ForgejoSection({
             placeholder="https://git.example.com"
           />
           <p className="text-sm text-muted-foreground">
-            Moving to another host clears the saved token.
+            {gateway
+              ? "It must name the gateway's Forgejo instance; the gateway forwards requests to no other."
+              : "Moving to another host clears the saved token."}
           </p>
         </Field>
 
-        <SecretField
-          label="Access token"
-          configured={forgejo.tokenConfigured}
-          value={token}
-          onChange={setToken}
-        />
+        {gateway ? null : (
+          <SecretField
+            label="Access token"
+            configured={forgejo.tokenConfigured}
+            value={token}
+            onChange={setToken}
+          />
+        )}
 
         <Field label="Default owner (optional)">
           <Input

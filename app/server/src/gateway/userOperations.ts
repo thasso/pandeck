@@ -48,6 +48,12 @@ import {
   githubPatUser,
   type GithubPatKind,
 } from "./githubPat.ts";
+import {
+  encodeForgejoTokenRecord,
+  forgejoTokenOf,
+  forgejoTokenUser,
+  isForgejoToken,
+} from "./forgejoToken.ts";
 import { isGithubLogin, isGoogleEmail, isGoogleScope } from "./vaultMethods.ts";
 import type {
   GithubToken,
@@ -71,6 +77,7 @@ export class UserOperationRefusal extends Error {
       | GithubConnectFailure
       | GithubCheckFailure
       | GithubPatFailure
+      | ForgejoTokenFailure
       | GoogleConnectFailure
       | "unknown_client"
       | "limit_reached"
@@ -155,6 +162,13 @@ type GithubPatFailure =
   | "github_identity_unproven"
   | "vault_unsealed"
   | "integration_not_configured";
+
+/**
+ * Why a Forgejo token operation is refused beyond the shared integration
+ * codes (Task-1607): the page config names no Forgejo instance, or the vault
+ * keeps no sealed store.
+ */
+type ForgejoTokenFailure = "integration_not_configured" | "vault_unsealed";
 
 /** How an Atlassian credential was made, or how a new one is made. */
 type AtlassianKind = "token" | "oauth";
@@ -269,6 +283,23 @@ export type GithubPatStatus =
       problem?: GithubPatProblem;
     };
 
+/**
+ * The user's Forgejo access token for the gateway's instance (Task-1607):
+ * the instance, whether a token is stored, its owner's login and when it
+ * was added, and why it is not used now: `reconnect` when the record does
+ * not fit the instance (or does not decode), `rejected` when a check found
+ * Forgejo refusing it. Never the token.
+ */
+export type ForgejoStatus = { baseUrl: string } & (
+  | { configured: false }
+  | {
+      configured: true;
+      login?: string;
+      addedAt?: number;
+      problem?: "rejected" | "reconnect";
+    }
+);
+
 /** Why a stored Google record is not usable now. */
 type GoogleProblem =
   "vault_locked" | "vault_unavailable" | "invalid" | "rejected";
@@ -317,6 +348,14 @@ interface UserOperationsDeps {
   githubPersonalTokens: boolean;
   /** Test seam: where `GET /user` connects for api.github.com. */
   githubEndpoint?: TokenEndpoint | undefined;
+  /**
+   * The page config's Forgejo instance (Task-1607), normalized, read once
+   * at edge start: absent, every Forgejo token operation is refused
+   * `integration_not_configured` and no `forgejo` record is read.
+   */
+  forgejoBaseUrl?: string | undefined;
+  /** Test seam: where `GET /api/v1/user` connects for the instance. */
+  forgejoEndpoint?: TokenEndpoint | undefined;
   /** Test seam: the clock that stamps `addedAt`. */
   now?: () => number;
   registry: Pick<
@@ -457,6 +496,26 @@ export interface UserOperations {
   ): Promise<Extract<GithubPatStatus, { configured: true }>>;
   clearGithubPat(userId: string): Promise<void>;
   /**
+   * The user's Forgejo token for the configured instance (Task-1607): the
+   * record as stored, `reconnect` when it does not fit the instance. With
+   * `check`, one `GET /api/v1/user` with it adds `rejected` (401). A locked
+   * or unavailable read is a refusal.
+   */
+  forgejoStatus(
+    userId: string,
+    options: { check: boolean },
+  ): Promise<ForgejoStatus>;
+  /**
+   * Checks the token's shape (no network on a wrong one), asks the
+   * configured instance whose it is, and stores it as the sealed `forgejo`
+   * record. A replace is a set.
+   */
+  setForgejoToken(
+    userId: string,
+    token: unknown,
+  ): Promise<Extract<ForgejoStatus, { configured: true }>>;
+  clearForgejoToken(userId: string): Promise<void>;
+  /**
    * The user's Google record as the vault reads it (a read may refresh it
    * there): the account's email and granted scope, never a token.
    */
@@ -575,14 +634,15 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
    * for another. Reads are never refused; another integration's record is
    * another slot.
    */
-  const writing: Record<OAuthIntegration, Set<string>> = {
+  const writing: Record<OAuthIntegration | "forgejo", Set<string>> = {
     atlassian: new Set(),
     slack: new Set(),
     github: new Set(),
     google: new Set(),
+    forgejo: new Set(),
   };
   const alone = async <T>(
-    integration: OAuthIntegration,
+    integration: OAuthIntegration | "forgejo",
     userId: string,
     run: () => Promise<T>,
   ): Promise<T> => {
@@ -689,6 +749,12 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
   const patsOn = (): void => {
     if (!deps.githubPersonalTokens)
       throw new UserOperationRefusal("integration_not_configured");
+  };
+  /** The configured Forgejo instance, checked first: absent, nothing is read. */
+  const forgejoInstance = (): string => {
+    if (deps.forgejoBaseUrl === undefined)
+      throw new UserOperationRefusal("integration_not_configured");
+    return deps.forgejoBaseUrl;
   };
   /** The connection as identity evidence; a vault failure is unavailable. */
   const githubConnection = async (userId: string) =>
@@ -1047,6 +1113,94 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
       patsOn();
       await alone("github", userId, async () =>
         wrote(await deps.vault.integrationClear(userId, "github-pat")),
+      );
+    },
+    async forgejoStatus(userId, { check }) {
+      const baseUrl = forgejoInstance();
+      const run = async (): Promise<ForgejoStatus> => {
+        const read = forgejoTokenOf(
+          await deps.vault
+            .integrationGet(userId, "forgejo", {})
+            .catch(() => ({ ok: false, unavailable: true }) as const),
+        );
+        if (read.kind === "locked")
+          throw new UserOperationRefusal("vault_locked");
+        if (read.kind === "unavailable")
+          throw new UserOperationRefusal("vault_unavailable");
+        if (read.kind === "absent") return { baseUrl, configured: false };
+        if (read.kind === "malformed")
+          return { baseUrl, configured: true, problem: "reconnect" };
+        const { record } = read;
+        const status = {
+          baseUrl,
+          configured: true as const,
+          login: record.login,
+          addedAt: record.addedAt,
+        };
+        // A record for another instance is never sent anywhere.
+        if (record.baseUrl !== baseUrl)
+          return { ...status, problem: "reconnect" };
+        if (check) {
+          const user = await forgejoTokenUser(
+            baseUrl,
+            record.token,
+            deps.forgejoEndpoint,
+            deps.checkSignal(),
+          );
+          if (user.kind === "rejected")
+            return { ...status, problem: "rejected" };
+          if (user.kind !== "ok")
+            throw new UserOperationRefusal("integration_unreachable");
+        }
+        return status;
+      };
+      // A check sends the token to Forgejo: one at a time with set and clear.
+      return check ? alone("forgejo", userId, run) : run();
+    },
+    async setForgejoToken(userId, token) {
+      const baseUrl = forgejoInstance();
+      // The shape first: a wrong one never reaches the network.
+      if (!isForgejoToken(token))
+        throw new UserOperationRefusal("integration_invalid");
+      return alone("forgejo", userId, async () => {
+        const user = await forgejoTokenUser(
+          baseUrl,
+          token,
+          deps.forgejoEndpoint,
+          deps.checkSignal(),
+        );
+        if (user.kind === "rejected")
+          throw new UserOperationRefusal("integration_rejected");
+        if (user.kind === "invalid")
+          throw new UserOperationRefusal("integration_invalid");
+        if (user.kind === "unreachable")
+          throw new UserOperationRefusal("integration_unreachable");
+        const addedAt = now();
+        wrote(
+          await deps.vault.integrationPut(
+            userId,
+            "forgejo",
+            encodeForgejoTokenRecord({
+              baseUrl,
+              login: user.login,
+              forgejoUserId: user.forgejoUserId,
+              token,
+              addedAt,
+            }),
+          ),
+        );
+        return {
+          baseUrl,
+          configured: true as const,
+          login: user.login,
+          addedAt,
+        };
+      });
+    },
+    async clearForgejoToken(userId) {
+      forgejoInstance();
+      await alone("forgejo", userId, async () =>
+        wrote(await deps.vault.integrationClear(userId, "forgejo")),
       );
     },
     async clearGithub(userId) {

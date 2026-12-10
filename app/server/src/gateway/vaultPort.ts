@@ -112,10 +112,11 @@ export type OAuthIntegration = "atlassian" | "slack" | "github" | "google";
 
 /**
  * The integrations whose credentials the vault keeps: the OAuth ones, and
- * (1.4, Task-1566) the user's GitHub personal access token, a record only
- * the edge puts and only a sealing vault keeps.
+ * the token-only records only the edge puts and only a sealing vault keeps:
+ * (1.4, Task-1566) the user's GitHub personal access token and (1.6,
+ * Task-1607) the user's Forgejo access token.
  */
-export type Integration = OAuthIntegration | "github-pat";
+export type Integration = OAuthIntegration | "github-pat" | "forgejo";
 
 /**
  * A get's answer. For an OAuth record `credential` is the access view, never
