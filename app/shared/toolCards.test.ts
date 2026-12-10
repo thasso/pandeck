@@ -33,6 +33,18 @@ function card(
 }
 
 describe("toolCardOf", () => {
+  it("cards an edge Google answer from the call render argument only", () => {
+    const output = { timeZone: "UTC", renderRequested: false, events: [] };
+    expect(
+      card("google_calendar_list_events", output, {
+        date: "2026-07-06",
+        render: true,
+      }),
+    ).toBe("googleWorkspace");
+    expect(
+      card("google_calendar_list_events", output, { date: "2026-07-06" }),
+    ).toBeNull();
+  });
   it("accepts the Google and Jira cards on any parsed JSON with the render marker, in both spellings", () => {
     for (const name of [
       "google_calendar_list_events",

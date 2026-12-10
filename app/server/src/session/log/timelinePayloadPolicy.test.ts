@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import type { AssistantRawEntry, ToolResultRawEntry } from "./rawEntry.ts";
 import {
+  completedToolCardOf,
   compactToolInput,
   lazyAssistantContent,
   lazyToolResultContent,
@@ -21,6 +22,28 @@ function toolResult(text: string): ToolResultRawEntry {
 }
 
 describe("timeline payload policy", () => {
+  test("keeps an edge Google card whole despite renderRequested false", () => {
+    const output = JSON.stringify({
+      timeZone: "UTC",
+      renderRequested: false,
+      events: [{ description: "x".repeat(4000) }],
+    });
+    const input = { date: "2026-07-06", render: true };
+    expect(
+      completedToolCardOf("google_calendar_list_events", input, output, false),
+    ).toBe("googleWorkspace");
+    expect(
+      completedToolCardOf("google_calendar_list_events", {}, output, false),
+    ).toBeNull();
+    expect(
+      lazyToolResultContent(toolResult(output), {
+        entryId: "e1",
+        blockIndex: 0,
+        name: "google_calendar_list_events",
+        input,
+      })[0],
+    ).toEqual({ type: "text", text: output });
+  });
   test("bounds a huge single-line tool result by characters as well as lines", () => {
     const output = JSON.stringify({
       type: "image",

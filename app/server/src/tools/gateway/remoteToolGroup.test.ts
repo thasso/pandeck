@@ -20,6 +20,8 @@ import {
   updateConfluenceSettings,
 } from "../../confluenceSettings.ts";
 import { updateGithubSettings } from "../../githubSettings.ts";
+import { GOOGLE_EDGE_READS } from "../../gatewayTools/googleReads.ts";
+import { renderProperty } from "../../googleRenderArgs.ts";
 import { updateGoogleSettings } from "../../googleSettings.ts";
 import { updateJiraSettings } from "../../jiraSettings.ts";
 import type { ToolCallContext } from "../../mcp/tool.ts";
@@ -329,6 +331,184 @@ test("a GitHub read follows the GitHub toggle, not Jira's, with its own disabled
   }
 });
 
+test("Google card schemas and calls adapt render without changing unmarked text", async () => {
+  const listings = GOOGLE_EDGE_READS.map((edge) =>
+    listed({
+      name: edge.name,
+      inputSchema: edge.inputSchema,
+      actionKey: `google:${edge.name.slice(7)}`,
+    }),
+  );
+  applyListing(acceptRemoteTools([listed(), ...listings]));
+  updateGoogleSettings({ enabled: true });
+  const text = ' {"timeZone":"UTC"}\n';
+  answer = () => Promise.resolve({ ok: true, text });
+  seedStaleGoogleCredential();
+  try {
+    for (const edge of GOOGLE_EDGE_READS) {
+      const tool = remoteToolsFor("google").find((t) => t.name === edge.name)!;
+      const render = renderProperty(edge.name);
+      if (!render) {
+        assert.deepEqual(tool.parameters, edge.inputSchema);
+        continue;
+      }
+      assert.deepEqual(tool.parameters, {
+        ...edge.inputSchema,
+        properties: { ...edge.inputSchema.properties, render },
+      });
+      const observed = await observeGoogleUse(() =>
+        tool.execute({ date: "2026-07-06", render: true }, ctx()),
+      );
+      assertNoLocalGoogleUse(observed);
+      assert.deepEqual(observed.outcome, {
+        ok: true,
+        value: { content: [{ type: "text", text }] },
+      });
+      const flags =
+        edge.name === "google_calendar_list_events"
+          ? {
+              detailLevel: "full",
+              includeDescriptions: true,
+              includeMeetRecords: true,
+              includeMeetArtifacts: true,
+            }
+          : edge.name === "google_meet_list_records"
+            ? {
+                detailLevel: "full",
+                includeSpaceDetails: true,
+                includeParticipants: true,
+                includeParticipantSessions: true,
+                includeCalendarMatches: true,
+                includeArtifacts: true,
+              }
+            : {};
+      assert.deepEqual(calls.at(-1)!.args, { date: "2026-07-06", ...flags });
+      await tool.execute({ date: "2026-07-06", render: false }, ctx());
+      assert.deepEqual(calls.at(-1)!.args, { date: "2026-07-06" });
+    }
+    const calendar = remoteToolsFor("google").find(
+      (t) => t.name === "google_calendar_list_events",
+    )!;
+    await calendar.execute(
+      { date: "2026-07-06", render: true, detailLevel: "standard" },
+      ctx(),
+    );
+    assert.equal(calls.at(-1)!.args.detailLevel, "standard");
+    assert.deepEqual(
+      remoteToolsFor("jira")[0]!.parameters,
+      listed().inputSchema,
+    );
+
+    const nativeSchema = {
+      type: "object",
+      properties: { render: { type: "boolean", description: "Edge native" } },
+    };
+    applyListing(
+      acceptRemoteTools([
+        listed({
+          name: "google_calendar_list_events",
+          actionKey: "google:calendar_list_events",
+          inputSchema: nativeSchema,
+        }),
+      ]),
+    );
+    const native = remoteToolsFor("google").find(
+      (t) => t.name === "google_calendar_list_events",
+    )!;
+    assert.deepEqual(native.parameters, nativeSchema);
+    await native.execute({ render: true }, ctx());
+    assert.deepEqual(calls.at(-1)!.args, { render: true });
+  } finally {
+    clearGoogleCredential();
+  }
+});
+
+test("rendered Google answers correct guidance, preserve payload, and never turn errors into success (F001)", async () => {
+  updateGoogleSettings({ enabled: true });
+  const guidance =
+    "The UI renders this result as a rich Google Workspace card. Do not duplicate the full result in text; only add concise context not already visible in the card. Use real links from the result for citations.";
+  for (const nativeRender of [false, true]) {
+    for (const edge of GOOGLE_EDGE_READS.filter((edge) =>
+      renderProperty(edge.name),
+    )) {
+      applyListing(
+        acceptRemoteTools([
+          listed({
+            name: edge.name,
+            actionKey: `google:${edge.name.slice(7)}`,
+            inputSchema: nativeRender
+              ? {
+                  ...edge.inputSchema,
+                  properties: {
+                    ...edge.inputSchema.properties,
+                    render: { type: "boolean" },
+                  },
+                }
+              : edge.inputSchema,
+          }),
+        ]),
+      );
+      const tool = remoteToolsFor("google").find((t) => t.name === edge.name)!;
+      for (const mode of edge.name === "google_gmail_read"
+        ? ["search", "thread", "message"]
+        : [undefined]) {
+        const payload = {
+          mode,
+          timeZone: "UTC",
+          renderRequested: false,
+          presentationGuidance: "Compact results are returned by default.",
+          events: [{ title: "Fixture", nested: { retained: true } }],
+          records: [],
+          file: { id: "file-1" },
+          text: "Document body",
+          threads: [{ id: "thread-1", labels: ["STARRED"] }],
+          messages: [{ id: "message-1" }],
+        };
+        const text = ` ${JSON.stringify(payload)}\n`;
+        answer = () => Promise.resolve({ ok: true, text });
+        const result = await tool.execute({ render: true, mode }, ctx());
+        assert.deepEqual(
+          result.content.map((block) =>
+            block.type === "text" ? JSON.parse(block.text) : null,
+          ),
+          [
+            {
+              ...JSON.parse(text),
+              renderRequested: true,
+              presentationGuidance: guidance,
+            },
+          ],
+        );
+        for (const render of [undefined, false]) {
+          assert.deepEqual(await tool.execute({ render, mode }, ctx()), {
+            content: [{ type: "text", text }],
+          });
+        }
+      }
+      for (const text of [
+        "SDK overflow: result saved to file",
+        "null",
+        "[]",
+        '"text"',
+        '{"error":"fixture refusal"}',
+        '{"error":"fixture refusal","renderRequested":false}',
+      ]) {
+        answer = () => Promise.resolve({ ok: true, text });
+        assert.deepEqual(await tool.execute({ render: true }, ctx()), {
+          content: [{ type: "text", text }],
+        });
+      }
+      for (const code of ["tool_error", "invalid_params"] as const) {
+        answer = () =>
+          Promise.resolve({ ok: false, code, message: "Fixture refusal" });
+        await assert.rejects(tool.execute({ render: true }, ctx()), {
+          message: "Fixture refusal",
+        });
+      }
+    }
+  }
+});
+
 test("a Google read passes its arguments and the edge's text through, with the local disabled text, and uses no local Google credential (Task-1575 AC3, AC6)", async () => {
   const read = listed({
     name: "google_drive_get_file",
@@ -395,6 +575,11 @@ test("a Google read passes its arguments and the edge's text through, with the l
       (off.outcome as { error: Error }).error.message,
       "Google Workspace tools are disabled. Enable them in Settings → Google Workspace.",
     );
+    assert.equal(calls.length, 0);
+    await assert.rejects(tool.execute({ fileId: "x", render: true }, ctx()), {
+      message:
+        "Google Workspace tools are disabled. Enable them in Settings → Google Workspace.",
+    });
     assert.equal(calls.length, 0);
   } finally {
     clearGoogleCredential();

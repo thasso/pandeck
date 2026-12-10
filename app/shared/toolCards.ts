@@ -89,7 +89,7 @@ function outputHasRenderKind(output: string, kind: string): boolean {
   return payload?.renderKind === kind && payload.renderRequested !== false;
 }
 
-const GOOGLE_WORKSPACE_CARD_TOOLS = [
+export const GOOGLE_WORKSPACE_CARD_TOOLS = [
   "google_calendar_list_events",
   "google_meet_list_records",
   "google_drive_get_file",
