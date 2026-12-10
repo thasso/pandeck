@@ -914,7 +914,7 @@ const PANDECK_TOOL_OFF =
 const MCP_TOOL_OFF = "This tool is turned off for /mcp on the gateway page.";
 const JIRA_SEARCH = {
   name: "jira_search_issues",
-  args: { jql: "project = OPS" },
+  args: { jql: "project = OPS", maxResults: 1 },
 };
 
 /**
