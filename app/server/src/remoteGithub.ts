@@ -34,6 +34,7 @@
 import {
   GITHUB_API_BASE,
   githubRequest,
+  type GithubApiConfig,
   type GithubGatewayAnswer,
   type GithubGatewayConfig,
   type GithubGatewayRequest,
@@ -111,6 +112,7 @@ const FAILURES = {
     "The personal access token on the gateway belongs to another GitHub account than your GitHub connection; replace or remove it on the gateway page.",
   github_identity_unproven:
     "Your GitHub connection on the gateway needs to be connected again before its personal access token can be used; reconnect or remove GitHub on the gateway page.",
+  github_tool_off: "This tool is turned off for Pandeck on the gateway page.",
   pat_unsupported:
     "The gateway does not forward GitHub requests with its personal access token; update the gateway.",
   unknown_method:
@@ -302,6 +304,32 @@ export function githubGatewayPatConfig(): GithubGatewayConfig | null {
   return state && state.patSupported !== false && !state.outdated
     ? state.patConfig
     : null;
+}
+
+/**
+ * `config` working for the Pandeck-hosted tool `tool` (gateway client 1.8,
+ * Task-1551): a gateway config's requests name the tool, so the edge
+ * refuses them while it is off for Pandeck (`github_tool_off`); everything
+ * else is the config's own (its login, base URL, credential route, so its
+ * principal and every cache keyed by it). A token config is returned as is.
+ * The name rides on each request through the queue and its retries; the
+ * link drops it for an edge before 1.8.
+ */
+export function githubToolConfig<C extends GithubApiConfig>(
+  config: C,
+  tool: string,
+): C {
+  if (!("gateway" in config)) return config;
+  const { gateway } = config;
+  return {
+    ...config,
+    gateway: {
+      get login() {
+        return gateway.login;
+      },
+      send: (request, signal) => gateway.send({ ...request, tool }, signal),
+    },
+  };
 }
 
 /** What Settings shows: null outside client mode, `[]` when nothing is covered. */

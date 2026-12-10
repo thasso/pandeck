@@ -16,8 +16,10 @@
  *
  * The packaged edge (Task-1401): `gateway-edge.js` refuses to start without
  * `--vault-host` or unpaired, links to a paired `vault.js`, serves an enrolled
- * relay's client protocol and `/mcp` (whose Jira tool answers "not
- * connected"), lets a relay intercept the token hosts for a packaged-Bun
+ * relay's client protocol and `/mcp` (whose Jira search answers "not
+ * connected", and whose `jira_get_issue` the user's tool exposure policy,
+ * written before the first boot, turns off on both channels: Task-1551 P1),
+ * lets a relay intercept the token hosts for a packaged-Bun
  * client (Task-1430), answers the relay's CONNECT on the model port with the
  * marked 403 and its TRACK with the parser's 400, refuses peers without a
  * certificate of its CA on the model and
@@ -906,6 +908,14 @@ async function checkInterception({
 /** The text the edge's Jira tool answers a user with no credential. */
 const JIRA_NOT_CONNECTED =
   "Jira is not connected for this user; connect it in Pandeck's Settings.";
+/** The edge's refusals of a tool the user turned off (Task-1551). */
+const PANDECK_TOOL_OFF =
+  "This tool is turned off for Pandeck on the gateway page.";
+const MCP_TOOL_OFF = "This tool is turned off for /mcp on the gateway page.";
+const JIRA_SEARCH = {
+  name: "jira_search_issues",
+  args: { jql: "project = OPS" },
+};
 
 /**
  * @param {string} runtimeRoot the directory with `gateway-edge.js`,
@@ -999,6 +1009,24 @@ export async function checkEdgeEntry(runtimeRoot) {
   );
   await admin(vaultDir, "vault-init", "--edge-cert", join(temp, "edge.pem"));
   await admin(edgeDir, "user", "add", "u1");
+  // (2b) u1's tool exposure policy (Task-1551 P1): `jira_get_issue` off on
+  // both channels, in the document the page's set writes.
+  writeFileSync(
+    join(edgeDir, "toolExposure.json"),
+    JSON.stringify({
+      v: 1,
+      users: [
+        {
+          userId: "u1",
+          set: [
+            { name: "jira_get_issue", channel: "pandeck", enabled: false },
+            { name: "jira_get_issue", channel: "mcp", enabled: false },
+          ],
+        },
+      ],
+    }),
+    { mode: 0o600 },
+  );
   const code = (
     await admin(edgeDir, "enroll-code", "--user", "u1", "--label", "check")
   ).trim();
@@ -1148,17 +1176,28 @@ export async function checkEdgeEntry(runtimeRoot) {
       "accounts.list answered accounts for a new user.",
     );
     const tools = await call(CLIENT_METHODS.toolsList, {});
+    const listedNames = tools.tools.map((tool) => tool.name);
     assert(
-      tools.tools.some((tool) => tool.name === "jira_get_issue"),
-      "tools.list names no jira_get_issue.",
+      listedNames.includes(JIRA_SEARCH.name),
+      `tools.list names no ${JIRA_SEARCH.name}.`,
     );
-    const called = await call(CLIENT_METHODS.toolsCall, {
+    // P1: the policy's switched-off read is neither listed nor run.
+    assert(
+      !listedNames.includes("jira_get_issue"),
+      "tools.list names jira_get_issue, which u1 turned off for Pandeck.",
+    );
+    const called = await call(CLIENT_METHODS.toolsCall, JIRA_SEARCH);
+    assert(
+      called.ok === false && called.message === JIRA_NOT_CONNECTED,
+      `tools.call answered ${JSON.stringify(called)}.`,
+    );
+    const off = await call(CLIENT_METHODS.toolsCall, {
       name: "jira_get_issue",
       args: { issue: "OPS-1" },
     });
     assert(
-      called.ok === false && called.message === JIRA_NOT_CONNECTED,
-      `tools.call answered ${JSON.stringify(called)}.`,
+      off.ok === false && off.message === PANDECK_TOOL_OFF,
+      `tools.call of a turned-off tool answered ${JSON.stringify(off)}.`,
     );
 
     // (6) /mcp through the relay's HTTP (the model port).
@@ -1183,23 +1222,36 @@ export async function checkEdgeEntry(runtimeRoot) {
     });
     assert(init.status === 200, `/mcp initialize answered ${init.status}.`);
     const listed = await mcp({ method: "tools/list", params: {} });
-    assert(
-      listed.status === 200 &&
-        JSON.parse(listed.body).result.tools.some(
-          (tool) => tool.name === "jira_get_issue",
-        ),
-      `/mcp tools/list answered ${listed.status}.`,
+    assert(listed.status === 200, `/mcp tools/list answered ${listed.status}.`);
+    const mcpNames = JSON.parse(listed.body).result.tools.map(
+      (tool) => tool.name,
     );
-    const toolCall = await mcp({
-      method: "tools/call",
-      params: { name: "jira_get_issue", arguments: { issue: "OPS-1" } },
-    });
-    const result = JSON.parse(toolCall.body).result;
     assert(
-      toolCall.status === 200 &&
-        result.isError === true &&
-        result.content.map((part) => part.text).join("") === JIRA_NOT_CONNECTED,
-      `/mcp tools/call answered ${toolCall.status} ${toolCall.body}.`,
+      mcpNames.includes(JIRA_SEARCH.name) &&
+        !mcpNames.includes("jira_get_issue"),
+      `/mcp tools/list named ${mcpNames.join(", ")}.`,
+    );
+    const mcpCall = async (name, args) => {
+      const answer = await mcp({
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+      const result = JSON.parse(answer.body).result;
+      assert(
+        answer.status === 200 && result.isError === true,
+        `/mcp tools/call ${name} answered ${answer.status} ${answer.body}.`,
+      );
+      return result.content.map((part) => part.text).join("");
+    };
+    const notConnected = await mcpCall(JIRA_SEARCH.name, JIRA_SEARCH.args);
+    assert(
+      notConnected === JIRA_NOT_CONNECTED,
+      `/mcp tools/call ${JIRA_SEARCH.name} answered ${notConnected}.`,
+    );
+    const mcpOff = await mcpCall("jira_get_issue", { issue: "OPS-1" });
+    assert(
+      mcpOff === MCP_TOOL_OFF,
+      `/mcp tools/call of a turned-off tool answered ${mcpOff}.`,
     );
     const wrong = await mcp({ method: "tools/list" }, "wrong-token");
     assert(wrong.status === 401, `A wrong MCP token got ${wrong.status}.`);
@@ -1394,7 +1446,7 @@ export async function checkEdgeEntry(runtimeRoot) {
     vault.kill("SIGTERM");
     const stopVault = await within(vault.exited, 30_000, "vault.js's stop");
     assert(stopVault === 0, `vault.js's stop exited with ${stopVault}.`);
-    return `refused unpaired and vault-less starts, vault link up, client protocol and /mcp through a relay (Jira not connected), CONNECT interception (Bun fetch via HTTPS_PROXY reached the edge's marked refusal; IP and outside-name leaves refused by the CA; IP literal tunnelled), CONNECT 403 and TRACK 400 on the model port, no-cert and stranger peers refused on both ports, gateway-web served with --ui-config, SIGTERM exit 0`;
+    return `refused unpaired and vault-less starts, vault link up, client protocol and /mcp through a relay (Jira not connected; the policy's jira_get_issue unlisted and refused on both channels), CONNECT interception (Bun fetch via HTTPS_PROXY reached the edge's marked refusal; IP and outside-name leaves refused by the CA; IP literal tunnelled), CONNECT 403 and TRACK 400 on the model port, no-cert and stranger peers refused on both ports, gateway-web served with --ui-config, SIGTERM exit 0`;
   } finally {
     link?.end("check done");
     await relay?.close();
