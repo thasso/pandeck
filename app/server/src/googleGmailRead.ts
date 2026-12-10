@@ -802,13 +802,13 @@ async function appendReadableAttachmentText(
     let extracted: { text: string; truncated: boolean };
     try {
       const buffer = decodeBase64UrlBuffer(response.data);
+      const mime = attachment.mimeType?.toLowerCase();
       const docx =
         attachment.filename.toLowerCase().endsWith(".docx") ||
-        attachment.mimeType ===
+        mime ===
           "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
       const html =
-        attachment.mimeType === "text/html" ||
-        /\.html?$/i.test(attachment.filename);
+        mime === "text/html" || /\.html?$/i.test(attachment.filename);
       extracted =
         ctx.policy.attachmentExtraction && (docx || html)
           ? await (docx ? readEdgeDocxText : readEdgeHtmlText)(

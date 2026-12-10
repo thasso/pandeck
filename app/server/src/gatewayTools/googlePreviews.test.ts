@@ -43,6 +43,7 @@ function gmail(
   docx?: Buffer,
   filename = "notes.docx",
   bodyHtml = false,
+  attachmentMime?: string,
 ) {
   const seen: string[] = [];
   vi.stubGlobal(
@@ -83,11 +84,13 @@ function gmail(
                     : []),
                   {
                     filename: docx ? filename : "notes.txt",
-                    mimeType: docx
-                      ? filename.endsWith(".html")
-                        ? "text/html"
-                        : "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                      : "text/plain",
+                    mimeType:
+                      attachmentMime ??
+                      (docx
+                        ? filename.endsWith(".html")
+                          ? "text/html"
+                          : "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                        : "text/plain"),
                     body: { attachmentId: "small", size: 15 },
                   },
                 ],
@@ -188,6 +191,37 @@ test("edge HTML message bodies use the cooperative scanner and preserve normal l
   );
   assert.equal(edge.messages[0].text, local.messages[0]?.text);
   assert.equal(edge.messages[0].text.includes("hidden"), false);
+});
+
+test.each([
+  "TEXT/HTML",
+  "APPLICATION/VND.OPENXMLFORMATS-OFFICEDOCUMENT.WORDPROCESSINGML.DOCUMENT",
+])("case-insensitive %s cannot fall back to the local parser", async (mime) => {
+  const buffer =
+    mime === "TEXT/HTML"
+      ? Buffer.from("<p>Opening words</p>")
+      : docxFixture([
+          { name: "word/document.xml", text: "<w:p>Opening words</w:p>" },
+        ]);
+  gmail("mail", false, buffer, "notes", false, mime);
+  const policy = {
+    ...edgeReadPolicy({
+      signal: new AbortController().signal,
+      describeFailure: () => "fixed",
+    }),
+    attachmentExtraction: { maxEntryBytes: 2, maxTotalBytes: 4, maxEntries: 4 },
+  };
+  const result = await readGmailThreadPreview(
+    { accessToken: "fake", timeZone: "UTC", cacheKey: "fixture", policy },
+    "t1",
+    1000,
+  );
+  assert.ok(
+    result.messages[0]?.text.includes(
+      "Attachment: notes (not read through the gateway: too large)",
+    ),
+  );
+  assert.equal(result.truncated, true);
 });
 
 test("E1 Gmail preview reads readable attachment bodies", async () => {
