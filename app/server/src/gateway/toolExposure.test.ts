@@ -64,7 +64,11 @@ test("with nothing stored the defaults keep today's behavior on both channels", 
   const lines: string[] = [];
   const store = open(await stateDir(), lines);
   assert.deepEqual(lines, []);
-  const edge = EDGE_HOST.list(() => true);
+  // The client-only previews are outside the policy (their own test below).
+  const clientOnly = new Set(EDGE_HOST.clientOnlyNames());
+  const edge = EDGE_HOST.list(() => true).filter(
+    (tool) => !clientOnly.has(tool.name),
+  );
   assert.ok(edge.length > 0);
   for (const tool of edge) {
     // Every edge tool on for Pandeck; on /mcp every read and the three writes.
@@ -128,6 +132,7 @@ test("a synthetic new write defaults off on /mcp and on for Pandeck; a new read 
       { name: "new_read", effect: "read" as const },
     ],
     mcpNames: () => ["new_write", "new_read"],
+    clientOnlyNames: () => [],
   };
   const store = openToolExposure(
     await stateDir(),
@@ -144,6 +149,7 @@ test("a Pandeck-hosted name the edge also hosts keeps the edge's /mcp availabili
   const catalog = exposureCatalog({
     list: () => [{ name: "github_mutate_issue", effect: "write" as const }],
     mcpNames: () => ["github_mutate_issue"],
+    clientOnlyNames: () => [],
   });
   const entry = catalog.find((tool) => tool.name === "github_mutate_issue");
   assert.deepEqual(entry, {
@@ -316,4 +322,34 @@ test("a failed write throws StateWriteError and keeps the old policy", async () 
   );
   assert.equal(store.allows("u1", "pandeck", "slack_search"), false);
   assert.equal(store.allows("u1", "mcp", "jira_get_issue"), true);
+});
+
+test("Task-1551 D2: client-only previews have no row, cannot be set, and stay listed with every Pandeck row off", async () => {
+  const previews = ["google_drive_preview", "google_gmail_thread_preview"];
+  assert.deepEqual([...EDGE_HOST.clientOnlyNames()].sort(), previews);
+  for (const name of previews)
+    assert.equal(
+      CATALOG.some((tool) => tool.name === name),
+      false,
+    );
+  const store = openToolExposure(await stateDir(), CATALOG, () => {});
+  assert.equal(
+    store.rows("u1").some((row) => previews.includes(row.name)),
+    false,
+  );
+  for (const name of previews)
+    for (const channel of ["pandeck", "mcp"] as const)
+      assert.deepEqual(store.set("u1", name, channel, false), {
+        ok: false,
+        code: "unknown_tool",
+      });
+  for (const row of store.rows("u1"))
+    if (row.pandeck.available)
+      assert.deepEqual(store.set("u1", row.name, "pandeck", false), {
+        ok: true,
+      });
+  const listed = EDGE_HOST.list((name) =>
+    store.allows("u1", "pandeck", name),
+  ).map((tool) => tool.name);
+  assert.deepEqual(listed.sort(), previews);
 });

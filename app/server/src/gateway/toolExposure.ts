@@ -87,13 +87,16 @@ interface CatalogHost {
     effect: ToolEffect;
   }[];
   mcpNames(): readonly string[];
+  clientOnlyNames(): readonly string[];
 }
 
 /**
  * Every tool the policy knows: the edge's (Pandeck available, `/mcp` when
  * `/mcp` admits it), the Pandeck-hosted ones (merged into an edge tool of the
  * same name) and the page-only ones. The edge's tools are fixed at its
- * start, so the catalog is too.
+ * start, so the catalog is too. A client-only edge tool (Pandeck's card
+ * previews) is card plumbing, not an agent tool: it has no entry, and the
+ * host always offers it to the client link.
  */
 export function exposureCatalog(
   host: CatalogHost | undefined,
@@ -101,13 +104,15 @@ export function exposureCatalog(
   const entries = new Map<string, CatalogEntry>();
   if (host) {
     const mcp = new Set(host.mcpNames());
+    const clientOnly = new Set(host.clientOnlyNames());
     for (const tool of host.list(() => true))
-      entries.set(tool.name, {
-        name: tool.name,
-        effect: tool.effect,
-        pandeck: true,
-        mcp: mcp.has(tool.name),
-      });
+      if (!clientOnly.has(tool.name))
+        entries.set(tool.name, {
+          name: tool.name,
+          effect: tool.effect,
+          pandeck: true,
+          mcp: mcp.has(tool.name),
+        });
   }
   for (const tool of PANDECK_HOSTED_TOOLS) {
     const edge = entries.get(tool.name);

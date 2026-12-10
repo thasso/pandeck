@@ -62,16 +62,17 @@ proposal's reads and the executor's writes alike:
 - **Client mode, an older edge:** a covered repository still writes as the
   connection; any other uses the Settings token.
 - **Settings → GitHub off** refuses the tools in every mode, before any request.
-- **The gateway page's Pandeck switch** (Task-1551, `gateway-client/1.8`): each
+- **The gateway page's Pandeck switch** (Task-1551, `gateway-client/1.9`): each
   write tool, and `github_get_ref_checks`, has a Pandeck switch in the page's
   Tools section. A tool the user turns off leaves Pandeck's sessions (the edge
   lists it in `localToolsOff` and sends `tools.changed`), and a stale call is
   refused in Pandeck before any request. Every request of these tools also names
-  its tool (`github.api`'s `tool`) to a 1.8 edge, which refuses a switched-off
+  its tool (`github.api`'s `tool`) to a 1.9 edge, which refuses a switched-off
   one with "This tool is turned off for Pandeck on the gateway page." before
-  anything is read or sent. A 1.7 edge has no switch. A Pandeck before 1.8 sends
-  no `tool`, so the edge does not refuse its calls. The switch is configuration,
-  not a security boundary (`docs/workers.md`, "Tool exposure policy").
+  anything is read or sent. An edge before 1.9 has no switch. A Pandeck before
+  1.9 sends no `tool`, so the edge does not refuse its calls. The switch is
+  configuration, not a security boundary (`docs/workers.md`, "Tool exposure
+  policy").
 
 `@me` resolves on every proposal through `GET /user` on the same route, never
 cached, and only when GitHub's login equals the login the gateway reports for

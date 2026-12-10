@@ -455,7 +455,7 @@ relay's user starts with a tool exposure policy file (Task-1551) turning
 `tools.list` and `/mcp` `tools/list`, and `tools.call` and `/mcp` `tools/call`
 must answer "This tool is turned off for Pandeck on the gateway page." and "This
 tool is turned off for /mcp on the gateway page.". The check's own client speaks
-the source's `gateway-client/1.8` through the relay's socket. The packaged edge
+the source's `gateway-client/1.9` through the relay's socket. The packaged edge
 must also log the source relay's `relay-restarted` observation and a model-port
 refusal carrying the relay's own rid, proving the reporting path under Bun
 without provider traffic. A second relay on the same state with an interception
