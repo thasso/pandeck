@@ -403,11 +403,31 @@ token: it answers "Google is disabled." while off and, while on, "Google tools
 are on. They run on your credential gateway; this machine does not check the
 Google connection." The Drive and Gmail preview routes
 (`/api/google/drive/file/<id>/preview`, `/api/google/gmail/thread/<id>/preview`,
-`googlePreviewHttp.ts`) answer HTTP 409
-`{"error":"Google previews are not available in client mode."}` until Task-1577
-routes them through the gateway. A local Google token stays stored and unread by
-the agent tools; the local OAuth routes are unchanged, so a settings card or
-`settings_request_input` can still store one, as for Slack.
+`googlePreviewHttp.ts`) run through the gateway's Google connection as
+`google_drive_preview` and `google_gmail_thread_preview`, not as agent tools.
+They check connection, the Google toggle and the current tool listing before
+calling. A disconnected gateway answers HTTP 503; Google off or an older edge
+without previews answers 409; a failed or unreadable gateway answer is 502.
+Errors are JSON `{error}` objects. A missing preview tool says "This credential
+gateway does not offer Google previews." An unreachable link says "The
+credential gateway is unreachable; try again shortly." A link refusing tools
+says "The credential gateway runs no tools." An unreadable or non-object answer
+says "The gateway answered something this server can't show." Other edge
+failures use the bounded gateway failure text. Successful responses have the
+local preview shape, without the gateway's top-level `timeZone`.
+
+Client-mode attachment exception: a declared attachment size that would exceed
+the edge's remaining answer/call bounds is not fetched. Its preview says
+`Attachment: <name> (not read through the gateway: too large)` and is marked
+truncated. Edge DOCX and HTML body/attachment extraction is also bounded, but
+keeps usable opening text and marks it truncated when the extraction or preview
+text budget is reached. Only when no usable bounded extraction is possible does
+an attachment get the same skip note. See `docs/workers.md` "Google reads" for
+exact extraction limits and tradeoffs. Local extraction is unchanged.
+
+A local Google token stays stored and unread by the agent tools and preview
+routes in client mode; the local OAuth routes are unchanged, so a settings card
+or `settings_request_input` can still store one, as for Slack.
 
 In gateway client mode (Task-1607, `docs/pull-requests.md` "Forgejo through the
 gateway (client mode)") Forgejo runs with the token the user stored on the

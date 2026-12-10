@@ -22,6 +22,10 @@
  * further request.
  */
 import {
+  EDGE_ATTACHMENT_LIMITS,
+  type AttachmentExtractionLimits,
+} from "./googleAttachmentRead.ts";
+import {
   endpointApi,
   hasEndpointShape,
   type GoogleJsonEndpoint,
@@ -58,6 +62,8 @@ interface GooglePageGuard {
  * call site asks the policy instead of deciding itself.
  */
 export interface GoogleReadPolicy {
+  /** Edge-only expanded attachment limits; absent locally. */
+  readonly attachmentExtraction?: AttachmentExtractionLimits;
   /** The URL a request for `pathOrUrl` goes to. */
   resolveUrl(api: GoogleApi, pathOrUrl: string): string;
   /** Extra `fetch` options (the token and Accept headers are the core's). */
@@ -85,6 +91,8 @@ export interface GoogleReadPolicy {
   isTerminal(err: unknown): boolean;
   /** The text a nested catch records for `err`, after its fixed prefix. */
   describeFailure(err: unknown): string;
+  /** Whether an attachment's estimated JSON answer fits before fetching it. */
+  attachmentFits(declaredBytes: number | null): boolean;
   /** Whether the Drive export tries the next format after `err`. */
   exportFallback(err: unknown): boolean;
 }
@@ -125,6 +133,7 @@ export const LOCAL_POLICY: GoogleReadPolicy = Object.freeze({
   pages: () => LOCAL_PAGES,
   isTerminal: () => false,
   describeFailure: messageOf,
+  attachmentFits: () => true,
   exportFallback: () => true,
 });
 
@@ -533,6 +542,7 @@ export function edgeReadPolicy(options: {
     if (bytes > EDGE_MAX_CALL_BYTES) throw new GoogleTooLargeError();
   };
   return {
+    attachmentExtraction: EDGE_ATTACHMENT_LIMITS,
     resolveUrl: edgeUrl,
     requestInit: Object.freeze({ redirect: "manual" as const }),
     beforeRequest(requestSignal) {
@@ -570,6 +580,15 @@ export function edgeReadPolicy(options: {
       }
       if (!hasEndpointShape(endpoint, value)) throw new GoogleAnswerError();
       return value;
+    },
+    attachmentFits(declaredBytes) {
+      if (requests >= EDGE_MAX_CALL_REQUESTS) return false;
+      if (declaredBytes === null) return true;
+      const estimate = Math.ceil(declaredBytes / 3) * 4 + 4 * 1024;
+      return (
+        estimate <= EDGE_MAX_ANSWER_BYTES &&
+        estimate <= EDGE_MAX_CALL_BYTES - bytes
+      );
     },
     pages: edgePages,
     isTerminal,

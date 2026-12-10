@@ -14,6 +14,10 @@ import { githubDownloadFile } from "./githubDownload.ts";
 import { GITHUB_EDGE_READS } from "./githubReads.ts";
 import { googleDriveDownload } from "./googleDriveDownload.ts";
 import { GOOGLE_EDGE_READS } from "./googleReads.ts";
+import {
+  googleDrivePreview,
+  googleGmailThreadPreview,
+} from "./googlePreviews.ts";
 import { jiraGetIssue } from "./jiraGetIssue.ts";
 import { jiraLookup } from "./jiraLookup.ts";
 import { jiraMutateIssue } from "./jiraMutateIssue.ts";
@@ -45,6 +49,8 @@ export function edgeTools(
     ...GITHUB_EDGE_READS,
     githubDownloadFile,
     ...GOOGLE_EDGE_READS,
+    googleDrivePreview,
+    googleGmailThreadPreview,
     googleDriveDownload,
     jiraMutateIssue,
     confluenceMutatePageTool(

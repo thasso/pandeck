@@ -15,8 +15,9 @@
  * local approval card, and is never a read. A name in {@link FILE_TOOLS} is
  * decided next (Task-1441 P7a): it is accepted only as that row's file tool,
  * whose agent tool is the local one and whose answer is staged here, and is
- * never an ordinary read. Every other name is accepted only as a bounded read
- * tool that carries no `file`; a product in {@link PRODUCT_READS} accepts only
+ * never an ordinary read. SERVER_READS are bounded reads for server callers
+ * only, excluded from every agent catalog. Every other name is accepted only
+ * as a bounded read tool that carries no `file`; a product in {@link PRODUCT_READS} accepts only
  * the names listed there. A name accepted once stays known for the boot, so a
  * pi engine's universe, registered at open, never outgrows the server's
  * binding; a dispatch checks the CURRENT listing, connection and product
@@ -46,6 +47,21 @@ const PRODUCTS = {
 } as const;
 
 export type RemoteProduct = keyof typeof PRODUCTS;
+
+/** Reserved server-only reads, admitted before the agent read-name lists. */
+const SERVER_READS: Record<
+  string,
+  { product: RemoteProduct; actionKey: string }
+> = {
+  google_drive_preview: {
+    product: "google",
+    actionKey: "google:drive_preview",
+  },
+  google_gmail_thread_preview: {
+    product: "google",
+    actionKey: "google:gmail_thread_preview",
+  },
+};
 
 /**
  * Products that accept only these names (Task-1439 P3): any other entry of
@@ -179,6 +195,7 @@ export function remoteFileRow(name: RemoteFileName): {
 
 /** A gateway read tool, called once with `tools.call`. */
 export interface RemoteReadDescriptor {
+  serverOnly?: true;
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
@@ -460,8 +477,8 @@ function record(value: unknown): Record<string, unknown> | undefined {
  * One listed entry, in four steps (Task-1463 P6b v04, Task-1441 P7a AC7):
  * the shape and the mapped product first; then a {@link WRITE_TOOLS} name is
  * decided as that row's write, and a {@link FILE_TOOLS} name as that row's
- * file tool, and neither reaches the read path; then every other name as a
- * bounded read. A reserved name's description and schema are neither checked
+ * file tool, and neither reaches the read path; then reserved server reads
+ * require their exact action key; then every other name as a bounded read. A reserved name's description and schema are neither checked
  * nor kept (the edge's Jira write schema is over {@link MAX_SCHEMA}).
  */
 function accepted(value: unknown): RemoteToolDescriptor | undefined {
@@ -474,6 +491,14 @@ function accepted(value: unknown): RemoteToolDescriptor | undefined {
   if (!isRemoteProduct(product)) return undefined;
   if (isWriteName(name)) return acceptedWrite(name, entry, product);
   if (isFileName(name)) return acceptedFile(name, entry, product);
+  const server = Object.hasOwn(SERVER_READS, name)
+    ? SERVER_READS[name]
+    : undefined;
+  if (server) {
+    if (product !== server.product || actionKey !== server.actionKey)
+      return undefined;
+    return acceptedRead(name, entry, product, true);
+  }
   return acceptedRead(name, entry, product);
 }
 
@@ -552,6 +577,7 @@ function acceptedRead(
   name: string,
   entry: Record<string, unknown>,
   product: RemoteProduct,
+  serverOnly?: true,
 ): RemoteReadDescriptor | undefined {
   const { description, inputSchema, effect, actionKey } = entry;
   const schema = record(inputSchema);
@@ -565,13 +591,14 @@ function acceptedRead(
     JSON.stringify(schema).length > MAX_SCHEMA ||
     effect !== "read" ||
     typeof actionKey !== "string" ||
-    PRODUCT_READS[product]?.has(name) === false
+    (!serverOnly && PRODUCT_READS[product]?.has(name) === false)
   )
     return undefined;
   return {
     name,
     description,
     inputSchema: schema,
+    ...(serverOnly ? { serverOnly } : {}),
     effect,
     actionKey,
     product,
@@ -579,7 +606,7 @@ function acceptedRead(
 }
 
 /**
- * The listing's entries Pandeck offers its agents: the first 64, the
+ * The listing's entries Pandeck accepts: the first 64, server-only reads, the
  * reserved writes and the read tools of a mapped product within the bounds,
  * a name listed twice not at all.
  */
@@ -642,7 +669,10 @@ export function remoteToolsReady(ms: number): Promise<void> {
 export function knownRemoteTools(
   product: RemoteProduct,
 ): RemoteToolDescriptor[] {
-  return [...known.values()].filter((tool) => tool.product === product);
+  return [...known.values()].filter(
+    (tool) =>
+      tool.product === product && !("serverOnly" in tool && tool.serverOnly),
+  );
 }
 
 /** Whether `product`'s tools are turned on in Settings. */

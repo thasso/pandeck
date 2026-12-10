@@ -5,6 +5,11 @@
  */
 import { inflateRawSync } from "node:zlib";
 import {
+  AttachmentExtractionTooLarge,
+  readEdgeDocxText,
+  readEdgeHtmlText,
+} from "./googleAttachmentRead.ts";
+import {
   type GoogleReadContext,
   GoogleReadRefusal,
   googleGetJson,
@@ -204,11 +209,13 @@ export async function runGmailRead(
     const messageId = messageIdOf(params);
     const maxChars = clamp(params.maxChars ?? 12_000, 1_000, 100_000);
     const message = await getMessageFull(messageId, ctx);
-    const normalized = normalizeMessageFull(
+    const normalized = await normalizeMessageFull(
       message,
       labelMap,
       ctx.timeZone,
       maxChars,
+      undefined,
+      ctx,
     );
     const payload = {
       mode: "message" as const,
@@ -299,15 +306,19 @@ async function getGmailThreadPreview(
   const thread = await getThreadFull(threadId, ctx);
   const budget = { remaining: clamp(maxChars, 1_000, 100_000) };
   const fullMessages = sortMessages(thread.messages ?? []);
-  const messages = fullMessages.map((message) =>
-    normalizeMessageFull(
-      message,
-      labelMap,
-      ctx.timeZone,
-      budget.remaining,
-      budget,
-    ),
-  );
+  const messages: NormalizedGmailMessageFull[] = [];
+  for (const message of fullMessages) {
+    messages.push(
+      await normalizeMessageFull(
+        message,
+        labelMap,
+        ctx.timeZone,
+        budget.remaining,
+        budget,
+        ctx,
+      ),
+    );
+  }
   if (options?.includeReadableAttachments) {
     for (let i = 0; i < messages.length && budget.remaining > 0; i++) {
       const message = messages[i];
@@ -546,15 +557,20 @@ function normalizeMessageSummary(
   };
 }
 
-function normalizeMessageFull(
+async function normalizeMessageFull(
   message: GmailMessage,
   labelMap: Map<string, string>,
   timeZone: string,
   maxChars: number,
   sharedBudget?: { remaining: number },
-): NormalizedGmailMessageFull {
+  ctx?: GoogleReadContext,
+): Promise<NormalizedGmailMessageFull> {
   const summary = normalizeMessageSummary(message, labelMap, timeZone);
-  const extracted = extractMessageText(message.payload);
+  const extracted = await extractMessageText(
+    message.payload,
+    ctx,
+    sharedBudget?.remaining ?? maxChars,
+  );
   const available = sharedBudget
     ? Math.max(0, sharedBudget.remaining)
     : maxChars;
@@ -568,7 +584,7 @@ function normalizeMessageFull(
     ...summary,
     text,
     textCharCount: text.length,
-    truncated: extracted.text.length > available,
+    truncated: extracted.truncated || extracted.text.length > available,
     attachments: extracted.attachments,
   };
 }
@@ -649,15 +665,20 @@ function availableGmailCategories(
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function extractMessageText(payload: GmailMessagePart | undefined): {
+async function extractMessageText(
+  payload: GmailMessagePart | undefined,
+  ctx?: GoogleReadContext,
+  maxChars = 100_000,
+): Promise<{
   text: string;
+  truncated: boolean;
   attachments: Array<{
     filename: string;
     mimeType: string | null;
     attachmentId: string | null;
     size: number | null;
   }>;
-} {
+}> {
   const plain: string[] = [];
   const html: string[] = [];
   const attachments: Array<{
@@ -682,14 +703,48 @@ function extractMessageText(payload: GmailMessagePart | undefined): {
     }
     const decoded = part.body?.data ? decodeBase64Url(part.body.data) : "";
     if (decoded && part.mimeType === "text/plain") plain.push(decoded);
-    else if (decoded && part.mimeType === "text/html")
-      html.push(stripHtml(decoded));
+    else if (decoded && part.mimeType === "text/html") html.push(decoded);
     for (const child of part.parts ?? []) visit(child);
   };
 
   visit(payload);
-  const text = (plain.length ? plain.join("\n\n") : html.join("\n\n")).trim();
-  return { text, attachments };
+  let truncated = false;
+  let text = plain.join("\n\n");
+  if (!plain.length) {
+    const parts: string[] = [];
+    let remaining = maxChars;
+    let byteBudget = ctx?.policy.attachmentExtraction?.maxTotalBytes ?? 0;
+    for (const raw of html) {
+      if (ctx?.policy.attachmentExtraction) {
+        if (remaining <= 0 || byteBudget <= 0) {
+          truncated = true;
+          break;
+        }
+        const buffer = Buffer.from(raw);
+        const limits = {
+          ...ctx.policy.attachmentExtraction,
+          maxTotalBytes: byteBudget,
+        };
+        const result = await readEdgeHtmlText(
+          buffer,
+          limits,
+          remaining,
+          ctx.signal,
+        );
+        parts.push(result.text);
+        remaining = Math.max(0, remaining - result.text.length - 2);
+        byteBudget -= Math.min(
+          buffer.length,
+          limits.maxEntryBytes,
+          limits.maxTotalBytes,
+        );
+        truncated ||= result.truncated;
+        if (result.truncated) break;
+      } else parts.push(stripHtml(raw));
+    }
+    text = parts.join("\n\n");
+  }
+  return { text: text.trim(), attachments, truncated };
 }
 
 function decodeBase64Url(value: string): string {
@@ -718,20 +773,65 @@ async function appendReadableAttachmentText(
       !isReadableAttachment(attachment.filename, attachment.mimeType)
     )
       continue;
+    const skip = () => {
+      const note = `Attachment: ${attachment.filename} (not read through the gateway: too large)`;
+      const separatorChars = blocks.length || message.text ? 7 : 0;
+      const block = note.slice(
+        0,
+        Math.max(0, budget.remaining - separatorChars),
+      );
+      budget.remaining = Math.max(
+        0,
+        budget.remaining - separatorChars - block.length,
+      );
+      if (block) blocks.push(block);
+      attachmentTruncated = true;
+    };
+    if (!ctx.policy.attachmentFits(attachment.size)) {
+      skip();
+      continue;
+    }
     const response = await getMessageAttachment(
       raw.id,
       attachment.attachmentId,
       ctx,
     );
     if (!response.data) continue;
-    const extracted = extractReadableAttachmentText(
-      decodeBase64UrlBuffer(response.data),
-      attachment.filename,
-      attachment.mimeType,
-    );
-    if (!extracted.text.trim()) continue;
     const header = `Attachment: ${attachment.filename}${attachment.mimeType ? ` (${attachment.mimeType})` : ""}`;
     const available = Math.max(0, budget.remaining - header.length - 2);
+    let extracted: { text: string; truncated: boolean };
+    try {
+      const buffer = decodeBase64UrlBuffer(response.data);
+      const mime = attachment.mimeType?.toLowerCase();
+      const docx =
+        attachment.filename.toLowerCase().endsWith(".docx") ||
+        mime ===
+          "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+      const html =
+        mime === "text/html" || /\.html?$/i.test(attachment.filename);
+      extracted =
+        ctx.policy.attachmentExtraction && (docx || html)
+          ? await (docx ? readEdgeDocxText : readEdgeHtmlText)(
+              buffer,
+              ctx.policy.attachmentExtraction,
+              available,
+              ctx.signal,
+            )
+          : extractReadableAttachmentText(
+              buffer,
+              attachment.filename,
+              attachment.mimeType,
+            );
+      if (!extracted.text && extracted.truncated) {
+        skip();
+        continue;
+      }
+    } catch (err) {
+      if (!(err instanceof AttachmentExtractionTooLarge)) throw err;
+      skip();
+      continue;
+    }
+    if (!extracted.text.trim()) continue;
     const body =
       extracted.text.length > available
         ? `${extracted.text.slice(0, available)}…`
@@ -746,7 +846,10 @@ async function appendReadableAttachmentText(
     );
     blocks.push(`${header}\n${body}`);
   }
-  if (!blocks.length) return;
+  if (!blocks.length) {
+    message.truncated ||= attachmentTruncated;
+    return;
+  }
   const appended = `${message.text ? `${message.text}\n\n---\n\n` : ""}${blocks.join("\n\n---\n\n")}`;
   message.text = appended;
   message.textCharCount = appended.length;

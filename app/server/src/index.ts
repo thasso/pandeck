@@ -1371,7 +1371,7 @@ async function handleRequest(
     return;
   }
 
-  // Drive and Gmail text previews; 409 in client mode (googlePreviewHttp.ts).
+  // Drive and Gmail text previews, through the gateway in client mode.
   if (isGooglePreviewPath(requestUrl.pathname)) {
     await handleGooglePreviewRequest(res, requestUrl, corsJsonHeaders(req));
     return;

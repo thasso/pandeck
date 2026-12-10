@@ -17,6 +17,7 @@ import { updateGoogleSettings } from "./googleSettings.ts";
 import { GatewayUnavailableError } from "./gatewayLink.ts";
 import { fixtureFileTool } from "./gatewayTools/fileFixtureTool.ts";
 import { createToolHost } from "./gatewayTools/host.ts";
+import { EDGE_TOOLS } from "./gatewayTools/tools.ts";
 import { createEdgeTools } from "./gatewayTools/index.ts";
 import { subscribeIntegrationToolChanges } from "./integrationToolChanges.ts";
 import { updateJiraSettings } from "./jiraSettings.ts";
@@ -43,6 +44,7 @@ import {
   slackUnreadParamsSchema,
 } from "./slackRead.ts";
 import { updateSlackSettings } from "./slackSettings.ts";
+import { remoteToolsFor } from "./tools/gateway/remoteToolGroup.ts";
 import {
   confluenceDownloadAttachmentTool,
   confluenceGetPageTool,
@@ -160,6 +162,39 @@ const install = () => {
 afterEach(() => {
   uninstall();
   vi.useRealTimers();
+});
+
+test("R1 previews dispatch privately but never enter agent catalogs", () => {
+  install();
+  updateGoogleSettings({ enabled: true });
+  const rows = createToolHost(EDGE_TOOLS, { log: () => {} })
+    .list()
+    .filter((tool) =>
+      ["google_drive_preview", "google_gmail_thread_preview"].includes(
+        tool.name,
+      ),
+    );
+  assert.equal(rows.length, 2);
+  applyListing(acceptRemoteTools(rows));
+  for (const row of rows) {
+    assert.equal(remoteToolDispatchable(row.name), true);
+    assert.equal(
+      knownRemoteTools("google").some((tool) => tool.name === row.name),
+      false,
+    );
+    assert.equal(
+      remoteToolsFor("google").some((tool) => tool.name === row.name),
+      false,
+    );
+    for (const bad of [
+      { actionKey: "google:other" },
+      { effect: "write" },
+      { file: undefined },
+      { description: "x".repeat(1025) },
+      { inputSchema: { type: "array" } },
+    ])
+      assert.deepEqual(acceptRemoteTools([{ ...row, ...bad }]), []);
+  }
 });
 
 test("the real jira_get_issue descriptor is accepted as listed", () => {
@@ -931,9 +966,11 @@ const GOOGLE_READ_NAMES = [
   "google_meet_list_records",
 ];
 
-/** The edge's real Google listing: the five reads, the download, the archive. */
+/** The edge's real Google listing, including server-only previews. */
 const GOOGLE_EDGE_NAMES = [
   ...GOOGLE_READ_NAMES,
+  "google_drive_preview",
+  "google_gmail_thread_preview",
   "google_drive_download",
   "google_gmail_archive",
 ];
@@ -953,8 +990,8 @@ function edgeGoogleListing() {
 
 /** The edge's five real Google reads, as the listing carries them. */
 function edgeGoogleReads() {
-  return edgeGoogleListing().filter(
-    (t) => t.effect === "read" && !("file" in t),
+  return edgeGoogleListing().filter((t) =>
+    GOOGLE_READ_NAMES.includes(t.name as string),
   );
 }
 
