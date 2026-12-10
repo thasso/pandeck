@@ -5776,7 +5776,7 @@ gateway does.
   `logins.start`, `logins.input`, `logins.cancel`, and `integrations.put`,
   `integrations.get` and `integrations.clear` (a user's integration credential
   under `integration` `atlassian` or, 1.2, `slack` or, 1.3, `github` or, 1.4,
-  `github-pat` or, 1.5, `google` or, 1.6, `forgejo`, at most 16 KiB, or, 1.6,
+  `github-pat` or, 1.5, `google` or, 1.6, `forgejo`, at most 16 KiB, or, 1.7,
   `openai-compatible`, at most 192 KiB (`MAX_COMPAT_CREDENTIAL`), put, get and
   clear only; an API token, personal access token or compatible-keys record
   stays opaque, an OAuth record answers its access view or `rejected`; a put for
