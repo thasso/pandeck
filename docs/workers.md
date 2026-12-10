@@ -5631,11 +5631,12 @@ in the edge's process, as the server's local gateway does.
   group kill while the vault keeps running, and may write into the login's
   directory after `done`. Only the vault unit's stop or restart ends it:
   `KillMode=control-group` (or `mixed`) kills every process left in the unit's
-  cgroup; `KillMode=process` or `none` would not. The vault's unit is not
-  defined in this repository; the deployed one uses `KillMode=control-group`.
-  This is accepted because the drivers are the official Claude CLI and pi's
-  device-code login, which the vault trusts with the credential by design. Full
-  per-login containment (its own cgroup) is Task-1407.
+  cgroup; `KillMode=process` or `none` would not. The deployed vault and the
+  NixOS module's `pandeck-vault` unit (`docs/deployment.md` "Own gateway units")
+  use `KillMode=control-group`. This is accepted because the drivers are the
+  official Claude CLI and pi's device-code login, which the vault trusts with
+  the credential by design. Full per-login containment (its own cgroup) is
+  Task-1407.
 
 #### Sealed store
 
@@ -5682,7 +5683,11 @@ never falls back to plaintext on disk.
   through the YubiKey helper (ADR-0005), opens every record and writes the
   plaintext under `accounts/`. A wrong PIN answers the tries left and stays
   locked. A record that does not open is logged by account id and that account
-  needs a login; the rest unlock.
+  needs a login; the rest unlock. With only `software` recipients no PIN is
+  checked. The NixOS module's own-gateway vault unlocks itself after each start
+  then, and only then: its helper sends a fixed line when every listed recipient
+  is a well-formed `software` row, and otherwise leaves the vault locked
+  (`docs/deployment.md` "Own gateway units").
 - **Seal after write.** Renewal (Claude's and Codex's) seals in the writer lane
   after each attempt, a login's ingest after moving the credential in, and
   `integrations.put`, a connect and an OAuth refresh right after their rename;

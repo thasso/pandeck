@@ -17,6 +17,144 @@
       # deploys no weights and only takes a directory path.
       sttCatalog = (builtins.fromJSON (builtins.readFile ./config/stt-models.json)).models;
       ttsCatalog = (builtins.fromJSON (builtins.readFile ./config/tts-models.json)).models;
+
+      # The own gateway's helper scripts (docs/deployment.md "Own gateway
+      # units"). Every input is an argument, so the module fixes the
+      # production paths in its units and the `personal-assistant-own-gateway-
+      # scripts` check drives the same store paths against a stub admin. The
+      # module passes its paPkgs, the checks their pkgs: both are this flake's
+      # nixpkgs. None prints a key, a secret or a PIN.
+      ownGatewayScripts = pkgs:
+        let
+          tools = pkgs.lib.makeBinPath [ pkgs.coreutils pkgs.gnugrep pkgs.jq pkgs.openssl ];
+          # render <base.json> <out>: <base.json> plus one credential from
+          # $CREDENTIALS_DIRECTORY at <field>, written 0600 by rename. A
+          # missing or empty credential leaves no <out>.
+          renderer = name: credential: field: pkgs.writeShellScript name ''
+            set -euo pipefail
+            export PATH=${tools}
+            base="$1"
+            out="$2"
+            rm -f "$out"
+            secret="''${CREDENTIALS_DIRECTORY:-}/${credential}"
+            if [ -z "''${CREDENTIALS_DIRECTORY:-}" ] || [ ! -f "$secret" ] \
+              || ! grep -q '[^[:space:]]' "$secret"; then
+              echo "${name}: credential ${credential} is missing or empty" >&2
+              exit 1
+            fi
+            umask 077
+            tmp=$(mktemp "$out.XXXXXX")
+            trap 'rm -f "$tmp"' EXIT
+            jq --rawfile secret "$secret" \
+              '${field} = ($secret | sub("[\r\n]+$"; ""))' "$base" > "$tmp"
+            chmod 0600 "$tmp"
+            mv -f "$tmp" "$out"
+            trap - EXIT
+          '';
+        in {
+          # setup <admin> <stateDir> <recipientKeyFile> <uiTlsDir | ->: the
+          # software seal key (made once, never replaced) as a recipient, the
+          # vault-edge pairing, and the page's self-signed loopback pair when
+          # a TLS directory is given and the pair is missing. Each step reuses
+          # what exists, so every run is idempotent.
+          setup = pkgs.writeShellScript "pandeck-gateway-setup" ''
+            set -euo pipefail
+            export PATH=${tools}
+            admin="$1"
+            state="$2"
+            key="$3"
+            tls="$4"
+            umask 077
+            work=$(mktemp -d)
+            trap 'rm -rf "$work"' EXIT
+            if [ ! -e "$key" ]; then
+              openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+                -out "$work/recipient-key.pem"
+              chmod 0600 "$work/recipient-key.pem"
+              mv "$work/recipient-key.pem" "$key"
+              echo "setup: made the vault's software seal key"
+            fi
+            openssl pkey -in "$key" -pubout -out "$work/recipient.pub"
+            "$admin" --state-dir "$state/vault" vault-recipient add \
+              --pem "$work/recipient.pub" --private-key "$key"
+            "$admin" --state-dir "$state/vault" vault-init \
+              --host 127.0.0.1 --host localhost > "$work/vault-cert.pem"
+            "$admin" --state-dir "$state/edge" vault-pair \
+              --vault-cert "$work/vault-cert.pem" > "$work/edge-cert.pem"
+            "$admin" --state-dir "$state/vault" vault-init \
+              --edge-cert "$work/edge-cert.pem" > /dev/null
+            echo "setup: vault and edge paired"
+            if [ "$tls" != - ] && { [ ! -e "$tls/key.pem" ] || [ ! -e "$tls/cert.pem" ]; }; then
+              openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+                -nodes -days 3650 -subj /CN=localhost \
+                -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+                -keyout "$work/ui-key.pem" -out "$work/ui-cert.pem"
+              chmod 0600 "$work/ui-key.pem"
+              chmod 0644 "$work/ui-cert.pem"
+              mv -f "$work/ui-key.pem" "$tls/key.pem"
+              mv -f "$work/ui-cert.pem" "$tls/cert.pem"
+              echo "setup: made the page's loopback certificate"
+            fi
+          '';
+
+          # unlock <admin> <vaultStateDir> <socket> <timeoutSeconds>: after a
+          # vault start, unlock it only when every recipient is provably a
+          # software key, which needs no PIN. Fail-closed: a missing socket, a
+          # failed or empty listing, or any row that is not a well-formed
+          # `software` or `piv` row exits 1 without unlocking; a `piv`
+          # recipient leaves the vault locked for an unlock by hand (exit 0).
+          # The fixed line it sends is never in argv or the environment.
+          unlock = pkgs.writeShellScript "pandeck-vault-unlock" ''
+            set -euo pipefail
+            export PATH=${tools}
+            admin="$1"
+            state="$2"
+            socket="$3"
+            timeout="$4"
+            case "$timeout" in
+              "" | *[!0-9]*) echo "unlock: timeout must be whole seconds" >&2; exit 1;;
+            esac
+            tries=$((timeout * 5))
+            while [ ! -S "$socket" ]; do
+              if [ "$tries" -le 0 ]; then
+                echo "unlock: no control socket at $socket after ''${timeout}s; not unlocking" >&2
+                exit 1
+              fi
+              tries=$((tries - 1))
+              sleep 0.2
+            done
+            if ! listing=$("$admin" --state-dir "$state" --control-socket "$socket" vault-recipient list); then
+              echo "unlock: listing the recipients failed; not unlocking" >&2
+              exit 1
+            fi
+            if [ -z "$listing" ]; then
+              echo "unlock: the vault lists no recipient; not unlocking" >&2
+              exit 1
+            fi
+            software=$'^[0-9a-f]{64}\tsoftware\t/.+$'
+            piv=$'^[0-9a-f]{64}\tpiv\tslot [^\t]+$'
+            pivs=0
+            while IFS= read -r row; do
+              if [[ "$row" =~ $software ]]; then
+                continue
+              elif [[ "$row" =~ $piv ]]; then
+                pivs=$((pivs + 1))
+              else
+                echo "unlock: an unexpected recipient row; not unlocking" >&2
+                exit 1
+              fi
+            done <<< "$listing"
+            if [ "$pivs" -gt 0 ]; then
+              echo "unlock: a YubiKey recipient is present; unlock by hand"
+              exit 0
+            fi
+            printf 'software-seal\n' \
+              | "$admin" --state-dir "$state" --control-socket "$socket" unlock
+          '';
+
+          renderUi = renderer "pandeck-gateway-render-ui" "oidc-client-secret" ".oidc.clientSecret";
+          renderIntegrations = renderer "pandeck-vault-render-integrations" "google-client-secret" ".google.clientSecret";
+        };
     in {
       packages = forAllSystems (pkgs:
         let
@@ -237,6 +375,21 @@
                 --set NODE_ENV production \
                 --set ASSISTANT_RUNTIME_DIR "$runtime" \
                 --set ASSISTANT_BUILD_COMMIT "$ASSISTANT_BUILD_COMMIT"
+              # The client-mode entries (docs/deployment.md "Bun package"),
+              # wrapped the same way: the edge, the vault, the admin CLI and
+              # the relay.
+              for entry in \
+                pandeck-gateway-edge:gateway-edge.js \
+                pandeck-vault:vault.js \
+                pandeck-gateway-admin:gateway-admin.js \
+                pandeck-relay:relay.js; do
+                makeWrapper "$runtime/personal-assistant-server" \
+                  "$out/bin/''${entry%%:*}" \
+                  --add-flags "$runtime/''${entry#*:}" \
+                  --set NODE_ENV production \
+                  --set ASSISTANT_RUNTIME_DIR "$runtime" \
+                  --set ASSISTANT_BUILD_COMMIT "$ASSISTANT_BUILD_COMMIT"
+              done
 
               runHook postInstall
             '';
@@ -265,6 +418,21 @@
                 fi
               done
               "$out/libexec/personal-assistant/claude/claude" --version
+              # Each client-mode wrapper reaches its own entry: without
+              # arguments it prints that entry's usage and exits 2.
+              for entry in \
+                pandeck-gateway-edge:gateway-edge \
+                pandeck-vault:vault \
+                pandeck-gateway-admin:gateway-admin \
+                pandeck-relay:relay; do
+                status=0
+                "$out/bin/''${entry%%:*}" > usage.out 2>&1 || status=$?
+                if [ "$status" != 2 ] || ! grep -q "^usage: ''${entry#*:} " usage.out; then
+                  echo "''${entry%%:*}: want exit 2 and 'usage: ''${entry#*:}', got $status:" >&2
+                  cat usage.out >&2
+                  exit 1
+                fi
+              done
               runHook postInstallCheck
             '';
 
@@ -374,8 +542,9 @@
             previewGuardExec;
           # The rendered unit files, without their store-path context: grepping
           # them must not build the app package they name.
-          unitText = name: pkgs.writeText name (builtins.unsafeDiscardStringContext
-            previewSystem.config.systemd.units.${name}.text);
+          unitTextOf = system: name: pkgs.writeText name (builtins.unsafeDiscardStringContext
+            system.config.systemd.units.${name}.text);
+          unitText = unitTextOf previewSystem;
           # The same host with one more module, evaluated only.
           variant = module: previewSystem.extendModules { modules = [ module ]; };
           withPa = settings: variant { services.personal-assistant = settings; };
@@ -387,6 +556,32 @@
           gatewayOff = withPa { gateway.enable = false; };
           gatewayUnit = previewSystem.config.systemd.services.personal-assistant-gateway;
           previewGatewayUnit = previewSystem.config.systemd.services."pa-pr-gateway@";
+          # The own gateway: one sample host with every section on, and
+          # variants of it.
+          ogScripts = ownGatewayScripts pkgs;
+          ownSettings = {
+            enable = true;
+            uid = 990;
+            gid = 990;
+            ui = {
+              enable = true;
+              publicOrigin = "https://gateway.example.invalid";
+              oidc.clientId = "oidc-id";
+              oidc.clientSecretFile = "/run/secrets/oidc";
+              allow.emails = [ "user@example.invalid" ];
+              githubPersonalTokens = true;
+              atlassian.site = "example.atlassian.net";
+            };
+            google = {
+              clientId = "google-id";
+              clientSecretFile = "/run/secrets/google";
+            };
+          };
+          withOwn = extra: withPa { ownGateway = pkgs.lib.recursiveUpdate ownSettings extra; };
+          ownOn = withOwn { };
+          refusesOwnGateway = system: builtins.any
+            (a: !a.assertion && pkgs.lib.hasPrefix "services.personal-assistant.ownGateway:" a.message)
+            system.config.assertions;
         in pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
           # The module's default package is this one, so production runs the
           # closure checked here.
@@ -626,6 +821,354 @@
             refuse "$preview" MemorySwapMax
             mkdir "$out"
           '';
+
+          # The own gateway's user, state, units and store bases
+          # (docs/deployment.md "Own gateway units"), the restart chain above
+          # all: a deploy must neither restart nor stop any unit of it.
+          personal-assistant-own-gateway-units =
+            let
+              lib = pkgs.lib;
+              c = ownOn.config;
+              setup = c.systemd.services.pandeck-gateway-setup;
+              vault = c.systemd.services.pandeck-vault;
+              edge = c.systemd.services.pandeck-gateway-edge;
+              admin = "${package}/bin/pandeck-gateway-admin";
+              state = "/var/lib/pandeck-gateway";
+              # "<script> <base> <out>": the store base the renderer reads, a
+              # builtins.toFile path. Without the line's context, so reading it
+              # does not build the renderer during evaluation.
+              baseOf = execStartPre: builtins.fromJSON (builtins.readFile
+                (builtins.elemAt (lib.splitString " " (builtins.unsafeDiscardStringContext execStartPre)) 1));
+              uiBase = baseOf edge.serviceConfig.ExecStartPre;
+              vaultBase = baseOf vault.serviceConfig.ExecStartPre;
+              noGoogle = withOwn { google = { clientId = null; clientSecretFile = null; }; };
+              noGoogleUnits = noGoogle.config.systemd.services;
+              holdsSecret = value:
+                if builtins.isAttrs value then
+                  lib.any (name: name == "clientSecret" || holdsSecret value.${name})
+                    (builtins.attrNames value)
+                else if builtins.isList value then lib.any holdsSecret value
+                else false;
+              packageNames = map (p: p.pname or p.name or "") c.environment.systemPackages;
+            in
+            assert !(refusesOwnGateway ownOn);
+            assert c.users.users.pandeck-gateway.isSystemUser;
+            assert c.users.users.pandeck-gateway.uid == 990;
+            assert c.users.users.pandeck-gateway.group == "pandeck-gateway";
+            assert c.users.users.pandeck-gateway.home == state;
+            assert c.users.groups.pandeck-gateway.gid == 990;
+            assert lib.all (rule: builtins.elem rule c.systemd.tmpfiles.rules) [
+              "d ${state} 0755 root root - -"
+              "d ${state}/edge 0700 pandeck-gateway pandeck-gateway - -"
+              "d ${state}/vault 0700 pandeck-gateway pandeck-gateway - -"
+              "d ${state}/vault/accounts 0700 pandeck-gateway pandeck-gateway - -"
+              "d ${state}/seal 0700 pandeck-gateway pandeck-gateway - -"
+              "d ${state}/ui-tls 0755 pandeck-gateway pandeck-gateway - -"
+            ];
+            assert builtins.elem "pandeck-gateway-admin" packageNames;
+            # The whole Requires= chain is operator-restarted only (R5).
+            assert setup.restartIfChanged == false;
+            assert vault.restartIfChanged == false;
+            assert edge.restartIfChanged == false;
+            # Setup starts only through its dependants; both start at boot.
+            assert setup.wantedBy == [ ];
+            assert vault.wantedBy == [ "multi-user.target" ];
+            assert edge.wantedBy == [ "multi-user.target" ];
+            assert vault.requires == [ "pandeck-gateway-setup.service" ];
+            assert builtins.elem "pandeck-gateway-setup.service" vault.after;
+            assert edge.requires == [ "pandeck-gateway-setup.service" ];
+            assert builtins.elem "pandeck-gateway-setup.service" edge.after;
+            assert builtins.elem "pandeck-vault.service" edge.wants;
+            assert builtins.elem "pandeck-vault.service" edge.after;
+            assert setup.serviceConfig.Type == "oneshot";
+            assert setup.serviceConfig.RemainAfterExit;
+            assert lib.all (unit: unit.serviceConfig.User == "pandeck-gateway") [ setup vault edge ];
+            assert setup.serviceConfig.ExecStart
+              == "${ogScripts.setup} ${admin} ${state} ${state}/seal/recipient-key.pem ${state}/ui-tls";
+            assert vault.serviceConfig.ExecStart
+              == "${package}/bin/pandeck-vault --state-dir ${state}/vault --bind-host 127.0.0.1 --port 8794 --integrations-config /run/pandeck-vault/integrations.json";
+            assert vault.serviceConfig.TemporaryFileSystem
+              == "${state}/vault/accounts:mode=0700,uid=990,gid=990,nosuid,nodev,noexec,size=64m";
+            assert vault.serviceConfig.KillMode == "control-group";
+            assert vault.serviceConfig.RuntimeDirectory == "pandeck-vault";
+            assert vault.serviceConfig.LoadCredential == "google-client-secret:/run/secrets/google";
+            assert lib.hasPrefix "${ogScripts.renderIntegrations} /nix/store/" vault.serviceConfig.ExecStartPre;
+            assert lib.hasSuffix " /run/pandeck-vault/integrations.json" vault.serviceConfig.ExecStartPre;
+            assert vault.serviceConfig.ExecStartPost
+              == "${ogScripts.unlock} ${admin} ${state}/vault /run/pandeck-vault/control.sock 30";
+            assert edge.serviceConfig.ExecStart
+              == "${package}/bin/pandeck-gateway-edge --state-dir ${state}/edge --port 8789 --model-port 8790 --client-port 8791 --enroll-port 8792 --vault-host 127.0.0.1 --vault-port 8794 --ui-config /run/pandeck-gateway-edge/ui.json";
+            assert edge.serviceConfig.KillMode == "mixed";
+            assert edge.serviceConfig.RuntimeDirectory == "pandeck-gateway-edge";
+            assert edge.serviceConfig.LoadCredential == "oidc-client-secret:/run/secrets/oidc";
+            assert lib.hasPrefix "${ogScripts.renderUi} /nix/store/" edge.serviceConfig.ExecStartPre;
+            assert lib.hasSuffix " /run/pandeck-gateway-edge/ui.json" edge.serviceConfig.ExecStartPre;
+            assert uiBase == {
+              port = 8793;
+              publicOrigin = "https://gateway.example.invalid";
+              certFile = "${state}/ui-tls/cert.pem";
+              keyFile = "${state}/ui-tls/key.pem";
+              oidc = { issuer = "https://accounts.google.com"; clientId = "oidc-id"; };
+              allow = { emails = [ "user@example.invalid" ]; emailDomains = [ ]; claims = { }; };
+              githubPersonalTokens = true;
+              atlassian = { site = "example.atlassian.net"; emailFromSignIn = false; };
+              google = { clientId = "google-id"; };
+            };
+            assert !(holdsSecret uiBase);
+            assert vaultBase == { google = { clientId = "google-id"; }; };
+            # Without Google: no vault client file, credential or page section.
+            assert !(refusesOwnGateway noGoogle);
+            assert noGoogleUnits.pandeck-vault.serviceConfig.ExecStart
+              == "${package}/bin/pandeck-vault --state-dir ${state}/vault --bind-host 127.0.0.1 --port 8794";
+            assert !(noGoogleUnits.pandeck-vault.serviceConfig ? LoadCredential);
+            assert !(noGoogleUnits.pandeck-vault.serviceConfig ? ExecStartPre);
+            assert !((baseOf noGoogleUnits.pandeck-gateway-edge.serviceConfig.ExecStartPre) ? google);
+            pkgs.runCommand "personal-assistant-own-gateway-units" { } ''
+              expect() {
+                grep -qx -- "$2" "$1" || { echo "$1 lacks '$2'" >&2; exit 1; }
+              }
+              setup=${unitTextOf ownOn "pandeck-gateway-setup.service"}
+              vault=${unitTextOf ownOn "pandeck-vault.service"}
+              edge=${unitTextOf ownOn "pandeck-gateway-edge.service"}
+              for unit in "$setup" "$vault" "$edge"; do
+                expect "$unit" 'X-RestartIfChanged=false'
+                expect "$unit" 'User=pandeck-gateway'
+                expect "$unit" 'UMask=0077'
+                expect "$unit" 'ProtectHome=true'
+                expect "$unit" 'NoNewPrivileges=true'
+                # A secret file's path is named only by LoadCredential=.
+                if grep '/run/secrets/' "$unit" | grep -qv '^LoadCredential='; then
+                  echo "$unit names a secret file outside LoadCredential=" >&2; exit 1
+                fi
+              done
+              expect "$setup" 'Type=oneshot'
+              expect "$setup" 'RemainAfterExit=true'
+              for unit in "$vault" "$edge"; do
+                expect "$unit" 'Requires=pandeck-gateway-setup.service'
+                expect "$unit" 'Restart=on-failure'
+                expect "$unit" 'RestartSec=2'
+                expect "$unit" 'TimeoutStopSec=3min'
+                expect "$unit" 'StartLimitIntervalSec=300'
+                expect "$unit" 'StartLimitBurst=5'
+                expect "$unit" 'RuntimeDirectoryMode=0700'
+                expect "$unit" 'PrivateTmp=true'
+              done
+              expect "$vault" 'KillMode=control-group'
+              expect "$vault" 'TemporaryFileSystem=${state}/vault/accounts:mode=0700,uid=990,gid=990,nosuid,nodev,noexec,size=64m'
+              expect "$vault" 'LoadCredential=google-client-secret:/run/secrets/google'
+              expect "$edge" 'KillMode=mixed'
+              expect "$edge" 'Wants=pandeck-vault.service'
+              expect "$edge" 'LoadCredential=oidc-client-secret:/run/secrets/oidc'
+              mkdir "$out"
+            '';
+
+          # Off by default: nothing of the own gateway exists, and turning it
+          # on changes none of the existing units (AC10); its guards (AC11).
+          personal-assistant-own-gateway-off =
+            let
+              lib = pkgs.lib;
+              c = previewSystem.config;
+              packageNames = map (p: p.pname or p.name or "") c.environment.systemPackages;
+              sameUnit = name:
+                ownOn.config.systemd.units.${name}.text == c.systemd.units.${name}.text;
+            in
+            assert !(c.systemd.services ? pandeck-gateway-setup);
+            assert !(c.systemd.services ? pandeck-vault);
+            assert !(c.systemd.services ? pandeck-gateway-edge);
+            assert !(c.users.users ? pandeck-gateway);
+            assert !(c.users.groups ? pandeck-gateway);
+            assert !(lib.any (rule: lib.hasInfix "/var/lib/pandeck-gateway" rule) c.systemd.tmpfiles.rules);
+            assert !(builtins.elem "pandeck-gateway-admin" packageNames);
+            assert lib.all sameUnit [
+              "personal-assistant.service"
+              "personal-assistant-gateway.service"
+              "pa-pr@.service"
+              "pa-pr-gateway@.service"
+            ];
+            assert !(refusesOwnGateway previewSystem);
+            assert !(refusesOwnGateway ownOn);
+            assert refusesOwnGateway (withOwn { uid = null; });
+            assert refusesOwnGateway (withOwn { gid = null; });
+            assert refusesOwnGateway (withOwn { vault.port = 0; });
+            assert refusesOwnGateway (withOwn { ui.port = 8794; });
+            assert refusesOwnGateway (withOwn { edge.port = 8787; });
+            assert refusesOwnGateway (withOwn { edge.modelPort = 8788; });
+            assert refusesOwnGateway (withOwn { edge.enrollPort = 8800; });
+            assert refusesOwnGateway (withOwn { ui.publicOrigin = "https://gateway.example.invalid/path"; });
+            assert refusesOwnGateway (withOwn { ui.publicOrigin = "http://gateway.example.invalid"; });
+            assert refusesOwnGateway (withOwn { ui.publicOrigin = null; });
+            assert refusesOwnGateway (withOwn { ui.oidc.clientSecretFile = null; });
+            assert refusesOwnGateway (withOwn { ui.allow.emails = [ ]; });
+            assert refusesOwnGateway (withOwn { ui.certFile = "/run/secrets/ui-cert.pem"; });
+            assert refusesOwnGateway (withOwn { google.clientSecretFile = null; });
+            assert refusesOwnGateway (withOwn { ui.oidc.clientSecretFile = "/nix/store/0000000000000000000000000000000-oidc"; });
+            assert refusesOwnGateway (withOwn { google.clientSecretFile = "secrets/google"; });
+            assert refusesOwnGateway (withOwn { vault.recipientKeyFile = "seal/recipient-key.pem"; });
+            # A previewless host has no preview range to stay below.
+            assert !(refusesOwnGateway ((withOwn { edge.enrollPort = 8800; }).extendModules {
+              modules = [ { services.personal-assistant.prDeployments.enable = pkgs.lib.mkForce false; } ];
+            }));
+            pkgs.runCommand "personal-assistant-own-gateway-off" { } ''
+              mkdir "$out"
+            '';
+
+          # The helper scripts against a stub admin that records argv and
+          # stdin (AC4, AC7-AC9): setup is idempotent, unlock is fail-closed,
+          # renderers inject without printing, and nothing prints a secret.
+          personal-assistant-own-gateway-scripts = pkgs.runCommand "personal-assistant-own-gateway-scripts"
+            { nativeBuildInputs = [ pkgs.openssl pkgs.jq pkgs.python3 ]; } ''
+            set -euo pipefail
+            fail() { echo "$*" >&2; exit 1; }
+            stub="$TMPDIR/admin"
+            cat > "$stub" <<'EOF'
+            #!${pkgs.runtimeShell}
+            printf '%s\n' "$*" >> "$STUB_DIR/calls"
+            env >> "$STUB_DIR/env"
+            case "$*" in
+              *" vault-recipient add "*)
+                prev=
+                for a in "$@"; do
+                  [ "$prev" = --pem ] && cp "$a" "$STUB_DIR/pub"
+                  prev="$a"
+                done ;;
+              *" vault-recipient list")
+                cat "$STUB_DIR/list"
+                exit "$(cat "$STUB_DIR/list-status")" ;;
+              *" unlock")
+                cat >> "$STUB_DIR/unlock-stdin"
+                echo "unlocked: 0 records opened, 0 did not" ;;
+              *" vault-init "* | *" vault-pair "*)
+                printf -- '-----BEGIN CERTIFICATE-----\nstub\n-----END CERTIFICATE-----\n' ;;
+            esac
+            EOF
+            chmod +x "$stub"
+            setup=${ogScripts.setup}
+            unlock=${ogScripts.unlock}
+            renderUi=${ogScripts.renderUi}
+            renderIntegrations=${ogScripts.renderIntegrations}
+
+            # --- setup: twice, the second run reuses every key ---
+            state="$TMPDIR/state"
+            mkdir -p "$state/vault" "$state/edge" "$state/seal" "$state/ui-tls"
+            key="$state/seal/recipient-key.pem"
+            export STUB_DIR="$TMPDIR/setup"
+            mkdir "$STUB_DIR"
+            for run in 1 2; do
+              "$setup" "$stub" "$state" "$key" "$state/ui-tls" > "$STUB_DIR/out$run" 2>&1
+              [ "$(stat -c %a "$key")" = 600 ] || fail "seal key mode"
+              [ "$(stat -c %a "$state/ui-tls/key.pem")" = 600 ] || fail "ui key mode"
+              [ "$(stat -c %a "$state/ui-tls/cert.pem")" = 644 ] || fail "ui cert mode"
+              cp "$key" "$TMPDIR/key$run"
+              cp "$state/ui-tls/key.pem" "$TMPDIR/uikey$run"
+              cp "$state/ui-tls/cert.pem" "$TMPDIR/uicert$run"
+            done
+            cmp "$TMPDIR/key1" "$TMPDIR/key2" || fail "setup replaced the seal key"
+            cmp "$TMPDIR/uikey1" "$TMPDIR/uikey2" || fail "setup replaced the page key"
+            cmp "$TMPDIR/uicert1" "$TMPDIR/uicert2" || fail "setup replaced the page certificate"
+            openssl pkey -in "$key" -noout -text | grep -q 'NIST CURVE: P-256' || fail "seal key is not P-256"
+            openssl pkey -in "$key" -pubout | cmp - "$STUB_DIR/pub" || fail "recipient is not the seal key"
+            openssl x509 -in "$state/ui-tls/cert.pem" -noout -ext subjectAltName \
+              | grep -q 'DNS:localhost, IP Address:127.0.0.1' || fail "page certificate SAN"
+            count() { grep -cE "$1" "$STUB_DIR/calls" || true; }
+            [ "$(count "^--state-dir $state/vault vault-recipient add --pem /.*/recipient\.pub --private-key $key$")" = 2 ] || fail "recipient add"
+            [ "$(count "^--state-dir $state/vault vault-init --host 127\.0\.0\.1 --host localhost$")" = 2 ] || fail "vault-init"
+            [ "$(count "^--state-dir $state/edge vault-pair --vault-cert /.*/vault-cert\.pem$")" = 2 ] || fail "vault-pair"
+            [ "$(count "^--state-dir $state/vault vault-init --edge-cert /.*/edge-cert\.pem$")" = 2 ] || fail "vault-init --edge-cert"
+            [ "$(wc -l < "$STUB_DIR/calls")" = 8 ] || fail "setup made other admin calls"
+            if cat "$STUB_DIR"/out* | grep -q 'PRIVATE KEY'; then fail "setup printed key material"; fi
+            # Without a TLS directory there is no page pair to make.
+            state2="$TMPDIR/state2"
+            mkdir -p "$state2/seal" "$state2/ui-tls"
+            "$setup" "$stub" "$state2" "$state2/seal/recipient-key.pem" - > /dev/null
+            [ -z "$(ls -A "$state2/ui-tls")" ] || fail "setup made a page pair without a TLS directory"
+
+            # --- unlock: only a provably software-only vault ---
+            sock="$TMPDIR/control.sock"
+            python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$sock"
+            kid=$(printf '%064d' 0)
+            soft="$kid\tsoftware\t/var/lib/pandeck-gateway/seal/recipient-key.pem\n"
+            piv="''${kid%0}1\tpiv\tslot 9d\n"
+            case_=0
+            # unlock_case <list> <list status> <want exit> <want unlock calls>
+            unlock_case() {
+              case_=$((case_ + 1))
+              export STUB_DIR="$TMPDIR/unlock$case_"
+              mkdir "$STUB_DIR"
+              printf "$1" > "$STUB_DIR/list"
+              echo "$2" > "$STUB_DIR/list-status"
+              status=0
+              "$unlock" "$stub" "$state/vault" "$sock" 5 > "$STUB_DIR/out" 2>&1 || status=$?
+              [ "$status" = "$3" ] || fail "unlock case $case_: exit $status, want $3"
+              [ "$(grep -c ' unlock$' "$STUB_DIR/calls" || true)" = "$4" ] \
+                || fail "unlock case $case_: want $4 unlock calls"
+            }
+            unlock_case "$soft" 0 0 1
+            [ "$(grep ' unlock$' "$STUB_DIR/calls")" = "--state-dir $state/vault --control-socket $sock unlock" ] \
+              || fail "unlock argv"
+            [ "$(wc -l < "$STUB_DIR/unlock-stdin")" = 1 ] && grep -q . "$STUB_DIR/unlock-stdin" \
+              || fail "unlock stdin is not one non-empty line"
+            line=$(cat "$STUB_DIR/unlock-stdin")
+            if grep -qF -- "$line" "$STUB_DIR/env"; then fail "the unlock line reached the environment"; fi
+            unlock_case "$soft$soft" 0 0 1
+            unlock_case "$soft$piv" 0 0 0
+            unlock_case "$piv" 0 0 0
+            unlock_case "" 0 1 0
+            unlock_case "''${kid%0}\tsoftware\t/k\n" 0 1 0
+            unlock_case "$kid\ttpm\t/k\n" 0 1 0
+            unlock_case "$kid\tsoftware\trelative\n" 0 1 0
+            unlock_case "$soft$piv''${kid}x\tsoftware\t/k\n" 0 1 0
+            unlock_case "$soft" 1 1 0
+            # No socket: bounded, and the admin is never asked.
+            export STUB_DIR="$TMPDIR/nosocket"
+            mkdir "$STUB_DIR"
+            started=$(date +%s)
+            status=0
+            "$unlock" "$stub" "$state/vault" "$TMPDIR/absent.sock" 1 > /dev/null 2>&1 || status=$?
+            [ "$status" = 1 ] || fail "no socket: exit $status"
+            [ $(( $(date +%s) - started )) -le 4 ] || fail "no socket: not bounded"
+            [ ! -e "$STUB_DIR/calls" ] || fail "no socket: the admin was called"
+
+            # --- renderers: inject, 0600, never print ---
+            creds="$TMPDIR/creds"
+            mkdir "$creds"
+            printf 'fixture-oidc-secret\n' > "$creds/oidc-client-secret"
+            printf 'fixture-google-secret\n' > "$creds/google-client-secret"
+            echo '{"port":8793,"oidc":{"issuer":"https://accounts.google.com","clientId":"oidc-id"},"google":{"clientId":"google-id"}}' > ui-base.json
+            echo '{"port":8793,"oidc":{"issuer":"https://accounts.google.com","clientId":"oidc-id"}}' > ui-base-nogoogle.json
+            echo '{"google":{"clientId":"google-id"}}' > vault-base.json
+            mkdir out
+            render() { CREDENTIALS_DIRECTORY="$creds" "$@" >> render.log 2>&1; }
+            render "$renderUi" ui-base.json out/ui.json
+            [ "$(jq -S . out/ui.json)" = "$(jq -S '.oidc.clientSecret = "fixture-oidc-secret"' ui-base.json)" ] \
+              || fail "page config"
+            [ "$(stat -c %a out/ui.json)" = 600 ] || fail "page config mode"
+            render "$renderUi" ui-base-nogoogle.json out/ui2.json
+            jq -e 'has("google") | not' out/ui2.json > /dev/null || fail "page config grew a google section"
+            render "$renderIntegrations" vault-base.json out/integrations.json
+            [ "$(jq -S . out/integrations.json)" = "$(jq -S '.google.clientSecret = "fixture-google-secret"' vault-base.json)" ] \
+              || fail "vault integrations"
+            [ "$(stat -c %a out/integrations.json)" = 600 ] || fail "integrations mode"
+            # Missing, empty or unset credentials: exit 1, no file, old one gone.
+            refused() {
+              status=0
+              "$@" >> render.log 2>&1 || status=$?
+              [ "$status" = 1 ] || fail "renderer accepted: $*"
+            }
+            mkdir empty blank
+            : > blank/oidc-client-secret
+            printf '\n' > blank/google-client-secret
+            CREDENTIALS_DIRECTORY="$PWD/empty" refused "$renderUi" ui-base.json out/ui.json
+            [ ! -e out/ui.json ] || fail "missing credential left a page config"
+            CREDENTIALS_DIRECTORY="$PWD/blank" refused "$renderUi" ui-base.json out/ui.json
+            CREDENTIALS_DIRECTORY="$PWD/blank" refused "$renderIntegrations" vault-base.json out/integrations.json
+            [ ! -e out/integrations.json ] || fail "empty credential left an integrations file"
+            ( unset CREDENTIALS_DIRECTORY; refused "$renderUi" ui-base.json out/ui.json )
+            [ -z "$(ls -A out | grep -v '^ui2.json$')" ] || fail "a renderer left a temp file"
+            if grep -rq fixture- render.log "$TMPDIR"/setup "$TMPDIR"/unlock*; then
+              fail "a script printed a secret"
+            fi
+            mkdir "$out"
+          '';
         });
 
       # NixOS module: run the assistant as a user-space systemd service. Consumed
@@ -634,6 +1177,7 @@
         let
           cfg = config.services.personal-assistant;
           pr = cfg.prDeployments;
+          og = cfg.ownGateway;
 
           # This module's own nixpkgs, NOT the host's. Used only for helper
           # scripts whose store paths land in the unit: built from the host's
@@ -832,6 +1376,63 @@
                 before any OOM kill. Null leaves swap unlimited.
               '';
             };
+          };
+
+          # The own gateway (docs/deployment.md "Own gateway units").
+          ogScripts = ownGatewayScripts paPkgs;
+          ogAdmin = "${cfg.package}/bin/pandeck-gateway-admin";
+          ogUiTlsDir = "${og.stateDir}/ui-tls";
+          ogGeneratedTls = og.ui.certFile == null && og.ui.keyFile == null;
+          ogVaultRuntime = "/run/pandeck-vault";
+          ogEdgeRuntime = "/run/pandeck-gateway-edge";
+          ogGoogle = og.google.clientId != null;
+          ogPorts = [
+            og.vault.port
+            og.edge.port
+            og.edge.modelPort
+            og.edge.clientPort
+            og.edge.enrollPort
+            og.ui.port
+          ];
+          ogSecretFiles = lib.filter (file: file != null) [
+            og.vault.recipientKeyFile
+            og.ui.keyFile
+            og.ui.oidc.clientSecretFile
+            og.google.clientSecretFile
+          ];
+          # The page's and the vault's configs without their secrets, in the
+          # store by builtins.toFile (no host churn). The renderers add the
+          # secret at each start.
+          ogUiBase = builtins.toFile "pandeck-gateway-ui.json" (builtins.toJSON ({
+            port = og.ui.port;
+            publicOrigin = og.ui.publicOrigin;
+            certFile = if ogGeneratedTls then "${ogUiTlsDir}/cert.pem" else og.ui.certFile;
+            keyFile = if ogGeneratedTls then "${ogUiTlsDir}/key.pem" else og.ui.keyFile;
+            oidc = { inherit (og.ui.oidc) issuer clientId; };
+            allow = { inherit (og.ui.allow) emails emailDomains claims; };
+            inherit (og.ui) githubPersonalTokens;
+          } // lib.optionalAttrs (og.ui.atlassian != null) {
+            atlassian = { inherit (og.ui.atlassian) emailFromSignIn; }
+              // lib.optionalAttrs (og.ui.atlassian.site != null) { inherit (og.ui.atlassian) site; };
+          } // lib.optionalAttrs ogGoogle {
+            google = { inherit (og.google) clientId; };
+          }));
+          ogIntegrationsBase = builtins.toFile "pandeck-vault-integrations.json"
+            (builtins.toJSON { google = { inherit (og.google) clientId; }; });
+          # Shared by the vault and the edge: operator-only restarts (D5),
+          # stop and hardening. ProtectHome keeps both out of /home.
+          ogServiceConfig = {
+            User = og.user;
+            Group = og.group;
+            WorkingDirectory = og.stateDir;
+            UMask = "0077";
+            Restart = "on-failure";
+            RestartSec = 2;
+            TimeoutStopSec = "3min";
+            ProtectHome = true;
+            NoNewPrivileges = true;
+            PrivateTmp = true;
+            RuntimeDirectoryMode = "0700";
           };
 
           previewStateVersion = "1";
@@ -1424,6 +2025,181 @@ EOF
 
               memory = memoryOptions "EACH `pa-pr@<n>` preview instance";
             };
+
+            # docs/deployment.md "Own gateway units". Secret files are path
+            # STRINGS (never types.path, which copies into the store) and reach
+            # the units only through LoadCredential=.
+            ownGateway = {
+              enable = lib.mkEnableOption ''
+                this host's own credential gateway: the packaged edge and vault
+                as `pandeck-gateway-edge` and `pandeck-vault`, with the oneshot
+                `pandeck-gateway-setup`, under a dedicated system user, the
+                vault sealed to a software key file and unlocked automatically.
+                A deploy never restarts or stops them; the operator does
+              '';
+              user = lib.mkOption {
+                type = lib.types.str;
+                default = "pandeck-gateway";
+                description = "System user the edge, the vault and setup run as.";
+              };
+              group = lib.mkOption {
+                type = lib.types.str;
+                default = "pandeck-gateway";
+                description = "That user's group.";
+              };
+              uid = lib.mkOption {
+                type = lib.types.nullOr lib.types.int;
+                default = null;
+                example = 990;
+                description = "The user's fixed uid, required: the vault's `accounts/` tmpfs is owned by it numerically.";
+              };
+              gid = lib.mkOption {
+                type = lib.types.nullOr lib.types.int;
+                default = null;
+                example = 990;
+                description = "The group's fixed gid, required for the same reason.";
+              };
+              stateDir = lib.mkOption {
+                type = lib.types.str;
+                default = "/var/lib/pandeck-gateway";
+                description = "Root of the gateway's state: `edge/`, `vault/`, `seal/` (0700) and `ui-tls/`.";
+              };
+              vault = {
+                port = lib.mkOption {
+                  type = lib.types.port;
+                  default = 8794;
+                  description = "The vault's loopback port for the edge's pinned link.";
+                };
+                recipientKeyFile = lib.mkOption {
+                  type = lib.types.str;
+                  default = "${og.stateDir}/seal/recipient-key.pem";
+                  defaultText = lib.literalExpression ''"''${stateDir}/seal/recipient-key.pem"'';
+                  description = ''
+                    The software seal key (a P-256 private key PEM). Setup makes
+                    it when absent and never replaces it. Losing it loses every
+                    sealed credential; back it up as root.
+                  '';
+                };
+              };
+              edge = {
+                port = lib.mkOption {
+                  type = lib.types.port;
+                  default = 8789;
+                  description = "The edge's `--port` on loopback.";
+                };
+                modelPort = lib.mkOption {
+                  type = lib.types.port;
+                  default = 8790;
+                  description = "The edge's `--model-port`; enrolled clients are told it, so it is fixed.";
+                };
+                clientPort = lib.mkOption {
+                  type = lib.types.port;
+                  default = 8791;
+                  description = "The edge's `--client-port`; fixed for the same reason.";
+                };
+                enrollPort = lib.mkOption {
+                  type = lib.types.port;
+                  default = 8792;
+                  description = "The edge's `--enroll-port`.";
+                };
+              };
+              ui = {
+                enable = lib.mkEnableOption "the gateway's sign-in and page (`--ui-config`)";
+                port = lib.mkOption {
+                  type = lib.types.port;
+                  default = 8793;
+                  description = "The page's HTTPS port on loopback, behind a reverse proxy.";
+                };
+                publicOrigin = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  example = "https://gateway.example.net";
+                  description = "`https://host[:port]` the browser uses; the OIDC redirect URIs' base.";
+                };
+                certFile = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = "The page's certificate. Null with `keyFile` null: setup makes a self-signed loopback pair in `<stateDir>/ui-tls/`.";
+                };
+                keyFile = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = "The page's private key, readable by the gateway user; set with `certFile` or neither.";
+                };
+                oidc = {
+                  issuer = lib.mkOption {
+                    type = lib.types.str;
+                    default = "https://accounts.google.com";
+                    description = "The OIDC issuer the page signs people in with.";
+                  };
+                  clientId = lib.mkOption {
+                    type = lib.types.nullOr lib.types.str;
+                    default = null;
+                    description = "The OIDC client id.";
+                  };
+                  clientSecretFile = lib.mkOption {
+                    type = lib.types.nullOr lib.types.str;
+                    default = null;
+                    example = "/run/secrets/pandeck-gateway-oidc";
+                    description = "Absolute runtime path, outside the store, of a file holding the OIDC client secret.";
+                  };
+                };
+                allow = {
+                  emails = lib.mkOption {
+                    type = lib.types.listOf lib.types.str;
+                    default = [ ];
+                    description = "Exact verified emails the page admits; the first admitted sign-in creates its user.";
+                  };
+                  emailDomains = lib.mkOption {
+                    type = lib.types.listOf lib.types.str;
+                    default = [ ];
+                    description = "Email domains (without `@`) the page admits.";
+                  };
+                  claims = lib.mkOption {
+                    type = lib.types.attrsOf lib.types.str;
+                    default = { };
+                    description = "Top-level ID token claims that must match exactly.";
+                  };
+                };
+                githubPersonalTokens = lib.mkOption {
+                  type = lib.types.bool;
+                  default = false;
+                  description = "Offer the page's GitHub personal access token section (no GitHub App).";
+                };
+                atlassian = lib.mkOption {
+                  type = lib.types.nullOr (lib.types.submodule {
+                    options = {
+                      site = lib.mkOption {
+                        type = lib.types.nullOr lib.types.str;
+                        default = null;
+                        example = "example.atlassian.net";
+                        description = "The Atlassian site every user's credential is for.";
+                      };
+                      emailFromSignIn = lib.mkOption {
+                        type = lib.types.bool;
+                        default = false;
+                        description = "Use the sign-in email as the Atlassian account email.";
+                      };
+                    };
+                  });
+                  default = null;
+                  description = "The page's Atlassian section (API tokens). Null leaves the user to enter site and email.";
+                };
+              };
+              google = {
+                clientId = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = "The Google OAuth client for the page's \"Connect Google\" and the vault's code exchange and refresh.";
+                };
+                clientSecretFile = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  example = "/run/secrets/pandeck-gateway-google";
+                  description = "Absolute runtime path, outside the store, of a file holding that client's secret; only the vault reads it.";
+                };
+              };
+            };
           };
 
           config = lib.mkIf cfg.enable (lib.mkMerge [
@@ -1788,6 +2564,165 @@ EOF
               systemd.services."pa-pr@" = {
                 wants = [ "pa-pr-gateway@%i.service" ];
                 after = [ "pa-pr-gateway@%i.service" ];
+              };
+            })
+
+            # This host's own gateway (docs/deployment.md "Own gateway units"):
+            # the packaged edge and vault under their own system user. It
+            # touches none of the units above.
+            (lib.mkIf og.enable {
+              assertions = map (a: a // { message = "services.personal-assistant.ownGateway: ${a.message}"; }) ([
+                {
+                  assertion = og.uid != null && og.gid != null;
+                  message = "set uid and gid; the vault's accounts/ tmpfs is owned by them numerically";
+                }
+                {
+                  assertion = lib.all (p: p >= 1) ogPorts
+                    && lib.length (lib.unique ogPorts) == lib.length ogPorts
+                    && !(lib.elem cfg.port ogPorts)
+                    && !(lib.elem cfg.gateway.port ogPorts)
+                    && (!pr.enable || lib.all (p: p < pr.portBase) ogPorts);
+                  message = "ports (${lib.concatMapStringsSep ", " toString ogPorts}) must be 1-65535, distinct from each other, from port (${toString cfg.port}) and gateway.port (${toString cfg.gateway.port}), and below prDeployments.portBase (${toString pr.portBase}) when previews are on";
+                }
+                {
+                  assertion = (og.ui.certFile == null) == (og.ui.keyFile == null);
+                  message = "set ui.certFile and ui.keyFile together, or neither";
+                }
+                {
+                  assertion = og.ui.certFile == null || lib.hasPrefix "/" og.ui.certFile;
+                  message = "ui.certFile must be an absolute path";
+                }
+                {
+                  assertion = (og.google.clientId == null) == (og.google.clientSecretFile == null);
+                  message = "set google.clientId and google.clientSecretFile together, or neither";
+                }
+                {
+                  assertion = lib.all
+                    (file: lib.hasPrefix "/" file && !(lib.hasPrefix builtins.storeDir file))
+                    ogSecretFiles;
+                  message = "secret files (vault.recipientKeyFile, ui.keyFile, ui.oidc.clientSecretFile, google.clientSecretFile) must be absolute runtime paths outside ${builtins.storeDir}";
+                }
+              ] ++ lib.optionals og.ui.enable [
+                {
+                  assertion = og.ui.publicOrigin != null
+                    && builtins.match "https://[^/]+" og.ui.publicOrigin != null;
+                  message = "ui.publicOrigin must be https://host[:port] with no path";
+                }
+                {
+                  assertion = og.ui.oidc.clientId != null && og.ui.oidc.clientSecretFile != null;
+                  message = "ui.enable needs ui.oidc.clientId and ui.oidc.clientSecretFile";
+                }
+                {
+                  assertion = og.ui.allow.emails != [ ] || og.ui.allow.emailDomains != [ ];
+                  message = "ui.enable needs at least one of ui.allow.emails and ui.allow.emailDomains";
+                }
+              ]);
+
+              users.users.${og.user} = {
+                isSystemUser = true;
+                inherit (og) uid group;
+                home = og.stateDir;
+                description = "Pandeck credential gateway (edge and vault)";
+              };
+              users.groups.${og.group}.gid = og.gid;
+
+              # The root stays root's; each part is the gateway user's alone,
+              # except ui-tls, whose certificate a reverse proxy reads.
+              systemd.tmpfiles.rules = [
+                "d ${og.stateDir} 0755 root root - -"
+                "d ${og.stateDir}/edge 0700 ${og.user} ${og.group} - -"
+                "d ${og.stateDir}/vault 0700 ${og.user} ${og.group} - -"
+                "d ${og.stateDir}/vault/accounts 0700 ${og.user} ${og.group} - -"
+                "d ${og.stateDir}/seal 0700 ${og.user} ${og.group} - -"
+                "d ${ogUiTlsDir} 0755 ${og.user} ${og.group} - -"
+              ];
+
+              # Run it as the gateway user: `sudo -u ${og.user} pandeck-gateway-admin …`.
+              environment.systemPackages = [
+                (paPkgs.writeShellScriptBin "pandeck-gateway-admin" ''
+                  exec ${ogAdmin} "$@"
+                '')
+              ];
+
+              # D5: none of the three restarts or stops on a deploy
+              # (restartIfChanged = false on EVERY unit of the Requires chain:
+              # NixOS stops a unit that requires a stopped one). Boot and the
+              # enabling activation start all three. Apply changes with
+              # `systemctl restart pandeck-vault` / `pandeck-gateway-edge`, or
+              # `pandeck-gateway-setup` when its inputs changed, which by
+              # Requires= restarts both.
+              systemd.services.pandeck-gateway-setup = {
+                description = "Pandeck own gateway setup (seal key, vault pairing)";
+                restartIfChanged = false;
+                environment.HOME = og.stateDir;
+                serviceConfig = {
+                  Type = "oneshot";
+                  RemainAfterExit = true;
+                  User = og.user;
+                  Group = og.group;
+                  UMask = "0077";
+                  ProtectHome = true;
+                  NoNewPrivileges = true;
+                  PrivateTmp = true;
+                  ExecStart = lib.concatStringsSep " " [
+                    "${ogScripts.setup}"
+                    ogAdmin
+                    (lib.escapeShellArg og.stateDir)
+                    (lib.escapeShellArg og.vault.recipientKeyFile)
+                    (if og.ui.enable && ogGeneratedTls then lib.escapeShellArg ogUiTlsDir else "-")
+                  ];
+                };
+              };
+
+              systemd.services.pandeck-vault = {
+                description = "Pandeck own gateway vault";
+                wantedBy = [ "multi-user.target" ];
+                requires = [ "pandeck-gateway-setup.service" ];
+                after = [ "pandeck-gateway-setup.service" ];
+                restartIfChanged = false;
+                environment.HOME = og.stateDir;
+                unitConfig = gatewayUnitConfig;
+                serviceConfig = ogServiceConfig // {
+                  ExecStart = "${cfg.package}/bin/pandeck-vault --state-dir ${og.stateDir}/vault --bind-host 127.0.0.1 --port ${toString og.vault.port}"
+                    + lib.optionalString ogGoogle " --integrations-config ${ogVaultRuntime}/integrations.json";
+                  # The sealed store's plaintext lives only in this tmpfs.
+                  TemporaryFileSystem = "${og.stateDir}/vault/accounts:mode=0700,uid=${toString og.uid},gid=${toString og.gid},nosuid,nodev,noexec,size=64m";
+                  RuntimeDirectory = "pandeck-vault";
+                  # Logins' detached descendants end with the unit.
+                  KillMode = "control-group";
+                  ExecStartPost = "${ogScripts.unlock} ${ogAdmin} ${og.stateDir}/vault ${ogVaultRuntime}/control.sock 30";
+                } // lib.optionalAttrs ogGoogle {
+                  ExecStartPre = "${ogScripts.renderIntegrations} ${ogIntegrationsBase} ${ogVaultRuntime}/integrations.json";
+                  LoadCredential = "google-client-secret:${og.google.clientSecretFile}";
+                };
+              };
+
+              systemd.services.pandeck-gateway-edge = {
+                description = "Pandeck own gateway edge";
+                wantedBy = [ "multi-user.target" ];
+                requires = [ "pandeck-gateway-setup.service" ];
+                wants = [ "pandeck-vault.service" ];
+                after = [ "pandeck-gateway-setup.service" "pandeck-vault.service" ];
+                restartIfChanged = false;
+                environment.HOME = og.stateDir;
+                unitConfig = gatewayUnitConfig;
+                serviceConfig = ogServiceConfig // {
+                  ExecStart = lib.concatStringsSep " " [
+                    "${cfg.package}/bin/pandeck-gateway-edge"
+                    "--state-dir ${og.stateDir}/edge"
+                    "--port ${toString og.edge.port}"
+                    "--model-port ${toString og.edge.modelPort}"
+                    "--client-port ${toString og.edge.clientPort}"
+                    "--enroll-port ${toString og.edge.enrollPort}"
+                    "--vault-host 127.0.0.1"
+                    "--vault-port ${toString og.vault.port}"
+                  ] + lib.optionalString og.ui.enable " --ui-config ${ogEdgeRuntime}/ui.json";
+                  RuntimeDirectory = "pandeck-gateway-edge";
+                  KillMode = "mixed";
+                } // lib.optionalAttrs og.ui.enable {
+                  ExecStartPre = "${ogScripts.renderUi} ${ogUiBase} ${ogEdgeRuntime}/ui.json";
+                  LoadCredential = "oidc-client-secret:${og.ui.oidc.clientSecretFile}";
+                };
               };
             })
           ]);
