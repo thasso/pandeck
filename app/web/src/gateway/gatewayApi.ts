@@ -28,6 +28,7 @@ import {
   decodeGatewayUiRequests,
   decodeGatewayUiSlack,
   decodeGatewayUiSlackConnectStart,
+  decodeGatewayUiTools,
   GATEWAY_UI_CSRF_HEADER,
   type GatewayUiAccount,
   type GatewayUiAtlassian,
@@ -48,6 +49,8 @@ import {
   type GatewayUiMcpToken,
   type GatewayUiRequests,
   type GatewayUiSlack,
+  type GatewayUiTools,
+  type GatewayUiToolSet,
 } from "@assistant/shared/gatewayUi";
 
 export class GatewayApiError extends Error {
@@ -397,4 +400,25 @@ export async function fetchRequests(
   return decoded(
     decodeGatewayUiRequests(await get(`/api/requests?${query}`, signal)),
   );
+}
+
+/** The user's tool switches, or `null` where the gateway offers none. */
+export async function fetchTools(
+  _key: string,
+  signal: AbortSignal,
+): Promise<GatewayUiTools | null> {
+  try {
+    return decoded(decodeGatewayUiTools(await get("/api/tools", signal)));
+  } catch (err) {
+    if (err instanceof GatewayApiError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+/** Turns a tool on or off for one channel, or back to its default (`null`). */
+export async function setTool(
+  request: GatewayUiToolSet,
+): Promise<GatewayUiTools> {
+  const response = await post("/api/tools/set", request);
+  return decoded(decodeGatewayUiTools(await response.json()));
 }

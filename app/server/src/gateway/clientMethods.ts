@@ -880,6 +880,26 @@ export function decodeToolListing(payload: Payload): unknown[] {
   return tools;
 }
 
+/**
+ * A `tools.list` answer's `localToolsOff` (1.8): the Pandeck-hosted tools
+ * the user turned off for Pandeck, sorted and without repeats. An edge
+ * before 1.8 sends none, which is none off; a name this side does not host
+ * is skipped, so a newer edge's list stays readable.
+ */
+export function decodeLocalToolsOff(payload: Payload): string[] {
+  const off = record(payload.json)?.localToolsOff;
+  if (off === undefined) return [];
+  if (!Array.isArray(off)) malformed("tools turned off");
+  return [
+    ...new Set(
+      off.filter(
+        (name): name is string =>
+          typeof name === "string" && isPandeckHostedTool(name),
+      ),
+    ),
+  ].sort();
+}
+
 const TOOL_FAILURE_CODES = new Set<string>([
   "unknown_tool",
   "invalid_params",

@@ -13,10 +13,10 @@ Contract: `docs/workers.md` "The gateway's sign-in and UI".
   `x-gateway-ui: 1`.
 - Each comes only through its injected port: accounts and logins
   (`accounts.ts`), the integration credentials (`integrations.ts`), clients and
-  MCP tokens (`clients.ts`), the user's request records (`requests.ts`), users
-  (`users.ts`). A session is the actor of its logins; every table removal
-  (`Sessions.onEnded`) ends them. The browser gets a login's fixed reason code,
-  never driver or vault text.
+  MCP tokens (`clients.ts`), request records (`requests.ts`), tool switches
+  (`tools.ts`), users (`users.ts`). A session is the actor of its logins; every
+  table removal (`Sessions.onEnded`) ends them. The browser gets a login's fixed
+  reason code, never driver or vault text.
 - An enrollment code or MCP token appears only in the answer that creates it; no
   integration token in any answer.
 - On the page, a machine's enrollment request is decided only by its session's

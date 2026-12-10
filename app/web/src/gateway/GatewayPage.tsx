@@ -28,6 +28,7 @@ import {
 import type { GatewayGithubProps } from "./GatewayGithub.tsx";
 import type { GatewayGoogleProps } from "./GatewayGoogle.tsx";
 import type { GatewaySlackProps } from "./GatewaySlack.tsx";
+import { GatewayTools, type GatewayToolsProps } from "./GatewayTools.tsx";
 import logoUrl from "../../public/icon.svg";
 import { LogOut } from "lucide-react";
 
@@ -148,6 +149,8 @@ export interface GatewayPageProps {
   clients?: GatewayClientsProps | undefined;
   /** The signed-in user's clients' request log (Task-1430). */
   requests?: GatewayRequestsProps | undefined;
+  /** The signed-in user's tool switches (Task-1551). */
+  tools?: GatewayToolsProps | undefined;
 }
 
 /**
@@ -155,7 +158,8 @@ export interface GatewayPageProps {
  * Task-1445, Task-1573, Task-1607): sign in with the deployment's provider,
  * see who you are, your accounts, your Jira credential, your Slack, GitHub
  * and Google connections and your Forgejo token where the gateway offers
- * them, your clients and their requests, sign out. Its own entry, served by the edge; no
+ * them, your clients, which gateway tools they see (Task-1551) and their
+ * requests, sign out. Its own entry, served by the edge; no
  * Pandeck store, socket, router or token.
  */
 export function GatewayPage({
@@ -170,6 +174,7 @@ export function GatewayPage({
   forgejo,
   clients,
   requests,
+  tools,
 }: GatewayPageProps) {
   return (
     // `index.css` fixes html, body and #root to the viewport with overflow
@@ -263,6 +268,9 @@ export function GatewayPage({
         ) : null}
         {state.kind === "signedIn" && clients ? (
           <GatewayClients {...clients} />
+        ) : null}
+        {state.kind === "signedIn" && tools ? (
+          <GatewayTools {...tools} />
         ) : null}
         {state.kind === "signedIn" && requests ? (
           <GatewayRequests {...requests} />

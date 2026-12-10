@@ -23,6 +23,7 @@ import {
 import {
   githubGatewayConfigFor,
   githubGatewayPatConfig,
+  githubToolConfig,
 } from "../../remoteGithub.ts";
 import {
   githubGraphql,
@@ -490,8 +491,11 @@ export const githubGetRefChecksTool = defineAgentTool<GetRefChecksParams>({
     // the watch, for the whole call, and any other in client mode through
     // the gateway's personal access token (1.7, Task-1566); otherwise on the
     // PAT, read per poll.
-    const gateway =
+    // Its requests name the tool, so the gateway refuses them while it is
+    // turned off for Pandeck (Task-1551).
+    const route =
       githubGatewayConfigFor(owner, repo) ?? githubGatewayPatConfig();
+    const gateway = route && githubToolConfig(route, "github_get_ref_checks");
     const config = (): GithubApiConfig => gateway ?? getGithubToolConfig();
     return executeRefCheckWait(params, ctx, {
       toolName: "github_get_ref_checks",

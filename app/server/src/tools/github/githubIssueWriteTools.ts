@@ -234,7 +234,7 @@ export const githubMutateIssueTool = defineAgentTool<MutateIssueParams>({
   },
   async execute(params, ctx) {
     const { owner, repo } = resolveRepo(params.repo);
-    const config = githubWriteConfigFor(owner, repo);
+    const config = githubWriteConfigFor(owner, repo, "github_mutate_issue");
     const repoName = `${owner}/${repo}`;
     const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
     const operation = params.operation;
@@ -438,7 +438,7 @@ registerApprovalExecutor("githubIssue", {
 
 async function executeApprovedIssueWrite(b: GithubIssueApprovalBody) {
   const [owner, repoName] = b.repo.split("/");
-  const config = githubWriteConfigFor(owner!, repoName!);
+  const config = githubWriteConfigFor(owner!, repoName!, "github_mutate_issue");
   const repoPath = `/repos/${encodeURIComponent(owner!)}/${encodeURIComponent(repoName!)}`;
   const webUrl = (number: number) =>
     `https://github.com/${b.repo}/issues/${number}`;

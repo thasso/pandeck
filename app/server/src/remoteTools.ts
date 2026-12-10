@@ -23,6 +23,11 @@
  * binding; a dispatch checks the CURRENT listing, connection and product
  * toggle before any call. A pi open waits for the boot's first listing.
  *
+ * The link lists again on the gateway's `tools.changed` (gateway client 1.8,
+ * Task-1551). {@link remoteHiddenToolNames} is what the integration gates
+ * hide: a tool the latest listing dropped, and a Pandeck-hosted tool (a
+ * GitHub write or `github_get_ref_checks`) the listing names turned off.
+ *
  * Types are structural: nothing here imports `gateway/`.
  */
 import { getConfluenceSettings } from "./confluenceSettings.ts";
@@ -441,6 +446,9 @@ const ACTION_KEY_RE = /^([a-z]+):[a-z_]{1,32}$/;
 let port: RemoteToolPort | undefined;
 const known = new Map<string, RemoteToolDescriptor>();
 let current = new Set<string>();
+/** The latest listing's Pandeck-hosted tools turned off (1.8, Task-1551). */
+let localOff: readonly string[] = [];
+let hidden: readonly string[] = [];
 let connected = false;
 let resolveFirstListing!: () => void;
 let firstListing = new Promise<void>((resolve) => {
@@ -455,6 +463,8 @@ export function installRemoteToolPort(next: RemoteToolPort): () => void {
     port = undefined;
     known.clear();
     current = new Set();
+    localOff = [];
+    hidden = [];
     connected = false;
     firstListing = new Promise<void>((resolve) => {
       resolveFirstListing = resolve;
@@ -635,10 +645,24 @@ function changed(): void {
   }
 }
 
-/** A connect's accepted listing; known names stay for the boot. */
-export function applyListing(tools: readonly RemoteToolDescriptor[]): void {
+/**
+ * A connect's or a relist's accepted listing; known names stay for the boot.
+ * `localToolsOff` is the listing's Pandeck-hosted tools turned off at the
+ * gateway (gateway client 1.8; none from an older edge).
+ */
+export function applyListing(
+  tools: readonly RemoteToolDescriptor[],
+  localToolsOff: readonly string[] = [],
+): void {
   for (const tool of tools) known.set(tool.name, tool);
   current = new Set(tools.map((tool) => tool.name));
+  localOff = [...localToolsOff];
+  hidden = [
+    ...new Set([
+      ...[...known.keys()].filter((name) => !current.has(name)),
+      ...localOff,
+    ]),
+  ].sort();
   connected = true;
   resolveFirstListing();
   changed();
@@ -713,6 +737,16 @@ export function remoteFileLimits(name: string): RemoteFileLimits | undefined {
   return tool && "file" in tool && remoteToolDispatchable(name)
     ? tool.file
     : undefined;
+}
+
+/**
+ * The gateway tool names Pandeck hides from its agents now (Task-1551),
+ * sorted: every tool accepted this boot that the latest listing no longer
+ * offers, and every Pandeck-hosted tool it names turned off. A disconnect
+ * keeps it: the remote groups' gates close then anyway.
+ */
+export function remoteHiddenToolNames(): readonly string[] {
+  return hidden;
 }
 
 /** Whether the link holds a published connection. */

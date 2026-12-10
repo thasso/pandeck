@@ -127,7 +127,7 @@ test("a 503 or a malformed answer shows the unavailable state", async () => {
   }
 });
 
-test("signed in: Accounts, Jira, Slack, GitHub, Google, Clients and Requests each load; signed out none is fetched", async () => {
+test("signed in: Accounts, Jira, Slack, GitHub, Google, Clients, Tools and Requests each load; signed out none is fetched", async () => {
   const paths = () => fetchMock.mock.calls.map(([input]) => String(input));
   fetchMock.mockResolvedValueOnce(answer(401, { error: "signed_out" }));
   await render("/");
@@ -179,6 +179,24 @@ test("signed in: Accounts, Jira, Slack, GitHub, Google, Clients and Requests eac
         );
       case "/api/requests?after=0":
         return Promise.resolve(answer(200, { epoch: EPOCH, requests: [] }));
+      case "/api/tools":
+        return Promise.resolve(
+          answer(200, {
+            tools: [
+              {
+                name: "jira_get_issue",
+                effect: "read",
+                pandeck: {
+                  available: true,
+                  enabled: true,
+                  source: "default",
+                  defaultEnabled: true,
+                },
+                mcp: { available: false },
+              },
+            ],
+          }),
+        );
       default:
         return Promise.resolve(answer(404, {}));
     }
@@ -201,6 +219,7 @@ test("signed in: Accounts, Jira, Slack, GitHub, Google, Clients and Requests eac
       "/api/requests?after=0",
       // Task-1607: asked once; its 404 (no instance) hides the section.
       "/api/integrations/forgejo",
+      "/api/tools",
     ].sort(),
   );
   expect(host.querySelector('[aria-label="Personal access token"]')).toBeNull();
@@ -214,6 +233,7 @@ test("signed in: Accounts, Jira, Slack, GitHub, Google, Clients and Requests eac
     "GitHub",
     "Google",
     "Clients",
+    "Tools",
     "Requests",
   ]);
   expect(host.textContent).toContain("Connected to Fake");
@@ -271,6 +291,17 @@ function signedInRoutes(
 }
 
 const jiraSection = () => host.querySelector('section[aria-label="Jira"]');
+
+test("Task-1551: a gateway whose /api/tools is 404 shows no Tools section", async () => {
+  signedInRoutes();
+  await render("/");
+  await act(async () => {});
+  expect(
+    fetchMock.mock.calls.some(([input]) => String(input) === "/api/tools"),
+  ).toBe(true);
+  expect(host.querySelector('section[aria-label="Clients"]')).not.toBeNull();
+  expect(host.querySelector('section[aria-label="Tools"]')).toBeNull();
+});
 
 test("signed in, a kept ?atlassian= code shows in the Jira section and leaves the address", async () => {
   signedInRoutes();

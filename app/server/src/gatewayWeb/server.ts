@@ -19,7 +19,9 @@
  * config's instance (with `forgejo.baseUrl`, its status, set, check and
  * clear under `/api/integrations/forgejo`, else 404; Task-1607),
  * clients and MCP tokens (`/api/clients*`, `GatewayWebClients`), the user's
- * clients' requests (`GET /api/requests`, `GatewayWebRequests`), machines'
+ * clients' requests (`GET /api/requests`, `GatewayWebRequests`), the user's
+ * tool exposure policy (with `tools`, `GET /api/tools` and `POST
+ * /api/tools/set`, else 404; Task-1551), machines'
  * enrollment requests (`/api/enrollments/*`, Task-1410: looked up and decided
  * by user code under a per-user and global budget, `enrollmentBudget.ts`) and
  * the gateway page's built files. An enrollment code or MCP token is only in
@@ -68,11 +70,13 @@ import {
   type GatewayUiRequests,
   type GatewayUiSigninCode,
   type GatewayUiSlack,
+  type GatewayUiTools,
   type GatewayUiSlackConnectCode,
   decodeGatewayUiForgejo,
   decodeGatewayUiForgejoSetRequest,
   decodeGatewayUiGithubCheckRequest,
   decodeGatewayUiGithubPatSetRequest,
+  decodeGatewayUiToolSet,
   gatewayUiGoogleAreas,
   isGatewayUiDisplayText,
   isGatewayUiGithubLogin,
@@ -100,6 +104,7 @@ import {
 } from "./clients.ts";
 import { EnrollmentBudget } from "./enrollmentBudget.ts";
 import { decodeRequestsQuery, type GatewayWebRequests } from "./requests.ts";
+import { ToolsRefusal, type GatewayWebTools } from "./tools.ts";
 import { admittedEmail, type GatewayWebConfig } from "./config.ts";
 import {
   atlassianAuthorizeUrl,
@@ -287,6 +292,8 @@ export interface GatewayWebOptions {
   integrations: GatewayWebIntegrations;
   clients: GatewayWebClients;
   requests: GatewayWebRequests;
+  /** The tool exposure policy (Task-1551); without it `/api/tools*` is 404. */
+  tools?: GatewayWebTools;
   log: (line: string) => void;
   /** Where the port binds; `127.0.0.1` unless given. */
   bindHost?: string;
@@ -379,8 +386,16 @@ function readBody(
 export async function startGatewayWeb(
   options: GatewayWebOptions,
 ): Promise<RunningGatewayWeb> {
-  const { config, users, accounts, integrations, clients, requests, log } =
-    options;
+  const {
+    config,
+    users,
+    accounts,
+    integrations,
+    clients,
+    requests,
+    tools,
+    log,
+  } = options;
   const idleMs = options.testIdleMs?.idle ?? IDLE_MS;
   const integrationIdleMs =
     options.testIdleMs?.integration ?? INTEGRATION_IDLE_MS;
@@ -433,7 +448,8 @@ export async function startGatewayWeb(
       | GatewayUiGithub
       | GatewayUiGithubPat
       | GatewayUiForgejo
-      | GatewayUiGithubCheck,
+      | GatewayUiGithubCheck
+      | GatewayUiTools,
     headers: Record<string, string> = {},
   ): void =>
     send(
@@ -1350,6 +1366,55 @@ export async function startGatewayWeb(
     }
   };
 
+  /**
+   * The session user's tool exposure policy (Task-1551): `GET /api/tools`
+   * lists every tool's two cells, `POST /api/tools/set` takes exactly
+   * `{name, channel, enabled}` (else `bad_request` with no call) and answers
+   * the new list. Log lines name the user and, on success, the catalog's
+   * tool name, the channel and the new value only.
+   */
+  const toolsApi = (
+    port: GatewayWebTools,
+    method: string,
+    path: string,
+    body: Buffer,
+    userId: string,
+    res: ServerResponse,
+  ): void => {
+    try {
+      if (path === "/api/tools" && method === "GET")
+        return json(res, 200, port.list(userId));
+    } catch {
+      return json(res, 503, { error: "unavailable" });
+    }
+    if (path !== "/api/tools/set" || method !== "POST")
+      return text(res, 404, "not found");
+    const request = decodeGatewayUiToolSet(parseJson(body));
+    if (!request) return json(res, 400, { error: "bad_request" });
+    try {
+      port.set(userId, request);
+    } catch (err) {
+      if (err instanceof ToolsRefusal) {
+        log(`ui tools: set refused (${err.code}) user=${userId}`);
+        return json(res, err.code === "unknown_tool" ? 404 : 409, {
+          error: err.code,
+        });
+      }
+      log(`ui tools: set failed user=${userId}`);
+      return json(res, 503, { error: "unavailable" });
+    }
+    const value =
+      request.enabled === null ? "default" : request.enabled ? "on" : "off";
+    log(
+      `ui tools: set ok user=${userId} tool=${request.name} channel=${request.channel} ${value}`,
+    );
+    try {
+      return json(res, 200, port.list(userId));
+    } catch {
+      return json(res, 503, { error: "unavailable" });
+    }
+  };
+
   const handle = async (
     req: IncomingMessage,
     res: ServerResponse,
@@ -1434,6 +1499,12 @@ export async function startGatewayWeb(
       } catch {
         return json(res, 503, { error: "unavailable" });
       }
+    }
+    if (path === "/api/tools" || path.startsWith("/api/tools/")) {
+      if (!tools) return text(res, 404, "not found");
+      const session = sessions.lookup(cookieOf(req, SESSION_COOKIE));
+      if (!session) return json(res, 401, { error: "signed_out" });
+      return toolsApi(tools, method, path, body, session.userId, res);
     }
     if (path.startsWith("/api/enrollments/")) {
       const session = sessions.lookup(cookieOf(req, SESSION_COOKIE));

@@ -34,6 +34,7 @@ import { devboxApproval, type DevboxEndpoints } from "./gateway/devboxProof.ts";
 import type { GitPushEvent, GitPushLimits } from "./gateway/gitPushRoute.ts";
 import { startGateway, type RunningGateway } from "./gateway/gateway.ts";
 import type { GatewayUser } from "./gateway/clientRegistry.ts";
+import type { RunningClientListener } from "./gateway/clientListener.ts";
 import { LoginRefusal, type LoginActor } from "./gateway/logins.ts";
 import type { MachinePathMode } from "./gateway/machinePaths.ts";
 import type { CodexRenewPort } from "./gateway/renewal.ts";
@@ -78,6 +79,7 @@ import {
 } from "./gatewayWeb/integrations.ts";
 import type { OidcTestOptions } from "./gatewayWeb/oidc.ts";
 import { startGatewayWeb } from "./gatewayWeb/server.ts";
+import { ToolsRefusal, type GatewayWebTools } from "./gatewayWeb/tools.ts";
 import type { GatewayWebUsers } from "./gatewayWeb/users.ts";
 
 /** The vault's port when `--vault-port` is not given. */
@@ -440,6 +442,29 @@ function webRequests(log: RequestLog | undefined): GatewayWebRequests {
   };
 }
 
+/**
+ * The page's tool switches over the edge's store (Task-1551). A successful
+ * set tells that user's connected 1.8 clients (`tools.changed`); a refused
+ * or failed one tells nobody.
+ */
+function webTools(
+  listener: Pick<RunningClientListener, "toolExposure" | "toolsChanged">,
+): GatewayWebTools {
+  return {
+    list: (userId) => ({ tools: listener.toolExposure.rows(userId) }),
+    set: (userId, request) => {
+      const result = listener.toolExposure.set(
+        userId,
+        request.name,
+        request.channel,
+        request.enabled,
+      );
+      if (!result.ok) throw new ToolsRefusal(result.code);
+      listener.toolsChanged(userId);
+    },
+  };
+}
+
 function webClients(operations: UserOperations): GatewayWebClients {
   const call = <T>(run: () => T): T => {
     try {
@@ -700,6 +725,7 @@ export async function startEdge(
           ),
           clients: webClients(edge.userOperations),
           requests: webRequests(gateway.requests),
+          tools: webTools(edge),
           log: (line) => console.log(`[gateway] ${line}`),
           ...(options.bindHost ? { bindHost: options.bindHost } : {}),
           ...(extras.oidcTestOptions

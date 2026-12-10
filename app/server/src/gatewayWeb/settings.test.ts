@@ -37,6 +37,7 @@ import {
 import type { AtlassianPreset } from "./config.ts";
 import type { GatewayWebRequests } from "./requests.ts";
 import { startGatewayWeb } from "./server.ts";
+import { ToolsRefusal, type GatewayWebTools } from "./tools.ts";
 
 const EDGE_ISSUER = "https://issuer.test";
 const MARKER = "MARKER-atlassian-api-token-fake";
@@ -272,6 +273,8 @@ async function startUi(
     atlassian?: AtlassianPreset;
     /** The signed-in user's stored email; `null` stores none. */
     email?: string | null;
+    /** The tool exposure port (Task-1551); none answers `/api/tools*` 404. */
+    tools?: GatewayWebTools;
   } = {},
 ) {
   const email = deployment.email === undefined ? EMAIL : deployment.email;
@@ -298,6 +301,7 @@ async function startUi(
     integrations: fake.integrations,
     clients: fake.clients,
     requests: fake.requests,
+    ...(deployment.tools ? { tools: deployment.tools } : {}),
     log: (line) => logs.push(line),
     oidcTestOptions: { allowInsecureRequests: true },
     ...(testIdleMs ? { testIdleMs } : {}),
@@ -1107,4 +1111,243 @@ test("Task-1430: /api/requests answers only the session user's clients' records,
     401,
   );
   assert.equal((await api(port, a, "POST", "/api/requests", {})).status, 404);
+});
+
+// --- the tool switches (Task-1551 V7) ---------------------------------------
+
+const TOOL_ROW = {
+  name: "jira_get_issue",
+  effect: "read" as const,
+  pandeck: {
+    available: true as const,
+    enabled: true,
+    source: "default" as const,
+    defaultEnabled: true,
+  },
+  mcp: { available: false as const },
+};
+
+function fakeToolsPort() {
+  const calls: { op: string; userId: string; request?: unknown }[] = [];
+  let failWith: Error | undefined;
+  const port: GatewayWebTools = {
+    list: (userId) => {
+      calls.push({ op: "list", userId });
+      return { tools: [TOOL_ROW] };
+    },
+    set: (userId, request) => {
+      calls.push({ op: "set", userId, request });
+      if (failWith) throw failWith;
+    },
+  };
+  return { port, calls, fail: (err: Error | undefined) => (failWith = err) };
+}
+
+test("Task-1551 V7 /api/tools: 404 without the port; session only; CSRF; strict body; fixed refusals and log lines", async () => {
+  {
+    const { port } = await startUi();
+    const cookie = await signIn(port);
+    assert.equal((await api(port, cookie, "GET", "/api/tools")).status, 404);
+    const set = { name: "jira_get_issue", channel: "pandeck", enabled: false };
+    assert.equal(
+      (await api(port, cookie, "POST", "/api/tools/set", set)).status,
+      404,
+    );
+  }
+  const tools = fakeToolsPort();
+  const { port } = await startUi(undefined, undefined, { tools: tools.port });
+  const SET = { name: "jira_get_issue", channel: "pandeck", enabled: false };
+
+  // No session: 401 on both routes, before the port.
+  for (const [method, path, body] of [
+    ["GET", "/api/tools"],
+    ["POST", "/api/tools/set", SET],
+  ] as const) {
+    const answer = await api(port, undefined, method, path, body);
+    assert.equal(answer.status, 401, path);
+    assert.deepEqual(json(answer), { error: "signed_out" });
+  }
+  const cookie = await signIn(port);
+  // A POST without Origin and the header is refused before anything.
+  for (const headers of [
+    { cookie, "content-type": "application/json" },
+    { cookie, origin: PUBLIC_ORIGIN, "content-type": "application/json" },
+    { cookie, "x-gateway-ui": "1", "content-type": "application/json" },
+  ]) {
+    const answer = await request(port, "/api/tools/set", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(SET),
+    });
+    assert.equal(answer.status, 403);
+  }
+  assert.equal(tools.calls.length, 0);
+
+  const listed = await api(port, cookie, "GET", "/api/tools?userId=other");
+  assert.equal(listed.status, 200);
+  assert.equal(listed.headers["cache-control"], "no-store");
+  assert.deepEqual(json(listed), { tools: [TOOL_ROW] });
+  assert.deepEqual(tools.calls, [{ op: "list", userId: "u1" }]);
+  tools.calls.length = 0;
+
+  // Strict bodies: anything but exactly name, channel and value is 400.
+  for (const body of [
+    "{",
+    [],
+    { name: "jira_get_issue", channel: "pandeck" },
+    { ...SET, userId: "other" },
+    { ...SET, enabled: "off" },
+    { ...SET, channel: "both" },
+    { ...SET, name: "Jira-Get" },
+    { ...SET, name: `a${"b".repeat(128)}` },
+  ]) {
+    const answer = await api(port, cookie, "POST", "/api/tools/set", body);
+    assert.equal(answer.status, 400, JSON.stringify(body));
+    assert.deepEqual(json(answer), { error: "bad_request" });
+  }
+  assert.equal(tools.calls.length, 0);
+  // Only GET lists and only POST sets.
+  assert.equal(
+    (await api(port, cookie, "POST", "/api/tools", SET)).status,
+    404,
+  );
+  assert.equal((await api(port, cookie, "GET", "/api/tools/set")).status, 404);
+
+  const from = logs.length;
+  for (const [enabled, word] of [
+    [false, "off"],
+    [true, "on"],
+    [null, "default"],
+  ] as const) {
+    const answer = await api(port, cookie, "POST", "/api/tools/set", {
+      ...SET,
+      enabled,
+    });
+    assert.equal(answer.status, 200);
+    assert.deepEqual(json(answer), { tools: [TOOL_ROW] });
+    assert.ok(
+      logs.includes(
+        `ui tools: set ok user=u1 tool=jira_get_issue channel=pandeck ${word}`,
+      ),
+      word,
+    );
+  }
+  assert.deepEqual(
+    tools.calls.filter((call) => call.op === "set"),
+    [false, true, null].map((enabled) => ({
+      op: "set",
+      userId: "u1",
+      request: { ...SET, enabled },
+    })),
+  );
+
+  for (const [err, status, body, line] of [
+    [
+      new ToolsRefusal("unknown_tool"),
+      404,
+      { error: "unknown_tool" },
+      "ui tools: set refused (unknown_tool) user=u1",
+    ],
+    [
+      new ToolsRefusal("unavailable_channel"),
+      409,
+      { error: "unavailable_channel" },
+      "ui tools: set refused (unavailable_channel) user=u1",
+    ],
+    [
+      new Error(`disk full ${MARKER}`),
+      503,
+      { error: "unavailable" },
+      "ui tools: set failed user=u1",
+    ],
+  ] as const) {
+    tools.fail(err);
+    const answer = await api(port, cookie, "POST", "/api/tools/set", SET);
+    assert.equal(answer.status, status);
+    assert.deepEqual(json(answer), body);
+    assert.ok(logs.includes(line), line);
+  }
+  tools.fail(undefined);
+  // Every line this test caused is one of the fixed shapes.
+  for (const line of logs.slice(from))
+    if (line.startsWith("ui tools:"))
+      assert.match(
+        line,
+        /^ui tools: set (ok user=u1 tool=jira_get_issue channel=pandeck (on|off|default)|refused \((unknown_tool|unavailable_channel)\) user=u1|failed user=u1)$/,
+      );
+});
+
+test("Task-1551 V7 the edge's adapter: the session user's switches are stored, other users keep theirs, and only a stored change tells clients", async () => {
+  const {
+    edge,
+    port,
+    signIn: signInEdge,
+  } = await edgeWithUi(
+    fakeTools(() =>
+      Promise.resolve({ ok: true, displayName: "Person", accountId: "acc-1" }),
+    ),
+  );
+  const listener = edge.gateway.clients!;
+  const told: string[] = [];
+  vi.spyOn(listener, "toolsChanged").mockImplementation((userId) =>
+    told.push(userId),
+  );
+  const a = await signInEdge("subject-a");
+  const b = await signInEdge("subject-b");
+  type Rows = { tools: { name: string; pandeck: Record<string, unknown> }[] };
+  const cell = async (cookie: string, name: string) => {
+    const answer = await api(port, cookie, "GET", "/api/tools");
+    assert.equal(answer.status, 200);
+    return (json(answer) as unknown as Rows).tools.find(
+      (row) => row.name === name,
+    )?.pandeck;
+  };
+  const DEFAULT_ON = {
+    available: true,
+    enabled: true,
+    source: "default",
+    defaultEnabled: true,
+  };
+  assert.deepEqual(await cell(a, "github_mutate_issue"), DEFAULT_ON);
+
+  const off = await api(port, a, "POST", "/api/tools/set", {
+    name: "github_mutate_issue",
+    channel: "pandeck",
+    enabled: false,
+  });
+  assert.equal(off.status, 200);
+  assert.equal(told.length, 1);
+  const [aId] = told;
+  assert.deepEqual(await cell(a, "github_mutate_issue"), {
+    ...DEFAULT_ON,
+    enabled: false,
+    source: "set",
+  });
+  assert.deepEqual(await cell(b, "github_mutate_issue"), DEFAULT_ON);
+  assert.equal(
+    listener.toolExposure.allows(aId!, "pandeck", "github_mutate_issue"),
+    false,
+  );
+  assert.deepEqual(listener.toolExposure.localToolsOff(aId!), [
+    "github_mutate_issue",
+  ]);
+
+  // Refusals store nothing and tell no one.
+  for (const [body, status] of [
+    [{ name: "no_such_tool", channel: "pandeck", enabled: false }, 404],
+    [{ name: "github_list_notifications", channel: "mcp", enabled: true }, 409],
+  ] as const) {
+    const answer = await api(port, a, "POST", "/api/tools/set", body);
+    assert.equal(answer.status, status, body.name);
+  }
+  assert.equal(told.length, 1);
+
+  const reset = await api(port, a, "POST", "/api/tools/set", {
+    name: "github_mutate_issue",
+    channel: "pandeck",
+    enabled: null,
+  });
+  assert.equal(reset.status, 200);
+  assert.deepEqual(told, [aId, aId]);
+  assert.deepEqual(await cell(a, "github_mutate_issue"), DEFAULT_ON);
 });
