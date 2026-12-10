@@ -571,6 +571,8 @@ const GATEWAY_EDGE = [
   "clientListener",
   "clientMethods",
   "clientRegistry",
+  // Edge-owned compatible accounts: lane, fences, vault key record (Task-1610).
+  "compatAccounts",
   "compatUpstream",
   "control",
   "controlMethods",
@@ -624,6 +626,8 @@ const GATEWAY_EDGE = [
 const GATEWAY_SHARED = [
   // What the edge takes from its injected tools (Task-1397): types only.
   "edgeTools",
+  // A compatible profile's endpoint metadata, on `profiles` (Task-1610).
+  "compatEndpoint",
   "profiles",
   "refusals",
   "vaultMethods",

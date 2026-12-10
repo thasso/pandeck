@@ -9,6 +9,7 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, test } from "vitest";
+import { createCompatUpstream } from "./compatUpstream.ts";
 import type { GatewayUser } from "./clientRegistry.ts";
 import {
   createUserOperations,
@@ -121,6 +122,7 @@ function stubUsers() {
 function operations(vault: UserOpsVault, users = stubUsers()): UserOperations {
   const ops = createUserOperations({
     vault,
+    compat: createCompatUpstream(),
     atlassianSignIn: false,
     githubPersonalTokens: false,
     // Google's operations need no edge tools.

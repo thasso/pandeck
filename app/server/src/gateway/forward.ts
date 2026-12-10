@@ -13,11 +13,27 @@
  * https as the push says; it reads no token file. The profile comes from the
  * lease alone, so a lease for one account never reaches another's key. A
  * request keeps its snapshot, so a push meanwhile never mixes an origin with
- * another's key. Bytes pass through
+ * another's key. An edge-owned compatible account (Task-1610) has no push:
+ * on a client's port an empty pair is filled once, fenced, from its profile
+ * and the vault (`compatFill`), then the lease is checked again; a server
+ * lease may also list `GET <basePath>/models`. Bytes pass through
  * unchanged both ways: compressed bodies are never decoded, and SSE streams as
  * it arrives. Both directions use `pipe`, so a client that stops reading holds
  * the upstream back instead of growing this process's memory. Only the
  * credential headers are replaced, and `set-cookie` never reaches the engine.
+ *
+ * One bounded exception, `/compat` non-2xx answers only (Task-1610 D9): the
+ * edge asks the endpoint for `identity` encoding, and holds an error answer's
+ * head back while it collects the body, at most `COMPAT_ERROR_BODY_MAX`
+ * bytes and `COMPAT_ERROR_BODY_DEADLINE_MS` from its headers. The body then
+ * goes out once with every literal occurrence of the key replaced by
+ * `[redacted]`. A compressed, declared-oversized, oversized, unfinished or
+ * too-slow body is withheld: the upstream is destroyed, never drained, and
+ * the client gets {@link compatErrorNotice}, which keeps the upstream status
+ * and is no gateway refusal. A client that closes meanwhile cancels the
+ * upstream and the timer. A header whose value holds the key is dropped on
+ * any `/compat` answer. This guards against an endpoint echoing the literal
+ * key; a 2xx body, or a transformed key, passes as it came.
  *
  * On a client's model port, a bearer that is not lease-shaped, or none, takes
  * the machine path (Task-1424, `machinePool.ts`): only a loopback `Host` and no
@@ -52,7 +68,11 @@ import http from "node:http";
 import https from "node:https";
 import { performance } from "node:perf_hooks";
 import { Transform, type Duplex } from "node:stream";
-import type { CompatTarget, CompatUpstream } from "./compatUpstream.ts";
+import {
+  COMPAT_KEYLESS,
+  type CompatTarget,
+  type CompatUpstream,
+} from "./compatUpstream.ts";
 import {
   isLeaseShaped,
   type LeaseCheck,
@@ -139,6 +159,73 @@ interface ForwarderDeps {
   requests?: RequestRecorder | undefined;
   /** The machine kind's mode on the token routes; permissive when absent. */
   machinePaths?: MachinePathMode | undefined;
+  /**
+   * On a client's port: fills an edge-owned compatible account's empty pair
+   * (Task-1610, `compatAccounts.ts`); `locked` and `unavailable` are the
+   * vault's state.
+   */
+  compatFill?:
+    | ((
+        profileId: string,
+      ) => Promise<"filled" | "locked" | "unavailable" | "absent">)
+    | undefined;
+  /**
+   * Test seam: arms a timer and answers its cancel; `setTimeout` by
+   * default. Only `/compat`'s error-body deadline uses it.
+   */
+  setTimer?: ((ms: number, fire: () => void) => () => void) | undefined;
+}
+
+/** A `/compat` error body is collected only up to this many bytes. */
+export const COMPAT_ERROR_BODY_MAX = 64 * 1024;
+/** A `/compat` error body must end this long after its headers. */
+export const COMPAT_ERROR_BODY_DEADLINE_MS = 10_000;
+/** What replaces the key in a collected `/compat` error body. */
+export const COMPAT_REDACTED = "[redacted]";
+
+/**
+ * The answer a withheld `/compat` error body becomes: the upstream's status,
+ * an OpenAI-shaped error and no `GATEWAY_REFUSAL_MARKER`, so a client
+ * classifies it by its status exactly as the body it replaces.
+ */
+export function compatErrorNotice(status: number): string {
+  return JSON.stringify({
+    error: {
+      message: `The OpenAI-compatible endpoint answered ${status}; its body was withheld because it was compressed, over 64 KiB, unfinished or too slow.`,
+      type: "upstream_error",
+      code: null,
+    },
+  });
+}
+
+function defaultTimer(ms: number, fire: () => void): () => void {
+  const timer = setTimeout(fire, ms);
+  return () => clearTimeout(timer);
+}
+
+/** Every literal occurrence of `secret` in `body`, replaced. */
+function redacted(body: Buffer, secret: Buffer): Buffer {
+  const parts: Buffer[] = [];
+  let from = 0;
+  for (
+    let at = body.indexOf(secret, from);
+    at !== -1;
+    at = body.indexOf(secret, from)
+  ) {
+    parts.push(body.subarray(from, at), Buffer.from(COMPAT_REDACTED));
+    from = at + secret.length;
+  }
+  if (parts.length === 0) return body;
+  parts.push(body.subarray(from));
+  return Buffer.concat(parts);
+}
+
+/** Raw headers without any whose value holds `secret`. */
+function withoutSecret(raw: readonly string[], secret: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i + 1 < raw.length; i += 2)
+    if (!raw[i + 1]!.includes(secret)) out.push(raw[i]!, raw[i + 1]!);
+  return out;
 }
 
 /** The request log and the registry name of an account, for records. */
@@ -395,6 +482,11 @@ interface Destination {
    * its headers arrive. A throw is logged, never answered.
    */
   onResponse?: (status: number, rawHeaders: readonly string[]) => void;
+  /**
+   * `/compat` only: the key a non-2xx body is scrubbed of, and no header
+   * holding it is forwarded (D9).
+   */
+  scrub?: { secret: string };
 }
 
 const HOP_BY_HOP = [
@@ -845,11 +937,29 @@ export function createForwarder(deps: ForwarderDeps): {
         binding.provider !== "openai-compatible"
       )
         return refuse(res, shape, { case: "forbidden" }, trace, leaseId);
-      const target = compat.current(binding.profileId);
+      let target = compat.current(binding.profileId);
+      if (!target && deps.compatFill) {
+        // An edge-owned account's pair is filled on first use (Task-1610).
+        const filled = await deps.compatFill(binding.profileId);
+        if (gone(res, trace)) return;
+        const still = leases.verify(bearer);
+        if (!still.ok) return refuseLease(still);
+        target = compat.current(binding.profileId);
+        if (!target && filled === "locked")
+          return refuse(res, shape, { case: "vault-locked" }, trace, leaseId);
+        if (!target && filled === "unavailable")
+          return refuse(
+            res,
+            shape,
+            { case: "vault-unavailable" },
+            trace,
+            leaseId,
+          );
+      }
       if (!target)
         return refuse(res, shape, { case: "compat-unset" }, trace, leaseId);
       trace.host = target.host;
-      if (!isCompatAllowed(route, req.method, target.basePath))
+      if (!isCompatAllowed(route, req.method, target.basePath, kind))
         return refuse(res, shape, { case: "forbidden" }, trace, leaseId);
       return send(
         req,
@@ -1080,9 +1190,16 @@ export function createForwarder(deps: ForwarderDeps): {
         ...(secure && deps.compatCa ? { ca: deps.compatCa } : {}),
       },
       host: target.host,
-      replaced: [],
-      credentialHeaders: { authorization: `Bearer ${target.apiKey}` },
+      replaced: ["accept-encoding"],
+      credentialHeaders: {
+        authorization: `Bearer ${target.apiKey}`,
+        // Error bodies arrive plain, so D9 can scrub them.
+        "accept-encoding": "identity",
+      },
       label: "the OpenAI-compatible endpoint",
+      ...(target.apiKey !== COMPAT_KEYLESS
+        ? { scrub: { secret: target.apiKey } }
+        : {}),
     };
   }
 
@@ -1121,6 +1238,8 @@ export function createForwarder(deps: ForwarderDeps): {
   ): void {
     const { options } = destination;
     let ended: "client" | "upstream" | undefined;
+    // A held `/compat` error answer: its upstream's close settles it.
+    let holding = false;
     // Each body passes one counting link; every link below is torn down with
     // the request, whichever side ends it.
     const countIn = byteCounter((n) => (trace.requestBytes += n));
@@ -1172,19 +1291,24 @@ export function createForwarder(deps: ForwarderDeps): {
       }
       // An abort surfaces as `close` before `complete`; the error adds nothing.
       upstreamRes.on("error", () => {});
-      upstreamRes.on("close", () => {
-        if (!upstreamRes.complete) failAfterHeaders();
-      });
       const status = upstreamRes.statusCode ?? 502;
+      const { scrub } = destination;
+      const collect = scrub !== undefined && (status < 200 || status > 299);
+      if (!collect)
+        upstreamRes.on("close", () => {
+          if (!upstreamRes.complete) failAfterHeaders();
+        });
       stats.forwarded += 1;
       const { onResponse } = destination;
       if (onResponse)
         contained("response bookkeeping", () =>
           onResponse(status, upstreamRes.rawHeaders),
         );
+      if (collect) return collectError(upstreamRes, status, scrub.secret);
+      const headers = forwardableRaw(upstreamRes.rawHeaders, ["set-cookie"]);
       res.writeHead(
         status,
-        forwardableRaw(upstreamRes.rawHeaders, ["set-cookie"]),
+        scrub ? withoutSecret(headers, scrub.secret) : headers,
       );
       trace.status = status;
       res.on("finish", () =>
@@ -1193,6 +1317,95 @@ export function createForwarder(deps: ForwarderDeps): {
       countOut.on("error", (err) => failAfterHeaders(err));
       upstreamRes.pipe(countOut).pipe(res);
     });
+
+    /**
+     * D9: a `/compat` error answer, held back until its body is whole and
+     * scrubbed, or withheld for the notice. Every exit clears the timer;
+     * a breach destroys the upstream, never drains it; a client gone meanwhile
+     * gets nothing, and its own close listeners record it.
+     */
+    const collectError = (
+      upstreamRes: http.IncomingMessage,
+      status: number,
+      secret: string,
+    ): void => {
+      holding = true;
+      trace.status = status;
+      const chunks: Buffer[] = [];
+      let size = 0;
+      let settled = false;
+      let cancelTimer: (() => void) | undefined;
+      const clientGone = (): boolean =>
+        ended === "client" || trace.ended || res.destroyed;
+      const answer = (body: Buffer, rawHeaders: string[]): void => {
+        res.on("finish", () =>
+          done({ text: String(status), outcome: "forwarded", status }),
+        );
+        trace.responseBytes += body.length;
+        res.writeHead(status, [
+          ...rawHeaders,
+          "content-length",
+          String(body.length),
+        ]);
+        res.end(body);
+      };
+      const settle = (how: "scrubbed" | "withheld" | "dropped"): void => {
+        if (settled) return;
+        settled = true;
+        cancelTimer?.();
+        cancelTimer = undefined;
+        upstreamRes.off("data", onData);
+        const body = how === "scrubbed" ? Buffer.concat(chunks) : undefined;
+        chunks.length = 0;
+        // Before the destroy: its close must not answer a second time.
+        if (how !== "scrubbed") upstreamRes.destroy();
+        if (how === "dropped" || clientGone()) return;
+        if (body)
+          return answer(
+            redacted(body, Buffer.from(secret)),
+            withoutSecret(
+              forwardableRaw(upstreamRes.rawHeaders, [
+                "set-cookie",
+                "content-length",
+                "content-encoding",
+              ]),
+              secret,
+            ),
+          );
+        answer(Buffer.from(compatErrorNotice(status)), [
+          "content-type",
+          "application/json",
+        ]);
+      };
+      const onData = (chunk: Buffer): void => {
+        size += chunk.length;
+        if (size > COMPAT_ERROR_BODY_MAX) return settle("withheld");
+        chunks.push(chunk);
+      };
+      const encoding = String(
+        upstreamRes.headers["content-encoding"] ?? "identity",
+      )
+        .trim()
+        .toLowerCase();
+      const declared = Number(upstreamRes.headers["content-length"] ?? 0);
+      if (
+        (encoding !== "identity" && encoding !== "") ||
+        declared > COMPAT_ERROR_BODY_MAX
+      )
+        return settle("withheld");
+      cancelTimer = (deps.setTimer ?? defaultTimer)(
+        COMPAT_ERROR_BODY_DEADLINE_MS,
+        () => settle("withheld"),
+      );
+      upstreamRes.on("data", onData);
+      upstreamRes.once("end", () => settle("scrubbed"));
+      upstreamRes.once("close", () => {
+        if (settled) return;
+        // A client that closed cancelled the upstream; otherwise the peer
+        // died mid-body, and its status still reaches the client.
+        settle(clientGone() ? "dropped" : "withheld");
+      });
+    };
 
     // Node can detach an early finished response before the incomplete
     // IncomingMessage gets a close event. Its socket still owns that upload.
@@ -1215,7 +1428,7 @@ export function createForwarder(deps: ForwarderDeps): {
         failAfterHeaders();
     });
     upstreamReq.on("error", (err) => {
-      if (ended || trace.ended) return;
+      if (ended || trace.ended || holding) return;
       if (res.headersSent) return failAfterHeaders(err);
       ended = "upstream";
       stats.upstreamErrors += 1;

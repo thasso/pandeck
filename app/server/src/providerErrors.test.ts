@@ -6,8 +6,10 @@ import {
   refusalText,
   type Refusal,
 } from "./gateway/refusals.ts";
+import { COMPAT_REDACTED, compatErrorNotice } from "./gateway/forward.ts";
 import {
   analyzeProviderError,
+  gatewayRefusalText,
   isLoginDeath,
   loginEnded,
   providerErrorDisplayText,
@@ -688,5 +690,72 @@ describe("model unavailable on the account (Task-1483)", () => {
       kind: "model_unavailable",
       unavailableModelId: "gpt-4o",
     });
+  });
+});
+
+// V1c (Task-1610 D9, r2 R6): a `/compat` error the gateway redacted or
+// withheld classifies as the endpoint's own answer: same status, same kind,
+// same login verdict, and never a gateway refusal.
+describe("a scrubbed or withheld compatible error keeps its classification", () => {
+  const key = "sk-SENTINEL-parity-0123456789";
+  const bodies = {
+    401: JSON.stringify({
+      error: {
+        message: `Incorrect API key provided: ${key}.`,
+        type: "invalid_request_error",
+        code: "invalid_api_key",
+      },
+    }),
+    429: JSON.stringify({
+      error: {
+        message: `Rate limit reached for key ${key}. Please try again later.`,
+        type: "rate_limit_error",
+        code: "rate_limit_exceeded",
+      },
+    }),
+  } as const;
+  for (const status of [401, 429] as const) {
+    const original = bodies[status];
+    const variants = {
+      redacted: original.split(key).join(COMPAT_REDACTED),
+      withheld: compatErrorNotice(status),
+    };
+    for (const [label, text] of Object.entries(variants))
+      test(`${status} ${label}`, () => {
+        const context = { statusCode: status, api: "openai-completions" };
+        assert.ok(!text.includes(key));
+        assert.ok(!text.includes(GATEWAY_REFUSAL_MARKER));
+        assert.equal(
+          isLoginDeath(text, context),
+          isLoginDeath(original, context),
+        );
+        const ours = analyzeProviderError(text, context);
+        const theirs = analyzeProviderError(original, context);
+        assert.equal(ours.statusCode, status);
+        assert.equal(ours.kind, theirs.kind);
+        assert.equal(ours.retryable, theirs.retryable);
+        const ourFacts = runFailureFacts(ours);
+        const theirFacts = runFailureFacts(theirs);
+        assert.equal(ourFacts.loginDeath, theirFacts.loginDeath);
+        assert.equal(ourFacts.gatewayNeedsLogin, undefined);
+        assert.equal(
+          loginEnded(ourFacts, false),
+          loginEnded(theirFacts, false),
+        );
+        // Without a structured status, pi's "<status> <body>" text keeps it.
+        const prefixed = analyzeProviderError(`${status} ${text}`);
+        assert.equal(
+          prefixed.statusCode,
+          analyzeProviderError(`${status} ${original}`).statusCode,
+        );
+        assert.equal(
+          prefixed.kind,
+          analyzeProviderError(`${status} ${original}`).kind,
+        );
+      });
+  }
+  test("the notice is no gateway refusal and keeps the status", () => {
+    assert.equal(gatewayRefusalText(compatErrorNotice(401)), undefined);
+    assert.match(compatErrorNotice(429), /answered 429/);
   });
 });

@@ -100,3 +100,115 @@ test("AC12: gateway on, a compatible account's one-shot and engine open are each
     await endpoint.close();
   }
 });
+
+test("V1c (Task-1610): on the self-hosted pushed pair, a 401 (gzip) and a 429 echoing the key classify as sent direct, scrubbed and unmarked", async () => {
+  const { analyzeProviderError, runFailureFacts } =
+    await import("./providerErrors.ts");
+  const { GATEWAY_REFUSAL_MARKER } = await import("./gateway/refusals.ts");
+  const { errorText } = await import("./errors.ts");
+  const { gzipSync } = await import("node:zlib");
+  const key = "sk-SENTINEL-selfhosted-0123456789";
+  let mode: "ok" | "401" | "429" = "ok";
+  const endpoint = await startFakeCompatEndpoint(["fixture"], "ok", {
+    respond: (seen) => {
+      if (seen.method !== "POST" || mode === "ok") return undefined;
+      const echoed = seen.authorization?.replace(/^Bearer /, "") ?? "";
+      return mode === "401"
+        ? {
+            status: 401,
+            headers: {
+              "content-type": "application/json",
+              "content-encoding": "gzip",
+            },
+            body: gzipSync(
+              JSON.stringify({
+                error: {
+                  message: `Incorrect API key provided: ${echoed}`,
+                  type: "invalid_request_error",
+                  code: "invalid_api_key",
+                },
+              }),
+            ),
+          }
+        : {
+            status: 429,
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              error: {
+                message: `Rate limit reached for key ${echoed}`,
+                type: "rate_limit_error",
+              },
+            }),
+          };
+    },
+  });
+  const profile = createCredentialProfile({
+    provider: "openai-compatible",
+    name: "Parity endpoint",
+  });
+  patchOpenAiCompatibleEndpoint(profile.id, {
+    baseUrl: endpoint.baseUrl,
+    apiKey: key,
+  });
+  assert.equal((await testOpenAiCompatibleProfile(profile.id)).status.ok, true);
+  const failure = async (): Promise<string> => {
+    try {
+      await runOneShot({
+        model: { provider: profile.id, modelId: "fixture" },
+        credentialProfileId: profile.id,
+        thinkingLevel: "off",
+        systemPrompt: "Fixture",
+        prompt: "Fixture prompt",
+        timeoutMs: 30_000,
+        timeoutMessage: "The fixture timed out.",
+      });
+    } catch (err) {
+      return errorText(err);
+    }
+    return assert.fail("the one-shot should have failed");
+  };
+  const verdict = (message: string) => {
+    const info = analyzeProviderError(message);
+    const facts = runFailureFacts(info);
+    return {
+      status: info.statusCode,
+      kind: info.kind,
+      loginDeath: facts.loginDeath === true,
+      needsLogin: facts.gatewayNeedsLogin === true,
+      marker: message.includes(GATEWAY_REFUSAL_MARKER),
+    };
+  };
+  const direct = new Map<string, ReturnType<typeof verdict>>();
+  for (const next of ["401", "429"] as const) {
+    mode = next;
+    direct.set(next, verdict(await failure()));
+  }
+  const lines: string[] = [];
+  const link = startGatewayLink({
+    stateDir: join(home, "gateway-parity"),
+    port: 0,
+    log: (line) => lines.push(line),
+    upstreams: { "chatgpt.com": { connect: { host: "127.0.0.1", port: 9 } } },
+    claudeTokenEndpoint: { connect: { host: "127.0.0.1", port: 9 } },
+  });
+  try {
+    assert.equal(await link.ready, true, lines.join("\n"));
+    for (const next of ["401", "429"] as const) {
+      mode = next;
+      const message = await failure();
+      assert.ok(!message.includes(key), message);
+      assert.deepEqual(verdict(message), direct.get(next), message);
+      assert.equal(verdict(message).status, Number(next));
+    }
+    assert.ok(
+      endpoint.seen
+        .filter((seen) => seen.method === "POST")
+        .some((seen) => seen.acceptEncoding === "identity"),
+    );
+    for (const line of lines) assert.ok(!line.includes(key), line);
+  } finally {
+    await link.close();
+    deleteCredentialProfile(profile.id);
+    await endpoint.close();
+  }
+});

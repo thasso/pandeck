@@ -13,9 +13,16 @@
  */
 import {
   UNKNOWN_ACCOUNT,
-  type ClientAccount,
+  type ClientCompatAccount,
+  type ClientLoginAccount,
+  type CompatSave,
   type IntegrationFailure,
 } from "./clientMethods.ts";
+import {
+  createCompatAccounts,
+  type CompatAccountsDeps,
+  type CompatFillOutcome,
+} from "./compatAccounts.ts";
 import {
   ENROLLMENT_CODE_TTL_MS,
   EnrollmentLimitError,
@@ -35,6 +42,8 @@ import {
 } from "./logins.ts";
 import {
   isLoginProfile,
+  type EndpointProfile,
+  type GatewayProfile,
   type LoginProfile,
   type ProfileRegistry,
 } from "./profiles.ts";
@@ -64,8 +73,11 @@ import type {
   VaultPort,
 } from "./vaultPort.ts";
 
-/** An account of a user, as logins and tests create it. */
-export type UserAccountRecord = LoginProfile & { userId: string };
+/**
+ * An account of a user, as logins, compatible saves (Task-1610) and tests
+ * create it.
+ */
+export type UserAccountRecord = GatewayProfile & { userId: string };
 
 /** A refused user operation: a fixed code, never request or upstream text. */
 export class UserOperationRefusal extends Error {
@@ -384,6 +396,8 @@ interface UserOperationsDeps {
   putAccount(account: UserAccountRecord): void;
   /** Removes an account, revokes its leases and tells its clients. */
   removeAccount(profileId: string): void;
+  /** The forwarding pairs, for edge-owned compatible accounts (Task-1610). */
+  compat: CompatAccountsDeps["compat"];
   /** A login event for a client actor's connections. */
   send(
     actor: LoginActor,
@@ -398,10 +412,19 @@ interface UserOperationsDeps {
 
 export interface UserOperations {
   /** The user's Claude and Codex accounts. */
-  accounts(userId: string): ClientAccount[];
+  accounts(userId: string): ClientLoginAccount[];
+  /** The user's edge-owned OpenAI-compatible accounts (Task-1610). */
+  compatAccounts(userId: string): ClientCompatAccount[];
+  /** The user's own edge-owned compatible account, else undefined. */
+  ownedCompat(userId: string, accountId: string): EndpointProfile | undefined;
+  /** Creates or edits a compatible account (`compatAccounts.ts`). */
+  saveCompat(userId: string, input: CompatSave): Promise<string>;
+  /** Fills a compatible account's forwarding pair, fenced. */
+  fillCompat(profileId: string): Promise<CompatFillOutcome>;
   /**
    * Removes the user's account: its login, profile, ownership and leases,
-   * and a token file the vault made for it.
+   * and a token file the vault made for it; for a compatible account its
+   * pair at once and its key in the user's compatible lane.
    */
   removeAccount(userId: string, accountId: string): void;
   startLogin(
@@ -587,6 +610,16 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     ...(deps.successorWaitMs !== undefined
       ? { successorWaitMs: deps.successorWaitMs }
       : {}),
+  });
+
+  const compatAccounts = createCompatAccounts({
+    vault: deps.vault,
+    profiles,
+    ownerOf: deps.ownerOf,
+    accountsOf: deps.accountsOf,
+    putAccount: (userId, profile) => deps.putAccount({ ...profile, userId }),
+    compat: deps.compat,
+    log: deps.log,
   });
 
   /** The user's login account by id, or the unknown-account refusal. */
@@ -797,7 +830,7 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     accounts(userId) {
       const needing = new Set(deps.needsLogin());
       for (const id of logins.pendingAccounts()) needing.add(id);
-      return deps.accountsOf(userId).flatMap((id): ClientAccount[] => {
+      return deps.accountsOf(userId).flatMap((id): ClientLoginAccount[] => {
         const profile = profiles.get(id);
         return profile && isLoginProfile(profile)
           ? [
@@ -812,7 +845,17 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
           : [];
       });
     },
+    compatAccounts: (userId) => compatAccounts.list(userId),
+    ownedCompat: (userId, accountId) => compatAccounts.owned(userId, accountId),
+    saveCompat: (userId, input) => compatAccounts.save(userId, input),
+    fillCompat: (profileId) => compatAccounts.fill(profileId),
     removeAccount(userId, accountId) {
+      // Removal dominates a save in flight: it runs now, outside the lane.
+      if (compatAccounts.owned(userId, accountId)) {
+        deps.removeAccount(accountId);
+        compatAccounts.removed(userId, accountId);
+        return;
+      }
       const profile = ownedAccount(userId, accountId);
       logins.forget(profile.id);
       deps.removeAccount(profile.id);

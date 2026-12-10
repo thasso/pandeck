@@ -1197,8 +1197,9 @@ ships in phase 2, on the server's host. Its same-host form:
   `/chatgpt` for Codex responses, `/compat` for each OpenAI-compatible account's
   chat completions. A prefix allows only the exact method and path its engine
   sends, with no path normalisation; `/compat` allows only
-  `POST <base path>/chat/completions`, under the base path the server pushed for
-  the lease's account. A server lease also reaches `/anthropic`'s
+  `POST <base path>/chat/completions`, under the base path of the lease's
+  account, and for a server lease also `GET <base path>/models` (model
+  discovery, Task-1610). A server lease also reaches `/anthropic`'s
   `GET /api/oauth/usage` and `GET /v1/models` (its query forwarded unchanged)
   and `/chatgpt`'s usage routes, which no engine lease does:
   `GET /backend-api/wham/usage`,
@@ -1213,17 +1214,54 @@ ships in phase 2, on the server's host. Its same-host form:
   profile.
 - Bytes pass through unchanged. The gateway never decodes a compressed body,
   streams SSE as it arrives and lets a client that stops reading hold the
-  upstream back. It replaces only the credential headers, Claude's
-  `Authorization`, Codex's `Authorization` and `ChatGPT-Account-Id`, and a
-  compatible account's `Authorization` (`Bearer` and its pushed key), and strips
-  `Set-Cookie` on the way back. pi talks SSE; the gateway refuses WebSocket
-  upgrades.
+  upstream back. The one exception is a `/compat` error answer (below). It
+  replaces only the credential headers, Claude's `Authorization`, Codex's
+  `Authorization` and `ChatGPT-Account-Id`, and a compatible account's
+  `Authorization` (`Bearer` and its key) and `Accept-Encoding` (always
+  `identity`), and strips `Set-Cookie` on the way back. pi talks SSE; the
+  gateway refuses WebSocket upgrades.
 - `/compat` serves only a live engine or server lease on an OpenAI-compatible
   profile, with that profile's own pushed pair; it refuses a Claude or Codex
   lease, and `/anthropic` and `/chatgpt` refuse a compatible one. It forwards
   over http or https as the pushed base URL says, with the pushed key and never
   a token file. Nothing renews a compatible profile: an upstream 401 on
-  `/compat` passes through unchanged.
+  `/compat` keeps its status.
+- **Edge-owned compatible accounts** (Task-1610, `gateway/compatAccounts.ts`)
+  belong to a client user, created and edited over client 1.8's `compat.save`
+  ("Client mode"). The key is only in the user's one `openai-compatible` vault
+  record,
+  `{kind: "openai-compatible-keys", v: 1, keys: {[accountId]: {origin, apiKey}}}`;
+  the endpoint metadata (base URL, `apiKeyConfigured`, thinking format, models,
+  revision) is on the account's profile in `profiles.json`, so listing never
+  waits on the vault. Server-pushed accounts keep no endpoint fields there. The
+  pair `/compat` forwards with is filled on first use from the profile and the
+  vault: the key only if its recorded origin is still the base URL's, a keyless
+  account with `none`. A locked vault answers the marked 503 `vault-locked`, an
+  unreachable one `vault-unavailable`, a missing key `compat-unset`. A fill
+  captures the pair's generation and the profile's revision before its vault
+  read and publishes only if neither moved, so a fill that raced an edit or a
+  removal never publishes the old key or origin. Every write of a user's record
+  runs in that user's serial lane (at most 4 waiting, then `integration_busy`).
+  A save rechecks synchronously after its vault write that the account is still
+  the user's, at the revision it read, and within the limit. Removal dominates:
+  it drops the profile, leases and pair at once, outside the lane, so a save
+  already writing cannot bring the account back; the key's cleanup queues behind
+  it, and any later write prunes keys of accounts the user no longer owns.
+- **`/compat` error answers** (Task-1610). A non-2xx `/compat` answer's body is
+  collected, at most 64 KiB (`COMPAT_ERROR_BODY_MAX`) and within 10 s of its
+  headers (`COMPAT_ERROR_BODY_DEADLINE_MS`), and every occurrence of the
+  account's key becomes `[redacted]`; headers holding the key are dropped from
+  any `/compat` answer. A compressed body, a declared or actual body over the
+  cap, a missed deadline or an upstream that dies mid-body ends the upstream
+  (destroyed, never drained) and answers a notice instead: the upstream's status
+  and
+  `{"error":{"message":"The OpenAI-compatible endpoint answered <status>; its body was withheld …","type":"upstream_error","code":null}}`.
+  Neither answer is a gateway refusal (no "Pandeck gateway:"), so a 401 or 429
+  classifies exactly as the upstream's own (`providerErrors.ts`). A client that
+  closes cancels the collect. A keyless account's `none` is never scrubbed. This
+  guards only against an endpoint echoing the literal key back to the client
+  host in an error; it does not catch a key in a 2xx body or in a transformed
+  form, and the endpoint itself holds the key.
 - A refusal the gateway answers itself (an unknown or revoked lease, a route the
   lease does not cover, a profile that needs a new login, an unreadable
   credential, an unreachable upstream, a `/compat` request while its account has
@@ -1830,10 +1868,11 @@ path above.
   5 s; each request's body must be complete within 300 s of its headers, by its
   own timer. A request is open from its headers until its response ends, so
   pipelined requests keep the connection out of awaiting. Nothing bounds a
-  response: a long, quiet model stream is never cut. Every expiry closes the
-  connection. The source table holds at most 4,096 addresses and refuses new
-  sources until entries expire if full. A lease names its client and is spent
-  only on that client's connection; the loopback listener refuses client leases.
+  response, a long, quiet model stream is never cut, except a `/compat` error
+  answer's bounded collect ("Credentials"). Every expiry closes the connection.
+  The source table holds at most 4,096 addresses and refuses new sources until
+  entries expire if full. A lease names its client and is spent only on that
+  client's connection; the loopback listener refuses client leases.
 - **Enrollment.** `gateway/adminMain.ts` adds users, prints a one-time code (15
   minutes, kept hashed) and lists, revokes clients and prints the CA. The client
   sends the code and its EC P-256 public key to `POST /enroll` and gets a
@@ -2021,13 +2060,31 @@ path above.
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
-  its `credential: "pat"`, Task-1566, 1.8 `forgejo.api`, Task-1607, and a peer
-  of any 1.x connects), on the worker protocol's framing: `client.hello`,
-  `accounts.list` and the gateway's `accounts.changed`, `leases.grant`,
-  `leases.client` (the server's own requests, one lease per account and client),
-  `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
-  calling client's leases and its user's accounts only; `accounts.remove`; and
-  the login API below.
+  its `credential: "pat"`, Task-1566, 1.8 `forgejo.api`, Task-1607, 1.8
+  `compat.save` and compatible accounts, Task-1610, and a peer of any 1.x
+  connects), on the worker protocol's framing: `client.hello`, `accounts.list`
+  and the gateway's `accounts.changed`, `leases.grant`, `leases.client` (the
+  server's own requests, one lease per account and client), `leases.bindSession`,
+  `leases.revoke` and `leases.reconcileWorker`, all on the calling client's
+  leases and its user's accounts only; `accounts.remove`; and the login API
+  below.
+- **OpenAI-compatible accounts** (1.8, Task-1610). `accounts.list` and
+  `accounts.changed` carry the user's compatible accounts, with
+  `needsLogin: false` and
+  `endpoint: {baseUrl, apiKeyConfigured, thinkingFormat, models, revision}` and
+  never a key, but only to a peer whose handshake named 1.8 or later.
+  `compat.save {accountId?, name?, baseUrl?, apiKey?, clearApiKey?, thinkingFormat?, models?: {forRevision, list}}`
+  answers `{accountId}`: without `accountId` it creates an account (it needs
+  `name`; at most 16 per user), with one it edits the user's own account. Each
+  save bumps the revision; a changed base URL clears the models, a changed
+  origin drops the key. `models` is taken only for the current revision and an
+  unchanged URL, else `compat_stale`, so a discovery that crossed an edit never
+  overwrites it. Refusals are fixed texts (`COMPAT_FAILURES`: `unknown_account`,
+  `compat_invalid_url`, `compat_invalid_key`, `compat_invalid_models`,
+  `compat_stale`, `limit_reached`, `integration_busy`, `vault_locked`,
+  `vault_unavailable`). `leases.grant` and `leases.client` bind the user's own
+  compatible account, with no token file; `accounts.remove` removes it and its
+  key. Rename and the enable toggle stay unsupported here, as for logins.
 - **Logins** (Task-1385, M11; the edge's `gateway/logins.ts`, the vault's
   `gateway/vaultLogins.ts` behind `VaultPort.login`):
   `logins.start {kind, accountId?, name?}` answers `{loginId, accountId}`; the
@@ -2340,20 +2397,27 @@ path above.
   for its authorization URL, Codex's URL and code as one `device` message, never
   on the account), Cancel sends `logins.cancel`, also while the gateway's start
   has not answered yet (it is latched and forwarded once the login id is known),
-  and delete calls `accounts.remove`. The gateway sends a login's events only
-  over current connections, so a lost connection marks the server's running
-  logins interrupted; after the next connect each is cancelled on the gateway.
-  An `unknown_login` answer, to that cancel or to the user's, means the gateway
-  no longer runs it: the dialog ends with "The gateway connection was
-  interrupted. Start the login again." and the account shows the mirror's state.
-  Otherwise the gateway's own terminal event ends it. Known limit: a start whose
-  answer is lost with the connection can leave the gateway's login running until
-  its 10-minute timeout; a retry from the same client rejoins it (without the
-  device code or output it already sent), a start from elsewhere takes it over,
-  and Cancel ends it. This credential ownership does not move Claude's local
-  runtime/transcript directories: Pandeck's one-time Default transcript import
-  and startup gate still apply before the client link starts
-  (`docs/credential-distribution.md`).
+  and delete calls `accounts.remove`. An OpenAI-compatible account
+  (`remoteCompatAccounts.ts`, gateway client 1.8) is created and edited with
+  `compat.save`; its Test lists models through the relay's
+  `/compat<base path>/models` with a server lease, so the key never reaches the
+  server, and saves them for the revision it read. The mirror holds its endpoint
+  without a key; a revision change counts as an account change, so runtimes
+  register it again. Against an older gateway nothing is sent and the save
+  answers "the gateway does not support OpenAI-compatible accounts yet; update
+  it". The gateway sends a login's events only over current connections, so a
+  lost connection marks the server's running logins interrupted; after the next
+  connect each is cancelled on the gateway. An `unknown_login` answer, to that
+  cancel or to the user's, means the gateway no longer runs it: the dialog ends
+  with "The gateway connection was interrupted. Start the login again." and the
+  account shows the mirror's state. Otherwise the gateway's own terminal event
+  ends it. Known limit: a start whose answer is lost with the connection can
+  leave the gateway's login running until its 10-minute timeout; a retry from
+  the same client rejoins it (without the device code or output it already
+  sent), a start from elsewhere takes it over, and Cancel ends it. This
+  credential ownership does not move Claude's local runtime/transcript
+  directories: Pandeck's one-time Default transcript import and startup gate
+  still apply before the client link starts (`docs/credential-distribution.md`).
 - **Gateway tools** (Task-1398, Slack Task-1455, Confluence Task-1439, GitHub
   Task-1449, Google Task-1575, `remoteTools.ts`,
   `tools/gateway/remoteToolGroup.ts`). On every connect the link calls
@@ -2671,10 +2735,10 @@ path above.
   its own `DATA_DIR`, `ASSISTANT_PORT`, `VITE_SERVER_ORIGIN` and
   `ASSISTANT_GATEWAY_RELAY` is the client.
 - **Known gaps.** No automatic recovery of a crashed registry writer's lock. No
-  OpenAI-compatible accounts and no lease TTL (leases live until revoked,
-  machine leases included). In client mode, no rename, enable toggle or Clear of
-  an unfinished login, and `gateway:dev`'s own vault runs both drivers in its
-  process; a vault process runs them as children ("Remote vault").
+  lease TTL (leases live until revoked, machine leases included). In client
+  mode, no rename, enable toggle or Clear of an unfinished login, and
+  `gateway:dev`'s own vault runs both drivers in its process; a vault process
+  runs them as children ("Remote vault").
 
 #### Standalone harnesses
 
@@ -5674,9 +5738,13 @@ edge reaches it through `gateway/remoteVault.ts`, a `VaultPort` over
 **`gateway-vault/1.6`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and an
 edge whose vault lacks `integrations.connect` (1.1), Slack (1.2), GitHub (1.3)
 or Google (1.5) gets `unavailable` for it, so upgrade the vault first; for a
-vault without `github-pat` (1.4) or `forgejo` (1.6) the edge sends nothing and a
-get answers `absent`). `startGateway`'s `vault` option selects it; without it
-the vault runs in the edge's process, as the server's local gateway does.
+vault without `github-pat` (1.4) or `forgejo` (1.6) the edge sends nothing and
+a get answers `absent`; a vault without `openai-compatible` (1.6) is sent no
+compatible request: a put or clear answers `unavailable`, and before the
+handshake a compatible get answers `unavailable`, never `absent`, so a save
+cannot replace the user's other keys. `startGateway`'s `vault` option selects
+it; without it the vault runs in the edge's process, as the server's local
+gateway does.
 
 - **Link.** Worker-protocol framing over mutual TLS. Each side has its own key
   and self-signed certificate and trusts exactly the other's, inside its dates,
@@ -5698,15 +5766,16 @@ the vault runs in the edge's process, as the server's local gateway does.
   `logins.start`, `logins.input`, `logins.cancel`, and `integrations.put`,
   `integrations.get` and `integrations.clear` (a user's integration credential
   under `integration` `atlassian` or, 1.2, `slack` or, 1.3, `github` or, 1.4,
-  `github-pat` or, 1.5, `google` or, 1.6, `forgejo`, at most 16 KiB; an API
-  token or personal access token record stays opaque, an OAuth record answers
-  its access view or `rejected`; a put for `slack`, `github` or `google` is
-  refused, since only a connect writes those records, and a `github-pat` or
-  `forgejo` put on a vault that does not seal is `vault_unsealed`),
-  `github.token` (1.3, `{userId, owner, repo}` and nothing else, answering a
-  read installation token, `denied`, `absent`, `rejected`, `locked` or
-  `unavailable`), and `integrations.connect` (1.1, `slack` 1.2, `github` 1.3,
-  `google` 1.5:
+  `github-pat` or, 1.5, `google` or, 1.6, `forgejo`, at most 16 KiB, or, 1.6,
+  `openai-compatible`, at most 192 KiB (`MAX_COMPAT_CREDENTIAL`), put, get and
+  clear only; an API token, personal access token or compatible-keys record
+  stays opaque, an OAuth record answers its access view or `rejected`; a put
+  for `slack`, `github` or `google` is refused, since only a connect writes
+  those records, and a `github-pat` or `forgejo` put on a vault that does not
+  seal is `vault_unsealed`), `github.token` (1.3, `{userId, owner, repo}` and
+  nothing else, answering a read installation token, `denied`, `absent`,
+  `rejected`, `locked` or `unavailable`), and `integrations.connect` (1.1,
+  `slack` 1.2, `github` 1.3, `google` 1.5:
   `{userId, integration, code, redirectUri, site?, team?, subject?}`, the code
   at most 8,192 characters, the redirect at most 2,048 and an `https:` URL,
   `site` only with `atlassian`, `team` (a Slack team id) only with `slack` and
@@ -5798,11 +5867,13 @@ the vault runs in the edge's process, as the server's local gateway does.
 #### Sealed store
 
 With recipients in `<stateDir>/vault-recipients.json` the vault process keeps
-credentials on disk only as ciphertext (Task-1395, `gateway/sealedStore.ts`). A
-vault without recipients, and every in-process vault, behaves as above. A
-recipients file that is present but invalid (unreadable, another version, empty,
-any bad entry or key id), or `sealed/` without one, stops the vault at start: it
-never falls back to plaintext on disk.
+credentials on disk only as ciphertext (Task-1395, `gateway/sealedStore.ts`),
+the `openai-compatible` keys record included. A vault without recipients, and
+every in-process vault, behaves as above: that record, like every integration
+record there, is a 0600 `accounts/int-<hash>/integration.json`, as unsealed as a
+token file (Task-1610). A recipients file that is present but invalid
+(unreadable, another version, empty, any bad entry or key id), or `sealed/`
+without one, stops the vault at start: it never falls back to plaintext on disk.
 
 - **Records.** `pandeck-sealed/1` (`gateway/sealedRecord.ts`), one per token
   file at `<stateDir>/sealed/<accountId>/<file>.sealed`, 0600, and one per

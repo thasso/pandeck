@@ -29,6 +29,7 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -95,6 +96,7 @@ import {
   GATEWAY_VAULT_PROTOCOL,
   GATEWAY_VAULT_VERSION,
   INTEGRATION_FILE,
+  MAX_COMPAT_CREDENTIAL,
   MAX_INTEGRATION_CREDENTIAL,
   VAULT_INVALID_PARAMS,
   VAULT_LIMITS,
@@ -2577,5 +2579,198 @@ test("without a link the edge cannot tell the vault's version: github-pat answer
       ok: false,
       unavailable: true,
     },
+  );
+});
+
+// --- openai-compatible (gateway-vault/1.6, Task-1610 V4) -------------------
+
+const COMPAT_DIR_ID = integrationDirId("u1", "openai-compatible");
+const COMPAT_KEY = "sk-SENTINEL-vault-0123456789";
+const compatRecord = (pad = 0): string =>
+  JSON.stringify({
+    kind: "openai-compatible-keys",
+    v: 1,
+    keys: {
+      "openai-compatible-0123456789ab": {
+        origin: "https://llm.example.test",
+        apiKey: COMPAT_KEY,
+      },
+    },
+    ...(pad > 0 ? { pad: "p".repeat(pad) } : {}),
+  });
+
+test("openai-compatible over the link: sealed on a vault with recipients; put, get and clear verbatim; its own larger bound", async () => {
+  const { dir } = sealingDir();
+  const v = await vault(dir);
+  const remote = await link(v.port);
+  await unlock(v.control);
+  assert.deepEqual(await remote.integrationGet("u1", "openai-compatible"), {
+    ok: false,
+    absent: true,
+  });
+  // Larger than any other record may be, within its own bound.
+  const big = compatRecord(MAX_INTEGRATION_CREDENTIAL * 4);
+  assert.ok(big.length > MAX_INTEGRATION_CREDENTIAL);
+  assert.ok(big.length <= MAX_COMPAT_CREDENTIAL);
+  assert.deepEqual(
+    await remote.integrationPut("u1", "openai-compatible", big),
+    {
+      ok: true,
+    },
+  );
+  const sealed = join(
+    dir,
+    "sealed",
+    COMPAT_DIR_ID,
+    `${INTEGRATION_FILE}.sealed`,
+  );
+  assert.ok(existsSync(sealed));
+  assert.ok(!readFileSync(sealed, "utf8").includes(COMPAT_KEY));
+  assert.deepEqual(await remote.integrationGet("u1", "openai-compatible"), {
+    ok: true,
+    credential: big,
+  });
+  assert.deepEqual(await remote.integrationClear("u1", "openai-compatible"), {
+    ok: true,
+  });
+  assert.equal(existsSync(sealed), false);
+  assert.equal(
+    existsSync(join(dir, "accounts", COMPAT_DIR_ID, INTEGRATION_FILE)),
+    false,
+  );
+  for (const line of v.lines) assert.ok(!line.includes(COMPAT_KEY), line);
+
+  // On the wire: over its bound, empty, OAuth-shaped or a connect: refused.
+  const raw = await rawLink(v.port);
+  const before = accountsSnapshot(dir);
+  for (const [method, body] of [
+    [
+      VAULT_METHODS.integrationPut,
+      {
+        userId: "u1",
+        integration: "openai-compatible",
+        credential: "x".repeat(MAX_COMPAT_CREDENTIAL + 1),
+      },
+    ],
+    [
+      VAULT_METHODS.integrationPut,
+      { userId: "u1", integration: "openai-compatible", credential: "" },
+    ],
+    [
+      VAULT_METHODS.integrationPut,
+      {
+        userId: "u1",
+        integration: "openai-compatible",
+        credential: JSON.stringify({ kind: "atlassian-oauth", v: 1 }),
+      },
+    ],
+    [
+      VAULT_METHODS.integrationConnect,
+      {
+        userId: "u1",
+        integration: "openai-compatible",
+        code: FAKE_CODE,
+        redirectUri: FAKE_REDIRECT,
+      },
+    ],
+    // Every other record keeps its 16 KiB bound.
+    [
+      VAULT_METHODS.integrationPut,
+      {
+        userId: "u1",
+        integration: "atlassian",
+        credential: "x".repeat(MAX_INTEGRATION_CREDENTIAL + 1),
+      },
+    ],
+  ] as const)
+    assert.equal(
+      await raw(method, body),
+      "refused",
+      JSON.stringify(body).slice(0, 80),
+    );
+  assert.equal(accountsSnapshot(dir), before, "nothing written");
+});
+
+test("openai-compatible on a vault without recipients: a 0600 integration.json (ruling Q2)", async () => {
+  const dir = mkdtempSync(join(root, "vault-plain-compat-"));
+  const v = await vault(dir);
+  const remote = await link(v.port);
+  assert.deepEqual(
+    await remote.integrationPut("u1", "openai-compatible", compatRecord()),
+    { ok: true },
+  );
+  const plaintext = join(dir, "accounts", COMPAT_DIR_ID, INTEGRATION_FILE);
+  assert.equal(readFileSync(plaintext, "utf8"), compatRecord());
+  assert.equal(statSync(plaintext).mode & 0o777, 0o600);
+  // The in-process vault keeps it the same way.
+  const inProcess = createVaultIntegrations({ stateDir: dir });
+  assert.deepEqual(
+    await inProcess.integrationPut("u2", "openai-compatible", compatRecord()),
+    { ok: true },
+  );
+  assert.deepEqual(await inProcess.integrationGet("u2", "openai-compatible"), {
+    ok: true,
+    credential: compatRecord(),
+  });
+  await inProcess.close();
+});
+
+test("a 1.6 edge links to a 1.5 vault: no openai-compatible request is sent; get absent, put and clear unavailable", async () => {
+  const old = await vault12(
+    {
+      version: "gateway-vault/1.5",
+      compatible: GATEWAY_VAULT_PROTOCOL.compatible,
+    },
+    ["atlassian", "slack", "github", "github-pat", "google"],
+  );
+  const remote = await link(old.port);
+  assert.deepEqual(await remote.integrationGet("u1", "openai-compatible"), {
+    ok: false,
+    absent: true,
+  });
+  assert.deepEqual(
+    await remote.integrationPut("u1", "openai-compatible", compatRecord()),
+    { ok: false, unavailable: true },
+  );
+  assert.deepEqual(await remote.integrationClear("u1", "openai-compatible"), {
+    ok: false,
+    unavailable: true,
+  });
+  assert.deepEqual(old.asked, [], "nothing reached the old vault");
+  assert.ok(remote.connected());
+});
+
+test("before the vault link's handshake an openai-compatible get is unavailable, never absent", async () => {
+  const probe = tls.createServer();
+  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const port = (probe.address() as { port: number }).port;
+  await new Promise((done) => probe.close(done));
+  const remote = createRemoteVault(
+    {
+      host: "127.0.0.1",
+      port,
+      tls: {
+        keyPem: edgeId.keyPem,
+        certPem: edgeId.certPem,
+        peerCertPem: vaultId.certPem,
+      },
+    },
+    {
+      profiles: () => [],
+      liveLeases: () => [],
+      report: () => {},
+      log: () => {},
+    },
+  );
+  open.push(remote);
+  assert.equal(remote.connected(), false);
+  // Absent here would let a save replace the user's other keys.
+  assert.deepEqual(await remote.integrationGet("u1", "openai-compatible"), {
+    ok: false,
+    unavailable: true,
+  });
+  assert.deepEqual(
+    await remote.integrationPut("u1", "openai-compatible", compatRecord()),
+    { ok: false, unavailable: true },
   );
 });

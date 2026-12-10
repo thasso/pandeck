@@ -43,6 +43,7 @@ import {
 } from "../test/forcedGc.ts";
 import { WorkerConnection } from "../workerProtocol/connection.ts";
 import { socketEndpoint } from "../workerProtocol/unixSocketTransport.ts";
+import { createCompatUpstream } from "./compatUpstream.ts";
 import {
   CLIENT_METHODS,
   GATEWAY_CLIENT_PROTOCOL,
@@ -158,6 +159,7 @@ async function uploadEdge() {
       stateDir: await mkdtemp(join(DATA_DIR, "client-uploads-")),
       leases: new LeaseTable(),
       profiles: new ProfileRegistry(),
+      compat: createCompatUpstream(),
       needsLogin: () => [],
       forwarder: () => ({
         handleRequest: (_req, res) => res.end(),

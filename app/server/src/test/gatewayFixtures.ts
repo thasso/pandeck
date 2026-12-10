@@ -333,10 +333,11 @@ export async function startFakeUpstreams(
 }
 
 /** A request a fake OpenAI-compatible endpoint received. */
-interface CompatSeen {
+export interface CompatSeen {
   method: string;
   url: string;
   authorization: string | undefined;
+  acceptEncoding?: string | undefined;
 }
 
 export interface FakeCompatEndpoint {
@@ -359,17 +360,37 @@ export async function startFakeCompatEndpoint(
   {
     basePath = "/v1",
     holdChat = false,
-  }: { basePath?: string; holdChat?: boolean } = {},
+    respond,
+  }: {
+    basePath?: string;
+    holdChat?: boolean;
+    /** Answers a request instead of the default, when it returns one. */
+    respond?: (seen: CompatSeen) =>
+      | {
+          status: number;
+          headers?: Record<string, string>;
+          body: Buffer | string;
+        }
+      | undefined;
+  } = {},
 ): Promise<FakeCompatEndpoint> {
   const seen: CompatSeen[] = [];
   const server = http.createServer((req, res) => {
     req.resume();
     req.on("end", () => {
-      seen.push({
+      const entry: CompatSeen = {
         method: req.method ?? "",
         url: req.url ?? "",
         authorization: req.headers.authorization,
-      });
+        acceptEncoding: req.headers["accept-encoding"],
+      };
+      seen.push(entry);
+      const answer = respond?.(entry);
+      if (answer) {
+        res.writeHead(answer.status, answer.headers ?? {});
+        res.end(answer.body);
+        return;
+      }
       if (req.method === "GET" && req.url === `${basePath}/models`) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(

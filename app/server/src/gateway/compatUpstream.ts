@@ -1,9 +1,17 @@
 /**
- * The OpenAI-compatible endpoints the server pushed (`compat.set`), one per
- * compatible profile, held in this process's memory only: never in
- * `stateDir`, a log or a refusal. A new server boot's hello clears them all,
- * and the removal of a profile clears its own; until that profile's next push
- * `/compat` answers 503 for its leases (`docs/workers.md` "Credentials").
+ * The OpenAI-compatible endpoints `/compat` forwards to, one pair (origin and
+ * key) per compatible profile, held in this process's memory only: never in
+ * `stateDir`, a log or a refusal (`docs/workers.md` "Credentials"). A
+ * server-pushed pair arrives by `compat.set`; a new server boot's hello
+ * clears them all, and the removal of a profile clears its own; until that
+ * profile's next push `/compat` answers 503 for its leases. An edge-owned
+ * account's pair (Task-1610) is filled lazily from its profile and the vault
+ * (`compatAccounts.ts`) and published only through `setIf`.
+ *
+ * Each profile has a generation, bumped by `invalidate`, `clear` and
+ * `clearAll`. A fill captures it before its vault read and `setIf` publishes
+ * only while it is unchanged, so a fill that started before an edit or a
+ * removal never publishes the old key or origin afterwards.
  *
  * Each push replaces one immutable target, its origin and key together, so a
  * request that took a target keeps that pairing whatever is pushed meanwhile.
@@ -12,6 +20,9 @@
  */
 import net from "node:net";
 import { openAiCompatibleBaseUrl } from "../../../shared/openAiCompatibleValidation.ts";
+
+/** The key a keyless endpoint is sent, as the server pushes it. */
+export const COMPAT_KEYLESS = "none";
 
 /** Where `/compat` forwards, and with which key: one push, frozen. */
 export interface CompatTarget {
@@ -54,31 +65,70 @@ export interface CompatUpstream {
   retain(kept: (profileId: string) => boolean): void;
   /** The profile's target now; a request keeps the one it took. */
   current(profileId: string): CompatTarget | undefined;
+  /** Drops the profile's pair and bumps its generation. */
+  invalidate(profileId: string): void;
+  /** The profile's generation now, for a fill to capture first. */
+  generation(profileId: string): number;
+  /**
+   * Holds the pair only if the profile's generation is still `generation`;
+   * otherwise holds nothing new and answers false, as for a refused URL.
+   */
+  setIf(
+    profileId: string,
+    generation: number,
+    baseUrl: string,
+    apiKey: string,
+  ): boolean;
 }
 
 /** Nothing here throws or saves: a pair lives and dies in memory. */
 export function createCompatUpstream(): CompatUpstream {
   const targets = new Map<string, CompatTarget>();
+  /** Per profile; one counter for all after `clearAll`, so none repeats. */
+  const generations = new Map<string, number>();
+  let epoch = 0;
+  const generationOf = (profileId: string): number =>
+    generations.get(profileId) ?? epoch;
+  const bump = (profileId: string): void => {
+    generations.set(profileId, generationOf(profileId) + 1);
+  };
+  const set = (profileId: string, baseUrl: string, apiKey: string): boolean => {
+    const url = openAiCompatibleBaseUrl(baseUrl);
+    if (!url) {
+      targets.delete(profileId);
+      return false;
+    }
+    targets.set(profileId, targetOf(url, apiKey));
+    return true;
+  };
   return {
-    set(profileId, baseUrl, apiKey) {
-      const url = openAiCompatibleBaseUrl(baseUrl);
-      if (!url) {
-        targets.delete(profileId);
-        return false;
-      }
-      targets.set(profileId, targetOf(url, apiKey));
-      return true;
-    },
+    set,
     clear(profileId) {
       targets.delete(profileId);
+      bump(profileId);
     },
     clearAll() {
       targets.clear();
+      // Every generation moves past any a fill may hold.
+      let highest = epoch;
+      for (const value of generations.values())
+        highest = Math.max(highest, value);
+      generations.clear();
+      epoch = highest + 1;
     },
     retain(kept) {
       for (const profileId of [...targets.keys()])
         if (!kept(profileId)) targets.delete(profileId);
     },
     current: (profileId) => targets.get(profileId),
+    invalidate(profileId) {
+      targets.delete(profileId);
+      bump(profileId);
+    },
+    generation: generationOf,
+    setIf(profileId, generation, baseUrl, apiKey) {
+      if (generationOf(profileId) !== generation) return false;
+      return set(profileId, baseUrl, apiKey);
+    },
   };
 }

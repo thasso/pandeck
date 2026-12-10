@@ -9,6 +9,7 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, test } from "vitest";
+import { createCompatUpstream } from "./compatUpstream.ts";
 import {
   createGithubCheck,
   createUserOperations,
@@ -114,6 +115,7 @@ const lines: string[] = [];
 function operations(vault: UserOpsVault): UserOperations {
   const ops = createUserOperations({
     vault,
+    compat: createCompatUpstream(),
     atlassianSignIn: false,
     githubPersonalTokens: false,
     // GitHub's operations need no edge tools.

@@ -56,7 +56,7 @@ import { LeaseTable } from "./leases.ts";
 import type { EdgeTools } from "./edgeTools.ts";
 import type { LoginDrivers, VaultPort } from "./vaultPort.ts";
 import type { ProcessProbe } from "./processIdentity.ts";
-import { ProfileRegistry } from "./profiles.ts";
+import { isLoginProfile, ProfileRegistry } from "./profiles.ts";
 import type { RefreshLockOptions } from "./refreshLock.ts";
 import { RENEW_TICK_MS, type CodexRenewPort } from "./renewal.ts";
 import { openGatewayState } from "./state.ts";
@@ -143,6 +143,11 @@ export interface GatewayOptions {
   slackEndpoint?: SlackEndpoint;
   /** Test seam: where the in-process vault reaches GitHub. */
   githubEndpoint?: GithubEndpoint;
+  /**
+   * Test seam: wraps the vault port the edge's operations use, so a test can
+   * hold a vault call (Task-1610 V3). Control keeps the vault itself.
+   */
+  wrapVault?: (vault: VaultPort) => VaultPort;
   /**
    * Test seams for the client listener's git push route (Task-1447): where
    * it reaches github.com (its TLS name unchanged), its bounds, its stamps.
@@ -234,7 +239,12 @@ export async function startGateway(
   };
   if (options.vault)
     remote = createRemoteVault(options.vault, {
-      profiles: () => profiles.ids().map((id) => profiles.get(id)!),
+      // Only logins: the vault keeps no compatible account's metadata.
+      profiles: () =>
+        profiles
+          .ids()
+          .map((id) => profiles.get(id)!)
+          .filter(isLoginProfile),
       liveLeases: () => profiles.ids().filter((id) => leases.hasLiveLease(id)),
       report,
       log,
@@ -273,7 +283,9 @@ export async function startGateway(
           githubEndpoint: options.githubEndpoint,
         },
       });
-  const vault: VaultPort = remote ?? local!;
+  const vault: VaultPort = options.wrapVault
+    ? options.wrapVault(remote ?? local!)
+    : (remote ?? local!);
   const compat = createCompatUpstream();
   // Gateway control 1.4 needs the vault's holds: only an in-process one.
   const control = local
@@ -344,11 +356,13 @@ export async function startGateway(
         requests: requestLog,
         onObservationsCommitted: options.onObservationsCommitted,
         relayDedupIntervals: options.relayDedupIntervals,
-        forwarder: (machine) =>
+        compat,
+        forwarder: (machine, compatFill) =>
           createForwarder({
             ...forwarderDeps,
             clientOf: peerClientId,
             machine,
+            compatFill,
             machinePaths: options.machinePaths,
             observe: (evidence, status, rawHeaders) =>
               machine.pool.observe(evidence, status, rawHeaders),

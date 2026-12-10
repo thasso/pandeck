@@ -567,6 +567,22 @@ payload carries `apiKeyConfigured`, never the key. A new account's id is
   keeping any edit saved meanwhile. A failure is redacted
   (`secretRedaction.ts`), since an endpoint's error body may echo the key.
 
+**In gateway client mode** (Task-1610, `docs/workers.md` "Client mode") the
+gateway owns these accounts: its vault holds the key, its registry the endpoint,
+and this server keeps no `endpoint.json`. Create, the endpoint edit and Test use
+the same routes and forms; the server checks a changed URL and a new key with
+the same rules, then sends the change to the gateway (`remoteCompatAccounts.ts`)
+and answers once its mirror shows it. Test lists the models through the gateway,
+which adds the key, and saves them only for the endpoint it read: if the
+endpoint changed meanwhile the test answers "The endpoint changed during
+discovery. Test again to discover models for the new settings." Delete removes
+the account and its key on the gateway. Rename and the enable switch are not
+available, as for the client's other accounts. A gateway that predates these
+accounts refuses every change with "the gateway does not support
+OpenAI-compatible accounts yet; update it". The gateway replaces the key with
+`[redacted]` in error answers and withholds an error body it cannot check
+("`/compat` error answers" there).
+
 An edit, a discovery or a rename reaches the account's pi runtime before the
 call returns, including the runtime a running session or one-shot already holds:
 its next request sends the new key, sends none once the key is cleared, and a

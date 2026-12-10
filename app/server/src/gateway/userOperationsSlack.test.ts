@@ -8,6 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, test, vi } from "vitest";
+import { createCompatUpstream } from "./compatUpstream.ts";
 import type { EdgeTools } from "./edgeTools.ts";
 import {
   createUserOperations,
@@ -108,6 +109,7 @@ function operations(
 ): UserOperations {
   const ops = createUserOperations({
     vault,
+    compat: createCompatUpstream(),
     atlassianSignIn: false,
     githubPersonalTokens: false,
     integrations: () => tools,

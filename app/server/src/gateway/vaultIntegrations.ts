@@ -35,6 +35,11 @@
  *   without it answers `unsealed` and writes nothing, so the token is never
  *   on disk unsealed. A text claiming an OAuth kind is refused on put and
  *   malformed on get.
+ * - OpenAI-compatible keys (`openai-compatible`, Task-1610): put by the
+ *   edge, kept opaque and answered verbatim, never refreshed or connected.
+ *   A sealing vault seals it (`written`); one without recipients keeps it
+ *   as its 0600 file, like a token file. A text claiming an OAuth kind is
+ *   refused on put and malformed on get.
  * - Google (Task-1573): `{kind: "google-oauth", v: 1, subject, email,
  *   refreshToken, scope}`, access view `{kind, subject, email, scope,
  *   accessToken, expiresAt}`. A connect exchanges the code, reads userinfo
@@ -238,10 +243,19 @@ const PROVIDERS: Record<
  * The token-only integrations (`github-pat` Task-1566, `forgejo` Task-1607):
  * no OAuth record, no refresh, and kept only by a sealing vault.
  */
+/**
+ * The token-only integrations (`github-pat` Task-1566, `forgejo` Task-1607):
+ * no OAuth record, no refresh, and kept only by a sealing vault.
+ */
 const TOKEN_ONLY: ReadonlySet<Integration> = new Set(["github-pat", "forgejo"]);
 const isTokenOnly = (
   integration: Integration,
 ): integration is "github-pat" | "forgejo" => TOKEN_ONLY.has(integration);
+/**
+ * A user's OpenAI-compatible keys (Task-1610): no OAuth record, no refresh;
+ * sealed by a sealing vault, else a 0600 file like a token file.
+ */
+const OPENAI_COMPATIBLE = "openai-compatible";
 
 /** The in-memory half of an OAuth record. */
 interface AccessView {
@@ -375,7 +389,7 @@ function oauthRecordOf(
   text: string,
   integration: Integration,
 ): OAuthRecord | "malformed" | undefined {
-  if (isTokenOnly(integration))
+  if (isTokenOnly(integration) || integration === OPENAI_COMPATIBLE)
     return claimsOAuth(text) ? "malformed" : undefined;
   const provider = PROVIDERS[integration];
   const fields = fieldsOf(text);
@@ -1120,7 +1134,12 @@ export function createVaultIntegrations(
         // PD10: a token-only record is never on disk unsealed.
         if (!options.written)
           return Promise.resolve({ ok: false, unsealed: true } as const);
-      } else if (!PROVIDERS[integration].tokenRecords)
+      } else if (
+        // Compatible keys (ruling Q2): sealed with recipients, else 0600
+        // like a token file.
+        integration !== OPENAI_COMPATIBLE &&
+        !PROVIDERS[integration].tokenRecords
+      )
         return Promise.resolve(UNAVAILABLE);
       if (claimsOAuth(credential)) return Promise.resolve(UNAVAILABLE);
       const { dirId, dir, file } = locate(userId, integration);

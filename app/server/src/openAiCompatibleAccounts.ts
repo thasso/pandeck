@@ -8,6 +8,10 @@
  * The key never leaves the server: summaries carry `apiKeyConfigured`, a
  * discovery failure is redacted, and the key stays with the origin it was
  * entered for (`urlOrigin.ts`).
+ *
+ * In client mode the gateway owns the account (Task-1610, `docs/workers.md`
+ * "Client mode"): the endpoint is the mirrored one, without a key, and no
+ * `endpoint.json` is read or written here.
  */
 import {
   applyPatch,
@@ -61,10 +65,46 @@ function endpointFile(profileId: string) {
   );
 }
 
-/** The stored endpoint, normalized; an empty one when the file is absent. */
+/** An endpoint as a client-mode gateway lists it: never a key. */
+export interface MirroredOpenAiCompatibleEndpoint extends OpenAiCompatibleEndpointSummary {
+  /** The gateway's save counter; discovery names the one it read. */
+  revision: number;
+}
+
+let mirroredEndpoint:
+  ((profileId: string) => MirroredOpenAiCompatibleEndpoint) | undefined;
+
+/**
+ * Client mode's endpoint source (`credentialProfiles.ts` mirror), or
+ * `undefined` to read the account's own file again.
+ */
+export function mirrorOpenAiCompatibleEndpoints(
+  read: ((profileId: string) => MirroredOpenAiCompatibleEndpoint) | undefined,
+): void {
+  mirroredEndpoint = read;
+}
+
+/** Client mode only: the gateway's endpoint for this account. */
+export function mirroredOpenAiCompatibleEndpoint(
+  profileId: string,
+): MirroredOpenAiCompatibleEndpoint | undefined {
+  return mirroredEndpoint?.(profileId);
+}
+
+/**
+ * The stored endpoint, normalized; an empty one when the file is absent. In
+ * client mode the mirrored one, keyless.
+ */
 export function readOpenAiCompatibleEndpoint(
   profileId: string,
 ): OpenAiCompatibleEndpoint {
+  const mirrored = mirroredEndpoint?.(profileId);
+  if (mirrored)
+    return normalizeOpenAiCompatibleEndpoint({
+      baseUrl: mirrored.baseUrl,
+      thinkingFormat: mirrored.thinkingFormat,
+      models: mirrored.models,
+    });
   return endpointFile(profileId).read((parsed: unknown) =>
     normalizeOpenAiCompatibleEndpoint(parsed),
   );
@@ -74,6 +114,8 @@ export function writeOpenAiCompatibleEndpoint(
   profileId: string,
   endpoint: OpenAiCompatibleEndpoint,
 ): void {
+  if (mirroredEndpoint)
+    throw new Error("The gateway holds this account's endpoint.");
   endpointFile(profileId).write(normalizeOpenAiCompatibleEndpoint(endpoint));
 }
 
@@ -368,6 +410,40 @@ export async function testOpenAiCompatibleEndpoint(
         : `Discovered ${next.models.length} models.`,
     models: next.models,
   };
+}
+
+/**
+ * Client mode's discovery (Task-1610 D7): the endpoint's `/models` through
+ * the gateway's `/compat` relay at the base URL's path, with a server lease
+ * as the key. The relay scrubs the key from an error body; the lease token
+ * is cut here. Models come back normalized for `thinkingFormat`.
+ */
+export async function discoverOpenAiCompatibleModelsVia(
+  access: { baseUrl: string; leaseToken: string },
+  baseUrl: string,
+  thinkingFormat: OpenAiCompatibleThinkingFormat,
+  signal?: AbortSignal,
+): Promise<OpenAiCompatibleModelInfo[]> {
+  const basePath = new URL(baseUrl).pathname.replace(/\/+$/, "");
+  try {
+    const models = await discoverModels(
+      `${access.baseUrl}/compat${basePath}`,
+      access.leaseToken,
+      signal,
+    );
+    return normalizeOpenAiCompatibleEndpoint({
+      baseUrl,
+      thinkingFormat,
+      models,
+    }).models;
+  } catch (err) {
+    throw new Error(
+      redactCredentials(errorText(err), {
+        apiKey: access.leaseToken,
+        baseUrl,
+      }),
+    );
+  }
 }
 
 /**

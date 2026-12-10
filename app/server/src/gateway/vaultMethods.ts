@@ -21,8 +21,10 @@
  *   `VAULT_LOCKED`; `integrations.get {userId, integration}` answers
  *   `{record}`, an `IntegrationRecord`. `integration` is `atlassian`, (1.2)
  *   `slack`, (1.3) `github`, (1.4, Task-1566) `github-pat`, (1.5,
- *   Task-1573) `google` or (1.6, Task-1607) `forgejo`. A put credential is opaque JSON, at most
- *   `MAX_INTEGRATION_CREDENTIAL` characters (Task-1397); a put for `slack`,
+ *   Task-1573) `google`, (1.6, Task-1607) `forgejo` or (1.6, Task-1610)
+ *   `openai-compatible`. A put credential is opaque JSON, at most
+ *   `MAX_INTEGRATION_CREDENTIAL` characters (Task-1397), `MAX_COMPAT_CREDENTIAL`
+ *   for `openai-compatible`; a put for `slack`,
  *   `github` or `google` is refused as invalid, since only a connect writes those
  *   records. For an OAuth record the vault answers the access view instead,
  *   or `rejected` once the provider refused its refresh (Task-1411,
@@ -38,6 +40,12 @@
  *   edge's configured instance, kept exactly like `github-pat`: put by the
  *   edge, answered verbatim, only by a sealing vault, never connected. An
  *   edge never sends `forgejo` to a vault before 1.6.
+ * - (1.6) An `openai-compatible` record holds one user's OpenAI-compatible
+ *   keys (`compatAccounts.ts`), put by the edge and answered verbatim. A
+ *   vault with recipients seals it like any record; one without keeps it as
+ *   a 0600 file, like a token file. It has no connect or refresh, and a put
+ *   of a text claiming an OAuth kind is refused. An edge never sends it to a
+ *   vault that answered an older version.
  * - `integrations.connect {userId, integration, code, redirectUri, site?,
  *   team?, subject?}` (1.1; `slack` and `team` 1.2, `github` 1.3, `google`
  *   and `subject` 1.5) answers `{connect}`, an `IntegrationConnect` of that
@@ -183,6 +191,13 @@ export const VAULT_UNSEALED = "vault_unsealed";
 /** The file a user's integration credential lives in, in its directory. */
 export const INTEGRATION_FILE = "integration.json";
 export const MAX_INTEGRATION_CREDENTIAL = 16_384;
+/**
+ * An `openai-compatible` record's bound (1.6): sixteen keys of 8192
+ * characters with their origins, well under `VAULT_LIMITS`' message bound.
+ */
+export const MAX_COMPAT_CREDENTIAL = 192 * 1024;
+/** The minor that adds the `openai-compatible` record (Task-1610). */
+export const COMPAT_RECORD_MINOR = 6;
 const INTEGRATIONS: ReadonlySet<unknown> = new Set([
   "atlassian",
   "slack",
@@ -190,13 +205,20 @@ const INTEGRATIONS: ReadonlySet<unknown> = new Set([
   "github-pat",
   "google",
   "forgejo",
+  "openai-compatible",
 ]);
 
 /** Whether the vault keeps credentials of this integration. */
 export function isIntegration(
   value: unknown,
 ): value is
-  "atlassian" | "slack" | "github" | "github-pat" | "google" | "forgejo" {
+  | "atlassian"
+  | "slack"
+  | "github"
+  | "github-pat"
+  | "google"
+  | "forgejo"
+  | "openai-compatible" {
   return INTEGRATIONS.has(value);
 }
 

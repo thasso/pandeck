@@ -172,6 +172,24 @@
  *   fixed text, or `invalid_params`; a Forgejo status, 401 included, is an
  *   answer, never a refusal.
  *
+ * OpenAI-compatible accounts (1.8, Task-1610), held by the gateway: the key
+ * in the vault, the endpoint metadata on the profile (`compatEndpoint.ts`).
+ *
+ * - `accounts.list` and `accounts.changed` also carry the user's compatible
+ *   accounts, `{id, provider: "openai-compatible", name, enabled,
+ *   needsLogin: false, endpoint: {baseUrl, apiKeyConfigured, thinkingFormat,
+ *   models, revision}}`, but only to a peer whose handshake named 1.8 or
+ *   later; never a key.
+ * - `compat.save {accountId?, name?, baseUrl?, apiKey?, clearApiKey?,
+ *   thinkingFormat?, models?: {forRevision, list}}`, exactly these keys,
+ *   answers `{accountId}`. Without `accountId` it creates an account and
+ *   needs `name`; with one it edits the user's own account and takes no
+ *   `name`. `models` is accepted only for the account's current revision,
+ *   else `compat_stale`. A failure is one of `COMPAT_FAILURES` with its fixed
+ *   text, or `invalid_params`.
+ * - `leases.grant` and `leases.client` also take the user's own compatible
+ *   account, bound with no token file; `accounts.remove` removes one.
+ *
  * Gateway → client: `accounts.changed {accounts}`, the full list after any
  * change, and `logins.event {loginId, accountId, event}`, each answered `{}`.
  */
@@ -181,6 +199,14 @@ import {
   WorkerMethodError,
   type ConnectionProtocol,
 } from "../workerProtocol/connection.ts";
+import type { OpenAiCompatibleThinkingFormat } from "../../../shared/openAiCompatibleValidation.ts";
+import {
+  isThinkingFormat,
+  parseCompatEndpoint,
+  parseCompatModels,
+  type CompatEndpoint,
+  type CompatModel,
+} from "./compatEndpoint.ts";
 import type { LeaseProvider } from "./leases.ts";
 import type { LoginEvent, LoginStart } from "./logins.ts";
 import { isLeaseProvider, isProfileId } from "./profiles.ts";
@@ -200,7 +226,8 @@ import type {
  * P7a) file answers, 1.3 (Task-1441 P8a) the upload methods and fields, 1.4
  * (Task-1446) adds `git.credential`, 1.5 (Task-1447) adds `git.pushTicket`,
  * 1.6 (Task-1448) adds `github.api`, 1.7 (Task-1566) its `credential:
- * "pat"`, 1.8 (Task-1607) `forgejo.api`; every 1.x peer still connects.
+ * "pat"`, 1.8 (Task-1607) `forgejo.api`, 1.8 (Task-1610) OpenAI-compatible
+ * accounts and `compat.save`; every 1.x peer still connects.
  */
 export const GATEWAY_CLIENT_VERSION = "gateway-client/1.8";
 
@@ -221,6 +248,9 @@ export const GITHUB_API_PAT_MINOR = 7;
 
 /** The minor that adds `forgejo.api` (Task-1607): Pandeck sends it to no older edge. */
 export const FORGEJO_API_MINOR = 8;
+
+/** The minor that adds OpenAI-compatible accounts (Task-1610). */
+export const COMPAT_ACCOUNTS_MINOR = 8;
 
 export const GATEWAY_CLIENT_PROTOCOL: ConnectionProtocol = {
   version: GATEWAY_CLIENT_VERSION,
@@ -253,6 +283,7 @@ export const CLIENT_METHODS = {
   gitPushTicket: "git.pushTicket",
   githubApi: "github.api",
   forgejoApi: "forgejo.api",
+  compatSave: "compat.save",
   /** Gateway → client. */
   accountsChanged: "accounts.changed",
   loginEvent: "logins.event",
@@ -376,6 +407,41 @@ export function forgejoApiFailure(code: ForgejoApiFailure): never {
   throw new WorkerMethodError(code, FORGEJO_API_FAILURES[code]);
 }
 
+/**
+ * `compat.save`'s failures (1.8, Task-1610), each with one fixed text that
+ * names no URL, key or upstream text.
+ */
+export const COMPAT_FAILURES = {
+  unknown_account: "The gateway holds no such account for this user.",
+  compat_invalid_url:
+    "Base URL must be an http or https URL without userinfo, a query or a fragment.",
+  compat_invalid_key:
+    "API key must contain 1 to 8192 visible ASCII characters (0x21 to 0x7e), without spaces or control characters.",
+  compat_invalid_models:
+    "The gateway cannot keep these models: too many, or one is malformed.",
+  compat_stale:
+    "The endpoint changed during discovery. Test again to discover models for the new settings.",
+  limit_reached:
+    "The gateway keeps at most 16 OpenAI-compatible accounts per user.",
+  integration_busy:
+    "Another change to your OpenAI-compatible accounts is still running. Try again.",
+  vault_locked: "The vault is locked.",
+  vault_unavailable: "The gateway's vault did not answer; try again.",
+} as const;
+export type CompatFailure = keyof typeof COMPAT_FAILURES;
+
+export function isCompatFailure(code: string): code is CompatFailure {
+  return Object.hasOwn(COMPAT_FAILURES, code);
+}
+
+export function compatError(code: CompatFailure): WorkerMethodError {
+  return new WorkerMethodError(code, COMPAT_FAILURES[code]);
+}
+
+export function compatFailure(code: CompatFailure): never {
+  throw compatError(code);
+}
+
 /** Why a status answer is not connected. */
 type IntegrationProblem =
   | "vault_locked"
@@ -410,12 +476,36 @@ export interface IntegrationStatus {
   problem?: IntegrationProblem;
 }
 
-export interface ClientAccount {
+/** A login account: Claude or Codex. */
+export interface ClientLoginAccount {
   id: string;
   provider: LeaseProvider;
   name: string;
   enabled: boolean;
   needsLogin: boolean;
+}
+
+/** An OpenAI-compatible account (1.8): its endpoint metadata, never a key. */
+export interface ClientCompatAccount {
+  id: string;
+  provider: "openai-compatible";
+  name: string;
+  enabled: boolean;
+  needsLogin: false;
+  endpoint: CompatEndpoint;
+}
+
+export type ClientAccount = ClientLoginAccount | ClientCompatAccount;
+
+/** `compat.save`'s request, as the edge decodes it. */
+export interface CompatSave {
+  accountId?: string;
+  name?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  thinkingFormat?: OpenAiCompatibleThinkingFormat;
+  models?: { forRevision: number; list: CompatModel[] };
 }
 
 export interface ClientIdentity {
@@ -458,19 +548,38 @@ export function decodeClientIdentity(payload: Payload): ClientIdentity {
   return { clientId: answer.clientId, userId: answer.userId };
 }
 
+/**
+ * An account list. A compatible entry needs its endpoint metadata, and no
+ * entry may carry an `apiKey` member.
+ */
 export function decodeAccounts(payload: Payload): ClientAccount[] {
   const accounts = record(payload.json)?.accounts;
   if (!Array.isArray(accounts)) malformed("account list");
-  return accounts.map((value: unknown) => {
+  return accounts.map((value: unknown): ClientAccount => {
     const a = record(value);
     if (
       !a ||
+      Object.hasOwn(a, "apiKey") ||
       !isProfileId(a.id) ||
-      !isLeaseProvider(a.provider) ||
       typeof a.name !== "string" ||
       typeof a.enabled !== "boolean" ||
       typeof a.needsLogin !== "boolean"
     )
+      malformed("account list");
+    if (a.provider === "openai-compatible") {
+      const endpoint =
+        a.endpoint === undefined ? undefined : parseCompatEndpoint(a.endpoint);
+      if (!endpoint || a.needsLogin) malformed("account list");
+      return {
+        id: a.id,
+        provider: a.provider,
+        name: a.name,
+        enabled: a.enabled,
+        needsLogin: false,
+        endpoint,
+      };
+    }
+    if (!isLeaseProvider(a.provider) || a.endpoint !== undefined)
       malformed("account list");
     return {
       id: a.id,
@@ -480,6 +589,79 @@ export function decodeAccounts(payload: Payload): ClientAccount[] {
       needsLogin: a.needsLogin,
     };
   });
+}
+
+const COMPAT_SAVE_KEYS = new Set([
+  "accountId",
+  "name",
+  "baseUrl",
+  "apiKey",
+  "clearApiKey",
+  "thinkingFormat",
+  "models",
+]);
+const MAX_COMPAT_FIELD_CHARS = 8192;
+
+/**
+ * `compat.save`'s request: only its own keys, each typed and bounded; the
+ * edit rules themselves are the edge's (`compatAccounts.ts`).
+ */
+export function decodeCompatSave(payload: Payload): CompatSave {
+  const body = record(payload.json);
+  if (!body || Object.keys(body).some((key) => !COMPAT_SAVE_KEYS.has(key)))
+    invalid("compat.save request");
+  const { accountId, name, baseUrl, apiKey, clearApiKey, thinkingFormat } =
+    body;
+  const text = (value: unknown): value is string =>
+    typeof value === "string" && value.length <= MAX_COMPAT_FIELD_CHARS;
+  if (accountId !== undefined && !isProfileId(accountId)) invalid("account id");
+  if (
+    name !== undefined &&
+    (typeof name !== "string" || name.trim().length === 0 || name.length > 200)
+  )
+    invalid("account name");
+  // A create names the account; an edit cannot rename it.
+  if ((accountId === undefined) === (name === undefined))
+    invalid("compat.save request");
+  if (baseUrl !== undefined && !text(baseUrl)) invalid("base URL");
+  if (apiKey !== undefined && !text(apiKey)) invalid("API key");
+  if (clearApiKey !== undefined && typeof clearApiKey !== "boolean")
+    invalid("clearApiKey");
+  if (thinkingFormat !== undefined && !isThinkingFormat(thinkingFormat))
+    invalid("thinking format");
+  let models: CompatSave["models"];
+  if (body.models !== undefined) {
+    const m = record(body.models);
+    if (
+      !m ||
+      Object.keys(m).length !== 2 ||
+      typeof m.forRevision !== "number" ||
+      !Number.isSafeInteger(m.forRevision) ||
+      m.forRevision < 0 ||
+      !Array.isArray(m.list)
+    )
+      invalid("models");
+    if (accountId === undefined) invalid("models");
+    const list = parseCompatModels(m.list);
+    if (!list) compatFailure("compat_invalid_models");
+    models = { forRevision: m.forRevision, list };
+  }
+  return {
+    ...(accountId !== undefined ? { accountId } : {}),
+    ...(name !== undefined ? { name: name as string } : {}),
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+    ...(apiKey !== undefined ? { apiKey } : {}),
+    ...(clearApiKey !== undefined ? { clearApiKey } : {}),
+    ...(thinkingFormat !== undefined ? { thinkingFormat } : {}),
+    ...(models ? { models } : {}),
+  };
+}
+
+/** `compat.save`'s answer. */
+export function decodeCompatSaved(payload: Payload): string {
+  const accountId = record(payload.json)?.accountId;
+  if (!isProfileId(accountId)) malformed("compat.save answer");
+  return accountId;
 }
 
 export function decodeClientGrant(payload: Payload): ClientGrant {

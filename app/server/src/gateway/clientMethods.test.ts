@@ -14,10 +14,20 @@ import {
 } from "../gatewayTools/twoPhase.ts";
 import { WorkerMethodError } from "../workerProtocol/connection.ts";
 import {
+  openAiCompatibleApiKeyError,
+  openAiCompatibleBaseUrlError,
+} from "../../../shared/openAiCompatibleValidation.ts";
+import {
   APPLY_ANSWER_MAX_BYTES,
   CLIENT_METHODS,
   FORGEJO_API_ANSWER_MAX,
   FORGEJO_API_BYTES_MAX,
+  COMPAT_ACCOUNTS_MINOR,
+  COMPAT_FAILURES,
+  decodeAccounts,
+  decodeCompatSave,
+  gatewayClientSpeaks,
+  isCompatFailure,
   GATEWAY_CLIENT_PROTOCOL,
   GATEWAY_CLIENT_VERSION,
   GIT_CREDENTIAL_FAILURES,
@@ -37,6 +47,8 @@ import {
   decodeToolApply,
   decodeToolPrepare,
 } from "./clientMethods.ts";
+import { MAX_COMPAT_MODELS } from "./compatEndpoint.ts";
+import { isCompatAllowed, routeFor } from "./upstreams.ts";
 
 function invalidParams(run: () => unknown): void {
   let thrown: unknown;
@@ -62,6 +74,7 @@ describe("the version", () => {
     expect(compatible("gateway-client/1.6")).toBe(true);
     expect(compatible("gateway-client/1.7")).toBe(true);
     expect(compatible("gateway-client/1.8")).toBe(true);
+    expect(compatible("gateway-client/1.9")).toBe(true);
     expect(compatible("gateway-client/2.0")).toBe(false);
     expect(compatible("gateway-client/0.9")).toBe(false);
     expect(compatible("gateway-control/1.1")).toBe(false);
@@ -570,5 +583,220 @@ describe("forgejo.api's codecs (1.8, Task-1607)", () => {
     expect(() =>
       decodeForgejoApiAnswer({ json, bytes: { b: new Uint8Array(1) } }, 4),
     ).toThrow(/malformed/);
+  });
+});
+
+describe("OpenAI-compatible accounts (1.8, Task-1610)", () => {
+  const endpoint = {
+    baseUrl: "https://llm.example.test/v1",
+    apiKeyConfigured: true,
+    thinkingFormat: "openai",
+    models: [
+      {
+        id: "m1",
+        name: "M1",
+        input: ["text"],
+        contextWindow: 8192,
+        maxTokens: 1024,
+        reasoning: true,
+      },
+    ],
+    revision: 3,
+  };
+  const compat = {
+    id: "openai-compatible-0123456789ab",
+    provider: "openai-compatible",
+    name: "Local",
+    enabled: true,
+    needsLogin: false,
+    endpoint,
+  };
+  const login = {
+    id: "claude-gw",
+    provider: "claude",
+    name: "Claude",
+    enabled: true,
+    needsLogin: false,
+  };
+
+  test("1.8 speaks compatible accounts; 1.7 does not", () => {
+    expect(COMPAT_ACCOUNTS_MINOR).toBe(8);
+    expect(
+      gatewayClientSpeaks("gateway-client/1.8", COMPAT_ACCOUNTS_MINOR),
+    ).toBe(true);
+    expect(
+      gatewayClientSpeaks("gateway-client/1.7", COMPAT_ACCOUNTS_MINOR),
+    ).toBe(false);
+    expect(CLIENT_METHODS.compatSave).toBe("compat.save");
+  });
+
+  test("the account list carries a compatible entry's endpoint, never a key", () => {
+    expect(decodeAccounts({ json: { accounts: [login, compat] } })).toEqual([
+      login,
+      compat,
+    ]);
+    // A compatible entry needs its endpoint, and never needs a login.
+    const { endpoint: _dropped, ...bare } = compat;
+    expect(() => decodeAccounts({ json: { accounts: [bare] } })).toThrow();
+    expect(() =>
+      decodeAccounts({ json: { accounts: [{ ...compat, needsLogin: true }] } }),
+    ).toThrow();
+    // A key anywhere on an entry refuses the answer.
+    expect(() =>
+      decodeAccounts({ json: { accounts: [{ ...compat, apiKey: "sk-x" }] } }),
+    ).toThrow();
+    expect(() =>
+      decodeAccounts({
+        json: {
+          accounts: [{ ...compat, endpoint: { ...endpoint, apiKey: "sk-x" } }],
+        },
+      }),
+    ).not.toThrow();
+    expect(
+      JSON.stringify(
+        decodeAccounts({
+          json: {
+            accounts: [
+              { ...compat, endpoint: { ...endpoint, apiKey: "sk-x" } },
+            ],
+          },
+        }),
+      ),
+    ).not.toContain("sk-x");
+    // A login entry may not carry an endpoint.
+    expect(() =>
+      decodeAccounts({ json: { accounts: [{ ...login, endpoint }] } }),
+    ).toThrow();
+    expect(() =>
+      decodeAccounts({
+        json: {
+          accounts: [
+            {
+              ...compat,
+              endpoint: {
+                ...endpoint,
+                baseUrl: `https://x.test/${"p".repeat(2048)}`,
+              },
+            },
+          ],
+        },
+      }),
+    ).toThrow();
+  });
+
+  test("compat.save decodes exact keys, a create XOR an edit, and bounded models", () => {
+    expect(decodeCompatSave({ json: { name: "Local" } })).toEqual({
+      name: "Local",
+    });
+    expect(
+      decodeCompatSave({
+        json: {
+          accountId: compat.id,
+          baseUrl: "https://x.test",
+          apiKey: "sk-x",
+          clearApiKey: false,
+          thinkingFormat: "qwen",
+          models: { forRevision: 3, list: endpoint.models },
+        },
+      }),
+    ).toEqual({
+      accountId: compat.id,
+      baseUrl: "https://x.test",
+      apiKey: "sk-x",
+      clearApiKey: false,
+      thinkingFormat: "qwen",
+      models: { forRevision: 3, list: endpoint.models },
+    });
+    invalidParams(() => decodeCompatSave({ json: { name: "x", extra: 1 } }));
+    invalidParams(() => decodeCompatSave({ json: {} }));
+    invalidParams(() =>
+      decodeCompatSave({ json: { name: "x", accountId: compat.id } }),
+    );
+    invalidParams(() => decodeCompatSave({ json: { name: "  " } }));
+    invalidParams(() =>
+      decodeCompatSave({
+        json: { accountId: compat.id, thinkingFormat: "weird" },
+      }),
+    );
+    invalidParams(() =>
+      decodeCompatSave({
+        json: { accountId: compat.id, apiKey: "k".repeat(8193) },
+      }),
+    );
+    invalidParams(() =>
+      decodeCompatSave({
+        json: { name: "x", models: { forRevision: 0, list: [] } },
+      }),
+    );
+    invalidParams(() =>
+      decodeCompatSave({
+        json: {
+          accountId: compat.id,
+          models: { forRevision: 0, list: [], more: 1 },
+        },
+      }),
+    );
+    let thrown: unknown;
+    try {
+      decodeCompatSave({
+        json: {
+          accountId: compat.id,
+          models: {
+            forRevision: 0,
+            list: Array.from({ length: MAX_COMPAT_MODELS + 1 }, (_, i) => ({
+              ...endpoint.models[0],
+              id: `m${i}`,
+            })),
+          },
+        },
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    expect((thrown as WorkerMethodError).code).toBe("compat_invalid_models");
+    expect(() =>
+      decodeCompatSave({
+        json: {
+          accountId: compat.id,
+          models: {
+            forRevision: 0,
+            list: [{ ...endpoint.models[0], id: "x".repeat(513) }],
+          },
+        },
+      }),
+    ).toThrow(COMPAT_FAILURES.compat_invalid_models);
+  });
+
+  test("its failures are fixed codes and texts; the URL and key texts are the shared validators'", () => {
+    expect(isCompatFailure("compat_stale")).toBe(true);
+    expect(isCompatFailure("weird")).toBe(false);
+    expect(COMPAT_FAILURES.compat_invalid_url).toBe(
+      openAiCompatibleBaseUrlError("ftp://x"),
+    );
+    expect(COMPAT_FAILURES.compat_invalid_key).toBe(
+      openAiCompatibleApiKeyError("two words"),
+    );
+  });
+
+  test("a server lease may list models; an engine lease only posts completions", () => {
+    const route = (path: string) => routeFor(`/compat${path}`)!;
+    expect(
+      isCompatAllowed(route("/v1/chat/completions"), "POST", "/v1", "engine"),
+    ).toBe(true);
+    expect(isCompatAllowed(route("/v1/models"), "GET", "/v1", "server")).toBe(
+      true,
+    );
+    expect(isCompatAllowed(route("/v1/models"), "GET", "/v1", "engine")).toBe(
+      false,
+    );
+    expect(isCompatAllowed(route("/v1/models"), "POST", "/v1", "server")).toBe(
+      false,
+    );
+    expect(isCompatAllowed(route("/v2/models"), "GET", "/v1", "server")).toBe(
+      false,
+    );
+    expect(
+      isCompatAllowed(route("/v1/embeddings"), "POST", "/v1", "server"),
+    ).toBe(false);
   });
 });
