@@ -617,7 +617,9 @@
           refusesOwnGateway = system: builtins.any
             (a: !a.assertion && pkgs.lib.hasPrefix "services.personal-assistant.ownGateway:" a.message)
             system.config.assertions;
-        in pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+        in pkgs.lib.optionalAttrs pkgs.stdenv.isLinux ((import ./nix/gateway-client-checks.nix {
+          inherit pkgs ownOn previewSystem withPa unitTextOf;
+        }) // {
           # The module's default package is this one, so production runs the
           # closure checked here.
           personal-assistant-closure =
@@ -1290,7 +1292,7 @@
             fi
             mkdir "$out"
           '';
-        });
+        }));
 
       # NixOS module: run the assistant as a user-space systemd service. Consumed
       # by the devbox config in the dotfiles flake. Deploy target is x86_64-linux.
@@ -1838,6 +1840,9 @@ EOF
             esac
           '';
         in {
+          imports = [ (import ./nix/gateway-client-module.nix {
+            inherit config lib pkgs paPkgs gatewayUnitConfig ogSafePath ogPorts ogAdmin;
+          }) ];
           options.services.personal-assistant = {
             enable = lib.mkEnableOption "Pandeck server (user-space)";
 
@@ -2370,9 +2375,11 @@ EOF
                 # boots without it (the app status shows it) and restarting
                 # either never restarts the other.
                 after = [ "network-online.target" ]
-                  ++ lib.optional cfg.gateway.enable "personal-assistant-gateway.service";
+                  ++ lib.optional cfg.gateway.enable "personal-assistant-gateway.service"
+                  ++ lib.optional (cfg.gatewayClient.enable && cfg.gatewayClient.applyToServer) "pandeck-relay.service";
                 wants = [ "network-online.target" ]
-                  ++ lib.optional cfg.gateway.enable "personal-assistant-gateway.service";
+                  ++ lib.optional cfg.gateway.enable "personal-assistant-gateway.service"
+                  ++ lib.optional (cfg.gatewayClient.enable && cfg.gatewayClient.applyToServer) "pandeck-relay.service";
 
                 # HOST PATH ONLY: the user's Nix profile then the system profile,
                 # so spawned coding agents see the machine's toolbox without
@@ -2474,7 +2481,8 @@ EOF
                 // {
                   LOCALE_ARCHIVE = "/run/current-system/sw/lib/locale/locale-archive";
                   TZDIR = "/etc/zoneinfo";
-                } // cfg.extraEnvironment;
+                } // lib.optionalAttrs (cfg.gatewayClient.enable && cfg.gatewayClient.applyToServer) cfg.gatewayClient.environment
+                // cfg.extraEnvironment;
 
                 # Give up instead of looping forever on a failure that restarting
                 # cannot fix — a host below the declared `config/host-tools.json`

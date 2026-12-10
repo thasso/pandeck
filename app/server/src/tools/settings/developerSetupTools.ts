@@ -42,12 +42,12 @@ async function isDirectoryOn(side: CheckoutSide, cwd: string) {
   }
 }
 
-/** One global identity field: absent when unset (git exits 1), else its value. */
+/** Follow global includes, including a gateway client's read-only overlay. */
 async function globalConfig(
   read: (args: string[]) => Promise<{ stdout: string; code: number }>,
   key: string,
 ): Promise<string | undefined> {
-  const result = await read(["config", "--global", "--get", key]);
+  const result = await read(["config", "--global", "--includes", "--get", key]);
   if (result.code === 1) return undefined;
   if (result.code !== 0)
     throw new Error(`git config --global ${key} exited ${result.code}.`);

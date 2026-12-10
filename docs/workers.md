@@ -2127,7 +2127,10 @@ path above.
     devboxes from the Pandeck template the command is
     `/run/current-system/sw/bin/pandeck-relay` and the socket
     `/run/pandeck-relay/client.sock`, a path that survives `pandeck-update`;
-    configuring it is Task-1451.
+    configuring it is Task-1451. On plain NixOS hosts, the module renders the
+    read and owner-scoped push blocks with `gatewayClient.git`; see
+    `docs/deployment.md` "Gateway client units". Its gitconfig is unapplied
+    until `git.enable`, and never reaches PR previews.
 
     **Route branch** (Task-1447, `gateway-client/1.5`; fetches Task-1567). For
     the relay's git route, which serves fetch, clone and push (one ticket serves

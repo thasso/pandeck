@@ -1276,7 +1276,7 @@ user, apart from the service user. It is off by default
 (`services.personal-assistant.ownGateway.enable`). Off, the module renders
 exactly what it renders without it. On, the production server, the local gateway
 unit and the previews are unchanged: pointing a Pandeck at this gateway as a
-client is a separate step (enrollment and the relay, Task-1613).
+client is a separate step, described in "Gateway client units" below.
 
 **User and state.** The units run as `ownGateway.user`/`group`
 (`pandeck-gateway`) with the fixed `uid` and `gid` you set, which are required.
@@ -1397,6 +1397,176 @@ Check the units with `systemctl status pandeck-vault pandeck-gateway-edge` and
 **Rollback.** Set `ownGateway.enable = false` and deploy. That removes the
 units, the user and the tmpfiles rules. `/var/lib/pandeck-gateway` stays, seal
 key included.
+
+## Gateway client units
+
+`services.personal-assistant.gatewayClient.enable = true` adds the packaged
+`pandeck-relay` wrapper and two units. Defaults leave the production server,
+local gateway, own gateway and PR previews unchanged. `applyToServer` and
+`git.enable` both default to `false`.
+
+The relay runs as the Pandeck service user and its configured group, with state
+in `stateDir`, default `/var/lib/pandeck-relay`, mode 0700. Its identity files
+are 0600. It listens on loopback `port`, default 8795, and the 0600 socket
+`/run/pandeck-relay/client.sock` in a 0700 runtime directory. Anyone running as
+that user can use the socket and read the client identity and MCP token. That is
+the intended client capability, not access to the gateway user's account and
+integration credentials.
+
+`pandeck-relay` starts only when `stateDir/edge.json` exists. With
+`enroll.automatic`, defaulting to `ownGateway.enable`, it wants and starts after
+`pandeck-relay-enroll`. That root oneshot wants and starts after the own gateway
+edge. It waits up to 120 seconds for the edge TLS state and enrollment listener.
+It selects exactly one signed-in gateway user by `enroll.email`, defaulting to
+the sole `ownGateway.ui.allow.emails` entry. With no match, sign in on the page,
+then run `sudo systemctl restart pandeck-relay-enroll` and
+`sudo systemctl start pandeck-relay`. Ambiguous matches fail without minting a
+code. Automatic enrollment requires both the own gateway and its page.
+
+The helper runs the admin CLI as the gateway user and enrollment as the Pandeck
+user via an absolute `setpriv` wrapper with supplementary groups initialized.
+The code travels directly from admin stdout through a pipe to relay stdin, never
+through argv, a file, a shell variable or the journal. Only the public CA is
+written to `/run/pandeck-relay-enroll/ca.pem`. A completed identity skips all
+enrollment calls. For a remote gateway, set `enroll.automatic = false` and use
+`pandeck-relay enroll --state-dir /var/lib/pandeck-relay --gateway <host:port> --ca <public-ca.pem>`
+as the service user, supplying the code on stdin, then start the relay. Do not
+put codes in command lines or shell history.
+
+Both units have `restartIfChanged = false`. Deploys do not restart the relay or
+rerun enrollment. Apply a relay release with
+`sudo systemctl restart pandeck-relay` at a quiet moment, since a restart drops
+open model streams. The relay wants enrollment, never requires it. Enrollment
+failure skips the relay without disturbing the production server. Lost or
+revoked identity needs operator recovery: stop the relay, revoke the old client
+on the gateway, remove only its relay identity files, then restart enrollment
+and the relay. Never remove identity state while it serves the main instance.
+
+`gatewayClient.gitConfigFile` always names a generated file. It includes
+`/home/<user>/.config/git/config` then `/home/<user>/.gitconfig` before the
+GitHub read block. Each credential block clears earlier helpers and installs
+`/run/current-system/sw/bin/pandeck-relay git-credential --socket /run/pandeck-relay/client.sock`.
+`git.pushOwners`, default `[ ]`, adds one loopback credential block and a
+push-only URL rewrite per owner for HTTPS, scp-style SSH and
+`ssh://git@github.com/` remotes. Fetch URLs are unchanged; other owners and
+casing do not match. Owners must be unique lowercase GitHub names. An empty list
+adds no URL rewrites. The placement rule in `docs/workers.md` still applies: no
+later repository, worktree or command-line credential helper may follow the
+generated blocks.
+
+The generated file reaches the exported environment as `GIT_CONFIG_GLOBAL` only
+with `git.enable`. This overlay is read-only. Normal Git lookups follow its
+includes; file-scoped reads must opt in with
+`git config --global --includes --get user.name` or `user.email`. Pandeck's
+read-only `git_setup_read` does so. Bare `git config --global --get` does not
+follow includes, and `git config --global` writes cannot lock the Nix-store
+overlay. To change native user settings, the operator runs, outside the injected
+environment, for example
+`env -u GIT_CONFIG_GLOBAL git config --global user.name "Your Name"` and the
+same command for `user.email`. The overlay then reads those updated native
+values. Arbitrary tools that insist on writing the injected global file are not
+supported; configure them outside that environment, not by making the overlay
+writable. Do not move the generated blocks into `GIT_CONFIG_SYSTEM`: system
+config precedes user globals, so later native helpers could be reintroduced
+after the reset and store gateway credentials. Keeping native includes before
+the reset is part of the credential-safety contract.
+
+Leave this off without a GitHub App until PAT git support, Task-1612, lands: the
+current read helper otherwise refuses fetches instead of using local
+credentials. Nothing writes `/etc/gitconfig`. `gatewayClient.environment` is
+read-only and always exports
+`ASSISTANT_GATEWAY_RELAY = "/run/pandeck-relay/client.sock,8795"`, using the
+configured port. `applyToServer = true` gives that environment to the production
+unit before `extraEnvironment` overrides and adds relay wants/after ordering. PR
+previews never receive either variable and keep local credentials. Slack page
+configuration is not changed here; pasted Slack user tokens are Task-1620.
+
+Evaluation rejects unsafe state paths, colliding ports, ports at or above the
+preview range, invalid or duplicate owners, automatic enrollment without the own
+gateway page, and an ambiguous default email. Messages start with
+`services.personal-assistant.gatewayClient:`.
+
+### Second instance and host enablement
+
+Host enablement and the live check require the user's go after merge. They were
+not performed as part of this module change. Keep main in local mode until
+Task-1611, and never read, copy, reset or write `~/pa-data` for this test.
+
+1. With the own gateway deployed, sign in with the allowed account and add the
+   Claude or Codex account to test. Pin the merged Pandeck revision in host
+   config and set `gatewayClient.enable = true`. Leave `applyToServer` and
+   `git.enable` off. Deploy at a quiet moment; changing the package pin still
+   restarts the production server as any package update does.
+2. As the service user, run `mkdir -m 0700 /home/thasso/pa-data-client`. This
+   must refuse an existing directory. Do not reuse old state silently. A copy of
+   production state would resume copied schedules, queues and agent work against
+   real checkouts. An empty directory has none of that work and the server mints
+   its own browser token there.
+3. Define a host-only unit, not wanted by boot, along these lines:
+
+   ```nix
+   systemd.services.pandeck-client = let
+     pa = config.services.personal-assistant;
+     prod = config.systemd.services.personal-assistant;
+   in {
+     description = "Pandeck second instance for gateway client tests";
+     after = [ "pandeck-relay.service" ];
+     wants = [ "pandeck-relay.service" ];
+     inherit (prod) path;
+     enableDefaultPath = false;
+     environment = (builtins.removeAttrs prod.environment [
+       "ASSISTANT_GATEWAY_SOCKET" "ASSISTANT_PUBLIC_BASE_URL" "APNS_CREDENTIAL_FILE"
+       "ASSISTANT_STT_MODEL_DIR" "ASSISTANT_STT_STREAMING_MODEL_DIR"
+       "ASSISTANT_TTS_PYTHON" "ASSISTANT_TTS_MODEL_DIR"
+     ]) // pa.gatewayClient.environment // {
+       DATA_DIR = "/home/thasso/pa-data-client";
+       ASSISTANT_PORT = "8796";
+       ASSISTANT_ALLOWED_ORIGINS = "https://pa-client.example.com";
+       ASSISTANT_GATEWAY = "0";
+       ASSISTANT_BACKGROUND_FETCH = "0";
+       ASSISTANT_BACKGROUND_PR_SYNC = "0";
+       ASSISTANT_SLACK_APP_DISABLED = "1";
+       ASSISTANT_STT_DISABLED = "1";
+     };
+     serviceConfig = {
+       User = pa.user;
+       ExecStart = lib.getExe pa.package;
+       WorkingDirectory = pa.workingDir;
+       Restart = "on-failure";
+       RestartSec = 5;
+       TimeoutStopSec = "2min";
+     };
+   };
+   ```
+
+   Do not copy the production `EnvironmentFile` or token. Inspect any host
+   `extraEnvironment` overrides before inheriting `prod.environment`; only
+   nonsecret settings belong there. The second instance still has the real
+   service-user HOME, so a session started there can act on real checkouts. Use
+   a new scratch session without a project for the live check.
+
+4. Add DNS and a Caddy vhost for the client origin with the main vhost's access
+   restrictions, proxying to `127.0.0.1:8796`. Deploy the host unit and proxy,
+   then start `pandeck-client` manually. No new OAuth redirect is needed.
+5. Verify enrollment and relay active; the enrollment journal shows only the
+   relay's client id, not a code. Verify state directory 0700, identity files
+   0600, socket 0600, all owned by the service user; gateway registry files must
+   remain the gateway user's. Compare production Environment/Wants/After hashes
+   before and after enablement without printing environment secrets. Check the
+   second instance has no Slack Socket Mode connection or home transcript
+   import, sees the gateway accounts, and answers one scratch Claude turn
+   through the gateway. Confirm its own `.assistant-token`, no local
+   credential-profile tokens and no `GIT_CONFIG_GLOBAL`. A second package-only
+   activation must leave relay MainPID and enrollment activation time unchanged.
+   These real privilege-transition and lifecycle checks remain deferred until
+   host enablement; the focused Nix checks use stubs, not real systemd services.
+
+Stop the second instance when unused and before Task-1611. To roll back, stop
+and remove its host unit and set `gatewayClient.enable = false`. That removes
+the relay units, wrapper and tmpfiles rule but retains `/var/lib/pandeck-relay`;
+revoke its client separately. Disabling restores local production mode if
+`applyToServer` had been on. Fresh second-instance data is the operator's to
+remove, never production data. There is no data migration.
 
 ## Host tools
 
