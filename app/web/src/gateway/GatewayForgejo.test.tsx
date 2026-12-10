@@ -170,3 +170,15 @@ test("a refusal shows only its fixed text", async () => {
   );
   expect(field()?.value ?? "").toBe("");
 });
+
+test("a vault that does not seal says so", async () => {
+  view(
+    props({
+      set: vi.fn(() =>
+        Promise.reject(new GatewayApiError(503, "vault_unsealed")),
+      ),
+    }),
+  );
+  await typeAndSubmit(TOKEN);
+  expect(text()).toContain("does not seal credentials");
+});

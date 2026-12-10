@@ -5501,8 +5501,9 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub and
     instance than the configured one, has `problem: "reconnect"` and is never
     sent anywhere; a check adds `rejected` (Forgejo answered 401). `locked` and
     `unavailable` are `vault_locked` and `vault_unavailable`. A set, check or
-    clear runs one at a time per user (`integration_busy`); the plain status
-    never waits. Log lines are
+    clear runs one at a time per user (`integration_busy`), and a set the vault
+    cannot seal is `503 vault_unsealed`; the plain status never waits. Log lines
+    are
     `ui integration forgejo: set|check|clear ok|refused (<code>)|failed user=<id>`.
     The page's Forgejo section (`GatewayForgejo.tsx`) names the instance, then
     either an add form (a password field emptied as soon as the token is sent)

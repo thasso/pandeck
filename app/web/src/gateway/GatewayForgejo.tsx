@@ -57,6 +57,8 @@ const REFUSAL_TEXT: Partial<Record<GatewayUiError["error"], string>> = {
   integration_unreachable: "Forgejo could not be reached. Try again.",
   vault_locked: "The gateway's vault is locked. Ask its operator to unlock it.",
   vault_unavailable: "The gateway's vault did not answer. Try again.",
+  vault_unsealed:
+    "This gateway's vault does not seal credentials, so it keeps no Forgejo token. Ask its operator.",
   integration_busy:
     "Another change to your Forgejo token is still running. Try again.",
   integration_not_configured:
