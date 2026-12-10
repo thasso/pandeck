@@ -1234,34 +1234,38 @@ ships in phase 2, on the server's host. Its same-host form:
   the endpoint metadata (base URL, `apiKeyConfigured`, thinking format, models,
   revision) is on the account's profile in `profiles.json`, so listing never
   waits on the vault. Server-pushed accounts keep no endpoint fields there. The
-  pair `/compat` forwards with is filled on first use from the profile and the
-  vault: the key only if its recorded origin is still the base URL's, a keyless
-  account with `none`. A locked vault answers the marked 503 `vault-locked`, an
-  unreachable one `vault-unavailable`, a missing key `compat-unset`. A fill
-  captures the pair's generation and the profile's revision before its vault
-  read and publishes only if neither moved, so a fill that raced an edit or a
-  removal never publishes the old key or origin. Every write of a user's record
-  runs in that user's serial lane (at most 4 waiting, then `integration_busy`).
-  A save rechecks synchronously after its vault write that the account is still
-  the user's, at the revision it read, and within the limit. Removal dominates:
-  it drops the profile, leases and pair at once, outside the lane, so a save
+  pair `/compat` forwards with is refreshed for each new request from the
+  profile and the vault, even when cached: the key only if its recorded origin
+  is still the base URL's, a keyless account with `none` and no vault read. A
+  locked vault answers the marked 503 `vault-locked`, an unreachable one
+  `vault-unavailable`, a missing key `compat-unset`; a failed refresh never
+  falls back to a cached key. Requests already holding an immutable target may
+  finish. Server-pushed pairs do not use this vault refresh. A fill captures the
+  pair's generation and the profile's revision before its vault read and
+  publishes only if neither moved, so a fill that raced an edit or a removal
+  never publishes the old key or origin. Every write of a user's record runs in
+  that user's serial lane (at most 4 waiting, then `integration_busy`). A save
+  rechecks synchronously after its vault write that the account is still the
+  user's, at the revision it read, and within the limit. Removal dominates: it
+  drops the profile, leases and pair at once, outside the lane, so a save
   already writing cannot bring the account back; the key's cleanup queues behind
   it, and any later write prunes keys of accounts the user no longer owns.
-- **`/compat` error answers** (Task-1610). A non-2xx `/compat` answer's body is
-  collected, at most 64 KiB (`COMPAT_ERROR_BODY_MAX`) and within 10 s of its
-  headers (`COMPAT_ERROR_BODY_DEADLINE_MS`), and every occurrence of the
-  account's key becomes `[redacted]`; headers holding the key are dropped from
-  any `/compat` answer. A compressed body, a declared or actual body over the
-  cap, a missed deadline or an upstream that dies mid-body ends the upstream
-  (destroyed, never drained) and answers a notice instead: the upstream's status
-  and
+- **`/compat` error answers** (Task-1610). For keyed accounts, a non-2xx
+  `/compat` answer's body is collected, at most 64 KiB (`COMPAT_ERROR_BODY_MAX`)
+  and within 10 s of its headers (`COMPAT_ERROR_BODY_DEADLINE_MS`), and every
+  occurrence of the account's key becomes `[redacted]`; headers holding the key
+  are dropped from any `/compat` answer. A compressed body, a declared or actual
+  body over the cap, a missed deadline or an upstream that dies mid-body ends
+  the upstream (destroyed, never drained) and answers a notice instead: the
+  upstream's status and
   `{"error":{"message":"The OpenAI-compatible endpoint answered <status>; its body was withheld …","type":"upstream_error","code":null}}`.
   Neither answer is a gateway refusal (no "Pandeck gateway:"), so a 401 or 429
   classifies exactly as the upstream's own (`providerErrors.ts`). A client that
-  closes cancels the collect. A keyless account's `none` is never scrubbed. This
-  guards only against an endpoint echoing the literal key back to the client
-  host in an error; it does not catch a key in a 2xx body or in a transformed
-  form, and the endpoint itself holds the key.
+  closes cancels the collect. Keyless accounts have no key to echo: their error
+  answers stay streamed, without this collector or deadline, and `none` is never
+  scrubbed. This guards only against an endpoint echoing the literal key back to
+  the client host in an error; it does not catch a key in a 2xx body or in a
+  transformed form, and the endpoint itself holds the key.
 - A refusal the gateway answers itself (an unknown or revoked lease, a route the
   lease does not cover, a profile that needs a new login, an unreadable
   credential, an unreachable upstream, a `/compat` request while its account has

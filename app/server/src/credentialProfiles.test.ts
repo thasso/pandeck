@@ -723,6 +723,15 @@ test("client mode: a gateway compatible account is mirrored keyless; a revision 
       "openai-compatible",
     );
     const summary = credentialProfileSummaryById(compat(1).id);
+    assert.equal(summary?.managedByGateway, true);
+    assert.throws(
+      () => renameCredentialProfile(compat(1).id, "Renamed"),
+      /gateway manages/,
+    );
+    assert.throws(
+      () => setCredentialProfileEnabled(compat(1).id, false),
+      /gateway manages/,
+    );
     assert.equal(summary?.endpoint?.apiKeyConfigured, true);
     assert.equal(summary?.endpoint?.baseUrl, endpoint(1, true).baseUrl);
     // The server never holds the key: the read is the mirror's, keyless.

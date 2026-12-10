@@ -14,8 +14,8 @@
  * lease alone, so a lease for one account never reaches another's key. A
  * request keeps its snapshot, so a push meanwhile never mixes an origin with
  * another's key. An edge-owned compatible account (Task-1610) has no push:
- * on a client's port an empty pair is filled once, fenced, from its profile
- * and the vault (`compatFill`), then the lease is checked again; a server
+ * on a client's port each new request refreshes its pair, fenced, from the
+ * profile and vault (`compatFill`), then checks the lease again; a server
  * lease may also list `GET <basePath>/models`. Bytes pass through
  * unchanged both ways: compressed bodies are never decoded, and SSE streams as
  * it arrives. Both directions use `pipe`, so a client that stops reading holds
@@ -160,9 +160,9 @@ interface ForwarderDeps {
   /** The machine kind's mode on the token routes; permissive when absent. */
   machinePaths?: MachinePathMode | undefined;
   /**
-   * On a client's port: fills an edge-owned compatible account's empty pair
-   * (Task-1610, `compatAccounts.ts`); `locked` and `unavailable` are the
-   * vault's state.
+   * On a client's port: validates and refreshes an edge-owned compatible
+   * pair for each new request, including warm pairs. `locked` and
+   * `unavailable` are the vault's state (`compatAccounts.ts`).
    */
   compatFill?:
     | ((
@@ -938,16 +938,19 @@ export function createForwarder(deps: ForwarderDeps): {
       )
         return refuse(res, shape, { case: "forbidden" }, trace, leaseId);
       let target = compat.current(binding.profileId);
-      if (!target && deps.compatFill) {
-        // An edge-owned account's pair is filled on first use (Task-1610).
+      if (deps.compatFill) {
+        // The client port revalidates even a warm pair against the vault.
+        // Self-hosted pushed pairs have no compatFill and stay synchronous.
         const filled = await deps.compatFill(binding.profileId);
         if (gone(res, trace)) return;
         const still = leases.verify(bearer);
         if (!still.ok) return refuseLease(still);
-        target = compat.current(binding.profileId);
-        if (!target && filled === "locked")
+        // A failed refresh must never fall back to a previously cached key.
+        target =
+          filled === "filled" ? compat.current(binding.profileId) : undefined;
+        if (filled === "locked")
           return refuse(res, shape, { case: "vault-locked" }, trace, leaseId);
-        if (!target && filled === "unavailable")
+        if (filled === "unavailable")
           return refuse(
             res,
             shape,

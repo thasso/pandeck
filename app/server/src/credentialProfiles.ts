@@ -87,6 +87,8 @@ export interface CredentialProfileSummary extends CredentialProfile {
     detail: string;
   };
   error?: string;
+  /** Gateway-owned compatible account; local name/enabled edits are unsupported. */
+  managedByGateway?: true;
   /** An OpenAI-compatible account's endpoint, without its key. */
   endpoint?: OpenAiCompatibleEndpointSummary;
   /** An unfinished login holds this login account (`loginHolds.ts`). */
@@ -508,6 +510,7 @@ function endpointSummary(profile: CredentialProfile): CredentialProfileSummary {
     status: openAiCompatibleEndpointReady(endpoint) ? "ready" : "disconnected",
     health: NO_HEALTH,
     endpoint: shown,
+    ...(remoteProfiles ? { managedByGateway: true as const } : {}),
   };
 }
 

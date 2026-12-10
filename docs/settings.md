@@ -576,9 +576,12 @@ and answers once its mirror shows it. Test lists the models through the gateway,
 which adds the key, and saves them only for the endpoint it read: if the
 endpoint changed meanwhile the test answers "The endpoint changed during
 discovery. Test again to discover models for the new settings." Delete removes
-the account and its key on the gateway. Rename and the enable switch are not
-available, as for the client's other accounts. A gateway that predates these
-accounts refuses every change with "the gateway does not support
+the account and its key on the gateway. Compatible account summaries carry
+`managedByGateway: true`; Settings hides Rename and the enable switch for them,
+since local metadata edits cannot update the gateway. Local endpoint accounts
+retain both controls. The endpoint introduction distinguishes gateway-held URL
+and key in client mode from private local storage otherwise. A gateway that
+predates these accounts refuses every change with "the gateway does not support
 OpenAI-compatible accounts yet; update it". The gateway replaces the key with
 `[redacted]` in error answers and withholds an error body it cannot check
 ("`/compat` error answers" there).

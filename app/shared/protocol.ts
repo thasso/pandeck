@@ -440,6 +440,8 @@ export interface CredentialProfileSummary {
     command: string;
     detail: string;
   };
+  /** Gateway-owned compatible account: name and enabled state cannot be edited locally. */
+  managedByGateway?: true;
   /** An OpenAI-compatible account's endpoint; never its key. Absent for every other kind. */
   endpoint?: OpenAiCompatibleEndpointSummary;
   /**
