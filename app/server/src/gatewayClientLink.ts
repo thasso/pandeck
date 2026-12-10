@@ -101,7 +101,7 @@ import {
   IntegrationRefusal,
   installRemoteIntegrationPort,
   isIntegrationRefusalCode,
-  rememberAtlassianStatus,
+  atlassianStatusReceiver,
 } from "./remoteIntegrations.ts";
 import { installRemoteJiraPort } from "./remoteJira.ts";
 import {
@@ -395,7 +395,8 @@ export function startGatewayClientLink(
     opened: WorkerConnection,
   ): Promise<void> => {
     try {
-      rememberAtlassianStatus(
+      const receive = atlassianStatusReceiver();
+      receive(
         decodeIntegrationStatus(
           await opened.request(
             CLIENT_METHODS.integrationStatus,

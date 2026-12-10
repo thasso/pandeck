@@ -85,19 +85,26 @@ export interface AtlassianStatus {
 }
 
 let port: RemoteIntegrationPort | undefined;
+let installation: object | undefined;
 let last: AtlassianStatus = { stored: false };
 
 /** Installs the client link's port; answers its uninstall. */
 export function installRemoteIntegrationPort(
   next: RemoteIntegrationPort,
 ): () => void {
+  const owner = {};
+  installation = owner;
   port = next;
+  revision++;
   refresh = undefined;
   refreshedAt = -Infinity;
   last = { stored: false };
   return () => {
-    if (port !== next) return;
+    if (installation !== owner) return;
+    installation = undefined;
     port = undefined;
+    revision++;
+    refresh = undefined;
     last = { stored: false };
   };
 }
@@ -107,38 +114,76 @@ export function remoteIntegrationPort(): RemoteIntegrationPort | undefined {
   return port;
 }
 
-let refresh: Promise<void> | undefined;
+interface StatusFlight {
+  forced: boolean;
+  done: Promise<void>;
+  wait: Promise<void>;
+}
+let refresh: StatusFlight | undefined;
 let refreshedAt = -Infinity;
+// Cache writes/invalidations fence responses that began before them.
+let revision = 0;
 
-/** A bounded single-flight read; late answers still update the same port's cache. */
-export function requestAtlassianStatusRefresh(
-  options: { force?: boolean } = {},
-): Promise<void> {
-  if (refresh) return refresh;
-  const current = port;
-  if (!current || (!options.force && Date.now() - refreshedAt < 60_000))
-    return Promise.resolve();
-  refreshedAt = Date.now();
-  const answer = current.status(false).then(
-    (status) => {
-      if (port === current) rememberAtlassianStatus(status);
-    },
-    () => {},
-  );
+function boundedStatusWait(done: Promise<void>): Promise<void> {
   let timer: ReturnType<typeof setTimeout>;
-  const bounded = Promise.race([
-    answer,
+  return Promise.race([
+    done,
     new Promise<void>((resolve) => {
       timer = setTimeout(resolve, 5_000);
     }),
   ]).finally(() => {
     clearTimeout(timer);
   });
-  refresh = bounded;
-  void bounded.finally(() => {
-    if (refresh === bounded) refresh = undefined;
-  });
-  return bounded;
+}
+
+/** One physical status read at a time; forcing queues a fresh read and fences the old answer. */
+export function requestAtlassianStatusRefresh(
+  options: { force?: boolean } = {},
+): Promise<void> {
+  if (options.force) revision++;
+  if (refresh) {
+    if (!options.force) return refresh.wait;
+    refresh.forced = true;
+    // The original wait may already have timed out. Bound this caller afresh.
+    refresh.wait = boundedStatusWait(refresh.done);
+    return refresh.wait;
+  }
+  const current = port;
+  if (!current || (!options.force && Date.now() - refreshedAt < 60_000))
+    return Promise.resolve();
+  const flight: StatusFlight = {
+    forced: false,
+    done: Promise.resolve(),
+    wait: Promise.resolve(),
+  };
+  refresh = flight;
+  flight.done = (async () => {
+    do {
+      flight.forced = false;
+      const startedAtRevision = revision;
+      refreshedAt = Date.now();
+      try {
+        const status = await current.status(false);
+        if (refresh === flight && revision === startedAtRevision)
+          rememberAtlassianStatus(status);
+      } catch {
+        /* A status failure keeps the invalidated/not-ready cache. */
+      }
+    } while (refresh === flight && flight.forced);
+    if (refresh === flight) refresh = undefined;
+  })();
+  flight.wait = boundedStatusWait(flight.done);
+  return flight.wait;
+}
+
+/** Fence an asynchronous Settings/connect response against newer cache changes or port lifetimes. */
+export function atlassianStatusReceiver(): (status: IntegrationStatus) => void {
+  const expectedRevision = revision;
+  const current = port;
+  return (status) => {
+    if (port === current && revision === expectedRevision)
+      rememberAtlassianStatus(status);
+  };
 }
 
 export function lastAtlassianStatus(): AtlassianStatus {
@@ -150,6 +195,7 @@ export function lastAtlassianStatus(): AtlassianStatus {
  * names a site or a kind: a refused OAuth record names no site.
  */
 export function rememberAtlassianStatus(status: IntegrationStatus): void {
+  revision++;
   last = {
     stored: status.site !== undefined || status.kind !== undefined,
     ...(status.kind !== undefined ? { kind: status.kind } : {}),
@@ -166,6 +212,7 @@ export function rememberAtlassianStatus(status: IntegrationStatus): void {
  * connection as it last said until a later answer says otherwise.
  */
 export function forgetAtlassianStatus(): void {
+  revision++;
   last = {
     stored: false,
     ...(last.connectWith !== undefined

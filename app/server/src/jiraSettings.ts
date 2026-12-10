@@ -14,6 +14,7 @@ import {
   forgetAtlassianStatus,
   lastAtlassianStatus,
   requestAtlassianStatusRefresh,
+  atlassianStatusReceiver,
   rememberAtlassianStatus,
   remoteIntegrationPort,
   type IntegrationStatus,
@@ -256,6 +257,7 @@ async function testGatewayJira(
   const checkedAt = Date.now();
   if (!JIRA_HOST) return { ok: false, checkedAt, message: NO_JIRA_HOST };
   let status: IntegrationStatus;
+  const receive = atlassianStatusReceiver();
   try {
     status = await port.status(true);
   } catch (err) {
@@ -268,7 +270,7 @@ async function testGatewayJira(
           : "Jira: the credential gateway is unreachable; try again shortly.",
     };
   }
-  rememberAtlassianStatus(status);
+  receive(status);
   if (!status.connected)
     return {
       ok: false,
