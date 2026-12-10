@@ -70,6 +70,48 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("renders compact gateway Gmail rows with sender and label icons", async () => {
+  const threads = ["Quarterly plan", "Follow up"].map((subject, index) => ({
+    id: `thread-${index}`,
+    gmailUrl: `https://mail.google.com/mail/u/0/#all/thread-${index}`,
+    subject,
+    snippet: "Compact snippet",
+    unread: true,
+    messageCount: 2,
+    localLatestDate: "2026-07-06 09:30",
+    latestFrom: "Ada Lovelace <ada@example.com>",
+    participants: ["Ada Lovelace <ada@example.com>"],
+    labels: ["STARRED", "IMPORTANT", "CATEGORY_SOCIAL"],
+  }));
+  await act(async () => {
+    root!.render(
+      <GoogleWorkspaceToolCard
+        block={{
+          ...searchBlock,
+          args: { mode: "search", render: true },
+          output: JSON.stringify({
+            mode: "search",
+            threads,
+            returned: 2,
+            renderRequested: false,
+            timeZone: "UTC",
+          }),
+        }}
+      />,
+    );
+  });
+  for (const thread of threads)
+    expect(container!.textContent).toContain(thread.subject);
+  expect(
+    container!.querySelectorAll('button[aria-label="Read thread"]'),
+  ).toHaveLength(2);
+  expect(container!.textContent).toContain("2026-07-06 09:30");
+  expect(container!.textContent).toContain("Ada Lovelace");
+  for (const title of ["Starred", "Important", "Social"]) {
+    expect(container!.querySelectorAll(`[title="${title}"]`)).toHaveLength(2);
+  }
+});
+
 it("reserves the thread body while it loads, from the shared primitives", async () => {
   await act(async () => {
     root!.render(<GoogleWorkspaceToolCard block={searchBlock} />);

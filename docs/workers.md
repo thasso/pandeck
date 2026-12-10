@@ -2396,19 +2396,29 @@ path above.
   GitHub enabled; no PAT needed); `gateway-google` replaces the four local
   groups `google-calendar`, `google-drive`, `google-gmail` and `google-meet` and
   is gated by `gatewayGoogle` (connected and Settings → Google Workspace
-  enabled; no local Google token needed or read). Its results show as generic
-  tool output, without the local Google cards, since the edge's schemas have no
-  `render`. In client mode `github-ci` keeps only
-  `github_watch_pull_request_checks` and `github_get_ref_checks`, which run
-  here, on `github.api` for a covered repository ("GitHub API forwarding");
-  `github_list_notifications` is not offered (D3). `gateway-github` also holds
-  the file tool `github_download_file` (below); in server mode its local twin
-  sits in `github-code`. A private repository outside the GitHub App's selection
-  is reached by these tools only through the user's personal access token on the
-  gateway ("Tools on the edge", Task-1566); git for it goes through the edge's
-  git route with that token (Task-1567, "Git route: credential"). A connect, a
-  lost connection and a product's toggle reach live sessions as
-  `tools/list_changed` and pi's gate command. The read tools are
+  enabled; no local Google token needed or read). The four local card reads,
+  `google_calendar_list_events`, `google_meet_list_records`,
+  `google_drive_get_file` and `google_gmail_read`, accept optional `render` in
+  Pandeck and show the local Google cards. Pandeck strips `render` before the
+  gateway call. With `render: true`, Calendar enables descriptions, Meet records
+  and artifacts; Meet enables space details, participants, participant sessions,
+  Calendar matches and artifacts. Both default to full detail while preserving
+  an explicit `detailLevel`. Drive get and Gmail only strip the flag. If the
+  edge schema itself declares `render`, Pandeck leaves schema and args
+  unchanged. Answer text is unchanged. Gmail search is an accepted client-mode
+  exception: its compact rows retain label icons but omit per-message summaries
+  from the payload. Drive and Gmail row-expansion previews still answer 409
+  until Task-1577 routes them through the gateway. In client mode `github-ci`
+  keeps only `github_watch_pull_request_checks` and `github_get_ref_checks`,
+  which run here, on `github.api` for a covered repository ("GitHub API
+  forwarding"); `github_list_notifications` is not offered (D3).
+  `gateway-github` also holds the file tool `github_download_file` (below); in
+  server mode its local twin sits in `github-code`. A private repository outside
+  the GitHub App's selection is reached by these tools only through the user's
+  personal access token on the gateway ("Tools on the edge", Task-1566); git for
+  it goes through the edge's git route with that token (Task-1567, "Git route:
+  credential"). A connect, a lost connection and a product's toggle reach live
+  sessions as `tools/list_changed` and pi's gate command. The read tools are
   `sideEffects: "none"`, so Plan keeps them, and a remote name equal to another
   tool of the persona is left out. Before every call the tool checks the
   connection, its product's toggle and that the latest listing still offers it,

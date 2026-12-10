@@ -388,6 +388,10 @@ native rebuild is required for shells with the foreign-navigation guard.
 In gateway client mode (Task-1575, `docs/workers.md` "Client mode") the agents'
 Google tools are the gateway's `gateway-google` group, run with the Google
 account the user connected with "Connect Google" on the gateway's page.
+Calendar, Meet, Drive get and Gmail accept optional `render` for the local
+cards; Pandeck strips it and expands Calendar/Meet detail flags before the
+gateway call. Gmail search uses compact rows without per-message summaries, an
+accepted client-mode exception documented in `docs/workers.md`.
 `GoogleSettings.credentialStore` is then `"gateway"` (otherwise `"local"`), and
 Settings → Google Workspace shows a client-mode panel: the "Use Google
 Workspace" toggle, usable without a local token, with no local sign-in, account,
