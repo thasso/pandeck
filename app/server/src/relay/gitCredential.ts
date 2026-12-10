@@ -35,7 +35,12 @@ import type { Readable, Writable } from "node:stream";
 import { parseArgs } from "node:util";
 import { GIT_PUSH_PREFIX } from "./gitPushPath.ts";
 
-/** Copies of `gateway/clientMethods.ts`'s, pinned by the cross test. */
+/**
+ * Copies of `gateway/clientMethods.ts`'s, pinned by the cross test. The
+ * version stays 1.12 (Task-1608's `tempo.api`, which the helper never sends):
+ * the helper answers no edge → client request, and from 1.13 (Task-1551) the
+ * edge pushes `tools.changed`.
+ */
 export const GIT_CREDENTIAL_CLIENT_VERSION = "gateway-client/1.12";
 export const GIT_CREDENTIAL_METHOD = "git.credential";
 export const GIT_PUSH_TICKET_METHOD = "git.pushTicket";

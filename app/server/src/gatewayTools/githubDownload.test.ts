@@ -186,6 +186,7 @@ function callerOf(
   const reads: string[] = [];
   return {
     clientId: "client-download-1",
+    exposed: () => true,
     reads,
     credential: (integration) => {
       reads.push(integration);

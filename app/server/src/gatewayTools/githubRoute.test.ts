@@ -130,6 +130,7 @@ function callerOf(state: { user: UserKey; pat: PatKey }) {
   const reads: string[] = [];
   const caller: ToolCaller = {
     clientId: CLIENT_ID,
+    exposed: () => true,
     credential: (integration) => {
       reads.push(integration);
       return Promise.resolve(USER[state.user]);
@@ -912,6 +913,7 @@ test("V3d: a token of id 1, the connection reconnected as id 2, refused, locked,
   };
   const caller: ToolCaller = {
     clientId: CLIENT_ID,
+    exposed: () => true,
     credential: () => Promise.resolve(state.user),
     githubPat: () => Promise.resolve(state.pat),
   };

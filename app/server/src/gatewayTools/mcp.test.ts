@@ -45,15 +45,27 @@ const listedHost = (
 });
 
 async function serve(
-  host: Pick<ToolHost, "mcpList" | "mcpCall">,
+  host: Pick<ToolHost, "mcpList" | "mcpCall"> &
+    Partial<Pick<ToolHost, "mcpNames">>,
   options: McpHandlerOptions = {},
   credential: McpCaller["credential"] = () =>
     Promise.resolve({ ok: false, absent: true }),
+  exposed: McpCaller["exposed"] = () => true,
 ): Promise<{ url: string; lines: string[] }> {
   const lines: string[] = [];
-  const handle = createMcpHandler(host, (line) => lines.push(line), options);
+  // A fake without `mcpNames` admits what it lists.
+  const handle = createMcpHandler(
+    {
+      mcpList: (filter) => host.mcpList(filter),
+      mcpCall: (name, args, caller) => host.mcpCall(name, args, caller),
+      mcpNames: () =>
+        host.mcpNames?.() ?? host.mcpList(() => true).map((tool) => tool.name),
+    },
+    (line) => lines.push(line),
+    options,
+  );
   const server = http.createServer((req, res) =>
-    handle(req, res, { clientId: "client-1", credential }),
+    handle(req, res, { clientId: "client-1", credential, exposed }),
   );
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   open.push({
@@ -330,7 +342,7 @@ test("`/mcp` has no GitHub write tool: none is listed, and github_mutate_issue i
   );
   const { host } = createEdgeTools({ log: () => {} });
   const github = host
-    .mcpList()
+    .mcpList(() => true)
     .filter((tool) => tool.name.startsWith("github_"));
   assert.deepEqual(
     github.filter((tool) => tool.effect !== "read").map((tool) => tool.name),

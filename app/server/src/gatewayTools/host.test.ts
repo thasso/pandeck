@@ -63,6 +63,7 @@ function caller(
 ): ToolCaller {
   return {
     clientId: "client-1",
+    exposed: () => true,
     credential: () => outcome(),
     ...(signal ? { signal } : {}),
   };
@@ -71,7 +72,7 @@ function caller(
 test("the registry lists Jira's, Confluence's, Slack's, GitHub's and Google's read tools with their schemas, effect and action key", () => {
   const host = createToolHost(EDGE_TOOLS, { log: () => {} });
   assert.deepEqual(
-    host.list().map((t) => [t.name, t.effect, t.actionKey]),
+    host.list(() => true).map((t) => [t.name, t.effect, t.actionKey]),
     [
       ["jira_get_issue", "read", "jira:read"],
       ["jira_search_issues", "read", "jira:read"],
@@ -109,7 +110,7 @@ test("the registry lists Jira's, Confluence's, Slack's, GitHub's and Google's re
       ["google_gmail_archive", "write", "google:write"],
     ],
   );
-  const [listed] = host.list();
+  const [listed] = host.list(() => true);
   assert.deepEqual(listed!.inputSchema.required, ["issue"]);
   assert.equal(listed!.inputSchema.additionalProperties, false);
 });
@@ -380,6 +381,7 @@ test("a Slack tool asks the vault for Slack and gets the decoded view", async ()
     {},
     {
       clientId: "client-1",
+      exposed: () => true,
       credential: (integration) => {
         asked.push(integration);
         return Promise.resolve({
@@ -395,6 +397,7 @@ test("a Slack tool asks the vault for Slack and gets the decoded view", async ()
     { issue: "OPS-1" },
     {
       clientId: "client-1",
+      exposed: () => true,
       credential: (integration) => {
         asked.push(integration);
         return Promise.resolve({ ok: false, absent: true });

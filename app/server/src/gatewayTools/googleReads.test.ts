@@ -103,6 +103,7 @@ function callerOf(
   const reads: string[] = [];
   return {
     clientId: "client-google-1",
+    exposed: () => true,
     reads,
     ...(signal ? { signal } : {}),
     credential: (integration) => {
@@ -602,6 +603,7 @@ describe("Meet missing-filter preflight precedes credentials and timezone", () =
       let credentialReads = 0;
       const caller: ToolCaller = {
         clientId: "client-google-1",
+        exposed: () => true,
         credential: () => {
           credentialReads += 1;
           throw new Error("credential read must not run");
@@ -624,6 +626,7 @@ describe("Meet missing-filter preflight precedes credentials and timezone", () =
       let credentialReads = 0;
       const caller: ToolCaller = {
         clientId: "client-google-1",
+        exposed: () => true,
         credential: () => {
           credentialReads += 1;
           return Promise.resolve(outcome);
@@ -684,6 +687,7 @@ describe("AC2 credential outcomes reach no Google request", () => {
       const reads: string[] = [];
       const caller: ToolCaller = {
         clientId: "client-google-1",
+        exposed: () => true,
         credential: (integration) => {
           reads.push(integration);
           return Promise.resolve(outcome);

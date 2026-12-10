@@ -86,6 +86,7 @@ function fileCaller(signal?: AbortSignal): ToolCaller & {
   const fns: (() => void)[] = [];
   const caller = {
     clientId: "client-1",
+    exposed: () => true,
     reads: 0,
     registered: 0,
     credential: () => {
@@ -328,11 +329,11 @@ test("a file tool without file.mcp is off the /mcp listing and unknown to mcpCal
     fileBudget: budget,
   });
   assert.deepEqual(
-    host.list().map((tool) => tool.name),
+    host.list(() => true).map((tool) => tool.name),
     ["fixture_file", "plain"],
   );
   assert.deepEqual(
-    host.mcpList().map((tool) => tool.name),
+    host.mcpList(() => true).map((tool) => tool.name),
     ["plain"],
   );
   const caller = fileCaller();
@@ -366,7 +367,7 @@ test("on /mcp a file tool lists its /mcp description and limit text and runs und
     ],
     { log: () => {}, fileBudget: budget },
   );
-  const [listed] = host.mcpList();
+  const [listed] = host.mcpList(() => true);
   assert.deepEqual(Object.keys(listed!).sort(), [
     "description",
     "effect",
@@ -379,8 +380,8 @@ test("on /mcp a file tool lists its /mcp description and limit text and runs und
     description: "Largest file on /mcp.",
   });
   // The client listing is untouched.
-  assert.equal(host.list()[0]!.description, "A test file tool.");
-  assert.deepEqual(host.list()[0]!.inputSchema.properties.maxBytes, {
+  assert.equal(host.list(() => true)[0]!.description, "A test file tool.");
+  assert.deepEqual(host.list(() => true)[0]!.inputSchema.properties.maxBytes, {
     type: "number",
   });
 
@@ -427,7 +428,7 @@ test("the listing carries a file tool's limits", () => {
   const host = createToolHost([fileTool(() => Promise.resolve({}))], {
     log: () => {},
   });
-  assert.deepEqual(host.list()[0]!.file, SPEC);
+  assert.deepEqual(host.list(() => true)[0]!.file, SPEC);
 });
 
 test("without the output seam a file call is refused before the permit and the credential (P7A-R2)", async () => {

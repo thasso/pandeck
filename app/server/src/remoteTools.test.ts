@@ -334,7 +334,7 @@ const GITHUB_READ_NAMES = [
 
 test("GitHub accepts the edge's eleven real reads as listed, and only those (Task-1449)", () => {
   const github = createEdgeTools({ log: () => {} })
-    .host.list()
+    .host.list(() => true)
     .filter((t) => t.name.startsWith("github_"));
   // Beside the reads, the edge lists one GitHub file tool (Task-1566), which
   // Pandeck admits only as its FILE_TOOLS row (the file test below).
@@ -383,7 +383,7 @@ test("GitHub accepts the edge's eleven real reads as listed, and only those (Tas
 test("GitHub's reads follow Settings → GitHub, not Jira's toggle (Task-1449)", async () => {
   install();
   const read = createEdgeTools({ log: () => {} })
-    .host.list()
+    .host.list(() => true)
     .find((t) => t.name === "github_get_issue")!;
   applyListing(acceptRemoteTools([JIRA_GET_ISSUE, read]));
   try {
@@ -456,7 +456,7 @@ test("the edge's real confluence_mutate_page is accepted only as its reserved tw
     log: () => {},
     atlassianScopes: ["delete:page:confluence", "delete:attachment:confluence"],
   })
-    .host.list()
+    .host.list(() => true)
     .filter((t) =>
       ["confluence_mutate_page", "confluence_get_page"].includes(t.name),
     );
@@ -664,7 +664,7 @@ test("a reserved name's description and schema are neither checked nor kept: mis
 
 test("the edge's real jira_mutate_issue, whose schema is over the read bound, is accepted as its write (D1 positive control)", () => {
   const listed = createEdgeTools({ log: () => {} })
-    .host.list()
+    .host.list(() => true)
     .find((t) => t.name === "jira_mutate_issue")!;
   assert.ok(JSON.stringify(listed.inputSchema).length > 4_096);
   assert.equal(listed.twoPhase, true);
@@ -771,7 +771,7 @@ test("dispatchable as two-phase only for a currently listed, accepted write of a
 /** The edge's real download entry (Task-1441 P7a), as `tools.list` lists it. */
 const edgeDownload = (): Record<string, unknown> => {
   const listed = createEdgeTools({ log: () => {} })
-    .host.list()
+    .host.list(() => true)
     .find((entry) => entry.name === "confluence_download_attachment");
   assert.ok(listed);
   return JSON.parse(JSON.stringify(listed)) as Record<string, unknown>;
@@ -853,7 +853,7 @@ test("a file entry failing any one condition is dropped, never read as a read to
 /** The edge's real GitHub download entry (Task-1566), as listed. */
 const edgeGithubDownload = (): Record<string, unknown> => {
   const listed = createEdgeTools({ log: () => {} })
-    .host.list()
+    .host.list(() => true)
     .find((entry) => entry.name === "github_download_file");
   assert.ok(listed);
   return JSON.parse(JSON.stringify(listed)) as Record<string, unknown>;
@@ -942,7 +942,7 @@ test("a file tool's limits are offered only while it is dispatchable", () => {
 test("the test-only file tool is never admitted, under its own key or a mapped product's (H3)", () => {
   const [listed] = createToolHost([fixtureFileTool()], {
     log: () => {},
-  }).list();
+  }).list(() => true);
   assert.ok(listed && "file" in listed);
   const entry = JSON.parse(JSON.stringify(listed)) as Record<string, unknown>;
   for (const actionKey of [
@@ -977,7 +977,7 @@ const GOOGLE_EDGE_NAMES = [
 
 function edgeGoogleListing() {
   const listed = createEdgeTools({ log: () => {} })
-    .host.list()
+    .host.list(() => true)
     .filter((t) => t.name.startsWith("google_"));
   assert.deepEqual(
     listed.map((t) => t.name),

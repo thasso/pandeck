@@ -27,6 +27,7 @@ afterEach(() => {
 
 const caller: ToolCaller = {
   clientId: "client-1",
+  exposed: () => true,
   credential: () =>
     Promise.resolve({ ok: true, credential: encodeAtlassianCredential(FAKE) }),
 };
@@ -216,6 +217,7 @@ test("with the vault's OAuth view: the fixed Jira base for the cloud id, Bearer,
     { issue: "OPS-1" },
     {
       clientId: "client-1",
+      exposed: () => true,
       credential: () => Promise.resolve({ ok: true, credential: view }),
     },
   );
@@ -257,6 +259,7 @@ test("a 401 or 403 on the vault's OAuth view says to sign in with Atlassian agai
       { issue: "OPS-1" },
       {
         clientId: "client-1",
+        exposed: () => true,
         credential: () => Promise.resolve({ ok: true, credential: view }),
       },
     );

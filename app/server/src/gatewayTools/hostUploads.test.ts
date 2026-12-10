@@ -66,6 +66,7 @@ function client(options: { onSettled?: false } = {}) {
   let reads = 0;
   const caller: ToolCaller = {
     clientId: "client-1",
+    exposed: () => true,
     credential: () => {
       reads += 1;
       return Promise.resolve({

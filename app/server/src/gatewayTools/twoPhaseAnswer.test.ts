@@ -429,6 +429,7 @@ describe("F004: a failure after the apply started keeps its records", () => {
     );
   const caller = {
     clientId: "client-1",
+    exposed: () => true,
     credential: () =>
       Promise.resolve({
         ok: true as const,

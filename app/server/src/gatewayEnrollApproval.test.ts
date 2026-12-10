@@ -149,6 +149,7 @@ const TOOLS: EdgeTools = {
     keyedApi: () => Promise.reject(new Error("unused")),
     tempoApi: () => Promise.reject(new Error("unused")),
     list: () => [],
+    mcpNames: () => [],
     callForClient: () => Promise.reject(new Error("unused")),
     prepare: () => Promise.reject(new Error("unused")),
     apply: () => Promise.reject(new Error("unused")),

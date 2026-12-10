@@ -97,6 +97,7 @@ function caller(options: CallOptions = {}): ToolCaller & { reads: number } {
   const counted = {
     reads: 0,
     clientId: "client-1",
+    exposed: () => true,
     credential: () => {
       counted.reads += 1;
       return options.credentialDelayMs === undefined
@@ -1359,6 +1360,7 @@ const MCP_HEADERS = {
 
 const mcpCaller = {
   clientId: "client-1",
+  exposed: () => true,
   credential: () =>
     Promise.resolve({
       ok: true as const,

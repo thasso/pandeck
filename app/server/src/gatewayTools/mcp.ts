@@ -29,6 +29,9 @@
  * - `/mcp` lists and runs what the host's `mcpList` admits (Task-1441 P7b):
  *   a file tool only with `file.mcp`. A call of any other name answers
  *   "No such tool." before any vault read.
+ * - The user's tool exposure policy (Task-1551, the caller's `exposed`)
+ *   drops a tool turned off for `/mcp` from `tools/list`; the host refuses
+ *   its call with a fixed text before any vault read.
  * - A file answer (P7b, `mcpFileResult.ts`) is a metadata text part and one
  *   file part: text, image or blob. An image or blob crosses the SDK as a
  *   per-call placeholder that must occur exactly once in the answer, and its
@@ -79,6 +82,8 @@ const FALLBACK_ERROR_TEXT = "The request failed.";
 /** The caller the gateway hands in: the client and its credential reads. */
 export interface McpCaller extends CredentialSource {
   clientId: string;
+  /** Whether the user's policy offers `name` on `/mcp` (Task-1551). */
+  exposed(name: string): boolean;
 }
 
 export interface McpHandlerOptions {
@@ -203,7 +208,7 @@ function readBody(req: http.IncomingMessage): Promise<Body> {
  * `callForClient`, `prepare` or `apply` (Task-1463 P6a).
  */
 export function createMcpHandler(
-  host: Pick<ToolHost, "mcpList" | "mcpCall">,
+  host: Pick<ToolHost, "mcpList" | "mcpNames" | "mcpCall">,
   log: (line: string) => void,
   options: McpHandlerOptions = {},
 ): (
@@ -339,16 +344,19 @@ export function createMcpHandler(
     });
     // A file tool is listed and run only with `file.mcp` (Task-1441 P7b).
     server.setRequestHandler(ListToolsRequestSchema, () => ({
-      tools: host.mcpList().map((tool) => ({
-        name: tool.name,
-        description: tool.description,
-        inputSchema: tool.inputSchema,
-        annotations: { readOnlyHint: tool.effect === "read" },
-      })),
+      tools: host
+        .mcpList((name) => caller.exposed(name))
+        .map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          inputSchema: tool.inputSchema,
+          annotations: { readOnlyHint: tool.effect === "read" },
+        })),
     }));
     server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-      // A request string is only compared, never logged or echoed.
-      if (!host.mcpList().some((tool) => tool.name === request.params.name))
+      // A request string is only compared, never logged or echoed. A name
+      // `/mcp` admits but the policy turns off is refused by the host.
+      if (!host.mcpNames().includes(request.params.name))
         return {
           content: [{ type: "text", text: NO_SUCH_TOOL }],
           isError: true,
@@ -359,6 +367,7 @@ export function createMcpHandler(
         request.params.arguments,
         {
           clientId: caller.clientId,
+          exposed: (name) => caller.exposed(name),
           credential: (integration, signal) =>
             caller.credential(integration, signal),
           // Only with the edge's switch on (Task-1566); never made up here.

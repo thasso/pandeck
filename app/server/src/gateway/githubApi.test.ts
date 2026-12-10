@@ -63,6 +63,7 @@ type Request = {
   query?: Record<string, string>;
   body?: unknown;
   ifNoneMatch?: string;
+  tool?: string;
 };
 
 const payloadOf = (request: Request): Payload => ({ json: request });
@@ -1535,9 +1536,11 @@ function stubVault(
 function edge(
   vault = stubVault(),
   limits: Partial<GithubApiLimits> = {},
+  toolOff: (userId: string, tool: string) => boolean = () => false,
 ): { api: ReturnType<typeof createGithubApi>; logs: string[] } {
   const logs: string[] = [];
   const api = createGithubApi({
+    toolOff,
     vault: vault.port,
     log: (line) => logs.push(line),
     endpoint: fake.endpoint,
@@ -1918,6 +1921,117 @@ test("every refusal costs 0 vault and 0 GitHub calls, is a typed failure without
     assert.ok(!text.includes(GATEWAY_REFUSAL_MARKER));
 });
 
+test("Task-1551: a request tagged with a tool the user turned off is github_tool_off after the allowlist, at 0 vault and 0 GitHub calls", async () => {
+  fake.script.other = answer;
+  fake.script.repo = answer;
+  const vault = stubVault();
+  const asked: [string, string][] = [];
+  const { api, logs } = edge(vault, {}, (userId, tool) => {
+    asked.push([userId, tool]);
+    return userId === "u1" && tool === "github_mutate_issue";
+  });
+  const signal = new AbortController().signal;
+  const labelsAdd = {
+    method: "POST",
+    path: `${repo}/issues/12/labels`,
+    body: { labels: [LABEL] },
+  };
+  const refused = await failure(
+    api.call(
+      payloadOf({ ...labelsAdd, tool: "github_mutate_issue" }),
+      CLIENT,
+      signal,
+    ),
+  );
+  assert.deepEqual(refused, {
+    code: "github_tool_off",
+    message: "This tool is turned off for Pandeck on the gateway page.",
+  });
+  assert.equal(refused.message, GITHUB_API_FAILURES.github_tool_off);
+  assert.ok(!refused.message.includes(GATEWAY_REFUSAL_MARKER));
+  assert.deepEqual(asked, [["u1", "github_mutate_issue"]]);
+  assert.equal(vault.calls.length, 0);
+  assert.equal(fake.seen.length, 0);
+  assert.equal(api.inFlight, 0);
+  assert.match(
+    logs.at(-1)!,
+    /^github\.api: issues\.labelsAdd github_tool_off \d+ms via none$/,
+  );
+
+  // A disallowed request is refused by the allowlist first: the tag is not
+  // consulted.
+  const notAllowed = await failure(
+    api.call(
+      payloadOf({
+        method: "GET",
+        path: "/user/emails",
+        tool: "github_mutate_issue",
+      }),
+      CLIENT,
+      signal,
+    ),
+  );
+  assert.equal(notAllowed.code, "github_not_allowed");
+  assert.equal(asked.length, 1);
+
+  // The same tool for another user, another tool, and no tag all go out.
+  await api.call(
+    payloadOf({ ...labelsAdd, tool: "github_mutate_issue" }),
+    { id: "c_other", userId: "u2" },
+    signal,
+  );
+  await api.call(
+    payloadOf({ method: "GET", path: repo, tool: "github_get_ref_checks" }),
+    CLIENT,
+    signal,
+  );
+  await api.call(payloadOf(labelsAdd), CLIENT, signal);
+  assert.equal(fake.seen.length, 3);
+  assert.equal(vault.calls.length, 3);
+  // The tag is attribution only: nothing of it reaches GitHub.
+  for (const seen of fake.seen)
+    assert.ok(!JSON.stringify(seen).includes("github_mutate_issue"));
+  assert.deepEqual(asked.slice(1), [
+    ["u2", "github_mutate_issue"],
+    ["u1", "github_get_ref_checks"],
+  ]);
+});
+
+test("Task-1551: `tool` decodes only as a Pandeck-hosted tool name; anything else is invalid_params before any effect", async () => {
+  assert.deepEqual(
+    decodeGithubApiRequest(
+      payloadOf({ method: "GET", path: repo, tool: "github_get_ref_checks" }),
+    ),
+    { method: "GET", path: repo, query: {}, tool: "github_get_ref_checks" },
+  );
+  assert.equal(
+    "tool" in decodeGithubApiRequest(payloadOf({ method: "GET", path: repo })),
+    false,
+  );
+  const vault = stubVault();
+  const { api } = edge(vault, {}, () => true);
+  for (const tool of [
+    "jira_get_issue",
+    "github_list_notifications",
+    "github_watch_pull_request_checks",
+    "",
+    7,
+    null,
+    ["github_mutate_issue"],
+  ]) {
+    const outcome = await failure(
+      api.call(
+        payloadOf({ method: "GET", path: repo, tool } as unknown as Request),
+        CLIENT,
+        new AbortController().signal,
+      ),
+    );
+    assert.equal(outcome.code, "invalid_params", String(tool));
+  }
+  assert.equal(vault.calls.length, 0);
+  assert.equal(fake.seen.length, 0);
+});
+
 test("F003: a type qualifier counts only outside quotes; unmatched or escaped quotes are refused", () => {
   const search = (q: string): Request => ({
     method: "GET",
@@ -2168,6 +2282,7 @@ test("Task-1450: a new write id on the PAT route follows the identity table; a r
     const reads: string[] = [];
     const logs: string[] = [];
     const api = createGithubApi({
+      toolOff: () => false,
       vault: {
         integrationGet: async (_userId: string, integration: string) => {
           reads.push(integration);
