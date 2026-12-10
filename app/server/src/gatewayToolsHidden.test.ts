@@ -43,7 +43,7 @@ updateSlackSettings({ enabled: true });
 const HIDDEN = ["github_mutate_issue", "jira_mutate_issue", "slack_search"];
 const NO_LONGER = (name: string) => `The gateway no longer offers ${name}.`;
 
-/** The edge read, offered by a 1.8 listing, as the link applies it. */
+/** The edge read, offered by a 1.9 listing, as the link applies it. */
 const SLACK_SEARCH = remoteTools.acceptRemoteTools([
   {
     name: "slack_search",

@@ -49,8 +49,8 @@
  *   inputSchema, effect, actionKey}`, and `twoPhase: true` on a write tool
  *   that runs as `tools.prepare` and `tools.apply` (1.1, Task-1463 P6a), or
  *   `file: {limitParam, defaultBytes, maxBytes}` on a file tool (1.2,
- *   Task-1441 P7a). From 1.8 (Task-1551) the list holds only the tools the
- *   user's tool exposure policy offers to Pandeck, and to a 1.8 client the
+ *   Task-1441 P7a). From 1.9 (Task-1551) the list holds only the tools the
+ *   user's tool exposure policy offers to Pandeck, and to a 1.9 client the
  *   answer adds `localToolsOff`: the sorted names of the tools Pandeck hosts
  *   itself (its GitHub writes and `github_get_ref_checks`) that the user
  *   turned off for Pandeck; Pandeck hides them. An older client gets no
@@ -154,7 +154,7 @@
  *   `github_pat_other_user`, `github_identity_unproven` or the vault's
  *   code, with nothing sent. No token record, or the switch off: the user's
  *   connection exactly as without the key.
- * - `tool` (1.8, Task-1551): the Pandeck-hosted tool the request is for,
+ * - `tool` (1.9, Task-1551): the Pandeck-hosted tool the request is for,
  *   one of `PANDECK_HOSTED_TOOLS`, else `invalid_params`. When the user
  *   turned that tool off for Pandeck the edge refuses `github_tool_off`
  *   after the allowlist and before any vault or GitHub call. A request
@@ -207,8 +207,8 @@
  *
  * Gateway → client: `accounts.changed {accounts}`, the full list after any
  * change, and `logins.event {loginId, accountId, event}`, each answered `{}`.
- * From 1.8 (Task-1551), `tools.changed {}` after the user's tool exposure
- * policy changed, only to that user's 1.8 connections, answered `{}`: the
+ * From 1.9 (Task-1551), `tools.changed {}` after the user's tool exposure
+ * policy changed, only to that user's 1.9 connections, answered `{}`: the
  * client lists the tools again.
  */
 import { createHash } from "node:crypto";
@@ -323,7 +323,7 @@ export const CLIENT_METHODS = {
   /** Gateway → client. */
   accountsChanged: "accounts.changed",
   loginEvent: "logins.event",
-  /** Gateway → client, 1.8 (Task-1551). */
+  /** Gateway → client, 1.9 (Task-1551). */
   toolsChanged: "tools.changed",
 } as const;
 
@@ -409,7 +409,7 @@ export const GITHUB_API_FAILURES = {
     "The personal access token on the gateway belongs to another GitHub account than your GitHub connection; replace or remove it on the gateway page.",
   github_identity_unproven:
     "Your GitHub connection on the gateway needs to be connected again before its personal access token can be used; reconnect or remove GitHub on the gateway page.",
-  // 1.8 (Task-1551): a request tagged with a tool the user turned off.
+  // 1.9 (Task-1551): a request tagged with a tool the user turned off.
   github_tool_off: "This tool is turned off for Pandeck on the gateway page.",
 } as const;
 export type GithubApiFailure = keyof typeof GITHUB_API_FAILURES;
@@ -881,9 +881,9 @@ export function decodeToolListing(payload: Payload): unknown[] {
 }
 
 /**
- * A `tools.list` answer's `localToolsOff` (1.8): the Pandeck-hosted tools
+ * A `tools.list` answer's `localToolsOff` (1.9): the Pandeck-hosted tools
  * the user turned off for Pandeck, sorted and without repeats. An edge
- * before 1.8 sends none, which is none off; a name this side does not host
+ * before 1.9 sends none, which is none off; a name this side does not host
  * is skipped, so a newer edge's list stays readable.
  */
 export function decodeLocalToolsOff(payload: Payload): string[] {
@@ -1301,7 +1301,7 @@ export interface GithubApiRequest {
    */
   credential?: "pat";
   /**
-   * 1.8 (Task-1551): the Pandeck-hosted tool this request is for, checked
+   * 1.9 (Task-1551): the Pandeck-hosted tool this request is for, checked
    * against the user's policy; attribution only, it changes no routing.
    */
   tool?: string;
@@ -1335,7 +1335,7 @@ function githubApiQuery(value: unknown): Record<string, string> {
 }
 
 /**
- * `github.api` (1.6; `credential` 1.7; `tool` 1.8): the request's shape only, before the allowlist and
+ * `github.api` (1.6; `credential` 1.7; `tool` 1.9): the request's shape only, before the allowlist and
  * before anything is asked of the vault or GitHub. Exactly the known keys,
  * `method` and `path` required, and no stream; anything else is
  * `invalid_params`.

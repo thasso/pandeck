@@ -2530,32 +2530,32 @@ path above.
   gateway's tools.
 - **Hidden gateway tools** (Task-1551, `remoteTools.ts`, `gatewayClientLink.ts`;
   the user's switches are "Tool exposure policy" under "Tools on the edge"). On
-  the gateway's `tools.changed` (1.8) the link calls `tools.list` again: one run
+  the gateway's `tools.changed` (1.9) the link calls `tools.list` again: one run
   at a time and at most one more after it, however many pushes arrive meanwhile.
   A push that arrives while the link is still connecting relists once the
   connection is published. A listing for a connection that is no longer current
-  is dropped, and a failed relist keeps the current tools. A 1.8 answer also
+  is dropped, and a failed relist keeps the current tools. A 1.9 answer also
   carries `localToolsOff`, the Pandeck-hosted tools (the eleven GitHub writes
   and `github_get_ref_checks`, which Pandeck runs itself on `github.api`) the
   user turned off for Pandeck. Pandeck keeps only those names and fails a
-  listing whose field is not an array. A 1.7 edge sends neither, so nothing is
-  turned off there. The hidden names are every gateway name accepted this boot
-  that the latest listing does not offer, plus `localToolsOff`, sorted. They
-  travel as the integration gates' `gatewayToolsHidden` (`tools/toolPolicy.ts`),
-  compared by value. Claude's per-call active set and pi's snapshot leave them
-  out, `find_tools` loads none of them, and a change reaches live sessions once,
-  as `tools/list_changed` and pi's gate command. A stale Claude call is refused
-  by `resolveSessionTool`. A stale pi call is refused by the server binding
-  (`piAppToolUnavailableReason` in `piSdk/piStore.ts`) before its execute, its
-  config and any transport, with "The gateway no longer offers <name>.". Plan
-  mode's refusal comes first. Accepted limit: a pi session registers its tool
-  universe at open, so a gateway tool first listed after that is available only
-  to a session opened later. A known tool that was hidden at open comes back
-  when the gateway offers it again. Each GitHub write and
-  `github_get_ref_checks` builds its config with its own name
-  (`githubWriteConfigFor(owner, repo, tool)`, `githubToolConfig` in
+  listing whose field is not an array. An edge before 1.9 sends neither, so
+  nothing is turned off there. The hidden names are every gateway name accepted
+  this boot that the latest listing does not offer, plus `localToolsOff`,
+  sorted. They travel as the integration gates' `gatewayToolsHidden`
+  (`tools/toolPolicy.ts`), compared by value. Claude's per-call active set and
+  pi's snapshot leave them out, `find_tools` loads none of them, and a change
+  reaches live sessions once, as `tools/list_changed` and pi's gate command. A
+  stale Claude call is refused by `resolveSessionTool`. A stale pi call is
+  refused by the server binding (`piAppToolUnavailableReason` in
+  `piSdk/piStore.ts`) before its execute, its config and any transport, with
+  "The gateway no longer offers <name>.". Plan mode's refusal comes first.
+  Accepted limit: a pi session registers its tool universe at open, so a gateway
+  tool first listed after that is available only to a session opened later. A
+  known tool that was hidden at open comes back when the gateway offers it
+  again. Each GitHub write and `github_get_ref_checks` builds its config with
+  its own name (`githubWriteConfigFor(owner, repo, tool)`, `githubToolConfig` in
   `remoteGithub.ts`). The link adds `tool` to that `github.api` request only
-  when the current connection's handshake named 1.8 or later, deciding for each
+  when the current connection's handshake named 1.9 or later, deciding for each
   send, so a retry after a reconnect to an older edge sends none. The edge's
   `github_tool_off` shows "This tool is turned off for Pandeck on the gateway
   page.", is not retried and keeps the coverage. Log lines:
@@ -3998,21 +3998,27 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   tools at start (Pandeck for each, `/mcp` where `/mcp` admits it), the
   Pandeck-hosted tools (Pandeck only), and `github_list_notifications`, shown
   with no channel yet. A channel that cannot run a tool is not available and
-  cannot be set. The host (`gatewayTools/host.ts`) takes the policy only as each
-  caller's `exposed` predicate for its channel. Its listings drop what the user
-  turned off. `call`, `callForClient`, `prepare`, `apply` and `mcpCall` refuse
-  such a tool right after the name lookup, before arguments, file permits,
-  uploads and any credential read. The refusal is `tool_error` with "This tool
-  is turned off for Pandeck on the gateway page." or the `/mcp` text above,
-  logged with the outcome `off`; a refused apply says `effects: "none"`. Missing
-  file: empty. An unreadable file, or one of another version, logs
+  cannot be set. A client-only edge tool (`clientOnly`: Pandeck's Drive and
+  Gmail card previews) is card plumbing, not an agent tool, so it is outside the
+  policy: it has no row, cannot be set, and the host always lists and runs it on
+  the client link, even with every row off. Pandeck's Forgejo tools
+  (`forgejo.api`, Task-1607) are not yet covered: they have no rows and their
+  requests name no tool (follow-up Task-1624). The host (`gatewayTools/host.ts`)
+  takes the policy only as each caller's `exposed` predicate for its channel.
+  Its listings drop what the user turned off. `call`, `callForClient`,
+  `prepare`, `apply` and `mcpCall` refuse such a tool right after the name
+  lookup, before arguments, file permits, uploads and any credential read. The
+  refusal is `tool_error` with "This tool is turned off for Pandeck on the
+  gateway page." or the `/mcp` text above, logged with the outcome `off`; a
+  refused apply says `effects: "none"`. Missing file: empty. An unreadable file,
+  or one of another version, logs
   `toolExposure.json unreadable; using the defaults` once and applies the
   defaults, which can turn a switched-off tool back on. The file stays as it is
   until the next successful set replaces it. Unreadable records are skipped with
   one line, and names the catalog no longer has are kept and inert. This is
   configuration, not a security boundary: every process on an enrolled machine
   runs as the user and can reach both the client link and `/mcp`. A Pandeck
-  before 1.8 sends no `tool` on `github.api`, so its Pandeck-hosted calls are
+  before 1.9 sends no `tool` on `github.api`, so its Pandeck-hosted calls are
   not refused there, and it ignores `localToolsOff`. A pi session's tool
   universe is fixed at open ("Hidden gateway tools" under Client mode).
 - **MCP tokens.** `gateway:admin clients mcp-token <clientId>` mints one
@@ -4297,10 +4303,10 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   `jira_mutate_issue` or `confluence_mutate_page` through `tools.call` must move
   to the two phases. `/mcp` keeps its one-call writes. `tools.list` lists only
   the tools the client's user exposes for Pandeck, and every `tools.*` call of
-  another is refused as in "Tool exposure policy". For a 1.8 client the answer
+  another is refused as in "Tool exposure policy". For a 1.9 client the answer
   adds `localToolsOff`, the Pandeck-hosted tools that user turned off for
   Pandeck, sorted (Task-1551). After the user changes a switch on the page, the
-  edge sends `tools.changed {}` to that user's 1.8 connections only, answered
+  edge sends `tools.changed {}` to that user's 1.9 connections only, answered
   `{}`; a failed push logs `client <id> tools.changed: failed`.
 - **Two-phase writes** (`gateway-client/1.1`, Task-1463 P6a). `tools.list` marks
   `jira_mutate_issue`, `confluence_mutate_page` and `google_gmail_archive` (its
@@ -4973,13 +4979,13 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   refusal sends nothing and never falls back to the user's token. Without the
   switch, or without the key, the call is exactly the user's path.
 
-  `tool` (1.8, Task-1551) names the Pandeck-hosted tool the request is for, one
+  `tool` (1.9, Task-1551) names the Pandeck-hosted tool the request is for, one
   of the eleven GitHub writes or `github_get_ref_checks`; any other value is
   `invalid_params`. When the user turned that tool off for Pandeck, the edge
   refuses `github_tool_off` ("This tool is turned off for Pandeck on the gateway
   page.") after the allowlist and before its slot, any vault read and GitHub.
   The tag never changes routing or credential. A request without it is served as
-  before; Pandeck before 1.8 never sends it, so its calls are not refused ("Tool
+  before; Pandeck before 1.9 never sends it, so its calls are not refused ("Tool
   exposure policy").
 
   | Token record                   | Connection                              | Answer                             |
@@ -5074,7 +5080,7 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   | -------------------------- | ----------------------------------------------------------- |
   | `invalid_params`           | the request's shape, before anything else                   |
   | `github_not_allowed`       | no allowlist entry matches, before any vault or GitHub call |
-  | `github_tool_off`          | `tool` names a tool the user turned off for Pandeck (1.8)   |
+  | `github_tool_off`          | `tool` names a tool the user turned off for Pandeck (1.9)   |
   | `github_busy`              | 8 calls of this client or 32 of the edge in flight          |
   | `github_not_connected`     | the vault holds no GitHub record for the user               |
   | `github_reconnect`         | the record's sign-in was refused                            |
@@ -5804,7 +5810,7 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub and
     `400 bad_request`) and answers the new list. An unknown tool is
     `404 unknown_tool`, a channel that cannot run it `409 unavailable_channel`,
     and a failed write `503 unavailable` with nothing changed. Only a stored
-    change sends that user's 1.8 connections `tools.changed`. Without the port
+    change sends that user's 1.9 connections `tools.changed`. Without the port
     both routes are 404 and the page shows no section. The page's Tools section,
     after Clients, groups the rows by integration (the name's prefix), marks
     writes, shows each cell as a switch saying "default" or "set", with Reset

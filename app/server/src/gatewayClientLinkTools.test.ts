@@ -4,7 +4,7 @@
  * more queued; a failed relist keeps the current tools; `localToolsOff` is
  * kept, an older edge's missing one is none; the hidden names are every
  * known tool the latest listing dropped plus the ones turned off. A
- * Pandeck-hosted tool's `github.api` request names its tool to a 1.8 edge
+ * Pandeck-hosted tool's `github.api` request names its tool to a 1.9 edge
  * only, decided per send on the connection that carries it, across a
  * reconnect too. A stub edge over a Unix socket; every value is fake.
  */
@@ -65,7 +65,7 @@ async function stubEdge(handlers: Record<string, Handler>) {
   const dir = mkdtempSync(join(tmpdir(), "stub-edge-tools-"));
   const socketPath = join(dir, "edge.sock");
   const state = {
-    version: "gateway-client/1.8",
+    version: "gateway-client/1.9",
     connections: [] as InstanceType<typeof WorkerConnection>[],
   };
   const server = net.createServer((socket) => {
@@ -128,7 +128,7 @@ test("tools.changed lists again: dropped tools and turned-off Pandeck tools are 
   assert.equal(await link.ready, true);
   assert.equal(lists, 1);
   assert.deepEqual(remoteTools.remoteHiddenToolNames(), []);
-  assert.ok(lines.includes("the gateway speaks gateway-client/1.8"));
+  assert.ok(lines.includes("the gateway speaks gateway-client/1.9"));
 
   let changes = 0;
   const unsubscribe = subscribeIntegrationToolChanges(() => (changes += 1));
@@ -239,20 +239,20 @@ test("a failed relist keeps the current tools and hidden names", async () => {
   assert.equal(remoteTools.remoteToolDispatchable("jira_stub_a"), true);
 });
 
-test("a 1.7 edge sends no localToolsOff: nothing is turned off, and its version is logged", async () => {
+test("a 1.8 edge sends no localToolsOff: nothing is turned off, and its version is logged", async () => {
   const edge = await stubEdge({
     [CLIENT_METHODS.toolsList]: () =>
       Promise.resolve(encodeClientMessage({ tools: [tool("jira_stub_a")] })),
   });
-  edge.state.version = "gateway-client/1.7";
+  edge.state.version = "gateway-client/1.8";
   const lines: string[] = [];
   const link = linkTo(edge.socketPath, lines);
   assert.equal(await link.ready, true);
   assert.deepEqual(remoteTools.remoteHiddenToolNames(), []);
-  assert.ok(lines.includes("the gateway speaks gateway-client/1.7"));
+  assert.ok(lines.includes("the gateway speaks gateway-client/1.8"));
 });
 
-test("github.api names a Pandeck tool only to a 1.8 edge, decided per send across a reconnect (V8)", async () => {
+test("github.api names a Pandeck tool only to a 1.9 edge, decided per send across a reconnect (V8)", async () => {
   const seen: Array<Record<string, unknown>> = [];
   const edge = await stubEdge({
     [CLIENT_METHODS.toolsList]: () =>
@@ -275,7 +275,7 @@ test("github.api names a Pandeck tool only to a 1.8 edge, decided per send acros
   });
   const link = linkTo(edge.socketPath);
   assert.equal(await link.ready, true);
-  // Resolved once, under the 1.8 edge, and used before and after a reconnect.
+  // Resolved once, under the 1.9 edge, and used before and after a reconnect.
   const pat = githubGatewayPatConfig();
   assert.ok(pat);
   const tagged = githubToolConfig(pat, "github_mutate_issue");
@@ -296,8 +296,9 @@ test("github.api names a Pandeck tool only to a 1.8 edge, decided per send acros
   );
   assert.equal(tagged.gateway.login, "octo-user");
 
-  // The edge restarts older: the same config's next request carries no tool.
-  edge.state.version = "gateway-client/1.7";
+  // The edge restarts older (1.8, Forgejo only): the same config's next
+  // request carries no tool.
+  edge.state.version = "gateway-client/1.8";
   edge.state.connections[0]!.end("edge restarted");
   await vi.waitFor(() => assert.equal(edge.state.connections.length, 2), {
     timeout: 5_000,
@@ -312,8 +313,8 @@ test("github.api names a Pandeck tool only to a 1.8 edge, decided per send acros
   assert.equal(Object.hasOwn(two, "tool"), false);
   assert.equal(two.credential, "pat");
 
-  // And back to 1.8: the tool goes out again.
-  edge.state.version = "gateway-client/1.8";
+  // And back to 1.9: the tool goes out again.
+  edge.state.version = "gateway-client/1.9";
   edge.state.connections[1]!.end("edge restarted");
   await vi.waitFor(() => assert.equal(edge.state.connections.length, 3), {
     timeout: 5_000,

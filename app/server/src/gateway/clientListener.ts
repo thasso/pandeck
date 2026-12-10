@@ -41,9 +41,9 @@
  * from `stateDir` at start, reaches the host only as each caller's `exposed`
  * predicate for its channel (`pandeck` for `tools.*`, `mcp` for `/mcp`):
  * the host lists, refuses and logs by it, this listener builds no tool
- * answer. A 1.8 client's `tools.list` also names the Pandeck-hosted tools
+ * answer. A 1.9 client's `tools.list` also names the Pandeck-hosted tools
  * turned off (`localToolsOff`), its `github.api` may name its tool, and
- * after a change `toolsChanged` tells that user's 1.8 connections.
+ * after a change `toolsChanged` tells that user's 1.9 connections.
  *
  * Gateway client 1.5's `git.pushTicket` (Task-1447, `gitPush.ts`) mints a
  * push ticket for the calling client and one repository, in edge memory
@@ -472,7 +472,7 @@ export interface RunningClientListener {
   /** The users' tool exposure policy (Task-1551), for the gateway page. */
   readonly toolExposure: ToolExposure;
   /**
-   * Tells `userId`'s 1.8 connections that their tool exposure policy
+   * Tells `userId`'s 1.9 connections that their tool exposure policy
    * changed (`tools.changed`), after a successful set.
    */
   toolsChanged(userId: string): void;
@@ -788,7 +788,7 @@ export async function startClientListener(
     }
   };
 
-  /** `tools.changed {}` to `userId`'s 1.8 connections only (Task-1551). */
+  /** `tools.changed {}` to `userId`'s 1.9 connections only (Task-1551). */
   const toolsChanged = (userId: string): void => {
     for (const [connection, client] of connections) {
       if (client.userId !== userId) continue;
@@ -1145,7 +1145,7 @@ export async function startClientListener(
             : {}),
         }),
       ),
-    // Only what the user's policy offers to Pandeck; a 1.8 client also
+    // Only what the user's policy offers to Pandeck; a 1.11 client also
     // learns which of the tools it hosts itself are off (Task-1551).
     [CLIENT_METHODS.toolsList]: (
       _payload,

@@ -44,7 +44,10 @@
  * `apply`, `mcpCall`) refuses such a tool right after the registry lookup,
  * before arguments, file permits, uploads and any credential read, with
  * `PANDECK_TOOL_OFF` or `MCP_TOOL_OFF`, logged as `off`. An apply refused
- * so says `effects: "none"`.
+ * so says `effects: "none"`. A `clientOnly` tool (Pandeck's card previews,
+ * not an agent tool) is outside the policy: the client link always lists and
+ * runs it, whatever `exposed` says, and `clientOnlyNames` keeps it off the
+ * policy's catalog.
  */
 import { createHash } from "node:crypto";
 import {
@@ -179,7 +182,10 @@ export interface ToolHost {
     request: import("./jiraApi.ts").JiraApiRequest,
     caller: ToolCaller,
   ): Promise<import("./jiraApi.ts").JiraApiAnswer>;
-  /** The gateway client's listing: every registered tool `exposed` offers. */
+  /**
+   * The gateway client's listing: every registered tool `exposed` offers,
+   * and every `clientOnly` one whatever it says.
+   */
   list(exposed: (name: string) => boolean): ListedTool[];
   /**
    * `/mcp`'s listing: the tools `mcpVisible` admits (P7b, v07 R2) and
@@ -188,6 +194,8 @@ export interface ToolHost {
   mcpList(exposed: (name: string) => boolean): McpListedTool[];
   /** The names `/mcp` admits, whatever any policy says. */
   mcpNames(): string[];
+  /** The `clientOnly` names: outside the tool exposure policy (Task-1551). */
+  clientOnlyNames(): string[];
   /**
    * `/mcp`'s one call, a write included (v09 U1). A file tool runs under its
    * `file.mcp` spec; one without it is "No such tool.".
@@ -967,6 +975,10 @@ export function createToolHost(
     started: number,
   ) => logged(tool.name, phase, caller, started, { ok: false, code: "off" });
 
+  /** Whether the caller's policy turns `tool` off; never a client-only one. */
+  const off = (tool: ToolDescriptor, caller: ToolCaller): boolean =>
+    !tool.clientOnly && !caller.exposed(tool.name);
+
   /** One call on `route`, logged; never throws. */
   const callOn = async (
     name: string,
@@ -977,11 +989,7 @@ export function createToolHost(
     const started = Date.now();
     const tool = byName.get(name);
     // On `/mcp` a file tool without `file.mcp` stays unknown (`run`).
-    if (
-      tool &&
-      (route === "client" || mcpVisible(tool)) &&
-      !caller.exposed(tool.name)
-    ) {
+    if (tool && (route === "client" || mcpVisible(tool)) && off(tool, caller)) {
       loggedOff(tool, "", caller, started);
       return { answer: offAnswer(route) };
     }
@@ -1024,7 +1032,7 @@ export function createToolHost(
     jiraApi: createJiraApi(log),
     list: (exposed) =>
       tools
-        .filter((tool) => exposed(tool.name))
+        .filter((tool) => tool.clientOnly || exposed(tool.name))
         .map((tool) => ({
           name: tool.name,
           description: tool.description,
@@ -1048,6 +1056,8 @@ export function createToolHost(
         })),
     mcpList: (exposed) => mcpListed.filter((tool) => exposed(tool.name)),
     mcpNames: () => mcpListed.map((tool) => tool.name),
+    clientOnlyNames: () =>
+      tools.filter((tool) => tool.clientOnly).map((tool) => tool.name),
     async mcpCall(name, args, caller) {
       const { answer, uri } = await callOn(name, args, caller, "mcp");
       if (!answer.ok) return answer;
@@ -1067,7 +1077,7 @@ export function createToolHost(
     async callForClient(name, args, caller) {
       const tool = byName.get(name);
       // An off write is refused as off (`callOn`), before its phase rule.
-      if (tool?.effect !== "write" || !caller.exposed(tool.name))
+      if (tool?.effect !== "write" || off(tool, caller))
         return call(name, args, caller);
       const answer: ToolAnswer = {
         ok: false,
@@ -1080,7 +1090,7 @@ export function createToolHost(
     async prepare(name, args, caller, prepareOptions) {
       const started = Date.now();
       const tool = twoPhaseTool(name);
-      if (tool && !caller.exposed(tool.name)) {
+      if (tool && off(tool, caller)) {
         loggedOff(tool, " prepare", caller, started);
         return offAnswer("client");
       }
@@ -1101,7 +1111,7 @@ export function createToolHost(
       // An unknown name never consumes the upload (v09 P1(c) step 1), nor
       // does an off one (Task-1551): nothing is read, consumed or sent.
       const tool = twoPhaseTool(name);
-      if (tool && !caller.exposed(tool.name)) {
+      if (tool && off(tool, caller)) {
         loggedOff(tool, " apply", caller, started);
         return { ...offAnswer("client"), effects: "none" };
       }

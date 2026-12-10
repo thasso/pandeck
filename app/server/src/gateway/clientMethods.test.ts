@@ -24,9 +24,9 @@ import {
   FORGEJO_API_BYTES_MAX,
   COMPAT_ACCOUNTS_MINOR,
   COMPAT_FAILURES,
+  FORGEJO_API_MINOR,
   decodeAccounts,
   decodeCompatSave,
-  gatewayClientSpeaks,
   isCompatFailure,
   GATEWAY_CLIENT_PROTOCOL,
   GATEWAY_CLIENT_VERSION,
@@ -66,8 +66,8 @@ function invalidParams(run: () => unknown): void {
 }
 
 describe("the version", () => {
-  test("is 1.10; every 1.x peer is compatible, another major is not", () => {
-    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.10");
+  test("is 1.11; every 1.x peer is compatible, another major is not", () => {
+    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.11");
     const { compatible } = GATEWAY_CLIENT_PROTOCOL;
     expect(compatible("gateway-client/1.0")).toBe(true);
     expect(compatible("gateway-client/1.1")).toBe(true);
@@ -80,26 +80,29 @@ describe("the version", () => {
     expect(compatible("gateway-client/1.8")).toBe(true);
     expect(compatible("gateway-client/1.9")).toBe(true);
     expect(compatible("gateway-client/1.10")).toBe(true);
+    expect(compatible("gateway-client/1.11")).toBe(true);
     expect(compatible("gateway-client/2.0")).toBe(false);
     expect(compatible("gateway-client/0.9")).toBe(false);
     expect(compatible("gateway-control/1.1")).toBe(false);
   });
 
-  test("1.8 (Task-1551): tools.changed, its minor, and the shown handshake version", () => {
+  test("1.9 (Task-1551): tools.changed, its minor, and the shown handshake version", () => {
     expect(CLIENT_METHODS.toolsChanged).toBe("tools.changed");
-    expect(TOOLS_CHANGED_MINOR).toBe(8);
-    expect(gatewayClientSpeaks("gateway-client/1.8", TOOLS_CHANGED_MINOR)).toBe(
+    expect(TOOLS_CHANGED_MINOR).toBe(9);
+    expect(gatewayClientSpeaks("gateway-client/1.9", TOOLS_CHANGED_MINOR)).toBe(
       true,
     );
-    expect(gatewayClientSpeaks("gateway-client/1.7", TOOLS_CHANGED_MINOR)).toBe(
+    // 1.8 is Task-1607's `forgejo.api` only: no policy capability.
+    expect(FORGEJO_API_MINOR).toBe(8);
+    expect(gatewayClientSpeaks("gateway-client/1.8", TOOLS_CHANGED_MINOR)).toBe(
       false,
     );
     expect(GITHUB_API_FAILURES.github_tool_off).toBe(
       "This tool is turned off for Pandeck on the gateway page.",
     );
-    expect(shownClientVersion("gateway-client/1.8")).toBe("gateway-client/1.8");
-    expect(shownClientVersion("gateway-client/1.8 <script>")).toBe("unknown");
-    expect(shownClientVersion("gateway-client/01.8")).toBe("unknown");
+    expect(shownClientVersion("gateway-client/1.9")).toBe("gateway-client/1.9");
+    expect(shownClientVersion("gateway-client/1.9 <script>")).toBe("unknown");
+    expect(shownClientVersion("gateway-client/01.9")).toBe("unknown");
     expect(shownClientVersion(undefined)).toBe("unknown");
   });
 

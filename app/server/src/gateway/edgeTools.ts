@@ -180,10 +180,12 @@ export interface EdgeTools {
     ): Promise<
       { ok: true; body: string } | { ok: false; code: string; status?: number }
     >;
-    /** Every tool `exposed` offers. */
+    /** Every tool `exposed` offers, and every client-only one. */
     list(exposed: (name: string) => boolean): ListedTool[];
     /** The names `/mcp` admits, whatever any policy says. */
     mcpNames(): string[];
+    /** The client-only names, outside any policy (Task-1551). */
+    clientOnlyNames(): string[];
     /** A client's `tools.call`: a write tool is refused before any read. */
     callForClient(
       name: string,

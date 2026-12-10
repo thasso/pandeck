@@ -651,7 +651,7 @@ export function startGatewayClientLink(
    * A `credential: "pat"` request goes only to an edge whose handshake
    * named 1.7 or later; an older one never sees the key
    * (`pat_unsupported`). A request's `tool` goes only to an edge whose
-   * handshake named 1.8 or later; an older one gets the request without it.
+   * handshake named 1.9 or later; an older one gets the request without it.
    */
   const githubCall = async (
     request: GithubGatewayRequest,

@@ -28,6 +28,7 @@ import {
   knownRemoteTools,
   markDisconnected,
   remoteFileLimits,
+  remoteHiddenToolNames,
   remoteToolDispatchable,
   remoteToolGate,
   remoteToolsConnected,
@@ -168,7 +169,7 @@ test("R1 previews dispatch privately but never enter agent catalogs", () => {
   install();
   updateGoogleSettings({ enabled: true });
   const rows = createToolHost(EDGE_TOOLS, { log: () => {} })
-    .list()
+    .list(() => true)
     .filter((tool) =>
       ["google_drive_preview", "google_gmail_thread_preview"].includes(
         tool.name,
@@ -194,6 +195,26 @@ test("R1 previews dispatch privately but never enter agent catalogs", () => {
       { inputSchema: { type: "array" } },
     ])
       assert.deepEqual(acceptRemoteTools([{ ...row, ...bad }]), []);
+  }
+});
+
+test("Task-1551 D2: with every agent tool off for Pandeck the previews stay listed, unhidden and dispatchable", () => {
+  install();
+  updateGoogleSettings({ enabled: true });
+  const host = createToolHost(EDGE_TOOLS, { log: () => {} });
+  const previews = ["google_drive_preview", "google_gmail_thread_preview"];
+  applyListing(acceptRemoteTools(host.list(() => true)));
+  // The edge's listing when the user's policy turns every tool off: the host
+  // keeps the client-only previews whatever the predicate says.
+  const off = host.list(() => false);
+  assert.deepEqual(off.map((tool) => tool.name).sort(), previews);
+  applyListing(acceptRemoteTools(off), ["github_mutate_issue"]);
+  const hidden = remoteHiddenToolNames();
+  assert.ok(hidden.includes("google_drive_search_files"));
+  assert.ok(hidden.includes("github_mutate_issue"));
+  for (const name of previews) {
+    assert.equal(hidden.includes(name), false);
+    assert.equal(remoteToolDispatchable(name), true);
   }
 });
 

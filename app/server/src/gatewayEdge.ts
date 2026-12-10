@@ -444,7 +444,7 @@ function webRequests(log: RequestLog | undefined): GatewayWebRequests {
 
 /**
  * The page's tool switches over the edge's store (Task-1551). A successful
- * set tells that user's connected 1.8 clients (`tools.changed`); a refused
+ * set tells that user's connected 1.9 clients (`tools.changed`); a refused
  * or failed one tells nobody.
  */
 function webTools(

@@ -141,7 +141,7 @@ test("only the two preview paths are routed here", () => {
     assert.equal(isGooglePreviewPath(path), false, path);
 });
 
-const listing = createToolHost(EDGE_TOOLS, { log: () => {} }).list();
+const listing = createToolHost(EDGE_TOOLS, { log: () => {} }).list(() => true);
 async function clientRequest(
   path: string,
   options: {
