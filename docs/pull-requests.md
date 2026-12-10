@@ -424,11 +424,13 @@ with its fixed text. Server mode is unchanged.
   redirect is asked again; a second one fails. A URL or redirect off the
   instance (LFS object storage) is fetched here with no credential, as the token
   leg does.
-- **Principal.** A gateway config's principal is `gateway:<login>`, the login of
-  the gateway's latest answer. The viewer's login and team caches are keyed by
-  it, and an answer under another login is neither kept nor used. The first call
-  after the gateway's token changes owner may still read the cached login. The
-  next one, keyed by the new login, asks again.
+- **Principal.** A gateway principal is `gateway:<normalized-instance>#<login>`.
+  Response principals use the answering login and the same instance scope. Login
+  resolution probes `/user` every time because replacing the token at the edge
+  sends no invalidation to Pandeck. The first PR list or project-owner proposal
+  after replacement therefore uses the new login. Team caches are keyed by
+  instance and login; an answer under another principal is neither kept nor
+  used. Local-token login caching is unchanged.
 - **Settings.** Settings → Forgejo keeps the base URL, default owner and toggle.
   The token field is hidden, and a token patch is refused before anything is
   read or written (`docs/settings.md`).

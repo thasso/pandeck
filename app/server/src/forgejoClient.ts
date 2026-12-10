@@ -85,17 +85,17 @@ export function hasForgejoCredential(config: ForgejoApiConfig): boolean {
 
 /**
  * Who a config's requests are made as, for state keyed by it (the login and
- * team caches): the instance and token, or `gateway:<login>` of the
- * gateway's latest answer, so two logins never share an entry.
+ * team caches): the instance and token, or the normalized instance and
+ * gateway login, so neither instances nor logins share an entry.
  */
 export function forgejoPrincipal(config: ForgejoApiConfig): string {
   return "gateway" in config
-    ? gatewayPrincipal(config.gateway.login)
+    ? gatewayPrincipal(config.baseUrl, config.gateway.login)
     : `${normalizeForgejoBaseUrl(config.baseUrl)}#${config.token}`;
 }
 
-function gatewayPrincipal(login: string | null): string {
-  return `gateway:${login?.toLowerCase() ?? ""}`;
+function gatewayPrincipal(baseUrl: string, login: string | null): string {
+  return `gateway:${gatewayInstance(baseUrl).baseUrl}#${login?.toLowerCase() ?? ""}`;
 }
 
 /** The fixed text for a request the gateway would never forward. */
@@ -300,7 +300,7 @@ async function gatewayRequest<T>(
     data,
     status: answer.status,
     totalCount: answer.totalCount,
-    principal: gatewayPrincipal(answer.login),
+    principal: gatewayPrincipal(base, answer.login),
   };
 }
 
@@ -411,12 +411,12 @@ async function fetchBounded(
 let cachedLogin: { key: string; login: string } | null = null;
 
 /**
- * The login the config's requests are made as, cached per principal
- * ({@link forgejoPrincipal}) so a list that has to ask "is this mine?" for
- * every pull request costs one probe. Through the gateway the body's login
- * counts only when it is the login the gateway answered under, and is kept
- * only under that answer's principal, so another gateway login never reads
- * this one's. `null` when anonymous or unreachable — callers must degrade
+ * The login the config's requests are made as. Local-token logins are cached
+ * per principal ({@link forgejoPrincipal}). Gateway identity is probed on every
+ * call because the token can change at the edge without notifying this server.
+ * A list still costs one probe, not one per pull request. The gateway body's
+ * login counts only when it matches the answering principal. It is not cached.
+ * `null` when anonymous or unreachable — callers must degrade
  * rather than treating an unknown identity as "everything is mine".
  */
 export async function resolveForgejoLogin(
@@ -424,9 +424,10 @@ export async function resolveForgejoLogin(
   signal?: AbortSignal,
 ): Promise<string | null> {
   if (!hasForgejoCredential(config)) return null;
-  const key = forgejoPrincipal(config);
-  if (cachedLogin && cachedLogin.key === key) return cachedLogin.login;
   try {
+    const key = forgejoPrincipal(config);
+    if (!("gateway" in config) && cachedLogin?.key === key)
+      return cachedLogin.login;
     const res = await forgejoRequest<{ login?: string }>(
       config,
       "GET",
@@ -436,8 +437,8 @@ export async function resolveForgejoLogin(
     const login = typeof res.data?.login === "string" ? res.data.login : null;
     if (!login) return null;
     if ("gateway" in config) {
-      if (res.principal !== gatewayPrincipal(login)) return null;
-      cachedLogin = { key: res.principal, login };
+      if (res.principal !== gatewayPrincipal(config.baseUrl, login))
+        return null;
     } else {
       cachedLogin = { key, login };
     }

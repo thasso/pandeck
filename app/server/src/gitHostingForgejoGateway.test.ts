@@ -102,6 +102,34 @@ test("AC5: a pull request is created through the gateway with no local token", a
   expect(fetchSpy).not.toHaveBeenCalled();
 });
 
+test("F003: equal logins and team ids on different instances do not share memberships", async () => {
+  const second = "https://second.example.test/forgejo";
+  const sent = gateway(
+    (request) => {
+      if (request.path === "/user") return { login: "instance-alice" };
+      if (request.path === "/user/teams")
+        return request.instance === INSTANCE ? [{ id: 3 }] : [];
+      return [PULL];
+    },
+    () => "instance-alice",
+  );
+  const list = () =>
+    hostingProviderFor({
+      service: "forgejo",
+      owner: "acme",
+      repo: "app",
+    }).listOpenPullRequests();
+  expect((await list())?.[0]?.teamReviewRequests).toEqual(["core"]);
+  updateForgejoSettings({ baseUrl: second });
+  expect((await list())?.[0]?.teamReviewRequests).toEqual([]);
+  expect(
+    sent
+      .filter((request) => request.path === "/user/teams")
+      .map((request) => request.instance),
+  ).toEqual([INSTANCE, second]);
+  expect(fetchSpy).not.toHaveBeenCalled();
+});
+
 test("AC10: team ids are cached under the answering login; another login's answer is neither kept nor used", async () => {
   let login = "alice";
   let teamsLogin: string | null = null;
@@ -134,10 +162,11 @@ test("AC10: team ids are cached under the answering login; another login's answe
   login = "bob";
   teamsLogin = "carol";
   const swapped = await list();
+  expect(swapped?.[0]?.mine).toBe(false);
   expect(swapped?.[0]?.teamReviewRequests).toBeUndefined();
   expect(teamCalls()).toBe(2);
   // Not cached: the next list asks again, and bob's own answer is kept. The
-  // login, cached under alice until an answer named bob, is now bob's.
+  // login was freshly resolved as bob on the first swapped list.
   teamsLogin = null;
   const settled = await list();
   expect(settled?.[0]?.mine).toBe(false);

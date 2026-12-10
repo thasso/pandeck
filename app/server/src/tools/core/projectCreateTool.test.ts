@@ -105,6 +105,50 @@ afterEach(() => {
 });
 
 describe("project_create", () => {
+  test("F002: the first proposal after a gateway token swap uses the new owner", async () => {
+    let login = "proposal-alice";
+    let lastLogin: string | null = null;
+    const sent: string[] = [];
+    const config = {
+      baseUrl: forgejo.baseUrl,
+      gateway: {
+        get login() {
+          return lastLogin;
+        },
+        async send(
+          request: import("../../forgejoClient.ts").ForgejoGatewayRequest,
+        ) {
+          sent.push(request.path);
+          lastLogin = login;
+          return {
+            status: request.path === "/user" ? 200 : 404,
+            totalCount: null,
+            location: null,
+            truncated: false,
+            login,
+            body: Buffer.from(JSON.stringify({ login })),
+          };
+        },
+      },
+    };
+    vi.mocked(forgejoSettings.getForgejoToolConfig).mockReturnValue(config);
+    const { resolveForgejoLogin } = await import("../../forgejoClient.ts");
+    expect(await resolveForgejoLogin(config)).toBe("proposal-alice");
+    login = "proposal-bob";
+    await propose("pc-swapped", {
+      project: { name: "Swapped Owner", key: "SW" },
+      repository: { provider: "forgejo" },
+      clone: false,
+    });
+    expect(
+      (latest("pc-swapped").body as ProjectCreateApprovalBody).repository,
+    ).toMatchObject({ owner: "proposal-bob" });
+    expect(sent).toEqual([
+      "/user",
+      "/user",
+      "/repos/proposal-bob/swapped-owner",
+    ]);
+  });
   test("stages a pending card and writes nothing", async () => {
     const calls = stubApi({ "GET /user": [200, { login: "alice" }] });
 

@@ -162,7 +162,7 @@ test("a GET goes out with its query and the vault's token, and its total count c
   assert.deepEqual(res.data, [{ id: 1 }]);
   assert.equal(res.status, 200);
   assert.equal(res.totalCount, 41);
-  assert.equal(res.principal, `gateway:${FORGEJO_FAKE_USER.login}`);
+  assert.equal(res.principal, `gateway:${INSTANCE}#${FORGEJO_FAKE_USER.login}`);
   assert.deepEqual(
     fake.seen.map((r) => [r.method, r.url, r.authorization]),
     [["GET", "/api/v1/repos/acme/app/pulls?state=open&limit=50", AUTH]],
@@ -259,13 +259,13 @@ test("a URL off the instance is refused here, nothing sent", async () => {
   assert.equal(fetchSpy.mock.calls.length, 0);
 });
 
-test("the login comes from the gateway's answer and is cached under it", async () => {
+test("the login is freshly probed through the gateway on every resolution", async () => {
   const config = wire();
   assert.equal(await resolveForgejoLogin(config), FORGEJO_FAKE_USER.login);
   assert.equal(await resolveForgejoLogin(config), FORGEJO_FAKE_USER.login);
   assert.deepEqual(
     fake.seen.map((r) => r.url),
-    ["/api/v1/user"],
+    ["/api/v1/user", "/api/v1/user"],
   );
 });
 
