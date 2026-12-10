@@ -4787,7 +4787,7 @@ test("a gateway-client 1.6 peer still connects to a 1.10 edge and is served", as
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.9");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.10");
   assert.equal(fake.seen.length, 0);
 });
 

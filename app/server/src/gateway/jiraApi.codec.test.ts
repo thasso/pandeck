@@ -30,7 +30,11 @@ it("decodes exact bounded request keys and string or array query values", () => 
   ])
     expect(() => decodeJiraApiRequest(encodeClientMessage(invalid))).toThrow();
   expect(gatewayClientSpeaks("gateway-client/1.7", JIRA_API_MINOR)).toBe(false);
-  expect(gatewayClientSpeaks("gateway-client/1.8", JIRA_API_MINOR)).toBe(true);
+  expect(gatewayClientSpeaks("gateway-client/1.8", JIRA_API_MINOR)).toBe(false);
+  expect(gatewayClientSpeaks("gateway-client/1.9", JIRA_API_MINOR)).toBe(false);
+  expect(gatewayClientSpeaks("gateway-client/1.10", JIRA_API_MINOR)).toBe(true);
+  expect(gatewayClientSpeaks("gateway-client/1.11", JIRA_API_MINOR)).toBe(true);
+  expect(gatewayClientSpeaks("gateway-client/2.0", JIRA_API_MINOR)).toBe(false);
 });
 it("decodes exact answer members and maps unknown codes to failed", () => {
   expect(

@@ -2066,7 +2066,7 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.9`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.10`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
@@ -4833,7 +4833,7 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   against GitHub has passed yet; until they do, the behavior above is the
   contract, not a verified result on the packaged runtime.
 
-- **Jira API forwarding** (`gateway-client/1.8`, Task-1399). Pandeck's non-agent
+- **Jira API forwarding** (`gateway-client/1.10`, Task-1399). Pandeck's non-agent
   Jira reads use `jira.api {site, method, path, query?, body?}` through the
   injected tool host. No stream, extra keys or write method is accepted. Request
   JSON is at most 64 KiB; the JSON answer is at most 4 MiB. The host reads the

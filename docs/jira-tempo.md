@@ -38,12 +38,12 @@ page, and the card keeps enable with "Save and test" and clear
 
 Pandeck's own linked-ticket enrichment, ticket search and all Tempo Jira reads
 also use the gateway in client mode, through read-only `jira.api` in gateway
-client 1.8. Jira must be enabled and the gateway credential must name normalized
-`JIRA_HOST`. No local credential is read or used as fallback. When readiness is
-missing, readers await one status refresh for up to 5 s, throttled to once per
-60 s. A not-connected or other-site refusal forces a refresh. Late status
-answers still update readiness. Linked tickets return an empty list when Jira is
-not connected or names another site.
+client 1.10. Jira must be enabled and the gateway credential must name
+normalized `JIRA_HOST`. No local credential is read or used as fallback. When
+readiness is missing, readers await one status refresh for up to 5 s, throttled
+to once per 60 s. A not-connected or other-site refusal forces a refresh. Late
+status answers still update readiness. Linked tickets return an empty list when
+Jira is not connected or names another site.
 
 ## Jira cache files
 

@@ -6,7 +6,7 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
 
 - `gateway/` imports only `node:`, itself and the closed import-free
   `GATEWAY_ALLOWED`; only importers `workerBoundary.test.ts` lists import it.
-- Only a control or client connection grants a lease, or the edge a machine
+- Only control/client connections grant leases, or the edge a machine
   lease to its pool's pick of the client user's registry accounts; a grant binds
   provider and a login's token file from the registry, never the request.
 - `stateDir` gets only, via `privateJsonFile.ts`: hashes (lease secrets,
@@ -21,7 +21,7 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
   lane; its driver writes only its fresh directory. Integration records: only
   vault put/clear/connect/refresh (`vaultIntegrations.ts`), serialized per
   record, sealed at once; a stop finishes the running one, refuses the rest.
-- No tool code or package here: only injected `EdgeTools` with typed credential
+- No tool code/packages: injected `EdgeTools` takes typed credential
   outcomes; no gateway-built tool errors. `/mcp` and `/github-git/` need the
   client certificate, no `Origin`, and the MCP token or ticket (hashed); they,
   `tools.*`, `github.api`, `jira.api` read the registry user's credential per call. An
@@ -29,7 +29,7 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
   typed. GitHub installation tokens only read one proven repo; GitHub writes use
   the user's own App token or R0-proven `github-pat` (git: C′-uncovered only);
   git framing is parsed, packs never inspected.
-- Outside the page, only `approveAutomatically` decides an enrollment request,
+- Outside the page, only `approveAutomatically` decides enrollment,
   after a devbox proof: a Google token for Coder's client the allow rule admits,
   still before the `notAfter` fixed at token info under the registry lock, once
   per token (hash kept 61 min). It finds or creates the user like sign-in, binds
@@ -48,8 +48,8 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
 - `pipe` both ways, never unchecked `on("data")`: paused peers backpressure
   upstream. Only these collect: `github.api`/`forgejo.api`, allowlist only,
   pinned host first, no redirect, ≤1 MiB request JSON, ≤16 MiB answer (Forgejo:
-  base64; contents 40, bytes 25, serialized 56 MiB pre-enqueue; GitHub: shared
-  mutations, `updateRefs` deletes only); host `jira.api`, allowlist, bounded
+  base64, contents 40, bytes 25, serialized 56 MiB pre-enqueue; GitHub:
+  shared mutations, `updateRefs` deletes only); host `jira.api`, allowlist, bounded
   JSON/answer; keyed `/compat` non-2xx, ≤64 KiB in 10 s or destroyed, never
   drained, client close cancels, status kept, notice no refusal. All: fixed
   deadline, cancel; slots held until flush/discard; end paused peers at drain
