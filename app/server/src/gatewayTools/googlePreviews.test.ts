@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { afterEach, test, vi } from "vitest";
-import { clearGmailLabelCaches } from "../googleGmailRead.ts";
+import {
+  clearGmailLabelCaches,
+  readGmailThreadPreview,
+} from "../googleGmailRead.ts";
+import { edgeReadPolicy, LOCAL_POLICY } from "../googleApi.ts";
+import { docxFixture } from "../test/docxFixture.ts";
 import {
   createToolHost,
   effectiveDeadlineMs,
@@ -32,7 +37,13 @@ afterEach(() => {
 const host = () => createToolHost(EDGE_TOOLS, { log: () => {} });
 const json = (body: unknown) => new Response(JSON.stringify(body));
 
-function gmail(body = "mail", big = false) {
+function gmail(
+  body = "mail",
+  big = false,
+  docx?: Buffer,
+  filename = "notes.docx",
+  bodyHtml = false,
+) {
   const seen: string[] = [];
   vi.stubGlobal(
     "fetch",
@@ -42,7 +53,7 @@ function gmail(body = "mail", big = false) {
       if (url.includes("/labels")) return json({ labels: [] });
       if (url.includes("/attachments/small"))
         return json({
-          data: Buffer.from("attachment body").toString("base64url"),
+          data: (docx ?? Buffer.from("attachment body")).toString("base64url"),
           size: 15,
         });
       if (url.includes("/threads/"))
@@ -57,7 +68,7 @@ function gmail(body = "mail", big = false) {
                 headers: [],
                 parts: [
                   {
-                    mimeType: "text/plain",
+                    mimeType: bodyHtml ? "text/html" : "text/plain",
                     body: { data: Buffer.from(body).toString("base64url") },
                   },
                   ...(big
@@ -71,8 +82,12 @@ function gmail(body = "mail", big = false) {
                       ]
                     : []),
                   {
-                    filename: "notes.txt",
-                    mimeType: "text/plain",
+                    filename: docx ? filename : "notes.txt",
+                    mimeType: docx
+                      ? filename.endsWith(".html")
+                        ? "text/html"
+                        : "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                      : "text/plain",
                     body: { attachmentId: "small", size: 15 },
                   },
                 ],
@@ -94,6 +109,87 @@ async function preview(args: object = {}) {
   assert.ok(answer.ok, JSON.stringify(answer));
   return JSON.parse(answer.text);
 }
+test("F001 expanded DOCX caps use the exact gateway skip outcome, local parsing unchanged", async () => {
+  const docx = docxFixture([
+    { name: "word/document.xml", text: "<w:p>Small benign document</w:p>" },
+  ]);
+  gmail("mail", false, docx);
+  const policy = {
+    ...edgeReadPolicy({
+      signal: new AbortController().signal,
+      describeFailure: () => "fixed",
+    }),
+    attachmentExtraction: {
+      maxEntryBytes: 2,
+      maxTotalBytes: 16,
+      maxEntries: 4,
+    },
+  };
+  const context = {
+    accessToken: "fake",
+    timeZone: "UTC",
+    cacheKey: "fixture",
+    policy,
+  };
+  const result = await readGmailThreadPreview(context, "t1", 1000);
+  assert.equal(
+    result.messages[0]?.text,
+    "mail\n\n---\n\nAttachment: notes.docx (not read through the gateway: too large)",
+  );
+  assert.equal(result.messages[0]?.truncated, true);
+  assert.equal(result.truncated, true);
+  const local = await readGmailThreadPreview(
+    { ...context, policy: LOCAL_POLICY },
+    "t1",
+    1000,
+  );
+  assert.ok(local.messages[0]?.text.includes("Small benign document"));
+  assert.equal(local.truncated, false);
+  const edge = await preview();
+  assert.ok(edge.messages[0].text.includes("Small benign document"));
+});
+
+test("edge HTML attachments suppress scripts/styles and retain a truncated opening", async () => {
+  gmail(
+    "mail",
+    false,
+    Buffer.from(
+      "<style>hidden</style><p>Opening words</p><script>hidden</script><p>" +
+        "ordinary prose ".repeat(200) +
+        "</p>",
+    ),
+    "notes.html",
+  );
+  const result = await preview({ maxChars: 1000 });
+  assert.ok(result.messages[0].text.includes("Opening words"));
+  assert.equal(result.messages[0].text.includes("hidden"), false);
+  assert.equal(result.messages[0].text.includes("not read through"), false);
+  assert.equal(result.truncated, true);
+});
+
+test("edge HTML message bodies use the cooperative scanner and preserve normal local output", async () => {
+  gmail(
+    "<style>hidden</style><p>Opening words</p><script>hidden</script><div>More words</div>",
+    false,
+    undefined,
+    "unused",
+    true,
+  );
+  const edge = await preview();
+  const local = await readGmailThreadPreview(
+    {
+      accessToken: "fake",
+      timeZone: "UTC",
+      cacheKey: "fixture",
+      policy: LOCAL_POLICY,
+    },
+    "t1",
+    1000,
+  );
+  assert.equal(edge.messages[0].text, local.messages[0]?.text);
+  assert.equal(edge.messages[0].text.includes("hidden"), false);
+});
+
 test("E1 Gmail preview reads readable attachment bodies", async () => {
   gmail();
   const result = await preview();

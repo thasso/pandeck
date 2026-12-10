@@ -22,6 +22,10 @@
  * further request.
  */
 import {
+  EDGE_ATTACHMENT_LIMITS,
+  type AttachmentExtractionLimits,
+} from "./googleAttachmentRead.ts";
+import {
   endpointApi,
   hasEndpointShape,
   type GoogleJsonEndpoint,
@@ -58,6 +62,8 @@ interface GooglePageGuard {
  * call site asks the policy instead of deciding itself.
  */
 export interface GoogleReadPolicy {
+  /** Edge-only expanded attachment limits; absent locally. */
+  readonly attachmentExtraction?: AttachmentExtractionLimits;
   /** The URL a request for `pathOrUrl` goes to. */
   resolveUrl(api: GoogleApi, pathOrUrl: string): string;
   /** Extra `fetch` options (the token and Accept headers are the core's). */
@@ -536,6 +542,7 @@ export function edgeReadPolicy(options: {
     if (bytes > EDGE_MAX_CALL_BYTES) throw new GoogleTooLargeError();
   };
   return {
+    attachmentExtraction: EDGE_ATTACHMENT_LIMITS,
     resolveUrl: edgeUrl,
     requestInit: Object.freeze({ redirect: "manual" as const }),
     beforeRequest(requestSignal) {
