@@ -224,6 +224,41 @@ test.each([
   assert.equal(result.truncated, true);
 });
 
+test.each([
+  '<script>if (a < b) console.log("ok");</script>',
+  '<style>.note::before { content: "<"; }</style>',
+  '<script>const text = "<style>";</script>',
+])(
+  "F002 body and attachment raw text preserve visible output: %s",
+  async (raw) => {
+    const html = `<p>Before</p>${raw}<p>After</p>`;
+    for (const body of [true, false]) {
+      gmail(
+        body ? html : "mail",
+        false,
+        body ? undefined : Buffer.from(html),
+        "notes.html",
+        body,
+      );
+      const edge = await preview();
+      const local = await readGmailThreadPreview(
+        {
+          accessToken: "fake",
+          timeZone: "UTC",
+          cacheKey: "fixture",
+          policy: LOCAL_POLICY,
+        },
+        "t1",
+        1000,
+      );
+      assert.equal(edge.messages[0].text, local.messages[0]?.text);
+      assert.ok(edge.messages[0].text.includes("Before\nAfter"));
+      assert.equal(edge.messages[0].truncated, false);
+      assert.equal(edge.truncated, false);
+    }
+  },
+);
+
 test("E1 Gmail preview reads readable attachment bodies", async () => {
   gmail();
   const result = await preview();

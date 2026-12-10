@@ -31,6 +31,7 @@ class MarkupScanner {
   private tag: string | undefined;
   private entity: string | undefined;
   private suppressed: string | undefined;
+  private rawCloseIndex = 0;
   truncated = false;
   constructor(
     private maxChars: number,
@@ -57,6 +58,24 @@ class MarkupScanner {
     for (let i = 0; i < value.length && !this.truncated; i++) {
       if (i % 16_384 === 0) await checkpoint(signal);
       const char = value[i]!;
+      if (this.suppressed) {
+        // Raw script/style text is not nested markup. Retain only a cursor
+        // into its own closing marker, including across feed boundaries.
+        const marker = `</${this.suppressed}`;
+        if (this.rawCloseIndex === marker.length && char === ">") {
+          this.suppressed = undefined;
+          this.rawCloseIndex = 0;
+          this.emit(" ");
+        } else if (
+          this.rawCloseIndex === marker.length &&
+          /[\t\n\f\r ]/.test(char)
+        ) {
+          // Whitespace before the closing '>' needs no retained buffer.
+        } else if (char.toLowerCase() === marker[this.rawCloseIndex]) {
+          this.rawCloseIndex++;
+        } else this.rawCloseIndex = char === "<" ? 1 : 0;
+        continue;
+      }
       if (this.tag !== undefined) {
         if (char === ">") {
           const name = this.tag
@@ -66,10 +85,7 @@ class MarkupScanner {
             ?.replace(/\/$/, "");
           if (this.html && (name === "script" || name === "style"))
             this.suppressed = name;
-          else if (this.suppressed && name === `/${this.suppressed}`) {
-            this.suppressed = undefined;
-            this.emit(" ");
-          } else
+          else
             this.emit(
               name === "w:tab" || name === "/w:tc"
                 ? "\t"

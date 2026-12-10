@@ -96,6 +96,71 @@ test("HTML suppresses script/style and truncates first at text and resource budg
   assert.equal(bounded.text, "Opening");
   assert.equal(bounded.truncated, true);
 });
+test.each([
+  '<script>if (a < b) console.log("ok");</script>',
+  '<style>.note::before { content: "<"; }</style>',
+  '<script>const text = "<style>";</script>',
+  '<STYLE>.note::before { content: "<script>"; }</sTyLe>',
+])(
+  "HTML raw text does not swallow later visible paragraphs: %s",
+  async (raw) => {
+    assert.deepEqual(
+      await readEdgeHtmlText(
+        Buffer.from(`<p>Before</p>${raw}<p>After</p>`),
+        EDGE_ATTACHMENT_LIMITS,
+        1000,
+      ),
+      { text: "Before\nAfter", truncated: false },
+    );
+  },
+);
+test.each(["script", "style"])(
+  "%s closing markers survive every feed split",
+  async (tag) => {
+    const marker = `</${tag.toUpperCase()}>`;
+    for (let split = 1; split < marker.length; split++) {
+      const prefix = `<p>Before</p><${tag}>`;
+      const padding = " ".repeat(16_384 - prefix.length - split);
+      const html = Buffer.from(`${prefix}${padding}${marker}<p>After</p>`);
+      assert.deepEqual(
+        await readEdgeHtmlText(html, EDGE_ATTACHMENT_LIMITS, 1000),
+        { text: "Before\nAfter", truncated: false },
+      );
+    }
+  },
+);
+test("raw-text closing matches only its own name and keeps truncation bounds", async () => {
+  const html = Buffer.from(
+    '<p>Before</p><script>const text = "</scripture><style>";</SCRIPT \n><p>After</p>',
+  );
+  assert.deepEqual(await readEdgeHtmlText(html, EDGE_ATTACHMENT_LIMITS, 1000), {
+    text: "Before\nAfter",
+    truncated: false,
+  });
+  const textLimited = await readEdgeHtmlText(html, EDGE_ATTACHMENT_LIMITS, 9);
+  assert.equal(textLimited.text, "Before\nAf");
+  assert.equal(textLimited.truncated, true);
+  const resourceLimited = await readEdgeHtmlText(
+    html,
+    { ...limits, maxEntryBytes: 32 },
+    1000,
+  );
+  assert.equal(resourceLimited.text, "Before");
+  assert.equal(resourceLimited.truncated, true);
+});
+test("raw-text suppression remains cooperatively cancellable", async () => {
+  const c = new AbortController();
+  const pending = readEdgeHtmlText(
+    Buffer.from(
+      `<script>${"ordinary raw text ".repeat(1500)}</script><p>After</p>`,
+    ),
+    EDGE_ATTACHMENT_LIMITS,
+    1000,
+    c.signal,
+  );
+  setImmediate(() => c.abort(new Error("cancelled raw text")));
+  await assert.rejects(pending, /cancelled raw text/);
+});
 test("cancellation is observed before extraction and during cooperative scanning", async () => {
   const c = new AbortController();
   c.abort(new Error("cancelled"));
