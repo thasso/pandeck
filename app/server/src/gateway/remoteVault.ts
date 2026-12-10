@@ -1,5 +1,5 @@
 /**
- * The edge's `VaultPort` over `gateway-vault/1.6` (plan Task-1394,
+ * The edge's `VaultPort` over `gateway-vault/1.7` (plan Task-1394,
  * `vaultMethods.ts`): a vault in its own process, dialed over mutual TLS
  * with each side's self-signed certificate pinned. The edge then holds no
  * refresh token. It dials at once and again with backoff whenever the link
@@ -594,13 +594,13 @@ export function createRemoteVault(
   /**
    * Whether the linked vault keeps no record of `integration`: a token-only
    * record before its version (`oldVault`), `openai-compatible` (Task-1610)
-   * before 1.6. Asked nothing, such a vault's get is absent and its writes are
+   * before 1.7. Asked nothing, such a vault's get is absent and its writes are
    * unavailable; before the handshake a compatible get is unavailable, never
    * absent.
    */
   const keepsNo = (integration: Integration): boolean => {
     if (integration !== "openai-compatible") return oldVault(integration);
-    // Unlike `github-pat`, never sent before the handshake named 1.6.
+    // Unlike `github-pat`, never sent before the handshake named 1.7.
     return !vaultSpeaks(connection?.peerVersion, COMPAT_RECORD_MINOR);
   };
   /** Each integration's connect over the link. */

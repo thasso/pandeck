@@ -660,7 +660,7 @@ export async function startClientListener(
 
   /**
    * The user's accounts as a peer of `peerVersion` reads them: compatible
-   * accounts only for one that speaks 1.8 (Task-1610).
+   * accounts only for one that speaks 1.9 (Task-1610).
    */
   const accountsOf = (
     userId: string,
@@ -1226,7 +1226,7 @@ export async function startClientListener(
       loginCall(() => userOperations.removeAccount(client.userId, accountId));
       return encodeControlDone();
     },
-    // 1.8 (Task-1610): the user is the certificate's, never the payload's.
+    // 1.9 (Task-1610): the user is the certificate's, never the payload's.
     [CLIENT_METHODS.compatSave]: async (payload, client) => {
       const input = decodeCompatSave(payload);
       const accountId = await userOperations.saveCompat(client.userId, input);

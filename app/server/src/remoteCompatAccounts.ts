@@ -11,7 +11,7 @@
  *   with a server lease, so the key never reaches this server, then saves
  *   them for the revision it read. A save that crossed it is refused
  *   (`compat_stale`), and the account keeps the newer endpoint.
- * - A gateway older than client 1.8 is never sent a save: it is refused with
+ * - A gateway older than client 1.9 is never sent a save: it is refused with
  *   {@link COMPAT_UNSUPPORTED_TEXT}.
  */
 import type {

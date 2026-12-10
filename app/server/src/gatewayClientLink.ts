@@ -38,11 +38,11 @@
  * named 1.7 or later. Every Forgejo request (gateway client 1.8, Task-1607)
  * goes out as `forgejo.api` through `remoteForgejo.ts`, only to an edge
  * whose handshake named 1.8 or later; its answer is decoded for the call's
- * own body bound. OpenAI-compatible accounts (1.8, Task-1610) are the
+ * own body bound. OpenAI-compatible accounts (1.9, Task-1610) are the
  * gateway's as well, key in its vault: the mirror carries their endpoint
  * without a key, and `remoteCompatAccounts.ts` creates, edits and tests them
  * through the port installed here, which sends `compat.save` only to an
- * edge that named 1.8 or later and answers once the re-listed mirror shows
+ * edge that named 1.9 or later and answers once the re-listed mirror shows
  * the save.
  */
 import {

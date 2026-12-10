@@ -3,7 +3,7 @@
  * `docs/workers.md` "Credentials"): its base URL, whether a key is set, its
  * thinking format, its discovered models and a revision every accepted save
  * bumps. It lives on the account's profile in `profiles.json` and travels on
- * gateway client 1.8's account list; it never holds the key, which only the
+ * gateway client 1.9's account list; it never holds the key, which only the
  * vault's `openai-compatible` record does (`compatAccounts.ts`).
  *
  * Every field is checked and bounded here, wherever it comes from: the wire,

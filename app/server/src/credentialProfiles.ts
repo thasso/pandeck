@@ -234,7 +234,7 @@ let remoteProfiles: CredentialProfile[] | undefined;
 /** The mirrored accounts the gateway says need a login. */
 const remoteNeedsLogin = new Set<string>();
 /**
- * The mirrored compatible accounts' endpoints (gateway client 1.8), never a
+ * The mirrored compatible accounts' endpoints (gateway client 1.9), never a
  * key; `openAiCompatibleAccounts.ts` reads them in client mode.
  */
 const remoteEndpoints = new Map<string, MirroredOpenAiCompatibleEndpoint>();
@@ -246,7 +246,7 @@ const NO_REMOTE_ENDPOINT: MirroredOpenAiCompatibleEndpoint = Object.freeze({
   revision: 0,
 });
 
-/** A gateway account as gateway client 1.0 lists it, and 1.8's compatible one. */
+/** A gateway account as gateway client 1.0 lists it, and 1.9's compatible one. */
 export type RemoteCredentialProfile =
   | {
       id: string;

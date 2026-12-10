@@ -1227,7 +1227,7 @@ ships in phase 2, on the server's host. Its same-host form:
   a token file. Nothing renews a compatible profile: an upstream 401 on
   `/compat` keeps its status.
 - **Edge-owned compatible accounts** (Task-1610, `gateway/compatAccounts.ts`)
-  belong to a client user, created and edited over client 1.8's `compat.save`
+  belong to a client user, created and edited over client 1.9's `compat.save`
   ("Client mode"). The key is only in the user's one `openai-compatible` vault
   record,
   `{kind: "openai-compatible-keys", v: 1, keys: {[accountId]: {origin, apiKey}}}`;
@@ -2066,23 +2066,23 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.8`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.9`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
-  its `credential: "pat"`, Task-1566, 1.8 `forgejo.api`, Task-1607, 1.8
+  its `credential: "pat"`, Task-1566, 1.8 `forgejo.api`, Task-1607, 1.9
   `compat.save` and compatible accounts, Task-1610, and a peer of any 1.x
   connects), on the worker protocol's framing: `client.hello`, `accounts.list`
   and the gateway's `accounts.changed`, `leases.grant`, `leases.client` (the
-  server's own requests, one lease per account and client), `leases.bindSession`,
-  `leases.revoke` and `leases.reconcileWorker`, all on the calling client's
-  leases and its user's accounts only; `accounts.remove`; and the login API
-  below.
-- **OpenAI-compatible accounts** (1.8, Task-1610). `accounts.list` and
+  server's own requests, one lease per account and client),
+  `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
+  calling client's leases and its user's accounts only; `accounts.remove`; and
+  the login API below.
+- **OpenAI-compatible accounts** (1.9, Task-1610). `accounts.list` and
   `accounts.changed` carry the user's compatible accounts, with
   `needsLogin: false` and
   `endpoint: {baseUrl, apiKeyConfigured, thinkingFormat, models, revision}` and
-  never a key, but only to a peer whose handshake named 1.8 or later.
+  never a key, but only to a peer whose handshake named 1.9 or later.
   `compat.save {accountId?, name?, baseUrl?, apiKey?, clearApiKey?, thinkingFormat?, models?: {forRevision, list}}`
   answers `{accountId}`: without `accountId` it creates an account (it needs
   `name`; at most 16 per user), with one it edits the user's own account. Each
@@ -2408,7 +2408,7 @@ path above.
   on the account), Cancel sends `logins.cancel`, also while the gateway's start
   has not answered yet (it is latched and forwarded once the login id is known),
   and delete calls `accounts.remove`. An OpenAI-compatible account
-  (`remoteCompatAccounts.ts`, gateway client 1.8) is created and edited with
+  (`remoteCompatAccounts.ts`, gateway client 1.9) is created and edited with
   `compat.save`; its Test lists models through the relay's
   `/compat<base path>/models` with a server lease, so the key never reaches the
   server, and saves them for the revision it read. The mirror holds its endpoint
@@ -5745,11 +5745,11 @@ The vault can run as its own process on another machine (Task-1394, M20), so the
 edge holds no refresh token. Renewal, the token files, the writer lane and the
 login runs then execute in the vault process (`gateway/vaultServer.ts`); the
 edge reaches it through `gateway/remoteVault.ts`, a `VaultPort` over
-**`gateway-vault/1.6`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and an
+**`gateway-vault/1.7`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and an
 edge whose vault lacks `integrations.connect` (1.1), Slack (1.2), GitHub (1.3)
 or Google (1.5) gets `unavailable` for it, so upgrade the vault first; for a
-vault without `github-pat` (1.4) or `forgejo` (1.6) the edge sends nothing and
-a get answers `absent`; a vault without `openai-compatible` (1.6) is sent no
+vault without `github-pat` (1.4) or `forgejo` (1.6) the edge sends nothing and a
+get answers `absent`; a vault without `openai-compatible` (1.7) is sent no
 compatible request: a put or clear answers `unavailable`, and before the
 handshake a compatible get answers `unavailable`, never `absent`, so a save
 cannot replace the user's other keys. `startGateway`'s `vault` option selects
@@ -5779,13 +5779,13 @@ gateway does.
   `github-pat` or, 1.5, `google` or, 1.6, `forgejo`, at most 16 KiB, or, 1.6,
   `openai-compatible`, at most 192 KiB (`MAX_COMPAT_CREDENTIAL`), put, get and
   clear only; an API token, personal access token or compatible-keys record
-  stays opaque, an OAuth record answers its access view or `rejected`; a put
-  for `slack`, `github` or `google` is refused, since only a connect writes
-  those records, and a `github-pat` or `forgejo` put on a vault that does not
-  seal is `vault_unsealed`), `github.token` (1.3, `{userId, owner, repo}` and
-  nothing else, answering a read installation token, `denied`, `absent`,
-  `rejected`, `locked` or `unavailable`), and `integrations.connect` (1.1,
-  `slack` 1.2, `github` 1.3, `google` 1.5:
+  stays opaque, an OAuth record answers its access view or `rejected`; a put for
+  `slack`, `github` or `google` is refused, since only a connect writes those
+  records, and a `github-pat` or `forgejo` put on a vault that does not seal is
+  `vault_unsealed`), `github.token` (1.3, `{userId, owner, repo}` and nothing
+  else, answering a read installation token, `denied`, `absent`, `rejected`,
+  `locked` or `unavailable`), and `integrations.connect` (1.1, `slack` 1.2,
+  `github` 1.3, `google` 1.5:
   `{userId, integration, code, redirectUri, site?, team?, subject?}`, the code
   at most 8,192 characters, the redirect at most 2,048 and an `https:` URL,
   `site` only with `atlassian`, `team` (a Slack team id) only with `slack` and

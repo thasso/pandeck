@@ -2210,6 +2210,6 @@ test("Task-1450: a new write id on the PAT route follows the identity table; a r
   }
 });
 
-test("github.api needs no vault change of its own (V7): the vault protocol is gateway-vault/1.6, raised for the github-pat record (1.4, Task-1566), Google (1.5, Task-1573), the forgejo record (1.6, Task-1607) and the openai-compatible record (1.6, Task-1610)", () => {
-  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.6");
+test("github.api needs no vault change of its own (V7): the vault protocol is gateway-vault/1.7, raised for the github-pat record (1.4, Task-1566), Google (1.5, Task-1573), the forgejo record (1.6, Task-1607) and the openai-compatible record (1.7, Task-1610)", () => {
+  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.7");
 });

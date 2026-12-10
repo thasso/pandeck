@@ -2012,7 +2012,7 @@ const patSealedOf = (dir: string): string =>
   join(dir, "sealed", PAT_DIR_ID, `${INTEGRATION_FILE}.sealed`);
 
 test("github-pat over the link: locked until unlock; put, get and clear verbatim, sealed; apart from the GitHub connection", async () => {
-  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.6");
+  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.7");
   assert.notEqual(PAT_DIR_ID, GH_DIR_ID);
   const { dir } = sealingDir();
   const v = await githubVault(dir);
@@ -2582,7 +2582,7 @@ test("without a link the edge cannot tell the vault's version: github-pat answer
   );
 });
 
-// --- openai-compatible (gateway-vault/1.6, Task-1610 V4) -------------------
+// --- openai-compatible (gateway-vault/1.7, Task-1610 V4) -------------------
 
 const COMPAT_DIR_ID = integrationDirId("u1", "openai-compatible");
 const COMPAT_KEY = "sk-SENTINEL-vault-0123456789";
@@ -2715,7 +2715,7 @@ test("openai-compatible on a vault without recipients: a 0600 integration.json (
   await inProcess.close();
 });
 
-test("a 1.6 edge links to a 1.5 vault: no openai-compatible request is sent; get absent, put and clear unavailable", async () => {
+test("a 1.7 edge links to a 1.5 vault: no openai-compatible request is sent; get absent, put and clear unavailable", async () => {
   const old = await vault12(
     {
       version: "gateway-vault/1.5",

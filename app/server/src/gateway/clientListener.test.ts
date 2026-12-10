@@ -4708,7 +4708,7 @@ test("F001: a github.api answer holds its slot until it drains; a client that st
   assert.equal(fake.seen.length, 3);
 });
 
-test("a gateway-client 1.6 peer still connects to a 1.8 edge and is served", async () => {
+test("a gateway-client 1.6 peer still connects to a 1.9 edge and is served", async () => {
   const fake = await startGithubFake();
   open.push(fake);
   const vault = stubVault();
@@ -4728,7 +4728,7 @@ test("a gateway-client 1.6 peer still connects to a 1.8 edge and is served", asy
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.8");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.9");
   assert.equal(fake.seen.length, 0);
 });
 

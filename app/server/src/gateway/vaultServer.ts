@@ -1,7 +1,7 @@
 /**
  * The vault as its own process (plan Task-1394, ADR-0005): today's
  * `createVault` (renewal, token files, the writer lane, login runs) served to
- * one edge over `gateway-vault/1.6` (`vaultMethods.ts`) on mutual TLS. Each
+ * one edge over `gateway-vault/1.7` (`vaultMethods.ts`) on mutual TLS. Each
  * side trusts exactly the other's self-signed certificate, also checked by
  * fingerprint. A newer edge connection replaces the older one.
  *
@@ -457,7 +457,7 @@ export async function startVaultServer(
       // Only a connect writes a Slack, GitHub or Google record; the edge puts
       // an Atlassian API token, a GitHub personal access token (1.4), a
       // Forgejo access token (1.6) or a user's OpenAI-compatible keys
-      // (Task-1610, 1.6), the last under its own bound.
+      // (Task-1610, 1.7), the last under its own bound.
       if (
         integration !== "atlassian" &&
         integration !== "github-pat" &&

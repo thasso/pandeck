@@ -1,5 +1,5 @@
 /**
- * `gateway-vault/1.6` (plan Task-1394, ADR-0005): what the edge and a vault
+ * `gateway-vault/1.7` (plan Task-1394, ADR-0005): what the edge and a vault
  * running as its own process send each other over the worker protocol's
  * framing, on mutual TLS where each side trusts exactly the other's
  * self-signed certificate. The edge dials (`remoteVault.ts`); the vault
@@ -21,7 +21,7 @@
  *   `VAULT_LOCKED`; `integrations.get {userId, integration}` answers
  *   `{record}`, an `IntegrationRecord`. `integration` is `atlassian`, (1.2)
  *   `slack`, (1.3) `github`, (1.4, Task-1566) `github-pat`, (1.5,
- *   Task-1573) `google`, (1.6, Task-1607) `forgejo` or (1.6, Task-1610)
+ *   Task-1573) `google`, (1.6, Task-1607) `forgejo` or (1.7, Task-1610)
  *   `openai-compatible`. A put credential is opaque JSON, at most
  *   `MAX_INTEGRATION_CREDENTIAL` characters (Task-1397), `MAX_COMPAT_CREDENTIAL`
  *   for `openai-compatible`; a put for `slack`,
@@ -40,7 +40,7 @@
  *   edge's configured instance, kept exactly like `github-pat`: put by the
  *   edge, answered verbatim, only by a sealing vault, never connected. An
  *   edge never sends `forgejo` to a vault before 1.6.
- * - (1.6) An `openai-compatible` record holds one user's OpenAI-compatible
+ * - (1.7) An `openai-compatible` record holds one user's OpenAI-compatible
  *   keys (`compatAccounts.ts`), put by the edge and answered verbatim. A
  *   vault with recipients seals it like any record; one without keeps it as
  *   a 0600 file, like a token file. It has no connect or refresh, and a put
@@ -90,7 +90,7 @@ import type {
 } from "../workerProtocol/connection.ts";
 import type { LeaseProvider } from "./leases.ts";
 
-export const GATEWAY_VAULT_VERSION = "gateway-vault/1.6";
+export const GATEWAY_VAULT_VERSION = "gateway-vault/1.7";
 
 const VAULT_VERSION_RE = /^gateway-vault\/(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 
@@ -192,12 +192,12 @@ export const VAULT_UNSEALED = "vault_unsealed";
 export const INTEGRATION_FILE = "integration.json";
 export const MAX_INTEGRATION_CREDENTIAL = 16_384;
 /**
- * An `openai-compatible` record's bound (1.6): sixteen keys of 8192
+ * An `openai-compatible` record's bound (1.7): sixteen keys of 8192
  * characters with their origins, well under `VAULT_LIMITS`' message bound.
  */
 export const MAX_COMPAT_CREDENTIAL = 192 * 1024;
 /** The minor that adds the `openai-compatible` record (Task-1610). */
-export const COMPAT_RECORD_MINOR = 6;
+export const COMPAT_RECORD_MINOR = 7;
 const INTEGRATIONS: ReadonlySet<unknown> = new Set([
   "atlassian",
   "slack",

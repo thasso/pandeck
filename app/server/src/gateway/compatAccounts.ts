@@ -1,6 +1,6 @@
 /**
  * Edge-owned OpenAI-compatible accounts (Task-1610, `docs/workers.md`
- * "Credentials"): a client user's accounts, managed over gateway client 1.8's
+ * "Credentials"): a client user's accounts, managed over gateway client 1.9's
  * `compat.save` and `accounts.remove`.
  *
  * - Where things live. The key is in the user's one `openai-compatible`
@@ -199,7 +199,7 @@ export interface CompatAccountsDeps {
 }
 
 export interface CompatAccounts {
-  /** The user's compatible accounts, as gateway client 1.8 lists them. */
+  /** The user's compatible accounts, as gateway client 1.9 lists them. */
   list(userId: string): ClientCompatAccount[];
   /** The user's own edge-owned compatible account, else undefined. */
   owned(userId: string, accountId: string): EndpointProfile | undefined;

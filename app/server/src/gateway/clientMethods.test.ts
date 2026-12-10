@@ -62,8 +62,8 @@ function invalidParams(run: () => unknown): void {
 }
 
 describe("the version", () => {
-  test("is 1.8; every 1.x peer is compatible, another major is not", () => {
-    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.8");
+  test("is 1.9; every 1.x peer is compatible, another major is not", () => {
+    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.9");
     const { compatible } = GATEWAY_CLIENT_PROTOCOL;
     expect(compatible("gateway-client/1.0")).toBe(true);
     expect(compatible("gateway-client/1.1")).toBe(true);
@@ -586,7 +586,7 @@ describe("forgejo.api's codecs (1.8, Task-1607)", () => {
   });
 });
 
-describe("OpenAI-compatible accounts (1.8, Task-1610)", () => {
+describe("OpenAI-compatible accounts (1.9, Task-1610)", () => {
   const endpoint = {
     baseUrl: "https://llm.example.test/v1",
     apiKeyConfigured: true,
@@ -619,15 +619,26 @@ describe("OpenAI-compatible accounts (1.8, Task-1610)", () => {
     needsLogin: false,
   };
 
-  test("1.8 speaks compatible accounts; 1.7 does not", () => {
-    expect(COMPAT_ACCOUNTS_MINOR).toBe(8);
+  test("1.9 speaks compatible accounts; 1.8 and 1.7 do not", () => {
+    expect(COMPAT_ACCOUNTS_MINOR).toBe(9);
+    expect(
+      gatewayClientSpeaks("gateway-client/1.9", COMPAT_ACCOUNTS_MINOR),
+    ).toBe(true);
     expect(
       gatewayClientSpeaks("gateway-client/1.8", COMPAT_ACCOUNTS_MINOR),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       gatewayClientSpeaks("gateway-client/1.7", COMPAT_ACCOUNTS_MINOR),
     ).toBe(false);
     expect(CLIENT_METHODS.compatSave).toBe("compat.save");
+  });
+
+  test("the compatible minor compares numerically: 1.10 speaks it, and 1.9 is not 1.10", () => {
+    expect(
+      gatewayClientSpeaks("gateway-client/1.10", COMPAT_ACCOUNTS_MINOR),
+    ).toBe(true);
+    expect(gatewayClientSpeaks("gateway-client/1.9", 10)).toBe(false);
+    expect(gatewayClientSpeaks("gateway-client/1.10", 10)).toBe(true);
   });
 
   test("the account list carries a compatible entry's endpoint, never a key", () => {

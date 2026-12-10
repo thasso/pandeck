@@ -172,13 +172,13 @@
  *   fixed text, or `invalid_params`; a Forgejo status, 401 included, is an
  *   answer, never a refusal.
  *
- * OpenAI-compatible accounts (1.8, Task-1610), held by the gateway: the key
+ * OpenAI-compatible accounts (1.9, Task-1610), held by the gateway: the key
  * in the vault, the endpoint metadata on the profile (`compatEndpoint.ts`).
  *
  * - `accounts.list` and `accounts.changed` also carry the user's compatible
  *   accounts, `{id, provider: "openai-compatible", name, enabled,
  *   needsLogin: false, endpoint: {baseUrl, apiKeyConfigured, thinkingFormat,
- *   models, revision}}`, but only to a peer whose handshake named 1.8 or
+ *   models, revision}}`, but only to a peer whose handshake named 1.9 or
  *   later; never a key.
  * - `compat.save {accountId?, name?, baseUrl?, apiKey?, clearApiKey?,
  *   thinkingFormat?, models?: {forRevision, list}}`, exactly these keys,
@@ -226,10 +226,10 @@ import type {
  * P7a) file answers, 1.3 (Task-1441 P8a) the upload methods and fields, 1.4
  * (Task-1446) adds `git.credential`, 1.5 (Task-1447) adds `git.pushTicket`,
  * 1.6 (Task-1448) adds `github.api`, 1.7 (Task-1566) its `credential:
- * "pat"`, 1.8 (Task-1607) `forgejo.api`, 1.8 (Task-1610) OpenAI-compatible
+ * "pat"`, 1.8 (Task-1607) `forgejo.api`, 1.9 (Task-1610) OpenAI-compatible
  * accounts and `compat.save`; every 1.x peer still connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.8";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.9";
 
 const CLIENT_VERSION_RE =
   /^gateway-client\/(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
@@ -250,7 +250,7 @@ export const GITHUB_API_PAT_MINOR = 7;
 export const FORGEJO_API_MINOR = 8;
 
 /** The minor that adds OpenAI-compatible accounts (Task-1610). */
-export const COMPAT_ACCOUNTS_MINOR = 8;
+export const COMPAT_ACCOUNTS_MINOR = 9;
 
 export const GATEWAY_CLIENT_PROTOCOL: ConnectionProtocol = {
   version: GATEWAY_CLIENT_VERSION,
@@ -408,7 +408,7 @@ export function forgejoApiFailure(code: ForgejoApiFailure): never {
 }
 
 /**
- * `compat.save`'s failures (1.8, Task-1610), each with one fixed text that
+ * `compat.save`'s failures (1.9, Task-1610), each with one fixed text that
  * names no URL, key or upstream text.
  */
 export const COMPAT_FAILURES = {
@@ -485,7 +485,7 @@ export interface ClientLoginAccount {
   needsLogin: boolean;
 }
 
-/** An OpenAI-compatible account (1.8): its endpoint metadata, never a key. */
+/** An OpenAI-compatible account (1.9): its endpoint metadata, never a key. */
 export interface ClientCompatAccount {
   id: string;
   provider: "openai-compatible";

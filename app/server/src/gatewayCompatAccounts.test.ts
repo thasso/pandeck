@@ -389,8 +389,8 @@ test("V3/V5/V7: create, edit, discover, run, scrub and remove a gateway-held com
   const c = await startClientMode({});
   open.push(c.gateway, c.relay, c.link);
   const raw17 = await rawClient(c.relay.socketPath, "gateway-client/1.7");
-  const raw18 = await rawClient(c.relay.socketPath, "gateway-client/1.8");
-  open.push(raw17, raw18);
+  const raw19 = await rawClient(c.relay.socketPath, "gateway-client/1.9");
+  open.push(raw17, raw19);
 
   // (a) Create, then set the key: the mirror says only that one is set.
   const id = await remoteCompat.createRemoteCompatAccount("Gateway compat");
@@ -414,14 +414,14 @@ test("V3/V5/V7: create, edit, discover, run, scrub and remove a gateway-held com
     profiles.patchOpenAiCompatibleEndpoint(id, { thinkingFormat: "none" }),
   );
 
-  // (b) A 1.7 peer never sees the account; a 1.8 peer is told of it.
+  // (b) A 1.7 peer never sees the account; a 1.9 peer is told of it.
   assert.ok(!(await raw17.list()).some((a) => a.id === id));
-  assert.ok((await raw18.list()).some((a) => a.id === id));
+  assert.ok((await raw19.list()).some((a) => a.id === id));
   await vi.waitFor(() =>
-    assert.ok(raw18.pushes.some((p) => JSON.stringify(p).includes(id))),
+    assert.ok(raw19.pushes.some((p) => JSON.stringify(p).includes(id))),
   );
   assert.ok(raw17.pushes.every((p) => !JSON.stringify(p).includes(id)));
-  for (const push of [...raw17.pushes, ...raw18.pushes])
+  for (const push of [...raw17.pushes, ...raw19.pushes])
     assert.ok(!JSON.stringify(push).includes(SENTINEL));
 
   // (e) Discovery on a fresh account with no models, through the relay.
@@ -569,7 +569,7 @@ test("V3/V5/V7: create, edit, discover, run, scrub and remove a gateway-held com
   assert.equal(after.status, 401);
   assert.equal(endpoint.seen.length, seenAtRemoval);
   await assert.rejects(
-    raw18.connection.request(
+    raw19.connection.request(
       CLIENT_METHODS.clientLease,
       encodeClientMessage({ accountId: id }),
     ),
@@ -662,7 +662,7 @@ test("V3 (g, k): a restart serves the stored key without a new save; another use
     log: () => {},
   });
   open.push(otherRelay);
-  const other = await rawClient(otherRelay.socketPath, "gateway-client/1.8");
+  const other = await rawClient(otherRelay.socketPath, "gateway-client/1.9");
   open.push(other);
   assert.ok(!(await other.list()).some((a) => a.id === id));
   for (const method of [CLIENT_METHODS.clientLease, CLIENT_METHODS.compatSave])
@@ -730,8 +730,8 @@ test("V3 (l), R3 through the listener: a removal while an edit's vault put is he
   const vault = holdingVault();
   const c = await startClientMode({ vault });
   open.push(c.gateway, c.relay, c.link);
-  const raw18 = await rawClient(c.relay.socketPath, "gateway-client/1.8");
-  open.push(raw18);
+  const raw19 = await rawClient(c.relay.socketPath, "gateway-client/1.9");
+  open.push(raw19);
   const id = await remoteCompat.createRemoteCompatAccount("Doomed");
   const hold = vault.hold("integrationPut");
   const saving = remoteCompat.patchRemoteCompatEndpoint(id, {
@@ -742,7 +742,7 @@ test("V3 (l), R3 through the listener: a removal while an edit's vault put is he
   await hold.arrived;
   await deleteRemoteAccount(id);
   assert.equal(profiles.credentialProfileById(id), undefined);
-  const pushesAtRemoval = raw18.pushes.length;
+  const pushesAtRemoval = raw19.pushes.length;
   hold.release();
   await assert.rejects(
     saving,
@@ -752,14 +752,14 @@ test("V3 (l), R3 through the listener: a removal while an edit's vault put is he
   );
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(profiles.credentialProfileById(id), undefined);
-  assert.ok(!(await raw18.list()).some((a) => a.id === id));
-  for (const push of raw18.pushes.slice(pushesAtRemoval))
+  assert.ok(!(await raw19.list()).some((a) => a.id === id));
+  for (const push of raw19.pushes.slice(pushesAtRemoval))
     assert.ok(
       !JSON.stringify(push).includes(id),
       "no push after removal lists it",
     );
   await assert.rejects(
-    raw18.connection.request(
+    raw19.connection.request(
       CLIENT_METHODS.clientLease,
       encodeClientMessage({ accountId: id }),
     ),
