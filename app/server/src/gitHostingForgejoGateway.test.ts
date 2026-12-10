@@ -102,6 +102,44 @@ test("AC5: a pull request is created through the gateway with no local token", a
   expect(fetchSpy).not.toHaveBeenCalled();
 });
 
+test("F004: renamed account uses the authenticated login while record metadata stays old", async () => {
+  const login = "renamed-alice";
+  const sent = gateway(
+    (request) => {
+      if (request.path === "/user") return { login, id: 17 };
+      if (request.path === "/user/teams") return [{ id: 3 }];
+      return [
+        {
+          ...PULL,
+          user: { login },
+          requested_reviewers: [{ login }],
+          assignees: [{ login }],
+        },
+      ];
+    },
+    () => "old-rename-alice",
+  );
+  const list = () =>
+    hostingProviderFor({
+      service: "forgejo",
+      owner: "acme",
+      repo: "app",
+    }).listOpenPullRequests();
+  for (let i = 0; i < 2; i++) {
+    expect((await list())?.[0]).toMatchObject({
+      mine: true,
+      reviewRequested: true,
+      assignedToMe: true,
+      teamReviewRequests: ["core"],
+    });
+  }
+  expect(sent.filter((request) => request.path === "/user")).toHaveLength(2);
+  expect(sent.filter((request) => request.path === "/user/teams")).toHaveLength(
+    1,
+  );
+  expect(fetchSpy).not.toHaveBeenCalled();
+});
+
 test("F003: equal logins and team ids on different instances do not share memberships", async () => {
   const second = "https://second.example.test/forgejo";
   const sent = gateway(

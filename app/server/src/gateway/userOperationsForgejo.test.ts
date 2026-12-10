@@ -229,6 +229,24 @@ test("a token of the wrong shape never reaches the network", async () => {
   assert.deepEqual(stub.calls, []);
 });
 
+test("F004: page Check accepts a renamed account without rewriting the sealed token record", async () => {
+  const { stub, vault } = stubVault(stored());
+  fake.respond(
+    forgejoJson(200, { ...FORGEJO_FAKE_USER, login: "renamed-user" }),
+  );
+  const status = await answered(
+    operations(vault).forgejoStatus("u1", { check: true }),
+  );
+  assert.deepEqual(status, {
+    baseUrl: INSTANCE,
+    configured: true,
+    login: FORGEJO_FAKE_USER.login,
+    addedAt: NOW - 1_000,
+  });
+  assert.equal(stub.puts.length, 0);
+  assert.equal(fake.seen.length, 1);
+});
+
 test("status reads the record and sends nothing; a check sends it to the instance", async () => {
   const { vault } = stubVault(stored());
   const ops = operations(vault);

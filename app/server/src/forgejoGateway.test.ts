@@ -269,6 +269,24 @@ test("the login is freshly probed through the gateway on every resolution", asyn
   );
 });
 
+test("F004: a working token resolves a renamed account despite old vault metadata", async () => {
+  const config = wire();
+  fake.respond(
+    forgejoJson(200, { ...FORGEJO_FAKE_USER, login: "renamed-user" }),
+  );
+  assert.equal(await resolveForgejoLogin(config), "renamed-user");
+  assert.equal(await resolveForgejoLogin(config), "renamed-user");
+  assert.equal(vaultReads, 2);
+  assert.deepEqual(
+    fake.seen.map((r) => [r.method, r.url, r.authorization]),
+    [
+      ["GET", "/api/v1/user", AUTH],
+      ["GET", "/api/v1/user", AUTH],
+    ],
+  );
+  assert.equal(fetchSpy.mock.calls.length, 0);
+});
+
 /* ---------------------- AC7: the instance and the token --------------------- */
 
 test("Settings naming another instance gets the fixed text before any I/O", async () => {

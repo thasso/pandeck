@@ -4934,6 +4934,20 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   cancel aborts the upstream. One log line per call:
   `forgejo.api: <id|none> <status|code> <ms>ms`.
 
+  Accepted exposure (D-C, alongside P5-D4 above): any process that can reach the
+  client link, including Pandeck's account and its agents, can invoke
+  `forgejo.api` as the user without Pandeck's approval cards. The allowlist
+  restricts methods and paths, with no additional query or body policy beyond
+  the refused credential query keys and README-only contents writes described
+  above. Unlike `github.api`, there is no merge-style restriction. On any
+  repository the token reaches, an allowed call can merge into the default
+  branch, close, edit or retarget PRs, delete branches, comment and review,
+  create tags and releases, or create repositories. Forgejo branch protection
+  remains the authority. Before local credentials are removed in SC7, these
+  processes can already read the local token and do anything it permits;
+  afterward, the token stays off the client and the allowlist bounds this
+  capability.
+
   Pandeck in client mode (`remoteForgejo.ts`, installed by
   `gatewayClientLink.ts`) sends every Forgejo call through `forgejo.api`;
   `docs/pull-requests.md`, "Forgejo through the gateway (client mode)", has the

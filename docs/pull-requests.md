@@ -425,11 +425,14 @@ with its fixed text. Server mode is unchanged.
   instance (LFS object storage) is fetched here with no credential, as the token
   leg does.
 - **Principal.** A gateway principal is `gateway:<normalized-instance>#<login>`.
-  Response principals use the answering login and the same instance scope. Login
-  resolution probes `/user` every time because replacing the token at the edge
-  sends no invalidation to Pandeck. The first PR list or project-owner proposal
-  after replacement therefore uses the new login. Team caches are keyed by
-  instance and login; an answer under another principal is neither kept nor
+  Response principals use the vault record's login and the same instance scope.
+  Login resolution probes `/user` every time because replacing the token at the
+  edge sends no invalidation to Pandeck. The authenticated body supplies the
+  current login even if the record's label predates an account rename. The first
+  PR list or project-owner proposal after replacement or rename therefore uses
+  the current login. The gateway page keeps the stored label until replacement;
+  Check validates the token without rewriting the record. Team caches are keyed
+  by instance and login; an answer under another principal is neither kept nor
   used. Local-token login caching is unchanged.
 - **Settings.** Settings → Forgejo keeps the base URL, default owner and toggle.
   The token field is hidden, and a token patch is refused before anything is

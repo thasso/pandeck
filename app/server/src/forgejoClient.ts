@@ -414,8 +414,10 @@ let cachedLogin: { key: string; login: string } | null = null;
  * The login the config's requests are made as. Local-token logins are cached
  * per principal ({@link forgejoPrincipal}). Gateway identity is probed on every
  * call because the token can change at the edge without notifying this server.
- * A list still costs one probe, not one per pull request. The gateway body's
- * login counts only when it matches the answering principal. It is not cached.
+ * A list still costs one probe, not one per pull request. The authenticated
+ * `/user` body is authoritative for this call: the vault record's login was
+ * captured when the token was stored and may predate an account rename.
+ * Gateway logins are not cached.
  * `null` when anonymous or unreachable — callers must degrade
  * rather than treating an unknown identity as "everything is mine".
  */
@@ -436,12 +438,7 @@ export async function resolveForgejoLogin(
     );
     const login = typeof res.data?.login === "string" ? res.data.login : null;
     if (!login) return null;
-    if ("gateway" in config) {
-      if (res.principal !== gatewayPrincipal(config.baseUrl, login))
-        return null;
-    } else {
-      cachedLogin = { key, login };
-    }
+    if (!("gateway" in config)) cachedLogin = { key, login };
     return login;
   } catch {
     return null;
