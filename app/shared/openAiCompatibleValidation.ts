@@ -25,7 +25,7 @@ const API_KEY_RE = /^[\x21-\x7e]{1,8192}$/;
 
 /** Existing account normalization, applied before comparing an edit. */
 export function normalizeOpenAiCompatibleBaseUrl(baseUrl: string): string {
-  return baseUrl.trim().replace(/\/+$/, "");
+  return baseUrl.trim().replace(/[\s/]+$/, "");
 }
 
 /** Parse exactly the URL forms the gateway can forward. Empty ? and # are allowed. */

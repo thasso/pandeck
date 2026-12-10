@@ -1234,6 +1234,8 @@ ships in phase 2, on the server's host. Its same-host form:
   the endpoint metadata (base URL, `apiKeyConfigured`, thinking format, models,
   revision) is on the account's profile in `profiles.json`, so listing never
   waits on the vault. Server-pushed accounts keep no endpoint fields there. The
+  Endpoint normalization removes the whole trailing whitespace/slash run in one
+  step, so saved metadata is a fixed point across wire and restart parsing. The
   pair `/compat` forwards with is refreshed for each new request from the
   profile and the vault, even when cached: the key only if its recorded origin
   is still the base URL's, a keyless account with `none` and no vault read. A
@@ -1262,10 +1264,12 @@ ships in phase 2, on the server's host. Its same-host form:
   Neither answer is a gateway refusal (no "Pandeck gateway:"), so a 401 or 429
   classifies exactly as the upstream's own (`providerErrors.ts`). A client that
   closes cancels the collect. Keyless accounts have no key to echo: their error
-  answers stay streamed, without this collector or deadline, and `none` is never
-  scrubbed. This guards only against an endpoint echoing the literal key back to
-  the client host in an error; it does not catch a key in a 2xx body or in a
-  transformed form, and the endpoint itself holds the key.
+  answers stay streamed, without this collector or deadline. Credential presence
+  is explicit: a configured key whose literal value is `none` is scrubbed like
+  every other key; only the keyless placeholder is exempt. This guards only
+  against an endpoint echoing the literal key back to the client host in an
+  error; it does not catch a key in a 2xx body or in a transformed form, and the
+  endpoint itself holds the key.
 - A refusal the gateway answers itself (an unknown or revoked lease, a route the
   lease does not cover, a profile that needs a new login, an unreadable
   credential, an unreachable upstream, a `/compat` request while its account has
@@ -1289,10 +1293,10 @@ ships in phase 2, on the server's host. Its same-host form:
   gateway-control or gateway-client protocol bump: it changes only the HTTP
   refusal status/type, not any method, field, framing or lease semantics.
 
-The server drives the gateway over its control channel, **gateway control 1.4**:
+The server drives the gateway over its control channel, **gateway control 1.5**:
 the worker protocol's codec and connection framing under a version of its own,
-`gateway-control/1.4`, so a Worker and a control peer refuse each other; 1.0 to
-1.3 dialers are still admitted, as is any 1.x. Only a control connection grants
+`gateway-control/1.5`, so a Worker and a control peer refuse each other; 1.0 to
+1.4 dialers are still admitted, as is any 1.x. Only a control connection grants
 a lease, and the gateway binds each lease to a profile from its own registry,
 never from the request. Every method is answered once its effect is applied and
 saved, and each connection starts with
@@ -1308,12 +1312,13 @@ and `profiles.remove`). A newer connection's hello ends the older one.
   after its reconcile and before the link is ready; after each account change it
   sends `profiles.upsert` and then that account's push, on the same request
   queue, so a key rotation, URL edit, rename or disable is followed by its pair.
-  A ready account (a base URL and models) gets `compat.set`, a keyless one with
-  pi's placeholder key `none`; one that is not ready, such as after a URL edit
-  cleared its models, or whose settings cannot be read gets `compat.clear`.
-  Disabling keeps the pair: `enabled` is metadata. Deleting the account sends
-  only `profiles.remove`, which drops its pair, as a sync that omits it does,
-  even when saving fails.
+  A ready account (a base URL and models) gets `compat.set`. In 1.5 a keyless
+  account omits `apiKey`; the gateway sends pi's placeholder `none` upstream but
+  keeps absence distinct from a configured literal `none`. One not ready, such
+  as after a URL edit cleared its models, or whose settings cannot be read gets
+  `compat.clear`. Disabling keeps the pair: `enabled` is metadata. Deleting the
+  account sends only `profiles.remove`, which drops its pair, as a sync that
+  omits it does, even when saving fails.
 - The gateway holds each pair in memory only, one immutable pair per push, so a
   request keeps the pair it took. Every hello clears them all; a malformed
   `compat.set` (`invalid_params`) clears that account's pair alone, and its
@@ -1694,7 +1699,8 @@ tokens its persisted server leases cover on its own
     switch off they run on the account's own runtime below, and Settings' Test
     always reaches the endpoint's `/models` directly.
 - **One-shots and Codex usage use a server lease** (G4a). The link grants one
-  server lease per profile per boot on first use (`serverAccess`), held in
+  server lease per profile per boot on first use (`serverAccess`), shared with
+  compatible Settings discovery through the same single-flight cache, held in
   memory and shared by every caller; a failed grant is forgotten and a removed
   profile's entry is dropped, so the next call grants anew. A grant waits at
   most 10 seconds for the link and fails with the engine open's text above.

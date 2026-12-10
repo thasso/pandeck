@@ -5,7 +5,7 @@ import https from "node:https";
 import net from "node:net";
 import { afterEach, test, vi } from "vitest";
 import { decodeGatewayUiRequests } from "../../../shared/gatewayUi.ts";
-import { COMPAT_KEYLESS, createCompatUpstream } from "./compatUpstream.ts";
+import { createCompatUpstream } from "./compatUpstream.ts";
 import {
   COMPAT_ERROR_BODY_DEADLINE_MS,
   COMPAT_ERROR_BODY_MAX,
@@ -580,7 +580,7 @@ interface UpstreamConnection {
 }
 
 async function scrubRig(
-  options: { kind?: "engine" | "server"; key?: string } = {},
+  options: { kind?: "engine" | "server"; key?: string; keyless?: boolean } = {},
 ) {
   const connections: UpstreamConnection[] = [];
   const waiters: Array<(connection: UpstreamConnection) => void> = [];
@@ -617,7 +617,7 @@ async function scrubRig(
     compat.set(
       "a",
       `http://127.0.0.1:${upstreamPort}/v1`,
-      options.key ?? SCRUB_KEY,
+      options.keyless ? undefined : (options.key ?? SCRUB_KEY),
     ),
   );
   const leases = new LeaseTable();
@@ -931,31 +931,32 @@ test("V1b (f): a 2xx answer still streams, the deadline never armed; a key-beari
   assert.equal(r.timers.length, 0);
 });
 
-test("V1b (g): a plain 401 echoing the key arrives redacted, its length recomputed; a key header is dropped", async () => {
-  const r = await scrubRig();
-  const { answer } = r.call();
-  const up = await r.nextConnection();
-  const body = `{"error":{"message":"Incorrect API key provided: ${SCRUB_KEY}. Again ${SCRUB_KEY}","type":"invalid_request_error","code":"invalid_api_key"}}`;
-  up.socket.write(
-    `HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\nx-request-id: abc\r\nx-echo: ${SCRUB_KEY}\r\nset-cookie: s=1\r\ncontent-length: ${body.length}\r\n\r\n${body}`,
-  );
-  const got = await answer;
-  assert.equal(got.status, 401);
-  const text = got.body.toString();
-  assert.ok(!text.includes(SCRUB_KEY));
-  assert.equal(text, body.split(SCRUB_KEY).join(COMPAT_REDACTED));
-  assert.equal(got.headers["content-length"], String(got.body.length));
-  assert.equal(got.headers["x-echo"], undefined);
-  assert.equal(got.headers["set-cookie"], undefined);
-  assert.equal(got.headers["x-request-id"], "abc");
-  assert.equal(got.headers["content-type"], "application/json");
-  assert.ok(r.timers[0]!.cancelled);
-  await vi.waitFor(() => assert.equal(r.entries().length, 1));
-  for (const line of r.lines) assert.ok(!line.includes(SCRUB_KEY));
-});
+for (const key of [SCRUB_KEY, "none"])
+  test(`V1b (g): a configured ${key === "none" ? "placeholder-valued" : "ordinary"} key is scrubbed`, async () => {
+    const r = await scrubRig({ key });
+    const { answer } = r.call();
+    const up = await r.nextConnection();
+    const body = `{"error":{"message":"Incorrect API key provided: ${key}. Again ${key}","type":"invalid_request_error","code":"invalid_api_key"}}`;
+    up.socket.write(
+      `HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\nx-request-id: abc\r\nx-echo: ${key}\r\nset-cookie: s=1\r\ncontent-length: ${body.length}\r\n\r\n${body}`,
+    );
+    const got = await answer;
+    assert.equal(got.status, 401);
+    const text = got.body.toString();
+    assert.ok(!text.includes(key));
+    assert.equal(text, body.split(key).join(COMPAT_REDACTED));
+    assert.equal(got.headers["content-length"], String(got.body.length));
+    assert.equal(got.headers["x-echo"], undefined);
+    assert.equal(got.headers["set-cookie"], undefined);
+    assert.equal(got.headers["x-request-id"], "abc");
+    assert.equal(got.headers["content-type"], "application/json");
+    assert.ok(r.timers[0]!.cancelled);
+    await vi.waitFor(() => assert.equal(r.entries().length, 1));
+    for (const line of r.lines) assert.ok(!line.includes(key));
+  });
 
 test("V1b: a keyless account's error body streams as it came; the placeholder is no secret", async () => {
-  const r = await scrubRig({ key: COMPAT_KEYLESS });
+  const r = await scrubRig({ keyless: true });
   const { answer } = r.call();
   const up = await r.nextConnection();
   up.socket.write("HTTP/1.1 404 Not Found\r\ncontent-length: 4\r\n\r\nnone");

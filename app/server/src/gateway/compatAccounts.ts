@@ -48,7 +48,7 @@ import {
   MAX_COMPAT_ACCOUNTS_PER_USER,
   type CompatEndpoint,
 } from "./compatEndpoint.ts";
-import { COMPAT_KEYLESS, type CompatUpstream } from "./compatUpstream.ts";
+import type { CompatUpstream } from "./compatUpstream.ts";
 import type { EndpointProfile, ProfileRegistry } from "./profiles.ts";
 import type { IntegrationWrite, VaultPort } from "./vaultPort.ts";
 
@@ -368,7 +368,7 @@ export function createCompatAccounts(deps: CompatAccountsDeps): CompatAccounts {
     // Models are not needed: a fresh account's discovery runs through here.
     const url = openAiCompatibleBaseUrl(baseUrl);
     if (!url) return "absent";
-    let apiKey = COMPAT_KEYLESS;
+    let apiKey: string | undefined;
     if (apiKeyConfigured) {
       const read = await vault.integrationGet(owner, INTEGRATION);
       if (!read.ok)

@@ -391,7 +391,10 @@ test("2a: a push becomes one frozen target per profile: ports, TLS name, IPv6 an
   for (const [baseUrl, expected] of cases) {
     assert.equal(holder.set(A, baseUrl, COMPAT_KEY_A), true, baseUrl);
     const target = holder.current(A)!;
-    assert.deepEqual({ ...target }, { ...expected, apiKey: COMPAT_KEY_A });
+    assert.deepEqual(
+      { ...target },
+      { ...expected, apiKey: COMPAT_KEY_A, apiKeyConfigured: true },
+    );
     assert.ok(Object.isFrozen(target));
   }
   assert.equal(holder.current(B), undefined, "A's push is A's alone");

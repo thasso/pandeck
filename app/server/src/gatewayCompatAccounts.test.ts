@@ -505,6 +505,19 @@ test("V3/V5/V7: create, edit, discover, run, scrub and remove a gateway-held com
   assert.ok(bad.text.includes("[redacted]"));
   assert.ok(!bad.text.includes(SENTINEL));
 
+  // A configured literal `none` is still keyed, including after vault fill.
+  await remoteCompat.patchRemoteCompatEndpoint(id, { apiKey: "none" });
+  const collision = await relayRequest(
+    c.relay.port,
+    "POST",
+    "/compat/v1/chat/completions",
+    engine.token,
+  );
+  assert.equal(collision.status, 400);
+  assert.ok(collision.text.includes("[redacted]"));
+  assert.ok(!collision.text.includes("none"));
+  await remoteCompat.patchRemoteCompatEndpoint(id, { apiKey: SENTINEL });
+
   // V1c, client path: the same failures classify as the direct path's.
   for (const mode of ["chat-401-gzip", "chat-429-echo"] as const) {
     fake.state.mode = mode;
@@ -589,9 +602,13 @@ test("V3 (g, k): a restart serves the stored key without a new save; another use
   });
   const id = await remoteCompat.createRemoteCompatAccount("Persistent");
   await remoteCompat.patchRemoteCompatEndpoint(id, {
-    baseUrl: endpoint.baseUrl,
+    baseUrl: `${endpoint.baseUrl}/ / /`,
     apiKey: SENTINEL,
   });
+  assert.equal(
+    profiles.credentialProfileSummaryById(id)?.endpoint?.baseUrl,
+    endpoint.baseUrl,
+  );
   // The gateway's state holds no key: only its vault's record does.
   const stateFiles = filesHolding(first.stateDir, SENTINEL);
   assert.equal(stateFiles.length, 1, stateFiles.join("\n"));
@@ -810,4 +827,46 @@ test("V3 (b): a 1.8 link against a 1.7 edge refuses a save without sending it", 
     message: remoteCompat.COMPAT_UNSUPPORTED_TEXT,
   });
   assert.deepEqual(saves, []);
+});
+
+test("F003: discovery and server runs share one server lease, including concurrent first use", async () => {
+  const endpoint = await startFakeCompatEndpoint(["fixture"], "server reply");
+  const r = await startClientMode({});
+  open.push(endpoint, r.gateway, r.relay, r.link);
+  const id = await remoteCompat.createRemoteCompatAccount("Shared lease");
+  await assert.rejects(r.link.serverAccess("openai-compatible-missing"));
+  await assert.rejects(r.link.serverAccess("openai-compatible-missing"));
+  await remoteCompat.patchRemoteCompatEndpoint(id, {
+    baseUrl: endpoint.baseUrl,
+    apiKey: SENTINEL,
+  });
+  const { serverGatewayAccess } = await import("./gatewayLink.ts");
+  const [discovery, access] = await Promise.all([
+    remoteCompat.testRemoteCompatEndpoint(id),
+    serverGatewayAccess(id),
+  ]);
+  assert.equal(discovery.ok, true);
+  assert.ok(access);
+  const chat = () =>
+    relayRequest(
+      r.relay.port,
+      "POST",
+      "/compat/v1/chat/completions",
+      access.leaseToken,
+    );
+  assert.equal((await chat()).status, 200);
+  assert.equal((await remoteCompat.testRemoteCompatEndpoint(id)).ok, true);
+  assert.equal((await serverGatewayAccess(id))?.leaseToken, access.leaseToken);
+  assert.equal((await chat()).status, 200);
+  assert.equal(
+    r.gateway.leases
+      .records()
+      .filter((l) => l.profileId === id && l.kind === "server" && !l.revoked)
+      .length,
+    1,
+  );
+  await deleteRemoteAccount(id);
+  await assert.rejects(r.link.serverAccess(id));
+  await r.link.close();
+  await assert.rejects(r.link.serverAccess(id));
 });

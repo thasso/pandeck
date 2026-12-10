@@ -6,7 +6,7 @@ import {
 } from "../../../shared/openAiCompatibleValidation.ts";
 import { decodeCompatPair } from "./controlMethods.ts";
 
-test("shared rules preserve compat.set acceptance and its key-free refusal wording", () => {
+test("shared rules preserve configured key acceptance and refusal wording; control 1.5 permits absence", () => {
   const prefix = "https://llm.example.invalid/";
   const urls: unknown[] = [
     undefined,
@@ -31,6 +31,8 @@ test("shared rules preserve compat.set acceptance and its key-free refusal wordi
     12,
     "",
     "fake-key",
+    "none",
+    null,
     "!~".repeat(4096),
     "a".repeat(8193),
     "fake key",
@@ -76,6 +78,8 @@ test("shared rules preserve compat.set acceptance and its key-free refusal wordi
         assert.throws(() => decodeCompatPair(payload), {
           message: "Invalid base URL.",
         });
+      else if (apiKey === undefined)
+        assert.deepEqual(decodeCompatPair(payload), { baseUrl });
       else if (!acceptedKeyBefore(apiKey))
         assert.throws(() => decodeCompatPair(payload), {
           message: "Invalid API key.",

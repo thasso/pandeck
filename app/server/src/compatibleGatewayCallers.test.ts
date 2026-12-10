@@ -107,7 +107,7 @@ test("V1c (Task-1610): on the self-hosted pushed pair, a 401 (gzip) and a 429 ec
   const { GATEWAY_REFUSAL_MARKER } = await import("./gateway/refusals.ts");
   const { errorText } = await import("./errors.ts");
   const { gzipSync } = await import("node:zlib");
-  const key = "sk-SENTINEL-selfhosted-0123456789";
+  const key = "none"; // A configured key, not the keyless placeholder.
   let mode: "ok" | "401" | "429" = "ok";
   const endpoint = await startFakeCompatEndpoint(["fixture"], "ok", {
     respond: (seen) => {

@@ -456,6 +456,21 @@ export function startGatewayClientLink(
     }
   };
 
+  // Discovery and server-side runs own the same single-flight server lease.
+  // A second grant would revoke the first at the edge.
+  const serverAccess = (profileId: string): Promise<EngineGatewayAccess> => {
+    if (closing) return Promise.reject(new GatewayUnavailableError());
+    const known = serverLeases.get(profileId);
+    if (known) return known;
+    const granting = grantClientLease(profileId);
+    serverLeases.set(profileId, granting);
+    void granting.catch(() => {
+      if (serverLeases.get(profileId) === granting)
+        serverLeases.delete(profileId);
+    });
+    return granting;
+  };
+
   const uninstallLogins = installRemoteLoginPort({
     async start(start) {
       if (!(await readyWithin(READY_TIMEOUT_MS)))
@@ -536,7 +551,7 @@ export function startGatewayClientLink(
       log(`${CLIENT_METHODS.compatSave} (account ${accountId}): ok`);
       return accountId;
     },
-    access: (accountId) => grantClientLease(accountId),
+    access: serverAccess,
   });
   const integrationRequest = async (
     method: string,
@@ -1046,17 +1061,7 @@ export function startGatewayClientLink(
         throw new GatewayUnavailableError();
       }
     },
-    serverAccess(profileId) {
-      const known = serverLeases.get(profileId);
-      if (known) return known;
-      const granting = grantClientLease(profileId);
-      serverLeases.set(profileId, granting);
-      granting.catch(() => {
-        if (serverLeases.get(profileId) === granting)
-          serverLeases.delete(profileId);
-      });
-      return granting;
-    },
+    serverAccess,
     async bindLeaseSession(leaseId, sessionId) {
       try {
         await request(
@@ -1100,6 +1105,7 @@ export function startGatewayClientLink(
     async close() {
       if (closing) return;
       closing = true;
+      serverLeases.clear();
       uninstall();
       uninstallLogins();
       uninstallCompat();

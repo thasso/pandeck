@@ -116,7 +116,7 @@ test("a new account is disconnected, with a constant health and an empty endpoin
 test("the endpoint is stored 0600 in the account's directory; no summary carries the key", () => {
   const id = newAccount();
   const summary = patchOpenAiCompatibleEndpoint(id, {
-    baseUrl: "https://llm.example.net/v1/",
+    baseUrl: "https://llm.example.net/v1/ / /",
     thinkingFormat: "qwen-chat-template",
     apiKey: FAKE_API_KEY,
   });

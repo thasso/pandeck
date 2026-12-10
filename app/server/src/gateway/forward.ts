@@ -68,11 +68,7 @@ import http from "node:http";
 import https from "node:https";
 import { performance } from "node:perf_hooks";
 import { Transform, type Duplex } from "node:stream";
-import {
-  COMPAT_KEYLESS,
-  type CompatTarget,
-  type CompatUpstream,
-} from "./compatUpstream.ts";
+import type { CompatTarget, CompatUpstream } from "./compatUpstream.ts";
 import {
   isLeaseShaped,
   type LeaseCheck,
@@ -1200,9 +1196,7 @@ export function createForwarder(deps: ForwarderDeps): {
         "accept-encoding": "identity",
       },
       label: "the OpenAI-compatible endpoint",
-      ...(target.apiKey !== COMPAT_KEYLESS
-        ? { scrub: { secret: target.apiKey } }
-        : {}),
+      ...(target.apiKeyConfigured ? { scrub: { secret: target.apiKey } } : {}),
     };
   }
 

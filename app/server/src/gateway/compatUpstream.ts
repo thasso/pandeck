@@ -37,9 +37,10 @@ export interface CompatTarget {
   /** The base URL's path without trailing slashes, possibly empty. */
   readonly basePath: string;
   readonly apiKey: string;
+  readonly apiKeyConfigured: boolean;
 }
 
-function targetOf(url: URL, apiKey: string): CompatTarget {
+function targetOf(url: URL, apiKey: string | undefined): CompatTarget {
   const protocol = url.protocol === "https:" ? "https" : "http";
   const hostname = url.hostname.replace(/^\[(.*)\]$/, "$1");
   return Object.freeze({
@@ -49,7 +50,8 @@ function targetOf(url: URL, apiKey: string): CompatTarget {
     host: url.host,
     servername: net.isIP(hostname) ? undefined : hostname,
     basePath: url.pathname.replace(/\/+$/, ""),
-    apiKey,
+    apiKey: apiKey ?? COMPAT_KEYLESS,
+    apiKeyConfigured: apiKey !== undefined,
   });
 }
 
@@ -58,7 +60,7 @@ export interface CompatUpstream {
    * Holds the profile's pair; false, and holds nothing for that profile, for
    * a base URL it refuses.
    */
-  set(profileId: string, baseUrl: string, apiKey: string): boolean;
+  set(profileId: string, baseUrl: string, apiKey: string | undefined): boolean;
   clear(profileId: string): void;
   clearAll(): void;
   /** Drops every pair whose profile `kept` does not hold. */
@@ -77,7 +79,7 @@ export interface CompatUpstream {
     profileId: string,
     generation: number,
     baseUrl: string,
-    apiKey: string,
+    apiKey: string | undefined,
   ): boolean;
 }
 
@@ -92,7 +94,11 @@ export function createCompatUpstream(): CompatUpstream {
   const bump = (profileId: string): void => {
     generations.set(profileId, generationOf(profileId) + 1);
   };
-  const set = (profileId: string, baseUrl: string, apiKey: string): boolean => {
+  const set = (
+    profileId: string,
+    baseUrl: string,
+    apiKey: string | undefined,
+  ): boolean => {
     const url = openAiCompatibleBaseUrl(baseUrl);
     if (!url) {
       targets.delete(profileId);

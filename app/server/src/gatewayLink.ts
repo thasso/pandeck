@@ -448,12 +448,14 @@ export function startGatewayLink(options: GatewayLinkOptions): GatewayLink {
     try {
       let pair: CompatConfig | undefined;
       try {
-        const config = openAiCompatibleProviderConfig(
-          readOpenAiCompatibleEndpoint(profileId),
-          profile.name,
-        );
+        const endpoint = readOpenAiCompatibleEndpoint(profileId);
+        const config = openAiCompatibleProviderConfig(endpoint, profile.name);
         if (config)
-          pair = { profileId, baseUrl: config.baseUrl, apiKey: config.apiKey };
+          pair = {
+            profileId,
+            baseUrl: config.baseUrl,
+            ...(endpoint.apiKey ? { apiKey: endpoint.apiKey } : {}),
+          };
       } catch {
         log(`${CONTROL_METHODS.compatSet} (profile ${profileId}): failed`);
       }

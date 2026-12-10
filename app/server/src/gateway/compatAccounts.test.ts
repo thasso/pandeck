@@ -140,6 +140,30 @@ async function refusal(promise: Promise<unknown>): Promise<string> {
   assert.fail("expected a refusal");
 }
 
+test("F004: edge normalization publishes parseable metadata and invalid saves change nothing", async () => {
+  const f = fixture();
+  const id = await f.accounts.save("u1", {
+    name: "Normalized",
+    baseUrl: "https://a.test/v1/ / /",
+    apiKey: KEY,
+  });
+  assert.equal(f.endpoint(id)?.baseUrl, "https://a.test/v1");
+  const { parseProfile } = await import("./profiles.ts");
+  assert.ok(parseProfile(f.profiles.get(id)));
+  const before = JSON.stringify(f.profiles.get(id));
+  const keys = f.vault.records.get("u1");
+  await assert.rejects(
+    f.accounts.save("u1", {
+      accountId: id,
+      baseUrl: "https://a.test/v1?bad=1",
+      apiKey: OTHER_KEY,
+    }),
+  );
+  assert.equal(JSON.stringify(f.profiles.get(id)), before);
+  assert.equal(f.vault.records.get("u1"), keys);
+  assert.equal(f.owners.get(id), "u1");
+});
+
 test("a create publishes an empty endpoint; an edit stores the key in the vault only", async () => {
   const f = fixture();
   const id = await f.accounts.save("u1", { name: " Local " });
