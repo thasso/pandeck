@@ -21,11 +21,11 @@ Contract: `docs/workers.md` "The gateway's sign-in and UI".
   integration token in any answer.
 - On the page, a machine's enrollment request is decided only by its session's
   click. Its user code goes only in a URL fragment or a POST body.
-- Refusals and log lines are fixed. No secret, code, state, nonce, verifier,
-  token, cookie or email in a log line, a refusal body or a redirect back to the
-  gateway; only provider authorization redirects and an integration connect
-  answer's `authorizeUrl` carry state, nonce and the PKCE challenge. Provider
-  error text is never echoed.
+- Refusals and logs are fixed. No secret, code, state, nonce, verifier, token,
+  cookie or email in logs, refusal bodies or redirects back to the gateway; only
+  provider authorization redirects and an integration connect answer's
+  `authorizeUrl` carry state, nonce and the PKCE challenge. Never echo provider
+  errors.
 - Discovery names the configured issuer exactly, and every endpoint used is
   `https`. ID tokens come only from its token endpoint; their signature is
   checked against its `jwks_uri` via our single-flight key-set fetch, at most
