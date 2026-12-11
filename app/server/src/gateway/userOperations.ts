@@ -63,6 +63,14 @@ import {
   forgejoTokenUser,
   isForgejoToken,
 } from "./forgejoToken.ts";
+import {
+  apiKeyOf,
+  encodeApiKeyRecord,
+  isApiKey,
+  type KeyedService,
+  type KeyedServices,
+} from "./apiKeyRecord.ts";
+import { probeApiKey } from "./apiKeyProbe.ts";
 import { isGithubLogin, isGoogleEmail, isGoogleScope } from "./vaultMethods.ts";
 import type {
   GithubToken,
@@ -312,6 +320,16 @@ export type ForgejoStatus = { baseUrl: string } & (
     }
 );
 
+/**
+ * The user's Context7 or Brave Search API key (Task-1609): whether one is
+ * stored and when it was added, and why it is not used now: `reconnect` when
+ * the record does not decode, `rejected` when a check found the service
+ * refusing it. Never the key.
+ */
+export type ApiKeyStatus =
+  | { configured: false }
+  | { configured: true; addedAt?: number; problem?: "rejected" | "reconnect" };
+
 /** Why a stored Google record is not usable now. */
 type GoogleProblem =
   "vault_locked" | "vault_unavailable" | "invalid" | "rejected";
@@ -368,6 +386,14 @@ interface UserOperationsDeps {
   forgejoBaseUrl?: string | undefined;
   /** Test seam: where `GET /api/v1/user` connects for the instance. */
   forgejoEndpoint?: TokenEndpoint | undefined;
+  /**
+   * The edge's `context7` and `braveSearch` switches (Task-1609), read once
+   * at edge start; absent, both are off. Off, that service's key operations
+   * are refused `integration_not_configured` and its record is not read.
+   */
+  keyedServices?: KeyedServices | undefined;
+  /** Test seam: where each key's validating request connects. */
+  apiKeyEndpoints?: Partial<Record<KeyedService, TokenEndpoint>> | undefined;
   /** Test seam: the clock that stamps `addedAt`. */
   now?: () => number;
   registry: Pick<
@@ -539,6 +565,29 @@ export interface UserOperations {
   ): Promise<Extract<ForgejoStatus, { configured: true }>>;
   clearForgejoToken(userId: string): Promise<void>;
   /**
+   * The user's Context7 or Brave Search API key (Task-1609), only where the
+   * edge's switch for `service` is on: the record as stored, `reconnect` when
+   * it does not decode. With `check`, one request to the service's fixed
+   * origin adds `rejected` (401/403). A locked or unavailable read is a
+   * refusal.
+   */
+  apiKeyStatus(
+    service: KeyedService,
+    userId: string,
+    options: { check: boolean },
+  ): Promise<ApiKeyStatus>;
+  /**
+   * Checks the key's shape (no network on a wrong one), validates it with
+   * one request to the service's fixed origin, and stores it as the sealed
+   * record of `service`'s name. A replace is a set.
+   */
+  setApiKey(
+    service: KeyedService,
+    userId: string,
+    key: unknown,
+  ): Promise<Extract<ApiKeyStatus, { configured: true }>>;
+  clearApiKey(service: KeyedService, userId: string): Promise<void>;
+  /**
    * The user's Google record as the vault reads it (a read may refresh it
    * there): the account's email and granted scope, never a token.
    */
@@ -667,15 +716,20 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
    * for another. Reads are never refused; another integration's record is
    * another slot.
    */
-  const writing: Record<OAuthIntegration | "forgejo", Set<string>> = {
+  const writing: Record<
+    OAuthIntegration | "forgejo" | KeyedService,
+    Set<string>
+  > = {
     atlassian: new Set(),
     slack: new Set(),
     github: new Set(),
     google: new Set(),
     forgejo: new Set(),
+    context7: new Set(),
+    brave: new Set(),
   };
   const alone = async <T>(
-    integration: OAuthIntegration | "forgejo",
+    integration: OAuthIntegration | "forgejo" | KeyedService,
     userId: string,
     run: () => Promise<T>,
   ): Promise<T> => {
@@ -788,6 +842,11 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     if (deps.forgejoBaseUrl === undefined)
       throw new UserOperationRefusal("integration_not_configured");
     return deps.forgejoBaseUrl;
+  };
+  /** The service's switch, checked first: off, nothing reads its record. */
+  const keyedOn = (service: KeyedService): void => {
+    if (deps.keyedServices?.[service] !== true)
+      throw new UserOperationRefusal("integration_not_configured");
   };
   /** The connection as identity evidence; a vault failure is unavailable. */
   const githubConnection = async (userId: string) =>
@@ -1244,6 +1303,76 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
       forgejoInstance();
       await alone("forgejo", userId, async () =>
         wrote(await deps.vault.integrationClear(userId, "forgejo")),
+      );
+    },
+    async apiKeyStatus(service, userId, { check }) {
+      keyedOn(service);
+      const run = async (): Promise<ApiKeyStatus> => {
+        const read = apiKeyOf(
+          await deps.vault
+            .integrationGet(userId, service, {})
+            .catch(() => ({ ok: false, unavailable: true }) as const),
+        );
+        if (read.kind === "locked")
+          throw new UserOperationRefusal("vault_locked");
+        if (read.kind === "unavailable")
+          throw new UserOperationRefusal("vault_unavailable");
+        if (read.kind === "absent") return { configured: false };
+        if (read.kind === "malformed")
+          return { configured: true, problem: "reconnect" };
+        const status = {
+          configured: true as const,
+          addedAt: read.record.addedAt,
+        };
+        if (check) {
+          const probe = await probeApiKey(
+            service,
+            read.record.token,
+            deps.apiKeyEndpoints?.[service],
+            deps.checkSignal(),
+          );
+          if (probe.kind === "rejected")
+            return { ...status, problem: "rejected" };
+          if (probe.kind !== "ok")
+            throw new UserOperationRefusal("integration_unreachable");
+        }
+        return status;
+      };
+      // A check sends the key upstream: one at a time with set and clear.
+      return check ? alone(service, userId, run) : run();
+    },
+    async setApiKey(service, userId, key) {
+      keyedOn(service);
+      // The shape first: a wrong one never reaches the network.
+      if (!isApiKey(key)) throw new UserOperationRefusal("integration_invalid");
+      return alone(service, userId, async () => {
+        const probe = await probeApiKey(
+          service,
+          key,
+          deps.apiKeyEndpoints?.[service],
+          deps.checkSignal(),
+        );
+        if (probe.kind === "rejected")
+          throw new UserOperationRefusal("integration_rejected");
+        if (probe.kind === "invalid")
+          throw new UserOperationRefusal("integration_invalid");
+        if (probe.kind === "unreachable")
+          throw new UserOperationRefusal("integration_unreachable");
+        const addedAt = now();
+        wrote(
+          await deps.vault.integrationPut(
+            userId,
+            service,
+            encodeApiKeyRecord({ token: key, addedAt }),
+          ),
+        );
+        return { configured: true as const, addedAt };
+      });
+    },
+    async clearApiKey(service, userId) {
+      keyedOn(service);
+      await alone(service, userId, async () =>
+        wrote(await deps.vault.integrationClear(userId, service)),
       );
     },
     async clearGithub(userId) {
