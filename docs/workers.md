@@ -2072,13 +2072,12 @@ path above.
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
   its `credential: "pat"`, Task-1566, 1.8 `forgejo.api`, Task-1607, 1.9
   `compat.save` and compatible accounts, Task-1610, 1.10 read-only `jira.api`,
-  Task-1399, and a peer of any 1.x
-  connects), on the worker protocol's framing: `client.hello`, `accounts.list`
-  and the gateway's `accounts.changed`, `leases.grant`, `leases.client` (the
-  server's own requests, one lease per account and client),
-  `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
-  calling client's leases and its user's accounts only; `accounts.remove`; and
-  the login API below.
+  Task-1399, and a peer of any 1.x connects), on the worker protocol's framing:
+  `client.hello`, `accounts.list` and the gateway's `accounts.changed`,
+  `leases.grant`, `leases.client` (the server's own requests, one lease per
+  account and client), `leases.bindSession`, `leases.revoke` and
+  `leases.reconcileWorker`, all on the calling client's leases and its user's
+  accounts only; `accounts.remove`; and the login API below.
 - **OpenAI-compatible accounts** (1.9, Task-1610). `accounts.list` and
   `accounts.changed` carry the user's compatible accounts, with
   `needsLogin: false` and
@@ -4833,13 +4832,13 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   against GitHub has passed yet; until they do, the behavior above is the
   contract, not a verified result on the packaged runtime.
 
-- **Jira API forwarding** (`gateway-client/1.10`, Task-1399). Pandeck's non-agent
-  Jira reads use `jira.api {site, method, path, query?, body?}` through the
-  injected tool host. No stream, extra keys or write method is accepted. Request
-  JSON is at most 64 KiB; the JSON answer is at most 4 MiB. The host reads the
-  registry user's Atlassian credential per call and checks its site against
-  normalized `JIRA_HOST` before any upstream call. Basic and OAuth use the
-  existing Atlassian transport. There is no local fallback.
+- **Jira API forwarding** (`gateway-client/1.10`, Task-1399). Pandeck's
+  non-agent Jira reads use `jira.api {site, method, path, query?, body?}`
+  through the injected tool host. No stream, extra keys or write method is
+  accepted. Request JSON is at most 64 KiB; the JSON answer is at most 4 MiB.
+  The host reads the registry user's Atlassian credential per call and checks
+  its site against normalized `JIRA_HOST` before any upstream call. Basic and
+  OAuth use the existing Atlassian transport. There is no local fallback.
 
   The closed allowlist is `issue.get`, `issue.editmeta`, `issue.bulkfetch`,
   `search.jql`, `project.get`, `myself`, `field.list`, `user.bulk`. Only
