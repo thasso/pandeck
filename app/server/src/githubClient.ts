@@ -58,9 +58,9 @@ export interface GithubGatewayRequest {
   /** 1.7: the edge's personal access token route; only that config sets it. */
   credential?: "pat";
   /**
-   * 1.9 (Task-1551): the Pandeck-hosted tool the request works for, so the
+   * 1.11 (Task-1551): the Pandeck-hosted tool the request works for, so the
    * edge refuses it while that tool is off for Pandeck. Only a tagged config
-   * (`githubToolConfig`) sets it; the link sends it to a 1.9 edge only.
+   * (`githubToolConfig`) sets it; the link sends it to a 1.11 edge only.
    */
   tool?: string;
 }

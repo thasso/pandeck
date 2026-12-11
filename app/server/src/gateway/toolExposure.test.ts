@@ -353,3 +353,35 @@ test("Task-1551 D2: client-only previews have no row, cannot be set, and stay li
   ).map((tool) => tool.name);
   assert.deepEqual(listed.sort(), previews);
 });
+
+test("Task-1551 D2: jira.api, Pandeck's non-agent Jira reads, has no row, cannot be set, and the real host runs it with no policy predicate", async () => {
+  assert.equal(
+    CATALOG.some((tool) => /^jira[._]api$/.test(tool.name)),
+    false,
+  );
+  const store = openToolExposure(await stateDir(), CATALOG, () => {});
+  for (const channel of ["pandeck", "mcp"] as const)
+    assert.deepEqual(store.set("u1", "jira.api", channel, false), {
+      ok: false,
+      code: "unknown_tool",
+    });
+  // Every Jira agent tool off on both channels changes nothing for it: the
+  // host's answer is the credential's, never a policy refusal.
+  for (const row of store.rows("u1"))
+    if (row.name.startsWith("jira_"))
+      for (const channel of ["pandeck", "mcp"] as const)
+        if (row[channel].available)
+          assert.deepEqual(store.set("u1", row.name, channel, false), {
+            ok: true,
+          });
+  assert.deepEqual(
+    await EDGE_HOST.jiraApi(
+      { site: "a.atlassian.net", method: "GET", path: "/rest/api/3/myself" },
+      {
+        clientId: "c1",
+        credential: () => Promise.resolve({ ok: false, absent: true }),
+      },
+    ),
+    { ok: false, code: "jira_not_connected" },
+  );
+});

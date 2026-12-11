@@ -12,7 +12,7 @@
  *    the query and body rules, else `github_not_allowed`; an encoded `/` is
  *    refused in every segment but `issues.labelRemove`'s last, the label
  *    name, where it is data (Task-1450);
- *    then, for a request tagged `tool` (1.9, Task-1551) with a tool the
+ *    then, for a request tagged `tool` (1.11, Task-1551) with a tool the
  *    user turned off for Pandeck, `github_tool_off`;
  * 3. takes a slot, at most `perClient` per client and `perEdge` in all, else
  *    `github_busy`;
