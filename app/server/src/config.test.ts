@@ -50,6 +50,8 @@ describe("deployment integration credentials", () => {
       ASSISTANT_SLACK_CLIENT_SECRET: undefined,
       ASSISTANT_SLACK_APP_TOKEN: undefined,
       ASSISTANT_SLACK_APP_DISABLED: undefined,
+      ASSISTANT_SLACK_SOCKET_MODE: undefined,
+      ASSISTANT_GATEWAY_RELAY: undefined,
       GOOGLE_OAUTH_CLIENT_SECRET: undefined,
       TEMPO_OAUTH_CLIENT_SECRET: undefined,
       ...env,
@@ -84,6 +86,7 @@ describe("deployment integration credentials", () => {
       ASSISTANT_TEMPO_OAUTH_CLIENT_SECRET: "tempo-env-sentinel",
       ASSISTANT_SLACK_CLIENT_SECRET: "slack-env-sentinel",
       ASSISTANT_SLACK_APP_TOKEN: "slack-token-env-sentinel",
+      ASSISTANT_SLACK_SOCKET_MODE: "1",
     });
 
     assert.equal(config.GOOGLE_OAUTH_CLIENT_SECRET, "google-env-sentinel");
@@ -120,9 +123,33 @@ describe("deployment integration credentials", () => {
     assert.equal(process.env.TEMPO_OAUTH_CLIENT_SECRET, undefined);
   });
 
+  it("keeps Socket Mode off unless opted in, and still scrubs the app token", async () => {
+    const config = await loadConfig({
+      ASSISTANT_SLACK_APP_TOKEN: "slack-token-env-sentinel",
+      ASSISTANT_SLACK_CLIENT_SECRET: "slack-env-sentinel",
+    });
+
+    assert.equal(config.SLACK_STATIC_CONFIG.appToken, "");
+    assert.equal(config.SLACK_STATIC_CONFIG.clientId, "slack-client-id");
+    assert.equal(config.SLACK_STATIC_CONFIG.clientSecret, "slack-env-sentinel");
+    assert.equal(process.env.ASSISTANT_SLACK_APP_TOKEN, undefined);
+  });
+
+  it("keeps Socket Mode off in gateway client mode even when opted in", async () => {
+    const config = await loadConfig({
+      ASSISTANT_SLACK_APP_TOKEN: "slack-token-env-sentinel",
+      ASSISTANT_SLACK_SOCKET_MODE: "1",
+      ASSISTANT_GATEWAY_RELAY: "/run/pandeck/gateway.sock,8797",
+    });
+
+    assert.equal(config.SLACK_STATIC_CONFIG.appToken, "");
+    assert.equal(config.SLACK_STATIC_CONFIG.clientId, "slack-client-id");
+  });
+
   it("empties Slack app credentials when disabled, whatever the environment says", async () => {
     const config = await loadConfig({
       ASSISTANT_SLACK_APP_DISABLED: "1",
+      ASSISTANT_SLACK_SOCKET_MODE: "1",
       ASSISTANT_SLACK_APP_TOKEN: "slack-token-env-sentinel",
       ASSISTANT_SLACK_CLIENT_SECRET: "slack-env-sentinel",
     });

@@ -23,7 +23,7 @@ deployment variables:
 | `ASSISTANT_GOOGLE_OAUTH_CLIENT_SECRET` | Google Workspace OAuth client |
 | `ASSISTANT_TEMPO_OAUTH_CLIENT_SECRET`  | Tempo OAuth client            |
 | `ASSISTANT_SLACK_CLIENT_SECRET`        | Slack OAuth client            |
-| `ASSISTANT_SLACK_APP_TOKEN`            | Slack Socket Mode connection  |
+| `ASSISTANT_SLACK_APP_TOKEN`            | Slack Socket Mode (opt-in)    |
 
 Unprefixed Google and Tempo secret variables are not supported. Startup deletes
 these former aliases without using their values. Secret-shaped fields in
@@ -255,10 +255,11 @@ rotate the token and preserve the audit record.
 3. **Release.** Deploy the hardened package through the normal release path and
    restart the service so it reads the environment file. Do not deploy a build
    that still needs a secret fallback from `config/app.json`.
-4. **Verify.** Check that Slack Socket Mode connects and that new Google, Tempo,
-   and Slack OAuth operations can start or complete as appropriate. Inspect
-   status booleans and provider responses, not credential values. Check service
-   logs for accidental credential output.
+4. **Verify.** Check that Slack Socket Mode connects where opted in
+   (`ASSISTANT_SLACK_SOCKET_MODE=1`) and that new Google, Tempo, and Slack OAuth
+   operations can start or complete as appropriate. Inspect status booleans and
+   provider responses, not credential values. Check service logs for accidental
+   credential output.
 5. **Rotate.** Create replacement credentials at each provider, update the
    private environment file, restart, and verify again. Rotate
    `ASSISTANT_TOKEN`, refresh the browser, and verify that the old API token is

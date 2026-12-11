@@ -389,8 +389,9 @@ export async function testSlackSettings(): Promise<SlackConnectionStatus> {
   const search = settings.userToken
     ? await testPersonalSearch(settings.userToken).catch(() => ({ ok: false }))
     : { ok: false };
-  const ok =
-    user.ok && bot.ok && search.ok && Boolean(SLACK_STATIC_CONFIG.appToken);
+  // Socket Mode is opt-in (`config.ts`), so the app-level token is no part
+  // of whether the Slack connection works.
+  const ok = user.ok && bot.ok && search.ok;
   return {
     ok,
     checkedAt,
