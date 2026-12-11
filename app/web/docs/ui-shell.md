@@ -557,28 +557,34 @@ between, closing its chains), a forward of two or more hops, or a peer released
 with a plain message stays owed until that peer is settled, the request is
 withdrawn, or it expires (30 days). A stuck request is closed from the stall
 chip itself: its ✕ (offered when the list carries the request's key,
-`awaitingReplyKeys`) withdraws the newest request the chip names, as the
-requester would, and prompts nobody; the chat's ledge line offers the same. The
-requester's sent card offers **Withdraw request** too. The other way round, a
-peer that asked a sibling something on their shared chain is cleared by that
-sibling's own report, as if it had handed the work on. The composer ledge says
-the same for the chat on screen, judged over the tree that chat's card would
-fold — for a chat deep in a tree, its own subtree, so a coordinator still
-working above it does not hide its line though the top card shows no chip — a
-peer the user took over or a run's role is not this chat's work — and a chat
-that spawned no one but asked an existing session for a reply shows that line
-alone. A settled tree is on the shelf and raises nothing; one kept up by an
-unsettled peer still shows its chip.
+`awaitingReplyKeys`) withdraws every request the named session owes the tree (or
+the named asker awaits from the root), as each requester would, and prompts
+nobody, so the chip moves on rather than coming back for an older request; the
+chat's ledge line offers the same. The requester's sent card offers **Withdraw
+request** too. The other way round, a peer that asked a sibling something on
+their shared chain is cleared by that sibling's own report, as if it had handed
+the work on. The composer ledge says the same for the chat on screen, judged
+over the tree that chat's card would fold — for a chat deep in a tree, its own
+subtree, so a coordinator still working above it does not hide its line though
+the top card shows no chip — a peer the user took over or a run's role is not
+this chat's work — and a chat that spawned no one but asked an existing session
+for a reply shows that line alone. A settled tree is on the shelf and raises
+nothing; one kept up by an unsettled peer still shows its chip.
 
 The other direction is the owing session's OWN condition. A request it neither
 answered nor settled after its last reply reminder (`unansweredRequestsFrom`,
 `docs/agent-workflows.md`) puts a second warning chip on its card, **«requester»
 awaits a reply** (`+N` for further requesters), that opens the requester and
-rises the card to the attention tier. It sits beside any stall chip, each
-opening its own session; only a stall chip saying exactly the same words about
-the same session replaces it. A folded owing peer lifts its cluster like a peer
-waiting on the user, and the cluster names it (**Reply owed in «peer»**). A
-settled or archived owing session shows nothing.
+rises the card to the attention tier; its ✕ (offered when the list carries the
+requests' keys, `unansweredRequestKeys`) closes every one of those requests as
+its requester's withdraw would, prompting nobody. It sits beside any stall chip,
+each opening its own session; only a stall chip saying exactly the same words
+about the same session replaces it. A folded owing peer lifts its cluster like a
+peer waiting on the user, and the cluster names it (**Reply owed in «peer»**);
+the bubble's ✕ — on the card and on the coordinator's composer ledge — closes
+those requests the same way, so the peer need not be opened. A bubble lifted by
+a question or a failure offers no such close. A settled or archived owing
+session shows nothing.
 
 Workflow Run role sessions are the run's item and raise no chip of their own. A
 card with no chip and nothing moving is done.

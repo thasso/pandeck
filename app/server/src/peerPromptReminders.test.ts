@@ -338,7 +338,7 @@ describe("reply reminders", () => {
       assert.equal(count(r.id), 2);
       assert.deepEqual(
         peerPromptStore.remindersExhaustedByRecipient(2).get(me),
-        [asker],
+        new Map([[asker, [r.id]]]),
       );
       assert.equal(
         peerPromptStore.remindersExhaustedByRecipient(3).get(me),

@@ -2119,6 +2119,14 @@ export interface SessionListItem {
    */
   unansweredRequestsFrom?: string[];
   /**
+   * The requests behind {@link unansweredRequestsFrom}: for each requester
+   * listed there, the keys of the requests this session owes it (the
+   * requester's sent-card `messageKey`), newest first. What the user closes
+   * them by from the owed-reply indicator (`withdrawPeerRequest`, sent as the
+   * requester). Present exactly when that field is.
+   */
+  unansweredRequestKeys?: Record<string, string[]>;
+  /**
    * When the user settled this session out of the Sessions inbox working set.
    * Distinct from `archived`: a settled session stays in the ordinary list.
    *

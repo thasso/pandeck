@@ -11,6 +11,8 @@ import {
   buildSessionInbox,
   inboxItemId,
   clusterBubbleDismissible,
+  clusterBubbleReplyCloses,
+  owedReplyCloses,
   clusterLiveSummary,
   spawnTreeStall,
   stallLabel,
@@ -3219,10 +3221,10 @@ describe("a stalled tree", () => {
     ).toEqual(["rev"]);
   });
 
-  it("offers to close the newest request the named session owes (Task-1427)", () => {
+  it("offers to close every request the named session owes, so the chip moves on", () => {
     const stallFor = (rows: SessionListItem[]) =>
       spawnTreeStall(rows, new Map(rows.map((row) => [row.id, row])));
-    // A peer owes the tree: the request of the first session that it owes.
+    // A peer owes the tree: every request it owes, from each session it owes.
     expect(
       stallFor([
         session({
@@ -3231,9 +3233,17 @@ describe("a stalled tree", () => {
           awaitingReplyKeys: { rev: ["knew", "kold"] },
         }),
         peer("rev", "root"),
-      ])?.close,
-    ).toEqual({ requesterId: "root", key: "knew" });
-    // A child waits on the root: its own request to the root.
+        peer("impl", "root", {
+          awaitingRepliesFrom: ["rev"],
+          awaitingReplyKeys: { rev: ["kimpl"] },
+        }),
+      ])?.closes,
+    ).toEqual([
+      { requesterId: "root", key: "knew" },
+      { requesterId: "root", key: "kold" },
+      { requesterId: "impl", key: "kimpl" },
+    ]);
+    // A child waits on the root: its own requests to the root.
     expect(
       stallFor([
         session({ id: "root" }),
@@ -3241,15 +3251,60 @@ describe("a stalled tree", () => {
           awaitingRepliesFrom: ["root"],
           awaitingReplyKeys: { root: ["kask"] },
         }),
-      ])?.close,
-    ).toEqual({ requesterId: "asker", key: "kask" });
+      ])?.closes,
+    ).toEqual([{ requesterId: "asker", key: "kask" }]);
     // No key in the list: the chip offers no close.
     expect(
       stallFor([
         session({ id: "root", awaitingRepliesFrom: ["rev"] }),
         peer("rev", "root"),
-      ])?.close,
+      ])?.closes,
     ).toBeUndefined();
+  });
+
+  it("closes every request a session still owes from its owed-reply indicator", () => {
+    expect(
+      owedReplyCloses(
+        session({
+          id: "planner",
+          unansweredRequestsFrom: ["a", "b"],
+          unansweredRequestKeys: { a: ["ka2", "ka1"], b: ["kb"] },
+        }),
+      ),
+    ).toEqual([
+      { requesterId: "a", key: "ka2" },
+      { requesterId: "a", key: "ka1" },
+      { requesterId: "b", key: "kb" },
+    ]);
+    expect(owedReplyCloses(session({ id: "quiet" }))).toEqual([]);
+  });
+
+  it("closes a bubbled peer's owed replies from the cluster only when they alone lift it", () => {
+    const owing = {
+      unansweredRequestsFrom: ["root"],
+      unansweredRequestKeys: { root: ["k"] },
+    };
+    const bubbleOf = (extra: Partial<SessionListItem>) => {
+      const view = buildSessionInbox([
+        session({ id: "root" }),
+        peer("p", "root", { ...owing, ...extra }),
+      ]);
+      const root = [...cards(view.needsYou), ...cards(view.active)][0];
+      return root?.cluster?.bubbled as SessionInboxCard;
+    };
+    expect(clusterBubbleReplyCloses(bubbleOf({}))).toEqual([
+      { requesterId: "root", key: "k" },
+    ]);
+    // A failure or a question is the bubble's reason: closing a request
+    // would not answer it.
+    expect(
+      clusterBubbleReplyCloses(
+        bubbleOf({ lastError: { at: NOW, message: "boom" } }),
+      ),
+    ).toEqual([]);
+    expect(
+      clusterBubbleReplyCloses(bubbleOf({ attention: "question" })),
+    ).toEqual([]);
   });
 
   it("is not a stall while anything in the tree, or the peer owed, is moving", () => {

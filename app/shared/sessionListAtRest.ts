@@ -22,6 +22,7 @@ export const SESSION_LIST_LIVE_FIELDS = [
   "awaitingRepliesFrom",
   "awaitingReplyKeys",
   "unansweredRequestsFrom",
+  "unansweredRequestKeys",
 ] as const satisfies readonly (keyof SessionListItem)[];
 
 /**

@@ -18,6 +18,8 @@ import {
 import type { SessionListItem } from "@assistant/shared";
 import {
   clusterBubbleDismissible,
+  clusterBubbleReplyCloses,
+  OWED_REPLY_CLOSE_TITLE,
   sessionClusterBubbleLabel,
   spawnedSessionsSummary,
   stallLabel,
@@ -106,8 +108,9 @@ export interface SpawnedSessionsLedgeProps {
     outcomeRevision: number,
   ) => void;
   /**
-   * Close the stalled request the stall line names, as its requester's
-   * withdraw would; the line offers it only with this.
+   * Close one open request, as its requester's withdraw would: the stall
+   * line's and an owed-reply bubble's ✕ close every request they name through
+   * it, and are offered only with it.
    */
   onWithdrawPeerRequest?:
     ((requesterId: string, key: string) => void) | undefined;
@@ -179,13 +182,13 @@ export function SpawnedSessionsLedge({
         ) : null}
         {stallMore(view.stall) ? <span>{stallMore(view.stall)}</span> : null}
       </Button>
-      {view.stall.close && onWithdrawPeerRequest ? (
+      {view.stall.closes && onWithdrawPeerRequest ? (
         <IconButton
           size="icon-xs"
           label={`${STALL_CLOSE_TITLE}: ${stallLabel(view.stall)}`}
           onClick={() => {
-            const close = view.stall?.close;
-            if (close) onWithdrawPeerRequest(close.requesterId, close.key);
+            for (const close of view.stall?.closes ?? [])
+              onWithdrawPeerRequest(close.requesterId, close.key);
           }}
         >
           <X aria-hidden />
@@ -245,6 +248,7 @@ export function SpawnedSessionsLedge({
           now={now}
           onOpenSession={onOpenSession}
           onDismissSessionFailure={onDismissSessionFailure}
+          onWithdrawPeerRequest={onWithdrawPeerRequest}
         />
       ) : null}
       {stallLine}
@@ -320,11 +324,13 @@ function PeerBubbles({
   now,
   onOpenSession,
   onDismissSessionFailure,
+  onWithdrawPeerRequest,
 }: {
   bubbles: readonly SessionInboxCard[];
   now: number;
   onOpenSession: (sessionId: string) => void;
   onDismissSessionFailure: SpawnedSessionsLedgeProps["onDismissSessionFailure"];
+  onWithdrawPeerRequest: SpawnedSessionsLedgeProps["onWithdrawPeerRequest"];
 }) {
   const [all, setAll] = useState(false);
   const shown = all ? bubbles : bubbles.slice(0, BUBBLE_LIMIT);
@@ -342,6 +348,7 @@ function PeerBubbles({
             now,
           )?.tone;
           const title = bubbled.session.title.trim() || "Untitled session";
+          const replyCloses = clusterBubbleReplyCloses(bubbled);
           return (
             <li
               key={bubbled.session.id}
@@ -375,6 +382,20 @@ function PeerBubbles({
                       bubbled.session.outcomeAttention?.revision ?? 0,
                     )
                   }
+                >
+                  <X aria-hidden />
+                </IconButton>
+              ) : null}
+              {/* A peer lifted only by replies it owes: those requests are
+                closed from here, as from its own card, without opening it. */}
+              {replyCloses.length > 0 && onWithdrawPeerRequest ? (
+                <IconButton
+                  size="icon-xs"
+                  label={`${OWED_REPLY_CLOSE_TITLE}: “${title}”`}
+                  onClick={() => {
+                    for (const close of replyCloses)
+                      onWithdrawPeerRequest(close.requesterId, close.key);
+                  }}
                 >
                   <X aria-hidden />
                 </IconButton>

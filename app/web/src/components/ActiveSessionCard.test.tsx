@@ -503,14 +503,14 @@ describe("ActiveSessionCard stall", () => {
 });
 
 describe("ActiveSessionCard stall close (Task-1427)", () => {
-  it("closes the request the chip names, and is offered only with a key", () => {
+  it("closes every request the chip names, and is offered only with a key", () => {
     const reviewer = card({ id: "rev", title: "Reviewer" }).session;
     const base = card({ id: "root", title: "Coordinator" });
     const host = document.createElement("div");
     document.body.append(host);
     const root = createRoot(host);
     const closed: Array<[string, string]> = [];
-    const render = (close?: { requesterId: string; key: string }) =>
+    const render = (closes?: { requesterId: string; key: string }[]) =>
       act(() =>
         root.render(
           <ActiveSessionCard
@@ -519,7 +519,7 @@ describe("ActiveSessionCard stall close (Task-1427)", () => {
               stall: {
                 peers: [reviewer],
                 askers: [],
-                ...(close ? { close } : {}),
+                ...(closes ? { closes } : {}),
               },
             }}
             now={NOW}
@@ -543,9 +543,66 @@ describe("ActiveSessionCard stall close (Task-1427)", () => {
       );
     render();
     expect(closeButton()).toBeNull();
-    render({ requesterId: "root", key: "k1" });
+    render([
+      { requesterId: "root", key: "k2" },
+      { requesterId: "root", key: "k1" },
+    ]);
     act(() => closeButton()!.click());
-    expect(closed).toEqual([["root", "k1"]]);
+    expect(closed).toEqual([
+      ["root", "k2"],
+      ["root", "k1"],
+    ]);
+    act(() => root.unmount());
+    host.remove();
+  });
+});
+
+describe("ActiveSessionCard owed-reply close", () => {
+  it("closes every request the session owes, as each requester, and only with keys", () => {
+    const requester = card({ id: "asker", title: "Asker" }).session;
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const closed: Array<[string, string]> = [];
+    const render = (keys?: Record<string, string[]>) => {
+      const base = card({
+        id: "owing",
+        title: "Planner",
+        unansweredRequestsFrom: ["asker"],
+        ...(keys ? { unansweredRequestKeys: keys } : {}),
+      });
+      return act(() =>
+        root.render(
+          <ActiveSessionCard
+            card={{ ...base, owedReplies: [requester] }}
+            now={NOW}
+            active={false}
+            relations={{}}
+            onOpen={() => {}}
+            onSettle={() => {}}
+            onDismissFailure={() => {}}
+            onWithdrawPeerRequest={(requesterId, key) =>
+              closed.push([requesterId, key])
+            }
+            onRename={() => {}}
+            onArchive={() => {}}
+            onDelete={() => {}}
+          />,
+        ),
+      );
+    };
+    const closeButton = () =>
+      host.querySelector<HTMLButtonElement>(
+        'button[aria-label^="Close without a reply"]',
+      );
+    render();
+    expect(closeButton()).toBeNull();
+    render({ asker: ["k2", "k1"] });
+    act(() => closeButton()!.click());
+    expect(closed).toEqual([
+      ["asker", "k2"],
+      ["asker", "k1"],
+    ]);
     act(() => root.unmount());
     host.remove();
   });

@@ -153,11 +153,18 @@ export interface SpawnTreeStall {
   peers: SessionListItem[];
   askers: SessionListItem[];
   /**
-   * The one request the chip offers to close, as its requester sent it: the
-   * newest one owed by (or, for an asker, awaited from the root by) the
-   * session the chip names. Absent when the list carries no key for it.
+   * The requests the chip's ✕ closes, as their requesters sent them: every one
+   * the session the chip names owes this tree (or, for an asker, every one it
+   * awaits from the root), so the chip moves on rather than reappearing for
+   * an older request. Absent when the list carries no key for them.
    */
-  close?: { requesterId: string; key: string };
+  closes?: PeerRequestClose[];
+}
+
+/** One open request the user closes without a reply, as its requester would. */
+export interface PeerRequestClose {
+  requesterId: string;
+  key: string;
 }
 
 /**
@@ -229,31 +236,55 @@ export function spawnTreeStall(
     peers: peers.sort(newestFirst),
     askers: [...askers.values()].sort(newestFirst),
   };
-  const close = stallClose(stall, scope, root);
-  return close ? { ...stall, close } : stall;
+  const closes = stallCloses(stall, scope, root);
+  return closes.length > 0 ? { ...stall, closes } : stall;
 }
 
 /**
- * The request a stall chip closes: one the named peer owes a session of this
- * tree (the first such session, root first), or the named asker's own
- * request to the root.
+ * The requests a stall chip closes: every one the named peer owes a session
+ * of this tree, or every one the named asker awaits from the root.
  */
-function stallClose(
+function stallCloses(
   stall: SpawnTreeStall,
   scope: readonly SessionListItem[],
   root: SessionListItem | undefined,
-): SpawnTreeStall["close"] {
+): PeerRequestClose[] {
   const peer = stall.peers[0];
-  if (peer) {
-    for (const session of scope) {
-      const key = session.awaitingReplyKeys?.[peer.id]?.[0];
-      if (key) return { requesterId: session.id, key };
-    }
-    return undefined;
-  }
+  if (peer)
+    return scope.flatMap((session) =>
+      (session.awaitingReplyKeys?.[peer.id] ?? []).map((key) => ({
+        requesterId: session.id,
+        key,
+      })),
+    );
   const asker = stall.askers[0];
-  const key = asker && root ? asker.awaitingReplyKeys?.[root.id]?.[0] : "";
-  return asker && key ? { requesterId: asker.id, key } : undefined;
+  if (!asker || !root) return [];
+  return (asker.awaitingReplyKeys?.[root.id] ?? []).map((key) => ({
+    requesterId: asker.id,
+    key,
+  }));
+}
+
+/**
+ * The requests an owed-reply indicator closes: every request this session
+ * still owes after its last reminder, each closed as its requester's withdraw
+ * would, so the indicator goes away and nobody is prompted.
+ */
+export function owedReplyCloses(session: SessionListItem): PeerRequestClose[] {
+  return Object.entries(session.unansweredRequestKeys ?? {}).flatMap(
+    ([requesterId, keys]) => keys.map((key) => ({ requesterId, key })),
+  );
+}
+
+/** What closing an owed reply does, said where the user decides. */
+export const OWED_REPLY_CLOSE_TITLE =
+  "Close the requests without a reply; nobody is prompted";
+
+/** A content key for a set of closes, for the memo keys that draw a ✕. */
+function closesKey(closes: readonly PeerRequestClose[] | undefined): string {
+  return (closes ?? [])
+    .map((close) => `${close.requesterId}:${close.key}`)
+    .join("\u001f");
 }
 
 /** What a stall chip's close does, said where the user decides. */
@@ -265,10 +296,9 @@ function stallKey(stall: SpawnTreeStall): string {
   // The two partitions apart: which one names the chip decides its wording.
   const ids = (rows: SessionListItem[]) =>
     rows.map((peer) => `${peer.id}:${peer.title}`).join("\u001f");
-  const close = stall.close
-    ? `${stall.close.requesterId}:${stall.close.key}`
-    : "";
-  return `${ids(stall.peers)}\u001e${ids(stall.askers)}\u001e${close}`;
+  return `${ids(stall.peers)}\u001e${ids(stall.askers)}\u001e${closesKey(
+    stall.closes,
+  )}`;
 }
 
 /**
@@ -1068,6 +1098,19 @@ export function clusterBubbleDismissible(bubbled: SessionInboxCard): boolean {
   return holdsFailure(bubbled);
 }
 
+/**
+ * The requests the bubble's ✕ closes when the bubbled peer is lifted ONLY by
+ * replies it still owes ("Reply owed in «peer»"): closed from the cluster, as
+ * on the peer's own card, without opening it. Empty for any other bubble — a
+ * question or a failure is not made to go away by closing someone's request.
+ */
+export function clusterBubbleReplyCloses(
+  bubbled: SessionInboxCard,
+): PeerRequestClose[] {
+  if (GATE_STATUSES.has(bubbled.status) || holdsFailure(bubbled)) return [];
+  return owedReplyCloses(bubbled.session);
+}
+
 /* --------------------------- formal Workflow Runs -------------------------- */
 
 /**
@@ -1567,7 +1610,11 @@ export function sessionCardKey(card: SessionInboxCard, now: number): string {
     card.cluster ? String(card.cluster.settledCount) : "",
     // The stall chip: which peers it names, by what they are called.
     card.stall ? stallKey(card.stall) : "",
-    card.owedReplies ? owedRepliesKey(card.owedReplies) : "",
+    card.owedReplies
+      ? `${owedRepliesKey(card.owedReplies)}\u001e${closesKey(
+          owedReplyCloses(card.session),
+        )}`
+      : "",
     // A tree row's place and its own peers, which the row draws.
     String(card.depth ?? ""),
     card.peers ? clusterCountsKey(card.peers) : "",
@@ -1577,7 +1624,9 @@ export function sessionCardKey(card: SessionInboxCard, now: number): string {
           now,
         )}:${clusterBubbleDismissible(card.cluster.bubbled) ? "1" : ""}:${
           card.cluster.bubbled.session.lastError?.at ?? ""
-        }:${card.cluster.bubbled.session.outcomeAttention?.revision ?? 0}`
+        }:${card.cluster.bubbled.session.outcomeAttention?.revision ?? 0}:${closesKey(
+          clusterBubbleReplyCloses(card.cluster.bubbled),
+        )}`
       : "",
   ].join("\u0000");
 }
@@ -2138,7 +2187,7 @@ export function spawnedSessionsKey(
           clusterBubbleDismissible(card) ? "1" : ""
         }:${card.session.lastError?.at ?? ""}:${
           card.session.outcomeAttention?.revision ?? 0
-        }`,
+        }:${closesKey(clusterBubbleReplyCloses(card))}`,
     ),
     ...(open ? view.rows.map(spawnedPeerKey) : []),
   ].join("\u0000");
