@@ -591,6 +591,23 @@ function ActiveSessionCardImpl({
                 <X aria-hidden />
               </Badge>
             ) : null}
+            {/* Right after the bubble it closes, never beside a stall chip
+                that may name a different peer. */}
+            {bubbleReplyCloses.length > 0 && onWithdrawPeerRequest ? (
+              <Badge
+                variant="ghost"
+                render={<button type="button" />}
+                title={`${OWED_REPLY_CLOSE_TITLE}: “${bubbleTitle}”`}
+                aria-label={`Close the requests “${bubbleTitle}” owes without a reply`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  closeRequests(bubbleReplyCloses);
+                }}
+                className="cursor-pointer"
+              >
+                <X aria-hidden />
+              </Badge>
+            ) : null}
             {/* The tree has stopped and a peer still owes a reply: the
                       one fact that says "this needs a poke" rather than "this
                       is done". Named and openable, like the bubble. */}
@@ -604,21 +621,6 @@ function ActiveSessionCardImpl({
                 targetId={stallTarget(card.stall).id}
                 onOpen={onOpen}
               />
-            ) : null}
-            {bubbleReplyCloses.length > 0 && onWithdrawPeerRequest ? (
-              <Badge
-                variant="ghost"
-                render={<button type="button" />}
-                title={OWED_REPLY_CLOSE_TITLE}
-                aria-label={`Close the requests “${bubbleTitle}” owes without a reply`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  closeRequests(bubbleReplyCloses);
-                }}
-                className="cursor-pointer"
-              >
-                <X aria-hidden />
-              </Badge>
             ) : null}
             {card.stall?.closes && onWithdrawPeerRequest ? (
               <Badge

@@ -558,6 +558,88 @@ describe("ActiveSessionCard stall close (Task-1427)", () => {
 });
 
 describe("ActiveSessionCard owed-reply close", () => {
+  it("puts a bubble's close beside that bubble, never beside a stall chip naming another peer", () => {
+    // A owes the tree after every reminder (the bubble); B, more recently
+    // active, owes it too (the stall chip). Each ✕ must follow its own chip.
+    const owing = card({
+      id: "a",
+      title: "Peer A",
+      spawnedBySessionId: "root",
+      unansweredRequestsFrom: ["root"],
+      unansweredRequestKeys: { root: ["ka"] },
+    });
+    const stalled = card({ id: "b", title: "Peer B" }).session;
+    const base = card({ id: "root", title: "Coordinator" });
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const closed: Array<[string, string]> = [];
+    act(() =>
+      root.render(
+        <ActiveSessionCard
+          card={{
+            ...base,
+            cluster: {
+              children: [owing],
+              childrenWithSettled: [owing],
+              settledCount: 0,
+              counts: {
+                total: 1,
+                working: 0,
+                waiting: 0,
+                failed: 0,
+                running: 0,
+                jobs: 0,
+                services: 0,
+              },
+              bubbled: owing,
+            },
+            stall: {
+              peers: [stalled],
+              askers: [],
+              closes: [{ requesterId: "root", key: "kb" }],
+            },
+          }}
+          now={NOW}
+          active={false}
+          relations={{}}
+          onOpen={() => {}}
+          onSettle={() => {}}
+          onDismissFailure={() => {}}
+          onWithdrawPeerRequest={(requesterId, key) =>
+            closed.push([requesterId, key])
+          }
+          onRename={() => {}}
+          onArchive={() => {}}
+          onDelete={() => {}}
+        />,
+      ),
+    );
+    const labels = [...host.querySelectorAll("button")].map(
+      (button) => button.getAttribute("aria-label") ?? "",
+    );
+    const at = (prefix: string) =>
+      labels.findIndex((label) => label.startsWith(prefix));
+    const bubble = at("Reply owed in “Peer A”");
+    const bubbleClose = at("Close the requests “Peer A” owes");
+    const stall = at("Stalled:");
+    const stallClose = at("Close the stalled request");
+    expect(bubble).toBeGreaterThanOrEqual(0);
+    expect(bubbleClose).toBe(bubble + 1);
+    expect(stall).toBe(bubbleClose + 1);
+    expect(stallClose).toBe(stall + 1);
+    act(() =>
+      host
+        .querySelector<HTMLButtonElement>(
+          'button[aria-label^="Close the requests “Peer A” owes"]',
+        )!
+        .click(),
+    );
+    expect(closed).toEqual([["root", "ka"]]);
+    act(() => root.unmount());
+    host.remove();
+  });
+
   it("closes every request the session owes, as each requester, and only with keys", () => {
     const requester = card({ id: "asker", title: "Asker" }).session;
     const host = document.createElement("div");
