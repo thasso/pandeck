@@ -309,13 +309,14 @@ function detailRows(latest: HostMetricsSample, netScale: number): DetailRow[] {
     });
   for (const disk of disks) {
     const name = diskName(disk.path);
-    const where = name === disk.path ? "" : `${disk.path} · `;
+    // Sizes first: a long mount path truncates at the end, not the numbers.
+    const where = name === disk.path ? "" : ` · ${disk.path}`;
     rows.push({
       key: `disk:${disk.id}`,
       label: name,
       icon: HardDrive,
       value: `${Math.round(disk.pct)}%`,
-      detail: `${where}${formatGbPair(disk.usedBytes, disk.totalBytes)}${disk.busyPct !== null ? ` · I/O busy ${Math.round(disk.busyPct)}%` : ""}`,
+      detail: `${formatGbPair(disk.usedBytes, disk.totalBytes)}${disk.busyPct !== null ? ` · I/O busy ${Math.round(disk.busyPct)}%` : ""}${where}`,
       level: hostMetricLevel(disk.pct),
       series: [
         { pick: (s) => s.disks.find((d) => d.id === disk.id)?.pct ?? null },
@@ -360,30 +361,43 @@ function HostDetails({
         </span>
       ) : (
         <span className="flex flex-col gap-2 text-xs tabular-nums">
+          {/* Every row, CPU to the last disk, is the same grid: a fixed icon
+              column, then a body whose first line is label | sparkline |
+              value (fixed label and value widths, so the sparklines and
+              numbers line up) and whose second line is the detail, starting
+              under the label. Long names truncate; nothing shifts a column. */}
           {rows.map((row) => (
-            <span key={row.key} className="flex flex-col gap-0.5">
-              <span className="flex items-center gap-2">
-                <span className="flex w-14 shrink-0 items-center gap-1 text-muted-foreground">
-                  <row.icon size={12} aria-hidden className="shrink-0" />
-                  <span className="min-w-0 truncate" title={row.label}>
+            <span key={row.key} className="flex items-start gap-1.5">
+              <span className="flex h-4 w-3 shrink-0 items-center text-muted-foreground">
+                <row.icon size={12} aria-hidden />
+              </span>
+              <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span className="flex h-4 items-center gap-2">
+                  <span
+                    className="w-12 shrink-0 truncate text-muted-foreground"
+                    title={row.label}
+                  >
                     {row.label}
                   </span>
+                  <Sparkline
+                    samples={state.samples}
+                    series={row.series}
+                    scale={row.scale}
+                    spanMs={spanMs}
+                    level={row.level}
+                  />
+                  <span
+                    className={`w-16 shrink-0 truncate text-right font-medium ${valueTone(row.level)}`}
+                  >
+                    {row.value}
+                  </span>
                 </span>
-                <Sparkline
-                  samples={state.samples}
-                  series={row.series}
-                  scale={row.scale}
-                  spanMs={spanMs}
-                  level={row.level}
-                />
                 <span
-                  className={`w-16 shrink-0 text-right font-medium ${valueTone(row.level)}`}
+                  className="truncate text-muted-foreground"
+                  title={row.detail}
                 >
-                  {row.value}
+                  {row.detail}
                 </span>
-              </span>
-              <span className="truncate pl-16 text-muted-foreground">
-                {row.detail}
               </span>
             </span>
           ))}
@@ -423,7 +437,7 @@ function Sparkline({
       viewBox="0 0 100 100"
       preserveAspectRatio="none"
       aria-hidden
-      className="h-5 min-w-0 flex-1"
+      className="h-4 min-w-0 flex-1"
     >
       {/* The window's floor, so a short history reads as recent, not full. */}
       <line
