@@ -18,9 +18,11 @@ import {
 } from "@assistant/shared/gatewayUi";
 import { useFetchState } from "../hooks/useFetchState.ts";
 import {
+  checkApiKey,
   checkForgejo,
   checkGithub,
   checkGithubPat,
+  clearApiKey,
   clearAtlassian,
   clearForgejo,
   clearGithub,
@@ -30,6 +32,7 @@ import {
   createEnrollmentCode,
   decideEnrollment,
   fetchAccounts,
+  fetchApiKey,
   fetchAtlassian,
   fetchClients,
   fetchForgejo,
@@ -43,6 +46,7 @@ import {
   removeAccount,
   revokeClient,
   revokeMcpToken,
+  setApiKey,
   setAtlassian,
   setForgejo,
   setGithubPat,
@@ -107,6 +111,12 @@ async function fetchMe(
   if (!me) throw new Error("unavailable");
   return me;
 }
+
+/** The keyed services' statuses, `null` where the gateway does not offer one. */
+const fetchContext7Key = (_key: string, signal: AbortSignal) =>
+  fetchApiKey("context7", signal);
+const fetchBraveKey = (_key: string, signal: AbortSignal) =>
+  fetchApiKey("brave", signal);
 
 /** The callback's `?signin=` code; an unknown one reads as `failed`. */
 function signinCode(search: string): GatewayUiSigninCode | undefined {
@@ -246,6 +256,14 @@ export function GatewayApp({
     signedIn ? "forgejo" : null,
     fetchForgejo,
   );
+  const { state: context7, reload: reloadContext7 } = useFetchState(
+    signedIn ? "context7" : null,
+    fetchContext7Key,
+  );
+  const { state: brave, reload: reloadBrave } = useFetchState(
+    signedIn ? "brave" : null,
+    fetchBraveKey,
+  );
   const { state: clients, reload: reloadClients } = useFetchState(
     signedIn ? "clients" : null,
     fetchClients,
@@ -330,6 +348,23 @@ export function GatewayApp({
       clear: () => clearForgejo().finally(reloadForgejo),
     }),
     [forgejo, reloadForgejo],
+  );
+  /** As Forgejo's, one card per keyed service the gateway offers. */
+  const apiKeyProps = useMemo(
+    () =>
+      (
+        [
+          ["context7", context7, reloadContext7],
+          ["brave", brave, reloadBrave],
+        ] as const
+      ).map(([service, status, reload]) => ({
+        service,
+        status,
+        set: (key: string) => setApiKey(service, key).finally(reload),
+        check: () => checkApiKey(service),
+        clear: () => clearApiKey(service).finally(reload),
+      })),
+    [context7, reloadContext7, brave, reloadBrave],
   );
   const removeGoogle = useCallback(async () => {
     await clearGoogle();
@@ -436,6 +471,7 @@ export function GatewayApp({
           callback: googleConnectCode,
         }}
         forgejo={forgejoProps}
+        apiKeys={apiKeyProps}
         clients={clientsProps}
         requests={{ fetchRequests }}
       />
