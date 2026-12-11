@@ -34,7 +34,9 @@
  *   refreshed or connected. Only a sealing vault (`written`) takes one: a put
  *   without it answers `unsealed` and writes nothing, so the token is never
  *   on disk unsealed. A text claiming an OAuth kind is refused on put and
- *   malformed on get.
+ *   malformed on get. The Forgejo access token (`forgejo`, Task-1607) and
+ *   the Context7 and Brave Search API keys (`context7`, `brave`, Task-1609)
+ *   are kept the same way.
  * - OpenAI-compatible keys (`openai-compatible`, Task-1610): put by the
  *   edge, kept opaque and answered verbatim, never refreshed or connected.
  *   A sealing vault seals it (`written`); one without recipients keeps it
@@ -240,17 +242,20 @@ const PROVIDERS: Record<
 };
 
 /**
- * The token-only integrations (`github-pat` Task-1566, `forgejo` Task-1607):
- * no OAuth record, no refresh, and kept only by a sealing vault.
+ * The token-only integrations (`github-pat` Task-1566, `forgejo` Task-1607,
+ * `context7` and `brave` Task-1609): no OAuth record, no refresh, and kept
+ * only by a sealing vault.
  */
-/**
- * The token-only integrations (`github-pat` Task-1566, `forgejo` Task-1607):
- * no OAuth record, no refresh, and kept only by a sealing vault.
- */
-const TOKEN_ONLY: ReadonlySet<Integration> = new Set(["github-pat", "forgejo"]);
+const TOKEN_ONLY: ReadonlySet<Integration> = new Set([
+  "github-pat",
+  "forgejo",
+  "context7",
+  "brave",
+]);
 const isTokenOnly = (
   integration: Integration,
-): integration is "github-pat" | "forgejo" => TOKEN_ONLY.has(integration);
+): integration is "github-pat" | "forgejo" | "context7" | "brave" =>
+  TOKEN_ONLY.has(integration);
 /**
  * A user's OpenAI-compatible keys (Task-1610): no OAuth record, no refresh;
  * sealed by a sealing vault, else a 0600 file like a token file.

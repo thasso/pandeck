@@ -2012,7 +2012,7 @@ const patSealedOf = (dir: string): string =>
   join(dir, "sealed", PAT_DIR_ID, `${INTEGRATION_FILE}.sealed`);
 
 test("github-pat over the link: locked until unlock; put, get and clear verbatim, sealed; apart from the GitHub connection", async () => {
-  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.7");
+  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.9");
   assert.notEqual(PAT_DIR_ID, GH_DIR_ID);
   const { dir } = sealingDir();
   const v = await githubVault(dir);
@@ -2346,6 +2346,153 @@ test("a 1.6 edge links to a 1.5 vault: no forgejo request is sent; get answers a
   assert.deepEqual(old.asked, [`${VAULT_METHODS.integrationGet} github-pat`]);
   assert.ok(remote.connected(), "the link stays up");
 });
+
+// --- context7 and brave (Task-1609 AC3): two more token-only records -------
+
+for (const kind of ["context7", "brave"] as const) {
+  const fakeKey = `fake-${kind}-key-vault-sentinel`;
+  const record = JSON.stringify({ token: fakeKey, addedAt: 1_900_000_000_000 });
+  const dirId = integrationDirId("u1", kind);
+
+  test(`${kind} over the link: locked until unlock; put, get and clear verbatim, sealed; apart from forgejo`, async () => {
+    assert.notEqual(dirId, FORGEJO_DIR_ID);
+    const { dir } = sealingDir();
+    const v = await githubVault(dir);
+    const remote = await link(v.port);
+    assert.deepEqual(await remote.integrationPut("u1", kind, record), {
+      ok: false,
+      locked: true,
+    });
+    await unlock(v.control);
+    assert.deepEqual(await remote.integrationGet("u1", kind), {
+      ok: false,
+      absent: true,
+    });
+    assert.deepEqual(await remote.integrationPut("u1", kind, record), {
+      ok: true,
+    });
+    const sealed = join(dir, "sealed", dirId, `${INTEGRATION_FILE}.sealed`);
+    assert.ok(existsSync(sealed));
+    assert.ok(!readFileSync(sealed, "utf8").includes(fakeKey));
+    assert.deepEqual(await remote.integrationGet("u1", kind), {
+      ok: true,
+      credential: record,
+    });
+    assert.deepEqual(
+      await remote.integrationPut("u1", "forgejo", FORGEJO_RECORD),
+      { ok: true },
+    );
+    assert.deepEqual(await remote.integrationClear("u1", kind), { ok: true });
+    assert.equal(existsSync(sealed), false);
+    assert.deepEqual(await remote.integrationGet("u1", kind), {
+      ok: false,
+      absent: true,
+    });
+    assert.deepEqual(await remote.integrationGet("u1", "forgejo"), {
+      ok: true,
+      credential: FORGEJO_RECORD,
+    });
+    for (const line of v.lines) assert.ok(!line.includes(fakeKey), line);
+  });
+
+  test(`${kind}: a vault that does not seal refuses the put and writes nothing`, async () => {
+    const dir = mkdtempSync(join(root, "vault-plain-"));
+    const v = await vault(dir);
+    const remote = await link(v.port);
+    assert.deepEqual(await remote.integrationPut("u1", kind, record), {
+      ok: false,
+      unsealed: true,
+    });
+    assert.equal(existsSync(join(dir, "accounts", dirId)), false);
+    const inProcess = createVaultIntegrations({ stateDir: dir });
+    assert.deepEqual(await inProcess.integrationPut("u2", kind, record), {
+      ok: false,
+      unsealed: true,
+    });
+    await inProcess.close();
+    for (const line of v.lines) assert.ok(!line.includes(fakeKey), line);
+  });
+
+  test(`${kind} on the wire: an oversize, empty or OAuth-shaped put and a connect are refused before any effect`, async () => {
+    const { dir } = sealingDir();
+    const v = await githubVault(dir);
+    await unlock(v.control);
+    const raw = await rawLink(v.port);
+    const before = accountsSnapshot(dir);
+    for (const [method, body] of [
+      [
+        VAULT_METHODS.integrationPut,
+        {
+          userId: "u1",
+          integration: kind,
+          credential: "x".repeat(MAX_INTEGRATION_CREDENTIAL + 1),
+        },
+      ],
+      [
+        VAULT_METHODS.integrationPut,
+        { userId: "u1", integration: kind, credential: "" },
+      ],
+      [
+        VAULT_METHODS.integrationPut,
+        {
+          userId: "u1",
+          integration: kind,
+          credential: JSON.stringify({ kind: "github-oauth", v: 1 }),
+        },
+      ],
+      [
+        VAULT_METHODS.integrationConnect,
+        {
+          userId: "u1",
+          integration: kind,
+          code: FAKE_GITHUB_CODE,
+          redirectUri: FAKE_GITHUB_REDIRECT,
+        },
+      ],
+    ] as const)
+      assert.equal(
+        await raw(method, body),
+        "refused",
+        JSON.stringify(body).slice(0, 80),
+      );
+    assert.equal(accountsSnapshot(dir), before, "nothing written");
+  });
+
+  test(`a 1.9 edge links to a 1.8 vault: no ${kind} request is sent; get answers absent, put and clear unavailable; forgejo still asked`, async () => {
+    const old = await vault12(
+      {
+        version: "gateway-vault/1.8",
+        compatible: GATEWAY_VAULT_PROTOCOL.compatible,
+      },
+      [
+        "atlassian",
+        "slack",
+        "github",
+        "github-pat",
+        "google",
+        "forgejo",
+        "openai-compatible",
+      ],
+    );
+    const remote = await link(old.port);
+    assert.deepEqual(await remote.integrationGet("u1", kind), {
+      ok: false,
+      absent: true,
+    });
+    assert.deepEqual(await remote.integrationPut("u1", kind, record), {
+      ok: false,
+      unavailable: true,
+    });
+    assert.deepEqual(await remote.integrationClear("u1", kind), {
+      ok: false,
+      unavailable: true,
+    });
+    assert.deepEqual(old.asked, [], "nothing reached the old vault");
+    await remote.integrationGet("u1", "forgejo");
+    assert.deepEqual(old.asked, [`${VAULT_METHODS.integrationGet} forgejo`]);
+    assert.ok(remote.connected(), "the link stays up");
+  });
+}
 
 // --- version skew: gateway-vault/1.3 is additive (Task-1444 AC7, F14) ------
 
