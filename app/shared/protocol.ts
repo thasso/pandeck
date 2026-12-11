@@ -1456,6 +1456,12 @@ export interface SlackSettings {
    * or the credential gateway in client mode.
    */
   credentialStore: "local" | "gateway";
+  /**
+   * This server holds a Slack Socket Mode connection, so the message shortcut
+   * (Task intake) and the App DM chat run. Opt-in per deployment and always
+   * off in client mode (`docs/slack.md`).
+   */
+  socketMode: boolean;
 }
 
 /** Patch sent by the settings UI. Secret fields are write-only and never echoed back. */

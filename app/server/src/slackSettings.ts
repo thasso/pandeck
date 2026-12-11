@@ -118,6 +118,8 @@ function publicSettings(settings: Required<typeof DEFAULTS>): SlackSettings {
     connected: Boolean(settings.userToken && settings.botToken),
     // Client mode (Task-1455): the agents' Slack tools run on the gateway.
     credentialStore: remoteIntegrationPort() ? "gateway" : "local",
+    // `config.ts` resolves the app token empty unless Socket Mode is on.
+    socketMode: Boolean(SLACK_STATIC_CONFIG.appToken),
   };
 }
 

@@ -333,6 +333,7 @@ const defaultSettings: AppSettings = {
     botTokenConfigured: false,
     connected: false,
     credentialStore: "local",
+    socketMode: false,
   },
   brave: {
     enabled: false,

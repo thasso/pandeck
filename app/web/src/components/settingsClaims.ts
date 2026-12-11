@@ -126,6 +126,8 @@ export const RENDERED_SETTING_PATHS: readonly string[] = [
   "taskIntakeAgent.credentialProfileId",
   "taskIntakeAgent.projectId",
   "taskIntakeAgent.additionalInstructions",
+  // The intake notice says when the Slack shortcut cannot run here.
+  "slack.socketMode",
   // pdf-conversion
   "pdfConversion.fallbackEnabled",
   "pdfConversion.provider",

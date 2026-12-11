@@ -2745,6 +2745,16 @@ function TaskIntakeAgentSection({
         research, or curation fails, the saved Task remains marked for retry
         when you use the shortcut again.
       </p>
+      {!settings.slack.socketMode && (
+        <Alert variant="warning" role="note" className="mt-4">
+          <AlertDescription>
+            The Slack message shortcut is off on this server: it needs Slack
+            Socket Mode, which is off by default and always off with a
+            credential gateway. These settings apply once Socket Mode is turned
+            on.
+          </AlertDescription>
+        </Alert>
+      )}
       <SettingsCard className="mt-6">
         <Field label="Automatic project">
           <NativeSelect

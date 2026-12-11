@@ -789,6 +789,12 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "Credential store",
     "This server, or the credential gateway in client mode.",
   ),
+  readonly(
+    "slack.socketMode",
+    "slack",
+    "Socket Mode",
+    "Set in the deployment environment; off in client mode.",
+  ),
   setting("jira.enabled", "jira", "Jira", BOOLEAN),
   setting("jira.atlassianEmail", "jira", "Atlassian email", STRING),
   secret(

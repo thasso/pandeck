@@ -139,6 +139,7 @@ export const settingsFixture: AppSettings = {
     botTokenConfigured: true,
     connected: true,
     credentialStore: "local",
+    socketMode: true,
   },
   brave: { enabled: true, apiKeyConfigured: true, credentialStore: "local" },
   context7: {
