@@ -69,6 +69,7 @@ test("browser settings expose only end-user connection flags", () => {
     "credentialStore",
     "enabled",
     "oauthClientConfigured",
+    "socketMode",
     "userTokenConfigured",
   ]);
 });

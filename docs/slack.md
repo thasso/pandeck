@@ -14,7 +14,9 @@ user, one connection per app, a bot token the gateway vault does not hold), so
 it does not fit a multi-user gateway deployment until it is redesigned around
 the gateway. Off, `config.ts` resolves the app-level token empty and the Socket
 Mode client reports `disabled`. The OAuth sign-in, the Web API read tools and
-the connection test do not depend on it.
+the connection test do not depend on it. Settings carry it as the read-only
+`slack.socketMode`, and **Settings → Task intake agent** shows a notice while it
+is off, since only the shortcut feeds that agent.
 
 ## Personal Web API tools
 
