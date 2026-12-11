@@ -22,9 +22,10 @@ server-side agents and workflows.
   hands the same file to production and PR previews, so every instance still
   resolves the same integration client ids. `ASSISTANT_SLACK_APP_DISABLED=1` is
   the one switch that overrides that for the Slack app-level token and OAuth
-  client id/secret (empty ahead of both file and environment), so only
-  production holds the single permitted Socket Mode connection; see
-  `docs/slack.md` and `docs/deployment.md`.
+  client id/secret (empty ahead of both file and environment). Socket Mode
+  itself needs `ASSISTANT_SLACK_SOCKET_MODE=1` and is off in gateway client
+  mode, so at most one opted-in instance holds the single permitted connection;
+  see `docs/slack.md` and `docs/deployment.md`.
 - `stt-models.json` owns the speech-to-text model catalog (id, label, language,
   download URL, SRI hash, archive prefix, expected file names) — static
   deployment metadata, not app-mutated state. It is the SINGLE source of truth

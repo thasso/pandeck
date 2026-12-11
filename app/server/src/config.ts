@@ -380,6 +380,19 @@ function slackAppCredential(...values: Array<string | undefined>): string {
   return SLACK_APP_DISABLED ? "" : firstConfigured(...values);
 }
 
+/**
+ * Slack Socket Mode (message-shortcut Task intake and the App DM chat) is OFF
+ * unless `ASSISTANT_SLACK_SOCKET_MODE=1` opts this instance in, and never on
+ * in gateway client mode ({@link GATEWAY_RELAY}). The app is single-tenant:
+ * one app token, one pinned workspace and user, one connection per app, and a
+ * bot token the gateway vault does not hold. Off, the app-level token resolves
+ * empty, so the Socket Mode client reports `disabled` and never calls
+ * `apps.connections.open`. The secret is still captured and scrubbed from the
+ * environment either way.
+ */
+const SLACK_SOCKET_MODE =
+  process.env.ASSISTANT_SLACK_SOCKET_MODE === "1" && !GATEWAY_RELAY;
+
 /** Static Slack workspace metadata and read-tool defaults. */
 export const SLACK_STATIC_CONFIG = {
   workspaceHost: firstConfigured(
@@ -393,7 +406,9 @@ export const SLACK_STATIC_CONFIG = {
     DEFAULTS.slack.clientId,
   ),
   clientSecret: slackAppCredential(CORE_INTEGRATION_SECRETS.slackClientSecret),
-  appToken: slackAppCredential(CORE_INTEGRATION_SECRETS.slackAppToken),
+  appToken: SLACK_SOCKET_MODE
+    ? slackAppCredential(CORE_INTEGRATION_SECRETS.slackAppToken)
+    : "",
   userScopes: (file.slack?.userScopes ?? DEFAULTS.slack.userScopes)
     .map((scope) => scope.trim())
     .filter(Boolean),

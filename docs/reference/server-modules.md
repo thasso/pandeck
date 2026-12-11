@@ -2452,11 +2452,12 @@ APIs, agent/tool integrations, settings, tasks and persistence.
 - `slackUrls.ts` owns the canonical Slack private-download host classifier
   shared by documented file reads and shortcut-intake URL filtering; keep those
   paths on the same allow/deny boundary.
-- `slackSocketMode.ts` owns the always-on outbound Slack Socket Mode transport:
-  opening app connections, immediate envelope acknowledgement, a 1 MB inbound
-  payload ceiling, workspace/user validation, retry de-duplication, reconnect
-  backoff, handler subscriptions, runtime enable reconciliation, and graceful
-  stop. Domain consumers such as private bot chat and message-shortcut intake
+- `slackSocketMode.ts` owns the opt-in outbound Slack Socket Mode transport
+  (`ASSISTANT_SLACK_SOCKET_MODE=1`, never in gateway client mode): opening app
+  connections, immediate envelope acknowledgement, a 1 MB inbound payload
+  ceiling, workspace/user validation, retry de-duplication, reconnect backoff,
+  handler subscriptions, runtime enable reconciliation, and graceful stop.
+  Domain consumers such as private bot chat and message-shortcut intake
   subscribe to it; they do not own WebSockets. Connection lifecycle is traced on
   the `[slack-socket]` log prefix so a reconnect flap is diagnosable from the
   journal: every `connected`/`closed` pair carries a monotonic `connection=`

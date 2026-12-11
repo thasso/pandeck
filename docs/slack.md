@@ -6,6 +6,16 @@ The Pandeck Slack app uses OAuth for personal and bot credentials and outbound
 Socket Mode for private interactions. It requires no public Slack event
 endpoint, so a Tailscale-only deployment remains private.
 
+Socket Mode, and with it the message-shortcut intake and the private Assistant
+conversation below, is **off by default**. `ASSISTANT_SLACK_SOCKET_MODE=1` opts
+an instance in; gateway client mode (`ASSISTANT_GATEWAY_RELAY`) keeps it off
+even then. The app is single-tenant (one app token, one pinned workspace and
+user, one connection per app, a bot token the gateway vault does not hold), so
+it does not fit a multi-user gateway deployment until it is redesigned around
+the gateway. Off, `config.ts` resolves the app-level token empty and the Socket
+Mode client reports `disabled`. The OAuth sign-in, the Web API read tools and
+the connection test do not depend on it.
+
 ## Personal Web API tools
 
 Documented Slack reads use only the connected personal user OAuth token, through
@@ -62,8 +72,8 @@ saying the connection shows on the gateway's page. Its connection test calls no
 Slack API: it answers "Slack is disabled." while off and, while on, that the
 tools run on the gateway and this machine does not check the connection. Old
 local Slack tokens stay stored and unread by the agent tools. Socket Mode, the
-message-shortcut intake and the Slack Assistant conversation still use the local
-app configuration and tokens, unchanged.
+message-shortcut intake and the Slack Assistant conversation are off in client
+mode (see "App configuration").
 
 ## OAuth and Socket Mode setup
 
@@ -79,7 +89,8 @@ Configure the Slack app with:
   `ASSISTANT_SLACK_CLIENT_ID`. Supply the client secret only through
   `ASSISTANT_SLACK_CLIENT_SECRET`.
 - **Socket Mode:** enabled, using the app-level token supplied only through
-  `ASSISTANT_SLACK_APP_TOKEN`.
+  `ASSISTANT_SLACK_APP_TOKEN`, on the one instance that also sets
+  `ASSISTANT_SLACK_SOCKET_MODE=1` and is not in gateway client mode.
 - **Interactivity:** enabled; no Request URL is required when Socket Mode is
   enabled.
 - **Message shortcut:**
@@ -92,9 +103,10 @@ Configure the Slack app with:
 Exactly one instance of this deployment may hold a Socket Mode connection for
 the app: Slack load-balances each event across all open connections, so a second
 connected instance silently receives a share of the real DMs and shortcuts, into
-its own DATA_DIR. `ASSISTANT_SLACK_APP_DISABLED=1` is the kill switch for an
-instance that must not be that one: `config.ts` resolves the captured app token,
-client id, and client secret to the empty string, so the client reports
+its own DATA_DIR. Socket Mode is opt-in for that reason (see "App
+configuration"). `ASSISTANT_SLACK_APP_DISABLED=1` is the stronger kill switch
+for an instance that must not be that one: `config.ts` resolves the captured app
+token, client id, and client secret to the empty string, so the client reports
 `disabled` and never calls `apps.connections.open`. PR previews set it
 regardless of their preview-only environment files (see `docs/deployment.md`);
 user/bot OAuth tokens under `DATA_DIR` are untouched, so the Web API read tools

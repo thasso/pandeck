@@ -186,7 +186,8 @@ names are ignored, and the package check rejects them.
 | `ASSISTANT_GOOGLE_OAUTH_CLIENT_SECRET` | Google Workspace OAuth client secret                                                                                                     |
 | `ASSISTANT_TEMPO_OAUTH_CLIENT_SECRET`  | Tempo OAuth client secret                                                                                                                |
 | `ASSISTANT_SLACK_CLIENT_SECRET`        | Slack OAuth client secret                                                                                                                |
-| `ASSISTANT_SLACK_APP_TOKEN`            | Slack Socket Mode app token                                                                                                              |
+| `ASSISTANT_SLACK_APP_TOKEN`            | Slack Socket Mode app token; read only with `ASSISTANT_SLACK_SOCKET_MODE=1`                                                              |
+| `ASSISTANT_SLACK_SOCKET_MODE`          | `1` opts in to Slack Socket Mode (message shortcut, App DM chat); off by default and always off in gateway client mode (`docs/slack.md`) |
 | `APNS_CREDENTIAL_FILE`                 | Apple Push key for the iOS app (`docs/notifications.md`)                                                                                 |
 
 The server reads the four integration secrets once at startup and removes them
