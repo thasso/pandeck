@@ -6,15 +6,17 @@ let
   on = client { };
   applied = client { applyToServer = true; git.enable = true; git.pushOwners = [ "castlabs" ]; };
   manual = client { enroll.automatic = false; };
+  fetchOff = (client { git.enable = true; git.fetchThroughRoute = false; }).config.services.personal-assistant.gatewayClient;
   services = on.config.systemd.services;
   relay = services.pandeck-relay;
   enroll = services.pandeck-relay-enroll;
   gc = on.config.services.personal-assistant.gatewayClient;
   refuses = system: builtins.any (a: !a.assertion && lib.hasPrefix "services.personal-assistant.gatewayClient:" a.message) system.config.assertions;
   noPreviewEnv = system: let env = system.config.systemd.services."pa-pr@".environment; in !(env ? ASSISTANT_GATEWAY_RELAY) && !(env ? GIT_CONFIG_GLOBAL);
-  gitFile = owners: pkgs.writeText "client-gitconfig" (helpers.gitConfig {
+  gitFile = pushOwners: fetchThroughRoute: pkgs.writeText "client-gitconfig" (helpers.gitConfig {
     home = "/build/home"; relayBin = "/build/relay-helper";
-    socket = "/run/pandeck-relay/client.sock"; port = 8795; pushOwners = owners;
+    socket = "/run/pandeck-relay/client.sock"; port = 8795;
+    inherit pushOwners fetchThroughRoute;
   });
 in {
   personal-assistant-gateway-client-units =
@@ -32,6 +34,8 @@ in {
     assert lib.hasInfix (builtins.unsafeDiscardStringContext (toString helpers.runAs)) enroll.serviceConfig.ExecStart && lib.hasInfix "/var/lib/pandeck-gateway/edge" enroll.serviceConfig.ExecStart && lib.hasInfix "8792" enroll.serviceConfig.ExecStart;
     assert lib.elem "d /var/lib/pandeck-relay 0700 alice ${relay.serviceConfig.Group} - -" on.config.systemd.tmpfiles.rules;
     assert builtins.any (p: lib.getName p == "pandeck-relay") on.config.environment.systemPackages;
+    assert gc.git.fetchThroughRoute;
+    assert !fetchOff.git.fetchThroughRoute;
     assert gc.environment == { ASSISTANT_GATEWAY_RELAY = "/run/pandeck-relay/client.sock,8795"; };
     assert applied.config.services.personal-assistant.gatewayClient.environment == gc.environment // { GIT_CONFIG_GLOBAL = applied.config.services.personal-assistant.gatewayClient.gitConfigFile; };
     assert applied.config.systemd.services.personal-assistant.environment.ASSISTANT_GATEWAY_RELAY == gc.environment.ASSISTANT_GATEWAY_RELAY;
@@ -42,6 +46,8 @@ in {
     pkgs.runCommand "gateway-client-units" { } ''
       grep -F 'ConditionPathExists=/var/lib/pandeck-relay/edge.json' ${unitTextOf on "pandeck-relay.service"}
       grep -F '${pkgs.util-linux}/bin/setpriv --reuid="$1" --regid="$2" --init-groups -- "''${@:3}"' ${helpers.runAs}
+      grep -F 'insteadOf = https://github.com/' ${gc.gitConfigFile}
+      if grep -F 'insteadOf' ${fetchOff.gitConfigFile}; then exit 1; fi
       touch "$out"
     '';
   personal-assistant-gateway-client-off =
@@ -62,7 +68,7 @@ in {
   personal-assistant-gateway-client-scripts = pkgs.runCommand "gateway-client-scripts" {
     nativeBuildInputs = [ pkgs.python3 pkgs.git ];
   } ''
-    python3 ${./gateway-client-test.py} ${helpers.enroll} ${gitFile [ "castlabs" ]} ${gitFile [ ]} ${pkgs.bash}/bin/bash
+    python3 ${./gateway-client-test.py} ${helpers.enroll} ${gitFile [ "castlabs" ] false} ${gitFile [ ] false} ${gitFile [ ] true} ${gitFile [ "castlabs" ] true} ${pkgs.bash}/bin/bash
     touch "$out"
   '';
 }

@@ -310,6 +310,8 @@ export interface ClientListenerOptions {
    * default), no `github-pat` record is read, written or used.
    */
   githubPersonalTokens?: boolean;
+  /** The PAT switch is on and the edge has no GitHub App preset. */
+  githubPatOnly?: boolean;
   /**
    * The page config's Forgejo instance (Task-1607), read once at edge start:
    * the only place `forgejo.api` sends a user's Forgejo token. Absent, it
@@ -1658,6 +1660,7 @@ export async function startClientListener(
     // per-client gate, and the PAT is a candidate only with the switch on.
     gitCredentials,
     githubPersonalTokens,
+    githubPatOnly: options.githubPatOnly,
     githubApiEndpoint: deps.githubApiEndpoint,
     tickets: pushTickets,
     admit: (socket) => {

@@ -103,8 +103,8 @@ it. The gateway uses it only when its operator turned on `githubPersonalTokens`
 in the edge's config (read at edge start; contract in `docs/workers.md`, "Tools
 on the edge", "GitHub API forwarding" and "Git route: credential").
 
-It is the fallback for what the user's connection cannot reach, not a second way
-to the same repositories:
+The gateway chooses between the App connection and the stored token by
+operation:
 
 - **Read tools:** a repository-scoped read first asks GitHub whether the
   connection sees the repository. If it does, the read uses the connection; if
@@ -114,9 +114,10 @@ to the same repositories:
 - **Pull-request work and the write tools** (`github.api`) decide by the App's
   coverage instead: a repository the App covers uses the connection, any other
   the token, without asking GitHub first.
-- **Git** (clone, fetch, push through the edge's git route) uses the token only
-  for a repository the edge has found the App does not cover ("Git through the
-  gateway" below).
+- **Git** (clone, fetch and push through the edge's git route) uses the token
+  for any repository on a PAT-only gateway. With an App, the edge must first
+  prove that the App does not cover the repository. See "Git through the
+  gateway" below.
 - **When it is not used:** the token belongs to a different GitHub account than
   the connection, the connection needs reconnecting, or the vault cannot read
   it. A call the token would serve (a search, `github_list_repositories`,
@@ -148,7 +149,20 @@ URLs" and "Git route: credential"). The relay's credential helper hands git a
 short-lived ticket. The edge adds the GitHub credential, so the box needs no
 GitHub token for git.
 
-The remote URL decides whether a repository takes the route:
+**Without a GitHub App.** Enable `githubPersonalTokens` in the gateway page
+config, restart the edge, and store your PAT on the page. With NixOS
+`gatewayClient.git.enable` and `git.fetchThroughRoute`, standard
+`https://github.com/` clone and fetch URLs take the route with the PAT.
+`git.fetchThroughRoute` defaults on with `ownGateway.enable`. SSH fetch URLs are
+unchanged. Ordinary pushes take the route for `git.pushOwners`; explicit HTTPS
+GitHub `pushurl` values also take the route regardless of owner. Git LFS
+endpoints are not served by the route. Use remote URLs without userinfo or a
+trailing slash. If you have not stored a token, the route refuses with
+`pat-missing`: "No GitHub personal access token is stored on the gateway; add
+one on the gateway page."
+
+**With a GitHub App.** In the Coder config, the remote URL decides whether a
+repository takes the route:
 
 - **Your own namespace** (`github.com/<login>/…`) takes it once the namespace
   block from `docs/workers.md` is in the account's `~/.gitconfig`, for https,
@@ -191,16 +205,16 @@ connection. The personal access token is used only when all of these hold:
 Anything the edge cannot decide (a 403, a rate limit, a redirect, a timeout)
 never uses the token. A fetch then fails with "The gateway could not check
 whether its GitHub App covers this repository; try again.", and a push uses your
-connection as it would without a token. Without a GitHub connection the route
-refuses, even with a token stored. With the switch off or no token stored, a
+connection as it would without a token. An App gateway refuses without a GitHub
+connection, even with a token stored. With the switch off or no token stored, a
 fetch of an uncovered repository fails with "Repository not found through the
 gateway: the gateway's GitHub App does not cover it (or you have no access), and
 no personal access token is in use."
 
 A classic token with `workflow` lets a route push change files under
-`.github/workflows/` in an uncovered repository; without that scope GitHub
-refuses such a push. The App holds the same permission on the repositories it
-covers.
+`.github/workflows/` in a repository whose push uses the PAT. Without that scope
+GitHub refuses such a push. The App holds the same permission on the
+repositories it covers.
 
 ## Which token, and which scopes
 

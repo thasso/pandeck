@@ -201,6 +201,8 @@ export interface GitPushRouteDeps {
   vault: Pick<VaultPort, "integrationGet" | "githubToken">;
   /** The edge's `githubPersonalTokens` switch (Task-1566). */
   githubPersonalTokens?: boolean | undefined;
+  /** The PAT switch is on and the edge has no GitHub App preset. */
+  githubPatOnly?: boolean | undefined;
   /** Where rule C′ connects for api.github.com (tests). */
   githubApiEndpoint?: TokenEndpoint | undefined;
   /** Test seam: rule C′ (`githubCoverage.ts`). */
@@ -1069,6 +1071,7 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
             {
               vault: deps.vault,
               githubPersonalTokens: deps.githubPersonalTokens === true,
+              githubPatOnly: deps.githubPatOnly,
               coverage: deps.coverage,
               githubApiEndpoint: deps.githubApiEndpoint,
             },

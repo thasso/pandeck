@@ -2318,7 +2318,7 @@ EOF
                 githubPersonalTokens = lib.mkOption {
                   type = lib.types.bool;
                   default = false;
-                  description = "Offer the page's GitHub personal access token section (no GitHub App).";
+                  description = "Offer the page's GitHub personal access token section and use stored tokens for the git route on the own gateway (no GitHub App). Changes require an edge restart.";
                 };
                 context7 = lib.mkOption {
                   type = lib.types.bool;

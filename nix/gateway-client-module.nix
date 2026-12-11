@@ -17,13 +17,14 @@ in {
     applyToServer = lib.mkOption { type = lib.types.bool; default = false; description = "Give only the production server the client environment."; };
     enroll.automatic = lib.mkOption { type = lib.types.bool; default = og.enable; description = "Enroll against this host's own gateway after a page sign-in."; };
     enroll.email = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Signed-in email, or the sole ownGateway.ui.allow.emails entry."; };
-    git.enable = lib.mkOption { type = lib.types.bool; default = false; description = "Apply gateway git credentials. Leave off without a GitHub App until PAT git support lands."; };
-    git.pushOwners = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; description = "Lowercase GitHub owners whose pushes use the relay route."; };
+    git.enable = lib.mkOption { type = lib.types.bool; default = false; description = "Apply gateway git credentials and URL rewrites."; };
+    git.fetchThroughRoute = lib.mkOption { type = lib.types.bool; default = og.enable; description = "Route https://github.com fetches through the relay. Enable this for GitHub PAT access on a gateway without a GitHub App."; };
+    git.pushOwners = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; description = "Lowercase GitHub owners whose pushes use the relay route. With fetchThroughRoute, explicit HTTPS GitHub push URLs also use the route regardless of owner."; };
     gitConfigFile = lib.mkOption {
       type = lib.types.str; readOnly = true;
       default = builtins.toFile "pandeck-relay-gitconfig" (helpers.gitConfig {
         home = "/home/${cfg.user}"; relayBin = "/run/current-system/sw/bin/pandeck-relay";
-        inherit socket; inherit (gc) port; pushOwners = gc.git.pushOwners;
+        inherit socket; inherit (gc) port; inherit (gc.git) pushOwners fetchThroughRoute;
       });
       description = "Generated gitconfig, inert until git.enable.";
     };

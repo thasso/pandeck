@@ -57,6 +57,7 @@ interface Script {
   token?: GithubToken | "throw";
   coverage?: GithubCoverage;
   switchOn?: boolean;
+  githubPatOnly?: boolean;
 }
 
 async function resolve(service: GitService, script: Script = {}) {
@@ -86,6 +87,7 @@ async function resolve(service: GitService, script: Script = {}) {
         },
       },
       githubPersonalTokens: script.switchOn ?? true,
+      githubPatOnly: script.githubPatOnly,
       coverage: (...args) => {
         coverageCalls.push(args);
         return Promise.resolve(script.coverage ?? "covered");
@@ -141,6 +143,72 @@ test("U unusable refuses before anything else, for push and fetch", async () => 
       assert.equal(run.patReads, 0);
       assert.equal(run.coverageCalls.length, 0);
       assert.equal(run.tokenCalls, 0);
+    }
+});
+
+test("Task-1612 V1: a PAT-only edge checks R0 for both services without App credentials or coverage", async () => {
+  for (const service of ["receive-pack", "upload-pack"] as const)
+    for (const [label, github, expected] of [
+      ["absent", { ok: false, absent: true }, PAT_CREDENTIAL],
+      ["same account", connection(GITHUB_ID), PAT_CREDENTIAL],
+      [
+        "other account",
+        connection(GITHUB_ID + 1),
+        { refusal: "pat-other-user" },
+      ],
+      [
+        "rejected",
+        { ok: false, rejected: true },
+        { refusal: "identity-unproven" },
+      ],
+      [
+        "malformed",
+        { ok: true, credential: "{}" },
+        { refusal: "identity-unproven" },
+      ],
+      ["locked", { ok: false, locked: true }, { refusal: "vault-locked" }],
+      [
+        "unavailable",
+        { ok: false, unavailable: true },
+        { refusal: "vault-unavailable" },
+      ],
+      ["throw", "throw", { refusal: "vault-unavailable" }],
+    ] as const) {
+      const run = await resolve(service, {
+        githubPatOnly: true,
+        github,
+        pat: patRecord(),
+      });
+      assert.deepEqual(run.result, expected, `${service} U ${label}`);
+      assert.deepEqual(
+        run.calls.map((one) => [one.method, ...one.args]),
+        [
+          ["integrationGet", USER_ID, "github-pat"],
+          ["integrationGet", USER_ID, "github"],
+        ],
+      );
+      assert.equal(run.tokenCalls, 0);
+      assert.equal(run.coverageCalls.length, 0);
+    }
+});
+
+test("Task-1612 V1: unusable P refuses before U on a PAT-only edge", async () => {
+  for (const service of ["receive-pack", "upload-pack"] as const)
+    for (const [label, pat, refusal] of [
+      ["absent", { ok: false, absent: true }, "pat-missing"],
+      ["locked", { ok: false, locked: true }, "vault-locked"],
+      ["unavailable", { ok: false, unavailable: true }, "vault-unavailable"],
+      ["undecodable", { ok: true, credential: "{}" }, "vault-unavailable"],
+      ["throw", "throw", "vault-unavailable"],
+    ] as const) {
+      const run = await resolve(service, { githubPatOnly: true, pat });
+      assert.deepEqual(run.result, { refusal }, `${service} P ${label}`);
+      assert.deepEqual(
+        run.calls.map((one) => [one.method, ...one.args]),
+        [["integrationGet", USER_ID, "github-pat"]],
+      );
+      assert.equal(run.tokenCalls, 0);
+      assert.equal(run.coverageCalls.length, 0);
     }
 });
 

@@ -225,6 +225,7 @@ test("E-map: every refusal has its status and the marked fixed text, the ticket'
     busy: 503,
     "too-large": 413,
     "not-connected": 403,
+    "pat-missing": 403,
     reconnect: 403,
     "vault-locked": 503,
     "vault-unavailable": 503,

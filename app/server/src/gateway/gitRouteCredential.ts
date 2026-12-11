@@ -1,7 +1,11 @@
 /**
- * Rule G (Task-1567 plan v02 §1, §4): the one credential the edge's git
- * route sends to github.com for a request, or the fixed refusal.
+ * The one credential the edge's git route sends to github.com for a
+ * request, or the fixed refusal.
  *
+ * A PAT-only edge reads P first and applies R0 against U for both services.
+ * It never checks App coverage or asks for an installation token.
+ *
+ * Otherwise use rule G (Task-1567 plan v02 §1, §4):
  * - U, the user's GitHub connection, is read first for both services: absent
  *   → `not-connected` (never the PAT), rejected → `reconnect`, locked →
  *   `vault-locked`, anything else unusable → `vault-unavailable`. Its token
@@ -44,6 +48,8 @@ export interface GitRouteCredentialDeps {
   vault: Pick<VaultPort, "integrationGet" | "githubToken">;
   /** The edge's `githubPersonalTokens` switch (Task-1566). */
   githubPersonalTokens: boolean;
+  /** The PAT switch is on and the edge has no GitHub App preset. */
+  githubPatOnly?: boolean | undefined;
   /** Rule C′; a test seam, `githubCoverage` against `githubApiEndpoint` by default. */
   coverage?:
     | ((
@@ -76,6 +82,25 @@ const read = (
     .integrationGet(userId, integration)
     .catch((): IntegrationRecord => ({ ok: false, unavailable: true }));
 
+function provenPat(
+  pat: GithubPatRecord,
+  connection: IntegrationRecord,
+): GitRouteCredential {
+  // R0: no connection, or the connection names the PAT's own account.
+  switch (githubPatIdentity(githubConnectionOf(connection), pat.githubUserId)) {
+    case "proven":
+      return { kind: "pat", authorization: basic(pat.login, pat.token) };
+    case "other_user":
+      return { refusal: "pat-other-user" };
+    case "unproven":
+      return { refusal: "identity-unproven" };
+    case "locked":
+      return { refusal: "vault-locked" };
+    case "unavailable":
+      return { refusal: "vault-unavailable" };
+  }
+}
+
 export async function resolveGitRouteCredential(
   deps: GitRouteCredentialDeps,
   userId: string,
@@ -83,6 +108,20 @@ export async function resolveGitRouteCredential(
   service: GitService,
   signal: AbortSignal,
 ): Promise<GitRouteCredential> {
+  if (deps.githubPatOnly) {
+    const pat = githubPatOf(await read(deps.vault, userId, "github-pat"));
+    switch (pat.kind) {
+      case "absent":
+        return { refusal: "pat-missing" };
+      case "locked":
+        return { refusal: "vault-locked" };
+      case "unavailable":
+        return { refusal: "vault-unavailable" };
+      case "ok":
+        return provenPat(pat.record, await read(deps.vault, userId, "github"));
+    }
+  }
+
   const connection = await read(deps.vault, userId, "github");
   const user = githubUserToken(connection);
   if (!user.ok) return { refusal: USER_REFUSALS[user.problem] };
@@ -100,25 +139,7 @@ export async function resolveGitRouteCredential(
       )
     : undefined;
 
-  if (pat && coverage === "uncovered") {
-    // R0: the PAT only for the connection's own account.
-    const identity = githubPatIdentity(
-      githubConnectionOf(connection),
-      pat.githubUserId,
-    );
-    switch (identity) {
-      case "proven":
-        return { kind: "pat", authorization: basic(pat.login, pat.token) };
-      case "other_user":
-        return { refusal: "pat-other-user" };
-      case "unproven":
-        return { refusal: "identity-unproven" };
-      case "locked":
-        return { refusal: "vault-locked" };
-      case "unavailable":
-        return { refusal: "vault-unavailable" };
-    }
-  }
+  if (pat && coverage === "uncovered") return provenPat(pat, connection);
 
   if (service === "receive-pack")
     // Push: no PAT candidate, `covered` or `unknown`: today's user token.

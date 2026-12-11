@@ -24,11 +24,11 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
 - No tool code/packages: injected `EdgeTools` takes typed credential outcomes;
   no gateway-built tool errors. `/mcp` and `/github-git/` need the client
   certificate, no `Origin`, and the MCP token or ticket (hashed); they,
-  `tools.*` and `*.api` read the registry user's credential per call. An
-  enrollment collect never writes a token. Vault integration calls: bounded,
-  typed. GitHub installation tokens only read one proven repo; GitHub writes use
-  the user's own App token or R0-proven `github-pat` (git: C′-uncovered only);
-  git framing is parsed, packs never inspected.
+  `tools.*` and `*.api` read the registry user's credential per call. Enrollment
+  collect never writes a token. Vault integration calls: bounded, typed.
+  Installation tokens only read one proven repo. GitHub writes use the user's
+  App token or R0-proven `github-pat` (git: C′-uncovered or PAT-only edge).
+  Parse git framing, never packs.
 - Outside the page, only `approveAutomatically` decides enrollment, after a
   devbox proof: a Google token for Coder's client the allow rule admits, still
   before the `notAfter` fixed at token info under the registry lock, once per

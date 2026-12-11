@@ -6,7 +6,7 @@ import subprocess
 import sys
 import threading
 
-script, git_config, empty_config, bash = sys.argv[1:]
+script, git_config, empty_config, fetch_config, push_fetch_config, bash = sys.argv[1:]
 root = pathlib.Path.cwd()
 sentinel = b"CODE-SENTINEL-t1613"
 listener = socket.socket()
@@ -132,13 +132,21 @@ for protocol, host, path in [("https", "github.com", "castlabs/x.git"), ("http",
     subprocess.run(["git", "credential", "approve"], input=request, env=env, text=True, capture_output=True, check=True)
     assert operations.read_text().splitlines() == ["relay get", "relay erase"]
     operations.unlink()
-helpers = git("config", "--show-origin", "--get-regexp", r"^credential\..*helper$").stdout.splitlines()
-assert len(helpers) == 5, helpers
-assert "credential.helper !echo native-helper" in helpers[0]
-helpers = helpers[1:]
-assert all(git_config in line for line in helpers)
-assert helpers[0].endswith("credential.https://github.com.helper ")
-assert "git-credential --socket /run/pandeck-relay/client.sock" in helpers[1]
+
+
+def check_helper_placement(config):
+    helpers = git("config", "--show-origin", "--get-regexp", r"^credential\..*helper$").stdout.splitlines()
+    assert len(helpers) == 5, helpers
+    assert "credential.helper !echo native-helper" in helpers[0]
+    helpers = helpers[1:]
+    assert all(config in line for line in helpers)
+    for i, url in enumerate(["https://github.com", "http://127.0.0.1:8795"]):
+        key = f"credential.{url}.helper"
+        assert helpers[2 * i].endswith(f"{key} ")
+        assert f"{key} !/build/relay-helper git-credential --socket /run/pandeck-relay/client.sock" in helpers[2 * i + 1]
+
+
+check_helper_placement(git_config)
 git("init", "repo")
 os.chdir(root / "repo")
 git("remote", "add", "origin", "https://github.com/castlabs/x.git")
@@ -149,3 +157,41 @@ for url in ["https://github.com/castlabs/x.git", "git@github.com:castlabs/x.git"
     assert git("remote", "get-url", "origin").stdout.strip() == url
 env["GIT_CONFIG_GLOBAL"] = empty_config
 assert git("config", "--get-regexp", r"^url\.", check=False).returncode == 1
+assert git("config", "--get-regexp", r"^credential\.http://127\.0\.0\.1:", check=False).returncode == 1
+
+
+def check_urls(url, fetch, push):
+    git("remote", "set-url", "origin", url)
+    assert git("remote", "get-url", "origin").stdout.strip() == fetch, (url, fetch)
+    assert git("remote", "get-url", "--push", "origin").stdout.strip() == push, (url, push)
+
+
+route = "http://127.0.0.1:8795/github-git/"
+https_other = "https://github.com/other/x.git"
+scp_other = "git@github.com:other/x.git"
+env["GIT_CONFIG_GLOBAL"] = fetch_config
+check_urls(https_other, route + "other/x.git", https_other)
+check_urls(scp_other, scp_other, scp_other)
+check_helper_placement(fetch_config)
+request = "protocol=http\nhost=127.0.0.1:8795\npath=github-git/other/x.git\n\n"
+result = subprocess.run(["git", "credential", "fill"], input=request, env=env, text=True, capture_output=True)
+assert result.returncode != 0 and result.stdout == ""
+subprocess.run(["git", "credential", "reject"], input=request, env=env, text=True, capture_output=True, check=True)
+assert operations.read_text().splitlines() == ["relay get", "relay erase"], "even with no push owners, use only the relay helper"
+operations.unlink()
+
+env["GIT_CONFIG_GLOBAL"] = push_fetch_config
+authorized = route + "castlabs/x.git"
+for url, fetch, push in [
+    ("https://github.com/castlabs/x.git", authorized, authorized),
+    ("git@github.com:castlabs/x.git", "git@github.com:castlabs/x.git", authorized),
+    ("ssh://git@github.com/castlabs/x.git", "ssh://git@github.com/castlabs/x.git", authorized),
+    (https_other, route + "other/x.git", https_other),
+    ("https://github.com/Castlabs/x.git", route + "Castlabs/x.git", "https://github.com/Castlabs/x.git"),
+    (scp_other, scp_other, scp_other),
+]:
+    check_urls(url, fetch, push)
+# An explicit pushurl runs through insteadOf, not pushInsteadOf (D7).
+git("remote", "set-url", "origin", https_other)
+git("remote", "set-url", "--push", "origin", https_other)
+assert git("remote", "get-url", "--push", "origin").stdout.strip() == route + "other/x.git"
