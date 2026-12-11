@@ -4,6 +4,13 @@
  * under `DATA_DIR/settings/brave.json` (mode 0600); it is never echoed back to
  * the browser (the public projection exposes only `apiKeyConfigured`). This is
  * the sole source of the key — there is no static/env fallback.
+ *
+ * In gateway client mode (Task-1609, `remoteKeyedApi.ts` installed) the key
+ * lives in the gateway's vault, entered on its page: `web_search` and the
+ * Test go through the gateway, the local key is never used for a request, a
+ * key patch is refused and nothing is written, and the public projection
+ * says `credentialStore: "gateway"`. Enable stays local; the local file's
+ * key stays where it is and can still be cleared.
  */
 import { applyPatch } from "@assistant/shared";
 import { join } from "node:path";
@@ -15,6 +22,7 @@ import type {
 import { DATA_DIR } from "./config.ts";
 import { createPrivateJsonFile } from "./privateJsonFile.ts";
 import { deadlineSignal } from "./httpRetry.ts";
+import { keyedGatewayCall, keyedGatewayPort } from "./remoteKeyedApi.ts";
 
 const BRAVE_SETTINGS_DIR = join(DATA_DIR, "settings");
 const BRAVE_CONFIG_PATH = join(BRAVE_SETTINGS_DIR, "brave.json");
@@ -48,14 +56,21 @@ function publicSettings(config: BraveConfigFile): BraveSettings {
   return {
     enabled: normalized.enabled === true,
     apiKeyConfigured: Boolean(normalized.apiKey),
+    credentialStore: keyedGatewayPort() ? "gateway" : "local",
   };
 }
+
+/** The fixed refusal of a key entered here in client mode. */
+const GATEWAY_KEY_TEXT =
+  "In client mode the Brave Search API key lives on the gateway. Enter it on the gateway's page.";
 
 export function getBraveSettings(): BraveSettings {
   return publicSettings(readFile());
 }
 
 export function updateBraveSettings(patch: BraveSettingsPatch): BraveSettings {
+  if (keyedGatewayPort() && patch.apiKey?.trim())
+    throw new Error(GATEWAY_KEY_TEXT);
   const current = normalizeConfig(readFile());
   // `applyPatch`, not a spread: `clearApiKey` must REMOVE the stored key, and a
   // plain spread would leave it present-and-undefined.
@@ -71,16 +86,18 @@ export function updateBraveSettings(patch: BraveSettingsPatch): BraveSettings {
 }
 
 /**
- * The real key for tool code, guarded by the enable+configured gate. Throws a
+ * The real key for tool code, or `{gateway: true}` in client mode (the
+ * gateway adds its own), guarded by the enable+configured gate. Throws a
  * user-actionable error (surfaced to the agent) when web search is unusable.
  */
-export function getBraveToolConfig(): { apiKey: string } {
+export function getBraveToolConfig(): { apiKey: string } | { gateway: true } {
   const config = normalizeConfig(readFile());
   if (!config.enabled) {
     throw new Error(
       "Web search is disabled. Enable it in Settings → Web Search.",
     );
   }
+  if (keyedGatewayPort()) return { gateway: true };
   if (!config.apiKey) {
     throw new Error(
       "Web search is not configured: add a Brave Search API key in Settings → Web Search.",
@@ -97,6 +114,23 @@ export async function testBraveSettings(
   const checkedAt = Date.now();
   if (!config.enabled) {
     return { ok: true, checkedAt, message: "Web search is disabled." };
+  }
+  if (keyedGatewayPort()) {
+    try {
+      await keyedGatewayCall(
+        "brave",
+        "web.search",
+        { q: "test", count: "1" },
+        deadlineSignal(15_000, signal),
+      );
+    } catch (err) {
+      return { ok: false, checkedAt, message: (err as Error).message };
+    }
+    return {
+      ok: true,
+      checkedAt,
+      message: "The gateway's Brave Search API key is valid.",
+    };
   }
   if (!config.apiKey) {
     return {

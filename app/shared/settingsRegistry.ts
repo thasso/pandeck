@@ -911,6 +911,12 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
       hint: "Sign up for the Brave Search API, create a key in its dashboard, then paste it below.",
     },
   ),
+  readonly(
+    "brave.credentialStore",
+    "web-search",
+    "Credential store",
+    "This server, or the credential gateway in client mode.",
+  ),
   setting("context7.enabled", "context7", "Context7", BOOLEAN),
   secret(
     "context7.apiKey",
@@ -918,6 +924,12 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "Context7 API key",
     "context7.apiKeyConfigured",
     "clearApiKey",
+  ),
+  readonly(
+    "context7.credentialStore",
+    "context7",
+    "Credential store",
+    "This server, or the credential gateway in client mode.",
   ),
 ];
 

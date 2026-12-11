@@ -5,12 +5,15 @@
  *
  * Both read the API key + enable flag through `getContext7ToolConfig(url)` in
  * `../context7Settings.ts` (runtime user setting, no static/env fallback), which
- * throws a user-actionable error when disabled or unconfigured.
+ * throws a user-actionable error when disabled or unconfigured. In gateway
+ * client mode (Task-1609) the same query goes through the gateway, which adds
+ * the key, and the answer is read exactly as a direct one.
  */
 import {
   CONTEXT7_API_BASE,
   getContext7ToolConfig,
 } from "../../context7Settings.ts";
+import { keyedGatewayCall, type KeyedRoute } from "../../remoteKeyedApi.ts";
 import {
   defineAgentTool,
   jsonResult,
@@ -32,8 +35,14 @@ function clampInt(
   return Math.max(min, Math.min(max, Math.floor(n)));
 }
 
+/** The gateway's route for each path the tools ask. */
+const GATEWAY_ROUTES: Record<"/libs/search" | "/context", KeyedRoute> = {
+  "/libs/search": "libs.search",
+  "/context": "context",
+};
+
 async function context7Get(
-  path: string,
+  path: "/libs/search" | "/context",
   params: Record<string, string>,
   signal?: AbortSignal,
 ): Promise<Response> {
@@ -41,7 +50,18 @@ async function context7Get(
   for (const [key, value] of Object.entries(params)) {
     if (value) url.searchParams.set(key, value);
   }
-  const { apiKey } = await getContext7ToolConfig(url);
+  const config = await getContext7ToolConfig(url);
+  if ("gateway" in config) {
+    // The query the URL above holds, values unchanged.
+    const body = await keyedGatewayCall(
+      "context7",
+      GATEWAY_ROUTES[path],
+      Object.fromEntries(url.searchParams),
+      signal,
+    );
+    return new Response(body);
+  }
+  const { apiKey } = config;
   const res = await fetch(url, {
     headers: {
       Accept: "application/json",

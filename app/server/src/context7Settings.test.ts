@@ -1,18 +1,30 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, test, vi } from "vitest";
+import { DATA_DIR } from "./config.ts";
 import {
   CONTEXT7_API_BASE,
+  getContext7Settings,
   getContext7ToolConfig,
   testContext7Settings,
   updateContext7Settings,
 } from "./context7Settings.ts";
-import { SecretDestinationError } from "./secretStore.ts";
+import {
+  installRemoteKeyedApiPort,
+  type KeyedAnswer,
+  type KeyedRequest,
+} from "./remoteKeyedApi.ts";
+import { SecretDestinationError, secretStore } from "./secretStore.ts";
 
 const FIXTURE_KEY = "fixture-context7-key";
 const SEARCH = new URL(`${CONTEXT7_API_BASE}/search`);
 const originalFetch = globalThis.fetch;
 
+let uninstall = () => {};
 afterEach(() => {
+  uninstall();
+  uninstall = () => {};
   globalThis.fetch = originalFetch;
   vi.restoreAllMocks();
   updateContext7Settings({ enabled: false, clearApiKey: true });
@@ -67,3 +79,91 @@ test("the connection test keeps its messages and sends the key to Context7", asy
     `Bearer ${FIXTURE_KEY}`,
   );
 });
+
+/**
+ * Client mode (Task-1609): a local key on disk, the port answering
+ * `answer`, `fetch` and the secret store as sentinels that must not run.
+ */
+function gatewayMode(answer: KeyedAnswer): {
+  seen: KeyedRequest[];
+  fetchMock: ReturnType<typeof vi.fn>;
+  read: ReturnType<typeof vi.spyOn>;
+} {
+  updateContext7Settings({ enabled: true, apiKey: FIXTURE_KEY });
+  const seen: KeyedRequest[] = [];
+  uninstall = installRemoteKeyedApiPort({
+    state: () => "ready",
+    call: async (request) => {
+      seen.push(request);
+      return answer;
+    },
+  });
+  const fetchMock = vi.fn();
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  const read = vi.spyOn(secretStore, "read").mockImplementation(() => {
+    throw new Error("the secret store must not be read in client mode");
+  });
+  return { seen, fetchMock, read };
+}
+
+test("client mode: the tool config names the gateway, never the local key, and the projection says so", async () => {
+  const { read, fetchMock } = gatewayMode({ ok: true, body: "{}" });
+  assert.deepEqual(await getContext7ToolConfig(SEARCH), { gateway: true });
+  assert.equal(getContext7Settings().credentialStore, "gateway");
+  // The local key stays where it is.
+  assert.equal(getContext7Settings().apiKeyConfigured, true);
+  updateContext7Settings({ enabled: false });
+  await assert.rejects(getContext7ToolConfig(SEARCH), /disabled/);
+  assert.equal(read.mock.calls.length, 0);
+  assert.equal(fetchMock.mock.calls.length, 0);
+  uninstall();
+  read.mockRestore();
+  assert.equal(getContext7Settings().credentialStore, "local");
+});
+
+test("client mode: a key patch is refused with nothing written; clear and enable still apply", () => {
+  gatewayMode({ ok: true, body: "{}" });
+  const path = join(DATA_DIR, "settings", "context7.json");
+  const before = readFileSync(path);
+  assert.throws(
+    () => updateContext7Settings({ enabled: false, apiKey: "another-key" }),
+    {
+      message:
+        "In client mode the Context7 API key lives on the gateway. Enter it on the gateway's page.",
+    },
+  );
+  assert.deepEqual(readFileSync(path), before);
+  assert.equal(updateContext7Settings({ enabled: false }).enabled, false);
+  assert.equal(
+    updateContext7Settings({ clearApiKey: true }).apiKeyConfigured,
+    false,
+  );
+});
+
+test("client mode: the Test asks the gateway with today's probe query and shows its fixed text", async () => {
+  const valid = gatewayMode({ ok: true, body: '{"results":[]}' });
+  assert.deepEqual(pick(await testContext7Settings()), {
+    ok: true,
+    message: "The gateway's Context7 API key is valid.",
+  });
+  assert.deepEqual(valid.seen, [
+    {
+      service: "context7",
+      route: "libs.search",
+      query: { libraryName: "react" },
+    },
+  ]);
+  uninstall();
+  const rejected = gatewayMode({ ok: false, code: "key_rejected" });
+  assert.deepEqual(pick(await testContext7Settings()), {
+    ok: false,
+    message:
+      "Context7 rejected the gateway's key; replace it on the gateway's page.",
+  });
+  assert.equal(rejected.read.mock.calls.length, 0);
+  assert.equal(rejected.fetchMock.mock.calls.length, 0);
+});
+
+function pick(status: { ok: boolean; message: string }) {
+  return { ok: status.ok, message: status.message };
+}
