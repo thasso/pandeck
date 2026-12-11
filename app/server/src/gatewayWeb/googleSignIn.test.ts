@@ -276,6 +276,9 @@ function fakeIntegrations() {
     forgejoStatus: () => Promise.reject(new Error("unused")),
     setForgejo: () => Promise.reject(new Error("unused")),
     clearForgejo: () => Promise.reject(new Error("unused")),
+    apiKeyStatus: () => Promise.reject(new Error("unused")),
+    setApiKey: () => Promise.reject(new Error("unused")),
+    clearApiKey: () => Promise.reject(new Error("unused")),
     googleStatus: async (userId) => {
       calls.push({ op: "googleStatus", userId });
       fail();

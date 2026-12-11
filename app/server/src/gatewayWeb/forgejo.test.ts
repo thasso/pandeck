@@ -186,6 +186,9 @@ function fakeIntegrations() {
     googleStatus: unused,
     connectGoogle: unused,
     clearGoogle: unused,
+    apiKeyStatus: unused,
+    setApiKey: unused,
+    clearApiKey: unused,
     forgejoStatus: async (userId, options) => {
       calls.push({ op: "forgejoStatus", userId, detail: options });
       fail();

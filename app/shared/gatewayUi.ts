@@ -384,6 +384,39 @@ export interface GatewayUiForgejoSetRequest {
 /** Above the edge's longest accepted Forgejo token (255). */
 export const GATEWAY_UI_FORGEJO_TOKEN_MAX_CHARS = 300;
 
+/**
+ * Why a stored Context7 or Brave Search API key is not used now
+ * (Task-1609): the service refused it (`rejected`, only a check finds
+ * this), or the record does not decode (`reconnect`).
+ */
+export const GATEWAY_UI_API_KEY_PROBLEMS = ["rejected", "reconnect"] as const;
+export type GatewayUiApiKeyProblem =
+  (typeof GATEWAY_UI_API_KEY_PROBLEMS)[number];
+
+/**
+ * `GET /api/integrations/context7` and `/api/integrations/brave` (and the
+ * answer to their `set` and `check`), only where the gateway's switch for
+ * that service is on (404 otherwise): whether the user stored an API key,
+ * when it was added (epoch milliseconds) and why it is not used now. Never
+ * the key.
+ */
+export interface GatewayUiApiKey {
+  configured: boolean;
+  addedAt?: number;
+  problem?: GatewayUiApiKeyProblem;
+}
+
+/**
+ * `POST /api/integrations/context7/set` or `/brave/set`: exactly the key,
+ * at most `GATEWAY_UI_API_KEY_MAX_CHARS`; the server checks its shape.
+ */
+export interface GatewayUiApiKeySetRequest {
+  key: string;
+}
+
+/** Above the edge's longest accepted API key (512). */
+export const GATEWAY_UI_API_KEY_MAX_CHARS = 600;
+
 /** A Forgejo user name as the edge accepts one. */
 const FORGEJO_LOGIN_RE = /^[A-Za-z0-9._-]{1,255}$/;
 /** An `https://` instance, printable ASCII; the edge normalized it. */
@@ -1056,6 +1089,48 @@ export function decodeGatewayUiForgejoSetRequest(
     token.length > 0 &&
     token.length <= GATEWAY_UI_FORGEJO_TOKEN_MAX_CHARS
     ? { token }
+    : undefined;
+}
+
+/**
+ * A well-formed `GatewayUiApiKey`, or undefined: `configured` required; an
+ * unknown problem and an `addedAt` that is not a positive finite number
+ * dropped; any other member (a `key`) never kept.
+ */
+export function decodeGatewayUiApiKey(
+  value: unknown,
+): GatewayUiApiKey | undefined {
+  if (!isRecord(value)) return undefined;
+  const { configured, addedAt, problem } = value;
+  if (typeof configured !== "boolean") return undefined;
+  if (!configured) return { configured };
+  return {
+    configured,
+    ...(typeof addedAt === "number" && Number.isFinite(addedAt) && addedAt > 0
+      ? { addedAt }
+      : {}),
+    ...((GATEWAY_UI_API_KEY_PROBLEMS as readonly unknown[]).includes(problem)
+      ? { problem: problem as GatewayUiApiKeyProblem }
+      : {}),
+  };
+}
+
+/**
+ * An API key set request: exactly `key`, a string of 1 to
+ * `GATEWAY_UI_API_KEY_MAX_CHARS`, or undefined, so a request carrying any
+ * other member (a `userId` or `service`) is refused whole.
+ */
+export function decodeGatewayUiApiKeySetRequest(
+  value: unknown,
+): GatewayUiApiKeySetRequest | undefined {
+  if (!isRecord(value)) return undefined;
+  const keys = Object.keys(value);
+  if (keys.length !== 1 || keys[0] !== "key") return undefined;
+  const { key } = value;
+  return typeof key === "string" &&
+    key.length > 0 &&
+    key.length <= GATEWAY_UI_API_KEY_MAX_CHARS
+    ? { key }
     : undefined;
 }
 

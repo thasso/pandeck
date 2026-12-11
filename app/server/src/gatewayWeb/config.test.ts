@@ -599,6 +599,20 @@ test("githubPersonalTokens: off unless exactly true; any other value refuses wit
   }
 });
 
+for (const key of ["context7", "braveSearch"] as const)
+  test(`${key}: off unless exactly true; any other value refuses without echoing it (Task-1609)`, () => {
+    assert.equal(loadGatewayWebConfig(fixture().file)[key], false);
+    for (const value of [true, false])
+      assert.equal(
+        loadGatewayWebConfig(fixture((c) => (c[key] = value)).file)[key],
+        value,
+      );
+    for (const value of ["true", 1, null, {}, [true], FAKE_MISPLACED_VALUE]) {
+      const message = refusal(fixture((c) => (c[key] = value)).file);
+      assert.equal(message, `gateway UI config: ${key} must be true or false`);
+    }
+  });
+
 test("forgejo: absent by default; baseUrl normalized; anything else refuses without echoing it (Task-1607)", () => {
   assert.equal(loadGatewayWebConfig(fixture().file).forgejo, undefined);
   assert.deepEqual(

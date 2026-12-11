@@ -204,6 +204,9 @@ function fakeIntegrations() {
     forgejoStatus: unused,
     setForgejo: unused,
     clearForgejo: unused,
+    apiKeyStatus: unused,
+    setApiKey: unused,
+    clearApiKey: unused,
   };
   return {
     integrations,
