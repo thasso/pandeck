@@ -92,6 +92,7 @@ describe("sessionListItemAtRest", () => {
         "providerRetry",
         "queuedWork",
         "runStartedAt",
+        "unansweredRequestKeys",
         "unansweredRequestsFrom",
         "waitingForSlot",
       ].sort(),

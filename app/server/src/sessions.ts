@@ -360,13 +360,37 @@ function awaitingRepliesBySender(): Map<
   }
 }
 
-/** Who each session still owes an answer after its last reminder; empty (and logged) when unreadable. */
-function unansweredRequestsByRecipient(): Map<string, string[]> {
+/**
+ * Who each session still owes an answer after its last reminder, and the keys
+ * of those requests, as the row projects them; empty (and logged) when
+ * unreadable.
+ */
+function unansweredRequestsByRecipient(): Map<
+  string,
+  Pick<SessionListItem, "unansweredRequestsFrom" | "unansweredRequestKeys">
+> {
   try {
-    return peerPromptStore.remindersExhaustedByRecipient(
+    const out = new Map<
+      string,
+      Pick<SessionListItem, "unansweredRequestsFrom" | "unansweredRequestKeys">
+    >();
+    for (const [
+      recipient,
+      requesters,
+    ] of peerPromptStore.remindersExhaustedByRecipient(
       getSettings().sessionPeerPromptReminderLimit,
       deadlineWatermark(),
-    );
+    ))
+      out.set(recipient, {
+        unansweredRequestsFrom: [...requesters.keys()],
+        unansweredRequestKeys: Object.fromEntries(
+          [...requesters].map(([requester, ids]) => [
+            requester,
+            ids.map(peerPromptKey),
+          ]),
+        ),
+      });
+    return out;
   } catch (err) {
     console.warn(
       "Failed to read unanswered peer requests for session list:",
@@ -646,9 +670,7 @@ export function listSessions(
         ? { peerPromptHopRefusal: hopRefusals.get(row.id)! }
         : {}),
       ...awaitingReplies.get(row.id),
-      ...(unansweredRequests.has(row.id)
-        ? { unansweredRequestsFrom: unansweredRequests.get(row.id)! }
-        : {}),
+      ...unansweredRequests.get(row.id),
       // Settlement HOLDS only while the user has acknowledged the session's
       // latest outcome: an unacknowledged completion or failure is what takes a
       // shelved row back into the working set (Task-674). This is the ONE place
@@ -741,9 +763,7 @@ export function listSessions(
         ? { peerPromptHopRefusal: hopRefusals.get(key)! }
         : {}),
       ...awaitingReplies.get(key),
-      ...(unansweredRequests.has(key)
-        ? { unansweredRequestsFrom: unansweredRequests.get(key)! }
-        : {}),
+      ...unansweredRequests.get(key),
       unread: l.updatedAt > readAt(key),
     });
   }

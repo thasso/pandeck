@@ -34,6 +34,10 @@ import {
   owedRepliesTarget,
   stallLabel,
   STALL_CLOSE_TITLE,
+  OWED_REPLY_CLOSE_TITLE,
+  clusterBubbleReplyCloses,
+  owedReplyCloses,
+  type PeerRequestClose,
   stallMore,
   stallParts,
   stallTarget,
@@ -203,8 +207,10 @@ export interface ActiveSessionCardProps {
     outcomeRevision: number,
   ) => void;
   /**
-   * Close the stalled request the stall chip names, as its requester's
-   * withdraw would (`withdrawPeerRequest`); the chip offers it only with this.
+   * Close one open request, as its requester's withdraw would
+   * (`withdrawPeerRequest`): the stall chip's, the owed-reply chip's and the
+   * owed-reply bubble's ✕ each close every request they name through it, and
+   * are offered only with it.
    */
   onWithdrawPeerRequest?:
     ((requesterId: string, key: string) => void) | undefined;
@@ -290,6 +296,12 @@ function ActiveSessionCardImpl({
     ? bubbled.session.title.trim() || "Untitled session"
     : "";
   const dismissBubble = bubbled ? clusterBubbleDismissible(bubbled) : false;
+  const bubbleReplyCloses = bubbled ? clusterBubbleReplyCloses(bubbled) : [];
+  const ownReplyCloses = card.owedReplies ? owedReplyCloses(session) : [];
+  const closeRequests = (closes: readonly PeerRequestClose[]) => {
+    for (const close of closes)
+      onWithdrawPeerRequest?.(close.requesterId, close.key);
+  };
   // The group label summarizes live state; its nested controls remain accessible.
   const delivery = sessionDelivery(session);
   // The signal row states the pull request when there is one, else the diff;
@@ -579,6 +591,23 @@ function ActiveSessionCardImpl({
                 <X aria-hidden />
               </Badge>
             ) : null}
+            {/* Right after the bubble it closes, never beside a stall chip
+                that may name a different peer. */}
+            {bubbleReplyCloses.length > 0 && onWithdrawPeerRequest ? (
+              <Badge
+                variant="ghost"
+                render={<button type="button" />}
+                title={`${OWED_REPLY_CLOSE_TITLE}: “${bubbleTitle}”`}
+                aria-label={`Close the requests “${bubbleTitle}” owes without a reply`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  closeRequests(bubbleReplyCloses);
+                }}
+                className="cursor-pointer"
+              >
+                <X aria-hidden />
+              </Badge>
+            ) : null}
             {/* The tree has stopped and a peer still owes a reply: the
                       one fact that says "this needs a poke" rather than "this
                       is done". Named and openable, like the bubble. */}
@@ -593,7 +622,7 @@ function ActiveSessionCardImpl({
                 onOpen={onOpen}
               />
             ) : null}
-            {card.stall?.close && onWithdrawPeerRequest ? (
+            {card.stall?.closes && onWithdrawPeerRequest ? (
               <Badge
                 variant="ghost"
                 render={<button type="button" />}
@@ -601,9 +630,7 @@ function ActiveSessionCardImpl({
                 aria-label={`Close the stalled request: ${stallLabel(card.stall)}`}
                 onClick={(e) => {
                   e.stopPropagation();
-                  const close = card.stall?.close;
-                  if (close)
-                    onWithdrawPeerRequest(close.requesterId, close.key);
+                  closeRequests(card.stall?.closes ?? []);
                 }}
                 className="cursor-pointer"
               >
@@ -624,6 +651,23 @@ function ActiveSessionCardImpl({
                 targetId={owedRepliesTarget(card.owedReplies).id}
                 onOpen={onOpen}
               />
+            ) : null}
+            {card.owedReplies &&
+            ownReplyCloses.length > 0 &&
+            onWithdrawPeerRequest ? (
+              <Badge
+                variant="ghost"
+                render={<button type="button" />}
+                title={OWED_REPLY_CLOSE_TITLE}
+                aria-label={`Close without a reply: ${owedRepliesLabel(card.owedReplies)}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  closeRequests(ownReplyCloses);
+                }}
+                className="cursor-pointer"
+              >
+                <X aria-hidden />
+              </Badge>
             ) : null}
           </>
         }

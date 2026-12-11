@@ -2060,31 +2060,34 @@ function markReminded(ids: readonly string[]): void {
 
 /**
  * For every session, the requesters still waiting on it after their last
- * reminder: remindable requests reminded `limit` times or more. Requesters
- * newest first, each once. One read for the whole session list.
+ * reminder (remindable requests reminded `limit` times or more), each with the
+ * ids of those requests, newest first. Requesters newest first. One read for
+ * the whole session list.
  */
 function remindersExhaustedByRecipient(
   limit: number,
   now = Date.now(),
-): Map<string, string[]> {
+): Map<string, Map<string, string[]>> {
   const rows = getDb()
     .prepare(
-      `SELECT p.recipient_session_id, p.sender_session_id,
-              MAX(p.queue_seq) AS newest
+      `SELECT p.id, p.recipient_session_id, p.sender_session_id
          FROM peer_prompts p
         WHERE ${REMINDABLE_WHERE} AND p.reminder_count >= ?
-        GROUP BY p.recipient_session_id, p.sender_session_id
-        ORDER BY p.recipient_session_id, newest DESC`,
+        ORDER BY p.recipient_session_id, p.queue_seq DESC`,
     )
     .all(now, limit) as {
+    id: string;
     recipient_session_id: string;
     sender_session_id: string;
   }[];
-  const byRecipient = new Map<string, string[]>();
+  const byRecipient = new Map<string, Map<string, string[]>>();
   for (const row of rows) {
-    const requesters = byRecipient.get(row.recipient_session_id);
-    if (requesters) requesters.push(row.sender_session_id);
-    else byRecipient.set(row.recipient_session_id, [row.sender_session_id]);
+    let requesters = byRecipient.get(row.recipient_session_id);
+    if (!requesters)
+      byRecipient.set(row.recipient_session_id, (requesters = new Map()));
+    const ids = requesters.get(row.sender_session_id);
+    if (ids) ids.push(row.id);
+    else requesters.set(row.sender_session_id, [row.id]);
   }
   return byRecipient;
 }

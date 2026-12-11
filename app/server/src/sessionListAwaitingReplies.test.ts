@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import { peerPromptStore } from "./db/peerPromptStore.ts";
+import { peerPromptKey } from "./peerPromptKey.ts";
 import { sessionStore } from "./db/sessionStore.ts";
 import { listSessions } from "./sessions.ts";
 
@@ -178,6 +179,10 @@ test("a session row lists who still awaits it after the last reminder", async ()
     assert.deepEqual((await row(driver))?.unansweredRequestsFrom, [
       coordinator,
     ]);
+    // With the keys the owed-reply ✕ closes them by, as the requester.
+    assert.deepEqual((await row(driver))?.unansweredRequestKeys, {
+      [coordinator]: [peerPromptKey(request.id)],
+    });
     assert.equal((await row(coordinator))?.unansweredRequestsFrom, undefined);
     // Settled: nothing is owed any more.
     peerPromptStore.markSettled(driver, [request.id], "merged");
