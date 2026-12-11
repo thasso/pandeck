@@ -226,6 +226,7 @@ function fakeIntegrations() {
     },
     slackStatus: () => Promise.resolve({ connected: false }),
     connectSlack: () => Promise.reject(new Error("unused")),
+    setSlackToken: () => Promise.reject(new Error("unused")),
     clearSlack: () => Promise.reject(new Error("unused")),
     githubStatus: () => Promise.resolve({ connected: false }),
     connectGithub: () => Promise.reject(new Error("unused")),

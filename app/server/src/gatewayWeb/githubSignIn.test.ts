@@ -288,6 +288,7 @@ function fakeIntegrations() {
     connectSlack: async (userId, request) => {
       calls.push({ op: "connectSlack", userId, request });
     },
+    setSlackToken: () => Promise.reject(new Error("unused")),
     clearSlack: () => Promise.resolve(),
     githubStatus: async (userId) => {
       calls.push({ op: "githubStatus", userId });

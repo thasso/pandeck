@@ -34,9 +34,12 @@
  *   refreshed or connected. Only a sealing vault (`written`) takes one: a put
  *   without it answers `unsealed` and writes nothing, so the token is never
  *   on disk unsealed. A text claiming an OAuth kind is refused on put and
- *   malformed on get. The Forgejo access token (`forgejo`, Task-1607) and
- *   the Context7 and Brave Search API keys (`context7`, `brave`, Task-1609)
- *   are kept the same way.
+ *   malformed on get. The user's Forgejo access token (`forgejo`,
+ *   Task-1607), the Context7 and Brave Search API keys (`context7`, `brave`,
+ *   Task-1609) and the pasted Slack user token (`slack-token`, Task-1620, a
+ *   `slack-user-token` record the edge checked with `auth.test`) are kept
+ *   alike. A `slack-token` record is never refreshed: Slack does not rotate
+ *   it, and the vault makes no Slack call for it.
  * - OpenAI-compatible keys (`openai-compatible`, Task-1610): put by the
  *   edge, kept opaque and answered verbatim, never refreshed or connected.
  *   A sealing vault seals it (`written`); one without recipients keeps it
@@ -116,6 +119,8 @@ import {
   isGoogleScope,
   isGoogleSubject,
   isSlackTeamId,
+  isSlackUserId,
+  isSlackWorkspaceHost,
 } from "./vaultMethods.ts";
 import type {
   Integration,
@@ -128,8 +133,6 @@ import type {
 } from "./vaultPort.ts";
 import {
   exchangeSlackCode,
-  isSlackUserId,
-  isSlackWorkspaceHost,
   refreshSlack,
   slackAuthTest,
   type SlackEndpoint,
@@ -243,19 +246,24 @@ const PROVIDERS: Record<
 
 /**
  * The token-only integrations (`github-pat` Task-1566, `forgejo` Task-1607,
- * `context7` and `brave` Task-1609): no OAuth record, no refresh, and kept
- * only by a sealing vault.
+ * `context7` and `brave` Task-1609, `slack-token` Task-1620): no OAuth
+ * record, no refresh, and kept only by a sealing vault.
  */
 const TOKEN_ONLY: ReadonlySet<Integration> = new Set([
   "github-pat",
   "forgejo",
   "context7",
   "brave",
+  "slack-token",
 ]);
 const isTokenOnly = (
   integration: Integration,
-): integration is "github-pat" | "forgejo" | "context7" | "brave" =>
-  TOKEN_ONLY.has(integration);
+): integration is
+  | "github-pat"
+  | "forgejo"
+  | "context7"
+  | "brave"
+  | "slack-token" => TOKEN_ONLY.has(integration);
 /**
  * A user's OpenAI-compatible keys (Task-1610): no OAuth record, no refresh;
  * sealed by a sealing vault, else a 0600 file like a token file.

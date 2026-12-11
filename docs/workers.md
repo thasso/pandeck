@@ -3600,7 +3600,10 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   local ones (`slackRead.ts` with `slackMetadataCache.ts` beside `tools/slack/`,
   which wraps them) with the same schema and description objects, action key
   `slack:read`, and the Slack access view the vault answers for the calling user
-  (Task-1452). The token goes only to `https://slack.com/api/<method>` as
+  (Task-1452); with the page config's `slack.userTokens` (Task-1620) the edge
+  reads the user's `slack-token` record instead, never the `slack` one, and
+  decodes it to the same view without an expiry (`gatewayTools/slack.ts`). The
+  token goes only to `https://slack.com/api/<method>` as
   `Authorization: Bearer`, redirects refused. Dates and times use the user's
   Slack profile zone (`users.info`), UTC when the profile has none; listings
   default to 20 results. Metadata (users, conversations, user groups) is cached
@@ -4029,6 +4032,27 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   token); any other `ok: false` or 4xx is `rejected`. Only connect writes a
   Slack record: a put for Slack is refused, and a Slack record of another kind
   is malformed (`unavailable`).
+- **Pasted Slack user tokens** (Task-1620). With `slack.userTokens` a user
+  pastes their own non-rotating Slack user token (`xoxp-`) on the page instead
+  of signing in. The edge (`gateway/slackToken.ts`) checks the shape (`xoxp-`
+  and 10-250 of `[0-9A-Za-z-]`; a rotating `xoxe.`, bot, client or cookie token
+  is refused before any request), then sends one
+  `POST https://slack.com/api/auth.test` with the token as Bearer (TLS name and
+  `Host` `slack.com`, no redirect, 10 s, 64 KiB), classified as the OAuth
+  connect is: transient `ok: false`, 3xx, 429, 5xx, the network, the deadline or
+  no Slack answer are `unreachable`; any other `ok: false` or 4xx is `rejected`;
+  an `ok: true` without a valid team id, user id and `https:` workspace URL is
+  `invalid`. With `slack.teamId` a token of another workspace is refused
+  (`integration_team_mismatch`). Only then does the edge put the `slack-token`
+  record
+  `{kind: "slack-user-token", v: 1, teamId, teamName?, workspaceHost, userId, scope, accessToken, addedAt}`
+  (`scope` from Slack's `x-oauth-scopes` header, empty without one). The vault
+  keeps it opaque and token-only, as `github-pat` and `forgejo`: put only by the
+  edge, sealed (a vault that does not seal answers `vault_unsealed`), answered
+  verbatim, never refreshed or rotated, and a text claiming an OAuth kind is
+  refused at put and malformed at get. A connect for `slack-token` is refused.
+  The pasted token stays valid at Slack until the user revokes it there; Remove
+  deletes only the gateway's copy.
 - **GitHub OAuth records and read tokens** (Task-1444, Task-1440 PR1). The vault
   holds a GitHub App (`gateway/vaultGithub.ts`): its user OAuth client and its
   private key. Connect posts the code to
@@ -5227,8 +5251,10 @@ GitHub" to the dev `/auth/github/callback`, whose fake check answers
 `integration_denied` for `castlabs/pandeck-gateway-s1-noapp` and read access for
 any other repository, `GATEWAY_DEV_GENERIC=1` shows the generic gateway with the
 token form and no preset, `GATEWAY_DEV_NO_SLACK=1` a gateway that does not offer
-Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub and
-`GATEWAY_DEV_NO_GOOGLE=1` one that does not offer Google).
+Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
+`GATEWAY_DEV_NO_GOOGLE=1` one that does not offer Google and
+`GATEWAY_DEV_SLACK_PASTE=1` one that takes a pasted Slack user token instead of
+"Sign in with Slack").
 
 - **Config.** One JSON file, refused unless mode 0600 (no group or other bits),
   so the client secret stays out of argv. Every refusal is a fixed message
@@ -5310,13 +5336,22 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub and
   `users:read`, `users:read.email` and `usergroups:read`, in that order, as user
   scopes only (never a bot `scope`). The Slack app needs token rotation on, the
   redirect URL `<publicOrigin>/auth/slack/callback` and every user scope asked
-  for. An optional `"github": {"clientId": "<GitHub App's client id>"}`
-  (Task-1445) turns on "Connect GitHub" ("GitHub sign-in" below). It takes
-  exactly `clientId`: a `clientSecret`, `appId`, `privateKeyFile` or any other
-  key refuses the section with the fixed "github takes only clientId", since the
-  App's secret and key stay with the vault ("OAuth client config" under
-  Credentials). The App needs the callback URL
-  `<publicOrigin>/auth/github/callback`. An optional top-level
+  for. `"slack": {"userTokens": true, "teamId"?: "T…"}` (Task-1620; a boolean,
+  absent is `false`, any other value refuses the file with the fixed
+  "slack.userTokens must be true or false") offers the "Slack user token" form
+  instead ("Slack user token" below): no Slack OAuth client, and the pasted
+  token is never rotated. It excludes `clientId`: both refuse the file with
+  "slack.userTokens and slack.clientId exclude each other: one Slack mode per
+  deployment", and neither mode falls back to the other. `teamId` then refuses a
+  token of another workspace; `userScopes` is unused. Read once at edge start;
+  it switches the edge Slack tools to the `slack-token` record and needs a
+  sealing vault of `gateway-vault/1.10` or later. An optional
+  `"github": {"clientId": "<GitHub App's client id>"}` (Task-1445) turns on
+  "Connect GitHub" ("GitHub sign-in" below). It takes exactly `clientId`: a
+  `clientSecret`, `appId`, `privateKeyFile` or any other key refuses the section
+  with the fixed "github takes only clientId", since the App's secret and key
+  stay with the vault ("OAuth client config" under Credentials). The App needs
+  the callback URL `<publicOrigin>/auth/github/callback`. An optional top-level
   `"githubPersonalTokens": true` (Task-1566, default `false`; any value but a
   boolean refuses the file with the fixed "githubPersonalTokens must be true or
   false") lets users store a GitHub personal access token ("GitHub personal
@@ -5523,13 +5558,15 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub and
   - **Slack sign-in** (Task-1453), the same flow with its own pending table,
     cookie and codes, so an Atlassian state never completes a Slack callback or
     the other way round. `GET /api/integrations/slack` →
-    `{offered, connected, teamName?, problem?}`: `offered` is whether the config
-    names `slack.clientId` (if not, the answer is
-    `{offered: false, connected: false}` without a vault or tools call, and
-    every other Slack route is `404`); `problem` one of `vault_locked`,
-    `vault_unavailable`, `invalid` (the vault's access view did not decode),
-    `rejected` (Slack refused the vault's refresh). `teamName` is the
-    workspace's name as the vault holds it, answered only when it passes
+    `{offered, paste?, connected, teamName?, problem?}`: `offered` is whether
+    the config names `slack.clientId` or sets `slack.userTokens` (if neither,
+    the answer is `{offered: false, connected: false}` without a vault or tools
+    call, and every other Slack route is `404`); `paste: true` with
+    `slack.userTokens` ("Slack user token" below), where the status reads the
+    `slack-token` record and `rejected` is not answered; `problem` one of
+    `vault_locked`, `vault_unavailable`, `invalid` (the vault's access view did
+    not decode), `rejected` (Slack refused the vault's refresh). `teamName` is
+    the workspace's name as the vault holds it, answered only when it passes
     `isGatewayUiDisplayText` (1-256 UTF-16 units, not only whitespace, no
     control, format, surrogate, private-use or unassigned character, no line or
     paragraph separator), which the page's decoder applies again; never a token.
@@ -5554,6 +5591,29 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub and
     shows it in the Slack section (signed out, only `signed_out`, on the sign-in
     card); a connected record reads "Connected to <workspace>" or "Connected to
     your Slack workspace", and Disconnect asks first.
+  - **Slack user token** (Task-1620), only with `slack.userTokens: true`. Off,
+    `POST /api/integrations/slack/token` answers a signed-in page `404` before
+    the body is parsed or the vault is asked; on, the sign-in routes (`connect`,
+    `/auth/slack/callback`) are `404` and the status says `paste: true`.
+    `POST /api/integrations/slack/token {token}` takes exactly that one member,
+    a non-empty string of at most 300 characters
+    (`decodeGatewayUiSlackTokenSetRequest`); anything else is `400 bad_request`
+    with no call. The route judges no token's shape: it hands the token
+    unchanged, with `slack.teamId` as the workspace when set, to
+    `UserOperations.setSlackToken`, which checks it ("Pasted Slack user tokens"
+    under Credentials) in the user's Slack writer slot and answers
+    `{offered: true, paste: true, connected: true, teamName?}`, rebuilt by the
+    shared decoder. Refusals: `integration_invalid` 400 (not an `xoxp-` token,
+    or Slack named no valid identity), `integration_rejected` 422,
+    `integration_team_mismatch` 422, `integration_unreachable` 502,
+    `integration_busy` 409, `vault_locked`, `vault_unavailable`,
+    `vault_unsealed` and `integration_not_configured` 503, anything else
+    `503 unavailable`. Log lines are
+    `ui integration slack: token set ok|refused (<code>)|failed user=<id>`; no
+    token, workspace or Slack text. `POST /api/integrations/slack/clear` deletes
+    the `slack-token` record as above. The page shows a password field (never
+    filled back, emptied as it is sent), "Connected to <workspace>" with Replace
+    token and Remove (asking first), and a fixed text per refusal.
   - **GitHub sign-in** (Task-1445), the same flow with its own pending table,
     cookie and codes, so no other provider's state completes a GitHub callback
     or the other way round. `GET /api/integrations/github` →
@@ -5860,15 +5920,17 @@ The vault can run as its own process on another machine (Task-1394, M20), so the
 edge holds no refresh token. Renewal, the token files, the writer lane and the
 login runs then execute in the vault process (`gateway/vaultServer.ts`); the
 edge reaches it through `gateway/remoteVault.ts`, a `VaultPort` over
-**`gateway-vault/1.9`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and an
+**`gateway-vault/1.10`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and an
 edge whose vault lacks `integrations.connect` (1.1), Slack (1.2), GitHub (1.3)
 or Google (1.5) gets `unavailable` for it, so upgrade the vault first; for a
-vault without `github-pat` (1.4) or `forgejo` (1.6) the edge sends nothing and a
-get answers `absent`; a vault without `openai-compatible` (1.7) is sent no
-compatible request: a put or clear answers `unavailable`, and before the
-handshake a compatible get answers `unavailable`, never `absent`, so a save
-cannot replace the user's other keys; a vault before 1.9 (1.8 is reserved for
-Task-1620) is sent no `context7` or `brave` record, and a get answers `absent`.
+vault without `github-pat` (1.4), `forgejo` (1.6) or `slack-token` (1.10,
+compared numerically, so a 1.9 vault is never asked) the edge sends nothing: a
+get answers `absent`, a put or clear `unavailable`; a vault without
+`openai-compatible` (1.7) is sent no compatible request: a put or clear answers
+`unavailable`, and before the handshake a compatible get answers `unavailable`,
+never `absent`, so a save cannot replace the user's other keys; a vault before
+1.9 (1.8 was reserved for Task-1620 and is unused) is sent no `context7` or
+`brave` record, and a get answers `absent`.
 `startGateway`'s `vault` option selects it; without it the vault runs in the
 edge's process, as the server's local gateway does.
 
@@ -5894,15 +5956,16 @@ edge's process, as the server's local gateway does.
   under `integration` `atlassian` or, 1.2, `slack` or, 1.3, `github` or, 1.4,
   `github-pat` or, 1.5, `google` or, 1.6, `forgejo`, at most 16 KiB, or, 1.7,
   `openai-compatible`, at most 192 KiB (`MAX_COMPAT_CREDENTIAL`), or, 1.9,
-  `context7` or `brave`, at most 16 KiB, put, get and clear only; an API token,
-  personal access token or compatible-keys record stays opaque, an OAuth record
-  answers its access view or `rejected`; a put for `slack`, `github` or `google`
-  is refused, since only a connect writes those records, and a `github-pat`,
-  `forgejo`, `context7` or `brave` put on a vault that does not seal is
-  `vault_unsealed`), `github.token` (1.3, `{userId, owner, repo}` and nothing
-  else, answering a read installation token, `denied`, `absent`, `rejected`,
-  `locked` or `unavailable`), and `integrations.connect` (1.1, `slack` 1.2,
-  `github` 1.3, `google` 1.5:
+  `context7` or `brave`, or, 1.10, `slack-token`, at most 16 KiB, put, get and
+  clear only (1.8 was reserved and is unused); an API token, personal access
+  token, pasted Slack token or compatible-keys record stays opaque, an OAuth
+  record answers its access view or `rejected`; a put for `slack`, `github` or
+  `google` is refused, since only a connect writes those records, and a
+  `github-pat`, `forgejo`, `context7`, `brave` or `slack-token` put on a vault
+  that does not seal is `vault_unsealed`), `github.token` (1.3,
+  `{userId, owner, repo}` and nothing else, answering a read installation token,
+  `denied`, `absent`, `rejected`, `locked` or `unavailable`), and
+  `integrations.connect` (1.1, `slack` 1.2, `github` 1.3, `google` 1.5:
   `{userId, integration, code, redirectUri, site?, team?, subject?}`, the code
   at most 8,192 characters, the redirect at most 2,048 and an `https:` URL,
   `site` only with `atlassian`, `team` (a Slack team id) only with `slack` and

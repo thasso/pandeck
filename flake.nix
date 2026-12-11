@@ -605,6 +605,7 @@
               oidc.clientSecretFile = "/run/secrets/oidc";
               allow.emails = [ "user@example.invalid" ];
               githubPersonalTokens = true;
+              slackUserTokens = true;
               atlassian.site = "example.atlassian.net";
             };
             google = {
@@ -880,6 +881,8 @@
               vaultBase = baseOf vault.serviceConfig.ExecStartPre;
               noGoogle = withOwn { google = { clientId = null; clientSecretFile = null; }; };
               noGoogleUnits = noGoogle.config.systemd.services;
+              # The Slack paste switch off (the default): no `slack` key.
+              noSlackPaste = withOwn { ui.slackUserTokens = false; };
               holdsSecret = value:
                 if builtins.isAttrs value then
                   lib.any (name: name == "clientSecret" || holdsSecret value.${name})
@@ -950,10 +953,12 @@
               githubPersonalTokens = true;
               context7 = false;
               braveSearch = false;
+              slack = { userTokens = true; };
               atlassian = { site = "example.atlassian.net"; emailFromSignIn = false; };
               google = { clientId = "google-id"; };
             };
             assert !(holdsSecret uiBase);
+            assert !((baseOf noSlackPaste.config.systemd.services.pandeck-gateway-edge.serviceConfig.ExecStartPre) ? slack);
             assert vaultBase == { google = { clientId = "google-id"; }; };
             # Without Google: no vault client file, credential or page section.
             assert !(refusesOwnGateway noGoogle);
@@ -1558,6 +1563,8 @@
             oidc = { inherit (og.ui.oidc) issuer clientId; };
             allow = { inherit (og.ui.allow) emails emailDomains claims; };
             inherit (og.ui) githubPersonalTokens context7 braveSearch;
+          } // lib.optionalAttrs og.ui.slackUserTokens {
+            slack = { userTokens = true; };
           } // lib.optionalAttrs (og.ui.atlassian != null) {
             atlassian = { inherit (og.ui.atlassian) emailFromSignIn; }
               // lib.optionalAttrs (og.ui.atlassian.site != null) { inherit (og.ui.atlassian) site; };
@@ -2329,6 +2336,11 @@ EOF
                   type = lib.types.bool;
                   default = false;
                   description = "Offer the page's Brave Search API key card and forward clients' web searches with the stored key.";
+                };
+                slackUserTokens = lib.mkOption {
+                  type = lib.types.bool;
+                  default = false;
+                  description = "Offer the page's Slack user token form (no Slack OAuth client; the pasted token is not rotated).";
                 };
                 atlassian = lib.mkOption {
                   type = lib.types.nullOr (lib.types.submodule {

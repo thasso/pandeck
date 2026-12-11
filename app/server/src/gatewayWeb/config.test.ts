@@ -331,6 +331,53 @@ test("slack.teamId: a Slack team id is kept; anything else refuses naming the fi
   }
 });
 
+test("slack.userTokens: off unless exactly true; exclusive with slack.clientId; refusals echo no value (Task-1620)", () => {
+  const { clientId, clientSecret } = FAKE_SLACK_CLIENT;
+  const load = (slack: unknown) =>
+    loadGatewayWebConfig(fixture((c) => (c.slack = slack)).file).slack;
+  assert.equal(load({})?.userTokens, undefined);
+  assert.equal(load({ userTokens: false })?.userTokens, undefined);
+  assert.deepEqual(load({ userTokens: true, teamId: "T0123ABC" }), {
+    teamId: "T0123ABC",
+    userScopes: R6_SLACK_SCOPES,
+    userTokens: true,
+  });
+  // Off beside the OAuth client: the sign-in as before.
+  assert.deepEqual(load({ clientId, userTokens: false }), {
+    clientId,
+    userScopes: R6_SLACK_SCOPES,
+  });
+  for (const value of [
+    "yes",
+    "true",
+    1,
+    null,
+    {},
+    [true],
+    FAKE_MISPLACED_VALUE,
+  ]) {
+    const message = refusal(
+      fixture((c) => (c.slack = { userTokens: value })).file,
+    );
+    assert.equal(
+      message,
+      "gateway UI config: slack.userTokens must be true or false",
+    );
+  }
+  for (const slack of [
+    { userTokens: true, clientId },
+    { userTokens: true, clientId, clientSecret },
+  ]) {
+    const message = refusal(fixture((c) => (c.slack = slack)).file);
+    assert.equal(
+      message,
+      "gateway UI config: slack.userTokens and slack.clientId exclude each other: one Slack mode per deployment",
+    );
+    assert.ok(!message.includes(clientId), message);
+    assert.ok(!message.includes(clientSecret), message);
+  }
+});
+
 test("atlassian.scopes: absent gives the default list; a list keeps case, drops duplicates and always ends with offline_access", () => {
   const scopes = (value: unknown) =>
     loadGatewayWebConfig(

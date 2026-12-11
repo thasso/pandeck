@@ -218,6 +218,46 @@ test("a dev callback's ?slack= code replays a failure; GATEWAY_DEV_NO_SLACK hide
   ).toMatchObject({ status: 404 });
 });
 
+test("GATEWAY_DEV_SLACK_PASTE shows the paste form: a user token's shape connects, nothing else does, and no sign-in starts (Task-1620)", async () => {
+  vi.stubEnv("GATEWAY_DEV_NO_SLACK", "");
+  vi.stubEnv("GATEWAY_DEV_SLACK_PASTE", "");
+  const off = devServer().handler;
+  expect(
+    await request(off, "POST", "/api/integrations/slack/token", {
+      token: "xoxp-t1620-dev-0001",
+    }),
+  ).toMatchObject({ status: 404 });
+
+  vi.stubEnv("GATEWAY_DEV_SLACK_PASTE", "1");
+  const { handler } = devServer();
+  const before = await request(handler, "GET", "/api/integrations/slack");
+  expect(decodeGatewayUiSlack(before.body)).toEqual({
+    offered: true,
+    paste: true,
+    connected: false,
+  });
+  expect(
+    await request(handler, "POST", "/api/integrations/slack/connect"),
+  ).toMatchObject({ status: 404 });
+  for (const token of ["xoxb-fake-t1620-bot-0001", 7, undefined])
+    expect(
+      await request(handler, "POST", "/api/integrations/slack/token", {
+        token,
+      }),
+    ).toMatchObject({ status: 400, body: { error: "integration_invalid" } });
+  const set = await request(handler, "POST", "/api/integrations/slack/token", {
+    token: "xoxp-t1620-dev-0001",
+  });
+  expect(set.status).toBe(200);
+  expect(decodeGatewayUiSlack(set.body)).toEqual({
+    offered: true,
+    paste: true,
+    connected: true,
+    teamName: "Dev workspace",
+  });
+  expect(JSON.stringify(set.body)).not.toContain("xoxp-");
+});
+
 test("Connect GitHub on the dev page ends on the GitHub dev callback, connected, and checks", async () => {
   vi.stubEnv("GATEWAY_DEV_NO_GITHUB", "");
   const { handler } = devServer();

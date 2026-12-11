@@ -29,6 +29,7 @@ import {
   clearGithubPat,
   clearGoogle,
   clearSlack,
+  setSlackToken,
   createEnrollmentCode,
   decideEnrollment,
   fetchAccounts,
@@ -285,6 +286,11 @@ export function GatewayApp({
     await clearSlack();
     reloadSlack();
   }, [reloadSlack]);
+  /** A pasted token, then the status again, whether or not it was kept. */
+  const saveSlackToken = useCallback(
+    (token: string) => setSlackToken(token).finally(reloadSlack),
+    [reloadSlack],
+  );
   /**
    * The last Check's answer (F002). The plain status reloaded beside it never
    * asks GitHub and cannot know a rejection, so the row adds the Check's
@@ -454,6 +460,7 @@ export function GatewayApp({
           status: slack,
           clear: removeSlack,
           connect: startSlackConnect,
+          save: saveSlackToken,
           callback: slackConnectCode,
         }}
         github={{

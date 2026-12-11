@@ -228,6 +228,8 @@ async function startUi() {
       slackStatus: () => Promise.resolve({ connected: false }),
       connectSlack: () =>
         Promise.reject(new IntegrationsRefusal("tools_unavailable")),
+      setSlackToken: () =>
+        Promise.reject(new IntegrationsRefusal("tools_unavailable")),
       clearSlack: () =>
         Promise.reject(new IntegrationsRefusal("tools_unavailable")),
       githubStatus: () => Promise.resolve({ connected: false }),

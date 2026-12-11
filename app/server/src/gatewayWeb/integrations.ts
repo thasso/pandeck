@@ -3,16 +3,15 @@
  * defined here as `accounts.ts` defines accounts: the edge's composition
  * adapts its user-scoped operations (`gateway/userOperations.ts`) to it. The
  * Atlassian credential, the Slack record "Sign in with Slack" makes
- * (Task-1453), the GitHub record "Connect GitHub" makes with its
+ * (Task-1453) or the Slack user token the user pastes (Task-1620), the GitHub record "Connect GitHub" makes with its
  * repository check (Task-1445), the user's GitHub personal access token
  * (Task-1566), the Google record "Connect Google" makes (Task-1573), and
  * the user's Forgejo access token for the configured instance (Task-1607),
  * and the user's Context7 and Brave Search API keys (Task-1609).
  *
  * The user always comes from the session. The API token and the personal
- * access tokens are write-only: they reach `set`, `setGithubPat` and
- * `setForgejo` and
- * nothing answers them; an authorization code reaches only
+ * access tokens are write-only: they reach `set`, `setGithubPat`,
+ * `setForgejo` and `setSlackToken` and nothing answers them; an authorization code reaches only
  * `connect`, `connectSlack`, `connectGithub` or `connectGoogle`; the check answers a token's
  * expiry, never the token. A refusal is an `IntegrationsRefusal` with a
  * fixed code; anything else thrown means the gateway is unavailable.
@@ -109,6 +108,18 @@ export interface GatewayWebIntegrations {
     userId: string,
     request: { code: string; redirectUri: string; team?: string },
   ): Promise<void>;
+  /**
+   * Only where the page config's `slack.userTokens` is on (Task-1620):
+   * checks the pasted token's shape and, with Slack's `auth.test`, its
+   * owner and workspace against `team` (the deployment's), then stores it;
+   * refused `integration_invalid` for a token of another kind than `xoxp-`
+   * and `integration_team_mismatch` for another workspace. Never answers
+   * the token.
+   */
+  setSlackToken(
+    userId: string,
+    request: { token: string; team?: string },
+  ): Promise<Omit<GatewayUiSlack, "offered">>;
   clearSlack(userId: string): Promise<void>;
   /**
    * The user's GitHub record: whether it is stored and its GitHub login as

@@ -311,6 +311,15 @@ export interface ClientListenerOptions {
    */
   githubPersonalTokens?: boolean;
   /**
+   * The page config's `slack.userTokens` switch (Task-1620), read once at
+   * edge start: on, the user's Slack credential is the token they pasted on
+   * the page, the `slack-token` record, for the page (`userOperations.ts`)
+   * and every Slack tool on `tools.call` and `/mcp`; no `slack` OAuth record
+   * is read (ruling OD2: no fallback). Off (the default), no `slack-token`
+   * record is read, written or used.
+   */
+  slackUserTokens?: boolean;
+  /**
    * The page config's Forgejo instance (Task-1607), read once at edge start:
    * the only place `forgejo.api` sends a user's Forgejo token. Absent, it
    * answers `forgejo_not_configured`.
@@ -819,11 +828,13 @@ export async function startClientListener(
     context7: options.keyedServices?.context7 === true,
     brave: options.keyedServices?.brave === true,
   };
+  const slackUserTokens = options.slackUserTokens === true;
   const userOperations = createUserOperations({
     vault: deps.vault,
     atlassianSignIn: options.atlassianSignIn === true,
     githubPersonalTokens,
     githubEndpoint: deps.githubApiEndpoint,
+    slackUserTokens,
     forgejoBaseUrl: options.forgejoBaseUrl,
     forgejoEndpoint: deps.forgejoApiEndpoint,
     keyedServices,
@@ -888,7 +899,11 @@ export async function startClientListener(
   const uploadScope = (uploads: UploadScope | undefined): UploadScope =>
     uploads ?? integrationFailure("tools_unavailable");
 
-  /** The user's integration credential, read from the vault on every call. */
+  /**
+   * The user's integration credential, read from the vault on every call.
+   * Slack's is the pasted token's `slack-token` record with the switch on
+   * (Task-1620), else the `slack` OAuth record; never both.
+   */
   const vaultCredential =
     (client: GatewayClient) =>
     (
@@ -896,7 +911,13 @@ export async function startClientListener(
       signal: AbortSignal,
     ): Promise<CredentialOutcome> =>
       deps.vault
-        .integrationGet(client.userId, integration, { signal })
+        .integrationGet(
+          client.userId,
+          integration === "slack" && slackUserTokens
+            ? "slack-token"
+            : integration,
+          { signal },
+        )
         .catch(() => ({ ok: false, unavailable: true }));
   /**
    * A tool caller's credential reads: the user's integration credential,

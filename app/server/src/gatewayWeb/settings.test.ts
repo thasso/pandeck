@@ -211,6 +211,7 @@ function fakeSettings() {
     },
     slackStatus: async () => ({ connected: false }),
     connectSlack: async () => {},
+    setSlackToken: () => Promise.reject(new Error("unused")),
     clearSlack: async () => {},
     githubStatus: async () => ({ connected: false }),
     connectGithub: async () => {},

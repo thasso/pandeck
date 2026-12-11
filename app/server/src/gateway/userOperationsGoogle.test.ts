@@ -125,6 +125,7 @@ function operations(vault: UserOpsVault, users = stubUsers()): UserOperations {
     compat: createCompatUpstream(),
     atlassianSignIn: false,
     githubPersonalTokens: false,
+    slackUserTokens: false,
     // Google's operations need no edge tools.
     integrations: () => undefined,
     checkSignal: () => new AbortController().signal,
