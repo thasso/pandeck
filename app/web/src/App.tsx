@@ -100,6 +100,7 @@ import {
   type UIState,
 } from "./hooks/useAssistant.ts";
 import { useMemory } from "./hooks/useMemory.ts";
+import { usePageVisible } from "./hooks/usePageVisible.ts";
 import { useSessionReadDwell } from "./hooks/useSessionReadDwell.ts";
 import {
   useBackgroundStopPending,
@@ -1470,6 +1471,11 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   );
   const headerUsageVisible =
     !mobileLayout && prefs.headerUsage && headerUsageAccounts.length > 0;
+  // The host metrics hold a topic that keeps the server sampling, so they let
+  // go while the tab is hidden (`docs/host-metrics.md`).
+  const pageVisible = usePageVisible();
+  const headerHostMetricsVisible =
+    !mobileLayout && prefs.headerHostMetrics && pageVisible;
   const headerUsage = useMemo(
     () =>
       headerUsageVisible
@@ -1490,6 +1496,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         // The workflow start sheet meters accounts and offers Project branches.
         workflowStartOpen: workflowStartTaskId !== null,
         headerUsageVisible,
+        headerHostMetricsVisible,
         projectSelected: route.name === "projects" && Boolean(route.id),
         initiativeTaskSelected:
           route.name === "initiatives" &&
@@ -1573,6 +1580,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       newSessionSchedulesListed,
       scheduleChangeCardVisible,
       headerUsageVisible,
+      headerHostMetricsVisible,
     ],
   );
   useEffect(() => {
@@ -7779,6 +7787,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                         gatewayStatus={state.gatewayStatus}
                         onNavigate={navigate}
                         usage={headerUsage}
+                        hostMetrics={headerHostMetricsVisible}
                       />
                     )
                   }

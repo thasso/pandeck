@@ -1512,6 +1512,12 @@ function AppearanceSection({
           label="Show usage in the header"
           description="Small meters for each subscription account's 5-hour and weekly usage in the desktop header. Hover one for details; click to open Usage."
         />
+        <PreferenceToggle
+          checked={prefs.headerHostMetrics}
+          onChange={(checked) => onUpdate({ headerHostMetrics: checked })}
+          label="Show server load in the header"
+          description="CPU, memory, network and disk of the machine Pandeck runs on, in the desktop header. Hover for exact values and the last few minutes."
+        />
       </SettingsCard>
 
       <SettingsCard className="mt-5">

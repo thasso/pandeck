@@ -20,6 +20,7 @@ import type { AppReloadState } from "../lib/appStatus.ts";
 import { usesOverlayTitlebar } from "../lib/nativeShell.ts";
 import { AppHeaderBar } from "./AppHeaderBar.tsx";
 import { AppStatus } from "./AppStatus.tsx";
+import { HeaderHostMetrics } from "./HeaderHostMetrics.tsx";
 import {
   HeaderUsageMeters,
   type HeaderUsageAccount,
@@ -55,8 +56,11 @@ import { IconButton } from "./common/IconButton.tsx";
  * Subscription usage meters sit between the status slot and the theme switch
  * (`HeaderUsageMeters`): app-wide like everything else here, and quiet enough
  * to stay on screen — they never add height and fold to rings when narrow.
+ * The server's host metrics follow them (`HeaderHostMetrics`) in the same
+ * language: the load of the machine Pandeck runs on, which in the desktop app
+ * may be a remote box.
  * @related AppHeaderBar, Sidebar, shell/PrimaryNav, lib/nativeShell,
- * HeaderUsageMeters.
+ * HeaderUsageMeters, HeaderHostMetrics.
  */
 interface Props {
   prefs: Prefs;
@@ -86,6 +90,8 @@ interface Props {
         indicators: readonly UsageIndicator[] | null;
       }
     | undefined;
+  /** Draw the server's host metrics; the caller holds their topic meanwhile. */
+  hostMetrics?: boolean;
 }
 
 /** Shared shape of every header action: a muted icon button. */
@@ -103,6 +109,7 @@ export function Topbar({
   gatewayStatus,
   onNavigate,
   usage,
+  hostMetrics = false,
 }: Props) {
   const dragRegion = usesOverlayTitlebar();
   // Read through an external store rather than state: the position changes from
@@ -185,6 +192,7 @@ export function Topbar({
           className="min-w-0 flex-1 self-stretch"
         />
       )}
+      {hostMetrics ? <HeaderHostMetrics /> : null}
 
       <IconButton
         label="Toggle theme"

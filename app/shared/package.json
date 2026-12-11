@@ -30,7 +30,8 @@
     "./sessionTreeWorktrees": "./sessionTreeWorktrees.ts",
     "./gatewayUi": "./gatewayUi.ts",
     "./jiraMutation": "./jiraMutation.ts",
-    "./confluenceMutation": "./confluenceMutation.ts"
+    "./confluenceMutation": "./confluenceMutation.ts",
+    "./hostMetrics": "./hostMetrics.ts"
   },
   "types": "./protocol.ts",
   "scripts": {

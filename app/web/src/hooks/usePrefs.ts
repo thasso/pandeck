@@ -142,6 +142,12 @@ export interface Prefs {
    * keeps the `usage` topic on every route, but only ambiently (`docs/usage.md`).
    */
   headerUsage: boolean;
+  /**
+   * Draw the server machine's CPU/memory/network/disk meters in the desktop
+   * header. While shown (and the tab visible) it holds the `hostMetrics`
+   * topic, which keeps the server's sampler running (`docs/host-metrics.md`).
+   */
+  headerHostMetrics: boolean;
   /** Backlog status filter: the statuses shown. Empty or all-three = no filter. */
   backlogStatusFilter: TaskStatus[];
   /** Which Backlog view is on screen: the hand-arranged tree, or when-grouped Focus. */
@@ -244,6 +250,7 @@ const defaults: Prefs = {
   animateRightDrawer: true,
   animateListChanges: true,
   headerUsage: true,
+  headerHostMetrics: true,
   backlogStatusFilter: ["todo", "doing", "done"],
   backlogView: "backlog",
   backlogViewMode: "normal",

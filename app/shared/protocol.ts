@@ -28,6 +28,7 @@ import type { AgentStopReason, AgentUsage } from "./session/content.ts";
 import type { PromptOrigin } from "./session/origin.ts";
 import type { PromptDelivery, SessionEntryOrigin } from "./session/entries.ts";
 import type { PaObjectLinkResolution } from "./objectLinks.ts";
+import type { HostMetricsHost, HostMetricsSample } from "./hostMetrics.ts";
 import type { UsageIndicator } from "./usage.ts";
 import type { ConfluencePageMutationItemDisplay } from "./confluenceMutation.ts";
 import type { JiraIssueMutationItemDisplay } from "./jiraMutation.ts";
@@ -7071,7 +7072,13 @@ export type BroadcastTopic =
   /** The user-owned agent definitions library, rescanned on every subscribe. */
   | "agents"
   /** Live Schedule summaries (`docs/schedules.md`); history is a separate read. */
-  | "schedules";
+  | "schedules"
+  /**
+   * Live CPU/memory/network/disk samples of the server's machine
+   * (`docs/host-metrics.md`). The sampler runs only while a connection holds
+   * this topic.
+   */
+  | "hostMetrics";
 
 export const BROADCAST_TOPICS: readonly BroadcastTopic[] = [
   "sessions",
@@ -7085,6 +7092,7 @@ export const BROADCAST_TOPICS: readonly BroadcastTopic[] = [
   "skills",
   "agents",
   "schedules",
+  "hostMetrics",
 ];
 
 /**
@@ -9380,6 +9388,20 @@ export type ServerMessage =
    * cache changes, so no surface polls for it.
    */
   | { type: "usageIndicators"; indicators: UsageIndicator[] }
+  /**
+   * The `hostMetrics` subscribe answer: the server's machine and its retained
+   * sample history, oldest first (`docs/host-metrics.md`). `supported: false`
+   * means the platform has no sampler and no sample will follow.
+   */
+  | {
+      type: "hostMetricsSnapshot";
+      host: HostMetricsHost;
+      supported: boolean;
+      intervalMs: number;
+      samples: HostMetricsSample[];
+    }
+  /** One new `hostMetrics` sample, broadcast to every holder of the topic. */
+  | { type: "hostMetricsSample"; sample: HostMetricsSample }
   /** The project assignment landed; the rows themselves arrive as `stateEvents`. */
   | { type: "taskProjectsAssigned" }
   | {

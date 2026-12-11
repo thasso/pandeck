@@ -1,0 +1,229 @@
+import { describe, expect, it } from "vitest";
+import { createDarwinSource, type DarwinIo } from "./darwinSource.ts";
+import { createLinuxSource, type LinuxIo } from "./linuxSource.ts";
+
+const NET_HEADER = `Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+`;
+const netDev = (rx: number, tx: number) =>
+  `${NET_HEADER}    lo: 999 1 0 0 0 0 0 0 999 1 0 0 0 0 0 0\n  eth0: ${rx} 1 0 0 0 0 0 0 ${tx} 1 0 0 0 0 0 0\n`;
+const diskstats = (ticks: number) =>
+  ` 254       0 dm-0 1 0 1 1 1 0 1 1 0 ${ticks} 1 0 0 0 0 0 0\n`;
+const procStat = (busy: number, idle: number) =>
+  `cpu  ${busy} 0 0 ${idle} 0 0 0 0 0 0\n`;
+const MEMINFO = `MemTotal:       16000000 kB
+MemAvailable:    4000000 kB
+SwapTotal:       2000000 kB
+SwapFree:        1500000 kB
+`;
+const ROOT_FS = { bsize: 4096, blocks: 1000, bfree: 300, bavail: 250 };
+
+/** Each path answers its queue in order, repeating the last entry. */
+function linuxIo(files: Record<string, string[]>): LinuxIo {
+  const queues = new Map(
+    Object.entries(files).map(([path, list]) => [path, [...list]]),
+  );
+  return {
+    async readText(path) {
+      const queue = queues.get(path);
+      if (!queue) throw new Error(`ENOENT: ${path}`);
+      return queue.length > 1 ? queue.shift()! : queue[0]!;
+    },
+    statfs: async () => ROOT_FS,
+    deviceOf: async () => 0xfe00n,
+  };
+}
+
+describe("createLinuxSource", () => {
+  it("reports rates from the second sample on, and memory and disk at once", async () => {
+    const source = await createLinuxSource(
+      linuxIo({
+        "/proc/stat": [procStat(100, 900), procStat(400, 1600)],
+        "/proc/meminfo": [MEMINFO],
+        "/proc/net/dev": [netDev(1_000, 500), netDev(31_000, 3_500)],
+        "/proc/diskstats": [diskstats(10_000), diskstats(10_750)],
+        "/etc/os-release": ['PRETTY_NAME="Ubuntu 24.04.1 LTS"\n'],
+      }),
+    );
+    expect(source.host.platform).toBe("linux");
+    expect(source.host.osLabel).toMatch(/^Ubuntu 24\.04\.1 LTS · Linux /);
+    expect(source.host.container).toBe(false);
+
+    const first = await source.sample(10_000);
+    // No previous counters: never a fake 0.
+    expect(first.cpu).toBeNull();
+    expect(first.net).toBeNull();
+    expect(first.disk?.busyPct).toBeNull();
+    expect(first.mem).toEqual({
+      usedBytes: 12_000_000 * 1024,
+      totalBytes: 16_000_000 * 1024,
+      swapUsedBytes: 500_000 * 1024,
+      swapTotalBytes: 2_000_000 * 1024,
+      pressure: null,
+    });
+
+    const second = await source.sample(13_000);
+    expect(second.cpu?.pct).toBeCloseTo(30);
+    expect(second.net).toEqual({ rxBytesPerSec: 10_000, txBytesPerSec: 1_000 });
+    expect(second.disk).toEqual({
+      path: "/",
+      usedBytes: 700 * 4096,
+      totalBytes: 1000 * 4096,
+      pct: (700 / 950) * 100,
+      busyPct: 25,
+    });
+  });
+
+  it("forgets its counters on reset", async () => {
+    const source = await createLinuxSource(
+      linuxIo({
+        "/proc/stat": [procStat(100, 900), procStat(400, 1600)],
+        "/proc/meminfo": [MEMINFO],
+        "/proc/net/dev": [netDev(1, 1)],
+        "/proc/diskstats": [diskstats(1)],
+      }),
+    );
+    await source.sample(0);
+    source.reset();
+    expect((await source.sample(3_000)).cpu).toBeNull();
+  });
+
+  it("hides only the metric whose file fails", async () => {
+    const source = await createLinuxSource(
+      linuxIo({
+        "/proc/stat": [procStat(100, 900), procStat(400, 1600)],
+        "/proc/meminfo": [MEMINFO],
+      }),
+    );
+    await source.sample(0);
+    const sample = await source.sample(3_000);
+    expect(sample.cpu?.pct).toBeCloseTo(30);
+    expect(sample.mem).not.toBeNull();
+    expect(sample.net).toBeNull();
+    expect(sample.disk?.busyPct).toBeNull();
+    expect(sample.disk?.pct).toBeCloseTo((700 / 950) * 100);
+  });
+
+  it("reports a limited container's own CPU and memory", async () => {
+    const source = await createLinuxSource(
+      linuxIo({
+        "/sys/fs/cgroup/cpu.max": ["200000 100000\n"],
+        "/sys/fs/cgroup/memory.max": ["4294967296\n"],
+        "/sys/fs/cgroup/cpu.stat": [
+          "usage_usec 1000000\n",
+          "usage_usec 4000000\n",
+        ],
+        "/sys/fs/cgroup/memory.current": ["2147483648\n"],
+        "/sys/fs/cgroup/memory.stat": ["inactive_file 1073741824\n"],
+        "/proc/meminfo": [MEMINFO],
+      }),
+    );
+    expect(source.host.container).toBe(true);
+    await source.sample(0);
+    const sample = await source.sample(3_000);
+    // 3 s of CPU over 3 s on a 2-core quota.
+    expect(sample.cpu).toMatchObject({ pct: 50, cores: 2 });
+    expect(sample.mem).toEqual({
+      usedBytes: 1073741824,
+      totalBytes: 4294967296,
+      swapUsedBytes: null,
+      swapTotalBytes: null,
+      pressure: null,
+    });
+  });
+});
+
+const VM_STAT = `Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                3604.
+Pages active:                            415134.
+Pages inactive:                          410870.
+Pages wired down:                        188717.
+Pages purgeable:                          11429.
+File-backed pages:                       318125.
+Anonymous pages:                         510829.
+Pages occupied by compressor:            293424.
+`;
+const netstat = (rx: number, tx: number) =>
+  `Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll
+lo0        16384 <Link#1>                        2148325     0  714542245  2148325     0  714542245     0
+en0        1500  <Link#11>   3c:a6:f6:11:22:33  41925066     0 ${rx} 13719232     0 ${tx}     0
+`;
+const core = (user: number, idle: number) => ({
+  model: "Apple M3",
+  speed: 0,
+  times: { user, nice: 0, sys: 0, idle, irq: 0 },
+});
+
+describe("createDarwinSource", () => {
+  it("samples with vm_stat, sysctl and netstat, never os.freemem", async () => {
+    const calls: string[] = [];
+    const cpuReadings = [
+      [core(100, 900), core(100, 900)],
+      [core(250, 1050), core(250, 1050)],
+    ];
+    const netReadings = [netstat(1_000, 2_000), netstat(7_000, 2_600)];
+    const io: DarwinIo = {
+      async run(file, args) {
+        calls.push([file, ...args].join(" "));
+        if (file === "/usr/bin/vm_stat") return VM_STAT;
+        if (file === "/usr/sbin/sysctl")
+          return "2\ntotal = 2048.00M  used = 1024.00M  free = 1024.00M  (encrypted)\n";
+        if (file === "/usr/sbin/netstat") return netReadings.shift()!;
+        throw new Error(`unexpected ${file}`);
+      },
+      statfs: async (path) => {
+        expect(path).toBe("/System/Volumes/Data");
+        return { bsize: 4096, blocks: 1000, bfree: 500, bavail: 500 };
+      },
+      cpus: () => cpuReadings.shift()!,
+      totalmem: () => 32 * 1024 ** 3,
+    };
+    const source = createDarwinSource(io);
+    expect(source.host.platform).toBe("darwin");
+
+    const first = await source.sample(0);
+    expect(first.cpu).toBeNull();
+    expect(first.net).toBeNull();
+    const second = await source.sample(3_000);
+
+    expect(second.cpu).toMatchObject({ pct: 50, cores: 2 });
+    expect(second.mem).toEqual({
+      usedBytes: (510829 - 11429 + 188717 + 293424) * 16384,
+      totalBytes: 32 * 1024 ** 3,
+      swapUsedBytes: 1024 ** 3,
+      swapTotalBytes: 2 * 1024 ** 3,
+      pressure: "warn",
+    });
+    expect(second.net).toEqual({ rxBytesPerSec: 2_000, txBytesPerSec: 200 });
+    expect(second.disk).toMatchObject({
+      path: "/System/Volumes/Data",
+      pct: 50,
+      busyPct: null,
+    });
+    expect(calls).toContain(
+      "/usr/sbin/sysctl -n kern.memorystatus_vm_pressure_level vm.swapusage",
+    );
+    expect(calls).toContain("/usr/sbin/netstat -ibn");
+  });
+
+  it("keeps memory without the sysctl extras", async () => {
+    const io: DarwinIo = {
+      async run(file) {
+        if (file === "/usr/bin/vm_stat") return VM_STAT;
+        throw new Error("sysctl: unknown oid");
+      },
+      statfs: async () => {
+        throw new Error("ENOENT");
+      },
+      cpus: () => [core(1, 1)],
+      totalmem: () => 32 * 1024 ** 3,
+    };
+    const sample = await createDarwinSource(io).sample(0);
+    expect(sample.mem).toMatchObject({
+      swapUsedBytes: null,
+      pressure: null,
+    });
+    expect(sample.net).toBeNull();
+    expect(sample.disk).toBeNull();
+  });
+});

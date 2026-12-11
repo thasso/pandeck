@@ -421,6 +421,25 @@ describe("topicsForSurface", () => {
     ).not.toContain("usage");
   });
 
+  it("only the visible header widget holds hostMetrics, which keeps the server sampling", () => {
+    const surface = {
+      sidebarVisible: false,
+      sidebarSection: "sessions",
+      routeName: "session",
+    } as const;
+    expect(
+      domainTopics({ ...surface, headerHostMetricsVisible: true }),
+    ).toContain("hostMetrics");
+    expect(domainTopics(surface)).not.toContain("hostMetrics");
+    expect(
+      domainTopics({
+        ...surface,
+        routeName: "usage",
+        headerUsageVisible: true,
+      }),
+    ).not.toContain("hostMetrics");
+  });
+
   it("the header's meters hold usage on any route, without counting as metering", () => {
     const surface = {
       sidebarVisible: false,

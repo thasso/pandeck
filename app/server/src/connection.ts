@@ -176,6 +176,10 @@ import {
 } from "./sessionAccount.ts";
 import { revalidateUsage, usageIndicators } from "./usageCache.ts";
 import {
+  subscribeHostMetrics,
+  unsubscribeHostMetrics,
+} from "./hostMetrics/index.ts";
+import {
   broadcastWorkflowRuns,
   workflowRunCardFor,
   workflowRunListMessage,
@@ -1191,6 +1195,7 @@ export class Connection implements Viewer {
         return this.onStopAllBackgroundWork(msg.ownerSessionId, msg.requestId);
       case "unsubscribe": {
         for (const topic of msg.topics) this.topics.delete(topic);
+        if (msg.topics.includes("hostMetrics")) unsubscribeHostMetrics(this);
         return;
       }
       case "refreshUsage":
@@ -1881,7 +1886,18 @@ export class Connection implements Viewer {
         this.send({ type: "usageIndicators", indicators: usageIndicators() });
         revalidateUsage({ ambient: true });
       }
+      if (topic === "hostMetrics") void this.onSubscribeHostMetrics();
     }
+  }
+
+  /**
+   * Holding `hostMetrics` keeps the server's sampler running; the answer is
+   * the host and the retained history, then each sample arrives as a topic
+   * broadcast. A release before the answer lands drops the answer.
+   */
+  private async onSubscribeHostMetrics(): Promise<void> {
+    const snapshot = await subscribeHostMetrics(this);
+    if (!this.disposed && this.topics.has("hostMetrics")) this.send(snapshot);
   }
 
   private onListTasks(request: TaskListRequest): void {
@@ -6120,6 +6136,7 @@ export class Connection implements Viewer {
     this.permanentAssistantOff?.();
     this.permanentAssistantOff = undefined;
     hub.unregister(this);
+    unsubscribeHostMetrics(this);
     this.leaveSessionView();
     // Release this connection's worktree watch refcounts.
     for (const worktreeId of this.watchedWorktrees)

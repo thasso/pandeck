@@ -374,6 +374,7 @@ export const shellPrefs: Prefs = {
   animateRightDrawer: false,
   animateListChanges: false,
   headerUsage: true,
+  headerHostMetrics: true,
   backlogStatusFilter: ["todo", "doing", "done"],
   backlogView: "backlog",
   backlogViewMode: "normal",

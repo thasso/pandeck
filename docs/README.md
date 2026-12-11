@@ -210,6 +210,9 @@ only binding rules; everything else lives here.
   (ownership, persistence, TTL/refresh triggers, concurrency and backoff), the
   `usage` broadcast topic and its narrow `UsageIndicator` payload, and what each
   card state means.
+- `host-metrics.md` — the header's server load meters: the `hostMetrics` topic,
+  the sampler that runs only while a connection holds it, the Linux and macOS
+  sources and what each reads, and what the bars and tooltip show.
 - `notifications.md` — the three delivery routes for one alert (Declarative Web
   Push, APNs, the live socket), which runtime acts on the socket copy and why
   exactly one may, the shared `paTarget`/`navigatePath` tap contract, and the

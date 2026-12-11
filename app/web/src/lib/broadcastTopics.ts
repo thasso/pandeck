@@ -36,6 +36,11 @@ export interface TopicSurface {
    * wants the full refresh rule is on screen too (`docs/usage.md`).
    */
   headerUsageVisible?: boolean;
+  /**
+   * The desktop header draws the server's host metrics in a visible tab.
+   * Holding `hostMetrics` is what keeps the server's sampler running.
+   */
+  headerHostMetricsVisible?: boolean;
   /** The Projects route has a selected document (the index does not). */
   projectSelected?: boolean;
   /**
@@ -123,6 +128,7 @@ export function topicsForSurface({
   sessionsQuickStartVisible = false,
   workflowStartOpen = false,
   headerUsageVisible = false,
+  headerHostMetricsVisible = false,
   projectSelected = false,
   initiativeTaskSelected = false,
   sessionInspectorVisible = false,
@@ -242,6 +248,9 @@ export function topicsForSurface({
     })
   )
     topics.add("usage");
+  // Live samples, held only by the header widget while a tab shows it: the
+  // server samples for as long as any connection holds this.
+  if (headerHostMetricsVisible) topics.add("hostMetrics");
   // The background registry is held by its OWN route, by the one inspector
   // section that renders rows, and by the composer's ledge while it is OPEN —
   // never by the session list, which carries its own per-session

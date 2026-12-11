@@ -236,6 +236,7 @@ export const settingsPrefs: Prefs = {
   animateRightDrawer: true,
   animateListChanges: true,
   headerUsage: true,
+  headerHostMetrics: true,
   backlogStatusFilter: ["todo", "doing", "done"],
   backlogView: "backlog",
   backlogViewMode: "normal",

@@ -194,6 +194,10 @@ import { sessionIdFromPathname } from "../lib/sessionRoutes.ts";
 import { recordWebBuild } from "../lib/webBuild.ts";
 import { nativeNotify } from "../lib/nativeShell.ts";
 import { shouldRaiseAppNotification } from "../lib/apnsPush.ts";
+import {
+  applyHostMetricsSample,
+  applyHostMetricsSnapshot,
+} from "../lib/hostMetricsStore.ts";
 import { perfStatsEnabled, recordSessionLoadMark } from "../lib/perfStats.ts";
 import {
   cacheRecordForSnapshot,
@@ -8443,6 +8447,17 @@ export function useAssistant({
             // browser and the shell answer a click identically.
             incoming.navigatePath,
           );
+        return;
+      }
+      // Live telemetry, not state: a sample every few seconds would redraw
+      // the whole app through the reducer, so it goes to the one widget's
+      // store instead (`lib/hostMetricsStore.ts`).
+      if (incoming.type === "hostMetricsSnapshot") {
+        applyHostMetricsSnapshot(incoming, Date.now());
+        return;
+      }
+      if (incoming.type === "hostMetricsSample") {
+        applyHostMetricsSample(incoming.sample, Date.now());
         return;
       }
       let msg = incoming;
