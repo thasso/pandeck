@@ -14,9 +14,13 @@ import {
   parseDiskstatsIoTicks,
   parseMeminfo,
   parseNetDev,
+  parseDarwinMount,
+  parseMountinfo,
   parseNetstatIbn,
   parseProcStat,
   parseVmStat,
+  selectDarwinDisks,
+  selectLinuxDisks,
 } from "./parsers.ts";
 
 // Captured on a Linux devbox (kernel 6.18), trimmed.
@@ -260,5 +264,104 @@ describe("counterRate", () => {
     expect(counterRate(1000, 4000, 3000)).toBe(1000);
     expect(counterRate(4000, 1000, 3000)).toBeNull();
     expect(counterRate(1, 2, 0)).toBeNull();
+  });
+});
+
+// The devbox's real table (trimmed): / and its /nix/store bind mount on one
+// LUKS device, two more ext4 disks, and the usual virtual filesystems.
+const DEVBOX_MOUNTINFO = `65 1 254:0 / / rw,relatime shared:1 - ext4 /dev/mapper/cryptroot rw
+68 65 0:25 / /run rw,nosuid,nodev shared:2 - tmpfs tmpfs rw,size=12317916k,nr_inodes=819200,mode=755
+35 65 0:6 / /dev rw,nosuid shared:7 - devtmpfs devtmpfs rw,size=2463584k,nr_inodes=6154384,mode=755
+22 65 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:10 - proc proc rw
+23 65 0:22 / /sys rw,nosuid,nodev,noexec,relatime shared:11 - sysfs sysfs rw
+26 23 0:24 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:12 - cgroup2 cgroup2 rw
+42 65 254:0 /nix/store /nix/store ro,nosuid,nodev,relatime shared:16 - ext4 /dev/mapper/cryptroot rw
+61 65 254:2 / /mnt/fast rw,relatime shared:131 - ext4 /dev/mapper/fast rw
+162 65 254:3 / /mnt/bulk rw,relatime shared:135 - ext4 /dev/mapper/bulk rw
+300 68 0:28 / /run/user/1000/gvfs rw,nosuid,nodev,relatime shared:400 - fuse.gvfsd-fuse gvfsd-fuse rw,user_id=1000
+`;
+
+describe("Linux disk discovery", () => {
+  it("finds each local disk once, at its shortest mount point, system disk first", () => {
+    expect(selectLinuxDisks(parseMountinfo(DEVBOX_MOUNTINFO))).toEqual([
+      {
+        id: "254:0",
+        path: "/",
+        device: { major: 254, minor: 0 },
+        source: "/dev/mapper/cryptroot",
+        fsType: "ext4",
+      },
+      expect.objectContaining({ id: "254:3", path: "/mnt/bulk" }),
+      expect.objectContaining({ id: "254:2", path: "/mnt/fast" }),
+    ]);
+  });
+
+  it("merges btrfs subvolumes and ZFS datasets, skips network, overlay and plumbing", () => {
+    const table = `1 0 0:31 / / rw - btrfs /dev/nvme0n1p2 rw,subvol=/@
+2 1 0:32 /@home /home rw - btrfs /dev/nvme0n1p2 rw,subvol=/@home
+3 1 0:40 / /tank rw - zfs tank rw
+4 3 0:41 / /tank/media rw - zfs tank/media rw
+5 1 0:50 / /mnt/nas rw - nfs4 nas:/export rw
+6 1 0:51 / /mnt/share rw - cifs //nas/share rw
+7 1 0:52 / /var/lib/docker/overlay2/x/merged rw - overlay overlay rw
+8 1 0:53 / /snap/core/1 ro - squashfs /dev/loop0 ro
+9 1 8:1 / /boot/efi rw - vfat /dev/sda1 rw
+10 1 8:17 / /media/usb\\040stick rw - exfat /dev/sdb1 rw
+11 1 0:31 /@/var/lib/docker/volumes/v /var/lib/docker/volumes/v rw - btrfs /dev/nvme0n1p2 rw
+`;
+    expect(
+      selectLinuxDisks(parseMountinfo(table)).map((disk) => [
+        disk.id,
+        disk.path,
+      ]),
+    ).toEqual([
+      ["/dev/nvme0n1p2", "/"],
+      ["8:1", "/boot/efi"],
+      ["8:17", "/media/usb stick"],
+      ["zfs:tank", "/tank"],
+    ]);
+  });
+});
+
+const MACOS_MOUNT = `/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+devfs on /dev (devfs, local, nobrowse)
+/dev/disk3s6 on /System/Volumes/VM (apfs, local, noexec, journaled, noatime, nobrowse)
+/dev/disk3s2 on /System/Volumes/Preboot (apfs, local, journaled, nobrowse)
+/dev/disk3s4 on /System/Volumes/Update (apfs, local, journaled, nobrowse)
+/dev/disk1s2 on /System/Volumes/xarts (apfs, local, noexec, journaled, noatime, nobrowse)
+/dev/disk1s1 on /System/Volumes/iSCPreboot (apfs, local, journaled, nobrowse)
+/dev/disk1s3 on /System/Volumes/Hardware (apfs, local, journaled, nobrowse)
+/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)
+map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
+/dev/disk2s1 on /Volumes/Recovery (apfs, local, journaled, nobrowse)
+/dev/disk5s1 on /Volumes/Backup (apfs, local, nodev, nosuid, journaled, noowners)
+/dev/disk5s2 on /Volumes/Backup Photos (apfs, local, nodev, nosuid, journaled, noowners)
+/dev/disk6s2 on /Volumes/USB STICK (msdos, local, nodev, nosuid, noowners)
+//thasso@nas._smb._tcp.local/share on /Volumes/share (smbfs, nodev, nosuid, mounted by thasso)
+/dev/disk7s1 on /Volumes/com.apple.TimeMachine.localsnapshots/Backups.backupdb/x (apfs, local, read-only, journaled, nobrowse)
+`;
+
+describe("macOS disk discovery", () => {
+  it("parses mount lines, spaces in the mount point included", () => {
+    const entries = parseDarwinMount(MACOS_MOUNT);
+    expect(entries).toContainEqual({
+      device: "/dev/disk5s2",
+      mountPoint: "/Volumes/Backup Photos",
+      fsType: "apfs",
+      flags: ["local", "nodev", "nosuid", "journaled", "noowners"],
+    });
+  });
+
+  it("keeps Data and external volumes, one per APFS container, no system or network volumes", () => {
+    expect(
+      selectDarwinDisks(parseDarwinMount(MACOS_MOUNT)).map((disk) => [
+        disk.id,
+        disk.path,
+      ]),
+    ).toEqual([
+      ["apfs:disk3", "/System/Volumes/Data"],
+      ["apfs:disk5", "/Volumes/Backup"],
+      ["/dev/disk6s2", "/Volumes/USB STICK"],
+    ]);
   });
 });

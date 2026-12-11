@@ -18,10 +18,16 @@ SwapFree:        1500000 kB
 `;
 const ROOT_FS = { bsize: 4096, blocks: 1000, bfree: 300, bavail: 250 };
 
+const MOUNTINFO = `65 1 254:0 / / rw,relatime shared:1 - ext4 /dev/mapper/cryptroot rw
+68 65 0:25 / /run rw,nosuid,nodev shared:2 - tmpfs tmpfs rw,size=12317916k
+`;
+
 /** Each path answers its queue in order, repeating the last entry. */
 function linuxIo(files: Record<string, string[]>): LinuxIo {
   const queues = new Map(
-    Object.entries(files).map(([path, list]) => [path, [...list]]),
+    Object.entries({ "/proc/self/mountinfo": [MOUNTINFO], ...files }).map(
+      ([path, list]) => [path, [...list]],
+    ),
   );
   return {
     async readText(path) {
@@ -30,7 +36,9 @@ function linuxIo(files: Record<string, string[]>): LinuxIo {
       return queue.length > 1 ? queue.shift()! : queue[0]!;
     },
     statfs: async () => ROOT_FS,
-    deviceOf: async () => 0xfe00n,
+    rdevOf: async () => {
+      throw new Error("not a device node");
+    },
   };
 }
 
@@ -53,7 +61,7 @@ describe("createLinuxSource", () => {
     // No previous counters: never a fake 0.
     expect(first.cpu).toBeNull();
     expect(first.net).toBeNull();
-    expect(first.disk?.busyPct).toBeNull();
+    expect(first.disks.map((disk) => disk.busyPct)).toEqual([null]);
     expect(first.mem).toEqual({
       usedBytes: 12_000_000 * 1024,
       totalBytes: 16_000_000 * 1024,
@@ -65,7 +73,9 @@ describe("createLinuxSource", () => {
     const second = await source.sample(13_000);
     expect(second.cpu?.pct).toBeCloseTo(30);
     expect(second.net).toEqual({ rxBytesPerSec: 10_000, txBytesPerSec: 1_000 });
-    expect(second.disk).toEqual({
+    expect(second.disks).toHaveLength(1);
+    expect(second.disks[0]).toEqual({
+      id: "254:0",
       path: "/",
       usedBytes: 700 * 4096,
       totalBytes: 1000 * 4096,
@@ -100,8 +110,8 @@ describe("createLinuxSource", () => {
     expect(sample.cpu?.pct).toBeCloseTo(30);
     expect(sample.mem).not.toBeNull();
     expect(sample.net).toBeNull();
-    expect(sample.disk?.busyPct).toBeNull();
-    expect(sample.disk?.pct).toBeCloseTo((700 / 950) * 100);
+    expect(sample.disks[0]?.busyPct).toBeNull();
+    expect(sample.disks[0]?.pct).toBeCloseTo((700 / 950) * 100);
   });
 
   it("reports a limited container's own CPU and memory", async () => {
@@ -143,6 +153,10 @@ File-backed pages:                       318125.
 Anonymous pages:                         510829.
 Pages occupied by compressor:            293424.
 `;
+const MOUNT = `/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)
+/dev/disk5s1 on /Volumes/Backup (apfs, local, nodev, nosuid, journaled, noowners)
+`;
 const netstat = (rx: number, tx: number) =>
   `Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll
 lo0        16384 <Link#1>                        2148325     0  714542245  2148325     0  714542245     0
@@ -169,10 +183,11 @@ describe("createDarwinSource", () => {
         if (file === "/usr/sbin/sysctl")
           return "2\ntotal = 2048.00M  used = 1024.00M  free = 1024.00M  (encrypted)\n";
         if (file === "/usr/sbin/netstat") return netReadings.shift()!;
+        if (file === "/sbin/mount") return MOUNT;
         throw new Error(`unexpected ${file}`);
       },
       statfs: async (path) => {
-        expect(path).toBe("/System/Volumes/Data");
+        expect(["/System/Volumes/Data", "/Volumes/Backup"]).toContain(path);
         return { bsize: 4096, blocks: 1000, bfree: 500, bavail: 500 };
       },
       cpus: () => cpuReadings.shift()!,
@@ -195,15 +210,21 @@ describe("createDarwinSource", () => {
       pressure: "warn",
     });
     expect(second.net).toEqual({ rxBytesPerSec: 2_000, txBytesPerSec: 200 });
-    expect(second.disk).toMatchObject({
-      path: "/System/Volumes/Data",
-      pct: 50,
-      busyPct: null,
-    });
+    expect(second.disks).toEqual([
+      expect.objectContaining({
+        id: "apfs:disk3",
+        path: "/System/Volumes/Data",
+        pct: 50,
+        busyPct: null,
+      }),
+      expect.objectContaining({ id: "apfs:disk5", path: "/Volumes/Backup" }),
+    ]);
     expect(calls).toContain(
       "/usr/sbin/sysctl -n kern.memorystatus_vm_pressure_level vm.swapusage",
     );
     expect(calls).toContain("/usr/sbin/netstat -ibn");
+    // The volume list is read once, not per sample.
+    expect(calls.filter((call) => call === "/sbin/mount")).toHaveLength(1);
   });
 
   it("keeps memory without the sysctl extras", async () => {
@@ -224,6 +245,6 @@ describe("createDarwinSource", () => {
       pressure: null,
     });
     expect(sample.net).toBeNull();
-    expect(sample.disk).toBeNull();
+    expect(sample.disks).toEqual([]);
   });
 });

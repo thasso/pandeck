@@ -22,7 +22,7 @@ function harness(options: { capacity?: number } = {}) {
     reset: () => void resets++,
     sample: async (now) => {
       reads++;
-      return { ts: now, cpu: null, mem: null, net: null, disk: null };
+      return { ts: now, cpu: null, mem: null, net: null, disks: [] };
     },
   };
   const sampler = new HostMetricsSampler({

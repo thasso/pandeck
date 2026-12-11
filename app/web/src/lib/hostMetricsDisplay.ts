@@ -1,7 +1,9 @@
 import {
+  fullestDisk,
   hostMemPct,
   hostMetricLevel,
   hostNetTotal,
+  type HostDiskSample,
   type HostMetricLevel,
   type HostMetricsSample,
 } from "@assistant/shared/hostMetrics";
@@ -50,16 +52,56 @@ export function hostMetricReadings(
           level: "ok",
         }
       : null,
-    disk: sample?.disk
-      ? { pct: sample.disk.pct, level: hostMetricLevel(sample.disk.pct) }
-      : null,
+    disk: diskReading(fullestDisk(sample?.disks ?? [])),
   };
 }
 
-const GB = 1024 ** 3;
+function diskReading(disk: HostDiskSample | null): HostMetricReading | null {
+  return disk ? { pct: disk.pct, level: hostMetricLevel(disk.pct) } : null;
+}
 
-/** `11.2 / 32 GB`: one unit for both, whole numbers from 100 GB up. */
+/** How the header draws disks: the fullest one, or one segment per disk. */
+export type HostDiskBarMode = "fullest" | "segments";
+
+/** At most this many disk segments fit the header's bar. */
+const HOST_DISK_SEGMENT_CAP = 4;
+
+export interface HostDiskSegment extends HostMetricReading {
+  /** The disk's mount point, or `+N` for the merged overflow segment. */
+  label: string;
+}
+
+/**
+ * The disk bar split per disk, in the server's order (system disk first).
+ * Past the cap, the last segment stands for every remaining disk and shows
+ * the fullest of them, so a disk filling up is never pushed out of view.
+ */
+export function diskSegments(
+  disks: readonly HostDiskSample[],
+  cap = HOST_DISK_SEGMENT_CAP,
+): HostDiskSegment[] {
+  const own = (disk: HostDiskSample): HostDiskSegment => ({
+    ...diskReading(disk)!,
+    label: disk.path,
+  });
+  if (disks.length <= cap) return disks.map(own);
+  const rest = disks.slice(cap - 1);
+  return [
+    ...disks.slice(0, cap - 1).map(own),
+    { ...diskReading(fullestDisk(rest))!, label: `+${rest.length}` },
+  ];
+}
+
+const GB = 1024 ** 3;
+const TB = 1024 ** 4;
+
+/**
+ * `11.2 / 32.0 GB`, `212 / 500 GB`, `1.5 / 1.8 TB`: one unit for both, whole
+ * gigabytes from 100 GB up, terabytes from 1 TB up.
+ */
 export function formatGbPair(used: number, total: number): string {
+  if (total >= TB)
+    return `${(used / TB).toFixed(1)} / ${(total / TB).toFixed(1)} TB`;
   const digits = total >= 100 * GB ? 0 : 1;
   return `${(used / GB).toFixed(digits)} / ${(total / GB).toFixed(digits)} GB`;
 }

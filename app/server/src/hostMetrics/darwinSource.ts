@@ -13,15 +13,19 @@ import {
   cpuTimesFromCores,
   darwinUsedBytes,
   parseDarwinPressureLevel,
+  parseDarwinMount,
   parseDarwinSwapUsage,
   parseNetstatIbn,
   parseVmStat,
+  selectDarwinDisks,
   type CpuTimes,
+  type DiskMount,
   type NetCounters,
 } from "./parsers.ts";
+import { DiskSampler } from "./disks.ts";
 import {
-  diskSpace,
   readMetric,
+  warnOnce,
   type HostMetricsSource,
   type StatFsLike,
 } from "./source.ts";
@@ -67,6 +71,24 @@ const nodeIo: DarwinIo = {
  */
 const DATA_VOLUME = "/System/Volumes/Data";
 
+/** What is measured when the mount table cannot be read: the Data volume. */
+const DATA_ONLY: DiskMount[] = [
+  { id: "data", path: DATA_VOLUME, device: null, source: "", fsType: "apfs" },
+];
+
+/**
+ * The Data volume plus local volumes under `/Volumes`, from `/sbin/mount`
+ * (once a minute, not per sample). Its APFS containers count once each.
+ */
+async function scanDarwinDisks(io: DarwinIo): Promise<DiskMount[]> {
+  const disks = selectDarwinDisks(
+    parseDarwinMount(await io.run("/sbin/mount", [])),
+  );
+  return disks.some((disk) => disk.path === DATA_VOLUME)
+    ? disks
+    : [...DATA_ONLY, ...disks];
+}
+
 /**
  * Pure Node for CPU and disk; `vm_stat`, one `sysctl` and `netstat -ibn` for
  * memory and network — three short-lived children per sample, only while a
@@ -78,6 +100,12 @@ export function createDarwinSource(io: DarwinIo = nodeIo): HostMetricsSource {
   let prevTs: number | null = null;
   let prevCpu: CpuTimes | null = null;
   let prevNet: NetCounters | null = null;
+  // I/O busy needs IOKit counters no stock command prints cheaply.
+  const disks = new DiskSampler({
+    scan: () => scanDarwinDisks(io),
+    statfs: (path) => io.statfs(path),
+    onScanError: (err) => warnOnce("disk-list", warned, err),
+  });
 
   function cpu(): HostCpuSample | null {
     const cores = io.cpus();
@@ -140,23 +168,23 @@ export function createDarwinSource(io: DarwinIo = nodeIo): HostMetricsSource {
       prevTs = null;
       prevCpu = null;
       prevNet = null;
+      disks.reset();
     },
     async sample(now: number): Promise<HostMetricsSample> {
       const elapsedMs = prevTs === null ? null : now - prevTs;
       prevTs = now;
-      const [cpuSample, memSample, netSample, space] = await Promise.all([
+      const [cpuSample, memSample, netSample, diskSamples] = await Promise.all([
         readMetric("cpu", warned, async () => cpu()),
         readMetric("mem", warned, mem),
         readMetric("net", warned, () => net(elapsedMs)),
-        readMetric("disk", warned, () => io.statfs(DATA_VOLUME)),
+        readMetric("disk", warned, () => disks.sample(now, elapsedMs)),
       ]);
       return {
         ts: now,
         cpu: cpuSample,
         mem: memSample,
         net: netSample,
-        // I/O busy needs IOKit counters no stock command prints cheaply.
-        disk: space ? diskSpace(DATA_VOLUME, space, null) : null,
+        disks: diskSamples ?? [],
       };
     },
   };

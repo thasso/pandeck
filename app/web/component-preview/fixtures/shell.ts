@@ -375,6 +375,7 @@ export const shellPrefs: Prefs = {
   animateListChanges: false,
   headerUsage: true,
   headerHostMetrics: true,
+  headerDiskBar: "fullest",
   backlogStatusFilter: ["todo", "doing", "done"],
   backlogView: "backlog",
   backlogViewMode: "normal",

@@ -192,7 +192,7 @@ export function Topbar({
           className="min-w-0 flex-1 self-stretch"
         />
       )}
-      {hostMetrics ? <HeaderHostMetrics /> : null}
+      {hostMetrics ? <HeaderHostMetrics diskBar={prefs.headerDiskBar} /> : null}
 
       <IconButton
         label="Toggle theme"

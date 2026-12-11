@@ -1518,6 +1518,22 @@ function AppearanceSection({
           label="Show server load in the header"
           description="CPU, memory, network and disk of the machine Pandeck runs on, in the desktop header. Hover for exact values and the last few minutes."
         />
+        {prefs.headerHostMetrics ? (
+          <Field label="Disk meter">
+            <NativeSelect
+              value={prefs.headerDiskBar}
+              onChange={(event) =>
+                onUpdate({
+                  headerDiskBar: event.target.value as Prefs["headerDiskBar"],
+                })
+              }
+              className="w-full"
+            >
+              <option value="fullest">Fullest disk</option>
+              <option value="segments">One segment per disk</option>
+            </NativeSelect>
+          </Field>
+        ) : null}
       </SettingsCard>
 
       <SettingsCard className="mt-5">

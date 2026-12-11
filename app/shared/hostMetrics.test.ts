@@ -4,7 +4,7 @@ import {
   hostMemPct,
   hostMetricLevel,
   hostNetScale,
-  shortHostname,
+  fullestDisk,
   type HostMetricsSample,
 } from "./hostMetrics.ts";
 
@@ -13,7 +13,7 @@ const sample = (net: { rx: number; tx: number } | null): HostMetricsSample => ({
   cpu: null,
   mem: null,
   net: net ? { rxBytesPerSec: net.rx, txBytesPerSec: net.tx } : null,
-  disk: null,
+  disks: [],
 });
 
 describe("host metrics model", () => {
@@ -47,11 +47,18 @@ describe("host metrics model", () => {
     expect(hostMemPct({ ...mem, totalBytes: 0 })).toBeNull();
   });
 
-  it("shortens .local and FQDN hostnames", () => {
-    expect(shortHostname("Thassos-MacBook-Pro.local")).toBe(
-      "Thassos-MacBook-Pro",
+  it("picks the fullest disk for the single disk bar", () => {
+    const disk = (id: string, pct: number) => ({
+      id,
+      path: `/${id}`,
+      usedBytes: pct,
+      totalBytes: 100,
+      pct,
+      busyPct: null,
+    });
+    expect(fullestDisk([])).toBeNull();
+    expect(fullestDisk([disk("a", 40), disk("b", 91), disk("c", 12)])?.id).toBe(
+      "b",
     );
-    expect(shortHostname("devbox")).toBe("devbox");
-    expect(shortHostname("build.example.com")).toBe("build");
   });
 });

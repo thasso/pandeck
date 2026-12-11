@@ -28,13 +28,24 @@ function sample(ts: number, cpuPct: number): HostMetricsSample {
       pressure: null,
     },
     net: null,
-    disk: {
-      path: "/",
-      usedBytes: 450 * GB,
-      totalBytes: 500 * GB,
-      pct: 90,
-      busyPct: null,
-    },
+    disks: [
+      {
+        id: "254:0",
+        path: "/",
+        usedBytes: 250 * GB,
+        totalBytes: 500 * GB,
+        pct: 50,
+        busyPct: 3,
+      },
+      {
+        id: "254:3",
+        path: "/mnt/bulk",
+        usedBytes: 450 * GB,
+        totalBytes: 500 * GB,
+        pct: 90,
+        busyPct: null,
+      },
+    ],
   };
 }
 
@@ -50,18 +61,28 @@ describe("HeaderHostMetrics", () => {
   it("draws a bar per readable metric, hiding the unreadable one", () => {
     snapshot([sample(1, 42)]);
     const html = renderToStaticMarkup(<HeaderHostMetrics />);
-    expect(html).toContain(">devbox<");
+    // The hostname is only in the card and the accessible name.
+    expect(html).not.toContain(">devbox<");
     expect(html).toContain("width:42%");
     expect(html).toContain("width:25%");
+    // One disk bar: the fullest disk, amber at 90%; nothing is red.
     expect(html).toContain("width:90%");
-    // Disk at 90% is amber; nothing is red.
+    expect(html).not.toContain("width:50%");
     expect(html).toContain("bg-warning");
     expect(html).not.toContain("bg-destructive");
-    // NET is null: no "network" in the accessible name, and no fake 0 fill.
+    // NET is null: no network meter, no "network" in the name, no fake 0.
+    expect(html).not.toContain("lucide-arrow-down-up");
     expect(html).toContain(
-      "Server load on devbox: CPU 42%, memory 25%, disk 90%.",
+      "Server load on devbox.example.com: CPU 42%, memory 25%, disk / 50%, disk /mnt/bulk 90%.",
     );
     expect(html).not.toContain("width:0%");
+  });
+
+  it("splits the disk bar per disk when asked", () => {
+    snapshot([sample(1, 42)]);
+    const html = renderToStaticMarkup(<HeaderHostMetrics diskBar="segments" />);
+    expect(html).toContain("width:50%");
+    expect(html).toContain("width:90%");
   });
 
   it("goes red from 95%", () => {

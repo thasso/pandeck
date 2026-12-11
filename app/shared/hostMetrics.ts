@@ -45,7 +45,13 @@ export interface HostNetSample {
 }
 
 export interface HostDiskSample {
-  /** The mount point measured: `/`, or `/System/Volumes/Data` on macOS. */
+  /**
+   * The filesystem's identity, stable across samples: a block device
+   * (`254:0`), a ZFS pool or an APFS container. Several mounts of one
+   * filesystem (bind mounts, subvolumes, APFS volumes) are one disk.
+   */
+  id: string;
+  /** Its shortest mount point: `/`, `/mnt/bulk`, `/System/Volumes/Data`. */
   path: string;
   usedBytes: number;
   totalBytes: number;
@@ -61,7 +67,8 @@ export interface HostMetricsSample {
   cpu: HostCpuSample | null;
   mem: HostMemSample | null;
   net: HostNetSample | null;
-  disk: HostDiskSample | null;
+  /** Local disks, the system disk first; empty when none is readable. */
+  disks: HostDiskSample[];
 }
 
 /** Bars turn amber from here… */
@@ -103,10 +110,14 @@ export function hostNetScale(samples: readonly HostMetricsSample[]): number {
   return peak;
 }
 
-/** `hostname.local` and FQDNs shortened to their first label. */
-export function shortHostname(hostname: string): string {
-  const first = hostname.split(".")[0] ?? "";
-  return first || hostname;
+/** The disk closest to full: what a single disk bar shows. */
+export function fullestDisk(
+  disks: readonly HostDiskSample[],
+): HostDiskSample | null {
+  let fullest: HostDiskSample | null = null;
+  for (const disk of disks)
+    if (!fullest || disk.pct > fullest.pct) fullest = disk;
+  return fullest;
 }
 
 function clampPct(value: number): number {

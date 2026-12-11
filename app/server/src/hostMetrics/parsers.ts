@@ -141,6 +141,210 @@ export function linuxDeviceNumbers(dev: bigint): {
   return { major: Number(major), minor: Number(minor) };
 }
 
+// ------------------------------------------------------------- disks
+
+/** A disk to measure: where to `statfs`, and which block device to time. */
+export interface DiskMount {
+  /** Dedupe key and wire id (`HostDiskSample.id`). */
+  id: string;
+  /** The shortest mount point of this filesystem. */
+  path: string;
+  /** `major:minor` for `/proc/diskstats`; null when not a block device. */
+  device: { major: number; minor: number } | null;
+  /** The mount source, e.g. `/dev/mapper/cryptroot` or `pool/data`. */
+  source: string;
+  fsType: string;
+}
+
+export interface MountinfoEntry {
+  major: number;
+  minor: number;
+  mountPoint: string;
+  fsType: string;
+  source: string;
+}
+
+/** `\040` and friends: mountinfo escapes space, tab, newline and backslash. */
+function unescapeMountPath(path: string): string {
+  return path.replace(/\\([0-7]{3})/g, (_, octal: string) =>
+    String.fromCharCode(parseInt(octal, 8)),
+  );
+}
+
+/** `/proc/self/mountinfo`, one entry per mount. */
+export function parseMountinfo(text: string): MountinfoEntry[] {
+  const entries: MountinfoEntry[] = [];
+  for (const line of text.split("\n")) {
+    const fields = line.trim().split(" ");
+    // id parent major:minor root mountpoint options [optional…] - type source super
+    const dash = fields.indexOf("-", 6);
+    if (dash < 0 || fields.length < dash + 3) continue;
+    const [major, minor] = (fields[2] ?? "").split(":").map(Number);
+    if (!Number.isInteger(major) || !Number.isInteger(minor)) continue;
+    entries.push({
+      major: major!,
+      minor: minor!,
+      mountPoint: unescapeMountPath(fields[4] ?? ""),
+      fsType: fields[dash + 1]!,
+      source: unescapeMountPath(fields[dash + 2]!),
+    });
+  }
+  return entries;
+}
+
+/**
+ * Filesystems that hold data on a local disk. Everything else — tmpfs,
+ * overlay, squashfs, the kernel's virtual filesystems, FUSE helpers — is not a
+ * disk, and network filesystems (nfs, cifs, sshfs) are left out because a hung
+ * server can block `statfs` indefinitely.
+ */
+const LOCAL_DISK_FS = new Set([
+  "ext2",
+  "ext3",
+  "ext4",
+  "xfs",
+  "btrfs",
+  "zfs",
+  "bcachefs",
+  "f2fs",
+  "jfs",
+  "reiserfs",
+  "vfat",
+  "exfat",
+  "ntfs",
+  "ntfs3",
+  "fuseblk",
+  "hfsplus",
+]);
+
+/** Kernel and container plumbing that may carry a real filesystem's mount. */
+const PLUMBING_PATH =
+  /^\/(proc|sys|dev|run\/(user|credentials|containerd|docker|netns))(\/|$)/;
+
+/**
+ * The disks among Linux mounts: each filesystem once, at its shortest mount
+ * point (bind mounts, Docker volumes and btrfs subvolumes repeat one
+ * filesystem). btrfs subvolumes carry anonymous `0:N` numbers and ZFS datasets
+ * share their pool's space, so those dedupe by source device and pool.
+ */
+export function selectLinuxDisks(
+  entries: readonly MountinfoEntry[],
+): DiskMount[] {
+  const byId = new Map<string, DiskMount>();
+  for (const entry of entries) {
+    if (!LOCAL_DISK_FS.has(entry.fsType)) continue;
+    if (PLUMBING_PATH.test(entry.mountPoint)) continue;
+    const id =
+      entry.fsType === "zfs"
+        ? `zfs:${entry.source.split("/")[0]}`
+        : entry.major === 0 && entry.source.startsWith("/dev/")
+          ? entry.source
+          : `${entry.major}:${entry.minor}`;
+    const candidate: DiskMount = {
+      id,
+      path: entry.mountPoint,
+      device:
+        entry.major === 0 ? null : { major: entry.major, minor: entry.minor },
+      source: entry.source,
+      fsType: entry.fsType,
+    };
+    const kept = byId.get(id);
+    if (!kept || shorterPath(candidate.path, kept.path))
+      byId.set(
+        id,
+        kept?.device && !candidate.device
+          ? { ...candidate, device: kept.device }
+          : candidate,
+      );
+  }
+  return orderDisks([...byId.values()], "/");
+}
+
+function shorterPath(a: string, b: string): boolean {
+  return a.length !== b.length ? a.length < b.length : a < b;
+}
+
+/** The system disk first, then by mount point. */
+function orderDisks(disks: DiskMount[], system: string): DiskMount[] {
+  return disks.sort((a, b) =>
+    a.path === system
+      ? -1
+      : b.path === system
+        ? 1
+        : a.path.localeCompare(b.path),
+  );
+}
+
+export interface DarwinMountEntry {
+  device: string;
+  mountPoint: string;
+  fsType: string;
+  flags: string[];
+}
+
+/** `/sbin/mount`: `/dev/disk3s5 on /System/Volumes/Data (apfs, local, …)`. */
+export function parseDarwinMount(text: string): DarwinMountEntry[] {
+  const entries: DarwinMountEntry[] = [];
+  for (const line of text.split("\n")) {
+    const match = /^(.+?) on (.+) \(([^)]*)\)\s*$/.exec(line);
+    if (!match) continue;
+    const [fsType = "", ...flags] = match[3]!.split(",").map((f) => f.trim());
+    entries.push({ device: match[1]!, mountPoint: match[2]!, fsType, flags });
+  }
+  return entries;
+}
+
+const DARWIN_DATA_VOLUME = "/System/Volumes/Data";
+const DARWIN_DISK_FS = new Set([
+  "apfs",
+  "hfs",
+  "msdos",
+  "exfat",
+  "ntfs",
+  "ufsd_NTFS",
+]);
+
+/**
+ * The disks among macOS mounts: the Data volume plus local volumes under
+ * `/Volumes`. APFS volumes share their container's space, so a container is
+ * one disk (`/dev/disk3s5` → `disk3`), shown at its Data volume or its
+ * shortest mount point. System volumes (Preboot, VM, Update, Recovery), Time
+ * Machine snapshots, hidden (`nobrowse`) and network mounts are left out.
+ */
+export function selectDarwinDisks(
+  entries: readonly DarwinMountEntry[],
+): DiskMount[] {
+  const byId = new Map<string, DiskMount>();
+  for (const entry of entries) {
+    const isData = entry.mountPoint === DARWIN_DATA_VOLUME;
+    if (!isData) {
+      if (!entry.mountPoint.startsWith("/Volumes/")) continue;
+      if (!entry.flags.includes("local") || entry.flags.includes("nobrowse"))
+        continue;
+      if (entry.mountPoint.includes("com.apple.")) continue;
+    }
+    if (!DARWIN_DISK_FS.has(entry.fsType)) continue;
+    const disk = /^\/dev\/(disk\d+)(s\d+)*$/.exec(entry.device);
+    if (!disk) continue;
+    const id = entry.fsType === "apfs" ? `apfs:${disk[1]}` : entry.device;
+    const candidate: DiskMount = {
+      id,
+      path: entry.mountPoint,
+      device: null,
+      source: entry.device,
+      fsType: entry.fsType,
+    };
+    const kept = byId.get(id);
+    if (
+      !kept ||
+      (kept.path !== DARWIN_DATA_VOLUME &&
+        (isData || shorterPath(candidate.path, kept.path)))
+    )
+      byId.set(id, candidate);
+  }
+  return orderDisks([...byId.values()], DARWIN_DATA_VOLUME);
+}
+
 // -------------------------------------------------------------- cgroup v2
 
 /** `usage_usec` from a cgroup v2 `cpu.stat`. */

@@ -1,21 +1,30 @@
-import { useMemo, useSyncExternalStore } from "react";
-import { Server } from "lucide-react";
+import { useMemo, useSyncExternalStore, type ComponentType } from "react";
+import {
+  ArrowDownUp,
+  Cpu,
+  HardDrive,
+  MemoryStick,
+  Server,
+  type LucideProps,
+} from "lucide-react";
 import {
   hostMemPct,
+  hostMetricLevel,
   hostNetScale,
   hostNetTotal,
-  shortHostname,
   type HostMetricLevel,
   type HostMetricsSample,
 } from "@assistant/shared/hostMetrics";
 import { useNow } from "../hooks/useNow.ts";
 import {
-  hostMetricReadings,
+  diskSegments,
   formatGb,
   formatGbPair,
   formatRate,
+  hostMetricReadings,
   sparklineSegments,
-  type HostMetricKey,
+  type HostDiskBarMode,
+  type HostDiskSegment,
   type HostMetricReading,
 } from "../lib/hostMetricsDisplay.ts";
 import {
@@ -35,23 +44,30 @@ import {
 /** Missed this many samples in a row and the bars dim as stale. */
 const STALE_AFTER_SAMPLES = 3;
 
+type Icon = ComponentType<LucideProps>;
+
 /**
  * @component HeaderHostMetrics
  * @purpose The desktop header's load meters for the machine the Pandeck
- * SERVER runs on: CPU and MEM over NET and DSK as micro bars beside the
- * server's short hostname. Hovering or focusing shows the exact values and a
- * five-minute sparkline per metric.
+ * SERVER runs on: CPU, memory, network and disk, each a tiny icon and a micro
+ * bar. Hovering or focusing shows the server's hostname and OS, exact values
+ * and a five-minute sparkline per metric and per disk.
  * @useWhen Only in `Topbar`, next to `HeaderUsageMeters`.
  * @avoidWhen Anything needing history beyond the server's five-minute ring.
  * @intent Same bar, colour and hover language as the usage meters, so the two
  * read as one strip. A metric the server cannot read has no bar at all, never
- * an empty 0. The hostname is on the bar because the desktop app may be
- * attached to a remote box: the numbers are that box's, not this computer's.
- * Samples arrive through `lib/hostMetricsStore.ts`, so only this widget redraws
- * every few seconds (`docs/host-metrics.md`).
+ * an empty 0. The hostname lives in the card, which is where the desktop app
+ * attached to a remote box says whose numbers these are. The disk bar shows
+ * the fullest disk or one segment per disk (Settings → Appearance). Samples
+ * arrive through `lib/hostMetricsStore.ts`, so only this widget redraws every
+ * few seconds (`docs/host-metrics.md`).
  * @related Topbar, HeaderUsageMeters, lib/hostMetricsDisplay.
  */
-export function HeaderHostMetrics() {
+export function HeaderHostMetrics({
+  diskBar = "fullest",
+}: {
+  diskBar?: HostDiskBarMode;
+}) {
   const state = useSyncExternalStore(
     subscribeHostMetrics,
     hostMetricsState,
@@ -65,12 +81,13 @@ export function HeaderHostMetrics() {
   if (state && !state.supported) return null;
   const latest = samples?.at(-1);
   const readings = hostMetricReadings(latest, netScale);
+  const segments =
+    diskBar === "segments" && latest ? diskSegments(latest.disks) : null;
   const pending = !latest;
   const stale =
     !!state &&
     !!latest &&
     now - state.receivedAt > STALE_AFTER_SAMPLES * state.intervalMs;
-  const name = state ? shortHostname(state.host.hostname) : "";
 
   return (
     <HoverCard>
@@ -80,34 +97,46 @@ export function HeaderHostMetrics() {
           <Button
             variant="ghost"
             size="sm"
-            aria-label={summaryLabel(name, latest, stale)}
+            aria-label={summaryLabel(state, latest, stale)}
             // Like the usage meters: no hover fill, the card is the feedback.
-            className="h-7 shrink-0 gap-1 px-2 hover:bg-transparent dark:hover:bg-transparent"
+            className="h-7 shrink-0 gap-2 px-2 hover:bg-transparent dark:hover:bg-transparent"
           />
         }
       >
-        <Server size={14} className="shrink-0 text-muted-foreground" />
-        {name ? (
-          <span className="max-w-24 truncate text-xs font-medium text-muted-foreground">
-            {name}
-          </span>
-        ) : null}
-        <span className="flex items-center gap-1">
-          <span className="flex w-8 flex-col gap-0.5">
-            <MiniBar reading={readings.cpu} pending={pending} stale={stale} />
-            <MiniBar reading={readings.mem} pending={pending} stale={stale} />
-          </span>
-          <span className="flex w-8 flex-col gap-0.5">
-            <MiniBar reading={readings.net} pending={pending} stale={stale} />
-            <MiniBar reading={readings.disk} pending={pending} stale={stale} />
-          </span>
-        </span>
+        <Meter
+          icon={Cpu}
+          reading={readings.cpu}
+          pending={pending}
+          stale={stale}
+        />
+        <Meter
+          icon={MemoryStick}
+          reading={readings.mem}
+          pending={pending}
+          stale={stale}
+        />
+        <Meter
+          icon={ArrowDownUp}
+          reading={readings.net}
+          pending={pending}
+          stale={stale}
+        />
+        {segments && segments.length > 1 ? (
+          <SegmentedMeter segments={segments} stale={stale} />
+        ) : (
+          <Meter
+            icon={HardDrive}
+            reading={readings.disk}
+            pending={pending}
+            stale={stale}
+          />
+        )}
       </HoverCardTrigger>
       <HoverCardContent
         align="end"
         alignOffset={0}
         sideOffset={8}
-        className="w-72"
+        className="w-80"
       >
         {state ? (
           <HostDetails
@@ -138,35 +167,85 @@ function levelStroke(level: HostMetricLevel): string {
   return "stroke-primary";
 }
 
-function MiniBar({
+/** One metric: its icon and a micro bar. Unreadable metrics are not drawn. */
+function Meter({
+  icon: MetricIcon,
   reading,
   pending,
   stale,
 }: {
+  icon: Icon;
   reading: HostMetricReading | null;
   pending: boolean;
   stale: boolean;
 }) {
-  // An unreadable metric keeps its slot (the others do not shift) but draws
-  // no track: an empty track would read as 0%.
-  if (!reading && !pending) return <span className="block h-1 w-full" />;
+  if (!reading && !pending) return null;
   return (
-    <span className="block h-1 w-full overflow-hidden rounded-full bg-border">
-      {reading ? (
-        <span
-          className={`block h-full rounded-full ${levelFill(reading.level)} ${stale ? "opacity-50" : ""}`}
-          style={{ width: `${reading.pct}%` }}
-        />
-      ) : (
-        <Skeleton as="span" className="block h-full w-full rounded-full" />
-      )}
+    <span className="flex items-center gap-1">
+      <MetricIcon
+        size={12}
+        aria-hidden
+        className="shrink-0 text-muted-foreground"
+      />
+      <span className="block h-1 w-8 overflow-hidden rounded-full bg-border">
+        {reading ? (
+          <Fill reading={reading} stale={stale} />
+        ) : (
+          <Skeleton as="span" className="block h-full w-full rounded-full" />
+        )}
+      </span>
+    </span>
+  );
+}
+
+function Fill({
+  reading,
+  stale,
+}: {
+  reading: HostMetricReading;
+  stale: boolean;
+}) {
+  return (
+    <span
+      className={`block h-full rounded-full ${levelFill(reading.level)} ${stale ? "opacity-50" : ""}`}
+      style={{ width: `${reading.pct}%` }}
+    />
+  );
+}
+
+/** The disk bar split per disk; each segment fills and colours on its own. */
+function SegmentedMeter({
+  segments,
+  stale,
+}: {
+  segments: readonly HostDiskSegment[];
+  stale: boolean;
+}) {
+  return (
+    <span className="flex items-center gap-1">
+      <HardDrive
+        size={12}
+        aria-hidden
+        className="shrink-0 text-muted-foreground"
+      />
+      <span className="flex w-12 gap-0.5">
+        {segments.map((segment) => (
+          <span
+            key={segment.label}
+            className="block h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-border"
+          >
+            <Fill reading={segment} stale={stale} />
+          </span>
+        ))}
+      </span>
     </span>
   );
 }
 
 interface DetailRow {
-  key: HostMetricKey;
+  key: string;
   label: string;
+  icon: Icon;
   value: string;
   detail: string;
   level: HostMetricLevel;
@@ -178,17 +257,20 @@ interface DetailRow {
   scale: number;
 }
 
-function detailRows(
-  latest: HostMetricsSample,
-  netScale: number,
-  readings: Record<HostMetricKey, HostMetricReading | null>,
-): DetailRow[] {
+/** `/`, `bulk`, `Data`, `Backup`: what a disk's row is called. */
+function diskName(path: string): string {
+  return path === "/" ? "/" : (path.split("/").filter(Boolean).at(-1) ?? path);
+}
+
+function detailRows(latest: HostMetricsSample, netScale: number): DetailRow[] {
+  const readings = hostMetricReadings(latest, netScale);
   const rows: DetailRow[] = [];
-  const { cpu, mem, net, disk } = latest;
+  const { cpu, mem, net, disks } = latest;
   if (cpu && readings.cpu)
     rows.push({
       key: "cpu",
       label: "CPU",
+      icon: Cpu,
       value: `${Math.round(cpu.pct)}%`,
       detail: `${cpu.load1 !== null ? `load ${cpu.load1.toFixed(1)} / ` : ""}${formatCores(cpu.cores)}`,
       level: readings.cpu.level,
@@ -203,6 +285,7 @@ function detailRows(
     rows.push({
       key: "mem",
       label: "MEM",
+      icon: MemoryStick,
       value: `${Math.round(readings.mem.pct)}%`,
       detail: parts.join(" · "),
       level: readings.mem.level,
@@ -214,6 +297,7 @@ function detailRows(
     rows.push({
       key: "net",
       label: "NET",
+      icon: ArrowDownUp,
       value: formatRate(hostNetTotal(net)),
       detail: `↓ ${formatRate(net.rxBytesPerSec)} ↑ ${formatRate(net.txBytesPerSec)} · peak ${formatRate(netScale)}`,
       level: "ok",
@@ -223,16 +307,22 @@ function detailRows(
       ],
       scale: netScale,
     });
-  if (disk && readings.disk)
+  for (const disk of disks) {
+    const name = diskName(disk.path);
+    const where = name === disk.path ? "" : `${disk.path} · `;
     rows.push({
-      key: "disk",
-      label: "DISK",
+      key: `disk:${disk.id}`,
+      label: name,
+      icon: HardDrive,
       value: `${Math.round(disk.pct)}%`,
-      detail: `${disk.path} ${formatGbPair(disk.usedBytes, disk.totalBytes)}${disk.busyPct !== null ? ` · I/O busy ${Math.round(disk.busyPct)}%` : ""}`,
-      level: readings.disk.level,
-      series: [{ pick: (s) => s.disk?.pct ?? null }],
+      detail: `${where}${formatGbPair(disk.usedBytes, disk.totalBytes)}${disk.busyPct !== null ? ` · I/O busy ${Math.round(disk.busyPct)}%` : ""}`,
+      level: hostMetricLevel(disk.pct),
+      series: [
+        { pick: (s) => s.disks.find((d) => d.id === disk.id)?.pct ?? null },
+      ],
       scale: 100,
     });
+  }
   return rows;
 }
 
@@ -249,9 +339,7 @@ function HostDetails({
 }) {
   const latest = state.samples.at(-1);
   const spanMs = HOST_METRICS_CAPACITY * state.intervalMs;
-  const rows = latest
-    ? detailRows(latest, netScale, hostMetricReadings(latest, netScale))
-    : [];
+  const rows = latest ? detailRows(latest, netScale) : [];
   return (
     <div className="flex flex-col gap-2.5">
       <span className="flex min-w-0 flex-col">
@@ -275,8 +363,11 @@ function HostDetails({
           {rows.map((row) => (
             <span key={row.key} className="flex flex-col gap-0.5">
               <span className="flex items-center gap-2">
-                <span className="w-8 shrink-0 text-muted-foreground">
-                  {row.label}
+                <span className="flex w-14 shrink-0 items-center gap-1 text-muted-foreground">
+                  <row.icon size={12} aria-hidden className="shrink-0" />
+                  <span className="min-w-0 truncate" title={row.label}>
+                    {row.label}
+                  </span>
                 </span>
                 <Sparkline
                   samples={state.samples}
@@ -285,11 +376,13 @@ function HostDetails({
                   spanMs={spanMs}
                   level={row.level}
                 />
-                <span className="w-16 shrink-0 text-right font-medium">
+                <span
+                  className={`w-16 shrink-0 text-right font-medium ${valueTone(row.level)}`}
+                >
                   {row.value}
                 </span>
               </span>
-              <span className="truncate pl-10 text-muted-foreground">
+              <span className="truncate pl-16 text-muted-foreground">
                 {row.detail}
               </span>
             </span>
@@ -303,6 +396,13 @@ function HostDetails({
       </span>
     </div>
   );
+}
+
+/** A value at a warning level reads in its colour too, not only its line. */
+function valueTone(level: HostMetricLevel): string {
+  if (level === "critical") return "text-destructive";
+  if (level === "warn") return "text-warning";
+  return "";
 }
 
 function Sparkline({
@@ -359,7 +459,7 @@ function formatCores(cores: number): string {
 
 /** The trigger's accessible name: the bars draw no text. */
 function summaryLabel(
-  name: string,
+  state: HostMetricsState | null,
   latest: HostMetricsSample | undefined,
   stale: boolean,
 ): string {
@@ -369,8 +469,9 @@ function summaryLabel(
   if (memPct !== null) parts.push(`memory ${Math.round(memPct)}%`);
   if (latest?.net)
     parts.push(`network ${formatRate(hostNetTotal(latest.net))}`);
-  if (latest?.disk) parts.push(`disk ${Math.round(latest.disk.pct)}%`);
-  const where = name ? ` on ${name}` : "";
+  for (const disk of latest?.disks ?? [])
+    parts.push(`disk ${disk.path} ${Math.round(disk.pct)}%`);
+  const where = state ? ` on ${state.host.hostname}` : "";
   if (parts.length === 0) return `Server load${where}: waiting for samples.`;
   return `Server load${where}${stale ? " (stale)" : ""}: ${parts.join(", ")}.`;
 }

@@ -21,16 +21,19 @@ import {
   parseCgroupCpuMax,
   parseCgroupCpuUsageUsec,
   parseCgroupMemoryStat,
-  parseDiskstatsIoTicks,
   parseMeminfo,
+  parseMountinfo,
   parseNetDev,
   parseProcStat,
+  selectLinuxDisks,
+  type DiskMount,
   type CpuTimes,
   type NetCounters,
 } from "./parsers.ts";
+import { DiskSampler } from "./disks.ts";
 import {
-  diskSpace,
   readMetric,
+  warnOnce,
   type HostMetricsSource,
   type StatFsLike,
 } from "./source.ts";
@@ -39,14 +42,14 @@ import {
 export interface LinuxIo {
   readText(path: string): Promise<string>;
   statfs(path: string): Promise<StatFsLike>;
-  /** `st_dev` of a path, as `stat(path, { bigint: true })` reports it. */
-  deviceOf(path: string): Promise<bigint>;
+  /** `st_rdev` of a device node, as `stat(path, { bigint: true })` reports it. */
+  rdevOf(path: string): Promise<bigint>;
 }
 
 const nodeIo: LinuxIo = {
   readText: (path) => readFile(path, "utf8"),
   statfs: (path) => statfs(path),
-  deviceOf: async (path) => (await stat(path, { bigint: true })).dev,
+  rdevOf: async (path) => (await stat(path, { bigint: true })).rdev,
 };
 
 const CGROUP = "/sys/fs/cgroup";
@@ -81,24 +84,46 @@ async function osLabel(io: LinuxIo): Promise<string> {
   return pretty ? `${pretty} · Linux ${release()}` : `Linux ${release()}`;
 }
 
-/** Reads `/proc`, `/sys/fs/cgroup` and `statfs('/')`; never starts a process. */
+/**
+ * The local disks in `/proc/self/mountinfo`. A btrfs mount reports an
+ * anonymous `0:N`; its source device node names the real block device, whose
+ * busy time `/proc/diskstats` keeps.
+ */
+async function scanLinuxDisks(io: LinuxIo): Promise<DiskMount[]> {
+  const disks = selectLinuxDisks(
+    parseMountinfo(await io.readText("/proc/self/mountinfo")),
+  );
+  return Promise.all(
+    disks.map(async (disk) => {
+      if (disk.device || !disk.source.startsWith("/dev/")) return disk;
+      const device = await io
+        .rdevOf(disk.source)
+        .then(linuxDeviceNumbers)
+        .catch(() => null);
+      return device && device.major !== 0 ? { ...disk, device } : disk;
+    }),
+  );
+}
+
+/**
+ * Reads `/proc`, `/sys/fs/cgroup` and `statfs` of each local disk; never
+ * starts a process.
+ */
 export async function createLinuxSource(
   io: LinuxIo = nodeIo,
 ): Promise<HostMetricsSource> {
-  const [limits, label, rootDevice] = await Promise.all([
-    cgroupLimits(io),
-    osLabel(io),
-    io
-      .deviceOf("/")
-      .then(linuxDeviceNumbers)
-      .catch(() => null),
-  ]);
+  const [limits, label] = await Promise.all([cgroupLimits(io), osLabel(io)]);
   const warned = new Set<string>();
   let prevTs: number | null = null;
   let prevCpu: CpuTimes | null = null;
   let prevCgroupUsec: number | null = null;
   let prevNet: NetCounters | null = null;
-  let prevIoTicks: number | null = null;
+  const disks = new DiskSampler({
+    scan: () => scanLinuxDisks(io),
+    statfs: (path) => io.statfs(path),
+    readDiskstats: () => io.readText("/proc/diskstats"),
+    onScanError: (err) => warnOnce("disk", warned, err),
+  });
 
   // `/proc/stat` covers every CPU, and so does the load average.
   const machineCores = cpus().length || availableParallelism();
@@ -171,20 +196,6 @@ export async function createLinuxSource(
     return { rxBytesPerSec: rx, txBytesPerSec: tx };
   }
 
-  async function diskBusy(elapsedMs: number | null): Promise<number | null> {
-    if (!rootDevice) return null;
-    const ticks = parseDiskstatsIoTicks(
-      await io.readText("/proc/diskstats"),
-      rootDevice.major,
-      rootDevice.minor,
-    );
-    const prev = prevIoTicks;
-    prevIoTicks = ticks;
-    if (ticks === null || prev === null || !elapsedMs || ticks < prev)
-      return null;
-    return clampPct(((ticks - prev) / elapsedMs) * 100);
-  }
-
   return {
     host: {
       hostname: hostname(),
@@ -197,24 +208,23 @@ export async function createLinuxSource(
       prevCpu = null;
       prevCgroupUsec = null;
       prevNet = null;
-      prevIoTicks = null;
+      disks.reset();
     },
     async sample(now: number): Promise<HostMetricsSample> {
       const elapsedMs = prevTs === null ? null : now - prevTs;
       prevTs = now;
-      const [cpuSample, memSample, netSample, busy, space] = await Promise.all([
+      const [cpuSample, memSample, netSample, diskSamples] = await Promise.all([
         readMetric("cpu", warned, () => cpu(elapsedMs)),
         readMetric("mem", warned, mem),
         readMetric("net", warned, () => net(elapsedMs)),
-        readMetric("disk-busy", warned, () => diskBusy(elapsedMs)),
-        readMetric("disk", warned, () => io.statfs("/")),
+        readMetric("disk", warned, () => disks.sample(now, elapsedMs)),
       ]);
       return {
         ts: now,
         cpu: cpuSample,
         mem: memSample,
         net: netSample,
-        disk: space ? diskSpace("/", space, busy) : null,
+        disks: diskSamples ?? [],
       };
     },
   };

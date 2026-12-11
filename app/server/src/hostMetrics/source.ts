@@ -27,6 +27,7 @@ export interface StatFsLike {
 
 /** Space on one mount, `df`'s way: used / (used + available). */
 export function diskSpace(
+  id: string,
   path: string,
   stats: StatFsLike,
   busyPct: number | null,
@@ -37,12 +38,27 @@ export function diskSpace(
   const availBytes = Number(stats.bavail) * bsize;
   if (!(totalBytes > 0) || !(usedBytes + availBytes > 0)) return null;
   return {
+    id,
     path,
     usedBytes,
     totalBytes,
     pct: Math.min(100, (usedBytes / (usedBytes + availBytes)) * 100),
     busyPct,
   };
+}
+
+/** Logs a metric's failure the first time it happens. */
+export function warnOnce(
+  name: string,
+  warned: Set<string>,
+  err: unknown,
+): void {
+  if (warned.has(name)) return;
+  warned.add(name);
+  console.warn(
+    `[host-metrics] ${name} is unavailable:`,
+    err instanceof Error ? err.message : String(err),
+  );
 }
 
 /** Runs one metric's read; a failure is that metric's null, logged once. */
@@ -54,13 +70,7 @@ export async function readMetric<T>(
   try {
     return await read();
   } catch (err) {
-    if (!warned.has(name)) {
-      warned.add(name);
-      console.warn(
-        `[host-metrics] ${name} is unavailable:`,
-        err instanceof Error ? err.message : String(err),
-      );
-    }
+    warnOnce(name, warned, err);
     return null;
   }
 }

@@ -159,9 +159,9 @@ app-wide state, not page content, so they qualify. They take the flexible
 stretch right of the status slot, never the bar's height, and fold to rings when
 that stretch is too narrow. Settings → Appearance can turn them off. The
 server's host metrics (`HeaderHostMetrics`, `docs/host-metrics.md`) follow at a
-fixed width in the same bar language: the load of the machine Pandeck runs on,
-labelled with its hostname because the desktop app may be attached to a remote
-box. They have their own Appearance toggle.
+fixed width in the same bar language: the load of the machine Pandeck runs on.
+Their card names that machine, because the desktop app may be attached to a
+remote box. They have their own Appearance toggle and disk-meter choice.
 
 The history arrows are the one navigation control in the app that retraces steps
 rather than addressing a place, which is why they are here and not among the nav
