@@ -155,10 +155,12 @@ function GatewaySlackPaste({
   current,
   save,
   clear,
+  loadError,
 }: {
   current: GatewayUiSlack;
   save: ((token: string) => Promise<unknown>) | undefined;
   clear: () => Promise<void>;
+  loadError: boolean;
 }) {
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState<"save" | "clear" | null>(null);
@@ -227,6 +229,9 @@ function GatewaySlackPaste({
       <h2 className="-mx-5 border-b border-border px-5 pb-3 text-base font-semibold">
         Slack
       </h2>
+      {loadError ? (
+        <ErrorNote message="The Slack connection could not be loaded. Reload the page to try again." />
+      ) : null}
       {stored ? (
         <div role="list">
           <GatewayRow
@@ -429,7 +434,14 @@ export function GatewaySlack({
   // gateway without it shows nothing at all.
   if (status.status !== "error" && !current?.offered) return null;
   if (current?.paste)
-    return <GatewaySlackPaste current={current} save={save} clear={clear} />;
+    return (
+      <GatewaySlackPaste
+        current={current}
+        save={save}
+        clear={clear}
+        loadError={status.status === "error"}
+      />
+    );
 
   const busy = clearBusy || starting;
   const stored = Boolean(current?.connected || current?.problem);

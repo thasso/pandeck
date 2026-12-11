@@ -351,6 +351,23 @@ afterEach(() => {
     throw new Error("the page showed the token");
 });
 
+test.each([PASTE_EMPTY, PASTE_STORED])(
+  "paste mode reports failed status refresh while preserving cached state (%s)",
+  (cached) => {
+    mount(
+      <GatewaySlack
+        {...pasteProps({ status: failed("load failed", cached) })}
+      />,
+    );
+    expect(text()).toContain(
+      "The Slack connection could not be loaded. Reload the page to try again.",
+    );
+    expect(text()).toContain(
+      cached === PASTE_EMPTY ? "No Slack token yet." : "Connected to Fake Team",
+    );
+  },
+);
+
 test("paste mode: the field shows only with paste, never the sign-in; without paste no field", () => {
   const view = mount(<GatewaySlack {...pasteProps()} />);
   expect(text()).toContain("No Slack token yet.");
