@@ -46,6 +46,11 @@ export interface VaultPort {
    * vault takes one (`unsealed` otherwise); a vault older than
    * `gateway-vault/1.4` is never asked about one: its get answers `absent`,
    * its put and clear `unavailable`.
+   * An `openai-compatible` record (1.7, Task-1610) holds a user's
+   * OpenAI-compatible keys, put by the edge and answered verbatim like an
+   * Atlassian API token; unlike `github-pat` a vault without recipients
+   * keeps it as a 0600 file, like a token file. A vault older than 1.7 is
+   * never asked about one, as for `github-pat` before 1.4.
    * None of these rejects; a remote vault bounds each call.
    */
   integrationPut(
@@ -114,9 +119,12 @@ export type OAuthIntegration = "atlassian" | "slack" | "github" | "google";
  * The integrations whose credentials the vault keeps: the OAuth ones, and
  * the token-only records only the edge puts and only a sealing vault keeps:
  * (1.4, Task-1566) the user's GitHub personal access token and (1.6,
- * Task-1607) the user's Forgejo access token.
+ * Task-1607) the user's Forgejo access token. Also (1.7, Task-1610) the
+ * user's OpenAI-compatible keys, which the edge puts: sealed with recipients,
+ * else kept as a 0600 file.
  */
-export type Integration = OAuthIntegration | "github-pat" | "forgejo";
+export type Integration =
+  OAuthIntegration | "github-pat" | "forgejo" | "openai-compatible";
 
 /**
  * A get's answer. For an OAuth record `credential` is the access view, never

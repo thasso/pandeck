@@ -1,11 +1,31 @@
 /** Endpoint rules shared by account edits and the credential gateway. */
+
+/**
+ * How an OpenAI-compatible endpoint takes thinking control — pi's
+ * `thinkingFormat` values that need no further configuration. "none" sends
+ * none and treats every model as non-reasoning.
+ */
+export const OPENAI_COMPATIBLE_THINKING_FORMATS = [
+  "none",
+  "openai",
+  "openrouter",
+  "deepseek",
+  "together",
+  "zai",
+  "qwen",
+  "qwen-chat-template",
+  "string-thinking",
+] as const;
+export type OpenAiCompatibleThinkingFormat =
+  (typeof OPENAI_COMPATIBLE_THINKING_FORMATS)[number];
+
 const MAX_BASE_URL_BYTES = 2048;
 /** A key can never end a header or start another. */
 const API_KEY_RE = /^[\x21-\x7e]{1,8192}$/;
 
 /** Existing account normalization, applied before comparing an edit. */
 export function normalizeOpenAiCompatibleBaseUrl(baseUrl: string): string {
-  return baseUrl.trim().replace(/\/+$/, "");
+  return baseUrl.trim().replace(/[\s/]+$/, "");
 }
 
 /** Parse exactly the URL forms the gateway can forward. Empty ? and # are allowed. */

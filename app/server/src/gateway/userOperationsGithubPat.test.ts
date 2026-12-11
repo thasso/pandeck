@@ -20,6 +20,7 @@ import {
   issueLeafCertificate,
   loadOrCreateCa,
 } from "../packageProxy/certificateAuthority.ts";
+import { createCompatUpstream } from "./compatUpstream.ts";
 import type { TokenEndpoint } from "./claudeRenewal.ts";
 import {
   decodeGithubPatRecord,
@@ -222,6 +223,7 @@ function operations(
   githubPersonalTokens = true,
 ): UserOperations {
   const ops = createUserOperations({
+    compat: createCompatUpstream(),
     vault,
     atlassianSignIn: false,
     githubPersonalTokens,

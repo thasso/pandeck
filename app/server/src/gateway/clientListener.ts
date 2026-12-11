@@ -82,11 +82,13 @@ import { createPrivateJsonFile } from "../privateJsonFile.ts";
 import {
   CLIENT_METHODS,
   CLIENT_REVOKED,
+  COMPAT_ACCOUNTS_MINOR,
   GATEWAY_CLIENT_PROTOCOL,
   GATEWAY_CLIENT_VERSION,
   UNKNOWN_ACCOUNT,
   decodeAccountId,
   decodeClientGrant,
+  decodeCompatSave,
   decodeGitCredentialRequest,
   decodeGitPushTicketRequest,
   decodeIntegration,
@@ -104,8 +106,11 @@ import {
   decodeLoginInput,
   decodeLoginStart,
   encodeClientMessage,
+  gatewayClientSpeaks,
   type ClientAccount,
 } from "./clientMethods.ts";
+import type { CompatFillOutcome } from "./compatAccounts.ts";
+import type { CompatUpstream } from "./compatUpstream.ts";
 import {
   ClientRegistry,
   ClientRegistryLockedError,
@@ -171,7 +176,7 @@ import {
   encodeLeaseRevoked,
   encodeLeasesRevoked,
 } from "./controlMethods.ts";
-import type { LeaseTable } from "./leases.ts";
+import type { LeaseBinding, LeaseTable } from "./leases.ts";
 import {
   isLoginProfile,
   type LoginProfile,
@@ -324,13 +329,19 @@ interface ClientListenerDeps {
   relayDedupIntervals?: number | undefined;
   leases: LeaseTable;
   profiles: ProfileRegistry;
+  /** The forwarding pairs; edge-owned compatible accounts fill them. */
+  compat: CompatUpstream;
   /** The profiles renewal found needing a login. */
   needsLogin: () => string[];
   /**
-   * Builds the model forwarder, with `clientOf: peerClientId` and the
-   * listener's machine path.
+   * Builds the model forwarder, with `clientOf: peerClientId`, the
+   * listener's machine path and the fill for edge-owned compatible accounts
+   * (Task-1610).
    */
-  forwarder: (machine: MachineAccess) => {
+  forwarder: (
+    machine: MachineAccess,
+    compatFill: (profileId: string) => Promise<CompatFillOutcome>,
+  ) => {
     handleRequest: (
       req: http.IncomingMessage,
       res: http.ServerResponse,
@@ -647,8 +658,35 @@ export async function startClientListener(
 
   // --- accounts ---------------------------------------------------------
 
-  const accountsOf = (userId: string): ClientAccount[] =>
-    userOperations.accounts(userId);
+  /**
+   * The user's accounts as a peer of `peerVersion` reads them: compatible
+   * accounts only for one that speaks 1.9 (Task-1610).
+   */
+  const accountsOf = (
+    userId: string,
+    peerVersion: string | undefined,
+  ): ClientAccount[] => [
+    ...userOperations.accounts(userId),
+    ...(gatewayClientSpeaks(peerVersion, COMPAT_ACCOUNTS_MINOR)
+      ? userOperations.compatAccounts(userId)
+      : []),
+  ];
+
+  /**
+   * What a grant binds for the user's own account: a login's token file, or
+   * an edge-owned compatible account with none (Task-1610).
+   */
+  const grantBinding = (userId: string, accountId: string): LeaseBinding => {
+    const compatible = userOperations.ownedCompat(userId, accountId);
+    if (compatible)
+      return { profileId: compatible.id, provider: "openai-compatible" };
+    const profile = ownedAccount(userId, accountId);
+    return {
+      profileId: profile.id,
+      provider: profile.provider,
+      tokenFile: profile.tokenFile,
+    };
+  };
 
   /** The user's login account by id, or the unknown-account failure. */
   const ownedAccount = (userId: string, accountId: string): LoginProfile => {
@@ -707,7 +745,9 @@ export async function startClientListener(
         connection
           .request(
             CLIENT_METHODS.accountsChanged,
-            encodeClientMessage({ accounts: accountsOf(client.userId) }),
+            encodeClientMessage({
+              accounts: accountsOf(client.userId, connection.peerVersion),
+            }),
           )
           .catch(() => log(`client ${client.id} accounts.changed: failed`));
       } catch {
@@ -777,6 +817,7 @@ export async function startClientListener(
     needsLogin: deps.needsLogin,
     putAccount,
     removeAccount,
+    compat: deps.compat,
     // Only a client's connections take events; a session reads its login.
     send: (actor, loginId, accountId, event) => {
       if (actor.kind !== "client") return;
@@ -817,6 +858,8 @@ export async function startClientListener(
      * connection; absent when the edge has no upload store.
      */
     uploads: UploadScope | undefined,
+    /** The version the connection's handshake named. */
+    peerVersion: string | undefined,
   ) => Payload | Promise<Payload>;
 
   /** The connection's upload scope, or the fixed refusal. */
@@ -900,53 +943,45 @@ export async function startClientListener(
   const methods: Record<string, ClientMethod> = {
     [CLIENT_METHODS.hello]: (_payload, client) =>
       encodeClientMessage({ clientId: client.id, userId: client.userId }),
-    [CLIENT_METHODS.listAccounts]: (_payload, client) =>
-      encodeClientMessage({ accounts: accountsOf(client.userId) }),
+    [CLIENT_METHODS.listAccounts]: (
+      _payload,
+      client,
+      _signal,
+      _context,
+      _uploads,
+      peerVersion,
+    ) =>
+      encodeClientMessage({ accounts: accountsOf(client.userId, peerVersion) }),
     [CLIENT_METHODS.grant]: (payload, client) => {
       const grant = decodeClientGrant(payload);
-      const profile = ownedAccount(client.userId, grant.accountId);
       return encodeLeaseGranted(
-        leases.grant(
-          {
-            profileId: profile.id,
-            provider: profile.provider,
-            tokenFile: profile.tokenFile,
+        leases.grant(grantBinding(client.userId, grant.accountId), {
+          kind: "engine",
+          owner: {
+            workerId: grant.workerId,
+            ...(grant.sessionId !== undefined
+              ? { sessionId: grant.sessionId }
+              : {}),
+            clientId: client.id,
           },
-          {
-            kind: "engine",
-            owner: {
-              workerId: grant.workerId,
-              ...(grant.sessionId !== undefined
-                ? { sessionId: grant.sessionId }
-                : {}),
-              clientId: client.id,
-            },
-          },
-        ),
+        }),
       );
     },
     [CLIENT_METHODS.clientLease]: (payload, client) => {
-      const profile = ownedAccount(client.userId, decodeAccountId(payload));
+      const binding = grantBinding(client.userId, decodeAccountId(payload));
       // One per account and client: the client asks again after a restart.
       leases.revokeWhere(
         (record) =>
           record.kind === "server" &&
           record.owner.clientId === client.id &&
-          record.profileId === profile.id,
+          record.profileId === binding.profileId,
         "session-ended",
       );
       return encodeLeaseGranted(
-        leases.grant(
-          {
-            profileId: profile.id,
-            provider: profile.provider,
-            tokenFile: profile.tokenFile,
-          },
-          {
-            kind: "server",
-            owner: { serverBootId: `client:${client.id}`, clientId: client.id },
-          },
-        ),
+        leases.grant(binding, {
+          kind: "server",
+          owner: { serverBootId: `client:${client.id}`, clientId: client.id },
+        }),
       );
     },
     [CLIENT_METHODS.bindSession]: (payload, client) => {
@@ -1191,6 +1226,12 @@ export async function startClientListener(
       loginCall(() => userOperations.removeAccount(client.userId, accountId));
       return encodeControlDone();
     },
+    // 1.9 (Task-1610): the user is the certificate's, never the payload's.
+    [CLIENT_METHODS.compatSave]: async (payload, client) => {
+      const input = decodeCompatSave(payload);
+      const accountId = await userOperations.saveCompat(client.userId, input);
+      return encodeClientMessage({ accountId });
+    },
   };
 
   const attachClient = (socket: tls.TLSSocket, client: GatewayClient): void => {
@@ -1237,6 +1278,7 @@ export async function startClientListener(
               signal,
               context,
               uploads,
+              connection.peerVersion,
             );
             if (!SELF_LOGGED_METHODS.has(method))
               log(`client ${client.id} ${method}: ok`);
@@ -1336,11 +1378,14 @@ export async function startClientListener(
     });
   };
 
-  const forwarder = deps.forwarder({
-    pool: machinePool,
-    // Checked again after the credential wait: a revocation meanwhile wins.
-    userOf: (req) => activeClient(req.socket)?.userId,
-  });
+  const forwarder = deps.forwarder(
+    {
+      pool: machinePool,
+      // Checked again after the credential wait: a revocation meanwhile wins.
+      userOf: (req) => activeClient(req.socket)?.userId,
+    },
+    (profileId) => userOperations.fillCompat(profileId),
+  );
   const modelDeadlines = deps.modelDeadlines ?? MODEL_DEADLINES;
   const modelConnections = new WeakMap<net.Socket, ModelConnection>();
   /** Cached mTLS identity attributes refusals, never permission to route. */

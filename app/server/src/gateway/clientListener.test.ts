@@ -33,6 +33,7 @@ import {
   WorkerConnection,
   WorkerRequestError,
 } from "../workerProtocol/connection.ts";
+import { createCompatUpstream } from "./compatUpstream.ts";
 import {
   APPLY_ANSWER_MAX_BYTES,
   CLIENT_METHODS,
@@ -1245,6 +1246,7 @@ async function listenerWith(
       stateDir: await mkdtemp(join(DATA_DIR, "client-listener-")),
       leases: new LeaseTable(),
       profiles: new ProfileRegistry(),
+      compat: createCompatUpstream(),
       needsLogin: () => [],
       forwarder: () => ({
         handleRequest: (_req, res) => res.end(),
@@ -4303,6 +4305,7 @@ async function pushListener(relayDedupIntervals?: number) {
     stateDir: await mkdtemp(join(DATA_DIR, "client-listener-")),
     leases: new LeaseTable(),
     profiles: new ProfileRegistry(),
+    compat: createCompatUpstream(),
     needsLogin: () => [],
     forwarder: () => ({
       handleRequest: (_req, res, admitted) => {
@@ -4472,6 +4475,7 @@ async function githubApiListener(
       stateDir: await mkdtemp(join(DATA_DIR, "client-listener-")),
       leases: new LeaseTable(),
       profiles: new ProfileRegistry(),
+      compat: createCompatUpstream(),
       needsLogin: () => [],
       forwarder: () => ({
         handleRequest: (_req, res) => res.end(),
@@ -4704,7 +4708,7 @@ test("F001: a github.api answer holds its slot until it drains; a client that st
   assert.equal(fake.seen.length, 3);
 });
 
-test("a gateway-client 1.6 peer still connects to a 1.7 edge and is served", async () => {
+test("a gateway-client 1.6 peer still connects to a 1.9 edge and is served", async () => {
   const fake = await startGithubFake();
   open.push(fake);
   const vault = stubVault();
@@ -4724,7 +4728,7 @@ test("a gateway-client 1.6 peer still connects to a 1.7 edge and is served", asy
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.8");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.9");
   assert.equal(fake.seen.length, 0);
 });
 

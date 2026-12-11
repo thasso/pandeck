@@ -189,11 +189,11 @@ test("ok: exactly the three lines, the expiry in whole seconds, nothing on stder
   });
 });
 
-test("the request: hello as git-credential at 1.7, then exactly {host, path, access: read} with no stream", async () => {
+test("the request: hello as git-credential at 1.9, then exactly {host, path, access: read} with no stream", async () => {
   const edge = await fakeEdge(() => okAnswer());
   await helper(edge.path);
   assert.equal(edge.hellos.length, 1);
-  assert.equal(edge.hellos[0]!.version, "gateway-client/1.8");
+  assert.equal(edge.hellos[0]!.version, "gateway-client/1.9");
   assert.equal(edge.hellos[0]!.workerId, "git-credential");
   assert.equal(edge.requests.length, 1);
   const [request] = edge.requests;
@@ -414,7 +414,7 @@ test("push: the ticket, as git.pushTicket {host: github.com, path} at 1.6, print
     stdout: `username=pandeck-push\npassword=${ticket}\npassword_expiry_utc=${Math.floor(expiresAt / 1000)}\n`,
     stderr: "",
   });
-  assert.equal(edge.hellos[0]!.version, "gateway-client/1.8");
+  assert.equal(edge.hellos[0]!.version, "gateway-client/1.9");
   assert.equal(edge.requests.length, 1);
   assert.deepEqual(edge.requests[0]!.json, {
     host: "github.com",

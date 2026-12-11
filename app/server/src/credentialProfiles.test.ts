@@ -43,16 +43,21 @@ const {
   clearCredentialProfileLoginState,
   completeCredentialProfileLogin,
   credentialProfileSummaryById,
+  credentialProfileById,
   mirrorRemoteCredentialProfiles,
   openAiProfileHasCredential,
   claudeProfileHasCredential,
   remoteOpenAiAccountReady,
 } = await import("./credentialProfiles.ts");
 const { setChildProcessEnvOverlay } = await import("./subprocessEnv.ts");
+const { readOpenAiCompatibleEndpoint, writeOpenAiCompatibleEndpoint } =
+  await import("./openAiCompatibleAccounts.ts");
 const { seedLegacyDefaultAccounts } =
   await import("./test/legacyDefaultAccounts.ts");
 
 const root = join(process.env.DATA_DIR, "credential-profiles");
+/** A compatible key no client-mode write may store locally. */
+const NEVER_STORED_KEY = "sk-never-here";
 const mode = (path: string) => statSync(path).mode & 0o777;
 
 beforeEach(() => {
@@ -686,6 +691,82 @@ test("client mode: an account's readiness comes from the gateway, not from a loc
   }
   assert.equal(remoteOpenAiAccountReady(), false);
   assert.equal(openAiProfileHasCredential("codex-ready"), false);
+});
+
+test("client mode: a gateway compatible account is mirrored keyless; a revision change alone is a change, a removal a delete", () => {
+  const endpoint = (revision: number, apiKeyConfigured: boolean) => ({
+    baseUrl: "https://llm.example.test/v1",
+    apiKeyConfigured,
+    thinkingFormat: "openai" as const,
+    models: [],
+    revision,
+  });
+  const compat = (revision: number, apiKeyConfigured = true) => ({
+    id: "openai-compatible-0123456789ab",
+    provider: "openai-compatible" as const,
+    name: "Gateway LLM",
+    enabled: true,
+    needsLogin: false as const,
+    endpoint: endpoint(revision, apiKeyConfigured),
+  });
+  const changes: string[] = [];
+  const deleted: string[] = [];
+  const unsubscribe = [
+    subscribeCredentialProfileChanges((id) => changes.push(id)),
+    subscribeCredentialProfileDeleted((id) => deleted.push(id)),
+  ];
+  try {
+    mirrorRemoteCredentialProfiles([compat(1)]);
+    assert.deepEqual(changes, [compat(1).id]);
+    assert.equal(
+      credentialProfileById(compat(1).id)?.provider,
+      "openai-compatible",
+    );
+    const summary = credentialProfileSummaryById(compat(1).id);
+    assert.equal(summary?.managedByGateway, true);
+    assert.throws(
+      () => renameCredentialProfile(compat(1).id, "Renamed"),
+      /gateway manages/,
+    );
+    assert.throws(
+      () => setCredentialProfileEnabled(compat(1).id, false),
+      /gateway manages/,
+    );
+    assert.equal(summary?.endpoint?.apiKeyConfigured, true);
+    assert.equal(summary?.endpoint?.baseUrl, endpoint(1, true).baseUrl);
+    // The server never holds the key: the read is the mirror's, keyless.
+    const read = readOpenAiCompatibleEndpoint(compat(1).id);
+    assert.equal(read.baseUrl, endpoint(1, true).baseUrl);
+    assert.equal(read.apiKey, undefined);
+    assert.throws(() =>
+      writeOpenAiCompatibleEndpoint(compat(1).id, {
+        ...read,
+        apiKey: NEVER_STORED_KEY,
+      }),
+    );
+
+    // The same listing again changes nothing; a new revision alone does,
+    // within the same millisecond as well.
+    changes.length = 0;
+    mirrorRemoteCredentialProfiles([compat(1)]);
+    assert.deepEqual(changes, []);
+    mirrorRemoteCredentialProfiles([compat(2, false)]);
+    mirrorRemoteCredentialProfiles([compat(3, false)]);
+    assert.deepEqual(changes, [compat(1).id, compat(1).id]);
+    assert.equal(
+      credentialProfileSummaryById(compat(1).id)?.endpoint?.apiKeyConfigured,
+      false,
+    );
+
+    changes.length = 0;
+    mirrorRemoteCredentialProfiles([]);
+    assert.deepEqual(deleted, [compat(1).id]);
+    assert.deepEqual(changes, [compat(1).id]);
+    assert.equal(credentialProfileById(compat(1).id), undefined);
+  } finally {
+    for (const stop of unsubscribe) stop();
+    mirrorRemoteCredentialProfiles(undefined);
+  }
 });
 
 afterAll(() => {

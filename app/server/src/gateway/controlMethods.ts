@@ -1,5 +1,5 @@
 /**
- * Gateway control 1.4: the methods the server and the credential gateway send
+ * Gateway control 1.5: the methods the server and the credential gateway send
  * each other over the worker protocol's codec and `WorkerConnection` framing,
  * under a version of its own (`docs/workers.md` "Credentials"). Its handshake
  * refuses a Worker, and a Worker refuses it; any 1.x peer is admitted.
@@ -28,7 +28,8 @@
  *   writer, `profiles.loginRelease {holdId}` ends a hold of this boot and
  *   `profiles.loginForceRelease {holdId}` ends any hold (the operator's
  *   assertion).
- * - (1.4) `compat.set {profileId, baseUrl, apiKey}` holds a registered
+ * - (1.5) `compat.set` omits `apiKey` for keyless accounts; literal `none`
+ *   remains a configured key. (1.4) `compat.set {profileId, baseUrl, apiKey}` holds a registered
  *   OpenAI-compatible profile's endpoint and key in memory only
  *   (`compatUpstream.ts`); a URL or key it refuses clears that profile's
  *   pair. `compat.clear {profileId}` drops one pair. Every hello drops them
@@ -56,7 +57,7 @@ import { isProfileId, parseProfile, type GatewayProfile } from "./profiles.ts";
 import type { RevokeReason } from "./refusals.ts";
 import { isOwnerId } from "./state.ts";
 
-export const GATEWAY_CONTROL_VERSION = "gateway-control/1.4";
+export const GATEWAY_CONTROL_VERSION = "gateway-control/1.5";
 
 const CONTROL_VERSION_RE =
   /^gateway-control\/(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
@@ -153,7 +154,8 @@ export interface LoginWriterRequest {
 export interface CompatConfig {
   profileId: string;
   baseUrl: string;
-  apiKey: string;
+  /** Absent for keyless endpoints; a literal `none` is a configured key. */
+  apiKey?: string;
 }
 
 /** What `control.hello`, the profile methods and the reconcile answer. */
@@ -315,9 +317,15 @@ export function decodeCompatPair(
   const { baseUrl, apiKey } = json(payload);
   if (typeof baseUrl !== "string" || openAiCompatibleBaseUrlError(baseUrl))
     invalid("base URL");
-  if (typeof apiKey !== "string" || openAiCompatibleApiKeyError(apiKey))
+  if (
+    apiKey !== undefined &&
+    (typeof apiKey !== "string" || openAiCompatibleApiKeyError(apiKey))
+  )
     invalid("API key");
-  return { baseUrl, apiKey };
+  return {
+    baseUrl,
+    ...(apiKey !== undefined ? { apiKey: apiKey as string } : {}),
+  };
 }
 
 export function encodeLoginHold(acquired: HoldAcquired): Payload {

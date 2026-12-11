@@ -20,8 +20,10 @@ import {
   isSafeCredentialProfileId,
 } from "./credentialProfilePaths.ts";
 import {
+  mirrorOpenAiCompatibleEndpoints,
   normalizeOpenAiCompatibleEndpoint,
   openAiCompatibleEndpointPath,
+  type MirroredOpenAiCompatibleEndpoint,
   openAiCompatibleEndpointReady,
   openAiCompatibleEndpointSummary,
   patchedOpenAiCompatibleEndpoint,
@@ -85,6 +87,8 @@ export interface CredentialProfileSummary extends CredentialProfile {
     detail: string;
   };
   error?: string;
+  /** Gateway-owned compatible account; local name/enabled edits are unsupported. */
+  managedByGateway?: true;
   /** An OpenAI-compatible account's endpoint, without its key. */
   endpoint?: OpenAiCompatibleEndpointSummary;
   /** An unfinished login holds this login account (`loginHolds.ts`). */
@@ -229,15 +233,36 @@ function privateFile(path: string): void {
 let remoteProfiles: CredentialProfile[] | undefined;
 /** The mirrored accounts the gateway says need a login. */
 const remoteNeedsLogin = new Set<string>();
+/**
+ * The mirrored compatible accounts' endpoints (gateway client 1.9), never a
+ * key; `openAiCompatibleAccounts.ts` reads them in client mode.
+ */
+const remoteEndpoints = new Map<string, MirroredOpenAiCompatibleEndpoint>();
+const NO_REMOTE_ENDPOINT: MirroredOpenAiCompatibleEndpoint = Object.freeze({
+  baseUrl: "",
+  apiKeyConfigured: false,
+  thinkingFormat: "none",
+  models: [],
+  revision: 0,
+});
 
-/** A gateway account as gateway client 1.0 lists it. */
-export interface RemoteCredentialProfile {
-  id: string;
-  provider: "claude" | "openai-codex";
-  name: string;
-  enabled: boolean;
-  needsLogin: boolean;
-}
+/** A gateway account as gateway client 1.0 lists it, and 1.9's compatible one. */
+export type RemoteCredentialProfile =
+  | {
+      id: string;
+      provider: "claude" | "openai-codex";
+      name: string;
+      enabled: boolean;
+      needsLogin: boolean;
+    }
+  | {
+      id: string;
+      provider: "openai-compatible";
+      name: string;
+      enabled: boolean;
+      needsLogin: false;
+      endpoint: MirroredOpenAiCompatibleEndpoint;
+    };
 
 /**
  * Replaces the mirror with the gateway's accounts (client mode), or leaves
@@ -249,17 +274,27 @@ export function mirrorRemoteCredentialProfiles(
 ): void {
   const before = new Map((remoteProfiles ?? []).map((p) => [p.id, p]));
   const neededBefore = new Set(remoteNeedsLogin);
+  const endpointsBefore = new Map(remoteEndpoints);
   const now = Date.now();
+  const changed = new Set<string>();
   remoteNeedsLogin.clear();
+  remoteEndpoints.clear();
   remoteProfiles = accounts?.flatMap((account, index): CredentialProfile[] => {
     if (!isSafeCredentialProfileId(account.id)) return [];
     if (account.needsLogin) remoteNeedsLogin.add(account.id);
+    if (account.provider === "openai-compatible")
+      remoteEndpoints.set(account.id, account.endpoint);
     const known = before.get(account.id);
     const createdAt = known?.createdAt ?? now + index;
+    // An endpoint save bumps its revision: runtimes register it again.
     const same =
       known?.name === account.name.slice(0, 80) &&
       known.enabled === account.enabled &&
-      known.provider === account.provider;
+      known.provider === account.provider &&
+      endpointsBefore.get(account.id)?.revision ===
+        remoteEndpoints.get(account.id)?.revision;
+    // Even within one millisecond of the last mirror.
+    if (!same) changed.add(account.id);
     return [
       {
         id: account.id,
@@ -273,6 +308,11 @@ export function mirrorRemoteCredentialProfiles(
       },
     ];
   });
+  mirrorOpenAiCompatibleEndpoints(
+    accounts
+      ? (id) => remoteEndpoints.get(id) ?? NO_REMOTE_ENDPOINT
+      : undefined,
+  );
   const after = new Map((remoteProfiles ?? []).map((p) => [p.id, p]));
   // An account the gateway dropped is deleted here as well: its caches go.
   if (accounts)
@@ -284,7 +324,8 @@ export function mirrorRemoteCredentialProfiles(
       }
   for (const id of new Set([...before.keys(), ...after.keys()]))
     if (
-      before.get(id)?.updatedAt !== after.get(id)?.updatedAt ||
+      changed.has(id) ||
+      before.has(id) !== after.has(id) ||
       neededBefore.has(id) !== remoteNeedsLogin.has(id)
     )
       credentialProfileChanged(id);
@@ -459,11 +500,17 @@ export function credentialProfileHasCredential(id: string): boolean {
  */
 function endpointSummary(profile: CredentialProfile): CredentialProfileSummary {
   const endpoint = readOpenAiCompatibleEndpoint(profile.id);
+  const shown = openAiCompatibleEndpointSummary(endpoint);
+  // Client mode: the key is the gateway's; the mirror says whether one is set.
+  if (remoteProfiles)
+    shown.apiKeyConfigured =
+      remoteEndpoints.get(profile.id)?.apiKeyConfigured === true;
   return {
     ...profile,
     status: openAiCompatibleEndpointReady(endpoint) ? "ready" : "disconnected",
     health: NO_HEALTH,
-    endpoint: openAiCompatibleEndpointSummary(endpoint),
+    endpoint: shown,
+    ...(remoteProfiles ? { managedByGateway: true as const } : {}),
   };
 }
 
@@ -810,7 +857,7 @@ function openAiCompatibleProfile(id: string): CredentialProfile {
 }
 
 /** Validate an untrusted endpoint edit as a whole before one write. */
-function endpointPatch(input: {
+export function openAiCompatibleEndpointPatch(input: {
   baseUrl?: unknown;
   apiKey?: unknown;
   clearApiKey?: unknown;
@@ -856,7 +903,7 @@ export function patchOpenAiCompatibleEndpoint(
     thinkingFormat?: unknown;
   },
 ): CredentialProfileSummary {
-  const patch = endpointPatch(input);
+  const patch = openAiCompatibleEndpointPatch(input);
   const profile = openAiCompatibleProfile(id);
   writeOpenAiCompatibleEndpoint(
     id,

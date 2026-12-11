@@ -6,7 +6,10 @@
  * lease token or its secret: a lease is saved with its secret's hash, a login
  * profile with its token file's path, a login hold with its processes' pids
  * and start times, a machine pin with its session key's hash. No file holds
- * an OpenAI-compatible endpoint or key.
+ * an OpenAI-compatible key: only the vault's `openai-compatible` record does.
+ * An edge-owned compatible account (a client user's, Task-1610) keeps its
+ * endpoint metadata (base URL, thinking format, models, revision) in
+ * `profiles.json`; a server-pushed one keeps none, its pair memory-only.
  *
  * All load when the gateway starts, so it forwards with the server down. A
  * missing file is empty. An unreadable file, or one of another version, is

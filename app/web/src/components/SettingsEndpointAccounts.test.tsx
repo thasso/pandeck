@@ -52,6 +52,7 @@ const calls = vi.hoisted(() => ({
   confirmations: [] as Array<{ body?: string }>,
   saveError: null as string | null,
   legacyUrl: null as string | null,
+  gatewayManaged: false,
 }));
 beforeEach(() => {
   calls.saved = [];
@@ -59,6 +60,7 @@ beforeEach(() => {
   calls.confirmations = [];
   calls.saveError = null;
   calls.legacyUrl = null;
+  calls.gatewayManaged = false;
 });
 vi.mock("./common/dialogs.tsx", async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -73,12 +75,15 @@ vi.mock("../lib/credentialProfiles.ts", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   fetchCredentialProfiles: async () => [
     login,
-    calls.legacyUrl
-      ? {
-          ...endpoint,
-          endpoint: { ...endpoint.endpoint!, baseUrl: calls.legacyUrl },
-        }
-      : endpoint,
+    {
+      ...(calls.legacyUrl
+        ? {
+            ...endpoint,
+            endpoint: { ...endpoint.endpoint!, baseUrl: calls.legacyUrl },
+          }
+        : endpoint),
+      ...(calls.gatewayManaged ? { managedByGateway: true as const } : {}),
+    },
   ],
   saveCredentialProfileEndpoint: async (id: string, patch: unknown) => {
     calls.saved.push({ id, patch });
@@ -135,6 +140,34 @@ async function enter(input: HTMLInputElement, value: string) {
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
 }
+
+it("keeps local rename and disable controls and explains both credential stores", async () => {
+  const { container: root } = await mountSettings();
+  await vi.waitFor(() => expect(root.textContent).toContain("Team LLM"));
+  expect(root.querySelector('[aria-label="Rename Team LLM"]')).not.toBeNull();
+  expect(root.querySelector('[aria-label="Disable Team LLM"]')).not.toBeNull();
+  expect(root.textContent).toContain(
+    "the gateway holds each endpoint's URL and key",
+  );
+  expect(root.textContent).toContain(
+    "Otherwise, they stay in a private file under PA data",
+  );
+});
+
+it("does not offer unsupported gateway rename or disable, but keeps endpoint actions", async () => {
+  calls.gatewayManaged = true;
+  const { container: root } = await mountSettings();
+  await vi.waitFor(() => expect(root.textContent).toContain("Team LLM"));
+  expect(root.querySelector('[aria-label="Rename Team LLM"]')).toBeNull();
+  expect(root.querySelector('[aria-label="Disable Team LLM"]')).toBeNull();
+  expect(root.querySelector('[aria-label="Enable Team LLM"]')).toBeNull();
+  expect(root.querySelector('[aria-label="Delete Team LLM"]')).not.toBeNull();
+  expect(button(root, "Test")).toBeDefined();
+  expect(button(root, "Save and discover models")).toBeDefined();
+  expect(
+    root.querySelector('[aria-label="Base URL: Team LLM"]'),
+  ).not.toBeNull();
+});
 
 it("refuses a changed invalid URL before saving or discovering", async () => {
   const { container: root } = await mountSettings();

@@ -54,6 +54,12 @@ import { startSpawnBroker } from "./spawnBroker.ts";
 import { ignoreCollectedFileHandle } from "./collectedFileHandle.ts";
 import { startInProcessWorker } from "./workers/inProcessWorker.ts";
 import { startGatewayClientLink } from "./gatewayClientLink.ts";
+import {
+  createRemoteCompatAccount,
+  patchRemoteCompatEndpoint,
+  remoteCompatActive,
+  testRemoteCompatEndpoint,
+} from "./remoteCompatAccounts.ts";
 import { followGatewayCredentialStatuses } from "./gatewayHealth.ts";
 import {
   createRemoteAccount,
@@ -92,6 +98,7 @@ import {
   deleteCredentialProfile,
   listCredentialProfiles,
   patchCredentialProfile,
+  openAiCompatibleEndpointPatch,
   patchOpenAiCompatibleEndpoint,
   subscribeCredentialProfileChanges,
   testOpenAiCompatibleProfile,
@@ -993,13 +1000,21 @@ async function handleRequest(
         );
         if (typeof body.name !== "string" || !isAccountKind(body.provider))
           throw new Error("A name and supported provider are required.");
-        // Client mode: the gateway adds the account with its first login.
+        // Client mode: the gateway adds the account, a login account with its
+        // first login, a compatible one empty (Task-1610).
         if (remoteLoginsActive()) {
-          if (body.provider !== "claude" && body.provider !== "openai-codex")
+          if (
+            body.provider !== "claude" &&
+            body.provider !== "openai-codex" &&
+            body.provider !== "openai-compatible"
+          )
             throw new Error(
               "The gateway manages the accounts of this Pandeck.",
             );
-          const id = await createRemoteAccount(body.provider, body.name);
+          const id =
+            body.provider === "openai-compatible"
+              ? await createRemoteCompatAccount(body.name)
+              : await createRemoteAccount(body.provider, body.name);
           res.writeHead(201, corsJsonHeaders(req));
           res.end(
             JSON.stringify({ profile: credentialProfileSummaryById(id) }),
@@ -1088,18 +1103,29 @@ async function handleRequest(
         res.on("close", () => {
           if (!res.writableFinished) discovery.abort();
         });
-        const result = await testOpenAiCompatibleProfile(
-          profileId,
-          discovery.signal,
-        );
+        // Client mode: discovery goes through the gateway (Task-1610).
+        const result = remoteCompatActive()
+          ? {
+              status: await testRemoteCompatEndpoint(
+                profileId,
+                discovery.signal,
+              ),
+              profile: credentialProfileSummaryById(profileId),
+            }
+          : await testOpenAiCompatibleProfile(profileId, discovery.signal);
         res.writeHead(200, corsJsonHeaders(req));
         res.end(JSON.stringify(result));
         return;
       }
-      const profile = patchOpenAiCompatibleEndpoint(
-        profileId,
-        await readJsonBody<Record<string, unknown>>(req),
-      );
+      const input = await readJsonBody<Record<string, unknown>>(req);
+      let profile;
+      if (remoteCompatActive()) {
+        await patchRemoteCompatEndpoint(
+          profileId,
+          openAiCompatibleEndpointPatch(input),
+        );
+        profile = credentialProfileSummaryById(profileId);
+      } else profile = patchOpenAiCompatibleEndpoint(profileId, input);
       res.writeHead(200, corsJsonHeaders(req));
       res.end(JSON.stringify({ profile }));
     } catch (err) {

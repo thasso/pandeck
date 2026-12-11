@@ -1,5 +1,5 @@
 /**
- * The edge's `VaultPort` over `gateway-vault/1.6` (plan Task-1394,
+ * The edge's `VaultPort` over `gateway-vault/1.7` (plan Task-1394,
  * `vaultMethods.ts`): a vault in its own process, dialed over mutual TLS
  * with each side's self-signed certificate pinned. The edge then holds no
  * refresh token. It dials at once and again with backoff whenever the link
@@ -25,6 +25,7 @@ import type { LeaseProvider, LoginBinding } from "./leases.ts";
 import { LoginNotRun, LoginOutcomeUnknown } from "./logins.ts";
 import type { GatewayProfile } from "./profiles.ts";
 import {
+  COMPAT_RECORD_MINOR,
   GATEWAY_VAULT_PROTOCOL,
   OUTSIDE_ACCOUNTS,
   VAULT_LIMITS,
@@ -590,6 +591,18 @@ export function createRemoteVault(
     const version = connection?.peerVersion;
     return version !== undefined && !vaultSpeaks(version, since);
   };
+  /**
+   * Whether the linked vault keeps no record of `integration`: a token-only
+   * record before its version (`oldVault`), `openai-compatible` (Task-1610)
+   * before 1.7. Asked nothing, such a vault's get is absent and its writes are
+   * unavailable; before the handshake a compatible get is unavailable, never
+   * absent.
+   */
+  const keepsNo = (integration: Integration): boolean => {
+    if (integration !== "openai-compatible") return oldVault(integration);
+    // Unlike `github-pat`, never sent before the handshake named 1.7.
+    return !vaultSpeaks(connection?.peerVersion, COMPAT_RECORD_MINOR);
+  };
   /** Each integration's connect over the link. */
   const connects: {
     [I in OAuthIntegration]: (
@@ -732,7 +745,7 @@ export function createRemoteVault(
     // it (Task-1566 O2, Task-1607): it keeps none, so a get is absent and a
     // write fails.
     integrationPut: async (userId, integration, credential) => {
-      if (oldVault(integration)) return { ok: false, unavailable: true };
+      if (keepsNo(integration)) return { ok: false, unavailable: true };
       let unsealed = false;
       const outcome = await integrationCall(
         VAULT_METHODS.integrationPut,
@@ -747,17 +760,22 @@ export function createRemoteVault(
       return unsealed ? { ok: false, unsealed: true } : outcome;
     },
     integrationGet: (userId, integration, { signal } = {}) =>
-      oldVault(integration)
-        ? Promise.resolve({ ok: false, absent: true })
-        : integrationCall(
-            VAULT_METHODS.integrationGet,
-            { userId, integration },
-            decodeRecord,
-            INTEGRATION_GET_TIMEOUT_MS,
-            signal,
-          ),
+      // Before the handshake the vault's version is unknown: a compatible
+      // record read as absent would let a save replace the user's other keys.
+      integration === "openai-compatible" &&
+      connection?.peerVersion === undefined
+        ? Promise.resolve({ ok: false, unavailable: true })
+        : keepsNo(integration)
+          ? Promise.resolve({ ok: false, absent: true })
+          : integrationCall(
+              VAULT_METHODS.integrationGet,
+              { userId, integration },
+              decodeRecord,
+              INTEGRATION_GET_TIMEOUT_MS,
+              signal,
+            ),
     integrationClear: (userId, integration) =>
-      oldVault(integration)
+      keepsNo(integration)
         ? Promise.resolve({ ok: false, unavailable: true })
         : integrationCall(
             VAULT_METHODS.integrationClear,

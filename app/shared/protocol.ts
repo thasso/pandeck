@@ -17,6 +17,7 @@ import type {
 } from "./speechSynthesis.ts";
 export * from "./speechSynthesis.ts";
 import { CLAUDE_SDK_PROVIDER, type Harness } from "./harnesses.ts";
+import type { OpenAiCompatibleThinkingFormat } from "./openAiCompatibleValidation.ts";
 import type {
   SessionCompactionWindow,
   SpawnCompactionWindow,
@@ -439,6 +440,8 @@ export interface CredentialProfileSummary {
     command: string;
     detail: string;
   };
+  /** Gateway-owned compatible account: name and enabled state cannot be edited locally. */
+  managedByGateway?: true;
   /** An OpenAI-compatible account's endpoint; never its key. Absent for every other kind. */
   endpoint?: OpenAiCompatibleEndpointSummary;
   /**
@@ -1044,24 +1047,12 @@ export interface WorktreeSettings {
   remoteFetchMinutes: number;
 }
 
-/**
- * How an OpenAI-compatible endpoint takes thinking control — pi's
- * `thinkingFormat` values that need no further configuration. "none" sends
- * none and treats every model as non-reasoning.
- */
-export const OPENAI_COMPATIBLE_THINKING_FORMATS = [
-  "none",
-  "openai",
-  "openrouter",
-  "deepseek",
-  "together",
-  "zai",
-  "qwen",
-  "qwen-chat-template",
-  "string-thinking",
-] as const;
-export type OpenAiCompatibleThinkingFormat =
-  (typeof OPENAI_COMPATIBLE_THINKING_FORMATS)[number];
+// The thinking formats live with the import-free endpoint rules, which the
+// credential gateway also reads (`openAiCompatibleValidation.ts`).
+export {
+  OPENAI_COMPATIBLE_THINKING_FORMATS,
+  type OpenAiCompatibleThinkingFormat,
+} from "./openAiCompatibleValidation.ts";
 
 /** A model discovered from an OpenAI-compatible endpoint's `/models`. */
 export interface OpenAiCompatibleModelInfo {

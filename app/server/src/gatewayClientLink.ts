@@ -38,7 +38,12 @@
  * named 1.7 or later. Every Forgejo request (gateway client 1.8, Task-1607)
  * goes out as `forgejo.api` through `remoteForgejo.ts`, only to an edge
  * whose handshake named 1.8 or later; its answer is decoded for the call's
- * own body bound.
+ * own body bound. OpenAI-compatible accounts (1.9, Task-1610) are the
+ * gateway's as well, key in its vault: the mirror carries their endpoint
+ * without a key, and `remoteCompatAccounts.ts` creates, edits and tests them
+ * through the port installed here, which sends `compat.save` only to an
+ * edge that named 1.9 or later and answers once the re-listed mirror shows
+ * the save.
  */
 import {
   mirrorRemoteCredentialProfiles,
@@ -50,11 +55,14 @@ import type { GithubGatewayRequest } from "./githubClient.ts";
 import {
   CLIENT_METHODS,
   FORGEJO_API_MINOR,
+  COMPAT_ACCOUNTS_MINOR,
+  COMPAT_FAILURES,
   GATEWAY_CLIENT_PROTOCOL,
   GITHUB_API_PAT_MINOR,
   FileAnswerRefusal,
   decodeAccounts,
   decodeClientIdentity,
+  decodeCompatSaved,
   decodeFileAnswer,
   decodeForgejoApiAnswer,
   decodeGithubApiAnswer,
@@ -70,6 +78,7 @@ import {
   decodeUploadReleaseAnswer,
   gatewayClientSpeaks,
   encodeClientMessage,
+  isCompatFailure,
   UNKNOWN_LOGIN,
   type ClientAccount,
 } from "./gateway/clientMethods.ts";
@@ -118,6 +127,11 @@ import {
   type RemoteToolAnswer,
   type RemoteToolDescriptor,
 } from "./remoteTools.ts";
+import {
+  COMPAT_UNSUPPORTED_TEXT,
+  RemoteCompatRefusal,
+  installRemoteCompatPort,
+} from "./remoteCompatAccounts.ts";
 import type { Payload } from "./workerProtocol/codec.ts";
 import {
   UNKNOWN_METHOD,
@@ -442,6 +456,21 @@ export function startGatewayClientLink(
     }
   };
 
+  // Discovery and server-side runs own the same single-flight server lease.
+  // A second grant would revoke the first at the edge.
+  const serverAccess = (profileId: string): Promise<EngineGatewayAccess> => {
+    if (closing) return Promise.reject(new GatewayUnavailableError());
+    const known = serverLeases.get(profileId);
+    if (known) return known;
+    const granting = grantClientLease(profileId);
+    serverLeases.set(profileId, granting);
+    void granting.catch(() => {
+      if (serverLeases.get(profileId) === granting)
+        serverLeases.delete(profileId);
+    });
+    return granting;
+  };
+
   const uninstallLogins = installRemoteLoginPort({
     async start(start) {
       if (!(await readyWithin(READY_TIMEOUT_MS)))
@@ -490,6 +519,39 @@ export function startGatewayClientLink(
         throw err;
       }
     },
+  });
+  const uninstallCompat = installRemoteCompatPort({
+    async save(save) {
+      if (!(await readyWithin(READY_TIMEOUT_MS)))
+        throw new Error(GATEWAY_LOGIN_UNAVAILABLE_TEXT);
+      const opened = connection;
+      if (!opened) throw new Error(GATEWAY_LOGIN_UNAVAILABLE_TEXT);
+      if (!gatewayClientSpeaks(opened.peerVersion, COMPAT_ACCOUNTS_MINOR))
+        throw new Error(COMPAT_UNSUPPORTED_TEXT);
+      let accountId: string;
+      try {
+        accountId = decodeCompatSaved(
+          await opened.request(
+            CLIENT_METHODS.compatSave,
+            encodeClientMessage({ ...save }),
+          ),
+        );
+      } catch (err) {
+        // Only the fixed texts this server knows; never the gateway's own.
+        if (err instanceof WorkerRequestError && isCompatFailure(err.code))
+          throw new RemoteCompatRefusal(err.code, COMPAT_FAILURES[err.code]);
+        throw err;
+      }
+      // The mirror shows the save before it is answered.
+      mirror(
+        decodeAccounts(
+          await request(CLIENT_METHODS.listAccounts, encodeClientMessage({})),
+        ),
+      );
+      log(`${CLIENT_METHODS.compatSave} (account ${accountId}): ok`);
+      return accountId;
+    },
+    access: serverAccess,
   });
   const integrationRequest = async (
     method: string,
@@ -999,17 +1061,7 @@ export function startGatewayClientLink(
         throw new GatewayUnavailableError();
       }
     },
-    serverAccess(profileId) {
-      const known = serverLeases.get(profileId);
-      if (known) return known;
-      const granting = grantClientLease(profileId);
-      serverLeases.set(profileId, granting);
-      granting.catch(() => {
-        if (serverLeases.get(profileId) === granting)
-          serverLeases.delete(profileId);
-      });
-      return granting;
-    },
+    serverAccess,
     async bindLeaseSession(leaseId, sessionId) {
       try {
         await request(
@@ -1053,8 +1105,10 @@ export function startGatewayClientLink(
     async close() {
       if (closing) return;
       closing = true;
+      serverLeases.clear();
       uninstall();
       uninstallLogins();
+      uninstallCompat();
       uninstallIntegrations();
       github.uninstall();
       forgejo.uninstall();

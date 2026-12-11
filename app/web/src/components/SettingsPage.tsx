@@ -669,7 +669,7 @@ export function CredentialProfileCard({
   connectionDisabled?: boolean;
   /** The connection action this card started is running. */
   connectionBusy?: boolean;
-  onToggle: () => void;
+  onToggle?: (() => void) | undefined;
   onToggleEnterprise: (enterprise: boolean) => void;
   onPriority: (priority: number) => void;
   onConnect: () => void;
@@ -756,11 +756,13 @@ export function CredentialProfileCard({
         ) : null}
       </div>
       <div className="mt-3 flex items-center justify-between gap-3">
-        <Switch
-          checked={profile.enabled}
-          aria-label={`${profile.enabled ? "Disable" : "Enable"} ${profile.name}`}
-          onCheckedChange={onToggle}
-        />
+        {onToggle ? (
+          <Switch
+            checked={profile.enabled}
+            aria-label={`${profile.enabled ? "Disable" : "Enable"} ${profile.name}`}
+            onCheckedChange={onToggle}
+          />
+        ) : null}
         <Button
           variant="outline"
           disabled={!clearsLogin && connectionDisabled}
@@ -1158,7 +1160,7 @@ function CredentialProfilesSection({
               <h3 className="text-sm font-semibold">{title}</h3>
               <p className="mt-1 text-sm text-muted-foreground">
                 {endpoints
-                  ? "Each endpoint keeps its URL and key in its own private file under PA data."
+                  ? "In client mode, the gateway holds each endpoint's URL and key. Otherwise, they stay in a private file under PA data."
                   : "Profiles are isolated under PA data. Tokens never enter the browser or app settings."}
               </p>
             </div>
@@ -1308,7 +1310,9 @@ function CredentialProfilesSection({
                   connectionBusy={
                     testing.has(profile.id) || clearing.has(profile.id)
                   }
-                  onToggle={() => void toggle()}
+                  onToggle={
+                    profile.managedByGateway ? undefined : () => void toggle()
+                  }
                   onToggleEnterprise={(enterprise) =>
                     void setCredentialProfileEnterprise(profile.id, enterprise)
                       .then(refresh)
@@ -1328,7 +1332,9 @@ function CredentialProfilesSection({
                   }}
                   {...(!protectedProfile
                     ? {
-                        onRename: () => void rename(),
+                        ...(!profile.managedByGateway
+                          ? { onRename: () => void rename() }
+                          : {}),
                         onDelete: () => void remove(),
                       }
                     : {})}

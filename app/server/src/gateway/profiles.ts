@@ -1,9 +1,11 @@
 /**
  * The gateway's profile registry (`docs/workers.md` "Credentials"): the
  * accounts the server syncs over control, each naming its provider and, for a
- * login, its token file. An OpenAI-compatible account has none: its endpoint
- * and key arrive by `compat.set`, in memory only. A grant binds its lease
- * from here, never from the request (C5).
+ * login, its token file. An OpenAI-compatible account has none. A
+ * server-pushed one's endpoint and key arrive by `compat.set`, in memory
+ * only; an edge-owned one (a client user's, Task-1610) carries its endpoint
+ * metadata here (`compatEndpoint.ts`), never its key, which only the vault
+ * holds. A grant binds its lease from here, never from the request (C5).
  *
  * `enabled` and `name` are recorded and never enforced on a lease: disabling an
  * account takes effect at the server's next turn, so the gateway never ends a
@@ -12,6 +14,7 @@
  * its leases, which the control endpoint does.
  */
 import { isAbsolute } from "node:path";
+import { parseCompatEndpoint, type CompatEndpoint } from "./compatEndpoint.ts";
 import type { LeaseProvider } from "./leases.ts";
 
 /** A profile with a login: renewal, login holds and the fence apply. */
@@ -25,11 +28,16 @@ export interface LoginProfile {
 }
 
 /** An OpenAI-compatible account: no token file, no renewal, no login hold. */
-interface EndpointProfile {
+export interface EndpointProfile {
   id: string;
   provider: "openai-compatible";
   name: string;
   enabled: boolean;
+  /**
+   * An edge-owned account's endpoint metadata; absent on one the server
+   * pushes, whose endpoint lives only in memory (`compatUpstream.ts`).
+   */
+  endpoint?: CompatEndpoint;
 }
 
 export type GatewayProfile = LoginProfile | EndpointProfile;
@@ -65,12 +73,12 @@ export function isAbsolutePath(value: unknown): value is string {
 /**
  * A profile from the wire or the state file, or undefined when malformed: a
  * login needs its token file, and an OpenAI-compatible account must not name
- * one.
+ * one; only it may carry endpoint metadata, checked whole.
  */
 export function parseProfile(value: unknown): GatewayProfile | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value))
     return undefined;
-  const { id, provider, name, enabled, tokenFile } = value as Record<
+  const { id, provider, name, enabled, tokenFile, endpoint } = value as Record<
     string,
     unknown
   >;
@@ -81,10 +89,15 @@ export function parseProfile(value: unknown): GatewayProfile | undefined {
     typeof enabled !== "boolean"
   )
     return undefined;
-  if (provider === "openai-compatible")
-    return tokenFile === undefined
-      ? { id, provider, name, enabled }
+  if (provider === "openai-compatible") {
+    if (tokenFile !== undefined) return undefined;
+    if (endpoint === undefined) return { id, provider, name, enabled };
+    const parsed = parseCompatEndpoint(endpoint);
+    return parsed
+      ? { id, provider, name, enabled, endpoint: parsed }
       : undefined;
+  }
+  if (endpoint !== undefined) return undefined;
   if (!isLeaseProvider(provider) || !isAbsolutePath(tokenFile))
     return undefined;
   return { id, provider, name, enabled, tokenFile };

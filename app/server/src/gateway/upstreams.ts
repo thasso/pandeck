@@ -146,11 +146,22 @@ export function isAllowed(
   );
 }
 
-/** The one request `/compat` forwards, under the pushed base path. */
+/**
+ * What `/compat` forwards, under the target's base path: chat completions,
+ * and (Task-1610) a server lease's `GET <basePath>/models`, Pandeck's model
+ * discovery. An engine lease gets chat completions only.
+ */
 export function isCompatAllowed(
   route: Route,
   method: string | undefined,
   basePath: string,
+  kind: LeaseOwnership["kind"] | undefined,
 ): boolean {
-  return method === "POST" && route.pathname === `${basePath}/chat/completions`;
+  if (method === "POST")
+    return route.pathname === `${basePath}/chat/completions`;
+  return (
+    kind === "server" &&
+    method === "GET" &&
+    route.pathname === `${basePath}/models`
+  );
 }

@@ -702,10 +702,11 @@ async function storedHolds(stateDir: string): Promise<StoredHolds> {
 const settled = () =>
   new Promise<void>((resolve) => setImmediate(() => setImmediate(resolve)));
 
-test("AC1: gateway control 1.4 welcomes 1.0 to 1.3 dialers too, and refuses 2.0", async () => {
-  assert.equal(GATEWAY_CONTROL_VERSION, "gateway-control/1.4");
+test("AC1: gateway control 1.5 welcomes older 1.x dialers too, and refuses 2.0", async () => {
+  assert.equal(GATEWAY_CONTROL_VERSION, "gateway-control/1.5");
   const gw = await gateway();
   for (const version of [
+    "gateway-control/1.5",
     "gateway-control/1.4",
     "gateway-control/1.3",
     "gateway-control/1.2",
@@ -713,7 +714,7 @@ test("AC1: gateway control 1.4 welcomes 1.0 to 1.3 dialers too, and refuses 2.0"
     "gateway-control/1.0",
   ])
     assert.deepEqual(await rawHandshake(gw, version), [
-      { type: "welcome", version: "gateway-control/1.4" },
+      { type: "welcome", version: "gateway-control/1.5" },
     ]);
   const refused = await rawHandshake(gw, "gateway-control/2.0");
   assert.equal(refused.length, 1);
@@ -1089,7 +1090,7 @@ test("AC3, AC16: compat.set and compat.clear name a registered compatible profil
       { baseUrl: `${a.baseUrl}?q=1` },
       { baseUrl: `${a.baseUrl}#f` },
       { apiKey: 5 },
-      { apiKey: undefined },
+      { apiKey: null },
       { apiKey: "" },
       { apiKey: `${LONG_KEY}k` },
       { apiKey: HEADER_INJECTING_KEY },
@@ -1197,11 +1198,11 @@ test("AC15: profiles.credential decodes only a profile id and a boolean", () => 
     );
 });
 
-test("AC15: gateway control 1.4 still welcomes a 1.2 dialer", async () => {
-  assert.equal(GATEWAY_CONTROL_VERSION, "gateway-control/1.4");
+test("AC15: gateway control 1.5 still welcomes a 1.2 dialer", async () => {
+  assert.equal(GATEWAY_CONTROL_VERSION, "gateway-control/1.5");
   const gw = await gateway();
   assert.deepEqual(await rawHandshake(gw, "gateway-control/1.2"), [
-    { type: "welcome", version: "gateway-control/1.4" },
+    { type: "welcome", version: "gateway-control/1.5" },
   ]);
 });
 
