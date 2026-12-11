@@ -1359,13 +1359,15 @@ from options: `ui.port` (8793), `ui.publicOrigin` (canonical
 pair (`ui.certFile`/`ui.keyFile`, or the generated one),
 `ui.oidc.{issuer,clientId}` (Google by default), the allow rule
 (`ui.allow.{emails,emailDomains,claims}`, at least one email or domain; the
-first admitted sign-in creates its user), `ui.githubPersonalTokens` and an
-optional `ui.atlassian.{site,emailFromSignIn}`. With `google.clientId` the page
-offers "Connect Google", and the vault gets `--integrations-config` with that
-client. The client secret stays with the vault. Put the page behind a reverse
-proxy on the same host that trusts `ui-tls/cert.pem` with server name
-`localhost`. Add `<origin>/auth/callback` and, for Google,
-`<origin>/auth/google/callback` to the OAuth client's redirect URIs.
+first admitted sign-in creates its user), `ui.githubPersonalTokens`,
+`ui.context7` and `ui.braveSearch` (Task-1609, default off: the edge offers
+Context7 or Brave Search keys and `keyed.api` only when on) and an optional
+`ui.atlassian.{site,emailFromSignIn}`. With `google.clientId` the page offers
+"Connect Google", and the vault gets `--integrations-config` with that client.
+The client secret stays with the vault. Put the page behind a reverse proxy on
+the same host that trusts `ui-tls/cert.pem` with server name `localhost`. Add
+`<origin>/auth/callback` and, for Google, `<origin>/auth/google/callback` to the
+OAuth client's redirect URIs.
 
 **Secrets.** `ui.oidc.clientSecretFile` and `google.clientSecretFile` are
 absolute runtime paths outside the Nix store, such as a root-owned 0600 file

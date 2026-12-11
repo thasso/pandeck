@@ -2066,18 +2066,19 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.10`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.11`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
   its `credential: "pat"`, Task-1566, 1.8 `forgejo.api`, Task-1607, 1.9
   `compat.save` and compatible accounts, Task-1610, 1.10 read-only `jira.api`,
-  Task-1399, and a peer of any 1.x connects), on the worker protocol's framing:
-  `client.hello`, `accounts.list` and the gateway's `accounts.changed`,
-  `leases.grant`, `leases.client` (the server's own requests, one lease per
-  account and client), `leases.bindSession`, `leases.revoke` and
-  `leases.reconcileWorker`, all on the calling client's leases and its user's
-  accounts only; `accounts.remove`; and the login API below.
+  Task-1399, 1.11 `keyed.api`, Task-1609, and a peer of any 1.x connects), on
+  the worker protocol's framing: `client.hello`, `accounts.list` and the
+  gateway's `accounts.changed`, `leases.grant`, `leases.client` (the server's
+  own requests, one lease per account and client), `leases.bindSession`,
+  `leases.revoke` and `leases.reconcileWorker`, all on the calling client's
+  leases and its user's accounts only; `accounts.remove`; and the login API
+  below.
 - **OpenAI-compatible accounts** (1.9, Task-1610). `accounts.list` and
   `accounts.changed` carry the user's compatible accounts, with
   `needsLogin: false` and
@@ -4865,6 +4866,39 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   other-site refusals invalidate readiness and force a refresh. Older edges have
   no Jira read config and receive no `jira.api` call.
 
+- **Context7 and Brave Search forwarding** (`gateway-client/1.11`, Task-1609;
+  `gatewayTools/keyedApi.ts`, decoded in `gateway/clientMethods.ts`). Pandeck's
+  Context7 tools, `web_search` and their Settings Tests use
+  `keyed.api {service, route, query}` through the injected tool host, with the
+  user's sealed `context7` or `brave` key from the vault. Each service is behind
+  its own edge switch (the UI config's `context7` and `braveSearch`, default
+  off, read once at edge start). With a switch off the listener answers
+  `keyed_not_offered` before the vault, the host or the network, even when a key
+  is stored.
+
+  The request carries exactly those members: `service` is `context7` or `brave`,
+  `route` a string, `query` an object of string values. The host admits only
+  `context7/libs.search` (`libraryName`, optional `query`), `context7/context`
+  (`libraryId`, `query`, optional `type` fixed to `json`) and `brave/web.search`
+  (`q`, optional `count` 1-10), else `keyed_not_allowed` before the vault is
+  asked. Free-text values (`query`, `q`, `libraryName`, `libraryId`) are
+  forwarded unchanged, newline and tab included; their only bound is the 1 MiB
+  serialized request, past which the decode refuses with `invalid_params` naming
+  1 MiB. That bound is an accepted exception (Task-1609 D3), not a proven match
+  for the upstream services' own limits.
+
+  The host sends a `GET` to the fixed origin (`https://context7.com/api/v2/…`
+  with `Authorization: Bearer`, `https://api.search.brave.com/res/v1/web/search`
+  with `X-Subscription-Token`), follows no redirect, and reads a 2xx body under
+  a running 4 MiB bound. Eight slots per client are held until the answer
+  settles; the ninth call gets `keyed_busy` before any vault read. Calls have a
+  30 s deadline. Answers are `{ok:true, body}` or `{ok:false, code, status?}`.
+  Fixed codes are `keyed_not_allowed`, `keyed_not_offered`, `key_not_connected`,
+  `key_rejected` (401 or 403), `upstream_http` (only it carries the status),
+  `keyed_busy`, `timeout`, `cancelled`, `result_too_large`, `vault_locked`,
+  `vault_unavailable`, `failed` (a redirect too). Log lines hold service, route,
+  code, status and time only, never a key or a query value.
+
 - **GitHub API forwarding** (`gateway-client/1.6`, Task-1448;
   `gateway/githubApi.ts`, decoded in `gateway/clientMethods.ts`, Pandeck's side
   in `remoteGithub.ts`).
@@ -5272,7 +5306,11 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub and
   boolean refuses the file with the fixed "githubPersonalTokens must be true or
   false") lets users store a GitHub personal access token ("GitHub personal
   access token" below); it is read once at edge start and needs a sealing vault.
-  An optional
+  Optional top-level `"context7": true` and `"braveSearch": true` (Task-1609,
+  default `false`, the same boolean rule and fixed refusal text with their own
+  name) offer Context7 and Brave Search through the gateway ("Context7 and Brave
+  Search API keys" below, `keyed.api` above); each is read once at edge start
+  and needs a sealing vault. An optional
   `"google": {"clientId": "<Google OAuth client id>", "clientSecret"?: "…", "scopes"?: […]}`
   (Task-1573) turns on "Connect Google" with `clientId` ("Google connection"
   below); without `clientId` nothing Google shows. It is a second, separate
@@ -5689,6 +5727,28 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub and
     and a fixed text per problem and refusal. A Check's `rejected` stays on the
     row until the token changes.
 
+  - **Context7 and Brave Search API keys** (Task-1609), each only with its UI
+    config switch, top-level `context7: true` or `braveSearch: true` (booleans;
+    absent is `false`; read once at edge start). Off, every route under
+    `/api/integrations/context7` or `/api/integrations/brave` answers a
+    signed-in page `404` before the body is parsed or the vault is asked.
+    `GET /api/integrations/<service>` → `{configured, addedAt?, problem?}`,
+    never the key; `POST …/set {key}` (exactly that member, 1-600 characters,
+    else `400 bad_request` with no call) → the same shape; `POST …/check` → the
+    same shape after one probe with the stored key; `POST …/clear` → 204. A set
+    checks the key's shape first (printable ASCII, 1-512 characters, else
+    `integration_invalid` with no network call), then probes the fixed origin
+    the way Pandeck's local Test does (Context7 `libs/search?libraryName=react`,
+    Brave `web/search?q=test&count=1`; 15 s, no redirect, body never read; 401
+    or 403 is `422 integration_rejected`, anything else that is not 2xx
+    `502 integration_unreachable`) and stores the sealed record
+    `{token, addedAt}`. A record that does not decode has
+    `problem: "reconnect"`; a check adds `rejected`. A set, check or clear runs
+    one at a time per user and service (`integration_busy`), and a set the vault
+    cannot seal is `503 vault_unsealed`. Log lines are
+    `ui integration context7|brave: set|check|clear ok|refused (<code>)|failed user=<id>`.
+    The page's cards are Task-1609's second milestone.
+
   - `GET /api/clients` → `{clients: [{id, label, createdAt, mcpToken}]}`, the
     user's clients that are not revoked, `mcpToken` a boolean.
     `POST /api/clients/code {label}` → `{code, validForSeconds: 900}`;
@@ -5781,16 +5841,17 @@ The vault can run as its own process on another machine (Task-1394, M20), so the
 edge holds no refresh token. Renewal, the token files, the writer lane and the
 login runs then execute in the vault process (`gateway/vaultServer.ts`); the
 edge reaches it through `gateway/remoteVault.ts`, a `VaultPort` over
-**`gateway-vault/1.7`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and an
+**`gateway-vault/1.9`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and an
 edge whose vault lacks `integrations.connect` (1.1), Slack (1.2), GitHub (1.3)
 or Google (1.5) gets `unavailable` for it, so upgrade the vault first; for a
 vault without `github-pat` (1.4) or `forgejo` (1.6) the edge sends nothing and a
 get answers `absent`; a vault without `openai-compatible` (1.7) is sent no
 compatible request: a put or clear answers `unavailable`, and before the
 handshake a compatible get answers `unavailable`, never `absent`, so a save
-cannot replace the user's other keys. `startGateway`'s `vault` option selects
-it; without it the vault runs in the edge's process, as the server's local
-gateway does.
+cannot replace the user's other keys; a vault before 1.9 (1.8 is reserved for
+Task-1620) is sent no `context7` or `brave` record, and a get answers `absent`.
+`startGateway`'s `vault` option selects it; without it the vault runs in the
+edge's process, as the server's local gateway does.
 
 - **Link.** Worker-protocol framing over mutual TLS. Each side has its own key
   and self-signed certificate and trusts exactly the other's, inside its dates,
@@ -5813,11 +5874,12 @@ gateway does.
   `integrations.get` and `integrations.clear` (a user's integration credential
   under `integration` `atlassian` or, 1.2, `slack` or, 1.3, `github` or, 1.4,
   `github-pat` or, 1.5, `google` or, 1.6, `forgejo`, at most 16 KiB, or, 1.7,
-  `openai-compatible`, at most 192 KiB (`MAX_COMPAT_CREDENTIAL`), put, get and
-  clear only; an API token, personal access token or compatible-keys record
-  stays opaque, an OAuth record answers its access view or `rejected`; a put for
-  `slack`, `github` or `google` is refused, since only a connect writes those
-  records, and a `github-pat` or `forgejo` put on a vault that does not seal is
+  `openai-compatible`, at most 192 KiB (`MAX_COMPAT_CREDENTIAL`), or, 1.9,
+  `context7` or `brave`, at most 16 KiB, put, get and clear only; an API token,
+  personal access token or compatible-keys record stays opaque, an OAuth record
+  answers its access view or `rejected`; a put for `slack`, `github` or `google`
+  is refused, since only a connect writes those records, and a `github-pat`,
+  `forgejo`, `context7` or `brave` put on a vault that does not seal is
   `vault_unsealed`), `github.token` (1.3, `{userId, owner, repo}` and nothing
   else, answering a read installation token, `denied`, `absent`, `rejected`,
   `locked` or `unavailable`), and `integrations.connect` (1.1, `slack` 1.2,
