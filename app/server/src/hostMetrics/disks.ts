@@ -52,6 +52,9 @@ export class DiskSampler {
       Promise.all(mounts.map((mount) => this.space(mount.path))),
       this.options.readDiskstats?.().catch(() => null) ?? null,
     ]);
+    // A failed diskstats read leaves no counter to diff against: the next
+    // reading primes, rather than spreading two intervals' busy time over one.
+    if (diskstats === null) this.prevTicks.clear();
     const disks: HostDiskSample[] = [];
     mounts.forEach((mount, index) => {
       const space = spaces[index];

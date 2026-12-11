@@ -80,10 +80,18 @@ const DATA_ONLY: DiskMount[] = [
  * The Data volume plus local volumes under `/Volumes`, from `/sbin/mount`
  * (once a minute, not per sample). Its APFS containers count once each.
  */
-async function scanDarwinDisks(io: DarwinIo): Promise<DiskMount[]> {
-  const disks = selectDarwinDisks(
-    parseDarwinMount(await io.run("/sbin/mount", [])),
-  );
+async function scanDarwinDisks(
+  io: DarwinIo,
+  onError: (err: unknown) => void,
+): Promise<DiskMount[]> {
+  let mountText: string;
+  try {
+    mountText = await io.run("/sbin/mount", []);
+  } catch (err) {
+    onError(err);
+    return DATA_ONLY;
+  }
+  const disks = selectDarwinDisks(parseDarwinMount(mountText));
   return disks.some((disk) => disk.path === DATA_VOLUME)
     ? disks
     : [...DATA_ONLY, ...disks];
@@ -102,7 +110,8 @@ export function createDarwinSource(io: DarwinIo = nodeIo): HostMetricsSource {
   let prevNet: NetCounters | null = null;
   // I/O busy needs IOKit counters no stock command prints cheaply.
   const disks = new DiskSampler({
-    scan: () => scanDarwinDisks(io),
+    scan: () =>
+      scanDarwinDisks(io, (err) => warnOnce("disk-list", warned, err)),
     statfs: (path) => io.statfs(path),
     onScanError: (err) => warnOnce("disk-list", warned, err),
   });
@@ -145,10 +154,14 @@ export function createDarwinSource(io: DarwinIo = nodeIo): HostMetricsSource {
   }
 
   async function net(elapsedMs: number | null): Promise<HostNetSample | null> {
+    // Cleared before the read: a failed `netstat` leaves nothing to diff
+    // against, so the next reading primes instead of spreading two intervals'
+    // worth of bytes over one.
+    const prev = prevNet;
+    prevNet = null;
     const counters = parseNetstatIbn(
       await io.run("/usr/sbin/netstat", ["-ibn"]),
     );
-    const prev = prevNet;
     prevNet = counters;
     if (!counters || !prev || !elapsedMs) return null;
     const rx = counterRate(prev.rxBytes, counters.rxBytes, elapsedMs);

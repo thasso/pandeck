@@ -84,4 +84,27 @@ describe("DiskSampler", () => {
     expect(later.map((disk) => disk.path)).toEqual(["/"]);
     expect(errors).toHaveLength(1);
   });
+
+  it("primes busy time again after a failed diskstats read", async () => {
+    const stats: (string | null)[] = [
+      diskstats(0, 0),
+      null,
+      diskstats(600, 0),
+      diskstats(900, 0),
+    ];
+    const sampler = new DiskSampler({
+      scan: async () => [mount("root", "/", 0)],
+      statfs: async () => SPACE,
+      readDiskstats: async () => {
+        const next = stats.shift();
+        if (!next) throw new Error("EIO");
+        return next;
+      },
+    });
+    await sampler.sample(0, null);
+    expect((await sampler.sample(3_000, 3_000))[0]?.busyPct).toBeNull();
+    // 600 ms busy over 6 s, not over the last 3 s.
+    expect((await sampler.sample(6_000, 3_000))[0]?.busyPct).toBeNull();
+    expect((await sampler.sample(9_000, 3_000))[0]?.busyPct).toBe(10);
+  });
 });

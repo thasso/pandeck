@@ -131,10 +131,14 @@ export async function createLinuxSource(
   async function cpu(elapsedMs: number | null): Promise<HostCpuSample | null> {
     const load1 = loadavg()[0] ?? null;
     if (limits) {
+      // Taken before the read: a failed read leaves nothing to diff against,
+      // so the next reading primes instead of spreading two intervals' worth
+      // of counter over one.
+      const prev = prevCgroupUsec;
+      prevCgroupUsec = null;
       const usec = parseCgroupCpuUsageUsec(
         await io.readText(`${CGROUP}/cpu.stat`),
       );
-      const prev = prevCgroupUsec;
       prevCgroupUsec = usec;
       const cores = limits.cores ?? machineCores;
       if (usec === null || prev === null || !elapsedMs || usec < prev)
@@ -142,8 +146,9 @@ export async function createLinuxSource(
       const pct = clampPct(((usec - prev) / 1000 / elapsedMs / cores) * 100);
       return { pct, load1, cores };
     }
-    const times = parseProcStat(await io.readText("/proc/stat"));
     const prev = prevCpu;
+    prevCpu = null;
+    const times = parseProcStat(await io.readText("/proc/stat"));
     prevCpu = times;
     const pct = times && prev ? cpuBusyPct(prev, times) : null;
     return pct === null ? null : { pct, load1, cores: machineCores };
@@ -186,8 +191,10 @@ export async function createLinuxSource(
   }
 
   async function net(elapsedMs: number | null): Promise<HostNetSample | null> {
-    const counters = parseNetDev(await io.readText("/proc/net/dev"));
+    // Cleared before the read, like the CPU counters (see `cpu`).
     const prev = prevNet;
+    prevNet = null;
+    const counters = parseNetDev(await io.readText("/proc/net/dev"));
     prevNet = counters;
     if (!counters || !prev || !elapsedMs) return null;
     const rx = counterRate(prev.rxBytes, counters.rxBytes, elapsedMs);

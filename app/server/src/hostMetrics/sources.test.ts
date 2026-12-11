@@ -22,6 +22,9 @@ const MOUNTINFO = `65 1 254:0 / / rw,relatime shared:1 - ext4 /dev/mapper/cryptr
 68 65 0:25 / /run rw,nosuid,nodev shared:2 - tmpfs tmpfs rw,size=12317916k
 `;
 
+/** A queue entry that makes that read fail. */
+const FAIL = "<read fails>";
+
 /** Each path answers its queue in order, repeating the last entry. */
 function linuxIo(files: Record<string, string[]>): LinuxIo {
   const queues = new Map(
@@ -33,7 +36,9 @@ function linuxIo(files: Record<string, string[]>): LinuxIo {
     async readText(path) {
       const queue = queues.get(path);
       if (!queue) throw new Error(`ENOENT: ${path}`);
-      return queue.length > 1 ? queue.shift()! : queue[0]!;
+      const next = queue.length > 1 ? queue.shift()! : queue[0]!;
+      if (next === FAIL) throw new Error(`EIO: ${path}`);
+      return next;
     },
     statfs: async () => ROOT_FS,
     rdevOf: async () => {
@@ -168,6 +173,42 @@ const core = (user: number, idle: number) => ({
   times: { user, nice: 0, sys: 0, idle, irq: 0 },
 });
 
+describe("rates after a failed read", () => {
+  it("primes again instead of spreading two intervals over one", async () => {
+    const source = await createLinuxSource(
+      linuxIo({
+        "/sys/fs/cgroup/cpu.max": ["200000 100000\n"],
+        "/sys/fs/cgroup/memory.max": ["4294967296\n"],
+        "/sys/fs/cgroup/memory.current": ["1\n"],
+        "/sys/fs/cgroup/cpu.stat": [
+          "usage_usec 0\n",
+          FAIL,
+          "usage_usec 6000000\n",
+          "usage_usec 9000000\n",
+        ],
+        "/proc/meminfo": [MEMINFO],
+        "/proc/net/dev": [
+          netDev(0, 0),
+          FAIL,
+          netDev(60_000, 6_000),
+          netDev(90_000, 9_000),
+        ],
+      }),
+    );
+    await source.sample(0);
+    const failed = await source.sample(3_000);
+    expect(failed.cpu).toBeNull();
+    expect(failed.net).toBeNull();
+    // Counters moved over 6 s; dividing that by the last 3 s would double it.
+    const recovered = await source.sample(6_000);
+    expect(recovered.cpu).toBeNull();
+    expect(recovered.net).toBeNull();
+    const steady = await source.sample(9_000);
+    expect(steady.cpu?.pct).toBeCloseTo(50);
+    expect(steady.net).toEqual({ rxBytesPerSec: 10_000, txBytesPerSec: 1_000 });
+  });
+});
+
 describe("createDarwinSource", () => {
   it("samples with vm_stat, sysctl and netstat, never os.freemem", async () => {
     const calls: string[] = [];
@@ -225,6 +266,55 @@ describe("createDarwinSource", () => {
     expect(calls).toContain("/usr/sbin/netstat -ibn");
     // The volume list is read once, not per sample.
     expect(calls.filter((call) => call === "/sbin/mount")).toHaveLength(1);
+  });
+
+  it("measures the Data volume when the mount table cannot be read", async () => {
+    const io: DarwinIo = {
+      async run(file) {
+        if (file === "/usr/bin/vm_stat") return VM_STAT;
+        throw new Error(`${file}: not permitted`);
+      },
+      statfs: async (path) => {
+        expect(path).toBe("/System/Volumes/Data");
+        return { bsize: 4096, blocks: 1000, bfree: 500, bavail: 500 };
+      },
+      cpus: () => [core(1, 1)],
+      totalmem: () => 32 * 1024 ** 3,
+    };
+    const sample = await createDarwinSource(io).sample(0);
+    expect(sample.disks).toEqual([
+      expect.objectContaining({ path: "/System/Volumes/Data", pct: 50 }),
+    ]);
+  });
+
+  it("primes network again after a failed netstat", async () => {
+    const readings = [
+      netstat(0, 0),
+      null,
+      netstat(60_000, 6_000),
+      netstat(90_000, 9_000),
+    ];
+    const io: DarwinIo = {
+      async run(file) {
+        if (file !== "/usr/sbin/netstat") throw new Error("unused");
+        const next = readings.shift();
+        if (!next) throw new Error("netstat: timed out");
+        return next;
+      },
+      statfs: async () => {
+        throw new Error("ENOENT");
+      },
+      cpus: () => [core(1, 1)],
+      totalmem: () => 32 * 1024 ** 3,
+    };
+    const source = createDarwinSource(io);
+    await source.sample(0);
+    expect((await source.sample(3_000)).net).toBeNull();
+    expect((await source.sample(6_000)).net).toBeNull();
+    expect((await source.sample(9_000)).net).toEqual({
+      rxBytesPerSec: 10_000,
+      txBytesPerSec: 1_000,
+    });
   });
 
   it("keeps memory without the sysctl extras", async () => {
