@@ -43,6 +43,31 @@ type ToolCaller = McpCaller & {
   onSettled?: (fn: () => void) => void;
 };
 
+/**
+ * A `keyed.api` request (Task-1609): one GET to a fixed Context7 or Brave
+ * Search route; the host admits `route` and the `query` key names.
+ */
+export interface KeyedApiRequest {
+  service: "context7" | "brave";
+  route: string;
+  query: Record<string, string>;
+}
+export type KeyedApiAnswer =
+  { ok: true; body: string } | { ok: false; code: string; status?: number };
+
+/**
+ * A `keyed.api` caller: the calling client, its cancel and settlement, and
+ * the one record it may read, the requested service's key, given only when
+ * the edge's switch for that service is on.
+ */
+interface KeyedCaller {
+  clientId: string;
+  signal?: AbortSignal;
+  onSettled?: (fn: () => void) => void;
+  /** The service's key record, asked of the vault once; never rejects. */
+  key(signal: AbortSignal): Promise<CredentialOutcome>;
+}
+
 /** One tool as the host lists it. */
 interface ListedTool {
   name: string;
@@ -160,6 +185,11 @@ export interface EdgeTools {
   ): void;
   /** The host `/mcp` runs on, for gateway client 1.x's `tools.*`; never throws. */
   host: {
+    /** `keyed.api` (Task-1609): never throws; refusals are answers. */
+    keyedApi(
+      request: KeyedApiRequest,
+      caller: KeyedCaller,
+    ): Promise<KeyedApiAnswer>;
     jiraApi(
       request: {
         site: string;

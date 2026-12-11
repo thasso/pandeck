@@ -97,6 +97,7 @@ import {
   decodeToolApply,
   decodeToolCall,
   decodeJiraApiRequest,
+  decodeKeyedApiRequest,
   decodeToolPrepare,
   decodeUploadOpen,
   decodeUploadPut,
@@ -184,6 +185,7 @@ import {
   type ProfileRegistry,
 } from "./profiles.ts";
 import { refusalResponse } from "./refusals.ts";
+import type { KeyedService, KeyedServices } from "./apiKeyRecord.ts";
 import { socketEndpoint } from "../workerProtocol/unixSocketTransport.ts";
 import { StateWriteError } from "./state.ts";
 import {
@@ -315,6 +317,14 @@ export interface ClientListenerOptions {
    */
   forgejoBaseUrl?: string;
   /**
+   * The edge's `context7` and `braveSearch` switches (Task-1609), read once
+   * at edge start from the page's config: on, the page may store and check
+   * that service's key (`userOperations.ts`) and `keyed.api` forwards to it.
+   * Off (the default), its record is never read, written or used, and
+   * `keyed.api` answers `keyed_not_offered` before any vault read.
+   */
+  keyedServices?: KeyedServices;
+  /**
    * Zero-click enrollment (Task-1410 PR2), only with `approvalOrigin`: a
    * start's devbox proof is checked and, when it holds, the request approved
    * at once. Without it a proof is ignored (`not_configured`).
@@ -425,6 +435,11 @@ interface ClientListenerDeps {
   forgejoApiEndpoint?: TokenEndpoint | undefined;
   /** Test seam: `forgejo.api`'s other bounds; no entry passes it. */
   forgejoApiLimits?: Partial<ForgejoApiLimits> | undefined;
+  /**
+   * Test seam: where each Context7 or Brave key check connects, its TLS
+   * name still the fixed origin's; no entry passes it.
+   */
+  apiKeyEndpoints?: Partial<Record<KeyedService, TokenEndpoint>> | undefined;
   /** Test seam: the push route's stamps, numbers only. */
   gitPushDebug?: ((event: GitPushEvent) => void) | undefined;
 }
@@ -800,6 +815,10 @@ export async function startClientListener(
     AbortSignal.timeout(deps.integrationCheckMs ?? INTEGRATION_CHECK_MS);
 
   const githubPersonalTokens = options.githubPersonalTokens === true;
+  const keyedServices: KeyedServices = {
+    context7: options.keyedServices?.context7 === true,
+    brave: options.keyedServices?.brave === true,
+  };
   const userOperations = createUserOperations({
     vault: deps.vault,
     atlassianSignIn: options.atlassianSignIn === true,
@@ -807,6 +826,8 @@ export async function startClientListener(
     githubEndpoint: deps.githubApiEndpoint,
     forgejoBaseUrl: options.forgejoBaseUrl,
     forgejoEndpoint: deps.forgejoApiEndpoint,
+    keyedServices,
+    apiKeyEndpoints: deps.apiKeyEndpoints,
     now,
     integrations: () => deps.tools?.integrations,
     checkSignal,
@@ -1087,6 +1108,34 @@ export async function startClientListener(
             : {}),
         }),
       ),
+    // Task-1609: the service's switch first, so a switched-off service never
+    // reads the vault or reaches the host; the caller may read only the
+    // requested service's record, after the host's route admission.
+    [CLIENT_METHODS.keyedApi]: async (payload, client, signal, context) => {
+      const request = decodeKeyedApiRequest(payload);
+      const { service } = request;
+      if (!keyedServices[service])
+        return encodeClientMessage({ ok: false, code: "keyed_not_offered" });
+      return encodeClientMessage(
+        await toolHost().keyedApi(request, {
+          clientId: client.id,
+          signal,
+          key: (keySignal) =>
+            deps.vault
+              .integrationGet(client.userId, service, { signal: keySignal })
+              .catch(() => ({ ok: false, unavailable: true }) as const),
+          ...(context
+            ? {
+                onSettled: (fn: () => void) =>
+                  context.onSettled(fn, {
+                    ms: deps.fileOutputMs ?? FILE_OUTPUT_MS,
+                    reason: "a keyed.api answer did not drain",
+                  }),
+              }
+            : {}),
+        }),
+      );
+    },
     [CLIENT_METHODS.toolsList]: () =>
       encodeClientMessage({ tools: toolHost().list() }),
     // The tool's own failure is an answer, not a failed call; the user is

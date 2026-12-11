@@ -453,8 +453,8 @@ describe("V4: around the matrix", () => {
     },
   );
 
-  test('credential "pat" decodes, and the current protocol is gateway-client/1.10', () => {
-    assert.equal(GATEWAY_CLIENT_VERSION, "gateway-client/1.10");
+  test('credential "pat" decodes, and the current protocol is gateway-client/1.11', () => {
+    assert.equal(GATEWAY_CLIENT_VERSION, "gateway-client/1.11");
     assert.deepEqual(decodeGithubApiRequest(payloadOf(REPO_GET)), {
       method: "GET",
       path: REPO,

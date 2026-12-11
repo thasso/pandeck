@@ -190,6 +190,21 @@
  * - `leases.grant` and `leases.client` also take the user's own compatible
  *   account, bound with no token file; `accounts.remove` removes one.
  *
+ * Context7 and Brave Search forwarding (1.11, Task-1609): Pandeck's
+ * `context7_*` tools, `web_search` and their Settings Tests, with the user's
+ * key from the vault added on the edge's tool host and sent only to the
+ * route's fixed origin (`gatewayTools/keyedApi.ts`).
+ *
+ * - `keyed.api {service, route, query}`, exactly these keys and no stream:
+ *   `service` `context7` or `brave`, `route` a name, `query` a flat object
+ *   of strings forwarded unchanged; the serialized request at most 1 MiB.
+ *   Anything else is `invalid_params`. A service the edge's switch leaves
+ *   off answers `keyed_not_offered` before any vault read; a route or query
+ *   key the host's table does not admit answers `keyed_not_allowed`.
+ * - It answers `{ok: true, body}` (the upstream's body text, at most 4 MiB)
+ *   or `{ok: false, code, status?}`, `code` one of `KEYED_API_FAILURES`,
+ *   `status` only with `upstream_http`. Never a key or upstream text.
+ *
  * Gateway → client: `accounts.changed {accounts}`, the full list after any
  * change, and `logins.event {loginId, accountId, event}`, each answered `{}`.
  */
@@ -216,6 +231,8 @@ import type {
   ApplyAnswer,
   ApplyRequest,
   Effects,
+  KeyedApiAnswer,
+  KeyedApiRequest,
   PrepareAnswer,
   ToolAnswer,
   ToolFailureCode,
@@ -227,11 +244,14 @@ import type {
  * (Task-1446) adds `git.credential`, 1.5 (Task-1447) adds `git.pushTicket`,
  * 1.6 (Task-1448) adds `github.api`, 1.7 (Task-1566) its `credential:
  * "pat"`, 1.8 (Task-1607) `forgejo.api`, 1.9 (Task-1610) OpenAI-compatible
- * accounts and `compat.save`, 1.10 (Task-1399) read-only, site-pinned `jira.api`.
+ * accounts and `compat.save`, 1.10 (Task-1399) read-only, site-pinned `jira.api`,
+ * 1.11 (Task-1609) `keyed.api` for Context7 and Brave Search.
  * Every 1.x peer still connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.10";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.11";
 export const JIRA_API_MINOR = 10;
+/** The minor that adds `keyed.api` (Task-1609): Pandeck sends it to no older edge. */
+export const KEYED_API_MINOR = 11;
 
 const CLIENT_VERSION_RE =
   /^gateway-client\/(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
@@ -287,6 +307,7 @@ export const CLIENT_METHODS = {
   forgejoApi: "forgejo.api",
   compatSave: "compat.save",
   jiraApi: "jira.api",
+  keyedApi: "keyed.api",
   /** Gateway → client. */
   accountsChanged: "accounts.changed",
   loginEvent: "logins.event",
@@ -1359,6 +1380,93 @@ export function decodeJiraApiAnswer(
       ...(typeof r.status === "number" ? { status: r.status } : {}),
     };
   throw new Error("Invalid Jira answer");
+}
+
+/**
+ * `keyed.api` (1.11, Task-1609): `{service, route, query}`, `service`
+ * `context7` or `brave`, `route` a name the host's table admits or refuses,
+ * `query` string values only, passed through unchanged (any character).
+ * The answer is `{ok: true, body}` with the upstream's body text (at most
+ * 4 MiB) or `{ok: false, code, status?}`, `code` one of these; an unknown
+ * one decodes as `failed`.
+ */
+export const KEYED_API_FAILURES = new Set([
+  "keyed_not_allowed",
+  "keyed_not_offered",
+  "key_not_connected",
+  "key_rejected",
+  "upstream_http",
+  "keyed_busy",
+  "timeout",
+  "cancelled",
+  "result_too_large",
+  "vault_locked",
+  "vault_unavailable",
+  "failed",
+]);
+
+/**
+ * The serialized `keyed.api` request's bound: the collectors' request bound
+ * (gateway/CLAUDE.md), no per-value rule; above it a request is refused.
+ */
+export const KEYED_API_MAX_REQUEST_BYTES = 1024 * 1024;
+/** The bound on a `keyed.api` answer's body, `jira.api`'s. */
+export const KEYED_API_MAX_ANSWER_BYTES = 4 * 1024 * 1024;
+
+/**
+ * A `keyed.api` request: exactly `service`, `route` and `query`, the
+ * serialized JSON at most `KEYED_API_MAX_REQUEST_BYTES`; anything else is
+ * `invalid_params`. Values are never inspected beyond being strings.
+ */
+export function decodeKeyedApiRequest(payload: Payload): KeyedApiRequest {
+  const r = record(payload.json);
+  if (!r || hasOtherStreams(payload)) invalid("keyed API request");
+  if (Buffer.byteLength(JSON.stringify(r)) > KEYED_API_MAX_REQUEST_BYTES)
+    invalid("keyed API request (larger than 1 MiB)");
+  const query = record(r.query);
+  if (
+    Object.keys(r).some((k) => !["service", "route", "query"].includes(k)) ||
+    (r.service !== "context7" && r.service !== "brave") ||
+    typeof r.route !== "string" ||
+    r.route.length === 0 ||
+    r.route.length > 64 ||
+    !query ||
+    Object.values(query).some((v) => typeof v !== "string")
+  )
+    invalid("keyed API request");
+  return {
+    service: r.service,
+    route: r.route,
+    query: query as Record<string, string>,
+  };
+}
+
+/** A `keyed.api` answer: exact members, unknown codes as `failed`. */
+export function decodeKeyedApiAnswer(payload: Payload): KeyedApiAnswer {
+  const r = record(payload.json);
+  if (!r || hasOtherStreams(payload)) throw new Error("Invalid keyed answer");
+  if (
+    r.ok === true &&
+    typeof r.body === "string" &&
+    Buffer.byteLength(r.body) <= KEYED_API_MAX_ANSWER_BYTES &&
+    Object.keys(r).every((k) => ["ok", "body"].includes(k))
+  )
+    return { ok: true, body: r.body };
+  if (
+    r.ok === false &&
+    typeof r.code === "string" &&
+    Object.keys(r).every((k) => ["ok", "code", "status"].includes(k)) &&
+    (r.status === undefined ||
+      (Number.isInteger(r.status) &&
+        Number(r.status) >= 100 &&
+        Number(r.status) <= 599))
+  )
+    return {
+      ok: false,
+      code: KEYED_API_FAILURES.has(r.code) ? r.code : "failed",
+      ...(typeof r.status === "number" ? { status: r.status } : {}),
+    };
+  throw new Error("Invalid keyed answer");
 }
 
 export function decodeGithubApiRequest(payload: Payload): GithubApiRequest {

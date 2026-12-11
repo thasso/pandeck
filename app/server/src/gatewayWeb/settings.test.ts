@@ -222,6 +222,9 @@ function fakeSettings() {
     forgejoStatus: () => Promise.reject(new Error("unused")),
     setForgejo: () => Promise.reject(new Error("unused")),
     clearForgejo: () => Promise.reject(new Error("unused")),
+    apiKeyStatus: () => Promise.reject(new Error("unused")),
+    setApiKey: () => Promise.reject(new Error("unused")),
+    clearApiKey: () => Promise.reject(new Error("unused")),
     googleStatus: () => Promise.reject(new Error("unused")),
     connectGoogle: () => Promise.reject(new Error("unused")),
     clearGoogle: () => Promise.reject(new Error("unused")),
@@ -687,6 +690,7 @@ function fakeTools(check: () => Promise<IntegrationCheck>): EdgeTools {
     },
     host: {
       jiraApi: () => Promise.reject(new Error("unused")),
+      keyedApi: () => Promise.reject(new Error("unused")),
       list: () => [],
       callForClient: () => Promise.reject(new Error("unused")),
       prepare: () => Promise.reject(new Error("unused")),

@@ -918,6 +918,7 @@ const NO_SUCH_TOOL = {
 } as const;
 const NO_HOST: EdgeTools["host"] = {
   jiraApi: () => Promise.reject(new Error("unused")),
+  keyedApi: () => Promise.reject(new Error("unused")),
   list: () => [],
   callForClient: () => Promise.resolve(NO_SUCH_TOOL),
   prepare: () => Promise.resolve(NO_SUCH_TOOL),
@@ -1238,7 +1239,11 @@ async function listenerWith(
   vault: ReturnType<typeof stubVault>,
   tools: EdgeTools | undefined,
   integrationCheckMs?: number,
-  options: { atlassianSignIn?: boolean; githubPersonalTokens?: boolean } = {},
+  options: {
+    atlassianSignIn?: boolean;
+    githubPersonalTokens?: boolean;
+    keyedServices?: { context7: boolean; brave: boolean };
+  } = {},
   fileOutputMs?: number,
   logs?: string[],
 ): Promise<Edge> {
@@ -4787,8 +4792,135 @@ test("a gateway-client 1.6 peer still connects to a 1.10 edge and is served", as
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.10");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.11");
   assert.equal(fake.seen.length, 0);
+});
+
+// --- keyed.api and its switches (Task-1609 AC8) ---------------------------
+
+const KEYED_FAKE_KEY = "fake-keyed-listener-key-sentinel";
+
+/** A vault recording each read by user and integration, every record stored. */
+function keyedVault(): {
+  vault: ReturnType<typeof stubVault>;
+  reads: string[];
+} {
+  const vault = stubVault();
+  const reads: string[] = [];
+  vault.port.integrationGet = (
+    userId: string,
+    integration?: string,
+  ): Promise<IntegrationRecord> => {
+    reads.push(`${userId} ${integration}`);
+    return Promise.resolve({
+      ok: true,
+      credential: JSON.stringify({
+        token: KEYED_FAKE_KEY,
+        addedAt: 1_900_000_000_000,
+      }),
+    });
+  };
+  return { vault, reads };
+}
+
+test("keyed.api: a switched-off service answers keyed_not_offered before any vault read or host call; a switched-on one reads only its own record", async () => {
+  const { vault, reads } = keyedVault();
+  const hosted: unknown[] = [];
+  const keys: string[] = [];
+  const tools = fakeTools(() => Promise.resolve({ ok: true }), {
+    keyedApi: async (request, caller) => {
+      hosted.push(request);
+      const outcome = await caller.key(new AbortController().signal);
+      keys.push(outcome.ok ? outcome.credential : "none");
+      return { ok: true, body: '{"web":{}}' };
+    },
+  });
+  const edge = await listenerWith(vault, tools, undefined, {
+    keyedServices: { context7: false, brave: true },
+  });
+  const connection = await dialClient(edge, await enroll(edge, "u2"));
+  const call = async (json: object) =>
+    (
+      await connection.request(
+        CLIENT_METHODS.keyedApi,
+        encodeClientMessage(json),
+      )
+    ).json;
+  assert.deepEqual(
+    await call({
+      service: "context7",
+      route: "libs.search",
+      query: { libraryName: "react" },
+    }),
+    { ok: false, code: "keyed_not_offered" },
+  );
+  assert.deepEqual(reads, [], "the stored context7 record is never read");
+  assert.deepEqual(hosted, []);
+  const brave = {
+    service: "brave",
+    route: "web.search",
+    query: { q: "two\nlines\tand a tab", count: "3" },
+  };
+  assert.deepEqual(await call(brave), { ok: true, body: '{"web":{}}' });
+  assert.deepEqual(hosted, [brave], "free text reaches the host unchanged");
+  assert.deepEqual(reads, ["u2 brave"]);
+  assert.equal(keys.length, 1);
+});
+
+test("keyed.api: both switches absent is off; a malformed or oversize request is invalid_params naming 1 MiB; no tool host is tools_unavailable", async () => {
+  const { vault, reads } = keyedVault();
+  const off = await listenerWith(
+    vault,
+    fakeTools(() => Promise.resolve({ ok: true })),
+  );
+  const connection = await dialClient(off, await enroll(off, "u1"));
+  for (const service of ["context7", "brave"])
+    assert.deepEqual(
+      (
+        await connection.request(
+          CLIENT_METHODS.keyedApi,
+          encodeClientMessage({ service, route: "x", query: {} }),
+        )
+      ).json,
+      { ok: false, code: "keyed_not_offered" },
+    );
+  const invalid = await connection
+    .request(
+      CLIENT_METHODS.keyedApi,
+      encodeClientMessage({ service: "context7", route: "x", query: { a: 1 } }),
+    )
+    .catch((e: unknown) => e);
+  assert.equal(failureOf(invalid).code, "invalid_params");
+  const oversize = await connection
+    .request(
+      CLIENT_METHODS.keyedApi,
+      encodeClientMessage({
+        service: "context7",
+        route: "context",
+        query: { query: "a".repeat(1024 * 1024) },
+      }),
+    )
+    .catch((e: unknown) => e);
+  assert.equal(failureOf(oversize).code, "invalid_params");
+  assert.match(failureOf(oversize).text, /1 MiB/);
+  assert.deepEqual(reads, []);
+
+  const noHost = await listenerWith(vault, undefined, undefined, {
+    keyedServices: { context7: true, brave: true },
+  });
+  const bare = await dialClient(noHost, await enroll(noHost, "u1"));
+  const refused = await bare
+    .request(
+      CLIENT_METHODS.keyedApi,
+      encodeClientMessage({
+        service: "context7",
+        route: "libs.search",
+        query: { libraryName: "react" },
+      }),
+    )
+    .catch((e: unknown) => e);
+  assert.equal(failureOf(refused).code, "tools_unavailable");
+  assert.deepEqual(reads, []);
 });
 
 // --- the githubPersonalTokens switch (Task-1566 M2, V3f, V4) ----------------
