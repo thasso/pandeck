@@ -670,7 +670,7 @@ export async function startEdge(
       // Task-1566: personal access tokens only with the page's switch, read
       // here once; a change needs an edge restart.
       ...(ui?.githubPersonalTokens === true
-        ? { githubPersonalTokens: true }
+        ? { githubPersonalTokens: true, githubPatOnly: ui.github === undefined }
         : {}),
       // Task-1607: the one Forgejo instance `forgejo.api` sends a token to,
       // read here once; a change needs an edge restart.

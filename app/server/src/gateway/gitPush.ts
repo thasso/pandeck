@@ -288,6 +288,10 @@ const REFUSALS = {
     403,
     "GitHub is not connected at the gateway; connect it on the gateway page.",
   ],
+  "pat-missing": [
+    403,
+    "No GitHub personal access token is stored on the gateway; add one on the gateway page.",
+  ],
   reconnect: [
     403,
     "The gateway's GitHub sign-in no longer works; connect GitHub again on the gateway page.",

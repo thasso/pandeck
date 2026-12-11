@@ -186,26 +186,27 @@ on the edge"):
   allowlist and never with an installation token (Task-1448).
 - The user's GitHub personal access token (Task-1566) is a second sealed vault
   record, `github-pat` (`gateway-vault/1.4`), stored from the gateway page after
-  GitHub's `/user` names the same account as the user's connection. The edge
-  reads it per call, like the connection's view, and never caches, logs, returns
-  or hands it out (U3). It serves the edge's GitHub tools where the user's
-  connection cannot see a repository (a repository it sees stays the
-  connection's, U4) or where no connection exists, and Pandeck's `github.api`
-  calls (`credential: "pat"`, `gateway-client/1.7`) for a repository the GitHub
-  App does not cover. It also authenticates the edge's git route, read per
-  request, for fetch and push of a repository the edge has proven uncovered
-  (Task-1567): the edge asks GitHub with the user's own token, and only a 404
-  for the repository, or a public repository missing from complete listings of
-  the user's App installations, counts as uncovered; anything it cannot decide
-  never uses the token. Git on the client never sees the token. Its use is off
-  unless the edge's `githubPersonalTokens` switch, read at edge start, is on.
-  Identity fails closed: the token is used only when no connection exists (never
-  on the git route, whose coverage check needs the connection) or the
-  connection's `githubUserId` equals the record's; a connection that cannot be
-  read whole, or that names another account, refuses the call with a fixed text
-  instead of falling back. The token reaches `https://api.github.com` and, for
-  the git route, `https://github.com` only; a file's `download_url`
-  (`github_download_file`) and every later hop are fetched without it.
+  GitHub's `/user` names the account, which must match the user's connection if
+  one exists. The edge reads it per call, like the connection's view, and never
+  caches, logs, returns or hands it out (U3). It serves the edge's GitHub tools
+  where the user's connection cannot see a repository (a repository it sees
+  stays the connection's, U4) or where no connection exists, and Pandeck's
+  `github.api` calls (`credential: "pat"`, `gateway-client/1.7`) for a
+  repository the GitHub App does not cover. It also authenticates fetch and push
+  through the edge's git route. With an App, the edge uses the PAT only for a
+  repository it has proven uncovered (Task-1567): a 404 for the repository to
+  the user's App token, or a public repository missing from complete listings of
+  the user's App installations. Without a `github` page preset and with
+  `githubPersonalTokens` on, the edge uses the PAT for either git service
+  without an App coverage check (Task-1612). The switch is read at edge start.
+  Git on the client never sees the token. Identity fails closed: the token is
+  used only when no connection exists (not sufficient on the App git route,
+  which needs the connection for coverage) or the connection's `githubUserId`
+  equals the record's. A connection that cannot be read whole or names another
+  account refuses the call with fixed text instead of falling back. The token
+  reaches `https://api.github.com` and, for the git route, `https://github.com`
+  only; a file's `download_url` (`github_download_file`) and every later hop are
+  fetched without it.
 - The gateway hands tools typed credential outcomes and never builds a tool
   error; only fixed, edge-owned tool texts reach a caller. Two exceptions, each
   sanitized and capped and reaching only that user's caller:

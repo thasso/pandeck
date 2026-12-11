@@ -339,6 +339,8 @@ async function setUp(
     limits?: Partial<GitPushLimits>;
     /** The page's `githubPersonalTokens` switch (Task-1567 V4). */
     personalTokens?: boolean;
+    /** No GitHub App on either the page or the vault (Task-1612 V3). */
+    noApp?: boolean;
     /**
      * Leave the `githubApiEndpoint` seam unset, as production does: the
      * edge's api.github.com reads then dial their default.
@@ -400,7 +402,9 @@ async function setUp(
     },
     controlSocket,
     log: (line) => vaultLines.push(line),
-    integrationClients: { github: fakeGithubApp().client },
+    ...(options.noApp
+      ? {}
+      : { integrationClients: { github: fakeGithubApp().client } }),
     githubEndpoint: fake.endpoint,
   });
   open.push(vault);
@@ -439,7 +443,9 @@ async function setUp(
         clientSecret: CLIENT_PW,
       },
       allow: { emailDomains: ["example.org"] },
-      github: { clientId: FAKE_GITHUB_CLIENT.clientId },
+      ...(options.noApp
+        ? {}
+        : { github: { clientId: FAKE_GITHUB_CLIENT.clientId } }),
       ...(options.personalTokens ? { githubPersonalTokens: true } : {}),
     }),
     { mode: 0o600 },
@@ -584,7 +590,9 @@ async function setUp(
   /** The page's personal access token set (Task-1566), with the switch on. */
   const setPat = (token: string) =>
     post("/api/integrations/github-pat/set", { token });
-  await connect();
+  const clearPat = async () =>
+    (await post("/api/integrations/github-pat/clear")).status;
+  if (!options.noApp) await connect();
 
   const clients = edge.gateway.clients!;
   const relayLines: string[] = [];
@@ -816,6 +824,7 @@ async function setUp(
     clear,
     connect,
     setPat,
+    clearPat,
     configure,
     git,
     gitOk,
@@ -2170,6 +2179,85 @@ const gitText = (one: SeenGithubRequest) =>
     ? gunzipSync(one.bodyBytes ?? Buffer.alloc(0))
     : (one.bodyBytes ?? Buffer.alloc(0))
   ).toString("latin1");
+
+test("Task-1612 V3: without a GitHub App, real git clones, fetches and pushes with the page's PAT until it is cleared", async (ctx) => {
+  if (gitSkip) return ctx.skip(gitSkip);
+  const f = await setUp({ personalTokens: true, noApp: true });
+  const pat = f.fake.addPat(FAKE_GITHUB_USER);
+  const set = await f.setPat(pat);
+  assert.equal(set.status, 200);
+  assert.ok(!set.body.includes(pat), "page set response omits the PAT");
+  const fullName = `${OWNER}/${REPO_NOAPP}`;
+  const writer = await f.clone(REPO_NOAPP);
+  const first = await landOnFake(f, writer, fullName, "first.txt");
+  const dest = join(f.gitDir, "pat-only-clone");
+
+  const assertReads = (from: number) => {
+    const reads = readsFrom(f, from);
+    assert.ok(reads.some((one) => one.route === "gitUploadInfoRefs"));
+    assert.ok(reads.some((one) => one.route === "gitUploadPack"));
+    for (const one of reads) {
+      assert.equal(one.credential, "pat");
+      assert.equal(one.basic?.login, LOGIN);
+    }
+  };
+  const beforeClone = f.fake.seen.length;
+  await f.gitOk(f.gitDir, [
+    "clone",
+    "-q",
+    routeUrl(f, OWNER, REPO_NOAPP),
+    dest,
+  ]);
+  assert.equal(await f.gitOk(dest, ["rev-parse", "HEAD"]), first);
+  assertReads(beforeClone);
+
+  const beforeFetch = f.fake.seen.length;
+  const next = await landOnFake(f, writer, fullName, "next.txt");
+  await f.gitOk(dest, ["fetch", "-q", "origin"]);
+  assert.equal(await f.gitOk(dest, ["rev-parse", "origin/main"]), next);
+  assertReads(beforeFetch);
+
+  const pushed = await f.commit(dest, "pushed.txt", "from the PAT-only edge\n");
+  await f.gitOk(dest, ["push", "-q", "origin", "HEAD:refs/heads/pat-only"]);
+  assert.equal(await f.bareRef("refs/heads/pat-only", REPO_NOAPP), pushed);
+  for (const route of ["gitReceivePack", "gitInfoRefs"] as const) {
+    const requests = f.fake.on(route);
+    assert.ok(requests.length >= 1, route);
+    for (const one of requests) {
+      assert.equal(one.credential, "pat");
+      assert.equal(one.basic?.login, LOGIN);
+    }
+  }
+  assert.equal(f.fake.on("mint").length, 0);
+  assert.equal(f.fake.on("repo").length, 0, "no coverage check");
+
+  assert.equal(await f.clearPat(), 204);
+  const beforeRefusal = f.fake.seen.length;
+  const refused = await f.git(dest, ["fetch", "origin"]);
+  assert.notEqual(refused.code, 0);
+  assert.ok(
+    refused.stderr.includes(
+      `${GATEWAY_REFUSAL_MARKER} No GitHub personal access token is stored on the gateway; add one on the gateway page.`,
+    ),
+    "git receives the fixed pat-missing text",
+  );
+  assert.equal(
+    f.fake.seen.length,
+    beforeRefusal,
+    "the refused fetch never reached GitHub",
+  );
+  assert.ok(f.edgeLines.some((line) => /credential=pat/.test(line)));
+  assert.ok(
+    f.edgeLines.some((line) =>
+      line.includes("refused git-push-pat-missing 403"),
+    ),
+  );
+  const encoded = Buffer.from(`${LOGIN}:${pat}`).toString("base64");
+  assert.ok(
+    !f.edgeLines.some((line) => line.includes(pat) || line.includes(encoded)),
+    "edge logs omit the PAT and its Basic credential",
+  );
+}, 90_000);
 
 test("V4a/b: a private repository off the App clones and fetches through the route with the proven PAT (protocol v2 and v0, a gzip request); a pushed branch lands under the PAT's login; no installation token is ever used", async (ctx) => {
   if (gitSkip) return ctx.skip(gitSkip);

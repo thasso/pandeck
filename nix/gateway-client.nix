@@ -1,7 +1,7 @@
 # Shared by the NixOS module and focused checks.
 { lib, pkgs }:
 {
-  gitConfig = { home, relayBin, socket, port, pushOwners }: ''
+  gitConfig = { home, relayBin, socket, port, pushOwners, fetchThroughRoute }: ''
     [include]
         path = ${home}/.config/git/config
         path = ${home}/.gitconfig
@@ -9,7 +9,7 @@
         helper =
         helper = "!${relayBin} git-credential --socket ${socket}"
         useHttpPath = true
-  '' + lib.optionalString (pushOwners != [ ]) ''
+  '' + lib.optionalString (pushOwners != [ ] || fetchThroughRoute) ''
     [credential "http://127.0.0.1:${toString port}"]
         helper =
         helper = "!${relayBin} git-credential --socket ${socket}"
@@ -19,7 +19,12 @@
         pushInsteadOf = https://github.com/${owner}/
         pushInsteadOf = git@github.com:${owner}/
         pushInsteadOf = ssh://git@github.com/${owner}/
-  '') pushOwners;
+  '') pushOwners + lib.optionalString fetchThroughRoute ''
+    [url "http://127.0.0.1:${toString port}/github-git/"]
+        insteadOf = https://github.com/
+    [url "https://github.com/"]
+        pushInsteadOf = https://github.com/
+  '';
   runAs = pkgs.writeShellScript "pandeck-relay-run-as" ''
     set -euo pipefail
     exec ${pkgs.util-linux}/bin/setpriv --reuid="$1" --regid="$2" --init-groups -- "''${@:3}"

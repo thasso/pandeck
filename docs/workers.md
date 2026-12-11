@@ -2195,10 +2195,11 @@ path above.
     devboxes from the Pandeck template the command is
     `/run/current-system/sw/bin/pandeck-relay` and the socket
     `/run/pandeck-relay/client.sock`, a path that survives `pandeck-update`;
-    configuring it is Task-1451. On plain NixOS hosts, the module renders the
-    read and owner-scoped push blocks with `gatewayClient.git`; see
-    `docs/deployment.md` "Gateway client units". Its gitconfig is unapplied
-    until `git.enable`, and never reaches PR previews.
+    configuring it is Task-1451. On plain NixOS hosts, `gatewayClient.git`
+    renders the read block, owner-scoped push rewrites and, with
+    `fetchThroughRoute`, a global HTTPS fetch rewrite. Its gitconfig is
+    unapplied until `git.enable`, and never reaches PR previews. See
+    `docs/deployment.md` "Gateway client units".
 
     **Route branch** (Task-1447, `gateway-client/1.5`; fetches Task-1567). For
     the relay's git route, which serves fetch, clone and push (one ticket serves
@@ -2217,8 +2218,9 @@ path above.
     path is refused without opening the socket. A ticket, like the token,
     reaches git only on stdout; `store` and `erase` of one print nothing.
 
-    The push config adds two blocks after the read block, in the same file and
-    under the same placement rule, without reordering the read block:
+    The Coder push config adds two blocks after the read block, in the same file
+    and under the same placement rule. This example does not include the NixOS
+    `fetchThroughRoute` option:
 
     ```ini
     [credential "http://127.0.0.1:<relay port>"]
@@ -2255,11 +2257,23 @@ path above.
     `~/.gitconfig`. The empty `helper =` for the loopback URL means a `store` of
     a ticket reaches only this helper, which ignores it.
 
-    **Namespace block and route URLs** (Task-1567). Fetch, clone and push of the
-    user's own repositories, and of repositories the gateway's GitHub App does
-    not cover, also take the route; the edge picks the credential per request
-    (Git route below). The namespace block goes after the push blocks, in the
-    same file and under the same placement rule:
+    On plain NixOS, `git.fetchThroughRoute` adds
+    `insteadOf = https://github.com/` under the relay's `/github-git/` URL, plus
+    an identity `pushInsteadOf` under `https://github.com/`. The identity rule
+    keeps ordinary HTTPS pushes direct unless a longer `pushInsteadOf` for
+    `git.pushOwners` matches. An explicit HTTPS `pushurl` bypasses
+    `pushInsteadOf` but still matches `insteadOf`, so it takes the route
+    regardless of owner. This option leaves SSH fetches unchanged. The loopback
+    credential block is present if either fetch routing or an owner-scoped push
+    rewrite is enabled, after the read block and under the same helper placement
+    rule. The route serves only smart Git fetch and push requests; it does not
+    serve Git LFS endpoints.
+
+    **Namespace block and route URLs** (Task-1567, Coder). Fetch, clone and push
+    of the user's own repositories, and of repositories the gateway's GitHub App
+    does not cover, also take the route; the edge picks the credential per
+    request (Git route below). The namespace block goes after the push blocks,
+    in the same file and under the same placement rule:
 
     ```ini
     [url "http://127.0.0.1:<relay port>/github-git/<login>/"]
@@ -4580,25 +4594,40 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   logs `refused git-push-<code> <status>` for every code below, fetches
   included; no line names the repository, owner, query or credential.
 
-- **Git route: credential** (Task-1567; `gateway/gitRouteCredential.ts`, rule C′
-  in `gateway/githubCoverage.ts`). The edge chooses one credential per request
-  and decides again on every request, with no cache: info/refs and each POST are
-  separate connections, so a change in between (a coverage change, a stored or
-  removed token) can make one request differ, git fails and a retry works.
+- **Git route: credential** (Tasks 1567 and 1612;
+  `gateway/gitRouteCredential.ts`, rule C′ in `gateway/githubCoverage.ts`). The
+  edge chooses one credential per request and decides again on every request,
+  with no cache: info/refs and each POST are separate connections, so a change
+  in between (a coverage change, a stored or removed token) can make one request
+  differ, git fails and a retry works.
 
-  _When the personal access token is a candidate._ Only when all three hold: the
-  edge's `githubPersonalTokens` switch is on, the user's `github-pat` record (P)
-  decodes `ok`, and the user's GitHub connection (U) reads `ok`. Otherwise the
-  edge makes no coverage read and takes the "no candidate" rows below. With the
-  switch off it reads no `github-pat` record and makes no coverage read; a vault
-  before 1.4 answers P absent.
+  _Without a GitHub App._ If the page config has `githubPersonalTokens: true`
+  and no `github` preset, the edge selects the PAT-only rule at startup. For
+  both services it reads P (`github-pat`) first: absent → `pat-missing`, locked
+  → `vault-locked`, unavailable or undecodable → `vault-unavailable`. If P
+  decodes, the edge reads U (the GitHub connection) and applies R0. Absent U or
+  the same GitHub user id proves the PAT, another id gives `pat-other-user`,
+  rejected or malformed U gives `identity-unproven`, and locked or unavailable U
+  gives the corresponding vault refusal. It never uses an App token or runs C′.
+  The absence of the preset controls this rule even if the vault has App
+  credentials. The edge still checks any stale U under R0. Restart the edge
+  after changing the page config.
 
-  _U first, for both services._ U absent → `not-connected` (with a token stored
-  too: absent U never falls to the token), rejected → `reconnect`, locked →
-  `vault-locked`, unavailable or undecodable → `vault-unavailable`. U's token is
-  decoded as before Task-1567, so a valid view from before vault 1.4, which
-  carries no `githubUserId`, still pushes with the user token; its identity is
-  decoded only when the identity rule must run.
+  Otherwise the edge uses rule G, including on App edges.
+
+  _When the personal access token is a candidate under rule G._ Only when all
+  three hold: the edge's `githubPersonalTokens` switch is on, the user's
+  `github-pat` record (P) decodes `ok`, and the user's GitHub connection (U)
+  reads `ok`. Otherwise the edge makes no coverage read and takes the "no
+  candidate" rows below. With the switch off it reads no `github-pat` record and
+  makes no coverage read; a vault before 1.4 answers P absent.
+
+  _U first, for both services under rule G._ U absent → `not-connected` (with a
+  token stored too: absent U never falls to the token), rejected → `reconnect`,
+  locked → `vault-locked`, unavailable or undecodable → `vault-unavailable`. U's
+  token is decoded as before Task-1567, so a valid view from before vault 1.4,
+  which carries no `githubUserId`, still pushes with the user token; its
+  identity is decoded only when the identity rule must run.
 
   _Rule C′: is the repository covered?_ Only for a candidate token. The edge
   asks `api.github.com` itself with U's App user token, which sees a private
@@ -4677,17 +4706,17 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   records and mints read installation tokens; GitHub decides what the credential
   may fetch or push.
 
-  | Hop                                      | Carries                                                                                                                                                                                                                                                                                    | Never carries                                                                 |
-  | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- |
-  | git → helper (stdin)                     | `protocol=http`, `host=127.0.0.1:<port>`, `path=github-git/<owner>/<repo>.git`                                                                                                                                                                                                             | —                                                                             |
-  | helper ↔ relay socket ↔ edge client port | `git.pushTicket {host, path}` → `{ticket, expiresAt}`                                                                                                                                                                                                                                      | a user id, any GitHub token                                                   |
-  | helper → git (stdout)                    | `username=pandeck-push`, `password=<ticket>`, `password_expiry_utc`                                                                                                                                                                                                                        | a GitHub token                                                                |
-  | git → relay loopback (plain HTTP)        | one request per connection: the `/github-git/…` target, `Basic` with the ticket after the 401, git's fields, the pack body                                                                                                                                                                 | a GitHub token                                                                |
-  | relay → edge model port                  | a fresh mutual-TLS connection, ALPN `pandeck-push/1`, one request: git's head rebuilt with one `x-pandeck-relay-id`, body bytes unchanged                                                                                                                                                  | a GitHub token                                                                |
-  | edge ↔ vault (unchanged protocol)        | `integration.get {userId, "github"}` → the access view; with the switch on `integration.get {userId, "github-pat"}` (1.4); for a fetch `github.token {userId, owner, repo}` (1.3) → a read installation token; each held in edge memory for one request                                    | the refresh token, the ticket, the body                                       |
-  | edge → api.github.com                    | only for a candidate token: rule C′'s reads (`GET /repos/{owner}/{repo}`, for a public repository the installation listings) with `Authorization: Bearer <user token>`                                                                                                                     | the personal access token, the ticket, the body                               |
-  | edge → github.com                        | a fresh TLS connection (ALPN `http/1.1`), one request: info/refs or the POST of the request's service, one `Basic` credential (user token, personal access token or read installation token), allowlisted fields, the framing field as received, `connection: close`, body bytes unchanged | the ticket, `x-pandeck-*`, cookies, `Origin`, `Expect`, git's `Authorization` |
-  | github.com → edge → relay → git          | status, allowlisted fields and body bytes unchanged, or a fixed refusal                                                                                                                                                                                                                    | GitHub's `www-authenticate`, `location`, `set-cookie`                         |
+  | Hop                                      | Carries                                                                                                                                                                                                                                                                                                                               | Never carries                                                                 |
+  | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+  | git → helper (stdin)                     | `protocol=http`, `host=127.0.0.1:<port>`, `path=github-git/<owner>/<repo>.git`                                                                                                                                                                                                                                                        | —                                                                             |
+  | helper ↔ relay socket ↔ edge client port | `git.pushTicket {host, path}` → `{ticket, expiresAt}`                                                                                                                                                                                                                                                                                 | a user id, any GitHub token                                                   |
+  | helper → git (stdout)                    | `username=pandeck-push`, `password=<ticket>`, `password_expiry_utc`                                                                                                                                                                                                                                                                   | a GitHub token                                                                |
+  | git → relay loopback (plain HTTP)        | one request per connection: the `/github-git/…` target, `Basic` with the ticket after the 401, git's fields, the pack body                                                                                                                                                                                                            | a GitHub token                                                                |
+  | relay → edge model port                  | a fresh mutual-TLS connection, ALPN `pandeck-push/1`, one request: git's head rebuilt with one `x-pandeck-relay-id`, body bytes unchanged                                                                                                                                                                                             | a GitHub token                                                                |
+  | edge ↔ vault (unchanged protocol)        | PAT-only: `integration.get {userId, "github-pat"}` (1.4), then `integration.get {userId, "github"}` if the PAT decodes. Rule G: the `github` access view, `github-pat` with the switch on, and `github.token {userId, owner, repo}` (1.3) for a fetch that needs a read installation token. Each held in edge memory for one request. | the refresh token, the ticket, the body                                       |
+  | edge → api.github.com                    | only for a candidate token under rule G: rule C′'s reads (`GET /repos/{owner}/{repo}`, for a public repository the installation listings) with `Authorization: Bearer <user token>`                                                                                                                                                   | the personal access token, the ticket, the body                               |
+  | edge → github.com                        | a fresh TLS connection (ALPN `http/1.1`), one request: info/refs or the POST of the request's service, one `Basic` credential (user token, personal access token or read installation token), allowlisted fields, the framing field as received, `connection: close`, body bytes unchanged                                            | the ticket, `x-pandeck-*`, cookies, `Origin`, `Expect`, git's `Authorization` |
+  | github.com → edge → relay → git          | status, allowlisted fields and body bytes unchanged, or a fixed refusal                                                                                                                                                                                                                                                               | GitHub's `www-authenticate`, `location`, `set-cookie`                         |
 
   Only tickets reach the enrolled machine, each worthless outside its edge,
   client and repository and for at most 10 minutes. The routed personal access
@@ -4697,13 +4726,13 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   (`git.credential` still hands read installation tokens to the machine's direct
   reads). Authorization runs in this order: the client certificate (model-port
   admission, rechecked per request); a ticket for this client and repository;
-  the registry user's GitHub connection; the credential rule (Git route:
-  credential); then GitHub itself. The user token acts with the App's and the
-  user's rights together, so only on repositories where the App is installed;
-  the installation token only reads its one repository; the personal access
-  token acts with the account's own rights, on a repository rule C′ found
-  uncovered. There is no separate permission check: GitHub's answer decides. The
-  upstream path is built only from the validated owner and repository.
+  the credential rule for the registry user (see Git route: credential); then
+  GitHub itself. The user token acts with the App's and the user's rights
+  together, so only on repositories where the App is installed. The installation
+  token only reads its one repository. The PAT acts with the account's own
+  rights on a repository C′ found uncovered or for any repository on a PAT-only
+  edge. GitHub decides repository permissions. The upstream path is built only
+  from the validated owner and repository.
 
   Fixed refusals, each `text/plain` with `Pandeck gateway: <text>` (only the
   ticket 401 also carries a challenge):
@@ -4717,14 +4746,15 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   | `ticket`            | 401       | no ticket, or one not for this client and repository, or expired                                                                                                                              | This push needs a ticket from the relay's git credential helper.                                                                                                |
   | `busy`              | 503       | 4 route requests of this client or 16 of the edge already in flight, or the client's `git.credential` gate full                                                                               | Too many pushes from this machine at once; try again.                                                                                                           |
   | `too-large`         | 413       | a declared length over 512 MiB, or counted payload past it with no GitHub answer within the grace                                                                                             | The push is larger than the gateway's 512 MiB limit.                                                                                                            |
-  | `not-connected`     | 403       | the vault holds no GitHub record for the user (a stored personal access token does not help), or T answers `absent`                                                                           | GitHub is not connected at the gateway; connect it on the gateway page.                                                                                         |
+  | `not-connected`     | 403       | under rule G, the vault holds no GitHub record for the user even if a PAT is stored, or T answers `absent`                                                                                    | GitHub is not connected at the gateway; connect it on the gateway page.                                                                                         |
+  | `pat-missing`       | 403       | the PAT-only edge finds no `github-pat` record                                                                                                                                                | No GitHub personal access token is stored on the gateway; add one on the gateway page.                                                                          |
   | `reconnect`         | 403       | the record's sign-in was refused                                                                                                                                                              | The gateway's GitHub sign-in no longer works; connect GitHub again on the gateway page.                                                                         |
   | `vault-locked`      | 503       | the vault is locked                                                                                                                                                                           | The vault is locked.                                                                                                                                            |
   | `vault-unavailable` | 503       | any other vault answer                                                                                                                                                                        | The gateway could not use your GitHub sign-in; try again.                                                                                                       |
   | `uncovered`         | 404       | a fetch with no candidate token whose T answers `denied`                                                                                                                                      | Repository not found through the gateway: the gateway's GitHub App does not cover it (or you have no access), and no personal access token is in use.           |
   | `coverage-unknown`  | 503       | a fetch with a candidate token whose C′ answer is `unknown`                                                                                                                                   | The gateway could not check whether its GitHub App covers this repository; try again.                                                                           |
-  | `pat-other-user`    | 403       | C′ `uncovered`, and the token belongs to another account than the connection                                                                                                                  | The personal access token on the gateway belongs to another GitHub account than your GitHub connection; replace or remove it on the gateway page.               |
-  | `identity-unproven` | 403       | C′ `uncovered`, and the connection cannot name its account (no `githubUserId`)                                                                                                                | Your GitHub connection on the gateway needs to be connected again before its personal access token can be used; reconnect or remove GitHub on the gateway page. |
+  | `pat-other-user`    | 403       | the PAT-only rule or C′ `uncovered` selects the PAT, and the token belongs to another account than the connection                                                                             | The personal access token on the gateway belongs to another GitHub account than your GitHub connection; replace or remove it on the gateway page.               |
+  | `identity-unproven` | 403       | the PAT-only rule or C′ `uncovered` selects the PAT, and an existing connection cannot prove its identity                                                                                     | Your GitHub connection on the gateway needs to be connected again before its personal access token can be used; reconnect or remove GitHub on the gateway page. |
   | `pat-rejected`      | 403       | GitHub answers 401 to the personal access token                                                                                                                                               | GitHub rejected the personal access token; replace it on the gateway page.                                                                                      |
   | `github-refused`    | 403       | GitHub answers 401 to the user token                                                                                                                                                          | GitHub did not accept this push with your gateway sign-in; if you have push access, connect GitHub again on the gateway page.                                   |
   | `no-push`           | 403       | a push: GitHub answers info/refs under the user token with 403, or any request under the personal access token with 403                                                                       | No push access to this repository with your GitHub account through the gateway.                                                                                 |
@@ -5321,9 +5351,11 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub and
   boolean refuses the file with the fixed "githubPersonalTokens must be true or
   false") lets users store a GitHub personal access token ("GitHub personal
   access token" below); it is read once at edge start and needs a sealing vault.
-  Optional top-level `"context7": true` and `"braveSearch": true` (Task-1609,
-  default `false`, the same boolean rule and fixed refusal text with their own
-  name) offer Context7 and Brave Search through the gateway ("Context7 and Brave
+  With the switch on and no `github` preset, the git route uses the PAT-only
+  credential rule. Restart the edge after changing either setting. Optional
+  top-level `"context7": true` and `"braveSearch": true` (Task-1609, default
+  `false`, the same boolean rule and fixed refusal text with their own name)
+  offer Context7 and Brave Search through the gateway ("Context7 and Brave
   Search API keys" below, `keyed.api` above); each is read once at edge start
   and needs a sealing vault. An optional
   `"google": {"clientId": "<Google OAuth client id>", "clientSecret"?: "…", "scopes"?: […]}`

@@ -1448,13 +1448,21 @@ and the relay. Never remove identity state while it serves the main instance.
 `/home/<user>/.config/git/config` then `/home/<user>/.gitconfig` before the
 GitHub read block. Each credential block clears earlier helpers and installs
 `/run/current-system/sw/bin/pandeck-relay git-credential --socket /run/pandeck-relay/client.sock`.
-`git.pushOwners`, default `[ ]`, adds one loopback credential block and a
-push-only URL rewrite per owner for HTTPS, scp-style SSH and
-`ssh://git@github.com/` remotes. Fetch URLs are unchanged; other owners and
-casing do not match. Owners must be unique lowercase GitHub names. An empty list
-adds no URL rewrites. The placement rule in `docs/workers.md` still applies: no
-later repository, worktree or command-line credential helper may follow the
-generated blocks.
+`git.pushOwners`, default `[ ]`, adds a `pushInsteadOf` rewrite per owner for
+HTTPS, scp-style SSH and `ssh://git@github.com/` remotes. Owners must be unique
+lowercase GitHub names and match the URL's casing. This is a routing
+convenience, not an edge authorization boundary. With `git.fetchThroughRoute`
+on, an explicit `remote.<name>.pushurl` starting with `https://github.com/` also
+takes the route regardless of owner, because Git applies `insteadOf` to it.
+
+`git.fetchThroughRoute` defaults to `ownGateway.enable`. It adds a global
+`insteadOf` rewrite from `https://github.com/` to the relay's `/github-git/` URL
+and an identity `pushInsteadOf` for `https://github.com/`. The identity rule
+keeps ordinary HTTPS pushes direct unless a longer owner rewrite wins. SSH
+fetches keep using SSH. Either a nonempty `git.pushOwners` or
+`git.fetchThroughRoute` adds the loopback credential block. The placement rule
+in `docs/workers.md` still applies: no later repository, worktree or
+command-line credential helper may follow the generated blocks.
 
 The generated file reaches the exported environment as `GIT_CONFIG_GLOBAL` only
 with `git.enable`. This overlay is read-only. Normal Git lookups follow its
@@ -1473,10 +1481,14 @@ config precedes user globals, so later native helpers could be reintroduced
 after the reset and store gateway credentials. Keeping native includes before
 the reset is part of the credential-safety contract.
 
-Leave this off without a GitHub App until PAT git support, Task-1612, lands: the
-current read helper otherwise refuses fetches instead of using local
-credentials. Nothing writes `/etc/gitconfig`. `gatewayClient.environment` is
-read-only and always exports
+For GitHub over HTTPS on an own gateway without a GitHub App, enable
+`git.enable`, turn on the page's `githubPersonalTokens` switch and store a PAT
+on the page. Changing that switch requires an edge restart. The edge reads that
+PAT for each routed request and never sends it to the client. A direct HTTPS
+request that does not take the route still uses the read helper, not a local
+credential. Git LFS endpoints derived from routed remotes are not served.
+Nothing writes `/etc/gitconfig`. `gatewayClient.environment` is read-only and
+always exports
 `ASSISTANT_GATEWAY_RELAY = "/run/pandeck-relay/client.sock,8795"`, using the
 configured port. `applyToServer = true` gives that environment to the production
 unit before `extraEnvironment` overrides and adds relay wants/after ordering. PR
