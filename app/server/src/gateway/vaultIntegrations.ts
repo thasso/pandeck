@@ -259,11 +259,8 @@ const TOKEN_ONLY: ReadonlySet<Integration> = new Set([
 const isTokenOnly = (
   integration: Integration,
 ): integration is
-  | "github-pat"
-  | "forgejo"
-  | "context7"
-  | "brave"
-  | "slack-token" => TOKEN_ONLY.has(integration);
+  "github-pat" | "forgejo" | "context7" | "brave" | "slack-token" =>
+  TOKEN_ONLY.has(integration);
 /**
  * A user's OpenAI-compatible keys (Task-1610): no OAuth record, no refresh;
  * sealed by a sealing vault, else a 0600 file like a token file.

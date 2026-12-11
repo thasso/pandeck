@@ -5920,19 +5920,19 @@ The vault can run as its own process on another machine (Task-1394, M20), so the
 edge holds no refresh token. Renewal, the token files, the writer lane and the
 login runs then execute in the vault process (`gateway/vaultServer.ts`); the
 edge reaches it through `gateway/remoteVault.ts`, a `VaultPort` over
-**`gateway-vault/1.10`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and an
-edge whose vault lacks `integrations.connect` (1.1), Slack (1.2), GitHub (1.3)
-or Google (1.5) gets `unavailable` for it, so upgrade the vault first; for a
-vault without `github-pat` (1.4), `forgejo` (1.6) or `slack-token` (1.10,
+**`gateway-vault/1.10`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and
+an edge whose vault lacks `integrations.connect` (1.1), Slack (1.2), GitHub
+(1.3) or Google (1.5) gets `unavailable` for it, so upgrade the vault first; for
+a vault without `github-pat` (1.4), `forgejo` (1.6) or `slack-token` (1.10,
 compared numerically, so a 1.9 vault is never asked) the edge sends nothing: a
 get answers `absent`, a put or clear `unavailable`; a vault without
 `openai-compatible` (1.7) is sent no compatible request: a put or clear answers
 `unavailable`, and before the handshake a compatible get answers `unavailable`,
 never `absent`, so a save cannot replace the user's other keys; a vault before
 1.9 (1.8 was reserved for Task-1620 and is unused) is sent no `context7` or
-`brave` record, and a get answers `absent`.
-`startGateway`'s `vault` option selects it; without it the vault runs in the
-edge's process, as the server's local gateway does.
+`brave` record, and a get answers `absent`. `startGateway`'s `vault` option
+selects it; without it the vault runs in the edge's process, as the server's
+local gateway does.
 
 - **Link.** Worker-protocol framing over mutual TLS. Each side has its own key
   and self-signed certificate and trusts exactly the other's, inside its dates,
