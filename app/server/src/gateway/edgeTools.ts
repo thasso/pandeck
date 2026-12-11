@@ -168,6 +168,10 @@ export interface EdgeTools {
   ): void;
   /** The host `/mcp` runs on, for gateway client 1.x's `tools.*`; never throws. */
   host: {
+    /**
+     * `jira.api` (Task-1399): no tool, so outside the tool exposure policy
+     * (Task-1551) and always admitted; its caller carries no `exposed`.
+     */
     jiraApi(
       request: {
         site: string;
@@ -176,7 +180,7 @@ export interface EdgeTools {
         query?: Record<string, string | string[]>;
         body?: unknown;
       },
-      caller: ToolCaller,
+      caller: Omit<ToolCaller, "exposed">,
     ): Promise<
       { ok: true; body: string } | { ok: false; code: string; status?: number }
     >;

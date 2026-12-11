@@ -307,13 +307,13 @@ export function githubGatewayPatConfig(): GithubGatewayConfig | null {
 }
 
 /**
- * `config` working for the Pandeck-hosted tool `tool` (gateway client 1.9,
+ * `config` working for the Pandeck-hosted tool `tool` (gateway client 1.11,
  * Task-1551): a gateway config's requests name the tool, so the edge
  * refuses them while it is off for Pandeck (`github_tool_off`); everything
  * else is the config's own (its login, base URL, credential route, so its
  * principal and every cache keyed by it). A token config is returned as is.
  * The name rides on each request through the queue and its retries; the
- * link drops it for an edge before 1.9.
+ * link drops it for an edge before 1.11.
  */
 export function githubToolConfig<C extends GithubApiConfig>(
   config: C,

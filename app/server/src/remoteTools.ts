@@ -23,7 +23,7 @@
  * binding; a dispatch checks the CURRENT listing, connection and product
  * toggle before any call. A pi open waits for the boot's first listing.
  *
- * The link lists again on the gateway's `tools.changed` (gateway client 1.9,
+ * The link lists again on the gateway's `tools.changed` (gateway client 1.11,
  * Task-1551). {@link remoteHiddenToolNames} is what the integration gates
  * hide: a tool the latest listing dropped, and a Pandeck-hosted tool (a
  * GitHub write or `github_get_ref_checks`) the listing names turned off.
@@ -446,7 +446,7 @@ const ACTION_KEY_RE = /^([a-z]+):[a-z_]{1,32}$/;
 let port: RemoteToolPort | undefined;
 const known = new Map<string, RemoteToolDescriptor>();
 let current = new Set<string>();
-/** The latest listing's Pandeck-hosted tools turned off (1.9, Task-1551). */
+/** The latest listing's Pandeck-hosted tools turned off (1.11, Task-1551). */
 let localOff: readonly string[] = [];
 let hidden: readonly string[] = [];
 let connected = false;
@@ -648,7 +648,7 @@ function changed(): void {
 /**
  * A connect's or a relist's accepted listing; known names stay for the boot.
  * `localToolsOff` is the listing's Pandeck-hosted tools turned off at the
- * gateway (gateway client 1.9; none from an older edge).
+ * gateway (gateway client 1.11; none from an older edge).
  */
 export function applyListing(
   tools: readonly RemoteToolDescriptor[],

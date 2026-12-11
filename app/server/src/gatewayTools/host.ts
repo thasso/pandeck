@@ -178,9 +178,14 @@ type McpListedTool = Pick<
 >;
 
 export interface ToolHost {
+  /**
+   * `jira.api`, Pandeck's non-agent Jira reads: no tool, so outside the tool
+   * exposure policy (Task-1551 D2). Its caller carries no `exposed`, and it
+   * is always admitted.
+   */
   jiraApi(
     request: import("./jiraApi.ts").JiraApiRequest,
-    caller: ToolCaller,
+    caller: Omit<ToolCaller, "exposed">,
   ): Promise<import("./jiraApi.ts").JiraApiAnswer>;
   /**
    * The gateway client's listing: every registered tool `exposed` offers,
