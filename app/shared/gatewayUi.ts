@@ -42,7 +42,9 @@ export interface GatewayUiError {
     | "github_identity_unproven"
     | "vault_unsealed"
     | "unknown_request"
-    | "rate_limited";
+    | "rate_limited"
+    | "unknown_tool"
+    | "unavailable_channel";
 }
 
 export type GatewayUiProvider = "claude" | "openai-codex";
@@ -1356,4 +1358,109 @@ export function decodeGatewayUiRequests(
     requests.push(request);
   }
   return { epoch: value.epoch, requests };
+}
+
+/* ------------------------- tool exposure (Task-1551) ------------------------ */
+
+/** The two channels the edge tells apart: Pandeck's client link and `/mcp`. */
+export const GATEWAY_UI_TOOL_CHANNELS = ["pandeck", "mcp"] as const;
+export type GatewayUiToolChannel = (typeof GATEWAY_UI_TOOL_CHANNELS)[number];
+
+/**
+ * One tool's switch on one channel: not available there, or on/off, whether
+ * that is the default or the user's own setting, and what the default is.
+ */
+export type GatewayUiToolCell =
+  | { available: false }
+  | {
+      available: true;
+      enabled: boolean;
+      source: "default" | "set";
+      defaultEnabled: boolean;
+    };
+
+export interface GatewayUiToolRow {
+  name: string;
+  effect: "read" | "write";
+  pandeck: GatewayUiToolCell;
+  mcp: GatewayUiToolCell;
+}
+
+/** `GET /api/tools`: every gateway tool, by name. */
+export interface GatewayUiTools {
+  tools: GatewayUiToolRow[];
+}
+
+/**
+ * `POST /api/tools/set`: turn `name` on or off for `channel`, or with
+ * `enabled: null` go back to the default.
+ */
+export interface GatewayUiToolSet {
+  name: string;
+  channel: GatewayUiToolChannel;
+  enabled: boolean | null;
+}
+
+/** A tool name as the gateway names its tools. */
+export function isGatewayUiToolName(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= 128 &&
+    /^[a-z][a-z0-9_]*$/.test(value)
+  );
+}
+
+function isToolChannel(value: unknown): value is GatewayUiToolChannel {
+  return (
+    typeof value === "string" &&
+    (GATEWAY_UI_TOOL_CHANNELS as readonly string[]).includes(value)
+  );
+}
+
+/** Exactly `{name, channel, enabled}`, or undefined. */
+export function decodeGatewayUiToolSet(
+  value: unknown,
+): GatewayUiToolSet | undefined {
+  if (!isRecord(value)) return undefined;
+  const keys = Object.keys(value).sort();
+  if (keys.join(",") !== "channel,enabled,name") return undefined;
+  const { name, channel, enabled } = value;
+  if (!isGatewayUiToolName(name) || !isToolChannel(channel)) return undefined;
+  if (enabled !== null && typeof enabled !== "boolean") return undefined;
+  return { name, channel, enabled };
+}
+
+function decodeToolCell(value: unknown): GatewayUiToolCell | undefined {
+  if (!isRecord(value)) return undefined;
+  if (value.available === false) return { available: false };
+  if (
+    value.available !== true ||
+    typeof value.enabled !== "boolean" ||
+    (value.source !== "default" && value.source !== "set") ||
+    typeof value.defaultEnabled !== "boolean"
+  )
+    return undefined;
+  return {
+    available: true,
+    enabled: value.enabled,
+    source: value.source,
+    defaultEnabled: value.defaultEnabled,
+  };
+}
+
+/** A well-formed `GatewayUiTools`, or undefined. */
+export function decodeGatewayUiTools(
+  value: unknown,
+): GatewayUiTools | undefined {
+  if (!isRecord(value) || !Array.isArray(value.tools)) return undefined;
+  const tools: GatewayUiToolRow[] = [];
+  for (const entry of value.tools as unknown[]) {
+    if (!isRecord(entry) || !isGatewayUiToolName(entry.name)) return undefined;
+    if (entry.effect !== "read" && entry.effect !== "write") return undefined;
+    const pandeck = decodeToolCell(entry.pandeck);
+    const mcp = decodeToolCell(entry.mcp);
+    if (!pandeck || !mcp) return undefined;
+    tools.push({ name: entry.name, effect: entry.effect, pandeck, mcp });
+  }
+  return { tools };
 }

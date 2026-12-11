@@ -18,7 +18,10 @@ import {
   CLIENT_METHODS,
   GATEWAY_CLIENT_PROTOCOL,
   GATEWAY_CLIENT_VERSION,
+  GITHUB_API_PAT_MINOR,
   GIT_CREDENTIAL_FAILURES,
+  TOOLS_CHANGED_MINOR,
+  gatewayClientSpeaks,
 } from "../gateway/clientMethods.ts";
 import {
   createPushTickets,
@@ -365,7 +368,18 @@ test("an edge request racing in before the response is skipped unanswered; a 512
 });
 
 test("the relay's constants are clientMethods.ts's, and its lines are its own", () => {
-  assert.equal(GIT_CREDENTIAL_CLIENT_VERSION, GATEWAY_CLIENT_VERSION);
+  // The helper answers no edge → client request, so it stays at 1.10: from
+  // 1.11 (Task-1551) the edge would push `tools.changed` to it. 1.10 is the
+  // last minor before the current one and covers the methods it calls.
+  assert.equal(GIT_CREDENTIAL_CLIENT_VERSION, "gateway-client/1.10");
+  assert.ok(GATEWAY_CLIENT_PROTOCOL.compatible(GIT_CREDENTIAL_CLIENT_VERSION));
+  assert.ok(
+    gatewayClientSpeaks(GIT_CREDENTIAL_CLIENT_VERSION, GITHUB_API_PAT_MINOR),
+  );
+  assert.ok(
+    !gatewayClientSpeaks(GIT_CREDENTIAL_CLIENT_VERSION, TOOLS_CHANGED_MINOR),
+  );
+  assert.equal(GATEWAY_CLIENT_VERSION, "gateway-client/1.11");
   assert.equal(GIT_CREDENTIAL_METHOD, CLIENT_METHODS.gitCredential);
   for (const code of Object.keys(GIT_CREDENTIAL_FAILURES))
     assert.ok(Object.hasOwn(GIT_CREDENTIAL_LINES, code), code);

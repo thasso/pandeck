@@ -86,6 +86,7 @@ function caller(
   const outcome = { ok: true as const, credential };
   return {
     clientId: "client-1",
+    exposed: () => true,
     credential: () =>
       options.credentialDelayMs === undefined
         ? Promise.resolve(outcome)
@@ -991,6 +992,7 @@ function mcpCall({
     res as unknown as http.ServerResponse,
     {
       clientId: "client-1",
+      exposed: () => true,
       credential: () =>
         Promise.resolve({
           ok: true,

@@ -37,6 +37,14 @@
  * the client's user from the registry; a client's `tools.call` of a write
  * tool is refused there before any read.
  *
+ * The user's tool exposure policy (Task-1551, `toolExposure.ts`), loaded
+ * from `stateDir` at start, reaches the host only as each caller's `exposed`
+ * predicate for its channel (`pandeck` for `tools.*`, `mcp` for `/mcp`):
+ * the host lists, refuses and logs by it, this listener builds no tool
+ * answer. A 1.11 client's `tools.list` also names the Pandeck-hosted tools
+ * turned off (`localToolsOff`), its `github.api` may name its tool, and
+ * after a change `toolsChanged` tells that user's 1.11 connections.
+ *
  * Gateway client 1.5's `git.pushTicket` (Task-1447, `gitPush.ts`) mints a
  * push ticket for the calling client and one repository, in edge memory
  * only; no vault call and no GitHub credential.
@@ -85,6 +93,7 @@ import {
   COMPAT_ACCOUNTS_MINOR,
   GATEWAY_CLIENT_PROTOCOL,
   GATEWAY_CLIENT_VERSION,
+  TOOLS_CHANGED_MINOR,
   UNKNOWN_ACCOUNT,
   decodeAccountId,
   decodeClientGrant,
@@ -108,6 +117,7 @@ import {
   decodeLoginStart,
   encodeClientMessage,
   gatewayClientSpeaks,
+  shownClientVersion,
   type ClientAccount,
 } from "./clientMethods.ts";
 import type { CompatFillOutcome } from "./compatAccounts.ts";
@@ -122,6 +132,12 @@ import {
   type GatewayClient,
 } from "./clientRegistry.ts";
 import type { DevboxApproval } from "./devboxProof.ts";
+import {
+  exposureCatalog,
+  openToolExposure,
+  type ToolChannel,
+  type ToolExposure,
+} from "./toolExposure.ts";
 import { createGitCredentialGate, gitCredentialFor } from "./gitCredential.ts";
 import { createGithubApi, type GithubApiLimits } from "./githubApi.ts";
 import { createForgejoApi, type ForgejoApiLimits } from "./forgejoApi.ts";
@@ -453,6 +469,13 @@ export interface RunningClientListener {
   removeAccount(profileId: string): void;
   /** Sends every connected client its user's accounts again. */
   accountsChanged(): void;
+  /** The users' tool exposure policy (Task-1551), for the gateway page. */
+  readonly toolExposure: ToolExposure;
+  /**
+   * Tells `userId`'s 1.11 connections that their tool exposure policy
+   * changed (`tools.changed`), after a successful set.
+   */
+  toolsChanged(userId: string): void;
   close(): Promise<void>;
 }
 
@@ -591,6 +614,12 @@ export async function startClientListener(
     options.hosts ?? ["localhost", "127.0.0.1"],
   );
   const registry = new ClientRegistry(deps.stateDir, now, log);
+  // The edge's tools are fixed at its start, so the policy's catalog is.
+  const toolExposure = openToolExposure(
+    deps.stateDir,
+    exposureCatalog(deps.tools?.host),
+    log,
+  );
   const relayDedup = createRelayDedup({
     now,
     log,
@@ -759,6 +788,25 @@ export async function startClientListener(
     }
   };
 
+  /** `tools.changed {}` to `userId`'s 1.11 connections only (Task-1551). */
+  const toolsChanged = (userId: string): void => {
+    for (const [connection, client] of connections) {
+      if (client.userId !== userId) continue;
+      if (!gatewayClientSpeaks(connection.peerVersion, TOOLS_CHANGED_MINOR))
+        continue;
+      if (!canPush(connection, client)) continue;
+      try {
+        connection
+          .request(CLIENT_METHODS.toolsChanged, encodeClientMessage({}))
+          .catch(() => log(`client ${client.id} tools.changed: failed`));
+      } catch {
+        connections.delete(connection);
+        connection.end("the client registry is unavailable");
+        log("client registry unavailable");
+      }
+    }
+  };
+
   const putAccount = ({ userId, ...profile }: UserAccountRecord): void => {
     profiles.upsert(profile);
     registry.setAccountOwner(profile.id, userId);
@@ -897,6 +945,15 @@ export async function startClientListener(
   const toolHost = (): EdgeTools["host"] =>
     deps.tools?.host ?? integrationFailure("tools_unavailable");
 
+  /**
+   * The caller's channel predicate (Task-1551): the store's answer only;
+   * the host builds and logs every refusal.
+   */
+  const exposedFor =
+    (client: GatewayClient, channel: ToolChannel) =>
+    (name: string): boolean =>
+      toolExposure.allows(client.userId, channel, name);
+
   /** An integration refusal as the method error the client sees. */
   const integrationCall = async <T>(call: () => Promise<T>): Promise<T> => {
     try {
@@ -925,6 +982,7 @@ export async function startClientListener(
   const githubApi = createGithubApi({
     vault: deps.vault,
     githubPersonalTokens,
+    toolOff: (userId, tool) => !toolExposure.allows(userId, "pandeck", tool),
     log,
     endpoint: deps.githubApiEndpoint,
     limits: deps.githubApiLimits,
@@ -1087,8 +1145,22 @@ export async function startClientListener(
             : {}),
         }),
       ),
-    [CLIENT_METHODS.toolsList]: () =>
-      encodeClientMessage({ tools: toolHost().list() }),
+    // Only what the user's policy offers to Pandeck; a 1.11 client also
+    // learns which of the tools it hosts itself are off (Task-1551).
+    [CLIENT_METHODS.toolsList]: (
+      _payload,
+      client,
+      _signal,
+      _context,
+      _uploads,
+      peerVersion,
+    ) =>
+      encodeClientMessage({
+        tools: toolHost().list(exposedFor(client, "pandeck")),
+        ...(gatewayClientSpeaks(peerVersion, TOOLS_CHANGED_MINOR)
+          ? { localToolsOff: toolExposure.localToolsOff(client.userId) }
+          : {}),
+      }),
     // The tool's own failure is an answer, not a failed call; the user is
     // the registry's, never a payload's.
     // A client never writes in one call: the host refuses a write tool here.
@@ -1105,6 +1177,7 @@ export async function startClientListener(
       };
       const answer = await toolHost().callForClient(name, args, {
         clientId: client.id,
+        exposed: exposedFor(client, "pandeck"),
         ...toolCredentials(client),
         signal,
         ...(context ? { onSettled: (fn) => context.onSettled(fn, drain) } : {}),
@@ -1125,6 +1198,7 @@ export async function startClientListener(
           args,
           {
             clientId: client.id,
+            exposed: exposedFor(client, "pandeck"),
             ...toolCredentials(client),
             signal,
           },
@@ -1156,6 +1230,7 @@ export async function startClientListener(
           request,
           {
             clientId: client.id,
+            exposed: exposedFor(client, "pandeck"),
             ...toolCredentials(client),
             signal,
             ...(scope && context
@@ -1323,10 +1398,16 @@ export async function startClientListener(
         protocol: GATEWAY_CLIENT_PROTOCOL,
         handshake: {
           role: "server",
-          admit: (hello) =>
-            GATEWAY_CLIENT_PROTOCOL.compatible(hello.version)
-              ? undefined
-              : `this endpoint speaks ${GATEWAY_CLIENT_VERSION} only`,
+          admit: (hello) => {
+            if (!GATEWAY_CLIENT_PROTOCOL.compatible(hello.version))
+              return `this endpoint speaks ${GATEWAY_CLIENT_VERSION} only`;
+            // Which client speaks which minor (Task-1551 L0); only a
+            // version the pattern admits is shown.
+            log(
+              `client ${client.id} speaks ${shownClientVersion(hello.version)}`,
+            );
+            return undefined;
+          },
         },
         handlers,
         limits: CLIENT_LIMITS,
@@ -1392,6 +1473,7 @@ export async function startClientListener(
     }
     tools.handleMcp(req, res, {
       clientId: client.id,
+      exposed: exposedFor(client, "mcp"),
       ...toolCredentials(client),
     });
   };
@@ -2027,6 +2109,8 @@ export async function startClientListener(
     putAccount,
     removeAccount,
     accountsChanged,
+    toolExposure,
+    toolsChanged,
     async close() {
       clearInterval(revocations);
       relayDedup.close();

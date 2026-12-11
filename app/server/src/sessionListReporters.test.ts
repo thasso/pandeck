@@ -539,6 +539,7 @@ const CLASSIFIED: Record<
     kinds: {
       PiSessionDeletedError: "read",
       PiSwitchTranscriptError: "read",
+      piAppToolUnavailableReason: "read",
       piStore: "projected-write",
     },
   },

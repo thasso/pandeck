@@ -18,6 +18,8 @@ import {
   decodeGatewayUiMe,
   decodeGatewayUiSlack,
   decodeGatewayUiSlackConnectStart,
+  decodeGatewayUiToolSet,
+  decodeGatewayUiTools,
   GATEWAY_UI_ATLASSIAN_CONNECT_CODES,
   GATEWAY_UI_GITHUB_CONNECT_CODES,
   GATEWAY_UI_GOOGLE_AREAS,
@@ -782,5 +784,92 @@ describe("gateway UI Google wire model (Task-1573)", () => {
       "failed",
       "denied",
     ]);
+  });
+});
+
+describe("gateway UI tool switches (Task-1551 V7)", () => {
+  const ON = {
+    available: true,
+    enabled: true,
+    source: "default",
+    defaultEnabled: true,
+  } as const;
+  const ROW = {
+    name: "jira_get_issue",
+    effect: "read",
+    pandeck: ON,
+    mcp: { available: false },
+  } as const;
+
+  test("a set is exactly name, channel and value", () => {
+    const set = { name: "jira_get_issue", channel: "mcp", enabled: false };
+    expect(decodeGatewayUiToolSet(set)).toEqual(set);
+    expect(decodeGatewayUiToolSet({ ...set, enabled: null })).toEqual({
+      ...set,
+      enabled: null,
+    });
+    expect(
+      decodeGatewayUiToolSet({ ...set, channel: "pandeck", enabled: true }),
+    ).toEqual({ ...set, channel: "pandeck", enabled: true });
+    for (const bad of [
+      null,
+      [],
+      "jira_get_issue",
+      { name: "jira_get_issue", channel: "mcp" },
+      { ...set, userId: "u2" },
+      { ...set, enabled: "off" },
+      { ...set, enabled: 0 },
+      { ...set, channel: "both" },
+      { ...set, name: "Jira_get_issue" },
+      { ...set, name: "jira-get-issue" },
+      { ...set, name: "1jira" },
+      { ...set, name: "" },
+      { ...set, name: `a${"b".repeat(128)}` },
+    ])
+      expect(decodeGatewayUiToolSet(bad), JSON.stringify(bad)).toBeUndefined();
+    expect(
+      decodeGatewayUiToolSet({ ...set, name: `a${"b".repeat(127)}` }),
+    ).toBeDefined();
+  });
+
+  test("the list decodes its cells and drops extra fields; one malformed row rejects it", () => {
+    expect(decodeGatewayUiTools({ tools: [] })).toEqual({ tools: [] });
+    expect(
+      decodeGatewayUiTools({
+        tools: [
+          { ...ROW, extra: 1, pandeck: { ...ON, extra: 1 } },
+          {
+            name: "jira_mutate_issue",
+            effect: "write",
+            pandeck: { ...ON, enabled: false, source: "set" },
+            mcp: { available: false, enabled: true },
+          },
+        ],
+      }),
+    ).toEqual({
+      tools: [
+        ROW,
+        {
+          name: "jira_mutate_issue",
+          effect: "write",
+          pandeck: { ...ON, enabled: false, source: "set" },
+          mcp: { available: false },
+        },
+      ],
+    });
+    for (const bad of [
+      null,
+      {},
+      { tools: {} },
+      { tools: [{ ...ROW, name: "Bad" }] },
+      { tools: [{ ...ROW, effect: "delete" }] },
+      { tools: [{ ...ROW, mcp: undefined }] },
+      { tools: [{ ...ROW, pandeck: { ...ON, source: "user" } }] },
+      { tools: [{ ...ROW, pandeck: { ...ON, enabled: "yes" } }] },
+      { tools: [{ ...ROW, pandeck: { ...ON, defaultEnabled: undefined } }] },
+      { tools: [{ ...ROW, pandeck: { available: "true" } }] },
+      { tools: [ROW, null] },
+    ])
+      expect(decodeGatewayUiTools(bad), JSON.stringify(bad)).toBeUndefined();
   });
 });

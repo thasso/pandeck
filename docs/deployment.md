@@ -447,14 +447,20 @@ hand, use a network-less container or namespace. Last, it checks the packaged
 edge with the same environment: `gateway-edge.js` must exit 2 without
 `--vault-host` and on an unpaired state directory, then, paired with a fresh
 `vault.js`, bring its vault link up and print no UI port. A relay enrolled
-through the edge's enrollment port must get no accounts, `jira_get_issue` in
+through the edge's enrollment port must get no accounts, `jira_search_issues` in
 `tools.list` and, from `tools.call` and from `/mcp` on the relay's HTTP port,
 the tool's "Jira is not connected" answer; a wrong MCP token gets 401. The
-packaged edge must also log the source relay's `relay-restarted` observation and
-a model-port refusal carrying the relay's own rid, proving the reporting path
-under Bun without provider traffic. A second relay on the same state with an
-interception CA (ADR-0006) must serve a packaged-Bun child whose environment
-adds only `HTTPS_PROXY` and `NODE_EXTRA_CA_CERTS`: its `fetch` to
+relay's user starts with a tool exposure policy file (Task-1551) turning
+`jira_get_issue` off for Pandeck and for `/mcp`: it must be missing from
+`tools.list` and `/mcp` `tools/list`, and `tools.call` and `/mcp` `tools/call`
+must answer "This tool is turned off for Pandeck on the gateway page." and "This
+tool is turned off for /mcp on the gateway page.". The check's own client speaks
+the source's `gateway-client/1.11` through the relay's socket. The packaged edge
+must also log the source relay's `relay-restarted` observation and a model-port
+refusal carrying the relay's own rid, proving the reporting path under Bun
+without provider traffic. A second relay on the same state with an interception
+CA (ADR-0006) must serve a packaged-Bun child whose environment adds only
+`HTTPS_PROXY` and `NODE_EXTRA_CA_CERTS`: its `fetch` to
 `https://api.anthropic.com/v1/messages` must get the edge's marked refusal, not
 the relay's 502, with no name resolved. Under Bun's TLS, a leaf of that CA for
 `api.anthropic.com` must verify, one for `example.com` must fail with "permitted

@@ -30,6 +30,7 @@ import {
   githubGatewayConfigIfCovering,
   githubGatewayCoverage,
   githubGatewayPatConfig,
+  githubToolConfig,
 } from "./remoteGithub.ts";
 import { deadlineSignal } from "./httpRetry.ts";
 
@@ -170,15 +171,18 @@ export function getGithubToolConfig(): GithubTokenConfig {
  * the gateway's personal access token for any other), and the Settings PAT
  * only in server mode or behind an older edge. Throws the Settings hints of
  * {@link getGithubToolConfig} when the integration is off or no route exists.
+ * A gateway config names `tool` on its requests (`githubToolConfig`), so the
+ * edge refuses them while the user turned that tool off for Pandeck.
  */
 export function githubWriteConfigFor(
   owner: string,
   repo: string,
+  tool: string,
 ): GithubApiConfig {
   if (!readPrivate().enabled) throw new Error(TOOLS_DISABLED);
   const config = githubConfigForRepo(owner, repo);
   if (!config) throw new Error(TOKEN_MISSING);
-  return config;
+  return githubToolConfig(config, tool);
 }
 
 /**

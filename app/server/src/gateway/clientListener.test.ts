@@ -285,16 +285,18 @@ async function dialClient(
     handshake: { role: "worker", workerId: "test-client" },
     protocol,
     handlers: Object.fromEntries(
-      [CLIENT_METHODS.accountsChanged, CLIENT_METHODS.loginEvent].map(
-        (method) => [
-          method,
-          (payload: { json?: unknown }) => {
-            pushes?.push(method);
-            payloads?.push({ method, json: payload.json });
-            return Promise.resolve(encodeClientMessage({}));
-          },
-        ],
-      ),
+      [
+        CLIENT_METHODS.accountsChanged,
+        CLIENT_METHODS.loginEvent,
+        CLIENT_METHODS.toolsChanged,
+      ].map((method) => [
+        method,
+        (payload: { json?: unknown }) => {
+          pushes?.push(method);
+          payloads?.push({ method, json: payload.json });
+          return Promise.resolve(encodeClientMessage({}));
+        },
+      ]),
     ),
   });
   open.push({ close: () => connection.end("test done") });
@@ -919,6 +921,8 @@ const NO_SUCH_TOOL = {
 const NO_HOST: EdgeTools["host"] = {
   jiraApi: () => Promise.reject(new Error("unused")),
   list: () => [],
+  mcpNames: () => [],
+  clientOnlyNames: () => [],
   callForClient: () => Promise.resolve(NO_SUCH_TOOL),
   prepare: () => Promise.resolve(NO_SUCH_TOOL),
   apply: () => Promise.resolve({ ...NO_SUCH_TOOL, effects: "none" }),
@@ -1942,7 +1946,8 @@ test("tools.list answers the host's listing; tools.call runs it with the registr
         encodeClientMessage({}),
       )
     ).json,
-    { tools: STUB_LISTING },
+    // A 1.11 client also learns the Pandeck-hosted tools that are off: none.
+    { tools: STUB_LISTING, localToolsOff: [] },
   );
 
   // Nothing stored: the tool's own failure is the answer, not a failed call.
@@ -4767,7 +4772,7 @@ test("F001: a github.api answer holds its slot until it drains; a client that st
   assert.equal(fake.seen.length, 3);
 });
 
-test("a gateway-client 1.6 peer still connects to a 1.10 edge and is served", async () => {
+test("a gateway-client 1.6 peer still connects to a 1.11 edge and is served", async () => {
   const fake = await startGithubFake();
   open.push(fake);
   const vault = stubVault();
@@ -4787,7 +4792,7 @@ test("a gateway-client 1.6 peer still connects to a 1.10 edge and is served", as
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.10");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.11");
   assert.equal(fake.seen.length, 0);
 });
 
@@ -4920,3 +4925,323 @@ test.each([true, false])(
     }
   },
 );
+
+// --- the tool exposure policy (Task-1551 V3, V4, V5, V8) -------------------
+
+const POLICY_LISTING = [
+  { ...STUB_LISTING[0]!, name: "stub_read" },
+  { ...STUB_LISTING[0]!, name: "stub_write", effect: "write" as const },
+];
+const GATEWAY_CLIENT_1_10 = {
+  ...GATEWAY_CLIENT_PROTOCOL,
+  version: "gateway-client/1.10",
+};
+
+test("tool exposure: the listener hands the host each user's predicate per channel, and builds no tool answer", async () => {
+  const seen: string[] = [];
+  const host: Partial<EdgeTools["host"]> = {
+    list: (exposed) => POLICY_LISTING.filter((tool) => exposed(tool.name)),
+    mcpNames: () => POLICY_LISTING.map((tool) => tool.name),
+    clientOnlyNames: () => [],
+    // The host's answer whatever the predicate says: refusing is the host's.
+    callForClient: (name, _args, caller) => {
+      seen.push(`call ${caller.clientId} ${name} ${caller.exposed(name)}`);
+      return Promise.resolve({ ok: true, text: "host answer" });
+    },
+    prepare: (name, _args, caller) => {
+      seen.push(`prepare ${caller.clientId} ${name} ${caller.exposed(name)}`);
+      return Promise.resolve({ ok: true, site: "s", items: [], warnings: [] });
+    },
+    apply: (name, _request, caller) => {
+      seen.push(`apply ${caller.clientId} ${name} ${caller.exposed(name)}`);
+      return Promise.resolve({ ok: true, results: [], effects: "none" });
+    },
+  };
+  const tools = fakeTools(() => Promise.resolve({ ok: true }), host);
+  tools.handleMcp = (_req, res, caller) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        read: caller.exposed("stub_read"),
+        write: caller.exposed("stub_write"),
+      }),
+    );
+  };
+  const gateway = await startGateway({
+    stateDir: await mkdtemp(join(DATA_DIR, "client-listener-")),
+    upstreams: upstreams.overrides,
+    clients: {},
+    tools,
+  });
+  open.push(gateway);
+  gateway.clients!.registry.addUser("u1");
+  gateway.clients!.registry.addUser("u2");
+  const policy = gateway.clients!.toolExposure;
+  assert.deepEqual(policy.set("u1", "stub_read", "pandeck", false), {
+    ok: true,
+  });
+  assert.deepEqual(policy.set("u1", "stub_write", "mcp", true), { ok: true });
+
+  const a = await enroll(gateway, "u1");
+  const b = await enroll(gateway, "u2");
+  const linkA = await dialClient(gateway, a);
+  const linkB = await dialClient(gateway, b);
+  const request = async (
+    link: WorkerConnection,
+    method: string,
+    json: object,
+  ) => (await link.request(method, encodeClientMessage(json))).json;
+  assert.deepEqual(await request(linkA, CLIENT_METHODS.toolsList, {}), {
+    tools: [POLICY_LISTING[1]],
+    localToolsOff: [],
+  });
+  assert.deepEqual(await request(linkB, CLIENT_METHODS.toolsList, {}), {
+    tools: POLICY_LISTING,
+    localToolsOff: [],
+  });
+  for (const link of [linkA, linkB])
+    assert.deepEqual(
+      await request(link, CLIENT_METHODS.toolsCall, { name: "stub_read" }),
+      { ok: true, text: "host answer" },
+    );
+  await request(linkA, CLIENT_METHODS.toolsPrepare, { name: "stub_read" });
+  await request(linkA, CLIENT_METHODS.toolsApply, {
+    name: "stub_read",
+    site: "s",
+    items: [],
+  });
+  assert.deepEqual(seen, [
+    `call ${a.clientId} stub_read false`,
+    `call ${b.clientId} stub_read true`,
+    `prepare ${a.clientId} stub_read false`,
+    `apply ${a.clientId} stub_read false`,
+  ]);
+
+  // `/mcp` gets the same user's `mcp` channel: A turned the write on there,
+  // B has the default (a write not grandfathered is off).
+  const mcp = async (identity: Identity) => {
+    const token = gateway.clients!.registry.setMcpToken(identity.clientId);
+    return JSON.parse(
+      (
+        await mcpRequest(gateway, identity, {
+          authorization: `Bearer ${token}`,
+        })
+      ).text,
+    ) as unknown;
+  };
+  assert.deepEqual(await mcp(a), { read: true, write: true });
+  assert.deepEqual(await mcp(b), { read: true, write: false });
+});
+
+test("Task-1551 D2: jira.api is no tool, so it has no row and still answers with every agent tool off on both channels", async () => {
+  const listing = [
+    ...POLICY_LISTING,
+    { ...STUB_LISTING[0]!, name: "jira_get_issue" },
+  ];
+  const callers: object[] = [];
+  const host: Partial<EdgeTools["host"]> = {
+    list: (exposed) => listing.filter((tool) => exposed(tool.name)),
+    mcpNames: () => listing.map((tool) => tool.name),
+    clientOnlyNames: () => [],
+    jiraApi: (_request, caller) => {
+      callers.push(caller);
+      return Promise.resolve({ ok: true, body: '{"accountId":"user"}' });
+    },
+  };
+  const gateway = await startGateway({
+    stateDir: await mkdtemp(join(DATA_DIR, "client-listener-")),
+    upstreams: upstreams.overrides,
+    clients: {},
+    tools: fakeTools(() => Promise.resolve({ ok: true }), host),
+  });
+  open.push(gateway);
+  gateway.clients!.registry.addUser("u1");
+  const policy = gateway.clients!.toolExposure;
+  for (const name of ["jira.api", "jira_api"])
+    for (const channel of ["pandeck", "mcp"] as const)
+      assert.deepEqual(policy.set("u1", name, channel, false), {
+        ok: false,
+        code: "unknown_tool",
+      });
+  const names = policy.rows("u1").map((row) => row.name);
+  assert.ok(names.includes("jira_get_issue"));
+  assert.ok(!names.some((name) => /^jira[._]api$/.test(name)));
+  for (const row of policy.rows("u1"))
+    for (const channel of ["pandeck", "mcp"] as const)
+      if (row[channel].available)
+        assert.deepEqual(policy.set("u1", row.name, channel, false), {
+          ok: true,
+        });
+
+  const link = await dialClient(gateway, await enroll(gateway, "u1"));
+  const listed = (
+    await link.request(CLIENT_METHODS.toolsList, encodeClientMessage({}))
+  ).json as { tools: unknown[] };
+  assert.deepEqual(listed.tools, []);
+  assert.deepEqual(
+    (
+      await link.request(
+        CLIENT_METHODS.jiraApi,
+        encodeClientMessage({
+          site: "a.atlassian.net",
+          method: "GET",
+          path: "/rest/api/3/myself",
+        }),
+      )
+    ).json,
+    { ok: true, body: '{"accountId":"user"}' },
+  );
+  // The host gets no policy predicate for it, so nothing can refuse it.
+  assert.equal(callers.length, 1);
+  assert.equal("exposed" in callers[0]!, false);
+});
+
+test("tool exposure: localToolsOff and tools.changed reach only a 1.11 connection of that user; the handshake's version is logged", async () => {
+  const lines: string[] = [];
+  const gateway = await startGateway({
+    stateDir: await mkdtemp(join(DATA_DIR, "client-listener-")),
+    upstreams: upstreams.overrides,
+    log: (line) => lines.push(line),
+    clients: {},
+    tools: fakeTools(() => Promise.resolve({ ok: true })),
+  });
+  open.push(gateway);
+  gateway.clients!.registry.addUser("u1");
+  gateway.clients!.registry.addUser("u2");
+  const clients = gateway.clients!;
+  clients.toolExposure.set("u1", "github_mutate_issue", "pandeck", false);
+  clients.toolExposure.set("u1", "github_get_ref_checks", "pandeck", false);
+
+  const links = new Map<string, { link: WorkerConnection; pushes: string[] }>();
+  const ids = new Map<string, string>();
+  for (const [name, userId, protocol] of [
+    ["a110", "u1", GATEWAY_CLIENT_1_10],
+    ["a111", "u1", GATEWAY_CLIENT_PROTOCOL],
+    ["b110", "u2", GATEWAY_CLIENT_1_10],
+    ["b111", "u2", GATEWAY_CLIENT_PROTOCOL],
+  ] as const) {
+    const identity = await enroll(gateway, userId);
+    ids.set(name, identity.clientId);
+    const pushes: string[] = [];
+    const link = await dialClient(
+      gateway,
+      identity,
+      pushes,
+      undefined,
+      protocol,
+    );
+    await link.request(CLIENT_METHODS.hello, encodeClientMessage({}));
+    links.set(name, { link, pushes });
+  }
+  const list = async (name: string) =>
+    (
+      await links
+        .get(name)!
+        .link.request(CLIENT_METHODS.toolsList, encodeClientMessage({}))
+    ).json;
+  assert.deepEqual(await list("a111"), {
+    tools: [],
+    localToolsOff: ["github_get_ref_checks", "github_mutate_issue"],
+  });
+  assert.deepEqual(await list("a110"), { tools: [] });
+  assert.deepEqual(await list("b111"), { tools: [], localToolsOff: [] });
+  assert.deepEqual(await list("b110"), { tools: [] });
+
+  clients.toolsChanged("u1");
+  // A request after the push: its answer follows the push on the socket.
+  for (const { link } of links.values())
+    await link.request(CLIENT_METHODS.hello, encodeClientMessage({}));
+  const changed = (name: string) =>
+    links
+      .get(name)!
+      .pushes.filter((method) => method === CLIENT_METHODS.toolsChanged);
+  assert.deepEqual(changed("a111"), ["tools.changed"]);
+  assert.deepEqual(changed("a110"), []);
+  assert.deepEqual(changed("b111"), []);
+  assert.deepEqual(changed("b110"), []);
+
+  clients.toolsChanged("u2");
+  for (const { link } of links.values())
+    await link.request(CLIENT_METHODS.hello, encodeClientMessage({}));
+  assert.deepEqual(changed("a111"), ["tools.changed"]);
+  assert.deepEqual(changed("b111"), ["tools.changed"]);
+  assert.deepEqual(changed("b110"), []);
+
+  for (const name of ["a110", "b110"])
+    assert.ok(
+      lines.includes(`client ${ids.get(name)} speaks gateway-client/1.10`),
+    );
+  for (const name of ["a111", "b111"])
+    assert.ok(
+      lines.includes(`client ${ids.get(name)} speaks gateway-client/1.11`),
+    );
+  assert.ok(!lines.some((line) => line.includes("tools.changed: failed")));
+});
+
+test("tool exposure: a github.api tagged with a tool turned off is github_tool_off before the vault; untagged 1.10 calls go out as before", async () => {
+  const fake = await startGithubFake();
+  open.push(fake);
+  fake.script.repo = (_seen, res) => {
+    res.raw.writeHead(200, { etag: '"fake-etag"' });
+    res.raw.end('{"full_name":"fake-owner/fake-repo"}');
+  };
+  const vault = stubVault();
+  vault.getAnswer = {
+    ok: true,
+    credential: JSON.stringify({
+      kind: "github-oauth",
+      login: "fake-login",
+      accessToken: GITHUB_API_TOKEN,
+    }),
+  };
+  const logs: string[] = [];
+  const edge = await githubApiListener(vault, fake, logs);
+  edge.clients!.toolExposure.set(
+    "u1",
+    "github_get_ref_checks",
+    "pandeck",
+    false,
+  );
+  const identity = await enroll(edge, "u1");
+  const link111 = await dialClient(edge, identity);
+  const link110 = await dialClient(
+    edge,
+    identity,
+    undefined,
+    undefined,
+    GATEWAY_CLIENT_1_10,
+  );
+  const repoGet = { method: "GET", path: "/repos/fake-owner/fake-repo" };
+  await assert.rejects(
+    link111.request(
+      CLIENT_METHODS.githubApi,
+      encodeClientMessage({ ...repoGet, tool: "github_get_ref_checks" }),
+    ),
+    (err: unknown) =>
+      err instanceof WorkerRequestError &&
+      err.code === "github_tool_off" &&
+      err.message ===
+        "This tool is turned off for Pandeck on the gateway page.",
+  );
+  assert.deepEqual(vault.calls, []);
+  assert.equal(fake.seen.length, 0);
+  assert.ok(
+    logs.some((line) =>
+      /^github\.api: repo\.get github_tool_off \d+ms via none$/.test(line),
+    ),
+  );
+  // The configuration-not-a-boundary gap: an untagged call is not refused.
+  for (const link of [link110, link111])
+    assert.equal(
+      (
+        (
+          await link.request(
+            CLIENT_METHODS.githubApi,
+            encodeClientMessage(repoGet),
+          )
+        ).json as { status: number }
+      ).status,
+      200,
+    );
+  assert.equal(fake.seen.length, 2);
+});

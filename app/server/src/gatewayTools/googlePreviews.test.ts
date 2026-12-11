@@ -28,7 +28,11 @@ function caller(grants = scope) {
       expiresAt: Date.now() + 60_000,
     }),
   }));
-  return { clientId: "preview-test", credential } satisfies ToolCaller;
+  return {
+    clientId: "preview-test",
+    credential,
+    exposed: () => true,
+  } satisfies ToolCaller;
 }
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -363,15 +367,48 @@ test("E3 area and input checks precede Google and vault reads", async () => {
     assert.equal(c.credential.mock.calls.length, 0);
   }
 });
+test("Task-1551 D2: a predicate that turns everything off still lists and runs both previews; other tools are off", async () => {
+  const h = host();
+  assert.deepEqual([...h.clientOnlyNames()].sort(), names);
+  assert.deepEqual(
+    h
+      .list(() => false)
+      .map((tool) => tool.name)
+      .sort(),
+    names,
+  );
+  assert.equal(
+    h.mcpList(() => true).some((t) => names.includes(t.name)),
+    false,
+  );
+  gmail();
+  const allOff = { ...caller(), exposed: () => false };
+  const answer = await h.call(
+    names[1]!,
+    { threadId: "t1", timeZone: "UTC" },
+    allOff,
+  );
+  assert.ok(answer.ok, JSON.stringify(answer));
+  const other = { ...caller(), exposed: () => false };
+  const refused = await h.call(
+    "google_drive_get_file",
+    { fileId: "f1" },
+    other,
+  );
+  assert.equal(refused.ok, false);
+  assert.equal(!refused.ok && refused.code, "tool_error");
+  assert.equal(other.credential.mock.calls.length, 0);
+});
+
 test("E4 client-only previews are hidden and refused by MCP before validation", async () => {
   const h = host();
   const c = caller();
   const fetch = vi.fn();
   vi.stubGlobal("fetch", fetch);
   for (const name of names) {
-    assert.ok(h.list().some((tool) => tool.name === name));
+    assert.ok(h.list(() => true).some((tool) => tool.name === name));
     assert.equal(
-      h.mcpList().some((tool) => tool.name === name),
+      h.mcpList(() => true).some((tool) => tool.name === name),
       false,
     );
     assert.deepEqual(await h.mcpCall(name, {}, c), {

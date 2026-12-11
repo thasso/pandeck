@@ -22,7 +22,9 @@ import {
 import {
   GATEWAY_CLIENT_VERSION,
   GITHUB_API_FAILURES,
+  GITHUB_API_PAT_MINOR,
   decodeGithubApiRequest,
+  gatewayClientSpeaks,
 } from "./clientMethods.ts";
 import { createGithubApi } from "./githubApi.ts";
 import { encodeGithubPatRecord, githubPatKind } from "./githubPat.ts";
@@ -102,6 +104,7 @@ const ok: GithubResponder = (_seen, res) => {
 function edge(vault: ReturnType<typeof stubVault>, switchOn = true) {
   const logs: string[] = [];
   const api = createGithubApi({
+    toolOff: () => false,
     vault: vault.port,
     githubPersonalTokens: switchOn,
     log: (line) => logs.push(line),
@@ -453,8 +456,11 @@ describe("V4: around the matrix", () => {
     },
   );
 
-  test('credential "pat" decodes, and the current protocol is gateway-client/1.10', () => {
-    assert.equal(GATEWAY_CLIENT_VERSION, "gateway-client/1.10");
+  test('credential "pat" decodes, and the protocol speaks gateway-client/1.7', () => {
+    assert.ok(
+      gatewayClientSpeaks(GATEWAY_CLIENT_VERSION, GITHUB_API_PAT_MINOR),
+    );
+    assert.equal(GITHUB_API_PAT_MINOR, 7);
     assert.deepEqual(decodeGithubApiRequest(payloadOf(REPO_GET)), {
       method: "GET",
       path: REPO,

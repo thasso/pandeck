@@ -347,10 +347,10 @@ token reaches, and that installation selects all repositories or lists this one
 (owner and name compared case-insensitively). Settings → GitHub names the
 coverage. Routing is per repository (`githubConfigForRepo`): covered takes the
 gateway's user config. Any other repository, with an edge of
-`gateway-client/1.7` (Task-1566), takes the gateway's personal access token
-config: the same `github.api` with `credential: "pat"`, where the edge sends the
-token stored on the gateway page when its owner is proven to be the user's
-GitHub connection, the user's own token when none is stored, or a refusal
+`gateway-client/1.7` or newer (Task-1566), takes the gateway's personal access
+token config: the same `github.api` with `credential: "pat"`, where the edge
+sends the token stored on the gateway page when its owner is proven to be the
+user's GitHub connection, the user's own token when none is stored, or a refusal
 (`github_pat_other_user`, `github_identity_unproven`, the vault codes), each
 with its fixed text naming the gateway page. The local Settings PAT then serves
 none of this work. With an edge before 1.7 anything uncovered takes the local
@@ -360,12 +360,13 @@ the local PAT: a gateway failure is reported with its fixed text, so no flow
 mixes principals. The two configs have their own principals (`gateway:<login>`
 and `gateway-pat:<login>`), so caches and the viewer's teams never mix them.
 Before the first complete coverage read after a start, and while GitHub is not
-connected at the gateway, nothing is covered: with a 1.7 edge every repository
-then takes the PAT config, else today's path. The link learns the edge's version
-from its handshake on every connect; before the first connect it is unknown, the
-PAT config exists and its calls fail as the gateway is unreachable, and the link
-never sends `credential` to an edge whose handshake named less than 1.7
-(`pat_unsupported`, "update the gateway"). Server mode is unchanged.
+connected at the gateway, nothing is covered: with a 1.7 or newer edge every
+repository then takes the PAT config, else today's path. The link learns the
+edge's version from its handshake on every connect; before the first connect it
+is unknown, the PAT config exists and its calls fail as the gateway is
+unreachable, and the link never sends `credential` to an edge whose handshake
+named less than 1.7 (`pat_unsupported`, "update the gateway"). Server mode is
+unchanged.
 
 Through the gateway on a covered repository: the managed `worktree_*` pull
 request tools (create, body, ready, retarget, finish with merge or close and
@@ -385,13 +386,13 @@ user's own, the merge's REST ref delete and the close's GraphQL `updateRefs`
 delete included; a merge is always `direct_merge`, never a rules bypass.
 
 GitHub ticket search is typed in every mode: per config group (covered
-repositories on the gateway, the others on the PAT config with a 1.7 edge or the
-local PAT before it, in one search) it asks issues (`is:issue`) and pull
-requests (`is:pr`) apart, unless the text names a type itself, and keeps the 10
-most recently updated; a query over 1,024 characters is refused before it is
-sent. A search scoped to no repository (`githubConfigForUnscopedSearch`) takes
-the gateway's PAT config with a 1.7 edge; otherwise the local PAT, else the
-gateway when it covers anything.
+repositories on the gateway, the others on the PAT config with a 1.7 or newer
+edge or the local PAT before it, in one search) it asks issues (`is:issue`) and
+pull requests (`is:pr`) apart, unless the text names a type itself, and keeps
+the 10 most recently updated; a query over 1,024 characters is refused before it
+is sent. A search scoped to no repository (`githubConfigForUnscopedSearch`)
+takes the gateway's PAT config with a 1.7 or newer edge; otherwise the local
+PAT, else the gateway when it covers anything.
 
 ## Forgejo through the gateway (client mode)
 

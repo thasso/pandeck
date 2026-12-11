@@ -63,6 +63,7 @@ async function projected(
     { items: [{ issue: "STAR-135", summary: "New summary" }] },
     {
       clientId: "client-1",
+      exposed: () => true,
       credential: () =>
         Promise.resolve({
           ok: true,

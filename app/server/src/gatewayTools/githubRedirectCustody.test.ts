@@ -135,6 +135,7 @@ function edge(
   const host = createToolHost(EDGE_TOOLS, { log: (line) => lines.push(line) });
   const caller: ToolCaller = {
     clientId: "client-custody-1",
+    exposed: () => true,
     credential: () => Promise.resolve(outcome),
   };
   return {

@@ -77,7 +77,11 @@ export const githubRerunActionsRunTool = defineAgentTool<RerunParams>({
   },
   async execute(params, ctx) {
     const { owner, repo } = resolveRepo(params.repo);
-    const config = githubWriteConfigFor(owner, repo);
+    const config = githubWriteConfigFor(
+      owner,
+      repo,
+      "github_rerun_actions_run",
+    );
     const repoPath = repoPathOf(owner, repo);
     const runId = positiveId(params.runId, "runId");
     const jobId =
@@ -253,7 +257,7 @@ export const githubDeleteBranchTool = defineAgentTool<DeleteBranchParams>({
   },
   async execute(params, ctx) {
     const { owner, repo } = resolveRepo(params.repo);
-    const config = githubWriteConfigFor(owner, repo);
+    const config = githubWriteConfigFor(owner, repo, "github_delete_branch");
     const repoPath = repoPathOf(owner, repo);
     const branches = [
       ...new Set(
@@ -328,7 +332,7 @@ registerApprovalExecutor("githubBranchDelete", {
       throw new Error("Mismatched approval body for githubBranchDelete.");
     const b = card.body;
     const [owner, repo] = b.repo.split("/");
-    const config = githubWriteConfigFor(owner!, repo!);
+    const config = githubWriteConfigFor(owner!, repo!, "github_delete_branch");
     const repoPath = repoPathOf(owner!, repo!);
     // Re-checked now: protection or the default may have changed while the
     // card waited.

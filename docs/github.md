@@ -34,12 +34,12 @@ Differences from the local tools:
 `github_watch_pull_request_checks` and `github_get_ref_checks` stay in Pandeck:
 on a repository the gateway's GitHub App covers they go through the gateway's
 `github.api` forwarder (`docs/pull-requests.md`) with the user's connection; on
-any other, with an edge of `gateway-client/1.7`, through the same forwarder with
-the personal access token stored on the gateway page (below). Pull-request work
-on uncovered repositories, unscoped ticket search and the GitHub write tools
-(below) go the same way. The Settings token (`github.token`) then serves only
-container pulls and package pulls; with an edge older than `gateway-client/1.7`
-it still serves the uncovered work too. Git never uses it.
+any other, with an edge of `gateway-client/1.7` or newer, through the same
+forwarder with the personal access token stored on the gateway page (below).
+Pull-request work on uncovered repositories, unscoped ticket search and the
+GitHub write tools (below) go the same way. The Settings token (`github.token`)
+then serves only container pulls and package pulls; with an edge older than
+`gateway-client/1.7` it still serves the uncovered work too. Git never uses it.
 
 ### Write tools in client mode
 
@@ -62,6 +62,17 @@ proposal's reads and the executor's writes alike:
 - **Client mode, an older edge:** a covered repository still writes as the
   connection; any other uses the Settings token.
 - **Settings → GitHub off** refuses the tools in every mode, before any request.
+- **The gateway page's Pandeck switch** (Task-1551, `gateway-client/1.11`): each
+  write tool, and `github_get_ref_checks`, has a Pandeck switch in the page's
+  Tools section. A tool the user turns off leaves Pandeck's sessions (the edge
+  lists it in `localToolsOff` and sends `tools.changed`), and a stale call is
+  refused in Pandeck before any request. Every request of these tools also names
+  its tool (`github.api`'s `tool`) to a 1.11 edge, which refuses a switched-off
+  one with "This tool is turned off for Pandeck on the gateway page." before
+  anything is read or sent. An edge before 1.11 has no switch. A Pandeck before
+  1.11 sends no `tool`, so the edge does not refuse its calls. The switch is
+  configuration, not a security boundary (`docs/workers.md`, "Tool exposure
+  policy").
 
 `@me` resolves on every proposal through `GET /user` on the same route, never
 cached, and only when GitHub's login equals the login the gateway reports for
@@ -90,9 +101,12 @@ branch and protection, the job belonging to the run, ignored edits, thread
 membership); the allowlist, GitHub's own permissions and rulesets, and the
 edge's per-call log still apply. On a box whose Settings token is the same
 account and reaches the same repositories, that adds nothing the token did not
-already allow; on a box without one, it adds the write tools' operations.
-Edge-side approval is follow-up work (Task-1551). The edge's `/mcp` has no
-GitHub write tool, so an agent calling it directly cannot write to GitHub there.
+already allow; on a box without one, it adds the write tools' operations. The
+page's Pandeck switch (above) does not change this: it hides and refuses a tool
+for Pandeck, while a process that builds its own untagged request is not
+refused. Edge-side approval of the writes is follow-up work. The edge's `/mcp`
+has no GitHub write tool, so an agent calling it directly cannot write to GitHub
+there.
 
 ### The personal access token on the gateway
 

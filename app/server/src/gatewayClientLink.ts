@@ -44,6 +44,13 @@
  * through the port installed here, which sends `compat.save` only to an
  * edge that named 1.9 or later and answers once the re-listed mirror shows
  * the save.
+ *
+ * Gateway client 1.11 (Task-1551): the edge's `tools.changed` makes the link
+ * list the tools again, one listing at a time with at most one more queued;
+ * a failed relist keeps the current listing (the edge still refuses what is
+ * off). A Pandeck-hosted GitHub tool's `github.api` request names its tool,
+ * and the link sends that name only to an edge whose handshake named 1.11 or
+ * later, decided per send on the connection that carries it.
  */
 import {
   mirrorRemoteCredentialProfiles,
@@ -60,6 +67,7 @@ import {
   GATEWAY_CLIENT_PROTOCOL,
   GITHUB_API_PAT_MINOR,
   JIRA_API_MINOR,
+  TOOLS_CHANGED_MINOR,
   decodeJiraApiAnswer,
   FileAnswerRefusal,
   decodeAccounts,
@@ -69,6 +77,7 @@ import {
   decodeForgejoApiAnswer,
   decodeGithubApiAnswer,
   decodeIntegrationStatus,
+  decodeLocalToolsOff,
   decodeLoginEvent,
   decodeApplyAnswer,
   decodeLoginStarted,
@@ -81,6 +90,7 @@ import {
   gatewayClientSpeaks,
   encodeClientMessage,
   isCompatFailure,
+  shownClientVersion,
   UNKNOWN_LOGIN,
   type ClientAccount,
 } from "./gateway/clientMethods.ts";
@@ -199,7 +209,8 @@ export function uploadApplyCallMs(work: number): number {
 /**
  * What the edge may send this server (Task-1441 P7a, G4): one maximal file
  * answer, 100 MiB plus its 2 MiB headroom, beside 4 MiB of ordinary traffic.
- * The link serves only `accounts.changed` and `logins.event`.
+ * The link serves only `accounts.changed`, `logins.event` and
+ * `tools.changed`.
  */
 const LINK_LIMITS: ConnectionLimits = {
   maxMessageBytes: 102 * MIB,
@@ -251,6 +262,10 @@ export function startGatewayClientLink(
   let reconciled = false;
   let redial: ReturnType<typeof setTimeout> | undefined;
   const needsLogin = new Map<string, boolean>();
+  /** Connections that heard `tools.changed` before they were published. */
+  const changedWhileConnecting = new WeakSet<WorkerConnection>();
+  let relisting = false;
+  let relistAgain = false;
   const serverLeases = new Map<string, Promise<EngineGatewayAccess>>();
   const stateListeners = new Set<(state: GatewayConnectionState) => void>();
   /** Connected or connecting only: client mode reports no unreachable yet. */
@@ -293,6 +308,12 @@ export function startGatewayClientLink(
         [CLIENT_METHODS.loginEvent]: (payload) => {
           const decoded = decodeLoginEvent(payload);
           if (decoded) remoteLoginEvent(decoded.loginId, decoded.event);
+          return Promise.resolve(encodeControlDone());
+        },
+        [CLIENT_METHODS.toolsChanged]: () => {
+          // Before its connection is published, the connect relists after.
+          if (connection === opened) relist();
+          else changedWhileConnecting.add(opened);
           return Promise.resolve(encodeControlDone());
         },
       },
@@ -339,17 +360,19 @@ export function startGatewayClientLink(
         reconciled = true;
         log(`revoked ${revoked.length} engine leases of earlier boots`);
       }
-      const tools = await listTools(opened);
+      const listing = await listTools(opened);
       // A dial that ended meanwhile has scheduled its redial; it publishes
       // nothing, nor does a closing link.
       if (closing || opened.isEnded) {
         opened.end("the server link closed");
         return;
       }
-      applyListing(tools);
+      applyListing(listing.tools, listing.localToolsOff);
       connection = opened;
       stateChanged();
+      log(`the gateway speaks ${shownClientVersion(opened.peerVersion)}`);
       log(`ready as client ${clientId} of user ${userId}`);
+      if (changedWhileConnecting.has(opened)) relist();
       remoteLoginsReconnected();
       resolveReady(true);
       void readIntegrationStatus(opened);
@@ -367,27 +390,70 @@ export function startGatewayClientLink(
     }
   };
 
-  /** The gateway's tools; a gateway without tools lists none. */
+  /**
+   * The gateway's tools and the Pandeck-hosted ones it names turned off; a
+   * gateway without tools lists none.
+   */
   const listTools = async (
     opened: WorkerConnection,
-  ): Promise<RemoteToolDescriptor[]> => {
+  ): Promise<{
+    tools: RemoteToolDescriptor[];
+    localToolsOff: string[];
+  }> => {
     try {
-      return acceptRemoteTools(
-        decodeToolListing(
-          await opened.request(
-            CLIENT_METHODS.toolsList,
-            encodeClientMessage({}),
-          ),
-        ),
+      const answer = await opened.request(
+        CLIENT_METHODS.toolsList,
+        encodeClientMessage({}),
       );
+      return {
+        tools: acceptRemoteTools(decodeToolListing(answer)),
+        localToolsOff: decodeLocalToolsOff(answer),
+      };
     } catch (err) {
       if (
         err instanceof WorkerRequestError &&
         (err.code === "tools_unavailable" || err.code === UNKNOWN_METHOD)
       )
-        return [];
+        return { tools: [], localToolsOff: [] };
       throw err;
     }
+  };
+
+  /**
+   * Lists the tools again on the published connection (`tools.changed`):
+   * one listing at a time, and a change heard meanwhile runs one more. A
+   * listing whose connection is no longer published is dropped (its
+   * successor listed on connect); a failed one keeps the current listing.
+   */
+  const relist = (): void => {
+    if (relisting) {
+      relistAgain = true;
+      return;
+    }
+    relisting = true;
+    void (async () => {
+      try {
+        do {
+          relistAgain = false;
+          const opened = connection;
+          if (!opened) return;
+          try {
+            const listing = await listTools(opened);
+            if (connection !== opened) continue;
+            applyListing(listing.tools, listing.localToolsOff);
+            log(
+              `tools listed again: ${listing.tools.length} tool(s), ${listing.localToolsOff.length} turned off`,
+            );
+          } catch (err) {
+            log(
+              `${CLIENT_METHODS.toolsList}: ${failure(err)}; keeping the current tools`,
+            );
+          }
+        } while (relistAgain);
+      } finally {
+        relisting = false;
+      }
+    })();
   };
 
   /** The stored credential's status, so a restarted server shows it. */
@@ -584,7 +650,8 @@ export function startGatewayClientLink(
    * `gateway_unavailable` when the link could not ask or read the answer.
    * A `credential: "pat"` request goes only to an edge whose handshake
    * named 1.7 or later; an older one never sees the key
-   * (`pat_unsupported`).
+   * (`pat_unsupported`). A request's `tool` goes only to an edge whose
+   * handshake named 1.11 or later; an older one gets the request without it.
    */
   const githubCall = async (
     request: GithubGatewayRequest,
@@ -604,14 +671,16 @@ export function startGatewayClientLink(
       signal.addEventListener("abort", stop, { once: true });
     });
     if (signal.aborted) return aborted;
+    const { tool, ...untagged } = request;
+    const sent =
+      tool !== undefined &&
+      gatewayClientSpeaks(opened.peerVersion, TOOLS_CHANGED_MINOR)
+        ? { ...untagged, tool }
+        : untagged;
     try {
       return await Promise.race([
         opened
-          .request(
-            CLIENT_METHODS.githubApi,
-            encodeClientMessage(request),
-            signal,
-          )
+          .request(CLIENT_METHODS.githubApi, encodeClientMessage(sent), signal)
           .then((answer): RemoteGithubResult =>
             signal.aborted
               ? aborted

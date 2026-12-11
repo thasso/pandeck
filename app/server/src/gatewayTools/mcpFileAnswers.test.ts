@@ -169,6 +169,7 @@ async function serve(
     hooks.request?.(req, res);
     handle(req, res, {
       clientId: "client-1",
+      exposed: () => true,
       credential: () => {
         reads += 1;
         return Promise.resolve({ ok: true, credential: CREDENTIAL });

@@ -111,6 +111,7 @@ async function listen(
   const server = http.createServer((req, res) =>
     handle(req, res, {
       clientId: "client-1",
+      exposed: () => true,
       credential: () => {
         reads += 1;
         return Promise.resolve({ ok: true, credential: CREDENTIAL });
@@ -475,6 +476,7 @@ test("the client route is unchanged: 50 MiB and 100 MiB, no URI, the unprojected
   const host = createToolHost([tool], { log: () => {}, fileBudget: budget });
   const caller: ToolCaller = {
     clientId: "client-1",
+    exposed: () => true,
     credential: () => Promise.resolve({ ok: true, credential: CREDENTIAL }),
     onSettled: (fn) => queueMicrotask(fn),
   };
@@ -500,7 +502,7 @@ test("the client route is unchanged: 50 MiB and 100 MiB, no URI, the unprojected
 
 test("the client listing entry is P7a's byte for byte, its file limits exactly three members", () => {
   const entry = createEdgeTools({ log: () => {} })
-    .host.list()
+    .host.list(() => true)
     .find((tool) => tool.name === "confluence_download_attachment")!;
   assert.equal(
     JSON.stringify(entry),
@@ -703,6 +705,7 @@ test("a client download holding its output keeps the permit: /mcp answers FILE_B
     { attachmentId: "att101" },
     {
       clientId: "client-2",
+      exposed: () => true,
       credential: () => Promise.resolve({ ok: true, credential: CREDENTIAL }),
       onSettled: (fn) => outputs.push(fn),
     },

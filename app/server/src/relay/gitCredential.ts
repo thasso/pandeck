@@ -35,7 +35,12 @@ import type { Readable, Writable } from "node:stream";
 import { parseArgs } from "node:util";
 import { GIT_PUSH_PREFIX } from "./gitPushPath.ts";
 
-/** Copies of `gateway/clientMethods.ts`'s, pinned by the cross test. */
+/**
+ * Copies of `gateway/clientMethods.ts`'s, pinned by the cross test. The
+ * version stays 1.10 (Task-1399's `jira.api`, which the helper never sends):
+ * the helper answers no edge → client request, and from 1.11 (Task-1551) the
+ * edge pushes `tools.changed`.
+ */
 export const GIT_CREDENTIAL_CLIENT_VERSION = "gateway-client/1.10";
 export const GIT_CREDENTIAL_METHOD = "git.credential";
 export const GIT_PUSH_TICKET_METHOD = "git.pushTicket";

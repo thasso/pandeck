@@ -85,7 +85,7 @@ test("every edge tool's descriptor is within the client's bounds", () => {
 });
 
 test("the edge's tools offer the host's listing", () => {
-  const listed = createEdgeTools({ log: () => {} }).host.list();
+  const listed = createEdgeTools({ log: () => {} }).host.list(() => true);
   assert.deepEqual(
     listed.map((tool) => tool.name),
     [
@@ -413,7 +413,7 @@ test("google_drive_download is the edge's Drive file tool, single files within t
   assert.equal(mcp?.defaultBytes, 11_534_336);
   assert.equal(mcp?.maxBytes, 11_534_336);
   const listed = createEdgeTools({ log: () => {} })
-    .host.list()
+    .host.list(() => true)
     .find((tool) => tool.name === "google_drive_download");
   assert.deepEqual(listed?.file, file);
   assert.equal(listed?.twoPhase, undefined);

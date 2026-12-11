@@ -2066,18 +2066,24 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.10`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.11`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
   its `credential: "pat"`, Task-1566, 1.8 `forgejo.api`, Task-1607, 1.9
   `compat.save` and compatible accounts, Task-1610, 1.10 read-only `jira.api`,
-  Task-1399, and a peer of any 1.x connects), on the worker protocol's framing:
-  `client.hello`, `accounts.list` and the gateway's `accounts.changed`,
-  `leases.grant`, `leases.client` (the server's own requests, one lease per
-  account and client), `leases.bindSession`, `leases.revoke` and
-  `leases.reconcileWorker`, all on the calling client's leases and its user's
-  accounts only; `accounts.remove`; and the login API below.
+  Task-1399, 1.11 the gateway's `tools.changed`, `tools.list`'s `localToolsOff`
+  and `github.api`'s `tool`, Task-1551, and a peer of any 1.x connects). The
+  edge and Pandeck's link speak 1.11. The relay's git credential helper
+  (`relay/gitCredential.ts`) deliberately announces 1.10: it makes one
+  `github.credential` request and answers no gateway request, so announcing 1.11
+  would invite `tools.changed` pushes it never serves. 1.10 has the PAT minor it
+  needs. On the worker protocol's framing: `client.hello`, `accounts.list` and
+  the gateway's `accounts.changed`, `leases.grant`, `leases.client` (the
+  server's own requests, one lease per account and client),
+  `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
+  calling client's leases and its user's accounts only; `accounts.remove`; and
+  the login API below.
 - **OpenAI-compatible accounts** (1.9, Task-1610). `accounts.list` and
   `accounts.changed` carry the user's compatible accounts, with
   `needsLogin: false` and
@@ -2522,6 +2528,40 @@ path above.
   waits up to 10 s for the boot's first listing and is otherwise refused with
   the gateway-unavailable text, so its up-front tool registration holds the
   gateway's tools.
+- **Hidden gateway tools** (Task-1551, `remoteTools.ts`, `gatewayClientLink.ts`;
+  the user's switches are "Tool exposure policy" under "Tools on the edge"). On
+  the gateway's `tools.changed` (1.11) the link calls `tools.list` again: one
+  run at a time and at most one more after it, however many pushes arrive
+  meanwhile. A push that arrives while the link is still connecting relists once
+  the connection is published. A listing for a connection that is no longer
+  current is dropped, and a failed relist keeps the current tools. A 1.11 answer
+  also carries `localToolsOff`, the Pandeck-hosted tools (the eleven GitHub
+  writes and `github_get_ref_checks`, which Pandeck runs itself on `github.api`)
+  the user turned off for Pandeck. Pandeck keeps only those names and fails a
+  listing whose field is not an array. An edge before 1.11 sends neither, so
+  nothing is turned off there. The hidden names are every gateway name accepted
+  this boot that the latest listing does not offer, plus `localToolsOff`,
+  sorted. They travel as the integration gates' `gatewayToolsHidden`
+  (`tools/toolPolicy.ts`), compared by value. Claude's per-call active set and
+  pi's snapshot leave them out, `find_tools` loads none of them, and a change
+  reaches live sessions once, as `tools/list_changed` and pi's gate command. A
+  stale Claude call is refused by `resolveSessionTool`. A stale pi call is
+  refused by the server binding (`piAppToolUnavailableReason` in
+  `piSdk/piStore.ts`) before its execute, its config and any transport, with
+  "The gateway no longer offers <name>.". Plan mode's refusal comes first.
+  Accepted limit: a pi session registers its tool universe at open, so a gateway
+  tool first listed after that is available only to a session opened later. A
+  known tool that was hidden at open comes back when the gateway offers it
+  again. Each GitHub write and `github_get_ref_checks` builds its config with
+  its own name (`githubWriteConfigFor(owner, repo, tool)`, `githubToolConfig` in
+  `remoteGithub.ts`). The link adds `tool` to that `github.api` request only
+  when the current connection's handshake named 1.11 or later, deciding for each
+  send, so a retry after a reconnect to an older edge sends none. The edge's
+  `github_tool_off` shows "This tool is turned off for Pandeck on the gateway
+  page.", is not retried and keeps the coverage. Log lines:
+  `the gateway speaks <version>` on each connect,
+  `tools listed again: <n> tool(s), <m> turned off` and
+  `tools.list: <code>; keeping the current tools`.
 - **Gateway writes** (Task-1463 P6b, `WRITE_TOOLS` in `remoteTools.ts`,
   `tools/gateway/remoteWrites.ts`, `tools/gateway/remoteApply.ts`).
   `jira_mutate_issue`, `confluence_mutate_page` and `google_gmail_archive`
@@ -3940,7 +3980,50 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   (155 s with `confluence_download_attachment`'s 150 s): then the call is
   aborted, the response ends 504 with fixed text and the SDK instances close. A
   tool failure is an `isError` result with the fixed text; a client that goes
-  away aborts its call.
+  away aborts its call. `tools/list` names only the tools the token's user
+  exposes on `/mcp`, and a `tools/call` of another answers the `isError` text
+  "This tool is turned off for /mcp on the gateway page." before its arguments
+  and any credential read (Task-1551, "Tool exposure policy" below).
+- **Tool exposure policy** (Task-1551, `gateway/toolExposure.ts`). Each user
+  chooses per tool and channel, Pandeck (the client link's `tools.*` and
+  `github.api`'s `tool`) and `/mcp`, whether a gateway tool is exposed, on the
+  gateway page ("Tools" under "The gateway's sign-in and UI"). Only explicit
+  switches are stored, in `toolExposure.json` under the edge's state directory
+  (`{v: 1, users: [{userId, set: [{name, channel, enabled}]}]}`), written whole
+  by the private atomic writer before memory changes. A failed write changes
+  nothing. Every other cell follows the default rule: on for Pandeck; on `/mcp`
+  for every read, and for a write only when `/mcp` ran it before the policy
+  (`jira_mutate_issue`, `confluence_mutate_page`, `google_gmail_archive`), so
+  with nothing stored every channel behaves as before. The catalog is the edge's
+  tools at start (Pandeck for each, `/mcp` where `/mcp` admits it), the
+  Pandeck-hosted tools (Pandeck only), and `github_list_notifications`, shown
+  with no channel yet. A channel that cannot run a tool is not available and
+  cannot be set. A client-only edge tool (`clientOnly`: Pandeck's Drive and
+  Gmail card previews) is card plumbing, not an agent tool, so it is outside the
+  policy: it has no row, cannot be set, and the host always lists and runs it on
+  the client link, even with every row off. `jira.api` (Task-1399), Pandeck's
+  non-agent Jira reads (Settings, ticket search, Tempo enrichment), is no tool
+  either: it has no row, its caller carries no `exposed` predicate, and the edge
+  always admits it, whatever the Jira tools' switches say. Pandeck's Forgejo
+  tools (`forgejo.api`, Task-1607) are not yet covered: they have no rows and
+  their requests name no tool (follow-up Task-1624). The host
+  (`gatewayTools/host.ts`) takes the policy only as each caller's `exposed`
+  predicate for its channel. Its listings drop what the user turned off. `call`,
+  `callForClient`, `prepare`, `apply` and `mcpCall` refuse such a tool right
+  after the name lookup, before arguments, file permits, uploads and any
+  credential read. The refusal is `tool_error` with "This tool is turned off for
+  Pandeck on the gateway page." or the `/mcp` text above, logged with the
+  outcome `off`; a refused apply says `effects: "none"`. Missing file: empty. An
+  unreadable file, or one of another version, logs
+  `toolExposure.json unreadable; using the defaults` once and applies the
+  defaults, which can turn a switched-off tool back on. The file stays as it is
+  until the next successful set replaces it. Unreadable records are skipped with
+  one line, and names the catalog no longer has are kept and inert. This is
+  configuration, not a security boundary: every process on an enrolled machine
+  runs as the user and can reach both the client link and `/mcp`. A Pandeck
+  before 1.11 sends no `tool` on `github.api`, so its Pandeck-hosted calls are
+  not refused there, and it ignores `localToolsOff`. A pi session's tool
+  universe is fixed at open ("Hidden gateway tools" under Client mode).
 - **MCP tokens.** `gateway:admin clients mcp-token <clientId>` mints one
   (`pgmcp_…`), prints it once and keeps only its SHA-256 on the client record,
   replacing an earlier one; `clients mcp-token-revoke <clientId>` removes it;
@@ -4221,7 +4304,13 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   client connection: tools.prepare, then tools.apply after approval.", before
   any vault read or request; a hand-built 1.0 client that called
   `jira_mutate_issue` or `confluence_mutate_page` through `tools.call` must move
-  to the two phases. `/mcp` keeps its one-call writes.
+  to the two phases. `/mcp` keeps its one-call writes. `tools.list` lists only
+  the tools the client's user exposes for Pandeck, and every `tools.*` call of
+  another is refused as in "Tool exposure policy". For a 1.11 client the answer
+  adds `localToolsOff`, the Pandeck-hosted tools that user turned off for
+  Pandeck, sorted (Task-1551). After the user changes a switch on the page, the
+  edge sends `tools.changed {}` to that user's 1.11 connections only, answered
+  `{}`; a failed push logs `client <id> tools.changed: failed`.
 - **Two-phase writes** (`gateway-client/1.1`, Task-1463 P6a). `tools.list` marks
   `jira_mutate_issue`, `confluence_mutate_page` and `google_gmail_archive` (its
   own order under "Gmail archive" above) `twoPhase: true`.
@@ -4868,17 +4957,17 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
 - **GitHub API forwarding** (`gateway-client/1.6`, Task-1448;
   `gateway/githubApi.ts`, decoded in `gateway/clientMethods.ts`, Pandeck's side
   in `remoteGithub.ts`).
-  `github.api {method, path, query?, body?, ifNoneMatch?, credential?}` carries
-  one of Pandeck's own GitHub REST or GraphQL calls; the edge adds the client
-  user's own GitHub token (R-ME), sends it to `api.github.com` and answers
-  `{status, headers, body, login}` whatever GitHub's status (2xx, 304, 3xx, 4xx,
-  5xx; no redirect is followed). `headers` holds only `etag`, `link` and the
-  three `x-ratelimit-*` fields, `body` GitHub's text, `login` the user's GitHub
-  login, never the token. The request has exactly those keys and no stream:
-  `method` GET, POST, PATCH, PUT or DELETE; `path` relative to the API root (no
-  scheme, host, query or fragment, at most 2,048 characters); `query` a flat
-  object of at most 16 strings of at most 2,048 characters, every key kept as
-  sent (a `__proto__` key reaches the allowlist, which refuses it); `body` a
+  `github.api {method, path, query?, body?, ifNoneMatch?, credential?, tool?}`
+  carries one of Pandeck's own GitHub REST or GraphQL calls; the edge adds the
+  client user's own GitHub token (R-ME), sends it to `api.github.com` and
+  answers `{status, headers, body, login}` whatever GitHub's status (2xx, 304,
+  3xx, 4xx, 5xx; no redirect is followed). `headers` holds only `etag`, `link`
+  and the three `x-ratelimit-*` fields, `body` GitHub's text, `login` the user's
+  GitHub login, never the token. The request has exactly those keys and no
+  stream: `method` GET, POST, PATCH, PUT or DELETE; `path` relative to the API
+  root (no scheme, host, query or fragment, at most 2,048 characters); `query` a
+  flat object of at most 16 strings of at most 2,048 characters, every key kept
+  as sent (a `__proto__` key reaches the allowlist, which refuses it); `body` a
   JSON value of at most 1 MiB encoded; `ifNoneMatch` one quoted ETag of at most
   256 characters, GET only. Anything else is `invalid_params`. A `cancel` aborts
   the request to GitHub. The user comes from the client's registry entry, never
@@ -4892,6 +4981,15 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   with the token only under the identity rule of "Which credential" above; a
   refusal sends nothing and never falls back to the user's token. Without the
   switch, or without the key, the call is exactly the user's path.
+
+  `tool` (1.11, Task-1551) names the Pandeck-hosted tool the request is for, one
+  of the eleven GitHub writes or `github_get_ref_checks`; any other value is
+  `invalid_params`. When the user turned that tool off for Pandeck, the edge
+  refuses `github_tool_off` ("This tool is turned off for Pandeck on the gateway
+  page.") after the allowlist and before its slot, any vault read and GitHub.
+  The tag never changes routing or credential. A request without it is served as
+  before; Pandeck before 1.11 never sends it, so its calls are not refused
+  ("Tool exposure policy").
 
   | Token record                   | Connection                              | Answer                             |
   | ------------------------------ | --------------------------------------- | ---------------------------------- |
@@ -4985,6 +5083,7 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   | -------------------------- | ----------------------------------------------------------- |
   | `invalid_params`           | the request's shape, before anything else                   |
   | `github_not_allowed`       | no allowlist entry matches, before any vault or GitHub call |
+  | `github_tool_off`          | `tool` names a tool the user turned off for Pandeck (1.11)  |
   | `github_busy`              | 8 calls of this client or 32 of the edge in flight          |
   | `github_not_connected`     | the vault holds no GitHub record for the user               |
   | `github_reconnect`         | the record's sign-in was refused                            |
@@ -5049,9 +5148,9 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   `checks.status` run on that oid. Resolving per read lets a branch wait follow
   new pushes; the payload keeps the caller's ref. A ref with no checks answers
   `neutral` with total 0, as on the PAT. The route is chosen once per call; an
-  uncovered repository takes the PAT config with a 1.7 edge (the same resolution
-  and allowlist, `credential: "pat"`), and otherwise keeps the local PAT, read
-  per poll, or the Settings hint.
+  uncovered repository takes the PAT config with a 1.7 or newer edge (the same
+  resolution and allowlist, `credential: "pat"`), and otherwise keeps the local
+  PAT, read per poll, or the Settings hint.
 
   Accepted exposure (P5-D4, as D-4): any process that can open the relay's
   socket, that is Pandeck's account and its agents (M17), can call `github.api`.
@@ -5704,6 +5803,23 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub and
     changes, keeps the newest 2,000 records and renders at most 200 rows. It
     marks `firstSeen` (New) and `listed === false` (Unlisted), and filters by
     either and by outcome.
+  - Tools (Task-1551, the `gatewayWeb/tools.ts` port, adapted by
+    `gatewayEdge.ts` over the edge's "Tool exposure policy"): `GET /api/tools` →
+    `{tools: [{name, effect, pandeck, mcp}]}`, each cell `{available: false}` or
+    `{available: true, enabled, source: "default"|"set", defaultEnabled}`, for
+    the session user only. `POST /api/tools/set {name, channel, enabled}` takes
+    exactly those keys (`channel` `pandeck` or `mcp`, `enabled` a boolean, or
+    `null` to go back to the default; any other key, a `userId` included, is
+    `400 bad_request`) and answers the new list. An unknown tool is
+    `404 unknown_tool`, a channel that cannot run it `409 unavailable_channel`,
+    and a failed write `503 unavailable` with nothing changed. Only a stored
+    change sends that user's 1.11 connections `tools.changed`. Without the port
+    both routes are 404 and the page shows no section. The page's Tools section,
+    after Clients, groups the rows by integration (the name's prefix), marks
+    writes, shows each cell as a switch saying "default" or "set", with Reset
+    for a set one, or "not available", runs one change at a time and shows a
+    fixed text per refusal. Above the table it says the switches are
+    configuration, not a security boundary.
   - Page bounds: a code is refused (`409 limit_reached`, nothing written) when
     the user has 4 unexpired codes, or when active clients plus unexpired codes
     reach 16, counted inside the registry's write lock. A pending code thus
@@ -5762,7 +5878,10 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub and
   `ui integration slack|github|google: cleared user=<id>`,
   `ui enrollments: request approved|denied user=<id>`,
   `ui enrollments: refused, budget spent|miss cap reached user=<id>` and
-  `ui enrollments: miss cap reached`, and the sign-ins'
+  `ui enrollments: miss cap reached`,
+  `ui tools: set ok user=<id> tool=<name> channel=<channel> on|off|default`,
+  `ui tools: set refused (unknown_tool|unavailable_channel) user=<id>` and
+  `ui tools: set failed user=<id>`, and the sign-ins'
   `ui atlassian|slack|github|google connect: …` lines above, beside the login
   manager's own `login <id> (account <id>): <state>`; never an email, code,
   state, nonce, verifier, token, cookie, secret, query, pasted code, login URL,
