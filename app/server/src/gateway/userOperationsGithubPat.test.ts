@@ -227,6 +227,7 @@ function operations(
     vault,
     atlassianSignIn: false,
     githubPersonalTokens,
+    slackUserTokens: false,
     githubEndpoint: endpoint,
     now: () => NOW,
     integrations: () => undefined,

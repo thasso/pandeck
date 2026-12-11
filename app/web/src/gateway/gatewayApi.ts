@@ -199,6 +199,16 @@ export async function startSlackConnect(): Promise<string> {
     .authorizeUrl;
 }
 
+/**
+ * Stores the pasted Slack user token (Task-1620) after the gateway checked it
+ * with Slack; the token goes only in this POST body and comes back in no
+ * answer.
+ */
+export async function setSlackToken(token: string): Promise<GatewayUiSlack> {
+  const response = await post("/api/integrations/slack/token", { token });
+  return decoded(decodeGatewayUiSlack(await response.json()));
+}
+
 export async function clearSlack(): Promise<void> {
   await post("/api/integrations/slack/clear", {});
 }

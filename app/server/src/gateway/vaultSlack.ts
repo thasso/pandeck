@@ -29,7 +29,12 @@ import {
   type HttpAnswer,
   type VaultEndpoint,
 } from "./vaultHttps.ts";
-import { isSlackTeamId, isSlackTeamName } from "./vaultMethods.ts";
+import {
+  isSlackTeamId,
+  isSlackTeamName,
+  isSlackUserId,
+  isSlackWorkspaceHost,
+} from "./vaultMethods.ts";
 
 const SLACK_HOST = "slack.com";
 const ACCESS_PATH = "/api/oauth.v2.access";
@@ -43,23 +48,9 @@ const TRANSIENT_ERRORS = [
   "service_unavailable",
   "request_timeout",
 ] as const;
-const USER_ID_RE = /^[UW][A-Z0-9]{2,30}$/;
-/** `<workspace>.slack.com`, or an Enterprise Grid org's `.enterprise.` host. */
-const WORKSPACE_HOST_RE =
-  /^[a-z0-9][a-z0-9-]{0,62}(\.enterprise)?\.slack\.com$/;
 
 /** Where to connect instead of `slack.com` (tests): never the URL. */
 export type SlackEndpoint = VaultEndpoint;
-
-/** A Slack user id. */
-export function isSlackUserId(value: unknown): value is string {
-  return typeof value === "string" && USER_ID_RE.test(value);
-}
-
-/** A workspace's host as `auth.test` names it, lowercase. */
-export function isSlackWorkspaceHost(value: unknown): value is string {
-  return typeof value === "string" && WORKSPACE_HOST_RE.test(value);
-}
 
 /** A validated user-token answer; held in memory only. */
 interface SlackTokens {

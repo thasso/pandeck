@@ -67,8 +67,12 @@ Slack tools are the gateway's: the catalog's `gateway-slack` group, gated by
 `gatewaySlack` (the gateway is connected and Slack is `enabled`), replaces the
 local group. The gateway offers `slack_search`, `slack_conversation_read`,
 `slack_thread_read` and `slack_unread`, run with the Slack account the user
-connected with "Sign in with Slack" on the gateway's page; `slack_file_read` is
-absent until Task-1441. Settings → Slack then shows a client-mode panel: the
+connected with "Sign in with Slack" on the gateway's page or, on a gateway
+configured with `slack.userTokens` (Task-1620), with the Slack user token
+(`xoxp-`) the user pasted there. The gateway checks a pasted token with
+`auth.test` before keeping it, never rotates it, and offers no sign-in beside
+it; it stays valid at Slack until the user revokes it there. `slack_file_read`
+is absent until Task-1441. Settings → Slack then shows a client-mode panel: the
 "Use Slack" toggle without a local sign-in or connection badge, and a line
 saying the connection shows on the gateway's page. Its connection test calls no
 Slack API: it answers "Slack is disabled." while off and, while on, that the

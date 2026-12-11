@@ -119,10 +119,11 @@ export type OAuthIntegration = "atlassian" | "slack" | "github" | "google";
  * The integrations whose credentials the vault keeps: the OAuth ones, and
  * the token-only records only the edge puts and only a sealing vault keeps:
  * (1.4, Task-1566) the user's GitHub personal access token and (1.6,
- * Task-1607) the user's Forgejo access token, and (1.9, Task-1609) the
- * user's Context7 and Brave Search API keys. Also (1.7, Task-1610) the
- * user's OpenAI-compatible keys, which the edge puts: sealed with recipients,
- * else kept as a 0600 file.
+ * Task-1607) the user's Forgejo access token, (1.9, Task-1609) the user's
+ * Context7 and Brave Search API keys, and (1.10, Task-1620) the user's
+ * pasted, non-rotating Slack user token. Also (1.7, Task-1610) the user's
+ * OpenAI-compatible keys, which the edge puts: sealed with recipients, else
+ * kept as a 0600 file.
  */
 export type Integration =
   | OAuthIntegration
@@ -130,7 +131,8 @@ export type Integration =
   | "forgejo"
   | "openai-compatible"
   | "context7"
-  | "brave";
+  | "brave"
+  | "slack-token";
 
 /**
  * A get's answer. For an OAuth record `credential` is the access view, never

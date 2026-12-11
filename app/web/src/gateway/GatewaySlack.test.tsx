@@ -5,14 +5,18 @@
  * once and handing its URL to `navigate`, the connected row with and without
  * the workspace's name, a fixed text per stored problem and per callback
  * code, Disconnect asking first, and a start and a Disconnect never
- * overlapping.
+ * overlapping. A gateway taking pasted user tokens (Task-1620) shows the
+ * paste card instead: the password field, emptied as the token is sent, one
+ * save at a time, a fixed text per refusal, Replace and Remove (asking
+ * first), and never the sign-in.
  */
 import {
   GATEWAY_UI_SLACK_CONNECT_CODES,
   GATEWAY_UI_SLACK_PROBLEMS,
+  type GatewayUiError,
 } from "@assistant/shared/gatewayUi";
 import { act } from "react";
-import { expect, test, vi } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { failed, loading, ready } from "../lib/loadState.ts";
 import { mount } from "../test/mount.tsx";
 import { GatewayApiError } from "./gatewayApi.ts";
@@ -292,4 +296,215 @@ test("Back from Slack into the cached page abandons the start; the controls work
   Object.defineProperty(event, "persisted", { value: true });
   await act(async () => window.dispatchEvent(event));
   expect(button("Sign in with Slack")!.disabled).toBe(false);
+});
+
+/** A fake user token: the `xoxp-` prefix, short fake segments. */
+const PASTED = "xoxp-t1620-web-0001";
+const PASTE_EMPTY = { offered: true, paste: true as const, connected: false };
+const PASTE_STORED = {
+  offered: true,
+  paste: true as const,
+  connected: true,
+  teamName: "Fake Team",
+};
+const PASTE_MENU = "More actions for the Slack token";
+
+function pasteProps(over: Partial<GatewaySlackProps> = {}) {
+  return props({
+    status: ready(PASTE_EMPTY),
+    save: vi.fn(() => Promise.resolve()),
+    ...over,
+  });
+}
+
+const tokenField = () =>
+  document.querySelector<HTMLInputElement>("#gateway-slack-token");
+
+async function type(value: string) {
+  const input = tokenField()!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+async function typeAndSave(value: string) {
+  await type(value);
+  await act(async () => button("Save")!.click());
+}
+
+async function choosePaste(label: string) {
+  await act(async () => button(PASTE_MENU)!.click());
+  const item = [
+    ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+  ].find((node) => node.textContent === label);
+  expect(item, label).toBeDefined();
+  await act(async () => item!.click());
+}
+
+afterEach(() => {
+  // Whatever happened, the pasted token is nowhere on the page.
+  if (document.body.innerHTML.includes(PASTED))
+    throw new Error("the page showed the token");
+});
+
+test.each([PASTE_EMPTY, PASTE_STORED])(
+  "paste mode reports failed status refresh while preserving cached state (%s)",
+  (cached) => {
+    mount(
+      <GatewaySlack
+        {...pasteProps({ status: failed("load failed", cached) })}
+      />,
+    );
+    expect(text()).toContain(
+      "The Slack connection could not be loaded. Reload the page to try again.",
+    );
+    expect(text()).toContain(
+      cached === PASTE_EMPTY ? "No Slack token yet." : "Connected to Fake Team",
+    );
+  },
+);
+
+test("paste mode: the field shows only with paste, never the sign-in; without paste no field", () => {
+  const view = mount(<GatewaySlack {...pasteProps()} />);
+  expect(text()).toContain("No Slack token yet.");
+  expect(
+    document.querySelector('form[aria-label="Add a Slack token"]'),
+  ).not.toBeNull();
+  expect(tokenField()!.type).toBe("password");
+  expect(tokenField()!.maxLength).toBe(300);
+  expect(tokenField()!.autocomplete).toBe("off");
+  expect(button("Sign in with Slack")).toBeUndefined();
+  act(() => view.root.unmount());
+
+  mount(<GatewaySlack {...props({ save: vi.fn() })} />);
+  expect(tokenField()).toBeNull();
+  expect(button("Sign in with Slack")).toBeDefined();
+});
+
+test("a paste is trimmed, sent once, and the field is emptied as it is sent", async () => {
+  const saving = held<void>();
+  const p = pasteProps({ save: vi.fn(() => saving.promise) });
+  mount(<GatewaySlack {...p} />);
+  await typeAndSave(`  ${PASTED}\n`);
+  expect(tokenField()!.value).toBe("");
+  expect(button("Save")!.disabled).toBe(true);
+  // Enter in the field submits past the disabled button: still one save,
+  // and the field is emptied all the same.
+  await type(PASTED);
+  await act(async () => tokenField()!.form!.requestSubmit());
+  expect(tokenField()!.value).toBe("");
+  expect(p.save).toHaveBeenCalledTimes(1);
+  expect(p.save).toHaveBeenCalledWith(PASTED);
+  await act(async () => saving.resolve());
+  expect(button("Save")!.disabled).toBe(false);
+  expect(p.connect).not.toHaveBeenCalled();
+});
+
+test("an empty field sends nothing", async () => {
+  const p = pasteProps();
+  mount(<GatewaySlack {...p} />);
+  await typeAndSave("   ");
+  expect(p.save).not.toHaveBeenCalled();
+});
+
+/** One fixed text per paste refusal. */
+const PASTE_REFUSALS: [GatewayUiError["error"], RegExp][] = [
+  ["integration_invalid", /not a Slack user token/],
+  ["bad_request", /not a Slack user token/],
+  ["integration_rejected", /Slack did not accept this token/],
+  [
+    "integration_team_mismatch",
+    /different Slack workspace than this gateway's/,
+  ],
+  ["integration_unreachable", /Slack could not be reached/],
+  ["vault_locked", /vault is locked/],
+  ["vault_unavailable", /vault did not answer/],
+  ["vault_unsealed", /does not seal credentials/],
+  ["integration_busy", /Another change to your Slack token is still running/],
+  ["integration_not_configured", /no longer takes Slack tokens/],
+  ["tools_unavailable", /does not run the Slack tools/],
+  ["signed_out", /Your session ended/],
+];
+
+test.each(PASTE_REFUSALS)(
+  "a %s refusal shows its fixed text; the field stays empty",
+  async (code, note) => {
+    const p = pasteProps({
+      save: vi.fn(() => Promise.reject(new GatewayApiError(400, code))),
+    });
+    mount(<GatewaySlack {...p} />);
+    await typeAndSave(PASTED);
+    expect(text()).toMatch(note);
+    expect(tokenField()!.value).toBe("");
+    expect(button("Save")!.disabled).toBe(false);
+  },
+);
+
+test("any other failure shows the fallback text", async () => {
+  const p = pasteProps({
+    save: vi.fn(() => Promise.reject(new Error("network"))),
+  });
+  mount(<GatewaySlack {...p} />);
+  await typeAndSave(PASTED);
+  expect(text()).toContain("The token could not be added. Try again.");
+});
+
+test("a stored token reads as its workspace, with Replace and Remove; a problem keeps Remove", async () => {
+  const p = pasteProps({ status: ready(PASTE_STORED) });
+  const view = mount(<GatewaySlack {...p} />);
+  expect(text()).toContain("Connected to Fake Team");
+  expect(tokenField()).toBeNull();
+  await choosePaste("Replace token");
+  expect(
+    document.querySelector('form[aria-label="Replace the Slack token"]'),
+  ).not.toBeNull();
+  await typeAndSave(PASTED);
+  expect(p.save).toHaveBeenCalledWith(PASTED);
+  expect(tokenField()).toBeNull();
+  act(() => view.root.unmount());
+
+  mount(
+    <GatewaySlack
+      {...pasteProps({
+        status: ready({ ...PASTE_EMPTY, problem: "rejected" as const }),
+      })}
+    />,
+  );
+  expect(text()).toContain("Slack no longer accepts this token");
+  expect(text()).not.toContain("No Slack token yet.");
+});
+
+test("Remove asks first and clears only after confirming", async () => {
+  const p = pasteProps({ status: ready(PASTE_STORED) });
+  mount(<GatewaySlack {...p} />);
+  await choosePaste("Remove");
+  expect(p.clear).not.toHaveBeenCalled();
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+    "Remove the Slack token?",
+  );
+  await act(async () => dialogButton("Cancel")!.click());
+  expect(p.clear).not.toHaveBeenCalled();
+  await choosePaste("Remove");
+  await act(async () => dialogButton("Remove")!.click());
+  expect(p.clear).toHaveBeenCalledOnce();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+});
+
+test("a refused Remove shows its fixed text in the dialog", async () => {
+  const p = pasteProps({
+    status: ready(PASTE_STORED),
+    clear: vi.fn(() =>
+      Promise.reject(new GatewayApiError(503, "vault_locked")),
+    ),
+  });
+  mount(<GatewaySlack {...p} />);
+  await choosePaste("Remove");
+  await act(async () => dialogButton("Remove")!.click());
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+    "The gateway's vault is locked.",
+  );
 });

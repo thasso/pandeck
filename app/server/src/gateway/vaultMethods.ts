@@ -1,5 +1,5 @@
 /**
- * `gateway-vault/1.9` (plan Task-1394, ADR-0005): what the edge and a vault
+ * `gateway-vault/1.10` (plan Task-1394, ADR-0005): what the edge and a vault
  * running as its own process send each other over the worker protocol's
  * framing, on mutual TLS where each side trusts exactly the other's
  * self-signed certificate. The edge dials (`remoteVault.ts`); the vault
@@ -22,7 +22,9 @@
  *   `{record}`, an `IntegrationRecord`. `integration` is `atlassian`, (1.2)
  *   `slack`, (1.3) `github`, (1.4, Task-1566) `github-pat`, (1.5,
  *   Task-1573) `google`, (1.6, Task-1607) `forgejo`, (1.7, Task-1610)
- *   `openai-compatible` or (1.9, Task-1609) `context7` or `brave`. A put credential is opaque JSON, at most
+ *   `openai-compatible`, (1.9, Task-1609) `context7` or `brave`, or (1.10,
+ *   Task-1620) `slack-token`; 1.8 was reserved and is unused. A put
+ *   credential is opaque JSON, at most
  *   `MAX_INTEGRATION_CREDENTIAL` characters (Task-1397), `MAX_COMPAT_CREDENTIAL`
  *   for `openai-compatible`; a put for `slack`,
  *   `github` or `google` is refused as invalid, since only a connect writes those
@@ -46,10 +48,17 @@
  *   a 0600 file, like a token file. It has no connect or refresh, and a put
  *   of a text claiming an OAuth kind is refused. An edge never sends it to a
  *   vault that answered an older version.
- * - (1.9, Task-1609; 1.8 is reserved for Task-1620) A `context7` or `brave`
- *   record is the user's Context7 or Brave Search API key, kept exactly like
- *   `forgejo`: put by the edge, answered verbatim, only by a sealing vault,
- *   never connected. An edge never sends either to a vault before 1.9.
+ * - (1.9, Task-1609; 1.8 was reserved for Task-1620 and is unused) A
+ *   `context7` or `brave` record is the user's Context7 or Brave Search API
+ *   key, kept exactly like `forgejo`: put by the edge, answered verbatim, only
+ *   by a sealing vault, never connected. An edge never sends either to a vault
+ *   before 1.9.
+ * - (1.10, Task-1620) A `slack-token` record is the user's pasted Slack user
+ *   token (`slackToken.ts`), checked by the edge with `auth.test` and kept
+ *   exactly like `github-pat`: put by the edge, answered verbatim, only by a
+ *   sealing vault, never refreshed or connected. The vault makes no Slack call
+ *   for it; the `slack` OAuth record is another record. An edge never sends
+ *   `slack-token` to a vault before 1.10.
  * - `integrations.connect {userId, integration, code, redirectUri, site?,
  *   team?, subject?}` (1.1; `slack` and `team` 1.2, `github` 1.3, `google`
  *   and `subject` 1.5) answers `{connect}`, an `IntegrationConnect` of that
@@ -94,7 +103,7 @@ import type {
 } from "../workerProtocol/connection.ts";
 import type { LeaseProvider } from "./leases.ts";
 
-export const GATEWAY_VAULT_VERSION = "gateway-vault/1.9";
+export const GATEWAY_VAULT_VERSION = "gateway-vault/1.10";
 
 const VAULT_VERSION_RE = /^gateway-vault\/(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 
@@ -215,6 +224,7 @@ const INTEGRATIONS: ReadonlySet<unknown> = new Set([
   "openai-compatible",
   "context7",
   "brave",
+  "slack-token",
 ]);
 
 /** Whether the vault keeps credentials of this integration. */
@@ -229,7 +239,8 @@ export function isIntegration(
   | "forgejo"
   | "openai-compatible"
   | "context7"
-  | "brave" {
+  | "brave"
+  | "slack-token" {
   return INTEGRATIONS.has(value);
 }
 
@@ -252,6 +263,24 @@ const SLACK_TEAM_ID_RE = /^T[A-Z0-9]{2,30}$/;
 /** A Slack workspace (team) id. */
 export function isSlackTeamId(value: unknown): value is string {
   return typeof value === "string" && SLACK_TEAM_ID_RE.test(value);
+}
+
+const SLACK_USER_ID_RE = /^[UW][A-Z0-9]{2,30}$/;
+/** `<workspace>.slack.com`, or an Enterprise Grid org's `.enterprise.` host. */
+const SLACK_WORKSPACE_HOST_RE =
+  /^[a-z0-9][a-z0-9-]{0,62}(\.enterprise)?\.slack\.com$/;
+
+/**
+ * A Slack user id. The vault's OAuth connect and the edge's pasted-token
+ * check (Task-1620) share it.
+ */
+export function isSlackUserId(value: unknown): value is string {
+  return typeof value === "string" && SLACK_USER_ID_RE.test(value);
+}
+
+/** A workspace's host as `auth.test` names it, lowercase. */
+export function isSlackWorkspaceHost(value: unknown): value is string {
+  return typeof value === "string" && SLACK_WORKSPACE_HOST_RE.test(value);
 }
 
 const MAX_SLACK_TEAM_NAME_CHARS = 256;

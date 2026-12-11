@@ -20,7 +20,11 @@ export type CredentialOutcome =
 
 interface McpCaller {
   clientId: string;
-  /** Asks the vault on every call and keeps nothing; never rejects. */
+  /**
+   * Asks the vault on every call and keeps nothing; never rejects. Slack's
+   * is the pasted token's `slack-token` record where the page config's
+   * `slack.userTokens` switch is on (Task-1620), else the OAuth record.
+   */
   credential(
     integration: "atlassian" | "slack" | "github" | "google",
     signal: AbortSignal,

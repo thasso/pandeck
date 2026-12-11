@@ -141,6 +141,16 @@ export interface SlackPreset {
    * `DEFAULT_SLACK_USER_SCOPES`. Never a bot scope.
    */
   userScopes: string[];
+  /**
+   * The page's "Slack user token" form (Task-1620): each user pastes their
+   * own non-rotating user token, which the edge checks with `auth.test` and
+   * the vault keeps sealed as `slack-token`; the Slack tools then read only
+   * that record. Strictly `true` or `false` (absent is `false`); `true`
+   * together with `clientId` refuses the file: one Slack mode per
+   * deployment (ruling OD2). `teamId`, when set, is enforced on a paste.
+   * Present only when `true`.
+   */
+  userTokens?: true;
 }
 
 /**
@@ -406,6 +416,13 @@ function slackPreset(value: unknown): SlackPreset | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value))
     refuse("slack must be an object");
   const raw = value as Record<string, unknown>;
+  const userTokens = raw.userTokens === undefined ? false : raw.userTokens;
+  if (typeof userTokens !== "boolean")
+    refuse("slack.userTokens must be true or false");
+  if (userTokens && raw.clientId !== undefined)
+    refuse(
+      "slack.userTokens and slack.clientId exclude each other: one Slack mode per deployment",
+    );
   return {
     ...(raw.clientId !== undefined
       ? { clientId: text(raw.clientId, "slack.clientId") }
@@ -415,6 +432,7 @@ function slackPreset(value: unknown): SlackPreset | undefined {
       : {}),
     ...(raw.teamId !== undefined ? { teamId: slackTeamId(raw.teamId) } : {}),
     userScopes: slackUserScopes(raw.userScopes),
+    ...(userTokens ? { userTokens } : {}),
   };
 }
 

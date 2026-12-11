@@ -395,6 +395,10 @@ function webIntegrations(
       operations.slackStatus(userId).then(browserSlack, settingsRefusal),
     connectSlack: (userId, request) =>
       operations.connectSlack(userId, request).then(() => {}, settingsRefusal),
+    setSlackToken: (userId, request) =>
+      operations
+        .setSlackToken(userId, request)
+        .then(browserSlack, settingsRefusal),
     clearSlack: (userId) =>
       operations.clearSlack(userId).catch(settingsRefusal),
     githubStatus: (userId) =>
@@ -672,6 +676,9 @@ export async function startEdge(
       ...(ui?.githubPersonalTokens === true
         ? { githubPersonalTokens: true, githubPatOnly: ui.github === undefined }
         : {}),
+      // Task-1620: the pasted Slack user token in place of Slack OAuth, read
+      // here once; a change needs an edge restart.
+      ...(ui?.slack?.userTokens === true ? { slackUserTokens: true } : {}),
       // Task-1607: the one Forgejo instance `forgejo.api` sends a token to,
       // read here once; a change needs an edge restart.
       ...(ui?.forgejo ? { forgejoBaseUrl: ui.forgejo.baseUrl } : {}),

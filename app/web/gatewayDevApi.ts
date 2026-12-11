@@ -71,8 +71,10 @@ export function gatewayDevApi(): Plugin {
     displayName: "Thasso Griebel",
   };
   // Offered unless GATEWAY_DEV_NO_SLACK=1, which shows a gateway without
-  // "Sign in with Slack" (no section at all).
+  // "Sign in with Slack" (no section at all). GATEWAY_DEV_SLACK_PASTE=1 shows
+  // the "Slack user token" form instead of the sign-in (Task-1620).
   const slackOffered = () => process.env.GATEWAY_DEV_NO_SLACK !== "1";
+  const slackPaste = () => process.env.GATEWAY_DEV_SLACK_PASTE === "1";
   let slack: Record<string, unknown> = { connected: false };
   // Offered unless GATEWAY_DEV_NO_GITHUB=1, which shows a gateway without
   // "Connect GitHub" (no section at all).
@@ -354,11 +356,28 @@ export function gatewayDevApi(): Plugin {
               res,
               200,
               slackOffered()
-                ? { offered: true, ...slack }
+                ? {
+                    offered: true,
+                    ...(slackPaste() ? { paste: true } : {}),
+                    ...slack,
+                  }
                 : { offered: false, connected: false },
             );
+          case "/api/integrations/slack/token":
+            if (!slackOffered() || !slackPaste())
+              return json(res, 404, { error: "not_found" });
+            // Like the edge: only a user token's shape is taken; nothing is
+            // sent anywhere and the token is dropped here.
+            if (
+              typeof body.token !== "string" ||
+              !/^xoxp-[0-9A-Za-z-]{10,250}$/.test(body.token)
+            )
+              return json(res, 400, { error: "integration_invalid" });
+            slack = { connected: true, teamName: "Dev workspace" };
+            return json(res, 200, { offered: true, paste: true, ...slack });
           case "/api/integrations/slack/connect":
-            if (!slackOffered()) return json(res, 404, { error: "not_found" });
+            if (!slackOffered() || slackPaste())
+              return json(res, 404, { error: "not_found" });
             return json(res, 200, {
               authorizeUrl: `https://slack.com/oauth/v2/authorize?${new URLSearchParams(
                 {

@@ -1361,8 +1361,13 @@ pair (`ui.certFile`/`ui.keyFile`, or the generated one),
 (`ui.allow.{emails,emailDomains,claims}`, at least one email or domain; the
 first admitted sign-in creates its user), `ui.githubPersonalTokens`,
 `ui.context7` and `ui.braveSearch` (Task-1609, default off: the edge offers
-Context7 or Brave Search keys and `keyed.api` only when on) and an optional
-`ui.atlassian.{site,emailFromSignIn}`. With `google.clientId` the page offers
+Context7 or Brave Search keys and `keyed.api` only when on),
+`ui.slackUserTokens` and an optional `ui.atlassian.{site,emailFromSignIn}`.
+`ui.slackUserTokens` (Task-1620, default `false`) renders
+`slack = { userTokens = true; }`: each user pastes their own Slack user token
+(`xoxp-`) on the page, with no Slack OAuth client and no rotation; the module
+renders no `slack.clientId`, so it is the deployment's only Slack mode. The
+vault must seal (`vault.recipients`). With `google.clientId` the page offers
 "Connect Google", and the vault gets `--integrations-config` with that client.
 The client secret stays with the vault. Put the page behind a reverse proxy on
 the same host that trusts `ui-tls/cert.pem` with server name `localhost`. Add

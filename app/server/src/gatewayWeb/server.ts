@@ -7,7 +7,10 @@
  * with an Atlassian OAuth client, "Sign in with Atlassian": a POST start
  * answering the authorize URL and `/auth/atlassian/callback`, Task-1411), the
  * Slack record (with `slack.clientId`, "Sign in with Slack" the same way,
- * `/auth/slack/callback`, its status and clear; Task-1453), the GitHub record
+ * `/auth/slack/callback`, its status and clear; Task-1453; or, with
+ * `slack.userTokens` instead, the user's pasted Slack user token: its
+ * status, `POST /api/integrations/slack/token` and clear, Task-1620), the
+ * GitHub record
  * (with `github.clientId`, "Connect GitHub" the same way,
  * `/auth/github/callback`, its status, clear and a repository check that
  * answers a read token's expiry, never the token; Task-1445), the user's
@@ -79,6 +82,8 @@ import {
   decodeGatewayUiForgejoSetRequest,
   decodeGatewayUiGithubCheckRequest,
   decodeGatewayUiGithubPatSetRequest,
+  decodeGatewayUiSlack,
+  decodeGatewayUiSlackTokenSetRequest,
   gatewayUiGoogleAreas,
   isGatewayUiDisplayText,
   isGatewayUiGithubLogin,
@@ -154,6 +159,7 @@ const API_KEY_PATHS = {
   context7: "/api/integrations/context7",
   brave: "/api/integrations/brave",
 } as const;
+const SLACK_TOKEN_PATH = "/api/integrations/slack/token";
 /** Binds a "Connect Google" start to its browser (Task-1573). */
 const GOOGLE_COOKIE = "__Host-pgw_google";
 const GOOGLE_CONNECT_PATH = "/api/integrations/google/connect";
@@ -667,6 +673,11 @@ export async function startGatewayWeb(
   const slack = config.slack;
   const slackClientId = slack?.clientId;
   /**
+   * The "Slack user token" form (Task-1620): with `slack.userTokens`, which
+   * the config refuses beside `slack.clientId`, so never with the sign-in.
+   */
+  const slackPaste = slack?.userTokens === true;
+  /**
    * "Sign in with Slack" (Task-1453): with `slack.clientId`. The `team` hint
    * and the connect's `team` come only from the deployment's config.
    */
@@ -1153,6 +1164,50 @@ export async function startGatewayWeb(
   };
 
   /**
+   * The user's pasted Slack user token (Task-1620), only with
+   * `slack.userTokens`: exactly `{token}` (else `bad_request` with no
+   * call), its shape and owner the edge's to judge, the workspace preset
+   * only from the deployment's config. The answer is rebuilt by the shared
+   * decoder, so only its fixed fields leave, never the token; a log line
+   * names the user and a fixed outcome only.
+   */
+  const slackToken = async (
+    body: Buffer,
+    userId: string,
+    res: ServerResponse,
+    held: <T>(run: () => Promise<T>) => Promise<T>,
+  ): Promise<void> => {
+    const request = decodeGatewayUiSlackTokenSetRequest(parseJson(body));
+    if (!request) return json(res, 400, { error: "bad_request" });
+    const team = slack?.teamId;
+    let status;
+    try {
+      status = await held(() =>
+        integrations.setSlackToken(userId, {
+          token: request.token,
+          ...(team !== undefined ? { team } : {}),
+        }),
+      );
+    } catch (err) {
+      log(
+        err instanceof IntegrationsRefusal
+          ? `ui integration slack: token set refused (${err.code}) user=${userId}`
+          : `ui integration slack: token set failed user=${userId}`,
+      );
+      throw err;
+    }
+    log(`ui integration slack: token set ok user=${userId}`);
+    // A workspace name the page could not show safely is dropped (F004).
+    const safe = decodeGatewayUiSlack({
+      ...status,
+      offered: true,
+      paste: true,
+    });
+    if (!safe) throw new Error("the Slack status did not decode");
+    json(res, 200, safe);
+  };
+
+  /**
    * `/api/integrations/*` and `/api/clients*`, behind the session; the user
    * comes only from it. Log lines name the user and client ids only.
    */
@@ -1200,12 +1255,13 @@ export async function startGatewayWeb(
         };
         if (path === "/api/integrations/slack" && method === "GET") {
           // Answered without a vault or tools call where Slack is not offered.
-          if (slackSignIn === undefined)
+          if (slackSignIn === undefined && !slackPaste)
             return json(res, 200, { offered: false, connected: false });
           const status = await held(() => integrations.slackStatus(userId));
           // F004: a workspace name the page could not show safely is dropped.
           return json(res, 200, {
             offered: true,
+            ...(slackPaste ? { paste: true } : {}),
             connected: status.connected,
             ...(isGatewayUiDisplayText(status.teamName)
               ? { teamName: status.teamName }
@@ -1215,8 +1271,15 @@ export async function startGatewayWeb(
               : {}),
           });
         }
+        if (path === SLACK_TOKEN_PATH && method === "POST") {
+          // Off: 404 after the session check, before the body is parsed or
+          // the edge is asked (`handle` has already read it, bounded).
+          if (!slackPaste) return text(res, 404, "not found");
+          return await slackToken(body, userId, res, held);
+        }
         if (path === "/api/integrations/slack/clear" && method === "POST") {
-          if (slackSignIn === undefined) return text(res, 404, "not found");
+          if (slackSignIn === undefined && !slackPaste)
+            return text(res, 404, "not found");
           await held(() => integrations.clearSlack(userId));
           log(`ui integration slack: cleared user=${userId}`);
           return noContent(res);

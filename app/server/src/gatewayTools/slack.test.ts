@@ -96,3 +96,62 @@ test("describe answers the workspace's name only, through the edge's tools", () 
     teamName: "a\u001bb",
   });
 });
+
+// --- the pasted token's record (Task-1620, plan v02 AC5) -------------------
+
+/** A fake user token: the `xoxp-` prefix, short fake segments. */
+const PASTED = "xoxp-t1620-tools-0001";
+const PASTED_RECORD = {
+  kind: "slack-user-token",
+  v: 1,
+  teamId: "TFAKE0001",
+  teamName: "Fake Workspace",
+  workspaceHost: "fake-workspace.slack.com",
+  userId: "UFAKE0001",
+  scope: "search:read,users:read.email",
+  accessToken: PASTED,
+  addedAt: 1_900_000_000_000,
+};
+const pasted = (change: Record<string, unknown> = {}): string =>
+  JSON.stringify({ ...PASTED_RECORD, ...change });
+
+test("a pasted token's record decodes to a view with its token, team and scope, without an expiry", () => {
+  assert.deepEqual(decodeSlackAccessView(pasted()), {
+    teamId: "TFAKE0001",
+    teamName: "Fake Workspace",
+    workspaceHost: "fake-workspace.slack.com",
+    userId: "UFAKE0001",
+    scope: "search:read,users:read.email",
+    accessToken: PASTED,
+  });
+  assert.deepEqual(describeSlackAccessView(pasted()), {
+    teamName: "Fake Workspace",
+  });
+  assert.deepEqual(
+    describeSlackAccessView(pasted({ teamName: undefined })),
+    {},
+  );
+});
+
+/** Fake rotating and bot tokens: neither is a pasted user token. */
+const ROTATING_TOKEN = "xoxe.xoxp-t1620-rot";
+const BOT_TOKEN = "xoxb-fake-t1620-bot-0001";
+
+test("a pasted token's record is refused unless whole, xoxp-shaped and without a refresh token", () => {
+  for (const [label, credential] of [
+    ["a refresh token", pasted({ refreshToken: "fake-slack-refresh-planted" })],
+    ["an expiry", pasted({ expiresAt: 1_800_000_000_000 })],
+    ["an extra member", pasted({ extra: 1 })],
+    ["a rotating token", pasted({ accessToken: ROTATING_TOKEN })],
+    ["a bot token", pasted({ accessToken: BOT_TOKEN })],
+    ["a short token", pasted({ accessToken: "xoxp-short" })],
+    ["a foreign host", pasted({ workspaceHost: "evil.example.test" })],
+    ["a bad team", pasted({ teamId: "nope" })],
+    ["a bad user", pasted({ userId: "BFAKE0001" })],
+    ["no scope", pasted({ scope: undefined })],
+    ["another version", pasted({ v: 2 })],
+    ["no date", pasted({ addedAt: undefined })],
+    ["a zero date", pasted({ addedAt: 0 })],
+  ] as const)
+    assert.equal(decodeSlackAccessView(credential), undefined, label);
+});

@@ -453,6 +453,82 @@ test("signed out, ?slack=signed_out shows the Slack text on the sign-in card; ot
   expect(host.querySelector('[role="alert"]')).toBeNull();
 });
 
+// --- the pasted Slack user token (Task-1620, AC1) ----------------------------
+
+/** A fake user token: the `xoxp-` prefix, short fake segments. */
+const PASTED_SLACK = "xoxp-t1620-app-0001";
+
+test("paste mode: a pasted token posts once with the header, then the reloaded status reads connected", async () => {
+  let stored = false;
+  signedInRoutes();
+  const routes = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation((input, init) => {
+    const path = String(input);
+    if (path === "/api/integrations/slack")
+      return Promise.resolve(
+        answer(
+          200,
+          stored
+            ? {
+                offered: true,
+                paste: true,
+                connected: true,
+                teamName: "Fake Team",
+              }
+            : { offered: true, paste: true, connected: false },
+        ),
+      );
+    if (path === "/api/integrations/slack/token") {
+      stored = true;
+      return Promise.resolve(
+        answer(200, {
+          offered: true,
+          paste: true,
+          connected: true,
+          teamName: "Fake Team",
+        }),
+      );
+    }
+    return routes(input, init);
+  });
+  await render("/");
+  await act(async () => {});
+  expect(slackSection()?.textContent).toContain("No Slack token yet.");
+  expect(slackSection()?.textContent).not.toContain("Sign in with Slack");
+
+  const input = host.querySelector<HTMLInputElement>("#gateway-slack-token")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )!.set!.call(input, PASTED_SLACK);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const save = [...slackSection()!.querySelectorAll("button")].find(
+    (b) => b.textContent === "Save",
+  );
+  const before = fetchMock.mock.calls.length;
+  await act(async () => save!.click());
+  await act(async () => {});
+
+  const after = fetchMock.mock.calls
+    .slice(before)
+    .map(([path, init]) => [String(path), init?.method ?? "GET"]);
+  expect(after).toEqual([
+    ["/api/integrations/slack/token", "POST"],
+    ["/api/integrations/slack", "GET"],
+  ]);
+  const [, init] = fetchMock.mock.calls[before]!;
+  expect(init).toMatchObject({
+    method: "POST",
+    credentials: "same-origin",
+    headers: expect.objectContaining({ "x-gateway-ui": "1" }),
+  });
+  expect(JSON.parse(String(init!.body))).toEqual({ token: PASTED_SLACK });
+  expect(slackSection()?.textContent).toContain("Connected to Fake Team");
+  expect(host.innerHTML).not.toContain(PASTED_SLACK);
+});
+
 // --- the GitHub callback's code (Task-1445) -----------------------------------
 
 const githubSection = () => host.querySelector('section[aria-label="GitHub"]');

@@ -112,6 +112,7 @@ function operations(
     compat: createCompatUpstream(),
     atlassianSignIn: false,
     githubPersonalTokens: false,
+    slackUserTokens: false,
     integrations: () => tools,
     checkSignal: () => new AbortController().signal,
     registry: {

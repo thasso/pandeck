@@ -225,17 +225,33 @@ export const GATEWAY_UI_SLACK_PROBLEMS = [
 export type GatewayUiSlackProblem = (typeof GATEWAY_UI_SLACK_PROBLEMS)[number];
 
 /**
- * `GET /api/integrations/slack`: whether this gateway offers "Sign in with
- * Slack" (its UI config names `slack.clientId`) and whether the user's Slack
- * record is stored, with the workspace's name when it passes
- * `isGatewayUiDisplayText`. Never a token.
+ * `GET /api/integrations/slack`: whether this gateway offers Slack (its UI
+ * config names `slack.clientId` for "Sign in with Slack", or turns
+ * `slack.userTokens` on) and whether the user's Slack record is stored, with
+ * the workspace's name when it passes `isGatewayUiDisplayText`. `paste`
+ * (Task-1620) means the page offers the "Slack user token" form instead of
+ * the sign-in: the user pastes their own token, `POST
+ * /api/integrations/slack/token`. Never a token.
  */
 export interface GatewayUiSlack {
   offered: boolean;
+  paste?: true;
   connected: boolean;
   teamName?: string;
   problem?: GatewayUiSlackProblem;
 }
+
+/**
+ * `POST /api/integrations/slack/token` (Task-1620): exactly the pasted
+ * token, at most `GATEWAY_UI_SLACK_TOKEN_MAX_CHARS`; the edge checks its
+ * shape (`xoxp-` only) and asks Slack whose it is.
+ */
+export interface GatewayUiSlackTokenSetRequest {
+  token: string;
+}
+
+/** Above the edge's longest accepted Slack user token (255). */
+export const GATEWAY_UI_SLACK_TOKEN_MAX_CHARS = 300;
 
 /**
  * `POST /api/integrations/slack/connect`: where the browser goes to sign in
@@ -926,17 +942,19 @@ export function decodeGatewayUiAtlassianConnectStart(
 
 /**
  * A well-formed `GatewayUiSlack`, or undefined: both booleans required, an
- * unknown problem and a `teamName` failing `isGatewayUiDisplayText` dropped.
+ * unknown problem, a `paste` other than `true` and a `teamName` failing
+ * `isGatewayUiDisplayText` dropped.
  */
 export function decodeGatewayUiSlack(
   value: unknown,
 ): GatewayUiSlack | undefined {
   if (!isRecord(value)) return undefined;
-  const { offered, connected, teamName, problem } = value;
+  const { offered, paste, connected, teamName, problem } = value;
   if (typeof offered !== "boolean" || typeof connected !== "boolean")
     return undefined;
   return {
     offered,
+    ...(paste === true ? { paste } : {}),
     connected,
     ...(isGatewayUiDisplayText(teamName) ? { teamName } : {}),
     ...((GATEWAY_UI_SLACK_PROBLEMS as readonly unknown[]).includes(problem)
@@ -1071,6 +1089,26 @@ export function decodeGatewayUiForgejo(
       ? { problem: problem as GatewayUiForgejoProblem }
       : {}),
   };
+}
+
+/**
+ * A pasted Slack token's request (Task-1620): exactly `token`, a string of 1
+ * to `GATEWAY_UI_SLACK_TOKEN_MAX_CHARS`, or undefined, so a request carrying
+ * any other member (a `userId` or `team`) is refused whole. Structure only:
+ * the token's shape is the edge's to judge.
+ */
+export function decodeGatewayUiSlackTokenSetRequest(
+  value: unknown,
+): GatewayUiSlackTokenSetRequest | undefined {
+  if (!isRecord(value)) return undefined;
+  const keys = Object.keys(value);
+  if (keys.length !== 1 || keys[0] !== "token") return undefined;
+  const { token } = value;
+  return typeof token === "string" &&
+    token.length > 0 &&
+    token.length <= GATEWAY_UI_SLACK_TOKEN_MAX_CHARS
+    ? { token }
+    : undefined;
 }
 
 /**

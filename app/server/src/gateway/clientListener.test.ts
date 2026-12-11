@@ -1243,6 +1243,7 @@ async function listenerWith(
     atlassianSignIn?: boolean;
     githubPersonalTokens?: boolean;
     keyedServices?: { context7: boolean; brave: boolean };
+    slackUserTokens?: boolean;
   } = {},
   fileOutputMs?: number,
   logs?: string[],
@@ -5050,5 +5051,55 @@ test.each([true, false])(
       assert.ok(!text.includes(SWITCH_PAT));
       assert.ok(!text.includes(SWITCH_USER_TOKEN));
     }
+  },
+);
+
+// --- the slack.userTokens switch (Task-1620, plan v02 AC5) -----------------
+
+test.each([true, false])(
+  "slackUserTokens %s: tools.call and /mcp read Slack's credential from exactly one record, never both",
+  async (on) => {
+    const vault = stubVault();
+    const reads: string[] = [];
+    vault.port.integrationGet = (
+      userId: string,
+      integration?: string,
+    ): Promise<IntegrationRecord> => {
+      reads.push(`${userId} ${integration}`);
+      return Promise.resolve({ ok: false, absent: true });
+    };
+    const read = (caller: {
+      credential: (
+        integration: "slack" | "atlassian",
+        signal: AbortSignal,
+      ) => Promise<unknown>;
+    }) => caller.credential("slack", new AbortController().signal);
+    const tools = fakeTools(() => Promise.resolve({ ok: true }), {
+      callForClient: async (_name, _args, caller) => {
+        await read(caller);
+        return { ok: true, text: "ok" };
+      },
+    });
+    tools.handleMcp = (_req, res, caller) => {
+      void read(caller).then(() => res.end("mcp"));
+    };
+    const edge = await listenerWith(vault, tools, undefined, {
+      slackUserTokens: on,
+    });
+    const identity = await enroll(edge, "u2");
+    const connection = await dialClient(edge, identity);
+    await connection.request(
+      CLIENT_METHODS.toolsCall,
+      encodeClientMessage({ name: "stub_read" }),
+    );
+    const token = edge.clients!.registry.setMcpToken(identity.clientId);
+    assert.equal(
+      (await mcpRequest(edge, identity, { authorization: `Bearer ${token}` }))
+        .text,
+      "mcp",
+    );
+    // Read for the registry's user; no fallback to the other record.
+    const record = on ? "slack-token" : "slack";
+    assert.deepEqual(reads, [`u2 ${record}`, `u2 ${record}`]);
   },
 );

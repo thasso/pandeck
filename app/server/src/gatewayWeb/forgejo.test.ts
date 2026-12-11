@@ -175,6 +175,7 @@ function fakeIntegrations() {
     connect: unused,
     slackStatus: unused,
     connectSlack: unused,
+    setSlackToken: unused,
     clearSlack: unused,
     githubStatus: unused,
     connectGithub: unused,

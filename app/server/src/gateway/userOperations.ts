@@ -71,6 +71,11 @@ import {
   type KeyedServices,
 } from "./apiKeyRecord.ts";
 import { probeApiKey } from "./apiKeyProbe.ts";
+import {
+  encodeSlackTokenRecord,
+  isSlackUserToken,
+  slackTokenIdentity,
+} from "./slackToken.ts";
 import { isGithubLogin, isGoogleEmail, isGoogleScope } from "./vaultMethods.ts";
 import type {
   GithubToken,
@@ -98,6 +103,7 @@ export class UserOperationRefusal extends Error {
       | GithubCheckFailure
       | GithubPatFailure
       | ForgejoTokenFailure
+      | SlackTokenFailure
       | GoogleConnectFailure
       | "unknown_client"
       | "limit_reached"
@@ -189,6 +195,15 @@ type GithubPatFailure =
  * keeps no sealed store.
  */
 type ForgejoTokenFailure = "integration_not_configured" | "vault_unsealed";
+
+/**
+ * Why a pasted Slack user token is refused beyond the shared integration
+ * codes (Task-1620): the page config's switch is off, the token belongs to
+ * another workspace than the configured one, or the vault keeps no sealed
+ * store.
+ */
+type SlackTokenFailure =
+  "integration_not_configured" | "integration_team_mismatch" | "vault_unsealed";
 
 /** How an Atlassian credential was made, or how a new one is made. */
 type AtlassianKind = "token" | "oauth";
@@ -379,6 +394,16 @@ interface UserOperationsDeps {
   /** Test seam: where `GET /user` connects for api.github.com. */
   githubEndpoint?: TokenEndpoint | undefined;
   /**
+   * The page config's `slack.userTokens` switch (Task-1620), read once at
+   * edge start: on, the user's Slack credential is the pasted token's
+   * `slack-token` record (status, set, clear) and no `slack` OAuth record is
+   * read or written; off, every pasted-token set is refused
+   * `integration_not_configured` and no `slack-token` record is read.
+   */
+  slackUserTokens: boolean;
+  /** Test seam: where `auth.test` connects for slack.com. */
+  slackEndpoint?: TokenEndpoint | undefined;
+  /**
    * The page config's Forgejo instance (Task-1607), normalized, read once
    * at edge start: absent, every Forgejo token operation is refused
    * `integration_not_configured` and no `forgejo` record is read.
@@ -491,9 +516,21 @@ export interface UserOperations {
   ): Promise<AtlassianConnected>;
   /**
    * The user's Slack record as the vault reads it (a read may refresh it
-   * there); never a token.
+   * there); never a token. With `slackUserTokens` the record is the pasted
+   * token's `slack-token`, never refreshed.
    */
   slackStatus(userId: string): Promise<SlackStatus>;
+  /**
+   * Only with `slackUserTokens` (Task-1620): checks the pasted token's shape
+   * (no network on a wrong one), asks Slack's `auth.test` whose it is, checks
+   * the workspace against `team` (the deployment's) and stores it as the
+   * sealed `slack-token` record; one at a time with the user's Slack clear.
+   * A replace is a set.
+   */
+  setSlackToken(
+    userId: string,
+    request: { token: unknown; team?: string },
+  ): Promise<{ connected: true; teamName?: string }>;
   /**
    * Hands an authorization code from the page's Slack callback to the vault,
    * which exchanges it, checks the workspace against `team` and stores the
@@ -503,6 +540,7 @@ export interface UserOperations {
     userId: string,
     request: { code: string; redirectUri: string; team?: string },
   ): Promise<{ connected: true; teamName?: string }>;
+  /** Deletes the user's Slack record: `slack-token` with `slackUserTokens`. */
   clearSlack(userId: string): Promise<void>;
   /**
    * The user's GitHub record as the vault reads it (a read may refresh it
@@ -832,6 +870,11 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
   };
 
   const now = deps.now ?? Date.now;
+  /**
+   * The user's Slack record (ruling OD2): the pasted token's with the
+   * switch on, else the OAuth one; never both, never a fallback.
+   */
+  const slackRecord = deps.slackUserTokens ? "slack-token" : "slack";
   /** The switch, checked first: off, nothing reads a `github-pat` record. */
   const patsOn = (): void => {
     if (!deps.githubPersonalTokens)
@@ -1027,11 +1070,12 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     },
     async slackStatus(userId) {
       const tools = slack();
-      const record = await deps.vault.integrationGet(userId, "slack", {});
+      const record = await deps.vault.integrationGet(userId, slackRecord, {});
       if (!record.ok) {
         if ("absent" in record) return { connected: false };
-        // The vault's refresh was refused: sign in with Slack again.
-        if ("rejected" in record)
+        // The vault's refresh was refused: sign in with Slack again. A
+        // pasted token is never refreshed, so its record is never rejected.
+        if ("rejected" in record && !deps.slackUserTokens)
           return { connected: false, problem: "rejected" };
         return {
           connected: false,
@@ -1047,8 +1091,57 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
           : {}),
       };
     },
+    async setSlackToken(userId, { token, team }) {
+      if (!deps.slackUserTokens)
+        throw new UserOperationRefusal("integration_not_configured");
+      // The shape first: a wrong one never reaches Slack (ruling OD3).
+      if (!isSlackUserToken(token))
+        throw new UserOperationRefusal("integration_invalid");
+      return alone("slack", userId, async () => {
+        const identity = await slackTokenIdentity(
+          token,
+          deps.slackEndpoint,
+          deps.checkSignal(),
+        );
+        if (identity.kind === "rejected")
+          throw new UserOperationRefusal("integration_rejected");
+        if (identity.kind === "invalid")
+          throw new UserOperationRefusal("integration_invalid");
+        if (identity.kind === "unreachable")
+          throw new UserOperationRefusal("integration_unreachable");
+        if (team !== undefined && identity.teamId !== team)
+          throw new UserOperationRefusal("integration_team_mismatch");
+        wrote(
+          await deps.vault.integrationPut(
+            userId,
+            "slack-token",
+            encodeSlackTokenRecord({
+              teamId: identity.teamId,
+              ...(identity.teamName !== undefined
+                ? { teamName: identity.teamName }
+                : {}),
+              workspaceHost: identity.workspaceHost,
+              userId: identity.userId,
+              scope: identity.scope,
+              accessToken: token,
+              addedAt: now(),
+            }),
+          ),
+        );
+        return {
+          connected: true as const,
+          ...(identity.teamName !== undefined
+            ? { teamName: identity.teamName }
+            : {}),
+        };
+      });
+    },
     async connectSlack(userId, { code, redirectUri, team }) {
       slack();
+      // One Slack mode per deployment (ruling OD2): no OAuth record beside
+      // a pasted token.
+      if (deps.slackUserTokens)
+        throw new UserOperationRefusal("integration_not_configured");
       return alone("slack", userId, async () => {
         const outcome = await deps.vault.integrationConnect(userId, "slack", {
           code,
@@ -1067,7 +1160,7 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     async clearSlack(userId) {
       slack();
       await alone("slack", userId, async () =>
-        wrote(await deps.vault.integrationClear(userId, "slack")),
+        wrote(await deps.vault.integrationClear(userId, slackRecord)),
       );
     },
     async githubStatus(userId) {

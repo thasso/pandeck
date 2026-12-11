@@ -277,6 +277,7 @@ function fakeIntegrations() {
       if (holdMs) await new Promise((resolve) => setTimeout(resolve, holdMs));
       fail();
     },
+    setSlackToken: () => Promise.reject(new Error("unused")),
     clearSlack: async (userId) => {
       calls.push({ op: "clearSlack", userId });
       fail();

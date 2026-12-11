@@ -26,12 +26,14 @@ import {
   decodeGatewayUiSlackConnectStart,
   GATEWAY_UI_API_KEY_MAX_CHARS,
   GATEWAY_UI_API_KEY_PROBLEMS,
+  decodeGatewayUiSlackTokenSetRequest,
   GATEWAY_UI_ATLASSIAN_CONNECT_CODES,
   GATEWAY_UI_GITHUB_CONNECT_CODES,
   GATEWAY_UI_GOOGLE_AREAS,
   GATEWAY_UI_GOOGLE_CONNECT_CODES,
   GATEWAY_UI_SIGNIN_CODES,
   GATEWAY_UI_SLACK_CONNECT_CODES,
+  GATEWAY_UI_SLACK_TOKEN_MAX_CHARS,
   gatewayUiGoogleAreas,
   GITHUB_AUTHORIZE_URL,
   GOOGLE_AUTHORIZE_URL,
@@ -380,6 +382,54 @@ describe("gateway UI wire model", () => {
       expect(
         decodeGatewayUiSlack(value),
         JSON.stringify(value),
+      ).toBeUndefined();
+  });
+
+  test("a Slack status keeps paste only when it is true (Task-1620)", () => {
+    expect(
+      decodeGatewayUiSlack({
+        offered: true,
+        paste: true,
+        connected: true,
+        teamName: "Fake Workspace",
+      }),
+    ).toEqual({
+      offered: true,
+      paste: true,
+      connected: true,
+      teamName: "Fake Workspace",
+    });
+    for (const paste of [false, "true", 1, null])
+      expect(
+        decodeGatewayUiSlack({ offered: true, paste, connected: false }),
+        JSON.stringify(paste),
+      ).toEqual({ offered: true, connected: false });
+  });
+
+  test("a Slack token paste takes exactly a bounded token string (Task-1620)", () => {
+    expect(GATEWAY_UI_SLACK_TOKEN_MAX_CHARS).toBe(300);
+    expect(decodeGatewayUiSlackTokenSetRequest({ token: "abc" })).toEqual({
+      token: "abc",
+    });
+    expect(
+      decodeGatewayUiSlackTokenSetRequest({ token: "x".repeat(300) }),
+    ).toEqual({ token: "x".repeat(300) });
+    for (const value of [
+      undefined,
+      null,
+      [],
+      "abc",
+      {},
+      { token: "" },
+      { token: 7 },
+      { token: null },
+      { token: "x".repeat(301) },
+      { token: "abc", team: "TFAKE0001" },
+      { token: "abc", userId: "u2" },
+    ])
+      expect(
+        decodeGatewayUiSlackTokenSetRequest(value),
+        JSON.stringify(value)?.slice(0, 40),
       ).toBeUndefined();
   });
 

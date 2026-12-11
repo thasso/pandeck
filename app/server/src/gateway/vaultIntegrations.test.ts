@@ -24,6 +24,7 @@ import { X509Certificate, generateKeyPairSync } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -2012,7 +2013,7 @@ const patSealedOf = (dir: string): string =>
   join(dir, "sealed", PAT_DIR_ID, `${INTEGRATION_FILE}.sealed`);
 
 test("github-pat over the link: locked until unlock; put, get and clear verbatim, sealed; apart from the GitHub connection", async () => {
-  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.9");
+  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.10");
   assert.notEqual(PAT_DIR_ID, GH_DIR_ID);
   const { dir } = sealingDir();
   const v = await githubVault(dir);
@@ -2458,7 +2459,7 @@ for (const kind of ["context7", "brave"] as const) {
     assert.equal(accountsSnapshot(dir), before, "nothing written");
   });
 
-  test(`a 1.9 edge links to a 1.8 vault: no ${kind} request is sent; get answers absent, put and clear unavailable; forgejo still asked`, async () => {
+  test(`a 1.10 edge links to a 1.8 vault: no ${kind} request is sent; get answers absent, put and clear unavailable; forgejo still asked`, async () => {
     const old = await vault12(
       {
         version: "gateway-vault/1.8",
@@ -2493,6 +2494,230 @@ for (const kind of ["context7", "brave"] as const) {
     assert.ok(remote.connected(), "the link stays up");
   });
 }
+
+// --- slack-token (Task-1620, plan v02 AC3/AC8): the pasted Slack token -----
+
+/** A fake user token: the `xoxp-` prefix, short fake segments. */
+const FAKE_SLACK_USER_TOKEN = "xoxp-t1620-vault-0001";
+/** The edge's record, opaque to the vault. */
+const SLACK_TOKEN_RECORD = JSON.stringify({
+  kind: "slack-user-token",
+  v: 1,
+  teamId: "TFAKE0001",
+  teamName: "Fake Workspace",
+  workspaceHost: "fake-workspace.slack.com",
+  userId: "UFAKE0001",
+  scope: "",
+  accessToken: FAKE_SLACK_USER_TOKEN,
+  addedAt: 1_900_000_000_000,
+});
+const SLACK_TOKEN_DIR_ID = integrationDirId("u1", "slack-token");
+
+test("slack-token over the link: locked until unlock; put, get and clear verbatim, sealed; apart from the Slack OAuth record", async () => {
+  assert.notEqual(SLACK_TOKEN_DIR_ID, integrationDirId("u1", "slack"));
+  const { dir } = sealingDir();
+  const v = await githubVault(dir);
+  const remote = await link(v.port);
+  assert.deepEqual(
+    await remote.integrationPut("u1", "slack-token", SLACK_TOKEN_RECORD),
+    { ok: false, locked: true },
+  );
+  await unlock(v.control);
+  assert.deepEqual(await remote.integrationGet("u1", "slack-token"), {
+    ok: false,
+    absent: true,
+  });
+  assert.deepEqual(
+    await remote.integrationPut("u1", "slack-token", SLACK_TOKEN_RECORD),
+    { ok: true },
+  );
+  const sealed = join(
+    dir,
+    "sealed",
+    SLACK_TOKEN_DIR_ID,
+    `${INTEGRATION_FILE}.sealed`,
+  );
+  assert.ok(existsSync(sealed));
+  assert.ok(!readFileSync(sealed, "utf8").includes(FAKE_SLACK_USER_TOKEN));
+  assert.equal(
+    readFileSync(
+      join(dir, "accounts", SLACK_TOKEN_DIR_ID, INTEGRATION_FILE),
+      "utf8",
+    ),
+    SLACK_TOKEN_RECORD,
+  );
+  // Answered verbatim, never refreshed: the vault makes no Slack call.
+  assert.deepEqual(await remote.integrationGet("u1", "slack-token"), {
+    ok: true,
+    credential: SLACK_TOKEN_RECORD,
+  });
+  // The Slack OAuth record is another record.
+  assert.deepEqual(await remote.integrationGet("u1", "slack"), {
+    ok: false,
+    absent: true,
+  });
+  assert.deepEqual(await remote.integrationClear("u1", "slack-token"), {
+    ok: true,
+  });
+  assert.equal(existsSync(sealed), false);
+  assert.deepEqual(await remote.integrationGet("u1", "slack-token"), {
+    ok: false,
+    absent: true,
+  });
+  for (const line of v.lines)
+    assert.ok(!line.includes(FAKE_SLACK_USER_TOKEN), "no token in a log line");
+});
+
+test("slack-token: a vault that does not seal refuses the put and writes nothing (OD1, PD10)", async () => {
+  const dir = mkdtempSync(join(root, "vault-plain-"));
+  const v = await vault(dir);
+  const remote = await link(v.port);
+  assert.deepEqual(
+    await remote.integrationPut("u1", "slack-token", SLACK_TOKEN_RECORD),
+    { ok: false, unsealed: true },
+  );
+  assert.equal(existsSync(join(dir, "accounts", SLACK_TOKEN_DIR_ID)), false);
+  const inProcess = createVaultIntegrations({ stateDir: dir });
+  assert.deepEqual(
+    await inProcess.integrationPut("u2", "slack-token", SLACK_TOKEN_RECORD),
+    { ok: false, unsealed: true },
+  );
+  assert.equal(
+    existsSync(join(dir, "accounts", integrationDirId("u2", "slack-token"))),
+    false,
+  );
+  await inProcess.close();
+  for (const line of v.lines)
+    assert.ok(!line.includes(FAKE_SLACK_USER_TOKEN), "no token in a log line");
+});
+
+test("slack-token: a text claiming the Slack OAuth kind is refused on put and malformed on get", async () => {
+  const dir = mkdtempSync(join(root, "vault-slack-token-"));
+  const inProcess = createVaultIntegrations({
+    stateDir: dir,
+    written: () => {},
+  });
+  const oauthShaped = JSON.stringify({
+    kind: "slack-oauth",
+    v: 1,
+    teamId: "TFAKE0001",
+    workspaceHost: "fake-workspace.slack.com",
+    userId: "UFAKE0001",
+    refreshToken: "fake-slack-refresh-planted",
+    scope: "",
+  });
+  assert.deepEqual(
+    await inProcess.integrationPut("u1", "slack-token", oauthShaped),
+    { ok: false, unavailable: true },
+  );
+  assert.equal(existsSync(join(dir, "accounts", SLACK_TOKEN_DIR_ID)), false);
+  mkdirSync(join(dir, "accounts", SLACK_TOKEN_DIR_ID), { recursive: true });
+  writeFileSync(
+    join(dir, "accounts", SLACK_TOKEN_DIR_ID, INTEGRATION_FILE),
+    oauthShaped,
+  );
+  assert.deepEqual(await inProcess.integrationGet("u1", "slack-token"), {
+    ok: false,
+    unavailable: true,
+  });
+  // The edge's own record is taken and answered verbatim.
+  assert.deepEqual(
+    await inProcess.integrationPut("u1", "slack-token", SLACK_TOKEN_RECORD),
+    { ok: true },
+  );
+  assert.deepEqual(await inProcess.integrationGet("u1", "slack-token"), {
+    ok: true,
+    credential: SLACK_TOKEN_RECORD,
+  });
+  await inProcess.close();
+});
+
+test("slack-token on the wire: an oversize, empty or OAuth-shaped put and a connect are refused before any effect", async () => {
+  const { dir } = sealingDir();
+  const v = await githubVault(dir);
+  await unlock(v.control);
+  const raw = await rawLink(v.port);
+  const before = accountsSnapshot(dir);
+  for (const [method, body] of [
+    [
+      VAULT_METHODS.integrationPut,
+      {
+        userId: "u1",
+        integration: "slack-token",
+        credential: "x".repeat(MAX_INTEGRATION_CREDENTIAL + 1),
+      },
+    ],
+    [
+      VAULT_METHODS.integrationPut,
+      { userId: "u1", integration: "slack-token", credential: "" },
+    ],
+    [
+      VAULT_METHODS.integrationPut,
+      {
+        userId: "u1",
+        integration: "slack-token",
+        credential: JSON.stringify({ kind: "slack-oauth", v: 1 }),
+      },
+    ],
+    [
+      VAULT_METHODS.integrationConnect,
+      {
+        userId: "u1",
+        integration: "slack-token",
+        code: FAKE_GITHUB_CODE,
+        redirectUri: FAKE_GITHUB_REDIRECT,
+      },
+    ],
+  ] as const)
+    assert.equal(
+      await raw(method, body),
+      "refused",
+      JSON.stringify(body).slice(0, 80),
+    );
+  assert.equal(accountsSnapshot(dir), before, "nothing written");
+});
+
+test("a 1.10 edge links to a 1.9 vault: no slack-token request is sent; get answers absent, put and clear unavailable; the Slack OAuth and context7 records still asked", async () => {
+  const old = await vault12(
+    {
+      version: "gateway-vault/1.9",
+      compatible: GATEWAY_VAULT_PROTOCOL.compatible,
+    },
+    [
+      "atlassian",
+      "slack",
+      "github",
+      "github-pat",
+      "google",
+      "forgejo",
+      "openai-compatible",
+      "context7",
+      "brave",
+    ],
+  );
+  const remote = await link(old.port);
+  assert.deepEqual(await remote.integrationGet("u1", "slack-token"), {
+    ok: false,
+    absent: true,
+  });
+  assert.deepEqual(
+    await remote.integrationPut("u1", "slack-token", SLACK_TOKEN_RECORD),
+    { ok: false, unavailable: true },
+  );
+  assert.deepEqual(await remote.integrationClear("u1", "slack-token"), {
+    ok: false,
+    unavailable: true,
+  });
+  assert.deepEqual(old.asked, [], "nothing reached the old vault");
+  await remote.integrationGet("u1", "slack");
+  assert.deepEqual(old.asked, [`${VAULT_METHODS.integrationGet} slack`]);
+  await remote.integrationGet("u1", "context7");
+  assert.deepEqual(old.asked, [
+    `${VAULT_METHODS.integrationGet} slack`,
+    `${VAULT_METHODS.integrationGet} context7`,
+  ]);
+  assert.ok(remote.connected(), "the link stays up");
+});
 
 // --- version skew: gateway-vault/1.3 is additive (Task-1444 AC7, F14) ------
 

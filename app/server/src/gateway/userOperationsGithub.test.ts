@@ -118,6 +118,7 @@ function operations(vault: UserOpsVault): UserOperations {
     compat: createCompatUpstream(),
     atlassianSignIn: false,
     githubPersonalTokens: false,
+    slackUserTokens: false,
     // GitHub's operations need no edge tools.
     integrations: () => undefined,
     checkSignal: () => new AbortController().signal,
