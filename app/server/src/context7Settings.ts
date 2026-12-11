@@ -6,6 +6,14 @@
  * exposes only `apiKeyConfigured`). This is the sole source of the key — there
  * is no static/env fallback. Its senders read it through the secret store
  * (`secretStore.ts`), which holds the one origin it may go to.
+ *
+ * In gateway client mode (Task-1609, `remoteKeyedApi.ts` installed) the key
+ * lives in the gateway's vault, entered on its page: the tools and the Test
+ * go through the gateway, the local key is never read for a request (the
+ * secret store is not asked), a key patch is refused and nothing is
+ * written, and the public projection says `credentialStore: "gateway"`.
+ * Enable stays local; the local file's key stays where it is and can still
+ * be cleared.
  */
 import { applyPatch } from "@assistant/shared";
 import { join } from "node:path";
@@ -17,6 +25,7 @@ import type {
 import { DATA_DIR } from "./config.ts";
 import { createPrivateJsonFile } from "./privateJsonFile.ts";
 import { deadlineSignal } from "./httpRetry.ts";
+import { keyedGatewayCall, keyedGatewayPort } from "./remoteKeyedApi.ts";
 import { secretStore } from "./secretStore.ts";
 
 const CONTEXT7_SETTINGS_DIR = join(DATA_DIR, "settings");
@@ -56,8 +65,13 @@ function publicSettings(config: Context7ConfigFile): Context7Settings {
   return {
     enabled: normalized.enabled === true,
     apiKeyConfigured: Boolean(normalized.apiKey),
+    credentialStore: keyedGatewayPort() ? "gateway" : "local",
   };
 }
+
+/** The fixed refusal of a key entered here in client mode. */
+const GATEWAY_KEY_TEXT =
+  "In client mode the Context7 API key lives on the gateway. Enter it on the gateway's page.";
 
 export function getContext7Settings(): Context7Settings {
   return publicSettings(readFile());
@@ -66,6 +80,8 @@ export function getContext7Settings(): Context7Settings {
 export function updateContext7Settings(
   patch: Context7SettingsPatch,
 ): Context7Settings {
+  if (keyedGatewayPort() && patch.apiKey?.trim())
+    throw new Error(GATEWAY_KEY_TEXT);
   const current = normalizeConfig(readFile());
   // See braveSettings: `clearApiKey` must REMOVE the key, not blank it.
   const next: Context7ConfigFile = applyPatch(current, {
@@ -80,19 +96,21 @@ export function updateContext7Settings(
 }
 
 /**
- * The real key for tool code to send to `destination`, guarded by the
- * enable+configured gate. Throws a user-actionable error (surfaced to the
- * agent) when Context7 is unusable.
+ * The real key for tool code to send to `destination`, or `{gateway: true}`
+ * in client mode (the gateway adds its own), guarded by the enable+configured
+ * gate. Throws a user-actionable error (surfaced to the agent) when Context7
+ * is unusable.
  */
 export async function getContext7ToolConfig(
   destination: URL,
-): Promise<{ apiKey: string }> {
+): Promise<{ apiKey: string } | { gateway: true }> {
   const config = normalizeConfig(readFile());
   if (!config.enabled) {
     throw new Error(
       "Context7 docs search is disabled. Enable it in Settings → Context7.",
     );
   }
+  if (keyedGatewayPort()) return { gateway: true };
   const apiKey = await secretStore.read("context7.apiKey", destination);
   if (!apiKey) {
     throw new Error(
@@ -113,6 +131,23 @@ export async function testContext7Settings(
       ok: true,
       checkedAt,
       message: "Context7 docs search is disabled.",
+    };
+  }
+  if (keyedGatewayPort()) {
+    try {
+      await keyedGatewayCall(
+        "context7",
+        "libs.search",
+        { libraryName: "react" },
+        deadlineSignal(15_000, signal),
+      );
+    } catch (err) {
+      return { ok: false, checkedAt, message: (err as Error).message };
+    }
+    return {
+      ok: true,
+      checkedAt,
+      message: "The gateway's Context7 API key is valid.",
     };
   }
   const url = new URL(`${CONTEXT7_API_BASE}/libs/search`);

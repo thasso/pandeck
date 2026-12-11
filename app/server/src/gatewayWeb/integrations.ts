@@ -6,7 +6,8 @@
  * (Task-1453), the GitHub record "Connect GitHub" makes with its
  * repository check (Task-1445), the user's GitHub personal access token
  * (Task-1566), the Google record "Connect Google" makes (Task-1573), and
- * the user's Forgejo access token for the configured instance (Task-1607).
+ * the user's Forgejo access token for the configured instance (Task-1607),
+ * and the user's Context7 and Brave Search API keys (Task-1609).
  *
  * The user always comes from the session. The API token and the personal
  * access tokens are write-only: they reach `set`, `setGithubPat` and
@@ -21,6 +22,7 @@ import {
   GITHUB_AUTHORIZE_URL,
   GOOGLE_AUTHORIZE_URL,
   SLACK_AUTHORIZE_URL,
+  type GatewayUiApiKey,
   type GatewayUiAtlassian,
   type GatewayUiAtlassianSetRequest,
   type GatewayUiForgejo,
@@ -180,6 +182,24 @@ export interface GatewayWebIntegrations {
   /** Checks the token's shape and owner with the instance, then stores it. */
   setForgejo(userId: string, token: string): Promise<GatewayUiForgejo>;
   clearForgejo(userId: string): Promise<void>;
+  /**
+   * The user's Context7 or Brave Search API key (Task-1609), only called
+   * where the switch for `service` is on: whether one is stored, its date
+   * and why it is not used now. With `check`, one request to the service's
+   * fixed origin with it.
+   */
+  apiKeyStatus(
+    service: "context7" | "brave",
+    userId: string,
+    options: { check: boolean },
+  ): Promise<GatewayUiApiKey>;
+  /** Checks the key's shape and validates it with the service, then stores it. */
+  setApiKey(
+    service: "context7" | "brave",
+    userId: string,
+    key: string,
+  ): Promise<GatewayUiApiKey>;
+  clearApiKey(service: "context7" | "brave", userId: string): Promise<void>;
 }
 
 /** Above the parser's own bounds, so it, not this, decides validity. */

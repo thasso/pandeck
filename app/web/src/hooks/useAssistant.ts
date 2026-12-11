@@ -337,10 +337,12 @@ const defaultSettings: AppSettings = {
   brave: {
     enabled: false,
     apiKeyConfigured: false,
+    credentialStore: "local",
   },
   context7: {
     enabled: false,
     apiKeyConfigured: false,
+    credentialStore: "local",
   },
   github: {
     enabled: false,

@@ -15,6 +15,7 @@ import {
   decodeGatewayUiClients,
   decodeGatewayUiEnrollmentCode,
   decodeGatewayUiEnrollmentRequest,
+  decodeGatewayUiApiKey,
   decodeGatewayUiForgejo,
   decodeGatewayUiGithub,
   decodeGatewayUiGithubCheck,
@@ -36,6 +37,7 @@ import {
   type GatewayUiEnrollmentCode,
   type GatewayUiEnrollmentRequest,
   type GatewayUiError,
+  type GatewayUiApiKey,
   type GatewayUiForgejo,
   type GatewayUiGithub,
   type GatewayUiGithubCheck,
@@ -310,6 +312,53 @@ export async function checkForgejo(): Promise<GatewayUiForgejo> {
 
 export async function clearForgejo(): Promise<void> {
   await post("/api/integrations/forgejo/clear", {});
+}
+
+/** A service whose API key the gateway keeps (Task-1609). */
+export type GatewayApiKeyService = "context7" | "brave";
+
+/**
+ * The user's Context7 or Brave Search API key status; `null` where the
+ * gateway does not offer the service (its routes answer 404).
+ */
+export async function fetchApiKey(
+  service: GatewayApiKeyService,
+  signal: AbortSignal,
+): Promise<GatewayUiApiKey | null> {
+  try {
+    return decoded(
+      decodeGatewayUiApiKey(await get(`/api/integrations/${service}`, signal)),
+    );
+  } catch (err) {
+    if (err instanceof GatewayApiError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+/**
+ * Stores the key after the gateway checked it with the service; the key
+ * goes only in this POST body and comes back in no answer.
+ */
+export async function setApiKey(
+  service: GatewayApiKeyService,
+  key: string,
+): Promise<GatewayUiApiKey> {
+  const response = await post(`/api/integrations/${service}/set`, { key });
+  return decoded(decodeGatewayUiApiKey(await response.json()));
+}
+
+/** Asks the service whether the stored key still works. */
+export async function checkApiKey(
+  service: GatewayApiKeyService,
+): Promise<GatewayUiApiKey> {
+  const response = await post(`/api/integrations/${service}/check`, {});
+  return decoded(decodeGatewayUiApiKey(await response.json()));
+}
+
+export async function clearApiKey(
+  service: GatewayApiKeyService,
+): Promise<void> {
+  await post(`/api/integrations/${service}/clear`, {});
 }
 
 /** The user's Google connection, and whether this gateway offers it. */

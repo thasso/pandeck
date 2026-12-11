@@ -15,6 +15,7 @@ import TurndownService from "turndown";
 
 import { getBraveToolConfig } from "../../braveSettings.ts";
 import { assertPublicHost } from "../../publicNetwork.ts";
+import { keyedGatewayCall } from "../../remoteKeyedApi.ts";
 import {
   defineAgentTool,
   jsonResult,
@@ -73,7 +74,7 @@ export const webSearchTool = defineAgentTool<WebSearchParams>({
   async execute(params, ctx): Promise<ToolResult> {
     const query = params.query?.trim();
     if (!query) throw new Error("web_search requires a non-empty query.");
-    const { apiKey } = getBraveToolConfig();
+    const config = getBraveToolConfig();
     const count = clampInt(
       params.count,
       SEARCH_DEFAULT_COUNT,
@@ -85,15 +86,27 @@ export const webSearchTool = defineAgentTool<WebSearchParams>({
     url.searchParams.set("q", query);
     url.searchParams.set("count", String(count));
 
-    const res = await fetch(url, {
-      headers: {
-        Accept: "application/json",
-        "Accept-Encoding": "gzip",
-        "X-Subscription-Token": apiKey,
-        "User-Agent": USER_AGENT,
-      },
-      ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-    });
+    // Client mode (Task-1609): the same query through the gateway, which
+    // adds the key; its answer is read exactly as a direct one.
+    const res =
+      "gateway" in config
+        ? new Response(
+            await keyedGatewayCall(
+              "brave",
+              "web.search",
+              Object.fromEntries(url.searchParams),
+              ctx.signal,
+            ),
+          )
+        : await fetch(url, {
+            headers: {
+              Accept: "application/json",
+              "Accept-Encoding": "gzip",
+              "X-Subscription-Token": config.apiKey,
+              "User-Agent": USER_AGENT,
+            },
+            ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+          });
     if (!res.ok) {
       const body = (await res.text().catch(() => "")).slice(0, 500);
       throw new Error(

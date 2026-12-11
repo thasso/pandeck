@@ -140,8 +140,12 @@ export const settingsFixture: AppSettings = {
     connected: true,
     credentialStore: "local",
   },
-  brave: { enabled: true, apiKeyConfigured: true },
-  context7: { enabled: true, apiKeyConfigured: true },
+  brave: { enabled: true, apiKeyConfigured: true, credentialStore: "local" },
+  context7: {
+    enabled: true,
+    apiKeyConfigured: true,
+    credentialStore: "local",
+  },
   github: {
     enabled: true,
     tokenConfigured: true,

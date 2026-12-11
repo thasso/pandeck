@@ -326,6 +326,7 @@ test("a write while the gateway runs another for the user: integration_busy reac
     },
     host: {
       jiraApi: () => Promise.reject(new Error("unused")),
+      keyedApi: () => Promise.reject(new Error("unused")),
       list: () => [],
       callForClient: () => Promise.reject(new Error("unused")),
       prepare: () => Promise.reject(new Error("unused")),
@@ -1525,6 +1526,55 @@ test("forgejo.api: sent to a 1.8 edge with its bytes intact; never to a 1.7 edge
     open.splice(open.indexOf(link), 1);
     // Closing the link (shutdown) uninstalls its transport.
     assert.equal(forgejoGatewayTransport(), null);
+  }
+});
+
+test("keyed.api: sent to a 1.11 edge with free text intact, refused past 1 MiB before sending; never to a 1.10 edge, whose calls say to update the gateway (Task-1609)", async () => {
+  const { keyedGatewayCall, keyedGatewayPort } =
+    await import("./remoteKeyedApi.ts");
+  for (const version of ["gateway-client/1.11", "gateway-client/1.10"]) {
+    const seen: Array<Record<string, unknown>> = [];
+    const edge = await stubEdge(
+      {
+        [CLIENT_METHODS.keyedApi]: (payload) => {
+          seen.push(payload.json as Record<string, unknown>);
+          return Promise.resolve(
+            encodeClientMessage({ ok: true, body: '{"results":[]}' }),
+          );
+        },
+      },
+      version,
+    );
+    const link = linkTo(edge.socketPath);
+    assert.equal(await link.ready, true);
+    // Installed whatever the edge speaks: client mode never falls back.
+    assert.ok(keyedGatewayPort());
+    const query = { libraryId: "/a/b", query: "one\ntwo\tthree", type: "json" };
+    if (version.endsWith("1.11")) {
+      assert.equal(
+        await keyedGatewayCall("context7", "context", query),
+        '{"results":[]}',
+      );
+      assert.deepEqual(seen, [
+        { service: "context7", route: "context", query },
+      ]);
+      const big = { q: "a".repeat(1024 * 1024) };
+      await assert.rejects(
+        keyedGatewayCall("brave", "web.search", big),
+        /The Brave Search request is too large for the gateway \(over 1 MiB\)\./,
+      );
+      assert.equal(seen.length, 1);
+    } else {
+      await assert.rejects(
+        keyedGatewayCall("context7", "context", query),
+        /does not forward Context7 requests; update the gateway/,
+      );
+      assert.equal(seen.length, 0);
+    }
+    await link.close();
+    open.splice(open.indexOf(link), 1);
+    // Closing the link (shutdown) uninstalls its port.
+    assert.equal(keyedGatewayPort(), undefined);
   }
 });
 

@@ -597,6 +597,10 @@ const GATEWAY_EDGE = [
   // shape, record and `GET /api/v1/user` (Task-1607).
   "forgejoApi",
   "forgejoToken",
+  // The user's Context7 and Brave Search API keys: shape, record and the
+  // one validating request to each fixed origin (Task-1609).
+  "apiKeyProbe",
+  "apiKeyRecord",
   // The model port's git push route and its tickets (Task-1447).
   "gitPush",
   // Its import-free head and framing parsers, and its raw handler.

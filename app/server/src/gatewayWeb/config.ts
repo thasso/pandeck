@@ -71,6 +71,16 @@ export interface GatewayWebConfig {
    * `forgejo_not_configured`. Read once at edge start.
    */
   forgejo?: ForgejoPreset;
+  /**
+   * Context7 by API key (Task-1609): `true` offers the page's Context7 card
+   * and lets `keyed.api` forward Context7 requests with a stored key. Absent
+   * or `false` (the default), its routes answer 404, `keyed.api` answers
+   * `keyed_not_offered` and no `context7` record is read. Read once at edge
+   * start.
+   */
+  context7?: boolean;
+  /** Brave Search by API key (Task-1609), as `context7`. */
+  braveSearch?: boolean;
 }
 
 interface ForgejoPreset {
@@ -550,6 +560,11 @@ export function loadGatewayWebConfig(file: string): GatewayWebConfig {
     refuse("githubPersonalTokens must be true or false");
   const google = googlePreset(raw.google);
   const forgejo = forgejoPreset(raw.forgejo);
+  const context7 = raw.context7 === undefined ? false : raw.context7;
+  if (typeof context7 !== "boolean") refuse("context7 must be true or false");
+  const braveSearch = raw.braveSearch === undefined ? false : raw.braveSearch;
+  if (typeof braveSearch !== "boolean")
+    refuse("braveSearch must be true or false");
 
   const certPem = pem(raw.certFile, "certFile");
   const keyPem = pem(raw.keyFile, "keyFile");
@@ -573,6 +588,8 @@ export function loadGatewayWebConfig(file: string): GatewayWebConfig {
     githubPersonalTokens,
     ...(google ? { google } : {}),
     ...(forgejo ? { forgejo } : {}),
+    context7,
+    braveSearch,
   };
 }
 

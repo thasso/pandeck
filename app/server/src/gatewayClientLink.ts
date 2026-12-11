@@ -60,7 +60,10 @@ import {
   GATEWAY_CLIENT_PROTOCOL,
   GITHUB_API_PAT_MINOR,
   JIRA_API_MINOR,
+  KEYED_API_MAX_REQUEST_BYTES,
+  KEYED_API_MINOR,
   decodeJiraApiAnswer,
+  decodeKeyedApiAnswer,
   FileAnswerRefusal,
   decodeAccounts,
   decodeClientIdentity,
@@ -104,6 +107,7 @@ import {
   atlassianStatusReceiver,
 } from "./remoteIntegrations.ts";
 import { installRemoteJiraPort } from "./remoteJira.ts";
+import { installRemoteKeyedApiPort } from "./remoteKeyedApi.ts";
 import {
   installRemoteForgejo,
   type RemoteForgejoResult,
@@ -723,6 +727,43 @@ export function startGatewayClientLink(
       }
     },
   });
+  // Context7 and Brave Search (Task-1609): installed whatever the edge
+  // speaks, so client mode never uses a local key; an edge before 1.11 is
+  // sent nothing.
+  const uninstallKeyed = installRemoteKeyedApiPort({
+    state: () =>
+      !connection
+        ? "gateway_unavailable"
+        : gatewayClientSpeaks(connection.peerVersion, KEYED_API_MINOR)
+          ? "ready"
+          : "keyed_unsupported",
+    async call(request, signal) {
+      const opened = connection;
+      if (!opened) return { ok: false, code: "gateway_unavailable" };
+      if (!gatewayClientSpeaks(opened.peerVersion, KEYED_API_MINOR))
+        return { ok: false, code: "keyed_unsupported" };
+      // The edge's own measure of its 1 MiB bound (`decodeKeyedApiRequest`).
+      if (
+        Buffer.byteLength(JSON.stringify(request)) > KEYED_API_MAX_REQUEST_BYTES
+      )
+        return { ok: false, code: "request_too_large" };
+      try {
+        return decodeKeyedApiAnswer(
+          await opened.request(
+            CLIENT_METHODS.keyedApi,
+            encodeClientMessage(request),
+            signal,
+          ),
+        );
+      } catch (err) {
+        if (signal.aborted) return { ok: false, code: "cancelled" };
+        if (err instanceof WorkerRequestError)
+          return { ok: false, code: err.code };
+        log(`${CLIENT_METHODS.keyedApi}: ${failure(err)}`);
+        return { ok: false, code: "gateway_unavailable" };
+      }
+    },
+  });
   const uninstallIntegrations = installRemoteIntegrationPort({
     async set(input) {
       return decodeIntegrationStatus(
@@ -1140,6 +1181,7 @@ export function startGatewayClientLink(
       uninstallCompat();
       uninstallIntegrations();
       uninstallJira();
+      uninstallKeyed();
       github.uninstall();
       forgejo.uninstall();
       uninstallTools();

@@ -1,6 +1,12 @@
 import { describe, expect, test } from "vitest";
+import type {
+  GatewayUiApiKeyProblem,
+  GatewayUiApiKeySetRequest,
+} from "./gatewayUi.ts";
 import {
   ATLASSIAN_AUTHORIZE_URL,
+  decodeGatewayUiApiKey,
+  decodeGatewayUiApiKeySetRequest,
   decodeGatewayUiAtlassian,
   decodeGatewayUiAtlassianConnectStart,
   decodeGatewayUiClients,
@@ -18,6 +24,8 @@ import {
   decodeGatewayUiMe,
   decodeGatewayUiSlack,
   decodeGatewayUiSlackConnectStart,
+  GATEWAY_UI_API_KEY_MAX_CHARS,
+  GATEWAY_UI_API_KEY_PROBLEMS,
   GATEWAY_UI_ATLASSIAN_CONNECT_CODES,
   GATEWAY_UI_GITHUB_CONNECT_CODES,
   GATEWAY_UI_GOOGLE_AREAS,
@@ -782,5 +790,55 @@ describe("gateway UI Google wire model (Task-1573)", () => {
       "failed",
       "denied",
     ]);
+  });
+});
+
+describe("gateway UI API key wire model (Task-1609)", () => {
+  test("a status keeps only its fixed members, never a key", () => {
+    expect(decodeGatewayUiApiKey({ configured: false, key: "k" })).toEqual({
+      configured: false,
+    });
+    expect(
+      decodeGatewayUiApiKey({
+        configured: true,
+        addedAt: 1700000000000,
+        problem: "rejected",
+        key: "secret",
+      }),
+    ).toEqual({
+      configured: true,
+      addedAt: 1700000000000,
+      problem: "rejected",
+    });
+    expect(
+      decodeGatewayUiApiKey({ configured: true, addedAt: -1, problem: "x" }),
+    ).toEqual({ configured: true });
+    expect(decodeGatewayUiApiKey({ addedAt: 1 })).toBeUndefined();
+    const problems: readonly GatewayUiApiKeyProblem[] =
+      GATEWAY_UI_API_KEY_PROBLEMS;
+    for (const problem of problems)
+      expect(decodeGatewayUiApiKey({ configured: true, problem })).toEqual({
+        configured: true,
+        problem,
+      });
+  });
+
+  test("a set request is exactly a bounded key", () => {
+    const request: GatewayUiApiKeySetRequest = { key: "k" };
+    expect(decodeGatewayUiApiKeySetRequest(request)).toEqual(request);
+    expect(
+      decodeGatewayUiApiKeySetRequest({
+        key: "k".repeat(GATEWAY_UI_API_KEY_MAX_CHARS),
+      }),
+    ).toBeDefined();
+    for (const bad of [
+      { key: "" },
+      { key: "k".repeat(GATEWAY_UI_API_KEY_MAX_CHARS + 1) },
+      { key: "k", userId: "u" },
+      { token: "k" },
+      { key: 1 },
+      "k",
+    ])
+      expect(decodeGatewayUiApiKeySetRequest(bad)).toBeUndefined();
   });
 });

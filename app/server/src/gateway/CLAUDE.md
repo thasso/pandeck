@@ -24,11 +24,11 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
 - No tool code/packages: injected `EdgeTools` takes typed credential outcomes;
   no gateway-built tool errors. `/mcp` and `/github-git/` need the client
   certificate, no `Origin`, and the MCP token or ticket (hashed); they,
-  `tools.*`, `github.api`, `jira.api` read the registry user's credential per
-  call. An enrollment collect never writes a token. Vault integration calls:
-  bounded, typed. GitHub installation tokens only read one proven repo; GitHub
-  writes use the user's own App token or R0-proven `github-pat` (git:
-  C′-uncovered only); git framing is parsed, packs never inspected.
+  `tools.*` and `*.api` read the registry user's credential per call. An
+  enrollment collect never writes a token. Vault integration calls: bounded,
+  typed. GitHub installation tokens only read one proven repo; GitHub writes use
+  the user's own App token or R0-proven `github-pat` (git: C′-uncovered only);
+  git framing is parsed, packs never inspected.
 - Outside the page, only `approveAutomatically` decides enrollment, after a
   devbox proof: a Google token for Coder's client the allow rule admits, still
   before the `notAfter` fixed at token info under the registry lock, once per
@@ -49,12 +49,12 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
   upstream. Only collectors: `github.api`/`forgejo.api`, allowlist only, pinned
   host first, no redirect, ≤1 MiB request JSON, ≤16 MiB answer (Forgejo: base64,
   contents 40, bytes 25, serialized 56 MiB pre-enqueue; GitHub: shared
-  mutations, `updateRefs` deletes only); host `jira.api`, allowlist, bounded
-  JSON/answer; keyed `/compat` non-2xx, ≤64 KiB in 10 s or destroyed, never
-  drained, client close cancels, status kept, notice no refusal. All: fixed
-  deadline, cancel; slots held until flush/discard; end paused peers at drain
-  bound. Local failures: fixed `*_API_FAILURES` codes, no upstream text/body;
-  GitHub/Forgejo: no upstream status.
+  mutations, `updateRefs` deletes only); host `jira.api`/`keyed.api`, allowlist,
+  bounded JSON/answer; keyed `/compat` non-2xx, ≤64 KiB in 10 s or destroyed,
+  never drained, client close cancels, status kept, notice no refusal. All:
+  fixed deadline, cancel; slots held until flush/discard; end paused peers at
+  drain bound. Local failures: fixed `*_API_FAILURES` codes, no upstream
+  text/body; GitHub/Forgejo: no upstream status.
 - `GATEWAY_REFUSAL_MARKER` marks only provider-shaped local refusals (provider,
   push routes): needs-login, never a dead login (`loginEnded`).
 - `verifiedEngines.json` changes only with engine contract test green and

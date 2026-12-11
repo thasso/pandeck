@@ -201,6 +201,9 @@ test("signed in: Accounts, Jira, Slack, GitHub, Google, Clients and Requests eac
       "/api/requests?after=0",
       // Task-1607: asked once; its 404 (no instance) hides the section.
       "/api/integrations/forgejo",
+      // Task-1609: each asked once; a 404 (switch off) hides its section.
+      "/api/integrations/context7",
+      "/api/integrations/brave",
     ].sort(),
   );
   expect(host.querySelector('[aria-label="Personal access token"]')).toBeNull();
@@ -224,6 +227,86 @@ test("signed in: Accounts, Jira, Slack, GitHub, Google, Clients and Requests eac
   );
   expect(host.textContent).toContain("x.atlassian.net");
   expect(host.textContent).toContain("Laptop");
+});
+
+test("signed in: a Context7 or Brave Search card shows only where the gateway offers it, and its key is set by POST (Task-1609)", async () => {
+  const KEY = "fake-keyed-app-key-T1609-SENTINEL";
+  const ADDED_AT = new Date(2026, 11, 2, 9, 30).getTime();
+  fetchMock.mockImplementation((input) => {
+    switch (String(input)) {
+      case "/api/me":
+        return Promise.resolve(
+          answer(200, { userId: "u1", email: "p@example.org", label: "p" }),
+        );
+      case "/api/integrations/context7":
+        return Promise.resolve(
+          answer(200, { configured: true, addedAt: ADDED_AT }),
+        );
+      default:
+        return Promise.resolve(answer(404, {}));
+    }
+  });
+  await render("/");
+  await vi.waitFor(() =>
+    expect(host.querySelector('section[aria-label="Context7"]')).not.toBeNull(),
+  );
+  expect(host.textContent).toContain("Added 2026-12-02");
+  // Brave answered 404: its switch is off, so no card.
+  expect(host.querySelector('section[aria-label="Brave Search"]')).toBeNull();
+  act(() => root?.unmount());
+
+  fetchMock.mockClear();
+  let braveSet = false;
+  fetchMock.mockImplementation((input, init) => {
+    const path = String(input);
+    if (path === "/api/me")
+      return Promise.resolve(
+        answer(200, { userId: "u1", email: "p@example.org", label: "p" }),
+      );
+    if (path === "/api/integrations/brave")
+      return Promise.resolve(
+        answer(
+          200,
+          braveSet
+            ? { configured: true, addedAt: ADDED_AT }
+            : { configured: false },
+        ),
+      );
+    if (path === "/api/integrations/brave/set") {
+      expect(init?.method).toBe("POST");
+      expect(JSON.parse(String(init?.body))).toEqual({ key: KEY });
+      braveSet = true;
+      return Promise.resolve(
+        answer(200, { configured: true, addedAt: ADDED_AT }),
+      );
+    }
+    return Promise.resolve(answer(404, {}));
+  });
+  await render("/");
+  await vi.waitFor(() =>
+    expect(host.querySelector("#gateway-brave-key")).not.toBeNull(),
+  );
+  expect(host.querySelector('section[aria-label="Context7"]')).toBeNull();
+  const input = host.querySelector<HTMLInputElement>("#gateway-brave-key")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )!.set!.call(input, KEY);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const add = [...host.querySelectorAll("button")].find(
+    (b) => b.textContent === "Add",
+  )!;
+  await act(async () => add.click());
+  // The status is asked again after the set, and the stored key shows.
+  await vi.waitFor(() => expect(host.textContent).toContain("Stored"));
+  expect(
+    fetchMock.mock.calls.filter(
+      ([path]) => String(path) === "/api/integrations/brave",
+    ),
+  ).toHaveLength(2);
+  expect(host.innerHTML).not.toContain(KEY);
 });
 
 // --- the Atlassian callback's code (Task-1411, AC8) --------------------------

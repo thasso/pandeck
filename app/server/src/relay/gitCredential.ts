@@ -1,7 +1,7 @@
 /**
  * `relay git-credential --socket <path> <operation>`: git's credential helper,
  * through the relay's client socket to the gateway edge (gateway-client 1.x,
- * its hello at the current minor, 1.10).
+ * its hello at the current minor, 1.11).
  *
  * - **Reads** (Task-1446): for `https://github.com`, `get` asks the edge's
  *   `git.credential` for a read installation token for that one repository
@@ -36,7 +36,7 @@ import { parseArgs } from "node:util";
 import { GIT_PUSH_PREFIX } from "./gitPushPath.ts";
 
 /** Copies of `gateway/clientMethods.ts`'s, pinned by the cross test. */
-export const GIT_CREDENTIAL_CLIENT_VERSION = "gateway-client/1.10";
+export const GIT_CREDENTIAL_CLIENT_VERSION = "gateway-client/1.11";
 export const GIT_CREDENTIAL_METHOD = "git.credential";
 export const GIT_PUSH_TICKET_METHOD = "git.pushTicket";
 /** A push ticket as `gateway/gitPush.ts` mints it, pinned by the cross test. */

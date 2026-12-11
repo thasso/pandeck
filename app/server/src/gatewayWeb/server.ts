@@ -17,8 +17,11 @@
  * the same way, `/auth/google/callback`, its status with the granted areas,
  * and clear; Task-1573), the user's Forgejo access token for the page
  * config's instance (with `forgejo.baseUrl`, its status, set, check and
- * clear under `/api/integrations/forgejo`, else 404; Task-1607),
- * clients and MCP tokens (`/api/clients*`, `GatewayWebClients`), the user's
+ * clear under `/api/integrations/forgejo`, else 404; Task-1607), the
+ * user's Context7 and Brave Search API keys (with the `context7` and
+ * `braveSearch` switches, their status, set, check and clear under
+ * `/api/integrations/context7` and `/api/integrations/brave`, else 404;
+ * Task-1609), clients and MCP tokens (`/api/clients*`, `GatewayWebClients`), the user's
  * clients' requests (`GET /api/requests`, `GatewayWebRequests`), machines'
  * enrollment requests (`/api/enrollments/*`, Task-1410: looked up and decided
  * by user code under a per-user and global budget, `enrollmentBudget.ts`) and
@@ -55,6 +58,7 @@ import {
   type GatewayUiEnrollmentRequest,
   type GatewayUiError,
   type GatewayUiForgejo,
+  type GatewayUiApiKey,
   type GatewayUiGithub,
   type GatewayUiGithubCheck,
   type GatewayUiGithubConnectCode,
@@ -70,6 +74,8 @@ import {
   type GatewayUiSlack,
   type GatewayUiSlackConnectCode,
   decodeGatewayUiForgejo,
+  decodeGatewayUiApiKey,
+  decodeGatewayUiApiKeySetRequest,
   decodeGatewayUiForgejoSetRequest,
   decodeGatewayUiGithubCheckRequest,
   decodeGatewayUiGithubPatSetRequest,
@@ -143,6 +149,11 @@ const GITHUB_CALLBACK_PATH = "/auth/github/callback";
 const GITHUB_CHECK_PATH = "/api/integrations/github/check";
 const GITHUB_PAT_PATH = "/api/integrations/github-pat";
 const FORGEJO_PATH = "/api/integrations/forgejo";
+/** Each keyed service's routes (Task-1609), by its integration name. */
+const API_KEY_PATHS = {
+  context7: "/api/integrations/context7",
+  brave: "/api/integrations/brave",
+} as const;
 /** Binds a "Connect Google" start to its browser (Task-1573). */
 const GOOGLE_COOKIE = "__Host-pgw_google";
 const GOOGLE_CONNECT_PATH = "/api/integrations/google/connect";
@@ -433,6 +444,7 @@ export async function startGatewayWeb(
       | GatewayUiGithub
       | GatewayUiGithubPat
       | GatewayUiForgejo
+      | GatewayUiApiKey
       | GatewayUiGithubCheck,
     headers: Record<string, string> = {},
   ): void =>
@@ -687,6 +699,11 @@ export async function startGatewayWeb(
   const githubPats = config.githubPersonalTokens === true;
   /** Task-1607: without an instance, every Forgejo route answers 404. */
   const forgejoOffered = config.forgejo !== undefined;
+  /** Task-1609: a keyed service's routes answer 404 with its switch off. */
+  const apiKeyOffered = {
+    context7: config.context7 === true,
+    brave: config.braveSearch === true,
+  } as const;
   const githubClientId = config.github?.clientId;
   /**
    * "Connect GitHub" (Task-1445): with `github.clientId`. The App's secret
@@ -1067,6 +1084,75 @@ export async function startGatewayWeb(
   };
 
   /**
+   * The user's Context7 or Brave Search API key (Task-1609), only with that
+   * service's switch: `GET` its status, `POST /set` exactly `{key}` (else
+   * `bad_request` with no call), `POST /check` (one request to the fixed
+   * origin), `POST /clear`. Every answer is rebuilt by the shared decoder,
+   * so only its fixed fields leave, never the key; a log line names the
+   * service, the operation, the user and a fixed outcome only.
+   */
+  const apiKey = async (
+    service: "context7" | "brave",
+    method: string,
+    path: string,
+    body: Buffer,
+    userId: string,
+    res: ServerResponse,
+    held: <T>(run: () => Promise<T>) => Promise<T>,
+  ): Promise<void> => {
+    const base = API_KEY_PATHS[service];
+    const answer = (status: GatewayUiApiKey): void => {
+      const safe = decodeGatewayUiApiKey(status);
+      if (!safe) throw new Error("the API key status did not decode");
+      json(res, 200, safe);
+    };
+    const logged = async <T>(
+      operation: "set" | "check" | "clear",
+      run: () => Promise<T>,
+    ): Promise<T> => {
+      try {
+        const result = await held(run);
+        log(`ui integration ${service}: ${operation} ok user=${userId}`);
+        return result;
+      } catch (err) {
+        log(
+          err instanceof IntegrationsRefusal
+            ? `ui integration ${service}: ${operation} refused (${err.code}) user=${userId}`
+            : `ui integration ${service}: ${operation} failed user=${userId}`,
+        );
+        throw err;
+      }
+    };
+    if (path === base && method === "GET")
+      return answer(
+        await held(() =>
+          integrations.apiKeyStatus(service, userId, { check: false }),
+        ),
+      );
+    if (method !== "POST") return text(res, 404, "not found");
+    if (path === `${base}/set`) {
+      const request = decodeGatewayUiApiKeySetRequest(parseJson(body));
+      if (!request) return json(res, 400, { error: "bad_request" });
+      return answer(
+        await logged("set", () =>
+          integrations.setApiKey(service, userId, request.key),
+        ),
+      );
+    }
+    if (path === `${base}/check`)
+      return answer(
+        await logged("check", () =>
+          integrations.apiKeyStatus(service, userId, { check: true }),
+        ),
+      );
+    if (path === `${base}/clear`) {
+      await logged("clear", () => integrations.clearApiKey(service, userId));
+      return noContent(res);
+    }
+    return text(res, 404, "not found");
+  };
+
+  /**
    * `/api/integrations/*` and `/api/clients*`, behind the session; the user
    * comes only from it. Log lines name the user and client ids only.
    */
@@ -1154,6 +1240,14 @@ export async function startGatewayWeb(
           // parsed or the vault is asked.
           if (!forgejoOffered) return text(res, 404, "not found");
           return await forgejo(method, path, body, userId, res, held);
+        }
+        for (const service of ["context7", "brave"] as const) {
+          const base = API_KEY_PATHS[service];
+          if (path !== base && !path.startsWith(`${base}/`)) continue;
+          // Switched off: 404 after the session check, before the body is
+          // parsed or the vault is asked.
+          if (!apiKeyOffered[service]) return text(res, 404, "not found");
+          return await apiKey(service, method, path, body, userId, res, held);
         }
         if (path === "/api/integrations/github" && method === "GET") {
           // Answered without a vault call where GitHub is not offered.

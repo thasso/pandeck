@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 // Mutable holder so tests can flip the "configured" state of the Brave key.
-const brave = vi.hoisted(() => ({ key: "test-brave-key" }));
+const brave = vi.hoisted(() => ({ key: "test-brave-key", gateway: false }));
 vi.mock("../../braveSettings.ts", () => ({
   getBraveToolConfig() {
+    if (brave.gateway) return { gateway: true };
     if (!brave.key)
       throw new Error(
         "Web search is not configured: add a Brave Search API key in Settings → Web Search.",
@@ -14,12 +15,20 @@ vi.mock("../../braveSettings.ts", () => ({
 }));
 
 import { webFetchTool, webSearchTool } from "./webTools.ts";
+import {
+  installRemoteKeyedApiPort,
+  type KeyedRequest,
+} from "../../remoteKeyedApi.ts";
 
 const originalFetch = globalThis.fetch;
+let uninstall = () => {};
 beforeEach(() => {
   brave.key = "test-brave-key";
+  brave.gateway = false;
 });
 afterEach(() => {
+  uninstall();
+  uninstall = () => {};
   globalThis.fetch = originalFetch;
   vi.restoreAllMocks();
 });
@@ -107,6 +116,57 @@ test("web_search sends the subscription token, bounds count, and strips snippet 
   assert.equal(
     (calls[0]!.init!.headers as Record<string, string>)["X-Subscription-Token"],
     "test-brave-key",
+  );
+});
+
+test("client mode: web_search sends the URL's query through the gateway, never fetches, and answers as directly (Task-1609)", async () => {
+  const body = {
+    web: {
+      results: [
+        {
+          title: "First <strong>hit</strong>",
+          url: "https://a.example/1",
+          description: "A <b>snippet</b>",
+          profile: { name: "Example" },
+        },
+      ],
+    },
+  };
+  const urls: URL[] = [];
+  globalThis.fetch = vi.fn(async (input: string | URL | Request) => {
+    urls.push(new URL(String(input)));
+    return json(body);
+  }) as typeof fetch;
+  const query = "first line\nsecond\tline";
+  const direct = await webSearchTool.execute({ query, count: 99 }, context);
+
+  const fetchMock = vi.fn();
+  globalThis.fetch = fetchMock as unknown as typeof fetch;
+  brave.gateway = true;
+  const seen: KeyedRequest[] = [];
+  uninstall = installRemoteKeyedApiPort({
+    state: () => "ready",
+    call: async (request) => {
+      seen.push(request);
+      return { ok: true, body: JSON.stringify(body) };
+    },
+  });
+  expect(await webSearchTool.execute({ query, count: 99 }, context)).toEqual(
+    direct,
+  );
+  expect(seen).toEqual([
+    { service: "brave", route: "web.search", query: { q: query, count: "10" } },
+  ]);
+  expect(seen[0]!.query.q).toBe(urls[0]!.searchParams.get("q"));
+  expect(fetchMock).not.toHaveBeenCalled();
+  // A gateway failure is the port's fixed text.
+  uninstall();
+  uninstall = installRemoteKeyedApiPort({
+    state: () => "ready",
+    call: async () => ({ ok: false, code: "key_rejected" }),
+  });
+  await expect(webSearchTool.execute({ query }, context)).rejects.toThrow(
+    "Brave Search rejected the gateway's key; replace it on the gateway's page.",
   );
 });
 

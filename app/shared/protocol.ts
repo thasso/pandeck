@@ -1079,6 +1079,11 @@ export interface OpenAiCompatibleConnectionStatus {
 export interface BraveSettings {
   enabled: boolean;
   apiKeyConfigured: boolean;
+  /**
+   * Where the key used for requests lives: this server, or the credential
+   * gateway in client mode (Task-1609), whose page takes it.
+   */
+  credentialStore: "local" | "gateway";
 }
 
 /** Patch sent by the settings UI. The API key is write-only and never echoed back. */
@@ -1098,6 +1103,11 @@ export interface BraveConnectionStatus {
 export interface Context7Settings {
   enabled: boolean;
   apiKeyConfigured: boolean;
+  /**
+   * Where the key used for requests lives: this server, or the credential
+   * gateway in client mode (Task-1609), whose page takes it.
+   */
+  credentialStore: "local" | "gateway";
 }
 
 /** Patch sent by the settings UI. The API key is write-only and never echoed back. */

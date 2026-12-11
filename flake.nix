@@ -948,6 +948,8 @@
               oidc = { issuer = "https://accounts.google.com"; clientId = "oidc-id"; };
               allow = { emails = [ "user@example.invalid" ]; emailDomains = [ ]; claims = { }; };
               githubPersonalTokens = true;
+              context7 = false;
+              braveSearch = false;
               atlassian = { site = "example.atlassian.net"; emailFromSignIn = false; };
               google = { clientId = "google-id"; };
             };
@@ -1555,7 +1557,7 @@
             keyFile = if ogGeneratedTls then "${ogUiTlsDir}/key.pem" else og.ui.keyFile;
             oidc = { inherit (og.ui.oidc) issuer clientId; };
             allow = { inherit (og.ui.allow) emails emailDomains claims; };
-            inherit (og.ui) githubPersonalTokens;
+            inherit (og.ui) githubPersonalTokens context7 braveSearch;
           } // lib.optionalAttrs (og.ui.atlassian != null) {
             atlassian = { inherit (og.ui.atlassian) emailFromSignIn; }
               // lib.optionalAttrs (og.ui.atlassian.site != null) { inherit (og.ui.atlassian) site; };
@@ -2317,6 +2319,16 @@ EOF
                   type = lib.types.bool;
                   default = false;
                   description = "Offer the page's GitHub personal access token section (no GitHub App).";
+                };
+                context7 = lib.mkOption {
+                  type = lib.types.bool;
+                  default = false;
+                  description = "Offer the page's Context7 API key card and forward clients' Context7 requests with the stored key.";
+                };
+                braveSearch = lib.mkOption {
+                  type = lib.types.bool;
+                  default = false;
+                  description = "Offer the page's Brave Search API key card and forward clients' web searches with the stored key.";
                 };
                 atlassian = lib.mkOption {
                   type = lib.types.nullOr (lib.types.submodule {

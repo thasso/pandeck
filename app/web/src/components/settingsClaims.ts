@@ -185,9 +185,12 @@ export const RENDERED_SETTING_PATHS: readonly string[] = [
   // web-search
   "brave.enabled",
   "brave.apiKey",
+  // Client mode hides the key field and points at the gateway page.
+  "brave.credentialStore",
   // context7
   "context7.enabled",
   "context7.apiKey",
+  "context7.credentialStore",
 ];
 
 /** Paths no section shows, on purpose, and why. */

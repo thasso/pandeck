@@ -1,5 +1,5 @@
 /**
- * `gateway-vault/1.7` (plan Task-1394, ADR-0005): what the edge and a vault
+ * `gateway-vault/1.9` (plan Task-1394, ADR-0005): what the edge and a vault
  * running as its own process send each other over the worker protocol's
  * framing, on mutual TLS where each side trusts exactly the other's
  * self-signed certificate. The edge dials (`remoteVault.ts`); the vault
@@ -21,8 +21,8 @@
  *   `VAULT_LOCKED`; `integrations.get {userId, integration}` answers
  *   `{record}`, an `IntegrationRecord`. `integration` is `atlassian`, (1.2)
  *   `slack`, (1.3) `github`, (1.4, Task-1566) `github-pat`, (1.5,
- *   Task-1573) `google`, (1.6, Task-1607) `forgejo` or (1.7, Task-1610)
- *   `openai-compatible`. A put credential is opaque JSON, at most
+ *   Task-1573) `google`, (1.6, Task-1607) `forgejo`, (1.7, Task-1610)
+ *   `openai-compatible` or (1.9, Task-1609) `context7` or `brave`. A put credential is opaque JSON, at most
  *   `MAX_INTEGRATION_CREDENTIAL` characters (Task-1397), `MAX_COMPAT_CREDENTIAL`
  *   for `openai-compatible`; a put for `slack`,
  *   `github` or `google` is refused as invalid, since only a connect writes those
@@ -46,6 +46,10 @@
  *   a 0600 file, like a token file. It has no connect or refresh, and a put
  *   of a text claiming an OAuth kind is refused. An edge never sends it to a
  *   vault that answered an older version.
+ * - (1.9, Task-1609; 1.8 is reserved for Task-1620) A `context7` or `brave`
+ *   record is the user's Context7 or Brave Search API key, kept exactly like
+ *   `forgejo`: put by the edge, answered verbatim, only by a sealing vault,
+ *   never connected. An edge never sends either to a vault before 1.9.
  * - `integrations.connect {userId, integration, code, redirectUri, site?,
  *   team?, subject?}` (1.1; `slack` and `team` 1.2, `github` 1.3, `google`
  *   and `subject` 1.5) answers `{connect}`, an `IntegrationConnect` of that
@@ -90,7 +94,7 @@ import type {
 } from "../workerProtocol/connection.ts";
 import type { LeaseProvider } from "./leases.ts";
 
-export const GATEWAY_VAULT_VERSION = "gateway-vault/1.7";
+export const GATEWAY_VAULT_VERSION = "gateway-vault/1.9";
 
 const VAULT_VERSION_RE = /^gateway-vault\/(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 
@@ -185,7 +189,10 @@ export const LOGIN_UNAVAILABLE = "login_unavailable";
 export const VAULT_INVALID_PARAMS = "invalid_params";
 /** A sealing vault no human has unlocked since it started. */
 export const VAULT_LOCKED = "vault_locked";
-/** A token-only put (`github-pat` 1.4, `forgejo` 1.6) to a vault that keeps no sealed store. */
+/**
+ * A token-only put (`github-pat` 1.4, `forgejo` 1.6, `context7` and `brave`
+ * 1.9) to a vault that keeps no sealed store.
+ */
 export const VAULT_UNSEALED = "vault_unsealed";
 
 /** The file a user's integration credential lives in, in its directory. */
@@ -206,6 +213,8 @@ const INTEGRATIONS: ReadonlySet<unknown> = new Set([
   "google",
   "forgejo",
   "openai-compatible",
+  "context7",
+  "brave",
 ]);
 
 /** Whether the vault keeps credentials of this integration. */
@@ -218,7 +227,9 @@ export function isIntegration(
   | "github-pat"
   | "google"
   | "forgejo"
-  | "openai-compatible" {
+  | "openai-compatible"
+  | "context7"
+  | "brave" {
   return INTEGRATIONS.has(value);
 }
 

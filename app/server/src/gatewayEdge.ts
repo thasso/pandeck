@@ -42,6 +42,7 @@ import {
   createGithubCheck,
   GOOGLE_ISSUER,
   UserOperationRefusal,
+  type ApiKeyStatus,
   type AtlassianStatus,
   type ForgejoStatus,
   type GithubCheck,
@@ -335,6 +336,22 @@ function browserForgejo(
 }
 
 /**
+ * What the page gets of the user's Context7 or Brave Search key
+ * (Task-1609): whether one is stored, its date and problem; never the key.
+ */
+function browserApiKey(
+  status: ApiKeyStatus,
+): Awaited<ReturnType<GatewayWebIntegrations["apiKeyStatus"]>> {
+  return status.configured
+    ? {
+        configured: true,
+        ...(status.addedAt !== undefined ? { addedAt: status.addedAt } : {}),
+        ...(status.problem !== undefined ? { problem: status.problem } : {}),
+      }
+    : { configured: false };
+}
+
+/**
  * What the page's status gets of the user's Google record: connected with
  * the account's email and granted scope string (the route applies the
  * display rule and derives the areas), or a stored record's problem; never
@@ -352,8 +369,8 @@ function browserGoogle(
 }
 
 /**
- * The page's Atlassian credential, Slack, GitHub, Google and Forgejo records over the
- * edge's user-scoped operations, and the GitHub repository check over
+ * The page's Atlassian credential, Slack, GitHub, Google, Forgejo, Context7
+ * and Brave Search records over the edge's user-scoped operations, and the GitHub repository check over
  * `github`.
  */
 function webIntegrations(
@@ -417,6 +434,16 @@ function webIntegrations(
         .then(browserForgejo, settingsRefusal),
     clearForgejo: (userId) =>
       operations.clearForgejoToken(userId).catch(settingsRefusal),
+    apiKeyStatus: (service, userId, options) =>
+      operations
+        .apiKeyStatus(service, userId, options)
+        .then(browserApiKey, settingsRefusal),
+    setApiKey: (service, userId, key) =>
+      operations
+        .setApiKey(service, userId, key)
+        .then(browserApiKey, settingsRefusal),
+    clearApiKey: (service, userId) =>
+      operations.clearApiKey(service, userId).catch(settingsRefusal),
   };
 }
 
@@ -648,6 +675,12 @@ export async function startEdge(
       // Task-1607: the one Forgejo instance `forgejo.api` sends a token to,
       // read here once; a change needs an edge restart.
       ...(ui?.forgejo ? { forgejoBaseUrl: ui.forgejo.baseUrl } : {}),
+      // Task-1609: Context7 and Brave Search by key only with the page's
+      // switches, read here once; a change needs an edge restart.
+      keyedServices: {
+        context7: ui?.context7 === true,
+        brave: ui?.braveSearch === true,
+      },
       // Zero-click enrollment (Task-1410 PR2): a devbox's Google token for
       // Coder's client, admitted by the page's own allow rule, approves its
       // request; the users it finds or creates are the page issuer's. One
