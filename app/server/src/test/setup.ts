@@ -57,6 +57,15 @@ for (const key of [
 process.env.GIT_CONFIG_NOSYSTEM = "1";
 process.env.GIT_TERMINAL_PROMPT = "0";
 
+// No test inherits this server's own configuration either. A run launched from
+// a session inside a deployed instance carries its `ASSISTANT_GATEWAY=1`,
+// gateway socket and port, host-tool and speech paths; module-load constants
+// in `config.ts` read them and tests that assume the unset default fail. Setup
+// sets the two this suite needs below; a test that exercises another sets its
+// own (docs/child-processes.md#test-environment).
+for (const key of Object.keys(process.env))
+  if (key.startsWith("ASSISTANT_")) delete process.env[key];
+
 // Every database a test opens is a throwaway in a temp directory, so durability
 // across a power cut is not under test, and waiting on fsync for every commit
 // was half the suite's time. Mocking the module here keeps the setting out of

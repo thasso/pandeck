@@ -298,6 +298,11 @@ off this machine or hand it a real credential before any test runs:
 - foreign CA trust and TLS-off switches, and git config injected through
   `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_COUNT`.
 
+It also removes every inherited `ASSISTANT_*` variable, so a run launched from a
+session inside a deployed instance does not test against that instance's
+gateway, socket and model paths, then sets its own `ASSISTANT_CWD` and
+`ASSISTANT_CONFIG`.
+
 It also sets `GIT_CONFIG_NOSYSTEM=1`, because a system gitconfig can name a
 credential helper that holds real logins (macOS ships `osxkeychain`), and
 `GIT_TERMINAL_PROMPT=0`, so a missing credential fails instead of hanging. A
