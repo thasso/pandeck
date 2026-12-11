@@ -439,6 +439,25 @@ refuses a patch carrying one before anything is read or written. Test asks the
 gateway for `/version` and `/user` and calls no Forgejo directly. A local token
 stays stored and unread, as for Google.
 
+### Context7 and Web Search in client mode
+
+In gateway client mode (Task-1609, `docs/workers.md` "Context7 and Brave Search
+forwarding") the Context7 tools and `web_search` run with the API keys the user
+stored on the gateway's page. `Context7Settings.credentialStore` and
+`BraveSettings.credentialStore` are then `"gateway"` (otherwise `"local"`).
+Settings → Context7 and Settings → Web Search keep the toggle and hide the key
+field; each says the key is kept on the gateway and is entered there. A save
+sends no key, and the server refuses a patch carrying one with a fixed text
+before anything is written; clearing the local key and the toggle still apply.
+Test ("Test the gateway's key") sends the same probe as the local Test through
+the gateway and reports its fixed failure text. The tools never read a local key
+and never fall back to one, even when the gateway is older than client 1.11 or
+not connected: the call fails with a fixed text instead. Tool inputs and results
+are unchanged, except that an upstream failure names the HTTP status without the
+upstream body, and a request whose serialized form passes 1 MiB fails with a
+fixed text naming 1 MiB. `web_fetch` needs no key and is unchanged. A local key
+stays stored and unread, as for Forgejo.
+
 ## Cards for secrets and connections
 
 `settings_request_input` raises a `settingsInput` approval card for a `secret`

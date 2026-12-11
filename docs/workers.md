@@ -4899,6 +4899,21 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   `vault_unavailable`, `failed` (a redirect too). Log lines hold service, route,
   code, status and time only, never a key or a query value.
 
+  Pandeck in client mode (`remoteKeyedApi.ts`, installed by
+  `gatewayClientLink.ts` whatever the edge's version) sends these calls through
+  the port and never uses or falls back to a local Context7 or Brave key. The
+  link sends `keyed.api` only to an edge whose handshake names 1.11
+  (`KEYED_API_MINOR`); with an older edge or no connection every call fails with
+  a fixed text and nothing is sent. The link measures the serialized request the
+  way the edge does and refuses one past 1 MiB itself, with a fixed text naming
+  1 MiB. At most 8 calls are in flight and 256 wait in order; a call is bounded
+  at 40 s, its queue wait excluded, and a call the edge found `keyed_busy` is
+  asked again after 250, 500 and 1000 ms. Every code has a fixed text naming the
+  service; `upstream_http` adds only the status, never the upstream body that
+  the local path quotes. A success answer's body is parsed exactly as the local
+  `fetch` body, so tool results are unchanged. `docs/settings.md`, "Context7 and
+  Web Search in client mode", has the Settings side.
+
 - **GitHub API forwarding** (`gateway-client/1.6`, Task-1448;
   `gateway/githubApi.ts`, decoded in `gateway/clientMethods.ts`, Pandeck's side
   in `remoteGithub.ts`).
@@ -5747,7 +5762,11 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub and
     one at a time per user and service (`integration_busy`), and a set the vault
     cannot seal is `503 vault_unsealed`. Log lines are
     `ui integration context7|brave: set|check|clear ok|refused (<code>)|failed user=<id>`.
-    The page's cards are Task-1609's second milestone.
+    The page shows one card per offered service, as Forgejo's: an add form (a
+    password field emptied as soon as the key is sent, never filled again) or
+    the stored key's date with Check, Replace and Remove (asking first), and a
+    fixed text per problem and refusal naming the service. A Check's `rejected`
+    stays on the row until the key changes. A `404` status hides the card.
 
   - `GET /api/clients` → `{clients: [{id, label, createdAt, mcpToken}]}`, the
     user's clients that are not revoked, `mcpToken` a boolean.
