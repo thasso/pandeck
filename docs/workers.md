@@ -2066,18 +2066,18 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.9`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.10`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
   its `credential: "pat"`, Task-1566, 1.8 `forgejo.api`, Task-1607, 1.9
-  `compat.save` and compatible accounts, Task-1610, and a peer of any 1.x
-  connects), on the worker protocol's framing: `client.hello`, `accounts.list`
-  and the gateway's `accounts.changed`, `leases.grant`, `leases.client` (the
-  server's own requests, one lease per account and client),
-  `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
-  calling client's leases and its user's accounts only; `accounts.remove`; and
-  the login API below.
+  `compat.save` and compatible accounts, Task-1610, 1.10 read-only `jira.api`,
+  Task-1399, and a peer of any 1.x connects), on the worker protocol's framing:
+  `client.hello`, `accounts.list` and the gateway's `accounts.changed`,
+  `leases.grant`, `leases.client` (the server's own requests, one lease per
+  account and client), `leases.bindSession`, `leases.revoke` and
+  `leases.reconcileWorker`, all on the calling client's leases and its user's
+  accounts only; `accounts.remove`; and the login API below.
 - **OpenAI-compatible accounts** (1.9, Task-1610). `accounts.list` and
   `accounts.changed` carry the user's compatible accounts, with
   `needsLogin: false` and
@@ -4832,6 +4832,39 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   against GitHub has passed yet; until they do, the behavior above is the
   contract, not a verified result on the packaged runtime.
 
+- **Jira API forwarding** (`gateway-client/1.10`, Task-1399). Pandeck's
+  non-agent Jira reads use `jira.api {site, method, path, query?, body?}`
+  through the injected tool host. No stream, extra keys or write method is
+  accepted. Request JSON is at most 64 KiB; the JSON answer is at most 4 MiB.
+  The host reads the registry user's Atlassian credential per call and checks
+  its site against normalized `JIRA_HOST` before any upstream call. Basic and
+  OAuth use the existing Atlassian transport. There is no local fallback.
+
+  The closed allowlist is `issue.get`, `issue.editmeta`, `issue.bulkfetch`,
+  `search.jql`, `project.get`, `myself`, `field.list`, `user.bulk`. Only
+  bulkfetch and search use POST, both read-only. Query keys are `fields` for
+  issue.get and `accountId`, `startAt`, `maxResults` for user.bulk, with
+  repeated account ids preserved. Other routes take no query. This grants no
+  authority beyond the user's existing Jira tools.
+
+  Eight slots per client are held through answer settlement, including a failed
+  answer. A paused peer is disconnected at the answer drain bound. A ninth call
+  gets `jira_busy` before any vault read. Upstream calls have a 30 s deadline.
+  Pandeck queues eight in flight and 256 waiting, bounds each started call at 40
+  s excluding queue wait, and retries busy after 250/500/1000 ms only. Answers
+  are `{ok:true, body}` or `{ok:false, code, status?}`. Fixed codes are
+  `jira_not_allowed`, `jira_busy`, `jira_other_site`, `jira_not_connected`,
+  `jira_rejected`, `jira_vault_unavailable`, `jira_http`, `result_too_large`,
+  `timeout`, `cancelled`, `failed`. Only `jira_http` carries an upstream status;
+  upstream error text never reaches an answer or log.
+
+  Readiness requires Jira enabled, a capable connected edge, and its stored
+  credential naming `JIRA_HOST`. Not-ready readers await a single-flight
+  `integrations.status {check:false}` refresh, bounded at 5 s and throttled to
+  once per 60 s. Late answers still update the cache. Not-connected and
+  other-site refusals invalidate readiness and force a refresh. Older edges have
+  no Jira read config and receive no `jira.api` call.
+
 - **GitHub API forwarding** (`gateway-client/1.6`, Task-1448;
   `gateway/githubApi.ts`, decoded in `gateway/clientMethods.ts`, Pandeck's side
   in `remoteGithub.ts`).
@@ -5103,16 +5136,16 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   so a restarted Pandeck shows connected. Settings reports
   `credentialStore: "gateway"`. Agents read and change Jira through the
   gateway's tools ("Gateway tools" and "Gateway writes" under Client mode).
-  Pandeck's non-agent Jira features (linked-ticket and Tempo enrichment,
-  `isJiraConfigured`) have no credential in client mode until a later slice (D3,
-  Task-1399). Against a gateway that answers `connectWith: "oauth"`, Settings
-  reports `gatewaySignIn: true` and `gatewayKind`, shows no email or token
-  field, and keeps enable with "Save and test" (only `enabled` is sent, then the
-  connection test, which also runs when the card opens; no separate Test button)
-  and Clear while a record is stored, a refused OAuth record included (a status
-  naming a site or a `kind` counts as stored); a clear keeps the gateway's last
-  `connectWith` until a later status says otherwise, also when that read fails.
-  Users connect on the gateway's page.
+  Pandeck's linked-ticket reads, ticket search and Tempo's Jira reads use
+  site-pinned `jira.api` as described above. Against a gateway that answers
+  `connectWith: "oauth"`, Settings reports `gatewaySignIn: true` and
+  `gatewayKind`, shows no email or token field, and keeps enable with "Save and
+  test" (only `enabled` is sent, then the connection test, which also runs when
+  the card opens; no separate Test button) and Clear while a record is stored, a
+  refused OAuth record included (a status naming a site or a `kind` counts as
+  stored); a clear keeps the gateway's last `connectWith` until a later status
+  says otherwise, also when that read fails. Users connect on the gateway's
+  page.
 
 #### The gateway's sign-in and UI
 

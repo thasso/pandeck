@@ -686,6 +686,7 @@ function fakeTools(check: () => Promise<IntegrationCheck>): EdgeTools {
       res.end("mcp");
     },
     host: {
+      jiraApi: () => Promise.reject(new Error("unused")),
       list: () => [],
       callForClient: () => Promise.reject(new Error("unused")),
       prepare: () => Promise.reject(new Error("unused")),

@@ -36,6 +36,15 @@ Settings → Jira takes no email or token: the user connects on the gateway's
 page, and the card keeps enable with "Save and test" and clear
 (`docs/workers.md` "Credentials").
 
+Pandeck's own linked-ticket enrichment, ticket search and all Tempo Jira reads
+also use the gateway in client mode, through read-only `jira.api` in gateway
+client 1.10. Jira must be enabled and the gateway credential must name
+normalized `JIRA_HOST`. No local credential is read or used as fallback. When
+readiness is missing, readers await one status refresh for up to 5 s, throttled
+to once per 60 s. A not-connected or other-site refusal forces a refresh. Late
+status answers still update readiness. Linked tickets return an empty list when
+Jira is not connected or names another site.
+
 ## Jira cache files
 
 `jiraCacheFile.ts` owns host-safe paths under `DATA_DIR/cache/jira` and tolerant
@@ -47,15 +56,17 @@ normalization; missing or corrupt files still read as `null`.
 ## Dependency: Tempo needs Jira
 
 Tempo's OAuth token authorizes only the Tempo API. Tempo reuses the Jira
-integration's Basic credentials for:
+integration's read config for:
 
 - **Worklog issue enrichment** — resolving issue key, summary, and URL for the
   issue ids returned by Tempo worklogs.
 - **Author resolution** — resolving `authorAccountId` from Jira
   `GET /rest/api/3/myself`.
 
-`getTempoToolConfig()` composes the Tempo OAuth credentials with the Jira
-credentials read from `jiraSettings`. When Jira is disabled/unconfigured and no
+`getTempoToolConfig()` composes the Tempo OAuth credentials with the Jira read
+config from async `getJiraReadConfig()` in `jiraSettings`, local Basic or the
+site-pinned gateway variant. The `getTempoToolConfig().jira` seam stays the same
+for Tempo's own transport. When Jira is disabled/unconfigured and no
 `authorAccountId` is cached in `tempo.json`, the two tools degrade as follows
 (Tasks 34–36 implement this consistently):
 
@@ -102,9 +113,6 @@ Runtime settings (`jira.json`, owned by `jiraSettings.ts`):
   `enabled`/`atlassianEmail`/`atlassianToken` (with `clearAtlassianToken`).
 - `testJiraSettings()` — `GET /rest/api/3/myself` with Basic auth; resolves and
   reports display name + `accountId`.
-- `isJiraConfigured()` — background-workflow predicate (`enabled` + `jiraHost` +
-  `atlassianEmail` + `atlassianToken`) for code that needs to know whether Jira
-  is ready without throwing.
 
 Jira has no OAuth; the token approach stays for now (Atlassian OAuth deferred).
 

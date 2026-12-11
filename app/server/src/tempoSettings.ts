@@ -13,8 +13,8 @@ import {
   TEMPO_OAUTH_CLIENT_ID,
   TEMPO_OAUTH_CLIENT_SECRET,
 } from "./config.ts";
-import { getJiraCredsIfAvailable } from "./jiraSettings.ts";
-import type { JiraApiConfig } from "./jiraClient.ts";
+import { getJiraReadConfig } from "./jiraSettings.ts";
+import type { JiraConfig as JiraApiConfig } from "./jiraClient.ts";
 import { jiraGet } from "./jiraClient.ts";
 import { errorText } from "./errors.ts";
 import { createPrivateJsonFile } from "./privateJsonFile.ts";
@@ -243,7 +243,7 @@ export async function getTempoToolConfig(): Promise<TempoToolConfig> {
     apiBaseUrl: settings.apiBaseUrl || DEFAULT_API_BASE_URL,
     accessToken,
     authorAccountId: settings.authorAccountId,
-    jira: getJiraCredsIfAvailable(),
+    jira: await getJiraReadConfig(),
   };
 }
 

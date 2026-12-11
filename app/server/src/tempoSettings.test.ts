@@ -22,6 +22,13 @@ const {
   updateTempoSettings,
 } = await import("./tempoSettings.ts");
 
+import { updateJiraSettings } from "./jiraSettings.ts";
+import {
+  installRemoteIntegrationPort,
+  rememberAtlassianStatus,
+} from "./remoteIntegrations.ts";
+import { installRemoteJiraPort } from "./remoteJira.ts";
+
 const TEMPO_FILE = join(DATA_DIR, "settings", "tempo.json");
 const originalFetch = globalThis.fetch;
 
@@ -102,6 +109,41 @@ test("handleTempoOAuthCallback rejects a mismatched state and accepts a matching
   );
   assert.equal(ok.ok, true);
   assert.equal(getTempoSettings().refreshTokenConfigured, true);
+});
+
+test("getTempoToolConfig preserves the gateway Jira seam", async () => {
+  writeTempoFile({
+    enabled: true,
+    accessToken: "at",
+    refreshToken: "rt",
+    accessTokenExpiresAt: Date.now() + 100000,
+  });
+  await updateJiraSettings({ enabled: true });
+  const uninstall = installRemoteIntegrationPort({
+    status: async () => ({ connected: false }),
+    set: async () => ({ connected: false }),
+    clear: async () => {},
+  });
+  const uninstallJira = installRemoteJiraPort({
+    available: () => true,
+    call: async () => ({ ok: true, body: "{}" }),
+  });
+  try {
+    rememberAtlassianStatus({
+      connected: false,
+      site: JIRA_HOST,
+      kind: "token",
+    });
+    assert.deepEqual((await getTempoToolConfig()).jira, {
+      jiraHost: JIRA_HOST,
+      gateway: true,
+    });
+    await updateJiraSettings({ enabled: false });
+    assert.equal((await getTempoToolConfig()).jira, null);
+  } finally {
+    uninstallJira();
+    uninstall();
+  }
 });
 
 test("getTempoToolConfig refreshes an expired access token via the refresh token", async () => {

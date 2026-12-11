@@ -5,13 +5,16 @@ import type {
   JiraSettingsPatch,
 } from "@assistant/shared";
 import { DATA_DIR, JIRA_HOST } from "./config.ts";
-import type { JiraApiConfig } from "./jiraClient.ts";
+import type { JiraApiConfig, JiraConfig } from "./jiraClient.ts";
+import { remoteJiraPort } from "./remoteJira.ts";
 import { createPrivateJsonFile } from "./privateJsonFile.ts";
 import { deadlineSignal } from "./httpRetry.ts";
 import {
   IntegrationRefusal,
   forgetAtlassianStatus,
   lastAtlassianStatus,
+  requestAtlassianStatusRefresh,
+  atlassianStatusReceiver,
   rememberAtlassianStatus,
   remoteIntegrationPort,
   type IntegrationStatus,
@@ -191,16 +194,36 @@ export function getJiraCredsIfAvailable(): JiraApiConfig | null {
   };
 }
 
-/** Background-workflow readiness predicate, the Jira analog of isGoogleConfigured(). */
-export function isJiraConfigured(): boolean {
-  if (remoteIntegrationPort()) return false;
-  const settings = readPrivate();
-  return Boolean(
-    settings.enabled &&
-    JIRA_HOST &&
-    settings.atlassianEmail &&
-    settings.atlassianToken,
-  );
+function cachedJiraReadConfig(): JiraConfig | null {
+  if (!remoteIntegrationPort()) return getJiraCredsIfAvailable();
+  const site = JIRA_HOST.toLowerCase()
+    .replace(/^https:\/\//, "")
+    .replace(/\/$/, "");
+  const last = lastAtlassianStatus();
+  return readPrivate().enabled &&
+    /^[a-z0-9][a-z0-9-]{0,62}\.atlassian\.net$/.test(site) &&
+    remoteJiraPort()?.available() &&
+    last.stored &&
+    last.site === site
+    ? { jiraHost: site, gateway: true }
+    : null;
+}
+
+export async function getJiraReadConfig(): Promise<JiraConfig | null> {
+  const cached = cachedJiraReadConfig();
+  const site = JIRA_HOST.toLowerCase()
+    .replace(/^https:\/\//, "")
+    .replace(/\/$/, "");
+  if (
+    cached ||
+    !remoteIntegrationPort() ||
+    !readPrivate().enabled ||
+    !/^[a-z0-9][a-z0-9-]{0,62}\.atlassian\.net$/.test(site) ||
+    !remoteJiraPort()?.available()
+  )
+    return cached;
+  await requestAtlassianStatusRefresh();
+  return cachedJiraReadConfig();
 }
 
 /** The remedy where the gateway signs in with Atlassian on its own page. */
@@ -229,6 +252,7 @@ async function testGatewayJira(
   const checkedAt = Date.now();
   if (!JIRA_HOST) return { ok: false, checkedAt, message: NO_JIRA_HOST };
   let status: IntegrationStatus;
+  const receive = atlassianStatusReceiver();
   try {
     status = await port.status(true);
   } catch (err) {
@@ -241,7 +265,7 @@ async function testGatewayJira(
           : "Jira: the credential gateway is unreachable; try again shortly.",
     };
   }
-  rememberAtlassianStatus(status);
+  receive(status);
   if (!status.connected)
     return {
       ok: false,

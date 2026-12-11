@@ -227,9 +227,11 @@ import type {
  * (Task-1446) adds `git.credential`, 1.5 (Task-1447) adds `git.pushTicket`,
  * 1.6 (Task-1448) adds `github.api`, 1.7 (Task-1566) its `credential:
  * "pat"`, 1.8 (Task-1607) `forgejo.api`, 1.9 (Task-1610) OpenAI-compatible
- * accounts and `compat.save`; every 1.x peer still connects.
+ * accounts and `compat.save`, 1.10 (Task-1399) read-only, site-pinned `jira.api`.
+ * Every 1.x peer still connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.9";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.10";
+export const JIRA_API_MINOR = 10;
 
 const CLIENT_VERSION_RE =
   /^gateway-client\/(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
@@ -284,6 +286,7 @@ export const CLIENT_METHODS = {
   githubApi: "github.api",
   forgejoApi: "forgejo.api",
   compatSave: "compat.save",
+  jiraApi: "jira.api",
   /** Gateway → client. */
   accountsChanged: "accounts.changed",
   loginEvent: "logins.event",
@@ -1274,6 +1277,90 @@ function githubApiQuery(value: unknown): Record<string, string> {
  * `method` and `path` required, and no stream; anything else is
  * `invalid_params`.
  */
+export const JIRA_API_FAILURES = new Set([
+  "jira_not_allowed",
+  "jira_busy",
+  "jira_other_site",
+  "jira_not_connected",
+  "jira_rejected",
+  "jira_vault_unavailable",
+  "jira_http",
+  "result_too_large",
+  "timeout",
+  "cancelled",
+  "failed",
+]);
+
+export function decodeJiraApiRequest(
+  payload: Payload,
+): Parameters<import("./edgeTools.ts").EdgeTools["host"]["jiraApi"]>[0] {
+  const r = record(payload.json);
+  if (
+    !r ||
+    hasOtherStreams(payload) ||
+    Buffer.byteLength(JSON.stringify(r)) > 65536 ||
+    Object.keys(r).some(
+      (k) => !["site", "method", "path", "query", "body"].includes(k),
+    ) ||
+    typeof r.site !== "string" ||
+    !/^[a-z0-9][a-z0-9-]{0,62}\.atlassian\.net$/.test(r.site) ||
+    !["GET", "POST"].includes(String(r.method)) ||
+    typeof r.path !== "string" ||
+    !r.path.startsWith("/rest/api/3/") ||
+    /[?#\\\\]|\/\/|\.\.|%2f/i.test(r.path) ||
+    (r.method !== "POST" && Object.hasOwn(r, "body"))
+  )
+    invalid("Jira API request");
+  if (r.query !== undefined) {
+    const q = record(r.query);
+    if (
+      !q ||
+      Object.values(q).some(
+        (v) =>
+          typeof v !== "string" &&
+          !(
+            Array.isArray(v) &&
+            v.length <= 100 &&
+            v.every((x) => typeof x === "string")
+          ),
+      )
+    )
+      invalid("Jira API request");
+  }
+  return r as unknown as Parameters<
+    import("./edgeTools.ts").EdgeTools["host"]["jiraApi"]
+  >[0];
+}
+
+export function decodeJiraApiAnswer(
+  payload: Payload,
+): Awaited<ReturnType<import("./edgeTools.ts").EdgeTools["host"]["jiraApi"]>> {
+  const r = record(payload.json);
+  if (!r || hasOtherStreams(payload)) throw new Error("Invalid Jira answer");
+  if (
+    r.ok === true &&
+    typeof r.body === "string" &&
+    Buffer.byteLength(r.body) <= 4 * 1024 * 1024 &&
+    Object.keys(r).every((k) => ["ok", "body"].includes(k))
+  )
+    return { ok: true, body: r.body };
+  if (
+    r.ok === false &&
+    typeof r.code === "string" &&
+    Object.keys(r).every((k) => ["ok", "code", "status"].includes(k)) &&
+    (r.status === undefined ||
+      (Number.isInteger(r.status) &&
+        Number(r.status) >= 100 &&
+        Number(r.status) <= 599))
+  )
+    return {
+      ok: false,
+      code: JIRA_API_FAILURES.has(r.code) ? r.code : "failed",
+      ...(typeof r.status === "number" ? { status: r.status } : {}),
+    };
+  throw new Error("Invalid Jira answer");
+}
+
 export function decodeGithubApiRequest(payload: Payload): GithubApiRequest {
   const request = record(payload.json);
   if (

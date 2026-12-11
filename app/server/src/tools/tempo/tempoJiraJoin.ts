@@ -11,7 +11,11 @@ import {
   readJsonCacheFile,
   writeJsonCacheFile,
 } from "../../jiraCacheFile.ts";
-import { jiraGet, jiraPost, type JiraApiConfig } from "../../jiraClient.ts";
+import {
+  jiraGet,
+  jiraPost,
+  type JiraConfig as JiraApiConfig,
+} from "../../jiraClient.ts";
 
 /** Jira's `POST /rest/api/3/issue/bulkfetch` ceiling. */
 const BULK_FETCH_SIZE = 100;

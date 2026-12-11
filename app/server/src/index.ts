@@ -147,7 +147,11 @@ import {
   createTempoOAuthStartUrl,
   handleTempoOAuthCallback,
 } from "./tempoSettings.ts";
-import { getJiraCredsIfAvailable } from "./jiraSettings.ts";
+import { getJiraReadConfig } from "./jiraSettings.ts";
+import {
+  JiraGatewayNotConnected,
+  JiraGatewaySiteMismatch,
+} from "./remoteJira.ts";
 import { jiraIssueUrl, resolveJiraIssueInfos } from "./jiraClient.ts";
 import { resolveGithubLinkedIssues } from "./githubLinkedIssues.ts";
 import {
@@ -834,7 +838,7 @@ async function handleRequest(
           .filter((key) => /^[A-Z][A-Z0-9]+-\d+$/.test(key)),
       ),
     ].slice(0, 20);
-    const config = getJiraCredsIfAvailable();
+    const config = await getJiraReadConfig();
     if (!config || keys.length === 0) {
       res.writeHead(200, corsJsonHeaders(req));
       res.end(
@@ -854,6 +858,16 @@ async function handleRequest(
       res.writeHead(200, corsJsonHeaders(req));
       res.end(JSON.stringify(response));
     } catch (err) {
+      if (
+        err instanceof JiraGatewayNotConnected ||
+        err instanceof JiraGatewaySiteMismatch
+      ) {
+        res.writeHead(200, corsJsonHeaders(req));
+        res.end(
+          JSON.stringify({ issues: [] } satisfies JiraLinkedIssuesResponse),
+        );
+        return;
+      }
       res.writeHead(502, corsJsonHeaders(req));
       res.end(JSON.stringify({ error: errorText(err) }));
     }
@@ -893,7 +907,7 @@ async function handleRequest(
         jiraProjects: list("jiraProjects"),
         repos: list("repos"),
       },
-      getJiraCredsIfAvailable(),
+      await getJiraReadConfig(),
       {
         forRepo: githubConfigForRepo,
         unscoped: githubConfigForUnscopedSearch(),

@@ -59,6 +59,8 @@ import {
   COMPAT_FAILURES,
   GATEWAY_CLIENT_PROTOCOL,
   GITHUB_API_PAT_MINOR,
+  JIRA_API_MINOR,
+  decodeJiraApiAnswer,
   FileAnswerRefusal,
   decodeAccounts,
   decodeClientIdentity,
@@ -99,8 +101,9 @@ import {
   IntegrationRefusal,
   installRemoteIntegrationPort,
   isIntegrationRefusalCode,
-  rememberAtlassianStatus,
+  atlassianStatusReceiver,
 } from "./remoteIntegrations.ts";
+import { installRemoteJiraPort } from "./remoteJira.ts";
 import {
   installRemoteForgejo,
   type RemoteForgejoResult,
@@ -392,7 +395,8 @@ export function startGatewayClientLink(
     opened: WorkerConnection,
   ): Promise<void> => {
     try {
-      rememberAtlassianStatus(
+      const receive = atlassianStatusReceiver();
+      receive(
         decodeIntegrationStatus(
           await opened.request(
             CLIENT_METHODS.integrationStatus,
@@ -694,6 +698,31 @@ export function startGatewayClientLink(
     }
   };
   const forgejo = installRemoteForgejo({ call: forgejoCall });
+  const uninstallJira = installRemoteJiraPort({
+    available: () =>
+      !!connection &&
+      gatewayClientSpeaks(connection.peerVersion, JIRA_API_MINOR),
+    async call(request, signal) {
+      const opened = connection;
+      if (!opened) return { ok: false, code: "gateway_unavailable" };
+      if (!gatewayClientSpeaks(opened.peerVersion, JIRA_API_MINOR))
+        return { ok: false, code: "jira_unsupported" };
+      try {
+        return decodeJiraApiAnswer(
+          await opened.request(
+            CLIENT_METHODS.jiraApi,
+            encodeClientMessage(request),
+            signal,
+          ),
+        );
+      } catch {
+        return {
+          ok: false,
+          code: signal.aborted ? "cancelled" : "gateway_unavailable",
+        };
+      }
+    },
+  });
   const uninstallIntegrations = installRemoteIntegrationPort({
     async set(input) {
       return decodeIntegrationStatus(
@@ -1110,6 +1139,7 @@ export function startGatewayClientLink(
       uninstallLogins();
       uninstallCompat();
       uninstallIntegrations();
+      uninstallJira();
       github.uninstall();
       forgejo.uninstall();
       uninstallTools();

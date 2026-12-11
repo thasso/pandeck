@@ -7,7 +7,7 @@ import {
   jiraGet,
   jiraIssueUrl,
   resolveJiraIssueInfos,
-  type JiraApiConfig,
+  type JiraConfig as JiraApiConfig,
   type JiraIssueInfo,
 } from "../../jiraClient.ts";
 import {

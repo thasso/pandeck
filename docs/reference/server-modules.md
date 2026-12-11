@@ -1949,15 +1949,14 @@ APIs, agent/tool integrations, settings, tasks and persistence.
 - Jira and Tempo are two independent integrations (contract:
   `docs/jira-tempo.md`). `jiraSettings.ts` owns token/Basic auth
   (`settings/jira.json`: `enabled`, `atlassianEmail`, `atlassianToken`;
-  `getJiraToolConfig`, `getJiraCredsIfAvailable`, `testJiraSettings`,
-  `isJiraConfigured`); the Atlassian host is static config (`JIRA_HOST` in
-  `config.ts`), not user-editable. The authenticated
-  `GET /api/jira/issues?keys=…` read projection resolves up to 20 linked Task
-  keys to current summaries and URLs, returning an empty list when Jira is
-  unavailable so the inspector can degrade to key-only rows. `tempoSettings.ts`
-  owns Tempo OAuth state (`settings/tempo.json`: `enabled`, `apiBaseUrl`,
-  access/refresh tokens + OAuth state, cached `authorAccountId`); Tempo OAuth
-  client id/secret are static config
+  `getJiraToolConfig`, `getJiraCredsIfAvailable`, `testJiraSettings`); the
+  Atlassian host is static config (`JIRA_HOST` in `config.ts`), not
+  user-editable. The authenticated `GET /api/jira/issues?keys=…` read projection
+  resolves up to 20 linked Task keys to current summaries and URLs, returning an
+  empty list when Jira is unavailable so the inspector can degrade to key-only
+  rows. `tempoSettings.ts` owns Tempo OAuth state (`settings/tempo.json`:
+  `enabled`, `apiBaseUrl`, access/refresh tokens + OAuth state, cached
+  `authorAccountId`); Tempo OAuth client id/secret are static config
   (`TEMPO_OAUTH_CLIENT_ID`/`TEMPO_OAUTH_CLIENT_SECRET`). `getTempoToolConfig()`
   (async) composes the Tempo bearer with Jira creds for enrichment (`jira` is
   null when Jira is off; Tempo tools degrade to raw issue ids, and

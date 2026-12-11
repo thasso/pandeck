@@ -25,7 +25,50 @@ function payloadOf(result: {
   );
 }
 
+import { installRemoteJiraPort } from "../../remoteJira.ts";
+
 const originalFetch = globalThis.fetch;
+
+test("tempo_list_worklogs enriches through gateway Jira without a site fetch", async () => {
+  setConfig({ jiraHost: "a.atlassian.net", gateway: true });
+  const paths: string[] = [];
+  const uninstall = installRemoteJiraPort({
+    available: () => true,
+    call: async (request) => {
+      paths.push(request.path);
+      return {
+        ok: true,
+        body: JSON.stringify(
+          request.path.endsWith("myself")
+            ? { accountId: "user" }
+            : {
+                id: "10001",
+                key: "OPS-1",
+                fields: { summary: "Gateway issue" },
+              },
+        ),
+      };
+    },
+  });
+  const fetched: string[] = [];
+  globalThis.fetch = vi.fn(async (input) => {
+    fetched.push(String(input));
+    return worklogPage();
+  });
+  try {
+    const result = await tempoListWorklogsTool.execute(
+      { from: "2026-07-13", includeAllAuthors: true } as never,
+      {} as never,
+    );
+    const payload = payloadOf(result);
+    expect(payload.jiraEnrichment).toBe("on");
+    expect(payload.worklogs[0].issue.key).toBe("OPS-1");
+    expect(paths).toContain("/rest/api/3/issue/10001");
+    expect(fetched.every((url) => !url.includes("/rest/api/"))).toBe(true);
+  } finally {
+    uninstall();
+  }
+});
 const mockedGetConfig = vi.mocked(getTempoToolConfig);
 
 function setConfig(jira: TempoToolConfig["jira"]): void {

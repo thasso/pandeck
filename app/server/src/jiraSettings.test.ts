@@ -4,21 +4,65 @@ import { join } from "node:path";
 import { afterEach, test, vi } from "vitest";
 import {
   getJiraCredsIfAvailable,
+  getJiraReadConfig,
   getJiraSettings,
   getJiraToolConfig,
-  isJiraConfigured,
   testJiraSettings,
   updateJiraSettings,
 } from "./jiraSettings.ts";
 import { DATA_DIR } from "./config.ts";
 import {
+  rememberAtlassianStatus,
   IntegrationRefusal,
   installRemoteIntegrationPort,
   type IntegrationStatus,
   type RemoteIntegrationPort,
 } from "./remoteIntegrations.ts";
 
+import { installRemoteJiraPort } from "./remoteJira.ts";
+
 const originalFetch = globalThis.fetch;
+
+test("gateway readiness refreshes a locked vault to stored single-flight and pins the site", async () => {
+  await updateJiraSettings({ enabled: true });
+  const site = getJiraSettings().jiraHost;
+  let finish!: (value: IntegrationStatus) => void;
+  const status = vi.fn(
+    () =>
+      new Promise<IntegrationStatus>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const uninstall = installRemoteIntegrationPort({
+    status,
+    set: async () => ({ connected: false }),
+    clear: async () => {},
+  });
+  const uninstallJira = installRemoteJiraPort({
+    available: () => true,
+    call: async () => ({ ok: true, body: "{}" }),
+  });
+  try {
+    rememberAtlassianStatus({ connected: false, problem: "vault_locked" });
+    const first = getJiraReadConfig();
+    const second = getJiraReadConfig();
+    assert.equal(status.mock.calls.length, 1);
+    finish({ connected: false, kind: "token", site });
+    assert.deepEqual(await first, { jiraHost: site, gateway: true });
+    assert.deepEqual(await second, { jiraHost: site, gateway: true });
+    assert.equal(getJiraCredsIfAvailable(), null);
+    rememberAtlassianStatus({
+      connected: false,
+      kind: "token",
+      site: "other.atlassian.net",
+    });
+    assert.equal(await getJiraReadConfig(), null);
+    assert.equal(status.mock.calls.length, 1);
+  } finally {
+    uninstallJira();
+    uninstall();
+  }
+});
 
 afterEach(async () => {
   globalThis.fetch = originalFetch;
@@ -82,22 +126,19 @@ test("getJiraToolConfig throws when disabled and returns creds when enabled+conf
   assert.equal(config.jiraHost, getJiraSettings().jiraHost);
 });
 
-test("getJiraCredsIfAvailable and isJiraConfigured reflect enable + creds", async () => {
+test("getJiraCredsIfAvailable reflects enable + creds", async () => {
   await updateJiraSettings({
     enabled: false,
     atlassianEmail: "me@example.com",
     atlassianToken: "t",
   });
   assert.equal(getJiraCredsIfAvailable(), null);
-  assert.equal(isJiraConfigured(), false);
 
   await updateJiraSettings({ enabled: true });
   assert.ok(getJiraCredsIfAvailable());
-  assert.equal(isJiraConfigured(), true);
 
   await updateJiraSettings({ clearAtlassianToken: true });
   assert.equal(getJiraCredsIfAvailable(), null);
-  assert.equal(isJiraConfigured(), false);
 });
 
 test("testJiraSettings reports the authenticated user on success and failure otherwise", async () => {
@@ -213,7 +254,6 @@ test("client mode: a token goes to the gateway with the deployment's site; jira.
       /In gateway client mode Jira runs on the gateway\./,
     );
     assert.equal(getJiraCredsIfAvailable(), null);
-    assert.equal(isJiraConfigured(), false);
 
     await updateJiraSettings({ clearAtlassianToken: true });
     assert.equal(port.calls.at(-1)!.method, "clear");

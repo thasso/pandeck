@@ -1,4 +1,4 @@
-import type { JiraApiConfig } from "./jiraClient.ts";
+import type { JiraConfig as JiraApiConfig } from "./jiraClient.ts";
 import {
   buildFieldMap,
   fetchJiraFields,

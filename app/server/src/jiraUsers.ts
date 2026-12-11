@@ -1,4 +1,4 @@
-import { jiraGet, type JiraApiConfig } from "./jiraClient.ts";
+import { jiraGet, type JiraConfig as JiraApiConfig } from "./jiraClient.ts";
 
 /** `GET /rest/api/3/user/bulk` ceiling. */
 const USER_BULK_SIZE = 100;
