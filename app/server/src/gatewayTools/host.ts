@@ -80,6 +80,7 @@ import {
 } from "./twoPhase.ts";
 
 import { createJiraApi } from "./jiraApi.ts";
+import { createKeyedApi } from "./keyedApi.ts";
 
 const DEFAULT_DEADLINE_MS = 30_000;
 const DEFAULT_MAX_RESULT_CHARS = 60_000;
@@ -161,6 +162,11 @@ type McpListedTool = Pick<
 >;
 
 export interface ToolHost {
+  /** `keyed.api` (Task-1609): Context7 and Brave Search, fixed routes. */
+  keyedApi(
+    request: import("./keyedApi.ts").KeyedApiRequest,
+    caller: import("./keyedApi.ts").KeyedApiCaller,
+  ): Promise<import("./keyedApi.ts").KeyedApiAnswer>;
   jiraApi(
     request: import("./jiraApi.ts").JiraApiRequest,
     caller: ToolCaller,
@@ -974,6 +980,7 @@ export function createToolHost(
 
   return {
     jiraApi: createJiraApi(log),
+    keyedApi: createKeyedApi(log),
     list: () =>
       tools.map((tool) => ({
         name: tool.name,
