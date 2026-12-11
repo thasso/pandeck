@@ -3655,6 +3655,8 @@ function Context7Section({
   onTestContext7: () => void;
 }) {
   const context7 = settings.context7;
+  // Client mode (Task-1609): the key lives on the gateway, whose page takes it.
+  const gateway = context7.credentialStore === "gateway";
   const [enabled, setEnabled] = useState(context7.enabled);
   const [apiKey, setApiKey] = useState("");
 
@@ -3664,7 +3666,7 @@ function Context7Section({
 
   const patch = (): Context7SettingsPatch => ({
     enabled,
-    ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+    ...(!gateway && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
   });
 
   const saveAndTest = () => {
@@ -3688,9 +3690,23 @@ function Context7Section({
           Context7
         </a>
         . Get a <span className="font-mono">ctx7sk-…</span> key from the
-        Context7 dashboard. The key is stored server-side in{" "}
-        <span className="font-mono">DATA_DIR/settings/context7.json</span> and
-        is never sent back to the browser.
+        Context7 dashboard.
+        {gateway ? (
+          <>
+            {" "}
+            The key is kept on the credential gateway, which adds it to each
+            request. Enter or change it on the gateway&apos;s page.
+          </>
+        ) : (
+          <>
+            {" "}
+            The key is stored server-side in{" "}
+            <span className="font-mono">
+              DATA_DIR/settings/context7.json
+            </span>{" "}
+            and is never sent back to the browser.
+          </>
+        )}
       </p>
 
       <SettingsCard className="mt-6">
@@ -3700,17 +3716,19 @@ function Context7Section({
           onChange={setEnabled}
         />
 
-        <SecretField
-          label="Context7 API key"
-          configured={context7.apiKeyConfigured}
-          value={apiKey}
-          onChange={setApiKey}
-        />
+        {gateway ? null : (
+          <SecretField
+            label="Context7 API key"
+            configured={context7.apiKeyConfigured}
+            value={apiKey}
+            onChange={setApiKey}
+          />
+        )}
 
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <Button onClick={saveAndTest}>Save and test</Button>
           <Button variant="outline" onClick={onTestContext7}>
-            Test saved key
+            {gateway ? "Test the gateway's key" : "Test saved key"}
           </Button>
         </div>
       </SettingsCard>
@@ -4008,6 +4026,8 @@ function BraveSection({
   onTestBrave: () => void;
 }) {
   const brave = settings.brave;
+  // Client mode (Task-1609): the key lives on the gateway, whose page takes it.
+  const gateway = brave.credentialStore === "gateway";
   const [enabled, setEnabled] = useState(brave.enabled);
   const [apiKey, setApiKey] = useState("");
 
@@ -4017,7 +4037,7 @@ function BraveSection({
 
   const patch = (): BraveSettingsPatch => ({
     enabled,
-    ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+    ...(!gateway && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
   });
 
   const saveAndTest = () => {
@@ -4038,10 +4058,23 @@ function BraveSection({
         >
           Brave Search API
         </a>
-        . The key is stored server-side in{" "}
-        <span className="font-mono">DATA_DIR/settings/brave.json</span> and is
-        never sent back to the browser. The companion{" "}
-        <span className="font-mono">web_fetch</span> tool needs no key.
+        .
+        {gateway ? (
+          <>
+            {" "}
+            The key is kept on the credential gateway, which adds it to each
+            search. Enter or change it on the gateway&apos;s page.
+          </>
+        ) : (
+          <>
+            {" "}
+            The key is stored server-side in{" "}
+            <span className="font-mono">DATA_DIR/settings/brave.json</span> and
+            is never sent back to the browser.
+          </>
+        )}{" "}
+        The companion <span className="font-mono">web_fetch</span> tool needs no
+        key.
       </p>
 
       <SettingsCard className="mt-6">
@@ -4051,17 +4084,19 @@ function BraveSection({
           onChange={setEnabled}
         />
 
-        <SecretField
-          label="Brave Search API key"
-          configured={brave.apiKeyConfigured}
-          value={apiKey}
-          onChange={setApiKey}
-        />
+        {gateway ? null : (
+          <SecretField
+            label="Brave Search API key"
+            configured={brave.apiKeyConfigured}
+            value={apiKey}
+            onChange={setApiKey}
+          />
+        )}
 
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <Button onClick={saveAndTest}>Save and test</Button>
           <Button variant="outline" onClick={onTestBrave}>
-            Test saved key
+            {gateway ? "Test the gateway's key" : "Test saved key"}
           </Button>
         </div>
       </SettingsCard>
