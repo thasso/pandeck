@@ -24,7 +24,8 @@
  * user's Context7 and Brave Search API keys (with the `context7` and
  * `braveSearch` switches, their status, set, check and clear under
  * `/api/integrations/context7` and `/api/integrations/brave`, else 404;
- * Task-1609), clients and MCP tokens (`/api/clients*`, `GatewayWebClients`), the user's
+ * Task-1609), the user's Tempo API token (likewise with the `tempo` switch
+ * under `/api/integrations/tempo`, Task-1608), clients and MCP tokens (`/api/clients*`, `GatewayWebClients`), the user's
  * clients' requests (`GET /api/requests`, `GatewayWebRequests`), machines'
  * enrollment requests (`/api/enrollments/*`, Task-1410: looked up and decided
  * by user code under a per-user and global budget, `enrollmentBudget.ts`) and
@@ -158,6 +159,7 @@ const FORGEJO_PATH = "/api/integrations/forgejo";
 const API_KEY_PATHS = {
   context7: "/api/integrations/context7",
   brave: "/api/integrations/brave",
+  tempo: "/api/integrations/tempo",
 } as const;
 const SLACK_TOKEN_PATH = "/api/integrations/slack/token";
 /** Binds a "Connect Google" start to its browser (Task-1573). */
@@ -714,6 +716,7 @@ export async function startGatewayWeb(
   const apiKeyOffered = {
     context7: config.context7 === true,
     brave: config.braveSearch === true,
+    tempo: config.tempo === true,
   } as const;
   const githubClientId = config.github?.clientId;
   /**
@@ -1095,15 +1098,15 @@ export async function startGatewayWeb(
   };
 
   /**
-   * The user's Context7 or Brave Search API key (Task-1609), only with that
-   * service's switch: `GET` its status, `POST /set` exactly `{key}` (else
+   * The user's Context7 or Brave Search API key (Task-1609) or Tempo API
+   * token (Task-1608), only with that service's switch: `GET` its status, `POST /set` exactly `{key}` (else
    * `bad_request` with no call), `POST /check` (one request to the fixed
    * origin), `POST /clear`. Every answer is rebuilt by the shared decoder,
    * so only its fixed fields leave, never the key; a log line names the
    * service, the operation, the user and a fixed outcome only.
    */
   const apiKey = async (
-    service: "context7" | "brave",
+    service: keyof typeof API_KEY_PATHS,
     method: string,
     path: string,
     body: Buffer,
@@ -1304,7 +1307,7 @@ export async function startGatewayWeb(
           if (!forgejoOffered) return text(res, 404, "not found");
           return await forgejo(method, path, body, userId, res, held);
         }
-        for (const service of ["context7", "brave"] as const) {
+        for (const service of ["context7", "brave", "tempo"] as const) {
           const base = API_KEY_PATHS[service];
           if (path !== base && !path.startsWith(`${base}/`)) continue;
           // Switched off: 404 after the session check, before the body is

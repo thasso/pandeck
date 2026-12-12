@@ -683,10 +683,12 @@ export async function startEdge(
       // read here once; a change needs an edge restart.
       ...(ui?.forgejo ? { forgejoBaseUrl: ui.forgejo.baseUrl } : {}),
       // Task-1609: Context7 and Brave Search by key only with the page's
-      // switches, read here once; a change needs an edge restart.
+      // switches, read here once; a change needs an edge restart. Task-1608:
+      // Tempo likewise, whose key `tempo.api` forwards.
       keyedServices: {
         context7: ui?.context7 === true,
         brave: ui?.braveSearch === true,
+        tempo: ui?.tempo === true,
       },
       // Zero-click enrollment (Task-1410 PR2): a devbox's Google token for
       // Coder's client, admitted by the page's own allow rule, approves its

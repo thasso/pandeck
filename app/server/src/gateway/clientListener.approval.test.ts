@@ -74,6 +74,7 @@ const tools: EdgeTools = {
   host: {
     jiraApi: () => Promise.reject(new Error("unused")),
     keyedApi: () => Promise.reject(new Error("unused")),
+    tempoApi: () => Promise.reject(new Error("unused")),
     list: () => [],
     callForClient: () => Promise.reject(new Error("unused")),
     prepare: () => Promise.reject(new Error("unused")),

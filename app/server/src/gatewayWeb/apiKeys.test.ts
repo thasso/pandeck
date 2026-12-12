@@ -1,6 +1,6 @@
 /**
  * The gateway page's Context7 and Brave Search API key routes (Task-1609
- * AC1, AC2) over a fake `GatewayWebIntegrations`: with a service's switch
+ * AC1, AC2) and Tempo API token routes (Task-1608 AC1) over a fake `GatewayWebIntegrations`: with a service's switch
  * off every route of that service answers 404 after the session check and
  * before the seam is called; with it on, status, set, check and clear call
  * the seam for the session's user and that service only. A mutation needs
@@ -38,7 +38,7 @@ import { startGatewayWeb } from "./server.ts";
 const KEY = "fake-api-key-route-T1609-SENTINEL";
 const ADDED_AT = 1_900_000_000_000;
 const STORED: GatewayUiApiKey = { configured: true, addedAt: ADDED_AT };
-const paths = (service: "context7" | "brave") => {
+const paths = (service: "context7" | "brave" | "tempo") => {
   const base = `/api/integrations/${service}`;
   return {
     status: base,
@@ -225,7 +225,11 @@ const NO_ACCOUNTS: GatewayWebAccounts = {
   endActor: () => {},
 };
 
-async function startUi(options: { context7?: boolean; braveSearch?: boolean }) {
+async function startUi(options: {
+  context7?: boolean;
+  braveSearch?: boolean;
+  tempo?: boolean;
+}) {
   const fake = fakeIntegrations();
   const web = await startGatewayWeb({
     config: {
@@ -244,6 +248,7 @@ async function startUi(options: { context7?: boolean; braveSearch?: boolean }) {
       ...(options.braveSearch !== undefined
         ? { braveSearch: options.braveSearch }
         : {}),
+      ...(options.tempo !== undefined ? { tempo: options.tempo } : {}),
     },
     users: {
       signIn: ({ subject }) => ({
@@ -293,10 +298,13 @@ afterAll(async () => {
 });
 
 test("switches off (absent or false): every route answers 404 and the seam is never called", async () => {
-  for (const options of [{}, { context7: false, braveSearch: false }]) {
+  for (const options of [
+    {},
+    { context7: false, braveSearch: false, tempo: false },
+  ]) {
     const { port, fake } = await startUi(options);
     const session = await signIn(port);
-    for (const service of ["context7", "brave"] as const) {
+    for (const service of ["context7", "brave", "tempo"] as const) {
       const p = paths(service);
       assert.equal(
         (await request(port, p.status, { headers: { cookie: session } }))
@@ -330,11 +338,32 @@ test("one switch on: only that service's routes answer", async () => {
   ]);
 });
 
-for (const service of ["context7", "brave"] as const) {
+test("the tempo switch alone: only Tempo's routes answer", async () => {
+  const { port, fake } = await startUi({ tempo: true });
+  const session = await signIn(port);
+  for (const service of ["context7", "brave"] as const)
+    assert.equal(
+      (await post(port, paths(service).set, session, { key: KEY })).status,
+      404,
+    );
+  assert.equal(
+    (await post(port, paths("tempo").set, session, { key: KEY })).status,
+    200,
+  );
+  assert.deepEqual(fake.calls, [
+    { op: "setApiKey", service: "tempo", userId: "u1", detail: KEY },
+  ]);
+});
+
+for (const service of ["context7", "brave", "tempo"] as const) {
   const p = paths(service);
 
   test(`${service}: status, set, check and clear for the session's user`, async () => {
-    const { port, fake } = await startUi({ context7: true, braveSearch: true });
+    const { port, fake } = await startUi({
+      context7: true,
+      braveSearch: true,
+      tempo: true,
+    });
     const session = await signIn(port);
     const other = await signIn(port, "subject-2");
 

@@ -81,6 +81,7 @@ import {
 
 import { createJiraApi } from "./jiraApi.ts";
 import { createKeyedApi } from "./keyedApi.ts";
+import { createTempoApi } from "./tempoApi.ts";
 
 const DEFAULT_DEADLINE_MS = 30_000;
 const DEFAULT_MAX_RESULT_CHARS = 60_000;
@@ -167,6 +168,11 @@ export interface ToolHost {
     request: import("./keyedApi.ts").KeyedApiRequest,
     caller: import("./keyedApi.ts").KeyedApiCaller,
   ): Promise<import("./keyedApi.ts").KeyedApiAnswer>;
+  /** `tempo.api` (Task-1608): the fixed Tempo origin, allowlisted routes. */
+  tempoApi(
+    request: import("./tempoApi.ts").TempoApiRequest,
+    caller: import("./tempoApi.ts").TempoApiCaller,
+  ): Promise<import("./tempoApi.ts").TempoApiAnswer>;
   jiraApi(
     request: import("./jiraApi.ts").JiraApiRequest,
     caller: ToolCaller,
@@ -981,6 +987,7 @@ export function createToolHost(
   return {
     jiraApi: createJiraApi(log),
     keyedApi: createKeyedApi(log),
+    tempoApi: createTempoApi(log),
     list: () =>
       tools.map((tool) => ({
         name: tool.name,

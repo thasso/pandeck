@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 /**
- * The gateway page's Context7 and Brave Search keys (Task-1609) over mocked
+ * The gateway page's Context7 and Brave Search keys (Task-1609) and Tempo
+ * API token (Task-1608) over mocked
  * props: nothing where the gateway does not offer the service; an add form
  * when no key is stored; a password field emptied as soon as the key is
  * sent and never filled again; a stored key as its date and a fixed text
@@ -189,6 +190,30 @@ test("a refusal shows only its fixed text, naming the service", async () => {
     "Brave Search did not accept this key. Check it and try again.",
   );
   expect(field("brave")?.value ?? "").toBe("");
+});
+
+test("the Tempo card names the token's only destination, its scopes and a refusal naming Tempo (Task-1608)", async () => {
+  const p = props({
+    service: "tempo",
+    set: vi.fn(() =>
+      Promise.reject(new GatewayApiError(422, "integration_rejected")),
+    ),
+  });
+  view(p);
+  expect(document.querySelector('section[aria-label="Tempo"]')).not.toBeNull();
+  expect(text()).toContain(
+    "Your Tempo API token lets Pandeck's Tempo tools read and write your worklogs through this gateway. The gateway sends it to api.tempo.io only.",
+  );
+  expect(text()).toContain(
+    "with the scopes to view and manage worklogs and to view accounts",
+  );
+  await typeAndSubmit(KEY, "Add", "tempo");
+  expect(p.set).toHaveBeenCalledWith(KEY);
+  expect(text()).toContain(
+    "Tempo did not accept this key. Check it and try again.",
+  );
+  expect(field("tempo")?.value ?? "").toBe("");
+  expect(text()).not.toContain(KEY);
 });
 
 test("a vault that does not seal says so", async () => {

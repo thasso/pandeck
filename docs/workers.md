@@ -2066,19 +2066,19 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.11`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.12`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
   its `credential: "pat"`, Task-1566, 1.8 `forgejo.api`, Task-1607, 1.9
   `compat.save` and compatible accounts, Task-1610, 1.10 read-only `jira.api`,
-  Task-1399, 1.11 `keyed.api`, Task-1609, and a peer of any 1.x connects), on
-  the worker protocol's framing: `client.hello`, `accounts.list` and the
-  gateway's `accounts.changed`, `leases.grant`, `leases.client` (the server's
-  own requests, one lease per account and client), `leases.bindSession`,
-  `leases.revoke` and `leases.reconcileWorker`, all on the calling client's
-  leases and its user's accounts only; `accounts.remove`; and the login API
-  below.
+  Task-1399, 1.11 `keyed.api`, Task-1609, 1.12 `tempo.api`, Task-1608, and a
+  peer of any 1.x connects), on the worker protocol's framing: `client.hello`,
+  `accounts.list` and the gateway's `accounts.changed`, `leases.grant`,
+  `leases.client` (the server's own requests, one lease per account and client),
+  `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
+  calling client's leases and its user's accounts only; `accounts.remove`; and
+  the login API below.
 - **OpenAI-compatible accounts** (1.9, Task-1610). `accounts.list` and
   `accounts.changed` carry the user's compatible accounts, with
   `needsLogin: false` and
@@ -4968,6 +4968,71 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   `fetch` body, so tool results are unchanged. `docs/settings.md`, "Context7 and
   Web Search in client mode", has the Settings side.
 
+- **Tempo API forwarding** (`gateway-client/1.12`, Task-1608;
+  `gatewayTools/tempoApi.ts`, decoded in `gateway/clientMethods.ts`). Pandeck's
+  own Tempo calls (its Tempo tools, the approved worklog card, exports and the
+  Settings Test) use `tempo.api {route, id?, query, body?}` through the injected
+  tool host, with the user's sealed `tempo` record (a Tempo API token pasted on
+  the page) from the vault. Tempo's edge switch is the UI config's `tempo`
+  (default off, read once at edge start); off, the listener answers
+  `tempo_not_offered` before the vault, the host or the network, even when a
+  token is stored. `keyed.api` stays closed to Tempo: its decoder admits only
+  `context7` and `brave`.
+
+  The request carries exactly those members: `route` a string, `id` a string,
+  `query` an object of string values, `body` any JSON; at most 1 MiB serialized.
+  Anything else (a `method` or `path` member, a non-string id or query value) is
+  `invalid_params`, past 1 MiB naming the bound. The host's closed allowlist, on
+  the fixed origin `https://api.tempo.io/4` only:
+
+  | Route             | Method and path         | Query keys                               |
+  | ----------------- | ----------------------- | ---------------------------------------- |
+  | `worklogs.list`   | `GET /worklogs`         | `from`, `to`, optional `offset`, `limit` |
+  | `worklogs.search` | `POST /worklogs/search` | optional `offset`, `limit`               |
+  | `worklogs.create` | `POST /worklogs`        | none                                     |
+  | `worklogs.update` | `PUT /worklogs/{id}`    | none                                     |
+  | `accounts.list`   | `GET /accounts`         | optional `offset`, `limit`               |
+
+  Dates are `YYYY-MM-DD`, `offset` and `limit` 1-7 digits, `id` 1-12 digits and
+  only on `worklogs.update`, and the POST and PUT routes need a JSON object
+  body, which no other route takes. Anything else answers `tempo_not_allowed`
+  before the vault is asked. The URL is built on the host from the route, so no
+  caller path reaches it; worklog delete is not on the list.
+
+  The host makes exactly one upstream attempt per call and never repeats it,
+  whatever happens (a 429 or 5xx, a reset, a lost answer): retrying is Pandeck's
+  decision, and a repeated write could book a worklog twice. It sends
+  `Authorization: Bearer`, `Accept: application/json`,
+  `User-Agent: pandeck-gateway` and `Content-Type` only with a body, follows no
+  redirect, and runs a 30 s deadline to the last byte, combined with the
+  client's cancel. Every Tempo status, a 3xx included, is an answer
+  `{ok:true, status, body, retryAfter}`: `body` is Tempo's text, at most 16 MiB
+  as received (past it the read stops), `retryAfter` the `Retry-After` value
+  when it is 1-32 characters of `[0-9A-Za-z ,:]`, else null. The exact
+  serialized answer is measured before it is enqueued and refused past 56 MiB
+  (`TEMPO_API_ANSWER_MAX`, Forgejo's ceiling), because JSON escaping can make a
+  body six times longer. Eight slots per client are held until the answer
+  settles (flushed or discarded); a paused peer is ended at the drain bound.
+  Local failures are fixed codes with no upstream text: `tempo_not_allowed`,
+  `tempo_not_offered`, `tempo_busy`, `key_not_connected` (no record, or one that
+  does not decode), `vault_locked`, `vault_unavailable`, `result_too_large`,
+  `timeout`, `cancelled`, `failed` (a reset or no answer). Log lines
+  `tempo.api: <route|none> <status|code> <ms>ms` hold no token, id, query value
+  or body.
+
+  Rollout: deploy the edge and vault first. Pandeck sends `tempo.api` only to an
+  edge whose handshake names 1.12 (`TEMPO_API_MINOR`, compared numerically).
+
+  Pandeck's side (`remoteTempo.ts`, installed by `gatewayClientLink.ts` for the
+  link's life) holds at most 8 calls in flight and 256 waiting in order, refuses
+  one past the queue, bounds a call at 40 s, passes the caller's cancel on, and
+  refuses a request whose serialized form passes 1 MiB before sending it. It
+  sends exactly one `tempo.api` per call and never repeats one: reads are
+  retried by their caller under `httpRetry.ts`, writes never
+  (`docs/jira-tempo.md` "Client mode: Tempo through the gateway"). To an edge
+  before 1.12, or with the link down, nothing is sent and the call fails with a
+  fixed text ("update the gateway"); there is no local fallback.
+
 - **GitHub API forwarding** (`gateway-client/1.6`, Task-1448;
   `gateway/githubApi.ts`, decoded in `gateway/clientMethods.ts`, Pandeck's side
   in `remoteGithub.ts`).
@@ -5392,7 +5457,9 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
   `false`, the same boolean rule and fixed refusal text with their own name)
   offer Context7 and Brave Search through the gateway ("Context7 and Brave
   Search API keys" below, `keyed.api` above); each is read once at edge start
-  and needs a sealing vault. An optional
+  and needs a sealing vault. An optional top-level `"tempo": true` (Task-1608,
+  likewise) offers Tempo by API token ("Tempo API token" below, `tempo.api`
+  above) and needs a sealing vault of `gateway-vault/1.11` or later. An optional
   `"google": {"clientId": "<Google OAuth client id>", "clientSecret"?: "…", "scopes"?: […]}`
   (Task-1573) turns on "Connect Google" with `clientId` ("Google connection"
   below); without `clientId` nothing Google shows. It is a second, separate
@@ -5860,6 +5927,16 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     fixed text per problem and refusal naming the service. A Check's `rejected`
     stays on the row until the key changes. A `404` status hides the card.
 
+  - **Tempo API token** (Task-1608), only with the UI config's top-level
+    `tempo: true`: the same routes, operations, bounds and card as the keyed
+    services above, under `/api/integrations/tempo`, stored as the sealed
+    `tempo` record `{token, addedAt}`. A set or check probes
+    `GET https://api.tempo.io/4/worklogs?from=2000-01-01&to=2000-01-01&limit=1`
+    with `Authorization: Bearer` (a fixed past day, so the path never changes).
+    The card names api.tempo.io as the token's only destination and asks for the
+    scopes to view and manage worklogs and to view accounts. Log lines are
+    `ui integration tempo: set|check|clear ok|refused (<code>)|failed user=<id>`.
+
   - `GET /api/clients` → `{clients: [{id, label, createdAt, mcpToken}]}`, the
     user's clients that are not revoked, `mcpToken` a boolean.
     `POST /api/clients/code {label}` → `{code, validForSeconds: 900}`;
@@ -5952,12 +6029,13 @@ The vault can run as its own process on another machine (Task-1394, M20), so the
 edge holds no refresh token. Renewal, the token files, the writer lane and the
 login runs then execute in the vault process (`gateway/vaultServer.ts`); the
 edge reaches it through `gateway/remoteVault.ts`, a `VaultPort` over
-**`gateway-vault/1.10`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and
+**`gateway-vault/1.11`** (`gateway/vaultMethods.ts`; any `1.x` peer links, and
 an edge whose vault lacks `integrations.connect` (1.1), Slack (1.2), GitHub
 (1.3) or Google (1.5) gets `unavailable` for it, so upgrade the vault first; for
-a vault without `github-pat` (1.4), `forgejo` (1.6) or `slack-token` (1.10,
-compared numerically, so a 1.9 vault is never asked) the edge sends nothing: a
-get answers `absent`, a put or clear `unavailable`; a vault without
+a vault without `github-pat` (1.4), `forgejo` (1.6), `slack-token` (1.10) or
+`tempo` (1.11, compared numerically, so a 1.9 vault is never asked for
+`slack-token`, a 1.10 one never for `tempo`) the edge sends nothing: a get
+answers `absent`, a put or clear `unavailable`; a vault without
 `openai-compatible` (1.7) is sent no compatible request: a put or clear answers
 `unavailable`, and before the handshake a compatible get answers `unavailable`,
 never `absent`, so a save cannot replace the user's other keys; a vault before
@@ -5988,15 +6066,15 @@ local gateway does.
   under `integration` `atlassian` or, 1.2, `slack` or, 1.3, `github` or, 1.4,
   `github-pat` or, 1.5, `google` or, 1.6, `forgejo`, at most 16 KiB, or, 1.7,
   `openai-compatible`, at most 192 KiB (`MAX_COMPAT_CREDENTIAL`), or, 1.9,
-  `context7` or `brave`, or, 1.10, `slack-token`, at most 16 KiB, put, get and
-  clear only (1.8 was reserved and is unused); an API token, personal access
-  token, pasted Slack token or compatible-keys record stays opaque, an OAuth
-  record answers its access view or `rejected`; a put for `slack`, `github` or
-  `google` is refused, since only a connect writes those records, and a
-  `github-pat`, `forgejo`, `context7`, `brave` or `slack-token` put on a vault
-  that does not seal is `vault_unsealed`), `github.token` (1.3,
-  `{userId, owner, repo}` and nothing else, answering a read installation token,
-  `denied`, `absent`, `rejected`, `locked` or `unavailable`), and
+  `context7` or `brave`, or, 1.10, `slack-token`, or, 1.11, `tempo`, at most 16
+  KiB, put, get and clear only (1.8 was reserved and is unused); an API token,
+  personal access token, pasted Slack token or compatible-keys record stays
+  opaque, an OAuth record answers its access view or `rejected`; a put for
+  `slack`, `github` or `google` is refused, since only a connect writes those
+  records, and a `github-pat`, `forgejo`, `context7`, `brave`, `slack-token` or
+  `tempo` put on a vault that does not seal is `vault_unsealed`), `github.token`
+  (1.3, `{userId, owner, repo}` and nothing else, answering a read installation
+  token, `denied`, `absent`, `rejected`, `locked` or `unavailable`), and
   `integrations.connect` (1.1, `slack` 1.2, `github` 1.3, `google` 1.5:
   `{userId, integration, code, redirectUri, site?, team?, subject?}`, the code
   at most 8,192 characters, the redirect at most 2,048 and an `https:` URL,

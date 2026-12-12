@@ -100,8 +100,11 @@ function admit(request: KeyedApiRequest): Route | undefined {
   return route;
 }
 
-/** The record's key, as the edge wrote it (`{token, addedAt}`). */
-function keyOf(text: string): string | undefined {
+/**
+ * The record's key, as the edge wrote it (`{token, addedAt}`); `tempo.api`
+ * reads its record the same way.
+ */
+export function keyOf(text: string): string | undefined {
   let value: unknown;
   try {
     value = JSON.parse(text);

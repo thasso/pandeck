@@ -1,7 +1,8 @@
 /**
- * The user's Context7 and Brave Search API keys on the edge (Task-1609): the
- * keyed services, a key's shape, and the `context7`/`brave` record the edge
- * writes and decodes (the vault keeps it opaque, token-only and sealed).
+ * The user's Context7 and Brave Search API keys (Task-1609) and Tempo API
+ * token (Task-1608) on the edge: the keyed services, a key's shape, and the
+ * `context7`/`brave`/`tempo` record the edge writes and decodes (the vault
+ * keeps it opaque, token-only and sealed).
  *
  * A key is a header value, so its shape rule is the key's only; nothing here
  * says anything about what a tool may ask with it. Nothing here logs.
@@ -9,7 +10,7 @@
 import type { IntegrationRecord } from "./vaultPort.ts";
 
 /** The keyed services, each one vault record of its own name. */
-export type KeyedService = "context7" | "brave";
+export type KeyedService = "context7" | "brave" | "tempo";
 
 /** Which keyed services the edge offers; read once at edge start. */
 export type KeyedServices = Readonly<Record<KeyedService, boolean>>;
@@ -22,7 +23,7 @@ export function isApiKey(key: unknown): key is string {
   return typeof key === "string" && KEY_RE.test(key);
 }
 
-/** A `context7` or `brave` record, written and read by the edge only. */
+/** A keyed service's record, written and read by the edge only. */
 export interface ApiKeyRecord {
   token: string;
   /** Epoch milliseconds. */

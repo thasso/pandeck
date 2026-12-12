@@ -246,7 +246,8 @@ const PROVIDERS: Record<
 
 /**
  * The token-only integrations (`github-pat` Task-1566, `forgejo` Task-1607,
- * `context7` and `brave` Task-1609, `slack-token` Task-1620): no OAuth
+ * `context7` and `brave` Task-1609, `slack-token` Task-1620, `tempo`
+ * Task-1608): no OAuth
  * record, no refresh, and kept only by a sealing vault.
  */
 const TOKEN_ONLY: ReadonlySet<Integration> = new Set([
@@ -255,11 +256,12 @@ const TOKEN_ONLY: ReadonlySet<Integration> = new Set([
   "context7",
   "brave",
   "slack-token",
+  "tempo",
 ]);
 const isTokenOnly = (
   integration: Integration,
 ): integration is
-  "github-pat" | "forgejo" | "context7" | "brave" | "slack-token" =>
+  "github-pat" | "forgejo" | "context7" | "brave" | "slack-token" | "tempo" =>
   TOKEN_ONLY.has(integration);
 /**
  * A user's OpenAI-compatible keys (Task-1610): no OAuth record, no refresh;

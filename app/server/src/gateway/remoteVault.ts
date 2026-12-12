@@ -1,5 +1,5 @@
 /**
- * The edge's `VaultPort` over `gateway-vault/1.10` (plan Task-1394,
+ * The edge's `VaultPort` over `gateway-vault/1.11` (plan Task-1394,
  * `vaultMethods.ts`): a vault in its own process, dialed over mutual TLS
  * with each side's self-signed certificate pinned. The edge then holds no
  * refresh token. It dials at once and again with backoff whenever the link
@@ -97,6 +97,7 @@ const TOKEN_ONLY_SINCE: Partial<Record<Integration, number>> = {
   context7: 9,
   brave: 9,
   "slack-token": 10,
+  tempo: 11,
 };
 
 const UNAVAILABLE: VaultCredential = {
@@ -586,7 +587,7 @@ export function createRemoteVault(
   /**
    * The linked vault answered a version older than the one that added this
    * token-only record (`github-pat` 1.4, `forgejo` 1.6, `context7` and
-   * `brave` 1.9, `slack-token` 1.10), so it keeps none.
+   * `brave` 1.9, `slack-token` 1.10, `tempo` 1.11), so it keeps none.
    * Without a link (or before its handshake) this is false and the call
    * answers `unavailable` as any other.
    */

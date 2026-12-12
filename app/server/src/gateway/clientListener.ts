@@ -98,6 +98,7 @@ import {
   decodeToolCall,
   decodeJiraApiRequest,
   decodeKeyedApiRequest,
+  decodeTempoApiRequest,
   decodeToolPrepare,
   decodeUploadOpen,
   decodeUploadPut,
@@ -328,11 +329,13 @@ export interface ClientListenerOptions {
    */
   forgejoBaseUrl?: string;
   /**
-   * The edge's `context7` and `braveSearch` switches (Task-1609), read once
-   * at edge start from the page's config: on, the page may store and check
-   * that service's key (`userOperations.ts`) and `keyed.api` forwards to it.
-   * Off (the default), its record is never read, written or used, and
-   * `keyed.api` answers `keyed_not_offered` before any vault read.
+   * The edge's `context7` and `braveSearch` switches (Task-1609) and its
+   * `tempo` switch (Task-1608), read once at edge start from the page's
+   * config: on, the page may store and check that service's key
+   * (`userOperations.ts`) and `keyed.api` (Tempo: `tempo.api`) forwards with
+   * it. Off (the default), its record is never read, written or used, and
+   * the call answers `keyed_not_offered` (`tempo_not_offered`) before any
+   * vault read.
    */
   keyedServices?: KeyedServices;
   /**
@@ -829,6 +832,7 @@ export async function startClientListener(
   const keyedServices: KeyedServices = {
     context7: options.keyedServices?.context7 === true,
     brave: options.keyedServices?.brave === true,
+    tempo: options.keyedServices?.tempo === true,
   };
   const slackUserTokens = options.slackUserTokens === true;
   const userOperations = createUserOperations({
@@ -1153,6 +1157,33 @@ export async function startClientListener(
                   context.onSettled(fn, {
                     ms: deps.fileOutputMs ?? FILE_OUTPUT_MS,
                     reason: "a keyed.api answer did not drain",
+                  }),
+              }
+            : {}),
+        }),
+      );
+    },
+    // Task-1608: as `keyed.api`, the `tempo` switch first, so with it off
+    // nothing reads the vault or reaches the host; the caller may read only
+    // the user's `tempo` record, after the host's allowlist admitted the call.
+    [CLIENT_METHODS.tempoApi]: async (payload, client, signal, context) => {
+      const request = decodeTempoApiRequest(payload);
+      if (!keyedServices.tempo)
+        return encodeClientMessage({ ok: false, code: "tempo_not_offered" });
+      return encodeClientMessage(
+        await toolHost().tempoApi(request, {
+          clientId: client.id,
+          signal,
+          key: (keySignal) =>
+            deps.vault
+              .integrationGet(client.userId, "tempo", { signal: keySignal })
+              .catch(() => ({ ok: false, unavailable: true }) as const),
+          ...(context
+            ? {
+                onSettled: (fn: () => void) =>
+                  context.onSettled(fn, {
+                    ms: deps.fileOutputMs ?? FILE_OUTPUT_MS,
+                    reason: "a tempo.api answer did not drain",
                   }),
               }
             : {}),

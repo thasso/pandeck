@@ -606,6 +606,7 @@
               allow.emails = [ "user@example.invalid" ];
               githubPersonalTokens = true;
               slackUserTokens = true;
+              tempo = true;
               atlassian.site = "example.atlassian.net";
             };
             google = {
@@ -883,6 +884,10 @@
               noGoogleUnits = noGoogle.config.systemd.services;
               # The Slack paste switch off (the default): no `slack` key.
               noSlackPaste = withOwn { ui.slackUserTokens = false; };
+              # Tempo left unset: the default renders `tempo = false`.
+              tempoDefault = withPa {
+                ownGateway = ownSettings // { ui = builtins.removeAttrs ownSettings.ui [ "tempo" ]; };
+              };
               holdsSecret = value:
                 if builtins.isAttrs value then
                   lib.any (name: name == "clientSecret" || holdsSecret value.${name})
@@ -953,12 +958,14 @@
               githubPersonalTokens = true;
               context7 = false;
               braveSearch = false;
+              tempo = true;
               slack = { userTokens = true; };
               atlassian = { site = "example.atlassian.net"; emailFromSignIn = false; };
               google = { clientId = "google-id"; };
             };
             assert !(holdsSecret uiBase);
             assert !((baseOf noSlackPaste.config.systemd.services.pandeck-gateway-edge.serviceConfig.ExecStartPre) ? slack);
+            assert (baseOf tempoDefault.config.systemd.services.pandeck-gateway-edge.serviceConfig.ExecStartPre).tempo == false;
             assert vaultBase == { google = { clientId = "google-id"; }; };
             # Without Google: no vault client file, credential or page section.
             assert !(refusesOwnGateway noGoogle);
@@ -1562,7 +1569,7 @@
             keyFile = if ogGeneratedTls then "${ogUiTlsDir}/key.pem" else og.ui.keyFile;
             oidc = { inherit (og.ui.oidc) issuer clientId; };
             allow = { inherit (og.ui.allow) emails emailDomains claims; };
-            inherit (og.ui) githubPersonalTokens context7 braveSearch;
+            inherit (og.ui) githubPersonalTokens context7 braveSearch tempo;
           } // lib.optionalAttrs og.ui.slackUserTokens {
             slack = { userTokens = true; };
           } // lib.optionalAttrs (og.ui.atlassian != null) {
@@ -2336,6 +2343,11 @@ EOF
                   type = lib.types.bool;
                   default = false;
                   description = "Offer the page's Brave Search API key card and forward clients' web searches with the stored key.";
+                };
+                tempo = lib.mkOption {
+                  type = lib.types.bool;
+                  default = false;
+                  description = "Offer the page's Tempo API token card and forward clients' Tempo requests with the stored token.";
                 };
                 slackUserTokens = lib.mkOption {
                   type = lib.types.bool;

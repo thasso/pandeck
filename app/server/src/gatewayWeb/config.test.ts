@@ -646,8 +646,8 @@ test("githubPersonalTokens: off unless exactly true; any other value refuses wit
   }
 });
 
-for (const key of ["context7", "braveSearch"] as const)
-  test(`${key}: off unless exactly true; any other value refuses without echoing it (Task-1609)`, () => {
+for (const key of ["context7", "braveSearch", "tempo"] as const)
+  test(`${key}: off unless exactly true; any other value refuses without echoing it (Task-1609, Task-1608)`, () => {
     assert.equal(loadGatewayWebConfig(fixture().file)[key], false);
     for (const value of [true, false])
       assert.equal(

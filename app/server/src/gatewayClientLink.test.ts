@@ -327,6 +327,7 @@ test("a write while the gateway runs another for the user: integration_busy reac
     host: {
       jiraApi: () => Promise.reject(new Error("unused")),
       keyedApi: () => Promise.reject(new Error("unused")),
+      tempoApi: () => Promise.reject(new Error("unused")),
       list: () => [],
       callForClient: () => Promise.reject(new Error("unused")),
       prepare: () => Promise.reject(new Error("unused")),
@@ -1575,6 +1576,95 @@ test("keyed.api: sent to a 1.11 edge with free text intact, refused past 1 MiB b
     open.splice(open.indexOf(link), 1);
     // Closing the link (shutdown) uninstalls its port.
     assert.equal(keyedGatewayPort(), undefined);
+  }
+});
+
+test("tempo.api: sent to a 1.12 or later edge as exactly one request with its status answered, refused past 1 MiB before sending; never to a 1.11 edge, whose calls say to update the gateway (Task-1608 AC4)", async () => {
+  const { tempoGatewayCall, tempoGatewayPort } =
+    await import("./remoteTempo.ts");
+  for (const version of [
+    "gateway-client/1.12",
+    "gateway-client/1.13",
+    "gateway-client/1.11",
+    "gateway-client/1.9",
+  ]) {
+    const seen: Array<Record<string, unknown>> = [];
+    let answer: object = {
+      ok: true,
+      status: 200,
+      body: '{"results":[]}',
+      retryAfter: null,
+    };
+    const edge = await stubEdge(
+      {
+        [CLIENT_METHODS.tempoApi]: (payload) => {
+          seen.push(payload.json as Record<string, unknown>);
+          return Promise.resolve(encodeClientMessage(answer));
+        },
+      },
+      version,
+    );
+    const link = linkTo(edge.socketPath);
+    assert.equal(await link.ready, true);
+    // Installed whatever the edge speaks: client mode never falls back.
+    assert.ok(tempoGatewayPort());
+    const list = {
+      route: "worklogs.list" as const,
+      query: {
+        from: "2026-11-01",
+        to: "2026-11-30",
+        offset: "0",
+        limit: "1000",
+      },
+    };
+    const minor = Number(version.split(".")[1]);
+    if (minor >= 12) {
+      assert.deepEqual(await tempoGatewayCall(list), {
+        status: 200,
+        body: '{"results":[]}',
+        retryAfter: null,
+      });
+      assert.deepEqual(seen, [list]);
+      // A 503 to a write is an answer, sent once and not repeated.
+      answer = { ok: true, status: 503, body: "busy", retryAfter: "5" };
+      const create = {
+        route: "worklogs.create" as const,
+        query: {},
+        body: { issueId: 10001, timeSpentSeconds: 3600 },
+      };
+      assert.deepEqual(await tempoGatewayCall(create), {
+        status: 503,
+        body: "busy",
+        retryAfter: "5",
+      });
+      // The edge's busy code is a fixed text, also after exactly one send.
+      answer = { ok: false, code: "tempo_busy" };
+      await assert.rejects(
+        tempoGatewayCall(create),
+        /Too many Tempo requests through the gateway at once; try again\./,
+      );
+      assert.equal(seen.length, 3);
+      const big = {
+        route: "worklogs.create" as const,
+        query: {},
+        body: { description: "a".repeat(1024 * 1024) },
+      };
+      await assert.rejects(
+        tempoGatewayCall(big),
+        /The Tempo request is too large for the gateway \(over 1 MiB\)\./,
+      );
+      assert.equal(seen.length, 3);
+    } else {
+      await assert.rejects(
+        tempoGatewayCall(list),
+        /The gateway does not forward Tempo requests; update the gateway\./,
+      );
+      assert.equal(seen.length, 0);
+    }
+    await link.close();
+    open.splice(open.indexOf(link), 1);
+    // Closing the link (shutdown) uninstalls its port.
+    assert.equal(tempoGatewayPort(), undefined);
   }
 });
 

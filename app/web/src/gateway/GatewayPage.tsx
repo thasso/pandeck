@@ -148,7 +148,7 @@ export interface GatewayPageProps {
   google?: GatewayGoogleProps | undefined;
   /** The signed-in user's Forgejo token (Task-1607). */
   forgejo?: GatewayForgejoProps | undefined;
-  /** The signed-in user's Context7 and Brave Search API keys (Task-1609). */
+  /** The signed-in user's Context7, Brave Search (Task-1609) and Tempo (Task-1608) API keys. */
   apiKeys?: GatewayApiKeyProps[] | undefined;
   /** The signed-in user's clients and MCP tokens (Task-1405). */
   clients?: GatewayClientsProps | undefined;

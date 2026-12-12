@@ -401,8 +401,8 @@ export interface GatewayUiForgejoSetRequest {
 export const GATEWAY_UI_FORGEJO_TOKEN_MAX_CHARS = 300;
 
 /**
- * Why a stored Context7 or Brave Search API key is not used now
- * (Task-1609): the service refused it (`rejected`, only a check finds
+ * Why a stored Context7 or Brave Search API key (Task-1609) or Tempo API
+ * token (Task-1608) is not used now: the service refused it (`rejected`, only a check finds
  * this), or the record does not decode (`reconnect`).
  */
 export const GATEWAY_UI_API_KEY_PROBLEMS = ["rejected", "reconnect"] as const;
@@ -410,8 +410,8 @@ export type GatewayUiApiKeyProblem =
   (typeof GATEWAY_UI_API_KEY_PROBLEMS)[number];
 
 /**
- * `GET /api/integrations/context7` and `/api/integrations/brave` (and the
- * answer to their `set` and `check`), only where the gateway's switch for
+ * `GET /api/integrations/context7`, `/api/integrations/brave` and
+ * `/api/integrations/tempo` (and the answer to their `set` and `check`), only where the gateway's switch for
  * that service is on (404 otherwise): whether the user stored an API key,
  * when it was added (epoch milliseconds) and why it is not used now. Never
  * the key.
@@ -423,7 +423,8 @@ export interface GatewayUiApiKey {
 }
 
 /**
- * `POST /api/integrations/context7/set` or `/brave/set`: exactly the key,
+ * `POST /api/integrations/context7/set`, `/brave/set` or `/tempo/set`:
+ * exactly the key,
  * at most `GATEWAY_UI_API_KEY_MAX_CHARS`; the server checks its shape.
  */
 export interface GatewayUiApiKeySetRequest {

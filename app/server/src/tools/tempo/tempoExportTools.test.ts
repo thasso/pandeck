@@ -12,6 +12,8 @@ const { tempoExportWorklogsTool, tempoExportReportTool } =
   await import("./tempoExportTools.ts");
 const { EXPORTS_DIR } = await import("./tempoExportStore.ts");
 const { setRetrySleepForTests } = await import("../../httpRetry.ts");
+const { installRemoteTempoPort } = await import("../../remoteTempo.ts");
+type TempoGatewayRequest = import("../../remoteTempo.ts").TempoGatewayRequest;
 
 const jira = {
   jiraHost: "example.atlassian.net",
@@ -413,6 +415,70 @@ describe("tempo_export_worklogs", () => {
       ),
     ).rejects.toThrow(/needs the Jira integration/);
     expect(existsSync(EXPORTS_DIR)).toBe(false);
+  });
+});
+
+describe("tempo_export_worklogs in client mode (Task-1608 AC5)", () => {
+  test("reads every window through tempo.api in pages of 1000, retries a busy read under the shared policy, and never fetches", async () => {
+    vi.mocked(getTempoToolConfig).mockResolvedValue({
+      gateway: true,
+      authorAccountId: "",
+      jira: null,
+    });
+    const fetched: string[] = [];
+    globalThis.fetch = vi.fn(async (input: unknown) => {
+      fetched.push(String(input));
+      throw new Error("client mode must not fetch");
+    }) as unknown as typeof fetch;
+    const requests: TempoGatewayRequest[] = [];
+    let busyOnce = true;
+    const uninstall = installRemoteTempoPort({
+      state: () => "ready",
+      async call(request) {
+        requests.push(structuredClone(request));
+        if (busyOnce) {
+          busyOnce = false;
+          return { ok: true, status: 503, body: "busy", retryAfter: "0" };
+        }
+        const { from, to } = request.query as { from: string; to: string };
+        const results = dataset.filter(
+          (w) => w.startDate >= from && w.startDate <= to,
+        );
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify({ results, metadata: {} }),
+          retryAfter: null,
+        };
+      },
+    });
+    try {
+      const payload = payloadOf(
+        await tempoExportWorklogsTool.execute(
+          {
+            from: "2025-01-01",
+            to: "2025-01-31",
+            windowDays: 10,
+            jiraEnrichment: false,
+          },
+          ctx() as never,
+        ),
+      );
+      expect(payload.status).toBe("complete");
+      expect(payload.rowCount).toBe(3);
+      expect(payload.totalSeconds).toBe(1800 + 7200 + 600);
+      // Four windows plus the one repeated busy read.
+      expect(requests).toHaveLength(5);
+      expect(requests[0]).toEqual(requests[1]);
+      expect(
+        requests.every(
+          (r) => r.route === "worklogs.list" && r.query.limit === "1000",
+        ),
+      ).toBe(true);
+      expect(fetched).toEqual([]);
+    } finally {
+      uninstall();
+    }
   });
 });
 

@@ -1,7 +1,7 @@
 /**
  * The vault as its own process (plan Task-1394, ADR-0005): today's
  * `createVault` (renewal, token files, the writer lane, login runs) served to
- * one edge over `gateway-vault/1.10` (`vaultMethods.ts`) on mutual TLS. Each
+ * one edge over `gateway-vault/1.11` (`vaultMethods.ts`) on mutual TLS. Each
  * side trusts exactly the other's self-signed certificate, also checked by
  * fingerprint. A newer edge connection replaces the older one.
  *
@@ -458,8 +458,8 @@ export async function startVaultServer(
       // an Atlassian API token, a GitHub personal access token (1.4), a
       // Forgejo access token (1.6), a user's OpenAI-compatible keys
       // (Task-1610, 1.7), the last under its own bound, a Context7 or
-      // Brave Search API key (Task-1609, 1.9), or a pasted Slack user token
-      // (Task-1620, 1.10).
+      // Brave Search API key (Task-1609, 1.9), a pasted Slack user token
+      // (Task-1620, 1.10), or a Tempo API token (Task-1608, 1.11).
       if (
         integration !== "atlassian" &&
         integration !== "github-pat" &&
@@ -467,7 +467,8 @@ export async function startVaultServer(
         integration !== "openai-compatible" &&
         integration !== "context7" &&
         integration !== "brave" &&
-        integration !== "slack-token"
+        integration !== "slack-token" &&
+        integration !== "tempo"
       )
         throw invalid("integration");
       const bound =
@@ -506,7 +507,8 @@ export async function startVaultServer(
         integration === "context7" ||
         integration === "brave" ||
         integration === "openai-compatible" ||
-        integration === "slack-token"
+        integration === "slack-token" ||
+        integration === "tempo"
       )
         throw invalid("integration connect");
       if (

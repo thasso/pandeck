@@ -860,6 +860,12 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "Set in the deployment environment.",
   ),
   readonly("tempo.authorAccountId", "tempo", "Worklog author account"),
+  readonly(
+    "tempo.credentialStore",
+    "tempo",
+    "Credential store",
+    "This server, or the credential gateway in client mode.",
+  ),
   setting("github.enabled", "github", "GitHub", BOOLEAN),
   secret(
     "github.token",

@@ -118,6 +118,8 @@ const fetchContext7Key = (_key: string, signal: AbortSignal) =>
   fetchApiKey("context7", signal);
 const fetchBraveKey = (_key: string, signal: AbortSignal) =>
   fetchApiKey("brave", signal);
+const fetchTempoKey = (_key: string, signal: AbortSignal) =>
+  fetchApiKey("tempo", signal);
 
 /** The callback's `?signin=` code; an unknown one reads as `failed`. */
 function signinCode(search: string): GatewayUiSigninCode | undefined {
@@ -265,6 +267,10 @@ export function GatewayApp({
     signedIn ? "brave" : null,
     fetchBraveKey,
   );
+  const { state: tempo, reload: reloadTempo } = useFetchState(
+    signedIn ? "tempo" : null,
+    fetchTempoKey,
+  );
   const { state: clients, reload: reloadClients } = useFetchState(
     signedIn ? "clients" : null,
     fetchClients,
@@ -362,6 +368,7 @@ export function GatewayApp({
         [
           ["context7", context7, reloadContext7],
           ["brave", brave, reloadBrave],
+          ["tempo", tempo, reloadTempo],
         ] as const
       ).map(([service, status, reload]) => ({
         service,
@@ -370,7 +377,7 @@ export function GatewayApp({
         check: () => checkApiKey(service),
         clear: () => clearApiKey(service).finally(reload),
       })),
-    [context7, reloadContext7, brave, reloadBrave],
+    [context7, reloadContext7, brave, reloadBrave, tempo, reloadTempo],
   );
   const removeGoogle = useCallback(async () => {
     await clearGoogle();

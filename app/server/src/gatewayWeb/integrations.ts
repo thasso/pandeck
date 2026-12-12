@@ -194,23 +194,27 @@ export interface GatewayWebIntegrations {
   setForgejo(userId: string, token: string): Promise<GatewayUiForgejo>;
   clearForgejo(userId: string): Promise<void>;
   /**
-   * The user's Context7 or Brave Search API key (Task-1609), only called
+   * The user's Context7, Brave Search (Task-1609) or Tempo (Task-1608) API
+   * key, only called
    * where the switch for `service` is on: whether one is stored, its date
    * and why it is not used now. With `check`, one request to the service's
    * fixed origin with it.
    */
   apiKeyStatus(
-    service: "context7" | "brave",
+    service: "context7" | "brave" | "tempo",
     userId: string,
     options: { check: boolean },
   ): Promise<GatewayUiApiKey>;
   /** Checks the key's shape and validates it with the service, then stores it. */
   setApiKey(
-    service: "context7" | "brave",
+    service: "context7" | "brave" | "tempo",
     userId: string,
     key: string,
   ): Promise<GatewayUiApiKey>;
-  clearApiKey(service: "context7" | "brave", userId: string): Promise<void>;
+  clearApiKey(
+    service: "context7" | "brave" | "tempo",
+    userId: string,
+  ): Promise<void>;
 }
 
 /** Above the parser's own bounds, so it, not this, decides validity. */

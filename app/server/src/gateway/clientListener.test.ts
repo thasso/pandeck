@@ -919,6 +919,7 @@ const NO_SUCH_TOOL = {
 const NO_HOST: EdgeTools["host"] = {
   jiraApi: () => Promise.reject(new Error("unused")),
   keyedApi: () => Promise.reject(new Error("unused")),
+  tempoApi: () => Promise.reject(new Error("unused")),
   list: () => [],
   callForClient: () => Promise.resolve(NO_SUCH_TOOL),
   prepare: () => Promise.resolve(NO_SUCH_TOOL),
@@ -1242,7 +1243,7 @@ async function listenerWith(
   options: {
     atlassianSignIn?: boolean;
     githubPersonalTokens?: boolean;
-    keyedServices?: { context7: boolean; brave: boolean };
+    keyedServices?: { context7: boolean; brave: boolean; tempo: boolean };
     slackUserTokens?: boolean;
   } = {},
   fileOutputMs?: number,
@@ -4793,7 +4794,7 @@ test("a gateway-client 1.6 peer still connects to a 1.10 edge and is served", as
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.11");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.12");
   assert.equal(fake.seen.length, 0);
 });
 
@@ -4837,7 +4838,7 @@ test("keyed.api: a switched-off service answers keyed_not_offered before any vau
     },
   });
   const edge = await listenerWith(vault, tools, undefined, {
-    keyedServices: { context7: false, brave: true },
+    keyedServices: { context7: false, brave: true, tempo: false },
   });
   const connection = await dialClient(edge, await enroll(edge, "u2"));
   const call = async (json: object) =>
@@ -4907,7 +4908,7 @@ test("keyed.api: both switches absent is off; a malformed or oversize request is
   assert.deepEqual(reads, []);
 
   const noHost = await listenerWith(vault, undefined, undefined, {
-    keyedServices: { context7: true, brave: true },
+    keyedServices: { context7: true, brave: true, tempo: false },
   });
   const bare = await dialClient(noHost, await enroll(noHost, "u1"));
   const refused = await bare
@@ -4922,6 +4923,204 @@ test("keyed.api: both switches absent is off; a malformed or oversize request is
     .catch((e: unknown) => e);
   assert.equal(failureOf(refused).code, "tools_unavailable");
   assert.deepEqual(reads, []);
+});
+
+// --- tempo.api and its switch (Task-1608 AC3, AC3b) ------------------------
+
+const TEMPO_LIST = {
+  route: "worklogs.list",
+  query: { from: "2026-11-01", to: "2026-11-30", offset: "0", limit: "1000" },
+};
+
+test("tempo.api: switched off answers tempo_not_offered before any vault read or host call; on, the caller reads only the user's tempo record", async () => {
+  const { vault, reads } = keyedVault();
+  const hosted: unknown[] = [];
+  const keys: string[] = [];
+  const tools = fakeTools(() => Promise.resolve({ ok: true }), {
+    keyedApi: () => Promise.reject(new Error("keyed.api must not run")),
+    tempoApi: async (request, caller) => {
+      hosted.push(request);
+      const outcome = await caller.key(new AbortController().signal);
+      keys.push(outcome.ok ? outcome.credential : "none");
+      return {
+        ok: true,
+        status: 200,
+        body: '{"results":[]}',
+        retryAfter: null,
+      };
+    },
+  });
+  const call = async (
+    connection: Awaited<ReturnType<typeof dialClient>>,
+    json: object,
+  ) =>
+    (
+      await connection.request(
+        CLIENT_METHODS.tempoApi,
+        encodeClientMessage(json),
+      )
+    ).json;
+
+  // Every other keyed switch on, tempo off; then no switches at all.
+  const off = await listenerWith(vault, tools, undefined, {
+    keyedServices: { context7: true, brave: true, tempo: false },
+  });
+  const offClient = await dialClient(off, await enroll(off, "u2"));
+  assert.deepEqual(await call(offClient, TEMPO_LIST), {
+    ok: false,
+    code: "tempo_not_offered",
+  });
+  const none = await listenerWith(vault, tools);
+  const noneClient = await dialClient(none, await enroll(none, "u2"));
+  assert.deepEqual(await call(noneClient, TEMPO_LIST), {
+    ok: false,
+    code: "tempo_not_offered",
+  });
+  assert.deepEqual(reads, [], "the stored tempo record is never read");
+  assert.deepEqual(hosted, []);
+
+  const on = await listenerWith(vault, tools, undefined, {
+    keyedServices: { context7: false, brave: false, tempo: true },
+  });
+  const onClient = await dialClient(on, await enroll(on, "u2"));
+  const update = {
+    route: "worklogs.update",
+    id: "424242",
+    query: {},
+    body: { issueId: 10001, description: "two\nlines" },
+  };
+  assert.deepEqual(await call(onClient, TEMPO_LIST), {
+    ok: true,
+    status: 200,
+    body: '{"results":[]}',
+    retryAfter: null,
+  });
+  assert.deepEqual((await call(onClient, update)) as object, {
+    ok: true,
+    status: 200,
+    body: '{"results":[]}',
+    retryAfter: null,
+  });
+  assert.deepEqual(hosted, [TEMPO_LIST, update], "reaches the host as sent");
+  assert.deepEqual(reads, ["u2 tempo", "u2 tempo"]);
+  assert.equal(keys.length, 2);
+});
+
+test("tempo.api: a request with a method or path member, a non-string id or query value is invalid_params, an oversize one names 1 MiB; keyed.api refuses service tempo; nothing reads the vault", async () => {
+  const { vault, reads } = keyedVault();
+  const hosted: unknown[] = [];
+  const edge = await listenerWith(
+    vault,
+    fakeTools(() => Promise.resolve({ ok: true }), {
+      keyedApi: async (request) => {
+        hosted.push(request);
+        return { ok: true, body: "{}" };
+      },
+      tempoApi: async (request) => {
+        hosted.push(request);
+        return { ok: false, code: "failed" };
+      },
+    }),
+    undefined,
+    { keyedServices: { context7: true, brave: true, tempo: true } },
+  );
+  const connection = await dialClient(edge, await enroll(edge, "u1"));
+  const refused = (method: string, json: object) =>
+    connection
+      .request(method, encodeClientMessage(json))
+      .then(() => assert.fail("answered"))
+      .catch((e: unknown) => failureOf(e));
+  for (const json of [
+    { ...TEMPO_LIST, method: "DELETE" },
+    { ...TEMPO_LIST, path: "/worklogs/1/../accounts" },
+    { ...TEMPO_LIST, id: 1 },
+    { ...TEMPO_LIST, query: { limit: 1000 } },
+    { query: {} },
+  ])
+    assert.equal(
+      (await refused(CLIENT_METHODS.tempoApi, json)).code,
+      "invalid_params",
+    );
+  const oversize = await refused(CLIENT_METHODS.tempoApi, {
+    route: "worklogs.create",
+    query: {},
+    body: { description: "a".repeat(1024 * 1024) },
+  });
+  assert.equal(oversize.code, "invalid_params");
+  assert.match(oversize.text, /1 MiB/);
+  assert.equal(
+    (
+      await refused(CLIENT_METHODS.keyedApi, {
+        service: "tempo",
+        route: "worklogs.list",
+        query: TEMPO_LIST.query,
+      })
+    ).code,
+    "invalid_params",
+  );
+  assert.deepEqual(reads, []);
+  assert.deepEqual(hosted, []);
+
+  const noHost = await listenerWith(vault, undefined, undefined, {
+    keyedServices: { context7: false, brave: false, tempo: true },
+  });
+  const bare = await dialClient(noHost, await enroll(noHost, "u1"));
+  const failure = await bare
+    .request(CLIENT_METHODS.tempoApi, encodeClientMessage(TEMPO_LIST))
+    .catch((e: unknown) => e);
+  assert.equal(failureOf(failure).code, "tools_unavailable");
+  assert.deepEqual(reads, []);
+});
+
+test("tempo.api holds answer ownership until a paused peer hits the drain bound, then the peer is ended", async () => {
+  let held = 0;
+  let releases = 0;
+  const body = JSON.stringify({ blob: "a".repeat(4 * 1024 * 1024 - 20) });
+  const edge = await listenerWith(
+    stubVault(),
+    fakeTools(async () => ({ ok: true }), {
+      tempoApi: async (_request, caller) => {
+        held++;
+        caller.onSettled!(() => {
+          held--;
+          releases++;
+        });
+        return { ok: true, status: 200, body, retryAfter: null };
+      },
+    }),
+    undefined,
+    { keyedServices: { context7: false, brave: false, tempo: true } },
+    500,
+  );
+  const a = await enroll(edge, "u1");
+  const socket = tls.connect({
+    host: "127.0.0.1",
+    port: edge.clients!.clientPort,
+    ca: edge.clients!.caPem,
+    key: a.key,
+    cert: a.cert,
+  });
+  await new Promise<void>((resolve, reject) => {
+    socket.once("secureConnect", resolve);
+    socket.once("error", reject);
+  });
+  const stalled = new WorkerConnection(socketEndpoint(socket), {
+    handshake: { role: "worker", workerId: "tempo-stalled" },
+    protocol: GATEWAY_CLIENT_PROTOCOL,
+  });
+  open.push({ close: () => stalled.end("test done") });
+  await stalled.request(CLIENT_METHODS.hello, encodeClientMessage({}));
+  socket.pause();
+  const pending = stalled
+    .request(CLIENT_METHODS.tempoApi, encodeClientMessage(TEMPO_LIST))
+    .catch(() => "ended");
+  await waitFor(() => held === 1);
+  assert.equal(releases, 0, "the answer owns its slot while it cannot drain");
+  await waitFor(() => releases === 1, 10000);
+  assert.equal(held, 0);
+  socket.resume();
+  await waitFor(() => stalled.isEnded);
+  assert.equal(await pending, "ended");
 });
 
 // --- the githubPersonalTokens switch (Task-1566 M2, V3f, V4) ----------------

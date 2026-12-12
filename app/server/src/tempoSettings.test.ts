@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, test, vi } from "vitest";
 
 // Inject Tempo OAuth client creds (config.ts computes these at import from env/app.json,
 // neither of which is set in the temp test CWD). Everything else stays real, incl. the
@@ -28,6 +28,11 @@ import {
   rememberAtlassianStatus,
 } from "./remoteIntegrations.ts";
 import { installRemoteJiraPort } from "./remoteJira.ts";
+import {
+  installRemoteTempoPort,
+  type TempoGatewayAnswer,
+  type TempoGatewayRequest,
+} from "./remoteTempo.ts";
 
 const TEMPO_FILE = join(DATA_DIR, "settings", "tempo.json");
 const originalFetch = globalThis.fetch;
@@ -168,6 +173,7 @@ test("getTempoToolConfig refreshes an expired access token via the refresh token
   globalThis.fetch = tokenCall as unknown as typeof fetch;
 
   const config = await getTempoToolConfig();
+  assert.ok("accessToken" in config);
   assert.equal(config.accessToken, "fresh");
   assert.ok(tokenCall.mock.calls.length >= 1);
   // rotated refresh token persisted
@@ -302,4 +308,214 @@ test("a refresh that finishes after a disconnect does not reconnect", async () =
   release();
   await pending;
   assert.equal(getTempoSettings().refreshTokenConfigured, false);
+});
+
+describe("client mode (Task-1608 AC4/AC6)", () => {
+  const STORED = {
+    enabled: true,
+    apiBaseUrl: "https://api.tempo.io/4",
+    accessToken: "at-local",
+    refreshToken: "rt-local",
+    // Expired: server mode would refresh it at once.
+    accessTokenExpiresAt: Date.now() - 1000,
+  };
+  let requests: TempoGatewayRequest[] = [];
+  let uninstall = () => {};
+  let fetched: string[] = [];
+  /** Installs a `tempo.api` port answering `answer`, and a fetch that records. */
+  function clientMode(
+    answer: TempoGatewayAnswer = {
+      ok: true,
+      status: 200,
+      body: JSON.stringify({ results: [], metadata: {} }),
+      retryAfter: null,
+    },
+    state: "ready" | "tempo_unsupported" = "ready",
+  ): void {
+    requests = [];
+    fetched = [];
+    uninstall = installRemoteTempoPort({
+      state: () => state,
+      async call(request) {
+        requests.push(request);
+        return answer;
+      },
+    });
+    globalThis.fetch = vi.fn(async (input: unknown) => {
+      fetched.push(String(input));
+      throw new Error("client mode must not fetch");
+    }) as unknown as typeof fetch;
+  }
+  const stored = () =>
+    JSON.parse(readFileSync(TEMPO_FILE, "utf8")) as Record<string, unknown>;
+  afterEach(() => {
+    uninstall();
+    uninstall = () => {};
+  });
+
+  test("a tool call is exactly one tempo.api request: no local token read, no OAuth refresh, no fetch", async () => {
+    writeTempoFile(STORED);
+    clientMode();
+    const config = await getTempoToolConfig();
+    assert.deepEqual(config, {
+      gateway: true,
+      authorAccountId: "",
+      jira: null,
+    });
+    const { tempoListWorklogsTool } =
+      await import("./tools/tempo/tempoTools.ts");
+    await tempoListWorklogsTool.execute(
+      {
+        from: "2026-11-02",
+        includeAllAuthors: true,
+        jiraEnrichment: false,
+      } as never,
+      {} as never,
+    );
+    assert.deepEqual(requests, [
+      {
+        route: "worklogs.list",
+        query: {
+          offset: "0",
+          limit: "100",
+          from: "2026-11-02",
+          to: "2026-11-02",
+        },
+      },
+    ]);
+    assert.deepEqual(fetched, []);
+    // The local grant is left exactly as it was: never refreshed or rewritten.
+    assert.equal(stored().accessToken, STORED.accessToken);
+    assert.equal(stored().refreshToken, STORED.refreshToken);
+    assert.equal(stored().accessTokenExpiresAt, STORED.accessTokenExpiresAt);
+  });
+
+  test("disabled stays disabled, and a stored non-default API base is refused with a fixed text before any request", async () => {
+    writeTempoFile({ ...STORED, enabled: false });
+    clientMode();
+    await assert.rejects(getTempoToolConfig(), /Tempo tools are disabled/);
+    writeTempoFile({ ...STORED, apiBaseUrl: "https://tempo.elsewhere.test/4" });
+    await assert.rejects(
+      getTempoToolConfig(),
+      /^Error: In client mode Tempo is reached only at https:\/\/api\.tempo\.io\/4 through the gateway; set the Tempo API base URL back to it\.$/,
+    );
+    const status = await testTempoSettings();
+    assert.equal(status.ok, false);
+    assert.equal(
+      status.message,
+      "In client mode Tempo is reached only at https://api.tempo.io/4 through the gateway; set the Tempo API base URL back to it.",
+    );
+    assert.deepEqual(requests, []);
+    assert.deepEqual(fetched, []);
+  });
+
+  test("OAuth start and callback refuse with a fixed text, build no authorize URL and write nothing", async () => {
+    writeTempoFile(STORED);
+    clientMode();
+    const before = readFileSync(TEMPO_FILE, "utf8");
+    const text =
+      "In client mode Tempo uses the API token on the gateway's page; this server does not connect Tempo by OAuth.";
+    assert.throws(
+      () => createTempoOAuthStartUrl("https://pa.example.net"),
+      (err: Error) => err.message === text,
+    );
+    assert.deepEqual(
+      await handleTempoOAuthCallback(
+        new URLSearchParams({ code: "c", state: "s" }),
+      ),
+      { ok: false, message: text },
+    );
+    assert.equal(readFileSync(TEMPO_FILE, "utf8"), before);
+    assert.deepEqual(fetched, []);
+  });
+
+  test("a patch may not move the API base; enable and clearTokens stay local and send nothing", () => {
+    writeTempoFile(STORED);
+    clientMode();
+    const before = readFileSync(TEMPO_FILE, "utf8");
+    assert.throws(
+      () =>
+        updateTempoSettings({ apiBaseUrl: "https://tempo.elsewhere.test/4" }),
+      (err: Error) =>
+        err.message ===
+        "In client mode Tempo is reached only at https://api.tempo.io/4 through the gateway; its API base URL cannot be changed.",
+    );
+    assert.equal(readFileSync(TEMPO_FILE, "utf8"), before);
+    assert.equal(
+      updateTempoSettings({ apiBaseUrl: "https://api.tempo.io/4" }).apiBaseUrl,
+      "https://api.tempo.io/4",
+    );
+    assert.equal(updateTempoSettings({ enabled: false }).enabled, false);
+    const cleared = updateTempoSettings({ clearTokens: true });
+    assert.equal(cleared.refreshTokenConfigured, false);
+    assert.equal(stored().accessToken, "");
+    assert.deepEqual(requests, []);
+    assert.deepEqual(fetched, []);
+  });
+
+  test("the public settings say where the credential is", () => {
+    writeTempoFile(STORED);
+    assert.equal(getTempoSettings().credentialStore, "local");
+    clientMode();
+    assert.equal(getTempoSettings().credentialStore, "gateway");
+  });
+
+  test("Test is one worklogs.list call through the gateway with fixed texts; an old edge is sent nothing", async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const cases: Array<[TempoGatewayAnswer, boolean, string]> = [
+      [
+        { ok: true, status: 200, body: "{}", retryAfter: null },
+        true,
+        "The gateway's Tempo API token works.",
+      ],
+      [
+        { ok: true, status: 401, body: "unauthorized", retryAfter: null },
+        false,
+        "Tempo rejected the gateway's API token; enter a new one on the gateway's page.",
+      ],
+      [
+        {
+          ok: true,
+          status: 403,
+          body: '{"message":"scope"}',
+          retryAfter: null,
+        },
+        false,
+        'Tempo API returned HTTP 403: {"message":"scope"}',
+      ],
+      [
+        { ok: false, code: "key_not_connected" },
+        false,
+        "Tempo is not connected at the gateway; add your Tempo API token on the gateway's page.",
+      ],
+      [
+        { ok: false, code: "tempo_busy" },
+        false,
+        "Too many Tempo requests through the gateway at once; try again.",
+      ],
+    ];
+    for (const [answer, ok, message] of cases) {
+      writeTempoFile(STORED);
+      clientMode(answer);
+      const status = await testTempoSettings();
+      assert.equal(status.ok, ok, message);
+      assert.equal(status.message, message);
+      assert.deepEqual(requests, [
+        {
+          route: "worklogs.list",
+          query: { from: today, to: today, limit: "1" },
+        },
+      ]);
+      assert.deepEqual(fetched, []);
+      uninstall();
+    }
+    clientMode(undefined, "tempo_unsupported");
+    const old = await testTempoSettings();
+    assert.equal(old.ok, false);
+    assert.equal(
+      old.message,
+      "The gateway does not forward Tempo requests; update the gateway.",
+    );
+    assert.deepEqual(requests, []);
+  });
 });

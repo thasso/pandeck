@@ -336,7 +336,8 @@ export type ForgejoStatus = { baseUrl: string } & (
 );
 
 /**
- * The user's Context7 or Brave Search API key (Task-1609): whether one is
+ * The user's Context7, Brave Search (Task-1609) or Tempo (Task-1608) API
+ * key: whether one is
  * stored and when it was added, and why it is not used now: `reconnect` when
  * the record does not decode, `rejected` when a check found the service
  * refusing it. Never the key.
@@ -412,8 +413,8 @@ interface UserOperationsDeps {
   /** Test seam: where `GET /api/v1/user` connects for the instance. */
   forgejoEndpoint?: TokenEndpoint | undefined;
   /**
-   * The edge's `context7` and `braveSearch` switches (Task-1609), read once
-   * at edge start; absent, both are off. Off, that service's key operations
+   * The edge's `context7`, `braveSearch` (Task-1609) and `tempo`
+   * (Task-1608) switches, read once at edge start; absent, each is off. Off, that service's key operations
    * are refused `integration_not_configured` and its record is not read.
    */
   keyedServices?: KeyedServices | undefined;
@@ -603,7 +604,8 @@ export interface UserOperations {
   ): Promise<Extract<ForgejoStatus, { configured: true }>>;
   clearForgejoToken(userId: string): Promise<void>;
   /**
-   * The user's Context7 or Brave Search API key (Task-1609), only where the
+   * The user's Context7, Brave Search (Task-1609) or Tempo (Task-1608) API
+   * key, only where the
    * edge's switch for `service` is on: the record as stored, `reconnect` when
    * it does not decode. With `check`, one request to the service's fixed
    * origin adds `rejected` (401/403). A locked or unavailable read is a
@@ -765,6 +767,7 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     forgejo: new Set(),
     context7: new Set(),
     brave: new Set(),
+    tempo: new Set(),
   };
   const alone = async <T>(
     integration: OAuthIntegration | "forgejo" | KeyedService,

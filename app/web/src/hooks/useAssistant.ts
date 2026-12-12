@@ -315,6 +315,7 @@ const defaultSettings: AppSettings = {
     oauthClientConfigured: false,
     refreshTokenConfigured: false,
     authorAccountId: "",
+    credentialStore: "local",
   },
   google: {
     enabled: false,
