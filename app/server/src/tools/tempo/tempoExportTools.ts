@@ -55,7 +55,7 @@ import {
   rowsToCsv,
 } from "./tempoReportRows.ts";
 import { tableToCsv } from "../../csv.ts";
-import { fetchAllWorklogs } from "./tempoWorklogFetch.ts";
+import { fetchAllWorklogs, tempoAuthOf } from "./tempoWorklogFetch.ts";
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DEFAULT_WINDOW_DAYS = 7;
@@ -200,8 +200,7 @@ export const tempoExportWorklogsTool = defineAgentTool<ExportParams>({
       let worklogs;
       try {
         worklogs = await fetchAllWorklogs({
-          apiBaseUrl: config.apiBaseUrl,
-          accessToken: config.accessToken,
+          ...tempoAuthOf(config),
           from: window.from,
           to: window.to,
           ...(ctx.signal ? { signal: ctx.signal } : {}),

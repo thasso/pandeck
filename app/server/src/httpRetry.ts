@@ -78,6 +78,57 @@ export function retryDelayMs(
 }
 
 /**
+ * One attempt's outcome for {@link retrying}: `value` is what the caller
+ * gets back, `status` (when set) is judged by the retry policy, `retryAfter`
+ * is the upstream's `Retry-After`, and `discard` runs before the wait.
+ */
+export interface RetryAttempt<T> {
+  value: T;
+  status?: number;
+  retryAfter?: string | null;
+  discard?: () => Promise<void>;
+}
+
+/**
+ * The retry policy every integration HTTP path shares, whatever sends the
+ * request: a 429/502/503/504 status or a thrown error (transient, like a
+ * network failure) is tried again up to `attempts`, after `Retry-After` or
+ * backoff, with `onRetry` before each wait; anything else returns at once.
+ * The final value (or the last thrown error) is passed on unchanged.
+ */
+export async function retrying<T>(
+  send: () => Promise<RetryAttempt<T>>,
+  options: FetchRetryOptions = {},
+): Promise<T> {
+  const attempts = Math.max(1, options.attempts ?? DEFAULT_ATTEMPTS);
+  let lastError: Error | undefined;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    if (options.signal?.aborted) throw abortError();
+    let result: RetryAttempt<T> | undefined;
+    try {
+      result = await send();
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      lastError = error instanceof Error ? error : new Error(String(error));
+    }
+    if (
+      result &&
+      (result.status === undefined || !isRetryableStatus(result.status))
+    )
+      return result.value;
+    if (attempt === attempts) {
+      if (result) return result.value;
+      throw lastError ?? new Error("fetchWithRetry exhausted attempts.");
+    }
+    const delayMs = retryDelayMs(attempt, result?.retryAfter ?? null);
+    options.onRetry?.({ attempt, delayMs, status: result?.status ?? 0 });
+    if (result?.discard) await result.discard();
+    await sleepImpl(delayMs, options.signal);
+  }
+  throw lastError ?? new Error("fetchWithRetry exhausted attempts.");
+}
+
+/**
  * `fetch` that retries rate-limit and transient upstream failures. A network
  * error counts as transient too. The final failed response (or the last
  * network error) is returned/thrown unchanged so callers keep their own
@@ -88,34 +139,18 @@ export async function fetchWithRetry(
   init: RequestInit,
   options: FetchRetryOptions = {},
 ): Promise<Response> {
-  const attempts = Math.max(1, options.attempts ?? DEFAULT_ATTEMPTS);
-  let lastError: Error | undefined;
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    if (options.signal?.aborted) throw abortError();
-    let response: Response | undefined;
-    try {
-      response = await fetch(url, {
-        ...init,
-        ...(options.signal ? { signal: options.signal } : {}),
-      });
-    } catch (error) {
-      if (options.signal?.aborted) throw error;
-      lastError = error instanceof Error ? error : new Error(String(error));
-    }
-    if (response && !isRetryableStatus(response.status)) return response;
-    if (attempt === attempts) {
-      if (response) return response;
-      throw lastError ?? new Error("fetchWithRetry exhausted attempts.");
-    }
-    const delayMs = retryDelayMs(
-      attempt,
-      response?.headers.get("retry-after") ?? null,
-    );
-    options.onRetry?.({ attempt, delayMs, status: response?.status ?? 0 });
-    if (response) await discardRetryBody(response, options);
-    await sleepImpl(delayMs, options.signal);
-  }
-  throw lastError ?? new Error("fetchWithRetry exhausted attempts.");
+  return retrying(async () => {
+    const response = await fetch(url, {
+      ...init,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    return {
+      value: response,
+      status: response.status,
+      retryAfter: response.headers.get("retry-after"),
+      discard: () => discardRetryBody(response, options),
+    };
+  }, options);
 }
 
 /**

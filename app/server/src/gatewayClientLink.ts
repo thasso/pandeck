@@ -62,8 +62,11 @@ import {
   JIRA_API_MINOR,
   KEYED_API_MAX_REQUEST_BYTES,
   KEYED_API_MINOR,
+  TEMPO_API_MAX_REQUEST_BYTES,
+  TEMPO_API_MINOR,
   decodeJiraApiAnswer,
   decodeKeyedApiAnswer,
+  decodeTempoApiAnswer,
   FileAnswerRefusal,
   decodeAccounts,
   decodeClientIdentity,
@@ -108,6 +111,7 @@ import {
 } from "./remoteIntegrations.ts";
 import { installRemoteJiraPort } from "./remoteJira.ts";
 import { installRemoteKeyedApiPort } from "./remoteKeyedApi.ts";
+import { installRemoteTempoPort } from "./remoteTempo.ts";
 import {
   installRemoteForgejo,
   type RemoteForgejoResult,
@@ -764,6 +768,43 @@ export function startGatewayClientLink(
       }
     },
   });
+  // Tempo (Task-1608): installed whatever the edge speaks, so client mode
+  // never uses a local token or OAuth; an edge before 1.12 is sent nothing.
+  // One request per call: the caller owns read retries, writes have none.
+  const uninstallTempo = installRemoteTempoPort({
+    state: () =>
+      !connection
+        ? "gateway_unavailable"
+        : gatewayClientSpeaks(connection.peerVersion, TEMPO_API_MINOR)
+          ? "ready"
+          : "tempo_unsupported",
+    async call(request, signal) {
+      const opened = connection;
+      if (!opened) return { ok: false, code: "gateway_unavailable" };
+      if (!gatewayClientSpeaks(opened.peerVersion, TEMPO_API_MINOR))
+        return { ok: false, code: "tempo_unsupported" };
+      // The edge's own measure of its 1 MiB bound (`decodeTempoApiRequest`).
+      if (
+        Buffer.byteLength(JSON.stringify(request)) > TEMPO_API_MAX_REQUEST_BYTES
+      )
+        return { ok: false, code: "request_too_large" };
+      try {
+        return decodeTempoApiAnswer(
+          await opened.request(
+            CLIENT_METHODS.tempoApi,
+            encodeClientMessage(request),
+            signal,
+          ),
+        );
+      } catch (err) {
+        if (signal.aborted) return { ok: false, code: "cancelled" };
+        if (err instanceof WorkerRequestError)
+          return { ok: false, code: err.code };
+        log(`${CLIENT_METHODS.tempoApi}: ${failure(err)}`);
+        return { ok: false, code: "gateway_unavailable" };
+      }
+    },
+  });
   const uninstallIntegrations = installRemoteIntegrationPort({
     async set(input) {
       return decodeIntegrationStatus(
@@ -1182,6 +1223,7 @@ export function startGatewayClientLink(
       uninstallIntegrations();
       uninstallJira();
       uninstallKeyed();
+      uninstallTempo();
       github.uninstall();
       forgejo.uninstall();
       uninstallTools();

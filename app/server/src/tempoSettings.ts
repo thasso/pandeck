@@ -20,6 +20,11 @@ import { errorText } from "./errors.ts";
 import { createPrivateJsonFile } from "./privateJsonFile.ts";
 import { deadlineSignal } from "./httpRetry.ts";
 import { sameOrigin } from "./urlOrigin.ts";
+import {
+  TEMPO_GATEWAY_REJECTED_TEXT,
+  tempoGatewayCall,
+  tempoGatewayPort,
+} from "./remoteTempo.ts";
 
 const TEMPO_SETTINGS_PATH = join(DATA_DIR, "settings", "tempo.json");
 const TEMPO_OAUTH_CALLBACK_PATH = "/api/tempo/oauth/callback";
@@ -61,17 +66,38 @@ interface TempoSettingsFile {
 type StoredTempoSettings = Required<TempoSettingsFile>;
 
 /**
- * Composed Tempo tool config: the Tempo OAuth bearer + API base + author id, plus the
- * Jira credentials (from the Jira integration) used for worklog issue enrichment. `jira`
- * is null when the Jira integration is disabled/unconfigured so tools can degrade.
+ * How a Tempo call authenticates: this server's OAuth bearer at its API base, or,
+ * in client mode (Task-1608), the gateway, which adds its own API token and calls
+ * only `https://api.tempo.io/4`.
  */
-export interface TempoToolConfig {
-  apiBaseUrl: string;
-  accessToken: string;
+export type TempoAuth =
+  { apiBaseUrl: string; accessToken: string } | { gateway: true };
+
+/**
+ * Composed Tempo tool config: the Tempo auth + author id, plus the Jira credentials
+ * (from the Jira integration) used for worklog issue enrichment. `jira` is null when
+ * the Jira integration is disabled/unconfigured so tools can degrade.
+ */
+export type TempoToolConfig = TempoAuth & {
   authorAccountId: string;
   jira: JiraApiConfig | null;
-}
+};
 
+/*
+ * Client mode (Task-1608, `remoteTempo.ts` installed): the Tempo API token lives
+ * on the gateway's page. Tools, the approved worklog card, exports and the Test go
+ * through `tempo.api`; this server reads no stored access or refresh token, never
+ * refreshes or starts OAuth, and refuses any API base but the default. Enable and
+ * clearTokens stay local; the local file's tokens stay where they are.
+ */
+
+/** The fixed refusal of OAuth in client mode. */
+const GATEWAY_OAUTH_TEXT =
+  "In client mode Tempo uses the API token on the gateway's page; this server does not connect Tempo by OAuth.";
+/** The fixed refusal of a non-default API base in client mode. */
+const GATEWAY_BASE_URL_TEXT = `In client mode Tempo is reached only at ${DEFAULT_API_BASE_URL} through the gateway; set the Tempo API base URL back to it.`;
+/** The fixed refusal of a patch moving the API base in client mode. */
+const GATEWAY_BASE_URL_PATCH_TEXT = `In client mode Tempo is reached only at ${DEFAULT_API_BASE_URL} through the gateway; its API base URL cannot be changed.`;
 /** Fields that only existed in the obsolete combined Jira+Tempo `tempo.json`. */
 const LEGACY_COMBINED_KEYS = [
   "tempoToken",
@@ -181,6 +207,7 @@ function publicSettings(
     oauthClientConfigured: tempoOAuthClient().configured,
     refreshTokenConfigured: Boolean(settings.refreshToken),
     authorAccountId: settings.authorAccountId || "",
+    credentialStore: tempoGatewayPort() ? "gateway" : "local",
   };
 }
 
@@ -197,6 +224,12 @@ export function updateTempoSettings(
     patch.apiBaseUrl ?? current.apiBaseUrl,
     DEFAULT_API_BASE_URL,
   );
+  if (
+    tempoGatewayPort() &&
+    patch.apiBaseUrl !== undefined &&
+    apiBaseUrl !== DEFAULT_API_BASE_URL
+  )
+    throw new Error(GATEWAY_BASE_URL_PATCH_TEXT);
   // The connection stays with the API origin it was made for (urlOrigin.ts):
   // moving the API elsewhere disconnects Tempo.
   const clearTokens =
@@ -229,6 +262,15 @@ export async function getTempoToolConfig(): Promise<TempoToolConfig> {
     throw new Error(
       "Tempo tools are disabled. Enable them in Settings → Tempo.",
     );
+  if (tempoGatewayPort()) {
+    if (settings.apiBaseUrl !== DEFAULT_API_BASE_URL)
+      throw new Error(GATEWAY_BASE_URL_TEXT);
+    return {
+      gateway: true,
+      authorAccountId: settings.authorAccountId,
+      jira: await getJiraReadConfig(),
+    };
+  }
   if (!settings.accessToken && !settings.refreshToken) {
     throw new Error(
       "Tempo is not authorized yet. Connect Tempo from Settings → Tempo.",
@@ -292,6 +334,7 @@ async function ensureTempoAccessToken(
 }
 
 export function createTempoOAuthStartUrl(publicBaseUrl?: string): string {
+  if (tempoGatewayPort()) throw new Error(GATEWAY_OAUTH_TEXT);
   const oauth = tempoOAuthClient();
   if (!oauth.configured) {
     throw new Error(
@@ -323,6 +366,7 @@ export async function handleTempoOAuthCallback(
   query: URLSearchParams,
   publicBaseUrl?: string,
 ): Promise<{ ok: boolean; message: string }> {
+  if (tempoGatewayPort()) return { ok: false, message: GATEWAY_OAUTH_TEXT };
   const error = query.get("error");
   if (error) return { ok: false, message: `Tempo OAuth failed: ${error}` };
   const code = query.get("code");
@@ -453,6 +497,8 @@ export async function testTempoSettings(
 ): Promise<TempoConnectionStatus> {
   const settings = readPrivate();
   const checkedAt = Date.now();
+  if (tempoGatewayPort())
+    return testThroughGateway(settings, checkedAt, signal);
   if (!tempoOAuthClient().configured) {
     return {
       ok: false,
@@ -509,6 +555,45 @@ export async function testTempoSettings(
     };
   }
   return { ok: true, checkedAt, message: "Tempo authorization looks good." };
+}
+
+/**
+ * The client-mode Test: one `worklogs.list` call for today through the gateway,
+ * never repeated, with no local token read.
+ */
+async function testThroughGateway(
+  settings: StoredTempoSettings,
+  checkedAt: number,
+  signal?: AbortSignal,
+): Promise<TempoConnectionStatus> {
+  if (settings.apiBaseUrl !== DEFAULT_API_BASE_URL)
+    return { ok: false, checkedAt, message: GATEWAY_BASE_URL_TEXT };
+  const today = new Date().toISOString().slice(0, 10);
+  let answer;
+  try {
+    answer = await tempoGatewayCall(
+      {
+        route: "worklogs.list",
+        query: { from: today, to: today, limit: "1" },
+      },
+      deadlineSignal(15_000, signal),
+    );
+  } catch (err) {
+    return { ok: false, checkedAt, message: errorText(err) };
+  }
+  if (answer.status === 401)
+    return { ok: false, checkedAt, message: TEMPO_GATEWAY_REJECTED_TEXT };
+  if (answer.status < 200 || answer.status > 299)
+    return {
+      ok: false,
+      checkedAt,
+      message: `Tempo API returned HTTP ${answer.status}: ${answer.body.slice(0, 240)}`,
+    };
+  return {
+    ok: true,
+    checkedAt,
+    message: "The gateway's Tempo API token works.",
+  };
 }
 
 function cleanUrl(value: string, fallback: string): string {

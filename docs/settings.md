@@ -458,6 +458,26 @@ upstream body, and a request whose serialized form passes 1 MiB fails with a
 fixed text naming 1 MiB. `web_fetch` needs no key and is unchanged. A local key
 stays stored and unread, as for Forgejo.
 
+### Tempo in client mode
+
+In gateway client mode (Task-1608, `docs/jira-tempo.md` "Client mode: Tempo
+through the gateway") every Tempo call runs with the Tempo API token the user
+stored on the gateway's page. `TempoSettings.credentialStore` is then
+`"gateway"` (otherwise `"local"`). Settings → Tempo keeps the toggle and hides
+the OAuth status, Connect, Reauthorize, Disconnect and the API base URL field;
+it says the token is kept on the gateway and that calls reach api.tempo.io only.
+A save sends only `enabled`. Opening the enabled card, and its "Test the
+gateway's token" button, send one `worklogs.list` through the gateway and report
+its fixed text, Tempo's 401 as "Tempo rejected the gateway's API token; enter a
+new one on the gateway's page." The OAuth start route and callback, and so a
+`tempo.connection` card, refuse with "In client mode Tempo uses the API token on
+the gateway's page; this server does not connect Tempo by OAuth." A patch that
+moves the API base URL off `https://api.tempo.io/4` is refused before anything
+is written; enabling and `clearTokens` still apply. A stored non-default base
+URL makes the tools and Test refuse until a patch sets it back; the card shows
+no field for that, so a settings tool must. Local Tempo tokens stay stored and
+unread, and are never refreshed, as for Forgejo.
+
 ## Cards for secrets and connections
 
 `settings_request_input` raises a `settingsInput` approval card for a `secret`

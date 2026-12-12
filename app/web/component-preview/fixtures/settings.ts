@@ -121,6 +121,7 @@ export const settingsFixture: AppSettings = {
     oauthClientConfigured: true,
     refreshTokenConfigured: true,
     authorAccountId: "preview-user",
+    credentialStore: "local",
   },
   google: {
     enabled: true,

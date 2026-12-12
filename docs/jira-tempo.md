@@ -63,10 +63,11 @@ integration's read config for:
 - **Author resolution** — resolving `authorAccountId` from Jira
   `GET /rest/api/3/myself`.
 
-`getTempoToolConfig()` composes the Tempo OAuth credentials with the Jira read
-config from async `getJiraReadConfig()` in `jiraSettings`, local Basic or the
-site-pinned gateway variant. The `getTempoToolConfig().jira` seam stays the same
-for Tempo's own transport. When Jira is disabled/unconfigured and no
+`getTempoToolConfig()` composes the Tempo OAuth credentials (in client mode the
+gateway marker instead, "Client mode: Tempo through the gateway") with the Jira
+read config from async `getJiraReadConfig()` in `jiraSettings`, local Basic or
+the site-pinned gateway variant. The `getTempoToolConfig().jira` seam stays the
+same for Tempo's own transport. When Jira is disabled/unconfigured and no
 `authorAccountId` is cached in `tempo.json`, the two tools degrade as follows
 (Tasks 34–36 implement this consistently):
 
@@ -316,6 +317,47 @@ docs:
   `refresh_token`.
 - No OAuth `scope` parameter is sent.
 
+### Client mode: Tempo through the gateway
+
+In gateway client mode (Task-1608) the client link installs `remoteTempo.ts`'s
+port, and from then on every Tempo call goes out as `tempo.api` (gateway client
+1.12, `docs/workers.md` "Tempo API forwarding"): `tempo_list_worklogs`, the
+`tempo_mutate_worklogs` proposal's account read, the approved worklog card's
+writes, `tempo_export_worklogs` and the Settings Test. The edge adds the user's
+Tempo API token from the gateway's page and calls the fixed
+`https://api.tempo.io/4`; the token needs Tempo's worklog view and manage and
+account view permissions. `getTempoToolConfig()` then answers
+`{gateway: true, authorAccountId, jira}` instead of `{apiBaseUrl, accessToken}`
+(the `TempoAuth` union), and every caller routes through
+`tempoWorklogFetch.ts#tempoCall` with a named route (`worklogs.list`,
+`worklogs.search`, `worklogs.create`, `worklogs.update`, `accounts.list`), the
+same path, query and body as the local URL.
+
+- **No local credential, no fallback.** Client mode never reads the local access
+  or refresh token, never refreshes OAuth and never uses a custom `apiBaseUrl`:
+  a stored non-default base is refused with a fixed text. The port stays
+  installed whatever the edge's version or link state, so an edge before 1.12, a
+  disconnected link or any gateway failure fails the call with a fixed text from
+  `remoteTempo.ts` instead of reaching Tempo another way.
+- **Reads** keep the shared policy below: `tempoCall` runs them through
+  `httpRetry.ts#retrying`, so a Tempo 429/502/503/504, a transient gateway code
+  (`failed`, `timeout`, `tempo_busy`, `gateway_unavailable`) or a lost answer is
+  asked again with the same attempts, `Retry-After`, backoff and `onRetry`.
+  Fixed refusals (`key_not_connected`, `tempo_not_offered`, `vault_locked`, …)
+  are final. Page size stays 1000.
+- **Writes** (`worklogs.create`, `worklogs.update`) make exactly one `tempo.api`
+  request, whatever comes back: a 429 or 503, a busy or failed code, an
+  unreachable gateway or an answer lost after sending fails that row, and the
+  user decides whether to write again. `remoteTempo.ts` itself never repeats a
+  request.
+- **Answers.** A non-2xx status throws `Tempo API returned HTTP <status>:` with
+  at most 400 characters of Tempo's body, as locally; a 401 says the gateway's
+  token was rejected and to enter a new one on the gateway's page.
+- **Jira** enrichment and the proposal's Jira reads keep using
+  `getJiraReadConfig()`, the gateway Jira variant in client mode.
+- **OAuth** start and callback refuse client mode with a fixed text, and
+  Settings shows the gateway card (`docs/settings.md` "Tempo in client mode").
+
 ## Reading worklogs at scale
 
 Tempo's list endpoint is paged and never reports a total, and Jira answers bulk
@@ -338,9 +380,10 @@ enrichment with HTTP 429. The read tools therefore share one contract
 - **Compact output.** `output: "totals"` with `groupBy` (issue, project, author,
   date, month, activity, issueType) returns aggregate rows and no worklogs.
 - **Retry, reads only.** `jiraClient` and the Tempo fetch go through
-  `httpRetry.ts#fetchWithRetry`: 429/502/503/504 and network errors retry up to
-  five times, honoring `Retry-After`, otherwise exponential backoff with jitter;
-  an aborted tool call stops the wait. GETs retry by default; a POST gets one
+  `httpRetry.ts#fetchWithRetry` (in Tempo client mode its loop,
+  `httpRetry.ts#retrying`): 429/502/503/504 and network errors retry up to five
+  times, honoring `Retry-After`, otherwise exponential backoff with jitter; an
+  aborted tool call stops the wait. GETs retry by default; a POST gets one
   attempt unless the caller opts in (`retry: true` on Jira JQL search and
   bulkfetch, and on Tempo `/worklogs/search`), so an issue, comment, link or
   worklog the server already committed is never replayed.
@@ -401,8 +444,9 @@ writes to Tempo or Jira.
   Client messages: `updateJiraSettings`, `saveAndTestJiraSettings`,
   `testJiraSettings`. Server message: `jiraStatus`.
 - **Tempo (reshaped):** `TempoSettings` (OAuth-shaped, analogous to
-  `GoogleSettings`), `TempoSettingsPatch` (`enabled?`, `apiBaseUrl?`,
-  `clearTokens?`), `TempoConnectionStatus`. Server message: `tempoStatus`.
+  `GoogleSettings`, with `credentialStore: "local" | "gateway"`),
+  `TempoSettingsPatch` (`enabled?`, `apiBaseUrl?`, `clearTokens?`),
+  `TempoConnectionStatus`. Server message: `tempoStatus`.
 
   The Task-32/33 deliverable "OAuth connect / reauthorize / disconnect + update
   apiBaseUrl + status" is realized **exactly like Google Workspace** — there are

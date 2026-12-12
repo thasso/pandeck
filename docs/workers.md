@@ -5023,6 +5023,16 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   Rollout: deploy the edge and vault first. Pandeck sends `tempo.api` only to an
   edge whose handshake names 1.12 (`TEMPO_API_MINOR`, compared numerically).
 
+  Pandeck's side (`remoteTempo.ts`, installed by `gatewayClientLink.ts` for the
+  link's life) holds at most 8 calls in flight and 256 waiting in order, refuses
+  one past the queue, bounds a call at 40 s, passes the caller's cancel on, and
+  refuses a request whose serialized form passes 1 MiB before sending it. It
+  sends exactly one `tempo.api` per call and never repeats one: reads are
+  retried by their caller under `httpRetry.ts`, writes never
+  (`docs/jira-tempo.md` "Client mode: Tempo through the gateway"). To an edge
+  before 1.12, or with the link down, nothing is sent and the call fails with a
+  fixed text ("update the gateway"); there is no local fallback.
+
 - **GitHub API forwarding** (`gateway-client/1.6`, Task-1448;
   `gateway/githubApi.ts`, decoded in `gateway/clientMethods.ts`, Pandeck's side
   in `remoteGithub.ts`).

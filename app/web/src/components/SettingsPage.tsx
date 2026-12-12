@@ -3068,6 +3068,9 @@ function TempoCard({
 }) {
   const tempo = settings.tempo;
   const jira = settings.jira;
+  // Client mode (Task-1608): the API token lives on the gateway, whose page
+  // takes it; no OAuth and no API base URL here.
+  const gateway = tempo.credentialStore === "gateway";
   const [enabled, setEnabled] = useState(tempo.enabled);
   const [apiBaseUrl, setApiBaseUrl] = useState(tempo.apiBaseUrl);
 
@@ -3076,20 +3079,29 @@ function TempoCard({
     setApiBaseUrl(tempo.apiBaseUrl);
   }, [tempo.enabled, tempo.apiBaseUrl]);
 
-  // Verify existing authorization once when the page opens.
+  // Verify existing authorization once when the page opens: through the
+  // gateway's Test in client mode.
   const checkedOnOpen = useRef(false);
   useEffect(() => {
     if (
       checkedOnOpen.current ||
-      !tempo.oauthClientConfigured ||
-      !tempo.refreshTokenConfigured
+      (gateway
+        ? !tempo.enabled
+        : !tempo.oauthClientConfigured || !tempo.refreshTokenConfigured)
     )
       return;
     checkedOnOpen.current = true;
     onTest();
-  }, [tempo.oauthClientConfigured, tempo.refreshTokenConfigured, onTest]);
+  }, [
+    gateway,
+    tempo.enabled,
+    tempo.oauthClientConfigured,
+    tempo.refreshTokenConfigured,
+    onTest,
+  ]);
 
-  const savePreferences = () => onSaveAndTest({ enabled, apiBaseUrl });
+  const savePreferences = () =>
+    onSaveAndTest(gateway ? { enabled } : { enabled, apiBaseUrl });
   const disconnect = () => {
     setEnabled(false);
     onUpdate({ enabled: false, clearTokens: true });
@@ -3133,13 +3145,16 @@ function TempoCard({
     <div className="mx-auto max-w-2xl px-6 py-6">
       <h2 className="text-sm font-semibold">Tempo</h2>
       <p className="mt-1 text-sm text-muted-foreground">
-        Tempo authorizes via OAuth against your Atlassian site. It also needs
-        the Jira integration for worklog issue enrichment and author resolution
+        {gateway
+          ? "Tempo calls go through the credential gateway, which adds the Tempo API token kept there and calls api.tempo.io only. Enter or change the token on the gateway's page."
+          : "Tempo authorizes via OAuth against your Atlassian site."}{" "}
+        It also needs the Jira integration for worklog issue enrichment and
+        author resolution
         {jira.enabled
           ? ""
           : " — Jira is currently disabled, so worklogs will show raw issue ids only"}
         .
-        {tempo.oauthClientConfigured
+        {gateway || tempo.oauthClientConfigured
           ? ""
           : " Tempo OAuth is not configured in app config yet."}
       </p>
@@ -3150,36 +3165,48 @@ function TempoCard({
           onChange={setEnabled}
         />
 
-        <Field label="Tempo API base URL">
-          <Input
-            value={apiBaseUrl}
-            onChange={(e) => setApiBaseUrl(e.target.value)}
-            placeholder="https://api.tempo.io/4"
-          />
-          <span className="mt-1 block text-sm text-muted-foreground">
-            Moving to another host disconnects Tempo.
-          </span>
-        </Field>
+        {gateway ? null : (
+          <>
+            <Field label="Tempo API base URL">
+              <Input
+                value={apiBaseUrl}
+                onChange={(e) => setApiBaseUrl(e.target.value)}
+                placeholder="https://api.tempo.io/4"
+              />
+              <span className="mt-1 block text-sm text-muted-foreground">
+                Moving to another host disconnects Tempo.
+              </span>
+            </Field>
 
-        <div className="text-sm text-muted-foreground">
-          {connected
-            ? "Connected to Tempo. If authorization stops working, reauthorize below."
-            : "Not authorized yet."}
-        </div>
+            <div className="text-sm text-muted-foreground">
+              {connected
+                ? "Connected to Tempo. If authorization stops working, reauthorize below."
+                : "Not authorized yet."}
+            </div>
+          </>
+        )}
 
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <Button onClick={savePreferences}>Save preferences</Button>
-          <Button
-            variant="outline"
-            onClick={connect}
-            disabled={!tempo.oauthClientConfigured}
-          >
-            {connected ? "Reauthorize" : "Connect Tempo"}
-          </Button>
-          {connected && (
-            <Button variant="outline" onClick={disconnect}>
-              Disconnect
+          {gateway ? (
+            <Button variant="outline" onClick={onTest}>
+              Test the gateway&apos;s token
             </Button>
+          ) : (
+            <>
+              <Button
+                variant="outline"
+                onClick={connect}
+                disabled={!tempo.oauthClientConfigured}
+              >
+                {connected ? "Reauthorize" : "Connect Tempo"}
+              </Button>
+              {connected && (
+                <Button variant="outline" onClick={disconnect}>
+                  Disconnect
+                </Button>
+              )}
+            </>
           )}
         </div>
       </SettingsCard>

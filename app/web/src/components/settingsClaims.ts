@@ -170,6 +170,8 @@ export const RENDERED_SETTING_PATHS: readonly string[] = [
   "tempo.apiBaseUrl",
   "tempo.connection",
   "tempo.oauthClientConfigured",
+  // Client mode hides OAuth and the base URL and points at the gateway page.
+  "tempo.credentialStore",
   // github
   "github.enabled",
   "github.token",

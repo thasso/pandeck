@@ -3,8 +3,22 @@
  * export: one paged fetch that never stops early
  * without saying so, server-side issue/project/author filters through Tempo's
  * worklog search, and 429/5xx retry with backoff.
+ *
+ * Every Tempo call is a route of {@link tempoCall}, made with the local
+ * token or, in client mode (Task-1608), as one `tempo.api` request per
+ * attempt through the gateway. Both take the same retry decisions from
+ * `httpRetry.ts`; a write is exactly one request either way.
  */
-import { fetchWithRetry } from "../../httpRetry.ts";
+import { fetchWithRetry, retrying } from "../../httpRetry.ts";
+import {
+  TEMPO_GATEWAY_REJECTED_TEXT,
+  TempoGatewayError,
+  tempoGatewayCall,
+  type TempoGatewayRequest,
+  type TempoGatewayRoute,
+  type TempoStatusAnswer,
+} from "../../remoteTempo.ts";
+import type { TempoAuth } from "../../tempoSettings.ts";
 
 /** Raw Tempo v4 worklog. `issue` carries only the Jira issue id; keys need Jira. */
 export type TempoWorklog = {
@@ -43,9 +57,7 @@ export interface TempoWorklogFilter {
   projectIds?: string[];
 }
 
-export interface TempoFetchOptions {
-  apiBaseUrl: string;
-  accessToken: string;
+export type TempoFetchOptions = TempoAuth & {
   from: string;
   to: string;
   signal?: AbortSignal;
@@ -54,7 +66,7 @@ export interface TempoFetchOptions {
     delayMs: number;
     status: number;
   }) => void;
-}
+};
 
 export interface TempoWorklogsResult {
   worklogs: TempoWorklog[];
@@ -142,8 +154,6 @@ export async function fetchAllWorklogs(
 }
 
 async function fetchWorklogsPage({
-  apiBaseUrl,
-  accessToken,
   from,
   to,
   offset,
@@ -151,6 +161,7 @@ async function fetchWorklogsPage({
   filter,
   signal,
   onRetry,
+  ...auth
 }: TempoFetchOptions & {
   offset: number;
   limit: number;
@@ -159,38 +170,34 @@ async function fetchWorklogsPage({
   const filtered = Boolean(
     filter?.issueIds?.length || filter?.projectIds?.length,
   );
-  const url = new URL(
-    `${apiBaseUrl.replace(/\/$/, "")}/worklogs${filtered ? "/search" : ""}`,
-  );
-  url.searchParams.set("offset", String(offset));
-  url.searchParams.set("limit", String(limit));
-  if (!filtered) {
-    url.searchParams.set("from", from);
-    url.searchParams.set("to", to);
-    return tempoJson<TempoWorklogsPage>(url, accessToken, "GET", undefined, {
-      ...(signal ? { signal } : {}),
-      ...(onRetry ? { onRetry } : {}),
-    });
-  }
-  return tempoJson<TempoWorklogsPage>(
-    url,
-    accessToken,
-    "POST",
+  const page = { offset: String(offset), limit: String(limit) };
+  const options = {
+    ...(signal ? { signal } : {}),
+    ...(onRetry ? { onRetry } : {}),
+  };
+  if (!filtered)
+    return tempoCall<TempoWorklogsPage>(
+      tempoAuthOf(auth),
+      { route: "worklogs.list", query: { ...page, from, to } },
+      options,
+    );
+  return tempoCall<TempoWorklogsPage>(
+    tempoAuthOf(auth),
     {
-      from,
-      to,
-      ...(filter?.issueIds?.length
-        ? { issueIds: filter.issueIds.map(numericId) }
-        : {}),
-      ...(filter?.projectIds?.length
-        ? { projectIds: filter.projectIds.map(numericId) }
-        : {}),
+      route: "worklogs.search",
+      query: page,
+      body: {
+        from,
+        to,
+        ...(filter?.issueIds?.length
+          ? { issueIds: filter.issueIds.map(numericId) }
+          : {}),
+        ...(filter?.projectIds?.length
+          ? { projectIds: filter.projectIds.map(numericId) }
+          : {}),
+      },
     },
-    {
-      retry: true,
-      ...(signal ? { signal } : {}),
-      ...(onRetry ? { onRetry } : {}),
-    },
+    { retry: true, ...options },
   );
 }
 
@@ -246,6 +253,101 @@ export async function tempoJson<T>(
       `Tempo API returned HTTP ${res.status}: ${text.slice(0, 400)}`,
     );
   return text ? (JSON.parse(text) as T) : ({} as T);
+}
+
+/** Only the auth members of `value` (a tool config or fetch options). */
+export function tempoAuthOf(value: TempoAuth): TempoAuth {
+  return "gateway" in value
+    ? { gateway: true }
+    : { apiBaseUrl: value.apiBaseUrl, accessToken: value.accessToken };
+}
+
+/** The Tempo calls Pandeck makes, as the gateway's `tempo.api` names them. */
+const ROUTES: Readonly<
+  Record<
+    TempoGatewayRoute,
+    { method: "GET" | "POST" | "PUT"; path: string; write: boolean }
+  >
+> = {
+  "worklogs.list": { method: "GET", path: "/worklogs", write: false },
+  "worklogs.search": { method: "POST", path: "/worklogs/search", write: false },
+  "worklogs.create": { method: "POST", path: "/worklogs", write: true },
+  "worklogs.update": { method: "PUT", path: "/worklogs/", write: true },
+  "accounts.list": { method: "GET", path: "/accounts", write: false },
+};
+
+/** One Tempo call: a route, its id (`worklogs.update`), query and body. */
+export interface TempoCall {
+  route: TempoGatewayRoute;
+  id?: string;
+  query?: Record<string, string>;
+  body?: unknown;
+}
+
+/**
+ * One Tempo call with `auth`: the parsed JSON answer, or today's
+ * "Tempo API returned HTTP …" error. Reads retry as {@link TempoCallOptions}
+ * says; a write (`worklogs.create`, `worklogs.update`) is exactly one
+ * request whatever `options.retry` says.
+ */
+export async function tempoCall<T>(
+  auth: TempoAuth,
+  call: TempoCall,
+  options: TempoCallOptions = {},
+): Promise<T> {
+  const route = ROUTES[call.route];
+  const retry = !route.write && (options.retry ?? route.method === "GET");
+  if (!("gateway" in auth)) {
+    const url = new URL(
+      `${auth.apiBaseUrl.replace(/\/$/, "")}${route.path}${
+        call.id === undefined ? "" : encodeURIComponent(call.id)
+      }`,
+    );
+    for (const [key, value] of Object.entries(call.query ?? {}))
+      url.searchParams.set(key, value);
+    return tempoJson<T>(url, auth.accessToken, route.method, call.body, {
+      ...options,
+      retry,
+    });
+  }
+  const request: TempoGatewayRequest = {
+    route: call.route,
+    ...(call.id === undefined ? {} : { id: call.id }),
+    query: call.query ?? {},
+    ...(call.body === undefined ? {} : { body: call.body }),
+  };
+  const answer = retry
+    ? await retrying<TempoStatusAnswer | TempoGatewayError>(
+        async () => {
+          try {
+            const status = await tempoGatewayCall(request, options.signal);
+            return {
+              value: status,
+              status: status.status,
+              retryAfter: status.retryAfter,
+            };
+          } catch (err) {
+            // A fixed refusal (not connected, not offered, too large …) is
+            // final; a transient one is thrown for the policy to retry.
+            if (err instanceof TempoGatewayError && !err.transient)
+              return { value: err };
+            throw err;
+          }
+        },
+        {
+          ...(options.signal ? { signal: options.signal } : {}),
+          ...(options.onRetry ? { onRetry: options.onRetry } : {}),
+        },
+      )
+    : await tempoGatewayCall(request, options.signal);
+  if (answer instanceof Error) throw answer;
+  if (answer.status < 200 || answer.status > 299) {
+    if (answer.status === 401) throw new Error(TEMPO_GATEWAY_REJECTED_TEXT);
+    throw new Error(
+      `Tempo API returned HTTP ${answer.status}: ${answer.body.slice(0, 400)}`,
+    );
+  }
+  return answer.body ? (JSON.parse(answer.body) as T) : ({} as T);
 }
 
 /** The Tempo `_Account_` attribute (the activity/account key) of a worklog. */

@@ -24,7 +24,8 @@ import { errorText } from "../../errors.ts";
 import {
   extractActivity,
   fetchWorklogs,
-  tempoJson,
+  tempoAuthOf,
+  tempoCall,
   TEMPO_PAGE_LIMIT,
   type TempoWorklog,
 } from "./tempoWorklogFetch.ts";
@@ -281,8 +282,7 @@ export const tempoListWorklogsTool = defineAgentTool<ListWorklogsParams>({
       ),
     };
     const page = await fetchWorklogs({
-      apiBaseUrl: config.apiBaseUrl,
-      accessToken: config.accessToken,
+      ...tempoAuthOf(config),
       from,
       to,
       maxResults,
@@ -512,19 +512,19 @@ async function executeMutationItem(
     authorAccountId,
     attributes: [{ key: "_Account_", value: item.activityKey }],
   };
+  // A write is exactly one request, locally and through the gateway.
   if (item.action === "update") {
     if (!item.worklogId) throw new Error("Update item is missing worklogId.");
-    const url = new URL(
-      `${config.apiBaseUrl.replace(/\/$/, "")}/worklogs/${encodeURIComponent(item.worklogId)}`,
-    );
-    return tempoJson<TempoWorklog>(url, config.accessToken, "PUT", body);
+    return tempoCall<TempoWorklog>(tempoAuthOf(config), {
+      route: "worklogs.update",
+      id: item.worklogId,
+      body,
+    });
   }
-  const url = new URL(`${config.apiBaseUrl.replace(/\/$/, "")}/worklogs`);
-  return tempoJson<TempoWorklog>(url, config.accessToken, "POST", body);
-}
-
-async function tempoGet<T>(url: URL, token: string): Promise<T> {
-  return tempoJson<T>(url, token, "GET");
+  return tempoCall<TempoWorklog>(tempoAuthOf(config), {
+    route: "worklogs.create",
+    body,
+  });
 }
 
 async function resolveJiraIssues(
@@ -667,10 +667,10 @@ async function fetchTempoAccounts(
 ): Promise<TempoAccount[]> {
   const accounts: TempoAccount[] = [];
   for (let offset = 0; ; offset += 100) {
-    const url = new URL(`${config.apiBaseUrl.replace(/\/$/, "")}/accounts`);
-    url.searchParams.set("offset", String(offset));
-    url.searchParams.set("limit", "100");
-    const page = await tempoGet<TempoAccountsPage>(url, config.accessToken);
+    const page = await tempoCall<TempoAccountsPage>(tempoAuthOf(config), {
+      route: "accounts.list",
+      query: { offset: String(offset), limit: "100" },
+    });
     accounts.push(...(page.results ?? []));
     if (!page.metadata?.next) break;
   }

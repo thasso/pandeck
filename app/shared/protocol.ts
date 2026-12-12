@@ -1390,6 +1390,11 @@ export interface TempoSettings {
   refreshTokenConfigured: boolean;
   /** Jira accountId used as the Tempo worklog author, resolved via the Jira integration when known. */
   authorAccountId: string;
+  /**
+   * Where Tempo calls get their credential: this server's OAuth connection, or
+   * the API token on the credential gateway's page in client mode (Task-1608).
+   */
+  credentialStore: "local" | "gateway";
 }
 
 /** Patch sent by the settings UI for runtime Tempo preferences/authorization state. */
