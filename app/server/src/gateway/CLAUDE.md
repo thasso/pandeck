@@ -15,12 +15,12 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
   key (vault or memory only). A lease reaches only its profile's pair, a client
   lease only its client.
 - Only renewal writes token files, in the profile's writer lane: Claude's under
-  the CLI's locks, compare-and-swap, same-directory rename, no new directory;
-  Codex's only via the injected pi port's lock-fenced atomic store. Exception: a
-  login's ingest (`vaultLogins.ts`) renames a checked credential in, in that
-  lane; its driver writes only its fresh directory. Integration records: only
-  vault put/clear/connect/refresh (`vaultIntegrations.ts`), serialized per
-  record, sealed at once; a stop finishes the running one, refuses the rest.
+  the CLI's locks, CAS, same-dir rename, no new dir; Codex's only via the
+  injected pi port's lock-fenced atomic store. Exception: a login's ingest
+  (`vaultLogins.ts`) renames a checked credential in, in that lane; its driver
+  writes only its fresh dir. Integration records: only vault
+  put/clear/connect/refresh (`vaultIntegrations.ts`), serialized per record,
+  sealed at once; a stop finishes the running one, refuses the rest.
 - No tool code/packages: injected `EdgeTools` takes typed credential outcomes;
   no gateway-built tool errors. `/mcp` and `/github-git/` need the client
   certificate, no `Origin`, and the MCP token or ticket (hashed); they,
@@ -46,15 +46,16 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
   body; refusals hold no request or upstream string; profile names only from the
   registry.
 - `pipe` both ways, never unchecked `on("data")`: paused peers backpressure
-  upstream. Only collectors: `github.api`/`forgejo.api`, allowlist only, pinned
-  host first, no redirect, ≤1 MiB request JSON, ≤16 MiB answer (Forgejo: base64,
+  upstream. Only collectors: `github.api`/`forgejo.api`, allowlist, pinned host
+  first, no redirect, ≤1 MiB request JSON, ≤16 MiB answer (Forgejo: base64,
   contents 40, bytes 25, serialized 56 MiB pre-enqueue; GitHub: shared
-  mutations, `updateRefs` deletes only); host `jira.api`/`keyed.api`, allowlist,
-  bounded JSON/answer; keyed `/compat` non-2xx, ≤64 KiB in 10 s or destroyed,
-  never drained, client close cancels, status kept, notice no refusal. All:
-  fixed deadline, cancel; slots held until flush/discard; end paused peers at
-  drain bound. Local failures: fixed `*_API_FAILURES` codes, no upstream
-  text/body; GitHub/Forgejo: no upstream status.
+  mutations, `updateRefs` deletes only); host
+  `jira.api`/`keyed.api`/`tempo.api`, allowlist, bounded JSON/answer (Tempo: one
+  attempt, statuses answered); keyed `/compat` non-2xx, ≤64 KiB in 10 s or
+  destroyed, never drained, client close cancels, status kept, notice no
+  refusal. All: fixed deadline, cancel; slots held until flush/discard; end
+  paused peers at drain bound. Local failures: fixed `*_API_FAILURES` codes, no
+  upstream text/body; GitHub/Forgejo: no upstream status.
 - `GATEWAY_REFUSAL_MARKER` marks only provider-shaped local refusals (provider,
   push routes): needs-login, never a dead login (`loginEnded`).
 - `verifiedEngines.json` changes only with engine contract test green and

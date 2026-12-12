@@ -1361,7 +1361,9 @@ pair (`ui.certFile`/`ui.keyFile`, or the generated one),
 (`ui.allow.{emails,emailDomains,claims}`, at least one email or domain; the
 first admitted sign-in creates its user), `ui.githubPersonalTokens`,
 `ui.context7` and `ui.braveSearch` (Task-1609, default off: the edge offers
-Context7 or Brave Search keys and `keyed.api` only when on),
+Context7 or Brave Search keys and `keyed.api` only when on), `ui.tempo`
+(Task-1608, default off: the edge offers the Tempo API token card and
+`tempo.api` only when on; it needs a vault of `gateway-vault/1.11` or later),
 `ui.slackUserTokens` and an optional `ui.atlassian.{site,emailFromSignIn}`.
 `ui.slackUserTokens` (Task-1620, default `false`) renders
 `slack = { userTokens = true; }`: each user pastes their own Slack user token

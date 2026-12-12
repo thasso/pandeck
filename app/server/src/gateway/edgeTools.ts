@@ -72,6 +72,22 @@ interface KeyedCaller {
   key(signal: AbortSignal): Promise<CredentialOutcome>;
 }
 
+/**
+ * A `tempo.api` request (Task-1608): one call to an allowlisted Tempo route
+ * at the fixed origin; the host admits `route`, `id`, the `query` keys and
+ * values and whether a `body` belongs, and builds the URL itself.
+ */
+export interface TempoApiRequest {
+  route: string;
+  id?: string;
+  query: Record<string, string>;
+  body?: unknown;
+}
+/** Every Tempo status is an answer; a local failure is a fixed code. */
+export type TempoApiAnswer =
+  | { ok: true; status: number; body: string; retryAfter: string | null }
+  | { ok: false; code: string };
+
 /** One tool as the host lists it. */
 interface ListedTool {
   name: string;
@@ -194,6 +210,14 @@ export interface EdgeTools {
       request: KeyedApiRequest,
       caller: KeyedCaller,
     ): Promise<KeyedApiAnswer>;
+    /**
+     * `tempo.api` (Task-1608): never throws; one upstream attempt, refusals
+     * are answers. `caller.key` reads only the `tempo` record.
+     */
+    tempoApi(
+      request: TempoApiRequest,
+      caller: KeyedCaller,
+    ): Promise<TempoApiAnswer>;
     jiraApi(
       request: {
         site: string;

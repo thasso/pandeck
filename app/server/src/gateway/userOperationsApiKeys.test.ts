@@ -1,11 +1,11 @@
 /**
- * The user's Context7 and Brave Search API keys on the edge (Task-1609 AC1,
- * AC2): a set validates the key with one request to the service's fixed
+ * The user's Context7 and Brave Search API keys (Task-1609 AC1, AC2) and
+ * Tempo API token (Task-1608 AC1) on the edge: a set validates the key with one request to the service's fixed
  * origin and stores the sealed record of that service's name; a refused or
  * unreachable key stores nothing, and a wrong shape never reaches the
  * network; a status reads the record without sending it, a check sends it
  * once; clear removes it; with the service's switch off every operation
- * refuses before any vault call. Over a stub vault and two loopback HTTPS
+ * refuses before any vault call. Over a stub vault and three loopback HTTPS
  * stand-ins presenting the fixed origins' names. Every key is fake; none
  * reaches an answer or a log line.
  */
@@ -100,6 +100,7 @@ const fakes = {} as Record<KeyedService, Fake>;
 beforeAll(async () => {
   fakes.context7 = await startFake("context7.com");
   fakes.brave = await startFake("api.search.brave.com");
+  fakes.tempo = await startFake("api.tempo.io");
 }, 60_000);
 afterEach(() => {
   for (const fake of Object.values(fakes)) {
@@ -161,9 +162,14 @@ const outputs: string[] = [];
 function operations(
   vault: Vault,
   /** `null`: no switches at all (off). */
-  keyedServices: { context7: boolean; brave: boolean } | null = {
+  keyedServices: {
+    context7: boolean;
+    brave: boolean;
+    tempo: boolean;
+  } | null = {
     context7: true,
     brave: true,
+    tempo: true,
   },
   endpoints: Partial<
     Record<
@@ -173,6 +179,7 @@ function operations(
   > = {
     context7: fakes.context7.endpoint,
     brave: fakes.brave.endpoint,
+    tempo: fakes.tempo.endpoint,
   },
 ): UserOperations {
   return createUserOperations({
@@ -241,9 +248,14 @@ const PROBES: Record<
     url: "/res/v1/web/search?q=test&count=1",
     header: "subscription",
   },
+  tempo: {
+    host: "api.tempo.io",
+    url: "/4/worklogs?from=2000-01-01&to=2000-01-01&limit=1",
+    header: "authorization",
+  },
 };
 
-for (const service of ["context7", "brave"] as const) {
+for (const service of ["context7", "brave", "tempo"] as const) {
   const probe = PROBES[service];
   const fake = (): Fake => fakes[service];
 
@@ -266,8 +278,8 @@ for (const service of ["context7", "brave"] as const) {
       assert.equal(seen!.subscription, GOOD_KEY);
       assert.equal(seen!.authorization, undefined);
     }
-    const other = service === "context7" ? "brave" : "context7";
-    assert.equal(fakes[other].seen.length, 0);
+    for (const other of ["context7", "brave", "tempo"] as const)
+      if (other !== service) assert.equal(fakes[other].seen.length, 0);
     assert.deepEqual(stub.calls, [`put ${service} u1`]);
     assert.deepEqual(decodeApiKeyRecord(stub.puts[0]!.credential), {
       token: GOOD_KEY,
@@ -302,7 +314,7 @@ for (const service of ["context7", "brave"] as const) {
     );
     const closed = operations(
       vault,
-      { context7: true, brave: true },
+      { context7: true, brave: true, tempo: true },
       {
         [service]: { connect: { host: "127.0.0.1", port: 1 } },
       },
@@ -393,6 +405,7 @@ for (const service of ["context7", "brave"] as const) {
     const ops = operations(vault, {
       context7: service !== "context7",
       brave: service !== "brave",
+      tempo: service !== "tempo",
     });
     for (const run of [
       () => ops.apiKeyStatus(service, "u1", { check: false }),

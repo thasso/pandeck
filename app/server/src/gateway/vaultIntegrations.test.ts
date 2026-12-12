@@ -2013,7 +2013,7 @@ const patSealedOf = (dir: string): string =>
   join(dir, "sealed", PAT_DIR_ID, `${INTEGRATION_FILE}.sealed`);
 
 test("github-pat over the link: locked until unlock; put, get and clear verbatim, sealed; apart from the GitHub connection", async () => {
-  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.10");
+  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.11");
   assert.notEqual(PAT_DIR_ID, GH_DIR_ID);
   const { dir } = sealingDir();
   const v = await githubVault(dir);
@@ -2348,9 +2348,10 @@ test("a 1.6 edge links to a 1.5 vault: no forgejo request is sent; get answers a
   assert.ok(remote.connected(), "the link stays up");
 });
 
-// --- context7 and brave (Task-1609 AC3): two more token-only records -------
+// --- context7 and brave (Task-1609 AC3) and tempo (Task-1608 AC2): more ----
+// token-only records
 
-for (const kind of ["context7", "brave"] as const) {
+for (const kind of ["context7", "brave", "tempo"] as const) {
   const fakeKey = `fake-${kind}-key-vault-sentinel`;
   const record = JSON.stringify({ token: fakeKey, addedAt: 1_900_000_000_000 });
   const dirId = integrationDirId("u1", kind);
@@ -2459,7 +2460,7 @@ for (const kind of ["context7", "brave"] as const) {
     assert.equal(accountsSnapshot(dir), before, "nothing written");
   });
 
-  test(`a 1.10 edge links to a 1.8 vault: no ${kind} request is sent; get answers absent, put and clear unavailable; forgejo still asked`, async () => {
+  test(`an edge links to a 1.8 vault: no ${kind} request is sent; get answers absent, put and clear unavailable; forgejo still asked`, async () => {
     const old = await vault12(
       {
         version: "gateway-vault/1.8",
@@ -2714,6 +2715,53 @@ test("a 1.10 edge links to a 1.9 vault: no slack-token request is sent; get answ
   await remote.integrationGet("u1", "context7");
   assert.deepEqual(old.asked, [
     `${VAULT_METHODS.integrationGet} slack`,
+    `${VAULT_METHODS.integrationGet} context7`,
+  ]);
+  assert.ok(remote.connected(), "the link stays up");
+});
+
+test("a 1.11 edge links to a 1.10 vault: no tempo request is sent; get answers absent, put and clear unavailable; slack-token and context7 still asked", async () => {
+  assert.equal(GATEWAY_VAULT_VERSION, "gateway-vault/1.11");
+  const old = await vault12(
+    {
+      version: "gateway-vault/1.10",
+      compatible: GATEWAY_VAULT_PROTOCOL.compatible,
+    },
+    [
+      "atlassian",
+      "slack",
+      "github",
+      "github-pat",
+      "google",
+      "forgejo",
+      "openai-compatible",
+      "context7",
+      "brave",
+      "slack-token",
+    ],
+  );
+  const remote = await link(old.port);
+  const record = JSON.stringify({
+    token: "fake-tempo-skew-sentinel",
+    addedAt: 1_900_000_000_000,
+  });
+  assert.deepEqual(await remote.integrationGet("u1", "tempo"), {
+    ok: false,
+    absent: true,
+  });
+  assert.deepEqual(await remote.integrationPut("u1", "tempo", record), {
+    ok: false,
+    unavailable: true,
+  });
+  assert.deepEqual(await remote.integrationClear("u1", "tempo"), {
+    ok: false,
+    unavailable: true,
+  });
+  assert.deepEqual(old.asked, [], "nothing reached the old vault");
+  await remote.integrationGet("u1", "slack-token");
+  await remote.integrationGet("u1", "context7");
+  assert.deepEqual(old.asked, [
+    `${VAULT_METHODS.integrationGet} slack-token`,
     `${VAULT_METHODS.integrationGet} context7`,
   ]);
   assert.ok(remote.connected(), "the link stays up");

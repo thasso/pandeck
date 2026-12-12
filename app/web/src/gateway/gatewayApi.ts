@@ -324,11 +324,11 @@ export async function clearForgejo(): Promise<void> {
   await post("/api/integrations/forgejo/clear", {});
 }
 
-/** A service whose API key the gateway keeps (Task-1609). */
-export type GatewayApiKeyService = "context7" | "brave";
+/** A service whose API key the gateway keeps (Task-1609, Task-1608). */
+export type GatewayApiKeyService = "context7" | "brave" | "tempo";
 
 /**
- * The user's Context7 or Brave Search API key status; `null` where the
+ * The user's Context7, Brave Search or Tempo API key status; `null` where the
  * gateway does not offer the service (its routes answer 404).
  */
 export async function fetchApiKey(

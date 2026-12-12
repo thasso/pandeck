@@ -81,6 +81,11 @@ export interface GatewayWebConfig {
   context7?: boolean;
   /** Brave Search by API key (Task-1609), as `context7`. */
   braveSearch?: boolean;
+  /**
+   * Tempo by API token (Task-1608), as `context7`, but forwarded by
+   * `tempo.api`, which answers `tempo_not_offered` with it off.
+   */
+  tempo?: boolean;
 }
 
 interface ForgejoPreset {
@@ -583,6 +588,8 @@ export function loadGatewayWebConfig(file: string): GatewayWebConfig {
   const braveSearch = raw.braveSearch === undefined ? false : raw.braveSearch;
   if (typeof braveSearch !== "boolean")
     refuse("braveSearch must be true or false");
+  const tempo = raw.tempo === undefined ? false : raw.tempo;
+  if (typeof tempo !== "boolean") refuse("tempo must be true or false");
 
   const certPem = pem(raw.certFile, "certFile");
   const keyPem = pem(raw.keyFile, "keyFile");
@@ -608,6 +615,7 @@ export function loadGatewayWebConfig(file: string): GatewayWebConfig {
     ...(forgejo ? { forgejo } : {}),
     context7,
     braveSearch,
+    tempo,
   };
 }
 

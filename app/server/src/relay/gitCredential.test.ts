@@ -193,7 +193,7 @@ test("the request: hello as git-credential at 1.11, then exactly {host, path, ac
   const edge = await fakeEdge(() => okAnswer());
   await helper(edge.path);
   assert.equal(edge.hellos.length, 1);
-  assert.equal(edge.hellos[0]!.version, "gateway-client/1.11");
+  assert.equal(edge.hellos[0]!.version, "gateway-client/1.12");
   assert.equal(edge.hellos[0]!.workerId, "git-credential");
   assert.equal(edge.requests.length, 1);
   const [request] = edge.requests;
@@ -414,7 +414,7 @@ test("push: the ticket, as git.pushTicket {host: github.com, path} at 1.6, print
     stdout: `username=pandeck-push\npassword=${ticket}\npassword_expiry_utc=${Math.floor(expiresAt / 1000)}\n`,
     stderr: "",
   });
-  assert.equal(edge.hellos[0]!.version, "gateway-client/1.11");
+  assert.equal(edge.hellos[0]!.version, "gateway-client/1.12");
   assert.equal(edge.requests.length, 1);
   assert.deepEqual(edge.requests[0]!.json, {
     host: "github.com",

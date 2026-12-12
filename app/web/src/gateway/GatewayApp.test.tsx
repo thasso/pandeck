@@ -204,6 +204,8 @@ test("signed in: Accounts, Jira, Slack, GitHub, Google, Clients and Requests eac
       // Task-1609: each asked once; a 404 (switch off) hides its section.
       "/api/integrations/context7",
       "/api/integrations/brave",
+      // Task-1608: likewise.
+      "/api/integrations/tempo",
     ].sort(),
   );
   expect(host.querySelector('[aria-label="Personal access token"]')).toBeNull();
@@ -307,6 +309,64 @@ test("signed in: a Context7 or Brave Search card shows only where the gateway of
     ),
   ).toHaveLength(2);
   expect(host.innerHTML).not.toContain(KEY);
+});
+
+test("signed in: the Tempo card shows only where the gateway offers it, and its token is set by POST (Task-1608)", async () => {
+  const TOKEN = "fake-tempo-app-token-T1608-SENTINEL";
+  const ADDED_AT = new Date(2026, 11, 2, 9, 30).getTime();
+  let stored = false;
+  fetchMock.mockImplementation((input, init) => {
+    const path = String(input);
+    if (path === "/api/me")
+      return Promise.resolve(
+        answer(200, { userId: "u1", email: "p@example.org", label: "p" }),
+      );
+    if (path === "/api/integrations/tempo")
+      return Promise.resolve(
+        answer(
+          200,
+          stored
+            ? { configured: true, addedAt: ADDED_AT }
+            : { configured: false },
+        ),
+      );
+    if (path === "/api/integrations/tempo/set") {
+      expect(init?.method).toBe("POST");
+      expect(JSON.parse(String(init?.body))).toEqual({ key: TOKEN });
+      stored = true;
+      return Promise.resolve(
+        answer(200, { configured: true, addedAt: ADDED_AT }),
+      );
+    }
+    return Promise.resolve(answer(404, {}));
+  });
+  await render("/");
+  await vi.waitFor(() =>
+    expect(host.querySelector("#gateway-tempo-key")).not.toBeNull(),
+  );
+  expect(host.querySelector('section[aria-label="Tempo"]')).not.toBeNull();
+  // Context7 and Brave answered 404: their switches are off, so no cards.
+  expect(host.querySelector('section[aria-label="Context7"]')).toBeNull();
+  expect(host.querySelector('section[aria-label="Brave Search"]')).toBeNull();
+  const input = host.querySelector<HTMLInputElement>("#gateway-tempo-key")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )!.set!.call(input, TOKEN);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const add = [...host.querySelectorAll("button")].find(
+    (b) => b.textContent === "Add",
+  )!;
+  await act(async () => add.click());
+  await vi.waitFor(() => expect(host.textContent).toContain("Stored"));
+  expect(
+    fetchMock.mock.calls.filter(
+      ([path]) => String(path) === "/api/integrations/tempo",
+    ),
+  ).toHaveLength(2);
+  expect(host.innerHTML).not.toContain(TOKEN);
 });
 
 // --- the Atlassian callback's code (Task-1411, AC8) --------------------------

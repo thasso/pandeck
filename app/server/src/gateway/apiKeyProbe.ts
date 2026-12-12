@@ -4,7 +4,10 @@
  * `GET https://context7.com/api/v2/libs/search?libraryName=react` with
  * `Authorization: Bearer`, Brave's `GET
  * https://api.search.brave.com/res/v1/web/search?q=test&count=1` with
- * `X-Subscription-Token`. Fixed origins only; `endpoint` moves only where to
+ * `X-Subscription-Token`. A Tempo API token (Task-1608): `GET
+ * https://api.tempo.io/4/worklogs?from=2000-01-01&to=2000-01-01&limit=1` with
+ * `Authorization: Bearer`, a fixed past day so the path never changes.
+ * Fixed origins only; `endpoint` moves only where to
  * connect, for tests (TLS name and `Host` stay the origin's).
  *
  * The key is held in memory for this request; nothing here logs, and an
@@ -38,6 +41,11 @@ const PROBES: Record<
     host: "api.search.brave.com",
     path: "/res/v1/web/search?q=test&count=1",
     headers: (key) => ({ "X-Subscription-Token": key }),
+  },
+  tempo: {
+    host: "api.tempo.io",
+    path: "/4/worklogs?from=2000-01-01&to=2000-01-01&limit=1",
+    headers: (key) => ({ Authorization: `Bearer ${key}` }),
   },
 };
 

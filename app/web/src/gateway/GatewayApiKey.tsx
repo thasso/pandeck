@@ -66,6 +66,14 @@ const SERVICES: Record<
       "Create one in the Brave Search API dashboard. Brave checks it with one search before the gateway keeps it, and it is never shown again.",
     revoke: "The key stays valid at Brave until you delete it there.",
   },
+  tempo: {
+    name: "Tempo",
+    purpose:
+      "Your Tempo API token lets Pandeck's Tempo tools read and write your worklogs through this gateway. The gateway sends it to api.tempo.io only.",
+    where:
+      "Create one in Tempo under Settings → API integration, with the scopes to view and manage worklogs and to view accounts. Tempo checks it before the gateway keeps it, and it is never shown again.",
+    revoke: "The token stays valid at Tempo until you revoke it there.",
+  },
 };
 
 /** Fixed text per reason a stored key is not used. */

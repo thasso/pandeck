@@ -205,6 +205,32 @@
  *   or `{ok: false, code, status?}`, `code` one of `KEYED_API_FAILURES`,
  *   `status` only with `upstream_http`. Never a key or upstream text.
  *
+ * Tempo forwarding (1.12, Task-1608): Pandeck's own Tempo calls, with the
+ * user's Tempo API token from the vault added on the edge's tool host and
+ * sent only to `https://api.tempo.io/4` (`gatewayTools/tempoApi.ts`).
+ *
+ * - `tempo.api {route, id?, query, body?}`, exactly these keys and no
+ *   stream: `route` a name, `id` a string, `query` a flat object of
+ *   strings, `body` any JSON; the serialized request at most 1 MiB.
+ *   Anything else is `invalid_params`. With the edge's `tempo` switch off it
+ *   answers `tempo_not_offered` before any vault read. The host's closed
+ *   allowlist then admits `worklogs.list` (GET `/worklogs`, `from`, `to`,
+ *   `offset?`, `limit?`), `worklogs.search` (POST `/worklogs/search`,
+ *   `offset?`, `limit?`, an object body), `worklogs.create` (POST
+ *   `/worklogs`, an object body), `worklogs.update` (PUT `/worklogs/{id}`,
+ *   `id` 1-12 digits, an object body) and `accounts.list` (GET `/accounts`,
+ *   `offset?`, `limit?`): dates `YYYY-MM-DD`, numbers 1-7 digits, no other
+ *   key, `id` and a body only where named. Anything else answers
+ *   `tempo_not_allowed` before any vault read. The URL is built there from
+ *   the route; no caller path reaches it.
+ * - Exactly one upstream attempt, never repeated, whatever happens; no
+ *   redirect is followed. It answers `{ok: true, status, body, retryAfter}`
+ *   for every Tempo status, a 3xx included: `body` Tempo's text, at most
+ *   16 MiB as received, `retryAfter` a short `Retry-After` value or null. The
+ *   serialized answer is at most `TEMPO_API_ANSWER_MAX`, checked before it is
+ *   enqueued. Else `{ok: false, code}`, `code` one of `TEMPO_API_FAILURES`,
+ *   never upstream text. Retrying is Pandeck's decision.
+ *
  * Gateway → client: `accounts.changed {accounts}`, the full list after any
  * change, and `logins.event {loginId, accountId, event}`, each answered `{}`.
  */
@@ -234,6 +260,8 @@ import type {
   KeyedApiAnswer,
   KeyedApiRequest,
   PrepareAnswer,
+  TempoApiAnswer,
+  TempoApiRequest,
   ToolAnswer,
   ToolFailureCode,
 } from "./edgeTools.ts";
@@ -245,13 +273,16 @@ import type {
  * 1.6 (Task-1448) adds `github.api`, 1.7 (Task-1566) its `credential:
  * "pat"`, 1.8 (Task-1607) `forgejo.api`, 1.9 (Task-1610) OpenAI-compatible
  * accounts and `compat.save`, 1.10 (Task-1399) read-only, site-pinned `jira.api`,
- * 1.11 (Task-1609) `keyed.api` for Context7 and Brave Search.
+ * 1.11 (Task-1609) `keyed.api` for Context7 and Brave Search, 1.12
+ * (Task-1608) `tempo.api`.
  * Every 1.x peer still connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.11";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.12";
 export const JIRA_API_MINOR = 10;
 /** The minor that adds `keyed.api` (Task-1609): Pandeck sends it to no older edge. */
 export const KEYED_API_MINOR = 11;
+/** The minor that adds `tempo.api` (Task-1608): Pandeck sends it to no older edge. */
+export const TEMPO_API_MINOR = 12;
 
 const CLIENT_VERSION_RE =
   /^gateway-client\/(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
@@ -308,6 +339,7 @@ export const CLIENT_METHODS = {
   compatSave: "compat.save",
   jiraApi: "jira.api",
   keyedApi: "keyed.api",
+  tempoApi: "tempo.api",
   /** Gateway → client. */
   accountsChanged: "accounts.changed",
   loginEvent: "logins.event",
@@ -1467,6 +1499,107 @@ export function decodeKeyedApiAnswer(payload: Payload): KeyedApiAnswer {
       ...(typeof r.status === "number" ? { status: r.status } : {}),
     };
   throw new Error("Invalid keyed answer");
+}
+
+/**
+ * `tempo.api` (1.12, Task-1608): the local failures. A Tempo status, 4xx and
+ * 5xx included, is an answer, never one of these; an unknown code decodes
+ * as `failed`.
+ */
+export const TEMPO_API_FAILURES = new Set([
+  "tempo_not_allowed",
+  "tempo_not_offered",
+  "tempo_busy",
+  "key_not_connected",
+  "vault_locked",
+  "vault_unavailable",
+  "result_too_large",
+  "timeout",
+  "cancelled",
+  "failed",
+]);
+
+/** The serialized `tempo.api` request's bound, the collectors' (1 MiB). */
+export const TEMPO_API_MAX_REQUEST_BYTES = 1024 * 1024;
+/** The most of Tempo's answer body the edge reads (16 MiB). */
+export const TEMPO_API_MAX_BODY_BYTES = 16 * 1024 * 1024;
+/**
+ * The most a serialized `tempo.api` answer may take: Forgejo's ceiling,
+ * below the client's 102 MiB message limit. JSON escaping can make a body
+ * up to six times longer, so the edge measures the exact serialized answer
+ * and refuses a larger one `result_too_large` before it is enqueued.
+ */
+export const TEMPO_API_ANSWER_MAX = 56 * 1024 * 1024;
+/** A `Retry-After` value as the edge passes it on; else null. */
+const TEMPO_RETRY_AFTER_RE = /^[0-9A-Za-z ,:]{1,32}$/;
+
+/**
+ * A `tempo.api` request: exactly `route`, `query` and optionally `id` and
+ * `body`, the serialized JSON at most `TEMPO_API_MAX_REQUEST_BYTES`; anything
+ * else is `invalid_params`. Only the shape is checked here; the host's
+ * allowlist judges the route, the id, the query and whether a body belongs.
+ */
+export function decodeTempoApiRequest(payload: Payload): TempoApiRequest {
+  const r = record(payload.json);
+  if (!r || hasOtherStreams(payload)) invalid("Tempo API request");
+  if (Buffer.byteLength(JSON.stringify(r)) > TEMPO_API_MAX_REQUEST_BYTES)
+    invalid("Tempo API request (larger than 1 MiB)");
+  const query = record(r.query);
+  if (
+    Object.keys(r).some((k) => !["route", "id", "query", "body"].includes(k)) ||
+    typeof r.route !== "string" ||
+    r.route.length === 0 ||
+    r.route.length > 64 ||
+    (r.id !== undefined &&
+      (typeof r.id !== "string" || r.id.length === 0 || r.id.length > 64)) ||
+    !query ||
+    Object.values(query).some((v) => typeof v !== "string")
+  )
+    invalid("Tempo API request");
+  return {
+    route: r.route,
+    ...(typeof r.id === "string" ? { id: r.id } : {}),
+    query: query as Record<string, string>,
+    ...(Object.hasOwn(r, "body") ? { body: r.body } : {}),
+  };
+}
+
+/**
+ * A `tempo.api` answer: exact members, a status Tempo could send, a body of
+ * at most `TEMPO_API_MAX_BODY_BYTES`, a short `retryAfter` or null; unknown
+ * failure codes as `failed`. Anything else is malformed.
+ */
+export function decodeTempoApiAnswer(payload: Payload): TempoApiAnswer {
+  const r = record(payload.json);
+  if (!r || hasOtherStreams(payload)) throw new Error("Invalid Tempo answer");
+  if (
+    r.ok === true &&
+    Object.keys(r).length === 4 &&
+    Number.isInteger(r.status) &&
+    Number(r.status) >= 100 &&
+    Number(r.status) <= 599 &&
+    typeof r.body === "string" &&
+    Buffer.byteLength(r.body) <= TEMPO_API_MAX_BODY_BYTES &&
+    (r.retryAfter === null ||
+      (typeof r.retryAfter === "string" &&
+        TEMPO_RETRY_AFTER_RE.test(r.retryAfter)))
+  )
+    return {
+      ok: true,
+      status: Number(r.status),
+      body: r.body,
+      retryAfter: r.retryAfter as string | null,
+    };
+  if (
+    r.ok === false &&
+    typeof r.code === "string" &&
+    Object.keys(r).every((k) => ["ok", "code"].includes(k))
+  )
+    return {
+      ok: false,
+      code: TEMPO_API_FAILURES.has(r.code) ? r.code : "failed",
+    };
+  throw new Error("Invalid Tempo answer");
 }
 
 export function decodeGithubApiRequest(payload: Payload): GithubApiRequest {
