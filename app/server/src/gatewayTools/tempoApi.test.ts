@@ -393,6 +393,18 @@ it("answers result_too_large past the 16 MiB received bound, and when the exact 
   const answer = await forward(list, caller());
   expect(answer.ok && answer.body.length).toBe(16 * MiB);
 
+  // Invalid UTF-8 is replaced with three-byte U+FFFD sequences. The raw
+  // response fits, but the decoded body must still respect the client bound.
+  const invalidUtf8 = Buffer.alloc(6 * MiB, 0xff);
+  fake.handler = (_req, res) => {
+    res.writeHead(200);
+    res.end(invalidUtf8);
+  };
+  expect(await forward(list, caller())).toEqual({
+    ok: false,
+    code: "result_too_large",
+  });
+
   // One byte more is not.
   const over = Buffer.alloc(16 * MiB + 1, "a");
   fake.handler = (_req, res) => {

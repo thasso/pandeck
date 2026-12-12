@@ -224,13 +224,12 @@ function send(
       });
       response.on("aborted", () => finish({ code: "failed" }));
       response.on("error", () => finish({ code: "failed" }));
-      response.on("end", () =>
-        finish({
-          status,
-          body: Buffer.concat(chunks).toString("utf8"),
-          retryAfter,
-        }),
-      );
+      response.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        if (Buffer.byteLength(body, "utf8") > TEMPO_MAX_BODY_BYTES)
+          return finish({ code: "result_too_large" });
+        finish({ status, body, retryAfter });
+      });
     });
     req.end(call.body);
   });
