@@ -1082,6 +1082,25 @@ back to it, and only then scrolls. Landing in the right session at the wrong
 place is a broken link, so a jump that cannot load its target says so instead of
 quietly stopping at the tail.
 
+### Keyboard navigation
+
+App-wide keys register through `components/common/shortcuts.tsx` and are listed
+by its `?` help. A command key names the `primary` modifier, never a literal
+Ctrl or ⌘: it is ⌘ only inside the macOS shell, whose native menu claims just
+⌘N, ⌘R and ⇧⌘R, and Ctrl everywhere else — a browser on a Mac included, where ⌘P
+prints and ⌘K reaches the address bar.
+
+primary+P opens the session quick-select (`SessionQuickSelect` over the generic
+`common/QuickSelect`): a modal search over every session, the best match
+selected, ↑/↓ or primary+J/K to move and Enter to open. Own sessions rank above
+peers a coordinator still owns, and the working set above settled above
+archived; the archive loads on the first typed character. On wide screens the
+selected session's latest turns show beside the list on a connection of the
+dialog's own, which views a session only while the preview asks for it and
+releases it on every change — viewing marks a session read. The preview draws no
+composer and no failure notes, so its connection's failures are toasts
+(`lib/messageArrival.ts`, `preview`).
+
 ## Object panel: Details
 
 **Details** is the whole object panel — the inspector. On wide layouts it opens
