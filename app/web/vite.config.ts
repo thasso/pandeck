@@ -183,6 +183,9 @@ export const webAliases: Record<string, string> = {
   "@assistant/shared/usage": fileURLToPath(
     new URL("../shared/usage.ts", import.meta.url),
   ),
+  "@assistant/shared/hostMetrics": fileURLToPath(
+    new URL("../shared/hostMetrics.ts", import.meta.url),
+  ),
   "@assistant/shared/servedFiles": fileURLToPath(
     new URL("../shared/servedFiles.ts", import.meta.url),
   ),

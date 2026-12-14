@@ -25,6 +25,7 @@ import {
 } from "../lib/backlogTreeModel.ts";
 import { localStore } from "../lib/localStore.ts";
 import { persistentStore } from "../lib/persistentStore.ts";
+import type { HostDiskBarMode } from "../lib/hostMetricsDisplay.ts";
 import {
   DEFAULT_ATTENTION_FILTERS,
   normalizeAttentionFilters,
@@ -142,6 +143,14 @@ export interface Prefs {
    * keeps the `usage` topic on every route, but only ambiently (`docs/usage.md`).
    */
   headerUsage: boolean;
+  /**
+   * Draw the server machine's CPU/memory/network/disk meters in the desktop
+   * header. While shown (and the tab visible) it holds the `hostMetrics`
+   * topic, which keeps the server's sampler running (`docs/host-metrics.md`).
+   */
+  headerHostMetrics: boolean;
+  /** The header's disk meter: the fullest disk, or one segment per disk. */
+  headerDiskBar: HostDiskBarMode;
   /** Backlog status filter: the statuses shown. Empty or all-three = no filter. */
   backlogStatusFilter: TaskStatus[];
   /** Which Backlog view is on screen: the hand-arranged tree, or when-grouped Focus. */
@@ -244,6 +253,8 @@ const defaults: Prefs = {
   animateRightDrawer: true,
   animateListChanges: true,
   headerUsage: true,
+  headerHostMetrics: true,
+  headerDiskBar: "fullest",
   backlogStatusFilter: ["todo", "doing", "done"],
   backlogView: "backlog",
   backlogViewMode: "normal",
@@ -278,6 +289,7 @@ export function normalizeStoredPrefs(parsed: Partial<Prefs>): Prefs {
   return {
     ...applyPatch(defaults, known),
     layoutMode: normalizeLayoutMode(known.layoutMode),
+    headerDiskBar: known.headerDiskBar === "segments" ? "segments" : "fullest",
     textScale: normalizeTextScale(known.textScale),
     navSlots: normalizeNavSlots(known.navSlots),
     backlogView: normalizeBacklogView(known.backlogView),

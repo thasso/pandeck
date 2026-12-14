@@ -18,6 +18,7 @@ import {
 import { harnessRegistry } from "./harnesses/registry.ts";
 import { subscribePickerModelsChanged } from "./harnesses/models.ts";
 import { mergedSessionList } from "./harnesses/sessionList.ts";
+import { setHostMetricsBroadcaster } from "./hostMetrics/index.ts";
 import { setWorktreeBroadcaster } from "./worktrees/worktreeEvents.ts";
 import {
   onPresenceChange,
@@ -241,6 +242,9 @@ class SessionHub {
       broadcast: (msg) => this.broadcastTopic("usage", msg),
       hasClients: () => this.connections.size > 0,
     });
+    // Its sampler runs only while a connection holds the topic; connections
+    // report taking and releasing it (`docs/host-metrics.md`).
+    setHostMetricsBroadcaster((msg) => this.broadcastTopic("hostMetrics", msg));
     // Settings carry per-connection URLs (OAuth redirect URIs), so each client
     // builds its own copy instead of receiving one shared message.
     onSettingsChanged((change) => {
