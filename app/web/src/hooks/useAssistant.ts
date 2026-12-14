@@ -372,6 +372,7 @@ const defaultSettings: AppSettings = {
   forgejo: {
     enabled: false,
     baseUrl: "",
+    baseUrlFrom: "local",
     tokenConfigured: false,
     defaultOwner: "",
     credentialStore: "local",
@@ -1097,22 +1098,45 @@ const LIBRARY_STATE_FIELD = {
 } as const satisfies Record<LibraryTopic, keyof UIState>;
 const LIBRARY_TOPICS = Object.keys(LIBRARY_STATE_FIELD) as LibraryTopic[];
 
+/** One integration's gateway slice, updated in place of the others. */
+function updateGatewaySlice(
+  slices: GatewayStatusSlices,
+  integration: GatewayIntegration,
+  update: <T>(slice: LoadState<T>) => LoadState<T>,
+): GatewayStatusSlices {
+  switch (integration) {
+    case "github":
+      return { ...slices, github: update(slices.github) };
+    case "slack":
+      return { ...slices, slack: update(slices.slack) };
+    case "google":
+      return { ...slices, google: update(slices.google) };
+    case "forgejo":
+      return { ...slices, forgejo: update(slices.forgejo) };
+    case "context7":
+      return { ...slices, context7: update(slices.context7) };
+    case "brave":
+      return { ...slices, brave: update(slices.brave) };
+  }
+}
+
+const GATEWAY_INTEGRATIONS = Object.keys(
+  NO_GATEWAY_CHECKS,
+) as GatewayIntegration[];
+
 /** A disconnect fails every pending gateway check, keeping its data. */
 function gatewayChecksAfterDisconnect(
   slices: GatewayStatusSlices,
 ): GatewayStatusSlices {
   const retire = <T>(slice: LoadState<T>): LoadState<T> =>
     isPending(slice) ? failFrom(slice, CONNECTION_LOST) : slice;
-  const next = {
-    github: retire(slices.github),
-    slack: retire(slices.slack),
-    google: retire(slices.google),
-  };
-  return next.github === slices.github &&
-    next.slack === slices.slack &&
-    next.google === slices.google
-    ? slices
-    : next;
+  return GATEWAY_INTEGRATIONS.reduce(
+    (next, integration) =>
+      isPending<unknown>(slices[integration])
+        ? updateGatewaySlice(next, integration, retire)
+        : next,
+    slices,
+  );
 }
 
 const emptyInitial: UIState = {
@@ -6109,15 +6133,13 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
   if (action.kind === "gatewayCheckSent") {
     // Same query: a line already on screen stays and refreshes (R2).
     const { integration, checkId } = action;
-    const checks = state.gatewayChecks;
     return {
       ...state,
-      gatewayChecks:
-        integration === "github"
-          ? { ...checks, github: beginLoad(checks.github) }
-          : integration === "slack"
-            ? { ...checks, slack: beginLoad(checks.slack) }
-            : { ...checks, google: beginLoad(checks.google) },
+      gatewayChecks: updateGatewaySlice(
+        state.gatewayChecks,
+        integration,
+        beginLoad,
+      ),
       gatewayCheckIds: { ...state.gatewayCheckIds, [integration]: checkId },
     };
   }
@@ -6858,6 +6880,18 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
         settings: msg.settings,
         braveStatus: msg.status,
         error: null,
+        ...(msg.checkId !== undefined &&
+        msg.checkId === state.gatewayCheckIds.brave
+          ? {
+              gatewayChecks: {
+                ...state.gatewayChecks,
+                brave: settleGatewayCheck(
+                  state.gatewayChecks.brave,
+                  msg.status.gateway,
+                ),
+              },
+            }
+          : {}),
       };
     case "context7Status":
       return {
@@ -6865,6 +6899,18 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
         settings: msg.settings,
         context7Status: msg.status,
         error: null,
+        ...(msg.checkId !== undefined &&
+        msg.checkId === state.gatewayCheckIds.context7
+          ? {
+              gatewayChecks: {
+                ...state.gatewayChecks,
+                context7: settleGatewayCheck(
+                  state.gatewayChecks.context7,
+                  msg.status.gateway,
+                ),
+              },
+            }
+          : {}),
       };
     case "githubStatus":
       return {
@@ -6891,6 +6937,18 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
         settings: msg.settings,
         forgejoStatus: msg.status,
         error: null,
+        ...(msg.checkId !== undefined &&
+        msg.checkId === state.gatewayCheckIds.forgejo
+          ? {
+              gatewayChecks: {
+                ...state.gatewayChecks,
+                forgejo: settleGatewayCheck(
+                  state.gatewayChecks.forgejo,
+                  msg.status.gateway,
+                ),
+              },
+            }
+          : {}),
       };
     case "sessionList":
       // The session list reaches every connection (not just the session's
@@ -7324,43 +7382,19 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       // viewed chat. Consume even stale or uncorrelated integration errors so
       // they cannot reset chat state through the generic error path.
       if (integration !== undefined) {
-        const pending =
-          integration === "github"
-            ? isPending(state.gatewayChecks.github)
-            : integration === "slack"
-              ? isPending(state.gatewayChecks.slack)
-              : isPending(state.gatewayChecks.google);
         if (
           msg.checkId === undefined ||
           msg.checkId !== state.gatewayCheckIds[integration] ||
-          !pending
+          !isPending<unknown>(state.gatewayChecks[integration])
         )
           return state;
-        if (integration === "github")
-          return {
-            ...state,
-            gatewayChecks: {
-              ...state.gatewayChecks,
-              github: failFrom(
-                state.gatewayChecks.github,
-                "gateway_unavailable",
-              ),
-            },
-          };
-        if (integration === "slack")
-          return {
-            ...state,
-            gatewayChecks: {
-              ...state.gatewayChecks,
-              slack: failFrom(state.gatewayChecks.slack, "gateway_unavailable"),
-            },
-          };
         return {
           ...state,
-          gatewayChecks: {
-            ...state.gatewayChecks,
-            google: failFrom(state.gatewayChecks.google, "gateway_unavailable"),
-          },
+          gatewayChecks: updateGatewaySlice(
+            state.gatewayChecks,
+            integration,
+            (slice) => failFrom(slice, "gateway_unavailable"),
+          ),
         };
       }
       // Collection reads belong to the replica/archive scheduler, not the chat.
@@ -7861,11 +7895,17 @@ export interface AssistantActions {
   ) => void;
   testSlackSettings: (options?: GatewayCheckOptions) => void;
   updateBraveSettings: (patch: BraveSettingsPatch) => void;
-  saveAndTestBraveSettings: (patch: BraveSettingsPatch) => void;
-  testBraveSettings: () => void;
+  saveAndTestBraveSettings: (
+    patch: BraveSettingsPatch,
+    options?: GatewayCheckOptions,
+  ) => void;
+  testBraveSettings: (options?: GatewayCheckOptions) => void;
   updateContext7Settings: (patch: Context7SettingsPatch) => void;
-  saveAndTestContext7Settings: (patch: Context7SettingsPatch) => void;
-  testContext7Settings: () => void;
+  saveAndTestContext7Settings: (
+    patch: Context7SettingsPatch,
+    options?: GatewayCheckOptions,
+  ) => void;
+  testContext7Settings: (options?: GatewayCheckOptions) => void;
   updateGithubSettings: (patch: GithubSettingsPatch) => void;
   saveAndTestGithubSettings: (
     patch: GithubSettingsPatch,
@@ -7873,8 +7913,11 @@ export interface AssistantActions {
   ) => void;
   testGithubSettings: (options?: GatewayCheckOptions) => void;
   updateForgejoSettings: (patch: ForgejoSettingsPatch) => void;
-  saveAndTestForgejoSettings: (patch: ForgejoSettingsPatch) => void;
-  testForgejoSettings: () => void;
+  saveAndTestForgejoSettings: (
+    patch: ForgejoSettingsPatch,
+    options?: GatewayCheckOptions,
+  ) => void;
+  testForgejoSettings: (options?: GatewayCheckOptions) => void;
   /**
    * Declare which domain lists this browser is showing (see `BroadcastTopic`).
    * Idempotent: only the difference is sent, and subscribing delivers that
@@ -10158,14 +10201,30 @@ export function useAssistant({
         send({ type: "testSlackSettings", ...gatewayCheck("slack", options) }),
       updateBraveSettings: (patch) =>
         send({ type: "updateBraveSettings", patch }),
-      saveAndTestBraveSettings: (patch) =>
-        send({ type: "saveAndTestBraveSettings", patch }),
-      testBraveSettings: () => send({ type: "testBraveSettings" }),
+      saveAndTestBraveSettings: (patch, options) =>
+        send({
+          type: "saveAndTestBraveSettings",
+          patch,
+          ...gatewayCheck("brave", options),
+        }),
+      testBraveSettings: (options) =>
+        send({
+          type: "testBraveSettings",
+          ...gatewayCheck("brave", options),
+        }),
       updateContext7Settings: (patch) =>
         send({ type: "updateContext7Settings", patch }),
-      saveAndTestContext7Settings: (patch) =>
-        send({ type: "saveAndTestContext7Settings", patch }),
-      testContext7Settings: () => send({ type: "testContext7Settings" }),
+      saveAndTestContext7Settings: (patch, options) =>
+        send({
+          type: "saveAndTestContext7Settings",
+          patch,
+          ...gatewayCheck("context7", options),
+        }),
+      testContext7Settings: (options) =>
+        send({
+          type: "testContext7Settings",
+          ...gatewayCheck("context7", options),
+        }),
       updateGithubSettings: (patch) =>
         send({ type: "updateGithubSettings", patch }),
       saveAndTestGithubSettings: (patch, options) =>
@@ -10181,9 +10240,17 @@ export function useAssistant({
         }),
       updateForgejoSettings: (patch) =>
         send({ type: "updateForgejoSettings", patch }),
-      saveAndTestForgejoSettings: (patch) =>
-        send({ type: "saveAndTestForgejoSettings", patch }),
-      testForgejoSettings: () => send({ type: "testForgejoSettings" }),
+      saveAndTestForgejoSettings: (patch, options) =>
+        send({
+          type: "saveAndTestForgejoSettings",
+          patch,
+          ...gatewayCheck("forgejo", options),
+        }),
+      testForgejoSettings: (options) =>
+        send({
+          type: "testForgejoSettings",
+          ...gatewayCheck("forgejo", options),
+        }),
       setTopics: (topics) => {
         const next = new Set(topics);
         const added = [...next].filter(

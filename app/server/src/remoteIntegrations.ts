@@ -11,12 +11,15 @@
  * From gateway client 1.14 (Task-1631, Task-1464) Settings → GitHub, Slack
  * and Google read the gateway's personal access token, Slack and Google
  * connection through the same port, on every check and never cached.
+ * Since 1.15 (Task-1632) it also checks Forgejo, Context7 and Brave.
  */
 
 import type {
+  ForgejoGatewayStatus,
   GatewayCheckReason,
   GithubGatewayPatStatus,
   GoogleGatewayStatus,
+  KeyedGatewayStatus,
   SlackGatewayStatus,
 } from "@assistant/shared";
 
@@ -109,16 +112,20 @@ export interface RemoteIntegrationPort {
 }
 
 /**
- * The gateway's GitHub, Slack and Google status (gateway client 1.14,
- * Task-1631, Task-1464), as the client link offers it. Every read is fresh
- * and never throws: an older edge is `outdated`, every failure `unavailable`
- * with its closed reason.
+ * The gateway's credential status as the client link offers it. Every read
+ * is fresh and never throws: an older edge is `outdated`, every failure
+ * `unavailable` with its closed reason.
  */
 export interface RemoteGatewayStatusPort {
   /** The gateway's personal access token, with `check` tried at GitHub. */
   githubPat(check: boolean): Promise<GithubGatewayPatStatus>;
   slack(): Promise<SlackGatewayStatus>;
   google(): Promise<GoogleGatewayStatus>;
+  forgejo(check: boolean): Promise<ForgejoGatewayStatus>;
+  apiKey(
+    service: "context7" | "brave",
+    check: boolean,
+  ): Promise<KeyedGatewayStatus>;
 }
 
 let statusPort: RemoteGatewayStatusPort | undefined;
@@ -143,6 +150,32 @@ export const GATEWAY_STATUS_UNAVAILABLE = {
   state: "unavailable",
   reason: "gateway_unavailable",
 } as const;
+
+/** The Settings test result for a keyed service once the edge answers status. */
+export function keyedGatewayTestResult(
+  service: "context7" | "brave",
+  status: Exclude<KeyedGatewayStatus, { state: "outdated" }>,
+): { ok: boolean; message: string } {
+  const name = service === "context7" ? "Context7" : "Brave Search";
+  switch (status.state) {
+    case "connected":
+      return { ok: true, message: `The gateway's ${name} API key is valid.` };
+    case "absent":
+      return { ok: false, message: `No ${name} API key on your gateway.` };
+    case "problem":
+      return {
+        ok: false,
+        message:
+          status.problem === "rejected"
+            ? `${name} no longer accepts the API key on your gateway.`
+            : `The ${name} API key on your gateway must be entered again.`,
+      };
+    case "off":
+      return { ok: false, message: `Your gateway does not serve ${name}.` };
+    case "unavailable":
+      return { ok: false, message: "Could not check your gateway." };
+  }
+}
 
 /** What Settings shows of the gateway's Atlassian credential. */
 export interface AtlassianStatus {

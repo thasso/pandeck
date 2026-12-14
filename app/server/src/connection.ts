@@ -93,7 +93,10 @@ import { describeSttAvailability } from "./speech/sttConfig.ts";
 import { describeConversationAvailability } from "./speech/streamingSttConfig.ts";
 import { describeTtsAvailability } from "./speech/ttsConfig.ts";
 import { testSlackSettings } from "./slackSettings.ts";
-import { settingsStatusReply } from "./settingsStatusReply.ts";
+import {
+  settingsCheckClientMode,
+  settingsStatusReply,
+} from "./settingsStatusReply.ts";
 import { remoteIntegrationPort } from "./remoteIntegrations.ts";
 import { githubGatewayCoverage } from "./remoteGithub.ts";
 import { testTempoSettings } from "./tempoSettings.ts";
@@ -1159,15 +1162,15 @@ export class Connection implements Viewer {
       case "updateBraveSettings":
         return this.onUpdateBraveSettings(msg.patch);
       case "saveAndTestBraveSettings":
-        return this.onSaveAndTestBraveSettings(msg.patch);
+        return this.onSaveAndTestBraveSettings(msg.patch, msg.checkId);
       case "testBraveSettings":
-        return this.onTestBraveSettings();
+        return this.onTestBraveSettings(msg.checkId);
       case "updateContext7Settings":
         return this.onUpdateContext7Settings(msg.patch);
       case "saveAndTestContext7Settings":
-        return this.onSaveAndTestContext7Settings(msg.patch);
+        return this.onSaveAndTestContext7Settings(msg.patch, msg.checkId);
       case "testContext7Settings":
-        return this.onTestContext7Settings();
+        return this.onTestContext7Settings(msg.checkId);
       case "updateGithubSettings":
         return this.onUpdateGithubSettings(msg.patch);
       case "saveAndTestGithubSettings":
@@ -1177,9 +1180,9 @@ export class Connection implements Viewer {
       case "updateForgejoSettings":
         return this.onUpdateForgejoSettings(msg.patch);
       case "saveAndTestForgejoSettings":
-        return this.onSaveAndTestForgejoSettings(msg.patch);
+        return this.onSaveAndTestForgejoSettings(msg.patch, msg.checkId);
       case "testForgejoSettings":
-        return this.onTestForgejoSettings();
+        return this.onTestForgejoSettings(msg.checkId);
       case "memoryList":
         return this.onMemoryList(msg.requestId, msg.filter);
       case "memoryGet":
@@ -4120,29 +4123,36 @@ export class Connection implements Viewer {
 
   private async onSaveAndTestBraveSettings(
     patch: BraveSettingsPatch,
+    checkId: number | undefined,
   ): Promise<void> {
-    try {
-      await saveSettings({ brave: patch });
-      const status = await testBraveSettings();
-      this.send({ type: "braveStatus", status, settings: getSettings() });
-    } catch (err) {
-      this.send({
-        type: "error",
-        message: `Failed to save/test web search settings: ${errorText(err)}`,
-      });
-    }
+    this.send(
+      await settingsStatusReply(
+        "brave",
+        async () => {
+          await saveSettings({ brave: patch });
+          return testBraveSettings();
+        },
+        {
+          clientMode: settingsCheckClientMode("brave"),
+          settings: getSettings,
+          failure: "Failed to save/test web search settings",
+          checkId,
+        },
+      ),
+    );
   }
 
-  private async onTestBraveSettings(): Promise<void> {
-    try {
-      const status = await testBraveSettings();
-      this.send({ type: "braveStatus", status, settings: getSettings() });
-    } catch (err) {
-      this.send({
-        type: "error",
-        message: `Failed to test web search settings: ${errorText(err)}`,
-      });
-    }
+  private async onTestBraveSettings(
+    checkId: number | undefined,
+  ): Promise<void> {
+    this.send(
+      await settingsStatusReply("brave", testBraveSettings, {
+        clientMode: settingsCheckClientMode("brave"),
+        settings: getSettings,
+        failure: "Failed to test web search settings",
+        checkId,
+      }),
+    );
   }
 
   private async onUpdateContext7Settings(
@@ -4160,29 +4170,36 @@ export class Connection implements Viewer {
 
   private async onSaveAndTestContext7Settings(
     patch: Context7SettingsPatch,
+    checkId: number | undefined,
   ): Promise<void> {
-    try {
-      await saveSettings({ context7: patch });
-      const status = await testContext7Settings();
-      this.send({ type: "context7Status", status, settings: getSettings() });
-    } catch (err) {
-      this.send({
-        type: "error",
-        message: `Failed to save/test Context7 settings: ${errorText(err)}`,
-      });
-    }
+    this.send(
+      await settingsStatusReply(
+        "context7",
+        async () => {
+          await saveSettings({ context7: patch });
+          return testContext7Settings();
+        },
+        {
+          clientMode: settingsCheckClientMode("context7"),
+          settings: getSettings,
+          failure: "Failed to save/test Context7 settings",
+          checkId,
+        },
+      ),
+    );
   }
 
-  private async onTestContext7Settings(): Promise<void> {
-    try {
-      const status = await testContext7Settings();
-      this.send({ type: "context7Status", status, settings: getSettings() });
-    } catch (err) {
-      this.send({
-        type: "error",
-        message: `Failed to test Context7 settings: ${errorText(err)}`,
-      });
-    }
+  private async onTestContext7Settings(
+    checkId: number | undefined,
+  ): Promise<void> {
+    this.send(
+      await settingsStatusReply("context7", testContext7Settings, {
+        clientMode: settingsCheckClientMode("context7"),
+        settings: getSettings,
+        failure: "Failed to test Context7 settings",
+        checkId,
+      }),
+    );
   }
 
   private async onUpdateGithubSettings(
@@ -4249,29 +4266,36 @@ export class Connection implements Viewer {
 
   private async onSaveAndTestForgejoSettings(
     patch: ForgejoSettingsPatch,
+    checkId: number | undefined,
   ): Promise<void> {
-    try {
-      await saveSettings({ forgejo: patch });
-      const status = await testForgejoSettings();
-      this.send({ type: "forgejoStatus", status, settings: getSettings() });
-    } catch (err) {
-      this.send({
-        type: "error",
-        message: `Failed to save/test Forgejo settings: ${errorText(err)}`,
-      });
-    }
+    this.send(
+      await settingsStatusReply(
+        "forgejo",
+        async () => {
+          await saveSettings({ forgejo: patch });
+          return testForgejoSettings();
+        },
+        {
+          clientMode: settingsCheckClientMode("forgejo"),
+          settings: getSettings,
+          failure: "Failed to save/test Forgejo settings",
+          checkId,
+        },
+      ),
+    );
   }
 
-  private async onTestForgejoSettings(): Promise<void> {
-    try {
-      const status = await testForgejoSettings();
-      this.send({ type: "forgejoStatus", status, settings: getSettings() });
-    } catch (err) {
-      this.send({
-        type: "error",
-        message: `Failed to test Forgejo settings: ${errorText(err)}`,
-      });
-    }
+  private async onTestForgejoSettings(
+    checkId: number | undefined,
+  ): Promise<void> {
+    this.send(
+      await settingsStatusReply("forgejo", testForgejoSettings, {
+        clientMode: settingsCheckClientMode("forgejo"),
+        settings: getSettings,
+        failure: "Failed to test Forgejo settings",
+        checkId,
+      }),
+    );
   }
 
   private async onRefreshModels(requestId: string): Promise<void> {

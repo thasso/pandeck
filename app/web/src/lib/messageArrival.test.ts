@@ -35,7 +35,14 @@ function claim(homes: Partial<FailureHomes>): void {
 beforeEach(() => resetFailureHomes());
 
 it("does not announce Settings-owned gateway errors", () => {
-  for (const integration of ["github", "slack", "google"] as const) {
+  for (const integration of [
+    "github",
+    "slack",
+    "google",
+    "forgejo",
+    "context7",
+    "brave",
+  ] as const) {
     expect(
       arrivalMessage(
         {

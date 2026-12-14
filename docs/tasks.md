@@ -25,8 +25,9 @@ links, links to other Tasks, and two independent dates.
 An external link records which provider it points at (`slack`, `jira`, `github`,
 `forgejo`, `unknown`), inferred from the URL when the writer omits it. Only
 `forgejo` depends on configuration: it is self-hosted, so a link is classified
-against the instance base URL in Settings → Forgejo — host, port and base path,
-so an instance at `http://localhost:3000` does not claim every `localhost` link.
+against the effective instance base URL in Settings → Forgejo, using the host,
+port and base path. In client mode that URL comes from the gateway once learned.
+An instance at `http://localhost:3000` does not claim every `localhost` link.
 Until an instance is configured such a link reads as `unknown`, and that is not
 a permanent verdict: an `unknown` source is re-detected on every read, so links
 stored before the instance was configured become `forgejo` by themselves.

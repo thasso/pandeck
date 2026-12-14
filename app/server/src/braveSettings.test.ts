@@ -20,6 +20,7 @@ import {
   type KeyedAnswer,
   type KeyedRequest,
 } from "./remoteKeyedApi.ts";
+import { installTestGatewayStatusPort } from "./test/gatewayStatusPort.ts";
 
 const FIXTURE_KEY = "fixture-brave-key";
 const originalFetch = globalThis.fetch;
@@ -88,26 +89,100 @@ test("client mode: a key patch is refused with nothing written; clear and enable
   );
 });
 
-test("client mode: the Test asks the gateway with today's probe query and shows its fixed text", async () => {
-  const valid = gatewayMode({ ok: true, body: "{}" });
-  const ok = await testBraveSettings();
-  assert.deepEqual(
-    { ok: ok.ok, message: ok.message },
-    { ok: true, message: "The gateway's Brave Search API key is valid." },
-  );
-  assert.deepEqual(valid.seen, [
-    { service: "brave", route: "web.search", query: { q: "test", count: "1" } },
-  ]);
-  uninstall();
-  const rejected = gatewayMode({ ok: false, code: "key_rejected" });
-  const refused = await testBraveSettings();
-  assert.deepEqual(
-    { ok: refused.ok, message: refused.message },
-    {
-      ok: false,
-      message:
-        "Brave Search rejected the gateway's key; replace it on the gateway's page.",
-    },
-  );
-  assert.equal(rejected.fetchMock.mock.calls.length, 0);
+test("client mode: an old edge still gets the Brave probe when enabled", async () => {
+  const removeStatus = installTestGatewayStatusPort({
+    apiKey: async () => ({ state: "outdated" }),
+  });
+  try {
+    const valid = gatewayMode({ ok: true, body: "{}" });
+    const ok = await testBraveSettings();
+    assert.deepEqual(ok.gateway, { state: "outdated" });
+    assert.deepEqual(
+      { ok: ok.ok, message: ok.message },
+      { ok: true, message: "The gateway's Brave Search API key is valid." },
+    );
+    assert.deepEqual(valid.seen, [
+      {
+        service: "brave",
+        route: "web.search",
+        query: { q: "test", count: "1" },
+      },
+    ]);
+    uninstall();
+    const rejected = gatewayMode({ ok: false, code: "key_rejected" });
+    const refused = await testBraveSettings();
+    assert.deepEqual(
+      { ok: refused.ok, message: refused.message },
+      {
+        ok: false,
+        message:
+          "Brave Search rejected the gateway's key; replace it on the gateway's page.",
+      },
+    );
+    assert.equal(rejected.fetchMock.mock.calls.length, 0);
+    updateBraveSettings({ enabled: false });
+    const { checkedAt: _at, ...off } = await testBraveSettings();
+    assert.deepEqual(off, {
+      ok: true,
+      message: "Web search is disabled.",
+      gateway: { state: "outdated" },
+    });
+    assert.equal(rejected.seen.length, 1);
+  } finally {
+    removeStatus();
+  }
+});
+
+test("client mode: the 1.15 Brave status supplies the result without a second probe", async () => {
+  const { seen, fetchMock } = gatewayMode({ ok: true, body: "{}" });
+  const cases = [
+    [
+      { state: "connected" },
+      true,
+      "The gateway's Brave Search API key is valid.",
+    ],
+    [{ state: "absent" }, false, "No Brave Search API key on your gateway."],
+    [
+      { state: "problem", problem: "rejected" },
+      false,
+      "Brave Search no longer accepts the API key on your gateway.",
+    ],
+    [
+      { state: "problem", problem: "reconnect" },
+      false,
+      "The Brave Search API key on your gateway must be entered again.",
+    ],
+    [{ state: "off" }, false, "Your gateway does not serve Brave Search."],
+    [
+      { state: "unavailable", reason: "vault_locked" },
+      false,
+      "Could not check your gateway.",
+    ],
+  ] as const;
+  let gateway: (typeof cases)[number][0] = cases[0][0];
+  const apiKey = vi.fn(async () => gateway);
+  const removeStatus = installTestGatewayStatusPort({ apiKey });
+  try {
+    for (const [view, ok, message] of cases) {
+      gateway = view;
+      const { checkedAt, ...status } = await testBraveSettings();
+      assert.equal(typeof checkedAt, "number");
+      assert.deepEqual(status, { ok, message, gateway });
+    }
+    updateBraveSettings({ enabled: false });
+    const { checkedAt: _at, ...off } = await testBraveSettings();
+    assert.deepEqual(off, {
+      ok: true,
+      message: "Web search is disabled.",
+      gateway,
+    });
+    assert.deepEqual(
+      apiKey.mock.calls,
+      Array.from({ length: cases.length + 1 }, () => ["brave", true]),
+    );
+    assert.deepEqual(seen, []);
+    assert.equal(fetchMock.mock.calls.length, 0);
+  } finally {
+    removeStatus();
+  }
 });

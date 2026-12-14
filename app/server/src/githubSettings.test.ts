@@ -467,6 +467,8 @@ test("Task-1631 AC7: client mode's test carries the gateway's token state, a che
     },
     slack: unused,
     google: unused,
+    forgejo: unused,
+    apiKey: unused,
   });
   try {
     for (const state of [

@@ -902,6 +902,12 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
   setting("forgejo.baseUrl", "forgejo", "Instance URL", STRING, {
     hint: "Moving to another host clears the saved token.",
   }),
+  readonly(
+    "forgejo.baseUrlFrom",
+    "forgejo",
+    "Base URL source",
+    "This server's setting, or the credential gateway's Forgejo instance in client mode.",
+  ),
   secret(
     "forgejo.token",
     "forgejo",

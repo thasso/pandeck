@@ -8,7 +8,13 @@
  * temp `HOME`; every value is fake.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -30,6 +36,7 @@ const { subscribeIntegrationToolChanges } =
   await import("./integrationToolChanges.ts");
 const { updateJiraSettings } = await import("./jiraSettings.ts");
 const { updateSlackSettings } = await import("./slackSettings.ts");
+const forgejoSettings = await import("./forgejoSettings.ts");
 const { WorkerConnection, WorkerMethodError } =
   await import("./workerProtocol/connection.ts");
 const { socketEndpoint } =
@@ -1831,6 +1838,9 @@ test("integrations.status: each refusal is a closed reason and a malformed answe
       await port.githubPat(false),
       await port.slack(),
       await port.google(),
+      await port.forgejo(true),
+      await port.apiKey("context7", true),
+      await port.apiKey("brave", true),
     ]) {
       results.push(result);
       assert.deepEqual(result, unavailable, code);
@@ -1881,4 +1891,240 @@ test("integrations.status: each refusal is a closed reason and a malformed answe
   results.push(status);
   for (const text of [...results.map((r) => JSON.stringify(r)), ...logs])
     assert.ok(!text.includes(STATUS_SENTINEL), text);
+});
+
+// --- 1.15: instance hello and the three credential checks (Task-1632) -------
+
+function forgejoHello(instance: unknown): StubHandler {
+  return async () =>
+    encodeClientMessage({
+      clientId: "c-stub",
+      userId: "u-stub",
+      forgejoInstance: instance,
+    });
+}
+
+test("hello uses the gateway's minor and never reads an old or malformed instance", async () => {
+  const { remoteGatewayStatusPort } = await import("./remoteIntegrations.ts");
+  const remember = vi.spyOn(forgejoSettings, "rememberGatewayForgejoInstance");
+  const forget = vi.spyOn(forgejoSettings, "forgetGatewayForgejoInstance");
+  forgejoSettings.updateForgejoSettings({
+    enabled: true,
+    baseUrl: "https://old.test",
+  });
+  try {
+    for (const [version, instance, expected, source] of [
+      ["1.15", "https://g.test", "https://g.test", "gateway"],
+      ["1.15", "http://malformed.test", "https://g.test", "gateway"],
+      ["1.14", "https://ignored.test", "https://old.test", "local"],
+      ["1.15", null, "", "gateway"],
+    ] as const) {
+      remember.mockClear();
+      forget.mockClear();
+      const seen: unknown[] = [];
+      const logs: string[] = [];
+      const edge = await stubEdge(
+        {
+          [CLIENT_METHODS.hello]: forgejoHello(instance),
+          [CLIENT_METHODS.integrationStatus]: async (payload) => {
+            const { integration } = payload.json as { integration: string };
+            if (integration === "atlassian")
+              return encodeClientMessage({ connected: false });
+            seen.push(payload.json);
+            return encodeClientMessage(
+              integration === "forgejo"
+                ? { token: { configured: true, login: "alice" } }
+                : { key: { configured: true } },
+            );
+          },
+        },
+        `gateway-client/${version}`,
+      );
+      const link = startGatewayClientLink({
+        socketPath: edge.socketPath,
+        relayPort: 1,
+        log: (msg) => logs.push(msg),
+      });
+      open.push(link);
+      assert.equal(await link.ready, true);
+      assert.equal(forgejoSettings.getForgejoBaseUrl(), expected);
+      assert.equal(forgejoSettings.getForgejoSettings().baseUrlFrom, source);
+      const port = remoteGatewayStatusPort()!;
+      const results = [
+        await port.forgejo(true),
+        await port.apiKey("context7", true),
+        await port.apiKey("brave", true),
+      ];
+      if (version === "1.14") {
+        assert.deepEqual(forget.mock.calls, [[]]);
+        assert.deepEqual(remember.mock.calls, []);
+        assert.deepEqual(seen, []);
+        assert.deepEqual(
+          results,
+          Array.from({ length: 3 }, () => ({ state: "outdated" })),
+        );
+      } else {
+        if (instance === "http://malformed.test") {
+          assert.deepEqual(remember.mock.calls, []);
+          assert.ok(
+            logs.some((msg) =>
+              msg.includes("did not name a valid Forgejo instance"),
+            ),
+          );
+          assert.ok(logs.every((msg) => !msg.includes("malformed.test")));
+        } else {
+          assert.deepEqual(remember.mock.calls, [[instance ?? ""]]);
+        }
+        assert.deepEqual(forget.mock.calls, []);
+        assert.deepEqual(
+          seen,
+          ["forgejo", "context7", "brave"].map((integration) => ({
+            integration,
+            check: true,
+          })),
+        );
+        assert.deepEqual(results, [
+          { state: "connected", login: "alice" },
+          { state: "connected" },
+          { state: "connected" },
+        ]);
+      }
+      await link.close();
+      open.splice(open.indexOf(link), 1);
+    }
+  } finally {
+    remember.mockRestore();
+    forget.mockRestore();
+    forgejoSettings.forgetGatewayForgejoInstance();
+  }
+});
+
+test("Forgejo and keyed malformed answers and refusals become closed Settings status", async () => {
+  const { remoteGatewayStatusPort } = await import("./remoteIntegrations.ts");
+  const { testContext7Settings, updateContext7Settings } =
+    await import("./context7Settings.ts");
+  const { testBraveSettings, updateBraveSettings } =
+    await import("./braveSettings.ts");
+  let answer: StubHandler = async () => ({});
+  const edge = await stubEdge({
+    [CLIENT_METHODS.hello]: forgejoHello(null),
+    [CLIENT_METHODS.integrationStatus]: (payload, signal) => {
+      const { integration } = payload.json as { integration: string };
+      if (integration === "atlassian")
+        return Promise.resolve(encodeClientMessage({ connected: false }));
+      return answer(payload, signal);
+    },
+  });
+  const logs: string[] = [];
+  const link = startGatewayClientLink({
+    socketPath: edge.socketPath,
+    relayPort: 1,
+    log: (msg) => logs.push(msg),
+  });
+  open.push(link);
+  assert.equal(await link.ready, true);
+  const port = remoteGatewayStatusPort()!;
+  const unavailable = { state: "unavailable", reason: "gateway_unavailable" };
+  for (const token of [
+    { configured: true, login: `${STATUS_SENTINEL} invalid` },
+    { configured: true, problem: STATUS_SENTINEL },
+    STATUS_SENTINEL,
+  ]) {
+    answer = async () => encodeClientMessage({ token });
+    assert.deepEqual(await port.forgejo(true), unavailable);
+  }
+  for (const service of ["context7", "brave"] as const) {
+    answer = async () => encodeClientMessage({});
+    assert.deepEqual(await port.apiKey(service, true), unavailable);
+    answer = async () =>
+      encodeClientMessage({
+        key: { configured: true, problem: STATUS_SENTINEL },
+      });
+    assert.deepEqual(await port.apiKey(service, true), unavailable);
+  }
+  answer = async () => {
+    throw new WorkerMethodError(STATUS_SENTINEL, STATUS_SENTINEL);
+  };
+  assert.deepEqual(await port.forgejo(true), unavailable);
+  answer = async () => {
+    throw new WorkerMethodError("vault_locked", STATUS_SENTINEL);
+  };
+  forgejoSettings.updateForgejoSettings({ enabled: true });
+  updateContext7Settings({ enabled: true });
+  updateBraveSettings({ enabled: true });
+  for (const result of [
+    await forgejoSettings.testForgejoSettings(),
+    await testContext7Settings(),
+    await testBraveSettings(),
+  ]) {
+    const { checkedAt, ...status } = result;
+    assert.equal(typeof checkedAt, "number");
+    assert.deepEqual(status, {
+      ok: false,
+      message: "Could not check your gateway.",
+      gateway: { state: "unavailable", reason: "vault_locked" },
+    });
+  }
+  assert.ok(logs.every((msg) => !msg.includes(STATUS_SENTINEL)));
+  forgejoSettings.forgetGatewayForgejoInstance();
+});
+
+test("a failed instance cache write retries on the next identical hello and survives reload", async () => {
+  forgejoSettings.forgetGatewayForgejoInstance();
+  forgejoSettings.updateForgejoSettings({
+    enabled: true,
+    baseUrl: "https://old.test",
+    token: "forgejo-local-fixture",
+  });
+  const path = join(DATA_DIR, "settings", "forgejo.json");
+  const blocked = `${path}.tmp`;
+  mkdirSync(blocked);
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const edge = await stubEdge({
+    [CLIENT_METHODS.hello]: forgejoHello("https://g.test"),
+  });
+  const link = linkTo(edge.socketPath);
+  try {
+    assert.equal(await link.ready, true);
+    assert.equal(forgejoSettings.getForgejoBaseUrl(), "https://g.test");
+    assert.equal(
+      Object.hasOwn(JSON.parse(readFileSync(path, "utf8")), "gatewayBaseUrl"),
+      false,
+    );
+    assert.deepEqual(warning.mock.calls, [
+      ["[forgejo-settings] could not save the remembered gateway instance"],
+    ]);
+    rmSync(blocked, { recursive: true });
+    edge.connections[0]!.end("force the next hello");
+    await vi.waitFor(
+      () => {
+        assert.equal(
+          JSON.parse(readFileSync(path, "utf8")).gatewayBaseUrl,
+          "https://g.test",
+        );
+      },
+      { timeout: 8_000 },
+    );
+    assert.equal(edge.connections.length, 2);
+    await link.close();
+    open.splice(open.indexOf(link), 1);
+    await vi.dynamicImportSettled();
+    vi.resetModules();
+    const reloaded = await import("./forgejoSettings.ts");
+    const { installRemoteForgejo } = await import("./remoteForgejo.ts");
+    assert.equal(reloaded.getForgejoBaseUrl(), "https://old.test");
+    const gateway = installRemoteForgejo({
+      call: () => Promise.reject(new Error("unreachable")),
+    });
+    try {
+      assert.equal(reloaded.getForgejoBaseUrl(), "https://g.test");
+      assert.equal(reloaded.getForgejoSettings().baseUrlFrom, "gateway");
+      assert.equal(reloaded.getForgejoSettings().tokenConfigured, true);
+    } finally {
+      gateway.uninstall();
+    }
+  } finally {
+    warning.mockRestore();
+    rmSync(blocked, { force: true, recursive: true });
+  }
 });

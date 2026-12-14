@@ -8,9 +8,19 @@
 import assert from "node:assert/strict";
 import { test, vi } from "vitest";
 import type { GithubTokenConfig } from "./githubClient.ts";
-import type { ForgejoApiConfig } from "./forgejoClient.ts";
+import type {
+  ForgejoApiConfig,
+  ForgejoGatewayRequest,
+} from "./forgejoClient.ts";
+import * as gitExec from "./gitExec.ts";
+import { installRemoteForgejo } from "./remoteForgejo.ts";
 import { getGithubToolConfig } from "./githubSettings.ts";
-import { getForgejoToolConfig } from "./forgejoSettings.ts";
+import {
+  getForgejoToolConfig,
+  rememberGatewayForgejoInstance,
+  forgetGatewayForgejoInstance,
+  updateForgejoSettings,
+} from "./forgejoSettings.ts";
 import { GIT_PUSH_PREFIX } from "./gateway/gitPush.ts";
 
 vi.mock("./githubSettings.ts", async (importActual) => ({
@@ -35,6 +45,7 @@ import {
   forgejoReadyPullRequestTitle,
   canonicalGithubPushUrl,
   hostingProviderFor,
+  hostingProviderForRepo,
   type RemoteRepoRef,
   invalidateRepositoryCapabilities,
   parseRemoteUrl,
@@ -68,6 +79,56 @@ function forgejoProvider(
     signal,
   );
 }
+
+test("the remembered Forgejo instance selects the provider and names the gateway request", async () => {
+  updateForgejoSettings({ enabled: true, baseUrl: "https://old.test" });
+  const checkout = gitExec.checkoutGitOn("server");
+  const gitOptional = vi.fn(async () => ({
+    code: 0,
+    stdout: "git@g.test:o/r.git\n",
+    stderr: "",
+  }));
+  const git = vi
+    .spyOn(gitExec, "checkoutGitOn")
+    .mockReturnValue({ ...checkout, gitOptional });
+  const requests: ForgejoGatewayRequest[] = [];
+  const handle = installRemoteForgejo({
+    call: async (request) => {
+      requests.push(request);
+      return {
+        ok: true,
+        answer: {
+          status: 200,
+          totalCount: null,
+          location: null,
+          body: Buffer.from('{"number":1,"state":"open"}'),
+          truncated: false,
+          login: "alice",
+        },
+      };
+    },
+  });
+  handle.connected(true);
+  try {
+    rememberGatewayForgejoInstance("https://g.test");
+    const provider = await hostingProviderForRepo("server", "/fake/repo");
+    assert.deepEqual(gitOptional.mock.calls, [
+      [["remote", "get-url", "--push", "origin"], "/fake/repo", undefined],
+    ]);
+    assert.equal(provider?.kind, "forgejo");
+    assert.equal(provider.repoWebUrl, "https://g.test/o/r");
+    await provider.pullRequestDetail(1);
+    assert.deepEqual(
+      requests.map(({ instance, path }) => [instance, path]),
+      [["https://g.test", "/repos/o/r/pulls/1"]],
+    );
+  } finally {
+    git.mockRestore();
+    forgetGatewayForgejoInstance();
+    handle.uninstall();
+    updateForgejoSettings({ enabled: false, baseUrl: "" });
+  }
+});
 
 test("parses ssh remotes with ports", () => {
   assert.deepEqual(

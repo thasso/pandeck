@@ -5,9 +5,23 @@
  * keeps its `error` reply.
  */
 import assert from "node:assert/strict";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "vitest";
 import type { AppSettings } from "@assistant/shared";
-import { settingsStatusReply } from "./settingsStatusReply.ts";
+import { DATA_DIR } from "./config.ts";
+import { getBraveSettings } from "./braveSettings.ts";
+import { getContext7Settings } from "./context7Settings.ts";
+import {
+  getForgejoSettings,
+  updateForgejoSettings,
+} from "./forgejoSettings.ts";
+import { installRemoteForgejo } from "./remoteForgejo.ts";
+import { installRemoteKeyedApiPort } from "./remoteKeyedApi.ts";
+import {
+  settingsCheckClientMode,
+  settingsStatusReply,
+} from "./settingsStatusReply.ts";
 
 const SETTINGS = { marker: "settings" } as unknown as AppSettings;
 const settings = () => SETTINGS;
@@ -38,7 +52,14 @@ test("a test's status is the reply, with settings and the checkId", async () => 
 });
 
 test("client mode: a thrown test is a complete failed status, the gateway unavailable", async () => {
-  for (const integration of ["github", "slack", "google"] as const) {
+  for (const integration of [
+    "github",
+    "slack",
+    "google",
+    "forgejo",
+    "context7",
+    "brave",
+  ] as const) {
     const before = Date.now();
     const reply = await settingsStatusReply(
       integration,
@@ -66,6 +87,104 @@ test("client mode: a thrown test is a complete failed status, the gateway unavai
     });
   }
 });
+
+test.each(["forgejo", "context7", "brave"] as const)(
+  "%s settings check has one correlated terminal reply",
+  async (integration) => {
+    const status = {
+      ok: true,
+      checkedAt: 1,
+      message: "Saved",
+      gateway: { state: "connected" },
+    } as const;
+    const test = () => Promise.resolve(status);
+    const failedTest = () => Promise.reject(new Error("offline"));
+    const unusable = () => {
+      throw new Error("unreadable");
+    };
+    const opts = {
+      clientMode: true,
+      settings,
+      failure: "Test failed",
+      checkId: 7,
+    };
+    assert.deepEqual(await settingsStatusReply(integration, test, opts), {
+      type: `${integration}Status`,
+      status,
+      settings: SETTINGS,
+      checkId: 7,
+    });
+    assert.deepEqual(
+      await settingsStatusReply(integration, failedTest, {
+        ...opts,
+        settings: unusable,
+      }),
+      {
+        type: "error",
+        message: "Test failed: offline",
+        integration,
+        checkId: 7,
+      },
+    );
+    assert.deepEqual(
+      await settingsStatusReply(integration, test, {
+        ...opts,
+        settings: unusable,
+      }),
+      {
+        type: "error",
+        message: "Test failed: unreadable",
+        integration,
+        checkId: 7,
+      },
+    );
+    assert.deepEqual(
+      await settingsStatusReply(integration, failedTest, {
+        ...opts,
+        clientMode: false,
+      }),
+      {
+        type: "error",
+        message: "Test failed: offline",
+      },
+    );
+  },
+);
+
+test.each([
+  ["forgejo", getForgejoSettings],
+  ["context7", getContext7Settings],
+  ["brave", getBraveSettings],
+] as const)(
+  "%s mode is determined by the installed transport even with a corrupt file",
+  (integration, read) => {
+    const dir = join(DATA_DIR, "settings");
+    const path = join(dir, `${integration}.json`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path, "not JSON", { mode: 0o600 });
+    const call = () => Promise.reject(new Error("unexpected call"));
+    const uninstall =
+      integration === "forgejo"
+        ? installRemoteForgejo({ call }).uninstall
+        : installRemoteKeyedApiPort({ state: () => "ready", call });
+    try {
+      if (integration === "forgejo")
+        assert.throws(
+          () => updateForgejoSettings({ token: "local-test-fixture" }),
+          {
+            message:
+              "In client mode the Forgejo token lives on the gateway. Enter it on the gateway's page.",
+          },
+        );
+      assert.throws(read, /Failed to read/);
+      assert.equal(settingsCheckClientMode(integration), true);
+    } finally {
+      uninstall();
+      rmSync(path);
+    }
+    assert.equal(settingsCheckClientMode(integration), false);
+  },
+);
 
 test("server mode keeps its error reply; client settings-read failures retain gateway correlation", async () => {
   assert.deepEqual(

@@ -79,6 +79,8 @@ async function inClientMode<T>(run: () => Promise<T>): Promise<T> {
     githubPat: unused,
     slack: unused,
     google: () => Promise.resolve(googleGateway),
+    forgejo: unused,
+    apiKey: unused,
   });
   try {
     return await run();

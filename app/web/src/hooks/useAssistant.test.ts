@@ -3628,3 +3628,179 @@ describe("client-mode gateway checks (Task-1631)", () => {
     expect(state.gatewayChecks.google).toEqual({ status: "idle" });
   });
 });
+
+describe("client-mode gateway checks for Forgejo, Context7 and Brave (Task-1632)", () => {
+  const CASES = [
+    {
+      integration: "forgejo",
+      type: "forgejoStatus",
+      A: { state: "connected", login: "alice" },
+      B: { state: "absent" },
+    },
+    {
+      integration: "context7",
+      type: "context7Status",
+      A: { state: "connected" },
+      B: { state: "problem", problem: "rejected" },
+    },
+    {
+      integration: "brave",
+      type: "braveStatus",
+      A: { state: "connected" },
+      B: { state: "off" },
+    },
+  ] as const;
+
+  for (const { integration, type, A, B } of CASES) {
+    const others = (
+      ["github", "slack", "google", "forgejo", "context7", "brave"] as const
+    ).filter((other) => other !== integration);
+    const sent = (state: UIState, checkId: number) =>
+      reduceAssistantState(state, {
+        kind: "gatewayCheckSent",
+        integration,
+        checkId,
+      });
+    const reply = (state: UIState, gateway: unknown, checkId?: number) =>
+      apply(
+        {
+          type,
+          status: {
+            ok: true,
+            checkedAt: 1,
+            message: "checked",
+            ...(gateway !== undefined ? { gateway } : {}),
+          },
+          settings: state.settings,
+          ...(checkId !== undefined ? { checkId } : {}),
+        } as ServerMessage,
+        state,
+      );
+    const slice = (state: UIState) => state.gatewayChecks[integration];
+
+    describe(integration, () => {
+      it("idle → loading on a client-mode send → ready → refreshing on a re-send → ready, leaving the other slices idle", () => {
+        let state = createInitialState();
+        expect(slice(state)).toEqual({ status: "idle" });
+        state = sent(state, 1);
+        expect(slice(state)).toEqual({ status: "loading" });
+        state = reply(state, A, 1);
+        expect(slice(state)).toEqual({ status: "ready", data: A });
+        state = sent(state, 2);
+        expect(slice(state)).toEqual({ status: "refreshing", data: A });
+        state = reply(state, B, 2);
+        expect(slice(state)).toEqual({ status: "ready", data: B });
+        expect(state.gatewayCheckIds[integration]).toBe(2);
+        for (const other of others) {
+          expect(state.gatewayChecks[other]).toEqual({ status: "idle" });
+          expect(state.gatewayCheckIds[other]).toBe(0);
+        }
+      });
+
+      it("refreshing plus a matching unavailable reply is an error with the data kept; a reply without the field is gateway_unavailable", () => {
+        let state = reply(sent(createInitialState(), 1), A, 1);
+        state = reply(
+          sent(state, 2),
+          { state: "unavailable", reason: "unreachable" },
+          2,
+        );
+        expect(slice(state)).toEqual({
+          status: "error",
+          error: "unreachable",
+          data: A,
+        });
+        state = reply(sent(state, 3), undefined, 3);
+        expect(slice(state)).toEqual({
+          status: "error",
+          error: "gateway_unavailable",
+          data: A,
+        });
+      });
+
+      it("a reply without a checkId (server mode) leaves the slice unchanged, idle or pending", () => {
+        let state = reply(createInitialState(), A);
+        expect(slice(state)).toEqual({ status: "idle" });
+        expect(state.gatewayChecks).toBe(createInitialState().gatewayChecks);
+        state = reply(sent(state, 1), A);
+        expect(slice(state)).toEqual({ status: "loading" });
+      });
+
+      it("overlapping checks: only the newest settles, an older reply before or after changes nothing", () => {
+        let state = reply(sent(createInitialState(), 1), A, 1);
+        state = sent(sent(state, 2), 3);
+        state = reply(state, B, 2);
+        expect(slice(state)).toEqual({ status: "refreshing", data: A });
+        state = reply(state, B, 3);
+        expect(slice(state)).toEqual({ status: "ready", data: B });
+        const settled = slice(state);
+        state = reply(state, A, 2);
+        expect(slice(state)).toBe(settled);
+      });
+
+      it("a disconnect retires a pending check to connection_lost with its data; a settled slice stays", () => {
+        let state = { ...createInitialState(), connected: true };
+        state = reply(sent(state, 1), A, 1);
+        const settled = reduceAssistantState(state, {
+          kind: "status",
+          connected: false,
+        });
+        expect(slice(settled)).toBe(slice(state));
+        state = reduceAssistantState(sent(state, 2), {
+          kind: "status",
+          connected: false,
+        });
+        expect(slice(state)).toEqual({
+          status: "error",
+          error: "connection_lost",
+          data: A,
+        });
+      });
+
+      it("a correlated error settles only the matching pending slice and leaves chat state alone", () => {
+        let state = reply(sent(createInitialState(), 1), A, 1);
+        state = {
+          ...state,
+          runState: "running",
+          liveStreams: [{} as UIState["liveStreams"][number]],
+          error: "existing chat error",
+          streaming: true,
+        };
+        state = sent(sent(state, 2), 3);
+        const error = (checkId?: number) =>
+          ({
+            type: "error",
+            message: "settings unavailable",
+            integration,
+            ...(checkId !== undefined ? { checkId } : {}),
+          }) as ServerMessage;
+        expect(apply(error(2), state)).toBe(state);
+        expect(apply(error(), state)).toBe(state);
+        const current = apply(error(3), state);
+        expect(slice(current)).toEqual({
+          status: "error",
+          error: "gateway_unavailable",
+          data: A,
+        });
+        expect(current.runState).toBe("running");
+        expect(current.liveStreams).toBe(state.liveStreams);
+        expect(current.streaming).toBe(true);
+        expect(current.error).toBe("existing chat error");
+        // Settled: a repeat of the same error changes nothing.
+        expect(apply(error(3), current)).toBe(current);
+        // Another integration's error never touches this slice.
+        const other = others[0]!;
+        expect(
+          apply(
+            {
+              type: "error",
+              message: "settings unavailable",
+              integration: other,
+              checkId: 3,
+            } as ServerMessage,
+            state,
+          ),
+        ).toBe(state);
+      });
+    });
+  }
+});

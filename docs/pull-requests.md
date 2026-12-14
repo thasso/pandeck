@@ -407,8 +407,11 @@ with its fixed text. Server mode is unchanged.
 
 - **Config.** `getForgejoToolConfig()` answers the gateway config
   (`{baseUrl, gateway}`) whenever the client link is installed, whatever the
-  local token. `baseUrl` stays the Settings value: a request is sent only when
-  it names the gateway's instance after normalization, else the edge answers
+  local token. `baseUrl` is the effective URL: the instance the gateway named in
+  `client.hello` from gateway client 1.15 onward, or the local Settings value
+  until the gateway names one. The client remembers the gateway's answer across
+  disconnects and restarts and discards it when it connects to an older edge.
+  The edge still verifies the requested instance after normalization and answers
   `forgejo_other_instance` before any vault or network I/O and the call fails
   with "Settings → Forgejo names another one."
 - **Requests.** `forgejoRequest` sends
@@ -435,9 +438,10 @@ with its fixed text. Server mode is unchanged.
   Check validates the token without rewriting the record. Team caches are keyed
   by instance and login; an answer under another principal is neither kept nor
   used. Local-token login caching is unchanged.
-- **Settings.** Settings → Forgejo keeps the base URL, default owner and toggle.
-  The token field is hidden, and a token patch is refused before anything is
-  read or written (`docs/settings.md`).
+- **Settings.** Settings → Forgejo keeps the default owner and toggle. In client
+  mode it shows the effective instance read-only and checks the gateway's token
+  status. Token patches and attempts to retarget the instance are refused
+  (`docs/settings.md`).
 
 ## Repository pull-request capabilities
 

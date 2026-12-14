@@ -2066,7 +2066,7 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.14`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.15`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
@@ -2075,12 +2075,17 @@ path above.
   Task-1399, 1.11 `keyed.api`, Task-1609, 1.12 `tempo.api`, Task-1608, 1.13 the
   gateway's `tools.changed`, `tools.list`'s `localToolsOff` and `github.api`'s
   `tool`, Task-1551, 1.14 `integrations.status` for GitHub's personal access
-  token, Slack and Google, Task-1631 and Task-1464, and a peer of any 1.x
-  connects). The edge and Pandeck's link speak 1.14. The relay's git credential
-  helper (`relay/gitCredential.ts`) deliberately announces 1.12: it makes one
-  `github.credential` request and answers no gateway request, so announcing 1.13
-  would invite `tools.changed` pushes it never serves. 1.12 has the PAT minor it
-  needs. On the worker protocol's framing: `client.hello`, `accounts.list` and
+  token, Slack and Google, Task-1631 and Task-1464, and 1.15 status for Forgejo,
+  Context7 and Brave plus the Forgejo instance in hello, Task-1632. A peer of
+  any 1.x connects). The edge and Pandeck's link speak 1.15. The relay's git
+  credential helper (`relay/gitCredential.ts`) deliberately announces 1.12: it
+  makes one `github.credential` request and answers no gateway request, so
+  announcing 1.13 would invite `tools.changed` pushes it never serves. 1.12 has
+  the PAT minor it needs. On the worker protocol's framing, `client.hello {}`
+  answers `{clientId, userId, forgejoInstance}`. The 1.15 field names the edge's
+  pinned Forgejo instance as a canonical HTTPS base URL (no userinfo, query,
+  fragment, trailing slash or API suffix), or `null` when the edge has no
+  instance. Older edges omit it. The other methods include `accounts.list` and
   the gateway's `accounts.changed`, `leases.grant`, `leases.client` (the
   server's own requests, one lease per account and client),
   `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
@@ -4350,6 +4355,19 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   any failure to a closed reason (`remoteIntegrations.ts` `gatewayCheckReason`),
   never the gateway's text; an older edge answers Settings `outdated` without a
   request.
+- **Forgejo, Context7 and Brave status** (`gateway-client/1.15`, Task-1632):
+  `integrations.status {integration, check?}` for `forgejo` answers
+  `{token: {configured: true, login?, problem?}}`,
+  `{token: {configured: false}}` or `{token: null}` when the edge has no
+  instance. For `context7` and `brave` it answers
+  `{key: {configured: true, problem?}}`, `{key: {configured: false}}` or
+  `{key: null}` when that service's switch is off. Both problem sets are
+  `rejected` and `reconnect`. `check: true` probes the caller's stored
+  credential once when usable. The status contains no credential, `addedAt` or
+  instance URL. The client asks only a peer of 1.15 or later and maps refusals
+  and malformed answers to closed reasons. An older edge answers `outdated`
+  locally without a status request. The 1.14 gate on GitHub, Slack and Google
+  stays the same.
 - **Tool calls** (`gateway-client/1.0`, additive, Task-1398), the client's
   second adapter over the same host: `tools.list {}` answers `{tools}`, each
   `{name, description, inputSchema, effect, actionKey}`;

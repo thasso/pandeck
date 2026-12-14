@@ -22,6 +22,7 @@ import {
   CLIENT_METHODS,
   FORGEJO_API_ANSWER_MAX,
   FORGEJO_API_BYTES_MAX,
+  FORGEJO_KEYED_STATUS_MINOR,
   COMPAT_ACCOUNTS_MINOR,
   COMPAT_FAILURES,
   decodeAccounts,
@@ -36,6 +37,10 @@ import {
   TOOLS_CHANGED_MINOR,
   base64Length,
   decodeApplyAnswer,
+  decodeClientIdentity,
+  decodeForgejoInstance,
+  decodeForgejoStatusAnswer,
+  decodeKeyedStatusAnswer,
   decodeForgejoApiAnswer,
   decodeForgejoApiRequest,
   encodeForgejoApiAnswer,
@@ -73,8 +78,8 @@ function invalidParams(run: () => unknown): void {
 }
 
 describe("the version", () => {
-  test("is 1.13; every 1.x peer is compatible, another major is not", () => {
-    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.14");
+  test("is 1.15; every 1.x peer is compatible, another major is not", () => {
+    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.15");
     const { compatible } = GATEWAY_CLIENT_PROTOCOL;
     expect(compatible("gateway-client/1.0")).toBe(true);
     expect(compatible("gateway-client/1.1")).toBe(true);
@@ -91,6 +96,7 @@ describe("the version", () => {
     expect(compatible("gateway-client/1.12")).toBe(true);
     expect(compatible("gateway-client/1.13")).toBe(true);
     expect(compatible("gateway-client/1.14")).toBe(true);
+    expect(compatible("gateway-client/1.15")).toBe(true);
     expect(compatible("gateway-client/2.0")).toBe(false);
     expect(compatible("gateway-client/0.9")).toBe(false);
     expect(compatible("gateway-control/1.1")).toBe(false);
@@ -850,6 +856,73 @@ describe("OpenAI-compatible accounts (1.9, Task-1610)", () => {
   });
 });
 
+describe("1.15 Forgejo instance and status answers", () => {
+  test("the minor gates hello and the three new status integrations", () => {
+    expect(FORGEJO_KEYED_STATUS_MINOR).toBe(15);
+    expect(
+      gatewayClientSpeaks("gateway-client/1.14", FORGEJO_KEYED_STATUS_MINOR),
+    ).toBe(false);
+    expect(
+      gatewayClientSpeaks(GATEWAY_CLIENT_VERSION, FORGEJO_KEYED_STATUS_MINOR),
+    ).toBe(true);
+  });
+
+  test("hello accepts null and canonical HTTPS only without affecting identity", () => {
+    const identity = { clientId: "client", userId: "user" };
+    for (const value of ["https://g.test/forgejo", null]) {
+      const answer = { json: { ...identity, forgejoInstance: value } };
+      expect(decodeForgejoInstance(answer)).toBe(value);
+      expect(decodeClientIdentity(answer)).toEqual(identity);
+    }
+    expect(decodeClientIdentity({ json: identity })).toEqual(identity);
+    expect(decodeForgejoInstance({ json: identity })).toBeUndefined();
+    for (const value of [
+      42,
+      {},
+      "",
+      "https://Git.example.test/",
+      "http://g.test",
+      "https://user@g.test",
+      "https://g.test?x=y",
+      "https://g.test#f",
+    ]) {
+      expect(
+        decodeForgejoInstance({ json: { forgejoInstance: value } }),
+      ).toBeUndefined();
+    }
+  });
+
+  test("credential status decoders project only known fields", () => {
+    expect(
+      decodeForgejoStatusAnswer({
+        json: {
+          token: {
+            configured: true,
+            login: "alice._-",
+            problem: "reconnect",
+            addedAt: 123,
+            secret: "fake",
+          },
+        },
+      }),
+    ).toEqual({
+      token: { configured: true, login: "alice._-", problem: "reconnect" },
+    });
+    expect(
+      decodeKeyedStatusAnswer({
+        json: {
+          key: {
+            configured: true,
+            problem: "rejected",
+            addedAt: 123,
+            secret: "fake",
+          },
+        },
+      }),
+    ).toEqual({ key: { configured: true, problem: "rejected" } });
+  });
+});
+
 describe("integrations.status for GitHub, Slack and Google (1.14, Task-1631)", () => {
   test("is spoken from 1.14, compared numerically", () => {
     expect(INTEGRATION_STATUS_MINOR).toBe(14);
@@ -864,15 +937,23 @@ describe("integrations.status for GitHub, Slack and Google (1.14, Task-1631)", (
     ).toBe(true);
   });
 
-  test("status takes the four integrations; set and clear stay Atlassian-only", () => {
-    for (const integration of ["atlassian", "github", "slack", "google"])
+  test("status takes the seven integrations; set and clear stay Atlassian-only", () => {
+    for (const integration of [
+      "atlassian",
+      "github",
+      "slack",
+      "google",
+      "forgejo",
+      "context7",
+      "brave",
+    ])
       expect(
         decodeIntegrationStatusRequest({ json: { integration, check: true } }),
       ).toEqual({ integration, check: true });
     expect(
       decodeIntegrationStatusRequest({ json: { integration: "slack" } }),
     ).toEqual({ integration: "slack", check: false });
-    for (const integration of ["forgejo", "tempo", "", 1, undefined])
+    for (const integration of ["tempo", "", 1, undefined])
       invalidParams(() =>
         decodeIntegrationStatusRequest({ json: { integration } }),
       );
@@ -881,7 +962,14 @@ describe("integrations.status for GitHub, Slack and Google (1.14, Task-1631)", (
         json: { integration: "github", check: "yes" },
       }),
     );
-    for (const integration of ["slack", "github", "google"]) {
+    for (const integration of [
+      "slack",
+      "github",
+      "google",
+      "forgejo",
+      "context7",
+      "brave",
+    ]) {
       invalidParams(() =>
         decodeIntegrationSet({
           json: { integration, site: "x", email: "y", token: "z" },

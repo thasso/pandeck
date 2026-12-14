@@ -72,6 +72,7 @@ import { ClientRegistry } from "./clientRegistry.ts";
 import {
   modelConnection,
   startClientListener,
+  type ClientListenerOptions,
   type ModelDeadlines,
 } from "./clientListener.ts";
 import { gitPushRefusal } from "./gitPush.ts";
@@ -104,6 +105,9 @@ import {
   type AtlassianToolDescriptor,
 } from "../gatewayTools/descriptor.ts";
 import { startGithubFake, type GithubFake } from "../test/githubFake.ts";
+import { forgejoJson, startForgejoFake } from "../test/forgejoFake.ts";
+import { encodeApiKeyRecord } from "./apiKeyRecord.ts";
+import { encodeForgejoTokenRecord } from "./forgejoToken.ts";
 import type { GithubApiLimits } from "./githubApi.ts";
 import { encodeGithubPatRecord, githubPatKind } from "./githubPat.ts";
 import {
@@ -1244,14 +1248,13 @@ async function listenerWith(
   vault: ReturnType<typeof stubVault>,
   tools: EdgeTools | undefined,
   integrationCheckMs?: number,
-  options: {
-    atlassianSignIn?: boolean;
-    githubPersonalTokens?: boolean;
-    keyedServices?: { context7: boolean; brave: boolean; tempo: boolean };
-    slackUserTokens?: boolean;
-  } = {},
+  options: ClientListenerOptions = {},
   fileOutputMs?: number,
   logs?: string[],
+  endpoints?: Pick<
+    Parameters<typeof startClientListener>[0],
+    "forgejoApiEndpoint" | "apiKeyEndpoints"
+  >,
 ): Promise<Edge> {
   const clients = await startClientListener(
     {
@@ -1273,6 +1276,7 @@ async function listenerWith(
       tools,
       ...(integrationCheckMs !== undefined ? { integrationCheckMs } : {}),
       ...(fileOutputMs !== undefined ? { fileOutputMs } : {}),
+      ...endpoints,
     },
     options,
   );
@@ -1698,6 +1702,193 @@ test("1.14 integrations.status google: the account's email, never the scope or t
     connected: false,
     problem: "vault_unavailable",
   });
+});
+
+// --- 1.15: Forgejo, Context7 and Brave status (Task-1632) ------------------
+
+const STATUS_BODY_SENTINEL = "FAKE-T1632-UPSTREAM-BODY-SENTINEL";
+
+function gatewayCredentialStatus(
+  connection: WorkerConnection,
+  integration: string,
+  check?: boolean,
+) {
+  return integrationCall(connection, CLIENT_METHODS.integrationStatus, {
+    integration,
+    ...(check !== undefined ? { check } : {}),
+    userId: "u2", // The record is always the authenticated client's user.
+  });
+}
+
+test("1.15 Forgejo status uses the canonical hello instance and never returns token data", async () => {
+  const vault = stubVault();
+  const fake = await startForgejoFake();
+  open.push(fake);
+  const logs: string[] = [];
+  const edge = await listenerWith(
+    vault,
+    undefined,
+    undefined,
+    { forgejoBaseUrl: "https://Git.Example.test/" },
+    undefined,
+    logs,
+    { forgejoApiEndpoint: fake.endpoint },
+  );
+  const connection = await dialClient(edge, await enroll(edge, "u1"));
+  const hello = await integrationCall(connection, CLIENT_METHODS.hello, {});
+  assert.deepEqual(hello, {
+    clientId: edge.clients!.registry.clients()[0]!.id,
+    userId: "u1",
+    forgejoInstance: "https://git.example.test",
+  });
+  const status = (check?: boolean) =>
+    gatewayCredentialStatus(connection, "forgejo", check);
+  assert.deepEqual(await status(), { token: { configured: false } });
+  const record = {
+    baseUrl: "https://git.example.test",
+    login: "alice",
+    forgejoUserId: 7,
+    token: STATUS_TOKEN_SENTINEL,
+    addedAt: 1_900_000_000_000,
+  };
+  vault.stored.set("u1", encodeForgejoTokenRecord(record));
+  const connected = await status();
+  assert.deepEqual(connected, { token: { configured: true, login: "alice" } });
+  assert.equal(fake.seen.length, 0);
+  fake.respond(forgejoJson(401, { message: STATUS_BODY_SENTINEL }));
+  const rejected = await status(true);
+  assert.deepEqual(rejected, {
+    token: { configured: true, login: "alice", problem: "rejected" },
+  });
+  assert.deepEqual(
+    fake.seen.map(({ url, host }) => [url, host]),
+    [["/api/v1/user", "git.example.test"]],
+  );
+  vault.stored.set(
+    "u1",
+    encodeForgejoTokenRecord({
+      ...record,
+      baseUrl: "https://other.example.test",
+    }),
+  );
+  const reconnect = await status(true);
+  assert.deepEqual(reconnect, {
+    token: { configured: true, login: "alice", problem: "reconnect" },
+  });
+  assert.equal(
+    fake.seen.length,
+    1,
+    "a token for another instance is never probed",
+  );
+  vault.getAnswer = { ok: false, locked: true };
+  const refusal = await status(true).then(
+    () => assert.fail("answered"),
+    failureOf,
+  );
+  assert.equal(refusal.code, "vault_locked");
+  const answers = JSON.stringify([connected, rejected, reconnect, refusal]);
+  assert.doesNotMatch(answers, /addedAt|baseUrl/);
+  for (const text of [answers, ...logs]) {
+    assert.ok(!text.includes(STATUS_TOKEN_SENTINEL));
+    assert.ok(!text.includes(STATUS_BODY_SENTINEL));
+  }
+  assert.deepEqual(
+    vault.calls,
+    Array.from({ length: 5 }, () => "get u1"),
+  );
+});
+
+test("1.15 hello and status name no Forgejo instance, and startup refuses an invalid instance", async () => {
+  const vault = stubVault();
+  const edge = await listenerWith(vault, undefined);
+  const connection = await dialClient(edge, await enroll(edge, "u1"));
+  const hello = await integrationCall(connection, CLIENT_METHODS.hello, {});
+  assert.equal((hello as { forgejoInstance: unknown }).forgejoInstance, null);
+  assert.deepEqual(await gatewayCredentialStatus(connection, "forgejo", true), {
+    token: null,
+  });
+  await assert.rejects(
+    listenerWith(vault, undefined, undefined, { forgejoBaseUrl: "http://x" }),
+    {
+      message: "forgejo.baseUrl is not an https:// instance URL",
+    },
+  );
+  assert.deepEqual(vault.calls, []);
+});
+
+test.each([
+  ["context7", "context7.com", "/api/v2/libs/search?libraryName=react"],
+  ["brave", "api.search.brave.com", "/res/v1/web/search?q=test&count=1"],
+] as const)(
+  "1.15 %s status distinguishes stored, absent, rejected and unreachable",
+  async (service, host, path) => {
+    const fake = await startForgejoFake(host);
+    open.push(fake);
+    const vault = stubVault();
+    const logs: string[] = [];
+    const edge = await listenerWith(
+      vault,
+      undefined,
+      undefined,
+      { keyedServices: { context7: true, brave: true, tempo: false } },
+      undefined,
+      logs,
+      { apiKeyEndpoints: { [service]: fake.endpoint } },
+    );
+    const connection = await dialClient(edge, await enroll(edge, "u1"));
+    const status = (check?: boolean) =>
+      gatewayCredentialStatus(connection, service, check);
+    assert.deepEqual(await status(), { key: { configured: false } });
+    vault.stored.set(
+      "u1",
+      encodeApiKeyRecord({
+        token: STATUS_TOKEN_SENTINEL,
+        addedAt: 1_900_000_000_000,
+      }),
+    );
+    const connected = await status();
+    assert.deepEqual(connected, { key: { configured: true } });
+    assert.equal(fake.seen.length, 0);
+    fake.respond(forgejoJson(401, { message: STATUS_BODY_SENTINEL }));
+    const rejected = await status(true);
+    assert.deepEqual(rejected, {
+      key: { configured: true, problem: "rejected" },
+    });
+    fake.respond(forgejoJson(502, { message: STATUS_BODY_SENTINEL }));
+    const refusal = await status(true).then(
+      () => assert.fail("answered"),
+      failureOf,
+    );
+    assert.equal(refusal.code, "integration_unreachable");
+    assert.deepEqual(
+      fake.seen.map(({ url }) => url),
+      [path, path],
+    );
+    const answers = JSON.stringify([connected, rejected, refusal]);
+    assert.ok(!answers.includes("addedAt"));
+    for (const text of [answers, ...logs]) {
+      assert.ok(!text.includes(STATUS_TOKEN_SENTINEL));
+      assert.ok(!text.includes(STATUS_BODY_SENTINEL));
+    }
+  },
+);
+
+test("1.15 keyed status returns null only for an off service and does not offer Tempo", async () => {
+  const vault = stubVault();
+  const edge = await listenerWith(vault, undefined, undefined, {
+    keyedServices: { context7: false, brave: false, tempo: true },
+  });
+  const connection = await dialClient(edge, await enroll(edge, "u1"));
+  for (const service of ["context7", "brave"])
+    assert.deepEqual(await gatewayCredentialStatus(connection, service, true), {
+      key: null,
+    });
+  const tempo = await gatewayCredentialStatus(connection, "tempo").then(
+    () => assert.fail("answered"),
+    failureOf,
+  );
+  assert.equal(tempo.code, "invalid_params");
+  assert.deepEqual(vault.calls, []);
 });
 
 test("T2a beside: a second write while one runs answers integration_busy with its text; a cancelled set still frees the slot", async () => {
@@ -4960,7 +5151,7 @@ test("F001: a github.api answer holds its slot until it drains; a client that st
   assert.equal(fake.seen.length, 3);
 });
 
-test("a gateway-client 1.6 peer still connects to a 1.13 edge and is served", async () => {
+test("a gateway-client 1.6 peer still connects to a 1.15 edge and is served", async () => {
   const fake = await startGithubFake();
   open.push(fake);
   const vault = stubVault();
@@ -4980,7 +5171,7 @@ test("a gateway-client 1.6 peer still connects to a 1.13 edge and is served", as
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.14");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.15");
   assert.equal(fake.seen.length, 0);
 });
 
@@ -5813,7 +6004,7 @@ test("tool exposure: localToolsOff and tools.changed reach only a 1.13 connectio
     );
   for (const name of ["a113", "b113"])
     assert.ok(
-      lines.includes(`client ${ids.get(name)} speaks gateway-client/1.14`),
+      lines.includes(`client ${ids.get(name)} speaks gateway-client/1.15`),
     );
   assert.ok(!lines.some((line) => line.includes("tools.changed: failed")));
 });

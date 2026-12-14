@@ -184,6 +184,7 @@ export const RENDERED_SETTING_PATHS: readonly string[] = [
   // forgejo
   "forgejo.enabled",
   "forgejo.baseUrl",
+  "forgejo.baseUrlFrom",
   "forgejo.token",
   "forgejo.defaultOwner",
   // Client mode hides the token field and points at the gateway page.

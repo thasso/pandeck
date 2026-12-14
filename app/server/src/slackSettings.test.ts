@@ -108,7 +108,13 @@ function slackStatusPort(
   slack: () => ReturnType<GatewayStatusPort["slack"]>,
 ): GatewayStatusPort {
   const unused = () => Promise.reject(new Error("unused"));
-  return { githubPat: unused, google: unused, slack };
+  return {
+    githubPat: unused,
+    google: unused,
+    slack,
+    forgejo: unused,
+    apiKey: unused,
+  };
 }
 
 test("client mode: the connection test calls no Slack, even with old local tokens", async () => {
