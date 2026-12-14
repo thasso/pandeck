@@ -489,7 +489,8 @@ test("the link lists the edge's tools before it is ready, and calls them through
     },
   );
 
-  // The edge's four Slack reads (Task-1455), in its listing order.
+  // The edge's four Slack reads (Task-1455) and its file read (Task-1614),
+  // in its listing order.
   assert.deepEqual(
     remoteTools.knownRemoteTools("slack").map((tool) => tool.name),
     [
@@ -497,6 +498,7 @@ test("the link lists the edge's tools before it is ready, and calls them through
       "slack_conversation_read",
       "slack_thread_read",
       "slack_unread",
+      "slack_file_read",
     ],
   );
   assert.equal(remoteTools.remoteToolGate("slack"), true);

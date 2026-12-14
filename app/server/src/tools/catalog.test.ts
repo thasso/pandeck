@@ -850,13 +850,22 @@ describe("client mode: the gateway's Slack tools (Task-1455)", () => {
     effect: "read",
     actionKey: name.startsWith("slack_") ? "slack:read" : "jira:read",
   });
+  // Task-1614: the edge lists the file read file-shaped, as its host does.
+  const SLACK_FILE_LISTED = {
+    ...listed("slack_file_read"),
+    file: {
+      limitParam: "maxDownloadBytes",
+      defaultBytes: 10_485_760,
+      maxBytes: 20_971_520,
+    },
+  };
   let uninstall: () => void = () => {};
   afterEach(() => {
     uninstall();
     updateSlackSettings({ enabled: false });
   });
 
-  const clientMode = (names: string[]) => {
+  const clientMode = (names: string[], extra: object[] = []) => {
     uninstall = installRemoteToolPort({
       callFile: () => Promise.reject(new Error("unused")),
       uploads: {
@@ -868,7 +877,7 @@ describe("client mode: the gateway's Slack tools (Task-1455)", () => {
       prepare: () => Promise.reject(new Error("unused")),
       apply: () => Promise.reject(new Error("unused")),
     });
-    applyListing(acceptRemoteTools(names.map(listed)));
+    applyListing(acceptRemoteTools([...names.map(listed), ...extra]));
   };
   const active = (agentType: AgentType) => {
     const tools = agentToolsFor(agentType);
@@ -879,11 +888,12 @@ describe("client mode: the gateway's Slack tools (Task-1455)", () => {
     );
   };
 
-  test("the gateway group replaces the local Slack group, without slack_file_read", () => {
+  test("the gateway group replaces the local Slack group, with slack_file_read as its file tool", () => {
     const local = new Map(
       PERSONAS.map((p) => [p, agentToolsFor(p).map((t) => t.name)]),
     );
-    clientMode(SLACK_READS);
+    const SLACK_TOOLS = [...SLACK_READS, "slack_file_read"];
+    clientMode(SLACK_READS, [SLACK_FILE_LISTED]);
     for (const persona of PERSONAS) {
       const groups = toolGroupsFor(persona);
       assert.equal(
@@ -896,23 +906,41 @@ describe("client mode: the gateway's Slack tools (Task-1455)", () => {
       assert.equal(group.loading, "deferred");
       assert.equal(group.family, "integration");
       assert.equal(group.gate, "gatewaySlack");
+      assert.equal(
+        group.description,
+        "Slack messages and files read through the user's credential gateway with the user's own Slack account.",
+      );
+      assert.equal(
+        group.searchHint,
+        "slack message channel conversation thread unread dm file gateway",
+      );
       assert.deepEqual(
         group.tools.map((t) => [t.name, t.sideEffects]),
-        SLACK_READS.map((name) => [name, "none"]),
+        SLACK_TOOLS.map((name) => [name, "none"]),
       );
+      const fileTool = group.tools.find((t) => t.name === "slack_file_read");
+      assert.equal(fileTool?.label, "Slack: Read file");
       const names = agentToolsFor(persona).map((t) => t.name);
-      for (const name of SLACK_READS)
+      for (const name of SLACK_TOOLS)
         assert.equal(names.filter((n) => n === name).length, 1, name);
-      assert.ok(!names.includes("slack_file_read"), persona);
-      // Plan keeps the read tools.
-      assert.ok(
-        modeGatedActiveToolNames(
-          "plan",
-          agentToolsFor(persona),
-          new Set(names),
-        ).has("slack_search"),
+      // Plan keeps the read tools, the file read included.
+      const plan = modeGatedActiveToolNames(
+        "plan",
+        agentToolsFor(persona),
+        new Set(names),
       );
+      assert.ok(plan.has("slack_search"));
+      assert.ok(plan.has("slack_file_read"));
     }
+    // Listed as an ordinary read, without `file`, it is dropped.
+    uninstall();
+    clientMode([...SLACK_READS, "slack_file_read"]);
+    assert.deepEqual(
+      toolGroupsFor("assistant")
+        .find((g) => g.id === "gateway-slack")!
+        .tools.map((t) => t.name),
+      SLACK_READS,
+    );
     uninstall();
     // Outside client mode the catalog is as before.
     for (const persona of PERSONAS)

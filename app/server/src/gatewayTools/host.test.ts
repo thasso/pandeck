@@ -85,6 +85,8 @@ test("the registry lists Jira's, Confluence's, Slack's, GitHub's and Google's re
       ["slack_conversation_read", "read", "slack:read"],
       ["slack_thread_read", "read", "slack:read"],
       ["slack_unread", "read", "slack:read"],
+      // Task-1614: a file tool on the client link only.
+      ["slack_file_read", "read", "slack:read"],
       ["github_list_repositories", "read", "github:read"],
       ["github_search_repositories", "read", "github:read"],
       ["github_search_code", "read", "github:read"],
@@ -622,15 +624,20 @@ test("the /mcp bound counts only the tools /mcp lists: a file tool without file.
   const writes = EDGE_TOOLS.filter((tool) => !tool.file);
   const download = EDGE_TOOLS.filter((tool) => tool.file);
   // The Confluence, GitHub and Drive downloads, all 150 s (Task-1566,
-  // Task-1576).
+  // Task-1576), and the Slack file read, 150 s without file.mcp (Task-1614).
   assert.deepEqual(
     download.map((tool) => tool.name),
     [
       "confluence_download_attachment",
+      "slack_file_read",
       "github_download_file",
       "google_drive_download",
     ],
   );
+  const slackFile = download.filter((tool) => tool.name === "slack_file_read");
+  assert.equal(slackFile[0]?.deadlineMs, 150_000);
+  assert.equal(slackFile[0]?.file?.mcp, undefined);
+  assert.equal(mcpDeadlineMs([...writes, ...slackFile]), 120_000);
   const hidden = fixtureFileTool({ deadlineMs: 200_000 });
   assert.equal(longestDeadlineMs([...writes, hidden]), 200_000);
   // The visible Google enrichment reads make this 120 s; the hidden file

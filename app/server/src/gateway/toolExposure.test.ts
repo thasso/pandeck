@@ -70,12 +70,20 @@ test("with nothing stored the defaults keep today's behavior on both channels", 
     (tool) => !clientOnly.has(tool.name),
   );
   assert.ok(edge.length > 0);
+  // Task-1614 (D1): the Slack file read is the one client tool /mcp lacks.
+  const onMcp = new Set(EDGE_HOST.mcpList(() => true).map((tool) => tool.name));
+  assert.deepEqual(
+    edge.filter((tool) => !onMcp.has(tool.name)).map((tool) => tool.name),
+    ["slack_file_read"],
+  );
   for (const tool of edge) {
-    // Every edge tool on for Pandeck; on /mcp every read and the three writes.
+    // Every edge tool on for Pandeck; on /mcp every read it lists and the
+    // three writes.
     assert.equal(store.allows("u1", "pandeck", tool.name), true, tool.name);
     assert.equal(
       store.allows("u1", "mcp", tool.name),
-      tool.effect === "read" || GRANDFATHERED.includes(tool.name),
+      onMcp.has(tool.name) &&
+        (tool.effect === "read" || GRANDFATHERED.includes(tool.name)),
       tool.name,
     );
   }
@@ -141,6 +149,21 @@ test("with nothing stored the defaults keep today's behavior on both channels", 
     effect: "read",
     pandeck: readOn,
     mcp: readOn,
+  });
+  // Task-1614: a Pandeck row, on by default, and /mcp unavailable.
+  assert.deepEqual(
+    CATALOG.find((entry) => entry.name === "slack_file_read"),
+    { name: "slack_file_read", effect: "read", pandeck: true, mcp: false },
+  );
+  assert.deepEqual(rows.get("slack_file_read"), {
+    name: "slack_file_read",
+    effect: "read",
+    pandeck: readOn,
+    mcp: { available: false },
+  });
+  assert.deepEqual(store.set("u1", "slack_file_read", "mcp", true), {
+    ok: false,
+    code: "unavailable_channel",
   });
 });
 

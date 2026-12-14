@@ -770,7 +770,8 @@ test("only tests and the probe set the gateway's Claude token endpoint", () => {
  * local executors reach `remoteApply` (M2), and both share only the leaves,
  * so no load order can meet a cycle. The Drive download's client staging
  * and the local tool share only the core `googleDriveDownload.ts`
- * (Task-1576 D-CORE).
+ * (Task-1576 D-CORE); the Slack file read's, only `slackFileRead.ts`
+ * (Task-1614).
  */
 test("the gateway write and file tools and the card leaves reach no catalog, tool group or local tool module", () => {
   const FORBIDDEN = [
@@ -780,6 +781,7 @@ test("the gateway write and file tools and the card leaves reach no catalog, too
     "tools/confluence/confluenceTools.ts",
     "tools/google/googleGmailArchiveTools.ts",
     "tools/google/googleDriveTools.ts",
+    "tools/slack/slackTools.ts",
   ];
   for (const entry of [
     "tools/gateway/remoteWrites.ts",

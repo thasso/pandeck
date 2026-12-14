@@ -924,6 +924,61 @@ test("the edge's real GitHub download is accepted as a file tool: github:read, m
     assert.deepEqual(acceptRemoteTools([variant]), [], label);
 });
 
+/** The edge's real Slack file read entry (Task-1614), as listed. */
+const edgeSlackFileRead = (): Record<string, unknown> => {
+  const listed = createEdgeTools({ log: () => {} })
+    .host.list(() => true)
+    .find((entry) => entry.name === "slack_file_read");
+  assert.ok(listed);
+  return JSON.parse(JSON.stringify(listed)) as Record<string, unknown>;
+};
+
+const SLACK_FILE_LIMITS = {
+  limitParam: "maxDownloadBytes",
+  defaultBytes: 10 * 1024 * 1024,
+  maxBytes: 20 * 1024 * 1024,
+};
+
+test("the edge's real Slack file read is accepted as a file tool: slack:read, maxDownloadBytes, 20 MiB at most (Task-1614 V5)", () => {
+  const entry = edgeSlackFileRead();
+  assert.deepEqual(entry.file, SLACK_FILE_LIMITS);
+  assert.deepEqual(acceptRemoteTools([entry]), [
+    {
+      name: "slack_file_read",
+      effect: "read",
+      actionKey: "slack:read",
+      product: "slack",
+      file: SLACK_FILE_LIMITS,
+    },
+  ]);
+  const variants: Array<[string, Record<string, unknown>]> = [
+    ["a write", { ...entry, effect: "write" }],
+    ["the write key", { ...entry, actionKey: "slack:write" }],
+    ["another product's key", { ...entry, actionKey: "github:read" }],
+    ["no file", { ...entry, file: undefined }],
+    [
+      "another limit argument",
+      { ...entry, file: { ...SLACK_FILE_LIMITS, limitParam: "maxBytes" } },
+    ],
+    [
+      "maxBytes over 20 MiB",
+      {
+        ...entry,
+        file: { ...SLACK_FILE_LIMITS, maxBytes: 20 * 1024 * 1024 + 1 },
+      },
+    ],
+    [
+      "defaultBytes over maxBytes",
+      {
+        ...entry,
+        file: { ...SLACK_FILE_LIMITS, maxBytes: 10, defaultBytes: 11 },
+      },
+    ],
+  ];
+  for (const [label, variant] of variants)
+    assert.deepEqual(acceptRemoteTools([variant]), [], label);
+});
+
 test("an entry that is not a file tool but carries `file` is dropped (R4 fail-closed)", () => {
   assert.deepEqual(acceptRemoteTools([tool({ file: LIMITS })]), []);
   assert.deepEqual(acceptRemoteTools([tool({ file: undefined })]), []);
