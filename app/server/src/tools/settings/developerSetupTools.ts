@@ -62,7 +62,7 @@ const gitSetupReadTool = defineAgentTool<Record<string, unknown>>({
   name: "git_setup_read",
   label: "Check Git",
   description:
-    "Check whether Git is installed where your repositories and worktrees run, its version, and whether the global author name and email (user.name, user.email) are set. Read-only: call it before saying anything about Git, report what it returns, and never change the host's Git config yourself.",
+    "Check whether Git is installed where your repositories and worktrees run, its version, and whether the global author name and email (user.name, user.email) are set. Read-only: call it before saying anything about Git, say only what it returns (what is missing, or nothing when all is set), and never change the host's Git config yourself.",
   parameters: { type: "object", additionalProperties: false, properties: {} },
   async execute(_params, ctx) {
     const side = sessionCheckoutSide(ctx.session.sessionId);

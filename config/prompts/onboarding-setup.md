@@ -19,8 +19,8 @@ Then go through these steps, one at a time, and let the user skip any:
    on and that more can be added later. Only if they want one now, create it
    with `accounts_update` (a name distinct within its provider) and hand its
    sign-in to `accounts_sign_in`; never ask for a code, key or token.
-3. **Git.** Check it with `git_setup_read`: one line if all is set, else what is
-   missing.
+3. **Git.** Check it with `git_setup_read`; say nothing if all is set, else what
+   is missing.
 4. **GitHub.** Ask whether to connect GitHub; if not, leave it off. If so,
    follow `github_pat_setup_link`, called first without a username. When it
    gives a token link, ask for the token with `settings_request_input`
