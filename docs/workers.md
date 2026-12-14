@@ -2113,7 +2113,8 @@ path above.
   `compat_stale`, `limit_reached`, `integration_busy`, `vault_locked`,
   `vault_unavailable`). `leases.grant` and `leases.client` bind the user's own
   compatible account, with no token file; `accounts.remove` removes it and its
-  key. Rename and the enable toggle stay unsupported here, as for logins.
+  key. Rename and the gateway-owned enable toggle are supported for compatible
+  accounts and logins through `accounts.update` from gateway-client 1.16.
 - **Logins** (Task-1385, M11; the edge's `gateway/logins.ts`, the vault's
   `gateway/vaultLogins.ts` behind `VaultPort.login`):
   `logins.start {kind, accountId?, name?}` answers `{loginId, accountId}`; the
@@ -2827,9 +2828,9 @@ path above.
   `ASSISTANT_GATEWAY_RELAY` is the client.
 - **Known gaps.** No automatic recovery of a crashed registry writer's lock. No
   lease TTL (leases live until revoked, machine leases included). In client
-  mode, no rename, enable toggle or Clear of an unfinished login, and
-  `gateway:dev`'s own vault runs both drivers in its process; a vault process
-  runs them as children ("Remote vault").
+  mode, Clear of an unfinished login is still unsupported, and `gateway:dev`'s
+  own vault runs both drivers in its process; a vault process runs them as
+  children ("Remote vault").
 
 #### Standalone harnesses
 
