@@ -118,10 +118,12 @@ export function normalizeForgejoBaseUrl(value: string): string {
  */
 export class ForgejoHttpError extends Error {
   constructor(
-    message: string,
+    /** The status and request path, without any response body. */
+    readonly summary: string,
     readonly status: number,
+    detail: string,
   ) {
-    super(message);
+    super(detail ? `${summary}: ${detail}` : summary);
     this.name = "ForgejoHttpError";
   }
 }
@@ -183,10 +185,10 @@ export async function forgejoRequest<T>(
   });
   const text = await res.text();
   if (!res.ok) {
-    const detail = parseErrorMessage(text);
     throw new ForgejoHttpError(
-      `Forgejo API returned HTTP ${res.status} for ${method} ${url.pathname}${detail ? `: ${detail}` : ""}`,
+      `Forgejo API returned HTTP ${res.status} for ${method} ${url.pathname}`,
       res.status,
+      parseErrorMessage(text),
     );
   }
   const data = (options.raw ? text : text ? JSON.parse(text) : {}) as T;
@@ -289,10 +291,10 @@ async function gatewayRequest<T>(
   );
   const text = answer.body.toString("utf8");
   if (answer.status < 200 || answer.status >= 300) {
-    const detail = parseErrorMessage(text);
     throw new ForgejoHttpError(
-      `Forgejo API returned HTTP ${answer.status} for ${method} ${instance.basePath}/api/v1${path}${detail ? `: ${detail}` : ""}`,
+      `Forgejo API returned HTTP ${answer.status} for ${method} ${instance.basePath}/api/v1${path}`,
       answer.status,
+      parseErrorMessage(text),
     );
   }
   const data = (options.raw ? text : text ? JSON.parse(text) : {}) as T;

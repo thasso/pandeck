@@ -461,7 +461,9 @@ with the socket runs again when it comes back, and only the newest check settles
 the line. The test result shows only while the gateway is too old to report its
 token. Tests make no separate Forgejo API call when the gateway supports status.
 For an older edge, an enabled test still calls `/version` and `/user` when a URL
-is known.
+is known. The Settings reply keeps the HTTP status and fixed gateway refusals,
+not the upstream error body. The old edge still forwards the raw API reply to
+Pandeck; upgrade it to use the 1.15 status check instead.
 
 ### Context7 and Web Search in client mode
 

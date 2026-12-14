@@ -26,11 +26,15 @@ import { normalizeForgejoInstance } from "@assistant/shared/forgejoInstance";
 import { DATA_DIR } from "./config.ts";
 import {
   type ForgejoApiConfig,
+  ForgejoHttpError,
   forgejoRequest,
   normalizeForgejoBaseUrl,
 } from "./forgejoClient.ts";
 import { createPrivateJsonFile } from "./privateJsonFile.ts";
-import { forgejoGatewayTransport } from "./remoteForgejo.ts";
+import {
+  ForgejoGatewayError,
+  forgejoGatewayTransport,
+} from "./remoteForgejo.ts";
 import {
   GATEWAY_STATUS_UNAVAILABLE,
   remoteGatewayStatusPort,
@@ -341,6 +345,18 @@ export async function testForgejoSettings(
       ...(version ? { version } : {}),
     };
   } catch (err) {
+    // Older edges send the response body. It can contain a vault credential
+    // this client cannot recognize, even in a JSON parse error.
+    if (gateway?.state === "outdated") {
+      if (err instanceof ForgejoHttpError)
+        return {
+          ...result,
+          ok: false,
+          message: `Forgejo check failed: ${err.name}: ${err.summary}`,
+        };
+      if (!(err instanceof ForgejoGatewayError))
+        return { ...result, ...gatewayTestResult(GATEWAY_STATUS_UNAVAILABLE) };
+    }
     return {
       ...result,
       ok: false,
