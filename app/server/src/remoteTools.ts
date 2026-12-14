@@ -80,9 +80,11 @@ const PRODUCT_READS: Partial<Record<RemoteProduct, ReadonlySet<string>>> = {
     "confluence_get_page",
     "confluence_lookup",
   ]),
-  // The one-shot reads (Task-1449). Notifications (D3), ref checks and the
-  // checks watch stay out: the last two run here, on `github.api`.
+  // The one-shot reads (Task-1449) and the notifications, on the gateway's
+  // personal access token (Task-1551 B1, Task-1615). Ref checks and the
+  // checks watch stay out: they run here, on `github.api`.
   github: new Set([
+    "github_list_notifications",
     "github_list_repositories",
     "github_search_repositories",
     "github_search_code",

@@ -268,6 +268,12 @@ interface ToolDescriptorBase {
   file?: FileSpec;
   /** Client-link only: neither listed nor runnable on `/mcp`, unlike file.mcp's opt-in. */
   clientOnly?: true;
+  /**
+   * `/mcp` only (Task-1551 B1): neither listed nor runnable on the client
+   * link, whatever the policy says; for the `/mcp` form of a tool Pandeck
+   * hosts itself. Never with `clientOnly`, `file` or `phases`.
+   */
+  mcpOnly?: true;
 }
 
 /** A tool run with the user's Atlassian credential. */

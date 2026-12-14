@@ -87,15 +87,20 @@ test("with nothing stored the defaults keep today's behavior on both channels", 
       .sort(),
     GRANDFATHERED,
   );
+  // The 11 writes are not on /mcp yet (B2, B3); ref checks are (Task-1551 B1).
   for (const tool of PANDECK_HOSTED_TOOLS) {
     assert.equal(store.allows("u1", "pandeck", tool.name), true);
-    assert.equal(store.allows("u1", "mcp", tool.name), false);
+    assert.equal(
+      store.allows("u1", "mcp", tool.name),
+      tool.name === "github_get_ref_checks",
+      tool.name,
+    );
   }
   assert.equal(
     store.allows("u1", "pandeck", "github_list_notifications"),
-    false,
+    true,
   );
-  assert.equal(store.allows("u1", "mcp", "github_list_notifications"), false);
+  assert.equal(store.allows("u1", "mcp", "github_list_notifications"), true);
   assert.equal(store.allows("u1", "pandeck", "no_such_tool"), false);
   assert.deepEqual(store.localToolsOff("u1"), []);
 
@@ -116,22 +121,37 @@ test("with nothing stored the defaults keep today's behavior on both channels", 
       defaultEnabled: true,
     },
   });
-  assert.deepEqual(rows.get("github_mutate_issue")!.mcp, { available: false });
+  for (const tool of PANDECK_HOSTED_TOOLS)
+    if (tool.effect === "write")
+      assert.deepEqual(rows.get(tool.name)!.mcp, { available: false });
+  const readOn = {
+    available: true,
+    enabled: true,
+    source: "default",
+    defaultEnabled: true,
+  };
   assert.deepEqual(rows.get("github_list_notifications"), {
     name: "github_list_notifications",
     effect: "read",
-    pandeck: { available: false },
-    mcp: { available: false },
+    pandeck: readOn,
+    mcp: readOn,
+  });
+  assert.deepEqual(rows.get("github_get_ref_checks"), {
+    name: "github_get_ref_checks",
+    effect: "read",
+    pandeck: readOn,
+    mcp: readOn,
   });
 });
 
 test("a synthetic new write defaults off on /mcp and on for Pandeck; a new read is on for both", async () => {
+  const listing = [
+    { name: "new_write", effect: "write" as const },
+    { name: "new_read", effect: "read" as const },
+  ];
   const host = {
-    list: () => [
-      { name: "new_write", effect: "write" as const },
-      { name: "new_read", effect: "read" as const },
-    ],
-    mcpNames: () => ["new_write", "new_read"],
+    list: () => listing,
+    mcpList: () => listing,
     clientOnlyNames: () => [],
   };
   const store = openToolExposure(
@@ -148,7 +168,7 @@ test("a synthetic new write defaults off on /mcp and on for Pandeck; a new read 
 test("a Pandeck-hosted name the edge also hosts keeps the edge's /mcp availability", () => {
   const catalog = exposureCatalog({
     list: () => [{ name: "github_mutate_issue", effect: "write" as const }],
-    mcpNames: () => ["github_mutate_issue"],
+    mcpList: () => [{ name: "github_mutate_issue", effect: "write" as const }],
     clientOnlyNames: () => [],
   });
   const entry = catalog.find((tool) => tool.name === "github_mutate_issue");
@@ -225,10 +245,6 @@ test("set refuses an unknown tool and an unavailable channel, writing nothing", 
     ok: false,
     code: "unavailable_channel",
   });
-  assert.deepEqual(
-    store.set("u1", "github_list_notifications", "pandeck", true),
-    { ok: false, code: "unavailable_channel" },
-  );
   await assert.rejects(readFile(join(dir, "toolExposure.json")), {
     code: "ENOENT",
   });
@@ -431,4 +447,153 @@ test("Task-1551 D2: keyed.api and tempo.api (Context7, Brave Search, Tempo) have
     ),
     { ok: false, code: "key_not_connected" },
   );
+});
+
+// --- Task-1551 B1 V4: the policy cells of the two new GitHub reads ---------
+
+/** A caller on the real edge host whose policy is `store`'s for `channel`. */
+function policyCaller(
+  store: ReturnType<typeof open>,
+  channel: "pandeck" | "mcp",
+) {
+  const caller = {
+    clientId: "client-v4",
+    reads: 0,
+    exposed: (name: string) => store.allows("u1", channel, name),
+    credential: () => {
+      caller.reads += 1;
+      return Promise.resolve({ ok: false as const, absent: true as const });
+    },
+    githubPat: () => {
+      caller.reads += 1;
+      return Promise.resolve({ ok: false as const, absent: true as const });
+    },
+  };
+  return caller;
+}
+
+test("Task-1551 B1: ref checks off for /mcp leave /mcp's listing, answer the /mcp off text at 0 reads, and leave Pandeck's local tool on", async () => {
+  const store = open(await stateDir());
+  assert.deepEqual(store.set("u1", "github_get_ref_checks", "mcp", false), {
+    ok: true,
+  });
+  const caller = policyCaller(store, "mcp");
+  assert.equal(
+    EDGE_HOST.mcpList(caller.exposed).some(
+      (tool) => tool.name === "github_get_ref_checks",
+    ),
+    false,
+  );
+  assert.deepEqual(
+    await EDGE_HOST.mcpCall(
+      "github_get_ref_checks",
+      { repo: "acme/app", ref: "main" },
+      caller,
+    ),
+    {
+      ok: false,
+      code: "tool_error",
+      message: "This tool is turned off for /mcp on the gateway page.",
+    },
+  );
+  assert.equal(caller.reads, 0);
+  assert.deepEqual(store.localToolsOff("u1"), []);
+  assert.equal(store.allows("u1", "pandeck", "github_get_ref_checks"), true);
+});
+
+test("Task-1551 B1: ref checks off for Pandeck are in localToolsOff and stay on /mcp", async () => {
+  const store = open(await stateDir());
+  assert.deepEqual(store.set("u1", "github_get_ref_checks", "pandeck", false), {
+    ok: true,
+  });
+  assert.deepEqual(store.localToolsOff("u1"), ["github_get_ref_checks"]);
+  assert.equal(store.allows("u1", "mcp", "github_get_ref_checks"), true);
+  assert.ok(
+    EDGE_HOST.mcpList((name) => store.allows("u1", "mcp", name)).some(
+      (tool) => tool.name === "github_get_ref_checks",
+    ),
+  );
+  // The client link never lists it, whatever the policy says.
+  assert.equal(
+    EDGE_HOST.list(() => true).some(
+      (tool) => tool.name === "github_get_ref_checks",
+    ),
+    false,
+  );
+});
+
+test("Task-1551 B1: notifications off for Pandeck leave the client link's listing and answer the Pandeck off text at 0 reads; /mcp keeps them", async () => {
+  const store = open(await stateDir());
+  assert.deepEqual(
+    store.set("u1", "github_list_notifications", "pandeck", false),
+    { ok: true },
+  );
+  const caller = policyCaller(store, "pandeck");
+  assert.equal(
+    EDGE_HOST.list(caller.exposed).some(
+      (tool) => tool.name === "github_list_notifications",
+    ),
+    false,
+  );
+  const answer = await EDGE_HOST.callForClient(
+    "github_list_notifications",
+    {},
+    caller,
+  );
+  assert.deepEqual(answer, {
+    ok: false,
+    code: "tool_error",
+    message: "This tool is turned off for Pandeck on the gateway page.",
+  });
+  assert.equal(caller.reads, 0);
+  // An edge read, not Pandeck-hosted: never in localToolsOff.
+  assert.deepEqual(store.localToolsOff("u1"), []);
+  assert.ok(
+    EDGE_HOST.mcpList((name) => store.allows("u1", "mcp", name)).some(
+      (tool) => tool.name === "github_list_notifications",
+    ),
+  );
+});
+
+test("Task-1551 B1: the merged ref-checks entry's edge effect is the Pandeck-hosted effect", () => {
+  const edge = EDGE_HOST.mcpList(() => true).find(
+    (tool) => tool.name === "github_get_ref_checks",
+  )!;
+  const hosted = PANDECK_HOSTED_TOOLS.find(
+    (tool) => tool.name === "github_get_ref_checks",
+  )!;
+  assert.equal(edge.effect, hosted.effect);
+  assert.deepEqual(
+    CATALOG.find((tool) => tool.name === "github_get_ref_checks"),
+    { name: "github_get_ref_checks", effect: "read", pandeck: true, mcp: true },
+  );
+});
+
+test("Task-1551 B1: a synthetic /mcp-only tool is an /mcp row only; setting it for Pandeck is unavailable_channel", async () => {
+  const catalog = exposureCatalog({
+    list: () => [{ name: "both_read", effect: "read" as const }],
+    mcpList: () => [
+      { name: "both_read", effect: "read" as const },
+      { name: "mcp_only_read", effect: "read" as const },
+    ],
+    clientOnlyNames: () => [],
+  });
+  assert.deepEqual(
+    catalog.find((tool) => tool.name === "mcp_only_read"),
+    { name: "mcp_only_read", effect: "read", pandeck: false, mcp: true },
+  );
+  const dir = await stateDir();
+  const store = openToolExposure(dir, catalog, () => {});
+  assert.deepEqual(store.set("u1", "mcp_only_read", "pandeck", false), {
+    ok: false,
+    code: "unavailable_channel",
+  });
+  assert.equal(store.allows("u1", "mcp", "mcp_only_read"), true);
+  assert.deepEqual(
+    store.rows("u1").find((row) => row.name === "mcp_only_read")!.pandeck,
+    { available: false },
+  );
+  await assert.rejects(readFile(join(dir, "toolExposure.json")), {
+    code: "ENOENT",
+  });
 });

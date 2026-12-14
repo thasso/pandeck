@@ -20,9 +20,13 @@ no token for them. The catalog's `gateway-github` group replaces the four local
 read groups; Settings → GitHub's toggle and the gateway connection gate it.
 Differences from the local tools:
 
-- **Notifications** (`github_list_notifications`) are not offered: a GitHub App
-  cannot read them. The local tool reads the Settings token, so in server mode
-  it works only with Settings → GitHub enabled and a token stored.
+- **Notifications** (`github_list_notifications`, Task-1615) run on the edge
+  with the classic personal access token stored on the gateway page (below),
+  never the user's App connection: a GitHub App cannot read notifications.
+  Without such a token, or on a gateway that does not accept personal access
+  tokens, the tool answers a text that says so. The answer is the local tool's.
+  In server mode the local tool reads the Settings token, so it works only with
+  Settings → GitHub enabled and a token stored.
 - **Binary files:** `github_get_content` answers status `binary` with the file's
   metadata and a note, never its bytes; `github_download_file` fetches the whole
   file into the session's attachments (below).
@@ -31,8 +35,11 @@ Differences from the local tools:
   unless given).
 - **Issue search** needs a type in the query (`is:issue` or `is:pr`).
 
-`github_watch_pull_request_checks` and `github_get_ref_checks` stay in Pandeck:
-on a repository the gateway's GitHub App covers they go through the gateway's
+`github_watch_pull_request_checks` and `github_get_ref_checks` stay in Pandeck,
+with their wait and background modes (the gateway's `/mcp` endpoint offers a
+`github_get_ref_checks` of its own: one current snapshot, no waiting, each check
+run's output excerpt cut at 1,000 characters; Pandeck never lists it): on a
+repository the gateway's GitHub App covers they go through the gateway's
 `github.api` forwarder (`docs/pull-requests.md`) with the user's connection; on
 any other, with an edge of `gateway-client/1.7` or newer, through the same
 forwarder with the personal access token stored on the gateway page (below).
@@ -136,6 +143,10 @@ operation:
   GitHub answers 404 or 401, the read uses the token. The searches,
   `github_list_repositories` and `github_org_activity` use the token whenever
   one is stored. With no connection at all, every read uses the token.
+- **Notifications** use only the token, and only a classic one with the
+  `notifications` scope can read them. A token of another GitHub account than
+  the connection, or a connection that needs reconnecting, stops them with a
+  text that says what to do.
 - **Pull-request work and the write tools** (`github.api`) decide by the App's
   coverage instead: a repository the App covers uses the connection, any other
   the token, without asking GitHub first.

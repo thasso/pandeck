@@ -11,6 +11,8 @@ import { confluenceSearch } from "./confluenceSearch.ts";
 import type { ToolDescriptor } from "./descriptor.ts";
 import { googleGmailArchive } from "./gmailArchive.ts";
 import { githubDownloadFile } from "./githubDownload.ts";
+import { githubListNotificationsEdge } from "./githubNotifications.ts";
+import { githubGetRefChecksEdge } from "./githubRefChecks.ts";
 import { GITHUB_EDGE_READS } from "./githubReads.ts";
 import { googleDriveDownload } from "./googleDriveDownload.ts";
 import { GOOGLE_EDGE_READS } from "./googleReads.ts";
@@ -47,6 +49,8 @@ export function edgeTools(
     slackThreadRead,
     slackUnread,
     ...GITHUB_EDGE_READS,
+    githubListNotificationsEdge,
+    githubGetRefChecksEdge,
     githubDownloadFile,
     ...GOOGLE_EDGE_READS,
     googleDrivePreview,

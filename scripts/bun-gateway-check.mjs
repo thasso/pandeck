@@ -1186,6 +1186,21 @@ export async function checkEdgeEntry(runtimeRoot) {
       !listedNames.includes("jira_get_issue"),
       "tools.list names jira_get_issue, which u1 turned off for Pandeck.",
     );
+    // Task-1551 B1: the gateway's notifications are on the client link;
+    // its /mcp-only ref checks are not, and the link does not know the name.
+    assert(
+      listedNames.includes("github_list_notifications") &&
+        !listedNames.includes("github_get_ref_checks"),
+      `tools.list named ${listedNames.join(", ")}.`,
+    );
+    const mcpOnly = await call(CLIENT_METHODS.toolsCall, {
+      name: "github_get_ref_checks",
+      args: { repo: "acme/app", ref: "main" },
+    });
+    assert(
+      mcpOnly.ok === false && mcpOnly.message === "No such tool.",
+      `tools.call of an /mcp-only tool answered ${JSON.stringify(mcpOnly)}.`,
+    );
     const called = await call(CLIENT_METHODS.toolsCall, JIRA_SEARCH);
     assert(
       called.ok === false && called.message === JIRA_NOT_CONNECTED,
@@ -1228,7 +1243,9 @@ export async function checkEdgeEntry(runtimeRoot) {
     );
     assert(
       mcpNames.includes(JIRA_SEARCH.name) &&
-        !mcpNames.includes("jira_get_issue"),
+        !mcpNames.includes("jira_get_issue") &&
+        mcpNames.includes("github_list_notifications") &&
+        mcpNames.includes("github_get_ref_checks"),
       `/mcp tools/list named ${mcpNames.join(", ")}.`,
     );
     const mcpCall = async (name, args) => {

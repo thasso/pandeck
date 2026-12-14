@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import type { GithubApiConfig } from "../../githubClient.ts";
+import type { GithubTokenConfig } from "../../githubClient.ts";
 import type { ToolCallContext } from "../../mcp/tool.ts";
 import { listSessionAttachments } from "../../sessionAttachments.ts";
 import { updateSettings } from "../../settings.ts";
@@ -42,7 +42,7 @@ const ctxFor = (sessionId: string): ToolCallContext => ({
 });
 
 const originalFetch = globalThis.fetch;
-const config: GithubApiConfig = {
+const config: GithubTokenConfig = {
   token: "ghp_test",
   apiBaseUrl: "https://api.github.com",
 };
@@ -70,37 +70,251 @@ afterEach(() => {
 });
 
 describe("github_list_notifications", () => {
-  test("returns compact rows with a derived web subject URL", async () => {
+  const notification = (subject: Record<string, unknown> = {}) => ({
+    id: "1",
+    unread: true,
+    reason: "review_requested",
+    updated_at: "2026-07-13T10:00:00Z",
+    repository: {
+      full_name: "acme/app",
+      html_url: "https://github.com/acme/app",
+    },
+    subject: {
+      type: "PullRequest",
+      title: "Add widget",
+      url: "https://api.github.com/repos/acme/app/pulls/42",
+      ...subject,
+    },
+  });
+
+  /** Each request the tool sent, as `[method, full URL]`. */
+  const requestsOf = (
+    fetchMock: ReturnType<typeof vi.fn<typeof fetch>>,
+  ): [string | undefined, string][] =>
+    fetchMock.mock.calls.map(([input, init]) => [
+      init?.method,
+      input instanceof Request ? input.url : String(input),
+    ]);
+
+  async function invoke(
+    body: unknown,
+    params: Record<string, unknown> = {},
+    headers: Record<string, string> = {},
+  ) {
     vi.mocked(getGithubToolConfig).mockReturnValue(config);
-    globalThis.fetch = vi.fn(async () =>
-      jsonResponse([
+    const fetchMock = vi.fn<typeof fetch>(
+      async (_input: string | URL | Request, _init?: RequestInit) =>
+        jsonResponse(body, headers),
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const result = await githubListNotificationsTool.execute(
+      params as never,
+      {
+        signal: new AbortController().signal,
+      } as never,
+    );
+    return { result, fetchMock };
+  }
+
+  test("pins complete pull and issue rows, including exact text and details", async () => {
+    const { result, fetchMock } = await invoke([
+      notification(),
+      notification({
+        type: "Issue",
+        title: "Fix it",
+        url: "https://api.github.com/repos/acme/app/issues/7",
+      }),
+    ]);
+    const payload = {
+      returned: 2,
+      maxResults: 30,
+      notifications: [
         {
           id: "1",
           unread: true,
           reason: "review_requested",
-          updated_at: "2026-07-13T10:00:00Z",
-          repository: {
-            full_name: "acme/app",
-            html_url: "https://github.com/acme/app",
-          },
-          subject: {
-            type: "PullRequest",
-            title: "Add widget",
-            url: "https://api.github.com/repos/acme/app/pulls/42",
-          },
+          updatedAt: "2026-07-13T10:00:00Z",
+          repo: "acme/app",
+          repoUrl: "https://github.com/acme/app",
+          subjectType: "PullRequest",
+          subjectTitle: "Add widget",
+          subjectUrl: "https://github.com/acme/app/pull/42",
         },
-      ]),
-    ) as unknown as typeof fetch;
+        {
+          id: "1",
+          unread: true,
+          reason: "review_requested",
+          updatedAt: "2026-07-13T10:00:00Z",
+          repo: "acme/app",
+          repoUrl: "https://github.com/acme/app",
+          subjectType: "Issue",
+          subjectTitle: "Fix it",
+          subjectUrl: "https://github.com/acme/app/issues/7",
+        },
+      ],
+    };
+    expect(result.content).toEqual([
+      { type: "text", text: JSON.stringify(payload) },
+    ]);
+    expect(result.details).toEqual(payload);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(
+      new URL(String(fetchMock.mock.calls[0]![0])).searchParams.toString(),
+    ).toBe("per_page=30&all=false&participating=false");
+    expect(requestsOf(fetchMock)).toEqual([
+      [
+        "GET",
+        "https://api.github.com/notifications?per_page=30&all=false&participating=false",
+      ],
+    ]);
+  });
 
+  test("drops null and missing fields, preserves only literal true, and falls back to API URLs", async () => {
+    const { result } = await invoke([
+      {
+        id: null,
+        unread: 1,
+        reason: null,
+        updated_at: null,
+        repository: {},
+        subject: { url: "https://api.github.com/repos/acme/app/releases/1" },
+      },
+      { unread: false, repository: null, subject: { url: null } },
+    ]);
+    const payload = {
+      returned: 2,
+      maxResults: 30,
+      notifications: [
+        {
+          unread: false,
+          subjectUrl: "https://api.github.com/repos/acme/app/releases/1",
+        },
+        { unread: false },
+      ],
+    };
+    expect(result.content).toEqual([
+      { type: "text", text: JSON.stringify(payload) },
+    ]);
+    expect(result.details).toEqual(payload);
+  });
+
+  test("pins empty results and defaults, true filters, and maxResults clamps", async () => {
+    for (const [value, expected] of [
+      [undefined, 30],
+      [0, 1],
+      [-1, 1],
+      [101, 100],
+      [1000, 100],
+      [1.5, 1],
+    ] as const) {
+      const { result, fetchMock } = await invoke([], {
+        ...(value === undefined ? {} : { maxResults: value }),
+        all: true,
+        participating: true,
+      });
+      const payload = { returned: 0, maxResults: expected, notifications: [] };
+      expect(result.content).toEqual([
+        { type: "text", text: JSON.stringify(payload) },
+      ]);
+      expect(result.details).toEqual(payload);
+      expect(
+        new URL(String(fetchMock.mock.calls[0]![0])).searchParams.toString(),
+      ).toBe(`per_page=${expected}&all=true&participating=true`);
+      expect(requestsOf(fetchMock)).toEqual([
+        [
+          "GET",
+          `https://api.github.com/notifications?per_page=${expected}&all=true&participating=true`,
+        ],
+      ]);
+    }
+  });
+
+  test("stops pagination at the requested cap without fetching another page", async () => {
+    vi.mocked(getGithubToolConfig).mockReturnValue(config);
+    // Page two still advertises page three: only the cap can stop here.
+    const fetchMock = vi.fn<typeof fetch>(
+      async (input: string | URL | Request, _init?: RequestInit) => {
+        const page = new URL(
+          input instanceof Request ? input.url : String(input),
+        ).searchParams.get("page");
+        if (page === "3") throw new Error("fetched page three past the cap");
+        return page === "2"
+          ? jsonResponse(
+              [
+                notification({ title: "third" }),
+                notification({ title: "fourth" }),
+              ],
+              {
+                link: '<https://api.github.com/notifications?page=3>; rel="next"',
+              },
+            )
+          : jsonResponse(
+              [
+                notification({ title: "first" }),
+                notification({ title: "second" }),
+              ],
+              {
+                link: '<https://api.github.com/notifications?page=2>; rel="next"',
+              },
+            );
+      },
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
     const result = await githubListNotificationsTool.execute(
-      {} as never,
+      { maxResults: 3 } as never,
       {} as never,
     );
-    const payload = parse(result);
-    expect(payload.returned).toBe(1);
-    const n = payload.notifications[0];
-    expect(n.repo).toBe("acme/app");
-    expect(n.subjectUrl).toBe("https://github.com/acme/app/pull/42");
+    const payload = {
+      returned: 3,
+      maxResults: 3,
+      notifications: [
+        {
+          id: "1",
+          unread: true,
+          reason: "review_requested",
+          updatedAt: "2026-07-13T10:00:00Z",
+          repo: "acme/app",
+          repoUrl: "https://github.com/acme/app",
+          subjectType: "PullRequest",
+          subjectTitle: "first",
+          subjectUrl: "https://github.com/acme/app/pull/42",
+        },
+        {
+          id: "1",
+          unread: true,
+          reason: "review_requested",
+          updatedAt: "2026-07-13T10:00:00Z",
+          repo: "acme/app",
+          repoUrl: "https://github.com/acme/app",
+          subjectType: "PullRequest",
+          subjectTitle: "second",
+          subjectUrl: "https://github.com/acme/app/pull/42",
+        },
+        {
+          id: "1",
+          unread: true,
+          reason: "review_requested",
+          updatedAt: "2026-07-13T10:00:00Z",
+          repo: "acme/app",
+          repoUrl: "https://github.com/acme/app",
+          subjectType: "PullRequest",
+          subjectTitle: "third",
+          subjectUrl: "https://github.com/acme/app/pull/42",
+        },
+      ],
+    };
+    expect(result.content).toEqual([
+      { type: "text", text: JSON.stringify(payload) },
+    ]);
+    expect(result.details).toEqual(payload);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(requestsOf(fetchMock)).toEqual([
+      [
+        "GET",
+        "https://api.github.com/notifications?per_page=3&all=false&participating=false",
+      ],
+      ["GET", "https://api.github.com/notifications?page=2"],
+    ]);
   });
 });
 

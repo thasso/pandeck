@@ -244,8 +244,13 @@ export interface EdgeTools {
     >;
     /** Every tool `exposed` offers, and every client-only one. */
     list(exposed: (name: string) => boolean): ListedTool[];
-    /** The names `/mcp` admits, whatever any policy says. */
-    mcpNames(): string[];
+    /**
+     * `/mcp`'s listing for `exposed`; the policy's catalog reads it whole,
+     * `/mcp`-only tools included (Task-1551 B1).
+     */
+    mcpList(
+      exposed: (name: string) => boolean,
+    ): { name: string; effect: "read" | "write" }[];
     /** The client-only names, outside any policy (Task-1551). */
     clientOnlyNames(): string[];
     /** A client's `tools.call`: a write tool is refused before any read. */

@@ -142,12 +142,13 @@ on the edge"):
   the edge's read methods (Task-1454), as `Authorization: Bearer`, redirects
   refused.
 - A GitHub user access token (the GitHub record's, the user's own) serves the
-  edge's eleven GitHub read tools (Task-1449), read from the vault per call. It
-  goes as `Authorization: Bearer` only to `https://api.github.com`, for GETs and
-  the two read GraphQL documents; a redirect is followed only within that
-  origin. A file's `download_url` and a job log's storage redirect are reached
-  only without any credential (as is any later hop, even one back on the API),
-  and nothing is cached for the token (no ETag, rate entry or login).
+  edge's eleven GitHub read tools (Task-1449) and its `/mcp` ref-check snapshot
+  (Task-1551 B1), read from the vault per call. It goes as
+  `Authorization: Bearer` only to `https://api.github.com`, for GETs and the two
+  read GraphQL documents; a redirect is followed only within that origin. A
+  file's `download_url` and a job log's storage redirect are reached only
+  without any credential (as is any later hop, even one back on the API), and
+  nothing is cached for the token (no ETag, rate entry or login).
   `github_search_issues` refuses a query that names no type (`is:issue` or
   `is:pr`, D7) before the vault is read. GitHub itself limits the token to what
   both the user and the App can see.
@@ -192,21 +193,22 @@ on the edge"):
   where the user's connection cannot see a repository (a repository it sees
   stays the connection's, U4) or where no connection exists, and Pandeck's
   `github.api` calls (`credential: "pat"`, `gateway-client/1.7`) for a
-  repository the GitHub App does not cover. It also authenticates fetch and push
-  through the edge's git route. With an App, the edge uses the PAT only for a
-  repository it has proven uncovered (Task-1567): a 404 for the repository to
-  the user's App token, or a public repository missing from complete listings of
-  the user's App installations. Without a `github` page preset and with
-  `githubPersonalTokens` on, the edge uses the PAT for either git service
-  without an App coverage check (Task-1612). The switch is read at edge start.
-  Git on the client never sees the token. Identity fails closed: the token is
-  used only when no connection exists (not sufficient on the App git route,
-  which needs the connection for coverage) or the connection's `githubUserId`
-  equals the record's. A connection that cannot be read whole or names another
-  account refuses the call with fixed text instead of falling back. The token
-  reaches `https://api.github.com` and, for the git route, `https://github.com`
-  only; a file's `download_url` (`github_download_file`) and every later hop are
-  fetched without it.
+  repository the GitHub App does not cover. It alone serves the edge's
+  notifications (Task-1551 B1, Task-1615), which no App token can read. It also
+  authenticates fetch and push through the edge's git route. With an App, the
+  edge uses the PAT only for a repository it has proven uncovered (Task-1567): a
+  404 for the repository to the user's App token, or a public repository missing
+  from complete listings of the user's App installations. Without a `github`
+  page preset and with `githubPersonalTokens` on, the edge uses the PAT for
+  either git service without an App coverage check (Task-1612). The switch is
+  read at edge start. Git on the client never sees the token. Identity fails
+  closed: the token is used only when no connection exists (not sufficient on
+  the App git route, which needs the connection for coverage) or the
+  connection's `githubUserId` equals the record's. A connection that cannot be
+  read whole or names another account refuses the call with fixed text instead
+  of falling back. The token reaches `https://api.github.com` and, for the git
+  route, `https://github.com` only; a file's `download_url`
+  (`github_download_file`) and every later hop are fetched without it.
 - The gateway hands tools typed credential outcomes and never builds a tool
   error; only fixed, edge-owned tool texts reach a caller. Two exceptions, each
   sanitized and capped and reaching only that user's caller:

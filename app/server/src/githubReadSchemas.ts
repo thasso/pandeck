@@ -1,9 +1,10 @@
 /**
- * The 11 GitHub reads' descriptions and parameter schemas (Task-1449): one
- * object each, which the local `github_*` tools (`tools/github/githubTools.ts`)
- * and the gateway edge's (`gatewayTools/github*.ts`) both offer where their
- * contracts are the same. `as const`, so each is the edge's `ObjectSchema`
- * too. Import-free beyond the read core.
+ * The GitHub reads' descriptions and parameter schemas (Task-1449; the
+ * notifications, Task-1551 B1): one object each, which the local `github_*`
+ * tools (`tools/github/githubTools.ts`) and the gateway edge's
+ * (`gatewayTools/github*.ts`) both offer where their contracts are the same.
+ * `as const`, so each is the edge's `ObjectSchema` too. Import-free beyond
+ * the read core.
  */
 import { DEFAULT_REPO_AFFILIATION } from "./githubRead.ts";
 
@@ -384,6 +385,31 @@ export const githubGetActionsJobLogParamsSchema = {
     fromEnd: {
       type: "boolean",
       description: "Return the tail (end) of the log. Defaults to true.",
+    },
+  },
+} as const;
+
+export const GITHUB_LIST_NOTIFICATIONS_DESCRIPTION =
+  "List the authenticated user's GitHub notifications (review requests, mentions, assignments, subscribed threads). Read-only.";
+
+export const githubListNotificationsParamsSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    all: {
+      type: "boolean",
+      description:
+        "Include read notifications too. Defaults to false (unread only).",
+    },
+    participating: {
+      type: "boolean",
+      description:
+        "Only notifications the user directly participates in (mentions/review-requests/assignments). Defaults to false.",
+    },
+    maxResults: {
+      type: "number",
+      description:
+        "Maximum notifications to return. Defaults to 30, maximum 100.",
     },
   },
 } as const;

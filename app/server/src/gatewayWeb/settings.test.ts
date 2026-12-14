@@ -698,7 +698,7 @@ function fakeTools(check: () => Promise<IntegrationCheck>): EdgeTools {
       keyedApi: () => Promise.reject(new Error("unused")),
       tempoApi: () => Promise.reject(new Error("unused")),
       list: () => [],
-      mcpNames: () => [],
+      mcpList: () => [],
       clientOnlyNames: () => [],
       callForClient: () => Promise.reject(new Error("unused")),
       prepare: () => Promise.reject(new Error("unused")),
@@ -1342,7 +1342,7 @@ test("Task-1551 V7 the edge's adapter: the session user's switches are stored, o
   // Refusals store nothing and tell no one.
   for (const [body, status] of [
     [{ name: "no_such_tool", channel: "pandeck", enabled: false }, 404],
-    [{ name: "github_list_notifications", channel: "mcp", enabled: true }, 409],
+    [{ name: "github_mutate_issue", channel: "mcp", enabled: true }, 409],
   ] as const) {
     const answer = await api(port, a, "POST", "/api/tools/set", body);
     assert.equal(answer.status, status, body.name);

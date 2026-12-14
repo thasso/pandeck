@@ -927,7 +927,7 @@ const NO_HOST: EdgeTools["host"] = {
   keyedApi: () => Promise.reject(new Error("unused")),
   tempoApi: () => Promise.reject(new Error("unused")),
   list: () => [],
-  mcpNames: () => [],
+  mcpList: () => [],
   clientOnlyNames: () => [],
   callForClient: () => Promise.resolve(NO_SUCH_TOOL),
   prepare: () => Promise.resolve(NO_SUCH_TOOL),
@@ -5695,7 +5695,7 @@ test("tool exposure: the listener hands the host each user's predicate per chann
   const seen: string[] = [];
   const host: Partial<EdgeTools["host"]> = {
     list: (exposed) => POLICY_LISTING.filter((tool) => exposed(tool.name)),
-    mcpNames: () => POLICY_LISTING.map((tool) => tool.name),
+    mcpList: () => POLICY_LISTING,
     clientOnlyNames: () => [],
     // The host's answer whatever the predicate says: refusing is the host's.
     callForClient: (name, _args, caller) => {
@@ -5795,7 +5795,7 @@ test("Task-1551 D2: jira.api is no tool, so it has no row and still answers with
   const callers: object[] = [];
   const host: Partial<EdgeTools["host"]> = {
     list: (exposed) => listing.filter((tool) => exposed(tool.name)),
-    mcpNames: () => listing.map((tool) => tool.name),
+    mcpList: () => listing,
     clientOnlyNames: () => [],
     jiraApi: (_request, caller) => {
       callers.push(caller);
@@ -5859,7 +5859,7 @@ test("Task-1551 D2: keyed.api and tempo.api (Context7, Brave Search, Tempo) are 
   const callers: object[] = [];
   const host: Partial<EdgeTools["host"]> = {
     list: (exposed) => listing.filter((tool) => exposed(tool.name)),
-    mcpNames: () => listing.map((tool) => tool.name),
+    mcpList: () => listing,
     clientOnlyNames: () => [],
     keyedApi: (_request, caller) => {
       callers.push(caller);

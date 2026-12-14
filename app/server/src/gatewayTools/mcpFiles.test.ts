@@ -309,6 +309,8 @@ test("the /mcp listing has the download in descriptor order with its /mcp descri
       "github_list_actions_runs",
       "github_get_actions_run",
       "github_get_actions_job_log",
+      "github_list_notifications",
+      "github_get_ref_checks",
       "github_download_file",
       "google_calendar_list_events",
       "google_drive_search_files",

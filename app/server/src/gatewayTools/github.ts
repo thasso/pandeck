@@ -240,6 +240,12 @@ export const GITHUB_NOT_FOUND_TEXT =
 /** T5: a 404 under the user token while the token's record is unusable. */
 export const GITHUB_NOT_FOUND_PAT_UNAVAILABLE_TEXT =
   "GitHub found nothing there, or your GitHub connection cannot see it, and the personal access token on the gateway is unavailable right now.";
+/** T-N1: a PAT-only read where the edge takes no personal access token. */
+const GITHUB_PAT_OFF_TEXT =
+  "Notifications need a personal access token on the gateway, and this gateway does not accept personal access tokens.";
+/** T-N2: a PAT-only read and no personal access token stored. */
+const GITHUB_PAT_ABSENT_TEXT =
+  "Notifications need a classic personal access token with the notifications scope; add one on the gateway's page (GitHub does not let the GitHub App read notifications).";
 
 // --- the route -------------------------------------------------------------
 
@@ -401,4 +407,40 @@ export async function githubRoute(
   if (seen === "visible") return asUser();
   if (!same) refuse(access, "other_user", GITHUB_PAT_OTHER_USER_TEXT);
   return asPat();
+}
+
+/**
+ * Rule R for a read only the personal access token can do (Task-1551 B1:
+ * GitHub refuses App tokens for notifications): R's unscoped branch, except
+ * that it never routes the user token. U's own failures first, as R; then
+ * no token (the edge's switch off, T-N1, or none stored, T-N2) or an
+ * unusable record (T4) refuses; a usable token runs only when its identity
+ * is proven (R0): the connection absent, or naming the same GitHub user id.
+ * A refusal sends no request. Logs one route line.
+ */
+export async function githubPatRoute(
+  access: GithubAccess,
+  signal: AbortSignal,
+): Promise<GithubRoute> {
+  const user = await access.user();
+  if (signal.aborted) throw abortError();
+  const failure = userFailureText(user);
+  if (failure !== undefined) refuse(access, "none", failure);
+  const pat = await access.pat();
+  if (signal.aborted) throw abortError();
+  if (pat.kind === "off") refuse(access, "none", GITHUB_PAT_OFF_TEXT);
+  if (pat.kind === "absent") refuse(access, "none", GITHUB_PAT_ABSENT_TEXT);
+  if (pat.kind !== "ok")
+    refuse(access, "pat_unavailable", patUnavailableText(pat));
+  if (user.kind === "rejected")
+    refuse(access, "unproven", GITHUB_IDENTITY_UNPROVEN_TEXT);
+  if (user.kind === "ok") {
+    // A view without an id cannot prove whose the token is: as malformed.
+    if (user.credential.githubUserId === undefined)
+      refuse(access, "none", VAULT_UNAVAILABLE_TEXT);
+    if (user.credential.githubUserId !== pat.pat.githubUserId)
+      refuse(access, "other_user", GITHUB_PAT_OTHER_USER_TEXT);
+  }
+  access.routed("pat");
+  return routeOf(pat.pat.token, pat.pat.login, "pat");
 }

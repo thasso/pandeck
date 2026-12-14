@@ -853,9 +853,9 @@ function githubReadToolGroups(): UnclassifiedToolGroup[] {
           id: "gateway-github",
           label: "GitHub (gateway)",
           description:
-            "GitHub reads through the user's credential gateway with the user's own GitHub account: repositories, code search and files, whole-file downloads into the session, issue/PR search and detailed issue and pull-request reads, org activity, and Actions runs, jobs and logs.",
+            "GitHub reads through the user's credential gateway with the user's own GitHub account: repositories, code search and files, whole-file downloads into the session, issue/PR search and detailed issue and pull-request reads, org activity, Actions runs, jobs and logs, and notifications (with the gateway's personal access token).",
           searchHint:
-            "github repository repo code file content download binary issue pull request pr review org activity actions workflow run job log gateway",
+            "github repository repo code file content download binary issue pull request pr review org activity actions workflow run job log notifications inbox mentions gateway",
           loading: "deferred",
           family: "integration",
           gate: "gatewayGithub",
