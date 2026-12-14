@@ -26,7 +26,7 @@ export function isForgejoToken(token: unknown): token is string {
   return typeof token === "string" && TOKEN_RE.test(token);
 }
 
-function isForgejoLogin(value: unknown): value is string {
+export function isForgejoLogin(value: unknown): value is string {
   return typeof value === "string" && LOGIN_RE.test(value);
 }
 

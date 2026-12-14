@@ -1,6 +1,6 @@
 /**
  * A loopback stand-in for a self-hosted Forgejo instance (Task-1607): one
- * HTTPS server presenting a CA-issued certificate for `FORGEJO_FAKE_HOST`,
+ * HTTPS server presenting a CA-issued certificate for the given host,
  * reached through a connect override (`endpoint`), so the TLS name and
  * `Host` stay the instance's and are recorded per request. It imports
  * nothing from `gateway/` (`workerBoundary.test.ts`).
@@ -116,9 +116,11 @@ const defaultResponder: ForgejoResponder = (request, res) => {
   forgejoJson(200, { ok: true })(request, res);
 };
 
-export async function startForgejoFake(): Promise<ForgejoFake> {
+export async function startForgejoFake(
+  host = FORGEJO_FAKE_HOST,
+): Promise<ForgejoFake> {
   const ca = await loadOrCreateCa();
-  const leaf = issueLeafCertificate(ca, FORGEJO_FAKE_HOST);
+  const leaf = issueLeafCertificate(ca, host);
   const seen: SeenForgejoRequest[] = [];
   let responder: ForgejoResponder = defaultResponder;
   const holds: Array<{

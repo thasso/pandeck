@@ -5,7 +5,9 @@
  * is who its certificate names; every method acts on that client's leases and
  * its user's accounts only.
  *
- * - `client.hello {}` answers `{clientId, userId}`.
+ * - `client.hello {}` answers `{clientId, userId, forgejoInstance}`. From
+ *   1.15 the instance is the canonical pinned HTTPS base URL, or null when
+ *   the edge serves no Forgejo instance. Older edges omit it.
  * - `accounts.list {}` answers `{accounts}`: the user's Claude and Codex
  *   accounts, `{id, provider, name, enabled, needsLogin}`.
  * - `leases.grant {accountId, workerId, sessionId?}` answers `{leaseId,
@@ -51,6 +53,9 @@
  *   or `{connected: false, problem?}`. Never a token, its kind, when it was
  *   added or a scope. `integrations.set` and `integrations.clear` stay
  *   Atlassian's.
+ * - From 1.15 (Task-1632), `integrations.status` also takes `"forgejo"`,
+ *   `"context7"` and `"brave"`: see `ForgejoStatusAnswer` and
+ *   `KeyedStatusAnswer`. `check: true` probes the stored credential once.
  *
  * The edge's tools (Task-1398), run with the client's user's credential:
  *
@@ -275,6 +280,8 @@ import {
   type CompatEndpoint,
   type CompatModel,
 } from "./compatEndpoint.ts";
+import { normalizeForgejoInstance } from "../../../shared/forgejoInstance.ts";
+import { isForgejoLogin } from "./forgejoToken.ts";
 import type { LeaseProvider } from "./leases.ts";
 import type { LoginEvent, LoginStart } from "./logins.ts";
 import { isLeaseProvider, isProfileId } from "./profiles.ts";
@@ -304,9 +311,11 @@ import type {
  * 1.11 (Task-1609) `keyed.api` for Context7 and Brave Search, 1.12
  * (Task-1608) `tempo.api`, 1.13 (Task-1551) `tools.changed`, `tools.list`'s
  * `localToolsOff` and `github.api`'s `tool`, 1.14 (Task-1631) the GitHub,
- * Slack and Google `integrations.status`. Every 1.x peer still connects.
+ * Slack and Google `integrations.status`, and 1.15 (Task-1632) the Forgejo,
+ * Context7 and Brave `integrations.status` and `client.hello` instance.
+ * Every 1.x peer still connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.14";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.15";
 export const JIRA_API_MINOR = 10;
 /** The minor that adds `keyed.api` (Task-1609): Pandeck sends it to no older edge. */
 export const KEYED_API_MINOR = 11;
@@ -345,6 +354,9 @@ export const TOOLS_CHANGED_MINOR = 13;
  * (Task-1631): Pandeck asks no older edge.
  */
 export const INTEGRATION_STATUS_MINOR = 14;
+
+/** The minor that adds Forgejo, Context7 and Brave status and the hello instance. */
+export const FORGEJO_KEYED_STATUS_MINOR = 15;
 
 /** A handshake version as a log may show it: the pattern's, else `unknown`. */
 export function shownClientVersion(version: string | undefined): string {
@@ -656,6 +668,17 @@ export function decodeClientIdentity(payload: Payload): ClientIdentity {
   return { clientId: answer.clientId, userId: answer.userId };
 }
 
+/** A named instance, explicitly no instance, or an absent/malformed hello field. */
+export function decodeForgejoInstance(
+  payload: Payload,
+): string | null | undefined {
+  const value = record(payload.json)?.forgejoInstance;
+  if (value === null) return null;
+  return typeof value === "string" && normalizeForgejoInstance(value) === value
+    ? value
+    : undefined;
+}
+
 /**
  * An account list. A compatible entry needs its endpoint metadata, and no
  * entry may carry an `apiKey` member.
@@ -847,13 +870,23 @@ export function decodeIntegration(payload: Payload): "atlassian" {
   return integrationOf(record(payload.json)?.integration);
 }
 
-/** The integrations `integrations.status` reads (1.14 adds all but Atlassian). */
-export type StatusIntegration = "atlassian" | "github" | "slack" | "google";
+/** The integrations `integrations.status` reads. */
+export type StatusIntegration =
+  | "atlassian"
+  | "github"
+  | "slack"
+  | "google"
+  | "forgejo"
+  | "context7"
+  | "brave";
 const STATUS_INTEGRATIONS = new Set<unknown>([
   "atlassian",
   "github",
   "slack",
   "google",
+  "forgejo",
+  "context7",
+  "brave",
 ]);
 
 export function decodeIntegrationStatusRequest(payload: Payload): {
@@ -1006,6 +1039,75 @@ export function decodeGoogleStatusAnswer(payload: Payload): GoogleStatusAnswer {
   const email = text(answer.email, 254);
   if (!email) malformed("google status email");
   return { connected: true, email };
+}
+
+type CredentialStatus<Identity = object> =
+  | null
+  | { configured: false }
+  | ({ configured: true; problem?: "rejected" | "reconnect" } & Identity);
+
+/** Forgejo token status, null when no instance is configured. */
+export interface ForgejoStatusAnswer {
+  token: CredentialStatus<{ login?: string }>;
+}
+
+/** Context7 or Brave key status, null when the edge does not serve it. */
+export interface KeyedStatusAnswer {
+  key: CredentialStatus;
+}
+
+function decodeCredentialStatus<Identity extends object>(
+  value: unknown,
+  what: string,
+  identity: (entry: Record<string, unknown>) => Identity,
+): CredentialStatus<Identity> {
+  if (value === null) return null;
+  const entry = record(value);
+  if (!entry || typeof entry.configured !== "boolean") malformed(what);
+  const { problem } = entry;
+  if (
+    problem !== undefined &&
+    problem !== "rejected" &&
+    problem !== "reconnect"
+  )
+    malformed(what);
+  const projectedIdentity = identity(entry);
+  if (!entry.configured) {
+    if (problem !== undefined || Object.keys(projectedIdentity).length !== 0)
+      malformed(what);
+    return { configured: false };
+  }
+  return {
+    ...projectedIdentity,
+    configured: true,
+    ...(problem !== undefined ? { problem } : {}),
+  };
+}
+
+export function decodeForgejoStatusAnswer(
+  payload: Payload,
+): ForgejoStatusAnswer {
+  return {
+    token: decodeCredentialStatus(
+      record(payload.json)?.token,
+      "Forgejo status",
+      ({ login }) => {
+        if (login === undefined) return {};
+        if (!isForgejoLogin(login)) malformed("Forgejo status login");
+        return { login };
+      },
+    ),
+  };
+}
+
+export function decodeKeyedStatusAnswer(payload: Payload): KeyedStatusAnswer {
+  return {
+    key: decodeCredentialStatus(
+      record(payload.json)?.key,
+      "API key status",
+      () => ({}),
+    ),
+  };
 }
 
 const LOGIN_STATES = new Set(["running", "ready", "error", "cancelled"]);

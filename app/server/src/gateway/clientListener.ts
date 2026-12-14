@@ -78,6 +78,7 @@ import type net from "node:net";
 import { join } from "node:path";
 import type { Duplex } from "node:stream";
 import tls from "node:tls";
+import { normalizeForgejoInstance } from "../../../shared/forgejoInstance.ts";
 import type { Payload } from "../workerProtocol/codec.ts";
 import {
   WorkerConnection,
@@ -121,6 +122,8 @@ import {
   gatewayClientSpeaks,
   shownClientVersion,
   type ClientAccount,
+  type ForgejoStatusAnswer,
+  type KeyedStatusAnswer,
   type StatusIntegration,
 } from "./clientMethods.ts";
 import type { CompatFillOutcome } from "./compatAccounts.ts";
@@ -637,6 +640,9 @@ export async function startClientListener(
   options: ClientListenerOptions = {},
 ): Promise<RunningClientListener> {
   const { leases, profiles, log } = deps;
+  const forgejoBaseUrl = normalizeForgejoInstance(options.forgejoBaseUrl);
+  if (options.forgejoBaseUrl !== undefined && forgejoBaseUrl === undefined)
+    throw new Error("forgejo.baseUrl is not an https:// instance URL");
   const now = deps.now ?? Date.now;
   const enrollIdle = deps.enrollIdle ?? ENROLL_IDLE;
   const bindHost = options.bindHost ?? "127.0.0.1";
@@ -891,7 +897,7 @@ export async function startClientListener(
     githubPersonalTokens,
     githubEndpoint: deps.githubApiEndpoint,
     slackUserTokens,
-    forgejoBaseUrl: options.forgejoBaseUrl,
+    forgejoBaseUrl,
     forgejoEndpoint: deps.forgejoApiEndpoint,
     keyedServices,
     apiKeyEndpoints: deps.apiKeyEndpoints,
@@ -1016,10 +1022,8 @@ export async function startClientListener(
   };
 
   /**
-   * One integration's status for its user (1.14 adds GitHub, Slack and
-   * Google, Task-1631): only what Settings shows, never a token, the token's
-   * kind, when it was added or a scope. A gateway that takes no personal
-   * access tokens answers GitHub `{pat: null}`, not a refusal.
+   * One integration's status for its user. The credential views send only
+   * what Settings shows, never a token, its kind, when it was added or a scope.
    */
   const integrationStatusOf = async (
     integration: StatusIntegration,
@@ -1061,6 +1065,40 @@ export async function startClientListener(
           ? { connected: true, email: status.email }
           : status;
       }
+      case "forgejo": {
+        if (forgejoBaseUrl === undefined)
+          return { token: null } satisfies ForgejoStatusAnswer;
+        const status = await userOperations.forgejoStatus(userId, { check });
+        return {
+          token: status.configured
+            ? {
+                configured: true,
+                ...(status.login !== undefined ? { login: status.login } : {}),
+                ...(status.problem !== undefined
+                  ? { problem: status.problem }
+                  : {}),
+              }
+            : { configured: false },
+        } satisfies ForgejoStatusAnswer;
+      }
+      case "context7":
+      case "brave": {
+        if (!keyedServices[integration])
+          return { key: null } satisfies KeyedStatusAnswer;
+        const status = await userOperations.apiKeyStatus(integration, userId, {
+          check,
+        });
+        return {
+          key: status.configured
+            ? {
+                configured: true,
+                ...(status.problem !== undefined
+                  ? { problem: status.problem }
+                  : {}),
+              }
+            : { configured: false },
+        } satisfies KeyedStatusAnswer;
+      }
     }
   };
 
@@ -1092,7 +1130,7 @@ export async function startClientListener(
    */
   const forgejoApi = createForgejoApi({
     vault: deps.vault,
-    instance: options.forgejoBaseUrl,
+    instance: forgejoBaseUrl,
     log,
     endpoint: deps.forgejoApiEndpoint,
     limits: deps.forgejoApiLimits,
@@ -1100,7 +1138,11 @@ export async function startClientListener(
 
   const methods: Record<string, ClientMethod> = {
     [CLIENT_METHODS.hello]: (_payload, client) =>
-      encodeClientMessage({ clientId: client.id, userId: client.userId }),
+      encodeClientMessage({
+        clientId: client.id,
+        userId: client.userId,
+        forgejoInstance: forgejoBaseUrl ?? null,
+      }),
     [CLIENT_METHODS.listAccounts]: (
       _payload,
       client,
