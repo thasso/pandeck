@@ -334,7 +334,7 @@
               dontFixup = true;
               outputHashMode = "recursive";
               outputHashAlgo = "sha256";
-              outputHash = "sha256-0WTfURAcImZTfziejUe5FQvA0V/P3paDX8KCv2k1xA0=";
+              outputHash = "sha256-VJ9Emm6BdlisvVkZ4ERopqRPEJXsjZEgaU1Dh4FBah0=";
             };
 
             # Appended here, not set as `pnpmInstallFlags`: without structured
