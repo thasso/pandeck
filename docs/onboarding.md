@@ -6,9 +6,11 @@ empty and nothing can start until the user connects one.
 
 First run has three states: the welcome screen while no account works
 (`pending`), then a guided setup chat with the Personal Assistant (`setup`),
-then the normal app (`complete`). Guided setup covers the assistant's name, more
-accounts and the model picker (step 3a), then Git, GitHub and the Projects and
-worktree folders (step 3b), then the other integrations and memory (step 3c).
+then the normal app (`complete`). Guided setup covers the assistant's name, how
+Pandeck works and the accounts (step 3a), then Git and GitHub (step 3b), then
+the other integrations, memory and a first request (step 3c). It asks nothing
+that is fine-tuning before first use: the model picker and the Projects and
+worktree folders keep their defaults and stay in Settings.
 
 ## The onboarding state
 
@@ -311,13 +313,23 @@ tool.
 
 That session carries `config/prompts/onboarding-setup.md`: the app already
 greeted the user and asked about the name, so their first message answers it;
-then, one question at a time and each skippable, more Claude or OpenAI accounts
-(`accounts_read`, `accounts_update`, `accounts_sign_in`; never a secret in chat;
-distinct names when two accounts share a provider) and which models the picker
-shows (`models_read`, then `settings_update` of `models.hidden` after the user
-agrees, keeping the assistant's own model shown); then the developer steps,
-integrations and memory below; then it offers to finish and calls
-`onboarding_finish`. The settings tools, `git_setup_read`,
+then, one at a time and each skippable:
+
+1. **How Pandeck works**, in a few lines: anything can be asked in words; code
+   work runs in a coding session (from New Session, or one the assistant starts)
+   in its own Git worktree with a review screen; a merge into a default branch,
+   like other writes needing consent, waits for the user's approval card; after
+   setup the navigation shows Sessions, Tasks, Projects, Knowledge and Settings.
+   The assistant asks whether anything is unclear.
+2. **Accounts**, as one sentence from `accounts_read`: which account the
+   assistant runs on, and that more can be added later. Only if the user wants
+   one now does it create it (`accounts_update`, a name distinct within its
+   provider) and hand its sign-in to `accounts_sign_in`; never a secret in chat.
+   On a gateway client the account is created on the gateway.
+
+Then the developer steps, integrations and memory below, a suggestion of one or
+two first requests that fit what was set up, and the offer to finish, which
+calls `onboarding_finish`. The settings tools, `git_setup_read`,
 `github_pat_setup_link` and `integration_setup_read` among them, stay deferred,
 and the section tells the assistant to load them by name: they are 10 tools in
 one group, more than a "settings" search loads at once. `onboarding_finish` is
@@ -333,7 +345,8 @@ mode", `settings.md`), so the tools say so instead of offering a token card;
 their answers carry the page origin as `page` (null when the gateway named
 none).
 
-1. **Git.** `git_setup_read` reports whether `git` runs on the session's Worker,
+1. **Git.** The assistant says in one line that Git is ready, or what is
+   missing. `git_setup_read` reports whether `git` runs on the session's Worker,
    its version, and whether the global `user.name` and `user.email` are set,
    following global includes but not repository-local identity. This also reads
    the NixOS gateway client's read-only global overlay; native settings remain
@@ -365,14 +378,6 @@ none).
    `github` test, whose "Authenticated as …" names the login. The assistant
    saves the username as `github.defaultOwner` only when that login matches it
    or the user confirms which is right. Declining leaves GitHub off.
-3. **Folders.** The assistant shows `projectsRoot` and, when Git is installed,
-   `worktrees.root` as `settings_read` returns them (resolved, defaults filled
-   in), asks about each separately, and changes one only to an absolute path the
-   user confirms. Nothing creates or moves a directory.
-
-`models_read` lists each enabled, signed-in account's models with their
-`provider:modelId` key and whether the picker shows them, plus the assistant's
-own model key; an account whose models cannot be listed says so instead.
 
 A rename during `setup` does not rotate the assistant: it would wipe the live
 setup chat (`assistantChangeRotates` in `settingsService.ts`, which both the
@@ -447,10 +452,6 @@ name from then on.
    `adaptive` and `true`; a no or a skip changes nothing. The three switch
    independently (`agent-memory.md`), so turning on loading alone would not
    learn anything.
-
-### Not yet built
-
-- Task-1469 follow-up: an orientation step that explains how Pandeck works.
 
 ## Wire
 
