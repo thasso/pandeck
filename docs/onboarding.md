@@ -345,15 +345,16 @@ mode", `settings.md`), so the tools say so instead of offering a token card;
 their answers carry the page origin as `page` (null when the gateway named
 none).
 
-1. **Git.** The assistant says in one line that Git is ready, or what is
+1. **Git.** Silent when all is set; otherwise the assistant says what is
    missing. `git_setup_read` reports whether `git` runs on the session's Worker,
    its version, and whether the global `user.name` and `user.email` are set,
    following global includes but not repository-local identity. This also reads
    the NixOS gateway client's read-only global overlay; native settings remain
    operator-managed as described in `deployment.md` "Gateway client units". Its
-   description has the assistant call it before saying anything about Git,
-   report what it returns and never change the host's Git config. It is
-   read-only, and a check that could not run is an error, never "not installed".
+   description has the assistant call it before saying anything about Git, say
+   only what it returns (what is missing, or nothing when all is set) and never
+   change the host's Git config. It is read-only, and a check that could not run
+   is an error, never "not installed".
 2. **GitHub**, if the user wants it. The assistant calls `github_pat_setup_link`
    without a username first. On a gateway client whose page offers no GitHub
    (`pageOffers` without `github`), it answers `offered: false` and the
