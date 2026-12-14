@@ -49,12 +49,12 @@ optional originating conversation/message/thread metadata. It uses `files.info`
 and authenticated private downloads with the personal user token, manual bounded
 redirects restricted to Slack-owned file hosts, a 15-second timeout, a 20 MiB
 hard download ceiling (10 MiB default), and a 100,000-character hard extraction
-ceiling (20,000 default). Only text-like MIME types are decoded directly. PDFs
-currently have no safe extractor dependency in this repository and therefore
-return metadata-only, as do other binaries, external files, deleted files, and
-permission-restricted files. Download MIME disagreement also degrades to
-metadata-only. Authorization headers and private/signed URLs are never included
-in results or errors.
+ceiling (20,000 default). A file whose declared or served MIME type is text-like
+is decoded inline (`content`); PDFs, images and other binaries are downloaded
+and staged as a session attachment (`saved_attachment`). External, deleted and
+permission-restricted files return metadata or a status only. The shared core is
+`slackFileRead.ts`. Authorization headers and private/signed URLs are never
+included in results or errors.
 
 Every result identifies the personal OAuth identity boundary and preserves real
 message permalinks. These tools receive only personal user credentials, never
@@ -71,18 +71,29 @@ connected with "Sign in with Slack" on the gateway's page or, on a gateway
 configured with `slack.userTokens` (Task-1620), with the Slack user token
 (`xoxp-`) the user pasted there. The gateway checks a pasted token with
 `auth.test` before keeping it, never rotates it, and offers no sign-in beside
-it; it stays valid at Slack until the user revokes it there. `slack_file_read`
-is absent until Task-1441. Settings → Slack then shows a client-mode panel: the
-"Use Slack" toggle without a local sign-in or connection badge, and the
-gateway's Slack connection (Task-1464). Opening the panel, and each toggle,
-checks it (`integrations.status` for `slack`, `gateway-client/1.14`, no Slack
-API call) and shows the workspace's name, that it is not connected, or why it
-cannot be used, pointing at "your gateway's page" in plain text; only the newest
-check settles the line, a failed one keeps the last answer beside its reason,
-and one whose reply the socket lost is re-run when the socket comes back. The
-connection test answers "Slack is disabled." while off and, while on, "Slack is
-connected on your gateway." or "Slack is not connected on your gateway." Old
-local Slack tokens stay stored and unread by the agent tools. Socket Mode, the
+it; it stays valid at Slack until the user revokes it there. The gateway also
+offers `slack_file_read` (Task-1614) on the client link only, never on its
+`/mcp` endpoint: the edge runs the local tool's core with that token and answers
+the local results, a binary as a gateway file answer that Pandeck stages as the
+session attachment the local tool saves (`saved_attachment`, source `slack`).
+Client-mode exception: an inline answer over the gateway's 60,000-character
+answer budget keeps the longest prefix of `content` that fits, ending in "…",
+with `contentTruncated: true`; with no `content` to cut it fails as too large.
+The edge withholds the whole answer, never redacting it, when the token or its
+JSON-escaped form appears anywhere in it, file bytes included ("The gateway
+withheld this Slack file: its content contains the gateway's own Slack
+credential."). The gateway transfers one file at a time ("Gateway file tools" in
+`docs/workers.md`). Settings → Slack then shows a client-mode panel: the "Use
+Slack" toggle without a local sign-in or connection badge, and the gateway's
+Slack connection (Task-1464). Opening the panel, and each toggle, checks it
+(`integrations.status` for `slack`, `gateway-client/1.14`, no Slack API call)
+and shows the workspace's name, that it is not connected, or why it cannot be
+used, pointing at "your gateway's page" in plain text; only the newest check
+settles the line, a failed one keeps the last answer beside its reason, and one
+whose reply the socket lost is re-run when the socket comes back. The connection
+test answers "Slack is disabled." while off and, while on, "Slack is connected
+on your gateway." or "Slack is not connected on your gateway." Old local Slack
+tokens stay stored and unread by the agent tools. Socket Mode, the
 message-shortcut intake and the Slack Assistant conversation are off in client
 mode (see "App configuration").
 
