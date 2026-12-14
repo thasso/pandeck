@@ -10,8 +10,8 @@
  * projection says `credentialStore: "gateway"` is set up by connecting it on
  * the gateway's page, never through `settings_request_input`, and needs no
  * OAuth client of this server's. Jira is the exception while the gateway does
- * not sign in with Atlassian: its email and token go through this server's
- * card, which forwards them to the gateway.
+ * not sign in with Atlassian: its email and token are entered together in
+ * Settings → Jira, which forwards them to the gateway.
  *
  * GitHub is not listed: it has its own setup (`github_pat_setup_link`).
  * Context7 and the browser tools are not offered either: Context7 is a coding
@@ -52,9 +52,9 @@ export interface ChatIntegration {
   uses?: SettingsSectionId;
   /**
    * On a gateway client the credential is entered on the gateway's page only
-   * while this setting is true; otherwise this server's card takes it and
-   * forwards it to the gateway. Absent, a gateway credential is always the
-   * page's.
+   * while this setting is true; otherwise in this section's Settings form,
+   * which forwards it to the gateway together with its other values. Absent,
+   * a gateway credential is always the page's.
    */
   gatewayPageOnlyWhen?: string;
   note?: string;
@@ -83,7 +83,9 @@ export const CHAT_INTEGRATIONS: readonly ChatIntegration[] = [
     gatewayKeeps: ["jira.atlassianEmail"],
     credential: "jira.atlassianToken",
     // A gateway that signs in with Atlassian refuses tokens; one that does
-    // not takes the email and token from Settings (`updateGatewayJira`).
+    // not takes the email and token from Settings → Jira, together: it
+    // refuses a new email without its token (`updateGatewayJira`), so the
+    // ask-then-card writes cannot set it up.
     gatewayPageOnlyWhen: "jira.gatewaySignIn",
     requires: [ATLASSIAN_SITE],
   },
@@ -147,31 +149,41 @@ export const CHAT_INTEGRATIONS: readonly ChatIntegration[] = [
 ];
 
 /**
- * Whether the user connects the section's credential on the gateway's page
- * (client mode), rather than through this server's card.
+ * Where the user enters the section's credential: through this server's card
+ * (`here`), on the gateway's page (`page`), or in the section's Settings form,
+ * which forwards it to the gateway (`settings`, client mode only).
  */
-function credentialOnGateway(
+function credentialRoute(
   settings: AppSettings,
   integration: ChatIntegration,
-): boolean {
+): "here" | "page" | "settings" {
   const { turnOn, gatewayPageOnlyWhen } = integration;
   const settingsKey = turnOn.slice(0, turnOn.indexOf("."));
   if (valueAtPath(settings, `${settingsKey}.credentialStore`) !== "gateway")
-    return false;
-  return gatewayPageOnlyWhen === undefined
-    ? true
-    : valueAtPath(settings, gatewayPageOnlyWhen) === true;
+    return "here";
+  if (gatewayPageOnlyWhen === undefined) return "page";
+  return valueAtPath(settings, gatewayPageOnlyWhen) === true
+    ? "page"
+    : "settings";
 }
 
 /** Each integration as the tool reports it against `settings`. */
 export function chatIntegrationStates(settings: AppSettings) {
   return CHAT_INTEGRATIONS.map((integration) => {
     const { section, turnOn, optional, uses, note } = integration;
-    const onGateway = credentialOnGateway(settings, integration);
+    const route = integration.credential
+      ? credentialRoute(settings, integration)
+      : "here";
+    // The credential is the gateway's whichever way it is entered.
+    const onGateway = route !== "here";
     const credential = onGateway ? undefined : integration.credential;
-    const asked = integration.ask?.filter(
-      (path) => !(onGateway && integration.gatewayKeeps?.includes(path)),
-    );
+    // The Settings form takes its values with the credential, in one save.
+    const asked =
+      route === "settings"
+        ? undefined
+        : integration.ask?.filter(
+            (path) => !(onGateway && integration.gatewayKeeps?.includes(path)),
+          );
     const ask = asked && asked.length > 0 ? asked : undefined;
     const blockers = (integration.requires ?? [])
       .filter((requirement) => !(onGateway && requirement.localCredential))
@@ -184,7 +196,7 @@ export function chatIntegrationStates(settings: AppSettings) {
       section,
       name: settingDescriptor(turnOn)?.label ?? section,
       on: valueAtPath(settings, turnOn) === true,
-      ...(credentialDescriptor && !onGateway
+      ...(credentialDescriptor && route !== "page"
         ? { credentialSet: settingIsSet(credentialDescriptor, settings) }
         : {}),
       ...(blockers.length > 0
@@ -198,8 +210,9 @@ export function chatIntegrationStates(settings: AppSettings) {
               ...(ask ? { ask } : {}),
               ...(optional ? { optional } : {}),
               ...(credential ? { credential } : {}),
-              ...(onGateway && integration.credential
-                ? { connectOnGateway: true as const }
+              ...(route === "page" ? { connectOnGateway: true as const } : {}),
+              ...(route === "settings"
+                ? { connectInSettings: `/settings/${section}` }
                 : {}),
               ...(uses ? { uses } : {}),
               turnOn,
@@ -215,7 +228,7 @@ const integrationSetupReadTool = defineAgentTool<Record<string, unknown>>({
   name: "integration_setup_read",
   label: "Integrations to Set Up",
   description:
-    "The optional integrations the user can set up from chat, whether each is on and its credential set, and how to set it up. One that is not available names its blocker: explain it, never ask for credentials it cannot use. Set up one chosen integration at a time: save its setup.ask values (and setup.optional ones the user wants) with settings_update first, then request setup.credential with settings_request_input, never in chat; with setup.connectOnGateway instead, the user connects it on their Pandeck gateway's page (`gateway.page`) and tells you when it is done. Once the credential is in place, turn setup.turnOn on and test setup.test in one settings_update. setup.uses names the integration whose sign-in it shares, which must be set up and on first: ask before setting that one up if the user did not choose it. Never turn on one the user did not choose.",
+    "The optional integrations the user can set up from chat, whether each is on and its credential set, and how to set it up. One that is not available names its blocker: explain it, never ask for credentials it cannot use. Set up one chosen integration at a time: save its setup.ask values (and setup.optional ones the user wants) with settings_update first, then request setup.credential with settings_request_input, never in chat; with setup.connectOnGateway instead, the user connects it on their Pandeck gateway's page (`gateway.page`), and with setup.connectInSettings they enter its values and credential together in that Settings form (share it as a link); either way they tell you when it is done. Once the credential is in place, turn setup.turnOn on and test setup.test in one settings_update. setup.uses names the integration whose sign-in it shares, which must be set up and on first: ask before setting that one up if the user did not choose it. Never turn on one the user did not choose.",
   parameters: { type: "object", additionalProperties: false, properties: {} },
   execute: async () => {
     const gateway = gatewayClientPage();

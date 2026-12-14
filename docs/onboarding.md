@@ -397,10 +397,13 @@ name from then on.
    tests without it). Jira is page-only while the gateway signs in with
    Atlassian (`jira.gatewaySignIn`): then it asks no email, the gateway keeping
    it with the sign-in. A gateway that does not sign in with Atlassian takes
-   Jira's email and token through this server's card, which forwards them
-   (`updateGatewayJira`), so Jira keeps the standalone flow there, with or
-   without a gateway page. Jira and Confluence still need this server's
-   Atlassian site.
+   Jira's email and token from Settings → Jira, which sends them together
+   (`updateGatewayJira`, which refuses a new email without its token, while
+   `settings_request_input` saves only the token): there Jira reports
+   `setup.connectInSettings` (`/settings/jira`) with `credentialSet` and no
+   `ask` or `credential`, the assistant links that form, and once the user says
+   it is saved the switch goes on and the test runs, with or without a gateway
+   page. Jira and Confluence still need this server's Atlassian site.
 
    GitHub has its own step above. Context7 is not offered: it is a coding docs
    lookup few users need, a one-key setup in Settings when they do. The browser

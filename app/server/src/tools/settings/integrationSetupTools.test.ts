@@ -35,6 +35,7 @@ interface Reported {
     ask?: readonly string[];
     credential?: string;
     connectOnGateway?: true;
+    connectInSettings?: string;
     turnOn: string;
   };
 }
@@ -182,15 +183,18 @@ describe("integration_setup_read", () => {
     assert.equal(states.get("web-search")?.setup?.connectOnGateway, true);
   });
 
-  test("a gateway without Atlassian sign-in takes Jira's token through this server's card", () => {
+  test("a gateway without Atlassian sign-in takes Jira's email and token in Settings, together", () => {
     const settings = deployment(true);
     settings.jira.credentialStore = "gateway";
     settings.jira.gatewaySignIn = false;
     const jira = bySection(settings).get("jira")!;
     assert.equal(jira.available, true);
-    assert.equal(jira.setup?.credential, "jira.atlassianToken");
+    // Not the ask-then-card writes: the gateway refuses a new email without
+    // its token, and the card saves only the token.
+    assert.equal(jira.setup?.ask, undefined);
+    assert.equal(jira.setup?.credential, undefined);
     assert.equal(jira.setup?.connectOnGateway, undefined);
-    assert.deepEqual(jira.setup?.ask, ["jira.atlassianEmail"]);
+    assert.equal(jira.setup?.connectInSettings, "/settings/jira");
     assert.equal(typeof jira.credentialSet, "boolean");
   });
 
