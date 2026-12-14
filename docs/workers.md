@@ -3497,8 +3497,9 @@ and `slack_file_read` (Task-1614, below), four Slack read tools: `slack_search`,
 eleven GitHub read tools (Task-1449, below), `github_list_notifications` on the
 user's personal access token and the `/mcp`-only `github_get_ref_checks`
 snapshot (Task-1551 B1, below), five Google read tools (Task-1574, below), and
-three write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
-`google_gmail_archive` (Task-1576, below).
+six write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page`,
+`google_gmail_archive` (Task-1576), and the `/mcp`-only `github_mutate_issue`,
+`github_rerun_actions_run` and `github_delete_branch` (Task-1629, below).
 
 - **Host** (`gatewayTools/`, loaded only by the edge's composition
   `gatewayEdge.ts`, which both edge entries run): one module per tool
@@ -3512,32 +3513,32 @@ three write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   write tool the `timeout`, `cancelled`, `failed` and `result_too_large` texts
   say some changes may have been applied, so check before retrying. Only
   edge-owned `ToolError` text reaches a caller; any other error's message is
-  dropped unlogged. The two exceptions are Jira's own reasons for a rejected
-  `jira_search_issues` (D4) and `jira_mutate_issue`'s vetted texts (D-W2), both
-  below and in ADR-0005. Both drop a text holding an authorization marker or any
-  whole form of the call's secret. The write tool also treats any 16-character
-  piece of a secret form, anywhere inside a string, as secret: in a text each
-  marker, form or piece reads `[redacted]` so the agent sees that something was
-  removed, and a key or link holding one is dropped. A cut never splits a
-  placeholder: a text cut through one, or past one, ends `[redacted]…`. The
-  string as it leaves, cut and with its ellipsis, is checked again, raw and in
-  both JSON escapings it travels in (the result, then the `/mcp` body or
-  `tools.call` frame); one that still carries material becomes a fixed text, and
-  a serialized answer that does keeps only each row's operation and outcome. No
-  string of its answer carries one (`upstreamText.ts`). Accepted limit: a
-  credential whose secret form equals, or is contained in, the answer's fixed
-  scaffold (the `[redacted]` placeholder, the JSON keys and structure, and the
-  fixed fallback texts) cannot be withheld from the answer. Provider-shaped
-  credentials (Atlassian API tokens, OAuth access tokens) cannot take that shape
-  and are unaffected. `gateway/` holds no tool code or package: it takes the
-  tools as `EdgeTools` (`gateway/edgeTools.ts`, types only) through
-  `startGateway`'s `tools`, and the vault process never loads them. Without them
-  `/mcp` is an unknown path and the integration methods answer
-  `tools_unavailable`; the packaged entry wires none yet (D1). The closed schema
-  covers strings (`maxLength`, `pattern`, `enum`), booleans, integers with a
-  range, finite numbers, arrays of strings (with an item `enum`), closed nested
-  objects (`additionalProperties: false`) and arrays of them, `minItems` and
-  `maxItems` on arrays, a string or `null` (exactly
+  dropped unlogged. Exceptions are Jira's reasons for a rejected
+  `jira_search_issues` (D4) and vetted write texts for Jira and Confluence
+  (D-W2) and GitHub (W-FAIL), below and in ADR-0005. The vetting checks for an
+  authorization marker or any whole form of the call's secret. The write tools
+  also treat any 16-character piece of a secret form, anywhere inside a string,
+  as secret: in a text each marker, form or piece reads `[redacted]` so the
+  agent sees that something was removed, and a key or link holding one is
+  dropped. A cut never splits a placeholder: a text cut through one, or past
+  one, ends `[redacted]…`. The string as it leaves, cut and with its ellipsis,
+  is checked again, raw and in both JSON escapings it travels in (the result,
+  then the `/mcp` body or `tools.call` frame); one that still carries material
+  becomes a fixed text, and a serialized answer that does keeps only each row's
+  operation and outcome. No string of its answer carries one
+  (`upstreamText.ts`). Accepted limit: a credential whose secret form equals, or
+  is contained in, the answer's fixed scaffold (the `[redacted]` placeholder,
+  the JSON keys and structure, and the fixed fallback texts) cannot be withheld
+  from the answer. Provider-shaped credentials (Atlassian API tokens, OAuth
+  access tokens) cannot take that shape and are unaffected. `gateway/` holds no
+  tool code or package: it takes the tools as `EdgeTools`
+  (`gateway/edgeTools.ts`, types only) through `startGateway`'s `tools`, and the
+  vault process never loads them. Without them `/mcp` is an unknown path and the
+  integration methods answer `tools_unavailable`; the packaged entry wires none
+  yet (D1). The closed schema covers strings (`maxLength`, `pattern`, `enum`),
+  booleans, integers with a range, finite numbers, arrays of strings (with an
+  item `enum`), closed nested objects (`additionalProperties: false`) and arrays
+  of them, `minItems` and `maxItems` on arrays, a string or `null` (exactly
   `anyOf: [{type: "string"}, {type: "null"}]`), and an opaque `{type: "object"}`
   passed to the tool as given and never descended into (Task-1463). `default`
   applies only at the root. Its types (`descriptor.ts`) keep these branches
@@ -3545,7 +3546,7 @@ three write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   with `satisfies ObjectSchema`. A refusal names the property by its schema path
   (`items[0].labels`), never a value or a key the caller sent. Two descriptor
   markers pick a channel: `clientOnly` (the card previews below) runs only on
-  the client link; `mcpOnly` (Task-1551 B1, today only `github_get_ref_checks`)
+  the client link; `mcpOnly` (the GitHub ref-check snapshot and three writes)
   only on `/mcp`, for the `/mcp` form of a tool Pandeck hosts itself. The client
   link neither lists an `mcpOnly` tool nor knows its name, whatever the user's
   policy says: `tools.call`, `tools.callForClient`, `tools.prepare` and
@@ -3908,6 +3909,62 @@ three write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   and URLs, measure 907,383. A run set whose other strings alone exceed it
   answers the host's too-large text.
 
+  **GitHub writes on `/mcp`** (Task-1629 B2). `github_mutate_issue`,
+  `github_rerun_actions_run` and `github_delete_branch` are `mcpOnly` and
+  default off per user. Enabling one on the gateway page does not change its
+  Pandeck switch. The call writes immediately without a card. It uses the
+  Pandeck operation's inputs with an explicit `owner/repo`, skips the issue
+  card's snapshot read, and never starts a wait for a rerun. None of the eight
+  pull-request write tools is offered on `/mcp`.
+
+  **Write route (C′).** With a usable App connection and a usable PAT, the edge
+  checks App installation coverage, not whether the repository is visible to the
+  App token. A repository 404 proves uncovered; so does a public repository
+  missing from a complete enumeration of the user's App installations and their
+  repositories. Covered or unknown (including an incomplete probe) uses the App
+  user token. Only uncovered can use the PAT, and only if both records name the
+  same GitHub user id (R0). A mismatch or missing id refuses that route. With
+  the PAT switch off, or no usable PAT, an otherwise usable App connection is
+  used without the probe. With no connection, a usable PAT works without the
+  probe; a rejected or unreadable connection cannot authorize a PAT. The chosen
+  token serves all prepare and apply requests; no installation token or retry on
+  another route. The route log is `github route <tool> client <id> <route>`: no
+  repository, request or credential.
+
+  **Write fence and failures (W-FAIL).** The 45 s call reads and checks first,
+  reserving 22 s for apply. A prepare that settles at or after the budget cannot
+  start apply, even if a read ignored cancellation. Apply starts no new item
+  with less than 7 s left. The edge never retries a write. Cancelling or losing
+  the answer does not prove that a sent write failed; check GitHub before trying
+  again. A prepare refusal says nothing was written. On apply, an unclassified
+  failure says the change may or may not have been applied. The failure mapper
+  uses the chosen credential's remedy for 401, a fixed permission/SSO/rate-limit
+  text for 403 and 429, the not-found text for a read 404 (with a
+  PAT-unavailable hint when applicable), and the status alone for other HTTP
+  failures. Only the core's own refusal/partial text and a write's typed
+  rejection reasons (other 4xx `message` and `errors[].message`, or GraphQL
+  write errors) can add detail. In the answer, the mapper caps the own-text
+  excerpt at 1,000 characters and the rejection excerpt at 500. The raw HTTP
+  diagnostic (including its request path and response body) and the token never
+  reach the answer or logs. Redirects are refused. Result strings and the final
+  JSON pass credential vetting; URLs must be under `https://github.com/`. Each
+  result is limited to 55,000 characters.
+
+  **Results.** Issue mutations return
+  `{repo, operation, number?, summary, url?, newLabels?}` and a partial edit
+  failure names steps already applied. A rerun returns
+  `{repo, runId, rerun, jobId?, previousConclusion, newAttempt, headBranch, url}`.
+  Branch delete returns `{repo, deleted, failed, closedPullRequests?, url?}`;
+  failed rows are `{branch, error}`, and all failed is a tool error. Default and
+  protected branches are refused, and deletion checks the prepared tip
+  atomically. If prepare finds an open PR using any target branch as head or
+  base, the whole call is refused unless `closePullRequests: true`. The refusal
+  lists up to five PRs per branch and role (adding "and possibly more" at five).
+  With that flag, `closedPullRequests` lists the sampled
+  `{branch, number, role}` entries for deleted branches, not confirmed closures.
+  The PR listing is a snapshot: a PR opened afterwards can still be closed by
+  deletion. The atomic tip check does not lock the PR list.
+
   **`github_download_file`** (Task-1566, `gatewayTools/githubDownload.ts`, core
   `githubDownload.ts`, shared with the server-mode twin) is the GitHub file
   tool: `repo` (`owner/repo`), `path`, optional `ref`, and `maxBytes` (25 MiB
@@ -4176,20 +4233,22 @@ three write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   Pandeck-hosted tools (Pandeck). A Pandeck-hosted name the edge also offers on
   `/mcp` is one row with both channels: `github_get_ref_checks` is Pandeck's
   tool for Pandeck and the edge's snapshot for `/mcp`, each switched on its own.
-  A channel that cannot run a tool is not available and cannot be set. A
-  client-only edge tool (`clientOnly`: Pandeck's Drive and Gmail card previews)
-  is card plumbing, not an agent tool, so it is outside the policy: it has no
-  row, cannot be set, and the host always lists and runs it on the client link,
-  even with every row off. `jira.api` (Task-1399), Pandeck's non-agent Jira
-  reads (Settings, ticket search, Tempo enrichment), is no tool either: it has
-  no row, its caller carries no `exposed` predicate, and the edge always admits
-  it, whatever the Jira tools' switches say. `keyed.api` (Task-1609, Context7
-  and Brave Search) and `tempo.api` (Task-1608) are host paths too, not tools:
-  Pandeck's `context7_*`, `web_search` and Tempo tools that use them are hosted
-  by Pandeck and have no rows, their callers carry only the service's key, never
-  `exposed`, and only the edge's service switches decide whether they run.
-  Pandeck's Forgejo tools (`forgejo.api`, Task-1607) are not yet covered: they
-  have no rows and their requests name no tool (follow-up Task-1624). The host
+  The same applies to the three GitHub writes, with their `/mcp` cells off by
+  default; the eight PR writes have no available `/mcp` cell. A channel that
+  cannot run a tool is not available and cannot be set. A client-only edge tool
+  (`clientOnly`: Pandeck's Drive and Gmail card previews) is card plumbing, not
+  an agent tool, so it is outside the policy: it has no row, cannot be set, and
+  the host always lists and runs it on the client link, even with every row off.
+  `jira.api` (Task-1399), Pandeck's non-agent Jira reads (Settings, ticket
+  search, Tempo enrichment), is no tool either: it has no row, its caller
+  carries no `exposed` predicate, and the edge always admits it, whatever the
+  Jira tools' switches say. `keyed.api` (Task-1609, Context7 and Brave Search)
+  and `tempo.api` (Task-1608) are host paths too, not tools: Pandeck's
+  `context7_*`, `web_search` and Tempo tools that use them are hosted by Pandeck
+  and have no rows, their callers carry only the service's key, never `exposed`,
+  and only the edge's service switches decide whether they run. Pandeck's
+  Forgejo tools (`forgejo.api`, Task-1607) are not yet covered: they have no
+  rows and their requests name no tool (follow-up Task-1624). The host
   (`gatewayTools/host.ts`) takes the policy only as each caller's `exposed`
   predicate for its channel. Its listings drop what the user turned off. `call`,
   `callForClient`, `prepare`, `apply` and `mcpCall` refuse such a tool right
@@ -5466,9 +5525,11 @@ Accepted residuals:
   The approval card lives in Pandeck: the edge forwards an allowlisted request
   from an enrolled client without knowing whether a card approved it, as it does
   for the pull-request flows and `tools.apply`. `github.api` is a client-link
-  method, not a tool, and the edge's tools add no GitHub write: `/mcp` and
-  `tools.list` list none, and calling `github_mutate_issue` there answers "No
-  such tool." before any vault read or GitHub request.
+  method, not a tool. The three GitHub writes the edge runs on `/mcp` ("GitHub
+  writes on `/mcp`" above) do not use this method. They are never listed by
+  `tools.list`; the client tool entry points answer "No such tool." before a
+  vault read or upstream request. Pandeck's own same-name tools still use
+  `github.api` as before.
 
   Bounds: 8 calls per client and 32 per edge hold a slot (else `github_busy`),
   each from its start until its answer has drained to the client or was

@@ -122,9 +122,30 @@ account and reaches the same repositories, that adds nothing the token did not
 already allow; on a box without one, it adds the write tools' operations. The
 page's Pandeck switch (above) does not change this: it hides and refuses a tool
 for Pandeck, while a process that builds its own untagged request is not
-refused. Edge-side approval of the writes is follow-up work. The edge's `/mcp`
-has no GitHub write tool, so an agent calling it directly cannot write to GitHub
-there.
+refused. The separate `/mcp` tools below do not use that forwarder or change
+Pandeck's cards.
+
+### Write tools on `/mcp`
+
+The gateway page has a separate `/mcp` switch for `github_mutate_issue`,
+`github_rerun_actions_run` and `github_delete_branch`. All three are off by
+default for each user. Once enabled, a call writes immediately without a card.
+The eight pull-request write tools are not available on `/mcp`.
+
+Pass the repository as `owner/repo`. The edge checks App installation coverage
+before it can select a stored PAT: a repository the App covers, or whose
+coverage is uncertain, uses the App user token. An uncovered repository uses the
+PAT only when its account id matches the connection's. A usable PAT also works
+without an App connection, if the operator enabled PATs. The edge uses one
+credential throughout and never retries a write. If a call is cancelled, times
+out, or loses its answer, check GitHub before retrying.
+
+`github_delete_branch` refuses the whole call if any target branch is the head
+or base of an open PR, unless you explicitly pass `closePullRequests: true`. The
+PR check is a snapshot: deleting a branch may still close a PR opened after the
+check. The checked-tip guard prevents deleting a moved branch; it cannot prevent
+that PR race. See [Tools on the edge](workers.md#tools-on-the-edge) for results,
+failure texts and limits.
 
 ### The personal access token on the gateway
 
@@ -150,6 +171,8 @@ operation:
 - **Pull-request work and the write tools** (`github.api`) decide by the App's
   coverage instead: a repository the App covers uses the connection, any other
   the token, without asking GitHub first.
+- **Writes on `/mcp`** also use App coverage, but the edge checks it when an App
+  connection and a usable PAT both exist (see above).
 - **Git** (clone, fetch and push through the edge's git route) uses the token
   for any repository on a PAT-only gateway. With an App, the edge must first
   prove that the App does not cover the repository. See "Git through the
