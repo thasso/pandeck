@@ -2,7 +2,9 @@
  * The developer basics of first-run setup (`docs/onboarding.md`): whether Git
  * runs where the assistant's repositories live, and the GitHub token link.
  * Neither changes anything: Git is only asked, and the token itself is entered
- * through `settings_request_input`'s card.
+ * through `settings_request_input`'s card. On a gateway client GitHub is the
+ * gateway's (`docs/github.md` "Client mode"), so the link tool answers with
+ * the gateway's page instead of a token link.
  */
 import {
   GITHUB_CLASSIC_PAT_SCOPES,
@@ -11,6 +13,7 @@ import {
 import { checkoutFilesOn } from "../../checkoutFileAccess.ts";
 import { CWD } from "../../config.ts";
 import { errorText } from "../../errors.ts";
+import { gatewayClientPage } from "../../gatewayStatus.ts";
 import { checkoutGitOn, GitCommandError } from "../../gitExec.ts";
 import { defineAgentTool, jsonResult } from "../../mcp/tool.ts";
 import {
@@ -117,11 +120,10 @@ const githubPatSetupLinkTool = defineAgentTool<{ username: string }>({
   name: "github_pat_setup_link",
   label: "GitHub Token Link",
   description:
-    "The link to create the classic GitHub token Pandeck's GitHub features need, its scopes preselected, with what each scope is for. Call it once the user has given their GitHub username; show the link and each scope's purpose in your reply. The token belongs to whichever account is signed in to GitHub in their browser, not to this username.",
+    "How the user connects GitHub. Call it first, without a username: when it answers `gateway`, GitHub connects on the user's Pandeck gateway page, never with a token here, so follow its note. Otherwise ask for their GitHub username and call it again with it: it returns the link to create the classic token Pandeck's GitHub features need, its scopes preselected, with what each scope is for; show the link and each scope's purpose in your reply. The token belongs to whichever account is signed in to GitHub in their browser, not to this username.",
   parameters: {
     type: "object",
     additionalProperties: false,
-    required: ["username"],
     properties: {
       username: {
         type: "string",
@@ -130,6 +132,18 @@ const githubPatSetupLinkTool = defineAgentTool<{ username: string }>({
     },
   },
   async execute({ username }) {
+    const gateway = gatewayClientPage();
+    if (gateway)
+      return jsonResult({
+        gateway: true,
+        page: gateway.pageOrigin,
+        note: `This Pandeck uses the user's Pandeck gateway for GitHub: they connect GitHub on the gateway's page${gateway.pageOrigin ? " (share `page` as a link)" : ", whose address this Pandeck does not know"}, and never enter a GitHub token here, so do not request github.token. Once they say it is connected, turn github.enabled on and test github in one settings_update; the test names the login the gateway uses.`,
+      });
+    if (username === undefined)
+      return jsonResult({
+        gateway: false,
+        note: "Ask the user for their GitHub username, then call this again with it.",
+      });
     const login = typeof username === "string" ? username.trim() : "";
     if (!GITHUB_LOGIN.test(login))
       throw new Error(

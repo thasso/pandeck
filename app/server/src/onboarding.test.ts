@@ -50,7 +50,6 @@ const FRESH = {
   settingsFile: false,
   sessions: false,
   accounts: false,
-  gatewayClient: false,
 };
 const broadcasts: ServerMessage[] = [];
 setOnboardingBroadcaster((message) => broadcasts.push(message));
@@ -185,12 +184,7 @@ async function enterSetup(): Promise<void> {
 describe("fresh-install detection", () => {
   test("only an install with nothing at all is fresh", () => {
     assert.equal(initialOnboardingState(FRESH), "pending");
-    for (const used of [
-      "settingsFile",
-      "sessions",
-      "accounts",
-      "gatewayClient",
-    ] as const)
+    for (const used of ["settingsFile", "sessions", "accounts"] as const)
       assert.equal(
         initialOnboardingState({ ...FRESH, [used]: true }),
         "complete",
@@ -785,17 +779,6 @@ describe("established installs", () => {
     assert.equal(rotate.mock.calls.length, 0);
     assert.equal(broadcasts.length, 0);
     assert.equal(onboardingState(), "complete");
-  });
-
-  test("a gateway client is never set up and keeps memory as it is", async () => {
-    assert.equal(
-      initOnboarding(() => ({ ...FRESH, gatewayClient: true })),
-      "complete",
-    );
-    await checkOnboarding(probe(CLAUDE));
-    assert.equal(existsSync(APP_SETTINGS_PATH), false);
-    assert.equal(getSettings().memory.loadingEnabled, true);
-    assert.equal(broadcasts.length, 0);
   });
 
   test("an unknown state in the file reads as complete", () => {

@@ -29,6 +29,7 @@ import {
   COMPAT_FAILURES,
   decodeAccountUpdate,
   decodeAccounts,
+  decodeClientIdentity,
   decodeCompatSave,
   isCompatFailure,
   GATEWAY_CLIENT_PROTOCOL,
@@ -385,6 +386,33 @@ describe("the edge's request decoders", () => {
 });
 
 describe("the client's answer decoders", () => {
+  test("a hello keeps only an http(s) page origin, and needs none", () => {
+    const hello = (pageOrigin?: unknown) =>
+      decodeClientIdentity({
+        json: {
+          clientId: "c1",
+          userId: "u1",
+          ...(pageOrigin === undefined ? {} : { pageOrigin }),
+        },
+      });
+    expect(hello()).toEqual({ clientId: "c1", userId: "u1" });
+    expect(hello("https://gateway.example").pageOrigin).toBe(
+      "https://gateway.example",
+    );
+    expect(hello("http://10.0.0.1:8080").pageOrigin).toBe(
+      "http://10.0.0.1:8080",
+    );
+    for (const bad of [
+      "javascript:alert(1)",
+      "https://gateway.example/path",
+      "https://user:pw@gateway.example",
+      "gateway.example",
+      `https://${"a".repeat(600)}.example`,
+      42,
+    ])
+      expect(hello(bad).pageOrigin, String(bad)).toBeUndefined();
+  });
+
   test("their caps are the edge's", () => {
     expect(APPLY_ANSWER_MAX_BYTES).toBe(RESULT_MAX_BYTES);
     expect(PREPARE_ANSWER_MAX_BYTES).toBe(EDGE_PREPARE_MAX);

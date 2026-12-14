@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from "react";
 import type {
   CredentialProfileProvider,
   CredentialProfileSummary,
+  GatewayClientStatus,
   ModelOption,
 } from "@assistant/shared";
 import { ACCOUNT_KINDS } from "@assistant/shared";
@@ -32,12 +33,15 @@ function accountsChanged(): void {
  */
 export function FirstRunSetup({
   assistantName,
+  gateway,
   profiles,
   modelsByProfile,
   onEnableClaude,
   onNavigate,
 }: {
   assistantName: string;
+  /** A gateway client's link; null on any other server. */
+  gateway: GatewayClientStatus | null;
   /** Every account, enabled or not. */
   profiles: readonly CredentialProfileSummary[];
   modelsByProfile: Readonly<Record<string, readonly ModelOption[]>>;
@@ -125,6 +129,7 @@ export function FirstRunSetup({
     <>
       <FirstRunWelcome
         assistantName={assistantName}
+        gateway={gateway}
         steps={steps}
         busyKind={busyKind}
         error={error}

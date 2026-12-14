@@ -53,7 +53,10 @@ import {
 import { startSpawnBroker } from "./spawnBroker.ts";
 import { ignoreCollectedFileHandle } from "./collectedFileHandle.ts";
 import { startInProcessWorker } from "./workers/inProcessWorker.ts";
-import { startGatewayClientLink } from "./gatewayClientLink.ts";
+import {
+  gatewayPageOrigin,
+  startGatewayClientLink,
+} from "./gatewayClientLink.ts";
 import {
   createRemoteCompatAccount,
   patchRemoteCompatEndpoint,
@@ -67,7 +70,7 @@ import {
   remoteLoginsActive,
 } from "./remoteLogins.ts";
 import { startGatewayLink } from "./gatewayLink.ts";
-import { followGatewayStatus } from "./gatewayStatus.ts";
+import { followGatewayStatus, setGatewayClientMode } from "./gatewayStatus.ts";
 import {
   clearUnfinishedProfileLogin,
   followLoginHoldStatuses,
@@ -2062,13 +2065,13 @@ startInProcessWorker();
 // the gateway, the listener and every session; the next start retries
 // (docs/deployment.md, "Default Claude transcript import").
 // First run is decided once, from what this install holds before anything this
-// boot writes, and remembered (docs/onboarding.md). A gateway client is never
-// enrolled: its accounts arrive from the remote gateway after boot.
+// boot writes, and remembered (docs/onboarding.md). A gateway client's
+// accounts arrive from the gateway after boot, and their first mirror is an
+// account change that begins setup like any other.
 initOnboarding(() => ({
   settingsFile: existsSync(APP_SETTINGS_PATH),
   sessions: sessionStore.hasAnySession(),
   accounts: listCredentialProfiles().length > 0,
-  gatewayClient: Boolean(GATEWAY_RELAY),
 }));
 // A fresh install starts with memory off; until this lands the memory gate
 // holds it off. Retried by every onboarding check; never fails boot.
@@ -2083,6 +2086,7 @@ if (homeImportRefusal !== undefined) {
 // without starting or stopping the gateway. Every profiled open gets a lease.
 if (GATEWAY_RELAY) {
   // Client mode: a remote gateway owns the accounts; logins wait for it.
+  setGatewayClientMode(gatewayPageOrigin);
   startGatewayClientLink({
     socketPath: GATEWAY_RELAY.socketPath,
     relayPort: GATEWAY_RELAY.port,

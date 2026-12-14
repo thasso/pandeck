@@ -523,6 +523,11 @@ const FirstRunSetup = lazy(() =>
   })),
 );
 // Likewise only the guided setup that follows it (`docs/onboarding.md`).
+const AssistantIntro = lazy(() =>
+  import("./components/GuidedSetup.tsx").then((module) => ({
+    default: module.AssistantIntro,
+  })),
+);
 const GuidedSetupGreeting = lazy(() =>
   import("./components/GuidedSetup.tsx").then((module) => ({
     default: module.GuidedSetupGreeting,
@@ -6975,6 +6980,15 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
               {setupGreeting}
             </div>
           </div>
+        ) : route.name === "permanentAssistant" ? (
+          // A new assistant conversation opens on what to ask, never blank.
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+            <div className="mx-auto w-full max-w-3xl px-4 py-6">
+              <Suspense fallback={null}>
+                <AssistantIntro assistantName={setupAssistantName} />
+              </Suspense>
+            </div>
+          </div>
         ) : welcomeScreen ? (
           <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
             <Suspense
@@ -6982,6 +6996,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
             >
               <FirstRunSetup
                 assistantName={state.settings.permanentAssistant.name}
+                gateway={state.gatewayClient}
                 profiles={credentialProfiles}
                 modelsByProfile={credentialProfileModels}
                 onEnableClaude={enableClaudeSdk}

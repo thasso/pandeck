@@ -1283,12 +1283,16 @@ export async function startClientListener(
     limits: deps.forgejoApiLimits,
   });
 
+  const pageOrigin = options.approvalOrigin?.replace(/\/+$/, "");
   const methods: Record<string, ClientMethod> = {
+    // `pageOrigin` is where the client sends its user to connect accounts
+    // and integrations; absent without a page.
     [CLIENT_METHODS.hello]: (_payload, client) =>
       encodeClientMessage({
         clientId: client.id,
         userId: client.userId,
         forgejoInstance: forgejoBaseUrl ?? null,
+        ...(pageOrigin ? { pageOrigin } : {}),
       }),
     [CLIENT_METHODS.listAccounts]: (
       _payload,

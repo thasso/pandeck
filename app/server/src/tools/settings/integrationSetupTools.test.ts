@@ -31,7 +31,12 @@ interface Reported {
   credentialSet?: boolean;
   available: boolean;
   blocker?: string;
-  setup?: { credential?: string; turnOn: string };
+  setup?: {
+    ask?: readonly string[];
+    credential?: string;
+    connectOnGateway?: true;
+    turnOn: string;
+  };
 }
 
 const bySection = (settings: AppSettings) =>
@@ -140,6 +145,38 @@ describe("integration_setup_read", () => {
     assert.equal(states.get("web-search")?.credentialSet, true);
     assert.equal(states.get("slack")?.credentialSet, false);
     assert.ok(!("credentialSet" in states.get("confluence")!));
+  });
+
+  test("on a gateway client the gateway's credentials connect on its page", () => {
+    const settings = deployment(false);
+    settings.jira.jiraHost = "example.atlassian.net";
+    for (const section of [
+      settings.jira,
+      settings.google,
+      settings.slack,
+      settings.tempo,
+      settings.forgejo,
+      settings.brave,
+    ])
+      section.credentialStore = "gateway";
+    const states = bySection(settings);
+    const jira = states.get("jira")!;
+    assert.equal(jira.available, true);
+    assert.equal(jira.setup?.credential, undefined);
+    assert.equal(jira.setup?.connectOnGateway, true);
+    // The gateway keeps the Atlassian email with the token.
+    assert.equal(jira.setup?.ask, undefined);
+    assert.ok(!("credentialSet" in jira));
+    // The gateway brings its own OAuth clients; this server needs none.
+    assert.equal(states.get("google")?.available, true);
+    assert.equal(states.get("slack")?.setup?.connectOnGateway, true);
+    assert.equal(states.get("tempo")?.available, true);
+    // The Atlassian site is still this server's to configure.
+    settings.jira.jiraHost = "";
+    assert.equal(bySection(settings).get("tempo")?.available, false);
+    // Forgejo's instance stays local configuration.
+    assert.deepEqual(states.get("forgejo")?.setup?.ask, ["forgejo.baseUrl"]);
+    assert.equal(states.get("web-search")?.setup?.connectOnGateway, true);
   });
 
   test("the tool answers from the current settings", async () => {

@@ -5,15 +5,18 @@
  *
  * `onboarding.json` under `DATA_DIR` holds `pending`, `setup` or `complete`.
  * Without the file, boot decides once: an install is fresh only when it has no
- * app settings file, no session rows and no credential profiles, and is not a
- * gateway client (whose accounts arrive from a remote gateway after boot).
- * Everything else is `complete`, so an established install never sees first
- * run. `complete` is final.
+ * app settings file, no session rows and no credential profiles. A gateway
+ * client is no exception: its accounts arrive from the gateway after boot, and
+ * their first mirror is an account change like any other. Everything else is
+ * `complete`, so an established install never sees first run. `complete` is
+ * final.
  *
  * While `pending`, the server moves to `setup` itself the moment it sees a
  * usable account (enabled, signed in, offering a model). In the same step it
  * runs the Personal Assistant on that account when its model slot cannot run,
- * and names it "Larry" when no name is saved. A `pending` install has memory
+ * and names it "Larry" when no name is saved. On a gateway client a signed-in
+ * gateway Claude account turns the Claude SDK on first, unless that switch was
+ * ever saved. A `pending` install has memory
  * off: persisted from boot on (unless a memory setting was saved), and
  * enforced while `pending`, so the setup conversation's Memory step is an
  * opt-in.
@@ -47,6 +50,7 @@ import {
 } from "./gatewaySettingsResolution.ts";
 import { DATA_DIR } from "./config.ts";
 import { errorText } from "./errors.ts";
+import { gatewayClientPage } from "./gatewayStatus.ts";
 
 const ONBOARDING_PATH = join(DATA_DIR, "onboarding.json");
 
@@ -55,15 +59,11 @@ export interface InstallFacts {
   settingsFile: boolean;
   sessions: boolean;
   accounts: boolean;
-  gatewayClient: boolean;
 }
 
 /** Fresh only when nothing at all says the install was used before. */
 export function initialOnboardingState(facts: InstallFacts): OnboardingState {
-  return facts.settingsFile ||
-    facts.sessions ||
-    facts.accounts ||
-    facts.gatewayClient
+  return facts.settingsFile || facts.sessions || facts.accounts
     ? "complete"
     : "pending";
 }
@@ -256,6 +256,44 @@ async function turnMemoryOffIfUnchosen(): Promise<void> {
     if (unchosen.some((key) => now?.[key] !== FIRST_RUN_MEMORY[key])) throw err;
     console.warn(
       `[onboarding] turned memory off, but its follow-up failed: ${errorText(err)}`,
+    );
+  }
+}
+
+/**
+ * On a gateway client, turn the Claude SDK on when the gateway already holds a
+ * signed-in Claude account and the switch was never saved. A Claude account
+ * offers no model while the switch is off, which it is by default, so a user
+ * who connected their Claude subscription on the gateway would otherwise stop
+ * on the welcome screen's Continue. A saved value, on or off, is the user's
+ * choice and stands; a standalone install keeps asking through the card.
+ * Check and write are one synchronous step, as in
+ * {@link nameAssistantIfUnsaved}. Throws when the write did not land.
+ */
+async function turnClaudeSdkOnForGatewayClaude(): Promise<void> {
+  if (!gatewayClientPage()) return;
+  const { listCredentialProfiles } = await import("./credentialProfiles.ts");
+  const signedIn = listCredentialProfiles().some(
+    (profile) =>
+      profile.provider === "claude" &&
+      profile.enabled &&
+      profile.status === "ready",
+  );
+  if (!signedIn) return;
+  const { saveSettings, settingsPatchForWrites } =
+    await import("./settingsService.ts");
+  // Synchronous from here until the write has landed.
+  const stored = () => readStoredAppSettings().claudeSdk?.enabled;
+  if (stored() !== undefined) return;
+  const written = saveSettings(
+    settingsPatchForWrites([{ path: "claudeSdk.enabled", value: true }]),
+  );
+  try {
+    await written;
+  } catch (err) {
+    if (stored() !== true) throw err;
+    console.warn(
+      `[onboarding] turned the Claude SDK on, but its follow-up failed: ${errorText(err)}`,
     );
   }
 }
@@ -520,6 +558,7 @@ export function checkOnboarding(
         // Before anything else, setup included: its pin and name writes may
         // rotate the assistant, which flushes memory observations.
         await optOutOfMemory();
+        await turnClaudeSdkOnForGatewayClaude();
         const account = await effective.usableAccount();
         if (account) await beginSetup(account, effective);
       } while (checkAgain && state === "pending");

@@ -442,6 +442,16 @@ export type OnboardingState = "pending" | "setup" | "complete";
 /** The credential gateway's state as app status (`gatewayStatus`). */
 export type GatewayStatusState = "ok" | "unreachable" | "incompatible";
 
+/**
+ * A gateway client's link (`gatewayStatus.client`): whether it is connected,
+ * and the gateway page's origin, where the user connects accounts and
+ * integrations, once the gateway named it.
+ */
+export interface GatewayClientStatus {
+  connected: boolean;
+  pageOrigin?: string;
+}
+
 export interface CredentialProfileSummary {
   id: string;
   name: string;
@@ -9778,9 +9788,14 @@ export type ServerMessage =
   /**
    * The credential gateway's reachability, replayed on connect and broadcast on
    * change: `unreachable` once a standalone gateway has not answered for 10 s,
-   * `incompatible` when it speaks another control major; else `ok`.
+   * `incompatible` when it speaks another control major; else `ok`. A gateway
+   * client's also carries `client`; no other server's does.
    */
-  | { type: "gatewayStatus"; state: GatewayStatusState }
+  | {
+      type: "gatewayStatus";
+      state: GatewayStatusState;
+      client?: GatewayClientStatus;
+    }
   /** The install's first-run state changed (`pending` → `complete`, once). */
   | { type: "onboarding"; state: OnboardingState }
   /** Invalidate account cards/previews without raising a login alert. */

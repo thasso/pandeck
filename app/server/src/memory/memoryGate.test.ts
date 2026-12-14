@@ -53,7 +53,6 @@ test("an Assistant turn while pending loads and captures nothing", async () => {
     settingsFile: false,
     sessions: false,
     accounts: false,
-    gatewayClient: false,
   }));
   assert.equal(onboardingState(), "pending");
   // Stored on, everything: only the gate stands between the turn and memory.
@@ -118,7 +117,6 @@ test("an Assistant turn while pending loads and captures nothing", async () => {
     settingsFile: true,
     sessions: true,
     accounts: true,
-    gatewayClient: false,
   }));
   assert.equal(onboardingState(), "complete");
   assert.equal(

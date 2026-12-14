@@ -8,6 +8,7 @@ import {
   GITHUB_CLASSIC_PAT_SCOPES,
   GITHUB_CLASSIC_PAT_URL,
 } from "@assistant/shared/settingsRegistry";
+import { setGatewayClientMode } from "../../gatewayStatus.ts";
 import { GitCommandError, type GitResult } from "../../gitExec.ts";
 import { developerSetupTools } from "./developerSetupTools.ts";
 
@@ -255,5 +256,28 @@ describe("github_pat_setup_link", () => {
       await assert.rejects(link(bad), /not a GitHub username/, String(bad));
     await link("a".repeat(39));
     await link("o");
+  });
+
+  test("without a username asks for one", async () => {
+    const result = await link(undefined);
+    assert.equal((result.details as { gateway: boolean }).gateway, false);
+  });
+
+  test("on a gateway client points to the gateway's page, never a token", async () => {
+    let origin: string | undefined;
+    setGatewayClientMode(() => origin);
+    const unknown = (await link(undefined)).details as {
+      gateway: boolean;
+      page: string | null;
+      note: string;
+    };
+    assert.equal(unknown.gateway, true);
+    assert.equal(unknown.page, null);
+    assert.match(unknown.note, /does not know/);
+    origin = "https://gateway.example";
+    const named = (await link("octo")).details as typeof unknown;
+    assert.equal(named.page, "https://gateway.example");
+    assert.match(named.note, /do not request github\.token/);
+    assert.equal("url" in named, false);
   });
 });
