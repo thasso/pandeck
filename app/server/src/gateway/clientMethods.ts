@@ -42,6 +42,15 @@
  * - `connectWith` on both says how this gateway makes a new connection:
  *   `oauth` on its page, or `token` through `integrations.set`. An older edge
  *   answers without it or `kind`.
+ * - From 1.14 (Task-1631, Task-1464) `integrations.status` also takes
+ *   `integration: "github"`, answering `{pat: null}` when the gateway takes
+ *   no personal access tokens, else `{pat: {configured: false}}` or `{pat:
+ *   {configured: true, login, problem?}}` (with `check`, one `GET /user`);
+ *   `"slack"`, answering `{connected: true, teamName?}` or `{connected:
+ *   false, problem?}`; and `"google"`, answering `{connected: true, email}`
+ *   or `{connected: false, problem?}`. Never a token, its kind, when it was
+ *   added or a scope. `integrations.set` and `integrations.clear` stay
+ *   Atlassian's.
  *
  * The edge's tools (Task-1398), run with the client's user's credential:
  *
@@ -294,9 +303,10 @@ import type {
  * accounts and `compat.save`, 1.10 (Task-1399) read-only, site-pinned `jira.api`,
  * 1.11 (Task-1609) `keyed.api` for Context7 and Brave Search, 1.12
  * (Task-1608) `tempo.api`, 1.13 (Task-1551) `tools.changed`, `tools.list`'s
- * `localToolsOff` and `github.api`'s `tool`. Every 1.x peer still connects.
+ * `localToolsOff` and `github.api`'s `tool`, 1.14 (Task-1631) the GitHub,
+ * Slack and Google `integrations.status`. Every 1.x peer still connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.13";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.14";
 export const JIRA_API_MINOR = 10;
 /** The minor that adds `keyed.api` (Task-1609): Pandeck sends it to no older edge. */
 export const KEYED_API_MINOR = 11;
@@ -329,6 +339,12 @@ export const COMPAT_ACCOUNTS_MINOR = 9;
  * `tool` (Task-1551).
  */
 export const TOOLS_CHANGED_MINOR = 13;
+
+/**
+ * The minor that adds GitHub, Slack and Google to `integrations.status`
+ * (Task-1631): Pandeck asks no older edge.
+ */
+export const INTEGRATION_STATUS_MINOR = 14;
 
 /** A handshake version as a log may show it: the pattern's, else `unknown`. */
 export function shownClientVersion(version: string | undefined): string {
@@ -831,15 +847,25 @@ export function decodeIntegration(payload: Payload): "atlassian" {
   return integrationOf(record(payload.json)?.integration);
 }
 
+/** The integrations `integrations.status` reads (1.14 adds all but Atlassian). */
+export type StatusIntegration = "atlassian" | "github" | "slack" | "google";
+const STATUS_INTEGRATIONS = new Set<unknown>([
+  "atlassian",
+  "github",
+  "slack",
+  "google",
+]);
+
 export function decodeIntegrationStatusRequest(payload: Payload): {
-  integration: "atlassian";
+  integration: StatusIntegration;
   check: boolean;
 } {
   const body = record(payload.json) ?? {};
   if (body.check !== undefined && typeof body.check !== "boolean")
     invalid("check");
+  if (!STATUS_INTEGRATIONS.has(body.integration)) invalid("integration");
   return {
-    integration: integrationOf(body.integration),
+    integration: body.integration as StatusIntegration,
     check: body.check === true,
   };
 }
@@ -873,6 +899,113 @@ export function decodeIntegrationStatus(payload: Payload): IntegrationStatus {
     ...(accountId !== undefined ? { accountId } : {}),
     ...(problem !== undefined ? { problem } : {}),
   };
+}
+
+/** Why the gateway's personal access token is not used now (1.14). */
+type GithubPatProblemAnswer = "rejected" | "other_user" | "identity_unproven";
+const GITHUB_PAT_PROBLEMS = new Set<unknown>([
+  "rejected",
+  "other_user",
+  "identity_unproven",
+]);
+
+/**
+ * `integrations.status {integration: "github"}` (1.14): `null` when the
+ * gateway takes no personal access tokens. Never the token.
+ */
+export interface GithubPatStatusAnswer {
+  pat:
+    | null
+    | { configured: false }
+    | { configured: true; login: string; problem?: GithubPatProblemAnswer };
+}
+
+/** Why a stored Slack or Google record is not usable now (1.14). */
+type ConnectionProblemAnswer =
+  "vault_locked" | "vault_unavailable" | "invalid" | "rejected";
+const CONNECTION_PROBLEMS = new Set<unknown>([
+  "vault_locked",
+  "vault_unavailable",
+  "invalid",
+  "rejected",
+]);
+
+/** `integrations.status {integration: "slack"}` (1.14). */
+export type SlackStatusAnswer =
+  | { connected: true; teamName?: string }
+  | { connected: false; problem?: ConnectionProblemAnswer };
+
+/** `integrations.status {integration: "google"}` (1.14): never the scope. */
+export type GoogleStatusAnswer =
+  | { connected: true; email: string }
+  | { connected: false; problem?: ConnectionProblemAnswer };
+
+/** A GitHub login as GitHub allows it: 1-39 letters, digits and hyphens. */
+const GITHUB_LOGIN_RE = /^[A-Za-z0-9-]{1,39}$/;
+
+/**
+ * A 1.14 GitHub status answer, on the client: strict, so an answer outside
+ * the closed shape is malformed rather than partly shown.
+ */
+export function decodeGithubPatStatusAnswer(
+  payload: Payload,
+): GithubPatStatusAnswer {
+  const answer = record(payload.json);
+  if (!answer || !Object.hasOwn(answer, "pat")) malformed("github status");
+  if (answer.pat === null) return { pat: null };
+  const pat = record(answer.pat);
+  if (!pat || typeof pat.configured !== "boolean") malformed("github status");
+  if (!pat.configured) return { pat: { configured: false } };
+  if (typeof pat.login !== "string" || !GITHUB_LOGIN_RE.test(pat.login))
+    malformed("github status login");
+  if (pat.problem !== undefined && !GITHUB_PAT_PROBLEMS.has(pat.problem))
+    malformed("github status problem");
+  return {
+    pat: {
+      configured: true,
+      login: pat.login,
+      ...(pat.problem !== undefined
+        ? { problem: pat.problem as GithubPatProblemAnswer }
+        : {}),
+    },
+  };
+}
+
+/** A not-connected Slack or Google answer, or malformed. */
+function notConnectedAnswer(
+  answer: Record<string, unknown>,
+  what: string,
+): { connected: false; problem?: ConnectionProblemAnswer } {
+  if (answer.problem === undefined) return { connected: false };
+  if (!CONNECTION_PROBLEMS.has(answer.problem)) malformed(`${what} problem`);
+  return {
+    connected: false,
+    problem: answer.problem as ConnectionProblemAnswer,
+  };
+}
+
+/** A 1.14 Slack status answer, on the client; a long workspace name is malformed. */
+export function decodeSlackStatusAnswer(payload: Payload): SlackStatusAnswer {
+  const answer = record(payload.json);
+  if (!answer || typeof answer.connected !== "boolean")
+    malformed("slack status");
+  if (!answer.connected) return notConnectedAnswer(answer, "slack status");
+  if (answer.teamName === undefined || answer.teamName === "")
+    return { connected: true };
+  const teamName = text(answer.teamName, 200);
+  if (teamName === undefined) malformed("slack status team");
+  return { connected: true, teamName };
+}
+
+/** A 1.14 Google status answer, on the client. */
+export function decodeGoogleStatusAnswer(payload: Payload): GoogleStatusAnswer {
+  const answer = record(payload.json);
+  if (!answer || typeof answer.connected !== "boolean")
+    malformed("google status");
+  if (!answer.connected) return notConnectedAnswer(answer, "google status");
+  const email = text(answer.email, 254);
+  if (!email) malformed("google status email");
+  return { connected: true, email };
 }
 
 const LOGIN_STATES = new Set(["running", "ready", "error", "cancelled"]);
