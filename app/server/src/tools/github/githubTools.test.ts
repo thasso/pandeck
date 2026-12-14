@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import type { GithubApiConfig, GithubTokenConfig } from "../../githubClient.ts";
+import type { GithubTokenConfig } from "../../githubClient.ts";
 import type { ToolCallContext } from "../../mcp/tool.ts";
 import { listSessionAttachments } from "../../sessionAttachments.ts";
 import { updateSettings } from "../../settings.ts";
@@ -42,7 +42,7 @@ const ctxFor = (sessionId: string): ToolCallContext => ({
 });
 
 const originalFetch = globalThis.fetch;
-const config: GithubApiConfig = {
+const config: GithubTokenConfig = {
   token: "ghp_test",
   apiBaseUrl: "https://api.github.com",
 };
@@ -87,14 +87,24 @@ describe("github_list_notifications", () => {
     },
   });
 
+  /** Each request the tool sent, as `[method, full URL]`. */
+  const requestsOf = (
+    fetchMock: ReturnType<typeof vi.fn<typeof fetch>>,
+  ): [string | undefined, string][] =>
+    fetchMock.mock.calls.map(([input, init]) => [
+      init?.method,
+      input instanceof Request ? input.url : String(input),
+    ]);
+
   async function invoke(
     body: unknown,
     params: Record<string, unknown> = {},
     headers: Record<string, string> = {},
   ) {
-    vi.mocked(getGithubToolConfig).mockReturnValue(config as GithubTokenConfig);
-    const fetchMock = vi.fn(async (_input: string | URL | Request) =>
-      jsonResponse(body, headers),
+    vi.mocked(getGithubToolConfig).mockReturnValue(config);
+    const fetchMock = vi.fn<typeof fetch>(
+      async (_input: string | URL | Request, _init?: RequestInit) =>
+        jsonResponse(body, headers),
     );
     globalThis.fetch = fetchMock as unknown as typeof fetch;
     const result = await githubListNotificationsTool.execute(
@@ -151,6 +161,12 @@ describe("github_list_notifications", () => {
     expect(
       new URL(String(fetchMock.mock.calls[0]![0])).searchParams.toString(),
     ).toBe("per_page=30&all=false&participating=false");
+    expect(requestsOf(fetchMock)).toEqual([
+      [
+        "GET",
+        "https://api.github.com/notifications?per_page=30&all=false&participating=false",
+      ],
+    ]);
   });
 
   test("drops null and missing fields, preserves only literal true, and falls back to API URLs", async () => {
@@ -204,26 +220,44 @@ describe("github_list_notifications", () => {
       expect(
         new URL(String(fetchMock.mock.calls[0]![0])).searchParams.toString(),
       ).toBe(`per_page=${expected}&all=true&participating=true`);
+      expect(requestsOf(fetchMock)).toEqual([
+        [
+          "GET",
+          `https://api.github.com/notifications?per_page=${expected}&all=true&participating=true`,
+        ],
+      ]);
     }
   });
 
   test("stops pagination at the requested cap without fetching another page", async () => {
     vi.mocked(getGithubToolConfig).mockReturnValue(config);
-    const fetchMock = vi.fn(async (input: string | URL | Request) =>
-      String(input).includes("page=2")
-        ? jsonResponse([
-            notification({ title: "third" }),
-            notification({ title: "fourth" }),
-          ])
-        : jsonResponse(
-            [
-              notification({ title: "first" }),
-              notification({ title: "second" }),
-            ],
-            {
-              link: '<https://api.github.com/notifications?page=2>; rel="next"',
-            },
-          ),
+    // Page two still advertises page three: only the cap can stop here.
+    const fetchMock = vi.fn<typeof fetch>(
+      async (input: string | URL | Request, _init?: RequestInit) => {
+        const page = new URL(
+          input instanceof Request ? input.url : String(input),
+        ).searchParams.get("page");
+        if (page === "3") throw new Error("fetched page three past the cap");
+        return page === "2"
+          ? jsonResponse(
+              [
+                notification({ title: "third" }),
+                notification({ title: "fourth" }),
+              ],
+              {
+                link: '<https://api.github.com/notifications?page=3>; rel="next"',
+              },
+            )
+          : jsonResponse(
+              [
+                notification({ title: "first" }),
+                notification({ title: "second" }),
+              ],
+              {
+                link: '<https://api.github.com/notifications?page=2>; rel="next"',
+              },
+            );
+      },
     );
     globalThis.fetch = fetchMock as unknown as typeof fetch;
     const result = await githubListNotificationsTool.execute(
@@ -274,6 +308,13 @@ describe("github_list_notifications", () => {
     ]);
     expect(result.details).toEqual(payload);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(requestsOf(fetchMock)).toEqual([
+      [
+        "GET",
+        "https://api.github.com/notifications?per_page=3&all=false&participating=false",
+      ],
+      ["GET", "https://api.github.com/notifications?page=2"],
+    ]);
   });
 });
 
