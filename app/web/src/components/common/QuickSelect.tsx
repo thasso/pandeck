@@ -212,7 +212,9 @@ export function QuickSelect({
         className={`translate-y-0 gap-0 overflow-hidden rounded-xl! p-0 ${
           withPreview
             ? "top-1/12 flex h-5/6 sm:max-w-7xl"
-            : "top-1/6 sm:max-w-2xl"
+            : // Bounded by the window too: on a short one the list shrinks
+              // and scrolls instead of running off the screen.
+              "top-1/6 flex max-h-2/3 flex-col sm:max-w-2xl"
         }`}
         showCloseButton={false}
       >
@@ -226,7 +228,7 @@ export function QuickSelect({
           onValueChange={setSelected}
           onKeyDown={onKeyDown}
           className={
-            withPreview ? "h-full w-xl shrink-0 rounded-none!" : undefined
+            withPreview ? "h-full w-xl shrink-0 rounded-none!" : "min-h-0"
           }
         >
           <CommandInput
@@ -243,7 +245,7 @@ export function QuickSelect({
           {notice ? <div className="px-2 pt-2">{notice}</div> : null}
           <CommandList
             ref={listRef}
-            className={`-mx-1 mt-2 ${withPreview ? "max-h-none flex-1" : "max-h-112"}`}
+            className={`-mx-1 mt-2 ${withPreview ? "max-h-none flex-1" : "max-h-112 min-h-0"}`}
           >
             {pendingLabel ? null : <CommandEmpty>{emptyLabel}</CommandEmpty>}
             {results.map((item) => (

@@ -357,6 +357,15 @@ export function resetFailureHomes(): void {
  * arrival used to be announced later, when the surface that owned it was gone
  * and the failure it described was long over.
  */
+/**
+ * Which connection a message arrived on. A `preview` (the quick-select
+ * dialog's glance at a session) renders no failure notes, so nothing it
+ * receives about a session has a home there — not even when the right panel
+ * happens to show the same session: that panel never sees this connection's
+ * unicast replies.
+ */
+export type ArrivalConnection = "main" | "panel" | "preview";
+
 export function arrivalHasHome(
   arrival: ArrivalMessage & {
     /**
@@ -367,7 +376,7 @@ export function arrivalHasHome(
      */
     controlKey?: string;
   },
-  connection: "main" | "panel" = "main",
+  connection: ArrivalConnection = "main",
   current: FailureHomes = homes,
 ): boolean {
   if (arrival.severity !== "error") return false;
@@ -387,6 +396,7 @@ export function arrivalHasHome(
     if (!target) return true;
     if (session && session === current.stagedSend.sessionId) return true;
   }
+  if (session && connection === "preview") return false;
   if (session)
     return (
       session ===

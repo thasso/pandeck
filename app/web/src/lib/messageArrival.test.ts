@@ -569,6 +569,17 @@ it("announces a failure about the panel's session that reached the main connecti
   ).toBe(false);
 });
 
+it("announces a preview connection's session failure even when the panel shows that session", () => {
+  // The quick-select preview draws no failure notes, and the right panel never
+  // receives the preview socket's unicast replies: neither is its home.
+  expect(
+    arrivalHasHome(panelFailure, "preview", {
+      ...mainPaneHomes,
+      panelSessionId: "panel",
+    }),
+  ).toBe(false);
+});
+
 it("gives a panel connection no claim on the main pane's session", () => {
   expect(
     arrivalHasHome(

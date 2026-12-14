@@ -40,7 +40,7 @@ export function SessionPreviewConnection({
 }: {
   children: ReactNode;
 }) {
-  const { state, actions } = useAssistant({ isolated: true });
+  const { state, actions } = useAssistant({ isolated: true, preview: true });
   const value = useMemo(() => ({ state, actions }), [state, actions]);
   return (
     <PreviewConnectionContext.Provider value={value}>

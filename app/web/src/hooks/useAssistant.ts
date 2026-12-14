@@ -49,6 +49,7 @@ import {
 } from "../lib/stateReplica.ts";
 import { wireValueEqual } from "../lib/wireValueEqual.ts";
 import {
+  type ArrivalConnection,
   arrivalHasHome,
   arrivalMessage,
   objectFailureFrom,
@@ -5225,7 +5226,7 @@ function worktreeCommentsOf(thread: CommentThread): WorktreeComment[] {
 function announceArrival(
   msg: ServerMessage,
   state: UIState,
-  connection: "main" | "panel",
+  connection: ArrivalConnection,
   controlKey?: string,
 ): void {
   const reveal = state.revealRequest;
@@ -8153,9 +8154,15 @@ export interface AssistantActions {
 
 export function useAssistant({
   isolated = false,
+  preview = false,
 }: {
   /** A second, self-contained session view; it must not read/write the app shell cache. */
   isolated?: boolean;
+  /**
+   * An isolated view that renders no failure notes (the quick-select
+   * preview): its session failures never count as shown, so they toast.
+   */
+  preview?: boolean;
 } = {}): {
   state: UIState;
   actions: AssistantActions;
@@ -8167,6 +8174,10 @@ export function useAssistant({
     (isIsolated) => (isIsolated ? emptyInitial : createInitialState()),
   );
   const stateRef = useRef(state);
+  // Fixed for the hook's lifetime, like `isolated` itself.
+  const arrivalConnectionRef = useRef<ArrivalConnection>(
+    !isolated ? "main" : preview ? "preview" : "panel",
+  );
   // The Claude SDK switch as the server last confirmed it; unknown until then.
   const serverClaudeSdkRef = useRef<boolean | undefined>(undefined);
   stateRef.current = state;
@@ -8949,7 +8960,7 @@ export function useAssistant({
         // A compaction-window refusal belongs to the inspector control that
         // sent it, never to the viewed chat's generic error.
         if (mutation?.compactionSessionId !== undefined) {
-          announceArrival(msg, stateRef.current, isolated ? "panel" : "main");
+          announceArrival(msg, stateRef.current, arrivalConnectionRef.current);
           return;
         }
         const key =
@@ -8976,7 +8987,7 @@ export function useAssistant({
           //
           // No `controlOwned` to set: the return below means this message never
           // reaches the reducer, so the object store never sees it either.
-          announceArrival(msg, stateRef.current, isolated ? "panel" : "main");
+          announceArrival(msg, stateRef.current, arrivalConnectionRef.current);
           return;
         }
         if (mutation?.control?.domain === "projects" && mutation.control.key)
@@ -8990,7 +9001,7 @@ export function useAssistant({
           announceArrival(
             msg,
             stateRef.current,
-            isolated ? "panel" : "main",
+            arrivalConnectionRef.current,
             mutation.control.key,
           );
           return;
@@ -9104,7 +9115,7 @@ export function useAssistant({
       // state it ARRIVED into — never by the state it leaves behind.
       if (msg.type === "accountLoginAlerts")
         window.dispatchEvent(new Event("accountHealthChanged"));
-      announceArrival(msg, stateRef.current, isolated ? "panel" : "main");
+      announceArrival(msg, stateRef.current, arrivalConnectionRef.current);
       dispatch({
         kind: "server",
         msg,
@@ -9442,7 +9453,7 @@ export function useAssistant({
                   : {}),
               },
               stateRef.current,
-              isolated ? "panel" : "main",
+              arrivalConnectionRef.current,
               key,
             );
           const taskId = mutation.objectIds[0];
@@ -9459,7 +9470,7 @@ export function useAssistant({
                 target: { type: "task", id: taskId },
               },
               stateRef.current,
-              isolated ? "panel" : "main",
+              arrivalConnectionRef.current,
             );
         },
       });
