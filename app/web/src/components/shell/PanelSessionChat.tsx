@@ -25,6 +25,9 @@ import { useSelectionCommentShortcut } from "../review/CommentActuation.tsx";
 import { SessionChat } from "../SessionChat.tsx";
 
 /** Width-clamped transcript content measures the panel, not the main pane. */
+/** How many of the latest messages a preview draws. */
+const PREVIEW_MESSAGES = 12;
+
 const PANEL_WIDTH_STYLE = { "--shell-main-width": "100cqw" } as CSSProperties;
 
 /**
@@ -66,6 +69,7 @@ export function PanelSessionChat({
   title,
   onOpenInMain,
   pinned = false,
+  preview = false,
 }: {
   state: UIState;
   actions: AssistantActions;
@@ -77,6 +81,8 @@ export function PanelSessionChat({
   onOpenInMain: () => void;
   /** This panel shows one session, so nothing may take its connection away. */
   pinned?: boolean;
+  /** A read-only look: no composer and no header actions. */
+  preview?: boolean;
 }) {
   const { sessionId } = session;
   const { onNavigate, onPanelSessionChange, credentialProfiles } = host;
@@ -100,6 +106,14 @@ export function PanelSessionChat({
     () => visibleModels(state.models, state.settings),
     [state.models, state.settings],
   );
+  // A preview is a glance at where the session stands: its latest turns.
+  const previewMessages = useMemo(
+    () =>
+      preview && state.messages.length > PREVIEW_MESSAGES
+        ? state.messages.slice(-PREVIEW_MESSAGES)
+        : state.messages,
+    [preview, state.messages],
+  );
   const chat = useSessionChat({
     state,
     actions,
@@ -108,9 +122,10 @@ export function PanelSessionChat({
       session.agentType === "personal-assistant" ? "assistant" : "session",
     session,
     sessionRow,
-    messages: state.messages,
+    messages: previewMessages,
     streaming: state.streaming,
-    hasOlderMessages: state.timelineStart > 0,
+    // A preview is fixed at its latest turns: it offers no earlier history.
+    hasOlderMessages: !preview && state.timelineStart > 0,
     draftStorageKey,
     models,
     backgroundStrip,
@@ -119,7 +134,7 @@ export function PanelSessionChat({
     focus,
     transcriptPin,
     onForkSession: host.onForkSession,
-    canCreateDrafts: !pinned,
+    canCreateDrafts: !pinned && !preview,
   });
 
   // This connection holds what only its chat reads: the ledge's rows while it is
@@ -134,11 +149,13 @@ export function PanelSessionChat({
 
   // An unselected tab draws its note where nobody can read it, so only the
   // panel on screen is a home for this session's failures.
+  // A preview claims nothing: it draws no failure notes, and the one slot is
+  // the right panel's. Its session's failures arrive as toasts instead.
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || preview) return;
     onPanelSessionChange(sessionId);
     return () => onPanelSessionChange(null);
-  }, [visible, sessionId, onPanelSessionChange]);
+  }, [visible, preview, sessionId, onPanelSessionChange]);
 
   // A jump this connection resolved lands here when it is to this session; any
   // other session is the main pane's to open.
@@ -204,28 +221,35 @@ export function PanelSessionChat({
       style={PANEL_WIDTH_STYLE}
     >
       <PanelChatHeader title={title}>
-        <IconButton
-          label="Add comment"
-          title={commentSelection ? "Add comment" : "Select text to comment"}
-          size="icon"
-          // Keep the transcript selection the comment anchors to.
-          onPointerDown={(event) => event.preventDefault()}
-          onClick={() => commentSelection?.onComment()}
-          data-comment-actuation
-          disabled={!commentSelection}
-        >
-          <MessageSquareQuote />
-        </IconButton>
-        <IconButton
-          label="Open in main pane"
-          size="icon"
-          onClick={onOpenInMain}
-        >
-          <SquareArrowOutUpRight />
-        </IconButton>
+        {preview ? null : (
+          <>
+            <IconButton
+              label="Add comment"
+              title={
+                commentSelection ? "Add comment" : "Select text to comment"
+              }
+              size="icon"
+              // Keep the transcript selection the comment anchors to.
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={() => commentSelection?.onComment()}
+              data-comment-actuation
+              disabled={!commentSelection}
+            >
+              <MessageSquareQuote />
+            </IconButton>
+            <IconButton
+              label="Open in main pane"
+              size="icon"
+              onClick={onOpenInMain}
+            >
+              <SquareArrowOutUpRight />
+            </IconButton>
+          </>
+        )}
       </PanelChatHeader>
       <SessionChat
         chat={chat}
+        showComposer={!preview}
         // A hidden tab keeps its transcript, but nobody sees its card.
         onScheduleChangeCardShown={
           visible ? host.onScheduleChangeCardShown : undefined

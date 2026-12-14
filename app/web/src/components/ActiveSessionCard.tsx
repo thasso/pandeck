@@ -758,7 +758,7 @@ export const ActiveSessionCard = memo(
  * It states WHICH object, never that object's state. The dirty marker belongs
  * to the Worktree action in the menu.
  */
-function MetaItem({
+export function MetaItem({
   item,
   first,
   onOpen,

@@ -390,6 +390,7 @@ import { EmptyBox, PaneLoading } from "./components/common/load.tsx";
 import { Button } from "@/components/ui/button";
 import { useDialogs } from "./components/common/dialogs.tsx";
 import { IconButton } from "./components/common/IconButton.tsx";
+import { SessionQuickSelect } from "./components/SessionQuickSelect.tsx";
 import {
   agentAcrossPersonaSwitch,
   agentDraft,
@@ -8499,6 +8500,17 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                 gatewayStatus={state.gatewayStatus}
                 onNavigate={navigate}
                 placement="floating"
+              />
+              <SessionQuickSelect
+                sessions={state.sessions}
+                archivedSessionsLoaded={state.archivedSessionsLoaded}
+                archivedReadPending={archivedTargets.pending}
+                archivedReadError={archivedTargets.error}
+                onLoadArchivedSessions={actions.loadArchivedSessions}
+                projects={state.projectList?.projects}
+                worktrees={state.worktrees}
+                onSelect={openSession}
+                chatHost={chatHost}
               />
               <ToastViewport />
             </PaObjectLinkSourceProvider>
