@@ -1,31 +1,45 @@
 /**
  * Client-mode Settings checks of the gateway's credentials (Task-1631,
- * Task-1464): the GitHub personal access token and the Slack and Google
- * connections. `useAssistant` keeps one canonical `LoadState` per integration;
- * only a reply that carries the integration's newest `checkId` settles it, so
- * an older overlapping check never retires a newer one. An `unavailable`
- * answer is the state's error, kept beside the last good answer.
+ * Task-1464, Task-1632): the GitHub personal access token, the Slack and
+ * Google connections, the Forgejo access token and the Context7 and Brave
+ * Search API keys. `useAssistant` keeps one canonical `LoadState` per
+ * integration; only a reply that carries the integration's newest `checkId`
+ * settles it, so an older overlapping check never retires a newer one. An
+ * `unavailable` answer is the state's error, kept beside the last good answer.
  *
  * Framework-free by the `lib/` contract.
  */
 import type {
+  ForgejoGatewayView,
   GatewayCheckUnavailable,
   GithubGatewayPatView,
   GoogleGatewayView,
+  KeyedGatewayView,
   SlackGatewayView,
 } from "@assistant/shared";
 import { failFrom, idle, ready, type LoadState } from "./loadState.ts";
 
-export type GatewayIntegration = "github" | "slack" | "google";
+export type GatewayIntegration =
+  "github" | "slack" | "google" | "forgejo" | "context7" | "brave";
 
 export interface GatewayStatusSlices {
   github: LoadState<GithubGatewayPatView>;
   slack: LoadState<SlackGatewayView>;
   google: LoadState<GoogleGatewayView>;
+  forgejo: LoadState<ForgejoGatewayView>;
+  context7: LoadState<KeyedGatewayView>;
+  brave: LoadState<KeyedGatewayView>;
 }
 
 export function idleGatewayStatus(): GatewayStatusSlices {
-  return { github: idle(), slack: idle(), google: idle() };
+  return {
+    github: idle(),
+    slack: idle(),
+    google: idle(),
+    forgejo: idle(),
+    context7: idle(),
+    brave: idle(),
+  };
 }
 
 /** The newest `checkId` sent per integration; 0 before the first. */
@@ -35,6 +49,9 @@ export const NO_GATEWAY_CHECKS: GatewayCheckIds = {
   github: 0,
   slack: 0,
   google: 0,
+  forgejo: 0,
+  context7: 0,
+  brave: 0,
 };
 
 /**
@@ -74,6 +91,19 @@ const SERVICE: Record<GatewayIntegration, string> = {
   github: "GitHub",
   slack: "Slack",
   google: "Google",
+  forgejo: "Forgejo",
+  context7: "Context7",
+  brave: "Brave Search",
+};
+
+/** What an `unreachable` check could not reach: the service, where it probes one. */
+const UNREACHABLE: Record<GatewayIntegration, string> = {
+  github: "GitHub could not be reached",
+  slack: "the gateway is unreachable",
+  google: "the gateway is unreachable",
+  forgejo: "your Forgejo instance could not be reached",
+  context7: "Context7 could not be reached",
+  brave: "Brave Search could not be reached",
 };
 
 /**
@@ -90,9 +120,7 @@ export function gatewayCheckReasonText(
     case "vault_unavailable":
       return "the gateway's vault did not answer";
     case "unreachable":
-      return integration === "github"
-        ? "GitHub could not be reached"
-        : "the gateway is unreachable";
+      return UNREACHABLE[integration];
     case "busy":
       return "another change is running";
     case "not_served":

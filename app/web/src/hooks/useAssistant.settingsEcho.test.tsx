@@ -361,3 +361,127 @@ it("a disconnect retires a pending gateway check with its data; the mounted sect
     gatewayHarness = null;
   }
 });
+
+// --- Task-1632 AC16: the same lost reply on a client-mode Forgejo section ---
+
+let forgejoHarness: ReturnType<typeof useAssistant> | null = null;
+
+/** A mounted client-mode Forgejo section: the hook plus its section's check. */
+function ForgejoGatewayHarness() {
+  const assistant = useAssistant({ isolated: true });
+  forgejoHarness = assistant;
+  useGatewayCheck(
+    true,
+    assistant.state.gatewayChecks.forgejo,
+    assistant.state.connected,
+    () => assistant.actions.testForgejoSettings({ gatewayCheck: true }),
+  );
+  return null;
+}
+
+function forgejoChecks(socket: EchoSocket) {
+  return socket.sent.flatMap((message) =>
+    message.type === "testForgejoSettings" ? [message] : [],
+  );
+}
+
+async function replyForgejo(
+  socket: EchoSocket,
+  checkId: number | undefined,
+  login: string,
+): Promise<void> {
+  await act(async () =>
+    socket.receive({
+      type: "forgejoStatus",
+      status: {
+        ok: true,
+        checkedAt: 1,
+        message: `Authenticated as ${login}.`,
+        gateway: { state: "connected", login },
+      },
+      settings: forgejoHarness!.state.settings,
+      ...(checkId !== undefined ? { checkId } : {}),
+    } as ServerMessage),
+  );
+}
+
+it("Forgejo: a disconnect retires a pending gateway check with its data; the mounted section checks again on reconnect and that reply settles", async () => {
+  act(() => root?.unmount());
+  EchoSocket.instances = [];
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    root = createRoot(document.createElement("div"));
+    await act(async () => {
+      root!.render(<ForgejoGatewayHarness />);
+      await Promise.resolve();
+    });
+    const first = await connect();
+    const [opened] = forgejoChecks(first);
+    expect(opened?.checkId).toBe(1);
+    await replyForgejo(first, opened!.checkId, "alice");
+    expect(forgejoHarness!.state.gatewayChecks.forgejo).toEqual({
+      status: "ready",
+      data: { state: "connected", login: "alice" },
+    });
+
+    await act(async () =>
+      forgejoHarness!.actions.testForgejoSettings({ gatewayCheck: true }),
+    );
+    expect(forgejoChecks(first).map((m) => m.checkId)).toEqual([1, 2]);
+    expect(forgejoHarness!.state.gatewayChecks.forgejo.status).toBe(
+      "refreshing",
+    );
+    await act(async () => first.close());
+    expect(forgejoHarness!.state.gatewayChecks.forgejo).toEqual({
+      status: "error",
+      error: "connection_lost",
+      data: { state: "connected", login: "alice" },
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+      await Promise.resolve();
+    });
+    const second = EchoSocket.instances[1]!;
+    await act(async () => second.open());
+    expect(forgejoChecks(second).map((m) => m.checkId)).toEqual([3]);
+    expect(forgejoHarness!.state.gatewayChecks.forgejo).toEqual({
+      status: "refreshing",
+      data: { state: "connected", login: "alice" },
+    });
+    await replyForgejo(second, 2, "stale-login");
+    expect(forgejoHarness!.state.gatewayChecks.forgejo.status).toBe(
+      "refreshing",
+    );
+    await replyForgejo(second, 3, "bob");
+    expect(forgejoHarness!.state.gatewayChecks.forgejo).toEqual({
+      status: "ready",
+      data: { state: "connected", login: "bob" },
+    });
+    expect(forgejoChecks(second)).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+    forgejoHarness = null;
+  }
+});
+
+it("server mode: the Forgejo, Context7 and Brave tests send no checkId and leave their slices idle", async () => {
+  const socket = await connect();
+  await act(async () => {
+    latest!.actions.testForgejoSettings();
+    latest!.actions.saveAndTestForgejoSettings({ enabled: true });
+    latest!.actions.testContext7Settings();
+    latest!.actions.saveAndTestContext7Settings({ enabled: true });
+    latest!.actions.testBraveSettings();
+    latest!.actions.saveAndTestBraveSettings({ enabled: true });
+  });
+  const tests = socket.sent.filter((message) =>
+    /^(saveAndT|t)est(Forgejo|Context7|Brave)Settings$/.test(message.type),
+  );
+  expect(tests).toHaveLength(6);
+  for (const message of tests) expect("checkId" in message).toBe(false);
+  for (const integration of ["forgejo", "context7", "brave"] as const)
+    expect(latest!.state.gatewayChecks[integration]).toEqual({
+      status: "idle",
+    });
+});

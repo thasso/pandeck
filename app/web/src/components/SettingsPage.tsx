@@ -64,8 +64,10 @@ import {
   isSubscriptionAccountKind,
   loginStuckText,
   OPENAI_COMPATIBLE_THINKING_FORMATS,
+  type ForgejoGatewayView,
   type GithubGatewayPatView,
   type GoogleGatewayView,
+  type KeyedGatewayView,
   type SlackGatewayView,
 } from "@assistant/shared";
 import type { UsageIndicator } from "@assistant/shared/usage";
@@ -251,11 +253,17 @@ interface Props {
   ) => void;
   onTestSlack: (options?: GatewayCheckOptions) => void;
   slackStatus: SlackConnectionStatus | null;
-  onSaveAndTestBrave: (patch: BraveSettingsPatch) => void;
-  onTestBrave: () => void;
+  onSaveAndTestBrave: (
+    patch: BraveSettingsPatch,
+    options?: GatewayCheckOptions,
+  ) => void;
+  onTestBrave: (options?: GatewayCheckOptions) => void;
   braveStatus: BraveConnectionStatus | null;
-  onSaveAndTestContext7: (patch: Context7SettingsPatch) => void;
-  onTestContext7: () => void;
+  onSaveAndTestContext7: (
+    patch: Context7SettingsPatch,
+    options?: GatewayCheckOptions,
+  ) => void;
+  onTestContext7: (options?: GatewayCheckOptions) => void;
   context7Status: Context7ConnectionStatus | null;
   onSaveAndTestGithub: (
     patch: GithubSettingsPatch,
@@ -263,12 +271,16 @@ interface Props {
   ) => void;
   onTestGithub: (options?: GatewayCheckOptions) => void;
   githubStatus: GithubConnectionStatus | null;
-  onSaveAndTestForgejo: (patch: ForgejoSettingsPatch) => void;
-  onTestForgejo: () => void;
+  onSaveAndTestForgejo: (
+    patch: ForgejoSettingsPatch,
+    options?: GatewayCheckOptions,
+  ) => void;
+  onTestForgejo: (options?: GatewayCheckOptions) => void;
   forgejoStatus: ForgejoConnectionStatus | null;
   /**
-   * Client mode (Task-1631, Task-1464): what the GitHub, Slack and Google
-   * sections last learned from the gateway. Idle when omitted.
+   * Client mode (Task-1631, Task-1464, Task-1632): what the GitHub, Slack,
+   * Google, Forgejo, Context7 and Web Search sections last learned from the
+   * gateway. Idle when omitted.
    */
   gatewayChecks?: GatewayStatusSlices;
   /** The socket is up; a section re-checks after a check lost with it. */
@@ -550,6 +562,8 @@ export function SettingsPage({
                 status={braveStatus}
                 onSaveAndTestBrave={onSaveAndTestBrave}
                 onTestBrave={onTestBrave}
+                gatewayCheck={gatewayChecks.brave}
+                socketConnected={connected}
               />
             )}
             {section === "context7" && (
@@ -558,6 +572,8 @@ export function SettingsPage({
                 status={context7Status}
                 onSaveAndTestContext7={onSaveAndTestContext7}
                 onTestContext7={onTestContext7}
+                gatewayCheck={gatewayChecks.context7}
+                socketConnected={connected}
               />
             )}
             {section === "github" && (
@@ -576,6 +592,8 @@ export function SettingsPage({
                 status={forgejoStatus}
                 onSaveAndTestForgejo={onSaveAndTestForgejo}
                 onTestForgejo={onTestForgejo}
+                gatewayCheck={gatewayChecks.forgejo}
+                socketConnected={connected}
               />
             )}
             {section === "claude-sdk" && (
@@ -3782,15 +3800,25 @@ function Context7Section({
   status,
   onSaveAndTestContext7,
   onTestContext7,
+  gatewayCheck,
+  socketConnected,
 }: {
   settings: AppSettings;
   status: Context7ConnectionStatus | null;
-  onSaveAndTestContext7: (patch: Context7SettingsPatch) => void;
-  onTestContext7: () => void;
+  onSaveAndTestContext7: (
+    patch: Context7SettingsPatch,
+    options?: GatewayCheckOptions,
+  ) => void;
+  onTestContext7: (options?: GatewayCheckOptions) => void;
+  gatewayCheck: LoadState<KeyedGatewayView>;
+  socketConnected: boolean;
 }) {
   const context7 = settings.context7;
   // Client mode (Task-1609): the key lives on the gateway, whose page takes it.
   const gateway = context7.credentialStore === "gateway";
+  // Task-1632: the gateway's key, checked on open whatever the toggle says.
+  const checkGateway = () => onTestContext7({ gatewayCheck: true });
+  useGatewayCheck(gateway, gatewayCheck, socketConnected, checkGateway);
   const [enabled, setEnabled] = useState(context7.enabled);
   const [apiKey, setApiKey] = useState("");
 
@@ -3803,8 +3831,10 @@ function Context7Section({
     ...(!gateway && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
   });
 
+  // Client mode: every reply carries the gateway's key, so each is a check.
   const saveAndTest = () => {
-    onSaveAndTestContext7(patch());
+    if (gateway) onSaveAndTestContext7(patch(), { gatewayCheck: true });
+    else onSaveAndTestContext7(patch());
     setApiKey("");
   };
 
@@ -3850,7 +3880,14 @@ function Context7Section({
           onChange={setEnabled}
         />
 
-        {gateway ? null : (
+        {gateway ? (
+          <GatewayCheckRegion
+            integration="context7"
+            check={gatewayCheck}
+            onCheck={checkGateway}
+            render={context7GatewayLine}
+          />
+        ) : (
           <SecretField
             label="Context7 API key"
             configured={context7.apiKeyConfigured}
@@ -3861,12 +3898,16 @@ function Context7Section({
 
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <Button onClick={saveAndTest}>Save and test</Button>
-          <Button variant="outline" onClick={onTestContext7}>
-            {gateway ? "Test the gateway's key" : "Test saved key"}
-          </Button>
+          {gateway ? null : (
+            <Button variant="outline" onClick={() => onTestContext7()}>
+              Test saved key
+            </Button>
+          )}
         </div>
       </SettingsCard>
-      <IntegrationStatusBanner status={status} />
+      <IntegrationStatusBanner
+        status={gateway && !gatewayOutdated(gatewayCheck) ? null : status}
+      />
     </div>
   );
 }
@@ -3964,6 +4005,106 @@ function googleGatewayLine(view: GoogleGatewayView): React.ReactNode {
         : "Your gateway's Google connection cannot be used. Remove it and connect Google again on your gateway's page.";
     case "outdated":
       return "Whether Google is connected shows on your gateway's page.";
+  }
+}
+
+/**
+ * Client mode (Task-1632): the legacy test banner shows only while the
+ * gateway is too old to answer the check; otherwise the status line says it.
+ */
+function gatewayOutdated(check: LoadState<{ state: string }>): boolean {
+  return dataOf(check)?.state === "outdated";
+}
+
+/** The status line of the gateway's Forgejo access token (Task-1632). */
+function forgejoGatewayLine(view: ForgejoGatewayView): React.ReactNode {
+  switch (view.state) {
+    case "connected":
+      return view.login !== undefined ? (
+        <>
+          Access token on your gateway: works, owned by{" "}
+          <strong>{view.login}</strong>.
+        </>
+      ) : (
+        "Access token on your gateway: works."
+      );
+    case "absent":
+      return "No access token on your gateway. Add one on your gateway's page.";
+    case "problem":
+      if (view.problem === "reconnect")
+        return "The access token on your gateway does not fit its Forgejo instance. Enter it again on your gateway's page.";
+      return view.login !== undefined ? (
+        <>
+          Forgejo no longer accepts the access token on your gateway (owned by{" "}
+          <strong>{view.login}</strong>). Replace it on your gateway's page.
+        </>
+      ) : (
+        "Forgejo no longer accepts the access token on your gateway. Replace it on your gateway's page."
+      );
+    case "off":
+      return "Your gateway does not serve Forgejo.";
+    case "outdated":
+      return "Your gateway is too old to report its Forgejo token here. See your gateway's page.";
+  }
+}
+
+/**
+ * Client mode (Task-1632): which Forgejo instance this machine works on,
+ * named by the gateway or, until a new-enough gateway names one, the URL
+ * saved here earlier. Read-only in every state.
+ */
+function forgejoInstanceLine(forgejo: AppSettings["forgejo"]): React.ReactNode {
+  if (forgejo.baseUrlFrom === "gateway")
+    return forgejo.baseUrl ? (
+      <>
+        Forgejo instance on your gateway: <strong>{forgejo.baseUrl}</strong>
+      </>
+    ) : (
+      "Your gateway has no Forgejo instance configured."
+    );
+  return forgejo.baseUrl ? (
+    <>
+      Forgejo instance: <strong>{forgejo.baseUrl}</strong>, saved on this
+      machine. Your gateway has not named its instance yet.
+    </>
+  ) : (
+    "Your gateway has not named its Forgejo instance yet."
+  );
+}
+
+/** The status line of the gateway's Context7 API key (Task-1632). */
+function context7GatewayLine(view: KeyedGatewayView): string {
+  switch (view.state) {
+    case "connected":
+      return "Context7 API key on your gateway: works.";
+    case "absent":
+      return "No Context7 API key on your gateway. Add one on your gateway's page.";
+    case "problem":
+      return view.problem === "rejected"
+        ? "Context7 no longer accepts the API key on your gateway. Replace it on your gateway's page."
+        : "The Context7 API key on your gateway cannot be used. Enter it again on your gateway's page.";
+    case "off":
+      return "Your gateway does not serve Context7.";
+    case "outdated":
+      return "Your gateway is too old to report its Context7 API key here. See your gateway's page.";
+  }
+}
+
+/** The status line of the gateway's Brave Search API key (Task-1632). */
+function braveGatewayLine(view: KeyedGatewayView): string {
+  switch (view.state) {
+    case "connected":
+      return "Brave Search API key on your gateway: works.";
+    case "absent":
+      return "No Brave Search API key on your gateway. Add one on your gateway's page.";
+    case "problem":
+      return view.problem === "rejected"
+        ? "Brave Search no longer accepts the API key on your gateway. Replace it on your gateway's page."
+        : "The Brave Search API key on your gateway cannot be used. Enter it again on your gateway's page.";
+    case "off":
+      return "Your gateway does not serve Brave Search.";
+    case "outdated":
+      return "Your gateway is too old to report its Brave Search API key here. See your gateway's page.";
   }
 }
 
@@ -4214,15 +4355,26 @@ function ForgejoSection({
   status,
   onSaveAndTestForgejo,
   onTestForgejo,
+  gatewayCheck,
+  socketConnected,
 }: {
   settings: AppSettings;
   status: ForgejoConnectionStatus | null;
-  onSaveAndTestForgejo: (patch: ForgejoSettingsPatch) => void;
-  onTestForgejo: () => void;
+  onSaveAndTestForgejo: (
+    patch: ForgejoSettingsPatch,
+    options?: GatewayCheckOptions,
+  ) => void;
+  onTestForgejo: (options?: GatewayCheckOptions) => void;
+  gatewayCheck: LoadState<ForgejoGatewayView>;
+  socketConnected: boolean;
 }) {
   const forgejo = settings.forgejo;
-  // Client mode (Task-1607): the token lives on the gateway, whose page takes it.
+  // Client mode (Task-1607): the token lives on the gateway, whose page takes
+  // it; the instance comes from the gateway too (Task-1632), never typed here.
   const gateway = forgejo.credentialStore === "gateway";
+  // Task-1632: the gateway's token, checked on open whatever the toggle says.
+  const checkGateway = () => onTestForgejo({ gatewayCheck: true });
+  useGatewayCheck(gateway, gatewayCheck, socketConnected, checkGateway);
   const [enabled, setEnabled] = useState(forgejo.enabled);
   const [baseUrl, setBaseUrl] = useState(forgejo.baseUrl);
   const [token, setToken] = useState("");
@@ -4234,17 +4386,82 @@ function ForgejoSection({
     setDefaultOwner(forgejo.defaultOwner);
   }, [forgejo.enabled, forgejo.baseUrl, forgejo.defaultOwner]);
 
-  const patch = (): ForgejoSettingsPatch => ({
-    enabled,
-    baseUrl: baseUrl.trim(),
-    defaultOwner: defaultOwner.trim(),
-    ...(!gateway && token.trim() ? { token: token.trim() } : {}),
-  });
+  // Client mode never sends a base URL: the gateway's instance is used.
+  const patch = (): ForgejoSettingsPatch =>
+    gateway
+      ? { enabled, defaultOwner: defaultOwner.trim() }
+      : {
+          enabled,
+          baseUrl: baseUrl.trim(),
+          defaultOwner: defaultOwner.trim(),
+          ...(token.trim() ? { token: token.trim() } : {}),
+        };
 
+  // Client mode: every reply carries the gateway's token, so each is a check.
   const saveAndTest = () => {
-    onSaveAndTestForgejo(patch());
+    if (gateway) onSaveAndTestForgejo(patch(), { gatewayCheck: true });
+    else onSaveAndTestForgejo(patch());
     setToken("");
   };
+
+  const toggle = (
+    <PreferenceToggle
+      label="Enable the Forgejo integration"
+      checked={enabled}
+      onChange={setEnabled}
+    />
+  );
+  const defaultOwnerField = (
+    <Field label="Default owner (optional)">
+      <Input
+        type="text"
+        value={defaultOwner}
+        onChange={(e) => setDefaultOwner(e.target.value)}
+        placeholder="e.g. my-org"
+      />
+    </Field>
+  );
+  const serverVersion = status?.version && (
+    <Advanced>
+      <p className="text-sm text-muted-foreground">
+        Server version: <span className="font-mono">{status.version}</span>
+      </p>
+    </Advanced>
+  );
+
+  if (gateway)
+    return (
+      <div className="mx-auto max-w-2xl px-6 py-6">
+        <h2 className="text-sm font-semibold">Forgejo</h2>
+        <p className="mt-1 text-sm text-muted-foreground">
+          The Forgejo agent tools and worktree pull-request/CI integration work
+          on your gateway&apos;s Forgejo instance, with the access token kept on
+          your gateway. Repositories whose{" "}
+          <span className="font-mono">origin</span> remote host matches that
+          instance resolve to this provider. Add, replace or remove the token on
+          your gateway&apos;s page.
+        </p>
+
+        <SettingsCard className="mt-6">
+          {toggle}
+          <p className="text-sm">{forgejoInstanceLine(forgejo)}</p>
+          <GatewayCheckRegion
+            integration="forgejo"
+            check={gatewayCheck}
+            onCheck={checkGateway}
+            render={forgejoGatewayLine}
+          />
+          {defaultOwnerField}
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <Button onClick={saveAndTest}>Save and test</Button>
+          </div>
+        </SettingsCard>
+        {gatewayOutdated(gatewayCheck) && (
+          <IntegrationStatusBanner status={status} />
+        )}
+        {serverVersion}
+      </div>
+    );
 
   return (
     <div className="mx-auto max-w-2xl px-6 py-6">
@@ -4256,30 +4473,13 @@ function ForgejoSection({
         read/write scope. Repositories whose{" "}
         <span className="font-mono">origin</span> remote host matches the base
         URL below resolve to this provider. The base URL is stored server-side;
-        {gateway ? (
-          <>
-            {" "}
-            the access token is kept on the credential gateway. Enter or change
-            it on the gateway&apos;s page.
-          </>
-        ) : (
-          <>
-            {" "}
-            the token is stored privately in{" "}
-            <span className="font-mono">
-              DATA_DIR/settings/forgejo.json
-            </span>{" "}
-            and is never sent back to the browser.
-          </>
-        )}
+        the token is stored privately in{" "}
+        <span className="font-mono">DATA_DIR/settings/forgejo.json</span> and is
+        never sent back to the browser.
       </p>
 
       <SettingsCard className="mt-6">
-        <PreferenceToggle
-          label="Enable the Forgejo integration"
-          checked={enabled}
-          onChange={setEnabled}
-        />
+        {toggle}
 
         <Field label="Instance base URL">
           <Input
@@ -4289,45 +4489,28 @@ function ForgejoSection({
             placeholder="https://git.example.com"
           />
           <p className="text-sm text-muted-foreground">
-            {gateway
-              ? "It must name the gateway's Forgejo instance; the gateway forwards requests to no other."
-              : "Moving to another host clears the saved token."}
+            Moving to another host clears the saved token.
           </p>
         </Field>
 
-        {gateway ? null : (
-          <SecretField
-            label="Access token"
-            configured={forgejo.tokenConfigured}
-            value={token}
-            onChange={setToken}
-          />
-        )}
+        <SecretField
+          label="Access token"
+          configured={forgejo.tokenConfigured}
+          value={token}
+          onChange={setToken}
+        />
 
-        <Field label="Default owner (optional)">
-          <Input
-            type="text"
-            value={defaultOwner}
-            onChange={(e) => setDefaultOwner(e.target.value)}
-            placeholder="e.g. my-org"
-          />
-        </Field>
+        {defaultOwnerField}
 
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <Button onClick={saveAndTest}>Save and test</Button>
-          <Button variant="outline" onClick={onTestForgejo}>
+          <Button variant="outline" onClick={() => onTestForgejo()}>
             Test saved settings
           </Button>
         </div>
       </SettingsCard>
       <IntegrationStatusBanner status={status} />
-      {status?.version && (
-        <Advanced>
-          <p className="text-sm text-muted-foreground">
-            Server version: <span className="font-mono">{status.version}</span>
-          </p>
-        </Advanced>
-      )}
+      {serverVersion}
     </div>
   );
 }
@@ -4337,15 +4520,25 @@ function BraveSection({
   status,
   onSaveAndTestBrave,
   onTestBrave,
+  gatewayCheck,
+  socketConnected,
 }: {
   settings: AppSettings;
   status: BraveConnectionStatus | null;
-  onSaveAndTestBrave: (patch: BraveSettingsPatch) => void;
-  onTestBrave: () => void;
+  onSaveAndTestBrave: (
+    patch: BraveSettingsPatch,
+    options?: GatewayCheckOptions,
+  ) => void;
+  onTestBrave: (options?: GatewayCheckOptions) => void;
+  gatewayCheck: LoadState<KeyedGatewayView>;
+  socketConnected: boolean;
 }) {
   const brave = settings.brave;
   // Client mode (Task-1609): the key lives on the gateway, whose page takes it.
   const gateway = brave.credentialStore === "gateway";
+  // Task-1632: the gateway's key, checked on open whatever the toggle says.
+  const checkGateway = () => onTestBrave({ gatewayCheck: true });
+  useGatewayCheck(gateway, gatewayCheck, socketConnected, checkGateway);
   const [enabled, setEnabled] = useState(brave.enabled);
   const [apiKey, setApiKey] = useState("");
 
@@ -4358,8 +4551,10 @@ function BraveSection({
     ...(!gateway && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
   });
 
+  // Client mode: every reply carries the gateway's key, so each is a check.
   const saveAndTest = () => {
-    onSaveAndTestBrave(patch());
+    if (gateway) onSaveAndTestBrave(patch(), { gatewayCheck: true });
+    else onSaveAndTestBrave(patch());
     setApiKey("");
   };
 
@@ -4402,7 +4597,14 @@ function BraveSection({
           onChange={setEnabled}
         />
 
-        {gateway ? null : (
+        {gateway ? (
+          <GatewayCheckRegion
+            integration="brave"
+            check={gatewayCheck}
+            onCheck={checkGateway}
+            render={braveGatewayLine}
+          />
+        ) : (
           <SecretField
             label="Brave Search API key"
             configured={brave.apiKeyConfigured}
@@ -4413,12 +4615,16 @@ function BraveSection({
 
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <Button onClick={saveAndTest}>Save and test</Button>
-          <Button variant="outline" onClick={onTestBrave}>
-            {gateway ? "Test the gateway's key" : "Test saved key"}
-          </Button>
+          {gateway ? null : (
+            <Button variant="outline" onClick={() => onTestBrave()}>
+              Test saved key
+            </Button>
+          )}
         </div>
       </SettingsCard>
-      <IntegrationStatusBanner status={status} />
+      <IntegrationStatusBanner
+        status={gateway && !gatewayOutdated(gatewayCheck) ? null : status}
+      />
     </div>
   );
 }

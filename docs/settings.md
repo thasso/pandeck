@@ -453,9 +453,15 @@ settings, and refuses a different URL before writing or changing credentials:
 "In client mode Forgejo uses your gateway's instance; its base URL is not set
 here." An equal URL is ignored. The card checks the token on open, even when
 disabled, shows the gateway's answer, and replaces "Test saved settings" with
-"Check again". Tests make no separate Forgejo API call when the gateway supports
-status. For an older edge, an enabled test still calls `/version` and `/user`
-when a URL is known.
+"Check again". Its save never sends a base URL. The instance line names the
+gateway's instance, says the gateway has none, or shows the earlier local URL
+until a gateway of 1.15 or later names one. "Save and test" is also a check. As
+for GitHub, a failed check keeps the last answer beside its reason, a check lost
+with the socket runs again when it comes back, and only the newest check settles
+the line. The test result shows only while the gateway is too old to report its
+token. Tests make no separate Forgejo API call when the gateway supports status.
+For an older edge, an enabled test still calls `/version` and `/user` when a URL
+is known.
 
 ### Context7 and Web Search in client mode
 
@@ -468,16 +474,19 @@ field; each says the key is kept on the gateway and is entered there. A save
 sends no key, and the server refuses a patch carrying one with a fixed text
 before anything is written; clearing the local key and the toggle still apply.
 The cards check the gateway on open even when disabled, show whether its key is
-stored and accepted, and replace "Test the gateway's key" with "Check again". On
-gateway client 1.15 or later the edge runs the probe in `integrations.status`
-with `check: true`; there is no second `keyed.api` call. For an older edge an
-enabled test still sends the earlier probe through `keyed.api`. The tools never
-read a local key and never fall back to one, even when the gateway is older than
-client 1.11 or not connected: the call fails with a fixed text instead. Tool
-inputs and results are unchanged, except that an upstream failure names the HTTP
-status without the upstream body, and a request whose serialized form passes 1
-MiB fails with a fixed text naming 1 MiB. `web_fetch` needs no key and is
-unchanged. A local key stays stored and unread, as for Forgejo.
+stored and accepted, and replace "Test the gateway's key" with "Check again".
+"Save and test" is also a check, and the region keeps the Forgejo card's
+lifecycle; the test result shows only while the gateway is too old to report its
+key. On gateway client 1.15 or later the edge runs the probe in
+`integrations.status` with `check: true`; there is no second `keyed.api` call.
+For an older edge an enabled test still sends the earlier probe through
+`keyed.api`. The tools never read a local key and never fall back to one, even
+when the gateway is older than client 1.11 or not connected: the call fails with
+a fixed text instead. Tool inputs and results are unchanged, except that an
+upstream failure names the HTTP status without the upstream body, and a request
+whose serialized form passes 1 MiB fails with a fixed text naming 1 MiB.
+`web_fetch` needs no key and is unchanged. A local key stays stored and unread,
+as for Forgejo.
 
 ### Tempo in client mode
 
