@@ -361,7 +361,7 @@ describe("first-run guided setup", () => {
     );
   });
 
-  test("walks through Git, GitHub and the folders with deferred tools", () => {
+  test("explains Pandeck first, then walks through Git and GitHub with deferred tools", () => {
     const setup = computePromptConditions("personal-assistant", {
       guidedSetup: true,
     });
@@ -377,12 +377,17 @@ describe("first-run guided setup", () => {
       assert.ok(!eagerToolNamesFor("personal-assistant", setup).has(name));
     }
     assert.match(prompt, /settings_request_input`\s+\(`github\.token`\)/);
-    assert.match(prompt, /`projectsRoot`[\s\S]*`worktrees\.root`/);
+    assert.match(
+      prompt,
+      /How Pandeck works[\s\S]*`accounts_read`[\s\S]*`git_setup_read`[\s\S]*`github_pat_setup_link`/,
+    );
+    // Fine-tuning keeps its defaults and stays in Settings.
+    assert.doesNotMatch(prompt, /projectsRoot|worktrees\.root|models\.hidden/);
     for (const name of developer)
       assert.doesNotMatch(paPrompt(), new RegExp(name));
   });
 
-  test("offers integrations and memory, after the folders", () => {
+  test("offers integrations and memory after GitHub, then a first request", () => {
     const setup = computePromptConditions("personal-assistant", {
       guidedSetup: true,
     });
@@ -398,7 +403,7 @@ describe("first-run guided setup", () => {
     assert.doesNotMatch(paPrompt(), new RegExp(name));
     assert.match(
       prompt,
-      /`worktrees\.root`[\s\S]*`integration_setup_read`[\s\S]*`memory\.loadingEnabled`[\s\S]*`memory\.learningMode`[\s\S]*`onboarding_finish`/,
+      /`github\.token`[\s\S]*`integration_setup_read`[\s\S]*`memory\.loadingEnabled`[\s\S]*`memory\.learningMode`[\s\S]*First request[\s\S]*`onboarding_finish`/,
     );
   });
 
