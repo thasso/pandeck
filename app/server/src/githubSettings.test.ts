@@ -22,8 +22,10 @@ import {
   githubConfigForRepo,
   githubConfigForUnscopedSearch,
   githubWriteConfigFor,
+  testGithubSettings,
   updateGithubSettings,
 } from "./githubSettings.ts";
+import { installRemoteGatewayStatusPort } from "./remoteIntegrations.ts";
 import {
   githubPrincipal,
   githubRequest,
@@ -433,4 +435,74 @@ test("Task-1551 V5: a write config names its tool on both gateway routes; server
     ["/repos/acme/web", undefined, "github_delete_branch"],
     ["/repos/gamma/web", "pat", "github_delete_branch"],
   ]);
+});
+
+// --- Task-1631: the gateway's personal access token in Settings --------------
+
+test("Task-1631 AC7: server mode's test has no gatewayPat and is local", async () => {
+  updateGithubSettings({ clearToken: true });
+  expect(getGithubSettings().credentialStore).toBe("local");
+  const { checkedAt: _at, ...status } = await testGithubSettings();
+  expect(status).toEqual({
+    ok: false,
+    message: "A GitHub personal access token is required.",
+  });
+});
+
+test("Task-1631 AC7: client mode's test carries the gateway's token state, a check, and the local token's own result", async () => {
+  updateGithubSettings({ clearToken: true });
+  await clientMode("1.7");
+  expect(getGithubSettings().credentialStore).toBe("gateway");
+  const checks: boolean[] = [];
+  let answer: Awaited<
+    ReturnType<
+      Parameters<typeof installRemoteGatewayStatusPort>[0]["githubPat"]
+    >
+  > = { state: "connected", login: "octo-pat" };
+  const unused = () => Promise.reject(new Error("unused"));
+  const uninstall = installRemoteGatewayStatusPort({
+    githubPat: (check) => {
+      checks.push(check);
+      return Promise.resolve(answer);
+    },
+    slack: unused,
+    google: unused,
+  });
+  try {
+    for (const state of [
+      { state: "connected", login: "octo-pat" },
+      { state: "absent" },
+      { state: "problem", problem: "other_user", login: "octo-pat" },
+      { state: "off" },
+      { state: "outdated", patRoute: true },
+      { state: "unavailable", reason: "vault_locked" },
+    ] as const) {
+      answer = state;
+      const { checkedAt: _at, ...status } = await testGithubSettings();
+      expect(status).toEqual({
+        ok: true,
+        message: "No token on this machine.",
+        gatewayPat: state,
+      });
+    }
+    // GitHub off here: the gateway's token is still read.
+    answer = { state: "connected", login: "octo-pat" };
+    updateGithubSettings({ enabled: false });
+    const { checkedAt: _offAt, ...off } = await testGithubSettings();
+    expect(off).toEqual({
+      ok: true,
+      message: "GitHub tools are disabled.",
+      gatewayPat: { state: "connected", login: "octo-pat" },
+    });
+    expect(checks).toEqual([true, true, true, true, true, true, true]);
+  } finally {
+    uninstall();
+  }
+  // Without the link's status port the gateway is unavailable.
+  updateGithubSettings({ enabled: true });
+  const { checkedAt: _at, ...status } = await testGithubSettings();
+  expect(status.gatewayPat).toEqual({
+    state: "unavailable",
+    reason: "gateway_unavailable",
+  });
 });

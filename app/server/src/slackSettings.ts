@@ -12,7 +12,11 @@ import {
   SLACK_STATIC_CONFIG,
 } from "./config.ts";
 import { createPrivateJsonFile } from "./privateJsonFile.ts";
-import { remoteIntegrationPort } from "./remoteIntegrations.ts";
+import {
+  GATEWAY_STATUS_UNAVAILABLE,
+  remoteGatewayStatusPort,
+  remoteIntegrationPort,
+} from "./remoteIntegrations.ts";
 import { userTimeZone } from "./userProfile.ts";
 
 const SLACK_SETTINGS_PATH = join(DATA_DIR, "settings", "slack.json");
@@ -368,19 +372,35 @@ export async function handleSlackOAuthCallback(
 }
 
 export async function testSlackSettings(): Promise<SlackConnectionStatus> {
+  // Client mode: the gateway holds the Slack connection, so nothing here
+  // calls Slack, and old local tokens stay unread. The gateway's status is
+  // read even while Slack is off here (Task-1464).
+  if (remoteIntegrationPort()) {
+    const statusPort = remoteGatewayStatusPort();
+    const gateway = statusPort
+      ? await statusPort.slack()
+      : GATEWAY_STATUS_UNAVAILABLE;
+    const checkedAt = Date.now();
+    if (!readPrivate().enabled)
+      return { ok: false, checkedAt, message: "Slack is disabled.", gateway };
+    return gateway.state === "connected"
+      ? {
+          ok: true,
+          checkedAt,
+          message: "Slack is connected on your gateway.",
+          gateway,
+        }
+      : {
+          ok: false,
+          checkedAt,
+          message: "Slack is not connected on your gateway.",
+          gateway,
+        };
+  }
   const settings = readPrivate();
   const checkedAt = Date.now();
   if (!settings.enabled)
     return { ok: false, checkedAt, message: "Slack is disabled." };
-  // Client mode: the gateway holds the Slack connection, so nothing here
-  // calls Slack, and old local tokens stay unread.
-  if (remoteIntegrationPort())
-    return {
-      ok: true,
-      checkedAt,
-      message:
-        "Slack tools are on. They run on your credential gateway; this machine does not check the Slack connection.",
-    };
 
   const user = settings.userToken
     ? await testToken(settings.userToken).catch(() => ({ ok: false }))

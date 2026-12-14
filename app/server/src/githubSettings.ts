@@ -33,6 +33,10 @@ import {
   githubToolConfig,
 } from "./remoteGithub.ts";
 import { deadlineSignal } from "./httpRetry.ts";
+import {
+  GATEWAY_STATUS_UNAVAILABLE,
+  remoteGatewayStatusPort,
+} from "./remoteIntegrations.ts";
 
 /** Scope a classic PAT needs so GHCR (`ghcr.io`) accepts a container pull. */
 const PACKAGE_READ_SCOPE = "read:packages";
@@ -84,6 +88,8 @@ function publicSettings(settings: StoredGithubSettings): GithubSettings {
     defaultOwner: settings.defaultOwner,
     packageProxyEnabled: settings.packageProxyEnabled,
     gatewayCoverage: githubGatewayCoverage(),
+    // Client mode (Task-1631): the agents' GitHub work uses the gateway's.
+    credentialStore: githubGatewayCoverage() !== null ? "gateway" : "local",
   };
 }
 
@@ -204,8 +210,27 @@ export async function getGithubRegistryCredential(
   return { username: login ?? "x-access-token", token: settings.token };
 }
 
-/** Validate the saved token with a minimal `/user` call. */
+/**
+ * Validate the saved token with a minimal `/user` call. In client mode
+ * (Task-1631) the answer also carries `gatewayPat`, the gateway's personal
+ * access token checked at GitHub, read even while GitHub is off here; `ok`
+ * and `message` stay about this machine's token, which client mode does not
+ * require.
+ */
 export async function testGithubSettings(
+  signal?: AbortSignal,
+): Promise<GithubConnectionStatus> {
+  if (githubGatewayCoverage() === null) return testLocalToken(false, signal);
+  const statusPort = remoteGatewayStatusPort();
+  const [local, gatewayPat] = await Promise.all([
+    testLocalToken(true, signal),
+    statusPort ? statusPort.githubPat(true) : GATEWAY_STATUS_UNAVAILABLE,
+  ]);
+  return { ...local, gatewayPat };
+}
+
+async function testLocalToken(
+  clientMode: boolean,
   signal?: AbortSignal,
 ): Promise<GithubConnectionStatus> {
   const settings = readPrivate();
@@ -213,11 +238,13 @@ export async function testGithubSettings(
   if (!settings.enabled)
     return { ok: true, checkedAt, message: "GitHub tools are disabled." };
   if (!settings.token)
-    return {
-      ok: false,
-      checkedAt,
-      message: "A GitHub personal access token is required.",
-    };
+    return clientMode
+      ? { ok: true, checkedAt, message: "No token on this machine." }
+      : {
+          ok: false,
+          checkedAt,
+          message: "A GitHub personal access token is required.",
+        };
   try {
     const res = await githubRequest<{ login?: string }>(
       { token: settings.token, apiBaseUrl: GITHUB_API_BASE },

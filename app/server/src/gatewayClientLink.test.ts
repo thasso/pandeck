@@ -1728,3 +1728,157 @@ test("github.api with credential pat: sent to a 1.7 edge; never to a 1.6 edge, w
     open.splice(open.indexOf(link), 1);
   }
 });
+
+// --- 1.14: the gateway's status for Settings (Task-1631, Task-1464) ----------
+
+const STATUS_SENTINEL = "FAKE-T1631-EDGE-TEXT-SENTINEL";
+
+test("integrations.status for GitHub, Slack and Google: sent to a 1.14 edge; an older edge gets no request and answers outdated (Task-1631 AC5)", async () => {
+  const { remoteGatewayStatusPort } = await import("./remoteIntegrations.ts");
+  for (const version of [
+    "gateway-client/1.14",
+    "gateway-client/1.13",
+    "gateway-client/1.6",
+  ]) {
+    const seen: unknown[] = [];
+    const edge = await stubEdge(
+      {
+        [CLIENT_METHODS.integrationStatus]: (payload) => {
+          const { integration } = payload.json as { integration: string };
+          // The link reads Atlassian's status after every connect.
+          if (integration === "atlassian")
+            return Promise.resolve(
+              encodeClientMessage({ connected: false, connectWith: "token" }),
+            );
+          seen.push(payload.json);
+          return Promise.resolve(
+            encodeClientMessage(
+              integration === "github"
+                ? { pat: { configured: true, login: "acme-dev" } }
+                : integration === "slack"
+                  ? { connected: true, teamName: "Acme" }
+                  : { connected: true, email: "dev@example.test" },
+            ),
+          );
+        },
+      },
+      version,
+    );
+    const link = linkTo(edge.socketPath);
+    assert.equal(await link.ready, true);
+    const port = remoteGatewayStatusPort()!;
+    const answers = [
+      await port.githubPat(true),
+      await port.slack(),
+      await port.google(),
+    ];
+    if (version.endsWith("1.14")) {
+      assert.deepEqual(answers, [
+        { state: "connected", login: "acme-dev" },
+        { state: "connected", teamName: "Acme" },
+        { state: "connected", email: "dev@example.test" },
+      ]);
+      assert.deepEqual(seen, [
+        { integration: "github", check: true },
+        { integration: "slack", check: false },
+        { integration: "google", check: false },
+      ]);
+    } else {
+      // 1.7 added the PAT route: a 1.13 edge still routes GitHub work through
+      // its token, a 1.6 edge does not.
+      assert.deepEqual(answers, [
+        { state: "outdated", patRoute: version.endsWith("1.13") },
+        { state: "outdated" },
+        { state: "outdated" },
+      ]);
+      assert.deepEqual(seen, []);
+    }
+    await link.close();
+    open.splice(open.indexOf(link), 1);
+    assert.equal(remoteGatewayStatusPort(), undefined);
+  }
+});
+
+test("integrations.status: each refusal is a closed reason and a malformed answer gateway_unavailable; the edge's text never passes (Task-1631 AC6)", async () => {
+  const { remoteGatewayStatusPort } = await import("./remoteIntegrations.ts");
+  let answer: () => Promise<{ json?: unknown }> = () =>
+    Promise.resolve(encodeClientMessage({}));
+  const edge = await stubEdge({
+    [CLIENT_METHODS.integrationStatus]: () => answer(),
+  });
+  const logs: string[] = [];
+  const link = startGatewayClientLink({
+    socketPath: edge.socketPath,
+    relayPort: 1,
+    log: (line) => logs.push(line),
+  });
+  open.push(link);
+  assert.equal(await link.ready, true);
+  const port = remoteGatewayStatusPort()!;
+  const results: unknown[] = [];
+  for (const [code, reason] of [
+    ["vault_locked", "vault_locked"],
+    ["vault_unavailable", "vault_unavailable"],
+    ["integration_unreachable", "unreachable"],
+    ["integration_busy", "busy"],
+    ["tools_unavailable", "not_served"],
+    ["integration_rejected", "gateway_unavailable"],
+    ["invalid_params", "gateway_unavailable"],
+  ] as const) {
+    answer = () => Promise.reject(new WorkerMethodError(code, STATUS_SENTINEL));
+    const unavailable = { state: "unavailable", reason };
+    for (const result of [
+      await port.githubPat(false),
+      await port.slack(),
+      await port.google(),
+    ]) {
+      results.push(result);
+      assert.deepEqual(result, unavailable, code);
+    }
+  }
+  for (const json of [
+    { pat: { configured: true, login: "a".repeat(40) } },
+    { pat: { configured: true, login: "acme", problem: STATUS_SENTINEL } },
+    { connected: true, teamName: STATUS_SENTINEL.repeat(20) },
+  ]) {
+    answer = () => Promise.resolve(encodeClientMessage(json));
+    const result =
+      "pat" in json ? await port.githubPat(true) : await port.slack();
+    results.push(result);
+    assert.deepEqual(result, {
+      state: "unavailable",
+      reason: "gateway_unavailable",
+    });
+  }
+  // A record the vault could not read is a reason, not a connection problem;
+  // invalid and rejected are the connection's.
+  answer = () =>
+    Promise.resolve(
+      encodeClientMessage({ connected: false, problem: "vault_locked" }),
+    );
+  assert.deepEqual(await port.slack(), {
+    state: "unavailable",
+    reason: "vault_locked",
+  });
+  answer = () =>
+    Promise.resolve(
+      encodeClientMessage({ connected: false, problem: "rejected" }),
+    );
+  assert.deepEqual(await port.google(), {
+    state: "problem",
+    problem: "rejected",
+  });
+  // The Settings status built from it carries none of the edge's text.
+  answer = () =>
+    Promise.reject(new WorkerMethodError("vault_locked", STATUS_SENTINEL));
+  updateSlackSettings({ enabled: true });
+  const { testSlackSettings } = await import("./slackSettings.ts");
+  const status = await testSlackSettings();
+  assert.deepEqual(status.gateway, {
+    state: "unavailable",
+    reason: "vault_locked",
+  });
+  results.push(status);
+  for (const text of [...results.map((r) => JSON.stringify(r)), ...logs])
+    assert.ok(!text.includes(STATUS_SENTINEL), text);
+});

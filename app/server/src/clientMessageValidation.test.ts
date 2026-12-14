@@ -343,3 +343,38 @@ test("updateSchedule timings carry exactly their kind's keys", () => {
     "patch.timing.endsOn must be a string",
   );
 });
+
+test("Settings gateway checks take an optional positive safe-integer checkId (Task-1631)", () => {
+  const messages = [
+    { type: "testGithubSettings" },
+    { type: "saveAndTestGithubSettings", patch: {} },
+    { type: "testSlackSettings" },
+    { type: "saveAndTestSlackSettings", patch: {} },
+    { type: "testGoogleSettings" },
+    { type: "saveAndTestGoogleSettings", patch: {} },
+  ];
+  for (const message of messages) {
+    for (const checkId of [undefined, 1, 42, Number.MAX_SAFE_INTEGER])
+      assert.equal(
+        validateClientMessage({
+          ...message,
+          ...(checkId !== undefined ? { checkId } : {}),
+        }).ok,
+        true,
+        `${message.type} ${checkId}`,
+      );
+    for (const checkId of [
+      0,
+      -1,
+      1.5,
+      "1",
+      null,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      const result = validateClientMessage({ ...message, checkId });
+      assert.equal(result.ok, false, `${message.type} ${String(checkId)}`);
+      if (!result.ok)
+        assert.equal(result.reason, "checkId must be a positive integer");
+    }
+  }
+});
