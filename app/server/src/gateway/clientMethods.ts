@@ -49,7 +49,16 @@
  *   inputSchema, effect, actionKey}`, and `twoPhase: true` on a write tool
  *   that runs as `tools.prepare` and `tools.apply` (1.1, Task-1463 P6a), or
  *   `file: {limitParam, defaultBytes, maxBytes}` on a file tool (1.2,
- *   Task-1441 P7a).
+ *   Task-1441 P7a). From 1.13 (Task-1551) the list holds only the tools the
+ *   user's tool exposure policy offers to Pandeck, and to a 1.13 client the
+ *   answer adds `localToolsOff`: the sorted names of the tools Pandeck hosts
+ *   itself (its GitHub writes and `github_get_ref_checks`) that the user
+ *   turned off for Pandeck; Pandeck hides them. An older client gets no
+ *   such key, an older edge sends none.
+ * - A tool turned off for Pandeck is refused by `tools.call`,
+ *   `tools.prepare` and `tools.apply` (any 1.x client) with `{ok: false,
+ *   code: "tool_error", message}` and a fixed text naming the gateway page,
+ *   before any credential read; such an apply says `effects: "none"`.
  * - `tools.call {name, args}` answers the tool's outcome, `{ok: true, text}`
  *   or `{ok: false, code, message}`, with no stream; only a malformed request
  *   fails the call. A `cancel` aborts it. A write tool is refused
@@ -124,8 +133,8 @@
  * GraphQL calls, with the client's user's own GitHub token added on the edge
  * (`githubApi.ts`).
  *
- * - `github.api {method, path, query?, body?, ifNoneMatch?, credential?}`,
- *   exactly these keys and no stream: `method` one of GET, POST, PATCH, PUT
+ * - `github.api {method, path, query?, body?, ifNoneMatch?, credential?,
+ *   tool?}`, exactly these keys and no stream: `method` one of GET, POST, PATCH, PUT
  *   and DELETE; `path` relative to the API root, with no scheme, host,
  *   query or fragment; `query` a flat object of strings; `body` a JSON
  *   value of at most 1 MiB encoded; `ifNoneMatch` a quoted ETag;
@@ -145,6 +154,12 @@
  *   `github_pat_other_user`, `github_identity_unproven` or the vault's
  *   code, with nothing sent. No token record, or the switch off: the user's
  *   connection exactly as without the key.
+ * - `tool` (1.13, Task-1551): the Pandeck-hosted tool the request is for,
+ *   one of `PANDECK_HOSTED_TOOLS`, else `invalid_params`. When the user
+ *   turned that tool off for Pandeck the edge refuses `github_tool_off`
+ *   after the allowlist and before any vault or GitHub call. A request
+ *   without it is served as before; an older client never sends it, so its
+ *   calls are not refused (configuration, not a boundary).
  * - A local refusal is only ever one of `GITHUB_API_FAILURES` with its fixed
  *   text, or `invalid_params`: the edge never makes up a GitHub-shaped status
  *   or body, so `GATEWAY_REFUSAL_MARKER` does not apply.
@@ -233,6 +248,9 @@
  *
  * Gateway → client: `accounts.changed {accounts}`, the full list after any
  * change, and `logins.event {loginId, accountId, event}`, each answered `{}`.
+ * From 1.13 (Task-1551), `tools.changed {}` after the user's tool exposure
+ * policy changed, only to that user's 1.13 connections, answered `{}`: the
+ * client lists the tools again.
  */
 import { createHash } from "node:crypto";
 import type { Payload } from "../workerProtocol/codec.ts";
@@ -252,6 +270,7 @@ import type { LeaseProvider } from "./leases.ts";
 import type { LoginEvent, LoginStart } from "./logins.ts";
 import { isLeaseProvider, isProfileId } from "./profiles.ts";
 import { isOwnerId } from "./state.ts";
+import { isPandeckHostedTool } from "./toolExposure.ts";
 import { INVALID_PARAMS } from "./controlMethods.ts";
 import type {
   ApplyAnswer,
@@ -274,10 +293,10 @@ import type {
  * "pat"`, 1.8 (Task-1607) `forgejo.api`, 1.9 (Task-1610) OpenAI-compatible
  * accounts and `compat.save`, 1.10 (Task-1399) read-only, site-pinned `jira.api`,
  * 1.11 (Task-1609) `keyed.api` for Context7 and Brave Search, 1.12
- * (Task-1608) `tempo.api`.
- * Every 1.x peer still connects.
+ * (Task-1608) `tempo.api`, 1.13 (Task-1551) `tools.changed`, `tools.list`'s
+ * `localToolsOff` and `github.api`'s `tool`. Every 1.x peer still connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.12";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.13";
 export const JIRA_API_MINOR = 10;
 /** The minor that adds `keyed.api` (Task-1609): Pandeck sends it to no older edge. */
 export const KEYED_API_MINOR = 11;
@@ -304,6 +323,19 @@ export const FORGEJO_API_MINOR = 8;
 
 /** The minor that adds OpenAI-compatible accounts (Task-1610). */
 export const COMPAT_ACCOUNTS_MINOR = 9;
+
+/**
+ * The minor that adds `tools.changed`, `localToolsOff` and `github.api`'s
+ * `tool` (Task-1551).
+ */
+export const TOOLS_CHANGED_MINOR = 13;
+
+/** A handshake version as a log may show it: the pattern's, else `unknown`. */
+export function shownClientVersion(version: string | undefined): string {
+  return version !== undefined && CLIENT_VERSION_RE.test(version)
+    ? version
+    : "unknown";
+}
 
 export const GATEWAY_CLIENT_PROTOCOL: ConnectionProtocol = {
   version: GATEWAY_CLIENT_VERSION,
@@ -343,6 +375,8 @@ export const CLIENT_METHODS = {
   /** Gateway → client. */
   accountsChanged: "accounts.changed",
   loginEvent: "logins.event",
+  /** Gateway → client, 1.13 (Task-1551). */
+  toolsChanged: "tools.changed",
 } as const;
 
 /** The client's certificate is unknown or revoked: the connection ends. */
@@ -427,6 +461,8 @@ export const GITHUB_API_FAILURES = {
     "The personal access token on the gateway belongs to another GitHub account than your GitHub connection; replace or remove it on the gateway page.",
   github_identity_unproven:
     "Your GitHub connection on the gateway needs to be connected again before its personal access token can be used; reconnect or remove GitHub on the gateway page.",
+  // 1.13 (Task-1551): a request tagged with a tool the user turned off.
+  github_tool_off: "This tool is turned off for Pandeck on the gateway page.",
 } as const;
 export type GithubApiFailure = keyof typeof GITHUB_API_FAILURES;
 
@@ -896,6 +932,26 @@ export function decodeToolListing(payload: Payload): unknown[] {
   return tools;
 }
 
+/**
+ * A `tools.list` answer's `localToolsOff` (1.13): the Pandeck-hosted tools
+ * the user turned off for Pandeck, sorted and without repeats. An edge
+ * before 1.13 sends none, which is none off; a name this side does not host
+ * is skipped, so a newer edge's list stays readable.
+ */
+export function decodeLocalToolsOff(payload: Payload): string[] {
+  const off = record(payload.json)?.localToolsOff;
+  if (off === undefined) return [];
+  if (!Array.isArray(off)) malformed("tools turned off");
+  return [
+    ...new Set(
+      off.filter(
+        (name): name is string =>
+          typeof name === "string" && isPandeckHostedTool(name),
+      ),
+    ),
+  ].sort();
+}
+
 const TOOL_FAILURE_CODES = new Set<string>([
   "unknown_tool",
   "invalid_params",
@@ -1270,6 +1326,7 @@ const GITHUB_API_KEYS = new Set([
   "body",
   "ifNoneMatch",
   "credential",
+  "tool",
 ]);
 /** Printable ASCII after the root, no query or fragment, never `//`. */
 const GITHUB_API_PATH_RE = /^\/(?!\/)[\x21-\x22\x24-\x3e\x40-\x7e]{0,2047}$/;
@@ -1295,6 +1352,11 @@ export interface GithubApiRequest {
    * GitHub connection.
    */
   credential?: "pat";
+  /**
+   * 1.13 (Task-1551): the Pandeck-hosted tool this request is for, checked
+   * against the user's policy; attribution only, it changes no routing.
+   */
+  tool?: string;
 }
 
 function githubApiQuery(value: unknown): Record<string, string> {
@@ -1325,7 +1387,7 @@ function githubApiQuery(value: unknown): Record<string, string> {
 }
 
 /**
- * `github.api` (1.6; `credential` 1.7): the request's shape only, before the allowlist and
+ * `github.api` (1.6; `credential` 1.7; `tool` 1.13): the request's shape only, before the allowlist and
  * before anything is asked of the vault or GitHub. Exactly the known keys,
  * `method` and `path` required, and no stream; anything else is
  * `invalid_params`.
@@ -1635,6 +1697,12 @@ export function decodeGithubApiRequest(payload: Payload): GithubApiRequest {
     invalid("GitHub API request");
   if (Object.hasOwn(request, "credential") && request.credential !== "pat")
     invalid("GitHub API request");
+  const tool = request.tool;
+  if (
+    Object.hasOwn(request, "tool") &&
+    (typeof tool !== "string" || !isPandeckHostedTool(tool))
+  )
+    invalid("GitHub API request");
   return {
     method: request.method as GithubApiMethod,
     path: request.path,
@@ -1642,6 +1710,7 @@ export function decodeGithubApiRequest(payload: Payload): GithubApiRequest {
     ...(body ? { body } : {}),
     ...(etag !== undefined ? { ifNoneMatch: etag } : {}),
     ...(request.credential === "pat" ? { credential: "pat" as const } : {}),
+    ...(typeof tool === "string" ? { tool } : {}),
   };
 }
 

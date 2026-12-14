@@ -30,6 +30,7 @@ import {
 import {
   currentIntegrationToolGates,
   isPlanModeToolAllowed,
+  type IntegrationGateName,
   type IntegrationToolGates,
 } from "./toolPolicy.ts";
 import type { AuditToolInventory } from "../sessionAudit.ts";
@@ -145,7 +146,7 @@ export interface ToolGroup {
   /** "integration" groups form the assistant integration universe (one-shot allowlists). */
   family: "shared" | "integration";
   /** Integration gate that must be enabled for the group's tools to be active. */
-  gate?: keyof IntegrationToolGates;
+  gate?: IntegrationGateName;
   tools: Array<AgentTool & { sideEffects: ToolSideEffects }>;
 }
 
@@ -1325,7 +1326,8 @@ export function integrationToolsForGates(
       (group) =>
         group.family === "integration" && (!group.gate || gates[group.gate]),
     )
-    .flatMap((group) => group.tools);
+    .flatMap((group) => group.tools)
+    .filter((tool) => !gates.gatewayToolsHidden.includes(tool.name));
 }
 
 /** Integration-family tools passing the CURRENT gates. */
@@ -1370,11 +1372,13 @@ export function integrationGatedToolNames(
   tools: AgentTool[],
   otherwiseActive: ReadonlySet<string>,
 ): ReadonlySet<string> {
-  const gatedOff = new Set(
-    toolGroupsFor(agentType)
+  const gatedOff = new Set([
+    ...toolGroupsFor(agentType)
       .filter((group) => group.gate && !gates[group.gate])
       .flatMap((group) => group.tools.map((tool) => tool.name)),
-  );
+    // Client mode: gateway tools the latest listing hides (Task-1551).
+    ...gates.gatewayToolsHidden,
+  ]);
   return new Set(
     tools
       .filter(

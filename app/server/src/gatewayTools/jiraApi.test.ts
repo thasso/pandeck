@@ -6,7 +6,10 @@ const request: JiraApiRequest = {
   method: "GET",
   path: "/rest/api/3/myself",
 };
-function caller(site = request.site, oauth = false): ToolCaller {
+function caller(
+  site = request.site,
+  oauth = false,
+): Omit<ToolCaller, "exposed"> {
   return {
     clientId: "client",
     credential: vi.fn(async () => ({

@@ -95,6 +95,7 @@ function client(options: { credential?: string; signal?: AbortSignal } = {}): {
   return {
     caller: {
       clientId: "client-1",
+      exposed: () => true,
       credential: () => {
         reads += 1;
         return Promise.resolve({ ok: true as const, credential });
@@ -181,7 +182,7 @@ async function referenceJiraItems(
 
 describe("the listing and a client's tools.call", () => {
   test("exactly the three write tools are listed twoPhase", () => {
-    const listed = host().host.list();
+    const listed = host().host.list(() => true);
     expect(
       listed
         .filter((tool) => tool.twoPhase)
@@ -221,7 +222,7 @@ describe("the listing and a client's tools.call", () => {
 
   test("callForClient runs a read tool as call does", async () => {
     const { host: real } = host();
-    const read = real.list().find((tool) => tool.effect === "read")!;
+    const read = real.list(() => true).find((tool) => tool.effect === "read")!;
     const { caller } = client();
     expect(await real.callForClient(read.name, { nope: 1 }, caller)).toEqual(
       await real.call(read.name, { nope: 1 }, caller),

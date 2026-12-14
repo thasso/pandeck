@@ -20,6 +20,7 @@ import {
   githubGatewayConfigIfCovering,
   githubGatewayCoverage,
   githubGatewayPatConfig,
+  githubToolConfig,
   installRemoteGithub,
   type RemoteGithubHandle,
   type RemoteGithubLimits,
@@ -754,3 +755,65 @@ test.each([
     expect(githubGatewayPatConfig() === null).toBe(code === "pat_unsupported");
   },
 );
+
+test("a tool-tagged config names its tool on every request, retries included, and keeps its login, route and principal (Task-1551 V5)", async () => {
+  let busy = 1;
+  const handler = github();
+  const { calls } = install((request, signal) =>
+    request.path === "/repos/acme/web/issues/1" && busy-- > 0
+      ? refused("github_busy")
+      : handler(request, signal),
+  );
+  // An edge of 1.7 or later, so the personal access token config exists.
+  handle!.connected(true);
+  await vi.waitFor(() => expect(reads(calls)).toBeGreaterThan(0));
+  await idle();
+  const user = coveredConfig();
+  const pat = githubGatewayPatConfig()!;
+  const taggedUser = githubToolConfig(user, "github_mutate_issue");
+  const taggedPat = githubToolConfig(pat, "github_delete_branch");
+  expect(taggedUser.credential).toBeUndefined();
+  expect(taggedPat.credential).toBe("pat");
+
+  calls.length = 0;
+  await githubRequest(taggedUser, "GET", "/repos/acme/web/issues/1");
+  await githubRequest(taggedPat, "GET", "/repos/gamma/web/issues/2");
+  // The busy answer's retry is the same tagged request.
+  expect(calls.map((c) => [c.path, c.tool, c.credential])).toEqual([
+    ["/repos/acme/web/issues/1", "github_mutate_issue", undefined],
+    ["/repos/acme/web/issues/1", "github_mutate_issue", undefined],
+    ["/repos/gamma/web/issues/2", "github_delete_branch", "pat"],
+  ]);
+  // Same login, same principal, so the same ETag cache and rate entries.
+  expect(taggedUser.gateway.login).toBe(user.gateway.login);
+  expect(githubPrincipal(taggedUser)).toBe(githubPrincipal(user));
+  expect(githubPrincipal(taggedPat)).toBe(githubPrincipal(pat));
+  expect(githubPrincipal(taggedPat)).not.toBe(githubPrincipal(taggedUser));
+  // The untagged config is untouched.
+  calls.length = 0;
+  await githubRequest(user, "GET", "/repos/acme/web/issues/1");
+  expect(calls[0]?.tool).toBeUndefined();
+  // A token config is returned as it is.
+  const token = { token: "ghp_fake", apiBaseUrl: "https://api.github.com" };
+  expect(githubToolConfig(token, "github_mutate_issue")).toBe(token);
+});
+
+test("github_tool_off answers the gateway page's text and clears nothing (Task-1551 V5)", async () => {
+  const handler = github();
+  const { calls } = install((request, signal) =>
+    request.tool === "github_mutate_issue"
+      ? refused("github_tool_off")
+      : handler(request, signal),
+  );
+  await connectAndRead(calls);
+  const tagged = githubToolConfig(coveredConfig(), "github_mutate_issue");
+  calls.length = 0;
+  await expect(
+    githubRequest(tagged, "POST", "/repos/acme/web/issues/1/labels", {
+      body: { labels: ["x"] },
+    }),
+  ).rejects.toThrow("This tool is turned off for Pandeck on the gateway page.");
+  // Refused once: no retry, and the coverage stays.
+  expect(calls).toHaveLength(1);
+  expect(githubGatewayCoverage()).toEqual(FULL);
+});

@@ -970,6 +970,7 @@ async function observeGatewayApply(
       host,
       () => ({
         clientId: "oracle-client",
+        exposed: () => true,
         credential: () => Promise.resolve({ ok: true as const, credential }),
       }),
       linkDecoders,
@@ -977,7 +978,7 @@ async function observeGatewayApply(
   );
   await updateJiraSettings({ enabled: true });
   try {
-    applyListing(acceptRemoteTools(host.list()));
+    applyListing(acceptRemoteTools(host.list(() => true)));
     const tool = remoteToolsFor("jira").find(
       (candidate) => candidate.name === "jira_mutate_issue",
     )!;

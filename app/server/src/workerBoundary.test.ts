@@ -625,6 +625,8 @@ const GATEWAY_EDGE = [
   // The user's pasted Slack user token: shape, record and `auth.test`
   // (Task-1620); never the vault's Slack client.
   "slackToken",
+  // Each user's tool exposure policy (Task-1551): data only, no tool code.
+  "toolExposure",
   "upstreams",
   // The user-scoped account and login operations both renderers call.
   "userOperations",

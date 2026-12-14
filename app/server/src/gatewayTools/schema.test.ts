@@ -127,6 +127,7 @@ test("a number beyond float range in raw JSON is refused before any fetch", asyn
   vi.stubGlobal("fetch", fetch);
   const caller: ToolCaller = {
     clientId: "client-1",
+    exposed: () => true,
     credential: () =>
       Promise.resolve({
         ok: true,
@@ -1061,6 +1062,7 @@ test("an unknown item key on confluence_mutate_page is invalid_params before any
   vi.stubGlobal("fetch", fetch);
   const caller: ToolCaller = {
     clientId: "client-1",
+    exposed: () => true,
     credential: () =>
       Promise.resolve({
         ok: true,

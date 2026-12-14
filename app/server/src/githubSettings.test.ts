@@ -240,8 +240,8 @@ const MISSING =
 
 /** Each route for a covered and an uncovered repository. */
 const writeRoutes = () => [
-  via(githubWriteConfigFor("acme", "web")),
-  via(githubWriteConfigFor("gamma", "web")),
+  via(githubWriteConfigFor("acme", "web", "github_mutate_issue")),
+  via(githubWriteConfigFor("gamma", "web", "github_mutate_issue")),
 ];
 
 /**
@@ -255,7 +255,7 @@ async function sendThroughBoth(): Promise<GithubGatewayRequest[]> {
     ["gamma", "web"],
   ] as const)
     await githubRequest(
-      githubWriteConfigFor(owner, repo),
+      githubWriteConfigFor(owner, repo, "github_mutate_issue"),
       "GET",
       `/repos/${owner}/${repo}`,
     );
@@ -275,9 +275,13 @@ test("V1 server mode: the Settings token for every repository", () => {
 
 test("V1 server mode: disabled and missing-token texts, unchanged", () => {
   updateGithubSettings({ clearToken: true });
-  expect(() => githubWriteConfigFor("acme", "web")).toThrow(MISSING);
+  expect(() =>
+    githubWriteConfigFor("acme", "web", "github_mutate_issue"),
+  ).toThrow(MISSING);
   updateGithubSettings({ enabled: false, token: SENTINEL });
-  expect(() => githubWriteConfigFor("acme", "web")).toThrow(DISABLED);
+  expect(() =>
+    githubWriteConfigFor("acme", "web", "github_mutate_issue"),
+  ).toThrow(DISABLED);
 });
 
 test("V1 before the first connect: the gateway PAT route for covered and uncovered, never the local token, zero direct fetches", async () => {
@@ -296,7 +300,7 @@ test("V1 before the first connect: the gateway PAT route for covered and uncover
     expect(writeRoutes()).toEqual(["gateway-pat", "gateway-pat"]);
     await expect(
       githubRequest(
-        githubWriteConfigFor("acme", "web"),
+        githubWriteConfigFor("acme", "web", "github_mutate_issue"),
         "GET",
         "/repos/acme/web",
       ),
@@ -341,7 +345,7 @@ test("V1 1.7 edge, link lost: the last routes stay, a send on either fails gatew
     ] as const)
       await expect(
         githubRequest(
-          githubWriteConfigFor(owner, repo),
+          githubWriteConfigFor(owner, repo, "github_mutate_issue"),
           "GET",
           `/repos/${owner}/${repo}`,
         ),
@@ -394,8 +398,12 @@ test("V1 client mode with Settings → GitHub off: the disabled text, nothing se
   await clientMode("1.7");
   updateGithubSettings({ enabled: false, token: SENTINEL });
   sent = [];
-  expect(() => githubWriteConfigFor("acme", "web")).toThrow(DISABLED);
-  expect(() => githubWriteConfigFor("gamma", "web")).toThrow(DISABLED);
+  expect(() =>
+    githubWriteConfigFor("acme", "web", "github_mutate_issue"),
+  ).toThrow(DISABLED);
+  expect(() =>
+    githubWriteConfigFor("gamma", "web", "github_mutate_issue"),
+  ).toThrow(DISABLED);
   expect(sent).toEqual([]);
 });
 
@@ -403,4 +411,26 @@ test("V1 client mode without a local token: every route still resolves through t
   updateGithubSettings({ clearToken: true });
   await clientMode("1.7");
   expect(writeRoutes()).toEqual(["gateway", "gateway-pat"]);
+});
+
+test("Task-1551 V5: a write config names its tool on both gateway routes; server mode's token config is unchanged", async () => {
+  updateGithubSettings({ token: SENTINEL });
+  expect(via(githubWriteConfigFor("acme", "web", "github_delete_branch"))).toBe(
+    SENTINEL,
+  );
+  await clientMode("1.7");
+  sent = [];
+  for (const [owner, repo] of [
+    ["acme", "web"],
+    ["gamma", "web"],
+  ] as const)
+    await githubRequest(
+      githubWriteConfigFor(owner, repo, "github_delete_branch"),
+      "GET",
+      `/repos/${owner}/${repo}`,
+    );
+  expect(sent.map((r) => [r.path, r.credential, r.tool])).toEqual([
+    ["/repos/acme/web", undefined, "github_delete_branch"],
+    ["/repos/gamma/web", "pat", "github_delete_branch"],
+  ]);
 });

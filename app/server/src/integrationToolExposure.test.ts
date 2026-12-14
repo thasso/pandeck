@@ -47,6 +47,7 @@ const ALL_OFF = {
   forgejo: false,
   browserRawMcp: false,
   knowledgeBase: false,
+  gatewayToolsHidden: [],
 } as const;
 
 describe("integration tool exposure", () => {

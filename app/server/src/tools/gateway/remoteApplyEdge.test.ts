@@ -105,6 +105,7 @@ async function propose(
     host,
     () => ({
       clientId: "client-1",
+      exposed: () => true,
       credential: () =>
         Promise.resolve({
           ok: true as const,
@@ -126,7 +127,7 @@ async function propose(
   try {
     if (product === "jira") await updateJiraSettings({ enabled: true });
     else updateConfluenceSettings({ enabled: true });
-    applyListing(acceptRemoteTools(host.list()));
+    applyListing(acceptRemoteTools(host.list(() => true)));
     const tool = remoteToolsFor(product).find((candidate) =>
       candidate.name.includes("mutate"),
     )!;

@@ -326,6 +326,7 @@ test("the edge's busy text while another client holds its file permit; the local
     { id: "hold" },
     {
       clientId: "client-other",
+      exposed: () => true,
       credential: () =>
         Promise.resolve({
           ok: true as const,

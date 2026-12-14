@@ -18,7 +18,7 @@ import { getSlackRuntimeSettings } from "../slackSettings.ts";
 import { getTempoSettings } from "../tempoSettings.ts";
 import { getBrowserToolSettings } from "../browserSettings.ts";
 import { knowledgeBaseEnabled } from "../knowledgeBaseSettings.ts";
-import { remoteToolGate } from "../remoteTools.ts";
+import { remoteHiddenToolNames, remoteToolGate } from "../remoteTools.ts";
 
 /** Integration gates (Settings-driven) that switch optional tool groups. */
 export interface IntegrationToolGates {
@@ -45,6 +45,36 @@ export interface IntegrationToolGates {
   browserRawMcp: boolean;
   /** The Knowledge Base is turned on (`AppSettings.knowledgeBase`). */
   knowledgeBase: boolean;
+  /**
+   * Client mode (Task-1551): gateway tool names hidden whatever their group's
+   * gate, sorted (`remoteHiddenToolNames`): one the gateway's latest listing
+   * no longer offers, and a Pandeck-hosted one turned off for Pandeck. Data
+   * in the snapshot, so pi applies it without reading remote state.
+   */
+  gatewayToolsHidden: readonly string[];
+}
+
+/** The gates a catalog group can name: every boolean one. */
+export type IntegrationGateName = Exclude<
+  keyof IntegrationToolGates,
+  "gatewayToolsHidden"
+>;
+
+/** Whether two snapshots gate the same: equal flags, equal hidden names. */
+export function sameIntegrationGates(
+  a: IntegrationToolGates,
+  b: IntegrationToolGates,
+): boolean {
+  return (Object.keys(b) as Array<keyof IntegrationToolGates>).every((gate) => {
+    const left = a[gate];
+    const right = b[gate];
+    if (Array.isArray(left) && Array.isArray(right))
+      return (
+        left.length === right.length &&
+        left.every((name, index) => name === right[index])
+      );
+    return left === right;
+  });
 }
 
 /** Current values of every integration gate (reads Settings). */
@@ -65,6 +95,7 @@ export function currentIntegrationToolGates(): IntegrationToolGates {
     forgejo: isForgejoConfigured(),
     browserRawMcp: getBrowserToolSettings().rawMcpEnabled,
     knowledgeBase: knowledgeBaseEnabled(),
+    gatewayToolsHidden: remoteHiddenToolNames(),
   };
 }
 

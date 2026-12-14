@@ -61,7 +61,7 @@ export function createJiraApi(
   const slots = new Map<string, number>();
   return async (
     request: JiraApiRequest,
-    caller: ToolCaller,
+    caller: Omit<ToolCaller, "exposed">,
   ): Promise<JiraApiAnswer> => {
     const id = route(request);
     if (!id) return { ok: false, code: "jira_not_allowed" };

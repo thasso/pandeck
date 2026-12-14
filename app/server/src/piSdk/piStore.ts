@@ -20,6 +20,7 @@ import { existsSync } from "node:fs";
 import { CWD } from "../config.ts";
 import {
   planModeToolUnavailableMessage,
+  type AgentTool,
   type ToolSession,
 } from "../mcp/tool.ts";
 import { AGENT_TYPES } from "../agentTypes.ts";
@@ -27,8 +28,11 @@ import { piAppToolBinding } from "./agentToolAdapter.ts";
 import {
   currentIntegrationToolGates,
   isPlanModeToolAllowed,
+  sameIntegrationGates,
   type IntegrationToolGates,
 } from "../tools/toolPolicy.ts";
+import { remoteHiddenToolNames } from "../remoteTools.ts";
+import { noLongerOffered } from "../tools/gateway/remoteReadRules.ts";
 import { subscribeIntegrationToolChanges } from "../integrationToolChanges.ts";
 import { registerSessionToolExposure } from "../tools/sessionToolExposure.ts";
 import type { LiveListInfo } from "../sessions.ts";
@@ -141,13 +145,22 @@ function unboundPiProfileId(): string {
 const ENTERPRISE_REQUIRED =
   "This session requires an enterprise account. Select an account marked as enterprise.";
 
-function sameIntegrationGates(
-  a: IntegrationToolGates,
-  b: IntegrationToolGates,
-): boolean {
-  return (Object.keys(b) as Array<keyof IntegrationToolGates>).every(
-    (gate) => a[gate] === b[gate],
-  );
+/**
+ * Why the server refuses a pi session's app-tool call now, checked before the
+ * tool runs: Plan mode first, with its own text; then a gateway tool Pandeck
+ * hides now (Task-1551: dropped from the gateway's listing or turned off for
+ * Pandeck), with the gateway's "no longer offers" text. pi keeps every tool it
+ * registered at open, so this, not its active set, refuses a stale call.
+ */
+export function piAppToolUnavailableReason(
+  mode: SessionMode,
+  tool: AgentTool,
+): string | undefined {
+  if (mode === "plan" && !isPlanModeToolAllowed(tool))
+    return planModeToolUnavailableMessage(tool.name);
+  if (remoteHiddenToolNames().includes(tool.name))
+    return noLongerOffered(tool.name);
+  return undefined;
 }
 
 /**
@@ -1065,10 +1078,10 @@ class PiSessionStore {
         {
           session: () => piToolSessionFromHandle(kind, id, engine, cwd),
           unavailableReason: (tool) =>
-            (this.sessionModes.get(id) ?? "build") === "plan" &&
-            !isPlanModeToolAllowed(tool)
-              ? planModeToolUnavailableMessage(tool.name)
-              : undefined,
+            piAppToolUnavailableReason(
+              this.sessionModes.get(id) ?? "build",
+              tool,
+            ),
           onExecute: (name) => engine.markToolUsed(name),
         },
       ),

@@ -58,6 +58,7 @@ test("a caller gone during item 1 lets item 1 finish, never starts item 2, and t
     host,
     () => ({
       clientId: "client-1",
+      exposed: () => true,
       credential: () => Promise.resolve({ ok: true as const, credential }),
       signal: gone.signal,
     }),
@@ -74,7 +75,7 @@ test("a caller gone during item 1 lets item 1 finish, never starts item 2, and t
   });
   try {
     await updateJiraSettings({ enabled: true });
-    applyListing(acceptRemoteTools(host.list()));
+    applyListing(acceptRemoteTools(host.list(() => true)));
     const tool = remoteToolsFor("jira").find(
       (candidate) => candidate.name === "jira_mutate_issue",
     )!;

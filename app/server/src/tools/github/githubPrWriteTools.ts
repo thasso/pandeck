@@ -124,7 +124,7 @@ export const githubCreatePullRequestTool =
     },
     async execute(params, ctx) {
       const { owner, repo } = resolveRepo(params.repo);
-      githubWriteConfigFor(owner, repo);
+      githubWriteConfigFor(owner, repo, "github_create_pull_request");
       const title = params.title.trim();
       const head = params.head.trim();
       const base = params.base.trim();
@@ -190,7 +190,11 @@ export const githubEditPullRequestTool = defineAgentTool<EditPullRequestParams>(
     },
     async execute(params, ctx) {
       const { owner, repo } = resolveRepo(params.repo);
-      const config = githubWriteConfigFor(owner, repo);
+      const config = githubWriteConfigFor(
+        owner,
+        repo,
+        "github_edit_pull_request",
+      );
       if (!Number.isInteger(params.number) || params.number < 1)
         throw new Error("number must be a valid pull-request number.");
       const edit = pullRequestEdit(params);
@@ -254,7 +258,7 @@ export const githubReadyPullRequestTool =
     },
     async execute(params, ctx) {
       const { owner, repo } = resolveRepo(params.repo);
-      githubWriteConfigFor(owner, repo);
+      githubWriteConfigFor(owner, repo, "github_ready_pull_request");
       if (!Number.isInteger(params.number) || params.number < 1)
         throw new Error("number must be a valid pull-request number.");
       const body: GithubPullRequestApprovalBody = {
@@ -339,7 +343,7 @@ export const githubReviewPullRequestTool =
     },
     async execute(params, ctx) {
       const { owner, repo } = resolveRepo(params.repo);
-      githubWriteConfigFor(owner, repo);
+      githubWriteConfigFor(owner, repo, "github_review_pull_request");
       if (!Number.isFinite(params.number) || params.number < 1)
         throw new Error("number must be a valid pull-request number.");
       const pullNumber = Math.trunc(params.number);
@@ -407,7 +411,7 @@ export const githubCommentPullRequestTool =
     },
     async execute(params, ctx) {
       const { owner, repo } = resolveRepo(params.repo);
-      githubWriteConfigFor(owner, repo);
+      githubWriteConfigFor(owner, repo, "github_comment_pull_request");
       if (!Number.isFinite(params.number) || params.number < 1)
         throw new Error("number must be a valid pull-request number.");
       const pullNumber = Math.trunc(params.number);
@@ -479,7 +483,7 @@ export const githubResolveReviewThreadTool =
     },
     async execute(params, ctx) {
       const { owner, repo } = resolveRepo(params.repo);
-      githubWriteConfigFor(owner, repo);
+      githubWriteConfigFor(owner, repo, "github_resolve_review_thread");
       if (!Number.isSafeInteger(params.number) || params.number < 1)
         throw new Error("number must be a valid pull-request number.");
       if (typeof params.threadId !== "string" || !params.threadId.trim())
@@ -654,7 +658,11 @@ export const githubAssignPullRequestTool =
     },
     async execute(params, ctx) {
       const { owner, repo } = resolveRepo(params.repo);
-      const config = githubWriteConfigFor(owner, repo);
+      const config = githubWriteConfigFor(
+        owner,
+        repo,
+        "github_assign_pull_request",
+      );
       if (!Number.isFinite(params.number) || params.number < 1)
         throw new Error("number must be a valid pull-request number.");
       const pullNumber = Math.trunc(params.number);
@@ -753,7 +761,7 @@ export const githubClosePullRequestTool =
       const provider = hostingProviderFor(
         { service: "github", owner, repo },
         ctx.signal,
-        githubWriteConfigFor(owner, repo),
+        githubWriteConfigFor(owner, repo, "github_close_pull_request"),
       );
       const fields = await pullRequestCloseProposal(provider, params);
       const body: GithubPullRequestApprovalBody = {
@@ -807,12 +815,27 @@ registerApprovalExecutor("githubPullRequest", {
   },
 });
 
+/** The tool behind each approved pull-request operation (Task-1551 tag). */
+const PR_OPERATION_TOOLS: Record<
+  GithubPullRequestApprovalBody["operation"],
+  string
+> = {
+  create: "github_create_pull_request",
+  edit: "github_edit_pull_request",
+  ready: "github_ready_pull_request",
+  review: "github_review_pull_request",
+  comment: "github_comment_pull_request",
+  resolveThread: "github_resolve_review_thread",
+  assign: "github_assign_pull_request",
+  close: "github_close_pull_request",
+};
+
 async function executeApprovedWrite(b: GithubPullRequestApprovalBody) {
   const [owner, repoName] = b.repo.split("/");
   const provider = hostingProviderFor(
     { service: "github", owner: owner!, repo: repoName! },
     undefined,
-    githubWriteConfigFor(owner!, repoName!),
+    githubWriteConfigFor(owner!, repoName!, PR_OPERATION_TOOLS[b.operation]),
   );
 
   if (b.operation === "create") {

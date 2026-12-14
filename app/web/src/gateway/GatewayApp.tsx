@@ -15,6 +15,7 @@ import {
   type GatewayUiMe,
   type GatewayUiSigninCode,
   type GatewayUiSlackConnectCode,
+  type GatewayUiToolSet,
 } from "@assistant/shared/gatewayUi";
 import { useFetchState } from "../hooks/useFetchState.ts";
 import {
@@ -42,6 +43,7 @@ import {
   fetchGoogle,
   fetchRequests,
   fetchSlack,
+  fetchTools,
   lookupEnrollment,
   mintMcpToken,
   removeAccount,
@@ -51,6 +53,7 @@ import {
   setAtlassian,
   setForgejo,
   setGithubPat,
+  setTool,
   startAtlassianConnect,
   startGithubConnect,
   startGoogleConnect,
@@ -275,6 +278,18 @@ export function GatewayApp({
     signedIn ? "clients" : null,
     fetchClients,
   );
+  const { state: tools, reload: reloadTools } = useFetchState(
+    signedIn ? "tools" : null,
+    fetchTools,
+  );
+  /** A switch change, then the list again, whether or not it was saved. */
+  const toolsProps = useMemo(
+    () => ({
+      tools,
+      set: (request: GatewayUiToolSet) => setTool(request).finally(reloadTools),
+    }),
+    [tools, reloadTools],
+  );
   const login = useGatewayLogin(reloadAccounts);
   const saveAtlassian = useCallback(
     async (request: GatewayUiAtlassianSetRequest) => {
@@ -488,6 +503,7 @@ export function GatewayApp({
         apiKeys={apiKeyProps}
         clients={clientsProps}
         requests={{ fetchRequests }}
+        tools={toolsProps}
       />
       {page.kind === "signedIn" && enrollCode ? (
         <GatewayEnrollApproval
