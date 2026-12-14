@@ -132,14 +132,34 @@ export class GithubHttpError extends Error {
  * client's own, as before, and carries GitHub's error texts; callers that
  * must not pass them on key their answer by the class only.
  */
+const MAX_GRAPHQL_REASON_COUNT = 32;
+const MAX_GRAPHQL_REASON_CHARS = 16 * 1024;
+
+function boundedGraphqlReasons(reasons: readonly string[]): string[] {
+  const bounded: string[] = [];
+  let chars = 0;
+  for (const reason of reasons) {
+    if (!reason) continue;
+    if (bounded.length >= MAX_GRAPHQL_REASON_COUNT) break;
+    const remaining = MAX_GRAPHQL_REASON_CHARS - chars;
+    if (remaining <= 0) break;
+    const retained = reason.slice(0, remaining);
+    bounded.push(retained);
+    chars += retained.length;
+  }
+  return bounded;
+}
+
 export class GithubGraphqlError extends Error {
-  /** Untrusted upstream strings, separate from the legacy diagnostic message. */
+  /** Bounded untrusted upstream strings, separate from the legacy diagnostic message. */
   declare readonly reasons: readonly string[];
 
   constructor(message: string, reasons: readonly string[] = []) {
     super(message);
     this.name = "GithubGraphqlError";
-    Object.defineProperty(this, "reasons", { value: reasons });
+    Object.defineProperty(this, "reasons", {
+      value: boundedGraphqlReasons(reasons),
+    });
   }
 }
 

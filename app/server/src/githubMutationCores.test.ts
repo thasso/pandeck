@@ -174,6 +174,68 @@ test("branch apply marks a GraphQL write rejection before joining its described 
   expect(describeError).toHaveBeenCalledOnce();
 });
 
+test("branch apply bounds GraphQL reasons metadata without changing the diagnostic", async () => {
+  const messages = Array.from(
+    { length: 100 },
+    (_, index) => `${index}: ${"x".repeat(1_000)}`,
+  );
+  answer(
+    json({ default_branch: "main", node_id: "R_app" }),
+    json({ commit: { sha: "a".repeat(40) } }),
+    json({ errors: messages.map((message) => ({ message })) }),
+  );
+  const describeError = vi.fn((error: unknown) => {
+    expect(error).toBeInstanceOf(GithubWriteGraphqlError);
+    expect(error).toHaveProperty("reasons");
+    const reasons = (error as GithubGraphqlError).reasons;
+    expect(reasons.length).toBeLessThanOrEqual(32);
+    expect(
+      reasons.reduce((total, reason) => total + reason.length, 0),
+    ).toBeLessThanOrEqual(16 * 1024);
+    expect(Object.keys(error as object)).not.toContain("reasons");
+    expect(error).toHaveProperty(
+      "message",
+      `GitHub GraphQL query failed: ${messages.join("; ")}`,
+    );
+    return "Ref changed.";
+  });
+  const result = applyBranchDelete(
+    config,
+    "acme/app",
+    [{ branch: "topic", headSha: "a".repeat(40) }],
+    { describeError },
+  );
+  await expect(result).rejects.toBeInstanceOf(GithubBranchDeleteAllFailed);
+  expect(describeError).toHaveBeenCalledOnce();
+});
+
+test("branch apply truncates an oversized GraphQL reason in metadata", async () => {
+  const message = "x".repeat(20 * 1024);
+  answer(
+    json({ default_branch: "main", node_id: "R_app" }),
+    json({ commit: { sha: "a".repeat(40) } }),
+    json({ errors: [{ message }] }),
+  );
+  const describeError = vi.fn((error: unknown) => {
+    expect(error).toBeInstanceOf(GithubWriteGraphqlError);
+    const reasons = (error as GithubGraphqlError).reasons;
+    expect(reasons).toEqual([message.slice(0, 16 * 1024)]);
+    expect(error).toHaveProperty(
+      "message",
+      `GitHub GraphQL query failed: ${message}`,
+    );
+    return "Ref changed.";
+  });
+  const result = applyBranchDelete(
+    config,
+    "acme/app",
+    [{ branch: "topic", headSha: "a".repeat(40) }],
+    { describeError },
+  );
+  await expect(result).rejects.toBeInstanceOf(GithubBranchDeleteAllFailed);
+  expect(describeError).toHaveBeenCalledOnce();
+});
+
 test("branch apply cutoff marks the remaining rows without reading or writing them", async () => {
   const calls = answer(
     json({ default_branch: "main", node_id: "R_app" }),
