@@ -723,6 +723,7 @@ export function CredentialProfileCard({
   onConnect,
   onClearLogin,
   loginClearError,
+  metadataError,
   onRename,
   onDelete,
   onOpenSection,
@@ -742,6 +743,8 @@ export function CredentialProfileCard({
   onClearLogin?: () => void;
   /** Why the last Clear failed. */
   loginClearError?: string | undefined;
+  /** Why the last rename or toggle failed, even if a re-read found new metadata. */
+  metadataError?: string | undefined;
   onRename?: () => void;
   onDelete?: () => void;
   /** Navigate to the settings section owning a pinned slot. */
@@ -893,6 +896,9 @@ export function CredentialProfileCard({
       ) : null}
       {loginClearError ? (
         <ErrorNote className="mt-2" message={loginClearError} />
+      ) : null}
+      {metadataError ? (
+        <ErrorNote className="mt-2" message={metadataError} />
       ) : null}
       <CredentialProfileUsageBlock
         profile={profile}
@@ -1168,23 +1174,49 @@ function CredentialProfilesSection({
   // Login accounts: those clearing an unfinished login, and why a Clear failed.
   const [clearing, setClearing] = useState<ReadonlySet<string>>(new Set());
   const [clearErrors, setClearErrors] = useState<Record<string, string>>({});
+  const [metadataErrors, setMetadataErrors] = useState<Record<string, string>>(
+    {},
+  );
+  const profileReads = useRef({ generation: 0 });
   const refresh = async () => {
+    const reads = profileReads.current;
+    const read = ++reads.generation;
     try {
-      setProfiles(await fetchCredentialProfiles({ includeUsage: true }));
+      const listed = await fetchCredentialProfiles({ includeUsage: true });
+      if (read !== reads.generation) return;
+      setProfiles(listed);
       window.dispatchEvent(new Event("credentialProfilesChanged"));
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (read === reads.generation)
+        setError(err instanceof Error ? err.message : String(err));
     }
   };
+  const editMetadata = async (id: string, write: () => Promise<unknown>) => {
+    setMetadataErrors(({ [id]: _, ...rest }) => rest);
+    try {
+      await write();
+    } catch (err) {
+      setMetadataErrors((all) => ({
+        ...all,
+        [id]: err instanceof Error ? err.message : String(err),
+      }));
+    }
+    // A nonconfirmed write can still change the gateway's registry. Re-read
+    // after either outcome, but keep the write's error on its account card.
+    await refresh();
+  };
   useEffect(() => {
+    const reads = profileReads.current;
     void refresh();
-    // Re-read safe account summaries when runtime health changes while Settings
-    // is already open. The socket state still belongs only to useAssistant.
-    const healthChanged = () => void refresh();
-    window.addEventListener("accountHealthChanged", healthChanged);
-    return () =>
-      window.removeEventListener("accountHealthChanged", healthChanged);
+    // useAssistant relays the server's card invalidation. Do not listen to
+    // credentialProfilesChanged here: refresh itself sends that to pickers.
+    const accountCardsChanged = () => void refresh();
+    window.addEventListener("accountHealthChanged", accountCardsChanged);
+    return () => {
+      reads.generation++;
+      window.removeEventListener("accountHealthChanged", accountCardsChanged);
+    };
   }, []);
   const providerProfiles = credentialProfilesForProvider(profiles, provider);
   useEffect(() => {
@@ -1312,9 +1344,8 @@ function CredentialProfilesSection({
                     }),
                   );
               };
-              // Each asks first, then writes. The ask settles rather than
-              // rejecting and every write ends in `.catch(fail)`, so the card's
-              // `() => void` slots take them through a `void` call.
+              // The dialogs settle before the write, and editMetadata
+              // handles both the write and refresh outcomes.
               const toggle = async () => {
                 // Enabling is always safe; disabling reroutes work, so it is
                 // confirmed with exactly what moves and what keeps running.
@@ -1333,9 +1364,9 @@ function CredentialProfilesSection({
                   });
                   if (!confirmed) return;
                 }
-                void setCredentialProfileEnabled(profile.id, !profile.enabled)
-                  .then(refresh)
-                  .catch(fail);
+                await editMetadata(profile.id, () =>
+                  setCredentialProfileEnabled(profile.id, !profile.enabled),
+                );
               };
               const rename = async () => {
                 const next = await dialogs.promptText({
@@ -1344,9 +1375,9 @@ function CredentialProfilesSection({
                   defaultValue: profile.name,
                 });
                 if (next)
-                  void renameCredentialProfile(profile.id, next)
-                    .then(refresh)
-                    .catch(fail);
+                  await editMetadata(profile.id, () =>
+                    renameCredentialProfile(profile.id, next),
+                  );
               };
               const remove = async () => {
                 const pinned = profile.usage?.pinnedSlots ?? [];
@@ -1389,6 +1420,7 @@ function CredentialProfilesSection({
                   onOpenSection={onOpenSection}
                   onClearLogin={clearLogin}
                   loginClearError={clearErrors[profile.id]}
+                  metadataError={metadataErrors[profile.id]}
                   onConnect={() => {
                     if (endpoints) test();
                     else setLoginProfile(profile);

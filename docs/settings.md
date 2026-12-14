@@ -658,11 +658,13 @@ shows "The credential gateway didn't confirm this change, so Settings may be out
 of date. Check the account before trying again." If the gateway reports that the
 account is missing, Settings shows "Credential profile not found." A confirmed
 metadata `PATCH` returns the mirrored `profile`, or `profile: null` if there is
-no summary available. Enterprise and Priority are still not editable in client
-mode. A gateway that predates compatible accounts can't create or save them.
-Those actions answer "the gateway does not support OpenAI-compatible accounts
-yet; update it". The gateway replaces the key with `[redacted]` in error answers
-and withholds an error body it cannot check ("`/compat` error answers" there).
+no summary available. Open Settings re-reads on a mirrored rename or toggle
+without dismissing the update's error. Enterprise and Priority are still not
+editable in client mode. A gateway that predates compatible accounts can't
+create or save them. Those actions answer "the gateway does not support
+OpenAI-compatible accounts yet; update it". The gateway replaces the key with
+`[redacted]` in error answers and withholds an error body it cannot check
+("`/compat` error answers" there).
 
 When the server sees an edit, a discovery result or a rename, it updates the
 account's pi runtime, including one a running session or one-shot already holds.

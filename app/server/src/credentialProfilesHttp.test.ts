@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { once } from "node:events";
 import { test, vi } from "vitest";
+import WebSocket from "ws";
 import type { CredentialProfileSummary } from "@assistant/shared";
 import {
   CLIENT_METHODS,
@@ -312,6 +313,7 @@ test.each(["gateway-client/1.16", "gateway-client/1.15"])(
       void peer.ended.then(() => peers.delete(peer));
     });
     let child: ChildProcess | undefined;
+    let browser: WebSocket | undefined;
     try {
       relay.listen(socketPath);
       await once(relay, "listening");
@@ -401,6 +403,30 @@ test.each(["gateway-client/1.16", "gateway-client/1.15"])(
         return;
       }
 
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      browser = socket;
+      let cardInvalidations = 0;
+      let lastPong: string | undefined;
+      socket.on("message", (data) => {
+        const message = JSON.parse(data.toString()) as {
+          type: string;
+          id?: string;
+        };
+        if (message.type === "accountHealthChanged") cardInvalidations++;
+        if (message.type === "pong") lastPong = message.id;
+      });
+      await once(socket, "open");
+      // A pong drains any earlier invalidation on this browser's connection.
+      const drain = async (id: string) => {
+        socket.send(JSON.stringify({ type: "ping", id }));
+        await vi.waitFor(() => assert.equal(lastPong, id));
+        const count = cardInvalidations;
+        cardInvalidations = 0;
+        return count;
+      };
+
       const rename = await patch({ name: "After" });
       assert.equal(rename.status, 200);
       assert.equal(rename.body.profile?.name, "After");
@@ -414,13 +440,22 @@ test.each(["gateway-client/1.16", "gateway-client/1.15"])(
       ]);
       assert.equal(listCalls, 3);
 
+      await drain("before-recovery");
       updateFails = true;
-      assert.deepEqual(await patch({ name: "Read back" }), failed(s4));
+      assert.deepEqual(
+        await patch({ name: "Read back", enabled: true }),
+        failed(s4),
+      );
       assert.equal((await mirrored())?.name, "Read back");
+      assert.equal((await mirrored())?.enabled, true);
       assert.equal(listCalls, 4);
+      const reread = await drain("reread");
 
       listFails = true;
-      assert.deepEqual(await patch({ name: "Read on reconnect" }), failed(s4));
+      assert.deepEqual(
+        await patch({ name: "Read on reconnect", enabled: false }),
+        failed(s4),
+      );
       assert.equal((await mirrored())?.name, "Read back");
       assert.equal(listCalls, 5);
       listFails = false;
@@ -430,19 +465,32 @@ test.each(["gateway-client/1.16", "gateway-client/1.15"])(
         async () => assert.equal((await mirrored())?.name, "Read on reconnect"),
         { timeout: 8_000 },
       );
+      assert.equal((await mirrored())?.enabled, false);
       assert.equal(listCalls, 6);
+      const reconnect = await drain("reconnect");
 
       updateFails = false;
       listFails = true;
-      const confirmed = await patch({ name: "Read from push" });
+      const confirmed = await patch({ name: "Read from push", enabled: true });
       assert.equal(confirmed.status, 200);
       assert.equal((await mirrored())?.name, "Read on reconnect");
       assert.equal(listCalls, 7);
-      await [...peers][0]!.request(
-        CLIENT_METHODS.accountsChanged,
-        encodeClientMessage({ accounts: [account] }),
-      );
+      const beforePush = await drain("before-push");
+      const pushAccounts = () =>
+        [...peers][0]!.request(
+          CLIENT_METHODS.accountsChanged,
+          encodeClientMessage({ accounts: [account] }),
+        );
+      await pushAccounts();
       assert.equal((await mirrored())?.name, "Read from push");
+      assert.equal((await mirrored())?.enabled, true);
+      const push = await drain("push");
+      await pushAccounts();
+      const duplicate = await drain("duplicate");
+      assert.deepEqual(
+        { reread, reconnect, beforePush, push, duplicate },
+        { reread: 1, reconnect: 1, beforePush: 0, push: 1, duplicate: 0 },
+      );
 
       listFails = false;
       assert.deepEqual(
@@ -460,6 +508,7 @@ test.each(["gateway-client/1.16", "gateway-client/1.15"])(
       });
       assert.equal(await mirrored(), undefined);
     } finally {
+      browser?.terminate();
       if (child) await stop(child);
       for (const peer of peers) peer.end("fixture closed");
       await new Promise<void>((done) => relay.close(() => done()));

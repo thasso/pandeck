@@ -548,6 +548,7 @@ export class AccountHealthStore {
 }
 
 let store: AccountHealthStore | undefined;
+let announceCards: (() => void) | undefined;
 let announceHealth: (() => void) | undefined;
 let gatewayServed: (id: string) => boolean = () => false;
 export function initializeAccountHealth(host: {
@@ -568,8 +569,9 @@ export function initializeAccountHealth(host: {
   });
   store.setGatewayServed(gatewayServed);
   host.profiles();
+  announceCards = () => host.broadcast({ type: "accountHealthChanged" });
   announceHealth = () => {
-    host.broadcast({ type: "accountHealthChanged" });
+    announceAccountCardsChanged();
     for (const listener of healthChangeListeners) {
       try {
         listener();
@@ -599,7 +601,16 @@ export function subscribeAccountHealthChanges(
   return () => healthChangeListeners.delete(listener);
 }
 
-/** Tells every browser an account's card changed, as a health change does. */
+/** Refresh browser account cards without waking work waiting on health. */
+export function announceAccountCardsChanged(): void {
+  try {
+    announceCards?.();
+  } catch {
+    // Browser delivery must not interrupt registry reconciliation.
+  }
+}
+
+/** Tells browsers and runtime listeners that account health changed. */
 export function announceAccountHealthChanged(): void {
   announceHealth?.();
 }

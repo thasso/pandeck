@@ -40,6 +40,7 @@ import {
   type ClaudeProfileRuntime,
 } from "./claudeChildEnvironment.ts";
 import {
+  announceAccountCardsChanged,
   readAccountHealth,
   reportAccountLoginCompleted,
   withAccountHealthProfiles,
@@ -275,6 +276,7 @@ export function mirrorRemoteCredentialProfiles(
   const endpointsBefore = new Map(remoteEndpoints);
   const now = Date.now();
   const changed = new Set<string>();
+  let metadataChanged = false;
   remoteNeedsLogin.clear();
   remoteEndpoints.clear();
   remoteProfiles = accounts?.flatMap((account, index): CredentialProfile[] => {
@@ -283,11 +285,14 @@ export function mirrorRemoteCredentialProfiles(
     if (account.provider === "openai-compatible")
       remoteEndpoints.set(account.id, account.endpoint);
     const known = before.get(account.id);
+    const name = account.name.slice(0, 80);
+    const sameMetadata =
+      known?.name === name && known.enabled === account.enabled;
+    if (known && !sameMetadata) metadataChanged = true;
     const createdAt = known?.createdAt ?? now + index;
     // An endpoint save bumps its revision: runtimes register it again.
     const same =
-      known?.name === account.name.slice(0, 80) &&
-      known.enabled === account.enabled &&
+      sameMetadata &&
       known.provider === account.provider &&
       endpointsBefore.get(account.id)?.revision ===
         remoteEndpoints.get(account.id)?.revision;
@@ -296,7 +301,7 @@ export function mirrorRemoteCredentialProfiles(
     return [
       {
         id: account.id,
-        name: account.name.slice(0, 80),
+        name,
         provider: account.provider,
         enabled: account.enabled,
         enterprise: false,
@@ -327,6 +332,9 @@ export function mirrorRemoteCredentialProfiles(
       neededBefore.has(id) !== remoteNeedsLogin.has(id)
     )
       credentialProfileChanged(id);
+  // The health projection alone does not notice a rename or toggle. Notify
+  // account cards once per changed list, whether it came from a reply or push.
+  if (metadataChanged) announceAccountCardsChanged();
 }
 
 /** A mirrored account the gateway holds a working login for; none keeps a file here. */
