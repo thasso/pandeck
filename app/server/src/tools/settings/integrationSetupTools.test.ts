@@ -150,6 +150,7 @@ describe("integration_setup_read", () => {
   test("on a gateway client the gateway's credentials connect on its page", () => {
     const settings = deployment(false);
     settings.jira.jiraHost = "example.atlassian.net";
+    settings.jira.gatewaySignIn = true;
     for (const section of [
       settings.jira,
       settings.google,
@@ -164,19 +165,33 @@ describe("integration_setup_read", () => {
     assert.equal(jira.available, true);
     assert.equal(jira.setup?.credential, undefined);
     assert.equal(jira.setup?.connectOnGateway, true);
-    // The gateway keeps the Atlassian email with the token.
+    // The gateway keeps the Atlassian email with its sign-in.
     assert.equal(jira.setup?.ask, undefined);
     assert.ok(!("credentialSet" in jira));
     // The gateway brings its own OAuth clients; this server needs none.
     assert.equal(states.get("google")?.available, true);
     assert.equal(states.get("slack")?.setup?.connectOnGateway, true);
     assert.equal(states.get("tempo")?.available, true);
-    // The Atlassian site is still this server's to configure.
+    // The gateway's Tempo needs no Atlassian site of this server's.
     settings.jira.jiraHost = "";
-    assert.equal(bySection(settings).get("tempo")?.available, false);
+    assert.equal(bySection(settings).get("tempo")?.available, true);
+    // Jira itself still runs on this server's site.
+    assert.equal(bySection(settings).get("jira")?.available, false);
     // Forgejo's instance stays local configuration.
     assert.deepEqual(states.get("forgejo")?.setup?.ask, ["forgejo.baseUrl"]);
     assert.equal(states.get("web-search")?.setup?.connectOnGateway, true);
+  });
+
+  test("a gateway without Atlassian sign-in takes Jira's token through this server's card", () => {
+    const settings = deployment(true);
+    settings.jira.credentialStore = "gateway";
+    settings.jira.gatewaySignIn = false;
+    const jira = bySection(settings).get("jira")!;
+    assert.equal(jira.available, true);
+    assert.equal(jira.setup?.credential, "jira.atlassianToken");
+    assert.equal(jira.setup?.connectOnGateway, undefined);
+    assert.deepEqual(jira.setup?.ask, ["jira.atlassianEmail"]);
+    assert.equal(typeof jira.credentialSet, "boolean");
   });
 
   test("the tool answers from the current settings", async () => {

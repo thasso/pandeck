@@ -9,7 +9,9 @@
  * On a gateway client most credentials are the gateway's: a section whose
  * projection says `credentialStore: "gateway"` is set up by connecting it on
  * the gateway's page, never through `settings_request_input`, and needs no
- * OAuth client of this server's.
+ * OAuth client of this server's. Jira is the exception while the gateway does
+ * not sign in with Atlassian: its email and token go through this server's
+ * card, which forwards them to the gateway.
  *
  * GitHub is not listed: it has its own setup (`github_pat_setup_link`).
  * Context7 and the browser tools are not offered either: Context7 is a coding
@@ -48,6 +50,13 @@ export interface ChatIntegration {
   credential?: string;
   /** The integration whose sign-in this one uses; it must be set up and on. */
   uses?: SettingsSectionId;
+  /**
+   * On a gateway client the credential is entered on the gateway's page only
+   * while this setting is true; otherwise this server's card takes it and
+   * forwards it to the gateway. Absent, a gateway credential is always the
+   * page's.
+   */
+  gatewayPageOnlyWhen?: string;
   note?: string;
   requires?: readonly Requirement[];
 }
@@ -73,6 +82,9 @@ export const CHAT_INTEGRATIONS: readonly ChatIntegration[] = [
     ask: ["jira.atlassianEmail"],
     gatewayKeeps: ["jira.atlassianEmail"],
     credential: "jira.atlassianToken",
+    // A gateway that signs in with Atlassian refuses tokens; one that does
+    // not takes the email and token from Settings (`updateGatewayJira`).
+    gatewayPageOnlyWhen: "jira.gatewaySignIn",
     requires: [ATLASSIAN_SITE],
   },
   {
@@ -122,7 +134,9 @@ export const CHAT_INTEGRATIONS: readonly ChatIntegration[] = [
         missing: "this server has no Tempo OAuth client configured",
         localCredential: true,
       },
-      ATLASSIAN_SITE,
+      // Only this server's own sign-in runs on the site; the gateway's Tempo
+      // reads and tests without it (`tempoSettings.ts`).
+      { ...ATLASSIAN_SITE, localCredential: true },
     ],
   },
   {
@@ -132,17 +146,28 @@ export const CHAT_INTEGRATIONS: readonly ChatIntegration[] = [
   },
 ];
 
-/** Whether the section's credential is the gateway's (client mode). */
-function credentialOnGateway(settings: AppSettings, turnOn: string): boolean {
+/**
+ * Whether the user connects the section's credential on the gateway's page
+ * (client mode), rather than through this server's card.
+ */
+function credentialOnGateway(
+  settings: AppSettings,
+  integration: ChatIntegration,
+): boolean {
+  const { turnOn, gatewayPageOnlyWhen } = integration;
   const settingsKey = turnOn.slice(0, turnOn.indexOf("."));
-  return valueAtPath(settings, `${settingsKey}.credentialStore`) === "gateway";
+  if (valueAtPath(settings, `${settingsKey}.credentialStore`) !== "gateway")
+    return false;
+  return gatewayPageOnlyWhen === undefined
+    ? true
+    : valueAtPath(settings, gatewayPageOnlyWhen) === true;
 }
 
 /** Each integration as the tool reports it against `settings`. */
 export function chatIntegrationStates(settings: AppSettings) {
   return CHAT_INTEGRATIONS.map((integration) => {
     const { section, turnOn, optional, uses, note } = integration;
-    const onGateway = credentialOnGateway(settings, turnOn);
+    const onGateway = credentialOnGateway(settings, integration);
     const credential = onGateway ? undefined : integration.credential;
     const asked = integration.ask?.filter(
       (path) => !(onGateway && integration.gatewayKeeps?.includes(path)),

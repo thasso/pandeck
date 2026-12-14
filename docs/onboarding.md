@@ -392,9 +392,15 @@ name from then on.
    `setup.credential`, with no `credentialSet`; the tool's answer adds
    `gateway.page`. The user connects it on the gateway's page and says when it
    is done; then the switch goes on and the test runs as above. Such a section
-   needs no OAuth client of this server's (the gateway brings its own), and Jira
-   asks no email (the gateway keeps it with the token); the Atlassian site is
-   still this server's.
+   needs no OAuth client of this server's (the gateway brings its own), and
+   Tempo needs no Atlassian site of this server's (the gateway's Tempo reads and
+   tests without it). Jira is page-only while the gateway signs in with
+   Atlassian (`jira.gatewaySignIn`): then it asks no email, the gateway keeping
+   it with the sign-in. A gateway that does not sign in with Atlassian takes
+   Jira's email and token through this server's card, which forwards them
+   (`updateGatewayJira`), so Jira keeps the standalone flow there, with or
+   without a gateway page. Jira and Confluence still need this server's
+   Atlassian site.
 
    GitHub has its own step above. Context7 is not offered: it is a coding docs
    lookup few users need, a one-key setup in Settings when they do. The browser
