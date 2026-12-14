@@ -45,11 +45,11 @@
  * edge that named 1.9 or later and answers once the re-listed mirror shows
  * the save.
  *
- * Gateway client 1.11 (Task-1551): the edge's `tools.changed` makes the link
+ * Gateway client 1.13 (Task-1551): the edge's `tools.changed` makes the link
  * list the tools again, one listing at a time with at most one more queued;
  * a failed relist keeps the current listing (the edge still refuses what is
  * off). A Pandeck-hosted GitHub tool's `github.api` request names its tool,
- * and the link sends that name only to an edge whose handshake named 1.11 or
+ * and the link sends that name only to an edge whose handshake named 1.13 or
  * later, decided per send on the connection that carries it.
  */
 import {
@@ -659,7 +659,7 @@ export function startGatewayClientLink(
    * A `credential: "pat"` request goes only to an edge whose handshake
    * named 1.7 or later; an older one never sees the key
    * (`pat_unsupported`). A request's `tool` goes only to an edge whose
-   * handshake named 1.11 or later; an older one gets the request without it.
+   * handshake named 1.13 or later; an older one gets the request without it.
    */
   const githubCall = async (
     request: GithubGatewayRequest,

@@ -180,7 +180,11 @@ type McpListedTool = Pick<
 >;
 
 export interface ToolHost {
-  /** `keyed.api` (Task-1609): Context7 and Brave Search, fixed routes. */
+  /**
+   * `keyed.api` (Task-1609): Context7 and Brave Search, fixed routes. Like
+   * `tempo.api` and `jira.api` no tool, so outside the tool exposure policy
+   * (Task-1551 D2): its caller carries only the service's key, no `exposed`.
+   */
   keyedApi(
     request: import("./keyedApi.ts").KeyedApiRequest,
     caller: import("./keyedApi.ts").KeyedApiCaller,

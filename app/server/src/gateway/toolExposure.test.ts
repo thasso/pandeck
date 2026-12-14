@@ -385,3 +385,50 @@ test("Task-1551 D2: jira.api, Pandeck's non-agent Jira reads, has no row, cannot
     { ok: false, code: "jira_not_connected" },
   );
 });
+
+test("Task-1551 D2: keyed.api and tempo.api (Context7, Brave Search, Tempo) have no row, cannot be set, and the real host runs them with no policy predicate", async () => {
+  assert.equal(
+    CATALOG.some((tool) => /^(keyed|tempo)[._]api$/.test(tool.name)),
+    false,
+  );
+  const store = openToolExposure(await stateDir(), CATALOG, () => {});
+  for (const name of ["keyed.api", "tempo.api"])
+    for (const channel of ["pandeck", "mcp"] as const)
+      assert.deepEqual(store.set("u1", name, channel, false), {
+        ok: false,
+        code: "unknown_tool",
+      });
+  // Every agent tool off on both channels changes nothing for them: the
+  // host's answer is the key's, never a policy refusal.
+  for (const row of store.rows("u1"))
+    for (const channel of ["pandeck", "mcp"] as const)
+      if (row[channel].available)
+        assert.deepEqual(store.set("u1", row.name, channel, false), {
+          ok: true,
+        });
+  const caller = {
+    clientId: "c1",
+    key: () => Promise.resolve({ ok: false, absent: true } as const),
+  };
+  assert.deepEqual(
+    await EDGE_HOST.keyedApi(
+      {
+        service: "context7",
+        route: "libs.search",
+        query: { libraryName: "react" },
+      },
+      caller,
+    ),
+    { ok: false, code: "key_not_connected" },
+  );
+  assert.deepEqual(
+    await EDGE_HOST.tempoApi(
+      {
+        route: "worklogs.list",
+        query: { from: "2026-11-01", to: "2026-11-30" },
+      },
+      caller,
+    ),
+    { ok: false, code: "key_not_connected" },
+  );
+});

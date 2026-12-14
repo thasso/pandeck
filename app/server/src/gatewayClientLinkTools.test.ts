@@ -4,7 +4,7 @@
  * more queued; a failed relist keeps the current tools; `localToolsOff` is
  * kept, an older edge's missing one is none; the hidden names are every
  * known tool the latest listing dropped plus the ones turned off. A
- * Pandeck-hosted tool's `github.api` request names its tool to a 1.11 edge
+ * Pandeck-hosted tool's `github.api` request names its tool to a 1.13 edge
  * only, decided per send on the connection that carries it, across a
  * reconnect too. A stub edge over a Unix socket; every value is fake.
  */
@@ -29,6 +29,8 @@ const { githubGatewayPatConfig, githubToolConfig } =
   await import("./remoteGithub.ts");
 const { githubRequest } = await import("./githubClient.ts");
 const { remoteJiraPort } = await import("./remoteJira.ts");
+const { keyedGatewayPort } = await import("./remoteKeyedApi.ts");
+const { tempoGatewayPort } = await import("./remoteTempo.ts");
 const { WorkerConnection, WorkerMethodError } =
   await import("./workerProtocol/connection.ts");
 const { socketEndpoint } =
@@ -66,7 +68,7 @@ async function stubEdge(handlers: Record<string, Handler>) {
   const dir = mkdtempSync(join(tmpdir(), "stub-edge-tools-"));
   const socketPath = join(dir, "edge.sock");
   const state = {
-    version: "gateway-client/1.11",
+    version: "gateway-client/1.13",
     connections: [] as InstanceType<typeof WorkerConnection>[],
   };
   const server = net.createServer((socket) => {
@@ -129,7 +131,7 @@ test("tools.changed lists again: dropped tools and turned-off Pandeck tools are 
   assert.equal(await link.ready, true);
   assert.equal(lists, 1);
   assert.deepEqual(remoteTools.remoteHiddenToolNames(), []);
-  assert.ok(lines.includes("the gateway speaks gateway-client/1.11"));
+  assert.ok(lines.includes("the gateway speaks gateway-client/1.13"));
 
   let changes = 0;
   const unsubscribe = subscribeIntegrationToolChanges(() => (changes += 1));
@@ -240,20 +242,20 @@ test("a failed relist keeps the current tools and hidden names", async () => {
   assert.equal(remoteTools.remoteToolDispatchable("jira_stub_a"), true);
 });
 
-test("a 1.10 edge sends no localToolsOff: nothing is turned off, and its version is logged", async () => {
+test("a 1.12 edge sends no localToolsOff: nothing is turned off, and its version is logged", async () => {
   const edge = await stubEdge({
     [CLIENT_METHODS.toolsList]: () =>
       Promise.resolve(encodeClientMessage({ tools: [tool("jira_stub_a")] })),
   });
-  edge.state.version = "gateway-client/1.10";
+  edge.state.version = "gateway-client/1.12";
   const lines: string[] = [];
   const link = linkTo(edge.socketPath, lines);
   assert.equal(await link.ready, true);
   assert.deepEqual(remoteTools.remoteHiddenToolNames(), []);
-  assert.ok(lines.includes("the gateway speaks gateway-client/1.10"));
+  assert.ok(lines.includes("the gateway speaks gateway-client/1.12"));
 });
 
-test("github.api names a Pandeck tool only to a 1.11 edge, decided per send across a reconnect (V8)", async () => {
+test("github.api names a Pandeck tool only to a 1.13 edge, decided per send across a reconnect (V8)", async () => {
   const seen: Array<Record<string, unknown>> = [];
   const edge = await stubEdge({
     [CLIENT_METHODS.toolsList]: () =>
@@ -276,7 +278,7 @@ test("github.api names a Pandeck tool only to a 1.11 edge, decided per send acro
   });
   const link = linkTo(edge.socketPath);
   assert.equal(await link.ready, true);
-  // Resolved once, under the 1.11 edge, and used before and after a reconnect.
+  // Resolved once, under the 1.13 edge, and used before and after a reconnect.
   const pat = githubGatewayPatConfig();
   assert.ok(pat);
   const tagged = githubToolConfig(pat, "github_mutate_issue");
@@ -297,9 +299,9 @@ test("github.api names a Pandeck tool only to a 1.11 edge, decided per send acro
   );
   assert.equal(tagged.gateway.login, "octo-user");
 
-  // The edge restarts older (1.10, before the policy): the same config's next
+  // The edge restarts older (1.12, before the policy): the same config's next
   // request carries no tool.
-  edge.state.version = "gateway-client/1.10";
+  edge.state.version = "gateway-client/1.12";
   edge.state.connections[0]!.end("edge restarted");
   await vi.waitFor(() => assert.equal(edge.state.connections.length, 2), {
     timeout: 5_000,
@@ -314,8 +316,8 @@ test("github.api names a Pandeck tool only to a 1.11 edge, decided per send acro
   assert.equal(Object.hasOwn(two, "tool"), false);
   assert.equal(two.credential, "pat");
 
-  // And back to 1.11: the tool goes out again.
-  edge.state.version = "gateway-client/1.11";
+  // And back to 1.13: the tool goes out again.
+  edge.state.version = "gateway-client/1.13";
   edge.state.connections[1]!.end("edge restarted");
   await vi.waitFor(() => assert.equal(edge.state.connections.length, 3), {
     timeout: 5_000,
@@ -366,4 +368,67 @@ test("Task-1551 D2: jira.api goes out with every listed tool gone and every Pand
     body: '{"accountId":"user"}',
   });
   assert.deepEqual(sent, [request]);
+});
+
+test("Task-1551 D2: keyed.api and tempo.api go out with every listed tool gone and every Pandeck tool off; they name no tool", async () => {
+  const sent: Array<[string, Record<string, unknown>]> = [];
+  const edge = await stubEdge({
+    [CLIENT_METHODS.toolsList]: () =>
+      Promise.resolve(
+        encodeClientMessage({
+          tools: [],
+          localToolsOff: ["github_mutate_issue", "github_get_ref_checks"],
+        }),
+      ),
+    [CLIENT_METHODS.keyedApi]: (payload) => {
+      sent.push(["keyed", payload.json as Record<string, unknown>]);
+      return Promise.resolve(
+        encodeClientMessage({ ok: true, body: '{"results":[]}' }),
+      );
+    },
+    [CLIENT_METHODS.tempoApi]: (payload) => {
+      sent.push(["tempo", payload.json as Record<string, unknown>]);
+      return Promise.resolve(
+        encodeClientMessage({
+          ok: true,
+          status: 200,
+          body: '{"results":[]}',
+          retryAfter: null,
+        }),
+      );
+    },
+  });
+  const link = linkTo(edge.socketPath);
+  assert.equal(await link.ready, true);
+  assert.deepEqual(remoteTools.remoteHiddenToolNames(), [
+    "github_get_ref_checks",
+    "github_mutate_issue",
+  ]);
+  const keyed = keyedGatewayPort()!;
+  const tempo = tempoGatewayPort()!;
+  assert.equal(keyed.state(), "ready");
+  assert.equal(tempo.state(), "ready");
+  const search = {
+    service: "brave" as const,
+    route: "web.search" as const,
+    query: { q: "pandeck" },
+  };
+  const list = {
+    route: "worklogs.list" as const,
+    query: { from: "2026-11-01", to: "2026-11-30" },
+  };
+  assert.deepEqual(await keyed.call(search, new AbortController().signal), {
+    ok: true,
+    body: '{"results":[]}',
+  });
+  assert.deepEqual(await tempo.call(list, new AbortController().signal), {
+    ok: true,
+    status: 200,
+    body: '{"results":[]}',
+    retryAfter: null,
+  });
+  assert.deepEqual(sent, [
+    ["keyed", search],
+    ["tempo", list],
+  ]);
 });

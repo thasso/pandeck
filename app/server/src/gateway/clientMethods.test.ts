@@ -24,7 +24,6 @@ import {
   FORGEJO_API_BYTES_MAX,
   COMPAT_ACCOUNTS_MINOR,
   COMPAT_FAILURES,
-  JIRA_API_MINOR,
   decodeAccounts,
   decodeCompatSave,
   isCompatFailure,
@@ -33,6 +32,7 @@ import {
   GITHUB_API_FAILURES,
   GIT_CREDENTIAL_FAILURES,
   PREPARE_ANSWER_MAX_BYTES,
+  TEMPO_API_MINOR,
   TOOLS_CHANGED_MINOR,
   base64Length,
   decodeApplyAnswer,
@@ -88,24 +88,24 @@ describe("the version", () => {
     expect(compatible("gateway-control/1.1")).toBe(false);
   });
 
-  test("1.11 (Task-1551): tools.changed, its minor, and the shown handshake version", () => {
+  test("1.13 (Task-1551): tools.changed, its minor, and the shown handshake version", () => {
     expect(CLIENT_METHODS.toolsChanged).toBe("tools.changed");
-    expect(TOOLS_CHANGED_MINOR).toBe(11);
+    expect(TOOLS_CHANGED_MINOR).toBe(13);
     expect(
-      gatewayClientSpeaks("gateway-client/1.11", TOOLS_CHANGED_MINOR),
+      gatewayClientSpeaks("gateway-client/1.13", TOOLS_CHANGED_MINOR),
     ).toBe(true);
-    // 1.10 is Task-1399's `jira.api` only: no policy capability.
-    expect(JIRA_API_MINOR).toBe(10);
+    // 1.12 is Task-1608's `tempo.api` only: no policy capability.
+    expect(TEMPO_API_MINOR).toBe(12);
     expect(
-      gatewayClientSpeaks("gateway-client/1.10", TOOLS_CHANGED_MINOR),
+      gatewayClientSpeaks("gateway-client/1.12", TOOLS_CHANGED_MINOR),
     ).toBe(false);
     expect(GITHUB_API_FAILURES.github_tool_off).toBe(
       "This tool is turned off for Pandeck on the gateway page.",
     );
-    expect(shownClientVersion("gateway-client/1.11")).toBe(
-      "gateway-client/1.11",
+    expect(shownClientVersion("gateway-client/1.13")).toBe(
+      "gateway-client/1.13",
     );
-    expect(shownClientVersion("gateway-client/1.11 <script>")).toBe("unknown");
+    expect(shownClientVersion("gateway-client/1.13 <script>")).toBe("unknown");
     expect(shownClientVersion("gateway-client/01.9")).toBe("unknown");
     expect(shownClientVersion(undefined)).toBe("unknown");
   });
