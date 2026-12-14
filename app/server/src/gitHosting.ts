@@ -44,8 +44,8 @@ import {
   type GithubRefChecksSummary,
   type GithubResponse,
 } from "./githubClient.ts";
+import { githubDeleteBranchAt } from "./githubBranchDelete.ts";
 import {
-  DELETE_REF,
   MARK_READY,
   RESOLVE_REVIEW_THREAD,
   REVIEW_THREAD_OF,
@@ -2668,40 +2668,7 @@ export async function forgejoPullRequestDescription(
   return res.data?.body ?? "";
 }
 
-const ZERO_OID = "0".repeat(40);
-
-/**
- * Delete `branch` only if it still points at `expectedSha`. REST
- * `DELETE /git/refs` takes no expected value, so a push landing between a read
- * and that call would delete the NEW tip; GraphQL `updateRefs` checks
- * `beforeOid` atomically on GitHub's side and rejects a moved ref.
- */
-export async function githubDeleteBranchAt(
-  config: GithubApiConfig,
-  repositoryId: string,
-  branch: string,
-  expectedSha: string,
-  signal?: AbortSignal,
-): Promise<void> {
-  await githubGraphql(
-    config,
-    DELETE_REF,
-    {
-      input: {
-        repositoryId,
-        refUpdates: [
-          {
-            name: `refs/heads/${branch}`,
-            beforeOid: expectedSha,
-            afterOid: ZERO_OID,
-            force: true,
-          },
-        ],
-      },
-    },
-    signal,
-  );
-}
+export { githubDeleteBranchAt } from "./githubBranchDelete.ts";
 
 function reviewCommentBody(comment: PullRequestReviewCommentInput): string {
   return comment.suggestion

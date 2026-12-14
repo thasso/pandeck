@@ -113,10 +113,17 @@ const REDIRECT_STATUSES = new Set([301, 302, 307, 308]);
  */
 export class GithubHttpError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  /** Untrusted response text, held only for parsing. Never log or display it. */
+  declare readonly responseText?: string;
+
+  constructor(status: number, message: string, responseText?: string) {
     super(message);
     this.name = "GithubHttpError";
     this.status = status;
+    if (responseText !== undefined)
+      Object.defineProperty(this, "responseText", {
+        value: responseText.slice(0, 16 * 1024),
+      });
   }
 }
 
@@ -126,9 +133,13 @@ export class GithubHttpError extends Error {
  * must not pass them on key their answer by the class only.
  */
 export class GithubGraphqlError extends Error {
-  constructor(message: string) {
+  /** Untrusted upstream strings, separate from the legacy diagnostic message. */
+  declare readonly reasons: readonly string[];
+
+  constructor(message: string, reasons: readonly string[] = []) {
     super(message);
     this.name = "GithubGraphqlError";
+    Object.defineProperty(this, "reasons", { value: reasons });
   }
 }
 
@@ -289,6 +300,7 @@ export async function githubRequest<T>(
     throw new GithubHttpError(
       status,
       `GitHub API returned HTTP ${status} for ${method} ${url.pathname}: ${text.slice(0, 400)}`,
+      text,
     );
   } else if (cacheKey && ok) {
     const etag = header("etag");
@@ -700,15 +712,17 @@ export async function githubGraphql<T>(
     body: { query, variables },
     ...(signal !== undefined ? { signal } : {}),
   });
-  if (Array.isArray(res.data.errors) && res.data.errors.length > 0)
+  if (Array.isArray(res.data.errors) && res.data.errors.length > 0) {
+    const messages = res.data.errors
+      .map((item) => item?.message)
+      .filter(Boolean);
     throw new GithubGraphqlError(
-      `GitHub GraphQL query failed: ${
-        res.data.errors
-          .map((item) => item?.message)
-          .filter(Boolean)
-          .join("; ") || "unspecified error"
-      }`,
+      `GitHub GraphQL query failed: ${messages.join("; ") || "unspecified error"}`,
+      messages.filter(
+        (message): message is string => typeof message === "string",
+      ),
     );
+  }
   if (!res.data.data)
     throw new GithubGraphqlError("GitHub GraphQL query returned no data.");
   return res.data.data;
