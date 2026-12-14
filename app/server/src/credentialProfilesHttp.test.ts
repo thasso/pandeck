@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer, type Server } from "node:http";
+import { createServer as createSocketServer } from "node:net";
 import {
   mkdirSync,
   mkdtempSync,
@@ -13,8 +14,19 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { once } from "node:events";
-import { test } from "vitest";
+import { test, vi } from "vitest";
+import WebSocket from "ws";
 import type { CredentialProfileSummary } from "@assistant/shared";
+import {
+  CLIENT_METHODS,
+  GATEWAY_CLIENT_PROTOCOL,
+  encodeClientMessage,
+} from "./gateway/clientMethods.ts";
+import {
+  WorkerConnection,
+  WorkerMethodError,
+} from "./workerProtocol/connection.ts";
+import { socketEndpoint } from "./workerProtocol/unixSocketTransport.ts";
 
 async function listen(server: Server): Promise<number> {
   server.listen(0, "127.0.0.1");
@@ -174,6 +186,17 @@ test("HTTP endpoint accounts CRUD, metadata, Test and origin edit persist separa
         0o600,
       );
     }
+    await assert.rejects(
+      request(`/${a.id}`, "PATCH", {
+        name: "Must not land",
+        enabled: false,
+        priority: "high",
+      }),
+      /Priority must be an integer/,
+    );
+    const unchanged = (await request()).profiles.find((p) => p.id === a.id);
+    assert.equal(unchanged?.name, a.name);
+    assert.equal(unchanged?.enabled, a.enabled);
     const updated = (
       await request(`/${a.id}`, "PATCH", {
         name: "Renamed Alpha",
@@ -226,6 +249,274 @@ test("HTTP endpoint accounts CRUD, metadata, Test and origin edit persist separa
     rmSync(tmp, { recursive: true, force: true });
   }
 }, 40_000);
+
+test.each(["gateway-client/1.16", "gateway-client/1.15"])(
+  "HTTP metadata PATCH through a client link speaking to %s",
+  async (version) => {
+    const tmp = mkdtempSync("/tmp/cu");
+    const home = join(tmp, "h");
+    const data = join(tmp, "d");
+    const socketPath = join(tmp, "relay");
+    mkdirSync(home);
+    mkdirSync(data);
+    writeFileSync(join(tmp, "app.json"), JSON.stringify({ dataDir: data }));
+    const accountId = "claude-a";
+    const token = "fixture-account-patch-auth";
+    let account = {
+      id: accountId,
+      provider: "claude",
+      name: "Before",
+      enabled: true,
+      needsLogin: false,
+    };
+    let listFails = false;
+    let accountListed = true;
+    let updateFails = false;
+    let listCalls = 0;
+    const updates: unknown[] = [];
+    const peers = new Set<WorkerConnection>();
+    const reply = (json: object) => Promise.resolve(encodeClientMessage(json));
+    const relay = createSocketServer((socket) => {
+      const peer = new WorkerConnection(socketEndpoint(socket), {
+        protocol: { ...GATEWAY_CLIENT_PROTOCOL, version },
+        handshake: { role: "server", admit: () => undefined },
+        handlers: {
+          [CLIENT_METHODS.hello]: () =>
+            reply({ clientId: "c-fixture", userId: "u-fixture" }),
+          [CLIENT_METHODS.reconcileWorker]: () => reply({ revoked: [] }),
+          [CLIENT_METHODS.toolsList]: () => reply({ tools: [] }),
+          [CLIENT_METHODS.listAccounts]: async () => {
+            listCalls++;
+            if (listFails) throw new Error("fixture list failure");
+            return reply({ accounts: accountListed ? [account] : [] });
+          },
+          [CLIENT_METHODS.updateAccount]: async ({ json }) => {
+            updates.push(json);
+            const { accountId: id, ...patch } = json as {
+              accountId: string;
+              name?: string;
+              enabled?: boolean;
+            };
+            if (id !== accountId)
+              throw new WorkerMethodError(
+                "unknown_account",
+                "fixture refusal text",
+              );
+            account = { ...account, ...patch };
+            if (updateFails)
+              throw new Error("fixture failure after applying metadata");
+            return reply({});
+          },
+        },
+      });
+      peers.add(peer);
+      void peer.ended.then(() => peers.delete(peer));
+    });
+    let child: ChildProcess | undefined;
+    let browser: WebSocket | undefined;
+    try {
+      relay.listen(socketPath);
+      await once(relay, "listening");
+      const reservation = createServer();
+      const port = await listen(reservation);
+      await new Promise<void>((done) => reservation.close(() => done()));
+      child = spawn(
+        process.execPath,
+        ["--import", "tsx", resolve("src/index.ts")],
+        {
+          cwd: resolve("."),
+          detached: true,
+          stdio: "ignore",
+          env: {
+            PATH: process.env.PATH,
+            HOME: home,
+            DATA_DIR: data,
+            PI_OFFLINE: "1",
+            NODE_ENV: "test",
+            ASSISTANT_CWD: tmp,
+            ASSISTANT_CONFIG: join(tmp, "app.json"),
+            ASSISTANT_TOKEN: token,
+            ASSISTANT_HOST: "127.0.0.1",
+            ASSISTANT_PORT: String(port),
+            ASSISTANT_GATEWAY_RELAY: `${socketPath},1`,
+            ASSISTANT_BACKGROUND_FETCH: "0",
+            ASSISTANT_BACKGROUND_PR_SYNC: "0",
+          },
+        },
+      );
+      const request = async (id?: string, patch?: object) => {
+        const response = await fetch(
+          `http://127.0.0.1:${port}/api/credential-profiles${id ? `/${id}` : ""}`,
+          {
+            method: patch ? "PATCH" : "GET",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "content-type": "application/json",
+            },
+            ...(patch ? { body: JSON.stringify(patch) } : {}),
+            signal: AbortSignal.timeout(6000),
+          },
+        );
+        return {
+          status: response.status,
+          body: (await response.json()) as {
+            profiles?: CredentialProfileSummary[];
+            profile?: CredentialProfileSummary | null;
+            error?: string;
+          },
+        };
+      };
+      const patch = (body: object) => request(accountId, body);
+      const mirrored = async () =>
+        (await request()).body.profiles?.find((p) => p.id === accountId);
+      const failed = (error: string) => ({ status: 400, body: { error } });
+      const s4 =
+        "The credential gateway didn't confirm this change, so Settings may be out of date. Check the account before trying again.";
+      await vi.waitFor(
+        async () => assert.equal((await mirrored())?.name, "Before"),
+        { timeout: 25_000 },
+      );
+      assert.equal(listCalls, 1);
+      for (const body of [
+        { priority: 2 },
+        { name: "Rejected", priority: 2 },
+        { enabled: false, enterprise: false },
+      ])
+        assert.deepEqual(
+          await patch(body),
+          failed("The gateway manages the accounts of this Pandeck."),
+        );
+      assert.deepEqual(
+        await patch({ name: "Rejected", enabled: "false" }),
+        failed("Enabled must be a boolean."),
+      );
+      assert.deepEqual(updates, []);
+      if (version === "gateway-client/1.15") {
+        assert.deepEqual(
+          await patch({ name: "Unsupported" }),
+          failed(
+            "the gateway does not support renaming or disabling accounts yet; update it",
+          ),
+        );
+        assert.deepEqual(updates, []);
+        assert.equal(listCalls, 1);
+        return;
+      }
+
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      browser = socket;
+      let cardInvalidations = 0;
+      let lastPong: string | undefined;
+      socket.on("message", (data) => {
+        const message = JSON.parse(data.toString()) as {
+          type: string;
+          id?: string;
+        };
+        if (message.type === "accountHealthChanged") cardInvalidations++;
+        if (message.type === "pong") lastPong = message.id;
+      });
+      await once(socket, "open");
+      // A pong drains any earlier invalidation on this browser's connection.
+      const drain = async (id: string) => {
+        socket.send(JSON.stringify({ type: "ping", id }));
+        await vi.waitFor(() => assert.equal(lastPong, id));
+        const count = cardInvalidations;
+        cardInvalidations = 0;
+        return count;
+      };
+
+      const rename = await patch({ name: "After" });
+      assert.equal(rename.status, 200);
+      assert.equal(rename.body.profile?.name, "After");
+      const toggle = await patch({ enabled: false });
+      assert.equal(toggle.status, 200);
+      assert.equal(toggle.body.profile?.enabled, false);
+      assert.equal(toggle.body.profile?.name, "After");
+      assert.deepEqual(updates, [
+        { accountId, name: "After" },
+        { accountId, enabled: false },
+      ]);
+      assert.equal(listCalls, 3);
+
+      await drain("before-recovery");
+      updateFails = true;
+      assert.deepEqual(
+        await patch({ name: "Read back", enabled: true }),
+        failed(s4),
+      );
+      assert.equal((await mirrored())?.name, "Read back");
+      assert.equal((await mirrored())?.enabled, true);
+      assert.equal(listCalls, 4);
+      const reread = await drain("reread");
+
+      listFails = true;
+      assert.deepEqual(
+        await patch({ name: "Read on reconnect", enabled: false }),
+        failed(s4),
+      );
+      assert.equal((await mirrored())?.name, "Read back");
+      assert.equal(listCalls, 5);
+      listFails = false;
+      const peer = [...peers][0]!;
+      peer.end("fixture redial");
+      await vi.waitFor(
+        async () => assert.equal((await mirrored())?.name, "Read on reconnect"),
+        { timeout: 8_000 },
+      );
+      assert.equal((await mirrored())?.enabled, false);
+      assert.equal(listCalls, 6);
+      const reconnect = await drain("reconnect");
+
+      updateFails = false;
+      listFails = true;
+      const confirmed = await patch({ name: "Read from push", enabled: true });
+      assert.equal(confirmed.status, 200);
+      assert.equal((await mirrored())?.name, "Read on reconnect");
+      assert.equal(listCalls, 7);
+      const beforePush = await drain("before-push");
+      const pushAccounts = () =>
+        [...peers][0]!.request(
+          CLIENT_METHODS.accountsChanged,
+          encodeClientMessage({ accounts: [account] }),
+        );
+      await pushAccounts();
+      assert.equal((await mirrored())?.name, "Read from push");
+      assert.equal((await mirrored())?.enabled, true);
+      const push = await drain("push");
+      await pushAccounts();
+      const duplicate = await drain("duplicate");
+      assert.deepEqual(
+        { reread, reconnect, beforePush, push, duplicate },
+        { reread: 1, reconnect: 1, beforePush: 0, push: 1, duplicate: 0 },
+      );
+
+      listFails = false;
+      assert.deepEqual(
+        await request("claude-missing", { enabled: false }),
+        failed("Credential profile not found."),
+      );
+      assert.equal(listCalls, 8);
+      assert.equal(updates.length, 6, "no mutation retries");
+
+      // A concurrent removal can leave no summary even for a confirmed write.
+      accountListed = false;
+      assert.deepEqual(await patch({ enabled: true }), {
+        status: 200,
+        body: { profile: null },
+      });
+      assert.equal(await mirrored(), undefined);
+    } finally {
+      browser?.terminate();
+      if (child) await stop(child);
+      for (const peer of peers) peer.end("fixture closed");
+      await new Promise<void>((done) => relay.close(() => done()));
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  },
+  40_000,
+);
 
 test("HTTP Clear the unfinished login: POST only, ok with the gateway off, refuses an unknown account, and no summary is login-stuck", async () => {
   // A short /tmp root holding every directory the app may write or read.

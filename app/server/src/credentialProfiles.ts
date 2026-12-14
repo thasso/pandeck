@@ -40,6 +40,7 @@ import {
   type ClaudeProfileRuntime,
 } from "./claudeChildEnvironment.ts";
 import {
+  announceAccountCardsChanged,
   readAccountHealth,
   reportAccountLoginCompleted,
   withAccountHealthProfiles,
@@ -87,8 +88,6 @@ export interface CredentialProfileSummary extends CredentialProfile {
     detail: string;
   };
   error?: string;
-  /** Gateway-owned compatible account; local name/enabled edits are unsupported. */
-  managedByGateway?: true;
   /** An OpenAI-compatible account's endpoint, without its key. */
   endpoint?: OpenAiCompatibleEndpointSummary;
   /** An unfinished login holds this login account (`loginHolds.ts`). */
@@ -226,8 +225,8 @@ function privateFile(path: string): void {
 
 /**
  * Client mode (`gatewayClientLink.ts`): the gateway owns the accounts, and
- * the registry is their mirror, metadata only. No token file, no write: an
- * account is neither created, changed, deleted nor logged in from here.
+ * the registry is their mirror, metadata only. No token file or local write:
+ * account changes go through the client link.
  * Undefined in the self-hosted (server-master) mode.
  */
 let remoteProfiles: CredentialProfile[] | undefined;
@@ -277,6 +276,7 @@ export function mirrorRemoteCredentialProfiles(
   const endpointsBefore = new Map(remoteEndpoints);
   const now = Date.now();
   const changed = new Set<string>();
+  let metadataChanged = false;
   remoteNeedsLogin.clear();
   remoteEndpoints.clear();
   remoteProfiles = accounts?.flatMap((account, index): CredentialProfile[] => {
@@ -285,11 +285,14 @@ export function mirrorRemoteCredentialProfiles(
     if (account.provider === "openai-compatible")
       remoteEndpoints.set(account.id, account.endpoint);
     const known = before.get(account.id);
+    const name = account.name.slice(0, 80);
+    const sameMetadata =
+      known?.name === name && known.enabled === account.enabled;
+    if (known && !sameMetadata) metadataChanged = true;
     const createdAt = known?.createdAt ?? now + index;
     // An endpoint save bumps its revision: runtimes register it again.
     const same =
-      known?.name === account.name.slice(0, 80) &&
-      known.enabled === account.enabled &&
+      sameMetadata &&
       known.provider === account.provider &&
       endpointsBefore.get(account.id)?.revision ===
         remoteEndpoints.get(account.id)?.revision;
@@ -298,7 +301,7 @@ export function mirrorRemoteCredentialProfiles(
     return [
       {
         id: account.id,
-        name: account.name.slice(0, 80),
+        name,
         provider: account.provider,
         enabled: account.enabled,
         enterprise: false,
@@ -329,6 +332,9 @@ export function mirrorRemoteCredentialProfiles(
       neededBefore.has(id) !== remoteNeedsLogin.has(id)
     )
       credentialProfileChanged(id);
+  // The health projection alone does not notice a rename or toggle. Notify
+  // account cards once per changed list, whether it came from a reply or push.
+  if (metadataChanged) announceAccountCardsChanged();
 }
 
 /** A mirrored account the gateway holds a working login for; none keeps a file here. */
@@ -510,7 +516,6 @@ function endpointSummary(profile: CredentialProfile): CredentialProfileSummary {
     status: openAiCompatibleEndpointReady(endpoint) ? "ready" : "disconnected",
     health: NO_HEALTH,
     endpoint: shown,
-    ...(remoteProfiles ? { managedByGateway: true as const } : {}),
   };
 }
 
@@ -930,27 +935,40 @@ export async function testOpenAiCompatibleProfile(
   return { status, profile: summary(openAiCompatibleProfile(id)) };
 }
 
-/** Validate the whole HTTP metadata patch before one write/publication. */
-export function patchCredentialProfile(
+type MetadataPatch = Partial<
+  Pick<CredentialProfile, "name" | "enabled" | "enterprise" | "priority">
+>;
+type MetadataPatchInput = Partial<Record<keyof MetadataPatch, unknown>>;
+type UpdateRemoteProfile = (
   id: string,
-  input: {
-    name?: unknown;
-    enabled?: unknown;
-    enterprise?: unknown;
-    priority?: unknown;
-  },
-): CredentialProfileSummary {
-  const changes: Partial<
-    Pick<CredentialProfile, "name" | "enabled" | "enterprise" | "priority">
-  > = {};
+  patch: Pick<MetadataPatch, "name" | "enabled">,
+) => Promise<void>;
+
+let updateRemoteProfile: UpdateRemoteProfile | undefined;
+
+/** Installs the client link's metadata writer; returns its uninstall. */
+export function installRemoteCredentialProfileUpdater(
+  update: UpdateRemoteProfile,
+): () => void {
+  updateRemoteProfile = update;
+  return () => {
+    if (updateRemoteProfile === update) updateRemoteProfile = undefined;
+  };
+}
+
+/** Validate every supplied setting before writing any setting. */
+function validateMetadataPatch(
+  id: string,
+  input: MetadataPatchInput,
+): MetadataPatch {
+  const changes: MetadataPatch = {};
   if (input.name !== undefined) {
     if (typeof input.name !== "string")
       throw new Error("A profile name must be a string.");
     if (isProtectedProfile(id))
       throw new Error("A default profile cannot be renamed.");
-    const name = input.name.trim().replace(/\s+/g, " ").slice(0, 80);
-    if (!name) throw new Error("A profile name is required.");
-    changes.name = name;
+    if (!input.name.trim()) throw new Error("A profile name is required.");
+    changes.name = input.name;
   }
   if (input.enabled !== undefined) {
     if (typeof input.enabled !== "boolean")
@@ -971,6 +989,17 @@ export function patchCredentialProfile(
     throw new Error(
       "A profile name, enabled state, enterprise flag or priority is required.",
     );
+  return changes;
+}
+
+/** Updates the local registry; internal callers keep this synchronous. */
+export function patchCredentialProfile(
+  id: string,
+  input: MetadataPatchInput,
+): CredentialProfileSummary {
+  const changes = validateMetadataPatch(id, input);
+  if (changes.name !== undefined)
+    changes.name = changes.name.trim().replace(/\s+/g, " ").slice(0, 80);
   const profiles = readRegistry();
   const index = profiles.findIndex((profile) => profile.id === id);
   if (index < 0) throw new Error("Credential profile not found.");
@@ -979,6 +1008,24 @@ export function patchCredentialProfile(
   writeRegistry(profiles);
   credentialProfileChanged(id);
   return summary(profile);
+}
+
+/** Settings edits the owner of the accounts, never the client-mode mirror. */
+export async function patchSettingsCredentialProfile(
+  id: string,
+  input: MetadataPatchInput,
+): Promise<CredentialProfileSummary | undefined> {
+  const update = updateRemoteProfile;
+  if (!update) return patchCredentialProfile(id, input);
+  const { enterprise, priority, ...metadata } = validateMetadataPatch(
+    id,
+    input,
+  );
+  if (enterprise !== undefined || priority !== undefined)
+    throw new Error("The gateway manages the accounts of this Pandeck.");
+  // Send the original name so only the edge normalizes and truncates it.
+  await update(id, metadata);
+  return credentialProfileSummaryById(id);
 }
 
 export function setCredentialProfileEnabled(

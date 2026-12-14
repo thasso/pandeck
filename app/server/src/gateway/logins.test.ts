@@ -140,6 +140,7 @@ function harness({
     logs,
     states,
     addAccount,
+    profiles,
     owners,
     refuse: (value: boolean) => (refuse = value),
   };
@@ -190,6 +191,26 @@ test("a new account is listed while its first login runs and kept once it succee
   assert.equal(view.state, "ready");
   assert.equal(view.output, "Paste code: ");
 });
+
+test.each(["existing account", "first login"])(
+  "login completion keeps both metadata edits: %s",
+  async (scenario) => {
+    const h = harness();
+    const existing = scenario === "existing account" ? "claude-a" : undefined;
+    if (existing) h.addAccount(existing);
+    const { loginId, accountId } = h.manager.start(actor("c1"), {
+      kind: "claude",
+      ...(existing ? { accountId: existing } : {}),
+    });
+    const profile = h.profiles.get(accountId)!;
+    const edited = { ...profile, name: "Renamed during login", enabled: false };
+    h.profiles.set(accountId, edited);
+    await h.runs[0]!.succeed();
+    assert.equal(h.states(loginId).at(-1)?.state, "ready");
+    assert.equal(h.put.at(-1), accountId);
+    assert.deepEqual(h.profiles.get(accountId), edited);
+  },
+);
 
 test("a cancelled first login removes its account only after its driver settled", async () => {
   const h = harness();

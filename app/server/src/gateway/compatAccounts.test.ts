@@ -317,6 +317,27 @@ test("R3: a removal while the save's vault put is held is never undone; the clea
   assert.deepEqual(Object.keys(f.vault.keys("u1") ?? {}), [kept]);
 });
 
+test("an endpoint save keeps name and enabled changed during the vault write", async () => {
+  const f = fixture();
+  const id = await f.accounts.save("u1", { name: "Before" });
+  const revision = f.endpoint(id)!.revision;
+  const held = f.vault.hold("put u1");
+  const saving = f.accounts.save("u1", {
+    accountId: id,
+    baseUrl: "https://llm.example.test/v1",
+    apiKey: KEY,
+  });
+  const put = await held;
+  f.profiles.upsert({ ...f.profiles.get(id)!, name: "After", enabled: false });
+  put.release();
+  assert.equal(await saving, id);
+  const [account] = f.accounts.list("u1");
+  assert.equal(account?.name, "After");
+  assert.equal(account?.enabled, false);
+  assert.equal(account?.endpoint.baseUrl, "https://llm.example.test/v1");
+  assert.equal(account?.endpoint.revision, revision + 1);
+});
+
 test("R3: removing the last keyed account clears the record", async () => {
   const f = fixture();
   const id = await f.accounts.save("u1", { name: "Only" });

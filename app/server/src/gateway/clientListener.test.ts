@@ -14,7 +14,15 @@ import {
 } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, readFile, writeFile, unlink, rename } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rmdir,
+  writeFile,
+  unlink,
+  rename,
+} from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
@@ -80,6 +88,8 @@ import { PUSH_ALPN, type GitPushEvent } from "./gitPushRoute.ts";
 import { LeaseTable } from "./leases.ts";
 import { UserOperationRefusal } from "./userOperations.ts";
 import { ProfileRegistry } from "./profiles.ts";
+import { openGatewayState } from "./state.ts";
+import { EMPTY_COMPAT_ENDPOINT } from "./compatEndpoint.ts";
 import type {
   GithubToken,
   IntegrationConnect,
@@ -913,6 +923,184 @@ test("the page's operations reach clients: a take-over ends the client's login a
   );
   assert.deepEqual(operations.accounts("u1"), []);
   run.complete();
+});
+
+test("accounts.update validates the whole patch, persists partial edits, and scopes account pushes to each certificate's user", async () => {
+  const gateway = await gatewayWithClients();
+  const clients = gateway.clients!;
+  const endpoint = { ...EMPTY_COMPAT_ENDPOINT, revision: 7 };
+  clients.putAccount({
+    userId: "u1",
+    id: "openai-compatible-a",
+    provider: "openai-compatible",
+    name: "Compatible",
+    enabled: true,
+    endpoint,
+  });
+  clients.putAccount({
+    userId: "u2",
+    id: "claude-b",
+    provider: "claude",
+    tokenFile: claudeFile,
+    name: "Other user's account",
+    enabled: true,
+  });
+  const ownPushes: { method: string; json: unknown }[] = [];
+  const otherPushes: typeof ownPushes = [];
+  const identity = await enroll(gateway);
+  const own = await dialClient(gateway, identity);
+  const ownSecond = await dialClient(gateway, identity, undefined, ownPushes);
+  const other = await dialClient(
+    gateway,
+    await enroll(gateway, "u2"),
+    undefined,
+    otherPushes,
+  );
+  const list = async (client: WorkerConnection) =>
+    decodeAccounts(
+      await client.request(
+        CLIENT_METHODS.listAccounts,
+        encodeClientMessage({}),
+      ),
+    );
+  const update = (client: WorkerConnection, json: object) =>
+    client.request(CLIENT_METHODS.updateAccount, encodeClientMessage(json));
+  const [before] = await list(own);
+  const otherBefore = await list(other);
+  await list(ownSecond);
+  for (const [client, patch, code] of [
+    [
+      own,
+      { accountId: "claude-a", userId: "u1", enabled: false },
+      "invalid_params",
+    ],
+    [
+      own,
+      { accountId: "claude-a", name: " \t ", enabled: false },
+      "invalid_params",
+    ],
+    [other, { accountId: "claude-a", enabled: false }, "unknown_account"],
+    [
+      other,
+      { accountId: "openai-compatible-a", enabled: false },
+      "unknown_account",
+    ],
+    [own, { accountId: "claude-missing", enabled: false }, "unknown_account"],
+  ] as const)
+    await assert.rejects(update(client, patch), { code });
+  assert.deepEqual((await list(own))[0], before);
+  assert.deepEqual(await list(other), otherBefore);
+  assert.deepEqual(ownPushes, []);
+  assert.deepEqual(otherPushes, []);
+
+  const pick = () =>
+    clients.machinePool.select("u1", {
+      clientId: identity.clientId,
+      provider: "claude",
+      keyHash: null,
+    });
+  assert.ok(pick().ok, "the account was eligible while enabled");
+  assert.deepEqual(
+    (await update(own, { accountId: "claude-a", name: "  a   b " })).json,
+    {},
+  );
+  assert.deepEqual(
+    (await list(own)).find((p) => p.id === "claude-a"),
+    { ...before, name: "a b" },
+  );
+  await update(own, { accountId: "claude-a", enabled: false });
+  assert.deepEqual(pick(), { ok: false, refusal: "machine-pool-empty" });
+  await update(own, {
+    accountId: "openai-compatible-a",
+    name: "x".repeat(81),
+    enabled: false,
+  });
+  const final = await list(own);
+  assert.deepEqual(
+    final.find((p) => p.id === "claude-a"),
+    { ...before, name: "a b", enabled: false },
+  );
+  assert.deepEqual(
+    final.find((p) => p.id === "openai-compatible-a"),
+    {
+      id: "openai-compatible-a",
+      provider: "openai-compatible",
+      name: "x".repeat(80),
+      enabled: false,
+      needsLogin: false,
+      endpoint,
+    },
+  );
+  assert.deepEqual(await list(ownSecond), final);
+  assert.deepEqual(await list(other), otherBefore);
+  assert.deepEqual(ownPushes.at(-1), {
+    method: CLIENT_METHODS.accountsChanged,
+    json: { accounts: final },
+  });
+  assert.equal(otherPushes.length, 3);
+  for (const push of otherPushes)
+    assert.deepEqual(push, {
+      method: CLIENT_METHODS.accountsChanged,
+      json: { accounts: otherBefore },
+    });
+  const saved = openGatewayState(stateDirs.get(gateway)!, () => {}).profiles;
+  assert.deepEqual(
+    saved.find((p) => p.id === "claude-a"),
+    {
+      id: "claude-a",
+      provider: "claude",
+      name: "a b",
+      enabled: false,
+      tokenFile: claudeFile,
+    },
+  );
+  assert.deepEqual(
+    saved.find((p) => p.id === "openai-compatible-a"),
+    {
+      id: "openai-compatible-a",
+      provider: "openai-compatible",
+      name: "x".repeat(80),
+      enabled: false,
+      endpoint,
+    },
+  );
+});
+
+test("accounts.update that fails to persist sends no push; list sees the edit but restart would load the saved value", async () => {
+  const gateway = await gatewayWithClients();
+  const dir = stateDirs.get(gateway)!;
+  const file = join(dir, "profiles.json");
+  const backup = join(dir, "profiles-before-update.json");
+  const pushes: string[] = [];
+  const client = await dialClient(gateway, await enroll(gateway), pushes);
+  await rename(file, backup);
+  await mkdir(file);
+  try {
+    await assert.rejects(
+      client.request(
+        CLIENT_METHODS.updateAccount,
+        encodeClientMessage({
+          accountId: "claude-a",
+          name: "Unsaved",
+          enabled: false,
+        }),
+      ),
+      { code: "state_write_failed" },
+    );
+  } finally {
+    await rmdir(file);
+    await rename(backup, file);
+  }
+  const [listed] = decodeAccounts(
+    await client.request(CLIENT_METHODS.listAccounts, encodeClientMessage({})),
+  );
+  assert.equal(listed?.name, "Unsaved");
+  assert.equal(listed?.enabled, false);
+  assert.deepEqual(pushes, []);
+  const restored = new ProfileRegistry();
+  restored.restore(openGatewayState(dir, () => {}).profiles);
+  assert.equal(restored.get("claude-a")?.name, "Claude A");
+  assert.equal(restored.get("claude-a")?.enabled, true);
 });
 
 // --- tools and integrations (Task-1397) -----------------------------------
@@ -5171,7 +5359,7 @@ test("a gateway-client 1.6 peer still connects to a 1.15 edge and is served", as
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.15");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.16");
   assert.equal(fake.seen.length, 0);
 });
 
@@ -6004,7 +6192,7 @@ test("tool exposure: localToolsOff and tools.changed reach only a 1.13 connectio
     );
   for (const name of ["a113", "b113"])
     assert.ok(
-      lines.includes(`client ${ids.get(name)} speaks gateway-client/1.15`),
+      lines.includes(`client ${ids.get(name)} speaks gateway-client/1.16`),
     );
   assert.ok(!lines.some((line) => line.includes("tools.changed: failed")));
 });

@@ -7,17 +7,20 @@
  *
  * This is the only place that turns a user id into registry, profile and
  * vault calls for accounts, logins and integration credentials; further user
- * operations are added here, not as a second path. Account and login
- * refusals are `LoginRefusal`s with the client protocol's codes; the others
- * are `UserOperationRefusal`s, whose codes carry no request or upstream text.
+ * operations are added here, not as a second path. Account ownership and
+ * login refusals use `LoginRefusal`; integration and enrollment refusals
+ * use `UserOperationRefusal`. Codes carry no request or upstream text.
  */
 import {
   UNKNOWN_ACCOUNT,
+  type AccountUpdate,
   type ClientCompatAccount,
   type ClientLoginAccount,
   type CompatSave,
   type IntegrationFailure,
 } from "./clientMethods.ts";
+import { INVALID_PARAMS } from "./controlMethods.ts";
+import { WorkerMethodError } from "../workerProtocol/connection.ts";
 import {
   createCompatAccounts,
   type CompatAccountsDeps,
@@ -473,6 +476,8 @@ export interface UserOperations {
   saveCompat(userId: string, input: CompatSave): Promise<string>;
   /** Fills a compatible account's forwarding pair, fenced. */
   fillCompat(profileId: string): Promise<CompatFillOutcome>;
+  /** Sets the supplied metadata on an account the user owns. */
+  updateAccount(userId: string, accountId: string, update: AccountUpdate): void;
   /**
    * Removes the user's account: its login, profile, ownership and leases,
    * and a token file the vault made for it; for a compatible account its
@@ -954,6 +959,23 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     ownedCompat: (userId, accountId) => compatAccounts.owned(userId, accountId),
     saveCompat: (userId, input) => compatAccounts.save(userId, input),
     fillCompat: (profileId) => compatAccounts.fill(profileId),
+    updateAccount(userId, accountId, { name, enabled }) {
+      const profile =
+        compatAccounts.owned(userId, accountId) ??
+        ownedAccount(userId, accountId);
+      const normalized = name?.trim().replace(/\s+/g, " ").slice(0, 80);
+      if (normalized === "")
+        throw new WorkerMethodError(
+          INVALID_PARAMS,
+          "A profile name is required.",
+        );
+      deps.putAccount({
+        ...profile,
+        name: normalized ?? profile.name,
+        enabled: enabled ?? profile.enabled,
+        userId,
+      });
+    },
     removeAccount(userId, accountId) {
       // Removal dominates a save in flight: it runs now, outside the lane.
       if (compatAccounts.owned(userId, accountId)) {

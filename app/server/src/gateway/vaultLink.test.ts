@@ -53,7 +53,8 @@ import {
   type LoginActor,
   type LoginEvent,
 } from "./logins.ts";
-import type { LoginProfile } from "./profiles.ts";
+import type { GatewayProfile, LoginProfile } from "./profiles.ts";
+import { EMPTY_COMPAT_ENDPOINT } from "./compatEndpoint.ts";
 import {
   GATEWAY_VAULT_PROTOCOL,
   GATEWAY_VAULT_VERSION,
@@ -263,6 +264,55 @@ test("an edge with a remote vault forwards Claude and Codex requests", async () 
     assert.ok(!line.includes(CLAUDE_ACCESS), line);
     assert.ok(!line.includes(CODEX_ACCESS), line);
   }
+});
+
+test("login metadata updates refresh the remote vault's profiles without sending compatible metadata", async () => {
+  const v = await vault();
+  const tokenFile = writeAccountFile(v.dir, "claude", "claude-a");
+  const gw = await edge(v.port);
+  await until(linkUp(gw), "the vault link");
+  const clients = gw.clients!;
+  account(gw, "claude-a", "claude", tokenFile);
+  clients.putAccount({
+    userId: "u1",
+    id: "openai-compatible-a",
+    provider: "openai-compatible",
+    name: "Compatible",
+    enabled: true,
+    endpoint: EMPTY_COMPAT_ENDPOINT,
+  });
+  clients.userOperations.updateAccount("u1", "openai-compatible-a", {
+    name: "Updated compatible",
+  });
+  clients.userOperations.updateAccount("u1", "claude-a", {
+    name: "Updated login",
+    enabled: false,
+  });
+  const file = join(v.dir, "vault-inputs.json");
+  const profiles = (): GatewayProfile[] =>
+    existsSync(file)
+      ? (
+          JSON.parse(readFileSync(file, "utf8")) as {
+            profiles: GatewayProfile[];
+          }
+        ).profiles
+      : [];
+  await until(
+    () => profiles().some((p) => p.name === "Updated login"),
+    "updated login in vault inputs",
+  );
+  assert.deepEqual(profiles(), [
+    {
+      id: "claude-a",
+      provider: "claude",
+      name: "Updated login",
+      enabled: false,
+      tokenFile,
+    },
+  ]);
+  // The vault logs discarded profiles, so a filter on the vault's side alone
+  // would not pass this assertion.
+  assert.ok(!v.lines.some((line) => line.startsWith("inputs:")));
 });
 
 test("1424 AC13: a machine lease reaches the remote vault's live leases, and leaves them on revoke", async () => {

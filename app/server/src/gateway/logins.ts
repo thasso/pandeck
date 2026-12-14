@@ -443,7 +443,14 @@ export function createLoginManager(deps: LoginManagerDeps): LoginManager {
         // The credential is in: the account stays, whatever comes next.
         if (state?.registration === login) state.registration = undefined;
         try {
-          deps.putAccount(login.account);
+          // A rename or toggle while the driver ran belongs to the account,
+          // not to the start-time snapshot of this login.
+          const profile = deps.profiles.get(login.accountId);
+          deps.putAccount({
+            ...login.account,
+            name: profile?.name ?? login.account.name,
+            enabled: profile?.enabled ?? login.account.enabled,
+          });
         } catch {
           end(login, "error", "unavailable", ACCOUNT_WRITE_TEXT);
           return;

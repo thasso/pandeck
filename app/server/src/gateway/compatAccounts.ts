@@ -330,8 +330,8 @@ export function createCompatAccounts(deps: CompatAccountsDeps): CompatAccounts {
     }
     // 3. The publication fence: nothing awaits between it and step 4, so a
     // removal that ran meanwhile is never undone.
+    const now = existing ? owned(userId, accountId) : undefined;
     if (existing) {
-      const now = owned(userId, accountId);
       if (!now) compatFailure("unknown_account");
       if (now.endpoint!.revision !== current.revision)
         compatFailure("compat_stale");
@@ -341,8 +341,8 @@ export function createCompatAccounts(deps: CompatAccountsDeps): CompatAccounts {
     deps.putAccount(userId, {
       id: accountId,
       provider: "openai-compatible",
-      name: existing?.name ?? input.name!.trim(),
-      enabled: existing?.enabled ?? true,
+      name: now?.name ?? input.name!.trim(),
+      enabled: now?.enabled ?? true,
       endpoint,
     });
     compat.invalidate(accountId);

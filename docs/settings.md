@@ -649,19 +649,26 @@ and answers once its mirror shows it. Test lists the models through the gateway,
 which adds the key, and saves them only for the endpoint it read: if the
 endpoint changed meanwhile the test answers "The endpoint changed during
 discovery. Test again to discover models for the new settings." Delete removes
-the account and its key on the gateway. Compatible account summaries carry
-`managedByGateway: true`; Settings hides Rename and the enable switch for them,
-since local metadata edits cannot update the gateway. Local endpoint accounts
-retain both controls. The endpoint introduction distinguishes gateway-held URL
-and key in client mode from private local storage otherwise. A gateway that
-predates these accounts refuses every change with "the gateway does not support
+the account and its key on the gateway. Rename and the enable switch work on
+login and compatible accounts with an up-to-date gateway. These changes apply on
+the gateway and to the user's other clients. If an older gateway cannot rename
+or toggle an account, Settings shows "the gateway does not support renaming or
+disabling accounts yet; update it". If the update isn't confirmed, Settings
+shows "The credential gateway didn't confirm this change, so Settings may be out
+of date. Check the account before trying again." If the gateway reports that the
+account is missing, Settings shows "Credential profile not found." A confirmed
+metadata `PATCH` returns the mirrored `profile`, or `profile: null` if there is
+no summary available. Open Settings re-reads on a mirrored rename or toggle
+without dismissing the update's error. Enterprise and Priority are still not
+editable in client mode. A gateway that predates compatible accounts can't
+create or save them. Those actions answer "the gateway does not support
 OpenAI-compatible accounts yet; update it". The gateway replaces the key with
 `[redacted]` in error answers and withholds an error body it cannot check
 ("`/compat` error answers" there).
 
-An edit, a discovery or a rename reaches the account's pi runtime before the
-call returns, including the runtime a running session or one-shot already holds:
-its next request sends the new key, sends none once the key is cleared, and a
+When the server sees an edit, a discovery result or a rename, it updates the
+account's pi runtime, including one a running session or one-shot already holds.
+Its next request sends the new key, sends none once the key is cleared, and a
 model it holds from a replaced origin is refused unsent. A key-less endpoint is
 the established exception: it pairs no credential, so nothing is at risk and
 nothing is refused, and a model held from the replaced origin still sends there,
