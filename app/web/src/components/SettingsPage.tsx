@@ -1375,9 +1375,7 @@ function CredentialProfilesSection({
                   connectionBusy={
                     testing.has(profile.id) || clearing.has(profile.id)
                   }
-                  onToggle={
-                    profile.managedByGateway ? undefined : () => void toggle()
-                  }
+                  onToggle={() => void toggle()}
                   onToggleEnterprise={(enterprise) =>
                     void setCredentialProfileEnterprise(profile.id, enterprise)
                       .then(refresh)
@@ -1397,9 +1395,7 @@ function CredentialProfilesSection({
                   }}
                   {...(!protectedProfile
                     ? {
-                        ...(!profile.managedByGateway
-                          ? { onRename: () => void rename() }
-                          : {}),
+                        onRename: () => void rename(),
                         onDelete: () => void remove(),
                       }
                     : {})}

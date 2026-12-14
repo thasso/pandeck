@@ -97,7 +97,7 @@ import {
   noAccountError,
   deleteCredentialProfile,
   listCredentialProfiles,
-  patchCredentialProfile,
+  patchSettingsCredentialProfile,
   openAiCompatibleEndpointPatch,
   patchOpenAiCompatibleEndpoint,
   subscribeCredentialProfileChanges,
@@ -1071,9 +1071,9 @@ async function handleRequest(
           enterprise?: unknown;
           priority?: unknown;
         }>(req);
-        const profile = patchCredentialProfile(profileId, body);
+        const profile = await patchSettingsCredentialProfile(profileId, body);
         res.writeHead(200, corsJsonHeaders(req));
-        res.end(JSON.stringify({ profile }));
+        res.end(JSON.stringify({ profile: profile ?? null }));
         return;
       }
       if (req.method === "DELETE") {

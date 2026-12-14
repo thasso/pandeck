@@ -63,6 +63,7 @@ import type {
   GatewayCheckUnavailable,
 } from "@assistant/shared";
 import {
+  installRemoteCredentialProfileUpdater,
   mirrorRemoteCredentialProfiles,
   type RemoteCredentialProfile,
 } from "./credentialProfiles.ts";
@@ -74,6 +75,7 @@ import {
 } from "./forgejoSettings.ts";
 import type { GithubGatewayRequest } from "./githubClient.ts";
 import {
+  ACCOUNT_UPDATE_MINOR,
   CLIENT_METHODS,
   FORGEJO_API_MINOR,
   FORGEJO_KEYED_STATUS_MINOR,
@@ -119,6 +121,7 @@ import {
   encodeClientMessage,
   isCompatFailure,
   shownClientVersion,
+  UNKNOWN_ACCOUNT,
   UNKNOWN_LOGIN,
   type ClientAccount,
   type StatusIntegration,
@@ -623,6 +626,43 @@ export function startGatewayClientLink(
     return granting;
   };
 
+  const uninstallProfileUpdater = installRemoteCredentialProfileUpdater(
+    async (accountId, patch) => {
+      if (!(await readyWithin(READY_TIMEOUT_MS))) throw loginUnavailable();
+      const opened = connection;
+      if (!opened) throw loginUnavailable();
+      if (!gatewayClientSpeaks(opened.peerVersion, ACCOUNT_UPDATE_MINOR))
+        throw new Error(
+          "the gateway does not support renaming or disabling accounts yet; update it",
+        );
+      let refusal: Error | undefined;
+      try {
+        await opened.request(
+          CLIENT_METHODS.updateAccount,
+          encodeClientMessage({ accountId, ...patch }),
+        );
+      } catch (err) {
+        refusal = new Error(
+          err instanceof WorkerRequestError && err.code === UNKNOWN_ACCOUNT
+            ? "Credential profile not found."
+            : "The credential gateway didn't confirm this change, so Settings may be out of date. Check the account before trying again.",
+        );
+      }
+      // A failed answer does not prove the registry stayed unchanged. Try
+      // once on the same connection. If that fails, rely on push or reconnect
+      // without changing whether the original update succeeded.
+      try {
+        const listed = await opened.request(
+          CLIENT_METHODS.listAccounts,
+          encodeClientMessage({}),
+        );
+        if (connection === opened) mirror(decodeAccounts(listed));
+      } catch {
+        // Keep the mirror.
+      }
+      if (refusal) throw refusal;
+    },
+  );
   const uninstallLogins = installRemoteLoginPort({
     async start(start) {
       if (!(await readyWithin(READY_TIMEOUT_MS)))
@@ -1481,6 +1521,7 @@ export function startGatewayClientLink(
       closing = true;
       serverLeases.clear();
       uninstall();
+      uninstallProfileUpdater();
       uninstallLogins();
       uninstallCompat();
       uninstallIntegrations();

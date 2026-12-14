@@ -18,6 +18,10 @@
  * - `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker` as in
  *   gateway control 1.x, on this client's leases only.
  *
+ * - From 1.16, `accounts.update {accountId, name?, enabled?}` answers `{}`:
+ *   sets the supplied fields on the user's own login or compatible account.
+ *   At least one field is required and extra keys (including `userId`) are
+ *   refused. Omitted fields and compatible endpoint revisions are unchanged.
  * - `accounts.remove {accountId}` answers `{}`: removes the user's account,
  *   its leases and any login it has running, and the token file the gateway
  *   made for it.
@@ -313,9 +317,9 @@ import type {
  * `localToolsOff` and `github.api`'s `tool`, 1.14 (Task-1631) the GitHub,
  * Slack and Google `integrations.status`, and 1.15 (Task-1632) the Forgejo,
  * Context7 and Brave `integrations.status` and `client.hello` instance.
- * Every 1.x peer still connects.
+ * 1.16 (Task-1616) adds `accounts.update`. Every 1.x peer still connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.15";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.16";
 export const JIRA_API_MINOR = 10;
 /** The minor that adds `keyed.api` (Task-1609): Pandeck sends it to no older edge. */
 export const KEYED_API_MINOR = 11;
@@ -358,6 +362,9 @@ export const INTEGRATION_STATUS_MINOR = 14;
 /** The minor that adds Forgejo, Context7 and Brave status and the hello instance. */
 export const FORGEJO_KEYED_STATUS_MINOR = 15;
 
+/** The minor that adds `accounts.update` (Task-1616). */
+export const ACCOUNT_UPDATE_MINOR = 16;
+
 /** A handshake version as a log may show it: the pattern's, else `unknown`. */
 export function shownClientVersion(version: string | undefined): string {
   return version !== undefined && CLIENT_VERSION_RE.test(version)
@@ -379,6 +386,7 @@ export const CLIENT_METHODS = {
   revoke: "leases.revoke",
   reconcileWorker: "leases.reconcileWorker",
   removeAccount: "accounts.remove",
+  updateAccount: "accounts.update",
   loginStart: "logins.start",
   loginInput: "logins.input",
   loginCancel: "logins.cancel",
@@ -720,6 +728,38 @@ export function decodeAccounts(payload: Payload): ClientAccount[] {
       needsLogin: a.needsLogin,
     };
   });
+}
+
+export interface AccountUpdate {
+  name?: string;
+  enabled?: boolean;
+}
+
+/** The client supplies only the account id and the fields to change. */
+export function decodeAccountUpdate(
+  payload: Payload,
+): AccountUpdate & { accountId: string } {
+  const body = record(payload.json);
+  if (
+    !body ||
+    Object.keys(body).some(
+      (key) => key !== "accountId" && key !== "name" && key !== "enabled",
+    )
+  )
+    invalid("accounts.update request");
+  const { accountId, name, enabled } = body;
+  if (!isProfileId(accountId)) invalid("account id");
+  if (Object.hasOwn(body, "name") && typeof name !== "string")
+    invalid("account name");
+  if (Object.hasOwn(body, "enabled") && typeof enabled !== "boolean")
+    invalid("enabled state");
+  if (name === undefined && enabled === undefined)
+    invalid("accounts.update request");
+  return {
+    accountId,
+    ...(typeof name === "string" ? { name } : {}),
+    ...(typeof enabled === "boolean" ? { enabled } : {}),
+  };
 }
 
 const COMPAT_SAVE_KEYS = new Set([

@@ -11,6 +11,7 @@ import {
   isAutomaticModelOption,
   orderCredentialProfilesByProvider,
   pickerCredentialProfiles,
+  renameCredentialProfile,
   setCredentialProfileEnterprise,
   slotModelOptions,
 } from "./credentialProfiles.ts";
@@ -338,7 +339,7 @@ describe("Automatic preview hint", () => {
   });
 });
 
-describe("enterprise flag", () => {
+describe("account metadata PATCH", () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it("patches only the enterprise flag of the account", async () => {
@@ -351,7 +352,7 @@ describe("enterprise flag", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
     const profile = await setCredentialProfileEnterprise("work", true);
-    expect(profile.enterprise).toBe(true);
+    expect(profile).toMatchObject({ enterprise: true });
     const [url, init] = fetchMock.mock.calls[0] as unknown as [
       string,
       RequestInit,
@@ -359,5 +360,12 @@ describe("enterprise flag", () => {
     expect(url).toMatch(/\/api\/credential-profiles\/work$/);
     expect(init.method).toBe("PATCH");
     expect(JSON.parse(init.body as string)).toEqual({ enterprise: true });
+  });
+
+  it("accepts a confirmed rename even if the mirror has no summary", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ profile: null }));
+    await expect(
+      renameCredentialProfile("work", "Renamed"),
+    ).resolves.toBeNull();
   });
 });

@@ -2066,7 +2066,7 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.15`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.16`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
@@ -2075,22 +2075,28 @@ path above.
   Task-1399, 1.11 `keyed.api`, Task-1609, 1.12 `tempo.api`, Task-1608, 1.13 the
   gateway's `tools.changed`, `tools.list`'s `localToolsOff` and `github.api`'s
   `tool`, Task-1551, 1.14 `integrations.status` for GitHub's personal access
-  token, Slack and Google, Task-1631 and Task-1464, and 1.15 status for Forgejo,
-  Context7 and Brave plus the Forgejo instance in hello, Task-1632. A peer of
-  any 1.x connects). The edge and Pandeck's link speak 1.15. The relay's git
-  credential helper (`relay/gitCredential.ts`) deliberately announces 1.12: it
-  makes one `github.credential` request and answers no gateway request, so
-  announcing 1.13 would invite `tools.changed` pushes it never serves. 1.12 has
-  the PAT minor it needs. On the worker protocol's framing, `client.hello {}`
-  answers `{clientId, userId, forgejoInstance}`. The 1.15 field names the edge's
-  pinned Forgejo instance as a canonical HTTPS base URL (no userinfo, query,
-  fragment, trailing slash or API suffix), or `null` when the edge has no
-  instance. Older edges omit it. The other methods include `accounts.list` and
-  the gateway's `accounts.changed`, `leases.grant`, `leases.client` (the
-  server's own requests, one lease per account and client),
-  `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
-  calling client's leases and its user's accounts only; `accounts.remove`; and
-  the login API below.
+  token, Slack and Google, Task-1631 and Task-1464, 1.15 status for Forgejo,
+  Context7 and Brave plus the Forgejo instance in hello, Task-1632, and 1.16
+  `accounts.update`, Task-1616. A peer of any 1.x connects). The edge and
+  Pandeck's link speak 1.16. The relay's git credential helper
+  (`relay/gitCredential.ts`) deliberately announces 1.12: it makes one
+  `github.credential` request and answers no gateway request, so announcing 1.13
+  would invite `tools.changed` pushes it never serves. 1.12 has the PAT minor it
+  needs. On the worker protocol's framing, `client.hello {}` answers
+  `{clientId, userId, forgejoInstance}`. The 1.15 field names the edge's pinned
+  Forgejo instance as a canonical HTTPS base URL (no userinfo, query, fragment,
+  trailing slash or API suffix), or `null` when the edge has no instance. Older
+  edges omit it. The other methods include `accounts.list` and the gateway's
+  `accounts.changed`, `leases.grant`, `leases.client` (the server's own
+  requests, one lease per account and client), `leases.bindSession`,
+  `leases.revoke` and `leases.reconcileWorker`, all on the calling client's
+  leases and its user's accounts only; `accounts.remove`; and the login API
+  below. From 1.16, `accounts.update {accountId, name?, enabled?}` answers `{}`
+  and edits a login or compatible account owned by the certificate's user. It
+  requires a name or an enabled state and rejects extra keys, including
+  `userId`. The edge trims the name, collapses whitespace and keeps at most 80
+  characters, refusing an empty name. Omitted metadata and the endpoint revision
+  are unchanged.
 - **OpenAI-compatible accounts** (1.9, Task-1610). `accounts.list` and
   `accounts.changed` carry the user's compatible accounts, with
   `needsLogin: false` and
@@ -2437,23 +2443,31 @@ path above.
   for its authorization URL, Codex's URL and code as one `device` message, never
   on the account), Cancel sends `logins.cancel`, also while the gateway's start
   has not answered yet (it is latched and forwarded once the login id is known),
-  and delete calls `accounts.remove`. An OpenAI-compatible account
-  (`remoteCompatAccounts.ts`, gateway client 1.9) is created and edited with
-  `compat.save`; its Test lists models through the relay's
-  `/compat<base path>/models` with a server lease, so the key never reaches the
-  server, and saves them for the revision it read. The mirror holds its endpoint
-  without a key; a revision change counts as an account change, so runtimes
-  register it again. Against an older gateway nothing is sent and the save
-  answers "the gateway does not support OpenAI-compatible accounts yet; update
-  it". The gateway sends a login's events only over current connections, so a
-  lost connection marks the server's running logins interrupted; after the next
-  connect each is cancelled on the gateway. An `unknown_login` answer, to that
-  cancel or to the user's, means the gateway no longer runs it: the dialog ends
-  with "The gateway connection was interrupted. Start the login again." and the
-  account shows the mirror's state. Otherwise the gateway's own terminal event
-  ends it. Known limit: a start whose answer is lost with the connection can
-  leave the gateway's login running until its 10-minute timeout; a retry from
-  the same client rejoins it (without the device code or output it already
+  and delete calls `accounts.remove`. Rename and the enable switch use
+  `accounts.update` on gateway client 1.16 or later. These settings are shared
+  across the user's clients. Disabling an account takes it out of the gateway's
+  machine pool without revoking granted leases. The server sends no update to an
+  older edge. After an attempted update it re-lists once, without retrying the
+  write. A failed list leaves the mirror to the next push or reconnect and does
+  not turn a confirmed update into an error. If the edge cannot save the
+  registry, the change remains in its memory and that write sends no push. The
+  next successful registry write saves it; a restart before then reloads the old
+  value. An OpenAI-compatible account (`remoteCompatAccounts.ts`, gateway client
+  1.9) is created and edited with `compat.save`; its Test lists models through
+  the relay's `/compat<base path>/models` with a server lease, so the key never
+  reaches the server, and saves them for the revision it read. The mirror holds
+  its endpoint without a key; a revision change counts as an account change, so
+  runtimes register it again. Against an older gateway nothing is sent and the
+  save answers "the gateway does not support OpenAI-compatible accounts yet;
+  update it". The gateway sends a login's events only over current connections,
+  so a lost connection marks the server's running logins interrupted; after the
+  next connect each is cancelled on the gateway. An `unknown_login` answer, to
+  that cancel or to the user's, means the gateway no longer runs it: the dialog
+  ends with "The gateway connection was interrupted. Start the login again." and
+  the account shows the mirror's state. Otherwise the gateway's own terminal
+  event ends it. Known limit: a start whose answer is lost with the connection
+  can leave the gateway's login running until its 10-minute timeout; a retry
+  from the same client rejoins it (without the device code or output it already
   sent), a start from elsewhere takes it over, and Cancel ends it. This
   credential ownership does not move Claude's local runtime/transcript
   directories: Pandeck's one-time Default transcript import and startup gate

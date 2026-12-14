@@ -18,6 +18,7 @@ import {
   openAiCompatibleBaseUrlError,
 } from "../../../shared/openAiCompatibleValidation.ts";
 import {
+  ACCOUNT_UPDATE_MINOR,
   APPLY_ANSWER_MAX_BYTES,
   CLIENT_METHODS,
   FORGEJO_API_ANSWER_MAX,
@@ -25,6 +26,7 @@ import {
   FORGEJO_KEYED_STATUS_MINOR,
   COMPAT_ACCOUNTS_MINOR,
   COMPAT_FAILURES,
+  decodeAccountUpdate,
   decodeAccounts,
   decodeCompatSave,
   isCompatFailure,
@@ -78,8 +80,8 @@ function invalidParams(run: () => unknown): void {
 }
 
 describe("the version", () => {
-  test("is 1.15; every 1.x peer is compatible, another major is not", () => {
-    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.15");
+  test("is 1.16; every 1.x peer is compatible, another major is not", () => {
+    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.16");
     const { compatible } = GATEWAY_CLIENT_PROTOCOL;
     expect(compatible("gateway-client/1.0")).toBe(true);
     expect(compatible("gateway-client/1.1")).toBe(true);
@@ -97,6 +99,7 @@ describe("the version", () => {
     expect(compatible("gateway-client/1.13")).toBe(true);
     expect(compatible("gateway-client/1.14")).toBe(true);
     expect(compatible("gateway-client/1.15")).toBe(true);
+    expect(compatible("gateway-client/1.16")).toBe(true);
     expect(compatible("gateway-client/2.0")).toBe(false);
     expect(compatible("gateway-client/0.9")).toBe(false);
     expect(compatible("gateway-control/1.1")).toBe(false);
@@ -133,6 +136,32 @@ describe("the version", () => {
 });
 
 describe("the edge's request decoders", () => {
+  test("1.16 accounts.update takes only an id and at least one typed field", () => {
+    expect(CLIENT_METHODS.updateAccount).toBe("accounts.update");
+    expect(ACCOUNT_UPDATE_MINOR).toBe(16);
+    expect(
+      gatewayClientSpeaks(GATEWAY_CLIENT_VERSION, ACCOUNT_UPDATE_MINOR),
+    ).toBe(true);
+    expect(
+      gatewayClientSpeaks("gateway-client/1.15", ACCOUNT_UPDATE_MINOR),
+    ).toBe(false);
+    for (const json of [
+      { accountId: "claude-a", name: "A" },
+      { accountId: "claude-a", enabled: false },
+      { accountId: "claude-a", name: "A", enabled: true },
+    ])
+      expect(decodeAccountUpdate({ json })).toEqual(json);
+    for (const json of [
+      { accountId: "claude-a" },
+      { accountId: "claude-a", name: 7 },
+      { accountId: "claude-a", enabled: "false" },
+      { accountId: "bad/id", enabled: true },
+      { accountId: "claude-a", enabled: true, extra: 7 },
+      { accountId: "claude-a", enabled: true, userId: "u1" },
+    ])
+      invalidParams(() => decodeAccountUpdate({ json }));
+  });
+
   test("tools.prepare reads as tools.call", () => {
     expect(
       decodeToolPrepare({

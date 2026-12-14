@@ -723,7 +723,7 @@ test("client mode: a gateway compatible account is mirrored keyless; a revision 
       "openai-compatible",
     );
     const summary = credentialProfileSummaryById(compat(1).id);
-    assert.equal(summary?.managedByGateway, true);
+    // Direct local registry methods cannot write the gateway's mirror.
     assert.throws(
       () => renameCredentialProfile(compat(1).id, "Renamed"),
       /gateway manages/,

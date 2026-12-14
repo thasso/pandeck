@@ -392,7 +392,7 @@ async function patchCredentialProfile(
     enterprise?: boolean;
     priority?: number;
   },
-): Promise<CredentialProfileSummary> {
+): Promise<CredentialProfileSummary | null> {
   const res = await fetch(
     `${serverHttpOrigin()}/api/credential-profiles/${encodeURIComponent(id)}`,
     {
@@ -402,10 +402,11 @@ async function patchCredentialProfile(
     },
   );
   const body = (await res.json().catch(() => null)) as {
-    profile?: CredentialProfileSummary;
+    profile?: CredentialProfileSummary | null;
     error?: string;
   } | null;
-  if (!res.ok || !body?.profile)
+  // The gateway can confirm an update before a summary is available here.
+  if (!res.ok || body?.profile === undefined)
     throw new Error(body?.error || `Request failed (${res.status})`);
   return body.profile;
 }
@@ -413,14 +414,14 @@ async function patchCredentialProfile(
 export function renameCredentialProfile(
   id: string,
   name: string,
-): Promise<CredentialProfileSummary> {
+): Promise<CredentialProfileSummary | null> {
   return patchCredentialProfile(id, { name });
 }
 
 export function setCredentialProfileEnabled(
   id: string,
   enabled: boolean,
-): Promise<CredentialProfileSummary> {
+): Promise<CredentialProfileSummary | null> {
   return patchCredentialProfile(id, { enabled });
 }
 
@@ -431,7 +432,7 @@ export function setCredentialProfileEnabled(
 export function setCredentialProfileEnterprise(
   id: string,
   enterprise: boolean,
-): Promise<CredentialProfileSummary> {
+): Promise<CredentialProfileSummary | null> {
   return patchCredentialProfile(id, { enterprise });
 }
 
@@ -439,7 +440,7 @@ export function setCredentialProfileEnterprise(
 export function setCredentialProfilePriority(
   id: string,
   priority: number,
-): Promise<CredentialProfileSummary> {
+): Promise<CredentialProfileSummary | null> {
   return patchCredentialProfile(id, { priority });
 }
 

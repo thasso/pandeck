@@ -97,6 +97,7 @@ import {
   TOOLS_CHANGED_MINOR,
   UNKNOWN_ACCOUNT,
   decodeAccountId,
+  decodeAccountUpdate,
   decodeClientGrant,
   decodeCompatSave,
   decodeGitCredentialRequest,
@@ -1513,6 +1514,13 @@ export async function startClientListener(
     [CLIENT_METHODS.removeAccount]: (payload, client) => {
       const accountId = decodeAccountId(payload);
       loginCall(() => userOperations.removeAccount(client.userId, accountId));
+      return encodeControlDone();
+    },
+    [CLIENT_METHODS.updateAccount]: (payload, client) => {
+      const { accountId, ...update } = decodeAccountUpdate(payload);
+      loginCall(() =>
+        userOperations.updateAccount(client.userId, accountId, update),
+      );
       return encodeControlDone();
     },
     // 1.9 (Task-1610): the user is the certificate's, never the payload's.
