@@ -437,12 +437,25 @@ or `settings_request_input` can still store one, as for Slack.
 In gateway client mode (Task-1607, `docs/pull-requests.md` "Forgejo through the
 gateway (client mode)") Forgejo runs with the token the user stored on the
 gateway's page. `ForgejoSettings.credentialStore` is then `"gateway"` (otherwise
-`"local"`). Settings → Forgejo keeps the toggle, base URL and default owner and
-hides the token field. It says the token is kept on the gateway, and that the
-base URL must name the gateway's instance. A save sends no token, and the server
-refuses a patch carrying one before anything is read or written. Test asks the
-gateway for `/version` and `/user` and calls no Forgejo directly. A local token
-stays stored and unread, as for Google.
+`"local"`). From gateway client 1.15 (Task-1632), the edge names its instance in
+`client.hello`. Pandeck remembers it in `forgejo.json` as `gatewayBaseUrl`
+without replacing the local URL or token. An explicit `null` in hello means
+there is no gateway instance and is remembered as an empty URL. The remembered
+value applies across disconnects and restarts. A failed write still takes effect
+in memory and is retried on the next connect. A malformed hello field leaves the
+last value alone; an older edge clears it and restores the local fallback. The
+public `baseUrl` is the effective URL and `baseUrlFrom` says `"gateway"` or
+`"local"`.
+
+Settings → Forgejo keeps the toggle and default owner but shows the instance
+read-only in every client state. The server refuses token patches before reading
+settings, and refuses a different URL before writing or changing credentials:
+"In client mode Forgejo uses your gateway's instance; its base URL is not set
+here." An equal URL is ignored. The card checks the token on open, even when
+disabled, shows the gateway's answer, and replaces "Test saved settings" with
+"Check again". Tests make no separate Forgejo API call when the gateway supports
+status. For an older edge, an enabled test still calls `/version` and `/user`
+when a URL is known.
 
 ### Context7 and Web Search in client mode
 
@@ -454,14 +467,17 @@ Settings → Context7 and Settings → Web Search keep the toggle and hide the k
 field; each says the key is kept on the gateway and is entered there. A save
 sends no key, and the server refuses a patch carrying one with a fixed text
 before anything is written; clearing the local key and the toggle still apply.
-Test ("Test the gateway's key") sends the same probe as the local Test through
-the gateway and reports its fixed failure text. The tools never read a local key
-and never fall back to one, even when the gateway is older than client 1.11 or
-not connected: the call fails with a fixed text instead. Tool inputs and results
-are unchanged, except that an upstream failure names the HTTP status without the
-upstream body, and a request whose serialized form passes 1 MiB fails with a
-fixed text naming 1 MiB. `web_fetch` needs no key and is unchanged. A local key
-stays stored and unread, as for Forgejo.
+The cards check the gateway on open even when disabled, show whether its key is
+stored and accepted, and replace "Test the gateway's key" with "Check again". On
+gateway client 1.15 or later the edge runs the probe in `integrations.status`
+with `check: true`; there is no second `keyed.api` call. For an older edge an
+enabled test still sends the earlier probe through `keyed.api`. The tools never
+read a local key and never fall back to one, even when the gateway is older than
+client 1.11 or not connected: the call fails with a fixed text instead. Tool
+inputs and results are unchanged, except that an upstream failure names the HTTP
+status without the upstream body, and a request whose serialized form passes 1
+MiB fails with a fixed text naming 1 MiB. `web_fetch` needs no key and is
+unchanged. A local key stays stored and unread, as for Forgejo.
 
 ### Tempo in client mode
 

@@ -55,6 +55,8 @@
  * Gateway client 1.14 (Task-1631, Task-1464): Settings → GitHub, Slack and
  * Google read the gateway's personal access token and connections with
  * `integrations.status`, sent only to an edge that named 1.14 or later.
+ * In 1.15 Forgejo, Context7 and Brave get the same status check, and the
+ * link remembers the Forgejo instance from hello.
  */
 import type {
   GatewayCheckReason,
@@ -66,10 +68,15 @@ import {
 } from "./credentialProfiles.ts";
 import { errorText } from "./errors.ts";
 import type { ForgejoGatewayRequest } from "./forgejoClient.ts";
+import {
+  forgetGatewayForgejoInstance,
+  rememberGatewayForgejoInstance,
+} from "./forgejoSettings.ts";
 import type { GithubGatewayRequest } from "./githubClient.ts";
 import {
   CLIENT_METHODS,
   FORGEJO_API_MINOR,
+  FORGEJO_KEYED_STATUS_MINOR,
   COMPAT_ACCOUNTS_MINOR,
   COMPAT_FAILURES,
   GATEWAY_CLIENT_PROTOCOL,
@@ -90,10 +97,13 @@ import {
   decodeCompatSaved,
   decodeFileAnswer,
   decodeForgejoApiAnswer,
+  decodeForgejoInstance,
+  decodeForgejoStatusAnswer,
   decodeGithubApiAnswer,
   decodeGithubPatStatusAnswer,
   decodeGoogleStatusAnswer,
   decodeIntegrationStatus,
+  decodeKeyedStatusAnswer,
   decodeSlackStatusAnswer,
   decodeLocalToolsOff,
   decodeLoginEvent,
@@ -111,6 +121,7 @@ import {
   shownClientVersion,
   UNKNOWN_LOGIN,
   type ClientAccount,
+  type StatusIntegration,
 } from "./gateway/clientMethods.ts";
 import {
   decodeLeaseGranted,
@@ -178,14 +189,14 @@ import {
 import type { EngineGatewayAccess } from "./workerProtocol/engineMethods.ts";
 import { dialUnixSocket } from "./workerProtocol/unixSocketTransport.ts";
 
-/** A 1.14 status read: the decoded answer, an older edge, or a closed reason. */
+/** A gateway status read: the decoded answer, an older edge, or a closed reason. */
 type GatewayStatusAnswer<A> =
   | { ok: true; value: A }
   | { ok: "outdated"; peerVersion: string | undefined }
   | { ok: false; reason: GatewayCheckReason };
 
-/** A Slack or Google read that got no answer about the connection. */
-function gatewayConnectionFailure(
+/** A status read that got no answer about the credential. */
+function gatewayStatusFailure(
   answer: Exclude<GatewayStatusAnswer<unknown>, { ok: true }>,
 ): { state: "outdated" } | GatewayCheckUnavailable {
   return answer.ok === "outdated"
@@ -392,9 +403,11 @@ export function startGatewayClientLink(
     let opened: WorkerConnection | undefined;
     try {
       opened = await dial();
-      const { clientId, userId } = decodeClientIdentity(
-        await opened.request(CLIENT_METHODS.hello, encodeClientMessage({})),
+      const hello = await opened.request(
+        CLIENT_METHODS.hello,
+        encodeClientMessage({}),
       );
+      const { clientId, userId } = decodeClientIdentity(hello);
       mirror(
         decodeAccounts(
           await opened.request(
@@ -422,6 +435,24 @@ export function startGatewayClientLink(
         return;
       }
       applyListing(listing.tools, listing.localToolsOff);
+      forgejo.connected(
+        gatewayClientSpeaks(opened.peerVersion, FORGEJO_API_MINOR),
+      );
+      // Publish the connection only after the effective URL reflects this edge.
+      try {
+        if (
+          gatewayClientSpeaks(opened.peerVersion, FORGEJO_KEYED_STATUS_MINOR)
+        ) {
+          const instance = decodeForgejoInstance(hello);
+          if (instance === undefined)
+            log("the gateway did not name a valid Forgejo instance");
+          else rememberGatewayForgejoInstance(instance ?? "");
+        } else {
+          forgetGatewayForgejoInstance();
+        }
+      } catch {
+        log("could not update the remembered Forgejo instance");
+      }
       connection = opened;
       stateChanged();
       log(`the gateway speaks ${shownClientVersion(opened.peerVersion)}`);
@@ -432,9 +463,6 @@ export function startGatewayClientLink(
       void readIntegrationStatus(opened);
       github.connected(
         gatewayClientSpeaks(opened.peerVersion, GITHUB_API_PAT_MINOR),
-      );
-      forgejo.connected(
-        gatewayClientSpeaks(opened.peerVersion, FORGEJO_API_MINOR),
       );
     } catch (err) {
       log(`unavailable: ${failure(err)}`);
@@ -698,15 +726,13 @@ export function startGatewayClientLink(
     }
   };
   /**
-   * One 1.14 `integrations.status` read (Task-1631) for GitHub, Slack or
-   * Google, bounded like a tool read. An edge older than 1.14 is never
-   * asked (`outdated`). Every failure is a closed reason: the edge's
-   * refusal code mapped by {@link gatewayCheckReason}, and no connection, a
-   * timeout or a malformed answer `gateway_unavailable`; the edge's text is
-   * never kept.
+   * One `integrations.status` read bounded like a tool read. Edges older
+   * than the integration's minor are not asked. Refusals, timeouts and
+   * malformed answers become closed reasons; no edge text is kept.
    */
   const gatewayStatusRequest = async <A>(
-    integration: "github" | "slack" | "google",
+    integration: Exclude<StatusIntegration, "atlassian">,
+    minor: number,
     check: boolean,
     decode: (payload: Payload) => A,
   ): Promise<GatewayStatusAnswer<A>> => {
@@ -714,7 +740,7 @@ export function startGatewayClientLink(
       return { ok: false, reason: "gateway_unavailable" };
     const opened = connection;
     if (!opened) return { ok: false, reason: "gateway_unavailable" };
-    if (!gatewayClientSpeaks(opened.peerVersion, INTEGRATION_STATUS_MINOR))
+    if (!gatewayClientSpeaks(opened.peerVersion, minor))
       return { ok: "outdated", peerVersion: opened.peerVersion };
     const method = CLIENT_METHODS.integrationStatus;
     try {
@@ -727,14 +753,11 @@ export function startGatewayClientLink(
         () => ({ ok: false, reason: "gateway_unavailable" }),
       );
     } catch (err) {
-      const cause = err instanceof UndecodableAnswer ? err.cause : err;
-      log(`${method} (${integration}): ${failure(cause)}`);
-      return {
-        ok: false,
-        reason: gatewayCheckReason(
-          err instanceof WorkerRequestError ? err.code : undefined,
-        ),
-      };
+      const reason = gatewayCheckReason(
+        err instanceof WorkerRequestError ? err.code : undefined,
+      );
+      log(`${method} (${integration}): ${reason}`);
+      return { ok: false, reason };
     }
   };
   /**
@@ -979,6 +1002,7 @@ export function startGatewayClientLink(
     async githubPat(check) {
       const answer = await gatewayStatusRequest(
         "github",
+        INTEGRATION_STATUS_MINOR,
         check,
         decodeGithubPatStatusAnswer,
       );
@@ -1002,10 +1026,11 @@ export function startGatewayClientLink(
     async slack() {
       const answer = await gatewayStatusRequest(
         "slack",
+        INTEGRATION_STATUS_MINOR,
         false,
         decodeSlackStatusAnswer,
       );
-      if (answer.ok !== true) return gatewayConnectionFailure(answer);
+      if (answer.ok !== true) return gatewayStatusFailure(answer);
       const slack = answer.value;
       if (slack.connected)
         return {
@@ -1017,13 +1042,45 @@ export function startGatewayClientLink(
     async google() {
       const answer = await gatewayStatusRequest(
         "google",
+        INTEGRATION_STATUS_MINOR,
         false,
         decodeGoogleStatusAnswer,
       );
-      if (answer.ok !== true) return gatewayConnectionFailure(answer);
+      if (answer.ok !== true) return gatewayStatusFailure(answer);
       const google = answer.value;
       if (google.connected) return { state: "connected", email: google.email };
       return gatewayConnectionProblem(google.problem);
+    },
+    async forgejo(check) {
+      const answer = await gatewayStatusRequest(
+        "forgejo",
+        FORGEJO_KEYED_STATUS_MINOR,
+        check,
+        decodeForgejoStatusAnswer,
+      );
+      if (answer.ok !== true) return gatewayStatusFailure(answer);
+      const { token } = answer.value;
+      if (token === null) return { state: "off" };
+      if (!token.configured) return { state: "absent" };
+      const identity = token.login === undefined ? {} : { login: token.login };
+      return token.problem === undefined
+        ? { state: "connected", ...identity }
+        : { state: "problem", problem: token.problem, ...identity };
+    },
+    async apiKey(service, check) {
+      const answer = await gatewayStatusRequest(
+        service,
+        FORGEJO_KEYED_STATUS_MINOR,
+        check,
+        decodeKeyedStatusAnswer,
+      );
+      if (answer.ok !== true) return gatewayStatusFailure(answer);
+      const { key } = answer.value;
+      if (key === null) return { state: "off" };
+      if (!key.configured) return { state: "absent" };
+      return key.problem === undefined
+        ? { state: "connected" }
+        : { state: "problem", problem: key.problem };
     },
   });
   /**

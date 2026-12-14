@@ -160,6 +160,7 @@ export const settingsFixture: AppSettings = {
     enabled: true,
     tokenConfigured: true,
     baseUrl: "https://git.example.com",
+    baseUrlFrom: "local",
     defaultOwner: "example",
     credentialStore: "local",
   },

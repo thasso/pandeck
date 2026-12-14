@@ -23,6 +23,11 @@ import { DATA_DIR } from "./config.ts";
 import { createPrivateJsonFile } from "./privateJsonFile.ts";
 import { deadlineSignal } from "./httpRetry.ts";
 import { keyedGatewayCall, keyedGatewayPort } from "./remoteKeyedApi.ts";
+import {
+  GATEWAY_STATUS_UNAVAILABLE,
+  keyedGatewayTestResult,
+  remoteGatewayStatusPort,
+} from "./remoteIntegrations.ts";
 
 const BRAVE_SETTINGS_DIR = join(DATA_DIR, "settings");
 const BRAVE_CONFIG_PATH = join(BRAVE_SETTINGS_DIR, "brave.json");
@@ -110,12 +115,17 @@ export function getBraveToolConfig(): { apiKey: string } | { gateway: true } {
 export async function testBraveSettings(
   signal?: AbortSignal,
 ): Promise<BraveConnectionStatus> {
-  const config = normalizeConfig(readFile());
   const checkedAt = Date.now();
+  const gateway = keyedGatewayPort()
+    ? ((await remoteGatewayStatusPort()?.apiKey("brave", true)) ??
+      GATEWAY_STATUS_UNAVAILABLE)
+    : undefined;
+  const result = { checkedAt, ...(gateway === undefined ? {} : { gateway }) };
+  const config = normalizeConfig(readFile());
   if (!config.enabled) {
-    return { ok: true, checkedAt, message: "Web search is disabled." };
+    return { ...result, ok: true, message: "Web search is disabled." };
   }
-  if (keyedGatewayPort()) {
+  if (gateway?.state === "outdated") {
     try {
       await keyedGatewayCall(
         "brave",
@@ -124,14 +134,16 @@ export async function testBraveSettings(
         deadlineSignal(15_000, signal),
       );
     } catch (err) {
-      return { ok: false, checkedAt, message: (err as Error).message };
+      return { ...result, ok: false, message: (err as Error).message };
     }
     return {
+      ...result,
       ok: true,
-      checkedAt,
       message: "The gateway's Brave Search API key is valid.",
     };
   }
+  if (gateway)
+    return { ...result, ...keyedGatewayTestResult("brave", gateway) };
   if (!config.apiKey) {
     return {
       ok: false,

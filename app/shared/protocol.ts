@@ -1098,6 +1098,7 @@ export interface BraveConnectionStatus {
   ok: boolean;
   checkedAt: number;
   message: string;
+  gateway?: KeyedGatewayStatus;
 }
 
 /** Public Context7 docs-search configuration shown in settings; secret-free. */
@@ -1122,6 +1123,7 @@ export interface Context7ConnectionStatus {
   ok: boolean;
   checkedAt: number;
   message: string;
+  gateway?: KeyedGatewayStatus;
 }
 
 /** Public, non-secret GitHub integration configuration shown in settings. */
@@ -1245,6 +1247,29 @@ export type GoogleGatewayView =
 
 export type GoogleGatewayStatus = GoogleGatewayView | GatewayCheckUnavailable;
 
+/** Why a stored Forgejo token or keyed service credential cannot be used. */
+export type GatewayCredentialProblem = "rejected" | "reconnect";
+
+/** What the gateway answered about its Forgejo token. `off`: no instance. */
+export type ForgejoGatewayView =
+  | { state: "connected"; login?: string }
+  | { state: "absent" }
+  | { state: "problem"; problem: GatewayCredentialProblem; login?: string }
+  | { state: "off" }
+  | { state: "outdated" };
+
+export type ForgejoGatewayStatus = ForgejoGatewayView | GatewayCheckUnavailable;
+
+/** What the gateway answered about a Context7 or Brave key. `off`: service disabled. */
+export type KeyedGatewayView =
+  | { state: "connected" }
+  | { state: "absent" }
+  | { state: "problem"; problem: GatewayCredentialProblem }
+  | { state: "off" }
+  | { state: "outdated" };
+
+export type KeyedGatewayStatus = KeyedGatewayView | GatewayCheckUnavailable;
+
 /**
  * Public, non-secret Forgejo integration configuration shown in settings.
  * Forgejo is self-hosted, so unlike GitHub the instance base URL is user
@@ -1252,8 +1277,10 @@ export type GoogleGatewayStatus = GoogleGatewayView | GatewayCheckUnavailable;
  */
 export interface ForgejoSettings {
   enabled: boolean;
-  /** Base URL of the Forgejo/Gitea instance, e.g. https://git.example.com. */
+  /** Effective Forgejo/Gitea instance base URL, e.g. https://git.example.com. */
   baseUrl: string;
+  /** Whether `baseUrl` comes from this server or the gateway's hello. */
+  baseUrlFrom: "local" | "gateway";
   /** Whether an access token is saved server-side. The token itself is never sent to the browser. */
   tokenConfigured: boolean;
   /** Optional default owner (org or user) used when a tool call omits one. */
@@ -1283,6 +1310,7 @@ export interface ForgejoConnectionStatus {
   login?: string;
   /** Reported Forgejo/Gitea server version, when known. */
   version?: string;
+  gateway?: ForgejoGatewayStatus;
 }
 
 /**
@@ -8624,15 +8652,23 @@ export type ClientMessage =
   /** Persist web-search (Brave) settings. The API key is stored server-side and not echoed. */
   | { type: "updateBraveSettings"; patch: BraveSettingsPatch }
   /** Persist web-search (Brave) settings, then verify the API key. */
-  | { type: "saveAndTestBraveSettings"; patch: BraveSettingsPatch }
+  | {
+      type: "saveAndTestBraveSettings";
+      patch: BraveSettingsPatch;
+      checkId?: number;
+    }
   /** Test saved web-search (Brave) settings without exposing secret values. */
-  | { type: "testBraveSettings" }
+  | { type: "testBraveSettings"; checkId?: number }
   /** Persist Context7 settings. The API key is stored server-side and not echoed. */
   | { type: "updateContext7Settings"; patch: Context7SettingsPatch }
   /** Persist Context7 settings, then verify the API key. */
-  | { type: "saveAndTestContext7Settings"; patch: Context7SettingsPatch }
+  | {
+      type: "saveAndTestContext7Settings";
+      patch: Context7SettingsPatch;
+      checkId?: number;
+    }
   /** Test saved Context7 settings without exposing secret values. */
-  | { type: "testContext7Settings" }
+  | { type: "testContext7Settings"; checkId?: number }
   /** Persist GitHub integration settings. The token is stored server-side and not echoed. */
   | { type: "updateGithubSettings"; patch: GithubSettingsPatch }
   /** Persist GitHub integration settings, then verify the token. */
@@ -8646,9 +8682,13 @@ export type ClientMessage =
   /** Persist Forgejo integration settings. The token is stored server-side and not echoed. */
   | { type: "updateForgejoSettings"; patch: ForgejoSettingsPatch }
   /** Persist Forgejo integration settings, then verify the token. */
-  | { type: "saveAndTestForgejoSettings"; patch: ForgejoSettingsPatch }
+  | {
+      type: "saveAndTestForgejoSettings";
+      patch: ForgejoSettingsPatch;
+      checkId?: number;
+    }
   /** Test the saved Forgejo token without exposing secret values. */
-  | { type: "testForgejoSettings" }
+  | { type: "testForgejoSettings"; checkId?: number }
   /**
    * Start receiving a domain list's broadcasts (see {@link BroadcastTopic}).
    * A topic named in `digests` answers with its compact revision digest; other
@@ -9245,11 +9285,13 @@ export type ServerMessage =
       type: "braveStatus";
       status: BraveConnectionStatus;
       settings: AppSettings;
+      checkId?: number;
     }
   | {
       type: "context7Status";
       status: Context7ConnectionStatus;
       settings: AppSettings;
+      checkId?: number;
     }
   | {
       type: "githubStatus";
@@ -9262,6 +9304,7 @@ export type ServerMessage =
       type: "forgejoStatus";
       status: ForgejoConnectionStatus;
       settings: AppSettings;
+      checkId?: number;
     }
   /**
    * The `sessions` topic's subscribe answer: the live projection (archived
@@ -9707,7 +9750,8 @@ export type ServerMessage =
       type: "error";
       message: string;
       /** Correlates a client-mode Settings gateway check that could not build its reply. */
-      integration?: "github" | "slack" | "google";
+      integration?:
+        "github" | "slack" | "google" | "forgejo" | "context7" | "brave";
       checkId?: number;
       requestId?: string;
       /** The object that failed, so the client can report it there. */

@@ -16,6 +16,7 @@ import {
   type KeyedRequest,
 } from "./remoteKeyedApi.ts";
 import { SecretDestinationError, secretStore } from "./secretStore.ts";
+import { installTestGatewayStatusPort } from "./test/gatewayStatusPort.ts";
 
 const FIXTURE_KEY = "fixture-context7-key";
 const SEARCH = new URL(`${CONTEXT7_API_BASE}/search`);
@@ -140,28 +141,96 @@ test("client mode: a key patch is refused with nothing written; clear and enable
   );
 });
 
-test("client mode: the Test asks the gateway with today's probe query and shows its fixed text", async () => {
-  const valid = gatewayMode({ ok: true, body: '{"results":[]}' });
-  assert.deepEqual(pick(await testContext7Settings()), {
-    ok: true,
-    message: "The gateway's Context7 API key is valid.",
+test("client mode: an old edge still gets the Context7 probe when enabled", async () => {
+  const removeStatus = installTestGatewayStatusPort({
+    apiKey: async () => ({ state: "outdated" }),
   });
-  assert.deepEqual(valid.seen, [
-    {
-      service: "context7",
-      route: "libs.search",
-      query: { libraryName: "react" },
-    },
-  ]);
-  uninstall();
-  const rejected = gatewayMode({ ok: false, code: "key_rejected" });
-  assert.deepEqual(pick(await testContext7Settings()), {
-    ok: false,
-    message:
-      "Context7 rejected the gateway's key; replace it on the gateway's page.",
-  });
-  assert.equal(rejected.read.mock.calls.length, 0);
-  assert.equal(rejected.fetchMock.mock.calls.length, 0);
+  try {
+    const valid = gatewayMode({ ok: true, body: '{"results":[]}' });
+    const status = await testContext7Settings();
+    assert.deepEqual(status.gateway, { state: "outdated" });
+    assert.deepEqual(pick(status), {
+      ok: true,
+      message: "The gateway's Context7 API key is valid.",
+    });
+    assert.deepEqual(valid.seen, [
+      {
+        service: "context7",
+        route: "libs.search",
+        query: { libraryName: "react" },
+      },
+    ]);
+    uninstall();
+    const rejected = gatewayMode({ ok: false, code: "key_rejected" });
+    assert.deepEqual(pick(await testContext7Settings()), {
+      ok: false,
+      message:
+        "Context7 rejected the gateway's key; replace it on the gateway's page.",
+    });
+    assert.equal(rejected.read.mock.calls.length, 0);
+    assert.equal(rejected.fetchMock.mock.calls.length, 0);
+    updateContext7Settings({ enabled: false });
+    const { checkedAt: _at, ...off } = await testContext7Settings();
+    assert.deepEqual(off, {
+      ok: true,
+      message: "Context7 docs search is disabled.",
+      gateway: { state: "outdated" },
+    });
+    assert.equal(rejected.seen.length, 1);
+  } finally {
+    removeStatus();
+  }
+});
+
+test("client mode: the 1.15 Context7 status supplies the result without a second probe", async () => {
+  const { seen, fetchMock, read } = gatewayMode({ ok: true, body: "{}" });
+  const cases = [
+    [{ state: "connected" }, true, "The gateway's Context7 API key is valid."],
+    [{ state: "absent" }, false, "No Context7 API key on your gateway."],
+    [
+      { state: "problem", problem: "rejected" },
+      false,
+      "Context7 no longer accepts the API key on your gateway.",
+    ],
+    [
+      { state: "problem", problem: "reconnect" },
+      false,
+      "The Context7 API key on your gateway must be entered again.",
+    ],
+    [{ state: "off" }, false, "Your gateway does not serve Context7."],
+    [
+      { state: "unavailable", reason: "vault_locked" },
+      false,
+      "Could not check your gateway.",
+    ],
+  ] as const;
+  const apiKey = vi.fn(async () => gateway);
+  let gateway: (typeof cases)[number][0] = cases[0][0];
+  const removeStatus = installTestGatewayStatusPort({ apiKey });
+  try {
+    for (const [view, ok, message] of cases) {
+      gateway = view;
+      const { checkedAt, ...status } = await testContext7Settings();
+      assert.equal(typeof checkedAt, "number");
+      assert.deepEqual(status, { ok, message, gateway });
+    }
+    updateContext7Settings({ enabled: false });
+    const { checkedAt: _at, ...off } = await testContext7Settings();
+    assert.deepEqual(off, {
+      ok: true,
+      message: "Context7 docs search is disabled.",
+      gateway,
+    });
+    assert.deepEqual(
+      apiKey.mock.calls,
+      Array.from({ length: cases.length + 1 }, () => ["context7", true]),
+    );
+    assert.deepEqual(seen, []);
+    assert.equal(fetchMock.mock.calls.length, 0);
+    assert.equal(read.mock.calls.length, 0);
+  } finally {
+    removeStatus();
+  }
 });
 
 function pick(status: { ok: boolean; message: string }) {

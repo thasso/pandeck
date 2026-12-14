@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, test, vi } from "vitest";
 import { getSettings } from "../../settings.ts";
+import { installRemoteForgejo } from "../../remoteForgejo.ts";
 import { saveSettings } from "../../settingsService.ts";
 import { settingsTools } from "./settingsTools.ts";
 import { validateClientMessage } from "../../validateClientMessage.ts";
@@ -30,6 +31,22 @@ type Entry = {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+test("a Forgejo enable-only leaf write is allowed in client mode", async () => {
+  const before = getSettings().forgejo.enabled;
+  const handle = installRemoteForgejo({
+    call: () => Promise.reject(new Error("unexpected call")),
+  });
+  try {
+    await call(settingsUpdate, {
+      changes: [{ path: "forgejo.enabled", value: !before }],
+    });
+    assert.equal(getSettings().forgejo.enabled, !before);
+  } finally {
+    handle.uninstall();
+    await saveSettings({ forgejo: { enabled: before } });
+  }
 });
 
 test("endpoint accounts have no legacy settings tool path, AppSettings field or WebSocket mutations", async () => {

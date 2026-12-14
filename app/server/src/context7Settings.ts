@@ -26,6 +26,11 @@ import { DATA_DIR } from "./config.ts";
 import { createPrivateJsonFile } from "./privateJsonFile.ts";
 import { deadlineSignal } from "./httpRetry.ts";
 import { keyedGatewayCall, keyedGatewayPort } from "./remoteKeyedApi.ts";
+import {
+  GATEWAY_STATUS_UNAVAILABLE,
+  keyedGatewayTestResult,
+  remoteGatewayStatusPort,
+} from "./remoteIntegrations.ts";
 import { secretStore } from "./secretStore.ts";
 
 const CONTEXT7_SETTINGS_DIR = join(DATA_DIR, "settings");
@@ -124,16 +129,21 @@ export async function getContext7ToolConfig(
 export async function testContext7Settings(
   signal?: AbortSignal,
 ): Promise<Context7ConnectionStatus> {
-  const config = normalizeConfig(readFile());
   const checkedAt = Date.now();
+  const gateway = keyedGatewayPort()
+    ? ((await remoteGatewayStatusPort()?.apiKey("context7", true)) ??
+      GATEWAY_STATUS_UNAVAILABLE)
+    : undefined;
+  const result = { checkedAt, ...(gateway === undefined ? {} : { gateway }) };
+  const config = normalizeConfig(readFile());
   if (!config.enabled) {
     return {
+      ...result,
       ok: true,
-      checkedAt,
       message: "Context7 docs search is disabled.",
     };
   }
-  if (keyedGatewayPort()) {
+  if (gateway?.state === "outdated") {
     try {
       await keyedGatewayCall(
         "context7",
@@ -142,14 +152,16 @@ export async function testContext7Settings(
         deadlineSignal(15_000, signal),
       );
     } catch (err) {
-      return { ok: false, checkedAt, message: (err as Error).message };
+      return { ...result, ok: false, message: (err as Error).message };
     }
     return {
+      ...result,
       ok: true,
-      checkedAt,
       message: "The gateway's Context7 API key is valid.",
     };
   }
+  if (gateway)
+    return { ...result, ...keyedGatewayTestResult("context7", gateway) };
   const url = new URL(`${CONTEXT7_API_BASE}/libs/search`);
   url.searchParams.set("libraryName", "react");
   const apiKey = await secretStore.read("context7.apiKey", url);

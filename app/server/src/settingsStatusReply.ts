@@ -1,6 +1,6 @@
 /**
- * The reply to a Settings → GitHub, Slack or Google test or save-and-test
- * (Task-1631, Task-1464). In client mode every request gets exactly one
+ * The reply to a Settings test or save-and-test of a gateway integration.
+ * In client mode every request gets exactly one
  * complete `*Status` reply, a failure included, so the browser's gateway
  * check always settles: a thrown test answers `ok: false` with the
  * handler's failure text and the gateway's state `unavailable`
@@ -10,25 +10,47 @@
  */
 import type {
   AppSettings,
+  BraveConnectionStatus,
+  Context7ConnectionStatus,
+  ForgejoConnectionStatus,
   GithubConnectionStatus,
   GoogleConnectionStatus,
   ServerMessage,
   SlackConnectionStatus,
 } from "@assistant/shared";
 import { errorText } from "./errors.ts";
+import { forgejoGatewayTransport } from "./remoteForgejo.ts";
+import {
+  GATEWAY_STATUS_UNAVAILABLE,
+  remoteIntegrationPort,
+} from "./remoteIntegrations.ts";
+import { keyedGatewayPort } from "./remoteKeyedApi.ts";
 
 interface Statuses {
   github: GithubConnectionStatus;
   slack: SlackConnectionStatus;
   google: GoogleConnectionStatus;
+  forgejo: ForgejoConnectionStatus;
+  context7: Context7ConnectionStatus;
+  brave: BraveConnectionStatus;
 }
 
 export type SettingsStatusIntegration = keyof Statuses;
 
-const UNAVAILABLE = {
-  state: "unavailable",
-  reason: "gateway_unavailable",
-} as const;
+/** Port presence decides client mode without reading any settings file. */
+export function settingsCheckClientMode(
+  integration: SettingsStatusIntegration,
+): boolean {
+  switch (integration) {
+    case "forgejo":
+      return forgejoGatewayTransport() !== null;
+    case "context7":
+    case "brave":
+      return keyedGatewayPort() !== undefined;
+    default:
+      return remoteIntegrationPort() !== undefined;
+  }
+}
 
 function failedStatus<K extends SettingsStatusIntegration>(
   integration: K,
@@ -37,8 +59,8 @@ function failedStatus<K extends SettingsStatusIntegration>(
   const failed = { ok: false, checkedAt: Date.now(), message };
   return (
     integration === "github"
-      ? { ...failed, gatewayPat: UNAVAILABLE }
-      : { ...failed, gateway: UNAVAILABLE }
+      ? { ...failed, gatewayPat: GATEWAY_STATUS_UNAVAILABLE }
+      : { ...failed, gateway: GATEWAY_STATUS_UNAVAILABLE }
   ) as Statuses[K];
 }
 

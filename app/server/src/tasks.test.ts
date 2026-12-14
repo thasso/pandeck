@@ -23,7 +23,12 @@ import {
 } from "./tasks.ts";
 import { getDb } from "./db/index.ts";
 import { taskStore } from "./db/taskStore.ts";
-import { updateForgejoSettings } from "./forgejoSettings.ts";
+import {
+  forgetGatewayForgejoInstance,
+  rememberGatewayForgejoInstance,
+  updateForgejoSettings,
+} from "./forgejoSettings.ts";
+import { installRemoteForgejo } from "./remoteForgejo.ts";
 import { recordStateReports } from "./test/stateReports.ts";
 
 test("tasks list/save/read use the current task shape without inert compatibility fields", () => {
@@ -134,6 +139,37 @@ test("external links classify the configured Forgejo instance", () => {
   } finally {
     deleteTask(created.id);
     updateForgejoSettings({ enabled: false, baseUrl: "" });
+  }
+});
+
+test("external links classify the remembered Forgejo instance with no local URL", () => {
+  updateForgejoSettings({ enabled: true, baseUrl: "" });
+  const handle = installRemoteForgejo({
+    call: () => Promise.reject(new Error("unexpected call")),
+  });
+  try {
+    rememberGatewayForgejoInstance("https://g.test");
+    const task = createTask({
+      title: "Forgejo external link",
+      status: "todo",
+      source: { createdBy: "user" },
+      externalLinks: [
+        {
+          url: "https://g.test/o/r/pulls/1",
+          type: "source",
+          source: "unknown",
+        },
+      ],
+    });
+    try {
+      assert.equal(task.externalLinks?.[0]?.source, "forgejo");
+    } finally {
+      deleteTask(task.id);
+    }
+  } finally {
+    forgetGatewayForgejoInstance();
+    handle.uninstall();
+    updateForgejoSettings({ enabled: false });
   }
 });
 

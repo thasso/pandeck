@@ -372,6 +372,7 @@ const defaultSettings: AppSettings = {
   forgejo: {
     enabled: false,
     baseUrl: "",
+    baseUrlFrom: "local",
     tokenConfigured: false,
     defaultOwner: "",
     credentialStore: "local",
@@ -7324,6 +7325,12 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       // viewed chat. Consume even stale or uncorrelated integration errors so
       // they cannot reset chat state through the generic error path.
       if (integration !== undefined) {
+        if (
+          integration !== "github" &&
+          integration !== "slack" &&
+          integration !== "google"
+        )
+          return state;
         const pending =
           integration === "github"
             ? isPending(state.gatewayChecks.github)

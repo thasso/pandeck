@@ -344,7 +344,7 @@ test("updateSchedule timings carry exactly their kind's keys", () => {
   );
 });
 
-test("Settings gateway checks take an optional positive safe-integer checkId (Task-1631)", () => {
+test("Settings gateway checks take an optional positive safe-integer checkId", () => {
   const messages = [
     { type: "testGithubSettings" },
     { type: "saveAndTestGithubSettings", patch: {} },
@@ -352,6 +352,12 @@ test("Settings gateway checks take an optional positive safe-integer checkId (Ta
     { type: "saveAndTestSlackSettings", patch: {} },
     { type: "testGoogleSettings" },
     { type: "saveAndTestGoogleSettings", patch: {} },
+    { type: "testForgejoSettings" },
+    { type: "saveAndTestForgejoSettings", patch: {} },
+    { type: "testContext7Settings" },
+    { type: "saveAndTestContext7Settings", patch: {} },
+    { type: "testBraveSettings" },
+    { type: "saveAndTestBraveSettings", patch: {} },
   ];
   for (const message of messages) {
     for (const checkId of [undefined, 1, 42, Number.MAX_SAFE_INTEGER])
