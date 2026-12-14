@@ -179,6 +179,8 @@ export const RENDERED_SETTING_PATHS: readonly string[] = [
   "github.packageProxyEnabled",
   // The coverage sentence on the GitHub card.
   "github.gatewayCoverage",
+  // Client mode shows the gateway's token and explains the local one.
+  "github.credentialStore",
   // forgejo
   "forgejo.enabled",
   "forgejo.baseUrl",

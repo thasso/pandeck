@@ -8226,6 +8226,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                         }
                         projects={projects}
                         settings={state.settings}
+                        gatewayChecks={state.gatewayChecks}
+                        connected={state.connected}
                         memory={memory}
                         skills={state.skillLibrary}
                         agents={state.agentLibrary}
