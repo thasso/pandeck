@@ -327,10 +327,12 @@ export function startGatewayClientLink(
     ((line: string) => console.log(`[gateway-client-link] ${line}`));
   const baseUrl = `http://127.0.0.1:${options.relayPort}`;
   let connection: WorkerConnection | undefined;
+  let connecting: WorkerConnection | undefined;
   let closing = false;
   let reconciled = false;
   let redial: ReturnType<typeof setTimeout> | undefined;
   const needsLogin = new Map<string, boolean>();
+  const pendingAccountPush = new WeakMap<WorkerConnection, symbol>();
   /** Connections that heard `tools.changed` before they were published. */
   const changedWhileConnecting = new WeakSet<WorkerConnection>();
   let relisting = false;
@@ -363,6 +365,26 @@ export function startGatewayClientLink(
     );
   };
 
+  const ownsAccountMirror = (opened: WorkerConnection): boolean =>
+    !closing &&
+    !opened.isEnded &&
+    (connection === opened || connecting === opened);
+
+  const listAndMirrorAccounts = async (
+    opened: WorkerConnection,
+  ): Promise<void> => {
+    // Await the connection's reply directly, without another async wrapper.
+    // A push decoded *after* that reply has applied synchronously, but its
+    // marker has not drained yet. A push decoded *before* it has drained.
+    const listed = await opened.request(
+      CLIENT_METHODS.listAccounts,
+      encodeClientMessage({}),
+    );
+    if (!ownsAccountMirror(opened)) return;
+    const accounts = decodeAccounts(listed);
+    if (!pendingAccountPush.has(opened)) mirror(accounts);
+  };
+
   const dial = async (): Promise<WorkerConnection> => {
     const endpoint = await dialUnixSocket(options.socketPath);
     const opened: WorkerConnection = new WorkerConnection(endpoint, {
@@ -371,7 +393,19 @@ export function startGatewayClientLink(
       limits: LINK_LIMITS,
       handlers: {
         [CLIENT_METHODS.accountsChanged]: (payload) => {
-          mirror(decodeAccounts(payload));
+          if (ownsAccountMirror(opened)) {
+            const accounts = decodeAccounts(payload);
+            // Apply before any following login event reads the mirror. Mark
+            // this push until its place in the microtask queue has passed, so
+            // an earlier list reply in this read cannot overwrite it.
+            const mark = Symbol();
+            pendingAccountPush.set(opened, mark);
+            queueMicrotask(() => {
+              if (pendingAccountPush.get(opened) === mark)
+                pendingAccountPush.delete(opened);
+            });
+            mirror(accounts);
+          }
           return Promise.resolve(encodeControlDone());
         },
         [CLIENT_METHODS.loginEvent]: (payload) => {
@@ -407,19 +441,13 @@ export function startGatewayClientLink(
     let opened: WorkerConnection | undefined;
     try {
       opened = await dial();
+      connecting = opened;
       const hello = await opened.request(
         CLIENT_METHODS.hello,
         encodeClientMessage({}),
       );
       const { clientId, userId } = decodeClientIdentity(hello);
-      mirror(
-        decodeAccounts(
-          await opened.request(
-            CLIENT_METHODS.listAccounts,
-            encodeClientMessage({}),
-          ),
-        ),
-      );
+      await listAndMirrorAccounts(opened);
       if (!reconciled) {
         // This boot holds no lease yet: an earlier boot's engines died with it.
         const { revoked } = decodeLeasesRevoked(
@@ -473,6 +501,8 @@ export function startGatewayClientLink(
       // An unpublished dial goes with its failed connect; the redial replaces it.
       if (opened && connection !== opened) opened.end("the connect failed");
       schedule();
+    } finally {
+      if (connecting === opened) connecting = undefined;
     }
   };
 
@@ -583,13 +613,12 @@ export function startGatewayClientLink(
       });
     });
 
-  const request = async (
-    method: string,
-    payload: Payload,
-  ): Promise<Payload> => {
+  const relayConnection = (): WorkerConnection => {
     if (!connection) throw new Error("the relay is not connected");
-    return connection.request(method, payload);
+    return connection;
   };
+  const request = async (method: string, payload: Payload): Promise<Payload> =>
+    relayConnection().request(method, payload);
 
   const grantClientLease = async (
     accountId: string,
@@ -653,11 +682,7 @@ export function startGatewayClientLink(
     // write. Try one list on the same connection; if that fails, leave the
     // mirror to push or reconnect and preserve the write's own outcome.
     try {
-      const listed = await opened.request(
-        CLIENT_METHODS.listAccounts,
-        encodeClientMessage({}),
-      );
-      if (connection === opened) mirror(decodeAccounts(listed));
+      await listAndMirrorAccounts(opened);
     } catch {
       // Keep the mirror.
     }
@@ -676,16 +701,16 @@ export function startGatewayClientLink(
     async start(start) {
       if (!(await readyWithin(READY_TIMEOUT_MS)))
         throw new Error(GATEWAY_LOGIN_UNAVAILABLE_TEXT);
+      const opened = relayConnection();
       const started = decodeLoginStarted(
-        await request(CLIENT_METHODS.loginStart, encodeClientMessage(start)),
+        await opened.request(
+          CLIENT_METHODS.loginStart,
+          encodeClientMessage(start),
+        ),
       );
-      // A new account is in the mirror before its login is answered.
+      // A new account is usually pushed before the start is answered.
       if (!needsLogin.has(started.accountId))
-        mirror(
-          decodeAccounts(
-            await request(CLIENT_METHODS.listAccounts, encodeClientMessage({})),
-          ),
-        );
+        await listAndMirrorAccounts(opened);
       log(`logins.start (account ${started.accountId}): ok`);
       return started;
     },
@@ -696,16 +721,13 @@ export function startGatewayClientLink(
       );
     },
     async remove(accountId) {
-      await request(
+      const opened = relayConnection();
+      await opened.request(
         CLIENT_METHODS.removeAccount,
         encodeClientMessage({ accountId }),
       );
       // The mirror drops it now, not only at the next `accounts.changed`.
-      mirror(
-        decodeAccounts(
-          await request(CLIENT_METHODS.listAccounts, encodeClientMessage({})),
-        ),
-      );
+      await listAndMirrorAccounts(opened);
     },
     clear: (accountId) =>
       changeAccount(
@@ -751,11 +773,7 @@ export function startGatewayClientLink(
         throw err;
       }
       // The mirror shows the save before it is answered.
-      mirror(
-        decodeAccounts(
-          await request(CLIENT_METHODS.listAccounts, encodeClientMessage({})),
-        ),
-      );
+      await listAndMirrorAccounts(opened);
       log(`${CLIENT_METHODS.compatSave} (account ${accountId}): ok`);
       return accountId;
     },
