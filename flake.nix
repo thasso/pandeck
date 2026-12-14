@@ -882,6 +882,7 @@
               vaultBase = baseOf vault.serviceConfig.ExecStartPre;
               noGoogle = withOwn { google = { clientId = null; clientSecretFile = null; }; };
               noGoogleUnits = noGoogle.config.systemd.services;
+              forgejoOn = withOwn { ui.forgejo.baseUrl = "https://git.example.invalid"; };
               # The Slack paste switch off (the default): no `slack` key.
               noSlackPaste = withOwn { ui.slackUserTokens = false; };
               # Tempo left unset: the default renders `tempo = false`.
@@ -948,6 +949,9 @@
             assert edge.serviceConfig.LoadCredential == "oidc-client-secret:/run/secrets/oidc";
             assert lib.hasPrefix "${ogScripts.renderUi} /nix/store/" edge.serviceConfig.ExecStartPre;
             assert lib.hasSuffix " /run/pandeck-gateway-edge/ui.json" edge.serviceConfig.ExecStartPre;
+            assert (baseOf forgejoOn.config.systemd.services.pandeck-gateway-edge.serviceConfig.ExecStartPre).forgejo
+              == { baseUrl = "https://git.example.invalid"; };
+            assert !(refusesOwnGateway forgejoOn);
             assert uiBase == {
               port = 8793;
               publicOrigin = "https://gateway.example.invalid";
@@ -1062,6 +1066,31 @@
               "https://gateway.example.invalid:8443"
               "https://localhost"
               "https://127.0.0.1:8443"
+            ];
+            assert lib.all (origin: refusesOwnGateway (withOwn { ui.forgejo.baseUrl = origin; })) [
+              ("https://" + lib.concatStrings (lib.replicate 2041 "a") + ".invalid")
+              "http://git.example.invalid"
+              "https://u@git.example.invalid"
+              "https://git.example.invalid?x"
+              "https://git.example.invalid#x"
+              ""
+              "https://git.example.invalid/"
+              "https://git.example.invalid/api/v1"
+              "https://Git.example.invalid"
+              "https://git.example.invalid:443"
+              "https://git.example.invalid/forgejo"
+              "https://git.example.xn--p1ai"
+              "https://xn--zz.example.invalid"
+              "https://git.0x"
+              "https://127.1"
+            ];
+            assert lib.all (origin: !(refusesOwnGateway (withOwn { ui.forgejo.baseUrl = origin; }))) [
+              "https://git.example.invalid"
+              "https://git.codecluster.net"
+              "https://git.example.invalid:3000"
+              "https://127.0.0.1:3000"
+              ("https://" + lib.concatStrings (lib.replicate 2032 "a") + ".invalid")
+              "https://git.example.invalid:0"
             ];
             assert lib.all (path: refusesOwnGateway (withOwn { stateDir = path; })) [
               "relative" "/var/lib/pandeck gateway" "/var/lib/gateway%h"
@@ -1553,6 +1582,17 @@
               && (lib.length parts == 1 || (lib.length parts == 2
                 && decimal port && builtins.stringLength port <= 5
                 && builtins.fromJSON port <= 65535 && port != "443"));
+          # The edge's forgejoInstance.ts caps URL length and normalizes hosts.
+          # Exclude IDNA labels and a final 0x label (an IPv4 parse trigger).
+          ogForgejoOrigin = value:
+            let
+              withoutScheme = lib.removePrefix "https://" value;
+              parts = lib.splitString ":" withoutScheme;
+              host = builtins.head parts;
+              labels = lib.splitString "." host;
+            in ogCanonicalOrigin value && builtins.stringLength value <= 2048
+              && lib.all (label: !(lib.hasPrefix "xn--" label)) labels
+              && lib.last labels != "0x";
           ogSecretFiles = lib.filter (file: file != null) [
             og.vault.recipientKeyFile
             og.ui.keyFile
@@ -1570,6 +1610,8 @@
             oidc = { inherit (og.ui.oidc) issuer clientId; };
             allow = { inherit (og.ui.allow) emails emailDomains claims; };
             inherit (og.ui) githubPersonalTokens context7 braveSearch tempo;
+          } // lib.optionalAttrs (og.ui.forgejo.baseUrl != null) {
+            forgejo = { inherit (og.ui.forgejo) baseUrl; };
           } // lib.optionalAttrs og.ui.slackUserTokens {
             slack = { userTokens = true; };
           } // lib.optionalAttrs (og.ui.atlassian != null) {
@@ -2349,6 +2391,12 @@ EOF
                   default = false;
                   description = "Offer the page's Tempo API token card and forward clients' Tempo requests with the stored token.";
                 };
+                forgejo.baseUrl = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  example = "https://git.example.com";
+                  description = "Canonical Forgejo https origin for the page's token card and client requests; no path or xn-- labels, at most 2048 characters. Null offers no Forgejo. Changes require an edge restart.";
+                };
                 slackUserTokens = lib.mkOption {
                   type = lib.types.bool;
                   default = false;
@@ -2803,6 +2851,10 @@ EOF
                   assertion = og.ui.publicOrigin != null
                     && ogCanonicalOrigin og.ui.publicOrigin;
                   message = "ui.publicOrigin must be canonical https://lowercase-host[:port], with no userinfo, path, query or fragment; omit :443 and leading zeros in ports and IPv4 addresses";
+                }
+                {
+                  assertion = og.ui.forgejo.baseUrl == null || ogForgejoOrigin og.ui.forgejo.baseUrl;
+                  message = "ui.forgejo.baseUrl must be canonical https://lowercase-host[:port] of at most 2048 characters, with no userinfo, path, query or fragment and no xn-- labels; omit :443 and leading zeros in ports and IPv4 addresses";
                 }
                 {
                   assertion = og.ui.oidc.clientId != null && og.ui.oidc.clientSecretFile != null;
