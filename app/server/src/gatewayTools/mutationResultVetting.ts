@@ -21,7 +21,7 @@ export function vettingFor(credential: AtlassianCredential): ResultVetting {
   return {
     identifier: (raw, kind) =>
       vettedIdentifier(raw, credential, IDENTIFIER_FORMATS[kind]),
-    url: (raw, backing) => vettedUrl(raw, backing, credential),
+    url: (raw, backing) => vettedUrl(raw, backing, credential, credential.site),
     text: (raw, max, fallback) => projectText(raw, credential, max, fallback),
   };
 }

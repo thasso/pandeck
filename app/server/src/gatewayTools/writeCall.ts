@@ -21,8 +21,9 @@ import {
   abortError,
   raceAbort,
   type AtlassianCredential,
-  type AtlassianToolDescriptor,
+  type ToolContext,
 } from "./descriptor.ts";
+import type { SecretHolder } from "./upstreamText.ts";
 import { projectText } from "./writeResult.ts";
 
 /** The call's deadline: the measured 60 s client limit less 15 s. */
@@ -37,8 +38,12 @@ export const STOP_TEXT =
 /** Above any prepare refusal (D-W2 caps its own texts at 1,000). */
 export const PREPARE_REFUSAL_MAX = 1_200;
 const ALL_FAILED_MAX = 2_000;
+const APPLY_FAILURE_MAX = 1_200;
 
-type WriteContext = Parameters<AtlassianToolDescriptor["execute"]>[1];
+type WriteContext<Credential> = Pick<
+  ToolContext<Credential>,
+  "signal" | "deadlineAt" | "credential"
+>;
 
 /** One call's two phases. Building them sends nothing. */
 export interface WritePhases<Prepared, Applied> {
@@ -53,7 +58,10 @@ export interface WritePhases<Prepared, Applied> {
 }
 
 /** What a product's write tool hands the runner, besides its phases. */
-export interface WriteProduct<Config> {
+export interface WriteProduct<
+  Config,
+  Credential extends SecretHolder = AtlassianCredential,
+> {
   /** "Preparing the changes took too long; nothing was written to <product>. …" */
   prepareTooLong: string;
   /** Appended to a prepare refusal, with its leading space. */
@@ -62,13 +70,20 @@ export interface WriteProduct<Config> {
   prepareRefusalFallback: string;
   /** An all-failed apply whose text cannot be shown. */
   allFailedFallback: string;
-  configOf(credential: AtlassianCredential): Config;
+  configOf(credential: Credential): Config;
   /** D-W2: rethrows an abort (by name, or any of `signals` aborted). */
   describeError(
     err: unknown,
-    credential: AtlassianCredential,
+    credential: Credential,
     signals: readonly AbortSignal[],
   ): string;
+  /** W-FAIL: classify even a single apply failure. Atlassian leaves this unset. */
+  describeApplyError?(
+    err: unknown,
+    credential: Credential,
+    signals: readonly AbortSignal[],
+  ): string;
+  applyFailureFallback?: string;
   /** The shared core's error when no item of apply succeeded. */
   isAllFailed(err: unknown): err is Error;
 }
@@ -77,15 +92,20 @@ export interface WriteProduct<Config> {
  * Runs one write call; answers what prepare and apply produced, with the
  * credential the projection vets them against.
  */
-export async function runWrite<Config, Prepared, Applied>(
-  ctx: WriteContext,
-  product: WriteProduct<Config>,
+export async function runWrite<
+  Config,
+  Prepared,
+  Applied,
+  Credential extends SecretHolder,
+>(
+  ctx: WriteContext<Credential>,
+  product: WriteProduct<Config, Credential>,
   phasesOf: (
     config: Config,
-    credential: AtlassianCredential,
+    credential: Credential,
   ) => WritePhases<Prepared, Applied>,
 ): Promise<{
-  credential: AtlassianCredential;
+  credential: Credential;
   prepared: Prepared;
   applied: Applied;
 }> {
@@ -142,6 +162,15 @@ export async function runWrite<Config, Prepared, Applied>(
           credential,
           ALL_FAILED_MAX,
           product.allFailedFallback,
+        ),
+      );
+    if (product.describeApplyError)
+      throw new ToolError(
+        projectText(
+          product.describeApplyError(err, credential, [ctx.signal]),
+          credential,
+          APPLY_FAILURE_MAX,
+          product.applyFailureFallback ?? product.allFailedFallback,
         ),
       );
     throw err;

@@ -6,8 +6,13 @@
  * product's ordered stages only while the answer is over its budget, and a
  * last check of the answer as it is sent.
  */
-import { ToolError, type AtlassianCredential } from "./descriptor.ts";
-import { holdsSecret, leaks, vettedText } from "./upstreamText.ts";
+import { ToolError } from "./descriptor.ts";
+import {
+  holdsSecret,
+  leaks,
+  vettedText,
+  type SecretHolder,
+} from "./upstreamText.ts";
 
 /** The projected result's serialized ceiling, under `maxResultChars`. */
 export const RESULT_BUDGET = 55_000;
@@ -24,7 +29,7 @@ const URL_DECODE_ROUNDS = 3;
  */
 export function projectText(
   text: string,
-  credential: AtlassianCredential,
+  credential: SecretHolder,
   max: number,
   fallback: string,
 ): string {
@@ -37,7 +42,7 @@ export function projectText(
  */
 export function vettedIdentifier(
   raw: unknown,
-  credential: AtlassianCredential,
+  credential: SecretHolder,
   wellFormed: (value: string) => boolean,
 ): string | undefined {
   if (typeof raw !== "string" || holdsSecret(raw, credential)) return undefined;
@@ -54,12 +59,13 @@ export function vettedIdentifier(
 export function vettedUrl(
   raw: unknown,
   backing: string | undefined,
-  credential: AtlassianCredential,
+  credential: SecretHolder,
+  site: string,
 ): string | undefined {
   if (backing === undefined || typeof raw !== "string") return undefined;
   if (holdsSecret(raw, credential)) return undefined;
   if (
-    !raw.startsWith(`https://${credential.site}/`) ||
+    !raw.startsWith(`https://${site}/`) ||
     raw.length > URL_MAX ||
     !URL_CHARS_RE.test(raw) ||
     raw.includes('"') ||
@@ -107,7 +113,7 @@ export function shrunkToBudget<T>(
  */
 export function sentResult<T>(
   kept: T,
-  credential: AtlassianCredential,
+  credential: SecretHolder,
   outcomesOf: (kept: T) => T,
   withheld: string,
 ): T {

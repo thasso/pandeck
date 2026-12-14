@@ -43,6 +43,12 @@ interface McpCaller {
    * `githubPersonalTokens` switch is on.
    */
   githubPat?(signal: AbortSignal): Promise<CredentialOutcome>;
+  /** Rule C′, present only with the same switch as the PAT record. */
+  githubCoverage?(
+    accessToken: string,
+    target: { owner: string; repo: string },
+    signal: AbortSignal,
+  ): Promise<"covered" | "uncovered" | "unknown">;
 }
 
 type ToolCaller = McpCaller & {

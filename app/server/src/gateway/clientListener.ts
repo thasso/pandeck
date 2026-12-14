@@ -151,6 +151,7 @@ import {
 } from "./toolExposure.ts";
 import { createGitCredentialGate, gitCredentialFor } from "./gitCredential.ts";
 import { createGithubApi, type GithubApiLimits } from "./githubApi.ts";
+import { githubCoverage } from "./githubCoverage.ts";
 import { createForgejoApi, type ForgejoApiLimits } from "./forgejoApi.ts";
 import {
   createPushTickets,
@@ -1025,6 +1026,15 @@ export async function startClientListener(
             deps.vault
               .integrationGet(client.userId, "github-pat", { signal })
               .catch(() => ({ ok: false, unavailable: true })),
+          githubCoverage: (
+            accessToken: string,
+            target: { owner: string; repo: string },
+            signal: AbortSignal,
+          ) =>
+            githubCoverage(accessToken, target, {
+              signal,
+              endpoint: deps.githubApiEndpoint,
+            }),
         }
       : {}),
   });
