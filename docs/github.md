@@ -38,9 +38,9 @@ any other, with an edge of `gateway-client/1.7` or newer, through the same
 forwarder with the personal access token stored on the gateway page (below).
 Pull-request work on uncovered repositories, unscoped ticket search and the
 GitHub write tools (below) go the same way. The Settings token (`github.token`)
-then serves only container pulls, package pulls and `project_create`'s
-repository creation on github.com; with an edge older than `gateway-client/1.7`
-it still serves the uncovered work too. Git never uses it.
+then serves only container pulls, package pulls and `project_create` repository
+creation, link checks and README seeding on github.com; with an edge older than
+`gateway-client/1.7` it still serves the uncovered work too. Git never uses it.
 
 Settings → GitHub in client mode (Task-1631) shows the gateway's token first: on
 open it asks the edge (`integrations.status` for `github`, with a check,

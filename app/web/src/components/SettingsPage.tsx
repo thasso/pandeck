@@ -4099,8 +4099,8 @@ function GithubSection({
       {gateway && (
         <p className="text-sm text-muted-foreground">
           {oldEdge
-            ? "Pandeck uses this token only for container image pulls, private package downloads in builds and new GitHub repositories the project tool creates, and, because your gateway is too old to keep a personal access token, for pull-request work, ticket search and the GitHub write tools on repositories its sign-in does not cover; the rest goes through your gateway."
-            : "Pandeck uses this token only for container image pulls, private package downloads in builds and new GitHub repositories the project tool creates; the rest goes through your gateway."}
+            ? "Pandeck uses this token only for container image pulls, private package downloads in builds and GitHub repository work by the project tool, and, because your gateway is too old to keep a personal access token, for pull-request work, ticket search and the GitHub write tools on repositories its sign-in does not cover; the rest goes through your gateway."
+            : "Pandeck uses this token only for container image pulls, private package downloads in builds and GitHub repository work by the project tool; the rest goes through your gateway."}
         </p>
       )}
 

@@ -780,9 +780,11 @@ describe("Settings → GitHub in client mode (Task-1449, Task-1631)", () => {
   const INTRO =
     "Agent work on GitHub goes through your gateway: its GitHub sign-in for the repositories it covers, otherwise the personal access token kept on your gateway. Add, replace or remove both on your gateway's page. Exceptions are listed under On this machine.";
   const HELP =
-    "Pandeck uses this token only for container image pulls, private package downloads in builds and new GitHub repositories the project tool creates; the rest goes through your gateway.";
+    "Pandeck uses this token only for container image pulls, private package downloads in builds and GitHub repository work by the project tool; the rest goes through your gateway.";
   const OLD_EDGE_HELP =
     "because your gateway is too old to keep a personal access token, for pull-request work, ticket search and the GitHub write tools on repositories its sign-in does not cover";
+  const OLD_EDGE_COPY =
+    "Pandeck uses this token only for container image pulls, private package downloads in builds and GitHub repository work by the project tool, and, because your gateway is too old to keep a personal access token, for pull-request work, ticket search and the GitHub write tools on repositories its sign-in does not cover; the rest goes through your gateway.";
 
   test("the intro, the coverage line, both cards, the optional local token and its help", () => {
     const text = renderGithub([
@@ -872,6 +874,7 @@ describe("Settings → GitHub in client mode (Task-1449, Task-1631)", () => {
 
   test("an edge too old for the token route: the old-edge help, only then", () => {
     const old = renderGithub([], ready({ state: "outdated", patRoute: false }));
+    expect(old).toContain(OLD_EDGE_COPY);
     expect(old).toContain(OLD_EDGE_HELP);
     expect(old).not.toContain(HELP);
   });
