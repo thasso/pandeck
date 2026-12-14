@@ -138,7 +138,7 @@ export function assistantIntro(savedName: string): string {
       "- “What can you help me with?”",
       "- “Add a task to review the release notes tomorrow.”",
       "- “Save these meeting notes to the Knowledge Base.”",
-      "- “Start a coding session to fix the login bug in my project.” Coding work runs in its own session and Git worktree, and you review it before anything is pushed.",
+      "- “Start a coding session to fix the login bug in my project.” Coding work runs in its own session and Git worktree, with a review screen for its changes; merging into your main branch always asks you first.",
       "- “Help me connect GitHub” or “Set up my integrations.”",
     ].join("\n"),
   ].join("\n\n");
