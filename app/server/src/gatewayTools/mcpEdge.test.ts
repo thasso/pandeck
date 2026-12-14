@@ -46,7 +46,12 @@ import {
   encodeClientMessage,
 } from "../gateway/clientMethods.ts";
 import type { CredentialOutcome, EdgeTools } from "../gateway/edgeTools.ts";
-import { startGateway, type RunningGateway } from "../gateway/gateway.ts";
+import {
+  startGateway,
+  type GatewayOptions,
+  type RunningGateway,
+} from "../gateway/gateway.ts";
+import { encodeGithubPatRecord } from "../gateway/githubPat.ts";
 import { enrollRelay, startRelay, type RunningRelay } from "../relay/relay.ts";
 import {
   WorkerConnection,
@@ -168,6 +173,7 @@ interface Seams {
   hold: boolean;
   releases: (() => void)[];
   signals: AbortSignal[];
+  githubPorts: Array<{ pat: boolean; coverage: boolean }>;
 }
 
 interface Edge {
@@ -189,9 +195,15 @@ async function edge(deadlineMs?: number): Promise<Edge> {
 async function edgeWith({
   deadlineMs,
   vault,
+  githubPersonalTokens = false,
+  githubApiEndpoint,
+  githubPatFixture,
 }: {
   deadlineMs?: number;
   vault?: RemoteVaultOptions;
+  githubPersonalTokens?: boolean;
+  githubApiEndpoint?: GatewayOptions["githubApiEndpoint"];
+  githubPatFixture?: CredentialOutcome;
 }): Promise<Edge> {
   const lines: string[] = [];
   const log = (line: string) => lines.push(line);
@@ -201,12 +213,22 @@ async function edgeWith({
     hold: false,
     releases: [],
     signals: [],
+    githubPorts: [],
   };
   const tools: EdgeTools = {
     ...inner,
-    handleMcp: (req, res, caller) =>
-      inner.handleMcp(req, res, {
-        clientId: caller.clientId,
+    handleMcp: (req, res, caller) => {
+      seams.githubPorts.push({
+        pat: !!caller.githubPat,
+        coverage: !!caller.githubCoverage,
+      });
+      return inner.handleMcp(req, res, {
+        ...caller,
+        // Supply a decoded vault record at the PAT read seam without sealing
+        // a real record for this routing test. Never add a port the listener omitted.
+        ...(githubPatFixture && caller.githubPat
+          ? { githubPat: async () => githubPatFixture }
+          : {}),
         // The listener's per-user `/mcp` predicate, passed through.
         exposed: (name) => caller.exposed(name),
         credential: async (integration, signal) => {
@@ -218,16 +240,18 @@ async function edgeWith({
             seams.releases.push(() => resolve(real)),
           );
         },
-      }),
+      });
+    },
   };
   mkdirSync(DATA_DIR, { recursive: true });
   const stateDir = mkdtempSync(join(DATA_DIR, "mcp-edge-"));
   const gateway = await startGateway({
     stateDir,
     log,
-    clients: {},
+    clients: { githubPersonalTokens },
     tools,
     ...(vault ? { vault } : {}),
+    ...(githubApiEndpoint ? { githubApiEndpoint } : {}),
   });
   open.push(gateway);
   gateway.clients!.registry.addUser("A");
@@ -1580,6 +1604,114 @@ test("GitHub records connected in a vault process reach api.github.com as each u
     const text = readFileSync(file, "utf8");
     for (const secret of [A_ACCESS, B_ACCESS])
       assert.ok(!text.includes(secret), `${file} holds ${secret}`);
+  }
+
+  // V2: the client listener attaches both ports only when switched on;
+  // the real MCP adapter must forward the C′ check, not a read preflight.
+  assert.ok(e.seams.githubPorts.length > 0);
+  assert.ok(
+    e.seams.githubPorts.every(({ pat, coverage }) => !pat && !coverage),
+  );
+  const pat = github.addPat(FAKE_GITHUB_USER);
+  github.script.repo = (request, res) => {
+    const fullName = request.path.slice("/repos/".length);
+    res.status(200, {
+      full_name: fullName,
+      private: false,
+      id: fullName === "acme/covered" ? 901 : 902,
+    });
+  };
+  github.script.userInstallations = (_request, res) =>
+    res.status(200, { total_count: 1, installations: [{ id: 11 }] });
+  github.script.userInstallationRepos = (_request, res) =>
+    res.status(200, { total_count: 1, repositories: [{ id: 901 }] });
+  const writeEdge = await edgeWith({
+    vault: link,
+    githubPersonalTokens: true,
+    githubApiEndpoint: github.endpoint,
+    githubPatFixture: {
+      ok: true,
+      credential: encodeGithubPatRecord({
+        login: FAKE_GITHUB_USER.login,
+        githubUserId: FAKE_GITHUB_USER.id,
+        token: pat,
+        tokenKind: "classic",
+        addedAt: 1234,
+      }),
+    },
+  });
+  const writeRelay = await writeEdge.relay("A");
+  const clients = writeEdge.gateway.clients!;
+  assert.deepEqual(
+    clients.toolExposure.set("A", "github_mutate_issue", "mcp", true),
+    { ok: true },
+  );
+  const writeClient = await mcpClient(
+    writeRelay.url,
+    clients.registry.setMcpToken(writeRelay.clientId),
+  );
+  const write = (repo: string) =>
+    writeClient.callTool({
+      name: "github_mutate_issue",
+      arguments: {
+        repo,
+        operation: "comment",
+        number: 8,
+        comment: "Coverage fixture",
+      },
+    });
+  onIssue = async () => Response.json({});
+  outbound = [];
+  const from = github.seen.length;
+  let covered = await write("acme/covered");
+  for (
+    let i = 0;
+    i < 200 &&
+    covered.isError &&
+    textOf(covered) === "The vault did not answer; try again.";
+    i++
+  ) {
+    await delay(25);
+    covered = await write("acme/covered");
+  }
+  assert.equal(covered.isError, undefined, textOf(covered));
+  const uncovered = await write("acme/uncovered");
+  assert.equal(uncovered.isError, undefined, textOf(uncovered));
+  assert.ok(writeEdge.seams.githubPorts.length > 0);
+  assert.ok(
+    writeEdge.seams.githubPorts.every(({ pat, coverage }) => pat && coverage),
+  );
+  assert.deepEqual(
+    github.seen.slice(from).map(({ path }) => path),
+    [
+      "/repos/acme/covered",
+      "/user/installations?per_page=100&page=1",
+      "/user/installations/11/repositories?per_page=100&page=1",
+      "/repos/acme/uncovered",
+      "/user/installations?per_page=100&page=1",
+      "/user/installations/11/repositories?per_page=100&page=1",
+    ],
+  );
+  assert.deepEqual(
+    outbound.map(({ url, auth }) => [url.pathname, auth]),
+    [
+      ["/repos/acme/covered/issues/8/comments", `Bearer ${A_ACCESS}`],
+      ["/repos/acme/uncovered/issues/8/comments", `Bearer ${pat}`],
+    ],
+  );
+  assert.ok(
+    writeEdge.lines.includes(
+      `github route github_mutate_issue client ${writeRelay.clientId} user`,
+    ),
+  );
+  assert.ok(
+    writeEdge.lines.includes(
+      `github route github_mutate_issue client ${writeRelay.clientId} pat`,
+    ),
+  );
+  for (const text of [...writeEdge.lines, textOf(covered), textOf(uncovered)]) {
+    assert.ok(!text.includes(A_ACCESS));
+    assert.ok(!text.includes(pat));
   }
 });
 

@@ -95,7 +95,7 @@ test("with nothing stored the defaults keep today's behavior on both channels", 
       .sort(),
     GRANDFATHERED,
   );
-  // The 11 writes are not on /mcp yet (B2, B3); ref checks are (Task-1551 B1).
+  // All GitHub writes default off on /mcp, including the three available writes.
   for (const tool of PANDECK_HOSTED_TOOLS) {
     assert.equal(store.allows("u1", "pandeck", tool.name), true);
     assert.equal(
@@ -129,9 +129,6 @@ test("with nothing stored the defaults keep today's behavior on both channels", 
       defaultEnabled: true,
     },
   });
-  for (const tool of PANDECK_HOSTED_TOOLS)
-    if (tool.effect === "write")
-      assert.deepEqual(rows.get(tool.name)!.mcp, { available: false });
   const readOn = {
     available: true,
     enabled: true,
@@ -165,6 +162,50 @@ test("with nothing stored the defaults keep today's behavior on both channels", 
     ok: false,
     code: "unavailable_channel",
   });
+});
+
+test("the three GitHub writes are available on both channels and default off on /mcp; PR writes remain unavailable", async () => {
+  const store = open(await stateDir());
+  const names = [
+    "github_mutate_issue",
+    "github_rerun_actions_run",
+    "github_delete_branch",
+  ];
+  for (const name of names) {
+    const row = () =>
+      store.rows("u1").find((candidate) => candidate.name === name)!;
+    assert.deepEqual(row(), {
+      name,
+      effect: "write",
+      pandeck: {
+        available: true,
+        enabled: true,
+        source: "default",
+        defaultEnabled: true,
+      },
+      mcp: {
+        available: true,
+        enabled: false,
+        source: "default",
+        defaultEnabled: false,
+      },
+    });
+    assert.deepEqual(store.set("u1", name, "mcp", true), { ok: true });
+    assert.deepEqual(row().mcp, {
+      available: true,
+      enabled: true,
+      source: "set",
+      defaultEnabled: false,
+    });
+    assert.deepEqual(store.set("u1", name, "mcp", null), { ok: true });
+    assert.equal(store.allows("u1", "mcp", name), false);
+  }
+  for (const tool of githubPrWriteTools) {
+    assert.deepEqual(
+      store.rows("u1").find(({ name }) => name === tool.name)?.mcp,
+      { available: false },
+    );
+  }
 });
 
 test("a synthetic new write defaults off on /mcp and on for Pandeck; a new read is on for both", async () => {
@@ -264,7 +305,7 @@ test("set refuses an unknown tool and an unavailable channel, writing nothing", 
     ok: false,
     code: "unknown_tool",
   });
-  assert.deepEqual(store.set("u1", "github_mutate_issue", "mcp", true), {
+  assert.deepEqual(store.set("u1", "github_close_pull_request", "mcp", true), {
     ok: false,
     code: "unavailable_channel",
   });

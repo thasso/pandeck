@@ -123,7 +123,9 @@ const READ_NAMES = [
 
 describe("V2a: the registry", () => {
   test("the edge serves the 11 reads, read-only under github:read, then the notifications, the /mcp-only ref checks and the download file tool, and not the watch", () => {
-    const all = EDGE_TOOLS.filter((tool) => tool.name.startsWith("github_"));
+    const all = EDGE_TOOLS.filter(
+      (tool) => tool.name.startsWith("github_") && tool.effect === "read",
+    );
     // Task-1566 M4: the one file tool follows the reads (githubDownload.test.ts);
     // Task-1551 B1: notifications and ref checks before it.
     assert.deepEqual(

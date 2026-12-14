@@ -1342,7 +1342,7 @@ test("Task-1551 V7 the edge's adapter: the session user's switches are stored, o
   // Refusals store nothing and tell no one.
   for (const [body, status] of [
     [{ name: "no_such_tool", channel: "pandeck", enabled: false }, 404],
-    [{ name: "github_mutate_issue", channel: "mcp", enabled: true }, 409],
+    [{ name: "github_close_pull_request", channel: "mcp", enabled: true }, 409],
   ] as const) {
     const answer = await api(port, a, "POST", "/api/tools/set", body);
     assert.equal(answer.status, status, body.name);

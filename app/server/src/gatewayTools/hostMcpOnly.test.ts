@@ -155,13 +155,30 @@ test("construction refuses mcpOnly with clientOnly, a file or phases", () => {
   );
 });
 
-test("the edge's mcp-only tools: exactly github_get_ref_checks, a read, and no client-listed write is mcp-only", () => {
+test("the edge's MCP-only GitHub tools never reach any client entry point", async () => {
   const host = createEdgeTools({ log: () => {} }).host;
   const mcpOnly = EDGE_TOOLS.filter((tool) => tool.mcpOnly);
   assert.deepEqual(
     mcpOnly.map((tool) => [tool.name, tool.effect]),
-    [["github_get_ref_checks", "read"]],
+    [
+      ["github_get_ref_checks", "read"],
+      ["github_mutate_issue", "write"],
+      ["github_rerun_actions_run", "write"],
+      ["github_delete_branch", "write"],
+    ],
   );
   const client = new Set(host.list(() => true).map((tool) => tool.name));
-  for (const tool of mcpOnly) assert.ok(!client.has(tool.name), tool.name);
+  const caller = counted();
+  const direct = createToolHost(EDGE_TOOLS, { log: () => {} });
+  for (const { name } of mcpOnly) {
+    assert.ok(!client.has(name), name);
+    assert.deepEqual(await direct.call(name, {}, caller), NO_SUCH);
+    assert.deepEqual(await host.callForClient(name, {}, caller), NO_SUCH);
+    assert.deepEqual(await host.prepare(name, {}, caller), NO_SUCH);
+    assert.deepEqual(await host.apply(name, {} as never, caller), {
+      ...NO_SUCH,
+      effects: "none",
+    });
+  }
+  assert.equal(caller.reads, 0);
 });

@@ -12,7 +12,7 @@ import {
 } from "./githubMutationErrors.ts";
 
 export const MAX_DELETE_BRANCHES = 20;
-const MAX_LISTED_PULLS = 5;
+export const MAX_LISTED_PULLS = 5;
 const ZERO_OID = "0".repeat(40);
 
 /**
