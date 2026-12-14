@@ -94,8 +94,11 @@ export function SessionChat({
   dockLead,
   emptySurface,
   onScheduleChangeCardShown,
+  showComposer = true,
 }: {
   chat: SessionChatModel;
+  /** False draws the transcript alone, as a read-only preview. */
+  showComposer?: boolean;
   /** Composer props only this host has; they win over the model's. */
   composer?: Partial<ComponentProps<typeof Composer>>;
   /** Transcript props only this host has; they win over the model's. */
@@ -129,7 +132,7 @@ export function SessionChat({
     onScheduleChangeCardShown(true);
     return () => onScheduleChangeCardShown(false);
   }, [scheduleCardShown, onScheduleChangeCardShown]);
-  const composerEl = (
+  const composerEl = !showComposer ? null : (
     <>
       {chat.worktreeMissing ? (
         <SessionWorktreeMissingBanner

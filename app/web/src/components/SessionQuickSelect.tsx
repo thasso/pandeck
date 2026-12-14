@@ -1,5 +1,5 @@
-import { useEffect, useMemo } from "react";
-import { FolderKanban, GitBranch, Network } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { Network } from "lucide-react";
 import {
   isShelvedSession,
   type ProjectSummary,
@@ -7,11 +7,26 @@ import {
   type WorktreeRecord,
 } from "@assistant/shared";
 import { projectColor } from "../lib/projectDisplay.ts";
-import { classifySessionStatus } from "../lib/sessionInbox.ts";
-import { relativeTime } from "../lib/sessionRows.ts";
-import { AGENT_TYPE_DISPLAY } from "./agentTypeDisplay.ts";
-import { Spinner } from "./ui/spinner.tsx";
-import { QuickSelect, type QuickSelectItem } from "./common/QuickSelect.tsx";
+import {
+  classifySessionStatus,
+  sessionCardAge,
+  sessionCardMeta,
+  type SessionCardRelations,
+} from "../lib/sessionInbox.ts";
+import type { SessionChatHost } from "../hooks/useSessionChat.tsx";
+import { MetaItem } from "./ActiveSessionCard.tsx";
+import { useShortcuts, type ShortcutGroup } from "./common/shortcuts.tsx";
+import {
+  SessionPreviewConnection,
+  SessionQuickSelectPreview,
+} from "./SessionQuickSelectPreview.tsx";
+import { SessionTitleRow } from "./SessionTitleRow.tsx";
+import { ListRowContent } from "./common/ListRow.tsx";
+import {
+  PREVIEW_MEDIA_QUERY,
+  QuickSelect,
+  type QuickSelectItem,
+} from "./common/QuickSelect.tsx";
 
 type Shelf = "attention" | "settled" | "archived";
 
@@ -30,6 +45,26 @@ const SHELF_BOOST: Record<Shelf, number> = {
   settled: 5,
   archived: 0,
 };
+/** The shortcut that opens it; the setter is stable, so is the group's shape. */
+function quickSelectShortcuts(
+  setOpen: (update: (open: boolean) => boolean) => void,
+): ShortcutGroup {
+  return {
+    title: "Navigation",
+    shortcuts: [
+      {
+        keys: ["primary+p"],
+        label: "Go to session",
+        allowInInput: true,
+        run: () => setOpen((open) => !open),
+      },
+    ],
+  };
+}
+
+/** After boot settles: the connection must not compete with first paint. */
+const PREWARM_DELAY_MS = 3_000;
+
 /** Larger than any shelf difference: the user's own sessions always lead. */
 const OWN_BOOST = 15;
 
@@ -48,18 +83,17 @@ function titleOf(session: SessionListItem | undefined): string {
  * peers a coordinator still owns, and attention above settled above archived;
  * a peer names its coordinator chain before its title.
  */
-export function SessionQuickSelect({
-  open,
-  onOpenChange,
+export const SessionQuickSelect = memo(function SessionQuickSelect({
   sessions,
   archivedSessionsLoaded,
   onLoadArchivedSessions,
   projects,
   worktrees,
   onSelect,
+  chatHost,
 }: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
+  /** The main pane's chat host; the preview's transcript opens into it. */
+  chatHost: SessionChatHost;
   sessions: readonly SessionListItem[];
   /** Known Projects; an unknown id is shown as itself. */
   projects: readonly ProjectSummary[] | undefined;
@@ -68,132 +102,97 @@ export function SessionQuickSelect({
   onLoadArchivedSessions: () => void;
   onSelect: (id: string) => void;
 }) {
+  // Open state lives here, not in the app: toggling it must re-render this
+  // dialog only, never the whole shell.
+  const [open, onOpenChange] = useState(false);
+  useShortcuts(quickSelectShortcuts(onOpenChange));
+  // The archive only matters to a search (an empty query lists the working
+  // set first, and only a page of it), and loading thousands of rows
+  // re-renders the whole app: fetch it on the first typed character.
+  const [searching, setSearching] = useState(false);
+  const onQueryChange = useCallback(
+    (query: string) => setSearching(query.trim() !== ""),
+    [],
+  );
   useEffect(() => {
-    if (open && !archivedSessionsLoaded) onLoadArchivedSessions();
-  }, [open, archivedSessionsLoaded, onLoadArchivedSessions]);
+    if (open && searching && !archivedSessionsLoaded) onLoadArchivedSessions();
+  }, [open, searching, archivedSessionsLoaded, onLoadArchivedSessions]);
 
+  // Ranking data only, for every session (thousands with the archive): the
+  // rich row is built for the few rows actually drawn, in `renderItem`.
   const items = useMemo<QuickSelectItem[]>(() => {
     if (!open) return [];
-    const byId = new Map(sessions.map((session) => [session.id, session]));
-    const projectsById = new Map(
-      (projects ?? []).map((project) => [project.id, project]),
-    );
-    const worktreesById = new Map(
-      (worktrees ?? []).map((worktree) => [worktree.id, worktree]),
-    );
-    const ancestors = (session: SessionListItem): string[] => {
-      const chain: string[] = [];
-      const seen = new Set([session.id]);
-      let parentId = session.spawnedBySessionId;
-      while (parentId && !seen.has(parentId)) {
-        seen.add(parentId);
-        const parent = byId.get(parentId);
-        if (!parent) break;
-        chain.unshift(titleOf(parent));
-        parentId = parent.spawnedBySessionId;
-      }
-      return chain;
-    };
-    const ordered = [...sessions].sort(
-      (a, b) =>
-        Number(isPeer(a)) - Number(isPeer(b)) ||
-        SHELF_RANK[shelfOf(a)] - SHELF_RANK[shelfOf(b)] ||
-        b.updatedAt - a.updatedAt,
-    );
-    return ordered.map((session) => {
-      const shelf = shelfOf(session);
-      const peer = isPeer(session);
-      const chain = ancestors(session);
-      const title = titleOf(session);
-      const agent =
-        AGENT_TYPE_DISPLAY[session.agentType ?? "assistant"] ??
-        AGENT_TYPE_DISPLAY.assistant;
-      const AgentIcon = agent.Icon;
-      const worktree = session.worktreeId
-        ? worktreesById.get(session.worktreeId)
-        : undefined;
-      const projectId = session.projectId?.trim() || worktree?.projectId;
-      const projectRecord = projectId ? projectsById.get(projectId) : undefined;
-      const project = projectId
-        ? {
-            key: projectRecord?.key.trim().toUpperCase() || projectId,
-            name: projectRecord?.name ?? projectId,
-            color: projectColor(projectRecord ?? projectId).dot,
-          }
-        : null;
-      const running = classifySessionStatus(session) === "running";
-      return {
+    return [...sessions]
+      .sort(
+        (a, b) =>
+          Number(isPeer(a)) - Number(isPeer(b)) ||
+          SHELF_RANK[shelfOf(a)] - SHELF_RANK[shelfOf(b)] ||
+          b.updatedAt - a.updatedAt,
+      )
+      .map((session) => ({
         id: session.id,
-        label: title,
-        boost: (peer ? 0 : OWN_BOOST) + SHELF_BOOST[shelf],
-        // Wrapped: the selected row recolors its direct svg children.
-        icon: (
-          <span className="flex shrink-0" title={agent.label}>
-            <AgentIcon
-              className={peer ? "text-muted-foreground" : agent.activeColor}
-              aria-label={agent.label}
-            />
-          </span>
-        ),
-        content: (
-          <>
-            {chain.length > 0 ? (
-              <span className="max-w-[40%] shrink truncate text-muted-foreground">
-                {chain.join(" › ")} ›
-              </span>
-            ) : null}
-            <span
-              className={`min-w-0 truncate ${peer ? "text-muted-foreground italic" : ""}`}
-            >
-              {title}
-            </span>
-            {peer ? (
-              <Network
-                className="size-3! text-muted-foreground"
-                aria-label="Coordinator-owned sub-agent session"
-              />
-            ) : null}
-          </>
-        ),
-        detail: (
-          <span className="flex items-center gap-2">
-            {project ? (
-              <span
-                className="flex items-center gap-1"
-                title={project.name}
-              >
-                <FolderKanban
-                  className="size-3.5!"
-                  style={{ color: project.color }}
-                  aria-hidden
-                />
-                {project.key}
-              </span>
-            ) : null}
-            {worktree ? (
-              <span
-                className="flex max-w-40 min-w-0 items-center gap-1"
-                title={worktree.branch}
-              >
-                <GitBranch className="size-3.5!" aria-hidden />
-                <span className="truncate">{worktree.branch}</span>
-              </span>
-            ) : null}
-            {running ? (
-              <Spinner className="size-3.5" aria-label="Running" />
-            ) : (
-              <span>
-                {shelf === "attention" ? "" : `${shelf} · `}
-                {relativeTime(session.updatedAt)}
-              </span>
-            )}
-          </span>
-        ),
-      };
-    });
-  }, [open, sessions, projects, worktrees]);
+        label: titleOf(session),
+        boost: (isPeer(session) ? 0 : OWN_BOOST) + SHELF_BOOST[shelfOf(session)],
+      }));
+  }, [open, sessions]);
 
-  return (
+  const lookups = useMemo(
+    () => ({
+      // Closed, nothing is drawn: skip the joins.
+      sessions: !open
+        ? new Map<string, SessionListItem>()
+        : new Map(sessions.map((session) => [session.id, session])),
+      projects: new Map((projects ?? []).map((project) => [project.id, project])),
+      worktrees: new Map(
+        (worktrees ?? []).map((worktree) => [worktree.id, worktree]),
+      ),
+    }),
+    [open, sessions, projects, worktrees],
+  );
+
+  const renderItem = useCallback(
+    (id: string) => {
+      const session = lookups.sessions.get(id);
+      if (!session) return null;
+      const worktree = session.worktreeId
+        ? lookups.worktrees.get(session.worktreeId)
+        : undefined;
+      const project = lookups.projects.get(
+        session.projectId?.trim() || worktree?.projectId || "",
+      );
+      return (
+        <SessionQuickSelectRow
+          session={session}
+          chain={ancestorTitles(session, lookups.sessions)}
+          projectId={project?.id}
+          projectKey={project?.key.trim().toUpperCase()}
+          projectName={project?.name}
+          projectColor={project ? projectColor(project).dot : undefined}
+          worktreeBranch={worktree?.branch}
+        />
+      );
+    },
+    [lookups],
+  );
+
+  const renderPreview = useCallback(
+    (id: string) => <SessionQuickSelectPreview sessionId={id} host={chatHost} />,
+    [chatHost],
+  );
+
+  // The preview connection opens ahead of the first open, once the app is
+  // idle and only where a preview fits, so the first Ctrl/⌘+P skips the
+  // connect. An earlier open still opens it at once (set during render, so the
+  // first committed open already holds it). Either way it then stays.
+  const [warm, setWarm] = useState(false);
+  if (open && !warm) setWarm(true);
+  useEffect(() => {
+    if (warm || !window.matchMedia(PREVIEW_MEDIA_QUERY).matches) return;
+    const timer = setTimeout(() => setWarm(true), PREWARM_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [warm]);
+
+  const dialog = (
     <QuickSelect
       open={open}
       onOpenChange={onOpenChange}
@@ -202,6 +201,104 @@ export function SessionQuickSelect({
       placeholder="Go to session…"
       emptyLabel="No matching sessions."
       onSelect={onSelect}
+      onQueryChange={onQueryChange}
+      renderItem={renderItem}
+      renderPreview={renderPreview}
     />
   );
+  return warm ? (
+    <SessionPreviewConnection open={open}>{dialog}</SessionPreviewConnection>
+  ) : (
+    dialog
+  );
+});
+
+/** The coordinator chain above a peer, outermost first. */
+function ancestorTitles(
+  session: SessionListItem,
+  byId: ReadonlyMap<string, SessionListItem>,
+): string {
+  const chain: string[] = [];
+  const seen = new Set([session.id]);
+  let parentId = session.spawnedBySessionId;
+  while (parentId && !seen.has(parentId)) {
+    seen.add(parentId);
+    const parent = byId.get(parentId);
+    if (!parent) break;
+    chain.unshift(titleOf(parent));
+    parentId = parent.spawnedBySessionId;
+  }
+  return chain.join(" › ");
 }
+
+/**
+ * One result: the top two lines of the attention card — its context items
+ * (project, worktree) and age over its title row — plus a peer's coordinator
+ * chain and the shelf a put-down session sits on.
+ */
+const SessionQuickSelectRow = memo(function SessionQuickSelectRow({
+  session,
+  chain,
+  projectId,
+  projectKey,
+  projectName,
+  projectColor: color,
+  worktreeBranch,
+}: {
+  session: SessionListItem;
+  chain: string;
+  projectId: string | undefined;
+  projectKey: string | undefined;
+  projectName: string | undefined;
+  projectColor: string | undefined;
+  worktreeBranch: string | undefined;
+}) {
+  const shelf = shelfOf(session);
+  const status = classifySessionStatus(session);
+  const age = sessionCardAge(session, status, Date.now());
+  // The attention card's own relations and context items, minus the joins
+  // (Task, Initiative, diff) a picker does not need.
+  const relations: SessionCardRelations = {
+    ...(projectId && projectKey
+      ? {
+          projectId,
+          projectKey,
+          ...(projectName ? { projectName } : {}),
+          ...(color ? { projectColor: color } : {}),
+        }
+      : {}),
+    ...(worktreeBranch ? { worktreeBranch } : {}),
+  };
+  const meta = sessionCardMeta(session, relations);
+  return (
+    <ListRowContent
+      density="tight"
+      context={
+        <>
+          {chain ? (
+            <span
+              className="flex min-w-0 max-w-[50%] shrink items-center gap-1"
+              title={chain}
+            >
+              <Network size={12} className="shrink-0" aria-hidden />
+              <span className="min-w-0 truncate">{chain}</span>
+            </span>
+          ) : null}
+          {meta.map((item, index) => (
+            <MetaItem
+              key={`${item.kind}:${item.label}`}
+              item={item}
+              first={index === 0 && !chain}
+            />
+          ))}
+          {shelf === "attention" ? null : (
+            <span className="shrink-0 capitalize">{shelf}</span>
+          )}
+        </>
+      }
+      age={age.label}
+      ageTitle={age.title}
+      identity={<SessionTitleRow session={session} status={status} />}
+    />
+  );
+});

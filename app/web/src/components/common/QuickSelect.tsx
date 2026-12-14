@@ -3,6 +3,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent,
   type ReactNode,
 } from "react";
@@ -10,7 +11,6 @@ import {
   Command,
   CommandEmpty,
   CommandInput,
-  CommandItem,
   CommandList,
 } from "../ui/command.tsx";
 import {
@@ -19,6 +19,7 @@ import {
   DialogDescription,
   DialogTitle,
 } from "../ui/dialog.tsx";
+import { Command as CommandPrimitive } from "cmdk";
 import { Kbd } from "../ui/kbd.tsx";
 import { hasPrimaryModifier, primaryModifierLabel } from "./shortcuts.tsx";
 
@@ -38,8 +39,21 @@ export interface QuickSelectItem {
   boost?: number;
 }
 
+/** Wide enough for the list and a preview side by side. */
+export const PREVIEW_MEDIA_QUERY = "(min-width: 1024px)";
+
+function subscribePreviewQuery(onChange: () => void): () => void {
+  const query = window.matchMedia(PREVIEW_MEDIA_QUERY);
+  query.addEventListener("change", onChange);
+  return () => query.removeEventListener("change", onChange);
+}
+
+function previewFits(): boolean {
+  return window.matchMedia(PREVIEW_MEDIA_QUERY).matches;
+}
+
 /** Most rows rendered at once: the list is for picking, not browsing. */
-const MAX_RESULTS = 100;
+const MAX_RESULTS = 50;
 
 /**
  * How well `query` matches `text`, or null for no match. Higher is better:
@@ -87,6 +101,9 @@ export function QuickSelect({
   placeholder,
   emptyLabel = "No matches.",
   onSelect,
+  onQueryChange,
+  renderItem,
+  renderPreview,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -96,7 +113,20 @@ export function QuickSelect({
   placeholder: string;
   emptyLabel?: string;
   onSelect: (id: string) => void;
+  /** Told each query as it is typed. */
+  onQueryChange?: (query: string) => void;
+  /**
+   * A drawn row's content, built only for the rows on screen; wins over
+   * `content`. For lists too long to render every row's content up front.
+   */
+  renderItem?: (id: string) => ReactNode;
+  /**
+   * The selected item in full, beside the list. Mounted only when the screen
+   * is wide enough, so a narrow one never pays for it.
+   */
+  renderPreview?: (id: string) => ReactNode;
 }) {
+  const wide = useSyncExternalStore(subscribePreviewQuery, previewFits);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState("");
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -113,6 +143,10 @@ export function QuickSelect({
     scored.sort((a, b) => b.score - a.score || a.index - b.index);
     return scored.slice(0, MAX_RESULTS).map((entry) => entry.item);
   }, [items, query]);
+
+  useEffect(() => {
+    onQueryChange?.(query);
+  }, [query, onQueryChange]);
 
   // A fresh dialog starts empty.
   useEffect(() => {
@@ -156,13 +190,20 @@ export function QuickSelect({
     onSelect(id);
   };
 
+  const preview = renderPreview && wide && value ? renderPreview(value) : null;
+  const withPreview = Boolean(renderPreview && wide);
+
   const mod = primaryModifierLabel();
   const joiner = mod === "⌘" ? "" : "+";
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className="top-[15%] translate-y-0 gap-0 overflow-hidden rounded-xl! p-0 sm:max-w-2xl"
+        className={`translate-y-0 gap-0 overflow-hidden rounded-xl! p-0 ${
+          withPreview
+            ? "top-[8vh] flex h-[84vh] sm:max-w-[min(92vw,90rem)]"
+            : "top-[15%] sm:max-w-2xl"
+        }`}
         showCloseButton={false}
       >
         <DialogTitle className="sr-only">{title}</DialogTitle>
@@ -173,33 +214,41 @@ export function QuickSelect({
           value={value}
           onValueChange={setSelected}
           onKeyDown={onKeyDown}
+          className={
+            withPreview ? "h-full w-[36rem] shrink-0 rounded-none!" : undefined
+          }
         >
           <CommandInput
             placeholder={placeholder}
             value={query}
             onValueChange={setQuery}
           />
-          <CommandList ref={listRef} className="mt-2 max-h-[min(60vh,28rem)]">
+          <CommandList
+            ref={listRef}
+            className={`-mx-1 mt-2 ${withPreview ? "max-h-none flex-1" : "max-h-[min(60vh,28rem)]"}`}
+          >
             <CommandEmpty>{emptyLabel}</CommandEmpty>
             {results.map((item) => (
-              <CommandItem
+              // The cmdk item without shadcn's svg sizing: rows can host the
+              // app's own row components, whose icons carry their own sizes.
+              <CommandPrimitive.Item
                 key={item.id}
                 value={item.id}
                 onSelect={pick}
-                className="gap-2"
+                className="relative flex cursor-default items-center gap-2 px-2 py-1 text-sm outline-hidden select-none data-selected:bg-muted"
               >
                 {item.icon}
-                <span className="flex min-w-0 flex-1 items-center gap-1">
-                  {item.content ?? (
+                <div className="flex min-w-0 flex-1 items-center gap-1">
+                  {renderItem?.(item.id) ?? item.content ?? (
                     <span className="truncate">{item.label}</span>
                   )}
-                </span>
+                </div>
                 {item.detail ? (
                   <span className="shrink-0 text-xs text-muted-foreground">
                     {item.detail}
                   </span>
                 ) : null}
-              </CommandItem>
+              </CommandPrimitive.Item>
             ))}
           </CommandList>
           <div className="flex items-center gap-3 border-t px-3 py-1.5 text-xs text-muted-foreground">
@@ -215,6 +264,11 @@ export function QuickSelect({
             </span>
           </div>
         </Command>
+        {withPreview ? (
+          <div className="min-h-0 min-w-0 flex-1 border-l border-border">
+            {preview}
+          </div>
+        ) : null}
       </DialogContent>
     </Dialog>
   );
