@@ -8504,6 +8504,8 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
               <SessionQuickSelect
                 sessions={state.sessions}
                 archivedSessionsLoaded={state.archivedSessionsLoaded}
+                archivedReadPending={archivedTargets.pending}
+                archivedReadError={archivedTargets.error}
                 onLoadArchivedSessions={actions.loadArchivedSessions}
                 projects={state.projectList?.projects}
                 worktrees={state.worktrees}

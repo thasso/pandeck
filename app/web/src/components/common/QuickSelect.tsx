@@ -21,6 +21,7 @@ import {
 } from "../ui/dialog.tsx";
 import { Command as CommandPrimitive } from "cmdk";
 import { Kbd } from "../ui/kbd.tsx";
+import { RefreshIndicator } from "./load.tsx";
 import { hasPrimaryModifier, primaryModifierLabel } from "./shortcuts.tsx";
 
 export interface QuickSelectItem {
@@ -101,6 +102,8 @@ export function QuickSelect({
   placeholder,
   emptyLabel = "No matches.",
   onSelect,
+  pendingLabel,
+  notice,
   onQueryChange,
   renderItem,
   renderPreview,
@@ -113,6 +116,13 @@ export function QuickSelect({
   placeholder: string;
   emptyLabel?: string;
   onSelect: (id: string) => void;
+  /**
+   * Set while more items are still arriving: the list is not yet the answer,
+   * so it says so instead of claiming there are no matches.
+   */
+  pendingLabel?: string | undefined;
+  /** A note over the list, such as a failed read with its retry. */
+  notice?: ReactNode;
   /** Told each query as it is typed. */
   onQueryChange?: (query: string) => void;
   /**
@@ -201,21 +211,22 @@ export function QuickSelect({
       <DialogContent
         className={`translate-y-0 gap-0 overflow-hidden rounded-xl! p-0 ${
           withPreview
-            ? "top-[8vh] flex h-[84vh] sm:max-w-[min(92vw,90rem)]"
-            : "top-[15%] sm:max-w-2xl"
+            ? "top-1/12 flex h-5/6 sm:max-w-7xl"
+            : "top-1/6 sm:max-w-2xl"
         }`}
         showCloseButton={false}
       >
         <DialogTitle className="sr-only">{title}</DialogTitle>
         <DialogDescription className="sr-only">{placeholder}</DialogDescription>
         <Command
+          label={title}
           shouldFilter={false}
           vimBindings={false}
           value={value}
           onValueChange={setSelected}
           onKeyDown={onKeyDown}
           className={
-            withPreview ? "h-full w-[36rem] shrink-0 rounded-none!" : undefined
+            withPreview ? "h-full w-xl shrink-0 rounded-none!" : undefined
           }
         >
           <CommandInput
@@ -223,11 +234,18 @@ export function QuickSelect({
             value={query}
             onValueChange={setQuery}
           />
+          {pendingLabel ? (
+            <div className="flex items-center gap-2 px-3 pt-2 text-xs text-muted-foreground">
+              <RefreshIndicator label={pendingLabel} size="xs" />
+              <span aria-hidden>{pendingLabel}</span>
+            </div>
+          ) : null}
+          {notice ? <div className="px-2 pt-2">{notice}</div> : null}
           <CommandList
             ref={listRef}
-            className={`-mx-1 mt-2 ${withPreview ? "max-h-none flex-1" : "max-h-[min(60vh,28rem)]"}`}
+            className={`-mx-1 mt-2 ${withPreview ? "max-h-none flex-1" : "max-h-112"}`}
           >
-            <CommandEmpty>{emptyLabel}</CommandEmpty>
+            {pendingLabel ? null : <CommandEmpty>{emptyLabel}</CommandEmpty>}
             {results.map((item) => (
               // The cmdk item without shadcn's svg sizing: rows can host the
               // app's own row components, whose icons carry their own sizes.

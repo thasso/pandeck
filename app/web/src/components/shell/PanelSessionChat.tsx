@@ -124,8 +124,8 @@ export function PanelSessionChat({
     sessionRow,
     messages: previewMessages,
     streaming: state.streaming,
-    hasOlderMessages:
-      state.timelineStart > 0 || previewMessages !== state.messages,
+    // A preview is fixed at its latest turns: it offers no earlier history.
+    hasOlderMessages: !preview && state.timelineStart > 0,
     draftStorageKey,
     models,
     backgroundStrip,
@@ -149,11 +149,13 @@ export function PanelSessionChat({
 
   // An unselected tab draws its note where nobody can read it, so only the
   // panel on screen is a home for this session's failures.
+  // A preview claims nothing: it draws no failure notes, and the one slot is
+  // the right panel's. Its session's failures arrive as toasts instead.
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || preview) return;
     onPanelSessionChange(sessionId);
     return () => onPanelSessionChange(null);
-  }, [visible, sessionId, onPanelSessionChange]);
+  }, [visible, preview, sessionId, onPanelSessionChange]);
 
   // A jump this connection resolved lands here when it is to this session; any
   // other session is the main pane's to open.
@@ -221,25 +223,27 @@ export function PanelSessionChat({
       <PanelChatHeader title={title}>
         {preview ? null : (
           <>
-        <IconButton
-          label="Add comment"
-          title={commentSelection ? "Add comment" : "Select text to comment"}
-          size="icon"
-          // Keep the transcript selection the comment anchors to.
-          onPointerDown={(event) => event.preventDefault()}
-          onClick={() => commentSelection?.onComment()}
-          data-comment-actuation
-          disabled={!commentSelection}
-        >
-          <MessageSquareQuote />
-        </IconButton>
-        <IconButton
-          label="Open in main pane"
-          size="icon"
-          onClick={onOpenInMain}
-        >
-          <SquareArrowOutUpRight />
-        </IconButton>
+            <IconButton
+              label="Add comment"
+              title={
+                commentSelection ? "Add comment" : "Select text to comment"
+              }
+              size="icon"
+              // Keep the transcript selection the comment anchors to.
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={() => commentSelection?.onComment()}
+              data-comment-actuation
+              disabled={!commentSelection}
+            >
+              <MessageSquareQuote />
+            </IconButton>
+            <IconButton
+              label="Open in main pane"
+              size="icon"
+              onClick={onOpenInMain}
+            >
+              <SquareArrowOutUpRight />
+            </IconButton>
           </>
         )}
       </PanelChatHeader>

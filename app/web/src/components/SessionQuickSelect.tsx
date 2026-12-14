@@ -16,6 +16,8 @@ import {
 import type { SessionChatHost } from "../hooks/useSessionChat.tsx";
 import { MetaItem } from "./ActiveSessionCard.tsx";
 import { useShortcuts, type ShortcutGroup } from "./common/shortcuts.tsx";
+import { ErrorNote } from "./common/load.tsx";
+import { useNow } from "../hooks/useNow.ts";
 import {
   SessionPreviewConnection,
   SessionQuickSelectPreview,
@@ -62,6 +64,11 @@ function quickSelectShortcuts(
   };
 }
 
+/** How often an open dialog's ages move, as the attention list's idle tick. */
+const AGE_TICK_MS = 60_000;
+/** A closed dialog draws no ages; its clock barely runs. */
+const CLOSED_TICK_MS = 3_600_000;
+
 /** After boot settles: the connection must not compete with first paint. */
 const PREWARM_DELAY_MS = 3_000;
 
@@ -86,6 +93,8 @@ function titleOf(session: SessionListItem | undefined): string {
 export const SessionQuickSelect = memo(function SessionQuickSelect({
   sessions,
   archivedSessionsLoaded,
+  archivedReadPending,
+  archivedReadError,
   onLoadArchivedSessions,
   projects,
   worktrees,
@@ -99,6 +108,9 @@ export const SessionQuickSelect = memo(function SessionQuickSelect({
   projects: readonly ProjectSummary[] | undefined;
   worktrees: readonly WorktreeRecord[] | null;
   archivedSessionsLoaded: boolean;
+  /** The archive read is queued or in flight. */
+  archivedReadPending: boolean;
+  archivedReadError: string | null;
   onLoadArchivedSessions: () => void;
   onSelect: (id: string) => void;
 }) {
@@ -132,7 +144,8 @@ export const SessionQuickSelect = memo(function SessionQuickSelect({
       .map((session) => ({
         id: session.id,
         label: titleOf(session),
-        boost: (isPeer(session) ? 0 : OWN_BOOST) + SHELF_BOOST[shelfOf(session)],
+        boost:
+          (isPeer(session) ? 0 : OWN_BOOST) + SHELF_BOOST[shelfOf(session)],
       }));
   }, [open, sessions]);
 
@@ -142,13 +155,34 @@ export const SessionQuickSelect = memo(function SessionQuickSelect({
       sessions: !open
         ? new Map<string, SessionListItem>()
         : new Map(sessions.map((session) => [session.id, session])),
-      projects: new Map((projects ?? []).map((project) => [project.id, project])),
+      projects: new Map(
+        (projects ?? []).map((project) => [project.id, project]),
+      ),
       worktrees: new Map(
         (worktrees ?? []).map((worktree) => [worktree.id, worktree]),
       ),
     }),
     [open, sessions, projects, worktrees],
   );
+
+  // Ages tick like the attention cards'; only while the dialog shows them.
+  const now = useNow(open ? AGE_TICK_MS : CLOSED_TICK_MS);
+
+  // Until the archive answers, a search's results are partial: say so rather
+  // than claim no match. A failed read says that, with its retry.
+  const archivePending =
+    open &&
+    searching &&
+    !archivedSessionsLoaded &&
+    (archivedReadPending || !archivedReadError);
+  const archiveNotice =
+    open && searching && !archivedSessionsLoaded && archivedReadError ? (
+      <ErrorNote
+        message={`Archived sessions could not be loaded: ${archivedReadError}`}
+        onRetry={onLoadArchivedSessions}
+        retryLabel="Retry"
+      />
+    ) : null;
 
   const renderItem = useCallback(
     (id: string) => {
@@ -163,6 +197,7 @@ export const SessionQuickSelect = memo(function SessionQuickSelect({
       return (
         <SessionQuickSelectRow
           session={session}
+          now={now}
           chain={ancestorTitles(session, lookups.sessions)}
           projectId={project?.id}
           projectKey={project?.key.trim().toUpperCase()}
@@ -172,11 +207,13 @@ export const SessionQuickSelect = memo(function SessionQuickSelect({
         />
       );
     },
-    [lookups],
+    [lookups, now],
   );
 
   const renderPreview = useCallback(
-    (id: string) => <SessionQuickSelectPreview sessionId={id} host={chatHost} />,
+    (id: string) => (
+      <SessionQuickSelectPreview sessionId={id} host={chatHost} />
+    ),
     [chatHost],
   );
 
@@ -201,13 +238,15 @@ export const SessionQuickSelect = memo(function SessionQuickSelect({
       placeholder="Go to session…"
       emptyLabel="No matching sessions."
       onSelect={onSelect}
+      pendingLabel={archivePending ? "Loading archived sessions…" : undefined}
+      notice={archiveNotice}
       onQueryChange={onQueryChange}
       renderItem={renderItem}
       renderPreview={renderPreview}
     />
   );
   return warm ? (
-    <SessionPreviewConnection open={open}>{dialog}</SessionPreviewConnection>
+    <SessionPreviewConnection>{dialog}</SessionPreviewConnection>
   ) : (
     dialog
   );
@@ -238,6 +277,7 @@ function ancestorTitles(
  */
 const SessionQuickSelectRow = memo(function SessionQuickSelectRow({
   session,
+  now,
   chain,
   projectId,
   projectKey,
@@ -246,6 +286,8 @@ const SessionQuickSelectRow = memo(function SessionQuickSelectRow({
   worktreeBranch,
 }: {
   session: SessionListItem;
+  /** The dialog's shared clock; a row never reads one of its own. */
+  now: number;
   chain: string;
   projectId: string | undefined;
   projectKey: string | undefined;
@@ -255,7 +297,7 @@ const SessionQuickSelectRow = memo(function SessionQuickSelectRow({
 }) {
   const shelf = shelfOf(session);
   const status = classifySessionStatus(session);
-  const age = sessionCardAge(session, status, Date.now());
+  const age = sessionCardAge(session, status, now);
   // The attention card's own relations and context items, minus the joins
   // (Task, Initiative, diff) a picker does not need.
   const relations: SessionCardRelations = {
@@ -277,7 +319,7 @@ const SessionQuickSelectRow = memo(function SessionQuickSelectRow({
         <>
           {chain ? (
             <span
-              className="flex min-w-0 max-w-[50%] shrink items-center gap-1"
+              className="flex min-w-0 max-w-1/2 shrink items-center gap-1"
               title={chain}
             >
               <Network size={12} className="shrink-0" aria-hidden />

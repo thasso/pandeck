@@ -3,7 +3,6 @@ import {
   useContext,
   useEffect,
   useMemo,
-  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -15,7 +14,10 @@ import {
 import type { SessionChatHost } from "../hooks/useSessionChat.tsx";
 import { Skeleton, Spinner } from "./common/load.tsx";
 import { UnavailableSessionPanel } from "./SessionStage.tsx";
-import { PanelChatHeader, PanelSessionChat } from "./shell/PanelSessionChat.tsx";
+import {
+  PanelChatHeader,
+  PanelSessionChat,
+} from "./shell/PanelSessionChat.tsx";
 
 /** How long a moved selection rests before its session is loaded. */
 const SETTLE_MS = 80;
@@ -29,26 +31,16 @@ const PreviewConnectionContext = createContext<PreviewConnection | null>(null);
 
 /**
  * The preview's own connection (the server binds one viewed session per
- * connection, as for `SessionPanel`). Opened with the dialog's first open and
- * kept, so later opens skip the connect. While the dialog is closed it views
- * nothing: viewing is what marks a session read.
+ * connection, as for `SessionPanel`). Opened ahead of or with the dialog's
+ * first open and kept, so later opens skip the connect. It views a session only
+ * while a `SessionQuickSelectPreview` asks for one: viewing marks it read.
  */
 export function SessionPreviewConnection({
-  open,
   children,
 }: {
-  open: boolean;
   children: ReactNode;
 }) {
   const { state, actions } = useAssistant({ isolated: true });
-  const viewedId = state.session?.sessionId;
-  const viewedRef = useRef(viewedId);
-  viewedRef.current = viewedId;
-  useEffect(() => {
-    if (open || !state.connected) return;
-    const id = viewedRef.current;
-    if (id) actions.releaseSessionView(id);
-  }, [open, state.connected, actions]);
   const value = useMemo(() => ({ state, actions }), [state, actions]);
   return (
     <PreviewConnectionContext.Provider value={value}>
@@ -81,8 +73,14 @@ export function SessionQuickSelectPreview({
 
   const connected = connection?.state.connected ?? false;
   const actions = connection?.actions;
+  // Each request is paired with its own release: moving on, closing the
+  // dialog, a search with no results and a window too narrow for the preview
+  // all unmount or move this, and none may leave the session viewed — even
+  // when its snapshot has not arrived yet (release cancels a pending load).
   useEffect(() => {
-    if (connected && actions && shownId) actions.loadSession(shownId);
+    if (!connected || !actions || !shownId) return;
+    actions.loadSession(shownId);
+    return () => actions.releaseSessionView(shownId);
   }, [connected, actions, shownId]);
 
   const row = host.sessions.find((session) => session.id === sessionId);
@@ -97,7 +95,9 @@ export function SessionQuickSelectPreview({
     return (
       <div className="flex h-full min-h-0 flex-col" role="status">
         <PanelChatHeader
-          title={<span className="truncate px-2 text-sm font-medium">{title}</span>}
+          title={
+            <span className="truncate px-2 text-sm font-medium">{title}</span>
+          }
         >
           <Spinner size="sm" className="mr-2 text-muted-foreground" />
         </PanelChatHeader>

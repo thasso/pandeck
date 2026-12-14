@@ -97,7 +97,12 @@ export function SessionChat({
   showComposer = true,
 }: {
   chat: SessionChatModel;
-  /** False draws the transcript alone, as a read-only preview. */
+  /**
+   * False draws the transcript alone, for a read-only preview: no composer and
+   * none of the dock's failure notes. Such a host must not claim this
+   * session's failures as rendered (`lib/messageArrival.ts`), so they arrive
+   * as toasts naming the session instead.
+   */
   showComposer?: boolean;
   /** Composer props only this host has; they win over the model's. */
   composer?: Partial<ComponentProps<typeof Composer>>;
