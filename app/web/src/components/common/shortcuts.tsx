@@ -17,6 +17,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
+import { nativeShellPlatform } from "../../lib/nativeShell.ts";
 
 /**
  * @module common/shortcuts
@@ -39,7 +40,10 @@ import { Kbd, KbdGroup } from "@/components/ui/kbd";
 
 export interface ShortcutDef {
   /** Key combos that trigger this shortcut, e.g. `["e"]`, `["#", "Delete"]`,
-   * `["mod+k"]`. `mod` means ⌘ on macOS / Ctrl elsewhere. Matching is
+   * `["mod+k"]`. `mod` means ⌘ on macOS / Ctrl elsewhere. `primary` is the
+   * app's own command modifier: ⌘ inside the macOS shell, where the native
+   * menu owns no app keys, and Ctrl everywhere else — a browser keeps ⌘ for
+   * itself (⌘P prints). Matching is
    * case-insensitive for single characters. */
   keys: string[];
   /** Human label shown in the help overlay. */
@@ -79,6 +83,26 @@ const isMac =
   typeof navigator !== "undefined" &&
   /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent);
 
+/** ⌘ in the macOS shell, Ctrl everywhere else (see `ShortcutDef.keys`). */
+function primaryIsMeta(): boolean {
+  return nativeShellPlatform() === "macos";
+}
+
+/** True when exactly the `primary` modifier (⌘ or Ctrl, never both) is held. */
+export function hasPrimaryModifier(event: {
+  metaKey: boolean;
+  ctrlKey: boolean;
+}): boolean {
+  return primaryIsMeta()
+    ? event.metaKey && !event.ctrlKey
+    : event.ctrlKey && !event.metaKey;
+}
+
+/** The `primary` modifier's label: ⌘ or Ctrl. */
+export function primaryModifierLabel(): string {
+  return primaryIsMeta() ? "⌘" : "Ctrl";
+}
+
 /** Whether a keyboard event should be ignored because the user is typing. */
 function isEditableTarget(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null;
@@ -97,11 +121,16 @@ export function matchesCombo(event: KeyboardEvent, combo: string): boolean {
     .filter(Boolean);
   const base = parts[parts.length - 1] ?? "";
   const wantMod = parts.includes("mod");
+  const wantPrimary = parts.includes("primary");
   const wantAlt = parts.includes("alt");
   const wantShift = parts.includes("shift");
 
-  const hasMod = event.metaKey || event.ctrlKey;
-  if (wantMod !== hasMod) return false;
+  if (wantPrimary) {
+    if (!hasPrimaryModifier(event)) return false;
+  } else {
+    const hasMod = event.metaKey || event.ctrlKey;
+    if (wantMod !== hasMod) return false;
+  }
   if (wantAlt !== event.altKey) return false;
   // Only enforce shift when explicitly requested; symbol keys (#, ?) already
   // encode shift in `event.key`, so requiring it there would break matching.
@@ -121,6 +150,7 @@ function displayCombo(def: ShortcutDef): string[] {
       .map((part) => {
         const p = part.trim().toLowerCase();
         if (p === "mod") return isMac ? "⌘" : "Ctrl";
+        if (p === "primary") return primaryModifierLabel();
         if (p === "shift") return "⇧";
         if (p === "alt") return isMac ? "⌥" : "Alt";
         if (p === "escape" || p === "esc") return "Esc";
@@ -129,7 +159,7 @@ function displayCombo(def: ShortcutDef): string[] {
         if (p.length === 1) return p.toUpperCase();
         return part.trim();
       })
-      .join(isMac ? "" : "+"),
+      .join(isMac || primaryIsMeta() ? "" : "+"),
   );
 }
 

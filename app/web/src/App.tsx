@@ -390,6 +390,7 @@ import { EmptyBox, PaneLoading } from "./components/common/load.tsx";
 import { Button } from "@/components/ui/button";
 import { useDialogs } from "./components/common/dialogs.tsx";
 import { IconButton } from "./components/common/IconButton.tsx";
+import { SessionQuickSelect } from "./components/SessionQuickSelect.tsx";
 import {
   agentAcrossPersonaSwitch,
   agentDraft,
@@ -928,6 +929,18 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   // Register the always-present General group last (lowest priority) so it sorts
   // to the bottom of the help overlay beneath context-specific groups.
   useShortcuts(GENERAL_SHORTCUTS, -1);
+  const [sessionQuickSelectOpen, setSessionQuickSelectOpen] = useState(false);
+  useShortcuts({
+    title: "Navigation",
+    shortcuts: [
+      {
+        keys: ["primary+p"],
+        label: "Go to session",
+        allowInInput: true,
+        run: () => setSessionQuickSelectOpen((open) => !open),
+      },
+    ],
+  });
   const commentActuation = useCommentActuation();
   const documentNavigation = useDocumentNavigationRegistration();
 
@@ -8499,6 +8512,16 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                 gatewayStatus={state.gatewayStatus}
                 onNavigate={navigate}
                 placement="floating"
+              />
+              <SessionQuickSelect
+                open={sessionQuickSelectOpen}
+                onOpenChange={setSessionQuickSelectOpen}
+                sessions={state.sessions}
+                archivedSessionsLoaded={state.archivedSessionsLoaded}
+                onLoadArchivedSessions={actions.loadArchivedSessions}
+                projects={state.projectList?.projects}
+                worktrees={state.worktrees}
+                onSelect={openSession}
               />
               <ToastViewport />
             </PaObjectLinkSourceProvider>
