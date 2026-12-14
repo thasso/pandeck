@@ -1370,17 +1370,20 @@ first admitted sign-in creates its user), `ui.githubPersonalTokens`,
 Context7 or Brave Search keys and `keyed.api` only when on), `ui.tempo`
 (Task-1608, default off: the edge offers the Tempo API token card and
 `tempo.api` only when on; it needs a vault of `gateway-vault/1.11` or later),
-`ui.slackUserTokens` and an optional `ui.atlassian.{site,emailFromSignIn}`.
-`ui.slackUserTokens` (Task-1620, default `false`) renders
-`slack = { userTokens = true; }`: each user pastes their own Slack user token
-(`xoxp-`) on the page, with no Slack OAuth client and no rotation; the module
-renders no `slack.clientId`, so it is the deployment's only Slack mode. The
-vault must seal (`vault.recipients`). With `google.clientId` the page offers
-"Connect Google", and the vault gets `--integrations-config` with that client.
-The client secret stays with the vault. Put the page behind a reverse proxy on
-the same host that trusts `ui-tls/cert.pem` with server name `localhost`. Add
-`<origin>/auth/callback` and, for Google, `<origin>/auth/google/callback` to the
-OAuth client's redirect URIs.
+`ui.forgejo.baseUrl` (Task-1627, default null: a canonical HTTPS origin as for
+`ui.publicOrigin`, with no `xn--` labels and at most 2048 characters; when set,
+the edge offers the Forgejo token card and `forgejo.api` for that instance;
+requires `gateway-vault/1.6` or later), `ui.slackUserTokens` and an optional
+`ui.atlassian.{site,emailFromSignIn}`. `ui.slackUserTokens` (Task-1620, default
+`false`) renders `slack = { userTokens = true; }`: each user pastes their own
+Slack user token (`xoxp-`) on the page, with no Slack OAuth client and no
+rotation; the module renders no `slack.clientId`, so it is the deployment's only
+Slack mode. The vault must seal (`vault.recipients`). With `google.clientId` the
+page offers "Connect Google", and the vault gets `--integrations-config` with
+that client. The client secret stays with the vault. Put the page behind a
+reverse proxy on the same host that trusts `ui-tls/cert.pem` with server name
+`localhost`. Add `<origin>/auth/callback` and, for Google,
+`<origin>/auth/google/callback` to the OAuth client's redirect URIs.
 
 **Secrets.** `ui.oidc.clientSecretFile` and `google.clientSecretFile` are
 absolute runtime paths outside the Nix store, such as a root-owned 0600 file
@@ -1393,12 +1396,13 @@ base. A missing or empty credential fails the start and leaves no file. No
 helper prints a secret.
 
 **Guards.** Evaluation refuses, with messages starting
-`services.personal-assistant.ownGateway:`, any of these: `uid` or `gid` unset; a
-port of 0 or a duplicate among the six; a port equal to `port` or
-`gateway.port`, or at or above `prDeployments.portBase` with previews on; a page
-whose origin is not `https://host[:port]`, or that lacks the OIDC client id, its
-secret file or an allow rule; only one of `ui.certFile` and `ui.keyFile`; a
-`google.clientId` without a secret file or the reverse; and any secret file
+`services.personal-assistant.ownGateway:`, any of these: a noncanonical
+`ui.forgejo.baseUrl`; `uid` or `gid` unset; a port of 0 or a duplicate among the
+six; a port equal to `port` or `gateway.port`, or at or above
+`prDeployments.portBase` with previews on; a page whose origin is not
+`https://host[:port]`, or that lacks the OIDC client id, its secret file or an
+allow rule; only one of `ui.certFile` and `ui.keyFile`; a `google.clientId`
+without a secret file or the reverse; and any secret file
 (`vault.recipientKeyFile`, `ui.keyFile`, both client secrets) that is relative
 or under the store.
 
