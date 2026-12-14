@@ -460,10 +460,12 @@ for GitHub, a failed check keeps the last answer beside its reason, a check lost
 with the socket runs again when it comes back, and only the newest check settles
 the line. The test result shows only while the gateway is too old to report its
 token. Tests make no separate Forgejo API call when the gateway supports status.
-For an older edge, an enabled test still calls `/version` and `/user` when a URL
-is known. The Settings reply keeps the HTTP status and fixed gateway refusals,
-not the upstream error body. The old edge still forwards the raw API reply to
-Pandeck; upgrade it to use the 1.15 status check instead.
+For an edge older than 1.15, Forgejo Settings skips both legacy `/version` and
+`/user` probes: the old edge forwards raw API replies, which can include its
+vault credential. An enabled test shows the fixed "Could not check your
+gateway." result with the outdated status; the status region retains the
+approved old-gateway guidance. Context7 and Web Search keep their existing
+older-edge fallback. Upgrade the edge for Forgejo token status.
 
 ### Context7 and Web Search in client mode
 

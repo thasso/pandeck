@@ -155,52 +155,14 @@ test("client mode: a token patch is refused and writes nothing (AC4)", () => {
   assert.equal(getForgejoSettings().defaultOwner, "acme");
 });
 
-test("client mode: Test asks an old edge for /version and /user when enabled, no fetch", async () => {
-  configure("https://git.example.com");
-  const calls = clientMode();
-  const fetchSpy = vi.spyOn(globalThis, "fetch");
-  const removeStatus = installTestGatewayStatusPort({
-    forgejo: async () => ({ state: "outdated" }),
-  });
-  try {
-    const status = await testForgejoSettings();
-    assert.deepEqual(status.gateway, { state: "outdated" });
-    assert.equal(status.ok, true);
-    assert.equal(status.login, "alice");
-    assert.equal(status.version, "15.0.11");
-    assert.deepEqual(
-      calls.map((call) => [call.instance, call.method, call.path]),
-      [
-        ["https://git.example.com", "GET", "/version"],
-        ["https://git.example.com", "GET", "/user"],
-      ],
-    );
-    updateForgejoSettings({ enabled: false });
-    const { checkedAt: _at, ...off } = await testForgejoSettings();
-    assert.deepEqual(off, {
-      ok: true,
-      message: "Forgejo tools are disabled.",
-      gateway: { state: "outdated" },
-    });
-    assert.equal(calls.length, 2);
-    assert.equal(fetchSpy.mock.calls.length, 0);
-  } finally {
-    removeStatus();
-  }
-});
-
-test.each(["/version", "/user"])(
-  "client mode: an old edge's %s failure keeps HTTP status without response detail",
-  async (path) => {
-    updateForgejoSettings({
-      enabled: true,
-      baseUrl: "https://git.example.com",
-    });
-    const calls = clientMode((asked) =>
-      asked === path
-        ? { status: 502, body: JSON.stringify({ message: "Proxy diagnostic" }) }
-        : undefined,
-    );
+test.each([
+  ["success-looking", undefined],
+  ["failure-looking", { status: 502, body: "upstream failure" }],
+] as const)(
+  "client mode: an outdated gateway skips legacy Forgejo probes on %s transport",
+  async (_kind, response) => {
+    configure("https://git.example.com");
+    const calls = clientMode(() => response);
     const removeStatus = installTestGatewayStatusPort({
       forgejo: async () => ({ state: "outdated" }),
     });
@@ -214,65 +176,28 @@ test.each(["/version", "/user"])(
       });
       assert.equal(reply.type, "forgejoStatus");
       assert.equal(reply.checkId, 7);
-      assert.equal(reply.settings.forgejo.tokenConfigured, false);
-      assert.deepEqual(
-        calls.map((call) => call.path),
-        path === "/version" ? ["/version"] : ["/version", "/user"],
-      );
+      assert.equal(reply.settings.forgejo.tokenConfigured, true);
+      assert.deepEqual(calls, []);
       const { checkedAt: _at, ...status } = reply.status;
       assert.deepEqual(status, {
         ok: false,
-        message: `Forgejo check failed: ForgejoHttpError: Forgejo API returned HTTP 502 for GET /api/v1${path}`,
+        message: "Could not check your gateway.",
         gateway: { state: "outdated" },
       });
+      updateForgejoSettings({ enabled: false });
+      const { checkedAt: _disabledAt, ...disabled } =
+        await testForgejoSettings();
+      assert.deepEqual(disabled, {
+        ok: true,
+        message: "Forgejo tools are disabled.",
+        gateway: { state: "outdated" },
+      });
+      assert.deepEqual(calls, []);
     } finally {
       removeStatus();
     }
   },
 );
-
-test("client mode: a malformed legacy Forgejo reply gets a fixed diagnostic", async () => {
-  updateForgejoSettings({ enabled: true, baseUrl: "https://git.example.com" });
-  clientMode((path) =>
-    path === "/user" ? { status: 200, body: "Not a JSON response" } : undefined,
-  );
-  const removeStatus = installTestGatewayStatusPort({
-    forgejo: async () => ({ state: "outdated" }),
-  });
-  try {
-    const { checkedAt: _at, ...status } = await testForgejoSettings();
-    assert.deepEqual(status, {
-      ok: false,
-      message: "Could not check your gateway.",
-      gateway: { state: "outdated" },
-    });
-  } finally {
-    removeStatus();
-  }
-});
-
-test("client mode: a legacy Forgejo refusal keeps the gateway guidance", async () => {
-  updateForgejoSettings({ enabled: true, baseUrl: "https://git.example.com" });
-  const handle = installRemoteForgejo({
-    call: async () => ({ ok: false, code: "vault_locked" }),
-  });
-  handle.connected(true);
-  uninstall = handle.uninstall;
-  const removeStatus = installTestGatewayStatusPort({
-    forgejo: async () => ({ state: "outdated" }),
-  });
-  try {
-    const { checkedAt: _at, ...status } = await testForgejoSettings();
-    assert.deepEqual(status, {
-      ok: false,
-      message:
-        "Forgejo check failed: ForgejoGatewayError: The vault is locked.",
-      gateway: { state: "outdated" },
-    });
-  } finally {
-    removeStatus();
-  }
-});
 
 test("client mode: 1.15 Forgejo status supplies the result without forgejo.api", async () => {
   configure("https://git.example.com");

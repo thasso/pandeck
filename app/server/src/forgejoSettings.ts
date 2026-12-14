@@ -26,15 +26,11 @@ import { normalizeForgejoInstance } from "@assistant/shared/forgejoInstance";
 import { DATA_DIR } from "./config.ts";
 import {
   type ForgejoApiConfig,
-  ForgejoHttpError,
   forgejoRequest,
   normalizeForgejoBaseUrl,
 } from "./forgejoClient.ts";
 import { createPrivateJsonFile } from "./privateJsonFile.ts";
-import {
-  ForgejoGatewayError,
-  forgejoGatewayTransport,
-} from "./remoteForgejo.ts";
+import { forgejoGatewayTransport } from "./remoteForgejo.ts";
 import {
   GATEWAY_STATUS_UNAVAILABLE,
   remoteGatewayStatusPort,
@@ -285,7 +281,7 @@ function gatewayTestResult(
   }
 }
 
-/** Check the gateway's token, or use the legacy `/version` and `/user` calls. */
+/** Check the gateway's token; older edges cannot safely run a legacy probe. */
 export async function testForgejoSettings(
   signal?: AbortSignal,
 ): Promise<ForgejoConnectionStatus> {
@@ -298,8 +294,9 @@ export async function testForgejoSettings(
   const settings = readPrivate();
   if (!settings.enabled)
     return { ...result, ok: true, message: "Forgejo tools are disabled." };
-  if (gateway && gateway.state !== "outdated")
-    return { ...result, ...gatewayTestResult(gateway) };
+  if (gateway?.state === "outdated")
+    return { ...result, ...gatewayTestResult(GATEWAY_STATUS_UNAVAILABLE) };
+  if (gateway) return { ...result, ...gatewayTestResult(gateway) };
   const config = configOf(settings);
   if (!config.baseUrl)
     return {
@@ -345,18 +342,6 @@ export async function testForgejoSettings(
       ...(version ? { version } : {}),
     };
   } catch (err) {
-    // Older edges send the response body. It can contain a vault credential
-    // this client cannot recognize, even in a JSON parse error.
-    if (gateway?.state === "outdated") {
-      if (err instanceof ForgejoHttpError)
-        return {
-          ...result,
-          ok: false,
-          message: `Forgejo check failed: ${err.name}: ${err.summary}`,
-        };
-      if (!(err instanceof ForgejoGatewayError))
-        return { ...result, ...gatewayTestResult(GATEWAY_STATUS_UNAVAILABLE) };
-    }
     return {
       ...result,
       ok: false,

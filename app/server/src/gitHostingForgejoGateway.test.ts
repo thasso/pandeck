@@ -10,7 +10,11 @@ import type {
   ForgejoGatewayAnswer,
   ForgejoGatewayRequest,
 } from "./forgejoClient.ts";
-import { updateForgejoSettings } from "./forgejoSettings.ts";
+import {
+  forgetGatewayForgejoInstance,
+  rememberGatewayForgejoInstance,
+  updateForgejoSettings,
+} from "./forgejoSettings.ts";
 import { hostingProviderFor } from "./gitHosting.ts";
 import {
   installRemoteForgejo,
@@ -157,15 +161,19 @@ test("F003: equal logins and team ids on different instances do not share member
       owner: "acme",
       repo: "app",
     }).listOpenPullRequests();
-  expect((await list())?.[0]?.teamReviewRequests).toEqual(["core"]);
-  updateForgejoSettings({ baseUrl: second });
-  expect((await list())?.[0]?.teamReviewRequests).toEqual([]);
-  expect(
-    sent
-      .filter((request) => request.path === "/user/teams")
-      .map((request) => request.instance),
-  ).toEqual([INSTANCE, second]);
-  expect(fetchSpy).not.toHaveBeenCalled();
+  try {
+    expect((await list())?.[0]?.teamReviewRequests).toEqual(["core"]);
+    rememberGatewayForgejoInstance(second);
+    expect((await list())?.[0]?.teamReviewRequests).toEqual([]);
+    expect(
+      sent
+        .filter((request) => request.path === "/user/teams")
+        .map((request) => request.instance),
+    ).toEqual([INSTANCE, second]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  } finally {
+    forgetGatewayForgejoInstance();
+  }
 });
 
 test("AC10: team ids are cached under the answering login; another login's answer is neither kept nor used", async () => {
