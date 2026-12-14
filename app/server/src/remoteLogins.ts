@@ -71,6 +71,8 @@ export interface RemoteLoginPort {
   input(loginId: string, text: string): Promise<void>;
   /** `unknown`: the gateway runs no such login for this client any more. */
   cancel(loginId: string): Promise<"cancelled" | "unknown">;
+  /** Stops the account's current gateway login, regardless of its actor. */
+  clear(accountId: string): Promise<void>;
   /** Removes the account on the gateway (`accounts.remove`). */
   remove(accountId: string): Promise<void>;
 }
@@ -321,6 +323,12 @@ export async function createRemoteAccount(
   const run = launch({ kind, name });
   await run.started;
   return run.accountId;
+}
+
+/** Settings' Clear in client mode. Only the gateway knows the current login. */
+export async function clearRemoteLogin(accountId: string): Promise<void> {
+  if (!port) throw new Error(GATEWAY_LOGIN_UNAVAILABLE_TEXT);
+  await port.clear(accountId);
 }
 
 /** Settings' delete in client mode: the gateway removes the account. */

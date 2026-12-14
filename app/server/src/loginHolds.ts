@@ -30,6 +30,7 @@ import {
   type GatewayLink,
   type LoginStatus,
 } from "./gatewayLink.ts";
+import { clearRemoteLogin, remoteLoginsActive } from "./remoteLogins.ts";
 
 // What an `unavailable` answer shows. pi's login flow names it from here: no
 // `piSdk/` module imports the link itself (`workerBoundary.test.ts`).
@@ -220,6 +221,7 @@ export async function clearUnfinishedLogin(profile: {
 export async function clearUnfinishedProfileLogin(
   profileId: string,
 ): Promise<void> {
+  if (remoteLoginsActive()) return clearRemoteLogin(profileId);
   const profile = credentialProfileById(profileId);
   if (!profile) throw new Error("Credential profile not found.");
   await clearUnfinishedLogin(profile);

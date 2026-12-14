@@ -379,7 +379,7 @@ test("the relay's constants are clientMethods.ts's, and its lines are its own", 
   assert.ok(
     !gatewayClientSpeaks(GIT_CREDENTIAL_CLIENT_VERSION, TOOLS_CHANGED_MINOR),
   );
-  assert.equal(GATEWAY_CLIENT_VERSION, "gateway-client/1.16");
+  assert.equal(GATEWAY_CLIENT_VERSION, "gateway-client/1.17");
   assert.equal(GIT_CREDENTIAL_METHOD, CLIENT_METHODS.gitCredential);
   for (const code of Object.keys(GIT_CREDENTIAL_FAILURES))
     assert.ok(Object.hasOwn(GIT_CREDENTIAL_LINES, code), code);

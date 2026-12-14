@@ -9,7 +9,8 @@
  *   1.15 the instance is the canonical pinned HTTPS base URL, or null when
  *   the edge serves no Forgejo instance. Older edges omit it.
  * - `accounts.list {}` answers `{accounts}`: the user's Claude and Codex
- *   accounts, `{id, provider, name, enabled, needsLogin}`.
+ *   accounts, `{id, provider, name, enabled, needsLogin}`. From 1.17 they
+ *   also carry `loginRunning`, including in `accounts.changed`.
  * - `leases.grant {accountId, workerId, sessionId?}` answers `{leaseId,
  *   token}`, an engine lease owned by this client.
  * - `leases.client {accountId}` answers `{leaseId, token}`: the client's
@@ -29,6 +30,9 @@
  *   a login for the user's account, or for a new one (`logins.ts`).
  * - `logins.input {loginId, text}` and `logins.cancel {loginId}` answer `{}`,
  *   for this client's logins only.
+ * - From 1.17, `logins.clear {accountId}` answers `{}`: stops the current
+ *   login on the user's own account, regardless of which actor started it.
+ *   Extra keys (including `userId`) are refused. A committing login finishes.
  *
  * The user's integration credentials (Task-1397), the user always the
  * client's from the registry; a `userId` in a payload is ignored:
@@ -317,9 +321,10 @@ import type {
  * `localToolsOff` and `github.api`'s `tool`, 1.14 (Task-1631) the GitHub,
  * Slack and Google `integrations.status`, and 1.15 (Task-1632) the Forgejo,
  * Context7 and Brave `integrations.status` and `client.hello` instance.
- * 1.16 (Task-1616) adds `accounts.update`. Every 1.x peer still connects.
+ * 1.16 (Task-1616) adds `accounts.update`; 1.17 adds `logins.clear` and
+ * `loginRunning`. Every 1.x peer still connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.16";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.17";
 export const JIRA_API_MINOR = 10;
 /** The minor that adds `keyed.api` (Task-1609): Pandeck sends it to no older edge. */
 export const KEYED_API_MINOR = 11;
@@ -365,6 +370,9 @@ export const FORGEJO_KEYED_STATUS_MINOR = 15;
 /** The minor that adds `accounts.update` (Task-1616). */
 export const ACCOUNT_UPDATE_MINOR = 16;
 
+/** The minor that adds `logins.clear` and `loginRunning` (Task-1616). */
+export const LOGIN_CLEAR_MINOR = 17;
+
 /** A handshake version as a log may show it: the pattern's, else `unknown`. */
 export function shownClientVersion(version: string | undefined): string {
   return version !== undefined && CLIENT_VERSION_RE.test(version)
@@ -390,6 +398,7 @@ export const CLIENT_METHODS = {
   loginStart: "logins.start",
   loginInput: "logins.input",
   loginCancel: "logins.cancel",
+  loginClear: "logins.clear",
   integrationSet: "integrations.set",
   integrationClear: "integrations.clear",
   integrationStatus: "integrations.status",
@@ -611,6 +620,8 @@ export interface ClientLoginAccount {
   name: string;
   enabled: boolean;
   needsLogin: boolean;
+  /** Absent before gateway-client 1.17. */
+  loginRunning?: boolean;
 }
 
 /** An OpenAI-compatible account (1.9): its endpoint metadata, never a key. */
@@ -708,7 +719,8 @@ export function decodeAccounts(payload: Payload): ClientAccount[] {
     if (a.provider === "openai-compatible") {
       const endpoint =
         a.endpoint === undefined ? undefined : parseCompatEndpoint(a.endpoint);
-      if (!endpoint || a.needsLogin) malformed("account list");
+      if (!endpoint || a.needsLogin || Object.hasOwn(a, "loginRunning"))
+        malformed("account list");
       return {
         id: a.id,
         provider: a.provider,
@@ -718,7 +730,11 @@ export function decodeAccounts(payload: Payload): ClientAccount[] {
         endpoint,
       };
     }
-    if (!isLeaseProvider(a.provider) || a.endpoint !== undefined)
+    if (
+      !isLeaseProvider(a.provider) ||
+      a.endpoint !== undefined ||
+      (Object.hasOwn(a, "loginRunning") && typeof a.loginRunning !== "boolean")
+    )
       malformed("account list");
     return {
       id: a.id,
@@ -726,8 +742,24 @@ export function decodeAccounts(payload: Payload): ClientAccount[] {
       name: a.name,
       enabled: a.enabled,
       needsLogin: a.needsLogin,
+      ...(typeof a.loginRunning === "boolean"
+        ? { loginRunning: a.loginRunning }
+        : {}),
     };
   });
+}
+
+/** Unlike actor-bound cancel, Clear takes only an account id. */
+export function decodeLoginClear(payload: Payload): string {
+  const body = record(payload.json);
+  if (
+    !body ||
+    Object.keys(body).some((key) => key !== "accountId") ||
+    hasStreams(payload)
+  )
+    invalid("logins.clear request");
+  if (!isProfileId(body.accountId)) invalid("account id");
+  return body.accountId;
 }
 
 export interface AccountUpdate {

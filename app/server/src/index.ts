@@ -1149,8 +1149,7 @@ async function handleRequest(
     return;
   }
 
-  // Clear the unfinished login (U7): ok when nothing is stuck or the switch
-  // is off; a failure answers U7's login text, or pi's own while it runs.
+  // Clear either a local unfinished hold or the current gateway login in client mode.
   if (
     requestUrl.pathname.match(
       /^\/api\/credential-profiles\/[A-Za-z0-9_-]+\/login\/clear$/,

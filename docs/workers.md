@@ -1609,7 +1609,9 @@ tokens its persisted server leases cover on its own
     stopped with SIGKILL and releases on `close`, and a pi login refuses with
     its own "OpenAI device-code login timed out. The active login will finish
     before another can start." Any other hold is force-released (`unknown_hold`
-    counts as done). A failure answers the unreachable text above.
+    counts as done). A failure answers the unreachable text above. In client
+    mode the same action stops the gateway's current login instead. Gateway
+    logins do not take a hold; see "Client mode" below.
   - **Known limits.**
     - A pi login whose provider never settles keeps its hold: Clear refuses it
       while this server runs it, and a restart ends it. Its abort on Cancel or
@@ -2066,7 +2068,7 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.16`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.17`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
@@ -2076,27 +2078,27 @@ path above.
   gateway's `tools.changed`, `tools.list`'s `localToolsOff` and `github.api`'s
   `tool`, Task-1551, 1.14 `integrations.status` for GitHub's personal access
   token, Slack and Google, Task-1631 and Task-1464, 1.15 status for Forgejo,
-  Context7 and Brave plus the Forgejo instance in hello, Task-1632, and 1.16
-  `accounts.update`, Task-1616. A peer of any 1.x connects). The edge and
-  Pandeck's link speak 1.16. The relay's git credential helper
-  (`relay/gitCredential.ts`) deliberately announces 1.12: it makes one
-  `github.credential` request and answers no gateway request, so announcing 1.13
-  would invite `tools.changed` pushes it never serves. 1.12 has the PAT minor it
-  needs. On the worker protocol's framing, `client.hello {}` answers
-  `{clientId, userId, forgejoInstance}`. The 1.15 field names the edge's pinned
-  Forgejo instance as a canonical HTTPS base URL (no userinfo, query, fragment,
-  trailing slash or API suffix), or `null` when the edge has no instance. Older
-  edges omit it. The other methods include `accounts.list` and the gateway's
-  `accounts.changed`, `leases.grant`, `leases.client` (the server's own
-  requests, one lease per account and client), `leases.bindSession`,
-  `leases.revoke` and `leases.reconcileWorker`, all on the calling client's
-  leases and its user's accounts only; `accounts.remove`; and the login API
-  below. From 1.16, `accounts.update {accountId, name?, enabled?}` answers `{}`
-  and edits a login or compatible account owned by the certificate's user. It
-  requires a name or an enabled state and rejects extra keys, including
-  `userId`. The edge trims the name, collapses whitespace and keeps at most 80
-  characters, refusing an empty name. Omitted metadata and the endpoint revision
-  are unchanged.
+  Context7 and Brave plus the Forgejo instance in hello, Task-1632, 1.16
+  `accounts.update` and 1.17 `logins.clear` and `loginRunning`, Task-1616. A
+  peer of any 1.x connects). The edge and Pandeck's link speak 1.17. The relay's
+  git credential helper (`relay/gitCredential.ts`) deliberately announces 1.12:
+  it makes one `github.credential` request and answers no gateway request, so
+  announcing 1.13 would invite `tools.changed` pushes it never serves. 1.12 has
+  the PAT minor it needs. On the worker protocol's framing, `client.hello {}`
+  answers `{clientId, userId, forgejoInstance}`. The 1.15 field names the edge's
+  pinned Forgejo instance as a canonical HTTPS base URL (no userinfo, query,
+  fragment, trailing slash or API suffix), or `null` when the edge has no
+  instance. Older edges omit it. The other methods include `accounts.list` and
+  the gateway's `accounts.changed`, `leases.grant`, `leases.client` (the
+  server's own requests, one lease per account and client),
+  `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
+  calling client's leases and its user's accounts only; `accounts.remove`; and
+  the login API below. From 1.16, `accounts.update {accountId, name?, enabled?}`
+  answers `{}` and edits a login or compatible account owned by the
+  certificate's user. It requires a name or an enabled state and rejects extra
+  keys, including `userId`. The edge trims the name, collapses whitespace and
+  keeps at most 80 characters, refusing an empty name. Omitted metadata and the
+  endpoint revision are unchanged.
 - **OpenAI-compatible accounts** (1.9, Task-1610). `accounts.list` and
   `accounts.changed` carry the user's compatible accounts, with
   `needsLogin: false` and
@@ -2119,36 +2121,44 @@ path above.
   `gateway/vaultLogins.ts` behind `VaultPort.login`):
   `logins.start {kind, accountId?, name?}` answers `{loginId, accountId}`; the
   gateway sends `logins.event` (output, URL, code, state) to the starting
-  client, which may send `logins.input` and `logins.cancel`. Without `accountId`
-  the account is registered at once, needing a login, and removed if its first
-  login does not succeed, once that login's driver settled. These methods and
-  `accounts.list`/`accounts.remove` run through the edge's one user-scoped seam,
-  `gateway/userOperations.ts`, which the gateway's page uses too (below): a
-  login's actor is a client or a page session. One login per account: the same
-  actor's second start answers its running login; another actor of the same user
-  takes it over. The old login ends for its actor at once, `cancelled` with
-  "This login was started again elsewhere.", and can no longer commit; the new
-  one is answered at once but starts its driver only after the account's earlier
-  driver settled, so the vault never runs two for one account. If that takes
-  over 30 s, the new login ends `error` ("The earlier login did not stop in
-  time. Try again.") and never starts later. An account holds a slot while it
-  has a login that is not terminal or a driver that has not settled (a cancel or
-  a deadline only asks a driver to stop): at most 2 per user and 4 on the edge
-  (`MAX_VAULT_LOGINS`), refused `login_unavailable` beyond them; the vault's own
-  admission (4 in all, one per account) still answers last. A new account whose
-  owning login ended other than ready is removed exactly once, when no driver of
-  it is left, unless a newer login took it over. Once the edge granted a login's
-  commit (the vault is moving the credential in), nothing takes it over or stops
-  it: a start from elsewhere waits for its driver and then runs as a re-login,
-  and the old dialog shows the real outcome. A login whose credential was saved
-  never has its account removed, even if recording the account then fails (it
-  ends `error`, reason `unavailable`). If the vault link breaks under a running
-  login, the vault may still run its driver: the login ends for its actor
-  (`unavailable`), but its account's slot and any cleanup stay held for the
-  vault's settle bound plus a minute (`UNCERTAIN_HOLD_MS`, 11 min 35 s, derived
-  from `VAULT_LOGIN_SETTLE_BOUND_MS`; see Remote vault, "Login bound"), since
-  the vault's hello names no running logins; only the vault's own refusal of a
-  start counts as "never ran". Removing an account while its granted commit is
+  client, which may send `logins.input` and `logins.cancel`. From 1.17,
+  `logins.clear {accountId}` answers `{}` and stops the current login for an
+  account owned by the certificate's user, whoever started it. Extra keys,
+  including `userId`, are refused. Clear does nothing when there is no current
+  login or it is committing. It does not release a driver, an uncertain slot, or
+  the registration directly. `accounts.list` and `accounts.changed` carry
+  `loginRunning` on login accounts only to 1.17 or newer peers. It describes the
+  current login, not a cancelled or uncertain driver still settling. Without
+  `accountId` on `logins.start` the account is registered at once, needing a
+  login, and removed if its first login does not succeed, once that login's
+  driver settled. These methods and `accounts.list`/`accounts.remove` run
+  through the edge's one user-scoped seam, `gateway/userOperations.ts`, which
+  the gateway's page uses too (below): a login's actor is a client or a page
+  session. One login per account: the same actor's second start answers its
+  running login; another actor of the same user takes it over. The old login
+  ends for its actor at once, `cancelled` with "This login was started again
+  elsewhere.", and can no longer commit; the new one is answered at once but
+  starts its driver only after the account's earlier driver settled, so the
+  vault never runs two for one account. If that takes over 30 s, the new login
+  ends `error` ("The earlier login did not stop in time. Try again.") and never
+  starts later. An account holds a slot while it has a login that is not
+  terminal or a driver that has not settled (a cancel or a deadline only asks a
+  driver to stop): at most 2 per user and 4 on the edge (`MAX_VAULT_LOGINS`),
+  refused `login_unavailable` beyond them; the vault's own admission (4 in all,
+  one per account) still answers last. A new account whose owning login ended
+  other than ready is removed exactly once, when no driver of it is left, unless
+  a newer login took it over. Once the edge granted a login's commit (the vault
+  is moving the credential in), nothing takes it over or stops it: a start from
+  elsewhere waits for its driver and then runs as a re-login, and the old dialog
+  shows the real outcome. A login whose credential was saved never has its
+  account removed, even if recording the account then fails (it ends `error`,
+  reason `unavailable`). If the vault link breaks under a running login, the
+  vault may still run its driver: the login ends for its actor (`unavailable`),
+  but its account's slot and any cleanup stay held for the vault's settle bound
+  plus a minute (`UNCERTAIN_HOLD_MS`, 11 min 35 s, derived from
+  `VAULT_LOGIN_SETTLE_BOUND_MS`; see Remote vault, "Login bound"), since the
+  vault's hello names no running logins; only the vault's own refusal of a start
+  counts as "never ran". Removing an account while its granted commit is
   installing is safe: the vault's discard runs in the account's writer lane,
   after that ingest, so neither the token file nor its sealed record comes back.
   Each login runs an injected driver (`startGateway`'s `loginDrivers`: the
@@ -2447,28 +2457,35 @@ path above.
   and delete calls `accounts.remove`. Rename and the enable switch use
   `accounts.update` on gateway client 1.16 or later. These settings are shared
   across the user's clients. Disabling an account takes it out of the gateway's
-  machine pool without revoking granted leases. The server sends no update to an
-  older edge. After an attempted update it re-lists once, without retrying the
-  write. A failed list leaves the mirror to the next push or reconnect and does
-  not turn a confirmed update into an error. If the edge cannot save the
-  registry, the change remains in its memory and that write sends no push. The
-  next successful registry write saves it; a restart before then reloads the old
-  value. An OpenAI-compatible account (`remoteCompatAccounts.ts`, gateway client
-  1.9) is created and edited with `compat.save`; its Test lists models through
-  the relay's `/compat<base path>/models` with a server lease, so the key never
-  reaches the server, and saves them for the revision it read. The mirror holds
-  its endpoint without a key; a revision change counts as an account change, so
-  runtimes register it again. Against an older gateway nothing is sent and the
-  save answers "the gateway does not support OpenAI-compatible accounts yet;
-  update it". The gateway sends a login's events only over current connections,
-  so a lost connection marks the server's running logins interrupted; after the
-  next connect each is cancelled on the gateway. An `unknown_login` answer, to
-  that cancel or to the user's, means the gateway no longer runs it: the dialog
-  ends with "The gateway connection was interrupted. Start the login again." and
-  the account shows the mirror's state. Otherwise the gateway's own terminal
-  event ends it. Known limit: a start whose answer is lost with the connection
-  can leave the gateway's login running until its 10-minute timeout; a retry
-  from the same client rejoins it (without the device code or output it already
+  machine pool without revoking granted leases. From 1.17, when a gateway login
+  runs and this server is not driving it, the account card offers Clear in place
+  of Connect. Clear targets whichever login is current when it reaches the
+  gateway, including one started on the gateway page or by another client of the
+  same user. A committing login finishes. A cancelled first login removes the
+  account once its driver settles. This is separate from `loginStuck`, which
+  describes a pause in local token renewal. The server sends neither an update
+  nor a Clear to an edge that lacks that method. After an attempted mutation it
+  re-lists once and never repeats the write. A failed list leaves the mirror to
+  the next push or reconnect and does not turn a confirmed mutation into an
+  error. If the edge cannot save the registry, the change remains in its memory
+  and that write sends no push. The next successful registry write saves it; a
+  restart before then reloads the old value. An OpenAI-compatible account
+  (`remoteCompatAccounts.ts`, gateway client 1.9) is created and edited with
+  `compat.save`; its Test lists models through the relay's
+  `/compat<base path>/models` with a server lease, so the key never reaches the
+  server, and saves them for the revision it read. The mirror holds its endpoint
+  without a key; a revision change counts as an account change, so runtimes
+  register it again. Against an older gateway nothing is sent and the save
+  answers "the gateway does not support OpenAI-compatible accounts yet; update
+  it". The gateway sends a login's events only over current connections, so a
+  lost connection marks the server's running logins interrupted; after the next
+  connect each is cancelled on the gateway. An `unknown_login` answer, to that
+  cancel or to the user's, means the gateway no longer runs it: the dialog ends
+  with "The gateway connection was interrupted. Start the login again." and the
+  account shows the mirror's state. Otherwise the gateway's own terminal event
+  ends it. Known limit: a start whose answer is lost with the connection can
+  leave the gateway's login running until its 10-minute timeout; a retry from
+  the same client rejoins it (without the device code or output it already
   sent), a start from elsewhere takes it over, and Cancel ends it. This
   credential ownership does not move Claude's local runtime/transcript
   directories: Pandeck's one-time Default transcript import and startup gate

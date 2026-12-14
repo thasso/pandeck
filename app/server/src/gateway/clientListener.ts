@@ -94,6 +94,7 @@ import {
   COMPAT_ACCOUNTS_MINOR,
   GATEWAY_CLIENT_PROTOCOL,
   GATEWAY_CLIENT_VERSION,
+  LOGIN_CLEAR_MINOR,
   TOOLS_CHANGED_MINOR,
   UNKNOWN_ACCOUNT,
   decodeAccountId,
@@ -105,6 +106,7 @@ import {
   decodeIntegration,
   decodeIntegrationSet,
   decodeIntegrationStatusRequest,
+  decodeLoginClear,
   decodeToolApply,
   decodeToolCall,
   decodeJiraApiRequest,
@@ -728,13 +730,17 @@ export async function startClientListener(
 
   /**
    * The user's accounts as a peer of `peerVersion` reads them: compatible
-   * accounts only for one that speaks 1.9 (Task-1610).
+   * accounts from 1.9 (Task-1610), login status from 1.17 (Task-1616).
    */
   const accountsOf = (
     userId: string,
     peerVersion: string | undefined,
   ): ClientAccount[] => [
-    ...userOperations.accounts(userId),
+    ...(gatewayClientSpeaks(peerVersion, LOGIN_CLEAR_MINOR)
+      ? userOperations.accounts(userId)
+      : userOperations
+          .accounts(userId)
+          .map(({ loginRunning: _, ...account }) => account)),
     ...(gatewayClientSpeaks(peerVersion, COMPAT_ACCOUNTS_MINOR)
       ? userOperations.compatAccounts(userId)
       : []),
@@ -806,8 +812,13 @@ export async function startClientListener(
     return false;
   };
 
-  const accountsChanged = (): void => {
+  const accountsChanged = (minor?: number): void => {
     for (const [connection, client] of connections) {
+      if (
+        minor !== undefined &&
+        !gatewayClientSpeaks(connection.peerVersion, minor)
+      )
+        continue;
       if (!canPush(connection, client)) continue;
       try {
         connection
@@ -914,6 +925,7 @@ export async function startClientListener(
     putAccount,
     removeAccount,
     compat: deps.compat,
+    loginChanged: () => accountsChanged(LOGIN_CLEAR_MINOR),
     // Only a client's connections take events; a session reads its login.
     send: (actor, loginId, accountId, event) => {
       if (actor.kind !== "client") return;
@@ -1245,6 +1257,11 @@ export async function startClientListener(
     [CLIENT_METHODS.loginCancel]: (payload, client) => {
       const loginId = decodeLoginId(payload);
       loginCall(() => userOperations.cancelLogin(actorOf(client), loginId));
+      return encodeControlDone();
+    },
+    [CLIENT_METHODS.loginClear]: (payload, client) => {
+      const accountId = decodeLoginClear(payload);
+      loginCall(() => userOperations.clearLogin(client.userId, accountId));
       return encodeControlDone();
     },
     // The method's cancel signal stays unused: a set or check runs to its

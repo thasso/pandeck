@@ -29,6 +29,7 @@ process.env.HOME = home;
 
 const profiles = await import("./credentialProfiles.ts");
 const { attachAccountLoginSocket } = await import("./accountLoginSocket.ts");
+const { clearUnfinishedProfileLogin } = await import("./loginHolds.ts");
 const { createRemoteAccount, deleteRemoteAccount, remoteLoginsActive } =
   await import("./remoteLogins.ts");
 const {
@@ -365,6 +366,61 @@ test("a client-mode server adds and logs in accounts through the gateway", async
     (await modelRequest(relay.port, CODEX_PATH, access.leaseToken)).status,
     401,
   );
+
+  // A page actor's login reaches Pandeck through the real push and decoder.
+  const session = {
+    kind: "session" as const,
+    id: "page",
+    userId: "thasso",
+    active: () => true,
+  };
+  const gatewayLoginRunning = () =>
+    profiles.credentialProfileSummaryById("claude-old")?.gatewayLoginRunning;
+  const changes: (true | undefined)[] = [];
+  const unsubscribe = profiles.subscribeCredentialProfileChanges((id) => {
+    if (id === "claude-old") changes.push(gatewayLoginRunning());
+  });
+  try {
+    const { loginId } = edge.userOperations.startLogin(session, {
+      kind: "claude",
+      accountId: "claude-old",
+    });
+    await vi.waitFor(() => assert.equal(gatewayLoginRunning(), true));
+    assert.deepEqual(changes, [true]);
+    assert.equal(
+      profiles.credentialProfileSummaryById("claude-old")?.loginStuck,
+      undefined,
+    );
+    await clearUnfinishedProfileLogin("claude-old");
+    await vi.waitFor(() => {
+      assert.equal(
+        edge.userOperations.readLogin(session, loginId, 0).state,
+        "cancelled",
+      );
+      assert.equal(gatewayLoginRunning(), undefined);
+    });
+    assert.deepEqual(changes, [true, undefined]);
+    assert.equal(status("claude-old"), "ready");
+
+    const first = edge.userOperations.startLogin(session, { kind: "claude" });
+    await vi.waitFor(() =>
+      assert.equal(
+        profiles.credentialProfileSummaryById(first.accountId)
+          ?.gatewayLoginRunning,
+        true,
+      ),
+    );
+    await clearUnfinishedProfileLogin(first.accountId);
+    await vi.waitFor(() => {
+      assert.equal(
+        edge.userOperations.readLogin(session, first.loginId, 0).state,
+        "cancelled",
+      );
+      assert.equal(profiles.credentialProfileById(first.accountId), undefined);
+    });
+  } finally {
+    unsubscribe();
+  }
 
   // Logging in again replaces an existing account's token in its own file.
   const again = viewer("claude-old");

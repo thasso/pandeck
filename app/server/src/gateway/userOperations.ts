@@ -453,6 +453,8 @@ interface UserOperationsDeps {
   removeAccount(profileId: string): void;
   /** The forwarding pairs, for edge-owned compatible accounts (Task-1610). */
   compat: CompatAccountsDeps["compat"];
+  /** A change to whether an account has a current login. */
+  loginChanged?(): void;
   /** A login event for a client actor's connections. */
   send(
     actor: LoginActor,
@@ -490,6 +492,7 @@ export interface UserOperations {
   ): { loginId: string; accountId: string };
   inputLogin(actor: LoginActor, loginId: string, text: string): void;
   cancelLogin(actor: LoginActor, loginId: string): void;
+  clearLogin(userId: string, accountId: string): void;
   readLogin(actor: LoginActor, loginId: string, cursor: number): LoginView;
   /** The actor ended (revoked, signed out, expired): its logins cancelled. */
   endActor(actor: Pick<LoginActor, "kind" | "id">): void;
@@ -700,6 +703,7 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     putAccount: deps.putAccount,
     removeAccount: deps.removeAccount,
     send: deps.send,
+    changed: () => deps.loginChanged?.(),
     log: deps.log,
     ...(deps.successorWaitMs !== undefined
       ? { successorWaitMs: deps.successorWaitMs }
@@ -950,6 +954,7 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
                 name: profile.name,
                 enabled: profile.enabled,
                 needsLogin: needing.has(id),
+                loginRunning: logins.running(id),
               },
             ]
           : [];
@@ -995,6 +1000,10 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     startLogin: (actor, start) => logins.start(actor, start),
     inputLogin: (actor, loginId, text) => logins.input(actor, loginId, text),
     cancelLogin: (actor, loginId) => logins.cancel(actor, loginId),
+    clearLogin(userId, accountId) {
+      ownedAccount(userId, accountId);
+      logins.clear(accountId);
+    },
     readLogin: (actor, loginId, cursor) => logins.read(actor, loginId, cursor),
     endActor: (actor) => logins.endActor(actor),
     async atlassianStatus(userId, { check }) {

@@ -87,6 +87,7 @@ import {
   JIRA_API_MINOR,
   KEYED_API_MAX_REQUEST_BYTES,
   KEYED_API_MINOR,
+  LOGIN_CLEAR_MINOR,
   TEMPO_API_MAX_REQUEST_BYTES,
   TEMPO_API_MINOR,
   TOOLS_CHANGED_MINOR,
@@ -626,42 +627,50 @@ export function startGatewayClientLink(
     return granting;
   };
 
+  const changeAccount = async (
+    method:
+      typeof CLIENT_METHODS.updateAccount | typeof CLIENT_METHODS.loginClear,
+    body: object,
+    minor: number,
+    unsupportedText: string,
+  ): Promise<void> => {
+    if (!(await readyWithin(READY_TIMEOUT_MS))) throw loginUnavailable();
+    const opened = connection;
+    if (!opened) throw loginUnavailable();
+    if (!gatewayClientSpeaks(opened.peerVersion, minor))
+      throw new Error(unsupportedText);
+    let refusal: Error | undefined;
+    try {
+      await opened.request(method, encodeClientMessage(body));
+    } catch (err) {
+      refusal = new Error(
+        err instanceof WorkerRequestError && err.code === UNKNOWN_ACCOUNT
+          ? "Credential profile not found."
+          : "The credential gateway didn't confirm this change, so Settings may be out of date. Check the account before trying again.",
+      );
+    }
+    // Even a failed answer may have changed the gateway. Never replay the
+    // write. Try one list on the same connection; if that fails, leave the
+    // mirror to push or reconnect and preserve the write's own outcome.
+    try {
+      const listed = await opened.request(
+        CLIENT_METHODS.listAccounts,
+        encodeClientMessage({}),
+      );
+      if (connection === opened) mirror(decodeAccounts(listed));
+    } catch {
+      // Keep the mirror.
+    }
+    if (refusal) throw refusal;
+  };
   const uninstallProfileUpdater = installRemoteCredentialProfileUpdater(
-    async (accountId, patch) => {
-      if (!(await readyWithin(READY_TIMEOUT_MS))) throw loginUnavailable();
-      const opened = connection;
-      if (!opened) throw loginUnavailable();
-      if (!gatewayClientSpeaks(opened.peerVersion, ACCOUNT_UPDATE_MINOR))
-        throw new Error(
-          "the gateway does not support renaming or disabling accounts yet; update it",
-        );
-      let refusal: Error | undefined;
-      try {
-        await opened.request(
-          CLIENT_METHODS.updateAccount,
-          encodeClientMessage({ accountId, ...patch }),
-        );
-      } catch (err) {
-        refusal = new Error(
-          err instanceof WorkerRequestError && err.code === UNKNOWN_ACCOUNT
-            ? "Credential profile not found."
-            : "The credential gateway didn't confirm this change, so Settings may be out of date. Check the account before trying again.",
-        );
-      }
-      // A failed answer does not prove the registry stayed unchanged. Try
-      // once on the same connection. If that fails, rely on push or reconnect
-      // without changing whether the original update succeeded.
-      try {
-        const listed = await opened.request(
-          CLIENT_METHODS.listAccounts,
-          encodeClientMessage({}),
-        );
-        if (connection === opened) mirror(decodeAccounts(listed));
-      } catch {
-        // Keep the mirror.
-      }
-      if (refusal) throw refusal;
-    },
+    (accountId, patch) =>
+      changeAccount(
+        CLIENT_METHODS.updateAccount,
+        { accountId, ...patch },
+        ACCOUNT_UPDATE_MINOR,
+        "the gateway does not support renaming or disabling accounts yet; update it",
+      ),
   );
   const uninstallLogins = installRemoteLoginPort({
     async start(start) {
@@ -698,6 +707,13 @@ export function startGatewayClientLink(
         ),
       );
     },
+    clear: (accountId) =>
+      changeAccount(
+        CLIENT_METHODS.loginClear,
+        { accountId },
+        LOGIN_CLEAR_MINOR,
+        "the gateway does not support clearing a login yet; update it",
+      ),
     async cancel(loginId) {
       try {
         await request(

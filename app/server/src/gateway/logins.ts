@@ -184,6 +184,8 @@ interface LoginManagerDeps {
     accountId: string,
     event: LoginEvent,
   ): void;
+  /** The account's current login was set, cancelled or ended. */
+  changed?(): void;
   log(line: string): void;
   now?: () => number;
   /** Test seam: a shorter successor wait. */
@@ -199,6 +201,10 @@ export interface LoginManager {
   ): { loginId: string; accountId: string };
   input(actor: LoginActor, loginId: string, text: string): void;
   cancel(actor: LoginActor, loginId: string): void;
+  /** Stops the current login on an already-authorized account. */
+  clear(accountId: string): void;
+  /** Reports the current login, not a driver still holding a slot. */
+  running(accountId: string): boolean;
   /** The login from `cursor` on, for its own actor only. */
   read(actor: LoginActor, loginId: string, cursor: number): LoginView;
   /**
@@ -232,6 +238,15 @@ export function createLoginManager(deps: LoginManagerDeps): LoginManager {
 
   const emit = (login: Login, event: LoginEvent): void =>
     deps.send(login.actor, login.loginId, login.accountId, event);
+
+  /** A failed account push cannot change the login or skip its cleanup. */
+  const changed = (login: Login): void => {
+    try {
+      deps.changed?.();
+    } catch {
+      log(`login ${login.loginId}: state update failed`);
+    }
+  };
 
   const pruneFinished = (): void => {
     const at = now();
@@ -305,17 +320,22 @@ export function createLoginManager(deps: LoginManagerDeps): LoginManager {
     if (login.waitTimer) clearTimeout(login.waitTimer);
     active.delete(login.loginId);
     const account = accounts.get(login.accountId);
-    if (account?.current === login) account.current = undefined;
+    const wasCurrent = account?.current === login;
+    if (wasCurrent) account.current = undefined;
     finished.set(login.loginId, { login, at: now() });
     pruneFinished();
-    log(`login ${login.loginId} (account ${login.accountId}): ${state}`);
-    // The text is gateway client 1.0's, unchanged, and only a client's: a
-    // session (the browser) reads the fixed `reason` from its view only.
-    emit(login, {
-      type: "state",
-      state,
-      ...(error && login.actor.kind === "client" ? { error } : {}),
-    });
+    try {
+      log(`login ${login.loginId} (account ${login.accountId}): ${state}`);
+      // The text is gateway client 1.0's, unchanged, and only a client's: a
+      // session (the browser) reads the fixed `reason` from its view only.
+      emit(login, {
+        type: "state",
+        state,
+        ...(error && login.actor.kind === "client" ? { error } : {}),
+      });
+    } finally {
+      if (wasCurrent) changed(login);
+    }
   };
 
   /** The text and reason a cancelled login ends with. */
@@ -334,9 +354,21 @@ export function createLoginManager(deps: LoginManagerDeps): LoginManager {
   const stop = (login: Login, reason?: LoginReason, endNow = false): void => {
     // Once committing, the vault's answer is the outcome.
     if (login.ended || login.committing) return;
-    if (!login.cancelled && reason) login.cancelReason = reason;
+    const firstCancel = !login.cancelled;
+    if (firstCancel && reason) login.cancelReason = reason;
     login.cancelled = true;
-    if (login.phase === "started") login.run?.cancel();
+    if (login.phase === "started") {
+      try {
+        login.run?.cancel();
+      } finally {
+        if (
+          firstCancel &&
+          !endNow &&
+          accounts.get(login.accountId)?.current === login
+        )
+          changed(login);
+      }
+    }
     if (login.phase === "waiting" || endNow) {
       cancelledEnd(login);
       cleanup(login.accountId);
@@ -388,9 +420,8 @@ export function createLoginManager(deps: LoginManagerDeps): LoginManager {
     login.run = run;
     const timeout = setTimeout(() => {
       if (login.committing) return;
-      login.cancelled = true;
       login.timedOut = true;
-      run.cancel();
+      stop(login);
     }, LOGIN_TIMEOUT_MS);
     timeout.unref();
     const driver: Promise<void> = run.done.then(
@@ -487,7 +518,10 @@ export function createLoginManager(deps: LoginManagerDeps): LoginManager {
     if (!login.ended) login.ended = { state: "error", reason: "unavailable" };
     if (active.delete(login.loginId))
       finished.set(login.loginId, { login, at: now() });
-    if (state?.current === login) state.current = undefined;
+    if (state?.current === login) {
+      state.current = undefined;
+      changed(login);
+    }
     cleanup(login.accountId);
     const next = state?.current;
     if (next && next.phase === "waiting" && !next.ended && !state.driver) {
@@ -606,6 +640,7 @@ export function createLoginManager(deps: LoginManagerDeps): LoginManager {
           if (isNew) deps.putAccount(account);
           log(`login ${login.loginId} (account ${login.accountId}): started`);
           emit(login, { type: "state", state: "running" });
+          changed(login);
         } catch (err) {
           stop(login);
           throw err;
@@ -631,6 +666,7 @@ export function createLoginManager(deps: LoginManagerDeps): LoginManager {
       login.waitTimer.unref();
       log(`login ${login.loginId} (account ${login.accountId}): started`);
       emit(login, { type: "state", state: "running" });
+      changed(login);
       return { loginId: login.loginId, accountId: login.accountId };
     },
     input(actor, loginId, text) {
@@ -642,6 +678,14 @@ export function createLoginManager(deps: LoginManagerDeps): LoginManager {
     },
     cancel(actor, loginId) {
       stop(owned(actor, loginId));
+    },
+    clear(accountId) {
+      const login = accounts.get(accountId)?.current;
+      if (login && !login.cancelled) stop(login);
+    },
+    running(accountId) {
+      const login = accounts.get(accountId)?.current;
+      return login !== undefined && !login.cancelled && !login.ended;
     },
     read(actor, loginId, cursor) {
       pruneFinished();

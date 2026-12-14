@@ -62,6 +62,7 @@ function harness({
   const removed: string[] = [];
   const events: { actor: string; loginId: string; event: LoginEvent }[] = [];
   const logs: string[] = [];
+  const changed = vi.fn();
   const manager = createLoginManager({
     vault: {
       login(request, driverEvents): LoginRun | undefined {
@@ -112,6 +113,7 @@ function harness({
     },
     send: (actor, loginId, _accountId, event) =>
       events.push({ actor: `${actor.kind}:${actor.id}`, loginId, event }),
+    changed,
     log: (line) => logs.push(line),
     now: () => clock,
     successorWaitMs: WAIT_MS,
@@ -133,6 +135,7 @@ function harness({
       .map((e) => e.event as Extract<LoginEvent, { type: "state" }>);
   return {
     manager,
+    changed,
     runs,
     put,
     removed,
@@ -562,6 +565,61 @@ test("a refused immediate start leaves nothing behind", () => {
   assert.equal(h.manager.pendingAccounts().size, 0);
 });
 
+test("Clear stops the current actor's first login but leaves its registration and slot until settlement", async () => {
+  const h = harness();
+  const session = actor("s1", "u1", "session");
+  const { accountId, loginId } = h.manager.start(session, { kind: "claude" });
+  h.manager.start(session, { kind: "claude" });
+  assert.equal(h.manager.running(accountId), true);
+  assert.equal(h.changed.mock.calls.length, 2);
+
+  h.manager.clear(accountId);
+  h.manager.clear(accountId);
+  assert.equal(h.manager.running(accountId), false);
+  assert.equal(h.runs[0]!.cancels, 1);
+  assert.equal(await h.runs[0]!.commit(), false);
+  assert.deepEqual(h.removed, []);
+  assert.ok(h.manager.pendingAccounts().has(accountId));
+  assert.throws(
+    () => h.manager.start(session, { kind: "claude" }),
+    LoginRefusal,
+  );
+  assert.equal(h.changed.mock.calls.length, 3);
+
+  h.runs[0]!.stopped();
+  await flush();
+  assert.equal(h.manager.read(session, loginId, 0).state, "cancelled");
+  assert.deepEqual(h.removed, [accountId]);
+  assert.equal(h.manager.pendingAccounts().has(accountId), false);
+  assert.equal(h.changed.mock.calls.length, 4);
+  h.manager.clear(accountId);
+  assert.equal(h.changed.mock.calls.length, 4);
+});
+
+test("Clear leaves a committing first login to finish and doesn't stop it through a waiting successor", async () => {
+  const h = harness();
+  const client = actor("c1");
+  const session = actor("s1", "u1", "session");
+  const { accountId, loginId } = h.manager.start(client, { kind: "claude" });
+  assert.equal(await h.runs[0]!.commit(), true);
+  h.manager.clear(accountId);
+  assert.equal(h.manager.running(accountId), true);
+  assert.equal(h.changed.mock.calls.length, 1);
+
+  const next = h.manager.start(session, { kind: "claude", accountId });
+  h.manager.clear(accountId);
+  assert.equal(h.manager.read(session, next.loginId, 0).state, "cancelled");
+  assert.equal(h.manager.running(accountId), false);
+  assert.equal(h.runs[0]!.cancels, 0);
+  assert.deepEqual(h.removed, []);
+  h.runs[0]!.installed();
+  await flush();
+  assert.equal(h.manager.read(client, loginId, 0).state, "ready");
+  assert.deepEqual(h.removed, []);
+  assert.equal(h.manager.pendingAccounts().has(accountId), false);
+  assert.equal(h.runs.length, 1, "the cleared successor never ran");
+});
+
 // --- review rv-1402-b2-code-01 ---------------------------------------------
 
 test("C1: a take-over after the commit was granted leaves the old login alone; the saved account survives the successor", async () => {
@@ -630,13 +688,23 @@ test("C2: a lost vault link ends the login at once but holds its slot and cleanu
   const view = h.manager.read(a, first.loginId, 0);
   assert.equal(view.state, "error");
   assert.equal(view.reason, "unavailable");
+  assert.equal(h.manager.running(first.accountId), false);
+  const changes = h.changed.mock.calls.length;
+  h.manager.clear(first.accountId);
+  assert.equal(h.changed.mock.calls.length, changes);
+  assert.equal(h.runs[0]!.cancels, 0);
   assert.throws(() => h.manager.start(a, { kind: "claude" }), LoginRefusal);
   assert.deepEqual(h.removed, []);
+  assert.ok(h.manager.pendingAccounts().has(first.accountId));
   await vi.advanceTimersByTimeAsync(4_999);
+  assert.throws(() => h.manager.start(a, { kind: "claude" }), LoginRefusal);
   assert.deepEqual(h.removed, []);
   await vi.advanceTimersByTimeAsync(1);
   assert.deepEqual(h.removed, [first.accountId]);
-  h.manager.start(a, { kind: "claude" });
+  const next = h.manager.start(a, { kind: "claude" });
+  h.manager.forget(next.accountId);
+  assert.equal(h.runs[2]!.cancels, 1);
+  assert.equal(h.manager.running(next.accountId), false);
 });
 
 test("C3: a registry write failing after success still ends the login, frees the account and keeps it", async () => {

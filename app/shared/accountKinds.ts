@@ -187,7 +187,7 @@ export function accountPinForModel(
   return isOpenAiCompatibleModelProvider(modelProvider) ? modelProvider : pin;
 }
 
-/** U7's action on a login-stuck account; it takes Connect's place. */
+/** Clear takes Connect's place for an unfinished local or gateway login. */
 export const CLEAR_UNFINISHED_LOGIN_LABEL = "Clear the unfinished login";
 
 /**
@@ -196,4 +196,8 @@ export const CLEAR_UNFINISHED_LOGIN_LABEL = "Clear the unfinished login";
  */
 export function loginStuckText(name: string): string {
   return `The last login for ${name} didn't finish, so Pandeck has paused renewing this account's token. If no login is still running, choose ${CLEAR_UNFINISHED_LOGIN_LABEL}.`;
+}
+
+export function gatewayLoginRunningText(name: string): string {
+  return `A login for ${name} is still running on the gateway. If you are not signing in to it anywhere else, choose ${CLEAR_UNFINISHED_LOGIN_LABEL}. An account that never finished a login is removed.`;
 }

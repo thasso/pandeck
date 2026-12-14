@@ -92,6 +92,8 @@ export interface CredentialProfileSummary extends CredentialProfile {
   endpoint?: OpenAiCompatibleEndpointSummary;
   /** An unfinished login holds this login account (`loginHolds.ts`). */
   loginStuck?: true;
+  /** The gateway is running a login that this server is not driving. */
+  gatewayLoginRunning?: true;
 }
 
 export const DEFAULT_OPENAI_PROFILE_ID = "default";
@@ -232,6 +234,8 @@ function privateFile(path: string): void {
 let remoteProfiles: CredentialProfile[] | undefined;
 /** The mirrored accounts the gateway says need a login. */
 const remoteNeedsLogin = new Set<string>();
+/** Login activity reported by the gateway (absent before gateway client 1.17). */
+const remoteLoginRunning = new Map<string, boolean>();
 /**
  * The mirrored compatible accounts' endpoints (gateway client 1.9), never a
  * key; `openAiCompatibleAccounts.ts` reads them in client mode.
@@ -253,6 +257,7 @@ export type RemoteCredentialProfile =
       name: string;
       enabled: boolean;
       needsLogin: boolean;
+      loginRunning?: boolean;
     }
   | {
       id: string;
@@ -273,27 +278,35 @@ export function mirrorRemoteCredentialProfiles(
 ): void {
   const before = new Map((remoteProfiles ?? []).map((p) => [p.id, p]));
   const neededBefore = new Set(remoteNeedsLogin);
+  const runningBefore = new Map(remoteLoginRunning);
   const endpointsBefore = new Map(remoteEndpoints);
   const now = Date.now();
   const changed = new Set<string>();
-  let metadataChanged = false;
+  let cardsChanged = false;
   remoteNeedsLogin.clear();
+  remoteLoginRunning.clear();
   remoteEndpoints.clear();
   remoteProfiles = accounts?.flatMap((account, index): CredentialProfile[] => {
     if (!isSafeCredentialProfileId(account.id)) return [];
     if (account.needsLogin) remoteNeedsLogin.add(account.id);
     if (account.provider === "openai-compatible")
       remoteEndpoints.set(account.id, account.endpoint);
+    else if (account.loginRunning !== undefined)
+      remoteLoginRunning.set(account.id, account.loginRunning);
     const known = before.get(account.id);
     const name = account.name.slice(0, 80);
     const sameMetadata =
       known?.name === name && known.enabled === account.enabled;
-    if (known && !sameMetadata) metadataChanged = true;
+    const runningChanged =
+      (runningBefore.get(account.id) ?? false) !==
+      (remoteLoginRunning.get(account.id) ?? false);
+    if (runningChanged || (known && !sameMetadata)) cardsChanged = true;
     const createdAt = known?.createdAt ?? now + index;
     // An endpoint save bumps its revision: runtimes register it again.
     const same =
       sameMetadata &&
       known.provider === account.provider &&
+      !runningChanged &&
       endpointsBefore.get(account.id)?.revision ===
         remoteEndpoints.get(account.id)?.revision;
     // Even within one millisecond of the last mirror.
@@ -321,6 +334,9 @@ export function mirrorRemoteCredentialProfiles(
   if (accounts)
     for (const id of before.keys())
       if (!after.has(id)) {
+        // Clear can hide the running flag before the driver settles and the
+        // first-login account disappears in a separate push.
+        if (runningBefore.has(id)) cardsChanged = true;
         transient.delete(id);
         credentialProfileDeletedHandler?.(id);
         for (const listener of credentialProfileDeletedListeners) listener(id);
@@ -332,9 +348,9 @@ export function mirrorRemoteCredentialProfiles(
       neededBefore.has(id) !== remoteNeedsLogin.has(id)
     )
       credentialProfileChanged(id);
-  // The health projection alone does not notice a rename or toggle. Notify
-  // account cards once per changed list, whether it came from a reply or push.
-  if (metadataChanged) announceAccountCardsChanged();
+  // Health can stay the same as a login starts or ends or metadata changes.
+  // Invalidate account cards regardless of whether the list was read or pushed.
+  if (cardsChanged) announceAccountCardsChanged();
 }
 
 /** A mirrored account the gateway holds a working login for; none keeps a file here. */
@@ -524,7 +540,7 @@ function summary(profile: CredentialProfile): CredentialProfileSummary {
     return endpointSummary(profile);
   if (remoteProfiles) {
     // The gateway holds the credential: no file here says anything. A login
-    // it runs for this account shows as today's (`remoteLogins.ts`).
+    // this server drives takes precedence over gateway-wide login status.
     const ready = !remoteNeedsLogin.has(profile.id);
     const pending = transient.get(profile.id);
     const status =
@@ -539,6 +555,9 @@ function summary(profile: CredentialProfile): CredentialProfileSummary {
       ...profile,
       status,
       health: readAccountHealth(profile.id, ready),
+      ...(status !== "connecting" && remoteLoginRunning.get(profile.id)
+        ? { gatewayLoginRunning: true as const }
+        : {}),
       ...(pending?.error ? { error: pending.error } : {}),
       ...(status === "connecting" && profile.provider === "openai-codex"
         ? {
