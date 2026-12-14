@@ -60,6 +60,9 @@ export function arrivalMessage(
         ...(msg.target ? { target: msg.target } : {}),
       };
     case "error":
+      // Settings gateway-check errors are consumed by their per-integration
+      // LoadState and rendered there with fixed copy, never announced raw.
+      if (msg.integration !== undefined) return null;
       return {
         severity: "error",
         message: msg.message,

@@ -3504,36 +3504,110 @@ describe("client-mode gateway checks (Task-1631)", () => {
     expect(state.gatewayChecks.github).toEqual({ status: "idle" });
   });
 
-  it("a correlated settings error retires only the current check and keeps its identity", () => {
-    let state = githubReply(sent(createInitialState(), 1), A, 1);
-    state = sent(sent(state, 2), 3);
-    const stale = apply(
-      {
-        type: "error",
-        message: "settings unavailable",
-        integration: "github",
-        checkId: 2,
-      },
-      state,
-    );
-    expect(stale.gatewayChecks.github).toEqual({
-      status: "refreshing",
-      data: A,
-    });
-    const current = apply(
-      {
-        type: "error",
-        message: "settings unavailable",
-        integration: "github",
-        checkId: 3,
-      },
-      stale,
-    );
-    expect(current.gatewayChecks.github).toEqual({
-      status: "error",
-      error: "gateway_unavailable",
-      data: A,
-    });
+  it("Settings errors only settle a matching pending slice, never disturb chat state", () => {
+    for (const integration of ["github", "slack", "google"] as const) {
+      const A =
+        integration === "github"
+          ? ({ state: "connected", login: "acme-dev" } as const)
+          : integration === "slack"
+            ? ({ state: "connected", teamName: "Acme" } as const)
+            : ({ state: "connected", email: "dev@example.test" } as const);
+      let state = createInitialState();
+      state = {
+        ...state,
+        runState: "running",
+        liveStreams: [{} as UIState["liveStreams"][number]],
+        runProgress: {
+          marker: "progress",
+        } as unknown as UIState["runProgress"],
+        error: "existing chat error",
+        streaming: true,
+      };
+      state = sent(state, 1, integration);
+      if (integration === "github") state = githubReply(state, A, 1);
+      else
+        state = apply(
+          (integration === "slack"
+            ? {
+                type: "slackStatus",
+                status: {
+                  ok: true,
+                  checkedAt: 1,
+                  message: "Slack is connected on your gateway.",
+                  gateway: A,
+                },
+                settings: state.settings,
+                checkId: 1,
+              }
+            : {
+                type: "googleStatus",
+                status: {
+                  ok: true,
+                  checkedAt: 1,
+                  message: "Google is connected on your gateway.",
+                  gateway: A,
+                },
+                settings: state.settings,
+                checkId: 1,
+              }) as ServerMessage,
+          state,
+        );
+      state = sent(sent(state, 2, integration), 3, integration);
+      const chatBefore = {
+        runState: state.runState,
+        liveStreams: state.liveStreams,
+        runProgress: state.runProgress,
+        streaming: state.streaming,
+        error: state.error,
+      };
+      const stale = apply(
+        {
+          type: "error",
+          message: "settings unavailable",
+          integration,
+          checkId: 2,
+        },
+        state,
+      );
+      expect(stale).toBe(state);
+      const current = apply(
+        {
+          type: "error",
+          message: "settings unavailable",
+          integration,
+          checkId: 3,
+        },
+        stale,
+      );
+      expect(current.gatewayChecks[integration]).toMatchObject({
+        status: "error",
+        error: "gateway_unavailable",
+        data: A,
+      });
+      expect({
+        runState: current.runState,
+        liveStreams: current.liveStreams,
+        runProgress: current.runProgress,
+        streaming: current.streaming,
+        error: current.error,
+      }).toEqual(chatBefore);
+      expect(current.liveStreams).toBe(chatBefore.liveStreams);
+      expect(current.runProgress).toBe(chatBefore.runProgress);
+    }
+  });
+
+  it("an uncorrelated integration error is consumed without touching state", () => {
+    const state = sent(createInitialState(), 1, "slack");
+    expect(
+      apply(
+        {
+          type: "error",
+          message: "settings unavailable",
+          integration: "slack",
+        },
+        state,
+      ),
+    ).toBe(state);
   });
 
   it("a disconnect retires a pending check to connection_lost, keeping its data; settled slices stay", () => {

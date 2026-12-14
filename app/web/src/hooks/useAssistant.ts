@@ -7319,35 +7319,49 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       };
     case "error": {
       const integration = msg.integration;
-      const correlatedGatewayCheck =
-        integration !== undefined &&
-        msg.checkId !== undefined &&
-        msg.checkId === state.gatewayCheckIds[integration];
-      const gatewayChecks = correlatedGatewayCheck
-        ? integration === "github"
-          ? {
+      // A correlated Settings failure belongs to its gateway slice, not the
+      // viewed chat. Consume even stale or uncorrelated integration errors so
+      // they cannot reset chat state through the generic error path.
+      if (integration !== undefined) {
+        const pending =
+          integration === "github"
+            ? isPending(state.gatewayChecks.github)
+            : integration === "slack"
+              ? isPending(state.gatewayChecks.slack)
+              : isPending(state.gatewayChecks.google);
+        if (
+          msg.checkId === undefined ||
+          msg.checkId !== state.gatewayCheckIds[integration] ||
+          !pending
+        )
+          return state;
+        if (integration === "github")
+          return {
+            ...state,
+            gatewayChecks: {
               ...state.gatewayChecks,
               github: failFrom(
                 state.gatewayChecks.github,
                 "gateway_unavailable",
               ),
-            }
-          : integration === "slack"
-            ? {
-                ...state.gatewayChecks,
-                slack: failFrom(
-                  state.gatewayChecks.slack,
-                  "gateway_unavailable",
-                ),
-              }
-            : {
-                ...state.gatewayChecks,
-                google: failFrom(
-                  state.gatewayChecks.google,
-                  "gateway_unavailable",
-                ),
-              }
-        : state.gatewayChecks;
+            },
+          };
+        if (integration === "slack")
+          return {
+            ...state,
+            gatewayChecks: {
+              ...state.gatewayChecks,
+              slack: failFrom(state.gatewayChecks.slack, "gateway_unavailable"),
+            },
+          };
+        return {
+          ...state,
+          gatewayChecks: {
+            ...state.gatewayChecks,
+            google: failFrom(state.gatewayChecks.google, "gateway_unavailable"),
+          },
+        };
+      }
       // Collection reads belong to the replica/archive scheduler, not the chat.
       if (msg.target?.type === "session" && !msg.target.id) return state;
       // The Schedules collection's condition, held apart from the chat: no
@@ -7361,7 +7375,6 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       return withChat(
         {
           ...state,
-          ...(gatewayChecks !== state.gatewayChecks ? { gatewayChecks } : {}),
           // A list that could not be read is a CONDITION on the collection, and
           // the server now says which collection: this used to recognise the
           // sentence, which put the failure in the wrong pane — or in none —
