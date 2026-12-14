@@ -27,6 +27,7 @@ function settings(overrides: Partial<GithubSettings> = {}): GithubSettings {
     defaultOwner: "",
     packageProxyEnabled: true,
     gatewayCoverage: null,
+    credentialStore: "local",
     ...overrides,
   };
 }

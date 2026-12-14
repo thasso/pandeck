@@ -34,6 +34,30 @@ function claim(homes: Partial<FailureHomes>): void {
 
 beforeEach(() => resetFailureHomes());
 
+it("does not announce Settings-owned gateway errors", () => {
+  for (const integration of ["github", "slack", "google"] as const) {
+    expect(
+      arrivalMessage(
+        {
+          type: "error",
+          message: "Failed to test Settings: raw internal error",
+          integration,
+          checkId: 4,
+        },
+        nowhere,
+      ),
+    ).toBeNull();
+    // Missing/stale correlation is still owned by the Settings status region;
+    // it must not become an announcement either.
+    expect(
+      arrivalMessage(
+        { type: "error", message: "raw internal error", integration },
+        nowhere,
+      ),
+    ).toBeNull();
+  }
+});
+
 it("reads what an arrival says, from the message and nothing else", () => {
   expect(
     arrivalMessage(

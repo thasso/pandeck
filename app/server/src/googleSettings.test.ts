@@ -11,8 +11,10 @@ vi.mock("./config.ts", async (importActual) => ({
 
 const { getGoogleSettings, testGoogleSettings, updateGoogleSettings } =
   await import("./googleSettings.ts");
-const { installRemoteIntegrationPort } =
+const { installRemoteGatewayStatusPort, installRemoteIntegrationPort } =
   await import("./remoteIntegrations.ts");
+type GatewayStatusPort = Parameters<typeof installRemoteGatewayStatusPort>[0];
+type GoogleGateway = Awaited<ReturnType<GatewayStatusPort["google"]>>;
 const {
   assertNoLocalGoogleUse,
   clearGoogleCredential,
@@ -58,7 +60,14 @@ test("without a credential gateway Google's credentials are local", () => {
   assert.equal(getGoogleSettings().credentialStore, "local");
 });
 
-/** Client mode for `run`: a remote integration port no test calls. */
+/**
+ * Client mode for `run`: a remote integration port no test calls, and a
+ * gateway status port answering `google()`.
+ */
+let googleGateway: GoogleGateway = {
+  state: "connected",
+  email: "dev@example.test",
+};
 async function inClientMode<T>(run: () => Promise<T>): Promise<T> {
   const unused = () => Promise.reject(new Error("unused"));
   const uninstall = installRemoteIntegrationPort({
@@ -66,9 +75,15 @@ async function inClientMode<T>(run: () => Promise<T>): Promise<T> {
     clear: unused,
     status: unused,
   });
+  const uninstallStatus = installRemoteGatewayStatusPort({
+    githubPat: unused,
+    slack: unused,
+    google: () => Promise.resolve(googleGateway),
+  });
   try {
     return await run();
   } finally {
+    uninstallStatus();
     uninstall();
   }
 }
@@ -88,9 +103,28 @@ test("client mode: the connection test calls no Google, even with an old local t
   assert.equal(typeof checkedAt, "number");
   assert.deepEqual(answer, {
     ok: true,
-    message:
-      "Google tools are on. They run on your credential gateway; this machine does not check the Google connection.",
+    message: "Google is connected on your gateway.",
+    gateway: { state: "connected", email: "dev@example.test" },
   });
+
+  for (const other of [
+    { state: "absent" },
+    { state: "problem", problem: "invalid" },
+    { state: "outdated" },
+    { state: "unavailable", reason: "vault_unavailable" },
+  ] as const) {
+    googleGateway = other;
+    const run = await observeGoogleUse(() => inClientMode(testGoogleSettings));
+    assertNoLocalGoogleUse(run);
+    assert.ok(run.outcome.ok);
+    const { checkedAt: _at, ...notConnected } = run.outcome.value;
+    assert.deepEqual(notConnected, {
+      ok: false,
+      message: "Google is not connected on your gateway.",
+      gateway: other,
+    });
+  }
+  googleGateway = { state: "connected", email: "dev@example.test" };
 
   updateGoogleSettings({ enabled: false });
   const off = await observeGoogleUse(() => inClientMode(testGoogleSettings));
@@ -99,7 +133,11 @@ test("client mode: the connection test calls no Google, even with an old local t
   assert.ok(off.outcome.ok);
   const { checkedAt: offAt, ...offAnswer } = off.outcome.value;
   assert.equal(typeof offAt, "number");
-  assert.deepEqual(offAnswer, { ok: false, message: "Google is disabled." });
+  assert.deepEqual(offAnswer, {
+    ok: false,
+    message: "Google is disabled.",
+    gateway: { state: "connected", email: "dev@example.test" },
+  });
   // The local credential is still stored, unread by the test.
   assert.equal(getGoogleSettings().refreshTokenConfigured, true);
 });

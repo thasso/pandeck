@@ -23,8 +23,9 @@ vi.mock("./config.ts", async (importActual) => {
 });
 
 const { DATA_DIR } = await import("./config.ts");
-const { installRemoteIntegrationPort } =
+const { installRemoteGatewayStatusPort, installRemoteIntegrationPort } =
   await import("./remoteIntegrations.ts");
+type GatewayStatusPort = Parameters<typeof installRemoteGatewayStatusPort>[0];
 const {
   createSlackOAuthStartUrl,
   getSlackPublicApiConfig,
@@ -78,19 +79,36 @@ test("without a credential gateway Slack's credentials are local", () => {
   assert.equal(getSlackSettings().credentialStore, "local");
 });
 
-/** Client mode for `run`: a remote integration port no test calls. */
-async function inClientMode(run: () => Promise<void>): Promise<void> {
+/**
+ * Client mode for `run`: a remote integration port no test calls and, when
+ * given, the gateway's status port.
+ */
+async function inClientMode(
+  run: () => Promise<void>,
+  statusPort?: GatewayStatusPort,
+): Promise<void> {
   const unused = () => Promise.reject(new Error("unused"));
   const uninstall = installRemoteIntegrationPort({
     set: unused,
     clear: unused,
     status: unused,
   });
+  const uninstallStatus = statusPort
+    ? installRemoteGatewayStatusPort(statusPort)
+    : () => {};
   try {
     await run();
   } finally {
+    uninstallStatus();
     uninstall();
   }
+}
+
+function slackStatusPort(
+  slack: () => ReturnType<GatewayStatusPort["slack"]>,
+): GatewayStatusPort {
+  const unused = () => Promise.reject(new Error("unused"));
+  return { githubPat: unused, google: unused, slack };
 }
 
 test("client mode: the connection test calls no Slack, even with old local tokens", async () => {
@@ -101,21 +119,65 @@ test("client mode: the connection test calls no Slack, even with old local token
   });
   const fetchSpy = vi.fn(async () => new Response("{}"));
   globalThis.fetch = fetchSpy as unknown as typeof fetch;
-  await inClientMode(async () => {
-    assert.equal(getSlackSettings().credentialStore, "gateway");
-    const on = await testSlackSettings();
-    assert.equal(on.ok, true);
-    assert.equal(
-      on.message,
-      "Slack tools are on. They run on your credential gateway; this machine does not check the Slack connection.",
-    );
+  let gateway: Awaited<ReturnType<GatewayStatusPort["slack"]>> = {
+    state: "connected",
+    teamName: "Acme",
+  };
+  let reads = 0;
+  await inClientMode(
+    async () => {
+      assert.equal(getSlackSettings().credentialStore, "gateway");
+      const { checkedAt, ...on } = await testSlackSettings();
+      assert.equal(typeof checkedAt, "number");
+      assert.deepEqual(on, {
+        ok: true,
+        message: "Slack is connected on your gateway.",
+        gateway: { state: "connected", teamName: "Acme" },
+      });
+      for (const other of [
+        { state: "absent" },
+        { state: "problem", problem: "rejected" },
+        { state: "outdated" },
+        { state: "unavailable", reason: "vault_locked" },
+      ] as const) {
+        gateway = other;
+        const { checkedAt: _at, ...answer } = await testSlackSettings();
+        assert.deepEqual(answer, {
+          ok: false,
+          message: "Slack is not connected on your gateway.",
+          gateway: other,
+        });
+      }
 
-    updateSlackSettings({ enabled: false });
-    const off = await testSlackSettings();
-    assert.equal(off.ok, false);
-    assert.equal(off.message, "Slack is disabled.");
-  });
+      // Off here, the gateway is still read (Task-1464).
+      gateway = { state: "connected" };
+      updateSlackSettings({ enabled: false });
+      const { checkedAt: _offAt, ...off } = await testSlackSettings();
+      assert.deepEqual(off, {
+        ok: false,
+        message: "Slack is disabled.",
+        gateway: { state: "connected" },
+      });
+    },
+    slackStatusPort(() => {
+      reads += 1;
+      return Promise.resolve(gateway);
+    }),
+  );
+  assert.equal(reads, 6);
   assert.equal(fetchSpy.mock.calls.length, 0);
+});
+
+test("client mode without the link's status port: the gateway is unavailable", async () => {
+  updateSlackSettings({ enabled: true });
+  await inClientMode(async () => {
+    const { checkedAt: _at, ...answer } = await testSlackSettings();
+    assert.deepEqual(answer, {
+      ok: false,
+      message: "Slack is not connected on your gateway.",
+      gateway: { state: "unavailable", reason: "gateway_unavailable" },
+    });
+  });
 });
 
 test("outside client mode the connection test still checks the stored tokens", async () => {

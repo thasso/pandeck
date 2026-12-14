@@ -11,11 +11,19 @@ import { act } from "react";
 import type {
   AppSettings,
   GoogleConnectionStatus,
+  GoogleGatewayView,
   GoogleSettingsPatch,
 } from "@assistant/shared";
 import { mount, type Mounted } from "../test/mount.tsx";
 import { SettingsPage } from "./SettingsPage.tsx";
-import { ready } from "../lib/loadState.ts";
+import {
+  beginLoad,
+  failFrom,
+  idle,
+  ready,
+  type LoadState,
+} from "../lib/loadState.ts";
+import { idleGatewayStatus } from "../lib/gatewayStatus.ts";
 import {
   settingsFixture,
   settingsMemory,
@@ -34,7 +42,8 @@ const noop = () => {};
 interface Handlers {
   onUpdate?: (patch: GoogleSettingsPatch) => void;
   onSaveAndTest?: (patch: GoogleSettingsPatch) => void;
-  onTest?: () => void;
+  onTest?: (options?: { gatewayCheck?: boolean }) => void;
+  gatewayCheck?: LoadState<GoogleGatewayView>;
 }
 
 function page(
@@ -51,6 +60,10 @@ function page(
     <SettingsPage
       section="google"
       settings={settings}
+      gatewayChecks={{
+        ...idleGatewayStatus(),
+        google: handlers.gatewayCheck ?? idle(),
+      }}
       prefs={settingsPrefs}
       models={settingsModels}
       accountModels={settingsModels}
@@ -126,10 +139,10 @@ const BADGES = ["Connected as", "Connected", "Not authorized yet"];
 const STALE_EMAIL = "stale@example.com";
 
 const SUBTITLE =
-  "Google is connected through your gateway's page: use Connect Google there. Nothing is entered on this machine.";
+  "Google is connected through your gateway's page. Nothing is entered on this machine.";
 const DESCRIPTION =
   "Allow the Assistant to use the Google account you connected on your gateway.";
-const LINE = "Whether Google is connected shows on your gateway's page.";
+const LOADING = "Checking your gateway…";
 
 const staleLocal: Partial<AppSettings["google"]> = {
   credentialStore: "gateway",
@@ -140,7 +153,7 @@ const staleLocal: Partial<AppSettings["google"]> = {
   accountEmail: STALE_EMAIL,
 };
 
-it("client mode with a stale local token: no check, sign-in, account or status; the toggle turns Google on", async () => {
+it("client mode with a stale local token: one gateway check on open, no sign-in, local account or local status; the toggle turns Google on", async () => {
   const onTest = vi.fn();
   const onUpdate = vi.fn();
   const onSaveAndTest = vi.fn();
@@ -149,7 +162,9 @@ it("client mode with a stale local token: no check, sign-in, account or status; 
     { onTest, onUpdate, onSaveAndTest },
     { ok: false, checkedAt: 1, message: "Local Google check failed." },
   );
-  expect(onTest).not.toHaveBeenCalled();
+  // Checked once on open, with the local toggle off.
+  expect(onTest).toHaveBeenCalledTimes(1);
+  expect(onTest).toHaveBeenCalledWith({ gatewayCheck: true });
   for (const label of LOCAL_BUTTONS) expect(buttonNamed(label)).toBeUndefined();
   for (const badge of BADGES) expect(shown).not.toContain(badge);
   expect(shown).not.toContain(STALE_EMAIL);
@@ -158,12 +173,12 @@ it("client mode with a stale local token: no check, sign-in, account or status; 
   expect(shown).toContain(SUBTITLE);
   expect(shown).toContain("Use Google Workspace");
   expect(shown).toContain(DESCRIPTION);
-  expect(shown).toContain(LINE);
+  expect(shown).toContain(LOADING);
   expect(toggleDisabled()).toBe(false);
   await act(async () => toggle().click());
   expect(onUpdate).toHaveBeenCalledWith({ enabled: true });
   expect(onSaveAndTest).not.toHaveBeenCalled();
-  expect(onTest).not.toHaveBeenCalled();
+  expect(onTest).toHaveBeenCalledTimes(1);
   expect(startGoogleOAuth).not.toHaveBeenCalled();
 });
 
@@ -210,10 +225,82 @@ it("locally not connected: the toggle waits for Sign in with Google", async () =
 it("leaving client mode on the same page keeps the hooks and checks the local connection then", async () => {
   const onTest = vi.fn();
   renderGoogle(staleLocal, { onTest });
-  expect(onTest).not.toHaveBeenCalled();
+  expect(onTest.mock.calls).toEqual([[{ gatewayCheck: true }]]);
   view.render(page({ ...staleLocal, credentialStore: "local" }, { onTest }));
-  expect(onTest).toHaveBeenCalledTimes(1);
+  expect(onTest.mock.calls).toEqual([[{ gatewayCheck: true }], []]);
   expect(buttonNamed("Reauthorize")).toBeDefined();
   expect(text()).toContain(`Connected as ${STALE_EMAIL}`);
   expect(text()).not.toContain(SUBTITLE);
+});
+
+const DEV: GoogleGatewayView = {
+  state: "connected",
+  email: "dev@example.test",
+};
+
+it("client mode: each gateway status line, the email in bold, the page as plain text", () => {
+  for (const [gateway, line] of [
+    [DEV, "Connected on your gateway as dev@example.test."],
+    [
+      { state: "absent" },
+      "Not connected. Connect Google on your gateway's page.",
+    ],
+    [
+      { state: "problem", problem: "rejected" },
+      "Google no longer accepts your gateway's connection. Connect Google again on your gateway's page.",
+    ],
+    [
+      { state: "problem", problem: "invalid" },
+      "Your gateway's Google connection cannot be used. Remove it and connect Google again on your gateway's page.",
+    ],
+    [
+      { state: "outdated" },
+      "Whether Google is connected shows on your gateway's page.",
+    ],
+  ] as const) {
+    const shown = renderGoogle(staleLocal, { gatewayCheck: ready(gateway) });
+    expect(shown).toContain(line);
+    expect(shown).not.toContain(LOADING);
+    expect(shown).not.toContain(STALE_EMAIL);
+    expect(view.container.querySelector("a")).toBeNull();
+  }
+  renderGoogle(staleLocal, { gatewayCheck: ready(DEV) });
+  expect(view.container.querySelector("strong")?.textContent).toBe(
+    "dev@example.test",
+  );
+});
+
+it("client mode lifecycle: refreshing keeps the email; a failed re-check keeps it beside the note; Check again is busy while pending", async () => {
+  const onTest = vi.fn();
+  renderGoogle(staleLocal, { onTest, gatewayCheck: beginLoad(ready(DEV)) });
+  expect(text()).toContain("Connected on your gateway as dev@example.test.");
+  expect(
+    view.container.querySelector('[role="status"] .sr-only')?.textContent,
+  ).toBe("Refreshing");
+  expect(buttonNamed("Check again")!.disabled).toBe(true);
+  view.render(
+    page(staleLocal, {
+      onTest,
+      gatewayCheck: failFrom(beginLoad(ready(DEV)), "not_served"),
+    }),
+  );
+  expect(text()).toContain(
+    "Could not check your gateway: your gateway does not serve Google.",
+  );
+  expect(text()).toContain("Connected on your gateway as dev@example.test.");
+  view.render(
+    page(staleLocal, {
+      onTest,
+      gatewayCheck: failFrom(idle(), "unreachable"),
+    }),
+  );
+  expect(text()).toContain(
+    "Could not check your gateway: the gateway is unreachable.",
+  );
+  expect(text()).not.toContain("Google could not be reached");
+  const again = buttonNamed("Check again")!;
+  expect(again.disabled).toBe(false);
+  onTest.mockClear();
+  await act(async () => again.click());
+  expect(onTest).toHaveBeenCalledWith({ gatewayCheck: true });
 });

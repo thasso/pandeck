@@ -93,6 +93,9 @@ import { describeSttAvailability } from "./speech/sttConfig.ts";
 import { describeConversationAvailability } from "./speech/streamingSttConfig.ts";
 import { describeTtsAvailability } from "./speech/ttsConfig.ts";
 import { testSlackSettings } from "./slackSettings.ts";
+import { settingsStatusReply } from "./settingsStatusReply.ts";
+import { remoteIntegrationPort } from "./remoteIntegrations.ts";
+import { githubGatewayCoverage } from "./remoteGithub.ts";
 import { testTempoSettings } from "./tempoSettings.ts";
 import { testConfluenceSettings } from "./confluenceSettings.ts";
 import { testJiraSettings } from "./jiraSettings.ts";
@@ -1144,15 +1147,15 @@ export class Connection implements Viewer {
       case "updateGoogleSettings":
         return this.onUpdateGoogleSettings(msg.patch);
       case "saveAndTestGoogleSettings":
-        return this.onSaveAndTestGoogleSettings(msg.patch);
+        return this.onSaveAndTestGoogleSettings(msg.patch, msg.checkId);
       case "testGoogleSettings":
-        return this.onTestGoogleSettings();
+        return this.onTestGoogleSettings(msg.checkId);
       case "updateSlackSettings":
         return this.onUpdateSlackSettings(msg.patch);
       case "saveAndTestSlackSettings":
-        return this.onSaveAndTestSlackSettings(msg.patch);
+        return this.onSaveAndTestSlackSettings(msg.patch, msg.checkId);
       case "testSlackSettings":
-        return this.onTestSlackSettings();
+        return this.onTestSlackSettings(msg.checkId);
       case "updateBraveSettings":
         return this.onUpdateBraveSettings(msg.patch);
       case "saveAndTestBraveSettings":
@@ -1168,9 +1171,9 @@ export class Connection implements Viewer {
       case "updateGithubSettings":
         return this.onUpdateGithubSettings(msg.patch);
       case "saveAndTestGithubSettings":
-        return this.onSaveAndTestGithubSettings(msg.patch);
+        return this.onSaveAndTestGithubSettings(msg.patch, msg.checkId);
       case "testGithubSettings":
-        return this.onTestGithubSettings();
+        return this.onTestGithubSettings(msg.checkId);
       case "updateForgejoSettings":
         return this.onUpdateForgejoSettings(msg.patch);
       case "saveAndTestForgejoSettings":
@@ -4023,35 +4026,36 @@ export class Connection implements Viewer {
 
   private async onSaveAndTestGoogleSettings(
     patch: GoogleSettingsPatch,
+    checkId: number | undefined,
   ): Promise<void> {
-    try {
-      await saveSettings({ google: patch });
-      this.send({
-        type: "googleStatus",
-        status: await testGoogleSettings(),
-        settings: this.settings(),
-      });
-    } catch (err) {
-      this.send({
-        type: "error",
-        message: `Failed to save/test Google Workspace settings: ${errorText(err)}`,
-      });
-    }
+    this.send(
+      await settingsStatusReply(
+        "google",
+        async () => {
+          await saveSettings({ google: patch });
+          return testGoogleSettings();
+        },
+        {
+          clientMode: remoteIntegrationPort() !== undefined,
+          settings: () => this.settings(),
+          failure: "Failed to save/test Google Workspace settings",
+          checkId,
+        },
+      ),
+    );
   }
 
-  private async onTestGoogleSettings(): Promise<void> {
-    try {
-      this.send({
-        type: "googleStatus",
-        status: await testGoogleSettings(),
-        settings: this.settings(),
-      });
-    } catch (err) {
-      this.send({
-        type: "error",
-        message: `Failed to test Google Workspace settings: ${errorText(err)}`,
-      });
-    }
+  private async onTestGoogleSettings(
+    checkId: number | undefined,
+  ): Promise<void> {
+    this.send(
+      await settingsStatusReply("google", testGoogleSettings, {
+        clientMode: remoteIntegrationPort() !== undefined,
+        settings: () => this.settings(),
+        failure: "Failed to test Google Workspace settings",
+        checkId,
+      }),
+    );
   }
 
   private async onUpdateSlackSettings(
@@ -4069,35 +4073,36 @@ export class Connection implements Viewer {
 
   private async onSaveAndTestSlackSettings(
     patch: SlackSettingsPatch,
+    checkId: number | undefined,
   ): Promise<void> {
-    try {
-      await saveSettings({ slack: patch });
-      this.send({
-        type: "slackStatus",
-        status: await testSlackSettings(),
-        settings: getSettings(),
-      });
-    } catch (err) {
-      this.send({
-        type: "error",
-        message: `Failed to save/test Slack settings: ${errorText(err)}`,
-      });
-    }
+    this.send(
+      await settingsStatusReply(
+        "slack",
+        async () => {
+          await saveSettings({ slack: patch });
+          return testSlackSettings();
+        },
+        {
+          clientMode: remoteIntegrationPort() !== undefined,
+          settings: getSettings,
+          failure: "Failed to save/test Slack settings",
+          checkId,
+        },
+      ),
+    );
   }
 
-  private async onTestSlackSettings(): Promise<void> {
-    try {
-      this.send({
-        type: "slackStatus",
-        status: await testSlackSettings(),
-        settings: getSettings(),
-      });
-    } catch (err) {
-      this.send({
-        type: "error",
-        message: `Failed to test Slack settings: ${errorText(err)}`,
-      });
-    }
+  private async onTestSlackSettings(
+    checkId: number | undefined,
+  ): Promise<void> {
+    this.send(
+      await settingsStatusReply("slack", testSlackSettings, {
+        clientMode: remoteIntegrationPort() !== undefined,
+        settings: getSettings,
+        failure: "Failed to test Slack settings",
+        checkId,
+      }),
+    );
   }
 
   private async onUpdateBraveSettings(
@@ -4195,31 +4200,38 @@ export class Connection implements Viewer {
 
   private async onSaveAndTestGithubSettings(
     patch: GithubSettingsPatch,
+    checkId: number | undefined,
   ): Promise<void> {
-    try {
-      // Saving settles the package proxy first, so the status line reports its
-      // real state.
-      await saveSettings({ github: patch });
-      const status = await testGithubSettings();
-      this.send({ type: "githubStatus", status, settings: getSettings() });
-    } catch (err) {
-      this.send({
-        type: "error",
-        message: `Failed to save/test GitHub settings: ${errorText(err)}`,
-      });
-    }
+    this.send(
+      await settingsStatusReply(
+        "github",
+        async () => {
+          // Saving settles the package proxy first, so the status line
+          // reports its real state.
+          await saveSettings({ github: patch });
+          return testGithubSettings();
+        },
+        {
+          clientMode: githubGatewayCoverage() !== null,
+          settings: getSettings,
+          failure: "Failed to save/test GitHub settings",
+          checkId,
+        },
+      ),
+    );
   }
 
-  private async onTestGithubSettings(): Promise<void> {
-    try {
-      const status = await testGithubSettings();
-      this.send({ type: "githubStatus", status, settings: getSettings() });
-    } catch (err) {
-      this.send({
-        type: "error",
-        message: `Failed to test GitHub settings: ${errorText(err)}`,
-      });
-    }
+  private async onTestGithubSettings(
+    checkId: number | undefined,
+  ): Promise<void> {
+    this.send(
+      await settingsStatusReply("github", () => testGithubSettings(), {
+        clientMode: githubGatewayCoverage() !== null,
+        settings: getSettings,
+        failure: "Failed to test GitHub settings",
+        checkId,
+      }),
+    );
   }
 
   private async onUpdateForgejoSettings(

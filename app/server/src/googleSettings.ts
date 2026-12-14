@@ -14,7 +14,11 @@ import {
 } from "./config.ts";
 import { errorText } from "./errors.ts";
 import { createPrivateJsonFile } from "./privateJsonFile.ts";
-import { remoteIntegrationPort } from "./remoteIntegrations.ts";
+import {
+  GATEWAY_STATUS_UNAVAILABLE,
+  remoteGatewayStatusPort,
+  remoteIntegrationPort,
+} from "./remoteIntegrations.ts";
 
 const GOOGLE_SETTINGS_PATH = join(DATA_DIR, "settings", "google.json");
 const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -307,17 +311,29 @@ export async function handleGoogleOAuthCallback(
 export async function testGoogleSettings(): Promise<GoogleConnectionStatus> {
   // Client mode (Task-1575): the gateway holds the Google connection, so this
   // reads only `enabled`, calls no Google, and leaves a stored local token
-  // unread, unrefreshed and unwritten.
+  // unread, unrefreshed and unwritten. The gateway's status is read even
+  // while Google is off here (Task-1631).
   if (remoteIntegrationPort()) {
+    const statusPort = remoteGatewayStatusPort();
+    const gateway = statusPort
+      ? await statusPort.google()
+      : GATEWAY_STATUS_UNAVAILABLE;
     const checkedAt = Date.now();
-    return readPrivate().enabled
+    if (!readPrivate().enabled)
+      return { ok: false, checkedAt, message: "Google is disabled.", gateway };
+    return gateway.state === "connected"
       ? {
           ok: true,
           checkedAt,
-          message:
-            "Google tools are on. They run on your credential gateway; this machine does not check the Google connection.",
+          message: "Google is connected on your gateway.",
+          gateway,
         }
-      : { ok: false, checkedAt, message: "Google is disabled." };
+      : {
+          ok: false,
+          checkedAt,
+          message: "Google is not connected on your gateway.",
+          gateway,
+        };
   }
   const settings = readPrivate();
   const checkedAt = Date.now();

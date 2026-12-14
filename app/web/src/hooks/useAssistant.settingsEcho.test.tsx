@@ -9,6 +9,7 @@ import type {
   SkillToggles,
 } from "@assistant/shared";
 import { useAssistant } from "./useAssistant.ts";
+import { useGatewayCheck } from "./useGatewayCheck.ts";
 
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -252,4 +253,111 @@ it("stops re-asserting a write the server refused", async () => {
 
   expect(writes(socket).at(-1)?.patch).toEqual({ skills: { triage: "on" } });
   expect(latest!.state.settings.skills).toEqual({});
+});
+
+// --- Task-1631 plan v03 AC14: a gateway check whose reply the socket lost ---
+
+let gatewayHarness: ReturnType<typeof useAssistant> | null = null;
+
+/** A mounted client-mode GitHub section: the hook plus its section's check. */
+function GatewayHarness() {
+  const assistant = useAssistant({ isolated: true });
+  gatewayHarness = assistant;
+  useGatewayCheck(
+    true,
+    assistant.state.gatewayChecks.github,
+    assistant.state.connected,
+    () => assistant.actions.testGithubSettings({ gatewayCheck: true }),
+  );
+  return null;
+}
+
+function githubChecks(socket: EchoSocket) {
+  return socket.sent.flatMap((message) =>
+    message.type === "testGithubSettings" ? [message] : [],
+  );
+}
+
+async function replyGithub(
+  socket: EchoSocket,
+  checkId: number | undefined,
+  login: string,
+): Promise<void> {
+  await act(async () =>
+    socket.receive({
+      type: "githubStatus",
+      status: {
+        ok: true,
+        checkedAt: 1,
+        message: "No token on this machine.",
+        gatewayPat: { state: "connected", login },
+      },
+      settings: gatewayHarness!.state.settings,
+      ...(checkId !== undefined ? { checkId } : {}),
+    } as ServerMessage),
+  );
+}
+
+it("a disconnect retires a pending gateway check with its data; the mounted section checks again on reconnect and that reply settles", async () => {
+  act(() => root?.unmount());
+  EchoSocket.instances = [];
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    root = createRoot(document.createElement("div"));
+    await act(async () => {
+      root!.render(<GatewayHarness />);
+      await Promise.resolve();
+    });
+    const first = await connect();
+    // The section checked on open; the reply settles it.
+    const [opened] = githubChecks(first);
+    expect(opened?.checkId).toBe(1);
+    await replyGithub(first, opened!.checkId, "acme-dev");
+    expect(gatewayHarness!.state.gatewayChecks.github).toEqual({
+      status: "ready",
+      data: { state: "connected", login: "acme-dev" },
+    });
+
+    // "Check again", then the socket drops before the reply.
+    await act(async () =>
+      gatewayHarness!.actions.testGithubSettings({ gatewayCheck: true }),
+    );
+    expect(githubChecks(first).map((m) => m.checkId)).toEqual([1, 2]);
+    expect(gatewayHarness!.state.gatewayChecks.github.status).toBe(
+      "refreshing",
+    );
+    await act(async () => first.close());
+    expect(gatewayHarness!.state.gatewayChecks.github).toEqual({
+      status: "error",
+      error: "connection_lost",
+      data: { state: "connected", login: "acme-dev" },
+    });
+
+    // The reconnect: the section's one re-check goes on the new socket.
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+      await Promise.resolve();
+    });
+    const second = EchoSocket.instances[1]!;
+    await act(async () => second.open());
+    expect(githubChecks(second).map((m) => m.checkId)).toEqual([3]);
+    expect(gatewayHarness!.state.gatewayChecks.github).toEqual({
+      status: "refreshing",
+      data: { state: "connected", login: "acme-dev" },
+    });
+    // A reply to the lost check, were one to arrive, settles nothing.
+    await replyGithub(second, 2, "stale-login");
+    expect(gatewayHarness!.state.gatewayChecks.github.status).toBe(
+      "refreshing",
+    );
+    await replyGithub(second, 3, "acme-new");
+    expect(gatewayHarness!.state.gatewayChecks.github).toEqual({
+      status: "ready",
+      data: { state: "connected", login: "acme-new" },
+    });
+    expect(githubChecks(second)).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+    gatewayHarness = null;
+  }
 });

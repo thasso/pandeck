@@ -2066,7 +2066,7 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.13`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.14`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
@@ -2074,17 +2074,18 @@ path above.
   `compat.save` and compatible accounts, Task-1610, 1.10 read-only `jira.api`,
   Task-1399, 1.11 `keyed.api`, Task-1609, 1.12 `tempo.api`, Task-1608, 1.13 the
   gateway's `tools.changed`, `tools.list`'s `localToolsOff` and `github.api`'s
-  `tool`, Task-1551, and a peer of any 1.x connects). The edge and Pandeck's
-  link speak 1.13. The relay's git credential helper (`relay/gitCredential.ts`)
-  deliberately announces 1.12: it makes one `github.credential` request and
-  answers no gateway request, so announcing 1.13 would invite `tools.changed`
-  pushes it never serves. 1.12 has the PAT minor it needs. On the worker
-  protocol's framing: `client.hello`, `accounts.list` and the gateway's
-  `accounts.changed`, `leases.grant`, `leases.client` (the server's own
-  requests, one lease per account and client), `leases.bindSession`,
-  `leases.revoke` and `leases.reconcileWorker`, all on the calling client's
-  leases and its user's accounts only; `accounts.remove`; and the login API
-  below.
+  `tool`, Task-1551, 1.14 `integrations.status` for GitHub's personal access
+  token, Slack and Google, Task-1631 and Task-1464, and a peer of any 1.x
+  connects). The edge and Pandeck's link speak 1.14. The relay's git credential
+  helper (`relay/gitCredential.ts`) deliberately announces 1.12: it makes one
+  `github.credential` request and answers no gateway request, so announcing 1.13
+  would invite `tools.changed` pushes it never serves. 1.12 has the PAT minor it
+  needs. On the worker protocol's framing: `client.hello`, `accounts.list` and
+  the gateway's `accounts.changed`, `leases.grant`, `leases.client` (the
+  server's own requests, one lease per account and client),
+  `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
+  calling client's leases and its user's accounts only; `accounts.remove`; and
+  the login API below.
 - **OpenAI-compatible accounts** (1.9, Task-1610). `accounts.list` and
   `accounts.changed` carry the user's compatible accounts, with
   `needsLogin: false` and
@@ -4333,6 +4334,22 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   never land after a later clear. A status is never refused. Pandeck's Settings
   shows its own text for each code (`remoteIntegrations.ts`), `integration_busy`
   included.
+- **Gateway status for Settings** (`gateway-client/1.14`, Task-1631 and
+  Task-1464): `integrations.status` also takes `github`, `slack` and `google`;
+  `integrations.set` and `integrations.clear` stay Atlassian-only (any other
+  integration is `invalid_params`). `github` answers the user's personal access
+  token as `{pat: {configured: true, login, problem?}}` (`problem` one of
+  `rejected`, `other_user`, `identity_unproven`), `{pat: {configured: false}}`,
+  or `{pat: null}` where the gateway takes no personal access tokens; with
+  `check` the token is checked with GitHub. `slack` answers
+  `{connected: true, teamName?}` or `{connected: false, problem?}`, `google`
+  `{connected: true, email}` or `{connected: false, problem?}`. No answer
+  carries a token, its kind, when it was added or a scope. Pandeck's link asks
+  only a peer of 1.14 or later, decodes each answer strictly (a GitHub login, a
+  workspace name of at most 200 characters, an email of at most 254) and maps
+  any failure to a closed reason (`remoteIntegrations.ts` `gatewayCheckReason`),
+  never the gateway's text; an older edge answers Settings `outdated` without a
+  request.
 - **Tool calls** (`gateway-client/1.0`, additive, Task-1398), the client's
   second adapter over the same host: `tools.list {}` answers `{tools}`, each
   `{name, description, inputSchema, effect, actionKey}`;

@@ -230,6 +230,16 @@ import {
   refreshing,
   type LoadState,
 } from "../lib/loadState.ts";
+import {
+  CONNECTION_LOST,
+  idleGatewayStatus,
+  NO_GATEWAY_CHECKS,
+  settleGatewayCheck,
+  type GatewayCheckIds,
+  type GatewayCheckOptions,
+  type GatewayIntegration,
+  type GatewayStatusSlices,
+} from "../lib/gatewayStatus.ts";
 
 const defaultSettings: AppSettings = {
   projectsRoot: "~/projects",
@@ -356,6 +366,7 @@ const defaultSettings: AppSettings = {
     defaultOwner: "",
     packageProxyEnabled: true,
     gatewayCoverage: null,
+    credentialStore: "local",
   },
   forgejo: {
     enabled: false,
@@ -598,6 +609,14 @@ export interface UIState {
   context7Status: Context7ConnectionStatus | null;
   githubStatus: GithubConnectionStatus | null;
   forgejoStatus: ForgejoConnectionStatus | null;
+  /**
+   * Client mode (Task-1631, Task-1464): what Settings last learned about the
+   * gateway's GitHub personal access token and Slack and Google connections,
+   * one canonical load state each, in memory only (`lib/gatewayStatus.ts`).
+   */
+  gatewayChecks: GatewayStatusSlices;
+  /** The newest gateway check sent per integration; only its reply settles. */
+  gatewayCheckIds: GatewayCheckIds;
   taskList: TaskListResponse | null;
   /**
    * Last authoritative revision applied per topic and object id. Kept beside
@@ -1077,6 +1096,24 @@ const LIBRARY_STATE_FIELD = {
 } as const satisfies Record<LibraryTopic, keyof UIState>;
 const LIBRARY_TOPICS = Object.keys(LIBRARY_STATE_FIELD) as LibraryTopic[];
 
+/** A disconnect fails every pending gateway check, keeping its data. */
+function gatewayChecksAfterDisconnect(
+  slices: GatewayStatusSlices,
+): GatewayStatusSlices {
+  const retire = <T>(slice: LoadState<T>): LoadState<T> =>
+    isPending(slice) ? failFrom(slice, CONNECTION_LOST) : slice;
+  const next = {
+    github: retire(slices.github),
+    slack: retire(slices.slack),
+    google: retire(slices.google),
+  };
+  return next.github === slices.github &&
+    next.slack === slices.slack &&
+    next.google === slices.google
+    ? slices
+    : next;
+}
+
 const emptyInitial: UIState = {
   hydrated: false,
   hydrationSource: "empty",
@@ -1113,6 +1150,8 @@ const emptyInitial: UIState = {
   context7Status: null,
   githubStatus: null,
   forgejoStatus: null,
+  gatewayChecks: idleGatewayStatus(),
+  gatewayCheckIds: NO_GATEWAY_CHECKS,
   taskList: null,
   stateEventRevisions: {},
   initiatives: [],
@@ -2183,6 +2222,11 @@ type Action =
   | { kind: "libraryLoad"; library: LibraryTopic }
   /** A model refresh went out; the `models` echoing this id retires it. */
   | { kind: "modelsRefreshSent"; requestId: string }
+  | {
+      kind: "gatewayCheckSent";
+      integration: GatewayIntegration;
+      checkId: number;
+    }
   /**
    * A skill toggle write went out carrying this whole map. Records the BASE for
    * the next one; deliberately does NOT touch `settings`, so nothing renders as
@@ -6061,6 +6105,21 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
   if (action.kind === "modelsRefreshSent") {
     return { ...state, modelsRefreshRequestId: action.requestId };
   }
+  if (action.kind === "gatewayCheckSent") {
+    // Same query: a line already on screen stays and refreshes (R2).
+    const { integration, checkId } = action;
+    const checks = state.gatewayChecks;
+    return {
+      ...state,
+      gatewayChecks:
+        integration === "github"
+          ? { ...checks, github: beginLoad(checks.github) }
+          : integration === "slack"
+            ? { ...checks, slack: beginLoad(checks.slack) }
+            : { ...checks, google: beginLoad(checks.google) },
+      gatewayCheckIds: { ...state.gatewayCheckIds, [integration]: checkId },
+    };
+  }
   if (action.kind === "skillTogglesSent") {
     // `settings` is deliberately untouched: the checkbox keeps showing the last
     // echo. Only the base for the NEXT write moves, and it moves to the NEWEST
@@ -6376,6 +6435,11 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       modelsRefreshRequestId: action.connected
         ? state.modelsRefreshRequestId
         : null,
+      // A gateway check's reply is never coming either: keep what the line
+      // showed and let "Check again" (or the section's reconnect) ask anew.
+      gatewayChecks: action.connected
+        ? state.gatewayChecks
+        : gatewayChecksAfterDisconnect(state.gatewayChecks),
       reloading: connected ? null : state.reloading,
       // A move or list sent on the closed socket is never answered. The
       // pending control retires without claiming an outcome; the session row
@@ -6755,6 +6819,18 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
         settings: msg.settings,
         googleStatus: msg.status,
         error: null,
+        ...(msg.checkId !== undefined &&
+        msg.checkId === state.gatewayCheckIds.google
+          ? {
+              gatewayChecks: {
+                ...state.gatewayChecks,
+                google: settleGatewayCheck(
+                  state.gatewayChecks.google,
+                  msg.status.gateway,
+                ),
+              },
+            }
+          : {}),
       };
     case "slackStatus":
       return {
@@ -6762,6 +6838,18 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
         settings: msg.settings,
         slackStatus: msg.status,
         error: null,
+        ...(msg.checkId !== undefined &&
+        msg.checkId === state.gatewayCheckIds.slack
+          ? {
+              gatewayChecks: {
+                ...state.gatewayChecks,
+                slack: settleGatewayCheck(
+                  state.gatewayChecks.slack,
+                  msg.status.gateway,
+                ),
+              },
+            }
+          : {}),
       };
     case "braveStatus":
       return {
@@ -6783,6 +6871,18 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
         settings: msg.settings,
         githubStatus: msg.status,
         error: null,
+        ...(msg.checkId !== undefined &&
+        msg.checkId === state.gatewayCheckIds.github
+          ? {
+              gatewayChecks: {
+                ...state.gatewayChecks,
+                github: settleGatewayCheck(
+                  state.gatewayChecks.github,
+                  msg.status.gatewayPat,
+                ),
+              },
+            }
+          : {}),
       };
     case "forgejoStatus":
       return {
@@ -7217,7 +7317,51 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
             : {}),
         },
       };
-    case "error":
+    case "error": {
+      const integration = msg.integration;
+      // A correlated Settings failure belongs to its gateway slice, not the
+      // viewed chat. Consume even stale or uncorrelated integration errors so
+      // they cannot reset chat state through the generic error path.
+      if (integration !== undefined) {
+        const pending =
+          integration === "github"
+            ? isPending(state.gatewayChecks.github)
+            : integration === "slack"
+              ? isPending(state.gatewayChecks.slack)
+              : isPending(state.gatewayChecks.google);
+        if (
+          msg.checkId === undefined ||
+          msg.checkId !== state.gatewayCheckIds[integration] ||
+          !pending
+        )
+          return state;
+        if (integration === "github")
+          return {
+            ...state,
+            gatewayChecks: {
+              ...state.gatewayChecks,
+              github: failFrom(
+                state.gatewayChecks.github,
+                "gateway_unavailable",
+              ),
+            },
+          };
+        if (integration === "slack")
+          return {
+            ...state,
+            gatewayChecks: {
+              ...state.gatewayChecks,
+              slack: failFrom(state.gatewayChecks.slack, "gateway_unavailable"),
+            },
+          };
+        return {
+          ...state,
+          gatewayChecks: {
+            ...state.gatewayChecks,
+            google: failFrom(state.gatewayChecks.google, "gateway_unavailable"),
+          },
+        };
+      }
       // Collection reads belong to the replica/archive scheduler, not the chat.
       if (msg.target?.type === "session" && !msg.target.id) return state;
       // The Schedules collection's condition, held apart from the chat: no
@@ -7262,6 +7406,7 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
             : {}),
         },
       );
+    }
     case "approvalUpdate":
       if (msg.sessionId !== state.session?.sessionId) return state;
       return withChat(state, {
@@ -7703,11 +7848,17 @@ export interface AssistantActions {
   saveAndTestTempoSettings: (patch: TempoSettingsPatch) => void;
   testTempoSettings: () => void;
   updateGoogleSettings: (patch: GoogleSettingsPatch) => void;
-  saveAndTestGoogleSettings: (patch: GoogleSettingsPatch) => void;
-  testGoogleSettings: () => void;
+  saveAndTestGoogleSettings: (
+    patch: GoogleSettingsPatch,
+    options?: GatewayCheckOptions,
+  ) => void;
+  testGoogleSettings: (options?: GatewayCheckOptions) => void;
   updateSlackSettings: (patch: SlackSettingsPatch) => void;
-  saveAndTestSlackSettings: (patch: SlackSettingsPatch) => void;
-  testSlackSettings: () => void;
+  saveAndTestSlackSettings: (
+    patch: SlackSettingsPatch,
+    options?: GatewayCheckOptions,
+  ) => void;
+  testSlackSettings: (options?: GatewayCheckOptions) => void;
   updateBraveSettings: (patch: BraveSettingsPatch) => void;
   saveAndTestBraveSettings: (patch: BraveSettingsPatch) => void;
   testBraveSettings: () => void;
@@ -7715,8 +7866,11 @@ export interface AssistantActions {
   saveAndTestContext7Settings: (patch: Context7SettingsPatch) => void;
   testContext7Settings: () => void;
   updateGithubSettings: (patch: GithubSettingsPatch) => void;
-  saveAndTestGithubSettings: (patch: GithubSettingsPatch) => void;
-  testGithubSettings: () => void;
+  saveAndTestGithubSettings: (
+    patch: GithubSettingsPatch,
+    options?: GatewayCheckOptions,
+  ) => void;
+  testGithubSettings: (options?: GatewayCheckOptions) => void;
   updateForgejoSettings: (patch: ForgejoSettingsPatch) => void;
   saveAndTestForgejoSettings: (patch: ForgejoSettingsPatch) => void;
   testForgejoSettings: () => void;
@@ -8184,6 +8338,10 @@ export function useAssistant({
   // which run before the parent's effect — e.g. the Claude terminal subscribing
   // to raw terminal messages on first mount.
   const socketRef = useRef<AssistantSocket | null>(null);
+  /** Per integration, the last gateway check id handed out (Task-1631). */
+  const gatewayCheckCounters = useRef<GatewayCheckIds>({
+    ...NO_GATEWAY_CHECKS,
+  });
   if (!socketRef.current) {
     socketRef.current = new AssistantSocket(() => {
       // The address bar names the MAIN pane's session. Opening on it here would
@@ -9093,6 +9251,20 @@ export function useAssistant({
 
   const actions = useMemo<AssistantActions>(() => {
     const send = (msg: ClientMessage) => socketRef.current?.send(msg);
+    /**
+     * A client-mode Settings section's check (Task-1631): the next id for
+     * its integration, sent with the request; the slice starts loading or
+     * refreshing. Without the flag (server mode) nothing is tracked.
+     */
+    const gatewayCheck = (
+      integration: GatewayIntegration,
+      options: GatewayCheckOptions | undefined,
+    ): { checkId?: number } => {
+      if (!options?.gatewayCheck) return {};
+      const checkId = ++gatewayCheckCounters.current[integration];
+      dispatch({ kind: "gatewayCheckSent", integration, checkId });
+      return { checkId };
+    };
     // Reopening a retained view asks for the delta after its whole loaded range,
     // not a fresh tail that would discard older history.
     const retainTimelineForReopen = (sessionId: string) => {
@@ -9952,14 +10124,27 @@ export function useAssistant({
       testTempoSettings: () => send({ type: "testTempoSettings" }),
       updateGoogleSettings: (patch) =>
         send({ type: "updateGoogleSettings", patch }),
-      saveAndTestGoogleSettings: (patch) =>
-        send({ type: "saveAndTestGoogleSettings", patch }),
-      testGoogleSettings: () => send({ type: "testGoogleSettings" }),
+      saveAndTestGoogleSettings: (patch, options) =>
+        send({
+          type: "saveAndTestGoogleSettings",
+          patch,
+          ...gatewayCheck("google", options),
+        }),
+      testGoogleSettings: (options) =>
+        send({
+          type: "testGoogleSettings",
+          ...gatewayCheck("google", options),
+        }),
       updateSlackSettings: (patch) =>
         send({ type: "updateSlackSettings", patch }),
-      saveAndTestSlackSettings: (patch) =>
-        send({ type: "saveAndTestSlackSettings", patch }),
-      testSlackSettings: () => send({ type: "testSlackSettings" }),
+      saveAndTestSlackSettings: (patch, options) =>
+        send({
+          type: "saveAndTestSlackSettings",
+          patch,
+          ...gatewayCheck("slack", options),
+        }),
+      testSlackSettings: (options) =>
+        send({ type: "testSlackSettings", ...gatewayCheck("slack", options) }),
       updateBraveSettings: (patch) =>
         send({ type: "updateBraveSettings", patch }),
       saveAndTestBraveSettings: (patch) =>
@@ -9972,9 +10157,17 @@ export function useAssistant({
       testContext7Settings: () => send({ type: "testContext7Settings" }),
       updateGithubSettings: (patch) =>
         send({ type: "updateGithubSettings", patch }),
-      saveAndTestGithubSettings: (patch) =>
-        send({ type: "saveAndTestGithubSettings", patch }),
-      testGithubSettings: () => send({ type: "testGithubSettings" }),
+      saveAndTestGithubSettings: (patch, options) =>
+        send({
+          type: "saveAndTestGithubSettings",
+          patch,
+          ...gatewayCheck("github", options),
+        }),
+      testGithubSettings: (options) =>
+        send({
+          type: "testGithubSettings",
+          ...gatewayCheck("github", options),
+        }),
       updateForgejoSettings: (patch) =>
         send({ type: "updateForgejoSettings", patch }),
       saveAndTestForgejoSettings: (patch) =>

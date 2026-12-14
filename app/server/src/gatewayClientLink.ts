@@ -51,7 +51,15 @@
  * off). A Pandeck-hosted GitHub tool's `github.api` request names its tool,
  * and the link sends that name only to an edge whose handshake named 1.13 or
  * later, decided per send on the connection that carries it.
+ *
+ * Gateway client 1.14 (Task-1631, Task-1464): Settings → GitHub, Slack and
+ * Google read the gateway's personal access token and connections with
+ * `integrations.status`, sent only to an edge that named 1.14 or later.
  */
+import type {
+  GatewayCheckReason,
+  GatewayCheckUnavailable,
+} from "@assistant/shared";
 import {
   mirrorRemoteCredentialProfiles,
   type RemoteCredentialProfile,
@@ -66,6 +74,7 @@ import {
   COMPAT_FAILURES,
   GATEWAY_CLIENT_PROTOCOL,
   GITHUB_API_PAT_MINOR,
+  INTEGRATION_STATUS_MINOR,
   JIRA_API_MINOR,
   KEYED_API_MAX_REQUEST_BYTES,
   KEYED_API_MINOR,
@@ -82,7 +91,10 @@ import {
   decodeFileAnswer,
   decodeForgejoApiAnswer,
   decodeGithubApiAnswer,
+  decodeGithubPatStatusAnswer,
+  decodeGoogleStatusAnswer,
   decodeIntegrationStatus,
+  decodeSlackStatusAnswer,
   decodeLocalToolsOff,
   decodeLoginEvent,
   decodeApplyAnswer,
@@ -114,7 +126,9 @@ import {
   type GatewayLink,
 } from "./gatewayLink.ts";
 import {
+  gatewayCheckReason,
   IntegrationRefusal,
+  installRemoteGatewayStatusPort,
   installRemoteIntegrationPort,
   isIntegrationRefusalCode,
   atlassianStatusReceiver,
@@ -163,6 +177,38 @@ import {
 } from "./workerProtocol/connection.ts";
 import type { EngineGatewayAccess } from "./workerProtocol/engineMethods.ts";
 import { dialUnixSocket } from "./workerProtocol/unixSocketTransport.ts";
+
+/** A 1.14 status read: the decoded answer, an older edge, or a closed reason. */
+type GatewayStatusAnswer<A> =
+  | { ok: true; value: A }
+  | { ok: "outdated"; peerVersion: string | undefined }
+  | { ok: false; reason: GatewayCheckReason };
+
+/** A Slack or Google read that got no answer about the connection. */
+function gatewayConnectionFailure(
+  answer: Exclude<GatewayStatusAnswer<unknown>, { ok: true }>,
+): { state: "outdated" } | GatewayCheckUnavailable {
+  return answer.ok === "outdated"
+    ? { state: "outdated" }
+    : { state: "unavailable", reason: answer.reason };
+}
+
+/**
+ * A not-connected Slack or Google answer: a record the vault could not read
+ * is a reason, not a problem with the connection.
+ */
+function gatewayConnectionProblem(
+  problem:
+    "vault_locked" | "vault_unavailable" | "invalid" | "rejected" | undefined,
+):
+  | { state: "absent" }
+  | { state: "problem"; problem: "invalid" | "rejected" }
+  | GatewayCheckUnavailable {
+  if (problem === undefined) return { state: "absent" };
+  if (problem === "invalid" || problem === "rejected")
+    return { state: "problem", problem };
+  return { state: "unavailable", reason: problem };
+}
 
 const READY_TIMEOUT_MS = 10_000;
 /** The in-process Worker's id, as `gatewayLink.ts` names it. */
@@ -652,6 +698,46 @@ export function startGatewayClientLink(
     }
   };
   /**
+   * One 1.14 `integrations.status` read (Task-1631) for GitHub, Slack or
+   * Google, bounded like a tool read. An edge older than 1.14 is never
+   * asked (`outdated`). Every failure is a closed reason: the edge's
+   * refusal code mapped by {@link gatewayCheckReason}, and no connection, a
+   * timeout or a malformed answer `gateway_unavailable`; the edge's text is
+   * never kept.
+   */
+  const gatewayStatusRequest = async <A>(
+    integration: "github" | "slack" | "google",
+    check: boolean,
+    decode: (payload: Payload) => A,
+  ): Promise<GatewayStatusAnswer<A>> => {
+    if (!(await readyWithin(READY_TIMEOUT_MS)))
+      return { ok: false, reason: "gateway_unavailable" };
+    const opened = connection;
+    if (!opened) return { ok: false, reason: "gateway_unavailable" };
+    if (!gatewayClientSpeaks(opened.peerVersion, INTEGRATION_STATUS_MINOR))
+      return { ok: "outdated", peerVersion: opened.peerVersion };
+    const method = CLIENT_METHODS.integrationStatus;
+    try {
+      return await boundedToolRequest<GatewayStatusAnswer<A>>(
+        opened,
+        method,
+        encodeClientMessage({ integration, check }),
+        new AbortController().signal,
+        (payload) => ({ ok: true, value: decode(payload) }),
+        () => ({ ok: false, reason: "gateway_unavailable" }),
+      );
+    } catch (err) {
+      const cause = err instanceof UndecodableAnswer ? err.cause : err;
+      log(`${method} (${integration}): ${failure(cause)}`);
+      return {
+        ok: false,
+        reason: gatewayCheckReason(
+          err instanceof WorkerRequestError ? err.code : undefined,
+        ),
+      };
+    }
+  };
+  /**
    * One `github.api` call on the current connection. Its signal cancels it
    * and settles it at once; the edge's late answer retires the request
    * unread. It never throws: a failure is the edge's code, or
@@ -887,6 +973,57 @@ export function startGatewayClientLink(
       return decodeIntegrationStatus(
         await integrationRequest(CLIENT_METHODS.integrationStatus, { check }),
       );
+    },
+  });
+  const uninstallGatewayStatus = installRemoteGatewayStatusPort({
+    async githubPat(check) {
+      const answer = await gatewayStatusRequest(
+        "github",
+        check,
+        decodeGithubPatStatusAnswer,
+      );
+      if (answer.ok === "outdated")
+        return {
+          state: "outdated",
+          patRoute: gatewayClientSpeaks(
+            answer.peerVersion,
+            GITHUB_API_PAT_MINOR,
+          ),
+        };
+      if (answer.ok === false)
+        return { state: "unavailable", reason: answer.reason };
+      const { pat } = answer.value;
+      if (pat === null) return { state: "off" };
+      if (!pat.configured) return { state: "absent" };
+      return pat.problem === undefined
+        ? { state: "connected", login: pat.login }
+        : { state: "problem", problem: pat.problem, login: pat.login };
+    },
+    async slack() {
+      const answer = await gatewayStatusRequest(
+        "slack",
+        false,
+        decodeSlackStatusAnswer,
+      );
+      if (answer.ok !== true) return gatewayConnectionFailure(answer);
+      const slack = answer.value;
+      if (slack.connected)
+        return {
+          state: "connected",
+          ...(slack.teamName !== undefined ? { teamName: slack.teamName } : {}),
+        };
+      return gatewayConnectionProblem(slack.problem);
+    },
+    async google() {
+      const answer = await gatewayStatusRequest(
+        "google",
+        false,
+        decodeGoogleStatusAnswer,
+      );
+      if (answer.ok !== true) return gatewayConnectionFailure(answer);
+      const google = answer.value;
+      if (google.connected) return { state: "connected", email: google.email };
+      return gatewayConnectionProblem(google.problem);
     },
   });
   /**
@@ -1290,6 +1427,7 @@ export function startGatewayClientLink(
       uninstallLogins();
       uninstallCompat();
       uninstallIntegrations();
+      uninstallGatewayStatus();
       uninstallJira();
       uninstallKeyed();
       uninstallTempo();

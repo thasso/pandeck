@@ -1148,6 +1148,13 @@ export interface GithubSettings {
    * gateway included.
    */
   gatewayCoverage: GithubGatewayCoverage[] | null;
+  /**
+   * Where the agents' GitHub work gets its credential: this server's token, or
+   * the credential gateway (client mode, Task-1631), whose page takes its
+   * personal access token. The local token above stays for container pulls,
+   * package pulls and new repositories (`docs/github.md`).
+   */
+  credentialStore: "local" | "gateway";
 }
 
 /** One covered owner: every repository, or how many the installation selects. */
@@ -1173,7 +1180,70 @@ export interface GithubConnectionStatus {
   login?: string;
   /** OAuth scopes reported for the token, when known (classic PATs only). */
   scopes?: string[];
+  /** Client mode only (Task-1631): the gateway's personal access token. */
+  gatewayPat?: GithubGatewayPatStatus;
 }
+
+/**
+ * Why a client-mode Settings check could not learn the gateway's state
+ * (Task-1631): a closed reason Pandeck words itself, never the gateway's text.
+ */
+export type GatewayCheckReason =
+  | "vault_locked"
+  | "vault_unavailable"
+  | "unreachable"
+  | "busy"
+  | "not_served"
+  | "gateway_unavailable";
+
+/** A client-mode Settings check that got no answer about the credential. */
+export interface GatewayCheckUnavailable {
+  state: "unavailable";
+  reason: GatewayCheckReason;
+}
+
+/**
+ * What the gateway answered about its personal access token (Task-1631): never
+ * the token, its kind or when it was added. `off`: the gateway takes no
+ * personal access tokens. `outdated`: the gateway is older than
+ * `gateway-client/1.14`; `patRoute` says whether it still routes GitHub work
+ * through its token (1.7 or later), so the local token serves that work only
+ * when false.
+ */
+export type GithubGatewayPatView =
+  | { state: "connected"; login: string }
+  | { state: "absent" }
+  | {
+      state: "problem";
+      problem: "rejected" | "other_user" | "identity_unproven";
+      login: string;
+    }
+  | { state: "off" }
+  | { state: "outdated"; patRoute: boolean };
+
+export type GithubGatewayPatStatus =
+  GithubGatewayPatView | GatewayCheckUnavailable;
+
+/** Why a gateway's stored Slack or Google connection cannot be used. */
+export type GatewayConnectionProblem = "rejected" | "invalid";
+
+/** What the gateway answered about its Slack connection (Task-1464). */
+export type SlackGatewayView =
+  | { state: "connected"; teamName?: string }
+  | { state: "absent" }
+  | { state: "problem"; problem: GatewayConnectionProblem }
+  | { state: "outdated" };
+
+export type SlackGatewayStatus = SlackGatewayView | GatewayCheckUnavailable;
+
+/** What the gateway answered about its Google connection: never the scope. */
+export type GoogleGatewayView =
+  | { state: "connected"; email: string }
+  | { state: "absent" }
+  | { state: "problem"; problem: GatewayConnectionProblem }
+  | { state: "outdated" };
+
+export type GoogleGatewayStatus = GoogleGatewayView | GatewayCheckUnavailable;
 
 /**
  * Public, non-secret Forgejo integration configuration shown in settings.
@@ -1447,6 +1517,8 @@ export interface GoogleConnectionStatus {
   gmail?: { ok: boolean; message: string };
   drive?: { ok: boolean; message: string };
   meet?: { ok: boolean; message: string };
+  /** Client mode only (Task-1631): the gateway's Google connection. */
+  gateway?: GoogleGatewayStatus;
 }
 
 /** Minimal, secret-free Slack state needed by the end-user settings UI. */
@@ -1485,6 +1557,8 @@ export interface SlackConnectionStatus {
   ok: boolean;
   checkedAt: number;
   message: string;
+  /** Client mode only (Task-1464): the gateway's Slack connection. */
+  gateway?: SlackGatewayStatus;
 }
 
 export type ToolGroupId = "browser" | "browser-raw-mcp";
@@ -8530,15 +8604,23 @@ export type ClientMessage =
   /** Persist Google Workspace OAuth settings. Secret fields are stored server-side and not echoed. */
   | { type: "updateGoogleSettings"; patch: GoogleSettingsPatch }
   /** Persist Google Workspace OAuth settings, then test the saved credentials. */
-  | { type: "saveAndTestGoogleSettings"; patch: GoogleSettingsPatch }
+  | {
+      type: "saveAndTestGoogleSettings";
+      patch: GoogleSettingsPatch;
+      checkId?: number;
+    }
   /** Test saved Google Workspace credentials without exposing secret values. */
-  | { type: "testGoogleSettings" }
+  | { type: "testGoogleSettings"; checkId?: number }
   /** Persist Slack integration settings. Secret fields are stored server-side and not echoed. */
   | { type: "updateSlackSettings"; patch: SlackSettingsPatch }
   /** Persist Slack integration settings, then test the saved credentials. */
-  | { type: "saveAndTestSlackSettings"; patch: SlackSettingsPatch }
+  | {
+      type: "saveAndTestSlackSettings";
+      patch: SlackSettingsPatch;
+      checkId?: number;
+    }
   /** Test saved Slack credentials without exposing secret values. */
-  | { type: "testSlackSettings" }
+  | { type: "testSlackSettings"; checkId?: number }
   /** Persist web-search (Brave) settings. The API key is stored server-side and not echoed. */
   | { type: "updateBraveSettings"; patch: BraveSettingsPatch }
   /** Persist web-search (Brave) settings, then verify the API key. */
@@ -8554,9 +8636,13 @@ export type ClientMessage =
   /** Persist GitHub integration settings. The token is stored server-side and not echoed. */
   | { type: "updateGithubSettings"; patch: GithubSettingsPatch }
   /** Persist GitHub integration settings, then verify the token. */
-  | { type: "saveAndTestGithubSettings"; patch: GithubSettingsPatch }
+  | {
+      type: "saveAndTestGithubSettings";
+      patch: GithubSettingsPatch;
+      checkId?: number;
+    }
   /** Test the saved GitHub token without exposing secret values. */
-  | { type: "testGithubSettings" }
+  | { type: "testGithubSettings"; checkId?: number }
   /** Persist Forgejo integration settings. The token is stored server-side and not echoed. */
   | { type: "updateForgejoSettings"; patch: ForgejoSettingsPatch }
   /** Persist Forgejo integration settings, then verify the token. */
@@ -9145,11 +9231,15 @@ export type ServerMessage =
       type: "googleStatus";
       status: GoogleConnectionStatus;
       settings: AppSettings;
+      /** The request's `checkId`, echoed unchanged (Task-1631). */
+      checkId?: number;
     }
   | {
       type: "slackStatus";
       status: SlackConnectionStatus;
       settings: AppSettings;
+      /** The request's `checkId`, echoed unchanged (Task-1631). */
+      checkId?: number;
     }
   | {
       type: "braveStatus";
@@ -9165,6 +9255,8 @@ export type ServerMessage =
       type: "githubStatus";
       status: GithubConnectionStatus;
       settings: AppSettings;
+      /** The request's `checkId`, echoed unchanged (Task-1631). */
+      checkId?: number;
     }
   | {
       type: "forgejoStatus";
@@ -9614,6 +9706,9 @@ export type ServerMessage =
   | {
       type: "error";
       message: string;
+      /** Correlates a client-mode Settings gateway check that could not build its reply. */
+      integration?: "github" | "slack" | "google";
+      checkId?: number;
       requestId?: string;
       /** The object that failed, so the client can report it there. */
       target?: MessageTarget;

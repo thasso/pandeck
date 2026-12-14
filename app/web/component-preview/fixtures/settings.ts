@@ -154,6 +154,7 @@ export const settingsFixture: AppSettings = {
     defaultOwner: "example",
     packageProxyEnabled: true,
     gatewayCoverage: null,
+    credentialStore: "local",
   },
   forgejo: {
     enabled: true,

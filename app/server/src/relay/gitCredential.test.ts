@@ -370,7 +370,7 @@ test("an edge request racing in before the response is skipped unanswered; a 512
 test("the relay's constants are clientMethods.ts's, and its lines are its own", () => {
   // The helper answers no edge → client request, so it stays at 1.12: from
   // 1.13 (Task-1551) the edge would push `tools.changed` to it. 1.12 is the
-  // last minor before the current one and covers the methods it calls.
+  // last minor before `tools.changed` and covers the methods it calls.
   assert.equal(GIT_CREDENTIAL_CLIENT_VERSION, "gateway-client/1.12");
   assert.ok(GATEWAY_CLIENT_PROTOCOL.compatible(GIT_CREDENTIAL_CLIENT_VERSION));
   assert.ok(
@@ -379,7 +379,7 @@ test("the relay's constants are clientMethods.ts's, and its lines are its own", 
   assert.ok(
     !gatewayClientSpeaks(GIT_CREDENTIAL_CLIENT_VERSION, TOOLS_CHANGED_MINOR),
   );
-  assert.equal(GATEWAY_CLIENT_VERSION, "gateway-client/1.13");
+  assert.equal(GATEWAY_CLIENT_VERSION, "gateway-client/1.14");
   assert.equal(GIT_CREDENTIAL_METHOD, CLIENT_METHODS.gitCredential);
   for (const code of Object.keys(GIT_CREDENTIAL_FAILURES))
     assert.ok(Object.hasOwn(GIT_CREDENTIAL_LINES, code), code);

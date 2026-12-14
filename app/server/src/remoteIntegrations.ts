@@ -7,7 +7,18 @@
  * Settings only enables, tests and removes. This server keeps no token: only
  * the last status the gateway told, the site, email, which kind is stored and
  * how the gateway makes a new connection.
+ *
+ * From gateway client 1.14 (Task-1631, Task-1464) Settings → GitHub, Slack
+ * and Google read the gateway's personal access token, Slack and Google
+ * connection through the same port, on every check and never cached.
  */
+
+import type {
+  GatewayCheckReason,
+  GithubGatewayPatStatus,
+  GoogleGatewayStatus,
+  SlackGatewayStatus,
+} from "@assistant/shared";
 
 /** `integrations.set` and `integrations.status` answers, as the link decodes them. */
 export interface IntegrationStatus {
@@ -61,6 +72,31 @@ export class IntegrationRefusal extends Error {
   }
 }
 
+/**
+ * A refusal code from the gateway, or none (no connection, a timeout, a
+ * malformed answer), as the closed reason Settings words itself (Task-1631).
+ * Every other code is `gateway_unavailable`; the gateway's text is never
+ * kept.
+ */
+export function gatewayCheckReason(
+  code: string | undefined,
+): GatewayCheckReason {
+  switch (code) {
+    case "vault_locked":
+      return "vault_locked";
+    case "vault_unavailable":
+      return "vault_unavailable";
+    case "integration_unreachable":
+      return "unreachable";
+    case "integration_busy":
+      return "busy";
+    case "tools_unavailable":
+      return "not_served";
+    default:
+      return "gateway_unavailable";
+  }
+}
+
 /** The gateway's integration API, as the client link offers it. */
 export interface RemoteIntegrationPort {
   set(input: {
@@ -71,6 +107,42 @@ export interface RemoteIntegrationPort {
   clear(): Promise<void>;
   status(check: boolean): Promise<IntegrationStatus>;
 }
+
+/**
+ * The gateway's GitHub, Slack and Google status (gateway client 1.14,
+ * Task-1631, Task-1464), as the client link offers it. Every read is fresh
+ * and never throws: an older edge is `outdated`, every failure `unavailable`
+ * with its closed reason.
+ */
+export interface RemoteGatewayStatusPort {
+  /** The gateway's personal access token, with `check` tried at GitHub. */
+  githubPat(check: boolean): Promise<GithubGatewayPatStatus>;
+  slack(): Promise<SlackGatewayStatus>;
+  google(): Promise<GoogleGatewayStatus>;
+}
+
+let statusPort: RemoteGatewayStatusPort | undefined;
+
+/** Installs the client link's status port; answers its uninstall. */
+export function installRemoteGatewayStatusPort(
+  next: RemoteGatewayStatusPort,
+): () => void {
+  statusPort = next;
+  return () => {
+    if (statusPort === next) statusPort = undefined;
+  };
+}
+
+/** The installed status port, in client mode only. */
+export function remoteGatewayStatusPort(): RemoteGatewayStatusPort | undefined {
+  return statusPort;
+}
+
+/** The answer when client mode has no status port to ask. */
+export const GATEWAY_STATUS_UNAVAILABLE = {
+  state: "unavailable",
+  reason: "gateway_unavailable",
+} as const;
 
 /** What Settings shows of the gateway's Atlassian credential. */
 export interface AtlassianStatus {

@@ -1519,6 +1519,187 @@ test("T2a integrations.status with check: a failed check is an answer, not a ref
   }
 });
 
+// --- 1.14: integrations.status for GitHub, Slack and Google (Task-1631, Task-1464)
+
+const STATUS_TOKEN_SENTINEL = "FAKE-T1631-STATUS-TOKEN-SENTINEL";
+
+test("1.14 integrations.status github: the PAT's login and problem, never the token, its kind or when it was added", async () => {
+  const vault = stubVault();
+  const edge = await listenerWith(
+    vault,
+    fakeTools(() => Promise.resolve({ ok: true })),
+    undefined,
+    {
+      githubPersonalTokens: true,
+    },
+  );
+  const ops = edge.clients!.userOperations;
+  const checks: boolean[] = [];
+  let answer: unknown = { configured: false };
+  ops.githubPatStatus = (_userId, { check }) => {
+    checks.push(check);
+    return Promise.resolve(
+      answer as Awaited<ReturnType<typeof ops.githubPatStatus>>,
+    );
+  };
+  const connection = await dialClient(edge, await enroll(edge, "u1"));
+  const status = (check?: boolean) =>
+    integrationCall(connection, CLIENT_METHODS.integrationStatus, {
+      integration: "github",
+      ...(check !== undefined ? { check } : {}),
+    });
+  assert.deepEqual(await status(), { pat: { configured: false } });
+  answer = {
+    configured: true,
+    login: "acme-dev",
+    tokenKind: "classic",
+    addedAt: 1_900_000_000_000,
+    token: STATUS_TOKEN_SENTINEL,
+  };
+  const connected = await status();
+  assert.deepEqual(connected, { pat: { configured: true, login: "acme-dev" } });
+  // A check whose token GitHub refuses (`userOperationsGithubPat.test.ts`
+  // drives the loopback 401) is the problem, the login kept.
+  answer = { ...(answer as object), problem: "rejected" };
+  const rejected = await status(true);
+  assert.deepEqual(rejected, {
+    pat: { configured: true, login: "acme-dev", problem: "rejected" },
+  });
+  assert.deepEqual(checks, [false, false, true]);
+  for (const json of [connected, rejected].map((a) => JSON.stringify(a))) {
+    assert.ok(!json.includes(STATUS_TOKEN_SENTINEL));
+    assert.ok(!json.includes("tokenKind"));
+    assert.ok(!json.includes("addedAt"));
+    assert.ok(!json.includes("classic"));
+  }
+});
+
+test("1.14 integrations.status github: with the switch off the answer is pat null, with no vault read", async () => {
+  const vault = stubVault();
+  const edge = await listenerWith(
+    vault,
+    fakeTools(() => Promise.resolve({ ok: true })),
+  );
+  const connection = await dialClient(edge, await enroll(edge, "u1"));
+  assert.deepEqual(
+    await integrationCall(connection, CLIENT_METHODS.integrationStatus, {
+      integration: "github",
+      check: true,
+    }),
+    { pat: null },
+  );
+  assert.deepEqual(vault.calls, []);
+});
+
+test("1.14 integrations.status github: another refusal stays a refusal", async () => {
+  const vault = stubVault();
+  const edge = await listenerWith(
+    vault,
+    fakeTools(() => Promise.resolve({ ok: true })),
+    undefined,
+    {
+      githubPersonalTokens: true,
+    },
+  );
+  edge.clients!.userOperations.githubPatStatus = () =>
+    Promise.reject(new UserOperationRefusal("vault_locked"));
+  const connection = await dialClient(edge, await enroll(edge, "u1"));
+  const refused = await integrationCall(
+    connection,
+    CLIENT_METHODS.integrationStatus,
+    { integration: "github" },
+  ).then(
+    () => assert.fail("answered"),
+    (err: unknown) => failureOf(err),
+  );
+  assert.equal(refused.code, "vault_locked");
+});
+
+function slackTools(): EdgeTools {
+  const tools = fakeTools(() => Promise.resolve({ ok: true }));
+  tools.integrations.slack = {
+    ...tools.integrations.slack,
+    describe: (credential: string) => {
+      const { teamName } = JSON.parse(credential) as { teamName?: string };
+      return teamName !== undefined ? { teamName } : {};
+    },
+  } as EdgeTools["integrations"]["slack"];
+  return tools;
+}
+
+test("1.14 integrations.status slack: the workspace's name or not connected with why, never the token", async () => {
+  const vault = stubVault();
+  const edge = await listenerWith(vault, slackTools());
+  const connection = await dialClient(edge, await enroll(edge, "u1"));
+  const status = () =>
+    integrationCall(connection, CLIENT_METHODS.integrationStatus, {
+      integration: "slack",
+    });
+  assert.deepEqual(await status(), { connected: false });
+  vault.stored.set(
+    "u1",
+    JSON.stringify({ teamName: "Acme", token: STATUS_TOKEN_SENTINEL }),
+  );
+  const named = await status();
+  assert.deepEqual(named, { connected: true, teamName: "Acme" });
+  assert.ok(!JSON.stringify(named).includes(STATUS_TOKEN_SENTINEL));
+  vault.stored.set("u1", JSON.stringify({ token: STATUS_TOKEN_SENTINEL }));
+  assert.deepEqual(await status(), { connected: true });
+  vault.getAnswer = { ok: false, locked: true };
+  assert.deepEqual(await status(), {
+    connected: false,
+    problem: "vault_locked",
+  });
+});
+
+test("1.14 integrations.status slack without tools is refused tools_unavailable", async () => {
+  const edge = await listenerWith(stubVault(), undefined);
+  const connection = await dialClient(edge, await enroll(edge, "u1"));
+  const refused = await integrationCall(
+    connection,
+    CLIENT_METHODS.integrationStatus,
+    { integration: "slack" },
+  ).then(
+    () => assert.fail("answered"),
+    (err: unknown) => failureOf(err),
+  );
+  assert.equal(refused.code, "tools_unavailable");
+});
+
+test("1.14 integrations.status google: the account's email, never the scope or token", async () => {
+  const vault = stubVault();
+  const edge = await listenerWith(
+    vault,
+    fakeTools(() => Promise.resolve({ ok: true })),
+  );
+  const connection = await dialClient(edge, await enroll(edge, "u1"));
+  const status = () =>
+    integrationCall(connection, CLIENT_METHODS.integrationStatus, {
+      integration: "google",
+    });
+  assert.deepEqual(await status(), { connected: false });
+  vault.stored.set(
+    "u1",
+    JSON.stringify({
+      kind: "google-oauth",
+      email: "dev@example.test",
+      scope: "openid https://www.googleapis.com/auth/gmail.readonly",
+      accessToken: STATUS_TOKEN_SENTINEL,
+    }),
+  );
+  const connected = await status();
+  assert.deepEqual(connected, { connected: true, email: "dev@example.test" });
+  const json = JSON.stringify(connected);
+  assert.ok(!json.includes("scope"));
+  assert.ok(!json.includes("gmail"));
+  assert.ok(!json.includes(STATUS_TOKEN_SENTINEL));
+  vault.getAnswer = { ok: false, unavailable: true };
+  assert.deepEqual(await status(), {
+    connected: false,
+    problem: "vault_unavailable",
+  });
+});
+
 test("T2a beside: a second write while one runs answers integration_busy with its text; a cancelled set still frees the slot", async () => {
   const vault = stubVault();
   const { tools, settles } = heldChecks();
@@ -4799,7 +4980,7 @@ test("a gateway-client 1.6 peer still connects to a 1.13 edge and is served", as
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.13");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.14");
   assert.equal(fake.seen.length, 0);
 });
 
@@ -5632,7 +5813,7 @@ test("tool exposure: localToolsOff and tools.changed reach only a 1.13 connectio
     );
   for (const name of ["a113", "b113"])
     assert.ok(
-      lines.includes(`client ${ids.get(name)} speaks gateway-client/1.13`),
+      lines.includes(`client ${ids.get(name)} speaks gateway-client/1.14`),
     );
   assert.ok(!lines.some((line) => line.includes("tools.changed: failed")));
 });

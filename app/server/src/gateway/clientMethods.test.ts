@@ -50,6 +50,13 @@ import {
   decodePrepareAnswer,
   decodeToolApply,
   decodeToolPrepare,
+  decodeGithubPatStatusAnswer,
+  decodeGoogleStatusAnswer,
+  decodeIntegration,
+  decodeIntegrationSet,
+  decodeIntegrationStatusRequest,
+  decodeSlackStatusAnswer,
+  INTEGRATION_STATUS_MINOR,
 } from "./clientMethods.ts";
 import { MAX_COMPAT_MODELS } from "./compatEndpoint.ts";
 import { isCompatAllowed, routeFor } from "./upstreams.ts";
@@ -67,7 +74,7 @@ function invalidParams(run: () => unknown): void {
 
 describe("the version", () => {
   test("is 1.13; every 1.x peer is compatible, another major is not", () => {
-    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.13");
+    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.14");
     const { compatible } = GATEWAY_CLIENT_PROTOCOL;
     expect(compatible("gateway-client/1.0")).toBe(true);
     expect(compatible("gateway-client/1.1")).toBe(true);
@@ -83,6 +90,7 @@ describe("the version", () => {
     expect(compatible("gateway-client/1.11")).toBe(true);
     expect(compatible("gateway-client/1.12")).toBe(true);
     expect(compatible("gateway-client/1.13")).toBe(true);
+    expect(compatible("gateway-client/1.14")).toBe(true);
     expect(compatible("gateway-client/2.0")).toBe(false);
     expect(compatible("gateway-client/0.9")).toBe(false);
     expect(compatible("gateway-control/1.1")).toBe(false);
@@ -839,5 +847,125 @@ describe("OpenAI-compatible accounts (1.9, Task-1610)", () => {
     expect(
       isCompatAllowed(route("/v1/embeddings"), "POST", "/v1", "server"),
     ).toBe(false);
+  });
+});
+
+describe("integrations.status for GitHub, Slack and Google (1.14, Task-1631)", () => {
+  test("is spoken from 1.14, compared numerically", () => {
+    expect(INTEGRATION_STATUS_MINOR).toBe(14);
+    expect(
+      gatewayClientSpeaks("gateway-client/1.13", INTEGRATION_STATUS_MINOR),
+    ).toBe(false);
+    expect(
+      gatewayClientSpeaks("gateway-client/1.14", INTEGRATION_STATUS_MINOR),
+    ).toBe(true);
+    expect(
+      gatewayClientSpeaks(GATEWAY_CLIENT_VERSION, INTEGRATION_STATUS_MINOR),
+    ).toBe(true);
+  });
+
+  test("status takes the four integrations; set and clear stay Atlassian-only", () => {
+    for (const integration of ["atlassian", "github", "slack", "google"])
+      expect(
+        decodeIntegrationStatusRequest({ json: { integration, check: true } }),
+      ).toEqual({ integration, check: true });
+    expect(
+      decodeIntegrationStatusRequest({ json: { integration: "slack" } }),
+    ).toEqual({ integration: "slack", check: false });
+    for (const integration of ["forgejo", "tempo", "", 1, undefined])
+      invalidParams(() =>
+        decodeIntegrationStatusRequest({ json: { integration } }),
+      );
+    invalidParams(() =>
+      decodeIntegrationStatusRequest({
+        json: { integration: "github", check: "yes" },
+      }),
+    );
+    for (const integration of ["slack", "github", "google"]) {
+      invalidParams(() =>
+        decodeIntegrationSet({
+          json: { integration, site: "x", email: "y", token: "z" },
+        }),
+      );
+      invalidParams(() => decodeIntegration({ json: { integration } }));
+    }
+  });
+
+  test("a GitHub answer is the closed shape or malformed", () => {
+    expect(decodeGithubPatStatusAnswer({ json: { pat: null } })).toEqual({
+      pat: null,
+    });
+    expect(
+      decodeGithubPatStatusAnswer({ json: { pat: { configured: false } } }),
+    ).toEqual({ pat: { configured: false } });
+    expect(
+      decodeGithubPatStatusAnswer({
+        json: {
+          pat: {
+            configured: true,
+            login: "a".repeat(39),
+            problem: "other_user",
+            tokenKind: "classic",
+          },
+        },
+      }),
+    ).toEqual({
+      pat: { configured: true, login: "a".repeat(39), problem: "other_user" },
+    });
+    for (const json of [
+      {},
+      { pat: {} },
+      { pat: { configured: true } },
+      { pat: { configured: true, login: "a".repeat(40) } },
+      { pat: { configured: true, login: "a b" } },
+      { pat: { configured: true, login: "acme", problem: "vault_locked" } },
+      [],
+    ])
+      expect(() => decodeGithubPatStatusAnswer({ json })).toThrow(/malformed/);
+  });
+
+  test("a Slack answer: an empty name is none, a long one or unknown problem malformed", () => {
+    expect(
+      decodeSlackStatusAnswer({ json: { connected: true, teamName: "Acme" } }),
+    ).toEqual({ connected: true, teamName: "Acme" });
+    expect(
+      decodeSlackStatusAnswer({ json: { connected: true, teamName: "" } }),
+    ).toEqual({ connected: true });
+    expect(
+      decodeSlackStatusAnswer({
+        json: { connected: true, teamName: "a".repeat(200) },
+      }),
+    ).toEqual({ connected: true, teamName: "a".repeat(200) });
+    expect(
+      decodeSlackStatusAnswer({
+        json: { connected: false, problem: "vault_locked" },
+      }),
+    ).toEqual({ connected: false, problem: "vault_locked" });
+    for (const json of [
+      {},
+      { connected: true, teamName: "a".repeat(201) },
+      { connected: true, teamName: 1 },
+      { connected: false, problem: "other" },
+    ])
+      expect(() => decodeSlackStatusAnswer({ json })).toThrow(/malformed/);
+  });
+
+  test("a Google answer carries an email, never the scope", () => {
+    expect(
+      decodeGoogleStatusAnswer({
+        json: { connected: true, email: "a@b.test", scope: "openid" },
+      }),
+    ).toEqual({ connected: true, email: "a@b.test" });
+    expect(decodeGoogleStatusAnswer({ json: { connected: false } })).toEqual({
+      connected: false,
+    });
+    for (const json of [
+      { connected: true },
+      { connected: true, email: "" },
+      { connected: true, email: "a".repeat(255) },
+      { connected: false, problem: "nope" },
+      { connected: "yes" },
+    ])
+      expect(() => decodeGoogleStatusAnswer({ json })).toThrow(/malformed/);
   });
 });

@@ -396,25 +396,30 @@ compact rows without per-message summaries, an accepted client-mode exception
 documented in `docs/workers.md`. `GoogleSettings.credentialStore` is then
 `"gateway"` (otherwise `"local"`), and Settings → Google Workspace shows a
 client-mode panel: the "Use Google Workspace" toggle, usable without a local
-token, with no local sign-in, account, connection badge or status, and a line
-saying the connection shows on the gateway's page. Opening the panel runs no
-connection test. The connection test calls no Google API and uses no local
-token: it answers "Google is disabled." while off and, while on, "Google tools
-are on. They run on your credential gateway; this machine does not check the
-Google connection." The Drive and Gmail preview routes
-(`/api/google/drive/file/<id>/preview`, `/api/google/gmail/thread/<id>/preview`,
-`googlePreviewHttp.ts`) run through the gateway's Google connection as
-`google_drive_preview` and `google_gmail_thread_preview`, not as agent tools.
-They check connection, the Google toggle and the current tool listing before
-calling. A disconnected gateway answers HTTP 503; Google off or an older edge
-without previews answers 409; a failed or unreadable gateway answer is 502.
-Errors are JSON `{error}` objects. A missing preview tool says "This credential
-gateway does not offer Google previews." An unreachable link says "The
-credential gateway is unreachable; try again shortly." A link refusing tools
-says "The credential gateway runs no tools." An unreadable or non-object answer
-says "The gateway answered something this server can't show." Other edge
-failures use the bounded gateway failure text. Successful responses have the
-local preview shape, without the gateway's top-level `timeZone`.
+token, with no local sign-in, account or connection badge, and the gateway's
+Google connection (Task-1464). Opening the panel checks it once
+(`integrations.status` for `google`, `gateway-client/1.14`, no Google API call
+and no local token) and shows the connected account's email, that it is not
+connected, or why it cannot be used, pointing at "your gateway's page" in plain
+text; "Check again" repeats it. A failed check keeps the last answer beside its
+reason, a check whose reply the socket lost is re-run when the socket comes
+back, and only the newest check settles the line. The connection test answers
+"Google is disabled." while off and, while on, "Google is connected on your
+gateway." or "Google is not connected on your gateway." The Drive and Gmail
+preview routes (`/api/google/drive/file/<id>/preview`,
+`/api/google/gmail/thread/<id>/preview`, `googlePreviewHttp.ts`) run through the
+gateway's Google connection as `google_drive_preview` and
+`google_gmail_thread_preview`, not as agent tools. They check connection, the
+Google toggle and the current tool listing before calling. A disconnected
+gateway answers HTTP 503; Google off or an older edge without previews answers
+409; a failed or unreadable gateway answer is 502. Errors are JSON `{error}`
+objects. A missing preview tool says "This credential gateway does not offer
+Google previews." An unreachable link says "The credential gateway is
+unreachable; try again shortly." A link refusing tools says "The credential
+gateway runs no tools." An unreadable or non-object answer says "The gateway
+answered something this server can't show." Other edge failures use the bounded
+gateway failure text. Successful responses have the local preview shape, without
+the gateway's top-level `timeZone`.
 
 Client-mode attachment exception: a declared attachment size that would exceed
 the edge's remaining answer/call bounds is not fetched. Its preview says

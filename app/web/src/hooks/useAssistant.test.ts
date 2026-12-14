@@ -3391,3 +3391,240 @@ describe("archived session reads", () => {
     );
   });
 });
+
+describe("client-mode gateway checks (Task-1631)", () => {
+  const sent = (
+    state: UIState,
+    checkId: number,
+    integration: "github" | "slack" | "google" = "github",
+  ) =>
+    reduceAssistantState(state, {
+      kind: "gatewayCheckSent",
+      integration,
+      checkId,
+    });
+  const githubReply = (state: UIState, gatewayPat: unknown, checkId?: number) =>
+    apply(
+      {
+        type: "githubStatus",
+        status: {
+          ok: true,
+          checkedAt: 1,
+          message: "No token on this machine.",
+          ...(gatewayPat !== undefined ? { gatewayPat } : {}),
+        },
+        settings: state.settings,
+        ...(checkId !== undefined ? { checkId } : {}),
+      } as ServerMessage,
+      state,
+    );
+  const A = { state: "connected", login: "acme-dev" } as const;
+  const B = { state: "absent" } as const;
+
+  it("idle → loading → ready → refreshing → ready, on the canonical LoadState", () => {
+    let state = createInitialState();
+    expect(state.gatewayChecks.github).toEqual({ status: "idle" });
+    state = sent(state, 1);
+    expect(state.gatewayChecks.github).toEqual({ status: "loading" });
+    state = githubReply(state, A, 1);
+    expect(state.gatewayChecks.github).toEqual({ status: "ready", data: A });
+    state = sent(state, 2);
+    expect(state.gatewayChecks.github).toEqual({
+      status: "refreshing",
+      data: A,
+    });
+    state = githubReply(state, B, 2);
+    expect(state.gatewayChecks.github).toEqual({ status: "ready", data: B });
+  });
+
+  it("an unavailable reply, or one without the field, is an error with the data kept", () => {
+    let state = githubReply(sent(createInitialState(), 1), A, 1);
+    state = githubReply(
+      sent(state, 2),
+      { state: "unavailable", reason: "vault_locked" },
+      2,
+    );
+    expect(state.gatewayChecks.github).toEqual({
+      status: "error",
+      error: "vault_locked",
+      data: A,
+    });
+    state = githubReply(sent(state, 3), undefined, 3);
+    expect(state.gatewayChecks.github).toEqual({
+      status: "error",
+      error: "gateway_unavailable",
+      data: A,
+    });
+  });
+
+  it("a server-mode reply without a checkId never touches the slice", () => {
+    let state = githubReply(createInitialState(), undefined);
+    expect(state.gatewayChecks.github).toEqual({ status: "idle" });
+    // Nor does one arriving while a client-mode check is pending.
+    state = githubReply(sent(state, 1), A);
+    expect(state.gatewayChecks.github).toEqual({ status: "loading" });
+  });
+
+  it("only the newest check settles: an older reply, before or after, changes nothing", () => {
+    let state = githubReply(sent(createInitialState(), 1), A, 1);
+    state = sent(sent(state, 2), 3);
+    state = githubReply(state, B, 2);
+    expect(state.gatewayChecks.github).toEqual({
+      status: "refreshing",
+      data: A,
+    });
+    state = githubReply(state, B, 3);
+    expect(state.gatewayChecks.github).toEqual({ status: "ready", data: B });
+    const settled = state.gatewayChecks.github;
+    state = githubReply(state, A, 2);
+    expect(state.gatewayChecks.github).toBe(settled);
+  });
+
+  it("each integration has its own slice and ids", () => {
+    let state = sent(sent(createInitialState(), 1, "slack"), 1, "google");
+    state = apply(
+      {
+        type: "slackStatus",
+        status: {
+          ok: true,
+          checkedAt: 1,
+          message: "Slack is connected on your gateway.",
+          gateway: { state: "connected", teamName: "Acme" },
+        },
+        settings: state.settings,
+        checkId: 1,
+      } as ServerMessage,
+      state,
+    );
+    expect(state.gatewayChecks.slack).toEqual({
+      status: "ready",
+      data: { state: "connected", teamName: "Acme" },
+    });
+    expect(state.gatewayChecks.google).toEqual({ status: "loading" });
+    expect(state.gatewayChecks.github).toEqual({ status: "idle" });
+  });
+
+  it("Settings errors only settle a matching pending slice, never disturb chat state", () => {
+    for (const integration of ["github", "slack", "google"] as const) {
+      const A =
+        integration === "github"
+          ? ({ state: "connected", login: "acme-dev" } as const)
+          : integration === "slack"
+            ? ({ state: "connected", teamName: "Acme" } as const)
+            : ({ state: "connected", email: "dev@example.test" } as const);
+      let state = createInitialState();
+      state = {
+        ...state,
+        runState: "running",
+        liveStreams: [{} as UIState["liveStreams"][number]],
+        runProgress: {
+          marker: "progress",
+        } as unknown as UIState["runProgress"],
+        error: "existing chat error",
+        streaming: true,
+      };
+      state = sent(state, 1, integration);
+      if (integration === "github") state = githubReply(state, A, 1);
+      else
+        state = apply(
+          (integration === "slack"
+            ? {
+                type: "slackStatus",
+                status: {
+                  ok: true,
+                  checkedAt: 1,
+                  message: "Slack is connected on your gateway.",
+                  gateway: A,
+                },
+                settings: state.settings,
+                checkId: 1,
+              }
+            : {
+                type: "googleStatus",
+                status: {
+                  ok: true,
+                  checkedAt: 1,
+                  message: "Google is connected on your gateway.",
+                  gateway: A,
+                },
+                settings: state.settings,
+                checkId: 1,
+              }) as ServerMessage,
+          state,
+        );
+      state = sent(sent(state, 2, integration), 3, integration);
+      const chatBefore = {
+        runState: state.runState,
+        liveStreams: state.liveStreams,
+        runProgress: state.runProgress,
+        streaming: state.streaming,
+        error: state.error,
+      };
+      const stale = apply(
+        {
+          type: "error",
+          message: "settings unavailable",
+          integration,
+          checkId: 2,
+        },
+        state,
+      );
+      expect(stale).toBe(state);
+      const current = apply(
+        {
+          type: "error",
+          message: "settings unavailable",
+          integration,
+          checkId: 3,
+        },
+        stale,
+      );
+      expect(current.gatewayChecks[integration]).toMatchObject({
+        status: "error",
+        error: "gateway_unavailable",
+        data: A,
+      });
+      expect({
+        runState: current.runState,
+        liveStreams: current.liveStreams,
+        runProgress: current.runProgress,
+        streaming: current.streaming,
+        error: current.error,
+      }).toEqual(chatBefore);
+      expect(current.liveStreams).toBe(chatBefore.liveStreams);
+      expect(current.runProgress).toBe(chatBefore.runProgress);
+    }
+  });
+
+  it("an uncorrelated integration error is consumed without touching state", () => {
+    const state = sent(createInitialState(), 1, "slack");
+    expect(
+      apply(
+        {
+          type: "error",
+          message: "settings unavailable",
+          integration: "slack",
+        },
+        state,
+      ),
+    ).toBe(state);
+  });
+
+  it("a disconnect retires a pending check to connection_lost, keeping its data; settled slices stay", () => {
+    let state = { ...createInitialState(), connected: true };
+    state = githubReply(sent(state, 1), A, 1);
+    state = sent(state, 2);
+    state = sent(state, 1, "slack");
+    state = reduceAssistantState(state, { kind: "status", connected: false });
+    expect(state.gatewayChecks.github).toEqual({
+      status: "error",
+      error: "connection_lost",
+      data: A,
+    });
+    expect(state.gatewayChecks.slack).toEqual({
+      status: "error",
+      error: "connection_lost",
+    });
+    expect(state.gatewayChecks.google).toEqual({ status: "idle" });
+  });
+});

@@ -8,8 +8,20 @@ import {
   modelKey,
   type AppSettings,
   type CredentialProfileSummary,
+  type GithubGatewayPatView,
   type ModelOption,
 } from "@assistant/shared";
+import {
+  beginLoad,
+  failFrom,
+  idle,
+  ready,
+  type LoadState,
+} from "../lib/loadState.ts";
+import {
+  idleGatewayStatus,
+  type GatewayCheckOptions,
+} from "../lib/gatewayStatus.ts";
 import { mount } from "../test/mount.tsx";
 import {
   CredentialProfileCard,
@@ -735,9 +747,10 @@ describe("the login dialog in the accounts section", () => {
   );
 });
 
-describe("GitHub client-mode coverage sentence (Task-1449)", () => {
+describe("Settings → GitHub in client mode (Task-1449, Task-1631)", () => {
   const renderGithub = (
     gatewayCoverage: AppSettings["github"]["gatewayCoverage"],
+    gatewayPat: LoadState<GithubGatewayPatView> = idle(),
   ) =>
     renderToStaticMarkup(
       <SettingsPage
@@ -749,44 +762,214 @@ describe("GitHub client-mode coverage sentence (Task-1449)", () => {
           projects: [],
           settings: {
             ...settingsFixture,
-            github: { ...settingsFixture.github, gatewayCoverage },
+            github: {
+              ...settingsFixture.github,
+              gatewayCoverage,
+              credentialStore: gatewayCoverage === null ? "local" : "gateway",
+            },
+          },
+          gatewayChecks: { ...idleGatewayStatus(), github: gatewayPat },
+          onUpdate: () => {},
+        } as unknown as Parameters<typeof SettingsPage>[0])}
+      />,
+    )
+      .replaceAll("&#x27;", "'")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ");
+
+  const INTRO =
+    "Agent work on GitHub goes through your gateway: its GitHub sign-in for the repositories it covers, otherwise the personal access token kept on your gateway. Add, replace or remove both on your gateway's page. Exceptions are listed under On this machine.";
+  const HELP =
+    "Pandeck uses this token only for container image pulls, private package downloads in builds and GitHub repository work by the project tool; the rest goes through your gateway.";
+  const OLD_EDGE_HELP =
+    "because your gateway is too old to keep a personal access token, for pull-request work, ticket search and the GitHub write tools on repositories its sign-in does not cover";
+  const OLD_EDGE_COPY =
+    "Pandeck uses this token only for container image pulls, private package downloads in builds and GitHub repository work by the project tool, and, because your gateway is too old to keep a personal access token, for pull-request work, ticket search and the GitHub write tools on repositories its sign-in does not cover; the rest goes through your gateway.";
+
+  test("the intro, the coverage line, both cards, the optional local token and its help", () => {
+    const text = renderGithub([
+      { owner: "acme", repositories: "all" },
+      { owner: "beta", repositories: 2 },
+      { owner: "gamma", repositories: 1 },
+    ]);
+    expect(text).toContain(INTRO);
+    expect(text).toContain(
+      "Your gateway's GitHub sign-in covers all acme repositories, 2 selected beta repositories and 1 selected gamma repository.",
+    );
+    expect(text).toContain("On your gateway");
+    expect(text).toContain("On this machine");
+    expect(text).toContain("Personal access token on this machine (optional)");
+    expect(text).toContain(HELP);
+    expect(text).not.toContain(OLD_EDGE_HELP);
+    expect(text).toContain("Test this machine's token");
+    expect(text).not.toContain("Test saved token");
+    expect(text).not.toContain("DATA_DIR/settings/github.json");
+    // Nothing known yet: the loading row.
+    expect(text).toContain("Checking your gateway…");
+    expect(renderGithub([])).toContain(
+      "No repositories use your gateway's GitHub sign-in.",
+    );
+  });
+
+  test("each state of the gateway's token, the login in bold", () => {
+    for (const [view, line] of [
+      [
+        { state: "connected", login: "acme-dev" },
+        "Personal access token: works, owned by acme-dev .",
+      ],
+      [
+        { state: "absent" },
+        "No personal access token on your gateway. Add one on your gateway's page.",
+      ],
+      [
+        { state: "problem", problem: "rejected", login: "acme-dev" },
+        "GitHub no longer accepts the personal access token on your gateway (owned by acme-dev). Replace it on your gateway's page.",
+      ],
+      [
+        { state: "problem", problem: "other_user", login: "acme-dev" },
+        "The personal access token on your gateway belongs to another GitHub account (acme-dev) than your GitHub sign-in there. Replace or remove it on your gateway's page.",
+      ],
+      [
+        { state: "problem", problem: "identity_unproven", login: "acme-dev" },
+        "Your GitHub sign-in on the gateway must be connected again before its personal access token (acme-dev) can be used. Reconnect it on your gateway's page.",
+      ],
+      [{ state: "off" }, "Your gateway does not take personal access tokens."],
+      [
+        { state: "outdated", patRoute: true },
+        "Your gateway is too old to report its personal access token here. See your gateway's page.",
+      ],
+    ] as const) {
+      const text = renderGithub([], ready(view));
+      expect(text).toContain(line);
+      expect(text).not.toContain("Checking your gateway…");
+      expect(text).toContain(HELP);
+    }
+    const html = renderToStaticMarkup(
+      <SettingsPage
+        {...({
+          section: "github",
+          models: [],
+          accountModels: [],
+          credentialProfiles: [],
+          projects: [],
+          settings: {
+            ...settingsFixture,
+            github: {
+              ...settingsFixture.github,
+              gatewayCoverage: [],
+              credentialStore: "gateway",
+            },
+          },
+          gatewayChecks: {
+            ...idleGatewayStatus(),
+            github: ready({ state: "connected", login: "acme-dev" }),
           },
           onUpdate: () => {},
         } as unknown as Parameters<typeof SettingsPage>[0])}
       />,
     );
-
-  /**
-   * V7 (Task-1566, Task-1578, Task-1450): what the gateway's token and the
-   * local one serve. The gateway's token does that work only on an updated
-   * gateway, so the sentence names the local token as the fallback for an
-   * older one. The write tools follow the gateway's routing (Task-1450), so
-   * the local token always serves only container and package pulls.
-   */
-  const REST =
-    "the GitHub write tools, pull-request work on other repositories and unscoped ticket search use the personal access token stored on the gateway's page, or, on a gateway that has not been updated for it, the token below; the token below always serves container pulls and package pulls.".replaceAll(
-      "'",
-      "&#x27;",
-    );
-
-  test("covered owners: the gateway serves their PR work, their writes and every read tool; its personal access token the rest; the local token its own uses", () => {
-    const html = renderGithub([
-      { owner: "acme", repositories: "all" },
-      { owner: "beta", repositories: 2 },
-    ]);
-    expect(html).toContain(
-      `Pull requests, merges, CI watches, ref checks, ticket search and the GitHub write tools for all acme repositories and 2 selected beta repositories use the gateway&#x27;s GitHub connection, as do the GitHub read tools for any repository; ${REST}`,
-    );
+    expect(html).toContain("<strong>acme-dev</strong>");
+    expect(html).not.toContain("<a ");
   });
 
-  test("nothing covered keeps the not-connected sentence and names both tokens; server mode shows none", () => {
-    expect(renderGithub([])).toContain(
-      `GitHub is not connected at the gateway; ${REST}`,
+  test("an edge too old for the token route: the old-edge help, only then", () => {
+    const old = renderGithub([], ready({ state: "outdated", patRoute: false }));
+    expect(old).toContain(OLD_EDGE_COPY);
+    expect(old).toContain(OLD_EDGE_HELP);
+    expect(old).not.toContain(HELP);
+  });
+
+  test("a failed re-check keeps the login beside the reason; a re-check shows it refreshing", () => {
+    const known = ready({ state: "connected", login: "acme-dev" } as const);
+    const failed = renderGithub([], failFrom(beginLoad(known), "unreachable"));
+    expect(failed).toContain(
+      "Could not check your gateway: GitHub could not be reached.",
     );
+    expect(failed).toContain("owned by acme-dev");
+    const refreshing = renderGithub([], beginLoad(known));
+    expect(refreshing).toContain("owned by acme-dev");
+    expect(refreshing).toContain("Refreshing");
+    expect(refreshing).not.toContain("Could not check");
+  });
+
+  test("server mode is unchanged: the old description, no gateway card or status", () => {
     const server = renderGithub(null);
-    expect(server).not.toContain("gateway&#x27;s GitHub connection");
-    expect(server).not.toContain("GitHub is not connected at the gateway");
-    expect(server).not.toContain("stored on the gateway&#x27;s page");
+    expect(server).toContain("DATA_DIR/settings/github.json");
+    expect(server).toContain("Test saved token");
+    expect(server).not.toContain("On your gateway");
+    expect(server).not.toContain("Check again");
+    expect(server).not.toContain("gateway");
+    expect(server).not.toContain("on this machine (optional)");
+  });
+});
+
+describe("Settings → GitHub in client mode, mounted (Task-1631)", () => {
+  const props = (
+    onTestGithub: (options?: GatewayCheckOptions) => void,
+    onSaveAndTestGithub: (
+      patch: unknown,
+      options?: GatewayCheckOptions,
+    ) => void,
+    credentialStore: "local" | "gateway",
+  ) =>
+    ({
+      section: "github",
+      models: [],
+      accountModels: [],
+      credentialProfiles: [],
+      projects: [],
+      settings: {
+        ...settingsFixture,
+        github: {
+          ...settingsFixture.github,
+          gatewayCoverage: credentialStore === "gateway" ? [] : null,
+          credentialStore,
+        },
+      },
+      gatewayChecks: idleGatewayStatus(),
+      onUpdate: () => {},
+      onTestGithub,
+      onSaveAndTestGithub,
+    }) as unknown as Parameters<typeof SettingsPage>[0];
+
+  const buttonNamed = (container: HTMLElement, label: string) =>
+    [...container.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === label,
+    )!;
+
+  it("client mode: checks the gateway once on open; its local tests carry the check", async () => {
+    const onTest = vi.fn();
+    const onSaveAndTest = vi.fn();
+    const view = mount(
+      <SettingsPage {...props(onTest, onSaveAndTest, "gateway")} />,
+    );
+    expect(onTest.mock.calls).toEqual([[{ gatewayCheck: true }]]);
+    await act(async () =>
+      buttonNamed(view.container, "Test this machine's token").click(),
+    );
+    await act(async () => buttonNamed(view.container, "Save and test").click());
+    await act(async () => buttonNamed(view.container, "Check again").click());
+    expect(onTest.mock.calls).toEqual([
+      [{ gatewayCheck: true }],
+      [{ gatewayCheck: true }],
+      [{ gatewayCheck: true }],
+    ]);
+    expect(onSaveAndTest).toHaveBeenCalledTimes(1);
+    expect(onSaveAndTest.mock.calls[0]![1]).toEqual({ gatewayCheck: true });
+  });
+
+  it("server mode: the tests carry no check", async () => {
+    const onTest = vi.fn();
+    const onSaveAndTest = vi.fn();
+    const view = mount(
+      <SettingsPage {...props(onTest, onSaveAndTest, "local")} />,
+    );
+    await act(async () =>
+      buttonNamed(view.container, "Test saved token").click(),
+    );
+    await act(async () => buttonNamed(view.container, "Save and test").click());
+    for (const call of [...onTest.mock.calls, ...onSaveAndTest.mock.calls])
+      expect(call).not.toContainEqual({ gatewayCheck: true });
   });
 });
 

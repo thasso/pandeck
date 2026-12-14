@@ -73,10 +73,15 @@ configured with `slack.userTokens` (Task-1620), with the Slack user token
 `auth.test` before keeping it, never rotates it, and offers no sign-in beside
 it; it stays valid at Slack until the user revokes it there. `slack_file_read`
 is absent until Task-1441. Settings → Slack then shows a client-mode panel: the
-"Use Slack" toggle without a local sign-in or connection badge, and a line
-saying the connection shows on the gateway's page. Its connection test calls no
-Slack API: it answers "Slack is disabled." while off and, while on, that the
-tools run on the gateway and this machine does not check the connection. Old
+"Use Slack" toggle without a local sign-in or connection badge, and the
+gateway's Slack connection (Task-1464). Opening the panel, and each toggle,
+checks it (`integrations.status` for `slack`, `gateway-client/1.14`, no Slack
+API call) and shows the workspace's name, that it is not connected, or why it
+cannot be used, pointing at "your gateway's page" in plain text; only the newest
+check settles the line, a failed one keeps the last answer beside its reason,
+and one whose reply the socket lost is re-run when the socket comes back. The
+connection test answers "Slack is disabled." while off and, while on, "Slack is
+connected on your gateway." or "Slack is not connected on your gateway." Old
 local Slack tokens stay stored and unread by the agent tools. Socket Mode, the
 message-shortcut intake and the Slack Assistant conversation are off in client
 mode (see "App configuration").

@@ -118,6 +118,13 @@ const COLLAPSED_EPICS: FieldSpec = {
   kind: `at most ${INITIATIVE_LAYOUT_COLLAPSE_LIMIT} Task ids`,
 };
 const OBJECT: FieldSpec = { check: isPlainObject, kind: "an object" };
+/** A Settings gateway check's correlation id (Task-1631). */
+const CHECK_ID: FieldSpec = {
+  check: (value: unknown) =>
+    Number.isSafeInteger(value) && (value as number) >= 1,
+  kind: "a positive integer",
+};
+const GATEWAY_CHECK = { checkId: CHECK_ID };
 /** The grant keys one scope change names: a session's own list, bounded. */
 const GRANT_KEYS: FieldSpec = {
   check: (value: unknown) =>
@@ -1411,11 +1418,11 @@ const REGISTRY = defineRegistry({
   saveAndTestTempoSettings: fields({ patch: OBJECT }),
   testTempoSettings: NONE,
   updateGoogleSettings: fields({ patch: OBJECT }),
-  saveAndTestGoogleSettings: fields({ patch: OBJECT }),
-  testGoogleSettings: NONE,
+  saveAndTestGoogleSettings: fields({ patch: OBJECT }, GATEWAY_CHECK),
+  testGoogleSettings: fields({}, GATEWAY_CHECK),
   updateSlackSettings: fields({ patch: OBJECT }),
-  saveAndTestSlackSettings: fields({ patch: OBJECT }),
-  testSlackSettings: NONE,
+  saveAndTestSlackSettings: fields({ patch: OBJECT }, GATEWAY_CHECK),
+  testSlackSettings: fields({}, GATEWAY_CHECK),
   updateBraveSettings: fields({ patch: OBJECT }),
   saveAndTestBraveSettings: fields({ patch: OBJECT }),
   testBraveSettings: NONE,
@@ -1423,8 +1430,8 @@ const REGISTRY = defineRegistry({
   saveAndTestContext7Settings: fields({ patch: OBJECT }),
   testContext7Settings: NONE,
   updateGithubSettings: fields({ patch: OBJECT }),
-  saveAndTestGithubSettings: fields({ patch: OBJECT }),
-  testGithubSettings: NONE,
+  saveAndTestGithubSettings: fields({ patch: OBJECT }, GATEWAY_CHECK),
+  testGithubSettings: fields({}, GATEWAY_CHECK),
   updateForgejoSettings: fields({ patch: OBJECT }),
   saveAndTestForgejoSettings: fields({ patch: OBJECT }),
   testForgejoSettings: NONE,

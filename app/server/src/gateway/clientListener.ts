@@ -121,6 +121,7 @@ import {
   gatewayClientSpeaks,
   shownClientVersion,
   type ClientAccount,
+  type StatusIntegration,
 } from "./clientMethods.ts";
 import type { CompatFillOutcome } from "./compatAccounts.ts";
 import type { CompatUpstream } from "./compatUpstream.ts";
@@ -178,6 +179,7 @@ import {
   createUserOperations,
   PAGE_ENROLLMENT_LIMITS,
   UserOperationRefusal,
+  type GithubPatStatus,
   type UserAccountRecord,
   type UserOperations,
 } from "./userOperations.ts";
@@ -1014,6 +1016,55 @@ export async function startClientListener(
   };
 
   /**
+   * One integration's status for its user (1.14 adds GitHub, Slack and
+   * Google, Task-1631): only what Settings shows, never a token, the token's
+   * kind, when it was added or a scope. A gateway that takes no personal
+   * access tokens answers GitHub `{pat: null}`, not a refusal.
+   */
+  const integrationStatusOf = async (
+    integration: StatusIntegration,
+    userId: string,
+    check: boolean,
+  ): Promise<object> => {
+    switch (integration) {
+      case "atlassian":
+        return userOperations.atlassianStatus(userId, { check });
+      case "github": {
+        let status: GithubPatStatus;
+        try {
+          status = await userOperations.githubPatStatus(userId, { check });
+        } catch (err) {
+          if (
+            err instanceof UserOperationRefusal &&
+            err.code === "integration_not_configured"
+          )
+            return { pat: null };
+          throw err;
+        }
+        return {
+          pat: status.configured
+            ? {
+                configured: true,
+                login: status.login,
+                ...(status.problem !== undefined
+                  ? { problem: status.problem }
+                  : {}),
+              }
+            : { configured: false },
+        };
+      }
+      case "slack":
+        return userOperations.slackStatus(userId);
+      case "google": {
+        const status = await userOperations.googleStatus(userId);
+        return status.connected
+          ? { connected: true, email: status.email }
+          : status;
+      }
+    }
+  };
+
+  /**
    * At most 8 `git.credential` calls in flight per client (Task-1446 P-8),
    * each holding its slot until the vault answers or times out.
    */
@@ -1169,10 +1220,10 @@ export async function startClientListener(
       return encodeControlDone();
     },
     [CLIENT_METHODS.integrationStatus]: async (payload, client) => {
-      const { check } = decodeIntegrationStatusRequest(payload);
+      const { integration, check } = decodeIntegrationStatusRequest(payload);
       return encodeClientMessage(
         await integrationCall(() =>
-          userOperations.atlassianStatus(client.userId, { check }),
+          integrationStatusOf(integration, client.userId, check),
         ),
       );
     },
