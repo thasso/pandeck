@@ -329,7 +329,7 @@ test("a write while the gateway runs another for the user: integration_busy reac
       keyedApi: () => Promise.reject(new Error("unused")),
       tempoApi: () => Promise.reject(new Error("unused")),
       list: () => [],
-      mcpNames: () => [],
+      mcpList: () => [],
       clientOnlyNames: () => [],
       callForClient: () => Promise.reject(new Error("unused")),
       prepare: () => Promise.reject(new Error("unused")),

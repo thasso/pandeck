@@ -297,8 +297,9 @@ persona toolsets.
     owner. Payloads are compact JSON with null/empty keys dropped and
     conservative bounded limits; no render tables yet.
   - Client mode (Task-1449): `catalog.ts` swaps the four read groups for the
-    remote `gateway-github` group (gate `gatewayGithub`), whose eleven reads and
-    the edge's `github_download_file` file tool run on the gateway edge, and
+    remote `gateway-github` group (gate `gatewayGithub`), whose eleven reads,
+    `github_list_notifications` (the gateway's personal access token, Task-1615)
+    and the edge's `github_download_file` file tool run on the gateway edge, and
     `github-ci` keeps only the watch and `github_get_ref_checks`; both use
     `github.api` on a covered repository, ref checks resolving a non-SHA ref to
     its commit by `graphql.query` on every read.

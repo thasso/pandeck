@@ -19,6 +19,7 @@ import {
   GithubHttpError,
   githubPaginate,
   githubRequest,
+  type GithubRefChecksSummary,
   type GithubTokenConfig,
 } from "./githubClient.ts";
 import {
@@ -40,7 +41,7 @@ export interface GithubReadDeps {
 
 /** Why a read refused its input before sending anything. */
 export type GithubReadRefusalKind =
-  "query" | "repo" | "org" | "date" | "zone" | "search_type";
+  "query" | "repo" | "ref" | "org" | "date" | "zone" | "search_type";
 
 /**
  * Bad input, refused before any request: a fixed text that never holds a
@@ -788,5 +789,126 @@ export async function githubSearchCode(
       "GitHub REST code search indexes only the default branch and files under 384 KB, and is rate-limited to ~10 requests/minute.",
       "Only repositories the token can access are searched; results may be incomplete.",
     ],
+  };
+}
+
+/* ------------------------------ notifications ----------------------------- */
+
+export type GithubListNotificationsParams = {
+  all?: boolean;
+  participating?: boolean;
+  maxResults?: number;
+};
+
+/** Best-effort convert a notification subject API URL into a github.com web URL. */
+function subjectWebUrl(apiUrl: unknown, repoHtmlUrl: unknown): string | null {
+  if (typeof apiUrl !== "string" || typeof repoHtmlUrl !== "string")
+    return null;
+  const issueMatch = apiUrl.match(/\/(issues|pulls)\/(\d+)$/);
+  if (issueMatch) {
+    const kind = issueMatch[1] === "pulls" ? "pull" : "issues";
+    return `${repoHtmlUrl}/${kind}/${issueMatch[2]}`;
+  }
+  return null;
+}
+
+/**
+ * The authenticated user's notifications (Task-1551 B1): the local tool's
+ * request and compact rows, which the edge's `github_list_notifications`
+ * answers too, on the gateway's personal access token only.
+ */
+export async function githubListNotifications(
+  config: GithubTokenConfig,
+  params: GithubListNotificationsParams,
+  deps: Pick<GithubReadDeps, "signal">,
+) {
+  const maxResults = clamp(params.maxResults, 30, 1, 100);
+  const { items } = await githubPaginate<Record<string, any>>(
+    config,
+    "/notifications",
+    {
+      query: {
+        all: params.all === true,
+        participating: params.participating === true,
+      },
+      maxItems: maxResults,
+      ...signalOption(deps.signal),
+    },
+  );
+  const notifications = items.map((n) =>
+    dropNulls({
+      id: n.id ?? null,
+      unread: n.unread === true,
+      reason: n.reason ?? null,
+      updatedAt: n.updated_at ?? null,
+      repo: n.repository?.full_name ?? null,
+      repoUrl: n.repository?.html_url ?? null,
+      subjectType: n.subject?.type ?? null,
+      subjectTitle: n.subject?.title ?? null,
+      subjectUrl:
+        subjectWebUrl(n.subject?.url, n.repository?.html_url) ??
+        n.subject?.url ??
+        null,
+    }),
+  );
+  return { returned: notifications.length, maxResults, notifications };
+}
+
+/* -------------------------------- ref checks ------------------------------ */
+
+/** The ref a ref-checks read names, trimmed; refused when empty. */
+export function githubRefOf(ref: string): string {
+  const trimmed = ref.trim();
+  if (!trimmed)
+    throw new GithubReadRefusal(
+      "ref",
+      "ref must be a non-empty branch, tag, or commit SHA.",
+    );
+  return trimmed;
+}
+
+/**
+ * At most `chars` UTF-16 units of `text`, never ending inside a surrogate
+ * pair, or undefined when it is already that short.
+ */
+function cutAt(text: string, chars: number): string | undefined {
+  if (text.length <= chars) return undefined;
+  const code = text.charCodeAt(chars - 1);
+  const end = code >= 0xd800 && code <= 0xdbff ? chars - 1 : chars;
+  return text.slice(0, end);
+}
+
+/**
+ * A ref's checks as `github_get_ref_checks` answers them (Task-1551 B1):
+ * Pandeck's local tool and the edge's `/mcp` form build the same payload.
+ * `outputChars` caps each check run's `output` excerpt and marks a cut run
+ * `outputTruncated` (the edge's bound); absent, excerpts are whole.
+ */
+export function githubRefChecksPayload(
+  repo: string,
+  ref: string,
+  summary: GithubRefChecksSummary,
+  options: { outputChars?: number } = {},
+) {
+  const limit = options.outputChars;
+  return {
+    repo,
+    ref,
+    state: summary.state,
+    total: summary.total,
+    ...(summary.truncated ? { truncated: true } : {}),
+    url: summary.url,
+    checkRuns: summary.checkRuns.map((run) => {
+      const cut =
+        limit !== undefined && run.output !== null
+          ? cutAt(run.output, limit)
+          : undefined;
+      return dropNulls(
+        cut === undefined
+          ? run
+          : { ...run, output: cut, outputTruncated: true as const },
+      );
+    }),
+    statuses: summary.statuses.map((status) => dropNulls(status)),
   };
 }

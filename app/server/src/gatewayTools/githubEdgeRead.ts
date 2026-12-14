@@ -23,6 +23,7 @@ import {
   GITHUB_NOT_FOUND_TEXT,
   GITHUB_PAT_REJECTED_TEXT,
   GITHUB_REJECTED_TEXT,
+  githubPatRoute,
   githubRoute,
   type GithubRoute,
 } from "./github.ts";
@@ -67,12 +68,15 @@ function githubFailure(
   err: unknown,
   signal: AbortSignal,
   route?: GithubRoute,
+  statusTexts?: Readonly<Record<number, string>>,
 ): never {
   if (signal.aborted) throw err;
   if (err instanceof ToolError) throw err;
   if (err instanceof GithubReadRefusal) throw new ToolError(err.message);
   if (err instanceof GithubHttpError)
-    throw new ToolError(statusText(err.status, route));
+    throw new ToolError(
+      statusTexts?.[err.status] ?? statusText(err.status, route),
+    );
   if (err instanceof GithubOriginRefusal)
     throw new ToolError(err.kind === "redirect" ? REDIRECT_TEXT : ORIGIN_TEXT);
   if (err instanceof GithubGraphqlError) throw new ToolError(GRAPHQL_TEXT);
@@ -82,14 +86,20 @@ function githubFailure(
 /**
  * Runs one core read as the calling user: `check` first (input refusals,
  * D7), before any credential read and request; then the call's one route
- * (`repo` makes it repository-scoped, R1), then the read on its stateless
- * config; failures become fixed texts. A preflight's own failure answers
- * the user token's PR6 text.
+ * (`repo` makes it repository-scoped, R1; `patOnly` the personal access
+ * token's own route, `githubPatRoute`), then the read on its stateless
+ * config; failures become fixed texts, a status in `statusTexts` the read's
+ * own. A preflight's own failure answers the user token's PR6 text.
  */
 export async function runEdgeGithubRead<T>(
   ctx: GithubToolContext,
   read: (config: GithubTokenConfig, route: GithubRoute) => Promise<T>,
-  options: { check?: () => void; repo?: string } = {},
+  options: {
+    check?: () => void;
+    repo?: string;
+    patOnly?: true;
+    statusTexts?: Readonly<Record<number, string>>;
+  } = {},
 ): Promise<T> {
   let target: { owner: string; repo: string } | undefined;
   try {
@@ -100,13 +110,15 @@ export async function runEdgeGithubRead<T>(
   }
   let route: GithubRoute;
   try {
-    route = await githubRoute(ctx.github, ctx.signal, target);
+    route = options.patOnly
+      ? await githubPatRoute(ctx.github, ctx.signal)
+      : await githubRoute(ctx.github, ctx.signal, target);
   } catch (err) {
     githubFailure(err, ctx.signal);
   }
   try {
     return await read(route.config, route);
   } catch (err) {
-    githubFailure(err, ctx.signal, route);
+    githubFailure(err, ctx.signal, route, options.statusTexts);
   }
 }

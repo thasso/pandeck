@@ -96,6 +96,8 @@ test("the registry lists Jira's, Confluence's, Slack's, GitHub's and Google's re
       ["github_list_actions_runs", "read", "github:read"],
       ["github_get_actions_run", "read", "github:read"],
       ["github_get_actions_job_log", "read", "github:read"],
+      // Task-1551 B1: on the client link too; the /mcp-only ref checks not.
+      ["github_list_notifications", "read", "github:read"],
       ["github_download_file", "read", "github:read"],
       ["google_calendar_list_events", "read", "google:calendar_list_events"],
       ["google_drive_search_files", "read", "google:drive_search_files"],

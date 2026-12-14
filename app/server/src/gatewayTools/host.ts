@@ -47,7 +47,11 @@
  * so says `effects: "none"`. A `clientOnly` tool (Pandeck's card previews,
  * not an agent tool) is outside the policy: the client link always lists and
  * runs it, whatever `exposed` says, and `clientOnlyNames` keeps it off the
- * policy's catalog.
+ * policy's catalog. An `mcpOnly` tool (Task-1551 B1, the `/mcp` form of a
+ * tool Pandeck hosts itself) is the reverse: the client link neither lists
+ * it nor knows its name, whatever `exposed` says, so `call`,
+ * `callForClient`, `prepare` and `apply` answer "No such tool." before the
+ * policy, the phase rule and any credential read.
  */
 import { createHash } from "node:crypto";
 import {
@@ -205,7 +209,7 @@ export interface ToolHost {
   ): Promise<import("./jiraApi.ts").JiraApiAnswer>;
   /**
    * The gateway client's listing: every registered tool `exposed` offers,
-   * and every `clientOnly` one whatever it says.
+   * and every `clientOnly` one whatever it says; never an `mcpOnly` one.
    */
   list(exposed: (name: string) => boolean): ListedTool[];
   /**
@@ -433,6 +437,20 @@ function checkFileSpec(tool: ToolDescriptor): void {
     fail("mcp has project and uri");
 }
 
+/**
+ * Refuses at construction an `mcpOnly` tool the client link would otherwise
+ * need: one also `clientOnly`, file-capable or two-phase.
+ */
+function checkMcpOnly(tool: ToolDescriptor): void {
+  if (!tool.mcpOnly) return;
+  const fail = (why: string) => {
+    throw new Error(`mcp-only tool ${tool.name}: ${why}`);
+  };
+  if (tool.clientOnly) fail("an mcp-only tool is not client-only");
+  if (tool.file) fail("an mcp-only tool has no file");
+  if ("phases" in tool && tool.phases) fail("an mcp-only tool has no phases");
+}
+
 /** The deadline one call of `tool` runs under. */
 export function effectiveDeadlineMs(
   tool: Pick<ToolDescriptor, "deadlineMs">,
@@ -496,8 +514,19 @@ export function createToolHost(
   options: ToolHostOptions = {},
 ): ToolHost {
   const log = options.log ?? ((line: string) => console.log(`[tools] ${line}`));
-  for (const tool of tools) checkFileSpec(tool);
+  for (const tool of tools) {
+    checkFileSpec(tool);
+    checkMcpOnly(tool);
+  }
   const byName = new Map(tools.map((tool) => [tool.name, tool]));
+  /**
+   * The client link's lookup: an `mcpOnly` tool is unknown there, before
+   * the policy, the phase rule and any credential read.
+   */
+  const clientTool = (name: string): ToolDescriptor | undefined => {
+    const tool = byName.get(name);
+    return tool?.mcpOnly ? undefined : tool;
+  };
   const fileBudget = options.fileBudget ?? createFileBudget();
 
   /**
@@ -805,7 +834,7 @@ export function createToolHost(
 
   /** The two-phase tool named `name`, from the registry. */
   const twoPhaseTool = (name: string): TwoPhaseDescriptor | undefined => {
-    const tool = byName.get(name);
+    const tool = clientTool(name);
     return (tool?.integration === "atlassian" ||
       tool?.integration === "google") &&
       tool.phases
@@ -1008,7 +1037,7 @@ export function createToolHost(
     route: Route,
   ): Promise<Ran> => {
     const started = Date.now();
-    const tool = byName.get(name);
+    const tool = route === "client" ? clientTool(name) : byName.get(name);
     // On `/mcp` a file tool without `file.mcp` stays unknown (`run`).
     if (tool && (route === "client" || mcpVisible(tool)) && off(tool, caller)) {
       loggedOff(tool, "", caller, started);
@@ -1055,7 +1084,9 @@ export function createToolHost(
     tempoApi: createTempoApi(log),
     list: (exposed) =>
       tools
-        .filter((tool) => tool.clientOnly || exposed(tool.name))
+        .filter(
+          (tool) => !tool.mcpOnly && (tool.clientOnly || exposed(tool.name)),
+        )
         .map((tool) => ({
           name: tool.name,
           description: tool.description,
@@ -1098,7 +1129,7 @@ export function createToolHost(
     },
     call,
     async callForClient(name, args, caller) {
-      const tool = byName.get(name);
+      const tool = clientTool(name);
       // An off write is refused as off (`callOn`), before its phase rule.
       if (tool?.effect !== "write" || off(tool, caller))
         return call(name, args, caller);

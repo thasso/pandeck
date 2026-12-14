@@ -1145,6 +1145,8 @@ describe("client mode: the gateway's GitHub reads (Task-1449)", () => {
     "github_list_actions_runs",
     "github_get_actions_run",
     "github_get_actions_job_log",
+    // On the gateway's personal access token (Task-1551 B1, Task-1615).
+    "github_list_notifications",
   ];
   const LOCAL_READ_GROUPS = [
     "github-repositories",
@@ -1159,10 +1161,9 @@ describe("client mode: the gateway's GitHub reads (Task-1449)", () => {
     effect: "read",
     actionKey: name.startsWith("github_") ? "github:read" : "jira:read",
   });
-  /** The 11 plus what PR6 keeps off the gateway, each validly declared. */
+  /** The 12 plus what stays off the gateway, each validly declared. */
   const LISTING = [
     ...GITHUB_READS,
-    "github_list_notifications",
     "github_get_ref_checks",
     "github_watch_pull_request_checks",
   ].map(listed);
@@ -1236,7 +1237,6 @@ describe("client mode: the gateway's GitHub reads (Task-1449)", () => {
         "github_watch_pull_request_checks",
       ])
         assert.equal(names.filter((n) => n === name).length, 1, name);
-      assert.ok(!names.includes("github_list_notifications"), persona);
       // Plan keeps the reads.
       const plan = modeGatedActiveToolNames(
         "plan",

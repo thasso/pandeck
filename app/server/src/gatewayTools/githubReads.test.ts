@@ -122,16 +122,22 @@ const READ_NAMES = [
 ];
 
 describe("V2a: the registry", () => {
-  test("the edge serves the 11 reads, read-only under github:read, then only the download file tool, and not notifications, ref checks or the watch", () => {
+  test("the edge serves the 11 reads, read-only under github:read, then the notifications, the /mcp-only ref checks and the download file tool, and not the watch", () => {
     const all = EDGE_TOOLS.filter((tool) => tool.name.startsWith("github_"));
-    // Task-1566 M4: the one file tool follows the reads (githubDownload.test.ts).
+    // Task-1566 M4: the one file tool follows the reads (githubDownload.test.ts);
+    // Task-1551 B1: notifications and ref checks before it.
     assert.deepEqual(
       all.map((tool) => tool.name),
-      [...READ_NAMES, "github_download_file"],
+      [
+        ...READ_NAMES,
+        "github_list_notifications",
+        "github_get_ref_checks",
+        "github_download_file",
+      ],
     );
     const github = all.slice(0, READ_NAMES.length);
     assert.deepEqual(github, GITHUB_EDGE_READS);
-    for (const tool of github) {
+    for (const tool of all.slice(0, READ_NAMES.length + 2)) {
       assert.equal(tool.effect, "read", tool.name);
       assert.equal(tool.actionKey, "github:read", tool.name);
       assert.equal(tool.integration, "github", tool.name);
@@ -139,18 +145,19 @@ describe("V2a: the registry", () => {
       assert.equal(tool.file, undefined, tool.name);
     }
     const names = new Set(EDGE_TOOLS.map((tool) => tool.name));
-    for (const absent of [
+    assert.ok(!names.has("github_watch_pull_request_checks"));
+    const { host } = hostOf();
+    const mcp = host.mcpList(() => true).map((tool) => tool.name);
+    for (const name of [
+      ...READ_NAMES,
       "github_list_notifications",
       "github_get_ref_checks",
-      "github_watch_pull_request_checks",
     ])
-      assert.ok(!names.has(absent), absent);
-    const { host } = hostOf();
-    for (const name of READ_NAMES)
-      assert.ok(
-        host.mcpList(() => true).some((tool) => tool.name === name),
-        `${name} on /mcp`,
-      );
+      assert.ok(mcp.includes(name), `${name} on /mcp`);
+    // The client link: notifications, and never the /mcp-only ref checks.
+    const client = host.list(() => true).map((tool) => tool.name);
+    assert.ok(client.includes("github_list_notifications"));
+    assert.ok(!client.includes("github_get_ref_checks"));
   });
 
   test("schemas and descriptions are the local ones' objects, except where the edge differs", () => {

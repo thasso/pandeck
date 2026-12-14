@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import type { GithubApiConfig } from "../../githubClient.ts";
+import type { GithubApiConfig, GithubTokenConfig } from "../../githubClient.ts";
 import type { ToolCallContext } from "../../mcp/tool.ts";
 import { listSessionAttachments } from "../../sessionAttachments.ts";
 import { updateSettings } from "../../settings.ts";
@@ -92,8 +92,10 @@ describe("github_list_notifications", () => {
     params: Record<string, unknown> = {},
     headers: Record<string, string> = {},
   ) {
-    vi.mocked(getGithubToolConfig).mockReturnValue(config);
-    const fetchMock = vi.fn(async () => jsonResponse(body, headers));
+    vi.mocked(getGithubToolConfig).mockReturnValue(config as GithubTokenConfig);
+    const fetchMock = vi.fn(async (_input: string | URL | Request) =>
+      jsonResponse(body, headers),
+    );
     globalThis.fetch = fetchMock as unknown as typeof fetch;
     const result = await githubListNotificationsTool.execute(
       params as never,

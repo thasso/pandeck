@@ -111,6 +111,7 @@ test("the edge's tools offer the host's listing", () => {
       "github_list_actions_runs",
       "github_get_actions_run",
       "github_get_actions_job_log",
+      "github_list_notifications",
       "github_download_file",
       "google_calendar_list_events",
       "google_drive_search_files",
@@ -125,9 +126,10 @@ test("the edge's tools offer the host's listing", () => {
       "google_gmail_archive",
     ],
   );
+  // Every tool but the /mcp-only ones (Task-1551 B1).
   assert.deepEqual(
     listed.map((tool) => tool.name),
-    EDGE_TOOLS.map((tool) => tool.name),
+    EDGE_TOOLS.filter((tool) => !tool.mcpOnly).map((tool) => tool.name),
   );
   const jira = listed.find((tool) => tool.name === "jira_get_issue");
   assert.ok(jira);

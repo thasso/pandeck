@@ -27,7 +27,6 @@ import {
 } from "../../remoteGithub.ts";
 import {
   githubGraphql,
-  githubPaginate,
   githubRefChecks,
   githubRateLimit,
   type GithubApiConfig,
@@ -39,18 +38,20 @@ import {
   githubRefChecksVerdict,
 } from "../../gitHosting.ts";
 import {
-  clamp,
-  dropNulls,
   githubGetIssue,
   githubGetPullRequest,
+  githubListNotifications,
   githubListRepositories,
   GithubReadRefusal,
+  githubRefChecksPayload,
+  githubRefOf,
   githubRepoOf,
   githubSearchCode,
   githubSearchIssues,
   githubSearchRepositories,
   type GithubGetIssueParams,
   type GithubGetPullRequestParams,
+  type GithubListNotificationsParams,
   type GithubListRepositoriesParams,
   type GithubReadDeps,
   type GithubSearchCodeParams,
@@ -80,6 +81,7 @@ import {
   GITHUB_GET_ISSUE_DESCRIPTION,
   GITHUB_GET_PULL_REQUEST_DESCRIPTION,
   GITHUB_LIST_ACTIONS_RUNS_DESCRIPTION,
+  GITHUB_LIST_NOTIFICATIONS_DESCRIPTION,
   GITHUB_LIST_REPOSITORIES_DESCRIPTION,
   GITHUB_ORG_ACTIVITY_DESCRIPTION,
   GITHUB_SEARCH_CODE_DESCRIPTION,
@@ -91,6 +93,7 @@ import {
   githubGetIssueParamsSchema,
   githubGetPullRequestParamsSchema,
   githubListActionsRunsParamsSchema,
+  githubListNotificationsParamsSchema,
   githubListRepositoriesParamsSchema,
   githubOrgActivityParamsSchema,
   githubSearchCodeParamsSchema,
@@ -105,12 +108,6 @@ import {
 import { userTimeZone } from "../../userProfile.ts";
 import { stageSessionAttachment } from "../../sessionAttachments.ts";
 import { createPullRequestCheckWatchTool } from "../pullRequestCheckWatch.ts";
-
-type ListNotificationsParams = {
-  all?: boolean;
-  participating?: boolean;
-  maxResults?: number;
-};
 
 type SearchIssuesParams = GithubSearchIssuesParams;
 type GetIssueParams = GithubGetIssueParams;
@@ -195,68 +192,17 @@ async function answer<T>(
 }
 
 export const githubListNotificationsTool =
-  defineAgentTool<ListNotificationsParams>({
+  defineAgentTool<GithubListNotificationsParams>({
     name: "github_list_notifications",
     label: "GitHub: List Notifications",
-    description:
-      "List the authenticated user's GitHub notifications (review requests, mentions, assignments, subscribed threads). Read-only.",
-    parameters: {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        all: {
-          type: "boolean",
-          description:
-            "Include read notifications too. Defaults to false (unread only).",
-        },
-        participating: {
-          type: "boolean",
-          description:
-            "Only notifications the user directly participates in (mentions/review-requests/assignments). Defaults to false.",
-        },
-        maxResults: {
-          type: "number",
-          description:
-            "Maximum notifications to return. Defaults to 30, maximum 100.",
-        },
-      },
-    },
+    description: GITHUB_LIST_NOTIFICATIONS_DESCRIPTION,
+    parameters: githubListNotificationsParamsSchema,
     async execute(params, ctx) {
-      const config = getGithubToolConfig();
-      const maxResults = clamp(params.maxResults, 30, 1, 100);
-      const { items } = await githubPaginate<Record<string, any>>(
-        config,
-        "/notifications",
-        {
-          query: {
-            all: params.all === true,
-            participating: params.participating === true,
-          },
-          maxItems: maxResults,
-          ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-        },
+      const payload = await githubListNotifications(
+        getGithubToolConfig(),
+        params,
+        ctx.signal !== undefined ? { signal: ctx.signal } : {},
       );
-      const notifications = items.map((n) =>
-        dropNulls({
-          id: n.id ?? null,
-          unread: n.unread === true,
-          reason: n.reason ?? null,
-          updatedAt: n.updated_at ?? null,
-          repo: n.repository?.full_name ?? null,
-          repoUrl: n.repository?.html_url ?? null,
-          subjectType: n.subject?.type ?? null,
-          subjectTitle: n.subject?.title ?? null,
-          subjectUrl:
-            subjectWebUrl(n.subject?.url, n.repository?.html_url) ??
-            n.subject?.url ??
-            null,
-        }),
-      );
-      const payload = {
-        returned: notifications.length,
-        maxResults,
-        notifications,
-      };
       return {
         content: [{ type: "text", text: JSON.stringify(payload) }],
         details: payload,
@@ -310,18 +256,6 @@ export const githubOrgActivityTool = defineAgentTool<OrgActivityParams>({
       params,
     ),
 });
-
-/** Best-effort convert a notification subject API URL into a github.com web URL. */
-function subjectWebUrl(apiUrl: unknown, repoHtmlUrl: unknown): string | null {
-  if (typeof apiUrl !== "string" || typeof repoHtmlUrl !== "string")
-    return null;
-  const issueMatch = apiUrl.match(/\/(issues|pulls)\/(\d+)$/);
-  if (issueMatch) {
-    const kind = issueMatch[1] === "pulls" ? "pull" : "issues";
-    return `${repoHtmlUrl}/${kind}/${issueMatch[2]}`;
-  }
-  return null;
-}
 
 export const githubListRepositoriesTool =
   defineAgentTool<ListRepositoriesParams>({
@@ -484,9 +418,12 @@ export const githubGetRefChecksTool = defineAgentTool<GetRefChecksParams>({
   },
   async execute(params, ctx) {
     const { owner, repo } = resolveRepo(params.repo);
-    const ref = params.ref.trim();
-    if (!ref)
-      throw new Error("ref must be a non-empty branch, tag, or commit SHA.");
+    let ref: string;
+    try {
+      ref = githubRefOf(params.ref);
+    } catch (err) {
+      throw localRefusal(err, params);
+    }
     // A repository the gateway covers (client mode) is read through it, like
     // the watch, for the whole call, and any other in client mode through
     // the gateway's personal access token (1.7, Task-1566); otherwise on the
@@ -522,16 +459,8 @@ export const githubGetRefChecksTool = defineAgentTool<GetRefChecksParams>({
           ...(remaining !== undefined ? { rateLimitRemaining: remaining } : {}),
         };
       },
-      payload: (summary) => ({
-        repo: `${owner}/${repo}`,
-        ref,
-        state: summary.state,
-        total: summary.total,
-        ...(summary.truncated ? { truncated: true } : {}),
-        url: summary.url,
-        checkRuns: summary.checkRuns.map((r) => dropNulls(r)),
-        statuses: summary.statuses.map((s) => dropNulls(s)),
-      }),
+      payload: (summary) =>
+        githubRefChecksPayload(`${owner}/${repo}`, ref, summary),
     });
   },
 });

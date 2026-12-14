@@ -2519,11 +2519,14 @@ path above.
   server-only reads, without a local Google token (`googlePreviewHttp.ts`,
   `docs/settings.md`). In client mode `github-ci` keeps only
   `github_watch_pull_request_checks` and `github_get_ref_checks`, which run
-  here, on `github.api` for a covered repository ("GitHub API forwarding");
-  `github_list_notifications` is not offered (D3). `gateway-github` also holds
-  the file tool `github_download_file` (below); in server mode its local twin
-  sits in `github-code`. A private repository outside the GitHub App's selection
-  is reached by these tools only through the user's personal access token on the
+  here, on `github.api` for a covered repository ("GitHub API forwarding"), with
+  their wait and background modes. `github_list_notifications` is a gateway read
+  in `gateway-github`, run on the edge with the user's personal access token
+  there (Task-1551 B1, Task-1615; "Tools on the edge"); Pandeck's local Settings
+  token plays no part in client mode. `gateway-github` also holds the file tool
+  `github_download_file` (below); in server mode its local twin sits in
+  `github-code`. A private repository outside the GitHub App's selection is
+  reached by these tools only through the user's personal access token on the
   gateway ("Tools on the edge", Task-1566); git for it goes through the edge's
   git route with that token (Task-1567, "Git route: credential"). A connect, a
   lost connection and a product's toggle reach live sessions as
@@ -3411,8 +3414,10 @@ tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
 `github_download_file` (Task-1566) and `google_drive_download` (Task-1576,
 below), four Slack read tools: `slack_search`, `slack_conversation_read`,
 `slack_thread_read` and `slack_unread` (Task-1454), eleven GitHub read tools
-(Task-1449, below), five Google read tools (Task-1574, below), and three write
-tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
+(Task-1449, below), `github_list_notifications` on the user's personal access
+token and the `/mcp`-only `github_get_ref_checks` snapshot (Task-1551 B1,
+below), five Google read tools (Task-1574, below), and three write tools:
+`jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
 `google_gmail_archive` (Task-1576, below).
 
 - **Host** (`gatewayTools/`, loaded only by the edge's composition
@@ -3458,7 +3463,15 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   applies only at the root. Its types (`descriptor.ts`) keep these branches
   mutually exclusive; an unknown keyword is refused only in a literal checked
   with `satisfies ObjectSchema`. A refusal names the property by its schema path
-  (`items[0].labels`), never a value or a key the caller sent.
+  (`items[0].labels`), never a value or a key the caller sent. Two descriptor
+  markers pick a channel: `clientOnly` (the card previews below) runs only on
+  the client link; `mcpOnly` (Task-1551 B1, today only `github_get_ref_checks`)
+  only on `/mcp`, for the `/mcp` form of a tool Pandeck hosts itself. The client
+  link neither lists an `mcpOnly` tool nor knows its name, whatever the user's
+  policy says: `tools.call`, `tools.callForClient`, `tools.prepare` and
+  `tools.apply` answer `unknown_tool` "No such tool." before any credential
+  read, logged as `tool (unknown)`. The host refuses at construction an
+  `mcpOnly` tool that is also `clientOnly`, has a `file` or has phases.
 - **Jira search and lookup** (Task-1439). `jira_search_issues` and `jira_lookup`
   run the same read path as the local tools (`jiraSearch.ts`, `jiraLookup.ts`,
   `jiraSprintLookup.ts`, `jiraFields.ts`, `jiraRead.ts` beside `tools/jira/`,
@@ -3702,8 +3715,9 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   and the rest each have one), never GitHub's status line, body or URL. Result
   limits: 450,000 characters for `github_get_content` and
   `github_get_pull_request`, 250,000 for `github_get_issue` and the job log,
-  150,000 for the lists, org activity and a run, 60,000 for the searches. Not on
-  the edge: notifications, ref checks and the checks watch.
+  150,000 for the lists, org activity and a run, 60,000 for the searches. The
+  checks watch is not on the edge; notifications and a ref-check snapshot are
+  (below).
 
   **Which credential** (Task-1566, `gatewayTools/github.ts` `githubRoute`). A
   GitHub tool gets `ctx.github`, never `ctx.credential`: reads of the user's
@@ -3751,6 +3765,43 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   (`none` also when the preflight itself fails). The switch reaches `tools.*`
   and `/mcp` as the caller's optional `githubPat` read: without it (the switch
   off) no `github-pat` record is read and the reads run exactly as above.
+
+  **`github_list_notifications`** (Task-1551 B1, Task-1615,
+  `gatewayTools/githubNotifications.ts`). On both channels, with the local
+  tool's schema, mapping and payload (`githubListNotifications` in
+  `githubRead.ts`); its description adds that it uses the personal access token
+  on the gateway page. GitHub lets no GitHub App token read notifications, so
+  the call goes by the token only (`githubPatRoute`), never by the user token
+  and never with a preflight. In order: U locked, unavailable or undecodable
+  answers its own text; the switch off answers T-N1 "Notifications need a
+  personal access token on the gateway, and this gateway does not accept
+  personal access tokens."; no token stored answers T-N2 "Notifications need a
+  classic personal access token with the notifications scope; add one on the
+  gateway's page (GitHub does not let the GitHub App read notifications)."; the
+  token's record locked or unavailable answers T4; U rejected answers T3; U ok
+  without `githubUserId` answers the vault's unavailable text, U ok with another
+  id T2; otherwise (U ok with the same id, or U absent) the read goes by the
+  token, logged `pat`. Every refusal sends no GitHub request. A 401 answers T1,
+  a 403 T-N3 "GitHub refused to list notifications with the gateway's personal
+  access token: it needs a classic token with the notifications scope
+  (fine-grained tokens cannot read notifications), or the rate limit is spent.";
+  other statuses as above. Result limit 250,000 characters (100 long,
+  escape-heavy rows measure under 200,000).
+
+  **`github_get_ref_checks` on `/mcp`** (Task-1551 B1,
+  `gatewayTools/githubRefChecks.ts`). Pandeck hosts the tool of this name
+  itself, with wait and background modes, on `github.api`; the edge's form is
+  `mcpOnly` (see "Host" above), so `/mcp` lists and runs it and the client link
+  never does. Schema `{repo, ref}` only: one current snapshot, never a wait.
+  Repository-scoped (preflight as above); an empty or blank `ref` is refused
+  before any credential read. The payload is Pandeck's (`githubRefChecksPayload`
+  in `githubRead.ts`, the same text for answers under the cap) except that each
+  check run's `output` excerpt is cut at 1,000 characters, never inside a
+  surrogate pair, and that run gains `outputTruncated: true`; the full text
+  stays on GitHub (`url`) and in Pandeck's tool. Result limit 1,000,000
+  characters: 100 runs at the cap and 100 statuses, escape-heavy with long names
+  and URLs, measure 907,383. A run set whose other strings alone exceed it
+  answers the host's too-large text.
 
   **`github_download_file`** (Task-1566, `gatewayTools/githubDownload.ts`, core
   `githubDownload.ts`, shared with the server-mode twin) is the GitHub file
@@ -3998,10 +4049,12 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   (155 s with `confluence_download_attachment`'s 150 s): then the call is
   aborted, the response ends 504 with fixed text and the SDK instances close. A
   tool failure is an `isError` result with the fixed text; a client that goes
-  away aborts its call. `tools/list` names only the tools the token's user
-  exposes on `/mcp`, and a `tools/call` of another answers the `isError` text
-  "This tool is turned off for /mcp on the gateway page." before its arguments
-  and any credential read (Task-1551, "Tool exposure policy" below).
+  away aborts its call. `tools/list` names every edge tool `/mcp` admits (not
+  `clientOnly`, a file tool only with its `/mcp` form; the `mcpOnly` tools
+  included) that the token's user exposes on `/mcp`, and a `tools/call` of
+  another answers the `isError` text "This tool is turned off for /mcp on the
+  gateway page." before its arguments and any credential read (Task-1551, "Tool
+  exposure policy" below).
 - **Tool exposure policy** (Task-1551, `gateway/toolExposure.ts`). Each user
   chooses per tool and channel, Pandeck (the client link's `tools.*` and
   `github.api`'s `tool`) and `/mcp`, whether a gateway tool is exposed, on the
@@ -4013,30 +4066,33 @@ tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   for every read, and for a write only when `/mcp` ran it before the policy
   (`jira_mutate_issue`, `confluence_mutate_page`, `google_gmail_archive`), so
   with nothing stored every channel behaves as before. The catalog is the edge's
-  tools at start (Pandeck for each, `/mcp` where `/mcp` admits it), the
-  Pandeck-hosted tools (Pandeck only), and `github_list_notifications`, shown
-  with no channel yet. A channel that cannot run a tool is not available and
-  cannot be set. A client-only edge tool (`clientOnly`: Pandeck's Drive and
-  Gmail card previews) is card plumbing, not an agent tool, so it is outside the
-  policy: it has no row, cannot be set, and the host always lists and runs it on
-  the client link, even with every row off. `jira.api` (Task-1399), Pandeck's
-  non-agent Jira reads (Settings, ticket search, Tempo enrichment), is no tool
-  either: it has no row, its caller carries no `exposed` predicate, and the edge
-  always admits it, whatever the Jira tools' switches say. `keyed.api`
-  (Task-1609, Context7 and Brave Search) and `tempo.api` (Task-1608) are host
-  paths too, not tools: Pandeck's `context7_*`, `web_search` and Tempo tools
-  that use them are hosted by Pandeck and have no rows, their callers carry only
-  the service's key, never `exposed`, and only the edge's service switches
-  decide whether they run. Pandeck's Forgejo tools (`forgejo.api`, Task-1607)
-  are not yet covered: they have no rows and their requests name no tool
-  (follow-up Task-1624). The host (`gatewayTools/host.ts`) takes the policy only
-  as each caller's `exposed` predicate for its channel. Its listings drop what
-  the user turned off. `call`, `callForClient`, `prepare`, `apply` and `mcpCall`
-  refuse such a tool right after the name lookup, before arguments, file
-  permits, uploads and any credential read. The refusal is `tool_error` with
-  "This tool is turned off for Pandeck on the gateway page." or the `/mcp` text
-  above, logged with the outcome `off`; a refused apply says `effects: "none"`.
-  Missing file: empty. An unreadable file, or one of another version, logs
+  client-link tools at start (Pandeck for each, `/mcp` where `/mcp` admits it),
+  the edge's `/mcp`-only tools (`/mcp` only, `mcpOnly` below), and the
+  Pandeck-hosted tools (Pandeck). A Pandeck-hosted name the edge also offers on
+  `/mcp` is one row with both channels: `github_get_ref_checks` is Pandeck's
+  tool for Pandeck and the edge's snapshot for `/mcp`, each switched on its own.
+  A channel that cannot run a tool is not available and cannot be set. A
+  client-only edge tool (`clientOnly`: Pandeck's Drive and Gmail card previews)
+  is card plumbing, not an agent tool, so it is outside the policy: it has no
+  row, cannot be set, and the host always lists and runs it on the client link,
+  even with every row off. `jira.api` (Task-1399), Pandeck's non-agent Jira
+  reads (Settings, ticket search, Tempo enrichment), is no tool either: it has
+  no row, its caller carries no `exposed` predicate, and the edge always admits
+  it, whatever the Jira tools' switches say. `keyed.api` (Task-1609, Context7
+  and Brave Search) and `tempo.api` (Task-1608) are host paths too, not tools:
+  Pandeck's `context7_*`, `web_search` and Tempo tools that use them are hosted
+  by Pandeck and have no rows, their callers carry only the service's key, never
+  `exposed`, and only the edge's service switches decide whether they run.
+  Pandeck's Forgejo tools (`forgejo.api`, Task-1607) are not yet covered: they
+  have no rows and their requests name no tool (follow-up Task-1624). The host
+  (`gatewayTools/host.ts`) takes the policy only as each caller's `exposed`
+  predicate for its channel. Its listings drop what the user turned off. `call`,
+  `callForClient`, `prepare`, `apply` and `mcpCall` refuse such a tool right
+  after the name lookup, before arguments, file permits, uploads and any
+  credential read. The refusal is `tool_error` with "This tool is turned off for
+  Pandeck on the gateway page." or the `/mcp` text above, logged with the
+  outcome `off`; a refused apply says `effects: "none"`. Missing file: empty. An
+  unreadable file, or one of another version, logs
   `toolExposure.json unreadable; using the defaults` once and applies the
   defaults, which can turn a switched-off tool back on. The file stays as it is
   until the next successful set replaces it. Unreadable records are skipped with

@@ -351,9 +351,11 @@ const GITHUB_READ_NAMES = [
   "github_list_actions_runs",
   "github_get_actions_run",
   "github_get_actions_job_log",
+  // On the gateway's personal access token (Task-1551 B1, Task-1615).
+  "github_list_notifications",
 ];
 
-test("GitHub accepts the edge's eleven real reads as listed, and only those (Task-1449)", () => {
+test("GitHub accepts the edge's twelve real reads as listed, and only those (Task-1449, Task-1551 B1)", () => {
   const github = createEdgeTools({ log: () => {} })
     .host.list(() => true)
     .filter((t) => t.name.startsWith("github_"));
@@ -374,9 +376,8 @@ test("GitHub accepts the edge's eleven real reads as listed, and only those (Tas
   const first = reads[0]!;
   const listing = [
     ...reads,
-    // Each validly declared, each dropped: not on the closed list (D3, and
-    // the two that run here), or a write.
-    { ...first, name: "github_list_notifications" },
+    // Each validly declared, each dropped: not on the closed list (the two
+    // that run here), or a write.
     { ...first, name: "github_get_ref_checks" },
     { ...first, name: "github_watch_pull_request_checks" },
     { ...first, name: "github_create_issue", effect: "write" },

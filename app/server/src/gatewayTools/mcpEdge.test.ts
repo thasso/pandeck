@@ -400,8 +400,9 @@ test("the relay lists Jira's, Confluence's, Slack's, GitHub's and Google's read 
   const { tools } = await client.listTools();
   // The downloads are listed with their `/mcp` form (Task-1441 P7b,
   // Task-1566 github_download_file, Task-1576 google_drive_download);
-  // Google's five reads (Task-1574) and the Gmail archive (Task-1576).
-  assert.equal(tools.length, 32);
+  // Google's five reads (Task-1574) and the Gmail archive (Task-1576);
+  // GitHub's notifications and /mcp-only ref checks (Task-1551 B1).
+  assert.equal(tools.length, 34);
   // Every tool but the write tools (Task-1463, Task-1576) is read-only.
   const writes = new Set([
     "jira_mutate_issue",
@@ -487,6 +488,8 @@ test("an SDK client lists and calls jira_get_issue through the relay, with its o
       "github_list_actions_runs",
       "github_get_actions_run",
       "github_get_actions_job_log",
+      "github_list_notifications",
+      "github_get_ref_checks",
       "github_download_file",
       "google_calendar_list_events",
       "google_drive_search_files",

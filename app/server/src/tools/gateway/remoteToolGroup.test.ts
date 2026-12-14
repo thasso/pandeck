@@ -331,6 +331,57 @@ test("a GitHub read follows the GitHub toggle, not Jira's, with its own disabled
   }
 });
 
+test("the gateway's notifications are a GitHub read through the port; ref checks are never taken from a listing (Task-1551 B1, Task-1615)", async () => {
+  applyListing(
+    acceptRemoteTools([
+      listed({
+        name: "github_list_notifications",
+        description: "github_list_notifications.",
+        actionKey: "github:read",
+      }),
+      listed({
+        name: "github_get_ref_checks",
+        description: "github_get_ref_checks.",
+        actionKey: "github:read",
+      }),
+    ]),
+  );
+  assert.deepEqual(
+    remoteToolsFor("github").map((t) => [t.name, t.sideEffects]),
+    [["github_list_notifications", "none"]],
+  );
+  const tool = remoteToolsFor("github")[0]!;
+  answer = () =>
+    Promise.resolve({
+      ok: true,
+      text: '{"returned":0,"maxResults":5,"notifications":[]}',
+    });
+  try {
+    updateGithubSettings({ enabled: true });
+    const signal = new AbortController().signal;
+    assert.deepEqual(
+      await tool.execute({ maxResults: 5, all: true }, ctx(signal)),
+      {
+        content: [
+          {
+            type: "text",
+            text: '{"returned":0,"maxResults":5,"notifications":[]}',
+          },
+        ],
+      },
+    );
+    assert.deepEqual(calls, [
+      {
+        name: "github_list_notifications",
+        args: { maxResults: 5, all: true },
+        signal,
+      },
+    ]);
+  } finally {
+    updateGithubSettings({ enabled: false });
+  }
+});
+
 test("Google card schemas and calls adapt render without changing unmarked text", async () => {
   const listings = GOOGLE_EDGE_READS.map((edge) =>
     listed({

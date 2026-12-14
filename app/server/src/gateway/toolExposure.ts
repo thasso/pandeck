@@ -31,6 +31,8 @@ type ToolEffect = "read" | "write";
  * `github.api` (Task-1450 PR7): the 11 GitHub writes and
  * `github_get_ref_checks`. Their Pandeck switch is enforced by Pandeck
  * (`localToolsOff`) and, for a call that names its tool, by `github.api`.
+ * One the edge also runs on `/mcp` (an `mcpOnly` edge tool of the same name,
+ * Task-1551 B1: `github_get_ref_checks`) gets that tool's `/mcp` cell.
  * `toolExposure.test.ts` pins the names to Pandeck's catalog.
  */
 export const PANDECK_HOSTED_TOOLS: readonly {
@@ -60,11 +62,6 @@ export function isPandeckHostedTool(name: string): boolean {
   return PANDECK_HOSTED_NAMES.has(name);
 }
 
-/** Shown on the page, but no channel runs them yet (PR B). */
-const PAGE_ONLY_TOOLS: readonly { name: string; effect: ToolEffect }[] = [
-  { name: "github_list_notifications", effect: "read" },
-];
-
 /** The writes `/mcp` ran before the policy, so on there by default. */
 const MCP_DEFAULT_ON_WRITES: ReadonlySet<string> = new Set([
   "jira_mutate_issue",
@@ -86,24 +83,29 @@ interface CatalogHost {
     name: string;
     effect: ToolEffect;
   }[];
-  mcpNames(): readonly string[];
+  mcpList(exposed: (name: string) => boolean): readonly {
+    name: string;
+    effect: ToolEffect;
+  }[];
   clientOnlyNames(): readonly string[];
 }
 
 /**
- * Every tool the policy knows: the edge's (Pandeck available, `/mcp` when
- * `/mcp` admits it), the Pandeck-hosted ones (merged into an edge tool of the
- * same name) and the page-only ones. The edge's tools are fixed at its
- * start, so the catalog is too. A client-only edge tool (Pandeck's card
- * previews) is card plumbing, not an agent tool: it has no entry, and the
- * host always offers it to the client link.
+ * Every tool the policy knows: the edge's client-link tools (Pandeck
+ * available, `/mcp` when `/mcp` admits it), then its `/mcp`-only ones
+ * (`/mcp` only, Task-1551 B1), then the Pandeck-hosted ones, merged into an
+ * edge tool of the same name, which keeps its `/mcp` cell. The edge's tools
+ * are fixed at its start, so the catalog is too. A client-only edge tool
+ * (Pandeck's card previews) is card plumbing, not an agent tool: it has no
+ * entry, and the host always offers it to the client link.
  */
 export function exposureCatalog(
   host: CatalogHost | undefined,
 ): readonly CatalogEntry[] {
   const entries = new Map<string, CatalogEntry>();
   if (host) {
-    const mcp = new Set(host.mcpNames());
+    const mcpListed = host.mcpList(() => true);
+    const mcp = new Set(mcpListed.map((tool) => tool.name));
     const clientOnly = new Set(host.clientOnlyNames());
     for (const tool of host.list(() => true))
       if (!clientOnly.has(tool.name))
@@ -112,6 +114,15 @@ export function exposureCatalog(
           effect: tool.effect,
           pandeck: true,
           mcp: mcp.has(tool.name),
+        });
+    // What `/mcp` lists and the client link does not: the `/mcp`-only tools.
+    for (const tool of mcpListed)
+      if (!entries.has(tool.name))
+        entries.set(tool.name, {
+          name: tool.name,
+          effect: tool.effect,
+          pandeck: false,
+          mcp: true,
         });
   }
   for (const tool of PANDECK_HOSTED_TOOLS) {
@@ -123,9 +134,6 @@ export function exposureCatalog(
         : { ...tool, pandeck: true, mcp: false },
     );
   }
-  for (const tool of PAGE_ONLY_TOOLS)
-    if (!entries.has(tool.name))
-      entries.set(tool.name, { ...tool, pandeck: false, mcp: false });
   return [...entries.values()];
 }
 
