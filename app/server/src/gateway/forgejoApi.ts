@@ -40,6 +40,11 @@
  * and nothing is written.
  */
 import https from "node:https";
+import {
+  CREDENTIAL_ECHO,
+  credentialForms,
+  credentialMatcher,
+} from "../credentialEcho.ts";
 import type { TokenEndpoint } from "./claudeRenewal.ts";
 import {
   FORGEJO_API_ANSWER_MAX,
@@ -482,7 +487,7 @@ class CallEnd extends Error {
 
 interface Upstream {
   status: number;
-  totalCount: number | null;
+  totalCount: string | null;
   location: string | null;
   body: Buffer;
   truncated: boolean;
@@ -608,6 +613,7 @@ export function createForgejoApi(deps: ForgejoApiDeps): ForgejoApi {
     match: ForgejoApiMatch,
     token: string,
     signal: AbortSignal,
+    maxBytes: number,
   ): Promise<Upstream> =>
     new Promise((resolve, reject) => {
       let settled = false;
@@ -640,12 +646,6 @@ export function createForgejoApi(deps: ForgejoApiDeps): ForgejoApi {
             : {}),
         },
       });
-      const maxBytes =
-        match.size === "bytes"
-          ? request.maxBytes!
-          : match.size === "contents"
-            ? limits.maxContentsBytes
-            : limits.maxBodyBytes;
       const finish = (outcome: { ok: Upstream } | { end: CallEnd }): void => {
         if (settled) return;
         settled = true;
@@ -676,7 +676,7 @@ export function createForgejoApi(deps: ForgejoApiDeps): ForgejoApi {
           status,
           totalCount:
             typeof total === "string" && TOTAL_COUNT_RE.test(total)
-              ? Number(total)
+              ? total
               : null,
           location:
             status >= 300 &&
@@ -756,12 +756,51 @@ export function createForgejoApi(deps: ForgejoApiDeps): ForgejoApi {
           client.userId,
           signal,
         );
-        const upstream = await send(instance, request, match, token, signal);
+        const maxBytes =
+          match.size === "bytes"
+            ? request.maxBytes!
+            : match.size === "contents"
+              ? limits.maxContentsBytes
+              : limits.maxBodyBytes;
+        const upstream = await send(
+          instance,
+          request,
+          match,
+          token,
+          signal,
+          maxBytes,
+        );
+        const matcher = credentialMatcher(credentialForms(token));
+        const scrubbed = matcher.scrub(
+          upstream.body,
+          maxBytes,
+          match.size === "bytes",
+        );
+        if (scrubbed.kind === "unsafe")
+          throw new CallEnd("forgejo_unreachable", CREDENTIAL_ECHO);
+        if (scrubbed.kind === "too_large")
+          throw new CallEnd("forgejo_too_large", CREDENTIAL_ECHO);
         shown = String(upstream.status);
-        const answer = encodeForgejoApiAnswer({ ...upstream, login });
+        const answer = encodeForgejoApiAnswer({
+          status: upstream.status,
+          body: scrubbed.body,
+          truncated: upstream.truncated || scrubbed.truncated,
+          totalCount:
+            upstream.totalCount !== null && !matcher.holds(upstream.totalCount)
+              ? Number(upstream.totalCount)
+              : null,
+          location:
+            upstream.location !== null && !matcher.holds(upstream.location)
+              ? upstream.location
+              : null,
+          login,
+        });
         // R5: never an answer that could end the client's connection.
         if (forgejoApiAnswerBytes(answer) > limits.answerMaxBytes)
-          throw new CallEnd("forgejo_too_large");
+          throw new CallEnd(
+            "forgejo_too_large",
+            scrubbed.kind === "scrubbed" ? CREDENTIAL_ECHO : undefined,
+          );
         return answer;
       } catch (err) {
         if (err instanceof CallEnd) {

@@ -1,4 +1,9 @@
 import { AtlassianHttpError } from "../atlassian/atlassianFetch.ts";
+import {
+  CREDENTIAL_ECHO,
+  credentialForms,
+  credentialMatcher,
+} from "../credentialEcho.ts";
 import { jiraGet, jiraPost } from "../jiraClient.ts";
 import { jiraConfigOf } from "./atlassian.ts";
 import type { ToolCaller } from "./host.ts";
@@ -13,6 +18,9 @@ export interface JiraApiRequest {
 }
 export type JiraApiAnswer =
   { ok: true; body: string } | { ok: false; code: string; status?: number };
+
+// The body bound of decodeJiraApiAnswer in gateway/clientMethods.ts.
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
 function route(r: JiraApiRequest): string | undefined {
   if (!/^[a-z0-9][a-z0-9-]{0,62}\.atlassian\.net$/.test(r.site)) return;
@@ -83,6 +91,7 @@ export function createJiraApi(
       : deadline;
     const start = Date.now();
     let answer: JiraApiAnswer = { ok: false, code: "failed" };
+    let credentialEcho = false;
     try {
       const outcome = await atlassianCredentialOutcome(caller, signal);
       if (!outcome.ok) {
@@ -110,11 +119,32 @@ export function createJiraApi(
                 signal,
                 retry: true,
               });
-        const body = JSON.stringify(json ?? {});
-        answer =
-          Buffer.byteLength(body) > 4 * 1024 * 1024
-            ? { ok: false, code: "result_too_large" }
-            : { ok: true, body };
+        const text = JSON.stringify(json ?? {});
+        // The Atlassian transport parses JSON before this call gets it. Keep
+        // the existing cap on that result, both to bound the new byte scan and
+        // to avoid allocating a second copy of an already oversized answer.
+        if (Buffer.byteLength(text) > MAX_BODY_BYTES)
+          answer = { ok: false, code: "result_too_large" };
+        else {
+          const credential = outcome.credential;
+          const forms =
+            "accessToken" in credential
+              ? credentialForms(credential.accessToken)
+              : credentialForms(credential.token, credential.email);
+          const scrubbed = credentialMatcher(forms).scrubText(
+            Buffer.from(text),
+            MAX_BODY_BYTES,
+          );
+          if ("body" in scrubbed) answer = { ok: true, body: scrubbed.body };
+          else {
+            credentialEcho =
+              scrubbed.kind === "unsafe" || scrubbed.credentialEcho;
+            answer = {
+              ok: false,
+              code: scrubbed.kind === "unsafe" ? "failed" : "result_too_large",
+            };
+          }
+        }
       }
     } catch (err) {
       answer = caller.signal?.aborted
@@ -130,7 +160,7 @@ export function createJiraApi(
       if (!caller.onSettled) release();
     }
     log(
-      `jira.api: ${id} ${answer.ok ? 200 : answer.code} ${Date.now() - start}ms`,
+      `jira.api: ${id} ${credentialEcho ? CREDENTIAL_ECHO : answer.ok ? 200 : answer.code} ${Date.now() - start}ms`,
     );
     return answer;
   };

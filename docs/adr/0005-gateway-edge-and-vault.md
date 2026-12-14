@@ -213,28 +213,31 @@ on the edge"):
   error; only fixed, edge-owned tool texts reach a caller. Two exceptions, each
   sanitized and capped and reaching only that user's caller:
   - Task-1439 D4 (amended 2026-11-19): Jira's own `errorMessages` and `errors`
-    reasons for a `jira_search_issues` HTTP 400, never with credential material
-    (any form of the call's token or an authorization marker drops all of them
-    for the fixed text). They may quote the user's JQL, field names or a URL
-    Jira chose to mention.
+    reasons for a `jira_search_issues` HTTP 400. A whole credential form or an
+    authorization marker drops all reasons for the fixed text; a fragment alone
+    may still show. Forms (Task-1644) include the raw, percent-encoded,
+    JSON-escaped and base64 variants of the token, plus base64 variants of the
+    Basic pair. Reasons may quote the user's JQL, field names or a URL Jira
+    chose to mention.
   - Task-1463 D-W2 (2026-11-21): for `jira_mutate_issue`, the mutation core's
     own texts and Jira's reasons for a rejected write (a 4xx other than 401 and
     403), plus the issue keys and browse links Jira answered. No string of its
     answer carries credential material: an authorization marker, any form of the
-    call's token, or any 16-character piece of one, checked on each raw value
-    and every percent-decoding of a link. In a text each such span reads
-    `[redacted]`, which a cut never splits; a key or link holding one is
-    dropped. Each string is checked again as it leaves, after its cut, raw and
-    in both JSON escapings a success answer travels in (the result, then the
-    `/mcp` body or `tools.call` frame). Accepted limit (Task-1463 fix-3): a
-    credential whose secret form equals, or is contained in, that answer's fixed
-    scaffold (the placeholder, the JSON keys and structure, the fixed fallback
-    texts) cannot be withheld from it. Provider-shaped credentials cannot take
-    that shape and are unaffected. The exception also covers
-    `confluence_mutate_page` and both tools' gateway client 1.1 `tools.prepare`
-    and `tools.apply` answers (Task-1463 P6a): the result records' texts,
-    identifiers and links pass the same vetting, and a prepare answer holding
-    any secret form is refused whole.
+    call's token (the same forms as D4), or any 16-character piece of one,
+    checked on each raw value and every percent-decoding of a link. In a text
+    each such span reads `[redacted]`, which a cut never splits; a key or link
+    holding one is dropped. Each string is checked again as it leaves, after its
+    cut, raw and in both JSON escapings a success answer travels in (the result,
+    then the `/mcp` body or `tools.call` frame). Accepted limit (Task-1463
+    fix-3): a credential whose secret form equals, or is contained in, that
+    answer's fixed scaffold (the placeholder, the JSON keys and structure, the
+    fixed fallback texts) cannot be withheld from it. Provider-shaped
+    credentials cannot take that shape and are unaffected. The exception also
+    covers `confluence_mutate_page` and both tools' gateway client 1.1
+    `tools.prepare` and `tools.apply` answers (Task-1463 P6a): the result
+    records' texts, identifiers and links pass the same vetting, and proposal
+    and result data holding a whole form or piece are withheld. Gmail archive
+    applies that data check to forms and pieces of the Google access token.
 - The edge's one write tool, `jira_mutate_issue` (Task-1463), writes in the call
   itself: the client asks the user to approve the call, and the edge applies the
   changes at once. It runs on its own 45 s deadline, inside the client's

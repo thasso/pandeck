@@ -10,6 +10,7 @@
  * fixed placeholder `[redacted]`, so the reader sees that something was
  * removed (`vettedText`); its identifiers and links are dropped whole.
  */
+import { CREDENTIAL_REDACTED, credentialForms } from "../credentialEcho.ts";
 import type { AtlassianCredential } from "./descriptor.ts";
 
 /**
@@ -28,7 +29,7 @@ const AUTH_MARKER = /authorization|(?:bearer|basic)[\s\p{Cc}]/iu;
 /** A piece of a secret form this long counts as the secret (A1). */
 const MIN_SECRET_FRAGMENT = 16;
 /** What a redacted span of a write tool's text reads as (Task-1463 fix-1). */
-export const REDACTED = "[redacted]";
+export const REDACTED = CREDENTIAL_REDACTED;
 
 /** C0 and C1 control characters (DEL included) as spaces. */
 export function withoutControls(text: string): string {
@@ -42,13 +43,12 @@ export function withoutControls(text: string): string {
 
 /** Every form the call's secret could take in a text. */
 export function secretForms(credential: SecretHolder): string[] {
-  if ("accessToken" in credential) return [credential.accessToken];
-  const basic = Buffer.from(`${credential.email}:${credential.token}`).toString(
-    "base64",
-  );
-  return [credential.token, basic, basic.replace(/=+$/, "")].filter(
-    (form) => form.length > 0,
-  );
+  const bearer = "accessToken" in credential;
+  const raw = bearer ? credential.accessToken : credential.token;
+  const forms = credentialForms(raw, bearer ? undefined : credential.email);
+  return [
+    ...new Set([raw, ...forms.map((form) => form.toString("utf8"))]),
+  ].filter(Boolean);
 }
 
 /** Whether `value` holds a word that marks a header or scheme. */

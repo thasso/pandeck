@@ -22,6 +22,12 @@ import {
   type ForgejoFake,
 } from "../test/forgejoFake.ts";
 import {
+  echoGrowth,
+  hasEcho,
+  oracleForms,
+  syntheticEchoSecret,
+} from "../test/credentialOracle.ts";
+import {
   FORGEJO_API_FAILURES,
   decodeForgejoApiAnswer,
   decodeForgejoApiRequest,
@@ -1106,6 +1112,94 @@ test("the serialized ceiling refuses an answer above it before anything is enque
       Buffer.byteLength(JSON.stringify(payload.json)),
     );
   }
+});
+
+test("credential echoes are scrubbed in JSON, text and contents on success and error; a matching Location is nulled", async () => {
+  for (const [status, target] of [
+    [401, { path: `${R}/pulls/1` }],
+    [200, { path: `${R}/pulls/1` }],
+    [302, { path: `${R}/pulls/12.diff`, mode: "text" }],
+    [200, { path: `${R}/contents/x.json` }],
+  ] as const) {
+    const token = syntheticEchoSecret(`${status}:${target.path}`);
+    const { api } = edge(stubVault(async () => record({ token })));
+    const forms = oracleForms({ accessToken: token });
+    const body = forms.join("~");
+    fake.respond(
+      forgejoBytes(status, Buffer.from(body), {
+        location: `https://example.test/${forms[1]}`,
+      }),
+    );
+    const got = answerOf(
+      await api.call(payloadOf({ method: "GET", ...target }), CLIENT, signal()),
+    );
+    assert.equal(got.status, status);
+    assert.equal(got.location === null, true);
+    assert.ok(!hasEcho(got.body, token));
+    assert.ok(got.body.toString() === forms.map(() => "[redacted]").join("~"));
+  }
+});
+
+test("numeric credential in raw X-Total-Count is dropped before numeric projection", async () => {
+  const token = "004711";
+  const { api } = edge(stubVault(async () => record({ token })));
+  fake.respond(forgejoJson(200, {}, { "x-total-count": token }));
+  const got = answerOf(
+    await api.call(
+      payloadOf({ method: "GET", path: "/version" }),
+      CLIENT,
+      signal(),
+    ),
+  );
+  assert.equal(got.totalCount === null, true);
+});
+
+test("bytes mode cuts growth before an inserted marker and remains a valid decoder answer", async () => {
+  const token = "7";
+  const { api } = edge(stubVault(async () => record({ token })));
+  fake.respond(forgejoBytes(200, Buffer.from("7a".repeat(50))));
+  const got = answerOf(
+    await api.call(
+      payloadOf({ method: "GET", path: RAW, mode: "bytes", maxBytes: 100 }),
+      CLIENT,
+      signal(),
+    ),
+    100,
+  );
+  assert.equal(got.truncated, true);
+  assert.equal(got.body.length, 99);
+  assert.ok(got.body.toString() === "[redacted]a".repeat(9));
+  assert.ok(!hasEcho(got.body, token));
+});
+
+test("JSON and contents growth use their own bounds; unsafe uses the fixed failure and log word", async () => {
+  for (const [path, bound] of [
+    ["/version", 100],
+    [`${R}/contents/x.json`, 121],
+  ] as const) {
+    const { api } = edge(
+      stubVault(async () => record({ token: "7" })),
+      { limits: { maxBodyBytes: 100, maxContentsBytes: 121 } },
+    );
+    const call = () =>
+      api.call(payloadOf({ method: "GET", path }), CLIENT, signal());
+    fake.respond(forgejoBytes(200, Buffer.from(echoGrowth(bound))));
+    const got = answerOf(await call(), bound);
+    assert.equal(got.body.length, bound);
+    assert.ok(!hasEcho(got.body, "7"));
+    fake.respond(forgejoBytes(200, Buffer.from(echoGrowth(bound + 1))));
+    assert.equal((await failure(call())).code, "forgejo_too_large");
+  }
+  const token = "redact";
+  const { api, logs } = edge(stubVault(async () => record({ token })));
+  fake.respond(forgejoJson(401, { message: token }));
+  const got = await failure(
+    api.call(payloadOf({ method: "GET", path: "/version" }), CLIENT, signal()),
+  );
+  assert.equal(got.code, "forgejo_unreachable");
+  assert.equal(got.message, FORGEJO_API_FAILURES.forgejo_unreachable);
+  assert.ok(logs[0]?.includes("credential_echo"));
+  assert.ok(!logs.some((line) => hasEcho(line, token)));
 });
 
 // --- AC9: slots owned by the output; cancel ----------------------------------

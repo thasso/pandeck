@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import { FAKE_ACCESS } from "../test/atlassianFake.ts";
+import { oracleForms, syntheticEchoSecret } from "../test/credentialOracle.ts";
 import type { AtlassianCredential } from "./descriptor.ts";
 import {
   REDACTED,
@@ -32,13 +33,20 @@ const BASIC = Buffer.from("me@x.test:FAKE-TOKEN-SENTINEL-0123456789").toString(
 );
 const options = { max: 40, fallback: "FALLBACK" };
 
-test("the secret forms are the token and its padded and unpadded Basic value, or the access token", () => {
-  assert.deepEqual(secretForms(TOKEN), [
-    "FAKE-TOKEN-SENTINEL-0123456789",
-    BASIC,
-    BASIC.replace(/=+$/, ""),
-  ]);
-  assert.deepEqual(secretForms(OAUTH), [FAKE_ACCESS]);
+test("both credential kinds recognize the independent whole forms and their pieces", () => {
+  for (const credential of [
+    { ...TOKEN, token: syntheticEchoSecret("tool API token forms") },
+    { ...OAUTH, accessToken: syntheticEchoSecret("tool access token forms") },
+  ]) {
+    const forms = oracleForms(credential);
+    const found = secretForms(credential);
+    assert.equal(found.length, forms.length);
+    for (const form of forms) {
+      assert.ok(found.includes(form));
+      assert.ok(holdsSecret(form, credential));
+      assert.ok(holdsSecret(form.slice(7, 23), credential));
+    }
+  }
 });
 
 test("holdsSecret: markers, whole forms and long fragments; short or unrelated text passes", () => {

@@ -39,6 +39,11 @@
  */
 import https from "node:https";
 import type { IncomingMessage } from "node:http";
+import {
+  CREDENTIAL_ECHO,
+  credentialForms,
+  credentialMatcher,
+} from "../credentialEcho.ts";
 import type { TokenEndpoint } from "./claudeRenewal.ts";
 import {
   GITHUB_API_ANSWER_HEADERS,
@@ -1080,7 +1085,7 @@ class CallEnd extends Error {
 type Upstream = {
   status: number;
   headers: Record<string, string>;
-  body: string;
+  body: Buffer;
 };
 
 function answerHeaders(response: IncomingMessage): Record<string, string> {
@@ -1274,7 +1279,7 @@ export function createGithubApi(deps: GithubApiDeps): GithubApi {
             ok: {
               status: response.statusCode ?? 0,
               headers: answerHeaders(response),
-              body: Buffer.concat(chunks).toString("utf8"),
+              body: Buffer.concat(chunks),
             },
           }),
         );
@@ -1327,8 +1332,26 @@ export function createGithubApi(deps: GithubApiDeps): GithubApi {
         }
         via = credential.via;
         const answer = await send(request, match, credential.token, signal);
+        const matcher = credentialMatcher(credentialForms(credential.token));
+        // The decoder caps UTF-16 length. The raw byte cap also bounds that
+        // length, even when UTF-8 decoding replaces an ill-formed sequence.
+        const scrubbed = matcher.scrubText(
+          answer.body,
+          limits.maxAnswerBytes,
+          false,
+        );
+        if (scrubbed.kind === "unsafe")
+          throw new CallEnd("github_unreachable", CREDENTIAL_ECHO);
+        if (scrubbed.kind === "too_large")
+          throw new CallEnd("github_too_large", CREDENTIAL_ECHO);
+        for (const [name, value] of Object.entries(answer.headers))
+          if (matcher.holds(value)) delete answer.headers[name];
         shown = String(answer.status);
-        return encodeGithubApiAnswer({ ...answer, login: credential.login });
+        return encodeGithubApiAnswer({
+          ...answer,
+          body: scrubbed.body,
+          login: credential.login,
+        });
       } catch (err) {
         if (err instanceof CallEnd) {
           shown = err.shown;

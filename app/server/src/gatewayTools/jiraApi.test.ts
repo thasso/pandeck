@@ -1,4 +1,11 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { decodeJiraApiAnswer } from "../gateway/clientMethods.ts";
+import {
+  echoGrowth,
+  hasEcho,
+  oracleForms,
+  syntheticEchoSecret,
+} from "../test/credentialOracle.ts";
 import { createJiraApi, type JiraApiRequest } from "./jiraApi.ts";
 import type { ToolCaller } from "./host.ts";
 const request: JiraApiRequest = {
@@ -9,6 +16,7 @@ const request: JiraApiRequest = {
 function caller(
   site = request.site,
   oauth = false,
+  token = "t",
 ): Omit<ToolCaller, "exposed"> {
   return {
     clientId: "client",
@@ -20,12 +28,12 @@ function caller(
               site,
               kind: "atlassian-oauth",
               cloudId: "12345678-1234-1234-1234-123456789abc",
-              accessToken: "t",
+              accessToken: token,
             }
           : {
               site,
               email: "test@example.org",
-              token: "t",
+              token,
             },
       ),
     })),
@@ -103,6 +111,69 @@ it("returns only fixed error codes and upstream status, not error text", async (
   expect(JSON.stringify(log.mock.calls)).not.toContain("SENSITIVE-MARKER");
   expect(JSON.stringify(log.mock.calls)).not.toContain(request.site);
 });
+it("scrubs Jira API-token and OAuth success echoes and leaves JSON parseable", async () => {
+  for (const oauth of [false, true]) {
+    const token = syntheticEchoSecret(`jira ${oauth}`);
+    const email = oauth ? undefined : "test@example.org";
+    const forms = oracleForms(
+      email ? { token, email } : { accessToken: token },
+    );
+    // Quote the raw token via the upstream JSON, not in the fixture itself.
+    const echo = {
+      raw: token,
+      encoded: forms[1]!,
+      piece: forms[1]!.slice(4, 20),
+    };
+    vi.stubGlobal("fetch", async () => Response.json(echo));
+    const answer = decodeJiraApiAnswer({
+      json: await createJiraApi(() => {})(
+        request,
+        caller(request.site, oauth, token),
+      ),
+    });
+    expect(answer.ok).toBe(true);
+    if (!answer.ok) return;
+    expect(hasEcho(answer.body, token, email)).toBe(false);
+    expect(
+      answer.body ===
+        JSON.stringify({
+          raw: "[redacted]",
+          encoded: "[redacted]",
+          piece: "[redacted]",
+        }),
+    ).toBe(true);
+  }
+});
+
+it("uses Jira's real decoder bound after growth and logs only the fixed unsafe classification", async () => {
+  const bound = 4 * 1024 * 1024;
+  const log = vi.fn<(line: string) => void>();
+  const api = createJiraApi(log);
+  const c = caller(request.site, false, "7");
+  vi.stubGlobal("fetch", async () => Response.json(echoGrowth(bound - 2)));
+  const got = decodeJiraApiAnswer({ json: await api(request, c) });
+  expect(got.ok).toBe(true);
+  if (got.ok) {
+    expect(got.body.length).toBe(bound);
+    expect(hasEcho(got.body, "7", "test@example.org")).toBe(false);
+  }
+  vi.stubGlobal("fetch", async () => Response.json(echoGrowth(bound - 1)));
+  const large = await api(request, c);
+  expect(!large.ok && large.code).toBe("result_too_large");
+  // An oversized upstream JSON result is still refused even if it would shrink.
+  vi.stubGlobal("fetch", async () => Response.json("7".repeat(bound)));
+  const rawLarge = await api(request, c);
+  expect(!rawLarge.ok && rawLarge.code).toBe("result_too_large");
+  const token = "redact";
+  vi.stubGlobal("fetch", async () => Response.json(token));
+  const failed = await api(request, caller(request.site, false, token));
+  expect(!failed.ok && failed.code).toBe("failed");
+  expect(log.mock.lastCall?.[0].includes("credential_echo")).toBe(true);
+  expect(
+    log.mock.calls.some(([line]) => hasEcho(line, token, "test@example.org")),
+  ).toBe(false);
+}, 30_000);
+
 it("allows all eight routes and repeated account ids", async () => {
   const fetch = vi.fn(async () => new Response("{}"));
   vi.stubGlobal("fetch", fetch);

@@ -464,6 +464,8 @@ const GATEWAY_ALLOWED = new Set([
   // The Forgejo instance rule the page, the edge and Pandeck share (Task-1607).
   "../../shared/forgejoInstance.ts",
   "../../shared/openAiCompatibleValidation.ts",
+  // Exact byte matching for credential echoes in collected answers.
+  "credentialEcho.ts",
   "errors.ts",
   // The GraphQL mutations `github.api` matches by exact document (Task-1448).
   "githubGraphqlDocuments.ts",
@@ -745,6 +747,8 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "confluenceMutationErrors.ts",
   "confluenceMutationResult.ts",
   "confluenceRead.ts",
+  // Shared import-free credential echo matcher and encoded forms.
+  "credentialEcho.ts",
   "gitCheckStatus.ts",
   "gmailArchive.ts",
   "googleAnswerShapes.ts",

@@ -9,6 +9,7 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
+import { syntheticEchoSecret } from "../test/credentialOracle.ts";
 import { clearGmailLabelCaches } from "../googleGmailRead.ts";
 import {
   GMAIL_ARCHIVE_DESCRIPTION,
@@ -833,6 +834,26 @@ describe("google_gmail_archive apply (AC4)", () => {
 });
 
 describe("google_gmail_archive credential sentinels (AC6)", () => {
+  test("derived Google access-token forms also withhold proposals and results", async () => {
+    const token = syntheticEchoSecret("Gmail archive");
+    const echo = Buffer.from(token).toString("base64url");
+    const caller = callerOf(viewOf({ accessToken: token }));
+    stubGmail({
+      "thread-s": json({
+        id: "thread-s",
+        messages: [message("m-s", "thread-s", ["INBOX"], "S", `see ${echo}`)],
+      }),
+    });
+    const prepared = await host().prepare(
+      NAME,
+      { threadIds: ["thread-s"] },
+      caller,
+    );
+    assert.ok(!prepared.ok && prepared.message === PROPOSAL_WITHHELD);
+    const applied = await apply([item(echo, "thread-s", "S", "x")], caller);
+    assert.ok(!applied.ok && applied.message === RESULT_WITHHELD);
+    assert.equal(posts().length, 1);
+  });
   test("a proposal carrying the token is withheld", async () => {
     stubGmail({
       "thread-s": json({

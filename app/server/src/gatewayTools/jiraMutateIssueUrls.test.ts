@@ -71,7 +71,7 @@ async function projected(
         }),
     },
   );
-  assert.ok(answer.ok, JSON.stringify(answer));
+  assert.ok(answer.ok);
   const result = JSON.parse(answer.text) as ProjectedResult;
   // The key always passes: only the link is under test.
   assert.equal(result.items[0]!.issueKey, "STAR-135");
@@ -82,8 +82,8 @@ function assertKept(
   { result, text }: { result: ProjectedResult; text: string },
   url: string,
 ): void {
-  assert.equal(result.url, url);
-  assert.equal(result.items[0]!.url, url);
+  assert.ok(result.url === url);
+  assert.ok(result.items[0]!.url === url);
   // A kept link, like every other string, carries no material (fix-2).
   assertNoCredential(text, URI_TOKEN);
 }
@@ -92,8 +92,8 @@ function assertOmitted(
   { result, text }: { result: ProjectedResult; text: string },
   credential: AtlassianTokenCredential,
 ): void {
-  assert.equal(result.url, undefined);
-  assert.equal(result.items[0]!.url, undefined);
+  assert.equal(result.url === undefined, true);
+  assert.equal(result.items[0]!.url === undefined, true);
   assertNoCredential(text, credential);
 }
 
@@ -101,8 +101,8 @@ function assertOmitted(
 function encodings(value: string): string[] {
   const once = encodeURIComponent(value);
   const twice = encodeURIComponent(once);
-  assert.notEqual(once, value, "the once-encoded form differs from the raw");
-  assert.notEqual(twice, once, "the twice-encoded form differs from the once");
+  assert.ok(once !== value, "the once-encoded form differs from the raw");
+  assert.ok(twice !== once, "the twice-encoded form differs from the once");
   return [value, once, twice];
 }
 
@@ -112,14 +112,15 @@ test("A1 (iii): a link holding the API token raw, encoded once or twice, is omit
       assert.ok(!form.includes(URI_TOKEN.token), "only a decoding reveals it");
     assertOmitted(await projected(BROWSE + form, URI_TOKEN), URI_TOKEN);
   }
-  for (const form of encodings("fake~tok?en>CONTROL-9").slice(1))
+  // Do not share 16 consecutive characters of the canonical percent form.
+  for (const form of encodings("lead~tok?en>CONTROL-9").slice(1))
     assertKept(await projected(BROWSE + form, URI_TOKEN), BROWSE + form);
 });
 
 test("A1 (v): a link holding the padded or unpadded Basic value, raw or encoded, is omitted", async () => {
   const [padded, unpadded] = oracleForms(URI_TOKEN).slice(1);
-  assert.ok(padded!.endsWith("=") && padded!.includes("+"), padded);
-  assert.equal(unpadded, padded!.replace(/=+$/, ""));
+  assert.ok(padded!.endsWith("=") && padded!.includes("+"));
+  assert.ok(unpadded === padded!.replace(/=+$/, ""));
   for (const basic of [padded!, unpadded!])
     for (const form of encodings(basic))
       assertOmitted(await projected(BROWSE + form, URI_TOKEN), URI_TOKEN);
@@ -129,11 +130,17 @@ test("A1: a secret only an intermediate decoding shows omits the link, though th
   const credential: AtlassianTokenCredential = {
     site: SITE,
     email: "me@x.test",
-    // Every 16-character piece spans a "%", so neither the raw form (where
-    // each "%" reads "%25") nor the decoded one (no "%") holds a piece.
+    // Every 16-character piece of the literal token spans a "%", which the
+    // final decoding will consume.
     token: "SECRET%41TOKEN%42VALUE%430001",
   };
-  const url = `${BROWSE}SECRET%2541TOKEN%2542VALUE%25430001`;
+  // Encode even unreserved characters, so the raw URL holds no 16-character
+  // piece of the *canonical* percent form either. Only a decoding finds it.
+  const encoded = Array.from(
+    credential.token,
+    (char) => `%${char.charCodeAt(0).toString(16)}`,
+  ).join("");
+  const url = BROWSE + encoded;
   const intermediate = decodeURIComponent(url);
   const final = decodeURIComponent(intermediate);
   assert.equal(decodeURIComponent(final), final, "the final form is stable");

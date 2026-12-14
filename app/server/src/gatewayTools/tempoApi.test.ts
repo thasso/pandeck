@@ -14,7 +14,14 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import {
   TEMPO_API_ANSWER_MAX,
   TEMPO_API_MAX_BODY_BYTES,
+  decodeTempoApiAnswer,
 } from "../gateway/clientMethods.ts";
+import {
+  echoGrowth,
+  hasEcho,
+  oracleForms,
+  syntheticEchoSecret,
+} from "../test/credentialOracle.ts";
 import {
   issueLeafCertificate,
   loadOrCreateCa,
@@ -142,6 +149,57 @@ const list: TempoApiRequest = {
   route: "worklogs.list",
   query: { from: "2026-11-01", to: "2026-11-30", offset: "0", limit: "1000" },
 };
+it("scrubs Tempo echoes on 200 and 401 and drops a fragment-bearing Retry-After", async () => {
+  for (const status of [200, 401]) {
+    const piece = "A1B2C3D4E5F6G7H8";
+    const token = piece + syntheticEchoSecret(`tempo ${status}`);
+    const forms = oracleForms({ accessToken: token });
+    fake.handler = (_, res) => {
+      res.writeHead(status, { "Retry-After": piece });
+      res.end(forms.join("~"));
+    };
+    const got = decodeTempoApiAnswer({
+      json: await api()(
+        list,
+        caller({ ok: true, credential: JSON.stringify({ token, addedAt: 1 }) }),
+      ),
+    });
+    expect(got.ok).toBe(true);
+    if (!got.ok) return;
+    expect(got.status).toBe(status);
+    expect(got.retryAfter === null).toBe(true);
+    expect(hasEcho(got.body, token)).toBe(false);
+    expect(got.body === forms.map(() => "[redacted]").join("~")).toBe(true);
+  }
+});
+
+it("uses the real Tempo decoder cap after growth and fails closed on an unsafe marker", async () => {
+  const call = api();
+  const c = caller({
+    ok: true,
+    credential: JSON.stringify({ token: "7", addedAt: 1 }),
+  });
+  fake.handler = (_, res) => res.end(echoGrowth(TEMPO_API_MAX_BODY_BYTES));
+  const got = decodeTempoApiAnswer({ json: await call(list, c) });
+  expect(got.ok).toBe(true);
+  if (got.ok) {
+    expect(got.body.length).toBe(TEMPO_API_MAX_BODY_BYTES);
+    expect(hasEcho(got.body, "7")).toBe(false);
+  }
+  fake.handler = (_, res) => res.end(echoGrowth(TEMPO_API_MAX_BODY_BYTES + 1));
+  const large = await call(list, c);
+  expect(!large.ok && large.code).toBe("result_too_large");
+  const token = "redact";
+  fake.handler = (_, res) => res.end(token);
+  const failure = await call(
+    list,
+    caller({ ok: true, credential: JSON.stringify({ token, addedAt: 1 }) }),
+  );
+  expect(!failure.ok && failure.code).toBe("failed");
+  expect(lines.at(-1)?.includes("credential_echo")).toBe(true);
+  expect(hasEcho(lines.at(-1) ?? "", token)).toBe(false);
+}, 30_000);
+
 const search: TempoApiRequest = {
   route: "worklogs.search",
   query: { offset: "1000", limit: "1000" },

@@ -8,6 +8,7 @@
  * the `/mcp` body (fix-4).
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 
 /** Either credential kind; other fields are ignored. */
 interface Credential {
@@ -18,20 +19,59 @@ interface Credential {
 
 const WINDOW = 16;
 
-/** The credential's forms, derived here: the token and its Basic values, or the access token. */
+export function syntheticEchoSecret(caseName: string): string {
+  return createHash("sha384").update(caseName).digest("base64") + '+/"\\';
+}
+
+/** A fixture whose scrubbed length is exactly `size`: 11 per separated echo. */
+export function echoGrowth(size: number): string {
+  return "7a".repeat(Math.floor(size / 11)) + "a".repeat(size % 11);
+}
+
+function base64Variants(text: string): string[] {
+  const encoded = Buffer.from(text).toString("base64");
+  const plain = encoded.split("=")[0]!;
+  const url = plain.replaceAll("+", "-").replaceAll("/", "_");
+  return [encoded, plain, url];
+}
+
+/** Independent form enumerator. Keep raw then Basic forms for tool fixtures. */
 export function oracleForms(credential: Credential): string[] {
-  if (credential.accessToken !== undefined) return [credential.accessToken];
-  assert.ok(credential.email !== undefined && credential.token !== undefined);
-  const basic = Buffer.from(
-    `${credential.email}:${credential.token}`,
-    "utf8",
-  ).toString("base64");
-  const unpadded = basic.endsWith("==")
-    ? basic.slice(0, -2)
-    : basic.endsWith("=")
-      ? basic.slice(0, -1)
-      : basic;
-  return [credential.token, basic, unpadded];
+  const raw = credential.accessToken ?? credential.token;
+  assert.ok(raw !== undefined);
+  const basic =
+    credential.email === undefined
+      ? []
+      : base64Variants(`${credential.email}:${raw}`);
+  const escaped = JSON.stringify([raw]);
+  return [
+    ...new Set([
+      raw,
+      ...basic,
+      encodeURIComponent(raw),
+      escaped.slice(2, -2),
+      ...base64Variants(raw),
+    ]),
+  ].filter(Boolean);
+}
+
+/** Only byte patterns, without auth markers or the tool oracle's JSON walk. */
+export function hasEcho(
+  value: Buffer | string,
+  secret: string,
+  email?: string,
+): boolean {
+  const body = typeof value === "string" ? Buffer.from(value) : value;
+  const forms = oracleForms(
+    email === undefined ? { accessToken: secret } : { token: secret, email },
+  );
+  return forms.some((form) => {
+    const bytes = Buffer.from(form);
+    if (body.includes(bytes)) return true;
+    for (let at = 0; at + WINDOW <= bytes.length; at++)
+      if (body.includes(bytes.subarray(at, at + WINDOW))) return true;
+    return false;
+  });
 }
 
 /** Every string in `value`, keys included. */
@@ -132,11 +172,9 @@ export function assertNoCredential(
     }
   }
   for (const text of strings) {
-    const leak = leakIn(text, forms);
-    assert.equal(
-      leak,
-      undefined,
-      `credential material ${JSON.stringify(leak)} in ${JSON.stringify(text.slice(0, 200))}`,
+    assert.ok(
+      leakIn(text, forms) === undefined,
+      "unexpected credential material or auth marker",
     );
   }
 }

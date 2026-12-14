@@ -11,6 +11,11 @@
  * Structurally `gateway/edgeTools.ts`'s `KeyedApiRequest`; nothing here
  * imports `gateway/`.
  */
+import {
+  CREDENTIAL_ECHO,
+  credentialForms,
+  credentialMatcher,
+} from "../credentialEcho.ts";
 import { raceAbort } from "./descriptor.ts";
 import type { CredentialOutcome } from "./toolCredential.ts";
 
@@ -122,9 +127,9 @@ export function keyOf(text: string): string | undefined {
     : undefined;
 }
 
-/** The body as text, or undefined once it passes `MAX_ANSWER_BYTES`. */
-async function boundedText(res: Response): Promise<string | undefined> {
-  if (!res.body) return "";
+/** The body as received, or undefined once it passes `MAX_ANSWER_BYTES`. */
+async function boundedBody(res: Response): Promise<Buffer | undefined> {
+  if (!res.body) return Buffer.alloc(0);
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -138,7 +143,7 @@ async function boundedText(res: Response): Promise<string | undefined> {
     }
     chunks.push(value);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks);
 }
 
 export function createKeyedApi(
@@ -177,6 +182,7 @@ export function createKeyedApi(
       ? AbortSignal.any([deadline, caller.signal])
       : deadline;
     let answer: KeyedApiAnswer = { ok: false, code: "failed" };
+    let credentialEcho = false;
     try {
       const outcome = await raceAbort(caller.key(signal), signal);
       if (!outcome.ok) {
@@ -206,11 +212,25 @@ export function createKeyedApi(
             signal,
           });
           if (res.status >= 200 && res.status < 300) {
-            const body = await boundedText(res);
-            answer =
-              body === undefined
-                ? { ok: false, code: "result_too_large" }
-                : { ok: true, body };
+            const bytes = await boundedBody(res);
+            if (bytes === undefined)
+              answer = { ok: false, code: "result_too_large" };
+            else {
+              const scrubbed = credentialMatcher(
+                credentialForms(key),
+              ).scrubText(bytes, MAX_ANSWER_BYTES);
+              if ("body" in scrubbed)
+                answer = { ok: true, body: scrubbed.body };
+              else {
+                credentialEcho =
+                  scrubbed.kind === "unsafe" || scrubbed.credentialEcho;
+                answer = {
+                  ok: false,
+                  code:
+                    scrubbed.kind === "unsafe" ? "failed" : "result_too_large",
+                };
+              }
+            }
           } else {
             await res.body?.cancel().catch(() => {});
             answer =
@@ -232,7 +252,7 @@ export function createKeyedApi(
       if (!caller.onSettled) release();
     }
     log(
-      `keyed.api: ${name} ${answer.ok ? 200 : answer.code}${
+      `keyed.api: ${name} ${credentialEcho ? CREDENTIAL_ECHO : answer.ok ? 200 : answer.code}${
         !answer.ok && answer.status !== undefined ? ` ${answer.status}` : ""
       } ${Date.now() - start}ms`,
     );

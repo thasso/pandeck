@@ -167,8 +167,9 @@
  *   gave (2xx, 304, 3xx, 4xx and 5xx alike; no redirect is followed):
  *   `headers` only `etag`, `link` and the three `x-ratelimit-*` fields,
  *   `body` GitHub's body text, at most 16 MiB, and `login` the user's GitHub
- *   login, or the personal access token's owner when it was sent with that
- *   token. Never a token. A `cancel` aborts the request to GitHub.
+ *   login, or the personal access token's owner. The edge scrubs the call's
+ *   credential forms and their pieces from the body and drops matching headers.
+ *   A `cancel` aborts the request to GitHub.
  * - `credential: "pat"` (1.7, Task-1566), with the edge's
  *   `githubPersonalTokens` switch on: sent with the user's personal access
  *   token on the gateway when its identity is proven (the GitHub connection
@@ -202,9 +203,10 @@
  * - It answers `{status, totalCount, location, body, truncated, login}` for
  *   whatever status Forgejo gave (no redirect is followed): `totalCount`
  *   from `X-Total-Count` or null, `location` a 3xx's target or null, `body`
- *   ALWAYS the base64 of Forgejo's bytes, `truncated` whether a `bytes`
- *   body went past `maxBytes`, `login` the token's owner. Never a token.
- *   The whole serialized answer is at most `FORGEJO_API_ANSWER_MAX`.
+ *   always base64 of the bytes after credential-echo scrubbing; either
+ *   header-derived value is null if its raw header holds credential material.
+ *   `truncated` marks a cut at `maxBytes` (before any split redaction), and
+ *   `login` is the token's owner. The whole answer is at most `FORGEJO_API_ANSWER_MAX`.
  * - A local refusal is only ever one of `FORGEJO_API_FAILURES` with its
  *   fixed text, or `invalid_params`; a Forgejo status, 401 included, is an
  *   answer, never a refusal.
