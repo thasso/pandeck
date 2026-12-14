@@ -39,6 +39,16 @@ const PI_PACKAGES = [
   "@earendil-works/pi-ai",
   "@earendil-works/pi-coding-agent",
 ] as const;
+/** The verified pi versions (`gateway/verifiedEngines.json`). */
+const verifiedVersion = (name: (typeof PI_PACKAGES)[number]) =>
+  (
+    JSON.parse(
+      readFileSync(
+        new URL("../gateway/verifiedEngines.json", import.meta.url),
+        "utf8",
+      ),
+    ) as Record<string, { version: string } | undefined>
+  )[name]?.version;
 const CASE_MS = 60_000;
 const FAKE_REFRESH = "fake-codex-refresh";
 const REPLY = "contract reply";
@@ -278,12 +288,6 @@ describe.runIf(ENABLED)("the pi engine through the gateway", () => {
     const controlMethods = await import("../gateway/controlMethods.ts");
 
     // The installed pi is the locked one.
-    const lock = JSON.parse(
-      readFileSync(
-        new URL("../gateway/verifiedEngines.json", import.meta.url),
-        "utf8",
-      ),
-    ) as Record<string, { version: string }>;
     for (const name of PI_PACKAGES) {
       const installed = JSON.parse(
         readFileSync(
@@ -291,7 +295,7 @@ describe.runIf(ENABLED)("the pi engine through the gateway", () => {
           "utf8",
         ),
       ) as { version: string };
-      assert.equal(installed.version, lock[name]?.version, name);
+      assert.equal(installed.version, verifiedVersion(name), name);
     }
 
     // 6. The live pi engine factory, as the server wires it (`piStore.ts`).
@@ -582,10 +586,13 @@ describe.runIf(ENABLED)("the pi engine through the gateway", () => {
         account,
         model: BUILTIN_ID,
       });
+      const clientLine = new RegExp(
+        `^client user-agent="pi/${verifiedVersion(
+          "@earendil-works/pi-coding-agent",
+        )?.replaceAll(".", "\\.")}\\b`,
+      );
       assert.equal(
-        env.gateway.lines.filter((line) =>
-          /^client user-agent="pi\/1\.6\.0\b/.test(line),
-        ).length,
+        env.gateway.lines.filter((line) => clientLine.test(line)).length,
         1,
         "the engine's client line is logged once",
       );
