@@ -229,21 +229,21 @@ on the edge"):
     call's token (the same forms as D4: raw, percent-encoded and JSON-escaped
     token forms, base64 variants, and base64 variants of the Basic pair), or any
     16-character piece of one, checked on each raw value and every
-    percent-decoding of a link. In a text each such
-    span reads `[redacted]`, which a cut never splits; a key or link holding one
-    is dropped. Each string is checked again as it leaves, after its cut, raw
-    and in both JSON escapings a success answer travels in (the result, then the
-    `/mcp` body or `tools.call` frame). Accepted limit (Task-1463 fix-3): a
-    credential whose secret form equals, or is contained in, that answer's fixed
-    scaffold (the placeholder, the JSON keys and structure, the fixed fallback
-    texts) cannot be withheld from it. Provider-shaped credentials cannot take
-    that shape and are unaffected. The exception also covers
-    `confluence_mutate_page` and both tools' gateway client 1.1 `tools.prepare`
-    and `tools.apply` answers (Task-1463 P6a): the result records' texts,
-    identifiers and links pass the same vetting, and proposal and result data
-    holding a whole form or piece are withheld. A prepare answer holding any
-    whole secret form is refused. Gmail archive applies that data check to forms
-    and pieces of the Google access token.
+    percent-decoding of a link. In a text each such span reads `[redacted]`,
+    which a cut never splits; a key or link holding one is dropped. Each string
+    is checked again as it leaves, after its cut, raw and in both JSON escapings
+    a success answer travels in (the result, then the `/mcp` body or
+    `tools.call` frame). Accepted limit (Task-1463 fix-3): a credential whose
+    secret form equals, or is contained in, that answer's fixed scaffold (the
+    placeholder, the JSON keys and structure, the fixed fallback texts) cannot
+    be withheld from it. Provider-shaped credentials cannot take that shape and
+    are unaffected. The exception also covers `confluence_mutate_page` and both
+    tools' gateway client 1.1 `tools.prepare` and `tools.apply` answers
+    (Task-1463 P6a): the result records' texts, identifiers and links pass the
+    same vetting, and proposal and result data holding a whole form or piece are
+    withheld. A prepare answer holding any whole secret form is refused. Gmail
+    archive applies that data check to forms and pieces of the Google access
+    token.
   - Task-1629 W-FAIL: the `/mcp` GitHub writes can surface the mutation core's
     own refusal or partial-apply text and a typed write rejection's reasons
     (HTTP 4xx other than 401, 403 and 429, or GraphQL write errors). Nothing
