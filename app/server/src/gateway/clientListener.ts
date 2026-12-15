@@ -684,11 +684,12 @@ export async function startClientListener(
         onCommitted: deps.onObservationsCommitted,
       })
     : undefined;
-  // Usable accounts are read per selection, so account and login changes
-  // reach the pools without a call here.
+  // Usable accounts and their Priority are read per selection, so account,
+  // login and Priority changes reach the pools without a call here. Enterprise
+  // is not passed: machine sessions carry no enterprise requirement.
   const machinePool = new MachinePool({
     leases,
-    accountsOf: (userId) => registry.accountsOf(userId),
+    accountRoutingOf: (userId) => registry.accountRoutingOf(userId),
     profile: (profileId) => profiles.get(profileId),
     needsLogin: deps.needsLogin,
     now,

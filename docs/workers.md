@@ -2477,10 +2477,11 @@ path above.
   successful login of the account and an edge restart, and go when the account
   is removed (by a client, the gateway page, or a first login that ends other
   than ready). An account published again under the same id starts at Enterprise
-  off and Priority 0. The edge's machine pool does not use either value. Rolling
-  the edge back below 1.18 loses them per account: the older build keeps the
-  stored values through unrelated registry writes, but its next owner write for
-  an account (an update, a compatible save or a successful login) drops that
+  off and Priority 0. The edge's machine pool ranks its candidates by Priority
+  and treats Enterprise accounts as ordinary candidates (Task-1647). Rolling the
+  edge back below 1.18 loses them per account: the older build keeps the stored
+  values through unrelated registry writes, but its next owner write for an
+  account (an update, a compatible save or a successful login) drops that
   account's values. Disabling an account takes it out of the gateway's machine
   pool without revoking granted leases. From 1.17, when a gateway login runs and
   this server is not driving it, the account card offers Clear in place of
@@ -3275,7 +3276,8 @@ to that host ("Interception" below).
 - **Pools and pins** (`gateway/machinePool.ts`). Usable: a login account of the
   client's user, of the route's provider, enabled and not needing a login.
   Eligible: usable and not benched. Ranking is Pandeck's
-  (`docs/account-routing.md` "Gateway machine pools") with usage unknown.
+  (`docs/account-routing.md` "Gateway machine pools") with usage unknown and
+  each account's Priority; a Priority change moves no pin.
   - A pin is keyed by (client, provider, SHA-256 of the session key). The key is
     the first of these headers present: `x-claude-code-session-id` on
     `/anthropic`; `session-id`, then `x-opencode-session-id` on `/chatgpt`. A

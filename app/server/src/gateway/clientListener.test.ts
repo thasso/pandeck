@@ -1618,6 +1618,43 @@ test("1.18 accounts.update whose registry write fails answers the generic failur
   assert.deepEqual(pushes, []);
 });
 
+test("Task-1647: the machine pool reads Priority per selection, never re-pins a serving session, and treats Enterprise as ordinary", async () => {
+  const gateway = await gatewayWithClients();
+  const clients = gateway.clients!;
+  clients.putAccount({
+    id: "claude-b",
+    provider: "claude",
+    name: "Claude B",
+    enabled: true,
+    tokenFile: claudeFile,
+    userId: "u1",
+  });
+  const identity = await enroll(gateway);
+  const own = await dialClient(gateway, identity);
+  const pick = (session: string) => {
+    const outcome = clients.machinePool.select("u1", {
+      clientId: identity.clientId,
+      provider: "claude",
+      keyHash: session.repeat(64),
+    });
+    assert.ok(outcome.ok, `refused: ${JSON.stringify(outcome)}`);
+    return outcome.selection.binding.profileId;
+  };
+  // No stored values: Priority 0 everywhere, so id order.
+  assert.equal(pick("x"), "claude-a");
+  // Enterprise is no preference.
+  await updateAccount(own, { accountId: "claude-b", enterprise: true });
+  assert.equal(pick("y"), "claude-a");
+  // Priority reaches the pool without a restart; Enterprise is no filter.
+  await updateAccount(own, { accountId: "claude-b", priority: 5 });
+  assert.deepEqual(routingOf(gateway, "u1", "claude-b"), {
+    enterprise: true,
+    priority: 5,
+  });
+  assert.equal(pick("x"), "claude-a", "a serving pin stays");
+  assert.equal(pick("z"), "claude-b");
+});
+
 // --- tools and integrations (Task-1397) -----------------------------------
 
 const NO_SUCH_TOOL = {
