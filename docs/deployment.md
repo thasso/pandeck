@@ -1360,19 +1360,20 @@ integrations a reconnect.
 
 **The page** (`ui.enable`). The edge gets `--ui-config` with a config rendered
 from options: `ui.port` (8793), `ui.publicOrigin` (canonical
-`https://lowercase-host[:port]`, with no path, query, userinfo or fragment; omit
-`:443`, and use no leading zeros in ports or IPv4 addresses), the certificate
-pair (`ui.certFile`/`ui.keyFile`, or the generated one),
-`ui.oidc.{issuer,clientId}` (Google by default), the allow rule
-(`ui.allow.{emails,emailDomains,claims}`, at least one email or domain; the
-first admitted sign-in creates its user), `ui.githubPersonalTokens`,
-`ui.context7` and `ui.braveSearch` (Task-1609, default off: the edge offers
-Context7 or Brave Search keys and `keyed.api` only when on), `ui.tempo`
-(Task-1608, default off: the edge offers the Tempo API token card and
-`tempo.api` only when on; it needs a vault of `gateway-vault/1.11` or later),
-`ui.forgejo.baseUrl` (Task-1627, default null: a canonical HTTPS origin as for
-`ui.publicOrigin`, with no `xn--` labels and at most 2048 characters; when set,
-the edge offers the Forgejo token card and `forgejo.api` for that instance;
+`https://lowercase-host[:port]`, with no path, query, userinfo or fragment and
+no `xn--` labels; omit `:443`, use no leading zeros in ports or IPv4 addresses,
+and give a host name no last label that reads as a number, such as `1`, `0x1f`
+or `0x`; a canonical dotted-quad IPv4 address is fine), the certificate pair
+(`ui.certFile`/`ui.keyFile`, or the generated one), `ui.oidc.{issuer,clientId}`
+(Google by default), the allow rule (`ui.allow.{emails,emailDomains,claims}`, at
+least one email or domain; the first admitted sign-in creates its user),
+`ui.githubPersonalTokens`, `ui.context7` and `ui.braveSearch` (Task-1609,
+default off: the edge offers Context7 or Brave Search keys and `keyed.api` only
+when on), `ui.tempo` (Task-1608, default off: the edge offers the Tempo API
+token card and `tempo.api` only when on; it needs a vault of
+`gateway-vault/1.11` or later), `ui.forgejo.baseUrl` (Task-1627, default null: a
+canonical HTTPS origin as for `ui.publicOrigin`, at most 2048 characters; when
+set, the edge offers the Forgejo token card and `forgejo.api` for that instance;
 requires `gateway-vault/1.6` or later), `ui.slackUserTokens` and an optional
 `ui.atlassian.{site,emailFromSignIn}`. `ui.slackUserTokens` (Task-1620, default
 `false`) renders `slack = { userTokens = true; }`: each user pastes their own

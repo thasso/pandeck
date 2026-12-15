@@ -1061,11 +1061,17 @@
               "https://gateway.example.invalid:0444"
               "https://gateway.example.invalid:65536"
               "https://127.1"
+              "https://gateway.0x"
+              "https://0x"
+              "https://xn--a.example.invalid"
+              "https://gateway.example.xn--p1ai"
             ];
             assert lib.all (origin: !(refusesOwnGateway (withOwn { ui.publicOrigin = origin; }))) [
               "https://gateway.example.invalid:8443"
               "https://localhost"
               "https://127.0.0.1:8443"
+              "https://gateway.0xg"
+              "https://0x.example.invalid"
             ];
             assert lib.all (origin: refusesOwnGateway (withOwn { ui.forgejo.baseUrl = origin; })) [
               ("https://" + lib.concatStrings (lib.replicate 2041 "a") + ".invalid")
@@ -1566,7 +1572,11 @@
           ogSafePath = path: builtins.match "/[A-Za-z0-9._/-]+" path != null;
           # A deliberately canonical subset of URL hosts. WHATWG URL
           # normalizes numeric hosts and default/zero-padded ports; reject
-          # those spellings here rather than failing at edge startup.
+          # those spellings here rather than failing at edge startup. A DNS
+          # host's last label must not be a WHATWG number: digits, or 0x with
+          # optional hex digits (so a bare 0x is refused too). Every xn-- label
+          # is refused: packaged Bun refuses invalid A-labels, and Nix cannot
+          # validate Punycode.
           ogCanonicalOrigin = origin:
             let
               parts = lib.splitString ":" (lib.removePrefix "https://" origin);
@@ -1576,23 +1586,17 @@
               ipv4 = lib.length labels == 4 && lib.all
                 (v: decimal v && builtins.stringLength v <= 3 && builtins.fromJSON v <= 255) labels;
               dns = builtins.match "[a-z0-9]([a-z0-9.-]*[a-z0-9])?" host != null
-                && builtins.match "([0-9]+|0x[0-9a-f]+)" (lib.last labels) == null;
+                && builtins.match "([0-9]+|0x[0-9a-f]*)" (lib.last labels) == null;
               port = builtins.elemAt parts 1;
             in lib.hasPrefix "https://" origin && (ipv4 || dns)
+              && lib.all (label: !(lib.hasPrefix "xn--" label)) labels
               && (lib.length parts == 1 || (lib.length parts == 2
                 && decimal port && builtins.stringLength port <= 5
                 && builtins.fromJSON port <= 65535 && port != "443"));
-          # The edge's forgejoInstance.ts caps URL length and normalizes hosts.
-          # Exclude IDNA labels and a final 0x label (an IPv4 parse trigger).
+          # The edge's forgejoInstance.ts caps URL length on top of the
+          # canonical origin rule above.
           ogForgejoOrigin = value:
-            let
-              withoutScheme = lib.removePrefix "https://" value;
-              parts = lib.splitString ":" withoutScheme;
-              host = builtins.head parts;
-              labels = lib.splitString "." host;
-            in ogCanonicalOrigin value && builtins.stringLength value <= 2048
-              && lib.all (label: !(lib.hasPrefix "xn--" label)) labels
-              && lib.last labels != "0x";
+            ogCanonicalOrigin value && builtins.stringLength value <= 2048;
           ogSecretFiles = lib.filter (file: file != null) [
             og.vault.recipientKeyFile
             og.ui.keyFile
@@ -2324,7 +2328,7 @@ EOF
                   type = lib.types.nullOr lib.types.str;
                   default = null;
                   example = "https://gateway.example.net";
-                  description = "Canonical `https://lowercase-host[:port]` the browser uses; omit :443, zero-padded ports, userinfo, path, query and fragment. The OIDC redirect URIs' base.";
+                  description = "Canonical `https://lowercase-host[:port]` the browser uses; omit :443, zero-padded ports, userinfo, path, query and fragment, and use no `xn--` labels. The OIDC redirect URIs' base.";
                 };
                 certFile = lib.mkOption {
                   type = lib.types.nullOr lib.types.str;
@@ -2850,7 +2854,7 @@ EOF
                 {
                   assertion = og.ui.publicOrigin != null
                     && ogCanonicalOrigin og.ui.publicOrigin;
-                  message = "ui.publicOrigin must be canonical https://lowercase-host[:port], with no userinfo, path, query or fragment; omit :443 and leading zeros in ports and IPv4 addresses";
+                  message = "ui.publicOrigin must be canonical https://lowercase-host[:port], with no userinfo, path, query or fragment and no xn-- labels; omit :443 and leading zeros in ports and IPv4 addresses";
                 }
                 {
                   assertion = og.ui.forgejo.baseUrl == null || ogForgejoOrigin og.ui.forgejo.baseUrl;
