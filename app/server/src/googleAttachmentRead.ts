@@ -1,4 +1,4 @@
-/** Edge-only bounded, cooperative extraction. Local previews keep their parser. */
+/** Bounded, cooperative DOCX/HTML extraction shared by local and edge Google reads. */
 import { setImmediate } from "node:timers/promises";
 import { createInflateRaw } from "node:zlib";
 
@@ -7,7 +7,7 @@ export interface AttachmentExtractionLimits {
   maxTotalBytes: number;
   maxEntries: number;
 }
-export const EDGE_ATTACHMENT_LIMITS: Readonly<AttachmentExtractionLimits> =
+export const ATTACHMENT_EXTRACTION_LIMITS: Readonly<AttachmentExtractionLimits> =
   Object.freeze({
     maxEntryBytes: 256 * 1024,
     maxTotalBytes: 2 * 1024 * 1024,
@@ -146,7 +146,7 @@ class MarkupScanner {
   }
 }
 
-export async function readEdgeHtmlText(
+export async function readHtmlText(
   buffer: Buffer,
   limits: AttachmentExtractionLimits,
   maxChars: number,
@@ -200,7 +200,7 @@ async function* inflated(
 }
 
 /** Collect only required XML metadata, then read the document first. */
-export async function readEdgeDocxText(
+export async function readDocxText(
   buffer: Buffer,
   limits: AttachmentExtractionLimits,
   maxChars: number,

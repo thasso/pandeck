@@ -4025,25 +4025,28 @@ three write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   payload truncated. Actual answers that violate hard network bounds still fail
   the call.
 
-  The edge alone uses `googleAttachmentRead.ts` for DOCX and HTML extraction.
-  DOCX filters required document/header/footer XML before asynchronous
-  inflation, processes document first, and inspects at most 256
-  central-directory entries, including irrelevant members. It consumes at most
-  256 KiB expanded bytes per XML entry and 2 MiB cumulatively per attachment, in
-  16 KiB inflation chunks. HTML bodies and attachments use the same 256 KiB
-  per-part / 2 MiB cumulative budgets; multipart HTML body normalization debits
-  its cumulative budget across parts. Linear markup scanning retains bounded
-  tag/entity state, suppresses script/style raw text until its matching closing
-  marker, and yields/checks cancellation every 16,384 input code units. Streams
-  are destroyed on early completion or abort. Scanning/inflation stops at
-  resource or preview text limits, retaining usable opening text and marking
-  truncation. Large ordinary documents are not skipped merely because their XML
-  exceeds 256 KiB. Markup overhead can mean fewer text characters than
-  requested. Only if no usable bounded extraction is possible does an attachment
-  get the same skip note; examples include no usable prefix before a cap, a
-  central-entry count breach or missing/unreadable document entry. Malformed
-  markup is bounded best effort, not a full document validator. Local DOCX/HTML
-  parsing remains unchanged.
+  Local and edge Gmail reads share `googleAttachmentRead.ts` for DOCX and HTML
+  extraction, with the same limits (Task-1621). DOCX filters required
+  document/header/footer XML before asynchronous inflation, processes document
+  first, and inspects at most 256 central-directory entries, including
+  irrelevant members. It consumes at most 256 KiB expanded bytes per XML entry
+  and 2 MiB cumulatively per attachment, in 16 KiB inflation chunks. HTML bodies
+  and attachments use the same 256 KiB per-part / 2 MiB cumulative budgets;
+  multipart HTML body normalization debits its cumulative budget across parts.
+  Linear markup scanning retains bounded tag/entity state, suppresses
+  script/style raw text until its matching closing marker, and yields/checks
+  cancellation every 16,384 input code units. Streams are destroyed on early
+  completion or abort. Scanning/inflation stops at resource or preview text
+  limits, retaining usable opening text and marking truncation. Large ordinary
+  documents are not skipped merely because their XML exceeds 256 KiB. Markup
+  overhead can mean fewer text characters than requested. Only if no usable
+  bounded extraction is possible does an attachment get the same skip note;
+  examples include no usable prefix before a cap, a central-entry count breach
+  or missing/unreadable document entry. Malformed markup is bounded best effort,
+  not a full document validator. Local reads use the same extractor, caps and
+  markup semantics; only their skip note differs,
+  `Attachment: <name> (not read: too large)`, budgeted the same way.
+  `attachmentFits` stays edge-only: locally every declared size is fetched.
 
   **Texts**, answered `tool_error`, never Google's status line, body, reason, a
   header or an input value: input refusals use the local wording without the

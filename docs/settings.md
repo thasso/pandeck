@@ -428,7 +428,8 @@ truncated. Edge DOCX and HTML body/attachment extraction is also bounded, but
 keeps usable opening text and marks it truncated when the extraction or preview
 text budget is reached. Only when no usable bounded extraction is possible does
 an attachment get the same skip note. See `docs/workers.md` "Google reads" for
-exact extraction limits and tradeoffs. Local extraction is unchanged.
+exact extraction limits and tradeoffs. Local mode uses the same bounded
+extraction; its note reads `Attachment: <name> (not read: too large)`.
 
 A local Google token stays stored and unread by the agent tools and preview
 routes in client mode; the local OAuth routes are unchanged, so a settings card
