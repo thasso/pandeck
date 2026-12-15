@@ -270,11 +270,39 @@
  *   enqueued. Else `{ok: false, code}`, `code` one of `TEMPO_API_FAILURES`,
  *   never upstream text. Retrying is Pandeck's decision.
  *
+ * The user's settings profile (1.19, Task-1652, `settingsProfiles.ts`):
+ * non-secret settings as state-change events (`docs/state-sync.md`), ids
+ * setting paths plus the metadata id `@profile` (`{initialized: true}`,
+ * present once initialized), an event `{kind: "upsert", id, revision,
+ * value}` or `{kind: "delete", id, revision}`. Every answer and push names
+ * the store's `namespace`; revisions compare only within it and the user.
+ *
+ * - `settings.subscribe {digest?}` answers `{namespace, seq, events}`, an
+ *   upsert per live id, or with `digest: true` `{namespace, seq, entries:
+ *   [{id, revision}]}`. `seq` is the user's last `settings.events` frame.
+ * - `settings.items {ids}` (1-512 distinct ids) answers `{namespace,
+ *   events}` for the ids that exist; it carries no `seq`.
+ * - `settings.write {events, mode?}` answers `{revisions: [{id,
+ *   revision}]}` for the touched ids only. Events (at most 512, distinct
+ *   paths) carry `kind`, `id` and an upsert's `value`, never a revision or
+ *   `@profile`. A plain write needs an initialized profile
+ *   (`not_initialized`); `mode: "initialize"` only an uninitialized one
+ *   (`already_initialized`), and it upserts `@profile` with the entries in
+ *   one revision even when there are none; `mode: "replace"` takes upserts
+ *   only, upserts `@profile` and deletes every path it does not name. An
+ *   upsert equal to the stored value (canonical JSON) touches nothing; a
+ *   batch touching nothing bumps and pushes nothing.
+ * - Refusals are one of `SETTINGS_FAILURES` with its fixed text,
+ *   `invalid_params`, or `STATE_WRITE_FAILED`; never a path or value.
+ *
  * Gateway → client: `accounts.changed {accounts}`, the full list after any
  * change, and `logins.event {loginId, accountId, event}`, each answered `{}`.
  * From 1.13 (Task-1551), `tools.changed {}` after the user's tool exposure
  * policy changed, only to that user's 1.13 connections, answered `{}`: the
- * client lists the tools again.
+ * client lists the tools again. From 1.19, `settings.events {namespace, seq,
+ * events}` carries exactly a write's touched events to every 1.19
+ * connection of that user, the writer's included, answered `{}`; `seq` is
+ * per user, in edge memory, one more per frame.
  */
 import { createHash } from "node:crypto";
 import type { Payload } from "../workerProtocol/codec.ts";
@@ -296,6 +324,21 @@ import type { LeaseProvider } from "./leases.ts";
 import type { LoginEvent, LoginStart } from "./logins.ts";
 import { isLeaseProvider, isProfileId } from "./profiles.ts";
 import { isOwnerId } from "./state.ts";
+import {
+  SETTINGS_BATCH_MAX,
+  SETTINGS_ENTRIES_MAX,
+  SETTINGS_PROFILE_ID,
+  boundedSettingsValue,
+  isProfileMetadata,
+  isRevision,
+  isSettingId,
+  isSettingPath,
+  isSettingsNamespace,
+  type SettingsEvent,
+  type SettingsRefusal,
+  type SettingsWriteEvent,
+  type SettingsWriteMode,
+} from "./settingsProfiles.ts";
 import { isPandeckHostedTool } from "./toolExposure.ts";
 import { INVALID_PARAMS } from "./controlMethods.ts";
 import type {
@@ -325,10 +368,11 @@ import type {
  * Context7 and Brave `integrations.status` and `client.hello` instance.
  * 1.16 (Task-1616) adds `accounts.update`; 1.17 adds `logins.clear` and
  * `loginRunning`; 1.18 (Task-1645) adds the accounts' `enterprise` and
- * `priority`, listed and changed through `accounts.update`. Every 1.x peer
- * still connects.
+ * `priority`, listed and changed through `accounts.update`; 1.19
+ * (Task-1652) the settings profile methods and `settings.events`. Every 1.x
+ * peer still connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.18";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.19";
 export const JIRA_API_MINOR = 10;
 /** The minor that adds `keyed.api` (Task-1609): Pandeck sends it to no older edge. */
 export const KEYED_API_MINOR = 11;
@@ -383,6 +427,12 @@ export const LOGIN_CLEAR_MINOR = 17;
  */
 export const ACCOUNT_ROUTING_MINOR = 18;
 
+/**
+ * The minor that adds the settings profile methods and `settings.events`
+ * (Task-1652): pushed only to 1.19 peers, called by Pandeck on no older edge.
+ */
+export const SETTINGS_MINOR = 19;
+
 /** A handshake version as a log may show it: the pattern's, else `unknown`. */
 export function shownClientVersion(version: string | undefined): string {
   return version !== undefined && CLIENT_VERSION_RE.test(version)
@@ -427,11 +477,17 @@ export const CLIENT_METHODS = {
   jiraApi: "jira.api",
   keyedApi: "keyed.api",
   tempoApi: "tempo.api",
+  /** 1.19 (Task-1652). */
+  settingsSubscribe: "settings.subscribe",
+  settingsItems: "settings.items",
+  settingsWrite: "settings.write",
   /** Gateway → client. */
   accountsChanged: "accounts.changed",
   loginEvent: "logins.event",
   /** Gateway → client, 1.13 (Task-1551). */
   toolsChanged: "tools.changed",
+  /** Gateway → client, 1.19 (Task-1652). */
+  settingsEvents: "settings.events",
 } as const;
 
 /** The client's certificate is unknown or revoked: the connection ends. */
@@ -2719,4 +2775,258 @@ function consistent(answer: ApplyAnswer, parts: unknown[]): ApplyAnswer {
   if (answer.effects === "none" && parts.includes("possible"))
     malformed("apply answer (its effects disagree)");
   return answer;
+}
+
+/**
+ * The settings profile methods' failures (1.19, Task-1652), each with one
+ * fixed text that names no path or value.
+ */
+export const SETTINGS_FAILURES: Record<SettingsRefusal, string> = {
+  settings_unavailable: "The gateway cannot read its settings profiles.",
+  already_initialized: "The settings profile is already initialized.",
+  not_initialized: "The settings profile is not initialized yet.",
+  settings_too_large: "The settings change exceeds the gateway's limits.",
+};
+
+export function settingsFailure(code: SettingsRefusal): never {
+  throw new WorkerMethodError(code, SETTINGS_FAILURES[code]);
+}
+
+function settingsBody(payload: Payload, what: string): Record<string, unknown> {
+  const body = record(payload.json);
+  if (!body || hasStreams(payload)) invalid(what);
+  return body;
+}
+
+/** `settings.subscribe {digest?}`: whether the client asks for a digest. */
+export function decodeSettingsSubscribe(payload: Payload): boolean {
+  const body = settingsBody(payload, "settings.subscribe request");
+  if (
+    Object.keys(body).some((key) => key !== "digest") ||
+    (Object.hasOwn(body, "digest") && typeof body.digest !== "boolean")
+  )
+    invalid("settings.subscribe request");
+  return body.digest === true;
+}
+
+/** `settings.items {ids}`: 1-512 distinct setting ids, `@profile` allowed. */
+export function decodeSettingsItems(payload: Payload): string[] {
+  const body = settingsBody(payload, "settings.items request");
+  if (!exactKeys(body, ["ids"]) || !Array.isArray(body.ids))
+    invalid("settings.items request");
+  const ids: unknown[] = body.ids;
+  if (ids.length === 0) invalid("settings.items request");
+  if (ids.length > SETTINGS_BATCH_MAX) settingsFailure("settings_too_large");
+  if (!ids.every(isSettingId) || new Set(ids).size !== ids.length)
+    invalid("setting id");
+  return ids;
+}
+
+const SETTINGS_WRITE_MODES = new Set<unknown>(["initialize", "replace"]);
+
+/**
+ * `settings.write {events, mode?}`: at most 512 events on distinct setting
+ * paths (never `@profile`), no revision, upserts only with `replace`, each
+ * value within its bounds.
+ */
+export function decodeSettingsWrite(payload: Payload): {
+  events: SettingsWriteEvent[];
+  mode?: SettingsWriteMode;
+} {
+  const body = settingsBody(payload, "settings.write request");
+  if (
+    Object.keys(body).some((key) => key !== "events" && key !== "mode") ||
+    !Array.isArray(body.events) ||
+    (Object.hasOwn(body, "mode") && !SETTINGS_WRITE_MODES.has(body.mode))
+  )
+    invalid("settings.write request");
+  const mode = body.mode as SettingsWriteMode | undefined;
+  const raw: unknown[] = body.events;
+  if (raw.length > SETTINGS_BATCH_MAX) settingsFailure("settings_too_large");
+  const seen = new Set<string>();
+  const events = raw.map((value): SettingsWriteEvent => {
+    const event = record(value);
+    if (!event || !isSettingPath(event.id) || seen.has(event.id))
+      invalid("settings event");
+    seen.add(event.id);
+    if (event.kind === "delete" && mode !== "replace") {
+      if (!exactKeys(event, ["kind", "id"])) invalid("settings event");
+      return { kind: "delete", id: event.id };
+    }
+    if (event.kind !== "upsert" || !exactKeys(event, ["kind", "id", "value"]))
+      invalid("settings event");
+    if (boundedSettingsValue(event.value) === undefined)
+      settingsFailure("settings_too_large");
+    return { kind: "upsert", id: event.id, value: event.value };
+  });
+  return { events, ...(mode === undefined ? {} : { mode }) };
+}
+
+/**
+ * The events of an edge's settings answer or frame: at most `max`, distinct
+ * ids, each value within its bounds, `@profile` only as its metadata upsert.
+ */
+function decodeSettingsEvents(
+  value: unknown,
+  max: number,
+  upsertsOnly: boolean,
+  what: string,
+): SettingsEvent[] {
+  if (!Array.isArray(value) || value.length > max) malformed(what);
+  const seen = new Set<string>();
+  return value.map((item: unknown): SettingsEvent => {
+    const event = record(item);
+    if (
+      !event ||
+      !isSettingId(event.id) ||
+      seen.has(event.id) ||
+      !isRevision(event.revision)
+    )
+      malformed(what);
+    seen.add(event.id);
+    if (
+      event.kind === "delete" &&
+      !upsertsOnly &&
+      event.id !== SETTINGS_PROFILE_ID &&
+      exactKeys(event, ["kind", "id", "revision"])
+    )
+      return { kind: "delete", id: event.id, revision: event.revision };
+    if (
+      event.kind !== "upsert" ||
+      !exactKeys(event, ["kind", "id", "revision", "value"]) ||
+      boundedSettingsValue(event.value) === undefined ||
+      (event.id === SETTINGS_PROFILE_ID && !isProfileMetadata(event.value))
+    )
+      malformed(what);
+    return {
+      kind: "upsert",
+      id: event.id,
+      revision: event.revision,
+      value: event.value,
+    };
+  });
+}
+
+/** Every live id plus `@profile`. */
+const SETTINGS_SNAPSHOT_MAX = SETTINGS_ENTRIES_MAX + 1;
+/** A replace's upserts and deletes, plus `@profile`. */
+const SETTINGS_FRAME_MAX = 2 * SETTINGS_ENTRIES_MAX + 1;
+
+const isSeq = (value: unknown): value is number =>
+  Number.isSafeInteger(value) && (value as number) >= 0;
+
+export interface SettingsSnapshotAnswer {
+  namespace: string;
+  seq: number;
+  events: SettingsEvent[];
+}
+
+export interface SettingsDigestAnswer {
+  namespace: string;
+  seq: number;
+  entries: { id: string; revision: number }[];
+}
+
+/** An edge's `settings.subscribe` answer, snapshot or digest as asked. */
+export function decodeSettingsSubscribeAnswer(
+  payload: Payload,
+  digest: false,
+): SettingsSnapshotAnswer;
+export function decodeSettingsSubscribeAnswer(
+  payload: Payload,
+  digest: true,
+): SettingsDigestAnswer;
+export function decodeSettingsSubscribeAnswer(
+  payload: Payload,
+  digest: boolean,
+): SettingsSnapshotAnswer | SettingsDigestAnswer {
+  const what = "settings snapshot";
+  const answer = record(payload.json);
+  if (
+    !answer ||
+    hasStreams(payload) ||
+    !exactKeys(answer, ["namespace", "seq", digest ? "entries" : "events"]) ||
+    !isSettingsNamespace(answer.namespace) ||
+    !isSeq(answer.seq)
+  )
+    malformed(what);
+  const { namespace, seq } = answer;
+  if (!digest)
+    return {
+      namespace,
+      seq,
+      events: decodeSettingsEvents(
+        answer.events,
+        SETTINGS_SNAPSHOT_MAX,
+        true,
+        what,
+      ),
+    };
+  const entries = answer.entries;
+  if (!Array.isArray(entries) || entries.length > SETTINGS_SNAPSHOT_MAX)
+    malformed(what);
+  const seen = new Set<string>();
+  return {
+    namespace,
+    seq,
+    entries: entries.map((item: unknown) => {
+      const entry = record(item);
+      if (
+        !entry ||
+        !exactKeys(entry, ["id", "revision"]) ||
+        !isSettingId(entry.id) ||
+        seen.has(entry.id) ||
+        !isRevision(entry.revision)
+      )
+        malformed(what);
+      seen.add(entry.id);
+      return { id: entry.id, revision: entry.revision };
+    }),
+  };
+}
+
+/** An edge's `settings.items` answer: upserts only, no `seq`. */
+export function decodeSettingsItemsAnswer(payload: Payload): {
+  namespace: string;
+  events: SettingsEvent[];
+} {
+  const what = "settings items answer";
+  const answer = record(payload.json);
+  if (
+    !answer ||
+    hasStreams(payload) ||
+    !exactKeys(answer, ["namespace", "events"]) ||
+    !isSettingsNamespace(answer.namespace)
+  )
+    malformed(what);
+  return {
+    namespace: answer.namespace,
+    events: decodeSettingsEvents(answer.events, SETTINGS_BATCH_MAX, true, what),
+  };
+}
+
+/** A `settings.events` frame from the edge: at least one event, `seq` ≥ 1. */
+export function decodeSettingsEventsFrame(payload: Payload): {
+  namespace: string;
+  seq: number;
+  events: SettingsEvent[];
+} {
+  const what = "settings.events frame";
+  const frame = record(payload.json);
+  if (
+    !frame ||
+    hasStreams(payload) ||
+    !exactKeys(frame, ["namespace", "seq", "events"]) ||
+    !isSettingsNamespace(frame.namespace) ||
+    !isRevision(frame.seq)
+  )
+    malformed(what);
+  const events = decodeSettingsEvents(
+    frame.events,
+    SETTINGS_FRAME_MAX,
+    false,
+    what,
+  );
+  if (events.length === 0) malformed(what);
+  return { namespace: frame.namespace, seq: frame.seq, events };
 }

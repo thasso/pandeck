@@ -2068,7 +2068,7 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.18`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.19`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
@@ -2080,9 +2080,10 @@ path above.
   token, Slack and Google, Task-1631 and Task-1464, 1.15 status for Forgejo,
   Context7 and Brave plus the Forgejo instance in hello, Task-1632, 1.16
   `accounts.update` and 1.17 `logins.clear` and `loginRunning`, Task-1616, 1.18
-  the accounts' `enterprise` and `priority`, Task-1645. A peer of any 1.x
-  connects). The edge and Pandeck's link speak 1.18. The relay's git credential
-  helper (`relay/gitCredential.ts`) deliberately announces 1.12: it makes one
+  the accounts' `enterprise` and `priority`, Task-1645, 1.19 the settings
+  profile methods and `settings.events`, Task-1652. A peer of any 1.x connects).
+  The edge and Pandeck's link speak 1.19. The relay's git credential helper
+  (`relay/gitCredential.ts`) deliberately announces 1.12: it makes one
   `github.credential` request and answers no gateway request, so announcing 1.13
   would invite `tools.changed` pushes it never serves. 1.12 has the PAT minor it
   needs. On the worker protocol's framing, `client.hello {}` answers
@@ -2123,6 +2124,47 @@ path above.
   compatible account, with no token file; `accounts.remove` removes it and its
   key. Rename and the gateway-owned enable toggle are supported for compatible
   accounts and logins through `accounts.update` from gateway-client 1.16.
+- **Settings profile** (1.19, Task-1652; `gateway/settingsProfiles.ts`). The
+  edge keeps one non-secret settings profile (`"default"`) per gateway user in
+  `<stateDir>/settingsProfiles.json` (0600,
+  `{v: 1, storeId, users: [{userId, profile, revision, entries: [{id, revision, value}]}]}`)
+  and serves it as state-change events (`docs/state-sync.md`). Ids are setting
+  paths (`^[a-zA-Z][a-zA-Z0-9]*(\.[a-zA-Z][a-zA-Z0-9]*){0,4}$`) plus the
+  metadata id `@profile` (`{initialized: true}`), present once the profile is
+  initialized. An event is `{kind: "upsert", id, revision, value}` or
+  `{kind: "delete", id, revision}`; values are opaque JSON the edge only bounds
+  and compares. Every answer and push carries `namespace`, the store's random
+  persisted `storeId`; revisions compare only within one namespace and user, so
+  a deleted store (new id) or a restored one (lower revisions) is detectable.
+  `settings.subscribe {}` answers `{namespace, seq, events}` (an upsert per live
+  id), `{digest: true}` `{namespace, seq, entries: [{id, revision}]}`;
+  `settings.items {ids}` (1-512 distinct ids) answers `{namespace, events}` for
+  the ids that exist, with no `seq`; `settings.write {events, mode?}` answers
+  `{revisions: [{id, revision}]}` for the touched ids only. Write events carry
+  `kind`, `id` and an upsert's `value`, never a revision or `@profile`. A plain
+  write needs an initialized profile (`not_initialized`); `mode: "initialize"`
+  is a compare-and-set on an uninitialized one (`already_initialized`) that
+  upserts `@profile` and the entries in one revision, even with no entries;
+  `mode: "replace"` takes upserts only, upserts `@profile` and deletes every
+  path it does not name. An upsert whose canonical JSON equals the stored value
+  touches nothing, and a batch touching nothing bumps and pushes nothing. The
+  one write seam bumps the user's persisted counter once per touching batch,
+  stamps the touched ids, writes the file before memory and returns exactly the
+  touched events, which the edge pushes as
+  `settings.events {namespace, seq, events}` to every 1.19 connection of that
+  user, the writer's included; `seq` is per user, in edge memory, one more per
+  frame, and a failed send is logged, never retried. Bounds: a value's canonical
+  JSON at most 64 KiB and 32 levels deep, at most 512 live paths and 1 MiB of
+  serialized entries per profile after a write, at most 512 events per write.
+  Refusals are fixed texts (`SETTINGS_FAILURES`: `settings_unavailable`,
+  `already_initialized`, `not_initialized`, `settings_too_large`),
+  `invalid_params` or `state_write_failed`, never a path or value. A missing
+  file is an empty store whose `storeId` is persisted at open. Parsing is
+  strict, unlike `toolExposure.json`: a read failure, invalid JSON, another
+  version or any malformed or duplicate record makes the whole store unavailable
+  until the edge restarts, every method refused `settings_unavailable` and the
+  file untouched, so an unreadable profile never looks uninitialized. A profile
+  stays when its user is removed, inert.
 - **Logins** (Task-1385, M11; the edge's `gateway/logins.ts`, the vault's
   `gateway/vaultLogins.ts` behind `VaultPort.login`):
   `logins.start {kind, accountId?, name?}` answers `{loginId, accountId}`; the
