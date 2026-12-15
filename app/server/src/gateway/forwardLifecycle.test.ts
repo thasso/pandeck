@@ -19,6 +19,12 @@ import {
   issueLeafCertificate,
   loadOrCreateCa,
 } from "../packageProxy/certificateAuthority.ts";
+import {
+  echoGrowth,
+  hasEcho,
+  oracleForms,
+  syntheticEchoSecret,
+} from "../test/credentialOracle.ts";
 import { LeaseTable } from "./leases.ts";
 import { MachinePool } from "./machinePool.ts";
 import { createRequestLog } from "./requestLog.ts";
@@ -954,6 +960,66 @@ for (const key of [SCRUB_KEY, "none"])
     await vi.waitFor(() => assert.equal(r.entries().length, 1));
     for (const line of r.lines) assert.ok(!line.includes(key));
   });
+
+test("compatible errors scrub derived forms, body fragments and projected headers", async () => {
+  const key = syntheticEchoSecret("compatible error");
+  const r = await scrubRig({ key });
+  const { answer } = r.call();
+  const up = await r.nextConnection();
+  const forms = oracleForms({ accessToken: key });
+  const piece = forms[1]!.slice(12, 28);
+  const body = [...forms, piece].join("~");
+  up.socket.end(
+    `HTTP/1.1 422 Unprocessable Content\r\ncontent-type: text/plain\r\nx-echo: ${piece}\r\ncontent-length: ${body.length}\r\n\r\n${body}`,
+  );
+  const got = await answer;
+  assert.equal(got.status, 422);
+  assert.equal(got.headers["x-echo"] === undefined, true);
+  assert.ok(!hasEcho(got.body, key));
+  assert.ok(
+    got.body.toString() === [...forms, piece].map(() => "[redacted]").join("~"),
+  );
+  assert.equal(got.headers["content-length"], String(got.body.length));
+});
+
+test("a compatible error may grow up to the exact scrub bound", async () => {
+  const key = "7";
+  const r = await scrubRig({ key });
+  const { answer } = r.call();
+  const up = await r.nextConnection();
+  const body = echoGrowth(COMPAT_ERROR_BODY_MAX);
+  up.socket.end(
+    `HTTP/1.1 401 Unauthorized\r\ncontent-length: ${body.length}\r\n\r\n${body}`,
+  );
+  const got = await answer;
+  assert.equal(got.status, 401);
+  assert.equal(got.body.length, COMPAT_ERROR_BODY_MAX);
+  assert.ok(!hasEcho(got.body, key));
+});
+
+test("compatible credential echo failures keep the status and notice, with an operator-only log reason", async () => {
+  for (const [key, body] of [
+    ["redact", "an unsafe redact echo"],
+    ["7", echoGrowth(COMPAT_ERROR_BODY_MAX + 1)],
+  ] as const) {
+    const r = await scrubRig({ key });
+    const { answer } = r.call();
+    const up = await r.nextConnection();
+    up.socket.end(
+      `HTTP/1.1 401 Unauthorized\r\ncontent-length: ${body.length}\r\n\r\n${body}`,
+    );
+    const got = await answer;
+    assert.equal(got.status, 401);
+    assert.ok(got.body.toString() === compatErrorNotice(401));
+    assert.ok(!got.body.includes(GATEWAY_REFUSAL_MARKER));
+    await vi.waitFor(() =>
+      assert.ok(r.lines.some((line) => line.includes("credential_echo"))),
+    );
+    assert.equal(r.entries().at(-1)?.reason, undefined);
+    if (key === "redact")
+      assert.ok(!r.lines.some((line) => hasEcho(line, key)));
+  }
+});
 
 test("V1b: a keyless account's error body streams as it came; the placeholder is no secret", async () => {
   const r = await scrubRig({ keyless: true });

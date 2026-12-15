@@ -22,7 +22,10 @@ import {
   JiraWriteHttpError,
 } from "../jiraMutationErrors.ts";
 import { JiraReadRefusal } from "../jiraRead.ts";
-import { assertNoCredential } from "../test/credentialOracle.ts";
+import {
+  assertNoCredential,
+  syntheticEchoSecret,
+} from "../test/credentialOracle.ts";
 import { json, stubJiraFetch } from "../test/jiraEdgeFetch.ts";
 import { jiraConfigOf } from "./atlassian.ts";
 import { FAKE_ACCESS } from "../test/atlassianFake.ts";
@@ -74,7 +77,7 @@ const readError = (status: number, reasons?: readonly string[]) =>
 function describe(err: unknown, credential = CREDENTIAL): string {
   const text = describeWriteFailure(err, credential);
   for (const forbidden of FORBIDDEN)
-    assert.ok(!text.includes(forbidden), `${text} holds ${forbidden}`);
+    assert.equal(text.includes(forbidden), false);
   assertNoCredential(text, credential);
   return text;
 }
@@ -320,10 +323,32 @@ const cflRead = (status: number, reasons?: readonly string[]) =>
 function describeCfl(err: unknown, credential = CREDENTIAL): string {
   const text = describeConfluenceWriteFailure(err, credential);
   for (const forbidden of FORBIDDEN)
-    assert.ok(!text.includes(forbidden), `${text} holds ${forbidden}`);
+    assert.equal(text.includes(forbidden), false);
   assertNoCredential(text, credential);
   return text;
 }
+
+test("both write-failure branches redact derived forms and their pieces", () => {
+  const credential = {
+    ...CREDENTIAL,
+    token: syntheticEchoSecret("Jira and Confluence write reasons"),
+  };
+  const uri = encodeURIComponent(credential.token);
+  const base64Piece = Buffer.from(credential.token)
+    .toString("base64")
+    .slice(5, 21);
+  const reasons = [`near ${uri}; fragment ${base64Piece}`];
+  const jira = describe(writeError(400, reasons), credential);
+  const confluence = describeCfl(cflWrite(400, reasons), credential);
+  assert.ok(
+    jira ===
+      "Jira refused the change (HTTP 400): near [redacted]; fragment [redacted]",
+  );
+  assert.ok(
+    confluence ===
+      "Confluence refused the change (HTTP 400): near [redacted]; fragment [redacted]",
+  );
+});
 
 test("Confluence rule 1: an abort is rethrown, by its name or by a phase signal", () => {
   const abort = new DOMException("aborted", "AbortError");

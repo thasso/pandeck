@@ -20,6 +20,11 @@
  * (pinned by `tempoApi.test.ts`).
  */
 import https from "node:https";
+import {
+  CREDENTIAL_ECHO,
+  credentialForms,
+  credentialMatcher,
+} from "../credentialEcho.ts";
 import { raceAbort } from "./descriptor.ts";
 import { keyOf } from "./keyedApi.ts";
 import type { CredentialOutcome } from "./toolCredential.ts";
@@ -162,7 +167,7 @@ function admit(request: TempoApiRequest): Admitted | undefined {
 }
 
 type Upstream =
-  | { status: number; body: string; retryAfter: string | null }
+  | { status: number; body: Buffer; retryAfter: string | null }
   | { code: "result_too_large" | "failed" | "aborted" };
 
 /** One request to the fixed origin; settles once, whatever happens. */
@@ -224,12 +229,9 @@ function send(
       });
       response.on("aborted", () => finish({ code: "failed" }));
       response.on("error", () => finish({ code: "failed" }));
-      response.on("end", () => {
-        const body = Buffer.concat(chunks).toString("utf8");
-        if (Buffer.byteLength(body, "utf8") > TEMPO_MAX_BODY_BYTES)
-          return finish({ code: "result_too_large" });
-        finish({ status, body, retryAfter });
-      });
+      response.on("end", () =>
+        finish({ status, body: Buffer.concat(chunks), retryAfter }),
+      );
     });
     req.end(call.body);
   });
@@ -277,6 +279,7 @@ export function createTempoApi(
           ? { ok: false, code: "timeout" }
           : { ok: false, code: "failed" };
     let answer: TempoApiAnswer = { ok: false, code: "failed" };
+    let credentialEcho = false;
     try {
       const outcome = await raceAbort(caller.key(signal), signal);
       const token = outcome.ok ? keyOf(outcome.credential) : undefined;
@@ -294,13 +297,37 @@ export function createTempoApi(
               ? ended()
               : { ok: false, code: upstream.code };
         else {
-          const ok = { ok: true as const, ...upstream };
-          // Never an answer that could end the client's connection: the
-          // exact bytes it takes once serialized, escapes included.
-          answer =
-            Buffer.byteLength(JSON.stringify(ok)) > TEMPO_MAX_ANSWER_BYTES
-              ? { ok: false, code: "result_too_large" }
-              : ok;
+          const matcher = credentialMatcher(credentialForms(token));
+          const scrubbed = matcher.scrubText(
+            upstream.body,
+            TEMPO_MAX_BODY_BYTES,
+          );
+          if (scrubbed.kind === "unsafe") {
+            credentialEcho = true;
+            answer = { ok: false, code: "failed" };
+          } else if (scrubbed.kind === "too_large") {
+            credentialEcho = scrubbed.credentialEcho;
+            answer = { ok: false, code: "result_too_large" };
+          } else {
+            const ok = {
+              ok: true as const,
+              status: upstream.status,
+              body: scrubbed.body,
+              retryAfter:
+                upstream.retryAfter !== null &&
+                !matcher.holds(upstream.retryAfter)
+                  ? upstream.retryAfter
+                  : null,
+            };
+            // Never an answer that could end the client's connection: the
+            // exact bytes it takes once serialized, escapes included.
+            if (
+              Buffer.byteLength(JSON.stringify(ok)) > TEMPO_MAX_ANSWER_BYTES
+            ) {
+              credentialEcho = scrubbed.kind === "scrubbed";
+              answer = { ok: false, code: "result_too_large" };
+            } else answer = ok;
+          }
         }
       }
     } catch {
@@ -309,7 +336,7 @@ export function createTempoApi(
       if (!caller.onSettled) release();
     }
     log(
-      `tempo.api: ${call.name} ${answer.ok ? answer.status : answer.code} ${
+      `tempo.api: ${call.name} ${credentialEcho ? CREDENTIAL_ECHO : answer.ok ? answer.status : answer.code} ${
         Date.now() - start
       }ms`,
     );

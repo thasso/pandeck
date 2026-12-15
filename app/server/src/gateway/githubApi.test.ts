@@ -23,7 +23,14 @@ import {
   type GithubResponder,
 } from "../test/githubFake.ts";
 import {
+  echoGrowth,
+  hasEcho,
+  oracleForms,
+  syntheticEchoSecret,
+} from "../test/credentialOracle.ts";
+import {
   GITHUB_API_FAILURES,
+  decodeGithubApiAnswer,
   decodeGithubApiRequest,
 } from "./clientMethods.ts";
 import {
@@ -1786,6 +1793,61 @@ test("an answer over the cap is github_too_large; one at the cap passes", async 
     /^github\.api: repo\.get github_too_large \d+ms via user$/,
   );
   assert.equal(api.inFlight, 0);
+});
+
+test("GitHub success and error echoes are scrubbed and matching allowlisted headers omitted", async () => {
+  for (const status of [200, 422]) {
+    const token = syntheticEchoSecret(`github user ${status}`);
+    const forms = oracleForms({ accessToken: token });
+    const { api } = edge(stubVault(() => view(LOGIN, token)));
+    fake.script.repo = (_seen, res) => {
+      res.raw.writeHead(status, {
+        etag: forms[1]!,
+        link: forms[2]!,
+        "x-ratelimit-resource": token.slice(3, 19),
+        "x-ratelimit-remaining": "3000",
+      });
+      res.raw.end(forms.join("~"));
+    };
+    const got = decodeGithubApiAnswer(
+      await api.call(
+        payloadOf({ method: "GET", path: `/repos/${OWNER}/${REPO}` }),
+        CLIENT,
+        new AbortController().signal,
+      ),
+    );
+    assert.equal(got.status, status);
+    assert.ok(Object.keys(got.headers).join() === "x-ratelimit-remaining");
+    assert.ok(!hasEcho(got.body, token));
+    assert.ok(got.body === forms.map(() => "[redacted]").join("~"));
+  }
+});
+
+test("GitHub growth stays under the cap, and an unsafe scrub uses the fixed failure", async () => {
+  const request = payloadOf({ method: "GET", path: `/repos/${OWNER}/${REPO}` });
+  const c = new AbortController().signal;
+  const { api } = edge(
+    stubVault(() => view(LOGIN, "7")),
+    { maxAnswerBytes: 100 },
+  );
+  fake.script.repo = (_seen, res) => res.raw.end(echoGrowth(100));
+  const got = decodeGithubApiAnswer(await api.call(request, CLIENT, c));
+  assert.equal(got.body.length, 100);
+  assert.ok(!hasEcho(got.body, "7"));
+  fake.script.repo = (_seen, res) => res.raw.end(echoGrowth(101));
+  assert.equal(
+    (await failure(api.call(request, CLIENT, c))).code,
+    "github_too_large",
+  );
+
+  const token = "redact";
+  const unsafe = edge(stubVault(() => view(LOGIN, token)));
+  fake.script.repo = (_seen, res) => res.raw.end(token);
+  const denied = await failure(unsafe.api.call(request, CLIENT, c));
+  assert.equal(denied.code, "github_unreachable");
+  assert.equal(denied.message, GITHUB_API_FAILURES.github_unreachable);
+  assert.ok(unsafe.logs[0]?.includes("credential_echo"));
+  assert.ok(!unsafe.logs.some((line) => hasEcho(line, token)));
 });
 
 test("the deadline ends a silent GitHub: github_unreachable, logged as timeout", async () => {

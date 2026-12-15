@@ -25,15 +25,14 @@
  * One bounded exception, `/compat` non-2xx answers only (Task-1610 D9): the
  * edge asks the endpoint for `identity` encoding, and holds an error answer's
  * head back while it collects the body, at most `COMPAT_ERROR_BODY_MAX`
- * bytes and `COMPAT_ERROR_BODY_DEADLINE_MS` from its headers. The body then
- * goes out once with every literal occurrence of the key replaced by
- * `[redacted]`. A compressed, declared-oversized, oversized, unfinished or
- * too-slow body is withheld: the upstream is destroyed, never drained, and
- * the client gets {@link compatErrorNotice}, which keeps the upstream status
- * and is no gateway refusal. A client that closes meanwhile cancels the
- * upstream and the timer. A header whose value holds the key is dropped on
- * any `/compat` answer. This guards against an endpoint echoing the literal
- * key; a 2xx body, or a transformed key, passes as it came.
+ * bytes and `COMPAT_ERROR_BODY_DEADLINE_MS` from its headers. On errors,
+ * credential forms and their 16-byte pieces are scrubbed from the body and
+ * cause matching headers to be dropped. A compressed, oversized, unfinished,
+ * too-slow or unsafe body is withheld. The client gets {@link compatErrorNotice},
+ * which keeps the upstream status and is no gateway refusal. An exceeded read
+ * bound destroys the upstream, never drains it; a client that closes meanwhile
+ * cancels the upstream and timer. Success bodies still stream unchanged, with
+ * the existing literal key check on header values.
  *
  * On a client's model port, a bearer that is not lease-shaped, or none, takes
  * the machine path (Task-1424, `machinePool.ts`): only a loopback `Host` and no
@@ -68,6 +67,12 @@ import http from "node:http";
 import https from "node:https";
 import { performance } from "node:perf_hooks";
 import { Transform, type Duplex } from "node:stream";
+import {
+  CREDENTIAL_ECHO,
+  CREDENTIAL_REDACTED,
+  credentialForms,
+  credentialMatcher,
+} from "../credentialEcho.ts";
 import type { CompatTarget, CompatUpstream } from "./compatUpstream.ts";
 import {
   isLeaseShaped,
@@ -177,7 +182,7 @@ export const COMPAT_ERROR_BODY_MAX = 64 * 1024;
 /** A `/compat` error body must end this long after its headers. */
 export const COMPAT_ERROR_BODY_DEADLINE_MS = 10_000;
 /** What replaces the key in a collected `/compat` error body. */
-export const COMPAT_REDACTED = "[redacted]";
+export const COMPAT_REDACTED = CREDENTIAL_REDACTED;
 
 /**
  * The answer a withheld `/compat` error body becomes: the upstream's status,
@@ -199,28 +204,13 @@ function defaultTimer(ms: number, fire: () => void): () => void {
   return () => clearTimeout(timer);
 }
 
-/** Every literal occurrence of `secret` in `body`, replaced. */
-function redacted(body: Buffer, secret: Buffer): Buffer {
-  const parts: Buffer[] = [];
-  let from = 0;
-  for (
-    let at = body.indexOf(secret, from);
-    at !== -1;
-    at = body.indexOf(secret, from)
-  ) {
-    parts.push(body.subarray(from, at), Buffer.from(COMPAT_REDACTED));
-    from = at + secret.length;
-  }
-  if (parts.length === 0) return body;
-  parts.push(body.subarray(from));
-  return Buffer.concat(parts);
-}
-
-/** Raw headers without any whose value holds `secret`. */
-function withoutSecret(raw: readonly string[], secret: string): string[] {
+function keepHeaders(
+  raw: readonly string[],
+  keep: (name: string, value: string) => boolean,
+): string[] {
   const out: string[] = [];
   for (let i = 0; i + 1 < raw.length; i += 2)
-    if (!raw[i + 1]!.includes(secret)) out.push(raw[i]!, raw[i + 1]!);
+    if (keep(raw[i]!, raw[i + 1]!)) out.push(raw[i]!, raw[i + 1]!);
   return out;
 }
 
@@ -1305,7 +1295,9 @@ export function createForwarder(deps: ForwarderDeps): {
       const headers = forwardableRaw(upstreamRes.rawHeaders, ["set-cookie"]);
       res.writeHead(
         status,
-        scrub ? withoutSecret(headers, scrub.secret) : headers,
+        scrub
+          ? keepHeaders(headers, (_, value) => !value.includes(scrub.secret))
+          : headers,
       );
       trace.status = status;
       res.on("finish", () =>
@@ -1334,9 +1326,20 @@ export function createForwarder(deps: ForwarderDeps): {
       let cancelTimer: (() => void) | undefined;
       const clientGone = (): boolean =>
         ended === "client" || trace.ended || res.destroyed;
-      const answer = (body: Buffer, rawHeaders: string[]): void => {
+      const answer = (
+        body: Buffer,
+        rawHeaders: string[],
+        credentialEcho = false,
+      ): void => {
         res.on("finish", () =>
-          done({ text: String(status), outcome: "forwarded", status }),
+          done({
+            text: credentialEcho
+              ? `${status} ${CREDENTIAL_ECHO}`
+              : String(status),
+            outcome: "forwarded",
+            status,
+            ...(credentialEcho ? { reason: CREDENTIAL_ECHO } : {}),
+          }),
         );
         trace.responseBytes += body.length;
         res.writeHead(status, [
@@ -1357,22 +1360,27 @@ export function createForwarder(deps: ForwarderDeps): {
         // Before the destroy: its close must not answer a second time.
         if (how !== "scrubbed") upstreamRes.destroy();
         if (how === "dropped" || clientGone()) return;
-        if (body)
-          return answer(
-            redacted(body, Buffer.from(secret)),
-            withoutSecret(
-              forwardableRaw(upstreamRes.rawHeaders, [
-                "set-cookie",
-                "content-length",
-                "content-encoding",
-              ]),
-              secret,
-            ),
-          );
-        answer(Buffer.from(compatErrorNotice(status)), [
-          "content-type",
-          "application/json",
-        ]);
+        if (body) {
+          const matcher = credentialMatcher(credentialForms(secret));
+          const scrubbed = matcher.scrub(body, COMPAT_ERROR_BODY_MAX);
+          if ("body" in scrubbed)
+            return answer(
+              scrubbed.body,
+              keepHeaders(
+                forwardableRaw(upstreamRes.rawHeaders, [
+                  "set-cookie",
+                  "content-length",
+                  "content-encoding",
+                ]),
+                (name, value) => !matcher.holds(name) && !matcher.holds(value),
+              ),
+            );
+        }
+        answer(
+          Buffer.from(compatErrorNotice(status)),
+          ["content-type", "application/json"],
+          body !== undefined,
+        );
       };
       const onData = (chunk: Buffer): void => {
         size += chunk.length;

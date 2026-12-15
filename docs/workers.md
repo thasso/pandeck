@@ -1254,22 +1254,22 @@ ships in phase 2, on the server's host. Its same-host form:
   it, and any later write prunes keys of accounts the user no longer owns.
 - **`/compat` error answers** (Task-1610). For keyed accounts, a non-2xx
   `/compat` answer's body is collected, at most 64 KiB (`COMPAT_ERROR_BODY_MAX`)
-  and within 10 s of its headers (`COMPAT_ERROR_BODY_DEADLINE_MS`), and every
-  occurrence of the account's key becomes `[redacted]`; headers holding the key
-  are dropped from any `/compat` answer. A compressed body, a declared or actual
-  body over the cap, a missed deadline or an upstream that dies mid-body ends
-  the upstream (destroyed, never drained) and answers a notice instead: the
-  upstream's status and
+  and within 10 s of its headers (`COMPAT_ERROR_BODY_DEADLINE_MS`). Credential
+  forms and their 16-byte pieces are scrubbed from the body and cause matching
+  headers to be dropped. A compressed body, a declared or actual body over the
+  cap, a missed deadline or an upstream that dies mid-body ends the upstream
+  (destroyed, never drained) and answers a notice instead. A scrub that cannot
+  clear the body within the same cap also answers the notice and records
+  `credential_echo` in the request log. The notice keeps the upstream's status:
   `{"error":{"message":"The OpenAI-compatible endpoint answered <status>; its body was withheld …","type":"upstream_error","code":null}}`.
   Neither answer is a gateway refusal (no "Pandeck gateway:"), so a 401 or 429
   classifies exactly as the upstream's own (`providerErrors.ts`). A client that
   closes cancels the collect. Keyless accounts have no key to echo: their error
   answers stay streamed, without this collector or deadline. Credential presence
   is explicit: a configured key whose literal value is `none` is scrubbed like
-  every other key; only the keyless placeholder is exempt. This guards only
-  against an endpoint echoing the literal key back to the client host in an
-  error; it does not catch a key in a 2xx body or in a transformed form, and the
-  endpoint itself holds the key.
+  every other key; only the keyless placeholder is exempt. A keyed 2xx body
+  still streams unchanged and keeps only the existing literal key check on
+  header values.
 - A refusal the gateway answers itself (an unknown or revoked lease, a route the
   lease does not cover, a profile that needs a new login, an unreadable
   credential, an unreachable upstream, a `/compat` request while its account has
@@ -5146,6 +5146,41 @@ three write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   against GitHub has passed yet; until they do, the behavior above is the
   contract, not a verified result on the packaged runtime.
 
+#### Credential echo
+
+Task-1644 checks the credential actually sent on each protected call. Forms are
+the raw UTF-8 bytes, percent-encoded and JSON-escaped values, padded and
+unpadded base64, and unpadded base64url. Basic auth also contributes the three
+base64 variants of the user and token pair. Touching or overlapping matches
+become one `[redacted]`. The check covers every whole form and its 16-byte
+pieces; it rechecks the finished bytes. If the check or its growth bound fails,
+the client gets the existing code or notice below. The operator log records
+`credential_echo`, never upstream detail.
+
+| Collector                  | Protected status and fields                                                                               | Unsafe / growth failure                                               |
+| -------------------------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `forgejo.api`              | Every status and mode; body, raw `X-Total-Count`, 3xx `Location`                                          | `forgejo_unreachable` / `forgejo_too_large` (byte bodies cut instead) |
+| `github.api`               | Every status; body, `etag`, `link`, `x-ratelimit-*`; user's connection (including App user tokens) or PAT | `github_unreachable` / `github_too_large`                             |
+| `tempo.api`                | Every status; body and `Retry-After`                                                                      | `failed` / `result_too_large`                                         |
+| `jira.api` and `keyed.api` | 2xx body; no upstream header projected and no error body returned                                         | `failed` / `result_too_large`                                         |
+| Keyed `/compat` errors     | Non-2xx body and upstream headers                                                                         | Existing withheld-body notice, same HTTP status                       |
+
+Accepted residuals:
+
+- The model provider relay streams responses from pinned first-party TLS hosts.
+  It does not inspect the stream for echoes.
+- `/compat` 2xx bodies stream because the endpoint and key belong to the user.
+  Keyless `/compat` sends no key to echo.
+- `/github-git/` is pinned to GitHub; rewriting pack bytes would break the git
+  protocol.
+- `tools.call` and `/mcp` success data and downloads are not generally scrubbed.
+  Their errors use fixed or vetted text. This includes GitHub notifications and
+  ref checks (PR #453), whose edge read errors use fixed texts. Refusal of a
+  Slack file containing its own access credential comes with Task-1614.
+- `jira_search_issues` checks whole forms and auth markers in Jira's reasons but
+  allows fragments (D4). The write texts and two-phase answer checks are
+  stricter, as described in ADR-0005.
+
 - **Jira API forwarding** (`gateway-client/1.10`, Task-1399). Pandeck's
   non-agent Jira reads use `jira.api {site, method, path, query?, body?}`
   through the injected tool host. No stream, extra keys or write method is
@@ -5170,7 +5205,10 @@ three write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   `jira_not_allowed`, `jira_busy`, `jira_other_site`, `jira_not_connected`,
   `jira_rejected`, `jira_vault_unavailable`, `jira_http`, `result_too_large`,
   `timeout`, `cancelled`, `failed`. Only `jira_http` carries an upstream status;
-  upstream error text never reaches an answer or log.
+  upstream error text never reaches an answer or log. The 4 MiB body cap applies
+  to both the upstream JSON result and the scrubbed body. The check uses the
+  credential sent, including the Basic pair when used. An unsafe result fails as
+  `failed`; overflow is `result_too_large`.
 
   Readiness requires Jira enabled, a capable connected edge, and its stored
   credential naming `JIRA_HOST`. Not-ready readers await a single-flight
@@ -5202,11 +5240,12 @@ three write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
 
   The host sends a `GET` to the fixed origin (`https://context7.com/api/v2/…`
   with `Authorization: Bearer`, `https://api.search.brave.com/res/v1/web/search`
-  with `X-Subscription-Token`), follows no redirect, and reads a 2xx body under
-  a running 4 MiB bound. Eight slots per client are held until the answer
-  settles; the ninth call gets `keyed_busy` before any vault read. Calls have a
-  30 s deadline. Answers are `{ok:true, body}` or `{ok:false, code, status?}`.
-  Fixed codes are `keyed_not_allowed`, `keyed_not_offered`, `key_not_connected`,
+  with `X-Subscription-Token`), follows no redirect, and reads and scrubs a 2xx
+  body under a 4 MiB bound. An unsafe scrub fails as `failed`; overflow is
+  `result_too_large`. Eight slots per client are held until the answer settles;
+  the ninth call gets `keyed_busy` before any vault read. Calls have a 30 s
+  deadline. Answers are `{ok:true, body}` or `{ok:false, code, status?}`. Fixed
+  codes are `keyed_not_allowed`, `keyed_not_offered`, `key_not_connected`,
   `key_rejected` (401 or 403), `upstream_http` (only it carries the status),
   `keyed_busy`, `timeout`, `cancelled`, `result_too_large`, `vault_locked`,
   `vault_unavailable`, `failed` (a redirect too). Log lines hold service, route,
@@ -5224,8 +5263,8 @@ three write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   asked again after 250, 500 and 1000 ms. Every code has a fixed text naming the
   service; `upstream_http` adds only the status, never the upstream body that
   the local path quotes. A success answer's body is parsed exactly as the local
-  `fetch` body, so tool results are unchanged. `docs/settings.md`, "Context7 and
-  Web Search in client mode", has the Settings side.
+  `fetch` body, after scrubbing. `docs/settings.md`, "Context7 and Web Search in
+  client mode", has the Settings side.
 
 - **Tempo API forwarding** (`gateway-client/1.12`, Task-1608;
   `gatewayTools/tempoApi.ts`, decoded in `gateway/clientMethods.ts`). Pandeck's
@@ -5265,19 +5304,20 @@ three write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   `User-Agent: pandeck-gateway` and `Content-Type` only with a body, follows no
   redirect, and runs a 30 s deadline to the last byte, combined with the
   client's cancel. Every Tempo status, a 3xx included, is an answer
-  `{ok:true, status, body, retryAfter}`: `body` is Tempo's text, at most 16 MiB
-  as received (past it the read stops), `retryAfter` the `Retry-After` value
-  when it is 1-32 characters of `[0-9A-Za-z ,:]`, else null. The exact
-  serialized answer is measured before it is enqueued and refused past 56 MiB
-  (`TEMPO_API_ANSWER_MAX`, Forgejo's ceiling), because JSON escaping can make a
-  body six times longer. Eight slots per client are held until the answer
-  settles (flushed or discarded); a paused peer is ended at the drain bound.
-  Local failures are fixed codes with no upstream text: `tempo_not_allowed`,
-  `tempo_not_offered`, `tempo_busy`, `key_not_connected` (no record, or one that
-  does not decode), `vault_locked`, `vault_unavailable`, `result_too_large`,
-  `timeout`, `cancelled`, `failed` (a reset or no answer). Log lines
-  `tempo.api: <route|none> <status|code> <ms>ms` hold no token, id, query value
-  or body.
+  `{ok:true, status, body, retryAfter}`: `body` is Tempo's text scrubbed within
+  16 MiB (also the upstream read cap). `retryAfter` is the `Retry-After` value
+  when it is 1-32 characters of `[0-9A-Za-z ,:]` and holds no credential
+  material, else null. An unsafe scrub fails as `failed`; overflow is
+  `result_too_large`. The exact serialized answer is measured before it is
+  enqueued and refused past 56 MiB (`TEMPO_API_ANSWER_MAX`, Forgejo's ceiling),
+  because JSON escaping can make a body six times longer. Eight slots per client
+  are held until the answer settles (flushed or discarded); a paused peer is
+  ended at the drain bound. Local failures are fixed codes with no upstream
+  text: `tempo_not_allowed`, `tempo_not_offered`, `tempo_busy`,
+  `key_not_connected` (no record, or one that does not decode), `vault_locked`,
+  `vault_unavailable`, `result_too_large`, `timeout`, `cancelled`, `failed` (a
+  reset or no answer). Log lines `tempo.api: <route|none> <status|code> <ms>ms`
+  hold no token, id, query value or body.
 
   Rollout: deploy the edge and vault first. Pandeck sends `tempo.api` only to an
   edge whose handshake names 1.12 (`TEMPO_API_MINOR`, compared numerically).
@@ -5410,12 +5450,15 @@ three write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   on the edge) and is ended 65 s after an answer was written undrained; the
   vault read 10 s; 15 s from the vault's answer to GitHub's last byte (else
   `github_unreachable`); GitHub's body at most 16 MiB, collected rather than
-  piped (else `github_too_large`); each passed header at most 2 KiB. Each call
-  logs `github.api: <id|none> <status|code> <ms>ms via user|pat|none` (`none`
-  when no credential was chosen), never an owner, repository, number, branch,
-  query value, body, header value or token, and writes nothing. Pandeck queues
-  its calls FIFO, 8 in flight and 256 waiting (else `queue_full`), bounds each
-  at 20 s (`timeout`), and retries `github_busy` after 250, 500 and 1,000 ms.
+  piped (else `github_too_large`); each passed header at most 2 KiB. The body on
+  every status is scrubbed within the cap and matching allowlisted headers are
+  dropped. An unsafe scrub fails as `github_unreachable`; overflow is
+  `github_too_large`. Each call logs
+  `github.api: <id|none> <status|code> <ms>ms via user|pat|none` (`none` when no
+  credential was chosen), never an owner, repository, number, branch, query
+  value, body, header value or token, and writes nothing. Pandeck queues its
+  calls FIFO, 8 in flight and 256 waiting (else `queue_full`), bounds each at 20
+  s (`timeout`), and retries `github_busy` after 250, 500 and 1,000 ms.
 
   | Code                       | When                                                        |
   | -------------------------- | ----------------------------------------------------------- |
@@ -5525,14 +5568,16 @@ three write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   HTTPS request to the pinned host with a head rebuilt from scratch and
   `Authorization: token <token>`, and follows no redirect. Answers:
   `{status, totalCount, location, body, truncated, login}` whatever Forgejo's
-  status, `location` only on a 3xx, `body` base64 in every mode. Bounds: 16 MiB
-  and 15 s; contents 40 MiB and 60 s; `mode: "bytes"` (raw downloads) takes
-  `maxBytes` (at most 25 MiB) and answers the bytes as received, `truncated`
-  past it. The serialized answer is at most 56 MiB, checked exactly before it is
-  queued (`forgejo_too_large`); larger upstream bodies are `forgejo_too_large`
-  too, and a timeout or network error `forgejo_unreachable`. A slot is held
-  until the answer is flushed or discarded, at most the 65 s drain bound; a
-  cancel aborts the upstream. One log line per call:
+  status, with `location` only on a 3xx. The body is scrubbed before base64
+  encoding in every mode, and either header-derived field is null if its raw
+  value holds credential material. Bounds: 16 MiB and 15 s; contents 40 MiB and
+  60 s. `mode: "bytes"` takes `maxBytes` (at most 25 MiB) and sets `truncated`
+  when either the incoming or scrubbed body is cut. It never cuts through an
+  inserted placeholder. The serialized answer is at most 56 MiB, checked exactly
+  before it is queued. Overflow is `forgejo_too_large` except for the byte-body
+  cut. Unsafe scrubs, timeouts and network errors are `forgejo_unreachable`. A
+  slot is held until the answer is flushed or discarded, at most the 65 s drain
+  bound; a cancel aborts the upstream. One log line per call:
   `forgejo.api: <id|none> <status|code> <ms>ms`.
 
   Accepted exposure (D-C, alongside P5-D4 above): any process that can reach the

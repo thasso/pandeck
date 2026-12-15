@@ -1,5 +1,15 @@
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  KEYED_API_MAX_ANSWER_BYTES,
+  decodeKeyedApiAnswer,
+} from "../gateway/clientMethods.ts";
+import {
+  echoGrowth,
+  hasEcho,
+  oracleForms,
+  syntheticEchoSecret,
+} from "../test/credentialOracle.ts";
+import {
   createKeyedApi,
   type KeyedApiCaller,
   type KeyedApiRequest,
@@ -105,6 +115,59 @@ it("forwards each route to its fixed origin with the host-built key header", asy
     expect(headers.get("accept")).toBe("application/json");
   }
 });
+
+it("scrubs Context7 and Brave success bodies against the service key", async () => {
+  for (const request of [resolve, search]) {
+    const token = syntheticEchoSecret(request.service);
+    const forms = oracleForms({ accessToken: token });
+    vi.stubGlobal("fetch", async () => new Response(forms.join("~")));
+    const c = caller({
+      ok: true,
+      credential: JSON.stringify({ token, addedAt: 1 }),
+    });
+    const got = decodeKeyedApiAnswer({
+      json: await createKeyedApi(() => {})(request, c),
+    });
+    expect(got.ok).toBe(true);
+    if (!got.ok) return;
+    expect(hasEcho(got.body, token)).toBe(false);
+    expect(got.body === forms.map(() => "[redacted]").join("~")).toBe(true);
+  }
+});
+
+it("uses the real keyed decoder cap after growth and fails closed on a marker collision", async () => {
+  const log = vi.fn<(line: string) => void>();
+  const call = createKeyedApi(log);
+  const c = caller({
+    ok: true,
+    credential: JSON.stringify({ token: "7", addedAt: 1 }),
+  });
+  vi.stubGlobal(
+    "fetch",
+    async () => new Response(echoGrowth(KEYED_API_MAX_ANSWER_BYTES)),
+  );
+  const got = decodeKeyedApiAnswer({ json: await call(resolve, c) });
+  expect(got.ok).toBe(true);
+  if (got.ok) {
+    expect(got.body.length).toBe(KEYED_API_MAX_ANSWER_BYTES);
+    expect(hasEcho(got.body, "7")).toBe(false);
+  }
+  vi.stubGlobal(
+    "fetch",
+    async () => new Response(echoGrowth(KEYED_API_MAX_ANSWER_BYTES + 1)),
+  );
+  const large = await call(resolve, c);
+  expect(!large.ok && large.code).toBe("result_too_large");
+  const token = "redact";
+  vi.stubGlobal("fetch", async () => new Response(token));
+  const unsafe = await call(
+    search,
+    caller({ ok: true, credential: JSON.stringify({ token, addedAt: 1 }) }),
+  );
+  expect(!unsafe.ok && unsafe.code).toBe("failed");
+  expect(log.mock.lastCall?.[0].includes("credential_echo")).toBe(true);
+  expect(log.mock.calls.some(([line]) => hasEcho(line, token))).toBe(false);
+}, 30_000);
 
 it("admits free-text values with newline, tab and 10,000 characters unchanged", async () => {
   const fetch = vi.fn(async () => new Response("{}"));

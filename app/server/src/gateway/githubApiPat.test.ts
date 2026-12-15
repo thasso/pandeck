@@ -15,6 +15,11 @@ import { WorkerMethodError } from "../workerProtocol/connection.ts";
 import type { Payload } from "../workerProtocol/codec.ts";
 import { MARK_READY } from "../githubGraphqlDocuments.ts";
 import {
+  hasEcho,
+  oracleForms,
+  syntheticEchoSecret,
+} from "../test/credentialOracle.ts";
+import {
   startGithubFake,
   type GithubFake,
   type GithubResponder,
@@ -23,6 +28,7 @@ import {
   GATEWAY_CLIENT_VERSION,
   GITHUB_API_FAILURES,
   GITHUB_API_PAT_MINOR,
+  decodeGithubApiAnswer,
   decodeGithubApiRequest,
   gatewayClientSpeaks,
 } from "./clientMethods.ts";
@@ -52,13 +58,14 @@ const viewOf = (
 
 const patOf = (
   user: { login: string; id: number } = ME,
+  token = PAT,
 ): IntegrationRecord => ({
   ok: true,
   credential: encodeGithubPatRecord({
     login: user.login,
     githubUserId: user.id,
-    tokenKind: githubPatKind(PAT)!,
-    token: PAT,
+    tokenKind: githubPatKind(token)!,
+    token,
     addedAt: 1_900_000_000_000,
   }),
 });
@@ -145,6 +152,29 @@ async function callOf(
     return { login: undefined, code: err.code, logs };
   }
 }
+
+test("PAT forwarding scrubs the PAT forms rather than the connection's credential", async () => {
+  for (const status of [200, 422]) {
+    const token =
+      ["gh", "p_"].join("") +
+      syntheticEchoSecret(`PAT ${status}`).replace(/[^a-zA-Z0-9]/g, "");
+    const { api } = edge(
+      stubVault({ github: viewOf(), pat: patOf(ME, token) }),
+    );
+    const forms = oracleForms({ accessToken: token });
+    fake.script.repo = (_seen, res) => {
+      res.raw.writeHead(status, { etag: forms[1]!, link: token.slice(5, 23) });
+      res.raw.end(forms.join("~"));
+    };
+    const got = decodeGithubApiAnswer(
+      await api.call(payloadOf(REPO_GET), CLIENT, new AbortController().signal),
+    );
+    assert.equal(got.status, status);
+    assert.equal(Object.keys(got.headers).length, 0);
+    assert.ok(!hasEcho(got.body, token));
+    assert.ok(got.body === forms.map(() => "[redacted]").join("~"));
+  }
+});
 
 /** Every text a test saw, for the custody check at the end. */
 const seen: string[] = [];

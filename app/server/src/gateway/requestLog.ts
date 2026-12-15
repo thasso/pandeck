@@ -26,6 +26,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
+import { CREDENTIAL_ECHO } from "../credentialEcho.ts";
 import { createPrivateJsonFile } from "../privateJsonFile.ts";
 import type { ClientCredentialClass } from "./requestCredential.ts";
 
@@ -214,7 +215,11 @@ function project(
     pathKey,
     status: entry.status,
     outcome: entry.outcome,
-    ...(entry.reason === undefined ? {} : { reason: entry.reason }),
+    // The operator's text line has the echo classification; the gateway page
+    // retains the upstream status without a new client-visible reason.
+    ...(entry.reason === undefined || entry.reason === CREDENTIAL_ECHO
+      ? {}
+      : { reason: entry.reason }),
     ...(entry.count === undefined ? {} : { count: entry.count }),
     ...(entry.listed === undefined ? {} : { listed: entry.listed }),
     ...(entry.account === undefined ? {} : { account: entry.account }),

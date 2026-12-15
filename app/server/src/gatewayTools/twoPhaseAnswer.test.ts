@@ -20,7 +20,10 @@ import {
   WARNING_FALLBACK,
   type Effects,
 } from "../mutationResultCodec.ts";
-import { assertNoCredential } from "../test/credentialOracle.ts";
+import {
+  assertNoCredential,
+  syntheticEchoSecret,
+} from "../test/credentialOracle.ts";
 import { encodeAtlassianCredential } from "./atlassian.ts";
 import { confluenceOutcomeOf } from "./confluenceMutatePage.ts";
 import type { ApplyContext, AtlassianTokenCredential } from "./descriptor.ts";
@@ -204,6 +207,34 @@ describe("the prepare answer as sent", () => {
       warnings: [],
     });
   });
+});
+
+test("derived token forms withhold prepare and apply data without changing the existing texts", async () => {
+  const credential = {
+    ...FAKE,
+    token: syntheticEchoSecret("tool prepare and apply"),
+  };
+  const ctx = {
+    credential: async () => credential,
+    signal: new AbortController().signal,
+    deadlineAt: Date.now() + 30_000,
+  };
+  const prepared = await runPrepare(
+    ctx,
+    fakePrepare([{ clientId: encodeURIComponent(credential.token) }]),
+  ).then(
+    () => false,
+    (err: unknown) => err instanceof Error && err.message === PROPOSAL_WITHHELD,
+  );
+  expect(prepared).toBe(true);
+  const echo = Buffer.from(credential.token).toString("base64").slice(5, 21);
+  const applied = await runApply(
+    context(credential),
+    fakeProduct({ text: () => echo, outcome: (record) => record }),
+    THREE,
+  );
+  expect(!applied.ok && applied.message === RESULT_WITHHELD).toBe(true);
+  assertNoCredential(applied, credential);
 });
 
 test("F003: a proposal string or key holding a token JSON escaping changes is withheld whole", async () => {

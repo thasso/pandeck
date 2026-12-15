@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test, vi } from "vitest";
+import { syntheticEchoSecret } from "../test/credentialOracle.ts";
 import { DATA_DIR } from "../config.ts";
 import { setRetrySleepForTests } from "../httpRetry.ts";
 import { FAKE_ACCESS, FAKE_CLOUD_ID } from "../test/atlassianFake.ts";
@@ -519,6 +520,28 @@ test("arguments the schema refuses, and an empty JQL, never reach Jira", async (
     message: "jql must not be empty.",
   });
   assert.equal(seen.length, 0);
+});
+
+test("D4 withholds Jira's whole percent-encoded and base64 token echoes", async () => {
+  const credential = { ...FAKE, token: syntheticEchoSecret("Jira search D4") };
+  const caller: ToolCaller = {
+    clientId: "client-1",
+    exposed: () => true,
+    credential: async () => ({
+      ok: true,
+      credential: encodeAtlassianCredential(credential),
+    }),
+  };
+  for (const encoded of [
+    encodeURIComponent(credential.token),
+    Buffer.from(credential.token).toString("base64"),
+  ]) {
+    const answer = await rejectedSearch(
+      { errorMessages: [`near ${encoded}`] },
+      caller,
+    );
+    assert.ok(answer.message === D4_NO);
+  }
 });
 
 test("D4 is unchanged by the write tool's stricter check: a reason that is only a piece of the token still shows (Task-1463 fix-1 F002)", async () => {
