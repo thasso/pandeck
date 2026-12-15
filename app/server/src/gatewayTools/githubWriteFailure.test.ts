@@ -1,10 +1,12 @@
-import { expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { GithubHttpError, GithubOriginRefusal } from "../githubClient.ts";
+import { applyMarkReady } from "../githubPullRequestWrites.ts";
 import {
   GithubMutationError,
   GithubWriteGraphqlError,
   GithubWriteHttpError,
 } from "../githubMutationErrors.ts";
+import { closePullRequestWith } from "../pullRequestCloseSequence.ts";
 import { ToolError } from "./descriptor.ts";
 import type { GithubRoute } from "./github.ts";
 import { runGithubWrite } from "./githubWriteCall.ts";
@@ -134,6 +136,70 @@ for (const phase of ["prepare", "apply"] as const) {
     expect(() =>
       githubWriteFailure(ordinary, user, phase, [AbortSignal.abort()]),
     ).toThrow(ordinary);
+  });
+}
+
+// Task-1630 V4: the pull-request writes' own errors reach the same rows.
+afterEach(() => vi.unstubAllGlobals());
+const sha = "a".repeat(40);
+const openPull = { state: "open", head: { ref: "topic", sha } };
+function closeSteps(postComment: () => Promise<{ url?: string }>) {
+  return {
+    read: async () => openPull,
+    postComment,
+    close: async () => {},
+    state: () => ({ state: "closed", merged: false, headSha: sha }),
+    openPullsTargeting: async () => [],
+    openPullsHeadedBy: async () => [],
+    removeBranch: async () => ({ branchDeleted: true }),
+  };
+}
+
+for (const phase of ["prepare", "apply"] as const) {
+  test(`${phase}: the close sequence's own refusal is its text, vetted`, async () => {
+    const refusal = await closePullRequestWith(
+      7,
+      { expectedHeadSha: sha, comment: "Bye" },
+      { owner: "acme", repo: "app" },
+      closeSteps(() =>
+        Promise.reject(write(422, { message: `Locked ${fixtureBearer}` })),
+      ),
+      { describeError: (error) => githubWriteFailure(error, user, "apply") },
+    ).catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(GithubMutationError);
+    expect(githubWriteFailure(refusal, user, phase)).toBe(
+      "The closing comment on pull request #7 could not be posted (GitHub refused the change (HTTP 422): Locked [redacted]); nothing was closed.",
+    );
+  });
+
+  test(`${phase}: a close refusal over 1,000 characters is capped`, () => {
+    const long = `Pull request #7 head moved from ${sha} to ${"c".repeat(1_200)}; nothing was closed.`;
+    const text = githubWriteFailure(new GithubMutationError(long), user, phase);
+    expect(text.length).toBeLessThanOrEqual(1_000);
+    expect(text.startsWith(long.slice(0, 900))).toBe(true);
+    expect(text.endsWith("…")).toBe(true);
+  });
+
+  test(`${phase}: ready's GraphQL refusal is its reasons, not its diagnostic`, async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json({
+          errors: [{ message: "Not allowed" }, { message: "Later" }],
+        }),
+      ),
+    );
+    const error = await applyMarkReady(user.config, 7, {
+      nodeId: "PR_7",
+      title: "T",
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(GithubWriteGraphqlError);
+    expect((error as Error).message).toBe(
+      "GitHub could not mark pull request #7 ready: Not allowed; Later",
+    );
+    expect(githubWriteFailure(error, user, phase)).toBe(
+      "GitHub refused the change: Not allowed; Later",
+    );
   });
 }
 

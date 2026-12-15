@@ -18,10 +18,19 @@ import { mount } from "../test/mount.tsx";
 import { GatewayApiError } from "./gatewayApi.ts";
 import { GatewayTools, TOOLS_BOUNDARY_TEXT } from "./GatewayTools.tsx";
 
+// Task-1630: the eight pull-request writes joined the three on /mcp.
 const GITHUB_MCP_WRITES = [
+  "github_assign_pull_request",
+  "github_close_pull_request",
+  "github_comment_pull_request",
+  "github_create_pull_request",
   "github_delete_branch",
+  "github_edit_pull_request",
   "github_mutate_issue",
+  "github_ready_pull_request",
   "github_rerun_actions_run",
+  "github_resolve_review_thread",
+  "github_review_pull_request",
 ];
 const ROWS: GatewayUiToolRow[] = [
   {
@@ -57,17 +66,6 @@ const ROWS: GatewayUiToolRow[] = [
     },
   })),
   {
-    name: "github_close_pull_request",
-    effect: "write",
-    pandeck: {
-      available: true,
-      enabled: true,
-      source: "default",
-      defaultEnabled: true,
-    },
-    mcp: { available: false },
-  },
-  {
     name: "jira_get_issue",
     effect: "read",
     pandeck: {
@@ -82,6 +80,17 @@ const ROWS: GatewayUiToolRow[] = [
       source: "default",
       defaultEnabled: true,
     },
+  },
+  {
+    name: "slack_file_read",
+    effect: "read",
+    pandeck: {
+      available: true,
+      enabled: true,
+      source: "default",
+      defaultEnabled: true,
+    },
+    mcp: { available: false },
   },
 ];
 
@@ -122,16 +131,16 @@ test("rows group by integration; each cell is a switch with default or set, or n
     [...document.querySelectorAll('[role="list"]')].map((list) =>
       list.getAttribute("aria-label"),
     ),
-  ).toEqual(["github", "jira"]);
+  ).toEqual(["github", "jira", "slack"]);
   expect(
     [...document.querySelectorAll('[role="listitem"]')].map(
       (row) => row.querySelector("span")?.textContent,
     ),
   ).toEqual([
-    "github_close_pull_request",
     ...GITHUB_MCP_WRITES,
     "jira_get_issue",
     "jira_mutate_issue",
+    "slack_file_read",
   ]);
 
   expect(checked("jira_mutate_issue for Pandeck")).toBe(false);
@@ -141,8 +150,8 @@ test("rows group by integration; each cell is a switch with default or set, or n
     expect(checked(`${name} for /mcp`)).toBe(false);
     expect(rowOf(name).textContent).toContain("default");
   }
-  // The PR writes still have no switch on /mcp.
-  const unavailable = byLabel("github_close_pull_request for /mcp")!;
+  // A channel that cannot run the tool has no switch.
+  const unavailable = byLabel("slack_file_read for /mcp")!;
   expect(unavailable.getAttribute("role")).toBeNull();
   expect(unavailable.textContent).toBe("not available");
 

@@ -14,6 +14,7 @@ import { githubDeleteBranchEdge } from "./githubDeleteBranch.ts";
 import { githubDownloadFile } from "./githubDownload.ts";
 import { githubMutateIssueEdge } from "./githubMutateIssue.ts";
 import { githubListNotificationsEdge } from "./githubNotifications.ts";
+import { GITHUB_PULL_REQUEST_WRITES } from "./githubPullRequestWrites.ts";
 import { githubGetRefChecksEdge } from "./githubRefChecks.ts";
 import { GITHUB_EDGE_READS } from "./githubReads.ts";
 import { githubRerunActionsRunEdge } from "./githubRerunActionsRun.ts";
@@ -60,6 +61,7 @@ export function edgeTools(
     githubMutateIssueEdge,
     githubRerunActionsRunEdge,
     githubDeleteBranchEdge,
+    ...GITHUB_PULL_REQUEST_WRITES,
     ...GOOGLE_EDGE_READS,
     googleDrivePreview,
     googleGmailThreadPreview,
