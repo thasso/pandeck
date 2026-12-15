@@ -15,6 +15,7 @@ import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { GithubApiConfig } from "../../githubClient.ts";
 import type { GithubPullRequestApprovalBody } from "@assistant/shared";
+import type { ApprovalExecutor } from "../../pendingApprovals.ts";
 
 vi.mock("../../githubSettings.ts", async (importActual) => ({
   ...(await importActual<typeof import("../../githubSettings.ts")>()),
@@ -26,6 +27,42 @@ vi.mock("../../pullRequestInventorySync.ts", async (importActual) => ({
   ...(await importActual<typeof import("../../pullRequestInventorySync.ts")>()),
   invalidateGithubPullRequestWrite: vi.fn(),
 }));
+
+// What the registered executor itself returned or threw, captured before the
+// approval store projects it onto the card: the store keeps only
+// `resultSummary` and a non-empty `resultUrl`, so extra fields, an explicit
+// `undefined` and an empty URL would all vanish there.
+const executorOutcomes = vi.hoisted(
+  () => [] as Array<{ returned: unknown } | { thrown: unknown }>,
+);
+vi.mock("../../pendingApprovals.ts", async (importActual) => {
+  const actual =
+    await importActual<typeof import("../../pendingApprovals.ts")>();
+  return {
+    ...actual,
+    registerApprovalExecutor: (
+      kind: Parameters<typeof actual.registerApprovalExecutor>[0],
+      executor: ApprovalExecutor,
+    ) =>
+      actual.registerApprovalExecutor(
+        kind,
+        Object.assign(Object.create(executor) as ApprovalExecutor, {
+          async execute(
+            ...args: Parameters<ApprovalExecutor["execute"]>
+          ): ReturnType<ApprovalExecutor["execute"]> {
+            try {
+              const returned = await executor.execute(...args);
+              executorOutcomes.push({ returned });
+              return returned;
+            } catch (thrown) {
+              executorOutcomes.push({ thrown });
+              throw thrown;
+            }
+          },
+        }),
+      ),
+  };
+});
 
 const { githubWriteConfigFor } = await import("../../githubSettings.ts");
 const { invalidateGithubPullRequestWrite } =
@@ -111,6 +148,11 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   setApprovalBroadcastForTests(null);
   vi.clearAllMocks();
+  // Last, so a failure here leaves the other resets done.
+  const unpinned = unpinnedReturn;
+  unpinnedReturn = NOTHING_TO_PIN;
+  if (unpinned !== NOTHING_TO_PIN)
+    throw new Error("an executed approval's executor return was not pinned");
 });
 
 async function propose(
@@ -196,6 +238,17 @@ async function approve(
 ) {
   const calls = mockGithub(...exchanges);
   const { card } = await resolveApproval(id, "approved");
+  const outcomes = executorOutcomes.splice(0);
+  expect(outcomes).toHaveLength(1);
+  const [outcome] = outcomes as [{ returned?: unknown; thrown?: unknown }];
+  if (expected.status === "failed") {
+    expect(Object.keys(outcome)).toStrictEqual(["thrown"]);
+    expect(outcome.thrown).toBeInstanceOf(Error);
+    expect((outcome.thrown as Error).message).toBe(expected.error);
+  } else {
+    expect(Object.keys(outcome)).toStrictEqual(["returned"]);
+    unpinnedReturn = outcome.returned;
+  }
   same(
     calls,
     exchanges.map(([request]) => request),
@@ -222,6 +275,23 @@ async function approve(
 
 const PENDING =
   "Do not claim it succeeded until the approved result appears. When you ask the user to decide, link the card:";
+
+const NOTHING_TO_PIN = Symbol("nothing to pin");
+let unpinnedReturn: unknown = NOTHING_TO_PIN;
+/**
+ * Pin the executor's exact return for the executed approval just before:
+ * every key, its presence and its order. A structured close outcome or any
+ * other field beyond `resultSummary`/`resultUrl` fails here.
+ */
+function executorReturned(expected: {
+  resultSummary: string;
+  resultUrl?: string;
+}) {
+  expect(unpinnedReturn).not.toBe(NOTHING_TO_PIN);
+  const returned = unpinnedReturn;
+  unpinnedReturn = NOTHING_TO_PIN;
+  same(returned, expected);
+}
 
 /** The pull request the fixtures read: open #42, feature → main at `abc`. */
 const pull = (over: Record<string, unknown> = {}) => ({
@@ -266,24 +336,25 @@ describe("V0 tool definitions", () => {
   // SHA-256 of each tool's JSON `{name, label, description, parameters}`:
   // the surfaces both harnesses render, pinned without restating them here.
   test("names, labels, descriptions and parameters are unchanged", () => {
+    const tools = [
+      githubCreatePullRequestTool,
+      githubEditPullRequestTool,
+      githubReadyPullRequestTool,
+      githubReviewPullRequestTool,
+      githubCommentPullRequestTool,
+      githubResolveReviewThreadTool,
+      githubAssignPullRequestTool,
+      githubClosePullRequestTool,
+    ];
     const digests = Object.fromEntries(
-      [
-        githubCreatePullRequestTool,
-        githubEditPullRequestTool,
-        githubReadyPullRequestTool,
-        githubReviewPullRequestTool,
-        githubCommentPullRequestTool,
-        githubResolveReviewThreadTool,
-        githubAssignPullRequestTool,
-        githubClosePullRequestTool,
-      ].map(({ name, label, description, parameters }) => [
+      tools.map(({ name, label, description, parameters }) => [
         name,
         createHash("sha256")
           .update(JSON.stringify({ name, label, description, parameters }))
           .digest("hex"),
       ]),
     );
-    same(digests, {
+    const expected: Record<string, string> = {
       github_create_pull_request:
         "f241d47f60c9f96312bebb1e4f61e5d751f3da02a6e276578027ad81ca69bae0",
       github_edit_pull_request:
@@ -300,7 +371,21 @@ describe("V0 tool definitions", () => {
         "bb9d0a8ca83cc44abe3edd0b882ea6cb9800aa6fb9beee74b4a208ad80ab63af",
       github_close_pull_request:
         "5009b7e37f47d8e9b0822f48e52858b788a35ebd999be01130e4808d9ae91e9d",
-    });
+    };
+    // A digest alone says only THAT a definition changed. On a mismatch the
+    // failure prints each changed definition as it now reads, so the change
+    // can be compared with the base (`git show aec5b0b70cd6:<tools file>`).
+    const changed = tools
+      .filter(({ name }) => digests[name] !== expected[name])
+      .map(
+        ({ name, label, description, parameters }) =>
+          `${name} no longer matches its frozen digest ${expected[name]} (now ${digests[name]}). Its definition now reads:\n` +
+          `label: ${label}\n` +
+          `description:\n${description}\n` +
+          `parameters:\n${JSON.stringify(parameters, null, 2)}`,
+      );
+    expect(changed, changed.join("\n\n")).toStrictEqual([]);
+    same(digests, expected);
   });
 });
 
@@ -369,6 +454,10 @@ describe("V0 github_create_pull_request", () => {
         invalidations: [["acme", "app", 43]],
       },
     );
+    executorReturned({
+      resultSummary: "Opened pull request #43",
+      resultUrl: "https://github.com/acme/app/pull/43",
+    });
   });
 
   test("without a description or draft flag it sends an empty body and draft false", async () => {
@@ -413,6 +502,7 @@ describe("V0 github_create_pull_request", () => {
         invalidations: [["acme", "app", undefined]],
       },
     );
+    executorReturned({ resultSummary: "Opened pull request" });
   });
 
   test("a rejected create fails with GitHub's diagnostic", async () => {
@@ -522,6 +612,10 @@ describe("V0 github_edit_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultUrl: "https://github.com/acme/app/pull/42#edited",
+      resultSummary: "Updated description on #42",
+    });
   });
 
   test("a failing snapshot leaves previousPrBody out; an empty body clears the description", async () => {
@@ -555,6 +649,10 @@ describe("V0 github_edit_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultUrl: "https://github.com/acme/app/pull/42",
+      resultSummary: "Updated description on #42",
+    });
   });
 
   test("a base-only edit reads nothing and retargets", async () => {
@@ -593,6 +691,10 @@ describe("V0 github_edit_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultUrl: "https://github.com/acme/app/pull/42",
+      resultSummary: "Retargeted #42 onto release",
+    });
   });
 
   test("base and body retarget first, then PATCH the body", async () => {
@@ -638,6 +740,10 @@ describe("V0 github_edit_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultUrl: "https://github.com/acme/app/pull/42",
+      resultSummary: "Retargeted #42 onto release; Updated description on #42",
+    });
   });
 
   test("a body rejected after the retarget names the retarget that landed", async () => {
@@ -828,6 +934,10 @@ describe("V0 github_ready_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary: "Marked pull request #42 ready for review",
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("a pull request that is no longer a draft is refused after one read", async () => {
@@ -977,6 +1087,10 @@ describe("V0 github_review_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary: "Submitted COMMENT review on #42",
+      resultUrl: "https://github.com/acme/app/pull/42#pullrequestreview-1",
+    });
   });
 
   test("an APPROVE without a summary truncates the number and sends the verdict only", async () => {
@@ -1019,6 +1133,7 @@ describe("V0 github_review_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({ resultSummary: "Submitted APPROVE review on #42" });
   });
 
   test("REQUEST_CHANGES filters, truncates and fences inline comments", async () => {
@@ -1108,6 +1223,10 @@ describe("V0 github_review_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary: "Submitted REQUEST_CHANGES review on #42",
+      resultUrl: "https://github.com/acme/app/pull/42#pullrequestreview-2",
+    });
   });
 
   test("a rejected review fails with GitHub's diagnostic", async () => {
@@ -1217,6 +1336,10 @@ describe("V0 github_comment_pull_request", () => {
         invalidations: [],
       },
     );
+    executorReturned({
+      resultSummary: "Commented on #42",
+      resultUrl: "https://github.com/acme/app/pull/42#issuecomment-7",
+    });
   });
 
   test("a reply targets the review comment's replies endpoint", async () => {
@@ -1264,6 +1387,10 @@ describe("V0 github_comment_pull_request", () => {
         invalidations: [],
       },
     );
+    executorReturned({
+      resultSummary: "Replied to review comment on #42",
+      resultUrl: "https://github.com/acme/app/pull/42#discussion_r124",
+    });
   });
 
   test("a rejected reply fails with GitHub's diagnostic and still does not invalidate", async () => {
@@ -1408,6 +1535,10 @@ describe("V0 github_resolve_review_thread", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary: "Resolved review thread on #42",
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("reopen reads the thread, then unresolves it", async () => {
@@ -1450,6 +1581,10 @@ describe("V0 github_resolve_review_thread", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary: "Reopened review thread on #42",
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("a thread already in the requested state sends no mutation", async () => {
@@ -1460,6 +1595,10 @@ describe("V0 github_resolve_review_thread", () => {
       resultSummary: "Resolved review thread on #42",
       resultUrl: "https://github.com/acme/app/pull/42",
       invalidations: [["acme", "app", 42]],
+    });
+    executorReturned({
+      resultSummary: "Resolved review thread on #42",
+      resultUrl: "https://github.com/acme/app/pull/42",
     });
   });
 
@@ -1639,6 +1778,11 @@ describe("V0 github_assign_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary:
+        "#42 — request review: octo, alice, team:platform; cancel review request: old, team:legacy; assign: alice; unassign: bob",
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("only the lists with work run; the URL comes from the first answer that has one", async () => {
@@ -1677,6 +1821,10 @@ describe("V0 github_assign_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary: "#42 — assign: me",
+      resultUrl: "https://github.com/acme/app/issues/42",
+    });
   });
 
   const partialBody = {
@@ -1953,6 +2101,10 @@ describe("V0 github_close_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary: "Closed #42 without merging.",
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("a comment is posted, the head proven again, then the pull request closed", async () => {
@@ -1977,6 +2129,10 @@ describe("V0 github_close_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary: "Closed #42 without merging. Posted the comment.",
+      resultUrl: "https://github.com/acme/app/pull/42#issuecomment-1",
+    });
   });
 
   test("comment, close and a confirmed branch deletion", async () => {
@@ -2019,6 +2175,11 @@ describe("V0 github_close_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Posted the comment. Deleted feature.",
+      resultUrl: "https://github.com/acme/app/pull/42#issuecomment-1",
+    });
   });
 
   test("an unconfirmed close keeps the branch without reading dependents", async () => {
@@ -2039,6 +2200,11 @@ describe("V0 github_close_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary:
+        "Warning: sent the close for #42, but the close was sent but the pull request still reports state open. Warning: kept feature (closure was not confirmed).",
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("a fork's head branch is kept", async () => {
@@ -2066,6 +2232,11 @@ describe("V0 github_close_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (the head branch is not one of this repository's own branches (a fork, or unreported)).",
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("an unreported head repository is kept", async () => {
@@ -2089,6 +2260,11 @@ describe("V0 github_close_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (the head branch is not one of this repository's own branches (a fork, or unreported)).",
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("another open pull request headed by the branch keeps it", async () => {
@@ -2124,6 +2300,11 @@ describe("V0 github_close_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (#44 still uses it as head, and deleting it would close that pull request).",
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("a failed head-sharing read keeps the branch", async () => {
@@ -2145,6 +2326,11 @@ describe("V0 github_close_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary:
+        'Closed #42 without merging. Warning: kept feature (whether another open pull request uses it as head could not be checked (GitHub API returned HTTP 500 for GET /repos/acme/app/pulls: {"message":"Server Error"})).',
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("open pull requests targeting the branch keep it", async () => {
@@ -2167,6 +2353,11 @@ describe("V0 github_close_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (#45, #46 still target it as base, and deleting it could close them; delete it once nothing targets it).",
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("a failed dependents read keeps the branch", async () => {
@@ -2189,6 +2380,11 @@ describe("V0 github_close_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (whether another open pull request targets it could not be checked (The hosting provider answered open pull requests in a shape this app does not understand.)).",
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("a moved tip rejected by updateRefs keeps the branch", async () => {
@@ -2217,6 +2413,11 @@ describe("V0 github_close_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (GitHub GraphQL query failed: Expected refs/heads/feature to be at abc).",
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("a head repository without a node id deletes nothing", async () => {
@@ -2242,6 +2443,11 @@ describe("V0 github_close_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (GitHub reported no repository id for the head branch, so none was deleted).",
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("a comment that cannot be posted closes nothing", async () => {
@@ -2367,6 +2573,10 @@ describe("V0 github_close_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary: "Closed #42 without merging.",
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("a failed close request the read shows open is refused", async () => {
@@ -2411,6 +2621,11 @@ describe("V0 github_close_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary:
+        'Warning: sent the close for #42, but the close was sent but its state could not be confirmed (GitHub API returned HTTP 500 for GET /repos/acme/app/pulls/42: {"message":"Server Error"}). Warning: kept feature (closure was not confirmed).',
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("a failed close request whose confirmation read also fails is unconfirmed", async () => {
@@ -2431,6 +2646,11 @@ describe("V0 github_close_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary:
+        'Warning: sent the close for #42, but the close request failed (GitHub API returned HTTP 502 for PATCH /repos/acme/app/pulls/42: {"message":"Bad Gateway"}) and whether it landed could not be confirmed (GitHub API returned HTTP 500 for GET /repos/acme/app/pulls/42: {"message":"Server Error"}).',
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("a head that moved before closure was confirmed is unconfirmed", async () => {
@@ -2463,6 +2683,11 @@ describe("V0 github_close_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary:
+        "Warning: sent the close for #42, but the close was sent, but the pull request head moved from abc to def before closure could be confirmed.",
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("a pull request merged during the close is reported, not closed", async () => {
@@ -2483,6 +2708,11 @@ describe("V0 github_close_pull_request", () => {
         invalidations: [["acme", "app", 42]],
       },
     );
+    executorReturned({
+      resultSummary:
+        "Warning: sent the close for #42, but the close was sent but its state could not be confirmed (Pull request #42 merged while it was being closed; it was not closed.).",
+      resultUrl: "https://github.com/acme/app/pull/42",
+    });
   });
 
   test("an approved close is refused while another mutation owns the pull request", async () => {

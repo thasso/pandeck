@@ -13,6 +13,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { ForgejoApiConfig } from "../../forgejoClient.ts";
 import type { ForgejoPullRequestApprovalBody } from "@assistant/shared";
+import type { ApprovalExecutor } from "../../pendingApprovals.ts";
 
 vi.mock("../../forgejoSettings.ts", async (importActual) => ({
   ...(await importActual<typeof import("../../forgejoSettings.ts")>()),
@@ -25,6 +26,42 @@ vi.mock("../../pullRequestInventorySync.ts", async (importActual) => ({
   ...(await importActual<typeof import("../../pullRequestInventorySync.ts")>()),
   invalidateForgejoPullRequestWrite: vi.fn(),
 }));
+
+// What the registered executor itself returned or threw, captured before the
+// approval store projects it onto the card: the store keeps only
+// `resultSummary` and a non-empty `resultUrl`, so extra fields, an explicit
+// `undefined` and an empty URL would all vanish there.
+const executorOutcomes = vi.hoisted(
+  () => [] as Array<{ returned: unknown } | { thrown: unknown }>,
+);
+vi.mock("../../pendingApprovals.ts", async (importActual) => {
+  const actual =
+    await importActual<typeof import("../../pendingApprovals.ts")>();
+  return {
+    ...actual,
+    registerApprovalExecutor: (
+      kind: Parameters<typeof actual.registerApprovalExecutor>[0],
+      executor: ApprovalExecutor,
+    ) =>
+      actual.registerApprovalExecutor(
+        kind,
+        Object.assign(Object.create(executor) as ApprovalExecutor, {
+          async execute(
+            ...args: Parameters<ApprovalExecutor["execute"]>
+          ): ReturnType<ApprovalExecutor["execute"]> {
+            try {
+              const returned = await executor.execute(...args);
+              executorOutcomes.push({ returned });
+              return returned;
+            } catch (thrown) {
+              executorOutcomes.push({ thrown });
+              throw thrown;
+            }
+          },
+        }),
+      ),
+  };
+});
 
 const { getForgejoToolConfig, getForgejoDefaultOwner, getForgejoBaseUrl } =
   await import("../../forgejoSettings.ts");
@@ -106,6 +143,11 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   setApprovalBroadcastForTests(null);
   vi.clearAllMocks();
+  // Last, so a failure here leaves the other resets done.
+  const unpinned = unpinnedReturn;
+  unpinnedReturn = NOTHING_TO_PIN;
+  if (unpinned !== NOTHING_TO_PIN)
+    throw new Error("an executed approval's executor return was not pinned");
 });
 
 async function propose(
@@ -191,6 +233,17 @@ async function approve(
 ) {
   const calls = mockForgejo(...exchanges);
   const { card } = await resolveApproval(id, "approved");
+  const outcomes = executorOutcomes.splice(0);
+  expect(outcomes).toHaveLength(1);
+  const [outcome] = outcomes as [{ returned?: unknown; thrown?: unknown }];
+  if (expected.status === "failed") {
+    expect(Object.keys(outcome)).toStrictEqual(["thrown"]);
+    expect(outcome.thrown).toBeInstanceOf(Error);
+    expect((outcome.thrown as Error).message).toBe(expected.error);
+  } else {
+    expect(Object.keys(outcome)).toStrictEqual(["returned"]);
+    unpinnedReturn = outcome.returned;
+  }
   same(
     calls,
     exchanges.map(([request]) => request),
@@ -219,6 +272,23 @@ async function approve(
 
 const PENDING =
   "Do not claim it succeeded until the approved result appears. When you ask the user to decide, link the card:";
+
+const NOTHING_TO_PIN = Symbol("nothing to pin");
+let unpinnedReturn: unknown = NOTHING_TO_PIN;
+/**
+ * Pin the executor's exact return for the executed approval just before:
+ * every key, its presence and its order. A structured close outcome or any
+ * other field beyond `resultSummary`/`resultUrl` fails here.
+ */
+function executorReturned(expected: {
+  resultSummary: string;
+  resultUrl?: string;
+}) {
+  expect(unpinnedReturn).not.toBe(NOTHING_TO_PIN);
+  const returned = unpinnedReturn;
+  unpinnedReturn = NOTHING_TO_PIN;
+  same(returned, expected);
+}
 const INVALIDATED_42 = [["https://git.example.com", "acme", "app", 42]];
 
 /** The pull request the fixtures read: open #42, feature → main at `abc`. */
@@ -284,6 +354,10 @@ describe("V0 forgejo_edit_pull_request", () => {
         invalidations: INVALIDATED_42,
       },
     );
+    executorReturned({
+      resultUrl: "https://git.example.com/acme/app/pulls/42#edited",
+      resultSummary: "Updated description on #42",
+    });
   });
 
   test("a failing snapshot leaves previousPrBody out", async () => {
@@ -322,6 +396,10 @@ describe("V0 forgejo_edit_pull_request", () => {
         invalidations: INVALIDATED_42,
       },
     );
+    executorReturned({
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+      resultSummary: "Updated description on #42",
+    });
   });
 
   test("a base-only edit reads nothing and retargets", async () => {
@@ -360,6 +438,10 @@ describe("V0 forgejo_edit_pull_request", () => {
         invalidations: INVALIDATED_42,
       },
     );
+    executorReturned({
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+      resultSummary: "Retargeted #42 onto release",
+    });
   });
 
   test("base and body retarget first, then PATCH the body", async () => {
@@ -405,6 +487,10 @@ describe("V0 forgejo_edit_pull_request", () => {
         invalidations: INVALIDATED_42,
       },
     );
+    executorReturned({
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+      resultSummary: "Retargeted #42 onto release; Updated description on #42",
+    });
   });
 
   test("a body rejected after the retarget names the retarget that landed", async () => {
@@ -618,6 +704,10 @@ describe("V0 forgejo_close_pull_request", () => {
       resultUrl: "https://git.example.com/acme/app/pulls/42",
       invalidations: INVALIDATED_42,
     });
+    executorReturned({
+      resultSummary: "Closed #42 without merging.",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
   });
 
   test("a comment is posted, the head proven again, then the pull request closed", async () => {
@@ -642,6 +732,10 @@ describe("V0 forgejo_close_pull_request", () => {
         invalidations: INVALIDATED_42,
       },
     );
+    executorReturned({
+      resultSummary: "Closed #42 without merging. Posted the comment.",
+      resultUrl: "https://git.example.com/acme/app/pulls/42#issuecomment-1",
+    });
   });
 
   test("a confirmed close deletes the unmoved branch and confirms it is gone", async () => {
@@ -672,6 +766,10 @@ describe("V0 forgejo_close_pull_request", () => {
         invalidations: INVALIDATED_42,
       },
     );
+    executorReturned({
+      resultSummary: "Closed #42 without merging. Deleted feature.",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
   });
 
   test("an unconfirmed close keeps the branch without reading dependents", async () => {
@@ -692,6 +790,11 @@ describe("V0 forgejo_close_pull_request", () => {
         invalidations: INVALIDATED_42,
       },
     );
+    executorReturned({
+      resultSummary:
+        "Warning: sent the close for #42, but the close was sent but the pull request still reports state open. Warning: kept feature (closure was not confirmed).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
   });
 
   test("a fork's head branch is kept", async () => {
@@ -706,6 +809,11 @@ describe("V0 forgejo_close_pull_request", () => {
         "Closed #42 without merging. Warning: kept feature (the head branch is not one of this repository's own branches (a fork, or unreported)).",
       resultUrl: "https://git.example.com/acme/app/pulls/42",
       invalidations: INVALIDATED_42,
+    });
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (the head branch is not one of this repository's own branches (a fork, or unreported)).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
     });
   });
 
@@ -726,6 +834,11 @@ describe("V0 forgejo_close_pull_request", () => {
         invalidations: INVALIDATED_42,
       },
     );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (#44, #45 still use it as head, and deleting it would close them).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
   });
 
   test("an open pull request targeting the branch keeps it", async () => {
@@ -755,6 +868,11 @@ describe("V0 forgejo_close_pull_request", () => {
         invalidations: INVALIDATED_42,
       },
     );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (#46 still targets it as base, and deleting it could close that pull request; delete it once nothing targets it).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
   });
 
   test("a failed dependents read keeps the branch", async () => {
@@ -775,6 +893,11 @@ describe("V0 forgejo_close_pull_request", () => {
         invalidations: INVALIDATED_42,
       },
     );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (whether another open pull request targets it could not be checked (Forgejo API returned HTTP 500 for GET /api/v1/repos/acme/app/pulls: boom)).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
   });
 
   test("a branch that moved past the closed head is kept", async () => {
@@ -796,6 +919,11 @@ describe("V0 forgejo_close_pull_request", () => {
         invalidations: INVALIDATED_42,
       },
     );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (it moved to def after the closed head abc).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
   });
 
   test("an unreadable branch tip deletes nothing", async () => {
@@ -817,6 +945,11 @@ describe("V0 forgejo_close_pull_request", () => {
         invalidations: INVALIDATED_42,
       },
     );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (the branch tip could not be read (Forgejo API returned HTTP 500 for GET /api/v1/repos/acme/app/branches/feature: boom)).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
   });
 
   test("a branch that survives the deletion is not reported as deleted", async () => {
@@ -840,6 +973,11 @@ describe("V0 forgejo_close_pull_request", () => {
         invalidations: INVALIDATED_42,
       },
     );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (the branch still exists on the remote (it may be protected)).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
   });
 
   test("a comment that cannot be posted closes nothing", async () => {
@@ -933,6 +1071,11 @@ describe("V0 forgejo_close_pull_request", () => {
         invalidations: INVALIDATED_42,
       },
     );
+    executorReturned({
+      resultSummary:
+        "Warning: sent the close for #42, but the close was sent but its state could not be confirmed (Forgejo API returned HTTP 500 for GET /api/v1/repos/acme/app/pulls/42: boom).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
   });
 
   test("an approved close is refused while another mutation owns the pull request", async () => {
@@ -979,6 +1122,390 @@ describe("V0 forgejo_close_pull_request", () => {
       { number: 42 },
       [[PULL_42, json(pull({ head: { ref: "feature" } }))]],
       "Pull request #42 reports no head commit, so a close could not be bound to one.",
+    ],
+  ] as Array<[string, Record<string, unknown>, Exchange[], string]>)(
+    "refuses %s",
+    async (name, params, reads, message) => {
+      await refused(
+        forgejoClosePullRequestTool,
+        `v0-fj-close-refused-${name}`,
+        params,
+        reads,
+        message,
+      );
+    },
+  );
+
+  // Strengthening (t1630-v0-fix1): the GitHub close matrix's counterparts
+  // that apply to Forgejo, through its own requests.
+  test("an unreported head repository is kept", async () => {
+    const unreported = pull({
+      head: { ref: "feature", sha: "abc", repo: null },
+    });
+    const id = await proposeDeleting("v0-fj-close-kept-unreported", unreported);
+    await approve(id, closedAt(unreported), {
+      status: "executed",
+      body: deletingBody,
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (the head branch is not one of this repository's own branches (a fork, or unreported)).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+      invalidations: INVALIDATED_42,
+    });
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (the head branch is not one of this repository's own branches (a fork, or unreported)).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
+  });
+
+  test("only this repository's other open pull requests headed by the branch keep it", async () => {
+    const id = await proposeDeleting("v0-fj-close-kept-headed-own");
+    await approve(
+      id,
+      [
+        ...closedAt(),
+        [
+          OPEN_PULLS,
+          json([
+            pull(),
+            pull({ number: 44 }),
+            pull({
+              number: 45,
+              head: {
+                ref: "feature",
+                sha: "abc",
+                repo: { full_name: "acme-fork/app" },
+              },
+            }),
+          ]),
+        ],
+      ],
+      {
+        status: "executed",
+        body: deletingBody,
+        resultSummary:
+          "Closed #42 without merging. Warning: kept feature (#44 still uses it as head, and deleting it would close that pull request).",
+        resultUrl: "https://git.example.com/acme/app/pulls/42",
+        invalidations: INVALIDATED_42,
+      },
+    );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (#44 still uses it as head, and deleting it would close that pull request).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
+  });
+
+  test("a failed head-sharing read keeps the branch", async () => {
+    const id = await proposeDeleting("v0-fj-close-kept-headed-unread");
+    await approve(
+      id,
+      [...closedAt(), [OPEN_PULLS, json({ message: "boom" }, 500)]],
+      {
+        status: "executed",
+        body: deletingBody,
+        resultSummary:
+          "Closed #42 without merging. Warning: kept feature (whether another open pull request uses it as head could not be checked (Forgejo API returned HTTP 500 for GET /api/v1/repos/acme/app/pulls: boom)).",
+        resultUrl: "https://git.example.com/acme/app/pulls/42",
+        invalidations: INVALIDATED_42,
+      },
+    );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (whether another open pull request uses it as head could not be checked (Forgejo API returned HTTP 500 for GET /api/v1/repos/acme/app/pulls: boom)).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
+  });
+
+  test("a branch deletion that cannot reach Forgejo is kept with its error", async () => {
+    const id = await proposeDeleting("v0-fj-close-kept-delete-unreachable");
+    await approve(
+      id,
+      [
+        ...closedAt(),
+        [OPEN_PULLS, json([])],
+        [OPEN_PULLS, json([])],
+        [BRANCH, json({ name: "feature", commit: { id: "abc" } })],
+        [
+          DELETE_BRANCH,
+          () => {
+            throw new TypeError("fetch failed");
+          },
+        ],
+      ],
+      {
+        status: "executed",
+        body: deletingBody,
+        resultSummary:
+          "Closed #42 without merging. Warning: kept feature (the branch deletion failed (fetch failed)).",
+        resultUrl: "https://git.example.com/acme/app/pulls/42",
+        invalidations: INVALIDATED_42,
+      },
+    );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (the branch deletion failed (fetch failed)).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
+  });
+
+  test("a deletion whose confirmation read fails is not reported as deleted", async () => {
+    const id = await proposeDeleting("v0-fj-close-kept-delete-unconfirmed");
+    await approve(
+      id,
+      [
+        ...closedAt(),
+        [OPEN_PULLS, json([])],
+        [OPEN_PULLS, json([])],
+        [BRANCH, json({ name: "feature", commit: { id: "abc" } })],
+        [DELETE_BRANCH, empty(204)],
+        [BRANCH, json({ message: "boom" }, 500)],
+      ],
+      {
+        status: "executed",
+        body: deletingBody,
+        resultSummary:
+          "Closed #42 without merging. Warning: kept feature (the branch deletion could not be confirmed (Forgejo API returned HTTP 500 for GET /api/v1/repos/acme/app/branches/feature: boom)).",
+        resultUrl: "https://git.example.com/acme/app/pulls/42",
+        invalidations: INVALIDATED_42,
+      },
+    );
+    executorReturned({
+      resultSummary:
+        "Closed #42 without merging. Warning: kept feature (the branch deletion could not be confirmed (Forgejo API returned HTTP 500 for GET /api/v1/repos/acme/app/branches/feature: boom)).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
+  });
+
+  test("a head that moved before the comment refuses with nothing sent", async () => {
+    const id = await proposeComment("v0-fj-close-moved-before");
+    await approve(
+      id,
+      [
+        [
+          PULL_42,
+          json(
+            pull({
+              head: {
+                ref: "feature",
+                sha: "def",
+                repo: { full_name: "acme/app" },
+              },
+            }),
+          ),
+        ],
+      ],
+      {
+        status: "failed",
+        body: commentBody,
+        error:
+          "Pull request #42 head moved from abc to def; nothing was closed.",
+        invalidations: INVALIDATED_42,
+      },
+    );
+  });
+
+  test.each([
+    [
+      "closed",
+      pull({ state: "closed" }),
+      "Pull request #42 is closed; nothing was closed.",
+    ],
+    [
+      "merged",
+      pull({ state: "closed", merged: true }),
+      "Pull request #42 is already merged.",
+    ],
+  ])(
+    "a pull request %s by approval time is refused",
+    async (name, read, error) => {
+      const id = await proposePlain(`v0-fj-close-already-${name}`);
+      await approve(id, [[PULL_42, json(read)]], {
+        status: "failed",
+        body: plainBody,
+        error,
+        invalidations: INVALIDATED_42,
+      });
+    },
+  );
+
+  test("a failed close request the read shows closed is a confirmed close", async () => {
+    const id = await proposePlain("v0-fj-close-request-failed-closed");
+    await approve(
+      id,
+      [
+        [PULL_42, json(pull())],
+        [CLOSE, json({ message: "Bad Gateway" }, 502)],
+        [PULL_42, closed()],
+      ],
+      {
+        status: "executed",
+        body: plainBody,
+        resultSummary: "Closed #42 without merging.",
+        resultUrl: "https://git.example.com/acme/app/pulls/42",
+        invalidations: INVALIDATED_42,
+      },
+    );
+    executorReturned({
+      resultSummary: "Closed #42 without merging.",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
+  });
+
+  test("a failed close request after the comment the read shows open is refused", async () => {
+    const id = await proposeComment("v0-fj-close-request-failed-open-comment");
+    await approve(
+      id,
+      [
+        [PULL_42, json(pull())],
+        [
+          ["POST", COMMENTS, "", { body: "Not needed." }],
+          json({ html_url: COMMENT_URL }, 201),
+        ],
+        [PULL_42, json(pull())],
+        [CLOSE, json({ message: "Validation Failed" }, 422)],
+        [PULL_42, json(pull())],
+      ],
+      {
+        status: "failed",
+        body: commentBody,
+        error:
+          "Forgejo API returned HTTP 422 for PATCH /api/v1/repos/acme/app/pulls/42: Validation Failed Pull request #42 is still open. The closing comment was already posted (https://git.example.com/acme/app/pulls/42#issuecomment-1).",
+        invalidations: INVALIDATED_42,
+      },
+    );
+  });
+
+  test("a deleting close whose confirmation read fails keeps the branch", async () => {
+    const id = await proposeDeleting("v0-fj-close-confirm-unread-deleting");
+    await approve(
+      id,
+      [
+        [PULL_42, json(pull())],
+        [CLOSE, closed()],
+        [PULL_42, json({ message: "boom" }, 500)],
+      ],
+      {
+        status: "executed",
+        body: deletingBody,
+        resultSummary:
+          "Warning: sent the close for #42, but the close was sent but its state could not be confirmed (Forgejo API returned HTTP 500 for GET /api/v1/repos/acme/app/pulls/42: boom). Warning: kept feature (closure was not confirmed).",
+        resultUrl: "https://git.example.com/acme/app/pulls/42",
+        invalidations: INVALIDATED_42,
+      },
+    );
+    executorReturned({
+      resultSummary:
+        "Warning: sent the close for #42, but the close was sent but its state could not be confirmed (Forgejo API returned HTTP 500 for GET /api/v1/repos/acme/app/pulls/42: boom). Warning: kept feature (closure was not confirmed).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
+  });
+
+  test("a failed close request whose confirmation read also fails is unconfirmed", async () => {
+    const id = await proposePlain("v0-fj-close-request-and-confirm-failed");
+    await approve(
+      id,
+      [
+        [PULL_42, json(pull())],
+        [CLOSE, json({ message: "Bad Gateway" }, 502)],
+        [PULL_42, json({ message: "boom" }, 500)],
+      ],
+      {
+        status: "executed",
+        body: plainBody,
+        resultSummary:
+          "Warning: sent the close for #42, but the close request failed (Forgejo API returned HTTP 502 for PATCH /api/v1/repos/acme/app/pulls/42: Bad Gateway) and whether it landed could not be confirmed (Forgejo API returned HTTP 500 for GET /api/v1/repos/acme/app/pulls/42: boom).",
+        resultUrl: "https://git.example.com/acme/app/pulls/42",
+        invalidations: INVALIDATED_42,
+      },
+    );
+    executorReturned({
+      resultSummary:
+        "Warning: sent the close for #42, but the close request failed (Forgejo API returned HTTP 502 for PATCH /api/v1/repos/acme/app/pulls/42: Bad Gateway) and whether it landed could not be confirmed (Forgejo API returned HTTP 500 for GET /api/v1/repos/acme/app/pulls/42: boom).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
+  });
+
+  test("a head that moved before closure was confirmed is unconfirmed", async () => {
+    const id = await proposePlain("v0-fj-close-moved-at-confirm");
+    await approve(
+      id,
+      [
+        [PULL_42, json(pull())],
+        [CLOSE, closed()],
+        [
+          PULL_42,
+          json(
+            pull({
+              state: "closed",
+              head: {
+                ref: "feature",
+                sha: "def",
+                repo: { full_name: "acme/app" },
+              },
+            }),
+          ),
+        ],
+      ],
+      {
+        status: "executed",
+        body: plainBody,
+        resultSummary:
+          "Warning: sent the close for #42, but the close was sent, but the pull request head moved from abc to def before closure could be confirmed.",
+        resultUrl: "https://git.example.com/acme/app/pulls/42",
+        invalidations: INVALIDATED_42,
+      },
+    );
+    executorReturned({
+      resultSummary:
+        "Warning: sent the close for #42, but the close was sent, but the pull request head moved from abc to def before closure could be confirmed.",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
+  });
+
+  test("a pull request merged during the close is reported, not closed", async () => {
+    const id = await proposePlain("v0-fj-close-merged-during");
+    await approve(
+      id,
+      [
+        [PULL_42, json(pull())],
+        [CLOSE, json(pull({ state: "closed", merged: true }))],
+        [PULL_42, json(pull({ state: "closed", merged: true }))],
+      ],
+      {
+        status: "executed",
+        body: plainBody,
+        resultSummary:
+          "Warning: sent the close for #42, but the close was sent but its state could not be confirmed (Pull request #42 merged while it was being closed; it was not closed.).",
+        resultUrl: "https://git.example.com/acme/app/pulls/42",
+        invalidations: INVALIDATED_42,
+      },
+    );
+    executorReturned({
+      resultSummary:
+        "Warning: sent the close for #42, but the close was sent but its state could not be confirmed (Pull request #42 merged while it was being closed; it was not closed.).",
+      resultUrl: "https://git.example.com/acme/app/pulls/42",
+    });
+  });
+
+  test.each([
+    [
+      "a comment over the limit",
+      { number: 42, comment: "x".repeat(65_537) },
+      [],
+      "comment exceeds 65536 characters.",
+    ],
+    [
+      "a merged pull request",
+      { number: 42 },
+      [[PULL_42, json(pull({ state: "closed", merged: true }))]],
+      "Pull request #42 is already merged; there is nothing to close.",
+    ],
+    [
+      "an unreadable pull request",
+      { number: 42 },
+      [[PULL_42, json({ message: "Not Found" }, 404)]],
+      "Forgejo API returned HTTP 404 for GET /api/v1/repos/acme/app/pulls/42: Not Found",
     ],
   ] as Array<[string, Record<string, unknown>, Exchange[], string]>)(
     "refuses %s",
