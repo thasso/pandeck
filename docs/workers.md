@@ -2145,24 +2145,28 @@ path above.
   terminal or a driver that has not settled (a cancel or a deadline only asks a
   driver to stop): at most 2 per user and 4 on the edge (`MAX_VAULT_LOGINS`),
   refused `login_unavailable` beyond them; the vault's own admission (4 in all,
-  one per account) still answers last. A new account whose owning login ended
-  other than ready is removed exactly once, when no driver of it is left, unless
-  a newer login took it over. Once the edge granted a login's commit (the vault
-  is moving the credential in), nothing takes it over or stops it: a start from
-  elsewhere waits for its driver and then runs as a re-login, and the old dialog
-  shows the real outcome. A login whose credential was saved never has its
-  account removed, even if recording the account then fails (it ends `error`,
-  reason `unavailable`). If the vault link breaks under a running login, the
-  vault may still run its driver: the login ends for its actor (`unavailable`),
-  but its account's slot and any cleanup stay held for the vault's settle bound
-  plus a minute (`UNCERTAIN_HOLD_MS`, 11 min 35 s, derived from
-  `VAULT_LOGIN_SETTLE_BOUND_MS`; see Remote vault, "Login bound"), since the
-  vault's hello names no running logins; only the vault's own refusal of a start
-  counts as "never ran". Removing an account while its granted commit is
-  installing is safe: the vault's discard runs in the account's writer lane,
-  after that ingest, so neither the token file nor its sealed record comes back.
-  Each login runs an injected driver (`startGateway`'s `loginDrivers`: the
-  official CLI's `claude auth login` as a child with `CLAUDE_CONFIG_DIR` set,
+  one per account) still answers last. The edge's login manager asks a started
+  driver to stop once. A synchronous throw lets a later stop retry. The edge
+  does not repeat a remote ask that fails asynchronously; credential commit
+  still fails closed, and the vault's own deadline and link-end withdrawal still
+  apply. A new account whose owning login ended other than ready is removed
+  exactly once, when no driver of it is left, unless a newer login took it over.
+  Once the edge granted a login's commit (the vault is moving the credential
+  in), nothing takes it over or stops it: a start from elsewhere waits for its
+  driver and then runs as a re-login, and the old dialog shows the real outcome.
+  A login whose credential was saved never has its account removed, even if
+  recording the account then fails (it ends `error`, reason `unavailable`). If
+  the vault link breaks under a running login, the vault may still run its
+  driver: the login ends for its actor (`unavailable`), but its account's slot
+  and any cleanup stay held for the vault's settle bound plus a minute
+  (`UNCERTAIN_HOLD_MS`, 11 min 35 s, derived from `VAULT_LOGIN_SETTLE_BOUND_MS`;
+  see Remote vault, "Login bound"), since the vault's hello names no running
+  logins; only the vault's own refusal of a start counts as "never ran".
+  Removing an account while its granted commit is installing is safe: the
+  vault's discard runs in the account's writer lane, after that ingest, so
+  neither the token file nor its sealed record comes back. Each login runs an
+  injected driver (`startGateway`'s `loginDrivers`: the official CLI's
+  `claude auth login` as a child with `CLAUDE_CONFIG_DIR` set,
   `claudeLoginDriver.ts`; pi's device-code login, `piSdk/codexLogin.ts`) in a
   fresh directory under the state directory. On success one writer-lane item
   checks the credential and renames it into the account's token file, which
