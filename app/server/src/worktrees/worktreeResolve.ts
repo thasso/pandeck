@@ -119,10 +119,14 @@ export async function resolveMainRepo(
  * branch (`refs/heads/…`, which rejects a HEAD pointing elsewhere and a broken
  * branch ref, for which `symbolic-ref` fails), and that branch has no commit
  * (`--verify` exits 1, not some other failure).
+ *
+ * Only git's own exit answers. A git that could not run or a Worker that
+ * failed rejects: read as "no repository" it would be cached as absence, and
+ * its result's code 1 would read as the unborn answer itself.
  */
 async function unbornMainRepo(path: string): Promise<MainRepoInfo | undefined> {
-  const { gitOptional } = checkoutGitOn(MAIN_SIDE);
-  const dirs = await gitOptional(
+  const { gitOptionalExit } = checkoutGitOn(MAIN_SIDE);
+  const dirs = await gitOptionalExit(
     [
       "rev-parse",
       "--path-format=absolute",
@@ -137,12 +141,15 @@ async function unbornMainRepo(path: string): Promise<MainRepoInfo | undefined> {
     .split("\n")
     .map((line) => line.trim());
   if (!root || !gitDir || !commonDir) return undefined;
-  const symbolic = await gitOptional(["symbolic-ref", "--quiet", "HEAD"], path);
+  const symbolic = await gitOptionalExit(
+    ["symbolic-ref", "--quiet", "HEAD"],
+    path,
+  );
   const ref = symbolic.stdout.trim();
   if (symbolic.code !== 0 || !ref.startsWith("refs/heads/")) return undefined;
   const branch = ref.slice("refs/heads/".length);
   if (!branch) return undefined;
-  const head = await gitOptional(
+  const head = await gitOptionalExit(
     ["rev-parse", "--verify", "--quiet", "HEAD"],
     path,
   );

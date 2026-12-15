@@ -59,7 +59,10 @@ process.env.GIT_CONFIG_NOSYSTEM = "1";
 process.env.GIT_CONFIG_GLOBAL = globalConfig;
 for (const key of IDENTITY_VARS) delete process.env[key];
 
-const { createWorktree, listWorktreeRecords } = await import("./worktrees.ts");
+const { createWorktree, listWorktreeRecords, broadcastWorktreeList } =
+  await import("./worktrees.ts");
+const { setWorktreeBroadcaster, worktreeBroadcaster } =
+  await import("./worktreeEvents.ts");
 const {
   resolveMainRepo,
   resolveMainWorktreeRow,
@@ -80,6 +83,7 @@ const { listWorktreeComments } = await import("./worktreeComments.ts");
 const { checkoutGitOn, withRepoLock, GitCommandError } =
   await import("../gitExec.ts");
 const { DEFAULT_WORKER_SIDE } = await import("../workers/placement.ts");
+const { workerGitRunner } = await import("../workers/checkoutClient.ts");
 const { projectStore } = await import("../db/projectStore.ts");
 const { closeDb } = await import("../db/index.ts");
 
@@ -94,6 +98,7 @@ const FIXTURE_ID = [
 
 afterEach(() => {
   setFirstCommitHooksForTests(undefined);
+  vi.restoreAllMocks();
 });
 
 afterAll(() => {
@@ -218,6 +223,92 @@ function isAbort(err: unknown): boolean {
   return (err as Error).name === "AbortError";
 }
 
+/**
+ * Fail the first git call `matches` picks inside the Worker runner, as a lost
+ * Worker connection does: git never answers, so the executor reports an
+ * execution failure (whose result carries code 1), not a git exit. Returns
+ * whether the failure was injected.
+ */
+function failWorkerCall(
+  matches: (args: readonly string[]) => boolean,
+  message: string,
+): () => boolean {
+  const original = workerGitRunner.run.bind(workerGitRunner);
+  let injected = false;
+  vi.spyOn(workerGitRunner, "run").mockImplementation(async (location, req) => {
+    if (!injected && matches(req.args)) {
+      injected = true;
+      throw new Error(message);
+    }
+    return original(location, req);
+  });
+  return () => injected;
+}
+
+/** An execution failure (not a git exit) whose message names `message`. */
+function isExecutionFailure(message: string): (err: unknown) => boolean {
+  return (err) => {
+    assert.ok(err instanceof GitCommandError, String(err));
+    assert.equal(err.failureKind, "execution");
+    assert.match(err.message, new RegExp(message));
+    return true;
+  };
+}
+
+/**
+ * Wait until no worktree-list broadcast is running. Every creation fires one
+ * without awaiting it, and it resolves EVERY project, so one still running
+ * would count as a later test's resolves.
+ *
+ * A request that sends before it returns ran the coalesced loop itself, to its
+ * end. One that finds the loop running only marks it pending: the loop then
+ * sends for its current pass and once more for this request, and stops. Asking
+ * again only after those two sends never keeps that loop alive.
+ */
+async function settleWorktreeBroadcasts(): Promise<void> {
+  const previous = worktreeBroadcaster();
+  let sends = 0;
+  setWorktreeBroadcaster({
+    broadcast: (msg) => {
+      sends += 1;
+      previous.broadcast(msg);
+    },
+    broadcastWorktree: (id, msg) => previous.broadcastWorktree(id, msg),
+  });
+  try {
+    for (;;) {
+      const before = sends;
+      await broadcastWorktreeList();
+      if (sends > before) return;
+      const deadline = Date.now() + 5_000;
+      while (sends < before + 2 && Date.now() < deadline)
+        await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  } finally {
+    setWorktreeBroadcaster(previous);
+  }
+}
+
+/** A commit `subject` by an outside writer, published as `trunk`'s tip. */
+function externalBirth(dir: string, subject = "external"): string {
+  const tree = git(dir, "hash-object", "-t", "tree", "/dev/null").trim();
+  const tip = git(
+    dir,
+    ...FIXTURE_ID,
+    "commit-tree",
+    tree,
+    "-m",
+    subject,
+  ).trim();
+  git(dir, "update-ref", "refs/heads/trunk", tip);
+  return tip;
+}
+
+/** Every commit subject in the repository, one per commit. */
+function allSubjects(dir: string): string[] {
+  return git(dir, "log", "--all", "--format=%s").trim().split("\n");
+}
+
 /** Runs `body` with `vars` set in the process environment, then restores it. */
 async function withEnv(
   vars: Record<string, string>,
@@ -266,6 +357,12 @@ test("T1b: an orphan branch in a repository with history is listed but refused",
     createWorktree({ projectId: "orphan-proj", name: "x" }),
     d3NoRemote("orphan-proj", dir, "feature"),
   );
+  // Naming the branch that has history changes nothing: the refusal is about
+  // the main checkout's own unborn HEAD, and no first commit is made for it.
+  await assertRefused(
+    createWorktree({ projectId: "orphan-proj", name: "y", baseBranch: "main" }),
+    d3NoRemote("orphan-proj", dir, "feature"),
+  );
   assertUnborn(dir, "feature");
   assert.equal(
     git(dir, "branch", "--list", "--format=%(refname)").trim(),
@@ -312,6 +409,53 @@ test("T1c: a broken repository is never mistaken for an unborn branch", async ()
     );
   }
 });
+
+const PROOF_STEPS: [string, (args: readonly string[]) => boolean][] = [
+  [
+    "dirs",
+    (args) =>
+      args[0] === "rev-parse" &&
+      args.length === 5 &&
+      args[1] === "--path-format=absolute",
+  ],
+  ["symbolic", (args) => args[0] === "symbolic-ref"],
+  ["head", (args) => args.join(" ") === "rev-parse --verify --quiet HEAD"],
+];
+
+test.each(PROOF_STEPS)(
+  "T1d: a Worker failure at the %s proof rejects, never reads as missing or unborn",
+  async (step, matches) => {
+    const id = `proofloss-${step}-proj`;
+    unbornProject(id);
+    const message = `injected Worker loss at the ${step} proof`;
+    const injected = failWorkerCall(matches, message);
+    await assert.rejects(resolveMainRepo(projectStore.get(id)!), (err) => {
+      isExecutionFailure(message)(err);
+      // Its result carries code 1, the unborn answer itself: only the failure
+      // kind tells them apart.
+      assert.equal(
+        (err as InstanceType<typeof GitCommandError>).result.code,
+        1,
+      );
+      return true;
+    });
+    assert.ok(injected(), "the failure was injected");
+    vi.restoreAllMocks();
+
+    // The cached resolver publishes nothing for a failure: once the Worker
+    // answers again the unborn main checkout is there, not a cached absence.
+    const again = failWorkerCall(matches, message);
+    await assert.rejects(
+      resolveMainWorktreeRow(id),
+      isExecutionFailure(message),
+    );
+    assert.ok(again(), "the cached path reached the failure");
+    vi.restoreAllMocks();
+    const row = await resolveMainWorktreeRow(id);
+    assert.equal(row?.branch, "trunk");
+    assert.equal(row?.baseCommit, "");
+  },
+);
 
 test("T2: the unborn main checkout is listed with an empty baseCommit", async () => {
   const records = await listWorktreeRecords("listed-proj");
@@ -404,6 +548,89 @@ test("T4c: two concurrent creations make one first commit and share it", async (
   assert.equal(a.baseCommit, git(dir, "rev-parse", "trunk").trim());
 });
 
+test("T4c: a creator held at its preflight adopts the first commit another creator made", async () => {
+  const dir = unbornProject("heldrace-proj");
+  let reached!: () => void;
+  const atPreflight = new Promise<void>((resolve) => (reached = resolve));
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let held = false;
+  setFirstCommitHooksForTests({
+    eligibilityProbe: async (args) => {
+      if (held || args[0] !== "for-each-ref") return;
+      held = true;
+      reached();
+      await released;
+    },
+  });
+  // A resolves the branch as unborn, then waits at its first eligibility probe.
+  const slow = createWorktree({ projectId: "heldrace-proj", name: "a" });
+  await atPreflight;
+  // B makes the first commit and its worktree while A is held.
+  const fast = createWorktree({ projectId: "heldrace-proj", name: "b" }).then(
+    (record) => {
+      assert.equal(git(dir, "rev-list", "--count", "trunk").trim(), "1");
+      release();
+      return record;
+    },
+    (err: unknown) => {
+      release();
+      throw err;
+    },
+  );
+  const [b, a] = await Promise.all([fast, slow]);
+  const tip = git(dir, "rev-parse", "trunk").trim();
+  assert.equal(b.baseCommit, tip);
+  assert.equal(a.baseCommit, tip);
+  assert.deepEqual(allSubjects(dir), ["Initial commit"]);
+  assert.equal(git(dir, "rev-list", "--count", "--all").trim(), "1");
+});
+
+test("T4k: a branch an outside writer creates before the preflight's check is adopted, no Initial commit", async () => {
+  const dir = unbornProject("prebirth-proj", stagedAndUntracked);
+  let external = "";
+  setFirstCommitHooksForTests({
+    eligibilityProbe: (args) => {
+      if (!external && args[0] === "for-each-ref")
+        external = externalBirth(dir);
+    },
+  });
+  const record = await createWorktree({
+    projectId: "prebirth-proj",
+    name: "x",
+  });
+  assert.ok(external);
+  assert.equal(record.baseCommit, external);
+  assert.equal(git(dir, "rev-parse", "trunk").trim(), external);
+  assert.deepEqual(allSubjects(dir), ["external"]);
+  assertFilesUntouched(dir);
+});
+
+test("T4k: a branch an outside writer creates during the locked eligibility check is adopted, no Initial commit", async () => {
+  const dir = unbornProject("lockbirth-proj", stagedAndUntracked);
+  let calls = 0;
+  let external = "";
+  setFirstCommitHooksForTests({
+    eligibilityProbe: (args) => {
+      calls += 1;
+      // Calls 1 and 2 are the pre-lock check; 3 is the locked for-each-ref,
+      // after the locked HEAD proof found the branch still unborn.
+      if (calls === 3) {
+        assert.equal(args[0], "for-each-ref");
+        external = externalBirth(dir);
+      }
+    },
+  });
+  const record = await createWorktree({
+    projectId: "lockbirth-proj",
+    name: "x",
+  });
+  assert.ok(external);
+  assert.equal(record.baseCommit, external);
+  assert.deepEqual(allSubjects(dir), ["external"]);
+  assertFilesUntouched(dir);
+});
+
 test("T4d: a failed add keeps the published first commit, not its own branch or folder", async () => {
   const dir = unbornProject("addfail-proj", (repo) => {
     const hook = join(repo, ".git", "hooks", "post-checkout");
@@ -483,6 +710,29 @@ test("T4h: an identity from the environment counts only when it covers both side
   assert.equal(authorAndCommitter(authorOnly), `${PANDECK}|${PANDECK}`);
   for (const key of IDENTITY_VARS) assert.equal(process.env[key], undefined);
 });
+
+test.each(["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"])(
+  "T4h: both identities are probed; a Worker failure at %s propagates with no fallback",
+  async (variable) => {
+    // No identity anywhere, so the probe that does answer exits 128: an
+    // ordinary answer, which selects the fallback only once BOTH have answered.
+    const id = `identloss-${variable.split("_")[1]!.toLowerCase()}-proj`;
+    const dir = unbornProject(id, stagedAndUntracked);
+    const message = `injected Worker loss at ${variable}`;
+    const injected = failWorkerCall(
+      (args) => args.includes("var") && args.includes(variable),
+      message,
+    );
+    await assert.rejects(
+      createWorktree({ projectId: id, name: "x" }),
+      isExecutionFailure(message),
+    );
+    assert.ok(injected(), `${variable} was probed`);
+    assertUnborn(dir);
+    assertFilesUntouched(dir);
+    await assertNothingCreated(id, dir);
+  },
+);
 
 // --- Bootstrap safety -------------------------------------------------------
 
@@ -694,6 +944,50 @@ test("T5b: an empty clone is refused with the remote guidance, no commit", async
   await assertNothingCreated("emptyclone-proj", dir);
 });
 
+test("T5c: an explicit base other than the unborn branch, or tracking a remote, keeps its error and writes no commit", async () => {
+  for (const [id, baseBranch] of [
+    ["emptybase-proj", ""],
+    ["otherbase-proj", "missing"],
+  ] as const) {
+    const dir = unbornProject(id, stagedAndUntracked);
+    await assertRefused(
+      createWorktree({ projectId: id, name: "x", baseBranch }),
+      `Base branch "${baseBranch}" must be a local branch (refs/heads/<name>); remote-tracking refs, tags and commit SHAs cannot be merge-back targets.`,
+    );
+    assert.equal(git(dir, "for-each-ref").trim(), "", id);
+    assertFilesUntouched(dir);
+    await assertNothingCreated(id, dir);
+  }
+
+  const tracking = unbornProject("trackunborn-proj", stagedAndUntracked);
+  await assertRefused(
+    createWorktree({
+      projectId: "trackunborn-proj",
+      name: "x",
+      source: {
+        kind: "track-remote",
+        remote: "origin",
+        headBranch: "feature",
+        headCommit: "a".repeat(40),
+      },
+    }),
+    "origin/feature is not in this repository, so there is nothing to track.",
+  );
+  assert.equal(git(tracking, "for-each-ref").trim(), "");
+  assertFilesUntouched(tracking);
+  await assertNothingCreated("trackunborn-proj", tracking);
+
+  // The unborn branch named explicitly is the default request: it bootstraps.
+  const named = unbornProject("namedbase-proj");
+  const record = await createWorktree({
+    projectId: "namedbase-proj",
+    name: "x",
+    baseBranch: "trunk",
+  });
+  assert.deepEqual(allSubjects(named), ["Initial commit"]);
+  assert.equal(record.baseCommit, git(named, "rev-parse", "trunk").trim());
+});
+
 test("T6: after a manual first commit, creation adds no commit of its own", async () => {
   const dir = unbornProject("manual-proj", (repo) => {
     git(repo, "config", "user.name", "Fixture");
@@ -719,6 +1013,7 @@ test("T7: the cached main checkout follows its branch being born through the sta
   const dir = unbornProject("unborn-cache-proj");
   const hourAgo = new Date(Date.now() - 3_600_000);
   utimesSync(join(dir, ".git", "HEAD"), hourAgo, hourAgo);
+  await settleWorktreeBroadcasts();
   clearMainRepoCache();
   const base = mainRepoResolveCount();
   const first = await resolveMainWorktreeRow("unborn-cache-proj");

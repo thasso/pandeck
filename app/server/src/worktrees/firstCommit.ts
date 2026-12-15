@@ -12,8 +12,10 @@
  * contract.
  *
  * The commit is plumbing: `commit-tree` of the format's empty tree, published
- * with a create-only `update-ref`. It runs no commit hooks, leaves the index,
- * the working tree and untracked files alone, and never writes config.
+ * with a create-only `update-ref`. `commit-tree` runs no commit hooks; the ref
+ * update runs the repository's `reference-transaction` hook, as every ref
+ * update does. Neither touches the index, the working tree or untracked files,
+ * and no config is written.
  */
 import { checkoutGitOn, GitCommandError } from "../gitExec.ts";
 import type { CheckoutSide } from "../workers/placement.ts";
@@ -101,19 +103,52 @@ async function firstCommitRefusal(
 }
 
 /**
+ * Whether the checkout's HEAD names a commit now. Only git's exit answers: 0
+ * is born, 1 is unborn, and any other exit, a failure to run or an abort
+ * rejects.
+ */
+async function headIsBorn(
+  side: CheckoutSide,
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const head = await checkoutGitOn(side).gitOptionalExit(
+    ["rev-parse", "--verify", "--quiet", "HEAD"],
+    cwd,
+    signal,
+  );
+  if (head.code === 0) return true;
+  if (head.code === 1) return false;
+  throw new GitCommandError(
+    `git rev-parse --verify --quiet HEAD failed: ${head.stderr.trim() || `exit ${head.code}`}`,
+    head,
+    "exit",
+  );
+}
+
+/**
  * Refuse, before anything is created, a request that needs a commit from a
  * main checkout whose branch is unborn and which may not get one
- * automatically. A main checkout with a HEAD passes untouched.
+ * automatically. Answers whether the branch is still unborn in a brand-new
+ * repository, i.e. whether a new-branch request on it makes the first commit;
+ * a main checkout with a HEAD passes untouched.
+ *
+ * Refs found by the check may be that very branch, born since `main` was
+ * resolved: another creator's first commit, or an outside writer's. So HEAD is
+ * read once more, and a commit there is used like any repository's, with no
+ * first commit written. Only a HEAD that is still unborn is refused.
  */
 export async function refuseIneligibleUnbornMain(
   side: CheckoutSide,
   projectName: string,
   main: MainRepoInfo,
   signal?: AbortSignal,
-): Promise<void> {
-  if (main.headOid !== undefined) return;
+): Promise<boolean> {
+  if (main.headOid !== undefined) return false;
   const refusal = await firstCommitRefusal(side, projectName, main, signal);
-  if (refusal) throw new Error(refusal);
+  if (!refusal) return true;
+  if (await headIsBorn(side, main.root, signal)) return false;
+  throw new Error(refusal);
 }
 
 /**
@@ -123,12 +158,16 @@ export async function refuseIneligibleUnbornMain(
  * changed the repository meanwhile:
  *
  * - HEAD no longer on that unborn branch (born, switched, detached): nothing
- *   is written, and creation proceeds as for any repository.
- * - the repository is no longer eligible: refused with the D3 text.
+ *   is written, and creation proceeds as for any repository. The same holds
+ *   when the eligibility check finds refs because the branch was born just
+ *   then.
+ * - the repository is no longer eligible and the branch still unborn: refused
+ *   with the D3 text.
  *
  * Identity (user decision D11) is the host's when git resolves BOTH author and
- * committer with auto-detection disabled, else Pandeck for both. Only a git
- * non-zero exit selects that fallback; an abort or a failure to run propagates.
+ * committer with auto-detection disabled, else Pandeck for both. Both are
+ * always asked; only a git non-zero exit selects that fallback, and an abort or
+ * a failure to run of either propagates, whatever the other answered.
  *
  * Once the create-only ref is written the commit is permanent: the repository
  * is simply no longer unborn, so a later failure of the same creation does not
@@ -152,20 +191,12 @@ export async function makeEmptyFirstCommit(
     signal,
   );
   if (symbolic.code !== 0 || symbolic.stdout.trim() !== branchRef) return;
-  const head = await gitOptionalExit(
-    ["rev-parse", "--verify", "--quiet", "HEAD"],
-    cwd,
-    signal,
-  );
-  if (head.code === 0) return;
-  if (head.code !== 1)
-    throw new GitCommandError(
-      `git rev-parse --verify --quiet HEAD failed: ${head.stderr.trim() || `exit ${head.code}`}`,
-      head,
-      "exit",
-    );
+  if (await headIsBorn(side, cwd, signal)) return;
   const refusal = await firstCommitRefusal(side, projectName, main, signal);
-  if (refusal) throw new Error(refusal);
+  if (refusal) {
+    if (await headIsBorn(side, cwd, signal)) return;
+    throw new Error(refusal);
+  }
 
   // Format-aware: a SHA-256 repository has a different empty tree. Without
   // `-w` nothing is written; `commit-tree` resolves the well-known empty tree.
@@ -181,9 +212,11 @@ export async function makeEmptyFirstCommit(
         signal,
       )
     ).code === 0;
-  const hostIdentity =
-    (await identity("GIT_AUTHOR_IDENT")) &&
-    (await identity("GIT_COMMITTER_IDENT"));
+  // Both, never short-circuited: a committer probe that cannot run must
+  // reject even when the author probe already said no.
+  const author = await identity("GIT_AUTHOR_IDENT");
+  const committer = await identity("GIT_COMMITTER_IDENT");
+  const hostIdentity = author && committer;
   // `commit-tree` signs only with `-S`; the config guard is belt and braces.
   const commitArgs = [
     "-c",

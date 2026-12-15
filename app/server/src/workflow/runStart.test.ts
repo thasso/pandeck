@@ -67,6 +67,8 @@ const { createCredentialProfile, setCredentialProfileEnabled } =
   await import("../credentialProfiles.ts");
 const accountRouter = await import("../accountRouter.ts");
 const { closeDb } = await import("../db/index.ts");
+const { setFirstCommitHooksForTests } =
+  await import("../worktrees/firstCommit.ts");
 
 afterAll(() => {
   closeDb();
@@ -616,13 +618,67 @@ test("a brand-new repository starts: provisioning makes the first commit and the
         sh(dir, "log", "-1", "--format=%an <%ae>|%s", "trunk").trim(),
         "Pandeck <pandeck@localhost>|Initial commit",
       );
-      // Started: only the engine's own pause for a missing executor, never a
-      // provisioning failure.
-      assert.doesNotMatch(run.lifecycleReason ?? "", /provisioning failed/);
-      assert.match(
-        run.lifecycleReason ?? "",
-        /no agent executor is registered/,
+      // Started: this harness registers no agent executor, so a successfully
+      // provisioned run pauses for exactly that reason and no other.
+      const steps = store.listSteps(run.id);
+      assert.equal(steps.length, 1);
+      assert.equal(run.lifecycle, "paused");
+      assert.equal(
+        run.lifecycleReason,
+        `no agent executor is registered, so step ${steps[0]!.id} cannot run`,
       );
+    },
+  );
+});
+
+test("a branch an outside writer creates during the start's check is adopted, with no Initial commit", async () => {
+  await withUnbornProject(
+    "unborn-born",
+    "UBB",
+    () => {},
+    async (dir) => {
+      let external = "";
+      setFirstCommitHooksForTests({
+        eligibilityProbe: (args) => {
+          if (external || args[0] !== "for-each-ref") return;
+          const tree = sh(dir, "hash-object", "-t", "tree", "/dev/null").trim();
+          external = sh(
+            dir,
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit-tree",
+            tree,
+            "-m",
+            "external",
+          ).trim();
+          sh(dir, "update-ref", "refs/heads/trunk", external);
+        },
+      });
+      try {
+        const run = await startCodeDeliveryRun({
+          taskId: makeTask("unborn-born"),
+          config,
+          limits: { maxIterations: 3, maxReviewPasses: 1 },
+          actor: USER,
+        });
+        assert.ok(external, "the outside writer ran during the check");
+        assert.ok(run.worktreeId, "worktree attached");
+        assert.equal(getWorktree(run.worktreeId!)?.baseCommit, external);
+        assert.equal(
+          sh(dir, "log", "--all", "--format=%s").trim(),
+          "external",
+          "no Initial commit was written",
+        );
+        const steps = store.listSteps(run.id);
+        assert.equal(
+          run.lifecycleReason,
+          `no agent executor is registered, so step ${steps[0]!.id} cannot run`,
+        );
+      } finally {
+        setFirstCommitHooksForTests(undefined);
+      }
     },
   );
 });

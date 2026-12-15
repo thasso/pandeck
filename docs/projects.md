@@ -76,12 +76,16 @@ Creating a worktree from it depends on what else the repository holds:
   host's git identity when git resolves both with auto-detection disabled
   (`user.useConfigOnly`; in client mode, the checkout's Worker answers),
   otherwise `Pandeck <pandeck@localhost>` for both. Nothing is written to
-  config, no commit hook runs, and the index, working tree and untracked files
-  are left alone. The commit is written under the creation lock with a
-  create-only ref: a branch someone else created meanwhile is used as it is, and
-  once written the commit stays even if the rest of the creation fails. Requests
-  that could not succeed anyway (tracking a remote branch, another explicit
-  base) write nothing.
+  config, and the index, working tree and untracked files are left alone. The
+  commit is plumbing, so no commit hook runs; publishing its branch is an
+  ordinary ref update, which runs the repository's `reference-transaction` hook
+  if it has one. The commit is written under the creation lock with a
+  create-only ref: a branch someone else gave its first commit meanwhile
+  (another creation, or a writer outside Pandeck, even while the request was
+  being checked) is used as it is, with no `Initial commit` of its own, and once
+  written the commit stays even if the rest of the creation fails. Requests that
+  could not succeed anyway (tracking a remote branch, another explicit base,
+  including an empty one) write nothing.
 - **Anything else** — another branch already has history (an orphan branch), or
   a remote is configured (an empty clone, or one whose commits were not pulled
   yet). An automatic commit could fork that history, so `worktree_create`, the
