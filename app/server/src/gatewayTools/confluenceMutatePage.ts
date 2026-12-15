@@ -281,7 +281,12 @@ function projectItem(
   credential: AtlassianCredential,
 ): ProjectedItem {
   const pageId = vettedPageId(rawPageId(item), credential);
-  const url = vettedUrl(item.resultPageUrl, pageId, credential);
+  const url = vettedUrl(
+    item.resultPageUrl,
+    pageId,
+    credential,
+    credential.site,
+  );
   // A rename reports the page's new title.
   const title =
     typeof item.newTitle === "string" && item.newTitle !== ""
@@ -356,6 +361,7 @@ export function projectConfluenceResult(
     applied.resultUrl,
     source ? vettedPageId(rawPageId(source), credential) : undefined,
     credential,
+    credential.site,
   );
   const warnings = applied.warnings
     .slice(0, WARNINGS_MAX)

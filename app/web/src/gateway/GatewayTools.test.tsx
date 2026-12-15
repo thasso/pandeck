@@ -18,6 +18,11 @@ import { mount } from "../test/mount.tsx";
 import { GatewayApiError } from "./gatewayApi.ts";
 import { GatewayTools, TOOLS_BOUNDARY_TEXT } from "./GatewayTools.tsx";
 
+const GITHUB_MCP_WRITES = [
+  "github_delete_branch",
+  "github_mutate_issue",
+  "github_rerun_actions_run",
+];
 const ROWS: GatewayUiToolRow[] = [
   {
     name: "jira_mutate_issue",
@@ -35,8 +40,24 @@ const ROWS: GatewayUiToolRow[] = [
       defaultEnabled: true,
     },
   },
+  ...GITHUB_MCP_WRITES.map((name): GatewayUiToolRow => ({
+    name,
+    effect: "write",
+    pandeck: {
+      available: true,
+      enabled: true,
+      source: "default",
+      defaultEnabled: true,
+    },
+    mcp: {
+      available: true,
+      enabled: false,
+      source: "default",
+      defaultEnabled: false,
+    },
+  })),
   {
-    name: "github_mutate_issue",
+    name: "github_close_pull_request",
     effect: "write",
     pandeck: {
       available: true,
@@ -106,13 +127,22 @@ test("rows group by integration; each cell is a switch with default or set, or n
     [...document.querySelectorAll('[role="listitem"]')].map(
       (row) => row.querySelector("span")?.textContent,
     ),
-  ).toEqual(["github_mutate_issue", "jira_get_issue", "jira_mutate_issue"]);
+  ).toEqual([
+    "github_close_pull_request",
+    ...GITHUB_MCP_WRITES,
+    "jira_get_issue",
+    "jira_mutate_issue",
+  ]);
 
   expect(checked("jira_mutate_issue for Pandeck")).toBe(false);
   expect(checked("jira_mutate_issue for /mcp")).toBe(true);
-  expect(checked("github_mutate_issue for Pandeck")).toBe(true);
-  // /mcp cannot run a Pandeck-hosted tool: no switch, a fixed text.
-  const unavailable = byLabel("github_mutate_issue for /mcp")!;
+  for (const name of GITHUB_MCP_WRITES) {
+    expect(checked(`${name} for Pandeck`)).toBe(true);
+    expect(checked(`${name} for /mcp`)).toBe(false);
+    expect(rowOf(name).textContent).toContain("default");
+  }
+  // The PR writes still have no switch on /mcp.
+  const unavailable = byLabel("github_close_pull_request for /mcp")!;
   expect(unavailable.getAttribute("role")).toBeNull();
   expect(unavailable.textContent).toBe("not available");
 

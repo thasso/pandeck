@@ -12,6 +12,11 @@ import { defineAgentTool } from "../../mcp/tool.ts";
 import { githubWriteConfigFor } from "../../githubSettings.ts";
 import { resolveAuthenticatedLogin } from "../../githubClient.ts";
 import {
+  cleanLogins,
+  isSelfAlias,
+  normalizeNames,
+} from "../../githubMutationNames.ts";
+import {
   approvalCardReference,
   createApproval,
   proposalSnapshot,
@@ -36,6 +41,8 @@ import type {
   GithubPrReviewEvent,
   GithubPullRequestApprovalBody,
 } from "@assistant/shared";
+
+export { cleanLogins, isSelfAlias } from "../../githubMutationNames.ts";
 
 type CreatePullRequestParams = {
   repo: string;
@@ -518,43 +525,12 @@ export const githubResolveReviewThreadTool =
     },
   });
 
-/**
- * Shape each value, THEN drop empties and de-duplicate: shaping is what turns
- * `org/` into nothing and makes `org/platform` and `platform` the same team, so
- * filtering before it would let both through to the card and the API. Order
- * preserved.
- */
-function normalizeNames(
-  values: readonly string[] | undefined,
-  shape: (value: string) => string,
-): string[] {
-  const out: string[] = [];
-  for (const raw of values ?? []) {
-    const name = shape(String(raw).trim()).trim();
-    if (name && !out.includes(name)) out.push(name);
-  }
-  return out;
-}
-
-/** Logins are bare: a leading `@` is accepted and dropped. */
-export function cleanLogins(values: readonly string[] | undefined): string[] {
-  return normalizeNames(values, (value) => value.replace(/^@+/, ""));
-}
-
 /** Team slugs are the bare slug; `org/team` and a leading `@` are accepted. */
 function cleanTeamSlugs(values: readonly string[] | undefined): string[] {
   return normalizeNames(
     values,
     (value) => value.replace(/^@+/, "").split("/").pop() ?? "",
   );
-}
-
-/**
- * ONLY the `@`-prefixed form is the self alias: `me` is a real GitHub account,
- * so a request naming it must reach that account and not the token's owner.
- */
-export function isSelfAlias(value: string): boolean {
-  return /^@me$/i.test(String(value).trim());
 }
 
 type AssignmentStep = { label: string } & (

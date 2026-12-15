@@ -727,8 +727,8 @@ test("the gateway's edge reaches the vault only through its port", () => {
  * packages the ADF converter uses and Turndown, which the Confluence client
  * brings for the storage fallback; never a tool under `tools/`, settings, a
  * cache file, approvals, the session attachment store or `@assistant/shared`
- * beyond the import-free `zonedTime`, `jiraMutation`, `confluenceMutation`
- * and `gatewayUi` (the Google scope-to-area map) leaves. They import nothing from `gateway/`, which reaches them only through
+ * beyond the import-free `zonedTime`, `jiraMutation`, `confluenceMutation`,
+ * `githubMutation` and `gatewayUi` (the Google scope-to-area map) leaves. They import nothing from `gateway/`, which reaches them only through
  * `EdgeTools`, and only the edge's entry loads them, so the vault process
  * never does.
  */
@@ -763,13 +763,19 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "googleReadSchemas.ts",
   "googleReadTime.ts",
   "googleWorkspaceLinking.ts",
+  "githubBranchDelete.ts",
   "githubClient.ts",
   "githubDownload.ts",
+  "githubGraphqlDocuments.ts",
+  "githubIssueMutate.ts",
+  "githubMutationErrors.ts",
+  "githubMutationNames.ts",
   "githubRead.ts",
   "githubReadActions.ts",
   "githubReadActivity.ts",
   "githubReadContent.ts",
   "githubReadSchemas.ts",
+  "githubRerunRun.ts",
   "githubReviewThreads.ts",
   "githubSearchType.ts",
   "httpRetry.ts",
@@ -798,6 +804,7 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "writeScope.ts",
   "@assistant/shared/confluenceMutation",
   "@assistant/shared/gatewayUi",
+  "@assistant/shared/githubMutation",
   "@assistant/shared/jiraMutation",
   "@assistant/shared/zonedTime",
   "mdast-util-from-markdown",
@@ -809,6 +816,7 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
 const GATEWAY_TOOLS_SHARED = new Set([
   "@assistant/shared/confluenceMutation",
   "@assistant/shared/gatewayUi",
+  "@assistant/shared/githubMutation",
   "@assistant/shared/jiraMutation",
   "@assistant/shared/zonedTime",
 ]);

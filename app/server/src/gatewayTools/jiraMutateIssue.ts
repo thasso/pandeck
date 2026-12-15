@@ -188,7 +188,12 @@ export function projectMutationResult(
   const counts = `Applied ${applied.succeeded} change(s); ${failed} failed.`;
   const items = applied.items.map((item): ProjectedItem => {
     const issueKey = vettedKey(item.issueKey, credential);
-    const url = vettedUrl(item.resultIssueUrl, issueKey, credential);
+    const url = vettedUrl(
+      item.resultIssueUrl,
+      issueKey,
+      credential,
+      credential.site,
+    );
     const createdKey =
       item.operation === "create"
         ? vettedKey(item.resultIssueKey, credential)
@@ -227,6 +232,7 @@ export function projectMutationResult(
     applied.resultUrl,
     source ? vettedKey(source.issueKey, credential) : undefined,
     credential,
+    credential.site,
   );
   const warnings = applied.warnings
     .slice(0, WARNINGS_MAX)

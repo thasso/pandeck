@@ -38,6 +38,12 @@ export interface CredentialSource {
    * as PR6 did and nothing reads a token record.
    */
   githubPat?(signal: AbortSignal): Promise<CredentialOutcome>;
+  /** Rule C′, present with the PAT switch. A visibility preflight is not write coverage. */
+  githubCoverage?(
+    accessToken: string,
+    target: { owner: string; repo: string },
+    signal: AbortSignal,
+  ): Promise<"covered" | "uncovered" | "unknown">;
 }
 
 /**

@@ -362,6 +362,7 @@ export function createMcpHandler(
           isError: true,
         };
       const githubPat = caller.githubPat;
+      const githubCoverage = caller.githubCoverage?.bind(caller);
       const answer = await host.mcpCall(
         request.params.name,
         request.params.arguments,
@@ -377,6 +378,7 @@ export function createMcpHandler(
                   githubPat.call(caller, signal),
               }
             : {}),
+          ...(githubCoverage ? { githubCoverage } : {}),
           signal: AbortSignal.any([controller.signal, extra.signal]),
           // The file permit's output hold: this response's end (v08 T3).
           onSettled: output.onSettled,

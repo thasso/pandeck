@@ -7,6 +7,10 @@
  */
 import assert from "node:assert/strict";
 import http from "node:http";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { exposureCatalog, openToolExposure } from "../gateway/toolExposure.ts";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { afterEach, test, vi } from "vitest";
@@ -335,60 +339,116 @@ async function listedBy(atlassianScopes?: readonly string[]) {
   ).result.tools;
 }
 
-test("`/mcp` has no GitHub write tool: none is listed, and github_mutate_issue is an unknown tool with no vault read and no GitHub request (Task-1450 V5)", async () => {
-  const fetched = vi.spyOn(globalThis, "fetch");
-  const credential = vi.fn<McpCaller["credential"]>(() =>
-    Promise.resolve({ ok: false, absent: true }),
-  );
-  const { host } = createEdgeTools({ log: () => {} });
-  const github = host
-    .mcpList(() => true)
-    .filter((tool) => tool.name.startsWith("github_"));
-  assert.deepEqual(
-    github.filter((tool) => tool.effect !== "read").map((tool) => tool.name),
-    [],
-  );
-  const { url } = await serve(host, {}, credential);
-  const version = { "mcp-protocol-version": "2025-06-18" };
-  const listed = await post(
-    url,
-    { jsonrpc: "2.0", id: 1, method: "tools/list" },
-    version,
-  );
-  const names = (
-    JSON.parse(listed.text) as { result: { tools: Array<{ name: string }> } }
-  ).result.tools.map((tool) => tool.name);
-  assert.deepEqual(
-    names.filter((name) => name.startsWith("github_")),
-    github.map((tool) => tool.name),
-  );
-  assert.ok(!names.includes("github_mutate_issue"));
-  const called = await post(
-    url,
-    {
-      jsonrpc: "2.0",
-      id: 2,
-      method: "tools/call",
-      params: {
-        name: "github_mutate_issue",
-        arguments: {
-          repo: "acme/web",
-          operation: "comment",
-          number: 1,
-          comment: "Through /mcp",
-        },
-      },
+test("GitHub writes default off on /mcp, run once enabled, and PR writes remain unknown", async () => {
+  const runArgs = { repo: "acme/web" };
+  const writes = {
+    github_mutate_issue: {
+      ...runArgs,
+      operation: "comment",
+      number: 1,
+      comment: "Through /mcp",
     },
-    version,
+    github_rerun_actions_run: { ...runArgs, runId: 55 },
+    github_delete_branch: { ...runArgs, branches: ["topic"] },
+  };
+  const prWrites = [
+    "github_create_pull_request",
+    "github_edit_pull_request",
+    "github_ready_pull_request",
+    "github_review_pull_request",
+    "github_comment_pull_request",
+    "github_assign_pull_request",
+    "github_close_pull_request",
+    "github_resolve_review_thread",
+  ];
+  const fetched = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async (input, init) => {
+      const { pathname } = new URL(String(input));
+      if (init?.method === "POST")
+        return Response.json(
+          pathname === "/graphql"
+            ? { data: { updateRefs: { clientMutationId: null } } }
+            : {},
+        );
+      if (pathname === "/repos/acme/web")
+        return Response.json({ default_branch: "main", node_id: "R_web" });
+      if (pathname === "/repos/acme/web/branches/topic")
+        return Response.json({ commit: { sha: "a".repeat(40) } });
+      if (pathname === "/repos/acme/web/pulls") return Response.json([]);
+      if (pathname === "/repos/acme/web/actions/runs/55")
+        return Response.json({ status: "completed", conclusion: "failure" });
+      throw new Error("unexpected fetch");
+    });
+  const githubFixture = "fixture-value-".repeat(4);
+  const credential = vi.fn<McpCaller["credential"]>(async () => ({
+    ok: true,
+    credential: JSON.stringify({
+      kind: "github-oauth",
+      login: "dev",
+      accessToken: githubFixture,
+    }),
+  }));
+  const { host } = createEdgeTools({ log: () => {} });
+  const dir = await mkdtemp(join(tmpdir(), "mcp-tool-policy-"));
+  open.push({ close: () => rm(dir, { recursive: true, force: true }) });
+  const policy = openToolExposure(dir, exposureCatalog(host), () => {});
+  const { url } = await serve(host, {}, credential, (name) =>
+    policy.allows("u1", "mcp", name),
   );
-  assert.equal(called.status, 200);
-  assert.deepEqual(JSON.parse(called.text), {
-    jsonrpc: "2.0",
-    id: 2,
-    result: { content: [{ type: "text", text: NO_SUCH_TOOL }], isError: true },
-  });
+  const version = { "mcp-protocol-version": "2025-06-18" };
+  const rpc = async (method: string, params?: object) => {
+    const response = await post(
+      url,
+      { jsonrpc: "2.0", id: 1, method, params },
+      version,
+    );
+    assert.equal(response.status, 200);
+    return JSON.parse(response.text).result as {
+      tools?: { name: string; annotations: { readOnlyHint: boolean } }[];
+      content?: { type: string; text: string }[];
+      isError?: boolean;
+    };
+  };
+  const before = (await rpc("tools/list")).tools!;
+  for (const [name, args] of Object.entries(writes)) {
+    assert.ok(!before.some((tool) => tool.name === name), name);
+    assert.deepEqual(await rpc("tools/call", { name, arguments: args }), {
+      content: [
+        {
+          type: "text",
+          text: "This tool is turned off for /mcp on the gateway page.",
+        },
+      ],
+      isError: true,
+    });
+  }
+  for (const name of prWrites) {
+    assert.ok(!before.some((tool) => tool.name === name), name);
+    assert.deepEqual(await rpc("tools/call", { name, arguments: {} }), {
+      content: [{ type: "text", text: NO_SUCH_TOOL }],
+      isError: true,
+    });
+  }
   assert.equal(credential.mock.calls.length, 0);
   assert.equal(fetched.mock.calls.length, 0);
+  for (const [name, args] of Object.entries(writes)) {
+    assert.deepEqual(policy.set("u1", name, "mcp", true), { ok: true });
+    const after = (await rpc("tools/list")).tools!;
+    assert.equal(
+      after.find((tool) => tool.name === name)?.annotations.readOnlyHint,
+      false,
+    );
+    assert.equal(
+      (await rpc("tools/call", { name, arguments: args })).isError,
+      undefined,
+    );
+  }
+  assert.equal(credential.mock.calls.length, 3);
+  assert.equal(
+    fetched.mock.calls.filter(([, init]) => init?.method === "POST").length,
+    3,
+  );
 });
 
 test("confluence_mutate_page is listed not read-only, the same whether deletes are on or off (Task-1463 P5b)", async () => {

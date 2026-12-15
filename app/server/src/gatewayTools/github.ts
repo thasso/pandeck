@@ -152,6 +152,7 @@ export type GithubRouteWord =
 export interface GithubAccess {
   user(): Promise<GithubUser>;
   pat(): Promise<GithubPatState>;
+  coverage?: NonNullable<CredentialSource["githubCoverage"]>;
   /** Logs the call's one route line by its fixed word. */
   routed(word: GithubRouteWord): void;
 }
@@ -176,6 +177,7 @@ export function githubAccessOf(
   let user: Promise<GithubUser> | undefined;
   let pat: Promise<GithubPatState> | undefined;
   const githubPat = source.githubPat?.bind(source);
+  const coverage = source.githubCoverage?.bind(source);
   return {
     user: () =>
       (user ??= settled(source.credential("github", signal), signal).then(
@@ -205,6 +207,7 @@ export function githubAccessOf(
             if ("locked" in outcome) return { kind: "locked" };
             return { kind: "unavailable" };
           })),
+    ...(coverage ? { coverage } : {}),
     routed,
   };
 }
@@ -407,6 +410,65 @@ export async function githubRoute(
   if (seen === "visible") return asUser();
   if (!same) refuse(access, "other_user", GITHUB_PAT_OTHER_USER_TEXT);
   return asPat();
+}
+
+/**
+ * Repository writes follow the push route. Only a C′ `uncovered` verdict
+ * may offer a PAT when there is an App connection, and then only with R0.
+ * Do not substitute the read preflight: an uncovered public repo is visible.
+ */
+export async function githubWriteRoute(
+  access: GithubAccess,
+  signal: AbortSignal,
+  target: { owner: string; repo: string },
+): Promise<GithubRoute> {
+  const user = await access.user();
+  if (signal.aborted) throw abortError();
+  const failure = userFailureText(user);
+  if (failure !== undefined) refuse(access, "none", failure);
+  const pat = await access.pat();
+  if (signal.aborted) throw abortError();
+  if (user.kind === "absent" || user.kind === "rejected") {
+    if (pat.kind === "ok") {
+      if (user.kind === "rejected")
+        refuse(access, "unproven", GITHUB_IDENTITY_UNPROVEN_TEXT);
+      access.routed("pat");
+      return routeOf(pat.pat.token, pat.pat.login, "pat");
+    }
+    if (pat.kind === "locked" || pat.kind === "unavailable")
+      refuse(access, "pat_unavailable", patUnavailableText(pat));
+    refuse(
+      access,
+      "none",
+      user.kind === "rejected"
+        ? GITHUB_REJECTED_TEXT
+        : GITHUB_NOT_CONNECTED_TEXT,
+    );
+  }
+  if (user.kind !== "ok") throw new Error("unreachable GitHub user outcome");
+  const { accessToken, login, githubUserId } = user.credential;
+  if (pat.kind === "ok" && access.coverage) {
+    const coverage = await raceAbort(
+      access.coverage(accessToken, target, signal),
+      signal,
+    );
+    if (signal.aborted) throw abortError();
+    if (coverage === "uncovered") {
+      if (githubUserId === undefined)
+        refuse(access, "none", VAULT_UNAVAILABLE_TEXT);
+      if (githubUserId !== pat.pat.githubUserId)
+        refuse(access, "other_user", GITHUB_PAT_OTHER_USER_TEXT);
+      access.routed("pat");
+      return routeOf(pat.pat.token, pat.pat.login, "pat");
+    }
+  }
+  access.routed("user");
+  return routeOf(
+    accessToken,
+    login,
+    "user",
+    pat.kind === "locked" || pat.kind === "unavailable",
+  );
 }
 
 /**

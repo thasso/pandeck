@@ -82,6 +82,9 @@ forward a request a card needs fails it with "The gateway does not forward this
 GitHub request." at proposal, or at execution before that request; an executor
 that had already landed steps names them, as for any partial failure.
 
+The gateway's `/mcp` forms of `github_mutate_issue`, `github_delete_branch` and
+`github_rerun_actions_run` have no card; once enabled, they write in the call.
+
 A card may record the route it was prepared for in its server-only context
 (`context.via`, Task-1463). An executor lists the routes it applies in `routes`;
 at the start of a resolution, before `prepare` or `execute` runs and whether a

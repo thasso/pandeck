@@ -31,6 +31,10 @@ import type { PaObjectLinkResolution } from "./objectLinks.ts";
 import type { HostMetricsHost, HostMetricsSample } from "./hostMetrics.ts";
 import type { UsageIndicator } from "./usage.ts";
 import type { ConfluencePageMutationItemDisplay } from "./confluenceMutation.ts";
+import type {
+  GithubBranchDeleteApprovalBody,
+  GithubIssueApprovalBody,
+} from "./githubMutation.ts";
 import type { JiraIssueMutationItemDisplay } from "./jiraMutation.ts";
 import type {
   InitiativeDetail,
@@ -3914,79 +3918,12 @@ export interface GithubPullRequestApprovalBody {
   resultNumber?: number;
 }
 
-export type GithubIssueMutationOperation =
-  "create" | "edit" | "comment" | "label";
-
-/**
- * A GitHub issue write proposal. `number` may name a pull request for `label`,
- * `comment` and the issue-level `edit` fields: GitHub keeps those on the issue
- * that backs every PR. Lists hold only what changes; an absent list or field is
- * left untouched, and logins are stored resolved (no `@me`, no leading `@`).
- */
-export interface GithubIssueApprovalBody {
-  kind: "githubIssue";
-  operation: GithubIssueMutationOperation;
-  repo: string;
-  /** Target issue or pull request; absent on create. */
-  number?: number;
-  /** create: the title; edit: the replacement title. */
-  title?: string;
-  /** create: the description; edit: the complete replacement description. */
-  issueBody?: string;
-  /**
-   * edit: what `title` and `issueBody` replace, read when the card was
-   * proposed so the card can show the change. Each is set only beside the
-   * field it precedes, and absent when that read failed.
-   */
-  previousTitle?: string;
-  previousIssueBody?: string;
-  state?: "open" | "closed";
-  stateReason?: "completed" | "not_planned";
-  /** create only. */
-  labels?: string[];
-  assignees?: string[];
-  /** label (and edit): labels to add or remove. */
-  addLabels?: string[];
-  removeLabels?: string[];
-  addAssignees?: string[];
-  removeAssignees?: string[];
-  commentBody?: string;
-  /**
-   * Labels the repository did not have when the card was prepared: GitHub
-   * CREATES a label it is asked to add, so the card says so up front.
-   */
-  newLabels?: string[];
-  resultNumber?: number;
-}
-
-/** One branch a {@link GithubBranchDeleteApprovalBody} removes. */
-export interface GithubBranchDeleteItem {
-  branch: string;
-  /**
-   * The commit the branch pointed at when proposed. Approval deletes THAT
-   * revision: a branch that moved since is refused rather than deleted.
-   */
-  headSha: string;
-  /** Open pull requests using the branch as head or base, when proposed. */
-  openPullRequests?: Array<{
-    number: number;
-    title: string;
-    url: string;
-    role: "head" | "base";
-  }>;
-  deleted?: boolean;
-  error?: string;
-}
-
-/**
- * Remote branch deletion on GitHub. The default branch and protected branches
- * are refused when proposing AND again when executing.
- */
-export interface GithubBranchDeleteApprovalBody {
-  kind: "githubBranchDelete";
-  repo: string;
-  items: GithubBranchDeleteItem[];
-}
+export type {
+  GithubBranchDeleteApprovalBody,
+  GithubBranchDeleteItem,
+  GithubIssueApprovalBody,
+  GithubIssueMutationOperation,
+} from "./githubMutation.ts";
 
 /**
  * A Forgejo PR write proposal. Deliberately its own kind rather than a

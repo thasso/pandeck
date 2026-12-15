@@ -10,10 +10,13 @@ import {
 import { confluenceSearch } from "./confluenceSearch.ts";
 import type { ToolDescriptor } from "./descriptor.ts";
 import { googleGmailArchive } from "./gmailArchive.ts";
+import { githubDeleteBranchEdge } from "./githubDeleteBranch.ts";
 import { githubDownloadFile } from "./githubDownload.ts";
+import { githubMutateIssueEdge } from "./githubMutateIssue.ts";
 import { githubListNotificationsEdge } from "./githubNotifications.ts";
 import { githubGetRefChecksEdge } from "./githubRefChecks.ts";
 import { GITHUB_EDGE_READS } from "./githubReads.ts";
+import { githubRerunActionsRunEdge } from "./githubRerunActionsRun.ts";
 import { googleDriveDownload } from "./googleDriveDownload.ts";
 import { GOOGLE_EDGE_READS } from "./googleReads.ts";
 import {
@@ -54,6 +57,9 @@ export function edgeTools(
     githubListNotificationsEdge,
     githubGetRefChecksEdge,
     githubDownloadFile,
+    githubMutateIssueEdge,
+    githubRerunActionsRunEdge,
+    githubDeleteBranchEdge,
     ...GOOGLE_EDGE_READS,
     googleDrivePreview,
     googleGmailThreadPreview,

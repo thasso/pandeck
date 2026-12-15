@@ -17,7 +17,7 @@ import type { AtlassianCredential } from "./descriptor.ts";
  * Whose secret a text is checked against: an Atlassian credential, or any
  * bearer view (Task-1576: Google's access view) by its access token.
  */
-type SecretHolder = AtlassianCredential | { accessToken: string };
+export type SecretHolder = AtlassianCredential | { accessToken: string };
 
 /**
  * Words that mark a header or scheme; a text holding one is never shown.

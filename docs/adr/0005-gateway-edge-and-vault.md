@@ -193,25 +193,28 @@ on the edge"):
   where the user's connection cannot see a repository (a repository it sees
   stays the connection's, U4) or where no connection exists, and Pandeck's
   `github.api` calls (`credential: "pat"`, `gateway-client/1.7`) for a
-  repository the GitHub App does not cover. It alone serves the edge's
-  notifications (Task-1551 B1, Task-1615), which no App token can read. It also
-  authenticates fetch and push through the edge's git route. With an App, the
-  edge uses the PAT only for a repository it has proven uncovered (Task-1567): a
-  404 for the repository to the user's App token, or a public repository missing
-  from complete listings of the user's App installations. Without a `github`
-  page preset and with `githubPersonalTokens` on, the edge uses the PAT for
-  either git service without an App coverage check (Task-1612). The switch is
-  read at edge start. Git on the client never sees the token. Identity fails
-  closed: the token is used only when no connection exists (not sufficient on
-  the App git route, which needs the connection for coverage) or the
-  connection's `githubUserId` equals the record's. A connection that cannot be
-  read whole or names another account refuses the call with fixed text instead
-  of falling back. The token reaches `https://api.github.com` and, for the git
-  route, `https://github.com` only; a file's `download_url`
+  repository the GitHub App does not cover. The edge's `/mcp` writes use the
+  coverage rule, not read visibility: with both records usable, they check App
+  coverage and use the PAT only on proven noncoverage and matching GitHub user
+  ids. Covered or unknown uses the App user token. The PAT alone serves the
+  edge's notifications (Task-1551 B1, Task-1615), which no App token can read.
+  It also authenticates fetch and push through the edge's git route. With an
+  App, the edge uses the PAT only for a repository it has proven uncovered
+  (Task-1567): a 404 for the repository to the user's App token, or a public
+  repository missing from complete listings of the user's App installations.
+  Without a `github` page preset and with `githubPersonalTokens` on, the edge
+  uses the PAT for either git service without an App coverage check (Task-1612).
+  The switch is read at edge start. Git on the client never sees the token.
+  Identity fails closed: the token is used only when no connection exists (not
+  sufficient on the App git route, which needs the connection for coverage) or
+  the connection's `githubUserId` equals the record's. A connection that cannot
+  be read whole or names another account refuses the call with fixed text
+  instead of falling back. The token reaches `https://api.github.com` and, for
+  the git route, `https://github.com` only; a file's `download_url`
   (`github_download_file`) and every later hop are fetched without it.
 - The gateway hands tools typed credential outcomes and never builds a tool
-  error; only fixed, edge-owned tool texts reach a caller. Two exceptions, each
-  sanitized and capped and reaching only that user's caller:
+  error; only fixed, edge-owned tool texts reach a caller. Exceptions are
+  sanitized and capped and reach only that user's caller:
   - Task-1439 D4 (amended 2026-11-19): Jira's own `errorMessages` and `errors`
     reasons for a `jira_search_issues` HTTP 400. A whole credential form or an
     authorization marker drops all reasons for the fixed text; a fragment alone
@@ -223,33 +226,49 @@ on the edge"):
     own texts and Jira's reasons for a rejected write (a 4xx other than 401 and
     403), plus the issue keys and browse links Jira answered. No string of its
     answer carries credential material: an authorization marker, any form of the
-    call's token (the same forms as D4), or any 16-character piece of one,
-    checked on each raw value and every percent-decoding of a link. In a text
-    each such span reads `[redacted]`, which a cut never splits; a key or link
-    holding one is dropped. Each string is checked again as it leaves, after its
-    cut, raw and in both JSON escapings a success answer travels in (the result,
-    then the `/mcp` body or `tools.call` frame). Accepted limit (Task-1463
-    fix-3): a credential whose secret form equals, or is contained in, that
-    answer's fixed scaffold (the placeholder, the JSON keys and structure, the
-    fixed fallback texts) cannot be withheld from it. Provider-shaped
-    credentials cannot take that shape and are unaffected. The exception also
-    covers `confluence_mutate_page` and both tools' gateway client 1.1
-    `tools.prepare` and `tools.apply` answers (Task-1463 P6a): the result
-    records' texts, identifiers and links pass the same vetting, and proposal
-    and result data holding a whole form or piece are withheld. Gmail archive
-    applies that data check to forms and pieces of the Google access token.
+    call's token (the same forms as D4: raw, percent-encoded and JSON-escaped
+    token forms, base64 variants, and base64 variants of the Basic pair), or any
+    16-character piece of one, checked on each raw value and every
+    percent-decoding of a link. In a text each such span reads `[redacted]`,
+    which a cut never splits; a key or link holding one is dropped. Each string
+    is checked again as it leaves, after its cut, raw and in both JSON escapings
+    a success answer travels in (the result, then the `/mcp` body or
+    `tools.call` frame). Accepted limit (Task-1463 fix-3): a credential whose
+    secret form equals, or is contained in, that answer's fixed scaffold (the
+    placeholder, the JSON keys and structure, the fixed fallback texts) cannot
+    be withheld from it. Provider-shaped credentials cannot take that shape and
+    are unaffected. The exception also covers `confluence_mutate_page` and both
+    tools' gateway client 1.1 `tools.prepare` and `tools.apply` answers
+    (Task-1463 P6a): the result records' texts, identifiers and links pass the
+    same vetting, and proposal and result data holding a whole form or piece are
+    withheld. A prepare answer holding any whole secret form is refused. Gmail
+    archive applies that data check to forms and pieces of the Google access
+    token.
+  - Task-1629 W-FAIL: the `/mcp` GitHub writes can surface the mutation core's
+    own refusal or partial-apply text and a typed write rejection's reasons
+    (HTTP 4xx other than 401, 403 and 429, or GraphQL write errors). Nothing
+    surfaces the raw HTTP diagnostic. The same credential vetting as D-W2
+    applies to the texts, identifiers, GitHub links and result JSON. Prepare
+    failures say no write was sent; an unclassified apply failure leaves the
+    effect uncertain. No write retries.
 - The edge's one write tool, `jira_mutate_issue` (Task-1463), writes in the call
   itself: the client asks the user to approve the call, and the edge applies the
   changes at once. It runs on its own 45 s deadline, inside the client's
   measured 60 s tool limit. An interrupt on the client does not reach a running
   call, so it may still write; see `docs/workers.md` "Tools on the edge".
+- Edge write tools execute in the `/mcp` call itself, without a gateway approval
+  card. The three GitHub writes (`github_mutate_issue`,
+  `github_rerun_actions_run`, `github_delete_branch`) default off per user and
+  are not exposed as client-link tools. They use Jira and Confluence's 45 s
+  one-call fence. A request already sent may still apply on interruption; see
+  `docs/workers.md` "Tools on the edge".
 - The MCP endpoint needs the client's certificate and that client's MCP token,
   kept only as a hash; it never forwards and spends no lease.
 - Gateway client 1.0's `tools.list` and `tools.call` (Task-1398) are the second
   adapter over the same host: Pandeck's server lists the tools and calls them
   for its agents, so approvals can later wrap write tools there (G5). Gateway
-  client 1.1 (Task-1463 P6a) refuses a write tool in `tools.call` and runs it as
-  `tools.prepare`, then `tools.apply` after the user's approval.
+  client 1.1 (Task-1463 P6a) refuses a client-link write tool in `tools.call`
+  and runs it as `tools.prepare`, then `tools.apply` after the user's approval.
 
 The API token reaches the edge in plaintext per call. That is accepted for the
 pilot (M22). OAuth (G12) replaces it where an Atlassian OAuth client is
