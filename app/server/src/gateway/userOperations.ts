@@ -29,6 +29,7 @@ import {
 import {
   ENROLLMENT_CODE_TTL_MS,
   EnrollmentLimitError,
+  type AccountRouting,
   type ClientRegistry,
   type EnrollmentKind,
   type EnrollmentLimits,
@@ -447,8 +448,14 @@ interface UserOperationsDeps {
   accountsOf(userId: string): string[];
   /** The profiles renewal found needing a login. */
   needsLogin(): string[];
-  /** Adds or replaces a user's account and tells its clients. */
-  putAccount(account: UserAccountRecord): void;
+  /**
+   * Adds or replaces a user's account and tells its clients. Its routing
+   * values stay while its owner does; `routing` changes the given ones.
+   */
+  putAccount(
+    account: UserAccountRecord,
+    routing?: Partial<AccountRouting>,
+  ): void;
   /** Removes an account, revokes its leases and tells its clients. */
   removeAccount(profileId: string): void;
   /** The forwarding pairs, for edge-owned compatible accounts (Task-1610). */
@@ -964,7 +971,7 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
     ownedCompat: (userId, accountId) => compatAccounts.owned(userId, accountId),
     saveCompat: (userId, input) => compatAccounts.save(userId, input),
     fillCompat: (profileId) => compatAccounts.fill(profileId),
-    updateAccount(userId, accountId, { name, enabled }) {
+    updateAccount(userId, accountId, { name, enabled, enterprise, priority }) {
       const profile =
         compatAccounts.owned(userId, accountId) ??
         ownedAccount(userId, accountId);
@@ -974,12 +981,18 @@ export function createUserOperations(deps: UserOperationsDeps): UserOperations {
           INVALID_PARAMS,
           "A profile name is required.",
         );
-      deps.putAccount({
-        ...profile,
-        name: normalized ?? profile.name,
-        enabled: enabled ?? profile.enabled,
-        userId,
-      });
+      deps.putAccount(
+        {
+          ...profile,
+          name: normalized ?? profile.name,
+          enabled: enabled ?? profile.enabled,
+          userId,
+        },
+        {
+          ...(enterprise === undefined ? {} : { enterprise }),
+          ...(priority === undefined ? {} : { priority }),
+        },
+      );
     },
     removeAccount(userId, accountId) {
       // Removal dominates a save in flight: it runs now, outside the lane.

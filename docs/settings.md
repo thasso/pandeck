@@ -668,19 +668,22 @@ discovery. Test again to discover models for the new settings." Delete removes
 the account and its key on the gateway. Rename and the enable switch work on
 login and compatible accounts with an up-to-date gateway. These changes apply on
 the gateway and to the user's other clients. If an older gateway cannot rename
-or toggle an account, Settings shows "the gateway does not support renaming or
-disabling accounts yet; update it". If the update isn't confirmed, Settings
-shows "The credential gateway didn't confirm this change, so Settings may be out
-of date. Check the account before trying again." If the gateway reports that the
-account is missing, Settings shows "Credential profile not found." A confirmed
-metadata `PATCH` returns the mirrored `profile`, or `profile: null` if there is
-no summary available. Open Settings re-reads on a mirrored rename or toggle
-without dismissing the update's error. Enterprise and Priority are still not
-editable in client mode. A gateway that predates compatible accounts can't
-create or save them. Those actions answer "the gateway does not support
-OpenAI-compatible accounts yet; update it". The gateway replaces the key with
-`[redacted]` in error answers and withholds an error body it cannot check
-("`/compat` error answers" there).
+or toggle an account, Settings shows "Update the credential gateway to rename or
+disable accounts." If the update isn't confirmed, Settings shows "The credential
+gateway didn't confirm this change, so Settings may be out of date. Check the
+account before trying again." If the gateway reports that the account is
+missing, Settings shows "Credential profile not found." A confirmed metadata
+`PATCH` returns the mirrored `profile`, or `profile: null` if there is no
+summary available. Open Settings re-reads on a mirrored rename or toggle without
+dismissing the update's error. From gateway client 1.18 (Task-1645) the
+Enterprise switch and Priority are saved on the gateway the same way, shared
+with the user's other clients, and Automatic routing uses them as in local mode.
+A gateway older than 1.18 gets no change that includes either; Settings shows
+"Update the credential gateway to change Enterprise or Priority." A gateway that
+predates compatible accounts can't create or save them. Those actions answer
+"the gateway does not support OpenAI-compatible accounts yet; update it". The
+gateway replaces the key with `[redacted]` in error answers and withholds an
+error body it cannot check ("`/compat` error answers" there).
 
 When the server sees an edit, a discovery result or a rename, it updates the
 account's pi runtime, including one a running session or one-shot already holds.

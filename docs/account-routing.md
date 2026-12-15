@@ -364,28 +364,30 @@ summary. Settings changes it with `PATCH /api/credential-profiles/:id`
 Accounts also carry an integer `priority` (default 0; `{ priority }` on the same
 PATCH, an integer field on the Settings account card). A PATCH may include
 `name`, `enabled`, `enterprise` and `priority` together. The server validates
-every supplied field before one metadata write and publication. A session's
-`requiresEnterprise` is durable, defaults to false and survives restore and
-forks. After creation it can only be turned on, never cleared: by the user's
-"Require enterprise account" on the inspector's Account row
-(`setSessionRequiresEnterprise`, refused for deleted and non-user sessions), by
-an owning coordinator's `session_control` `require_enterprise` on its direct
-child, and by cybersecurity-refusal recovery (below). Both manual paths share
-`requireSessionEnterprise`. It marks only an idle session: while a turn runs
-(the session runtime's running state) it refuses with "require an enterprise
-account once its turn ends", so the requirement is never set under a running
-turn. It also refuses a session bound to a non-enterprise account that is no
-subscription login: that account alone serves its models, so the session could
-never move and every later turn would be refused. The inspector offers the
-action only on a subscription login, when an enabled enterprise account of the
-same provider exists, and disables it with a short hint while the session runs.
-Like a requirement set at creation, a later one is inherited by children the
-session spawns and excludes it from memory capture. Regular sessions may choose
-enterprise or personal accounts. The enterprise requirement constrains the
-account executing the session and automatically derived work. Neither normal
-ranking nor degradation may select a personal account. An explicit personal pick
-is refused when the requirement is set. This is an account constraint, not
-end-to-end data confinement.
+every supplied field before one metadata write and publication. In gateway
+client mode the gateway stores both values per account and the PATCH sends them
+there (gateway client 1.18, Task-1645; `docs/settings.md`); the mirror carries
+them into routing unchanged. A session's `requiresEnterprise` is durable,
+defaults to false and survives restore and forks. After creation it can only be
+turned on, never cleared: by the user's "Require enterprise account" on the
+inspector's Account row (`setSessionRequiresEnterprise`, refused for deleted and
+non-user sessions), by an owning coordinator's `session_control`
+`require_enterprise` on its direct child, and by cybersecurity-refusal recovery
+(below). Both manual paths share `requireSessionEnterprise`. It marks only an
+idle session: while a turn runs (the session runtime's running state) it refuses
+with "require an enterprise account once its turn ends", so the requirement is
+never set under a running turn. It also refuses a session bound to a
+non-enterprise account that is no subscription login: that account alone serves
+its models, so the session could never move and every later turn would be
+refused. The inspector offers the action only on a subscription login, when an
+enabled enterprise account of the same provider exists, and disables it with a
+short hint while the session runs. Like a requirement set at creation, a later
+one is inherited by children the session spawns and excludes it from memory
+capture. Regular sessions may choose enterprise or personal accounts. The
+enterprise requirement constrains the account executing the session and
+automatically derived work. Neither normal ranking nor degradation may select a
+personal account. An explicit personal pick is refused when the requirement is
+set. This is an account constraint, not end-to-end data confinement.
 
 Every session turn passes the shared `session/runtimePrompt.ts` admission check,
 including restored sessions, first prompts and spawned peers on both engines. An
@@ -954,3 +956,5 @@ can use it. What differs from Pandeck's own routing:
   ranking (Task-1424 PR 2) will only choose a new session's first account or a
   forced move's target, never re-pin a session that can still serve.
 - **No enterprise routing.** Enterprise accounts are ordinary candidates.
+  Priority is not used either: the gateway's per-account Enterprise and Priority
+  (Task-1645) serve only Pandeck's own routing.
