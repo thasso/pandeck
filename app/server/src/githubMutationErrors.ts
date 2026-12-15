@@ -9,6 +9,11 @@ export interface GithubApplyHooks {
   describeError(error: unknown): string;
   /** Checked before a new step or row; refusal text stops it without a write. */
   stopBefore?(): string | undefined;
+  /**
+   * Vet a URL GitHub returned before a core composes it into text; undefined
+   * drops it. Without this hook the URL is used as received.
+   */
+  projectUrl?(url: string): string | undefined;
 }
 
 /** A failed REST write, not a read made during preparation or application. */

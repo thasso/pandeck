@@ -382,6 +382,73 @@ test("a stop after the re-proof refuses the close and names the posted comment",
   expect(log).toStrictEqual(["read", "stop?", "comment Why", "read", "stop?"]);
 });
 
+test("projectUrl vets the comment URL before any text: a dropped URL still counts as posted", async () => {
+  const projectUrl = vi.fn((): string | undefined => undefined);
+  const refusal = await failure(
+    closePullRequestWith(
+      7,
+      { expectedHeadSha: SHA, comment: "Why" },
+      ref,
+      scripted([], {
+        reads: [openPull(), openPull(MOVED)],
+        comment: { url: "https://outside.example/c" },
+      }),
+      { describeError, projectUrl },
+    ),
+  );
+  expect(refusal).toHaveProperty(
+    "message",
+    // The describer marks the re-proof's refusal; the note follows it.
+    "[GithubMutationError] The closing comment was already posted.",
+  );
+  expect(projectUrl.mock.calls).toStrictEqual([["https://outside.example/c"]]);
+  const closed = await closePullRequestWith(
+    7,
+    { expectedHeadSha: SHA, comment: "Why" },
+    ref,
+    scripted([], {
+      reads: [openPull(), openPull(), closedPull],
+      comment: { url: "https://outside.example/c" },
+    }),
+    { describeError, projectUrl },
+  );
+  expect(closed).toMatchObject({ closed: true, commentUrl: "" });
+});
+
+test("projectUrl's answer is the URL every text and the result carry", async () => {
+  const log: string[] = [];
+  const projectUrl = (url: string) => `${url}#vetted`;
+  const error = await failure(
+    closePullRequestWith(
+      7,
+      { expectedHeadSha: SHA, comment: "Why" },
+      ref,
+      scripted(log, {
+        reads: [openPull(), openPull()],
+        comment: { url: "https://github.com/acme/app/pull/7#c" },
+      }),
+      { describeError, projectUrl, stopBefore: stops(log, undefined, STOP) },
+    ),
+  );
+  expect(error).toHaveProperty(
+    "message",
+    `${STOP} The closing comment was already posted (https://github.com/acme/app/pull/7#c#vetted).`,
+  );
+  expect(log).toStrictEqual(["read", "stop?", "comment Why", "read", "stop?"]);
+  // A comment answer without a URL is not projected and still counts as posted.
+  const quiet = vi.fn(projectUrl);
+  await expect(
+    closePullRequestWith(
+      7,
+      { expectedHeadSha: SHA, comment: "Why" },
+      ref,
+      scripted([], { reads: [openPull(), openPull(), closedPull] }),
+      { describeError, projectUrl: quiet },
+    ),
+  ).resolves.toMatchObject({ closed: true, commentUrl: "" });
+  expect(quiet).not.toHaveBeenCalled();
+});
+
 test("a stop before the deletion keeps the branch of a confirmed close", async () => {
   const log: string[] = [];
   const result = await closePullRequestWith(

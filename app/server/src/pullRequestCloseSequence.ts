@@ -202,13 +202,19 @@ export async function closePullRequestWith<
   if (comment) {
     const stop = hooks.stopBefore?.();
     if (stop) throw new GithubMutationError(stop);
+    let postedUrl: string | undefined;
     try {
-      commentUrl = (await steps.postComment(comment)).url ?? "";
+      postedUrl = (await steps.postComment(comment)).url;
     } catch (err) {
       throw new GithubMutationError(
         `The closing comment on pull request #${prNumber} could not be posted (${describe(err)}); nothing was closed.`,
       );
     }
+    // "" still marks the comment as posted when its URL is absent or dropped.
+    commentUrl =
+      (postedUrl && hooks.projectUrl
+        ? hooks.projectUrl(postedUrl)
+        : postedUrl) ?? "";
     commentNote = ` The closing comment was already posted${commentUrl ? ` (${commentUrl})` : ""}.`;
     // Posting is a full round trip after the head check: prove the head again
     // so a push that landed meanwhile is refused, not closed unseen.

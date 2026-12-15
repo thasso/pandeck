@@ -380,6 +380,16 @@ test.each([
   [CLOSE, { ...pr, merge: true }],
   [CLOSE, { number: 7 }],
   [CLOSE, "acme/app#7"],
+  [READY, { repo, number: Number.NaN }],
+  [CLOSE, { repo, number: Number.POSITIVE_INFINITY }],
+  [
+    REVIEW,
+    {
+      ...pr,
+      event: "COMMENT",
+      comments: [{ path: "a", line: Number.NEGATIVE_INFINITY, body: "b" }],
+    },
+  ],
 ] as const)(
   "%s refuses malformed input %j as invalid_params before credentials or GitHub",
   async (name, args) => {
@@ -467,6 +477,10 @@ test.each([
     { repo, title: "T", head: " ", base: "main" },
     "head and base branches are required.",
   ],
+  [
+    { repo, title: "T", head: "topic", base: "" },
+    "head and base branches are required.",
+  ],
 ])("create refuses %j before any request", async (input, text) => {
   await refused(CREATE, input, [], text + nothing);
 });
@@ -507,6 +521,15 @@ test("base and body retarget first, then PATCH the body; an empty body clears it
   );
 });
 
+test("a body-only empty edit clears the description with one PATCH", async () => {
+  await succeeded(EDIT, { ...pr, body: "" }, [[bodyEdit(""), () => json({})]], {
+    repo,
+    number: 7,
+    summary: "Updated description on #7",
+    url: pullUrl,
+  });
+});
+
 test("a base-only edit retargets with one PATCH", async () => {
   await succeeded(
     EDIT,
@@ -521,6 +544,10 @@ test.each([
   [{ ...pr, base: " " }, "base must name a branch; omit it to keep the base."],
   [
     { ...pr, number: 7.5, body: "B" },
+    "number must be a valid pull-request number.",
+  ],
+  [
+    { ...pr, number: 0, body: "B" },
     "number must be a valid pull-request number.",
   ],
 ])("edit refuses %j before any request", async (input, text) => {
@@ -568,6 +595,15 @@ test.each([
     await refused(READY, pr, [openPull(overrides)], text + nothing);
   },
 );
+
+test("ready refuses an invalid number before any request", async () => {
+  await refused(
+    READY,
+    { ...pr, number: -1 },
+    [],
+    "number must be a valid pull-request number." + nothing,
+  );
+});
 
 test("ready's read 404 is the route's not-found text and writes nothing", async () => {
   await refused(
@@ -623,6 +659,38 @@ test("REQUEST_CHANGES truncates the number, filters and fences inline comments",
   );
 });
 
+test("a COMMENT with a summary only", async () => {
+  await succeeded(
+    REVIEW,
+    { ...pr, event: "COMMENT", summary: " Looks fine. " },
+    [
+      [
+        [
+          "POST",
+          "/repos/acme/app/pulls/7/reviews",
+          { event: "COMMENT", body: "Looks fine." },
+        ],
+        () => json({ html_url: `${pullUrl}#pullrequestreview-1` }),
+      ],
+    ],
+    {
+      repo,
+      number: 7,
+      summary: "Submitted COMMENT review on #7",
+      url: `${pullUrl}#pullrequestreview-1`,
+    },
+  );
+});
+
+test("review refuses an invalid number before any request", async () => {
+  await refused(
+    REVIEW,
+    { ...pr, number: 0, event: "COMMENT" },
+    [],
+    "number must be a valid pull-request number." + nothing,
+  );
+});
+
 test("an APPROVE without a summary sends the verdict only", async () => {
   await succeeded(
     REVIEW,
@@ -669,12 +737,14 @@ test("a reply targets the review comment's replies endpoint", async () => {
   );
 });
 
-test.each([
+test.each<[object, string]>([
   [{ ...pr, body: " " }, "body must be a non-empty comment."],
-  [
-    { ...pr, body: "Hi", replyToCommentId: "0x1" },
-    "replyToCommentId must be a positive safe decimal-string comment id.",
-  ],
+  ...["0x1", "0123", "abc", "-1", "9007199254740993"].map(
+    (replyToCommentId): [object, string] => [
+      { ...pr, body: "Hi", replyToCommentId },
+      "replyToCommentId must be a positive safe decimal-string comment id.",
+    ],
+  ),
   [
     { ...pr, number: 0, body: "Hi" },
     "number must be a valid pull-request number.",
@@ -744,6 +814,7 @@ test.each([
     { pullRequest: { number: 7, repository: { nameWithOwner: "acme/other" } } },
   ],
   ["not a thread", { __typename: "IssueComment" }],
+  ["another id", { id: "PRRT_two" }],
 ])(
   "resolve refuses a thread of %s after its read",
   async (_name, overrides) => {
@@ -756,6 +827,19 @@ test.each([
     );
   },
 );
+
+test.each([
+  [
+    { ...pr, threadId: "  ", resolved: true },
+    "threadId must be a non-empty review-thread id.",
+  ],
+  [
+    { ...pr, number: 1.5, threadId: "PRRT_1", resolved: true },
+    "number must be a valid pull-request number.",
+  ],
+])("resolve refuses %j before any request", async (input, text) => {
+  await refused(RESOLVE, input, [], text + nothing);
+});
 
 test("'@me' resolves in prepare; every list runs in the fixed order", async () => {
   await succeeded(
@@ -794,7 +878,38 @@ test("'@me' resolves in prepare; every list runs in the fixed order", async () =
   );
 });
 
+test("only the lists with work run; the URL comes from the first answer that has one", async () => {
+  await succeeded(
+    ASSIGN,
+    { ...pr, addAssignees: ["me"], removeReviewers: [] },
+    [
+      [
+        assignees("POST", ["me"]),
+        () => json({ html_url: "https://github.com/acme/app/issues/7" }, 201),
+      ],
+    ],
+    {
+      repo,
+      number: 7,
+      summary: "#7 — assign: me",
+      url: "https://github.com/acme/app/issues/7",
+    },
+  );
+});
+
 test.each([
+  [
+    "only blank names",
+    { ...pr, addReviewers: ["  ", "@"], removeAssignees: [] },
+    [],
+    "Name at least one reviewer, reviewer team, or assignee to add or remove.",
+  ],
+  [
+    "an invalid number",
+    { ...pr, number: 0, addReviewers: ["octo"] },
+    [],
+    "number must be a valid pull-request number.",
+  ],
   [
     "no change",
     { ...pr },
@@ -826,6 +941,32 @@ test("a plain close reads in prepare, then reads, closes and confirms", async ()
       commentPosted: false,
       summary: "Closed #7 without merging.",
       url: pullUrl,
+    },
+  );
+});
+
+test("a comment is posted, the head proven again, then the pull request closed", async () => {
+  await succeeded(
+    CLOSE,
+    { ...pr, comment: " Superseded by #8. " },
+    [
+      openPull(),
+      openPull(),
+      [
+        commentWrite("Superseded by #8."),
+        () => json({ html_url: commentUrl }, 201),
+      ],
+      openPull(),
+      [closeWrite, () => json({})],
+      closedPull(),
+    ],
+    {
+      repo,
+      number: 7,
+      closed: true,
+      commentPosted: true,
+      summary: "Closed #7 without merging. Posted the comment.",
+      url: commentUrl,
     },
   );
 });
@@ -1120,6 +1261,73 @@ test("close refuses an empty comment before any request", async () => {
   );
 });
 
+test.each([
+  [
+    "closed",
+    { state: "closed" },
+    "Pull request #7 is closed; nothing was closed.",
+  ],
+  [
+    "merged",
+    { state: "closed", merged: true },
+    "Pull request #7 is already merged.",
+  ],
+])(
+  "a pull request %s between prepare and apply is refused with nothing sent",
+  async (_name, overrides, text) => {
+    await refused(CLOSE, pr, [openPull(), openPull(overrides)], text);
+  },
+);
+
+test.each([
+  [
+    "an invalid number",
+    { ...pr, number: 0 },
+    [],
+    "number must be a valid pull-request number." + nothing,
+  ],
+  [
+    "a comment over the limit",
+    { ...pr, comment: "x".repeat(65_537) },
+    [],
+    "comment exceeds 65536 characters." + nothing,
+  ],
+  [
+    "an unreadable pull request",
+    pr,
+    [[pullRead, () => json({ message: "Not Found" }, 404)]],
+    GITHUB_NOT_FOUND_TEXT + nothing,
+  ],
+] as Array<[string, object, Exchange[], string]>)(
+  "close refuses %s with nothing written",
+  async (_name, input, exchanges, text) => {
+    await refused(CLOSE, input, exchanges, text);
+  },
+);
+
+test("a head that moved before closure was confirmed is an unconfirmed close", async () => {
+  await succeeded(
+    CLOSE,
+    pr,
+    [
+      openPull(),
+      openPull(),
+      [closeWrite, () => json({})],
+      closedPull({
+        head: { ref: "topic", sha: moved, repo: { full_name: "acme/app" } },
+      }),
+    ],
+    {
+      repo,
+      number: 7,
+      closed: false,
+      commentPosted: false,
+      summary: `Warning: sent the close for #7, but the close was sent, but the pull request head moved from ${sha} to ${moved} before closure could be confirmed.`,
+      url: pullUrl,
+    },
+  );
+});
+
 test("a head that moved before the apply refuses with nothing sent", async () => {
   await refused(
     CLOSE,
@@ -1286,6 +1494,68 @@ test("reply 404 is the write's own refusal with GitHub's reason", async () => {
       ],
     ],
     "GitHub refused the change (HTTP 404): Not Found",
+  );
+});
+
+test("a rejected APPROVE keeps GitHub's message and skips non-object errors", async () => {
+  await refused(
+    REVIEW,
+    { ...pr, event: "APPROVE" },
+    [
+      [
+        ["POST", "/repos/acme/app/pulls/7/reviews", { event: "APPROVE" }],
+        () =>
+          json(
+            {
+              message: "Unprocessable Entity",
+              errors: ["Can not approve your own pull request"],
+            },
+            422,
+          ),
+      ],
+    ],
+    "GitHub refused the change (HTTP 422): Unprocessable Entity",
+  );
+});
+
+const partialAssign = {
+  ...pr,
+  addReviewers: ["octo"],
+  addAssignees: ["carol"],
+  removeAssignees: ["bob"],
+};
+
+test("an assignment whose first step fails names nothing as applied", async () => {
+  await refused(
+    ASSIGN,
+    partialAssign,
+    [
+      [
+        reviewers("POST", { reviewers: ["octo"] }),
+        () =>
+          json(
+            { message: "Reviews may only be requested from collaborators." },
+            422,
+          ),
+      ],
+    ],
+    "GitHub refused the change (HTTP 422): Reviews may only be requested from collaborators.",
+  );
+});
+
+test("an assignment that fails after two steps names both", async () => {
+  await refused(
+    ASSIGN,
+    partialAssign,
+    [
+      [reviewers("POST", { reviewers: ["octo"] }), () => json({}, 201)],
+      [assignees("POST", ["carol"]), () => json({}, 201)],
+      [
+        assignees("DELETE", ["bob"]),
+        () => json({ message: "Server Error" }, 500),
+      ],
+    ],
+    "GitHub answered HTTP 500. — already applied: request review: octo; assign: carol",
   );
 });
 
@@ -1823,4 +2093,120 @@ test("a token never leaves in a URL, branch name, GitHub message, GraphQL error,
       /^(github route github_[a-z_]+ client client-test user|tool github_[a-z_]+ client client-test [a-z_]+ \d+ms)$/,
     );
   expect(JSON.stringify(lines)).not.toMatch(token);
+});
+
+// --- comment URLs composed into text (F005) ----------------------------------------
+
+/** GitHub's comment URLs that must never reach a composed text. */
+const unvettedCommentUrls = [
+  ["off GitHub", "https://outside.example/review-comment"],
+  ["holding the token", `${pullUrl}#issuecomment-1?t=${bearerFixture}`],
+] as const;
+const posted = " The closing comment was already posted.";
+
+test.each(
+  unvettedCommentUrls.flatMap(([kind, url]) => [
+    {
+      kind,
+      path: "a head that moved after the comment",
+      url,
+      after: [openPull({ head: { ref: "topic", sha: moved } })],
+      text: `Pull request #7 head moved from ${sha} to ${moved}; nothing was closed.`,
+    },
+    {
+      kind,
+      path: "a failed re-proof read after the comment",
+      url,
+      after: [[pullRead, () => json({ message: "boom" }, 500)] as Exchange],
+      text: "GitHub answered HTTP 500.",
+    },
+    {
+      kind,
+      path: "a failed close the read shows open",
+      url,
+      after: [
+        openPull(),
+        [closeWrite, () => json({ message: "x" }, 500)] as Exchange,
+        openPull(),
+      ],
+      text: "GitHub answered HTTP 500. Pull request #7 is still open.",
+    },
+  ]),
+)(
+  "a comment URL $kind is dropped from the note of $path; the posted comment is still named",
+  async ({ url, after, text }) => {
+    const call = await refused(
+      CLOSE,
+      { ...pr, comment: "Bye" },
+      [
+        openPull(),
+        openPull(),
+        [commentWrite("Bye"), () => json({ html_url: url })],
+        ...after,
+      ],
+      text + posted,
+    );
+    expect(JSON.stringify(call.lines)).not.toContain("outside.example");
+  },
+);
+
+test.each(unvettedCommentUrls)(
+  "a comment URL %s is dropped from the note of a post-comment cutoff",
+  async (_kind, url) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    await refused(
+      CLOSE,
+      { ...pr, comment: "Bye" },
+      [
+        openPull(),
+        openPull(),
+        [commentWrite("Bye"), () => json({ html_url: url })],
+        [pullRead, late(() => pullAnswer())],
+      ],
+      STOP_TEXT + posted,
+    );
+  },
+);
+
+test.each(unvettedCommentUrls)(
+  "a closed pull request whose comment URL is %s answers commentPosted true with the pull request's URL",
+  async (_kind, url) => {
+    await succeeded(
+      CLOSE,
+      { ...pr, comment: "Bye", deleteBranch: true },
+      [
+        openPull(),
+        openPull(),
+        [commentWrite("Bye"), () => json({ html_url: url })],
+        openPull(),
+        [closeWrite, () => json({})],
+        openPull(),
+      ],
+      {
+        repo,
+        number: 7,
+        closed: false,
+        commentPosted: true,
+        branchDeleted: false,
+        summary:
+          "Warning: sent the close for #7, but the close was sent but the pull request still reports state open. Posted the comment. Warning: kept topic (closure was not confirmed).",
+        url: pullUrl,
+      },
+    );
+  },
+);
+
+test("a comment answer without a URL still counts as posted and names the comment", async () => {
+  await refused(
+    CLOSE,
+    { ...pr, comment: "Bye" },
+    [
+      openPull(),
+      openPull(),
+      [commentWrite("Bye"), () => json({})],
+      openPull({ head: { ref: "topic", sha: moved } }),
+    ],
+    `Pull request #7 head moved from ${sha} to ${moved}; nothing was closed.${posted}`,
+  );
 });

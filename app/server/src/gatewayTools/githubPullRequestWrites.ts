@@ -72,8 +72,13 @@ type Describe = (error: unknown, signal: AbortSignal) => string;
 type Facts = Readonly<Record<string, boolean>>;
 type EditFields = Awaited<ReturnType<typeof prepareEdit>>["fields"];
 
-/** The apply hooks: the runner's cutoff and the write mapper, never a lock. */
+/**
+ * The apply hooks: the runner's cutoff, the write mapper and the answer's own
+ * URL vetting for a URL a core composes into text, never a lock.
+ */
 function applyHooks(
+  config: { token: string },
+  target: Target,
   describe: Describe,
   signal: AbortSignal,
   stopBefore: () => string | undefined,
@@ -81,6 +86,13 @@ function applyHooks(
   return {
     stopBefore,
     describeError: (error: unknown) => describe(error, signal),
+    projectUrl: (url: string) =>
+      vettedUrl(
+        url,
+        `${target.owner}/${target.repo}`,
+        { accessToken: config.token },
+        "github.com",
+      ),
   };
 }
 
@@ -243,7 +255,13 @@ const editEdge = descriptor(
             )
           ).fields,
         apply: (fields: EditFields, signal, stopBefore) => {
-          const hooks = applyHooks(describe, signal, stopBefore);
+          const hooks = applyHooks(
+            config,
+            target,
+            describe,
+            signal,
+            stopBefore,
+          );
           const port = githubPullRequestPort(config, target, hooks, signal);
           return applyEdit(
             port,
@@ -472,7 +490,13 @@ const assignEdge = descriptor(
             ).fields,
           ),
         apply: (body, signal, stopBefore) => {
-          const hooks = applyHooks(describe, signal, stopBefore);
+          const hooks = applyHooks(
+            config,
+            target,
+            describe,
+            signal,
+            stopBefore,
+          );
           return applyAssign(
             githubPullRequestPort(config, target, hooks, signal),
             body,
@@ -520,7 +544,7 @@ const closeEdge = descriptor(
           const port = githubPullRequestPort(
             config,
             target,
-            applyHooks(describe, signal, stopBefore),
+            applyHooks(config, target, describe, signal, stopBefore),
             signal,
           );
           return applyClose(
