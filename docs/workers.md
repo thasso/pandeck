@@ -2133,7 +2133,7 @@ path above.
   metadata id `@profile` (`{initialized: true}`), present once the profile is
   initialized. An event is `{kind: "upsert", id, revision, value}` or
   `{kind: "delete", id, revision}`; values are opaque JSON the edge only bounds
-  and compares. Every answer and push carries `namespace`, the store's random
+  and compares. Read answers and pushes carry `namespace`, the store's random
   persisted `storeId`; revisions compare only within one namespace and user, so
   a deleted store (new id) or a restored one (lower revisions) is detectable.
   `settings.subscribe {}` answers `{namespace, seq, events}` (an upsert per live
@@ -2154,17 +2154,20 @@ path above.
   `settings.events {namespace, seq, events}` to every 1.19 connection of that
   user, the writer's included; `seq` is per user, in edge memory, one more per
   frame, and a failed send is logged, never retried. Bounds: a value's canonical
-  JSON at most 64 KiB and 32 levels deep, at most 512 live paths and 1 MiB of
-  serialized entries per profile after a write, at most 512 events per write.
-  Refusals are fixed texts (`SETTINGS_FAILURES`: `settings_unavailable`,
-  `already_initialized`, `not_initialized`, `settings_too_large`),
-  `invalid_params` or `state_write_failed`, never a path or value. A missing
-  file is an empty store whose `storeId` is persisted at open. Parsing is
-  strict, unlike `toolExposure.json`: a read failure, invalid JSON, another
-  version or any malformed or duplicate record makes the whole store unavailable
-  until the edge restarts, every method refused `settings_unavailable` and the
-  file untouched, so an unreadable profile never looks uninitialized. A profile
-  stays when its user is removed, inert.
+  JSON at most 64 KiB and 32 levels deep, at most 512 setting paths (excluding
+  the single `@profile` metadata id) and 1 MiB of serialized entries per profile
+  after a write, at most 512 events per write. Snapshot/digest decoders derive
+  their 513-entry cap as paths + metadata; the push cap is `2 * 512 + 1` for 512
+  upserts, 512 deletes and the metadata event in a replace. Refusals are fixed
+  texts (`SETTINGS_FAILURES`: `settings_unavailable`, `already_initialized`,
+  `not_initialized`, `settings_too_large`), `invalid_params` or
+  `state_write_failed`, never a path or value. A missing file is an empty store
+  whose `storeId` is persisted at open. Parsing is strict, unlike
+  `toolExposure.json`: a read failure, invalid JSON, another version or any
+  malformed or duplicate record makes the whole store unavailable until the edge
+  restarts, every method refused `settings_unavailable` and the file untouched,
+  so an unreadable profile never looks uninitialized. A profile stays when its
+  user is removed, inert.
 - **Logins** (Task-1385, M11; the edge's `gateway/logins.ts`, the vault's
   `gateway/vaultLogins.ts` behind `VaultPort.login`):
   `logins.start {kind, accountId?, name?}` answers `{loginId, accountId}`; the

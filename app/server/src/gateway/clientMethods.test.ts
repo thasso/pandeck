@@ -78,6 +78,7 @@ import {
 } from "./clientMethods.ts";
 import {
   SETTINGS_BATCH_MAX,
+  SETTINGS_ENTRIES_MAX,
   SETTINGS_VALUE_MAX_BYTES,
   SETTINGS_VALUE_MAX_DEPTH,
 } from "./settingsProfiles.ts";
@@ -1364,6 +1365,12 @@ describe("1.19 settings profile codecs (Task-1652 AC7, AC10)", () => {
         json({ events: [...events, { kind: "delete", id: "one.more" }] }),
       ),
     );
+    const overflowing = JSON.parse(
+      '{"events":[{"kind":"upsert","id":"number.value","value":{"nested":[1e400]}}]}',
+    );
+    refusedWith("settings_too_large", () =>
+      decodeSettingsWrite(json(overflowing)),
+    );
     const atSize = "x".repeat(SETTINGS_VALUE_MAX_BYTES - 2);
     expect(
       decodeSettingsWrite(
@@ -1441,6 +1448,67 @@ describe("1.19 settings profile codecs (Task-1652 AC7, AC10)", () => {
     );
   });
 
+  test("snapshot and replacement-frame limits include the metadata id", () => {
+    const revision = 1;
+    const profile = {
+      kind: "upsert",
+      id: "@profile",
+      revision,
+      value: { initialized: true },
+    };
+    const paths = Array.from({ length: SETTINGS_ENTRIES_MAX }, (_, i) => ({
+      id: `p${i}`,
+      revision,
+    }));
+    const snapshotEvents = [
+      profile,
+      ...paths.map(({ id }) => ({ kind: "upsert", id, revision, value: id })),
+    ];
+    expect(
+      decodeSettingsSubscribeAnswer(
+        json({ namespace: NAMESPACE, seq: 0, events: snapshotEvents }),
+        false,
+      ).events,
+    ).toHaveLength(SETTINGS_ENTRIES_MAX + 1);
+    expect(
+      decodeSettingsSubscribeAnswer(
+        json({
+          namespace: NAMESPACE,
+          seq: 0,
+          entries: [
+            { id: "@profile", revision },
+            ...paths.map(({ id }) => ({ id, revision })),
+          ],
+        }),
+        true,
+      ).entries,
+    ).toHaveLength(SETTINGS_ENTRIES_MAX + 1);
+
+    const frameEvents = [
+      profile,
+      ...paths.map(({ id }) => ({ kind: "upsert", id, revision, value: id })),
+      ...Array.from({ length: SETTINGS_ENTRIES_MAX }, (_, i) => ({
+        kind: "delete",
+        id: `d${i}`,
+        revision,
+      })),
+    ];
+    expect(
+      decodeSettingsEventsFrame(
+        json({ namespace: NAMESPACE, seq: 1, events: frameEvents }),
+      ).events,
+    ).toHaveLength(2 * SETTINGS_ENTRIES_MAX + 1);
+    expect(() =>
+      decodeSettingsEventsFrame(
+        json({
+          namespace: NAMESPACE,
+          seq: 1,
+          events: [...frameEvents, { kind: "delete", id: "extra", revision }],
+        }),
+      ),
+    ).toThrow(/is malformed/);
+  });
+
   test("the box's answer and frame decoders take exactly the edge's shapes", () => {
     const profile = {
       kind: "upsert",
@@ -1483,6 +1551,16 @@ describe("1.19 settings profile codecs (Task-1652 AC7, AC10)", () => {
 
     const malformed = (run: () => unknown) =>
       expect(run).toThrow(/is malformed/);
+    const overflowing = JSON.parse(
+      `{"namespace":"${NAMESPACE}","seq":1,"events":[{"kind":"upsert","id":"number.value","revision":1,"value":{"nested":[1e400]}}]}`,
+    );
+    malformed(() => decodeSettingsEventsFrame(json(overflowing)));
+    malformed(() =>
+      decodeSettingsSubscribeAnswer(
+        json({ namespace: NAMESPACE, seq: 0, events: [overflowing.events[0]] }),
+        false,
+      ),
+    );
     // A digest asked, a snapshot answered, and the other way around.
     malformed(() =>
       decodeSettingsSubscribeAnswer(

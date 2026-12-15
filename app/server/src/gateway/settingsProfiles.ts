@@ -134,6 +134,7 @@ function withinDepth(value: unknown): boolean {
   const pending: [unknown, number][] = [[value, 1]];
   for (let next = pending.pop(); next; next = pending.pop()) {
     const [item, depth] = next;
+    if (typeof item === "number" && !Number.isFinite(item)) return false;
     if (typeof item !== "object" || item === null) continue;
     if (depth > SETTINGS_VALUE_MAX_DEPTH) return false;
     for (const child of Array.isArray(item)
@@ -412,6 +413,7 @@ export function openSettingsProfiles(
           if (id !== SETTINGS_PROFILE_ID && !named.has(id)) remove(id);
       if (touched.length === 0)
         return { ok: true, namespace: store.storeId, touched };
+      if (!Number.isSafeInteger(revision)) return refused("settings_too_large");
       const profile: UserProfile = { revision, entries };
       if (!profileWithinBounds(profile)) return refused("settings_too_large");
       const users = new Map(store.users).set(userId, profile);

@@ -650,7 +650,7 @@ per-surface sub-tasks — no page invents its own delta format.
   `settings.items` is the catch-up read and carries no `seq`. The profile's
   initialization is the metadata object `@profile`, an ordinary id stamped and
   pushed with the batch that initializes it. Revisions compare only within the
-  store's `namespace`, carried on every answer and push, and the user. The
+  store's `namespace`, carried on read answers and pushes, and the user. The
   Resync rules above apply on the box.
 
 ## Enforcement

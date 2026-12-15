@@ -26,6 +26,7 @@ import {
   SETTINGS_PROFILE_ID,
   SETTINGS_VALUE_MAX_BYTES,
   SETTINGS_VALUE_MAX_DEPTH,
+  boundedSettingsValue,
   openSettingsProfiles,
   type SettingsProfiles,
   type SettingsWriteEvent,
@@ -81,6 +82,31 @@ const upsert = (id: string, value: unknown): SettingsWriteEvent => ({
 function assertNoMarker(lines: string[]): void {
   for (const line of lines) assert.ok(!line.includes(MARKER), line);
 }
+
+test("non-finite numbers are rejected at every depth while finite numbers remain valid", async () => {
+  const store = open(await stateDir());
+  applied(store, "u1", [], "initialize");
+  for (const value of [
+    Infinity,
+    -Infinity,
+    NaN,
+    { nested: [1, { n: Infinity }] },
+  ]) {
+    assert.equal(boundedSettingsValue(value), undefined);
+    assert.equal(
+      refusal(store, "u1", [upsert("number.value", value)]),
+      "settings_too_large",
+    );
+  }
+  assert.notEqual(
+    boundedSettingsValue({ nested: [1, { n: 1e300 }] }),
+    undefined,
+  );
+  assert.deepEqual(
+    snapshotOf(store, "u1").events.map((event) => event.id),
+    [SETTINGS_PROFILE_ID],
+  );
+});
 
 test("a missing file is an empty store whose namespace is persisted at once, 0600, and survives a reopen", async () => {
   const dir = await stateDir();
@@ -479,6 +505,72 @@ const MALFORMED: [string, string][] = [
     }),
   ],
 ];
+
+test("revision exhaustion preserves no-op behavior and refuses touching writes without corrupting the store", async () => {
+  const dir = await stateDir();
+  const document = {
+    v: 1,
+    storeId: VALID_ID,
+    users: [
+      {
+        userId: "u1",
+        profile: "default",
+        revision: Number.MAX_SAFE_INTEGER,
+        entries: [
+          {
+            id: SETTINGS_PROFILE_ID,
+            revision: 1,
+            value: { initialized: true },
+          },
+          {
+            id: "ui.theme",
+            revision: Number.MAX_SAFE_INTEGER,
+            value: MARKER,
+          },
+        ],
+      },
+    ],
+  };
+  const bytes = JSON.stringify(document);
+  await writeFile(join(dir, FILE), bytes, { mode: 0o600 });
+  const store = open(dir);
+  assert.deepEqual(applied(store, "u1", [upsert("ui.theme", MARKER)]), []);
+  assert.equal(await readFile(join(dir, FILE), "utf8"), bytes);
+  assert.equal(
+    refusal(store, "u1", [upsert("ui.theme", "changed")]),
+    "settings_too_large",
+  );
+  assert.equal(await readFile(join(dir, FILE), "utf8"), bytes);
+  assert.deepEqual(snapshotOf(store, "u1").events[1], {
+    kind: "upsert",
+    id: "ui.theme",
+    revision: Number.MAX_SAFE_INTEGER,
+    value: MARKER,
+  });
+  const reopened = open(dir);
+  assert.deepEqual(snapshotOf(reopened, "u1").events[1], {
+    kind: "upsert",
+    id: "ui.theme",
+    revision: Number.MAX_SAFE_INTEGER,
+    value: MARKER,
+  });
+  assert.deepEqual(
+    applied(reopened, "u2", [upsert("ui.theme", "other")], "initialize").map(
+      (event) => event.revision,
+    ),
+    [1, 1],
+  );
+});
+
+test("the strict loader rejects overflowing JSON numbers as malformed without altering bytes", async () => {
+  const dir = await stateDir();
+  const bytes = `{"v":1,"storeId":"${VALID_ID}","users":[{"userId":"u1","profile":"default","revision":1,"entries":[{"id":"bad.number","revision":1,"value":{"n":[1e400]}}]}]}`;
+  await writeFile(join(dir, FILE), bytes, { mode: 0o600 });
+  const lines: string[] = [];
+  await assertUnavailable(dir, lines);
+  assert.equal(await readFile(join(dir, FILE), "utf8"), bytes);
+  assertNoMarker(lines);
+});
 
 async function assertUnavailable(
   dir: string,
