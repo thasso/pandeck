@@ -75,6 +75,7 @@ import {
 } from "./forgejoSettings.ts";
 import type { GithubGatewayRequest } from "./githubClient.ts";
 import {
+  ACCOUNT_ROUTING_MINOR,
   ACCOUNT_UPDATE_MINOR,
   CLIENT_METHODS,
   FORGEJO_API_MINOR,
@@ -688,14 +689,23 @@ export function startGatewayClientLink(
     }
     if (refusal) throw refusal;
   };
+  // A patch with Enterprise or Priority needs 1.18 as a whole: an older edge
+  // gets none of it, not even its name or enabled change.
   const uninstallProfileUpdater = installRemoteCredentialProfileUpdater(
     (accountId, patch) =>
-      changeAccount(
-        CLIENT_METHODS.updateAccount,
-        { accountId, ...patch },
-        ACCOUNT_UPDATE_MINOR,
-        "the gateway does not support renaming or disabling accounts yet; update it",
-      ),
+      patch.enterprise !== undefined || patch.priority !== undefined
+        ? changeAccount(
+            CLIENT_METHODS.updateAccount,
+            { accountId, ...patch },
+            ACCOUNT_ROUTING_MINOR,
+            "Update the credential gateway to change Enterprise or Priority.",
+          )
+        : changeAccount(
+            CLIENT_METHODS.updateAccount,
+            { accountId, ...patch },
+            ACCOUNT_UPDATE_MINOR,
+            "Update the credential gateway to rename or disable accounts.",
+          ),
   );
   const uninstallLogins = installRemoteLoginPort({
     async start(start) {

@@ -249,8 +249,11 @@ const NO_REMOTE_ENDPOINT: MirroredOpenAiCompatibleEndpoint = Object.freeze({
   revision: 0,
 });
 
-/** A gateway account as gateway client 1.0 lists it, and 1.9's compatible one. */
-export type RemoteCredentialProfile =
+/**
+ * A gateway account as gateway client 1.0 lists it, and 1.9's compatible one.
+ * 1.18 adds `enterprise` and `priority`; an older edge lists neither.
+ */
+export type RemoteCredentialProfile = (
   | {
       id: string;
       provider: "claude" | "openai-codex";
@@ -266,7 +269,8 @@ export type RemoteCredentialProfile =
       enabled: boolean;
       needsLogin: false;
       endpoint: MirroredOpenAiCompatibleEndpoint;
-    };
+    }
+) & { enterprise?: boolean; priority?: number };
 
 /**
  * Replaces the mirror with the gateway's accounts (client mode), or leaves
@@ -295,8 +299,14 @@ export function mirrorRemoteCredentialProfiles(
       remoteLoginRunning.set(account.id, account.loginRunning);
     const known = before.get(account.id);
     const name = account.name.slice(0, 80);
+    const enterprise = account.enterprise === true;
+    const priority = account.priority ?? 0;
+    // Each routing value on its own: either one changes Automatic's pick.
     const sameMetadata =
-      known?.name === name && known.enabled === account.enabled;
+      known?.name === name &&
+      known.enabled === account.enabled &&
+      known.enterprise === enterprise &&
+      known.priority === priority;
     const runningChanged =
       (runningBefore.get(account.id) ?? false) !==
       (remoteLoginRunning.get(account.id) ?? false);
@@ -317,8 +327,8 @@ export function mirrorRemoteCredentialProfiles(
         name,
         provider: account.provider,
         enabled: account.enabled,
-        enterprise: false,
-        priority: 0,
+        enterprise,
+        priority,
         createdAt,
         updatedAt: same ? known.updatedAt : now,
       },
@@ -958,10 +968,7 @@ type MetadataPatch = Partial<
   Pick<CredentialProfile, "name" | "enabled" | "enterprise" | "priority">
 >;
 type MetadataPatchInput = Partial<Record<keyof MetadataPatch, unknown>>;
-type UpdateRemoteProfile = (
-  id: string,
-  patch: Pick<MetadataPatch, "name" | "enabled">,
-) => Promise<void>;
+type UpdateRemoteProfile = (id: string, patch: MetadataPatch) => Promise<void>;
 
 let updateRemoteProfile: UpdateRemoteProfile | undefined;
 
@@ -1036,14 +1043,8 @@ export async function patchSettingsCredentialProfile(
 ): Promise<CredentialProfileSummary | undefined> {
   const update = updateRemoteProfile;
   if (!update) return patchCredentialProfile(id, input);
-  const { enterprise, priority, ...metadata } = validateMetadataPatch(
-    id,
-    input,
-  );
-  if (enterprise !== undefined || priority !== undefined)
-    throw new Error("The gateway manages the accounts of this Pandeck.");
   // Send the original name so only the edge normalizes and truncates it.
-  await update(id, metadata);
+  await update(id, validateMetadataPatch(id, input));
   return credentialProfileSummaryById(id);
 }
 

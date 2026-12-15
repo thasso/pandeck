@@ -18,6 +18,7 @@ import {
   openAiCompatibleBaseUrlError,
 } from "../../../shared/openAiCompatibleValidation.ts";
 import {
+  ACCOUNT_ROUTING_MINOR,
   ACCOUNT_UPDATE_MINOR,
   APPLY_ANSWER_MAX_BYTES,
   CLIENT_METHODS,
@@ -82,8 +83,8 @@ function invalidParams(run: () => unknown): void {
 }
 
 describe("the version", () => {
-  test("is 1.17; every 1.x peer is compatible, another major is not", () => {
-    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.17");
+  test("is 1.18; every 1.x peer is compatible, another major is not", () => {
+    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.18");
     const { compatible } = GATEWAY_CLIENT_PROTOCOL;
     expect(compatible("gateway-client/1.0")).toBe(true);
     expect(compatible("gateway-client/1.1")).toBe(true);
@@ -103,6 +104,7 @@ describe("the version", () => {
     expect(compatible("gateway-client/1.15")).toBe(true);
     expect(compatible("gateway-client/1.16")).toBe(true);
     expect(compatible("gateway-client/1.17")).toBe(true);
+    expect(compatible("gateway-client/1.18")).toBe(true);
     expect(compatible("gateway-client/2.0")).toBe(false);
     expect(compatible("gateway-client/0.9")).toBe(false);
     expect(compatible("gateway-control/1.1")).toBe(false);
@@ -158,6 +160,55 @@ test("1.17 accounts retain loginRunning; old lists omit it and malformed flags a
     );
 });
 
+test("1.18 accounts retain valid Enterprise and Priority; old lists omit them and malformed values are refused", () => {
+  const login = {
+    id: "claude-a",
+    provider: "claude",
+    name: "A",
+    needsLogin: false,
+    enabled: true,
+  };
+  const compat = {
+    id: "openai-compatible-0123456789ab",
+    provider: "openai-compatible",
+    name: "Local",
+    enabled: true,
+    needsLogin: false,
+    endpoint: {
+      baseUrl: "https://llm.example.test/v1",
+      apiKeyConfigured: false,
+      thinkingFormat: "none",
+      models: [],
+      revision: 1,
+    },
+  };
+  const decode = (row: object) => decodeAccounts({ json: { accounts: [row] } });
+  for (const account of [login, compat]) {
+    expect(decode(account)).toEqual([account]);
+    for (const routing of [
+      { enterprise: true, priority: 5 },
+      { enterprise: false, priority: -3 },
+      { enterprise: true },
+      { priority: 0 },
+    ]) {
+      const row = { ...account, ...routing };
+      expect(decode(row)).toEqual([row]);
+    }
+    for (const routing of [
+      { enterprise: "yes" },
+      { enterprise: 1 },
+      { enterprise: null },
+      { priority: 1.5 },
+      { priority: "2" },
+      { priority: 2 ** 53 },
+      { priority: null },
+    ])
+      expect(() => decode({ ...account, ...routing })).toThrow(
+        "account list is malformed",
+      );
+  }
+});
+
 describe("the edge's request decoders", () => {
   test("1.17 logins.clear takes just a valid account id", () => {
     expect(CLIENT_METHODS.loginClear).toBe("logins.clear");
@@ -208,6 +259,40 @@ describe("the edge's request decoders", () => {
       { accountId: "bad/id", enabled: true },
       { accountId: "claude-a", enabled: true, extra: 7 },
       { accountId: "claude-a", enabled: true, userId: "u1" },
+    ])
+      invalidParams(() => decodeAccountUpdate({ json }));
+  });
+
+  test("1.18 accounts.update also takes a boolean Enterprise and a safe-integer Priority", () => {
+    expect(ACCOUNT_ROUTING_MINOR).toBe(18);
+    expect(
+      gatewayClientSpeaks(GATEWAY_CLIENT_VERSION, ACCOUNT_ROUTING_MINOR),
+    ).toBe(true);
+    expect(
+      gatewayClientSpeaks("gateway-client/1.17", ACCOUNT_ROUTING_MINOR),
+    ).toBe(false);
+    for (const json of [
+      { accountId: "claude-a", enterprise: true },
+      { accountId: "claude-a", enterprise: false },
+      { accountId: "claude-a", priority: -3 },
+      { accountId: "claude-a", priority: 0 },
+      {
+        accountId: "claude-a",
+        name: "A",
+        enabled: false,
+        enterprise: true,
+        priority: 7,
+      },
+    ])
+      expect(decodeAccountUpdate({ json })).toEqual(json);
+    for (const json of [
+      { accountId: "claude-a" },
+      { accountId: "claude-a", enterprise: "yes" },
+      { accountId: "claude-a", enterprise: null },
+      { accountId: "claude-a", priority: 1.5 },
+      { accountId: "claude-a", priority: 2 ** 53 },
+      { accountId: "claude-a", priority: "2" },
+      { accountId: "claude-a", priority: 2, userId: "u1" },
     ])
       invalidParams(() => decodeAccountUpdate({ json }));
   });

@@ -195,7 +195,26 @@ type Resolution =
 interface AccountOwner {
   profileId: string;
   userId: string;
+  /**
+   * The account's routing values (Task-1645), kept here beside ownership so
+   * no vault module changes. Stored only when not the default; absent in a
+   * file an older build wrote.
+   */
+  enterprise?: true;
+  priority?: number;
 }
+
+/** An account's Automatic routing values as its owner's clients see them. */
+export interface AccountRouting {
+  enterprise: boolean;
+  priority: number;
+}
+
+/** A stored value as the default unless valid: never Enterprise by accident. */
+const routingOf = (owner: AccountOwner): AccountRouting => ({
+  enterprise: owner.enterprise === true,
+  priority: Number.isSafeInteger(owner.priority) ? owner.priority! : 0,
+});
 
 interface Stored {
   v: 1;
@@ -1092,10 +1111,33 @@ export class ClientRegistry {
     );
   }
 
-  setAccountOwner(profileId: string, userId: string): void {
+  /**
+   * Records `userId` as the account's owner, the touched entry last. Its
+   * routing values stay when the owner does and go when it changes; `routing`
+   * then changes the given ones. Defaults are not stored.
+   */
+  setAccountOwner(
+    profileId: string,
+    userId: string,
+    routing: Partial<AccountRouting> = {},
+  ): void {
     this.change((state) => {
+      const previous = state.accounts.find((a) => a.profileId === profileId);
+      const kept =
+        previous?.userId === userId
+          ? routingOf(previous)
+          : { enterprise: false, priority: 0 };
+      const enterprise = routing.enterprise ?? kept.enterprise;
+      const priority = routing.priority ?? kept.priority;
       state.accounts = state.accounts.filter((a) => a.profileId !== profileId);
-      state.accounts.push({ profileId, userId });
+      state.accounts.push({
+        profileId,
+        userId,
+        ...(enterprise ? { enterprise: true as const } : {}),
+        ...(Number.isSafeInteger(priority) && priority !== 0
+          ? { priority }
+          : {}),
+      });
     });
   }
 
@@ -1110,6 +1152,15 @@ export class ClientRegistry {
     return this.load()
       .accounts.filter((account) => account.userId === userId)
       .map((account) => account.profileId);
+  }
+
+  /** The routing values of the accounts `userId` owns, by account id. */
+  accountRoutingOf(userId: string): Map<string, AccountRouting> {
+    return new Map(
+      this.load()
+        .accounts.filter((account) => account.userId === userId)
+        .map((account) => [account.profileId, routingOf(account)]),
+    );
   }
 
   ownerOf(profileId: string): string | undefined {

@@ -60,6 +60,21 @@ const root = join(process.env.DATA_DIR, "credential-profiles");
 const NEVER_STORED_KEY = "sk-never-here";
 const mode = (path: string) => statSync(path).mode & 0o777;
 
+/** The browser broadcasts account health sends; the store is initialized once. */
+const healthBroadcasts: string[] = [];
+async function initializeHealth() {
+  const health = await import("./accountHealth.ts");
+  health.initializeAccountHealth({
+    profiles: listCredentialProfiles,
+    hasCredential: credentialProfileHasCredential,
+    broadcast: (message) => healthBroadcasts.push(message.type),
+    push: async () => {},
+    subscribeChanges: subscribeCredentialProfileChanges,
+    subscribeDeleted: subscribeCredentialProfileDeleted,
+  });
+  return health;
+}
+
 beforeEach(() => {
   rmSync(root, { recursive: true, force: true });
   rmSync(process.env.HOME!, { recursive: true, force: true });
@@ -517,19 +532,10 @@ test("metadata PATCH applies every field together and refuses invalid patches be
 
 test("health follows registry deletion, disabling and completed login without leaking provider credentials", async () => {
   const {
-    initializeAccountHealth,
     reportAccountRunFailure,
     readAccountHealth,
     sendAccountLoginAlertsTo,
-  } = await import("./accountHealth.ts");
-  initializeAccountHealth({
-    profiles: listCredentialProfiles,
-    hasCredential: credentialProfileHasCredential,
-    broadcast: () => {},
-    push: async () => {},
-    subscribeChanges: subscribeCredentialProfileChanges,
-    subscribeDeleted: subscribeCredentialProfileDeleted,
-  });
+  } = await initializeHealth();
   // A Claude-only older installation has enabled defaults, but no OpenAI
   // login alert.
   await seedLegacyDefaultAccounts();
@@ -730,6 +736,86 @@ test("client mode: gateway login activity is a profile change, separate from a l
   } finally {
     unsubscribe();
     clearCredentialProfileLoginState(account.id);
+    mirrorRemoteCredentialProfiles(undefined);
+  }
+});
+
+test.each([
+  ["an Enterprise-only flip", { enterprise: true }],
+  ["a Priority-only change", { priority: 4 }],
+] as const)(
+  "client mode (1.18): %s is mirrored, a profile change and a card invalidation; the same list again is neither",
+  async (_case, routing) => {
+    await initializeHealth();
+    const account = {
+      id: "claude-gateway-routing",
+      provider: "claude" as const,
+      name: "Gateway",
+      enabled: true,
+      needsLogin: false,
+      enterprise: false,
+      priority: 0,
+    };
+    const changes: string[] = [];
+    const unsubscribe = subscribeCredentialProfileChanges((id) =>
+      changes.push(id),
+    );
+    const cards = () =>
+      healthBroadcasts.filter((type) => type === "accountHealthChanged").length;
+    try {
+      mirrorRemoteCredentialProfiles([account]);
+      changes.length = 0;
+      const cardsBefore = cards();
+      mirrorRemoteCredentialProfiles([{ ...account, ...routing }]);
+      const expected = { ...account, ...routing };
+      const summary = credentialProfileSummaryById(account.id);
+      assert.equal(summary?.enterprise, expected.enterprise);
+      assert.equal(summary?.priority, expected.priority);
+      const listed = listCredentialProfiles().find((p) => p.id === account.id);
+      assert.equal(listed?.enterprise, expected.enterprise);
+      assert.equal(listed?.priority, expected.priority);
+      assert.deepEqual(changes, [account.id]);
+      assert.equal(cards(), cardsBefore + 1);
+
+      mirrorRemoteCredentialProfiles([{ ...account, ...routing }]);
+      assert.deepEqual(changes, [account.id]);
+      assert.equal(cards(), cardsBefore + 1);
+    } finally {
+      unsubscribe();
+      mirrorRemoteCredentialProfiles(undefined);
+    }
+  },
+);
+
+test("client mode: an older edge's list without Enterprise or Priority mirrors the defaults, and local setters stay refused", () => {
+  const account = {
+    id: "claude-gateway-old",
+    provider: "claude" as const,
+    name: "Gateway",
+    enabled: true,
+    needsLogin: false,
+  };
+  try {
+    mirrorRemoteCredentialProfiles([
+      { ...account, enterprise: true, priority: 3 },
+    ]);
+    mirrorRemoteCredentialProfiles([account]);
+    const summary = credentialProfileSummaryById(account.id);
+    assert.equal(summary?.enterprise, false);
+    assert.equal(summary?.priority, 0);
+    assert.throws(
+      () => renameCredentialProfile(account.id, "Renamed"),
+      /gateway manages/,
+    );
+    assert.throws(
+      () => setCredentialProfileEnabled(account.id, false),
+      /gateway manages/,
+    );
+    assert.throws(
+      () => patchCredentialProfile(account.id, { enterprise: true }),
+      /gateway manages/,
+    );
+  } finally {
     mirrorRemoteCredentialProfiles(undefined);
   }
 });

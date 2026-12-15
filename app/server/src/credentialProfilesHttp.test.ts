@@ -505,14 +505,21 @@ test("HTTP Clear uses gateway 1.17, reconciles each attempt once and refuses a 1
   }
 }, 40_000);
 
-test.each(["gateway-client/1.16", "gateway-client/1.15"])(
+test.each([
+  "gateway-client/1.18",
+  "gateway-client/1.17",
+  "gateway-client/1.16",
+  "gateway-client/1.15",
+])(
   "HTTP metadata PATCH through a client link speaking to %s",
   async (version) => {
+    // 1.18 (Task-1645) adds Enterprise and Priority to accounts.update.
+    const routed = version === "gateway-client/1.18";
     const tmp = mkdtempSync("/tmp/cu");
     const socketPath = join(tmp, "relay");
     const accountId = "claude-a";
     const token = "fixture-account-patch-auth";
-    let account = {
+    let account: Record<string, unknown> = {
       id: accountId,
       provider: "claude",
       name: "Before",
@@ -546,6 +553,8 @@ test.each(["gateway-client/1.16", "gateway-client/1.15"])(
               accountId: string;
               name?: string;
               enabled?: boolean;
+              enterprise?: boolean;
+              priority?: number;
             };
             if (id !== accountId)
               throw new WorkerMethodError(
@@ -603,25 +612,43 @@ test.each(["gateway-client/1.16", "gateway-client/1.15"])(
         { timeout: 25_000 },
       );
       assert.equal(listCalls, 1);
-      for (const body of [
-        { priority: 2 },
-        { name: "Rejected", priority: 2 },
-        { enabled: false, enterprise: false },
-      ])
-        assert.deepEqual(
-          await patch(body),
-          failed("The gateway manages the accounts of this Pandeck."),
-        );
+      // Type errors answer before anything is sent, on every version.
       assert.deepEqual(
         await patch({ name: "Rejected", enabled: "false" }),
         failed("Enabled must be a boolean."),
       );
+      assert.deepEqual(
+        await patch({ priority: 1.5 }),
+        failed("Priority must be an integer."),
+      );
+      assert.deepEqual(
+        await patch({ enterprise: "yes" }),
+        failed("Enterprise must be a boolean."),
+      );
       assert.deepEqual(updates, []);
+      // An older edge gets no patch that carries Enterprise or Priority, not
+      // even its name or enabled part.
+      if (!routed) {
+        for (const body of [
+          { enterprise: true },
+          { priority: 2 },
+          { name: "X", priority: 2 },
+          { enabled: false, enterprise: true },
+        ])
+          assert.deepEqual(
+            await patch(body),
+            failed(
+              "Update the credential gateway to change Enterprise or Priority.",
+            ),
+          );
+        assert.deepEqual(updates, []);
+        assert.equal(listCalls, 1);
+      }
       if (version === "gateway-client/1.15") {
         assert.deepEqual(
           await patch({ name: "Unsupported" }),
           failed(
-            "the gateway does not support renaming or disabling accounts yet; update it",
+            "Update the credential gateway to rename or disable accounts.",
           ),
         );
         assert.deepEqual(updates, []);
@@ -669,11 +696,16 @@ test.each(["gateway-client/1.16", "gateway-client/1.15"])(
       await drain("before-recovery");
       updateFails = true;
       assert.deepEqual(
-        await patch({ name: "Read back", enabled: true }),
+        await patch({
+          name: "Read back",
+          enabled: true,
+          ...(routed ? { priority: 3 } : {}),
+        }),
         failed(s4),
       );
       assert.equal((await mirrored())?.name, "Read back");
       assert.equal((await mirrored())?.enabled, true);
+      assert.equal((await mirrored())?.priority, routed ? 3 : 0);
       assert.equal(listCalls, 4);
       const reread = await drain("reread");
 
@@ -720,11 +752,39 @@ test.each(["gateway-client/1.16", "gateway-client/1.15"])(
 
       listFails = false;
       assert.deepEqual(
-        await request("claude-missing", { enabled: false }),
+        await request(
+          "claude-missing",
+          routed ? { enterprise: true } : { enabled: false },
+        ),
         failed("Credential profile not found."),
       );
       assert.equal(listCalls, 8);
       assert.equal(updates.length, 6, "no mutation retries");
+
+      if (routed) {
+        // Each sends exactly its fields, once; the answer is the re-read.
+        const priority = await patch({ priority: 2 });
+        assert.equal(priority.status, 200);
+        assert.equal(priority.body.profile?.priority, 2);
+        assert.deepEqual(updates.at(-1), { accountId, priority: 2 });
+        const enterprise = await patch({ enterprise: true });
+        assert.equal(enterprise.status, 200);
+        assert.equal(enterprise.body.profile?.enterprise, true);
+        assert.equal(enterprise.body.profile?.priority, 2);
+        assert.deepEqual(updates.at(-1), { accountId, enterprise: true });
+        const mixed = await patch({ name: "Mixed", priority: 5 });
+        assert.equal(mixed.status, 200);
+        assert.equal(mixed.body.profile?.name, "Mixed");
+        assert.equal(mixed.body.profile?.priority, 5);
+        assert.equal(mixed.body.profile?.enterprise, true);
+        assert.deepEqual(updates.at(-1), {
+          accountId,
+          name: "Mixed",
+          priority: 5,
+        });
+        assert.equal(updates.length, 9);
+        assert.equal(listCalls, 11);
+      }
 
       // A concurrent removal can leave no summary even for a confirmed write.
       accountListed = false;

@@ -324,9 +324,11 @@ import type {
  * Slack and Google `integrations.status`, and 1.15 (Task-1632) the Forgejo,
  * Context7 and Brave `integrations.status` and `client.hello` instance.
  * 1.16 (Task-1616) adds `accounts.update`; 1.17 adds `logins.clear` and
- * `loginRunning`. Every 1.x peer still connects.
+ * `loginRunning`; 1.18 (Task-1645) adds the accounts' `enterprise` and
+ * `priority`, listed and changed through `accounts.update`. Every 1.x peer
+ * still connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.17";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.18";
 export const JIRA_API_MINOR = 10;
 /** The minor that adds `keyed.api` (Task-1609): Pandeck sends it to no older edge. */
 export const KEYED_API_MINOR = 11;
@@ -374,6 +376,12 @@ export const ACCOUNT_UPDATE_MINOR = 16;
 
 /** The minor that adds `logins.clear` and `loginRunning` (Task-1616). */
 export const LOGIN_CLEAR_MINOR = 17;
+
+/**
+ * The minor that adds the accounts' `enterprise` and `priority` (Task-1645):
+ * listed only to 1.18 peers, sent by Pandeck to no older edge.
+ */
+export const ACCOUNT_ROUTING_MINOR = 18;
 
 /** A handshake version as a log may show it: the pattern's, else `unknown`. */
 export function shownClientVersion(version: string | undefined): string {
@@ -624,6 +632,10 @@ export interface ClientLoginAccount {
   needsLogin: boolean;
   /** Absent before gateway-client 1.17. */
   loginRunning?: boolean;
+  /** Absent before gateway-client 1.18. */
+  enterprise?: boolean;
+  /** Absent before gateway-client 1.18. */
+  priority?: number;
 }
 
 /** An OpenAI-compatible account (1.9): its endpoint metadata, never a key. */
@@ -634,6 +646,10 @@ export interface ClientCompatAccount {
   enabled: boolean;
   needsLogin: false;
   endpoint: CompatEndpoint;
+  /** Absent before gateway-client 1.18. */
+  enterprise?: boolean;
+  /** Absent before gateway-client 1.18. */
+  priority?: number;
 }
 
 export type ClientAccount = ClientLoginAccount | ClientCompatAccount;
@@ -700,6 +716,22 @@ export function decodeForgejoInstance(
     : undefined;
 }
 
+/** A listed account's routing values (1.18): kept when present and valid. */
+function decodeRouting(a: Record<string, unknown>): {
+  enterprise?: boolean;
+  priority?: number;
+} {
+  if (
+    (Object.hasOwn(a, "enterprise") && typeof a.enterprise !== "boolean") ||
+    (Object.hasOwn(a, "priority") && !Number.isSafeInteger(a.priority))
+  )
+    malformed("account list");
+  return {
+    ...(typeof a.enterprise === "boolean" ? { enterprise: a.enterprise } : {}),
+    ...(typeof a.priority === "number" ? { priority: a.priority } : {}),
+  };
+}
+
 /**
  * An account list. A compatible entry needs its endpoint metadata, and no
  * entry may carry an `apiKey` member.
@@ -718,6 +750,7 @@ export function decodeAccounts(payload: Payload): ClientAccount[] {
       typeof a.needsLogin !== "boolean"
     )
       malformed("account list");
+    const routing = decodeRouting(a);
     if (a.provider === "openai-compatible") {
       const endpoint =
         a.endpoint === undefined ? undefined : parseCompatEndpoint(a.endpoint);
@@ -730,6 +763,7 @@ export function decodeAccounts(payload: Payload): ClientAccount[] {
         enabled: a.enabled,
         needsLogin: false,
         endpoint,
+        ...routing,
       };
     }
     if (
@@ -747,6 +781,7 @@ export function decodeAccounts(payload: Payload): ClientAccount[] {
       ...(typeof a.loginRunning === "boolean"
         ? { loginRunning: a.loginRunning }
         : {}),
+      ...routing,
     };
   });
 }
@@ -767,32 +802,50 @@ export function decodeLoginClear(payload: Payload): string {
 export interface AccountUpdate {
   name?: string;
   enabled?: boolean;
+  /** 1.18: the account serves work that requires Enterprise. */
+  enterprise?: boolean;
+  /** 1.18: the account's Automatic routing Priority, a safe integer. */
+  priority?: number;
 }
+
+const ACCOUNT_UPDATE_KEYS = new Set([
+  "accountId",
+  "name",
+  "enabled",
+  "enterprise",
+  "priority",
+]);
 
 /** The client supplies only the account id and the fields to change. */
 export function decodeAccountUpdate(
   payload: Payload,
 ): AccountUpdate & { accountId: string } {
   const body = record(payload.json);
-  if (
-    !body ||
-    Object.keys(body).some(
-      (key) => key !== "accountId" && key !== "name" && key !== "enabled",
-    )
-  )
+  if (!body || Object.keys(body).some((key) => !ACCOUNT_UPDATE_KEYS.has(key)))
     invalid("accounts.update request");
-  const { accountId, name, enabled } = body;
+  const { accountId, name, enabled, enterprise, priority } = body;
   if (!isProfileId(accountId)) invalid("account id");
   if (Object.hasOwn(body, "name") && typeof name !== "string")
     invalid("account name");
   if (Object.hasOwn(body, "enabled") && typeof enabled !== "boolean")
     invalid("enabled state");
-  if (name === undefined && enabled === undefined)
+  if (Object.hasOwn(body, "enterprise") && typeof enterprise !== "boolean")
+    invalid("enterprise flag");
+  if (Object.hasOwn(body, "priority") && !Number.isSafeInteger(priority))
+    invalid("priority");
+  if (
+    name === undefined &&
+    enabled === undefined &&
+    enterprise === undefined &&
+    priority === undefined
+  )
     invalid("accounts.update request");
   return {
     accountId,
     ...(typeof name === "string" ? { name } : {}),
     ...(typeof enabled === "boolean" ? { enabled } : {}),
+    ...(typeof enterprise === "boolean" ? { enterprise } : {}),
+    ...(typeof priority === "number" ? { priority } : {}),
   };
 }
 

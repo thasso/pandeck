@@ -2068,7 +2068,7 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.17`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.18`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
@@ -2079,26 +2079,32 @@ path above.
   `tool`, Task-1551, 1.14 `integrations.status` for GitHub's personal access
   token, Slack and Google, Task-1631 and Task-1464, 1.15 status for Forgejo,
   Context7 and Brave plus the Forgejo instance in hello, Task-1632, 1.16
-  `accounts.update` and 1.17 `logins.clear` and `loginRunning`, Task-1616. A
-  peer of any 1.x connects). The edge and Pandeck's link speak 1.17. The relay's
-  git credential helper (`relay/gitCredential.ts`) deliberately announces 1.12:
-  it makes one `github.credential` request and answers no gateway request, so
-  announcing 1.13 would invite `tools.changed` pushes it never serves. 1.12 has
-  the PAT minor it needs. On the worker protocol's framing, `client.hello {}`
-  answers `{clientId, userId, forgejoInstance}`. The 1.15 field names the edge's
-  pinned Forgejo instance as a canonical HTTPS base URL (no userinfo, query,
-  fragment, trailing slash or API suffix), or `null` when the edge has no
-  instance. Older edges omit it. The other methods include `accounts.list` and
-  the gateway's `accounts.changed`, `leases.grant`, `leases.client` (the
-  server's own requests, one lease per account and client),
-  `leases.bindSession`, `leases.revoke` and `leases.reconcileWorker`, all on the
-  calling client's leases and its user's accounts only; `accounts.remove`; and
-  the login API below. From 1.16, `accounts.update {accountId, name?, enabled?}`
-  answers `{}` and edits a login or compatible account owned by the
-  certificate's user. It requires a name or an enabled state and rejects extra
-  keys, including `userId`. The edge trims the name, collapses whitespace and
-  keeps at most 80 characters, refusing an empty name. Omitted metadata and the
-  endpoint revision are unchanged.
+  `accounts.update` and 1.17 `logins.clear` and `loginRunning`, Task-1616, 1.18
+  the accounts' `enterprise` and `priority`, Task-1645. A peer of any 1.x
+  connects). The edge and Pandeck's link speak 1.18. The relay's git credential
+  helper (`relay/gitCredential.ts`) deliberately announces 1.12: it makes one
+  `github.credential` request and answers no gateway request, so announcing 1.13
+  would invite `tools.changed` pushes it never serves. 1.12 has the PAT minor it
+  needs. On the worker protocol's framing, `client.hello {}` answers
+  `{clientId, userId, forgejoInstance}`. The 1.15 field names the edge's pinned
+  Forgejo instance as a canonical HTTPS base URL (no userinfo, query, fragment,
+  trailing slash or API suffix), or `null` when the edge has no instance. Older
+  edges omit it. The other methods include `accounts.list` and the gateway's
+  `accounts.changed`, `leases.grant`, `leases.client` (the server's own
+  requests, one lease per account and client), `leases.bindSession`,
+  `leases.revoke` and `leases.reconcileWorker`, all on the calling client's
+  leases and its user's accounts only; `accounts.remove`; and the login API
+  below. From 1.16, `accounts.update {accountId, name?, enabled?}` answers `{}`
+  and edits a login or compatible account owned by the certificate's user. It
+  requires a name or an enabled state and rejects extra keys, including
+  `userId`. The edge trims the name, collapses whitespace and keeps at most 80
+  characters, refusing an empty name. Omitted metadata and the endpoint revision
+  are unchanged. From 1.18 the update also takes `enterprise?` (a boolean) and
+  `priority?` (a safe integer), and it requires at least one of the four fields.
+  `accounts.list` and `accounts.changed` give a 1.18 peer every login and
+  compatible account's `enterprise` and `priority`; an older peer's list carries
+  neither. Pandeck rejects a list whose values have the wrong type and keeps its
+  previous mirror.
 - **OpenAI-compatible accounts** (1.9, Task-1610). `accounts.list` and
   `accounts.changed` carry the user's compatible accounts, with
   `needsLogin: false` and
@@ -2455,21 +2461,36 @@ path above.
   on the account), Cancel sends `logins.cancel`, also while the gateway's start
   has not answered yet (it is latched and forwarded once the login id is known),
   and delete calls `accounts.remove`. Rename and the enable switch use
-  `accounts.update` on gateway client 1.16 or later. These settings are shared
-  across the user's clients. Disabling an account takes it out of the gateway's
-  machine pool without revoking granted leases. From 1.17, when a gateway login
-  runs and this server is not driving it, the account card offers Clear in place
-  of Connect. Clear targets whichever login is current when it reaches the
-  gateway, including one started on the gateway page or by another client of the
-  same user. A committing login finishes. A cancelled first login removes the
-  account once its driver settles. This is separate from `loginStuck`, which
-  describes a pause in local token renewal. The server sends neither an update
-  nor a Clear to an edge that lacks that method. After an attempted mutation it
-  re-lists once and never repeats the write. A failed list leaves the mirror to
-  the next push or reconnect and does not turn a confirmed mutation into an
-  error. If the edge cannot save the registry, the change remains in its memory
-  and that write sends no push. The next successful registry write saves it; a
-  restart before then reloads the old value. An OpenAI-compatible account
+  `accounts.update` on gateway client 1.16 or later; against an older gateway
+  they answer "Update the credential gateway to rename or disable accounts."
+  From 1.18 (Task-1645) the Enterprise switch and Priority use it too, and
+  Automatic routing reads them from the mirror as in local mode. Against an
+  older gateway a change that includes either answers "Update the credential
+  gateway to change Enterprise or Priority." and the server sends no part of it.
+  These settings are shared across the user's clients. The edge keeps Enterprise
+  and Priority beside the account's owner in `clients.json`, not in the vault's
+  profiles. They stay through a rename, a toggle, a compatible save, a
+  successful login of the account and an edge restart, and go when the account
+  is removed (by a client, the gateway page, or a first login that ends other
+  than ready). An account published again under the same id starts at Enterprise
+  off and Priority 0. The edge's machine pool does not use either value. Rolling
+  the edge back below 1.18 loses them per account: the older build keeps the
+  stored values through unrelated registry writes, but its next owner write for
+  an account (an update, a compatible save or a successful login) drops that
+  account's values. Disabling an account takes it out of the gateway's machine
+  pool without revoking granted leases. From 1.17, when a gateway login runs and
+  this server is not driving it, the account card offers Clear in place of
+  Connect. Clear targets whichever login is current when it reaches the gateway,
+  including one started on the gateway page or by another client of the same
+  user. A committing login finishes. A cancelled first login removes the account
+  once its driver settles. This is separate from `loginStuck`, which describes a
+  pause in local token renewal. The server sends neither an update nor a Clear
+  to an edge that lacks that method. After an attempted mutation it re-lists
+  once and never repeats the write. A failed list leaves the mirror to the next
+  push or reconnect and does not turn a confirmed mutation into an error. If the
+  edge cannot save the registry, the change remains in its memory and that write
+  sends no push. The next successful registry write saves it; a restart before
+  then reloads the old value. An OpenAI-compatible account
   (`remoteCompatAccounts.ts`, gateway client 1.9) is created and edited with
   `compat.save`; its Test lists models through the relay's
   `/compat<base path>/models` with a server lease, so the key never reaches the

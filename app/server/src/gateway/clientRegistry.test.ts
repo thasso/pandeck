@@ -550,3 +550,104 @@ test("T1 page limits hold across competing processes: the count is taken under t
   );
   assert.equal(pendingOf(path, "u"), 3);
 }, 20_000);
+
+test("Task-1645: an account's Enterprise and Priority stay with its owner, normalized, and go with the account", () => {
+  const { path, registry } = fixture();
+  registry.addUser("v");
+  const stored = () =>
+    (
+      JSON.parse(readFileSync(path, "utf8")) as {
+        accounts: Record<string, unknown>[];
+      }
+    ).accounts;
+  registry.setAccountOwner("a", "u");
+  registry.setAccountOwner("b", "u", { enterprise: true, priority: 5 });
+  registry.setAccountOwner("c", "u", { enterprise: false, priority: 0 });
+  // Defaults are not stored.
+  assert.deepEqual(stored(), [
+    { profileId: "a", userId: "u" },
+    { profileId: "b", userId: "u", enterprise: true, priority: 5 },
+    { profileId: "c", userId: "u" },
+  ]);
+  assert.deepEqual(
+    [...registry.accountRoutingOf("u")],
+    [
+      ["a", { enterprise: false, priority: 0 }],
+      ["b", { enterprise: true, priority: 5 }],
+      ["c", { enterprise: false, priority: 0 }],
+    ],
+  );
+  assert.deepEqual([...registry.accountRoutingOf("v")], []);
+
+  // The same owner keeps them, and a partial patch changes only its fields;
+  // the touched entry moves to the end, as before.
+  registry.setAccountOwner("b", "u");
+  registry.setAccountOwner("b", "u", { priority: -2 });
+  assert.deepEqual(registry.accountsOf("u"), ["a", "c", "b"]);
+  assert.deepEqual(registry.accountRoutingOf("u").get("b"), {
+    enterprise: true,
+    priority: -2,
+  });
+  registry.setAccountOwner("b", "u", { enterprise: false });
+  assert.deepEqual(stored().at(-1), {
+    profileId: "b",
+    userId: "u",
+    priority: -2,
+  });
+
+  // Another owner starts at the defaults.
+  registry.setAccountOwner("b", "u", { enterprise: true });
+  registry.setAccountOwner("b", "v");
+  assert.deepEqual(stored().at(-1), { profileId: "b", userId: "v" });
+  assert.deepEqual(registry.accountRoutingOf("v").get("b"), {
+    enterprise: false,
+    priority: 0,
+  });
+  assert.equal(registry.accountRoutingOf("u").has("b"), false);
+
+  // Removal takes them along; the same id published again starts fresh.
+  registry.setAccountOwner("a", "u", { enterprise: true, priority: 3 });
+  registry.removeAccount("a");
+  assert.equal(registry.ownerOf("a"), undefined);
+  assert.equal(
+    stored().some((account) => account.profileId === "a"),
+    false,
+  );
+  registry.setAccountOwner("a", "u");
+  assert.deepEqual(registry.accountRoutingOf("u").get("a"), {
+    enterprise: false,
+    priority: 0,
+  });
+});
+
+test("Task-1645: a file without routing values, or with malformed ones, reads as the defaults, never as Enterprise", () => {
+  const { path, registry } = fixture();
+  registry.setAccountOwner("a", "u");
+  const file = JSON.parse(readFileSync(path, "utf8")) as {
+    accounts: Record<string, unknown>[];
+  };
+  file.accounts = [
+    { profileId: "old", userId: "u" },
+    { profileId: "text", userId: "u", enterprise: "true", priority: "9" },
+    { profileId: "one", userId: "u", enterprise: 1, priority: 1.5 },
+    { profileId: "huge", userId: "u", enterprise: null, priority: 2 ** 53 },
+    { profileId: "ok", userId: "u", enterprise: true, priority: -4 },
+  ];
+  writeFileSync(path, JSON.stringify(file));
+  assert.deepEqual(
+    [...registry.accountRoutingOf("u")],
+    [
+      ["old", { enterprise: false, priority: 0 }],
+      ["text", { enterprise: false, priority: 0 }],
+      ["one", { enterprise: false, priority: 0 }],
+      ["huge", { enterprise: false, priority: 0 }],
+      ["ok", { enterprise: true, priority: -4 }],
+    ],
+  );
+  // A write for the same owner stores the normalized values.
+  registry.setAccountOwner("one", "u");
+  const after = JSON.parse(readFileSync(path, "utf8")) as {
+    accounts: Record<string, unknown>[];
+  };
+  assert.deepEqual(after.accounts.at(-1), { profileId: "one", userId: "u" });
+});

@@ -54,6 +54,8 @@ import {
   decodeIntegrationStatus,
   decodePrepareAnswer,
   encodeClientMessage,
+  type ClientCompatAccount,
+  type ClientLoginAccount,
 } from "./clientMethods.ts";
 import { encodeAtlassianCredential } from "../gatewayTools/atlassian.ts";
 import { createEdgeTools } from "../gatewayTools/index.ts";
@@ -954,8 +956,9 @@ test("logins.clear scopes Clear to the certificate's user and reports loginRunni
     enabled: true,
     needsLogin: false,
   };
+  // A 1.18 peer also reads the account's Enterprise and Priority.
   const listed = (loginRunning: boolean) => ({
-    accounts: [{ ...account, loginRunning }],
+    accounts: [{ ...account, loginRunning, enterprise: false, priority: 0 }],
   });
   assert.deepEqual(await list(modern), listed(false));
   assert.deepEqual(await list(old), { accounts: [account] });
@@ -1107,6 +1110,8 @@ test("accounts.update validates the whole patch, persists partial edits, and sco
       enabled: false,
       needsLogin: false,
       endpoint,
+      enterprise: false,
+      priority: 0,
     },
   );
   assert.deepEqual(await list(ownSecond), final);
@@ -1179,6 +1184,412 @@ test("accounts.update that fails to persist sends no push; list sees the edit bu
   restored.restore(openGatewayState(dir, () => {}).profiles);
   assert.equal(restored.get("claude-a")?.name, "Claude A");
   assert.equal(restored.get("claude-a")?.enabled, true);
+});
+
+// --- Enterprise and Priority (Task-1645, gateway-client 1.18) --------------
+
+const routingOf = (gateway: RunningGateway, userId: string, id: string) =>
+  gateway.clients!.registry.accountRoutingOf(userId).get(id);
+
+const listAccounts = async (client: WorkerConnection) =>
+  decodeAccounts(
+    await client.request(CLIENT_METHODS.listAccounts, encodeClientMessage({})),
+  );
+
+const updateAccount = (client: WorkerConnection, json: object) =>
+  client.request(CLIENT_METHODS.updateAccount, encodeClientMessage(json));
+
+test("1.18 accounts.update sets Enterprise and Priority for every 1.18 client of the user, never another user's, and 1.17 peers read neither", async () => {
+  const gateway = await gatewayWithClients();
+  const clients = gateway.clients!;
+  const endpoint = { ...EMPTY_COMPAT_ENDPOINT, revision: 3 };
+  clients.putAccount({
+    userId: "u1",
+    id: "openai-compatible-a",
+    provider: "openai-compatible",
+    name: "Compatible",
+    enabled: true,
+    endpoint,
+  });
+  clients.putAccount({
+    userId: "u2",
+    id: "claude-b",
+    provider: "claude",
+    tokenFile: claudeFile,
+    name: "Other user's account",
+    enabled: true,
+  });
+  const identity = await enroll(gateway);
+  const secondPushes: { method: string; json: unknown }[] = [];
+  const oldPushes: typeof secondPushes = [];
+  const otherPushes: typeof secondPushes = [];
+  const own = await dialClient(gateway, identity);
+  const second = await dialClient(gateway, identity, undefined, secondPushes);
+  const old = await dialClient(gateway, identity, undefined, oldPushes, {
+    ...GATEWAY_CLIENT_PROTOCOL,
+    version: "gateway-client/1.17",
+  });
+  const other = await dialClient(
+    gateway,
+    await enroll(gateway, "u2"),
+    undefined,
+    otherPushes,
+  );
+  const lastPush = (pushes: typeof secondPushes) =>
+    pushes
+      .filter(({ method }) => method === CLIENT_METHODS.accountsChanged)
+      .at(-1)?.json as { accounts: Record<string, unknown>[] } | undefined;
+  const claudeA = {
+    id: "claude-a",
+    provider: "claude",
+    name: "Claude A",
+    enabled: true,
+    needsLogin: false,
+    loginRunning: false,
+  };
+  const compatA = {
+    id: "openai-compatible-a",
+    provider: "openai-compatible",
+    name: "Compatible",
+    enabled: true,
+    needsLogin: false,
+    endpoint,
+  };
+  const otherList = [
+    {
+      id: "claude-b",
+      provider: "claude",
+      name: "Other user's account",
+      enabled: true,
+      needsLogin: false,
+      loginRunning: false,
+      enterprise: false,
+      priority: 0,
+    },
+  ];
+  // Before any edit, a 1.18 peer reads the defaults; 1.17 reads neither key.
+  assert.deepEqual(await listAccounts(own), [
+    { ...claudeA, enterprise: false, priority: 0 },
+    { ...compatA, enterprise: false, priority: 0 },
+  ]);
+  assert.deepEqual(await listAccounts(old), [claudeA, compatA]);
+  assert.deepEqual(await listAccounts(other), otherList);
+
+  // A malformed value changes nothing; another user's account is unknown.
+  for (const [client, patch, code] of [
+    [own, { accountId: "claude-a", enterprise: "yes" }, "invalid_params"],
+    [own, { accountId: "claude-a", priority: 1.5 }, "invalid_params"],
+    [
+      own,
+      { accountId: "claude-a", priority: 2, userId: "u1" },
+      "invalid_params",
+    ],
+    [other, { accountId: "claude-a", enterprise: true }, "unknown_account"],
+    [own, { accountId: "claude-b", priority: 9 }, "unknown_account"],
+  ] as const)
+    await assert.rejects(updateAccount(client, patch), { code });
+  assert.deepEqual(routingOf(gateway, "u1", "claude-a"), {
+    enterprise: false,
+    priority: 0,
+  });
+  assert.deepEqual(routingOf(gateway, "u2", "claude-b"), {
+    enterprise: false,
+    priority: 0,
+  });
+
+  assert.deepEqual(
+    (
+      await updateAccount(own, {
+        accountId: "claude-a",
+        enterprise: true,
+        priority: 5,
+      })
+    ).json,
+    {},
+  );
+  await updateAccount(own, { accountId: "openai-compatible-a", priority: -2 });
+  const edited = [
+    { ...claudeA, enterprise: true, priority: 5 },
+    { ...compatA, enterprise: false, priority: -2 },
+  ];
+  assert.deepEqual(await listAccounts(own), edited);
+  assert.deepEqual(await listAccounts(second), edited);
+  assert.deepEqual(lastPush(secondPushes), { accounts: edited });
+  // The 1.17 connection of the same user is pushed a list without either key.
+  await listAccounts(old);
+  const oldPush = lastPush(oldPushes)!;
+  for (const account of oldPush.accounts) {
+    assert.equal(Object.hasOwn(account, "enterprise"), false);
+    assert.equal(Object.hasOwn(account, "priority"), false);
+  }
+  assert.deepEqual(
+    (await listAccounts(old)).map((account) => Object.keys(account).sort()),
+    [
+      ["enabled", "id", "loginRunning", "name", "needsLogin", "provider"],
+      ["enabled", "endpoint", "id", "name", "needsLogin", "provider"],
+    ],
+  );
+
+  // A later rename and toggle keep both values.
+  await updateAccount(own, { accountId: "claude-a", name: "Renamed" });
+  await updateAccount(own, { accountId: "claude-a", enabled: false });
+  assert.deepEqual((await listAccounts(second))[0], {
+    ...claudeA,
+    name: "Renamed",
+    enabled: false,
+    enterprise: true,
+    priority: 5,
+  });
+  await updateAccount(own, { accountId: "claude-a", enterprise: false });
+  assert.deepEqual(routingOf(gateway, "u1", "claude-a"), {
+    enterprise: false,
+    priority: 5,
+  });
+
+  // The other user's lists and pushes never hold u1's accounts or values;
+  // its unchanged-list notifications continue as before.
+  assert.deepEqual(await listAccounts(other), otherList);
+  assert.ok(otherPushes.length > 0);
+  for (const push of otherPushes)
+    assert.deepEqual(push, {
+      method: CLIENT_METHODS.accountsChanged,
+      json: { accounts: otherList },
+    });
+});
+
+test("1.18 values survive a compat save and an existing account's re-login, including an edit while the login runs", async () => {
+  const run = fakeLogin();
+  const gateway = await gatewayWithClients(run.drivers);
+  const clients = gateway.clients!;
+  clients.putAccount({
+    userId: "u1",
+    id: "openai-compatible-a",
+    provider: "openai-compatible",
+    name: "Compatible",
+    enabled: true,
+    endpoint: { ...EMPTY_COMPAT_ENDPOINT, revision: 1 },
+  });
+  const payloads: { method: string; json: unknown }[] = [];
+  const own = await dialClient(
+    gateway,
+    await enroll(gateway),
+    undefined,
+    payloads,
+  );
+
+  // A compat save publishes through the real putAccount and registry.
+  await updateAccount(own, {
+    accountId: "openai-compatible-a",
+    enterprise: true,
+    priority: 4,
+  });
+  const saved = await own.request(
+    CLIENT_METHODS.compatSave,
+    encodeClientMessage({
+      accountId: "openai-compatible-a",
+      baseUrl: "https://llm.example.test/v1",
+    }),
+  );
+  assert.deepEqual(saved.json, { accountId: "openai-compatible-a" });
+  const compat = (await listAccounts(own)).find(
+    (account) => account.id === "openai-compatible-a",
+  ) as ClientCompatAccount;
+  assert.equal(compat.endpoint.baseUrl, "https://llm.example.test/v1");
+  assert.equal(compat.enterprise, true);
+  assert.equal(compat.priority, 4);
+  assert.deepEqual(routingOf(gateway, "u1", "openai-compatible-a"), {
+    enterprise: true,
+    priority: 4,
+  });
+
+  // An existing account's re-login republishes it when it succeeds.
+  await updateAccount(own, {
+    accountId: "claude-a",
+    enterprise: true,
+    priority: 2,
+  });
+  const started = (
+    await own.request(
+      CLIENT_METHODS.loginStart,
+      encodeClientMessage({ kind: "claude", accountId: "claude-a" }),
+    )
+  ).json as { loginId: string; accountId: string };
+  assert.equal(started.accountId, "claude-a");
+  // The edit made while the driver runs is the one that stays.
+  await updateAccount(own, {
+    accountId: "claude-a",
+    enterprise: false,
+    priority: 7,
+  });
+  await completeLogin(run);
+  await vi.waitFor(() =>
+    assert.ok(
+      payloads.some(({ method, json }) => {
+        const event = json as {
+          loginId?: string;
+          event?: { type?: string; state?: string };
+        };
+        return (
+          method === CLIENT_METHODS.loginEvent &&
+          event.loginId === started.loginId &&
+          event.event?.type === "state" &&
+          event.event.state === "ready"
+        );
+      }),
+    ),
+  );
+  assert.deepEqual(routingOf(gateway, "u1", "claude-a"), {
+    enterprise: false,
+    priority: 7,
+  });
+  const relisted = (await listAccounts(own)).find(
+    (account) => account.id === "claude-a",
+  );
+  assert.equal(relisted?.enterprise, false);
+  assert.equal(relisted?.priority, 7);
+  assert.equal((relisted as ClientLoginAccount).loginRunning, false);
+});
+
+test("1.18 values go with the account on client, page and first-login removal; the same id published again starts at the defaults", async () => {
+  const run = fakeLogin();
+  const gateway = await gatewayWithClients(run.drivers);
+  const clients = gateway.clients!;
+  const own = await dialClient(gateway, await enroll(gateway));
+  const republish = (id: string) =>
+    clients.putAccount({
+      userId: "u1",
+      id,
+      provider: "claude",
+      name: "Again",
+      enabled: true,
+      tokenFile: claudeFile,
+    });
+  const ownerRecord = async (id: string) =>
+    (
+      JSON.parse(
+        await readFile(join(stateDirs.get(gateway)!, "clients.json"), "utf8"),
+      ) as { accounts: { profileId: string }[] }
+    ).accounts.find((account) => account.profileId === id);
+  const assertFresh = async (id: string) => {
+    assert.equal(await ownerRecord(id), undefined);
+    republish(id);
+    assert.deepEqual(routingOf(gateway, "u1", id), {
+      enterprise: false,
+      priority: 0,
+    });
+    const listed = (await listAccounts(own)).find((a) => a.id === id);
+    assert.equal(listed?.enterprise, false);
+    assert.equal(listed?.priority, 0);
+  };
+
+  // Client removal.
+  await updateAccount(own, {
+    accountId: "claude-a",
+    enterprise: true,
+    priority: 3,
+  });
+  assert.ok(await ownerRecord("claude-a"));
+  await own.request(
+    CLIENT_METHODS.removeAccount,
+    encodeClientMessage({ accountId: "claude-a" }),
+  );
+  await assertFresh("claude-a");
+
+  // The gateway page's removal.
+  await updateAccount(own, {
+    accountId: "claude-a",
+    enterprise: true,
+    priority: 3,
+  });
+  clients.userOperations.removeAccount("u1", "claude-a");
+  await assertFresh("claude-a");
+
+  // A new account's first login that ends other than ready, with values set
+  // while it ran.
+  const login = await startLogin(own);
+  await updateAccount(own, {
+    accountId: login.accountId,
+    enterprise: true,
+    priority: 6,
+  });
+  assert.deepEqual(routingOf(gateway, "u1", login.accountId), {
+    enterprise: true,
+    priority: 6,
+  });
+  await own.request(
+    CLIENT_METHODS.loginClear,
+    encodeClientMessage({ accountId: login.accountId }),
+  );
+  run.complete();
+  await vi.waitFor(() =>
+    assert.equal(clients.registry.ownerOf(login.accountId), undefined),
+  );
+  await assertFresh(login.accountId);
+});
+
+test("1.18 values survive an edge restart on the same state directory", async () => {
+  const gateway = await gatewayWithClients();
+  const stateDir = stateDirs.get(gateway)!;
+  const identity = await enroll(gateway);
+  const own = await dialClient(gateway, identity);
+  await updateAccount(own, {
+    accountId: "claude-a",
+    enterprise: true,
+    priority: -1,
+  });
+  open.splice(open.indexOf(gateway), 1);
+  await gateway.close();
+  const restarted = await startGateway({
+    stateDir,
+    upstreams: upstreams.overrides,
+    now: () => clock,
+    log: () => {},
+    clients: {},
+  });
+  open.push(restarted);
+  assert.deepEqual(
+    restarted.clients!.registry.accountRoutingOf("u1").get("claude-a"),
+    {
+      enterprise: true,
+      priority: -1,
+    },
+  );
+  const [listed] = await listAccounts(await dialClient(restarted, identity));
+  assert.equal(listed?.enterprise, true);
+  assert.equal(listed?.priority, -1);
+});
+
+test("1.18 accounts.update whose registry write fails answers the generic failure, sends no push and keeps the stored values", async () => {
+  const gateway = await gatewayWithClients();
+  const path = join(stateDirs.get(gateway)!, "clients.json");
+  const pushes: string[] = [];
+  const identity = await enroll(gateway);
+  const own = await dialClient(gateway, identity);
+  const watcher = await dialClient(gateway, identity, pushes);
+  await updateAccount(own, {
+    accountId: "claude-a",
+    enterprise: true,
+    priority: 2,
+  });
+  await listAccounts(watcher);
+  pushes.length = 0;
+  // Authentication and ownership read the file; only the write takes the lock.
+  await writeFile(`${path}.lock`, "a writer holds the lock");
+  try {
+    await assert.rejects(
+      updateAccount(own, { accountId: "claude-a", priority: 9 }),
+      { code: "failed" },
+    );
+  } finally {
+    await unlink(`${path}.lock`);
+  }
+  assert.deepEqual(routingOf(gateway, "u1", "claude-a"), {
+    enterprise: true,
+    priority: 2,
+  });
+  const [listed] = await listAccounts(watcher);
+  assert.equal(listed?.priority, 2);
+  assert.deepEqual(pushes, []);
 });
 
 // --- tools and integrations (Task-1397) -----------------------------------
@@ -5437,7 +5848,7 @@ test("a gateway-client 1.6 peer still connects to a 1.15 edge and is served", as
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.17");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.18");
   assert.equal(fake.seen.length, 0);
 });
 
@@ -6270,7 +6681,7 @@ test("tool exposure: localToolsOff and tools.changed reach only a 1.13 connectio
     );
   for (const name of ["a113", "b113"])
     assert.ok(
-      lines.includes(`client ${ids.get(name)} speaks gateway-client/1.17`),
+      lines.includes(`client ${ids.get(name)} speaks gateway-client/1.18`),
     );
   assert.ok(!lines.some((line) => line.includes("tools.changed: failed")));
 });

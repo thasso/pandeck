@@ -89,6 +89,7 @@ import {
 } from "../workerProtocol/connection.ts";
 import { createPrivateJsonFile } from "../privateJsonFile.ts";
 import {
+  ACCOUNT_ROUTING_MINOR,
   CLIENT_METHODS,
   CLIENT_REVOKED,
   COMPAT_ACCOUNTS_MINOR,
@@ -138,6 +139,7 @@ import {
   isHash,
   mcpTokenMatches,
   newClientId,
+  type AccountRouting,
   type GatewayClient,
 } from "./clientRegistry.ts";
 import type { DevboxApproval } from "./devboxProof.ts";
@@ -730,21 +732,31 @@ export async function startClientListener(
 
   /**
    * The user's accounts as a peer of `peerVersion` reads them: compatible
-   * accounts from 1.9 (Task-1610), login status from 1.17 (Task-1616).
+   * accounts from 1.9 (Task-1610), login status from 1.17 (Task-1616),
+   * Enterprise and Priority from 1.18 (Task-1645).
    */
   const accountsOf = (
     userId: string,
     peerVersion: string | undefined,
-  ): ClientAccount[] => [
-    ...(gatewayClientSpeaks(peerVersion, LOGIN_CLEAR_MINOR)
-      ? userOperations.accounts(userId)
-      : userOperations
-          .accounts(userId)
-          .map(({ loginRunning: _, ...account }) => account)),
-    ...(gatewayClientSpeaks(peerVersion, COMPAT_ACCOUNTS_MINOR)
-      ? userOperations.compatAccounts(userId)
-      : []),
-  ];
+  ): ClientAccount[] => {
+    const accounts: ClientAccount[] = [
+      ...(gatewayClientSpeaks(peerVersion, LOGIN_CLEAR_MINOR)
+        ? userOperations.accounts(userId)
+        : userOperations
+            .accounts(userId)
+            .map(({ loginRunning: _, ...account }) => account)),
+      ...(gatewayClientSpeaks(peerVersion, COMPAT_ACCOUNTS_MINOR)
+        ? userOperations.compatAccounts(userId)
+        : []),
+    ];
+    if (!gatewayClientSpeaks(peerVersion, ACCOUNT_ROUTING_MINOR))
+      return accounts;
+    const routing = registry.accountRoutingOf(userId);
+    return accounts.map((account) => ({
+      ...account,
+      ...(routing.get(account.id) ?? { enterprise: false, priority: 0 }),
+    }));
+  };
 
   /**
    * What a grant binds for the user's own account: a login's token file, or
@@ -856,9 +868,12 @@ export async function startClientListener(
     }
   };
 
-  const putAccount = ({ userId, ...profile }: UserAccountRecord): void => {
+  const putAccount = (
+    { userId, ...profile }: UserAccountRecord,
+    routing?: Partial<AccountRouting>,
+  ): void => {
     profiles.upsert(profile);
-    registry.setAccountOwner(profile.id, userId);
+    registry.setAccountOwner(profile.id, userId, routing);
     accountsChanged();
   };
 
