@@ -775,6 +775,8 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   // The pull-request write requests and the close sequence both providers
   // share (Task-1630); `gitHosting.ts` delegates to them.
   "githubPullRequestWrites.ts",
+  // The eight pull-request write operations Pandeck's tools delegate to.
+  "githubPullRequestMutate.ts",
   "githubRead.ts",
   "githubReadActions.ts",
   "githubReadActivity.ts",

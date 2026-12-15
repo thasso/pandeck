@@ -557,10 +557,15 @@ test("every request gets a fresh 8-second timeout that also follows the caller's
   expect(sent.every((signal) => signal?.aborted)).toBe(true);
 });
 
-test("a cancelled write is not sent and is not a typed rejection", async () => {
+test("a cancelled write meets its cancelled signal in the request and is not a typed rejection", async () => {
   const parent = new AbortController();
   parent.abort();
-  const { calls } = answer(json({}));
+  // Like a real fetch, the request refuses a cancelled signal before sending.
+  const fetch = vi.fn(async (_url: URL, init: RequestInit) => {
+    init.signal?.throwIfAborted();
+    return json({});
+  });
+  vi.stubGlobal("fetch", fetch);
   const error = await commentPullRequest(
     config,
     ref,
@@ -570,5 +575,9 @@ test("a cancelled write is not sent and is not a typed rejection", async () => {
   ).catch((failure: unknown) => failure);
   expect(error).toHaveProperty("name", "AbortError");
   expect(error).not.toBeInstanceOf(GithubWriteHttpError);
-  expect(calls()).toStrictEqual([]);
+  // Pandeck's provider always handed the cancelled signal to the request
+  // (`tools/pullRequestReviewPort.test.ts` pins one call); it is not dropped
+  // before it.
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch.mock.calls[0]![1].signal?.aborted).toBe(true);
 });

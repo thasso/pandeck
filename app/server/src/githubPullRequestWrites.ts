@@ -85,12 +85,17 @@ function repoApiOf(ref: GithubRepoRef): string {
   return `/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}`;
 }
 
-/** Send one write under its own timeout; only its own rejection is typed. */
+/**
+ * Send one write under its own timeout; only its own rejection is typed. An
+ * already-cancelled signal still goes to the request, which refuses it as the
+ * provider's requests always did, and its failure stays untyped.
+ */
 function sendWrite<T>(
   send: (signal: AbortSignal) => Promise<T>,
   parentSignal: AbortSignal | undefined,
 ): Promise<T> {
   const signal = requestSignal(parentSignal);
+  if (signal.aborted) return send(signal);
   return githubWrite(() => send(signal), signal);
 }
 
@@ -381,7 +386,17 @@ export async function prepareMarkReady(
   prNumber: number,
   parentSignal?: AbortSignal,
 ): Promise<MarkReadyTarget> {
-  const pull = await readPullRequest(config, ref, prNumber, parentSignal);
+  return markReadyTarget(
+    await readPullRequest(config, ref, prNumber, parentSignal),
+    prNumber,
+  );
+}
+
+/** {@link prepareMarkReady}'s answer from a pull request already read. */
+export function markReadyTarget(
+  pull: GithubPull | null,
+  prNumber: number,
+): MarkReadyTarget {
   if (!pull?.node_id)
     throw new GithubMutationError(
       `GitHub pull request #${prNumber} has no GraphQL node id.`,
@@ -436,6 +451,24 @@ export async function applyMarkReady(
   return { title: readyPull.title ?? target.title };
 }
 
+/** Refuse a resolve request whose number, thread id or state is malformed. */
+export function requireReviewThreadInput(
+  prNumber: unknown,
+  threadId: unknown,
+  resolved: unknown,
+): void {
+  if (!Number.isSafeInteger(prNumber) || (prNumber as number) < 1)
+    throw new GithubMutationError(
+      "number must be a valid pull-request number.",
+    );
+  if (typeof threadId !== "string" || !threadId.trim())
+    throw new GithubMutationError(
+      "threadId must be a non-empty review-thread id.",
+    );
+  if (typeof resolved !== "boolean")
+    throw new GithubMutationError("resolved must be a boolean.");
+}
+
 /**
  * Check a review thread belongs to the repository's pull request `prNumber`,
  * and whether it is already in the asked state. Reads only.
@@ -448,16 +481,7 @@ export async function prepareReviewThreadResolution(
   resolved: boolean,
   parentSignal?: AbortSignal,
 ): Promise<{ threadId: string; alreadyInState: boolean }> {
-  if (!Number.isSafeInteger(prNumber) || prNumber < 1)
-    throw new GithubMutationError(
-      "number must be a valid pull-request number.",
-    );
-  if (typeof threadId !== "string" || !threadId.trim())
-    throw new GithubMutationError(
-      "threadId must be a non-empty review-thread id.",
-    );
-  if (typeof resolved !== "boolean")
-    throw new GithubMutationError("resolved must be a boolean.");
+  requireReviewThreadInput(prNumber, threadId, resolved);
   const data = await githubGraphql<{
     node?: {
       __typename?: string;

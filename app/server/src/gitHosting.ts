@@ -291,13 +291,13 @@ interface PullRequestReviewInput {
   comments?: PullRequestReviewCommentInput[];
 }
 
-export interface PullRequestReviewersInput {
+interface PullRequestReviewersInput {
   action: "add" | "remove";
   users?: string[];
   teams?: string[];
 }
 
-export interface PullRequestAssigneesInput {
+interface PullRequestAssigneesInput {
   action: "add" | "remove";
   names: string[];
 }
@@ -2300,13 +2300,7 @@ export async function githubPullRequestDescription(
   prNumber: number,
   parentSignal?: AbortSignal,
 ): Promise<string> {
-  const res = await githubRequest<{ body?: string | null }>(
-    config,
-    "GET",
-    `/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/pulls/${prNumber}`,
-    { signal: requestSignal(parentSignal) },
-  );
-  return res.data?.body ?? "";
+  return readPullRequestBody(config, ref, prNumber, parentSignal);
 }
 
 /** The Forgejo twin of {@link githubPullRequestDescription}. */
