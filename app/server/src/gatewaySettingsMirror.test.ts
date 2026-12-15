@@ -369,35 +369,153 @@ test("a delete pushed before the snapshot's continuation is not resurrected", as
   assert.equal(h.view()?.entries.x, "fresh");
 });
 
-test("a delete held behind a gap still keeps the answer's older upsert out", async () => {
+/** The states `onChange` reported from view `from` on. */
+const statesSince = (views: { state: string }[], from: number): string[] =>
+  views.slice(from).map((view) => view.state);
+
+test("a delete held behind a gap is never reported current or cached with the answer it masks", async () => {
   const h = harness();
   const c1 = { name: "c1" };
   h.mirror.connected(c1, "u1", true);
   // seq 3 never arrives; 4 deletes `x` while the snapshot is in flight.
   h.mirror.frame(c1, frame(NS_A, 4, [del("x", 4)]));
+  const seen = h.views.length;
   h.calls[0]!.answer({
     namespace: NS_A,
     seq: 2,
     events: [upsert("x", 2, MARKER), upsert("y", 1, "y")],
   });
   await flush();
-  // The gap drops the frame and takes a digest; the tombstone kept `x` out,
-  // and nothing is cached until that digest completes.
+  // seq 3 may have changed `y`: the answer is discarded, not announced. A
+  // cold box has no copy to digest against, so it takes another snapshot.
+  assert.ok(
+    !statesSince(h.views, seen).includes("current"),
+    h.lines.join("\n"),
+  );
   assert.deepEqual(
     h.calls.map((call) => call.method),
-    ["snapshot", "digest"],
+    ["snapshot", "snapshot"],
   );
   assert.equal(h.view()?.state, "syncing");
-  assert.deepEqual(h.view()?.entries, { y: "y" });
+  assert.deepEqual(h.view()?.entries, {});
   assert.equal(existsSync(h.cachePath), false);
   h.calls[1]!.answer({
     namespace: NS_A,
     seq: 4,
-    entries: [{ id: "y", revision: 1 }],
+    events: [upsert("y", 3, "y3")],
   });
   await flush();
-  assert.deepEqual(h.cache().entries, [{ id: "y", revision: 1, value: "y" }]);
+  assert.equal(h.view()?.state, "current");
+  assert.deepEqual(h.view()?.entries, { y: "y3" });
+  assert.deepEqual(h.cache().entries, [{ id: "y", revision: 3, value: "y3" }]);
   assert.ok(!h.lines.join("\n").includes(MARKER));
+});
+
+test("a digest's items answer behind a held gap keeps the last complete copy and digests again", async () => {
+  const h = harness({
+    cache: warmCache([
+      { id: "x", revision: 1, value: "x1" },
+      { id: "y", revision: 1, value: "y1" },
+    ]),
+  });
+  const before = readFileSync(h.cachePath, "utf8");
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({
+    namespace: NS_A,
+    seq: 2,
+    entries: [
+      { id: "x", revision: 2 },
+      { id: "y", revision: 1 },
+    ],
+  });
+  await flush();
+  assert.deepEqual(h.calls[1]!.ids, ["x"]);
+  // seq 3 never arrives; 4 deletes `x` while the items read is in flight.
+  h.mirror.frame(c1, frame(NS_A, 4, [del("x", 4)]));
+  const seen = h.views.length;
+  h.calls[1]!.answer({ namespace: NS_A, events: [upsert("x", 2, MARKER)] });
+  await flush();
+  assert.ok(
+    !statesSince(h.views, seen).includes("current"),
+    h.lines.join("\n"),
+  );
+  assert.deepEqual(
+    h.calls.map((call) => call.method),
+    ["digest", "items", "digest"],
+  );
+  assert.equal(readFileSync(h.cachePath, "utf8"), before);
+  h.calls[2]!.answer({
+    namespace: NS_A,
+    seq: 4,
+    entries: [{ id: "y", revision: 3 }],
+  });
+  await flush();
+  h.calls[3]!.answer({ namespace: NS_A, events: [upsert("y", 3, "y3")] });
+  await flush();
+  assert.equal(h.view()?.state, "current");
+  assert.deepEqual(h.view()?.entries, { y: "y3" });
+  assert.deepEqual(h.cache().entries, [{ id: "y", revision: 3, value: "y3" }]);
+  assert.ok(!h.lines.join("\n").includes(MARKER));
+});
+
+for (const when of ["before publication", "during the read"] as const)
+  test(`a held push from another namespace ${when} neither masks the answer nor lets it go current`, async () => {
+    const h = harness();
+    const c1 = { name: "c1" };
+    const foreign = frame(NS_B, 1, [del("x", 100)]);
+    if (when === "before publication") h.mirror.frame(c1, foreign);
+    h.mirror.connected(c1, "u1", true);
+    if (when === "during the read") h.mirror.frame(c1, foreign);
+    const seen = h.views.length;
+    // B's seq 1 is below A's baseline: only the namespace says it matters.
+    h.calls[0]!.answer({
+      namespace: NS_A,
+      seq: 10,
+      events: [upsert("x", 10, MARKER)],
+    });
+    await flush();
+    assert.ok(!statesSince(h.views, seen).includes("current"));
+    assert.deepEqual(
+      h.calls.map((call) => call.method),
+      ["snapshot", "snapshot"],
+    );
+    assert.equal(existsSync(h.cachePath), false);
+    h.calls[1]!.answer({
+      namespace: NS_A,
+      seq: 10,
+      events: [upsert("x", 10, MARKER)],
+    });
+    await flush();
+    // B's revision 100 never compared against A's revision 10.
+    assert.equal(h.view()?.state, "current");
+    assert.deepEqual(h.view()?.entries, { x: MARKER });
+    assert.deepEqual(h.cache().entries, [
+      { id: "x", revision: 10, value: MARKER },
+    ]);
+  });
+
+test("a held push from another namespace during an items read keeps the last copy and takes a snapshot", async () => {
+  const h = harness({ cache: warmCache([{ id: "x", revision: 5, value: 5 }]) });
+  const before = readFileSync(h.cachePath, "utf8");
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({
+    namespace: NS_A,
+    seq: 10,
+    entries: [{ id: "x", revision: 10 }],
+  });
+  await flush();
+  h.mirror.frame(c1, frame(NS_B, 1, [del("x", 100)]));
+  const seen = h.views.length;
+  h.calls[1]!.answer({ namespace: NS_A, events: [upsert("x", 10, 10)] });
+  await flush();
+  assert.ok(!statesSince(h.views, seen).includes("current"));
+  assert.deepEqual(
+    h.calls.map((call) => call.method),
+    ["digest", "items", "snapshot"],
+  );
+  assert.equal(readFileSync(h.cachePath, "utf8"), before);
 });
 
 test("an older generation's late answers change nothing", async () => {
@@ -450,12 +568,15 @@ test("a burst of gaps during a catch-up runs one follow-up, snapshot over digest
   h.mirror.frame(c1, frame(NS_A, 9, [upsert("a", 9, 1)]));
   h.mirror.frame(c1, undefined);
   h.mirror.frame(c1, frame(NS_A, 12, [upsert("a", 12, 1)]));
+  const seen = h.views.length;
   h.calls[1]!.answer({ namespace: NS_A, seq: 12, entries: [] });
   await flush();
   assert.deepEqual(
     h.calls.map((call) => call.method),
     ["snapshot", "digest", "snapshot"],
   );
+  // The undecodable frame may be newer than the answer: not current.
+  assert.ok(!statesSince(h.views, seen).includes("current"));
 });
 
 test("an overflow of held frames drops them and takes a snapshot", async () => {
@@ -493,6 +614,35 @@ test("a push from another namespace takes a snapshot that replaces the copy", as
   h.calls[1]!.answer({ namespace: NS_B, seq: 2, events: [upsert("b", 1, 1)] });
   await flush();
   assert.equal(h.cache().namespace, NS_B);
+  assert.deepEqual(h.view()?.entries, { b: 1 });
+});
+
+test("a live push from another namespace takes a snapshot even at an equal or lower seq", async () => {
+  const h = harness();
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({
+    namespace: NS_A,
+    seq: 10,
+    events: [upsert("a", 10, 1)],
+  });
+  await flush();
+  h.mirror.frame(c1, frame(NS_B, 1, [del("a", 100)]));
+  assert.deepEqual(
+    h.calls.map((call) => call.method),
+    ["snapshot", "snapshot"],
+  );
+  assert.equal(h.view()?.state, "syncing");
+  assert.deepEqual(h.view()?.entries, { a: 1 });
+  h.calls[1]!.answer({ namespace: NS_B, seq: 10, events: [upsert("b", 1, 1)] });
+  await flush();
+  assert.equal(h.view()?.state, "current");
+  // Back on B: A's equal seq 10 is still another store's.
+  h.mirror.frame(c1, frame(NS_A, 10, [upsert("a", 11, 2)]));
+  assert.deepEqual(
+    h.calls.map((call) => call.method),
+    ["snapshot", "snapshot", "snapshot"],
+  );
   assert.deepEqual(h.view()?.entries, { b: 1 });
 });
 

@@ -27,8 +27,12 @@
  *   connection ends; a due attempt waits for that.
  * - **Pushes.** Frames are held until their connection's generation has a
  *   `seq` baseline, which only a subscribe answer sets, and while a read is in
- *   flight; deletes seen meanwhile are tombstones. Events apply only above
- *   the last known revision.
+ *   flight; deletes seen meanwhile are tombstones of their namespace. A frame
+ *   of another namespace takes a snapshot whatever its `seq`. Events apply
+ *   only above the last known revision of the same namespace.
+ * - **Current** means complete: an answer is committed, announced and cached
+ *   only after every held frame applied in order, with no gap, no other
+ *   namespace and no follow-up wanted. Otherwise the last copy stays.
  * - **Cache.** `gateway-settings.json`, 0600, holds the last complete copy,
  *   written only while `current` and `supported`. A missing, unreadable or
  *   malformed cache is no cache. Logs carry counts and codes, never a value.
@@ -99,6 +103,12 @@ const BACKOFF_MS = [5_000, 30_000, 120_000, 300_000];
 const CACHE_VERSION = 1;
 
 type Kind = "snapshot" | "digest";
+/** A complete read answer, committed only after the held frames drain. */
+type Answer = {
+  namespace: string;
+  entries: Map<string, Entry>;
+  note: string;
+};
 type Frame = { namespace: string; seq: number; events: MirrorEvent[] };
 
 interface Generation<C> {
@@ -113,7 +123,8 @@ interface Generation<C> {
   failures: number;
   timer: ReturnType<typeof setTimeout> | undefined;
   held: Frame[];
-  tombstones: Map<string, number>;
+  /** Held deletes' revisions by namespace, then id. */
+  tombstones: Map<string, Map<string, number>>;
   /** An overflow dropped frames: drop more until a snapshot read starts. */
   dropping: boolean;
 }
@@ -314,16 +325,19 @@ export function createGatewaySettingsMirror<C extends object>(options: {
     log(`settings snapshot failed; retrying in ${delay / 1000} s`);
   };
 
-  /** The answer's events over `base`, never at or below a tombstone. */
+  /**
+   * `events` over `base`, each only above the last known revision; with
+   * `tombstones`, never at or below a held delete of the same namespace.
+   */
   const withEvents = (
-    gen: Generation<C>,
     base: Map<string, Entry>,
     events: MirrorEvent[],
+    tombstones?: ReadonlyMap<string, number>,
   ): Map<string, Entry> => {
     for (const event of events) {
       const known = Math.max(
         base.get(event.id)?.revision ?? 0,
-        gen.tombstones.get(event.id) ?? 0,
+        tombstones?.get(event.id) ?? 0,
       );
       if (event.revision <= known) continue;
       if (event.kind === "upsert")
@@ -333,11 +347,33 @@ export function createGatewaySettingsMirror<C extends object>(options: {
     return base;
   };
 
+  /**
+   * Where `frame` leaves a baseline in `namespace` at `seq`: applied,
+   * skipped as already covered, or the catch-up it needs. The namespace
+   * comes first: another store's `seq` says nothing about this one's.
+   */
+  const follows = (
+    frame: Frame,
+    namespace: string,
+    seq: number,
+  ): "apply" | "skip" | Kind => {
+    if (frame.namespace !== namespace) {
+      log("settings.events from another store; taking a snapshot");
+      return "snapshot";
+    }
+    if (frame.seq <= seq) return "skip";
+    if (frame.seq !== seq + 1) {
+      log(`settings.events gap: expected ${seq + 1}, got ${frame.seq}`);
+      return "digest";
+    }
+    return "apply";
+  };
+
   const catchUp = async (gen: Generation<C>, kind: Kind): Promise<void> => {
     gen.reading = true;
     if (kind === "snapshot") gen.dropping = false;
     setState("syncing");
-    let outcome: "done" | "snapshot" | "failed";
+    let outcome: Answer | "snapshot" | "failed" | undefined;
     try {
       outcome =
         kind === "digest"
@@ -348,64 +384,87 @@ export function createGatewaySettingsMirror<C extends object>(options: {
       log(`settings catch-up failed: ${errorCode(err)}`);
       outcome = kind === "digest" ? "snapshot" : "failed";
     }
-    if (!live(gen)) return;
+    if (!live(gen) || outcome === undefined) return;
     gen.reading = false;
-    if (outcome !== "done") {
+    const held = gen.held.sort((a, b) => a.seq - b.seq);
+    gen.held = [];
+    gen.tombstones.clear();
+    if (typeof outcome === "string") {
       // A failed read drops what it held; pushes until the next read are
       // dropped too, and its snapshot covers them.
-      gen.held = [];
-      gen.tombstones.clear();
       setState("stale");
       if (outcome === "failed") backOff(gen);
       else request(gen, "snapshot");
       return;
     }
-    // Held frames above the answer's baseline, in order; a gap or a namespace
-    // change among them asks for the next catch-up.
-    const held = gen.held.sort((a, b) => a.seq - b.seq);
-    gen.held = [];
-    gen.tombstones.clear();
-    for (const frame of held) applyFrame(gen, frame, false);
-    // Still current: no held frame found a gap, so this copy is complete.
-    persist(gen);
-    pump(gen);
-  };
-
-  /** Commits a complete answer; the caller persists it after held frames. */
-  const commit = (
-    gen: Generation<C>,
-    answerNamespace: string,
-    next: Map<string, Entry>,
-  ): void => {
-    namespace = answerNamespace;
-    userId = gen.userId;
-    entries = next;
     gen.failures = 0;
+    const answer = outcome;
+    // Held frames above the answer's baseline, in order, onto the answer.
+    // Any other namespace (checked first, whatever its seq), any gap, or a
+    // follow-up already wanted (an undecodable frame) leaves the last copy.
+    let follow: Kind | undefined;
+    let seq = gen.seq!;
+    const foreign = held.find((frame) => frame.namespace !== answer.namespace);
+    if (foreign) follow = follows(foreign, answer.namespace, seq) as Kind;
+    else
+      for (const frame of held) {
+        const step = follows(frame, answer.namespace, seq);
+        if (step === "skip") continue;
+        if (step !== "apply") {
+          follow = step;
+          break;
+        }
+        seq = frame.seq;
+        withEvents(answer.entries, frame.events);
+      }
+    if (follow) {
+      // A digest needs this user's copy in the answer's namespace.
+      const warm = namespace === answer.namespace && userId === gen.userId;
+      request(gen, follow === "digest" && warm ? "digest" : "snapshot");
+      return;
+    }
+    if (gen.want !== undefined) {
+      pump(gen);
+      return;
+    }
+    gen.seq = seq;
+    namespace = answer.namespace;
+    userId = gen.userId;
+    entries = answer.entries;
     state = "current";
     changed();
+    log(answer.note);
+    persist(gen);
   };
 
   const snapshotCatchUp = async (
     gen: Generation<C>,
-  ): Promise<"done" | "snapshot" | "failed"> => {
+  ): Promise<Answer | "snapshot" | "failed" | undefined> => {
     const answer = await send(gen, () => port.snapshot(gen.connection));
-    if (!live(gen)) return "done";
+    if (!live(gen)) return undefined;
     if (!answer) return "failed";
     // Frames overflowed meanwhile: take another, without a backoff.
     if (gen.dropping) return "snapshot";
     gen.namespace = answer.namespace;
     gen.seq = Math.max(gen.seq ?? 0, answer.seq);
-    commit(gen, answer.namespace, withEvents(gen, new Map(), answer.events));
-    log(`settings current: ${entries.size} entries`);
-    return "done";
+    const next = withEvents(
+      new Map(),
+      answer.events,
+      gen.tombstones.get(answer.namespace),
+    );
+    return {
+      namespace: answer.namespace,
+      entries: next,
+      note: `settings current: ${next.size} entries`,
+    };
   };
 
   const digestCatchUp = async (
     gen: Generation<C>,
-  ): Promise<"done" | "snapshot"> => {
+  ): Promise<Answer | "snapshot" | undefined> => {
     const digest = send(gen, () => port.digest(gen.connection));
     const answer = await digest;
-    if (!live(gen)) return "done";
+    if (!live(gen)) return undefined;
     if (!answer || gen.dropping) return "snapshot";
     if (answer.namespace !== namespace) {
       log("the cached gateway settings are another store's; taking a snapshot");
@@ -429,7 +488,7 @@ export function createGatewaySettingsMirror<C extends object>(options: {
       // The digest answered, so its raw request has retired.
       const ids = [...wanted.keys()];
       const items = await send(gen, () => port.items(gen.connection, ids));
-      if (!live(gen)) return "done";
+      if (!live(gen)) return undefined;
       if (!items || gen.dropping || items.namespace !== answer.namespace)
         return "snapshot";
       const got = new Map(items.events.map((event) => [event.id, event]));
@@ -442,45 +501,48 @@ export function createGatewaySettingsMirror<C extends object>(options: {
         })
       )
         return "snapshot";
-      withEvents(gen, next, items.events);
+      withEvents(next, items.events, gen.tombstones.get(answer.namespace));
     }
-    commit(gen, answer.namespace, next);
-    log(`settings current: ${entries.size} entries, ${wanted.size} fetched`);
-    return "done";
+    return {
+      namespace: answer.namespace,
+      entries: next,
+      note: `settings current: ${next.size} entries, ${wanted.size} fetched`,
+    };
   };
 
-  /** One frame on a current generation that is not reading. */
-  const applyFrame = (gen: Generation<C>, frame: Frame, save = true): void => {
-    if (!live(gen) || gen.seq === undefined) return;
-    if (frame.seq <= gen.seq) return;
-    if (state !== "current") return;
-    if (frame.namespace !== gen.namespace) {
-      log("settings.events from another store; taking a snapshot");
-      request(gen, "snapshot");
+  /**
+   * One frame on a generation that is not reading: applied while current.
+   * Another namespace asks for a snapshot even while stale, whatever its seq.
+   */
+  const applyFrame = (gen: Generation<C>, frame: Frame): void => {
+    if (!live(gen) || gen.seq === undefined || gen.namespace === undefined)
       return;
-    }
-    if (frame.seq !== gen.seq + 1) {
-      log(`settings.events gap: expected ${gen.seq + 1}, got ${frame.seq}`);
-      request(gen, "digest");
+    if (state !== "current" && frame.namespace === gen.namespace) return;
+    const step = follows(frame, gen.namespace, gen.seq);
+    if (step === "skip") return;
+    if (step !== "apply") {
+      request(gen, step);
       return;
     }
     gen.seq = frame.seq;
-    entries = withEvents(gen, new Map(entries), frame.events);
+    entries = withEvents(new Map(entries), frame.events);
     changed();
-    if (save) persist(gen);
+    persist(gen);
   };
 
   /** Holds a frame while a read is in flight; an overflow takes a snapshot. */
   const hold = (gen: Generation<C>, frame: Frame): void => {
     if (gen.dropping) return;
-    for (const event of frame.events)
-      if (event.kind === "delete")
-        gen.tombstones.set(
-          event.id,
-          Math.max(gen.tombstones.get(event.id) ?? 0, event.revision),
-        );
+    for (const event of frame.events) {
+      if (event.kind !== "delete") continue;
+      let scoped = gen.tombstones.get(frame.namespace);
+      if (!scoped) gen.tombstones.set(frame.namespace, (scoped = new Map()));
+      scoped.set(event.id, Math.max(scoped.get(event.id) ?? 0, event.revision));
+    }
     gen.held.push(frame);
-    if (gen.held.length > HELD_MAX || gen.tombstones.size > TOMBSTONES_MAX) {
+    let tombstones = 0;
+    for (const scoped of gen.tombstones.values()) tombstones += scoped.size;
+    if (gen.held.length > HELD_MAX || tombstones > TOMBSTONES_MAX) {
       log("settings.events overflowed while reading; taking a snapshot");
       gen.held = [];
       gen.tombstones.clear();
