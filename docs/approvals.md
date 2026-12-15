@@ -82,8 +82,14 @@ forward a request a card needs fails it with "The gateway does not forward this
 GitHub request." at proposal, or at execution before that request; an executor
 that had already landed steps names them, as for any partial failure.
 
-The gateway's `/mcp` forms of `github_mutate_issue`, `github_delete_branch` and
-`github_rerun_actions_run` have no card; once enabled, they write in the call.
+All eleven GitHub writes on the gateway's `/mcp` have no approval card and write
+in the call once enabled: `github_mutate_issue`, `github_rerun_actions_run`,
+`github_delete_branch`, `github_create_pull_request`,
+`github_edit_pull_request`, `github_ready_pull_request`,
+`github_review_pull_request`, `github_comment_pull_request`,
+`github_resolve_review_thread`, `github_assign_pull_request` and
+`github_close_pull_request`. Pandeck's pull-request tools continue to use their
+existing `githubPullRequest` cards.
 
 A card may record the route it was prepared for in its server-only context
 (`context.via`, Task-1463). An executor lists the routes it applies in `routes`;
