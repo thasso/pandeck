@@ -93,3 +93,10 @@ Creating a worktree from it depends on what else the repository holds:
   branch and checkout and saying what to do: pull the remote's commits if it has
   any, otherwise make a first commit there
   (`git commit --allow-empty -m "Initial commit"` is enough).
+
+Committing on the unborn branch itself works too. `/commit`, `worktree_commit`
+and a Workflow Run's commit review the change set against the repository's empty
+tree instead of `HEAD`, so everything the first commit will record is
+credential-scanned and shown to the commit-message agent, and the commit is a
+root commit. The rules are those of any commit; see
+[Agent-facing managed commit scope](pull-requests.md#agent-facing-managed-commit-scope).

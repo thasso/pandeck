@@ -11,7 +11,8 @@ import type {
 import { checkoutFailureOf, checkoutFilesOn } from "./checkoutFileAccess.ts";
 import { commitWithMessageFile } from "./commitMessageFile.ts";
 import { CWD } from "./config.ts";
-import { checkoutGitOn, withRepoLock } from "./gitExec.ts";
+import { emptyTreeOid } from "./gitEmptyTree.ts";
+import { checkoutGitOn, GitCommandError, withRepoLock } from "./gitExec.ts";
 import { getSettings } from "./settings.ts";
 import type { CheckoutSide } from "./workers/placement.ts";
 import {
@@ -187,18 +188,39 @@ function truncate(
   };
 }
 
+/**
+ * HEAD as the review sees it: `label` is its oid, or `(no HEAD)` without one.
+ * `unborn` only when git itself exits 1, i.e. HEAD names a branch with no
+ * commit yet; any other exit reads as `(no HEAD)` as before. A git that failed
+ * to run (a lost Worker, a spawn failure, an abort) rejects: it must never
+ * pass for an unborn branch, nor send an unborn branch's review to HEAD.
+ */
+async function readHead(
+  side: CheckoutSide,
+  repoRoot: string,
+  signal?: AbortSignal,
+): Promise<{ label: string; unborn: boolean }> {
+  const res = await checkoutGitOn(side).gitOptionalExit(
+    ["rev-parse", "--verify", "--quiet", "HEAD"],
+    repoRoot,
+    signal,
+  );
+  if (res.code === 0) return { label: res.stdout.trim(), unborn: false };
+  return { label: "(no HEAD)", unborn: res.code === 1 };
+}
+
+/** HEAD after a commit, for the report only: any failure reads `(no HEAD)`. */
 async function currentHead(
   side: CheckoutSide,
   repoRoot: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  const { gitOptional } = checkoutGitOn(side);
-  const res = await gitOptional(
-    ["rev-parse", "--verify", "HEAD"],
-    repoRoot,
-    signal,
-  );
-  return res.code === 0 ? res.stdout.trim() : "(no HEAD)";
+  try {
+    return (await readHead(side, repoRoot, signal)).label;
+  } catch (err) {
+    if (err instanceof GitCommandError) return "(no HEAD)";
+    throw err;
+  }
 }
 
 function parseNulList(text: string): string[] {
@@ -985,11 +1007,37 @@ function reviewedStatus(
   return { status: split.staged, unstagedPaths: split.unstagedPaths };
 }
 
-/** `git diff` arguments for the reviewed change set: index vs HEAD, or tree vs HEAD. */
-function reviewDiffArgs(stagedOnly: boolean, ...flags: string[]): string[] {
+/**
+ * What the reviewed change set is compared against, read with the HEAD it
+ * depends on. Default scope compares the working tree, for the paths in the
+ * index, with HEAD, or on an unborn branch with the empty tree, so a first
+ * commit's content is reviewed in full; `add -A` then commits exactly that
+ * working-tree content. Staged scope keeps `diff --cached`, which already
+ * compares the index with the empty tree on an unborn branch.
+ */
+async function reviewBase(
+  side: CheckoutSide,
+  repoRoot: string,
+  stagedOnly: boolean,
+  signal?: AbortSignal,
+): Promise<{ headBefore: string; base: string }> {
+  const head = await readHead(side, repoRoot, signal);
+  const base =
+    !stagedOnly && head.unborn
+      ? await emptyTreeOid(side, repoRoot, signal)
+      : "HEAD";
+  return { headBefore: head.label, base };
+}
+
+/** `git diff` arguments for the reviewed change set: index vs HEAD, or tree vs `base`. */
+function reviewDiffArgs(
+  stagedOnly: boolean,
+  base: string,
+  ...flags: string[]
+): string[] {
   return stagedOnly
     ? ["diff", "--cached", ...flags, "--"]
-    : ["diff", ...flags, "HEAD", "--"];
+    : ["diff", ...flags, base, "--"];
 }
 
 function fingerprintChangeSet(args: {
@@ -1028,23 +1076,28 @@ async function gatherChangeFingerprint(
   signal?: AbortSignal,
 ): Promise<string> {
   const { git, gitOptional } = checkoutGitOn(side);
-  const [headBefore, status, diffStat, trackedDiff, untracked] =
-    await Promise.all([
-      currentHead(side, repoRoot, signal),
-      git(["status", "--porcelain=v1", "-uall", "-z"], repoRoot, signal),
-      gitOptional(reviewDiffArgs(stagedOnly, "--stat"), repoRoot, signal),
-      gitOptional(
-        reviewDiffArgs(
-          stagedOnly,
-          "--binary",
-          "--full-index",
-          "--find-renames",
-        ),
-        repoRoot,
-        signal,
+  const { headBefore, base } = await reviewBase(
+    side,
+    repoRoot,
+    stagedOnly,
+    signal,
+  );
+  const [status, diffStat, trackedDiff, untracked] = await Promise.all([
+    git(["status", "--porcelain=v1", "-uall", "-z"], repoRoot, signal),
+    gitOptional(reviewDiffArgs(stagedOnly, base, "--stat"), repoRoot, signal),
+    gitOptional(
+      reviewDiffArgs(
+        stagedOnly,
+        base,
+        "--binary",
+        "--full-index",
+        "--find-renames",
       ),
-      stagedOnly ? Promise.resolve([]) : untrackedFiles(side, repoRoot, signal),
-    ]);
+      repoRoot,
+      signal,
+    ),
+    stagedOnly ? Promise.resolve([]) : untrackedFiles(side, repoRoot, signal),
+  ]);
   const untrackedFingerprint = await fingerprintUntrackedFiles(
     side,
     repoRoot,
@@ -1185,6 +1238,12 @@ async function gatherDiffContext(
   signal?: AbortSignal,
 ) {
   const { git, gitOptional } = checkoutGitOn(side);
+  const { headBefore, base } = await reviewBase(
+    side,
+    repoRoot,
+    stagedOnly,
+    signal,
+  );
   const [
     fullStatusRes,
     gitDirRes,
@@ -1196,15 +1255,25 @@ async function gatherDiffContext(
   ] = await Promise.all([
     git(["status", "--porcelain=v1", "-uall", "-z"], repoRoot, signal),
     git(["rev-parse", "--git-dir"], repoRoot, signal),
-    gitOptional(reviewDiffArgs(stagedOnly, "--find-renames"), repoRoot, signal),
     gitOptional(
-      reviewDiffArgs(stagedOnly, "--binary", "--full-index", "--find-renames"),
+      reviewDiffArgs(stagedOnly, base, "--find-renames"),
       repoRoot,
       signal,
     ),
-    gitOptional(reviewDiffArgs(stagedOnly, "--stat"), repoRoot, signal),
     gitOptional(
-      reviewDiffArgs(stagedOnly, "--numstat", "--find-renames", "-z"),
+      reviewDiffArgs(
+        stagedOnly,
+        base,
+        "--binary",
+        "--full-index",
+        "--find-renames",
+      ),
+      repoRoot,
+      signal,
+    ),
+    gitOptional(reviewDiffArgs(stagedOnly, base, "--stat"), repoRoot, signal),
+    gitOptional(
+      reviewDiffArgs(stagedOnly, base, "--numstat", "--find-renames", "-z"),
       repoRoot,
       signal,
     ),
@@ -1247,6 +1316,7 @@ async function gatherDiffContext(
   });
   const truncated = truncate(diffRes.stdout, MAX_AGENT_DIFF_CHARS);
   return {
+    headBefore,
     status,
     statusEntries,
     unstagedPaths,
@@ -1376,13 +1446,13 @@ export async function runCommitWorkflow(
     checkpointEntryId = sessionContext.checkpointEntryId;
     sessionTouchedPaths = sessionContext.touchedPaths;
     includedUserEntryIds = prompts.map((p) => p.id);
-    const headBefore = await currentHead(side, repoRoot, options.signal);
     const diffContext = await gatherDiffContext(
       side,
       repoRoot,
       stagedOnly,
       options.signal,
     );
+    const { headBefore } = diffContext;
     ({ files, totals } = buildFileChanges({
       status: diffContext.statusEntries,
       numstat: diffContext.numstat,
@@ -1723,13 +1793,13 @@ export async function acceptCommitDryRun(options: {
     const { side } = options;
     const { git, repoLockKey, resolveRepoRoot } = checkoutGitOn(side);
     const repoRoot = await resolveRepoRoot(options.cwd ?? CWD, options.signal);
-    const headBefore = await currentHead(side, repoRoot, options.signal);
     const diffContext = await gatherDiffContext(
       side,
       repoRoot,
       stagedOnly,
       options.signal,
     );
+    const { headBefore } = diffContext;
     const fingerprint = fingerprintChangeSet({
       headBefore,
       status: diffContext.status,

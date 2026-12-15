@@ -17,6 +17,7 @@
  * update does. Neither touches the index, the working tree or untracked files,
  * and no config is written.
  */
+import { emptyTreeOid } from "../gitEmptyTree.ts";
 import { checkoutGitOn, GitCommandError } from "../gitExec.ts";
 import type { CheckoutSide } from "../workers/placement.ts";
 import type { MainRepoInfo } from "./worktreeResolve.ts";
@@ -198,11 +199,7 @@ export async function makeEmptyFirstCommit(
     throw new Error(refusal);
   }
 
-  // Format-aware: a SHA-256 repository has a different empty tree. Without
-  // `-w` nothing is written; `commit-tree` resolves the well-known empty tree.
-  const emptyTree = (
-    await git(["hash-object", "-t", "tree", "/dev/null"], cwd, signal)
-  ).stdout.trim();
+  const emptyTree = await emptyTreeOid(side, cwd, signal);
 
   const identity = async (variable: string) =>
     (
