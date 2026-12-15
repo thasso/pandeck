@@ -749,6 +749,8 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "confluenceRead.ts",
   // Shared import-free credential echo matcher and encoded forms.
   "credentialEcho.ts",
+  // `errorText`, the close sequence's default failure description.
+  "errors.ts",
   "gitCheckStatus.ts",
   "gmailArchive.ts",
   "googleAnswerShapes.ts",
@@ -770,6 +772,9 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "githubIssueMutate.ts",
   "githubMutationErrors.ts",
   "githubMutationNames.ts",
+  // The pull-request write requests and the close sequence both providers
+  // share (Task-1630); `gitHosting.ts` delegates to them.
+  "githubPullRequestWrites.ts",
   "githubRead.ts",
   "githubReadActions.ts",
   "githubReadActivity.ts",
@@ -778,6 +783,8 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "githubRerunRun.ts",
   "githubReviewThreads.ts",
   "githubSearchType.ts",
+  // Request timeouts and list checks shared with `gitHosting.ts`.
+  "hostingRequests.ts",
   "httpRetry.ts",
   "jiraClient.ts",
   "jiraFields.ts",
@@ -797,6 +804,7 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "mimeByName.ts",
   "mutationCheckRules.ts",
   "mutationResultCodec.ts",
+  "pullRequestCloseSequence.ts",
   "slackFileRead.ts",
   "slackMetadataCache.ts",
   "slackRead.ts",

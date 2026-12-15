@@ -73,3 +73,31 @@ export interface GithubBranchDeleteApprovalBody {
   repo: string;
   items: GithubBranchDeleteItem[];
 }
+
+/**
+ * Outcome of closing a pull request WITHOUT merging. The provider write either
+ * threw (nothing changed, or nothing that could be confirmed) or landed; a
+ * landed write whose confirmation read failed is an honest PARTIAL rather than
+ * either a success claim or a failure, and the watcher reconciles it.
+ * Provider-neutral (Forgejo closes produce it too); it lives in this leaf
+ * because the edge-safe close sequence returns it.
+ */
+export interface PullRequestCloseResult {
+  number: number;
+  /** The provider confirmed the pull request is closed and unmerged. */
+  closed: boolean;
+  /** Head SHA the close was accepted against, as the provider reported it. */
+  headSha: string;
+  /** The write landed but its confirmation could not be completed; why. */
+  unconfirmedReason?: string;
+  /** The comment posted on the pull request before closing, when one was asked for. */
+  commentUrl?: string;
+  /**
+   * Head branch deletion, reported only when it was asked for. Deletion runs
+   * only after a CONFIRMED close; `branchKeptReason` says why it was skipped
+   * on purpose, `branchDeleteError` why an attempted deletion failed.
+   */
+  branchDeleted?: boolean;
+  branchDeleteError?: string;
+  branchKeptReason?: string;
+}
