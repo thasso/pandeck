@@ -69,6 +69,11 @@ import {
   type MainRepoInfo,
 } from "./worktreeResolve.ts";
 import { checkoutSideOf } from "./knowledgeCheckout.ts";
+import {
+  beforeFirstCommitLock,
+  makeEmptyFirstCommit,
+  refuseIneligibleUnbornMain,
+} from "./firstCommit.ts";
 import type { CheckoutSide } from "../workers/placement.ts";
 import { forgetPresence, notePresent } from "./checkoutPresence.ts";
 
@@ -231,6 +236,15 @@ export async function createWorktree(
   throwIfAborted(input.signal);
   // The project's main side: where its checkouts and their worktree root are.
   const side = checkoutSideOf({ id: mainWorktreeId(project.id) });
+  const source = input.source ?? NEW_BRANCH_SOURCE;
+  // An unborn main branch: refused unless the repository is brand new, and
+  // then only a new branch off that branch gets the empty first commit. Any
+  // other request keeps the error it gets today without a commit written.
+  await refuseIneligibleUnbornMain(side, project.name, main, input.signal);
+  const firstCommit =
+    main.headOid === undefined &&
+    source.kind !== "track-remote" &&
+    (!input.baseBranch || input.baseBranch === main.branch);
   const mainRepoKey = await checkoutGitOn(side).repoLockKey(main.root);
   // Reuse the background fetch's gate, cadence, coalescing and honest freshness
   // stamp. It is deliberately fire-and-forget before the repository lock; the
@@ -244,6 +258,7 @@ export async function createWorktree(
     throw new Error(`Worktree root "${root}" must be an absolute path`);
   await checkoutLifecycleOn(side).mkdir(root);
   throwIfAborted(input.signal);
+  if (firstCommit) await beforeFirstCommitLock();
 
   // Everything that pins the fork point runs under ONE lock acquisition:
   // suffix selection (two concurrent creates cannot pick the same free name)
@@ -265,16 +280,19 @@ export async function createWorktree(
     },
   };
   try {
-    const source = input.source ?? NEW_BRANCH_SOURCE;
     // Both variants add the checkout under THIS one acquisition and claim their
     // branch and folder before doing it, so the catch paths below own the same
-    // names whichever one ran.
+    // names whichever one ran. The first commit is not the attempt's: once
+    // published it stays whatever happens to the rest of the creation.
     const { branch, path, baseBranch, baseCommit } = await withRepoLock(
       mainRepoKey,
-      () =>
-        source.kind === "track-remote"
+      async () => {
+        if (firstCommit)
+          await makeEmptyFirstCommit(side, project.name, main, input.signal);
+        return source.kind === "track-remote"
           ? addTrackingCheckout(side, main, root, input, source, claim)
-          : addNewBranchCheckout(side, main, root, input, claim),
+          : addNewBranchCheckout(side, main, root, input, claim);
+      },
     );
 
     const now = Date.now();

@@ -14,8 +14,14 @@
  * (and no worktree) was created.
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, test, vi } from "vitest";
@@ -500,6 +506,124 @@ test("a Task without a git-backed Project is refused before anything is created"
     makeTask("no-repo-proj"),
     config,
     /no local path that is a git repository/,
+  );
+});
+
+/**
+ * An unborn repository registered as `id`'s main checkout, with git isolated
+ * from this machine's identity for the duration of `body`: the first commit
+ * takes the host's identity when git resolves one.
+ */
+async function withUnbornProject(
+  id: string,
+  key: string,
+  setup: (dir: string) => void,
+  body: (dir: string) => Promise<void>,
+): Promise<void> {
+  const dir = join(tmp, id);
+  mkdirSync(dir, { recursive: true });
+  sh(dir, "init", "-q", "-b", "trunk");
+  setup(dir);
+  projectStore.put({
+    id,
+    name: `Project ${id}`,
+    key,
+    description: "",
+    status: "active",
+    localPaths: [{ path: dir, kind: "repo", match: "prefix" }],
+    worktreeRoot: join(tmp, "wt-root"),
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+  const home = join(tmp, `${id}-home`);
+  mkdirSync(home);
+  const globalConfig = join(tmp, `${id}.gitconfig`);
+  writeFileSync(globalConfig, "");
+  const isolated = {
+    HOME: home,
+    GIT_CONFIG_GLOBAL: globalConfig,
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+  const unset = [
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "EMAIL",
+  ];
+  const saved = Object.fromEntries(
+    [...Object.keys(isolated), ...unset].map((key) => [key, process.env[key]]),
+  );
+  Object.assign(process.env, isolated);
+  for (const key of unset) delete process.env[key];
+  try {
+    await body(dir);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+test("an unborn repository with a remote is refused before the run row exists", async () => {
+  const remote = join(tmp, "unborn-remote.git");
+  sh(tmp, "init", "-q", "--bare", "-b", "trunk", remote);
+  await withUnbornProject(
+    "unborn-remote",
+    "UBR",
+    (dir) => sh(dir, "remote", "add", "origin", remote),
+    async (dir) => {
+      const expected = `Project Project unborn-remote's main checkout at ${realpathSync(dir)} is on branch trunk, which has no commits yet, so no worktree can branch from it. If its remote already has commits, pull them into this checkout first; otherwise make a first commit there (an empty one is enough: git commit --allow-empty -m "Initial commit"). Then try again.`;
+      await assertRefused(
+        makeTask("unborn-remote"),
+        config,
+        new RegExp(
+          "^Error: " + expected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$",
+        ),
+      );
+      assert.equal(
+        spawnSync("git", ["rev-parse", "--verify", "--quiet", "trunk"], {
+          cwd: dir,
+        }).status,
+        1,
+        "no commit was written",
+      );
+    },
+  );
+});
+
+test("a brand-new repository starts: provisioning makes the first commit and the worktree", async () => {
+  await withUnbornProject(
+    "unborn-new",
+    "UBN",
+    () => {},
+    async (dir) => {
+      const run = await startCodeDeliveryRun({
+        taskId: makeTask("unborn-new"),
+        config,
+        limits: { maxIterations: 3, maxReviewPasses: 1 },
+        actor: USER,
+      });
+      const tip = sh(dir, "rev-parse", "trunk").trim();
+      assert.ok(run.worktreeId, "worktree attached");
+      const worktree = getWorktree(run.worktreeId!);
+      assert.ok(worktree);
+      assert.equal(worktree.baseBranch, "trunk");
+      assert.equal(worktree.baseCommit, tip);
+      assert.equal(sh(dir, "rev-list", "--count", "trunk").trim(), "1");
+      assert.equal(
+        sh(dir, "log", "-1", "--format=%an <%ae>|%s", "trunk").trim(),
+        "Pandeck <pandeck@localhost>|Initial commit",
+      );
+      // Started: only the engine's own pause for a missing executor, never a
+      // provisioning failure.
+      assert.doesNotMatch(run.lifecycleReason ?? "", /provisioning failed/);
+      assert.match(
+        run.lifecycleReason ?? "",
+        /no agent executor is registered/,
+      );
+    },
   );
 });
 

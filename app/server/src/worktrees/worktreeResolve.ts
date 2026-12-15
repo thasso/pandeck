@@ -55,8 +55,11 @@ export interface MainRepoInfo {
   root: string;
   /** Currently checked-out branch of the main checkout. */
   branch: string;
-  /** HEAD oid of the main checkout. */
-  headOid: string;
+  /**
+   * HEAD oid of the main checkout; absent when its branch is unborn (a
+   * `git init` with no commit yet, or an orphan branch).
+   */
+  headOid?: string;
   /** Absolute git dir holding this checkout's HEAD. */
   gitDir: string;
   /** Absolute common git dir holding refs and packed-refs. */
@@ -68,8 +71,10 @@ export interface MainRepoInfo {
  * to a git repository (paths of kind "repo" are preferred). Returns undefined
  * when the project has no git-backed local path.
  *
- * ONE git process per candidate path: every spawn forks the whole server, so
- * the root, git dirs, HEAD oid and branch come from a single `rev-parse`.
+ * ONE git process per candidate path with a HEAD: every spawn forks the whole
+ * server, so the root, git dirs, HEAD oid and branch come from a single
+ * `rev-parse`. Only when that fails does {@link unbornMainRepo} spend more to
+ * prove the candidate is a repository on an unborn branch.
  */
 export async function resolveMainRepo(
   project: ProjectRecord,
@@ -92,8 +97,13 @@ export async function resolveMainRepo(
       ],
       localPath.path,
     );
-    // Non-zero is an empty repo (no HEAD to fork from) or not a repo at all.
-    if (res.code !== 0) continue;
+    // Non-zero is an unborn branch (no HEAD to fork from yet), a broken
+    // repository or not a repository at all; only the first is listed.
+    if (res.code !== 0) {
+      const unborn = await unbornMainRepo(localPath.path);
+      if (unborn) return unborn;
+      continue;
+    }
     const [root, gitDir, commonDir, headOid, branch] = res.stdout
       .split("\n")
       .map((line) => line.trim());
@@ -101,6 +111,43 @@ export async function resolveMainRepo(
     return { root, branch, headOid, gitDir, commonDir };
   }
   return undefined;
+}
+
+/**
+ * `path` as a repository whose current branch is unborn, or undefined. All
+ * three answers are required, in order: git finds the repository, HEAD names a
+ * branch (`refs/heads/…`, which rejects a HEAD pointing elsewhere and a broken
+ * branch ref, for which `symbolic-ref` fails), and that branch has no commit
+ * (`--verify` exits 1, not some other failure).
+ */
+async function unbornMainRepo(path: string): Promise<MainRepoInfo | undefined> {
+  const { gitOptional } = checkoutGitOn(MAIN_SIDE);
+  const dirs = await gitOptional(
+    [
+      "rev-parse",
+      "--path-format=absolute",
+      "--show-toplevel",
+      "--absolute-git-dir",
+      "--git-common-dir",
+    ],
+    path,
+  );
+  if (dirs.code !== 0) return undefined;
+  const [root, gitDir, commonDir] = dirs.stdout
+    .split("\n")
+    .map((line) => line.trim());
+  if (!root || !gitDir || !commonDir) return undefined;
+  const symbolic = await gitOptional(["symbolic-ref", "--quiet", "HEAD"], path);
+  const ref = symbolic.stdout.trim();
+  if (symbolic.code !== 0 || !ref.startsWith("refs/heads/")) return undefined;
+  const branch = ref.slice("refs/heads/".length);
+  if (!branch) return undefined;
+  const head = await gitOptional(
+    ["rev-parse", "--verify", "--quiet", "HEAD"],
+    path,
+  );
+  if (head.code !== 1) return undefined;
+  return { root, branch, gitDir, commonDir };
 }
 
 /**
@@ -878,7 +925,7 @@ export async function resolveMainWorktreeRow(
     path: main.root,
     branch: main.branch,
     baseBranch: main.branch,
-    baseCommit: main.headOid,
+    baseCommit: main.headOid ?? "",
     status: "active",
     mergeStateJson: null,
     branchCleanupOid: null,

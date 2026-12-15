@@ -5566,7 +5566,11 @@ export interface WorktreeRecord {
   branch: string;
   /** Branch the worktree was forked from; the merge-back target. */
   baseBranch: string;
-  /** Merge-base with baseBranch recorded when this merge-back target was selected. */
+  /**
+   * Merge-base with baseBranch recorded when this merge-back target was
+   * selected. On the main checkout it is the current HEAD, and `""` while that
+   * branch is unborn (a repository with no commit on it yet).
+   */
   baseCommit: string;
   status: WorktreeStatusKind;
   /** Sessions executing in this worktree (via `in_worktree` edges). */
