@@ -25,6 +25,7 @@ import { jiraLookup } from "./jiraLookup.ts";
 import { jiraMutateIssue } from "./jiraMutateIssue.ts";
 import { jiraSearchIssues } from "./jiraSearchIssues.ts";
 import { slackConversationRead } from "./slackConversationRead.ts";
+import { slackFileRead } from "./slackFileRead.ts";
 import { slackSearch } from "./slackSearch.ts";
 import { slackThreadRead } from "./slackThreadRead.ts";
 import { slackUnread } from "./slackUnread.ts";
@@ -48,6 +49,7 @@ export function edgeTools(
     slackConversationRead,
     slackThreadRead,
     slackUnread,
+    slackFileRead,
     ...GITHUB_EDGE_READS,
     githubListNotificationsEdge,
     githubGetRefChecksEdge,

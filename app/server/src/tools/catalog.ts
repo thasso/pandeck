@@ -687,9 +687,9 @@ function commonToolGroups(agentType: AgentType): UnclassifiedToolGroup[] {
           id: "gateway-slack",
           label: "Slack (gateway)",
           description:
-            "Slack messages read through the user's credential gateway with the user's own Slack account.",
+            "Slack messages and files read through the user's credential gateway with the user's own Slack account.",
           searchHint:
-            "slack message channel conversation thread unread dm gateway",
+            "slack message channel conversation thread unread dm file gateway",
           loading: "deferred",
           family: "integration",
           gate: "gatewaySlack",

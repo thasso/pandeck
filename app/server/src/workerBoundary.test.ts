@@ -787,6 +787,7 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "mimeByName.ts",
   "mutationCheckRules.ts",
   "mutationResultCodec.ts",
+  "slackFileRead.ts",
   "slackMetadataCache.ts",
   "slackRead.ts",
   "slackUrls.ts",

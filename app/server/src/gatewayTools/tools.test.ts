@@ -26,6 +26,10 @@ import {
   confluenceMutatePageTool,
 } from "./confluenceMutatePage.ts";
 import { confluenceSearch } from "./confluenceSearch.ts";
+import {
+  SLACK_FILE_READ_DESCRIPTION,
+  slackFileReadParamsSchema,
+} from "../slackFileRead.ts";
 import { JIRA_LOOKUP_DESCRIPTION, lookupParamsSchema } from "../jiraLookup.ts";
 import {
   JIRA_SEARCH_ISSUES_DESCRIPTION,
@@ -100,6 +104,7 @@ test("the edge's tools offer the host's listing", () => {
       "slack_conversation_read",
       "slack_thread_read",
       "slack_unread",
+      "slack_file_read",
       "github_list_repositories",
       "github_search_repositories",
       "github_search_code",
@@ -136,6 +141,28 @@ test("the edge's tools offer the host's listing", () => {
   assert.equal(jira.effect, "read");
   assert.equal(jira.actionKey, "jira:read");
   assert.equal(jira.inputSchema.additionalProperties, false);
+  // Task-1614 (D1): the Slack file read is a client-link file tool with the
+  // local definition, and absent from /mcp's listing.
+  assert.deepEqual(
+    listed.find((tool) => tool.name === "slack_file_read"),
+    {
+      name: "slack_file_read",
+      description: SLACK_FILE_READ_DESCRIPTION,
+      inputSchema: slackFileReadParamsSchema,
+      effect: "read",
+      actionKey: "slack:read",
+      file: {
+        limitParam: "maxDownloadBytes",
+        defaultBytes: 10_485_760,
+        maxBytes: 20_971_520,
+      },
+    },
+  );
+  const host = createEdgeTools({ log: () => {} }).host;
+  assert.ok(host.mcpList(() => true).length > 0);
+  assert.ok(
+    !host.mcpList(() => true).some((tool) => tool.name === "slack_file_read"),
+  );
 });
 
 test("search and lookup share the local tools' schema and description objects", () => {

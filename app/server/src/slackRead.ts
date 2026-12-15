@@ -2,7 +2,8 @@
  * What Slack's read tools share (Task-1454): `slack_search`,
  * `slack_conversation_read`, `slack_thread_read` and `slack_unread` run here
  * for Pandeck's local tools (`tools/slack/slackTools.ts`) and the gateway edge
- * alike. This module imports only `node:`, `slackUrls.ts`,
+ * alike; `slack_file_read` runs in `slackFileRead.ts` on its helpers.
+ * This module imports only `node:`, `slackUrls.ts`,
  * `slackMetadataCache.ts` and `@assistant/shared/zonedTime`, never server
  * state: the caller hands in the config and the call's signal.
  *
@@ -46,7 +47,7 @@ export interface SlackReadDeps {
   cache?: SlackReadCache | undefined;
 }
 
-/** The methods the core calls, `files.info` for the local file read. */
+/** The methods the core calls, `files.info` for the file read (`slackFileRead.ts`). */
 export type SlackMethod =
   | "search.messages"
   | "conversations.history"
@@ -69,6 +70,8 @@ export type SlackReadRefusalCode =
   | "person_deleted"
   | "person_not_found"
   | "ts_invalid"
+  | "file_id_invalid"
+  | "message_ts_invalid"
   | "date_invalid"
   | "time_invalid";
 
@@ -891,7 +894,7 @@ function forDetail(
 }
 
 /** The `Retry-After` header as 1-3600 whole seconds, else `undefined`. */
-function retryAfterSeconds(header: string | null): number | undefined {
+export function retryAfterSeconds(header: string | null): number | undefined {
   if (header === null || !/^\d{1,4}$/.test(header)) return undefined;
   const seconds = Number(header);
   return seconds >= 1 && seconds <= 3600 ? seconds : undefined;
@@ -1483,11 +1486,16 @@ async function readNearby(
     raw.map((message) => normalizeMessage(message, config, { channelId }, ctx)),
   );
 }
-export function requireSlackTs(value: string, field: string) {
+/** `value` trimmed, else a refusal of `code` (`ts_invalid` by default). */
+export function requireSlackTs(
+  value: string,
+  field: string,
+  code: SlackReadRefusalCode = "ts_invalid",
+) {
   const clean = value?.trim();
   if (!SLACK_TS_RE.test(clean))
     throw new SlackReadRefusal(
-      "ts_invalid",
+      code,
       `${field} must be a Slack timestamp such as 1717426730.123456.`,
     );
   return clean;
@@ -1555,6 +1563,10 @@ export function publicFile(id: string, file: SlackFile) {
     isExternal: file.is_external,
     externalType: file.external_type,
   });
+}
+/** Whether `value` is a permalink `publicFile` would keep exactly as is. */
+export function isSafePublicLink(value: string): boolean {
+  return safePublicLink(value) === value;
 }
 function safePublicLink(value?: string) {
   if (!value) return undefined;

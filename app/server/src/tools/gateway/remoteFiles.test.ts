@@ -31,6 +31,12 @@ import {
 } from "../../googleDriveDownload.ts";
 import { updateGoogleSettings } from "../../googleSettings.ts";
 import { listSessionArtifacts } from "../../mcp/toolGroups/packRuntime.ts";
+import {
+  SLACK_FILE_READ_DESCRIPTION,
+  SLACK_FILE_READ_LABEL,
+  slackFileReadParamsSchema,
+} from "../../slackFileRead.ts";
+import { updateSlackSettings } from "../../slackSettings.ts";
 import { FILE_ADAPTERS, effectiveFileBytes } from "./remoteFiles.ts";
 import {
   DISABLED,
@@ -738,5 +744,372 @@ test("Google: the file text is checked exactly; each refusal stages nothing", as
     );
     assert.deepEqual(listSessionArtifacts(sessionId), [], label);
     assert.deepEqual(listSessionAttachments(sessionId), [], label);
+  }
+});
+
+// --- slack_file_read (Task-1614 V4) ------------------------------------------
+
+const SLACK_NAME = "slack_file_read";
+const SLACK_IDENTITY = {
+  provider: "slack",
+  credential: "personal_user_oauth",
+  teamId: "TEDGE01",
+  workspaceHost: "acme.slack.com",
+  source: "gateway-user-oauth",
+};
+const SLACK_TEXT_FILE = {
+  id: "F1",
+  name: "notes.txt",
+  title: "Notes",
+  mimetype: "text/plain",
+  filetype: "text",
+  size: 11,
+  permalink: "https://acme.slack.com/files/U1/F1/notes.txt",
+  mode: "hosted",
+  isExternal: false,
+  detectedMimeType: "text/plain",
+};
+/** The local tool's plain results (V0), with the edge's identity. */
+const SLACK_PLAIN: Record<string, Record<string, unknown>> = {
+  content: {
+    capability: "file_read",
+    identity: SLACK_IDENTITY,
+    file: SLACK_TEXT_FILE,
+    origin: {
+      conversation: "C1",
+      messageTs: "1717426730.000001",
+      threadTs: "1717426700.000100",
+    },
+    status: "content",
+    content: "hello world",
+    contentTruncated: false,
+    downloadedBytes: 11,
+  },
+  declaredLimit: {
+    capability: "file_read",
+    identity: SLACK_IDENTITY,
+    file: { id: "F3", name: "big.txt", mimetype: "text/plain", size: 1000 },
+    origin: {},
+    status: "download_limit_reached",
+    downloadedBytes: 0,
+  },
+  streamLimit: {
+    capability: "file_read",
+    identity: SLACK_IDENTITY,
+    file: {
+      id: "F4",
+      name: "stream.txt",
+      mimetype: "text/plain",
+      detectedMimeType: "text/plain",
+    },
+    origin: {},
+    status: "download_limit_reached",
+    content: "abcde",
+    contentTruncated: true,
+    downloadedBytes: 5,
+  },
+  deleted: {
+    capability: "file_read",
+    identity: SLACK_IDENTITY,
+    file: { id: "F7", name: "gone.txt", mode: "tombstone" },
+    origin: {},
+    status: "deleted",
+  },
+  external: {
+    capability: "file_read",
+    identity: SLACK_IDENTITY,
+    file: {
+      id: "F8",
+      title: "Design doc",
+      mimetype: "application/vnd.google-apps.document",
+      permalink: "https://acme.slack.com/files/U1/F8/design_doc",
+      mode: "external",
+      isExternal: true,
+      externalType: "gdrive",
+    },
+    origin: {},
+    status: "external_metadata_only",
+  },
+  unavailable: {
+    capability: "file_read",
+    identity: SLACK_IDENTITY,
+    file: { id: "F9", name: "nolink.txt", mimetype: "text/plain" },
+    origin: {},
+    status: "download_unavailable",
+  },
+  ...Object.fromEntries(
+    [
+      "inaccessible_or_deleted",
+      "files_read_scope_missing",
+      "permission_restricted",
+    ].map((status) => [
+      status,
+      {
+        capability: "file_read",
+        identity: SLACK_IDENTITY,
+        file: { id: "F10" },
+        origin: { messageTs: "1717426730.000001" },
+        status,
+      },
+    ]),
+  ),
+};
+const SLACK_FILE_FIELDS = {
+  capability: "file_read",
+  identity: SLACK_IDENTITY,
+  file: {
+    id: "F6",
+    name: "doc.pdf",
+    title: "Doc",
+    mimetype: "application/pdf",
+    filetype: "pdf",
+    size: 5,
+    detectedMimeType: "application/pdf",
+  },
+  origin: { conversation: "C1" },
+  status: "downloaded_file",
+};
+
+const slackListed = () => ({
+  name: SLACK_NAME,
+  description: "ignored",
+  inputSchema: { type: "object" },
+  effect: "read",
+  actionKey: "slack:read",
+  file: {
+    limitParam: "maxDownloadBytes",
+    defaultBytes: 10 * MiB,
+    maxBytes: 20 * MiB,
+  },
+});
+
+const slackFileAnswer = (
+  text: unknown = SLACK_FILE_FIELDS,
+): RemoteFileAnswer => ({
+  kind: "file",
+  text: typeof text === "string" ? text : JSON.stringify(text),
+  file: {
+    name: "doc.pdf",
+    mimeType: "application/pdf",
+    size: 5,
+    sha256: "0".repeat(64),
+  },
+  bytes: new TextEncoder().encode("%PDF-"),
+});
+
+/** Runs the Slack tool on one answer in a fresh session. */
+async function slackRun(answer: RemoteFileAnswer, args: object = {}) {
+  applyListing(acceptRemoteTools([listed(), slackListed()]));
+  updateSlackSettings({ enabled: true });
+  try {
+    respond = (use) => Promise.resolve(use(answer));
+    const found = remoteToolsFor("slack").find((t) => t.name === SLACK_NAME);
+    assert.ok(found, "gateway-slack lists the file read");
+    const sessionId = `t1614-files-${sessions++}`;
+    const attempt = found.execute({ fileId: "F6", ...args }, {
+      session: { sessionId },
+    } as never);
+    return {
+      result: await attempt.then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      ),
+      staged: listSessionAttachments(sessionId),
+    };
+  } finally {
+    updateSlackSettings({ enabled: false });
+  }
+}
+
+const textOf = (result: { content: { type: string; text?: string }[] }) =>
+  result.content[0]?.type === "text" ? result.content[0].text : "";
+
+test("Slack: the local definition, and every local plain status passes verbatim", async () => {
+  applyListing(acceptRemoteTools([listed(), slackListed()]));
+  updateSlackSettings({ enabled: true });
+  try {
+    const found = remoteToolsFor("slack").find((t) => t.name === SLACK_NAME);
+    assert.ok(found);
+    assert.equal(found.label, SLACK_FILE_READ_LABEL);
+    assert.equal(found.description, SLACK_FILE_READ_DESCRIPTION);
+    assert.equal(found.parameters, slackFileReadParamsSchema);
+  } finally {
+    updateSlackSettings({ enabled: false });
+  }
+  const { validatePlainText } = FILE_ADAPTERS[SLACK_NAME].adapter;
+  for (const [label, value] of Object.entries(SLACK_PLAIN)) {
+    assert.deepEqual(validatePlainText(JSON.stringify(value)), value, label);
+    const { result, staged } = await slackRun({
+      kind: "plain",
+      text: JSON.stringify(value),
+    });
+    assert.ok(result.ok, label);
+    // The local tool's rendering of the same payload.
+    assert.equal(textOf(result.value), JSON.stringify(value, null, 2), label);
+    assert.deepEqual(result.value.details, value, label);
+    assert.deepEqual(staged, [], label);
+  }
+});
+
+test("Slack: a plain answer outside the local shapes is refused and stages nothing", async () => {
+  const { validatePlainText } = FILE_ADAPTERS[SLACK_NAME].adapter;
+  const content = SLACK_PLAIN.content!;
+  const refused = SLACK_PLAIN.inaccessible_or_deleted!;
+  const withFile = (file: Record<string, unknown>) => ({
+    ...content,
+    file: { ...SLACK_TEXT_FILE, ...file },
+  });
+  const { contentTruncated: _ct, ...noTruncated } = content;
+  const { downloadedBytes: _db, ...noDownloaded } = content;
+  const cases: Array<[string, unknown]> = [
+    ["not JSON", "{"],
+    ["an array", [content]],
+    ["an extra top-level key", { ...content, extra: 1 }],
+    ["an unknown status", { ...content, status: "maybe" }],
+    [
+      "file beyond {id} on an error status",
+      { ...refused, file: { id: "F10", name: "x" } },
+    ],
+    ["an error status with content", { ...refused, content: "x" }],
+    [
+      "deleted with downloadedBytes",
+      { ...SLACK_PLAIN.deleted, downloadedBytes: 0 },
+    ],
+    [
+      "an http: permalink",
+      withFile({ permalink: "http://acme.slack.com/files/F1" }),
+    ],
+    [
+      "a files.slack.com permalink",
+      withFile({ permalink: "https://files.slack.com/files-pri/T1-F1/a" }),
+    ],
+    [
+      "a permalink with credentials",
+      withFile({ permalink: "https://user:pass@acme.slack.com/files/F1" }),
+    ],
+    [
+      "a permalink with ?token=",
+      withFile({ permalink: "https://acme.slack.com/files/F1?token=x" }),
+    ],
+    [
+      "a permalink with ?X-Amz-Signature=",
+      withFile({
+        permalink: "https://acme.slack.com/files/F1?X-Amz-Signature=x",
+      }),
+    ],
+    [
+      "a permalink not in its own form",
+      withFile({ permalink: "https://ACME.slack.com/files/F1" }),
+    ],
+    ["a numeric name", withFile({ name: 7 })],
+    ["a string isExternal", withFile({ isExternal: "false" })],
+    ["a negative size", withFile({ size: -1 })],
+    ["a fractional size", withFile({ size: 1.5 })],
+    [
+      "an unknown file key",
+      withFile({ url_private: "https://files.slack.com/x" }),
+    ],
+    ["a bad file id", withFile({ id: "x1" })],
+    ["no file id", { ...content, file: { name: "a.txt" } }],
+    ["an unknown origin key", { ...content, origin: { channel: "C1" } }],
+    ["a numeric origin", { ...content, origin: { messageTs: 1 } }],
+    [
+      "another provider",
+      { ...content, identity: { ...SLACK_IDENTITY, provider: "x" } },
+    ],
+    [
+      "an identity extra key",
+      { ...content, identity: { ...SLACK_IDENTITY, token: "x" } },
+    ],
+    ["another capability", { ...content, capability: "file_write" }],
+    ["a non-integer downloadedBytes", { ...content, downloadedBytes: 1.5 }],
+    ["content without contentTruncated", noTruncated],
+    ["content without downloadedBytes", noDownloaded],
+    [
+      "a limit with content but no contentTruncated",
+      (({ contentTruncated: _x, ...rest }) => rest)(SLACK_PLAIN.streamLimit!),
+    ],
+    ["a numeric content", { ...content, content: 7 }],
+    [
+      "saved_attachment as plain",
+      { ...SLACK_FILE_FIELDS, status: "saved_attachment" },
+    ],
+    ["downloaded_file as plain", SLACK_FILE_FIELDS],
+  ];
+  for (const [label, value] of cases) {
+    const text = typeof value === "string" ? value : JSON.stringify(value);
+    assert.equal(validatePlainText(text), undefined, label);
+  }
+  const { result, staged } = await slackRun({
+    kind: "plain",
+    text: JSON.stringify({ ...content, extra: 1 }),
+  });
+  assert.ok(!result.ok);
+  assert.equal((result.error as Error).message, UNEXPECTED_FILE_ANSWER);
+  assert.deepEqual(staged, []);
+});
+
+test("Slack: a file answer is staged once as a slack attachment in the local saved_attachment shape", async () => {
+  const { result, staged } = await slackRun(slackFileAnswer(), {
+    maxDownloadBytes: 31_457_280,
+  });
+  assert.ok(result.ok);
+  // E: the call's 30 MiB clamped to the 20 MiB cap.
+  assert.equal(seen.at(-1)?.maxBytes, 20 * MiB);
+  assert.equal(staged.length, 1);
+  const [record] = staged;
+  assert.equal(record!.source, "slack");
+  assert.equal(record!.name, "doc.pdf");
+  assert.equal(record!.mimeType, "application/pdf");
+  assert.equal(record!.size, 5);
+  assert.equal(readFileSync(record!.path, "utf8"), "%PDF-");
+  const { status: _status, ...shared } = SLACK_FILE_FIELDS;
+  const expected = {
+    ...shared,
+    status: "saved_attachment",
+    attachment: {
+      id: record!.id,
+      name: "doc.pdf",
+      mimeType: "application/pdf",
+      size: 5,
+    },
+    downloadedBytes: 5,
+  };
+  assert.equal(textOf(result.value), JSON.stringify(expected, null, 2));
+  // E: no limit argument is the listing's default.
+  await slackRun(slackFileAnswer());
+  assert.equal(seen.at(-1)?.maxBytes, 10 * MiB);
+});
+
+test("Slack: the file text is checked exactly; each refusal stages nothing", async () => {
+  const { validateFileText } = FILE_ADAPTERS[SLACK_NAME].adapter;
+  const { status: _status, ...shared } = SLACK_FILE_FIELDS;
+  assert.deepEqual(validateFileText(JSON.stringify(SLACK_FILE_FIELDS)), shared);
+  const { detectedMimeType: _d, ...noDetected } = SLACK_FILE_FIELDS.file;
+  const refused: Array<[string, unknown]> = [
+    ["not JSON", "{"],
+    ["another status", { ...SLACK_FILE_FIELDS, status: "saved_attachment" }],
+    ["a plain status", { ...SLACK_FILE_FIELDS, status: "content" }],
+    ["an extra key", { ...SLACK_FILE_FIELDS, downloadedBytes: 5 }],
+    ["no detectedMimeType", { ...SLACK_FILE_FIELDS, file: noDetected }],
+    [
+      "an unsafe permalink",
+      {
+        ...SLACK_FILE_FIELDS,
+        file: { ...SLACK_FILE_FIELDS.file, permalink: "http://x.example/a" },
+      },
+    ],
+  ];
+  for (const [label, value] of refused) {
+    const text = typeof value === "string" ? value : JSON.stringify(value);
+    assert.equal(validateFileText(text), undefined, label);
+    const { result, staged } = await slackRun(slackFileAnswer(text));
+    assert.ok(!result.ok, label);
+    assert.equal(
+      (result.error as Error).message,
+      UNEXPECTED_FILE_ANSWER,
+      label,
+    );
+    assert.deepEqual(staged, [], label);
   }
 });

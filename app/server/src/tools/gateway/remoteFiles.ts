@@ -80,6 +80,12 @@ import {
   type SessionAttachmentSource,
 } from "../../sessionAttachments.ts";
 import {
+  SLACK_FILE_READ_DESCRIPTION,
+  SLACK_FILE_READ_LABEL,
+  slackFileReadParamsSchema,
+} from "../../slackFileRead.ts";
+import { isSafePublicLink } from "../../slackRead.ts";
+import {
   DISABLED,
   FILE_BUSY_HERE,
   FILE_CORRUPTED,
@@ -339,6 +345,148 @@ async function stageDriveFile(
   };
 }
 
+/** The edge's `slack_file_read` fields both answers share (Task-1614 §6). */
+interface SlackFileFields {
+  capability: "file_read";
+  identity: Record<string, unknown>;
+  file: Record<string, unknown>;
+  origin: Record<string, unknown>;
+}
+
+const SLACK_FILE_ID_RE = /^F[A-Z0-9]+$/i;
+const SLACK_IDENTITY_KEYS = [
+  "provider",
+  "credential",
+  "teamId",
+  "workspaceHost",
+  "source",
+] as const;
+const SLACK_ORIGIN_KEYS: ReadonlySet<string> = new Set([
+  "conversation",
+  "messageTs",
+  "threadTs",
+]);
+/** `file`'s string fields; `id`, `size`, `isExternal`, `permalink` apart. */
+const SLACK_FILE_STRINGS: ReadonlySet<string> = new Set([
+  "name",
+  "title",
+  "mimetype",
+  "filetype",
+  "mode",
+  "externalType",
+  "detectedMimeType",
+]);
+const SLACK_ANSWER_KEYS = [
+  "capability",
+  "identity",
+  "file",
+  "origin",
+  "status",
+] as const;
+/** The statuses whose `file` is exactly `{id}`: `files.info` refused. */
+const SLACK_REFUSED_STATUSES: ReadonlySet<unknown> = new Set([
+  "inaccessible_or_deleted",
+  "files_read_scope_missing",
+  "permission_restricted",
+]);
+/** The metadata-only statuses: nothing beyond the shared keys. */
+const SLACK_METADATA_STATUSES: ReadonlySet<unknown> = new Set([
+  "deleted",
+  "external_metadata_only",
+  "download_unavailable",
+]);
+
+/** One `file` field's value, by its key; false for an unknown key. */
+function slackFileField(key: string, value: unknown): boolean {
+  if (key === "id")
+    return typeof value === "string" && SLACK_FILE_ID_RE.test(value);
+  if (key === "size") return safeCount(value);
+  if (key === "isExternal") return typeof value === "boolean";
+  if (key === "permalink")
+    return typeof value === "string" && isSafePublicLink(value);
+  return SLACK_FILE_STRINGS.has(key) && typeof value === "string";
+}
+
+/**
+ * The shared fields of a parsed Slack answer: the capability, the exact
+ * identity, an origin of known string keys, and a `file` of known, typed
+ * fields with its id. Undefined to refuse.
+ */
+function slackSharedFields(
+  value: Record<string, unknown>,
+): SlackFileFields | undefined {
+  const { capability, identity, file, origin } = value;
+  if (
+    capability !== "file_read" ||
+    !isRecord(identity) ||
+    !hasExactly(identity, SLACK_IDENTITY_KEYS) ||
+    identity.provider !== "slack" ||
+    identity.credential !== "personal_user_oauth" ||
+    typeof identity.teamId !== "string" ||
+    typeof identity.workspaceHost !== "string" ||
+    typeof identity.source !== "string" ||
+    !isRecord(origin) ||
+    !Object.entries(origin).every(
+      ([key, item]) => SLACK_ORIGIN_KEYS.has(key) && typeof item === "string",
+    ) ||
+    !isRecord(file) ||
+    !Object.hasOwn(file, "id") ||
+    !Object.entries(file).every(([key, item]) => slackFileField(key, item))
+  )
+    return undefined;
+  return { capability, identity, file, origin };
+}
+
+/**
+ * The edge's plain `slack_file_read` answer, which is the local tool's
+ * result: one of the local statuses with exactly its keys. Returned as
+ * parsed, so the agent sees the local tool's text.
+ */
+function slackPlainResult(text: string): unknown {
+  const value = parsed(text);
+  if (!isRecord(value) || !slackSharedFields(value)) return undefined;
+  const { status, file } = value;
+  const keys = (...extra: string[]) =>
+    hasExactly(value, [...SLACK_ANSWER_KEYS, ...extra]);
+  if (SLACK_REFUSED_STATUSES.has(status))
+    return keys() && hasExactly(file as Record<string, unknown>, ["id"])
+      ? value
+      : undefined;
+  if (SLACK_METADATA_STATUSES.has(status)) return keys() ? value : undefined;
+  const inline =
+    typeof value.content === "string" &&
+    typeof value.contentTruncated === "boolean" &&
+    safeCount(value.downloadedBytes);
+  if (status === "content")
+    return keys("content", "contentTruncated", "downloadedBytes") && inline
+      ? value
+      : undefined;
+  if (status === "download_limit_reached")
+    return (keys("downloadedBytes") && safeCount(value.downloadedBytes)) ||
+      (keys("content", "contentTruncated", "downloadedBytes") && inline)
+      ? value
+      : undefined;
+  return undefined;
+}
+
+/**
+ * The edge's `slack_file_read` file text, exactly: the shared fields and
+ * `status: "downloaded_file"`, with the file's detected MIME type.
+ */
+function slackFileFields(text: string): SlackFileFields | undefined {
+  const value = parsed(text);
+  if (
+    !isRecord(value) ||
+    !hasExactly(value, SLACK_ANSWER_KEYS) ||
+    value.status !== "downloaded_file"
+  )
+    return undefined;
+  const fields = slackSharedFields(value);
+  return fields && Object.hasOwn(fields.file, "detectedMimeType")
+    ? fields
+    : undefined;
+}
+
 /** What the local tool around each adapter shows the agent. */
 interface FileToolDefinition {
   label: string;
@@ -357,6 +505,7 @@ interface FileFieldsByName {
   confluence_download_attachment: ConfluenceFileFields;
   github_download_file: GithubDownloadJson;
   google_drive_download: DriveFileFields;
+  slack_file_read: SlackFileFields;
 }
 
 /** The trusted adapters, by the tool names FILE_TOOLS admits; read only here and by tests. */
@@ -409,6 +558,28 @@ export const FILE_ADAPTERS = {
       stage: stageDriveFile,
       // The local tool has no success without a file.
       validatePlainText: () => undefined,
+    },
+  },
+  // The local definition: text-like files answer plain, binaries a file.
+  slack_file_read: {
+    label: SLACK_FILE_READ_LABEL,
+    description: SLACK_FILE_READ_DESCRIPTION,
+    parameters: slackFileReadParamsSchema,
+    adapter: {
+      source: "slack",
+      validateFileText: slackFileFields,
+      buildFileResult: (fields, staged) => ({
+        ...fields,
+        status: "saved_attachment",
+        attachment: {
+          id: staged.id,
+          name: staged.name,
+          mimeType: staged.mimeType,
+          size: staged.size,
+        },
+        downloadedBytes: staged.size,
+      }),
+      validatePlainText: slackPlainResult,
     },
   },
 } satisfies {

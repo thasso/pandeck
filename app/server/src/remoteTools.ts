@@ -135,6 +135,8 @@ const CONFLUENCE_FILE_MAX_BYTES = 100 * 1024 * 1024;
 const GITHUB_FILE_MAX_BYTES = 100 * 1024 * 1024;
 /** The gateway's Drive download cap, 100 MiB (Task-1576 D-CAP). */
 const GOOGLE_DRIVE_FILE_MAX_BYTES = 100 * 1024 * 1024;
+/** The local `slack_file_read`'s cap, 20 MiB (Task-1614). */
+const SLACK_FILE_MAX_BYTES = 20 * 1024 * 1024;
 
 /**
  * The gateway file tools Pandeck offers (Task-1441 P7a, AC7 and H3), by tool
@@ -166,6 +168,12 @@ const FILE_TOOLS = {
     actionKey: "google:drive_download",
     limitParam: "maxDownloadBytes",
     hardMaxBytes: GOOGLE_DRIVE_FILE_MAX_BYTES,
+  },
+  slack_file_read: {
+    product: "slack",
+    actionKey: "slack:read",
+    limitParam: "maxDownloadBytes",
+    hardMaxBytes: SLACK_FILE_MAX_BYTES,
   },
 } as const satisfies Record<
   string,

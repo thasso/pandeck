@@ -1,7 +1,8 @@
 /**
  * What the edge's Slack reads (`slack_search`, `slack_conversation_read`,
  * `slack_thread_read`, `slack_unread`, Task-1454) share: the core's config
- * from the vault's access view, and the core's failures as fixed texts.
+ * from the vault's access view, and the core's failures as fixed texts,
+ * which `slack_file_read` (`slackFileRead.ts`, Task-1614) shares too.
  *
  * Metadata is cached per `teamId:userId` from the view, never from input, so
  * one user's lists never answer another's call. The timezone is the calling
@@ -36,6 +37,9 @@ const REFUSAL_TEXT: Record<SlackReadRefusalCode, string> = {
   person_deleted: "That name matches only deactivated Slack users.",
   person_not_found: "No Slack user matches that name.",
   ts_invalid: "threadTs must be a Slack timestamp such as 1717426730.123456.",
+  file_id_invalid: "fileId must be a Slack file id such as F123.",
+  message_ts_invalid:
+    "messageTs must be a Slack timestamp such as 1717426730.123456.",
   date_invalid: "date must be YYYY-MM-DD.",
   time_invalid:
     "oldest and latest must be a Slack timestamp, epoch seconds or RFC3339.",

@@ -2717,20 +2717,35 @@ path above.
   `download`, directory `google-drive`), not a session attachment. The answer is
   the local single-file result in its key order, with `file` normalized in the
   user's time zone (`FileAdapter.stage`). A plain success is refused: no local
-  tool has one. Every refusal stages nothing. The edge's `tool_error` texts (not
-  found, too large, busy and the rest) reach the agent; Pandeck's own texts are
-  "The gateway sent a file this server can't accept; nothing was saved." for a
-  file it can't take, including a stream on any other call's answer, "The file
-  arrived damaged; nothing was saved. Try again." for a digest mismatch, and "A
-  gateway download is already running; try again when it finishes." One file
-  call runs per Pandeck process. Its slot is held until the request retires: the
-  answer arrived and was staged or refused, or the connection ended. A local
-  timeout or cancel answers the agent at once but keeps the slot, and a late
-  answer is dropped unread. If a request has not retired 300 s after it was
-  sent, the link logs `tools.call: a file answer did not retire` and ends its
-  connection; the redial starts a new one. The link's connection takes a message
-  of at most 102 MiB, 106 MiB buffered across partial messages; a bigger answer
-  ends it.
+  tool has one. `slack_file_read` (Task-1614), listed with
+  `actionKey: "slack:read"` and
+  `file: {limitParam: "maxDownloadBytes", defaultBytes, maxBytes}` (10 MiB
+  default, cap 20 MiB, `SLACK_FILE_MAX_BYTES`), joins `gateway-slack` under the
+  local tool's label, description and schema (`slackFileRead.ts`, class `none`,
+  so Plan keeps it). Both its answers are checked exactly against the local
+  shapes: `capability: "file_read"`; `identity` exactly the local five keys;
+  `origin` only `conversation`, `messageTs` and `threadTs` strings; `file` only
+  the local projection's keys, `id` an `F` id, `size` a safe non-negative
+  integer, `isExternal` a boolean and `permalink` one `isSafePublicLink`
+  accepts. A plain answer takes a local status with exactly that status's keys
+  (`file` exactly `{id}` on `inaccessible_or_deleted`,
+  `files_read_scope_missing` and `permission_restricted`) and is answered as
+  sent. A file answer takes `status: "downloaded_file"` with `detectedMimeType`
+  and nothing else; it is staged as a session attachment under source `slack`
+  and answered as the local `saved_attachment` result. Every refusal stages
+  nothing. The edge's `tool_error` texts (not found, too large, busy and the
+  rest) reach the agent; Pandeck's own texts are "The gateway sent a file this
+  server can't accept; nothing was saved." for a file it can't take, including a
+  stream on any other call's answer, "The file arrived damaged; nothing was
+  saved. Try again." for a digest mismatch, and "A gateway download is already
+  running; try again when it finishes." One file call runs per Pandeck process.
+  Its slot is held until the request retires: the answer arrived and was staged
+  or refused, or the connection ended. A local timeout or cancel answers the
+  agent at once but keeps the slot, and a late answer is dropped unread. If a
+  request has not retired 300 s after it was sent, the link logs
+  `tools.call: a file answer did not retire` and ends its connection; the redial
+  starts a new one. The link's connection takes a message of at most 102 MiB,
+  106 MiB buffered across partial messages; a bigger answer ends it.
 - **Operator actions for file calls.** No action releases bytes still owned or
   calls for repeated retries.
   - The edge logs `file call not settled after abort: <tool> client <id>`: its
@@ -2790,8 +2805,10 @@ path above.
   `credentialStore: "gateway"` and `credentialsAvailable` from the gateway's
   last Atlassian status (stored, not verified); its connection test makes no
   call and points to Settings → Jira, which tests the shared Atlassian
-  connection. `slack_file_read` is not offered in client mode until the edge
-  runs it with its own adapter. Settings → Slack shows no gateway Slack
+  connection. `slack_file_read` runs on the gateway as a gateway file tool
+  ("Gateway file tools"), on the client link only, one file at a time, and its
+  inline content is cut to the 60,000-character answer budget (D2, "Slack file
+  read" under "Tools on the edge"). Settings → Slack shows no gateway Slack
   connection status (Task-1464); a Slack tool called without a Slack connection
   on the gateway answers the edge's fixed text, which says to connect it on the
   gateway's page. Settings → Google Workspace shows no gateway Google connection
@@ -3431,14 +3448,14 @@ The edge runs integration tools for its clients' users (Task-1397, M22): a tool
 host and a standalone MCP endpoint, three Jira read tools: `jira_get_issue`,
 plus `jira_search_issues` and `jira_lookup` (Task-1439), three Confluence read
 tools: `confluence_search`, `confluence_get_page` and `confluence_lookup`
-(Task-1439), three file tools, `confluence_download_attachment` (Task-1441),
-`github_download_file` (Task-1566) and `google_drive_download` (Task-1576,
-below), four Slack read tools: `slack_search`, `slack_conversation_read`,
-`slack_thread_read` and `slack_unread` (Task-1454), eleven GitHub read tools
-(Task-1449, below), `github_list_notifications` on the user's personal access
-token and the `/mcp`-only `github_get_ref_checks` snapshot (Task-1551 B1,
-below), five Google read tools (Task-1574, below), and three write tools:
-`jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
+(Task-1439), four file tools, `confluence_download_attachment` (Task-1441),
+`github_download_file` (Task-1566), `google_drive_download` (Task-1576, below)
+and `slack_file_read` (Task-1614, below), four Slack read tools: `slack_search`,
+`slack_conversation_read`, `slack_thread_read` and `slack_unread` (Task-1454),
+eleven GitHub read tools (Task-1449, below), `github_list_notifications` on the
+user's personal access token and the `/mcp`-only `github_get_ref_checks`
+snapshot (Task-1551 B1, below), five Google read tools (Task-1574, below), and
+three write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
 `google_gmail_archive` (Task-1576, below).
 
 - **Host** (`gatewayTools/`, loaded only by the edge's composition
@@ -3713,6 +3730,31 @@ below), five Google read tools (Task-1574, below), and three write tools:
   otherwise "Slack refused `<method>`.", "Slack answered HTTP `<status>`." or
   "Slack's answer could not be read." As for Jira (D5), a result over 60,000
   characters answers `result_too_large`.
+- **Slack file read** (Task-1614, `gatewayTools/slackFileRead.ts`).
+  `slack_file_read` runs the local tool's core (`slackFileRead.ts`, which
+  `tools/slack/slackTools.ts` wraps) with the same schema and description,
+  action key `slack:read`, the Slack access view as for the reads, and source
+  `gateway-user-oauth`. It is a file tool on the client link only: no
+  `file.mcp`, so `/mcp` neither lists nor runs it and its exposure row has no
+  `/mcp` switch. The credential is read before any Slack request; the token goes
+  to `files.info` and, as `Authorization: Bearer`, to Slack's file hosts only,
+  across at most three redirects on those hosts, with a 15 s download timeout.
+  Text-like files and metadata answer the local plain results; a binary answers
+  a file (`status: "downloaded_file"`). An inline answer whose compact JSON is
+  over 60,000 characters keeps the longest prefix of `content` that fits, cut on
+  a code point and ended with "…", with `contentTruncated: true` (D2, a
+  client-mode exception to the local result); with no `content`, or when even an
+  empty one does not fit, the host answers `result_too_large`. Just before
+  answering, the edge refuses with "The gateway withheld this Slack file: its
+  content contains the gateway's own Slack credential." when the view's token T
+  or its JSON-escaped form appears in any key or string of the answer, its
+  serialized output, the file's name or MIME type, or the assembled file bytes
+  (D3): nothing is answered or staged and nothing is redacted. Limit: this finds
+  only complete T or E(T); partial, transformed or derived encodings (base64,
+  percent-encoding, doubly escaped forms in bytes, a prefix cut at the
+  truncation boundary) are not detected (Task-1644). Failures are the local
+  texts or fixed texts built from an error class and integer fields, never a
+  Slack code, body, header, URL or input.
 - **GitHub reads** (Task-1449). `github_list_repositories`,
   `github_search_repositories`, `github_search_code`, `github_get_content`,
   `github_search_issues`, `github_get_issue`, `github_get_pull_request`,
@@ -4513,17 +4555,18 @@ below), five Google read tools (Task-1574, below), and three write tools:
   descriptor declares `file: {limitParam, defaultBytes, maxBytes}`, which
   `tools.list` carries: `confluence_download_attachment` (`maxBytes`, 50 MiB
   default, 100 MiB cap, a 150 s deadline), `github_download_file` (`maxBytes`,
-  25 MiB default, 100 MiB cap, a 150 s deadline) and `google_drive_download`
-  (`maxDownloadBytes`, 50 MiB default, 100 MiB cap, a 150 s deadline). Its
-  `tools.call` answers one of three shapes: a file,
-  `{ok: true, text, file: {name, mimeType, size, sha256}}` with exactly one byte
-  stream `file` (`size` its length, `sha256` its lowercase hex digest); a plain
-  success, `{ok: true, text}` with no stream; or a failure. A client reads a
-  file only with `decodeFileAnswer`, chosen by the tool it called and never by
-  the reply, and refuses any stream on another call's answer. A file tool runs
-  on `/mcp` only with `file.mcp` ("`/mcp` file results" below), under its `/mcp`
-  limits; one without it is left out of the `/mcp` listing and a call answers
-  "No such tool." before any vault read. The host's file path, in order:
+  25 MiB default, 100 MiB cap, a 150 s deadline), `google_drive_download`
+  (`maxDownloadBytes`, 50 MiB default, 100 MiB cap, a 150 s deadline) and
+  `slack_file_read` (`maxDownloadBytes`, 10 MiB default, 20 MiB cap, a 150 s
+  deadline, client link only). Its `tools.call` answers one of three shapes: a
+  file, `{ok: true, text, file: {name, mimeType, size, sha256}}` with exactly
+  one byte stream `file` (`size` its length, `sha256` its lowercase hex digest);
+  a plain success, `{ok: true, text}` with no stream; or a failure. A client
+  reads a file only with `decodeFileAnswer`, chosen by the tool it called and
+  never by the reply, and refuses any stream on another call's answer. A file
+  tool runs on `/mcp` only with `file.mcp` ("`/mcp` file results" below), under
+  its `/mcp` limits; one without it is left out of the `/mcp` listing and a call
+  answers "No such tool." before any vault read. The host's file path, in order:
   - a caller that cannot report when its answer has left (no `onSettled`) is
     answered `failed` before anything else;
   - the call's E comes from the spec in effect, `file` in client mode and
