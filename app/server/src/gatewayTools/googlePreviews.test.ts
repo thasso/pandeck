@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { inflateRawSync } from "node:zlib";
 import { afterEach, test, vi } from "vitest";
 import {
   clearGmailLabelCaches,
@@ -116,7 +117,7 @@ async function preview(args: object = {}) {
   assert.ok(answer.ok, JSON.stringify(answer));
   return JSON.parse(answer.text);
 }
-test("F001 expanded DOCX caps use the exact gateway skip outcome, local parsing unchanged", async () => {
+test("F001 expanded DOCX caps use each mode's exact skip outcome", async () => {
   const docx = docxFixture([
     { name: "word/document.xml", text: "<w:p>Small benign document</w:p>" },
   ]);
@@ -152,6 +153,23 @@ test("F001 expanded DOCX caps use the exact gateway skip outcome, local parsing 
   );
   assert.ok(local.messages[0]?.text.includes("Small benign document"));
   assert.equal(local.truncated, false);
+  const capped = await readGmailThreadPreview(
+    {
+      ...context,
+      policy: {
+        ...LOCAL_POLICY,
+        attachmentExtraction: policy.attachmentExtraction,
+      },
+    },
+    "t1",
+    1000,
+  );
+  assert.equal(
+    capped.messages[0]?.text,
+    "mail\n\n---\n\nAttachment: notes.docx (not read: too large)",
+  );
+  assert.equal(capped.messages[0]?.truncated, true);
+  assert.equal(capped.truncated, true);
   const edge = await preview();
   assert.ok(edge.messages[0].text.includes("Small benign document"));
 });
@@ -195,6 +213,10 @@ test("edge HTML message bodies use the cooperative scanner and preserve normal l
   );
   assert.equal(edge.messages[0].text, local.messages[0]?.text);
   assert.equal(edge.messages[0].text.includes("hidden"), false);
+  assert.equal(
+    local.messages[0]?.text,
+    "Opening words\nMore words\n\n---\n\nAttachment: notes.txt (text/plain)\nattachment body",
+  );
 });
 
 test.each([
@@ -262,6 +284,129 @@ test.each([
     }
   },
 );
+
+const localPreview = (maxChars = 1000) =>
+  readGmailThreadPreview(
+    {
+      accessToken: "fake",
+      timeZone: "UTC",
+      cacheKey: "fixture",
+      policy: LOCAL_POLICY,
+    },
+    "t1",
+    maxChars,
+  );
+/** One message whose only part is an HTML body: no attachment text appended. */
+function htmlBodyOnly(body: string) {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string) => {
+      const url = String(input);
+      if (url.includes("/labels")) return json({ labels: [] });
+      if (url.includes("/threads/"))
+        return json({
+          id: "t1",
+          messages: [
+            {
+              id: "m1",
+              threadId: "t1",
+              payload: {
+                mimeType: "text/html",
+                headers: [],
+                body: { data: Buffer.from(body).toString("base64url") },
+              },
+            },
+          ],
+        });
+      throw new Error("Unexpected fake request");
+    }),
+  );
+}
+const paddedHtml = () =>
+  "<p>Opening words</p>" +
+  "<span></span>".repeat(Math.ceil((400 * 1024) / 13)) +
+  "<p>Tail words</p>";
+
+test("T2 local DOCX past the central-entry cap gets the local skip note", async () => {
+  const docx = docxFixture([
+    { name: "word/document.xml", text: "<w:p>Document words</w:p>" },
+    ...Array.from({ length: 256 }, (_, i) => ({
+      name: `word/media/extra${i}.xml`,
+      text: "<x/>",
+    })),
+  ]);
+  gmail("mail", false, docx);
+  const local = await localPreview();
+  assert.equal(
+    local.messages[0]?.text,
+    "mail\n\n---\n\nAttachment: notes.docx (not read: too large)",
+  );
+  assert.equal(local.messages[0]?.truncated, true);
+  assert.equal(local.truncated, true);
+});
+
+test("T3 local HTML attachments stop at the input cap", async () => {
+  gmail("mail", false, Buffer.from(paddedHtml()), "notes.html");
+  const local = await localPreview(1000);
+  assert.ok(local.messages[0]?.text.includes("Opening words"));
+  assert.equal(local.messages[0]?.text.includes("Tail words"), false);
+  assert.equal(local.messages[0]?.truncated, true);
+  assert.equal(local.truncated, true);
+});
+
+test("T4a local HTML bodies stop at the per-part input cap", async () => {
+  gmail(paddedHtml(), false, undefined, "unused", true);
+  const local = await localPreview(1000);
+  assert.ok(local.messages[0]?.text.includes("Opening words"));
+  assert.equal(local.messages[0]?.text.includes("Tail words"), false);
+  assert.equal(local.messages[0]?.truncated, true);
+  assert.equal(local.truncated, true);
+});
+
+test("T5 a local DOCX that is not a ZIP gets the local skip note", async () => {
+  gmail("mail", false, Buffer.from("PK not a zip"));
+  const local = await localPreview();
+  assert.equal(
+    local.messages[0]?.text,
+    "mail\n\n---\n\nAttachment: notes.docx (not read: too large)",
+  );
+  assert.equal(local.messages[0]?.truncated, true);
+  assert.equal(local.truncated, true);
+});
+
+test("T6 a corrupt local DOCX deflate stream does not fail the preview", async () => {
+  const name = "word/document.xml";
+  const docx = docxFixture([{ name, text: "<w:p>Document words</w:p>" }]);
+  const start = 30 + Buffer.byteLength(name);
+  const size = docx.readUInt32LE(18);
+  // BFINAL=1 with the reserved block type 11: an invalid deflate stream.
+  docx[start] = 0x07;
+  assert.throws(() => inflateRawSync(docx.subarray(start, start + size)));
+  gmail("mail", false, docx);
+  const local = await localPreview();
+  const text = local.messages[0]?.text ?? "";
+  assert.ok(
+    text.includes("Attachment: notes.docx (not read: too large)") ||
+      text.includes("Document words"),
+    text,
+  );
+  assert.equal(local.messages[0]?.truncated, true);
+  assert.equal(local.truncated, true);
+});
+
+test("T8 local HTML bodies decode entities as text after markup", async () => {
+  htmlBodyOnly("<p>Use &lt;b&gt; for bold &amp;lt;</p>");
+  const local = await localPreview();
+  assert.equal(local.messages[0]?.text, "Use <b> for bold &lt;");
+  assert.equal(local.truncated, false);
+});
+
+test("T9 an out-of-range numeric entity stays literal and the read resolves", async () => {
+  htmlBodyOnly("<p>A &#1114112; B</p>");
+  const local = await localPreview();
+  assert.ok(local.messages[0]?.text.includes("&#1114112;"));
+  assert.equal(local.messages[0]?.text, "A &#1114112; B");
+});
 
 test("E1 Gmail preview reads readable attachment bodies", async () => {
   gmail();

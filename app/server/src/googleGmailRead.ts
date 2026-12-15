@@ -3,11 +3,10 @@
  * preview without local state. The label cache is keyed by the context's
  * `cacheKey` (one key for the local user) and bounded in keys.
  */
-import { inflateRawSync } from "node:zlib";
 import {
   AttachmentExtractionTooLarge,
-  readEdgeDocxText,
-  readEdgeHtmlText,
+  readDocxText,
+  readHtmlText,
 } from "./googleAttachmentRead.ts";
 import {
   type GoogleReadContext,
@@ -562,8 +561,8 @@ async function normalizeMessageFull(
   labelMap: Map<string, string>,
   timeZone: string,
   maxChars: number,
-  sharedBudget?: { remaining: number },
-  ctx?: GoogleReadContext,
+  sharedBudget: { remaining: number } | undefined,
+  ctx: GoogleReadContext,
 ): Promise<NormalizedGmailMessageFull> {
   const summary = normalizeMessageSummary(message, labelMap, timeZone);
   const extracted = await extractMessageText(
@@ -667,8 +666,8 @@ function availableGmailCategories(
 
 async function extractMessageText(
   payload: GmailMessagePart | undefined,
-  ctx?: GoogleReadContext,
-  maxChars = 100_000,
+  ctx: GoogleReadContext,
+  maxChars: number,
 ): Promise<{
   text: string;
   truncated: boolean;
@@ -713,34 +712,27 @@ async function extractMessageText(
   if (!plain.length) {
     const parts: string[] = [];
     let remaining = maxChars;
-    let byteBudget = ctx?.policy.attachmentExtraction?.maxTotalBytes ?? 0;
+    let byteBudget = ctx.policy.attachmentExtraction.maxTotalBytes;
     for (const raw of html) {
-      if (ctx?.policy.attachmentExtraction) {
-        if (remaining <= 0 || byteBudget <= 0) {
-          truncated = true;
-          break;
-        }
-        const buffer = Buffer.from(raw);
-        const limits = {
-          ...ctx.policy.attachmentExtraction,
-          maxTotalBytes: byteBudget,
-        };
-        const result = await readEdgeHtmlText(
-          buffer,
-          limits,
-          remaining,
-          ctx.signal,
-        );
-        parts.push(result.text);
-        remaining = Math.max(0, remaining - result.text.length - 2);
-        byteBudget -= Math.min(
-          buffer.length,
-          limits.maxEntryBytes,
-          limits.maxTotalBytes,
-        );
-        truncated ||= result.truncated;
-        if (result.truncated) break;
-      } else parts.push(stripHtml(raw));
+      if (remaining <= 0 || byteBudget <= 0) {
+        truncated = true;
+        break;
+      }
+      const buffer = Buffer.from(raw);
+      const limits = {
+        ...ctx.policy.attachmentExtraction,
+        maxTotalBytes: byteBudget,
+      };
+      const result = await readHtmlText(buffer, limits, remaining, ctx.signal);
+      parts.push(result.text);
+      remaining = Math.max(0, remaining - result.text.length - 2);
+      byteBudget -= Math.min(
+        buffer.length,
+        limits.maxEntryBytes,
+        limits.maxTotalBytes,
+      );
+      truncated ||= result.truncated;
+      if (result.truncated) break;
     }
     text = parts.join("\n\n");
   }
@@ -774,7 +766,7 @@ async function appendReadableAttachmentText(
     )
       continue;
     const skip = () => {
-      const note = `Attachment: ${attachment.filename} (not read through the gateway: too large)`;
+      const note = ctx.policy.attachmentSkipNote(attachment.filename);
       const separatorChars = blocks.length || message.text ? 7 : 0;
       const block = note.slice(
         0,
@@ -810,18 +802,14 @@ async function appendReadableAttachmentText(
       const html =
         mime === "text/html" || /\.html?$/i.test(attachment.filename);
       extracted =
-        ctx.policy.attachmentExtraction && (docx || html)
-          ? await (docx ? readEdgeDocxText : readEdgeHtmlText)(
+        docx || html
+          ? await (docx ? readDocxText : readHtmlText)(
               buffer,
               ctx.policy.attachmentExtraction,
               available,
               ctx.signal,
             )
-          : extractReadableAttachmentText(
-              buffer,
-              attachment.filename,
-              attachment.mimeType,
-            );
+          : { text: buffer.toString("utf8").trim(), truncated: false };
       if (!extracted.text && extracted.truncated) {
         skip();
         continue;
@@ -873,118 +861,6 @@ function isReadableAttachment(
     lower.endsWith(".html") ||
     lower.endsWith(".htm")
   );
-}
-
-function extractReadableAttachmentText(
-  buffer: Buffer,
-  filename: string,
-  mimeType: string | null,
-): { text: string; truncated: boolean } {
-  const lower = filename.toLowerCase();
-  const mime = (mimeType ?? "").toLowerCase();
-  if (
-    mime ===
-      "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
-    lower.endsWith(".docx")
-  ) {
-    return { text: extractDocxText(buffer), truncated: false };
-  }
-  const raw = buffer.toString("utf8");
-  if (mime === "text/html" || lower.endsWith(".html") || lower.endsWith(".htm"))
-    return { text: stripHtml(raw), truncated: false };
-  return { text: raw.trim(), truncated: false };
-}
-
-function extractDocxText(buffer: Buffer): string {
-  const parts = readZipEntries(buffer)
-    .filter((entry) =>
-      /^word\/(document|header\d*|footer\d*)\.xml$/i.test(entry.name),
-    )
-    .sort((a, b) =>
-      a.name === "word/document.xml"
-        ? -1
-        : b.name === "word/document.xml"
-          ? 1
-          : a.name.localeCompare(b.name),
-    )
-    .map((entry) => docxXmlToText(entry.data.toString("utf8")))
-    .filter(Boolean);
-  return parts.join("\n\n").trim();
-}
-
-type ZipEntry = { name: string; data: Buffer };
-
-function readZipEntries(buffer: Buffer): ZipEntry[] {
-  const eocdOffset = findEndOfCentralDirectory(buffer);
-  if (eocdOffset < 0) return [];
-  const centralDirectoryOffset = buffer.readUInt32LE(eocdOffset + 16);
-  const entries: ZipEntry[] = [];
-  let offset = centralDirectoryOffset;
-  while (
-    offset + 46 <= buffer.length &&
-    buffer.readUInt32LE(offset) === 0x02014b50
-  ) {
-    const method = buffer.readUInt16LE(offset + 10);
-    const compressedSize = buffer.readUInt32LE(offset + 20);
-    const nameLength = buffer.readUInt16LE(offset + 28);
-    const extraLength = buffer.readUInt16LE(offset + 30);
-    const commentLength = buffer.readUInt16LE(offset + 32);
-    const localHeaderOffset = buffer.readUInt32LE(offset + 42);
-    const name = buffer.toString("utf8", offset + 46, offset + 46 + nameLength);
-    const localNameLength = buffer.readUInt16LE(localHeaderOffset + 26);
-    const localExtraLength = buffer.readUInt16LE(localHeaderOffset + 28);
-    const dataStart =
-      localHeaderOffset + 30 + localNameLength + localExtraLength;
-    const compressed = buffer.subarray(dataStart, dataStart + compressedSize);
-    const data =
-      method === 0
-        ? compressed
-        : method === 8
-          ? inflateRawSync(compressed)
-          : Buffer.alloc(0);
-    if (data.length) entries.push({ name, data });
-    offset += 46 + nameLength + extraLength + commentLength;
-  }
-  return entries;
-}
-
-function findEndOfCentralDirectory(buffer: Buffer): number {
-  const min = Math.max(0, buffer.length - 66_000);
-  for (let offset = buffer.length - 22; offset >= min; offset--) {
-    if (buffer.readUInt32LE(offset) === 0x06054b50) return offset;
-  }
-  return -1;
-}
-
-function docxXmlToText(xml: string): string {
-  return decodeHtmlEntities(
-    xml
-      .replace(/<w:tab\b[^>]*\/>/gi, "\t")
-      .replace(/<w:br\b[^>]*\/>/gi, "\n")
-      .replace(/<\/w:p>/gi, "\n")
-      .replace(/<\/w:tr>/gi, "\n")
-      .replace(/<\/w:tc>/gi, "\t")
-      .replace(/<[^>]+>/g, " "),
-  )
-    .replace(/[ \t]+/g, " ")
-    .replace(/\n[ \t]+/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
-
-function stripHtml(value: string): string {
-  return decodeHtmlEntities(value)
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>/gi, "\n")
-    .replace(/<\/div>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/\r/g, "")
-    .replace(/[ \t]+/g, " ")
-    .replace(/\n[ \t]+/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
 }
 
 function decodeHtmlEntities(value: string): string {

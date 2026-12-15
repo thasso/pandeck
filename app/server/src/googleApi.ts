@@ -22,7 +22,7 @@
  * further request.
  */
 import {
-  EDGE_ATTACHMENT_LIMITS,
+  ATTACHMENT_EXTRACTION_LIMITS,
   type AttachmentExtractionLimits,
 } from "./googleAttachmentRead.ts";
 import {
@@ -62,8 +62,10 @@ interface GooglePageGuard {
  * call site asks the policy instead of deciding itself.
  */
 export interface GoogleReadPolicy {
-  /** Edge-only expanded attachment limits; absent locally. */
-  readonly attachmentExtraction?: AttachmentExtractionLimits;
+  /** DOCX/HTML extraction limits, the same bounded extractor in both modes. */
+  readonly attachmentExtraction: AttachmentExtractionLimits;
+  /** The note standing in for an attachment that is not read. */
+  attachmentSkipNote(filename: string): string;
   /** The URL a request for `pathOrUrl` goes to. */
   resolveUrl(api: GoogleApi, pathOrUrl: string): string;
   /** Extra `fetch` options (the token and Accept headers are the core's). */
@@ -119,6 +121,9 @@ const LOCAL_PAGES: GooglePageGuard = Object.freeze({
 });
 
 export const LOCAL_POLICY: GoogleReadPolicy = Object.freeze({
+  attachmentExtraction: ATTACHMENT_EXTRACTION_LIMITS,
+  attachmentSkipNote: (filename: string) =>
+    `Attachment: ${filename} (not read: too large)`,
   resolveUrl: (api: GoogleApi, pathOrUrl: string) =>
     pathOrUrl.startsWith("http")
       ? pathOrUrl
@@ -542,7 +547,9 @@ export function edgeReadPolicy(options: {
     if (bytes > EDGE_MAX_CALL_BYTES) throw new GoogleTooLargeError();
   };
   return {
-    attachmentExtraction: EDGE_ATTACHMENT_LIMITS,
+    attachmentExtraction: ATTACHMENT_EXTRACTION_LIMITS,
+    attachmentSkipNote: (filename) =>
+      `Attachment: ${filename} (not read through the gateway: too large)`,
     resolveUrl: edgeUrl,
     requestInit: Object.freeze({ redirect: "manual" as const }),
     beforeRequest(requestSignal) {

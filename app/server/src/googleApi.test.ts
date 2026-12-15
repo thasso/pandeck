@@ -50,6 +50,24 @@ test("attachment preflight preserves hard answer, call and request bounds", asyn
   assert.equal(LOCAL_POLICY.attachmentFits(10 * 1024 ** 3), true);
 });
 
+test("T7 both policies share the extraction limits and own their skip notes", () => {
+  const policy = edge();
+  assert.equal(LOCAL_POLICY.attachmentExtraction, policy.attachmentExtraction);
+  assert.deepEqual(LOCAL_POLICY.attachmentExtraction, {
+    maxEntryBytes: 256 * 1024,
+    maxTotalBytes: 2 * 1024 * 1024,
+    maxEntries: 256,
+  });
+  assert.equal(
+    LOCAL_POLICY.attachmentSkipNote("a.docx"),
+    "Attachment: a.docx (not read: too large)",
+  );
+  assert.equal(
+    policy.attachmentSkipNote("a.docx"),
+    "Attachment: a.docx (not read through the gateway: too large)",
+  );
+});
+
 const ctxOf = (policy: GoogleReadPolicy): GoogleReadContext => ({
   accessToken: "fake-token",
   timeZone: "UTC",
