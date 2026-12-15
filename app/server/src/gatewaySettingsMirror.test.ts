@@ -646,6 +646,163 @@ test("a live push from another namespace takes a snapshot even at an equal or lo
   assert.deepEqual(h.view()?.entries, { b: 1 });
 });
 
+test("a snapshot that establishes another namespace starts its own lower baseline and replaces the copy whole", async () => {
+  const h = harness();
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({
+    namespace: NS_A,
+    seq: 10,
+    events: [upsert("onlyA", 10, "a"), upsert("shared", 9, "sharedA")],
+  });
+  await flush();
+  h.mirror.frame(c1, frame(NS_B, 1, [upsert("x", 1, "stray")]));
+  assert.equal(h.calls.at(-1)!.method, "snapshot");
+  const seen = h.views.length;
+  h.calls[1]!.answer({
+    namespace: NS_B,
+    seq: 1,
+    events: [upsert("x", 1, "x1"), upsert("shared", 1, "sharedB")],
+  });
+  await flush();
+  // One change, already complete and wholly B's.
+  assert.deepEqual(h.views.slice(seen), [
+    {
+      capability: "supported",
+      state: "current",
+      namespace: NS_B,
+      entries: { x: "x1", shared: "sharedB" },
+    },
+  ]);
+  assert.equal(h.cache().namespace, NS_B);
+  assert.deepEqual(h.cache().entries, [
+    { id: "shared", revision: 1, value: "sharedB" },
+    { id: "x", revision: 1, value: "x1" },
+  ]);
+  // B's seq 2 follows B's baseline 1, not A's 10; a repeated 1 is skipped.
+  h.mirror.frame(c1, frame(NS_B, 2, [upsert("x", 2, "x2")]));
+  h.mirror.frame(c1, frame(NS_B, 1, [upsert("x", 3, "lost")]));
+  assert.deepEqual(h.view()?.entries, { x: "x2", shared: "sharedB" });
+  assert.deepEqual(h.cache().entries, [
+    { id: "shared", revision: 1, value: "sharedB" },
+    { id: "x", revision: 2, value: "x2" },
+  ]);
+  assert.equal(h.calls.length, 2);
+});
+
+test("a delete held while the switching snapshot is in flight stays deleted and its seq counts", async () => {
+  const h = harness();
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({ namespace: NS_A, seq: 10, events: [upsert("a", 1, 1)] });
+  await flush();
+  h.mirror.frame(c1, frame(NS_B, 1, []));
+  // B's seq 2 deletes `x` before the snapshot's continuation runs.
+  h.mirror.frame(c1, frame(NS_B, 2, [del("x", 2)]));
+  h.calls[1]!.answer({
+    namespace: NS_B,
+    seq: 1,
+    events: [upsert("x", 1, "x1"), upsert("y", 1, "y1")],
+  });
+  await flush();
+  assert.equal(h.view()?.state, "current");
+  assert.deepEqual(h.view()?.entries, { y: "y1" });
+  // The held 2 moved B's baseline to 2: 3 applies without a read.
+  h.mirror.frame(c1, frame(NS_B, 3, [upsert("x", 3, "x3")]));
+  assert.deepEqual(h.view()?.entries, { x: "x3", y: "y1" });
+  assert.equal(h.calls.length, 2);
+});
+
+test("a foreign lower-seq push alone changes neither the namespace, the copy nor the baseline", async () => {
+  const h = harness();
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({ namespace: NS_A, seq: 10, events: [upsert("a", 1, 1)] });
+  await flush();
+  const before = readFileSync(h.cachePath, "utf8");
+  h.mirror.frame(c1, frame(NS_B, 1, [upsert("b", 1, 1)]));
+  assert.equal(h.view()?.namespace, NS_A);
+  assert.deepEqual(h.view()?.entries, { a: 1 });
+  assert.equal(readFileSync(h.cachePath, "utf8"), before);
+  // The edge still answers A: A's baseline stays 10.
+  h.calls[1]!.answer({ namespace: NS_A, seq: 10, events: [upsert("a", 1, 1)] });
+  await flush();
+  h.mirror.frame(c1, frame(NS_A, 2, [upsert("a", 20, "lost")]));
+  h.mirror.frame(c1, frame(NS_A, 11, [upsert("a", 11, 11)]));
+  assert.deepEqual(h.view()?.entries, { a: 11 });
+  assert.equal(h.calls.length, 2);
+});
+
+test("within one namespace a lower snapshot seq never moves the baseline backwards", async () => {
+  const h = harness();
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({
+    namespace: NS_A,
+    seq: 10,
+    events: [upsert("a", 10, 10)],
+  });
+  await flush();
+  h.mirror.frame(c1, undefined);
+  h.calls[1]!.answer({
+    namespace: NS_A,
+    seq: 8,
+    events: [upsert("a", 10, 10)],
+  });
+  await flush();
+  assert.equal(h.view()?.state, "current");
+  h.mirror.frame(c1, frame(NS_A, 9, [upsert("a", 20, "lost")]));
+  h.mirror.frame(c1, frame(NS_A, 11, [upsert("a", 11, 11)]));
+  assert.deepEqual(h.view()?.entries, { a: 11 });
+  assert.equal(h.calls.length, 2);
+});
+
+test("a digest and its items answer neither lower the baseline nor establish another namespace", async () => {
+  const h = harness({ cache: warmCache([{ id: "a", revision: 1, value: 1 }]) });
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({
+    namespace: NS_A,
+    seq: 10,
+    entries: [{ id: "a", revision: 1 }],
+  });
+  await flush();
+  // A gap takes a digest that answers a lower seq 8 with a changed id.
+  h.mirror.frame(c1, frame(NS_A, 12, [upsert("a", 12, "lost")]));
+  h.calls[1]!.answer({
+    namespace: NS_A,
+    seq: 8,
+    entries: [{ id: "a", revision: 2 }],
+  });
+  await flush();
+  h.calls[2]!.answer({ namespace: NS_A, events: [upsert("a", 2, 2)] });
+  await flush();
+  assert.equal(h.view()?.state, "current");
+  assert.deepEqual(h.view()?.entries, { a: 2 });
+  // Still 10: 11 applies.
+  h.mirror.frame(c1, frame(NS_A, 11, [upsert("a", 11, 11)]));
+  assert.deepEqual(h.view()?.entries, { a: 11 });
+  assert.deepEqual(
+    h.calls.map((call) => call.method),
+    ["digest", "digest", "items"],
+  );
+  // An items answer of another namespace changes nothing; a snapshot follows.
+  const before = readFileSync(h.cachePath, "utf8");
+  h.mirror.frame(c1, frame(NS_A, 14, []));
+  h.calls[3]!.answer({
+    namespace: NS_A,
+    seq: 14,
+    entries: [{ id: "a", revision: 14 }],
+  });
+  await flush();
+  h.calls[4]!.answer({ namespace: NS_B, events: [upsert("a", 14, 14)] });
+  await flush();
+  assert.equal(h.calls.at(-1)!.method, "snapshot");
+  assert.equal(h.view()?.namespace, NS_A);
+  assert.deepEqual(h.view()?.entries, { a: 11 });
+  assert.equal(readFileSync(h.cachePath, "utf8"), before);
+});
+
 test("a timed-out read keeps the raw guard: due retries wait for its retirement and back off 5 s, 30 s, 2 min, then 5 min", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   cleanups.push(() => vi.useRealTimers());

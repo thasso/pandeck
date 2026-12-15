@@ -2184,23 +2184,29 @@ path above.
   coalesced follow-up waits for its retirement and then starts at once if due,
   never ending the link or touching model, lease, tool or control work. One
   catch-up runs at a time per connection, with one coalesced follow-up, snapshot
-  over digest. Only a subscribe answer sets the `seq` baseline; `settings.items`
-  never moves it. A digest with a lower revision than the cache's, more than 512
-  changed ids, an items answer missing a requested id, a refused, undecodable or
-  timed-out read, a namespace change or an overflow (256 held frames, 1024
-  tombstones) falls back to a snapshot; a failed snapshot retries after 5 s, 30
-  s, 2 min, then every 5 min. Pushes are held before their connection's first
-  answer and while a read is in flight, deletes among them kept as tombstones of
-  their namespace so no answer of that namespace resurrects them; while `stale`
-  with no read they are dropped for the next catch-up. A push of another
-  namespace takes a snapshot whatever its `seq`. An answer becomes `current`,
-  announced and cached only once every held frame applied in order on top of it;
-  a held frame of another namespace, a gap among them (a digest when the cache
-  is this user's in that namespace, else a snapshot) or an undecodable frame
-  meanwhile keeps the last copy and takes that follow-up instead. Each published
-  connection is a generation: its end drops held frames, tombstones, the timer
-  and the guard, and no answer of an ended one applies. The last complete copy
-  is `DATA_DIR/settings/gateway-settings.json`
+  over digest. Only a committed subscribe answer (snapshot or digest) sets the
+  namespace and `seq` baseline; pushes and `settings.items` never switch the
+  namespace or lower the baseline. Within one namespace the baseline never moves
+  backwards (AC15 is scoped to a namespace, as the requester ruled on
+  2026-12-15). A snapshot of another namespace starts that namespace's own
+  baseline, even a lower one, and replaces the copy, its tombstones and the
+  cache whole with one change. A digest with a lower revision than the cache's,
+  more than 512 changed ids, an items answer missing a requested id, a refused,
+  undecodable or timed-out read, a namespace change or an overflow (256 held
+  frames, 1024 tombstones) falls back to a snapshot; a failed snapshot retries
+  after 5 s, 30 s, 2 min, then every 5 min. Pushes are held before their
+  connection's first answer and while a read is in flight, deletes among them
+  kept as tombstones of their namespace so no answer of that namespace
+  resurrects them; while `stale` with no read they are dropped for the next
+  catch-up. A push of another namespace takes a snapshot whatever its `seq`. An
+  answer becomes `current`, announced and cached only once every held frame
+  applied in order on top of it; a held frame of another namespace, a gap among
+  them (a digest when the cache is this user's in that namespace, else a
+  snapshot) or an undecodable frame meanwhile keeps the last copy and takes that
+  follow-up instead. Each published connection is a generation: its end drops
+  held frames, tombstones, the timer and the guard, and no answer of an ended
+  one applies. The last complete copy is
+  `DATA_DIR/settings/gateway-settings.json`
   (`{v: 1, namespace, userId, receivedAt, entries: [{id, revision, value}]}`,
   0600, atomic), written only while `current` and `supported`; a missing,
   unreadable or malformed cache (checked with the snapshot decoder's bounds) is

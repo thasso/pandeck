@@ -25,9 +25,13 @@
  * - **Raw guard.** At most one raw settings request per generation is
  *   unretired. A read that timed out keeps it until the edge answers or the
  *   connection ends; a due attempt waits for that.
+ * - **Baseline.** Only a committed subscribe answer sets the generation's
+ *   namespace and `seq`. Within one namespace `seq` never moves backwards; an
+ *   answer of another namespace starts that namespace's own baseline and
+ *   replaces the copy, its tombstones and the cache whole. Pushes and items
+ *   answers never switch the namespace or lower the baseline.
  * - **Pushes.** Frames are held until their connection's generation has a
- *   `seq` baseline, which only a subscribe answer sets, and while a read is in
- *   flight; deletes seen meanwhile are tombstones of their namespace. A frame
+ *   `seq` baseline and while a read is in flight; deletes seen meanwhile are tombstones of their namespace. A frame
  *   of another namespace takes a snapshot whatever its `seq`. Events apply
  *   only above the last known revision of the same namespace.
  * - **Current** means complete: an answer is committed, announced and cached
@@ -103,9 +107,13 @@ const BACKOFF_MS = [5_000, 30_000, 120_000, 300_000];
 const CACHE_VERSION = 1;
 
 type Kind = "snapshot" | "digest";
-/** A complete read answer, committed only after the held frames drain. */
+/**
+ * A complete read answer, committed only after the held frames drain. `seq`
+ * is the baseline it would establish (`baseline()`).
+ */
 type Answer = {
   namespace: string;
+  seq: number;
   entries: Map<string, Entry>;
   note: string;
 };
@@ -369,6 +377,18 @@ export function createGatewaySettingsMirror<C extends object>(options: {
     return "apply";
   };
 
+  /**
+   * The baseline a subscribe answer establishes: never backwards within the
+   * generation's namespace; another namespace starts at its own `seq`.
+   */
+  const baseline = (
+    gen: Generation<C>,
+    answer: { namespace: string; seq: number },
+  ): number =>
+    gen.namespace === answer.namespace
+      ? Math.max(gen.seq ?? 0, answer.seq)
+      : answer.seq;
+
   const catchUp = async (gen: Generation<C>, kind: Kind): Promise<void> => {
     gen.reading = true;
     if (kind === "snapshot") gen.dropping = false;
@@ -403,7 +423,7 @@ export function createGatewaySettingsMirror<C extends object>(options: {
     // Any other namespace (checked first, whatever its seq), any gap, or a
     // follow-up already wanted (an undecodable frame) leaves the last copy.
     let follow: Kind | undefined;
-    let seq = gen.seq!;
+    let seq = answer.seq;
     const foreign = held.find((frame) => frame.namespace !== answer.namespace);
     if (foreign) follow = follows(foreign, answer.namespace, seq) as Kind;
     else
@@ -427,6 +447,7 @@ export function createGatewaySettingsMirror<C extends object>(options: {
       pump(gen);
       return;
     }
+    gen.namespace = answer.namespace;
     gen.seq = seq;
     namespace = answer.namespace;
     userId = gen.userId;
@@ -445,8 +466,6 @@ export function createGatewaySettingsMirror<C extends object>(options: {
     if (!answer) return "failed";
     // Frames overflowed meanwhile: take another, without a backoff.
     if (gen.dropping) return "snapshot";
-    gen.namespace = answer.namespace;
-    gen.seq = Math.max(gen.seq ?? 0, answer.seq);
     const next = withEvents(
       new Map(),
       answer.events,
@@ -454,6 +473,7 @@ export function createGatewaySettingsMirror<C extends object>(options: {
     );
     return {
       namespace: answer.namespace,
+      seq: baseline(gen, answer),
       entries: next,
       note: `settings current: ${next.size} entries`,
     };
@@ -470,8 +490,6 @@ export function createGatewaySettingsMirror<C extends object>(options: {
       log("the cached gateway settings are another store's; taking a snapshot");
       return "snapshot";
     }
-    gen.namespace = answer.namespace;
-    gen.seq = Math.max(gen.seq ?? 0, answer.seq);
     const next = new Map(entries);
     const listed = new Set<string>();
     const wanted = new Map<string, number>();
@@ -505,6 +523,7 @@ export function createGatewaySettingsMirror<C extends object>(options: {
     }
     return {
       namespace: answer.namespace,
+      seq: baseline(gen, answer),
       entries: next,
       note: `settings current: ${next.size} entries, ${wanted.size} fetched`,
     };
