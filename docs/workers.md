@@ -2168,6 +2168,38 @@ path above.
   restarts, every method refused `settings_unavailable` and the file untouched,
   so an unreadable profile never looks uninitialized. A profile stays when its
   user is removed, inert.
+- **Box settings mirror** (1.19, Task-1652; `gatewaySettingsMirror.ts`, driven
+  by `gatewayClientLink.ts`, client mode only). Inert in PR1: nothing resolves a
+  setting from it and the box writes no profile. Its edge capability is
+  `unknown` from boot until the first published connection, then `supported` or
+  `unsupported` from each published handshake (1.19 or later), in memory only; a
+  disconnect keeps it. An `unsupported` edge gets no settings call, no timer and
+  no cache write. Against a supported edge the catch-up starts after the
+  connection is published and `ready` resolved, never awaited: a digest when the
+  cache is this user's, otherwise a snapshot. Each `settings.subscribe` and
+  `settings.items` is a logical read bounded at 15 s; a timeout sends a cancel
+  and a late answer is never decoded. The raw request behind it stays unretired
+  until the edge answers or the connection ends, and at most one is unretired
+  per connection (`SETTINGS_RAW_MAX`): a due retry, a gap catch-up or a
+  coalesced follow-up waits for its retirement and then starts at once if due,
+  never ending the link or touching model, lease, tool or control work. One
+  catch-up runs at a time per connection, with one coalesced follow-up, snapshot
+  over digest. Only a subscribe answer sets the `seq` baseline; `settings.items`
+  never moves it. A digest with a lower revision than the cache's, more than 512
+  changed ids, an items answer missing a requested id, a refused, undecodable or
+  timed-out read, a namespace change or an overflow (256 held frames, 1024
+  tombstones) falls back to a snapshot; a failed snapshot retries after 5 s, 30
+  s, 2 min, then every 5 min. Pushes are held before their connection's first
+  answer and while a read is in flight, deletes among them kept as tombstones so
+  no answer resurrects them; while `stale` with no read they are dropped for the
+  next catch-up. Each published connection is a generation: its end drops held
+  frames, tombstones, the timer and the guard, and no answer of an ended one
+  applies. The last complete copy is `DATA_DIR/settings/gateway-settings.json`
+  (`{v: 1, namespace, userId, receivedAt, entries: [{id, revision, value}]}`,
+  0600, atomic), written only while `current` and `supported`; a missing,
+  unreadable or malformed cache (checked with the snapshot decoder's bounds) is
+  no cache and the box starts cold. A cache of another user or namespace is
+  replaced by a snapshot. Logs carry counts and codes, never a value.
 - **Logins** (Task-1385, M11; the edge's `gateway/logins.ts`, the vault's
   `gateway/vaultLogins.ts` behind `VaultPort.login`):
   `logins.start {kind, accountId?, name?}` answers `{loginId, accountId}`; the

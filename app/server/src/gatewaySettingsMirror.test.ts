@@ -1,0 +1,690 @@
+/**
+ * The box's settings mirror as a state machine (Task-1652 PR1, AC12-AC16,
+ * AC20, AC21), against a fake port whose reads the test answers, times out
+ * or retires by hand. `gatewayClientLinkSettings.test.ts` covers the same
+ * rules over the wire. Every value is fake; none may reach a log.
+ */
+import assert from "node:assert/strict";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, test, vi } from "vitest";
+import { decodeSettingsSubscribeAnswer } from "./gateway/clientMethods.ts";
+import { createGatewaySettingsMirror } from "./gatewaySettingsMirror.ts";
+
+const NS_A = "a".repeat(32);
+const NS_B = "b".repeat(32);
+const MARKER = "mirror-value-marker";
+
+type Event =
+  | { kind: "upsert"; id: string; revision: number; value: unknown }
+  | { kind: "delete"; id: string; revision: number };
+type Conn = { name: string };
+
+interface Call {
+  method: "snapshot" | "digest" | "items";
+  connection: Conn;
+  ids: string[] | undefined;
+  /** The edge answers: the raw request retires, then the answer arrives. */
+  answer(value: unknown): void;
+  /** The logical read failed or timed out; the raw request stays unretired. */
+  stop(): void;
+  /** The raw request retires (a late answer dropped, or the connection ended). */
+  retire(): void;
+}
+
+const dirs: string[] = [];
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  while (cleanups.length) cleanups.pop()!();
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+const flush = async (): Promise<void> => {
+  for (let i = 0; i < 5; i++)
+    await new Promise((resolve) => setImmediate(resolve));
+};
+
+const upsert = (id: string, revision: number, value: unknown): Event => ({
+  kind: "upsert",
+  id,
+  revision,
+  value,
+});
+const del = (id: string, revision: number): Event => ({
+  kind: "delete",
+  id,
+  revision,
+});
+const profile = (revision: number): Event =>
+  upsert("@profile", revision, { initialized: true });
+
+function harness(options: { cache?: unknown; cacheText?: string } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "settings-mirror-"));
+  dirs.push(dir);
+  const cachePath = join(dir, "settings", "gateway-settings.json");
+  if (options.cache !== undefined || options.cacheText !== undefined) {
+    mkdirSync(join(dir, "settings"));
+    writeFileSync(
+      cachePath,
+      options.cacheText ?? JSON.stringify(options.cache),
+      "utf8",
+    );
+  }
+  const calls: Call[] = [];
+  const ended = new Set<Conn>();
+  const lines: string[] = [];
+  const views: {
+    capability: string;
+    state: string;
+    namespace: string | undefined;
+    entries: Record<string, unknown>;
+  }[] = [];
+  const read = (method: Call["method"], connection: Conn, ids?: string[]) => {
+    let resolveAnswer!: (value: unknown) => void;
+    let resolveRetired!: () => void;
+    const answer = new Promise<unknown>((resolve) => (resolveAnswer = resolve));
+    const retired = new Promise<void>((resolve) => (resolveRetired = resolve));
+    calls.push({
+      method,
+      connection,
+      ids,
+      answer: (value) => {
+        resolveRetired();
+        resolveAnswer(value);
+      },
+      stop: () => resolveAnswer(undefined),
+      retire: () => resolveRetired(),
+    });
+    return { answer, retired } as {
+      answer: Promise<never>;
+      retired: Promise<void>;
+    };
+  };
+  const mirror = createGatewaySettingsMirror<Conn>({
+    cachePath,
+    port: {
+      snapshot: (connection) => read("snapshot", connection),
+      digest: (connection) => read("digest", connection),
+      items: (connection, ids) => read("items", connection, ids),
+      ended: (connection) => ended.has(connection),
+    },
+    decodeSnapshot: (json) => decodeSettingsSubscribeAnswer({ json }, false),
+    log: (line) => lines.push(line),
+    onChange: (view) =>
+      views.push({
+        capability: view.capability,
+        state: view.state,
+        namespace: view.namespace,
+        entries: Object.fromEntries(
+          [...view.entries].map(([id, entry]) => [id, entry.value]),
+        ),
+      }),
+  });
+  cleanups.push(() => mirror.close());
+  const end = (connection: Conn): void => {
+    ended.add(connection);
+    for (const call of calls) if (call.connection === connection) call.retire();
+    mirror.disconnected(connection);
+  };
+  const cache = (): { namespace: string; userId: string; entries: unknown } =>
+    JSON.parse(readFileSync(cachePath, "utf8"));
+  const view = () => views.at(-1);
+  return { mirror, calls, lines, views, view, end, cachePath, cache };
+}
+
+const frame = (namespace: string, seq: number, events: Event[]) => ({
+  namespace,
+  seq,
+  events,
+});
+
+const warmCache = (
+  entries: { id: string; revision: number; value: unknown }[],
+) => ({
+  v: 1,
+  namespace: NS_A,
+  userId: "u1",
+  receivedAt: "2026-12-15T00:00:00.000Z",
+  entries,
+});
+
+test("a cold box takes a snapshot, persists it 0600 and applies pushes in order", async () => {
+  const h = harness();
+  const c1 = { name: "c1" };
+  assert.equal(h.views.length, 0, "capability stays unknown until published");
+  h.mirror.connected(c1, "u1", true);
+  assert.equal(h.view()?.capability, "supported");
+  assert.deepEqual(
+    h.calls.map((call) => call.method),
+    ["snapshot"],
+  );
+  h.calls[0]!.answer({
+    namespace: NS_A,
+    seq: 3,
+    events: [profile(1), upsert("ui.theme", 2, MARKER)],
+  });
+  await flush();
+  assert.equal(h.view()?.state, "current");
+  assert.equal(statSync(h.cachePath).mode & 0o777, 0o600);
+  assert.deepEqual(h.cache().entries, [
+    { id: "@profile", revision: 1, value: { initialized: true } },
+    { id: "ui.theme", revision: 2, value: MARKER },
+  ]);
+
+  // seq 4 applies; a duplicate 4 and an older 3 change nothing.
+  h.mirror.frame(c1, frame(NS_A, 4, [upsert("ui.theme", 5, "dark")]));
+  h.mirror.frame(c1, frame(NS_A, 4, [upsert("ui.theme", 6, "lost")]));
+  h.mirror.frame(c1, frame(NS_A, 3, [del("ui.theme", 7)]));
+  assert.deepEqual(h.view()?.entries, {
+    "@profile": { initialized: true },
+    "ui.theme": "dark",
+  });
+  assert.deepEqual(h.cache().entries, [
+    { id: "@profile", revision: 1, value: { initialized: true } },
+    { id: "ui.theme", revision: 5, value: "dark" },
+  ]);
+  assert.equal(h.calls.length, 1);
+  assert.ok(!h.lines.join("\n").includes(MARKER), h.lines.join("\n"));
+});
+
+test("an unsupported edge gets no call and leaves the cache bytes and mtime alone", async () => {
+  const h = harness({
+    cache: warmCache([
+      { id: "@profile", revision: 1, value: { initialized: true } },
+    ]),
+  });
+  const before = readFileSync(h.cachePath);
+  const mtime = statSync(h.cachePath).mtimeMs;
+  const c1 = { name: "c1" };
+  h.mirror.frame(c1, frame(NS_A, 1, [upsert("x", 2, 1)]));
+  h.mirror.connected(c1, "u1", false);
+  await flush();
+  assert.equal(h.view()?.capability, "unsupported");
+  assert.equal(h.calls.length, 0);
+  assert.deepEqual(readFileSync(h.cachePath), before);
+  assert.equal(statSync(h.cachePath).mtimeMs, mtime);
+  // The disconnect keeps the capability; a supported reconnect resumes by digest.
+  h.end(c1);
+  assert.equal(h.view()?.capability, "unsupported");
+  const c2 = { name: "c2" };
+  h.mirror.connected(c2, "u1", true);
+  assert.equal(h.view()?.capability, "supported");
+  assert.deepEqual(
+    h.calls.map((call) => call.method),
+    ["digest"],
+  );
+});
+
+test("a digest fetches only changed and new ids, drops absent ones, and an items answer never moves the seq baseline", async () => {
+  const h = harness({
+    cache: warmCache([
+      { id: "@profile", revision: 1, value: { initialized: true } },
+      { id: "a", revision: 2, value: "a2" },
+      { id: "b", revision: 3, value: "b3" },
+      { id: "gone", revision: 3, value: "g" },
+    ]),
+  });
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({
+    namespace: NS_A,
+    seq: 10,
+    entries: [
+      { id: "@profile", revision: 1 },
+      { id: "a", revision: 2 },
+      { id: "b", revision: 6 },
+      { id: "new", revision: 5 },
+    ],
+  });
+  await flush();
+  assert.deepEqual(h.calls[1]!.ids, ["b", "new"]);
+  // Pushed while the items read is in flight: seq 11 deletes `new`, 12
+  // upserts `a`. Held, then applied by revision after the answer.
+  h.mirror.frame(c1, frame(NS_A, 11, [del("new", 7)]));
+  h.mirror.frame(c1, frame(NS_A, 12, [upsert("a", 8, "a8")]));
+  h.calls[1]!.answer({
+    namespace: NS_A,
+    events: [upsert("b", 6, "b6"), upsert("new", 5, "n5")],
+  });
+  await flush();
+  assert.equal(h.view()?.state, "current");
+  assert.deepEqual(h.view()?.entries, {
+    "@profile": { initialized: true },
+    a: "a8",
+    b: "b6",
+  });
+  // The baseline is the digest's 10 advanced by the held 11 and 12, so 13
+  // applies and 15 is a gap.
+  h.mirror.frame(c1, frame(NS_A, 13, [upsert("c", 9, "c9")]));
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.view()?.entries.c, "c9");
+  h.mirror.frame(c1, frame(NS_A, 15, [upsert("d", 11, "d")]));
+  assert.deepEqual(
+    h.calls.map((call) => call.method),
+    ["digest", "items", "digest"],
+  );
+});
+
+test("an incomplete items answer is never persisted and falls back to a snapshot", async () => {
+  const cached = warmCache([
+    { id: "@profile", revision: 1, value: { initialized: true } },
+    { id: "a", revision: 2, value: "a2" },
+  ]);
+  const h = harness({ cache: cached });
+  const before = readFileSync(h.cachePath, "utf8");
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({
+    namespace: NS_A,
+    seq: 4,
+    entries: [
+      { id: "@profile", revision: 1 },
+      { id: "a", revision: 3 },
+      { id: "b", revision: 4 },
+    ],
+  });
+  await flush();
+  // `b` was deleted between the digest and the items read.
+  h.calls[1]!.answer({ namespace: NS_A, events: [upsert("a", 3, "a3")] });
+  await flush();
+  assert.equal(readFileSync(h.cachePath, "utf8"), before);
+  assert.deepEqual(
+    h.calls.map((call) => call.method),
+    ["digest", "items", "snapshot"],
+  );
+  h.calls[2]!.answer({
+    namespace: NS_A,
+    seq: 5,
+    events: [profile(1), upsert("a", 3, "a3")],
+  });
+  await flush();
+  assert.deepEqual(h.cache().entries, [
+    { id: "@profile", revision: 1, value: { initialized: true } },
+    { id: "a", revision: 3, value: "a3" },
+  ]);
+});
+
+test.each([
+  [
+    "a rewound revision",
+    { namespace: NS_A, entries: [{ id: "a", revision: 1 }] },
+  ],
+  [
+    "another namespace",
+    { namespace: NS_B, entries: [{ id: "a", revision: 2 }] },
+  ],
+  [
+    "more than 512 changed ids",
+    {
+      namespace: NS_A,
+      entries: Array.from({ length: 513 }, (_, i) => ({
+        id: `k${i}`,
+        revision: 3,
+      })),
+    },
+  ],
+])("a digest with %s takes a snapshot", async (_name, digest) => {
+  const h = harness({ cache: warmCache([{ id: "a", revision: 2, value: 1 }]) });
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({ seq: 1, ...digest });
+  await flush();
+  assert.deepEqual(
+    h.calls.map((call) => call.method),
+    ["digest", "snapshot"],
+  );
+});
+
+test("a delete pushed before the snapshot's continuation is not resurrected", async () => {
+  const h = harness();
+  const c1 = { name: "c1" };
+  // A push heard before publication waits for the answer's baseline.
+  h.mirror.frame(c1, frame(NS_A, 1, [upsert("early", 1, "e")]));
+  h.mirror.connected(c1, "u1", true);
+  // The edge answered seq 2 and then pushed seq 3; the push is decoded
+  // before the answer's continuation runs.
+  h.mirror.frame(c1, frame(NS_A, 3, [del("x", 4)]));
+  h.calls[0]!.answer({
+    namespace: NS_A,
+    seq: 2,
+    events: [upsert("early", 1, "e"), upsert("x", 3, "stale")],
+  });
+  await flush();
+  assert.deepEqual(h.view()?.entries, { early: "e" });
+  assert.deepEqual(h.cache().entries, [
+    { id: "early", revision: 1, value: "e" },
+  ]);
+  // Baseline 3 now: 4 applies.
+  h.mirror.frame(c1, frame(NS_A, 4, [upsert("x", 5, "fresh")]));
+  assert.equal(h.view()?.entries.x, "fresh");
+});
+
+test("a delete held behind a gap still keeps the answer's older upsert out", async () => {
+  const h = harness();
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  // seq 3 never arrives; 4 deletes `x` while the snapshot is in flight.
+  h.mirror.frame(c1, frame(NS_A, 4, [del("x", 4)]));
+  h.calls[0]!.answer({
+    namespace: NS_A,
+    seq: 2,
+    events: [upsert("x", 2, MARKER), upsert("y", 1, "y")],
+  });
+  await flush();
+  // The gap drops the frame and takes a digest; the tombstone kept `x` out,
+  // and nothing is cached until that digest completes.
+  assert.deepEqual(
+    h.calls.map((call) => call.method),
+    ["snapshot", "digest"],
+  );
+  assert.equal(h.view()?.state, "syncing");
+  assert.deepEqual(h.view()?.entries, { y: "y" });
+  assert.equal(existsSync(h.cachePath), false);
+  h.calls[1]!.answer({
+    namespace: NS_A,
+    seq: 4,
+    entries: [{ id: "y", revision: 1 }],
+  });
+  await flush();
+  assert.deepEqual(h.cache().entries, [{ id: "y", revision: 1, value: "y" }]);
+  assert.ok(!h.lines.join("\n").includes(MARKER));
+});
+
+test("an older generation's late answers change nothing", async () => {
+  const h = harness({ cache: warmCache([{ id: "a", revision: 2, value: 1 }]) });
+  const before = readFileSync(h.cachePath, "utf8");
+  const c1 = { name: "c1" };
+  const c2 = { name: "c2" };
+  h.mirror.connected(c1, "u1", true);
+  const old = h.calls[0]!;
+  h.mirror.disconnected(c1);
+  h.mirror.connected(c2, "u1", true);
+  old.answer({ namespace: NS_A, seq: 9, entries: [{ id: "a", revision: 9 }] });
+  await flush();
+  assert.deepEqual(
+    h.calls.map((call) => [call.method, call.connection.name]),
+    [
+      ["digest", "c1"],
+      ["digest", "c2"],
+    ],
+  );
+  assert.equal(readFileSync(h.cachePath, "utf8"), before);
+  // A frame from the ended connection is ignored too.
+  h.mirror.frame(c1, frame(NS_A, 10, [upsert("a", 10, 10)]));
+  h.calls[1]!.answer({
+    namespace: NS_A,
+    seq: 1,
+    entries: [{ id: "a", revision: 2 }],
+  });
+  await flush();
+  assert.equal(h.view()?.state, "current");
+  assert.deepEqual(h.view()?.entries, { a: 1 });
+  // close() during a read: its answer is dropped.
+  h.mirror.frame(c2, frame(NS_A, 3, [upsert("b", 3, 1)]));
+  assert.equal(h.calls.at(-1)!.method, "digest");
+  h.mirror.close();
+  h.calls.at(-1)!.answer({ namespace: NS_A, seq: 3, entries: [] });
+  await flush();
+  assert.deepEqual(h.cache().entries, [{ id: "a", revision: 2, value: 1 }]);
+});
+
+test("a burst of gaps during a catch-up runs one follow-up, snapshot over digest", async () => {
+  const h = harness();
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({ namespace: NS_A, seq: 1, events: [] });
+  await flush();
+  h.mirror.frame(c1, frame(NS_A, 5, [upsert("a", 5, 1)]));
+  assert.equal(h.calls.at(-1)!.method, "digest");
+  // While the digest is in flight: two gaps and an undecodable frame.
+  h.mirror.frame(c1, frame(NS_A, 9, [upsert("a", 9, 1)]));
+  h.mirror.frame(c1, undefined);
+  h.mirror.frame(c1, frame(NS_A, 12, [upsert("a", 12, 1)]));
+  h.calls[1]!.answer({ namespace: NS_A, seq: 12, entries: [] });
+  await flush();
+  assert.deepEqual(
+    h.calls.map((call) => call.method),
+    ["snapshot", "digest", "snapshot"],
+  );
+});
+
+test("an overflow of held frames drops them and takes a snapshot", async () => {
+  const h = harness();
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  for (let seq = 1; seq <= 257; seq++)
+    h.mirror.frame(c1, frame(NS_A, seq, [upsert("a", seq, seq)]));
+  h.calls[0]!.answer({ namespace: NS_A, seq: 0, events: [] });
+  await flush();
+  assert.ok(h.lines.some((line) => line.includes("overflowed")));
+  assert.deepEqual(
+    h.calls.map((call) => call.method),
+    ["snapshot", "snapshot"],
+  );
+  assert.equal(h.view()?.state, "syncing");
+  h.calls[1]!.answer({
+    namespace: NS_A,
+    seq: 257,
+    events: [upsert("a", 257, 257)],
+  });
+  await flush();
+  assert.equal(h.view()?.state, "current");
+  assert.deepEqual(h.view()?.entries, { a: 257 });
+});
+
+test("a push from another namespace takes a snapshot that replaces the copy", async () => {
+  const h = harness();
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({ namespace: NS_A, seq: 1, events: [upsert("a", 1, 1)] });
+  await flush();
+  h.mirror.frame(c1, frame(NS_B, 2, [upsert("a", 2, 2)]));
+  assert.equal(h.calls.at(-1)!.method, "snapshot");
+  h.calls[1]!.answer({ namespace: NS_B, seq: 2, events: [upsert("b", 1, 1)] });
+  await flush();
+  assert.equal(h.cache().namespace, NS_B);
+  assert.deepEqual(h.view()?.entries, { b: 1 });
+});
+
+test("a timed-out read keeps the raw guard: due retries wait for its retirement and back off 5 s, 30 s, 2 min, then 5 min", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  cleanups.push(() => vi.useRealTimers());
+  const h = harness();
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.stop();
+  await flush();
+  assert.equal(h.view()?.state, "stale");
+  // Ten periods past every bound: the unretired request holds the guard.
+  for (let i = 0; i < 10; i++) {
+    await vi.advanceTimersByTimeAsync(300_000);
+    assert.equal(h.calls.length, 1);
+  }
+  // Retirement starts the overdue retry at once.
+  h.calls[0]!.retire();
+  await flush();
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.view()?.state, "syncing");
+
+  // Failed reads that retire at once: the schedule alone spaces them.
+  const failNext = async (): Promise<void> => {
+    const call = h.calls.at(-1)!;
+    call.retire();
+    call.stop();
+    await flush();
+  };
+  await failNext(); // second failure: 30 s
+  for (const delay of [30_000, 120_000, 300_000, 300_000]) {
+    const sent: number = h.calls.length;
+    await vi.advanceTimersByTimeAsync(delay - 1);
+    assert.equal(h.calls.length, sent, `not before ${delay} ms`);
+    await vi.advanceTimersByTimeAsync(1);
+    assert.equal(h.calls.length, sent + 1, `at ${delay} ms`);
+    await failNext();
+  }
+  // A success resets the schedule; a disconnect drops the timer.
+  h.end(c1);
+  await vi.advanceTimersByTimeAsync(600_000);
+  const count = h.calls.length;
+  const c2 = { name: "c2" };
+  h.mirror.connected(c2, "u1", true);
+  assert.equal(h.calls.length, count + 1, "a new generation starts free");
+  assert.equal(
+    h.lines.filter((line) => line.includes("retrying in 5 s")).length,
+    1,
+  );
+});
+
+test.each([
+  ["invalid JSON", "{not json"],
+  ["another version", JSON.stringify({ ...warmCache([]), v: 2 })],
+  ["an extra key", JSON.stringify({ ...warmCache([]), extra: 1 })],
+  ["a bad namespace", JSON.stringify({ ...warmCache([]), namespace: "x" })],
+  [
+    "a value too deep",
+    JSON.stringify(
+      warmCache([
+        {
+          id: "a",
+          revision: 1,
+          value: JSON.parse(`${"[".repeat(33)}"${MARKER}"${"]".repeat(33)}`),
+        },
+      ]),
+    ),
+  ],
+  [
+    "a malformed @profile",
+    JSON.stringify(warmCache([{ id: "@profile", revision: 1, value: MARKER }])),
+  ],
+  [
+    "a duplicate id",
+    JSON.stringify(
+      warmCache([
+        { id: "a", revision: 1, value: 1 },
+        { id: "a", revision: 2, value: 2 },
+      ]),
+    ),
+  ],
+])("a cache with %s counts as no cache", async (_name, cacheText) => {
+  const h = harness({ cacheText });
+  assert.deepEqual(h.lines, [
+    "the gateway settings cache is malformed; starting cold",
+  ]);
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  assert.equal(h.calls[0]!.method, "snapshot");
+  h.calls[0]!.answer({ namespace: NS_A, seq: 0, events: [upsert("a", 1, 1)] });
+  await flush();
+  assert.deepEqual(h.cache().entries, [{ id: "a", revision: 1, value: 1 }]);
+  assert.ok(!h.lines.join("\n").includes(MARKER));
+});
+
+test("an unreadable cache starts cold without failing, and a failed cache write is logged by code", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "settings-mirror-unreadable-"));
+  dirs.push(dir);
+  // A directory where the file belongs: reading and writing both fail.
+  const cachePath = join(dir, "gateway-settings.json");
+  mkdirSync(cachePath);
+  const lines: string[] = [];
+  const calls: Call["method"][] = [];
+  let answer!: (value: unknown) => void;
+  const mirror = createGatewaySettingsMirror<Conn>({
+    cachePath,
+    port: {
+      snapshot: () => {
+        calls.push("snapshot");
+        return {
+          answer: new Promise((resolve) => (answer = resolve)),
+          retired: Promise.resolve(),
+        } as never;
+      },
+      digest: () => assert.fail("no digest without a cache"),
+      items: () => assert.fail("no items"),
+      ended: () => false,
+    },
+    decodeSnapshot: (json) => decodeSettingsSubscribeAnswer({ json }, false),
+    log: (line) => lines.push(line),
+  });
+  cleanups.push(() => mirror.close());
+  assert.deepEqual(lines, [
+    "the gateway settings cache is unreadable (EISDIR); starting cold",
+  ]);
+  mirror.connected({ name: "c1" }, "u1", true);
+  answer({ namespace: NS_A, seq: 0, events: [upsert("a", 1, MARKER)] });
+  await flush();
+  assert.deepEqual(calls, ["snapshot"]);
+  assert.ok(
+    lines.some((line) =>
+      /^could not write the gateway settings cache \(E[A-Z]+\)$/.test(line),
+    ),
+    lines.join("\n"),
+  );
+  assert.ok(!lines.join("\n").includes(MARKER));
+});
+
+test("a cache with mode 000 starts cold where the platform honours it", async (context) => {
+  const h0 = harness({
+    cache: warmCache([{ id: "a", revision: 1, value: 1 }]),
+  });
+  chmodSync(h0.cachePath, 0o000);
+  let readable = true;
+  try {
+    readFileSync(h0.cachePath);
+  } catch {
+    readable = false;
+  }
+  if (readable) {
+    chmodSync(h0.cachePath, 0o600);
+    context.skip();
+  }
+  const lines: string[] = [];
+  const mirror = createGatewaySettingsMirror<Conn>({
+    cachePath: h0.cachePath,
+    port: {
+      snapshot: () =>
+        ({
+          answer: new Promise(() => {}),
+          retired: new Promise(() => {}),
+        }) as never,
+      digest: () => assert.fail("no digest without a readable cache"),
+      items: () => assert.fail("no items"),
+      ended: () => false,
+    },
+    decodeSnapshot: (json) => decodeSettingsSubscribeAnswer({ json }, false),
+    log: (line) => lines.push(line),
+  });
+  cleanups.push(() => mirror.close());
+  assert.deepEqual(lines, [
+    "the gateway settings cache is unreadable (EACCES); starting cold",
+  ]);
+  mirror.connected({ name: "c1" }, "u1", true);
+  chmodSync(h0.cachePath, 0o600);
+});
+
+test("a cache of another user is replaced by a snapshot", async () => {
+  const h = harness({
+    cache: { ...warmCache([{ id: "a", revision: 1, value: 1 }]), userId: "u9" },
+  });
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  assert.equal(h.calls[0]!.method, "snapshot");
+  assert.ok(
+    h.lines.includes(
+      "the cached gateway settings are another user's; taking a snapshot",
+    ),
+  );
+  h.calls[0]!.answer({ namespace: NS_A, seq: 0, events: [upsert("b", 1, 2)] });
+  await flush();
+  assert.equal(h.cache().userId, "u1");
+  assert.deepEqual(h.cache().entries, [{ id: "b", revision: 1, value: 2 }]);
+});

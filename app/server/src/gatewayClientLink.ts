@@ -57,7 +57,15 @@
  * `integrations.status`, sent only to an edge that named 1.14 or later.
  * In 1.15 Forgejo, Context7 and Brave get the same status check, and the
  * link remembers the Forgejo instance from hello.
+ *
+ * Gateway client 1.19 (Task-1652): the user's settings profile. After each
+ * published connection the link tells `gatewaySettingsMirror.ts` whether its
+ * handshake named 1.19; against one that did, the mirror catches up through
+ * `settings.subscribe` and `settings.items`, each bounded at 15 s, and keeps
+ * `settings.events` pushes in `DATA_DIR/settings/gateway-settings.json`.
+ * Nothing reads that copy yet, and model links never wait for it.
  */
+import { join } from "node:path";
 import type {
   GatewayCheckReason,
   GatewayCheckUnavailable,
@@ -67,6 +75,7 @@ import {
   mirrorRemoteCredentialProfiles,
   type RemoteCredentialProfile,
 } from "./credentialProfiles.ts";
+import { DATA_DIR } from "./config.ts";
 import { errorText } from "./errors.ts";
 import type { ForgejoGatewayRequest } from "./forgejoClient.ts";
 import {
@@ -89,6 +98,7 @@ import {
   KEYED_API_MAX_REQUEST_BYTES,
   KEYED_API_MINOR,
   LOGIN_CLEAR_MINOR,
+  SETTINGS_MINOR,
   TEMPO_API_MAX_REQUEST_BYTES,
   TEMPO_API_MINOR,
   TOOLS_CHANGED_MINOR,
@@ -109,6 +119,9 @@ import {
   decodeIntegrationStatus,
   decodeKeyedStatusAnswer,
   decodeSlackStatusAnswer,
+  decodeSettingsEventsFrame,
+  decodeSettingsItemsAnswer,
+  decodeSettingsSubscribeAnswer,
   decodeLocalToolsOff,
   decodeLoginEvent,
   decodeApplyAnswer,
@@ -141,6 +154,7 @@ import {
   type GatewayConnectionState,
   type GatewayLink,
 } from "./gatewayLink.ts";
+import { createGatewaySettingsMirror } from "./gatewaySettingsMirror.ts";
 import {
   gatewayCheckReason,
   IntegrationRefusal,
@@ -264,6 +278,8 @@ const MIB = 1024 * 1024;
  */
 const OPEN_CALL_MS = 30_000;
 const PUT_CALL_MS = 30_000;
+/** Bounds one logical settings read (Task-1652 AC11). */
+const SETTINGS_READ_MS = 15_000;
 
 /**
  * Bounds an apply that consumes an upload of `work` bytes (Task-1441 P8a,
@@ -279,8 +295,8 @@ export function uploadApplyCallMs(work: number): number {
 /**
  * What the edge may send this server (Task-1441 P7a, G4): one maximal file
  * answer, 100 MiB plus its 2 MiB headroom, beside 4 MiB of ordinary traffic.
- * The link serves only `accounts.changed`, `logins.event` and
- * `tools.changed`.
+ * The link serves only `accounts.changed`, `logins.event`, `tools.changed`
+ * and `settings.events`.
  */
 const LINK_LIMITS: ConnectionLimits = {
   maxMessageBytes: 102 * MIB,
@@ -366,6 +382,70 @@ export function startGatewayClientLink(
     );
   };
 
+  /**
+   * One bounded settings read (AC11, AC20): the answer, or `undefined` when
+   * it failed, was refused or timed out (logged by code); `retired` settles
+   * with the raw request, which a timeout only cancels.
+   */
+  const settingsRead = <A>(
+    opened: WorkerConnection,
+    method: string,
+    body: object,
+    decode: (payload: Payload) => A,
+  ) => {
+    let retired = Promise.resolve();
+    const answer = boundedToolRequest<A | undefined>(
+      opened,
+      method,
+      encodeClientMessage(body),
+      new AbortController().signal,
+      decode,
+      (code) => {
+        log(`${method}: ${code}`);
+        return undefined;
+      },
+      SETTINGS_READ_MS,
+      (request) => {
+        retired = request.then(
+          () => undefined,
+          () => undefined,
+        );
+      },
+    ).catch((err: unknown) => {
+      log(
+        `${method}: ${failure(err instanceof UndecodableAnswer ? err.cause : err)}`,
+      );
+      return undefined;
+    });
+    return { answer, retired };
+  };
+  const settingsMirror = createGatewaySettingsMirror<WorkerConnection>({
+    cachePath: join(DATA_DIR, "settings", "gateway-settings.json"),
+    port: {
+      snapshot: (opened) =>
+        settingsRead(opened, CLIENT_METHODS.settingsSubscribe, {}, (payload) =>
+          decodeSettingsSubscribeAnswer(payload, false),
+        ),
+      digest: (opened) =>
+        settingsRead(
+          opened,
+          CLIENT_METHODS.settingsSubscribe,
+          { digest: true },
+          (payload) => decodeSettingsSubscribeAnswer(payload, true),
+        ),
+      items: (opened, ids) =>
+        settingsRead(
+          opened,
+          CLIENT_METHODS.settingsItems,
+          { ids },
+          decodeSettingsItemsAnswer,
+        ),
+      ended: (opened) => opened.isEnded,
+    },
+    decodeSnapshot: (json) => decodeSettingsSubscribeAnswer({ json }, false),
+    log,
+  });
+
   const ownsAccountMirror = (opened: WorkerConnection): boolean =>
     !closing &&
     !opened.isEnded &&
@@ -420,8 +500,20 @@ export function startGatewayClientLink(
           else changedWhileConnecting.add(opened);
           return Promise.resolve(encodeControlDone());
         },
+        [CLIENT_METHODS.settingsEvents]: (payload) => {
+          // An undecodable frame makes the mirror take a snapshot.
+          let frame: ReturnType<typeof decodeSettingsEventsFrame> | undefined;
+          try {
+            frame = decodeSettingsEventsFrame(payload);
+          } catch (err) {
+            log(`${CLIENT_METHODS.settingsEvents}: ${errorText(err)}`);
+          }
+          settingsMirror.frame(opened, frame);
+          return Promise.resolve(encodeControlDone());
+        },
       },
       onEnd: (reason) => {
+        settingsMirror.disconnected(opened);
         if (connection === opened) {
           connection = undefined;
           markDisconnected();
@@ -493,6 +585,12 @@ export function startGatewayClientLink(
       if (changedWhileConnecting.has(opened)) relist();
       remoteLoginsReconnected();
       resolveReady(true);
+      // Never awaited: the settings catch-up starts after publication (AC11).
+      settingsMirror.connected(
+        opened,
+        userId,
+        gatewayClientSpeaks(opened.peerVersion, SETTINGS_MINOR),
+      );
       void readIntegrationStatus(opened);
       github.connected(
         gatewayClientSpeaks(opened.peerVersion, GITHUB_API_PAT_MINOR),
@@ -1576,6 +1674,7 @@ export function startGatewayClientLink(
       github.uninstall();
       forgejo.uninstall();
       uninstallTools();
+      settingsMirror.close();
       if (redial) clearTimeout(redial);
       connection?.end("the server link closed");
       mirrorRemoteCredentialProfiles(undefined);
