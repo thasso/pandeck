@@ -42,7 +42,11 @@ import {
 } from "./forward.ts";
 import { createCompatUpstream } from "./compatUpstream.ts";
 import type { TokenEndpoint } from "./claudeRenewal.ts";
-import type { GitPushEvent, GitPushLimits } from "./gitPushRoute.ts";
+import type {
+  GitPushEvent,
+  GitPushLimits,
+  GitPushTimers,
+} from "./gitPushRoute.ts";
 import {
   peerClientId,
   startClientListener,
@@ -155,6 +159,8 @@ export interface GatewayOptions {
   githubGitEndpoint?: TokenEndpoint;
   gitPushLimits?: Partial<GitPushLimits>;
   gitPushDebug?: (event: GitPushEvent) => void;
+  /** Tests only: drive the push route's timers. */
+  gitPushTimers?: GitPushTimers;
   /**
    * Test seam (Task-1567): where the client listener reaches api.github.com
    * (its TLS name unchanged): rule C′, `github.api` and the PAT check.
@@ -385,6 +391,7 @@ export async function startGateway(
         githubApiEndpoint: options.githubApiEndpoint,
         gitPushLimits: options.gitPushLimits,
         gitPushDebug: options.gitPushDebug,
+        gitPushTimers: options.gitPushTimers,
       },
       options.clients,
     );

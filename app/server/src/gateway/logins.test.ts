@@ -51,8 +51,13 @@ let clock = 0;
 
 function harness({
   failPut,
+  onCancel,
   uncertainHoldMs,
-}: { failPut?: (n: number) => boolean; uncertainHoldMs?: number } = {}) {
+}: {
+  failPut?: (n: number) => boolean;
+  onCancel?: (attempt: number) => void;
+  uncertainHoldMs?: number;
+} = {}) {
   let puts = 0;
   const runs: FakeRun[] = [];
   let refuse = false;
@@ -92,7 +97,10 @@ function harness({
         runs.push(run);
         return {
           input: (text) => run.inputs.push(text),
-          cancel: () => run.cancels++,
+          cancel: () => {
+            run.cancels++;
+            onCancel?.(run.cancels);
+          },
           done,
         };
       },
@@ -532,6 +540,70 @@ test("AC15: a failed login's view carries a fixed reason; no log line holds driv
   assert.equal(view.state, "error");
   assert.equal(view.reason, "failed");
   for (const line of h.logs) assert.ok(!line.includes("MARKER"), line);
+});
+
+test("repeated actor end, cancel, clear and close ask a started driver to stop once", async () => {
+  const h = harness();
+  const a = actor("c1");
+  const { loginId, accountId } = h.manager.start(a, { kind: "claude" });
+  const run = h.runs[0]!;
+  h.manager.endActor(a);
+  h.manager.endActor(a);
+  h.manager.cancel(a, loginId);
+  h.manager.clear(accountId);
+  h.manager.close();
+  run.stopped();
+  await flush();
+  assert.equal(run.cancels, 1, "repeated callers must not ask again");
+});
+
+test("forget does not ask a revoked actor's driver to stop again", async () => {
+  const h = harness();
+  const a = actor("c1");
+  const { accountId } = h.manager.start(a, { kind: "claude" });
+  const run = h.runs[0]!;
+  h.manager.endActor(a);
+  h.manager.forget(accountId);
+  run.stopped();
+  await flush();
+  assert.equal(run.cancels, 1, "forget must not ask again");
+  assert.deepEqual(h.removed, [], "forget leaves cleanup to the remover");
+});
+
+test("timeout after cancel does not ask again but still ends the login as timed out", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const h = harness();
+  const a = actor("c1");
+  const { loginId } = h.manager.start(a, { kind: "claude" });
+  const run = h.runs[0]!;
+  h.manager.cancel(a, loginId);
+  vi.advanceTimersByTime(10 * 60_000);
+  run.stopped();
+  await flush();
+  assert.equal(run.cancels, 1, "timeout must not ask again");
+  const view = h.manager.read(a, loginId, 0);
+  assert.equal(view.state, "error");
+  assert.equal(view.reason, "timed_out");
+});
+
+test("a synchronously thrown cancel can be retried until the ask returns", async () => {
+  const failure = new Error("driver cancel threw");
+  const h = harness({
+    onCancel(attempt) {
+      if (attempt === 1) throw failure;
+    },
+  });
+  const a = actor("c1");
+  const { loginId } = h.manager.start(a, { kind: "claude" });
+  const run = h.runs[0]!;
+  assert.throws(() => h.manager.cancel(a, loginId), failure);
+  assert.equal(run.cancels, 1);
+  h.manager.endActor(a);
+  assert.equal(run.cancels, 2);
+  h.manager.close();
+  run.stopped();
+  await flush();
+  assert.equal(run.cancels, 2, "a successful retry must not be repeated");
 });
 
 test("a timed-out driver keeps its slot until it settles", async () => {

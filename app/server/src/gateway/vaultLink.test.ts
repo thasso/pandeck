@@ -818,6 +818,58 @@ test("C2: the vault installs a login's credential only on the edge's commit", as
   assert.match(readFileSync(committed.tokenFile, "utf8"), /claude-def/);
 });
 
+test("a remote cancel whose vault driver throws still refuses the credential commit", async () => {
+  let settle!: () => void;
+  const done = new Promise<void>((resolve) => {
+    settle = resolve;
+  });
+  let complete!: () => void;
+  let cancelCalls = 0;
+  const v = await vault({
+    drivers: {
+      claude(dir) {
+        complete = () => {
+          writeFileSync(
+            join(dir, LOGIN_CREDENTIAL_FILE.claude),
+            JSON.stringify({
+              claudeAiOauth: {
+                accessToken: CLAUDE_ACCESS,
+                expiresAt: expires(),
+              },
+            }),
+          );
+          settle();
+        };
+        return {
+          input() {},
+          cancel() {
+            if (++cancelCalls === 1) throw new Error("fixture cancel failed");
+          },
+          done,
+        };
+      },
+    },
+  });
+  const { start } = await loginLink(v);
+  // Settle without a credential on assertion failure, before either close.
+  open.push({ close: settle });
+  let commitAsks = 0;
+  const login = start("claude-cancel-failed", () => {
+    commitAsks++;
+    return true;
+  });
+  login.run.cancel();
+  await until(
+    () => v.lines.includes(`${VAULT_METHODS.loginCancel}: failed`),
+    "the vault's failed cancel request",
+  );
+  assert.equal(cancelCalls, 1);
+  complete();
+  await assert.rejects(login.run.done, { message: "The login was cancelled." });
+  assert.throws(() => readFileSync(login.tokenFile), { code: "ENOENT" });
+  assert.equal(commitAsks, 0, "the vault must refuse without asking the edge");
+});
+
 test("a login child's credential stays in its directory: ingested, the directory removed, never on the pipe", async () => {
   // The real child side (`loginChildEntry.ts`) over a fake driver, its stdout
   // copied to a file so the test can read what crossed the pipe.

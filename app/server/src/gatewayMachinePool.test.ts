@@ -2597,18 +2597,20 @@ test("rv-1430-03 obligation 4: CONNECT on the model port is refused 403 denied:m
       expect: { host: "api.anthropic.com", path: "/x@y", listed: false },
     },
     {
-      target: "user:pw@api.anthropic.com:443?q=SENTINEL",
+      target:
+        "USERINFO_NAME_SENTINEL:USERINFO_PASSWORD_SENTINEL@api.anthropic.com:443?q=QUERY_SENTINEL",
       bearer: PLACEHOLDER,
       expect: { host: "", path: "api.anthropic.com:443", clientCookie: false },
     },
     {
       // A `@` in the query is never userinfo.
-      target: "api.anthropic.com:443?q=SENTINEL@evil",
+      target: "api.anthropic.com:443?q=QUERY_SENTINEL@EVIL_HOST_SENTINEL",
       bearer: PLACEHOLDER,
       expect: { host: "", path: "api.anthropic.com:443" },
     },
     {
-      target: "/anthropic/x@y#FRAGMENT_SENTINEL@evil?query=SENTINEL",
+      target:
+        "/anthropic/x@y#FRAGMENT_SENTINEL@EVIL_HOST_SENTINEL?query=QUERY_SENTINEL",
       bearer: PLACEHOLDER,
       expect: {
         host: "api.anthropic.com",
@@ -2628,7 +2630,8 @@ test("rv-1430-03 obligation 4: CONNECT on the model port is refused 403 denied:m
       },
     },
     {
-      target: "user:pw@api.anthropic.com:443?q=SENTINEL",
+      target:
+        "USERINFO_NAME_SENTINEL:USERINFO_PASSWORD_SENTINEL@api.anthropic.com:443?q=QUERY_SENTINEL",
       bearer: PLACEHOLDER,
       cookie: true,
       expect: { host: "", path: "api.anthropic.com:443", clientCookie: true },
@@ -2638,7 +2641,7 @@ test("rv-1430-03 obligation 4: CONNECT on the model port is refused 403 denied:m
     const reply = await edgeRaw(
       rig,
       machine,
-      `CONNECT ${c.target} HTTP/1.1\r\nHost: ${c.target.startsWith("/") ? "127.0.0.1" : "api.anthropic.com:443"}\r\nAuthorization: Bearer ${c.bearer}\r\n${c.cookie ? "Cookie: c=SENTINEL\r\n" : ""}\r\n`,
+      `CONNECT ${c.target} HTTP/1.1\r\nHost: ${c.target.startsWith("/") ? "127.0.0.1" : "api.anthropic.com:443"}\r\nAuthorization: Bearer ${c.bearer}\r\n${c.cookie ? "Cookie: c=COOKIE_SENTINEL\r\n" : ""}\r\n`,
     );
     assert.match(reply, /^HTTP\/1\.1 403 /, c.target);
     assert.ok(reply.includes(MARKER), "marked");
@@ -2655,7 +2658,14 @@ test("rv-1430-03 obligation 4: CONNECT on the model port is refused 403 denied:m
         value,
         `${c.target}: ${field}`,
       );
-    for (const text of ["user", "pw", "SENTINEL", "evil"])
+    for (const text of [
+      "USERINFO_NAME_SENTINEL",
+      "USERINFO_PASSWORD_SENTINEL",
+      "QUERY_SENTINEL",
+      "EVIL_HOST_SENTINEL",
+      "FRAGMENT_SENTINEL",
+      "COOKIE_SENTINEL",
+    ])
       assert.ok(!JSON.stringify(record).includes(text), `${c.target}: ${text}`);
   }
   const connectLines = lines.filter(
@@ -2664,7 +2674,15 @@ test("rv-1430-03 obligation 4: CONNECT on the model port is refused 403 denied:m
   assert.equal(connectLines.length, cases.length);
   for (const line of connectLines) {
     assert.match(line, / refused denied:method 403 /);
-    assert.ok(!/user|pw|SENTINEL|evil/.test(line), line);
+    for (const text of [
+      "USERINFO_NAME_SENTINEL",
+      "USERINFO_PASSWORD_SENTINEL",
+      "QUERY_SENTINEL",
+      "EVIL_HOST_SENTINEL",
+      "FRAGMENT_SENTINEL",
+      "COOKIE_SENTINEL",
+    ])
+      assert.ok(!line.includes(text), line);
   }
   assert.equal(upstreams.anthropic.length + upstreams.mcpProxy.length, 0);
   assert.equal(rig.machineLeases().length, 0, "no selection");

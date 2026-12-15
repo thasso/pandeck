@@ -595,6 +595,8 @@ function fakeLogin() {
     claude: (dir, next) => {
       directory = dir;
       events = next;
+      // Settle before gateway close, even if a test fails before completeLogin.
+      open.push({ close: () => complete() });
       // Deliberately ignores cancellation. Even a late successful driver must
       // never ingest a credential for a revoked client.
       return {
@@ -637,6 +639,7 @@ async function completeLogin(run: ReturnType<typeof fakeLogin>) {
 }
 
 test("revocation blocks every push, closes all client connections, cancels logins and revokes leases", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   const run = fakeLogin();
   const gateway = await gatewayWithClients(run.drivers);
   const identity = await enroll(gateway);
@@ -676,6 +679,29 @@ test("revocation blocks every push, closes all client connections, cancels login
   );
   assert.equal(other.isEnded, false);
   await other.request(CLIENT_METHODS.listAccounts, encodeClientMessage({}));
+});
+
+test("event revocation followed by the registry poll cancels an unsettled login once", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const run = fakeLogin();
+  const gateway = await gatewayWithClients(run.drivers);
+  const identity = await enroll(gateway);
+  const connection = await dialClient(gateway, identity);
+  const login = await startLogin(connection);
+
+  gateway.clients!.registry.revoke(identity.clientId);
+  run.events().output("must not push");
+  await connection.ended;
+  assert.equal(run.cancels(), 1, "the event route cancelled the driver");
+  await vi.advanceTimersByTimeAsync(250);
+  assert.equal(run.cancels(), 1, "the registry poll must not ask again");
+
+  await completeLogin(run);
+  await vi.waitFor(() =>
+    assert.ok(
+      !gateway.clients!.registry.accountsOf("u1").includes(login.accountId),
+    ),
+  );
 });
 
 test("the timer notices an admin process revocation without a call or push, including a disconnected login", async () => {

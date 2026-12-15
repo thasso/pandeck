@@ -164,6 +164,7 @@ import {
   type GitPushEvent,
   type GitPushLimits,
   type GitPushRoute,
+  type GitPushTimers,
 } from "./gitPushRoute.ts";
 import type { TokenEndpoint } from "./claudeRenewal.ts";
 import type { CredentialOutcome, EdgeTools, UploadScope } from "./edgeTools.ts";
@@ -482,6 +483,8 @@ interface ClientListenerDeps {
   apiKeyEndpoints?: Partial<Record<KeyedService, TokenEndpoint>> | undefined;
   /** Test seam: the push route's stamps, numbers only. */
   gitPushDebug?: ((event: GitPushEvent) => void) | undefined;
+  /** Tests only: drive the push route's timers. */
+  gitPushTimers?: GitPushTimers | undefined;
 }
 
 export interface RunningClientListener {
@@ -1944,6 +1947,7 @@ export async function startClientListener(
       ...deps.gitPushLimits,
     },
     debug: deps.gitPushDebug,
+    timers: deps.gitPushTimers,
   });
   // Only the model server offers the push protocol; `mutualTls` and the
   // client server stay without ALPN.

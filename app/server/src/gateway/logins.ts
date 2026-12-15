@@ -146,6 +146,7 @@ interface Login {
   phase: "waiting" | "started";
   run?: LoginRun;
   cancelled: boolean;
+  cancelAsked: boolean;
   timedOut: boolean;
   /**
    * The vault was told to move the credential in: from then on nothing takes
@@ -359,7 +360,12 @@ export function createLoginManager(deps: LoginManagerDeps): LoginManager {
     login.cancelled = true;
     if (login.phase === "started") {
       try {
-        login.run?.cancel();
+        // A synchronous throw leaves the ask retryable. The remote port
+        // returns before delivery; a later link failure does not reopen it.
+        if (login.run && !login.cancelAsked) {
+          login.run.cancel();
+          login.cancelAsked = true;
+        }
       } finally {
         if (
           firstCancel &&
@@ -611,6 +617,7 @@ export function createLoginManager(deps: LoginManagerDeps): LoginManager {
         account,
         phase: "waiting",
         cancelled: false,
+        cancelAsked: false,
         timedOut: false,
         committing: false,
         forgotten: false,
