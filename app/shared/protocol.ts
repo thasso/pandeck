@@ -449,6 +449,8 @@ export interface CredentialProfileSummary {
    * account, nor while the credential gateway is off.
    */
   loginStuck?: true;
+  /** The gateway is running a login for this account that this server is not driving. */
+  gatewayLoginRunning?: true;
   /** Where this account is currently used. Only present when explicitly requested. */
   usage?: CredentialProfileUsage;
 }

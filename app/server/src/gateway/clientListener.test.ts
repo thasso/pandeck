@@ -925,6 +925,84 @@ test("the page's operations reach clients: a take-over ends the client's login a
   run.complete();
 });
 
+test("logins.clear scopes Clear to the certificate's user and reports loginRunning only to 1.17 peers", async () => {
+  const run = fakeLogin();
+  const gateway = await gatewayWithClients(run.drivers);
+  const identity = await enroll(gateway);
+  const modernPushes: { method: string; json: unknown }[] = [];
+  const oldPushes: typeof modernPushes = [];
+  const modern = await dialClient(gateway, identity, undefined, modernPushes);
+  const old = await dialClient(gateway, identity, undefined, oldPushes, {
+    ...GATEWAY_CLIENT_PROTOCOL,
+    version: "gateway-client/1.16",
+  });
+  const other = await dialClient(gateway, await enroll(gateway, "u2"));
+  const list = async (client: WorkerConnection) =>
+    (await client.request(CLIENT_METHODS.listAccounts, encodeClientMessage({})))
+      .json;
+  const lastPush = (pushes: typeof modernPushes) =>
+    pushes
+      .filter(({ method }) => method === CLIENT_METHODS.accountsChanged)
+      .at(-1)?.json;
+  const clear = (client: WorkerConnection, json: object) =>
+    client.request(CLIENT_METHODS.loginClear, encodeClientMessage(json));
+  const accountId = "claude-a";
+  const account = {
+    id: accountId,
+    provider: "claude",
+    name: "Claude A",
+    enabled: true,
+    needsLogin: false,
+  };
+  const listed = (loginRunning: boolean) => ({
+    accounts: [{ ...account, loginRunning }],
+  });
+  assert.deepEqual(await list(modern), listed(false));
+  assert.deepEqual(await list(old), { accounts: [account] });
+
+  const ops = gateway.clients!.userOperations;
+  const session = {
+    kind: "session" as const,
+    id: "s1",
+    userId: "u1",
+    active: () => true,
+  };
+  const { loginId } = ops.startLogin(session, { kind: "claude", accountId });
+  try {
+    assert.deepEqual(await list(modern), listed(true));
+    assert.deepEqual(lastPush(modernPushes), listed(true));
+    assert.deepEqual(await list(other), { accounts: [] });
+    assert.deepEqual(await list(old), { accounts: [account] });
+    // Account metadata pushes still go to old peers even while a login runs.
+    gateway.clients!.accountsChanged();
+    await list(old);
+    assert.deepEqual(lastPush(oldPushes), { accounts: [account] });
+
+    await assert.rejects(clear(other, { accountId }), {
+      code: "unknown_account",
+    });
+    await assert.rejects(clear(modern, { accountId, userId: "u1" }), {
+      code: "invalid_params",
+    });
+    await assert.rejects(clear(modern, { accountId, extra: true }), {
+      code: "invalid_params",
+    });
+    assert.equal(run.cancels(), 0);
+    assert.deepEqual(await list(modern), listed(true));
+
+    assert.deepEqual((await clear(modern, { accountId })).json, {});
+    assert.equal(run.cancels(), 1);
+    assert.deepEqual(await list(modern), listed(false));
+    assert.deepEqual(lastPush(modernPushes), listed(false));
+    assert.deepEqual(await list(old), { accounts: [account] });
+  } finally {
+    run.complete();
+  }
+  await vi.waitFor(() =>
+    assert.equal(ops.readLogin(session, loginId, 0).state, "cancelled"),
+  );
+});
+
 test("accounts.update validates the whole patch, persists partial edits, and scopes account pushes to each certificate's user", async () => {
   const gateway = await gatewayWithClients();
   const clients = gateway.clients!;
@@ -5359,7 +5437,7 @@ test("a gateway-client 1.6 peer still connects to a 1.15 edge and is served", as
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.16");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.17");
   assert.equal(fake.seen.length, 0);
 });
 
@@ -6192,7 +6270,7 @@ test("tool exposure: localToolsOff and tools.changed reach only a 1.13 connectio
     );
   for (const name of ["a113", "b113"])
     assert.ok(
-      lines.includes(`client ${ids.get(name)} speaks gateway-client/1.16`),
+      lines.includes(`client ${ids.get(name)} speaks gateway-client/1.17`),
     );
   assert.ok(!lines.some((line) => line.includes("tools.changed: failed")));
 });

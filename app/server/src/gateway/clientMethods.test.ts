@@ -34,6 +34,7 @@ import {
   GATEWAY_CLIENT_VERSION,
   GITHUB_API_FAILURES,
   GIT_CREDENTIAL_FAILURES,
+  LOGIN_CLEAR_MINOR,
   PREPARE_ANSWER_MAX_BYTES,
   TEMPO_API_MINOR,
   TOOLS_CHANGED_MINOR,
@@ -62,6 +63,7 @@ import {
   decodeIntegration,
   decodeIntegrationSet,
   decodeIntegrationStatusRequest,
+  decodeLoginClear,
   decodeSlackStatusAnswer,
   INTEGRATION_STATUS_MINOR,
 } from "./clientMethods.ts";
@@ -80,8 +82,8 @@ function invalidParams(run: () => unknown): void {
 }
 
 describe("the version", () => {
-  test("is 1.16; every 1.x peer is compatible, another major is not", () => {
-    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.16");
+  test("is 1.17; every 1.x peer is compatible, another major is not", () => {
+    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.17");
     const { compatible } = GATEWAY_CLIENT_PROTOCOL;
     expect(compatible("gateway-client/1.0")).toBe(true);
     expect(compatible("gateway-client/1.1")).toBe(true);
@@ -100,6 +102,7 @@ describe("the version", () => {
     expect(compatible("gateway-client/1.14")).toBe(true);
     expect(compatible("gateway-client/1.15")).toBe(true);
     expect(compatible("gateway-client/1.16")).toBe(true);
+    expect(compatible("gateway-client/1.17")).toBe(true);
     expect(compatible("gateway-client/2.0")).toBe(false);
     expect(compatible("gateway-client/0.9")).toBe(false);
     expect(compatible("gateway-control/1.1")).toBe(false);
@@ -135,7 +138,54 @@ describe("the version", () => {
   });
 });
 
+test("1.17 accounts retain loginRunning; old lists omit it and malformed flags are refused", () => {
+  const account = {
+    id: "claude-a",
+    provider: "claude",
+    name: "A",
+    needsLogin: false,
+    enabled: true,
+  };
+  const decode = (row: object) => decodeAccounts({ json: { accounts: [row] } });
+  expect(decode(account)).toEqual([account]);
+  for (const loginRunning of [true, false]) {
+    const row = { ...account, loginRunning };
+    expect(decode(row)).toEqual([row]);
+  }
+  for (const loginRunning of ["yes", 1, null])
+    expect(() => decode({ ...account, loginRunning })).toThrow(
+      "account list is malformed",
+    );
+});
+
 describe("the edge's request decoders", () => {
+  test("1.17 logins.clear takes just a valid account id", () => {
+    expect(CLIENT_METHODS.loginClear).toBe("logins.clear");
+    expect(LOGIN_CLEAR_MINOR).toBe(17);
+    expect(gatewayClientSpeaks(GATEWAY_CLIENT_VERSION, LOGIN_CLEAR_MINOR)).toBe(
+      true,
+    );
+    expect(gatewayClientSpeaks("gateway-client/1.16", LOGIN_CLEAR_MINOR)).toBe(
+      false,
+    );
+    expect(decodeLoginClear({ json: { accountId: "claude-a" } })).toBe(
+      "claude-a",
+    );
+    for (const json of [
+      {},
+      { accountId: "bad/id" },
+      { accountId: "claude-a", userId: "u1" },
+      { accountId: "claude-a", extra: false },
+    ])
+      invalidParams(() => decodeLoginClear({ json }));
+    invalidParams(() =>
+      decodeLoginClear({
+        json: { accountId: "claude-a" },
+        text: { extra: "" },
+      }),
+    );
+  });
+
   test("1.16 accounts.update takes only an id and at least one typed field", () => {
     expect(CLIENT_METHODS.updateAccount).toBe("accounts.update");
     expect(ACCOUNT_UPDATE_MINOR).toBe(16);

@@ -63,6 +63,7 @@ import {
   CLEAR_UNFINISHED_LOGIN_LABEL,
   isSubscriptionAccountKind,
   loginStuckText,
+  gatewayLoginRunningText,
   OPENAI_COMPATIBLE_THINKING_FORMATS,
   type ForgejoGatewayView,
   type GithubGatewayPatView,
@@ -752,10 +753,15 @@ export function CredentialProfileCard({
   /** What only this kind of account has, such as an endpoint's fields. */
   children?: React.ReactNode;
 }) {
-  const loginStuck =
-    profile.loginStuck === true &&
-    ACCOUNT_KINDS[profile.provider].credential === "login";
-  const clearsLogin = loginStuck && onClearLogin !== undefined;
+  const loginNote =
+    ACCOUNT_KINDS[profile.provider].credential !== "login"
+      ? undefined
+      : profile.gatewayLoginRunning
+        ? gatewayLoginRunningText(profile.name)
+        : profile.loginStuck
+          ? loginStuckText(profile.name)
+          : undefined;
+  const clearsLogin = loginNote !== undefined && onClearLogin !== undefined;
   return (
     <SettingsCard>
       <div className="flex min-w-0 items-start justify-between gap-2">
@@ -794,10 +800,8 @@ export function CredentialProfileCard({
               {profile.health.reason ? ` · ${profile.health.reason}` : ""}
             </p>
           ) : null}
-          {loginStuck ? (
-            <p className="mt-1 text-xs text-destructive">
-              {loginStuckText(profile.name)}
-            </p>
+          {loginNote ? (
+            <p className="mt-1 text-xs text-destructive">{loginNote}</p>
           ) : null}
         </div>
         {onRename || onDelete ? (

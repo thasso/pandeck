@@ -39,8 +39,11 @@ const { updateSlackSettings } = await import("./slackSettings.ts");
 const forgejoSettings = await import("./forgejoSettings.ts");
 const { WorkerConnection, WorkerMethodError } =
   await import("./workerProtocol/connection.ts");
-const { socketEndpoint } =
-  await import("./workerProtocol/unixSocketTransport.ts");
+const transport = await import("./workerProtocol/unixSocketTransport.ts");
+const { socketEndpoint } = transport;
+const { createInProcessTransport } =
+  await import("./workerProtocol/inProcessTransport.ts");
+const { FrameDecoder } = await import("./workerProtocol/codec.ts");
 const { CLIENT_METHODS, GATEWAY_CLIENT_PROTOCOL, encodeClientMessage } =
   await import("./gateway/clientMethods.ts");
 const {
@@ -605,6 +608,198 @@ function linkTo(socketPath: string) {
   open.push(link);
   return link;
 }
+
+test.each([
+  { operation: "initial list", listFirst: true },
+  { operation: "Clear", listFirst: true },
+  { operation: "metadata update", listFirst: true },
+  { operation: "metadata update", listFirst: false },
+  { operation: "delete", listFirst: true },
+  { operation: "first login", listFirst: true },
+  { operation: "compatible save", listFirst: true },
+])(
+  "applies coalesced account snapshots in wire order ($operation, list first: $listFirst)",
+  async ({ operation, listFirst }) => {
+    const { clearUnfinishedProfileLogin } = await import("./loginHolds.ts");
+    const { createRemoteAccount, deleteRemoteAccount } =
+      await import("./remoteLogins.ts");
+    const { createRemoteCompatAccount } =
+      await import("./remoteCompatAccounts.ts");
+    const [client, edge] = createInProcessTransport();
+    const dial = vi
+      .spyOn(transport, "dialUnixSocket")
+      .mockResolvedValue(client);
+    open.push({ close: () => dial.mockRestore() });
+
+    const account =
+      operation === "compatible save"
+        ? {
+            id: "openai-compatible-ordered",
+            provider: "openai-compatible",
+            name: "Compatible",
+            enabled: true,
+            needsLogin: false,
+            endpoint: {
+              baseUrl: "",
+              apiKeyConfigured: false,
+              thinkingFormat: "none",
+              models: [],
+              revision: 1,
+            },
+          }
+        : {
+            id: "claude-ordered",
+            provider: "claude",
+            name: "First login",
+            enabled: true,
+            needsLogin: true,
+            ...(listFirst ? { loginRunning: true } : {}),
+          };
+    const afterList = {
+      ...account,
+      name: "From list",
+      ...(listFirst && account.provider === "claude"
+        ? { loginRunning: false }
+        : {}),
+    };
+    const finalAccounts = listFirst
+      ? []
+      : [{ ...account, name: "Earlier push" }];
+    const loginId = "ordered-login";
+    const batchOrder: string[] = [];
+    let batch: Uint8Array[] | undefined;
+    let listed = 0;
+    let writes = 0;
+    let pushed: Promise<unknown> | undefined;
+    const peer = new WorkerConnection(
+      {
+        ...edge,
+        write(bytes, onFlushed) {
+          if (!batch) return edge.write(bytes, onFlushed);
+          assert.equal(onFlushed, undefined);
+          batch.push(bytes);
+        },
+      },
+      {
+        protocol: listFirst
+          ? GATEWAY_CLIENT_PROTOCOL
+          : { ...GATEWAY_CLIENT_PROTOCOL, version: "gateway-client/1.16" },
+        handshake: { role: "server", admit: () => undefined },
+        handlers: {
+          [CLIENT_METHODS.hello]: async () =>
+            encodeClientMessage({ clientId: "c-fixture", userId: "u-fixture" }),
+          [CLIENT_METHODS.reconcileWorker]: async () =>
+            encodeClientMessage({ revoked: [] }),
+          [CLIENT_METHODS.listAccounts]: async () => {
+            listed++;
+            if (listed === 1 && operation !== "initial list") {
+              return encodeClientMessage({
+                accounts:
+                  operation === "first login" || operation === "compatible save"
+                    ? []
+                    : [account],
+              });
+            }
+            batch = [];
+            const push = () => {
+              pushed = peer.request(
+                CLIENT_METHODS.accountsChanged,
+                encodeClientMessage({ accounts: finalAccounts }),
+              );
+            };
+            if (listFirst) queueMicrotask(() => queueMicrotask(push));
+            else push();
+            // Flush the actual WorkerConnection response and push as one read,
+            // without relying on a socket to coalesce separate small writes.
+            setImmediate(() => {
+              const bytes = Buffer.concat(batch!);
+              batch = undefined;
+              new FrameDecoder().push(bytes, (frame) => {
+                if (
+                  frame.type === "request" &&
+                  frame.method === CLIENT_METHODS.accountsChanged
+                )
+                  batchOrder.push("push");
+                if (frame.type === "response") batchOrder.push("list");
+              });
+              edge.write(bytes);
+            });
+            return encodeClientMessage({ accounts: [afterList] });
+          },
+          ...Object.fromEntries(
+            [
+              CLIENT_METHODS.loginClear,
+              CLIENT_METHODS.updateAccount,
+              CLIENT_METHODS.removeAccount,
+              CLIENT_METHODS.compatSave,
+              CLIENT_METHODS.loginStart,
+            ].map((method) => [
+              method,
+              async () => {
+                writes++;
+                if (method === CLIENT_METHODS.loginStart) {
+                  // Finish the local run too; the link queues this event until the start answers.
+                  void peer.request(
+                    CLIENT_METHODS.loginEvent,
+                    encodeClientMessage({
+                      loginId,
+                      accountId: account.id,
+                      event: { type: "state", state: "cancelled" },
+                    }),
+                  );
+                  return encodeClientMessage({
+                    loginId,
+                    accountId: account.id,
+                  });
+                }
+                return encodeClientMessage(
+                  method === CLIENT_METHODS.compatSave
+                    ? { accountId: account.id }
+                    : {},
+                );
+              },
+            ]),
+          ),
+        },
+      },
+    );
+    open.push({ close: () => peer.end("fixture done") });
+    const link = linkTo("in-memory");
+    assert.equal(await link.ready, true);
+
+    if (operation === "Clear") {
+      assert.equal(
+        profiles.credentialProfileSummaryById(account.id)?.gatewayLoginRunning,
+        true,
+      );
+      await clearUnfinishedProfileLogin(account.id);
+    } else if (operation === "metadata update") {
+      await profiles.patchSettingsCredentialProfile(account.id, {
+        name: "From list",
+      });
+    } else if (operation === "delete") {
+      await deleteRemoteAccount(account.id);
+    } else if (operation === "first login") {
+      assert.equal(
+        await createRemoteAccount("claude", account.name),
+        account.id,
+      );
+    } else if (operation === "compatible save") {
+      assert.equal(await createRemoteCompatAccount(account.name), account.id);
+    }
+    await pushed;
+    assert.deepEqual(
+      batchOrder,
+      listFirst ? ["list", "push"] : ["push", "list"],
+    );
+    assert.equal(listed, operation === "initial list" ? 1 : 2);
+    assert.equal(writes, operation === "initial list" ? 0 : 1);
+    assert.equal(
+      profiles.credentialProfileSummaryById(account.id)?.name,
+      listFirst ? undefined : "From list",
+    );
+  },
+);
 
 test("the real edge listing gives client mode exactly the three Confluence reads, the download and the two writes (Task-1463 P6b, Task-1441 P7a)", async () => {
   // The edge's own listing, as its `tools.list` answers it (Task-1439 P2).

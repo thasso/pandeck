@@ -606,6 +606,22 @@ account whose models cannot be listed is reported as such rather than guessed.
 It reads only, so Plan mode keeps it. First-run guided setup uses it to ask
 which models the picker shows (`onboarding.md`).
 
+### Clear a gateway login
+
+With gateway-client 1.17 or later, if the gateway is running a login that this
+Pandeck server is not driving, Settings offers Clear instead of Connect. The
+card says: "A login for `<name>` is still running on the gateway. If you are not
+signing in to it anywhere else, choose Clear the unfinished login. An account
+that never finished a login is removed."
+
+Clear stops whichever login is current when the gateway receives the request. A
+committing login finishes, and the gateway removes a cancelled first-login
+account once its driver settles. Pandeck does not repeat Clear on its own. If
+the result is not confirmed, Settings shows the same warning as for an
+[unconfirmed account update](#openai-compatible-accounts). A Clear requested
+through the API on an older gateway sends nothing and answers "the gateway does
+not support clearing a login yet; update it".
+
 ### OpenAI-compatible accounts
 
 An OpenAI-compatible endpoint is an account of its own

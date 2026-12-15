@@ -595,6 +595,70 @@ describe("login-stuck Clear in the accounts section", () => {
   });
 });
 
+test("a gateway login note replaces Connect with Clear until the gateway stops reporting the login", async () => {
+  let running = true;
+  const requests: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const path = new URL(url, "http://localhost").pathname;
+      requests.push(`${init?.method ?? "GET"} ${path}`);
+      if (path.endsWith("/login/clear")) {
+        running = false;
+        return Response.json({ ok: true });
+      }
+      if (path === "/api/credential-profiles")
+        return Response.json({
+          profiles: [
+            {
+              ...profile("ready"),
+              ...(running ? { gatewayLoginRunning: true } : {}),
+            },
+          ],
+        });
+      return Response.json({});
+    }),
+  );
+  try {
+    const view = mount(
+      <SettingsPage
+        {...({
+          section: "claude-sdk",
+          models: [],
+          accountModels: [],
+          credentialProfiles: [],
+          projects: [],
+          settings: settingsFixture,
+          onUpdate: () => {},
+        } as unknown as Parameters<typeof SettingsPage>[0])}
+      />,
+    );
+    await act(async () => {});
+    const note =
+      "A login for Claude personal is still running on the gateway. If you are not signing in to it anywhere else, choose Clear the unfinished login. An account that never finished a login is removed.";
+    expect(view.container.textContent).toContain(note);
+    expect(view.container.textContent).not.toContain(
+      loginStuckText("Claude personal"),
+    );
+    expect(button(view.container, "Reconnect")).toBeUndefined();
+    requests.length = 0;
+    await act(async () =>
+      button(view.container, CLEAR_UNFINISHED_LOGIN_LABEL)!.click(),
+    );
+    expect(requests).toEqual([
+      "POST /api/credential-profiles/claude-default/login/clear",
+      "GET /api/credential-profiles",
+    ]);
+    expect(view.container.textContent).not.toContain(note);
+    expect(
+      button(view.container, CLEAR_UNFINISHED_LOGIN_LABEL),
+    ).toBeUndefined();
+    expect(button(view.container, "Reconnect")).toBeDefined();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 /**
  * Task-1402 B1: one login dialog for Claude and OpenAI (AC1, AC6, AC8). The
  * dialog is the real one over a fake socket; no login runs.

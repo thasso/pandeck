@@ -160,6 +160,7 @@ const KINDS: Record<string, () => Harness> = {
         cancels.push(loginId);
         return "cancelled";
       },
+      clear: async () => {},
       remove: async () => {},
     });
     return {

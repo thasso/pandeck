@@ -70,6 +70,7 @@ function fakePort() {
       calls.push(`cancel ${loginId}`);
       return cancelAnswer.value;
     },
+    clear: async () => {},
     remove: async () => {},
   });
   return { calls, starts, uninstall, cancelAnswer };

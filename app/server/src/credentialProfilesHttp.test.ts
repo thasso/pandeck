@@ -250,16 +250,266 @@ test("HTTP endpoint accounts CRUD, metadata, Test and origin edit persist separa
   }
 }, 40_000);
 
+/** Both mutation route fixtures use the real app and link with an isolated home/data dir. */
+async function startClientProfileApp(tmp: string, token: string) {
+  const home = join(tmp, "h");
+  const data = join(tmp, "d");
+  mkdirSync(home);
+  mkdirSync(data);
+  writeFileSync(join(tmp, "app.json"), JSON.stringify({ dataDir: data }));
+  const reservation = createServer();
+  const port = await listen(reservation);
+  await new Promise<void>((done) => reservation.close(() => done()));
+  const child = spawn(
+    process.execPath,
+    ["--import", "tsx", resolve("src/index.ts")],
+    {
+      cwd: resolve("."),
+      detached: true,
+      stdio: "ignore",
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        DATA_DIR: data,
+        PI_OFFLINE: "1",
+        NODE_ENV: "test",
+        ASSISTANT_CWD: tmp,
+        ASSISTANT_CONFIG: join(tmp, "app.json"),
+        ASSISTANT_TOKEN: token,
+        ASSISTANT_HOST: "127.0.0.1",
+        ASSISTANT_PORT: String(port),
+        ASSISTANT_GATEWAY_RELAY: `${join(tmp, "relay")},1`,
+        ASSISTANT_BACKGROUND_FETCH: "0",
+        ASSISTANT_BACKGROUND_PR_SYNC: "0",
+      },
+    },
+  );
+  return { child, port };
+}
+
+test("HTTP Clear uses gateway 1.17, reconciles each attempt once and refuses a 1.16 peer", async () => {
+  const tmp = mkdtempSync("/tmp/cc");
+  const token = "fixture-account-clear-auth";
+  const accountId = "claude-a";
+  const account = {
+    id: accountId,
+    provider: "claude",
+    name: "Gateway Claude",
+    enabled: true,
+    needsLogin: false,
+  };
+  let loginRunning = true;
+  let version = GATEWAY_CLIENT_PROTOCOL.version;
+  let publishedPeer: WorkerConnection | undefined;
+  let listFails = false;
+  let clearFails = false;
+  let listCalls = 0;
+  const clears: unknown[] = [];
+  const peers = new Set<WorkerConnection>();
+  const snapshot = () => ({
+    accounts: [
+      version === "gateway-client/1.16"
+        ? account
+        : { ...account, loginRunning },
+    ],
+  });
+  const relay = createSocketServer((socket) => {
+    const peer = new WorkerConnection(socketEndpoint(socket), {
+      protocol: { ...GATEWAY_CLIENT_PROTOCOL, version },
+      handshake: { role: "server", admit: () => undefined },
+      handlers: {
+        [CLIENT_METHODS.hello]: async () =>
+          encodeClientMessage({ clientId: "c-fixture", userId: "u-fixture" }),
+        [CLIENT_METHODS.reconcileWorker]: async () =>
+          encodeClientMessage({ revoked: [] }),
+        [CLIENT_METHODS.toolsList]: async () =>
+          encodeClientMessage({ tools: [] }),
+        [CLIENT_METHODS.integrationStatus]: async () => {
+          // The real link asks for status only after it publishes the connection.
+          publishedPeer = peer;
+          return encodeClientMessage({
+            connected: false,
+            connectWith: "token",
+          });
+        },
+        [CLIENT_METHODS.listAccounts]: async () => {
+          listCalls++;
+          if (listFails) throw new Error("fixture list failure");
+          return encodeClientMessage(snapshot());
+        },
+        [CLIENT_METHODS.loginClear]: async ({ json }) => {
+          clears.push(json);
+          if ((json as { accountId?: string }).accountId !== accountId)
+            throw new WorkerMethodError(
+              "unknown_account",
+              "fixture refusal text",
+            );
+          loginRunning = false;
+          if (clearFails) throw new Error("fixture failure after Clear");
+          return encodeClientMessage({});
+        },
+      },
+    });
+    peers.add(peer);
+    void peer.ended.then(() => peers.delete(peer));
+  });
+  const peer = () => [...peers].at(-1)!;
+  let child: ChildProcess | undefined;
+  let browser: WebSocket | undefined;
+  try {
+    relay.listen(join(tmp, "relay"));
+    await once(relay, "listening");
+    const app = await startClientProfileApp(tmp, token);
+    child = app.child;
+    const request = async (path = "", method = "GET") => {
+      const response = await fetch(
+        `http://127.0.0.1:${app.port}/api/credential-profiles${path}`,
+        {
+          method,
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(6000),
+        },
+      );
+      return {
+        status: response.status,
+        body: (await response.json()) as {
+          profiles?: CredentialProfileSummary[];
+        },
+      };
+    };
+    const clear = (id = accountId) => request(`/${id}/login/clear`, "POST");
+    const running = async () =>
+      (await request()).body.profiles?.find((p) => p.id === accountId)
+        ?.gatewayLoginRunning;
+    const pushAccounts = () =>
+      peer().request(
+        CLIENT_METHODS.accountsChanged,
+        encodeClientMessage(snapshot()),
+      );
+    const restartLogin = async () => {
+      loginRunning = true;
+      await pushAccounts();
+      assert.equal(await running(), true);
+    };
+    const failed = (error: string) => ({ status: 400, body: { error } });
+    const s4 =
+      "The credential gateway didn't confirm this change, so Settings may be out of date. Check the account before trying again.";
+    const ok = { status: 200, body: { ok: true } };
+    await vi.waitFor(async () => assert.equal(await running(), true), {
+      timeout: 25_000,
+    });
+    assert.equal((await request(`/${accountId}/login/clear`)).status, 405);
+    assert.deepEqual(clears, []);
+    assert.equal(listCalls, 1);
+
+    const socket = new WebSocket(`ws://127.0.0.1:${app.port}/ws`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    browser = socket;
+    let invalidations = 0;
+    let lastPong: string | undefined;
+    socket.on("message", (data) => {
+      const message = JSON.parse(data.toString()) as {
+        type: string;
+        id?: string;
+      };
+      if (message.type === "accountHealthChanged") invalidations++;
+      if (message.type === "pong") lastPong = message.id;
+    });
+    await once(socket, "open");
+    const drain = async (id: string) => {
+      socket.send(JSON.stringify({ type: "ping", id }));
+      await vi.waitFor(() => assert.equal(lastPong, id));
+      const count = invalidations;
+      invalidations = 0;
+      return count;
+    };
+    await drain("before-clear");
+    assert.deepEqual(await clear(), ok);
+    assert.equal(await running(), undefined);
+    assert.equal(listCalls, 2);
+    assert.equal(await drain("after-clear"), 1);
+
+    await restartLogin();
+    assert.equal(await drain("after-restart"), 1);
+    clearFails = true;
+    assert.deepEqual(await clear(), failed(s4));
+    assert.equal(await running(), undefined);
+    assert.equal(listCalls, 3);
+
+    await restartLogin();
+    listFails = true;
+    assert.deepEqual(await clear(), failed(s4));
+    assert.equal(await running(), true);
+    assert.equal(listCalls, 4);
+    listFails = false;
+    const lostPeer = peer();
+    lostPeer.end("fixture redial");
+    await vi.waitFor(
+      async () => {
+        assert.ok(publishedPeer && publishedPeer !== lostPeer);
+        assert.equal(await running(), undefined);
+      },
+      { timeout: 8_000 },
+    );
+    assert.equal(listCalls, 5);
+
+    await restartLogin();
+    clearFails = false;
+    listFails = true;
+    assert.deepEqual(await clear(), ok);
+    assert.equal(await running(), true);
+    assert.equal(listCalls, 6);
+    await pushAccounts();
+    assert.equal(await running(), undefined);
+
+    listFails = false;
+    assert.deepEqual(
+      await clear("claude-missing"),
+      failed("Credential profile not found."),
+    );
+    assert.equal(listCalls, 7);
+    assert.deepEqual(
+      clears,
+      [
+        { accountId },
+        { accountId },
+        { accountId },
+        { accountId },
+        { accountId: "claude-missing" },
+      ],
+      "each click sends exactly one strict payload, even across a redial",
+    );
+
+    version = "gateway-client/1.16";
+    const modernPeer = peer();
+    modernPeer.end("fixture older peer");
+    await vi.waitFor(
+      () => assert.ok(publishedPeer && publishedPeer !== modernPeer),
+      {
+        timeout: 8_000,
+      },
+    );
+    assert.deepEqual(
+      await clear(),
+      failed("the gateway does not support clearing a login yet; update it"),
+    );
+    assert.equal(clears.length, 5);
+    assert.equal(listCalls, 8);
+  } finally {
+    browser?.terminate();
+    if (child) await stop(child);
+    for (const connection of peers) connection.end("fixture closed");
+    await new Promise<void>((done) => relay.close(() => done()));
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}, 40_000);
+
 test.each(["gateway-client/1.16", "gateway-client/1.15"])(
   "HTTP metadata PATCH through a client link speaking to %s",
   async (version) => {
     const tmp = mkdtempSync("/tmp/cu");
-    const home = join(tmp, "h");
-    const data = join(tmp, "d");
     const socketPath = join(tmp, "relay");
-    mkdirSync(home);
-    mkdirSync(data);
-    writeFileSync(join(tmp, "app.json"), JSON.stringify({ dataDir: data }));
     const accountId = "claude-a";
     const token = "fixture-account-patch-auth";
     let account = {
@@ -317,33 +567,9 @@ test.each(["gateway-client/1.16", "gateway-client/1.15"])(
     try {
       relay.listen(socketPath);
       await once(relay, "listening");
-      const reservation = createServer();
-      const port = await listen(reservation);
-      await new Promise<void>((done) => reservation.close(() => done()));
-      child = spawn(
-        process.execPath,
-        ["--import", "tsx", resolve("src/index.ts")],
-        {
-          cwd: resolve("."),
-          detached: true,
-          stdio: "ignore",
-          env: {
-            PATH: process.env.PATH,
-            HOME: home,
-            DATA_DIR: data,
-            PI_OFFLINE: "1",
-            NODE_ENV: "test",
-            ASSISTANT_CWD: tmp,
-            ASSISTANT_CONFIG: join(tmp, "app.json"),
-            ASSISTANT_TOKEN: token,
-            ASSISTANT_HOST: "127.0.0.1",
-            ASSISTANT_PORT: String(port),
-            ASSISTANT_GATEWAY_RELAY: `${socketPath},1`,
-            ASSISTANT_BACKGROUND_FETCH: "0",
-            ASSISTANT_BACKGROUND_PR_SYNC: "0",
-          },
-        },
-      );
+      const app = await startClientProfileApp(tmp, token);
+      child = app.child;
+      const { port } = app;
       const request = async (id?: string, patch?: object) => {
         const response = await fetch(
           `http://127.0.0.1:${port}/api/credential-profiles${id ? `/${id}` : ""}`,

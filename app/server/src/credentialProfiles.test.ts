@@ -693,6 +693,47 @@ test("client mode: an account's readiness comes from the gateway, not from a loc
   assert.equal(openAiProfileHasCredential("codex-ready"), false);
 });
 
+test("client mode: gateway login activity is a profile change, separate from a local connecting run and loginStuck", () => {
+  const account = {
+    id: "claude-gateway",
+    provider: "claude" as const,
+    name: "Gateway",
+    enabled: true,
+    needsLogin: false,
+  };
+  const changes: string[] = [];
+  const unsubscribe = subscribeCredentialProfileChanges((id) =>
+    changes.push(id),
+  );
+  const summary = () => credentialProfileSummaryById(account.id);
+  try {
+    mirrorRemoteCredentialProfiles([account]);
+    changes.length = 0;
+    assert.equal(summary()?.gatewayLoginRunning, undefined);
+    mirrorRemoteCredentialProfiles([{ ...account, loginRunning: true }]);
+    assert.equal(summary()?.gatewayLoginRunning, true);
+    assert.equal(summary()?.loginStuck, undefined);
+    assert.deepEqual(changes, [account.id]);
+
+    setCredentialProfileLoginState(account.id, { status: "connecting" });
+    assert.equal(summary()?.status, "connecting");
+    assert.equal(summary()?.gatewayLoginRunning, undefined);
+    clearCredentialProfileLoginState(account.id);
+    assert.equal(summary()?.gatewayLoginRunning, true);
+
+    changes.length = 0;
+    mirrorRemoteCredentialProfiles([{ ...account, loginRunning: true }]);
+    assert.deepEqual(changes, []);
+    mirrorRemoteCredentialProfiles([{ ...account, loginRunning: false }]);
+    assert.equal(summary()?.gatewayLoginRunning, undefined);
+    assert.deepEqual(changes, [account.id]);
+  } finally {
+    unsubscribe();
+    clearCredentialProfileLoginState(account.id);
+    mirrorRemoteCredentialProfiles(undefined);
+  }
+});
+
 test("client mode: a gateway compatible account is mirrored keyless; a revision change alone is a change, a removal a delete", () => {
   const endpoint = (revision: number, apiKeyConfigured: boolean) => ({
     baseUrl: "https://llm.example.test/v1",
