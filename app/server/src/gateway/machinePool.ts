@@ -18,7 +18,9 @@
  *   On `/anthropic` a 429 is evidence only when Anthropic states a limit
  *   (Task-1428): a bare 429 passes through and changes nothing.
  *
- * The ranking is Pandeck's (`accountRanking.ts`) with usage unknown. Pins and
+ * The ranking is Pandeck's (`accountRanking.ts`) with usage unknown and each
+ * account's stored Priority (Task-1647): it orders a new pin, a fresh pick, a
+ * recovery and a long-limit move, never moves a pin that can serve. Pins and
  * tried sets persist through `persist`; the raw session key never leaves
  * `pinKeyOf`. A save that throws leaves memory in force and is retried by the
  * next change, so a recorded failover is never undone.
@@ -403,8 +405,13 @@ export type MachineFreshOutcome =
 export interface MachinePoolOptions {
   /** Grants, finds and revokes the clients' machine leases. */
   leases: LeaseTable;
-  /** The registry's accounts of a user (`ClientRegistry.accountsOf`). */
-  accountsOf: (userId: string) => readonly string[];
+  /**
+   * The registry's accounts of a user with their stored Priority, by account
+   * id, in one read (`ClientRegistry.accountRoutingOf`).
+   */
+  accountRoutingOf: (
+    userId: string,
+  ) => ReadonlyMap<string, { readonly priority: number }>;
   /** The edge's profile table. */
   profile: (profileId: string) => GatewayProfile | undefined;
   /** The vault's needs-login set. */
@@ -678,7 +685,7 @@ export class MachinePool {
   private usable(userId: string, provider: LeaseProvider): Candidate[] {
     const needsLogin = new Set(this.options.needsLogin());
     const candidates: Candidate[] = [];
-    for (const id of new Set(this.options.accountsOf(userId))) {
+    for (const [id, { priority }] of this.options.accountRoutingOf(userId)) {
       const profile = this.options.profile(id);
       if (
         !profile ||
@@ -689,7 +696,7 @@ export class MachinePool {
       )
         continue;
       candidates.push({
-        profile: { id, enabled: true, health: { state: "ok" } },
+        profile: { id, enabled: true, health: { state: "ok" }, priority },
         offersModel: true,
         usage: null,
         limited: this.bench(id) !== undefined,

@@ -2,8 +2,8 @@
  * Machine pools (Task-1424 plan v03 with A1-A3), as units with a fake clock:
  * session keys, reset classification, bench merges, `select`'s pin, move and
  * refusal branches, `observe`'s failover, persistence and restore, the sweep
- * and the per-client cap, and isolation by client, user and provider. Every
- * value is fake.
+ * and the per-client cap, isolation by client, user and provider, and the
+ * Priority ranking of every pick path (Task-1647). Every value is fake.
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -48,6 +48,31 @@ function login(id: string, provider: LoginProfile["provider"]): LoginProfile {
   };
 }
 
+/** An account's stored routing values in the fake registry; unset is 0. */
+interface Routing {
+  priority?: number;
+  enterprise?: true;
+}
+
+/**
+ * The registry's routing map for `ids`: Priority 0 and not Enterprise unless
+ * `routing` says otherwise, as `ClientRegistry.accountRoutingOf` defaults.
+ */
+function routingMap(
+  ids: readonly string[],
+  routing: ReadonlyMap<string, Routing> = new Map(),
+): Map<string, { priority: number; enterprise: boolean }> {
+  return new Map(
+    ids.map((id) => [
+      id,
+      {
+        priority: routing.get(id)?.priority ?? 0,
+        enterprise: routing.get(id)?.enterprise === true,
+      },
+    ]),
+  );
+}
+
 /** A pool over fake registry, profile table and vault, with a fake clock. */
 function fixture(
   options: {
@@ -66,6 +91,8 @@ function fixture(
   };
   const profiles = new Map<string, LoginProfile>();
   const owners = new Map<string, string[]>();
+  /** Stored routing values by account id, read per selection. */
+  const routing = new Map<string, Routing>();
   for (const [user, list] of Object.entries(accounts)) {
     owners.set(
       user,
@@ -80,7 +107,7 @@ function fixture(
   const make = (): MachinePool =>
     new MachinePool({
       leases,
-      accountsOf: (user) => owners.get(user) ?? [],
+      accountRoutingOf: (user) => routingMap(owners.get(user) ?? [], routing),
       profile: (id) => profiles.get(id),
       needsLogin: () => [...needsLogin],
       now: () => clock.now,
@@ -95,6 +122,7 @@ function fixture(
     clock,
     profiles,
     owners,
+    routing,
     needsLogin,
     saves,
     logs,
@@ -988,6 +1016,96 @@ describe("select", () => {
   });
 });
 
+describe("Priority (Task-1647)", () => {
+  const claudeOnly = (...ids: string[]) =>
+    fixture({ accounts: { u1: ids.map((id) => login(id, "claude")) } });
+
+  test("a new session pins the higher Priority; equal Priority falls back to id order", () => {
+    const higher = claudeOnly("claude-a", "claude-b");
+    higher.routing.set("claude-b", { priority: 5 });
+    assert.equal(
+      profileOf(higher.pool.select("u1", claudeRef("X"))),
+      "claude-b",
+    );
+    const negative = claudeOnly("claude-a", "claude-b");
+    negative.routing.set("claude-a", { priority: -1 });
+    assert.equal(
+      profileOf(negative.pool.select("u1", claudeRef("X"))),
+      "claude-b",
+    );
+    const equal = claudeOnly("claude-a", "claude-b");
+    equal.routing.set("claude-a", { priority: 3 });
+    equal.routing.set("claude-b", { priority: 3 });
+    assert.equal(
+      profileOf(equal.pool.select("u1", claudeRef("X"))),
+      "claude-a",
+    );
+  });
+
+  test("a bench outranks Priority; with every account benched, the degraded pick follows Priority", () => {
+    const f = claudeOnly("claude-a", "claude-b");
+    f.routing.set("claude-b", { priority: 5 });
+    const x = served(f.pool.select("u1", claudeRef("X")));
+    assert.equal(x.binding.profileId, "claude-b");
+    answer(f.pool, x, 429, LONG);
+    const moved = served(f.pool.select("u1", claudeRef("X")));
+    assert.equal(moved.binding.profileId, "claude-a");
+    assert.equal(profileOf(f.pool.select("u1", claudeRef("Y"))), "claude-a");
+    answer(f.pool, moved, 429, LONG);
+    // Both benched: id order would give claude-a.
+    assert.equal(profileOf(f.pool.select("u1", claudeRef("Z"))), "claude-b");
+  });
+
+  test("a long-limit move targets the higher Priority, not the lower id", () => {
+    const f = claudeOnly("claude-a", "claude-b", "claude-c");
+    f.routing.set("claude-a", { priority: 9 });
+    f.routing.set("claude-c", { priority: 5 });
+    const x = served(f.pool.select("u1", claudeRef("X")));
+    assert.equal(x.binding.profileId, "claude-a");
+    answer(f.pool, x, 429, LONG);
+    assert.equal(profileOf(f.pool.select("u1", claudeRef("X"))), "claude-c");
+    assert.deepEqual(f.pool.records()[0]!.tried, ["claude-a"]);
+  });
+
+  test("recovery from an unusable pin targets the higher Priority, not the lower id", () => {
+    const f = claudeOnly("claude-a", "claude-b", "claude-c");
+    f.routing.set("claude-a", { priority: 9 });
+    f.routing.set("claude-c", { priority: 5 });
+    assert.equal(profileOf(f.pool.select("u1", claudeRef("X"))), "claude-a");
+    f.profiles.get("claude-a")!.enabled = false;
+    assert.equal(profileOf(f.pool.select("u1", claudeRef("X"))), "claude-c");
+  });
+
+  test("a Priority change moves no pin that can serve; the next new session follows it", () => {
+    const f = claudeOnly("claude-a", "claude-b");
+    const x = served(f.pool.select("u1", claudeRef("X")));
+    assert.equal(x.binding.profileId, "claude-a");
+    const saves = f.saves.length;
+    f.routing.set("claude-b", { priority: 5 });
+    const again = served(f.pool.select("u1", claudeRef("X")));
+    assert.equal(again.binding.profileId, "claude-a");
+    assert.equal(again.leaseId, x.leaseId);
+    assert.deepEqual(f.pool.records()[0]!.tried, []);
+    assert.equal(f.saves.length, saves, "no save");
+    assert.equal(profileOf(f.pool.select("u1", claudeRef("Y"))), "claude-b");
+  });
+
+  test("Enterprise neither excludes nor prefers an account", () => {
+    const ranked = claudeOnly("claude-a", "claude-b");
+    ranked.routing.set("claude-b", { priority: 5, enterprise: true });
+    assert.equal(
+      profileOf(ranked.pool.select("u1", claudeRef("X"))),
+      "claude-b",
+    );
+    const equal = claudeOnly("claude-a", "claude-b");
+    equal.routing.set("claude-b", { enterprise: true });
+    assert.equal(
+      profileOf(equal.pool.select("u1", claudeRef("X"))),
+      "claude-a",
+    );
+  });
+});
+
 describe("observe and stickiness (A2, A3)", () => {
   test("AC6c: a short 429 keeps the pin and the tried set, with no save", () => {
     const f = fixture();
@@ -1478,7 +1596,7 @@ describe("persistence", () => {
       persist: first.persistLeases,
     });
     const options = {
-      accountsOf: () => [...profiles.keys()],
+      accountRoutingOf: () => routingMap([...profiles.keys()]),
       profile: (id: string) => profiles.get(id),
       needsLogin: () => [],
       now: () => clock.now,
@@ -1551,7 +1669,7 @@ describe("persistence", () => {
     f.owners.set("u1", [account(0), account(1025)]);
     const restarted = new MachinePool({
       leases: new LeaseTable({ now: () => f.clock.now }),
-      accountsOf: (user) => f.owners.get(user) ?? [],
+      accountRoutingOf: (user) => routingMap(f.owners.get(user) ?? []),
       profile: (id) => f.profiles.get(id),
       needsLogin: () => [],
       now: () => f.clock.now,
@@ -1654,6 +1772,29 @@ describe("fresh selection (Task-1430 S4)", () => {
     held.release();
   });
 
+  test("Task-1647: picks by Priority beside a pin, and stores nothing; released, the next sweep revokes the lease", () => {
+    const f = fixture();
+    // claude-a's null-key pin exists before claude-b's Priority is raised.
+    const pinned = served(f.pool.select("u1", claudeRef(null)));
+    assert.equal(pinned.binding.profileId, "claude-a");
+    f.routing.set("claude-b", { priority: 5 });
+    const before = f.pool.records();
+    const saves = f.saves.length;
+    const held = fresh(f.pool.selectFresh("u1", claudeRef(null)));
+    assert.equal(held.selection.kind, "fresh");
+    assert.equal(held.selection.binding.profileId, "claude-b");
+    assert.deepEqual(f.pool.records(), before);
+    assert.equal(f.saves.length, saves, "no save");
+    const { leaseId } = held.selection;
+    f.pool.sweep();
+    assert.equal(f.leases.isLive(leaseId), true, "held");
+    held.release();
+    assert.equal(f.leases.isLive(leaseId), true, "a release revokes nothing");
+    f.pool.sweep();
+    assert.equal(f.leases.isLive(leaseId), false);
+    assert.equal(f.leases.isLive(pinned.leaseId), true);
+  });
+
   test("an empty pool is refused", () => {
     const f = fixture({ accounts: { u1: [login("codex-c", "openai-codex")] } });
     assert.deepEqual(f.pool.selectFresh("u1", claudeRef(null)), {
@@ -1714,7 +1855,7 @@ describe("fresh selection (Task-1430 S4)", () => {
     const profile = login("claude-a", "claude");
     const pool = new MachinePool({
       leases,
-      accountsOf: () => [profile.id],
+      accountRoutingOf: () => routingMap([profile.id]),
       profile: (id) => (id === profile.id ? profile : undefined),
       needsLogin: () => [],
       now: () => clock.now,

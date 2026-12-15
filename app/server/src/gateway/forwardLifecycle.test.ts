@@ -469,7 +469,7 @@ for (const abort of [false, true])
     const leases = new LeaseTable();
     const pool = new MachinePool({
       leases,
-      accountsOf: () => ["a"],
+      accountRoutingOf: () => new Map([["a", { priority: 0 }]]),
       profile: (id) =>
         id === "a"
           ? {

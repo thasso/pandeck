@@ -952,9 +952,17 @@ can use it. What differs from Pandeck's own routing:
   a tried account, and only one whose bench has ended; otherwise the harness
   gets a marked 429 `machine-session-limited` with `retry-after`.
 - **No usage yet.** The gateway reads no subscription usage, so every candidate
-  ranks with usage unknown: health, bench and stable order decide. Usage-aware
-  ranking (Task-1424 PR 2) will only choose a new session's first account or a
-  forced move's target, never re-pin a session that can still serve.
-- **No enterprise routing.** Enterprise accounts are ordinary candidates.
-  Priority is not used either: the gateway's per-account Enterprise and Priority
-  (Task-1645) serve only Pandeck's own routing.
+  ranks with usage unknown: health, bench, Priority, then stable order decide.
+  Usage-aware ranking (Task-1424 PR 2) will only choose a new session's first
+  account or a forced move's target, never re-pin a session that can still
+  serve.
+- **Priority (Task-1647).** The account's stored Priority (Task-1645, read from
+  the edge's registry on every selection) orders candidates within eligibility
+  as in Pandeck's picker: higher first, equal Priority by id, and a benched
+  account loses to any unbenched one whatever its Priority. It decides a new
+  session's account, a fresh selection, recovery from an unusable account and a
+  long-limit move's target. A Priority change moves no pin that can still serve;
+  running sessions stay where they are.
+- **No enterprise routing.** Enterprise accounts are ordinary candidates:
+  machine sessions carry no enterprise requirement, so the flag neither excludes
+  nor prefers an account.
