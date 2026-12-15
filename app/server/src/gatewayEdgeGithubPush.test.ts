@@ -48,11 +48,16 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
+import { setImmediate as immediate } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
 import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
 import { DATA_DIR } from "./config.ts";
 import { gitPushRefusal } from "./gateway/gitPush.ts";
-import type { GitPushEvent, GitPushLimits } from "./gateway/gitPushRoute.ts";
+import type {
+  GitPushEvent,
+  GitPushLimits,
+  GitPushTimers,
+} from "./gateway/gitPushRoute.ts";
 import {
   canonicalGithubPushUrl,
   hostingProviderForRepo,
@@ -72,7 +77,7 @@ import { edgeTlsFor, selfSignedIdentity } from "./gateway/x509.ts";
 import { startEdge } from "./gatewayEdge.ts";
 import { runGitCredential } from "./relay/gitCredential.ts";
 import { enrollRelay, startRelay } from "./relay/relay.ts";
-import { timerWindow } from "./test/timerWindow.ts";
+import { manualTimers } from "./test/manualTimers.ts";
 import {
   CLIENT_ID,
   CLIENT_PW,
@@ -337,6 +342,7 @@ async function startHop(
 async function setUp(
   options: {
     limits?: Partial<GitPushLimits>;
+    timers?: GitPushTimers;
     /** The page's `githubPersonalTokens` switch (Task-1567 V4). */
     personalTokens?: boolean;
     /** No GitHub App on either the page or the vault (Task-1612 V3). */
@@ -487,6 +493,7 @@ async function setUp(
         : { githubApiEndpoint: fake.endpoint }),
       ...(options.limits ? { gitPushLimits: options.limits } : {}),
       gitPushDebug: (event) => pushEvents.push(event),
+      ...(options.timers ? { gitPushTimers: options.timers } : {}),
     },
   );
   open.push(edge);
@@ -1579,10 +1586,9 @@ test("P14 (D-9): a close-delimited early 403 reaches real git byte-identical, no
   );
 }, 60_000);
 
-test("P14-edge (D21, F027): straight to the edge over the relay's mTLS and pandeck-push/1, a client that never ends or closes gets the whole close-delimited 403 and is destroyed by the edge's own drain bound, 500 ms after it; the slot frees", async ({
-  annotate,
-}) => {
-  const f = await setUp();
+test("P14-edge (D21, F027): straight to the edge over the relay's mTLS and pandeck-push/1, a client that never ends or closes gets the whole close-delimited 403 and is destroyed by the edge's own drain bound, 500 ms after it; the slot frees", async () => {
+  const timers = manualTimers();
+  const f = await setUp({ timers });
   const early = answerEarly(f, "close");
   const path = `github-git/${OWNER}/${REPO}.git`;
   const ticket = await f.helperGet(f.relay.port, path, f.relay.socketPath);
@@ -1611,6 +1617,55 @@ test("P14-edge (D21, F027): straight to the edge over the relay's mTLS and pande
   // It uploads until the edge destroys it: it never ends its side, and the
   // edge's FIN does not end it (the flood holds it open).
   const flooding = flood(client.socket);
+  open.push({
+    close: () => {
+      client.socket.destroy();
+      return flooding.stop();
+    },
+  });
+  await until(() =>
+    f.pushEvents.some((event) => event.name === "upstream-eof"),
+  );
+  const conn = Math.max(
+    ...f.pushEvents
+      .filter((one) => one.name === "upstream-eof")
+      .map((one) => one.conn),
+  );
+  const at = (name: GitPushEvent["name"]) =>
+    f.pushEvents.find((one) => one.conn === conn && one.name === name)?.at;
+  await until(() => at("whole") !== undefined);
+  // D21, D40, D41: whole arms the linger. Drive only the two drain
+  // timers, giving the real sockets I/O turns before each deadline.
+  const linger = timers.pending().filter(({ ms }) => ms === LINGER_MS);
+  assert.equal(linger.length, 1, "one linger timer");
+  assert.equal(linger[0]!.due, LINGER_MS, "linger deadline from whole");
+  const yieldIO = async () => {
+    await immediate();
+    await delay(5);
+    await immediate();
+  };
+  timers.advance(LINGER_MS - 1, []);
+  await yieldIO();
+  assert.equal(at("destroy"), undefined);
+  assert.equal(at("release"), undefined);
+  assert.equal(client.closeAt, undefined);
+  // The flood hasn't been stopped and the socket still accepts writes.
+  assert.ok(!client.socket.destroyed && !client.socket.writableEnded);
+  assert.equal(f.inFlight(), 1);
+  await until(() => client.endAt !== undefined);
+
+  timers.advance(1, [linger[0]!.handle]);
+  const end = timers.pending().filter(({ ms }) => ms === 500);
+  assert.equal(end.length, 1, "one destroy timer armed by finish");
+  assert.equal(end[0]!.due, LINGER_MS + 500);
+  assert.equal(at("destroy"), undefined);
+  timers.advance(499, []);
+  await yieldIO();
+  assert.equal(at("destroy"), undefined);
+  timers.advance(1, [end[0]!.handle]);
+  const destroyed = at("destroy");
+  assert.ok(destroyed !== undefined, "destroyed by the edge at the deadline");
+
   await client.closed;
   await flooding.stop();
   assert.ok(early.endedAt !== undefined, "the fake answered and ended");
@@ -1621,39 +1676,13 @@ test("P14-edge (D21, F027): straight to the edge over the relay's mTLS and pande
   await vi.waitFor(() => assert.equal(f.inFlight(), 0), {
     timeout: LINGER_MS + 1_000,
   });
-  const conn = Math.max(
-    ...f.pushEvents
-      .filter((one) => one.name === "upstream-eof")
-      .map((one) => one.conn),
-  );
-  const at = (name: GitPushEvent["name"]) =>
-    f.pushEvents.find((one) => one.conn === conn && one.name === name)?.at;
   const fin = at("fin");
   const whole = at("whole");
-  const destroyed = at("destroy");
   const released = at("release");
   assert.ok(fin !== undefined && whole !== undefined, "fin and whole stamped");
   assert.equal(at("request-end"), undefined, "the request never ended");
-  // The edge's own close-delimited drain ended it, nobody else: the bound
-  // (2 s from whole, then the 500 ms after the FIN) fired and destroyed it,
-  // and the client saw its close only then. The floor tells it from the
-  // relay's 500 ms bound (P14) and from any close of the client's.
-  assert.ok(destroyed !== undefined, "destroyed by the edge");
   assert.ok(released !== undefined && released >= destroyed);
-  // D21, D40, D41: anchored at `whole`, the end callback that arms the
-  // drain timer: the scheduled 2 s drain plus 500 ms destroy, within the
-  // shared timer window. The FIN it follows is the edge's own, within 5 ms.
-  const sinceWhole = destroyed - whole;
   const wholeAfterFin = whole - fin;
-  const freedAfterDestroy = released - destroyed;
-  const window = timerWindow([LINGER_MS, 500]);
-  await annotate(
-    `P14-edge: destroy-whole ${sinceWhole.toFixed(2)} ms, whole-fin ${wholeAfterFin.toFixed(2)} ms, destroy-fin ${(destroyed - fin).toFixed(2)} ms, slot freed ${freedAfterDestroy.toFixed(2)} ms after destroy`,
-  );
-  assert.ok(
-    sinceWhole >= window.floor && sinceWhole <= window.ceiling,
-    `destroyed ${sinceWhole.toFixed(2)} ms after the answer was whole, outside [${window.floor}, ${window.ceiling}]`,
-  );
   assert.ok(
     wholeAfterFin <= 5,
     `whole ${wholeAfterFin.toFixed(2)} ms after the FIN`,
@@ -1664,6 +1693,7 @@ test("P14-edge (D21, F027): straight to the edge over the relay's mTLS and pande
     client.error === undefined || client.error.at >= destroyed,
     `no reset before the edge's destroy: ${client.error?.code}`,
   );
+  assert.deepEqual(timers.pending(), [], "route timers cleared at settle");
 }, 30_000);
 
 /** One pkt-line's bytes. */

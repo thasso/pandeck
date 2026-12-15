@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { Readable, Writable } from "node:stream";
+import { setImmediate as immediate } from "node:timers/promises";
 import tls from "node:tls";
 import { afterEach, beforeEach, test, vi } from "vitest";
 import {
@@ -26,7 +27,7 @@ import {
   type PushClient,
   type UpstreamConnection,
 } from "../test/gitPushRaw.ts";
-import { timerWindow } from "../test/timerWindow.ts";
+import { manualTimers } from "../test/manualTimers.ts";
 import type { RawObservation, TraceRequest } from "./forward.ts";
 import { createPushTickets, gitPushRefusal } from "./gitPush.ts";
 import {
@@ -36,6 +37,7 @@ import {
   type GitPushEvent,
   type GitPushLimits,
   type GitPushRoute,
+  type GitPushTimers,
   type PushAdmission,
 } from "./gitPushRoute.ts";
 import { createGitCredentialGate } from "./gitCredential.ts";
@@ -137,6 +139,7 @@ async function startEdge(
   onAccept?: (socket: tls.TLSSocket) => void,
   tickets = createPushTickets(),
   githubPersonalTokens = false,
+  timers?: GitPushTimers,
 ): Promise<Edge> {
   const token = randomBytes(20).toString("hex");
   const events: GitPushEvent[] = [];
@@ -216,6 +219,7 @@ async function startEdge(
     githubEndpoint: upstream.endpoint,
     limits,
     debug: (event) => events.push(event),
+    timers,
   });
   const server = tls.createServer(
     {
@@ -1237,8 +1241,18 @@ for (const c of EARLY)
     for (const behaviour of c.behaviours) await runEarly(c, behaviour);
   }, 30_000);
 
-test("E-close (D-9): a close-delimited early 403 is whole at GitHub's EOF; git's FIN only after it; the upload keeps going without a reset", async () => {
-  const edge = await startEdge({ lingerMs: 1_500 });
+test("E-close (D-9): a close-delimited early 403 is whole at GitHub's EOF; git's FIN only after it; the upload keeps going without a reset", async ({
+  onTestFinished,
+}) => {
+  const lingerMs = 1_500;
+  const timers = manualTimers();
+  const edge = await startEdge(
+    { lingerMs },
+    undefined,
+    undefined,
+    false,
+    timers,
+  );
   let eofAt = 0;
   upstream.onConnection = (connection) => {
     void (async () => {
@@ -1254,32 +1268,59 @@ test("E-close (D-9): a close-delimited early 403 is whole at GitHub's EOF; git's
   const client = await connect(edge);
   client.socket.write(postHead(edge.ticket(), "chunked"));
   const flooding = flood(client.socket, 0x4000);
+  onTestFinished(() => flooding.stop());
   await until(() => client.endAt !== undefined);
   assert.ok(client.endAt! >= eofAt, "FIN after GitHub's EOF");
   assert.ok((edge.stamp("fin") ?? 0) >= eofAt);
   const reply = splitResponse(client.received())!;
   assert.equal(reply.status, 403);
   assert.equal(reply.body.toString(), "refused by rule\n");
-  // The client never ends its side (F027): only the edge's own drain bound,
-  // `lingerMs` from whole and then 500 ms, can close it.
+  // The client never ends its side (F027). Check the scheduled drain
+  // deadlines from whole (D40, D41), while letting real socket I/O run.
+  await until(() => edge.stamp("whole") !== undefined);
+  const linger = timers.pending().filter(({ ms }) => ms === lingerMs);
+  assert.equal(linger.length, 1, "one linger timer");
+  assert.equal(linger[0]!.due, lingerMs, "linger deadline from whole");
+  const yieldIO = async () => {
+    await immediate();
+    await delay(5);
+    await immediate();
+  };
+  timers.advance(lingerMs - 1, []);
+  await yieldIO();
+  assert.equal(edge.stamp("destroy"), undefined);
+  assert.equal(edge.stamp("release"), undefined);
+  assert.equal(client.closeAt, undefined);
+  // The flood hasn't been stopped and the socket still accepts writes.
+  assert.ok(!client.socket.destroyed && !client.socket.writableEnded);
+  assert.equal(edge.route.inFlight, 1);
+
+  timers.advance(1, [linger[0]!.handle]);
+  const end = timers.pending().filter(({ ms }) => ms === 500);
+  assert.equal(end.length, 1, "one destroy timer armed by finish");
+  assert.equal(end[0]!.due, lingerMs + 500);
+  assert.equal(edge.stamp("destroy"), undefined);
+  timers.advance(499, []);
+  await yieldIO();
+  assert.equal(edge.stamp("destroy"), undefined);
+  timers.advance(1, [end[0]!.handle]);
+  const destroyed = edge.stamp("destroy");
+  assert.ok(destroyed !== undefined, "destroyed by the edge at the deadline");
+
   await client.closed;
   await flooding.stop();
-  const destroyed = edge.stamp("destroy");
-  assert.ok(destroyed !== undefined, "destroyed by the edge");
+  await until(() => edge.route.inFlight === 0);
+  const released = edge.stamp("release");
+  assert.ok(released !== undefined && released >= destroyed);
+  assert.equal(edge.stamp("request-end"), undefined, "the request never ended");
   assert.ok(
     client.error === undefined || client.error.at >= destroyed,
     `no reset while uploading after FIN: ${client.error?.code}`,
   );
-  // D40, D41: from `whole`, which arms the drain timer: the scheduled
-  // linger plus 500 ms, within the shared timer window.
-  const sinceWhole = destroyed - edge.stamp("whole")!;
-  const window = timerWindow([1_500, 500]);
-  assert.ok(
-    sinceWhole >= window.floor && sinceWhole <= window.ceiling,
-    `destroyed ${sinceWhole.toFixed(2)} ms after whole, outside [${window.floor}, ${window.ceiling}]`,
-  );
   assert.ok(client.closeAt! >= destroyed, "closed only by that destroy");
+  assert.ok(client.endAt !== undefined && client.endAt <= destroyed);
   assert.equal(edge.observed[0]!.ended, "complete");
+  assert.deepEqual(timers.pending(), [], "route timers cleared at settle");
 });
 
 // --- E-trunc, E-epipe ---------------------------------------------------

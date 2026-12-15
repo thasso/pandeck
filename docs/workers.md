@@ -5095,10 +5095,11 @@ three write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page` and
   ms after it, so git's upload is read for about 0.5 s after the FIN
   (`gatewayEdgeGithubPush.test.ts` P14). A peer of the edge that never ends or
   closes its side, as a relay that failed to, is destroyed by the edge itself 2
-  s plus 500 ms after the answer was whole (P14-edge, and `gitPushRoute.test.ts`
-  E-close). Pack content is never inspected, buffered beyond the pipes' 64 KiB
-  or logged; only framing is parsed, to count payload and find each message's
-  end.
+  s plus 500 ms after the answer was whole. P14-edge and `gitPushRoute.test.ts`
+  E-close check these scheduled deadlines exactly on an injected timer clock;
+  they do not assert real elapsed destruction latency. Pack content is never
+  inspected, buffered beyond the pipes' 64 KiB or logged; only framing is
+  parsed, to count payload and find each message's end.
 
   After the body: a client that goes away once its whole body is sent leaves
   GitHub's answer to drain on the edge, and a GitHub that goes silent after the

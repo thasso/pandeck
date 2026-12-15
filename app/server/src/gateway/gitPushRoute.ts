@@ -197,6 +197,17 @@ export interface GitPushRoute {
   connections(): GitPushConnectionState[];
 }
 
+export interface GitPushTimers {
+  /** Returns an opaque handle other than undefined. */
+  setTimeout(fn: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+const nodeTimers: GitPushTimers = {
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
+};
+
 export interface GitPushRouteDeps {
   vault: Pick<VaultPort, "integrationGet" | "githubToken">;
   /** The edge's `githubPersonalTokens` switch (Task-1566). */
@@ -241,6 +252,8 @@ export interface GitPushRouteDeps {
   limits?: Partial<GitPushLimits> | undefined;
   /** Test seam: stamps, numbers only. */
   debug?: ((event: GitPushEvent) => void) | undefined;
+  /** Tests only: drive route deadlines without faking socket I/O. */
+  timers?: GitPushTimers | undefined;
 }
 
 /** The password of a single `Basic` field, else undefined; never logged. */
@@ -415,6 +428,7 @@ function socketState(socket: tls.TLSSocket): SocketState {
 
 export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
   const limits: GitPushLimits = { ...LIMITS, ...deps.limits };
+  const clock = deps.timers ?? nodeTimers;
   const held = new Map<string, number>();
   let total = 0;
   let seq = 0;
@@ -445,19 +459,20 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
     socket.allowHalfOpen = true;
     socket.on("error", () => {});
 
-    const timers = new Set<NodeJS.Timeout>();
-    const after = (ms: number, fn: () => void): NodeJS.Timeout => {
-      const timer = setTimeout(() => {
+    const timers = new Set<unknown>();
+    const after = (ms: number, fn: () => void): unknown => {
+      const timer = clock.setTimeout(() => {
         timers.delete(timer);
         fn();
       }, ms);
       timers.add(timer);
       return timer;
     };
-    const cancel = (timer: NodeJS.Timeout | undefined): void => {
-      if (!timer) return;
-      clearTimeout(timer);
-      timers.delete(timer);
+    const cancel = (timer: unknown): void => {
+      if (timer !== undefined) {
+        clock.clearTimeout(timer);
+        timers.delete(timer);
+      }
     };
 
     let obs: RawObservation | undefined;
@@ -506,8 +521,8 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
     /** The credential this request's upstream carries, once resolved. */
     let credential: GitRouteCredentialKind | undefined;
     let lastProgress = performance.now();
-    let bodyTimer: NodeJS.Timeout | undefined;
-    let drainTimer: NodeJS.Timeout | undefined;
+    let bodyTimer: unknown;
+    let drainTimer: unknown;
     const abort = new AbortController();
     const progress = (): void => {
       lastProgress = performance.now();
@@ -524,7 +539,7 @@ export function createGitPushRoute(deps: GitPushRouteDeps): GitPushRoute {
     const settle = (): void => {
       if (!clientClosed || !upstreamClosed || released) return;
       released = true;
-      for (const timer of timers) clearTimeout(timer);
+      for (const timer of timers) clock.clearTimeout(timer);
       timers.clear();
       live.delete(conn);
       release?.();

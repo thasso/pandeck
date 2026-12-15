@@ -31,7 +31,11 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { TokenEndpoint } from "./gateway/claudeRenewal.ts";
 import { devboxApproval, type DevboxEndpoints } from "./gateway/devboxProof.ts";
-import type { GitPushEvent, GitPushLimits } from "./gateway/gitPushRoute.ts";
+import type {
+  GitPushEvent,
+  GitPushLimits,
+  GitPushTimers,
+} from "./gateway/gitPushRoute.ts";
 import { startGateway, type RunningGateway } from "./gateway/gateway.ts";
 import type { GatewayUser } from "./gateway/clientRegistry.ts";
 import type { RunningClientListener } from "./gateway/clientListener.ts";
@@ -631,6 +635,8 @@ export interface EdgeExtras {
   githubGitEndpoint?: TokenEndpoint;
   gitPushLimits?: Partial<GitPushLimits>;
   gitPushDebug?: (event: GitPushEvent) => void;
+  /** Tests only: drive the push route's timers. */
+  gitPushTimers?: GitPushTimers;
   /**
    * Tests only, as `oidcTestOptions`: where the client listener reaches
    * api.github.com (its TLS name stays `api.github.com`): the git route's
@@ -746,6 +752,7 @@ export async function startEdge(
       : {}),
     ...(extras.gitPushLimits ? { gitPushLimits: extras.gitPushLimits } : {}),
     ...(extras.gitPushDebug ? { gitPushDebug: extras.gitPushDebug } : {}),
+    ...(extras.gitPushTimers ? { gitPushTimers: extras.gitPushTimers } : {}),
   });
   const edge = gateway.clients!;
   const registry = edge.registry;
