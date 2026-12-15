@@ -107,6 +107,22 @@ token shapes including JWTs, Authorization/Bearer headers, quoted credential
 assignments and long standalone unquoted shell credential literals). A hit
 refuses before the worktree is read, and there is no override, `force` included.
 
+On an unborn branch (a repository with no commit yet) there is no `HEAD` to diff
+against, so the review compares with the repository's empty tree, asked of git
+and never hardcoded (SHA-256 repositories have a different one). The default
+scope reviews the working-tree content of indexed paths plus the untracked
+files, which is exactly what `git add -A` then commits; content staged but since
+overwritten in the working tree is neither reviewed nor committed. With
+`stagedOnly: true` the review stays `git diff --cached`, which on an unborn
+branch already shows the whole index, and the commit records the index. A secret
+blocks as on any branch, and the result is a root commit. The commit's
+fingerprint records `(no HEAD)` and the empty-tree diff, so a branch that gets
+its first commit from elsewhere between the review and the commit (or between a
+dry run and its acceptance) refuses as a moved change set. Only git's own answer
+"no such commit" (exit 1 of `rev-parse --verify --quiet HEAD`) counts as unborn:
+a HEAD read that cannot run (a lost Worker, a spawn failure) fails the commit
+rather than being taken for either state.
+
 ### Commit review override
 
 When the review blocks and the agent has a reason to proceed, `worktree_commit`

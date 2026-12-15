@@ -51,10 +51,52 @@ finishes with `project_registry_write` instead of creating a second repository.
 
 ## Why an empty repository matters
 
-A worktree branches from the main checkout's `HEAD`, and a clone of a repository
-with no commits has none. Agents cannot push to a default branch, so before this
-flow an empty repository was a dead end they could only report. Created
-repositories therefore always carry a commit, linked empty ones get one on
-approval, and a clone that is still empty (a URL on no configured provider) is
-called out in the card's result. `worktree_create` and Workflow Run start say
-"has no commits yet" for such a checkout rather than "not a git repository".
+A worktree branches from the main checkout's `HEAD`, and a repository with no
+commits has none. Agents cannot push to a default branch, so before this flow an
+empty repository was a dead end they could only report. Created repositories
+therefore always carry a commit, linked empty ones get one on approval, and a
+clone that is still empty (a URL on no configured provider) is called out in the
+card's result: no worktree can branch from it until this checkout has a first
+commit.
+
+### A main checkout on an unborn branch
+
+A registered repository whose current branch has no commit yet (a fresh
+`git init`, an empty clone, an orphan branch) is still listed as the project's
+main checkout, with its branch, path, files and changes. It has no `HEAD`, so
+its record's `baseCommit` is `""`. Clean refuses it until there is a commit:
+there is no committed state to return to.
+
+Creating a worktree from it depends on what else the repository holds:
+
+- **A brand-new repository** — no refs at all and no remote. Creating a
+  new-branch worktree (`worktree_create`, the web dialog, or Workflow Run
+  provisioning) first writes one EMPTY root commit, `Initial commit`, onto that
+  branch, then branches from it as usual. Its author and committer are the
+  host's git identity when git resolves both with auto-detection disabled
+  (`user.useConfigOnly`; in client mode, the checkout's Worker answers),
+  otherwise `Pandeck <pandeck@localhost>` for both. Nothing is written to
+  config, and the index, working tree and untracked files are left alone. The
+  commit is plumbing, so no commit hook runs; publishing its branch is an
+  ordinary ref update, which runs the repository's `reference-transaction` hook
+  if it has one. The commit is written under the creation lock with a
+  create-only ref: a branch someone else gave its first commit meanwhile
+  (another creation, or a writer outside Pandeck, even while the request was
+  being checked) is used as it is, with no `Initial commit` of its own, and once
+  written the commit stays even if the rest of the creation fails. Requests that
+  could not succeed anyway (tracking a remote branch, another explicit base,
+  including an empty one) write nothing.
+- **Anything else** — another branch already has history (an orphan branch), or
+  a remote is configured (an empty clone, or one whose commits were not pulled
+  yet). An automatic commit could fork that history, so `worktree_create`, the
+  web dialog and Workflow Run start refuse before creating anything, naming the
+  branch and checkout and saying what to do: pull the remote's commits if it has
+  any, otherwise make a first commit there
+  (`git commit --allow-empty -m "Initial commit"` is enough).
+
+Committing on the unborn branch itself works too. `/commit`, `worktree_commit`
+and a Workflow Run's commit review the change set against the repository's empty
+tree instead of `HEAD`, so everything the first commit will record is
+credential-scanned and shown to the commit-message agent, and the commit is a
+root commit. The rules are those of any commit; see
+[Agent-facing managed commit scope](pull-requests.md#agent-facing-managed-commit-scope).

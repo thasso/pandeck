@@ -13,7 +13,12 @@ import {
   type WorktreeMergePhase,
   type WorktreeRecord,
 } from "@assistant/shared";
-import { checkoutGitOn, withRepoLock, type GitResult } from "../gitExec.ts";
+import {
+  checkoutGitOn,
+  GitCommandError,
+  withRepoLock,
+  type GitResult,
+} from "../gitExec.ts";
 import { errorText } from "../errors.ts";
 import { sessionStore } from "../db/sessionStore.ts";
 import { pullRequestSummaryForWorktree } from "../pullRequestCards.ts";
@@ -69,6 +74,11 @@ import {
   type MainRepoInfo,
 } from "./worktreeResolve.ts";
 import { checkoutSideOf } from "./knowledgeCheckout.ts";
+import {
+  beforeFirstCommitLock,
+  makeEmptyFirstCommit,
+  refuseIneligibleUnbornMain,
+} from "./firstCommit.ts";
 import type { CheckoutSide } from "../workers/placement.ts";
 import { forgetPresence, notePresent } from "./checkoutPresence.ts";
 
@@ -231,6 +241,22 @@ export async function createWorktree(
   throwIfAborted(input.signal);
   // The project's main side: where its checkouts and their worktree root are.
   const side = checkoutSideOf({ id: mainWorktreeId(project.id) });
+  const source = input.source ?? NEW_BRANCH_SOURCE;
+  // An unborn main branch: refused unless the repository is brand new (or the
+  // branch was born meanwhile), and then only a new branch off that branch
+  // gets the empty first commit: no base, or exactly that branch named. Any
+  // other request, an empty base name included, keeps the error it gets today
+  // without a commit written.
+  const stillUnborn = await refuseIneligibleUnbornMain(
+    side,
+    project.name,
+    main,
+    input.signal,
+  );
+  const firstCommit =
+    stillUnborn &&
+    source.kind !== "track-remote" &&
+    (input.baseBranch === undefined || input.baseBranch === main.branch);
   const mainRepoKey = await checkoutGitOn(side).repoLockKey(main.root);
   // Reuse the background fetch's gate, cadence, coalescing and honest freshness
   // stamp. It is deliberately fire-and-forget before the repository lock; the
@@ -244,6 +270,7 @@ export async function createWorktree(
     throw new Error(`Worktree root "${root}" must be an absolute path`);
   await checkoutLifecycleOn(side).mkdir(root);
   throwIfAborted(input.signal);
+  if (firstCommit) await beforeFirstCommitLock();
 
   // Everything that pins the fork point runs under ONE lock acquisition:
   // suffix selection (two concurrent creates cannot pick the same free name)
@@ -265,16 +292,19 @@ export async function createWorktree(
     },
   };
   try {
-    const source = input.source ?? NEW_BRANCH_SOURCE;
     // Both variants add the checkout under THIS one acquisition and claim their
     // branch and folder before doing it, so the catch paths below own the same
-    // names whichever one ran.
+    // names whichever one ran. The first commit is not the attempt's: once
+    // published it stays whatever happens to the rest of the creation.
     const { branch, path, baseBranch, baseCommit } = await withRepoLock(
       mainRepoKey,
-      () =>
-        source.kind === "track-remote"
+      async () => {
+        if (firstCommit)
+          await makeEmptyFirstCommit(side, project.name, main, input.signal);
+        return source.kind === "track-remote"
           ? addTrackingCheckout(side, main, root, input, source, claim)
-          : addNewBranchCheckout(side, main, root, input, claim),
+          : addNewBranchCheckout(side, main, root, input, claim);
+      },
     );
 
     const now = Date.now();
@@ -372,12 +402,31 @@ async function currentMainBranch(
   main: MainRepoInfo,
   signal?: AbortSignal,
 ): Promise<string> {
-  const { git } = checkoutGitOn(side);
-  const res = await git(
-    ["rev-parse", "--abbrev-ref", "HEAD"],
-    main.root,
-    signal,
-  );
+  const { git, gitOptionalExit } = checkoutGitOn(side);
+  let res;
+  try {
+    res = await git(["rev-parse", "--abbrev-ref", "HEAD"], main.root, signal);
+  } catch (err) {
+    if (!(err instanceof GitCommandError) || err.failureKind !== "exit")
+      throw err;
+    // An unborn branch has no commit to abbreviate, yet HEAD still names it: a
+    // request that writes no first commit then fails on its base, as anywhere,
+    // rather than on git's "ambiguous argument". Anything else keeps git's error.
+    const symbolic = await gitOptionalExit(
+      ["symbolic-ref", "--quiet", "HEAD"],
+      main.root,
+      signal,
+    );
+    const ref = symbolic.stdout.trim();
+    if (symbolic.code !== 0 || !ref.startsWith("refs/heads/")) throw err;
+    const head = await gitOptionalExit(
+      ["rev-parse", "--verify", "--quiet", "HEAD"],
+      main.root,
+      signal,
+    );
+    if (head.code !== 1) throw err;
+    return ref.slice("refs/heads/".length);
+  }
   const branch = res.stdout.trim();
   return branch === "HEAD" ? "" : branch;
 }

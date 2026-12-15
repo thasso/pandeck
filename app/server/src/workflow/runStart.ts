@@ -61,6 +61,7 @@ import { readTask } from "../tasks.ts";
 import type { CheckoutSide } from "../workers/placement.ts";
 import { checkoutSideOf } from "../worktrees/knowledgeCheckout.ts";
 import { createWorktree } from "../worktrees/worktrees.ts";
+import { refuseIneligibleUnbornMain } from "../worktrees/firstCommit.ts";
 import {
   noMainRepoMessage,
   mainWorktreeId,
@@ -162,9 +163,13 @@ export async function startCodeDeliveryRun(
     );
   const main = await resolveMainRepo(project);
   if (!main) throw new Error(await noMainRepoMessage(project));
+  const mainSide = checkoutSideOf({ id: mainWorktreeId(project.id) });
+  // A brand-new repository passes: provisioning's createWorktree makes its
+  // first commit under the creation lock.
+  await refuseIneligibleUnbornMain(mainSide, project.name, main);
   const baseBranch = await validateBaseBranch(
     input.baseBranch,
-    checkoutSideOf({ id: mainWorktreeId(project.id) }),
+    mainSide,
     main.root,
   );
 

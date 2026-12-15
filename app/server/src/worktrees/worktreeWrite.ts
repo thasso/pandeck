@@ -71,7 +71,9 @@ export async function commitWorktree(
 export async function cleanWorktree(
   row: WorktreeRow,
 ): Promise<WorktreeCleanResponse> {
-  const { git, repoLockKey } = checkoutGitOn(checkoutSideOf(row));
+  const { git, gitOptionalExit, repoLockKey } = checkoutGitOn(
+    checkoutSideOf(row),
+  );
   return withRepoLock(await repoLockKey(row.path), async () => {
     const before = await git(
       ["status", "--porcelain=v1", "--untracked-files=all"],
@@ -87,6 +89,16 @@ export async function cleanWorktree(
 
     // "Clean" is intentionally HEAD-scoped: preserve every commit and ignored
     // build/cache artifact, discard tracked edits plus ordinary untracked files.
+    // An unborn branch has no HEAD to return to: refused before any mutation,
+    // with the reason rather than git's "ambiguous argument".
+    const head = await gitOptionalExit(
+      ["rev-parse", "--verify", "--quiet", "HEAD"],
+      row.path,
+    );
+    if (head.code === 1)
+      throw new Error(
+        `Branch ${row.branch} has no commits yet, so Clean has no committed state to return to. Nothing was changed.`,
+      );
     await git(["reset", "--hard", "HEAD"], row.path);
     await git(["clean", "-fd"], row.path);
     invalidateWorktreeStatus(row.id);

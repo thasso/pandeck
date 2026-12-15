@@ -262,7 +262,7 @@ test("resolveMainRepo finds the project's git root", async () => {
   // git resolves symlinks (macOS /var → /private/var), so compare realpaths.
   assert.equal(main.root, realpathSync(repoPath));
   assert.equal(main.branch, "main");
-  assert.match(main.headOid, /^[0-9a-f]{40}$/);
+  assert.match(main.headOid ?? "", /^[0-9a-f]{40}$/);
 });
 
 test("createWorktree accepts a named local base branch", async () => {

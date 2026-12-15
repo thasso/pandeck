@@ -695,7 +695,7 @@ registerApprovalExecutor("projectCreate", {
       ).gitOptional(["rev-parse", "--verify", "HEAD"], clone.dir);
       if (head.code !== 0)
         done.push(
-          "but the repository has no commits yet, so no worktree can branch from it until one is pushed",
+          "but the repository has no commits yet, so no worktree can branch from it until this checkout has a first commit",
         );
     }
 

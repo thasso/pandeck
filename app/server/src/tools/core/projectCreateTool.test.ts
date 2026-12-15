@@ -4,8 +4,8 @@
  * APIs are stubbed through `fetch`; the clone runs against a real temp bare
  * repository over file://.
  */
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -29,8 +29,7 @@ updateSettings({ projectsRoot: join(tmp, "projects") });
 const forgejoSettings = await import("../../forgejoSettings.ts");
 const githubSettings = await import("../../githubSettings.ts");
 const { getProject, upsertProject } = await import("../../projectRegistry.ts");
-const { noMainRepoMessage } =
-  await import("../../worktrees/worktreeResolve.ts");
+const { createWorktree } = await import("../../worktrees/worktrees.ts");
 // Importing the tool module also registers the "projectCreate" executor.
 const { projectCreateTool } = await import("./projectCreateTool.ts");
 const { projectRegistryWriteTool } = await import("./projectRegistryTools.ts");
@@ -330,12 +329,24 @@ describe("project_create", () => {
 
     expect(card.status).toBe("executed");
     expect(card.resultSummary).toMatch(/cloned into/);
-    expect(card.resultSummary).toMatch(/no commits yet/);
-    const project = getProject("unborn")!;
-    expect(project.localPaths?.[0]?.path).toBe(join(tmp, "projects", "unborn"));
-    await expect(noMainRepoMessage(project)).resolves.toMatch(
-      /has no commits yet/,
+    expect(card.resultSummary).toMatch(
+      /but the repository has no commits yet, so no worktree can branch from it until this checkout has a first commit$/,
     );
+    const project = getProject("unborn")!;
+    const clone = join(tmp, "projects", "unborn");
+    expect(project.localPaths?.[0]?.path).toBe(clone);
+    // An empty clone has a remote whose commits may come later: creation
+    // refuses with that guidance rather than making a first commit of its own.
+    await expect(
+      createWorktree({ projectId: project.id, name: "x" }),
+    ).rejects.toThrow(
+      `Project Unborn's main checkout at ${realpathSync(clone)} is on branch main, which has no commits yet, so no worktree can branch from it. If its remote already has commits, pull them into this checkout first; otherwise make a first commit there (an empty one is enough: git commit --allow-empty -m "Initial commit"). Then try again.`,
+    );
+    expect(
+      spawnSync("git", ["rev-parse", "--verify", "--quiet", "HEAD"], {
+        cwd: clone,
+      }).status,
+    ).toBe(1);
   });
 });
 
