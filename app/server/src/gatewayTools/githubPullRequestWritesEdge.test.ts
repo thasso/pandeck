@@ -849,6 +849,7 @@ test("'@me' resolves in prepare; every list runs in the fixed order", async () =
       addReviewers: ["@me"],
       addReviewerTeams: ["@acme/platform"],
       removeReviewers: ["old"],
+      removeReviewerTeams: ["acme/legacy"],
       addAssignees: ["@me", "pair"],
       removeAssignees: ["gone"],
     },
@@ -859,7 +860,10 @@ test("'@me' resolves in prepare; every list runs in the fixed order", async () =
         () => json({}),
       ],
       [
-        reviewers("DELETE", { reviewers: ["old"] }),
+        reviewers("DELETE", {
+          reviewers: ["old"],
+          team_reviewers: ["legacy"],
+        }),
         () => json({ html_url: pullUrl }),
       ],
       [
@@ -872,7 +876,7 @@ test("'@me' resolves in prepare; every list runs in the fixed order", async () =
       repo,
       number: 7,
       summary:
-        "#7 — request review: dev, team:platform; cancel review request: old; assign: dev, pair; unassign: gone",
+        "#7 — request review: dev, team:platform; cancel review request: old, team:legacy; assign: dev, pair; unassign: gone",
       url: pullUrl,
     },
   );
