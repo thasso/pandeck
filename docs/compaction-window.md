@@ -274,10 +274,12 @@ starts from the stored value; an unapplied drag is dropped.
 Before the first send, the new-session inspector shows the same section for the
 staged model (`NewSessionCompactionWindowSection`): the agent definition's
 default, else the model's default from Settings, else the provider default, with
-a "From" row naming which. A pick there is held in the client for the staged
-model only: another model shows its own default, Use default drops the pick, and
-the first send carries it. A retried first send keeps it only while the model is
-unchanged.
+a "From" row naming which. A pick there belongs to the draft and holds for the
+staged model only: another model shows its own default, and Use default drops
+it. The first send carries it, and it survives a failed send, so a retry sends
+what the inspector shows then (`DraftRuntime.compactionWindow`). A fresh draft
+or leaving the page spends it. A worktree-comment review draft offers no pick:
+its handoff creates the session without one.
 
 It sets and clears the value through
 `setCompactionWindow { sessionId, tokens, requestId }`. An out-of-range value is

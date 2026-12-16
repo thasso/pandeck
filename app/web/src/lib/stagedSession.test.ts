@@ -330,18 +330,23 @@ describe("the new-session compaction window", () => {
     thinkingLevel: "high" as const,
   };
 
-  it("a retry keeps the pick on the same model and drops it on another", () => {
-    expect(
-      reissuedFirstSend(held, { ...draft, modelId: "opus" }, { text: "again" })
-        .compactionWindow,
-    ).toBe(400_000);
+  it("a retry sends the draft's window now, not the held one", () => {
+    // Edited since the failure.
     expect(
       reissuedFirstSend(
-        { ...held, compactionWindow: null },
-        { ...draft, modelId: "opus" },
+        held,
+        { ...draft, modelId: "opus", compactionWindow: 200_000 },
+        { text: "again" },
+      ).compactionWindow,
+    ).toBe(200_000);
+    expect(
+      reissuedFirstSend(
+        held,
+        { ...draft, modelId: "opus", compactionWindow: null },
         { text: "again" },
       ).compactionWindow,
     ).toBeNull();
+    // No pick shown (a model re-picked since, or Use default): none is sent.
     expect(
       reissuedFirstSend(
         held,

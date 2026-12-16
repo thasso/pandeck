@@ -108,14 +108,16 @@ export interface DraftRuntime {
   thinkingLevel?: ThinkingLevel | undefined;
   mode?: SessionMode | undefined;
   agent?: string | undefined;
+  /** The compaction window picked for it (`null`: provider default); none when unpicked. */
+  compactionWindow?: number | null | undefined;
 }
 
 /**
  * A failed first send re-issued, from the composer or a Retry button. Its
  * consumed context (the Task, the worktree, the project to provision in) and
  * request identity are the held send's; what RUNS it is what the pickers show
- * now — engine, persona, account and its enterprise requirement, model, effort
- * and agent — so a pick made after the failure is the one sent, and a dropped
+ * now — engine, persona, account and its enterprise requirement, model, effort,
+ * agent and compaction window — so a pick made after the failure is the one sent, and a dropped
  * agent stays dropped. A pick
  * that restaged the draft gave it a new id, which the send takes too, so it
  * lands on the session the page shows.
@@ -134,16 +136,16 @@ export function reissuedFirstSend(
     thinkingLevel: _thinking,
     mode: _mode,
     agent: _agent,
-    compactionWindow: window,
+    compactionWindow: _window,
     ...context
   } = held;
-  // A window picked for one model is no pick for another: a re-pick of the
-  // model since leaves the new one's default.
-  const sameModel =
-    draft.provider === held.modelProvider && draft.modelId === held.modelId;
   return {
     ...context,
-    ...(window !== undefined && sameModel ? { compactionWindow: window } : {}),
+    // The window the inspector shows now: a pick edited since the failure,
+    // or none when the model changed and its default applies.
+    ...(draft.compactionWindow !== undefined
+      ? { compactionWindow: draft.compactionWindow }
+      : {}),
     id: draft.id ?? held.id,
     harness: draft.harness,
     agentType: draft.agentType,

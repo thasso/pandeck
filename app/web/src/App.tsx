@@ -1239,9 +1239,19 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
    * left, and re-issuing it would carry that draft's Task, worktree and
    * project into the new one.
    */
+  /**
+   * The compaction window picked on the new-session page: the DRAFT's, held
+   * through a failed first send so a retry sends what the inspector shows,
+   * and spent with the draft (a fresh draft, leaving the page). It holds for
+   * the model it was picked on: another model starts from its own default.
+   */
+  const [newSessionWindowPick, setNewSessionWindowPick] = useState<
+    { key: string; tokens: number | null } | undefined
+  >();
   const beginFreshDraft = useCallback(() => {
     projectDefaultRef.current = null;
     setStagedSend(null);
+    setNewSessionWindowPick(undefined);
   }, []);
   /** Structured review threads staged for the new-session composer; the first send performs the handoff. */
   const [pendingWorktreeReview, setPendingWorktreeReview] =
@@ -2134,20 +2144,11 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
             id: stagedStart.modelId,
           } as ModelOption))
         : defaultNewSessionModel;
-  // The compaction window picked on the new-session page. It holds for the
-  // model it was picked on: another model starts from its own default.
-  const [newSessionWindowPick, setNewSessionWindowPick] = useState<
-    { key: string; tokens: number | null } | undefined
-  >();
   const stagedModelKey = optimisticModel ? modelKey(optimisticModel) : null;
   const newSessionWindow =
     newSessionWindowPick?.key === stagedModelKey
       ? newSessionWindowPick.tokens
       : undefined;
-  const leftNewSession = stagedStart === null;
-  useEffect(() => {
-    if (leftNewSession) setNewSessionWindowPick(undefined);
-  }, [leftNewSession]);
   const optimisticSession: SessionState | null =
     stagedStart &&
     state.session?.sessionId !== stagedStart.id &&
@@ -2378,8 +2379,10 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     // id), but a Plan restored on a later landing puts the next session under a
     // tool policy nobody chose for it.
     if (route.name !== "new" && route.name !== "sessions") {
-      // A picked agent definition goes the same way.
+      // A picked agent definition goes the same way, and so does a picked
+      // compaction window.
       setPendingStart(leftNewSessionPage);
+      setNewSessionWindowPick(undefined);
     } else if (route.name === "sessions") {
       // The Sessions list shows the draft without the agents list (subscribing
       // there would resolve every definition on each visit), so a picked
@@ -4231,6 +4234,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       }
       resetStagedAccount();
       setPendingStart(null);
+      setNewSessionWindowPick(undefined);
       // Retire a failed first send even when the new draft keeps the same route.
       if (stagedSend) startNewChat();
       else navigate(SESSIONS_CREATE_PATH);
@@ -5146,6 +5150,9 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     ...(credentialProfileId !== null ? { credentialProfileId } : {}),
     requiresEnterprise,
     agent: (pendingStart ?? stagedStart)?.agent,
+    ...(newSessionWindow !== undefined
+      ? { compactionWindow: newSessionWindow }
+      : {}),
   };
   const draftRuntimeRef = useRef(draftRuntime);
   draftRuntimeRef.current = draftRuntime;
@@ -5627,7 +5634,6 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                 ? { compactionWindow: newSessionWindow }
                 : {}),
             };
-      setNewSessionWindowPick(undefined);
       const clientRequestId = actions.harnessSend(input);
       // Hold the send verbatim for the whole bootstrap: it is what the shell
       // renders the staged identity from, and if it fails there is no session
@@ -7577,7 +7583,12 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           agent={displaySession?.agent}
           schedulesSection={sessionSchedulesSection}
           newSessionCompactionWindow={
-            !runtimeHasStarted && stagedStart && optimisticModel ? (
+            // A worktree-comment review creates its session through the
+            // handoff, which takes no window: no pick is offered there.
+            !runtimeHasStarted &&
+            stagedStart &&
+            optimisticModel &&
+            !pendingWorktreeReview ? (
               <NewSessionCompactionWindowSection
                 draftId={stagedStart.id}
                 model={optimisticModel}
