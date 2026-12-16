@@ -51,7 +51,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { ClientRegistry, clientListLine } from "./clientRegistry.ts";
-import { openMcpGrants } from "./mcpGrants.ts";
+import { MCP_GRANTS_ADMIN_LOCK_WAIT_MS, openMcpGrants } from "./mcpGrants.ts";
 import {
   pivPublicKeyPem,
   readRecipients,
@@ -305,16 +305,22 @@ if (command === "user" && sub === "add" && arg) {
   // Shown once, on stdout only; the registry keeps its hash.
   process.stdout.write(`${registry.setMcpToken(arg)}\n`);
 } else if (command === "mcp-grants" && sub === "list") {
-  const grants = openMcpGrants(stateDir, Date.now, (line) =>
-    console.error(line),
+  const grants = openMcpGrants(
+    stateDir,
+    Date.now,
+    (line) => console.error(line),
+    MCP_GRANTS_ADMIN_LOCK_WAIT_MS,
   );
   for (const grant of grants.all())
     console.log(
       `${grant.id}\tuser=${grant.userId}\tscopes=${grant.scopes.join(",")}\tends=${new Date(grant.expiresAt).toISOString()}`,
     );
 } else if (command === "mcp-grants" && sub === "revoke" && values.user) {
-  const grants = openMcpGrants(stateDir, Date.now, (line) =>
-    console.error(line),
+  const grants = openMcpGrants(
+    stateDir,
+    Date.now,
+    (line) => console.error(line),
+    MCP_GRANTS_ADMIN_LOCK_WAIT_MS,
   );
   console.log(`${grants.revokeUser(values.user)} MCP grant(s) revoked`);
 } else if (command === "clients" && sub === "mcp-token-revoke" && arg) {

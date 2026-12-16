@@ -104,8 +104,9 @@ list the next time it lists tools, usually in its next session. **Revoke** ends
 the connection and its tokens at once; the harness must sign in again.
 
 A connection ends by itself 30 days after the harness last refreshed its token
-(it refreshes each hour while in use), and always after 90 days. If a stolen
-refresh token is used, the next refresh with the other copy ends the connection.
+(it refreshes each hour while in use), and always after 90 days. If a copied
+refresh token is used, a refresh with the other copy, before that copy would
+have expired, ends the connection.
 
 ### What to know about security
 

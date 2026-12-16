@@ -109,7 +109,7 @@ export function GatewayMcpConnections({
   };
 
   const confirmRevoke = () => {
-    if (!revoking || busy) return;
+    if (!revoking || locked) return;
     setBusy(true);
     setRevokeError(null);
     revoke(revoking.id).then(
@@ -213,6 +213,7 @@ export function GatewayMcpConnections({
           confirmLabel="Revoke"
           danger
           busy={busy}
+          confirmDisabled={waiting !== null}
           error={revokeError}
           onConfirm={confirmRevoke}
           onCancel={() => setRevoking(null)}

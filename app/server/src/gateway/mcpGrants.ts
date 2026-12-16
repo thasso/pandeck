@@ -54,7 +54,8 @@ const MAX_GRANTS = 500;
 const ACCESS_TOKENS_PER_GRANT = 2;
 /** Spent refresh tokens remembered per grant while they could be valid. */
 const MAX_SPENT = 1024;
-const LOCK_WAIT_MS = 1_000;
+/** How long the admin CLI waits for the lock; the edge never waits. */
+export const MCP_GRANTS_ADMIN_LOCK_WAIT_MS = 1_000;
 const ACCESS_PREFIX = "pgmat_";
 const REFRESH_PREFIX = "pgmrt_";
 const TOKEN_RE = /^pgm(at|rt)_[A-Za-z0-9_-]{43}$/;
@@ -235,6 +236,11 @@ export function openMcpGrants(
   stateDir: string,
   now: () => number,
   log: (line: string) => void,
+  /**
+   * How long a change waits for another writer's lock. The edge passes
+   * nothing: it never blocks its event loop and answers a retryable failure.
+   */
+  lockWaitMs = 0,
 ): McpGrants {
   const path = join(stateDir, FILE_NAME);
   const lockPath = `${path}.lock`;
@@ -257,37 +263,42 @@ export function openMcpGrants(
   };
 
   /**
-   * The file's grants. Another version is logged and read as empty (its
-   * connections sign in again); a file that cannot be read or parsed throws
-   * `StateWriteError`, so no change ever writes over it.
+   * The file's grants. A document of another version is logged and read as
+   * empty (its connections sign in again). A file that cannot be read or
+   * parsed, a malformed version 2 document, or (with `strict`, the writers'
+   * read) any malformed grant in it throws `StateWriteError`, so no change
+   * ever writes over what it could not read.
    */
-  const read = (): Grants => {
+  const read = (strict: boolean): Grants => {
     const grants: Grants = new Map();
     let skipped = 0;
-    let loaded: Stored[] | undefined;
+    let loaded: Stored[] | "other version" | undefined;
     try {
-      loaded = file.read<unknown, Stored[] | undefined>((stored) => {
-        if (stored === undefined) return [];
-        const document = stored as Record<string, unknown> | null;
-        if (
-          typeof document !== "object" ||
-          document === null ||
-          document.v !== VERSION ||
-          !Array.isArray(document.grants)
-        )
-          return undefined;
-        const out: Stored[] = [];
-        for (const entry of document.grants as unknown[]) {
-          const grant = parseGrant(entry);
-          if (grant) out.push(grant);
-          else skipped++;
-        }
-        return out;
-      });
+      loaded = file.read<unknown, Stored[] | "other version" | undefined>(
+        (stored) => {
+          if (stored === undefined) return [];
+          const document = stored as Record<string, unknown> | null;
+          if (typeof document !== "object" || document === null)
+            return undefined;
+          if (typeof document.v === "number" && document.v !== VERSION)
+            return "other version";
+          if (document.v !== VERSION || !Array.isArray(document.grants))
+            return undefined;
+          const out: Stored[] = [];
+          for (const entry of document.grants as unknown[]) {
+            const grant = parseGrant(entry);
+            if (grant) out.push(grant);
+            else skipped++;
+          }
+          return out;
+        },
+      );
     } catch {
       throw new StateWriteError(`The gateway could not read ${FILE_NAME}.`);
     }
-    if (!loaded) {
+    if (loaded === undefined || (strict && skipped > 0))
+      throw new StateWriteError(`The gateway could not read ${FILE_NAME}.`);
+    if (loaded === "other version") {
       log(`${FILE_NAME}: another version; starting without MCP grants`);
       return grants;
     }
@@ -301,7 +312,7 @@ export function openMcpGrants(
   /** At start and for readers: an unreadable file serves no grants. */
   const readOrEmpty = (): Grants => {
     try {
-      return read();
+      return read(false);
     } catch {
       log(`${FILE_NAME} unreadable; serving no MCP grants`);
       return new Map();
@@ -358,13 +369,16 @@ export function openMcpGrants(
    * and answers, and the result is renamed in when it differs. Expired
    * grants are dropped on every write.
    */
+  /** Lines a change logs only once its write succeeded. */
+  let pendingLogs: string[] = [];
   const locked = <T>(change: (state: Grants) => T): T => {
+    pendingLogs = [];
     try {
       mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     } catch {
       throw new StateWriteError(`The gateway could not write ${FILE_NAME}.`);
     }
-    const deadline = Date.now() + LOCK_WAIT_MS;
+    const deadline = Date.now() + lockWaitMs;
     let fd: number;
     for (;;) {
       try {
@@ -383,7 +397,7 @@ export function openMcpGrants(
     }
     try {
       writeFileSync(fd, `${process.pid}\n`);
-      const state = read();
+      const state = read(true);
       const before = JSON.stringify([...state.values()]);
       const answer = change(state);
       for (const [id, grant] of state) if (!live(grant)) state.delete(id);
@@ -398,6 +412,7 @@ export function openMcpGrants(
       }
       seen = identity();
       adopt(state);
+      for (const line of pendingLogs) log(line);
       return answer;
     } finally {
       closeSync(fd);
@@ -438,7 +453,9 @@ export function openMcpGrants(
       : kept;
     if (spent.length > MAX_SPENT) {
       state.delete(grant.id);
-      log(`mcp grant ${grant.id}: too many refreshes; grant revoked`);
+      pendingLogs.push(
+        `mcp grant ${grant.id}: too many refreshes; grant revoked`,
+      );
       return undefined;
     }
     const refreshToken = newToken(REFRESH_PREFIX);
@@ -496,6 +513,15 @@ export function openMcpGrants(
       )
         return undefined;
       const hash = sha256(refreshToken);
+      // A token no grant knows, live or spent, is refused from memory: no
+      // lock, no file read for a caller that may hold nothing at all.
+      fresh();
+      const known = [...grants.values()].some(
+        (grant) =>
+          grant.refreshHash === hash ||
+          grant.spent.some((entry) => entry.hash === hash),
+      );
+      if (!known) return undefined;
       const rotated = locked((state) => {
         const grant = [...state.values()].find(
           (candidate) => candidate.refreshHash === hash,
@@ -509,7 +535,9 @@ export function openMcpGrants(
           );
           if (reused) {
             state.delete(reused.id);
-            log(`mcp grant ${reused.id}: refresh token reused; grant revoked`);
+            pendingLogs.push(
+              `mcp grant ${reused.id}: refresh token reused; grant revoked`,
+            );
           }
           return undefined;
         }

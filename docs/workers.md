@@ -6631,9 +6631,13 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     their expiry; never a token or client id. Every writer, the edge and the
     admin CLI, holds `mcpGrants.json.lock` across reading the current file,
     changing it and renaming a uniquely named temp file in, so no writer's older
-    snapshot undoes another's change; a lock left by a crashed writer fails
-    every change closed (503 on the token endpoint) until an operator removes
-    it. Readers reload the file when another writer replaced it (by inode and
+    snapshot undoes another's change; the edge never waits for the lock (a held
+    one answers 503 `temporarily_unavailable` on the token endpoint), the admin
+    CLI up to 1 s, and a lock left by a crashed writer fails every change closed
+    until an operator removes it. A refresh token no grant holds, live or spent,
+    is refused from memory without the lock or a file read. A change also fails
+    closed on a malformed version 2 document or grant, keeping its bytes.
+    Readers reload the file when another writer replaced it (by inode and
     mtime), so `gateway-admin --state-dir <edge state> mcp-grants list` and
     `mcp-grants revoke --user <id>` (offboarding: the allow rule alone does not
     end grants) reach a running edge at its next use of the file. A grant past

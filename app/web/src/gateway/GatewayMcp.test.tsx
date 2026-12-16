@@ -339,3 +339,43 @@ test("after a failed change the card takes no edit until a fresh list arrives", 
     "slack:read",
   ]);
 });
+
+test("while waiting for a fresh list, Revoke cannot be confirmed again", async () => {
+  const grant = {
+    id: "mg_000000000000000000000005",
+    clientName: "Claude Code",
+    scopes: ["jira:read"],
+    createdAt: 1,
+    lastUsedAt: 2,
+    expiresAt: 3,
+  };
+  const data: GatewayUiMcpConnections = {
+    endpoint: "https://gateway.example.org/mcp",
+    scopes: SCOPES,
+    grants: [grant],
+  };
+  const revoke = vi
+    .fn<(id: string) => Promise<GatewayUiMcpConnections>>()
+    .mockRejectedValueOnce(new Error("network"))
+    .mockResolvedValue({ ...data, grants: [] });
+  await render(
+    <GatewayMcpConnections
+      connections={{ status: "ready", data }}
+      setScopes={vi.fn()}
+      revoke={revoke}
+    />,
+  );
+  await click(button("Revoke"));
+  const confirm = () =>
+    [
+      ...document.querySelectorAll(
+        '[role="alertdialog"] button, [role="dialog"] button',
+      ),
+    ].find((b) => b.textContent?.trim() === "Revoke") as
+      HTMLButtonElement | undefined;
+  await click(confirm());
+  expect(revoke).toHaveBeenCalledTimes(1);
+  expect(confirm()?.disabled).toBe(true);
+  await click(confirm());
+  expect(revoke).toHaveBeenCalledTimes(1);
+});

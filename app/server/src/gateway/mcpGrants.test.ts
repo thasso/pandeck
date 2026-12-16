@@ -247,3 +247,27 @@ test("a held lock fails every change closed and changes nothing", () => {
   rmSync(join(dir, "mcpGrants.json.lock"));
   assert.ok(grants.refresh(tokens.refreshToken, CLIENT));
 });
+
+test("an unknown token is refused from memory, even while the lock is held", () => {
+  const { dir, open } = setup();
+  const grants = open();
+  const tokens = created(grants.create(input()));
+  writeFileSync(join(dir, "mcpGrants.json.lock"), "12345\n");
+  const started = Date.now();
+  assert.equal(grants.refresh(`pgmrt_${"A".repeat(43)}`, CLIENT), undefined);
+  assert.ok(Date.now() - started < 200, "no wait on the lock");
+  // A known token needs the lock: the edge does not wait, it fails closed.
+  assert.throws(() => grants.refresh(tokens.refreshToken, CLIENT), /lock/);
+  rmSync(join(dir, "mcpGrants.json.lock"));
+  assert.ok(grants.refresh(tokens.refreshToken, CLIENT));
+});
+
+test("a malformed version 2 file or grant is never written over", () => {
+  const { dir, open } = setup();
+  for (const text of ['{"v":2}', '{"v":2,"grants":[{"id":"broken"}]}']) {
+    writeFileSync(join(dir, "mcpGrants.json"), text);
+    const grants = open();
+    assert.throws(() => grants.create(input()), /could not read/);
+    assert.equal(readFileSync(join(dir, "mcpGrants.json"), "utf8"), text);
+  }
+});
