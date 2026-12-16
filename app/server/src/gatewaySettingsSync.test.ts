@@ -25,11 +25,22 @@ import { settingDescriptor } from "@assistant/shared/settingsRegistry";
 import { APP_SETTINGS_PATH } from "./appSettingsFile.ts";
 import { DATA_DIR } from "./config.ts";
 import {
+  GatewaySettingsWriteError,
+  OVERRIDE_INACTIVE_TEXT,
+  REPLACE_OFFLINE_TEXT,
+  REPLACE_REFUSED_TEXT,
+  REPLACE_UNREADABLE_TEXT,
   SHARED_SETTING_OFFLINE_TEXT,
+  settingSource,
   type GatewaySettingsPort,
   type GatewaySettingsView,
 } from "./gatewaySettingsResolution.ts";
-import { installGatewaySettings } from "./gatewaySettingsSync.ts";
+import {
+  clearSettingOverrides,
+  installGatewaySettings,
+  replaceGatewaySettings,
+  setSettingOverrides,
+} from "./gatewaySettingsSync.ts";
 import { subscribeIntegrationToolChanges } from "./integrationToolChanges.ts";
 import type * as PermanentAssistant from "./permanentAssistant.ts";
 import { getSettings } from "./settings.ts";
@@ -65,6 +76,8 @@ function fakePort(initial: Record<string, unknown> = {}, profile = true) {
     namespace: "ns",
     userId: "u1",
     connectedUserId: "u1",
+    generation: 1,
+    receivedAt: undefined,
     entries,
   };
   const listeners = new Set<() => void>();
@@ -77,6 +90,9 @@ function fakePort(initial: Record<string, unknown> = {}, profile = true) {
     echo: "during" as "during" | "late",
     refuse: undefined as string | undefined,
     writes,
+    modeWrites: [] as { mode: string; upserts: Upsert[] }[],
+    /** How a mode write ends: the store's semantics, or a typed failure. */
+    modes: "refused" as "refused" | "offline" | "accept",
     push(values: Record<string, unknown>) {
       const next = new Map(view.entries);
       for (const [id, value] of Object.entries(values))
@@ -94,11 +110,32 @@ function fakePort(initial: Record<string, unknown> = {}, profile = true) {
         listeners.add(listener);
         return () => listeners.delete(listener);
       },
-      async write(upserts: Upsert[]) {
+      async write(
+        upserts: Upsert[],
+        options?: { mode?: "initialize" | "replace" },
+      ): Promise<{ applied: boolean }> {
+        // Mode writes lose to another box unless a test takes them.
+        if (options?.mode) {
+          control.modeWrites.push({ mode: options.mode, upserts });
+          if (control.modes !== "accept")
+            throw new GatewaySettingsWriteError(control.modes);
+          const next = new Map(
+            options.mode === "replace"
+              ? [...view.entries].filter(([id]) => id === "@profile")
+              : view.entries,
+          );
+          next.set("@profile", PROFILE);
+          for (const { id, value } of upserts)
+            next.set(id, { revision: ++revision, value });
+          view = { ...view, entries: next };
+          notify();
+          return { applied: true };
+        }
         writes.push(upserts);
         if (control.refuse) throw new Error(control.refuse);
         if (control.echo === "during")
           control.push(Object.fromEntries(upserts.map((u) => [u.id, u.value])));
+        return { applied: control.echo === "during" };
       },
     } satisfies GatewaySettingsPort,
   };
@@ -171,6 +208,14 @@ async function holdQueue(): Promise<() => Promise<void>> {
     gate.resolve();
     await held;
   };
+}
+
+/** Every call of the effects-and-announcement entry point. */
+async function spyEffects() {
+  const service = await import("./settingsService.ts");
+  const spy = vi.spyOn(service, "runSettingsEffects");
+  cleanups.push(() => spy.mockRestore());
+  return spy;
 }
 
 /** Waits until every queued task has run (an active no-op announce). */
@@ -311,14 +356,24 @@ describe("AC10 effects", () => {
     assert.equal(rotations.mock.calls.length, 1);
   });
 
-  test("(vi) a state-only notification runs no effect", async () => {
+  test("(vi) a state-only notification runs no effect, and clients hear the projection change once each way (PR3 AC3)", async () => {
     const port = fakePort({ "permanentAssistant.modelId": "model-a" });
     install(port.port);
     heard.length = 0;
+    const effects = await spyEffects();
     port.set({ state: "stale" });
     await drain();
     assert.equal(rotations.mock.calls.length, 0);
-    assert.deepEqual(heard, []);
+    assert.deepEqual(heard, [{ sections: [] }]);
+    // Nothing else changed: no second announcement.
+    port.set({ state: "stale", connectedUserId: "u1" });
+    await drain();
+    assert.deepEqual(heard, [{ sections: [] }]);
+    port.set({ state: "current" });
+    await drain();
+    assert.deepEqual(heard, [{ sections: [] }, { sections: [] }]);
+    assert.equal(effects.mock.calls.length, 0);
+    assert.equal(rotations.mock.calls.length, 0);
   });
 
   test("(i)/(ii) google.enabled notifies session tools once, echo during or late", async () => {
@@ -1138,5 +1193,305 @@ describe("F006: a save leaves untouched shared pins alone", () => {
     const { worktrees } = getSettings();
     assert.equal(worktrees.namingAgent.credentialProfileId, undefined);
     assert.equal(worktrees.mergeAgent.credentialProfileId, UNLISTED);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Task-1652 PR3: overrides (AC4), automatic initialization (AC6) and Replace
+// (AC8) against the fake port.
+
+const SLOT = [
+  "permanentAssistant.provider",
+  "permanentAssistant.modelId",
+  "permanentAssistant.thinkingLevel",
+  "permanentAssistant.credentialProfileId",
+];
+
+/** The override file's entries, or `undefined` when it does not exist. */
+const storedOverrides = (): Record<string, unknown> | undefined =>
+  existsSync(OVERRIDES_PATH)
+    ? (
+        JSON.parse(readFileSync(OVERRIDES_PATH, "utf8")) as {
+          overrides: Record<string, unknown>;
+        }
+      ).overrides
+    : undefined;
+
+/** Every `[gateway-settings]` line logged from now on. */
+function logLines(): string[] {
+  const lines: string[] = [];
+  const spy = vi.spyOn(console, "warn").mockImplementation((line: unknown) => {
+    lines.push(String(line));
+  });
+  cleanups.push(() => spy.mockRestore());
+  return lines;
+}
+
+/**
+ * Waits until every task queued so far has run, active or not: an empty
+ * clear goes through the queue and changes nothing (refused while inactive).
+ */
+const queued = () => clearSettingOverrides([]).catch(() => {});
+
+const effectCalls = (spy: MockInstance) =>
+  spy.mock.calls.filter((call) => (call[0] as string[]).length > 0);
+
+describe("PR3 AC4 overrides", () => {
+  test("set keeps the value in use, a later gateway change does not reach it, and clear follows the gateway with its effects", async () => {
+    const port = fakePort({ "profile.displayName": "GW" });
+    install(port.port);
+    const effects = await spyEffects();
+    await setSettingOverrides(["profile.displayName"]);
+    assert.deepEqual(storedOverrides(), { "profile.displayName": "GW" });
+    assert.equal(
+      effectCalls(effects).length,
+      0,
+      "nothing resolved differently",
+    );
+    assert.deepEqual(settingSource("profile.displayName"), {
+      source: "box",
+      gatewayValue: "GW",
+    });
+    assert.ok(heard.some((change) => change.sections.length === 0));
+    port.push({ "profile.displayName": "GW2" });
+    await drain();
+    assert.equal(getSettings().profile.displayName, "GW");
+    await clearSettingOverrides(["profile.displayName"]);
+    assert.deepEqual(storedOverrides(), {});
+    assert.equal(getSettings().profile.displayName, "GW2");
+    assert.ok(announced("profile") >= 1);
+  });
+
+  test("a defaulted path keeps its default as the override", async () => {
+    install(fakePort().port);
+    const fallback = getSettings().profile.timeZone;
+    await setSettingOverrides(["profile.timeZone"]);
+    assert.deepEqual(storedOverrides(), { "profile.timeZone": fallback });
+  });
+
+  test("a model slot is set and cleared as its four leaves, an unpinned slot keeping an empty pin; clearing rotates once", async () => {
+    const port = fakePort({
+      "permanentAssistant.provider": CLAUDE_SDK_PROVIDER,
+      "permanentAssistant.modelId": "model-a",
+    });
+    install(port.port);
+    const thinking = getSettings().permanentAssistant.thinkingLevel;
+    rotations.mockClear();
+    await setSettingOverrides(["permanentAssistant.modelId"]);
+    assert.deepEqual(storedOverrides(), {
+      "permanentAssistant.provider": CLAUDE_SDK_PROVIDER,
+      "permanentAssistant.modelId": "model-a",
+      "permanentAssistant.thinkingLevel": thinking,
+      "permanentAssistant.credentialProfileId": "",
+    });
+    assert.equal(rotations.mock.calls.length, 0);
+    port.push({ "permanentAssistant.modelId": "model-b" });
+    await drain();
+    assert.equal(model(), "model-a");
+    assert.equal(rotations.mock.calls.length, 0);
+    await clearSettingOverrides(["permanentAssistant.credentialProfileId"]);
+    assert.deepEqual(storedOverrides(), {});
+    assert.equal(model(), "model-b");
+    assert.equal(rotations.mock.calls.length, 1);
+    for (const path of SLOT)
+      assert.notEqual(settingSource(path)?.source, "box", path);
+  });
+
+  test("works offline, from the cached profile", async () => {
+    const port = fakePort({ "profile.displayName": "GW" });
+    install(port.port);
+    port.set({ state: "stale", connectedUserId: undefined });
+    await drain();
+    await setSettingOverrides(["profile.displayName"]);
+    assert.deepEqual(storedOverrides(), { "profile.displayName": "GW" });
+    const { statSync } = await import("node:fs");
+    assert.equal(statSync(OVERRIDES_PATH).mode & 0o777, 0o600);
+  });
+
+  test("inactive: refused with C7, and no file is written", async () => {
+    install(fakePort({}, false).port);
+    await drain();
+    for (const operation of [setSettingOverrides, clearSettingOverrides])
+      await assert.rejects(operation(["profile.displayName"]), {
+        message: OVERRIDE_INACTIVE_TEXT,
+      });
+    assert.equal(existsSync(OVERRIDES_PATH), false);
+  });
+
+  test("a malformed overrides file is refused and keeps its bytes", async () => {
+    install(fakePort({ "profile.displayName": "GW" }).port);
+    logLines();
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    writeFileSync(OVERRIDES_PATH, "{broken");
+    for (const operation of [setSettingOverrides, clearSettingOverrides])
+      await assert.rejects(operation(["profile.displayName"]), {
+        message: "The box's setting overrides can't be read.",
+      });
+    assert.equal(readFileSync(OVERRIDES_PATH, "utf8"), "{broken");
+  });
+});
+
+describe("PR3 AC6 automatic initialization", () => {
+  test("one attempt per copy: a refusal is not retried until the copy changes", async () => {
+    const lines = logLines();
+    const port = fakePort({}, false);
+    install(port.port);
+    await queued();
+    assert.deepEqual(
+      port.modeWrites.map((w) => w.mode),
+      ["initialize"],
+    );
+    assert.ok(
+      lines.includes(
+        "[gateway-settings] initializing the settings profile failed (refused)",
+      ),
+    );
+    port.push({ "profile.displayName": "GW" });
+    port.set({ state: "syncing" });
+    port.set({ state: "current" });
+    await queued();
+    assert.equal(port.modeWrites.length, 1);
+    port.set({ generation: 2 });
+    await queued();
+    assert.equal(port.modeWrites.length, 2);
+  });
+
+  test("an unreadable source sends nothing and logs its reason once", async () => {
+    const lines = logLines();
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    writeFileSync(APP_SETTINGS_PATH, "null");
+    const port = fakePort({}, false);
+    install(port.port);
+    await queued();
+    port.push({ "profile.displayName": "GW" });
+    await queued();
+    assert.equal(port.modeWrites.length, 0);
+    assert.deepEqual(
+      lines.filter((line) => line.includes("not initializing")),
+      [
+        "[gateway-settings] not initializing the settings profile: app.json is not a JSON object",
+      ],
+    );
+  });
+
+  test("an attempt queued for a copy that changed before it ran is abandoned", async () => {
+    const lines = logLines();
+    const port = fakePort({}, false);
+    const release = await holdQueue();
+    install(port.port);
+    port.set({ generation: 2 });
+    await release();
+    await queued();
+    assert.ok(
+      lines.includes(
+        "[gateway-settings] initialize abandoned: the settings copy changed",
+      ),
+    );
+    assert.equal(port.modeWrites.length, 1, "only the generation-2 attempt");
+  });
+
+  test("an accepted initialize activates with the seed and no effect or rotation", async () => {
+    await saveSettings({
+      profile: { ...getSettings().profile, displayName: "Local" },
+    });
+    const port = fakePort({}, false);
+    port.modes = "accept";
+    const effects = await spyEffects();
+    rotations.mockClear();
+    install(port.port);
+    await queued();
+    await queued();
+    assert.deepEqual(port.modeWrites, [
+      {
+        mode: "initialize",
+        upserts: [{ id: "profile.displayName", value: "Local" }],
+      },
+    ]);
+    assert.equal(settingSource("profile.displayName")?.source, "gateway");
+    assert.equal(effectCalls(effects).length, 0);
+    assert.equal(rotations.mock.calls.length, 0);
+    assert.deepEqual(port.writes, [], "no follow-up: nothing changed");
+  });
+});
+
+describe("PR3 AC8 Replace", () => {
+  test("without a port, and while not live, is C2 and writes nothing", async () => {
+    await assert.rejects(replaceGatewaySettings(), {
+      message: REPLACE_OFFLINE_TEXT,
+    });
+    const port = fakePort({ "profile.displayName": "GW" });
+    install(port.port);
+    port.set({ state: "stale" });
+    await assert.rejects(replaceGatewaySettings(), {
+      message: REPLACE_OFFLINE_TEXT,
+    });
+    port.set({ state: "current", capability: "unsupported" });
+    await assert.rejects(replaceGatewaySettings(), {
+      message: REPLACE_OFFLINE_TEXT,
+    });
+    assert.equal(port.modeWrites.length, 0);
+  });
+
+  test("an unreadable source is C5 and sends nothing", async () => {
+    const port = fakePort({ "profile.displayName": "GW" });
+    install(port.port);
+    logLines();
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    writeFileSync(APP_SETTINGS_PATH, "[]");
+    await assert.rejects(replaceGatewaySettings(), {
+      message: REPLACE_UNREADABLE_TEXT,
+    });
+    assert.equal(port.modeWrites.length, 0);
+  });
+
+  test("a refusal is C4 and a lost link is C2, both with the files untouched", async () => {
+    const port = fakePort({ "profile.displayName": "GW" });
+    install(port.port);
+    logLines();
+    const before = bytesOf(APP_SETTINGS_PATH, OVERRIDES_PATH);
+    await assert.rejects(replaceGatewaySettings(), {
+      message: REPLACE_REFUSED_TEXT,
+    });
+    port.modes = "offline";
+    await assert.rejects(replaceGatewaySettings(), {
+      message: REPLACE_OFFLINE_TEXT,
+    });
+    assert.deepEqual(bytesOf(APP_SETTINGS_PATH, OVERRIDES_PATH), before);
+    assert.equal(getSettings().profile.displayName, "GW");
+  });
+
+  test("the profile becomes this box's raw values, overrides stay, and effects run once", async () => {
+    await saveSettings({
+      profile: { ...getSettings().profile, displayName: "Local" },
+    });
+    const port = fakePort({
+      "profile.displayName": "GW",
+      "models.order": ["openai:x"],
+      "permanentAssistant.name": "GW name",
+    });
+    install(port.port);
+    await setSettingOverrides(["permanentAssistant.name"]);
+    port.modes = "accept";
+    const effects = await spyEffects();
+    await replaceGatewaySettings();
+    await queued();
+    assert.deepEqual(port.modeWrites, [
+      {
+        mode: "replace",
+        upserts: [{ id: "profile.displayName", value: "Local" }],
+      },
+    ]);
+    assert.deepEqual([...port.port.view().entries.keys()].sort(), [
+      "@profile",
+      "profile.displayName",
+    ]);
+    assert.equal(getSettings().profile.displayName, "Local");
+    assert.equal(getSettings().permanentAssistant.name, "GW name");
+    assert.deepEqual(storedOverrides(), {
+      "permanentAssistant.name": "GW name",
+    });
+    const ran = effectCalls(effects);
+    assert.equal(ran.length, 1);
+    assert.ok((ran[0]![0] as string[]).includes("profile"));
   });
 });

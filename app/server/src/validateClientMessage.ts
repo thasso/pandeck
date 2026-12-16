@@ -40,6 +40,7 @@ import {
 } from "@assistant/shared";
 import {
   SETTINGS_REGISTRY,
+  settingDescriptor,
   type SettingValueSpec,
 } from "@assistant/shared/settingsRegistry";
 import { scheduleTargetShapeError } from "@assistant/shared/schedules";
@@ -559,6 +560,23 @@ function checkAttachments(msg: Record<string, unknown>): string | null {
   if (!reason) return null;
   return `attachments${reason.startsWith("[") ? "" : " "}${reason}`;
 }
+
+/** Paths one override request may name (Task-1652). */
+const OVERRIDE_PATHS_MAX = 64;
+
+/**
+ * `setSettingOverride` / `clearSettingOverride`: 1-64 distinct registry paths,
+ * each of scope `shared`. Box and secret settings are never overridden.
+ */
+const validateOverridePaths: Validator = (msg) => {
+  const paths = msg.paths as string[];
+  if (paths.length === 0 || paths.length > OVERRIDE_PATHS_MAX)
+    return `paths must name 1 to ${OVERRIDE_PATHS_MAX} settings`;
+  if (new Set(paths).size !== paths.length) return "paths must be distinct";
+  if (paths.some((path) => settingDescriptor(path)?.scope !== "shared"))
+    return "paths must name shared settings";
+  return null;
+};
 
 /* ------------------------- updateSettings (key sink) ------------------------ */
 
@@ -1421,6 +1439,17 @@ const REGISTRY = defineRegistry({
     { requestId: STRING },
     validateUpdateSettings,
   ),
+  setSettingOverride: fields(
+    { paths: STRING_ARRAY, requestId: STRING },
+    {},
+    validateOverridePaths,
+  ),
+  clearSettingOverride: fields(
+    { paths: STRING_ARRAY, requestId: STRING },
+    {},
+    validateOverridePaths,
+  ),
+  replaceGatewaySettings: fields({ requestId: STRING }),
   updateJiraSettings: fields({ patch: OBJECT }),
   saveAndTestJiraSettings: fields({ patch: OBJECT }),
   testJiraSettings: NONE,

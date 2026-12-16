@@ -7931,6 +7931,24 @@ export type WorkflowRunStartPhase =
   "naming" | "creating" | "submodules" | "started" | "failed";
 
 /**
+ * Whether the gateway's shared settings reach this box (Task-1652): `live`
+ * while it follows the gateway's current copy, `offline` while it uses the
+ * last copy it received (`receivedAt`, when it has one), `unsupported` when
+ * the gateway is too old to hold settings.
+ */
+export interface SharedSettingsStatus {
+  state: "live" | "offline" | "unsupported";
+  receivedAt?: string;
+}
+
+/**
+ * Where a setting's value comes from in gateway client mode: `gateway` is the
+ * gateway's value, `box` this box (an override of a shared path, or a per-box
+ * setting), `default` a shared path neither sets.
+ */
+export type SettingValueSource = "gateway" | "box" | "default";
+
+/**
  * The mutating commands an optimistic client correlates by `requestId`.
  *
  * The client applies the change locally before the server answers, then records
@@ -7943,6 +7961,9 @@ export type WorkflowRunStartPhase =
  * `error` carrying that id or a `mutationSettled`.
  */
 export const MUTATION_REQUEST_ID_COMMANDS = [
+  "setSettingOverride",
+  "clearSettingOverride",
+  "replaceGatewaySettings",
   "saveTask",
   "assignTaskProjects",
   "archiveTask",
@@ -8468,6 +8489,19 @@ export type ClientMessage =
   | { type: "requestSettings" }
   /** Persist a settings patch; each provided section replaces the stored one. */
   | { type: "updateSettings"; patch: Partial<AppSettings>; requestId?: string }
+  /**
+   * Gateway client mode (Task-1652): keep these shared paths on this box only,
+   * at the values it uses now. 1-64 distinct registry paths of scope
+   * `shared`; naming one leaf of a model slot applies to all four.
+   */
+  | { type: "setSettingOverride"; paths: string[]; requestId: string }
+  /** Gateway client mode: these shared paths follow the gateway again. */
+  | { type: "clearSettingOverride"; paths: string[]; requestId: string }
+  /**
+   * Gateway client mode: replace the gateway's settings profile with this
+   * box's own saved shared values; every box's overrides stay.
+   */
+  | { type: "replaceGatewaySettings"; requestId: string }
   /** Persist Jira integration settings. Secret fields are stored server-side and not echoed. */
   | { type: "updateJiraSettings"; patch: JiraSettingsPatch }
   /** Persist Jira integration settings, then test the saved credentials. */
@@ -9073,8 +9107,22 @@ export type ServerMessage =
       totalEntryCount: number;
       turnStatsSeed?: TurnStatsSeed;
     }
-  /** Echoed after settings are successfully persisted; the client applies these. */
-  | { type: "settings"; settings: AppSettings }
+  /**
+   * Echoed after settings are successfully persisted; the client applies these.
+   * In gateway client mode (Task-1652) it also says where shared values come
+   * from: `sharedSettings` whenever the box links to a gateway, and the other
+   * two only while the box follows an initialized gateway profile. A box
+   * without a gateway gets none of the three.
+   */
+  | {
+      type: "settings";
+      settings: AppSettings;
+      sharedSettings?: SharedSettingsStatus;
+      /** Every writable value setting's source, by registry path. */
+      settingSources?: Record<string, SettingValueSource>;
+      /** The gateway's value of each overridden path that has a valid one. */
+      gatewayValues?: Record<string, unknown>;
+    }
   /**
    * Where one queued prompt to the permanent Assistant has got to. Sent only to
    * the connection viewing that session.

@@ -465,6 +465,8 @@ describe("gateway client mode (AC12)", () => {
         namespace: "ns",
         userId: "u1",
         connectedUserId: "u1",
+        generation: 1,
+        receivedAt: undefined,
         entries: new Map<string, { revision: number; value: unknown }>([
           ["@profile", { revision: 1, value: { initialized: true } }],
           ["permanentAssistant.name", { revision: 2, value: "Gateway name" }],
@@ -541,6 +543,8 @@ describe("gateway client mode entries (AC12)", () => {
         namespace: "ns",
         userId: "u1",
         connectedUserId: "u1",
+        generation: 1,
+        receivedAt: undefined,
         entries,
       }),
       subscribe(listener) {
@@ -553,6 +557,7 @@ describe("gateway client mode entries (AC12)", () => {
         for (const { id, value } of upserts)
           entries.set(id, { revision: ++revision, value });
         for (const listener of listeners) listener();
+        return { applied: true };
       },
     });
     return { writes, uninstall };
@@ -663,5 +668,38 @@ describe("gateway client mode entries (AC12)", () => {
       rmSync(overridesPath, { force: true });
     }
     assert.deepEqual(keysOf(await read(KINDS)), TODAY);
+  });
+
+  test("B5: no tool reaches an override or Replace (Task-1652 PR3)", async () => {
+    const { vi } = await import("vitest");
+    const sync = await import("../../gatewaySettingsSync.ts");
+    const spies = [
+      vi.spyOn(sync, "setSettingOverrides"),
+      vi.spyOn(sync, "clearSettingOverrides"),
+      vi.spyOn(sync, "replaceGatewaySettings"),
+    ];
+    const box = await activeProfile({ "permanentAssistant.name": "Gateway" });
+    try {
+      await call(settingsUpdate, {
+        changes: [
+          { path: "permanentAssistant.name", value: "Agent name" },
+          { path: "permanentAssistant.modelId", value: "agent-model" },
+        ],
+      });
+      await call(settingsRead, { paths: ["permanentAssistant.name"] });
+      for (const spy of spies) assert.equal(spy.mock.calls.length, 0);
+      // Every write went to the gateway profile, none to an override.
+      assert.equal(box.writes.length, 1);
+      // And no settings tool takes a path's reach as an argument.
+      for (const tool of settingsTools)
+        assert.doesNotMatch(
+          JSON.stringify(tool.parameters),
+          /override|replace|onlyThisBox|gatewayValue/i,
+          tool.name,
+        );
+    } finally {
+      box.uninstall();
+      for (const spy of spies) spy.mockRestore();
+    }
   });
 });

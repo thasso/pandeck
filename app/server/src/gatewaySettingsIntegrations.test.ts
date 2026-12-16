@@ -54,6 +54,8 @@ async function load() {
       namespace: "ns",
       userId: "u1",
       connectedUserId: "u1",
+      generation: 1,
+      receivedAt: undefined,
       entries: new Map(
         Object.entries({ "@profile": PROFILE, ...values }).map(
           ([id, value]) => [id, { revision: ++revision, value }],

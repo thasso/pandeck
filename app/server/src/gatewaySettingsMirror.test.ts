@@ -1117,7 +1117,8 @@ test("Task-1652 PR2 (AC9): the fenced echo wait ends as not applied on a namespa
   assert.equal(h.mirror.view().connectedUserId, "u2");
   assert.equal(h.mirror.writeFence(), undefined);
 
-  // close() ends a pending wait too.
+  // close() ends a pending wait too. (An id the copy lacks at a revision
+  // it already includes counts as deleted, so the wait asks for a later one.)
   h.calls.at(-1)!.answer({ namespace: NS_B, seq: 3, events: [profile(1)] });
   await flush();
   const third = h.mirror.writeFence();
@@ -1125,9 +1126,184 @@ test("Task-1652 PR2 (AC9): the fenced echo wait ends as not applied on a namespa
   assert.equal(third.fence.userId, "u2");
   const byClose = h.mirror.awaitRevisions(
     third.fence,
-    [{ id: "ui.theme", revision: 1 }],
+    [{ id: "ui.theme", revision: 2 }],
     60_000,
   );
   h.mirror.close();
   assert.equal(await byClose, false);
+});
+
+// ---------------------------------------------------------------------------
+// Task-1652 PR3: the view's generation and receivedAt (AC2), and the
+// deletion-aware echo through committed revisions only (AC7).
+
+const settled = (promise: Promise<boolean>) => {
+  const state: { value?: boolean } = {};
+  void promise.then((value) => (state.value = value));
+  return state;
+};
+
+test("PR3 AC2: receivedAt is the warm cache's until a complete copy is persisted, then that copy's; generation is what a fence names", async () => {
+  const h = harness({
+    cache: warmCache([
+      { id: "@profile", revision: 1, value: { initialized: true } },
+    ]),
+  });
+  assert.equal(h.mirror.view().receivedAt, "2026-12-15T00:00:00.000Z");
+  const before = h.mirror.view().generation;
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  assert.notEqual(h.mirror.view().generation, before);
+  assert.equal(h.mirror.view().receivedAt, "2026-12-15T00:00:00.000Z");
+  h.calls[0]!.answer({
+    namespace: NS_A,
+    seq: 1,
+    entries: [{ id: "@profile", revision: 1 }],
+  });
+  await flush();
+  const { receivedAt, generation } = h.mirror.view();
+  assert.notEqual(receivedAt, "2026-12-15T00:00:00.000Z");
+  assert.equal(
+    (h.cache() as unknown as { receivedAt: string }).receivedAt,
+    receivedAt,
+  );
+  assert.equal(h.mirror.writeFence()?.fence.generation, generation);
+  // A cold box has none until its first complete copy.
+  const cold = harness();
+  assert.equal(cold.mirror.view().receivedAt, undefined);
+});
+
+test("PR3 AC7: a deleted id confirms once the committed copy includes its revision; an absent id below it confirms at once", async () => {
+  const h = harness();
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({
+    namespace: NS_A,
+    seq: 1,
+    events: [profile(1), upsert("x", 1, MARKER)],
+  });
+  await flush();
+  const { fence } = h.mirror.writeFence()!;
+  assert.equal(h.mirror.view().appliedRevision, 1);
+  // A replace answered: x deleted and y upserted at revision 2.
+  const wait = h.mirror.awaitRevisions(
+    fence,
+    [
+      { id: "x", revision: 2 },
+      { id: "y", revision: 2 },
+    ],
+    60_000,
+  );
+  const state = settled(wait);
+  await flush();
+  assert.equal(state.value, undefined, "x is still there");
+  h.mirror.frame(c1, frame(NS_A, 2, [del("x", 2), upsert("y", 2, 1)]));
+  assert.equal(await wait, true);
+  assert.equal(h.mirror.view().appliedRevision, 2);
+  // An id never in the copy, at a revision the copy includes.
+  assert.equal(
+    await h.mirror.awaitRevisions(fence, [{ id: "gone", revision: 2 }], 60_000),
+    true,
+  );
+});
+
+test("PR3 AC7: held frames confirm only when their catch-up commits; frames a failed read discarded never do", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  cleanups.push(() => vi.useRealTimers());
+  const h = harness();
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({
+    namespace: NS_A,
+    seq: 1,
+    events: [profile(1), upsert("x", 1, MARKER), upsert("z", 1, MARKER)],
+  });
+  await flush();
+  const { fence } = h.mirror.writeFence()!;
+
+  // A gap takes a digest; a delete of x arriving meanwhile is held.
+  const held = settled(
+    h.mirror.awaitRevisions(fence, [{ id: "x", revision: 3 }], 60_000),
+  );
+  h.mirror.frame(c1, frame(NS_A, 3, [upsert("w", 2, 1)]));
+  await flush();
+  assert.equal(h.calls.at(-1)!.method, "digest");
+  h.mirror.frame(c1, frame(NS_A, 4, [del("x", 3)]));
+  await flush();
+  assert.equal(held.value, undefined, "held, not yet committed");
+  assert.equal(h.mirror.view().appliedRevision, 1);
+  h.calls.at(-1)!.answer({
+    namespace: NS_A,
+    seq: 3,
+    entries: [
+      { id: "@profile", revision: 1 },
+      { id: "x", revision: 1 },
+      { id: "z", revision: 1 },
+      { id: "w", revision: 2 },
+    ],
+  });
+  await flush();
+  h.calls.at(-1)!.answer({
+    namespace: NS_A,
+    events: [upsert("w", 2, 1)],
+  });
+  await flush();
+  assert.equal(h.view()?.state, "current");
+  assert.equal(held.value, true, "confirmed by the committed held frame");
+  assert.equal(h.mirror.view().appliedRevision, 3);
+
+  // Now a read fails: the delete of z it held is dropped, and confirms
+  // nothing even though its revision is above the copy's.
+  const dropped = settled(
+    h.mirror.awaitRevisions(fence, [{ id: "z", revision: 9 }], 60_000),
+  );
+  h.mirror.frame(c1, frame(NS_A, 9, [upsert("v", 8, 1)]));
+  await flush();
+  h.mirror.frame(c1, frame(NS_A, 10, [del("z", 9)]));
+  await flush();
+  h.calls.at(-1)!.stop();
+  await flush();
+  assert.equal(h.view()?.state, "stale");
+  assert.equal(h.mirror.view().appliedRevision, 3);
+  assert.ok(h.mirror.view().entries.has("z"));
+  assert.equal(dropped.value, undefined);
+});
+
+test("PR3 AC7: a user switch starts the applied revision from the new user's committed copy, never the old user's", async () => {
+  const h = harness();
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({
+    namespace: NS_A,
+    seq: 5,
+    events: [profile(1), upsert("x", 7, MARKER)],
+  });
+  await flush();
+  assert.equal(h.mirror.view().appliedRevision, 7);
+  const old = h.mirror.writeFence()!.fence;
+  const c2 = { name: "c2" };
+  h.mirror.connected(c2, "u2", true);
+  // Until u2's copy commits, nothing confirms, not even for an id u2 lacks.
+  assert.equal(
+    await h.mirror.awaitRevisions(old, [{ id: "y", revision: 1 }], 60_000),
+    false,
+  );
+  h.calls.at(-1)!.answer({
+    namespace: NS_A,
+    seq: 2,
+    events: [profile(1), upsert("y", 2, MARKER)],
+  });
+  await flush();
+  assert.equal(h.mirror.view().userId, "u2");
+  assert.equal(h.mirror.view().appliedRevision, 2);
+  const { fence } = h.mirror.writeFence()!;
+  const above = settled(
+    h.mirror.awaitRevisions(fence, [{ id: "x", revision: 3 }], 60_000),
+  );
+  await flush();
+  assert.equal(above.value, undefined, "u1's revision 7 is not u2's evidence");
+  assert.equal(
+    await h.mirror.awaitRevisions(fence, [{ id: "x", revision: 2 }], 60_000),
+    true,
+  );
 });

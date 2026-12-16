@@ -20,11 +20,32 @@
  * effects when an activation transition is reconciled may run its own
  * effects in addition to the transition's; both converge, and at worst the
  * Personal Assistant restarts twice.
+ *
+ * PR3 adds, on the same queue:
+ *
+ * - **Announcements of the projection** (AC3). A reconcile whose effects
+ *   announced nothing, yet changed what the `settings` message adds
+ *   (`sharedSettingsProjection`: state, `receivedAt`, sources, gateway
+ *   values), sends every client a fresh `settings` with `sections: []` and
+ *   runs no effect.
+ * - **Automatic initialization** (AC6). An *identity* is the installation,
+ *   the mirror's generation, and the copy's namespace and user. A copy that
+ *   is current, of the connected user, against a supported edge, and lacks
+ *   `@profile` queues one attempt per identity. The attempt runs only if the
+ *   copy is still that identity; it sends the seed (`gatewaySettingsSeed.ts`)
+ *   as `initialize`, fenced to the identity. Only a confirmed echo under the
+ *   same identity, with `@profile` held, allows the one follow-up: the leaves
+ *   a local save changed meanwhile, as a plain write fenced to the identity.
+ *   Nothing is retried or replayed under the same identity; a lost race, a
+ *   refusal, an unreadable source and a transport failure are only logged.
+ * - **Overrides** (AC4) and **Replace** (AC8), each followed by the effects
+ *   of what changed and an announcement.
  */
 import type { AppSettings } from "@assistant/shared";
 import {
   SETTINGS_REGISTRY,
   settingDescriptor,
+  settingOverrideUnit,
   valueAtPath,
 } from "@assistant/shared/settingsRegistry";
 import {
@@ -34,9 +55,16 @@ import {
 import { scheduleStore } from "./db/scheduleStore.ts";
 import { errorText } from "./errors.ts";
 import {
+  GatewaySettingsWriteError,
   INTEGRATION_SECTIONS,
+  OVERRIDE_INACTIVE_TEXT,
+  PROFILE_ID,
+  REPLACE_OFFLINE_TEXT,
+  REPLACE_REFUSED_TEXT,
+  REPLACE_UNREADABLE_TEXT,
   SHARED_APP_PATHS,
   SHARED_INTEGRATION_FIELDS,
+  SettingsActionError,
   boxOverridesPath,
   installSettingsResolutionPort,
   integrationSettingsFiles,
@@ -44,11 +72,21 @@ import {
   overlayStoredAppSettings,
   rewriteBoxOverrides,
   settingsResolutionActive,
+  sharedSettingsProjection,
+  sharedSettingsStatus,
+  validSharedValue,
   withRawSharedAppLeaves,
+  writeBoxOverrides,
   writeGatewaySettings,
+  type GatewaySettingsFence,
   type GatewaySettingsPort,
   type IntegrationSection,
 } from "./gatewaySettingsResolution.ts";
+import {
+  canonical,
+  localSharedSeed,
+  seedChanges,
+} from "./gatewaySettingsSeed.ts";
 import { invalidateKnowledgeBaseSettingsCache } from "./knowledgeBaseSettings.ts";
 import { normalizeScheduleSettings } from "@assistant/shared/schedules";
 import {
@@ -72,21 +110,6 @@ interface Pair {
 }
 
 const log = (line: string): void => console.warn(`[gateway-settings] ${line}`);
-
-/** JSON with sorted object keys: equal values, equal text. */
-function canonical(value: unknown): string {
-  if (value === undefined) return "undefined";
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (value && typeof value === "object")
-    return `{${Object.keys(value)
-      .sort()
-      .map(
-        (key) =>
-          `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`,
-      )
-      .join(",")}}`;
-  return JSON.stringify(value);
-}
 
 const sectionOf = (path: string): Section => path.split(".")[0] as Section;
 
@@ -196,8 +219,13 @@ async function rotates(before: Pair, after: Pair): Promise<boolean> {
 let wasActive = false;
 let baseline: Pair | undefined;
 let installation: object | undefined;
+let installedPort: GatewaySettingsPort | undefined;
 let tail: Promise<unknown> = Promise.resolve();
 let reconcilePending = false;
+/** The projection clients last heard, as canonical JSON. */
+let announced: string | undefined;
+/** Identities an initialize was queued for, this installation. */
+const attempted = new Set<string>();
 
 function enqueue<T>(task: () => Promise<T>): Promise<T> {
   const run = tail.then(task, task);
@@ -215,11 +243,35 @@ async function runEffects(
   if (rotate) sections.add("permanentAssistant");
   if (sections.size === 0) return [];
   const { runSettingsEffects } = await import("./settingsService.ts");
+  // The effects announce: what clients hear includes the projection now.
+  announced = projectionKey();
   return runSettingsEffects([...sections], rotate);
 }
 
-/** One reconcile: what changed since `B`, across any activation change. */
+const projectionKey = (): string => canonical(sharedSettingsProjection());
+
+/**
+ * Tells every client when the projection changed with no effect to say so
+ * (AC3): sections `[]`, which no effect acts on.
+ */
+async function announceProjection(): Promise<void> {
+  const key = projectionKey();
+  if (key === announced) return;
+  announced = key;
+  const { announceSettingsState } = await import("./settingsService.ts");
+  announceSettingsState();
+}
+
+/**
+ * One reconcile: what changed since `B`, across any activation change, then
+ * the projection if nothing announced it.
+ */
 async function reconcile(): Promise<void> {
+  await reconcileValues();
+  await announceProjection();
+}
+
+async function reconcileValues(): Promise<void> {
   const active = settingsResolutionActive();
   if (!active && !wasActive) return;
   let before: Pair;
@@ -261,23 +313,260 @@ function requestReconcile(owner: object): void {
 export function installGatewaySettings(port: GatewaySettingsPort): () => void {
   const owner = {};
   installation = owner;
+  installedPort = port;
   reconcilePending = false;
-  const uninstall = installSettingsResolutionPort(port, () =>
-    requestReconcile(owner),
-  );
+  attempted.clear();
+  const uninstall = installSettingsResolutionPort(port, () => {
+    requestReconcile(owner);
+    requestInitialize(owner);
+  });
   invalidateUserProfileCache();
   invalidateKnowledgeBaseSettingsCache();
   wasActive = settingsResolutionActive();
   baseline = wasActive ? activePair() : undefined;
+  announced = projectionKey();
+  requestInitialize(owner);
   return () => {
     uninstall();
     if (installation !== owner) return;
     installation = undefined;
+    installedPort = undefined;
     wasActive = false;
     baseline = undefined;
+    announced = undefined;
+    attempted.clear();
     invalidateUserProfileCache();
     invalidateKnowledgeBaseSettingsCache();
   };
+}
+
+// ---------------------------------------------------------------------------
+// Automatic initialization (PR3 AC6).
+
+/** The copy a write is planned for, under one installation. */
+interface Identity extends GatewaySettingsFence {
+  installation: object;
+}
+
+const identityKey = (identity: Identity): string =>
+  JSON.stringify([identity.generation, identity.namespace, identity.userId]);
+
+const sameIdentity = (a: Identity, b: Identity): boolean =>
+  a.installation === b.installation &&
+  a.generation === b.generation &&
+  a.namespace === b.namespace &&
+  a.userId === b.userId;
+
+const fenceOf = ({ generation, namespace, userId }: Identity) => ({
+  generation,
+  namespace,
+  userId,
+});
+
+/** The copy's identity under `owner`, whatever its state. */
+function identityNow(owner: object): Identity | undefined {
+  if (installation !== owner || !installedPort) return undefined;
+  const view = installedPort.view();
+  if (view.namespace === undefined || view.userId === undefined)
+    return undefined;
+  return {
+    installation: owner,
+    generation: view.generation,
+    namespace: view.namespace,
+    userId: view.userId,
+  };
+}
+
+/**
+ * The identity to initialize: a current copy of the connected user, against
+ * a supported edge, without `@profile`.
+ */
+function uninitializedIdentity(owner: object): Identity | undefined {
+  const identity = identityNow(owner);
+  if (!identity) return undefined;
+  const view = installedPort!.view();
+  return view.capability === "supported" &&
+    view.state === "current" &&
+    view.connectedUserId === view.userId &&
+    !view.entries.has(PROFILE_ID)
+    ? identity
+    : undefined;
+}
+
+const writeFailure = (err: unknown): string =>
+  err instanceof GatewaySettingsWriteError ? err.kind : "error";
+
+/** Queues one attempt for an identity that has not had one. */
+function requestInitialize(owner: object): void {
+  const identity = uninitializedIdentity(owner);
+  if (!identity) return;
+  const key = identityKey(identity);
+  if (attempted.has(key)) return;
+  attempted.add(key);
+  void enqueue(() => initialize(identity)).catch((err: unknown) =>
+    log(`initializing the settings profile failed: ${errorText(err)}`),
+  );
+}
+
+async function initialize(identity: Identity): Promise<void> {
+  const planned = uninitializedIdentity(identity.installation);
+  if (!planned || !sameIdentity(planned, identity)) {
+    log("initialize abandoned: the settings copy changed");
+    return;
+  }
+  const seed = localSharedSeed();
+  if (seed.kind === "unreadable") {
+    log(`not initializing the settings profile: ${seed.reason}`);
+    return;
+  }
+  const port = installedPort!;
+  let applied: boolean;
+  try {
+    ({ applied } = await port.write(seed.upserts, {
+      mode: "initialize",
+      fence: fenceOf(identity),
+    }));
+  } catch (err) {
+    log(`initializing the settings profile failed (${writeFailure(err)})`);
+    return;
+  }
+  log(`initialized the settings profile with ${seed.upserts.length} values`);
+  // A follow-up only into the profile this initialize is confirmed in.
+  const now = identityNow(identity.installation);
+  if (
+    !applied ||
+    !now ||
+    !sameIdentity(now, identity) ||
+    !port.view().entries.has(PROFILE_ID)
+  )
+    return;
+  const after = localSharedSeed();
+  if (after.kind !== "ok") return;
+  const changes = seedChanges(seed, after);
+  if (changes.length === 0) return;
+  try {
+    await port.write(changes, { fence: fenceOf(identity) });
+    log(`sent ${changes.length} values saved while initializing`);
+  } catch (err) {
+    log(`the initialize follow-up failed (${writeFailure(err)})`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Overrides (PR3 AC4) and Replace (PR3 AC8).
+
+/**
+ * After an override or Replace changed what the box resolves: the effects of
+ * what changed since `B`, then the projection. Throws when an effect fails.
+ */
+async function settleActiveChange(): Promise<void> {
+  const before = baseline!;
+  const after = activePair();
+  baseline = after;
+  const failures = await runEffects(
+    changedSections(before.shared, after.shared),
+    await rotates(before, after),
+  );
+  await announceProjection();
+  if (failures.length > 0)
+    throw new Error(`Settings saved, but ${failures.join("; ")}`);
+}
+
+/** `paths` with every model slot leaf widened to its slot's four. */
+function overrideUnits(paths: readonly string[]): string[] {
+  return [...new Set(paths.flatMap(settingOverrideUnit))];
+}
+
+/** Each shared path's value as this box resolves it now, for an override. */
+function effectiveValues(paths: readonly string[]): Map<string, unknown> {
+  const values = new Map<string, unknown>();
+  const app = paths.some((path) => SHARED_APP_PATHS.includes(path))
+    ? appSectionsFromStored(
+        overlayStoredAppSettings(readStoredAppSettings()),
+        false,
+      )
+    : undefined;
+  for (const path of paths) {
+    const section = sectionOf(path) as string;
+    let value: unknown;
+    if ((INTEGRATION_SECTIONS as readonly string[]).includes(section)) {
+      const hooks = integrationSettingsFiles().get(
+        section as IntegrationSection,
+      );
+      if (!hooks) throw new Error(`${section} settings are not registered`);
+      value = hooks.sharedOf(
+        overlayIntegrationFields(section as IntegrationSection, undefined),
+      )[path.slice(section.length + 1)];
+    } else value = valueAtPath(app, path);
+    // An absent optional leaf is stored as the registry's clearing value.
+    if (value === undefined && settingDescriptor(path)?.optional) value = "";
+    if (!validSharedValue(path, value))
+      throw new Error(`${path} has no value this box can keep`);
+    values.set(path, structuredClone(value));
+  }
+  return values;
+}
+
+/**
+ * "Only on this box" (AC4): each path (a model slot as its four leaves)
+ * keeps the value the box uses now. Refused (C7) unless resolution is
+ * active; works offline. Agents have no path here (B5).
+ */
+export function setSettingOverrides(paths: readonly string[]): Promise<void> {
+  return enqueue(async () => {
+    if (!activeNow()) throw new SettingsActionError(OVERRIDE_INACTIVE_TEXT);
+    writeBoxOverrides({ set: effectiveValues(overrideUnits(paths)) });
+    await settleActiveChange();
+  });
+}
+
+/** "Use gateway value" (AC4): the paths (slots whole) follow the gateway. */
+export function clearSettingOverrides(paths: readonly string[]): Promise<void> {
+  return enqueue(async () => {
+    if (!activeNow()) throw new SettingsActionError(OVERRIDE_INACTIVE_TEXT);
+    writeBoxOverrides({ remove: overrideUnits(paths) });
+    await settleActiveChange();
+  });
+}
+
+/**
+ * About's Replace (AC8): the gateway profile becomes this box's raw shared
+ * values (`replace` keeps `@profile` and drops every other path), fenced to
+ * the copy it was planned for. Every box's overrides stay. C2 while not
+ * live, C5 when a source cannot be read, C4 when the gateway refuses.
+ */
+export function replaceGatewaySettings(): Promise<void> {
+  return enqueue(async () => {
+    const owner = installation;
+    const port = installedPort;
+    if (!owner || !port) throw new SettingsActionError(REPLACE_OFFLINE_TEXT);
+    const identity = identityNow(owner);
+    if (sharedSettingsStatus()?.state !== "live" || !identity)
+      throw new SettingsActionError(REPLACE_OFFLINE_TEXT);
+    const seed = localSharedSeed();
+    if (seed.kind === "unreadable") {
+      log(`not replacing the settings profile: ${seed.reason}`);
+      throw new SettingsActionError(REPLACE_UNREADABLE_TEXT);
+    }
+    let applied: boolean;
+    try {
+      ({ applied } = await port.write(seed.upserts, {
+        mode: "replace",
+        fence: fenceOf(identity),
+      }));
+    } catch (err) {
+      const kind = writeFailure(err);
+      log(`replacing the settings profile failed (${kind})`);
+      throw new SettingsActionError(
+        kind === "offline" ? REPLACE_OFFLINE_TEXT : REPLACE_REFUSED_TEXT,
+      );
+    }
+    log(`replaced the settings profile with ${seed.upserts.length} values`);
+    // Otherwise the reconcile its echo queued runs the effects.
+    const now = identityNow(owner);
+    if (applied && activeNow() && now && sameIdentity(now, identity))
+      await settleActiveChange();
+  });
 }
 
 /** Whether a queued task may take the active path: gate and baseline agree. */

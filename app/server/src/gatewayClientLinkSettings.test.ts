@@ -88,6 +88,12 @@ async function stubEdge(
     accountsHeld?: Promise<void>;
     /** The user `client.hello` names. */
     userId?: string;
+    /**
+     * Whether `initialize` and `replace` apply as the edge's store applies
+     * them. Otherwise every mode write is refused as `already_initialized`,
+     * as when another box won the race.
+     */
+    modes?: boolean;
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "stub-edge-settings-"));
@@ -134,12 +140,32 @@ async function stubEdge(
       events: events(profile.entries.keys()),
     });
   };
-  /** A plain write: applied and pushed as one batch, then its revisions. */
+  /**
+   * A write: applied and pushed as one batch, then its revisions. A mode
+   * write follows `settingsProfiles.ts`: `initialize` only while `@profile`
+   * is absent, both add `@profile`, `replace` deletes every unnamed path.
+   */
   const answerWrite = async (call: SettingsCall): Promise<Payload> => {
     const events = call.json.events as { id: string; value: unknown }[];
-    await write(events.map(({ id, value }) => [id, value]));
+    const mode = call.json.mode as "initialize" | "replace" | undefined;
+    if (mode && !options.modes)
+      throw new WorkerMethodError("already_initialized", "refused");
+    const initialized = profile.entries.has("@profile");
+    if (mode === "initialize" && initialized)
+      throw new WorkerMethodError("already_initialized", "refused");
+    const changes: [string, unknown][] = events.map(({ id, value }) => [
+      id,
+      value,
+    ]);
+    if (mode && !initialized)
+      changes.unshift(["@profile", { initialized: true }]);
+    if (mode === "replace")
+      for (const id of profile.entries.keys())
+        if (id !== "@profile" && !events.some((event) => event.id === id))
+          changes.push([id, undefined]);
+    if (changes.length > 0) await write(changes);
     return encodeClientMessage({
-      revisions: events.map(({ id }) => ({ id, revision: profile.revision })),
+      revisions: changes.map(([id]) => ({ id, revision: profile.revision })),
     });
   };
   const server = net.createServer((socket) => {
@@ -253,7 +279,16 @@ async function stubEdge(
           {},
         );
   };
-  return { socketPath, state, profile, answer, write, push, close };
+  return {
+    socketPath,
+    state,
+    profile,
+    answer,
+    answerWrite,
+    write,
+    push,
+    close,
+  };
 }
 
 function linkTo(socketPath: string, lines: string[]) {
@@ -576,7 +611,11 @@ test("a push before the subscribe answer and one right after it apply above the 
   // The pushes followed seq: no gap, no other read.
   await edge.write([["z", 3]]);
   await until(() => cacheJson().entries.length === 2, "the next push");
-  assert.equal(edge.state.settingsCalls.length, 1);
+  // One read; the uninitialized profile's initialize lost (PR3 AC6).
+  assert.deepEqual(
+    edge.state.settingsCalls.map((call) => call.method),
+    [CLIENT_METHODS.settingsSubscribe, CLIENT_METHODS.settingsWrite],
+  );
   noMarker(lines);
 });
 
@@ -987,6 +1026,11 @@ function observe() {
     tools: () => tools,
     announced: (section: string) =>
       heard.filter((sections) => sections.includes(section)).length,
+    /**
+     * What effects announced: every entry with sections. A state-only
+     * announcement (PR3 AC3) names none and runs no effect.
+     */
+    effects: () => heard.filter((sections) => sections.length > 0),
     reset() {
       rotations.mockClear();
       heard.length = 0;
@@ -1421,10 +1465,12 @@ test("AC10 (vi) live: a disconnect and digest catch-up run no effect", async () 
   await settle();
   await drain();
   assert.deepEqual(edge.state.settingsCalls[1]!.json, { digest: true });
-  // Settings effects always announce, so none ran. (The reconnect's own
-  // gateway tool list notifies session tools apart from settings.)
+  // Settings effects always announce sections, so none ran. (The
+  // reconnect's own gateway tool list notifies session tools apart from
+  // settings.) Clients heard the offline and live states (PR3 AC3).
   assert.equal(seen.rotations.mock.calls.length, 0);
-  assert.deepEqual(seen.heard, []);
+  assert.deepEqual(seen.effects(), []);
+  assert.ok(seen.heard.length > 0, "the state changes were announced");
 });
 
 test("AC10 (vii) live: booting on a warm cache unlike app.json runs no effect", async () => {
@@ -1447,7 +1493,7 @@ test("AC10 (vii) live: booting on a warm cache unlike app.json runs no effect", 
   await settle();
   await drain();
   assert.equal(seen.rotations.mock.calls.length, 0);
-  assert.deepEqual(seen.heard, []);
+  assert.deepEqual(seen.effects(), []);
 });
 
 // AC11: activation switches on PR1's warm-cache fixtures.
@@ -1510,7 +1556,7 @@ test("AC11 (a) live: a 1.19 -> 1.18 reconnect announces exactly the changed sect
   await settle();
   assert.equal(seen.rotations.mock.calls.length, 1);
   assert.deepEqual(
-    seen.heard.map((sections) => [...sections].sort()),
+    seen.effects().map((sections) => [...sections].sort()),
     [["appearance", "permanentAssistant"]],
   );
   await assertLocalMode(edge, local, cache);
@@ -1624,4 +1670,348 @@ test("AC4 live: the user profile and Knowledge Base caches follow install, a pus
   await link.close();
   assert.equal(userDisplayName(), "Local person");
   assert.equal(knowledgeBaseEnabled(), true);
+});
+
+// PR3: automatic initialization (AC6), the write fence (AC7) and Replace
+// (AC8) on the live link, against the stub edge's store semantics.
+
+const modeCalls = (edge: Edge) =>
+  writeCalls(edge).filter((call) => call.json.mode !== undefined);
+const edgeValues = (edge: Edge) =>
+  Object.fromEntries(
+    [...edge.profile.entries].map(([id, { value }]) => [id, value]),
+  );
+const upsertEvent = (id: string, value: unknown) => ({
+  kind: "upsert",
+  id,
+  value,
+});
+
+/** Every `[gateway-settings]` line the sync layer logs from now on. */
+function syncLog(): string[] {
+  const lines: string[] = [];
+  const spy = vi.spyOn(console, "warn").mockImplementation((line: unknown) => {
+    lines.push(String(line));
+  });
+  open.push({ close: () => spy.mockRestore() });
+  return lines;
+}
+
+/** Waits for every task queued so far, active or not (an empty clear). */
+const queued = () => sync.clearSettingOverrides([]).catch(() => {});
+
+/** The settings port each link installs from now on. */
+function capturePorts() {
+  const ports: Parameters<typeof sync.installGatewaySettings>[0][] = [];
+  const original = sync.installGatewaySettings;
+  const spy = vi
+    .spyOn(sync, "installGatewaySettings")
+    .mockImplementation((port) => {
+      ports.push(port);
+      return original(port);
+    });
+  open.push({ close: () => spy.mockRestore() });
+  return ports;
+}
+
+test("PR3 AC6 live: an uninitialized edge gets one initialize of the raw local values; the box activates with no effect or restart", async () => {
+  liveFiles({ app: { profile: { displayName: "Local person" } } });
+  const seen = observe();
+  const { edge } = await liveBox([], { modes: true });
+  await until(() => resolution.settingsResolutionActive(), "activation");
+  await settle();
+  await drain();
+  assert.deepEqual(
+    writeCalls(edge).map((call) => call.json),
+    [
+      {
+        mode: "initialize",
+        events: [upsertEvent("profile.displayName", "Local person")],
+      },
+    ],
+  );
+  assert.deepEqual(edgeValues(edge), {
+    "@profile": INITIALIZED,
+    "profile.displayName": "Local person",
+  });
+  assert.equal(getSettings().profile.displayName, "Local person");
+  assert.equal(seen.rotations.mock.calls.length, 0);
+  assert.deepEqual(seen.effects(), []);
+});
+
+test("PR3 AC6 live: a fresh box initializes with zero values", async () => {
+  liveFiles();
+  const { edge } = await liveBox([], { modes: true });
+  await until(() => resolution.settingsResolutionActive(), "activation");
+  assert.deepEqual(
+    writeCalls(edge).map((call) => call.json),
+    [{ mode: "initialize", events: [] }],
+  );
+  assert.deepEqual(edgeValues(edge), { "@profile": INITIALIZED });
+});
+
+test("PR3 AC6 live: a box that loses the race activates on the winner's profile and does not retry", async () => {
+  liveFiles({ app: { profile: { displayName: "Loser" } } });
+  syncLog();
+  const edge: Edge = await stubEdge({
+    modes: true,
+    hook: (call) =>
+      call.method === CLIENT_METHODS.settingsWrite && call.json.mode
+        ? (async () => {
+            await edge.write([
+              ["@profile", INITIALIZED],
+              ["profile.displayName", "Winner"],
+            ]);
+            throw new WorkerMethodError("already_initialized", "refused");
+          })()
+        : undefined,
+  });
+  const lines: string[] = [];
+  const link = linkTo(edge.socketPath, lines);
+  assert.equal(await link.ready, true);
+  await until(() => resolution.settingsResolutionActive(), "activation");
+  await settle();
+  await drain();
+  assert.equal(getSettings().profile.displayName, "Winner");
+  assert.equal(modeCalls(edge).length, 1);
+  assert.ok(
+    lines.includes("settings.write: already_initialized"),
+    lines.join("\n"),
+  );
+});
+
+test("PR3 AC6 live: an unreadable app.json sends nothing and logs once; after the fix, the next connection seeds", async () => {
+  liveFiles();
+  writeFileSync(APP_SETTINGS_PATH, "null");
+  const logged = syncLog();
+  const { edge } = await liveBox([], { modes: true });
+  await settle();
+  await queued();
+  assert.equal(writeCalls(edge).length, 0);
+  const reason = (line: string) => line.includes("not initializing");
+  assert.deepEqual(logged.filter(reason), [
+    "[gateway-settings] not initializing the settings profile: app.json is not a JSON object",
+  ]);
+  writeFileSync(APP_SETTINGS_PATH, "{}");
+  edge.state.connections[0]!.end("dropped");
+  await until(() => resolution.settingsResolutionActive(), "activation");
+  assert.deepEqual(
+    writeCalls(edge).map((call) => call.json),
+    [{ mode: "initialize", events: [] }],
+  );
+  assert.equal(logged.filter(reason).length, 1);
+});
+
+test("PR3 AC6 live: a refused initialize is not retried on the same connection, and once on the next", async () => {
+  liveFiles();
+  syncLog();
+  const { edge } = await liveBox([]);
+  await until(() => modeCalls(edge).length === 1, "the initialize");
+  await edge.write([["profile.displayName", "Pushed"]]);
+  await settle();
+  await queued();
+  assert.equal(modeCalls(edge).length, 1);
+  edge.state.connections[0]!.end("dropped");
+  await until(() => modeCalls(edge).length === 2, "the next initialize");
+  await settle();
+  await queued();
+  assert.equal(modeCalls(edge).length, 2);
+  assert.notEqual(
+    modeCalls(edge)[0]!.connection,
+    modeCalls(edge)[1]!.connection,
+  );
+});
+
+test("PR3 AC6 live: a local save during the initialize reaches the profile as one fenced follow-up", async () => {
+  liveFiles({ app: { profile: { displayName: "Before" } } });
+  syncLog();
+  let release: (() => void) | undefined;
+  const edge: Edge = await stubEdge({
+    modes: true,
+    hook: (call) =>
+      call.method === CLIENT_METHODS.settingsWrite && call.json.mode
+        ? new Promise<Payload>(
+            (resolve) => (release = () => resolve(edge.answerWrite(call))),
+          )
+        : undefined,
+  });
+  const lines: string[] = [];
+  const link = linkTo(edge.socketPath, lines);
+  assert.equal(await link.ready, true);
+  await until(() => release !== undefined, "the initialize");
+  const saving = saveSettings({
+    profile: { ...getSettings().profile, displayName: "During" },
+  });
+  assert.equal(
+    JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8")).profile.displayName,
+    "During",
+  );
+  release!();
+  await saving;
+  await until(() => writeCalls(edge).length === 2, "the follow-up");
+  await settle();
+  await drain();
+  assert.deepEqual(writeCalls(edge)[1]!.json, {
+    events: [upsertEvent("profile.displayName", "During")],
+  });
+  assert.equal(writeCalls(edge).length, 2);
+  assert.equal(edgeValues(edge)["profile.displayName"], "During");
+  assert.equal(getSettings().profile.displayName, "During");
+});
+
+test("PR3 AC6 live (R1 c): an initialize whose echo never comes sends no follow-up, even after a local save", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  open.push({ close: () => vi.useRealTimers() });
+  liveFiles({ app: { profile: { displayName: "Before" } } });
+  const logged = syncLog();
+  // Answered at revisions it never pushes.
+  const edge: Edge = await stubEdge({
+    modes: true,
+    hook: (call) =>
+      call.method === CLIENT_METHODS.settingsWrite && call.json.mode
+        ? Promise.resolve(
+            encodeClientMessage({
+              revisions: [
+                { id: "@profile", revision: 1 },
+                { id: "profile.displayName", revision: 1 },
+              ],
+            }),
+          )
+        : undefined,
+  });
+  const lines: string[] = [];
+  const link = linkTo(edge.socketPath, lines);
+  assert.equal(await link.ready, true);
+  await until(() => modeCalls(edge).length === 1, "the initialize");
+  await saveSettings({
+    profile: { ...getSettings().profile, displayName: "During" },
+  });
+  const done = () =>
+    logged.some((line) => line.includes("initialized the settings profile"));
+  for (let step = 0; step < 20 && !done(); step++) {
+    await settle();
+    await vi.advanceTimersByTimeAsync(1_000);
+  }
+  assert.ok(done(), logged.join("\n"));
+  await settle();
+  assert.equal(writeCalls(edge).length, 1);
+  assert.equal(resolution.settingsResolutionActive(), false);
+});
+
+test("PR3 AC6 live: an initialized edge, warm cache or not, is never initialized", async () => {
+  liveFiles({ app: { profile: { displayName: "Local" } } });
+  writeCache([{ id: "@profile", revision: 1, value: INITIALIZED }]);
+  const { edge } = await liveBox([["@profile", INITIALIZED]], { modes: true });
+  await settle();
+  await drain();
+  assert.equal(writeCalls(edge).length, 0);
+});
+
+test("PR3 AC7 live: a write fenced to an earlier connection or another namespace is offline, with no request", async () => {
+  liveFiles();
+  const ports = capturePorts();
+  const { edge, lines } = await liveBox([["@profile", INITIALIZED]]);
+  const port = ports.at(-1)!;
+  const planned = port.view();
+  const fence = {
+    generation: planned.generation,
+    namespace: planned.namespace!,
+    userId: planned.userId!,
+  };
+  edge.state.connections[0]!.end("dropped");
+  await until(
+    () =>
+      port.view().generation !== fence.generation &&
+      port.view().state === "current",
+    "the next copy",
+  );
+  const offline = (err: unknown) =>
+    err instanceof resolution.GatewaySettingsWriteError &&
+    err.kind === "offline";
+  await assert.rejects(
+    port.write([{ id: "profile.displayName", value: "x" }], { fence }),
+    offline,
+  );
+  await assert.rejects(
+    port.write([{ id: "profile.displayName", value: "x" }], {
+      fence: { ...fence, generation: port.view().generation, namespace: NS_B },
+    }),
+    offline,
+  );
+  assert.equal(writeCalls(edge).length, 0);
+  assert.equal(
+    lines.filter((line) => line.includes("changed since the write was planned"))
+      .length,
+    2,
+  );
+});
+
+test("PR3 AC8 live: Replace leaves the edge with exactly this box's raw values and @profile, keeps overrides, and runs effects once", async () => {
+  liveFiles({
+    app: { profile: { displayName: "Local" } },
+    overrides: { "permanentAssistant.name": "Box name" },
+  });
+  syncLog();
+  const seen = observe();
+  const { edge } = await liveBox(
+    [
+      ["@profile", INITIALIZED],
+      ["profile.displayName", "Gateway"],
+      ["models.order", ["openai:x"]],
+      ["permanentAssistant.name", "Gateway name"],
+    ],
+    { modes: true },
+  );
+  const overrides = readFileSync(OVERRIDES, "utf8");
+  await drain();
+  seen.reset();
+  await sync.replaceGatewaySettings();
+  await settle();
+  await drain();
+  assert.deepEqual(modeCalls(edge).at(-1)!.json, {
+    mode: "replace",
+    events: [upsertEvent("profile.displayName", "Local")],
+  });
+  assert.deepEqual(edgeValues(edge), {
+    "@profile": INITIALIZED,
+    "profile.displayName": "Local",
+  });
+  assert.equal(getSettings().profile.displayName, "Local");
+  assert.equal(getSettings().permanentAssistant.name, "Box name");
+  assert.equal(readFileSync(OVERRIDES, "utf8"), overrides);
+  assert.equal(seen.effects().length, 1);
+});
+
+test("PR3 AC8 live: a replace deleting 512 paths for one confirms from its echo", async () => {
+  liveFiles();
+  const ports = capturePorts();
+  const many: [string, unknown][] = Array.from({ length: 512 }, (_, i) => [
+    `test.leaf${i}`,
+    i,
+  ]);
+  const { edge } = await liveBox([["@profile", INITIALIZED], ...many], {
+    modes: true,
+  });
+  const port = ports.at(-1)!;
+  const view = port.view();
+  const result = await port.write(
+    [{ id: "profile.displayName", value: "Only" }],
+    {
+      mode: "replace",
+      fence: {
+        generation: view.generation,
+        namespace: view.namespace!,
+        userId: view.userId!,
+      },
+    },
+  );
+  assert.deepEqual(result, { applied: true });
+  assert.deepEqual(edgeValues(edge), {
+    "@profile": INITIALIZED,
+    "profile.displayName": "Only",
+  });
+  assert.deepEqual([...port.view().entries.keys()].sort(), [
+    "@profile",
+    "profile.displayName",
+  ]);
 });

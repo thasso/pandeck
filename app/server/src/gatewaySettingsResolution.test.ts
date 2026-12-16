@@ -21,6 +21,7 @@ import {
   rewriteBoxOverrides,
   settingSource,
   settingsResolutionActive,
+  sharedSettingsProjection,
   type GatewaySettingsView,
 } from "./gatewaySettingsResolution.ts";
 import { getSettings } from "./settings.ts";
@@ -57,6 +58,8 @@ function view(
     namespace: "ns",
     userId: "u1",
     connectedUserId: "u1",
+    generation: 1,
+    receivedAt: undefined,
     entries: new Map(
       Object.entries(values).map(([id, value]) => [
         id,
@@ -121,7 +124,7 @@ describe("AC2 activation gate", () => {
         {
           view: () => current,
           subscribe: () => () => {},
-          write: async () => {},
+          write: async () => ({ applied: true }),
         },
         () => {},
       );
@@ -445,7 +448,10 @@ describe("AC15 an unreadable overrides file", () => {
       installGatewaySettings({
         view: () => current,
         subscribe: () => () => {},
-        write: async (upserts) => void writes.push(upserts),
+        write: async (upserts) => {
+          writes.push(upserts);
+          return { applied: true };
+        },
       }),
     );
     assert.equal(getSettings().permanentAssistant.name, "Gateway name");
@@ -559,5 +565,80 @@ describe("AC13 local mode (no port)", () => {
     install(view(conflicting));
     assert.equal(getSettings().permanentAssistant.name, "Box name");
     assert.ok(reads.mock.calls.some(([path]) => path === OVERRIDES_PATH));
+  });
+});
+
+describe("PR3 AC1/AC2 the settings projection", () => {
+  test("local mode (no port) adds nothing", () => {
+    assert.deepEqual(sharedSettingsProjection(), {});
+  });
+
+  const states: [string, Partial<GatewaySettingsView>, string][] = [
+    ["an older edge", { capability: "unsupported" }, "unsupported"],
+    [
+      "the boot window",
+      { capability: "unknown", state: "stale", connectedUserId: undefined },
+      "offline",
+    ],
+    ["a stale copy", { state: "stale" }, "offline"],
+    ["another user's copy", { connectedUserId: "u2" }, "offline"],
+    ["a copy being caught up", { state: "syncing" }, "live"],
+    ["a current copy", {}, "live"],
+  ];
+  for (const [name, patch, state] of states)
+    test(`${name} is ${state}`, () => {
+      install(view({ "@profile": PROFILE }, patch));
+      assert.equal(sharedSettingsProjection().sharedSettings?.state, state);
+    });
+
+  test("receivedAt is carried when the copy has one", () => {
+    install(
+      view({ "@profile": PROFILE }, { receivedAt: "2026-12-15T00:00:00.000Z" }),
+    );
+    assert.deepEqual(sharedSettingsProjection().sharedSettings, {
+      state: "live",
+      receivedAt: "2026-12-15T00:00:00.000Z",
+    });
+  });
+
+  test("inactive: only the status, no sources or gateway values", () => {
+    writeOverrides({ "permanentAssistant.name": "Box name" });
+    install(view({}, { receivedAt: "2026-12-15T00:00:00.000Z" }));
+    assert.equal(settingsResolutionActive(), false);
+    assert.deepEqual(sharedSettingsProjection(), {
+      sharedSettings: { state: "live", receivedAt: "2026-12-15T00:00:00.000Z" },
+    });
+  });
+
+  test("active: every value setting's source; gateway values only under an override with a valid one", () => {
+    writeOverrides({
+      "permanentAssistant.name": "Box name",
+      "profile.displayName": "Box display",
+      "models.hidden": ["anthropic:m"],
+    });
+    install(
+      view({
+        "@profile": PROFILE,
+        "permanentAssistant.name": "Gateway name",
+        "permanentAssistant.modelId": "gateway-model",
+        "models.hidden": [1],
+      }),
+    );
+    const { sharedSettings, settingSources, gatewayValues } =
+      sharedSettingsProjection();
+    assert.equal(sharedSettings?.state, "live");
+    assert.equal(settingSources?.["permanentAssistant.name"], "box");
+    assert.equal(settingSources?.["permanentAssistant.modelId"], "gateway");
+    assert.equal(settingSources?.["profile.displayName"], "box");
+    assert.equal(settingSources?.["models.hidden"], "box");
+    assert.equal(settingSources?.["appearance.separatorAtTurnEnd"], "default");
+    assert.equal(settingSources?.["browserTools.headed"], "box");
+    assert.equal(settingSources?.["github.token"], undefined);
+    assert.equal(settingSources?.["jira.atlassianEmail"], undefined);
+    assert.deepEqual(gatewayValues, {
+      "permanentAssistant.name": "Gateway name",
+    });
+    for (const [path, source] of Object.entries(settingSources ?? {}))
+      assert.deepEqual(settingSource(path)?.source, source, path);
   });
 });

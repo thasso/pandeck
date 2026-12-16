@@ -75,6 +75,8 @@ import {
   decodeSettingsSubscribe,
   decodeSettingsSubscribeAnswer,
   decodeSettingsWrite,
+  decodeSettingsWriteAnswer,
+  encodeSettingsWriteRequest,
 } from "./clientMethods.ts";
 import {
   SETTINGS_BATCH_MAX,
@@ -1601,5 +1603,82 @@ describe("1.19 settings profile codecs (Task-1652 AC7, AC10)", () => {
       { namespace: NAMESPACE, seq: 1, events: [deleted], extra: 1 },
     ])
       malformed(() => decodeSettingsEventsFrame(json(frame)));
+  });
+});
+
+describe("a box's settings.write with a mode (Task-1652 PR3 AC7)", () => {
+  const json = (value: unknown) => ({ json: value });
+  const revisions = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: `path.leaf${i}`,
+      revision: 7,
+    }));
+
+  test("encodes mode, and zero upserts only with a mode", () => {
+    expect(
+      encodeSettingsWriteRequest([{ id: "ui.theme", value: "dark" }]).json,
+    ).toEqual({ events: [{ kind: "upsert", id: "ui.theme", value: "dark" }] });
+    expect(encodeSettingsWriteRequest([], "initialize").json).toEqual({
+      events: [],
+      mode: "initialize",
+    });
+    expect(
+      encodeSettingsWriteRequest([{ id: "ui.theme", value: "dark" }], "replace")
+        .json,
+    ).toEqual({
+      events: [{ kind: "upsert", id: "ui.theme", value: "dark" }],
+      mode: "replace",
+    });
+    // A plain write still needs a path; `@profile` is never written.
+    expect(() => encodeSettingsWriteRequest([])).toThrow(/out of bounds/);
+    expect(() =>
+      encodeSettingsWriteRequest(
+        [{ id: "@profile", value: { initialized: true } }],
+        "initialize",
+      ),
+    ).toThrow(/path refused/);
+    // What the edge decodes is what the box encodes.
+    expect(
+      decodeSettingsWrite(encodeSettingsWriteRequest([], "initialize")),
+    ).toEqual({ events: [], mode: "initialize" });
+  });
+
+  test("an answer names @profile and up to a replace frame's 2 × 512 + 1 ids", () => {
+    expect(
+      decodeSettingsWriteAnswer(
+        json({
+          revisions: [
+            { id: "@profile", revision: 1 },
+            { id: "ui.theme", revision: 1 },
+          ],
+        }),
+      ),
+    ).toEqual({
+      revisions: [
+        { id: "@profile", revision: 1 },
+        { id: "ui.theme", revision: 1 },
+      ],
+    });
+    const max = 2 * SETTINGS_ENTRIES_MAX + 1;
+    expect(max).toBe(1025);
+    expect(
+      decodeSettingsWriteAnswer(json({ revisions: revisions(max) })).revisions,
+    ).toHaveLength(max);
+    expect(() =>
+      decodeSettingsWriteAnswer(json({ revisions: revisions(max + 1) })),
+    ).toThrow(/is malformed/);
+    // Duplicate, id and revision checks stay.
+    for (const bad of [
+      [
+        { id: "ui.theme", revision: 1 },
+        { id: "ui.theme", revision: 1 },
+      ],
+      [{ id: "@other", revision: 1 }],
+      [{ id: "ui.theme", revision: 0 }],
+      [{ id: "ui.theme", revision: 1, extra: 1 }],
+    ])
+      expect(() => decodeSettingsWriteAnswer(json({ revisions: bad }))).toThrow(
+        /is malformed/,
+      );
   });
 });

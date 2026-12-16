@@ -1193,6 +1193,33 @@ export function settingDescriptor(path: string): SettingDescriptor | undefined {
   return BY_PATH.get(path);
 }
 
+const MODEL_SLOT_LEAVES = [
+  "provider",
+  "modelId",
+  "thinkingLevel",
+  "credentialProfileId",
+] as const;
+
+/**
+ * The paths a per-box override of `path` covers (Task-1652): a model slot's
+ * four leaves together, so a box never mixes its provider with the
+ * gateway's model; any other path alone.
+ */
+export function settingOverrideUnit(path: string): string[] {
+  const dot = path.lastIndexOf(".");
+  const leaf = path.slice(dot + 1);
+  if (dot < 0 || !(MODEL_SLOT_LEAVES as readonly string[]).includes(leaf))
+    return [path];
+  const slot = path.slice(0, dot);
+  const scope = settingDescriptor(path)?.scope;
+  const leaves = MODEL_SLOT_LEAVES.map((name) => `${slot}.${name}`);
+  return leaves.every(
+    (leafPath) => settingDescriptor(leafPath)?.scope === scope,
+  )
+    ? leaves
+    : [path];
+}
+
 /** A numeric setting's bounds. Asking for any other setting is a coding error. */
 export function settingBounds(path: string): { min: number; max: number } {
   const spec = settingDescriptor(path)?.value;

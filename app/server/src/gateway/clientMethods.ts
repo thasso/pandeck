@@ -3032,14 +3032,20 @@ export function decodeSettingsEventsFrame(payload: Payload): {
 }
 
 /**
- * A box's plain `settings.write` body (Task-1652 PR2): upserts only, checked
- * against the edge's own bounds before sending. Throws on any write the edge
- * would refuse as malformed or too large.
+ * A box's `settings.write` body (Task-1652): upserts only, checked against the
+ * edge's own bounds before sending. A plain write names at least one path; an
+ * `initialize` or `replace` may name none. Throws on any write the edge would
+ * refuse as malformed or too large.
  */
 export function encodeSettingsWriteRequest(
   upserts: readonly { id: string; value: unknown }[],
+  mode?: SettingsWriteMode,
 ): Payload {
-  if (upserts.length === 0 || upserts.length > SETTINGS_BATCH_MAX)
+  if (
+    (mode === undefined && upserts.length === 0) ||
+    upserts.length > SETTINGS_BATCH_MAX ||
+    (mode !== undefined && !SETTINGS_WRITE_MODES.has(mode))
+  )
     throw new Error("settings write out of bounds");
   const seen = new Set<string>();
   for (const { id, value } of upserts) {
@@ -3051,10 +3057,15 @@ export function encodeSettingsWriteRequest(
   }
   return encodeClientMessage({
     events: upserts.map(({ id, value }) => ({ kind: "upsert", id, value })),
+    ...(mode === undefined ? {} : { mode }),
   });
 }
 
-/** An edge's `settings.write` answer: the touched ids' new revisions. */
+/**
+ * An edge's `settings.write` answer: the touched ids' new revisions, deletes
+ * and `@profile` included. A `replace` touches up to every old path, every
+ * named path and `@profile`, so the bound is a frame's, not a batch's.
+ */
 export function decodeSettingsWriteAnswer(payload: Payload): {
   revisions: { id: string; revision: number }[];
 } {
@@ -3065,7 +3076,7 @@ export function decodeSettingsWriteAnswer(payload: Payload): {
     hasStreams(payload) ||
     !exactKeys(answer, ["revisions"]) ||
     !Array.isArray(answer.revisions) ||
-    answer.revisions.length > SETTINGS_BATCH_MAX
+    answer.revisions.length > SETTINGS_FRAME_MAX
   )
     malformed(what);
   const seen = new Set<string>();
@@ -3074,7 +3085,7 @@ export function decodeSettingsWriteAnswer(payload: Payload): {
     if (
       !entry ||
       !exactKeys(entry, ["id", "revision"]) ||
-      !isSettingPath(entry.id) ||
+      !isSettingId(entry.id) ||
       seen.has(entry.id) ||
       !isRevision(entry.revision)
     )

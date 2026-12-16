@@ -158,8 +158,8 @@ import {
 } from "./gatewayLink.ts";
 import { createGatewaySettingsMirror } from "./gatewaySettingsMirror.ts";
 import {
-  SHARED_SETTING_OFFLINE_TEXT,
-  SHARED_SETTING_REFUSED_TEXT,
+  GatewaySettingsWriteError,
+  type GatewaySettingsFence,
 } from "./gatewaySettingsResolution.ts";
 import { installGatewaySettings } from "./gatewaySettingsSync.ts";
 import {
@@ -465,16 +465,22 @@ export function startGatewayClientLink(
    */
   let settingsWriteUnretired = false;
   let settingsWrites: Promise<void> = Promise.resolve();
-  const offline = (): Error => new Error(SHARED_SETTING_OFFLINE_TEXT);
-  const refused = (): Error => new Error(SHARED_SETTING_REFUSED_TEXT);
+  const offline = (): Error => new GatewaySettingsWriteError("offline");
+  const refused = (): Error => new GatewaySettingsWriteError("refused");
   /**
-   * One plain write (Task-1652 PR2 AC8, AC9): S8 for any transport failure,
-   * G1 for any edge refusal, undecodable answer or failed pre-check, with
-   * only the code logged. Then the fenced, bounded wait for its echo.
+   * One write (Task-1652 PR2 AC8, AC9; PR3 AC7): the `offline` kind (S8) for
+   * any transport failure or a copy other than `fence`'s, the `refused` kind
+   * (G1) for any edge refusal, undecodable answer or failed pre-check, with
+   * only the code logged. Then the fenced, bounded wait for its echo, whose
+   * outcome it answers.
    */
   const writeSettings = async (
     upserts: { id: string; value: unknown }[],
-  ): Promise<void> => {
+    options: {
+      mode?: "initialize" | "replace";
+      fence?: GatewaySettingsFence;
+    } = {},
+  ): Promise<{ applied: boolean }> => {
     const method = CLIENT_METHODS.settingsWrite;
     if (settingsWriteUnretired) {
       log(`${method}: an earlier write is unretired`);
@@ -482,9 +488,19 @@ export function startGatewayClientLink(
     }
     const target = settingsMirror.writeFence();
     if (!target || connection !== target.connection) throw offline();
+    const { fence } = options;
+    if (
+      fence &&
+      (fence.generation !== target.fence.generation ||
+        fence.namespace !== target.fence.namespace ||
+        fence.userId !== target.fence.userId)
+    ) {
+      log(`${method}: the settings copy changed since the write was planned`);
+      throw offline();
+    }
     let payload: Payload;
     try {
-      payload = encodeSettingsWriteRequest(upserts);
+      payload = encodeSettingsWriteRequest(upserts, options.mode);
     } catch {
       log(`${method}: refused before sending`);
       throw refused();
@@ -526,17 +542,18 @@ export function startGatewayClientLink(
       throw offline();
     }
     if (!answer) throw offline();
-    await settingsMirror.awaitRevisions(
+    const applied = await settingsMirror.awaitRevisions(
       target.fence,
       answer.revisions,
       SETTINGS_ECHO_WAIT_MS,
     );
+    return { applied };
   };
   const uninstallSettings = installGatewaySettings({
     view: () => settingsMirror.view(),
     subscribe: (listener) => settingsMirror.subscribe(listener),
-    write(upserts) {
-      const run = settingsWrites.then(() => writeSettings(upserts));
+    write(upserts, options) {
+      const run = settingsWrites.then(() => writeSettings(upserts, options));
       settingsWrites = run.then(
         () => undefined,
         () => undefined,

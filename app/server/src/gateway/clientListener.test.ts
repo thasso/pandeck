@@ -56,7 +56,9 @@ import {
   decodeSettingsEventsFrame,
   decodeSettingsItemsAnswer,
   decodeSettingsSubscribeAnswer,
+  decodeSettingsWriteAnswer,
   encodeClientMessage,
+  encodeSettingsWriteRequest,
   type ClientCompatAccount,
   type ClientLoginAccount,
 } from "./clientMethods.ts";
@@ -7004,6 +7006,48 @@ test("settings: pushes carry exactly the touched events to every 1.19 connection
   );
   assert.ok(!lines.some((line) => line.includes("settings.events: failed")));
   for (const line of lines) assert.ok(!line.includes(SETTINGS_MARKER), line);
+});
+
+test("settings: a box decodes the store's mode answers at their real bounds (Task-1652 PR3 AC7)", async () => {
+  const gateway = await gatewayWithClients();
+  const writer = await settingsLink(gateway, "u1");
+  const paths = Array.from({ length: 512 }, (_, i) => `seed.leaf${i}`);
+  const write = async (
+    upserts: { id: string; value: unknown }[],
+    mode: "initialize" | "replace",
+  ) =>
+    decodeSettingsWriteAnswer(
+      await writer.link.request(
+        CLIENT_METHODS.settingsWrite,
+        encodeSettingsWriteRequest(upserts, mode),
+      ),
+    );
+
+  // Initialize with 512 events: 513 revisions, `@profile` included.
+  const initialized = await write(
+    paths.map((id, i) => ({ id, value: i })),
+    "initialize",
+  );
+  assert.equal(initialized.revisions.length, 513);
+  assert.deepEqual(initialized.revisions[0], { id: "@profile", revision: 1 });
+
+  // 512 paths replaced by one other: 512 deletes and one upsert, 513 ids.
+  const replaced = await write([{ id: "other.leaf", value: 1 }], "replace");
+  assert.equal(replaced.revisions.length, 513);
+  assert.deepEqual(
+    new Set(replaced.revisions.map(({ id }) => id)),
+    new Set(["other.leaf", ...paths]),
+  );
+  assert.ok(replaced.revisions.every(({ revision }) => revision === 2));
+  const snapshot = (await settingsRequest(
+    writer.link,
+    CLIENT_METHODS.settingsSubscribe,
+    {},
+  )) as { events: { id: string }[] };
+  assert.deepEqual(snapshot.events.map(({ id }) => id).sort(), [
+    "@profile",
+    "other.leaf",
+  ]);
 });
 
 test("settings: subscribe answers a snapshot or a digest with the namespace and seq; items answers the ids that exist", async () => {

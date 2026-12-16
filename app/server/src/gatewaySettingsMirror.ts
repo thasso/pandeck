@@ -42,6 +42,17 @@
  * - **Cache.** `gateway-settings.json`, 0600, holds the last complete copy,
  *   written only while `current` and `supported`. A missing, unreadable or
  *   malformed cache is no cache. Logs carry counts and codes, never a value.
+ * - **View** (Task-1652 PR3). Besides the copy, `view()` carries `generation`
+ *   (the serial a write fence names), `receivedAt` (when the last complete
+ *   copy was taken: loaded with the cache, advanced whenever one is
+ *   persisted) and `appliedRevision`: the highest revision the copy is known
+ *   to include in its namespace for its user. A committed snapshot sets it to
+ *   its highest entry or applied held-frame revision; a committed digest and
+ *   every applied frame (deletes included) only raise it. Held frames count
+ *   only once committed; discarded ones never do. `awaitRevisions` counts an
+ *   id absent from the copy as echoed once `appliedRevision` reaches it, so a
+ *   deleted id confirms too; a snapshot that lost a delete's revision can
+ *   still wait to the bound.
  */
 import { readTextIfPresent, createPrivateJsonFile } from "./privateJsonFile.ts";
 
@@ -98,6 +109,12 @@ interface MirrorView {
   /** The user of the last published connection; unset before the first. */
   connectedUserId: string | undefined;
   entries: ReadonlyMap<string, Entry>;
+  /** The generation serial a write fence taken now would name. */
+  generation: number;
+  /** When the last complete copy was taken, if one ever was. */
+  receivedAt: string | undefined;
+  /** The highest revision the copy is known to include. */
+  appliedRevision: number;
 }
 
 /**
@@ -168,6 +185,16 @@ const hasKeys = (value: Record<string, unknown>, keys: string[]): boolean =>
 const errorCode = (err: unknown): string =>
   (err as NodeJS.ErrnoException | undefined)?.code ?? "error";
 
+const highestRevision = (map: ReadonlyMap<string, Entry>): number => {
+  let highest = 0;
+  for (const { revision } of map.values())
+    highest = Math.max(highest, revision);
+  return highest;
+};
+
+const highestEventRevision = (frame: Frame): number =>
+  frame.events.reduce((highest, event) => Math.max(highest, event.revision), 0);
+
 export function createGatewaySettingsMirror<C extends object>(options: {
   /** `DATA_DIR/settings/gateway-settings.json`. */
   cachePath: string;
@@ -188,6 +215,8 @@ export function createGatewaySettingsMirror<C extends object>(options: {
   let namespace: string | undefined;
   let userId: string | undefined;
   let entries = new Map<string, Entry>();
+  let receivedAt: string | undefined;
+  let appliedRevision = 0;
   let connectedUserId: string | undefined;
   let closed = false;
   let generation: Generation<C> | undefined;
@@ -205,6 +234,9 @@ export function createGatewaySettingsMirror<C extends object>(options: {
     userId,
     connectedUserId,
     entries,
+    generation: generationSerial,
+    receivedAt,
+    appliedRevision,
   });
   const checkWaiters = (): void => {
     for (const check of [...waiters]) check();
@@ -243,8 +275,10 @@ export function createGatewaySettingsMirror<C extends object>(options: {
     } catch {
       loaded = undefined;
     }
-    if (loaded) ({ namespace, userId, entries } = loaded);
-    else log("the gateway settings cache is malformed; starting cold");
+    if (loaded) {
+      ({ namespace, userId, entries, receivedAt } = loaded);
+      appliedRevision = highestRevision(entries);
+    } else log("the gateway settings cache is malformed; starting cold");
   }
 
   function parseCache(stored: unknown):
@@ -252,6 +286,7 @@ export function createGatewaySettingsMirror<C extends object>(options: {
         namespace: string;
         userId: string;
         entries: Map<string, Entry>;
+        receivedAt: string;
       }
     | undefined {
     if (
@@ -288,6 +323,7 @@ export function createGatewaySettingsMirror<C extends object>(options: {
       namespace: decoded.namespace,
       userId: stored.userId,
       entries: loaded,
+      receivedAt: stored.receivedAt,
     };
   }
 
@@ -297,12 +333,13 @@ export function createGatewaySettingsMirror<C extends object>(options: {
   /** The last complete copy, only while current against a supported edge. */
   const persist = (gen: Generation<C>): void => {
     if (!live(gen) || state !== "current" || capability !== "supported") return;
+    receivedAt = new Date().toISOString();
     try {
       file.write({
         v: CACHE_VERSION,
         namespace,
         userId,
-        receivedAt: new Date().toISOString(),
+        receivedAt,
         entries: [...entries]
           .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
           .map(([id, entry]) => ({ id, ...entry })),
@@ -467,6 +504,7 @@ export function createGatewaySettingsMirror<C extends object>(options: {
     // follow-up already wanted (an undecodable frame) leaves the last copy.
     let follow: Kind | undefined;
     let seq = answer.seq;
+    let answered = highestRevision(answer.entries);
     const foreign = held.find((frame) => frame.namespace !== answer.namespace);
     if (foreign) follow = follows(foreign, answer.namespace, seq) as Kind;
     else
@@ -479,6 +517,7 @@ export function createGatewaySettingsMirror<C extends object>(options: {
         }
         seq = frame.seq;
         withEvents(answer.entries, frame.events);
+        answered = Math.max(answered, highestEventRevision(frame));
       }
     if (follow) {
       // A digest needs this user's copy in the answer's namespace.
@@ -490,6 +529,12 @@ export function createGatewaySettingsMirror<C extends object>(options: {
       pump(gen);
       return;
     }
+    // A digest only adds to this copy's evidence; a snapshot is the evidence.
+    const same = namespace === answer.namespace && userId === gen.userId;
+    appliedRevision =
+      kind === "digest" && same
+        ? Math.max(appliedRevision, answered)
+        : answered;
     gen.namespace = answer.namespace;
     gen.seq = seq;
     namespace = answer.namespace;
@@ -588,6 +633,7 @@ export function createGatewaySettingsMirror<C extends object>(options: {
     }
     gen.seq = frame.seq;
     entries = withEvents(new Map(entries), frame.events);
+    appliedRevision = Math.max(appliedRevision, highestEventRevision(frame));
     changed();
     persist(gen);
   };
@@ -761,11 +807,14 @@ export function createGatewaySettingsMirror<C extends object>(options: {
             done(false);
             return;
           }
+          // An id the copy lacks was deleted at or below `appliedRevision`.
           if (
-            revisions.every(
-              ({ id, revision }) =>
-                (entries.get(id)?.revision ?? 0) >= revision,
-            )
+            revisions.every(({ id, revision }) => {
+              const entry = entries.get(id);
+              return entry
+                ? entry.revision >= revision
+                : appliedRevision >= revision;
+            })
           )
             done(true);
         }
