@@ -54,6 +54,7 @@ import {
   applySpeechVocabulary,
   modelKey,
   modelCompactionWindowRange,
+  harnessForModelProvider,
   CLAUDE_SDK_PROVIDER,
   type CredentialProfileProvider,
   type CredentialProfileSummary,
@@ -123,7 +124,10 @@ import {
   settingBounds,
 } from "@assistant/shared/settingsRegistry";
 import { RegistrySettingFields } from "./RegistrySettingFields.tsx";
-import { CompactionWindowEditor } from "./CompactionWindowSection.tsx";
+import {
+  CompactionSummaryCostHint,
+  CompactionWindowEditor,
+} from "./CompactionWindowRows.tsx";
 import { VoiceSettings } from "./VoiceSettings.tsx";
 import {
   clearUnfinishedProfileLogin,
@@ -5080,6 +5084,11 @@ function ModelWindowControl({
         tokens={tokens}
         onSave={onSave}
         subject={`Default compaction window for ${model.name}`}
+        hint={
+          <CompactionSummaryCostHint
+            harness={harnessForModelProvider(model.provider)}
+          />
+        }
       />
     </div>
   );

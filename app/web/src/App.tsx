@@ -391,7 +391,10 @@ import { Button } from "@/components/ui/button";
 import { useDialogs } from "./components/common/dialogs.tsx";
 import { IconButton } from "./components/common/IconButton.tsx";
 import { SessionQuickSelect } from "./components/SessionQuickSelect.tsx";
-import { NewSessionCompactionWindowSection } from "./components/CompactionWindowSection.tsx";
+import {
+  CompactionWindowRows,
+  NewSessionCompactionWindowRows,
+} from "./components/CompactionWindowRows.tsx";
 import {
   agentAcrossPersonaSwitch,
   agentDraft,
@@ -7577,14 +7580,18 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         onNavigate={openWorktreeFileBeside}
         onStartSessionInWorktree={startSessionInWorktree}
         onRemoveWorktree={requestRemoveWorktree}
-      >
-        <SessionContextSections
-          sessionId={displaySession?.sessionId}
-          toolExposure={displaySession?.toolExposure}
-          agent={displaySession?.agent}
-          schedulesSection={sessionSchedulesSection}
-          newSessionCompactionWindow={
-            stagedStart &&
+        compactionRows={
+          displaySession?.harness && displaySession.compactionWindow ? (
+            <CompactionWindowRows
+              sessionId={displaySession.sessionId}
+              harness={displaySession.harness}
+              window={displaySession.compactionWindow}
+              edit={state.compactionWindowEdits[displaySession.sessionId]}
+              onSave={(tokens) =>
+                actions.setCompactionWindow(displaySession.sessionId, tokens)
+              }
+            />
+          ) : stagedStart &&
             optimisticModel &&
             offersNewSessionWindow({
               started: runtimeHasStarted,
@@ -7592,46 +7599,39 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
               reviewStaged: pendingWorktreeReview !== null,
               held: stagedSend,
             }) ? (
-              <NewSessionCompactionWindowSection
-                draftId={stagedStart.id}
-                model={optimisticModel}
-                agentDefault={
-                  stagedStart.agent !== undefined
-                    ? agentWindowDefault(
-                        dataOf(state.agentLibrary),
-                        stagedStart.agent,
-                      )
-                    : undefined
-                }
-                modelDefault={
-                  state.settings.models.compactionWindows[
-                    modelKey(optimisticModel)
-                  ]
-                }
-                picked={newSessionWindow}
-                onPick={(tokens) =>
-                  setNewSessionWindowPick(
-                    tokens === undefined
-                      ? undefined
-                      : { key: modelKey(optimisticModel), tokens },
-                  )
-                }
-              />
-            ) : undefined
-          }
-          harness={displaySession?.harness}
-          compactionWindow={displaySession?.compactionWindow}
-          compactionWindowEdit={
-            displaySession
-              ? state.compactionWindowEdits[displaySession.sessionId]
-              : undefined
-          }
-          onSetCompactionWindow={
-            displaySession
-              ? (tokens) =>
-                  actions.setCompactionWindow(displaySession.sessionId, tokens)
-              : undefined
-          }
+            <NewSessionCompactionWindowRows
+              draftId={stagedStart.id}
+              model={optimisticModel}
+              agentDefault={
+                stagedStart.agent !== undefined
+                  ? agentWindowDefault(
+                      dataOf(state.agentLibrary),
+                      stagedStart.agent,
+                    )
+                  : undefined
+              }
+              modelDefault={
+                state.settings.models.compactionWindows[
+                  modelKey(optimisticModel)
+                ]
+              }
+              picked={newSessionWindow}
+              onPick={(tokens) =>
+                setNewSessionWindowPick(
+                  tokens === undefined
+                    ? undefined
+                    : { key: modelKey(optimisticModel), tokens },
+                )
+              }
+            />
+          ) : undefined
+        }
+      >
+        <SessionContextSections
+          sessionId={displaySession?.sessionId}
+          toolExposure={displaySession?.toolExposure}
+          agent={displaySession?.agent}
+          schedulesSection={sessionSchedulesSection}
           onOpenAgent={(name) =>
             navigateFromInspector(
               `${settingsPath("agents")}?entry=${encodeURIComponent(name)}`,

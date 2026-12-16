@@ -12,7 +12,8 @@ import {
   type AssistantActions,
   type UIState,
 } from "./hooks/useAssistant.ts";
-import { CompactionWindowSection } from "./components/CompactionWindowSection.tsx";
+import { CompactionWindowRows } from "./components/CompactionWindowRows.tsx";
+import { PropertyList } from "./components/common/PropertyList.tsx";
 import { readAppShellCacheRecord } from "./lib/appShellCacheStore.ts";
 import { getToasts } from "./lib/toast.ts";
 
@@ -86,13 +87,15 @@ function Harness() {
   actions = current.actions;
   state = current.state;
   return (
-    <CompactionWindowSection
-      sessionId="s1"
-      harness="claude-sdk"
-      window={state.session?.compactionWindow ?? windowState}
-      edit={state.compactionWindowEdits.s1}
-      onSave={(tokens) => actions.setCompactionWindow("s1", tokens)}
-    />
+    <PropertyList>
+      <CompactionWindowRows
+        sessionId="s1"
+        harness="claude-sdk"
+        window={state.session?.compactionWindow ?? windowState}
+        edit={state.compactionWindowEdits.s1}
+        onSave={(tokens) => actions.setCompactionWindow("s1", tokens)}
+      />
+    </PropertyList>
   );
 }
 let root: Root;

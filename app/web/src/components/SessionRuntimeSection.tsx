@@ -114,6 +114,7 @@ export function runtimeTargetLabel(
 export function SessionRuntimeSection({
   control,
   accountRows,
+  compactionRows,
 }: {
   control: SessionRuntimeControl;
   /**
@@ -121,6 +122,8 @@ export function SessionRuntimeSection({
    * under the Account row and only while that row is shown.
    */
   accountRows?: ReactNode;
+  /** The compaction window's rows (`CompactionWindowRows`), under Effort. */
+  compactionRows?: ReactNode;
 }) {
   const { current, pending, models, accounts, engineSwitch } = control;
   const targetModel = pending?.model ?? current.model;
@@ -221,6 +224,8 @@ export function SessionRuntimeSection({
           </Select>
         </>
       ) : null}
+
+      {compactionRows}
 
       {current.accountName ? (
         <>

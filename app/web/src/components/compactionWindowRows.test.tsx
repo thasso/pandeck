@@ -5,12 +5,13 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Harness, SessionCompactionWindow } from "@assistant/shared";
 import type { CompactionWindowEdit } from "../hooks/useAssistant.ts";
 import {
-  CompactionWindowSection,
-  NewSessionCompactionWindowSection,
-} from "./CompactionWindowSection.tsx";
+  CompactionWindowRows,
+  NewSessionCompactionWindowRows,
+} from "./CompactionWindowRows.tsx";
+import { PropertyList } from "./common/PropertyList.tsx";
 
 /**
- * The inspector's compaction window: what is stored, when it applies, and an
+ * The compaction window's inspector rows: what is stored, when it applies, and an
  * editor whose slider stays inside the model's range.
  */
 
@@ -55,16 +56,18 @@ function render(
 ) {
   act(() =>
     root!.render(
-      <CompactionWindowSection
-        sessionId={options.sessionId ?? "s1"}
-        harness={options.harness ?? "claude-sdk"}
-        window={window}
-        edit={options.edit}
-        onSave={(tokens) => {
-          options.saved?.push(tokens);
-          return options.requestId;
-        }}
-      />,
+      <PropertyList>
+        <CompactionWindowRows
+          sessionId={options.sessionId ?? "s1"}
+          harness={options.harness ?? "claude-sdk"}
+          window={window}
+          edit={options.edit}
+          onSave={(tokens) => {
+            options.saved?.push(tokens);
+            return options.requestId;
+          }}
+        />
+      </PropertyList>,
     ),
   );
 }
@@ -111,7 +114,8 @@ it.each([
 
 it("shows the stored value and when it applies", () => {
   render(claude);
-  expect(text()).toContain("150,000 tokens");
+  expect(text()).toContain("Compaction");
+  expect(text()).toContain("150k tokens");
   expect(text()).toContain("Applies on the next turn");
   expect(text()).not.toContain("summaries");
 });
@@ -163,7 +167,7 @@ it("shows the server's refusal and a failed apply in place", () => {
   expect(text()).toContain("pi did not take it");
 });
 
-it("pi shows the summary-cost note beside the control", () => {
+it("pi shows the summary-cost note in the editor", () => {
   render(
     {
       applied: "confirmed",
@@ -175,7 +179,9 @@ it("pi shows the summary-cost note beside the control", () => {
   expect(text()).toContain("Provider default");
   // Status shows only while a value is not yet applied.
   expect(text()).not.toContain("Applied");
-  expect(text()).toContain("compaction summaries");
+  expect(text()).not.toContain("compaction summaries");
+  openEditor();
+  expect(document.body.textContent).toContain("compaction summaries");
 });
 
 it("still clears a saved window when the model offers no range", () => {
@@ -188,13 +194,13 @@ it("still clears a saved window when the model offers no range", () => {
     },
     { saved },
   );
-  expect(text()).toContain("150,000 tokens");
+  expect(text()).toContain("150k tokens");
   expect(text()).toContain("This model's context window is unknown.");
   click("Use provider default");
   expect(saved).toEqual([null]);
 });
 
-describe("the new-session inspector", () => {
+describe("a draft's rows", () => {
   function renderDraft(
     props: {
       agentDefault?: number;
@@ -205,25 +211,27 @@ describe("the new-session inspector", () => {
   ) {
     act(() =>
       root!.render(
-        <NewSessionCompactionWindowSection
-          draftId="draft"
-          model={{ provider: "claude-sdk", contextWindow: 1_000_000 }}
-          agentDefault={props.agentDefault}
-          modelDefault={props.modelDefault}
-          picked={props.picked}
-          onPick={(tokens) => picks.push(tokens)}
-        />,
+        <PropertyList>
+          <NewSessionCompactionWindowRows
+            draftId="draft"
+            model={{ provider: "claude-sdk", contextWindow: 1_000_000 }}
+            agentDefault={props.agentDefault}
+            modelDefault={props.modelDefault}
+            picked={props.picked}
+            onPick={(tokens) => picks.push(tokens)}
+          />
+        </PropertyList>,
       ),
     );
   }
 
   it("shows the model's default from Settings, then the agent's over it", () => {
     renderDraft({ modelDefault: 400_000 }, []);
-    expect(text()).toContain("400,000 tokens");
+    expect(text()).toContain("400k tokens");
     expect(text()).toContain("This model's default in Settings");
     renderDraft({ modelDefault: 400_000, agentDefault: 50_000 }, []);
     // Clamped into the range, as creation will store it.
-    expect(text()).toContain("100,000 tokens");
+    expect(text()).toContain("100k tokens");
     expect(text()).toContain("The agent definition's default");
     renderDraft({}, []);
     expect(text()).toContain("Provider default");

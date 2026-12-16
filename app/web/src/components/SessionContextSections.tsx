@@ -19,8 +19,6 @@ import {
 } from "lucide-react";
 import { approvalGrantLabel, GRANTABLE_OPERATIONS } from "@assistant/shared";
 import { useDialogs } from "./common/dialogs.tsx";
-import { CompactionWindowSection } from "./CompactionWindowSection.tsx";
-import type { CompactionWindowEdit } from "../hooks/useAssistant.ts";
 import type {
   ApprovalGrant,
   ApprovalGrantInheritance,
@@ -34,8 +32,6 @@ import type {
   SessionToolExposure,
   EntryLibraryList,
   EntrySummary,
-  Harness,
-  SessionCompactionWindow,
 } from "@assistant/shared";
 import { relativeTime } from "../lib/sessionRows.ts";
 import { sessionPath } from "../lib/sessionRoutes.ts";
@@ -110,18 +106,6 @@ interface SessionContextSectionsProps {
    * host only when the session has Schedules.
    */
   schedulesSection?: ReactNode;
-  /**
-   * A draft's compaction window (`NewSessionCompactionWindowSection`), built
-   * by the host before the first send; a session's own state replaces it.
-   */
-  newSessionCompactionWindow?: ReactNode;
-  /** The engine that runs the session, for its compaction-window capability. */
-  harness?: Harness | undefined;
-  compactionWindow?: SessionCompactionWindow | undefined;
-  /** The inspector's last compaction-window save for this session. */
-  compactionWindowEdit?: CompactionWindowEdit | undefined;
-  onSetCompactionWindow?:
-    ((tokens: number | null) => string | void) | undefined;
   /** Frozen library skill names; defined (possibly empty) for coding sessions. */
   activeSkills?: string[] | undefined;
   /** Loads of those skills' bodies, newest last. */
@@ -165,11 +149,6 @@ export function SessionContextSections({
   agent,
   onOpenAgent,
   schedulesSection,
-  newSessionCompactionWindow,
-  harness,
-  compactionWindow,
-  compactionWindowEdit,
-  onSetCompactionWindow,
   activeSkills,
   skillInvocations,
   skillLibrary,
@@ -206,18 +185,6 @@ export function SessionContextSections({
       )}
 
       {schedulesSection}
-
-      {harness && compactionWindow ? (
-        <CompactionWindowSection
-          sessionId={sessionId}
-          harness={harness}
-          window={compactionWindow}
-          edit={compactionWindowEdit}
-          onSave={onSetCompactionWindow}
-        />
-      ) : (
-        newSessionCompactionWindow
-      )}
 
       {activeSkills !== undefined && (
         <ActiveSkillsSection
