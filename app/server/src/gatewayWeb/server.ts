@@ -1608,6 +1608,14 @@ export async function startGatewayWeb(
     // Called by harnesses, not the page: outside its session and mutation
     // gate, each with its own checks (`mcpOAuth.ts`).
     if (mcpOAuth && (await mcpOAuth.publicRoute(req, res, url))) return;
+    // Switched off, the harness routes are unknown paths, not CSRF refusals.
+    if (
+      !mcpOAuth &&
+      (path === "/mcp" || path === "/oauth/register" || path === "/oauth/token")
+    ) {
+      req.resume();
+      return text(res, 404, "not found");
+    }
     if (!read) {
       if (
         req.headers.origin !== config.publicOrigin ||

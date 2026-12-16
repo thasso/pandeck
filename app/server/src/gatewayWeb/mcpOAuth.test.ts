@@ -245,8 +245,12 @@ test("without mcpOAuth every direct /mcp route is 404", async () => {
     "/oauth/authorize?client_id=x",
   ])
     assert.equal((await request(port, path)).status, 404, path);
-  const mcp = await request(port, "/mcp", { method: "POST", body: "{}" });
-  assert.notEqual(mcp.status, 200);
+  for (const path of ["/mcp", "/oauth/register", "/oauth/token"])
+    assert.equal(
+      (await request(port, path, { method: "POST", body: "{}" })).status,
+      404,
+      path,
+    );
   const cookie = await signIn();
   assert.equal(
     (await request(port, "/api/mcp/connections", { headers: { cookie } }))
