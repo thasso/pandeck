@@ -756,7 +756,11 @@ test.each([
   ["settings_unavailable", SHARED_SETTING_REFUSED_TEXT],
   ["not_initialized", SHARED_SETTING_REFUSED_TEXT],
   ["STATE_WRITE_FAILED", SHARED_SETTING_REFUSED_TEXT],
+  // The worker transport's serving-cap refusal is lowercase on the wire
+  // (`workerProtocol/connection.ts`); any spelling of it is transport, S8.
+  ["busy", SHARED_SETTING_OFFLINE_TEXT],
   ["BUSY", SHARED_SETTING_OFFLINE_TEXT],
+  ["Busy", SHARED_SETTING_OFFLINE_TEXT],
 ])(
   "an edge answering %s shows only the fixed text and logs only the code",
   async (code, text) => {

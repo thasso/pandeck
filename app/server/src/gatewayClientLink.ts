@@ -206,6 +206,7 @@ import {
 } from "./remoteCompatAccounts.ts";
 import type { Payload } from "./workerProtocol/codec.ts";
 import {
+  BUSY,
   UNKNOWN_METHOD,
   WorkerConnection,
   type ConnectionLimits,
@@ -518,7 +519,9 @@ export function startGatewayClientLink(
         throw refused();
       }
       log(`${method}: ${failure(err)}`);
-      if (err instanceof WorkerRequestError && err.code !== "BUSY")
+      // The serving-cap refusal is transport (S8) in any spelling; every
+      // other peer code is the edge refusing the write (G1).
+      if (err instanceof WorkerRequestError && err.code.toLowerCase() !== BUSY)
         throw refused();
       throw offline();
     }

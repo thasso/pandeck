@@ -37,7 +37,7 @@ const HANDSHAKE_TIMEOUT_MS = 10_000;
 /** The error code of a request for a method the peer does not serve. */
 export const UNKNOWN_METHOD = "unknown_method";
 /** The error code of a request over a bounded connection's serving cap. */
-const BUSY = "busy";
+export const BUSY = "busy";
 
 /**
  * Why a connection ended, as a closed set a log line may hold; the reason
