@@ -329,6 +329,16 @@ function encoded(path: string, next: unknown): unknown {
   return settingDescriptor(path)?.optional ? "" : undefined;
 }
 
+/**
+ * Whether `path` is a model slot's account pin whose slot `stated` names a
+ * changed provider or model: the leaves the pin rules judge a pin against.
+ */
+function slotPinOf(path: string, stated: (path: string) => boolean): boolean {
+  if (!path.endsWith(".credentialProfileId")) return false;
+  const slot = path.slice(0, -".credentialProfileId".length);
+  return stated(`${slot}.provider`) || stated(`${slot}.modelId`);
+}
+
 /** Value app leaves `saveSettings` diffs, schedules' Pause all aside. */
 const APP_VALUE_PATHS = SETTINGS_REGISTRY.filter(
   (d) =>
@@ -339,16 +349,21 @@ const APP_VALUE_PATHS = SETTINGS_REGISTRY.filter(
 
 /**
  * An active-mode save (AC5-AC9): each changed leaf to where it lives.
- * `plain` is today's save, for a task that finds resolution inactive.
+ * `patches` answers the patch when the task starts (path-addressed writes
+ * are applied to the settings as they are then, F005); `plain` is today's
+ * save, for a task that finds resolution inactive.
  */
 export function saveActive(
-  appPatch: Partial<AppSettings>,
-  integrationPatches: [IntegrationSection, Record<string, unknown>][],
+  patches: () => {
+    appPatch: Partial<AppSettings>;
+    integrationPatches: [IntegrationSection, Record<string, unknown>][];
+  },
   writers: Record<IntegrationSection, (patch: unknown) => unknown>,
   plain: () => Promise<AppSettings>,
 ): Promise<AppSettings> {
   return enqueue(async () => {
     if (!activeNow()) return plain();
+    const { appPatch, integrationPatches } = patches();
     const upserts: { id: string; value: unknown }[] = [];
     const overrides = new Map<string, unknown>();
     const route = (path: string, value: unknown): void => {
@@ -368,13 +383,36 @@ export function saveActive(
         settingsAfterPatch(resolved, appPatch) as Partial<AppSettings>,
         false,
       );
+      // What writing the current values back would make of them: the pin
+      // rules' verdict on the settings as they stand, whatever this save
+      // changes (a pin to an account the box does not list, as in the boot
+      // window, is dropped either way).
+      const unchanged = appSectionsFromStored(
+        settingsAfterPatch(resolved, {}) as Partial<AppSettings>,
+        false,
+      );
+      const stated = (path: string): boolean =>
+        canonical(valueAtPath(appPatch, path)) !==
+        canonical(valueAtPath(current, path));
       let boxChanged = false;
       for (const { path, scope } of APP_VALUE_PATHS) {
-        if (!appKeys.includes(sectionOf(path)) && scope !== "shared") continue;
+        if (!appKeys.includes(sectionOf(path))) continue;
         const now = valueAtPath(current, path);
         const then = valueAtPath(next, path);
         if (canonical(now) === canonical(then)) continue;
         if (scope === "shared") {
+          // Only this save's changes travel (F006): a leaf the patch states
+          // differently; a slot's pin when the save changes that slot's
+          // provider or model, so the pin rules apply to it as on a local
+          // save; or a leaf this save's change normalizes. A pin the rules
+          // would drop anyway (an account the box does not list, as in the
+          // boot window) stays as it is when its slot is untouched.
+          if (
+            !stated(path) &&
+            !slotPinOf(path, stated) &&
+            canonical(then) === canonical(valueAtPath(unchanged, path))
+          )
+            continue;
           const value = encoded(path, then);
           if (value !== undefined) route(path, value);
         } else boxChanged = true;

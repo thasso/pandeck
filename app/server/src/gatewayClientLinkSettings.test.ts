@@ -760,6 +760,44 @@ test("a shared save sends one plain settings.write and returns the echoed value"
   noMarker(lines);
 });
 
+test("F005 live: two overlapping path writes to one section each send only their own leaf, and both survive the echoes", async () => {
+  const { edge, lines } = await activeBox();
+  // Both patches are built before either task runs, as two concurrent
+  // settings_update calls do.
+  const first = saveSettings(
+    settingsPatchForWrites([{ path: "permanentAssistant.name", value: "One" }]),
+  );
+  const second = saveSettings(
+    settingsPatchForWrites([
+      { path: "permanentAssistant.additionalInstructions", value: "Two" },
+    ]),
+  );
+  await Promise.all([first, second]);
+  assert.deepEqual(
+    writeCalls(edge).map((call) => call.json),
+    [
+      {
+        events: [
+          { kind: "upsert", id: "permanentAssistant.name", value: "One" },
+        ],
+      },
+      {
+        events: [
+          {
+            kind: "upsert",
+            id: "permanentAssistant.additionalInstructions",
+            value: "Two",
+          },
+        ],
+      },
+    ],
+  );
+  const { permanentAssistant } = getSettings();
+  assert.equal(permanentAssistant.name, "One");
+  assert.equal(permanentAssistant.additionalInstructions, "Two");
+  noMarker(lines);
+});
+
 test.each([
   ["settings_unavailable", SHARED_SETTING_REFUSED_TEXT],
   ["not_initialized", SHARED_SETTING_REFUSED_TEXT],

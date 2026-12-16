@@ -38,7 +38,7 @@ import { testGoogleSettings, updateGoogleSettings } from "./googleSettings.ts";
 import { notifyIntegrationToolsChanged } from "./integrationToolChanges.ts";
 import { onboardingState } from "./onboarding.ts";
 import { testJiraSettings, updateJiraSettings } from "./jiraSettings.ts";
-import { getSettings, updateSettings } from "./settings.ts";
+import { getAppSections, getSettings, updateSettings } from "./settings.ts";
 import { testSlackSettings, updateSlackSettings } from "./slackSettings.ts";
 import { testTempoSettings, updateTempoSettings } from "./tempoSettings.ts";
 import { appSettingsPatchError } from "./validateClientMessage.ts";
@@ -192,19 +192,30 @@ export function assistantChangeRotates(
  */
 export function saveSettings(patch: SettingsPatch): Promise<AppSettings> {
   if (!settingsResolutionActive()) return saveSettingsLocally(patch);
-  const appPatch: Partial<AppSettings> = {};
-  const integrationPatches: [IntegrationKey, Record<string, unknown>][] = [];
-  for (const key of Object.keys(patch) as (keyof AppSettings)[]) {
-    if (patch[key] === undefined) continue;
-    if (isIntegrationKey(key))
-      integrationPatches.push([key, patch[key] as Record<string, unknown>]);
-    else Object.assign(appPatch, { [key]: patch[key] });
-  }
+  // A queued save runs later than its patch was built. Path-addressed writes
+  // are applied again to the settings as they are then, so the rest of a
+  // section copied at build time never reverts a save queued ahead (F005).
+  // Only app sections are copied, so no integration file is read for it.
+  const patchNow = (): SettingsPatch => {
+    const writes = PATH_WRITES.get(patch);
+    return writes ? settingsPatchForWrites(writes, getAppSections()) : patch;
+  };
   return saveActive(
-    appPatch,
-    integrationPatches,
+    () => {
+      const now = patchNow();
+      const appPatch: Partial<AppSettings> = {};
+      const integrationPatches: [IntegrationKey, Record<string, unknown>][] =
+        [];
+      for (const key of Object.keys(now) as (keyof AppSettings)[]) {
+        if (now[key] === undefined) continue;
+        if (isIntegrationKey(key))
+          integrationPatches.push([key, now[key] as Record<string, unknown>]);
+        else Object.assign(appPatch, { [key]: now[key] });
+      }
+      return { appPatch, integrationPatches };
+    },
     INTEGRATION_WRITERS as Record<IntegrationKey, (patch: unknown) => unknown>,
-    () => saveSettingsLocally(patch),
+    () => saveSettingsLocally(patchNow()),
   );
 }
 
@@ -347,15 +358,20 @@ export interface SettingWrite {
   value: unknown;
 }
 
+/** The path-addressed writes each {@link settingsPatchForWrites} patch states. */
+const PATH_WRITES = new WeakMap<SettingsPatch, readonly SettingWrite[]>();
+
 /**
  * Turn path-addressed writes into a {@link SettingsPatch}, checking each
  * against its registry descriptor. App sections are replaced whole by
- * `updateSettings`, so a leaf write carries the rest of its current section.
+ * `updateSettings`, so a leaf write carries the rest of its current section;
+ * `saveSettings` remembers the writes, so a save that waits in the gateway
+ * mode queue re-applies them to the settings it then finds.
  * Throws on the first write that cannot be made.
  */
 export function settingsPatchForWrites(
   writes: readonly SettingWrite[],
-  current: AppSettings = getSettings(),
+  current: Partial<AppSettings> = getSettings(),
 ): SettingsPatch {
   const patch: Record<string, unknown> = {};
   for (const { path, value } of writes) {
@@ -392,6 +408,10 @@ export function settingsPatchForWrites(
   );
   const reason = appSettingsPatchError(appPatch);
   if (reason) throw new Error(reason);
+  PATH_WRITES.set(
+    patch as SettingsPatch,
+    writes.map(({ path, value }) => ({ path, value: structuredClone(value) })),
+  );
   return patch as SettingsPatch;
 }
 

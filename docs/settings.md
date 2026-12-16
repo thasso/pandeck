@@ -205,7 +205,13 @@ come from their files.
 ### Writes
 
 `saveSettings` diffs leaf by leaf against the resolved values, after the usual
-normalization and pin rules, and routes only the changed leaves:
+normalization and pin rules, and routes only the leaves this save changes: those
+in the sections it patches that it states, a model slot's account pin when it
+changes that slot's provider or model, and a leaf its change normalizes. An
+untouched pin the box cannot check (its account is not listed yet, as in the
+boot window) stays as it is. A path-addressed write (`settings_update`, secret
+input) that waits in the queue is applied to the values found when its turn
+comes, so it never reverts a save queued ahead of it.
 
 | Changed leaf                 | Written to                                       |
 | ---------------------------- | ------------------------------------------------ |

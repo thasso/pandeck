@@ -759,9 +759,8 @@ export function appSectionsFromStored(
  * this box's overrides (`gatewaySettingsResolution.ts`).
  */
 export function getSettings(publicBaseUrl?: string): AppSettings {
-  const stored = resolvedStoredAppSettings();
   return {
-    ...appSectionsFromStored(stored, scheduleStore.paused()),
+    ...getAppSections(),
     // Integration settings and secrets have dedicated private storage under
     // DATA_DIR/settings and their own update functions, so they are read here
     // rather than from the app-settings file.
@@ -775,6 +774,17 @@ export function getSettings(publicBaseUrl?: string): AppSettings {
     github: getGithubSettings(),
     forgejo: getForgejoSettings(),
   };
+}
+
+/**
+ * The app sections of {@link getSettings}, from `app.json` (resolved in
+ * gateway client mode) and Pause all only: no integration file is read.
+ */
+export function getAppSections(): AppSections {
+  return appSectionsFromStored(
+    resolvedStoredAppSettings(),
+    scheduleStore.paused(),
+  );
 }
 
 /**

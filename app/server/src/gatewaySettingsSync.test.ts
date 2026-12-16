@@ -20,6 +20,8 @@ import {
   vi,
   type MockInstance,
 } from "vitest";
+import { CLAUDE_SDK_PROVIDER } from "@assistant/shared";
+import { settingDescriptor } from "@assistant/shared/settingsRegistry";
 import { APP_SETTINGS_PATH } from "./appSettingsFile.ts";
 import { DATA_DIR } from "./config.ts";
 import {
@@ -792,5 +794,349 @@ describe("R4: an installed but inactive port", () => {
     assert.deepEqual(heard, [{ sections: ["browserTools"] }]);
     await announceSettingsWritten(["brave"]);
     assert.deepEqual(heard.at(-1), { sections: ["brave"] });
+  });
+});
+
+describe("F005: overlapping path-addressed writes", () => {
+  const appearance = () => getSettings().appearance;
+  const write = (path: string, value: unknown) =>
+    saveSettings(settingsPatchForWrites([{ path, value }]));
+
+  for (const active of [true, false])
+    test(`two concurrent settings_update writes to one section keep both fields (${active ? "active" : "inactive control"})`, async () => {
+      const port = fakePort();
+      if (active) install(port.port);
+      const before = appearance();
+      // The reporter's scenario: both patches are built before either runs.
+      const first = write("appearance.turnStatsRow", !before.turnStatsRow);
+      const second = write(
+        "appearance.separatorAtTurnEnd",
+        !before.separatorAtTurnEnd,
+      );
+      await Promise.all([first, second]);
+      assert.equal(appearance().separatorAtTurnEnd, !before.separatorAtTurnEnd);
+      assert.equal(
+        appearance().turnStatsRow,
+        !before.turnStatsRow,
+        "the second path-only write reverted the first",
+      );
+      if (active)
+        assert.deepEqual(port.writes, [
+          [{ id: "appearance.turnStatsRow", value: !before.turnStatsRow }],
+          [
+            {
+              id: "appearance.separatorAtTurnEnd",
+              value: !before.separatorAtTurnEnd,
+            },
+          ],
+        ]);
+    });
+
+  test("mixed sections and a box leaf beside a shared one keep every overlapping write", async () => {
+    const port = fakePort();
+    install(port.port);
+    const before = getSettings();
+    const bump = (path: "ownerSessionCap" | "taskLifetimeMinutes") => {
+      const spec = settingDescriptor(`backgroundWork.${path}`)!.value as {
+        min: number;
+        max: number;
+      };
+      const now = before.backgroundWork[path];
+      return now < spec.max ? now + 1 : spec.min;
+    };
+    const cap = bump("ownerSessionCap");
+    const lifetime = bump("taskLifetimeMinutes");
+    const first = saveSettings(
+      settingsPatchForWrites([
+        {
+          path: "appearance.turnStatsRow",
+          value: !before.appearance.turnStatsRow,
+        },
+        { path: "permanentAssistant.name", value: "First name" },
+        { path: "backgroundWork.ownerSessionCap", value: cap },
+      ]),
+    );
+    const second = saveSettings(
+      settingsPatchForWrites([
+        {
+          path: "appearance.separatorAtTurnEnd",
+          value: !before.appearance.separatorAtTurnEnd,
+        },
+        { path: "permanentAssistant.additionalInstructions", value: "Second" },
+        { path: "backgroundWork.taskLifetimeMinutes", value: lifetime },
+      ]),
+    );
+    await Promise.all([first, second]);
+    const after = getSettings();
+    assert.equal(
+      after.appearance.turnStatsRow,
+      !before.appearance.turnStatsRow,
+    );
+    assert.equal(
+      after.appearance.separatorAtTurnEnd,
+      !before.appearance.separatorAtTurnEnd,
+    );
+    assert.equal(after.permanentAssistant.name, "First name");
+    assert.equal(after.permanentAssistant.additionalInstructions, "Second");
+    assert.equal(after.backgroundWork.ownerSessionCap, cap, "box leaf kept");
+    assert.equal(after.backgroundWork.taskLifetimeMinutes, lifetime);
+    const disk = JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8"));
+    assert.equal(disk.backgroundWork.ownerSessionCap, cap);
+    assert.equal(port.writes.length, 2);
+    assert.deepEqual(
+      port.writes[1]!.map((upsert) => upsert.id).sort(),
+      [
+        "appearance.separatorAtTurnEnd",
+        "backgroundWork.taskLifetimeMinutes",
+        "permanentAssistant.additionalInstructions",
+      ],
+      "the second write sends only its own leaves",
+    );
+  });
+
+  test("overlapping writes to one field apply in call order, an optional clear included", async () => {
+    const { createCredentialProfile, deleteCredentialProfile } =
+      await import("./credentialProfiles.ts");
+    const account = createCredentialProfile({
+      provider: "claude",
+      name: "Pin",
+    });
+    cleanups.push(() => deleteCredentialProfile(account.id));
+    const port = fakePort({
+      "permanentAssistant.provider": CLAUDE_SDK_PROVIDER,
+    });
+    install(port.port);
+    await Promise.all([
+      write("permanentAssistant.name", "First"),
+      write("permanentAssistant.name", "Second"),
+      write("permanentAssistant.credentialProfileId", account.id),
+      write("permanentAssistant.credentialProfileId", ""),
+    ]);
+    assert.equal(getSettings().permanentAssistant.name, "Second");
+    assert.equal(
+      getSettings().permanentAssistant.credentialProfileId,
+      undefined,
+    );
+    assert.deepEqual(port.writes, [
+      [{ id: "permanentAssistant.name", value: "First" }],
+      [{ id: "permanentAssistant.name", value: "Second" }],
+      [{ id: "permanentAssistant.credentialProfileId", value: account.id }],
+      [{ id: "permanentAssistant.credentialProfileId", value: "" }],
+    ]);
+  });
+
+  test("writes queued while active that run after deactivation keep both fields locally", async () => {
+    const port = fakePort();
+    install(port.port);
+    const before = appearance();
+    const release = await holdQueue();
+    const first = write("appearance.turnStatsRow", !before.turnStatsRow);
+    const second = write(
+      "appearance.separatorAtTurnEnd",
+      !before.separatorAtTurnEnd,
+    );
+    // The profile goes away before either queued save runs.
+    port.set({ entries: new Map() });
+    await release();
+    await Promise.all([first, second]);
+    assert.deepEqual(port.writes, [], "both fell back to the local save");
+    const disk = JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8"));
+    assert.equal(disk.appearance.turnStatsRow, !before.turnStatsRow);
+    assert.equal(
+      disk.appearance.separatorAtTurnEnd,
+      !before.separatorAtTurnEnd,
+    );
+  });
+});
+
+describe("F006: a save leaves untouched shared pins alone", () => {
+  /** An account this box does not list, as in the boot window. */
+  const UNLISTED = "acct-unlisted";
+  const pin = () => getSettings().permanentAssistant.credentialProfileId;
+  const gatewayPin = () =>
+    fakePort({
+      "permanentAssistant.provider": CLAUDE_SDK_PROVIDER,
+      "permanentAssistant.credentialProfileId": UNLISTED,
+    });
+  const writeOverrides = (overrides: Record<string, unknown>): string => {
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    const text = JSON.stringify({ v: 1, overrides });
+    writeFileSync(OVERRIDES_PATH, text);
+    return text;
+  };
+  const headed = () =>
+    saveSettings(
+      settingsPatchForWrites([
+        {
+          path: "browserTools.headed",
+          value: !getSettings().browserTools.headed,
+        },
+      ]),
+    );
+  /** The Settings page's save of the Assistant section, a box leaf changed. */
+  const workingDirectory = () =>
+    saveSettings({
+      permanentAssistant: {
+        ...getSettings().permanentAssistant,
+        workingDirectory: DATA_DIR,
+      },
+    });
+
+  const STATES: [string, Partial<GatewaySettingsView>][] = [
+    ["current", {}],
+    ["the boot window", { capability: "unknown", connectedUserId: undefined }],
+    ["disconnected", { state: "stale" }],
+    ["a catch-up", { state: "syncing" }],
+  ];
+  for (const [name, state] of STATES)
+    for (const [what, save] of [
+      ["a box leaf in another section", headed],
+      ["the working directory beside the slot", workingDirectory],
+    ] as const)
+      test(`a gateway-held pin to an unlisted account survives ${what} during ${name}, with no gateway request`, async () => {
+        const port = gatewayPin();
+        install(port.port);
+        port.set(state);
+        // Offline, any gateway write would be refused.
+        if (name !== "current") port.refuse = SHARED_SETTING_OFFLINE_TEXT;
+        assert.equal(pin(), UNLISTED);
+        await save();
+        assert.deepEqual(port.writes, []);
+        assert.equal(pin(), UNLISTED);
+        const disk = JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8"));
+        if (save === headed) {
+          assert.deepEqual(Object.keys(disk), ["browserTools"]);
+        } else {
+          assert.deepEqual(Object.keys(disk), ["permanentAssistant"]);
+          assert.equal(disk.permanentAssistant.workingDirectory, DATA_DIR);
+          assert.equal("credentialProfileId" in disk.permanentAssistant, false);
+          assert.equal("provider" in disk.permanentAssistant, false);
+        }
+      });
+
+  for (const [what, save] of [
+    ["a box leaf in another section", headed],
+    ["the working directory beside the slot", workingDirectory],
+  ] as const)
+    test(`an overridden pin to an unlisted account survives ${what} in the boot window, its override bytes unchanged`, async () => {
+      const text = writeOverrides({
+        "permanentAssistant.credentialProfileId": UNLISTED,
+        "appearance.turnStatsRow": true,
+      });
+      const port = fakePort({
+        "permanentAssistant.provider": CLAUDE_SDK_PROVIDER,
+      });
+      install(port.port);
+      port.set({ capability: "unknown", connectedUserId: undefined });
+      port.refuse = SHARED_SETTING_OFFLINE_TEXT;
+      await save();
+      assert.deepEqual(port.writes, []);
+      assert.equal(readFileSync(OVERRIDES_PATH, "utf8"), text);
+      assert.equal(pin(), UNLISTED);
+    });
+
+  test("an override-only write rewrites its own entry and leaves an unlisted pin's entry as it was", async () => {
+    writeOverrides({
+      "permanentAssistant.credentialProfileId": UNLISTED,
+      "permanentAssistant.name": "Box name",
+    });
+    const port = fakePort({
+      "permanentAssistant.provider": CLAUDE_SDK_PROVIDER,
+    });
+    install(port.port);
+    port.set({ capability: "unknown", connectedUserId: undefined });
+    port.refuse = SHARED_SETTING_OFFLINE_TEXT;
+    await saveSettings(
+      settingsPatchForWrites([
+        { path: "permanentAssistant.name", value: "New box name" },
+      ]),
+    );
+    assert.deepEqual(port.writes, []);
+    assert.deepEqual(JSON.parse(readFileSync(OVERRIDES_PATH, "utf8")), {
+      v: 1,
+      overrides: {
+        "permanentAssistant.credentialProfileId": UNLISTED,
+        "permanentAssistant.name": "New box name",
+      },
+    });
+    assert.equal(existsSync(APP_SETTINGS_PATH), false);
+  });
+
+  test("an explicit clear of an overridden unlisted pin still writes its override in the boot window", async () => {
+    writeOverrides({ "permanentAssistant.credentialProfileId": UNLISTED });
+    const port = fakePort({
+      "permanentAssistant.provider": CLAUDE_SDK_PROVIDER,
+    });
+    install(port.port);
+    port.set({ capability: "unknown", connectedUserId: undefined });
+    port.refuse = SHARED_SETTING_OFFLINE_TEXT;
+    await saveSettings(
+      settingsPatchForWrites([
+        { path: "permanentAssistant.credentialProfileId", value: "" },
+      ]),
+    );
+    assert.deepEqual(port.writes, []);
+    assert.deepEqual(JSON.parse(readFileSync(OVERRIDES_PATH, "utf8")), {
+      v: 1,
+      overrides: { "permanentAssistant.credentialProfileId": "" },
+    });
+    assert.equal(pin(), undefined);
+  });
+
+  test("a multi-slot section: a box leaf leaves both unlisted pins alone", async () => {
+    const port = fakePort({
+      "worktrees.namingAgent.provider": CLAUDE_SDK_PROVIDER,
+      "worktrees.namingAgent.credentialProfileId": UNLISTED,
+      "worktrees.mergeAgent.provider": CLAUDE_SDK_PROVIDER,
+      "worktrees.mergeAgent.credentialProfileId": "acct-unlisted-2",
+    });
+    install(port.port);
+    port.set({ capability: "unknown", connectedUserId: undefined });
+    port.refuse = SHARED_SETTING_OFFLINE_TEXT;
+    await saveSettings(
+      settingsPatchForWrites([{ path: "worktrees.root", value: DATA_DIR }]),
+    );
+    assert.deepEqual(port.writes, []);
+    const { worktrees } = getSettings();
+    assert.equal(worktrees.namingAgent.credentialProfileId, UNLISTED);
+    assert.equal(worktrees.mergeAgent.credentialProfileId, "acct-unlisted-2");
+    const disk = JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8"));
+    assert.deepEqual(Object.keys(disk), ["worktrees"]);
+    assert.equal(disk.worktrees.root, DATA_DIR);
+    // The raw restore leaves an empty slot container; no slot leaf is written.
+    assert.deepEqual(disk.worktrees.namingAgent ?? {}, {});
+    assert.deepEqual(disk.worktrees.mergeAgent ?? {}, {});
+  });
+
+  test("online, a deliberate slot change still clears its own invalidated pin, and only that one", async () => {
+    const { createCredentialProfile, deleteCredentialProfile } =
+      await import("./credentialProfiles.ts");
+    const account = createCredentialProfile({
+      provider: "claude",
+      name: "Pin",
+    });
+    cleanups.push(() => deleteCredentialProfile(account.id));
+    const port = fakePort({
+      "worktrees.namingAgent.provider": CLAUDE_SDK_PROVIDER,
+      "worktrees.namingAgent.credentialProfileId": account.id,
+      "worktrees.mergeAgent.provider": CLAUDE_SDK_PROVIDER,
+      "worktrees.mergeAgent.credentialProfileId": UNLISTED,
+    });
+    install(port.port);
+    // A Claude account does not serve another provider's model.
+    await saveSettings(
+      settingsPatchForWrites([
+        { path: "worktrees.namingAgent.provider", value: "openai-codex" },
+      ]),
+    );
+    assert.deepEqual(port.writes, [
+      [
+        { id: "worktrees.namingAgent.provider", value: "openai-codex" },
+        { id: "worktrees.namingAgent.credentialProfileId", value: "" },
+      ],
+    ]);
+    const { worktrees } = getSettings();
+    assert.equal(worktrees.namingAgent.credentialProfileId, undefined);
+    assert.equal(worktrees.mergeAgent.credentialProfileId, UNLISTED);
   });
 });
