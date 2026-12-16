@@ -1066,3 +1066,68 @@ test("Task-1652 PR2: the write fence holds only on a current, supported live gen
   }
   assert.ok(!h.lines.join("\n").includes(MARKER));
 });
+
+test("Task-1652 PR2 (AC9): the fenced echo wait ends as not applied on a namespace change, a user change or close(), well before its bound", async () => {
+  const h = harness();
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({ namespace: NS_A, seq: 1, events: [profile(1)] });
+  await flush();
+  const first = h.mirror.writeFence();
+  assert.ok(first);
+  const settled = (promise: Promise<boolean>) => {
+    const state: { value?: boolean } = {};
+    void promise.then((value) => (state.value = value));
+    return state;
+  };
+
+  // Another namespace's snapshot, within the same generation: the wait asks
+  // for revisions in A, so B's copy, even with a higher revision, ends it.
+  const byNamespace = h.mirror.awaitRevisions(
+    first.fence,
+    [{ id: "ui.theme", revision: 3 }],
+    60_000,
+  );
+  const namespaceState = settled(byNamespace);
+  h.mirror.frame(c1, frame(NS_B, 2, [upsert("ui.theme", 9, "x")]));
+  await flush();
+  assert.equal(namespaceState.value, undefined, "still waiting while syncing");
+  h.calls.at(-1)!.answer({
+    namespace: NS_B,
+    seq: 2,
+    events: [profile(1), upsert("ui.theme", 9, "x")],
+  });
+  await flush();
+  assert.equal(h.view()?.state, "current");
+  assert.equal(await byNamespace, false);
+
+  // Another user: the connection is replaced, so the user only ever changes
+  // together with the generation; the wait ends on the new publication.
+  const second = h.mirror.writeFence();
+  assert.ok(second);
+  assert.equal(second.fence.namespace, NS_B);
+  const byUser = h.mirror.awaitRevisions(
+    second.fence,
+    [{ id: "ui.theme", revision: 10 }],
+    60_000,
+  );
+  const c2 = { name: "c2" };
+  h.mirror.connected(c2, "u2", true);
+  assert.equal(await byUser, false);
+  assert.equal(h.mirror.view().connectedUserId, "u2");
+  assert.equal(h.mirror.writeFence(), undefined);
+
+  // close() ends a pending wait too.
+  h.calls.at(-1)!.answer({ namespace: NS_B, seq: 3, events: [profile(1)] });
+  await flush();
+  const third = h.mirror.writeFence();
+  assert.ok(third);
+  assert.equal(third.fence.userId, "u2");
+  const byClose = h.mirror.awaitRevisions(
+    third.fence,
+    [{ id: "ui.theme", revision: 1 }],
+    60_000,
+  );
+  h.mirror.close();
+  assert.equal(await byClose, false);
+});

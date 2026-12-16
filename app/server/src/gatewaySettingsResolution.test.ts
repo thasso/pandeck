@@ -421,3 +421,143 @@ describe("F003: a stale combined tempo.json", () => {
     assert.equal(tempo.authorAccountId, "");
   });
 });
+
+describe("AC15 an unreadable overrides file", () => {
+  test("is none, logged once by code without content, routes shared writes to the gateway and is never rewritten", async (context) => {
+    writeOverrides({ "permanentAssistant.name": "Box name" });
+    chmodSync(OVERRIDES_PATH, 0o000);
+    cleanups.push(() => chmodSync(OVERRIDES_PATH, 0o600));
+    try {
+      readFileSync(OVERRIDES_PATH);
+      context.skip(); // The platform (or root) reads mode 000 anyway.
+    } catch {
+      // Unreadable, as intended.
+    }
+    const before = statSync(OVERRIDES_PATH);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    cleanups.push(() => warn.mockRestore());
+    const writes: { id: string; value: unknown }[][] = [];
+    const current = view({
+      "@profile": PROFILE,
+      "permanentAssistant.name": "Gateway name",
+    });
+    cleanups.push(
+      installGatewaySettings({
+        view: () => current,
+        subscribe: () => () => {},
+        write: async (upserts) => void writes.push(upserts),
+      }),
+    );
+    assert.equal(getSettings().permanentAssistant.name, "Gateway name");
+    assert.equal(settingSource("permanentAssistant.name")?.source, "gateway");
+    await saveSettings(
+      settingsPatchForWrites([
+        { path: "permanentAssistant.name", value: "Next name" },
+      ]),
+    );
+    assert.deepEqual(writes, [
+      [{ id: "permanentAssistant.name", value: "Next name" }],
+    ]);
+    assert.throws(() =>
+      rewriteBoxOverrides(new Map([["permanentAssistant.name", "C"]])),
+    );
+    const logged = warn.mock.calls
+      .map((call) => call.join(" "))
+      .filter((line) => line.includes("overrides"));
+    assert.deepEqual(logged, [
+      "[gateway-settings] the box's setting overrides are unreadable (EACCES); using none",
+    ]);
+    chmodSync(OVERRIDES_PATH, 0o600);
+    const after = statSync(OVERRIDES_PATH);
+    assert.equal(after.mtimeMs, before.mtimeMs);
+    assert.equal(after.ino, before.ino);
+    assert.deepEqual(JSON.parse(readFileSync(OVERRIDES_PATH, "utf8")), {
+      v: 1,
+      overrides: { "permanentAssistant.name": "Box name" },
+    });
+  });
+});
+
+describe("AC13 local mode (no port)", () => {
+  const CACHE_PATH = join(DATA_DIR, "settings", "gateway-settings.json");
+
+  test("both new files, with conflicting values, are never read: getSettings, settings_read and today's save are as without them, and their bytes stay", async () => {
+    const privateJson = await import("./privateJsonFile.ts");
+    const { settingsTools } = await import("./tools/settings/settingsTools.ts");
+    const { readStoredAppSettings } = await import("./appSettingsFile.ts");
+    const settingsRead = settingsTools[0]!;
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    writeFileSync(
+      APP_SETTINGS_PATH,
+      JSON.stringify({ permanentAssistant: { name: "Local name" } }),
+    );
+    const outputs = async () => {
+      const sections = (
+        (await settingsRead.execute({}, {} as never)).details as {
+          sections: { section: string }[];
+        }
+      ).sections;
+      const read = [];
+      for (const { section } of sections)
+        read.push(
+          (await settingsRead.execute({ section }, {} as never)).details,
+        );
+      return JSON.stringify({ settings: getSettings(), read });
+    };
+    const without = await outputs();
+
+    const conflicting = {
+      "@profile": PROFILE,
+      "permanentAssistant.name": "Gateway name",
+      "appearance.turnStatsRow": false,
+    };
+    writeFileSync(
+      CACHE_PATH,
+      JSON.stringify({
+        v: 1,
+        namespace: "a".repeat(32),
+        userId: "u1",
+        receivedAt: "2026-12-15T00:00:00.000Z",
+        entries: Object.entries(conflicting).map(([id, value]) => ({
+          id,
+          revision: 1,
+          value,
+        })),
+      }),
+    );
+    cleanups.push(() => rmSync(CACHE_PATH, { force: true }));
+    writeOverrides({ "permanentAssistant.name": "Box name" });
+    const files = () =>
+      [CACHE_PATH, OVERRIDES_PATH].map((path) => ({
+        bytes: readFileSync(path, "utf8"),
+        mtime: statSync(path).mtimeMs,
+      }));
+    const before = files();
+    const reads = vi.spyOn(privateJson, "readTextIfPresent");
+    cleanups.push(() => reads.mockRestore());
+
+    assert.equal(await outputs(), without);
+    // Today's save: persisted before its first await, to app.json.
+    const saving = saveSettings(
+      settingsPatchForWrites([
+        { path: "permanentAssistant.name", value: "Saved name" },
+      ]),
+    );
+    assert.equal(
+      readStoredAppSettings().permanentAssistant?.name,
+      "Saved name",
+    );
+    await saving;
+    assert.deepEqual(
+      reads.mock.calls.filter(([path]) =>
+        [CACHE_PATH, OVERRIDES_PATH].includes(path),
+      ),
+      [],
+    );
+    assert.deepEqual(files(), before);
+    // Control: the spy does see an active box read its overrides.
+    install(view(conflicting));
+    assert.equal(getSettings().permanentAssistant.name, "Box name");
+    assert.ok(reads.mock.calls.some(([path]) => path === OVERRIDES_PATH));
+  });
+});

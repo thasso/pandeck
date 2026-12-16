@@ -37,6 +37,8 @@ are refused on every agent settings-tool path. Secrets stay out of its context
   `JSON_SETTING_VALIDATORS`; a test requires one for every `json` setting.
 - `optional`: writing `""` removes the field, for example an account pin back to
   automatic.
+- `scope`: `shared`, `box` or `secret`, where the setting lives in gateway
+  client mode ("Gateway client mode: shared settings" below).
 - `uiOnly`: writable through the Settings UI, refused by agent settings tools.
   `settings_read` reports it as read-only and `settingsPatchForWrites` refuses
   an agent write.
@@ -129,6 +131,181 @@ read-only settings, bad values and non-null OAuth writes.
 The connection-test messages (`saveAndTest*`, `test*`) still answer only the
 client that asked: a test result is that client's request, not shared state.
 What a test persists, such as discovered models, reaches every client.
+
+## Gateway client mode: shared settings
+
+A box that runs as a gateway client (`ASSISTANT_GATEWAY_RELAY`) can take its
+non-secret settings from the user's settings profile on the gateway
+(`workers.md` "Settings profile", Task-1652), so every box of one user follows
+the same choices. The box keeps a copy of the profile
+(`gatewaySettingsMirror.ts`); `gatewaySettingsResolution.ts` reads from it and
+`gatewaySettingsSync.ts` owns writes and effects.
+
+Nothing initializes a profile yet. Initialization, Replace, the source chips,
+override actions and banners on the Settings page arrive with Task-1652's PR3.
+Until then every real box behaves exactly as today, and the rest of this section
+describes a box whose profile is initialized.
+
+### Scopes
+
+Every descriptor has a `scope`:
+
+- `shared`: held in the gateway profile, followed by every box of the user
+  unless that box overrides the path. Only `access: "value"` settings can be
+  shared.
+- `box`: this machine only, for example paths, installed models, machine size
+  and every `readonly` or `uiOnly` setting.
+- `secret`: a credential or OAuth connection, or a value bound to one
+  (`jira.atlassianEmail`, `tempo.apiBaseUrl`, `forgejo.baseUrl`). Secrets are
+  handled as before and never go to the profile.
+
+`app/shared/settingsRegistry.test.ts` pins the rows that are not obvious.
+`peerSpawnRuntimes` is shared: approving a runtime on one box approves it on
+every box.
+
+### The gate
+
+Resolution is active only while all of these hold:
+
+1. The client link installed its port. Local mode never does, so it reads and
+   writes neither `gateway-settings.json` nor `box-overrides.json`, and its
+   `settings` and `settings_read` output is byte-identical to a box without this
+   feature.
+2. The edge is not known to be older than 1.19. Capability is `unknown` from
+   boot until the first published connection, then `supported` or `unsupported`;
+   it is never persisted. An `unsupported` edge means local mode for every
+   non-secret setting.
+3. The copy holds `@profile` as `{initialized: true}` for the connected user.
+   After a user switch the previous user's copy is ignored until the new user's
+   snapshot commits.
+
+Otherwise every read and every write takes today's path. In the **boot window**,
+before the first published connection, a cached initialized profile already
+resolves, but every shared write is refused as offline (S8 below).
+
+### Resolution
+
+A shared path resolves as box override ?? gateway value ?? code default. The
+layers are an ordered list in `gatewaySettingsResolution.ts`, and an
+org-defaults layer (Task-1652 D5) would go between the gateway value and the
+code default; nothing is built for it. A `json` value stays whole and is never
+merged with `app.json`. On an `optional` leaf `""` resolves to absent, so a
+gateway or override `credentialProfileId: ""` means Automatic. A gateway or
+override value must pass the registry's kind and bounds and, for `json`,
+`JSON_SETTING_VALIDATORS`. An invalid one counts as absent, for reads and for
+write routing alike, and is logged once per path and revision without its value.
+
+Shared leaves present only in `app.json` are not used while active: a box
+follows the gateway, and its own shared values stay on disk unused.
+`getSettings`, `userProfile`, `knowledgeBaseSettings`, onboarding's checks and
+the integration modules' `enabled`, GitHub and Forgejo `defaultOwner` and GitHub
+`packageProxyEnabled` all read the resolved values. Box and secret leaves still
+come from their files.
+
+### Writes
+
+`saveSettings` diffs leaf by leaf against the resolved values, after the usual
+normalization and pin rules, and routes only the changed leaves:
+
+| Changed leaf                 | Written to                                       |
+| ---------------------------- | ------------------------------------------------ |
+| shared, with a box override  | that override entry                              |
+| shared, without an override  | the gateway: one plain `settings.write`, upserts |
+| box                          | `app.json`, as today                             |
+| integration credential field | the module's own writer, as today                |
+
+A changed `optional` leaf whose new value is absent (Automatic, or a pin the
+sanitizer dropped) is sent and stored as `""`. The gateway write goes first. If
+it fails, nothing local is written and the save throws. Once it is accepted, the
+save waits up to 5 s for the echo, counted only in the namespace, user and
+connection it was sent on, and then succeeds either way.
+
+While active no save and no module self-write changes a shared field's raw value
+or absence in `app.json` or an integration file. Each writer restores those
+fields from the raw file before it writes, and a writer that cannot read the raw
+file refuses rather than guess.
+
+A shared write is sent only while the copy is current against a supported edge,
+checked again at the moment of sending. Offline states and transport failures
+show S8 verbatim: the boot window, no connection, a catch-up in progress, the 15
+s bound, a closed connection, `BUSY`, or an earlier write still unanswered.
+
+> S8: "Your gateway is offline, so this shared setting can't be changed now. Try
+> again later, or change it only on this box."
+
+Every edge refusal (`settings_too_large`, `settings_unavailable`,
+`not_initialized`, `invalid_params`, `state_write_failed`), an undecodable
+answer and a value that fails the local pre-check show G1 verbatim.
+
+> G1: "Your gateway couldn't save this shared setting. Try again later, or
+> change it only on this box."
+
+Only these fixed texts reach the user, never a peer's message; the log carries
+the code and never a value. Override and box writes keep working while the
+gateway is offline. Nothing is queued or replayed.
+
+### Box overrides
+
+`DATA_DIR/settings/box-overrides.json` holds `{v: 1, overrides: {path: value}}`,
+mode 0600, written atomically. It is read only while active. A missing file
+means no overrides; an unreadable or malformed one counts as none, is logged
+once without content, and is never rewritten. Entries for paths that are not
+shared are ignored. A save rewrites the value of an entry that already exists;
+nothing in PR2 creates or removes one, and agents can never do either. The
+secret scan (`secretRedaction.ts`) skips this file and the profile cache.
+
+### Effects
+
+A change pushed from another box, and any activation change after boot (a
+profile that becomes initialized, a reconnect to an older edge, a user switch),
+runs the same effects and announcement as a local save (the table under "The
+write path") for exactly the sections whose effective value changed. That
+includes a Personal Assistant restart when its profile changed. An own write
+runs its effects once, whether its echo lands during the save or after the 5 s
+wait. Installing the port at boot runs none, because the previous process
+already ran them on those values. Disconnects, catch-ups and other changes of
+state alone run none either. One queue serializes active saves, active
+announcements and these reconciles. In one race, a save that started inactive
+while activation is reconciled may run its effects as well as the transition's;
+both converge, and at worst the Personal Assistant restarts twice.
+
+### First run
+
+A gateway client starts with onboarding `complete` (`onboarding.md`), so this
+matters only for a box still in first run when it became one. Onboarding's
+first-run writers do nothing while active: naming the assistant, the memory
+opt-out, and pinning the assistant's model when its saved slot cannot run. The
+profile's values are the user's choice, and one box must not rewrite a shared
+slot for every box or create an override on its own. The pin skip is silent.
+When the gateway's assistant slot cannot run on this box, starting a fresh
+Personal Assistant session fails with the existing error, shown as today, and
+the panel may stay on its loader. Bound sessions, runtime fallback and later run
+errors are unchanged. Gateway-held accounts usually make a slot runnable on
+every box, but that is not guaranteed for a box's local catalogue or harnesses.
+
+### Settings tools in client mode
+
+While active, every `settings_read` entry gains `scope`. A `value` entry also
+gains `source`: `"gateway"`, `"box"` (an override or a box-scope value) or
+`"default"`. A shared entry with an override and a valid gateway value adds
+`gatewayValue`. Secret, OAuth and read-only entries gain only `scope`.
+`settings_update` writes wherever the value comes from, never creates or clears
+an override, and reports its saved entries the same way. While inactive both
+tools return exactly today's entries. The `settings_update` description carries
+S15 verbatim:
+
+> S15: "In gateway client mode, changing a shared setting changes it on every
+> box connected to the gateway, unless that box set it only for itself."
+
+### Auto-redeem across boxes
+
+`accountRouting.openAiResetAutoRedeemHours` is shared (`usage.md`
+"Auto-redeem"). Every box with a lead above 0 runs the sweep, and 0 turns it
+off. Because the default lead is 6 h, box scope would not by itself confine the
+sweep to one box. A shared 0 plus a "This box only" override with a lead above 0
+runs it on exactly one box; creating that override arrives with PR3's UI. The
+provider's response to a duplicate concurrent consume of one credit is
+unmeasured.
 
 ## Speech conversation
 

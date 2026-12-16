@@ -44,6 +44,8 @@ type Upsert = { id: string; value: unknown };
 const PROFILE = { revision: 1, value: { initialized: true } };
 const OVERRIDES_PATH = join(DATA_DIR, "settings", "box-overrides.json");
 const GOOGLE_PATH = join(DATA_DIR, "settings", "google.json");
+const BRAVE_PATH = join(DATA_DIR, "settings", "brave.json");
+const GITHUB_PATH = join(DATA_DIR, "settings", "github.json");
 
 /** A fake mirror port: `push` applies entries, then notifies. */
 function fakePort(initial: Record<string, unknown> = {}, profile = true) {
@@ -129,7 +131,21 @@ afterEach(() => {
   rmSync(OVERRIDES_PATH, { force: true });
   rmSync(APP_SETTINGS_PATH, { force: true });
   rmSync(GOOGLE_PATH, { force: true });
+  rmSync(GITHUB_PATH, { force: true });
+  rmSync(BRAVE_PATH, { recursive: true, force: true });
 });
+
+/** The bytes of each file, `undefined` for a missing one. */
+const bytesOf = (...paths: string[]) =>
+  paths.map((path) =>
+    existsSync(path) ? readFileSync(path, "utf8") : undefined,
+  );
+
+/** A directory where `brave.json` belongs makes every Brave read throw. */
+function breakBrave(): void {
+  rmSync(BRAVE_PATH, { recursive: true, force: true });
+  mkdirSync(BRAVE_PATH, { recursive: true });
+}
 
 function install(port: GatewaySettingsPort): void {
   const uninstall = installGatewaySettings(port);
@@ -483,6 +499,279 @@ describe("AC5/AC7 write routing", () => {
       getSettings().permanentAssistant.credentialProfileId,
       undefined,
     );
+  });
+});
+
+describe("AC5 pins and overrides", () => {
+  async function accounts() {
+    const { createCredentialProfile, deleteCredentialProfile } =
+      await import("./credentialProfiles.ts");
+    const make = (name: string) => {
+      const account = createCredentialProfile({ provider: "claude", name });
+      cleanups.push(() => deleteCredentialProfile(account.id));
+      return account.id;
+    };
+    return { gateway: make("Gateway pin"), box: make("Box pin") };
+  }
+  const pin = () => getSettings().permanentAssistant.credentialProfileId;
+
+  test("R2: a UI section save without the pin clears it at the gateway", async () => {
+    const { gateway } = await accounts();
+    const port = fakePort({
+      "permanentAssistant.provider": "claude",
+      "permanentAssistant.credentialProfileId": gateway,
+    });
+    install(port.port);
+    assert.equal(pin(), gateway);
+    const { credentialProfileId: _pin, ...section } =
+      getSettings().permanentAssistant;
+    await saveSettings({ permanentAssistant: section });
+    assert.deepEqual(port.writes, [
+      [{ id: "permanentAssistant.credentialProfileId", value: "" }],
+    ]);
+    assert.equal(pin(), undefined);
+    assert.equal(existsSync(APP_SETTINGS_PATH), false, "no box leaf changed");
+  });
+
+  for (const how of ["settings_update", "UI section"] as const)
+    test(`R2: clearing an overridden pin (${how}) keeps the override as an empty string and never uses or writes the gateway pin`, async () => {
+      const { gateway, box } = await accounts();
+      mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+      writeFileSync(
+        OVERRIDES_PATH,
+        JSON.stringify({
+          v: 1,
+          overrides: {
+            "permanentAssistant.credentialProfileId": box,
+            "permanentAssistant.name": "Box name",
+          },
+        }),
+      );
+      const port = fakePort({
+        "permanentAssistant.provider": "claude",
+        "permanentAssistant.credentialProfileId": gateway,
+      });
+      install(port.port);
+      assert.equal(pin(), box);
+      if (how === "settings_update")
+        await saveSettings(
+          settingsPatchForWrites([
+            { path: "permanentAssistant.credentialProfileId", value: "" },
+          ]),
+        );
+      else {
+        const { credentialProfileId: _pin, ...section } =
+          getSettings().permanentAssistant;
+        await saveSettings({ permanentAssistant: section });
+      }
+      assert.deepEqual(port.writes, [], "the gateway pin is not written");
+      // Still overridden, now to Automatic; the other override is intact.
+      assert.deepEqual(JSON.parse(readFileSync(OVERRIDES_PATH, "utf8")), {
+        v: 1,
+        overrides: {
+          "permanentAssistant.credentialProfileId": "",
+          "permanentAssistant.name": "Box name",
+        },
+      });
+      assert.equal(pin(), undefined, "the gateway pin is not used");
+      assert.equal(getSettings().permanentAssistant.name, "Box name");
+      const { settingSource } = await import("./gatewaySettingsResolution.ts");
+      assert.deepEqual(
+        settingSource("permanentAssistant.credentialProfileId"),
+        {
+          source: "box",
+          gatewayValue: gateway,
+        },
+      );
+    });
+
+  test("a pin the sanitizer drops is sent as an empty string", async () => {
+    const { gateway } = await accounts();
+    const port = fakePort({
+      "permanentAssistant.provider": "claude",
+      "permanentAssistant.modelId": "model-a",
+      "permanentAssistant.credentialProfileId": gateway,
+    });
+    install(port.port);
+    // A Claude account does not serve another provider's model.
+    await saveSettings(
+      settingsPatchForWrites([
+        { path: "permanentAssistant.provider", value: "openai-codex" },
+      ]),
+    );
+    assert.deepEqual(port.writes, [
+      [
+        { id: "permanentAssistant.provider", value: "openai-codex" },
+        { id: "permanentAssistant.credentialProfileId", value: "" },
+      ],
+    ]);
+    assert.equal(pin(), undefined);
+  });
+
+  test("rewriting one override keeps every other valid override as it was", async () => {
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    writeFileSync(
+      OVERRIDES_PATH,
+      JSON.stringify({
+        v: 1,
+        overrides: {
+          "appearance.turnStatsRow": true,
+          "permanentAssistant.name": "Box name",
+          "memory.loadingEnabled": false,
+        },
+      }),
+    );
+    const port = fakePort({ "appearance.turnStatsRow": true });
+    install(port.port);
+    await saveSettings(
+      settingsPatchForWrites([
+        { path: "appearance.turnStatsRow", value: false },
+      ]),
+    );
+    assert.deepEqual(port.writes, []);
+    assert.deepEqual(JSON.parse(readFileSync(OVERRIDES_PATH, "utf8")), {
+      v: 1,
+      overrides: {
+        "appearance.turnStatsRow": false,
+        "permanentAssistant.name": "Box name",
+        "memory.loadingEnabled": false,
+      },
+    });
+    assert.equal(getSettings().permanentAssistant.name, "Box name");
+    assert.equal(getSettings().memory.loadingEnabled, false);
+  });
+
+  test("a refused gateway write leaves the integration files byte-identical", async () => {
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    writeFileSync(GITHUB_PATH, JSON.stringify({ token: "fake-gh-a" }));
+    const port = fakePort();
+    port.refuse = SHARED_SETTING_OFFLINE_TEXT;
+    install(port.port);
+    const before = bytesOf(GITHUB_PATH, GOOGLE_PATH, APP_SETTINGS_PATH);
+    heard.length = 0;
+    await assert.rejects(
+      saveSettings(
+        settingsPatchForWrites([
+          { path: "google.enabled", value: true },
+          { path: "github.token", value: "fixture-github-b" },
+        ]),
+      ),
+      (err: Error) => err.message === SHARED_SETTING_OFFLINE_TEXT,
+    );
+    assert.deepEqual(
+      bytesOf(GITHUB_PATH, GOOGLE_PATH, APP_SETTINGS_PATH),
+      before,
+    );
+    assert.deepEqual(heard, []);
+  });
+});
+
+describe("AC10 (viii) a local write that fails", () => {
+  /** The original failed-write test (`settingsService.test.ts`), verbatim. */
+  async function failedWrite(): Promise<void> {
+    const appearance = getSettings().appearance;
+    breakBrave();
+    await assert.rejects(
+      saveSettings({
+        appearance: { ...appearance, separatorAtTurnEnd: false },
+        brave: { enabled: true },
+      }),
+      (err: Error) =>
+        !err.message.startsWith("Settings saved") &&
+        /Brave config/.test(err.message),
+    );
+    rmSync(BRAVE_PATH, { recursive: true });
+  }
+
+  test("with an installed but inactive port: announces what landed, as today", async () => {
+    const port = fakePort({}, false);
+    install(port.port);
+    await failedWrite();
+    assert.deepEqual(heard, [{ sections: ["appearance"] }]);
+    assert.equal(getSettings().appearance.separatorAtTurnEnd, false);
+    assert.deepEqual(port.writes, []);
+  });
+
+  test("while active, after the gateway accepted: the landed and reached sections are announced once, then the writer's own error", async () => {
+    const port = fakePort({ "google.enabled": false });
+    install(port.port);
+    const patch = settingsPatchForWrites([
+      { path: "browserTools.headed", value: true },
+      { path: "google.enabled", value: true },
+      { path: "brave.apiKey", value: null },
+    ]);
+    breakBrave();
+    heard.length = 0;
+    await assert.rejects(
+      saveSettings(patch),
+      (err: Error) =>
+        !err.message.startsWith("Settings saved") &&
+        /Brave config/.test(err.message),
+    );
+    rmSync(BRAVE_PATH, { recursive: true });
+    assert.deepEqual(port.writes, [[{ id: "google.enabled", value: true }]]);
+    // app.json's box leaf landed; the gateway value landed; Brave's writer ran.
+    assert.equal(
+      JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8")).browserTools.headed,
+      true,
+    );
+    assert.equal(heard.length, 1);
+    assert.deepEqual([...heard[0]!.sections].sort(), [
+      "brave",
+      "browserTools",
+      "google",
+    ]);
+    // `B` was set: nothing is announced again.
+    await drain();
+    assert.equal(heard.length, 1);
+    assert.equal(rotations.mock.calls.length, 0);
+  });
+});
+
+describe("AC6 a sparse app.json", () => {
+  const sparse = { permanentAssistant: { name: "Local" } };
+  /** The Settings page's save of whole sections; accountRouting is all shared. */
+  const save = () =>
+    saveSettings({
+      permanentAssistant: {
+        ...getSettings().permanentAssistant,
+        workingDirectory: DATA_DIR,
+        name: "Remote",
+      },
+      accountRouting: {
+        ...getSettings().accountRouting,
+        openAiResetAutoRedeemHours: 3,
+      },
+    });
+
+  test("an active save keeps a shared leaf's raw value and every absent section absent", async () => {
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    writeFileSync(APP_SETTINGS_PATH, JSON.stringify(sparse));
+    const port = fakePort();
+    install(port.port);
+    await save();
+    assert.deepEqual(port.writes, [
+      [
+        { id: "accountRouting.openAiResetAutoRedeemHours", value: 3 },
+        { id: "permanentAssistant.name", value: "Remote" },
+      ],
+    ]);
+    const disk = JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8"));
+    assert.equal(disk.permanentAssistant.workingDirectory, DATA_DIR);
+    assert.equal(disk.permanentAssistant.name, "Local");
+    assert.equal("accountRouting" in disk, false);
+    assert.equal(getSettings().permanentAssistant.name, "Remote");
+    assert.equal(getSettings().accountRouting.openAiResetAutoRedeemHours, 3);
+  });
+
+  test("inactive, the same save writes both leaves to app.json as today", async () => {
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    writeFileSync(APP_SETTINGS_PATH, JSON.stringify(sparse));
+    await save();
+    const disk = JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8"));
+    assert.equal(disk.permanentAssistant.workingDirectory, DATA_DIR);
+    assert.equal(disk.permanentAssistant.name, "Remote");
+    assert.equal(disk.accountRouting.openAiResetAutoRedeemHours, 3);
   });
 });
 

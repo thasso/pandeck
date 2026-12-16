@@ -86,6 +86,8 @@ async function stubEdge(
     hook?: SettingsHook;
     /** Holds the account list, so the link stays unpublished. */
     accountsHeld?: Promise<void>;
+    /** The user `client.hello` names. */
+    userId?: string;
   } = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "stub-edge-settings-"));
@@ -149,7 +151,10 @@ async function stubEdge(
         handlers: {
           [CLIENT_METHODS.hello]: () =>
             Promise.resolve(
-              encodeClientMessage({ clientId: "c-stub", userId: USER }),
+              encodeClientMessage({
+                clientId: "c-stub",
+                userId: options.userId ?? USER,
+              }),
             ),
           [CLIENT_METHODS.listAccounts]: async () => {
             await options.accountsHeld;
@@ -208,13 +213,15 @@ async function stubEdge(
     state.connections.push(connection);
   });
   await new Promise<void>((resolve) => server.listen(socketPath, resolve));
-  open.push({
-    close: async () => {
+  let closed: Promise<void> | undefined;
+  /** Ends every connection and stops listening, so no redial succeeds. */
+  const close = (): Promise<void> =>
+    (closed ??= (async () => {
       for (const connection of state.connections) connection.end("closed");
       await new Promise<void>((resolve) => server.close(() => resolve()));
       rmSync(dir, { recursive: true, force: true });
-    },
-  });
+    })());
+  open.push({ close });
   /** One write batch: a revision, its events, and one frame per connection. */
   const write = async (changes: [string, unknown][]): Promise<void> => {
     profile.revision += 1;
@@ -246,7 +253,7 @@ async function stubEdge(
           {},
         );
   };
-  return { socketPath, state, profile, answer, write, push };
+  return { socketPath, state, profile, answer, write, push, close };
 }
 
 function linkTo(socketPath: string, lines: string[]) {
@@ -268,6 +275,7 @@ const cacheJson = (): {
 const writeCache = (
   entries: { id: string; revision: number; value: unknown }[],
   namespace = NS_A,
+  userId = USER,
 ): void => {
   mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
   writeFileSync(
@@ -275,7 +283,7 @@ const writeCache = (
     JSON.stringify({
       v: 1,
       namespace,
-      userId: USER,
+      userId,
       receivedAt: "2026-12-15T00:00:00.000Z",
       entries,
     }),
@@ -756,6 +764,8 @@ test.each([
   ["settings_unavailable", SHARED_SETTING_REFUSED_TEXT],
   ["not_initialized", SHARED_SETTING_REFUSED_TEXT],
   ["STATE_WRITE_FAILED", SHARED_SETTING_REFUSED_TEXT],
+  ["settings_too_large", SHARED_SETTING_REFUSED_TEXT],
+  ["invalid_params", SHARED_SETTING_REFUSED_TEXT],
   // The worker transport's serving-cap refusal is lowercase on the wire
   // (`workerProtocol/connection.ts`); any spelling of it is transport, S8.
   ["busy", SHARED_SETTING_OFFLINE_TEXT],
@@ -843,4 +853,737 @@ test("a never-answering write is S8 after the bound and blocks the next until it
   // Accepted; the echo never came, so the copy still has the old name.
   assert.equal((await third).permanentAssistant.name, "Gateway name");
   noMarker(lines);
+});
+
+test("a failed pre-check is G1 with no request and no value in the log", async () => {
+  const { edge, lines } = await activeBox();
+  // Larger than one gateway settings value may be.
+  const huge = MARKER + "x".repeat(70 * 1024);
+  await assert.rejects(
+    saveSettings({
+      permanentAssistant: {
+        ...getSettings().permanentAssistant,
+        additionalInstructions: huge,
+      },
+    }),
+    (err: Error) => err.message === SHARED_SETTING_REFUSED_TEXT,
+  );
+  assert.equal(writeCalls(edge).length, 0);
+  assert.ok(lines.includes("settings.write: refused before sending"));
+  noMarker(lines);
+});
+
+// ---------------------------------------------------------------------------
+// Task-1652 PR2 on the live link and mirror: offline refusal (AC7), effects
+// (AC10), activation switches (AC11), the user switch (AC18) and cache
+// invalidation (AC4). The mirror applies a push before it notifies, so these
+// show what a fake port cannot: reads already resolve a push before its
+// queued reconcile starts.
+
+const sync = await import("./gatewaySettingsSync.ts");
+const resolution = await import("./gatewaySettingsResolution.ts");
+const { getSettings } = await import("./settings.ts");
+const { announceSettingsWritten, onSettingsChanged } =
+  await import("./settingsService.ts");
+const { subscribeIntegrationToolChanges } =
+  await import("./integrationToolChanges.ts");
+const { APP_SETTINGS_PATH } = await import("./appSettingsFile.ts");
+const { userDisplayName } = await import("./userProfile.ts");
+const { knowledgeBaseEnabled } = await import("./knowledgeBaseSettings.ts");
+const settingsUpdate = (await import("./tools/settings/settingsTools.ts"))
+  .settingsTools[1]!;
+const permanentAssistant = await import("./permanentAssistant.ts");
+const packageProxy = await import("./packageProxy/packageProxy.ts");
+
+type Edge = Awaited<ReturnType<typeof stubEdge>>;
+const OVERRIDES = join(DATA_DIR, "settings", "box-overrides.json");
+const GOOGLE = join(DATA_DIR, "settings", "google.json");
+const INITIALIZED = { initialized: true };
+const UNSUPPORTED = "the gateway's settings profile: unsupported";
+
+/** Local files for one test, removed after its links closed. */
+function liveFiles(
+  files: {
+    app?: object;
+    overrides?: Record<string, unknown>;
+    google?: object;
+  } = {},
+): void {
+  open.push({
+    close: () => {
+      for (const path of [APP_SETTINGS_PATH, OVERRIDES, GOOGLE])
+        rmSync(path, { force: true });
+    },
+  });
+  mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+  if (files.app) writeFileSync(APP_SETTINGS_PATH, JSON.stringify(files.app));
+  if (files.overrides)
+    writeFileSync(
+      OVERRIDES,
+      JSON.stringify({ v: 1, overrides: files.overrides }),
+    );
+  if (files.google) writeFileSync(GOOGLE, JSON.stringify(files.google));
+}
+
+/** PA restarts, announcements and session-tool notices, from now on. */
+function observe() {
+  const rotations = vi
+    .spyOn(permanentAssistant, "rotatePermanentAssistantSession")
+    .mockResolvedValue();
+  const heard: string[][] = [];
+  const stopHeard = onSettingsChanged((change) =>
+    heard.push([...change.sections]),
+  );
+  let tools = 0;
+  const stopTools = subscribeIntegrationToolChanges(() => tools++);
+  open.push({
+    close: () => {
+      rotations.mockRestore();
+      stopHeard();
+      stopTools();
+    },
+  });
+  return {
+    rotations,
+    heard,
+    tools: () => tools,
+    announced: (section: string) =>
+      heard.filter((sections) => sections.includes(section)).length,
+    reset() {
+      rotations.mockClear();
+      heard.length = 0;
+      tools = 0;
+    },
+  };
+}
+
+/** A linked box caught up with an edge holding `entries`. */
+async function liveBox(
+  entries: [string, unknown][],
+  options: Parameters<typeof stubEdge>[0] = {},
+) {
+  const edge = await stubEdge(options);
+  if (entries.length > 0) await edge.write(entries);
+  const lines: string[] = [];
+  const link = linkTo(edge.socketPath, lines);
+  assert.equal(await link.ready, true);
+  await until(() => existsSync(CACHE), "the caught-up copy");
+  return { edge, lines, link };
+}
+
+/** Waits for every queued task (an active no-op announce). */
+const drain = (): Promise<void> => announceSettingsWritten([]);
+
+/** Lets socket I/O and queued work run for a while. */
+async function settle(): Promise<void> {
+  for (let turn = 0; turn < 50; turn++)
+    await new Promise((resolve) => setImmediate(resolve));
+}
+
+/**
+ * Holds the queue on a deferred effect of an active announcement (the
+ * package proxy reconcile of `github`). Answers the release.
+ */
+function holdQueue(): Promise<() => Promise<void>> {
+  let open_!: () => void;
+  const gate = new Promise<void>((resolve) => (open_ = resolve));
+  const effect = vi
+    .spyOn(packageProxy, "reconcilePackageProxy")
+    .mockImplementation(() => gate.then(() => ({}) as never));
+  open.push({ close: () => effect.mockRestore() });
+  // Enqueued synchronously: a caller inside a notification holds the queue
+  // ahead of the reconcile that notification asks for.
+  const held = announceSettingsWritten(["github"]);
+  return until(() => effect.mock.calls.length === 1, "the held effect").then(
+    () => async () => {
+      open_();
+      await held;
+    },
+  );
+}
+
+/**
+ * The edge accepts writes without pushing them; `echo()` pushes them later,
+ * at the revisions it answered.
+ */
+function withholdEchoes(edge: Edge) {
+  const pending: [string, unknown][][] = [];
+  edge.state.hook = (call) => {
+    if (call.method !== CLIENT_METHODS.settingsWrite) return undefined;
+    const events = call.json.events as { id: string; value: unknown }[];
+    pending.push(events.map(({ id, value }) => [id, value]));
+    const revision = edge.profile.revision + pending.length;
+    return Promise.resolve(
+      encodeClientMessage({
+        revisions: events.map(({ id }) => ({ id, revision })),
+      }),
+    );
+  };
+  return {
+    async echo() {
+      edge.state.hook = undefined;
+      for (const batch of pending.splice(0)) await edge.write(batch);
+    },
+  };
+}
+
+/** Advances faked time until `promise` settles (the 5 s echo wait). */
+async function settleWithTime<T>(promise: Promise<T>): Promise<T> {
+  let done = false;
+  void promise.then(
+    () => (done = true),
+    () => (done = true),
+  );
+  for (let step = 0; step < 20 && !done; step++) {
+    await settle();
+    await vi.advanceTimersByTimeAsync(1_000);
+  }
+  return promise;
+}
+
+const model = () => getSettings().permanentAssistant.modelId;
+const modelWrite = (modelId: string) =>
+  saveSettings(
+    settingsPatchForWrites([
+      { path: "permanentAssistant.modelId", value: modelId },
+    ]),
+  );
+const isOffline = (err: Error) => err.message === SHARED_SETTING_OFFLINE_TEXT;
+/** An override and a box leaf, in one save. */
+const localWrite = () =>
+  saveSettings(
+    settingsPatchForWrites([
+      { path: "appearance.turnStatsRow", value: false },
+      { path: "browserTools.headed", value: true },
+    ]),
+  );
+const assertLocalWrite = (): void => {
+  assert.deepEqual(JSON.parse(readFileSync(OVERRIDES, "utf8")), {
+    v: 1,
+    overrides: { "appearance.turnStatsRow": false },
+  });
+  assert.equal(
+    JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8")).browserTools.headed,
+    true,
+  );
+};
+const appSections = () => {
+  const { permanentAssistant, appearance, memory } = getSettings();
+  return { permanentAssistant, appearance, memory };
+};
+
+// AC7: offline refusal on the live link.
+
+test("AC7 live: in the boot window a shared write is S8 with no request, while an override and a box leaf write", async () => {
+  liveFiles({ overrides: { "appearance.turnStatsRow": true } });
+  writeCache([
+    { id: "@profile", revision: 1, value: INITIALIZED },
+    { id: "permanentAssistant.name", revision: 1, value: "Gateway name" },
+  ]);
+  observe();
+  let publish!: () => void;
+  const edge = await stubEdge({
+    accountsHeld: new Promise<void>((resolve) => (publish = resolve)),
+  });
+  const lines: string[] = [];
+  linkTo(edge.socketPath, lines);
+  assert.equal(resolution.settingsResolutionActive(), true);
+  assert.equal(getSettings().permanentAssistant.name, "Gateway name");
+  await assert.rejects(nameWrite(MARKER), isOffline);
+  await localWrite();
+  assertLocalWrite();
+  assert.equal(edge.state.settingsCalls.length, 0);
+  publish();
+  noMarker(lines);
+});
+
+test("AC7 live: disconnected, a shared write is S8 with no request, while an override and a box leaf write", async () => {
+  liveFiles({ overrides: { "appearance.turnStatsRow": true } });
+  const { edge, lines } = await activeBox();
+  await edge.close();
+  await until(
+    () => lines.some((line) => line.startsWith("connection ended")),
+    "the box to see the end",
+  );
+  const calls = edge.state.settingsCalls.length;
+  assert.equal(resolution.settingsResolutionActive(), true);
+  await assert.rejects(nameWrite(MARKER), isOffline);
+  await localWrite();
+  assertLocalWrite();
+  assert.equal(edge.state.settingsCalls.length, calls);
+  noMarker(lines);
+});
+
+test("AC7 live: during a catch-up a shared write is S8 with no request, while an override and a box leaf write", async () => {
+  liveFiles({ overrides: { "appearance.turnStatsRow": true } });
+  let heldDigest = false;
+  const { edge, lines } = await activeBox((call) =>
+    call.method === CLIENT_METHODS.settingsSubscribe &&
+    call.json.digest === true
+      ? new Promise<Payload>(() => (heldDigest = true))
+      : undefined,
+  );
+  edge.state.connections[0]!.end("dropped");
+  await until(() => heldDigest, "the redial's held digest");
+  assert.equal(resolution.settingsResolutionActive(), true);
+  await assert.rejects(nameWrite(MARKER), isOffline);
+  await localWrite();
+  assertLocalWrite();
+  assert.equal(writeCalls(edge).length, 0);
+  noMarker(lines);
+});
+
+test("AC7 live: the state is checked again at the moment of sending", async () => {
+  liveFiles();
+  const { edge, lines } = await activeBox();
+  const send = resolution.writeGatewaySettings;
+  const planned = vi
+    .spyOn(resolution, "writeGatewaySettings")
+    .mockImplementation(async (upserts) => {
+      // Planned while current; the edge goes away before the send.
+      await edge.close();
+      await until(
+        () => lines.some((line) => line.startsWith("connection ended")),
+        "the box to see the end",
+      );
+      return send(upserts);
+    });
+  open.push({ close: () => planned.mockRestore() });
+  await assert.rejects(nameWrite(MARKER), isOffline);
+  assert.equal(planned.mock.calls.length, 1);
+  assert.equal(writeCalls(edge).length, 0);
+  noMarker(lines);
+});
+
+// AC10: effects, on the live mirror.
+
+test("AC10 (i) live: an own google.enabled write echoed during the save notifies session tools and announces google once", async () => {
+  liveFiles({ google: { enabled: false } });
+  const googleBytes = readFileSync(GOOGLE);
+  const seen = observe();
+  const { edge, lines } = await liveBox([
+    ["@profile", INITIALIZED],
+    ["google.enabled", false],
+  ]);
+  await drain();
+  seen.reset();
+  const saved = await saveSettings(
+    settingsPatchForWrites([{ path: "google.enabled", value: true }]),
+  );
+  assert.equal(saved.google.enabled, true, "the echo landed in the save");
+  await drain();
+  assert.equal(seen.tools(), 1);
+  assert.equal(seen.announced("google"), 1);
+  assert.deepEqual(
+    writeCalls(edge).map((call) => call.json),
+    [{ events: [{ kind: "upsert", id: "google.enabled", value: true }] }],
+  );
+  assert.deepEqual(readFileSync(GOOGLE), googleBytes);
+  noMarker(lines);
+});
+
+test("AC10 (ii) live: an own google.enabled write echoed after the 5 s bound runs its effects once, from the later push", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  open.push({ close: () => vi.useRealTimers() });
+  liveFiles({ google: { enabled: false } });
+  const googleBytes = readFileSync(GOOGLE);
+  const seen = observe();
+  const { edge } = await liveBox([
+    ["@profile", INITIALIZED],
+    ["google.enabled", false],
+  ]);
+  await drain();
+  seen.reset();
+  const late = withholdEchoes(edge);
+  const saved = await settleWithTime(
+    saveSettings(
+      settingsPatchForWrites([{ path: "google.enabled", value: true }]),
+    ),
+  );
+  assert.equal(saved.google.enabled, false, "returned without the echo");
+  await drain();
+  assert.equal(seen.tools(), 0);
+  assert.equal(seen.announced("google"), 0);
+  await late.echo();
+  assert.equal(getSettings().google.enabled, true);
+  await drain();
+  assert.equal(seen.tools(), 1);
+  assert.equal(seen.announced("google"), 1);
+  assert.equal(writeCalls(edge).length, 1);
+  assert.deepEqual(readFileSync(GOOGLE), googleBytes);
+});
+
+test("AC10 (iii) live: an own slot write echoed during the save restarts the PA once", async () => {
+  liveFiles();
+  const seen = observe();
+  await liveBox([
+    ["@profile", INITIALIZED],
+    ["permanentAssistant.modelId", "model-a"],
+  ]);
+  await drain();
+  seen.reset();
+  assert.equal(
+    (await modelWrite("model-b")).permanentAssistant.modelId,
+    "model-b",
+  );
+  await drain();
+  assert.equal(seen.rotations.mock.calls.length, 1);
+  assert.equal(seen.announced("permanentAssistant"), 1);
+});
+
+test("AC10 (v-b) live: a late own PA echo, already read before its reconcile starts, restarts the PA once in total", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  open.push({ close: () => vi.useRealTimers() });
+  liveFiles();
+  const seen = observe();
+  const { edge } = await liveBox([
+    ["@profile", INITIALIZED],
+    ["permanentAssistant.modelId", "model-a"],
+  ]);
+  await drain();
+  seen.reset();
+  const late = withholdEchoes(edge);
+  const saved = await settleWithTime(modelWrite("model-b"));
+  assert.equal(saved.permanentAssistant.modelId, "model-a");
+  assert.equal(seen.rotations.mock.calls.length, 0);
+  const release = await holdQueue();
+  await late.echo();
+  // The reconcile has not started, yet reads already resolve the echo.
+  assert.equal(model(), "model-b");
+  assert.equal(seen.rotations.mock.calls.length, 0);
+  assert.equal(seen.announced("permanentAssistant"), 0);
+  await release();
+  await drain();
+  assert.equal(seen.rotations.mock.calls.length, 1);
+  assert.equal(seen.announced("permanentAssistant"), 1);
+});
+
+test("AC10 (iv) live: a second push while the first's restart is held runs once after it", async () => {
+  liveFiles();
+  const seen = observe();
+  const { edge } = await liveBox([
+    ["@profile", INITIALIZED],
+    ["permanentAssistant.modelId", "model-a"],
+  ]);
+  await drain();
+  seen.reset();
+  let restarted!: () => void;
+  seen.rotations.mockImplementationOnce(
+    () => new Promise<void>((resolve) => (restarted = resolve)),
+  );
+  await edge.write([["permanentAssistant.modelId", "model-b"]]);
+  await until(() => seen.rotations.mock.calls.length === 1, "the restart");
+  await edge.write([["permanentAssistant.thinkingLevel", "high"]]);
+  assert.equal(getSettings().permanentAssistant.thinkingLevel, "high");
+  assert.equal(seen.rotations.mock.calls.length, 1);
+  restarted();
+  await drain();
+  assert.equal(seen.rotations.mock.calls.length, 2, "one restart per change");
+  assert.equal(seen.announced("permanentAssistant"), 2);
+});
+
+test("AC10 (v) live: a foreign PA push, already read before its reconcile starts, restarts the PA once", async () => {
+  liveFiles();
+  const seen = observe();
+  const { edge } = await liveBox([
+    ["@profile", INITIALIZED],
+    ["permanentAssistant.modelId", "model-a"],
+  ]);
+  await drain();
+  seen.reset();
+  const release = await holdQueue();
+  await edge.write([["permanentAssistant.modelId", "model-b"]]);
+  assert.equal(model(), "model-b");
+  assert.equal(seen.rotations.mock.calls.length, 0);
+  assert.equal(seen.announced("permanentAssistant"), 0);
+  await release();
+  await drain();
+  assert.equal(seen.rotations.mock.calls.length, 1);
+  assert.equal(seen.announced("permanentAssistant"), 1);
+});
+
+test("AC10 (v-c) / AC11 (c) live: @profile arriving while connected activates, is read before its reconcile starts, and announces exactly what changed with one restart", async () => {
+  liveFiles({
+    app: {
+      permanentAssistant: { modelId: "model-a" },
+      memory: { loadingEnabled: false },
+    },
+  });
+  const seen = observe();
+  // Subscribed ahead of resolution's own listener, so the notification that
+  // activates resolution holds the queue before it asks for the reconcile.
+  let held: Promise<() => Promise<void>> | undefined;
+  const install = sync.installGatewaySettings;
+  const spy = vi
+    .spyOn(sync, "installGatewaySettings")
+    .mockImplementation((port) => {
+      port.subscribe(() => {
+        if (!held && resolution.settingsResolutionActive()) held = holdQueue();
+      });
+      return install(port);
+    });
+  open.push({ close: () => spy.mockRestore() });
+  const { edge } = await liveBox([
+    ["permanentAssistant.modelId", "model-b"],
+    ["memory.loadingEnabled", false],
+  ]);
+  assert.equal(resolution.settingsResolutionActive(), false);
+  assert.equal(model(), "model-a");
+  seen.reset();
+  await edge.write([["@profile", INITIALIZED]]);
+  assert.ok(held, "held in the activating notification");
+  const release = await held;
+  assert.equal(model(), "model-b");
+  assert.equal(seen.rotations.mock.calls.length, 0);
+  assert.equal(seen.announced("permanentAssistant"), 0);
+  await release();
+  await drain();
+  assert.equal(seen.rotations.mock.calls.length, 1);
+  assert.deepEqual(
+    seen.heard.filter((sections) => !sections.includes("github")),
+    [["permanentAssistant"]],
+  );
+});
+
+test("AC10 (v-d) live: a reconnect to 1.18 reads local A before its reconcile starts and restarts the PA once", async () => {
+  liveFiles({ app: { permanentAssistant: { modelId: "model-a" } } });
+  const seen = observe();
+  const { edge, lines } = await liveBox([
+    ["@profile", INITIALIZED],
+    ["permanentAssistant.modelId", "model-b"],
+  ]);
+  await drain();
+  assert.equal(model(), "model-b");
+  seen.reset();
+  const release = await holdQueue();
+  edge.state.version = "gateway-client/1.18";
+  edge.state.connections[0]!.end("rolled back");
+  await until(() => lines.includes(UNSUPPORTED), "the downgrade");
+  assert.equal(model(), "model-a", "local A before the reconcile starts");
+  assert.equal(seen.rotations.mock.calls.length, 0);
+  assert.equal(seen.announced("permanentAssistant"), 0);
+  await release();
+  await until(() => seen.rotations.mock.calls.length === 1, "the restart");
+  await settle();
+  assert.equal(seen.rotations.mock.calls.length, 1);
+  assert.equal(seen.announced("permanentAssistant"), 1);
+});
+
+test("AC10 (vi) live: a disconnect and digest catch-up run no effect", async () => {
+  liveFiles();
+  const seen = observe();
+  const { edge } = await liveBox([
+    ["@profile", INITIALIZED],
+    ["permanentAssistant.modelId", "model-a"],
+  ]);
+  await drain();
+  seen.reset();
+  edge.state.connections[0]!.end("dropped");
+  await until(() => edge.state.settingsCalls.length === 2, "the digest");
+  await settle();
+  await drain();
+  assert.deepEqual(edge.state.settingsCalls[1]!.json, { digest: true });
+  // Settings effects always announce, so none ran. (The reconnect's own
+  // gateway tool list notifies session tools apart from settings.)
+  assert.equal(seen.rotations.mock.calls.length, 0);
+  assert.deepEqual(seen.heard, []);
+});
+
+test("AC10 (vii) live: booting on a warm cache unlike app.json runs no effect", async () => {
+  liveFiles({ app: { permanentAssistant: { modelId: "model-a" } } });
+  const seen = observe();
+  const edge = await stubEdge();
+  await edge.write([
+    ["@profile", INITIALIZED],
+    ["permanentAssistant.modelId", "model-b"],
+  ]);
+  writeCache([
+    { id: "@profile", revision: 1, value: INITIALIZED },
+    { id: "permanentAssistant.modelId", revision: 1, value: "model-b" },
+  ]);
+  const lines: string[] = [];
+  const link = linkTo(edge.socketPath, lines);
+  assert.equal(model(), "model-b", "resolved from the cache at boot");
+  assert.equal(await link.ready, true);
+  await until(() => edge.state.settingsCalls.length === 1, "the digest");
+  await settle();
+  await drain();
+  assert.equal(seen.rotations.mock.calls.length, 0);
+  assert.deepEqual(seen.heard, []);
+});
+
+// AC11: activation switches on PR1's warm-cache fixtures.
+
+const GATEWAY_PROFILE: [string, unknown][] = [
+  ["@profile", INITIALIZED],
+  ["permanentAssistant.modelId", "gateway-model"],
+  ["appearance.turnStatsRow", false],
+  // Equal to app.json's: its section is not announced.
+  ["memory.loadingEnabled", false],
+];
+const LOCAL_APP = {
+  permanentAssistant: { modelId: "local-model" },
+  memory: { loadingEnabled: false },
+};
+
+/** After a switch to local mode: today's reads and writes, no settings call. */
+async function assertLocalMode(
+  edge: Edge,
+  local: ReturnType<typeof appSections>,
+  cache: { bytes: Buffer; mtime: number },
+): Promise<void> {
+  const calls = edge.state.settingsCalls.length;
+  assert.deepEqual(appSections(), local, "reads equal local mode's");
+  assert.equal(resolution.settingsResolutionActive(), false);
+  await saveSettings({
+    appearance: { ...getSettings().appearance, turnStatsRow: false },
+  });
+  await settingsUpdate.execute(
+    { changes: [{ path: "permanentAssistant.name", value: "Local name" }] },
+    {} as never,
+  );
+  const disk = JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8"));
+  assert.equal(disk.appearance.turnStatsRow, false);
+  assert.equal(disk.permanentAssistant.name, "Local name");
+  assert.equal(disk.permanentAssistant.modelId, "local-model");
+  await settle();
+  assert.equal(edge.state.settingsCalls.length, calls, "no settings call");
+  assert.deepEqual(readFileSync(CACHE), cache.bytes);
+  assert.equal(statSync(CACHE).mtimeMs, cache.mtime);
+}
+
+test("AC11 (a) live: a 1.19 -> 1.18 reconnect announces exactly the changed sections, restarts the PA once, then reads and writes app.json as local mode", async () => {
+  liveFiles({ app: LOCAL_APP });
+  const local = appSections();
+  const seen = observe();
+  const { edge, lines } = await liveBox(GATEWAY_PROFILE);
+  await drain();
+  assert.equal(model(), "gateway-model");
+  assert.equal(getSettings().appearance.turnStatsRow, false);
+  const cache = {
+    bytes: readFileSync(CACHE),
+    mtime: statSync(CACHE).mtimeMs,
+  };
+  seen.reset();
+  edge.state.version = "gateway-client/1.18";
+  edge.state.connections[0]!.end("rolled back");
+  await until(() => lines.includes(UNSUPPORTED), "the downgrade");
+  await until(() => seen.rotations.mock.calls.length === 1, "the restart");
+  await settle();
+  assert.equal(seen.rotations.mock.calls.length, 1);
+  assert.deepEqual(
+    seen.heard.map((sections) => [...sections].sort()),
+    [["appearance", "permanentAssistant"]],
+  );
+  await assertLocalMode(edge, local, cache);
+});
+
+test("AC11 (b) live: booting on a warm cache against 1.18 refuses shared writes before publication, then announces exactly the changed sections, restarts the PA once, and acts as local mode", async () => {
+  liveFiles({ app: LOCAL_APP });
+  const local = appSections();
+  writeCache(
+    GATEWAY_PROFILE.map(([id, value]) => ({ id, revision: 1, value })),
+  );
+  const cache = {
+    bytes: readFileSync(CACHE),
+    mtime: statSync(CACHE).mtimeMs,
+  };
+  const seen = observe();
+  let publish!: () => void;
+  const edge = await stubEdge({
+    accountsHeld: new Promise<void>((resolve) => (publish = resolve)),
+  });
+  edge.state.version = "gateway-client/1.18";
+  const lines: string[] = [];
+  linkTo(edge.socketPath, lines);
+  // The boot window: the cache resolves, nothing runs, shared writes wait.
+  assert.equal(model(), "gateway-model");
+  await assert.rejects(nameWrite(MARKER), isOffline);
+  await settle();
+  assert.equal(seen.rotations.mock.calls.length, 0);
+  assert.deepEqual(seen.heard, []);
+  publish();
+  await until(() => lines.includes(UNSUPPORTED), "the publication");
+  await until(() => seen.rotations.mock.calls.length === 1, "the restart");
+  await settle();
+  assert.equal(seen.rotations.mock.calls.length, 1);
+  assert.deepEqual(
+    seen.heard.map((sections) => [...sections].sort()),
+    [["appearance", "permanentAssistant"]],
+  );
+  assert.equal(edge.state.settingsCalls.length, 0);
+  await assertLocalMode(edge, local, cache);
+  noMarker(lines);
+});
+
+// AC18: a published user switch.
+
+for (const [name, initialized, expected] of [
+  ["holds @profile", true, "New user name"],
+  ["holds none", false, "Local name"],
+] as const)
+  test(`AC18 live: after a user switch the previous user's copy is ignored until the new user's snapshot commits, then it resolves iff that profile ${name}`, async () => {
+    liveFiles({ app: { permanentAssistant: { name: "Local name" } } });
+    writeCache(
+      [
+        { id: "@profile", revision: 1, value: INITIALIZED },
+        { id: "permanentAssistant.name", revision: 1, value: "Old user name" },
+      ],
+      NS_A,
+      "u-old",
+    );
+    observe();
+    let answerSnapshot: (() => void) | undefined;
+    const edge: Edge = await stubEdge({
+      hook: (call) =>
+        call.method === CLIENT_METHODS.settingsSubscribe
+          ? new Promise<Payload>(
+              (resolve) => (answerSnapshot = () => resolve(edge.answer(call))),
+            )
+          : undefined,
+    });
+    await edge.write([
+      ...(initialized ? [["@profile", INITIALIZED] as [string, unknown]] : []),
+      ["permanentAssistant.name", "New user name"],
+    ]);
+    const lines: string[] = [];
+    const link = linkTo(edge.socketPath, lines);
+    // Before any publication the cached user stands (the boot window).
+    assert.equal(getSettings().permanentAssistant.name, "Old user name");
+    assert.equal(await link.ready, true);
+    await until(() => answerSnapshot !== undefined, "the snapshot request");
+    assert.equal(resolution.settingsResolutionActive(), false);
+    assert.equal(getSettings().permanentAssistant.name, "Local name");
+    answerSnapshot!();
+    await until(() => cacheJson().userId === USER, "the new user's copy");
+    assert.equal(resolution.settingsResolutionActive(), initialized);
+    assert.equal(getSettings().permanentAssistant.name, expected);
+  });
+
+// AC4: caches of resolved values.
+
+test("AC4 live: the user profile and Knowledge Base caches follow install, a push and uninstall", async () => {
+  liveFiles({
+    app: {
+      profile: { displayName: "Local person" },
+      knowledgeBase: { enabled: true },
+    },
+  });
+  observe();
+  assert.equal(userDisplayName(), "Local person");
+  assert.equal(knowledgeBaseEnabled(), true);
+  const { edge, link } = await liveBox([
+    ["@profile", INITIALIZED],
+    ["profile.displayName", "Gateway person"],
+  ]);
+  assert.equal(userDisplayName(), "Gateway person");
+  await edge.write([
+    ["profile.displayName", "Pushed person"],
+    ["knowledgeBase.enabled", false],
+  ]);
+  assert.equal(userDisplayName(), "Pushed person");
+  assert.equal(knowledgeBaseEnabled(), false);
+  await link.close();
+  assert.equal(userDisplayName(), "Local person");
+  assert.equal(knowledgeBaseEnabled(), true);
 });

@@ -252,6 +252,10 @@ server that was down for an evening. **0 turns auto-redeem off**: the sweep then
 reads and redeems nothing, and the Usage page drops the `auto-redeems …` /
 `auto-redeem due` hints and says a credit lapses at expiry.
 
+In gateway client mode the lead is a shared setting, so every box of the user
+with a lead above 0 runs the sweep; `settings.md` "Gateway client mode: shared
+settings" says how to confine it to one box.
+
 This is the one usage job that runs with NO client attached, and it must: the
 no-headless rule exists for the Claude subprocess, while a 04:00 expiry is
 exactly what a client-driven refresh never sees. Its cost is bounded:
