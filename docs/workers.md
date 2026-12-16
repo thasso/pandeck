@@ -4292,7 +4292,8 @@ six write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page`,
   the reads' text. The log is the `google view` line, then the call's line.
 
 - **`/mcp`** on the model port, reached by a harness through the box's relay at
-  `http://127.0.0.1:<relay port>/mcp`: stateless Streamable HTTP with JSON
+  `http://127.0.0.1:<relay port>/mcp` (per-harness setup:
+  [gateway-mcp.md](gateway-mcp.md)): stateless Streamable HTTP with JSON
   responses, one fresh SDK server and transport per POST. The gate needs the
   client's certificate (as every model-port request), no `Origin` header (403),
   and `Authorization: Bearer <MCP token>` of that same client (401 otherwise).
