@@ -216,7 +216,10 @@ export function arrangeAttention(
   hold?: AttentionHold,
 ): AttentionArrangement {
   const order = (items: SessionInboxItem[]): SessionInboxItem[] => {
-    if (filters.sort === "manual") return items;
+    // Inbox order, the order a Manual drop is planned in. Attention bands pool
+    // both inbox blocks, so a held card from Needs you is sorted in, not
+    // appended; elsewhere the band is already in this order.
+    if (filters.sort === "manual") return items.sort(compareInboxItems);
     if (hold)
       return items
         .map((item, index) => ({ item, index }))

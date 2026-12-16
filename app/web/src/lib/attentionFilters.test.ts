@@ -331,19 +331,27 @@ describe("Attention filters and grouping", () => {
         [],
       ),
     );
-    const inbox = buildSessionInbox([
-      { ...before[0]!, isStreaming: false, attention: "approval" },
+    const moved = [
+      { ...before[0]!, isStreaming: false, attention: "approval" as const },
       before[1]!,
-    ]);
+    ];
+    const inbox = buildSessionInbox(moved);
     expect(inbox.needsYou.map(inboxItemId)).toEqual(["run-a"]);
-    const shown = arrangeAttention(
-      inbox.needsYou,
-      inbox.active,
-      filters,
-      () => null,
-      [],
-      hold,
-    );
+    const show = (rows: SessionListItem[]) => {
+      const live = buildSessionInbox(rows);
+      return arrangeAttention(
+        live.needsYou,
+        live.active,
+        filters,
+        () => null,
+        [],
+        hold,
+      );
+    };
+    const shown = show(moved);
+    expect(
+      shown.active.map((group) => [group.key, group.items.map(inboxItemId)]),
+    ).toEqual([["tier-working", ["run-b", "run-a"]]]);
     const displayed = new Map(
       [...shown.needsYou, ...shown.active].flatMap((group) =>
         group.items.map((item) => [inboxItemId(item), group.key] as const),
@@ -357,6 +365,17 @@ describe("Attention filters and grouping", () => {
       displayed,
     );
     expect(band.map(inboxItemId)).toEqual(["run-b", "run-a"]);
-    expect(planInboxDrop(band, "run-a", "run-b")).toBeDefined();
+    const positions = planInboxDrop(band, "run-a", "run-b");
+    expect(positions).toBeDefined();
+    const placed = moved.map((row) => {
+      const entry = positions!.find(
+        (position) => position.kind === "session" && position.id === row.id,
+      );
+      return entry ? { ...row, inboxPosition: entry.position } : row;
+    });
+    expect(show(placed).active[0]!.items.map(inboxItemId)).toEqual([
+      "run-a",
+      "run-b",
+    ]);
   });
 });
