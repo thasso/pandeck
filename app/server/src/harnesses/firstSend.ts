@@ -301,16 +301,26 @@ function claudeOwnershipRefusal(id: string): FirstSendRefusal | undefined {
     : undefined;
 }
 
-async function applyDefinitionWindow(
+/**
+ * The window a first send starts with, over the model's default that
+ * creation stored: the one the user picked on the new-session page (checked
+ * like an inspector change; `null` is the provider default), else the agent
+ * definition's.
+ */
+async function applyFirstSendWindow(
   live: LiveSession,
-  tokens: number | undefined,
+  picked: number | null | undefined,
+  definition: number | undefined,
 ): Promise<FirstSendRefusal | undefined> {
-  if (tokens === undefined) return undefined;
+  if (picked === undefined && definition === undefined) return undefined;
   const { setSessionCompactionWindow } =
     await import("../sessionCompactionWindow.ts");
-  const result = await setSessionCompactionWindow(live.sessionId, tokens, {
-    spawn: "definition",
-  });
+  const result =
+    picked !== undefined
+      ? await setSessionCompactionWindow(live.sessionId, picked, "user")
+      : await setSessionCompactionWindow(live.sessionId, definition!, {
+          spawn: "definition",
+        });
   return result.ok
     ? undefined
     : {
@@ -363,8 +373,9 @@ const engines: Record<Harness, FirstSendEngine> = {
           requiresEnterprise: req.requiresEnterprise,
           promptEvidence: evidence,
         });
-        const windowRefusal = await applyDefinitionWindow(
+        const windowRefusal = await applyFirstSendWindow(
           live,
+          req.compactionWindow,
           frozen.compactionWindow,
         );
         if (windowRefusal) return { refusal: windowRefusal };
@@ -446,8 +457,9 @@ const engines: Record<Harness, FirstSendEngine> = {
             return { refusal: { message: err.message, onSession: true } };
           throw err;
         }
-        const windowRefusal = await applyDefinitionWindow(
+        const windowRefusal = await applyFirstSendWindow(
           live,
+          req.compactionWindow,
           frozen.compactionWindow,
         );
         if (windowRefusal) return { refusal: windowRefusal };

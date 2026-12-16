@@ -4,7 +4,8 @@ A session can store a **compaction window**: the context size, in tokens, at
 which its harness compacts the conversation. With no value the provider's own
 default applies, which is the behaviour sessions had before the window existed.
 It exists because Claude sessions on 1M-window models otherwise compact only
-near 1M, and every tool call re-reads the whole context (Task-946).
+near 1M, and every tool call re-reads the whole context (Task-946). Each model
+can carry a default in Settings that new sessions copy (Model defaults, below).
 
 This document owns the contract. Task-969 adds an agent lowering its own window;
 Task-970 adds spawn rows and the `AGENT.md` default.
@@ -29,6 +30,33 @@ Task-970 adds spawn rows and the `AGENT.md` default.
 - After a change, the live session broadcasts its state, and every connection
   showing the session DETACHED resends its state (`hub.sessionStateChanged`).
   All three state producers (Claude, pi, `ViewSession`) read the row fresh.
+
+## Model defaults
+
+`AppSettings.models.compactionWindows` maps a model key (`provider:modelId`) to
+the window a NEW session on that model starts with. It is a shared setting
+(`models.compactionWindows`, a `json` registry entry), edited per row on
+Settings → Models with the inspector's editor over the model's range
+(`modelCompactionWindowRange`: its context window and, for `reserve`, pi's
+default reserve). Clearing a row removes its key; an unlisted model starts on
+the provider default. A settings patch replaces `order`, `hidden` and
+`compactionWindows` each whole, and keeps a part it does not name.
+
+The default is COPIED, never consulted later:
+
+- `createSession` stores it for every brand-new session, through the setter with
+  actor `{ spawn: "model" }`, keyed by the model the new session resolved
+  (`LiveSession.modelSelection`). It is clamped into the actual range like a
+  definition default, with a note when clamped. A failure only logs and never
+  fails the creation.
+- A Claude id that reopens an existing session gets nothing, and a fork copies
+  its parent instead (it never goes through `createSession`).
+- Every later source overwrites it: a new-session pick, an `AGENT.md` default, a
+  spawn row, a Schedule's definition window. A spawn card's estimate shows only
+  a row or definition value, so a spawned session with neither shows its model
+  default only once created.
+- A settings change never touches an existing session, and a model switch keeps
+  the stored value (clamped for the new model, as below).
 
 ## Ranges
 
@@ -106,7 +134,10 @@ range:
   no opener. A later start pass or restart has nothing to dispatch for it. First
   sends from the agent picker apply the creation-time definition default through
   the same setter, without an estimate or ceiling, before sending the first
-  prompt. Resume never reapplies defaults.
+  prompt. A window picked on the new-session page
+  (`harnessSend.compactionWindow`, a token count or `null` for the provider
+  default) wins over both defaults and goes through the same setter as the
+  user's (`user` actor, the user's range). Resume never reapplies defaults.
 
 - **Fork**: the child copies the parent's stored value verbatim
   (`inheritCompactionWindow`) and its harness applies it. Failover keeps the
@@ -239,6 +270,14 @@ The session inspector's Compaction window section shows:
 The trigger opens a popover editor: a slider over the range, Apply to save the
 value it rests on, and Provider default to clear a set value. Each opening
 starts from the stored value; an unapplied drag is dropped.
+
+Before the first send, the new-session inspector shows the same section for the
+staged model (`NewSessionCompactionWindowSection`): the agent definition's
+default, else the model's default from Settings, else the provider default, with
+a "From" row naming which. A pick there is held in the client for the staged
+model only: another model shows its own default, Use default drops the pick, and
+the first send carries it. A retried first send keeps it only while the model is
+unchanged.
 
 It sets and clears the value through
 `setCompactionWindow { sessionId, tokens, requestId }`. An out-of-range value is

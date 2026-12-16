@@ -110,6 +110,11 @@ interface SessionContextSectionsProps {
    * host only when the session has Schedules.
    */
   schedulesSection?: ReactNode;
+  /**
+   * A draft's compaction window (`NewSessionCompactionWindowSection`), built
+   * by the host before the first send; a session's own state replaces it.
+   */
+  newSessionCompactionWindow?: ReactNode;
   /** The engine that runs the session, for its compaction-window capability. */
   harness?: Harness | undefined;
   compactionWindow?: SessionCompactionWindow | undefined;
@@ -160,6 +165,7 @@ export function SessionContextSections({
   agent,
   onOpenAgent,
   schedulesSection,
+  newSessionCompactionWindow,
   harness,
   compactionWindow,
   compactionWindowEdit,
@@ -201,7 +207,7 @@ export function SessionContextSections({
 
       {schedulesSection}
 
-      {harness && compactionWindow && (
+      {harness && compactionWindow ? (
         <CompactionWindowSection
           sessionId={sessionId}
           harness={harness}
@@ -209,6 +215,8 @@ export function SessionContextSections({
           edit={compactionWindowEdit}
           onSave={onSetCompactionWindow}
         />
+      ) : (
+        newSessionCompactionWindow
       )}
 
       {activeSkills !== undefined && (

@@ -9,8 +9,9 @@
  *   the live harness runs the checks and persists only once they pass; there
  *   is no clearing.
  * - `spawn` (creation): a row value an agent wrote must be at least the agent
- *   floor and at most the native trigger; a definition default is clamped into
- *   the range, or dropped with the reason when there is none.
+ *   floor and at most the native trigger; a definition default, or the
+ *   model's default from settings, is clamped into the range, or dropped with
+ *   the reason when there is none.
  *
  * Calls for one session run one at a time. Nothing here opens a harness:
  * a session with none gets the value when its next process starts.
@@ -36,7 +37,10 @@ import { hub } from "./hub.ts";
 export type CompactionWindowActor =
   | "user"
   | "agent"
-  | { spawn: "row" | "definition"; estimate?: CompactionWindowEstimate };
+  | {
+      spawn: "row" | "definition" | "model";
+      estimate?: CompactionWindowEstimate;
+    };
 
 export type SetCompactionWindowResult =
   | {

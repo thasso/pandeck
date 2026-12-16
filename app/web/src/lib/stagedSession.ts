@@ -134,10 +134,16 @@ export function reissuedFirstSend(
     thinkingLevel: _thinking,
     mode: _mode,
     agent: _agent,
+    compactionWindow: window,
     ...context
   } = held;
+  // A window picked for one model is no pick for another: a re-pick of the
+  // model since leaves the new one's default.
+  const sameModel =
+    draft.provider === held.modelProvider && draft.modelId === held.modelId;
   return {
     ...context,
+    ...(window !== undefined && sameModel ? { compactionWindow: window } : {}),
     id: draft.id ?? held.id,
     harness: draft.harness,
     agentType: draft.agentType,
@@ -157,6 +163,17 @@ export function reissuedFirstSend(
       ? { attachments: content.attachments }
       : {}),
   };
+}
+
+/** The compaction window the definition `name` starts its sessions with. */
+export function agentWindowDefault(
+  list: EntryLibraryList | undefined,
+  name: string,
+): number | undefined {
+  const runtime = agentRuntimeOf(list, name);
+  return runtime && runtime.problem === undefined
+    ? runtime.compactionWindow
+    : undefined;
 }
 
 /** A draft without its agent definition: the same runtime, a plain session. */

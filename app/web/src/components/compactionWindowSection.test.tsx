@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Harness, SessionCompactionWindow } from "@assistant/shared";
 import type { CompactionWindowEdit } from "../hooks/useAssistant.ts";
-import { CompactionWindowSection } from "./CompactionWindowSection.tsx";
+import {
+  CompactionWindowSection,
+  NewSessionCompactionWindowSection,
+} from "./CompactionWindowSection.tsx";
 
 /**
  * The inspector's compaction window: what is stored, when it applies, and an
@@ -189,4 +192,59 @@ it("still clears a saved window when the model offers no range", () => {
   expect(text()).toContain("This model's context window is unknown.");
   click("Use provider default");
   expect(saved).toEqual([null]);
+});
+
+describe("the new-session inspector", () => {
+  function renderDraft(
+    props: {
+      agentDefault?: number;
+      modelDefault?: number;
+      picked?: number | null;
+    },
+    picks: Array<number | null | undefined>,
+  ) {
+    act(() =>
+      root!.render(
+        <NewSessionCompactionWindowSection
+          draftId="draft"
+          model={{ provider: "claude-sdk", contextWindow: 1_000_000 }}
+          agentDefault={props.agentDefault}
+          modelDefault={props.modelDefault}
+          picked={props.picked}
+          onPick={(tokens) => picks.push(tokens)}
+        />,
+      ),
+    );
+  }
+
+  it("shows the model's default from Settings, then the agent's over it", () => {
+    renderDraft({ modelDefault: 400_000 }, []);
+    expect(text()).toContain("400,000 tokens");
+    expect(text()).toContain("This model's default in Settings");
+    renderDraft({ modelDefault: 400_000, agentDefault: 50_000 }, []);
+    // Clamped into the range, as creation will store it.
+    expect(text()).toContain("100,000 tokens");
+    expect(text()).toContain("The agent definition's default");
+    renderDraft({}, []);
+    expect(text()).toContain("Provider default");
+    expect(text()).toContain("No default is set for this model");
+  });
+
+  it("a pick is the slider's value or null; Use default drops it", () => {
+    const picks: Array<number | null | undefined> = [];
+    renderDraft({ modelDefault: 400_000 }, picks);
+    openEditor();
+    step("ArrowRight");
+    click("Apply");
+    expect(picks).toHaveLength(1);
+    expect(picks[0]).toBeGreaterThan(400_000);
+    openEditor();
+    click("Provider default");
+    expect(picks[1]).toBeNull();
+    renderDraft({ modelDefault: 400_000, picked: 200_000 }, picks);
+    expect(text()).toContain("Picked for this session");
+    click("Use default");
+    expect(picks[2]).toBeUndefined();
+    expect(picks).toHaveLength(3);
+  });
 });

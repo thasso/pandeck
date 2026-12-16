@@ -391,9 +391,11 @@ import { Button } from "@/components/ui/button";
 import { useDialogs } from "./components/common/dialogs.tsx";
 import { IconButton } from "./components/common/IconButton.tsx";
 import { SessionQuickSelect } from "./components/SessionQuickSelect.tsx";
+import { NewSessionCompactionWindowSection } from "./components/CompactionWindowSection.tsx";
 import {
   agentAcrossPersonaSwitch,
   agentDraft,
+  agentWindowDefault,
   type DraftRuntime,
   leftNewSessionPage,
   reissuedFirstSend,
@@ -2132,6 +2134,20 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
             id: stagedStart.modelId,
           } as ModelOption))
         : defaultNewSessionModel;
+  // The compaction window picked on the new-session page. It holds for the
+  // model it was picked on: another model starts from its own default.
+  const [newSessionWindowPick, setNewSessionWindowPick] = useState<
+    { key: string; tokens: number | null } | undefined
+  >();
+  const stagedModelKey = optimisticModel ? modelKey(optimisticModel) : null;
+  const newSessionWindow =
+    newSessionWindowPick?.key === stagedModelKey
+      ? newSessionWindowPick.tokens
+      : undefined;
+  const leftNewSession = stagedStart === null;
+  useEffect(() => {
+    if (leftNewSession) setNewSessionWindowPick(undefined);
+  }, [leftNewSession]);
   const optimisticSession: SessionState | null =
     stagedStart &&
     state.session?.sessionId !== stagedStart.id &&
@@ -5607,7 +5623,11 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                 : {}),
               ...(fileContext !== undefined ? { fileContext } : {}),
               ...(staged?.agent !== undefined ? { agent: staged.agent } : {}),
+              ...(newSessionWindow !== undefined
+                ? { compactionWindow: newSessionWindow }
+                : {}),
             };
+      setNewSessionWindowPick(undefined);
       const clientRequestId = actions.harnessSend(input);
       // Hold the send verbatim for the whole bootstrap: it is what the shell
       // renders the staged identity from, and if it fails there is no session
@@ -7556,6 +7576,35 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           toolExposure={displaySession?.toolExposure}
           agent={displaySession?.agent}
           schedulesSection={sessionSchedulesSection}
+          newSessionCompactionWindow={
+            !runtimeHasStarted && stagedStart && optimisticModel ? (
+              <NewSessionCompactionWindowSection
+                draftId={stagedStart.id}
+                model={optimisticModel}
+                agentDefault={
+                  stagedStart.agent !== undefined
+                    ? agentWindowDefault(
+                        dataOf(state.agentLibrary),
+                        stagedStart.agent,
+                      )
+                    : undefined
+                }
+                modelDefault={
+                  state.settings.models.compactionWindows[
+                    modelKey(optimisticModel)
+                  ]
+                }
+                picked={newSessionWindow}
+                onPick={(tokens) =>
+                  setNewSessionWindowPick(
+                    tokens === undefined
+                      ? undefined
+                      : { key: modelKey(optimisticModel), tokens },
+                  )
+                }
+              />
+            ) : undefined
+          }
           harness={displaySession?.harness}
           compactionWindow={displaySession?.compactionWindow}
           compactionWindowEdit={

@@ -10,6 +10,7 @@ import {
   type CompactionWindowCapability,
   type SpawnCompactionWindowRequest,
   type CompactionWindowEstimate,
+  type CompactionWindowRangeResult,
 } from "./compactionWindow.ts";
 import type { BackgroundWorkBackend } from "./protocol.ts";
 
@@ -75,6 +76,30 @@ export const HARNESSES: Readonly<Record<Harness, HarnessDescriptor>> = {
   },
 };
 
+/**
+ * A model's compaction-window range before any session runs it: its context
+ * window and, for the `reserve` mapping, the engine's default reserve. The
+ * Settings model default and the new-session page pick within it; a live
+ * session reconciles with its actual reserve.
+ */
+export function modelCompactionWindowRange(model: {
+  provider: string;
+  contextWindow?: number | undefined;
+}): CompactionWindowRangeResult {
+  const capability =
+    HARNESSES[harnessForModelProvider(model.provider)].compactionWindow;
+  if (!capability)
+    return { unavailable: "This harness has no compaction window." };
+  return compactionWindowRange(capability, {
+    ...(model.contextWindow !== undefined
+      ? { contextWindow: model.contextWindow }
+      : {}),
+    ...(capability.mapping === "reserve"
+      ? { underlyingReserve: capability.defaultReserve }
+      : {}),
+  });
+}
+
 /** Pre-creation estimate only. A live session reconciles with its actual reserve. */
 export function estimateSpawnCompactionWindow(
   model: { provider: string; contextWindow?: number },
@@ -84,14 +109,7 @@ export function estimateSpawnCompactionWindow(
     HARNESSES[harnessForModelProvider(model.provider)].compactionWindow;
   if (!capability) return { refused: "This harness has no compaction window." };
   const decision = spawnCompactionWindow(
-    compactionWindowRange(capability, {
-      ...(model.contextWindow !== undefined
-        ? { contextWindow: model.contextWindow }
-        : {}),
-      ...(capability.mapping === "reserve"
-        ? { underlyingReserve: capability.defaultReserve }
-        : {}),
-    }),
+    modelCompactionWindowRange(model),
     request,
   );
   if ("refused" in decision)

@@ -100,7 +100,8 @@ export function compactionWindowUserRefusal(
 /** A creation request, shared by the card preview and the server. */
 export interface SpawnCompactionWindowRequest {
   tokens: number;
-  source: "row" | "definition";
+  /** `model`: the model's default from settings, applied at creation. */
+  source: "row" | "definition" | "model";
   rowAbove: "refuse" | "clamp";
   ceiling?: number;
 }
@@ -115,6 +116,12 @@ export interface SpawnCompactionWindow extends CompactionWindowEstimate {
   source: "row" | "definition";
   estimated?: true;
 }
+
+const SOURCE_NAMES: Record<SpawnCompactionWindowRequest["source"], string> = {
+  row: "row's",
+  definition: "definition's",
+  model: "model default's",
+};
 
 /** Decide against either an estimated range or a session's actual range. */
 export function spawnCompactionWindow(
@@ -154,7 +161,7 @@ export function spawnCompactionWindow(
     tokens: value,
     ...(value !== tokens
       ? {
-          note: `The ${source === "row" ? "row's" : "definition's"} ${formatTokens(tokens)}-token window was clamped to ${formatTokens(value)} for this model.`,
+          note: `The ${SOURCE_NAMES[source]} ${formatTokens(tokens)}-token window was clamped to ${formatTokens(value)} for this model.`,
         }
       : {}),
   };

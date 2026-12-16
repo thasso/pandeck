@@ -4,6 +4,9 @@ import { Markdown } from "./Markdown.tsx";
 import {
   HARNESSES,
   compactionWindowUserRefusal,
+  effectiveCompactionWindow,
+  harnessForModelProvider,
+  modelCompactionWindowRange,
   type Harness,
   type SessionCompactionWindow,
 } from "@assistant/shared";
@@ -80,7 +83,7 @@ export function CompactionWindowSection({
       <PropertyList>
         <PropertyLabel>Window</PropertyLabel>
         {onSave && window.range ? (
-          <WindowEditor
+          <CompactionWindowEditor
             key={sessionId}
             range={window.range}
             tokens={window.tokens}
@@ -135,7 +138,7 @@ export function CompactionWindowSection({
           <>
             <PropertyLabel>Compacts</PropertyLabel>
             <PropertyText>
-              at about {compact(window.providerTrigger)} tokens
+              at about {compactTokens(window.providerTrigger)} tokens
             </PropertyText>
           </>
         ) : null}
@@ -155,25 +158,124 @@ export function CompactionWindowSection({
 }
 
 /**
- * The window as a property-list trigger that opens an editor: a slider over
- * the model's range to drag freely, Apply to save the value it rests on, and
- * Provider default to clear a set window.
+ * @component NewSessionCompactionWindowSection
+ * @purpose The new-session inspector's compaction window: what the session
+ * will start with before its first send — the user's pick, else the agent
+ * definition's default, else the model's default from Settings
+ * (`docs/compaction-window.md` "Model defaults").
+ * @useWhen Rendered for a staged draft whose model's harness has the
+ * capability; the first send carries a pick, never a default.
+ * @intent The defaults are shown as values so the user sees what a session
+ * gets without opening Settings; a pick lasts only for the staged model.
  */
-function WindowEditor({
+export function NewSessionCompactionWindowSection({
+  draftId,
+  model,
+  agentDefault,
+  modelDefault,
+  picked,
+  onPick,
+}: {
+  draftId: string;
+  model: { provider: string; contextWindow?: number | undefined };
+  agentDefault?: number | undefined;
+  modelDefault?: number | undefined;
+  /** The user's pick: tokens, `null` for the provider default, or none. */
+  picked: number | null | undefined;
+  onPick: (tokens: number | null | undefined) => void;
+}) {
+  const capability =
+    HARNESSES[harnessForModelProvider(model.provider)].compactionWindow;
+  const available = modelCompactionWindowRange(model);
+  const fallback = agentDefault ?? modelDefault;
+  const defaultTokens =
+    fallback !== undefined && "range" in available
+      ? effectiveCompactionWindow(available.range, fallback)
+      : fallback;
+  const tokens = picked === undefined ? defaultTokens : (picked ?? undefined);
+  const source =
+    picked !== undefined
+      ? "Picked for this session"
+      : agentDefault !== undefined
+        ? "The agent definition's default"
+        : modelDefault !== undefined
+          ? "This model's default in Settings"
+          : "No default is set for this model";
+  return (
+    <InspectorSection
+      id="compaction-window"
+      storageScope="new-session"
+      title="Compaction window"
+      icon={<Shrink size={13} />}
+      summary={
+        tokens !== undefined ? `${format(tokens)} tokens` : "Provider default"
+      }
+    >
+      <PropertyList>
+        <PropertyLabel>Window</PropertyLabel>
+        {"range" in available ? (
+          <CompactionWindowEditor
+            key={draftId}
+            range={available.range}
+            tokens={tokens}
+            onSave={(next) => onPick(next)}
+          />
+        ) : (
+          <PropertyText className="text-muted-foreground">
+            {available.unavailable}
+          </PropertyText>
+        )}
+        <PropertyLabel>From</PropertyLabel>
+        <div className="flex min-w-0 items-center gap-2">
+          <PropertyText>{source}</PropertyText>
+          {picked !== undefined ? (
+            <Button variant="ghost" size="xs" onClick={() => onPick(undefined)}>
+              Use default
+            </Button>
+          ) : null}
+        </div>
+      </PropertyList>
+      {capability?.mapping === "reserve" && capability.summaryCostNote ? (
+        <p className="mt-2 text-xs text-muted-foreground">
+          A lower window leaves pi a larger reserve, which also sizes its
+          compaction summaries: each compaction writes a longer summary and
+          costs more.
+        </p>
+      ) : null}
+    </InspectorSection>
+  );
+}
+
+/**
+ * The window as a trigger that opens an editor: a slider over the model's
+ * range to drag freely, Apply to save the value it rests on, and Provider
+ * default to clear a set window. The session inspector, the new-session
+ * inspector and each Settings model row share it.
+ */
+export function CompactionWindowEditor({
   range,
   tokens,
-  busy,
+  busy = false,
   onSave,
+  subject = "Compaction window",
+  className = PROPERTY_TRIGGER,
 }: {
   range: { min: number; max: number };
+  /** The value shown; `undefined` is the provider default. */
   tokens: number | undefined;
-  busy: boolean;
+  busy?: boolean;
+  /** A token count, or `null` for the provider default. */
   onSave: (tokens: number | null) => void;
+  /** What the trigger's accessible name says it sets. */
+  subject?: string;
+  className?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(tokens ?? range.max);
   const label =
-    tokens === undefined ? "Provider default" : `${compact(tokens)} tokens`;
+    tokens === undefined
+      ? "Provider default"
+      : `${compactTokens(tokens)} tokens`;
   const apply = (next: number | null) => {
     setOpen(false);
     if ((next ?? undefined) !== tokens) onSave(next);
@@ -191,9 +293,9 @@ function WindowEditor({
           <Button
             variant="ghost"
             size="sm"
-            aria-label={`Compaction window: ${label}`}
+            aria-label={`${subject}: ${label}`}
             busy={busy}
-            className={`${PROPERTY_TRIGGER} justify-start [&_svg]:text-muted-foreground`}
+            className={`${className} justify-start [&_svg]:text-muted-foreground`}
           />
         }
       >
@@ -201,7 +303,7 @@ function WindowEditor({
         <ChevronDownIcon className="pointer-events-none ml-auto size-4" />
       </PopoverTrigger>
       <PopoverContent align="start" className="w-72 gap-2">
-        <div className="text-sm font-medium">{compact(draft)} tokens</div>
+        <div className="text-sm font-medium">{compactTokens(draft)} tokens</div>
         <div>
           <Slider
             min={range.min}
@@ -214,7 +316,7 @@ function WindowEditor({
             }}
             thumbProps={{
               "aria-label": "Compaction window",
-              "aria-valuetext": `${compact(draft)} tokens`,
+              "aria-valuetext": `${compactTokens(draft)} tokens`,
             }}
             className="flex h-8 items-center *:h-full"
           />
@@ -222,8 +324,8 @@ function WindowEditor({
             aria-hidden
             className="-mt-1.5 flex justify-between text-xs text-muted-foreground"
           >
-            <span>{compact(range.min)}</span>
-            <span>{compact(range.max)}</span>
+            <span>{compactTokens(range.min)}</span>
+            <span>{compactTokens(range.max)}</span>
           </div>
         </div>
         <div className="flex items-center gap-1">
@@ -269,7 +371,7 @@ function format(tokens: number): string {
 }
 
 /** 967,000 as "967k", 1,200,000 as "1.2M": a figure read at a glance. */
-function compact(tokens: number): string {
+function compactTokens(tokens: number): string {
   if (tokens >= 1_000_000) return `${Number((tokens / 1_000_000).toFixed(2))}M`;
   return tokens >= 1_000 ? `${Math.round(tokens / 1_000)}k` : String(tokens);
 }

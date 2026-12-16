@@ -10,7 +10,7 @@ import {
   sessionCompactionWindowState,
   type CompactionWindowCapability,
 } from "./compactionWindow.ts";
-import { HARNESSES } from "./harnesses.ts";
+import { HARNESSES, modelCompactionWindowRange } from "./harnesses.ts";
 import { CLAUDE_SDK_MODELS } from "./protocol.ts";
 
 const claude = HARNESSES["claude-sdk"]
@@ -200,5 +200,35 @@ test("the session projection: no capability, stored-only and live", () => {
     appliedTokens: null,
     providerTrigger: 1,
     range: { min: 1, max: 255_616 },
+  });
+});
+
+test("a model's range before any session: Claude's window, pi's default reserve", () => {
+  expect(
+    modelCompactionWindowRange({
+      provider: "claude-sdk",
+      contextWindow: 1_000_000,
+    }),
+  ).toEqual({ range: { min: 100_000, max: 1_000_000 } });
+  expect(
+    modelCompactionWindowRange({
+      provider: "openai-codex",
+      contextWindow: 200_000,
+    }),
+  ).toEqual({ range: { min: 1, max: 200_000 - 16_384 } });
+  expect(modelCompactionWindowRange({ provider: "openai-codex" })).toEqual({
+    unavailable: "The model's context window is not known.",
+  });
+});
+
+test("a model default is clamped like a definition's and says whose it was", () => {
+  expect(
+    spawnCompactionWindow(
+      { range: { min: 100_000, max: 200_000 } },
+      { tokens: 400_000, source: "model", rowAbove: "clamp" },
+    ),
+  ).toEqual({
+    tokens: 200_000,
+    note: "The model default's 400,000-token window was clamped to 200,000 for this model.",
   });
 });

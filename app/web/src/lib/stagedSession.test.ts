@@ -6,6 +6,7 @@ import type {
 import {
   agentAcrossPersonaSwitch,
   agentDraft,
+  agentWindowDefault,
   leftNewSessionPage,
   reconcileStagedAgent,
   reissuedFirstSend,
@@ -309,5 +310,63 @@ describe("staging an agent definition", () => {
     );
     expect(withoutAgent(record).agent).toBeUndefined();
     expect(withoutAgent(record).modelId).toBe("opus");
+  });
+});
+
+describe("the new-session compaction window", () => {
+  const held = {
+    id: "draft",
+    harness: "claude-sdk" as const,
+    agentType: "developer" as const,
+    text: "first try",
+    modelProvider: "claude-sdk",
+    modelId: "opus",
+    compactionWindow: 400_000,
+  };
+  const draft = {
+    harness: "claude-sdk" as const,
+    agentType: "developer" as const,
+    provider: "claude-sdk",
+    thinkingLevel: "high" as const,
+  };
+
+  it("a retry keeps the pick on the same model and drops it on another", () => {
+    expect(
+      reissuedFirstSend(held, { ...draft, modelId: "opus" }, { text: "again" })
+        .compactionWindow,
+    ).toBe(400_000);
+    expect(
+      reissuedFirstSend(
+        { ...held, compactionWindow: null },
+        { ...draft, modelId: "opus" },
+        { text: "again" },
+      ).compactionWindow,
+    ).toBeNull();
+    expect(
+      reissuedFirstSend(
+        held,
+        { ...draft, modelId: "sonnet" },
+        { text: "again" },
+      ),
+    ).not.toHaveProperty("compactionWindow");
+  });
+
+  it("reads an agent definition's default only from a runnable one", () => {
+    const list = {
+      agentRuntimes: {
+        windowed: {
+          persona: "developer",
+          provider: "claude-sdk",
+          modelId: "opus",
+          thinkingLevel: "high",
+          compactionWindow: 300_000,
+          models: [],
+        },
+        broken: { problem: "No model." },
+      },
+    } as unknown as EntryLibraryList;
+    expect(agentWindowDefault(list, "windowed")).toBe(300_000);
+    expect(agentWindowDefault(list, "broken")).toBeUndefined();
+    expect(agentWindowDefault(list, "missing")).toBeUndefined();
   });
 });

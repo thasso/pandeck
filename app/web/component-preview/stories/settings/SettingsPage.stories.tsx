@@ -153,7 +153,11 @@ export const ModelsHidden: Story = {
     section: "models",
     settings: {
       ...settingsFixture,
-      models: { hidden: ["openai-codex:gpt-5.4"], order: [] },
+      models: {
+        hidden: ["openai-codex:gpt-5.4"],
+        order: [],
+        compactionWindows: { "claude-sdk:opus": 400_000 },
+      },
     },
   },
 };

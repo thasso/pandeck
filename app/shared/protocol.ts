@@ -677,6 +677,13 @@ export interface ModelSettings {
   hidden: string[];
   /** Preferred order of model keys; unlisted models follow in default order. */
   order: string[];
+  /**
+   * The compaction window, in tokens, a NEW session on the model starts with,
+   * by model key (`docs/compaction-window.md` "Model defaults"). Copied into
+   * the session at creation, so a change here never touches existing ones.
+   * An unlisted model starts on the provider default.
+   */
+  compactionWindows: Record<string, number>;
 }
 
 /**
@@ -8720,6 +8727,12 @@ export type ClientMessage =
        * the one picked, as for any new session.
        */
       agent?: string;
+      /**
+       * The compaction window the user picked on the new-session page: a
+       * token count, or `null` for the provider default. It wins over the
+       * agent definition's and the model's default; absent leaves those.
+       */
+      compactionWindow?: number | null;
       clientRequestId?: string;
     }
   /** List worktrees (all projects, or one). Response: `worktreeList`. */

@@ -671,6 +671,18 @@ function validatePeerSpawnRuntimes(value: unknown): string | null {
   return null;
 }
 
+/** Model key to a positive whole number of tokens. */
+function validateModelCompactionWindows(value: unknown): string | null {
+  if (!isPlainObject(value)) return "must be an object";
+  for (const [key, tokens] of Object.entries(value)) {
+    if (!key.includes(":"))
+      return `.${key} must be a model key ("provider:modelId")`;
+    if (!Number.isSafeInteger(tokens) || (tokens as number) <= 0)
+      return `.${key} must be a positive whole number of tokens`;
+  }
+  return null;
+}
+
 /**
  * Deep checks for the `json` settings, which are written whole. Keyed by
  * registry path; a test requires one for every `json` descriptor. A reason
@@ -684,6 +696,7 @@ export const JSON_SETTING_VALIDATORS: Record<
     isStringArray(value) ? null : "must be a string array",
   "models.order": (value) =>
     isStringArray(value) ? null : "must be a string array",
+  "models.compactionWindows": validateModelCompactionWindows,
   "speechToText.vocabulary": validateVocabulary,
   skills: validateSkillToggles,
   peerSpawnRuntimes: validatePeerSpawnRuntimes,
@@ -1538,6 +1551,7 @@ const REGISTRY = defineRegistry({
       worktreeId: STRING,
       createWorktreeInProjectId: STRING,
       agent: STRING,
+      compactionWindow: COMPACTION_WINDOW_TOKENS,
       clientRequestId: STRING,
       requiresEnterprise: BOOLEAN,
       credentialProfileId: STRING,
