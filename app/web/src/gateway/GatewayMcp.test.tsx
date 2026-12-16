@@ -104,6 +104,7 @@ test("consent ticks reads, approves the chosen scopes and goes to the harness", 
     <GatewayMcpAuthorize
       request="req"
       email="person@example.org"
+      userId="u1"
       describe={describe}
       decide={decide}
       navigate={navigate}
@@ -119,6 +120,7 @@ test("consent ticks reads, approves the chosen scopes and goes to the harness", 
   await click(button("Approve"));
   expect(decide).toHaveBeenCalledWith({
     request: "req",
+    userId: "u1",
     approve: true,
     scopes: ["jira:read", "jira:write"],
   });
@@ -135,6 +137,7 @@ test("deny answers the harness too", async () => {
     <GatewayMcpAuthorize
       request="req"
       email="person@example.org"
+      userId="u1"
       describe={async () => ({
         clientName: "x",
         callback: "127.0.0.1:1",
@@ -150,6 +153,7 @@ test("deny answers the harness too", async () => {
   await click(button("Deny"));
   expect(decide).toHaveBeenCalledWith({
     request: "req",
+    userId: "u1",
     approve: false,
     scopes: [],
   });
@@ -210,4 +214,82 @@ test("no card where the gateway offers no direct connections", async () => {
     />,
   );
   expect(byLabel("Connected apps")).toBeNull();
+});
+
+test("a second change starts from the first change's answer, not a stale list", async () => {
+  const grant = {
+    id: "mg_000000000000000000000002",
+    clientName: "pi",
+    scopes: ["jira:read", "jira:write"],
+    createdAt: 1,
+    lastUsedAt: 2,
+    expiresAt: 3,
+  };
+  const listed: GatewayUiMcpConnections = {
+    endpoint: "https://gateway.example.org/mcp",
+    scopes: SCOPES,
+    grants: [grant],
+  };
+  // The gateway's answer: write removed. The list prop is never refreshed.
+  const afterFirst: GatewayUiMcpConnections = {
+    ...listed,
+    grants: [{ ...grant, scopes: ["jira:read"] }],
+  };
+  const setScopes = vi
+    .fn<(id: string, scopes: string[]) => Promise<GatewayUiMcpConnections>>()
+    .mockResolvedValueOnce(afterFirst)
+    .mockResolvedValueOnce(afterFirst);
+  await render(
+    <GatewayMcpConnections
+      connections={{ status: "ready", data: listed }}
+      setScopes={setScopes}
+      revoke={vi.fn()}
+    />,
+  );
+  await click(byLabel("Jira write (1 tool)"));
+  expect(setScopes).toHaveBeenLastCalledWith(grant.id, ["jira:read"]);
+  await click(byLabel("Slack read (1 tool)"));
+  expect(setScopes).toHaveBeenLastCalledWith(grant.id, [
+    "jira:read",
+    "slack:read",
+  ]);
+});
+
+test("a list read before a change never replaces the change's answer", async () => {
+  const grant = {
+    id: "mg_000000000000000000000003",
+    clientName: "Codex",
+    scopes: ["jira:read", "jira:write"],
+    createdAt: 1,
+    lastUsedAt: 2,
+    expiresAt: 3,
+  };
+  const before: GatewayUiMcpConnections = {
+    endpoint: "https://gateway.example.org/mcp",
+    scopes: SCOPES,
+    grants: [grant],
+  };
+  const after: GatewayUiMcpConnections = {
+    ...before,
+    grants: [{ ...grant, scopes: ["jira:read"] }],
+  };
+  const setScopes = vi
+    .fn<(id: string, scopes: string[]) => Promise<GatewayUiMcpConnections>>()
+    .mockResolvedValue(after);
+  const card = (data: GatewayUiMcpConnections) => (
+    <GatewayMcpConnections
+      connections={{ status: "ready", data }}
+      setScopes={setScopes}
+      revoke={vi.fn()}
+    />
+  );
+  await render(card(before));
+  await click(byLabel("Jira write (1 tool)"));
+  // A stale read (a copy of the old list) lands after the change.
+  await act(async () => root!.render(card({ ...before })));
+  await click(byLabel("Slack read (1 tool)"));
+  expect(setScopes).toHaveBeenLastCalledWith(grant.id, [
+    "jira:read",
+    "slack:read",
+  ]);
 });

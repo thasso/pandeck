@@ -61,8 +61,36 @@ test("a refresh token works once, for its client only, and rotates", () => {
   const second = grants.refresh(first.refreshToken, CLIENT);
   assert.ok(second);
   assert.equal(second.grant.id, first.grant.id);
-  assert.equal(grants.refresh(first.refreshToken, CLIENT), undefined);
   assert.ok(grants.refresh(second.refreshToken, CLIENT));
+});
+
+test("presenting a spent refresh token revokes the grant", () => {
+  const { logs, open } = setup();
+  const grants = open();
+  const first = created(grants.create(input()));
+  // Whoever refreshed first now holds the grant's only live token.
+  const thief = grants.refresh(first.refreshToken, CLIENT)!;
+  assert.equal(grants.refresh(first.refreshToken, CLIENT), undefined);
+  assert.equal(grants.authenticate(thief.accessToken), undefined);
+  assert.equal(grants.refresh(thief.refreshToken, CLIENT), undefined);
+  assert.deepEqual(grants.list("u1"), []);
+  assert.ok(logs.some((line) => line.includes("refresh token reused")));
+  assert.ok(!logs.some((line) => line.includes(first.refreshToken)));
+});
+
+test("the operator's revoke in another process reaches a running store", () => {
+  const { open } = setup();
+  const running = open();
+  const tokens = created(running.create(input()));
+  created(running.create(input("u2")));
+  const admin = open();
+  assert.equal(admin.all().length, 2);
+  assert.equal(admin.revokeUser("u1"), 1);
+  assert.equal(running.authenticate(tokens.accessToken), undefined);
+  assert.equal(running.refresh(tokens.refreshToken, CLIENT), undefined);
+  // A later write of the running store does not bring it back.
+  created(running.create(input("u2")));
+  assert.equal(open().list("u1").length, 0);
 });
 
 test("at most two access tokens per grant stay valid", () => {

@@ -23,6 +23,7 @@
  * its connections sign in again.
  */
 import { createHash, randomBytes } from "node:crypto";
+import { statSync } from "node:fs";
 import { join } from "node:path";
 import { createPrivateJsonFile } from "../privateJsonFile.ts";
 import { StateWriteError, isOwnerId } from "./state.ts";
@@ -33,6 +34,8 @@ export const MCP_GRANT_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 const MAX_GRANTS_PER_USER = 50;
 const MAX_GRANTS = 2000;
 const ACCESS_TOKENS_PER_GRANT = 2;
+/** Earlier refresh tokens kept per grant to detect reuse. */
+const MAX_SPENT = 16;
 const ACCESS_PREFIX = "pgmat_";
 const REFRESH_PREFIX = "pgmrt_";
 const TOKEN_RE = /^pgm(at|rt)_[A-Za-z0-9_-]{43}$/;
@@ -89,6 +92,10 @@ export interface McpGrants {
   ): boolean;
   /** Ends the grant and its tokens now; false when unknown. */
   revoke(userId: string, grantId: string): boolean;
+  /** Every live grant, for the operator (`gateway-admin mcp-grants list`). */
+  all(): McpGrant[];
+  /** Ends every grant of `userId` (offboarding); answers how many. */
+  revokeUser(userId: string): number;
 }
 
 interface Stored {
@@ -101,6 +108,8 @@ interface Stored {
   lastUsedAt: number;
   refreshHash: string;
   refreshExpiresAt: number;
+  /** The grant's earlier refresh tokens: presenting one revokes the grant. */
+  spentHashes: string[];
 }
 
 const sha256 = (value: string): string =>
@@ -142,6 +151,7 @@ function parseGrant(value: unknown): Stored | undefined {
     lastUsedAt,
     refreshHash,
     refreshExpiresAt,
+    spentHashes = [],
   } = record;
   if (
     !isOwnerId(id) ||
@@ -153,7 +163,10 @@ function parseGrant(value: unknown): Stored | undefined {
     !isTime(createdAt) ||
     !isTime(lastUsedAt) ||
     !isHash(refreshHash) ||
-    !isTime(refreshExpiresAt)
+    !isTime(refreshExpiresAt) ||
+    !Array.isArray(spentHashes) ||
+    spentHashes.length > MAX_SPENT ||
+    !spentHashes.every(isHash)
   )
     return undefined;
   return {
@@ -166,6 +179,7 @@ function parseGrant(value: unknown): Stored | undefined {
     lastUsedAt,
     refreshHash,
     refreshExpiresAt,
+    spentHashes: [...(spentHashes as string[])],
   };
 }
 
@@ -179,36 +193,54 @@ export function openMcpGrants(
     "gateway MCP grants",
     { privateDirectory: "enforce" },
   );
-  let grants = new Map<string, Stored>();
-  try {
-    let skipped = 0;
-    const loaded = file.read<unknown, Stored[] | undefined>((stored) => {
-      if (stored === undefined) return [];
-      const document = stored as Record<string, unknown> | null;
-      if (
-        typeof document !== "object" ||
-        document === null ||
-        document.v !== VERSION ||
-        !Array.isArray(document.grants)
-      )
-        return undefined;
-      const out: Stored[] = [];
-      for (const entry of document.grants as unknown[]) {
-        const grant = parseGrant(entry);
-        if (grant) out.push(grant);
-        else skipped++;
-      }
-      return out;
-    });
-    if (!loaded) throw new Error("not a version 1 document");
-    for (const grant of loaded)
-      if (!grants.has(grant.id)) grants.set(grant.id, grant);
-    if (skipped > 0)
-      log(`${FILE_NAME}: skipped ${skipped} unreadable grant(s)`);
-  } catch {
-    log(`${FILE_NAME} unreadable; starting without MCP grants`);
-    grants = new Map();
-  }
+  const path = join(stateDir, FILE_NAME);
+  /**
+   * The file's identity as last read or written: every write renames a new
+   * inode in, so another identity means another writer.
+   */
+  const mtimeOf = (): string => {
+    try {
+      const stat = statSync(path);
+      return `${stat.ino}:${stat.mtimeMs}`;
+    } catch {
+      return "";
+    }
+  };
+  let seen = mtimeOf();
+  const load = (): Map<string, Stored> => {
+    let grants = new Map<string, Stored>();
+    try {
+      let skipped = 0;
+      const loaded = file.read<unknown, Stored[] | undefined>((stored) => {
+        if (stored === undefined) return [];
+        const document = stored as Record<string, unknown> | null;
+        if (
+          typeof document !== "object" ||
+          document === null ||
+          document.v !== VERSION ||
+          !Array.isArray(document.grants)
+        )
+          return undefined;
+        const out: Stored[] = [];
+        for (const entry of document.grants as unknown[]) {
+          const grant = parseGrant(entry);
+          if (grant) out.push(grant);
+          else skipped++;
+        }
+        return out;
+      });
+      if (!loaded) throw new Error("not a version 1 document");
+      for (const grant of loaded)
+        if (!grants.has(grant.id)) grants.set(grant.id, grant);
+      if (skipped > 0)
+        log(`${FILE_NAME}: skipped ${skipped} unreadable grant(s)`);
+    } catch {
+      log(`${FILE_NAME} unreadable; starting without MCP grants`);
+      grants = new Map();
+    }
+    return grants;
+  };
+  let grants = load();
 
   /** Access token hash → grant and expiry; per grant at most two. */
   const access = new Map<string, { grantId: string; expiresAt: number }>();
@@ -250,6 +282,19 @@ export function openMcpGrants(
       throw new StateWriteError(`The gateway could not write ${FILE_NAME}.`);
     }
     grants = next;
+    seen = mtimeOf();
+  };
+
+  /**
+   * Picks up a change another process made (`gateway-admin mcp-grants`): the
+   * file is read again, and access tokens of grants it no longer holds end.
+   */
+  const fresh = (): void => {
+    const mtime = mtimeOf();
+    if (mtime === seen) return;
+    seen = mtime;
+    grants = load();
+    for (const id of [...accessOf.keys()]) if (!grants.has(id)) dropAccess(id);
   };
 
   const issueAccess = (grantId: string): string => {
@@ -269,6 +314,9 @@ export function openMcpGrants(
       ...grant,
       lastUsedAt: Math.max(grant.lastUsedAt, usedAt.get(grant.id) ?? 0),
       refreshHash: sha256(refreshToken),
+      spentHashes: grant.refreshHash
+        ? [...grant.spentHashes, grant.refreshHash].slice(-MAX_SPENT)
+        : grant.spentHashes,
       refreshExpiresAt: Math.min(
         now() + MCP_REFRESH_TTL_MS,
         grant.createdAt + MCP_GRANT_MAX_AGE_MS,
@@ -292,6 +340,7 @@ export function openMcpGrants(
 
   return {
     create({ userId, clientId, clientName, scopes }) {
+      fresh();
       const current = [...grants.values()].filter(live);
       if (
         current.length >= MAX_GRANTS ||
@@ -309,6 +358,7 @@ export function openMcpGrants(
         createdAt: at,
         lastUsedAt: at,
         refreshHash: "",
+        spentHashes: [],
         refreshExpiresAt: at,
       });
     },
@@ -318,16 +368,32 @@ export function openMcpGrants(
         !refreshToken.startsWith(REFRESH_PREFIX)
       )
         return undefined;
+      fresh();
       const hash = sha256(refreshToken);
       const grant = [...grants.values()].find(
         (candidate) => candidate.refreshHash === hash,
       );
+      if (!grant) {
+        // A spent token: someone else holds this grant's family; end it.
+        const reused = [...grants.values()].find((candidate) =>
+          candidate.spentHashes.includes(hash),
+        );
+        if (reused) {
+          const next = new Map(grants);
+          next.delete(reused.id);
+          commit(next);
+          dropAccess(reused.id);
+          log(`mcp grant ${reused.id}: refresh token reused; grant revoked`);
+        }
+        return undefined;
+      }
       if (!live(grant) || grant.clientIdHash !== sha256(clientId))
         return undefined;
       usedAt.set(grant.id, now());
       return issue(grant);
     },
     authenticate(accessToken) {
+      fresh();
       if (!TOKEN_RE.test(accessToken) || !accessToken.startsWith(ACCESS_PREFIX))
         return undefined;
       const hash = sha256(accessToken);
@@ -342,16 +408,19 @@ export function openMcpGrants(
       return view(grant);
     },
     scopesOf(grantId) {
+      fresh();
       const grant = grants.get(grantId);
       return live(grant) ? grant.scopes : undefined;
     },
     list(userId) {
+      fresh();
       return [...grants.values()]
         .filter((grant) => live(grant) && grant.userId === userId)
         .map(view)
         .sort((a, b) => b.createdAt - a.createdAt);
     },
     setScopes(userId, grantId, scopes) {
+      fresh();
       const grant = owned(userId, grantId);
       if (!grant || !isScopes(scopes)) return false;
       const next = new Map(grants);
@@ -359,7 +428,24 @@ export function openMcpGrants(
       commit(next);
       return true;
     },
+    all() {
+      fresh();
+      return [...grants.values()].filter(live).map(view);
+    },
+    revokeUser(userId) {
+      fresh();
+      const ids = [...grants.values()]
+        .filter((grant) => grant.userId === userId)
+        .map((grant) => grant.id);
+      if (ids.length === 0) return 0;
+      const next = new Map(grants);
+      for (const id of ids) next.delete(id);
+      commit(next);
+      for (const id of ids) dropAccess(id);
+      return ids.length;
+    },
     revoke(userId, grantId) {
+      fresh();
       if (!owned(userId, grantId)) return false;
       const next = new Map(grants);
       next.delete(grantId);

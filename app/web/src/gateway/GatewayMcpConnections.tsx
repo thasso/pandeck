@@ -28,8 +28,12 @@ import { GatewayMcpScopes } from "./GatewayMcpScopes.tsx";
 export interface GatewayMcpConnectionsProps {
   /** `null`: this gateway offers no direct connections. */
   connections: LoadState<GatewayUiMcpConnections | null>;
-  setScopes: (grantId: string, scopes: string[]) => Promise<unknown>;
-  revoke: (grantId: string) => Promise<unknown>;
+  /** Each answers the connections after the change. */
+  setScopes: (
+    grantId: string,
+    scopes: string[],
+  ) => Promise<GatewayUiMcpConnections>;
+  revoke: (grantId: string) => Promise<GatewayUiMcpConnections>;
 }
 
 const REFUSAL_TEXT: Partial<Record<GatewayUiError["error"], string>> = {
@@ -61,10 +65,19 @@ export function GatewayMcpConnections({
   const [revoking, setRevoking] = useState<GatewayUiMcpGrant | null>(null);
   const [revokeError, setRevokeError] = useState<string | null>(null);
 
-  const data =
+  /**
+   * The last change's own answer: what the gateway stored. It wins over any
+   * list, since a list read before the change may arrive after it; a failed
+   * change drops it, and the list read again after the failure shows.
+   */
+  const [answered, setAnswered] = useState<GatewayUiMcpConnections | null>(
+    null,
+  );
+  const listed =
     connections.status === "idle" || connections.status === "loading"
       ? undefined
       : connections.data;
+  const data = answered ?? listed;
   if (data === null) return null;
 
   const change = (grant: GatewayUiMcpGrant, next: Set<string>) => {
@@ -72,8 +85,12 @@ export function GatewayMcpConnections({
     setBusy(true);
     setError(null);
     setScopes(grant.id, [...next]).then(
-      () => setBusy(false),
+      (answer) => {
+        setAnswered(answer);
+        setBusy(false);
+      },
       (err: unknown) => {
+        setAnswered(null);
         setBusy(false);
         setError(refusalText(err));
       },
@@ -85,11 +102,13 @@ export function GatewayMcpConnections({
     setBusy(true);
     setRevokeError(null);
     revoke(revoking.id).then(
-      () => {
+      (answer) => {
+        setAnswered(answer);
         setBusy(false);
         setRevoking(null);
       },
       (err: unknown) => {
+        setAnswered(null);
         setBusy(false);
         setRevokeError(refusalText(err));
       },

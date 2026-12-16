@@ -45,7 +45,8 @@ export interface GatewayUiError {
     | "rate_limited"
     | "unknown_tool"
     | "unavailable_channel"
-    | "unknown_grant";
+    | "unknown_grant"
+    | "session_changed";
 }
 
 export type GatewayUiProvider = "claude" | "openai-codex";
@@ -1622,9 +1623,13 @@ export interface GatewayUiMcpAuthorization {
   defaultScopes: string[];
 }
 
-/** `POST /api/mcp/authorize/decide`; the request is the consent fragment's. */
+/**
+ * `POST /api/mcp/authorize/decide`; the request is the consent fragment's.
+ * `userId` is the user the dialog showed: the session must still be theirs.
+ */
 export interface GatewayUiMcpDecision {
   request: string;
+  userId: string;
   approve: boolean;
   scopes: string[];
 }
@@ -1765,7 +1770,7 @@ export function decodeGatewayUiMcpRequestRef(
     : undefined;
 }
 
-/** `{request, approve, scopes}`; other fields (a `userId`) are ignored. */
+/** `{request, userId, approve, scopes}`; the server only compares `userId`. */
 export function decodeGatewayUiMcpDecision(
   value: unknown,
 ): GatewayUiMcpDecision | undefined {
@@ -1773,11 +1778,19 @@ export function decodeGatewayUiMcpDecision(
   if (
     request === undefined ||
     !isRecord(value) ||
+    typeof value.userId !== "string" ||
+    value.userId === "" ||
+    value.userId.length > 256 ||
     typeof value.approve !== "boolean" ||
     !isMcpScopeList(value.scopes)
   )
     return undefined;
-  return { request, approve: value.approve, scopes: [...value.scopes] };
+  return {
+    request,
+    userId: value.userId,
+    approve: value.approve,
+    scopes: [...value.scopes],
+  };
 }
 
 /** `{grantId, scopes}`; other fields are ignored. */

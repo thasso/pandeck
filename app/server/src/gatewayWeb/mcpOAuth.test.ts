@@ -351,8 +351,22 @@ test("sign-in, consent, /mcp with the grant's scopes, refresh, revoke", async ()
   assert.ok(location.startsWith("/#mcp-authorize="), location);
   const consent = location.slice("/#mcp-authorize=".length);
 
+  // The callback is required: the token request must have one to match.
+  const { redirect_uri: _omitted, ...withoutCallback } = Object.fromEntries(
+    new URL(
+      `https://x${authorizeUrl({ code_challenge: challenge, code_challenge_method: "S256" })}`,
+    ).searchParams,
+  );
+  const noCallback = await request(
+    port,
+    `/oauth/authorize?${new URLSearchParams(withoutCallback)}`,
+  );
+  assert.equal(noCallback.status, 400);
+  assert.equal(noCallback.headers.location, undefined);
+
   // Consent on the page: session and CSRF gate.
   const cookie = await signIn();
+  const me = json(await request(port, "/api/me", { headers: { cookie } }));
   assert.equal(
     (
       await request(port, "/api/mcp/authorize/describe", {
@@ -383,12 +397,16 @@ test("sign-in, consent, /mcp with the grant's scopes, refresh, revoke", async ()
   assert.equal(described.clientName, "Test harness");
   assert.equal(described.callback, "127.0.0.1:6000");
   assert.deepEqual(described.defaultScopes, ["jira:read", "slack:read"]);
-  const decide = (scopes: string[], approve = true) =>
+  const decide = (scopes: string[], approve = true, userId = me.userId) =>
     request(port, "/api/mcp/authorize/decide", {
       method: "POST",
       headers: { ...MUTATION, cookie },
-      body: JSON.stringify({ request: consent, approve, scopes }),
+      body: JSON.stringify({ request: consent, userId, approve, scopes }),
     });
+  // The dialog showed another account than the session now holds.
+  const switched = await decide(["jira:read"], true, "someone-else");
+  assert.equal(switched.status, 409);
+  assert.equal(json(switched).error, "session_changed");
   assert.equal((await decide(["unknown:read"])).status, 400);
   assert.equal((await decide([])).status, 400);
   const denied = new URL(json(await decide([], false)).redirect);
@@ -449,9 +467,11 @@ test("sign-in, consent, /mcp with the grant's scopes, refresh, revoke", async ()
     (await mcp(tokens.access_token, { origin: PUBLIC_ORIGIN })).status,
     403,
   );
-  const listed = json(
-    await request(port, "/api/mcp/connections", { headers: { cookie } }),
-  );
+  const listedAnswer = await request(port, "/api/mcp/connections", {
+    headers: { cookie },
+  });
+  assert.equal(listedAnswer.headers["cache-control"], "no-store");
+  const listed = json(listedAnswer);
   assert.equal(listed.endpoint, `${PUBLIC_ORIGIN}/mcp`);
   assert.equal(listed.grants.length, 1);
   const grantId = listed.grants[0].id as string;
@@ -479,6 +499,19 @@ test("sign-in, consent, /mcp with the grant's scopes, refresh, revoke", async ()
     "jira_mutate_issue",
   ]);
 
+  // A resource other than the endpoint is refused.
+  const otherTarget = await request(
+    port,
+    "/oauth/token",
+    form({
+      grant_type: "refresh_token",
+      refresh_token: tokens.refresh_token,
+      client_id: clientId,
+      resource: "https://elsewhere.example/mcp",
+    }),
+  );
+  assert.equal(json(otherTarget).error, "invalid_target");
+
   // Refresh: rotates, for the same client only.
   const refresh = (token: string, client = clientId) =>
     request(
@@ -492,10 +525,6 @@ test("sign-in, consent, /mcp with the grant's scopes, refresh, revoke", async ()
     );
   const refreshed = json(await refresh(tokens.refresh_token));
   assert.ok(refreshed.access_token);
-  assert.equal(
-    json(await refresh(tokens.refresh_token)).error,
-    "invalid_grant",
-  );
   const other = json(
     await request(port, "/oauth/register", {
       method: "POST",
@@ -518,6 +547,10 @@ test("sign-in, consent, /mcp with the grant's scopes, refresh, revoke", async ()
   assert.equal((await mcp(refreshed.access_token)).status, 401);
   assert.equal(
     json(await refresh(refreshed.refresh_token)).error,
+    "invalid_grant",
+  );
+  assert.equal(
+    json(await refresh(tokens.refresh_token)).error,
     "invalid_grant",
   );
 

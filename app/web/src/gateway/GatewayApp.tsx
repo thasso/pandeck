@@ -299,14 +299,23 @@ export function GatewayApp({
     signedIn ? "mcp-connections" : null,
     fetchMcpConnections,
   );
-  /** A connection change, then the list again, whether or not it was saved. */
+  /**
+   * A change answers the stored list, which the card shows; only a failed
+   * change reads the list again, so no older read lands after a newer change.
+   */
   const mcpConnectionsProps = useMemo(
     () => ({
       connections: mcpConnections,
       setScopes: (grantId: string, scopes: string[]) =>
-        setMcpScopes(grantId, scopes).finally(reloadMcpConnections),
+        setMcpScopes(grantId, scopes).catch((err: unknown) => {
+          reloadMcpConnections();
+          throw err;
+        }),
       revoke: (grantId: string) =>
-        revokeMcpConnection(grantId).finally(reloadMcpConnections),
+        revokeMcpConnection(grantId).catch((err: unknown) => {
+          reloadMcpConnections();
+          throw err;
+        }),
     }),
     [mcpConnections, reloadMcpConnections],
   );
@@ -540,6 +549,7 @@ export function GatewayApp({
           key={mcpRequest}
           request={mcpRequest}
           email={page.me.email}
+          userId={page.me.userId}
           describe={describeMcpAuthorization}
           decide={decideMcpAuthorization}
           onClose={() => setMcpRequest(null)}

@@ -18,6 +18,9 @@
  *   after `--` (`clients revoke -- -AbC…`), which ends the options. Options
  *   such as `--control-socket` come before `--`.
  * - `ca`: prints the gateway's CA, which a relay's enrollment trusts
+ * - `mcp-grants list` and `mcp-grants revoke --user <id>`: the direct `/mcp`
+ *   connections (`mcpGrants.ts`) and ending all of a user's, for offboarding;
+ *   a running edge picks the change up at its next use of the file
  *
  * Pairing a vault in its own process (`gateway-vault/1.0`, plan Task-1394).
  * Certificates are public and the operator copies them across; keys never
@@ -48,6 +51,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { ClientRegistry, clientListLine } from "./clientRegistry.ts";
+import { openMcpGrants } from "./mcpGrants.ts";
 import {
   pivPublicKeyPem,
   readRecipients,
@@ -66,7 +70,7 @@ import { selfSignedIdentity } from "./x509.ts";
 
 function usage(): never {
   console.error(
-    "usage: gateway-admin --state-dir <dir> (user add <id> [--label <text>] | user list | user claim <id> --email <addr> [--ttl-minutes <n>] | enroll-code --user <id> --label <text> | clients list | clients revoke [--] <id> | clients mcp-token [--] <id> | clients mcp-token-revoke [--] <id> | ca | vault-init [--host <name>]... [--edge-cert <file>] | vault-pair --vault-cert <file> | vault-recipient (add (--from-piv <slot> | --pem <file> (--slot <slot> | --private-key <file>)) | list | remove <kid>) | vault-seal-existing | vault-reseal | unlock) [--control-socket <path>]\n(an id starting with '-' goes after '--'; options come before it)",
+    "usage: gateway-admin --state-dir <dir> (user add <id> [--label <text>] | user list | user claim <id> --email <addr> [--ttl-minutes <n>] | enroll-code --user <id> --label <text> | clients list | clients revoke [--] <id> | clients mcp-token [--] <id> | clients mcp-token-revoke [--] <id> | mcp-grants list | mcp-grants revoke --user <id> | ca | vault-init [--host <name>]... [--edge-cert <file>] | vault-pair --vault-cert <file> | vault-recipient (add (--from-piv <slot> | --pem <file> (--slot <slot> | --private-key <file>)) | list | remove <kid>) | vault-seal-existing | vault-reseal | unlock) [--control-socket <path>]\n(an id starting with '-' goes after '--'; options come before it)",
   );
   process.exit(2);
 }
@@ -300,6 +304,19 @@ if (command === "user" && sub === "add" && arg) {
 } else if (command === "clients" && sub === "mcp-token" && arg) {
   // Shown once, on stdout only; the registry keeps its hash.
   process.stdout.write(`${registry.setMcpToken(arg)}\n`);
+} else if (command === "mcp-grants" && sub === "list") {
+  const grants = openMcpGrants(stateDir, Date.now, (line) =>
+    console.error(line),
+  );
+  for (const grant of grants.all())
+    console.log(
+      `${grant.id}\tuser=${grant.userId}\tscopes=${grant.scopes.join(",")}\tends=${new Date(grant.expiresAt).toISOString()}`,
+    );
+} else if (command === "mcp-grants" && sub === "revoke" && values.user) {
+  const grants = openMcpGrants(stateDir, Date.now, (line) =>
+    console.error(line),
+  );
+  console.log(`${grants.revokeUser(values.user)} MCP grant(s) revoked`);
 } else if (command === "clients" && sub === "mcp-token-revoke" && arg) {
   console.log(
     registry.clearMcpToken(arg)

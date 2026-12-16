@@ -329,7 +329,11 @@ export function createMcpOAuth(options: McpOAuthOptions) {
     send(
       res,
       status,
-      { "content-type": "application/json", ...headers },
+      {
+        "content-type": "application/json",
+        "cache-control": "no-store",
+        ...headers,
+      },
       JSON.stringify(value),
     );
   const noStore = { "cache-control": "no-store", pragma: "no-cache" };
@@ -452,9 +456,8 @@ export function createMcpOAuth(options: McpOAuthOptions) {
         400,
         "Unknown client. Start the sign-in again from the harness.",
       );
-    const rawRedirect =
-      params.get("redirect_uri") ??
-      (client.redirectUris.length === 1 ? client.redirectUris[0]! : null);
+    // Required, so the token request's own `redirect_uri` always has one to match.
+    const rawRedirect = params.get("redirect_uri");
     const redirectUri =
       rawRedirect === null ? undefined : matchRedirect(client, rawRedirect);
     if (!redirectUri)
@@ -528,6 +531,9 @@ export function createMcpOAuth(options: McpOAuthOptions) {
     const clientId = form.get("client_id") ?? basicClientId(req);
     if (clientId === undefined || clientId === null || !decodeClient(clientId))
       return oauthError(res, 401, "invalid_client");
+    const target = form.get("resource");
+    if (target !== null && target !== resource && target !== `${resource}/`)
+      return oauthError(res, 400, "invalid_target");
     const grantType = form.get("grant_type");
     if (grantType === "authorization_code") {
       const code = form.get("code") ?? "";
@@ -720,6 +726,11 @@ export function createMcpOAuth(options: McpOAuthOptions) {
         const request = decision ? decodeRequest(decision.request) : undefined;
         if (!decision || !request)
           return json(res, 400, { error: "bad_request" });
+        // The dialog's user, compared only: the session decides who approves.
+        if (decision.userId !== userId) {
+          log(`ui mcp: decision refused (session changed) user=${userId}`);
+          return json(res, 409, { error: "session_changed" });
+        }
         const base = { state: request.state, iss: origin };
         if (!decision.approve) {
           log(`ui mcp: denied user=${userId}`);

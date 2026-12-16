@@ -103,8 +103,9 @@ unticking a tool applies to the connection's next call; the harness sees the new
 list the next time it lists tools, usually in its next session. **Revoke** ends
 the connection and its tokens at once; the harness must sign in again.
 
-A connection ends by itself 30 days after its last use, and always after 90
-days.
+A connection ends by itself 30 days after the harness last refreshed its token
+(it refreshes each hour while in use), and always after 90 days. If a stolen
+refresh token is used, the next refresh with the other copy ends the connection.
 
 ### What to know about security
 
@@ -113,6 +114,10 @@ days.
   **Approve** while signed in. Approve only sign-ins you just started.
 - **The name is the harness's own claim.** The dialog shows it "as reported";
   any program can call itself "Claude Code".
+- **Offboarding.** Removing someone from the page's allow rule does not end
+  their connections. The operator runs
+  `gateway-admin --state-dir <edge state> mcp-grants revoke --user <id>`
+  (`mcp-grants list` shows them), which takes effect on a running edge.
 - **Tokens are not tied to a machine.** Anyone who copies a harness's stored
   tokens can use them from anywhere until they expire or you revoke the
   connection. Grant writes only to connections that need them: writes apply at
@@ -125,7 +130,8 @@ days.
 | 404 on the address                             | The operator's `mcpOAuth` switch is off.                                                                  | Ask the operator to turn it on.                    |
 | "Unknown client" or "Unknown callback" page    | The harness's registration no longer matches.                                                             | Remove and add the server again in the harness.    |
 | `invalid_redirect_uri` when adding             | The harness asked for a callback that is not on loopback.                                                 | Use a harness that signs in with a local callback. |
-| The dialog says the request is no longer valid | The link was opened twice, or in another tab after the first decision.                                    | Start the sign-in again from the harness.          |
+| The dialog says the request is no longer valid | The sign-in link was damaged or comes from another gateway.                                               | Start the sign-in again from the harness.          |
+| The dialog says you signed in as someone else  | You switched gateway accounts in another tab.                                                             | Reload the page, check the account, then approve.  |
 | 401 after it worked                            | The connection was revoked or expired, or its refresh token was used by another process at the same time. | Sign in again from the harness.                    |
 | A tool is missing                              | It is not ticked for the connection, or switched off for `/mcp` under **Tools**.                          | Tick it under **Connected apps** or switch it on.  |
 

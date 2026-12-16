@@ -69,6 +69,8 @@ const REFUSAL_TEXT: Partial<Record<GatewayUiError["error"], string>> = {
     "This sign-in request is no longer valid. Start the sign-in again from the harness.",
   unavailable: "The gateway is busy. Wait a minute, then try again.",
   signed_out: "Your session ended. Reload the page and sign in again.",
+  session_changed:
+    "You signed in as someone else in another tab. Reload the page and check the account before approving.",
 };
 
 function refusalText(err: unknown): string {
@@ -83,6 +85,8 @@ export interface GatewayMcpAuthorizeProps {
   request: string;
   /** The signed-in user, whose integrations the harness would use. */
   email: string;
+  /** Sent with the decision: the gateway refuses it under another session. */
+  userId: string;
   describe: (request: string) => Promise<GatewayUiMcpAuthorization>;
   decide: (decision: GatewayUiMcpDecision) => Promise<string>;
   /** Goes to the harness's callback; tests observe it. */
@@ -99,6 +103,7 @@ type View =
 export function GatewayMcpAuthorize({
   request,
   email,
+  userId,
   describe,
   decide,
   navigate = (url) => window.location.assign(url),
@@ -139,7 +144,7 @@ export function GatewayMcpAuthorize({
     if (busy) return;
     setBusy(approve ? "approve" : "deny");
     setError(null);
-    decide({ request, approve, scopes: [...selected] }).then(
+    decide({ request, userId, approve, scopes: [...selected] }).then(
       (redirect) => {
         forgetMcpAuthorizeRequest();
         if (!active.current) return;
@@ -188,7 +193,7 @@ export function GatewayMcpAuthorize({
         ) : null}
         {found ? (
           <div className="flex flex-col gap-4 text-sm">
-            <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-1">
               <dt className="text-muted-foreground">Name, as reported</dt>
               <dd className="break-all">{found.clientName}</dd>
               <dt className="text-muted-foreground">Answers on</dt>
