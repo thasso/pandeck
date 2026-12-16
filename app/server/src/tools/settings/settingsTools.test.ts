@@ -429,3 +429,239 @@ describe("arguments are checked before anything changes", () => {
     assert.equal(getSettings().sessionNaming.enabled, before);
   });
 });
+
+describe("gateway client mode (AC12)", () => {
+  test("settings_update names the shared-setting reach", () => {
+    assert.ok(
+      settingsUpdate!.description.includes(
+        "In gateway client mode, changing a shared setting changes it on every box connected to the gateway, unless that box set it only for itself.",
+      ),
+    );
+  });
+
+  test("entries carry scope and source only while resolution is active", async () => {
+    const paths = [
+      "permanentAssistant.name",
+      "permanentAssistant.modelId",
+      "browserTools.headed",
+      "brave.apiKey",
+    ];
+    const read = async () =>
+      (await call(settingsRead, { paths })).settings as Record<
+        string,
+        unknown
+      >[];
+    const inactive = await read();
+    for (const entry of inactive) {
+      assert.equal("scope" in entry, false);
+      assert.equal("source" in entry, false);
+    }
+    const { installGatewaySettings } =
+      await import("../../gatewaySettingsSync.ts");
+    const uninstall = installGatewaySettings({
+      view: () => ({
+        capability: "supported",
+        state: "current",
+        namespace: "ns",
+        userId: "u1",
+        connectedUserId: "u1",
+        entries: new Map<string, { revision: number; value: unknown }>([
+          ["@profile", { revision: 1, value: { initialized: true } }],
+          ["permanentAssistant.name", { revision: 2, value: "Gateway name" }],
+        ]),
+      }),
+      subscribe: () => () => {},
+      write: () => Promise.reject(new Error("unexpected gateway write")),
+    });
+    try {
+      const byPath = new Map((await read()).map((e) => [e.path, e]));
+      assert.deepEqual(
+        [...byPath.values()].map((e) => [e.path, e.scope, e.source]),
+        [
+          ["permanentAssistant.name", "shared", "gateway"],
+          ["permanentAssistant.modelId", "shared", "default"],
+          ["browserTools.headed", "box", "box"],
+          ["brave.apiKey", "secret", undefined],
+        ],
+      );
+      assert.equal(
+        byPath.get("permanentAssistant.name")!.value,
+        "Gateway name",
+      );
+    } finally {
+      uninstall();
+    }
+    assert.deepEqual(await read(), inactive);
+  });
+});
+
+describe("gateway client mode entries (AC12)", () => {
+  const KINDS = [
+    "permanentAssistant.name", // value
+    "brave.apiKey", // secret
+    "google.connection", // oauth
+    "google.redirectUri", // readonly
+  ];
+  const read = async (paths: string[]) =>
+    new Map(
+      (
+        (await call(settingsRead, { paths })).settings as Record<
+          string,
+          unknown
+        >[]
+      ).map((entry) => [entry.path as string, entry]),
+    );
+  const keysOf = (entries: Map<string, Record<string, unknown>>) =>
+    Object.fromEntries(
+      [...entries].map(([path, entry]) => [path, Object.keys(entry).sort()]),
+    );
+  const TODAY = {
+    "permanentAssistant.name": ["access", "label", "path", "type", "value"],
+    "brave.apiKey": ["access", "configured", "label", "path", "type"],
+    "google.connection": ["access", "connected", "label", "path"],
+    "google.redirectUri": ["access", "label", "path", "value"],
+  };
+
+  /** A gateway profile that takes writes and echoes them. */
+  async function activeProfile(values: Record<string, unknown>) {
+    const { installGatewaySettings } =
+      await import("../../gatewaySettingsSync.ts");
+    let revision = 0;
+    let entries = new Map<string, { revision: number; value: unknown }>(
+      Object.entries({ "@profile": { initialized: true }, ...values }).map(
+        ([id, value]) => [id, { revision: ++revision, value }],
+      ),
+    );
+    const listeners = new Set<() => void>();
+    const writes: { id: string; value: unknown }[][] = [];
+    const uninstall = installGatewaySettings({
+      view: () => ({
+        capability: "supported",
+        state: "current",
+        namespace: "ns",
+        userId: "u1",
+        connectedUserId: "u1",
+        entries,
+      }),
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      async write(upserts) {
+        writes.push(upserts);
+        entries = new Map(entries);
+        for (const { id, value } of upserts)
+          entries.set(id, { revision: ++revision, value });
+        for (const listener of listeners) listener();
+      },
+    });
+    return { writes, uninstall };
+  }
+
+  test("inactive entries keep today's exact key sets for value, secret, OAuth and readonly settings", async () => {
+    assert.deepEqual(keysOf(await read(KINDS)), TODAY);
+  });
+
+  test("active entries add scope, then source and gatewayValue for value settings only", async () => {
+    const { mkdirSync, rmSync, writeFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { DATA_DIR } = await import("../../config.ts");
+    const overridesPath = join(DATA_DIR, "settings", "box-overrides.json");
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    writeFileSync(
+      overridesPath,
+      JSON.stringify({
+        v: 1,
+        overrides: {
+          "appearance.turnStatsRow": true,
+          "memory.loadingEnabled": false,
+        },
+      }),
+    );
+    const box = await activeProfile({
+      "permanentAssistant.name": "Gateway name",
+      "appearance.turnStatsRow": false,
+    });
+    try {
+      const kinds = await read(KINDS);
+      assert.deepEqual(keysOf(kinds), {
+        "permanentAssistant.name": [
+          ...TODAY["permanentAssistant.name"],
+          "scope",
+          "source",
+        ].sort(),
+        "brave.apiKey": [...TODAY["brave.apiKey"], "scope"].sort(),
+        "google.connection": [...TODAY["google.connection"], "scope"].sort(),
+        "google.redirectUri": [...TODAY["google.redirectUri"], "scope"].sort(),
+      });
+      assert.equal(kinds.get("brave.apiKey")!.scope, "secret");
+      assert.equal(kinds.get("google.connection")!.scope, "secret");
+      assert.equal(kinds.get("google.redirectUri")!.scope, "box");
+
+      const entries = await read([
+        "peerSpawnRuntimes",
+        "permanentAssistant.name",
+        "appearance.turnStatsRow",
+        "memory.loadingEnabled",
+        "permanentAssistant.modelId",
+        "browserTools.headed",
+      ]);
+      const origin = (path: string) => {
+        const { scope, source, gatewayValue } = entries.get(path)!;
+        return "gatewayValue" in entries.get(path)!
+          ? { scope, source, gatewayValue }
+          : { scope, source };
+      };
+      // Approving a runtime on one box approves it on every box.
+      assert.deepEqual(origin("peerSpawnRuntimes"), {
+        scope: "shared",
+        source: "default",
+      });
+      assert.deepEqual(origin("permanentAssistant.name"), {
+        scope: "shared",
+        source: "gateway",
+      });
+      assert.deepEqual(origin("appearance.turnStatsRow"), {
+        scope: "shared",
+        source: "box",
+        gatewayValue: false,
+      });
+      assert.equal(entries.get("appearance.turnStatsRow")!.value, true);
+      assert.deepEqual(origin("memory.loadingEnabled"), {
+        scope: "shared",
+        source: "box",
+      });
+      assert.deepEqual(origin("permanentAssistant.modelId"), {
+        scope: "shared",
+        source: "default",
+      });
+      assert.deepEqual(origin("browserTools.headed"), {
+        scope: "box",
+        source: "box",
+      });
+
+      // settings_update's saved entries come from the same builder.
+      const updated = await call(settingsUpdate, {
+        changes: [{ path: "profile.displayName", value: "Shared person" }],
+      });
+      assert.deepEqual(box.writes, [
+        [{ id: "profile.displayName", value: "Shared person" }],
+      ]);
+      assert.deepEqual(updated.saved, [
+        {
+          path: "profile.displayName",
+          label: "Display name",
+          access: "value",
+          type: "string",
+          value: "Shared person",
+          scope: "shared",
+          source: "gateway",
+        },
+      ]);
+    } finally {
+      box.uninstall();
+      rmSync(overridesPath, { force: true });
+    }
+    assert.deepEqual(keysOf(await read(KINDS)), TODAY);
+  });
+});

@@ -29,7 +29,7 @@ import {
   forgejoRequest,
   normalizeForgejoBaseUrl,
 } from "./forgejoClient.ts";
-import { createPrivateJsonFile } from "./privateJsonFile.ts";
+import { createIntegrationSettingsFile } from "./gatewaySettingsResolution.ts";
 import { forgejoGatewayTransport } from "./remoteForgejo.ts";
 import {
   GATEWAY_STATUS_UNAVAILABLE,
@@ -81,19 +81,34 @@ function normalizeStored(
 /**
  * Parsed settings, kept in memory because `getForgejoBaseUrl()` sits on read
  * paths that run per Task link (external-link classification). In-process
- * writes refresh it; it does not track external file edits.
+ * writes refresh it; it does not track external file edits. It holds the
+ * file's own normalized values: gateway client mode resolves the shared
+ * fields over it on each behaviour read.
  */
 let cached: StoredForgejoSettings | undefined;
 // A learned value can take effect in memory even if writing it failed.
 let gatewayBaseUrlPending = false;
 
-const privateFile = createPrivateJsonFile(
+const privateFile = createIntegrationSettingsFile(
+  "forgejo",
   FORGEJO_SETTINGS_PATH,
   "Forgejo settings",
+  (parsed) => {
+    const { enabled, defaultOwner } = normalizeStored(
+      parsed as ForgejoConfigFile | undefined,
+    );
+    return { enabled, defaultOwner };
+  },
 );
 
+/** Writers' read-modify-write: the file's own values. */
+function readStored(): StoredForgejoSettings {
+  return (cached ??= privateFile.readRaw(normalizeStored));
+}
+
+/** Behaviour: the shared fields resolved in gateway client mode. */
 function readPrivate(): StoredForgejoSettings {
-  return (cached ??= privateFile.read(normalizeStored));
+  return privateFile.resolve(readStored(), normalizeStored);
 }
 
 function writePrivate(next: StoredForgejoSettings): void {
@@ -112,7 +127,7 @@ function effectiveBaseUrl(settings: StoredForgejoSettings): {
 }
 
 function setGatewayBaseUrl(gatewayBaseUrl: string | undefined): void {
-  const current = readPrivate();
+  const current = readStored();
   const changed = current.gatewayBaseUrl !== gatewayBaseUrl;
   if (!changed && !gatewayBaseUrlPending) return;
   const next = { ...current };
@@ -182,7 +197,7 @@ export function updateForgejoSettings(
 ): ForgejoSettings {
   const clientMode = forgejoGatewayTransport() !== null;
   if (clientMode && patch.token?.trim()) throw new Error(GATEWAY_TOKEN_TEXT);
-  const current = readPrivate();
+  const current = readStored();
   const askedUrl =
     patch.baseUrl === undefined
       ? undefined

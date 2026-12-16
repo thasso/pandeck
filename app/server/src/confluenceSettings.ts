@@ -24,7 +24,7 @@ import { atlassianFetch } from "./atlassian/atlassianFetch.ts";
 import { CONFLUENCE_HOST, DATA_DIR } from "./config.ts";
 import type { ConfluenceApiConfig } from "./atlassian/confluenceClient.ts";
 import { getJiraCredsIfAvailable } from "./jiraSettings.ts";
-import { createPrivateJsonFile } from "./privateJsonFile.ts";
+import { createIntegrationSettingsFile } from "./gatewaySettingsResolution.ts";
 import {
   lastAtlassianStatus,
   remoteIntegrationPort,
@@ -36,16 +36,21 @@ interface ConfluenceSettingsFile {
   enabled?: boolean;
 }
 
-const privateFile = createPrivateJsonFile(
+const normalizeStored = (
+  parsed: ConfluenceSettingsFile | undefined,
+): Required<ConfluenceSettingsFile> => ({ enabled: Boolean(parsed?.enabled) });
+
+const privateFile = createIntegrationSettingsFile(
+  "confluence",
   CONFLUENCE_SETTINGS_PATH,
   "Confluence settings",
+  (parsed) => normalizeStored(parsed as ConfluenceSettingsFile | undefined),
 );
 const writePrivate = privateFile.write;
 
+/** Behaviour: `enabled` resolved in gateway client mode. */
 function readPrivate(): Required<ConfluenceSettingsFile> {
-  return privateFile.read((parsed: ConfluenceSettingsFile | undefined) => ({
-    enabled: Boolean(parsed?.enabled),
-  }));
+  return privateFile.read(normalizeStored);
 }
 
 export function getConfluenceSettings(): ConfluenceSettings {
@@ -66,7 +71,7 @@ export function getConfluenceSettings(): ConfluenceSettings {
 export function updateConfluenceSettings(
   patch: ConfluenceSettingsPatch,
 ): ConfluenceSettings {
-  const current = readPrivate();
+  const current = privateFile.readRaw(normalizeStored);
   writePrivate({ enabled: patch.enabled ?? current.enabled });
   return getConfluenceSettings();
 }

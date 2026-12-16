@@ -26,6 +26,8 @@ import {
   updateContext7Settings,
 } from "./context7Settings.ts";
 import { errorText } from "./errors.ts";
+import { settingsResolutionActive } from "./gatewaySettingsResolution.ts";
+import { announceActive, saveActive } from "./gatewaySettingsSync.ts";
 import { redactSecretsWith, storedSecretForms } from "./secretRedaction.ts";
 import {
   testForgejoSettings,
@@ -36,7 +38,7 @@ import { testGoogleSettings, updateGoogleSettings } from "./googleSettings.ts";
 import { notifyIntegrationToolsChanged } from "./integrationToolChanges.ts";
 import { onboardingState } from "./onboarding.ts";
 import { testJiraSettings, updateJiraSettings } from "./jiraSettings.ts";
-import { getSettings, updateSettings } from "./settings.ts";
+import { getAppSections, getSettings, updateSettings } from "./settings.ts";
 import { testSlackSettings, updateSlackSettings } from "./slackSettings.ts";
 import { testTempoSettings, updateTempoSettings } from "./tempoSettings.ts";
 import { appSettingsPatchError } from "./validateClientMessage.ts";
@@ -182,8 +184,42 @@ export function assistantChangeRotates(
  * and are announced, so clients never show stale values; the write's own error
  * is what then throws. When every write lands but an effect fails, the throw
  * says the settings were saved and names what failed.
+ *
+ * In gateway client mode with resolution active, each changed leaf goes where
+ * its value comes from: a shared leaf to the gateway or this box's existing
+ * override, a box leaf to `app.json` (`gatewaySettingsSync.ts`). Otherwise
+ * this is the local save, persisting app sections before its first `await`.
  */
-export async function saveSettings(patch: SettingsPatch): Promise<AppSettings> {
+export function saveSettings(patch: SettingsPatch): Promise<AppSettings> {
+  if (!settingsResolutionActive()) return saveSettingsLocally(patch);
+  // A queued save runs later than its patch was built. Path-addressed writes
+  // are applied again to the settings as they are then, so the rest of a
+  // section copied at build time never reverts a save queued ahead (F005).
+  // Only app sections are copied, so no integration file is read for it.
+  const patchNow = (): SettingsPatch => {
+    const writes = PATH_WRITES.get(patch);
+    return writes ? settingsPatchForWrites(writes, getAppSections()) : patch;
+  };
+  return saveActive(
+    () => {
+      const now = patchNow();
+      const appPatch: Partial<AppSettings> = {};
+      const integrationPatches: [IntegrationKey, Record<string, unknown>][] =
+        [];
+      for (const key of Object.keys(now) as (keyof AppSettings)[]) {
+        if (now[key] === undefined) continue;
+        if (isIntegrationKey(key))
+          integrationPatches.push([key, now[key] as Record<string, unknown>]);
+        else Object.assign(appPatch, { [key]: now[key] });
+      }
+      return { appPatch, integrationPatches };
+    },
+    INTEGRATION_WRITERS as Record<IntegrationKey, (patch: unknown) => unknown>,
+    () => saveSettingsLocally(patchNow()),
+  );
+}
+
+async function saveSettingsLocally(patch: SettingsPatch): Promise<AppSettings> {
   const appPatch: Partial<AppSettings> = {};
   const integrationKeys: IntegrationKey[] = [];
   for (const key of Object.keys(patch) as (keyof AppSettings)[]) {
@@ -233,7 +269,9 @@ export async function saveSettings(patch: SettingsPatch): Promise<AppSettings> {
 export async function announceSettingsWritten(
   sections: (keyof AppSettings)[],
 ): Promise<void> {
-  const failures = await settingsWritten(sections);
+  const failures = settingsResolutionActive()
+    ? await announceActive(sections, () => settingsWritten(sections))
+    : await settingsWritten(sections);
   if (failures.length > 0) throw new Error(failures.join("; "));
 }
 
@@ -244,7 +282,7 @@ export async function announceSettingsWritten(
  */
 async function settingsWritten(
   sections: (keyof AppSettings)[],
-  assistantBefore?: AppSettings["permanentAssistant"],
+  assistantBefore?: AppSettings["permanentAssistant"] | boolean,
 ): Promise<string[]> {
   const failures: string[] = [];
   const effect = async (name: string, run: () => unknown): Promise<void> => {
@@ -257,7 +295,9 @@ async function settingsWritten(
   const wrote = (key: keyof AppSettings) => sections.includes(key);
   if (assistantBefore && wrote("permanentAssistant"))
     await effect("restarting the Personal Assistant", async () => {
+      // `true`: the caller decided from values it captured (gateway mode).
       if (
+        assistantBefore !== true &&
         !assistantChangeRotates(
           assistantBefore,
           getSettings().permanentAssistant,
@@ -300,6 +340,17 @@ async function settingsWritten(
   return failures;
 }
 
+/**
+ * The effects and announcement of a gateway-mode settings change, with the
+ * Personal Assistant restart decided by the caller (`gatewaySettingsSync.ts`).
+ */
+export function runSettingsEffects(
+  sections: (keyof AppSettings)[],
+  rotate: boolean,
+): Promise<string[]> {
+  return settingsWritten(sections, rotate);
+}
+
 /** One path-addressed write, as an agent states it. */
 export interface SettingWrite {
   path: string;
@@ -307,15 +358,20 @@ export interface SettingWrite {
   value: unknown;
 }
 
+/** The path-addressed writes each {@link settingsPatchForWrites} patch states. */
+const PATH_WRITES = new WeakMap<SettingsPatch, readonly SettingWrite[]>();
+
 /**
  * Turn path-addressed writes into a {@link SettingsPatch}, checking each
  * against its registry descriptor. App sections are replaced whole by
- * `updateSettings`, so a leaf write carries the rest of its current section.
+ * `updateSettings`, so a leaf write carries the rest of its current section;
+ * `saveSettings` remembers the writes, so a save that waits in the gateway
+ * mode queue re-applies them to the settings it then finds.
  * Throws on the first write that cannot be made.
  */
 export function settingsPatchForWrites(
   writes: readonly SettingWrite[],
-  current: AppSettings = getSettings(),
+  current: Partial<AppSettings> = getSettings(),
 ): SettingsPatch {
   const patch: Record<string, unknown> = {};
   for (const { path, value } of writes) {
@@ -352,6 +408,10 @@ export function settingsPatchForWrites(
   );
   const reason = appSettingsPatchError(appPatch);
   if (reason) throw new Error(reason);
+  PATH_WRITES.set(
+    patch as SettingsPatch,
+    writes.map(({ path, value }) => ({ path, value: structuredClone(value) })),
+  );
   return patch as SettingsPatch;
 }
 

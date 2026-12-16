@@ -2167,45 +2167,50 @@ path above.
   malformed or duplicate record makes the whole store unavailable until the edge
   restarts, every method refused `settings_unavailable` and the file untouched,
   so an unreadable profile never looks uninitialized. A profile stays when its
-  user is removed, inert.
+  user is removed, inert. Boxes resolve their shared settings from an
+  initialized profile (`settings.md` "Gateway client mode: shared settings"); no
+  box initializes or replaces one before PR3.
 - **Box settings mirror** (1.19, Task-1652; `gatewaySettingsMirror.ts`, driven
-  by `gatewayClientLink.ts`, client mode only). Inert in PR1: nothing resolves a
-  setting from it and the box writes no profile. Its edge capability is
-  `unknown` from boot until the first published connection, then `supported` or
-  `unsupported` from each published handshake (1.19 or later), in memory only; a
-  disconnect keeps it. An `unsupported` edge gets no settings call, no timer and
-  no cache write. Against a supported edge the catch-up starts after the
-  connection is published and `ready` resolved, never awaited: a digest when the
-  cache is this user's, otherwise a snapshot. Each `settings.subscribe` and
-  `settings.items` is a logical read bounded at 15 s; a timeout sends a cancel
-  and a late answer is never decoded. The raw request behind it stays unretired
-  until the edge answers or the connection ends, and at most one is unretired
-  per connection (`SETTINGS_RAW_MAX`): a due retry, a gap catch-up or a
-  coalesced follow-up waits for its retirement and then starts at once if due,
-  never ending the link or touching model, lease, tool or control work. One
-  catch-up runs at a time per connection, with one coalesced follow-up, snapshot
-  over digest. Only a committed subscribe answer (snapshot or digest) sets the
-  namespace and `seq` baseline; pushes and `settings.items` never switch the
-  namespace or lower the baseline. Within one namespace the baseline never moves
-  backwards (AC15 is scoped to a namespace, as the requester ruled on
-  2026-12-15). A snapshot of another namespace starts that namespace's own
-  baseline, even a lower one, and replaces the copy, its tombstones and the
-  cache whole with one change. A digest with a lower revision than the cache's,
-  more than 512 changed ids, an items answer missing a requested id, a refused,
-  undecodable or timed-out read, a namespace change or an overflow (256 held
-  frames, 1024 tombstones) falls back to a snapshot; a failed snapshot retries
-  after 5 s, 30 s, 2 min, then every 5 min. Pushes are held before their
-  connection's first answer and while a read is in flight, deletes among them
-  kept as tombstones of their namespace so no answer of that namespace
-  resurrects them; while `stale` with no read they are dropped for the next
-  catch-up. A push of another namespace takes a snapshot whatever its `seq`. An
-  answer becomes `current`, announced and cached only once every held frame
-  applied in order on top of it; a held frame of another namespace, a gap among
-  them (a digest when the cache is this user's in that namespace, else a
-  snapshot) or an undecodable frame meanwhile keeps the last copy and takes that
-  follow-up instead. Each published connection is a generation: its end drops
-  held frames, tombstones, the timer and the guard, and no answer of an ended
-  one applies. The last complete copy is
+  by `gatewayClientLink.ts`, client mode only). Shared settings resolve from it
+  while the profile is initialized, and a shared save is one plain
+  `settings.write` (`settings.md` "Gateway client mode: shared settings"). A
+  write goes out only while the copy is `current` against a supported edge, and
+  its echo counts only in the namespace, user and generation it was sent in
+  (`writeFence`, `awaitRevisions`). Its edge capability is `unknown` from boot
+  until the first published connection, then `supported` or `unsupported` from
+  each published handshake (1.19 or later), in memory only; a disconnect keeps
+  it. An `unsupported` edge gets no settings call, no timer and no cache write.
+  Against a supported edge the catch-up starts after the connection is published
+  and `ready` resolved, never awaited: a digest when the cache is this user's,
+  otherwise a snapshot. Each `settings.subscribe` and `settings.items` is a
+  logical read bounded at 15 s; a timeout sends a cancel and a late answer is
+  never decoded. The raw request behind it stays unretired until the edge
+  answers or the connection ends, and at most one is unretired per connection
+  (`SETTINGS_RAW_MAX`): a due retry, a gap catch-up or a coalesced follow-up
+  waits for its retirement and then starts at once if due, never ending the link
+  or touching model, lease, tool or control work. One catch-up runs at a time
+  per connection, with one coalesced follow-up, snapshot over digest. Only a
+  committed subscribe answer (snapshot or digest) sets the namespace and `seq`
+  baseline; pushes and `settings.items` never switch the namespace or lower the
+  baseline. Within one namespace the baseline never moves backwards (AC15 is
+  scoped to a namespace, as the requester ruled on 2026-12-15). A snapshot of
+  another namespace starts that namespace's own baseline, even a lower one, and
+  replaces the copy, its tombstones and the cache whole with one change. A
+  digest with a lower revision than the cache's, more than 512 changed ids, an
+  items answer missing a requested id, a refused, undecodable or timed-out read,
+  a namespace change or an overflow (256 held frames, 1024 tombstones) falls
+  back to a snapshot; a failed snapshot retries after 5 s, 30 s, 2 min, then
+  every 5 min. Pushes are held before their connection's first answer and while
+  a read is in flight, deletes among them kept as tombstones of their namespace
+  so no answer of that namespace resurrects them; while `stale` with no read
+  they are dropped for the next catch-up. A push of another namespace takes a
+  snapshot whatever its `seq`. An answer becomes `current`, announced and cached
+  only once every held frame applied in order on top of it; a held frame of
+  another namespace, a gap among them (a digest when the cache is this user's in
+  that namespace, else a snapshot) or an undecodable frame meanwhile keeps the
+  last copy and takes that follow-up instead. Each published connection is a
+  generation: its end drops held frames, tombstones, the timer and the guard,
+  and no answer of an ended one applies. The last complete copy is
   `DATA_DIR/settings/gateway-settings.json`
   (`{v: 1, namespace, userId, receivedAt, entries: [{id, revision, value}]}`,
   0600, atomic), written only while `current` and `supported`; a missing,

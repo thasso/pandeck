@@ -20,7 +20,7 @@ import type {
   BraveSettingsPatch,
 } from "@assistant/shared";
 import { DATA_DIR } from "./config.ts";
-import { createPrivateJsonFile } from "./privateJsonFile.ts";
+import { createIntegrationSettingsFile } from "./gatewaySettingsResolution.ts";
 import { deadlineSignal } from "./httpRetry.ts";
 import { keyedGatewayCall, keyedGatewayPort } from "./remoteKeyedApi.ts";
 import {
@@ -38,9 +38,18 @@ interface BraveConfigFile {
   apiKey?: string;
 }
 
-const privateFile = createPrivateJsonFile(BRAVE_CONFIG_PATH, "Brave config");
+const privateFile = createIntegrationSettingsFile(
+  "brave",
+  BRAVE_CONFIG_PATH,
+  "Brave config",
+  (parsed) => ({
+    enabled: normalizeConfig((parsed as BraveConfigFile | undefined) ?? {})
+      .enabled,
+  }),
+);
 const writeFile = privateFile.write;
 
+/** Behaviour: `enabled` resolved in gateway client mode. */
 function readFile(): BraveConfigFile {
   return privateFile.read(
     (parsed: BraveConfigFile | undefined) => parsed ?? {},
@@ -76,7 +85,10 @@ export function getBraveSettings(): BraveSettings {
 export function updateBraveSettings(patch: BraveSettingsPatch): BraveSettings {
   if (keyedGatewayPort() && patch.apiKey?.trim())
     throw new Error(GATEWAY_KEY_TEXT);
-  const current = normalizeConfig(readFile());
+  // The file as stored: a write keeps every shared field's raw value.
+  const current = normalizeConfig(
+    privateFile.readRaw((parsed: BraveConfigFile | undefined) => parsed ?? {}),
+  );
   // `applyPatch`, not a spread: `clearApiKey` must REMOVE the stored key, and a
   // plain spread would leave it present-and-undefined.
   const next: BraveConfigFile = applyPatch(current, {

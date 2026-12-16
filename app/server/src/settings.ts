@@ -71,6 +71,7 @@ import {
   readStoredAppSettings,
   writeStoredAppSettings,
 } from "./appSettingsFile.ts";
+import { resolvedStoredAppSettings } from "./gatewaySettingsResolution.ts";
 import { applyAccountPinRuleDeep } from "./compatibleSettingsPins.ts";
 import { scheduleStore } from "./db/scheduleStore.ts";
 import { getBraveSettings } from "./braveSettings.ts";
@@ -654,12 +655,28 @@ function storedScheduleSettings(
   return stored;
 }
 
+/** The `AppSettings` sections `app.json` holds, integrations excluded. */
+type AppSections = Omit<
+  AppSettings,
+  | "jira"
+  | "confluence"
+  | "tempo"
+  | "google"
+  | "slack"
+  | "brave"
+  | "context7"
+  | "github"
+  | "forgejo"
+>;
+
 /**
- * Current settings, with defaults filled in for any missing section. Opens
- * (and migrates) the database on first use: Pause all is read from it.
+ * Every app section as `getSettings` projects it from a stored shape, with
+ * defaults filled in; `paused` is the schedule store's Pause all.
  */
-export function getSettings(publicBaseUrl?: string): AppSettings {
-  const stored = readStoredAppSettings();
+export function appSectionsFromStored(
+  stored: Partial<AppSettings>,
+  paused: boolean,
+): AppSections {
   return {
     models: { ...DEFAULT_MODEL_SETTINGS, ...(stored.models ?? {}) },
     accountRouting: normalizeAccountRoutingSettings(stored.accountRouting),
@@ -711,7 +728,7 @@ export function getSettings(publicBaseUrl?: string): AppSettings {
     backgroundWork: normalizeBackgroundWorkSettings(stored.backgroundWork),
     schedules: {
       ...normalizeScheduleSettings(stored.schedules),
-      paused: scheduleStore.paused(),
+      paused,
     },
     claudeSdk: { ...DEFAULT_CLAUDE_SDK_SETTINGS, ...(stored.claudeSdk ?? {}) },
     worktrees: normalizeWorktreeSettings(stored.worktrees),
@@ -732,6 +749,18 @@ export function getSettings(publicBaseUrl?: string): AppSettings {
     appearance: normalizeAppearanceSettings(stored.appearance),
     profile: profileSettingsProjection(stored.profile),
     knowledgeBase: knowledgeBaseSettingsFromStored(stored.knowledgeBase),
+  };
+}
+
+/**
+ * Current settings, with defaults filled in for any missing section. Opens
+ * (and migrates) the database on first use: Pause all is read from it. In
+ * gateway client mode shared settings resolve from the gateway profile and
+ * this box's overrides (`gatewaySettingsResolution.ts`).
+ */
+export function getSettings(publicBaseUrl?: string): AppSettings {
+  return {
+    ...getAppSections(),
     // Integration settings and secrets have dedicated private storage under
     // DATA_DIR/settings and their own update functions, so they are read here
     // rather than from the app-settings file.
@@ -748,6 +777,17 @@ export function getSettings(publicBaseUrl?: string): AppSettings {
 }
 
 /**
+ * The app sections of {@link getSettings}, from `app.json` (resolved in
+ * gateway client mode) and Pause all only: no integration file is read.
+ */
+export function getAppSections(): AppSections {
+  return appSectionsFromStored(
+    resolvedStoredAppSettings(),
+    scheduleStore.paused(),
+  );
+}
+
+/**
  * Merge a patch into the stored settings (each provided section replaces the
  * existing one), persist atomically, and return the new settings. Throws if the
  * file cannot be written — the caller decides what the client sees.
@@ -758,7 +798,28 @@ export function getSettings(publicBaseUrl?: string): AppSettings {
  * once committed it stands even when the final read throws.
  */
 export function updateSettings(patch: Partial<AppSettings>): AppSettings {
-  const stored = readStoredAppSettings();
+  writeStoredAppSettings(settingsAfterPatch(readStoredAppSettings(), patch));
+  invalidateUserProfileCache();
+  invalidateKnowledgeBaseSettingsCache();
+  if (typeof patch.schedules?.paused === "boolean")
+    scheduleStore.setPaused(
+      patch.schedules.paused,
+      Date.now(),
+      normalizeScheduleSettings(patch.schedules).graceWindowMinutes * 60_000,
+    );
+  return getSettings();
+}
+
+/**
+ * The stored document after `patch`, as `updateSettings` writes it: each
+ * provided section normalized and replacing the stored one, then the
+ * account pin rules over the whole tree. Writes nothing; throws when the
+ * Personal Assistant's new working directory is unusable.
+ */
+export function settingsAfterPatch(
+  stored: Partial<AppSettings>,
+  patch: Partial<AppSettings>,
+): Record<string, unknown> {
   const assistant = patch.permanentAssistant
     ? { ...DEFAULT_PERMANENT_ASSISTANT_SETTINGS, ...patch.permanentAssistant }
     : undefined;
@@ -937,7 +998,7 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
   // Both still name the one account a compatible model can run on (rule P,
   // `compatibleSettingsPins.ts`).
   const { peerSpawnRuntimes: _peerRows, ...slotted } = persisted;
-  writeStoredAppSettings({
+  return {
     ...sanitizeSlotPinsDeep(slotted),
     ...(persisted.peerSpawnRuntimes
       ? {
@@ -946,14 +1007,5 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
           ),
         }
       : {}),
-  });
-  invalidateUserProfileCache();
-  invalidateKnowledgeBaseSettingsCache();
-  if (typeof patch.schedules?.paused === "boolean")
-    scheduleStore.setPaused(
-      patch.schedules.paused,
-      Date.now(),
-      normalizeScheduleSettings(patch.schedules).graceWindowMinutes * 60_000,
-    );
-  return getSettings();
+  };
 }

@@ -12,7 +12,11 @@ import { realpathSync, statSync } from "node:fs";
 import { userHomeDir } from "./userHome.ts";
 import { isAbsolute, join, resolve } from "node:path";
 import type { KnowledgeBaseSettings } from "@assistant/shared";
-import { APP_SETTINGS_PATH, readStoredAppSettings } from "./appSettingsFile.ts";
+import { APP_SETTINGS_PATH } from "./appSettingsFile.ts";
+import {
+  resolutionEpoch,
+  resolvedStoredAppSettings,
+} from "./gatewaySettingsResolution.ts";
 import { DATA_DIR } from "./config.ts";
 import { KB_REPO_DIR_NAME } from "./knowledgeBaseContract.ts";
 
@@ -96,10 +100,11 @@ export function knowledgeBaseSettingsFromStored(
 
 function current() {
   const stat = statSync(APP_SETTINGS_PATH, { throwIfNoEntry: false });
-  const identity = stat ? `${stat.ino}:${stat.size}:${stat.mtimeMs}` : "absent";
+  // `enabled` is gateway-resolved too: the resolution inputs count.
+  const identity = `${stat ? `${stat.ino}:${stat.size}:${stat.mtimeMs}` : "absent"}@${resolutionEpoch()}`;
   if (cached?.identity === identity) return remember(cached.settings);
   const settings = knowledgeBaseSettingsProjection(
-    readStoredAppSettings().knowledgeBase,
+    resolvedStoredAppSettings().knowledgeBase,
   );
   cached = { identity, settings };
   return remember(settings);

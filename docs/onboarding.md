@@ -60,7 +60,10 @@ mode 0600. It only moves forward: `pending → setup → complete`.
   latter two start at high thinking, clamped to what the model supports. A
   stored slot that can run is never touched. The runnability check is async, so
   the write re-reads the slot in its synchronous step and leaves a model another
-  writer saved meanwhile in place. The normal settings effects run.
+  writer saved meanwhile in place. The normal settings effects run. While
+  gateway-resolved settings are active, the pin, the naming and the memory write
+  below are skipped (`settings.md` "Gateway client mode: shared settings", First
+  run).
 - **Naming.** When no Personal Assistant name is saved (none, blank, or the
   default "Personal Assistant"), the server saves **Larry**. It is a leaf write:
   the stored name is re-read and the rest of the section taken from the current

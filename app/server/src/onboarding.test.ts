@@ -130,6 +130,40 @@ function probe(
   };
 }
 
+const OVERRIDES_PATH = join(tmp, "data", "settings", "box-overrides.json");
+
+/**
+ * A gateway settings port over a fixed profile (`initialized`: with
+ * `@profile`, so resolution is active), recording its writes.
+ */
+async function gatewayBox(
+  initialized: boolean,
+  values: Record<string, unknown> = {},
+) {
+  const { installGatewaySettings } = await import("./gatewaySettingsSync.ts");
+  let revision = 0;
+  const entries = new Map(
+    Object.entries({
+      ...(initialized ? { "@profile": { initialized: true } } : {}),
+      ...values,
+    }).map(([id, value]) => [id, { revision: ++revision, value }]),
+  );
+  const writes: unknown[] = [];
+  const uninstall = installGatewaySettings({
+    view: () => ({
+      capability: "supported",
+      state: "current",
+      namespace: "ns",
+      userId: "u1",
+      connectedUserId: "u1",
+      entries,
+    }),
+    subscribe: () => () => {},
+    write: async (upserts) => void writes.push(upserts),
+  });
+  return { writes, uninstall };
+}
+
 /** Put the install into guided setup the way a first run does. */
 async function enterSetup(): Promise<void> {
   initOnboarding(() => FRESH);
@@ -246,6 +280,121 @@ describe("beginning guided setup", () => {
     assert.equal(assistant.name, "Larry");
     assert.equal(assistant.additionalInstructions, "Be brief.");
   });
+
+  test("with gateway settings active, first run writes nothing to app.json (AC18)", async () => {
+    const { installGatewaySettings } = await import("./gatewaySettingsSync.ts");
+    const uninstall = installGatewaySettings({
+      view: () => ({
+        capability: "supported",
+        state: "current",
+        namespace: "ns",
+        userId: "u1",
+        connectedUserId: "u1",
+        entries: new Map([
+          ["@profile", { revision: 1, value: { initialized: true } }],
+        ]),
+      }),
+      subscribe: () => () => {},
+      write: () => Promise.reject(new Error("unexpected gateway write")),
+    });
+    try {
+      initOnboarding(() => FRESH);
+      await persistFirstRunMemoryOptOut();
+      await checkOnboarding(probe(CLAUDE));
+      assert.equal(onboardingState(), "setup");
+      assert.equal(existsSync(APP_SETTINGS_PATH), false);
+    } finally {
+      uninstall();
+    }
+  });
+
+  test("with gateway settings active, first run saves nothing and sends no gateway write (AC18)", async () => {
+    const box = await gatewayBox(true);
+    const service = await import("./settingsService.ts");
+    const saves = vi.spyOn(service, "saveSettings");
+    try {
+      initOnboarding(() => FRESH);
+      await persistFirstRunMemoryOptOut();
+      await checkOnboarding(probe(CLAUDE));
+      assert.equal(onboardingState(), "setup");
+      assert.equal(saves.mock.calls.length, 0);
+      assert.deepEqual(box.writes, []);
+      assert.equal(existsSync(APP_SETTINGS_PATH), false);
+      assert.equal(existsSync(OVERRIDES_PATH), false);
+    } finally {
+      saves.mockRestore();
+      box.uninstall();
+    }
+  });
+
+  test("with a gateway port installed but inactive, first run writes app.json as today (AC18)", async () => {
+    const box = await gatewayBox(false);
+    try {
+      initOnboarding(() => FRESH);
+      await persistFirstRunMemoryOptOut();
+      await checkOnboarding(probe(CLAUDE));
+      assert.equal(onboardingState(), "setup");
+      const stored = readStoredAppSettings();
+      assert.equal(stored.permanentAssistant?.name, "Larry");
+      assert.equal(stored.permanentAssistant?.modelId, "opus");
+      assert.equal(stored.memory?.loadingEnabled, false);
+      assert.deepEqual(box.writes, []);
+    } finally {
+      box.uninstall();
+    }
+  });
+
+  for (const files of ["absent", "present"] as const)
+    test(`with gateway settings active, an unrunnable gateway PA slot is left alone: no gateway write, no override, app.json untouched (files ${files}; AC18)`, async () => {
+      const box = await gatewayBox(true, {
+        "permanentAssistant.provider": "openai-codex",
+        "permanentAssistant.modelId": "gpt-6-luna",
+      });
+      const service = await import("./settingsService.ts");
+      const saves = vi.spyOn(service, "saveSettings");
+      if (files === "present") {
+        mkdirSync(join(tmp, "data", "settings"), { recursive: true });
+        writeFileSync(
+          APP_SETTINGS_PATH,
+          JSON.stringify({ browserTools: { headed: true } }),
+        );
+        writeFileSync(
+          OVERRIDES_PATH,
+          JSON.stringify({
+            v: 1,
+            overrides: { "permanentAssistant.thinkingLevel": "low" },
+          }),
+        );
+      }
+      const bytes = () =>
+        [APP_SETTINGS_PATH, OVERRIDES_PATH].map((path) =>
+          existsSync(path) ? readFileSync(path, "utf8") : undefined,
+        );
+      const before = bytes();
+      try {
+        initOnboarding(() => FRESH);
+        const judged: string[] = [];
+        await checkOnboarding(
+          probe(CLAUDE, (slot) => {
+            judged.push(`${slot.provider}:${slot.modelId}`);
+            return false;
+          }),
+        );
+        // The slot was judged unrunnable, and its repair skipped silently.
+        assert.deepEqual(judged, ["openai-codex:gpt-6-luna"]);
+        assert.equal(onboardingState(), "setup");
+        assert.equal(saves.mock.calls.length, 0);
+        assert.deepEqual(box.writes, []);
+        assert.deepEqual(bytes(), before);
+        const assistant = getSettings().permanentAssistant;
+        assert.equal(assistant.provider, "openai-codex");
+        assert.equal(assistant.modelId, "gpt-6-luna");
+      } finally {
+        saves.mockRestore();
+        box.uninstall();
+        rmSync(OVERRIDES_PATH, { force: true });
+      }
+    });
 
   test("boot turns memory off on a fresh install only", async () => {
     const defaults = getSettings().memory;

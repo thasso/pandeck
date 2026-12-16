@@ -41,7 +41,10 @@ import {
   type ServerMessage,
   type ThinkingLevel,
 } from "@assistant/shared";
-import { readStoredAppSettings } from "./appSettingsFile.ts";
+import {
+  resolvedStoredAppSettings,
+  settingsResolutionActive,
+} from "./gatewaySettingsResolution.ts";
 import { DATA_DIR } from "./config.ts";
 import { errorText } from "./errors.ts";
 
@@ -173,8 +176,10 @@ export function setOnboardingBroadcaster(
 async function nameAssistantIfUnsaved(): Promise<boolean> {
   const { saveSettings, settingsPatchForWrites } =
     await import("./settingsService.ts");
+  // Gateway-resolved settings are the profile's, not a first run's (AC18).
+  if (settingsResolutionActive()) return false;
   // Synchronous from here until the write has landed.
-  const saved = readStoredAppSettings().permanentAssistant?.name?.trim();
+  const saved = resolvedStoredAppSettings().permanentAssistant?.name?.trim();
   if (saved && saved !== DEFAULT_PERMANENT_ASSISTANT_NAME) return false;
   const written = saveSettings(
     settingsPatchForWrites([
@@ -187,7 +192,7 @@ async function nameAssistantIfUnsaved(): Promise<boolean> {
   } catch (err) {
     // The name was saved but an effect after it failed: the naming itself is
     // done and is neither redone nor undone. A write that did not land throws.
-    const now = readStoredAppSettings().permanentAssistant?.name?.trim();
+    const now = resolvedStoredAppSettings().permanentAssistant?.name?.trim();
     if (now !== FIRST_RUN_ASSISTANT_NAME) throw err;
     console.warn(
       `[onboarding] named the assistant, but its follow-up failed: ${errorText(err)}`,
@@ -227,8 +232,10 @@ const FIRST_RUN_MEMORY_KEYS = Object.keys(
 async function turnMemoryOffIfUnchosen(): Promise<void> {
   const { saveSettings, settingsPatchForWrites } =
     await import("./settingsService.ts");
+  // Gateway-resolved settings are the profile's, not a first run's (AC18).
+  if (settingsResolutionActive()) return;
   // Synchronous from here until the write has landed.
-  const stored = () => readStoredAppSettings().memory;
+  const stored = () => resolvedStoredAppSettings().memory;
   const unchosen = FIRST_RUN_MEMORY_KEYS.filter(
     (key) => stored()?.[key] === undefined,
   );
@@ -372,14 +379,14 @@ export function assistantPinFor(
   };
 }
 
-/** The assistant's model slot as the settings FILE holds it (no defaults). */
+/** The assistant's model slot as stored (no defaults), resolved in gateway mode. */
 function storedAssistantSlot(): {
   provider: string | undefined;
   modelId: string | undefined;
   thinkingLevel: string | undefined;
   credentialProfileId: string | undefined;
 } {
-  const stored = readStoredAppSettings().permanentAssistant;
+  const stored = resolvedStoredAppSettings().permanentAssistant;
   return {
     provider: stored?.provider,
     modelId: stored?.modelId,
@@ -428,6 +435,8 @@ async function pinAssistantIfUnrunnable(
   if (!pin) return;
   const { saveSettings, settingsPatchForWrites } =
     await import("./settingsService.ts");
+  // Gateway-resolved settings are the profile's, not a first run's (AC18).
+  if (settingsResolutionActive()) return;
   // Synchronous from here until the write has landed.
   if (!sameSlot(before, storedAssistantSlot())) return;
   const written = saveSettings(

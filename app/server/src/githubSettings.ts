@@ -24,7 +24,7 @@ import {
   githubRequest,
   resolveAuthenticatedLogin,
 } from "./githubClient.ts";
-import { createPrivateJsonFile } from "./privateJsonFile.ts";
+import { createIntegrationSettingsFile } from "./gatewaySettingsResolution.ts";
 import {
   githubGatewayConfigFor,
   githubGatewayConfigIfCovering,
@@ -71,12 +71,20 @@ function normalizeStored(
   };
 }
 
-const privateFile = createPrivateJsonFile(
+const privateFile = createIntegrationSettingsFile(
+  "github",
   GITHUB_SETTINGS_PATH,
   "GitHub settings",
+  (parsed) => {
+    const { enabled, defaultOwner, packageProxyEnabled } = normalizeStored(
+      parsed as GithubConfigFile | undefined,
+    );
+    return { enabled, defaultOwner, packageProxyEnabled };
+  },
 );
 const writePrivate = privateFile.write;
 
+/** Behaviour: the shared fields resolved in gateway client mode. */
 function readPrivate(): StoredGithubSettings {
   return privateFile.read(normalizeStored);
 }
@@ -100,7 +108,8 @@ export function getGithubSettings(): GithubSettings {
 export function updateGithubSettings(
   patch: GithubSettingsPatch,
 ): GithubSettings {
-  const current = readPrivate();
+  // The file as stored: a write keeps every shared field's raw value.
+  const current = privateFile.readRaw(normalizeStored);
   const next: StoredGithubSettings = {
     enabled: patch.enabled ?? current.enabled,
     token: patch.clearToken ? "" : patch.token?.trim() || current.token,
