@@ -44,7 +44,7 @@ import { SessionInboxBar } from "./SessionInboxBar.tsx";
 import {
   arrangeAttention,
   attentionArrangementMoves,
-  attentionGroupKey,
+  attentionDropBand,
   attentionFilterCount,
   attentionHistoryMatches,
   attentionProjectsBySession,
@@ -1265,15 +1265,13 @@ export function SessionInbox({
       if (!over || !onSetInboxPositions) return;
       const group = activeGroups.get(String(active.id));
       if (grouped && group !== activeGroups.get(String(over.id))) return;
-      // The whole band, filtered-out items included, so hidden items keep
-      // their positions. An item the filter hides is in no displayed band, so
-      // it is placed by the same rule that would display it.
-      const bandOf = (item: SessionInboxItem) =>
-        activeGroups.get(inboxItemId(item)) ??
-        attentionGroupKey(item, filters.groupBy, projectForItem);
-      const items = grouped
-        ? inbox.active.filter((item) => bandOf(item) === group)
-        : inbox.active;
+      const items = attentionDropBand(
+        inbox,
+        group ?? "",
+        filters.groupBy,
+        projectForItem,
+        activeGroups,
+      );
       const positions = planInboxDrop(
         items,
         String(active.id),
@@ -1293,7 +1291,7 @@ export function SessionInbox({
       onSetInboxPositions(positions);
     },
     [
-      inbox.active,
+      inbox,
       onSetInboxPositions,
       grouped,
       filters.groupBy,

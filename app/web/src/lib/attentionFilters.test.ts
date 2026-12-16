@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { SessionListItem } from "@assistant/shared";
-import { buildSessionInbox, inboxItemId } from "./sessionInbox.ts";
+import {
+  buildSessionInbox,
+  inboxItemId,
+  planInboxDrop,
+} from "./sessionInbox.ts";
 import {
   arrangeAttention,
+  attentionDropBand,
   attentionFilterCount,
   attentionHistoryMatches,
   attentionProjectsBySession,
@@ -308,5 +313,50 @@ describe("Attention filters and grouping", () => {
         ["idle-old", "idle-new"],
       ]);
     });
+  });
+
+  it("plans a Manual drop in a held band whose member moved to Needs you", () => {
+    const filters = { groupBy: "attention", sort: "manual" } as const;
+    const before = [
+      session({ id: "run-a", isStreaming: true, createdAt: 1 }),
+      session({ id: "run-b", isStreaming: true, createdAt: 2 }),
+    ];
+    const entered = buildSessionInbox(before);
+    const hold = holdAttentionArrangement(
+      arrangeAttention(
+        entered.needsYou,
+        entered.active,
+        filters,
+        () => null,
+        [],
+      ),
+    );
+    const inbox = buildSessionInbox([
+      { ...before[0]!, isStreaming: false, attention: "approval" },
+      before[1]!,
+    ]);
+    expect(inbox.needsYou.map(inboxItemId)).toEqual(["run-a"]);
+    const shown = arrangeAttention(
+      inbox.needsYou,
+      inbox.active,
+      filters,
+      () => null,
+      [],
+      hold,
+    );
+    const displayed = new Map(
+      [...shown.needsYou, ...shown.active].flatMap((group) =>
+        group.items.map((item) => [inboxItemId(item), group.key] as const),
+      ),
+    );
+    const band = attentionDropBand(
+      inbox,
+      "tier-working",
+      "attention",
+      () => null,
+      displayed,
+    );
+    expect(band.map(inboxItemId)).toEqual(["run-b", "run-a"]);
+    expect(planInboxDrop(band, "run-a", "run-b")).toBeDefined();
   });
 });

@@ -2267,7 +2267,10 @@ function workflowRunItem(
  * whenever it started, finished or was read made the list move under the
  * reader; its state is on the card instead.
  */
-function compareInboxItems(a: SessionInboxItem, b: SessionInboxItem): number {
+export function compareInboxItems(
+  a: SessionInboxItem,
+  b: SessionInboxItem,
+): number {
   const position = itemPosition(b) - itemPosition(a);
   if (position !== 0) return position;
   const left = inboxItemId(a);

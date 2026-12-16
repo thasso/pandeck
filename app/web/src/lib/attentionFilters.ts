@@ -4,6 +4,7 @@ import {
   type BacklogProjectFilter,
 } from "./backlogTreeModel.ts";
 import {
+  compareInboxItems,
   inboxItemActivityAt,
   inboxItemId,
   inboxItemTier,
@@ -188,7 +189,7 @@ function projectKey(projectId: string | null): string {
 }
 
 /** The band an item belongs in by its live state, ignoring any hold. */
-export function attentionGroupKey(
+function attentionGroupKey(
   item: SessionInboxItem,
   groupBy: AttentionGroupBy,
   projectFor: (item: SessionInboxItem) => string | null,
@@ -271,6 +272,35 @@ export function arrangeAttention(
         ? [{ key: "all", items: order([...items]) }]
         : [];
   return { needsYou: split(needsYou), active: split(active) };
+}
+
+/**
+ * The items a Manual drop in `band` reorders, in inbox order: every member of
+ * the band as displayed (`displayed`, item id to band key, so a held card
+ * counts where it is shown even after its live state moved it to Needs you),
+ * plus the filtered-out items that would display there, so hidden items keep
+ * their positions. Attention bands span both inbox blocks; ungrouped and
+ * Project bands are drawn from the working set alone, as Needs you never drags.
+ */
+export function attentionDropBand(
+  inbox: Pick<SessionInboxView, "needsYou" | "active">,
+  band: string,
+  groupBy: AttentionGroupBy,
+  projectFor: (item: SessionInboxItem) => string | null,
+  displayed: ReadonlyMap<string, string>,
+): SessionInboxItem[] {
+  if (groupBy === "none") return [...inbox.active];
+  const pool =
+    groupBy === "attention"
+      ? [...inbox.needsYou, ...inbox.active]
+      : inbox.active;
+  return pool
+    .filter(
+      (item) =>
+        (displayed.get(inboxItemId(item)) ??
+          attentionGroupKey(item, groupBy, projectFor)) === band,
+    )
+    .sort(compareInboxItems);
 }
 
 function matches(
