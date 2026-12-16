@@ -350,11 +350,31 @@ export function openMcpGrants(
   };
 
   /** Memory follows the file: access tokens of grants it lost end. */
+  /** Every refresh hash in memory: the grant holding it, current or spent. */
+  let refreshIndex = new Map<
+    string,
+    { grantId: string; spentUntil?: number }
+  >();
+  const indexOf = (state: Grants) => {
+    const index = new Map<string, { grantId: string; spentUntil?: number }>();
+    for (const grant of state.values()) {
+      index.set(grant.refreshHash, { grantId: grant.id });
+      for (const entry of grant.spent)
+        index.set(entry.hash, {
+          grantId: grant.id,
+          spentUntil: entry.expiresAt,
+        });
+    }
+    return index;
+  };
+
   const adopt = (next: Grants): void => {
     grants = next;
+    refreshIndex = indexOf(next);
     for (const id of [...accessOf.keys()])
       if (!live(grants.get(id))) dropAccess(id);
   };
+  refreshIndex = indexOf(grants);
 
   /** Picks up another writer's change before answering from memory. */
   const fresh = (): void => {
@@ -513,15 +533,19 @@ export function openMcpGrants(
       )
         return undefined;
       const hash = sha256(refreshToken);
-      // A token no grant knows, live or spent, is refused from memory: no
-      // lock, no file read for a caller that may hold nothing at all.
+      // Only a token that can change something takes the lock: a live
+      // current one of this client, or a spent one before its own expiry
+      // (reuse). Everything else is refused from memory, with no lock and no
+      // file read; the lock rechecks against the file.
       fresh();
-      const known = [...grants.values()].some(
-        (grant) =>
-          grant.refreshHash === hash ||
-          grant.spent.some((entry) => entry.hash === hash),
-      );
-      if (!known) return undefined;
+      const indexed = refreshIndex.get(hash);
+      const holder = indexed && grants.get(indexed.grantId);
+      const eligible =
+        holder !== undefined &&
+        (indexed!.spentUntil === undefined
+          ? live(holder) && holder.clientIdHash === sha256(clientId)
+          : indexed!.spentUntil > now());
+      if (!eligible) return undefined;
       const rotated = locked((state) => {
         const grant = [...state.values()].find(
           (candidate) => candidate.refreshHash === hash,

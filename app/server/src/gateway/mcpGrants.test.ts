@@ -271,3 +271,23 @@ test("a malformed version 2 file or grant is never written over", () => {
     assert.equal(readFileSync(join(dir, "mcpGrants.json"), "utf8"), text);
   }
 });
+
+test("a known token that cannot change anything is refused without the lock", () => {
+  const { clock, dir, open } = setup();
+  const grants = open();
+  const first = created(grants.create(input()));
+  let current = first;
+  for (let i = 0; i < 3; i++) {
+    clock.advance(MCP_REFRESH_TTL_MS / 2);
+    current = grants.refresh(current.refreshToken, CLIENT)!;
+  }
+  writeFileSync(join(dir, "mcpGrants.json.lock"), "12345\n");
+  // An expired spent token, and the live one from another client: no lock.
+  assert.equal(grants.refresh(first.refreshToken, CLIENT), undefined);
+  assert.equal(grants.refresh(current.refreshToken, "pgmc_other"), undefined);
+  // The live one from its client needs the lock.
+  assert.throws(() => grants.refresh(current.refreshToken, CLIENT), /lock/);
+  rmSync(join(dir, "mcpGrants.json.lock"));
+  // A reopened store indexes what it read.
+  assert.ok(open().refresh(current.refreshToken, CLIENT));
+});

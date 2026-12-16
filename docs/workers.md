@@ -6634,11 +6634,13 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     snapshot undoes another's change; the edge never waits for the lock (a held
     one answers 503 `temporarily_unavailable` on the token endpoint), the admin
     CLI up to 1 s, and a lock left by a crashed writer fails every change closed
-    until an operator removes it. A refresh token no grant holds, live or spent,
-    is refused from memory without the lock or a file read. A change also fails
-    closed on a malformed version 2 document or grant, keeping its bytes.
-    Readers reload the file when another writer replaced it (by inode and
-    mtime), so `gateway-admin --state-dir <edge state> mcp-grants list` and
+    until an operator removes it. Only a refresh token that can change
+    something, a live current one from its own client or a spent one before its
+    own expiry, takes the lock; any other is refused from an in-memory hash
+    index, without the lock or a file read. A change also fails closed on a
+    malformed version 2 document or grant, keeping its bytes. Readers reload the
+    file when another writer replaced it (by inode and mtime), so
+    `gateway-admin --state-dir <edge state> mcp-grants list` and
     `mcp-grants revoke --user <id>` (offboarding: the allow rule alone does not
     end grants) reach a running edge at its next use of the file. A grant past
     its refresh window or 90 days is dropped on the next write. A file of
