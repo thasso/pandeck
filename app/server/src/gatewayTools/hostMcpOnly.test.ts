@@ -165,6 +165,15 @@ test("the edge's MCP-only GitHub tools never reach any client entry point", asyn
       ["github_mutate_issue", "write"],
       ["github_rerun_actions_run", "write"],
       ["github_delete_branch", "write"],
+      // Task-1630: the eight pull-request writes.
+      ["github_create_pull_request", "write"],
+      ["github_edit_pull_request", "write"],
+      ["github_ready_pull_request", "write"],
+      ["github_review_pull_request", "write"],
+      ["github_comment_pull_request", "write"],
+      ["github_resolve_review_thread", "write"],
+      ["github_assign_pull_request", "write"],
+      ["github_close_pull_request", "write"],
     ],
   );
   const client = new Set(host.list(() => true).map((tool) => tool.name));

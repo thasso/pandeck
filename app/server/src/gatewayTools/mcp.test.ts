@@ -15,7 +15,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { afterEach, test, vi } from "vitest";
 import type { ToolDescriptor } from "./descriptor.ts";
-import { createToolHost, NO_SUCH_TOOL, type ToolHost } from "./host.ts";
+import { createToolHost, type ToolHost } from "./host.ts";
 import { createEdgeTools } from "./index.ts";
 import {
   createMcpHandler,
@@ -339,8 +339,9 @@ async function listedBy(atlassianScopes?: readonly string[]) {
   ).result.tools;
 }
 
-test("GitHub writes default off on /mcp, run once enabled, and PR writes remain unknown", async () => {
+test("GitHub writes, the eight pull-request writes included, default off on /mcp and run once enabled", async () => {
   const runArgs = { repo: "acme/web" };
+  const pull = { ...runArgs, number: 1 };
   const writes = {
     github_mutate_issue: {
       ...runArgs,
@@ -350,27 +351,79 @@ test("GitHub writes default off on /mcp, run once enabled, and PR writes remain 
     },
     github_rerun_actions_run: { ...runArgs, runId: 55 },
     github_delete_branch: { ...runArgs, branches: ["topic"] },
+    // Task-1630: the eight pull-request writes joined the policy's writes.
+    github_create_pull_request: {
+      ...runArgs,
+      title: "Through /mcp",
+      head: "topic",
+      base: "main",
+    },
+    github_edit_pull_request: { ...pull, body: "Through /mcp" },
+    github_ready_pull_request: pull,
+    github_review_pull_request: { ...pull, event: "COMMENT" },
+    github_comment_pull_request: { ...pull, body: "Through /mcp" },
+    github_resolve_review_thread: {
+      ...pull,
+      threadId: "PRRT_1",
+      resolved: true,
+    },
+    github_assign_pull_request: { ...pull, addAssignees: ["dev"] },
+    github_close_pull_request: pull,
   };
-  const prWrites = [
-    "github_create_pull_request",
-    "github_edit_pull_request",
-    "github_ready_pull_request",
-    "github_review_pull_request",
-    "github_comment_pull_request",
-    "github_assign_pull_request",
-    "github_close_pull_request",
-    "github_resolve_review_thread",
-  ];
+  let closed = false;
   const fetched = vi
     .spyOn(globalThis, "fetch")
     .mockImplementation(async (input, init) => {
       const { pathname } = new URL(String(input));
-      if (init?.method === "POST")
-        return Response.json(
-          pathname === "/graphql"
-            ? { data: { updateRefs: { clientMutationId: null } } }
-            : {},
-        );
+      const method = init?.method ?? "GET";
+      if (pathname === "/graphql") {
+        const { query } = JSON.parse(String(init?.body)) as { query: string };
+        if (query.includes("updateRefs"))
+          return Response.json({
+            data: { updateRefs: { clientMutationId: null } },
+          });
+        if (query.includes("markPullRequestReadyForReview"))
+          return Response.json({
+            data: {
+              markPullRequestReadyForReview: { pullRequest: { title: "T" } },
+            },
+          });
+        if (query.includes("resolveReviewThread"))
+          return Response.json({
+            data: {
+              resolveReviewThread: {
+                thread: { id: "PRRT_1", isResolved: true },
+              },
+            },
+          });
+        return Response.json({
+          data: {
+            node: {
+              __typename: "PullRequestReviewThread",
+              id: "PRRT_1",
+              isResolved: false,
+              pullRequest: {
+                number: 1,
+                repository: { nameWithOwner: "acme/web" },
+              },
+            },
+          },
+        });
+      }
+      if (method === "PATCH") {
+        if (String(init?.body).includes('"state":"closed"')) closed = true;
+        return Response.json({});
+      }
+      if (method === "POST") return Response.json({});
+      if (pathname === "/repos/acme/web/pulls/1")
+        return Response.json({
+          number: 1,
+          state: closed ? "closed" : "open",
+          draft: true,
+          node_id: "PR_1",
+          head: { ref: "topic", sha: "a".repeat(40) },
+          base: { ref: "main" },
+        });
       if (pathname === "/repos/acme/web")
         return Response.json({ default_branch: "main", node_id: "R_web" });
       if (pathname === "/repos/acme/web/branches/topic")
@@ -423,13 +476,6 @@ test("GitHub writes default off on /mcp, run once enabled, and PR writes remain 
       isError: true,
     });
   }
-  for (const name of prWrites) {
-    assert.ok(!before.some((tool) => tool.name === name), name);
-    assert.deepEqual(await rpc("tools/call", { name, arguments: {} }), {
-      content: [{ type: "text", text: NO_SUCH_TOOL }],
-      isError: true,
-    });
-  }
   assert.equal(credential.mock.calls.length, 0);
   assert.equal(fetched.mock.calls.length, 0);
   for (const [name, args] of Object.entries(writes)) {
@@ -439,15 +485,32 @@ test("GitHub writes default off on /mcp, run once enabled, and PR writes remain 
       after.find((tool) => tool.name === name)?.annotations.readOnlyHint,
       false,
     );
-    assert.equal(
-      (await rpc("tools/call", { name, arguments: args })).isError,
-      undefined,
-    );
+    const result = await rpc("tools/call", { name, arguments: args });
+    assert.equal(result.isError, undefined, result.content?.[0]?.text);
   }
-  assert.equal(credential.mock.calls.length, 3);
-  assert.equal(
-    fetched.mock.calls.filter(([, init]) => init?.method === "POST").length,
-    3,
+  assert.equal(credential.mock.calls.length, 11);
+  // One write each, except edit and close's PATCH (and close's two reads).
+  assert.deepEqual(
+    fetched.mock.calls
+      .map(([input, init]) => [
+        init?.method ?? "GET",
+        new URL(String(input)).pathname,
+      ])
+      .filter(([method]) => method !== "GET"),
+    [
+      ["POST", "/repos/acme/web/issues/1/comments"],
+      ["POST", "/repos/acme/web/actions/runs/55/rerun-failed-jobs"],
+      ["POST", "/graphql"],
+      ["POST", "/repos/acme/web/pulls"],
+      ["PATCH", "/repos/acme/web/pulls/1"],
+      ["POST", "/graphql"],
+      ["POST", "/repos/acme/web/pulls/1/reviews"],
+      ["POST", "/repos/acme/web/issues/1/comments"],
+      ["POST", "/graphql"],
+      ["POST", "/graphql"],
+      ["POST", "/repos/acme/web/issues/1/assignees"],
+      ["PATCH", "/repos/acme/web/pulls/1"],
+    ],
   );
 });
 

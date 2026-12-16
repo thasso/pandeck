@@ -3588,9 +3588,10 @@ and `slack_file_read` (Task-1614, below), four Slack read tools: `slack_search`,
 eleven GitHub read tools (Task-1449, below), `github_list_notifications` on the
 user's personal access token and the `/mcp`-only `github_get_ref_checks`
 snapshot (Task-1551 B1, below), five Google read tools (Task-1574, below), and
-six write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page`,
-`google_gmail_archive` (Task-1576), and the `/mcp`-only `github_mutate_issue`,
-`github_rerun_actions_run` and `github_delete_branch` (Task-1629, below).
+fourteen write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page`,
+`google_gmail_archive` (Task-1576), plus eleven `/mcp`-only GitHub writes. These
+are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
+(Task-1629 B2) and the eight pull-request writes (Task-1630, below).
 
 - **Host** (`gatewayTools/`, loaded only by the edge's composition
   `gatewayEdge.ts`, which both edge entries run): one module per tool
@@ -4000,13 +4001,50 @@ six write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page`,
   and URLs, measure 907,383. A run set whose other strings alone exceed it
   answers the host's too-large text.
 
-  **GitHub writes on `/mcp`** (Task-1629 B2). `github_mutate_issue`,
-  `github_rerun_actions_run` and `github_delete_branch` are `mcpOnly` and
-  default off per user. Enabling one on the gateway page does not change its
-  Pandeck switch. The call writes immediately without a card. It uses the
-  Pandeck operation's inputs with an explicit `owner/repo`, skips the issue
-  card's snapshot read, and never starts a wait for a rerun. None of the eight
-  pull-request write tools is offered on `/mcp`.
+  **GitHub writes on `/mcp`** (Tasks-1629 B2 and 1630). Eleven tools are
+  `mcpOnly` and default off per user: `github_mutate_issue`,
+  `github_rerun_actions_run`, `github_delete_branch`,
+  `github_create_pull_request`, `github_edit_pull_request`,
+  `github_ready_pull_request`, `github_review_pull_request`,
+  `github_comment_pull_request`, `github_resolve_review_thread`,
+  `github_assign_pull_request` and `github_close_pull_request`. Each has its own
+  `/mcp` switch. Enabling one does not change its Pandeck switch. The edge
+  prepares and applies the write in the same call, immediately and without a
+  gateway approval card. Pandeck's own PR tools keep their existing approval
+  cards. Inputs use an explicit `owner/repo`. The edge skips the issue's
+  card-only snapshot read and the PR edit's replaced-description snapshot; a
+  rerun starts no wait.
+
+  Every PR-write answer has `repo` and `summary`; it includes `number` when
+  available and `url` only when a vetted GitHub URL is available. Create also
+  returns `draft`; resolve returns `resolved`. Close returns `closed` and
+  `commentPosted`, plus `branchDeleted` only when deletion was requested. These
+  close facts come from the structured close outcome, not from parsing
+  `summary`. When deletion was requested, a confirmed close with a kept or
+  failed deletion returns `closed: true, branchDeleted: false` and a warning in
+  the summary. A returned result with `closed: false` means the close was not
+  confirmed; if deletion was requested, `branchDeleted` is also false.
+
+  The edge vets a posted closing comment's URL before composing the close note
+  or summary. If it drops the URL, the comment remains reported as posted and
+  the pull-request URL is used as the result URL. This edge-only projection does
+  not change Pandeck's comment or card behavior.
+
+  **Close safety.** `github_close_pull_request` never merges. `deleteBranch`
+  defaults to false and is the explicit request to delete the head after a
+  confirmed close. The edge binds the close to the open pull request's head SHA
+  and checks that it is still open at that head before closing. It keeps a fork
+  or unreported head, a moved tip, a branch used as the head of another open
+  pull request, or a branch targeted as the base of another open pull request.
+  Failed dependency reads also keep the branch. GitHub's head/base checks are
+  snapshots: another pull request can appear between the checks and deletion,
+  and deleting the branch can close it. The delete uses `beforeOid` to refuse a
+  moved branch tip, but that does not close the check-to-delete race. If the
+  confirmed close succeeds but deletion fails, the tool succeeds with
+  `closed: true`, `branchDeleted: false` and a warning. There is no separate
+  `closePullRequests` opt-in for this operation. Resolving a thread uses the
+  GraphQL thread id from `github_get_pull_request` with
+  `includeReviewThreads: true`, not a comment id.
 
   **Write route (C′).** With a usable App connection and a usable PAT, the edge
   checks App installation coverage, not whether the repository is visible to the
@@ -4022,24 +4060,29 @@ six write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page`,
   another route. The route log is `github route <tool> client <id> <route>`: no
   repository, request or credential.
 
-  **Write fence and failures (W-FAIL).** The 45 s call reads and checks first,
+  **Write fence and failures (W-FAIL).** Each 45 s call reads and checks first,
   reserving 22 s for apply. A prepare that settles at or after the budget cannot
-  start apply, even if a read ignored cancellation. Apply starts no new item
-  with less than 7 s left. The edge never retries a write. Cancelling or losing
-  the answer does not prove that a sent write failed; check GitHub before trying
-  again. A prepare refusal says nothing was written. On apply, an unclassified
-  failure says the change may or may not have been applied. The failure mapper
-  uses the chosen credential's remedy for 401, a fixed permission/SSO/rate-limit
-  text for 403 and 429, the not-found text for a read 404 (with a
-  PAT-unavailable hint when applicable), and the status alone for other HTTP
-  failures. Only the core's own refusal/partial text and a write's typed
-  rejection reasons (other 4xx `message` and `errors[].message`, or GraphQL
-  write errors) can add detail. In the answer, the mapper caps the own-text
-  excerpt at 1,000 characters and the rejection excerpt at 500. The raw HTTP
-  diagnostic (including its request path and response body) and the token never
-  reach the answer or logs. Redirects are refused. Result strings and the final
-  JSON pass credential vetting; URLs must be under `https://github.com/`. Each
-  result is limited to 55,000 characters.
+  start apply, even if a read ignored cancellation. Apply starts no new write
+  with less than 7 s left, including after an awaited apply read. Multi-step
+  writes stop at that cutoff and name steps already applied. For PR edits, a
+  successful retarget can remain applied when the body update is skipped or
+  fails. Assignment applies reviewer, team and assignee lists in order. Close
+  posts its optional comment, closes, confirms the close, then may delete the
+  head; a cutoff or failure stops later steps without undoing earlier ones. The
+  edge never retries a write. Cancelling or losing the answer does not prove
+  that a sent write failed; check GitHub before trying again. A prepare refusal
+  says nothing was written. On apply, an unclassified failure says the change
+  may or may not have been applied. The failure mapper uses the chosen
+  credential's remedy for 401, a fixed permission/SSO/rate-limit text for 403
+  and 429, the not-found text for a read 404 (with a PAT-unavailable hint when
+  applicable), and the status alone for other HTTP failures. Only the core's own
+  refusal/partial text and a write's typed rejection reasons (other 4xx
+  `message` and `errors[].message`, or GraphQL write errors) can add detail. In
+  the answer, the mapper caps the own-text excerpt at 1,000 characters and the
+  rejection excerpt at 500. The raw HTTP diagnostic (including its request path
+  and response body) and the token never reach the answer or logs. Redirects are
+  refused. Result strings and the final JSON pass credential vetting; URLs must
+  be under `https://github.com/`. Each result is limited to 55,000 characters.
 
   **Results.** Issue mutations return
   `{repo, operation, number?, summary, url?, newLabels?}` and a partial edit
@@ -4327,23 +4370,22 @@ six write tools: `jira_mutate_issue` (Task-1463), `confluence_mutate_page`,
   Pandeck-hosted tools (Pandeck). A Pandeck-hosted name the edge also offers on
   `/mcp` is one row with both channels: `github_get_ref_checks` is Pandeck's
   tool for Pandeck and the edge's snapshot for `/mcp`, each switched on its own.
-  The same applies to the three GitHub writes, with their `/mcp` cells off by
-  default; the eight PR writes have no available `/mcp` cell. A channel that
-  cannot run a tool is not available and cannot be set. A client-only edge tool
-  (`clientOnly`: Pandeck's Drive and Gmail card previews) is card plumbing, not
-  an agent tool, so it is outside the policy: it has no row, cannot be set, and
-  the host always lists and runs it on the client link, even with every row off.
-  `jira.api` (Task-1399), Pandeck's non-agent Jira reads (Settings, ticket
-  search, Tempo enrichment), is no tool either: it has no row, its caller
-  carries no `exposed` predicate, and the edge always admits it, whatever the
-  Jira tools' switches say. `keyed.api` (Task-1609, Context7 and Brave Search)
-  and `tempo.api` (Task-1608) are host paths too, not tools: Pandeck's
-  `context7_*`, `web_search` and Tempo tools that use them are hosted by Pandeck
-  and have no rows, their callers carry only the service's key, never `exposed`,
-  and only the edge's service switches decide whether they run. Pandeck's
-  Forgejo tools (`forgejo.api`, Task-1607) are not yet covered: they have no
-  rows and their requests name no tool (follow-up Task-1624). The host
-  (`gatewayTools/host.ts`) takes the policy only as each caller's `exposed`
+  The same applies to all eleven GitHub writes, each with a separate `/mcp` cell
+  off by default. A channel that cannot run a tool is not available and cannot
+  be set. A client-only edge tool (`clientOnly`: Pandeck's Drive and Gmail card
+  previews) is card plumbing, not an agent tool, so it is outside the policy: it
+  has no row, cannot be set, and the host always lists and runs it on the client
+  link, even with every row off. `jira.api` (Task-1399), Pandeck's non-agent
+  Jira reads (Settings, ticket search, Tempo enrichment), is no tool either: it
+  has no row, its caller carries no `exposed` predicate, and the edge always
+  admits it, whatever the Jira tools' switches say. `keyed.api` (Task-1609,
+  Context7 and Brave Search) and `tempo.api` (Task-1608) are host paths too, not
+  tools: Pandeck's `context7_*`, `web_search` and Tempo tools that use them are
+  hosted by Pandeck and have no rows, their callers carry only the service's
+  key, never `exposed`, and only the edge's service switches decide whether they
+  run. Pandeck's Forgejo tools (`forgejo.api`, Task-1607) are not yet covered:
+  they have no rows and their requests name no tool (follow-up Task-1624). The
+  host (`gatewayTools/host.ts`) takes the policy only as each caller's `exposed`
   predicate for its channel. Its listings drop what the user turned off. `call`,
   `callForClient`, `prepare`, `apply` and `mcpCall` refuse such a tool right
   after the name lookup, before arguments, file permits, uploads and any
@@ -5619,7 +5661,7 @@ Accepted residuals:
   The approval card lives in Pandeck: the edge forwards an allowlisted request
   from an enrolled client without knowing whether a card approved it, as it does
   for the pull-request flows and `tools.apply`. `github.api` is a client-link
-  method, not a tool. The three GitHub writes the edge runs on `/mcp` ("GitHub
+  method, not a tool. The eleven GitHub writes the edge runs on `/mcp` ("GitHub
   writes on `/mcp`" above) do not use this method. They are never listed by
   `tools.list`; the client tool entry points answer "No such tool." before a
   vault read or upstream request. Pandeck's own same-name tools still use

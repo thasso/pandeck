@@ -44,13 +44,40 @@ import {
   type GithubRefChecksSummary,
   type GithubResponse,
 } from "./githubClient.ts";
-import { githubDeleteBranchAt } from "./githubBranchDelete.ts";
 import {
-  MARK_READY,
-  RESOLVE_REVIEW_THREAD,
-  REVIEW_THREAD_OF,
-  UNRESOLVE_REVIEW_THREAD,
-} from "./githubGraphqlDocuments.ts";
+  applyMarkReady,
+  applyReviewThreadResolution,
+  commentPullRequest,
+  createPullRequest,
+  editPullRequestBody,
+  githubClosePullRequest,
+  githubOpenPullsTargeting,
+  githubPullRequestState,
+  prepareMarkReady,
+  prepareReviewThreadResolution,
+  readPullRequest,
+  readPullRequestBody,
+  replyToReviewComment,
+  retargetPullRequest,
+  reviewCommentBody,
+  submitPullRequestReview,
+  updateAssignees,
+  updateReviewers,
+  type GithubPull,
+} from "./githubPullRequestWrites.ts";
+import {
+  REQUEST_TIMEOUT_MS,
+  pullRequestWriteResult,
+  requestSignal,
+  requireData,
+  requirePullRequestList,
+} from "./hostingRequests.ts";
+import {
+  closePullRequestWith,
+  deleteFinishedHeadBranch,
+  headIsOwnBranch,
+  type BranchDeletionOutcome,
+} from "./pullRequestCloseSequence.ts";
 import {
   CONVERSATION_THREADS,
   GITHUB_THREADS_QUERY,
@@ -83,8 +110,6 @@ import {
   resolveForgejoLogin,
 } from "./forgejoClient.ts";
 import { errorText } from "./errors.ts";
-
-const REQUEST_TIMEOUT_MS = 8_000;
 
 /** The same ref verdict for the provider and agent-facing ref waits. */
 export function githubRefChecksVerdict(
@@ -151,15 +176,6 @@ export function forgejoRefChecksVerdict(
       ...(status.description ? { excerpt: status.description } : {}),
     })),
   };
-}
-
-/** Bound each provider request while still honoring a long-running tool's cancellation. */
-function requestSignal(
-  parentSignal?: AbortSignal,
-  timeoutMs = REQUEST_TIMEOUT_MS,
-): AbortSignal {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return parentSignal ? AbortSignal.any([parentSignal, timeout]) : timeout;
 }
 
 /**
@@ -275,13 +291,13 @@ interface PullRequestReviewInput {
   comments?: PullRequestReviewCommentInput[];
 }
 
-export interface PullRequestReviewersInput {
+interface PullRequestReviewersInput {
   action: "add" | "remove";
   users?: string[];
   teams?: string[];
 }
 
-export interface PullRequestAssigneesInput {
+interface PullRequestAssigneesInput {
   action: "add" | "remove";
   names: string[];
 }
@@ -716,62 +732,6 @@ async function githubPullRequestConversation(
   };
 }
 
-/** Resolve or reopen only a review thread belonging to the approved repository and PR. */
-async function githubSetReviewThreadResolved(
-  ref: Pick<RemoteRepoRef, "owner" | "repo">,
-  config: GithubApiConfig,
-  prNumber: number,
-  threadId: string,
-  resolved: boolean,
-  signal?: AbortSignal,
-): Promise<void> {
-  if (!Number.isSafeInteger(prNumber) || prNumber < 1)
-    throw new Error("number must be a valid pull-request number.");
-  if (typeof threadId !== "string" || !threadId.trim())
-    throw new Error("threadId must be a non-empty review-thread id.");
-  if (typeof resolved !== "boolean")
-    throw new Error("resolved must be a boolean.");
-  const data = await githubGraphql<{
-    node?: {
-      __typename?: string;
-      id?: string;
-      isResolved?: boolean;
-      pullRequest?: {
-        number?: number;
-        repository?: { nameWithOwner?: string };
-      };
-    } | null;
-  }>(config, REVIEW_THREAD_OF, { id: threadId }, requestSignal(signal));
-  const node = data.node;
-  if (
-    node?.__typename !== "PullRequestReviewThread" ||
-    node.id !== threadId ||
-    node.pullRequest?.number !== prNumber ||
-    node.pullRequest.repository?.nameWithOwner?.toLowerCase() !==
-      `${ref.owner}/${ref.repo}`.toLowerCase()
-  )
-    throw new Error(
-      `Review thread does not belong to pull request ${ref.owner}/${ref.repo}#${prNumber}, or is unavailable.`,
-    );
-  if (node.isResolved === resolved) return;
-  const field = resolved ? "resolveReviewThread" : "unresolveReviewThread";
-  const result = await githubGraphql<
-    Record<string, { thread?: { id?: string; isResolved?: boolean } } | null>
-  >(
-    config,
-    resolved ? RESOLVE_REVIEW_THREAD : UNRESOLVE_REVIEW_THREAD,
-    { threadId },
-    requestSignal(signal),
-  );
-  if (
-    result[field]?.thread?.id !== threadId ||
-    result[field]?.thread?.isResolved !== resolved
-  )
-    throw new Error(
-      "GitHub did not confirm the requested review-thread state; read the thread again before retrying.",
-    );
-}
-
 /* ------------------------ Forgejo conversation (REST) ---------------------- */
 
 interface ForgejoComment {
@@ -1009,56 +969,6 @@ interface BranchPullRequests {
  */
 const OPEN_PULL_REQUEST_PAGE_CAP = 20;
 
-/**
- * Is this pull request's head branch really OURS? Both providers list pull
- * requests opened from FORKS beside their own, and a fork may carry a branch of
- * exactly the same name, so the head repository — not just the ref — decides.
- * A head repository that cannot be read (a deleted fork) proves nothing and is
- * therefore excluded rather than assumed to be this repository.
- */
-function headIsOwnBranch(
-  pull: { head?: { ref?: string; repo?: { full_name?: string } | null } },
-  headBranch: string,
-  ref: RemoteRepoRef,
-): boolean {
-  if (pull.head?.ref !== headBranch) return false;
-  const headRepo = pull.head?.repo?.full_name;
-  return (
-    typeof headRepo === "string" &&
-    headRepo.toLowerCase() === `${ref.owner}/${ref.repo}`.toLowerCase()
-  );
-}
-
-/**
- * Provider calls THROW when the API could not be reached or refused, and return
- * `null`/empty only when the answer is genuinely "there is nothing".
- *
- * Swallowing a failure into `null` produced a payload that said "no PR, no CI"
- * — indistinguishable from a clean branch — so an outage rendered as a list of
- * healthy-looking worktrees. The bulk projection turns a throw into an OMITTED
- * row, which the inbox reads as unknown.
- */
-function requireData<T>(res: { data: T } | null, what: string): T {
-  if (!res)
-    throw new Error(`Could not read ${what} from the hosting provider.`);
-  return res.data;
-}
-
-/**
- * A provider list, or a THROW. A body that is not an array was not understood,
- * and "not understood" is not "there are none": treating one as the other let a
- * malformed page end a paged read as if the set were complete, so a first-page
- * match could look like the proven only open pull request while the rest went
- * unread.
- */
-function requirePullRequestList<T>(value: unknown, what: string): T[] {
-  if (!Array.isArray(value))
-    throw new Error(
-      `The hosting provider answered ${what} in a shape this app does not understand.`,
-    );
-  return value as T[];
-}
-
 /* --------------------------- repository capabilities ----------------------- */
 
 /**
@@ -1273,234 +1183,6 @@ export interface PullRequestStackMembers {
     state: "open" | "merged" | "closed";
   }>;
 }
-
-type BranchDeletionOutcome = Pick<
-  Extract<PullRequestMergeResult, { outcome: "merged" }>,
-  "branchDeleted" | "branchDeleteError" | "branchKeptReason"
->;
-
-/**
- * Delete a MERGED or CLOSED pull request's head branch — unless another open
- * pull request still targets it as its base.
- *
- * That is what a stack looks like, native or not: the branch just merged is
- * the base of the pull request above it. A native stack's is retargeted by
- * the time the merge reports done, but a plain chain's is not retargeted at
- * all — deleting its base CLOSES it, for good. So any open dependent keeps
- * the branch, and so does a dependents read that failed: a kept branch costs
- * a later cleanup, a closed pull request costs the work on it.
- */
-async function deleteFinishedHeadBranch(
-  headBranch: string,
-  openPullsTargeting: (branch: string) => Promise<number[]>,
-  remove: () => Promise<BranchDeletionOutcome>,
-): Promise<BranchDeletionOutcome> {
-  let dependents: number[];
-  try {
-    dependents = await openPullsTargeting(headBranch);
-  } catch (err) {
-    return {
-      branchDeleted: false,
-      branchKeptReason: `whether another open pull request targets it could not be checked (${errorText(err)})`,
-    };
-  }
-  if (dependents.length > 0) {
-    const list = dependents.map((number) => `#${number}`).join(", ");
-    return {
-      branchDeleted: false,
-      branchKeptReason: `${list} still ${dependents.length === 1 ? "targets" : "target"} it as base, and deleting it could close ${dependents.length === 1 ? "that pull request" : "them"}; delete it once nothing targets it`,
-    };
-  }
-  return remove();
-}
-
-/**
- * Refuse a close whose target is not the exact OPEN pull request at the exact
- * head the caller decided about. Both providers write the state transition
- * without a precondition of their own, so this pre-read IS the precondition.
- */
-function requireClosablePull(
-  prNumber: number,
-  pull: { state?: string; merged?: boolean; head?: { sha?: string } } | null,
-  expectedHeadSha: string,
-): void {
-  if (!pull) throw new Error(`Pull request #${prNumber} could not be read.`);
-  if (pull.merged === true)
-    throw new Error(`Pull request #${prNumber} is already merged.`);
-  if (pull.state !== "open")
-    throw new Error(
-      `Pull request #${prNumber} is ${pull.state || "not open"}; nothing was closed.`,
-    );
-  const headSha = pull.head?.sha ?? "";
-  if (headSha.toLowerCase() !== expectedHeadSha.toLowerCase())
-    throw new Error(
-      `Pull request #${prNumber} head moved from ${expectedHeadSha} to ${headSha || "an unreported commit"}; nothing was closed.`,
-    );
-}
-
-/** Read the post-write state into an honest result, partials included. */
-function closeResultFrom(
-  prNumber: number,
-  headSha: string,
-  after: { state: string; merged: boolean; headSha: string },
-): PullRequestCloseResult {
-  if (after.merged)
-    throw new Error(
-      `Pull request #${prNumber} merged while it was being closed; it was not closed.`,
-    );
-  if (after.headSha.toLowerCase() !== headSha.toLowerCase())
-    return {
-      number: prNumber,
-      closed: false,
-      headSha,
-      unconfirmedReason: `the close was sent, but the pull request head moved from ${headSha} to ${after.headSha || "an unreported commit"} before closure could be confirmed.`,
-    };
-  if (after.state === "closed")
-    return { number: prNumber, closed: true, headSha };
-  return {
-    number: prNumber,
-    closed: false,
-    headSha,
-    unconfirmedReason: `the close was sent but the pull request still reports state ${after.state || "unknown"}.`,
-  };
-}
-
-/** The provider steps {@link closePullRequestWith} orders for both backends. */
-interface CloseSteps<Pull> {
-  read(): Promise<Pull | null>;
-  postComment(body: string): Promise<{ url?: string }>;
-  close(): Promise<void>;
-  /** The post-write state, in the shape {@link closeResultFrom} reads. */
-  state(pull: Pull | null): { state: string; merged: boolean; headSha: string };
-  openPullsTargeting(branch: string): Promise<number[]>;
-  /** Open pull requests whose head is this repository's `branch`. */
-  openPullsHeadedBy(branch: string): Promise<number[]>;
-  /** Delete `branch` only while it still points at `headSha`. */
-  removeBranch(branch: string, headSha: string): Promise<BranchDeletionOutcome>;
-}
-
-/**
- * Close one pull request: prove the head, post the comment, prove the head
- * again, close, confirm, then delete the head branch when asked. Both
- * providers share this order; only the HTTP calls differ.
- */
-async function closePullRequestWith<
-  Pull extends {
-    state?: string;
-    merged?: boolean;
-    head?: {
-      ref?: string;
-      sha?: string;
-      repo?: { full_name?: string } | null;
-    };
-  },
->(
-  prNumber: number,
-  options: Parameters<GitHostingProvider["closePullRequest"]>[1],
-  ref: RemoteRepoRef,
-  steps: CloseSteps<Pull>,
-): Promise<PullRequestCloseResult> {
-  let before = await steps.read();
-  requireClosablePull(prNumber, before, options.expectedHeadSha);
-  const comment = options.comment?.trim();
-  let commentUrl: string | undefined;
-  /** Appended to a refusal once the comment is already on the pull request. */
-  let commentNote = "";
-  if (comment) {
-    try {
-      commentUrl = (await steps.postComment(comment)).url ?? "";
-    } catch (err) {
-      throw new Error(
-        `The closing comment on pull request #${prNumber} could not be posted (${errorText(err)}); nothing was closed.`,
-      );
-    }
-    commentNote = ` The closing comment was already posted${commentUrl ? ` (${commentUrl})` : ""}.`;
-    // Posting is a full round trip after the head check: prove the head again
-    // so a push that landed meanwhile is refused, not closed unseen.
-    try {
-      before = await steps.read();
-      requireClosablePull(prNumber, before, options.expectedHeadSha);
-    } catch (err) {
-      throw new Error(`${errorText(err)}${commentNote}`);
-    }
-  }
-  const commented = commentUrl !== undefined ? { commentUrl } : {};
-  // A failed close request does not prove the close did not land (a reset
-  // connection, an unreadable answer), so the read below decides.
-  let closeError: unknown;
-  try {
-    await steps.close();
-  } catch (err) {
-    closeError = err;
-  }
-  let result: PullRequestCloseResult;
-  try {
-    const after = steps.state(await steps.read());
-    if (closeError !== undefined && after.state !== "closed")
-      throw new CloseRefused(
-        `${errorText(closeError)} Pull request #${prNumber} is still ${after.merged ? "merged" : after.state || "not closed"}.${commentNote}`,
-      );
-    result = {
-      ...closeResultFrom(prNumber, options.expectedHeadSha, after),
-      ...commented,
-    };
-  } catch (err) {
-    if (err instanceof CloseRefused) throw new Error(err.message);
-    result = {
-      number: prNumber,
-      closed: false,
-      headSha: options.expectedHeadSha,
-      unconfirmedReason:
-        closeError !== undefined
-          ? `the close request failed (${errorText(closeError)}) and whether it landed could not be confirmed (${errorText(err)}).`
-          : `the close was sent but its state could not be confirmed (${errorText(err)}).`,
-      ...commented,
-    };
-  }
-  if (options.deleteBranch !== true) return result;
-  return { ...result, ...(await deleteClosedHeadBranch()) };
-
-  async function deleteClosedHeadBranch(): Promise<BranchDeletionOutcome> {
-    const headBranch = before?.head?.ref ?? "";
-    if (!result.closed)
-      return {
-        branchDeleted: false,
-        branchKeptReason: "closure was not confirmed",
-      };
-    if (!headBranch || !headIsOwnBranch(before!, headBranch, ref))
-      return {
-        branchDeleted: false,
-        branchKeptReason:
-          "the head branch is not one of this repository's own branches (a fork, or unreported)",
-      };
-    // Deleting a branch closes every open pull request whose head it is, so
-    // another one opened from the same branch keeps it, as a dependent does.
-    let sharing: number[];
-    try {
-      sharing = (await steps.openPullsHeadedBy(headBranch)).filter(
-        (number) => number !== prNumber,
-      );
-    } catch (err) {
-      return {
-        branchDeleted: false,
-        branchKeptReason: `whether another open pull request uses it as head could not be checked (${errorText(err)})`,
-      };
-    }
-    if (sharing.length > 0) {
-      const list = sharing.map((number) => `#${number}`).join(", ");
-      return {
-        branchDeleted: false,
-        branchKeptReason: `${list} still ${sharing.length === 1 ? "uses" : "use"} it as head, and deleting it would close ${sharing.length === 1 ? "that pull request" : "them"}`,
-      };
-    }
-    return deleteFinishedHeadBranch(headBranch, steps.openPullsTargeting, () =>
-      steps.removeBranch(headBranch, options.expectedHeadSha),
-    );
-  }
-}
-
-/** A close request that failed and whose pull request reads as still open. */
-class CloseRefused extends Error {}
 
 /**
  * Turn a provider's allow-flags into the supported set, in the shared
@@ -1789,31 +1471,6 @@ export async function hostingProviderForRepo(
 }
 
 /* ---------------------------------- github ---------------------------------- */
-
-interface GithubPull {
-  number: number;
-  title: string;
-  html_url: string;
-  state: string;
-  merged?: boolean;
-  merged_at?: string | null;
-  /** `null` while GitHub is still computing it. */
-  mergeable?: boolean | null;
-  /** `repo` is null when the head fork was deleted; it never proves ownership. */
-  head?: {
-    ref?: string;
-    sha?: string;
-    repo?: { full_name?: string; node_id?: string } | null;
-  };
-  base?: { ref?: string };
-  user?: { login?: string };
-  requested_reviewers?: Array<{ login?: string }>;
-  draft?: boolean;
-  node_id?: string;
-  updated_at?: string;
-  /** GitHub's native stack, when the pull request is in one; see {@link githubStackFrom}. */
-  stack?: unknown;
-}
 
 /**
  * GitHub's `stack` object onto the shared shape — the ONE place that knows
@@ -2643,13 +2300,7 @@ export async function githubPullRequestDescription(
   prNumber: number,
   parentSignal?: AbortSignal,
 ): Promise<string> {
-  const res = await githubRequest<{ body?: string | null }>(
-    config,
-    "GET",
-    `/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/pulls/${prNumber}`,
-    { signal: requestSignal(parentSignal) },
-  );
-  return res.data?.body ?? "";
+  return readPullRequestBody(config, ref, prNumber, parentSignal);
 }
 
 /** The Forgejo twin of {@link githubPullRequestDescription}. */
@@ -2670,12 +2321,6 @@ export async function forgejoPullRequestDescription(
 
 export { githubDeleteBranchAt } from "./githubBranchDelete.ts";
 
-function reviewCommentBody(comment: PullRequestReviewCommentInput): string {
-  return comment.suggestion
-    ? `${comment.body}\n\n\`\`\`suggestion\n${comment.suggestion}\n\`\`\``
-    : comment.body;
-}
-
 function forgejoReviewCommentPayload(comment: PullRequestReviewCommentInput) {
   return {
     path: comment.path,
@@ -2686,11 +2331,6 @@ function forgejoReviewCommentPayload(comment: PullRequestReviewCommentInput) {
   };
 }
 
-/** Generic writes deliberately reject JSON null and retain explicit empty URLs. */
-function pullRequestWriteResult(data: { html_url?: string }): { url?: string } {
-  return data.html_url !== undefined ? { url: data.html_url } : {};
-}
-
 function githubProvider(
   ref: RemoteRepoRef,
   config: GithubApiConfig,
@@ -2699,48 +2339,11 @@ function githubProvider(
   const repoApi = `/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}`;
   const repoWebUrl = `${GITHUB_WEB_BASE}/${ref.owner}/${ref.repo}`;
   const signal = () => requestSignal(parentSignal);
-  // Shared HTTP only: standalone comments and close retain distinct policies.
-  const postPullRequestComment = (prNumber: number, body: string) =>
-    githubRequest<{ html_url?: string }>(
-      config,
-      "POST",
-      `${repoApi}/issues/${prNumber}/comments`,
-      { body: { body }, signal: signal() },
-    );
+  // The pull-request writes and their reads are `githubPullRequestWrites.ts`'s,
+  // each request under its own timeout; this provider maps and evicts.
   /** Open pull requests based on `branch`, which keep it from being deleted. */
-  const openPullsTargeting = async (branch: string): Promise<number[]> =>
-    requirePullRequestList<GithubPull>(
-      requireData(
-        await githubRequest<GithubPull[]>(config, "GET", `${repoApi}/pulls`, {
-          // Any one is enough to keep the branch; the page only bounds how
-          // many the outcome sentence names.
-          query: { state: "open", base: branch, per_page: 10 },
-          signal: signal(),
-        }),
-        "open pull requests",
-      ),
-      "open pull requests",
-    ).map((pull) => pull.number);
-  /** Open pull requests opened from this repository's `branch`. */
-  const openPullsHeadedBy = async (branch: string): Promise<number[]> =>
-    requirePullRequestList<GithubPull>(
-      requireData(
-        await githubRequest<GithubPull[]>(config, "GET", `${repoApi}/pulls`, {
-          // GitHub's head filter names the owner, so a fork's same-named
-          // branch is not listed; the ownership check below still decides.
-          query: {
-            state: "open",
-            head: `${ref.owner}:${branch}`,
-            per_page: 10,
-          },
-          signal: signal(),
-        }),
-        "open pull requests",
-      ),
-      "open pull requests",
-    )
-      .filter((pull) => headIsOwnBranch(pull, branch, ref))
-      .map((pull) => pull.number);
+  const openPullsTargeting = (branch: string): Promise<number[]> =>
+    githubOpenPullsTargeting(config, ref, branch, parentSignal);
   /**
    * The BOUNDED newest-first read behind the tolerant single-result lookup.
    * `state: all` so a merged pull request — the one thing that ends a branch —
@@ -2783,72 +2386,36 @@ function githubProvider(
       >
     > = {
     kind: "github",
-    async submitPullRequestReview(prNumber, input) {
-      const comments = (input.comments ?? []).map((comment) => ({
-        path: comment.path,
-        line: comment.line,
-        side: comment.side ?? "RIGHT",
-        body: reviewCommentBody(comment),
-      }));
-      const res = await githubRequest<{ html_url?: string }>(
+    submitPullRequestReview: (prNumber, input) =>
+      submitPullRequestReview(config, ref, prNumber, input, parentSignal),
+    commentPullRequest: (prNumber, body) =>
+      commentPullRequest(config, ref, prNumber, body, parentSignal),
+    replyToPullRequestReviewComment: (prNumber, commentId, body) =>
+      replyToReviewComment(
         config,
-        "POST",
-        `${repoApi}/pulls/${prNumber}/reviews`,
-        {
-          body: {
-            event: input.event ?? "COMMENT",
-            ...(input.body ? { body: input.body } : {}),
-            ...(comments.length ? { comments } : {}),
-          },
-          signal: signal(),
-        },
-      );
-      return pullRequestWriteResult(res.data);
-    },
-    async commentPullRequest(prNumber, body) {
-      return pullRequestWriteResult(
-        (await postPullRequestComment(prNumber, body)).data,
-      );
-    },
-    async replyToPullRequestReviewComment(prNumber, commentId, body) {
-      const res = await githubRequest<{ html_url?: string }>(
-        config,
-        "POST",
-        `${repoApi}/pulls/${prNumber}/comments/${commentId}/replies`,
-        { body: { body }, signal: signal() },
-      );
-      return pullRequestWriteResult(res.data);
-    },
-    async updatePullRequestReviewers(prNumber, input) {
-      const res = await githubRequest<{ html_url?: string }>(
-        config,
-        input.action === "add" ? "POST" : "DELETE",
-        `${repoApi}/pulls/${prNumber}/requested_reviewers`,
-        {
-          body: {
-            ...(input.users?.length ? { reviewers: input.users } : {}),
-            ...(input.teams?.length ? { team_reviewers: input.teams } : {}),
-          },
-          signal: signal(),
-        },
-      );
-      return pullRequestWriteResult(res.data);
-    },
-    async updatePullRequestAssignees(prNumber, input) {
-      const res = await githubRequest<{ html_url?: string }>(
-        config,
-        input.action === "add" ? "POST" : "DELETE",
-        `${repoApi}/issues/${prNumber}/assignees`,
-        { body: { assignees: input.names }, signal: signal() },
-      );
-      return pullRequestWriteResult(res.data);
-    },
-    async setPullRequestReviewThreadResolved(prNumber, threadId, resolved) {
-      await githubSetReviewThreadResolved(
         ref,
+        prNumber,
+        commentId,
+        body,
+        parentSignal,
+      ),
+    updatePullRequestReviewers: (prNumber, input) =>
+      updateReviewers(config, ref, prNumber, input, parentSignal),
+    updatePullRequestAssignees: (prNumber, input) =>
+      updateAssignees(config, ref, prNumber, input, parentSignal),
+    async setPullRequestReviewThreadResolved(prNumber, threadId, resolved) {
+      const target = await prepareReviewThreadResolution(
         config,
+        ref,
         prNumber,
         threadId,
+        resolved,
+        parentSignal,
+      );
+      if (target.alreadyInState) return;
+      await applyReviewThreadResolution(
+        config,
+        target.threadId,
         resolved,
         parentSignal,
       );
@@ -2914,115 +2481,31 @@ function githubProvider(
       );
     },
     async createPullRequest(input) {
-      const res = await githubRequest<GithubPull>(
-        config,
-        "POST",
-        `${repoApi}/pulls`,
-        {
-          body: {
-            title: input.title,
-            body: input.body ?? "",
-            head: input.head,
-            base: input.base,
-            ...(input.draft !== undefined ? { draft: input.draft } : {}),
-          },
-          signal: signal(),
-        },
+      return toGithubPullRequestInfo(
+        await createPullRequest(config, ref, input, parentSignal),
       );
-      return toGithubPullRequestInfo(res.data);
     },
     async markPullRequestReady(prNumber) {
-      const pull = (
-        await githubRequest<GithubPull>(
-          config,
-          "GET",
-          `${repoApi}/pulls/${prNumber}`,
-          { signal: signal() },
-        )
-      ).data;
-      if (!pull?.node_id)
-        throw new Error(
-          `GitHub pull request #${prNumber} has no GraphQL node id.`,
-        );
-      if (pull.draft !== true) return { title: pull.title };
-      const response = await githubRequest<{
-        data?: {
-          markPullRequestReadyForReview?: { pullRequest?: { title?: string } };
-        };
-        errors?: Array<{ message?: string }>;
-      }>(config, "POST", "/graphql", {
-        body: {
-          query: MARK_READY,
-          variables: { id: pull.node_id },
-        },
-        signal: signal(),
-      });
-      const error = response.data.errors
-        ?.map((item) => item.message)
-        .filter(Boolean)
-        .join("; ");
-      if (error)
-        throw new Error(
-          `GitHub could not mark pull request #${prNumber} ready: ${error}`,
-        );
-      const readyPull =
-        response.data.data?.markPullRequestReadyForReview?.pullRequest;
-      if (!readyPull)
-        throw new Error(
-          `GitHub did not confirm pull request #${prNumber} was marked ready.`,
-        );
-      return { title: readyPull.title ?? pull.title };
-    },
-    async retargetPullRequest(prNumber, base) {
-      await githubRequest(config, "PATCH", `${repoApi}/pulls/${prNumber}`, {
-        body: { base },
-        signal: signal(),
-      });
-    },
-    async pullRequestBody(prNumber) {
-      const res = await githubRequest<{ body?: string | null }>(
+      const target = await prepareMarkReady(
         config,
-        "GET",
-        `${repoApi}/pulls/${prNumber}`,
-        { signal: signal() },
+        ref,
+        prNumber,
+        parentSignal,
       );
-      return res.data?.body ?? "";
+      if (!target.draft) return { title: target.title };
+      return applyMarkReady(config, prNumber, target, parentSignal);
     },
-    async editPullRequestBody(prNumber, body) {
-      const res = await githubRequest<{ html_url?: string }>(
-        config,
-        "PATCH",
-        `${repoApi}/pulls/${prNumber}`,
-        {
-          body: { body },
-          signal: signal(),
-        },
-      );
-      return {
-        ...(res.data?.html_url !== undefined ? { url: res.data.html_url } : {}),
-      };
-    },
+    retargetPullRequest: (prNumber, base) =>
+      retargetPullRequest(config, ref, prNumber, base, parentSignal),
+    pullRequestBody: (prNumber) =>
+      readPullRequestBody(config, ref, prNumber, parentSignal),
+    editPullRequestBody: (prNumber, body) =>
+      editPullRequestBody(config, ref, prNumber, body, parentSignal),
     async pullRequestDetail(prNumber) {
-      const res = await githubRequest<GithubPull>(
-        config,
-        "GET",
-        `${repoApi}/pulls/${prNumber}`,
-        { signal: signal() },
-      );
-      const pull = res.data;
+      const pull = await readPullRequest(config, ref, prNumber, parentSignal);
       if (!pull) return null;
-      const merged = pull.merged === true || Boolean(pull.merged_at);
       return {
-        number: pull.number,
-        state: merged ? "merged" : pull.state === "open" ? "open" : "closed",
-        merged,
-        // GitHub computes this asynchronously and answers `null` right after a
-        // push while it recomputes; never coerce that into `false` (conflict).
-        mergeable: typeof pull.mergeable === "boolean" ? pull.mergeable : null,
-        draft: pull.draft === true,
-        headSha: pull.head?.sha ?? "",
-        headBranch: pull.head?.ref ?? "",
-        baseBranch: pull.base?.ref ?? "",
+        ...githubPullRequestState(pull),
         ...githubStackFrom(pull.stack),
       };
     },
@@ -3223,63 +2706,8 @@ function githubProvider(
         ...deletion,
       };
     },
-    async closePullRequest(prNumber, options) {
-      // GitHub's PR update has no head precondition, so the exact head is
-      // proven by the read immediately before the write.
-      let repositoryId: string | undefined;
-      return closePullRequestWith<GithubPull>(prNumber, options, ref, {
-        async read() {
-          const pull =
-            (
-              await githubRequest<GithubPull>(
-                config,
-                "GET",
-                `${repoApi}/pulls/${prNumber}`,
-                { signal: signal() },
-              )
-            ).data ?? null;
-          repositoryId ??= pull?.head?.repo?.node_id;
-          return pull;
-        },
-        async postComment(body) {
-          const res = await postPullRequestComment(prNumber, body);
-          return res.data?.html_url ? { url: res.data.html_url } : {};
-        },
-        async close() {
-          await githubRequest(config, "PATCH", `${repoApi}/pulls/${prNumber}`, {
-            body: { state: "closed" },
-            signal: signal(),
-          });
-        },
-        state: (after) => ({
-          state: after?.state ?? "",
-          merged: after?.merged === true || Boolean(after?.merged_at),
-          headSha: after?.head?.sha ?? "",
-        }),
-        openPullsTargeting,
-        openPullsHeadedBy,
-        async removeBranch(branch, headSha) {
-          if (!repositoryId)
-            return {
-              branchDeleted: false,
-              branchDeleteError:
-                "GitHub reported no repository id for the head branch, so none was deleted.",
-            };
-          try {
-            await githubDeleteBranchAt(
-              config,
-              repositoryId,
-              branch,
-              headSha,
-              signal(),
-            );
-            return { branchDeleted: true };
-          } catch (err) {
-            return { branchDeleted: false, branchDeleteError: errorText(err) };
-          }
-        },
-      });
-    },
+    closePullRequest: (prNumber, options) =>
+      githubClosePullRequest(config, ref, prNumber, options, {}, parentSignal),
     async repositoryCapabilities() {
       const repo = requireData(
         await githubRequest<GithubRepository>(config, "GET", repoApi, {

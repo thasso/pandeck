@@ -127,25 +127,47 @@ Pandeck's cards.
 
 ### Write tools on `/mcp`
 
-The gateway page has a separate `/mcp` switch for `github_mutate_issue`,
-`github_rerun_actions_run` and `github_delete_branch`. All three are off by
-default for each user. Once enabled, a call writes immediately without a card.
-The eight pull-request write tools are not available on `/mcp`.
+The gateway page has a separate `/mcp` switch for each of these eleven GitHub
+writes. Each is off by default for each user:
 
-Pass the repository as `owner/repo`. The edge checks App installation coverage
-before it can select a stored PAT: a repository the App covers, or whose
-coverage is uncertain, uses the App user token. An uncovered repository uses the
-PAT only when its account id matches the connection's. A usable PAT also works
-without an App connection, if the operator enabled PATs. The edge uses one
-credential throughout and never retries a write. If a call is cancelled, times
-out, or loses its answer, check GitHub before retrying.
+- `github_create_pull_request`
+- `github_edit_pull_request`
+- `github_ready_pull_request`
+- `github_review_pull_request`
+- `github_comment_pull_request`
+- `github_resolve_review_thread`
+- `github_assign_pull_request`
+- `github_close_pull_request`
+- `github_mutate_issue`
+- `github_rerun_actions_run`
+- `github_delete_branch`
 
-`github_delete_branch` refuses the whole call if any target branch is the head
-or base of an open PR, unless you explicitly pass `closePullRequests: true`. The
-PR check is a snapshot: deleting a branch may still close a PR opened after the
-check. The checked-tip guard prevents deleting a moved branch; it cannot prevent
-that PR race. See [Tools on the edge](workers.md#tools-on-the-edge) for results,
-failure texts and limits.
+When enabled, a call writes immediately without a gateway approval card. The
+pull-request tools remain in Pandeck too, with their existing approval cards.
+They use the same C′ user-credential route as the other GitHub `/mcp` writes.
+With a usable App connection and PAT, covered or uncertain repositories use the
+user's App token; a PAT is used only for proven-uncovered coverage when its
+account matches the connection. With no App connection, an enabled usable PAT
+can serve the call. The edge chooses one credential and never uses an
+installation token for a write. See
+[Tools on the edge](workers.md#tools-on-the-edge) for the route checks. Pass the
+repository as `owner/repo`.
+
+`github_resolve_review_thread` needs the GraphQL thread id from
+`github_get_pull_request` with `includeReviewThreads: true`, not a numeric
+comment id.
+
+`github_close_pull_request` closes without merging. `deleteBranch` defaults to
+false; setting it to true is the explicit request to delete the head branch
+after a confirmed close. The edge keeps a fork or unreported head, a moved tip,
+a branch used as the head of another open pull request, a branch targeted as the
+base of another open pull request, or a branch whose dependents cannot be
+checked. GitHub checks are snapshots, so another pull request can appear between
+the checks and deletion, and deleting the branch can close it. The deletion's
+`beforeOid` protects a moved tip, not that pull-request race. No additional
+`closePullRequests` opt-in is needed for this close operation. See
+[Tools on the edge](workers.md#tools-on-the-edge) for answer shapes, failure
+texts and limits.
 
 ### The personal access token on the gateway
 

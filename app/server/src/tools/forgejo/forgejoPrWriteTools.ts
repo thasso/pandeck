@@ -28,11 +28,13 @@ import {
 } from "../../gitHosting.ts";
 import { invalidateForgejoPullRequestWrite } from "../../pullRequestInventorySync.ts";
 import { resolveForgejoRepo } from "./forgejoTools.ts";
-import { applyPullRequestEdit, pullRequestEdit } from "../pullRequestEdit.ts";
 import {
-  applyPullRequestClose,
-  pullRequestCloseProposal,
-} from "../pullRequestClose.ts";
+  applyClose,
+  applyEdit,
+  prepareClose,
+  prepareEdit,
+} from "../../githubPullRequestMutate.ts";
+import { hostedPullRequestLock } from "../pullRequestMutationLock.ts";
 import {
   approvalCardReference,
   createApproval,
@@ -188,30 +190,24 @@ export const forgejoEditPullRequestTool =
     async execute(params, ctx) {
       const config = getForgejoToolConfig();
       const { owner, repo } = resolveForgejoRepo(params.repo);
-      if (!Number.isInteger(params.number) || params.number < 1)
-        throw new Error("number must be a valid pull-request number.");
-      const edit = pullRequestEdit(params);
-      // A base-only retarget replaces no text, so there is nothing to compare.
-      const previousPrBody =
-        edit.fields.prBody === undefined
-          ? undefined
-          : await proposalSnapshot(
-              () =>
-                forgejoPullRequestDescription(
-                  { owner, repo },
-                  config,
-                  params.number,
-                  ctx.signal,
-                ),
-              ctx.signal,
-            );
+      const edit = await prepareEdit(params, {
+        snapshot: () =>
+          proposalSnapshot(
+            () =>
+              forgejoPullRequestDescription(
+                { owner, repo },
+                config,
+                params.number,
+                ctx.signal,
+              ),
+            ctx.signal,
+          ),
+      });
       const body: ForgejoPullRequestApprovalBody = {
         kind: "forgejoPullRequest",
         operation: "edit",
         repo: `${owner}/${repo}`,
-        pullNumber: params.number,
         ...edit.fields,
-        ...(previousPrBody !== undefined ? { previousPrBody } : {}),
       };
       const card = createApproval({
         sessionId: ctx.session.sessionId,
@@ -508,7 +504,7 @@ export const forgejoClosePullRequestTool =
         { service: "forgejo", owner, repo },
         ctx.signal,
       );
-      const fields = await pullRequestCloseProposal(provider, params);
+      const fields = await prepareClose(provider, params);
       const body: ForgejoPullRequestApprovalBody = {
         kind: "forgejoPullRequest",
         operation: "close",
@@ -587,26 +583,14 @@ async function executeApprovedWrite(b: ForgejoPullRequestApprovalBody) {
   }
 
   if (b.operation === "close") {
-    if (
-      !Number.isInteger(b.pullNumber) ||
-      (b.pullNumber ?? 0) < 1 ||
-      !b.headSha
-    )
-      throw new Error(
-        "Close proposal is missing its pull-request number or bound head.",
-      );
-    return applyPullRequestClose(
+    // The card shows only the text: the structured outcome stays here.
+    const { resultSummary, resultUrl } = await applyClose(
       provider,
-      {
-        pullNumber: b.pullNumber!,
-        head: b.head ?? "",
-        base: b.base ?? "",
-        headSha: b.headSha,
-        ...(b.commentBody ? { commentBody: b.commentBody } : {}),
-        ...(b.deleteBranch ? { deleteBranch: true } : {}),
-      },
+      b,
       `${provider.repoWebUrl}/pulls/${b.pullNumber}`,
+      hostedPullRequestLock(provider, b.pullNumber!),
     );
+    return { resultSummary, resultUrl };
   }
 
   if (b.operation === "ready") {
@@ -624,23 +608,13 @@ async function executeApprovedWrite(b: ForgejoPullRequestApprovalBody) {
     };
   }
 
-  if (b.operation === "edit") {
-    if (
-      typeof b.pullNumber !== "number" ||
-      (typeof b.prBody !== "string" && !b.base)
-    )
-      throw new Error(
-        "Edit proposal is missing its pull-request number or its changes.",
-      );
-    const edited = await applyPullRequestEdit(provider, {
-      ...b,
-      pullNumber: b.pullNumber,
-    });
-    return {
-      resultUrl: `${provider.repoWebUrl}/pulls/${b.pullNumber}`,
-      ...edited,
-    };
-  }
+  if (b.operation === "edit")
+    return applyEdit(
+      provider,
+      b,
+      `${provider.repoWebUrl}/pulls/${b.pullNumber}`,
+      hostedPullRequestLock(provider, b.pullNumber!),
+    );
 
   if (b.operation === "review") {
     if (typeof b.pullNumber !== "number")

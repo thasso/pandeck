@@ -73,3 +73,101 @@ export interface GithubBranchDeleteApprovalBody {
   repo: string;
   items: GithubBranchDeleteItem[];
 }
+
+/**
+ * Outcome of closing a pull request WITHOUT merging. The provider write either
+ * threw (nothing changed, or nothing that could be confirmed) or landed; a
+ * landed write whose confirmation read failed is an honest PARTIAL rather than
+ * either a success claim or a failure, and the watcher reconciles it.
+ * Provider-neutral (Forgejo closes produce it too); it lives in this leaf
+ * because the edge-safe close sequence returns it.
+ */
+export interface PullRequestCloseResult {
+  number: number;
+  /** The provider confirmed the pull request is closed and unmerged. */
+  closed: boolean;
+  /** Head SHA the close was accepted against, as the provider reported it. */
+  headSha: string;
+  /** The write landed but its confirmation could not be completed; why. */
+  unconfirmedReason?: string;
+  /** The comment posted on the pull request before closing, when one was asked for. */
+  commentUrl?: string;
+  /**
+   * Head branch deletion, reported only when it was asked for. Deletion runs
+   * only after a CONFIRMED close; `branchKeptReason` says why it was skipped
+   * on purpose, `branchDeleteError` why an attempted deletion failed.
+   */
+  branchDeleted?: boolean;
+  branchDeleteError?: string;
+  branchKeptReason?: string;
+}
+
+type GithubPrMutationOperation =
+  | "create"
+  | "edit"
+  | "ready"
+  | "review"
+  | "comment"
+  | "assign"
+  | "resolveThread"
+  | "close";
+export type GithubPrReviewEvent = "COMMENT" | "APPROVE" | "REQUEST_CHANGES";
+
+/** One inline review comment in a `github_review_pull_request` proposal. */
+export interface GithubPrInlineCommentDisplay {
+  path: string;
+  line: number;
+  side?: "LEFT" | "RIGHT";
+  body: string;
+  /** Rendered as a fenced GitHub ```suggestion block when executed. */
+  suggestion?: string;
+}
+
+export interface GithubPullRequestApprovalBody {
+  kind: "githubPullRequest";
+  operation: GithubPrMutationOperation;
+  repo: string;
+  title?: string;
+  head?: string;
+  base?: string;
+  prBody?: string;
+  /**
+   * edit: the description `prBody` replaces, read when the card was proposed
+   * so the card can show the change. Absent when that read failed; `""` when
+   * the pull request had no description.
+   */
+  previousPrBody?: string;
+  draft?: boolean;
+  pullNumber?: number;
+  reviewEvent?: GithubPrReviewEvent;
+  reviewSummary?: string;
+  inlineComments?: GithubPrInlineCommentDisplay[];
+  commentBody?: string;
+  replyToCommentId?: number;
+  /** resolveThread: GitHub GraphQL thread id and desired resolution state. */
+  threadId?: string;
+  resolved?: boolean;
+  /**
+   * assign: the people change proposed for `pullNumber`. Review requests
+   * (`requested_reviewers`, users and org team SLUGS) and issue-level
+   * `assignees` are INDEPENDENT lists on the same pull request — asking someone
+   * to review is not assigning it to them. Every list holds only what changes;
+   * an absent one leaves that list untouched, and logins are stored resolved
+   * (no `@me`, no leading `@`).
+   */
+  addReviewers?: string[];
+  removeReviewers?: string[];
+  addReviewerTeams?: string[];
+  removeReviewerTeams?: string[];
+  addAssignees?: string[];
+  removeAssignees?: string[];
+  /**
+   * close: the head the user decided about, read when proposed. Approval
+   * closes only while the pull request is still open at exactly this commit;
+   * `commentBody`, when present, is posted first.
+   */
+  headSha?: string;
+  /** close: also delete the head branch after a confirmed close. */
+  deleteBranch?: boolean;
+  resultNumber?: number;
+}

@@ -12,10 +12,23 @@ import { defineAgentTool } from "../../mcp/tool.ts";
 import { githubWriteConfigFor } from "../../githubSettings.ts";
 import { resolveAuthenticatedLogin } from "../../githubClient.ts";
 import {
-  cleanLogins,
-  isSelfAlias,
-  normalizeNames,
-} from "../../githubMutationNames.ts";
+  applyAssign,
+  applyClose,
+  applyComment,
+  applyCreate,
+  applyEdit,
+  applyReady,
+  applyResolveThread,
+  applyReview,
+  prepareAssign,
+  prepareClose,
+  prepareComment,
+  prepareCreate,
+  prepareEdit,
+  prepareReady,
+  prepareResolveThread,
+  prepareReview,
+} from "../../githubPullRequestMutate.ts";
 import {
   approvalCardReference,
   createApproval,
@@ -26,15 +39,9 @@ import { invalidateGithubPullRequestWrite } from "../../pullRequestInventorySync
 import {
   hostingProviderFor,
   githubPullRequestDescription,
-  type PullRequestReviewersInput,
-  type PullRequestAssigneesInput,
 } from "../../gitHosting.ts";
 import { resolveRepo } from "./githubTools.ts";
-import { applyPullRequestEdit, pullRequestEdit } from "../pullRequestEdit.ts";
-import {
-  applyPullRequestClose,
-  pullRequestCloseProposal,
-} from "../pullRequestClose.ts";
+import { hostedPullRequestLock } from "../pullRequestMutationLock.ts";
 import type {
   ApprovalCard,
   GithubPrInlineCommentDisplay,
@@ -132,23 +139,13 @@ export const githubCreatePullRequestTool =
     async execute(params, ctx) {
       const { owner, repo } = resolveRepo(params.repo);
       githubWriteConfigFor(owner, repo, "github_create_pull_request");
-      const title = params.title.trim();
-      const head = params.head.trim();
-      const base = params.base.trim();
-      if (!title)
-        throw new Error("title must be a non-empty pull-request title.");
-      if (!head || !base)
-        throw new Error("head and base branches are required.");
-      const prBodyValue = params.body?.trim() || undefined;
+      const fields = prepareCreate(params);
+      const { head, base } = fields;
       const body: GithubPullRequestApprovalBody = {
         kind: "githubPullRequest",
         operation: "create",
         repo: `${owner}/${repo}`,
-        title,
-        head,
-        base,
-        ...(prBodyValue !== undefined ? { prBody: prBodyValue } : {}),
-        draft: params.draft === true,
+        ...fields,
       };
       const card = createApproval({
         sessionId: ctx.session.sessionId,
@@ -202,30 +199,24 @@ export const githubEditPullRequestTool = defineAgentTool<EditPullRequestParams>(
         repo,
         "github_edit_pull_request",
       );
-      if (!Number.isInteger(params.number) || params.number < 1)
-        throw new Error("number must be a valid pull-request number.");
-      const edit = pullRequestEdit(params);
-      // A base-only retarget replaces no text, so there is nothing to compare.
-      const previousPrBody =
-        edit.fields.prBody === undefined
-          ? undefined
-          : await proposalSnapshot(
-              () =>
-                githubPullRequestDescription(
-                  { owner, repo },
-                  config,
-                  params.number,
-                  ctx.signal,
-                ),
-              ctx.signal,
-            );
+      const edit = await prepareEdit(params, {
+        snapshot: () =>
+          proposalSnapshot(
+            () =>
+              githubPullRequestDescription(
+                { owner, repo },
+                config,
+                params.number,
+                ctx.signal,
+              ),
+            ctx.signal,
+          ),
+      });
       const body: GithubPullRequestApprovalBody = {
         kind: "githubPullRequest",
         operation: "edit",
         repo: `${owner}/${repo}`,
-        pullNumber: params.number,
         ...edit.fields,
-        ...(previousPrBody !== undefined ? { previousPrBody } : {}),
       };
       const card = createApproval({
         sessionId: ctx.session.sessionId,
@@ -266,13 +257,11 @@ export const githubReadyPullRequestTool =
     async execute(params, ctx) {
       const { owner, repo } = resolveRepo(params.repo);
       githubWriteConfigFor(owner, repo, "github_ready_pull_request");
-      if (!Number.isInteger(params.number) || params.number < 1)
-        throw new Error("number must be a valid pull-request number.");
       const body: GithubPullRequestApprovalBody = {
         kind: "githubPullRequest",
         operation: "ready",
         repo: `${owner}/${repo}`,
-        pullNumber: params.number,
+        ...prepareReady(params),
       };
       createApproval({
         sessionId: ctx.session.sessionId,
@@ -351,29 +340,14 @@ export const githubReviewPullRequestTool =
     async execute(params, ctx) {
       const { owner, repo } = resolveRepo(params.repo);
       githubWriteConfigFor(owner, repo, "github_review_pull_request");
-      if (!Number.isFinite(params.number) || params.number < 1)
-        throw new Error("number must be a valid pull-request number.");
-      const pullNumber = Math.trunc(params.number);
-      const comments = (params.comments ?? [])
-        .map((c) => ({
-          path: String(c.path).trim(),
-          line: Math.trunc(c.line),
-          ...(c.side ? { side: c.side } : {}),
-          body: String(c.body),
-          ...(c.suggestion ? { suggestion: String(c.suggestion) } : {}),
-        }))
-        .filter((c) => c.path && Number.isFinite(c.line));
-      const reviewSummaryValue = params.summary?.trim() || undefined;
+      const fields = prepareReview(params);
+      const { pullNumber } = fields;
+      const comments = fields.inlineComments ?? [];
       const body: GithubPullRequestApprovalBody = {
         kind: "githubPullRequest",
         operation: "review",
         repo: `${owner}/${repo}`,
-        pullNumber,
-        reviewEvent: params.event,
-        ...(reviewSummaryValue !== undefined
-          ? { reviewSummary: reviewSummaryValue }
-          : {}),
-        ...(comments.length ? { inlineComments: comments } : {}),
+        ...fields,
       };
       const card = createApproval({
         sessionId: ctx.session.sessionId,
@@ -419,28 +393,13 @@ export const githubCommentPullRequestTool =
     async execute(params, ctx) {
       const { owner, repo } = resolveRepo(params.repo);
       githubWriteConfigFor(owner, repo, "github_comment_pull_request");
-      if (!Number.isFinite(params.number) || params.number < 1)
-        throw new Error("number must be a valid pull-request number.");
-      const pullNumber = Math.trunc(params.number);
-      const commentBody = params.body.trim();
-      if (!commentBody) throw new Error("body must be a non-empty comment.");
-      const replyId = params.replyToCommentId;
-      if (
-        replyId !== undefined &&
-        (typeof replyId !== "string" ||
-          !/^[1-9]\d*$/.test(replyId) ||
-          !Number.isSafeInteger(Number(replyId)))
-      )
-        throw new Error(
-          "replyToCommentId must be a positive safe decimal-string comment id.",
-        );
+      const fields = prepareComment(params);
+      const { pullNumber } = fields;
       const body: GithubPullRequestApprovalBody = {
         kind: "githubPullRequest",
         operation: "comment",
         repo: `${owner}/${repo}`,
-        pullNumber,
-        commentBody,
-        ...(replyId !== undefined ? { replyToCommentId: Number(replyId) } : {}),
+        ...fields,
       };
       const card = createApproval({
         sessionId: ctx.session.sessionId,
@@ -491,12 +450,7 @@ export const githubResolveReviewThreadTool =
     async execute(params, ctx) {
       const { owner, repo } = resolveRepo(params.repo);
       githubWriteConfigFor(owner, repo, "github_resolve_review_thread");
-      if (!Number.isSafeInteger(params.number) || params.number < 1)
-        throw new Error("number must be a valid pull-request number.");
-      if (typeof params.threadId !== "string" || !params.threadId.trim())
-        throw new Error("threadId must be a non-empty review-thread id.");
-      if (typeof params.resolved !== "boolean")
-        throw new Error("resolved must be a boolean.");
+      const fields = prepareResolveThread(params);
       const action = params.resolved ? "Resolve" : "Reopen";
       const card = createApproval({
         sessionId: ctx.session.sessionId,
@@ -508,9 +462,7 @@ export const githubResolveReviewThreadTool =
           kind: "githubPullRequest",
           operation: "resolveThread",
           repo: `${owner}/${repo}`,
-          pullNumber: params.number,
-          threadId: params.threadId.trim(),
-          resolved: params.resolved,
+          ...fields,
         },
       });
       return {
@@ -524,64 +476,6 @@ export const githubResolveReviewThreadTool =
       };
     },
   });
-
-/** Team slugs are the bare slug; `org/team` and a leading `@` are accepted. */
-function cleanTeamSlugs(values: readonly string[] | undefined): string[] {
-  return normalizeNames(
-    values,
-    (value) => value.replace(/^@+/, "").split("/").pop() ?? "",
-  );
-}
-
-type AssignmentStep = { label: string } & (
-  | { target: "reviewers"; input: PullRequestReviewersInput }
-  | { target: "assignees"; input: PullRequestAssigneesInput }
-);
-
-/**
- * The people changes an `assign` proposal carries, in execution order and
- * without the lists it leaves alone. One source for both the card's wording and
- * the API calls, so a failure can name exactly which steps already landed.
- */
-function assignmentSteps(
-  body: GithubPullRequestApprovalBody,
-): AssignmentStep[] {
-  const reviewers = (logins?: string[], teams?: string[]) => ({
-    names: [...(logins ?? []), ...(teams ?? []).map((slug) => `team:${slug}`)],
-    payload: {
-      ...(logins?.length ? { users: logins } : {}),
-      ...(teams?.length ? { teams } : {}),
-    },
-  });
-  const requested = reviewers(body.addReviewers, body.addReviewerTeams);
-  const unrequested = reviewers(body.removeReviewers, body.removeReviewerTeams);
-  return [
-    {
-      label: `request review: ${requested.names.join(", ")}`,
-      target: "reviewers" as const,
-      input: { action: "add" as const, ...requested.payload },
-    },
-    {
-      label: `cancel review request: ${unrequested.names.join(", ")}`,
-      target: "reviewers" as const,
-      input: { action: "remove" as const, ...unrequested.payload },
-    },
-    {
-      label: `assign: ${(body.addAssignees ?? []).join(", ")}`,
-      target: "assignees" as const,
-      input: { action: "add" as const, names: body.addAssignees ?? [] },
-    },
-    {
-      label: `unassign: ${(body.removeAssignees ?? []).join(", ")}`,
-      target: "assignees" as const,
-      input: { action: "remove" as const, names: body.removeAssignees ?? [] },
-    },
-  ].filter((step) =>
-    step.target === "assignees"
-      ? step.input.names.length > 0
-      : Boolean(step.input.users?.length || step.input.teams?.length),
-  );
-}
 
 export const githubAssignPullRequestTool =
   defineAgentTool<AssignPullRequestParams>({
@@ -639,54 +533,16 @@ export const githubAssignPullRequestTool =
         repo,
         "github_assign_pull_request",
       );
-      if (!Number.isFinite(params.number) || params.number < 1)
-        throw new Error("number must be a valid pull-request number.");
-      const pullNumber = Math.trunc(params.number);
-      // The alias is resolved on the RAW input, before `@` stripping makes
-      // `@me` and the real account `me` look alike.
-      const raw = {
-        addReviewers: params.addReviewers ?? [],
-        removeReviewers: params.removeReviewers ?? [],
-        addAssignees: params.addAssignees ?? [],
-        removeAssignees: params.removeAssignees ?? [],
-      };
-      if (Object.values(raw).some((list) => list.some(isSelfAlias))) {
-        const self = await resolveAuthenticatedLogin(config, ctx.signal);
-        if (!self)
-          throw new Error(
-            "Could not resolve '@me': the configured GitHub token did not return an authenticated user.",
-          );
-        for (const [key, list] of Object.entries(raw))
-          raw[key as keyof typeof raw] = list.map((value) =>
-            isSelfAlias(value) ? self : value,
-          );
-      }
-      const people = {
-        addReviewers: cleanLogins(raw.addReviewers),
-        removeReviewers: cleanLogins(raw.removeReviewers),
-        addAssignees: cleanLogins(raw.addAssignees),
-        removeAssignees: cleanLogins(raw.removeAssignees),
-      };
-      const teams = {
-        addReviewerTeams: cleanTeamSlugs(params.addReviewerTeams),
-        removeReviewerTeams: cleanTeamSlugs(params.removeReviewerTeams),
-      };
-      const lists = { ...people, ...teams };
+      const { fields, changes } = await prepareAssign(params, {
+        resolveSelf: () => resolveAuthenticatedLogin(config, ctx.signal),
+      });
+      const { pullNumber } = fields;
       const body: GithubPullRequestApprovalBody = {
         kind: "githubPullRequest",
         operation: "assign",
         repo: `${owner}/${repo}`,
-        pullNumber,
+        ...fields,
       };
-      // An empty list stays ABSENT: the executor treats a present list as work
-      // to do, and the card renders only the lists that change.
-      for (const [key, list] of Object.entries(lists))
-        if (list.length) body[key as keyof typeof lists] = list;
-      const changes = assignmentSteps(body).map((step) => step.label);
-      if (!changes.length)
-        throw new Error(
-          "Name at least one reviewer, reviewer team, or assignee to add or remove.",
-        );
       const card = createApproval({
         sessionId: ctx.session.sessionId,
         kind: "githubPullRequest",
@@ -739,7 +595,7 @@ export const githubClosePullRequestTool =
         ctx.signal,
         githubWriteConfigFor(owner, repo, "github_close_pull_request"),
       );
-      const fields = await pullRequestCloseProposal(provider, params);
+      const fields = await prepareClose(provider, params);
       const body: GithubPullRequestApprovalBody = {
         kind: "githubPullRequest",
         operation: "close",
@@ -814,180 +670,38 @@ async function executeApprovedWrite(b: GithubPullRequestApprovalBody) {
     githubWriteConfigFor(owner!, repoName!, PR_OPERATION_TOOLS[b.operation]),
   );
 
-  if (b.operation === "create") {
-    const created = await provider.createPullRequest({
-      title: b.title!,
-      head: b.head!,
-      base: b.base!,
-      body: b.prBody ?? "",
-      draft: b.draft === true,
-    });
-    if (created.number !== undefined) b.resultNumber = created.number;
-    return {
-      resultSummary: created.number
-        ? `Opened pull request #${created.number}`
-        : "Opened pull request",
-      ...(created.url !== undefined ? { resultUrl: created.url } : {}),
-    };
-  }
-
-  if (b.operation === "resolveThread") {
-    if (!provider.setPullRequestReviewThreadResolved)
-      throw new Error("Provider does not support review-thread resolution.");
-    await provider.setPullRequestReviewThreadResolved(
-      b.pullNumber!,
-      b.threadId!,
-      b.resolved!,
-    );
-    return {
-      resultSummary: `${b.resolved ? "Resolved" : "Reopened"} review thread on #${b.pullNumber}`,
-      resultUrl: `https://github.com/${b.repo}/pull/${b.pullNumber}`,
-    };
-  }
-
-  if (b.operation === "close") {
-    if (
-      !Number.isInteger(b.pullNumber) ||
-      (b.pullNumber ?? 0) < 1 ||
-      !b.headSha
-    )
-      throw new Error(
-        "Close proposal is missing its pull-request number or bound head.",
+  switch (b.operation) {
+    case "create":
+      return applyCreate(provider, b);
+    case "resolveThread":
+      return applyResolveThread(provider, b);
+    case "close": {
+      // The card shows only the text: the structured outcome stays here.
+      const { resultSummary, resultUrl } = await applyClose(
+        provider,
+        b,
+        `${provider.repoWebUrl}/pull/${b.pullNumber}`,
+        hostedPullRequestLock(provider, b.pullNumber!),
       );
-    return applyPullRequestClose(
-      provider,
-      {
-        pullNumber: b.pullNumber!,
-        head: b.head ?? "",
-        base: b.base ?? "",
-        headSha: b.headSha,
-        ...(b.commentBody ? { commentBody: b.commentBody } : {}),
-        ...(b.deleteBranch ? { deleteBranch: true } : {}),
-      },
-      `${provider.repoWebUrl}/pull/${b.pullNumber}`,
-    );
-  }
-
-  if (b.operation === "ready") {
-    if (!Number.isInteger(b.pullNumber) || (b.pullNumber ?? 0) < 1)
-      throw new Error("Ready proposal is missing its pull-request number.");
-    const detail = await provider.pullRequestDetail(b.pullNumber!);
-    if (!detail || detail.state !== "open" || detail.merged || !detail.draft)
-      throw new Error(
-        `Pull request #${b.pullNumber} is not an open draft; nothing was changed.`,
-      );
-    await provider.markPullRequestReady(b.pullNumber!);
-    return {
-      resultSummary: `Marked pull request #${b.pullNumber} ready for review`,
-      resultUrl: `${provider.repoWebUrl}/pull/${b.pullNumber}`,
-    };
-  }
-
-  if (b.operation === "edit") {
-    if (
-      typeof b.pullNumber !== "number" ||
-      (typeof b.prBody !== "string" && !b.base)
-    )
-      throw new Error(
-        "Edit proposal is missing its pull-request number or its changes.",
-      );
-    const edited = await applyPullRequestEdit(provider, {
-      ...b,
-      pullNumber: b.pullNumber,
-    });
-    return {
-      resultUrl: `${provider.repoWebUrl}/pull/${b.pullNumber}`,
-      ...edited,
-    };
-  }
-
-  if (b.operation === "review") {
-    if (typeof b.pullNumber !== "number")
-      throw new Error("Review proposal is missing a pull-request number.");
-    const result = await provider.submitPullRequestReview(b.pullNumber, {
-      event: b.reviewEvent ?? "COMMENT",
-      ...(b.reviewSummary !== undefined ? { body: b.reviewSummary } : {}),
-      ...(b.inlineComments ? { comments: b.inlineComments } : {}),
-    });
-    return {
-      resultSummary: `Submitted ${b.reviewEvent ?? "COMMENT"} review on #${b.pullNumber}`,
-      ...(result.url !== undefined ? { resultUrl: result.url } : {}),
-    };
-  }
-
-  if (b.operation === "assign") {
-    if (typeof b.pullNumber !== "number")
-      throw new Error("Assignment proposal is missing a pull-request number.");
-    const steps = assignmentSteps(b);
-    // Preflight every needed capability before any of the ordered writes.
-    if (
-      steps.some((step) => step.target === "reviewers") &&
-      !provider.updatePullRequestReviewers
-    )
-      throw new Error("Provider does not support reviewer assignment.");
-    if (
-      steps.some((step) => step.target === "assignees") &&
-      !provider.updatePullRequestAssignees
-    )
-      throw new Error("Provider does not support assignee assignment.");
-    let url: string | undefined;
-    const applied: string[] = [];
-    for (const step of steps) {
-      try {
-        const result =
-          step.target === "reviewers"
-            ? await provider.updatePullRequestReviewers!(
-                b.pullNumber,
-                step.input,
-              )
-            : await provider.updatePullRequestAssignees!(
-                b.pullNumber,
-                step.input,
-              );
-        if (!url && typeof result.url === "string") url = result.url;
-        applied.push(step.label);
-      } catch (error) {
-        // Each step is its own request, so earlier ones already landed on
-        // GitHub: name them rather than let the failure read as "nothing
-        // happened".
-        const message = error instanceof Error ? error.message : String(error);
-        throw new Error(
-          applied.length
-            ? `${message} — already applied: ${applied.join("; ")}`
-            : message,
-        );
-      }
+      return { resultSummary, resultUrl };
     }
-    return {
-      resultSummary: `#${b.pullNumber} — ${applied.join("; ")}`,
-      ...(url !== undefined ? { resultUrl: url } : {}),
-    };
+    case "ready":
+      return applyReady(provider, b);
+    case "edit":
+      return applyEdit(
+        provider,
+        b,
+        `${provider.repoWebUrl}/pull/${b.pullNumber}`,
+        hostedPullRequestLock(provider, b.pullNumber!),
+      );
+    case "review":
+      return applyReview(provider, b);
+    case "assign":
+      return applyAssign(provider, b);
+    case "comment":
+    default:
+      return applyComment(provider, b);
   }
-
-  // comment
-  if (typeof b.pullNumber !== "number")
-    throw new Error("Comment proposal is missing a pull-request number.");
-  if (typeof b.replyToCommentId === "number") {
-    if (!provider.replyToPullRequestReviewComment)
-      throw new Error("Provider does not support replies to review comments.");
-    const result = await provider.replyToPullRequestReviewComment(
-      b.pullNumber,
-      b.replyToCommentId,
-      b.commentBody ?? "",
-    );
-    return {
-      resultSummary: `Replied to review comment on #${b.pullNumber}`,
-      ...(result.url !== undefined ? { resultUrl: result.url } : {}),
-    };
-  }
-  const result = await provider.commentPullRequest(
-    b.pullNumber,
-    b.commentBody ?? "",
-  );
-  return {
-    resultSummary: `Commented on #${b.pullNumber}`,
-    ...(result.url !== undefined ? { resultUrl: result.url } : {}),
-  };
 }
 
 export const githubPrWriteTools = [

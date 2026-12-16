@@ -95,7 +95,7 @@ test("with nothing stored the defaults keep today's behavior on both channels", 
       .sort(),
     GRANDFATHERED,
   );
-  // All GitHub writes default off on /mcp, including the three available writes.
+  // All GitHub writes default off on /mcp, including the eleven available writes.
   for (const tool of PANDECK_HOSTED_TOOLS) {
     assert.equal(store.allows("u1", "pandeck", tool.name), true);
     assert.equal(
@@ -164,13 +164,16 @@ test("with nothing stored the defaults keep today's behavior on both channels", 
   });
 });
 
-test("the three GitHub writes are available on both channels and default off on /mcp; PR writes remain unavailable", async () => {
+test("the eleven GitHub writes are available on both channels and default off on /mcp; set and reset work", async () => {
   const store = open(await stateDir());
+  // Task-1630: the eight pull-request writes joined B2's three.
   const names = [
     "github_mutate_issue",
     "github_rerun_actions_run",
     "github_delete_branch",
+    ...githubPrWriteTools.map((tool) => tool.name),
   ];
+  assert.equal(names.length, 11);
   for (const name of names) {
     const row = () =>
       store.rows("u1").find((candidate) => candidate.name === name)!;
@@ -200,12 +203,13 @@ test("the three GitHub writes are available on both channels and default off on 
     assert.deepEqual(store.set("u1", name, "mcp", null), { ok: true });
     assert.equal(store.allows("u1", "mcp", name), false);
   }
-  for (const tool of githubPrWriteTools) {
-    assert.deepEqual(
-      store.rows("u1").find(({ name }) => name === tool.name)?.mcp,
-      { available: false },
+  // No GitHub write is left without an /mcp switch.
+  for (const tool of PANDECK_HOSTED_TOOLS)
+    assert.equal(
+      store.rows("u1").find(({ name }) => name === tool.name)?.mcp.available,
+      true,
+      tool.name,
     );
-  }
 });
 
 test("a synthetic new write defaults off on /mcp and on for Pandeck; a new read is on for both", async () => {
@@ -305,7 +309,7 @@ test("set refuses an unknown tool and an unavailable channel, writing nothing", 
     ok: false,
     code: "unknown_tool",
   });
-  assert.deepEqual(store.set("u1", "github_close_pull_request", "mcp", true), {
+  assert.deepEqual(store.set("u1", "slack_file_read", "mcp", true), {
     ok: false,
     code: "unavailable_channel",
   });

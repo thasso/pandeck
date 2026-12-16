@@ -244,24 +244,26 @@ on the edge"):
     withheld. A prepare answer holding any whole secret form is refused. Gmail
     archive applies that data check to forms and pieces of the Google access
     token.
-  - Task-1629 W-FAIL: the `/mcp` GitHub writes can surface the mutation core's
-    own refusal or partial-apply text and a typed write rejection's reasons
-    (HTTP 4xx other than 401, 403 and 429, or GraphQL write errors). Nothing
-    surfaces the raw HTTP diagnostic. The same credential vetting as D-W2
-    applies to the texts, identifiers, GitHub links and result JSON. Prepare
-    failures say no write was sent; an unclassified apply failure leaves the
-    effect uncertain. No write retries.
+  - Task-1629 and Task-1630 W-FAIL: the eleven GitHub writes on `/mcp` can
+    surface the mutation core's own refusal or partial-apply text and a typed
+    write rejection's reasons (HTTP 4xx other than 401, 403 and 429, or GraphQL
+    write errors). This includes composed close, assignment and edit failures.
+    Nothing surfaces the raw HTTP diagnostic. The same credential vetting as
+    D-W2 applies to the texts, identifiers, GitHub links and result JSON.
+    Prepare failures say no write was sent; an unclassified apply failure leaves
+    the effect uncertain. No write retries.
 - The edge's one write tool, `jira_mutate_issue` (Task-1463), writes in the call
   itself: the client asks the user to approve the call, and the edge applies the
   changes at once. It runs on its own 45 s deadline, inside the client's
   measured 60 s tool limit. An interrupt on the client does not reach a running
   call, so it may still write; see `docs/workers.md` "Tools on the edge".
 - Edge write tools execute in the `/mcp` call itself, without a gateway approval
-  card. The three GitHub writes (`github_mutate_issue`,
-  `github_rerun_actions_run`, `github_delete_branch`) default off per user and
-  are not exposed as client-link tools. They use Jira and Confluence's 45 s
-  one-call fence. A request already sent may still apply on interruption; see
-  `docs/workers.md` "Tools on the edge".
+  card. All eleven GitHub writes (the issue mutation, rerun and branch-delete
+  tools, plus the eight pull-request writes) default off per user and are not
+  exposed as client-link tools. Issue mutation, rerun and branch delete use the
+  existing one-call fence; PR writes use the shared 45 s prepare/apply fence. A
+  request already sent may still apply on interruption; see `docs/workers.md`
+  "Tools on the edge". Pandeck's PR writes keep their approval-card path.
 - The MCP endpoint needs the client's certificate and that client's MCP token,
   kept only as a hash; it never forwards and spends no lease.
 - Gateway client 1.0's `tools.list` and `tools.call` (Task-1398) are the second
