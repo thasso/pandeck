@@ -334,22 +334,3 @@ export function sanitizeSlotPinsDeep<T>(value: T): T {
       : out
   ) as T;
 }
-
-/**
- * Recursively strip every pin naming `profileId`, used when an account is
- * deleted. Returns the rewritten value; slot identity/labels are reported
- * separately by {@link pinnedSlotsForProfile} before the rewrite.
- */
-export function stripProfilePins<T>(value: T, profileId: string): T {
-  if (Array.isArray(value))
-    return value.map((item) =>
-      stripProfilePins(item, profileId),
-    ) as unknown as T;
-  if (!value || typeof value !== "object") return value;
-  const out: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-    if (key === "credentialProfileId" && item === profileId) continue;
-    out[key] = stripProfilePins(item, profileId);
-  }
-  return out as T;
-}

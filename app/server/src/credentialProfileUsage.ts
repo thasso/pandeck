@@ -14,11 +14,8 @@ import type {
 import { listCredentialProfiles } from "./credentialProfiles.ts";
 import { sessionStore } from "./db/sessionStore.ts";
 import { getSettings } from "./settings.ts";
-import { saveSettings } from "./settingsService.ts";
-import {
-  pinnedSlotsForProfile,
-  stripProfilePins,
-} from "./settingsModelSlots.ts";
+import { saveSettings, settingsPatchForWrites } from "./settingsService.ts";
+import { pinnedSlotsForProfile } from "./settingsModelSlots.ts";
 
 /** Sessions durably bound to this account (they keep running even when it is disabled). */
 function boundSessionCount(profileId: string): number {
@@ -61,24 +58,18 @@ export async function clearProfilePins(
   const settings = getSettings();
   const cleared = pinnedSlotsForProfile(settings, profileId);
   if (cleared.length === 0) return [];
-  // Only the sections that actually carry a pin are rewritten; each is passed
-  // through the ordinary settings write path so normalization still applies
-  // and open Settings pages see the change.
+  // Only each pin naming the account is written, cleared, through the
+  // ordinary settings write path, so normalization still applies and open
+  // Settings pages see the change. Path-addressed: a save that waits in the
+  // gateway mode queue clears the pins in the settings it then finds, and
+  // never sends the rest of a slot's section as read here (F015 sweep).
   await saveSettings(
-    stripProfilePins(
-      {
-        permanentAssistant: settings.permanentAssistant,
-        sessionNaming: settings.sessionNaming,
-        commitAgent: settings.commitAgent,
-        prAgent: settings.prAgent,
-        sessionStatus: settings.sessionStatus,
-        pdfConversion: settings.pdfConversion,
-        promptRefinement: settings.promptRefinement,
-        taskIntakeAgent: settings.taskIntakeAgent,
-        worktrees: settings.worktrees,
-        memory: settings.memory,
-      },
-      profileId,
+    settingsPatchForWrites(
+      cleared.map(({ key }) => ({
+        path: `${key}.credentialProfileId`,
+        value: "",
+      })),
+      settings,
     ),
   );
   return cleared;

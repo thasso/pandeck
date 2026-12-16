@@ -9183,8 +9183,13 @@ export function useAssistant({
         // override that is still the unit's latest request; an ordinary
         // save's keeps its toast. Neither is the chat's error, and neither
         // touches the chat's streams or run state. The id's prefix keeps that
-        // true once the bounded owner record has dropped the request.
-        if (settingsOwner !== undefined || isSettingsRequestId(msg.requestId)) {
+        // true once the bounded owner record has dropped the request. A
+        // pending write with a domain control (Pause all) is that control's,
+        // below.
+        if (
+          mutation?.control === undefined &&
+          (settingsOwner !== undefined || isSettingsRequestId(msg.requestId))
+        ) {
           if (settingsOwner?.overrideKey !== undefined)
             dispatch({
               kind: "settingOverrideAnswered",
@@ -9704,6 +9709,7 @@ export function useAssistant({
       domain: "tasks" | "projects" | "schedules",
       key?: string,
       timeoutMs = MUTATION_SETTLE_TIMEOUT_MS,
+      requestIdPrefix?: string,
     ) => {
       const recover =
         domain === "tasks"
@@ -9717,6 +9723,7 @@ export function useAssistant({
         control: { domain, ...(key ? { key } : {}) },
       };
       return mutationLifecycleRef.current.start({
+        ...(requestIdPrefix !== undefined ? { requestIdPrefix } : {}),
         context,
         timeoutMs,
         recover: (entry) => {
@@ -10743,11 +10750,18 @@ export function useAssistant({
         const key = SCHEDULES_PAUSE_KEY;
         const current = stateRef.current.scheduleMutations[key];
         if (current && isPending(current)) return;
+        // A settings request too (F009): while pending, its refusal is the
+        // Pause all control's; once its lifecycle has ended, the owner
+        // record and the id's prefix keep a late refusal a settings toast,
+        // never the chat's error.
         const requestId = trackDomainMutation(
           { topic: "settings", objectIds: ["schedules"] },
           "schedules",
           key,
+          MUTATION_SETTLE_TIMEOUT_MS,
+          SETTINGS_REQUEST_ID_PREFIX,
         );
+        ownSettingsRequest(settingsRequestOwnersRef.current, requestId);
         dispatch({
           kind: "scheduleMutationStart",
           key,

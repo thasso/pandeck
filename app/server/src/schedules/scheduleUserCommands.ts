@@ -35,7 +35,7 @@ import {
 } from "../agents/agentSpawn.ts";
 import { scheduleStore, type ScheduleUpdate } from "../db/scheduleStore.ts";
 import { getSettings } from "../settings.ts";
-import { saveSettings } from "../settingsService.ts";
+import { saveSettings, settingsPatchForWrites } from "../settingsService.ts";
 import { scheduleNewSessionPatchError } from "../validateClientMessage.ts";
 import {
   assertEnterprisePin,
@@ -395,10 +395,12 @@ export function scheduleHistoryForUser(id: string): ScheduleUserHistory {
 }
 
 /**
- * Pause all, merged into the CURRENT stored Schedules section: the read and
- * the start of the save happen in one tick, and `saveSettings` reaches its
- * synchronous write before its first await, so a grace window or limit saved
- * meanwhile survives and the store's switch settles under the current grace.
+ * Pause all writes `schedules.paused` and nothing else: a path-addressed
+ * write, merged into the CURRENT Schedules section when the save runs. A
+ * local save runs in the same tick; a gateway-mode save that waits in the
+ * settings queue is re-applied to the settings it then finds, so a grace
+ * window or limit saved meanwhile survives and is never sent to the gateway,
+ * and the store's switch settles under the current grace (F015).
  * Resolves once the save has completed and been announced; rejects with the
  * save's own error, a "Settings saved, but …" effect failure included.
  */
@@ -406,6 +408,7 @@ export async function setSchedulesPausedAsUser(
   paused: boolean,
   save: typeof saveSettings = saveSettings,
 ): Promise<void> {
-  const current = getSettings().schedules;
-  await save({ schedules: { ...current, paused } });
+  await save(
+    settingsPatchForWrites([{ path: "schedules.paused", value: paused }]),
+  );
 }

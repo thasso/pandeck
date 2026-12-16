@@ -570,6 +570,98 @@ describe("F009 a settings refusal stays the settings'", () => {
   });
 });
 
+const G1 =
+  "Your gateway couldn't save this shared setting. Try again later, or change it only on this box.";
+const PAUSE_CONTROL = "schedules:pause";
+
+describe("F009 Schedules' Pause all is a settings request", () => {
+  it.each([S8, G1])(
+    "a late refusal after its timeout is a settings toast, never the chat's: %s",
+    async (message) => {
+      const socket = await connect();
+      await streaming(socket);
+      claim(PAUSE_CONTROL);
+      vi.useFakeTimers();
+      await act(async () => latest!.actions.setSchedulesPaused(true));
+      const requestId = requestIdOf(socket, "setSchedulesPaused");
+      await act(async () => vi.advanceTimersByTime(30_001));
+      expectChatUntouched();
+      expect(latest!.state.scheduleMutations[PAUSE_CONTROL]).toMatchObject({
+        status: "error",
+        error: NO_ANSWER,
+      });
+      expect(toasts).toEqual([]);
+      // The exact frame the server stamps for a failed queued save.
+      await receive(socket, { type: "error", message, requestId });
+      expect({
+        error: latest!.state.error,
+        runState: latest!.state.runState,
+        streams: latest!.state.liveStreams.length,
+      }).toEqual({ error: null, runState: "running", streams: 1 });
+      expect(toasts).toEqual([message]);
+      // Owned by its id even once the bounded owner record drops it.
+      expect(requestId).toMatch(/^settings:/);
+      expect(latest!.state.scheduleMutations[PAUSE_CONTROL]).toMatchObject({
+        status: "error",
+        error: NO_ANSWER,
+      });
+      // An unrelated chat error after it still reaches the chat.
+      await receive(socket, {
+        type: "error",
+        message: "Synthetic chat failure",
+      });
+      expect(latest!.state.error).toBe("Synthetic chat failure");
+    },
+  );
+
+  it("a pending refusal stays on its control: one terminal, the lock released, no toast", async () => {
+    const socket = await connect();
+    await streaming(socket);
+    claim(PAUSE_CONTROL);
+    await act(async () => latest!.actions.setSchedulesPaused(true));
+    const requestId = requestIdOf(socket, "setSchedulesPaused");
+    await receive(socket, { type: "error", message: G1, requestId });
+    expectChatUntouched();
+    expect(toasts).toEqual([]);
+    expect(latest!.state.scheduleMutations[PAUSE_CONTROL]).toMatchObject({
+      status: "error",
+      error: G1,
+    });
+    // A second answer for the same request changes nothing.
+    await receive(socket, { type: "mutationSettled", requestId });
+    expect(latest!.state.scheduleMutations[PAUSE_CONTROL]).toMatchObject({
+      status: "error",
+      error: G1,
+    });
+    await act(async () => latest!.actions.setSchedulesPaused(true));
+    expect(sentOf(socket, "setSchedulesPaused")).toHaveLength(2);
+  });
+
+  it("a pending refusal whose control has left is announced once", async () => {
+    const socket = await connect();
+    await streaming(socket);
+    await act(async () => latest!.actions.setSchedulesPaused(true));
+    const requestId = requestIdOf(socket, "setSchedulesPaused");
+    await receive(socket, { type: "error", message: S8, requestId });
+    expectChatUntouched();
+    expect(toasts).toEqual([S8]);
+  });
+
+  it("a settled Pause all is silent and leaves the chat alone", async () => {
+    const socket = await connect();
+    await streaming(socket);
+    claim(PAUSE_CONTROL);
+    await act(async () => latest!.actions.setSchedulesPaused(true));
+    const requestId = requestIdOf(socket, "setSchedulesPaused");
+    await receive(socket, { type: "mutationSettled", requestId });
+    expect(latest!.state.scheduleMutations[PAUSE_CONTROL]).toMatchObject({
+      status: "ready",
+    });
+    expectChatUntouched();
+    expect(toasts).toEqual([]);
+  });
+});
+
 const INTEGRATION_SAVES = [
   "updateJiraSettings",
   "updateConfluenceSettings",

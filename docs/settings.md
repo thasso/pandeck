@@ -272,8 +272,11 @@ in the sections it patches that it states, a model slot's account pin when it
 changes that slot's provider or model, and a leaf its change normalizes. An
 untouched pin the box cannot check (its account is not listed yet, as in the
 boot window) stays as it is. A path-addressed write (`settings_update`, secret
-input) that waits in the queue is applied to the values found when its turn
-comes, so it never reverts a save queued ahead of it.
+input, onboarding, Schedules' Pause all, an account deletion's pin clearing)
+that waits in the queue is applied to the values found when its turn comes, so
+it never reverts a save queued ahead of it. Every server-built save is
+path-addressed, so it names only the leaves its action changes; only a client's
+own `updateSettings` patch states whole sections.
 
 | Changed leaf                                     | Written to                                       |
 | ------------------------------------------------ | ------------------------------------------------ |
@@ -504,13 +507,13 @@ later socket. One already sent keeps whatever the box did with it. A settings
 request keeps its owner after its terminal, so a late refusal still goes to its
 control (in place, or a toast when it has left). Every settings request's id
 starts with `settings:` (overrides, Replace, `updateSettings`, skill toggles,
-each integration section's `update*Settings`, and Jira, Confluence and Tempo's
-save-and-test, which save before they test), so once the bounded owner record
-(64) has dropped a request its refusal is still a settings toast. The other six
-sections' save-and-test answers a client-mode failure in its status, or in an
-`error` naming its integration, so it carries no request id. No settings
-failure, an ordinary save's or a skill toggle's included, is ever the viewed
-chat's error or ends its streams or run state.
+each integration section's `update*Settings`, Jira, Confluence and Tempo's
+save-and-test, which save before they test, and Schedules' Pause all), so once
+the bounded owner record (64) has dropped a request its refusal is still a
+settings toast. The other six sections' save-and-test answers a client-mode
+failure in its status, or in an `error` naming its integration, so it carries no
+request id. No settings failure, an ordinary save's or a skill toggle's
+included, is ever the viewed chat's error or ends its streams or run state.
 
 **Offline note.** While `state` is `offline` and the box follows a profile, the
 top of the page shows S7, with `{time}` from `receivedAt` in local time. It is a

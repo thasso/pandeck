@@ -1823,3 +1823,204 @@ describe("PR3 AC8 Replace", () => {
     assert.ok((ran[0]![0] as string[]).includes("profile"));
   });
 });
+
+/**
+ * F015 and its sweep (Task-1652 PR3): a server-built save names only the
+ * leaves its action changes. Each case holds the real settings queue behind
+ * an earlier task, lets another box change a shared value meanwhile, then
+ * releases it, as the reviewers' independent probes did.
+ */
+describe("F015 a queued server-built save sends only its own leaves", () => {
+  /** A real `Connection` whose sent frames are decoded and kept. */
+  async function connectionProbe() {
+    const { Connection } = await import("./connection.ts");
+    const { inflateRawSync } = await import("node:zlib");
+    const sent: { type: string; requestId?: string; message?: string }[] = [];
+    const connection = new Connection({
+      OPEN: 1,
+      readyState: 1,
+      send: (raw: string | Buffer) =>
+        sent.push(
+          JSON.parse(
+            typeof raw === "string"
+              ? raw
+              : inflateRawSync(raw).toString("utf8"),
+          ) as (typeof sent)[number],
+        ),
+    } as unknown as ConstructorParameters<typeof Connection>[0]);
+    cleanups.push(() => connection.dispose());
+    return { connection, sent };
+  }
+
+  /** Pause all as the browser sends it, through the real validator. */
+  async function pauseAll(requestId: string) {
+    const { validateClientMessage } =
+      await import("./validateClientMessage.ts");
+    const { scheduleStore } = await import("./db/scheduleStore.ts");
+    const wasPaused = scheduleStore.paused();
+    cleanups.push(() =>
+      scheduleStore.setPaused(wasPaused, Date.now(), 5 * 60_000),
+    );
+    scheduleStore.setPaused(false, Date.now(), 5 * 60_000);
+    const message = {
+      type: "setSchedulesPaused",
+      paused: true,
+      requestId,
+    } as const;
+    assert.equal(validateClientMessage(message).ok, true);
+    const probe = await connectionProbe();
+    return { ...probe, message, paused: () => scheduleStore.paused() };
+  }
+
+  /** What the connection answered the request: its one terminal. */
+  const terminals = (
+    sent: { type: string; requestId?: string }[],
+    requestId: string,
+  ) =>
+    sent.filter(
+      (m) =>
+        (m.type === "error" || m.type === "mutationSettled") &&
+        m.requestId === requestId,
+    );
+
+  for (const outcome of ["accepted", "offline", "refused"] as const)
+    test(`Pause all while another box changes the grace window (gateway ${outcome}): only paused changes`, async () => {
+      const port = fakePort({
+        "schedules.graceWindowMinutes": 5,
+        "schedules.cardlessLimit": 3,
+      });
+      install(port.port);
+      await drain();
+      const write = vi.spyOn(port.port, "write");
+      cleanups.push(() => write.mockRestore());
+      if (outcome !== "accepted")
+        write.mockRejectedValue(new GatewaySettingsWriteError(outcome));
+      const release = await holdQueue();
+      const { connection, sent, message, paused } =
+        await pauseAll("pause-queued");
+      let answered = false;
+      const pending = connection.handle(message).then(() => {
+        answered = true;
+      });
+      await Promise.resolve();
+      assert.equal(answered, false, "the save waits behind earlier work");
+      port.push({ "schedules.graceWindowMinutes": 7 });
+      assert.equal(getSettings().schedules.graceWindowMinutes, 7);
+      await release();
+      await pending;
+      await drain();
+      assert.deepEqual(write.mock.calls, [], "nothing goes to the gateway");
+      assert.equal(paused(), true);
+      assert.equal(getSettings().schedules.paused, true);
+      assert.equal(getSettings().schedules.graceWindowMinutes, 7);
+      assert.equal(getSettings().schedules.cardlessLimit, 3);
+      assert.equal(
+        port.port.view().entries.get("schedules.graceWindowMinutes")?.value,
+        7,
+      );
+      assert.deepEqual(terminals(sent, message.requestId), [
+        { type: "mutationSettled", requestId: message.requestId },
+      ]);
+    });
+
+  test("Pause all keeps the newer grace window in the gateway's own store, reopened from disk", async () => {
+    const { openSettingsProfiles } =
+      await import("./gateway/settingsProfiles.ts");
+    const dir = join(DATA_DIR, "f015-gateway-store");
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const gateway = openSettingsProfiles(dir, () => {});
+    const user = "f015-user";
+    assert.equal(
+      gateway.apply(
+        user,
+        [{ kind: "upsert", id: "schedules.graceWindowMinutes", value: 5 }],
+        "initialize",
+      ).ok,
+      true,
+    );
+    const port = fakePort({ "schedules.graceWindowMinutes": 5 });
+    install(port.port);
+    await drain();
+    // Every write this box sends goes into the real store, as the client
+    // encodes it, then echoes.
+    port.port.write = async (upserts) => {
+      port.writes.push(upserts);
+      const events = upserts.map(({ id, value }) => ({
+        kind: "upsert" as const,
+        id,
+        value,
+      }));
+      assert.equal(gateway.apply(user, events).ok, true);
+      port.push(Object.fromEntries(upserts.map((u) => [u.id, u.value])));
+      return { applied: true };
+    };
+    const release = await holdQueue();
+    const { connection, sent, message, paused } = await pauseAll("pause-store");
+    const pending = connection.handle(message);
+    // Another box saves 10, and the gateway pushes it to this one.
+    assert.equal(
+      gateway.apply(user, [
+        { kind: "upsert", id: "schedules.graceWindowMinutes", value: 10 },
+      ]).ok,
+      true,
+    );
+    port.push({ "schedules.graceWindowMinutes": 10 });
+    await release();
+    await pending;
+    await drain();
+    // The gateway's own store, read back from disk, kept the newer value.
+    const reopened = openSettingsProfiles(dir, () => {});
+    const snapshot = reopened.snapshot(user);
+    assert.equal(snapshot.ok, true);
+    const grace = snapshot.ok
+      ? snapshot.events.find((e) => e.id === "schedules.graceWindowMinutes")
+      : undefined;
+    assert.deepEqual(
+      grace && {
+        kind: grace.kind,
+        value: "value" in grace ? grace.value : undefined,
+      },
+      {
+        kind: "upsert",
+        value: 10,
+      },
+    );
+    assert.deepEqual(port.writes, [], "no shared upsert");
+    assert.equal(paused(), true, "this box is paused");
+    assert.deepEqual(terminals(sent, message.requestId), [
+      { type: "mutationSettled", requestId: message.requestId },
+    ]);
+    assert.equal(getSettings().schedules.graceWindowMinutes, 10);
+  });
+
+  test("an account's deletion clears only its pin, not the rest of the slot's section as read", async () => {
+    const port = fakePort({
+      "permanentAssistant.name": "Before",
+      "sessionNaming.credentialProfileId": "f015-deleted-account",
+    });
+    install(port.port);
+    await drain();
+    assert.equal(
+      getSettings().sessionNaming.credentialProfileId,
+      "f015-deleted-account",
+    );
+    const { clearProfilePins } = await import("./credentialProfileUsage.ts");
+    const release = await holdQueue();
+    const pending = clearProfilePins("f015-deleted-account");
+    port.push({ "permanentAssistant.name": "After" });
+    await release();
+    const cleared = await pending;
+    await drain();
+    assert.deepEqual(
+      cleared.map((slot) => slot.key),
+      ["sessionNaming"],
+    );
+    assert.deepEqual(port.writes, [
+      [{ id: "sessionNaming.credentialProfileId", value: "" }],
+    ]);
+    assert.equal(getSettings().permanentAssistant.name, "After");
+    assert.equal(getSettings().sessionNaming.credentialProfileId, undefined);
+  });
+});
