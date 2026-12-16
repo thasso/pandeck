@@ -153,6 +153,15 @@ installation token for a write. See
 [Tools on the edge](workers.md#tools-on-the-edge) for the route checks. Pass the
 repository as `owner/repo`.
 
+The edge never retries a write. If a call is cancelled, times out, or loses its
+answer, check GitHub before retrying.
+
+`github_delete_branch` refuses the whole call if any target branch is the head
+or base of an open PR, unless you explicitly pass `closePullRequests: true`. The
+PR check is a snapshot: deleting a branch may still close a PR opened after the
+check. The checked-tip guard prevents deleting a moved branch; it cannot prevent
+that PR race.
+
 `github_resolve_review_thread` needs the GraphQL thread id from
 `github_get_pull_request` with `includeReviewThreads: true`, not a numeric
 comment id.
@@ -164,8 +173,8 @@ a branch used as the head of another open pull request, a branch targeted as the
 base of another open pull request, or a branch whose dependents cannot be
 checked. GitHub checks are snapshots, so another pull request can appear between
 the checks and deletion, and deleting the branch can close it. The deletion's
-`beforeOid` protects a moved tip, not that pull-request race. No additional
-`closePullRequests` opt-in is needed for this close operation. See
+`beforeOid` protects a moved tip, not that pull-request race. Unlike
+`github_delete_branch`, closing needs no `closePullRequests` opt-in. See
 [Tools on the edge](workers.md#tools-on-the-edge) for answer shapes, failure
 texts and limits.
 
