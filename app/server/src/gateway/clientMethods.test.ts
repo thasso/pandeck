@@ -67,7 +67,21 @@ import {
   decodeLoginClear,
   decodeSlackStatusAnswer,
   INTEGRATION_STATUS_MINOR,
+  SETTINGS_FAILURES,
+  SETTINGS_MINOR,
+  decodeSettingsEventsFrame,
+  decodeSettingsItems,
+  decodeSettingsItemsAnswer,
+  decodeSettingsSubscribe,
+  decodeSettingsSubscribeAnswer,
+  decodeSettingsWrite,
 } from "./clientMethods.ts";
+import {
+  SETTINGS_BATCH_MAX,
+  SETTINGS_ENTRIES_MAX,
+  SETTINGS_VALUE_MAX_BYTES,
+  SETTINGS_VALUE_MAX_DEPTH,
+} from "./settingsProfiles.ts";
 import { MAX_COMPAT_MODELS } from "./compatEndpoint.ts";
 import { isCompatAllowed, routeFor } from "./upstreams.ts";
 
@@ -83,8 +97,8 @@ function invalidParams(run: () => unknown): void {
 }
 
 describe("the version", () => {
-  test("is 1.18; every 1.x peer is compatible, another major is not", () => {
-    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.18");
+  test("is 1.19; every 1.x peer is compatible, another major is not", () => {
+    expect(GATEWAY_CLIENT_VERSION).toBe("gateway-client/1.19");
     const { compatible } = GATEWAY_CLIENT_PROTOCOL;
     expect(compatible("gateway-client/1.0")).toBe(true);
     expect(compatible("gateway-client/1.1")).toBe(true);
@@ -105,6 +119,7 @@ describe("the version", () => {
     expect(compatible("gateway-client/1.16")).toBe(true);
     expect(compatible("gateway-client/1.17")).toBe(true);
     expect(compatible("gateway-client/1.18")).toBe(true);
+    expect(compatible("gateway-client/1.19")).toBe(true);
     expect(compatible("gateway-client/2.0")).toBe(false);
     expect(compatible("gateway-client/0.9")).toBe(false);
     expect(compatible("gateway-control/1.1")).toBe(false);
@@ -130,6 +145,30 @@ describe("the version", () => {
     expect(shownClientVersion("gateway-client/1.13 <script>")).toBe("unknown");
     expect(shownClientVersion("gateway-client/01.9")).toBe("unknown");
     expect(shownClientVersion(undefined)).toBe("unknown");
+  });
+
+  test("1.19 (Task-1652): the four settings methods and their minor", () => {
+    expect([
+      CLIENT_METHODS.settingsSubscribe,
+      CLIENT_METHODS.settingsItems,
+      CLIENT_METHODS.settingsWrite,
+      CLIENT_METHODS.settingsEvents,
+    ]).toEqual([
+      "settings.subscribe",
+      "settings.items",
+      "settings.write",
+      "settings.events",
+    ]);
+    expect(SETTINGS_MINOR).toBe(19);
+    expect(gatewayClientSpeaks("gateway-client/1.19", SETTINGS_MINOR)).toBe(
+      true,
+    );
+    expect(gatewayClientSpeaks("gateway-client/1.18", SETTINGS_MINOR)).toBe(
+      false,
+    );
+    expect(gatewayClientSpeaks(GATEWAY_CLIENT_VERSION, SETTINGS_MINOR)).toBe(
+      true,
+    );
   });
 
   test("names both new methods", () => {
@@ -1219,5 +1258,348 @@ describe("integrations.status for GitHub, Slack and Google (1.14, Task-1631)", (
       { connected: "yes" },
     ])
       expect(() => decodeGoogleStatusAnswer({ json })).toThrow(/malformed/);
+  });
+});
+
+describe("1.19 settings profile codecs (Task-1652 AC7, AC10)", () => {
+  const MARKER = "value-marker-7f3c";
+  const NAMESPACE = "0123456789abcdef0123456789abcdef";
+  const json = (value: unknown) => ({ json: value });
+
+  function refusedWith(code: string, run: () => unknown): void {
+    let thrown: unknown;
+    try {
+      run();
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(WorkerMethodError);
+    const failure = thrown as WorkerMethodError;
+    expect(failure.code).toBe(code);
+    // A fixed text: never the request's path or value.
+    expect(failure.message).not.toContain(MARKER);
+    expect(failure.message).not.toContain("ui.theme");
+  }
+
+  test("each refusal has one fixed text", () => {
+    expect(Object.keys(SETTINGS_FAILURES).sort()).toEqual([
+      "already_initialized",
+      "not_initialized",
+      "settings_too_large",
+      "settings_unavailable",
+    ]);
+  });
+
+  test("settings.subscribe takes {} or a boolean digest, nothing else", () => {
+    expect(decodeSettingsSubscribe(json({}))).toBe(false);
+    expect(decodeSettingsSubscribe(json({ digest: true }))).toBe(true);
+    expect(decodeSettingsSubscribe(json({ digest: false }))).toBe(false);
+    for (const body of [null, [], { digest: "yes" }, { digest: true, x: 1 }])
+      invalidParams(() => decodeSettingsSubscribe(json(body)));
+    invalidParams(() =>
+      decodeSettingsSubscribe({ json: {}, text: { extra: "x" } }),
+    );
+  });
+
+  test("settings.items takes 1-512 distinct ids, @profile included", () => {
+    expect(
+      decodeSettingsItems(json({ ids: ["ui.theme", "@profile"] })),
+    ).toEqual(["ui.theme", "@profile"]);
+    const ids = Array.from({ length: SETTINGS_BATCH_MAX }, (_, i) => `p${i}`);
+    expect(decodeSettingsItems(json({ ids }))).toHaveLength(512);
+    refusedWith("settings_too_large", () =>
+      decodeSettingsItems(json({ ids: [...ids, "one.more"] })),
+    );
+    for (const body of [
+      { ids: [] },
+      { ids: ["ui.theme", "ui.theme"] },
+      { ids: ["bad path"] },
+      { ids: ["a.b.c.d.e.f"] },
+      { ids: ["@other"] },
+      { ids: [1] },
+      { ids: "ui.theme" },
+      { ids: ["ui.theme"], userId: "u2" },
+      {},
+    ])
+      refusedWith("invalid_params", () => decodeSettingsItems(json(body)));
+  });
+
+  test("settings.write: plain, initialize and replace events within their bounds", () => {
+    expect(
+      decodeSettingsWrite(
+        json({
+          events: [
+            { kind: "upsert", id: "ui.theme", value: { a: [1] } },
+            { kind: "delete", id: "memory.enabled" },
+          ],
+        }),
+      ),
+    ).toEqual({
+      events: [
+        { kind: "upsert", id: "ui.theme", value: { a: [1] } },
+        { kind: "delete", id: "memory.enabled" },
+      ],
+    });
+    expect(
+      decodeSettingsWrite(json({ events: [], mode: "initialize" })),
+    ).toEqual({ events: [], mode: "initialize" });
+    expect(
+      decodeSettingsWrite(
+        json({
+          events: [{ kind: "upsert", id: "a", value: null }],
+          mode: "replace",
+        }),
+      ),
+    ).toEqual({
+      events: [{ kind: "upsert", id: "a", value: null }],
+      mode: "replace",
+    });
+    const events = Array.from({ length: SETTINGS_BATCH_MAX }, (_, i) => ({
+      kind: "upsert",
+      id: `p${i}`,
+      value: i,
+    }));
+    expect(decodeSettingsWrite(json({ events })).events).toHaveLength(512);
+    refusedWith("settings_too_large", () =>
+      decodeSettingsWrite(
+        json({ events: [...events, { kind: "delete", id: "one.more" }] }),
+      ),
+    );
+    const overflowing = JSON.parse(
+      '{"events":[{"kind":"upsert","id":"number.value","value":{"nested":[1e400]}}]}',
+    );
+    refusedWith("settings_too_large", () =>
+      decodeSettingsWrite(json(overflowing)),
+    );
+    const atSize = "x".repeat(SETTINGS_VALUE_MAX_BYTES - 2);
+    expect(
+      decodeSettingsWrite(
+        json({ events: [{ kind: "upsert", id: "big", value: atSize }] }),
+      ).events,
+    ).toHaveLength(1);
+    refusedWith("settings_too_large", () =>
+      decodeSettingsWrite(
+        json({
+          events: [{ kind: "upsert", id: "ui.theme", value: `${atSize}y` }],
+        }),
+      ),
+    );
+    const nested = (depth: number): unknown =>
+      depth === 0 ? MARKER : { a: nested(depth - 1) };
+    expect(
+      decodeSettingsWrite(
+        json({
+          events: [
+            {
+              kind: "upsert",
+              id: "deep",
+              value: nested(SETTINGS_VALUE_MAX_DEPTH),
+            },
+          ],
+        }),
+      ).events,
+    ).toHaveLength(1);
+    refusedWith("settings_too_large", () =>
+      decodeSettingsWrite(
+        json({
+          events: [
+            {
+              kind: "upsert",
+              id: "ui.theme",
+              value: nested(SETTINGS_VALUE_MAX_DEPTH + 1),
+            },
+          ],
+        }),
+      ),
+    );
+    for (const body of [
+      {},
+      { events: {} },
+      { events: [], mode: "merge" },
+      { events: [], userId: "u2" },
+      // @profile is written only by initialize and replace.
+      {
+        events: [
+          { kind: "upsert", id: "@profile", value: { initialized: true } },
+        ],
+      },
+      { events: [{ kind: "delete", id: "@profile" }] },
+      // No revision from a client.
+      { events: [{ kind: "upsert", id: "ui.theme", value: 1, revision: 3 }] },
+      { events: [{ kind: "upsert", id: "ui.theme" }] },
+      { events: [{ kind: "delete", id: "ui.theme", value: MARKER }] },
+      { events: [{ kind: "move", id: "ui.theme" }] },
+      { events: [{ kind: "upsert", id: "1bad", value: MARKER }] },
+      {
+        events: [
+          { kind: "upsert", id: "ui.theme", value: 1 },
+          { kind: "delete", id: "ui.theme" },
+        ],
+      },
+      // Replace takes upserts only.
+      { events: [{ kind: "delete", id: "ui.theme" }], mode: "replace" },
+    ])
+      refusedWith("invalid_params", () => decodeSettingsWrite(json(body)));
+    refusedWith("invalid_params", () =>
+      decodeSettingsWrite({
+        json: { events: [] },
+        bytes: { extra: new Uint8Array(1) },
+      }),
+    );
+  });
+
+  test("snapshot and replacement-frame limits include the metadata id", () => {
+    const revision = 1;
+    const profile = {
+      kind: "upsert",
+      id: "@profile",
+      revision,
+      value: { initialized: true },
+    };
+    const paths = Array.from({ length: SETTINGS_ENTRIES_MAX }, (_, i) => ({
+      id: `p${i}`,
+      revision,
+    }));
+    const snapshotEvents = [
+      profile,
+      ...paths.map(({ id }) => ({ kind: "upsert", id, revision, value: id })),
+    ];
+    expect(
+      decodeSettingsSubscribeAnswer(
+        json({ namespace: NAMESPACE, seq: 0, events: snapshotEvents }),
+        false,
+      ).events,
+    ).toHaveLength(SETTINGS_ENTRIES_MAX + 1);
+    expect(
+      decodeSettingsSubscribeAnswer(
+        json({
+          namespace: NAMESPACE,
+          seq: 0,
+          entries: [
+            { id: "@profile", revision },
+            ...paths.map(({ id }) => ({ id, revision })),
+          ],
+        }),
+        true,
+      ).entries,
+    ).toHaveLength(SETTINGS_ENTRIES_MAX + 1);
+
+    const frameEvents = [
+      profile,
+      ...paths.map(({ id }) => ({ kind: "upsert", id, revision, value: id })),
+      ...Array.from({ length: SETTINGS_ENTRIES_MAX }, (_, i) => ({
+        kind: "delete",
+        id: `d${i}`,
+        revision,
+      })),
+    ];
+    expect(
+      decodeSettingsEventsFrame(
+        json({ namespace: NAMESPACE, seq: 1, events: frameEvents }),
+      ).events,
+    ).toHaveLength(2 * SETTINGS_ENTRIES_MAX + 1);
+    expect(() =>
+      decodeSettingsEventsFrame(
+        json({
+          namespace: NAMESPACE,
+          seq: 1,
+          events: [...frameEvents, { kind: "delete", id: "extra", revision }],
+        }),
+      ),
+    ).toThrow(/is malformed/);
+  });
+
+  test("the box's answer and frame decoders take exactly the edge's shapes", () => {
+    const profile = {
+      kind: "upsert",
+      id: "@profile",
+      revision: 1,
+      value: { initialized: true },
+    };
+    const theme = { kind: "upsert", id: "ui.theme", revision: 2, value: "x" };
+    expect(
+      decodeSettingsSubscribeAnswer(
+        json({ namespace: NAMESPACE, seq: 0, events: [profile, theme] }),
+        false,
+      ),
+    ).toEqual({ namespace: NAMESPACE, seq: 0, events: [profile, theme] });
+    expect(
+      decodeSettingsSubscribeAnswer(
+        json({
+          namespace: NAMESPACE,
+          seq: 4,
+          entries: [{ id: "ui.theme", revision: 2 }],
+        }),
+        true,
+      ),
+    ).toEqual({
+      namespace: NAMESPACE,
+      seq: 4,
+      entries: [{ id: "ui.theme", revision: 2 }],
+    });
+    expect(
+      decodeSettingsItemsAnswer(
+        json({ namespace: NAMESPACE, events: [theme] }),
+      ),
+    ).toEqual({ namespace: NAMESPACE, events: [theme] });
+    const deleted = { kind: "delete", id: "ui.theme", revision: 3 };
+    expect(
+      decodeSettingsEventsFrame(
+        json({ namespace: NAMESPACE, seq: 1, events: [deleted] }),
+      ),
+    ).toEqual({ namespace: NAMESPACE, seq: 1, events: [deleted] });
+
+    const malformed = (run: () => unknown) =>
+      expect(run).toThrow(/is malformed/);
+    const overflowing = JSON.parse(
+      `{"namespace":"${NAMESPACE}","seq":1,"events":[{"kind":"upsert","id":"number.value","revision":1,"value":{"nested":[1e400]}}]}`,
+    );
+    malformed(() => decodeSettingsEventsFrame(json(overflowing)));
+    malformed(() =>
+      decodeSettingsSubscribeAnswer(
+        json({ namespace: NAMESPACE, seq: 0, events: [overflowing.events[0]] }),
+        false,
+      ),
+    );
+    // A digest asked, a snapshot answered, and the other way around.
+    malformed(() =>
+      decodeSettingsSubscribeAnswer(
+        json({ namespace: NAMESPACE, seq: 0, events: [] }),
+        true,
+      ),
+    );
+    malformed(() =>
+      decodeSettingsSubscribeAnswer(
+        json({ namespace: NAMESPACE, seq: 0, entries: [] }),
+        false,
+      ),
+    );
+    for (const answer of [
+      { namespace: "gateway-a", seq: 0, events: [] },
+      { namespace: NAMESPACE, seq: -1, events: [] },
+      { namespace: NAMESPACE, events: [] },
+      { namespace: NAMESPACE, seq: 0, events: [theme, theme] },
+      { namespace: NAMESPACE, seq: 0, events: [deleted] },
+      { namespace: NAMESPACE, seq: 0, events: [{ ...profile, value: true }] },
+      { namespace: NAMESPACE, seq: 0, events: [{ ...theme, revision: 0 }] },
+      { namespace: NAMESPACE, seq: 0, events: [{ ...theme, extra: 1 }] },
+    ])
+      malformed(() => decodeSettingsSubscribeAnswer(json(answer), false));
+    malformed(() =>
+      decodeSettingsItemsAnswer(
+        json({ namespace: NAMESPACE, seq: 1, events: [] }),
+      ),
+    );
+    for (const frame of [
+      { namespace: NAMESPACE, seq: 0, events: [deleted] },
+      { namespace: NAMESPACE, seq: 1, events: [] },
+      {
+        namespace: NAMESPACE,
+        seq: 1,
+        events: [{ ...deleted, id: "@profile" }],
+      },
+      { namespace: NAMESPACE, seq: 1, events: [deleted], extra: 1 },
+    ])
+      malformed(() => decodeSettingsEventsFrame(json(frame)));
   });
 });

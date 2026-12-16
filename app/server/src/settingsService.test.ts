@@ -706,6 +706,42 @@ describe("the settings message checks come from the registry", () => {
     assert.deepEqual(Object.keys(JSON_SETTING_VALIDATORS).sort(), jsonPaths);
   });
 
+  test("every JSON setting's representative legitimate shape stays within eight levels", async () => {
+    const { JSON_SETTING_VALIDATORS } =
+      await import("./validateClientMessage.ts");
+    const shapes: Record<string, unknown> = {
+      "models.hidden": ["anthropic:claude"],
+      "models.order": ["anthropic:claude"],
+      "speechToText.vocabulary": [{ from: "colour", to: "color" }],
+      skills: { notes: "on" },
+      peerSpawnRuntimes: [{ id: "runtime", modelId: "model" }],
+    };
+    const depth = (value: unknown, level = 1): number =>
+      value !== null && typeof value === "object"
+        ? Math.max(
+            level,
+            ...Object.values(value).map((child) => depth(child, level + 1)),
+          )
+        : 0;
+    const jsonSettings = SETTINGS_REGISTRY.filter(
+      (descriptor) =>
+        descriptor.access === "value" && descriptor.value?.kind === "json",
+    );
+    assert.deepEqual(
+      Object.keys(shapes).sort(),
+      jsonSettings.map((d) => d.path).sort(),
+    );
+    for (const descriptor of jsonSettings) {
+      const value = shapes[descriptor.path];
+      assert.equal(
+        JSON_SETTING_VALIDATORS[descriptor.path]?.(value),
+        null,
+        descriptor.path,
+      );
+      assert.ok(depth(value) <= 8, descriptor.path);
+    }
+  });
+
   test("checks kinds the registry declares, including ones the old list missed", async () => {
     const { appSettingsPatchError } =
       await import("./validateClientMessage.ts");

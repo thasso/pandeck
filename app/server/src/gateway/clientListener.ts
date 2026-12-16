@@ -45,6 +45,11 @@
  * turned off (`localToolsOff`), its `github.api` may name its tool, and
  * after a change `toolsChanged` tells that user's 1.13 connections.
  *
+ * Gateway client 1.19's settings methods (Task-1652, `settingsProfiles.ts`)
+ * read and write the client's user's settings profile, opened from
+ * `stateDir` at start; a write that touched something pushes exactly its
+ * touched events as `settings.events` to that user's 1.19 connections.
+ *
  * Gateway client 1.5's `git.pushTicket` (Task-1447, `gitPush.ts`) mints a
  * push ticket for the calling client and one repository, in edge memory
  * only; no vault call and no GitHub credential.
@@ -96,6 +101,7 @@ import {
   GATEWAY_CLIENT_PROTOCOL,
   GATEWAY_CLIENT_VERSION,
   LOGIN_CLEAR_MINOR,
+  SETTINGS_MINOR,
   TOOLS_CHANGED_MINOR,
   UNKNOWN_ACCOUNT,
   decodeAccountId,
@@ -108,6 +114,9 @@ import {
   decodeIntegrationSet,
   decodeIntegrationStatusRequest,
   decodeLoginClear,
+  decodeSettingsItems,
+  decodeSettingsSubscribe,
+  decodeSettingsWrite,
   decodeToolApply,
   decodeToolCall,
   decodeJiraApiRequest,
@@ -124,6 +133,7 @@ import {
   decodeLoginStart,
   encodeClientMessage,
   gatewayClientSpeaks,
+  settingsFailure,
   shownClientVersion,
   type ClientAccount,
   type ForgejoStatusAnswer,
@@ -149,6 +159,10 @@ import {
   type ToolChannel,
   type ToolExposure,
 } from "./toolExposure.ts";
+import {
+  openSettingsProfiles,
+  type SettingsEvent,
+} from "./settingsProfiles.ts";
 import { createGitCredentialGate, gitCredentialFor } from "./gitCredential.ts";
 import { createGithubApi, type GithubApiLimits } from "./githubApi.ts";
 import { githubCoverage } from "./githubCoverage.ts";
@@ -666,6 +680,9 @@ export async function startClientListener(
     exposureCatalog(deps.tools?.host),
     log,
   );
+  // Each user's settings profile (Task-1652); its `seq` lives only here.
+  const settingsProfiles = openSettingsProfiles(deps.stateDir, log);
+  const settingsSeq = new Map<string, number>();
   const relayDedup = createRelayDedup({
     now,
     log,
@@ -865,6 +882,38 @@ export async function startClientListener(
         connection
           .request(CLIENT_METHODS.toolsChanged, encodeClientMessage({}))
           .catch(() => log(`client ${client.id} tools.changed: failed`));
+      } catch {
+        connections.delete(connection);
+        connection.end("the client registry is unavailable");
+        log("client registry unavailable");
+      }
+    }
+  };
+
+  /**
+   * `settings.events` with exactly a write's touched events to every 1.19
+   * connection of `userId`, the writer's included (Task-1652). One frame,
+   * one more `seq`; a failed send is logged, never retried.
+   */
+  const settingsChanged = (
+    userId: string,
+    namespace: string,
+    events: SettingsEvent[],
+  ): void => {
+    const seq = (settingsSeq.get(userId) ?? 0) + 1;
+    settingsSeq.set(userId, seq);
+    for (const [connection, client] of connections) {
+      if (client.userId !== userId) continue;
+      if (!gatewayClientSpeaks(connection.peerVersion, SETTINGS_MINOR))
+        continue;
+      if (!canPush(connection, client)) continue;
+      try {
+        connection
+          .request(
+            CLIENT_METHODS.settingsEvents,
+            encodeClientMessage({ namespace, seq, events }),
+          )
+          .catch(() => log(`client ${client.id} settings.events: failed`));
       } catch {
         connections.delete(connection);
         connection.end("the client registry is unavailable");
@@ -1574,6 +1623,41 @@ export async function startClientListener(
       const input = decodeCompatSave(payload);
       const accountId = await userOperations.saveCompat(client.userId, input);
       return encodeClientMessage({ accountId });
+    },
+    // 1.19 (Task-1652): the certificate's user's profile only.
+    [CLIENT_METHODS.settingsSubscribe]: (payload, client) => {
+      const digest = decodeSettingsSubscribe(payload);
+      const seq = settingsSeq.get(client.userId) ?? 0;
+      if (digest) {
+        const answer = settingsProfiles.digest(client.userId);
+        if (!answer.ok) settingsFailure(answer.code);
+        const { namespace, entries } = answer;
+        return encodeClientMessage({ namespace, seq, entries });
+      }
+      const answer = settingsProfiles.snapshot(client.userId);
+      if (!answer.ok) settingsFailure(answer.code);
+      const { namespace, events } = answer;
+      return encodeClientMessage({ namespace, seq, events });
+    },
+    [CLIENT_METHODS.settingsItems]: (payload, client) => {
+      const answer = settingsProfiles.items(
+        client.userId,
+        decodeSettingsItems(payload),
+      );
+      if (!answer.ok) settingsFailure(answer.code);
+      const { namespace, events } = answer;
+      return encodeClientMessage({ namespace, events });
+    },
+    [CLIENT_METHODS.settingsWrite]: (payload, client) => {
+      const { events, mode } = decodeSettingsWrite(payload);
+      const answer = settingsProfiles.apply(client.userId, events, mode);
+      if (!answer.ok) settingsFailure(answer.code);
+      const { namespace, touched } = answer;
+      if (touched.length > 0)
+        settingsChanged(client.userId, namespace, touched);
+      return encodeClientMessage({
+        revisions: touched.map(({ id, revision }) => ({ id, revision })),
+      });
     },
   };
 

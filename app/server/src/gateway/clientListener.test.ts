@@ -53,6 +53,9 @@ import {
   decodeFileAnswer,
   decodeIntegrationStatus,
   decodePrepareAnswer,
+  decodeSettingsEventsFrame,
+  decodeSettingsItemsAnswer,
+  decodeSettingsSubscribeAnswer,
   encodeClientMessage,
   type ClientCompatAccount,
   type ClientLoginAccount,
@@ -305,6 +308,7 @@ async function dialClient(
         CLIENT_METHODS.accountsChanged,
         CLIENT_METHODS.loginEvent,
         CLIENT_METHODS.toolsChanged,
+        CLIENT_METHODS.settingsEvents,
       ].map((method) => [
         method,
         (payload: { json?: unknown }) => {
@@ -5911,7 +5915,7 @@ test("a gateway-client 1.6 peer still connects to a 1.15 edge and is served", as
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.18");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.19");
   assert.equal(fake.seen.length, 0);
 });
 
@@ -6744,7 +6748,7 @@ test("tool exposure: localToolsOff and tools.changed reach only a 1.13 connectio
     );
   for (const name of ["a113", "b113"])
     assert.ok(
-      lines.includes(`client ${ids.get(name)} speaks gateway-client/1.18`),
+      lines.includes(`client ${ids.get(name)} speaks gateway-client/1.19`),
     );
   assert.ok(!lines.some((line) => line.includes("tools.changed: failed")));
 });
@@ -6815,4 +6819,421 @@ test("tool exposure: a github.api tagged with a tool turned off is github_tool_o
       200,
     );
   assert.equal(fake.seen.length, 2);
+});
+
+// --- settings profiles (Task-1652 PR1 AC3-AC10, AC18) -----------------------
+
+const SETTINGS_MARKER = "settings-value-marker-5e1a";
+const GATEWAY_CLIENT_1_18 = {
+  ...GATEWAY_CLIENT_PROTOCOL,
+  version: "gateway-client/1.18",
+};
+
+interface SettingsLink {
+  link: WorkerConnection;
+  payloads: { method: string; json: unknown }[];
+}
+
+async function settingsLink(
+  gateway: Edge,
+  userId: string,
+  protocol = GATEWAY_CLIENT_PROTOCOL,
+): Promise<SettingsLink> {
+  const payloads: { method: string; json: unknown }[] = [];
+  const link = await dialClient(
+    gateway,
+    await enroll(gateway, userId),
+    undefined,
+    payloads,
+    protocol,
+  );
+  // Answered only once the edge holds the connection and its version.
+  await link.request(CLIENT_METHODS.hello, encodeClientMessage({}));
+  return { link, payloads };
+}
+
+const settingsFrames = ({ payloads }: SettingsLink) =>
+  payloads
+    .filter(({ method }) => method === CLIENT_METHODS.settingsEvents)
+    .map(({ json }) => json);
+
+/** A request after a push: its answer follows the push on the socket. */
+async function flushPushes(links: SettingsLink[]): Promise<void> {
+  for (const { link } of links)
+    await link.request(CLIENT_METHODS.hello, encodeClientMessage({}));
+}
+
+async function settingsRequest(
+  link: WorkerConnection,
+  method: string,
+  body: object,
+): Promise<unknown> {
+  return (await link.request(method, encodeClientMessage(body))).json;
+}
+
+async function settingsRefusal(
+  link: WorkerConnection,
+  method: string,
+  body: object,
+): Promise<{ code: string; message: string }> {
+  try {
+    await link.request(method, encodeClientMessage(body));
+  } catch (err) {
+    assert.ok(err instanceof WorkerRequestError);
+    return { code: err.code, message: err.message };
+  }
+  assert.fail("the request was answered");
+}
+
+test("settings: pushes carry exactly the touched events to every 1.19 connection of the writer's user, and to nobody else", async () => {
+  const lines: string[] = [];
+  const gateway = await gatewayWithClients(undefined, lines);
+  const writer = await settingsLink(gateway, "u1");
+  const peer = await settingsLink(gateway, "u1");
+  const older = await settingsLink(gateway, "u1", GATEWAY_CLIENT_1_18);
+  const other = await settingsLink(gateway, "u2");
+  const all = [writer, peer, older, other];
+
+  const empty = decodeSettingsSubscribeAnswer(
+    { json: await settingsRequest(writer.link, "settings.subscribe", {}) },
+    false,
+  );
+  assert.deepEqual(empty.events, []);
+  assert.equal(empty.seq, 0);
+  assert.deepEqual(
+    await settingsRefusal(writer.link, "settings.write", {
+      events: [{ kind: "upsert", id: "ui.theme", value: SETTINGS_MARKER }],
+    }),
+    {
+      code: "not_initialized",
+      message: "The settings profile is not initialized yet.",
+    },
+  );
+
+  const initialized = await settingsRequest(writer.link, "settings.write", {
+    events: [
+      { kind: "upsert", id: "ui.theme", value: `dark-${SETTINGS_MARKER}` },
+      { kind: "upsert", id: "memory.enabled", value: true },
+    ],
+    mode: "initialize",
+  });
+  // No collection on a write: only the touched ids' revisions.
+  assert.deepEqual(initialized, {
+    revisions: [
+      { id: "@profile", revision: 1 },
+      { id: "ui.theme", revision: 1 },
+      { id: "memory.enabled", revision: 1 },
+    ],
+  });
+  await flushPushes(all);
+  const first = {
+    namespace: empty.namespace,
+    seq: 1,
+    events: [
+      {
+        kind: "upsert",
+        id: "@profile",
+        revision: 1,
+        value: { initialized: true },
+      },
+      {
+        kind: "upsert",
+        id: "ui.theme",
+        revision: 1,
+        value: `dark-${SETTINGS_MARKER}`,
+      },
+      { kind: "upsert", id: "memory.enabled", revision: 1, value: true },
+    ],
+  };
+  assert.deepEqual(settingsFrames(writer), [first]);
+  assert.deepEqual(settingsFrames(peer), [first]);
+  assert.deepEqual(settingsFrames(older), []);
+  assert.deepEqual(settingsFrames(other), []);
+  assert.deepEqual(
+    decodeSettingsEventsFrame({ json: settingsFrames(peer)[0] }),
+    first,
+  );
+
+  // An equal value touches nothing, answers no revision and pushes nothing.
+  assert.deepEqual(
+    await settingsRequest(writer.link, "settings.write", {
+      events: [{ kind: "upsert", id: "memory.enabled", value: true }],
+    }),
+    { revisions: [] },
+  );
+  assert.equal(
+    (
+      await settingsRefusal(writer.link, "settings.write", {
+        events: [],
+        mode: "initialize",
+      })
+    ).code,
+    "already_initialized",
+  );
+  // A push carries only the touched id, with the next seq.
+  assert.deepEqual(
+    await settingsRequest(peer.link, "settings.write", {
+      events: [
+        { kind: "delete", id: "memory.enabled" },
+        { kind: "upsert", id: "ui.theme", value: `dark-${SETTINGS_MARKER}` },
+      ],
+    }),
+    { revisions: [{ id: "memory.enabled", revision: 2 }] },
+  );
+  await flushPushes(all);
+  const second = {
+    namespace: empty.namespace,
+    seq: 2,
+    events: [{ kind: "delete", id: "memory.enabled", revision: 2 }],
+  };
+  assert.deepEqual(settingsFrames(writer), [first, second]);
+  assert.deepEqual(settingsFrames(peer), [first, second]);
+  assert.deepEqual(settingsFrames(older), []);
+  assert.deepEqual(settingsFrames(other), []);
+
+  // u2 writes: only u2's 1.19 connection hears, with u2's own seq.
+  await settingsRequest(other.link, "settings.write", {
+    events: [],
+    mode: "initialize",
+  });
+  await flushPushes(all);
+  assert.equal(settingsFrames(writer).length, 2);
+  assert.deepEqual(
+    (settingsFrames(other) as { seq: number }[]).map(({ seq }) => seq),
+    [1],
+  );
+  assert.ok(!lines.some((line) => line.includes("settings.events: failed")));
+  for (const line of lines) assert.ok(!line.includes(SETTINGS_MARKER), line);
+});
+
+test("settings: subscribe answers a snapshot or a digest with the namespace and seq; items answers the ids that exist", async () => {
+  const gateway = await gatewayWithClients();
+  const a = await settingsLink(gateway, "u1");
+  const b = await settingsLink(gateway, "u2");
+  await settingsRequest(a.link, "settings.write", {
+    events: [{ kind: "upsert", id: "ui.theme", value: "dark" }],
+    mode: "initialize",
+  });
+  await settingsRequest(a.link, "settings.write", {
+    events: [{ kind: "upsert", id: "models.default", value: { id: "m" } }],
+  });
+  const snapshotJson = await settingsRequest(a.link, "settings.subscribe", {});
+  assert.deepEqual(Object.keys(snapshotJson as object).sort(), [
+    "events",
+    "namespace",
+    "seq",
+  ]);
+  const snapshot = decodeSettingsSubscribeAnswer({ json: snapshotJson }, false);
+  assert.equal(snapshot.seq, 2);
+  assert.deepEqual(snapshot.events, [
+    {
+      kind: "upsert",
+      id: "@profile",
+      revision: 1,
+      value: { initialized: true },
+    },
+    { kind: "upsert", id: "ui.theme", revision: 1, value: "dark" },
+    { kind: "upsert", id: "models.default", revision: 2, value: { id: "m" } },
+  ]);
+  const digest = decodeSettingsSubscribeAnswer(
+    {
+      json: await settingsRequest(a.link, "settings.subscribe", {
+        digest: true,
+      }),
+    },
+    true,
+  );
+  assert.deepEqual(digest, {
+    namespace: snapshot.namespace,
+    seq: 2,
+    entries: [
+      { id: "@profile", revision: 1 },
+      { id: "ui.theme", revision: 1 },
+      { id: "models.default", revision: 2 },
+    ],
+  });
+  const itemsJson = await settingsRequest(a.link, "settings.items", {
+    ids: ["models.default", "no.such", "@profile"],
+  });
+  assert.deepEqual(Object.keys(itemsJson as object).sort(), [
+    "events",
+    "namespace",
+  ]);
+  assert.deepEqual(decodeSettingsItemsAnswer({ json: itemsJson }), {
+    namespace: snapshot.namespace,
+    events: [snapshot.events[2], snapshot.events[0]],
+  });
+  // Another user: the same namespace, none of u1's ids, its own seq.
+  assert.deepEqual(
+    decodeSettingsSubscribeAnswer(
+      { json: await settingsRequest(b.link, "settings.subscribe", {}) },
+      false,
+    ),
+    { namespace: snapshot.namespace, seq: 0, events: [] },
+  );
+  assert.deepEqual(
+    await settingsRequest(b.link, "settings.items", {
+      ids: ["ui.theme", "@profile"],
+    }),
+    { namespace: snapshot.namespace, events: [] },
+  );
+  // The payload's user is never read: an extra key is refused.
+  assert.equal(
+    (
+      await settingsRefusal(b.link, "settings.items", {
+        ids: ["ui.theme"],
+        userId: "u1",
+      })
+    ).code,
+    "invalid_params",
+  );
+});
+
+test.each([
+  ["empty", [] as { kind: string; id: string; value: unknown }[]],
+  [
+    "with entries",
+    [
+      { kind: "upsert", id: "ui.theme", value: "dark" },
+      { kind: "upsert", id: "tools.google", value: { enabled: true } },
+    ],
+  ],
+])(
+  "settings: a peer subscribed while uninitialized learns of an %s initialize without reconnecting",
+  async (_name, entries) => {
+    const gateway = await gatewayWithClients();
+    const a = await settingsLink(gateway, "u1");
+    const b = await settingsLink(gateway, "u1");
+    for (const { link } of [a, b])
+      assert.deepEqual(
+        (
+          (await settingsRequest(link, "settings.subscribe", {})) as {
+            events: unknown[];
+          }
+        ).events,
+        [],
+      );
+    await settingsRequest(a.link, "settings.write", {
+      events: entries,
+      mode: "initialize",
+    });
+    await flushPushes([a, b]);
+    const frames = settingsFrames(b) as { seq: number; events: unknown[] }[];
+    assert.equal(frames.length, 1);
+    assert.equal(frames[0]!.seq, 1);
+    assert.deepEqual(frames[0]!.events, [
+      {
+        kind: "upsert",
+        id: "@profile",
+        revision: 1,
+        value: { initialized: true },
+      },
+      ...entries.map((entry) => ({ ...entry, revision: 1 })),
+    ]);
+  },
+);
+
+test("settings: an unreadable store answers settings_unavailable to every method and stays untouched; a failed write is STATE_WRITE_FAILED and pushes nothing; bounds refuse", async () => {
+  const lines: string[] = [];
+  const stateDir = await mkdtemp(join(DATA_DIR, "client-listener-"));
+  const corrupt = JSON.stringify({
+    v: 1,
+    storeId: "0123456789abcdef0123456789abcdef",
+    users: [
+      {
+        userId: "u1",
+        profile: "default",
+        revision: 1,
+        entries: [{ id: "bad path", revision: 1, value: SETTINGS_MARKER }],
+      },
+    ],
+  });
+  await writeFile(join(stateDir, "settingsProfiles.json"), corrupt);
+  const broken = await startGateway({
+    stateDir,
+    upstreams: upstreams.overrides,
+    log: (line) => lines.push(line),
+    clients: {},
+  });
+  open.push(broken);
+  broken.clients!.registry.addUser("u1");
+  const a = await settingsLink(broken, "u1");
+  for (const [method, body] of [
+    ["settings.subscribe", {}],
+    ["settings.subscribe", { digest: true }],
+    ["settings.items", { ids: ["ui.theme"] }],
+    ["settings.write", { events: [], mode: "initialize" }],
+    ["settings.write", { events: [], mode: "replace" }],
+  ] as const)
+    assert.deepEqual(await settingsRefusal(a.link, method, body), {
+      code: "settings_unavailable",
+      message: "The gateway cannot read its settings profiles.",
+    });
+  assert.equal(
+    await readFile(join(stateDir, "settingsProfiles.json"), "utf8"),
+    corrupt,
+  );
+  assert.equal(
+    lines.filter((line) => line.startsWith("settingsProfiles.json")).length,
+    1,
+  );
+
+  const gateway = await gatewayWithClients(undefined, lines);
+  const writer = await settingsLink(gateway, "u1");
+  const peer = await settingsLink(gateway, "u1");
+  await settingsRequest(writer.link, "settings.write", {
+    events: [],
+    mode: "initialize",
+  });
+  const big = "x".repeat(64 * 1024 - 1);
+  assert.equal(
+    (
+      await settingsRefusal(writer.link, "settings.write", {
+        events: [{ kind: "upsert", id: "ui.theme", value: big }],
+      })
+    ).code,
+    "settings_too_large",
+  );
+  assert.equal(
+    (
+      await settingsRefusal(writer.link, "settings.write", {
+        events: [
+          {
+            kind: "upsert",
+            id: "@profile",
+            value: { initialized: true },
+          },
+        ],
+      })
+    ).code,
+    "invalid_params",
+  );
+  // The private writer's temp path, taken by a directory.
+  const dir = stateDirs.get(gateway)!;
+  await mkdir(join(dir, "settingsProfiles.json.tmp"));
+  assert.deepEqual(
+    await settingsRefusal(writer.link, "settings.write", {
+      events: [{ kind: "upsert", id: "ui.theme", value: SETTINGS_MARKER }],
+    }),
+    {
+      code: "state_write_failed",
+      message: "The gateway could not write settingsProfiles.json.",
+    },
+  );
+  await flushPushes([writer, peer]);
+  // Only the initialize's frame: no push for the refusals or the failure.
+  assert.equal(settingsFrames(writer).length, 1);
+  assert.equal(settingsFrames(peer).length, 1);
+  assert.equal(
+    (
+      decodeSettingsSubscribeAnswer(
+        {
+          json: await settingsRequest(peer.link, "settings.subscribe", {}),
+        },
+        false,
+      ).events as unknown[]
+    ).length,
+    1,
+  );
+  for (const line of lines) assert.ok(!line.includes(SETTINGS_MARKER), line);
 });

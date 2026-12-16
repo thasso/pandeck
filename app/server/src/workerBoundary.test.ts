@@ -624,6 +624,8 @@ const GATEWAY_EDGE = [
   // The client model port's request log and its credential classes (Task-1430).
   "requestCredential",
   "requestLog",
+  // Each user's non-secret settings profile (Task-1652): opaque values.
+  "settingsProfiles",
   // The user's pasted Slack user token: shape, record and `auth.test`
   // (Task-1620); never the vault's Slack client.
   "slackToken",

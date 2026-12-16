@@ -1,19 +1,19 @@
-<!-- instruction-budget: bytes=4096 reason="Sixteen binding rules" task=1448 date=2026-11-30 -->
+<!-- instruction-budget: bytes=4096 reason="Twelve binding rules" task=1448 date=2026-11-30 -->
 
 # Credential gateway
 
 Contract: `docs/workers.md` "Credentials", ADR-0005.
 
-- `gateway/` imports only `node:`, itself and the closed import-free
+- `gateway/` imports only `node:`, itself and closed import-free
   `GATEWAY_ALLOWED`; only importers `workerBoundary.test.ts` lists import it.
 - Only control/client connections grant leases, or the edge a machine lease to
   its pool's pick of the client user's registry accounts; a grant binds provider
-  and a login's token file from the registry, never the request.
+  and the registry login's token file, never the request.
 - `stateDir` gets only, via `privateJsonFile.ts`: hashes (lease secrets,
-  enrollment codes), paths, the request log's seen set, edge-owned compatible
-  endpoints, TLS keys (edge, vault link); no token, lease token or compatible
-  key (vault or memory only). A lease reaches only its profile's pair, a client
-  lease only its client.
+  enrollment codes), paths, request-log seen set, edge-owned compatible
+  endpoints, TLS keys (edge, vault link), each user's non-secret settings
+  profiles; no tokens or compatible key (vault/memory only). Leases reach only
+  their profile pair; client leases their client.
 - Only renewal writes token files, in the profile's writer lane: Claude's under
   the CLI's locks, CAS, same-dir rename, no new dir; Codex's only via the
   injected pi port's lock-fenced atomic store. Exception: a login's ingest

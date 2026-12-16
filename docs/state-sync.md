@@ -641,6 +641,17 @@ per-surface sub-tasks — no page invents its own delta format.
   mutations (`mutationLifecycle`) whose timeout or disconnect recovers the
   touched rows with `getStateItems`; Pause all recovers through
   `requestSettings`.
+- Gateway settings profile (Task-1652): not a hub topic but the gateway client
+  link (`docs/workers.md` "Settings profile", gateway client 1.19). The edge's
+  one write seam stamps a per-user persisted revision and returns the touched
+  events it pushes as `settings.events`, so the push is the revision bump; a
+  write answers only the touched ids' revisions. `settings.subscribe` answers
+  the snapshot or, when asked, a digest, both with the per-user `seq`;
+  `settings.items` is the catch-up read and carries no `seq`. The profile's
+  initialization is the metadata object `@profile`, an ordinary id stamped and
+  pushed with the batch that initializes it. Revisions compare only within the
+  store's `namespace`, carried on read answers and pushes, and the user. The
+  Resync rules above apply on the box.
 
 ## Enforcement
 
