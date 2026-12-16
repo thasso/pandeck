@@ -216,6 +216,18 @@ import {
 } from "../lib/worktreeRowStatuses.ts";
 import type { CredentialProfileProjection } from "../lib/credentialProfiles.ts";
 import {
+  GATEWAY_REPLACE_CONTROL,
+  NO_SETTING_SOURCES,
+  REPLACE_DONE_TOAST,
+  REPLACE_FAILED_TEXT,
+  settingOverrideControl,
+  settingOverrideKey,
+  settingSourcesOf,
+  type GatewayReplaceOutcome,
+  type SettingOverrideAction,
+  type SettingSourceProjection,
+} from "../lib/settingSources.ts";
+import {
   optimisticAttachmentRef,
   rememberAttachmentPreview,
 } from "../lib/attachmentPreviews.ts";
@@ -580,6 +592,13 @@ export interface UIState {
   archivedReadError: string | null;
   session: SessionState | null;
   settings: AppSettings;
+  /**
+   * Gateway client mode (Task-1652): where each setting's value comes from,
+   * from the last `settings` message. Empty on a box without a gateway.
+   */
+  settingSources: SettingSourceProjection;
+  /** Each override unit's last "Only on this box" or "Use gateway value". */
+  settingOverrideActions: Readonly<Record<string, SettingOverrideAction>>;
   /** Deployment dictation availability from `ready`; null before first connect. */
   speechToText: SpeechToTextStatus | null;
   /**
@@ -1157,6 +1176,8 @@ const emptyInitial: UIState = {
   archivedReadError: null,
   session: null,
   settings: defaultSettings,
+  settingSources: NO_SETTING_SOURCES,
+  settingOverrideActions: {},
   speechToText: null,
   serverBuild: null,
   slashCommands: [],
@@ -2046,9 +2067,24 @@ type MutationContext =
       pullRequestCardId?: string;
       control?: { domain: "tasks" | "projects" | "schedules"; key?: string };
       compactionSessionId?: never;
+      settingsControl?: never;
     })
   | {
       compactionSessionId: string;
+      topic?: never;
+      objectIds?: never;
+      tempId?: never;
+      control?: never;
+      pullRequestCardId?: never;
+      settingsControl?: never;
+    }
+  /**
+   * A gateway settings action (Task-1652): an override row's control, or
+   * About's Replace dialog, by its failure-home claim.
+   */
+  | {
+      settingsControl: string;
+      compactionSessionId?: never;
       topic?: never;
       objectIds?: never;
       tempId?: never;
@@ -2307,6 +2343,15 @@ type Action =
       throughRevision: number;
       sessionIds: string[];
       now: number;
+    }
+  /** A Settings row asked to override, or stop overriding, one unit. */
+  | { kind: "settingOverrideRequested"; key: string; requestId: string }
+  /** That request was answered: settled, refused, or left unanswered. */
+  | {
+      kind: "settingOverrideAnswered";
+      key: string;
+      requestId: string;
+      error?: string;
     }
   /** The inspector sent a compaction-window save for a session. */
   | { kind: "compactionWindowRequested"; sessionId: string; requestId: string }
@@ -5887,6 +5932,37 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       error: null,
     };
   }
+  if (action.kind === "settingOverrideRequested")
+    return {
+      ...state,
+      settingOverrideActions: {
+        ...state.settingOverrideActions,
+        [action.key]: { requestId: action.requestId, busy: true },
+      },
+    };
+  if (action.kind === "settingOverrideAnswered") {
+    // Only the unit's latest request speaks: an earlier one's late answer
+    // must not end a newer one's busy state.
+    if (
+      state.settingOverrideActions[action.key]?.requestId !== action.requestId
+    )
+      return state;
+    const { [action.key]: _answered, ...rest } = state.settingOverrideActions;
+    return {
+      ...state,
+      settingOverrideActions:
+        action.error === undefined
+          ? rest
+          : {
+              ...rest,
+              [action.key]: {
+                requestId: action.requestId,
+                busy: false,
+                error: action.error,
+              },
+            },
+    };
+  }
   if (action.kind === "compactionWindowRequested")
     return {
       ...state,
@@ -6789,7 +6865,12 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       // already behind `pendingSkillToggles`, and retiring that base here would
       // send the next toggle without the change in flight
       // (`skillTogglesAnswered` is what retires it).
-      return { ...state, settings: msg.settings, error: null };
+      return {
+        ...state,
+        settings: msg.settings,
+        settingSources: settingSourcesOf(msg),
+        error: null,
+      };
     case "models":
       return {
         ...state,
@@ -7873,6 +7954,21 @@ export interface AssistantActions {
     notice?: string,
   ) => void;
   updateSettings: (patch: Partial<AppSettings>) => void;
+  /**
+   * Gateway client mode (Task-1652): keep one unit of shared settings on this
+   * box only, at the values it uses now ("Only on this box").
+   */
+  setSettingOverride: (paths: string[]) => void;
+  /** Gateway client mode: one overridden unit follows the gateway again. */
+  clearSettingOverride: (paths: string[]) => void;
+  /**
+   * Gateway client mode: replace the gateway's settings profile with this
+   * box's own saved shared values. `onOutcome` hears the request's terminal;
+   * the success toast is raised here, whether or not About is still open.
+   */
+  replaceGatewaySettings: (
+    onOutcome: (outcome: GatewayReplaceOutcome) => void,
+  ) => void;
   /**
    * Turn ONE skill on or off ([Task-613](pa://task/613)). Named per skill
    * rather than taking a map because the outbound map is this layer's to build:
@@ -9014,6 +9110,18 @@ export function useAssistant({
           announceArrival(msg, stateRef.current, arrivalConnectionRef.current);
           return;
         }
+        // A gateway settings action's refusal belongs to the control that
+        // sent it: in place while that control is on screen, else announced.
+        // It never reaches the reducer, so it is never the chat's error.
+        if (mutation?.settingsControl !== undefined) {
+          announceArrival(
+            msg,
+            stateRef.current,
+            arrivalConnectionRef.current,
+            mutation.settingsControl,
+          );
+          return;
+        }
         const key =
           mutation?.control?.domain === "tasks"
             ? mutation.control.key
@@ -9344,6 +9452,37 @@ export function useAssistant({
         savedAt: Date.now(),
       });
       return descriptor;
+    };
+    /**
+     * One override unit's "Only on this box" or "Use gateway value": busy
+     * until its own terminal, then idle with the refusal (if any) on the
+     * control. Nothing is optimistic, so there is nothing to recover: the
+     * server's next `settings` message says where the values come from.
+     */
+    const sendSettingOverride = (
+      type: "setSettingOverride" | "clearSettingOverride",
+      paths: string[],
+    ) => {
+      const key = settingOverrideKey(paths);
+      const requestId = mutationLifecycleRef.current.start({
+        context: { settingsControl: settingOverrideControl(key) },
+        timeoutMs: MUTATION_SETTLE_TIMEOUT_MS,
+        recover: () => {},
+        disconnected: () => {},
+        terminal: (outcome, _context, id) =>
+          dispatch({
+            kind: "settingOverrideAnswered",
+            key,
+            requestId: id,
+            ...(outcome.type === "error"
+              ? { error: outcome.message }
+              : outcome.type === "timeout"
+                ? { error: SERVER_DID_NOT_ANSWER }
+                : {}),
+          }),
+      });
+      dispatch({ kind: "settingOverrideRequested", key, requestId });
+      send({ type, paths, requestId });
     };
     /** Mint the id this mutation will be answered with, and hold its recovery. */
     const trackMutation = (
@@ -10130,6 +10269,34 @@ export function useAssistant({
           draftText,
           ...(notice !== undefined ? { notice } : {}),
         }),
+      setSettingOverride: (paths) =>
+        sendSettingOverride("setSettingOverride", paths),
+      clearSettingOverride: (paths) =>
+        sendSettingOverride("clearSettingOverride", paths),
+      replaceGatewaySettings: (onOutcome) => {
+        const requestId = mutationLifecycleRef.current.start({
+          context: { settingsControl: GATEWAY_REPLACE_CONTROL },
+          timeoutMs: MUTATION_SETTLE_TIMEOUT_MS,
+          recover: () => {},
+          disconnected: () => {},
+          terminal: (outcome) => {
+            // The toast is the only sign it worked: nothing in About changes
+            // (`docs/messaging.md` "Success").
+            if (outcome.type === "settled")
+              showToast(REPLACE_DONE_TOAST, { tone: "success" });
+            onOutcome(
+              outcome.type === "settled"
+                ? { type: "replaced" }
+                : outcome.type === "error"
+                  ? { type: "failed", message: outcome.message }
+                  : outcome.type === "timeout"
+                    ? { type: "failed", message: REPLACE_FAILED_TEXT }
+                    : { type: "unknown" },
+            );
+          },
+        });
+        send({ type: "replaceGatewaySettings", requestId });
+      },
       updateSettings: (patch) => {
         const requestId = trackMutation(
           { topic: "settings", objectIds: Object.keys(patch) },

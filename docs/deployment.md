@@ -1595,6 +1595,20 @@ Task-1611, and never read, copy, reset or write `~/pa-data` for this test.
    These real privilege-transition and lifecycle checks remain deferred until
    host enablement; the focused Nix checks use stubs, not real systemd services.
 
+**Settings at the Task-1611 switch.** Shared settings live in the gateway
+profile once a box initializes it (`settings.md` "Initialization"), and the
+first box to connect seeds it. Do these in order:
+
+1. At the Task-1611 switch, **connect the main instance to the gateway first**,
+   so its saved settings seed the profile through the automatic initialize.
+2. If a second instance on a fresh `DATA_DIR` connected first, for example
+   during step 5's live check on this release, it has already seeded
+   near-default values. After the main instance's first connection, open
+   Settings → About on the main instance and run "Replace gateway settings with
+   this box's".
+3. The profile holds no secrets: credentials and the settings bound to them stay
+   on each box.
+
 Stop the second instance when unused and before Task-1611. To roll back, stop
 and remove its host unit and set `gatewayClient.enable = false`. That removes
 the relay units, wrapper and tmpfiles rule but retains `/var/lib/pandeck-relay`;

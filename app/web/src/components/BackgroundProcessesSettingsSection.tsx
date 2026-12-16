@@ -25,10 +25,12 @@ import {
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { useId } from "react";
+import { SettingSourceAdornment } from "./SettingSourceAdornment.tsx";
 
 const RANGES = BACKGROUND_WORK_SETTINGS_RANGES;
 
 function NumberField({
+  settingPath,
   label,
   hint,
   value,
@@ -37,6 +39,8 @@ function NumberField({
   fallback,
   onChange,
 }: {
+  /** The registry path this field edits, for its gateway source. */
+  settingPath: string;
   label: string;
   hint: string;
   value: number;
@@ -74,6 +78,7 @@ function NumberField({
             {hint} Choose a value from {min} to {max}; the default is {fallback}
             .
           </FieldDescription>
+          <SettingSourceAdornment paths={[settingPath]} />
         </Field>
       </CardContent>
     </Card>
@@ -115,6 +120,7 @@ export function BackgroundProcessesSettingsSection({
                 listed, and can still be stopped — disabling is not a kill
                 switch.
               </FieldDescription>
+              <SettingSourceAdornment paths={["backgroundWork.enabled"]} />
             </FieldContent>
             <Switch
               id={id}
@@ -126,6 +132,7 @@ export function BackgroundProcessesSettingsSection({
       </Card>
 
       <NumberField
+        settingPath="backgroundWork.ownerSessionCap"
         label="Sessions that may own background work at once"
         hint={
           "One slot covers everything a single session starts, so this caps OWNERS, " +
@@ -140,6 +147,7 @@ export function BackgroundProcessesSettingsSection({
       />
 
       <NumberField
+        settingPath="backgroundWork.taskLifetimeMinutes"
         label="Process lifetime (minutes)"
         hint={
           "Frozen onto each process when it starts, and never re-read: changing it " +
@@ -153,6 +161,7 @@ export function BackgroundProcessesSettingsSection({
       />
 
       <NumberField
+        settingPath="backgroundWork.claudeEmptyHostGraceSeconds"
         label="Claude empty-host grace (seconds)"
         hint={
           "How long a Claude session's retained background host stays open after its " +

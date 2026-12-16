@@ -7,7 +7,12 @@
  * them side by side instead of printing one number and implying it covers
  * everything. The desktop app's own About panel shows its row of this table; when
  * the question is "is the server on the release I just cut", this is the surface.
+ *
+ * In gateway client mode (Task-1652) it also holds the one way to correct the
+ * gateway's settings profile from this box: Replace, behind a confirmation.
  */
+import { useEffect, useState } from "react";
+import type { SharedSettingsStatus } from "@assistant/shared";
 import type { BuildInfo } from "@assistant/shared/buildInfo";
 import { formatBuildInfo } from "@assistant/shared/buildInfo";
 import { useFetchState } from "../hooks/useFetchState.ts";
@@ -18,6 +23,18 @@ import { CopyButton } from "./common/CopyButton.tsx";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Item, ItemContent, ItemTitle } from "@/components/ui/item";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "./common/dialogs.tsx";
+import {
+  GATEWAY_REPLACE_CONTROL,
+  GATEWAY_SETTINGS_HEADING,
+  GATEWAY_TOO_OLD_TEXT,
+  REPLACE_ACTION_LABEL,
+  REPLACE_CONFIRM_BODY,
+  REPLACE_CONFIRM_LABEL,
+  REPLACE_OFFLINE_TEXT,
+  type GatewayReplaceOutcome,
+} from "../lib/settingSources.ts";
 
 /** How the shell's row is titled, per platform. */
 const SHELL_LABELS: Record<string, string> = {
@@ -50,11 +67,98 @@ function BuildRow({ label, build, missing }: Row) {
 /** The shell answers from an installed binary, so one key with no arguments. */
 const SHELL_BUILD_KEY = "native-shell";
 
+/**
+ * Settings → About's gateway card (S12-S14, C1-C6). The section owns the
+ * dialog's open, busy and error state; the request's terminal drives them:
+ * success closes the dialog (its toast is raised with the terminal), a
+ * failure stays in it, and a lost connection just ends the wait.
+ */
+function GatewaySettingsCard({
+  sharedSettings,
+  onReplace,
+  claim,
+}: {
+  sharedSettings: SharedSettingsStatus;
+  onReplace: (onOutcome: (outcome: GatewayReplaceOutcome) => void) => void;
+  claim?: ((control: string) => () => void) | undefined;
+}) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // While the dialog is open it draws the request's refusal itself.
+  useEffect(
+    () => (open && claim ? claim(GATEWAY_REPLACE_CONTROL) : undefined),
+    [open, claim],
+  );
+  const offline = sharedSettings.state === "offline";
+  return (
+    <Card className="mt-6">
+      <CardHeader>
+        <CardTitle>{GATEWAY_SETTINGS_HEADING}</CardTitle>
+      </CardHeader>
+      <CardContent>
+        {sharedSettings.state === "unsupported" ? (
+          <p className="text-sm text-muted-foreground">
+            {GATEWAY_TOO_OLD_TEXT}
+          </p>
+        ) : (
+          <div className="flex flex-col items-start gap-2">
+            <Button
+              variant="outline"
+              disabled={offline}
+              onClick={() => {
+                setError(null);
+                setOpen(true);
+              }}
+            >
+              {REPLACE_ACTION_LABEL}
+            </Button>
+            {offline && (
+              <p className="text-sm text-muted-foreground">
+                {REPLACE_OFFLINE_TEXT}
+              </p>
+            )}
+          </div>
+        )}
+      </CardContent>
+      {open && (
+        <ConfirmDialog
+          title={REPLACE_ACTION_LABEL}
+          body={REPLACE_CONFIRM_BODY}
+          confirmLabel={REPLACE_CONFIRM_LABEL}
+          busy={busy}
+          error={error}
+          onConfirm={() => {
+            setBusy(true);
+            setError(null);
+            onReplace((outcome) => {
+              setBusy(false);
+              if (outcome.type === "replaced") setOpen(false);
+              else if (outcome.type === "failed") setError(outcome.message);
+            });
+          }}
+          onCancel={() => {
+            setOpen(false);
+            setError(null);
+          }}
+        />
+      )}
+    </Card>
+  );
+}
+
 export function AboutSettingsSection({
   serverBuild,
+  sharedSettings,
+  onReplace,
+  claim,
 }: {
   /** The server's build from `ready`, or null before this client has connected. */
   serverBuild: BuildInfo | null;
+  /** Gateway client mode only; without it there is no gateway card. */
+  sharedSettings?: SharedSettingsStatus | undefined;
+  onReplace?: (onOutcome: (outcome: GatewayReplaceOutcome) => void) => void;
+  claim?: (control: string) => () => void;
 }) {
   const platform = nativeShellPlatform();
   // Asked once, and only in the shell: the answer is a property of the installed
@@ -126,6 +230,13 @@ export function AboutSettingsSection({
           </p>
         </CardContent>
       </Card>
+      {sharedSettings && onReplace && (
+        <GatewaySettingsCard
+          sharedSettings={sharedSettings}
+          onReplace={onReplace}
+          claim={claim}
+        />
+      )}
     </div>
   );
 }

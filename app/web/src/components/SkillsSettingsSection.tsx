@@ -28,6 +28,7 @@ import {
 } from "./LibrarySettingsSection.tsx";
 import { Field, FieldTitle } from "@/components/ui/field";
 import { Switch } from "@/components/ui/switch";
+import { SettingSourceAdornment } from "./SettingSourceAdornment.tsx";
 
 const SKILLS_COPY: LibraryPageCopy = {
   library: "skills",
@@ -76,6 +77,7 @@ export function SkillsSettingsSection({
     <LibrarySettingsSection
       copy={SKILLS_COPY}
       library={library}
+      listAdornment={<SettingSourceAdornment paths={["skills"]} />}
       rowAction={(skill) => (
         <Field orientation="horizontal" className="w-auto">
           <Switch

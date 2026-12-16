@@ -1,0 +1,352 @@
+// @vitest-environment jsdom
+/**
+ * Task-1652 PR3: the source adornment under a setting row, the offline note
+ * and About's Replace, rendered as the user sees them. Copy is the user's
+ * (S1-S14, C1-C9) and asserted verbatim.
+ */
+import { act } from "react";
+import { describe, expect, it, vi } from "vitest";
+import type { SettingValueSource } from "@assistant/shared";
+import { mount } from "../test/mount.tsx";
+import {
+  GatewayOfflineNote,
+  SettingSourceAdornment,
+  SettingSourceContext,
+  type SettingSourceContextValue,
+} from "./SettingSourceAdornment.tsx";
+import { AboutSettingsSection } from "./AboutSettingsSection.tsx";
+import type {
+  GatewayReplaceOutcome,
+  SettingOverrideAction,
+} from "../lib/settingSources.ts";
+
+const SLOT = [
+  "sessionNaming.provider",
+  "sessionNaming.modelId",
+  "sessionNaming.thinkingLevel",
+  "sessionNaming.credentialProfileId",
+];
+
+function context(
+  sources: Record<string, SettingValueSource>,
+  extra: Partial<SettingSourceContextValue> = {},
+): SettingSourceContextValue {
+  return {
+    sources,
+    gatewayValues: {},
+    actions: {},
+    onOverride: vi.fn(),
+    onUseGateway: vi.fn(),
+    claim: vi.fn(() => () => {}),
+    ...extra,
+  };
+}
+
+function renderRow(
+  value: SettingSourceContextValue | null,
+  paths: string[],
+  models?: { provider: string; id: string; name: string }[],
+) {
+  return mount(
+    <SettingSourceContext.Provider value={value}>
+      <SettingSourceAdornment paths={paths} {...(models ? { models } : {})} />
+    </SettingSourceContext.Provider>,
+  );
+}
+
+function button(container: ParentNode, name: string) {
+  return [...container.querySelectorAll("button")].find(
+    (element) => element.textContent === name,
+  );
+}
+
+describe("SettingSourceAdornment", () => {
+  it("renders nothing in local mode", () => {
+    const view = renderRow(null, ["sessionNaming.enabled"]);
+    expect(view.container.innerHTML).toBe("");
+  });
+
+  it("renders nothing for a path the projection does not describe", () => {
+    const view = renderRow(context({}), ["sessionNaming.enabled"]);
+    expect(view.container.innerHTML).toBe("");
+  });
+
+  it("labels a shared value Gateway and offers to keep it on this box", () => {
+    const value = context({ "sessionNaming.enabled": "gateway" });
+    const view = renderRow(value, ["sessionNaming.enabled"]);
+    expect(view.container.textContent).toContain("Gateway");
+    act(() => button(view.container, "Only on this box")!.click());
+    expect(value.onOverride).toHaveBeenCalledWith(["sessionNaming.enabled"]);
+    expect(value.claim).toHaveBeenCalledWith(
+      "setting-override:sessionNaming.enabled",
+    );
+  });
+
+  it("labels a default shared value Gateway too", () => {
+    const view = renderRow(context({ "sessionNaming.enabled": "default" }), [
+      "sessionNaming.enabled",
+    ]);
+    expect(view.container.textContent).toContain("Gateway");
+    expect(button(view.container, "Only on this box")).toBeDefined();
+  });
+
+  it("labels an overridden value This box only, with the gateway's value", () => {
+    const value = context(
+      { "sessionNaming.enabled": "box" },
+      { gatewayValues: { "sessionNaming.enabled": false } },
+    );
+    const view = renderRow(value, ["sessionNaming.enabled"]);
+    expect(view.container.textContent).toContain("This box only");
+    expect(view.container.textContent).toContain("Gateway value: Off");
+    act(() => button(view.container, "Use gateway value")!.click());
+    expect(value.onUseGateway).toHaveBeenCalledWith(["sessionNaming.enabled"]);
+  });
+
+  it("labels a box setting Per box with no action", () => {
+    const view = renderRow(context({ projectsRoot: "box" }), ["projectsRoot"]);
+    expect(view.container.textContent).toBe("Per box");
+    expect(view.container.querySelector("button")).toBeNull();
+  });
+
+  it("gives a json row no gateway value", () => {
+    const view = renderRow(
+      context(
+        { "speechToText.vocabulary": "box" },
+        { gatewayValues: { "speechToText.vocabulary": [] } },
+      ),
+      ["speechToText.vocabulary"],
+    );
+    expect(view.container.textContent).toContain("This box only");
+    expect(view.container.textContent).not.toContain("Gateway value");
+  });
+
+  it("treats a model slot as one unit", () => {
+    const value = context(
+      {
+        "sessionNaming.provider": "box",
+        "sessionNaming.modelId": "box",
+        "sessionNaming.thinkingLevel": "box",
+        "sessionNaming.credentialProfileId": "box",
+      },
+      {
+        gatewayValues: {
+          "sessionNaming.provider": "anthropic",
+          "sessionNaming.modelId": "claude-x",
+          "sessionNaming.thinkingLevel": "low",
+          "sessionNaming.credentialProfileId": "",
+        },
+      },
+    );
+    const view = renderRow(value, SLOT, [
+      { provider: "anthropic", id: "claude-x", name: "Claude X" },
+    ]);
+    expect(view.container.querySelectorAll("[data-setting-path]")).toHaveLength(
+      1,
+    );
+    expect(view.container.textContent).toContain("Gateway value: Claude X");
+    act(() => button(view.container, "Use gateway value")!.click());
+    expect(value.onUseGateway).toHaveBeenCalledWith(SLOT);
+  });
+
+  it("stays busy while its request is unanswered, then shows its refusal", () => {
+    const action: SettingOverrideAction = { requestId: "r1", busy: true };
+    const view = renderRow(
+      context(
+        { "sessionNaming.enabled": "gateway" },
+        { actions: { "sessionNaming.enabled": action } },
+      ),
+      ["sessionNaming.enabled"],
+    );
+    const control = button(view.container, "Only on this box")!;
+    expect(control.disabled).toBe(true);
+    expect(control.getAttribute("aria-busy")).toBe("true");
+
+    view.render(
+      <SettingSourceContext.Provider
+        value={context(
+          { "sessionNaming.enabled": "gateway" },
+          {
+            actions: {
+              "sessionNaming.enabled": {
+                requestId: "r1",
+                busy: false,
+                error: "Failed to save settings",
+              },
+            },
+          },
+        )}
+      >
+        <SettingSourceAdornment paths={["sessionNaming.enabled"]} />
+      </SettingSourceContext.Provider>,
+    );
+    expect(button(view.container, "Only on this box")!.disabled).toBe(false);
+    expect(view.container.textContent).toContain("Failed to save settings");
+  });
+
+  it("withdraws its claim when it leaves the page", () => {
+    const release = vi.fn();
+    const view = renderRow(
+      context(
+        { "sessionNaming.enabled": "gateway" },
+        { claim: vi.fn(() => release) },
+      ),
+      ["sessionNaming.enabled"],
+    );
+    act(() => view.root.unmount());
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("GatewayOfflineNote", () => {
+  const sources = { "sessionNaming.enabled": "gateway" } as const;
+
+  it("says the gateway is unreachable and when its settings arrived", () => {
+    const view = mount(
+      <GatewayOfflineNote
+        projection={{
+          sharedSettings: {
+            state: "offline",
+            receivedAt: "2026-12-16T08:00:00.000Z",
+          },
+          settingSources: sources,
+        }}
+      />,
+    );
+    const text = view.container.textContent ?? "";
+    expect(text).toMatch(
+      /^Can't reach your gateway\. Showing the settings it last sent \(.+\)\. Shared settings can't be changed until it's back; settings only on this box still can\.$/,
+    );
+  });
+
+  it("says nothing while the gateway is live", () => {
+    const view = mount(
+      <GatewayOfflineNote
+        projection={{
+          sharedSettings: {
+            state: "live",
+            receivedAt: "2026-12-16T08:00:00.000Z",
+          },
+          settingSources: sources,
+        }}
+      />,
+    );
+    expect(view.container.innerHTML).toBe("");
+  });
+
+  it("says nothing on a box not following the gateway", () => {
+    const view = mount(
+      <GatewayOfflineNote
+        projection={{ sharedSettings: { state: "offline" } }}
+      />,
+    );
+    expect(view.container.innerHTML).toBe("");
+  });
+});
+
+describe("About: Gateway settings", () => {
+  const REPLACE = "Replace gateway settings with this box's";
+
+  it("has no gateway card on a box without a gateway", () => {
+    const view = mount(<AboutSettingsSection serverBuild={null} />);
+    expect(view.container.textContent).not.toContain("Gateway settings");
+  });
+
+  it("says a gateway too old to hold settings", () => {
+    const view = mount(
+      <AboutSettingsSection
+        serverBuild={null}
+        sharedSettings={{ state: "unsupported" }}
+        onReplace={vi.fn()}
+      />,
+    );
+    expect(view.container.textContent).toContain("Gateway settings");
+    expect(view.container.textContent).toContain(
+      "Your gateway can't hold settings yet, so this box uses its own.",
+    );
+    expect(button(view.container, REPLACE)).toBeUndefined();
+  });
+
+  it("cannot replace while the gateway is offline", () => {
+    const view = mount(
+      <AboutSettingsSection
+        serverBuild={null}
+        sharedSettings={{ state: "offline" }}
+        onReplace={vi.fn()}
+      />,
+    );
+    expect(button(view.container, REPLACE)!.disabled).toBe(true);
+    expect(view.container.textContent).toContain(
+      "Your gateway is offline, so its settings can't be replaced now. Try again when it's back.",
+    );
+  });
+
+  function openReplace() {
+    let answer: ((outcome: GatewayReplaceOutcome) => void) | undefined;
+    const onReplace = vi.fn(
+      (onOutcome: (outcome: GatewayReplaceOutcome) => void) => {
+        answer = onOutcome;
+      },
+    );
+    const release = vi.fn();
+    const claim = vi.fn(() => release);
+    const view = mount(
+      <AboutSettingsSection
+        serverBuild={null}
+        sharedSettings={{ state: "live" }}
+        onReplace={onReplace}
+        claim={claim}
+      />,
+    );
+    act(() => button(view.container, REPLACE)!.click());
+    return {
+      view,
+      onReplace,
+      claim,
+      release,
+      answer: (outcome: GatewayReplaceOutcome) => act(() => answer!(outcome)),
+    };
+  }
+
+  it("asks first, in the app's own dialog", () => {
+    const { onReplace, claim } = openReplace();
+    expect(document.body.textContent).toContain(
+      "Every box connected to your gateway will use the settings saved on this box, from before it followed the gateway. Settings set only on a box stay as they are.",
+    );
+    expect(onReplace).not.toHaveBeenCalled();
+    expect(claim).toHaveBeenCalledWith("gateway-settings-replace");
+  });
+
+  it("stays busy until the answer, then closes when replaced", () => {
+    const { onReplace, release, answer } = openReplace();
+    act(() => button(document.body, "Replace")!.click());
+    expect(onReplace).toHaveBeenCalledTimes(1);
+    expect(button(document.body, "Replace")!.getAttribute("aria-busy")).toBe(
+      "true",
+    );
+    answer({ type: "replaced" });
+    expect(button(document.body, "Replace")).toBeUndefined();
+    expect(release).toHaveBeenCalled();
+  });
+
+  it("keeps a refusal in the dialog", () => {
+    const { answer } = openReplace();
+    act(() => button(document.body, "Replace")!.click());
+    answer({
+      type: "failed",
+      message: "Your gateway couldn't replace its settings. Try again later.",
+    });
+    const confirm = button(document.body, "Replace")!;
+    expect(confirm.getAttribute("aria-busy")).toBeNull();
+    expect(document.body.textContent).toContain(
+      "Your gateway couldn't replace its settings. Try again later.",
+    );
+  });
+
+  it("only stops being busy when the connection dropped first", () => {
+    const { answer } = openReplace();
+    act(() => button(document.body, "Replace")!.click());
+    answer({ type: "unknown" });
+    const confirm = button(document.body, "Replace")!;
+    expect(confirm.getAttribute("aria-busy")).toBeNull();
+  });
+});

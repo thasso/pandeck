@@ -56,6 +56,7 @@ import {
   isAutomaticModelOption,
   type SlotModelOption,
 } from "../lib/credentialProfiles.ts";
+import { SettingSourceAdornment } from "./SettingSourceAdornment.tsx";
 
 /** Ids are generated here and never reused: an agent addresses a row by id. */
 function newRuntimeId(): string {
@@ -169,6 +170,7 @@ export function PeerRuntimesSettingsSection({
                 {MAX_SESSION_PEER_PROMPT_MAX_HOPS}; changes apply to the next
                 peer send, including an existing conversation.
               </FieldDescription>
+              <SettingSourceAdornment paths={["sessionPeerPromptMaxHops"]} />
             </Field>
             <Field>
               <FieldLabel htmlFor="peer-prompt-reminders">
@@ -194,6 +196,9 @@ export function PeerRuntimesSettingsSection({
                 {MIN_SESSION_PEER_PROMPT_REMINDER_LIMIT} to{" "}
                 {MAX_SESSION_PEER_PROMPT_REMINDER_LIMIT}.
               </FieldDescription>
+              <SettingSourceAdornment
+                paths={["sessionPeerPromptReminderLimit"]}
+              />
             </Field>
           </FieldGroup>
         </CardContent>
@@ -216,6 +221,9 @@ export function PeerRuntimesSettingsSection({
                 Two thinking levels for one model are two rows. Cost and the
                 description help agents choose; changes apply to the next
                 session an agent starts and never change a running one.
+              </div>
+              <div className="mt-2">
+                <SettingSourceAdornment paths={["peerSpawnRuntimes"]} />
               </div>
             </div>
             <Button

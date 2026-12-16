@@ -2877,6 +2877,15 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     () => scheduleClaimedKeys(scheduleClaims).join("\n"),
     [scheduleClaims],
   );
+  // The Settings controls that draw their own refusal (a gateway override
+  // row, About's Replace dialog), as one joined key so a same-list report
+  // renders nothing.
+  const [settingsControlsKey, setSettingsControlsKey] = useState("");
+  const claimSettingsControls = useCallback(
+    (controls: readonly string[]) =>
+      setSettingsControlsKey(controls.join("\n")),
+    [],
+  );
   const archivedTargets = useMemo(
     () => ({
       sessions: state.archivedSessions,
@@ -5456,7 +5465,10 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         task: failureHomeTaskId ? [failureHomeTaskId] : [],
         schedule: selectedScheduleId ? [selectedScheduleId] : [],
       },
-      controls: scheduleControlsKey ? scheduleControlsKey.split("\n") : [],
+      controls: [
+        ...(scheduleControlsKey ? scheduleControlsKey.split("\n") : []),
+        ...(settingsControlsKey ? settingsControlsKey.split("\n") : []),
+      ],
     });
   }, [
     displayCurrentId,
@@ -5467,6 +5479,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     failureHomeTaskId,
     selectedScheduleId,
     scheduleControlsKey,
+    settingsControlsKey,
   ]);
 
   // Leaving settings returns to the chat we were in, or to /sessions/create for a fresh start.
@@ -8299,6 +8312,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                         speechToText={state.speechToText}
                         serverBuild={state.serverBuild}
                         onUpdate={actions.updateSettings}
+                        settingSources={state.settingSources}
+                        settingOverrideActions={state.settingOverrideActions}
+                        onSetSettingOverride={actions.setSettingOverride}
+                        onClearSettingOverride={actions.clearSettingOverride}
+                        onReplaceGatewaySettings={
+                          actions.replaceGatewaySettings
+                        }
+                        onClaimControls={claimSettingsControls}
                         onToggleSkill={actions.setSkillEnabled}
                         onUpdatePrefs={update}
                         onRefreshModels={actions.refreshModels}
