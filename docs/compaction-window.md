@@ -118,11 +118,15 @@ range:
   `settings: { ...CLAUDE_SDK_HARNESS_SETTINGS, autoCompactWindow }` when a value
   is stored. It then also drops `CLAUDE_CODE_AUTO_COMPACT_WINDOW` from the
   environment, because the CLI reads that variable before any settings. With
-  nothing stored, settings and environment are exactly as before. No session
-  inherits the server's variable: every Claude session, an unbound one included,
-  runs as an account whose scrub drops every `CLAUDE_*` variable
-  (`docs/workers.md` "One refresher"). One-shot and usage queries never take a
-  window, and `idleCompaction` is never set.
+  nothing stored, settings and environment are exactly as before, and the CLI's
+  own per-model default applies: since agent SDK 0.3.334 that is about 400 000
+  on most 1M-window models (rolled out by the CLI; on already with telemetry
+  off, as on the gateway's leases), where it was about 1 000 000 before. A
+  stored value still wins, up to 1 000 000. No session inherits the server's
+  variable: every Claude session, an unbound one included, runs as an account
+  whose scrub drops every `CLAUDE_*` variable (`docs/workers.md` "One
+  refresher"). One-shot and usage queries never take a window, and
+  `idleCompaction` is never set.
 - **A running process keeps the window it started with.** The CLI fixes the
   window when a query starts. `applyFlagSettings({ autoCompactWindow })` is
   accepted on a running process, but it changes neither the reported threshold
