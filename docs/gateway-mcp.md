@@ -47,14 +47,15 @@ name and callback port, tick the tools this connection may use (reads are
 ticked, writes are not) and select **Approve**. The browser then returns to the
 harness.
 
-The examples raise each harness's time limit for the same reason as the relay
-setup below: the slowest tool may take 150 s.
+The examples raise each harness's time limit to 300 s for the same reason as the
+relay setup below: the slowest tool may take 155 s, and a file answer up to 120
+s more to arrive.
 
 - **Claude Code:**
 
   ```sh
   claude mcp add-json --scope user pandeck-gateway \
-    '{"type":"http","url":"https://gateway.example.org/mcp","timeout":160000}'
+    '{"type":"http","url":"https://gateway.example.org/mcp","timeout":300000}'
   ```
 
   Then run `/mcp` in a session, select `pandeck-gateway` and authenticate.
@@ -64,7 +65,7 @@ setup below: the slowest tool may take 150 s.
   ```toml
   [mcp_servers.pandeck-gateway]
   url = "https://gateway.example.org/mcp"
-  tool_timeout_sec = 160
+  tool_timeout_sec = 300
   ```
 
   Then run `codex mcp login pandeck-gateway`.
@@ -88,7 +89,7 @@ setup below: the slowest tool may take 150 s.
   Then run `opencode mcp auth pandeck-gateway`, or sign in from `/mcps`.
 
 - **pi:** `pi mcp add pandeck-gateway --url https://gateway.example.org/mcp`,
-  add `"timeout": 160` to the entry in `~/.pi/agent/mcp.json`, then run
+  add `"timeout": 300` to the entry in `~/.pi/agent/mcp.json`, then run
   `pi mcp login pandeck-gateway` or `/mcp login pandeck-gateway`.
 
 When the harness runs over SSH or in a container, the browser's last redirect to
@@ -215,10 +216,11 @@ and the token all work. Anything else is covered under
 All four examples use the server name `pandeck-gateway`, port 8795 and
 `PANDECK_MCP_TOKEN`. Change them to match your machine.
 
-Every example also raises the harness's time limit. The gateway answers each
-call in one JSON response, after the tool has finished, and allows a call up to
-155 s (`confluence_download_attachment` may take 150 s). Most tools finish in
-seconds, but a client with a 60 s limit would cut off the slow ones.
+Every example also raises the harness's time limit to 300 s. The gateway answers
+each call in one JSON response, after the tool has finished, and allows a call
+up to 155 s (`confluence_download_attachment` may take 150 s); a file answer
+then has up to 120 s more to arrive. Most tools finish in seconds, but a client
+with a 60 s limit would cut off the slow ones.
 
 #### Claude Code
 
@@ -230,7 +232,7 @@ claude mcp add-json --scope user pandeck-gateway '{
   "type": "http",
   "url": "http://127.0.0.1:8795/mcp",
   "headers": { "Authorization": "Bearer ${PANDECK_MCP_TOKEN}" },
-  "timeout": 160000
+  "timeout": 300000
 }'
 ```
 
@@ -251,7 +253,7 @@ In `~/.codex/config.toml`, or a trusted project's `.codex/config.toml`:
 [mcp_servers.pandeck-gateway]
 url = "http://127.0.0.1:8795/mcp"
 bearer_token_env_var = "PANDECK_MCP_TOKEN"
-tool_timeout_sec = 160
+tool_timeout_sec = 300
 ```
 
 `tool_timeout_sec` defaults to 60. Check the server with `codex mcp list`, or
@@ -292,7 +294,7 @@ pi mcp add pandeck-gateway --url http://127.0.0.1:8795/mcp \
   --bearer-token-env-var PANDECK_MCP_TOKEN
 ```
 
-This writes the user-level `~/.pi/agent/mcp.json`. Then add `"timeout": 160`
+This writes the user-level `~/.pi/agent/mcp.json`. Then add `"timeout": 300`
 (seconds; the default is 60) to the entry, or write the entry by hand:
 
 ```json
@@ -301,7 +303,7 @@ This writes the user-level `~/.pi/agent/mcp.json`. Then add `"timeout": 160`
     "pandeck-gateway": {
       "url": "http://127.0.0.1:8795/mcp",
       "headers": { "Authorization": "Bearer ${PANDECK_MCP_TOKEN}" },
-      "timeout": 160
+      "timeout": 300
     }
   }
 }
@@ -330,18 +332,18 @@ Any client works if it meets all of these:
 
 ### Troubleshooting through the relay
 
-| What you see                                                      | Cause                                                                               | Fix                                                                                                                                         |
-| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Connection refused                                                | The relay is not running, or the port is wrong.                                     | Start the relay (`systemctl status pandeck-relay` under NixOS) and check its `--port`.                                                      |
-| 401 `mcp token required`                                          | No token, a wrong one, one that was replaced or revoked, or another client's token. | Run the `curl` check. Create or replace the token on the gateway page for the client this relay is enrolled as.                             |
-| 401 although the `curl` check passes                              | The harness does not see `PANDECK_MCP_TOKEN`, or the expansion syntax is wrong.     | Set the variable where the harness starts. Use `${VAR}` for Claude Code and pi, `{env:VAR}` for OpenCode and the variable's name for Codex. |
-| 403 `origin not allowed`                                          | The client sends an `Origin` header (a browser).                                    | Use a non-browser client.                                                                                                                   |
-| 400 before any tool runs                                          | A JSON-RPC batch or an unsupported `mcp-protocol-version`.                          | Use a client within the protocol range above. For OpenCode, set `"protocol": "legacy"`.                                                     |
-| 502, or 503 marked `Pandeck gateway:`                             | The relay cannot reach the gateway (502), or is shutting down or full (503).        | Check the relay's log and the gateway's reachability, then retry.                                                                           |
-| The harness gives up after about 60 s                             | Its time limit is shorter than the tool needs.                                      | Raise it as shown for your harness.                                                                                                         |
-| 504                                                               | The call exceeded the gateway's own bound (the longest tool deadline plus 5 s).     | Retry. For a write, first check whether it applied.                                                                                         |
-| A tool is missing                                                 | It is switched off for `/mcp`; every GitHub write starts off.                       | Turn it on in the **Tools** card.                                                                                                           |
-| "… is not connected for this user" or "… rejected the credential" | The integration is not connected on the gateway page, or its credential expired.    | Connect or reconnect it on the gateway page.                                                                                                |
+| What you see                                                      | Cause                                                                               | Fix                                                                                                                                               |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Connection refused                                                | The relay is not running, or the port is wrong.                                     | Start the relay (`sudo systemctl start pandeck-relay` under NixOS; `systemctl status pandeck-relay` shows why it stopped) and check its `--port`. |
+| 401 `mcp token required`                                          | No token, a wrong one, one that was replaced or revoked, or another client's token. | Run the `curl` check. Create or replace the token on the gateway page for the client this relay is enrolled as.                                   |
+| 401 although the `curl` check passes                              | The harness does not see `PANDECK_MCP_TOKEN`, or the expansion syntax is wrong.     | Set the variable where the harness starts. Use `${VAR}` for Claude Code and pi, `{env:VAR}` for OpenCode and the variable's name for Codex.       |
+| 403 `origin not allowed`                                          | The client sends an `Origin` header (a browser).                                    | Use a non-browser client.                                                                                                                         |
+| 400 before any tool runs                                          | A JSON-RPC batch or an unsupported `mcp-protocol-version`.                          | Use a client within the protocol range above. For OpenCode, set `"protocol": "legacy"`.                                                           |
+| 502, or 503 marked `Pandeck gateway:`                             | The relay cannot reach the gateway (502), or is shutting down or full (503).        | Check the relay's log and the gateway's reachability, then retry.                                                                                 |
+| The harness gives up after about 60 s                             | Its time limit is shorter than the tool needs.                                      | Raise it as shown for your harness.                                                                                                               |
+| 504                                                               | The call exceeded the gateway's own bound (the longest tool deadline plus 5 s).     | Retry. For a write, first check whether it applied.                                                                                               |
+| A tool is missing                                                 | It is switched off for `/mcp`; every GitHub write starts off.                       | Turn it on in the **Tools** card.                                                                                                                 |
+| "… is not connected for this user" or "… rejected the credential" | The integration is not connected on the gateway page, or its credential expired.    | Connect or reconnect it on the gateway page.                                                                                                      |
 
 Revoking the client on the gateway page ends its MCP token too. The machine then
 has to enroll again, and the new enrollment brings a new token.
