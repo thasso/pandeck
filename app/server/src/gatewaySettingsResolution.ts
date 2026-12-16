@@ -35,7 +35,7 @@ import {
 } from "@assistant/shared/settingsRegistry";
 import { APP_SETTINGS_PATH, readStoredAppSettings } from "./appSettingsFile.ts";
 import { DATA_DIR } from "./config.ts";
-import { fileReadErrorText } from "./errors.ts";
+import { errorText, fileReadErrorText } from "./errors.ts";
 import { createPrivateJsonFile, readTextIfPresent } from "./privateJsonFile.ts";
 import { JSON_SETTING_VALIDATORS } from "./validateClientMessage.ts";
 
@@ -86,6 +86,16 @@ export class GatewaySettingsWriteError extends Error {
         : SHARED_SETTING_REFUSED_TEXT,
     );
   }
+}
+
+/**
+ * A failed save's user text: S8 and G1 exactly as they are (Task-1652 D7),
+ * anything else after the caller's `prefix`.
+ */
+export function saveFailureText(prefix: string, err: unknown): string {
+  return err instanceof GatewaySettingsWriteError
+    ? err.message
+    : `${prefix}: ${errorText(err)}`;
 }
 
 /** The integration sections with private storage, by registry path prefix. */
@@ -304,8 +314,9 @@ function readOverrides(): Map<string, unknown> | undefined {
  * Rewrites the values of overrides that already exist; never removes one.
  * The only overrides it creates are `captured`: the leaves a save adds to a
  * unit the box already overrides in part (F008), each at the value the box
- * uses now, before `values` apply. A file that does not read is never
- * rewritten.
+ * uses now, before `values` apply. A captured leaf replaces an entry that is
+ * there but invalid, which resolution already ignores, so the whole unit ends
+ * up valid on the box. A file that does not read is never rewritten.
  */
 export function rewriteBoxOverrides(
   values: ReadonlyMap<string, unknown>,
@@ -315,7 +326,8 @@ export function rewriteBoxOverrides(
   const stored = readOverrides();
   if (!stored) throw new Error(OVERRIDES_UNREADABLE_TEXT);
   for (const [path, value] of captured)
-    if (!stored.has(path)) stored.set(path, value);
+    if (!stored.has(path) || !validSharedValue(path, stored.get(path)))
+      stored.set(path, value);
   for (const [path, value] of values) {
     if (!stored.has(path))
       throw new Error("Only an existing override can be rewritten.");

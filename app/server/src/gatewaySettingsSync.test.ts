@@ -9,6 +9,7 @@ import {
   mkdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -21,7 +22,11 @@ import {
   type MockInstance,
 } from "vitest";
 import { CLAUDE_SDK_PROVIDER } from "@assistant/shared";
-import { settingDescriptor } from "@assistant/shared/settingsRegistry";
+import {
+  settingDescriptor,
+  settingOverrideUnit,
+  valueAtPath,
+} from "@assistant/shared/settingsRegistry";
 import { APP_SETTINGS_PATH } from "./appSettingsFile.ts";
 import { DATA_DIR } from "./config.ts";
 import {
@@ -32,6 +37,7 @@ import {
   REPLACE_UNREADABLE_TEXT,
   SHARED_SETTING_OFFLINE_TEXT,
   settingSource,
+  validSharedValue,
   type GatewaySettingsPort,
   type GatewaySettingsView,
 } from "./gatewaySettingsResolution.ts";
@@ -1529,6 +1535,127 @@ describe("F008 unit write routing", () => {
       "synthetic-after",
     );
     assert.equal(storedOverrides()?.["sessionNaming.provider"], "claude");
+  });
+
+  // An entry that is there but invalid is ignored exactly like a missing one
+  // (resolution and routing); the first edit replaces it with the value the
+  // box shows, so no leaf of the unit keeps following the gateway.
+  for (const [label, stored, edited, gateway, pushed] of [
+    [
+      "valid order, invalid hidden; edit order",
+      { "models.order": ["box:order"], "models.hidden": [17] },
+      { "models.order": ["box:edit"] },
+      { "models.hidden": ["gw:hidden"], "models.order": ["gw:order"] },
+      { "models.hidden": ["gw:after"], "models.order": ["gw:after"] },
+    ],
+    [
+      "valid hidden, invalid order; edit hidden",
+      { "models.hidden": ["box:hidden"], "models.order": [123] },
+      { "models.hidden": ["box:edit"] },
+      { "models.hidden": ["gw:hidden"], "models.order": ["gw:before"] },
+      { "models.hidden": ["gw:after"], "models.order": ["gw:after"] },
+    ],
+    [
+      "valid hidden, invalid order; edit the invalid order",
+      { "models.hidden": ["box:hidden"], "models.order": [123] },
+      { "models.order": ["box:edit"] },
+      { "models.hidden": ["gw:hidden"], "models.order": ["gw:before"] },
+      { "models.hidden": ["gw:after"], "models.order": ["gw:after"] },
+    ],
+    [
+      "valid thinking level, invalid provider, missing model",
+      {
+        "sessionNaming.thinkingLevel": "low",
+        "sessionNaming.provider": 17,
+      },
+      { "sessionNaming.thinkingLevel": "high" },
+      {
+        "sessionNaming.provider": "claude",
+        "sessionNaming.modelId": "synthetic-before",
+      },
+      {
+        "sessionNaming.provider": CLAUDE_SDK_PROVIDER,
+        "sessionNaming.modelId": "synthetic-after",
+      },
+    ],
+    [
+      "valid thinking level, invalid model",
+      {
+        "sessionNaming.thinkingLevel": "low",
+        "sessionNaming.modelId": 123,
+      },
+      { "sessionNaming.thinkingLevel": "high" },
+      {
+        "sessionNaming.provider": "claude",
+        "sessionNaming.modelId": "synthetic-before",
+      },
+      { "sessionNaming.modelId": "synthetic-after" },
+    ],
+    [
+      "valid model, invalid pin and thinking level",
+      {
+        "sessionNaming.modelId": "synthetic-box",
+        "sessionNaming.credentialProfileId": 5,
+        "sessionNaming.thinkingLevel": "extreme",
+      },
+      { "sessionNaming.modelId": "synthetic-edit" },
+      {
+        "sessionNaming.provider": "claude",
+        "sessionNaming.modelId": "synthetic-before",
+        "sessionNaming.thinkingLevel": "medium",
+      },
+      {
+        "sessionNaming.modelId": "synthetic-after",
+        "sessionNaming.thinkingLevel": "high",
+      },
+    ],
+  ] as const)
+    test(`a partial unit with an invalid entry (${label}): the first edit makes every leaf a valid box override`, async () => {
+      overrides(stored);
+      const port = fakePort(gateway);
+      install(port.port);
+      const unit = settingOverrideUnit(Object.keys(edited)[0]!);
+      // Reads create no override and leave the invalid entry as it is.
+      const shown = Object.fromEntries(
+        unit.map((path) => [path, valueAtPath(getSettings(), path) ?? ""]),
+      );
+      assert.deepEqual(storedOverrides(), stored);
+
+      await saveSettings(
+        settingsPatchForWrites(
+          Object.entries(edited).map(([path, value]) => ({ path, value })),
+        ),
+      );
+      assert.deepEqual(port.writes, [], "no gateway write");
+      const expected = { ...shown, ...edited };
+      assert.deepEqual(storedOverrides(), expected);
+      for (const path of unit) {
+        assert.equal(settingSource(path)?.source, "box", path);
+        assert.ok(validSharedValue(path, storedOverrides()![path]), path);
+      }
+      assert.equal(statSync(OVERRIDES_PATH).mode & 0o777, 0o600);
+
+      // A later gateway change reaches no leaf of the unit.
+      port.push(pushed);
+      await drain();
+      for (const path of unit)
+        assert.deepEqual(
+          valueAtPath(getSettings(), path) ?? "",
+          expected[path as keyof typeof expected],
+          path,
+        );
+      assert.deepEqual(storedOverrides(), expected);
+    });
+
+  test("a unit whose only entries are invalid is not overridden: the edit goes to the gateway and the entry is left alone", async () => {
+    overrides({ "models.order": [123] });
+    const port = fakePort({ "models.hidden": ["gw:hidden"] });
+    install(port.port);
+    await saveSettings(
+      settingsPatchForWrites([{ path: "models.hidden", value: ["gw:x"] }]),
+    );
+    assert.deepEqual(port.writes, [[{ id: "models.hidden", value: ["gw:x"] }]]);
+    assert.deepEqual(storedOverrides(), { "models.order": [123] });
   });
 });
 

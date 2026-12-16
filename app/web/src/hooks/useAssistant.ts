@@ -217,9 +217,11 @@ import {
 import type { CredentialProfileProjection } from "../lib/credentialProfiles.ts";
 import {
   GATEWAY_REPLACE_CONTROL,
+  isSettingsRequestId,
   NO_SETTING_SOURCES,
   REPLACE_DONE_TOAST,
   REPLACE_FAILED_TEXT,
+  SETTINGS_REQUEST_ID_PREFIX,
   settingOverrideControl,
   settingOverrideKey,
   settingSourcesOf,
@@ -2084,6 +2086,20 @@ type MutationContext =
    */
   | {
       settingsControl: string;
+      compactionSessionId?: never;
+      topic?: never;
+      objectIds?: never;
+      tempId?: never;
+      control?: never;
+      pullRequestCardId?: never;
+    }
+  /**
+   * An integration section's save (F009): correlated so a refusal stays the
+   * settings', with nothing optimistic to recover.
+   */
+  | {
+      settingsSave: ClientMessage["type"];
+      settingsControl?: never;
       compactionSessionId?: never;
       topic?: never;
       objectIds?: never;
@@ -4970,7 +4986,11 @@ function applyTaskDetailAnswer(
  */
 /** What a write or read the server never answered says, as its reason. */
 const SERVER_DID_NOT_ANSWER = "The server did not answer. Try again.";
-/** How many settings requests keep their owner after they end (F009). */
+/**
+ * How many settings requests keep their owner after they end (F009). Past
+ * it only the control is forgotten: the id's prefix still names a settings
+ * request (`isSettingsRequestId`).
+ */
 const SETTINGS_REQUEST_OWNERS_MAX = 64;
 
 interface SettingsRequestOwner {
@@ -9162,9 +9182,10 @@ export function useAssistant({
         // write's lifecycle goes to the control it came from, in place on an
         // override that is still the unit's latest request; an ordinary
         // save's keeps its toast. Neither is the chat's error, and neither
-        // touches the chat's streams or run state.
-        if (settingsOwner !== undefined) {
-          if (settingsOwner.overrideKey !== undefined)
+        // touches the chat's streams or run state. The id's prefix keeps that
+        // true once the bounded owner record has dropped the request.
+        if (settingsOwner !== undefined || isSettingsRequestId(msg.requestId)) {
+          if (settingsOwner?.overrideKey !== undefined)
             dispatch({
               kind: "settingOverrideAnswered",
               key: settingsOwner.overrideKey,
@@ -9175,7 +9196,7 @@ export function useAssistant({
             msg,
             stateRef.current,
             arrivalConnectionRef.current,
-            settingsOwner.control,
+            settingsOwner?.control,
           );
           return;
         }
@@ -9510,6 +9531,27 @@ export function useAssistant({
       });
       return descriptor;
     };
+    /**
+     * An integration section's save (F009): a settings request, so a refusal
+     * keeps its toast and never becomes the chat's error. Nothing is
+     * optimistic, so there is nothing to recover and no terminal to show.
+     */
+    const sendSettingsSave = (
+      msg: Extract<
+        ClientMessage,
+        { type: `update${string}Settings`; patch: unknown }
+      >,
+    ) => {
+      const requestId = mutationLifecycleRef.current.start({
+        requestIdPrefix: SETTINGS_REQUEST_ID_PREFIX,
+        context: { settingsSave: msg.type },
+        timeoutMs: MUTATION_SETTLE_TIMEOUT_MS,
+        recover: () => {},
+        terminal: () => {},
+      });
+      ownSettingsRequest(settingsRequestOwnersRef.current, requestId);
+      send({ ...msg, requestId });
+    };
     /** A settings action's local timeout, judged like a server refusal. */
     const announceSettingsTimeout = (message: string, control: string) =>
       announceArrival(
@@ -9531,6 +9573,7 @@ export function useAssistant({
       const key = settingOverrideKey(paths);
       const control = settingOverrideControl(key);
       const requestId = mutationLifecycleRef.current.start({
+        requestIdPrefix: SETTINGS_REQUEST_ID_PREFIX,
         context: { settingsControl: control },
         timeoutMs: MUTATION_SETTLE_TIMEOUT_MS,
         recover: () => {},
@@ -9565,8 +9608,10 @@ export function useAssistant({
       mutation: PendingMutation,
       recover: (mutation: PendingMutation) => void,
       timeoutMs = MUTATION_SETTLE_TIMEOUT_MS,
+      requestIdPrefix?: string,
     ): string => {
       return mutationLifecycleRef.current.start({
+        ...(requestIdPrefix !== undefined ? { requestIdPrefix } : {}),
         context: mutation,
         recover: (entry) => {
           if (entry.topic) recover(entry);
@@ -10351,6 +10396,7 @@ export function useAssistant({
         sendSettingOverride("clearSettingOverride", paths),
       replaceGatewaySettings: (onOutcome) => {
         const requestId = mutationLifecycleRef.current.start({
+          requestIdPrefix: SETTINGS_REQUEST_ID_PREFIX,
           context: { settingsControl: GATEWAY_REPLACE_CONTROL },
           timeoutMs: MUTATION_SETTLE_TIMEOUT_MS,
           recover: () => {},
@@ -10388,6 +10434,8 @@ export function useAssistant({
         const requestId = trackMutation(
           { topic: "settings", objectIds: Object.keys(patch) },
           refetchSettings,
+          MUTATION_SETTLE_TIMEOUT_MS,
+          SETTINGS_REQUEST_ID_PREFIX,
         );
         ownSettingsRequest(settingsRequestOwnersRef.current, requestId);
         dispatch({ kind: "optimisticSettings", patch });
@@ -10418,6 +10466,8 @@ export function useAssistant({
             refetchSettings();
             dispatch({ kind: "skillTogglesAnswered", requestId });
           },
+          MUTATION_SETTLE_TIMEOUT_MS,
+          SETTINGS_REQUEST_ID_PREFIX,
         );
         // No optimistic settings patch: only the server's echo may enable a
         // skill. The dispatch records the outbound map, nothing the UI reads.
@@ -10426,22 +10476,22 @@ export function useAssistant({
         send({ type: "updateSettings", patch: { skills }, requestId });
       },
       updateJiraSettings: (patch) =>
-        send({ type: "updateJiraSettings", patch }),
+        sendSettingsSave({ type: "updateJiraSettings", patch }),
       saveAndTestJiraSettings: (patch) =>
         send({ type: "saveAndTestJiraSettings", patch }),
       testJiraSettings: () => send({ type: "testJiraSettings" }),
       updateConfluenceSettings: (patch) =>
-        send({ type: "updateConfluenceSettings", patch }),
+        sendSettingsSave({ type: "updateConfluenceSettings", patch }),
       saveAndTestConfluenceSettings: (patch) =>
         send({ type: "saveAndTestConfluenceSettings", patch }),
       testConfluenceSettings: () => send({ type: "testConfluenceSettings" }),
       updateTempoSettings: (patch) =>
-        send({ type: "updateTempoSettings", patch }),
+        sendSettingsSave({ type: "updateTempoSettings", patch }),
       saveAndTestTempoSettings: (patch) =>
         send({ type: "saveAndTestTempoSettings", patch }),
       testTempoSettings: () => send({ type: "testTempoSettings" }),
       updateGoogleSettings: (patch) =>
-        send({ type: "updateGoogleSettings", patch }),
+        sendSettingsSave({ type: "updateGoogleSettings", patch }),
       saveAndTestGoogleSettings: (patch, options) =>
         send({
           type: "saveAndTestGoogleSettings",
@@ -10454,7 +10504,7 @@ export function useAssistant({
           ...gatewayCheck("google", options),
         }),
       updateSlackSettings: (patch) =>
-        send({ type: "updateSlackSettings", patch }),
+        sendSettingsSave({ type: "updateSlackSettings", patch }),
       saveAndTestSlackSettings: (patch, options) =>
         send({
           type: "saveAndTestSlackSettings",
@@ -10464,7 +10514,7 @@ export function useAssistant({
       testSlackSettings: (options) =>
         send({ type: "testSlackSettings", ...gatewayCheck("slack", options) }),
       updateBraveSettings: (patch) =>
-        send({ type: "updateBraveSettings", patch }),
+        sendSettingsSave({ type: "updateBraveSettings", patch }),
       saveAndTestBraveSettings: (patch, options) =>
         send({
           type: "saveAndTestBraveSettings",
@@ -10477,7 +10527,7 @@ export function useAssistant({
           ...gatewayCheck("brave", options),
         }),
       updateContext7Settings: (patch) =>
-        send({ type: "updateContext7Settings", patch }),
+        sendSettingsSave({ type: "updateContext7Settings", patch }),
       saveAndTestContext7Settings: (patch, options) =>
         send({
           type: "saveAndTestContext7Settings",
@@ -10490,7 +10540,7 @@ export function useAssistant({
           ...gatewayCheck("context7", options),
         }),
       updateGithubSettings: (patch) =>
-        send({ type: "updateGithubSettings", patch }),
+        sendSettingsSave({ type: "updateGithubSettings", patch }),
       saveAndTestGithubSettings: (patch, options) =>
         send({
           type: "saveAndTestGithubSettings",
@@ -10503,7 +10553,7 @@ export function useAssistant({
           ...gatewayCheck("github", options),
         }),
       updateForgejoSettings: (patch) =>
-        send({ type: "updateForgejoSettings", patch }),
+        sendSettingsSave({ type: "updateForgejoSettings", patch }),
       saveAndTestForgejoSettings: (patch, options) =>
         send({
           type: "saveAndTestForgejoSettings",

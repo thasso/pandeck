@@ -336,3 +336,72 @@ describe("F013 an ordinary settings save", () => {
     );
   });
 });
+
+describe("F013 every integration section's ordinary save", () => {
+  const SECTIONS = [
+    ["jira", "updateJiraSettings"],
+    ["confluence", "updateConfluenceSettings"],
+    ["tempo", "updateTempoSettings"],
+    ["google", "updateGoogleSettings"],
+    ["slack", "updateSlackSettings"],
+    ["brave", "updateBraveSettings"],
+    ["context7", "updateContext7Settings"],
+    ["github", "updateGithubSettings"],
+    ["forgejo", "updateForgejoSettings"],
+  ] as const;
+  for (const [section, type] of SECTIONS)
+    for (const [failure, text] of [
+      ["offline", SHARED_SETTING_OFFLINE_TEXT],
+      ["refused", SHARED_SETTING_REFUSED_TEXT],
+    ] as const)
+      test(`${type}: a shared edit the gateway write fails ${failure} answers that fixed text as it is, once`, async () => {
+        installActive({ [`${section}.enabled`]: false }, failure);
+        const { connection, sent } = connect();
+        const message = { type, patch: { enabled: true }, requestId: "save" };
+        const valid = validateClientMessage(message);
+        assert.equal(valid.ok, true);
+        await connection.handle(message as ClientMessage);
+        assert.deepEqual(terminals(sent, "save"), [
+          { type: "error", message: text, requestId: "save" },
+        ]);
+      });
+
+  test("save-and-test's shared save says the fixed text as it is, once", async () => {
+    installActive({ "jira.enabled": false }, "offline");
+    const { connection, sent } = connect();
+    await connection.handle({
+      type: "saveAndTestJiraSettings",
+      patch: { enabled: true },
+      requestId: "save-test",
+    } as ClientMessage);
+    assert.deepEqual(terminals(sent, "save-test"), [
+      {
+        type: "error",
+        message: SHARED_SETTING_OFFLINE_TEXT,
+        requestId: "save-test",
+      },
+    ]);
+  });
+
+  test("any other failure keeps the section's prefix", async () => {
+    installActive({ "google.enabled": false });
+    vi.spyOn(
+      await import("./settingsService.ts"),
+      "saveSettings",
+    ).mockRejectedValueOnce(new Error("synthetic disk failure"));
+    const { connection, sent } = connect();
+    await connection.handle({
+      type: "updateGoogleSettings",
+      patch: { enabled: true },
+      requestId: "local",
+    });
+    assert.deepEqual(terminals(sent, "local"), [
+      {
+        type: "error",
+        message:
+          "Failed to save Google Workspace settings: synthetic disk failure",
+        requestId: "local",
+      },
+    ]);
+  });
+});

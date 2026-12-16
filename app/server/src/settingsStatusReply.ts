@@ -18,7 +18,7 @@ import type {
   ServerMessage,
   SlackConnectionStatus,
 } from "@assistant/shared";
-import { errorText } from "./errors.ts";
+import { saveFailureText } from "./gatewaySettingsResolution.ts";
 import { forgejoGatewayTransport } from "./remoteForgejo.ts";
 import {
   GATEWAY_STATUS_UNAVAILABLE,
@@ -80,7 +80,8 @@ function statusMessage<K extends SettingsStatusIntegration>(
 
 /**
  * Runs `test` (the save, if any, and the test) and builds the one reply.
- * `failure` is the handler's existing failure text, before `: <error>`.
+ * `failure` is the handler's existing failure text, before `: <error>`; a
+ * shared setting's S8 or G1 stands alone (Task-1652 D7).
  */
 export async function settingsStatusReply<K extends SettingsStatusIntegration>(
   integration: K,
@@ -102,7 +103,7 @@ export async function settingsStatusReply<K extends SettingsStatusIntegration>(
       options.checkId,
     );
   } catch (err) {
-    const message = `${options.failure}: ${errorText(err)}`;
+    const message = saveFailureText(options.failure, err);
     if (!options.clientMode) return { type: "error", message };
     try {
       return statusMessage(

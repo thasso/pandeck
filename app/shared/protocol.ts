@@ -8503,25 +8503,41 @@ export type ClientMessage =
    */
   | { type: "replaceGatewaySettings"; requestId: string }
   /** Persist Jira integration settings. Secret fields are stored server-side and not echoed. */
-  | { type: "updateJiraSettings"; patch: JiraSettingsPatch }
+  | {
+      type: "updateJiraSettings";
+      patch: JiraSettingsPatch;
+      requestId?: string;
+    }
   /** Persist Jira integration settings, then test the saved credentials. */
   | { type: "saveAndTestJiraSettings"; patch: JiraSettingsPatch }
   /** Test the saved Jira credentials without exposing secret values. */
   | { type: "testJiraSettings" }
   /** Persist Confluence integration settings (its enable switch). */
-  | { type: "updateConfluenceSettings"; patch: ConfluenceSettingsPatch }
+  | {
+      type: "updateConfluenceSettings";
+      patch: ConfluenceSettingsPatch;
+      requestId?: string;
+    }
   /** Persist Confluence integration settings, then test the shared Atlassian credentials. */
   | { type: "saveAndTestConfluenceSettings"; patch: ConfluenceSettingsPatch }
   /** Test Confluence access with the Atlassian credentials the Jira integration holds. */
   | { type: "testConfluenceSettings" }
   /** Persist Tempo integration preferences (non-secret). OAuth tokens are managed via the HTTP OAuth flow. */
-  | { type: "updateTempoSettings"; patch: TempoSettingsPatch }
+  | {
+      type: "updateTempoSettings";
+      patch: TempoSettingsPatch;
+      requestId?: string;
+    }
   /** Persist Tempo preferences, then test the saved OAuth authorization. */
   | { type: "saveAndTestTempoSettings"; patch: TempoSettingsPatch }
   /** Test the saved Tempo OAuth authorization without exposing secret values. */
   | { type: "testTempoSettings" }
   /** Persist Google Workspace OAuth settings. Secret fields are stored server-side and not echoed. */
-  | { type: "updateGoogleSettings"; patch: GoogleSettingsPatch }
+  | {
+      type: "updateGoogleSettings";
+      patch: GoogleSettingsPatch;
+      requestId?: string;
+    }
   /** Persist Google Workspace OAuth settings, then test the saved credentials. */
   | {
       type: "saveAndTestGoogleSettings";
@@ -8531,7 +8547,11 @@ export type ClientMessage =
   /** Test saved Google Workspace credentials without exposing secret values. */
   | { type: "testGoogleSettings"; checkId?: number }
   /** Persist Slack integration settings. Secret fields are stored server-side and not echoed. */
-  | { type: "updateSlackSettings"; patch: SlackSettingsPatch }
+  | {
+      type: "updateSlackSettings";
+      patch: SlackSettingsPatch;
+      requestId?: string;
+    }
   /** Persist Slack integration settings, then test the saved credentials. */
   | {
       type: "saveAndTestSlackSettings";
@@ -8541,7 +8561,11 @@ export type ClientMessage =
   /** Test saved Slack credentials without exposing secret values. */
   | { type: "testSlackSettings"; checkId?: number }
   /** Persist web-search (Brave) settings. The API key is stored server-side and not echoed. */
-  | { type: "updateBraveSettings"; patch: BraveSettingsPatch }
+  | {
+      type: "updateBraveSettings";
+      patch: BraveSettingsPatch;
+      requestId?: string;
+    }
   /** Persist web-search (Brave) settings, then verify the API key. */
   | {
       type: "saveAndTestBraveSettings";
@@ -8551,7 +8575,11 @@ export type ClientMessage =
   /** Test saved web-search (Brave) settings without exposing secret values. */
   | { type: "testBraveSettings"; checkId?: number }
   /** Persist Context7 settings. The API key is stored server-side and not echoed. */
-  | { type: "updateContext7Settings"; patch: Context7SettingsPatch }
+  | {
+      type: "updateContext7Settings";
+      patch: Context7SettingsPatch;
+      requestId?: string;
+    }
   /** Persist Context7 settings, then verify the API key. */
   | {
       type: "saveAndTestContext7Settings";
@@ -8561,7 +8589,11 @@ export type ClientMessage =
   /** Test saved Context7 settings without exposing secret values. */
   | { type: "testContext7Settings"; checkId?: number }
   /** Persist GitHub integration settings. The token is stored server-side and not echoed. */
-  | { type: "updateGithubSettings"; patch: GithubSettingsPatch }
+  | {
+      type: "updateGithubSettings";
+      patch: GithubSettingsPatch;
+      requestId?: string;
+    }
   /** Persist GitHub integration settings, then verify the token. */
   | {
       type: "saveAndTestGithubSettings";
@@ -8571,7 +8603,11 @@ export type ClientMessage =
   /** Test the saved GitHub token without exposing secret values. */
   | { type: "testGithubSettings"; checkId?: number }
   /** Persist Forgejo integration settings. The token is stored server-side and not echoed. */
-  | { type: "updateForgejoSettings"; patch: ForgejoSettingsPatch }
+  | {
+      type: "updateForgejoSettings";
+      patch: ForgejoSettingsPatch;
+      requestId?: string;
+    }
   /** Persist Forgejo integration settings, then verify the token. */
   | {
       type: "saveAndTestForgejoSettings";

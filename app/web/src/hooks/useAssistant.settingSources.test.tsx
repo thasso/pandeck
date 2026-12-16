@@ -570,6 +570,116 @@ describe("F009 a settings refusal stays the settings'", () => {
   });
 });
 
+const INTEGRATION_SAVES = [
+  "updateJiraSettings",
+  "updateConfluenceSettings",
+  "updateTempoSettings",
+  "updateGoogleSettings",
+  "updateSlackSettings",
+  "updateBraveSettings",
+  "updateContext7Settings",
+  "updateGithubSettings",
+  "updateForgejoSettings",
+] as const;
+
+describe("F009 every settings caller, however many requests follow", () => {
+  it.each(INTEGRATION_SAVES)(
+    "%s is a settings request: its refusal is its toast, as it is, and leaves the chat and its stream alone",
+    async (action) => {
+      const socket = await connect();
+      await streaming(socket);
+      await act(async () =>
+        (latest!.actions[action] as (patch: unknown) => void)({
+          enabled: true,
+        }),
+      );
+      expect(sentOf(socket, action)).toHaveLength(1);
+      const requestId = requestIdOf(socket, action);
+      expect(requestId).toMatch(/^settings:/);
+      await receive(socket, { type: "error", message: S8, requestId });
+      expectChatUntouched();
+      expect(toasts).toEqual([S8]);
+    },
+  );
+
+  it("every settings action names itself in its request id", async () => {
+    const socket = await connect();
+    await act(async () => {
+      latest!.actions.setSettingOverride(PATHS);
+      latest!.actions.clearSettingOverride(["sessionNaming.provider"]);
+      latest!.actions.replaceGatewaySettings(() => {});
+      latest!.actions.updateSettings({
+        profile: { displayName: "Box" },
+      } as Partial<AppSettings>);
+      latest!.actions.setSkillEnabled("example", true);
+    });
+    for (const type of [
+      "setSettingOverride",
+      "clearSettingOverride",
+      "replaceGatewaySettings",
+      "updateSettings",
+    ] as const)
+      for (const message of sentOf(socket, type))
+        expect((message as { requestId: string }).requestId).toMatch(
+          /^settings:/,
+        );
+    expect(sentOf(socket, "updateSettings")).toHaveLength(2);
+  });
+
+  it("a late override refusal after 64 newer settings requests is still the settings'", async () => {
+    const socket = await connect();
+    await streaming(socket);
+    vi.useFakeTimers();
+    await act(async () => latest!.actions.setSettingOverride(PATHS));
+    const first = requestIdOf(socket, "setSettingOverride");
+    await act(async () => vi.advanceTimersByTime(30_000));
+    toasts.length = 0;
+    for (let i = 0; i < 32; i++)
+      await act(async () => {
+        latest!.actions.setSettingOverride(PATHS);
+        latest!.actions.updateSettings({
+          profile: { displayName: `Synthetic ${i}` },
+        } as Partial<AppSettings>);
+      });
+    await act(async () => vi.advanceTimersByTime(30_000));
+    toasts.length = 0;
+    await receive(socket, {
+      type: "error",
+      message: "Failed to save settings",
+      requestId: first,
+    });
+    expectChatUntouched();
+    expect(toasts).toEqual(["Failed to save settings"]);
+  });
+
+  it("an ordinary save still waiting behind 65 newer ones keeps its refusal the settings'", async () => {
+    const socket = await connect();
+    await streaming(socket);
+    for (let i = 0; i < 66; i++)
+      await act(async () =>
+        latest!.actions.updateSettings({
+          profile: { displayName: `Synthetic ${i}` },
+        } as Partial<AppSettings>),
+      );
+    const first = (sentOf(socket, "updateSettings")[0] as { requestId: string })
+      .requestId;
+    await receive(socket, { type: "error", message: S8, requestId: first });
+    expectChatUntouched();
+    expect(toasts).toEqual([S8]);
+  });
+
+  it("an error for any other request still reaches the chat", async () => {
+    const socket = await connect();
+    await streaming(socket);
+    await receive(socket, {
+      type: "error",
+      message: "Synthetic chat failure",
+      requestId: "synthetic-unrelated",
+    });
+    expect(latest!.state.error).toBe("Synthetic chat failure");
+  });
+});
+
 describe("F010 a settings timeout with no control on screen", () => {
   it("an override timeout is announced once its control has left", async () => {
     await connect();

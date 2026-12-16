@@ -285,13 +285,15 @@ comes, so it never reverts a save queued ahead of it.
 Routing goes by override unit (`settingOverrideUnit`: a model slot's four
 leaves, `models.hidden` with `models.order`, any other path alone; requester
 ruling on M2, 2026-12-16). When any leaf of a unit has an override, an edit to
-any leaf of that unit goes to the box. A leaf of that unit with no override yet
-is first stored at the value the box uses for it now, exactly as "Only on this
-box" would, and then the edit applies. Partial units only exist in older or
-hand-edited files, since the Settings page sets and clears whole units. Until
-the first edit, a missing leaf follows the gateway while the row shows S2; the
-first edit makes the unit whole. Reads never create an override. An agent's
-ordinary write follows the same routing.
+any leaf of that unit goes to the box. A leaf of that unit with no valid
+override yet (none, or an invalid entry, which counts as absent) is first stored
+at the value the box uses for it now, exactly as "Only on this box" would, and
+then the edit applies. A unit whose only entries are invalid is not overridden:
+its edit goes to the gateway and the invalid entry is left as it is. Partial
+units only exist in older or hand-edited files, since the Settings page sets and
+clears whole units. Until the first edit, a missing leaf follows the gateway
+while the row shows S2; the first edit makes the unit whole. Reads never create
+an override. An agent's ordinary write follows the same routing.
 
 A changed `optional` leaf whose new value is absent (Automatic, or a pin the
 sanitizer dropped) is sent and stored as `""`. The gateway write goes first. If
@@ -308,9 +310,11 @@ A shared write is sent only while the copy is current against a supported edge,
 checked again at the moment of sending. Offline states and transport failures
 show S8 verbatim: the boot window, no connection, a catch-up in progress, the 15
 s bound, a closed connection, `BUSY`, or an earlier write still unanswered. An
-ordinary save shows S8 and G1 as they are, with no `Failed to save settings: `
-prefix; any other save failure keeps the prefix. Like every settings-save
-refusal it is a toast and never the viewed chat's error (below).
+ordinary save shows S8 and G1 as they are, with no `Failed to save … settings: `
+prefix: `updateSettings`, each integration section's `update*Settings` and
+save-and-test (`saveFailureText`). Any other save failure keeps its prefix. Like
+every settings-save refusal it is a toast and never the viewed chat's error
+(below).
 
 > S8: "Your gateway is offline, so this shared setting can't be changed now. Try
 > again later, or change it only on this box."
@@ -498,9 +502,12 @@ A command that never left the browser (its socket was down) waits in the send
 queue only until its terminal: a timeout withdraws it, so it never goes out on a
 later socket. One already sent keeps whatever the box did with it. A settings
 request keeps its owner after its terminal, so a late refusal still goes to its
-control (in place, or a toast when it has left). No settings failure, an
-ordinary save's or a skill toggle's included, is ever the viewed chat's error or
-ends its streams or run state.
+control (in place, or a toast when it has left). Every settings request's id
+starts with `settings:` (overrides, Replace, `updateSettings`, skill toggles and
+each integration section's `update*Settings`), so once the bounded owner record
+(64) has dropped a request its refusal is still a settings toast. No settings
+failure, an ordinary save's or a skill toggle's included, is ever the viewed
+chat's error or ends its streams or run state.
 
 **Offline note.** While `state` is `offline` and the box follows a profile, the
 top of the page shows S7, with `{time}` from `receivedAt` in local time. It is a

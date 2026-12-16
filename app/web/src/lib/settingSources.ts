@@ -65,6 +65,18 @@ export function settingOverrideControl(key: string): string {
   return `setting-override:${key}`;
 }
 
+/**
+ * Every settings request's id starts with this (F009), so a failure that
+ * comes back for it stays a settings failure, never the chat's error, even
+ * after the bounded record of which control sent it is gone.
+ */
+export const SETTINGS_REQUEST_ID_PREFIX = "settings:";
+
+/** Whether `requestId` names a settings request (`SETTINGS_REQUEST_ID_PREFIX`). */
+export function isSettingsRequestId(requestId: string): boolean {
+  return requestId.startsWith(SETTINGS_REQUEST_ID_PREFIX);
+}
+
 /** The failure-home claim of About's Replace dialog while it is open. */
 export const GATEWAY_REPLACE_CONTROL = "gateway-settings-replace";
 

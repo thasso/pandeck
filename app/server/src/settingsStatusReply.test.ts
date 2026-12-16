@@ -10,6 +10,11 @@ import { join } from "node:path";
 import { test } from "vitest";
 import type { AppSettings } from "@assistant/shared";
 import { DATA_DIR } from "./config.ts";
+import {
+  GatewaySettingsWriteError,
+  SHARED_SETTING_OFFLINE_TEXT,
+  SHARED_SETTING_REFUSED_TEXT,
+} from "./gatewaySettingsResolution.ts";
 import { getBraveSettings } from "./braveSettings.ts";
 import { getContext7Settings } from "./context7Settings.ts";
 import {
@@ -87,6 +92,33 @@ test("client mode: a thrown test is a complete failed status, the gateway unavai
     });
   }
 });
+
+test.each([
+  ["offline", SHARED_SETTING_OFFLINE_TEXT],
+  ["refused", SHARED_SETTING_REFUSED_TEXT],
+] as const)(
+  "a save-and-test whose shared save the gateway write fails %s says that fixed text as it is (Task-1652 F013)",
+  async (failure, text) => {
+    const save = () => Promise.reject(new GatewaySettingsWriteError(failure));
+    const client = await settingsStatusReply("google", save, {
+      clientMode: true,
+      settings,
+      failure: "Failed to save/test Google Workspace settings",
+    });
+    assert.equal(
+      (client as { status: { message: string } }).status.message,
+      text,
+    );
+    assert.deepEqual(
+      await settingsStatusReply("slack", save, {
+        clientMode: false,
+        settings,
+        failure: "Failed to save/test Slack settings",
+      }),
+      { type: "error", message: text },
+    );
+  },
+);
 
 test.each(["forgejo", "context7", "brave"] as const)(
   "%s settings check has one correlated terminal reply",

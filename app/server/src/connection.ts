@@ -90,7 +90,7 @@ import { getSettings } from "./settings.ts";
 import { encodeServerFrame } from "./serverFrames.ts";
 import { saveSettings, type SettingsChange } from "./settingsService.ts";
 import {
-  GatewaySettingsWriteError,
+  saveFailureText,
   SettingsActionError,
   sharedSettingsProjection,
 } from "./gatewaySettingsResolution.ts";
@@ -3810,7 +3810,7 @@ export class Connection implements Viewer {
     } catch (err) {
       this.send({
         type: "error",
-        message: `Failed to save Schedules settings: ${errorText(err)}`,
+        message: saveFailureText("Failed to save Schedules settings", err),
       });
     }
   }
@@ -3863,10 +3863,7 @@ export class Connection implements Viewer {
       this.send({
         type: "error",
         // S8 and G1 are fixed user text, shown as they are (Task-1652 D7).
-        message:
-          err instanceof GatewaySettingsWriteError
-            ? err.message
-            : `Failed to save settings: ${errorText(err)}`,
+        message: saveFailureText("Failed to save settings", err),
       });
     }
   }
@@ -3940,7 +3937,7 @@ export class Connection implements Viewer {
     } catch (err) {
       this.send({
         type: "error",
-        message: `Failed to save Jira settings: ${errorText(err)}`,
+        message: saveFailureText("Failed to save Jira settings", err),
       });
     }
   }
@@ -3958,7 +3955,7 @@ export class Connection implements Viewer {
     } catch (err) {
       this.send({
         type: "error",
-        message: `Failed to save/test Jira settings: ${errorText(err)}`,
+        message: saveFailureText("Failed to save/test Jira settings", err),
       });
     }
   }
@@ -3986,7 +3983,7 @@ export class Connection implements Viewer {
     } catch (err) {
       this.send({
         type: "error",
-        message: `Failed to save Confluence settings: ${errorText(err)}`,
+        message: saveFailureText("Failed to save Confluence settings", err),
       });
     }
   }
@@ -4004,7 +4001,10 @@ export class Connection implements Viewer {
     } catch (err) {
       this.send({
         type: "error",
-        message: `Failed to save/test Confluence settings: ${errorText(err)}`,
+        message: saveFailureText(
+          "Failed to save/test Confluence settings",
+          err,
+        ),
       });
     }
   }
@@ -4032,7 +4032,7 @@ export class Connection implements Viewer {
     } catch (err) {
       this.send({
         type: "error",
-        message: `Failed to save Tempo settings: ${errorText(err)}`,
+        message: saveFailureText("Failed to save Tempo settings", err),
       });
     }
   }
@@ -4050,7 +4050,7 @@ export class Connection implements Viewer {
     } catch (err) {
       this.send({
         type: "error",
-        message: `Failed to save/test Tempo settings: ${errorText(err)}`,
+        message: saveFailureText("Failed to save/test Tempo settings", err),
       });
     }
   }
@@ -4078,7 +4078,10 @@ export class Connection implements Viewer {
     } catch (err) {
       this.send({
         type: "error",
-        message: `Failed to save Google Workspace settings: ${errorText(err)}`,
+        message: saveFailureText(
+          "Failed to save Google Workspace settings",
+          err,
+        ),
       });
     }
   }
@@ -4125,7 +4128,7 @@ export class Connection implements Viewer {
     } catch (err) {
       this.send({
         type: "error",
-        message: `Failed to save Slack settings: ${errorText(err)}`,
+        message: saveFailureText("Failed to save Slack settings", err),
       });
     }
   }
@@ -4172,7 +4175,7 @@ export class Connection implements Viewer {
     } catch (err) {
       this.send({
         type: "error",
-        message: `Failed to save web search settings: ${errorText(err)}`,
+        message: saveFailureText("Failed to save web search settings", err),
       });
     }
   }
@@ -4219,7 +4222,7 @@ export class Connection implements Viewer {
     } catch (err) {
       this.send({
         type: "error",
-        message: `Failed to save Context7 settings: ${errorText(err)}`,
+        message: saveFailureText("Failed to save Context7 settings", err),
       });
     }
   }
@@ -4266,7 +4269,7 @@ export class Connection implements Viewer {
     } catch (err) {
       this.send({
         type: "error",
-        message: `Failed to save GitHub settings: ${errorText(err)}`,
+        message: saveFailureText("Failed to save GitHub settings", err),
       });
     }
   }
@@ -4315,7 +4318,7 @@ export class Connection implements Viewer {
     } catch (err) {
       this.send({
         type: "error",
-        message: `Failed to save Forgejo settings: ${errorText(err)}`,
+        message: saveFailureText("Failed to save Forgejo settings", err),
       });
     }
   }

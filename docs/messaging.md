@@ -257,6 +257,8 @@ timeouts are judged the same way, so a timeout whose control has left is a
 toast. A settings request keeps its owner after its lifecycle ends: a late
 refusal still reaches its control or a toast, and no settings refusal (an
 ordinary save's included, which stays a toast) is ever the viewed chat's error.
+Its `settings:` request id keeps that true after the bounded owner record has
+dropped it.
 
 A collection's load failure needs no claim: it is a condition, kept on the
 collection and rendered by the pane whenever the user arrives, on screen or not,
