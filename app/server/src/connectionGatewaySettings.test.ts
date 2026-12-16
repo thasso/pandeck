@@ -296,6 +296,80 @@ describe("PR3 an installed port", () => {
   });
 });
 
+describe("F020 an accepted Replace whose local effect fails", () => {
+  test("is one settle, never a failed save, and its log holds no value", async () => {
+    const { saveSettings } = await import("./settingsService.ts");
+    const { getSettings } = await import("./settings.ts");
+    await saveSettings({
+      permanentAssistant: {
+        ...getSettings().permanentAssistant,
+        modelId: "synthetic-local-model",
+      },
+    });
+    const pa = await import("./permanentAssistant.ts");
+    const rotation = vi
+      .spyOn(pa, "rotatePermanentAssistantSession")
+      .mockRejectedValue(new Error("synthetic rotation failure"));
+    let view: GatewaySettingsView = {
+      capability: "supported",
+      state: "current",
+      namespace: "ns",
+      userId: "u1",
+      connectedUserId: "u1",
+      generation: 1,
+      receivedAt: "2026-12-15T00:00:00.000Z",
+      entries: new Map<string, { revision: number; value: unknown }>([
+        ["@profile", { revision: 1, value: { initialized: true } }],
+        [
+          "permanentAssistant.modelId",
+          { revision: 2, value: "synthetic-gw-model" },
+        ],
+      ]),
+    };
+    const port: GatewaySettingsPort = {
+      view: () => view,
+      subscribe: () => () => {},
+      write: (upserts, options) => {
+        if (options?.mode !== "replace")
+          return Promise.reject(new GatewaySettingsWriteError("refused"));
+        view = {
+          ...view,
+          entries: new Map([
+            ["@profile", { revision: 3, value: { initialized: true } }],
+            ...upserts.map(
+              ({ id, value }, index) =>
+                [id, { revision: 4 + index, value }] as const,
+            ),
+          ]),
+        };
+        return Promise.resolve({ applied: true });
+      },
+    };
+    cleanups.push(installGatewaySettings(port));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { connection, sent } = connect();
+    await connection.handle({
+      type: "replaceGatewaySettings",
+      requestId: "settings:replace",
+    });
+    assert.deepEqual(terminals(sent, "settings:replace"), [
+      { type: "mutationSettled", requestId: "settings:replace" },
+    ]);
+    assert.equal(rotation.mock.calls.length, 1);
+    assert.equal(
+      getSettings().permanentAssistant.modelId,
+      "synthetic-local-model",
+    );
+    const logged = warn.mock.calls.map((call) => call.join(" "));
+    for (const secret of [
+      "synthetic rotation failure",
+      "synthetic-local-model",
+      "synthetic-gw-model",
+    ])
+      assert.ok(!logged.some((line) => line.includes(secret)), secret);
+  });
+});
+
 describe("F013 an ordinary settings save", () => {
   for (const [failure, text] of [
     ["offline", SHARED_SETTING_OFFLINE_TEXT],

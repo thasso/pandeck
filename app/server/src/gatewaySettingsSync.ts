@@ -459,9 +459,9 @@ async function initialize(identity: Identity): Promise<void> {
 
 /**
  * After an override or Replace changed what the box resolves: the effects of
- * what changed since `B`, then the projection. Throws when an effect fails.
+ * what changed since `B`, then the projection. Answers what failed.
  */
-async function settleActiveChange(): Promise<void> {
+async function settleActive(): Promise<string[]> {
   const before = baseline!;
   const after = activePair();
   baseline = after;
@@ -470,6 +470,12 @@ async function settleActiveChange(): Promise<void> {
     await rotates(before, after),
   );
   await announceProjection();
+  return failures;
+}
+
+/** {@link settleActive} for an override: a failed effect fails the action. */
+async function settleActiveChange(): Promise<void> {
+  const failures = await settleActive();
   if (failures.length > 0)
     throw new Error(`Settings saved, but ${failures.join("; ")}`);
 }
@@ -575,8 +581,15 @@ export function replaceGatewaySettings(): Promise<void> {
     log(`replaced the settings profile with ${seed.upserts.length} values`);
     // Otherwise the reconcile its echo queued runs the effects.
     const now = identityNow(owner);
-    if (applied && activeNow() && now && sameIdentity(now, identity))
-      await settleActiveChange();
+    if (applied && activeNow() && now && sameIdentity(now, identity)) {
+      // Accepted is success (F020): a local effect that fails does not undo
+      // the replacement, so it is logged, as a count, and nothing else.
+      const failures = await settleActive();
+      if (failures.length > 0)
+        log(
+          `replaced the settings profile, but ${failures.length} local effects failed`,
+        );
+    }
   });
 }
 

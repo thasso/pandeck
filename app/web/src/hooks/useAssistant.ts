@@ -5649,10 +5649,11 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
     };
   }
   if (action.kind === "optimisticSettings") {
+    // A settings save leaves the chat's failure and its Retry alone (F019),
+    // as its echo does: settings failures never reach `error` (F009).
     return {
       ...state,
       settings: applyOptimisticSettings(state.settings, action.patch),
-      error: null,
     };
   }
   if (action.kind === "replicaItems") {
@@ -6905,11 +6906,13 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       // already behind `pendingSkillToggles`, and retiring that base here would
       // send the next toggle without the change in flight
       // (`skillTogglesAnswered` is what retires it).
+      // Nor is it the chat's (F019): settings failures never reach `error`
+      // (F009), and a `settings` message, whether a save's echo or a gateway
+      // projection change, leaves the chat's failure and its Retry alone.
       return {
         ...state,
         settings: msg.settings,
         settingSources: settingSourcesOf(msg),
-        error: null,
       };
     case "models":
       return {
@@ -9537,12 +9540,31 @@ export function useAssistant({
       return descriptor;
     };
     /**
+     * A settings request's terminal (F018): a copy still waiting for a socket
+     * never goes. A timeout is said where the same save's refusal would be,
+     * its toast, unless the sender shows its own (`announceTimeout` false).
+     */
+    const endSettingsRequest = (
+      outcome: { type: string },
+      requestId: string,
+      announceTimeout: boolean,
+    ) => {
+      socketRef.current?.withdraw(requestId);
+      if (announceTimeout && outcome.type === "timeout")
+        announceArrival(
+          { type: "error", message: SERVER_DID_NOT_ANSWER },
+          stateRef.current,
+          arrivalConnectionRef.current,
+        );
+    };
+    /**
      * An integration section's save (F009): a settings request, so a refusal
      * keeps its toast and never becomes the chat's error. Nothing is
-     * optimistic, so there is nothing to recover and no terminal to show.
-     * Jira, Confluence and Tempo's Save and test save first too, and say
-     * the test's result in their status message; the six sections with a
-     * gateway check answer a client-mode save in their status instead.
+     * optimistic, so there is nothing to recover; its terminal withdraws a
+     * copy never sent and says a timeout (F018). Jira, Confluence and
+     * Tempo's Save and test save first too, and say the test's result in
+     * their status message; the six sections with a gateway check answer a
+     * client-mode save in their status instead.
      */
     const sendSettingsSave = (
       msg: Extract<
@@ -9561,7 +9583,8 @@ export function useAssistant({
         context: { settingsSave: msg.type },
         timeoutMs: MUTATION_SETTLE_TIMEOUT_MS,
         recover: () => {},
-        terminal: () => {},
+        terminal: (outcome, _context, id) =>
+          endSettingsRequest(outcome, id, true),
       });
       ownSettingsRequest(settingsRequestOwnersRef.current, requestId);
       send({ ...msg, requestId });
@@ -9631,7 +9654,11 @@ export function useAssistant({
           if (entry.topic) recover(entry);
         },
         timeoutMs,
-        terminal: () => {},
+        // A settings save (`updateSettings`, a skill toggle): F018.
+        terminal: (outcome, _context, id) => {
+          if (requestIdPrefix === SETTINGS_REQUEST_ID_PREFIX)
+            endSettingsRequest(outcome, id, true);
+        },
       });
     };
     /** Ask where a jump target lives; the answer arrives as a `timelineAnchor`. */
@@ -9731,7 +9758,11 @@ export function useAssistant({
         },
         disconnected: () =>
           replicaTransport.invalidate(domain, context.objectIds),
-        terminal: (outcome) => {
+        terminal: (outcome, _context, id) => {
+          // A settings request (Pause all) is withdrawn like any other
+          // (F018); its timeout is said by its control, below.
+          if (requestIdPrefix === SETTINGS_REQUEST_ID_PREFIX)
+            endSettingsRequest(outcome, id, false);
           if (!key) return;
           if (outcome.type === "unknown") {
             dispatch({

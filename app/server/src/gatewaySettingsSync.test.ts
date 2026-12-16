@@ -1955,6 +1955,66 @@ describe("PR3 AC8 Replace", () => {
     assert.ok((ran[0]![0] as string[]).includes("profile"));
   });
 
+  test("F020: an accepted Replace whose local effect fails still succeeds, runs its effects once, and logs no value", async () => {
+    await saveSettings({
+      permanentAssistant: {
+        ...getSettings().permanentAssistant,
+        modelId: "synthetic-local-model",
+      },
+    });
+    const port = fakePort({
+      "permanentAssistant.modelId": "synthetic-gw-model",
+    });
+    install(port.port);
+    port.modes = "accept";
+    const lines = logLines();
+    const effects = await spyEffects();
+    rotations.mockClear();
+    rotations.mockRejectedValueOnce(
+      new Error("synthetic rotation failure synthetic-secret"),
+    );
+    await replaceGatewaySettings();
+    await queued();
+    assert.equal(port.modeWrites.length, 1);
+    assert.equal(model(), "synthetic-local-model");
+    assert.equal(rotations.mock.calls.length, 1);
+    assert.equal(effectCalls(effects).length, 1);
+    // A later notification of the applied copy runs nothing again.
+    port.set({});
+    await drain();
+    assert.equal(rotations.mock.calls.length, 1);
+    assert.equal(effectCalls(effects).length, 1);
+    assert.ok(
+      lines.includes(
+        "[gateway-settings] replaced the settings profile, but 1 local effects failed",
+      ),
+      lines.join("\n"),
+    );
+    for (const secret of [
+      "synthetic rotation failure",
+      "synthetic-secret",
+      "synthetic-local-model",
+      "synthetic-gw-model",
+    ])
+      assert.ok(!lines.some((line) => line.includes(secret)), secret);
+  });
+
+  test("F020: an override whose local effect fails still answers a failed save", async () => {
+    const port = fakePort({
+      "permanentAssistant.modelId": "synthetic-gw-model",
+    });
+    install(port.port);
+    await setSettingOverrides(["permanentAssistant.modelId"]);
+    port.push({ "permanentAssistant.modelId": "synthetic-gw-model-2" });
+    await drain();
+    assert.equal(model(), "synthetic-gw-model");
+    rotations.mockClear();
+    rotations.mockRejectedValueOnce(new Error("synthetic rotation failure"));
+    await assert.rejects(clearSettingOverrides(["permanentAssistant.modelId"]));
+    assert.equal(rotations.mock.calls.length, 1);
+    assert.equal(model(), "synthetic-gw-model-2");
+  });
+
   test("the model windows go with this box's raw values: a custom map replaces the gateway's, an overridden one stays on the box", async () => {
     await saveSettings({
       models: {

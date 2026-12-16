@@ -11,6 +11,7 @@ import type {
 import { useAssistant } from "./useAssistant.ts";
 import { resetFailureHomes, setFailureHomes } from "../lib/messageArrival.ts";
 import type { GatewayReplaceOutcome } from "../lib/settingSources.ts";
+import { newSessionShell } from "../lib/newSessionShell.ts";
 
 const toasts: string[] = [];
 vi.mock("../lib/toast.ts", async (importOriginal) => ({
@@ -833,10 +834,11 @@ describe("F009 Jira, Confluence and Tempo's Save and test save first", () => {
       await act(async () => latest!.actions[action]({ enabled: true }));
       const requestId = requestIdOf(socket, action);
       await act(async () => vi.advanceTimersByTime(30_000));
-      expect(toasts).toEqual([]);
+      // Its timeout is said, once, where its refusal goes (F018).
+      expect(toasts).toEqual([NO_ANSWER]);
       await receive(socket, { type: "error", message: S8, requestId });
       expectChatUntouched();
-      expect(toasts).toEqual([S8]);
+      expect(toasts).toEqual([NO_ANSWER, S8]);
     },
   );
 
@@ -915,5 +917,214 @@ describe("F010 a settings timeout with no control on screen", () => {
     await act(async () => vi.advanceTimersByTime(30_000));
     expect(toasts).toEqual([C4]);
     expect(outcomes).toEqual([{ type: "failed", message: C4 }]);
+  });
+});
+
+/** Drops the socket, then runs `start` while there is none. */
+async function startWhileDisconnected(
+  socket: EchoSocket,
+  start: () => void,
+): Promise<void> {
+  vi.useFakeTimers();
+  await act(async () => socket.close());
+  await act(async () => start());
+}
+
+/** Opens the replacement socket `afterMs` later (1 s retry). */
+async function reopen(previous: EchoSocket, afterMs = 60_000) {
+  await act(async () => vi.advanceTimersByTime(afterMs));
+  const next = EchoSocket.instances.at(-1)!;
+  expect(next).not.toBe(previous);
+  await act(async () => next.open());
+  await receive(next, readyMessage());
+  return next;
+}
+
+/** Every frame of `type` any socket ever sent. */
+const everSent = (type: ClientMessage["type"]) =>
+  EchoSocket.instances.flatMap((one) => sentOf(one, type));
+
+describe("F018 no settings command goes after its terminal", () => {
+  const SENDERS: [string, ClientMessage["type"], () => void][] = [
+    ...INTEGRATION_SAVES.map(
+      (action) =>
+        [
+          action,
+          action,
+          () =>
+            (latest!.actions[action] as (patch: unknown) => void)({
+              enabled: true,
+            }),
+        ] as [string, ClientMessage["type"], () => void],
+    ),
+    ...SAVE_AND_TEST.map(
+      ([action]) =>
+        [action, action, () => latest!.actions[action]({ enabled: true })] as [
+          string,
+          ClientMessage["type"],
+          () => void,
+        ],
+    ),
+    [
+      "updateSettings",
+      "updateSettings",
+      () =>
+        latest!.actions.updateSettings({
+          profile: { displayName: "Synthetic" },
+        } as Partial<AppSettings>),
+    ],
+    [
+      "setSkillEnabled",
+      "updateSettings",
+      () => latest!.actions.setSkillEnabled("synthetic-skill", true),
+    ],
+    [
+      "setSchedulesPaused",
+      "setSchedulesPaused",
+      () => latest!.actions.setSchedulesPaused(true),
+    ],
+  ];
+
+  it.each(SENDERS)(
+    "%s: never sent before its timeout, never sent after it, and the timeout is said once",
+    async (_name, type, start) => {
+      const socket = await connect();
+      await startWhileDisconnected(socket, start);
+      expect(sentOf(socket, type)).toEqual([]);
+      await act(async () => vi.advanceTimersByTime(30_000));
+      await reopen(socket);
+      await act(async () => vi.advanceTimersByTime(60_000));
+      expect(everSent(type)).toEqual([]);
+      expect(toasts).toEqual([NO_ANSWER]);
+    },
+  );
+
+  it("withdraws only the request that ended: a newer one still waiting goes", async () => {
+    const socket = await connect();
+    await startWhileDisconnected(socket, () =>
+      latest!.actions.updateGoogleSettings({ enabled: true }),
+    );
+    await act(async () => vi.advanceTimersByTime(20_000));
+    await act(async () =>
+      latest!.actions.updateGoogleSettings({ enabled: false }),
+    );
+    await act(async () => vi.advanceTimersByTime(10_000));
+    const next = await reopen(socket, 1_000);
+    expect(
+      sentOf(next, "updateGoogleSettings").map(
+        (message) => (message as { patch: unknown }).patch,
+      ),
+    ).toEqual([{ enabled: false }]);
+    expect(toasts).toEqual([NO_ANSWER]);
+  });
+
+  it("one already sent is not sent again, its timeout is said once, and a late settle adds nothing", async () => {
+    const socket = await connect();
+    vi.useFakeTimers();
+    await act(async () =>
+      latest!.actions.updateGoogleSettings({ enabled: true }),
+    );
+    const requestId = requestIdOf(socket, "updateGoogleSettings");
+    await act(async () => vi.advanceTimersByTime(30_000));
+    expect(toasts).toEqual([NO_ANSWER]);
+    await act(async () => socket.close());
+    const next = await reopen(socket);
+    expect(sentOf(next, "updateGoogleSettings")).toEqual([]);
+    expect(everSent("updateGoogleSettings")).toHaveLength(1);
+    await receive(next, { type: "mutationSettled", requestId });
+    expect(toasts).toEqual([NO_ANSWER]);
+  });
+
+  it("a Pause all timeout stays on its control while it is on screen", async () => {
+    const socket = await connect();
+    claim(PAUSE_CONTROL);
+    await startWhileDisconnected(socket, () =>
+      latest!.actions.setSchedulesPaused(true),
+    );
+    await act(async () => vi.advanceTimersByTime(30_000));
+    expect(latest!.state.scheduleMutations[PAUSE_CONTROL]).toMatchObject({
+      status: "error",
+      error: NO_ANSWER,
+    });
+    await reopen(socket);
+    expect(everSent("setSchedulesPaused")).toEqual([]);
+    expect(toasts).toEqual([]);
+  });
+
+  it("an untimed command still goes on the next socket", async () => {
+    const socket = await connect();
+    await startWhileDisconnected(socket, () =>
+      latest!.actions.testJiraSettings(),
+    );
+    const next = await reopen(socket);
+    expect(sentOf(next, "testJiraSettings")).toHaveLength(1);
+    expect(toasts).toEqual([]);
+  });
+});
+
+describe("F019 a settings message leaves the chat's failure alone", () => {
+  const FAILURE = "Synthetic first-send refusal";
+  /** The failed first send's shell, read from the chat's error. */
+  const shell = () =>
+    newSessionShell({
+      isNewChatRoute: true,
+      firstSendPending: true,
+      autoNamingEnabled: false,
+      agentResponding: false,
+      worktreeNarrationVisible: false,
+      provisionFailed: false,
+      error: latest!.state.error,
+      sendLanded: false,
+    });
+
+  async function failed(socket: EchoSocket): Promise<void> {
+    await receive(socket, { type: "error", message: FAILURE });
+    expect(latest!.state.error).toBe(FAILURE);
+    expect(shell().retryable).toBe(true);
+  }
+
+  it("a projection-only settings message keeps the error and its Retry", async () => {
+    const socket = await connect();
+    await failed(socket);
+    await receive(socket, {
+      type: "settings",
+      settings: latest!.state.settings,
+      sharedSettings: { state: "offline" },
+      settingSources: { "sessionNaming.enabled": "gateway" },
+      gatewayValues: {},
+    } as ServerMessage);
+    expect(latest!.state.settingSources.sharedSettings?.state).toBe("offline");
+    expect(latest!.state.error).toBe(FAILURE);
+    expect(shell()).toMatchObject({
+      retryable: true,
+      narration: { kind: "failed", detail: FAILURE },
+    });
+  });
+
+  it("a real save's echo applies its values and keeps the error and its Retry", async () => {
+    const socket = await connect();
+    await failed(socket);
+    await act(async () =>
+      latest!.actions.updateSettings({
+        profile: { displayName: "Synthetic" },
+      } as Partial<AppSettings>),
+    );
+    const requestId = requestIdOf(socket, "updateSettings");
+    await receive(
+      socket,
+      {
+        type: "settings",
+        settings: {
+          ...latest!.state.settings,
+          profile: { displayName: "Synthetic" },
+        },
+      } as ServerMessage,
+      { type: "mutationSettled", requestId },
+    );
+    expect(latest!.state.settings.profile).toEqual({
+      displayName: "Synthetic",
+    });
+    expect(latest!.state.error).toBe(FAILURE);
+    expect(shell().retryable).toBe(true);
   });
 });
