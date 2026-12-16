@@ -6610,12 +6610,15 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     `client_id` in the body or as an HTTP Basic user name, `no-store`). An
     `authorization_code` grant takes the code once, whatever the outcome, and
     needs the same client id and callback and a verifier whose S256 is the
-    challenge, else `invalid_grant`; it creates the grant (at most 50 live per
-    user and 2000 in all, else `access_denied`). A `refresh_token` grant needs a
-    live refresh token issued to the same client id, else `invalid_grant`; one
-    of the grant's last 16 spent refresh tokens revokes the grant
+    challenge, else `invalid_grant`; it creates the grant (at most 20 live per
+    user and 500 in all, else `access_denied`). A `refresh_token` grant needs a
+    live refresh token issued to the same client id, else `invalid_grant`; a
+    spent refresh token that has not reached its own expiry revokes the grant
     (`mcp grant <id>: refresh token reused; grant revoked`), whoever holds its
-    live one. A `resource` other than the endpoint answers `invalid_target`.
+    live one. A grant keeps every such spent hash until that expiry; one that
+    would need more than 1024 is revoked instead
+    (`mcp grant <id>: too many refreshes; grant revoked`), so no evidence is
+    dropped. A `resource` other than the endpoint answers `invalid_target`.
     Either answers a `pgmat_` access token (one hour, memory only, at most two
     live per grant, so an edge restart makes harnesses refresh) and a new
     `pgmrt_` refresh token, which replaces the old one: a refresh token works
@@ -6624,15 +6627,23 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     `temporarily_unavailable` and changes nothing.
   - **Grants** live in `mcpGrants.json` under the edge's state directory, mode
     0600 through the private atomic writer: id, user, the client id's SHA-256,
-    name, scopes, times, the refresh token's SHA-256 and those of the last 16
-    spent ones; never a token or client id. The store reads the file again when
-    another process replaced it (by inode and mtime), so
-    `gateway-admin --state-dir <edge state> mcp-grants list` and
+    name, scopes, times, the refresh token's SHA-256 and the spent ones' with
+    their expiry; never a token or client id. Every writer, the edge and the
+    admin CLI, holds `mcpGrants.json.lock` across reading the current file,
+    changing it and renaming a uniquely named temp file in, so no writer's older
+    snapshot undoes another's change; a lock left by a crashed writer fails
+    every change closed (503 on the token endpoint) until an operator removes
+    it. Readers reload the file when another writer replaced it (by inode and
+    mtime), so `gateway-admin --state-dir <edge state> mcp-grants list` and
     `mcp-grants revoke --user <id>` (offboarding: the allow rule alone does not
     end grants) reach a running edge at its next use of the file. A grant past
-    its refresh window or 90 days is dropped on the next write. An unreadable
-    file is logged (`mcpGrants.json unreadable; starting without MCP grants`)
-    and starts empty.
+    its refresh window or 90 days is dropped on the next write. A file of
+    another version is logged
+    (`mcpGrants.json: another version; starting without MCP grants`) and read as
+    empty, so its connections sign in again. One that cannot be read or parsed
+    is logged (`mcpGrants.json unreadable; serving no MCP grants`), serves no
+    grants, and every change fails closed rather than write over it, until the
+    operator fixes or removes it.
   - **`/mcp`** (any method). Any `Origin` 403; no or an unknown, expired or
     revoked `Authorization: Bearer` access token 401 with
     `WWW-Authenticate: Bearer resource_metadata="<publicOrigin>/.well-known/oauth-protected-resource/mcp"`.

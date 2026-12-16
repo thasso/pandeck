@@ -293,3 +293,49 @@ test("a list read before a change never replaces the change's answer", async () 
     "slack:read",
   ]);
 });
+
+test("after a failed change the card takes no edit until a fresh list arrives", async () => {
+  const grant = {
+    id: "mg_000000000000000000000004",
+    clientName: "OpenCode",
+    scopes: ["jira:read", "jira:write"],
+    createdAt: 1,
+    lastUsedAt: 2,
+    expiresAt: 3,
+  };
+  const before: GatewayUiMcpConnections = {
+    endpoint: "https://gateway.example.org/mcp",
+    scopes: SCOPES,
+    grants: [grant],
+  };
+  const after: GatewayUiMcpConnections = {
+    ...before,
+    grants: [{ ...grant, scopes: ["jira:read"] }],
+  };
+  const setScopes = vi
+    .fn<(id: string, scopes: string[]) => Promise<GatewayUiMcpConnections>>()
+    .mockResolvedValueOnce(after)
+    .mockRejectedValueOnce(new Error("network"))
+    .mockResolvedValue(after);
+  const card = (data: GatewayUiMcpConnections) => (
+    <GatewayMcpConnections
+      connections={{ status: "ready", data }}
+      setScopes={setScopes}
+      revoke={vi.fn()}
+    />
+  );
+  await render(card(before));
+  await click(byLabel("Jira write (1 tool)"));
+  await click(byLabel("Slack read (1 tool)"));
+  expect(setScopes).toHaveBeenCalledTimes(2);
+  // Locked: an edit now does nothing, the old list still showing.
+  await click(byLabel("Slack read (1 tool)"));
+  expect(setScopes).toHaveBeenCalledTimes(2);
+  // The list read after the failure arrives: edits start from it.
+  await act(async () => root!.render(card({ ...after })));
+  await click(byLabel("Slack read (1 tool)"));
+  expect(setScopes).toHaveBeenLastCalledWith(grant.id, [
+    "jira:read",
+    "slack:read",
+  ]);
+});

@@ -511,6 +511,17 @@ test("sign-in, consent, /mcp with the grant's scopes, refresh, revoke", async ()
     }),
   );
   assert.equal(json(otherTarget).error, "invalid_target");
+  const repeated = await request(port, "/oauth/token", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: `${new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: tokens.refresh_token,
+      client_id: clientId,
+      resource,
+    })}&resource=${encodeURIComponent("https://elsewhere.example/mcp")}`,
+  });
+  assert.equal(json(repeated).error, "invalid_target");
 
   // Refresh: rotates, for the same client only.
   const refresh = (token: string, client = clientId) =>

@@ -166,20 +166,84 @@ test("only hashes reach the file; a restart keeps refresh tokens, not access tok
   assert.deepEqual(next.grant.scopes, ["jira:read"]);
 });
 
-test("a user holds at most 50 grants", () => {
+test("a user holds at most 20 grants", () => {
   const { open } = setup();
   const grants = open();
-  for (let i = 0; i < 50; i++) created(grants.create(input()));
+  for (let i = 0; i < 20; i++) created(grants.create(input()));
   assert.equal(grants.create(input()), "limit_reached");
   created(grants.create(input("u2")));
 });
 
-test("an unreadable file starts empty and says so", () => {
+test("another version starts empty; an unreadable file is never written over", () => {
   const { dir, logs, open } = setup();
   const tokens = created(open().create(input()));
-  // Another version: not this store's document.
-  writeFileSync(join(dir, "mcpGrants.json"), '{"v":2}');
+  writeFileSync(join(dir, "mcpGrants.json"), '{"v":1,"grants":[]}');
   const reopened = open();
   assert.equal(reopened.refresh(tokens.refreshToken, CLIENT), undefined);
+  assert.ok(logs.some((line) => line.includes("another version")));
+  writeFileSync(join(dir, "mcpGrants.json"), "{not json");
+  const broken = open();
   assert.ok(logs.some((line) => line.includes("unreadable")));
+  assert.throws(() => broken.create(input()), /could not read/);
+  assert.equal(readFileSync(join(dir, "mcpGrants.json"), "utf8"), "{not json");
+});
+
+test("a spent token is recognised however many rotations followed it", () => {
+  const { clock, open } = setup();
+  const grants = open();
+  const first = created(grants.create(input()));
+  let current = first;
+  for (let i = 0; i < 40; i++) {
+    clock.advance(60_000);
+    current = grants.refresh(current.refreshToken, CLIENT)!;
+    assert.ok(current);
+  }
+  assert.equal(grants.refresh(first.refreshToken, CLIENT), undefined);
+  assert.equal(grants.refresh(current.refreshToken, CLIENT), undefined);
+  assert.deepEqual(grants.list("u1"), []);
+});
+
+test("a spent token past its own expiry is merely refused", () => {
+  const { clock, open } = setup();
+  const grants = open();
+  const first = created(grants.create(input()));
+  let current = first;
+  for (let i = 0; i < 3; i++) {
+    clock.advance(MCP_REFRESH_TTL_MS / 2);
+    current = grants.refresh(current.refreshToken, CLIENT)!;
+  }
+  // The first token would have expired by now: no evidence of a copy.
+  assert.equal(grants.refresh(first.refreshToken, CLIENT), undefined);
+  assert.ok(grants.refresh(current.refreshToken, CLIENT));
+});
+
+test("each writer changes the latest file: no snapshot undoes another's change", () => {
+  const { open } = setup();
+  const edge = open();
+  const u1 = created(edge.create(input()));
+  const u2 = created(edge.create(input("u2")));
+  const admin = open();
+  // Admin revokes after the edge last read; the edge then writes.
+  assert.equal(admin.revokeUser("u1"), 1);
+  const u2next = edge.refresh(u2.refreshToken, CLIENT)!;
+  assert.ok(u2next);
+  assert.equal(open().list("u1").length, 0);
+  assert.equal(edge.refresh(u1.refreshToken, CLIENT), undefined);
+  // The edge refreshed after the admin last read; the admin then writes.
+  const later = edge.refresh(u2next.refreshToken, CLIENT)!;
+  assert.equal(admin.revokeUser("nobody"), 0);
+  created(admin.create(input("u3")));
+  const check = open();
+  assert.ok(check.refresh(later.refreshToken, CLIENT));
+});
+
+test("a held lock fails every change closed and changes nothing", () => {
+  const { dir, open } = setup();
+  const grants = open();
+  const tokens = created(grants.create(input()));
+  writeFileSync(join(dir, "mcpGrants.json.lock"), "12345\n");
+  assert.throws(() => grants.refresh(tokens.refreshToken, CLIENT), /lock/);
+  assert.throws(() => grants.revoke("u1", tokens.grant.id), /lock/);
+  rmSync(join(dir, "mcpGrants.json.lock"));
+  assert.ok(grants.refresh(tokens.refreshToken, CLIENT));
 });

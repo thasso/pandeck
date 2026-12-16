@@ -319,6 +319,9 @@ export function createMcpOAuth(options: McpOAuthOptions) {
   const resource = `${origin}/mcp`;
   const metadataUrl = `${origin}/.well-known/oauth-protected-resource/mcp`;
   const codes = new Map<string, PendingCode>();
+  /** Every `resource` indicator (RFC 8707, repeatable) names the endpoint. */
+  const knownTargets = (targets: string[]): boolean =>
+    targets.every((target) => target === resource || target === `${resource}/`);
 
   const json = (
     res: ServerResponse,
@@ -488,9 +491,7 @@ export function createMcpOAuth(options: McpOAuthOptions) {
       (state !== undefined && state.length > MAX_STATE_CHARS)
     )
       return fail("invalid_request");
-    const target = params.get("resource");
-    if (target !== null && target !== resource && target !== `${resource}/`)
-      return fail("invalid_target");
+    if (!knownTargets(params.getAll("resource"))) return fail("invalid_target");
     const request = encodeRequest({
       clientId: clientId!,
       client,
@@ -531,8 +532,7 @@ export function createMcpOAuth(options: McpOAuthOptions) {
     const clientId = form.get("client_id") ?? basicClientId(req);
     if (clientId === undefined || clientId === null || !decodeClient(clientId))
       return oauthError(res, 401, "invalid_client");
-    const target = form.get("resource");
-    if (target !== null && target !== resource && target !== `${resource}/`)
+    if (!knownTargets(form.getAll("resource")))
       return oauthError(res, 400, "invalid_target");
     const grantType = form.get("grant_type");
     if (grantType === "authorization_code") {
@@ -616,6 +616,7 @@ export function createMcpOAuth(options: McpOAuthOptions) {
         },
       );
     }
+    res.setHeader("cache-control", "no-store");
     req.socket.setTimeout(MCP_IDLE_MS);
     res.once("close", () => req.socket.setTimeout(idleMs));
     port.serve(req, res, grant);

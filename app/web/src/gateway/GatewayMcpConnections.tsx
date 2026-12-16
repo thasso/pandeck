@@ -67,21 +67,32 @@ export function GatewayMcpConnections({
 
   /**
    * The last change's own answer: what the gateway stored. It wins over any
-   * list, since a list read before the change may arrive after it; a failed
-   * change drops it, and the list read again after the failure shows.
+   * list, since a list read before the change may arrive after it.
    */
   const [answered, setAnswered] = useState<GatewayUiMcpConnections | null>(
     null,
   );
+  /**
+   * After a failed change the outcome is unknown: the card keeps showing the
+   * last confirmed picture but takes no change until a list read after the
+   * failure (the parent reads again) arrives.
+   */
+  const [waiting, setWaiting] = useState<{ prior: unknown } | null>(null);
   const listed =
     connections.status === "idle" || connections.status === "loading"
       ? undefined
       : connections.data;
+  if (waiting && listed && listed !== waiting.prior) {
+    // A list read after the failure: it is the gateway's current picture.
+    setWaiting(null);
+    setAnswered(null);
+  }
   const data = answered ?? listed;
+  const locked = busy || waiting !== null;
   if (data === null) return null;
 
   const change = (grant: GatewayUiMcpGrant, next: Set<string>) => {
-    if (busy) return;
+    if (locked) return;
     setBusy(true);
     setError(null);
     setScopes(grant.id, [...next]).then(
@@ -90,7 +101,7 @@ export function GatewayMcpConnections({
         setBusy(false);
       },
       (err: unknown) => {
-        setAnswered(null);
+        setWaiting({ prior: listed });
         setBusy(false);
         setError(refusalText(err));
       },
@@ -108,7 +119,7 @@ export function GatewayMcpConnections({
         setRevoking(null);
       },
       (err: unknown) => {
-        setAnswered(null);
+        setWaiting({ prior: listed });
         setBusy(false);
         setRevokeError(refusalText(err));
       },
@@ -174,7 +185,7 @@ export function GatewayMcpConnections({
                 <Button
                   variant="outline"
                   size="sm"
-                  disabled={busy}
+                  disabled={locked}
                   onClick={() => {
                     setRevokeError(null);
                     setRevoking(grant);
@@ -188,7 +199,7 @@ export function GatewayMcpConnections({
                 scopes={data.scopes}
                 selected={new Set(grant.scopes)}
                 onChange={(next) => change(grant, next)}
-                disabled={busy}
+                disabled={locked}
                 idPrefix={`mcp-${grant.id}`}
               />
             </div>
