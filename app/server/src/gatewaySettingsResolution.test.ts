@@ -4,6 +4,7 @@
  */
 import assert from "node:assert/strict";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -28,12 +29,20 @@ import { installGatewaySettings } from "./gatewaySettingsSync.ts";
 
 const OVERRIDES_PATH = join(DATA_DIR, "settings", "box-overrides.json");
 const GITHUB_PATH = join(DATA_DIR, "settings", "github.json");
+const FORGEJO_PATH = join(DATA_DIR, "settings", "forgejo.json");
+const TEMPO_PATH = join(DATA_DIR, "settings", "tempo.json");
 const PROFILE = { initialized: true };
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
   while (cleanups.length) cleanups.pop()?.();
-  for (const path of [OVERRIDES_PATH, APP_SETTINGS_PATH, GITHUB_PATH])
+  for (const path of [
+    OVERRIDES_PATH,
+    APP_SETTINGS_PATH,
+    GITHUB_PATH,
+    FORGEJO_PATH,
+    TEMPO_PATH,
+  ])
     rmSync(path, { force: true });
 });
 
@@ -307,5 +316,108 @@ describe("AC6 integration files", () => {
     assert.equal("defaultOwner" in disk, false);
     assert.equal(getSettings().github.enabled, true);
     assert.ok(existsSync(GITHUB_PATH));
+  });
+});
+
+describe("F001: an active write never replaces raw shared fields it could not read", () => {
+  test("a cached Forgejo writer refuses an unreadable file and leaves it alone", async () => {
+    const { getForgejoSettings, updateForgejoSettings } =
+      await import("./forgejoSettings.ts");
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    const local = JSON.stringify({
+      enabled: true,
+      defaultOwner: "local-owner",
+      token: "fixture-forgejo-local",
+    });
+    writeFileSync(FORGEJO_PATH, local);
+    getForgejoSettings(); // fills the module's raw cache
+    install(
+      view({
+        "@profile": PROFILE,
+        "forgejo.enabled": false,
+        "forgejo.defaultOwner": "gateway-owner",
+      }),
+    );
+    chmodSync(FORGEJO_PATH, 0o000);
+    try {
+      assert.throws(
+        () => updateForgejoSettings({ clearToken: true }),
+        /Failed to read Forgejo settings/,
+      );
+    } finally {
+      chmodSync(FORGEJO_PATH, 0o600);
+    }
+    assert.equal(readFileSync(FORGEJO_PATH, "utf8"), local);
+  });
+
+  for (const [name, text] of [
+    ["invalid JSON", '{"enabled": true, "token": '],
+    ["a JSON array", "[]"],
+    ["JSON null", "null"],
+  ] as const)
+    test(`a cached Forgejo writer refuses ${name} on disk and keeps its bytes`, async () => {
+      const { getForgejoSettings, updateForgejoSettings } =
+        await import("./forgejoSettings.ts");
+      mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+      writeFileSync(
+        FORGEJO_PATH,
+        JSON.stringify({ enabled: true, token: "fixture-forgejo-local" }),
+      );
+      getForgejoSettings();
+      install(view({ "@profile": PROFILE, "forgejo.enabled": false }));
+      writeFileSync(FORGEJO_PATH, text);
+      assert.throws(
+        () => updateForgejoSettings({ clearToken: true }),
+        /Failed to read Forgejo settings/,
+      );
+      assert.equal(readFileSync(FORGEJO_PATH, "utf8"), text);
+    });
+
+  test("a box-leaf save refuses an app.json that is not an object and keeps its bytes", async () => {
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    writeFileSync(APP_SETTINGS_PATH, "[]");
+    install(view({ "@profile": PROFILE }));
+    await assert.rejects(
+      saveSettings(
+        settingsPatchForWrites([{ path: "browserTools.headed", value: true }]),
+      ),
+      /Failed to read app settings/,
+    );
+    assert.equal(readFileSync(APP_SETTINGS_PATH, "utf8"), "[]");
+  });
+});
+
+describe("F003: a stale combined tempo.json", () => {
+  const stale = JSON.stringify({
+    tempoToken: "fixture-obsolete",
+    enabled: false,
+    refreshToken: "fixture-obsolete-refresh",
+    authorAccountId: "fixture-obsolete-author",
+  });
+
+  test("while active, the gateway's enabled wins and nothing obsolete revives", async () => {
+    const { getTempoSettings } = await import("./tempoSettings.ts");
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    writeFileSync(TEMPO_PATH, stale);
+    install(view({ "@profile": PROFILE, "tempo.enabled": true }));
+    const tempo = getTempoSettings();
+    assert.equal(tempo.enabled, true);
+    assert.equal(getSettings().tempo.enabled, true);
+    assert.equal(tempo.refreshTokenConfigured, false);
+    assert.equal(tempo.authorAccountId, "");
+    assert.equal(readFileSync(TEMPO_PATH, "utf8"), stale);
+  });
+
+  test("inactive, it is still discarded whole", async () => {
+    const { getTempoSettings } = await import("./tempoSettings.ts");
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    writeFileSync(
+      TEMPO_PATH,
+      stale.replace('"enabled":false', '"enabled":true'),
+    );
+    const tempo = getTempoSettings();
+    assert.equal(tempo.enabled, false);
+    assert.equal(tempo.refreshTokenConfigured, false);
+    assert.equal(tempo.authorAccountId, "");
   });
 });

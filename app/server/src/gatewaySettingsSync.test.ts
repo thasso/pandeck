@@ -401,6 +401,28 @@ describe("AC5/AC7 write routing", () => {
     assert.equal(getSettings().appearance.turnStatsRow, false);
   });
 
+  test("F002: an invalid override is absent for routing as for reads", async () => {
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    const overrides = JSON.stringify({
+      v: 1,
+      overrides: { "appearance.turnStatsRow": "not-a-boolean" },
+    });
+    writeFileSync(OVERRIDES_PATH, overrides);
+    const port = fakePort({ "appearance.turnStatsRow": true });
+    install(port.port);
+    assert.equal(getSettings().appearance.turnStatsRow, true);
+    await saveSettings(
+      settingsPatchForWrites([
+        { path: "appearance.turnStatsRow", value: false },
+      ]),
+    );
+    assert.deepEqual(port.writes, [
+      [{ id: "appearance.turnStatsRow", value: false }],
+    ]);
+    assert.equal(readFileSync(OVERRIDES_PATH, "utf8"), overrides);
+    assert.equal(getSettings().appearance.turnStatsRow, false);
+  });
+
   test("a refused gateway write leaves every local file and B alone", async () => {
     mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
     writeFileSync(

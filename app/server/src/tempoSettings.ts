@@ -17,7 +17,11 @@ import { getJiraReadConfig } from "./jiraSettings.ts";
 import type { JiraConfig as JiraApiConfig } from "./jiraClient.ts";
 import { jiraGet } from "./jiraClient.ts";
 import { errorText } from "./errors.ts";
-import { createIntegrationSettingsFile } from "./gatewaySettingsResolution.ts";
+import {
+  SHARED_INTEGRATION_FIELDS,
+  createIntegrationSettingsFile,
+  settingsResolutionActive,
+} from "./gatewaySettingsResolution.ts";
 import { deadlineSignal } from "./httpRetry.ts";
 import { sameOrigin } from "./urlOrigin.ts";
 import {
@@ -168,6 +172,23 @@ function normalizeFile(
   return normalizeStored(parsed ?? undefined);
 }
 
+/**
+ * {@link normalizeFile} for behaviour reads. While gateway settings resolve,
+ * the shared fields of what it is given are the profile's, overlaid on the
+ * raw file: a stale combined file still loses everything else, so nothing
+ * obsolete revives, but it cannot reset what the gateway holds (F003).
+ */
+function normalizeResolvedFile(
+  parsed: (TempoSettingsFile & Record<string, unknown>) | null | undefined,
+): StoredTempoSettings {
+  if (!isLegacyCombinedFile(parsed) || !settingsResolutionActive())
+    return normalizeFile(parsed);
+  const shared: Record<string, unknown> = {};
+  for (const field of SHARED_INTEGRATION_FIELDS.tempo)
+    if (Object.hasOwn(parsed!, field)) shared[field] = parsed![field];
+  return normalizeStored(shared as TempoSettingsFile);
+}
+
 const privateFile = createIntegrationSettingsFile(
   "tempo",
   TEMPO_SETTINGS_PATH,
@@ -182,7 +203,7 @@ const writePrivate = privateFile.write;
 
 /** Behaviour: `enabled` resolved in gateway client mode. */
 function readPrivate(): StoredTempoSettings {
-  return privateFile.read(normalizeFile);
+  return privateFile.read(normalizeResolvedFile);
 }
 
 /** Writers' read-modify-write: the file as stored. */

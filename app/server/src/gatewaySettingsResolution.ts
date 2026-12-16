@@ -29,8 +29,9 @@ import {
   settingValueError,
   valueAtPath,
 } from "@assistant/shared/settingsRegistry";
-import { readStoredAppSettings } from "./appSettingsFile.ts";
+import { APP_SETTINGS_PATH, readStoredAppSettings } from "./appSettingsFile.ts";
 import { DATA_DIR } from "./config.ts";
+import { fileReadErrorText } from "./errors.ts";
 import { createPrivateJsonFile, readTextIfPresent } from "./privateJsonFile.ts";
 import { JSON_SETTING_VALIDATORS } from "./validateClientMessage.ts";
 
@@ -259,9 +260,18 @@ export function rewriteBoxOverrides(
   epoch++;
 }
 
-/** Whether this box overrides `path` (a valid override of a shared path). */
+/**
+ * Whether this box overrides `path`: a shared path whose override entry is
+ * valid. An invalid entry counts as absent here exactly as it does for
+ * resolution, so a write goes where the value it changes comes from.
+ */
 export function boxOverridesPath(path: string): boolean {
-  return isShared(path) && readOverrides()?.has(path) === true;
+  const overrides = readOverrides();
+  return (
+    isShared(path) &&
+    overrides?.has(path) === true &&
+    validValue(path, overrides.get(path))
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -423,7 +433,8 @@ export function integrationSettingsFiles(): ReadonlyMap<
  * behaviour, with the shared fields resolved while active; writers use
  * `readRaw`. Every `write` while active restores each shared field from the
  * raw file (present: its raw value; absent: removed) on a separate document,
- * so the caller's object keeps its shape.
+ * so the caller's object keeps its shape. A raw file that exists but does
+ * not read as an object fails the write and is left as it is (F001).
  */
 export function createIntegrationSettingsFile(
   section: IntegrationSection,
@@ -470,13 +481,21 @@ export function createIntegrationSettingsFile(
         file.write(value);
         return;
       }
+      // Only an absent file means "no raw shared fields". An unreadable or
+      // non-object file holds values this box cannot establish, and the
+      // gateway is no backup of them: refuse rather than replace its bytes.
       let raw: unknown;
       try {
         raw = readParsed();
-      } catch {
-        // Unreadable: no raw value survives to restore.
-        raw = undefined;
+      } catch (err) {
+        throw new Error(
+          `Failed to read ${label} at ${path}: ${fileReadErrorText(err)}`,
+        );
       }
+      if (raw !== undefined && !isRecord(raw))
+        throw new Error(
+          `Failed to read ${label} at ${path}: the file is not a JSON object`,
+        );
       const disk: Record<string, unknown> = { ...value };
       for (const field of SHARED_INTEGRATION_FIELDS[section]) {
         if (isRecord(raw) && Object.hasOwn(raw, field))
@@ -496,6 +515,11 @@ export function withRawSharedAppLeaves(
   next: Record<string, unknown>,
   raw: Partial<AppSettings>,
 ): Record<string, unknown> {
+  // Shared values of a non-object file cannot be established (F001).
+  if (!isRecord(raw))
+    throw new Error(
+      `Failed to read app settings at ${APP_SETTINGS_PATH}: the file is not a JSON object`,
+    );
   const disk = structuredClone(next);
   for (const path of SHARED_APP_PATHS) {
     const value = valueAtPath(raw, path);
