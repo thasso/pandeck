@@ -51,6 +51,7 @@ const { createCredentialProfile } = await import("./credentialProfiles.ts");
 const accountRouter = await import("./accountRouter.ts");
 const { setLibraryBroadcaster } = await import("./library/libraryPublish.ts");
 const { publishAgentLibrary } = await import("./agents/agentLibraryList.ts");
+const { updateSettings } = await import("./settings.ts");
 const published: Array<{ type: string; library?: string }> = [];
 setLibraryBroadcaster({
   broadcast: (message) => published.push(message as never),
@@ -128,6 +129,9 @@ function makeConnection() {
     acquired.push({ id, opts });
     return {
       sessionId: id,
+      modelSelection: () => ({
+        model: { provider: "claude-sdk", id: opts.modelId },
+      }),
       broadcastState() {},
       contextInfo: () => ({}),
       setTitle() {},
@@ -137,9 +141,13 @@ function makeConnection() {
     ...args: unknown[]
   ) => {
     piAcquired.push(args);
+    const model = args[1] as { provider: string; id: string } | undefined;
     return {
       sessionId: "pi-agent-session",
       sessionMode: "build",
+      modelSelection: () => ({
+        ...(model ? { model: { provider: model.provider, id: model.id } } : {}),
+      }),
       broadcastState() {},
       contextInfo: () => ({}),
       rename() {},
@@ -685,3 +693,69 @@ test("an agent first send to an id that already holds a Claude session is refuse
     /already exists, and an agent only ever starts a new session/,
   );
 });
+
+test.each(["claude-sdk", "pi"] as const)(
+  "%s first send starts from the model's default window in settings; a pick wins, and a null pick is the provider default",
+  async (harness) => {
+    const provider = harness === "pi" ? "openai-codex" : "claude-sdk";
+    const modelId = harness === "pi" ? "gpt-5" : "opus";
+    updateSettings({
+      models: {
+        hidden: [],
+        order: [],
+        compactionWindows: { [`${provider}:${modelId}`]: 150_000 },
+      },
+    });
+    const liveSpy = vi.spyOn(hub, "getLiveById").mockImplementation(
+      (sessionId: string) =>
+        ({
+          live: true,
+          sessionId,
+          broadcastState() {},
+          compactionWindowStatus: () => ({
+            contextWindow: 200_000,
+            underlyingReserve: 16_384,
+            live: { applied: "pending" },
+          }),
+          applyCompactionWindow: async () => ({}),
+        }) as never,
+    );
+    try {
+      const { conn } = makeConnection();
+      const send = async (id: string, extra: Record<string, unknown> = {}) => {
+        await conn.handleFirstSend({
+          harness,
+          id,
+          agentType: "assistant",
+          text: "Start",
+          modelProvider: provider,
+          modelId,
+          thinkingLevel: "low",
+          credentialProfileId: harness === "pi" ? "default" : claudeProfile.id,
+          ...extra,
+        });
+        return sessionStore.get(harness === "pi" ? "pi-agent-session" : id);
+      };
+
+      const plain = await send(`model-default-${harness}`);
+      assert.equal(plain?.compactionWindow, 150_000);
+      assert.equal(plain?.compactionWindowNote, undefined);
+
+      const picked = await send(`picked-${harness}`, {
+        compactionWindow: 120_000,
+      });
+      assert.equal(picked?.compactionWindow, 120_000);
+
+      const cleared = await send(`cleared-${harness}`, {
+        compactionWindow: null,
+      });
+      assert.equal(cleared?.compactionWindow, undefined);
+      assert.equal(prompts.length, 3);
+    } finally {
+      liveSpy.mockRestore();
+      updateSettings({
+        models: { hidden: [], order: [], compactionWindows: {} },
+      });
+    }
+  },
+);

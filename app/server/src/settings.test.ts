@@ -154,3 +154,25 @@ test("normalizeAppearanceSettings coerces non-boolean and fills missing fields w
     "missing field filled with default",
   );
 });
+
+test("model compaction windows default empty and survive a patch naming only the order", () => {
+  const original = getSettings().models;
+  try {
+    assert.deepEqual(getSettings().models.compactionWindows, {});
+    updateSettings({
+      models: {
+        ...original,
+        compactionWindows: { "claude-sdk:opus": 400_000 },
+      },
+    });
+    const updated = updateSettings({
+      models: { order: ["claude-sdk:opus"], hidden: [] } as never,
+    });
+    assert.deepEqual(updated.models.order, ["claude-sdk:opus"]);
+    assert.deepEqual(updated.models.compactionWindows, {
+      "claude-sdk:opus": 400_000,
+    });
+  } finally {
+    updateSettings({ models: original });
+  }
+});

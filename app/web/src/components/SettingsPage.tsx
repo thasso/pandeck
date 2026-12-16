@@ -53,6 +53,7 @@ import {
   type TempoSettingsPatch,
   applySpeechVocabulary,
   modelKey,
+  modelCompactionWindowRange,
   CLAUDE_SDK_PROVIDER,
   type CredentialProfileProvider,
   type CredentialProfileSummary,
@@ -122,6 +123,7 @@ import {
   settingBounds,
 } from "@assistant/shared/settingsRegistry";
 import { RegistrySettingFields } from "./RegistrySettingFields.tsx";
+import { CompactionWindowEditor } from "./CompactionWindowSection.tsx";
 import { VoiceSettings } from "./VoiceSettings.tsx";
 import {
   clearUnfinishedProfileLogin,
@@ -4873,8 +4875,23 @@ export function ModelsSection({
   // models the registry adds later appear at the end until arranged.
   const save = (visibleList: ModelOption[], hiddenKeys: string[]) =>
     onUpdate({
-      models: { order: visibleList.map(modelKey), hidden: hiddenKeys },
+      models: {
+        ...settings.models,
+        order: visibleList.map(modelKey),
+        hidden: hiddenKeys,
+      },
     });
+
+  // A model's default compaction window, copied into each NEW session on it.
+  const saveWindow = (key: string, tokens: number | null) => {
+    const { [key]: _previous, ...rest } = settings.models.compactionWindows;
+    onUpdate({
+      models: {
+        ...settings.models,
+        compactionWindows: tokens === null ? rest : { ...rest, [key]: tokens },
+      },
+    });
+  };
 
   // A reorder has no visible confirmation beyond the rows moving, which a
   // screen reader never sees: this says where the model landed.
@@ -4935,6 +4952,12 @@ export function ModelsSection({
         the provider lists it. Account-specific availability follows the
         credential profile selected for a new session.
       </p>
+      <p className="mt-2 text-sm text-muted-foreground">
+        A model's compaction window is the context size at which its sessions
+        compact. New sessions on the model start with the value set here;
+        existing sessions keep theirs, and each session can change its own in
+        the inspector.
+      </p>
 
       {models.length === 0 && (
         <EmptyBox className="mt-6">
@@ -4984,6 +5007,11 @@ export function ModelsSection({
                       {m.provider}
                     </div>
                   </div>
+                  <ModelWindowControl
+                    model={m}
+                    tokens={settings.models.compactionWindows[key]}
+                    onSave={(tokens) => saveWindow(key, tokens)}
+                  />
                   <IconButton
                     label="Hide model"
                     onClick={() => hide(key)}
@@ -5026,6 +5054,33 @@ export function ModelsSection({
           </ul>
         </div>
       )}
+    </div>
+  );
+}
+
+/**
+ * A Settings model row's default compaction window: the shared editor over
+ * the model's range, or nothing when the model has none to pick within.
+ */
+function ModelWindowControl({
+  model,
+  tokens,
+  onSave,
+}: {
+  model: ModelOption;
+  tokens: number | undefined;
+  onSave: (tokens: number | null) => void;
+}) {
+  const available = modelCompactionWindowRange(model);
+  if (!("range" in available)) return null;
+  return (
+    <div className="w-36 shrink-0">
+      <CompactionWindowEditor
+        range={available.range}
+        tokens={tokens}
+        onSave={onSave}
+        subject={`Default compaction window for ${model.name}`}
+      />
     </div>
   );
 }

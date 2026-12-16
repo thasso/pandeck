@@ -108,14 +108,16 @@ export interface DraftRuntime {
   thinkingLevel?: ThinkingLevel | undefined;
   mode?: SessionMode | undefined;
   agent?: string | undefined;
+  /** The compaction window picked for it (`null`: provider default); none when unpicked. */
+  compactionWindow?: number | null | undefined;
 }
 
 /**
  * A failed first send re-issued, from the composer or a Retry button. Its
  * consumed context (the Task, the worktree, the project to provision in) and
  * request identity are the held send's; what RUNS it is what the pickers show
- * now — engine, persona, account and its enterprise requirement, model, effort
- * and agent — so a pick made after the failure is the one sent, and a dropped
+ * now — engine, persona, account and its enterprise requirement, model, effort,
+ * agent and compaction window — so a pick made after the failure is the one sent, and a dropped
  * agent stays dropped. A pick
  * that restaged the draft gave it a new id, which the send takes too, so it
  * lands on the session the page shows.
@@ -134,10 +136,16 @@ export function reissuedFirstSend(
     thinkingLevel: _thinking,
     mode: _mode,
     agent: _agent,
+    compactionWindow: _window,
     ...context
   } = held;
   return {
     ...context,
+    // The window the inspector shows now: a pick edited since the failure,
+    // or none when the model changed and its default applies.
+    ...(draft.compactionWindow !== undefined
+      ? { compactionWindow: draft.compactionWindow }
+      : {}),
     id: draft.id ?? held.id,
     harness: draft.harness,
     agentType: draft.agentType,
@@ -157,6 +165,34 @@ export function reissuedFirstSend(
       ? { attachments: content.attachments }
       : {}),
   };
+}
+
+/**
+ * Whether the new-session page offers a compaction-window pick: only for a
+ * draft that has not started and whose first send can carry one. A
+ * worktree-comment review creates its session through a handoff that takes no
+ * window, both while staged and while a sent one is held for retry (a held
+ * send without `input` is such a handoff).
+ */
+export function offersNewSessionWindow(draft: {
+  started: boolean;
+  staged: boolean;
+  reviewStaged: boolean;
+  held: { input: unknown } | null;
+}): boolean {
+  if (draft.started || !draft.staged || draft.reviewStaged) return false;
+  return !(draft.held && draft.held.input === null);
+}
+
+/** The compaction window the definition `name` starts its sessions with. */
+export function agentWindowDefault(
+  list: EntryLibraryList | undefined,
+  name: string,
+): number | undefined {
+  const runtime = agentRuntimeOf(list, name);
+  return runtime && runtime.problem === undefined
+    ? runtime.compactionWindow
+    : undefined;
 }
 
 /** A draft without its agent definition: the same runtime, a plain session. */

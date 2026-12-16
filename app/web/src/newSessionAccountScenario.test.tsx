@@ -1479,3 +1479,81 @@ describe("new-session account choice", () => {
     expect("requiresEnterprise" in refines[0]!).toBe(false);
   });
 });
+
+describe("the new-session compaction window", () => {
+  const trigger = () =>
+    container!.querySelector<HTMLElement>(
+      'button[aria-label^="Compaction window:"]',
+    );
+  /** Opens the editor and presses one of its buttons, by its words. */
+  async function pickWindow(button: "Apply" | "Provider default") {
+    await click(trigger());
+    const target = [...document.querySelectorAll<HTMLElement>("button")]
+      .filter((node) => node.textContent === button)
+      .at(-1);
+    await click(target);
+  }
+  function harnessSends(socket: ScenarioSocket) {
+    return socket.sent.filter(
+      (message): message is Extract<ClientMessage, { type: "harnessSend" }> =>
+        message.type === "harnessSend",
+    );
+  }
+
+  it("a retry sends the window the inspector shows now, edited after the failure", async () => {
+    const socket = await openNewSession([PERSONAL]);
+    await pickWindow("Apply");
+    await sendPrompt("hello");
+    const first = firstSend(socket)!;
+    // Sonnet's 200K window: the editor opens at the top of its range.
+    expect(first.compactionWindow).toBe(200_000);
+
+    await act(async () =>
+      socket.receive({
+        type: "error",
+        message: "engine did not start",
+        failedPromptClientRequestId: first.clientRequestId!,
+      } as ServerMessage),
+    );
+    await settle(2);
+    // The pick outlived the failed send, and is edited before the retry.
+    expect(trigger()?.getAttribute("aria-label")).toContain("200k tokens");
+    await pickWindow("Provider default");
+    const retry = [
+      ...container!.querySelectorAll<HTMLElement>("[role=alert] button"),
+    ].find((node) => node.textContent === "Retry send");
+    await click(retry);
+
+    const sends = harnessSends(socket);
+    expect(sends).toHaveLength(2);
+    expect(sends[1]!.compactionWindow).toBeNull();
+    expect(sends[1]!.clientRequestId).toBe(first.clientRequestId);
+  });
+
+  it("a draft left behind takes its pick with it: the next starts from the model's default", async () => {
+    const socket = await openNewSession([PERSONAL], undefined, {
+      settings: {
+        models: {
+          hidden: [],
+          order: [],
+          compactionWindows: { "claude-sdk:sonnet": 150_000 },
+        },
+      },
+    });
+    expect(trigger()?.getAttribute("aria-label")).toContain("150k tokens");
+    await pickWindow("Provider default");
+    expect(trigger()?.getAttribute("aria-label")).toContain("Provider default");
+
+    // Leave the page and come back: the pick went with the draft.
+    for (const path of ["/settings/appearance", "/sessions/create"]) {
+      await act(async () => {
+        window.history.pushState(null, "", path);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      });
+      await settle();
+    }
+    expect(trigger()?.getAttribute("aria-label")).toContain("150k tokens");
+    await sendPrompt("hello");
+    expect("compactionWindow" in firstSend(socket)!).toBe(false);
+  });
+});

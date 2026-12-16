@@ -253,7 +253,11 @@ function modelsSection(refreshing: boolean): string {
   return renderToStaticMarkup(
     <ModelsSection
       models={[]}
-      settings={{ models: { hidden: [], order: [] } } as unknown as AppSettings}
+      settings={
+        {
+          models: { hidden: [], order: [], compactionWindows: {} },
+        } as unknown as AppSettings
+      }
       onUpdate={() => {}}
       onRefresh={() => {}}
       refreshing={refreshing}
@@ -300,7 +304,9 @@ const models: ModelOption[] = ["a", "b", "c"].map((id) => ({
 }));
 
 const settingsWith = (order: string[]): AppSettings =>
-  ({ models: { order, hidden: [] } }) as unknown as AppSettings;
+  ({
+    models: { order, hidden: [], compactionWindows: {} },
+  }) as unknown as AppSettings;
 
 const ROW_PITCH = 30;
 
@@ -377,7 +383,11 @@ describe("model order settings", () => {
 
     expect(onUpdate).toHaveBeenCalledTimes(1);
     expect(onUpdate.mock.calls[0]![0]).toEqual({
-      models: { order: ["p:b", "p:c", "p:a"], hidden: [] },
+      models: {
+        order: ["p:b", "p:c", "p:a"],
+        hidden: [],
+        compactionWindows: {},
+      },
     });
   });
 
@@ -425,7 +435,11 @@ describe("model order settings", () => {
       );
     });
     expect(onUpdate.mock.calls[0]![0]).toEqual({
-      models: { order: ["p:b", "p:a", "p:c"], hidden: [] },
+      models: {
+        order: ["p:b", "p:a", "p:c"],
+        hidden: [],
+        compactionWindows: {},
+      },
     });
     expect(view.container.querySelector("[aria-live]")!.textContent).toBe(
       "Model A moved to position 2 of 3",
@@ -1095,5 +1109,65 @@ describe("voice settings", () => {
     expect(container.textContent).toContain(
       "Not available on this server: No streaming model.",
     );
+  });
+});
+
+describe("model compaction window defaults", () => {
+  it("each row sets its model's default, keeps the others, and clears one", () => {
+    const onUpdate = vi.fn();
+    const { render: draw } = mount();
+    // pi models: the range ends at the window less pi's default reserve.
+    const windowed = models.map((model) => ({
+      ...model,
+      contextWindow: 200_000,
+    }));
+    const settings = {
+      models: {
+        order: models.map(modelKey),
+        hidden: [],
+        compactionWindows: { "p:b": 500 },
+      },
+    } as unknown as AppSettings;
+    draw(
+      <ModelsSection
+        models={windowed}
+        settings={settings}
+        onUpdate={onUpdate}
+        onRefresh={() => {}}
+        refreshing={false}
+      />,
+    );
+    const trigger = (name: string) =>
+      document.querySelector<HTMLButtonElement>(
+        `button[aria-label^="Default compaction window for ${name}:"]`,
+      )!;
+    expect(trigger("Model A").getAttribute("aria-label")).toContain(
+      "Provider default",
+    );
+    expect(trigger("Model B").getAttribute("aria-label")).toContain(
+      "500 tokens",
+    );
+
+    act(() => trigger("Model A").click());
+    const apply = [...document.querySelectorAll("button")].find(
+      (button) => button.textContent === "Apply",
+    )!;
+    act(() => apply.click());
+    // The slider opens at the range's end.
+    expect(onUpdate.mock.calls[0]![0].models.compactionWindows).toEqual({
+      "p:a": 200_000 - 16_384,
+      "p:b": 500,
+    });
+    expect(onUpdate.mock.calls[0]![0].models.order).toEqual(
+      models.map(modelKey),
+    );
+
+    act(() => trigger("Model B").click());
+    // The popover's button, not Model A's trigger showing the same words.
+    const clear = [...document.querySelectorAll("button")].findLast(
+      (button) => button.textContent === "Provider default",
+    )!;
+    act(() => clear.click());
+    expect(onUpdate.mock.calls[1]![0].models.compactionWindows).toEqual({});
   });
 });

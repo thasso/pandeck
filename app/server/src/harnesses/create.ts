@@ -6,7 +6,7 @@
  * whatever they do with the session once it exists.
  */
 import { randomUUID } from "node:crypto";
-import { isSessionPeerTurnCap } from "@assistant/shared";
+import { isSessionPeerTurnCap, modelKey } from "@assistant/shared";
 import type {
   AgentType,
   Harness,
@@ -31,6 +31,7 @@ import {
   type SessionPromptEvidence,
 } from "../promptConditions.ts";
 import { sessionSkillPreset, sessionSkills } from "../sessionSkills.ts";
+import { getSettings } from "../settings.ts";
 import {
   checkWorktreeCheckout,
   checkoutCwd,
@@ -200,7 +201,7 @@ export async function createSession(spec: NewSession): Promise<LiveSession> {
     // The worktree this creation links (or, for a reused id, its current
     // edge) is checked last; the ownership window runs in the continuation
     // that compared it, so the store reads exactly that check.
-    const { session, skillsFrozen } = await withCheckedCheckout(
+    const { session, skillsFrozen, created } = await withCheckedCheckout(
       id,
       spec.worktree?.id,
       (checkout) => {
@@ -274,10 +275,11 @@ export async function createSession(spec: NewSession): Promise<LiveSession> {
         });
         // Before the first prompt: `setTitle` also marks auto-naming done.
         if (spec.title !== undefined) session.setTitle(spec.title);
-        return { session, skillsFrozen };
+        return { session, skillsFrozen, created: !alreadyExists };
       },
     );
     await skillsFrozen;
+    if (created) await applyModelDefaultWindow(session);
     return session;
   }
 
@@ -331,7 +333,40 @@ export async function createSession(spec: NewSession): Promise<LiveSession> {
   linkWorktree(live.sessionId, spec.worktree?.id);
   // A stored title keeps the first prompt from auto-naming it.
   if (spec.title !== undefined) await live.rename(spec.title);
+  await applyModelDefaultWindow(live);
   return live;
+}
+
+/**
+ * A new session starts with its model's compaction window from settings
+ * (`docs/compaction-window.md` "Model defaults"), copied now so a later
+ * settings change leaves it alone. A caller with its own value (a picked one,
+ * an agent definition's, a spawn row's) sets it afterwards and so wins; a
+ * fork never comes through here. Best-effort: a failure is logged and never
+ * fails the creation.
+ */
+async function applyModelDefaultWindow(live: LiveSession): Promise<void> {
+  const defaults = getSettings().models.compactionWindows;
+  if (Object.keys(defaults).length === 0) return;
+  const model = live.modelSelection().model;
+  if (!model) return;
+  const tokens = defaults[modelKey(model)];
+  if (tokens === undefined) return;
+  const { setSessionCompactionWindow } =
+    await import("../sessionCompactionWindow.ts");
+  let failure: string | undefined;
+  try {
+    const result = await setSessionCompactionWindow(live.sessionId, tokens, {
+      spawn: "model",
+    });
+    if (!result.ok) failure = result.message;
+  } catch (error) {
+    failure = error instanceof Error ? error.message : String(error);
+  }
+  if (failure !== undefined)
+    console.warn(
+      `[compaction-window] ${live.sessionId}: its model default failed: ${failure}`,
+    );
 }
 
 /** The claim a scheduled creation commits, with the row it already knows. */

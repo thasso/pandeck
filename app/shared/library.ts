@@ -58,6 +58,8 @@ export type AgentRuntimeSummary =
       /** The concrete version a definition pins, when it names one. */
       pinnedModel?: string;
       thinkingLevel: ThinkingLevel;
+      /** The definition's compaction window default, as written. */
+      compactionWindow?: number;
       models: AgentListedModelSummary[];
       problem?: never;
     }

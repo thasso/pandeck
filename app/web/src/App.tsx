@@ -391,9 +391,12 @@ import { Button } from "@/components/ui/button";
 import { useDialogs } from "./components/common/dialogs.tsx";
 import { IconButton } from "./components/common/IconButton.tsx";
 import { SessionQuickSelect } from "./components/SessionQuickSelect.tsx";
+import { NewSessionCompactionWindowSection } from "./components/CompactionWindowSection.tsx";
 import {
   agentAcrossPersonaSwitch,
   agentDraft,
+  agentWindowDefault,
+  offersNewSessionWindow,
   type DraftRuntime,
   leftNewSessionPage,
   reissuedFirstSend,
@@ -1237,9 +1240,19 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
    * left, and re-issuing it would carry that draft's Task, worktree and
    * project into the new one.
    */
+  /**
+   * The compaction window picked on the new-session page: the DRAFT's, held
+   * through a failed first send so a retry sends what the inspector shows,
+   * and spent with the draft (a fresh draft, leaving the page). It holds for
+   * the model it was picked on: another model starts from its own default.
+   */
+  const [newSessionWindowPick, setNewSessionWindowPick] = useState<
+    { key: string; tokens: number | null } | undefined
+  >();
   const beginFreshDraft = useCallback(() => {
     projectDefaultRef.current = null;
     setStagedSend(null);
+    setNewSessionWindowPick(undefined);
   }, []);
   /** Structured review threads staged for the new-session composer; the first send performs the handoff. */
   const [pendingWorktreeReview, setPendingWorktreeReview] =
@@ -2132,6 +2145,11 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
             id: stagedStart.modelId,
           } as ModelOption))
         : defaultNewSessionModel;
+  const stagedModelKey = optimisticModel ? modelKey(optimisticModel) : null;
+  const newSessionWindow =
+    newSessionWindowPick?.key === stagedModelKey
+      ? newSessionWindowPick.tokens
+      : undefined;
   const optimisticSession: SessionState | null =
     stagedStart &&
     state.session?.sessionId !== stagedStart.id &&
@@ -2362,8 +2380,10 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     // id), but a Plan restored on a later landing puts the next session under a
     // tool policy nobody chose for it.
     if (route.name !== "new" && route.name !== "sessions") {
-      // A picked agent definition goes the same way.
+      // A picked agent definition goes the same way, and so does a picked
+      // compaction window.
       setPendingStart(leftNewSessionPage);
+      setNewSessionWindowPick(undefined);
     } else if (route.name === "sessions") {
       // The Sessions list shows the draft without the agents list (subscribing
       // there would resolve every definition on each visit), so a picked
@@ -4215,6 +4235,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       }
       resetStagedAccount();
       setPendingStart(null);
+      setNewSessionWindowPick(undefined);
       // Retire a failed first send even when the new draft keeps the same route.
       if (stagedSend) startNewChat();
       else navigate(SESSIONS_CREATE_PATH);
@@ -5130,6 +5151,9 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     ...(credentialProfileId !== null ? { credentialProfileId } : {}),
     requiresEnterprise,
     agent: (pendingStart ?? stagedStart)?.agent,
+    ...(newSessionWindow !== undefined
+      ? { compactionWindow: newSessionWindow }
+      : {}),
   };
   const draftRuntimeRef = useRef(draftRuntime);
   draftRuntimeRef.current = draftRuntime;
@@ -5607,6 +5631,9 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                 : {}),
               ...(fileContext !== undefined ? { fileContext } : {}),
               ...(staged?.agent !== undefined ? { agent: staged.agent } : {}),
+              ...(newSessionWindow !== undefined
+                ? { compactionWindow: newSessionWindow }
+                : {}),
             };
       const clientRequestId = actions.harnessSend(input);
       // Hold the send verbatim for the whole bootstrap: it is what the shell
@@ -7556,6 +7583,42 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           toolExposure={displaySession?.toolExposure}
           agent={displaySession?.agent}
           schedulesSection={sessionSchedulesSection}
+          newSessionCompactionWindow={
+            stagedStart &&
+            optimisticModel &&
+            offersNewSessionWindow({
+              started: runtimeHasStarted,
+              staged: true,
+              reviewStaged: pendingWorktreeReview !== null,
+              held: stagedSend,
+            }) ? (
+              <NewSessionCompactionWindowSection
+                draftId={stagedStart.id}
+                model={optimisticModel}
+                agentDefault={
+                  stagedStart.agent !== undefined
+                    ? agentWindowDefault(
+                        dataOf(state.agentLibrary),
+                        stagedStart.agent,
+                      )
+                    : undefined
+                }
+                modelDefault={
+                  state.settings.models.compactionWindows[
+                    modelKey(optimisticModel)
+                  ]
+                }
+                picked={newSessionWindow}
+                onPick={(tokens) =>
+                  setNewSessionWindowPick(
+                    tokens === undefined
+                      ? undefined
+                      : { key: modelKey(optimisticModel), tokens },
+                  )
+                }
+              />
+            ) : undefined
+          }
           harness={displaySession?.harness}
           compactionWindow={displaySession?.compactionWindow}
           compactionWindowEdit={

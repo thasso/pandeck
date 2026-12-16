@@ -391,6 +391,17 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "shared",
   ),
   setting(
+    "models.compactionWindows",
+    "models",
+    "Compaction window new sessions start with, per model",
+    {
+      kind: "json",
+      shape:
+        'object of model key ("provider:modelId") to tokens; an unlisted model uses the provider default',
+    },
+    "shared",
+  ),
+  setting(
     "accountRouting.fiveHourUsedThreshold",
     "models",
     "Automatic account 5-hour usage threshold",

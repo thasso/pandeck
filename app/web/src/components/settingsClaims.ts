@@ -23,6 +23,7 @@ export const RENDERED_SETTING_PATHS: readonly string[] = [
   // models
   "models.hidden",
   "models.order",
+  "models.compactionWindows",
   "accountRouting.fiveHourUsedThreshold",
   "accountRouting.weeklyUsedThreshold",
   // claude-sdk

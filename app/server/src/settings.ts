@@ -95,7 +95,21 @@ import {
   profileSettingsProjection,
 } from "./userProfile.ts";
 
-const DEFAULT_MODEL_SETTINGS: ModelSettings = { hidden: [], order: [] };
+const DEFAULT_MODEL_SETTINGS: ModelSettings = {
+  hidden: [],
+  order: [],
+  compactionWindows: {},
+};
+
+/**
+ * The model section with its defaults filled in. Each part is replaced whole,
+ * so a patch naming only `order` and `hidden` keeps the stored windows.
+ */
+function mergedModelSettings(
+  ...layers: (Partial<ModelSettings> | undefined)[]
+): ModelSettings {
+  return Object.assign({}, DEFAULT_MODEL_SETTINGS, ...layers) as ModelSettings;
+}
 
 function normalizeAccountRoutingSettings(
   value: Partial<AppSettings["accountRouting"]> | undefined,
@@ -678,7 +692,7 @@ export function appSectionsFromStored(
   paused: boolean,
 ): AppSections {
   return {
-    models: { ...DEFAULT_MODEL_SETTINGS, ...(stored.models ?? {}) },
+    models: mergedModelSettings(stored.models),
     accountRouting: normalizeAccountRoutingSettings(stored.accountRouting),
     sessionSwitching: normalizeSessionSwitchingSettings(
       stored.sessionSwitching,
@@ -839,7 +853,9 @@ export function settingsAfterPatch(
   // integration sections have dedicated update functions and private storage.
   const persisted = {
     ...stored,
-    ...(patch.models ? { models: patch.models } : {}),
+    ...(patch.models
+      ? { models: mergedModelSettings(stored.models, patch.models) }
+      : {}),
     ...(patch.accountRouting
       ? {
           accountRouting: normalizeAccountRoutingSettings(patch.accountRouting),

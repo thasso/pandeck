@@ -712,6 +712,7 @@ describe("the settings message checks come from the registry", () => {
     const shapes: Record<string, unknown> = {
       "models.hidden": ["anthropic:claude"],
       "models.order": ["anthropic:claude"],
+      "models.compactionWindows": { "claude-sdk:opus": 400_000 },
       "speechToText.vocabulary": [{ from: "colour", to: "color" }],
       skills: { notes: "on" },
       peerSpawnRuntimes: [{ id: "runtime", modelId: "model" }],
@@ -775,6 +776,14 @@ describe("the settings message checks come from the registry", () => {
       [
         { models: { hidden: [1] } },
         "patch.models.hidden must be a string array",
+      ],
+      [
+        { models: { compactionWindows: { "claude-sdk:opus": 0 } } },
+        "patch.models.compactionWindows.claude-sdk:opus must be a positive whole number of tokens",
+      ],
+      [
+        { models: { compactionWindows: { opus: 400_000 } } },
+        'patch.models.compactionWindows.opus must be a model key ("provider:modelId")',
       ],
       // Bounds and vocabularies stay with the normalizers, which clamp.
       [{ backgroundWork: { ownerSessionCap: 10_000 } }, null],

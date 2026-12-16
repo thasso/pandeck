@@ -44,6 +44,9 @@ async function agentRuntimes(
               ? { pinnedModel: row.runtime.agent.pinnedModel }
               : {}),
             thinkingLevel: row.runtime.thinkingLevel,
+            ...(row.runtime.compactionWindow !== undefined
+              ? { compactionWindow: row.runtime.compactionWindow }
+              : {}),
             models: row.runtime.listed.map(listedSummary),
           };
   }

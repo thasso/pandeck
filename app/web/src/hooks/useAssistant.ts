@@ -244,7 +244,7 @@ import {
 
 const defaultSettings: AppSettings = {
   projectsRoot: "~/projects",
-  models: { hidden: [], order: [] },
+  models: { hidden: [], order: [], compactionWindows: {} },
   peerSpawnRuntimes: [],
   sessionPeerPromptMaxHops: DEFAULT_SESSION_PEER_PROMPT_MAX_HOPS,
   sessionPeerPromptReminderLimit: DEFAULT_SESSION_PEER_PROMPT_REMINDER_LIMIT,
@@ -1633,6 +1633,12 @@ function parseAppShellCache(parsed: unknown): AppShellCache | null {
     settings: {
       ...defaultSettings,
       ...(parsed.settings as Partial<AppSettings>),
+      // One level deeper for the model section: a cache saved before a part
+      // of it existed (`compactionWindows`) still yields every part.
+      models: {
+        ...defaultSettings.models,
+        ...(isObject(parsed.settings.models) ? parsed.settings.models : {}),
+      },
     },
     slashCommands: parsed.slashCommands as SlashCommandInfo[],
     taskList: isCacheableTaskList(
@@ -7685,6 +7691,8 @@ export interface HarnessSendInput {
   fileContext?: string;
   /** Start the session as this agent definition; the server resolves it again. */
   agent?: string;
+  /** The compaction window picked on the new-session page (`null`: provider default). */
+  compactionWindow?: number | null;
   /**
    * Reuse a previous send's id when re-issuing it (a first send retried after
    * its worktree provisioning failed), so the optimistic echo is replaced
