@@ -42,14 +42,21 @@ import { WorkflowRunInboxCard } from "./WorkflowRunInboxCard.tsx";
 import { InboxShelfRow } from "./InboxShelfRow.tsx";
 import { SessionInboxBar } from "./SessionInboxBar.tsx";
 import {
+  arrangeAttention,
+  attentionArrangementMoves,
+  attentionDropBand,
   attentionFilterCount,
   attentionHistoryMatches,
   attentionProjectsBySession,
   DEFAULT_ATTENTION_FILTERS,
   filterAttentionInbox,
   groupAttentionByProject,
+  holdAttentionArrangement,
   type AttentionFilters,
+  type AttentionGroup,
+  type AttentionHold,
 } from "../lib/attentionFilters.ts";
+import { ATTENTION_STATUS_META } from "./AttentionFilterControl.tsx";
 import type { SessionInboxBarStore } from "../lib/sessionInboxBarStore.ts";
 import { EXIT_STAGE_MS, ExitStage } from "./common/ExitStage.tsx";
 import { usePrefersReducedMotion } from "./shell/usePrefersReducedMotion.ts";
@@ -552,6 +559,41 @@ export function SessionInbox({
   );
   useEffect(() => setSettledLimit(SETTLED_PAGE_SIZE), [filters]);
 
+  // Attention bands and the Activity sort move cards on their own. While the
+  // pointer is over the list the arrangement it entered on is HELD, so a card
+  // does not leave from under a click; leaving the list lets it catch up.
+  const [hold, setHold] = useState<AttentionHold | undefined>(undefined);
+  const arrangementMoves = attentionArrangementMoves(filters);
+  const activeHold = arrangementMoves ? hold : undefined;
+  const arrangement = useMemo(
+    () =>
+      arrangeAttention(
+        view.needsYou,
+        view.active,
+        filters,
+        projectForItem,
+        projectOrder,
+        activeHold,
+      ),
+    [view, filters, projectForItem, projectOrder, activeHold],
+  );
+  const arrangementRef = useRef(arrangement);
+  arrangementRef.current = arrangement;
+  const holdArrangement = useCallback(() => {
+    if (arrangementMoves)
+      setHold(holdAttentionArrangement(arrangementRef.current));
+  }, [arrangementMoves]);
+  const releaseArrangement = useCallback(() => setHold(undefined), []);
+  const grouped = filters.groupBy !== "none";
+  const draggable = filters.sort === "manual";
+  /** Which band an unsettled item is in, for keeping a drag inside it. */
+  const activeGroups = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const group of [...arrangement.needsYou, ...arrangement.active])
+      for (const item of group.items) map.set(inboxItemId(item), group.key);
+    return map;
+  }, [arrangement]);
+
   // Which peers a cluster card is showing under it. The disclosure is the
   // user's: open, and the cluster lists every peer. The card is told that state
   // and nothing else, so its label always describes what the click will do.
@@ -725,35 +767,33 @@ export function SessionInbox({
         // digest that ignored it would leave the baseline at the old geometry
         // for the next keyed change to animate from.
         density,
-        filters.byProject ? JSON.stringify(projectOrder) : "",
         projectDisclosureVersion,
-        ...[...view.needsYou, ...view.active].map((item) =>
-          [
-            filters.byProject ? projectForItem(item) : "",
-            item.kind === "run"
-              ? workflowRunItemKey(item, now)
-              : sessionCardKey(item.card, now),
-            item.kind === "run"
-              ? ""
-              : sessionRelationsKey(
-                  relationsById.get(item.card.session.id) ?? NO_RELATIONS,
-                ),
-            // An open cluster's or run's rows are part of the item's height, so
-            // opening one — or a session inside it changing what it says — is a
-            // commit the reorder pass has to see.
-            ...childRows(item).map((child) => sessionCardKey(child, now)),
-          ].join("\u0000"),
+        ...[...arrangement.needsYou, ...arrangement.active].flatMap((group) =>
+          group.items.map((item) =>
+            [
+              group.key,
+              item.kind === "run"
+                ? workflowRunItemKey(item, now)
+                : sessionCardKey(item.card, now),
+              item.kind === "run"
+                ? ""
+                : sessionRelationsKey(
+                    relationsById.get(item.card.session.id) ?? NO_RELATIONS,
+                  ),
+              // An open cluster's or run's rows are part of the item's height, so
+              // opening one — or a session inside it changing what it says — is a
+              // commit the reorder pass has to see.
+              ...childRows(item).map((child) => sessionCardKey(child, now)),
+            ].join("\u0000"),
+          ),
         ),
       ].join("\u0000"),
     [
       density,
-      view,
+      arrangement,
       now,
       relationsById,
       childRows,
-      filters.byProject,
-      projectOrder,
-      projectForItem,
       projectDisclosureVersion,
     ],
   );
@@ -803,7 +843,7 @@ export function SessionInbox({
         section
           ?.querySelector<HTMLElement>("[data-session-row]")
           ?.focus({ preventScroll: false });
-      const toggle = filters.byProject
+      const toggle = grouped
         ? section?.querySelector<HTMLElement>("h2 button[aria-expanded]")
         : null;
       if (toggle?.getAttribute("aria-expanded") === "false") {
@@ -815,7 +855,7 @@ export function SessionInbox({
       onClearFilters();
       window.requestAnimationFrame(focus);
     } else focus();
-  }, [filtersActive, onClearFilters, filters.byProject]);
+  }, [filtersActive, onClearFilters, grouped]);
 
   // A host-drawn bar hears the counts before paint, so it never shows the
   // previous list's numbers; it hears nothing once this list is gone. Only a
@@ -1145,7 +1185,7 @@ export function SessionInbox({
     selected: (item: T) => boolean,
     nested = false,
   ): ReactNode => {
-    if (!filters.byProject) return render(items);
+    if (filters.groupBy !== "project") return render(items);
     return groupAttentionByProject(items, projectFor, projectOrder).map(
       (group) => (
         <ListGroupSection
@@ -1171,40 +1211,67 @@ export function SessionInbox({
       ),
     );
   };
-  const activeProjects = useMemo(
-    () =>
-      new Map(
-        inbox.active.map((item) => [inboxItemId(item), projectForItem(item)]),
-      ),
-    [inbox.active, projectForItem],
-  );
+  // One block's bands — Needs you, or the working set — under one band
+  // header each, or flat when ungrouped. `scope` keeps Project bands' remembered
+  // disclosure apart per block; attention bands are unique on their own.
+  const renderGroups = (
+    scope: "needs-you" | "active",
+    groups: AttentionGroup[],
+    render: (items: SessionInboxItem[]) => ReactNode,
+  ): ReactNode => {
+    if (!grouped) return render(groups.flatMap((group) => group.items));
+    return groups.map((group) => {
+      const meta = group.tier ? ATTENTION_STATUS_META[group.tier] : undefined;
+      const GroupIcon = meta?.Icon ?? Folder;
+      return (
+        <ListGroupSection
+          key={group.key}
+          id={`session-inbox-${group.tier ? "attention" : scope}-${group.key}`}
+          title={
+            meta
+              ? meta.label
+              : group.projectId
+                ? (runProjectById.get(group.projectId)?.name ?? group.projectId)
+                : "Unassigned"
+          }
+          {...(meta ? { count: group.items.length } : {})}
+          icon={<GroupIcon size={14} className="shrink-0" aria-hidden />}
+          emphasis={group.tier === "needs-you"}
+          containsSelected={group.items.some(itemIsSelected)}
+          onOpenChange={onProjectDisclosure}
+        >
+          {render(group.items)}
+        </ListGroupSection>
+      );
+    });
+  };
   const detectInboxCollisions = useCallback<CollisionDetection>(
     (args) => {
-      if (!filters.byProject) return closestCenter(args);
-      const projectId = activeProjects.get(String(args.active.id));
+      if (!grouped) return closestCenter(args);
+      const group = activeGroups.get(String(args.active.id));
       return closestCenter({
         ...args,
         droppableContainers: args.droppableContainers.filter(
-          (container) => activeProjects.get(String(container.id)) === projectId,
+          (container) => activeGroups.get(String(container.id)) === group,
         ),
       });
     },
-    [filters.byProject, activeProjects],
+    [grouped, activeGroups],
   );
 
   const dropItem = useCallback(
     ({ active, over }: DragEndEvent) => {
       setDragging(false);
       if (!over || !onSetInboxPositions) return;
-      const projectId = activeProjects.get(String(active.id));
-      if (
-        filters.byProject &&
-        projectId !== activeProjects.get(String(over.id))
-      )
-        return;
-      const items = filters.byProject
-        ? inbox.active.filter((item) => projectForItem(item) === projectId)
-        : inbox.active;
+      const group = activeGroups.get(String(active.id));
+      if (grouped && group !== activeGroups.get(String(over.id))) return;
+      const items = attentionDropBand(
+        inbox,
+        group ?? "",
+        filters.groupBy,
+        projectForItem,
+        activeGroups,
+      );
       const positions = planInboxDrop(
         items,
         String(active.id),
@@ -1224,23 +1291,17 @@ export function SessionInbox({
       onSetInboxPositions(positions);
     },
     [
-      inbox.active,
+      inbox,
       onSetInboxPositions,
-      filters.byProject,
-      activeProjects,
+      grouped,
+      filters.groupBy,
+      activeGroups,
       projectForItem,
     ],
   );
   const activeIds = useMemo(
-    () =>
-      filters.byProject
-        ? groupAttentionByProject(
-            view.active,
-            projectForItem,
-            projectOrder,
-          ).flatMap((group) => group.items.map(inboxItemId))
-        : view.active.map(inboxItemId),
-    [view.active, filters.byProject, projectForItem, projectOrder],
+    () => arrangement.active.flatMap((group) => group.items.map(inboxItemId)),
+    [arrangement.active],
   );
 
   // The cold-start message claims this browser has NOTHING, so a live Workflow
@@ -1262,6 +1323,8 @@ export function SessionInbox({
     <div
       ref={containerRef}
       className={`flex flex-col ${barStore ? "pt-1" : ""}`}
+      onPointerEnter={holdArrangement}
+      onPointerLeave={releaseArrangement}
     >
       {/* Background work runs outside any turn and often outside the session you
           are looking at, so the browser states the global count where every
@@ -1302,26 +1365,20 @@ export function SessionInbox({
         )
       ) : null}
 
-      {view.needsYou.length > 0 ? (
-        // No heading: the cards say it themselves (their status icon and a
-        // bright title), and the bar above counts them. The section stays the
-        // block "Needs you" in the bar scrolls to.
+      {arrangement.needsYou.length > 0 ? (
+        // No heading unless grouped: the cards say it themselves (their status
+        // icon and a bright title), and the bar above counts them. The section
+        // stays the block "Needs you" in the bar scrolls to.
         <section
           aria-label="Needs you"
           data-inbox-needs-you
           className="flex flex-col"
         >
-          {renderProjectGroups(
-            "needs-you",
-            view.needsYou,
-            projectForItem,
-            renderCardList,
-            itemIsSelected,
-          )}
+          {renderGroups("needs-you", arrangement.needsYou, renderCardList)}
         </section>
       ) : null}
 
-      {onSetInboxPositions ? (
+      {onSetInboxPositions && draggable ? (
         <DndContext
           sensors={sensors}
           collisionDetection={detectInboxCollisions}
@@ -1333,31 +1390,20 @@ export function SessionInbox({
             items={activeIds}
             strategy={verticalListSortingStrategy}
           >
-            {renderProjectGroups(
-              "active",
-              view.active,
-              projectForItem,
-              (items) =>
-                items.map((item) => (
-                  <DraggableInboxItem
-                    key={inboxItemId(item)}
-                    id={inboxItemId(item)}
-                  >
-                    {(lifted) => renderItem(item, lifted)}
-                  </DraggableInboxItem>
-                )),
-              itemIsSelected,
+            {renderGroups("active", arrangement.active, (items) =>
+              items.map((item) => (
+                <DraggableInboxItem
+                  key={inboxItemId(item)}
+                  id={inboxItemId(item)}
+                >
+                  {(lifted) => renderItem(item, lifted)}
+                </DraggableInboxItem>
+              )),
             )}
           </SortableContext>
         </DndContext>
       ) : (
-        renderProjectGroups(
-          "active",
-          view.active,
-          projectForItem,
-          renderCardList,
-          itemIsSelected,
-        )
+        renderGroups("active", arrangement.active, renderCardList)
       )}
 
       {view.settledTotal > 0 ? (
