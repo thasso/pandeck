@@ -275,12 +275,23 @@ boot window) stays as it is. A path-addressed write (`settings_update`, secret
 input) that waits in the queue is applied to the values found when its turn
 comes, so it never reverts a save queued ahead of it.
 
-| Changed leaf                 | Written to                                       |
-| ---------------------------- | ------------------------------------------------ |
-| shared, with a box override  | that override entry                              |
-| shared, without an override  | the gateway: one plain `settings.write`, upserts |
-| box                          | `app.json`, as today                             |
-| integration credential field | the module's own writer, as today                |
+| Changed leaf                                     | Written to                                       |
+| ------------------------------------------------ | ------------------------------------------------ |
+| shared, its override unit overridden on any leaf | the box's override entries (below)               |
+| shared, no leaf of its override unit overridden  | the gateway: one plain `settings.write`, upserts |
+| box                                              | `app.json`, as today                             |
+| integration credential field                     | the module's own writer, as today                |
+
+Routing goes by override unit (`settingOverrideUnit`: a model slot's four
+leaves, `models.hidden` with `models.order`, any other path alone; requester
+ruling on M2, 2026-12-16). When any leaf of a unit has an override, an edit to
+any leaf of that unit goes to the box. A leaf of that unit with no override yet
+is first stored at the value the box uses for it now, exactly as "Only on this
+box" would, and then the edit applies. Partial units only exist in older or
+hand-edited files, since the Settings page sets and clears whole units. Until
+the first edit, a missing leaf follows the gateway while the row shows S2; the
+first edit makes the unit whole. Reads never create an override. An agent's
+ordinary write follows the same routing.
 
 A changed `optional` leaf whose new value is absent (Automatic, or a pin the
 sanitizer dropped) is sent and stored as `""`. The gateway write goes first. If
@@ -296,7 +307,10 @@ file refuses rather than guess.
 A shared write is sent only while the copy is current against a supported edge,
 checked again at the moment of sending. Offline states and transport failures
 show S8 verbatim: the boot window, no connection, a catch-up in progress, the 15
-s bound, a closed connection, `BUSY`, or an earlier write still unanswered.
+s bound, a closed connection, `BUSY`, or an earlier write still unanswered. An
+ordinary save shows S8 and G1 as they are, with no `Failed to save settings: `
+prefix; any other save failure keeps the prefix. Like every settings-save
+refusal it is a toast and never the viewed chat's error (below).
 
 > S8: "Your gateway is offline, so this shared setting can't be changed now. Try
 > again later, or change it only on this box."
@@ -338,11 +352,12 @@ absent optional leaf is stored as `""`. `clearSettingOverride` removes the
 entries, and the path follows the gateway again. **A model slot is one unit**
 (`settingOverrideUnit`): naming any of `provider`, `modelId`, `thinkingLevel` or
 `credentialProfileId` covers all four, so a box never runs its own provider with
-the gateway's model. `paths` holds 1 to 64 distinct `shared` paths. Both run on
-the sync queue, work while the gateway is offline, run the effects of any
-section whose effective value changed (usually only a clear does) and answer
-`mutationSettled`. While the box does not follow a gateway profile both are
-refused with C7. An overrides file that exists but cannot be read is never
+the gateway's model. **The model list is one unit** too: naming `models.hidden`
+or `models.order` covers both. `paths` holds 1 to 64 distinct `shared` paths.
+Both run on the sync queue, work while the gateway is offline, run the effects
+of any section whose effective value changed (usually only a clear does) and
+answer `mutationSettled`. While the box does not follow a gateway profile both
+are refused with C7. An overrides file that exists but cannot be read is never
 rewritten: the action is refused with "The box's setting overrides can't be
 read." Any other failure answers "Failed to save settings", never internal text
 (requester ruling on M1, 2026-12-16).
@@ -364,13 +379,18 @@ The seed is this box's saved values from before it followed the gateway (user
 decision C9), not what the page shows while it follows. Shared changes made
 since then are replaced as well.
 
-| Outcome                                                          | Answer            |
-| ---------------------------------------------------------------- | ----------------- |
-| Not `live` when it starts, or the identity changed before send   | C2, nothing sent  |
-| This box's settings files can't be read                          | C5, nothing sent  |
-| Refused, an unreadable answer, or no answer by the request bound | C4                |
-| The edge accepted the replace                                    | success: toast C3 |
-| No port (local mode)                                             | C2                |
+| Outcome                                                                  | Answer            |
+| ------------------------------------------------------------------------ | ----------------- |
+| Not `live` when it starts, or the identity changed before send           | C2, nothing sent  |
+| This box's settings files can't be read                                  | C5, nothing sent  |
+| Sent, then refused (`BUSY` included) or answered unreadably              | C4                |
+| Sent, then no answer by the request bound or before the connection ended | C4                |
+| The edge accepted the replace                                            | success: toast C3 |
+| No port (local mode)                                                     | C2                |
+
+What decides is whether the edge answered and accepted (requester ruling on M1,
+2026-12-16). Plain shared writes keep PR2's S8 for `BUSY` and a connection that
+ends unanswered; only Replace tells a sent write from one never sent.
 
 An accepted replace is a success even when its echo is not confirmed within 5 s,
 and even when the identity changed in the meantime: the gateway committed it, so
@@ -455,27 +475,48 @@ section and fails when a shared or box value path has no label. Its exemption
 list gives a reason for each entry and is empty today.
 
 An overridden row with a gateway value shows S6, "Gateway value: {value}". The
-value reads as user decision C8 says: booleans "On" or "Off", numbers, strings
-and enum options as they are (the registry has no separate option labels), an
+value reads as user decision C8 says: booleans "On" or "Off", numbers and
+strings as they are, an enum option by the label its row's own picker shows, an
 empty or absent optional value "None", and a model slot as its model's name in
 the slot picker, or its id when the picker does not list it. `json` rows show no
-S6, but keep S5.
+S6, but keep S5. Enum labels come from the pickers themselves, not the registry
+(requester ruling on M2, 2026-12-16): Memory's learning mode reads "Off",
+"Adaptive" or "Every turn — experimental", and the default merge strategy its
+three option labels, both shared with their pickers through
+`lib/settingSources.ts`. The voice picker lists each voice by its name, so the
+hint does too. A slot's thinking level has no hint of its own.
 
 Each action is a `mutationLifecycle` entry. The control is busy until
 `mutationSettled` or the `error` with its `requestId`, and a refusal shows under
 the control. A refusal whose row has left the page is a toast instead
 (`lib/messageArrival.ts`). With no answer in 30 s the control says "The server
-did not answer. Try again." A lost connection ends the busy state silently; the
-next `settings` message shows what happened.
+did not answer. Try again.", or a toast says it when the row has left. A lost
+connection ends the busy state silently, as Schedules' Pause all does; the next
+`settings` message shows what happened.
+
+A command that never left the browser (its socket was down) waits in the send
+queue only until its terminal: a timeout withdraws it, so it never goes out on a
+later socket. One already sent keeps whatever the box did with it. A settings
+request keeps its owner after its terminal, so a late refusal still goes to its
+control (in place, or a toast when it has left). No settings failure, an
+ordinary save's or a skill toggle's included, is ever the viewed chat's error or
+ends its streams or run state.
 
 **Offline note.** While `state` is `offline` and the box follows a profile, the
 top of the page shows S7, with `{time}` from `receivedAt` in local time. It is a
 note in the page, not a banner (`messaging.md`). Shared edits keep failing with
-S8, and the override actions keep working.
+S8, and the override actions keep working. Without `receivedAt` it shows S7b
+instead, which names no time. That happens when a cold box's first cache write
+failed and the gateway then went away before a later write succeeded (user
+decision during PR3 delivery).
 
 > S7: "Can't reach your gateway. Showing the settings it last sent ({time}).
 > Shared settings can't be changed until it's back; settings only on this box
 > still can."
+>
+> S7b: "Can't reach your gateway. Showing the settings it last sent. Shared
+> settings can't be changed until it's back; settings only on this box still
+> can."
 
 **About.** With `sharedSettings` present, About shows a "Gateway settings" card
 (C1). An `unsupported` edge shows only S14. Otherwise it shows the S12 button,
@@ -483,8 +524,9 @@ disabled with C2 below it while `offline`. The button opens the app's
 `ConfirmDialog` with S13 as its body and C6 ("Replace") to confirm. The dialog
 stays busy until the request's answer. Success closes it with the C3 toast,
 since nothing else on screen changes. A refusal stays in the dialog. With no
-answer in 30 s it shows C4. A lost connection ends the busy state and leaves the
-dialog open.
+answer in 30 s it shows C4, or a C4 toast when the dialog has closed. A lost
+connection ends the busy state and leaves the dialog open. A Replace still
+waiting for the browser's socket at its timeout is withdrawn and never sent.
 
 > S13: "Every box connected to your gateway will use the settings saved on this
 > box, from before it followed the gateway. Settings set only on a box stay as

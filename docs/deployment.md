@@ -1606,8 +1606,8 @@ first box to connect seeds it. Do these in order:
    near-default values. After the main instance's first connection, open
    Settings → About on the main instance and run "Replace gateway settings with
    this box's".
-3. The profile holds no secrets: credentials and the settings bound to them stay
-   on each box.
+3. The profile holds no secrets. In client mode credentials and the settings
+   bound to them are already gateway-held, in its separate credential store.
 
 Stop the second instance when unused and before Task-1611. To roll back, stop
 and remove its host unit and set `gatewayClient.enable = false`. That removes

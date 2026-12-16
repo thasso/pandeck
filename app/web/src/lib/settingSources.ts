@@ -8,9 +8,11 @@
  *   offline note or About's Replace.
  */
 import type {
+  MemoryLearningMode,
   ServerMessage,
   SettingValueSource,
   SharedSettingsStatus,
+  WorktreeMergeStrategy,
 } from "@assistant/shared";
 import { settingDescriptor } from "@assistant/shared/settingsRegistry";
 import { formatPropertyDate } from "./propertyDates.ts";
@@ -96,6 +98,13 @@ export function gatewayOfflineNote(time: string): string {
   return `Can't reach your gateway. Showing the settings it last sent (${time}). Shared settings can't be changed until it's back; settings only on this box still can.`;
 }
 
+/**
+ * S7b (user decision during Task-1652 PR3 delivery): S7 when the box has no
+ * time for the settings it shows, because no copy of them was saved yet.
+ */
+export const GATEWAY_OFFLINE_NOTE_UNTIMED =
+  "Can't reach your gateway. Showing the settings it last sent. Shared settings can't be changed until it's back; settings only on this box still can.";
+
 /** S7's `{time}`: the local date and time the last complete copy arrived. */
 export function receivedAtLabel(receivedAt: string, now: number): string {
   const ms = Date.parse(receivedAt);
@@ -111,12 +120,42 @@ interface NamedModel {
   name: string;
 }
 
+/** Memory's learning-mode picker options, as it labels them. */
+export const MEMORY_LEARNING_MODE_LABELS: Readonly<
+  Record<MemoryLearningMode, string>
+> = {
+  off: "Off",
+  adaptive: "Adaptive",
+  "every-turn": "Every turn — experimental",
+};
+
+/** Worktrees' default merge strategy picker options, as it labels them. */
+export const MERGE_STRATEGY_LABELS: Readonly<
+  Record<WorktreeMergeStrategy, string>
+> = {
+  squash: "Squash — one commit on the base branch",
+  merge: "Merge commit — keep individual commits",
+  rebase: "Rebase + fast-forward — linear history",
+};
+
 /**
- * S6's `{value}` for one row (C8): booleans "On"/"Off", enum options as the
- * registry names them, numbers and strings as they are, an empty or absent
- * optional value "None", and a model slot as its model's name. `json` rows
- * get no hint at all (`undefined`), and neither does a row whose gateway
- * value is absent.
+ * The enum rows whose picker labels its options (C8, F011). Every other
+ * enum row's picker shows the raw value: the voice picker lists each voice
+ * by its name, and a slot's thinking level is never a row of its own.
+ */
+const ENUM_OPTION_LABELS: Readonly<
+  Record<string, Readonly<Record<string, string>>>
+> = {
+  "memory.learningMode": MEMORY_LEARNING_MODE_LABELS,
+  "worktrees.defaultMergeStrategy": MERGE_STRATEGY_LABELS,
+};
+
+/**
+ * S6's `{value}` for one row (C8): booleans "On"/"Off", an enum option by
+ * the label its own picker shows, numbers and strings as they are, an empty
+ * or absent optional value "None", and a model slot as its model's name.
+ * `json` rows get no hint at all (`undefined`), and neither does a row whose
+ * gateway value is absent.
  */
 export function gatewayValueText(
   paths: readonly string[],
@@ -148,6 +187,10 @@ export function gatewayValueText(
   const value = gatewayValues[first];
   if (value === undefined || value === null || value === "") return "None";
   if (spec.kind === "boolean") return value === true ? "On" : "Off";
+  if (typeof value === "string" && spec.kind === "enum") {
+    const labels = ENUM_OPTION_LABELS[first];
+    return labels && Object.hasOwn(labels, value) ? labels[value] : value;
+  }
   if (typeof value === "string" || typeof value === "number")
     return String(value);
   return undefined;

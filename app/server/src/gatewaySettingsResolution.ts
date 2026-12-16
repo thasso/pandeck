@@ -70,13 +70,15 @@ export class SettingsActionError extends Error {}
  * A gateway write that failed: `offline` for transport, a stale fence or no
  * current copy (S8), `refused` for an edge refusal, an undecodable answer or
  * a failed pre-check (G1). Callers that show S8 or G1 throw it on as it is.
- * `timedOut` marks an `offline` write that was sent and got no answer by the
- * request bound, which Replace tells apart (C4, not C2).
+ * `unanswered` marks an `offline` write that was sent and got no answer the
+ * edge accepted: none by the request bound, the connection ending first, or
+ * the edge's serving-cap refusal. Replace tells it apart from a write that
+ * was never sent (C4, not C2); PR2's callers keep S8.
  */
 export class GatewaySettingsWriteError extends Error {
   constructor(
     readonly kind: "offline" | "refused",
-    readonly timedOut = false,
+    readonly unanswered?: "timeout" | "ended" | "busy",
   ) {
     super(
       kind === "offline"
@@ -299,15 +301,21 @@ function readOverrides(): Map<string, unknown> | undefined {
 }
 
 /**
- * Rewrites the values of overrides that already exist; never creates or
- * removes one (PR3 owns that). A file that does not read is never rewritten.
+ * Rewrites the values of overrides that already exist; never removes one.
+ * The only overrides it creates are `captured`: the leaves a save adds to a
+ * unit the box already overrides in part (F008), each at the value the box
+ * uses now, before `values` apply. A file that does not read is never
+ * rewritten.
  */
 export function rewriteBoxOverrides(
   values: ReadonlyMap<string, unknown>,
+  captured: ReadonlyMap<string, unknown> = new Map(),
 ): void {
-  if (values.size === 0) return;
+  if (values.size === 0 && captured.size === 0) return;
   const stored = readOverrides();
   if (!stored) throw new Error(OVERRIDES_UNREADABLE_TEXT);
+  for (const [path, value] of captured)
+    if (!stored.has(path)) stored.set(path, value);
   for (const [path, value] of values) {
     if (!stored.has(path))
       throw new Error("Only an existing override can be rewritten.");

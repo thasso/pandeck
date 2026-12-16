@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AppSettings,
   ClientMessage,
+  ContextInfo,
   ServerMessage,
 } from "@assistant/shared";
 import { useAssistant } from "./useAssistant.ts";
@@ -312,6 +313,7 @@ describe("Replace gateway settings", () => {
 
   it("says the gateway couldn't replace them when no answer comes", async () => {
     const socket = await connect();
+    claim("gateway-settings-replace");
     vi.useFakeTimers();
     const { outcomes } = await replace(socket);
     await act(async () => vi.advanceTimersByTime(30_000));
@@ -330,5 +332,277 @@ describe("Replace gateway settings", () => {
     await act(async () => socket.close());
     expect(outcomes).toEqual([{ type: "unknown" }]);
     expect(toasts).toEqual([]);
+  });
+});
+
+const C4 = "Your gateway couldn't replace its settings. Try again later.";
+const NO_ANSWER = "The server did not answer. Try again.";
+const S8 =
+  "Your gateway is offline, so this shared setting can't be changed now. Try again later, or change it only on this box.";
+
+/** Views session `s1` with a run in progress and one live stream. */
+async function streaming(socket: EchoSocket): Promise<void> {
+  const contextInfo: ContextInfo = {
+    sessionId: "s1",
+    updatedAt: 1,
+    messageCounts: {
+      user: 0,
+      assistant: 0,
+      toolCalls: 0,
+      toolResults: 0,
+      total: 0,
+    },
+    tokenUsage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    cost: 0,
+  };
+  await receive(
+    socket,
+    {
+      type: "snapshot",
+      state: {
+        sessionId: "s1",
+        harness: "pi",
+        agentType: "assistant",
+        thinkingLevel: "off",
+      },
+      contextInfo,
+      snapshot: {
+        sessionId: "s1",
+        runState: "running",
+        timeline: [],
+        timelineStart: 0,
+        totalEntryCount: 0,
+        streaming: [],
+      },
+    } as ServerMessage,
+    {
+      type: "event",
+      sessionId: "s1",
+      event: { type: "messageStarted", streamId: "m1" },
+    } as ServerMessage,
+  );
+  expect(latest!.state.runState).toBe("running");
+  expect(latest!.state.liveStreams.length).toBe(1);
+}
+
+/** The chat as the user sees it: unchanged by any settings failure. */
+function expectChatUntouched(): void {
+  expect(latest!.state.error).toBeNull();
+  expect(latest!.state.runState).toBe("running");
+  expect(latest!.state.liveStreams.length).toBe(1);
+}
+
+describe("F007 a settings action never sent before its terminal", () => {
+  /** Drops the socket, then runs `start` while there is none. */
+  async function whileDisconnected(socket: EchoSocket, start: () => void) {
+    vi.useFakeTimers();
+    await act(async () => socket.close());
+    await act(async () => start());
+  }
+
+  /** Opens the replacement socket `afterMs` later (1 s retry). */
+  async function reconnect(
+    previous: EchoSocket,
+    afterMs = 60_000,
+  ): Promise<EchoSocket> {
+    await act(async () => vi.advanceTimersByTime(afterMs));
+    const next = EchoSocket.instances.at(-1)!;
+    expect(next).not.toBe(previous);
+    await act(async () => next.open());
+    await receive(next, readyMessage());
+    return next;
+  }
+
+  for (const type of ["setSettingOverride", "clearSettingOverride"] as const)
+    it(`${type}: times out once and never goes on a later socket`, async () => {
+      const socket = await connect();
+      await whileDisconnected(socket, () => latest!.actions[type](PATHS));
+      expect(sentOf(socket, type)).toEqual([]);
+      await act(async () => vi.advanceTimersByTime(30_000));
+      expect(
+        latest!.state.settingOverrideActions["sessionNaming.enabled"],
+      ).toMatchObject({ busy: false, error: NO_ANSWER });
+      const next = await reconnect(socket);
+      expect(sentOf(next, type)).toEqual([]);
+      expect(
+        latest!.state.settingOverrideActions["sessionNaming.enabled"],
+      ).toMatchObject({ busy: false, error: NO_ANSWER });
+    });
+
+  it("Replace: fails once with C4 and no destructive Replace goes later", async () => {
+    const socket = await connect();
+    await receive(socket, {
+      type: "settings",
+      settings: { skills: {} } as unknown as AppSettings,
+      sharedSettings: { state: "live" },
+      settingSources: { "sessionNaming.enabled": "gateway" },
+      gatewayValues: {},
+    } as ServerMessage);
+    claim("gateway-settings-replace");
+    const outcomes: GatewayReplaceOutcome[] = [];
+    await whileDisconnected(socket, () =>
+      latest!.actions.replaceGatewaySettings((outcome) =>
+        outcomes.push(outcome),
+      ),
+    );
+    await act(async () => vi.advanceTimersByTime(30_000));
+    expect(outcomes).toEqual([{ type: "failed", message: C4 }]);
+    const next = await reconnect(socket);
+    await act(async () => vi.advanceTimersByTime(60_000));
+    expect(
+      EchoSocket.instances.flatMap((one) =>
+        sentOf(one, "replaceGatewaySettings"),
+      ),
+    ).toEqual([]);
+    expect(sentOf(next, "replaceGatewaySettings")).toEqual([]);
+    expect(outcomes).toHaveLength(1);
+    expect(toasts).toEqual([]);
+  });
+
+  it("one sent on a socket that opens before its deadline still goes, once", async () => {
+    const socket = await connect();
+    await whileDisconnected(socket, () =>
+      latest!.actions.setSettingOverride(PATHS),
+    );
+    const next = await reconnect(socket, 2_000);
+    const sent = sentOf(next, "setSettingOverride");
+    expect(sent).toHaveLength(1);
+    const { requestId } = sent[0] as { requestId: string };
+    await receive(next, {
+      type: "mutationSettled",
+      requestId,
+    } as ServerMessage);
+    expect(latest!.state.settingOverrideActions).toEqual({});
+  });
+});
+
+describe("F009 a settings refusal stays the settings'", () => {
+  it("a late override refusal after its timeout lands on its control, not the chat or its stream", async () => {
+    const socket = await connect();
+    await streaming(socket);
+    claim(CONTROL);
+    vi.useFakeTimers();
+    await act(async () => latest!.actions.setSettingOverride(PATHS));
+    const requestId = requestIdOf(socket, "setSettingOverride");
+    await act(async () => vi.advanceTimersByTime(30_000));
+    await receive(socket, {
+      type: "error",
+      message: "Failed to save settings",
+      requestId,
+    });
+    expectChatUntouched();
+    expect(
+      latest!.state.settingOverrideActions["sessionNaming.enabled"],
+    ).toEqual({ requestId, busy: false, error: "Failed to save settings" });
+    expect(toasts).toEqual([]);
+  });
+
+  it("a late override refusal after navigating away is announced, not the chat's", async () => {
+    const socket = await connect();
+    await streaming(socket);
+    claim(CONTROL);
+    vi.useFakeTimers();
+    await act(async () => latest!.actions.setSettingOverride(PATHS));
+    const requestId = requestIdOf(socket, "setSettingOverride");
+    claim();
+    await act(async () => vi.advanceTimersByTime(30_000));
+    await receive(socket, {
+      type: "error",
+      message: "Failed to save settings",
+      requestId,
+    });
+    expectChatUntouched();
+    expect(toasts).toEqual([NO_ANSWER, "Failed to save settings"]);
+  });
+
+  it("a late Replace refusal after its timeout is never the chat's", async () => {
+    const socket = await connect();
+    await streaming(socket);
+    claim("gateway-settings-replace");
+    vi.useFakeTimers();
+    const outcomes: GatewayReplaceOutcome[] = [];
+    await act(async () =>
+      latest!.actions.replaceGatewaySettings((outcome) =>
+        outcomes.push(outcome),
+      ),
+    );
+    const requestId = requestIdOf(socket, "replaceGatewaySettings");
+    await act(async () => vi.advanceTimersByTime(30_000));
+    await receive(socket, { type: "error", message: C4, requestId });
+    expectChatUntouched();
+    expect(outcomes).toEqual([{ type: "failed", message: C4 }]);
+    expect(toasts).toEqual([]);
+  });
+
+  it("an ordinary save's S8 is its toast, as it is, and leaves the chat and its stream alone", async () => {
+    const socket = await connect();
+    await streaming(socket);
+    await act(async () =>
+      latest!.actions.updateSettings({
+        profile: { displayName: "Box" },
+      } as Partial<AppSettings>),
+    );
+    const requestId = requestIdOf(socket, "updateSettings");
+    await receive(socket, { type: "error", message: S8, requestId });
+    expectChatUntouched();
+    expect(toasts).toEqual([S8]);
+  });
+
+  it("a skill toggle's refusal is its toast, not the chat's", async () => {
+    const socket = await connect();
+    await streaming(socket);
+    await act(async () => latest!.actions.setSkillEnabled("example", true));
+    const requestId = requestIdOf(socket, "updateSettings");
+    await receive(socket, {
+      type: "error",
+      message: "Failed to save settings: synthetic",
+      requestId,
+    });
+    expectChatUntouched();
+    expect(toasts).toEqual(["Failed to save settings: synthetic"]);
+  });
+
+  it("an unrelated chat error still reaches the chat", async () => {
+    const socket = await connect();
+    await streaming(socket);
+    await receive(socket, { type: "error", message: "Synthetic chat failure" });
+    expect(latest!.state.error).toBe("Synthetic chat failure");
+  });
+});
+
+describe("F010 a settings timeout with no control on screen", () => {
+  it("an override timeout is announced once its control has left", async () => {
+    await connect();
+    claim(CONTROL);
+    vi.useFakeTimers();
+    await act(async () => latest!.actions.setSettingOverride(PATHS));
+    claim();
+    await act(async () => vi.advanceTimersByTime(30_000));
+    expect(toasts).toEqual([NO_ANSWER]);
+  });
+
+  it("an override timeout stays in place while its control is on screen", async () => {
+    await connect();
+    claim(CONTROL);
+    vi.useFakeTimers();
+    await act(async () => latest!.actions.setSettingOverride(PATHS));
+    await act(async () => vi.advanceTimersByTime(30_000));
+    expect(toasts).toEqual([]);
+  });
+
+  it("a Replace timeout is announced with C4 once its dialog has left", async () => {
+    await connect();
+    claim("gateway-settings-replace");
+    vi.useFakeTimers();
+    const outcomes: GatewayReplaceOutcome[] = [];
+    await act(async () =>
+      latest!.actions.replaceGatewaySettings((outcome) =>
+        outcomes.push(outcome),
+      ),
+    );
+    claim();
+    await act(async () => vi.advanceTimersByTime(30_000));
+    expect(toasts).toEqual([C4]);
+    expect(outcomes).toEqual([{ type: "failed", message: C4 }]);
   });
 });

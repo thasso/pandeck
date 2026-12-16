@@ -181,6 +181,12 @@ describe("settingOverrideUnit (Task-1652 PR3)", () => {
     expect(settingOverrideUnit("profile")).toEqual(["profile"]);
   });
 
+  it("pairs the model list's hidden models with their order", () => {
+    const list = ["models.hidden", "models.order"];
+    expect(settingOverrideUnit("models.hidden")).toEqual(list);
+    expect(settingOverrideUnit("models.order")).toEqual(list);
+  });
+
   it("every shared slot leaf's unit is four shared paths", () => {
     for (const { path, scope } of SETTINGS_REGISTRY) {
       if (scope !== "shared") continue;
@@ -188,7 +194,7 @@ describe("settingOverrideUnit (Task-1652 PR3)", () => {
       expect(unit).toContain(path);
       for (const member of unit)
         expect(settingDescriptor(member)?.scope).toBe("shared");
-      expect([1, 4]).toContain(unit.length);
+      expect([1, 2, 4]).toContain(unit.length);
     }
   });
 });

@@ -15,6 +15,11 @@ import {
   type SettingSourceContextValue,
 } from "./SettingSourceAdornment.tsx";
 import { AboutSettingsSection } from "./AboutSettingsSection.tsx";
+import { ModelsSection } from "./SettingsPage.tsx";
+import {
+  settingsFixture,
+  settingsModels,
+} from "../../component-preview/fixtures/settings.ts";
 import type {
   GatewayReplaceOutcome,
   SettingOverrideAction,
@@ -197,6 +202,53 @@ describe("SettingSourceAdornment", () => {
   });
 });
 
+describe("the model list as one unit (A1, F008)", () => {
+  const LIST = ["models.hidden", "models.order"];
+
+  function renderList(value: SettingSourceContextValue) {
+    return mount(
+      <SettingSourceContext.Provider value={value}>
+        <ModelsSection
+          settings={settingsFixture}
+          models={settingsModels}
+          onUpdate={vi.fn()}
+          onRefresh={() => {}}
+          refreshing={false}
+        />
+      </SettingSourceContext.Provider>,
+    );
+  }
+
+  for (const sources of [
+    { "models.hidden": "gateway", "models.order": "box" },
+    { "models.hidden": "box", "models.order": "gateway" },
+  ] as const)
+    it(`partly on this box (${sources["models.hidden"]} hidden) reads S2 and clears both paths`, async () => {
+      const value = context(sources);
+      const view = renderList(value);
+      const adornment = view.container.querySelector<HTMLElement>(
+        '[data-setting-path="models.hidden models.order"]',
+      )!;
+      expect(adornment.textContent).toContain("This box only");
+      expect(button(adornment, "Only on this box")).toBeUndefined();
+      await act(async () => button(adornment, "Use gateway value")!.click());
+      expect(value.onUseGateway).toHaveBeenCalledWith(LIST);
+    });
+
+  it("from the gateway reads S1 and keeps both paths", async () => {
+    const value = context({
+      "models.hidden": "gateway",
+      "models.order": "gateway",
+    });
+    const view = renderList(value);
+    const adornment = view.container.querySelector<HTMLElement>(
+      '[data-setting-path="models.hidden models.order"]',
+    )!;
+    await act(async () => button(adornment, "Only on this box")!.click());
+    expect(value.onOverride).toHaveBeenCalledWith(LIST);
+  });
+});
+
 describe("GatewayOfflineNote", () => {
   const sources = { "sessionNaming.enabled": "gateway" } as const;
 
@@ -216,6 +268,37 @@ describe("GatewayOfflineNote", () => {
     expect(text).toMatch(
       /^Can't reach your gateway\. Showing the settings it last sent \(.+\)\. Shared settings can't be changed until it's back; settings only on this box still can\.$/,
     );
+  });
+
+  it("S7b (F014): the server's projection after a failed first cache write names no time", () => {
+    // Exactly what `gatewaySettingsMirror.test.ts` proves a cold box whose
+    // first cache write failed projects once its gateway disconnects.
+    const view = mount(
+      <GatewayOfflineNote
+        projection={{
+          sharedSettings: { state: "offline" },
+          settingSources: { "profile.displayName": "gateway" },
+        }}
+      />,
+    );
+    expect(view.container.textContent).toBe(
+      "Can't reach your gateway. Showing the settings it last sent. Shared settings can't be changed until it's back; settings only on this box still can.",
+    );
+    expect(view.container.querySelector('[role="note"]')).not.toBeNull();
+  });
+
+  it("says nothing while the gateway is live or too old, with or without a time", () => {
+    for (const sharedSettings of [
+      { state: "live" as const },
+      { state: "unsupported" as const },
+    ]) {
+      const view = mount(
+        <GatewayOfflineNote
+          projection={{ sharedSettings, settingSources: sources }}
+        />,
+      );
+      expect(view.container.innerHTML).toBe("");
+    }
   });
 
   it("says nothing while the gateway is live", () => {

@@ -2383,6 +2383,72 @@ test("PR3 AC8 live: a Replace the edge never answers is C4 after the request bou
   assert.deepEqual(seen.effects(), []);
 });
 
+test.each(["busy", "BUSY"])(
+  "PR3 AC8 live (F001): a Replace the edge refuses as %s is C4, logged as busy, with no effect",
+  async (code) => {
+    liveFiles({ app: { profile: { displayName: "Local" } } });
+    const logged = syncLog();
+    const seen = observe();
+    const { edge } = await liveBox(
+      [
+        ["@profile", INITIALIZED],
+        ["profile.displayName", "Gateway"],
+      ],
+      { modes: true },
+    );
+    await drain();
+    seen.reset();
+    edge.state.hook = (call) =>
+      call.method === CLIENT_METHODS.settingsWrite
+        ? Promise.reject(new WorkerMethodError(code, "Busy."))
+        : undefined;
+    await assert.rejects(sync.replaceGatewaySettings(), {
+      message: resolution.REPLACE_REFUSED_TEXT,
+    });
+    assert.ok(
+      logged.includes(
+        "[gateway-settings] replacing the settings profile failed (busy)",
+      ),
+      logged.join("\n"),
+    );
+    assert.equal(writeCalls(edge).length, 1);
+    assert.equal(edgeValues(edge)["profile.displayName"], "Gateway");
+    assert.deepEqual(seen.effects(), []);
+  },
+);
+
+test("PR3 AC8 live (F001): a Replace whose connection ends after the send, unanswered, is C4", async () => {
+  liveFiles({ app: { profile: { displayName: "Local" } } });
+  const logged = syncLog();
+  const { edge } = await liveBox(
+    [
+      ["@profile", INITIALIZED],
+      ["profile.displayName", "Gateway"],
+    ],
+    { modes: true },
+  );
+  await drain();
+  let reached = false;
+  edge.state.hook = (call) => {
+    if (call.method !== CLIENT_METHODS.settingsWrite) return undefined;
+    reached = true;
+    return new Promise<Payload>(() => {});
+  };
+  const rejected = assert.rejects(sync.replaceGatewaySettings(), {
+    message: resolution.REPLACE_REFUSED_TEXT,
+  });
+  await until(() => reached, "the write at the edge");
+  edge.state.connections[0]!.end("dropped");
+  await rejected;
+  assert.ok(
+    logged.includes(
+      "[gateway-settings] replacing the settings profile failed (ended)",
+    ),
+    logged.join("\n"),
+  );
+  assert.equal(writeCalls(edge).length, 1);
+});
+
 test("PR3 AC8 live: an accepted Replace whose echo comes after the 5 s wait succeeds, runs no effect before the echo, and runs them once when it commits", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   open.push({ close: () => vi.useRealTimers() });
@@ -2560,11 +2626,8 @@ for (const switched of ["namespace", "user"] as const) {
           })
         : undefined;
     const rejected = assert.rejects(sync.replaceGatewaySettings(), {
-      // A connection that ends before the answer is offline (C2).
-      message:
-        switched === "namespace"
-          ? resolution.REPLACE_REFUSED_TEXT
-          : resolution.REPLACE_OFFLINE_TEXT,
+      // Sent, then refused or ended before an answer (F001): C4 either way.
+      message: resolution.REPLACE_REFUSED_TEXT,
     });
     await until(() => refuse !== undefined, "the write at the edge");
     const port = ports.at(-1)!;

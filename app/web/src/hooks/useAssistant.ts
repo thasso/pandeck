@@ -4970,6 +4970,26 @@ function applyTaskDetailAnswer(
  */
 /** What a write or read the server never answered says, as its reason. */
 const SERVER_DID_NOT_ANSWER = "The server did not answer. Try again.";
+/** How many settings requests keep their owner after they end (F009). */
+const SETTINGS_REQUEST_OWNERS_MAX = 64;
+
+interface SettingsRequestOwner {
+  control?: string;
+  overrideKey?: string;
+}
+
+/** Records `requestId`'s owner, dropping the oldest past the bound. */
+function ownSettingsRequest(
+  owners: Map<string, SettingsRequestOwner>,
+  requestId: string,
+  owner: SettingsRequestOwner = {},
+): void {
+  owners.set(requestId, owner);
+  for (const oldest of owners.keys()) {
+    if (owners.size <= SETTINGS_REQUEST_OWNERS_MAX) break;
+    owners.delete(oldest);
+  }
+}
 
 /** One Schedule history entry replaced, or the state itself when unchanged. */
 function withScheduleHistory(
@@ -8364,6 +8384,17 @@ export function useAssistant({
       >
     >(),
   );
+  /**
+   * Every settings request's owner, by request id, kept past its lifecycle
+   * (Task-1652 PR3 F009): a refusal that arrives after a timeout retired the
+   * write still belongs to its settings control, and an ordinary settings
+   * save's refusal to its toast, never to the viewed chat. `control` is a
+   * gateway settings action's control key, `overrideKey` its override unit.
+   * Bounded: the oldest owners go first.
+   */
+  const settingsRequestOwnersRef = useRef(
+    new Map<string, SettingsRequestOwner>(),
+  );
   /** Latest in-flight keyed reads; a superseded same-id answer is ignored. */
   const taskDetailRequestsRef = useRef(new Map<string, string>());
   /** Each in-flight Schedule history read's timeout, by request id. */
@@ -9006,6 +9037,7 @@ export function useAssistant({
         );
       if (msg.type === "mutationSettled") {
         mutationLifecycleRef.current.settle(msg.requestId);
+        settingsRequestOwnersRef.current.delete(msg.requestId);
         // A skill write is answered HERE, not by its settings echo: the settle
         // is the only message that names the request, and by now that echo has
         // been applied (the server sends it first). A settle for anything else,
@@ -9086,6 +9118,10 @@ export function useAssistant({
           type: "error",
           message: msg.message,
         });
+        const settingsOwner = settingsRequestOwnersRef.current.get(
+          msg.requestId,
+        );
+        settingsRequestOwnersRef.current.delete(msg.requestId);
         if (mutation?.pullRequestCardId) {
           // The card is this failure's R5 home. If it is still on screen, do
           // not also turn the same refusal into the chat's global error. The
@@ -9119,6 +9155,27 @@ export function useAssistant({
             stateRef.current,
             arrivalConnectionRef.current,
             mutation.settingsControl,
+          );
+          return;
+        }
+        // Any other settings request's refusal (F009): one that outlived its
+        // write's lifecycle goes to the control it came from, in place on an
+        // override that is still the unit's latest request; an ordinary
+        // save's keeps its toast. Neither is the chat's error, and neither
+        // touches the chat's streams or run state.
+        if (settingsOwner !== undefined) {
+          if (settingsOwner.overrideKey !== undefined)
+            dispatch({
+              kind: "settingOverrideAnswered",
+              key: settingsOwner.overrideKey,
+              requestId: msg.requestId,
+              error: msg.message,
+            });
+          announceArrival(
+            msg,
+            stateRef.current,
+            arrivalConnectionRef.current,
+            settingsOwner.control,
           );
           return;
         }
@@ -9453,6 +9510,14 @@ export function useAssistant({
       });
       return descriptor;
     };
+    /** A settings action's local timeout, judged like a server refusal. */
+    const announceSettingsTimeout = (message: string, control: string) =>
+      announceArrival(
+        { type: "error", message },
+        stateRef.current,
+        arrivalConnectionRef.current,
+        control,
+      );
     /**
      * One override unit's "Only on this box" or "Use gateway value": busy
      * until its own terminal, then idle with the refusal (if any) on the
@@ -9464,12 +9529,15 @@ export function useAssistant({
       paths: string[],
     ) => {
       const key = settingOverrideKey(paths);
+      const control = settingOverrideControl(key);
       const requestId = mutationLifecycleRef.current.start({
-        context: { settingsControl: settingOverrideControl(key) },
+        context: { settingsControl: control },
         timeoutMs: MUTATION_SETTLE_TIMEOUT_MS,
         recover: () => {},
         disconnected: () => {},
-        terminal: (outcome, _context, id) =>
+        terminal: (outcome, _context, id) => {
+          // Decided: a copy still waiting for a socket never goes (F007).
+          socketRef.current?.withdraw(id);
           dispatch({
             kind: "settingOverrideAnswered",
             key,
@@ -9479,7 +9547,15 @@ export function useAssistant({
               : outcome.type === "timeout"
                 ? { error: SERVER_DID_NOT_ANSWER }
                 : {}),
-          }),
+          });
+          // In place while the control is on screen, else a toast (F010).
+          if (outcome.type === "timeout")
+            announceSettingsTimeout(SERVER_DID_NOT_ANSWER, control);
+        },
+      });
+      ownSettingsRequest(settingsRequestOwnersRef.current, requestId, {
+        control,
+        overrideKey: key,
       });
       dispatch({ kind: "settingOverrideRequested", key, requestId });
       send({ type, paths, requestId });
@@ -10279,11 +10355,19 @@ export function useAssistant({
           timeoutMs: MUTATION_SETTLE_TIMEOUT_MS,
           recover: () => {},
           disconnected: () => {},
-          terminal: (outcome) => {
+          terminal: (outcome, _context, id) => {
+            // Decided: a copy still waiting for a socket never goes (F007).
+            socketRef.current?.withdraw(id);
             // The toast is the only sign it worked: nothing in About changes
             // (`docs/messaging.md` "Success").
             if (outcome.type === "settled")
               showToast(REPLACE_DONE_TOAST, { tone: "success" });
+            // In the dialog while it is open, else a toast (F010).
+            if (outcome.type === "timeout")
+              announceSettingsTimeout(
+                REPLACE_FAILED_TEXT,
+                GATEWAY_REPLACE_CONTROL,
+              );
             onOutcome(
               outcome.type === "settled"
                 ? { type: "replaced" }
@@ -10295,6 +10379,9 @@ export function useAssistant({
             );
           },
         });
+        ownSettingsRequest(settingsRequestOwnersRef.current, requestId, {
+          control: GATEWAY_REPLACE_CONTROL,
+        });
         send({ type: "replaceGatewaySettings", requestId });
       },
       updateSettings: (patch) => {
@@ -10302,6 +10389,7 @@ export function useAssistant({
           { topic: "settings", objectIds: Object.keys(patch) },
           refetchSettings,
         );
+        ownSettingsRequest(settingsRequestOwnersRef.current, requestId);
         dispatch({ kind: "optimisticSettings", patch });
         send({ type: "updateSettings", patch, requestId });
       },
@@ -10333,6 +10421,7 @@ export function useAssistant({
         );
         // No optimistic settings patch: only the server's echo may enable a
         // skill. The dispatch records the outbound map, nothing the UI reads.
+        ownSettingsRequest(settingsRequestOwnersRef.current, requestId);
         dispatch({ kind: "skillTogglesSent", requestId, skills });
         send({ type: "updateSettings", patch: { skills }, requestId });
       },

@@ -44,6 +44,7 @@ import {
 } from "../lib/timezone.ts";
 import { AgentModelFields, applyModelSlotChange } from "./AgentModelFields.tsx";
 import { SettingSourceAdornment } from "./SettingSourceAdornment.tsx";
+import { MEMORY_LEARNING_MODE_LABELS } from "../lib/settingSources.ts";
 import type { SlotModelOption } from "../lib/credentialProfiles.ts";
 import { provenanceLabel, scopeLabel } from "./LoadedMemorySection.tsx";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -99,17 +100,17 @@ const LEARNING_MODES: {
 }[] = [
   {
     id: "off",
-    label: "Off",
+    label: MEMORY_LEARNING_MODE_LABELS["off"],
     help: "No automatic model calls. Existing memories are kept and still loaded.",
   },
   {
     id: "adaptive",
-    label: "Adaptive",
+    label: MEMORY_LEARNING_MODE_LABELS["adaptive"],
     help: "High-signal turns are processed promptly; the rest are batched. Recommended.",
   },
   {
     id: "every-turn",
-    label: "Every turn — experimental",
+    label: MEMORY_LEARNING_MODE_LABELS["every-turn"],
     help: "Process every eligible exchange. Still bounded by the global ceilings below.",
   },
 ];

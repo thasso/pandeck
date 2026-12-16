@@ -24,6 +24,7 @@ import {
   SOURCE_PER_BOX_LABEL,
   SOURCE_THIS_BOX_LABEL,
   USE_GATEWAY_ACTION_LABEL,
+  GATEWAY_OFFLINE_NOTE_UNTIMED,
   gatewayOfflineNote,
   gatewayValueHint,
   gatewayValueText,
@@ -139,7 +140,8 @@ export function SettingSourceAdornment({
 /**
  * S7, in place at the top of the page's content (never a banner,
  * `docs/messaging.md`): the gateway is unreachable and the shared values shown
- * are the last it sent. Only while the box follows a gateway profile.
+ * are the last it sent. Only while the box follows a gateway profile; S7b
+ * when no copy was saved yet, so there is no time to name.
  */
 export function GatewayOfflineNote({
   projection,
@@ -149,22 +151,31 @@ export function GatewayOfflineNote({
   const receivedAt = projection.sharedSettings?.receivedAt;
   if (
     projection.sharedSettings?.state !== "offline" ||
-    !projection.settingSources ||
-    receivedAt === undefined
+    !projection.settingSources
   )
     return null;
-  return <OfflineNote receivedAt={receivedAt} />;
+  return receivedAt === undefined ? (
+    <OfflineNoteFrame>{GATEWAY_OFFLINE_NOTE_UNTIMED}</OfflineNoteFrame>
+  ) : (
+    <OfflineNote receivedAt={receivedAt} />
+  );
 }
 
 function OfflineNote({ receivedAt }: { receivedAt: string }) {
   // "Today 09:00" becomes "Yesterday 09:00" without a new message.
   const now = useNow(60_000);
   return (
+    <OfflineNoteFrame>
+      {gatewayOfflineNote(receivedAtLabel(receivedAt, now))}
+    </OfflineNoteFrame>
+  );
+}
+
+function OfflineNoteFrame({ children }: { children: string }) {
+  return (
     <div className="mx-auto max-w-2xl px-6 pt-6">
       <Alert role="note">
-        <AlertDescription>
-          {gatewayOfflineNote(receivedAtLabel(receivedAt, now))}
-        </AlertDescription>
+        <AlertDescription>{children}</AlertDescription>
       </Alert>
     </div>
   );

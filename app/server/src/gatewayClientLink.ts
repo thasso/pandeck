@@ -469,8 +469,9 @@ export function startGatewayClientLink(
   const refused = (): Error => new GatewaySettingsWriteError("refused");
   /**
    * One write (Task-1652 PR2 AC8, AC9; PR3 AC7): the `offline` kind (S8) for
-   * any transport failure or a copy other than `fence`'s, `timedOut` too
-   * when the sent request got no answer by its bound, the `refused` kind
+   * any transport failure or a copy other than `fence`'s, marked
+   * `unanswered` once the request was sent (no answer by its bound, the
+   * connection ending first, the serving-cap refusal), the `refused` kind
    * (G1) for any edge refusal, undecodable answer or failed pre-check, with
    * only the code logged. Then the fenced, bounded wait for its echo, whose
    * outcome it answers.
@@ -512,7 +513,7 @@ export function startGatewayClientLink(
       settingsWriteUnretired = false;
     };
     let answer: { revisions: { id: string; revision: number }[] } | undefined;
-    let timedOut = false;
+    let unanswered: "timeout" | undefined;
     try {
       answer = await boundedToolRequest(
         target.connection,
@@ -522,7 +523,8 @@ export function startGatewayClientLink(
         decodeSettingsWriteAnswer,
         (code) => {
           log(`${method}: ${code}`);
-          timedOut = code === "timeout";
+          // `cancelled`: withdrawn before it was sent.
+          if (code === "timeout") unanswered = code;
           return undefined;
         },
         SETTINGS_READ_MS,
@@ -540,11 +542,13 @@ export function startGatewayClientLink(
       log(`${method}: ${failure(err)}`);
       // The serving-cap refusal is transport (S8) in any spelling; every
       // other peer code is the edge refusing the write (G1).
-      if (err instanceof WorkerRequestError && err.code.toLowerCase() !== BUSY)
-        throw refused();
-      throw offline();
+      const busy =
+        err instanceof WorkerRequestError && err.code.toLowerCase() === BUSY;
+      if (err instanceof WorkerRequestError && !busy) throw refused();
+      if (!sent) throw offline();
+      throw new GatewaySettingsWriteError("offline", busy ? "busy" : "ended");
     }
-    if (!answer) throw new GatewaySettingsWriteError("offline", timedOut);
+    if (!answer) throw new GatewaySettingsWriteError("offline", unanswered);
     const applied = await settingsMirror.awaitRevisions(
       target.fence,
       answer.revisions,

@@ -1200,12 +1200,19 @@ const MODEL_SLOT_LEAVES = [
   "credentialProfileId",
 ] as const;
 
+/** The model picker's list (Task-1652 PR3): hidden models and their order. */
+const MODEL_LIST_UNIT = ["models.hidden", "models.order"] as const;
+
 /**
  * The paths a per-box override of `path` covers (Task-1652): a model slot's
  * four leaves together, so a box never mixes its provider with the
- * gateway's model; any other path alone.
+ * gateway's model; `models.hidden` with `models.order`, the one model list;
+ * any other path alone. Setting or clearing an override covers the whole
+ * unit, and a save routes a unit with any overridden leaf to the box.
  */
 export function settingOverrideUnit(path: string): string[] {
+  if ((MODEL_LIST_UNIT as readonly string[]).includes(path))
+    return [...MODEL_LIST_UNIT];
   const dot = path.lastIndexOf(".");
   const leaf = path.slice(dot + 1);
   if (dot < 0 || !(MODEL_SLOT_LEAVES as readonly string[]).includes(leaf))

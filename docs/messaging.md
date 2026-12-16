@@ -252,7 +252,11 @@ that knows nothing about it. An error that carries no control key still falls to
 the staged send as before. Gateway settings actions (`settings.md` "On the
 Settings page") use the same mechanism: each override control claims
 `setting-override:<paths>` while its row is on the page, and About's Replace
-dialog claims `gateway-settings-replace` while it is open.
+dialog claims `gateway-settings-replace` while it is open. Their local 30 s
+timeouts are judged the same way, so a timeout whose control has left is a
+toast. A settings request keeps its owner after its lifecycle ends: a late
+refusal still reaches its control or a toast, and no settings refusal (an
+ordinary save's included, which stays a toast) is ever the viewed chat's error.
 
 A collection's load failure needs no claim: it is a condition, kept on the
 collection and rendered by the pane whenever the user arrives, on screen or not,

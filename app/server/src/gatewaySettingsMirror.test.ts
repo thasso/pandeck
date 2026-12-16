@@ -1353,6 +1353,8 @@ test("receivedAt stays the last persisted copy's time when writing a new copy fa
   );
 });
 
+// S7b's trigger (F014): the web renders this projection as the time-less note
+// (`settingSourceAdornment.test.tsx`).
 test("a cold box whose first cache write fails stays active, and offline after a disconnect, with no receivedAt", async () => {
   const h = harness();
   mkdirSync(dirname(h.cachePath), { recursive: true });

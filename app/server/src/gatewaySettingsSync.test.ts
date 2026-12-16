@@ -610,6 +610,7 @@ describe("AC5 pins and overrides", () => {
       });
       install(port.port);
       assert.equal(pin(), box);
+      const before = getSettings().permanentAssistant;
       if (how === "settings_update")
         await saveSettings(
           settingsPatchForWrites([
@@ -623,11 +624,16 @@ describe("AC5 pins and overrides", () => {
       }
       assert.deepEqual(port.writes, [], "the gateway pin is not written");
       // Still overridden, now to Automatic; the other override is intact.
+      // The slot is one unit (F008): its other leaves are kept on the box at
+      // the values the box used.
       assert.deepEqual(JSON.parse(readFileSync(OVERRIDES_PATH, "utf8")), {
         v: 1,
         overrides: {
           "permanentAssistant.credentialProfileId": "",
           "permanentAssistant.name": "Box name",
+          "permanentAssistant.provider": "claude",
+          "permanentAssistant.modelId": before.modelId ?? "",
+          "permanentAssistant.thinkingLevel": before.thinkingLevel,
         },
       });
       assert.equal(pin(), undefined, "the gateway pin is not used");
@@ -1125,15 +1131,22 @@ describe("F006: a save leaves untouched shared pins alone", () => {
     install(port.port);
     port.set({ capability: "unknown", connectedUserId: undefined });
     port.refuse = SHARED_SETTING_OFFLINE_TEXT;
+    const before = getSettings().permanentAssistant;
     await saveSettings(
       settingsPatchForWrites([
         { path: "permanentAssistant.credentialProfileId", value: "" },
       ]),
     );
     assert.deepEqual(port.writes, []);
+    // The slot is one unit (F008): the edit keeps its other leaves on the box.
     assert.deepEqual(JSON.parse(readFileSync(OVERRIDES_PATH, "utf8")), {
       v: 1,
-      overrides: { "permanentAssistant.credentialProfileId": "" },
+      overrides: {
+        "permanentAssistant.credentialProfileId": "",
+        "permanentAssistant.provider": CLAUDE_SDK_PROVIDER,
+        "permanentAssistant.modelId": before.modelId ?? "",
+        "permanentAssistant.thinkingLevel": before.thinkingLevel,
+      },
     });
     assert.equal(pin(), undefined);
   });
@@ -1328,6 +1341,194 @@ describe("PR3 AC4 overrides", () => {
         message: "The box's setting overrides can't be read.",
       });
     assert.equal(readFileSync(OVERRIDES_PATH, "utf8"), "{broken");
+  });
+});
+
+describe("F008 unit write routing", () => {
+  const LIST = ["models.hidden", "models.order"];
+  const NAMING = [
+    "sessionNaming.provider",
+    "sessionNaming.modelId",
+    "sessionNaming.thinkingLevel",
+    "sessionNaming.credentialProfileId",
+  ];
+
+  function overrides(values: Record<string, unknown>): void {
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    writeFileSync(OVERRIDES_PATH, JSON.stringify({ v: 1, overrides: values }));
+  }
+
+  async function account(name: string): Promise<string> {
+    const { createCredentialProfile, deleteCredentialProfile } =
+      await import("./credentialProfiles.ts");
+    const created = createCredentialProfile({ provider: "claude", name });
+    cleanups.push(() => deleteCredentialProfile(created.id));
+    return created.id;
+  }
+
+  test("set or clear of either list path covers both", async () => {
+    install(
+      fakePort({ "models.hidden": ["a:1"], "models.order": ["b:2"] }).port,
+    );
+    await setSettingOverrides(["models.hidden"]);
+    assert.deepEqual(storedOverrides(), {
+      "models.hidden": ["a:1"],
+      "models.order": ["b:2"],
+    });
+    await clearSettingOverrides(["models.order"]);
+    assert.deepEqual(storedOverrides(), {});
+    await setSettingOverrides(["models.order"]);
+    assert.deepEqual(Object.keys(storedOverrides()!).sort(), LIST);
+  });
+
+  for (const [kept, edited] of [
+    ["models.order", "models.hidden"],
+    ["models.hidden", "models.order"],
+    ["models.hidden", "models.hidden"],
+  ] as const)
+    test(`a partial list (${kept} only), then an edit of ${edited}: box writes only, the missing leaf kept at the gateway value it showed`, async () => {
+      overrides({ [kept]: ["box:kept"] });
+      const port = fakePort({
+        "models.hidden": ["gw:hidden"],
+        "models.order": ["gw:order"],
+      });
+      install(port.port);
+      const other = LIST.find((path) => path !== kept)!;
+      // Reads create no override: the missing leaf follows the gateway.
+      assert.equal(settingSource(kept)?.source, "box");
+      assert.equal(settingSource(other)?.source, "gateway");
+      getSettings();
+      assert.deepEqual(storedOverrides(), { [kept]: ["box:kept"] });
+
+      await saveSettings(
+        settingsPatchForWrites([{ path: edited, value: ["box:edit"] }]),
+      );
+      assert.deepEqual(port.writes, [], "no gateway write");
+      const gatewayValue = other === "models.hidden" ? "gw:hidden" : "gw:order";
+      assert.deepEqual(storedOverrides(), {
+        [kept]: edited === kept ? ["box:edit"] : ["box:kept"],
+        [other]: edited === other ? ["box:edit"] : [gatewayValue],
+      });
+      for (const path of LIST)
+        assert.equal(settingSource(path)?.source, "box", path);
+      // A later gateway change no longer reaches either leaf.
+      port.push({ "models.hidden": ["gw:2"], "models.order": ["gw:2"] });
+      await drain();
+      assert.deepEqual(storedOverrides()?.[other], [
+        edited === other ? "box:edit" : gatewayValue,
+      ]);
+    });
+
+  test("partial list offline: the edit still lands on the box", async () => {
+    overrides({ "models.order": ["box:kept"] });
+    const port = fakePort({ "models.hidden": ["gw:hidden"] });
+    install(port.port);
+    port.set({ state: "stale", connectedUserId: undefined });
+    await drain();
+    await saveSettings(
+      settingsPatchForWrites([{ path: "models.hidden", value: ["box:x"] }]),
+    );
+    assert.deepEqual(port.writes, []);
+    assert.deepEqual(storedOverrides(), {
+      "models.order": ["box:kept"],
+      "models.hidden": ["box:x"],
+    });
+  });
+
+  test("an unpartnered list edit still goes to the gateway", async () => {
+    const port = fakePort({ "models.order": ["gw:order"] });
+    install(port.port);
+    await saveSettings(
+      settingsPatchForWrites([{ path: "models.hidden", value: ["gw:x"] }]),
+    );
+    assert.deepEqual(port.writes, [[{ id: "models.hidden", value: ["gw:x"] }]]);
+    assert.equal(storedOverrides(), undefined);
+  });
+
+  for (const [kept, edit] of [
+    ["sessionNaming.thinkingLevel", { modelId: "synthetic-after" }],
+    ["sessionNaming.thinkingLevel", { provider: CLAUDE_SDK_PROVIDER }],
+    ["sessionNaming.modelId", { thinkingLevel: "high" }],
+    ["sessionNaming.credentialProfileId", { modelId: "synthetic-after" }],
+  ] as const)
+    test(`a slot overriding only ${kept}: a whole-slot edit of ${Object.keys(edit)[0]} goes to the box as the four leaves`, async () => {
+      overrides({
+        [kept]:
+          kept === "sessionNaming.thinkingLevel"
+            ? "low"
+            : kept === "sessionNaming.modelId"
+              ? "synthetic-box"
+              : "",
+      });
+      const port = fakePort({
+        "sessionNaming.provider": "claude",
+        "sessionNaming.modelId": "synthetic-before",
+        "sessionNaming.thinkingLevel": "medium",
+      });
+      install(port.port);
+      const before = getSettings().sessionNaming;
+      assert.equal(settingSource(kept)?.source, "box");
+      await saveSettings({ sessionNaming: { ...before, ...edit } });
+      assert.deepEqual(port.writes, [], "no gateway write");
+      const after = getSettings().sessionNaming;
+      for (const [leaf, value] of Object.entries(edit))
+        assert.equal(after[leaf as keyof typeof after], value, leaf);
+      const stored = storedOverrides()!;
+      assert.deepEqual(Object.keys(stored).sort(), [...NAMING].sort());
+      for (const path of NAMING) {
+        const leaf = path.slice("sessionNaming.".length) as keyof typeof after;
+        assert.equal(stored[path], after[leaf] ?? "", path);
+      }
+    });
+
+  test("a slot overriding only its thinking level: clearing the gateway's pin is captured on the box with the gateway's provider and model", async () => {
+    const pin = await account("Gateway pin");
+    overrides({ "permanentAssistant.thinkingLevel": "low" });
+    const port = fakePort({
+      "permanentAssistant.provider": "claude",
+      "permanentAssistant.credentialProfileId": pin,
+    });
+    install(port.port);
+    const before = getSettings().permanentAssistant;
+    assert.equal(before.credentialProfileId, pin);
+    await saveSettings(
+      settingsPatchForWrites([
+        { path: "permanentAssistant.credentialProfileId", value: "" },
+      ]),
+    );
+    assert.deepEqual(port.writes, [], "no gateway write");
+    assert.deepEqual(storedOverrides(), {
+      "permanentAssistant.provider": "claude",
+      "permanentAssistant.modelId": before.modelId ?? "",
+      "permanentAssistant.thinkingLevel": "low",
+      "permanentAssistant.credentialProfileId": "",
+    });
+    assert.equal(
+      getSettings().permanentAssistant.credentialProfileId,
+      undefined,
+    );
+  });
+
+  test("a partial slot offline: a model edit lands on the box", async () => {
+    overrides({ "sessionNaming.thinkingLevel": "low" });
+    const port = fakePort({
+      "sessionNaming.provider": "claude",
+      "sessionNaming.modelId": "synthetic-before",
+    });
+    install(port.port);
+    port.set({ state: "stale", connectedUserId: undefined });
+    await drain();
+    await saveSettings(
+      settingsPatchForWrites([
+        { path: "sessionNaming.modelId", value: "synthetic-after" },
+      ]),
+    );
+    assert.deepEqual(port.writes, []);
+    assert.equal(
+      storedOverrides()?.["sessionNaming.modelId"],
+      "synthetic-after",
+    );
+    assert.equal(storedOverrides()?.["sessionNaming.provider"], "claude");
   });
 });
 

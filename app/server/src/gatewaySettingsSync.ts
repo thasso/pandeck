@@ -395,9 +395,7 @@ function uninitializedIdentity(owner: object): Identity | undefined {
 
 const writeFailure = (err: unknown): string =>
   err instanceof GatewaySettingsWriteError
-    ? err.timedOut
-      ? "timeout"
-      : err.kind
+    ? (err.unanswered ?? err.kind)
     : "error";
 
 /** Queues one attempt for an identity that has not had one. */
@@ -538,10 +536,11 @@ export function clearSettingOverrides(paths: readonly string[]): Promise<void> {
  * About's Replace (AC8): the gateway profile becomes this box's raw shared
  * values (`replace` keeps `@profile` and drops every other path), fenced to
  * the copy it was planned for. Every box's overrides stay. C2 while not
- * live, when the write was not sent or the connection ended before its
- * answer; C5 when a source cannot be read; C4 when the gateway refuses,
- * answers unreadably or not by the request bound. An accepted replace succeeds even while its echo is
- * unconfirmed; its effects then wait for the applied state.
+ * live or when the write was not sent; C5 when a source cannot be read; C4
+ * when the sent write gets no accepted answer (a refusal, an unreadable
+ * answer, none by the request bound or before the connection ends). An
+ * accepted replace succeeds even while its echo is unconfirmed; its effects
+ * then wait for the applied state.
  */
 export function replaceGatewaySettings(): Promise<void> {
   return enqueue(async () => {
@@ -563,8 +562,10 @@ export function replaceGatewaySettings(): Promise<void> {
         fence: fenceOf(identity),
       }));
     } catch (err) {
-      // C2 only when it was not sent or the connection ended first; a
-      // refusal, an unreadable answer or no answer in time is C4.
+      // C2 only when the write was never sent (offline, or the copy changed
+      // first). Once sent, anything but an accepted answer is C4: a refusal
+      // (the serving cap's included), an unreadable answer, or none before
+      // the request bound or the connection's end.
       const kind = writeFailure(err);
       log(`replacing the settings profile failed (${kind})`);
       throw new SettingsActionError(
@@ -665,9 +666,20 @@ export function saveActive(
     const { appPatch, integrationPatches } = patches();
     const upserts: { id: string; value: unknown }[] = [];
     const overrides = new Map<string, unknown>();
+    // A unit's leaves this box does not override yet, kept at the values it
+    // uses now (as "Only on this box" would) before the edit applies.
+    const missing = new Set<string>();
+    // By unit (F008): an edit to any leaf of a unit the box overrides even in
+    // part goes to the box, never to the gateway.
     const route = (path: string, value: unknown): void => {
-      if (boxOverridesPath(path)) overrides.set(path, value);
-      else upserts.push({ id: path, value });
+      const unit = settingOverrideUnit(path);
+      const kept = unit.filter(boxOverridesPath);
+      if (kept.length === 0) {
+        upserts.push({ id: path, value });
+        return;
+      }
+      for (const leaf of unit) if (!kept.includes(leaf)) missing.add(leaf);
+      overrides.set(path, value);
     };
 
     // App sections: next effective values against the current resolved ones.
@@ -743,6 +755,9 @@ export function saveActive(
       if (Object.keys(rest).length > 0) writes.push([section, rest]);
     }
 
+    // Read before anything is written: the values the box uses now.
+    const captured = effectiveValues([...missing]);
+
     // The gateway first: a refusal writes nothing and leaves `B` alone.
     if (upserts.length > 0) await writeGatewaySettings(upserts);
 
@@ -750,7 +765,7 @@ export function saveActive(
     let writeError: unknown;
     let writeFailed = false;
     try {
-      rewriteBoxOverrides(overrides);
+      rewriteBoxOverrides(overrides, captured);
       if (disk) {
         for (const key of appKeys) forced.add(key);
         writeStoredAppSettings(disk);

@@ -90,6 +90,7 @@ import { getSettings } from "./settings.ts";
 import { encodeServerFrame } from "./serverFrames.ts";
 import { saveSettings, type SettingsChange } from "./settingsService.ts";
 import {
+  GatewaySettingsWriteError,
   SettingsActionError,
   sharedSettingsProjection,
 } from "./gatewaySettingsResolution.ts";
@@ -3861,7 +3862,11 @@ export class Connection implements Viewer {
     } catch (err) {
       this.send({
         type: "error",
-        message: `Failed to save settings: ${errorText(err)}`,
+        // S8 and G1 are fixed user text, shown as they are (Task-1652 D7).
+        message:
+          err instanceof GatewaySettingsWriteError
+            ? err.message
+            : `Failed to save settings: ${errorText(err)}`,
       });
     }
   }

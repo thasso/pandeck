@@ -176,6 +176,7 @@ import {
   settingSourceContextValue,
 } from "./SettingSourceAdornment.tsx";
 import {
+  MERGE_STRATEGY_LABELS,
   NO_SETTING_SOURCES,
   type GatewayReplaceOutcome,
   type SettingOverrideAction,
@@ -2345,15 +2346,11 @@ function WorktreesSection({ models, settings, onUpdate }: AgentSectionProps) {
             }
             className="w-full"
           >
-            <option value="squash">
-              Squash — one commit on the base branch
-            </option>
-            <option value="merge">
-              Merge commit — keep individual commits
-            </option>
-            <option value="rebase">
-              Rebase + fast-forward — linear history
-            </option>
+            {Object.entries(MERGE_STRATEGY_LABELS).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
           </NativeSelect>
         </Field>
       </SettingsCard>

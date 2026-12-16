@@ -25,10 +25,13 @@ import {
   OVERRIDE_INACTIVE_TEXT,
   REPLACE_OFFLINE_TEXT,
   REPLACE_REFUSED_TEXT,
+  SHARED_SETTING_OFFLINE_TEXT,
+  SHARED_SETTING_REFUSED_TEXT,
   type GatewaySettingsPort,
   type GatewaySettingsView,
 } from "./gatewaySettingsResolution.ts";
 import { installGatewaySettings } from "./gatewaySettingsSync.ts";
+import { getSettings } from "./settings.ts";
 import { validateClientMessage } from "./validateClientMessage.ts";
 
 const OVERRIDES_PATH = join(DATA_DIR, "settings", "box-overrides.json");
@@ -66,8 +69,14 @@ const terminals = (sent: ServerMessage[], requestId: string) =>
       message.requestId === requestId,
   );
 
-/** An installed port whose profile is initialized; mode writes refused. */
-function installActive(values: Record<string, unknown> = {}): void {
+/**
+ * An installed port whose profile is initialized; every write fails with
+ * `failure` (mode writes refused by default).
+ */
+function installActive(
+  values: Record<string, unknown> = {},
+  failure: "offline" | "refused" = "refused",
+): void {
   let revision = 0;
   const view: GatewaySettingsView = {
     capability: "supported",
@@ -86,7 +95,7 @@ function installActive(values: Record<string, unknown> = {}): void {
   const port: GatewaySettingsPort = {
     view: () => view,
     subscribe: () => () => {},
-    write: () => Promise.reject(new GatewaySettingsWriteError("refused")),
+    write: () => Promise.reject(new GatewaySettingsWriteError(failure)),
   };
   cleanups.push(installGatewaySettings(port));
 }
@@ -284,5 +293,46 @@ describe("PR3 an installed port", () => {
       logged.join("\n"),
     );
     assert.ok(!logged.some((line) => line.includes(DATA_DIR)));
+  });
+});
+
+describe("F013 an ordinary settings save", () => {
+  for (const [failure, text] of [
+    ["offline", SHARED_SETTING_OFFLINE_TEXT],
+    ["refused", SHARED_SETTING_REFUSED_TEXT],
+  ] as const)
+    test(`a shared edit the gateway write fails ${failure} answers that fixed text as it is, once`, async () => {
+      installActive({ "profile.displayName": "GW" }, failure);
+      const { connection, sent } = connect();
+      await connection.handle({
+        type: "updateSettings",
+        patch: { profile: { ...getSettings().profile, displayName: "Box" } },
+        requestId: "save",
+      });
+      assert.deepEqual(terminals(sent, "save"), [
+        { type: "error", message: text, requestId: "save" },
+      ]);
+    });
+
+  test("any other failure keeps the generic prefix", async () => {
+    // Local mode: app.json cannot be written (its temporary file is a
+    // directory).
+    mkdirSync(`${APP_SETTINGS_PATH}.tmp`, { recursive: true });
+    cleanups.push(() =>
+      rmSync(`${APP_SETTINGS_PATH}.tmp`, { recursive: true, force: true }),
+    );
+    const { connection, sent } = connect();
+    await connection.handle({
+      type: "updateSettings",
+      patch: { profile: { ...getSettings().profile, displayName: "Box" } },
+      requestId: "local",
+    });
+    const [terminal, ...rest] = terminals(sent, "local");
+    assert.deepEqual(rest, []);
+    assert.equal(terminal?.type, "error");
+    assert.match(
+      (terminal as { message: string }).message,
+      /^Failed to save settings: /,
+    );
   });
 });
