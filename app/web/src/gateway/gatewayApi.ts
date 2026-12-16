@@ -30,6 +30,9 @@ import {
   decodeGatewayUiSlack,
   decodeGatewayUiSlackConnectStart,
   decodeGatewayUiTools,
+  decodeGatewayUiMcpAuthorization,
+  decodeGatewayUiMcpConnections,
+  decodeGatewayUiMcpRedirect,
   GATEWAY_UI_CSRF_HEADER,
   type GatewayUiAccount,
   type GatewayUiAtlassian,
@@ -52,6 +55,9 @@ import {
   type GatewayUiRequests,
   type GatewayUiSlack,
   type GatewayUiTools,
+  type GatewayUiMcpAuthorization,
+  type GatewayUiMcpConnections,
+  type GatewayUiMcpDecision,
   type GatewayUiToolSet,
 } from "@assistant/shared/gatewayUi";
 
@@ -480,4 +486,52 @@ export async function setTool(
 ): Promise<GatewayUiTools> {
   const response = await post("/api/tools/set", request);
   return decoded(decodeGatewayUiTools(await response.json()));
+}
+
+/** The user's direct `/mcp` connections, or `null` where the gateway offers none. */
+export async function fetchMcpConnections(
+  _key: string,
+  signal: AbortSignal,
+): Promise<GatewayUiMcpConnections | null> {
+  try {
+    return decoded(
+      decodeGatewayUiMcpConnections(await get("/api/mcp/connections", signal)),
+    );
+  } catch (err) {
+    if (err instanceof GatewayApiError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+/** Replaces a connection's scopes; the next `/mcp` call uses them. */
+export async function setMcpScopes(
+  grantId: string,
+  scopes: string[],
+): Promise<GatewayUiMcpConnections> {
+  const response = await post("/api/mcp/connections/set", { grantId, scopes });
+  return decoded(decodeGatewayUiMcpConnections(await response.json()));
+}
+
+/** Ends a connection and its tokens now. */
+export async function revokeMcpConnection(
+  grantId: string,
+): Promise<GatewayUiMcpConnections> {
+  const response = await post("/api/mcp/connections/revoke", { grantId });
+  return decoded(decodeGatewayUiMcpConnections(await response.json()));
+}
+
+/** What a harness's authorization request asks for. */
+export async function describeMcpAuthorization(
+  request: string,
+): Promise<GatewayUiMcpAuthorization> {
+  const response = await post("/api/mcp/authorize/describe", { request });
+  return decoded(decodeGatewayUiMcpAuthorization(await response.json()));
+}
+
+/** Approves (with these scopes) or denies; answers where the browser goes. */
+export async function decideMcpAuthorization(
+  decision: GatewayUiMcpDecision,
+): Promise<string> {
+  const response = await post("/api/mcp/authorize/decide", decision);
+  return decoded(decodeGatewayUiMcpRedirect(await response.json())).redirect;
 }

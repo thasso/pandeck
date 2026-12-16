@@ -963,6 +963,7 @@
               context7 = false;
               braveSearch = false;
               tempo = true;
+              mcpOAuth = false;
               slack = { userTokens = true; };
               atlassian = { site = "example.atlassian.net"; emailFromSignIn = false; };
               google = { clientId = "google-id"; };
@@ -1613,7 +1614,7 @@
             keyFile = if ogGeneratedTls then "${ogUiTlsDir}/key.pem" else og.ui.keyFile;
             oidc = { inherit (og.ui.oidc) issuer clientId; };
             allow = { inherit (og.ui.allow) emails emailDomains claims; };
-            inherit (og.ui) githubPersonalTokens context7 braveSearch tempo;
+            inherit (og.ui) githubPersonalTokens context7 braveSearch tempo mcpOAuth;
           } // lib.optionalAttrs (og.ui.forgejo.baseUrl != null) {
             forgejo = { inherit (og.ui.forgejo) baseUrl; };
           } // lib.optionalAttrs og.ui.slackUserTokens {
@@ -2394,6 +2395,11 @@ EOF
                   type = lib.types.bool;
                   default = false;
                   description = "Offer the page's Tempo API token card and forward clients' Tempo requests with the stored token.";
+                };
+                mcpOAuth = lib.mkOption {
+                  type = lib.types.bool;
+                  default = false;
+                  description = "Serve the gateway's tools at <publicOrigin>/mcp to harnesses that sign in with OAuth on the page (docs/gateway-mcp.md), with the page's Connected apps card. Changes require an edge restart.";
                 };
                 forgejo.baseUrl = lib.mkOption {
                   type = lib.types.nullOr lib.types.str;

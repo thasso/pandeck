@@ -58,6 +58,8 @@ import {
   type UserOperations,
 } from "./gateway/userOperations.ts";
 import type { EdgeTools } from "./gateway/edgeTools.ts";
+import type { McpGrant, McpTokens } from "./gateway/mcpGrants.ts";
+import type { GatewayWebMcp } from "./gatewayWeb/mcpOAuth.ts";
 import { PAGE_LIMIT, type RequestLog } from "./gateway/requestLog.ts";
 import type { IntegrationClients } from "./gateway/integrationClients.ts";
 import type { LoginDrivers } from "./gateway/vaultPort.ts";
@@ -500,6 +502,50 @@ function webTools(
   };
 }
 
+/** The page's view of direct `/mcp` connections (`mcpOAuth.ts`). */
+function webMcp(
+  listener: Pick<
+    RunningClientListener,
+    "mcpGrants" | "mcpScopes" | "handleGrantMcp"
+  >,
+): GatewayWebMcp {
+  const grants = listener.mcpGrants;
+  const tokens = (answer: McpTokens) => ({
+    accessToken: answer.accessToken,
+    refreshToken: answer.refreshToken,
+    expiresIn: answer.expiresIn,
+    scopes: answer.grant.scopes,
+  });
+  const view = (grant: McpGrant) => ({
+    id: grant.id,
+    clientName: grant.clientName,
+    scopes: [...grant.scopes],
+    createdAt: grant.createdAt,
+    lastUsedAt: grant.lastUsedAt,
+    expiresAt: grant.expiresAt,
+  });
+  return {
+    scopes: () => listener.mcpScopes(),
+    create: (input) => {
+      const answer = grants.create(input);
+      return answer === "limit_reached" ? answer : tokens(answer);
+    },
+    refresh: (refreshToken, clientId) => {
+      const answer = grants.refresh(refreshToken, clientId);
+      return answer && tokens(answer);
+    },
+    authenticate: (accessToken) => {
+      const grant = grants.authenticate(accessToken);
+      return grant && { userId: grant.userId, grantId: grant.id };
+    },
+    serve: (req, res, grant) => listener.handleGrantMcp(req, res, grant),
+    list: (userId) => grants.list(userId).map(view),
+    setScopes: (userId, grantId, scopes) =>
+      grants.setScopes(userId, grantId, scopes),
+    revoke: (userId, grantId) => grants.revoke(userId, grantId),
+  };
+}
+
 function webClients(operations: UserOperations): GatewayWebClients {
   const call = <T>(run: () => T): T => {
     try {
@@ -775,6 +821,7 @@ export async function startEdge(
           clients: webClients(edge.userOperations),
           requests: webRequests(gateway.requests),
           tools: webTools(edge),
+          ...(ui.mcpOAuth ? { mcp: webMcp(edge) } : {}),
           log: (line) => console.log(`[gateway] ${line}`),
           ...(options.bindHost ? { bindHost: options.bindHost } : {}),
           ...(extras.oidcTestOptions

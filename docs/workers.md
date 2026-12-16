@@ -6559,6 +6559,83 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
     a request with any name and send its link. The code comparison, the labelled
     claims, the address, the age, the consequence text and the 10 minute expiry
     mitigate it.
+- **Direct `/mcp` connections** (OAuth sign-in; user guide
+  [gateway-mcp.md](gateway-mcp.md)). Only with the page config's
+  `mcpOAuth: true`; otherwise every route below answers 404. A harness on any
+  computer is given `<publicOrigin>/mcp` and signs in with the MCP authorization
+  flow; the page's listener is both the resource server and the authorization
+  server (`gatewayWeb/mcpOAuth.ts`), and the edge keeps the grants
+  (`gateway/mcpGrants.ts`). No relay and no client certificate are involved, so
+  a token is not bound to a machine: it works wherever it is copied until it
+  expires or is revoked.
+  - **Discovery.** `GET /.well-known/oauth-protected-resource[/mcp]` (RFC 9728:
+    `resource` `<publicOrigin>/mcp`, the origin as authorization server, the
+    scopes) and `GET /.well-known/oauth-authorization-server` (RFC 8414: S256
+    only, `none` client authentication, authorization code and refresh token
+    grants, `iss` in the authorization response).
+  - **Registration** (`POST /oauth/register`, RFC 7591) stores nothing: the
+    client id is `pgmc_` and the base64url of the harness's cleaned name (at
+    most 100 characters, `MCP client` if none) and its callback URLs (1-5, each
+    at most 200 characters). Every callback must be `http` on `127.0.0.1`,
+    `localhost` or `[::1]` with no credentials or fragment, else 400
+    `invalid_redirect_uri`; so a code only ever reaches the computer the browser
+    runs on. Any `Origin` is refused 403; bodies above 8 KiB 413.
+  - **Authorization** (`GET /oauth/authorize`). An unknown client id or a
+    callback the client did not register (the port may differ, RFC 8252 7.3)
+    answers a fixed 400 page and never redirects. Otherwise a wrong
+    `response_type`, a missing or non-S256 PKCE challenge, a `state` over 1024
+    characters or a `resource` other than the endpoint redirect to the callback
+    with the OAuth error, `state` and `iss`. A good request answers
+    `303 /#mcp-authorize=<request>`: the checked request, base64url, only in the
+    fragment. The page moves it to `sessionStorage` (so it survives sign-in) and
+    clears the address, as for enrollment links.
+  - **Consent** (behind the session and the mutation gate, 16 KiB bodies).
+    `POST /api/mcp/authorize/describe {request}` checks the request again and
+    answers the harness's name, the callback's `host:port`, every scope and the
+    read scopes as defaults.
+    `POST /api/mcp/authorize/decide {request, approve, scopes}` answers
+    `{redirect}`: with `approve: false` the callback with `error=access_denied`;
+    otherwise a non-empty subset of the scopes `/mcp` has (else 400) mints a
+    code (32 random bytes, kept hashed in memory, five minutes, at most 16 per
+    user and 256 in all, else 503) bound to the user, client id, callback, PKCE
+    challenge and scopes, and answers the callback with `code`, `state` and
+    `iss`. The page then navigates there.
+  - **Scopes** are `<integration>:<effect>`: a tool's name up to its first `_`
+    and its read or write effect, over the tools `/mcp` admits (the exposure
+    catalog's `/mcp` cells). A scope covers tools of that kind the edge gains
+    later.
+  - **Tokens** (`POST /oauth/token`, form-encoded, 8 KiB, any `Origin` refused,
+    `client_id` in the body or as an HTTP Basic user name, `no-store`). An
+    `authorization_code` grant takes the code once, whatever the outcome, and
+    needs the same client id and callback and a verifier whose S256 is the
+    challenge, else `invalid_grant`; it creates the grant (at most 50 live per
+    user and 2000 in all, else `access_denied`). A `refresh_token` grant needs a
+    live refresh token issued to the same client id, else `invalid_grant`.
+    Either answers a `pgmat_` access token (one hour, memory only, at most two
+    live per grant, so an edge restart makes harnesses refresh) and a new
+    `pgmrt_` refresh token, which replaces the old one: a refresh token works
+    once, for 30 days, and never past the grant's 90th day. A store failure
+    answers 503 `temporarily_unavailable` and changes nothing.
+  - **Grants** live in `mcpGrants.json` under the edge's state directory, mode
+    0600 through the private atomic writer: id, user, the client id's SHA-256,
+    name, scopes, times and the refresh token's SHA-256; never a token or client
+    id. A grant past its refresh window or 90 days is dropped on the next write.
+    An unreadable file is logged
+    (`mcpGrants.json unreadable; starting without MCP grants`) and starts empty.
+  - **`/mcp`** (any method). Any `Origin` 403; no or an unknown, expired or
+    revoked `Authorization: Bearer` access token 401 with
+    `WWW-Authenticate: Bearer resource_metadata="<publicOrigin>/.well-known/oauth-protected-resource/mcp"`.
+    A live one runs the edge's `/mcp` handler (`handleGrantMcp`) as the grant's
+    user with that user's credentials, the caller named `grant <id>` in tool log
+    lines. A tool is listed and runs only if its scope is in the grant and the
+    user's `/mcp` switch is on, both read per call. The socket may idle 170 s,
+    past the exchange's own bound, and is back to 10 s when the response closes.
+  - **Connected apps** (`GET /api/mcp/connections`: the endpoint, the scopes,
+    the user's live grants without tokens;
+    `POST /api/mcp/connections/set {grantId, scopes}` replaces a grant's scopes
+    with any subset, from the next call;
+    `POST /api/mcp/connections/revoke {grantId}` ends it and its tokens at
+    once). Another user's or an ended grant answers 404 `unknown_grant`.
 - **Logs.** Only `ui sign-in: ok user=<id> (existing|created|bound)`,
   `ui sign-in: denied`,
   `ui sign-in: failed (discovery|exchange|keys|signature|claims|state|registry)`
@@ -6573,7 +6650,12 @@ Slack, `GATEWAY_DEV_NO_GITHUB=1` one that does not offer GitHub,
   `ui enrollments: miss cap reached`,
   `ui tools: set ok user=<id> tool=<name> channel=<channel> on|off|default`,
   `ui tools: set refused (unknown_tool|unavailable_channel) user=<id>` and
-  `ui tools: set failed user=<id>`, and the sign-ins'
+  `ui tools: set failed user=<id>`, `ui mcp: approved user=<id> scopes=<n>`,
+  `ui mcp: denied|revoked user=<id>`, `ui mcp: scopes set user=<id> scopes=<n>`,
+  `ui mcp: connected user=<id>`,
+  `ui mcp: code refused|refresh refused|refresh failed`,
+  `ui mcp: grant failed|grant refused (limit) user=<id>`,
+  `ui mcp: store unavailable user=<id>`, and the sign-ins'
   `ui atlassian|slack|github|google connect: …` lines above, beside the login
   manager's own `login <id> (account <id>): <state>`; never an email, code,
   state, nonce, verifier, token, cookie, secret, query, pasted code, login URL,

@@ -86,6 +86,13 @@ export interface GatewayWebConfig {
    * `tempo.api`, which answers `tempo_not_offered` with it off.
    */
   tempo?: boolean;
+  /**
+   * Direct `/mcp` with OAuth sign-in (`docs/gateway-mcp.md`): `true` serves
+   * `<publicOrigin>/mcp`, the OAuth discovery documents, `/oauth/*` and the
+   * page's Connected apps card. Absent or `false` (the default), all of them
+   * answer 404. Read once at edge start.
+   */
+  mcpOAuth?: boolean;
 }
 
 interface ForgejoPreset {
@@ -590,6 +597,8 @@ export function loadGatewayWebConfig(file: string): GatewayWebConfig {
     refuse("braveSearch must be true or false");
   const tempo = raw.tempo === undefined ? false : raw.tempo;
   if (typeof tempo !== "boolean") refuse("tempo must be true or false");
+  const mcpOAuth = raw.mcpOAuth === undefined ? false : raw.mcpOAuth;
+  if (typeof mcpOAuth !== "boolean") refuse("mcpOAuth must be true or false");
 
   const certPem = pem(raw.certFile, "certFile");
   const keyPem = pem(raw.keyFile, "keyFile");
@@ -616,6 +625,7 @@ export function loadGatewayWebConfig(file: string): GatewayWebConfig {
     context7,
     braveSearch,
     tempo,
+    mcpOAuth,
   };
 }
 

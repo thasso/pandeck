@@ -159,6 +159,7 @@ import {
   type ToolChannel,
   type ToolExposure,
 } from "./toolExposure.ts";
+import { openMcpGrants, type McpGrants } from "./mcpGrants.ts";
 import {
   openSettingsProfiles,
   type SettingsEvent,
@@ -533,7 +534,55 @@ export interface RunningClientListener {
    * changed (`tools.changed`), after a successful set.
    */
   toolsChanged(userId: string): void;
+  /** Direct `/mcp` connections' grants (`mcpGrants.ts`), for the page. */
+  readonly mcpGrants: McpGrants;
+  /** Every scope `/mcp` has a tool for, with those tools, sorted. */
+  mcpScopes(): McpScope[];
+  /**
+   * `/mcp` for a direct connection the page's OAuth gate authenticated: the
+   * same handler as an enrolled client's, as the grant's user, offering only
+   * tools the user's `/mcp` switches and the grant's scopes both allow.
+   */
+  handleGrantMcp(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    grant: { userId: string; grantId: string },
+  ): void;
   close(): Promise<void>;
+}
+
+/** One scope a direct `/mcp` connection can be granted. */
+interface McpScope {
+  scope: string;
+  integration: string;
+  effect: "read" | "write";
+  tools: string[];
+}
+
+/** `<integration>:<effect>`, the integration being the name's first word. */
+function mcpScopeName(name: string, effect: "read" | "write"): string {
+  return `${name.split("_", 1)[0]}:${effect}`;
+}
+
+function mcpScopes(scopeOf: ReadonlyMap<string, string>): McpScope[] {
+  const byScope = new Map<string, McpScope>();
+  for (const [name, scope] of scopeOf) {
+    const [integration, effect] = scope.split(":") as [
+      string,
+      "read" | "write",
+    ];
+    const entry = byScope.get(scope) ?? {
+      scope,
+      integration,
+      effect,
+      tools: [],
+    };
+    entry.tools.push(name);
+    byScope.set(scope, entry);
+  }
+  return [...byScope.values()]
+    .map((entry) => ({ ...entry, tools: entry.tools.sort() }))
+    .sort((a, b) => a.scope.localeCompare(b.scope));
 }
 
 /** The peer's certificate identity on an authorized mutual-TLS socket. */
@@ -675,10 +724,15 @@ export async function startClientListener(
   );
   const registry = new ClientRegistry(deps.stateDir, now, log);
   // The edge's tools are fixed at its start, so the policy's catalog is.
-  const toolExposure = openToolExposure(
-    deps.stateDir,
-    exposureCatalog(deps.tools?.host),
-    log,
+  const catalog = exposureCatalog(deps.tools?.host);
+  const toolExposure = openToolExposure(deps.stateDir, catalog, log);
+  // Direct `/mcp` connections (`docs/gateway-mcp.md`): their grants, and the
+  // scope each `/mcp` tool falls under, `<integration>:<effect>`.
+  const mcpGrants = openMcpGrants(deps.stateDir, now, log);
+  const mcpScopeOf = new Map(
+    catalog
+      .filter((entry) => entry.mcp)
+      .map((entry) => [entry.name, mcpScopeName(entry.name, entry.effect)]),
   );
   // Each user's settings profile (Task-1652); its `seq` lives only here.
   const settingsProfiles = openSettingsProfiles(deps.stateDir, log);
@@ -1049,14 +1103,14 @@ export async function startClientListener(
    * (Task-1620), else the `slack` OAuth record; never both.
    */
   const vaultCredential =
-    (client: GatewayClient) =>
+    (userId: string) =>
     (
       integration: "atlassian" | "slack" | "github" | "google",
       signal: AbortSignal,
     ): Promise<CredentialOutcome> =>
       deps.vault
         .integrationGet(
-          client.userId,
+          userId,
           integration === "slack" && slackUserTokens
             ? "slack-token"
             : integration,
@@ -1068,13 +1122,13 @@ export async function startClientListener(
    * and with the switch on (Task-1566) their GitHub personal access token
    * record; with it off the caller has no token read at all.
    */
-  const toolCredentials = (client: GatewayClient) => ({
-    credential: vaultCredential(client),
+  const toolCredentials = (userId: string) => ({
+    credential: vaultCredential(userId),
     ...(githubPersonalTokens
       ? {
           githubPat: (signal: AbortSignal): Promise<CredentialOutcome> =>
             deps.vault
-              .integrationGet(client.userId, "github-pat", { signal })
+              .integrationGet(userId, "github-pat", { signal })
               .catch(() => ({ ok: false, unavailable: true })),
           githubCoverage: (
             accessToken: string,
@@ -1369,7 +1423,7 @@ export async function startClientListener(
       encodeClientMessage(
         await toolHost().jiraApi(decodeJiraApiRequest(payload), {
           clientId: client.id,
-          ...toolCredentials(client),
+          ...toolCredentials(client.userId),
           signal,
           ...(context
             ? {
@@ -1470,7 +1524,7 @@ export async function startClientListener(
       const answer = await toolHost().callForClient(name, args, {
         clientId: client.id,
         exposed: exposedFor(client, "pandeck"),
-        ...toolCredentials(client),
+        ...toolCredentials(client.userId),
         signal,
         ...(context ? { onSettled: (fn) => context.onSettled(fn, drain) } : {}),
       });
@@ -1491,7 +1545,7 @@ export async function startClientListener(
           {
             clientId: client.id,
             exposed: exposedFor(client, "pandeck"),
-            ...toolCredentials(client),
+            ...toolCredentials(client.userId),
             signal,
           },
           ...(uploads ? [{ uploads }] : []),
@@ -1523,7 +1577,7 @@ export async function startClientListener(
           {
             clientId: client.id,
             exposed: exposedFor(client, "pandeck"),
-            ...toolCredentials(client),
+            ...toolCredentials(client.userId),
             signal,
             ...(scope && context
               ? {
@@ -1808,7 +1862,7 @@ export async function startClientListener(
     tools.handleMcp(req, res, {
       clientId: client.id,
       exposed: exposedFor(client, "mcp"),
-      ...toolCredentials(client),
+      ...toolCredentials(client.userId),
     });
   };
 
@@ -2447,6 +2501,29 @@ export async function startClientListener(
     accountsChanged,
     toolExposure,
     toolsChanged,
+    mcpGrants,
+    mcpScopes: () => mcpScopes(mcpScopeOf),
+    handleGrantMcp(req, res, grant) {
+      if (!deps.tools) {
+        req.resume();
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "not found" }));
+        return;
+      }
+      // The user's `/mcp` switch and the grant's scopes, both read per call.
+      deps.tools.handleMcp(req, res, {
+        clientId: `grant ${grant.grantId}`,
+        exposed: (name) => {
+          const scope = mcpScopeOf.get(name);
+          return (
+            scope !== undefined &&
+            toolExposure.allows(grant.userId, "mcp", name) &&
+            (mcpGrants.scopesOf(grant.grantId)?.includes(scope) ?? false)
+          );
+        },
+        ...toolCredentials(grant.userId),
+      });
+    },
     async close() {
       clearInterval(revocations);
       relayDedup.close();

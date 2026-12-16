@@ -1,0 +1,157 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, test } from "vitest";
+import {
+  MCP_ACCESS_TTL_MS,
+  MCP_GRANT_MAX_AGE_MS,
+  MCP_REFRESH_TTL_MS,
+  openMcpGrants,
+  type McpTokens,
+} from "./mcpGrants.ts";
+
+const dirs: string[] = [];
+afterEach(() => {
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+function setup() {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-grants-"));
+  dirs.push(dir);
+  let at = 1_000_000;
+  const clock = { now: () => at, advance: (ms: number) => (at += ms) };
+  const logs: string[] = [];
+  const open = () => openMcpGrants(dir, clock.now, (line) => logs.push(line));
+  return { dir, clock, logs, open };
+}
+
+const CLIENT = "pgmc_client-a";
+const input = (userId = "u1") => ({
+  userId,
+  clientId: CLIENT,
+  clientName: "Harness",
+  scopes: ["jira:read"],
+});
+
+function created(answer: McpTokens | "limit_reached"): McpTokens {
+  assert.notEqual(answer, "limit_reached");
+  return answer as McpTokens;
+}
+
+test("a grant's access token authenticates, and only for an hour", () => {
+  const { clock, open } = setup();
+  const grants = open();
+  const tokens = created(grants.create(input()));
+  assert.match(tokens.accessToken, /^pgmat_[A-Za-z0-9_-]{43}$/);
+  assert.match(tokens.refreshToken, /^pgmrt_[A-Za-z0-9_-]{43}$/);
+  assert.equal(tokens.expiresIn, 3600);
+  assert.equal(grants.authenticate(tokens.accessToken)?.userId, "u1");
+  assert.equal(grants.authenticate(tokens.refreshToken), undefined);
+  assert.equal(grants.authenticate("pgmat_" + "x".repeat(43)), undefined);
+  clock.advance(MCP_ACCESS_TTL_MS);
+  assert.equal(grants.authenticate(tokens.accessToken), undefined);
+});
+
+test("a refresh token works once, for its client only, and rotates", () => {
+  const { open } = setup();
+  const grants = open();
+  const first = created(grants.create(input()));
+  assert.equal(grants.refresh(first.refreshToken, "pgmc_other"), undefined);
+  const second = grants.refresh(first.refreshToken, CLIENT);
+  assert.ok(second);
+  assert.equal(second.grant.id, first.grant.id);
+  assert.equal(grants.refresh(first.refreshToken, CLIENT), undefined);
+  assert.ok(grants.refresh(second.refreshToken, CLIENT));
+});
+
+test("at most two access tokens per grant stay valid", () => {
+  const { open } = setup();
+  const grants = open();
+  const a = created(grants.create(input()));
+  const b = grants.refresh(a.refreshToken, CLIENT)!;
+  const c = grants.refresh(b.refreshToken, CLIENT)!;
+  assert.equal(grants.authenticate(a.accessToken), undefined);
+  assert.ok(grants.authenticate(b.accessToken));
+  assert.ok(grants.authenticate(c.accessToken));
+});
+
+test("refresh tokens last 30 days, grants at most 90", () => {
+  const { clock, open } = setup();
+  const grants = open();
+  let tokens = created(grants.create(input()));
+  clock.advance(MCP_REFRESH_TTL_MS - 1);
+  tokens = grants.refresh(tokens.refreshToken, CLIENT)!;
+  assert.ok(tokens);
+  clock.advance(MCP_REFRESH_TTL_MS);
+  assert.equal(grants.refresh(tokens.refreshToken, CLIENT), undefined);
+  assert.deepEqual(grants.list("u1"), []);
+
+  let kept = created(grants.create(input()));
+  for (let at = 0; at < MCP_GRANT_MAX_AGE_MS; at += MCP_REFRESH_TTL_MS / 2) {
+    clock.advance(MCP_REFRESH_TTL_MS / 2);
+    const next = grants.refresh(kept.refreshToken, CLIENT);
+    if (!next) break;
+    kept = next;
+    assert.ok(
+      kept.grant.expiresAt <= kept.grant.createdAt + MCP_GRANT_MAX_AGE_MS,
+    );
+  }
+  assert.equal(grants.refresh(kept.refreshToken, CLIENT), undefined);
+});
+
+test("scopes are the grant's, changed and read per call; another user's grant is unknown", () => {
+  const { open } = setup();
+  const grants = open();
+  const tokens = created(grants.create(input()));
+  const id = tokens.grant.id;
+  assert.deepEqual(grants.scopesOf(id), ["jira:read"]);
+  assert.equal(grants.setScopes("u2", id, ["jira:write"]), false);
+  assert.equal(grants.setScopes("u1", id, ["not a scope"]), false);
+  assert.equal(grants.setScopes("u1", id, ["jira:read", "jira:write"]), true);
+  assert.deepEqual(grants.scopesOf(id), ["jira:read", "jira:write"]);
+  assert.equal(grants.revoke("u2", id), false);
+  assert.equal(grants.list("u2").length, 0);
+});
+
+test("revoking ends the access and refresh tokens at once", () => {
+  const { open } = setup();
+  const grants = open();
+  const tokens = created(grants.create(input()));
+  assert.equal(grants.revoke("u1", tokens.grant.id), true);
+  assert.equal(grants.authenticate(tokens.accessToken), undefined);
+  assert.equal(grants.refresh(tokens.refreshToken, CLIENT), undefined);
+  assert.equal(grants.scopesOf(tokens.grant.id), undefined);
+});
+
+test("only hashes reach the file; a restart keeps refresh tokens, not access tokens", () => {
+  const { dir, open } = setup();
+  const tokens = created(open().create(input()));
+  const text = readFileSync(join(dir, "mcpGrants.json"), "utf8");
+  assert.ok(!text.includes(tokens.accessToken));
+  assert.ok(!text.includes(tokens.refreshToken));
+  assert.ok(!text.includes(CLIENT));
+  const reopened = open();
+  assert.equal(reopened.authenticate(tokens.accessToken), undefined);
+  const next = reopened.refresh(tokens.refreshToken, CLIENT);
+  assert.ok(next);
+  assert.deepEqual(next.grant.scopes, ["jira:read"]);
+});
+
+test("a user holds at most 50 grants", () => {
+  const { open } = setup();
+  const grants = open();
+  for (let i = 0; i < 50; i++) created(grants.create(input()));
+  assert.equal(grants.create(input()), "limit_reached");
+  created(grants.create(input("u2")));
+});
+
+test("an unreadable file starts empty and says so", () => {
+  const { dir, logs, open } = setup();
+  const tokens = created(open().create(input()));
+  // Another version: not this store's document.
+  writeFileSync(join(dir, "mcpGrants.json"), '{"v":2}');
+  const reopened = open();
+  assert.equal(reopened.refresh(tokens.refreshToken, CLIENT), undefined);
+  assert.ok(logs.some((line) => line.includes("unreadable")));
+});

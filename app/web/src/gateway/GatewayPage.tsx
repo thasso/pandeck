@@ -30,6 +30,10 @@ import type { GatewayGithubProps } from "./GatewayGithub.tsx";
 import type { GatewayGoogleProps } from "./GatewayGoogle.tsx";
 import type { GatewaySlackProps } from "./GatewaySlack.tsx";
 import { GatewayTools, type GatewayToolsProps } from "./GatewayTools.tsx";
+import {
+  GatewayMcpConnections,
+  type GatewayMcpConnectionsProps,
+} from "./GatewayMcpConnections.tsx";
 import logoUrl from "../../public/icon.svg";
 import { LogOut } from "lucide-react";
 
@@ -96,6 +100,8 @@ export type GatewayPageState =
       signin?: GatewayUiSigninCode;
       /** A machine's enrollment link was opened; it waits for sign-in. */
       enrollmentWaiting?: boolean;
+      /** A harness's sign-in request was opened; it waits for sign-in. */
+      mcpAuthorizeWaiting?: boolean;
       /** Atlassian answered after the gateway session had ended. */
       atlassianSignedOut?: boolean;
       /** Slack answered after the gateway session had ended. */
@@ -157,6 +163,8 @@ export interface GatewayPageProps {
   requests?: GatewayRequestsProps | undefined;
   /** The signed-in user's tool switches (Task-1551). */
   tools?: GatewayToolsProps | undefined;
+  /** The signed-in user's direct `/mcp` connections. */
+  mcpConnections?: GatewayMcpConnectionsProps | undefined;
 }
 
 /**
@@ -182,6 +190,7 @@ export function GatewayPage({
   clients,
   requests,
   tools,
+  mcpConnections,
 }: GatewayPageProps) {
   return (
     // `index.css` fixes html, body and #root to the viewport with overflow
@@ -249,7 +258,9 @@ export function GatewayPage({
               <p className="text-sm text-muted-foreground">
                 {state.enrollmentWaiting
                   ? "A machine is waiting for your approval. Sign in to review it."
-                  : "Sign in to continue."}
+                  : state.mcpAuthorizeWaiting
+                    ? "A harness asked to use your gateway tools. Sign in to review it."
+                    : "Sign in to continue."}
               </p>
             </CardContent>
             <CardFooter>
@@ -281,6 +292,9 @@ export function GatewayPage({
         ) : null}
         {state.kind === "signedIn" && tools ? (
           <GatewayTools {...tools} />
+        ) : null}
+        {state.kind === "signedIn" && mcpConnections ? (
+          <GatewayMcpConnections {...mcpConnections} />
         ) : null}
         {state.kind === "signedIn" && requests ? (
           <GatewayRequests {...requests} />

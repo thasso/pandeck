@@ -5,7 +5,7 @@
 Contract: `docs/workers.md` "Credentials", ADR-0005.
 
 - `gateway/` imports only `node:`, itself and closed import-free
-  `GATEWAY_ALLOWED`; only importers `workerBoundary.test.ts` lists import it.
+  `GATEWAY_ALLOWED`; only importers `workerBoundary.test` lists import it.
 - Only control/client connections grant leases, or the edge a machine lease to
   its pool's pick of the client user's registry accounts; a grant binds provider
   and the registry login's token file, never the request.
@@ -15,15 +15,15 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
   profiles; no tokens or compatible key (vault/memory only). Leases reach only
   their profile pair; client leases their client.
 - Only renewal writes token files, in the profile's writer lane: Claude's under
-  the CLI's locks, CAS, same-dir rename, no new dir; Codex's only via the
-  injected pi port's lock-fenced atomic store. Exception: a login's ingest
+  the CLI's locks, CAS, same-dir rename, no new dir; Codex's only via the pi
+  port's lock-fenced atomic store. Exception: a login's ingest
   (`vaultLogins.ts`) renames a checked credential in, in that lane; its driver
   writes only its fresh dir. Integration records: only vault
   put/clear/connect/refresh (`vaultIntegrations.ts`), serialized per record,
   sealed at once; a stop finishes the running one, refuses the rest.
 - No tool code/packages: injected `EdgeTools` takes typed credential outcomes;
-  no gateway-built tool errors. `/mcp` and `/github-git/` need the client
-  certificate, no `Origin`, and the MCP token or ticket (hashed); they,
+  no gateway-built tool errors. Model-port `/mcp` and `/github-git/` need the
+  client certificate, no `Origin`, and the MCP token or ticket (hashed); they,
   `tools.*` and `*.api` read the registry user's credential per call. Enrollment
   collect never writes a token. Vault integration calls: bounded, typed.
   Installation tokens only read one proven repo. GitHub writes use the user's
