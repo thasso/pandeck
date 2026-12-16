@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { ChevronDownIcon, Shrink } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { ChevronDownIcon } from "lucide-react";
 import { Markdown } from "./Markdown.tsx";
 import {
   HARNESSES,
@@ -13,7 +13,6 @@ import {
 import type { CompactionWindowEdit } from "../hooks/useAssistant.ts";
 import {
   PropertyLabel,
-  PropertyList,
   PropertyText,
   PROPERTY_TRIGGER,
 } from "./common/PropertyList.tsx";
@@ -24,21 +23,23 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import { InspectorSection } from "./shell/Inspector.tsx";
 import { ErrorNote } from "./common/load.tsx";
 
 /**
- * @component CompactionWindowSection
- * @purpose The session inspector's compaction window: the stored value, the
- * range the current model allows, when the value takes effect, and where the
- * provider says it compacts; the user sets or clears it here
- * (`docs/compaction-window.md`).
- * @useWhen Rendered by `SessionContextSections` when the session's state
- * carries `compactionWindow` (its harness has the capability).
+ * @component CompactionWindowRows
+ * @purpose A session's compaction window as property rows of the section that
+ * shows its model (`docs/compaction-window.md` "Inspector"): a Compaction row
+ * to set or clear it, then rows only when they say something — the value the
+ * model clamps it to, when it applies, where the provider compacts, and any
+ * note or failure.
+ * @useWhen Inside the `PropertyList` of the session inspector's Runtime, or of
+ * Details when Details shows the model, for a session whose state carries
+ * `compactionWindow`.
  * @intent Says when a value applies, never that a running Claude process took
- * it: the CLI fixes its window when a query starts.
+ * it: the CLI fixes its window when a query starts. Beside Model, so a model
+ * switch's clamp is read where the model is picked.
  */
-export function CompactionWindowSection({
+export function CompactionWindowRows({
   sessionId,
   harness,
   window,
@@ -52,7 +53,6 @@ export function CompactionWindowSection({
   onSave?: ((tokens: number | null) => string | void) | undefined;
 }) {
   const [refusal, setRefusal] = useState<string | null>(null);
-  const capability = HARNESSES[harness].compactionWindow;
   const available = window.range
     ? { range: window.range }
     : { unavailable: window.unavailable ?? "No range is known." };
@@ -69,106 +69,94 @@ export function CompactionWindowSection({
   };
 
   return (
-    <InspectorSection
-      id="compaction-window"
-      storageScope={`session:${sessionId}`}
-      title="Compaction window"
-      icon={<Shrink size={13} />}
-      summary={
-        window.tokens !== undefined
-          ? `${format(window.tokens)} tokens`
-          : "Provider default"
-      }
-    >
-      <PropertyList>
-        <PropertyLabel>Window</PropertyLabel>
-        {onSave && window.range ? (
-          <CompactionWindowEditor
-            key={sessionId}
-            range={window.range}
-            tokens={window.tokens}
-            busy={edit?.busy === true}
-            onSave={save}
-          />
-        ) : onSave && window.tokens !== undefined ? (
-          // No range to pick within, but a saved window can still be cleared.
-          <div className="flex min-w-0 items-center gap-2">
-            <PropertyText>{format(window.tokens)} tokens</PropertyText>
-            <Button
-              variant="ghost"
-              size="xs"
-              disabled={edit?.busy === true}
-              onClick={() => save(null)}
-            >
-              Use provider default
-            </Button>
-          </div>
-        ) : (
+    <>
+      <PropertyLabel>Compaction</PropertyLabel>
+      {onSave && window.range ? (
+        <CompactionWindowEditor
+          key={sessionId}
+          range={window.range}
+          tokens={window.tokens}
+          busy={edit?.busy === true}
+          onSave={save}
+          hint={<CompactionSummaryCostHint harness={harness} />}
+        />
+      ) : onSave && window.tokens !== undefined ? (
+        // No range to pick within, but a saved window can still be cleared.
+        <div className="flex min-w-0 items-center gap-2">
+          <PropertyText>{compactTokens(window.tokens)} tokens</PropertyText>
+          <Button
+            variant="ghost"
+            size="xs"
+            disabled={edit?.busy === true}
+            onClick={() => save(null)}
+          >
+            Use provider default
+          </Button>
+        </div>
+      ) : (
+        <PropertyText>
+          {window.tokens === undefined
+            ? "Provider default"
+            : `${compactTokens(window.tokens)} tokens`}
+        </PropertyText>
+      )}
+      {window.range ? null : <DetailRow muted>{window.unavailable}</DetailRow>}
+      {window.tokens !== undefined &&
+      window.effectiveTokens !== undefined &&
+      window.effectiveTokens !== window.tokens ? (
+        <>
+          <PropertyLabel>Effective</PropertyLabel>
           <PropertyText>
-            {window.tokens === undefined
-              ? "Provider default"
-              : `${format(window.tokens)} tokens`}
+            {compactTokens(window.effectiveTokens)} tokens for this model
           </PropertyText>
-        )}
-        {window.tokens !== undefined &&
-        window.effectiveTokens !== undefined &&
-        window.effectiveTokens !== window.tokens ? (
-          <>
-            <PropertyLabel>Effective</PropertyLabel>
-            <PropertyText>
-              {format(window.effectiveTokens)} tokens for this model
-            </PropertyText>
-          </>
-        ) : null}
-        {window.range ? null : (
-          <>
-            <PropertyLabel>Range</PropertyLabel>
-            <PropertyText className="text-muted-foreground">
-              {window.unavailable}
-            </PropertyText>
-          </>
-        )}
-        {window.disabled || window.applied !== "confirmed" ? (
-          <>
-            <PropertyLabel>Status</PropertyLabel>
-            <PropertyText>{statusText(window)}</PropertyText>
-          </>
-        ) : null}
-        {window.providerTrigger !== undefined ? (
-          <>
-            <PropertyLabel>Compacts</PropertyLabel>
-            <PropertyText>
-              at about {compactTokens(window.providerTrigger)} tokens
-            </PropertyText>
-          </>
-        ) : null}
-      </PropertyList>
-      {error ? <ErrorNote className="mt-2" message={error} /> : null}
-      {window.note ? <Markdown text={window.note} inline /> : null}
-      {window.applyError ? <ErrorNote message={window.applyError} /> : null}
-      {capability?.mapping === "reserve" && capability.summaryCostNote ? (
-        <p className="mt-2 text-xs text-muted-foreground">
-          A lower window leaves pi a larger reserve, which also sizes its
-          compaction summaries: each compaction writes a longer summary and
-          costs more.
-        </p>
+        </>
       ) : null}
-    </InspectorSection>
+      {window.disabled || window.applied !== "confirmed" ? (
+        <>
+          <PropertyLabel>Status</PropertyLabel>
+          <PropertyText>{statusText(window)}</PropertyText>
+        </>
+      ) : null}
+      {window.providerTrigger !== undefined ? (
+        <>
+          <PropertyLabel>Compacts</PropertyLabel>
+          <PropertyText>
+            at about {compactTokens(window.providerTrigger)} tokens
+          </PropertyText>
+        </>
+      ) : null}
+      {error ? (
+        <DetailRow>
+          <ErrorNote message={error} />
+        </DetailRow>
+      ) : null}
+      {window.note ? (
+        <DetailRow muted>
+          <Markdown text={window.note} inline />
+        </DetailRow>
+      ) : null}
+      {window.applyError ? (
+        <DetailRow>
+          <ErrorNote message={window.applyError} />
+        </DetailRow>
+      ) : null}
+    </>
   );
 }
 
 /**
- * @component NewSessionCompactionWindowSection
- * @purpose The new-session inspector's compaction window: what the session
- * will start with before its first send — the user's pick, else the agent
- * definition's default, else the model's default from Settings
- * (`docs/compaction-window.md` "Model defaults").
+ * @component NewSessionCompactionWindowRows
+ * @purpose A draft's compaction window as property rows of the new-session
+ * inspector's Details, under its model: what the session will start with — the
+ * user's pick, else the agent definition's default, else the model's default
+ * from Settings (`docs/compaction-window.md` "Model defaults").
  * @useWhen Rendered for a staged draft whose model's harness has the
- * capability; the first send carries a pick, never a default.
+ * capability and whose first send can carry a pick
+ * (`offersNewSessionWindow`).
  * @intent The defaults are shown as values so the user sees what a session
  * gets without opening Settings; a pick lasts only for the staged model.
  */
-export function NewSessionCompactionWindowSection({
+export function NewSessionCompactionWindowRows({
   draftId,
   model,
   agentDefault,
@@ -184,8 +172,6 @@ export function NewSessionCompactionWindowSection({
   picked: number | null | undefined;
   onPick: (tokens: number | null | undefined) => void;
 }) {
-  const capability =
-    HARNESSES[harnessForModelProvider(model.provider)].compactionWindow;
   const available = modelCompactionWindowRange(model);
   const fallback = agentDefault ?? modelDefault;
   const defaultTokens =
@@ -202,55 +188,81 @@ export function NewSessionCompactionWindowSection({
           ? "This model's default in Settings"
           : "No default is set for this model";
   return (
-    <InspectorSection
-      id="compaction-window"
-      storageScope="new-session"
-      title="Compaction window"
-      icon={<Shrink size={13} />}
-      summary={
-        tokens !== undefined ? `${format(tokens)} tokens` : "Provider default"
-      }
-    >
-      <PropertyList>
-        <PropertyLabel>Window</PropertyLabel>
-        {"range" in available ? (
-          <CompactionWindowEditor
-            key={draftId}
-            range={available.range}
-            tokens={tokens}
-            onSave={(next) => onPick(next)}
-          />
-        ) : (
-          <PropertyText className="text-muted-foreground">
-            {available.unavailable}
-          </PropertyText>
-        )}
-        <PropertyLabel>From</PropertyLabel>
-        <div className="flex min-w-0 items-center gap-2">
-          <PropertyText>{source}</PropertyText>
-          {picked !== undefined ? (
-            <Button variant="ghost" size="xs" onClick={() => onPick(undefined)}>
-              Use default
-            </Button>
-          ) : null}
-        </div>
-      </PropertyList>
-      {capability?.mapping === "reserve" && capability.summaryCostNote ? (
-        <p className="mt-2 text-xs text-muted-foreground">
-          A lower window leaves pi a larger reserve, which also sizes its
-          compaction summaries: each compaction writes a longer summary and
-          costs more.
-        </p>
-      ) : null}
-    </InspectorSection>
+    <>
+      <PropertyLabel>Compaction</PropertyLabel>
+      {"range" in available ? (
+        <CompactionWindowEditor
+          key={draftId}
+          range={available.range}
+          tokens={tokens}
+          onSave={(next) => onPick(next)}
+          hint={
+            <CompactionSummaryCostHint
+              harness={harnessForModelProvider(model.provider)}
+            />
+          }
+        />
+      ) : (
+        <PropertyText className="text-muted-foreground">
+          {available.unavailable}
+        </PropertyText>
+      )}
+      <span aria-hidden />
+      <div className="flex min-w-0 items-center gap-2">
+        <PropertyText className="text-xs text-muted-foreground">
+          {source}
+        </PropertyText>
+        {picked !== undefined ? (
+          <Button variant="ghost" size="xs" onClick={() => onPick(undefined)}>
+            Use default
+          </Button>
+        ) : null}
+      </div>
+    </>
+  );
+}
+
+/** A row with no label of its own: a note or failure about the row above. */
+function DetailRow({
+  muted = false,
+  children,
+}: {
+  muted?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <>
+      <span aria-hidden />
+      <div
+        className={`min-w-0 px-2 py-1 text-xs ${muted ? "text-muted-foreground" : ""}`}
+      >
+        {children}
+      </div>
+    </>
+  );
+}
+
+/**
+ * pi sizes its compaction summaries from the reserve a window leaves, so a
+ * lower window costs more per compaction; shown where the window is picked.
+ */
+export function CompactionSummaryCostHint({ harness }: { harness: Harness }) {
+  const capability = HARNESSES[harness].compactionWindow;
+  if (capability?.mapping !== "reserve" || !capability.summaryCostNote)
+    return null;
+  return (
+    <p className="text-xs text-muted-foreground">
+      A lower window leaves pi a larger reserve, which also sizes its compaction
+      summaries: each compaction writes a longer summary and costs more.
+    </p>
   );
 }
 
 /**
  * The window as a trigger that opens an editor: a slider over the model's
  * range to drag freely, Apply to save the value it rests on, and Provider
- * default to clear a set window. The session inspector, the new-session
- * inspector and each Settings model row share it.
+ * default to clear a set window. The session inspector's rows, the draft's and
+ * each Settings model row share it.
  */
 export function CompactionWindowEditor({
   range,
@@ -259,6 +271,7 @@ export function CompactionWindowEditor({
   onSave,
   subject = "Compaction window",
   className = PROPERTY_TRIGGER,
+  hint,
 }: {
   range: { min: number; max: number };
   /** The value shown; `undefined` is the provider default. */
@@ -269,6 +282,8 @@ export function CompactionWindowEditor({
   /** What the trigger's accessible name says it sets. */
   subject?: string;
   className?: string;
+  /** Shown in the editor under the slider: what picking a value costs. */
+  hint?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(tokens ?? range.max);
@@ -328,6 +343,7 @@ export function CompactionWindowEditor({
             <span>{compactTokens(range.max)}</span>
           </div>
         </div>
+        {hint}
         <div className="flex items-center gap-1">
           {tokens !== undefined ? (
             <Button variant="ghost" size="xs" onClick={() => apply(null)}>
@@ -364,10 +380,6 @@ function statusText(window: SessionCompactionWindow): string {
   return window.pendingReason === "process-restart"
     ? "Applies once the session is idle"
     : "Applies on the next turn";
-}
-
-function format(tokens: number): string {
-  return tokens.toLocaleString("en-US");
 }
 
 /** 967,000 as "967k", 1,200,000 as "1.2M": a figure read at a glance. */

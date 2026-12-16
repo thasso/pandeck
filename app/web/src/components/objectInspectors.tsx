@@ -1549,6 +1549,7 @@ export function SessionInspector({
   onRemoveWorktree,
   view,
   scheduleBacklink,
+  compactionRows,
   children,
 }: {
   sessionId: string | undefined;
@@ -1622,6 +1623,12 @@ export function SessionInspector({
    * for a session a Schedule started; it leads Details.
    */
   scheduleBacklink?: ReactNode;
+  /**
+   * The compaction window's property rows (`CompactionWindowRows`, or a
+   * draft's `NewSessionCompactionWindowRows`), placed under the model: in
+   * Runtime when that section shows, else in Details.
+   */
+  compactionRows?: ReactNode;
   children?: ReactNode;
 }) {
   const relationGroups: ObjectRefGroup[] = [
@@ -1703,6 +1710,7 @@ export function SessionInspector({
                 onRequireEnterprise={requireEnterprise}
                 model={runtime ? undefined : model}
                 thinkingLevel={runtime ? undefined : thinkingLevel}
+                compactionRows={runtime ? undefined : compactionRows}
                 openers={openers}
               />
             </>
@@ -1722,6 +1730,7 @@ export function SessionInspector({
                 content: (
                   <SessionRuntimeSection
                     control={runtime}
+                    compactionRows={compactionRows}
                     accountRows={
                       <EnterpriseAccountRows
                         marker={requiresEnterprise}
@@ -1911,6 +1920,7 @@ function SessionDetails({
   credentialProfile,
   model,
   thinkingLevel,
+  compactionRows,
   openers,
 }: {
   /** "Waiting for a slot (position N)" while its opening prompt is held. */
@@ -1929,6 +1939,8 @@ function SessionDetails({
   onRequireEnterprise: (() => void) | undefined;
   model: { id: string; name?: string; provider: string } | undefined;
   thinkingLevel: ThinkingLevel | undefined;
+  /** The compaction window's rows, under the model when Details shows it. */
+  compactionRows?: ReactNode;
   openers: ObjectOpeners;
 }) {
   const onAct = useInspectorAct();
@@ -2061,6 +2073,7 @@ function SessionDetails({
           <PropertyText>{THINKING_LABELS[thinkingLevel]}</PropertyText>
         </>
       ) : null}
+      {compactionRows}
     </PropertyList>
   );
 }

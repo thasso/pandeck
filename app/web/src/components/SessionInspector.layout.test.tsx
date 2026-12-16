@@ -23,6 +23,7 @@ import {
   sessionInspectorActions,
 } from "./objectInspectors.tsx";
 import { DialogProvider } from "./common/dialogs.tsx";
+import { NewSessionCompactionWindowRows } from "./CompactionWindowRows.tsx";
 import type { SessionRuntimeControl } from "./SessionRuntimeSection.tsx";
 import {
   failed,
@@ -506,6 +507,64 @@ describe("SessionInspector layout", () => {
         ...host.querySelectorAll<HTMLButtonElement>("button"),
       ].find((button) => button.textContent?.trim() === "Reset")!;
       expect(reset.getAttribute("aria-busy")).toBe("true");
+    });
+
+    describe("the compaction window, under the model", () => {
+      const rows = (
+        <NewSessionCompactionWindowRows
+          draftId="draft"
+          model={{ provider: "claude-sdk", contextWindow: 1_000_000 }}
+          modelDefault={400_000}
+          picked={undefined}
+          onPick={() => {}}
+        />
+      );
+      const lists = (host: ParentNode) => {
+        const all = [...host.querySelectorAll<HTMLElement>(".property-list")];
+        return {
+          details: all.find((list) => list.textContent?.includes("Worktree")),
+          runtime: all.find((list) =>
+            list.querySelector('[aria-label="Next turn\'s model"]'),
+          ),
+        };
+      };
+      const labelsOf = (list: Element) =>
+        [...list.children]
+          .filter(
+            (child) =>
+              child.tagName === "SPAN" &&
+              child.classList.contains("text-muted-foreground") &&
+              child.classList.contains("flex"),
+          )
+          .map((child) => child.textContent);
+      const parse = (html: string) =>
+        new DOMParser().parseFromString(html, "text/html");
+
+      it("sits in Runtime right after Effort once the session started", () => {
+        const doc = parse(
+          render({ ...base, runtime: control(), compactionRows: rows }),
+        );
+        const { details, runtime } = lists(doc);
+        expect(details?.textContent ?? "").not.toContain("Compaction");
+        const labels = labelsOf(runtime!);
+        expect(labels.indexOf("Compaction")).toBe(labels.indexOf("Effort") + 1);
+      });
+
+      it("sits in Details under the model without a Runtime section", () => {
+        const doc = parse(
+          render({
+            ...base,
+            model: { provider: "anthropic", id: "claude-sonnet" },
+            thinkingLevel: "high",
+            compactionRows: rows,
+          }),
+        );
+        expect(lists(doc).runtime).toBeUndefined();
+        const all = [...doc.querySelectorAll<HTMLElement>(".property-list")];
+        const details = all.find((list) => labelsOf(list).includes("Model"))!;
+        const labels = labelsOf(details);
+        expect(labels.slice(-3)).toEqual(["Model", "Thinking", "Compaction"]);
+      });
     });
 
     describe("the account, shown once", () => {

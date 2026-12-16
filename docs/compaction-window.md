@@ -253,38 +253,42 @@ range:
 - `compaction.enabled: false` is never changed. The harness reports `disabled`
   and applies nothing.
 - **Summary cost:** pi also sizes its compaction summaries from the reserve. A
-  lower window means a larger reserve and longer, costlier summaries. The
-  inspector says so beside the control.
+  lower window means a larger reserve and longer, costlier summaries. The window
+  editor says so, in the inspector and in Settings.
 
 ## Inspector
 
-The session inspector's Compaction window section shows:
+The window is part of what runs the session, so it sits beside the model: a
+Compaction row in the inspector's Runtime section, right under Effort, or in
+Details under Model and Thinking where Details shows the model (no Runtime
+section yet). There is no separate section. `CompactionWindowRows` renders:
 
-- the stored value, or "Provider default", as a property trigger; an "Effective"
-  row follows when a model clamps it;
-- the range only when none is known (its reason); a known range sits at the
-  editor slider's ends;
-- the persisted creation-time note, when present;
-- a Status row only while the value is not applied: "Applies on the next turn",
-  "Applies once the session is idle", "Unknown after a failed change", or that
-  compaction is turned off;
-- a failed apply (pi only);
-- "Compacts at about N tokens", N in short form (967k).
+- Compaction: the stored value, or "Provider default", as a property trigger;
+- below it, only rows that say something: the range's reason when none is known
+  (a known range sits at the editor slider's ends); Effective when the model
+  clamps the value; Status while the value is not applied ("Applies on the next
+  turn", "Applies once the session is idle", "Unknown after a failed change", or
+  that compaction is turned off); Compacts, "at about N tokens" with N in short
+  form (967k);
+- unlabelled rows under those for a refusal, the persisted creation-time note,
+  and a failed apply (pi only).
 
 The trigger opens a popover editor: a slider over the range, Apply to save the
 value it rests on, and Provider default to clear a set value. Each opening
-starts from the stored value; an unapplied drag is dropped.
+starts from the stored value; an unapplied drag is dropped. For pi the editor
+also carries the summary-cost hint.
 
-Before the first send, the new-session inspector shows the same section for the
-staged model (`NewSessionCompactionWindowSection`): the agent definition's
-default, else the model's default from Settings, else the provider default, with
-a "From" row naming which. A pick there belongs to the draft and holds for the
-staged model only: another model shows its own default, and Use default drops
-it. The first send carries it, and it survives a failed send, so a retry sends
-what the inspector shows then (`DraftRuntime.compactionWindow`). A fresh draft
-or leaving the page spends it. A worktree-comment review draft offers no pick,
-staged or held for retry: its handoff creates the session without one. A shell
-cache saved before `compactionWindows` existed hydrates it empty.
+Before the first send, the new-session inspector's Details shows the same
+Compaction row for the staged model (`NewSessionCompactionWindowRows`): the
+agent definition's default, else the model's default from Settings, else the
+provider default, with a line under it naming which. A pick there belongs to the
+draft and holds for the staged model only: another model shows its own default,
+and Use default drops it. The first send carries it, and it survives a failed
+send, so a retry sends what the inspector shows then
+(`DraftRuntime.compactionWindow`). A fresh draft or leaving the page spends it.
+A worktree-comment review draft offers no pick, staged or held for retry: its
+handoff creates the session without one. A shell cache saved before
+`compactionWindows` existed hydrates it empty.
 
 It sets and clears the value through
 `setCompactionWindow { sessionId, tokens, requestId }`. An out-of-range value is
