@@ -249,6 +249,107 @@ describe("the model list as one unit (A1, F008)", () => {
   });
 });
 
+describe("the model windows apart from the model list (main #474)", () => {
+  const LIST = ["models.hidden", "models.order"];
+  const WINDOWS = "models.compactionWindows";
+  const SETTINGS = {
+    ...settingsFixture,
+    models: {
+      hidden: [],
+      order: [],
+      compactionWindows: { "claude-sdk:claude-sonnet-4-6": 150_000 },
+    },
+  };
+
+  function renderModels(value: SettingSourceContextValue, onUpdate = vi.fn()) {
+    const view = mount(
+      <SettingSourceContext.Provider value={value}>
+        <ModelsSection
+          settings={SETTINGS}
+          models={settingsModels}
+          onUpdate={onUpdate}
+          onRefresh={() => {}}
+          refreshing={false}
+        />
+      </SettingSourceContext.Provider>,
+    );
+    const at = (paths: string) =>
+      view.container.querySelector<HTMLElement>(
+        `[data-setting-path="${paths}"]`,
+      )!;
+    return { view, list: at(LIST.join(" ")), windows: at(WINDOWS) };
+  }
+
+  it("windows on the box, list from the gateway: each adornment acts on its own paths", async () => {
+    const value = context({
+      "models.hidden": "gateway",
+      "models.order": "gateway",
+      [WINDOWS]: "box",
+    });
+    const { list, windows } = renderModels(value);
+    expect(windows.dataset.settingSource).toBe("box");
+    expect(windows.textContent).toContain("This box only");
+    expect(list.dataset.settingSource).toBe("gateway");
+    await act(async () => button(windows, "Use gateway value")!.click());
+    expect(value.onUseGateway).toHaveBeenCalledWith([WINDOWS]);
+    await act(async () => button(list, "Only on this box")!.click());
+    expect(value.onOverride).toHaveBeenCalledWith(LIST);
+  });
+
+  it("list on the box, windows from the gateway: Only on this box names only the windows", async () => {
+    const value = context({
+      "models.hidden": "box",
+      "models.order": "box",
+      [WINDOWS]: "gateway",
+    });
+    const { list, windows } = renderModels(value);
+    expect(list.dataset.settingSource).toBe("box");
+    expect(windows.dataset.settingSource).toBe("gateway");
+    await act(async () => button(windows, "Only on this box")!.click());
+    expect(value.onOverride).toHaveBeenCalledWith([WINDOWS]);
+    expect(value.onUseGateway).not.toHaveBeenCalled();
+  });
+
+  it("a hide states the windows as they are, and a window edit states the list as it is", () => {
+    const onUpdate = vi.fn();
+    const { view } = renderModels(
+      context({
+        "models.hidden": "gateway",
+        "models.order": "gateway",
+        [WINDOWS]: "box",
+      }),
+      onUpdate,
+    );
+    act(() =>
+      view.container
+        .querySelector<HTMLButtonElement>('button[aria-label="Hide model"]')!
+        .click(),
+    );
+    expect(onUpdate.mock.calls[0]![0].models.compactionWindows).toEqual(
+      SETTINGS.models.compactionWindows,
+    );
+    act(() =>
+      document
+        .querySelector<HTMLButtonElement>(
+          'button[aria-label^="Default compaction window for GPT-5.4:"]',
+        )!
+        .click(),
+    );
+    act(() =>
+      [...document.querySelectorAll("button")]
+        .find((element) => element.textContent === "Apply")!
+        .click(),
+    );
+    const edit = onUpdate.mock.calls[1]![0].models;
+    expect(edit.hidden).toEqual(SETTINGS.models.hidden);
+    expect(edit.order).toEqual(SETTINGS.models.order);
+    expect(Object.keys(edit.compactionWindows).sort()).toEqual([
+      "claude-sdk:claude-sonnet-4-6",
+      "openai-codex:gpt-5.4",
+    ]);
+  });
+});
+
 describe("GatewayOfflineNote", () => {
   const sources = { "sessionNaming.enabled": "gateway" } as const;
 

@@ -1659,6 +1659,138 @@ describe("F008 unit write routing", () => {
   });
 });
 
+/**
+ * `models.compactionWindows` (main #474) is its own shared `json` path, apart
+ * from the model list's unit. Settings -> Models saves the whole model
+ * section (`{ ...settings.models, ... }`), so each case sends the section as
+ * the browser holds it, changing only one part: the other part is never
+ * routed, to the gateway or to the box.
+ */
+describe("models.compactionWindows routes apart from the model list", () => {
+  const LIST = ["models.hidden", "models.order"];
+  const WINDOWS = "models.compactionWindows";
+  const GATEWAY = {
+    "models.hidden": ["gw:hidden"],
+    "models.order": ["gw:order"],
+    [WINDOWS]: { "gw:order": 150_000 },
+  };
+
+  function overrides(values: Record<string, unknown>): void {
+    mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+    writeFileSync(OVERRIDES_PATH, JSON.stringify({ v: 1, overrides: values }));
+  }
+
+  /** The whole model section as Settings -> Models sends it. */
+  const sectionSave = (part: Record<string, unknown>) =>
+    saveSettings({ models: { ...getSettings().models, ...part } });
+
+  test("overriding either part leaves the other alone, and a read creates nothing", async () => {
+    const port = fakePort(GATEWAY);
+    install(port.port);
+    assert.equal(settingSource(WINDOWS)?.source, "gateway");
+    getSettings();
+    assert.equal(storedOverrides(), undefined);
+    await setSettingOverrides([WINDOWS]);
+    assert.deepEqual(storedOverrides(), { [WINDOWS]: GATEWAY[WINDOWS] });
+    await setSettingOverrides(["models.hidden"]);
+    assert.deepEqual(Object.keys(storedOverrides()!).sort(), [
+      WINDOWS,
+      ...LIST,
+    ]);
+    await clearSettingOverrides(["models.order"]);
+    assert.deepEqual(storedOverrides(), { [WINDOWS]: GATEWAY[WINDOWS] });
+    await clearSettingOverrides([WINDOWS]);
+    assert.deepEqual(storedOverrides(), {});
+    assert.deepEqual(port.writes, []);
+  });
+
+  for (const [name, boxed] of [
+    ["no overrides", {}],
+    [
+      "the whole list on the box",
+      { "models.hidden": ["box:h"], "models.order": ["box:o"] },
+    ],
+    ["only the order on the box", { "models.order": ["box:o"] }],
+  ] as const)
+    test(`a window edit with ${name} goes to the gateway alone`, async () => {
+      if (Object.keys(boxed).length > 0) overrides(boxed);
+      const port = fakePort(GATEWAY);
+      install(port.port);
+      const list = LIST.map((path) => valueAtPath(getSettings(), path));
+      await sectionSave({ compactionWindows: { "gw:order": 120_000 } });
+      assert.deepEqual(port.writes, [
+        [{ id: WINDOWS, value: { "gw:order": 120_000 } }],
+      ]);
+      assert.deepEqual(
+        storedOverrides(),
+        Object.keys(boxed).length > 0 ? boxed : undefined,
+        "the list's overrides neither move nor grow",
+      );
+      assert.deepEqual(
+        LIST.map((path) => valueAtPath(getSettings(), path)),
+        list,
+      );
+    });
+
+  test("a window edit while the windows are on the box stays on the box", async () => {
+    overrides({ [WINDOWS]: { "box:m": 90_000 } });
+    const port = fakePort(GATEWAY);
+    install(port.port);
+    assert.deepEqual(getSettings().models.compactionWindows, {
+      "box:m": 90_000,
+    });
+    await sectionSave({
+      compactionWindows: { "box:m": 90_000, "box:n": 100_000 },
+    });
+    assert.deepEqual(port.writes, []);
+    assert.deepEqual(storedOverrides(), {
+      [WINDOWS]: { "box:m": 90_000, "box:n": 100_000 },
+    });
+    assert.equal(settingSource("models.hidden")?.source, "gateway");
+  });
+
+  test("a hide with the windows on the box sends only the list's change to the gateway", async () => {
+    overrides({ [WINDOWS]: { "box:m": 90_000 } });
+    const port = fakePort(GATEWAY);
+    install(port.port);
+    await sectionSave({ hidden: ["gw:hidden", "gw:other"] });
+    assert.deepEqual(port.writes, [
+      [{ id: "models.hidden", value: ["gw:hidden", "gw:other"] }],
+    ]);
+    assert.deepEqual(storedOverrides(), { [WINDOWS]: { "box:m": 90_000 } });
+  });
+
+  test("a hide with a partial list on the box stays on the box and leaves the windows following the gateway", async () => {
+    overrides({ "models.order": ["box:o"] });
+    const port = fakePort(GATEWAY);
+    install(port.port);
+    await sectionSave({ hidden: ["box:h"] });
+    assert.deepEqual(port.writes, []);
+    assert.deepEqual(storedOverrides(), {
+      "models.order": ["box:o"],
+      "models.hidden": ["box:h"],
+    });
+    assert.equal(settingSource(WINDOWS)?.source, "gateway");
+    // A later gateway change still reaches the windows.
+    port.push({ [WINDOWS]: { "gw:order": 110_000 } });
+    await drain();
+    assert.deepEqual(getSettings().models.compactionWindows, {
+      "gw:order": 110_000,
+    });
+  });
+
+  test("a patch naming only the windows (a models patch keeps what it omits) routes only them", async () => {
+    const port = fakePort(GATEWAY);
+    install(port.port);
+    await saveSettings({
+      models: { compactionWindows: {} },
+    } as unknown as Parameters<typeof saveSettings>[0]);
+    assert.deepEqual(port.writes, [[{ id: WINDOWS, value: {} }]]);
+    assert.deepEqual(getSettings().models.hidden, ["gw:hidden"]);
+    assert.deepEqual(getSettings().models.order, ["gw:order"]);
+  });
+});
+
 describe("PR3 AC6 automatic initialization", () => {
   test("one attempt per copy: a refusal is not retried until the copy changes", async () => {
     const lines = logLines();
@@ -1821,6 +1953,52 @@ describe("PR3 AC8 Replace", () => {
     const ran = effectCalls(effects);
     assert.equal(ran.length, 1);
     assert.ok((ran[0]![0] as string[]).includes("profile"));
+  });
+
+  test("the model windows go with this box's raw values: a custom map replaces the gateway's, an overridden one stays on the box", async () => {
+    await saveSettings({
+      models: {
+        ...getSettings().models,
+        compactionWindows: { "anthropic:m": 150_000 },
+      },
+    });
+    const port = fakePort({
+      "models.compactionWindows": { "gw:m": 100_000 },
+    });
+    install(port.port);
+    port.modes = "accept";
+    await replaceGatewaySettings();
+    await queued();
+    assert.deepEqual(port.modeWrites, [
+      {
+        mode: "replace",
+        upserts: [
+          {
+            id: "models.compactionWindows",
+            value: { "anthropic:m": 150_000 },
+          },
+        ],
+      },
+    ]);
+    assert.deepEqual(getSettings().models.compactionWindows, {
+      "anthropic:m": 150_000,
+    });
+    assert.equal(storedOverrides(), undefined);
+  });
+
+  test("default-equal model windows are left out of a Replace", async () => {
+    await saveSettings({
+      models: { ...getSettings().models, compactionWindows: {} },
+    });
+    const port = fakePort({
+      "models.compactionWindows": { "gw:m": 100_000 },
+    });
+    install(port.port);
+    port.modes = "accept";
+    await replaceGatewaySettings();
+    await queued();
+    assert.deepEqual(port.modeWrites, [{ mode: "replace", upserts: [] }]);
+    assert.deepEqual(getSettings().models.compactionWindows, {});
   });
 });
 

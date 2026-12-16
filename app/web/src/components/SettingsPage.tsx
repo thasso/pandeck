@@ -5001,6 +5001,7 @@ function SecretField({
 }
 
 const MODEL_LIST_PATHS = ["models.hidden", "models.order"];
+const MODEL_WINDOW_PATHS = ["models.compactionWindows"];
 
 export function ModelsSection({
   models,
@@ -5124,6 +5125,10 @@ export function ModelsSection({
         existing sessions keep theirs, and each session can change its own in
         the inspector.
       </p>
+      {/* The windows are their own setting, apart from the list's unit. */}
+      <div className="mt-3">
+        <SettingSourceAdornment paths={MODEL_WINDOW_PATHS} />
+      </div>
 
       {models.length === 0 && (
         <EmptyBox className="mt-6">

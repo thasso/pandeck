@@ -187,6 +187,12 @@ describe("settingOverrideUnit (Task-1652 PR3)", () => {
     expect(settingOverrideUnit("models.order")).toEqual(list);
   });
 
+  it("keeps the model windows out of the model list's unit", () => {
+    expect(settingOverrideUnit("models.compactionWindows")).toEqual([
+      "models.compactionWindows",
+    ]);
+  });
+
   it("every shared slot leaf's unit is four shared paths", () => {
     for (const { path, scope } of SETTINGS_REGISTRY) {
       if (scope !== "shared") continue;

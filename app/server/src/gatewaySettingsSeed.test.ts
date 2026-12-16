@@ -197,6 +197,28 @@ describe("AC5 what is seeded", () => {
     assert.ok(!lines.some((line) => line.includes("[1]")));
   });
 
+  test("the model windows seed like any shared json leaf: a valid map is seeded, an empty or invalid one is not, and the log holds no value", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    putApp({ models: { compactionWindows: { "anthropic:m": 150_000 } } });
+    assert.deepEqual(upserted(localSharedSeed()), {
+      "models.compactionWindows": { "anthropic:m": 150_000 },
+    });
+    putApp({ models: { order: ["anthropic:m"], compactionWindows: {} } });
+    assert.deepEqual(upserted(localSharedSeed()), {
+      "models.order": ["anthropic:m"],
+    });
+    putApp({ models: { compactionWindows: { "anthropic:m": -7 } } });
+    assert.deepEqual(upserted(localSharedSeed()), {});
+    const lines = warn.mock.calls.map((call) => String(call[0]));
+    assert.deepEqual(
+      lines.filter((line) => line.includes("models.compactionWindows")),
+      [
+        "[gateway-settings] not seeding an invalid local value for models.compactionWindows",
+      ],
+    );
+    assert.ok(!lines.some((line) => line.includes("-7")));
+  });
+
   test("a pinned slot is seeded as stored, with no account mirror to check it", () => {
     putApp({
       sessionNaming: {
@@ -294,5 +316,15 @@ describe("AC6 the follow-up delta", () => {
       },
     );
     assert.deepEqual(seedChanges(after, after), []);
+  });
+
+  test("model windows removed locally are sent as the empty default", () => {
+    putApp({ models: { compactionWindows: { "anthropic:m": 150_000 } } });
+    const before = ok(localSharedSeed());
+    putApp({ models: { compactionWindows: {} } });
+    const after = ok(localSharedSeed());
+    assert.deepEqual(seedChanges(before, after), [
+      { id: "models.compactionWindows", value: {} },
+    ]);
   });
 });

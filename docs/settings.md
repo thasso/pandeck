@@ -286,17 +286,18 @@ own `updateSettings` patch states whole sections.
 | integration credential field                     | the module's own writer, as today                |
 
 Routing goes by override unit (`settingOverrideUnit`: a model slot's four
-leaves, `models.hidden` with `models.order`, any other path alone; requester
-ruling on M2, 2026-12-16). When any leaf of a unit has an override, an edit to
-any leaf of that unit goes to the box. A leaf of that unit with no valid
-override yet (none, or an invalid entry, which counts as absent) is first stored
-at the value the box uses for it now, exactly as "Only on this box" would, and
-then the edit applies. A unit whose only entries are invalid is not overridden:
-its edit goes to the gateway and the invalid entry is left as it is. Partial
-units only exist in older or hand-edited files, since the Settings page sets and
-clears whole units. Until the first edit, a missing leaf follows the gateway
-while the row shows S2; the first edit makes the unit whole. Reads never create
-an override. An agent's ordinary write follows the same routing.
+leaves, `models.hidden` with `models.order`, any other path alone, the model
+windows `models.compactionWindows` included; requester ruling on M2,
+2026-12-16). When any leaf of a unit has an override, an edit to any leaf of
+that unit goes to the box. A leaf of that unit with no valid override yet (none,
+or an invalid entry, which counts as absent) is first stored at the value the
+box uses for it now, exactly as "Only on this box" would, and then the edit
+applies. A unit whose only entries are invalid is not overridden: its edit goes
+to the gateway and the invalid entry is left as it is. Partial units only exist
+in older or hand-edited files, since the Settings page sets and clears whole
+units. Until the first edit, a missing leaf follows the gateway while the row
+shows S2; the first edit makes the unit whole. Reads never create an override.
+An agent's ordinary write follows the same routing.
 
 A changed `optional` leaf whose new value is absent (Automatic, or a pin the
 sanitizer dropped) is sent and stored as `""`. The gateway write goes first. If
@@ -477,9 +478,11 @@ writable `shared` or `box` value shows where the value comes from
 
 A model slot shows one label for its four leaves, and its action sends all four.
 The model list's `models.hidden` and `models.order` are one list on the page, so
-one label and action covers both. `settingSourceCoverage.test.tsx` mounts every
-section and fails when a shared or box value path has no label. Its exemption
-list gives a reason for each entry and is empty today.
+one label and action covers both. The model windows (`models.compactionWindows`)
+are a separate setting with their own label and action, so editing one part
+never moves the other. `settingSourceCoverage.test.tsx` mounts every section and
+fails when a shared or box value path has no label. Its exemption list gives a
+reason for each entry and is empty today.
 
 An overridden row with a gateway value shows S6, "Gateway value: {value}". The
 value reads as user decision C8 says: booleans "On" or "Off", numbers and
