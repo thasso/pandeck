@@ -7,7 +7,7 @@ import type {
 import { DATA_DIR, JIRA_HOST } from "./config.ts";
 import type { JiraApiConfig, JiraConfig } from "./jiraClient.ts";
 import { remoteJiraPort } from "./remoteJira.ts";
-import { createPrivateJsonFile } from "./privateJsonFile.ts";
+import { createIntegrationSettingsFile } from "./gatewaySettingsResolution.ts";
 import { deadlineSignal } from "./httpRetry.ts";
 import {
   IntegrationRefusal,
@@ -53,11 +53,24 @@ function normalizeStored(
   };
 }
 
-const privateFile = createPrivateJsonFile(JIRA_SETTINGS_PATH, "Jira settings");
+const privateFile = createIntegrationSettingsFile(
+  "jira",
+  JIRA_SETTINGS_PATH,
+  "Jira settings",
+  (parsed) => ({
+    enabled: normalizeStored(parsed as JiraSettingsFile | undefined).enabled,
+  }),
+);
 const writePrivate = privateFile.write;
 
+/** Behaviour: `enabled` resolved in gateway client mode. */
 function readPrivate(): StoredJiraSettings {
   return privateFile.read(normalizeStored);
+}
+
+/** Writers' read-modify-write: the file as stored. */
+function readPrivateRaw(): StoredJiraSettings {
+  return privateFile.readRaw(normalizeStored);
 }
 
 function publicSettings(settings: StoredJiraSettings): JiraSettings {
@@ -124,7 +137,7 @@ async function updateGatewayJira(
     );
   } else if (email !== undefined && email !== (last.email ?? ""))
     throw new Error("Jira: enter the API token again to change the email.");
-  const current = readPrivate();
+  const current = readPrivateRaw();
   const next = { ...current, enabled: patch.enabled ?? current.enabled };
   if (next.enabled !== current.enabled) writePrivate(next);
   return publicSettings(next);
@@ -135,7 +148,7 @@ export async function updateJiraSettings(
 ): Promise<JiraSettings> {
   const port = remoteIntegrationPort();
   if (port) return updateGatewayJira(port, patch);
-  const current = readPrivate();
+  const current = readPrivateRaw();
   const next: StoredJiraSettings = {
     enabled: patch.enabled ?? current.enabled,
     atlassianEmail: (patch.atlassianEmail ?? current.atlassianEmail).trim(),

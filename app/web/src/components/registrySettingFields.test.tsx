@@ -88,6 +88,7 @@ const synthetic: SettingDescriptor[] = [
     section: "appearance",
     label: "Stats row",
     access: "value",
+    scope: "shared",
     value: { kind: "boolean" },
     hint: "Shown after each turn.",
   },
@@ -96,6 +97,7 @@ const synthetic: SettingDescriptor[] = [
     section: "appearance",
     label: "Density",
     access: "value",
+    scope: "shared",
     value: { kind: "integer", min: 1, max: 5 },
   },
   {
@@ -103,6 +105,7 @@ const synthetic: SettingDescriptor[] = [
     section: "appearance",
     label: "Mode",
     access: "value",
+    scope: "shared",
     value: { kind: "enum", values: ["a", "b"] },
   },
 ];
@@ -238,6 +241,7 @@ const timeout: SettingDescriptor = {
   section: "pdf-conversion",
   label: "Timeout",
   access: "value",
+  scope: "shared",
   value: { kind: "integer", min: 30_000, max: 600_000 },
 };
 const projectId: SettingDescriptor = {
@@ -245,6 +249,7 @@ const projectId: SettingDescriptor = {
   section: "task-intake",
   label: "Project",
   access: "value",
+  scope: "shared",
   value: { kind: "string" },
 };
 
@@ -368,6 +373,7 @@ test("an enum shows an unknown or missing value as such, not as the first choice
     section: "worktrees",
     label: "Strategy",
     access: "value",
+    scope: "shared",
     value: { kind: "enum", values: ["squash", "merge"] },
   };
   for (const [stored, label] of [

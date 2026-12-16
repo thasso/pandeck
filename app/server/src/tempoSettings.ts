@@ -17,7 +17,7 @@ import { getJiraReadConfig } from "./jiraSettings.ts";
 import type { JiraConfig as JiraApiConfig } from "./jiraClient.ts";
 import { jiraGet } from "./jiraClient.ts";
 import { errorText } from "./errors.ts";
-import { createPrivateJsonFile } from "./privateJsonFile.ts";
+import { createIntegrationSettingsFile } from "./gatewaySettingsResolution.ts";
 import { deadlineSignal } from "./httpRetry.ts";
 import { sameOrigin } from "./urlOrigin.ts";
 import {
@@ -154,25 +154,40 @@ function normalizeStored(
   };
 }
 
-const privateFile = createPrivateJsonFile(
+/**
+ * No migration from the combined Jira+Tempo shape (Task-32 locked decision:
+ * wipe stale state, start clean). If the file still carries any obsolete
+ * combined field, discard the whole thing and start from fresh Tempo
+ * defaults rather than retaining enabled/apiBaseUrl/authorAccountId as if
+ * they were current Tempo state.
+ */
+function normalizeFile(
+  parsed: (TempoSettingsFile & Record<string, unknown>) | null | undefined,
+): StoredTempoSettings {
+  if (isLegacyCombinedFile(parsed)) return { ...DEFAULTS };
+  return normalizeStored(parsed ?? undefined);
+}
+
+const privateFile = createIntegrationSettingsFile(
+  "tempo",
   TEMPO_SETTINGS_PATH,
   "Tempo settings",
+  (parsed) => ({
+    enabled: normalizeFile(
+      parsed as (TempoSettingsFile & Record<string, unknown>) | undefined,
+    ).enabled,
+  }),
 );
 const writePrivate = privateFile.write;
 
+/** Behaviour: `enabled` resolved in gateway client mode. */
 function readPrivate(): StoredTempoSettings {
-  return privateFile.read(
-    (
-      parsed: (TempoSettingsFile & Record<string, unknown>) | null | undefined,
-    ) => {
-      // No migration from the combined Jira+Tempo shape (Task-32 locked decision: wipe
-      // stale state, start clean). If the file still carries any obsolete combined field,
-      // discard the whole thing and start from fresh Tempo defaults rather than retaining
-      // enabled/apiBaseUrl/authorAccountId as if they were current Tempo state.
-      if (isLegacyCombinedFile(parsed)) return { ...DEFAULTS };
-      return normalizeStored(parsed ?? undefined);
-    },
-  );
+  return privateFile.read(normalizeFile);
+}
+
+/** Writers' read-modify-write: the file as stored. */
+function readPrivateRaw(): StoredTempoSettings {
+  return privateFile.readRaw(normalizeFile);
 }
 
 function tempoOAuthClient(): {
@@ -219,7 +234,7 @@ export function updateTempoSettings(
   patch: TempoSettingsPatch,
   publicBaseUrl?: string,
 ): TempoSettings {
-  const current = readPrivate();
+  const current = readPrivateRaw();
   const apiBaseUrl = cleanUrl(
     patch.apiBaseUrl ?? current.apiBaseUrl,
     DEFAULT_API_BASE_URL,
@@ -318,7 +333,7 @@ async function ensureTempoAccessToken(
       "Tempo token refresh response was missing a valid access_token or expires_in. Reconnect Tempo from Settings → Tempo.",
     );
   }
-  const fresh = readPrivate();
+  const fresh = readPrivateRaw();
   // Disconnected, or refreshed by another request, while this one was out:
   // writing back would reconnect or roll back the stored grant.
   if (fresh.refreshToken !== settings.refreshToken) return token.access_token;
@@ -346,7 +361,7 @@ export function createTempoOAuthStartUrl(publicBaseUrl?: string): string {
       "Configure the Atlassian site (jira.host in app config) before connecting Tempo.",
     );
   const state = randomBytes(24).toString("base64url");
-  const settings = readPrivate();
+  const settings = readPrivateRaw();
   const redirectUri = tempoOAuthRedirectUri(publicBaseUrl);
   settings.oauthState = state;
   settings.oauthStateCreatedAt = Date.now();
@@ -377,7 +392,7 @@ export async function handleTempoOAuthCallback(
       message: "Tempo OAuth callback was missing code or state.",
     };
 
-  const settings = readPrivate();
+  const settings = readPrivateRaw();
   const stateAgeMs = Date.now() - settings.oauthStateCreatedAt;
   if (
     !settings.oauthState ||
@@ -403,7 +418,7 @@ export async function handleTempoOAuthCallback(
   // A disconnect or an API move while the token request was out cleared the
   // pending state: storing the grant would reconnect what the user just
   // disconnected, and writing the earlier snapshot would revert their save.
-  const fresh = readPrivate();
+  const fresh = readPrivateRaw();
   if (fresh.oauthState !== state)
     return {
       ok: false,
@@ -485,7 +500,7 @@ export async function resolveTempoAuthorAccountId(
     throw new Error(
       "Could not resolve the Jira accountId for the Tempo worklog author.",
     );
-  const settings = readPrivate();
+  const settings = readPrivateRaw();
   settings.authorAccountId = me.accountId;
   writePrivate(settings);
   config.authorAccountId = me.accountId;

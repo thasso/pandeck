@@ -995,3 +995,74 @@ test("a cache of another user is replaced by a snapshot", async () => {
   assert.equal(h.cache().userId, "u1");
   assert.deepEqual(h.cache().entries, [{ id: "b", revision: 1, value: 2 }]);
 });
+
+test("Task-1652 PR2: the write fence holds only on a current, supported live generation, and its echo wait ends on the echo, a disconnect or the bound", async () => {
+  const h = harness();
+  const c1 = { name: "c1" };
+  let notified = 0;
+  const unsubscribe = h.mirror.subscribe(() => notified++);
+  cleanups.push(unsubscribe);
+  assert.equal(h.mirror.writeFence(), undefined, "no generation");
+  h.mirror.connected(c1, "u1", true);
+  assert.equal(h.mirror.view().connectedUserId, "u1");
+  assert.equal(h.mirror.writeFence(), undefined, "still syncing");
+  h.calls[0]!.answer({ namespace: NS_A, seq: 1, events: [profile(1)] });
+  await flush();
+  assert.ok(notified > 0);
+  const target = h.mirror.writeFence();
+  assert.ok(target);
+  assert.equal(target.connection, c1);
+
+  // The echo satisfies the wait; another namespace's higher revision never does.
+  const echoed = h.mirror.awaitRevisions(
+    target.fence,
+    [{ id: "ui.theme", revision: 5 }],
+    5_000,
+  );
+  h.mirror.frame(c1, frame(NS_A, 2, [upsert("ui.theme", 5, MARKER)]));
+  assert.equal(await echoed, true);
+
+  const foreign = h.mirror.awaitRevisions(
+    target.fence,
+    [{ id: "ui.lang", revision: 9 }],
+    5_000,
+  );
+  let foreignSettled = false;
+  void foreign.then(() => (foreignSettled = true));
+  h.mirror.frame(c1, frame(NS_B, 1, [upsert("ui.lang", 50, "x")]));
+  await flush();
+  assert.equal(foreignSettled, false, "another namespace never satisfies it");
+  // A disconnect ends the wait at once, as not applied.
+  h.end(c1);
+  assert.equal(await foreign, false);
+  assert.equal(h.mirror.writeFence(), undefined);
+
+  // The bound: nothing arrives.
+  const c2 = { name: "c2" };
+  h.mirror.connected(c2, "u1", true);
+  const digest = h.calls.at(-1)!;
+  digest.answer({
+    namespace: NS_A,
+    seq: 2,
+    entries: [
+      { id: "@profile", revision: 1 },
+      { id: "ui.theme", revision: 5 },
+    ],
+  });
+  await flush();
+  const live = h.mirror.writeFence();
+  assert.ok(live);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const bounded = h.mirror.awaitRevisions(
+      live.fence,
+      [{ id: "ui.theme", revision: 6 }],
+      5_000,
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+    assert.equal(await bounded, false);
+  } finally {
+    vi.useRealTimers();
+  }
+  assert.ok(!h.lines.join("\n").includes(MARKER));
+});

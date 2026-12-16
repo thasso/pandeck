@@ -26,6 +26,8 @@ import {
   updateContext7Settings,
 } from "./context7Settings.ts";
 import { errorText } from "./errors.ts";
+import { settingsResolutionActive } from "./gatewaySettingsResolution.ts";
+import { announceActive, saveActive } from "./gatewaySettingsSync.ts";
 import { redactSecretsWith, storedSecretForms } from "./secretRedaction.ts";
 import {
   testForgejoSettings,
@@ -182,8 +184,31 @@ export function assistantChangeRotates(
  * and are announced, so clients never show stale values; the write's own error
  * is what then throws. When every write lands but an effect fails, the throw
  * says the settings were saved and names what failed.
+ *
+ * In gateway client mode with resolution active, each changed leaf goes where
+ * its value comes from: a shared leaf to the gateway or this box's existing
+ * override, a box leaf to `app.json` (`gatewaySettingsSync.ts`). Otherwise
+ * this is the local save, persisting app sections before its first `await`.
  */
-export async function saveSettings(patch: SettingsPatch): Promise<AppSettings> {
+export function saveSettings(patch: SettingsPatch): Promise<AppSettings> {
+  if (!settingsResolutionActive()) return saveSettingsLocally(patch);
+  const appPatch: Partial<AppSettings> = {};
+  const integrationPatches: [IntegrationKey, Record<string, unknown>][] = [];
+  for (const key of Object.keys(patch) as (keyof AppSettings)[]) {
+    if (patch[key] === undefined) continue;
+    if (isIntegrationKey(key))
+      integrationPatches.push([key, patch[key] as Record<string, unknown>]);
+    else Object.assign(appPatch, { [key]: patch[key] });
+  }
+  return saveActive(
+    appPatch,
+    integrationPatches,
+    INTEGRATION_WRITERS as Record<IntegrationKey, (patch: unknown) => unknown>,
+    () => saveSettingsLocally(patch),
+  );
+}
+
+async function saveSettingsLocally(patch: SettingsPatch): Promise<AppSettings> {
   const appPatch: Partial<AppSettings> = {};
   const integrationKeys: IntegrationKey[] = [];
   for (const key of Object.keys(patch) as (keyof AppSettings)[]) {
@@ -233,7 +258,9 @@ export async function saveSettings(patch: SettingsPatch): Promise<AppSettings> {
 export async function announceSettingsWritten(
   sections: (keyof AppSettings)[],
 ): Promise<void> {
-  const failures = await settingsWritten(sections);
+  const failures = settingsResolutionActive()
+    ? await announceActive(sections, () => settingsWritten(sections))
+    : await settingsWritten(sections);
   if (failures.length > 0) throw new Error(failures.join("; "));
 }
 
@@ -244,7 +271,7 @@ export async function announceSettingsWritten(
  */
 async function settingsWritten(
   sections: (keyof AppSettings)[],
-  assistantBefore?: AppSettings["permanentAssistant"],
+  assistantBefore?: AppSettings["permanentAssistant"] | boolean,
 ): Promise<string[]> {
   const failures: string[] = [];
   const effect = async (name: string, run: () => unknown): Promise<void> => {
@@ -257,7 +284,9 @@ async function settingsWritten(
   const wrote = (key: keyof AppSettings) => sections.includes(key);
   if (assistantBefore && wrote("permanentAssistant"))
     await effect("restarting the Personal Assistant", async () => {
+      // `true`: the caller decided from values it captured (gateway mode).
       if (
+        assistantBefore !== true &&
         !assistantChangeRotates(
           assistantBefore,
           getSettings().permanentAssistant,
@@ -298,6 +327,17 @@ async function settingsWritten(
     }
   }
   return failures;
+}
+
+/**
+ * The effects and announcement of a gateway-mode settings change, with the
+ * Personal Assistant restart decided by the caller (`gatewaySettingsSync.ts`).
+ */
+export function runSettingsEffects(
+  sections: (keyof AppSettings)[],
+  rotate: boolean,
+): Promise<string[]> {
+  return settingsWritten(sections, rotate);
 }
 
 /** One path-addressed write, as an agent states it. */

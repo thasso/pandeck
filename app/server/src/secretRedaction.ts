@@ -16,8 +16,16 @@ import { CORE_INTEGRATION_SECRETS } from "./integrationSecrets.ts";
  */
 
 const SETTINGS_DIR = join(DATA_DIR, "settings");
-/** The shared app settings file holds no secrets, only many ordinary strings. */
-const NOT_SECRET_FILES = new Set(["app.json"]);
+/**
+ * Settings files that hold no secrets, only many ordinary strings: the app
+ * settings, and in gateway client mode the cached gateway profile and this
+ * box's overrides (Task-1652), which hold the same non-secret settings.
+ */
+const NOT_SECRET_FILES = new Set([
+  "app.json",
+  "gateway-settings.json",
+  "box-overrides.json",
+]);
 const SECRET_KEY = /token|secret|key|cookie|password|credential/i;
 /** Shorter values are too likely to occur in ordinary text to scrub safely. */
 const MIN_SECRET_LENGTH = 8;

@@ -23,7 +23,7 @@ import type {
   Context7SettingsPatch,
 } from "@assistant/shared";
 import { DATA_DIR } from "./config.ts";
-import { createPrivateJsonFile } from "./privateJsonFile.ts";
+import { createIntegrationSettingsFile } from "./gatewaySettingsResolution.ts";
 import { deadlineSignal } from "./httpRetry.ts";
 import { keyedGatewayCall, keyedGatewayPort } from "./remoteKeyedApi.ts";
 import {
@@ -44,12 +44,18 @@ interface Context7ConfigFile {
   apiKey?: string;
 }
 
-const privateFile = createPrivateJsonFile(
+const privateFile = createIntegrationSettingsFile(
+  "context7",
   CONTEXT7_CONFIG_PATH,
   "Context7 config",
+  (parsed) => ({
+    enabled: normalizeConfig((parsed as Context7ConfigFile | undefined) ?? {})
+      .enabled,
+  }),
 );
 const writeFile = privateFile.write;
 
+/** Behaviour: `enabled` resolved in gateway client mode. */
 function readFile(): Context7ConfigFile {
   return privateFile.read(
     (parsed: Context7ConfigFile | undefined) => parsed ?? {},
@@ -87,7 +93,12 @@ export function updateContext7Settings(
 ): Context7Settings {
   if (keyedGatewayPort() && patch.apiKey?.trim())
     throw new Error(GATEWAY_KEY_TEXT);
-  const current = normalizeConfig(readFile());
+  // The file as stored: a write keeps every shared field's raw value.
+  const current = normalizeConfig(
+    privateFile.readRaw(
+      (parsed: Context7ConfigFile | undefined) => parsed ?? {},
+    ),
+  );
   // See braveSettings: `clearApiKey` must REMOVE the key, not blank it.
   const next: Context7ConfigFile = applyPatch(current, {
     ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),

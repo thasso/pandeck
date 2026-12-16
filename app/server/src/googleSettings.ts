@@ -13,7 +13,7 @@ import {
   PUBLIC_BASE_URL,
 } from "./config.ts";
 import { errorText } from "./errors.ts";
-import { createPrivateJsonFile } from "./privateJsonFile.ts";
+import { createIntegrationSettingsFile } from "./gatewaySettingsResolution.ts";
 import {
   GATEWAY_STATUS_UNAVAILABLE,
   remoteGatewayStatusPort,
@@ -144,14 +144,24 @@ function normalizeStored(
   };
 }
 
-const privateFile = createPrivateJsonFile(
+const privateFile = createIntegrationSettingsFile(
+  "google",
   GOOGLE_SETTINGS_PATH,
   "Google settings",
+  (parsed) => ({
+    enabled: normalizeStored(parsed as GoogleSettingsFile | undefined).enabled,
+  }),
 );
 const writePrivate = privateFile.write;
 
+/** Behaviour: `enabled` resolved in gateway client mode. */
 function readPrivate(): StoredGoogleSettings {
   return privateFile.read(normalizeStored);
+}
+
+/** Writers' read-modify-write: the file as stored. */
+function readPrivateRaw(): StoredGoogleSettings {
+  return privateFile.readRaw(normalizeStored);
 }
 
 function publicSettings(
@@ -179,7 +189,7 @@ export function getGoogleSettings(publicBaseUrl?: string): GoogleSettings {
 export function updateGoogleSettings(
   patch: GoogleSettingsPatch,
 ): GoogleSettings {
-  const current = readPrivate();
+  const current = readPrivateRaw();
   const clearTokens = patch.clearTokens === true;
   const next: StoredGoogleSettings = {
     ...current,
@@ -229,7 +239,7 @@ export function createGoogleOAuthStartUrl(publicBaseUrl?: string): string {
     );
   }
   const state = randomBytes(24).toString("base64url");
-  const settings = readPrivate();
+  const settings = readPrivateRaw();
   const redirectUri = googleOAuthRedirectUri(publicBaseUrl);
   settings.oauthState = state;
   settings.oauthStateCreatedAt = Date.now();
@@ -262,7 +272,7 @@ export async function handleGoogleOAuthCallback(
       message: "Google OAuth callback was missing code or state.",
     };
 
-  const settings = readPrivate();
+  const settings = readPrivateRaw();
   const stateAgeMs = Date.now() - settings.oauthStateCreatedAt;
   if (
     !settings.oauthState ||
@@ -335,7 +345,8 @@ export async function testGoogleSettings(): Promise<GoogleConnectionStatus> {
           gateway,
         };
   }
-  const settings = readPrivate();
+  const settings = readPrivateRaw();
+  const { enabled } = readPrivate();
   const checkedAt = Date.now();
   const details: GoogleConnectionStatus = {
     ok: false,
@@ -377,7 +388,7 @@ export async function testGoogleSettings(): Promise<GoogleConnectionStatus> {
     ok,
     checkedAt,
     message: ok
-      ? settings.enabled
+      ? enabled
         ? "Google Workspace credentials look good."
         : "Google Workspace authorization works. Enable the tools when you want the Assistant to use them."
       : "One or more Google Workspace checks failed.",
@@ -394,7 +405,7 @@ export async function ensureGoogleAccessToken(
   if (config.accessToken && config.accessTokenExpiresAt > Date.now() + 60_000)
     return config.accessToken;
   const token = await refreshAccessToken(config);
-  const settings = readPrivate();
+  const settings = readPrivateRaw();
   // Disconnected or reconnected while the refresh was out: writing back would
   // restore a grant the user removed.
   if (settings.refreshToken !== config.refreshToken) return token.access_token;

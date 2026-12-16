@@ -1,7 +1,11 @@
 import { statSync } from "node:fs";
 import type { ProfileSettings } from "@assistant/shared";
 import { isValidIanaTimeZone } from "@assistant/shared";
-import { APP_SETTINGS_PATH, readStoredAppSettings } from "./appSettingsFile.ts";
+import { APP_SETTINGS_PATH } from "./appSettingsFile.ts";
+import {
+  resolutionEpoch,
+  resolvedStoredAppSettings,
+} from "./gatewaySettingsResolution.ts";
 
 /** The persisted half of {@link ProfileSettings}; the effective zone is derived. */
 export type StoredProfileSettings = Omit<ProfileSettings, "effectiveTimeZone">;
@@ -50,13 +54,14 @@ let cachedProfile: { identity: string; profile: StoredProfileSettings } | null =
 
 function settingsFileIdentity(): string {
   const stat = statSync(APP_SETTINGS_PATH, { throwIfNoEntry: false });
-  return stat ? `${stat.ino}:${stat.size}:${stat.mtimeMs}` : "absent";
+  // A gateway-resolved profile also changes with the resolution inputs.
+  return `${stat ? `${stat.ino}:${stat.size}:${stat.mtimeMs}` : "absent"}@${resolutionEpoch()}`;
 }
 
 function storedProfile(): StoredProfileSettings {
   const identity = settingsFileIdentity();
   if (cachedProfile?.identity === identity) return cachedProfile.profile;
-  const profile = normalizeProfileSettings(readStoredAppSettings().profile);
+  const profile = normalizeProfileSettings(resolvedStoredAppSettings().profile);
   cachedProfile = { identity, profile };
   return profile;
 }

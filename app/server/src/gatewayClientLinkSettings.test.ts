@@ -132,6 +132,14 @@ async function stubEdge(
       events: events(profile.entries.keys()),
     });
   };
+  /** A plain write: applied and pushed as one batch, then its revisions. */
+  const answerWrite = async (call: SettingsCall): Promise<Payload> => {
+    const events = call.json.events as { id: string; value: unknown }[];
+    await write(events.map(({ id, value }) => [id, value]));
+    return encodeClientMessage({
+      revisions: events.map(({ id }) => ({ id, revision: profile.revision })),
+    });
+  };
   const server = net.createServer((socket) => {
     const connection: Connection = new WorkerConnection(
       socketEndpoint(socket),
@@ -166,6 +174,7 @@ async function stubEdge(
             [
               CLIENT_METHODS.settingsSubscribe,
               CLIENT_METHODS.settingsItems,
+              CLIENT_METHODS.settingsWrite,
             ].map((method) => [
               method,
               async (payload: Payload, signal: AbortSignal) => {
@@ -180,7 +189,10 @@ async function stubEdge(
                 state.serving.set(connection, serving);
                 state.maxServing = Math.max(state.maxServing, serving);
                 try {
-                  return await (state.hook?.(call) ?? answer(call));
+                  return await (state.hook?.(call) ??
+                    (method === CLIENT_METHODS.settingsWrite
+                      ? answerWrite(call)
+                      : answer(call)));
                 } finally {
                   state.serving.set(
                     connection,
@@ -685,3 +697,146 @@ test.each(["answered", "reconnected"])(
     noMarker(lines);
   },
 );
+
+// ---------------------------------------------------------------------------
+// Task-1652 PR2: the box's plain `settings.write` (AC8, AC9).
+
+const { SHARED_SETTING_OFFLINE_TEXT, SHARED_SETTING_REFUSED_TEXT } =
+  await import("./gatewaySettingsResolution.ts");
+const { saveSettings, settingsPatchForWrites } =
+  await import("./settingsService.ts");
+
+/** A linked box whose mirror holds an initialized profile, caught up. */
+async function activeBox(hook?: SettingsHook) {
+  const pa = await import("./permanentAssistant.ts");
+  const rotate = vi
+    .spyOn(pa, "rotatePermanentAssistantSession")
+    .mockResolvedValue();
+  open.push({ close: () => rotate.mockRestore() });
+  const edge = await stubEdge(hook ? { hook } : {});
+  await edge.write([
+    ["@profile", { initialized: true }],
+    ["permanentAssistant.name", "Gateway name"],
+  ]);
+  const lines: string[] = [];
+  const link = linkTo(edge.socketPath, lines);
+  assert.equal(await link.ready, true);
+  await until(() => existsSync(CACHE), "the caught-up copy");
+  return { edge, lines };
+}
+
+const nameWrite = (name: string) =>
+  saveSettings(
+    settingsPatchForWrites([{ path: "permanentAssistant.name", value: name }]),
+  );
+
+const writeCalls = (edge: Awaited<ReturnType<typeof stubEdge>>) =>
+  edge.state.settingsCalls.filter(
+    (call) => call.method === CLIENT_METHODS.settingsWrite,
+  );
+
+test("a shared save sends one plain settings.write and returns the echoed value", async () => {
+  const { edge, lines } = await activeBox();
+  const saved = await nameWrite(MARKER);
+  assert.equal(saved.permanentAssistant.name, MARKER);
+  assert.deepEqual(
+    writeCalls(edge).map((call) => call.json),
+    [
+      {
+        events: [
+          { kind: "upsert", id: "permanentAssistant.name", value: MARKER },
+        ],
+      },
+    ],
+  );
+  noMarker(lines);
+});
+
+test.each([
+  ["settings_unavailable", SHARED_SETTING_REFUSED_TEXT],
+  ["not_initialized", SHARED_SETTING_REFUSED_TEXT],
+  ["STATE_WRITE_FAILED", SHARED_SETTING_REFUSED_TEXT],
+  ["BUSY", SHARED_SETTING_OFFLINE_TEXT],
+])(
+  "an edge answering %s shows only the fixed text and logs only the code",
+  async (code, text) => {
+    const { edge, lines } = await activeBox((call) =>
+      call.method === CLIENT_METHODS.settingsWrite
+        ? Promise.reject(new WorkerMethodError(code, MARKER))
+        : undefined,
+    );
+    await assert.rejects(nameWrite(MARKER), (err: Error) => {
+      assert.equal(err.message, text);
+      return true;
+    });
+    assert.equal(writeCalls(edge).length, 1);
+    assert.ok(
+      lines.some((line) => line.includes(code)),
+      lines.join("\n"),
+    );
+    noMarker(lines);
+  },
+);
+
+test("an undecodable answer is G1", async () => {
+  const { lines } = await activeBox((call) =>
+    call.method === CLIENT_METHODS.settingsWrite
+      ? Promise.resolve(encodeClientMessage({ revisions: "nope" }))
+      : undefined,
+  );
+  await assert.rejects(
+    nameWrite(MARKER),
+    (err: Error) => err.message === SHARED_SETTING_REFUSED_TEXT,
+  );
+  assert.ok(lines.includes("settings.write: undecodable answer"));
+  noMarker(lines);
+});
+
+test("a never-answering write is S8 after the bound and blocks the next until it retires; a late echo is not awaited past 5 s", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  open.push({ close: () => vi.useRealTimers() });
+  const hung: ((payload: Payload) => void)[] = [];
+  let answers: "hang" | "no-echo" | "normal" = "hang";
+  const { edge, lines } = await activeBox((call) => {
+    if (call.method !== CLIENT_METHODS.settingsWrite) return undefined;
+    if (answers === "hang")
+      return new Promise<Payload>((resolve) => hung.push(resolve));
+    if (answers === "no-echo")
+      // Accepted at a revision the box will not see within the wait.
+      return Promise.resolve(
+        encodeClientMessage({
+          revisions: [{ id: "permanentAssistant.name", revision: 999 }],
+        }),
+      );
+    return undefined;
+  });
+
+  const first = nameWrite("First").then(
+    () => undefined,
+    (err: Error) => err.message,
+  );
+  await until(() => writeCalls(edge).length === 1, "the first write");
+  await vi.advanceTimersByTimeAsync(15_000);
+  assert.equal(await first, SHARED_SETTING_OFFLINE_TEXT);
+
+  await assert.rejects(
+    nameWrite("Second"),
+    (err: Error) => err.message === SHARED_SETTING_OFFLINE_TEXT,
+  );
+  assert.equal(writeCalls(edge).length, 1, "no request while unretired");
+  assert.ok(lines.includes("settings.write: an earlier write is unretired"));
+
+  // The raw request settles: the next write goes out.
+  answers = "no-echo";
+  hung[0]!(encodeClientMessage({ revisions: [] }));
+  // Socket I/O carries the late answer back; a refused third write below
+  // would leave the edge at one request and time out the wait.
+  for (let turn = 0; turn < 50; turn++)
+    await new Promise((resolve) => setImmediate(resolve));
+  const third = nameWrite("Third");
+  await until(() => writeCalls(edge).length === 2, "the third write");
+  await vi.advanceTimersByTimeAsync(5_000);
+  // Accepted; the echo never came, so the copy still has the old name.
+  assert.equal((await third).permanentAssistant.name, "Gateway name");
+  noMarker(lines);
+});

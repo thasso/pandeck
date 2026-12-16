@@ -1,7 +1,9 @@
 /**
- * The box's copy of the user's gateway settings profile (Task-1652 PR1,
- * gateway client 1.19; `docs/workers.md` "Settings profile"). Inert: nothing
- * reads it for resolution yet, and nothing on the box writes the profile.
+ * The box's copy of the user's gateway settings profile (Task-1652, gateway
+ * client 1.19; `docs/workers.md` "Settings profile"). Shared settings resolve
+ * from it while the profile is initialized (`gatewaySettingsResolution.ts`,
+ * `docs/settings.md` "Gateway client mode: shared settings"), through
+ * `view()`, `subscribe()`, `writeFence()` and `awaitRevisions()`.
  *
  * The client link (`gatewayClientLink.ts`) owns the wire and hands this
  * mirror a port of bounded reads, the decoded `settings.events` frames, and
@@ -86,13 +88,26 @@ type Capability = "unknown" | "supported" | "unsupported";
 type MirrorState = "syncing" | "current" | "stale";
 type Entry = { revision: number; value: unknown };
 
-/** What `onChange` sees; PR2 adds the accessor with its consumer. */
+/** What `view()` and `onChange` see. */
 interface MirrorView {
   capability: Capability;
   state: MirrorState;
   namespace: string | undefined;
+  /** The user whose copy this is. */
   userId: string | undefined;
+  /** The user of the last published connection; unset before the first. */
+  connectedUserId: string | undefined;
   entries: ReadonlyMap<string, Entry>;
+}
+
+/**
+ * Where a write was sent: its echo counts only in this namespace, for this
+ * user, within this generation.
+ */
+interface WriteFence {
+  namespace: string;
+  userId: string;
+  generation: number;
 }
 
 /** At most this many unretired raw settings requests per generation (AC20). */
@@ -173,12 +188,38 @@ export function createGatewaySettingsMirror<C extends object>(options: {
   let namespace: string | undefined;
   let userId: string | undefined;
   let entries = new Map<string, Entry>();
+  let connectedUserId: string | undefined;
   let closed = false;
   let generation: Generation<C> | undefined;
+  /** Counts generations started and ended: a fence names one. */
+  let generationSerial = 0;
   const pending = new Map<C, Pending>();
+  const listeners = new Set<() => void>();
+  /** Echo waits, each rechecked after every change and generation end. */
+  const waiters = new Set<() => void>();
 
+  const view = (): MirrorView => ({
+    capability,
+    state,
+    namespace,
+    userId,
+    connectedUserId,
+    entries,
+  });
+  const checkWaiters = (): void => {
+    for (const check of [...waiters]) check();
+  };
+  /** One notification: the test hook, then every subscriber, then waits. */
   const changed = (): void => {
-    options.onChange?.({ capability, state, namespace, userId, entries });
+    options.onChange?.(view());
+    for (const listener of [...listeners]) {
+      try {
+        listener();
+      } catch (err) {
+        log(`a settings listener failed: ${errorCode(err)}`);
+      }
+    }
+    checkWaiters();
   };
   const setState = (next: MirrorState): void => {
     if (state === next) return;
@@ -275,11 +316,13 @@ export function createGatewaySettingsMirror<C extends object>(options: {
     const gen = generation;
     if (!gen) return;
     generation = undefined;
+    generationSerial += 1;
     if (gen.timer) clearTimeout(gen.timer);
     gen.timer = undefined;
     gen.held = [];
     gen.tombstones.clear();
     setState("stale");
+    checkWaiters();
   };
 
   /** Asks for a catch-up: coalesced, snapshot over digest. */
@@ -584,11 +627,16 @@ export function createGatewaySettingsMirror<C extends object>(options: {
       endGeneration();
       const before = pending.get(connection);
       pending.delete(connection);
+      // The user and the capability change in one step and one notification,
+      // so no reader sees the new user with the old notification state.
+      let notify = connectedUserId !== connectionUserId;
+      connectedUserId = connectionUserId;
       if (capability !== (supported ? "supported" : "unsupported")) {
         capability = supported ? "supported" : "unsupported";
         log(`the gateway's settings profile: ${capability}`);
-        changed();
+        notify = true;
       }
+      if (notify) changed();
       if (!supported || port.ended(connection)) return;
       const gen: Generation<C> = {
         connection,
@@ -605,6 +653,7 @@ export function createGatewaySettingsMirror<C extends object>(options: {
         dropping: false,
       };
       generation = gen;
+      generationSerial += 1;
       const warm =
         !before?.snapshot &&
         namespace !== undefined &&
@@ -651,6 +700,81 @@ export function createGatewaySettingsMirror<C extends object>(options: {
       endGeneration();
       closed = true;
       pending.clear();
+      listeners.clear();
+    },
+
+    /** The copy as resolution reads it; the map is never mutated in place. */
+    view,
+
+    /** Called after every change of the view, in the step that made it. */
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+
+    /**
+     * The connection a settings write may go to now, with the fence its echo
+     * is checked against: only while current against a supported edge.
+     */
+    writeFence(): { connection: C; fence: WriteFence } | undefined {
+      const gen = generation;
+      if (
+        !gen ||
+        !live(gen) ||
+        state !== "current" ||
+        capability !== "supported" ||
+        namespace === undefined ||
+        userId !== gen.userId
+      )
+        return undefined;
+      return {
+        connection: gen.connection,
+        fence: { namespace, userId: gen.userId, generation: generationSerial },
+      };
+    },
+
+    /**
+     * Whether the copy reaches every `{id, revision}` within `ms`, in the
+     * fence's namespace, user and generation. A generation end, another
+     * namespace or another user answers `false` at once, as does `close()`.
+     */
+    awaitRevisions(
+      fence: WriteFence,
+      revisions: readonly { id: string; revision: number }[],
+      ms: number,
+    ): Promise<boolean> {
+      return new Promise((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const done = (applied: boolean): void => {
+          waiters.delete(check);
+          if (timer) clearTimeout(timer);
+          resolve(applied);
+        };
+        function check(): void {
+          if (
+            closed ||
+            fence.generation !== generationSerial ||
+            fence.namespace !== namespace ||
+            fence.userId !== userId ||
+            fence.userId !== connectedUserId
+          ) {
+            done(false);
+            return;
+          }
+          if (
+            revisions.every(
+              ({ id, revision }) =>
+                (entries.get(id)?.revision ?? 0) >= revision,
+            )
+          )
+            done(true);
+        }
+        waiters.add(check);
+        check();
+        if (!waiters.has(check)) return;
+        timer = setTimeout(() => done(false), ms);
+        timer.unref?.();
+      });
     },
   };
 }

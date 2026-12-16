@@ -26,6 +26,10 @@ import {
   listCredentialProfilesWithUsage,
 } from "../../credentialProfileUsage.ts";
 import { errorText } from "../../errors.ts";
+import {
+  settingSource,
+  settingsResolutionActive,
+} from "../../gatewaySettingsResolution.ts";
 import { modelsForAccount } from "../../harnesses/models.ts";
 import { defineAgentTool, jsonResult } from "../../mcp/tool.ts";
 import {
@@ -128,9 +132,16 @@ function describeValue(spec: SettingValueSpec): string {
   }
 }
 
-/** One setting as an agent sees it. A secret's value is never part of it. */
+/**
+ * One setting as an agent sees it. A secret's value is never part of it. In
+ * gateway client mode (and only then) it also names its scope and, for a value
+ * setting, where its value comes from (AC12).
+ */
 function entryFor(descriptor: SettingDescriptor, settings: AppSettings) {
   const { path, label, access, value, hint, configuredBy } = descriptor;
+  const origin = settingsResolutionActive()
+    ? { scope: descriptor.scope, ...settingSource(path) }
+    : {};
   const state =
     access === "secret"
       ? { configured: valueAtPath(settings, configuredBy!) === true }
@@ -143,6 +154,7 @@ function entryFor(descriptor: SettingDescriptor, settings: AppSettings) {
     access: descriptor.uiOnly ? "readonly" : access,
     ...(value ? { type: describeValue(value) } : {}),
     ...state,
+    ...origin,
     ...(hint ? { hint } : {}),
   };
 }
@@ -313,7 +325,7 @@ const settingsUpdateTool = defineAgentTool<SettingsUpdateParams>({
   name: "settings_update",
   label: "Update Settings",
   description:
-    "Change settings, as the user could on the Settings page; the change applies at once. Each change names a path from settings_read and its new value: a field replaces only itself, a json value is written whole. null clears a secret or disconnects an OAuth connection. Never ask for a secret's value in chat: settings_request_input lets the user enter it. test runs integration connection tests after saving.",
+    "Change settings, as the user could on the Settings page; the change applies at once. Each change names a path from settings_read and its new value: a field replaces only itself, a json value is written whole. null clears a secret or disconnects an OAuth connection. Never ask for a secret's value in chat: settings_request_input lets the user enter it. test runs integration connection tests after saving. In gateway client mode, changing a shared setting changes it on every box connected to the gateway, unless that box set it only for itself.",
   parameters: settingsUpdateSchema,
   execute: (raw, ctx) =>
     scrubbed(async () => {

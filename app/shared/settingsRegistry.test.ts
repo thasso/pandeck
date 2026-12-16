@@ -37,6 +37,79 @@ describe("settings registry", () => {
     }
   });
 
+  it("gives every descriptor a scope that fits its access (Task-1652 B1)", () => {
+    for (const d of SETTINGS_REGISTRY) {
+      expect(["shared", "box", "secret"], d.path).toContain(d.scope);
+      if (d.access === "secret" || d.access === "oauth")
+        expect(d.scope, d.path).toBe("secret");
+      if (d.access === "readonly") expect(d.scope, d.path).toBe("box");
+      if (d.uiOnly) expect(d.scope, d.path).toBe("box");
+      if (d.scope === "shared") expect(d.access, d.path).toBe("value");
+    }
+  });
+
+  it("follows the design brief's scope table on its non-obvious rows", () => {
+    const scopes: Record<string, string> = {
+      peerSpawnRuntimes: "shared",
+      skills: "box",
+      "schedules.paused": "box",
+      "schedules.graceWindowMinutes": "shared",
+      "taskIntakeAgent.projectId": "box",
+      "taskIntakeAgent.additionalInstructions": "shared",
+      "browserTools.headed": "box",
+      "browserTools.rawMcpEnabled": "shared",
+      "knowledgeBase.path": "box",
+      "knowledgeBase.enabled": "shared",
+      "knowledgeBase.effectivePath": "box",
+      "profile.timeZone": "shared",
+      "profile.effectiveTimeZone": "box",
+      "speechToText.modelId": "box",
+      "speechToText.numThreads": "box",
+      "speechToText.vocabulary": "shared",
+      "speechConversation.idleShutdownSeconds": "box",
+      "speechSynthesis.voice": "shared",
+      "permanentAssistant.workingDirectory": "box",
+      "permanentAssistant.name": "shared",
+      "permanentAssistant.provider": "shared",
+      "permanentAssistant.modelId": "shared",
+      "permanentAssistant.thinkingLevel": "shared",
+      "permanentAssistant.credentialProfileId": "shared",
+      "worktrees.root": "box",
+      projectsRoot: "box",
+      "worktrees.remoteFetchMinutes": "shared",
+      "backgroundWork.ownerSessionCap": "box",
+      "backgroundWork.claudeEmptyHostGraceSeconds": "box",
+      "backgroundWork.taskLifetimeMinutes": "shared",
+      "memory.maxCallsPerHour": "shared",
+      "claudeSdk.enabled": "shared",
+      "github.packageProxyEnabled": "shared",
+      "github.defaultOwner": "shared",
+      "forgejo.defaultOwner": "shared",
+      "google.enabled": "shared",
+      "accountRouting.openAiResetAutoRedeemHours": "shared",
+      "jira.atlassianEmail": "secret",
+      "tempo.apiBaseUrl": "secret",
+      "forgejo.baseUrl": "secret",
+      "github.token": "secret",
+      "google.connection": "secret",
+      "slack.socketMode": "box",
+    };
+    for (const [path, scope] of Object.entries(scopes))
+      expect(settingDescriptor(path)?.scope, path).toBe(scope);
+  });
+
+  it("keeps scope out of the patches it builds (Task-1652 AC17)", () => {
+    const patch: Record<string, unknown> = {};
+    writeAppSettingAt(
+      patch,
+      { permanentAssistant: { name: "A", credentialProfileId: "x" } },
+      "permanentAssistant.credentialProfileId",
+      "",
+    );
+    expect(JSON.stringify(patch)).not.toContain("scope");
+    expect(patch).toEqual({ permanentAssistant: { name: "A" } });
+  });
+
   it("checks kind and bounds of a write", () => {
     const maxCards = settingDescriptor("memory.maxCards")!;
     expect(settingValueError(maxCards, 8)).toBeNull();

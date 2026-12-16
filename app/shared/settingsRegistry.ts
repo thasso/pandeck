@@ -94,6 +94,16 @@ export type SettingValueSpec =
 export type SettingAccess = "value" | "readonly" | "secret" | "oauth";
 
 /**
+ * Where a setting lives in gateway client mode (Task-1652, `docs/settings.md`
+ * "Gateway client mode: shared settings"): `shared` is the gateway-held
+ * profile every box of the user follows unless it overrides the path, `box`
+ * is this machine only (paths, installed models, machine size, every derived
+ * read-only value), and `secret` is a credential or a setting bound to one,
+ * handled as before. Only `access: "value"` settings can be shared.
+ */
+export type SettingScope = "shared" | "box" | "secret";
+
+/**
  * The classic GitHub token scopes Pandeck's GitHub features use, each with what
  * it is for (`docs/github.md`). One list for the setup tool, the token card and
  * the Settings page, so they never name different scopes.
@@ -128,6 +138,7 @@ export interface SettingDescriptor {
   section: SettingsSectionId;
   label: string;
   access: SettingAccess;
+  scope: SettingScope;
   /**
    * What a write must look like (`value` and `secret` access). A `readonly`
    * setting a client echoes back declares the kind it reads as.
@@ -195,9 +206,10 @@ function setting(
   section: SettingsSectionId,
   label: string,
   value: SettingValueSpec,
+  scope: SettingScope,
   extra: Pick<SettingDescriptor, "optional" | "hint" | "uiOnly"> = {},
 ): SettingDescriptor {
-  return { path, section, label, access: "value", value, ...extra };
+  return { path, section, label, access: "value", scope, value, ...extra };
 }
 
 function readonly(
@@ -211,6 +223,7 @@ function readonly(
     section,
     label,
     access: "readonly",
+    scope: "box",
     ...(hint ? { hint } : {}),
   };
 }
@@ -228,6 +241,7 @@ function secret(
     section,
     label,
     access: "secret",
+    scope: "secret",
     value: STRING,
     configuredBy,
     clearWith,
@@ -248,32 +262,36 @@ function oauth(
     section,
     label,
     access: "oauth",
+    scope: "secret",
     configuredBy,
     clearWith,
     connectPath,
   };
 }
 
-/** The four fields every configured model slot shares. */
+/** The four fields every configured model slot shares, all of one scope. */
 function modelSlot(
   prefix: string,
   section: SettingsSectionId,
   what: string,
+  scope: SettingScope,
 ): SettingDescriptor[] {
   return [
-    setting(`${prefix}.provider`, section, `${what} provider`, STRING),
-    setting(`${prefix}.modelId`, section, `${what} model`, STRING),
+    setting(`${prefix}.provider`, section, `${what} provider`, STRING, scope),
+    setting(`${prefix}.modelId`, section, `${what} model`, STRING, scope),
     setting(
       `${prefix}.thinkingLevel`,
       section,
       `${what} thinking level`,
       oneOf(THINKING_LEVELS),
+      scope,
     ),
     setting(
       `${prefix}.credentialProfileId`,
       section,
       `${what} account`,
       STRING,
+      scope,
       {
         optional: true,
         hint: "Credential profile id; empty means pick an account automatically.",
@@ -293,27 +311,31 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "appearance",
     "Rule before the final answer",
     BOOLEAN,
+    "shared",
   ),
   setting(
     "appearance.separatorAtTurnEnd",
     "appearance",
     "Rule at the end of each turn",
     BOOLEAN,
+    "shared",
   ),
   setting(
     "appearance.turnStatsRow",
     "appearance",
     "Token and cost row after each turn",
     BOOLEAN,
+    "shared",
   ),
   setting(
     "appearance.turnStatsPerRequest",
     "appearance",
     "Per-request detail in the stats row",
     BOOLEAN,
+    "shared",
   ),
-  setting("profile.displayName", "profile", "Display name", STRING),
-  setting("profile.timeZone", "profile", "Time zone", STRING, {
+  setting("profile.displayName", "profile", "Display name", STRING, "shared"),
+  setting("profile.timeZone", "profile", "Time zone", STRING, "shared", {
     hint: "IANA zone such as Europe/Berlin; empty means the server's zone.",
   }),
   // The Settings page echoes this back in a profile patch, so it declares the
@@ -323,12 +345,19 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     section: "profile",
     label: "Time zone in effect",
     access: "readonly",
+    scope: "box",
     value: STRING,
   },
 
   // Knowledge Base
-  setting("knowledgeBase.enabled", "knowledge-base", "Knowledge Base", BOOLEAN),
-  setting("knowledgeBase.path", "knowledge-base", "Folder", STRING, {
+  setting(
+    "knowledgeBase.enabled",
+    "knowledge-base",
+    "Knowledge Base",
+    BOOLEAN,
+    "shared",
+  ),
+  setting("knowledgeBase.path", "knowledge-base", "Folder", STRING, "box", {
     hint: "Empty means <data folder>/knowledge; a relative path is under the data folder. Made a Git repository if it is not one; never pushed or pulled.",
   }),
   {
@@ -336,23 +365,37 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     section: "knowledge-base",
     label: "Folder in effect",
     access: "readonly",
+    scope: "box",
     value: STRING,
   },
 
   // Models & providers
-  setting("models.hidden", "models", "Models hidden from the picker", {
-    kind: "json",
-    shape: 'array of model keys ("provider:modelId")',
-  }),
-  setting("models.order", "models", "Model picker order", {
-    kind: "json",
-    shape: 'array of model keys ("provider:modelId"); unlisted models follow',
-  }),
+  setting(
+    "models.hidden",
+    "models",
+    "Models hidden from the picker",
+    {
+      kind: "json",
+      shape: 'array of model keys ("provider:modelId")',
+    },
+    "shared",
+  ),
+  setting(
+    "models.order",
+    "models",
+    "Model picker order",
+    {
+      kind: "json",
+      shape: 'array of model keys ("provider:modelId"); unlisted models follow',
+    },
+    "shared",
+  ),
   setting(
     "accountRouting.fiveHourUsedThreshold",
     "models",
     "Automatic account 5-hour usage threshold",
     { kind: "number", min: 0, max: 100 },
+    "shared",
     {
       hint: "Prefer accounts using less than this percentage of the 5-hour cap.",
     },
@@ -362,6 +405,7 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "models",
     "Automatic account weekly usage threshold",
     { kind: "number", min: 0, max: 100 },
+    "shared",
     {
       hint: "Prefer accounts using less than this percentage of the weekly cap.",
     },
@@ -371,6 +415,7 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "models",
     "Auto-redeem OpenAI reset credits (hours before expiry)",
     { kind: "number", min: 0, max: 168 },
+    "shared",
     {
       hint: "An unspent reset credit is redeemed this many hours before it expires. 0 turns auto-redeem off.",
     },
@@ -384,6 +429,7 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
       min: USAGE_REFRESH_AFTER_RUN_LIMITS.min,
       max: USAGE_REFRESH_AFTER_RUN_LIMITS.max,
     },
+    "shared",
     {
       hint: "How long after a run finishes its account's usage is fetched again. Runs that end in the meantime share that one refresh.",
     },
@@ -397,11 +443,18 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
       min: SESSION_HANDOFF_TOKEN_CAP_LIMITS.min,
       max: SESSION_HANDOFF_TOKEN_CAP_LIMITS.max,
     },
+    "shared",
     {
       hint: "Most tokens of the earlier conversation the new model gets verbatim. Less when its context window is small.",
     },
   ),
-  setting("claudeSdk.enabled", "claude-sdk", "Claude SDK harness", BOOLEAN),
+  setting(
+    "claudeSdk.enabled",
+    "claude-sdk",
+    "Claude SDK harness",
+    BOOLEAN,
+    "shared",
+  ),
 
   // Assistant behavior
   setting(
@@ -409,13 +462,20 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "personal-assistant",
     "Assistant name",
     STRING,
+    "shared",
   ),
-  ...modelSlot("permanentAssistant", "personal-assistant", "Assistant"),
+  ...modelSlot(
+    "permanentAssistant",
+    "personal-assistant",
+    "Assistant",
+    "shared",
+  ),
   setting(
     "permanentAssistant.workingDirectory",
     "personal-assistant",
     "Working directory",
     STRING,
+    "box",
     {
       uiOnly: true,
       hint: "Empty uses the default directory. Agent settings tools refuse changes; use Settings.",
@@ -431,38 +491,50 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "personal-assistant",
     "Additional instructions",
     TEXT,
+    "shared",
   ),
-  setting("memory.loadingEnabled", "memory", "Load memory into turns", BOOLEAN),
+  setting(
+    "memory.loadingEnabled",
+    "memory",
+    "Load memory into turns",
+    BOOLEAN,
+    "shared",
+  ),
   setting(
     "memory.learningMode",
     "memory",
     "Learning mode",
     oneOf(MEMORY_LEARNING_MODES),
+    "shared",
   ),
   setting(
     "memory.maintenanceEnabled",
     "memory",
     "Automatic maintenance",
     BOOLEAN,
+    "shared",
   ),
   setting(
     "memory.maxCards",
     "memory",
     "Cards per turn",
     integer(mem.maxCards.min, mem.maxCards.max),
+    "shared",
   ),
   setting(
     "memory.maxRenderedChars",
     "memory",
     "Characters per snapshot",
     integer(mem.maxRenderedChars.min, mem.maxRenderedChars.max),
+    "shared",
   ),
-  ...modelSlot("memory.processor", "memory", "Memory processor"),
+  ...modelSlot("memory.processor", "memory", "Memory processor", "shared"),
   setting(
     "memory.maxCallsPerHour",
     "memory",
     "Processor calls per hour",
     integer(mem.maxCallsPerHour.min, mem.maxCallsPerHour.max),
+    "shared",
   ),
   setting(
     "memory.maxCostPerDayUsd",
@@ -473,14 +545,21 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
       min: mem.maxCostPerDayUsd.min,
       max: mem.maxCostPerDayUsd.max,
     },
+    "shared",
     { hint: "US dollars." },
   ),
-  setting("sessionNaming.enabled", "naming", "Name new sessions", BOOLEAN),
-  ...modelSlot("sessionNaming", "naming", "Session naming"),
-  ...modelSlot("sessionStatus", "session-status", "Session status"),
-  ...modelSlot("promptRefinement", "refinement", "Prompt refinement"),
-  setting("speechToText.enabled", "voice", "Dictation", BOOLEAN),
-  setting("speechToText.modelId", "voice", "Recognition model", STRING, {
+  setting(
+    "sessionNaming.enabled",
+    "naming",
+    "Name new sessions",
+    BOOLEAN,
+    "shared",
+  ),
+  ...modelSlot("sessionNaming", "naming", "Session naming", "shared"),
+  ...modelSlot("sessionStatus", "session-status", "Session status", "shared"),
+  ...modelSlot("promptRefinement", "refinement", "Prompt refinement", "shared"),
+  setting("speechToText.enabled", "voice", "Dictation", BOOLEAN, "shared"),
+  setting("speechToText.modelId", "voice", "Recognition model", STRING, "box", {
     hint: "Installed model directory; empty means the first installed model.",
   }),
   setting(
@@ -488,12 +567,14 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "voice",
     "Recognizer threads",
     integer(stt.numThreads.min, stt.numThreads.max),
+    "box",
   ),
   setting(
     "speechToText.idleShutdownSeconds",
     "voice",
     "Unload after idle",
     integer(stt.idleShutdownSeconds.min, stt.idleShutdownSeconds.max),
+    "box",
     { hint: "Seconds; 0 keeps the recognizer loaded." },
   ),
   setting(
@@ -501,19 +582,33 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "voice",
     "Longest utterance",
     integer(stt.maxUtteranceSeconds.min, stt.maxUtteranceSeconds.max),
+    "shared",
     { hint: "Seconds." },
   ),
-  setting("speechToText.vocabulary", "voice", "Vocabulary corrections", {
-    kind: "json",
-    shape: `array of { from, to } replacements, at most ${stt.vocabularyEntries}`,
-  }),
+  setting(
+    "speechToText.vocabulary",
+    "voice",
+    "Vocabulary corrections",
+    {
+      kind: "json",
+      shape: `array of { from, to } replacements, at most ${stt.vocabularyEntries}`,
+    },
+    "shared",
+  ),
 
-  setting("speechConversation.enabled", "voice", "Voice conversation", BOOLEAN),
+  setting(
+    "speechConversation.enabled",
+    "voice",
+    "Voice conversation",
+    BOOLEAN,
+    "shared",
+  ),
   setting(
     "speechConversation.modelId",
     "voice",
     "Streaming recognition model",
     STRING,
+    "box",
   ),
   setting(
     "speechConversation.numThreads",
@@ -523,6 +618,7 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
       SPEECH_CONVERSATION_LIMITS.numThreads.min,
       SPEECH_CONVERSATION_LIMITS.numThreads.max,
     ),
+    "box",
   ),
   setting(
     "speechConversation.idleShutdownSeconds",
@@ -532,26 +628,41 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
       SPEECH_CONVERSATION_LIMITS.idleShutdownSeconds.min,
       SPEECH_CONVERSATION_LIMITS.idleShutdownSeconds.max,
     ),
+    "box",
   ),
   setting(
     "speechConversation.endpointSilenceSeconds",
     "voice",
     "Conversation trailing silence",
     { kind: "number", ...SPEECH_CONVERSATION_LIMITS.endpointSilenceSeconds },
+    "shared",
     { hint: "Seconds of silence before sending a spoken turn." },
   ),
 
-  setting("speechSynthesis.enabled", "voice", "Spoken replies", BOOLEAN),
+  setting(
+    "speechSynthesis.enabled",
+    "voice",
+    "Spoken replies",
+    BOOLEAN,
+    "shared",
+  ),
   setting(
     "speechSynthesis.voice",
     "voice",
     "Kokoro voice",
     oneOf(KOKORO_ENGLISH_VOICES.map((voice) => voice.name)),
+    "shared",
   ),
-  setting("speechSynthesis.speed", "voice", "Speaking speed", {
-    kind: "number",
-    ...SPEECH_SYNTHESIS_LIMITS.speed,
-  }),
+  setting(
+    "speechSynthesis.speed",
+    "voice",
+    "Speaking speed",
+    {
+      kind: "number",
+      ...SPEECH_SYNTHESIS_LIMITS.speed,
+    },
+    "shared",
+  ),
   setting(
     "speechSynthesis.numThreads",
     "voice",
@@ -560,6 +671,7 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
       SPEECH_SYNTHESIS_LIMITS.numThreads.min,
       SPEECH_SYNTHESIS_LIMITS.numThreads.max,
     ),
+    "box",
   ),
   setting(
     "speechSynthesis.idleShutdownSeconds",
@@ -569,6 +681,7 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
       SPEECH_SYNTHESIS_LIMITS.idleShutdownSeconds.min,
       SPEECH_SYNTHESIS_LIMITS.idleShutdownSeconds.max,
     ),
+    "box",
     { hint: "Seconds; 0 keeps Kokoro loaded." },
   ),
   setting(
@@ -579,45 +692,66 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
       NOTIFICATION_BACKGROUND_HOLD_MINUTES.min,
       NOTIFICATION_BACKGROUND_HOLD_MINUTES.max,
     ),
+    "shared",
     {
       hint: "Minutes. A turn alert waits this long for awaited background work before going out as still waiting.",
     },
   ),
 
   // Developer workflow
-  setting("worktrees.root", "worktrees", "Worktree folder", STRING),
-  setting("projectsRoot", "worktrees", "Projects folder", STRING, {
+  setting("worktrees.root", "worktrees", "Worktree folder", STRING, "box"),
+  setting("projectsRoot", "worktrees", "Projects folder", STRING, "box", {
     hint: "New projects are cloned to <projects folder>/<project id>.",
   }),
-  ...modelSlot("worktrees.namingAgent", "worktrees", "Worktree naming"),
-  ...modelSlot("worktrees.mergeAgent", "worktrees", "Merge agent"),
+  ...modelSlot(
+    "worktrees.namingAgent",
+    "worktrees",
+    "Worktree naming",
+    "shared",
+  ),
+  ...modelSlot("worktrees.mergeAgent", "worktrees", "Merge agent", "shared"),
   setting(
     "worktrees.defaultMergeStrategy",
     "worktrees",
     "Default merge strategy",
     oneOf(["squash", "merge", "rebase"]),
+    "shared",
   ),
   setting(
     "worktrees.remoteFetchMinutes",
     "worktrees",
     "Remote fetch interval",
     integer(0, MAX_WORKTREE_REMOTE_FETCH_MINUTES),
+    "shared",
     { hint: "Minutes; 0 turns automatic fetching off." },
   ),
-  setting("skills", "skills", "Skills turned on", {
-    kind: "json",
-    shape:
-      'map of skill name to "on" or "off"; a name with no entry is off. Written whole.',
-  }),
-  setting("peerSpawnRuntimes", "peer-runtimes", "Approved peer runtimes", {
-    kind: "json",
-    shape: `array of at most ${MAX_PEER_SPAWN_RUNTIMES} { id, name?, relativeCost, description?, credentialProfileId?, provider, modelId, thinkingLevel, enabled }. Missing or empty credentialProfileId means Automatic; explicit pins never fall back. Written whole.`,
-  }),
+  setting(
+    "skills",
+    "skills",
+    "Skills turned on",
+    {
+      kind: "json",
+      shape:
+        'map of skill name to "on" or "off"; a name with no entry is off. Written whole.',
+    },
+    "box",
+  ),
+  setting(
+    "peerSpawnRuntimes",
+    "peer-runtimes",
+    "Approved peer runtimes",
+    {
+      kind: "json",
+      shape: `array of at most ${MAX_PEER_SPAWN_RUNTIMES} { id, name?, relativeCost, description?, credentialProfileId?, provider, modelId, thinkingLevel, enabled }. Missing or empty credentialProfileId means Automatic; explicit pins never fall back. Written whole.`,
+    },
+    "shared",
+  ),
   setting(
     "sessionPeerPromptMaxHops",
     "peer-runtimes",
     "Agent-to-agent prompt chain limit",
     integer(MIN_SESSION_PEER_PROMPT_MAX_HOPS, MAX_SESSION_PEER_PROMPT_MAX_HOPS),
+    "shared",
   ),
   setting(
     "sessionPeerPromptReminderLimit",
@@ -627,24 +761,28 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
       MIN_SESSION_PEER_PROMPT_REMINDER_LIMIT,
       MAX_SESSION_PEER_PROMPT_REMINDER_LIMIT,
     ),
+    "shared",
   ),
   setting(
     "backgroundWork.enabled",
     "background-processes",
     "Background work",
     BOOLEAN,
+    "shared",
   ),
   setting(
     "backgroundWork.ownerSessionCap",
     "background-processes",
     "Sessions that may own background work",
     integer(bg.ownerSessionCap.min, bg.ownerSessionCap.max),
+    "box",
   ),
   setting(
     "backgroundWork.taskLifetimeMinutes",
     "background-processes",
     "Background task lifetime",
     integer(bg.taskLifetimeMinutes.min, bg.taskLifetimeMinutes.max),
+    "shared",
     { hint: "Minutes." },
   ),
   setting(
@@ -655,18 +793,20 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
       bg.claudeEmptyHostGraceSeconds.min,
       bg.claudeEmptyHostGraceSeconds.max,
     ),
+    "box",
     { hint: "Seconds." },
   ),
-  ...modelSlot("commitAgent", "commit", "Commit agent"),
-  ...modelSlot("prAgent", "pull-request", "Pull request agent"),
+  ...modelSlot("commitAgent", "commit", "Commit agent", "shared"),
+  ...modelSlot("prAgent", "pull-request", "Pull request agent", "shared"),
 
   // Tasks & automation
-  ...modelSlot("taskIntakeAgent", "task-intake", "Task intake"),
+  ...modelSlot("taskIntakeAgent", "task-intake", "Task intake", "shared"),
   setting(
     "taskIntakeAgent.projectId",
     "task-intake",
     "Default project",
     STRING,
+    "box",
     { hint: "Project id; empty means no default." },
   ),
   setting(
@@ -674,19 +814,22 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "task-intake",
     "Additional instructions",
     TEXT,
+    "shared",
   ),
   setting(
     "pdfConversion.fallbackEnabled",
     "pdf-conversion",
     "Model fallback for hard PDFs",
     BOOLEAN,
+    "shared",
   ),
-  ...modelSlot("pdfConversion", "pdf-conversion", "PDF fallback"),
+  ...modelSlot("pdfConversion", "pdf-conversion", "PDF fallback", "shared"),
   setting(
     "pdfConversion.timeoutMs",
     "pdf-conversion",
     "Fallback timeout",
     integer(30_000, 600_000),
+    "shared",
     { hint: "Milliseconds." },
   ),
   setting(
@@ -697,6 +840,7 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
       SCHEDULE_SETTINGS_RANGES.graceWindowMinutes.min,
       SCHEDULE_SETTINGS_RANGES.graceWindowMinutes.max,
     ),
+    "shared",
     {
       hint: "Minutes. An occurrence found late after server downtime is still sent if it is no older than this; otherwise it is missed.",
     },
@@ -709,23 +853,38 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
       SCHEDULE_SETTINGS_RANGES.cardlessLimit.min,
       SCHEDULE_SETTINGS_RANGES.cardlessLimit.max,
     ),
+    "shared",
     {
       hint: "How many Schedules a session may control that it created without a card. Disabled ones count.",
     },
   ),
-  setting("schedules.paused", "schedules", "Pause all Schedules", BOOLEAN, {
-    hint: "Nothing new is sent while paused; due times pass as missed and do not catch up on resume. An occurrence already owed stays owed.",
-  }),
+  setting(
+    "schedules.paused",
+    "schedules",
+    "Pause all Schedules",
+    BOOLEAN,
+    "box",
+    {
+      hint: "Nothing new is sent while paused; due times pass as missed and do not catch up on resume. An occurrence already owed stays owed.",
+    },
+  ),
 
   // Integrations
-  setting("browserTools.headed", "browserTools", "Visible browser", BOOLEAN),
+  setting(
+    "browserTools.headed",
+    "browserTools",
+    "Visible browser",
+    BOOLEAN,
+    "box",
+  ),
   setting(
     "browserTools.rawMcpEnabled",
     "browserTools",
     "Raw Playwright MCP tool",
     BOOLEAN,
+    "shared",
   ),
-  setting("google.enabled", "google", "Google Workspace", BOOLEAN),
+  setting("google.enabled", "google", "Google Workspace", BOOLEAN, "shared"),
   oauth(
     "google.connection",
     "google",
@@ -754,7 +913,7 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "Credential store",
     "This server, or the credential gateway in client mode.",
   ),
-  setting("slack.enabled", "slack", "Slack", BOOLEAN),
+  setting("slack.enabled", "slack", "Slack", BOOLEAN, "shared"),
   secret(
     "slack.userToken",
     "slack",
@@ -795,8 +954,8 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "Socket Mode",
     "Set in the deployment environment; off in client mode.",
   ),
-  setting("jira.enabled", "jira", "Jira", BOOLEAN),
-  setting("jira.atlassianEmail", "jira", "Atlassian email", STRING),
+  setting("jira.enabled", "jira", "Jira", BOOLEAN, "shared"),
+  setting("jira.atlassianEmail", "jira", "Atlassian email", STRING, "secret"),
   secret(
     "jira.atlassianToken",
     "jira",
@@ -821,7 +980,7 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "Credential store",
     "This server, or the credential gateway in client mode.",
   ),
-  setting("confluence.enabled", "confluence", "Confluence", BOOLEAN),
+  setting("confluence.enabled", "confluence", "Confluence", BOOLEAN, "shared"),
   readonly(
     "confluence.confluenceHost",
     "confluence",
@@ -840,8 +999,8 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "Credential store",
     "The credential gateway in client mode; absent otherwise.",
   ),
-  setting("tempo.enabled", "tempo", "Tempo", BOOLEAN),
-  setting("tempo.apiBaseUrl", "tempo", "Tempo API base URL", STRING, {
+  setting("tempo.enabled", "tempo", "Tempo", BOOLEAN, "shared"),
+  setting("tempo.apiBaseUrl", "tempo", "Tempo API base URL", STRING, "secret", {
     hint: "Moving to another host disconnects Tempo.",
   }),
   oauth(
@@ -866,7 +1025,7 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "Credential store",
     "This server, or the credential gateway in client mode.",
   ),
-  setting("github.enabled", "github", "GitHub", BOOLEAN),
+  setting("github.enabled", "github", "GitHub", BOOLEAN, "shared"),
   secret(
     "github.token",
     "github",
@@ -879,12 +1038,13 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
       hint: "GitHub opens with the access Pandeck uses already checked. Make sure it shows the account you mean, set an expiration, then paste the new token below.",
     },
   ),
-  setting("github.defaultOwner", "github", "Default owner", STRING),
+  setting("github.defaultOwner", "github", "Default owner", STRING, "shared"),
   setting(
     "github.packageProxyEnabled",
     "github",
     "Package proxy for agent builds",
     BOOLEAN,
+    "shared",
   ),
   readonly(
     "github.gatewayCoverage",
@@ -898,8 +1058,8 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "Credential store",
     "This server, or the credential gateway in client mode.",
   ),
-  setting("forgejo.enabled", "forgejo", "Forgejo", BOOLEAN),
-  setting("forgejo.baseUrl", "forgejo", "Instance URL", STRING, {
+  setting("forgejo.enabled", "forgejo", "Forgejo", BOOLEAN, "shared"),
+  setting("forgejo.baseUrl", "forgejo", "Instance URL", STRING, "secret", {
     hint: "Moving to another host clears the saved token.",
   }),
   readonly(
@@ -915,14 +1075,14 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "forgejo.tokenConfigured",
     "clearToken",
   ),
-  setting("forgejo.defaultOwner", "forgejo", "Default owner", STRING),
+  setting("forgejo.defaultOwner", "forgejo", "Default owner", STRING, "shared"),
   readonly(
     "forgejo.credentialStore",
     "forgejo",
     "Credential store",
     "This server, or the credential gateway in client mode.",
   ),
-  setting("brave.enabled", "web-search", "Web search", BOOLEAN),
+  setting("brave.enabled", "web-search", "Web search", BOOLEAN, "shared"),
   secret(
     "brave.apiKey",
     "web-search",
@@ -941,7 +1101,7 @@ export const SETTINGS_REGISTRY: readonly SettingDescriptor[] = [
     "Credential store",
     "This server, or the credential gateway in client mode.",
   ),
-  setting("context7.enabled", "context7", "Context7", BOOLEAN),
+  setting("context7.enabled", "context7", "Context7", BOOLEAN, "shared"),
   secret(
     "context7.apiKey",
     "context7",

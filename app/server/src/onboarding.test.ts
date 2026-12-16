@@ -247,6 +247,33 @@ describe("beginning guided setup", () => {
     assert.equal(assistant.additionalInstructions, "Be brief.");
   });
 
+  test("with gateway settings active, first run writes nothing to app.json (AC18)", async () => {
+    const { installGatewaySettings } = await import("./gatewaySettingsSync.ts");
+    const uninstall = installGatewaySettings({
+      view: () => ({
+        capability: "supported",
+        state: "current",
+        namespace: "ns",
+        userId: "u1",
+        connectedUserId: "u1",
+        entries: new Map([
+          ["@profile", { revision: 1, value: { initialized: true } }],
+        ]),
+      }),
+      subscribe: () => () => {},
+      write: () => Promise.reject(new Error("unexpected gateway write")),
+    });
+    try {
+      initOnboarding(() => FRESH);
+      await persistFirstRunMemoryOptOut();
+      await checkOnboarding(probe(CLAUDE));
+      assert.equal(onboardingState(), "setup");
+      assert.equal(existsSync(APP_SETTINGS_PATH), false);
+    } finally {
+      uninstall();
+    }
+  });
+
   test("boot turns memory off on a fresh install only", async () => {
     const defaults = getSettings().memory;
     assert.equal(defaults.loadingEnabled, true);

@@ -122,6 +122,8 @@ import {
   decodeSettingsEventsFrame,
   decodeSettingsItemsAnswer,
   decodeSettingsSubscribeAnswer,
+  decodeSettingsWriteAnswer,
+  encodeSettingsWriteRequest,
   decodeLocalToolsOff,
   decodeLoginEvent,
   decodeApplyAnswer,
@@ -155,6 +157,11 @@ import {
   type GatewayLink,
 } from "./gatewayLink.ts";
 import { createGatewaySettingsMirror } from "./gatewaySettingsMirror.ts";
+import {
+  SHARED_SETTING_OFFLINE_TEXT,
+  SHARED_SETTING_REFUSED_TEXT,
+} from "./gatewaySettingsResolution.ts";
+import { installGatewaySettings } from "./gatewaySettingsSync.ts";
 import {
   gatewayCheckReason,
   IntegrationRefusal,
@@ -278,8 +285,13 @@ const MIB = 1024 * 1024;
  */
 const OPEN_CALL_MS = 30_000;
 const PUT_CALL_MS = 30_000;
-/** Bounds one logical settings read (Task-1652 AC11). */
+/** Bounds one logical settings read or write (Task-1652 AC11, PR2 AC8). */
 const SETTINGS_READ_MS = 15_000;
+/**
+ * How long a settings write waits for its own echo before the save returns
+ * (Task-1652 PR2 AC9); a later echo is reconciled like any push.
+ */
+const SETTINGS_ECHO_WAIT_MS = 5_000;
 
 /**
  * Bounds an apply that consumes an upload of `work` bytes (Task-1441 P8a,
@@ -444,6 +456,90 @@ export function startGatewayClientLink(
     },
     decodeSnapshot: (json) => decodeSettingsSubscribeAnswer({ json }, false),
     log,
+  });
+
+  /**
+   * A raw `settings.write` whose logical wait timed out stays unretired until
+   * the edge answers or the connection ends; no other write goes meanwhile.
+   */
+  let settingsWriteUnretired = false;
+  let settingsWrites: Promise<void> = Promise.resolve();
+  const offline = (): Error => new Error(SHARED_SETTING_OFFLINE_TEXT);
+  const refused = (): Error => new Error(SHARED_SETTING_REFUSED_TEXT);
+  /**
+   * One plain write (Task-1652 PR2 AC8, AC9): S8 for any transport failure,
+   * G1 for any edge refusal, undecodable answer or failed pre-check, with
+   * only the code logged. Then the fenced, bounded wait for its echo.
+   */
+  const writeSettings = async (
+    upserts: { id: string; value: unknown }[],
+  ): Promise<void> => {
+    const method = CLIENT_METHODS.settingsWrite;
+    if (settingsWriteUnretired) {
+      log(`${method}: an earlier write is unretired`);
+      throw offline();
+    }
+    const target = settingsMirror.writeFence();
+    if (!target || connection !== target.connection) throw offline();
+    let payload: Payload;
+    try {
+      payload = encodeSettingsWriteRequest(upserts);
+    } catch {
+      log(`${method}: refused before sending`);
+      throw refused();
+    }
+    let sent = false;
+    settingsWriteUnretired = true;
+    const retire = (): void => {
+      settingsWriteUnretired = false;
+    };
+    let answer: { revisions: { id: string; revision: number }[] } | undefined;
+    try {
+      answer = await boundedToolRequest(
+        target.connection,
+        method,
+        payload,
+        new AbortController().signal,
+        decodeSettingsWriteAnswer,
+        (code) => {
+          log(`${method}: ${code}`);
+          return undefined;
+        },
+        SETTINGS_READ_MS,
+        (request) => {
+          sent = true;
+          void request.then(retire, retire);
+        },
+      );
+    } catch (err) {
+      if (!sent) retire();
+      if (err instanceof UndecodableAnswer) {
+        log(`${method}: undecodable answer`);
+        throw refused();
+      }
+      log(`${method}: ${failure(err)}`);
+      if (err instanceof WorkerRequestError && err.code !== "BUSY")
+        throw refused();
+      throw offline();
+    }
+    if (!answer) throw offline();
+    await settingsMirror.awaitRevisions(
+      target.fence,
+      answer.revisions,
+      SETTINGS_ECHO_WAIT_MS,
+    );
+  };
+  const uninstallSettings = installGatewaySettings({
+    view: () => settingsMirror.view(),
+    subscribe: (listener) => settingsMirror.subscribe(listener),
+    write(upserts) {
+      const run = settingsWrites.then(() => writeSettings(upserts));
+      settingsWrites = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
   });
 
   const ownsAccountMirror = (opened: WorkerConnection): boolean =>
@@ -1674,6 +1770,7 @@ export function startGatewayClientLink(
       github.uninstall();
       forgejo.uninstall();
       uninstallTools();
+      uninstallSettings();
       settingsMirror.close();
       if (redial) clearTimeout(redial);
       connection?.end("the server link closed");

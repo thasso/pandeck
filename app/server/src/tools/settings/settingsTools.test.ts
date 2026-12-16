@@ -429,3 +429,68 @@ describe("arguments are checked before anything changes", () => {
     assert.equal(getSettings().sessionNaming.enabled, before);
   });
 });
+
+describe("gateway client mode (AC12)", () => {
+  test("settings_update names the shared-setting reach", () => {
+    assert.ok(
+      settingsUpdate!.description.includes(
+        "In gateway client mode, changing a shared setting changes it on every box connected to the gateway, unless that box set it only for itself.",
+      ),
+    );
+  });
+
+  test("entries carry scope and source only while resolution is active", async () => {
+    const paths = [
+      "permanentAssistant.name",
+      "permanentAssistant.modelId",
+      "browserTools.headed",
+      "brave.apiKey",
+    ];
+    const read = async () =>
+      (await call(settingsRead, { paths })).settings as Record<
+        string,
+        unknown
+      >[];
+    const inactive = await read();
+    for (const entry of inactive) {
+      assert.equal("scope" in entry, false);
+      assert.equal("source" in entry, false);
+    }
+    const { installGatewaySettings } =
+      await import("../../gatewaySettingsSync.ts");
+    const uninstall = installGatewaySettings({
+      view: () => ({
+        capability: "supported",
+        state: "current",
+        namespace: "ns",
+        userId: "u1",
+        connectedUserId: "u1",
+        entries: new Map<string, { revision: number; value: unknown }>([
+          ["@profile", { revision: 1, value: { initialized: true } }],
+          ["permanentAssistant.name", { revision: 2, value: "Gateway name" }],
+        ]),
+      }),
+      subscribe: () => () => {},
+      write: () => Promise.reject(new Error("unexpected gateway write")),
+    });
+    try {
+      const byPath = new Map((await read()).map((e) => [e.path, e]));
+      assert.deepEqual(
+        [...byPath.values()].map((e) => [e.path, e.scope, e.source]),
+        [
+          ["permanentAssistant.name", "shared", "gateway"],
+          ["permanentAssistant.modelId", "shared", "default"],
+          ["browserTools.headed", "box", "box"],
+          ["brave.apiKey", "secret", undefined],
+        ],
+      );
+      assert.equal(
+        byPath.get("permanentAssistant.name")!.value,
+        "Gateway name",
+      );
+    } finally {
+      uninstall();
+    }
+    assert.deepEqual(await read(), inactive);
+  });
+});

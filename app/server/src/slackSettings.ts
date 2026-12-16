@@ -11,7 +11,7 @@ import {
   PUBLIC_BASE_URL,
   SLACK_STATIC_CONFIG,
 } from "./config.ts";
-import { createPrivateJsonFile } from "./privateJsonFile.ts";
+import { createIntegrationSettingsFile } from "./gatewaySettingsResolution.ts";
 import {
   GATEWAY_STATUS_UNAVAILABLE,
   remoteGatewayStatusPort,
@@ -79,14 +79,27 @@ export interface SlackToolConfig {
   source: string;
 }
 
-const privateFile = createPrivateJsonFile(
+const privateFile = createIntegrationSettingsFile(
+  "slack",
   SLACK_SETTINGS_PATH,
   "Slack settings",
+  (parsed) => ({
+    enabled: normalizePrivate((parsed as SlackSettingsFile | undefined) ?? {})
+      .enabled,
+  }),
 );
 const writePrivate = privateFile.write;
 
+/** Behaviour: `enabled` resolved in gateway client mode. */
 function readPrivate(): Required<typeof DEFAULTS> {
   return privateFile.read((parsed: SlackSettingsFile | undefined) =>
+    normalizePrivate(parsed ?? {}),
+  );
+}
+
+/** Writers' read-modify-write: the file as stored. */
+function readPrivateRaw(): Required<typeof DEFAULTS> {
+  return privateFile.readRaw((parsed: SlackSettingsFile | undefined) =>
     normalizePrivate(parsed ?? {}),
   );
 }
@@ -146,7 +159,7 @@ export function getSlackRuntimeSettings(): {
 }
 
 export function updateSlackSettings(patch: SlackSettingsPatch): SlackSettings {
-  const current = readPrivate();
+  const current = readPrivateRaw();
   const clearUser = patch.clearUserToken || patch.disconnect;
   const clearBot = patch.clearBotToken || patch.disconnect;
   const next: Required<typeof DEFAULTS> = {
@@ -261,7 +274,7 @@ export function createSlackOAuthStartUrl(publicBaseUrl?: string): string {
       "Configure the Slack app client ID and bot scopes in the app config (ASSISTANT_CONFIG), and provide the client secret through ASSISTANT_SLACK_CLIENT_SECRET before starting OAuth.",
     );
   }
-  const settings = readPrivate();
+  const settings = readPrivateRaw();
   settings.oauthState = randomBytes(24).toString("base64url");
   settings.oauthStateCreatedAt = Date.now();
   writePrivate(settings);
@@ -281,7 +294,7 @@ export async function handleSlackOAuthCallback(
 ): Promise<{ ok: boolean; message: string }> {
   const code = query.get("code");
   const state = query.get("state");
-  const settings = readPrivate();
+  const settings = readPrivateRaw();
   if (
     !state ||
     state !== settings.oauthState ||

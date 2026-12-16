@@ -3030,3 +3030,57 @@ export function decodeSettingsEventsFrame(payload: Payload): {
   if (events.length === 0) malformed(what);
   return { namespace: frame.namespace, seq: frame.seq, events };
 }
+
+/**
+ * A box's plain `settings.write` body (Task-1652 PR2): upserts only, checked
+ * against the edge's own bounds before sending. Throws on any write the edge
+ * would refuse as malformed or too large.
+ */
+export function encodeSettingsWriteRequest(
+  upserts: readonly { id: string; value: unknown }[],
+): Payload {
+  if (upserts.length === 0 || upserts.length > SETTINGS_BATCH_MAX)
+    throw new Error("settings write out of bounds");
+  const seen = new Set<string>();
+  for (const { id, value } of upserts) {
+    if (!isSettingPath(id) || seen.has(id))
+      throw new Error("settings write path refused");
+    seen.add(id);
+    if (boundedSettingsValue(value) === undefined)
+      throw new Error("settings write value out of bounds");
+  }
+  return encodeClientMessage({
+    events: upserts.map(({ id, value }) => ({ kind: "upsert", id, value })),
+  });
+}
+
+/** An edge's `settings.write` answer: the touched ids' new revisions. */
+export function decodeSettingsWriteAnswer(payload: Payload): {
+  revisions: { id: string; revision: number }[];
+} {
+  const what = "settings write answer";
+  const answer = record(payload.json);
+  if (
+    !answer ||
+    hasStreams(payload) ||
+    !exactKeys(answer, ["revisions"]) ||
+    !Array.isArray(answer.revisions) ||
+    answer.revisions.length > SETTINGS_BATCH_MAX
+  )
+    malformed(what);
+  const seen = new Set<string>();
+  const revisions = (answer.revisions as unknown[]).map((item) => {
+    const entry = record(item);
+    if (
+      !entry ||
+      !exactKeys(entry, ["id", "revision"]) ||
+      !isSettingPath(entry.id) ||
+      seen.has(entry.id) ||
+      !isRevision(entry.revision)
+    )
+      malformed(what);
+    seen.add(entry.id);
+    return { id: entry.id, revision: entry.revision };
+  });
+  return { revisions };
+}
