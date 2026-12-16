@@ -1,11 +1,13 @@
-import { useMemo } from "react";
+import { useMemo, type ReactNode } from "react";
 import {
   Archive,
+  ArrowDownUp,
   Bell,
   Check,
   Circle,
   CircleHelp,
   FolderTree,
+  Layers,
   ListFilter,
   Activity,
 } from "lucide-react";
@@ -17,11 +19,15 @@ import type {
 } from "@assistant/shared";
 import {
   ATTENTION_FILTER_STATUSES,
+  ATTENTION_GROUP_BYS,
+  ATTENTION_SORTS,
   attentionFilterCount,
   attentionProjectsBySession,
   DEFAULT_ATTENTION_FILTERS,
   type AttentionFilters,
   type AttentionFilterStatus,
+  type AttentionGroupBy,
+  type AttentionSort,
 } from "../lib/attentionFilters.ts";
 import {
   BacklogProjectFilterPicker,
@@ -34,10 +40,13 @@ import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu.tsx";
 
-const STATUS_META = {
+/** Each attention state's name and icon, shared by the filter and the bands. */
+export const ATTENTION_STATUS_META = {
   "needs-you": {
     label: "Needs you",
     Icon: CircleHelp,
@@ -65,6 +74,84 @@ const STATUS_META = {
     title: "Archived sessions, loaded when the shelf opens",
   },
 } as const;
+
+const GROUP_LABELS: Record<AttentionGroupBy, string> = {
+  none: "None",
+  project: "By Project",
+  attention: "By attention",
+};
+
+const SORT_META: Record<AttentionSort, { label: string; title: string }> = {
+  manual: {
+    label: "Manual",
+    title: "Where you dragged each card, else newest first. Cards hold still.",
+  },
+  activity: {
+    label: "Recent activity",
+    title: "Latest activity first. Cards move as work happens.",
+  },
+};
+
+/** One single-choice row of the panel: a trigger naming the choice. */
+function ChoiceProperty<T extends string>({
+  ariaLabel,
+  icon,
+  value,
+  fallback,
+  options,
+  disabled = false,
+  onChange,
+}: {
+  ariaLabel: string;
+  icon: ReactNode;
+  value: T;
+  /** The value that reads muted, as an unset property does. */
+  fallback: T;
+  options: { value: T; label: string; title?: string }[];
+  disabled?: boolean;
+  onChange: (value: T) => void;
+}) {
+  const label = options.find((option) => option.value === value)?.label;
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        disabled={disabled}
+        render={
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label={ariaLabel}
+            className={`${PROPERTY_TRIGGER} min-w-0 cursor-pointer justify-start`}
+          />
+        }
+      >
+        {icon}
+        <span
+          className={`min-w-0 truncate ${value === fallback ? "text-muted-foreground" : ""}`}
+        >
+          {label}
+        </span>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="w-56">
+        <DropdownMenuRadioGroup
+          value={value}
+          onValueChange={(next) => onChange(next as T)}
+        >
+          {options.map((option) => (
+            <DropdownMenuRadioItem
+              key={option.value}
+              value={option.value}
+              title={option.title}
+              className="cursor-pointer touch-ui:min-h-11"
+            >
+              {option.label}
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
 
 /** Attention uses the same filter panel and Project picker as Tasks. */
 export function AttentionFilterControl({
@@ -142,13 +229,15 @@ export function AttentionFilterControl({
             className={`min-w-0 truncate ${filteredStatus ? "" : "text-muted-foreground"}`}
           >
             {filteredStatus
-              ? chosen.map((status) => STATUS_META[status].label).join(", ")
+              ? chosen
+                  .map((status) => ATTENTION_STATUS_META[status].label)
+                  .join(", ")
               : "All statuses"}
           </span>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="w-56">
           {ATTENTION_FILTER_STATUSES.map((status) => {
-            const { label, Icon, title } = STATUS_META[status];
+            const { label, Icon, title } = ATTENTION_STATUS_META[status];
             return (
               <DropdownMenuCheckboxItem
                 key={status}
@@ -166,19 +255,36 @@ export function AttentionFilterControl({
         </DropdownMenuContent>
       </DropdownMenu>
       <PropertyLabel>Group</PropertyLabel>
-      <Button
-        variant="ghost"
-        size="sm"
-        className={`${PROPERTY_TRIGGER} cursor-pointer justify-start`}
+      <ChoiceProperty
+        ariaLabel="Group by"
+        icon={
+          filters.groupBy === "attention" ? (
+            <Layers className="shrink-0 text-muted-foreground" />
+          ) : (
+            <FolderTree className="shrink-0 text-muted-foreground" />
+          )
+        }
+        value={filters.groupBy}
+        fallback="none"
+        options={ATTENTION_GROUP_BYS.map((value) => ({
+          value,
+          label: GROUP_LABELS[value],
+        }))}
         disabled={!projectsLoaded || worktrees === null}
-        aria-pressed={Boolean(filters.byProject)}
-        onClick={() => onChange({ ...filters, byProject: !filters.byProject })}
-      >
-        <FolderTree className="text-muted-foreground" />
-        <span className={filters.byProject ? "" : "text-muted-foreground"}>
-          {filters.byProject ? "By Project" : "None"}
-        </span>
-      </Button>
+        onChange={(groupBy) => onChange({ ...filters, groupBy })}
+      />
+      <PropertyLabel>Sort</PropertyLabel>
+      <ChoiceProperty
+        ariaLabel="Sort by"
+        icon={<ArrowDownUp className="shrink-0 text-muted-foreground" />}
+        value={filters.sort}
+        fallback="manual"
+        options={ATTENTION_SORTS.map((value) => ({
+          value,
+          ...SORT_META[value],
+        }))}
+        onChange={(sort) => onChange({ ...filters, sort })}
+      />
       {active ? (
         <Button
           variant="ghost"
@@ -187,7 +293,8 @@ export function AttentionFilterControl({
           onClick={() =>
             onChange({
               ...DEFAULT_ATTENTION_FILTERS,
-              byProject: Boolean(filters.byProject),
+              groupBy: filters.groupBy,
+              sort: filters.sort,
             })
           }
         >

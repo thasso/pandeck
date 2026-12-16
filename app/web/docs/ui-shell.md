@@ -424,34 +424,51 @@ Project group if needed. Pending settle/swipe exits stay visible until their
 existing command sends. These controls filter sessions and Workflow Runs, the
 only items Attention holds.
 
-The same popover offers Group: None / By Project, saved independently of Task
-grouping in `Prefs.attentionFilters.byProject`. Grouping does not count as a
-filter, and clearing filters keeps it. Needs you stays before the working set;
-each gets its own shared `ListGroupSection` Project bands. Settled and loaded
-Archived history group inside their existing shelves, with non-sticky nested
-bands. Projects follow registry order, unknown Projects follow, and Unassigned
-is last. Each group keeps its existing item order. A cluster or Workflow Run
-belongs to its owner's Project and stays whole, including cross-Project peers.
-Group disclosure is remembered per tab; selected rows reopen their group.
-Reordering stays inside a Project when grouped and includes filtered-out items
-of that Project, so hidden items keep their positions and dragging never changes
-Project membership.
+The same popover offers Group (None / By Project / By attention) and Sort
+(Manual / Recent activity), saved independently of Task grouping in
+`Prefs.attentionFilters.groupBy` and `.sort`; a stored `byProject: true` reads
+as By Project. Neither counts as a filter, and clearing filters keeps both.
+`arrangeAttention` (`lib/attentionFilters.ts`) shapes the bands.
 
-The cards hold still: a card's state never moves it. **Needs you** and the
-working set below it are each ordered by one number per item, highest first —
-`inboxPositionOf`: where the user dragged the item, else its creation time — so
-a list nobody has dragged reads newest first, and a new session or run arrives
-at the top. The working set below **Needs you** is the one group that DRAGS (a
-mouse after a few px, touch after a long press, so a click still opens and a
-quick thumb still swipes; no keyboard drag, since the cards own their keys). A
-drop writes the dragged item alone, at the midpoint of its new neighbours or a
-step below the last; a drop at the TOP takes the old top's number and moves the
-old top down under it, because nothing may be placed above the current top — a
-higher number could be in the future and hold a card above sessions not yet
-created. Only when the neighbours leave no number between them is the whole
-group renumbered (`planInboxDrop`); a renumbering larger than the server takes
-(`MAX_INBOX_POSITIONS`) is refused before anything moves, with a toast. The
-position is durable (`setInboxPositions`,
+By Project gives Needs you and the working set each their own shared
+`ListGroupSection` Project bands. Settled and loaded Archived history group
+inside their existing shelves, with non-sticky nested bands. Projects follow
+registry order, unknown Projects follow, and Unassigned is last. A cluster or
+Workflow Run belongs to its owner's Project and stays whole, including
+cross-Project peers.
+
+By attention bands every unsettled item by its tier — Needs you, Updates /
+issues, Working, Idle, with counts, empty bands omitted — so a card that changes
+state changes band. The Needs-you band is the Needs-you block. The shelves are
+not banded by attention.
+
+Manual keeps the inbox order below. Recent activity orders each band by the
+newest meaningful moment on the item, its live peers or its run's roles. Both By
+attention and Recent activity move cards on their own, so while the pointer is
+over the list the arrangement it entered on is held (bands, and Recent activity
+order; new items join the top of their band), and leaving the list lets it catch
+up. Manual order is never held, so a drop lands at once.
+
+Group disclosure is remembered per tab; selected rows reopen their group. Only
+Manual sort drags. Reordering stays inside the item's band and includes
+filtered-out items of that band, so hidden items keep their positions and
+dragging never changes Project or attention membership.
+
+Under Manual and no attention bands the cards hold still: a card's state never
+moves it. **Needs you** and the working set below it are each ordered by one
+number per item, highest first — `inboxPositionOf`: where the user dragged the
+item, else its creation time — so a list nobody has dragged reads newest first,
+and a new session or run arrives at the top. The working set below **Needs you**
+is the one group that DRAGS (a mouse after a few px, touch after a long press,
+so a click still opens and a quick thumb still swipes; no keyboard drag, since
+the cards own their keys). A drop writes the dragged item alone, at the midpoint
+of its new neighbours or a step below the last; a drop at the TOP takes the old
+top's number and moves the old top down under it, because nothing may be placed
+above the current top — a higher number could be in the future and hold a card
+above sessions not yet created. Only when the neighbours leave no number between
+them is the whole group renumbered (`planInboxDrop`); a renumbering larger than
+the server takes (`MAX_INBOX_POSITIONS`) is refused before anything moves, with
+a toast. The position is durable (`setInboxPositions`,
 `session_index`/`workflow_runs.inbox_position`), the same on every device, and
 survives the item leaving: a card that goes to **Needs you** or the Settled
 shelf comes back to the place it was dragged to. Needs you does not drag,

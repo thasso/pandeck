@@ -2,12 +2,14 @@ import { describe, expect, it } from "vitest";
 import type { SessionListItem } from "@assistant/shared";
 import { buildSessionInbox, inboxItemId } from "./sessionInbox.ts";
 import {
+  arrangeAttention,
   attentionFilterCount,
   attentionHistoryMatches,
   attentionProjectsBySession,
   DEFAULT_ATTENTION_FILTERS,
   filterAttentionInbox,
   groupAttentionByProject,
+  holdAttentionArrangement,
   normalizeAttentionFilters,
 } from "./attentionFilters.ts";
 
@@ -50,17 +52,33 @@ describe("Attention filters and grouping", () => {
     const filters = normalizeAttentionFilters({
       project: { kind: "project", projectId: " p " },
       statuses: ["working", "unknown", "working"],
-      byProject: true,
+      groupBy: "attention",
+      sort: "activity",
     });
     expect(filters).toEqual({
       project: { kind: "project", projectId: "p" },
       statuses: ["working"],
-      byProject: true,
+      groupBy: "attention",
+      sort: "activity",
     });
     expect(attentionFilterCount(filters)).toBe(2);
     expect(
-      attentionFilterCount({ ...DEFAULT_ATTENTION_FILTERS, byProject: true }),
+      attentionFilterCount({
+        ...DEFAULT_ATTENTION_FILTERS,
+        groupBy: "project",
+        sort: "activity",
+      }),
     ).toBe(0);
+  });
+
+  it("reads the stored Project toggle as Project grouping and drops unknown choices", () => {
+    expect(normalizeAttentionFilters({ byProject: true })).toMatchObject({
+      groupBy: "project",
+      sort: "manual",
+    });
+    expect(
+      normalizeAttentionFilters({ groupBy: "status", sort: "title" }),
+    ).toMatchObject({ groupBy: "none", sort: "manual" });
   });
 
   it("keeps Needs-you separate and filters statuses without mutating global counts", () => {
@@ -172,5 +190,123 @@ describe("Attention filters and grouping", () => {
       "unknown",
       "b2",
     ]);
+  });
+
+  describe("arrangement", () => {
+    const sessions = [
+      session({ id: "waiting", attention: "approval", createdAt: 1 }),
+      session({ id: "failed", createdAt: 2, lastError: { at: 3 } as never }),
+      session({ id: "running", isStreaming: true, createdAt: 3 }),
+      session({ id: "idle-old", createdAt: 4, updatedAt: 50 }),
+      session({ id: "idle-new", createdAt: 5, updatedAt: 10 }),
+    ];
+    const arrange = (
+      list: SessionListItem[],
+      filters: Parameters<typeof arrangeAttention>[2],
+      hold?: Parameters<typeof arrangeAttention>[5],
+    ) => {
+      const inbox = buildSessionInbox(list);
+      return arrangeAttention(
+        inbox.needsYou,
+        inbox.active,
+        filters,
+        () => null,
+        [],
+        hold,
+      );
+    };
+    const ids = (arrangement: ReturnType<typeof arrange>) => ({
+      needsYou: arrangement.needsYou.map((group) => [
+        group.key,
+        group.items.map(inboxItemId),
+      ]),
+      active: arrangement.active.map((group) => [
+        group.key,
+        group.items.map(inboxItemId),
+      ]),
+    });
+
+    it("keeps manual order in one band when ungrouped", () => {
+      expect(
+        ids(arrange(sessions, { groupBy: "none", sort: "manual" })),
+      ).toEqual({
+        needsYou: [["all", ["waiting"]]],
+        active: [["all", ["idle-new", "idle-old", "running", "failed"]]],
+      });
+    });
+
+    it("bands by attention in rank order, omits empty bands, and keeps manual order inside", () => {
+      const extra = session({ id: "idle-newest", createdAt: 6 });
+      expect(
+        ids(
+          arrange([...sessions, extra], {
+            groupBy: "attention",
+            sort: "manual",
+          }),
+        ),
+      ).toEqual({
+        needsYou: [["tier-needs-you", ["waiting"]]],
+        active: [
+          ["tier-attention", ["failed"]],
+          ["tier-working", ["running"]],
+          ["tier-active", ["idle-newest", "idle-new", "idle-old"]],
+        ],
+      });
+      expect(
+        ids(
+          arrange([session({ id: "only", isStreaming: true })], {
+            groupBy: "attention",
+            sort: "manual",
+          }),
+        ),
+      ).toEqual({ needsYou: [], active: [["tier-working", ["only"]]] });
+    });
+
+    it("sorts by latest activity inside each band", () => {
+      expect(
+        ids(arrange(sessions, { groupBy: "attention", sort: "activity" }))
+          .active[2],
+      ).toEqual(["tier-active", ["idle-old", "idle-new"]]);
+    });
+
+    it("holds bands and activity order while held, and puts new items on top", () => {
+      const filters = { groupBy: "attention", sort: "activity" } as const;
+      const hold = holdAttentionArrangement(arrange(sessions, filters));
+      const changed = sessions.map((row) =>
+        row.id === "idle-new"
+          ? { ...row, updatedAt: 100 }
+          : row.id === "running"
+            ? { ...row, isStreaming: false, attention: "approval" as const }
+            : row,
+      );
+      const added = [...changed, session({ id: "fresh", updatedAt: 1 })];
+      expect(ids(arrange(added, filters, hold))).toEqual({
+        needsYou: [["tier-needs-you", ["waiting"]]],
+        active: [
+          ["tier-attention", ["failed"]],
+          ["tier-working", ["running"]],
+          ["tier-active", ["fresh", "idle-old", "idle-new"]],
+        ],
+      });
+      expect(ids(arrange(added, filters))).toEqual({
+        needsYou: [["tier-needs-you", ["running", "waiting"]]],
+        active: [
+          ["tier-attention", ["failed"]],
+          ["tier-active", ["idle-new", "idle-old", "fresh"]],
+        ],
+      });
+    });
+
+    it("never holds manual order, so a drag lands while the pointer is on the list", () => {
+      const filters = { groupBy: "attention", sort: "manual" } as const;
+      const hold = holdAttentionArrangement(arrange(sessions, filters));
+      const dragged = sessions.map((row) =>
+        row.id === "idle-old" ? { ...row, inboxPosition: 99 } : row,
+      );
+      expect(ids(arrange(dragged, filters, hold)).active[2]).toEqual([
+        "tier-active",
+        ["idle-old", "idle-new"],
+      ]);
+    });
   });
 });

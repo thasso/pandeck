@@ -588,9 +588,10 @@ function SidebarImpl({
     () =>
       updateAttentionFilters({
         ...DEFAULT_ATTENTION_FILTERS,
-        byProject: Boolean(attentionFilters.byProject),
+        groupBy: attentionFilters.groupBy,
+        sort: attentionFilters.sort,
       }),
-    [updateAttentionFilters, attentionFilters.byProject],
+    [updateAttentionFilters, attentionFilters.groupBy, attentionFilters.sort],
   );
   const attentionFilterControl = (
     <AttentionFilterControl

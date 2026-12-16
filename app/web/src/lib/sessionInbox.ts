@@ -737,6 +737,26 @@ export function workflowRunSettleOffered(item: WorkflowRunInboxItem): boolean {
 export type SessionInboxItem =
   { kind: "session"; card: SessionInboxCard } | WorkflowRunInboxItem;
 
+/** The item's attention tier: a run's own, or its card's. */
+export function inboxItemTier(item: SessionInboxItem): SessionInboxTier {
+  return item.kind === "run" ? item.tier : item.card.tier;
+}
+
+/**
+ * The newest meaningful moment anywhere in the item — the card and its live
+ * peers, or the run and its role sessions — for the Activity sort.
+ */
+export function inboxItemActivityAt(item: SessionInboxItem): number {
+  const cards =
+    item.kind === "run"
+      ? item.roles
+      : [item.card, ...(item.card.cluster?.children ?? [])];
+  return Math.max(
+    item.kind === "run" ? item.run.updatedAt : 0,
+    ...cards.map((card) => activityAt(card.session)),
+  );
+}
+
 /** The item's identity for React keys, layout measurement and focus. */
 export function inboxItemId(item: SessionInboxItem): string {
   return item.kind === "run" ? `run:${item.run.id}` : item.card.session.id;

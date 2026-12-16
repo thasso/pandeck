@@ -4,7 +4,9 @@ import {
   type BacklogProjectFilter,
 } from "./backlogTreeModel.ts";
 import {
+  inboxItemActivityAt,
   inboxItemId,
+  inboxItemTier,
   type SessionInboxItem,
   type SessionInboxTier,
   type SessionInboxView,
@@ -24,18 +26,27 @@ export interface AttentionFilters {
   project: BacklogProjectFilter;
   /** Empty or all-selected means all states, as in the Task status filter. */
   statuses: AttentionFilterStatus[];
-  byProject?: boolean;
+  /** How the unsettled list is split into bands. Not a filter. */
+  groupBy: AttentionGroupBy;
+  /** Order inside each band. Not a filter. */
+  sort: AttentionSort;
 }
+
+export const ATTENTION_GROUP_BYS = ["none", "project", "attention"] as const;
+export type AttentionGroupBy = (typeof ATTENTION_GROUP_BYS)[number];
+export const ATTENTION_SORTS = ["manual", "activity"] as const;
+export type AttentionSort = (typeof ATTENTION_SORTS)[number];
 
 export const DEFAULT_ATTENTION_FILTERS: AttentionFilters = {
   project: ALL_PROJECT_FILTER,
   statuses: [],
-  byProject: false,
+  groupBy: "none",
+  sort: "manual",
 };
 
 export function normalizeAttentionFilters(value: unknown): AttentionFilters {
   if (!value || typeof value !== "object") return DEFAULT_ATTENTION_FILTERS;
-  const stored = value as Partial<AttentionFilters>;
+  const stored = value as Partial<AttentionFilters> & { byProject?: unknown };
   const project = stored.project;
   return {
     project:
@@ -50,7 +61,14 @@ export function normalizeAttentionFilters(value: unknown): AttentionFilters {
       (status) =>
         Array.isArray(stored.statuses) && stored.statuses.includes(status),
     ),
-    byProject: stored.byProject === true,
+    groupBy: ATTENTION_GROUP_BYS.includes(stored.groupBy as AttentionGroupBy)
+      ? (stored.groupBy as AttentionGroupBy)
+      : stored.byProject === true
+        ? "project"
+        : "none",
+    sort: ATTENTION_SORTS.includes(stored.sort as AttentionSort)
+      ? (stored.sort as AttentionSort)
+      : "manual",
   };
 }
 
@@ -104,6 +122,155 @@ export function groupAttentionByProject<T>(
   return [...groups]
     .sort(([a], [b]) => rank(a) - rank(b) || (a ?? "").localeCompare(b ?? ""))
     .map(([projectId, members]) => ({ projectId, items: members }));
+}
+
+/** The attention bands in rank order; Settled and Archived stay shelves. */
+const ATTENTION_GROUP_TIERS: readonly SessionInboxTier[] = [
+  "needs-you",
+  "attention",
+  "working",
+  "active",
+];
+
+/** One band of the unsettled list. `key` is stable across renders. */
+export interface AttentionGroup {
+  key: string;
+  /** Set when grouped by Project; null is Unassigned. */
+  projectId?: string | null;
+  /** Set when grouped by attention. */
+  tier?: SessionInboxTier;
+  items: SessionInboxItem[];
+}
+
+/**
+ * Where each item stood when the reader's pointer entered the list. While it
+ * is held, an item keeps its band and its place in it; anything new goes to
+ * the top of its band, so it is seen rather than slotted out of sight.
+ */
+export interface AttentionHold {
+  rank: ReadonlyMap<string, number>;
+  group: ReadonlyMap<string, string>;
+}
+
+export interface AttentionArrangement {
+  /** The Needs-you block's bands: one, or one per Project. */
+  needsYou: AttentionGroup[];
+  /** Everything else unsettled, in bands. */
+  active: AttentionGroup[];
+}
+
+/** Whether this arrangement moves cards on its own, so a hold is worth taking. */
+export function attentionArrangementMoves(filters: AttentionFilters): boolean {
+  return filters.sort === "activity" || filters.groupBy === "attention";
+}
+
+/** The current arrangement as a hold, keyed by item id. */
+export function holdAttentionArrangement(
+  arrangement: AttentionArrangement,
+): AttentionHold {
+  const rank = new Map<string, number>();
+  const group = new Map<string, string>();
+  for (const band of [...arrangement.needsYou, ...arrangement.active])
+    band.items.forEach((item, index) => {
+      const id = inboxItemId(item);
+      rank.set(id, index);
+      group.set(id, band.key);
+    });
+  return { rank, group };
+}
+
+function tierKey(tier: SessionInboxTier): string {
+  return `tier-${tier}`;
+}
+
+function projectKey(projectId: string | null): string {
+  return projectId === null ? "unassigned" : `project-${projectId}`;
+}
+
+/** The band an item belongs in by its live state, ignoring any hold. */
+export function attentionGroupKey(
+  item: SessionInboxItem,
+  groupBy: AttentionGroupBy,
+  projectFor: (item: SessionInboxItem) => string | null,
+): string {
+  if (groupBy === "attention") return tierKey(inboxItemTier(item));
+  if (groupBy === "project") return projectKey(projectFor(item));
+  return "all";
+}
+
+/**
+ * Split the (already filtered) unsettled items into bands and order each one.
+ * Manual keeps the inbox order (`inboxPositionOf`); Activity puts the latest
+ * meaningful activity first. Grouping by attention pools Needs you with the
+ * rest, so a card changing state changes band; the Needs-you band is still the
+ * Needs-you block. A `hold` freezes attention bands and Activity order for
+ * what it knew; Manual order never moves on its own, and a drag must land.
+ */
+export function arrangeAttention(
+  needsYou: readonly SessionInboxItem[],
+  active: readonly SessionInboxItem[],
+  filters: Pick<AttentionFilters, "groupBy" | "sort">,
+  projectFor: (item: SessionInboxItem) => string | null,
+  projectOrder: readonly string[],
+  hold?: AttentionHold,
+): AttentionArrangement {
+  const order = (items: SessionInboxItem[]): SessionInboxItem[] => {
+    if (filters.sort === "manual") return items;
+    if (hold)
+      return items
+        .map((item, index) => ({ item, index }))
+        .sort((a, b) => {
+          const left = hold.rank.get(inboxItemId(a.item)) ?? -1;
+          const right = hold.rank.get(inboxItemId(b.item)) ?? -1;
+          return left - right || a.index - b.index;
+        })
+        .map(({ item }) => item);
+    return items
+      .map((item) => ({ item, at: inboxItemActivityAt(item) }))
+      .sort((a, b) => {
+        if (b.at !== a.at) return b.at - a.at;
+        const left = inboxItemId(a.item);
+        const right = inboxItemId(b.item);
+        return left < right ? -1 : left > right ? 1 : 0;
+      })
+      .map(({ item }) => item);
+  };
+  if (filters.groupBy === "attention") {
+    const bands = new Map<string, SessionInboxItem[]>(
+      ATTENTION_GROUP_TIERS.map((tier) => [tierKey(tier), []]),
+    );
+    for (const item of [...needsYou, ...active]) {
+      const id = inboxItemId(item);
+      const held = hold?.group.get(id);
+      const key =
+        held !== undefined && bands.has(held)
+          ? held
+          : attentionGroupKey(item, "attention", projectFor);
+      bands.get(key)!.push(item);
+    }
+    const groups = ATTENTION_GROUP_TIERS.map((tier) => ({
+      key: tierKey(tier),
+      tier,
+      items: order(bands.get(tierKey(tier))!),
+    })).filter((group) => group.items.length > 0);
+    return {
+      needsYou: groups.filter((group) => group.tier === "needs-you"),
+      active: groups.filter((group) => group.tier !== "needs-you"),
+    };
+  }
+  const split = (items: readonly SessionInboxItem[]): AttentionGroup[] =>
+    filters.groupBy === "project"
+      ? groupAttentionByProject(items, projectFor, projectOrder).map(
+          (group) => ({
+            key: projectKey(group.projectId),
+            projectId: group.projectId,
+            items: order(group.items),
+          }),
+        )
+      : items.length > 0
+        ? [{ key: "all", items: order([...items]) }]
+        : [];
+  return { needsYou: split(needsYou), active: split(active) };
 }
 
 function matches(
