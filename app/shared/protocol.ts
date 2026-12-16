@@ -8509,7 +8509,11 @@ export type ClientMessage =
       requestId?: string;
     }
   /** Persist Jira integration settings, then test the saved credentials. */
-  | { type: "saveAndTestJiraSettings"; patch: JiraSettingsPatch }
+  | {
+      type: "saveAndTestJiraSettings";
+      patch: JiraSettingsPatch;
+      requestId?: string;
+    }
   /** Test the saved Jira credentials without exposing secret values. */
   | { type: "testJiraSettings" }
   /** Persist Confluence integration settings (its enable switch). */
@@ -8519,7 +8523,11 @@ export type ClientMessage =
       requestId?: string;
     }
   /** Persist Confluence integration settings, then test the shared Atlassian credentials. */
-  | { type: "saveAndTestConfluenceSettings"; patch: ConfluenceSettingsPatch }
+  | {
+      type: "saveAndTestConfluenceSettings";
+      patch: ConfluenceSettingsPatch;
+      requestId?: string;
+    }
   /** Test Confluence access with the Atlassian credentials the Jira integration holds. */
   | { type: "testConfluenceSettings" }
   /** Persist Tempo integration preferences (non-secret). OAuth tokens are managed via the HTTP OAuth flow. */
@@ -8529,7 +8537,11 @@ export type ClientMessage =
       requestId?: string;
     }
   /** Persist Tempo preferences, then test the saved OAuth authorization. */
-  | { type: "saveAndTestTempoSettings"; patch: TempoSettingsPatch }
+  | {
+      type: "saveAndTestTempoSettings";
+      patch: TempoSettingsPatch;
+      requestId?: string;
+    }
   /** Test the saved Tempo OAuth authorization without exposing secret values. */
   | { type: "testTempoSettings" }
   /** Persist Google Workspace OAuth settings. Secret fields are stored server-side and not echoed. */

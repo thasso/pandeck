@@ -383,6 +383,78 @@ describe("F013 every integration section's ordinary save", () => {
     ]);
   });
 
+  test("Jira, Confluence and Tempo's Save and test validate only a string request id", () => {
+    for (const integration of ["Jira", "Confluence", "Tempo"])
+      for (const [requestId, ok] of [
+        [undefined, true],
+        ["settings:synthetic", true],
+        [5, false],
+      ] as const)
+        assert.equal(
+          validateClientMessage({
+            type: `saveAndTest${integration}Settings`,
+            patch: { enabled: true },
+            ...(requestId !== undefined ? { requestId } : {}),
+          }).ok,
+          ok,
+          `${integration} ${String(requestId)}`,
+        );
+  });
+
+  for (const integration of ["Jira", "Confluence", "Tempo"] as const)
+    for (const [failure, text] of [
+      ["offline", SHARED_SETTING_OFFLINE_TEXT],
+      ["refused", SHARED_SETTING_REFUSED_TEXT],
+    ] as const)
+      test(`saveAndTest${integration}Settings: a shared save the gateway write fails ${failure}, before any test, is one error stamped with its request`, async () => {
+        const section = integration.toLowerCase();
+        installActive({ [`${section}.enabled`]: false }, failure);
+        const { connection, sent } = connect();
+        const message = {
+          type: `saveAndTest${integration}Settings`,
+          patch: { enabled: true },
+          requestId: "settings:save-test",
+        };
+        assert.equal(validateClientMessage(message).ok, true);
+        await connection.handle(message as ClientMessage);
+        // The only error, and the only frame: no status, no settle.
+        assert.deepEqual(sent, [
+          { type: "error", message: text, requestId: "settings:save-test" },
+        ]);
+      });
+
+  for (const [integration, module, tester] of [
+    ["Jira", "./jiraSettings.ts", "testJiraSettings"],
+    ["Confluence", "./confluenceSettings.ts", "testConfluenceSettings"],
+    ["Tempo", "./tempoSettings.ts", "testTempoSettings"],
+  ] as const)
+    test(`saveAndTest${integration}Settings: a save that lands keeps its status message, then settles once`, async () => {
+      const status = { ok: true, checkedAt: 1, message: "Synthetic" };
+      vi.spyOn(
+        await import("./settingsService.ts"),
+        "saveSettings",
+      ).mockResolvedValueOnce(getSettings());
+      vi.spyOn(
+        (await import(module)) as Record<string, () => Promise<unknown>>,
+        tester,
+      ).mockResolvedValueOnce(status);
+      const { connection, sent } = connect();
+      await connection.handle({
+        type: `saveAndTest${integration}Settings`,
+        patch: { enabled: true },
+        requestId: "settings:save-test",
+      } as ClientMessage);
+      assert.deepEqual(
+        sent.map((message) => message.type),
+        [`${integration.toLowerCase()}Status`, "mutationSettled"],
+      );
+      assert.deepEqual((sent[0] as { status: unknown }).status, status);
+      assert.equal("requestId" in sent[0]!, false);
+      assert.deepEqual(terminals(sent, "settings:save-test"), [
+        { type: "mutationSettled", requestId: "settings:save-test" },
+      ]);
+    });
+
   test("any other failure keeps the section's prefix", async () => {
     installActive({ "google.enabled": false });
     vi.spyOn(

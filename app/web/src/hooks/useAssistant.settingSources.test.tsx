@@ -680,6 +680,115 @@ describe("F009 every settings caller, however many requests follow", () => {
   });
 });
 
+const SAVE_AND_TEST = [
+  ["saveAndTestJiraSettings", "jiraStatus"],
+  ["saveAndTestConfluenceSettings", "confluenceStatus"],
+  ["saveAndTestTempoSettings", "tempoStatus"],
+] as const;
+
+describe("F009 Jira, Confluence and Tempo's Save and test save first", () => {
+  it.each(SAVE_AND_TEST)(
+    "%s: the server's shared-save refusal, answered to the frame sent, is its toast and leaves the chat and its stream alone",
+    async (action) => {
+      const socket = await connect();
+      await streaming(socket);
+      await act(async () => latest!.actions[action]({ enabled: true }));
+      const [sent, ...more] = sentOf(socket, action);
+      expect(more).toEqual([]);
+      // The reply the server's `handle` sends: the error stamped with the
+      // frame's id, if it had one.
+      const requestId = (sent as { requestId?: string } | undefined)?.requestId;
+      await receive(socket, {
+        type: "error",
+        message: S8,
+        ...(requestId !== undefined ? { requestId } : {}),
+      });
+      expectChatUntouched();
+      expect(requestId).toMatch(/^settings:/);
+      expect(toasts).toEqual([S8]);
+    },
+  );
+
+  it.each(SAVE_AND_TEST)(
+    "%s: a save that lands keeps its status and settles silently",
+    async (action, statusType) => {
+      const socket = await connect();
+      await streaming(socket);
+      await act(async () => latest!.actions[action]({ enabled: true }));
+      const requestId = requestIdOf(socket, action);
+      const status = { ok: true, checkedAt: 1, message: "Synthetic" };
+      await receive(
+        socket,
+        {
+          type: statusType,
+          status,
+          settings: latest!.state.settings,
+        } as ServerMessage,
+        { type: "mutationSettled", requestId },
+      );
+      expectChatUntouched();
+      expect(toasts).toEqual([]);
+      expect(latest!.state[statusType]).toEqual(status);
+    },
+  );
+
+  it.each(SAVE_AND_TEST)(
+    "%s: a refusal after its 30 s deadline is still its toast, never the chat's",
+    async (action) => {
+      const socket = await connect();
+      await streaming(socket);
+      vi.useFakeTimers();
+      await act(async () => latest!.actions[action]({ enabled: true }));
+      const requestId = requestIdOf(socket, action);
+      await act(async () => vi.advanceTimersByTime(30_000));
+      expect(toasts).toEqual([]);
+      await receive(socket, { type: "error", message: S8, requestId });
+      expectChatUntouched();
+      expect(toasts).toEqual([S8]);
+    },
+  );
+
+  it("the six gateway-checked Save and tests keep their check id and send no request id", async () => {
+    const socket = await connect();
+    const actions = [
+      "saveAndTestGoogleSettings",
+      "saveAndTestSlackSettings",
+      "saveAndTestBraveSettings",
+      "saveAndTestContext7Settings",
+      "saveAndTestGithubSettings",
+      "saveAndTestForgejoSettings",
+    ] as const;
+    await act(async () => {
+      for (const action of actions)
+        (
+          latest!.actions[action] as (
+            patch: unknown,
+            options: { gatewayCheck: boolean },
+          ) => void
+        )({ enabled: true }, { gatewayCheck: true });
+    });
+    for (const action of actions) {
+      const [sent, ...more] = sentOf(socket, action);
+      expect(more).toEqual([]);
+      expect(sent).toMatchObject({ checkId: 1 });
+      expect("requestId" in sent!).toBe(false);
+    }
+  });
+
+  it("an unrelated error after a Save and test refusal still reaches the chat", async () => {
+    const socket = await connect();
+    await streaming(socket);
+    await act(async () =>
+      latest!.actions.saveAndTestJiraSettings({ enabled: true }),
+    );
+    const requestId = requestIdOf(socket, "saveAndTestJiraSettings");
+    await receive(socket, { type: "error", message: S8, requestId });
+    expectChatUntouched();
+    await receive(socket, { type: "error", message: "Synthetic chat failure" });
+    expect(latest!.state.error).toBe("Synthetic chat failure");
+  });
+});
+
 describe("F010 a settings timeout with no control on screen", () => {
   it("an override timeout is announced once its control has left", async () => {
     await connect();

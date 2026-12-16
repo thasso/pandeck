@@ -503,9 +503,12 @@ queue only until its terminal: a timeout withdraws it, so it never goes out on a
 later socket. One already sent keeps whatever the box did with it. A settings
 request keeps its owner after its terminal, so a late refusal still goes to its
 control (in place, or a toast when it has left). Every settings request's id
-starts with `settings:` (overrides, Replace, `updateSettings`, skill toggles and
-each integration section's `update*Settings`), so once the bounded owner record
-(64) has dropped a request its refusal is still a settings toast. No settings
+starts with `settings:` (overrides, Replace, `updateSettings`, skill toggles,
+each integration section's `update*Settings`, and Jira, Confluence and Tempo's
+save-and-test, which save before they test), so once the bounded owner record
+(64) has dropped a request its refusal is still a settings toast. The other six
+sections' save-and-test answers a client-mode failure in its status, or in an
+`error` naming its integration, so it carries no request id. No settings
 failure, an ordinary save's or a skill toggle's included, is ever the viewed
 chat's error or ends its streams or run state.
 

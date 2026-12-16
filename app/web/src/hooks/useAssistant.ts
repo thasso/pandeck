@@ -9535,11 +9535,20 @@ export function useAssistant({
      * An integration section's save (F009): a settings request, so a refusal
      * keeps its toast and never becomes the chat's error. Nothing is
      * optimistic, so there is nothing to recover and no terminal to show.
+     * Jira, Confluence and Tempo's Save and test save first too, and say
+     * the test's result in their status message; the six sections with a
+     * gateway check answer a client-mode save in their status instead.
      */
     const sendSettingsSave = (
       msg: Extract<
         ClientMessage,
-        { type: `update${string}Settings`; patch: unknown }
+        | { type: `update${string}Settings`; patch: unknown }
+        | {
+            type:
+              | "saveAndTestJiraSettings"
+              | "saveAndTestConfluenceSettings"
+              | "saveAndTestTempoSettings";
+          }
       >,
     ) => {
       const requestId = mutationLifecycleRef.current.start({
@@ -10478,17 +10487,17 @@ export function useAssistant({
       updateJiraSettings: (patch) =>
         sendSettingsSave({ type: "updateJiraSettings", patch }),
       saveAndTestJiraSettings: (patch) =>
-        send({ type: "saveAndTestJiraSettings", patch }),
+        sendSettingsSave({ type: "saveAndTestJiraSettings", patch }),
       testJiraSettings: () => send({ type: "testJiraSettings" }),
       updateConfluenceSettings: (patch) =>
         sendSettingsSave({ type: "updateConfluenceSettings", patch }),
       saveAndTestConfluenceSettings: (patch) =>
-        send({ type: "saveAndTestConfluenceSettings", patch }),
+        sendSettingsSave({ type: "saveAndTestConfluenceSettings", patch }),
       testConfluenceSettings: () => send({ type: "testConfluenceSettings" }),
       updateTempoSettings: (patch) =>
         sendSettingsSave({ type: "updateTempoSettings", patch }),
       saveAndTestTempoSettings: (patch) =>
-        send({ type: "saveAndTestTempoSettings", patch }),
+        sendSettingsSave({ type: "saveAndTestTempoSettings", patch }),
       testTempoSettings: () => send({ type: "testTempoSettings" }),
       updateGoogleSettings: (patch) =>
         sendSettingsSave({ type: "updateGoogleSettings", patch }),
