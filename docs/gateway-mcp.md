@@ -215,9 +215,10 @@ By default `/mcp` offers every read tool and these writes:
 - `confluence_mutate_page`
 - `google_gmail_archive`
 
-The GitHub writes, `github_mutate_issue`, `github_rerun_actions_run` and
-`github_delete_branch`, are off until you switch them on. The pull-request write
-tools are not offered on `/mcp` at all.
+All eleven GitHub writes, including the pull-request ones such as
+`github_create_pull_request`, `github_mutate_issue` and `github_delete_branch`,
+are off on `/mcp` until you switch them on. Switching one on for `/mcp` does not
+change its Pandeck switch.
 
 **Writes on `/mcp` apply immediately.** No approval card appears in Pandeck or
 on the gateway page. The harness's own permission prompt is the only check, so
@@ -229,18 +230,18 @@ enrolled machine runs as you and can reach both channels.
 
 ## Troubleshooting
 
-| What you see                                                      | Cause                                                                                             | Fix                                                                                                                                         |
-| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Connection refused                                                | The relay is not running, or the port is wrong.                                                   | Start the relay (`systemctl status pandeck-relay` under NixOS) and check its `--port`.                                                      |
-| 401 `mcp token required`                                          | No token, a wrong one, one that was replaced or revoked, or another client's token.               | Run the `curl` check. Create or replace the token on the gateway page for the client this relay is enrolled as.                             |
-| 401 although the `curl` check passes                              | The harness does not see `PANDECK_MCP_TOKEN`, or the expansion syntax is wrong.                   | Set the variable where the harness starts. Use `${VAR}` for Claude Code and pi, `{env:VAR}` for OpenCode and the variable's name for Codex. |
-| 403 `origin not allowed`                                          | The client sends an `Origin` header (a browser).                                                  | Use a non-browser client.                                                                                                                   |
-| 400 before any tool runs                                          | A JSON-RPC batch or an unsupported `mcp-protocol-version`.                                        | Use a client within the protocol range above. For OpenCode, set `"protocol": "legacy"`.                                                     |
-| 502, or 503 marked `Pandeck gateway:`                             | The relay cannot reach the gateway (502), or is shutting down or full (503).                      | Check the relay's log and the gateway's reachability, then retry.                                                                           |
-| The harness gives up after about 60 s                             | Its time limit is shorter than the tool needs.                                                    | Raise it as shown for your harness.                                                                                                         |
-| 504                                                               | The call exceeded the gateway's own bound (the longest tool deadline plus 5 s).                   | Retry. For a write, first check whether it applied.                                                                                         |
-| A tool is missing                                                 | It is switched off for `/mcp`, or it is a GitHub pull-request write, which `/mcp` does not offer. | Turn it on in the **Tools** card.                                                                                                           |
-| "… is not connected for this user" or "… rejected the credential" | The integration is not connected on the gateway page, or its credential expired.                  | Connect or reconnect it on the gateway page.                                                                                                |
+| What you see                                                      | Cause                                                                               | Fix                                                                                                                                         |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Connection refused                                                | The relay is not running, or the port is wrong.                                     | Start the relay (`systemctl status pandeck-relay` under NixOS) and check its `--port`.                                                      |
+| 401 `mcp token required`                                          | No token, a wrong one, one that was replaced or revoked, or another client's token. | Run the `curl` check. Create or replace the token on the gateway page for the client this relay is enrolled as.                             |
+| 401 although the `curl` check passes                              | The harness does not see `PANDECK_MCP_TOKEN`, or the expansion syntax is wrong.     | Set the variable where the harness starts. Use `${VAR}` for Claude Code and pi, `{env:VAR}` for OpenCode and the variable's name for Codex. |
+| 403 `origin not allowed`                                          | The client sends an `Origin` header (a browser).                                    | Use a non-browser client.                                                                                                                   |
+| 400 before any tool runs                                          | A JSON-RPC batch or an unsupported `mcp-protocol-version`.                          | Use a client within the protocol range above. For OpenCode, set `"protocol": "legacy"`.                                                     |
+| 502, or 503 marked `Pandeck gateway:`                             | The relay cannot reach the gateway (502), or is shutting down or full (503).        | Check the relay's log and the gateway's reachability, then retry.                                                                           |
+| The harness gives up after about 60 s                             | Its time limit is shorter than the tool needs.                                      | Raise it as shown for your harness.                                                                                                         |
+| 504                                                               | The call exceeded the gateway's own bound (the longest tool deadline plus 5 s).     | Retry. For a write, first check whether it applied.                                                                                         |
+| A tool is missing                                                 | It is switched off for `/mcp`; every GitHub write starts off.                       | Turn it on in the **Tools** card.                                                                                                           |
+| "… is not connected for this user" or "… rejected the credential" | The integration is not connected on the gateway page, or its credential expired.    | Connect or reconnect it on the gateway page.                                                                                                |
 
 Revoking the client on the gateway page ends its MCP token too. The machine then
 has to enroll again, and the new enrollment brings a new token.
