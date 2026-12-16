@@ -324,6 +324,10 @@ only binding rules; everything else lives here.
 - `document-presentation.md` — the typed internal document targets, the
   link/card/embed intent boundary, worktree file and explicit-diff links, line
   anchors, source-preserving resolution, and the shared viewer navigation shell.
+- `gateway-mcp.md` — user guide to the gateway's `/mcp` endpoint from a
+  standalone harness: getting a client's MCP token, checking the endpoint,
+  Claude Code, Codex, OpenCode and pi configuration, the `/mcp` tool switches
+  and write behaviour, and troubleshooting by status.
 - `workers.md` — the agreed Worker design, phase 1 under way: what runs in a
   Worker, on the server and in the credential gateway, the isolation boundary
   and its server-host and desktop implementations, the secret store, the
