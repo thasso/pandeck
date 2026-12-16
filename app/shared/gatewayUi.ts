@@ -44,7 +44,9 @@ export interface GatewayUiError {
     | "unknown_request"
     | "rate_limited"
     | "unknown_tool"
-    | "unavailable_channel";
+    | "unavailable_channel"
+    | "unknown_grant"
+    | "session_changed";
 }
 
 export type GatewayUiProvider = "claude" | "openai-codex";
@@ -1577,4 +1579,234 @@ export function decodeGatewayUiTools(
     tools.push({ name: entry.name, effect: entry.effect, pandeck, mcp });
   }
   return { tools };
+}
+
+/* ------------------ direct /mcp connections (OAuth sign-in) ----------------- */
+
+/**
+ * One scope a direct `/mcp` connection can hold: an integration's read or
+ * write tools, named `<integration>:<effect>`, with the tools it covers now.
+ */
+export interface GatewayUiMcpScope {
+  scope: string;
+  integration: string;
+  effect: "read" | "write";
+  tools: string[];
+}
+
+/** One connection the signed-in user approved. Times are epoch ms. */
+export interface GatewayUiMcpGrant {
+  id: string;
+  /** What the harness calls itself; not verified. */
+  clientName: string;
+  scopes: string[];
+  createdAt: number;
+  lastUsedAt: number;
+  /** When it ends unless the harness refreshes it first. */
+  expiresAt: number;
+}
+
+/** `GET /api/mcp/connections`: the endpoint, its scopes and the user's grants. */
+export interface GatewayUiMcpConnections {
+  endpoint: string;
+  scopes: GatewayUiMcpScope[];
+  grants: GatewayUiMcpGrant[];
+}
+
+/** `POST /api/mcp/authorize/describe`: what an authorization request asks. */
+export interface GatewayUiMcpAuthorization {
+  clientName: string;
+  /** `host:port` of the harness's callback on the user's computer. */
+  callback: string;
+  scopes: GatewayUiMcpScope[];
+  /** The scopes ticked before the user changes anything. */
+  defaultScopes: string[];
+}
+
+/**
+ * `POST /api/mcp/authorize/decide`; the request is the consent fragment's.
+ * `userId` is the user the dialog showed: the session must still be theirs.
+ */
+export interface GatewayUiMcpDecision {
+  request: string;
+  userId: string;
+  approve: boolean;
+  scopes: string[];
+}
+
+/** Where the browser goes next: the harness's callback with code or error. */
+export interface GatewayUiMcpRedirect {
+  redirect: string;
+}
+
+/** `POST /api/mcp/connections/set`: the grant's new scopes, replacing all. */
+export interface GatewayUiMcpGrantSet {
+  grantId: string;
+  scopes: string[];
+}
+
+const MCP_SCOPE_RE = /^[a-z][a-z0-9]*:(read|write)$/;
+/** Longer than any authorization request the gateway sends to its page. */
+const MAX_MCP_REQUEST_CHARS = 8192;
+
+const isMcpScopeList = (value: unknown): value is string[] =>
+  Array.isArray(value) &&
+  value.length <= 64 &&
+  value.every((scope) => typeof scope === "string" && MCP_SCOPE_RE.test(scope));
+
+const isMcpGrantId = (value: unknown): value is string =>
+  typeof value === "string" && /^mg_[0-9a-f]{24}$/.test(value);
+
+const isTimeMs = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+function decodeMcpScope(value: unknown): GatewayUiMcpScope | undefined {
+  if (
+    !isRecord(value) ||
+    typeof value.scope !== "string" ||
+    !MCP_SCOPE_RE.test(value.scope) ||
+    typeof value.integration !== "string" ||
+    (value.effect !== "read" && value.effect !== "write") ||
+    !Array.isArray(value.tools) ||
+    !value.tools.every(isGatewayUiToolName)
+  )
+    return undefined;
+  return {
+    scope: value.scope,
+    integration: value.integration,
+    effect: value.effect,
+    tools: [...(value.tools as string[])],
+  };
+}
+
+function decodeMcpScopes(value: unknown): GatewayUiMcpScope[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const scopes: GatewayUiMcpScope[] = [];
+  for (const entry of value) {
+    const scope = decodeMcpScope(entry);
+    if (!scope) return undefined;
+    scopes.push(scope);
+  }
+  return scopes;
+}
+
+/** A well-formed `GatewayUiMcpConnections`, or undefined. */
+export function decodeGatewayUiMcpConnections(
+  value: unknown,
+): GatewayUiMcpConnections | undefined {
+  if (
+    !isRecord(value) ||
+    typeof value.endpoint !== "string" ||
+    !Array.isArray(value.grants)
+  )
+    return undefined;
+  const scopes = decodeMcpScopes(value.scopes);
+  if (!scopes) return undefined;
+  const grants: GatewayUiMcpGrant[] = [];
+  for (const entry of value.grants as unknown[]) {
+    if (
+      !isRecord(entry) ||
+      !isMcpGrantId(entry.id) ||
+      typeof entry.clientName !== "string" ||
+      !isMcpScopeList(entry.scopes) ||
+      !isTimeMs(entry.createdAt) ||
+      !isTimeMs(entry.lastUsedAt) ||
+      !isTimeMs(entry.expiresAt)
+    )
+      return undefined;
+    grants.push({
+      id: entry.id,
+      clientName: entry.clientName,
+      scopes: [...entry.scopes],
+      createdAt: entry.createdAt,
+      lastUsedAt: entry.lastUsedAt,
+      expiresAt: entry.expiresAt,
+    });
+  }
+  return { endpoint: value.endpoint, scopes, grants };
+}
+
+/** A well-formed `GatewayUiMcpAuthorization`, or undefined. */
+export function decodeGatewayUiMcpAuthorization(
+  value: unknown,
+): GatewayUiMcpAuthorization | undefined {
+  if (
+    !isRecord(value) ||
+    typeof value.clientName !== "string" ||
+    typeof value.callback !== "string" ||
+    !isMcpScopeList(value.defaultScopes)
+  )
+    return undefined;
+  const scopes = decodeMcpScopes(value.scopes);
+  if (!scopes) return undefined;
+  return {
+    clientName: value.clientName,
+    callback: value.callback,
+    scopes,
+    defaultScopes: [...value.defaultScopes],
+  };
+}
+
+/** A well-formed `GatewayUiMcpRedirect`, or undefined. */
+export function decodeGatewayUiMcpRedirect(
+  value: unknown,
+): GatewayUiMcpRedirect | undefined {
+  return isRecord(value) &&
+    typeof value.redirect === "string" &&
+    /^http:\/\//.test(value.redirect)
+    ? { redirect: value.redirect }
+    : undefined;
+}
+
+/** `{request}`, a consent fragment's request; other fields are ignored. */
+export function decodeGatewayUiMcpRequestRef(
+  value: unknown,
+): string | undefined {
+  return isRecord(value) &&
+    typeof value.request === "string" &&
+    value.request !== "" &&
+    value.request.length <= MAX_MCP_REQUEST_CHARS
+    ? value.request
+    : undefined;
+}
+
+/** `{request, userId, approve, scopes}`; the server only compares `userId`. */
+export function decodeGatewayUiMcpDecision(
+  value: unknown,
+): GatewayUiMcpDecision | undefined {
+  const request = decodeGatewayUiMcpRequestRef(value);
+  if (
+    request === undefined ||
+    !isRecord(value) ||
+    typeof value.userId !== "string" ||
+    value.userId === "" ||
+    value.userId.length > 256 ||
+    typeof value.approve !== "boolean" ||
+    !isMcpScopeList(value.scopes)
+  )
+    return undefined;
+  return {
+    request,
+    userId: value.userId,
+    approve: value.approve,
+    scopes: [...value.scopes],
+  };
+}
+
+/** `{grantId, scopes}`; other fields are ignored. */
+export function decodeGatewayUiMcpGrantSet(
+  value: unknown,
+): GatewayUiMcpGrantSet | undefined {
+  return isRecord(value) &&
+    isMcpGrantId(value.grantId) &&
+    isMcpScopeList(value.scopes)
+    ? { grantId: value.grantId, scopes: [...value.scopes] }
+    : undefined;
+}
+
+/** `{grantId}`; other fields are ignored. */
+export function decodeGatewayUiMcpGrantRef(value: unknown): string | undefined {
+  return isRecord(value) && isMcpGrantId(value.grantId)
+    ? value.grantId
+    : undefined;
 }

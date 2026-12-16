@@ -1,9 +1,143 @@
 # Gateway MCP for coding harnesses
 
 The credential gateway serves its integration tools (Jira, Confluence, Slack,
-GitHub, Google) as an MCP server. Any coding harness on an enrolled machine,
-such as Claude Code, Codex, OpenCode or pi, can use them with the user's gateway
-connections and keep no integration credential of its own.
+GitHub, Google) as an MCP server. A coding harness such as Claude Code, Codex,
+OpenCode or pi can use them with your gateway connections and keep no
+integration credential of its own. Pandeck's own sessions need none of this:
+they reach the same tools over the relay's client link.
+
+There are two ways to connect:
+
+|                        | Direct, with sign-in                                                            | Through an enrolled machine's relay                    |
+| ---------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| Where the harness runs | Any computer with a browser                                                     | A devbox or laptop enrolled as a gateway client        |
+| Address                | `https://<gateway page>/mcp`                                                    | `http://127.0.0.1:<relay port>/mcp`                    |
+| How it authenticates   | Signs in on the gateway page; tokens refresh themselves                         | A static MCP token plus the relay's client certificate |
+| Tools                  | The ones you tick for that connection, editable later                           | All tools switched on for `/mcp`                       |
+| A leaked token         | Works from anywhere until it expires (1 hour; refresh 30 days) or you revoke it | Useless without that machine's key                     |
+| Needs                  | The operator's `mcpOAuth` switch                                                | A running relay                                        |
+
+The binding contracts are in [workers.md](workers.md): "The gateway's sign-in
+and UI" (direct) and "Tools on the edge" (`/mcp` itself). How the relay is
+deployed is in [deployment.md](deployment.md), "Gateway client units".
+
+## Direct connection with sign-in
+
+```text
+harness ──HTTPS, Bearer <access token>──▶ https://<gateway page>/mcp
+browser ──sign in, choose tools──▶ gateway page ──code──▶ harness on 127.0.0.1
+```
+
+### Before you start
+
+- **The operator turned it on.** The gateway page config needs
+  `"mcpOAuth": true` (NixOS: `ownGateway.ui.mcpOAuth = true`) and an edge
+  restart. Without it the address answers 404 and the page shows no **Connected
+  apps** card.
+- **Your integrations are connected** on the gateway page, as for the relay.
+- **The address.** The **Connected apps** card shows it with a Copy button: the
+  page's origin followed by `/mcp`, for example
+  `https://gateway.example.org/mcp`.
+
+### Add the server and sign in
+
+Each harness finds the gateway's sign-in by itself; give it only the address. On
+first use it opens your browser on the gateway page. Sign in if asked, check the
+name and callback port, tick the tools this connection may use (reads are
+ticked, writes are not) and select **Approve**. The browser then returns to the
+harness.
+
+The examples raise each harness's time limit to 300 s for the same reason as the
+relay setup below: the slowest tool may take 155 s, and a file answer up to 120
+s more to arrive.
+
+- **Claude Code:**
+
+  ```sh
+  claude mcp add-json --scope user pandeck-gateway \
+    '{"type":"http","url":"https://gateway.example.org/mcp","timeout":300000}'
+  ```
+
+  Then run `/mcp` in a session, select `pandeck-gateway` and authenticate.
+
+- **Codex:** in `~/.codex/config.toml`:
+
+  ```toml
+  [mcp_servers.pandeck-gateway]
+  url = "https://gateway.example.org/mcp"
+  tool_timeout_sec = 300
+  ```
+
+  Then run `codex mcp login pandeck-gateway`.
+
+- **OpenCode:** in `opencode.json`, leave OAuth on:
+
+  ```jsonc
+  {
+    "mcp": {
+      "servers": {
+        "pandeck-gateway": {
+          "type": "remote",
+          "url": "https://gateway.example.org/mcp",
+          "protocol": "legacy",
+        },
+      },
+    },
+  }
+  ```
+
+  Then run `opencode mcp auth pandeck-gateway`, or sign in from `/mcps`.
+
+- **pi:** `pi mcp add pandeck-gateway --url https://gateway.example.org/mcp`,
+  add `"timeout": 300` to the entry in `~/.pi/agent/mcp.json`, then run
+  `pi mcp login pandeck-gateway` or `/mcp login pandeck-gateway`.
+
+When the harness runs over SSH or in a container, the browser's last redirect to
+`127.0.0.1` lands on your own computer, not the harness's. Claude Code, OpenCode
+and pi then let you paste that page's address into their sign-in prompt.
+
+### Change or end a connection
+
+The **Connected apps** card lists each connection with its tools, when it
+connected, when it was last used and when it ends unless used. Ticking or
+unticking a tool applies to the connection's next call; the harness sees the new
+list the next time it lists tools, usually in its next session. **Revoke** ends
+the connection and its tokens at once; the harness must sign in again.
+
+A connection ends by itself 30 days after the harness last refreshed its token
+(it refreshes each hour while in use), and always after 90 days. If a copied
+refresh token is used, a refresh with the other copy, before that copy would
+have expired, ends the connection.
+
+### What to know about security
+
+- **Callbacks are local only.** The gateway sends a sign-in code only to `http`
+  callbacks on `127.0.0.1`, `localhost` or `[::1]`, and only after your click on
+  **Approve** while signed in. Approve only sign-ins you just started.
+- **The name is the harness's own claim.** The dialog shows it "as reported";
+  any program can call itself "Claude Code".
+- **Offboarding.** Removing someone from the page's allow rule does not end
+  their connections. The operator runs
+  `gateway-admin --state-dir <edge state> mcp-grants revoke --user <id>`
+  (`mcp-grants list` shows them), which takes effect on a running edge.
+- **Tokens are not tied to a machine.** Anyone who copies a harness's stored
+  tokens can use them from anywhere until they expire or you revoke the
+  connection. Grant writes only to connections that need them: writes apply at
+  once, with no approval card.
+
+### Troubleshooting a direct connection
+
+| What you see                                   | Cause                                                                                                     | Fix                                                |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| 404 on the address                             | The operator's `mcpOAuth` switch is off.                                                                  | Ask the operator to turn it on.                    |
+| "Unknown client" or "Unknown callback" page    | The harness's registration no longer matches.                                                             | Remove and add the server again in the harness.    |
+| `invalid_redirect_uri` when adding             | The harness asked for a callback that is not on loopback.                                                 | Use a harness that signs in with a local callback. |
+| The dialog says the request is no longer valid | The sign-in link is damaged or invalid.                                                                   | Start the sign-in again from the harness.          |
+| The dialog says you signed in as someone else  | You switched gateway accounts in another tab.                                                             | Reload the page, check the account, then approve.  |
+| 401 after it worked                            | The connection was revoked or expired, or its refresh token was used by another process at the same time. | Sign in again from the harness.                    |
+| A tool is missing                              | It is not ticked for the connection, or switched off for `/mcp` under **Tools**.                          | Tick it under **Connected apps** or switch it on.  |
+
+## Through an enrolled machine's relay
 
 The harness talks to the machine's relay, never to the gateway directly:
 
@@ -13,15 +147,9 @@ harness ──HTTP──▶ relay on 127.0.0.1:<port>/mcp ──mutual TLS──
 ```
 
 A request needs both the relay's client certificate, which the relay adds, and
-the MCP token of that same client, which the harness sends. Pandeck's own
-sessions do not need any of this: they reach the same tools over the relay's
-client link.
+the MCP token of that same client, which the harness sends.
 
-This is a user guide. The binding contract for `/mcp` is in
-[workers.md](workers.md), "Tools on the edge"; how the relay is deployed is in
-[deployment.md](deployment.md), "Gateway client units".
-
-## Before you start
+### Before you start
 
 You need:
 
@@ -38,7 +166,7 @@ You need:
 The endpoint is `http://127.0.0.1:<port>/mcp`. `localhost` works too; other
 names for the same address do not.
 
-## 1. Get the MCP token
+### 1. Get the MCP token
 
 Each enrolled client has at most one MCP token. It has the form `pgmcp_`
 followed by 43 base64url characters. It works only through that client's relay.
@@ -69,7 +197,7 @@ export PANDECK_MCP_TOKEN="$(cat /var/lib/pandeck-relay/mcp-token)"
 Set it where the harness starts: your shell profile, a direnv file or the
 service's environment.
 
-## 2. Check the endpoint
+### 2. Check the endpoint
 
 ```sh
 curl -sS http://127.0.0.1:8795/mcp \
@@ -81,9 +209,9 @@ curl -sS http://127.0.0.1:8795/mcp \
 
 A JSON-RPC answer with a `tools` array means the relay, the client certificate
 and the token all work. Anything else is covered under
-[Troubleshooting](#troubleshooting).
+[Troubleshooting](#troubleshooting-through-the-relay).
 
-## 3. Configure the harness
+### 3. Configure the harness
 
 All four examples use the server name `pandeck-gateway`, port 8795 and
 `PANDECK_MCP_TOKEN`. Change them to match your machine.
@@ -94,7 +222,7 @@ up to 155 s (`confluence_download_attachment` may take 150 s); a file answer
 then has up to 120 s more to arrive. Most tools finish in seconds, but a client
 with a 60 s limit would cut off the slow ones.
 
-### Claude Code
+#### Claude Code
 
 Add the server for your user, in single quotes so that Claude Code, not your
 shell, expands the variable when it loads the server:
@@ -117,7 +245,7 @@ To read the token file on each connection instead of an environment variable,
 replace `headers` with a `headersHelper`: a command that prints
 `{"Authorization": "Bearer <token>"}`.
 
-### Codex
+#### Codex
 
 In `~/.codex/config.toml`, or a trusted project's `.codex/config.toml`:
 
@@ -131,7 +259,7 @@ tool_timeout_sec = 300
 `tool_timeout_sec` defaults to 60. Check the server with `codex mcp list`, or
 with `/mcp` in a session.
 
-### OpenCode
+#### OpenCode
 
 In `~/.config/opencode/opencode.json`, or a project's `opencode.json`:
 
@@ -159,7 +287,7 @@ In `~/.config/opencode/opencode.json`, or a project's `opencode.json`:
   after the probe fails.
 - OpenCode's tool-call limit defaults to 12 hours, so no timeout is needed.
 
-### pi
+#### pi
 
 ```sh
 pi mcp add pandeck-gateway --url http://127.0.0.1:8795/mcp \
@@ -187,7 +315,7 @@ the server with `pi mcp list`, or with `/mcp` in a session, and run `/reload`
 after editing the file. Older pi releases without built-in MCP need an extension
 such as `pi-mcp-adapter`.
 
-### Other MCP clients
+#### Other MCP clients
 
 Any client works if it meets all of these:
 
@@ -202,7 +330,28 @@ Any client works if it meets all of these:
 - **One message per request.** It sends no JSON-RPC batches. A body over 1 MiB
   is refused.
 
+### Troubleshooting through the relay
+
+| What you see                                                      | Cause                                                                               | Fix                                                                                                                                               |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Connection refused                                                | The relay is not running, or the port is wrong.                                     | Start the relay (`sudo systemctl start pandeck-relay` under NixOS; `systemctl status pandeck-relay` shows why it stopped) and check its `--port`. |
+| 401 `mcp token required`                                          | No token, a wrong one, one that was replaced or revoked, or another client's token. | Run the `curl` check. Create or replace the token on the gateway page for the client this relay is enrolled as.                                   |
+| 401 although the `curl` check passes                              | The harness does not see `PANDECK_MCP_TOKEN`, or the expansion syntax is wrong.     | Set the variable where the harness starts. Use `${VAR}` for Claude Code and pi, `{env:VAR}` for OpenCode and the variable's name for Codex.       |
+| 403 `origin not allowed`                                          | The client sends an `Origin` header (a browser).                                    | Use a non-browser client.                                                                                                                         |
+| 400 before any tool runs                                          | A JSON-RPC batch or an unsupported `mcp-protocol-version`.                          | Use a client within the protocol range above. For OpenCode, set `"protocol": "legacy"`.                                                           |
+| 502, or 503 marked `Pandeck gateway:`                             | The relay cannot reach the gateway (502), or is shutting down or full (503).        | Check the relay's log and the gateway's reachability, then retry.                                                                                 |
+| The harness gives up after about 60 s                             | Its time limit is shorter than the tool needs.                                      | Raise it as shown for your harness.                                                                                                               |
+| 504                                                               | The call exceeded the gateway's own bound (the longest tool deadline plus 5 s).     | Retry. For a write, first check whether it applied.                                                                                               |
+| A tool is missing                                                 | It is switched off for `/mcp`; every GitHub write starts off.                       | Turn it on in the **Tools** card.                                                                                                                 |
+| "… is not connected for this user" or "… rejected the credential" | The integration is not connected on the gateway page, or its credential expired.    | Connect or reconnect it on the gateway page.                                                                                                      |
+
+Revoking the client on the gateway page ends its MCP token too. The machine then
+has to enroll again, and the new enrollment brings a new token.
+
 ## Choose which tools `/mcp` offers
+
+This applies to both ways of connecting; a direct connection also needs the
+tool's scope ticked under **Connected apps**.
 
 The gateway page's **Tools** card has a switch per tool for each channel:
 **Pandeck** (your Pandeck sessions) and **/mcp** (harnesses using this guide). A
@@ -228,21 +377,3 @@ applied. Each write tool's description says so too.
 
 The switches are configuration, not a security boundary. Every process on an
 enrolled machine runs as you and can reach both channels.
-
-## Troubleshooting
-
-| What you see                                                      | Cause                                                                               | Fix                                                                                                                                               |
-| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Connection refused                                                | The relay is not running, or the port is wrong.                                     | Start the relay (`sudo systemctl start pandeck-relay` under NixOS; `systemctl status pandeck-relay` shows why it stopped) and check its `--port`. |
-| 401 `mcp token required`                                          | No token, a wrong one, one that was replaced or revoked, or another client's token. | Run the `curl` check. Create or replace the token on the gateway page for the client this relay is enrolled as.                                   |
-| 401 although the `curl` check passes                              | The harness does not see `PANDECK_MCP_TOKEN`, or the expansion syntax is wrong.     | Set the variable where the harness starts. Use `${VAR}` for Claude Code and pi, `{env:VAR}` for OpenCode and the variable's name for Codex.       |
-| 403 `origin not allowed`                                          | The client sends an `Origin` header (a browser).                                    | Use a non-browser client.                                                                                                                         |
-| 400 before any tool runs                                          | A JSON-RPC batch or an unsupported `mcp-protocol-version`.                          | Use a client within the protocol range above. For OpenCode, set `"protocol": "legacy"`.                                                           |
-| 502, or 503 marked `Pandeck gateway:`                             | The relay cannot reach the gateway (502), or is shutting down or full (503).        | Check the relay's log and the gateway's reachability, then retry.                                                                                 |
-| The harness gives up after about 60 s                             | Its time limit is shorter than the tool needs.                                      | Raise it as shown for your harness.                                                                                                               |
-| 504                                                               | The call exceeded the gateway's own bound (the longest tool deadline plus 5 s).     | Retry. For a write, first check whether it applied.                                                                                               |
-| A tool is missing                                                 | It is switched off for `/mcp`; every GitHub write starts off.                       | Turn it on in the **Tools** card.                                                                                                                 |
-| "… is not connected for this user" or "… rejected the credential" | The integration is not connected on the gateway page, or its credential expired.    | Connect or reconnect it on the gateway page.                                                                                                      |
-
-Revoking the client on the gateway page ends its MCP token too. The machine then
-has to enroll again, and the new enrollment brings a new token.

@@ -225,6 +225,8 @@ test("signed in: Accounts, Jira, Slack, GitHub, Google, Clients, Tools and Reque
       // Task-1608: likewise.
       "/api/integrations/tempo",
       "/api/tools",
+      // Direct /mcp: asked once; its 404 (switch off) hides Connected apps.
+      "/api/mcp/connections",
     ].sort(),
   );
   expect(host.querySelector('[aria-label="Personal access token"]')).toBeNull();

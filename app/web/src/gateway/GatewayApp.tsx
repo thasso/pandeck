@@ -44,6 +44,11 @@ import {
   fetchRequests,
   fetchSlack,
   fetchTools,
+  fetchMcpConnections,
+  setMcpScopes,
+  revokeMcpConnection,
+  describeMcpAuthorization,
+  decideMcpAuthorization,
   lookupEnrollment,
   mintMcpToken,
   removeAccount,
@@ -64,6 +69,10 @@ import {
   takeEnrollmentCode,
 } from "./GatewayEnrollApproval.tsx";
 import { GatewayPage, type GatewayPageState } from "./GatewayPage.tsx";
+import {
+  GatewayMcpAuthorize,
+  takeMcpAuthorizeRequest,
+} from "./GatewayMcpAuthorize.tsx";
 import { useGatewayLogin } from "./useGatewayLogin.ts";
 
 /** The problems only a Check finds: they come from asking GitHub live. */
@@ -205,10 +214,14 @@ export function GatewayApp({
 }) {
   // A machine's `#enroll=` code leaves the address before the first fetch.
   const [enrollCode, setEnrollCode] = useState(takeEnrollmentCode);
+  // A harness's `#mcp-authorize=` request likewise (direct `/mcp`).
+  const [mcpRequest, setMcpRequest] = useState(takeMcpAuthorizeRequest);
   useEffect(() => {
     const onHashChange = () => {
       const code = takeEnrollmentCode();
       if (code) setEnrollCode(code);
+      const request = takeMcpAuthorizeRequest();
+      if (request) setMcpRequest(request);
     };
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
@@ -281,6 +294,30 @@ export function GatewayApp({
   const { state: tools, reload: reloadTools } = useFetchState(
     signedIn ? "tools" : null,
     fetchTools,
+  );
+  const { state: mcpConnections, reload: reloadMcpConnections } = useFetchState(
+    signedIn ? "mcp-connections" : null,
+    fetchMcpConnections,
+  );
+  /**
+   * A change answers the stored list, which the card shows; only a failed
+   * change reads the list again, so no older read lands after a newer change.
+   */
+  const mcpConnectionsProps = useMemo(
+    () => ({
+      connections: mcpConnections,
+      setScopes: (grantId: string, scopes: string[]) =>
+        setMcpScopes(grantId, scopes).catch((err: unknown) => {
+          reloadMcpConnections();
+          throw err;
+        }),
+      revoke: (grantId: string) =>
+        revokeMcpConnection(grantId).catch((err: unknown) => {
+          reloadMcpConnections();
+          throw err;
+        }),
+    }),
+    [mcpConnections, reloadMcpConnections],
   );
   /** A switch change, then the list again, whether or not it was saved. */
   const toolsProps = useMemo(
@@ -461,6 +498,7 @@ export function GatewayApp({
                 ? { googleSignedOut: true }
                 : {}),
               ...(enrollCode ? { enrollmentWaiting: true } : {}),
+              ...(mcpRequest ? { mcpAuthorizeWaiting: true } : {}),
             }
         : { kind: "loading" };
 
@@ -504,7 +542,19 @@ export function GatewayApp({
         clients={clientsProps}
         requests={{ fetchRequests }}
         tools={toolsProps}
+        mcpConnections={mcpConnectionsProps}
       />
+      {page.kind === "signedIn" && mcpRequest && !enrollCode ? (
+        <GatewayMcpAuthorize
+          key={mcpRequest}
+          request={mcpRequest}
+          email={page.me.email}
+          userId={page.me.userId}
+          describe={describeMcpAuthorization}
+          decide={decideMcpAuthorization}
+          onClose={() => setMcpRequest(null)}
+        />
+      ) : null}
       {page.kind === "signedIn" && enrollCode ? (
         <GatewayEnrollApproval
           key={enrollCode}

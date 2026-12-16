@@ -117,6 +117,11 @@ import {
 import { EnrollmentBudget } from "./enrollmentBudget.ts";
 import { decodeRequestsQuery, type GatewayWebRequests } from "./requests.ts";
 import { ToolsRefusal, type GatewayWebTools } from "./tools.ts";
+import {
+  createMcpOAuth,
+  MCP_API_BODY_BYTES,
+  type GatewayWebMcp,
+} from "./mcpOAuth.ts";
 import { admittedEmail, type GatewayWebConfig } from "./config.ts";
 import {
   atlassianAuthorizeUrl,
@@ -313,6 +318,12 @@ export interface GatewayWebOptions {
   requests: GatewayWebRequests;
   /** The tool exposure policy (Task-1551); without it `/api/tools*` is 404. */
   tools?: GatewayWebTools;
+  /**
+   * Direct `/mcp` connections (`mcpOAuth.ts`), given only with the config's
+   * `mcpOAuth`; without it `/mcp`, `/oauth/*`, the discovery documents and
+   * `/api/mcp/*` are 404.
+   */
+  mcp?: GatewayWebMcp;
   log: (line: string) => void;
   /** Where the port binds; `127.0.0.1` unless given. */
   bindHost?: string;
@@ -413,6 +424,7 @@ export async function startGatewayWeb(
     clients,
     requests,
     tools,
+    mcp,
     log,
   } = options;
   const idleMs = options.testIdleMs?.idle ?? IDLE_MS;
@@ -484,6 +496,16 @@ export async function startGatewayWeb(
     );
   const text = (res: ServerResponse, status: number, body: string): void =>
     send(res, status, { "content-type": "text/plain; charset=utf-8" }, body);
+  const mcpOAuth = mcp
+    ? createMcpOAuth({
+        publicOrigin: config.publicOrigin,
+        port: mcp,
+        send,
+        log,
+        now,
+        idleMs,
+      })
+    : undefined;
   /** Back to the page; the sign-in cookie cleared, a session cookie set. */
   const toPage = (
     res: ServerResponse,
@@ -1583,6 +1605,17 @@ export async function startGatewayWeb(
     const url = new URL(req.url ?? "/", config.publicOrigin);
     const path = url.pathname;
     const read = method === "GET" || method === "HEAD";
+    // Called by harnesses, not the page: outside its session and mutation
+    // gate, each with its own checks (`mcpOAuth.ts`).
+    if (mcpOAuth && (await mcpOAuth.publicRoute(req, res, url))) return;
+    // Switched off, the harness routes are unknown paths, not CSRF refusals.
+    if (
+      !mcpOAuth &&
+      (path === "/mcp" || path === "/oauth/register" || path === "/oauth/token")
+    ) {
+      req.resume();
+      return text(res, 404, "not found");
+    }
     if (!read) {
       if (
         req.headers.origin !== config.publicOrigin ||
@@ -1599,7 +1632,9 @@ export async function startGatewayWeb(
         ? MAX_INPUT_BODY_BYTES
         : method === "POST" && path === ATLASSIAN_SET_PATH
           ? MAX_ATLASSIAN_BODY_BYTES
-          : MAX_BODY_BYTES,
+          : method === "POST" && path.startsWith("/api/mcp/authorize/")
+            ? MCP_API_BODY_BYTES
+            : MAX_BODY_BYTES,
     );
     if (!body) {
       res.setHeader("connection", "close");
@@ -1665,6 +1700,12 @@ export async function startGatewayWeb(
       const session = sessions.lookup(cookieOf(req, SESSION_COOKIE));
       if (!session) return json(res, 401, { error: "signed_out" });
       return toolsApi(tools, method, path, body, session.userId, res);
+    }
+    if (path.startsWith("/api/mcp/")) {
+      if (!mcpOAuth) return text(res, 404, "not found");
+      const session = sessions.lookup(cookieOf(req, SESSION_COOKIE));
+      if (!session) return json(res, 401, { error: "signed_out" });
+      return mcpOAuth.api(method, path, body, session.userId, res);
     }
     if (path.startsWith("/api/enrollments/")) {
       const session = sessions.lookup(cookieOf(req, SESSION_COOKIE));

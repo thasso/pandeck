@@ -612,6 +612,8 @@ const GATEWAY_EDGE = [
   "gitRouteCredential",
   "leases",
   "logins",
+  // Direct `/mcp` connections' grants and token hashes (OAuth sign-in).
+  "mcpGrants",
   // Machine pools: a client's harness sessions pinned to accounts (Task-1424).
   "machinePool",
   // The token routes' machine rules: floors, mode, listed templates (Task-1430).
