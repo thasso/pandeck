@@ -260,10 +260,10 @@ on the edge"):
 - Edge write tools execute in the `/mcp` call itself, without a gateway approval
   card. All eleven GitHub writes (the issue mutation, rerun and branch-delete
   tools, plus the eight pull-request writes) default off per user and are not
-  exposed as client-link tools. Issue mutation, rerun and branch delete use the
-  existing one-call fence; PR writes use the shared 45 s prepare/apply fence. A
-  request already sent may still apply on interruption; see `docs/workers.md`
-  "Tools on the edge". Pandeck's PR writes keep their approval-card path.
+  exposed as client-link tools. All eleven run on the same shared write runner
+  and its 45 s prepare/apply fence. A request already sent may still apply on
+  interruption; see `docs/workers.md` "Tools on the edge". Pandeck's PR writes
+  keep their approval-card path.
 - The MCP endpoint needs the client's certificate and that client's MCP token,
   kept only as a hash; it never forwards and spends no lease.
 - Gateway client 1.0's `tools.list` and `tools.call` (Task-1398) are the second
