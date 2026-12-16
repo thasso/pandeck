@@ -3869,7 +3869,8 @@ export class Connection implements Viewer {
   /**
    * A gateway settings action (Task-1652 PR3): `handle` settles its
    * `requestId`, and a failure is the one `error` it stamps. A refusal with
-   * fixed text shows as it is; anything else as a failed save.
+   * fixed text shows as it is; anything else as a failed save, with only its
+   * code logged.
    */
   private async onGatewaySettingsAction(
     run: () => Promise<void>,
@@ -3877,12 +3878,17 @@ export class Connection implements Viewer {
     try {
       await run();
     } catch (err) {
+      // Only a code: the internal text may name a setting's value.
+      if (!(err instanceof SettingsActionError))
+        console.warn(
+          `[gateway-settings] a settings action failed (${(err as NodeJS.ErrnoException | undefined)?.code ?? "error"})`,
+        );
       this.send({
         type: "error",
         message:
           err instanceof SettingsActionError
             ? err.message
-            : `Failed to save settings: ${errorText(err)}`,
+            : "Failed to save settings",
       });
     }
   }

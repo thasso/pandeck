@@ -16,9 +16,7 @@
  * Every candidate is the leaf as local mode reads it (`appSectionsFromStored`
  * / `sharedOf`). A leaf is left out when it is undefined, invalid
  * (`validSharedValue`; logged once per path, never with its value) or equal
- * to its default, unless leaving it out would change what the box resolves
- * once the seed is its profile: then it is kept, so the seed is faithful.
- * No account-pin rule runs: the account mirror can still be empty, and a
+ * to its default. No account-pin rule runs: the account mirror can still be empty, and a
  * pinned slot is seeded as stored. A seed never holds a secret: only
  * `shared` paths, all `access: "value"`.
  */
@@ -88,62 +86,15 @@ function leafOf(path: string, value: unknown): SeedLeaf {
   return { value, valid };
 }
 
-/** A seed value as a profile holds it: `""` on an absent optional leaf. */
-function storedForm(path: string, value: unknown): unknown {
-  return value === "" && settingDescriptor(path)?.optional ? undefined : value;
-}
-
-function setAt(root: Record<string, unknown>, path: string, value: unknown) {
-  const keys = path.split(".");
-  let node = root;
-  for (const key of keys.slice(0, -1)) {
-    const next = node[key];
-    node = isRecord(next) ? next : (node[key] = {});
-  }
-  node[keys[keys.length - 1]!] = value;
-}
-
-function deleteAt(root: Record<string, unknown>, path: string): void {
-  const keys = path.split(".");
-  let node: unknown = root;
-  for (const key of keys.slice(0, -1)) {
-    if (!isRecord(node)) return;
-    node = node[key];
-  }
-  if (isRecord(node)) delete node[keys[keys.length - 1]!];
-}
-
-/**
- * The paths of `leaves` to upload: each valid leaf unlike its default, then
- * every valid leaf whose absence `resolve` shows would change it.
- */
+/** The paths of `leaves` to upload: each valid leaf unlike its default. */
 function chosen(
   leaves: Map<string, SeedLeaf>,
   defaults: (path: string) => unknown,
-  resolve: (seeded: ReadonlyMap<string, unknown>) => (path: string) => unknown,
 ): Set<string> {
   const upload = new Set<string>();
   for (const [path, leaf] of leaves)
     if (leaf.valid && canonical(leaf.value) !== canonical(defaults(path)))
       upload.add(path);
-  // A leaf may normalize differently next to other leaves than alone: keep
-  // adding until what the box would resolve is what it stores.
-  for (let round = 0; round < leaves.size; round++) {
-    const seeded = new Map<string, unknown>();
-    for (const path of upload) seeded.set(path, leaves.get(path)!.value);
-    const resolved = resolve(seeded);
-    let added = false;
-    for (const [path, leaf] of leaves)
-      if (
-        leaf.valid &&
-        !upload.has(path) &&
-        canonical(resolved(path)) !== canonical(leaf.value)
-      ) {
-        upload.add(path);
-        added = true;
-      }
-    if (!added) break;
-  }
   return upload;
 }
 
@@ -164,26 +115,7 @@ function appLeaves():
   const leaves = new Map<string, SeedLeaf>();
   for (const path of SHARED_APP_PATHS)
     leaves.set(path, leafOf(path, valueAtPath(local, path)));
-  const upload = chosen(
-    leaves,
-    (path) => valueAtPath(defaults, path),
-    (seeded) => {
-      // What resolution would overlay on this `app.json` from the seed.
-      const overlaid = structuredClone(raw) as Record<string, unknown>;
-      for (const path of SHARED_APP_PATHS) {
-        deleteAt(overlaid, path);
-        const value = seeded.has(path)
-          ? storedForm(path, seeded.get(path))
-          : undefined;
-        if (value !== undefined) setAt(overlaid, path, structuredClone(value));
-      }
-      const sections = appSectionsFromStored(
-        overlaid as Partial<AppSettings>,
-        false,
-      );
-      return (path) => valueAtPath(sections, path);
-    },
-  );
+  const upload = chosen(leaves, (path) => valueAtPath(defaults, path));
   return { leaves, upload };
 }
 
@@ -214,27 +146,16 @@ function integrationLeaves(
     const path = `${section}.${field}`;
     leaves.set(path, leafOf(path, local[field]));
   }
-  const fieldOf = (path: string): string => path.slice(section.length + 1);
   const upload = chosen(
     leaves,
-    (path) => defaults[fieldOf(path)],
-    (seeded) => {
-      // Resolution overlays only the shared fields onto nothing.
-      const overlaid: Record<string, unknown> = {};
-      for (const [path, value] of seeded) {
-        const stored = storedForm(path, value);
-        if (stored !== undefined) overlaid[fieldOf(path)] = stored;
-      }
-      const resolved = hooks.sharedOf(overlaid);
-      return (path) => resolved[fieldOf(path)];
-    },
+    (path) => defaults[path.slice(section.length + 1)],
   );
   return { leaves, upload };
 }
 
 /**
  * The seed (AC5): every shared leaf of this box's raw files, and the upserts
- * a profile needs to resolve them as local mode does. `unreadable` when any
+ * of its non-default ones. `unreadable` when any
  * source cannot be established; nothing is uploaded then.
  */
 export function localSharedSeed(): LocalSharedSeed {

@@ -10,11 +10,12 @@ import {
   mkdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { inflateRawSync } from "node:zlib";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import type { ClientMessage, ServerMessage } from "@assistant/shared";
 import { APP_SETTINGS_PATH } from "./appSettingsFile.ts";
 import { DATA_DIR } from "./config.ts";
@@ -35,6 +36,7 @@ const OVERRIDES_PATH = join(DATA_DIR, "settings", "box-overrides.json");
 const cleanups: Array<() => void> = [];
 afterEach(() => {
   while (cleanups.length) cleanups.pop()?.();
+  vi.restoreAllMocks();
   rmSync(OVERRIDES_PATH, { force: true });
   rmSync(APP_SETTINGS_PATH, { force: true });
 });
@@ -226,6 +228,7 @@ describe("PR3 an installed port", () => {
       JSON.parse(readFileSync(OVERRIDES_PATH, "utf8")).overrides,
       { "profile.displayName": "GW" },
     );
+    assert.equal(statSync(OVERRIDES_PATH).mode & 0o777, 0o600);
 
     writeFileSync(OVERRIDES_PATH, "{broken");
     await connection.handle({
@@ -236,8 +239,7 @@ describe("PR3 an installed port", () => {
     assert.deepEqual(terminals(sent, "bad-file"), [
       {
         type: "error",
-        message:
-          "Failed to save settings: The box's setting overrides can't be read.",
+        message: "The box's setting overrides can't be read.",
         requestId: "bad-file",
       },
     ]);
@@ -250,5 +252,37 @@ describe("PR3 an installed port", () => {
     assert.deepEqual(terminals(sent, "refused"), [
       { type: "error", message: REPLACE_REFUSED_TEXT, requestId: "refused" },
     ]);
+  });
+
+  test("a failed override write is a plain failed save: no internal text, logged only", async () => {
+    installActive({ "profile.displayName": "GW" });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // The private writer's temporary file cannot be created.
+    mkdirSync(`${OVERRIDES_PATH}.tmp`, { recursive: true });
+    cleanups.push(() =>
+      rmSync(`${OVERRIDES_PATH}.tmp`, { recursive: true, force: true }),
+    );
+    const { connection, sent } = connect();
+    await connection.handle({
+      type: "setSettingOverride",
+      paths: ["profile.displayName"],
+      requestId: "write-failed",
+    });
+    assert.deepEqual(terminals(sent, "write-failed"), [
+      {
+        type: "error",
+        message: "Failed to save settings",
+        requestId: "write-failed",
+      },
+    ]);
+    assert.equal(existsSync(OVERRIDES_PATH), false);
+    const logged = warn.mock.calls.map((call) => call.join(" "));
+    assert.ok(
+      logged.some((line) =>
+        /^\[gateway-settings\] a settings action failed \([A-Z]+\)$/.test(line),
+      ),
+      logged.join("\n"),
+    );
+    assert.ok(!logged.some((line) => line.includes(DATA_DIR)));
   });
 });

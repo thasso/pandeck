@@ -57,6 +57,8 @@ export const REPLACE_UNREADABLE_TEXT =
 /** C7: an override action while the box is not using gateway settings. */
 export const OVERRIDE_INACTIVE_TEXT =
   "This box isn't using gateway settings right now.";
+/** An override action while `box-overrides.json` does not read. */
+const OVERRIDES_UNREADABLE_TEXT = "The box's setting overrides can't be read.";
 
 /**
  * A settings action refused with fixed user-facing text: the connection
@@ -68,9 +70,14 @@ export class SettingsActionError extends Error {}
  * A gateway write that failed: `offline` for transport, a stale fence or no
  * current copy (S8), `refused` for an edge refusal, an undecodable answer or
  * a failed pre-check (G1). Callers that show S8 or G1 throw it on as it is.
+ * `timedOut` marks an `offline` write that was sent and got no answer by the
+ * request bound, which Replace tells apart (C4, not C2).
  */
 export class GatewaySettingsWriteError extends Error {
-  constructor(readonly kind: "offline" | "refused") {
+  constructor(
+    readonly kind: "offline" | "refused",
+    readonly timedOut = false,
+  ) {
     super(
       kind === "offline"
         ? SHARED_SETTING_OFFLINE_TEXT
@@ -300,7 +307,7 @@ export function rewriteBoxOverrides(
 ): void {
   if (values.size === 0) return;
   const stored = readOverrides();
-  if (!stored) throw new Error("The box's setting overrides can't be read.");
+  if (!stored) throw new Error(OVERRIDES_UNREADABLE_TEXT);
   for (const [path, value] of values) {
     if (!stored.has(path))
       throw new Error("Only an existing override can be rewritten.");
@@ -321,14 +328,15 @@ const canonicalOverrides = (overrides: Map<string, unknown>): string =>
 /**
  * Creates the overrides in `set` and removes those in `remove` (Task-1652
  * PR3: the Settings page's "Only on this box" and "Use gateway value"). A
- * file that does not read is never rewritten: this throws instead.
+ * file that does not read is never rewritten: this refuses with its fixed
+ * text instead.
  */
 export function writeBoxOverrides(change: {
   set?: ReadonlyMap<string, unknown>;
   remove?: readonly string[];
 }): void {
   const stored = readOverrides();
-  if (!stored) throw new Error("The box's setting overrides can't be read.");
+  if (!stored) throw new SettingsActionError(OVERRIDES_UNREADABLE_TEXT);
   const before = canonicalOverrides(stored);
   for (const [path, value] of change.set ?? []) stored.set(path, value);
   for (const path of change.remove ?? []) stored.delete(path);

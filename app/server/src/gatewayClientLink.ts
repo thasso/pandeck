@@ -469,7 +469,8 @@ export function startGatewayClientLink(
   const refused = (): Error => new GatewaySettingsWriteError("refused");
   /**
    * One write (Task-1652 PR2 AC8, AC9; PR3 AC7): the `offline` kind (S8) for
-   * any transport failure or a copy other than `fence`'s, the `refused` kind
+   * any transport failure or a copy other than `fence`'s, `timedOut` too
+   * when the sent request got no answer by its bound, the `refused` kind
    * (G1) for any edge refusal, undecodable answer or failed pre-check, with
    * only the code logged. Then the fenced, bounded wait for its echo, whose
    * outcome it answers.
@@ -511,6 +512,7 @@ export function startGatewayClientLink(
       settingsWriteUnretired = false;
     };
     let answer: { revisions: { id: string; revision: number }[] } | undefined;
+    let timedOut = false;
     try {
       answer = await boundedToolRequest(
         target.connection,
@@ -520,6 +522,7 @@ export function startGatewayClientLink(
         decodeSettingsWriteAnswer,
         (code) => {
           log(`${method}: ${code}`);
+          timedOut = code === "timeout";
           return undefined;
         },
         SETTINGS_READ_MS,
@@ -541,7 +544,7 @@ export function startGatewayClientLink(
         throw refused();
       throw offline();
     }
-    if (!answer) throw offline();
+    if (!answer) throw new GatewaySettingsWriteError("offline", timedOut);
     const applied = await settingsMirror.awaitRevisions(
       target.fence,
       answer.revisions,

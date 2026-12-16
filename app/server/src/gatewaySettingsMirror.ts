@@ -333,17 +333,19 @@ export function createGatewaySettingsMirror<C extends object>(options: {
   /** The last complete copy, only while current against a supported edge. */
   const persist = (gen: Generation<C>): void => {
     if (!live(gen) || state !== "current" || capability !== "supported") return;
-    receivedAt = new Date().toISOString();
+    // The time of the last complete copy on disk: kept until this one is.
+    const at = new Date().toISOString();
     try {
       file.write({
         v: CACHE_VERSION,
         namespace,
         userId,
-        receivedAt,
+        receivedAt: at,
         entries: [...entries]
           .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
           .map(([id, entry]) => ({ id, ...entry })),
       });
+      receivedAt = at;
     } catch (err) {
       log(`could not write the gateway settings cache (${errorCode(err)})`);
     }

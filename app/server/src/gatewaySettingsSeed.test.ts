@@ -248,7 +248,20 @@ describe("AC5 what is seeded", () => {
     putText(file("tempo"), JSON.stringify({ enabled: false }));
     const local = resolvedShared();
     assert.equal(local["forgejo.enabled"], true);
-    install(upserted(localSharedSeed()));
+    // Only the non-default leaves (AC5): the model default a provider-only
+    // `sessionNaming` resolves to is not uploaded, and needs not be.
+    const seed = upserted(localSharedSeed());
+    assert.deepEqual(seed, {
+      "profile.displayName": "Ann",
+      "profile.timeZone": "Europe/Berlin",
+      "appearance.turnStatsRow": false,
+      "sessionNaming.provider": "anthropic",
+      "sessionNaming.credentialProfileId": "cp_x",
+      "models.order": ["anthropic:m"],
+      "permanentAssistant.name": "Pat",
+      "forgejo.enabled": true,
+    });
+    install(seed);
     assert.equal(settingsResolutionActive(), true);
     assert.deepEqual(resolvedShared(), local);
   });

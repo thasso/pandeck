@@ -29,6 +29,8 @@ const { enrollRelay, startRelay } = await import("./relay/relay.ts");
 const { DATA_DIR } = await import("./config.ts");
 const remoteTools = await import("./remoteTools.ts");
 const { updateConfluenceSettings } = await import("./confluenceSettings.ts");
+const { settingSource, settingsResolutionActive } =
+  await import("./gatewaySettingsResolution.ts");
 const { createEdgeTools } = await import("./gatewayTools/index.ts");
 const { createFileBudget, createToolHost } =
   await import("./gatewayTools/host.ts");
@@ -264,6 +266,9 @@ beforeAll(async () => {
     for (const socket of piped) socket.destroy();
   };
   await gateway.clients!.userOperations.setAtlassian("thasso", CREDENTIAL);
+  // On before the link starts: the gateway's settings profile is initialized
+  // with it (Task-1652 PR3 AC6), and the box then follows that profile.
+  updateConfluenceSettings({ enabled: true });
   const link = startGatewayClientLink({
     socketPath: proxyPath,
     relayPort: relay.port,
@@ -271,14 +276,22 @@ beforeAll(async () => {
   });
   open.push(link);
   assert.equal(await link.ready, true);
-  updateConfluenceSettings({ enabled: true });
+  await vi.waitFor(
+    () => {
+      assert.equal(settingsResolutionActive(), true);
+      assert.deepEqual(settingSource("confluence.enabled"), {
+        source: "gateway",
+      });
+    },
+    { timeout: 8_000 },
+  );
 });
 
 afterAll(async () => {
-  updateConfluenceSettings({ enabled: false });
   setApprovalBroadcastForTests(null);
   setAutoApprovalDrainForTests(null);
   while (open.length) await open.pop()!.close();
+  updateConfluenceSettings({ enabled: false });
   vi.unstubAllGlobals();
   rmSync(home, { recursive: true, force: true });
   rmSync(HOST, { recursive: true, force: true });

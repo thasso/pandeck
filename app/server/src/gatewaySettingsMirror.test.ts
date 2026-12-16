@@ -1307,3 +1307,43 @@ test("PR3 AC7: a user switch starts the applied revision from the new user's com
     true,
   );
 });
+
+test("receivedAt stays the last persisted copy's time when writing a new copy fails", async () => {
+  const h = harness({
+    cache: warmCache([
+      { id: "@profile", revision: 1, value: { initialized: true } },
+    ]),
+  });
+  const before = h.mirror.view().receivedAt;
+  assert.equal(before, "2026-12-15T00:00:00.000Z");
+  // The private writer's temporary file cannot be created.
+  mkdirSync(`${h.cachePath}.tmp`);
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({
+    namespace: NS_A,
+    seq: 1,
+    entries: [{ id: "@profile", revision: 1 }],
+  });
+  await flush();
+  assert.equal(h.mirror.view().state, "current");
+  assert.ok(h.lines.some((line) => line.includes("could not write")));
+  assert.equal(
+    (JSON.parse(readFileSync(h.cachePath, "utf8")) as { receivedAt: string })
+      .receivedAt,
+    before,
+  );
+  assert.equal(h.mirror.view().receivedAt, before);
+
+  // The next copy that does land on disk advances it.
+  rmSync(`${h.cachePath}.tmp`, { recursive: true });
+  h.mirror.frame(c1, frame(NS_A, 2, [upsert("x", 2, 1)]));
+  await flush();
+  const after = h.mirror.view().receivedAt;
+  assert.notEqual(after, before);
+  assert.equal(
+    (JSON.parse(readFileSync(h.cachePath, "utf8")) as { receivedAt: string })
+      .receivedAt,
+    after,
+  );
+});

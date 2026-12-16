@@ -394,7 +394,11 @@ function uninitializedIdentity(owner: object): Identity | undefined {
 }
 
 const writeFailure = (err: unknown): string =>
-  err instanceof GatewaySettingsWriteError ? err.kind : "error";
+  err instanceof GatewaySettingsWriteError
+    ? err.timedOut
+      ? "timeout"
+      : err.kind
+    : "error";
 
 /** Queues one attempt for an identity that has not had one. */
 function requestInitialize(owner: object): void {
@@ -500,8 +504,9 @@ function effectiveValues(paths: readonly string[]): Map<string, unknown> {
     } else value = valueAtPath(app, path);
     // An absent optional leaf is stored as the registry's clearing value.
     if (value === undefined && settingDescriptor(path)?.optional) value = "";
+    // Internal: the connection shows a failed save, never this text.
     if (!validSharedValue(path, value))
-      throw new Error(`${path} has no value this box can keep`);
+      throw new Error(`no valid value to keep for ${path}`);
     values.set(path, structuredClone(value));
   }
   return values;
@@ -533,7 +538,10 @@ export function clearSettingOverrides(paths: readonly string[]): Promise<void> {
  * About's Replace (AC8): the gateway profile becomes this box's raw shared
  * values (`replace` keeps `@profile` and drops every other path), fenced to
  * the copy it was planned for. Every box's overrides stay. C2 while not
- * live, C5 when a source cannot be read, C4 when the gateway refuses.
+ * live, when the write was not sent or the connection ended before its
+ * answer; C5 when a source cannot be read; C4 when the gateway refuses,
+ * answers unreadably or not by the request bound. An accepted replace succeeds even while its echo is
+ * unconfirmed; its effects then wait for the applied state.
  */
 export function replaceGatewaySettings(): Promise<void> {
   return enqueue(async () => {
@@ -555,6 +563,8 @@ export function replaceGatewaySettings(): Promise<void> {
         fence: fenceOf(identity),
       }));
     } catch (err) {
+      // C2 only when it was not sent or the connection ended first; a
+      // refusal, an unreadable answer or no answer in time is C4.
       const kind = writeFailure(err);
       log(`replacing the settings profile failed (${kind})`);
       throw new SettingsActionError(
