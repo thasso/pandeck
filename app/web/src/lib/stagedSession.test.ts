@@ -8,6 +8,7 @@ import {
   agentDraft,
   agentWindowDefault,
   leftNewSessionPage,
+  offersNewSessionWindow,
   reconcileStagedAgent,
   reissuedFirstSend,
   stagedSessionRecord,
@@ -354,6 +355,30 @@ describe("the new-session compaction window", () => {
         { text: "again" },
       ),
     ).not.toHaveProperty("compactionWindow");
+  });
+
+  it("is offered only where the first send can carry it", () => {
+    const draft = {
+      started: false,
+      staged: true,
+      reviewStaged: false,
+      held: null,
+    };
+    expect(offersNewSessionWindow(draft)).toBe(true);
+    // A failed plain first send held for retry: the retry carries the pick.
+    expect(
+      offersNewSessionWindow({ ...draft, held: { input: { id: "x" } } }),
+    ).toBe(true);
+    expect(offersNewSessionWindow({ ...draft, started: true })).toBe(false);
+    expect(offersNewSessionWindow({ ...draft, staged: false })).toBe(false);
+    // A worktree-comment review, staged and then sent and held for retry: its
+    // handoff takes no window either way.
+    expect(offersNewSessionWindow({ ...draft, reviewStaged: true })).toBe(
+      false,
+    );
+    expect(offersNewSessionWindow({ ...draft, held: { input: null } })).toBe(
+      false,
+    );
   });
 
   it("reads an agent definition's default only from a runnable one", () => {

@@ -1633,6 +1633,12 @@ function parseAppShellCache(parsed: unknown): AppShellCache | null {
     settings: {
       ...defaultSettings,
       ...(parsed.settings as Partial<AppSettings>),
+      // One level deeper for the model section: a cache saved before a part
+      // of it existed (`compactionWindows`) still yields every part.
+      models: {
+        ...defaultSettings.models,
+        ...(isObject(parsed.settings.models) ? parsed.settings.models : {}),
+      },
     },
     slashCommands: parsed.slashCommands as SlashCommandInfo[],
     taskList: isCacheableTaskList(

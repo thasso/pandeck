@@ -278,8 +278,9 @@ a "From" row naming which. A pick there belongs to the draft and holds for the
 staged model only: another model shows its own default, and Use default drops
 it. The first send carries it, and it survives a failed send, so a retry sends
 what the inspector shows then (`DraftRuntime.compactionWindow`). A fresh draft
-or leaving the page spends it. A worktree-comment review draft offers no pick:
-its handoff creates the session without one.
+or leaving the page spends it. A worktree-comment review draft offers no pick,
+staged or held for retry: its handoff creates the session without one. A shell
+cache saved before `compactionWindows` existed hydrates it empty.
 
 It sets and clears the value through
 `setCompactionWindow { sessionId, tokens, requestId }`. An out-of-range value is

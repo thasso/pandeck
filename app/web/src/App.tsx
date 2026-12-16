@@ -396,6 +396,7 @@ import {
   agentAcrossPersonaSwitch,
   agentDraft,
   agentWindowDefault,
+  offersNewSessionWindow,
   type DraftRuntime,
   leftNewSessionPage,
   reissuedFirstSend,
@@ -7583,12 +7584,14 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           agent={displaySession?.agent}
           schedulesSection={sessionSchedulesSection}
           newSessionCompactionWindow={
-            // A worktree-comment review creates its session through the
-            // handoff, which takes no window: no pick is offered there.
-            !runtimeHasStarted &&
             stagedStart &&
             optimisticModel &&
-            !pendingWorktreeReview ? (
+            offersNewSessionWindow({
+              started: runtimeHasStarted,
+              staged: true,
+              reviewStaged: pendingWorktreeReview !== null,
+              held: stagedSend,
+            }) ? (
               <NewSessionCompactionWindowSection
                 draftId={stagedStart.id}
                 model={optimisticModel}

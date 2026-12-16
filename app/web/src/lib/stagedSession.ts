@@ -167,6 +167,23 @@ export function reissuedFirstSend(
   };
 }
 
+/**
+ * Whether the new-session page offers a compaction-window pick: only for a
+ * draft that has not started and whose first send can carry one. A
+ * worktree-comment review creates its session through a handoff that takes no
+ * window, both while staged and while a sent one is held for retry (a held
+ * send without `input` is such a handoff).
+ */
+export function offersNewSessionWindow(draft: {
+  started: boolean;
+  staged: boolean;
+  reviewStaged: boolean;
+  held: { input: unknown } | null;
+}): boolean {
+  if (draft.started || !draft.staged || draft.reviewStaged) return false;
+  return !(draft.held && draft.held.input === null);
+}
+
 /** The compaction window the definition `name` starts its sessions with. */
 export function agentWindowDefault(
   list: EntryLibraryList | undefined,
