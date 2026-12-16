@@ -16,10 +16,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, test, vi } from "vitest";
 import { decodeSettingsSubscribeAnswer } from "./gateway/clientMethods.ts";
 import { createGatewaySettingsMirror } from "./gatewaySettingsMirror.ts";
+import {
+  installSettingsResolutionPort,
+  settingsResolutionActive,
+  sharedSettingsProjection,
+} from "./gatewaySettingsResolution.ts";
 
 const NS_A = "a".repeat(32);
 const NS_B = "b".repeat(32);
@@ -1346,4 +1351,46 @@ test("receivedAt stays the last persisted copy's time when writing a new copy fa
       .receivedAt,
     after,
   );
+});
+
+test("a cold box whose first cache write fails stays active, and offline after a disconnect, with no receivedAt", async () => {
+  const h = harness();
+  mkdirSync(dirname(h.cachePath), { recursive: true });
+  // The private writer's temporary file cannot be created.
+  mkdirSync(`${h.cachePath}.tmp`);
+  cleanups.push(
+    installSettingsResolutionPort(
+      {
+        view: () => h.mirror.view(),
+        subscribe: (listener) => h.mirror.subscribe(listener),
+        write: () => Promise.reject(new Error("unexpected write")),
+      },
+      () => {},
+    ),
+  );
+  const c1 = { name: "c1" };
+  h.mirror.connected(c1, "u1", true);
+  h.calls[0]!.answer({
+    namespace: NS_A,
+    seq: 1,
+    events: [profile(1), upsert("profile.displayName", 2, MARKER)],
+  });
+  await flush();
+  assert.ok(h.lines.some((line) => line.includes("could not write")));
+  assert.equal(existsSync(h.cachePath), false);
+  assert.equal(h.mirror.view().receivedAt, undefined);
+  assert.equal(settingsResolutionActive(), true);
+  assert.deepEqual(sharedSettingsProjection().sharedSettings, {
+    state: "live",
+  });
+
+  h.end(c1);
+  await flush();
+  assert.equal(h.mirror.view().state, "stale");
+  assert.equal(h.mirror.view().receivedAt, undefined);
+  assert.equal(settingsResolutionActive(), true);
+  const projection = sharedSettingsProjection();
+  assert.deepEqual(projection.sharedSettings, { state: "offline" });
+  assert.equal(projection.settingSources?.["profile.displayName"], "gateway");
+  assert.ok(!h.lines.join("\n").includes(MARKER), h.lines.join("\n"));
 });
