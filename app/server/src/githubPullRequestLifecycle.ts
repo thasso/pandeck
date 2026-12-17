@@ -1,0 +1,88 @@
+/**
+ * The lifecycle state of one GitHub pull request, proven from GitHub's
+ * `GET /repos/{owner}/{repo}/pulls/{number}` answer and nothing else: the read
+ * itself lives in `gitHosting.ts` (`githubPullRequestLifecycle`). Every field
+ * the state rests on must be present and agree; a missing, malformed or
+ * contradictory answer is refused, never read as a default.
+ */
+
+/** A pull request's proven state: merged is closed AND merged. */
+type GithubPullRequestLifecycleState = "open" | "closed" | "merged";
+
+/** The minimal projection kept from a proven answer: no title, body or link. */
+export interface GithubPullRequestLifecycle {
+  number: number;
+  /** GitHub's stable node ID: the pull request itself, not its number. */
+  nodeId: string;
+  state: GithubPullRequestLifecycleState;
+  /** When it merged (epoch ms); only for `merged`. */
+  mergedAt?: number;
+}
+
+/**
+ * Why an answer was refused: `evidence` when it does not prove the state of
+ * the pull request asked for, `account` when it was not made as the account
+ * the caller proved. Fixed texts; never GitHub's.
+ */
+export class GithubLifecycleRefusal extends Error {
+  constructor(readonly kind: "evidence" | "account") {
+    super(
+      kind === "evidence"
+        ? "GitHub returned an incomplete or inconsistent pull request answer."
+        : "GitHub answered as another account than the one this check proved.",
+    );
+    this.name = "GithubLifecycleRefusal";
+  }
+}
+
+/** GitHub's node IDs: opaque, printable, bounded. */
+const NODE_ID = /^[A-Za-z0-9_=-]{1,128}$/;
+/** An ISO 8601 UTC timestamp as GitHub's REST API writes it. */
+const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+
+function record(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/**
+ * Prove `data` is the pull request `expected` names (same number, base
+ * repository `owner/repo` ignoring case, a bounded node ID) and read its state
+ * from `state`, `merged` and `merged_at`, which must be one of
+ * `open,false,null`, `closed,false,null` or `closed,true,<timestamp>`. Throws
+ * {@link GithubLifecycleRefusal} `evidence` otherwise.
+ */
+export function parseGithubPullRequestLifecycle(
+  data: unknown,
+  expected: { owner: string; repo: string; number: number },
+): GithubPullRequestLifecycle {
+  const refuse = () => new GithubLifecycleRefusal("evidence");
+  const pull = record(data);
+  if (!pull) throw refuse();
+  const { number, node_id: nodeId, state, merged } = pull;
+  const mergedAt = pull.merged_at;
+  const fullName = record(record(pull.base)?.repo)?.full_name;
+  if (
+    typeof number !== "number" ||
+    !Number.isSafeInteger(number) ||
+    number <= 0 ||
+    number !== expected.number ||
+    typeof nodeId !== "string" ||
+    !NODE_ID.test(nodeId) ||
+    typeof fullName !== "string" ||
+    fullName.toLowerCase() !==
+      `${expected.owner}/${expected.repo}`.toLowerCase() ||
+    typeof merged !== "boolean" ||
+    !Object.hasOwn(pull, "merged_at")
+  )
+    throw refuse();
+  if (!merged && mergedAt === null && (state === "open" || state === "closed"))
+    return { number, nodeId, state };
+  if (merged && state === "closed" && typeof mergedAt === "string") {
+    const at = TIMESTAMP.test(mergedAt) ? Date.parse(mergedAt) : NaN;
+    if (Number.isFinite(at))
+      return { number, nodeId, state: "merged", mergedAt: at };
+  }
+  throw refuse();
+}

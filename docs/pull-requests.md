@@ -410,6 +410,36 @@ is sent. A search scoped to no repository (`githubConfigForUnscopedSearch`)
 takes the gateway's PAT config with a 1.7 or newer edge; otherwise the local
 PAT, else the gateway when it covers anything.
 
+### Lifecycle reads
+
+A pull request's lifecycle state (open, closed without merging, merged) has its
+own narrow read for GitHub pull-request Watches (`watches/watchGithub.ts`, the
+read in `gitHosting.ts`). It needs Settings → GitHub enabled, in client mode
+too, and takes `githubConfigForRepo`'s route for the repository with no
+fallback: the local PAT, the gateway's App user config, or the gateway's
+PAT-request config. That last one is a request lane, not proof of the
+credential: the edge may answer it with the user's connection (`docs/github.md`,
+"The personal access token on the gateway"). It sends no tool tag.
+
+Before any pull-request read, a fresh `GET /user` proves the route's account
+(numeric ID and login). Through the gateway that read is never conditional, and
+the body's login must match the login the gateway answered under. Compatible
+checks in one batch share this proof. Nothing caches it across batches. The pull
+request comes from exactly one `GET /repos/{owner}/{repo}/pulls/{number}`. Its
+answer must come from the same route under the proven login. ETag revalidation
+under that principal may serve it. The answer must name the number, the base
+repository (ignoring case) and a node ID. `state`, `merged` and `merged_at` must
+read `open,false,null`, `closed,false,null` or `closed,true,<timestamp>`.
+Anything else is refused, as is a 404; the read never falls back to a card, the
+merge commit or the general pull-request detail.
+
+A check stays current only while GitHub stays enabled, the repository resolves
+to the same route (the same gateway transport and lane, or the same local token,
+compared in memory), and no answer on the lane shows another login. A token
+rotated for the same account works on the next batch. Only the number, node ID,
+state and merge time are kept, never the title, body or links. Errors are fixed
+texts by kind; GitHub's text and the token never appear.
+
 ## Forgejo through the gateway (client mode)
 
 On a Pandeck server in gateway client mode, every Forgejo call goes through the

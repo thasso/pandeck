@@ -686,6 +686,114 @@ async function gatewayLogin(
   }
 }
 
+/** A GitHub login as `/user` spells it. */
+const GITHUB_LOGIN = /^[A-Za-z0-9-]{1,39}$/;
+
+/** A GitHub account that answered `GET /user`: its numeric ID and login. */
+interface GithubAccount {
+  id: number;
+  login: string;
+}
+
+/** `GET /user` answered without proving one account. Fixed text. */
+export class GithubAccountUnproven extends Error {
+  constructor() {
+    super("GitHub didn't identify the connected account.");
+    this.name = "GithubAccountUnproven";
+  }
+}
+
+/**
+ * The account `config` authenticates as, from a fresh `GET /user`, or a THROW:
+ * a {@link GithubHttpError} (no body in its message) for a GitHub status, and
+ * {@link GithubAccountUnproven} for a body that is not JSON or lacks a
+ * positive safe integer `id` and a login. Nothing is cached. Through the
+ * gateway the request goes straight to the transport, without `If-None-Match`,
+ * so no 304 answers from another login's body, and the body's login must
+ * equal, ignoring case, the login the gateway answered under. Its rate
+ * headers are recorded as {@link githubRequest} records them. A stateless
+ * config is refused: it has no principal to bind.
+ */
+export async function readAuthenticatedAccount(
+  config: GithubApiConfig,
+  signal?: AbortSignal,
+): Promise<GithubAccount> {
+  if (isStateless(config)) throw new GithubOriginRefusal("url");
+  let body: unknown;
+  if ("token" in config) {
+    try {
+      body = (
+        await githubRequest<unknown>(config, "GET", "/user", {
+          ...(signal !== undefined ? { signal } : {}),
+        })
+      ).data;
+    } catch (err) {
+      if (err instanceof SyntaxError) throw new GithubAccountUnproven();
+      throw err;
+    }
+  } else {
+    const answer = await config.gateway.send(
+      { method: "GET", path: "/user", query: {} },
+      signal,
+    );
+    const header = (name: string) =>
+      Object.hasOwn(answer.headers, name)
+        ? (answer.headers[name] ?? null)
+        : null;
+    const remaining = numberOrNull(header("x-ratelimit-remaining"));
+    const reset = numberOrNull(header("x-ratelimit-reset"));
+    if (remaining !== null && reset !== null)
+      recordCoreRateLimit(
+        gatewayPrincipal(config, answer.login),
+        header("x-ratelimit-resource") ?? "core",
+        remaining,
+        reset * 1_000,
+      );
+    if (answer.status < 200 || answer.status >= 300)
+      throw new GithubHttpError(
+        answer.status,
+        `GitHub API returned HTTP ${answer.status} for GET /user`,
+        answer.body,
+      );
+    try {
+      body = JSON.parse(answer.body) as unknown;
+    } catch {
+      throw new GithubAccountUnproven();
+    }
+    const login = (body as { login?: unknown } | null)?.login;
+    if (
+      typeof login !== "string" ||
+      login.toLowerCase() !== answer.login.toLowerCase()
+    )
+      throw new GithubAccountUnproven();
+  }
+  const { id, login } = (body ?? {}) as { id?: unknown; login?: unknown };
+  if (
+    typeof id !== "number" ||
+    !Number.isSafeInteger(id) ||
+    id <= 0 ||
+    typeof login !== "string" ||
+    !GITHUB_LOGIN.test(login)
+  )
+    throw new GithubAccountUnproven();
+  return { id, login };
+}
+
+/**
+ * Whether a response's `principal` ({@link GithubResponse}) is `config`'s own
+ * when its account is `login`: the token config's token, or the gateway
+ * config's route under exactly that login (ignoring case), never the
+ * transport's latest login. A stateless config has no principal to match.
+ */
+export function githubAnswerIsFrom(
+  config: GithubApiConfig,
+  principal: string,
+  login: string,
+): boolean {
+  if ("token" in config) return !config.stateless && principal === config.token;
+  return principal === gatewayPrincipal(config, login);
+}
+
 /** How long {@link readIssueText} may take: it only enriches a card. */
 const ISSUE_TEXT_TIMEOUT_MS = 8_000;
 

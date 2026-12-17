@@ -1,0 +1,361 @@
+/**
+ * The account authority and lifecycle reads of a GitHub pull-request Watch.
+ *
+ * A check uses the enabled GitHub integration's existing per-repository route
+ * (`githubConfigForRepo`): this server's Settings PAT, the gateway's App user
+ * config for a repository the gateway covers, or the gateway's PAT-request
+ * config for any other. The last is a REQUEST LANE, not an attestation of the
+ * credential the edge then used: with no PAT stored, or its switch off, the
+ * edge answers it with the user's connection (`docs/github.md`). No route is
+ * ever tried after another fails.
+ *
+ * Before any pull-request read the route's account is proven with a fresh
+ * `GET /user` (numeric ID and login), once per route per batch. Every later
+ * answer must come from that route under that login. A check is current only
+ * while GitHub stays enabled, the repository resolves to the same route (the
+ * same gateway transport and lane, or the same local token, compared in
+ * memory only) and no answer showed another account. Nothing here stores,
+ * logs or returns a token or a principal; errors are fixed texts.
+ */
+import {
+  GITHUB_API_BASE,
+  GithubAccountUnproven,
+  GithubHttpError,
+  githubAnswerIsFrom,
+  githubRateLimit,
+  readAuthenticatedAccount,
+  type GithubApiConfig,
+} from "../githubClient.ts";
+import { githubPullRequestLifecycle } from "../gitHosting.ts";
+import {
+  GithubLifecycleRefusal,
+  type GithubPullRequestLifecycle,
+} from "../githubPullRequestLifecycle.ts";
+import { githubConfigForRepo, isGithubEnabled } from "../githubSettings.ts";
+import { requestSignal } from "../hostingRequests.ts";
+
+/** How long one identity read may take, its gateway queue wait included. */
+const IDENTITY_READ_MS = 15_000;
+
+const OWNER = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
+const REPO = /^[A-Za-z0-9._-]{1,100}$/;
+
+/** The route a check took: the requested lane, not the credential kind. */
+type WatchGithubRoute = "local-pat" | "gateway-app" | "gateway-pat";
+
+/** The proven account of a route. `login` is lowercase. */
+export interface WatchGithubBinding {
+  route: WatchGithubRoute;
+  accountId: number;
+  login: string;
+}
+
+const MESSAGES = {
+  invalid: "The GitHub pull request locator isn't valid.",
+  disabled: "Enable GitHub in Settings to use this Watch.",
+  unavailable:
+    "No GitHub connection serves this repository. Add a token in Settings → GitHub, or connect GitHub on the gateway page.",
+  changed:
+    "The GitHub connection for this repository changed during the check.",
+  account:
+    "GitHub answered as another account than the one this Watch uses. Restore that account's connection, or create a new Watch.",
+  identity: "GitHub didn't identify the connected account.",
+  evidence:
+    "GitHub returned an incomplete or inconsistent answer for this pull request.",
+  notFound:
+    "GitHub couldn't find the pull request, or it isn't visible to the connected account.",
+  denied:
+    "GitHub denied access. Check the connection and repository permissions.",
+  throttled: "GitHub rate limited the check. It will retry later.",
+  failed: "Couldn't read GitHub. Check the connection and try again.",
+  aborted: "The GitHub check was cancelled.",
+} as const;
+
+export type WatchGithubErrorKind = keyof typeof MESSAGES;
+
+/**
+ * A check that failed, by kind, with a fixed text. `throttled` carries
+ * `retryAt` (epoch ms) when GitHub reported the window's reset with nothing
+ * left; otherwise the caller picks its own backoff.
+ */
+export class WatchGithubError extends Error {
+  readonly kind: WatchGithubErrorKind;
+  readonly retryAt: number | undefined;
+  constructor(kind: WatchGithubErrorKind, retryAt?: number) {
+    super(MESSAGES[kind]);
+    this.name = "WatchGithubError";
+    this.kind = kind;
+    this.retryAt = retryAt;
+  }
+}
+
+/** The route's REST core budget as of its latest answer (`githubRateLimit`). */
+type WatchGithubBudget = { remaining: number; resetAt: number } | null;
+
+export interface WatchGithubOptions {
+  /** Cancels every read of the batch; an abort fails as `aborted`. */
+  signal?: AbortSignal;
+  /**
+   * Runs synchronously right before each request is dispatched, identity
+   * reads included, with the route's known budget. A throw leaves that
+   * request unsent and reaches the caller unchanged: the place for
+   * cancellation, cooldown and reserve checks.
+   */
+  beforeDispatch?: (budget: WatchGithubBudget) => void;
+}
+
+/** One repository's proven route, for one batch of checks. */
+interface WatchGithub {
+  readonly binding: WatchGithubBinding;
+  /** Synchronous: still enabled, same route, no other account seen. */
+  isCurrent(): boolean;
+  /** Throws `changed` (or `account`) unless {@link isCurrent}. */
+  assertCurrent(): void;
+  budget(): WatchGithubBudget;
+  /**
+   * The pull request's proven lifecycle state; with `nodeId`, only when
+   * GitHub's answer is that same pull request.
+   */
+  pullRequest(
+    number: number,
+    nodeId?: string,
+  ): Promise<GithubPullRequestLifecycle>;
+}
+
+export interface WatchGithubBatch {
+  /**
+   * Prove the route serving `owner/repo` and its account. With `expected`,
+   * refuses (`account`) unless the proof is that route and account ID; no
+   * pull request is read then. Compatible connects of one batch share one
+   * identity read, its failure included.
+   */
+  connect(
+    locator: { owner: string; repo: string },
+    expected?: WatchGithubBinding,
+  ): Promise<WatchGithub>;
+}
+
+interface Proof {
+  config: GithubApiConfig;
+  promise: Promise<WatchGithubBinding>;
+  binding: WatchGithubBinding | undefined;
+  /** An answer came from another account: nothing of this route is current. */
+  accountChanged: boolean;
+}
+
+function routeOf(config: GithubApiConfig): WatchGithubRoute | null {
+  if (config.apiBaseUrl.replace(/\/$/, "") !== GITHUB_API_BASE) return null;
+  if ("gateway" in config)
+    return config.credential === "pat" ? "gateway-pat" : "gateway-app";
+  return config.stateless ? null : "local-pat";
+}
+
+/**
+ * The same route: the same installed gateway config (its transport and lane),
+ * or the same local token and API root.
+ */
+function sameRoute(a: GithubApiConfig, b: GithubApiConfig): boolean {
+  if ("gateway" in a) return a === b;
+  return (
+    "token" in b &&
+    !a.stateless &&
+    !b.stateless &&
+    a.token === b.token &&
+    a.apiBaseUrl === b.apiBaseUrl
+  );
+}
+
+function currentConfig(owner: string, repo: string): GithubApiConfig | null {
+  return isGithubEnabled() ? githubConfigForRepo(owner, repo) : null;
+}
+
+function classify(
+  err: unknown,
+  config: GithubApiConfig,
+  signal: AbortSignal | undefined,
+  what: "identity" | "pull",
+): WatchGithubError {
+  if (err instanceof WatchGithubError) return err;
+  if (signal?.aborted) return new WatchGithubError("aborted");
+  if (err instanceof GithubLifecycleRefusal)
+    return new WatchGithubError(err.kind);
+  if (err instanceof GithubAccountUnproven)
+    return new WatchGithubError("identity");
+  if (err instanceof SyntaxError)
+    return new WatchGithubError(what === "pull" ? "evidence" : "identity");
+  if (err instanceof GithubHttpError) {
+    const budget = githubRateLimit(config);
+    const exhausted = budget !== null && budget.remaining === 0;
+    if (
+      err.status === 429 ||
+      (err.status === 403 &&
+        (exhausted || /rate limit/i.test(err.responseText ?? "")))
+    )
+      return new WatchGithubError(
+        "throttled",
+        exhausted ? budget.resetAt : undefined,
+      );
+    if (err.status === 404 && what === "pull")
+      return new WatchGithubError("notFound");
+    if (err.status === 401 || err.status === 403)
+      return new WatchGithubError("denied");
+  }
+  return new WatchGithubError("failed");
+}
+
+/** A batch of checks sharing one identity proof per compatible route. */
+export function watchGithubBatch(
+  options: WatchGithubOptions = {},
+): WatchGithubBatch {
+  const { signal, beforeDispatch } = options;
+  const proofs: Proof[] = [];
+
+  /** Dispatch one request: not cancelled, current, then the caller's guard. */
+  const dispatch = async <T>(
+    config: GithubApiConfig,
+    assertCurrent: () => void,
+    what: "identity" | "pull",
+    send: () => Promise<T>,
+  ): Promise<T> => {
+    if (signal?.aborted) throw new WatchGithubError("aborted");
+    assertCurrent();
+    beforeDispatch?.(githubRateLimit(config));
+    try {
+      return await send();
+    } catch (err) {
+      throw classify(err, config, signal, what);
+    }
+  };
+
+  const proofFor = (
+    config: GithubApiConfig,
+    route: WatchGithubRoute,
+  ): Proof => {
+    const shared = proofs.find((proof) => sameRoute(proof.config, config));
+    if (shared) return shared;
+    const proof: Proof = {
+      config,
+      promise: undefined as unknown as Promise<WatchGithubBinding>,
+      binding: undefined,
+      accountChanged: false,
+    };
+    // Dispatched as soon as the route is resolved: nothing to recheck yet.
+    proof.promise = dispatch(
+      config,
+      () => {},
+      "identity",
+      () =>
+        readAuthenticatedAccount(
+          config,
+          requestSignal(signal, IDENTITY_READ_MS),
+        ),
+    ).then((account) => {
+      proof.binding = {
+        route,
+        accountId: account.id,
+        login: account.login.toLowerCase(),
+      };
+      return proof.binding;
+    });
+    proofs.push(proof);
+    return proof;
+  };
+
+  /**
+   * `owner/repo`'s route stays `config`: GitHub enabled, the same route, the
+   * gateway transport's latest login still the proven one. Once false, it
+   * stays false.
+   */
+  const fence = (
+    owner: string,
+    repo: string,
+    config: GithubApiConfig,
+    proof: Proof,
+  ): (() => boolean) => {
+    let changed = false;
+    return () => {
+      if (changed || proof.accountChanged) return false;
+      try {
+        const current = currentConfig(owner, repo);
+        const login = "gateway" in config ? config.gateway.login : null;
+        changed =
+          current === null ||
+          !sameRoute(config, current) ||
+          (proof.binding !== undefined &&
+            login !== null &&
+            login.toLowerCase() !== proof.binding.login);
+      } catch {
+        changed = true;
+      }
+      return !changed;
+    };
+  };
+
+  return {
+    async connect(locator, expected) {
+      const { owner, repo } = locator;
+      if (
+        !OWNER.test(owner) ||
+        !REPO.test(repo) ||
+        repo === "." ||
+        repo === ".."
+      )
+        throw new WatchGithubError("invalid");
+      if (signal?.aborted) throw new WatchGithubError("aborted");
+      let config: GithubApiConfig | null;
+      try {
+        if (!isGithubEnabled()) throw new WatchGithubError("disabled");
+        config = githubConfigForRepo(owner, repo);
+      } catch (err) {
+        throw err instanceof WatchGithubError
+          ? err
+          : new WatchGithubError("failed");
+      }
+      const route = config ? routeOf(config) : null;
+      if (!config || !route) throw new WatchGithubError("unavailable");
+      const proof = proofFor(config, route);
+      const isCurrent = fence(owner, repo, config, proof);
+      const binding = await proof.promise;
+      const assertCurrent = () => {
+        if (proof.accountChanged) throw new WatchGithubError("account");
+        if (!isCurrent()) throw new WatchGithubError("changed");
+      };
+      assertCurrent();
+      if (
+        expected &&
+        (expected.route !== binding.route ||
+          expected.accountId !== binding.accountId)
+      )
+        throw new WatchGithubError("account");
+      const pinned = config;
+      return {
+        binding: { ...binding },
+        isCurrent,
+        assertCurrent,
+        budget: () => githubRateLimit(pinned),
+        async pullRequest(number, nodeId) {
+          if (!Number.isSafeInteger(number) || number <= 0)
+            throw new WatchGithubError("invalid");
+          let pull: GithubPullRequestLifecycle;
+          try {
+            pull = await dispatch(pinned, assertCurrent, "pull", () =>
+              githubPullRequestLifecycle(pinned, { owner, repo }, number, {
+                ...(signal !== undefined ? { signal } : {}),
+                answeredBy: (principal) =>
+                  githubAnswerIsFrom(pinned, principal, binding.login),
+              }),
+            );
+          } catch (err) {
+            if (err instanceof WatchGithubError && err.kind === "account")
+              proof.accountChanged = true;
+            throw err;
+          }
+          assertCurrent();
+          if (nodeId !== undefined && pull.nodeId !== nodeId)
+            throw new WatchGithubError("evidence");
+          return pull;
+        },
+      };
+    },
+  };
+}

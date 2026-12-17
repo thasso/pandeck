@@ -45,6 +45,11 @@ import {
 } from "./githubClient.ts";
 import { readGithubCommitChecks } from "./githubCheckObservations.ts";
 import {
+  GithubLifecycleRefusal,
+  parseGithubPullRequestLifecycle,
+  type GithubPullRequestLifecycle,
+} from "./githubPullRequestLifecycle.ts";
+import {
   applyMarkReady,
   applyReviewThreadResolution,
   commentPullRequest,
@@ -2319,6 +2324,43 @@ export async function githubPullRequestDescription(
   parentSignal?: AbortSignal,
 ): Promise<string> {
   return readPullRequestBody(config, ref, prNumber, parentSignal);
+}
+
+/** How long one lifecycle read may take, its gateway queue wait included. */
+const LIFECYCLE_READ_MS = 15_000;
+
+/**
+ * One GitHub pull request's lifecycle state (`githubPullRequestLifecycle.ts`):
+ * a single `GET /repos/{owner}/{repo}/pulls/{number}` on `config`, with no
+ * fallback to another route, no other read and no tool tag. The answer counts
+ * only when `answeredBy` accepts its principal (`githubAnswerIsFrom`) and it
+ * proves the state of exactly this pull request; otherwise a
+ * `GithubLifecycleRefusal`. A provider failure THROWS as from
+ * `githubRequest`, an abort included. An unchanged answer may be served by
+ * the client's ETag revalidation under the same principal.
+ */
+export async function githubPullRequestLifecycle(
+  config: GithubApiConfig,
+  ref: Pick<RemoteRepoRef, "owner" | "repo">,
+  prNumber: number,
+  options: {
+    signal?: AbortSignal;
+    answeredBy: (principal: string) => boolean;
+  },
+): Promise<GithubPullRequestLifecycle> {
+  const res = await githubRequest<unknown>(
+    config,
+    "GET",
+    `/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/pulls/${prNumber}`,
+    { signal: requestSignal(options.signal, LIFECYCLE_READ_MS) },
+  );
+  if (!options.answeredBy(res.principal))
+    throw new GithubLifecycleRefusal("account");
+  return parseGithubPullRequestLifecycle(res.data, {
+    owner: ref.owner,
+    repo: ref.repo,
+    number: prNumber,
+  });
 }
 
 /** The Forgejo twin of {@link githubPullRequestDescription}. */
