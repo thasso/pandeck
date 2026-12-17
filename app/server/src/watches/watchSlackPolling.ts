@@ -118,6 +118,15 @@ function midpoint(after: string, through: string): string | undefined {
   return `${middle / 1_000_000n}.${String(middle % 1_000_000n).padStart(6, "0")}`;
 }
 
+function wantsRecoveryProbe(row: SlackWatchRecord): boolean {
+  // Only an empty completed retry keeps a hint while clearing the error.
+  // That durable state lets a fresh poller try the current window as well.
+  return (
+    row.progress.slackRetryThrough !== undefined &&
+    row.progress.checkError === undefined
+  );
+}
+
 export function makeSlackWatchCheck(
   connect: typeof connectSlackWatch,
   now: () => number,
@@ -182,6 +191,7 @@ async function checkSlackWatches(
       source.threadTs,
       row.progress.scanIndependently ? row.progress.cursor.ts : null,
       row.progress.slackRetryThrough ?? null,
+      wantsRecoveryProbe(row),
     ]);
     const group = groups.get(key);
     if (group) group.push(row);
@@ -219,12 +229,12 @@ async function checkSlackWatches(
           compareSlackWatchTs(older, ts) <= 0 ? older : ts,
         );
         const hint = head.progress.slackRetryThrough;
-        const through =
+        const canNarrow =
           isSlackWatchTs(hint) &&
           compareSlackWatchTs(after, hint) < 0 &&
-          compareSlackWatchTs(hint, horizon) < 0
-            ? hint
-            : horizon;
+          compareSlackWatchTs(hint, horizon) < 0;
+        const probingCurrent = canNarrow && wantsRecoveryProbe(head);
+        const through = canNarrow && !probingCurrent ? hint : horizon;
         const rangeOf = (row: SlackWatchRecord) => {
           const range = retries.get(row.id);
           return range &&
@@ -310,8 +320,8 @@ async function checkSlackWatches(
               if (!live.isCurrent())
                 throw new SlackWatchError("identity_changed");
               apply(row, replies.values(), now(), () => {
-                // An empty narrowed prefix is not an event watermark. Use it
-                // to choose a wider upper bound, but reread from the cursor.
+                // An empty narrowed prefix determines the next fallback, not
+                // the event watermark. First give the current window a try.
                 const ceiling = rangeOf(row)?.limited ?? horizon;
                 const limited =
                   compareSlackWatchTs(ceiling, horizon) < 0 ? ceiling : horizon;
@@ -344,7 +354,9 @@ async function checkSlackWatches(
           const split = depths.some((ts) => ts !== after);
           for (const row of rows) {
             if (!stillCurrent(row, at)) continue;
-            if (!limited || !firstPage) {
+            // A failed probe must not replace the scheduled narrower window
+            // or its bracket. Recording the failure makes that window due next.
+            if (probingCurrent || !limited || !firstPage) {
               fail(row, failure, at, split);
               continue;
             }

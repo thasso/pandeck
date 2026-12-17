@@ -123,8 +123,9 @@ notice is not a reply. A scan is complete only on an explicit final page.
 Missing or repeated continuation, malformed rows, limits and transport failures
 leave the scan incomplete. Only a complete scan can advance a saved watermark,
 and only to an observed timestamp, never to the query's clock-based upper bound.
-If a narrower retry finishes empty, the upper bound can widen on the next
-attempt without skipping that prefix. The next bound survives restart; the
+If a narrower retry finishes empty, the next check tries the full current window
+without skipping that prefix. If it cannot finish, the following check returns
+to the planned narrower search. The fallback upper bound survives restart; the
 poller rebuilds any further search bounds from fresh Slack reads. Slack
 pagination is not a snapshot. A reply that becomes visible at or behind a saved
 watermark will not be replayed. No raw message bodies are returned by paging. An

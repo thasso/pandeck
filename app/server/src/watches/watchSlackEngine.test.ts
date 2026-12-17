@@ -1951,6 +1951,117 @@ it("reduces a window after root and inclusive-boundary rows produce an empty con
   });
 });
 
+it.each([
+  { mode: "root only", frequency: "once", restart: false },
+  { mode: "root only", frequency: "once", restart: true },
+  { mode: "vanished pivot", frequency: "continuous", restart: false },
+  { mode: "vanished pivot", frequency: "continuous", restart: true },
+  { mode: "stable pivot", frequency: "once", restart: false },
+  { mode: "no throttle", frequency: "continuous", restart: false },
+] as const)(
+  "checks the current Slack window after a transient throttle: $mode, $frequency, restart $restart",
+  async ({ mode, frequency, restart }) => {
+    now = BASE + 120_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const started = now;
+    const expiresAtMs = started + 30 * 60_000;
+    const f = fixture();
+    const id = watch(f.id, {
+      frequency,
+      expiresAtMs,
+      source: { ...source, actorUserId: "U222" },
+    });
+    const root = { type: "message", ts: ROOT, user: "U123" };
+    const prior = reply(1, {
+      ts: slackWatchTsAtMs(started - 30_000),
+      user: "U333",
+    });
+    const newTs = slackWatchTsAtMs(started + 90_000).replace(
+      /000000$/,
+      "000001",
+    );
+    const { requests } = localHttp((args) => {
+      if (now === started && mode !== "no throttle") {
+        if (args.cursor) return limited();
+        return page(mode === "root only" ? [root] : [root, prior], "more=");
+      }
+      const rows = [
+        ...(mode === "stable pivot" ? [prior] : []),
+        reply(2, { ts: newTs }),
+      ];
+      return page([
+        root,
+        ...rows.filter(
+          (r) =>
+            r.ts <= slackWatchTsAtMs(now) &&
+            r.ts >= args.oldest! &&
+            r.ts <= args.latest!,
+        ),
+      ]);
+    });
+    let poll = makeWatchPoller({ now: () => now });
+    await poll.tick(tickSignal());
+    expect(cursorTs(id)).toBe(ROOT);
+    const throttled = mode !== "no throttle";
+    const initialCeiling = slackWatchTsAtMs(started);
+    expect(requests[0]).toMatchObject({ oldest: ROOT, latest: initialCeiling });
+    if (throttled) {
+      expect(requests[1]).toMatchObject({
+        oldest: ROOT,
+        latest: initialCeiling,
+        cursor: "more=",
+      });
+      expect(record(id).progress.checkError).toContain("rate limited");
+      now += 59_999;
+      await poll.tick(tickSignal());
+      expect(requests).toHaveLength(2);
+      now += 1;
+      await poll.tick(tickSignal());
+      expect(requests[2]).toMatchObject({
+        oldest: ROOT,
+        latest:
+          mode === "root only" ? slackWatchTsAtMs(started - 60_000) : prior.ts,
+      });
+      expect(requests).toHaveLength(3);
+    }
+    const lower = mode === "stable pivot" ? prior.ts : ROOT;
+    expect(record(id).progress).toMatchObject({ cursor: { ts: lower } });
+    expect(record(id).progress.checkError).toBeUndefined();
+    expect(record(id).progress.lastMatch).toBeUndefined();
+    if (restart) {
+      closeDb();
+      poll = makeWatchPoller({ now: () => now });
+    }
+    const beforeRecovery = requests.length;
+    const recoveryAt = now + WATCH_INTERVAL_MS;
+    for (now = recoveryAt - 15_000; now <= expiresAtMs; now += 15_000) {
+      await poll.tick(tickSignal());
+      if (record(id).progress.lastMatch) break;
+    }
+    expect(record(id).progress.lastMatch).toMatchObject({
+      replies: [{ ...ref(2), ts: newTs }],
+      count: 1,
+    });
+    expect(now).toBe(recoveryAt);
+    expect(record(id).progress.checkError).toBeUndefined();
+    expect(cursorTs(id)).toBe(newTs);
+    expect(requests[beforeRecovery]).toMatchObject({
+      oldest: lower,
+      latest: slackWatchTsAtMs(recoveryAt),
+    });
+    await until(() => record(id).progress.delivery?.state === "delivered");
+    now += WATCH_INTERVAL_MS;
+    await poll.tick(tickSignal());
+    expect(requests.filter((r) => r.limit !== "2")).toHaveLength(
+      beforeRecovery + (frequency === "once" ? 1 : 2),
+    );
+    if (frequency === "continuous") expect(requests.at(-1)?.oldest).toBe(newTs);
+    expect(watchStore.detail(id)?.history).toHaveLength(1);
+    expect(f.driver.promptTexts).toHaveLength(1);
+    expect(f.errors).toEqual([]);
+  },
+);
+
 it("backs out of an empty bisection prefix under restricted quota without losing a later-visible reply", async () => {
   now = BASE + 2_000;
   vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -1972,51 +2083,42 @@ it("backs out of an empty bisection prefix under restricted quota without losing
     return messages.length > 15 ? page([], "more=") : page(messages);
   });
   let poll = makeWatchPoller({ now: () => now });
-  await poll.tick(tickSignal());
-  expect(record(id).progress.checkError).toContain("rate limited");
-  expect(cursorTs(id)).toBe(ROOT);
-  now += WATCH_INTERVAL_MS;
-  await poll.tick(tickSignal());
-  expect(requests.at(-1)).toMatchObject({
-    oldest: ROOT,
-    latest: "1717426731.000000",
-  });
-  expect(record(id).progress.lastMatch).toBeUndefined();
-  expect(cursorTs(id)).toBe(ROOT);
-  expect(record(id).progress.checkError).toBeUndefined();
-  // Require an advance out of the empty prefix even before the late row is visible.
-  now += WATCH_INTERVAL_MS;
-  await poll.tick(tickSignal());
-  expect(requests.at(-1)).toMatchObject({
-    oldest: ROOT,
-    latest: "1717426731.500000",
-  });
-  expect(cursorTs(id)).toBe(ROOT);
-  expect(record(id).progress.lastMatch).toBeUndefined();
-  now += WATCH_INTERVAL_MS;
-  await poll.tick(tickSignal());
-  expect(requests.slice(-2)).toMatchObject([
-    { oldest: ROOT, latest: "1717426731.750000" },
-    { oldest: ROOT, latest: "1717426731.750000", cursor: "more=" },
-  ]);
-  expect(record(id).progress.checkError).toContain("rate limited");
-  now += WATCH_INTERVAL_MS;
-  await poll.tick(tickSignal());
-  expect(requests.at(-1)).toMatchObject({
-    oldest: ROOT,
-    latest: "1717426731.625000",
-  });
+  const scan = async (latest: string, throttled: boolean) => {
+    const offset = requests.length;
+    await poll.tick(tickSignal());
+    const expected: (string | undefined)[][] = [[ROOT, latest, undefined]];
+    if (throttled) expected.push([ROOT, latest, "more="]);
+    expect(
+      requests.slice(offset).map((r) => [r.oldest, r.latest, r.cursor]),
+    ).toEqual(expected);
+    const { checkError } = record(id).progress;
+    if (throttled) expect(checkError).toContain("rate limited");
+    else expect(checkError).toBeUndefined();
+  };
+  const advanceWithoutMatch = async (upper?: string, throttled = false) => {
+    now += WATCH_INTERVAL_MS;
+    await scan(upper ?? slackWatchTsAtMs(now), throttled);
+    expect(cursorTs(id)).toBe(ROOT);
+    expect(record(id).progress.lastMatch).toBeUndefined();
+  };
+  await scan(slackWatchTsAtMs(now), true);
   expect(cursorTs(id)).toBe(ROOT);
   expect(record(id).progress.lastMatch).toBeUndefined();
+  await advanceWithoutMatch("1717426731.000000");
+  // A full probe is tried once after an empty prefix. It still hits the
+  // continuation quota, so the next attempt must resume the same bracket.
+  await advanceWithoutMatch(undefined, true);
+  await advanceWithoutMatch("1717426731.500000");
+  await advanceWithoutMatch(undefined, true);
+  await advanceWithoutMatch("1717426731.750000", true);
+  await advanceWithoutMatch("1717426731.625000");
+
   closeDb();
   poll = makeWatchPoller({ now: () => now });
   published = true;
+  await advanceWithoutMatch(undefined, true); // no partial advancement after reopen
   now += WATCH_INTERVAL_MS;
-  await poll.tick(tickSignal());
-  expect(requests.at(-1)).toMatchObject({
-    oldest: ROOT,
-    latest: "1717426731.687500",
-  });
+  await scan("1717426731.687500", false);
   expect(record(id).progress).toMatchObject({
     cursor: { ts: late },
     lastMatch: { replies: [{ ...ref(1), ts: late }], count: 1 },

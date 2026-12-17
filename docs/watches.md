@@ -88,13 +88,14 @@ scan cannot move a newer Watch's cursor backward.
 A failed shared scan splits different cursor depths on retry so a deep backlog
 does not keep a newer Watch from checking. If Slack rate-limits a continuation,
 the next scan can use a smaller fixed upper timestamp. If that prefix comes back
-empty, a later check can widen the upper bound again. Each attempt starts at the
-oldest saved cursor in the group and must prove completion before it can move
-any cursor. The next upper bound is a retry hint, not proof of coverage. Slack's
-paging cursors and partial results never survive an attempt. Slack scans run
-separately from Jira, with at most two at a time, six groups per dispatch, 60
-seconds per group and 64 pages per scan. A scan that cannot finish leaves a
-visible error and does not move the cursor.
+empty, the next check tries the full current window. If that check fails, the
+Watch resumes the narrower search where it left off at its next eligible check.
+Each attempt starts at the oldest saved cursor in the group and must prove
+completion before it can move any cursor. The fallback upper bound is a retry
+hint, not proof of coverage. Slack's paging cursors and partial results never
+survive an attempt. Slack scans run separately from Jira, with at most two at a
+time, six groups per dispatch, 60 seconds per group and 64 pages per scan. A
+scan that cannot finish leaves a visible error and does not move the cursor.
 
 A reply can still count after an empty check whose query already covered its
 timestamp, as long as it is newer than the Watch's saved cursor. Slack offers no
