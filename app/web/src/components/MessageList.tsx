@@ -955,6 +955,8 @@ interface Props extends ScheduleCardHost {
   onOpenBackgroundWork?: (taskId: string) => void;
   /** Opens a Schedule's detail from a scheduled prompt's label (AC13). */
   onOpenSchedule?: (scheduleId: string) => void;
+  /** Offers **Watch for replies** on this session's confirmed Jira comments. */
+  watchReplies?: import("../lib/watches.ts").WatchRepliesOffer | undefined;
   onOpenWorktree?: (worktreeId: string) => void;
   /** Re-run a first send whose worktree provisioning failed (live card only). */
   onRetryWorktreeProvision?: (() => void) | undefined;
@@ -1085,6 +1087,7 @@ interface MessageRowProps extends ScheduleCardHost {
   onOpenTask?: ((taskId: string) => void) | undefined;
   onOpenBackgroundWork?: ((taskId: string) => void) | undefined;
   onOpenSchedule?: ((scheduleId: string) => void) | undefined;
+  watchReplies?: import("../lib/watches.ts").WatchRepliesOffer | undefined;
   onOpenWorktree?: ((worktreeId: string) => void) | undefined;
   /** Re-run a first send whose worktree provisioning failed (live card only). */
   onRetryWorktreeProvision?: (() => void) | undefined;
@@ -1197,6 +1200,7 @@ const MessageRow = memo(function MessageRow({
   onOpenTask,
   onOpenBackgroundWork,
   onOpenSchedule,
+  watchReplies,
   onOpenWorktree,
   onRetryWorktreeProvision,
   onApplyTaskStatusSuggestion,
@@ -1304,6 +1308,7 @@ const MessageRow = memo(function MessageRow({
           agentLibrary={agentLibrary}
           projectNames={projectNames}
           onOpenSchedule={onOpenSchedule}
+          watchReplies={watchReplies}
           onChoosePullRequestTask={onChoosePullRequestTask}
           onPullRequestCardAction={onPullRequestCardAction}
           sessionBusy={sessionStreaming}
@@ -1393,6 +1398,7 @@ export function MessageList({
   onOpenTask,
   onOpenBackgroundWork,
   onOpenSchedule,
+  watchReplies,
   onOpenWorktree,
   onRetryWorktreeProvision,
   onApplyTaskStatusSuggestion,
@@ -2116,6 +2122,7 @@ export function MessageList({
                   onOpenTask={onOpenTask}
                   onOpenBackgroundWork={onOpenBackgroundWork}
                   onOpenSchedule={onOpenSchedule}
+                  watchReplies={watchReplies}
                   onOpenWorktree={onOpenWorktree}
                   onRetryWorktreeProvision={onRetryWorktreeProvision}
                   onApplyTaskStatusSuggestion={onApplyTaskStatusSuggestion}

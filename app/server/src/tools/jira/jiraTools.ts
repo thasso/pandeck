@@ -10,6 +10,7 @@ import {
   JIRA_ISSUE_BASE_FIELDS,
   clampMaxComments,
   fetchJiraComments,
+  jiraBaseUrl,
   jiraGet,
   normalizeIssueInput,
   normalizeJiraIssue,
@@ -281,6 +282,22 @@ export const jiraMutateIssueTool = defineAgentTool<JiraMutationParams>({
   },
 });
 
+/** Compare the same origin the local Jira client will send to, not the card's display spelling. */
+function localJiraOrigin(host: unknown): string | undefined {
+  if (
+    typeof host !== "string" ||
+    !/^(?:https?:\/\/)?[^\s/?#\\]+\/?$/i.test(host)
+  )
+    return;
+  try {
+    const url = new URL(jiraBaseUrl(host));
+    return url.username || url.password ? undefined : url.origin;
+  } catch {
+    // Missing or malformed site: never infer a destination for an approval.
+    return undefined;
+  }
+}
+
 /** Execute an approved Jira issue mutation: apply each item, recording per-item results. */
 registerApprovalExecutor("jiraIssue", {
   // A gateway-prepared card applies on the gateway, never here (Task-1463 P6b).
@@ -290,8 +307,13 @@ registerApprovalExecutor("jiraIssue", {
     if (card.body.kind !== "jiraIssue")
       throw new Error("Mismatched approval body for jiraIssue.");
     const config = getJiraToolConfig();
+    const approvedOrigin = localJiraOrigin(card.body.jiraHost);
+    if (!approvedOrigin || approvedOrigin !== localJiraOrigin(config.jiraHost))
+      throw new Error(
+        "This Jira approval does not match the configured site. Nothing was written; ask for the change again.",
+      );
     const { resultSummary, resultUrl } = await applyJiraMutationItems(
-      config,
+      { ...config, rejectWriteRedirects: true },
       card.body.items,
       {
         fieldMap: () => getJiraFieldMap(config),

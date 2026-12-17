@@ -42,6 +42,8 @@ export const NESTED_ERROR_OMITTED =
   "Failed; the details were too long to return.";
 
 const JIRA_KEY_RE = /^[A-Z][A-Z0-9_]*-[1-9][0-9]*$/;
+/** `JIRA_COMMENT_ID_PATTERN` (`shared/jiraMutation.ts`); this module imports only the rule kit. */
+const JIRA_COMMENT_ID_RE = /^[1-9][0-9]{0,31}$/;
 const PAGE_ID_RE = /^[0-9]{1,20}$/;
 const ATTACHMENT_ID_RE = /^att[0-9]{1,20}$/;
 const INSTANT_RE =
@@ -50,7 +52,12 @@ const INSTANT_RE =
 const URL_CHARS_RE = /^[\x21-\x7e]+$/;
 
 export type IdentifierKind =
-  "jiraKey" | "pageId" | "attachmentId" | "instant" | "sprintName";
+  | "jiraKey"
+  | "jiraCommentId"
+  | "pageId"
+  | "attachmentId"
+  | "instant"
+  | "sprintName";
 
 /** A name with no control character and no lone surrogate. */
 function isPlainName(value: string): boolean {
@@ -103,6 +110,7 @@ export const IDENTIFIER_FORMATS: Readonly<
   Record<IdentifierKind, (value: string) => boolean>
 > = {
   jiraKey: (value) => value.length <= JIRA_KEY_MAX && JIRA_KEY_RE.test(value),
+  jiraCommentId: (value) => JIRA_COMMENT_ID_RE.test(value),
   pageId: (value) => PAGE_ID_RE.test(value),
   attachmentId: (value) => ATTACHMENT_ID_RE.test(value),
   instant: isInstant,

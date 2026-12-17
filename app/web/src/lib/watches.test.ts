@@ -6,14 +6,20 @@
  *   cd app/web && pnpm exec vitest run src/lib/watches.test.ts
  */
 import { describe, expect, it } from "vitest";
+import type {
+  ApprovalCard,
+  JiraIssueMutationItemDisplay,
+} from "@assistant/shared";
 import type { WatchSummary } from "@assistant/shared/watches";
 import {
   activeWatchesForSession,
   localDateTimeValue,
   visibleWatches,
+  watchAuthorFields,
   watchControlKey,
   watchEditOf,
   watchNeedsAttention,
+  watchReplySeed,
   watchSettings,
 } from "./watches.ts";
 
@@ -157,5 +163,125 @@ describe("the edit form", () => {
       "2027-01-02T03:04",
     );
     expect(watchEditOf({ expiry: "" })).toEqual({ expiresAtMs: null });
+  });
+});
+
+/** `base` with `patch` applied; an `undefined` in it removes that field. */
+type Patch<T> = { [K in keyof T]?: T[K] | undefined };
+function patched<T extends object>(base: T, patch: Patch<T>): T {
+  const out = { ...base } as Record<string, unknown>;
+  for (const [key, value] of Object.entries(patch))
+    if (value === undefined) delete out[key];
+    else out[key] = value;
+  return out as T;
+}
+
+describe("watchReplySeed: Watch for replies only on a confirmed comment post", () => {
+  const posted: JiraIssueMutationItemDisplay = {
+    clientId: "c1",
+    issueKey: "PA-7",
+    operation: "comment",
+    commentBody: "Done.",
+    fieldChanges: [],
+    resultCommentId: "10042",
+  };
+  const card = (
+    patch: Patch<ApprovalCard> = {},
+    jiraHost: string | null = "acme.atlassian.net",
+    items: JiraIssueMutationItemDisplay[] = [posted],
+  ): ApprovalCard =>
+    patched<ApprovalCard>(
+      {
+        renderKind: "approval",
+        id: "appr_1",
+        sessionId: "s1",
+        kind: "jiraIssue",
+        title: "Comment",
+        createdAt: 0,
+        status: "executed",
+        decision: "approved",
+        body: {
+          kind: "jiraIssue",
+          ...(jiraHost === null ? {} : { jiraHost }),
+          items,
+        },
+      },
+      patch,
+    );
+
+  it("names the card's session, site, issue and comment", () => {
+    expect(watchReplySeed(card(), 0)).toEqual({
+      sessionId: "s1",
+      approvalId: "appr_1",
+      itemIndex: 0,
+      site: "acme.atlassian.net",
+      issueKey: "PA-7",
+      commentId: "10042",
+    });
+    // A partly failed card still offers its confirmed comment.
+    expect(watchReplySeed(card({ status: "failed" }), 0)).toBeDefined();
+    // Legacy persisted card labels are not part of the locator.
+    expect(
+      watchReplySeed(card({}, undefined, [{ ...posted, clientId: "" }]), 0),
+    ).toBeDefined();
+    expect(watchReplySeed(card(), 1)).toBeUndefined();
+  });
+
+  it.each<[string, ApprovalCard]>([
+    ["a pending card", card({ status: "pending", decision: undefined })],
+    ["a rejected card", card({ status: "rejected", decision: "rejected" })],
+    ["a card without a site", card({}, null)],
+    ["a card on a plain-HTTP site", card({}, "http://acme.atlassian.net")],
+    [
+      "a failed comment",
+      card({}, undefined, [{ ...posted, error: "Refused" }]),
+    ],
+    [
+      "a comment without Jira's ID",
+      card({}, undefined, [patched(posted, { resultCommentId: undefined })]),
+    ],
+    [
+      "a malformed ID",
+      card({}, undefined, [{ ...posted, resultCommentId: "10042x" }]),
+    ],
+    ["an edit", card({}, undefined, [{ ...posted, operation: "edit" }])],
+  ])("offers nothing for %s", (_name, data) => {
+    expect(watchReplySeed(data, 0)).toBeUndefined();
+  });
+});
+
+describe("watchAuthorFields: only a chosen person or a typed ID narrows the Watch", () => {
+  it("matches anyone only when nothing was typed", () => {
+    expect(watchAuthorFields({ kind: "any", query: "  " })).toEqual({});
+    expect(watchAuthorFields({ kind: "any", query: "Ada" })).toEqual({
+      error: expect.stringMatching(/Choose a person from the results/),
+    });
+  });
+
+  it("keeps a chosen person's exact account ID and the site it was found on", () => {
+    const person = {
+      kind: "person" as const,
+      accountId: "qa-1",
+      displayName: "QA",
+      site: "acme.atlassian.net",
+    };
+    expect(watchAuthorFields(person)).toEqual({
+      authorAccountId: "qa-1",
+      site: "acme.atlassian.net",
+    });
+    expect(watchAuthorFields(person, "acme.atlassian.net")).toEqual({
+      authorAccountId: "qa-1",
+      site: "acme.atlassian.net",
+    });
+    expect(watchAuthorFields(person, "other.atlassian.net")).toEqual({
+      error: expect.stringMatching(/found on acme.atlassian.net/),
+    });
+  });
+
+  it("sends a typed account ID trimmed, and none when blank", () => {
+    expect(watchAuthorFields({ kind: "id", accountId: " qa-2 " })).toEqual({
+      authorAccountId: "qa-2",
+    });
+    expect(watchAuthorFields({ kind: "id", accountId: "" })).toEqual({});
   });
 });

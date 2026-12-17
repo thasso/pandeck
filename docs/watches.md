@@ -5,8 +5,9 @@ session when it finds a match. Open a session's inspector and choose **Watches â
 Add Watch**. The inspector shows the last check, newest batch of matches, errors
 and delivery status. It also lets you pause, resume or remove a Watch. All
 Watches across sessions are on the Watches page; see
-[Managing Watches](#managing-watches). There is no agent tool or new-session
-target in this version.
+[Managing Watches](#managing-watches). Agents can
+[propose Watches](#agent-tools) for existing sessions. Watches never create
+sessions.
 
 ## Which comments match
 
@@ -14,10 +15,12 @@ target in this version.
   when you ask to create the Watch don't count. This assumes the server and Jira
   clocks agree.
 - To include replies that arrived between posting and setting up the Watch,
-  enter the ID of the comment you posted. Jira must return that comment on the
+  enter the ID of the comment you posted, or use the posted comment's
+  [Watch for replies](#watch-for-replies). Jira must return that comment on the
   selected issue. The Watch starts strictly after its creation time and numeric
   ID, even if other replies are already present.
-- An optional author account ID must match exactly. A Watch never matches the
+- An optional author, [chosen by name](#choosing-an-author) or entered as an
+  account ID, must match that account ID exactly. A Watch never matches the
   connected Jira account's own comments or comments whose author Jira doesn't
   identify. This prevents a comment posted by Pandeck's Jira integration from
   waking the Watch that prompted it. Jira writes through unrelated identities
@@ -30,6 +33,52 @@ target in this version.
   scan's matches into a single turn; the count covers the batch, and links and
   excerpts cover the newest three. While a batch waits for delivery, the Watch
   keeps its place and looks for further comments after the batch settles.
+
+## Watch for replies
+
+When an approved Jira card has posted a comment, that comment's row offers
+**Watch for replies**. The row offers it only when Jira's answer to the post
+named the new comment's ID ([Jira](jira-tempo.md#ticket-content-and-creation))
+and the chat shows the card's own session with its composer: a session's main
+chat or right-panel chat, not a preview or the Personal Assistant. A post
+without that ID stays done and shows no button.
+
+The button opens the create form with the source fixed: the issue, its site and
+"starts after the comment you posted". Replies posted since then count. The user
+sets the name, author, prompt, run setting and expiry. Nothing exists until
+**Start Watch**, and only the open session can create it, as for manual
+creation.
+
+The create names the card and the row's position in its original item order, not
+the caller's item label or a Jira answer or link. The server reads that card
+again and requires that it belongs to the session, was approved and ran, and
+that the named row is a confirmed comment on the same issue with the same ID.
+The form's site, the card's site and the connected Jira site must agree, and the
+anchor comment's author must be the connected Jira account, so a reconnect to
+another site or account can't adopt the post. A refusal shows on the form. It
+never falls back to starting now, another issue or site, or another session.
+Whether the session already watches that comment isn't checked.
+
+## Choosing an author
+
+The author field searches Jira people by name through the enabled Jira
+integration, local or gateway, with no fallback between them
+(`GET /api/jira/users`, `watches/jiraUserSearch.ts`). Each search is one read of
+up to ten people. At most four searches run at once, with a 15-second deadline
+per search including connection setup, any gateway queue and the read. Jira HTTP
+requests are not retried. The gateway client may retry a busy refusal that did
+not reach Jira. The server checks the enabled connection before each dispatch
+and before returning the answer; it drops answers after a settings change. It
+returns only the site searched and each person's account ID, display name and
+active flag. Nothing is stored and no model is involved. A newer query, a
+cleared one or a closed form cancels the older search.
+
+Choosing a person keeps that exact account ID; names are never matched during
+checks. Search text that wasn't chosen from is refused rather than matching
+anyone. A person found on a site other than the posted comment's isn't offered,
+and a create naming a found person carries its site, so the server refuses it
+after a site change. Where Jira doesn't allow people search, or an older gateway
+refuses it, **Enter an account ID instead** takes the exact ID.
 
 ## Checks and authority
 
@@ -175,7 +224,52 @@ inspector rows link each name to that detail.
 Pause, resume, edit and remove work from any connection for a Watch whose
 session the user can see, archived sessions included, without opening the
 session and without a Jira call, so they also work while the Jira integration is
-off. Creation still requires the session to be open, as above.
+off. Manual creation and Watch for replies still require the session to be open,
+as above.
+
+## Agent tools
+
+`watch_read` and `watch_manage` are discoverable in developer, assistant and
+Personal Assistant sessions. Only the current singleton Personal Assistant can
+use them. Plan mode can read but cannot propose writes. A list defaults to the
+calling session and shows up to 20 summaries by default (50 at most). It can
+name another visible target. A read by Watch ID shows its full settings, version
+and bounded match history, without integration identity, credentials or
+diagnostic text. Agent detail, list filters and new Watch cards show active and
+paused Watches as expired at the deadline, even before the next maintenance
+sweep. A Watch already completed stays completed. Reads don't record expiry or
+rewrite the delivery history; the sweep records expiry and drops unadmitted
+delivery. Hidden and deleted targets do not appear in these tools. The Personal
+Assistant itself cannot be a Watch target; it must name an eligible existing
+session when creating one. An ordinary session cannot read or manage
+enterprise-only Watches. Enterprise-derived creates, edits and resumes can
+target only sessions that require enterprise routing.
+
+`watch_manage` proposes one create, edit, pause, resume or removal per call. A
+create without a target uses the calling session. An operation on an existing
+Watch names the ID and version from `watch_read`. The card shows the target,
+source, settings and consequences; it is not editable. The result names the
+Watch and ID once the operation runs. Rejecting writes nothing. A granted
+operation still appears as a card and executes on the session's idle edge, not
+in the proposing turn.
+
+A separate Watch grant covers only the named operation on Watches that prompt
+the session using the grant. **Approve for session** and the approval-grants
+inspector use the usual scope and revocation controls. Removal grants must be
+approved on a card; they are not offered in the inspector's grant picker. A
+Watch targeting another session always needs its own approval. Schedule and
+integration grants never authorize Watch operations. A revoked Watch grant
+cannot authorize a write that has not happened, even during Jira revalidation.
+
+The executor rechecks the caller, reviewed target and Watch before writing. A
+changed Watch definition, pause/resume state or reviewed target makes the card
+stale. Edits still observe the version check and the pending and ended locks.
+Creates resolve the Jira site, connection identity, issue and selected comment
+before proposing, then confirm that same binding before saving. Without an
+anchor they start at execution, not when proposed. Resume rechecks the Watch's
+Jira connection before enabling it. An edit, pause or removal needs no Jira call
+and never changes the source or its authority. None of these operations writes
+to Jira.
 
 Watches travel as the `watches` [state topic](state-sync.md), held by every
 connection. Its items are summaries: no prompt, author filter or starting point.

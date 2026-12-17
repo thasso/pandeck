@@ -3735,19 +3735,21 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   applied." A refusal in prepare adds " Nothing was written to Jira."; when
   every item fails, the answer is the core's summary of them (2,000 characters).
   The result is `{summary, url?, warnings?, items}`, each item
-  `{operation, issueKey, ok, url?, createdKey?, warning?, error?}`. Texts are
-  vetted, with any secret piece shown as `[redacted]`, capped (summary 4,000, 20
-  warnings of 300, item error 800, warning 500) and kept well-formed. A key must
-  match `^[A-Z][A-Z0-9_]*-[1-9][0-9]*$` (64 characters) or is `null`. A link
-  must be backed by a valid key, lie under `https://<site>/`, be at most 300
-  printable ASCII characters without `"` or `\`, and neither it nor any of up to
-  three successive percent-decodings may hold the secret; otherwise it is
-  omitted, so a sprint item, which has no key, shows no link. The serialized
-  result stays under 55,000 characters, shrinking warnings, then item texts,
-  then the summary, then links, never a row's outcome. An interrupt does not
-  stop the call: Claude Code's Esc sends `notifications/cancelled` on a separate
-  POST, which the stateless endpoint answers 202 without reaching the call, and
-  keeps the call's own request open until its 60 s limit. An interrupted write
+  `{operation, issueKey, ok, url?, createdKey?, commentId?, warning?, error?}`;
+  `commentId` is a successful comment's numeric Jira ID, vetted like a key, and
+  is never dropped by shrinking. Texts are vetted, with any secret piece shown
+  as `[redacted]`, capped (summary 4,000, 20 warnings of 300, item error 800,
+  warning 500) and kept well-formed. A key must match
+  `^[A-Z][A-Z0-9_]*-[1-9][0-9]*$` (64 characters) or is `null`. A link must be
+  backed by a valid key, lie under `https://<site>/`, be at most 300 printable
+  ASCII characters without `"` or `\`, and neither it nor any of up to three
+  successive percent-decodings may hold the secret; otherwise it is omitted, so
+  a sprint item, which has no key, shows no link. The serialized result stays
+  under 55,000 characters, shrinking warnings, then item texts, then the
+  summary, then links, never a row's outcome. An interrupt does not stop the
+  call: Claude Code's Esc sends `notifications/cancelled` on a separate POST,
+  which the stateless endpoint answers 202 without reaching the call, and keeps
+  the call's own request open until its 60 s limit. An interrupted write
   therefore keeps running until it completes or reaches its 45 s deadline: Esc
   never reaches the call's `ctx.signal`, because the stateless handler cannot
   connect that separate `notifications/cancelled` POST to the call. So after a
@@ -5443,8 +5445,12 @@ Accepted residuals:
   exact-comment route takes a numeric comment ID and no other query keys. These
   calls reject redirects and cap the response before JSON parsing. The page
   answer carries pagination and comment IDs, creation times and author account
-  IDs only; the exact read also carries the body for transient context. An older
-  edge refuses these routes without a local fallback.
+  IDs only; the exact read also carries the body for transient context. The
+  Watch author picker's `user.search` is GET `/rest/api/3/user/search` with
+  exactly `query` (1 to 100 characters, not blank) and `maxResults=10`, under
+  the same strict read options. Its answer is at most ten people, each only
+  `{accountId, displayName, active}`. An older edge refuses these routes without
+  a local fallback.
 
   Eight slots per client are held through answer settlement, including a failed
   answer. A paused peer is disconnected at the answer drain bound. A ninth call

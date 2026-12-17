@@ -3,6 +3,7 @@ import type { JiraCommentRef } from "@assistant/shared/watches";
 import { AtlassianHttpError } from "../atlassian/atlassianFetch.ts";
 import { sessionStore } from "../db/sessionStore.ts";
 import {
+  effectiveWatchState,
   hasPending,
   WATCH_INTERVAL_MS,
   watchExpired,
@@ -261,8 +262,8 @@ function maintain(now: number): Set<string> {
     if (targetState(row.sessionId) === "missing") {
       watchStore.remove(row.id, row.sessionId);
     } else if (
-      (row.state === "active" || row.state === "paused") &&
-      watchExpired(row, now)
+      row.state !== "expired" &&
+      effectiveWatchState(row, now) === "expired"
     ) {
       const progress =
         row.progress.delivery?.state !== "pending"

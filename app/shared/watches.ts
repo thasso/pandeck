@@ -24,6 +24,51 @@ export function jiraCommentHref(ref: JiraCommentRef): string | undefined {
   return `${issue}?focusedCommentId=${ref.commentId}`;
 }
 
+/** Which item of which approval card posted the comment a Watch starts after. */
+export interface WatchPostedComment {
+  approvalId: string;
+  /** Zero-based index in the approval card's original item order. */
+  itemIndex: number;
+}
+
+/**
+ * A configured Jira host as a Watch names its site: the bare HTTPS host,
+ * with a port when it has one. Undefined for anything else.
+ */
+export function jiraSiteOf(host: string | undefined): string | undefined {
+  if (!host) return;
+  let url: URL;
+  try {
+    url = new URL(host.includes("://") ? host : `https://${host}`);
+  } catch {
+    return;
+  }
+  if (
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    url.pathname !== "/" ||
+    url.search ||
+    url.hash ||
+    !/^[a-z0-9][a-z0-9.-]*(:[0-9]{1,5})?$/.test(url.host)
+  )
+    return;
+  return url.host;
+}
+
+/** One person a Watch author search found: never an email or avatar. */
+export interface JiraUserOption {
+  accountId: string;
+  displayName: string;
+  active: boolean;
+}
+
+/** `GET /api/jira/users`: whom Jira found, on which site. */
+export interface JiraUserSearchResponse {
+  site: string;
+  users: JiraUserOption[];
+}
+
 /** The issue's Jira page, only for a plain host and an ordinary issue key. */
 export function jiraIssueHref(
   site: string,
@@ -115,6 +160,18 @@ export type WatchCommand =
       frequency: WatchSummary["frequency"];
       expiresAtMs?: number;
       prompt: string;
+      /**
+       * The Jira site the form's issue, author and starting point were chosen
+       * on; the server refuses the create when Jira is now another site.
+       */
+      site?: string;
+      /**
+       * Start after a comment this session's Jira approval card confirmed
+       * posting (`docs/watches.md`). The server reads the card itself and
+       * binds its session, site, issue and comment; the issue key and
+       * `afterCommentId` above must name the same.
+       */
+      postedComment?: WatchPostedComment;
     }
   | { kind: "update"; id: string; version: number; edit: WatchEdit }
   | { kind: "setPaused"; id: string; paused: boolean }

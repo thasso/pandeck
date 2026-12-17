@@ -1,0 +1,150 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, expect, it, vi } from "vitest";
+import type {
+  ApprovalCard as Approval,
+  WatchChangeApprovalBody,
+} from "@assistant/shared";
+import { formatWatchTime } from "../lib/watches.ts";
+import { ApprovalCard } from "./ApprovalCard.tsx";
+
+(
+  globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
+const expiresAtMs = Date.parse("2027-03-07T12:00:00Z");
+const settings: WatchChangeApprovalBody["settings"] = {
+  name: "QA replies",
+  state: "active",
+  pendingMatch: true,
+  expiresAtMs,
+  frequency: "continuous",
+  prompt: "Assess [this reply](https://example.invalid/).",
+  source: {
+    kind: "jiraComment",
+    site: "watch-test.atlassian.net",
+    issueKey: "TEST-42",
+    issueId: "42",
+    authorAccountId: "qa-account",
+    start: { kind: "afterComment", commentId: "101" },
+  },
+};
+const body: WatchChangeApprovalBody = {
+  kind: "watchChange",
+  operation: "update",
+  grantEligible: true,
+  target: { sessionId: "session-1", title: "Test discussion", archived: false },
+  watchId: "watch-1",
+  settings,
+  before: { ...settings, frequency: "once", prompt: "Original prompt" },
+};
+let root: Root;
+let host: HTMLDivElement;
+const onResolve = vi.fn();
+function render(
+  over: Partial<WatchChangeApprovalBody> = {},
+  card: Partial<Approval> = {},
+) {
+  const approval: Approval = {
+    id: "approval-1",
+    renderKind: "approval",
+    kind: "watchChange",
+    sessionId: "session-1",
+    createdAt: 0,
+    title: "Edit a Watch",
+    status: "pending",
+    body: { ...body, ...over },
+    ...card,
+  };
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+  act(() =>
+    root.render(<ApprovalCard approval={approval} onResolve={onResolve} />),
+  );
+}
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  onResolve.mockReset();
+});
+
+function button(label: string) {
+  return [...host.querySelectorAll("button")].find(
+    (item) => item.textContent?.trim() === label,
+  );
+}
+
+it("shows the reviewed target, source, filter, start, run, expiry and literal prompts", () => {
+  render();
+  for (const shown of [
+    "watch-1",
+    "Test discussion",
+    "session-1",
+    "watch-test.atlassian.net / TEST-42",
+    "qa-account",
+    "After comment 101",
+    "On the first match",
+    "On new matches",
+    formatWatchTime(expiresAtMs),
+    "Original prompt",
+    settings.prompt,
+  ])
+    expect(host.textContent).toContain(shown);
+  expect(host.querySelector('a[href="https://example.invalid/"]')).toBeNull();
+  expect(host.querySelector("textarea")).toBeNull();
+  act(() => button("Approve for session")!.click());
+  expect(onResolve).toHaveBeenCalledWith(
+    "approval-1",
+    "approved",
+    undefined,
+    true,
+    false,
+  );
+});
+
+it("explains removed work and does not offer a standing grant for a different target", () => {
+  render(
+    {
+      operation: "delete",
+      grantEligible: false,
+      target: {
+        sessionId: "other-session",
+        title: "Other discussion",
+        archived: true,
+      },
+    },
+    { title: "Remove a Watch" },
+  );
+  expect(host.textContent).toContain("Other discussion (archived)");
+  expect(host.textContent).toContain("drops its history and any pending match");
+  expect(host.textContent).toContain(
+    "does not stop a turn already added to chat",
+  );
+  expect(button("Approve for session")).toBeUndefined();
+  act(() => button("Approve")!.click());
+  expect(onResolve).toHaveBeenCalledWith(
+    "approval-1",
+    "approved",
+    undefined,
+    false,
+    false,
+  );
+});
+
+it("shows the resume catch-up and applied Watch ID", () => {
+  render(
+    { operation: "resume", before: { ...settings, state: "paused" } },
+    {
+      status: "executed",
+      title: "Resume a Watch",
+      resultSummary: "Resumed QA replies (watch-1).",
+    },
+  );
+  expect(host.textContent).toContain(
+    "including comments posted during the pause",
+  );
+  expect(host.textContent).toContain("Resumed QA replies (watch-1).");
+  expect(button("Approve")).toBeUndefined();
+});

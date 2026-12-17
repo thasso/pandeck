@@ -248,6 +248,7 @@ import {
 // Registers the scheduleChange executor at startup, so a card raised before a
 // restart can still be decided; `schedule_manage` loads it late (hub cycle).
 import "./schedules/scheduleChangeExecutor.ts";
+import "./watches/watchChangeApproval.ts";
 import { findSlashCommand, slashCommands } from "./slashCommands.ts";
 import { retitleSession } from "./sessionRetitle.ts";
 import { cancelSessionRetitle } from "./sessionRetitlePending.ts";

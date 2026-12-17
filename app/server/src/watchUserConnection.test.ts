@@ -418,9 +418,28 @@ it("rejects malformed or oversized Watch input in the socket decoder", () => {
       command: { kind: "update", id, version: 2, edit: { expiresAtMs: null } },
     }),
   ).toMatchObject({ ok: true });
+  const posted = {
+    ...command,
+    site: "example.atlassian.net",
+    postedComment: { approvalId: "appr_1", itemIndex: 0 },
+  };
+  expect(validateClientMessage({ ...msg, command: posted })).toMatchObject({
+    ok: true,
+  });
   for (const bad of [
     null,
     { kind: "create", name: "without prompt" },
+    { ...posted, site: 42 },
+    { ...posted, site: "x".repeat(261) },
+    { ...posted, postedComment: "appr_1" },
+    { ...posted, postedComment: { approvalId: "", itemIndex: 0 } },
+    { ...posted, postedComment: { approvalId: "appr_1", itemId: "item-1" } },
+    { ...posted, postedComment: { approvalId: "appr_1" } },
+    { ...posted, postedComment: { approvalId: "a".repeat(201), itemIndex: 9 } },
+    ...[-1, 0.1, 10, "0", Number.MAX_SAFE_INTEGER].map((itemIndex) => ({
+      ...posted,
+      postedComment: { approvalId: "appr_1", itemIndex },
+    })),
     { ...command, sessionId: undefined },
     { ...command, prompt: "x".repeat(8001) },
     { kind: "setPaused", id: "bad", paused: "yes" },

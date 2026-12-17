@@ -1,7 +1,12 @@
+import { jiraSiteOf } from "@assistant/shared/watches";
 import { AtlassianHttpError } from "../atlassian/atlassianFetch.ts";
 import { credentialForms, credentialMatcher } from "../credentialEcho.ts";
 import { jiraGet, type JiraConfig } from "../jiraClient.ts";
-import { cachedJiraReadConfig, getJiraReadConfig } from "../jiraSettings.ts";
+import {
+  cachedJiraReadConfig,
+  getPinnedJiraReadConfig,
+  type JiraReadConfig,
+} from "../jiraSettings.ts";
 import type { WatchCursor, WatchRecord } from "../db/watchStore.ts";
 
 const JIRA_WATCH_PAGE_SIZE = 50;
@@ -101,23 +106,18 @@ export interface WatchJira {
 }
 
 function normalizedSite(config: JiraConfig): string {
-  const host = config.jiraHost;
-  const url = new URL(host.includes("://") ? host : `https://${host}`);
-  if (
-    url.protocol !== "https:" ||
-    url.username ||
-    url.password ||
-    url.pathname !== "/" ||
-    url.search ||
-    url.hash ||
-    !/^[a-z0-9][a-z0-9.-]*(:[0-9]{1,5})?$/.test(url.host)
-  )
+  const site = jiraSiteOf(config.jiraHost);
+  if (!site)
     throw new WatchJiraError("Watches need a configured HTTPS Jira site.");
-  return url.host;
+  return site;
 }
 
-function sameConfig(a: JiraConfig, b: JiraConfig): boolean {
-  if (normalizedSite(a) !== normalizedSite(b)) return false;
+function sameConfig(a: JiraReadConfig, b: JiraReadConfig): boolean {
+  if (
+    a.readGeneration !== b.readGeneration ||
+    jiraSiteOf(a.jiraHost) !== jiraSiteOf(b.jiraHost)
+  )
+    return false;
   if ("gateway" in a) return "gateway" in b;
   if ("atlassianToken" in a)
     return (
@@ -130,6 +130,17 @@ function sameConfig(a: JiraConfig, b: JiraConfig): boolean {
     a.bearerToken === b.bearerToken &&
     a.cloudId === b.cloudId
   );
+}
+
+/** Pin the enabled Jira read config; once a change is seen, this read cannot resume. */
+export function jiraReadFence(config: JiraReadConfig): () => boolean {
+  let changed = false;
+  return () => {
+    if (changed) return false;
+    const current = cachedJiraReadConfig();
+    changed = current === null || !sameConfig(config, current);
+    return !changed;
+  };
 }
 
 export function sameWatchAuthority(row: WatchRecord, jira: WatchJira): boolean {
@@ -172,19 +183,15 @@ function excerptOf(body: unknown): string {
 export async function connectWatchJira(
   signal?: AbortSignal,
 ): Promise<WatchJira> {
-  const config = await getJiraReadConfig();
+  const config = await getPinnedJiraReadConfig();
   if (!config)
     throw new WatchJiraError(
       "Enable and connect Jira in Settings to use this Watch.",
     );
   const site = normalizedSite(config);
-  let changed = false;
-  const isCurrent = () => {
-    if (changed) return false;
-    const current = cachedJiraReadConfig();
-    changed = current === null || !sameConfig(config, current);
-    return !changed;
-  };
+  const settingsCurrent = jiraReadFence(config);
+  let accountChanged = false;
+  const isCurrent = () => !accountChanged && settingsCurrent();
   const checkConnection = () => assertWatchJiraCurrent(isCurrent);
   const read = (path: string, query?: Record<string, string | number>) => {
     checkConnection();
@@ -227,7 +234,8 @@ export async function connectWatchJira(
     authority: { mode: "gateway" in config ? "gateway" : "local", accountId },
     isCurrent,
     async assertCurrent() {
-      if ("gateway" in config && (await myself()) !== accountId) changed = true;
+      if ("gateway" in config && (await myself()) !== accountId)
+        accountChanged = true;
       checkConnection();
     },
     async issue(key) {

@@ -157,6 +157,7 @@ export const JIRA_ITEM_RULES = {
   sprint: opt(closed<JiraSprintUpdateDisplay>(JIRA_SPRINT_RULES)),
   resultIssueKey: result,
   resultIssueUrl: result,
+  resultCommentId: result,
   warning: result,
   error: result,
 } satisfies RuleTable<JiraIssueMutationItemDisplay>;

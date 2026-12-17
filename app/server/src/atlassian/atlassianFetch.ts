@@ -52,6 +52,7 @@ export interface AtlassianCallOptions {
   retry?: boolean;
   /** Strict JSON read: bound the upstream body before parsing, and reject redirects. */
   maxResponseBytes?: number;
+  rejectRedirects?: boolean;
 }
 
 /**
@@ -172,7 +173,9 @@ export async function atlassianFetch<T>(
   const maxBytes = options.maxResponseBytes;
   const res = await fetchWithRetry(
     url,
-    maxBytes === undefined ? init : { ...init, redirect: "error" },
+    maxBytes !== undefined || options.rejectRedirects
+      ? { ...init, redirect: "error" }
+      : init,
     {
       ...(options.retry ? {} : { attempts: 1 }),
       ...(signal ? { signal } : {}),

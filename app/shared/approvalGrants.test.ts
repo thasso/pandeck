@@ -6,7 +6,10 @@ import {
   GRANTABLE_OPERATIONS,
   requestableUpFront,
 } from "./approvalGrants.ts";
-import type { ScheduleChangeApprovalItem } from "./protocol.ts";
+import type {
+  ScheduleChangeApprovalItem,
+  WatchChangeApprovalBody,
+} from "./protocol.ts";
 
 test("a grant key is the operation, never the target", () => {
   expect(
@@ -20,6 +23,44 @@ test("a grant key is the operation, never the target", () => {
   expect(approvalGrantKeys({ kind: "gmailArchive", items: [] })).toEqual([
     "gmailArchive",
   ]);
+});
+
+test("Watch grants cover one self-target operation, never a different target", () => {
+  const body: WatchChangeApprovalBody = {
+    kind: "watchChange",
+    operation: "create",
+    grantEligible: true,
+    target: { sessionId: "s1", title: "Follow up", archived: false },
+    settings: {
+      name: "QA replies",
+      frequency: "once",
+      state: "active",
+      pendingMatch: false,
+      prompt: "Assess the reply.",
+      source: {
+        kind: "jiraComment",
+        site: "watch-test.atlassian.net",
+        issueKey: "TEST-42",
+        issueId: "42",
+        start: { kind: "now" },
+      },
+    },
+  };
+  for (const operation of [
+    "create",
+    "update",
+    "pause",
+    "resume",
+    "delete",
+  ] as const) {
+    const key = `watch:${operation}`;
+    expect(approvalGrantKeys({ ...body, operation })).toEqual([key]);
+    expect(
+      approvalGrantKeys({ ...body, operation, grantEligible: false }),
+    ).toEqual([]);
+    expect(requestableUpFront(key)?.key).toBe(key);
+    expect(grantableAheadOfTime(key)).toBe(operation !== "delete");
+  }
 });
 
 test("resolving and reopening review threads reuse the comment grant", () => {

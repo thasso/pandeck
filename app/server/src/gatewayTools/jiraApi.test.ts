@@ -293,3 +293,61 @@ it("allows the existing Jira routes and repeated account ids", async () => {
     }
   expect(fetch).toHaveBeenCalledTimes(16);
 });
+
+it("admits a bounded people search and passes only id, name and active", async () => {
+  const fetch = vi.fn(async (url: URL) => {
+    expect(url.pathname).toBe("/rest/api/3/user/search");
+    expect([...url.searchParams.keys()].sort()).toEqual([
+      "maxResults",
+      "query",
+    ]);
+    return Response.json([
+      {
+        accountId: "qa-1",
+        displayName: "QA Person",
+        active: true,
+        emailAddress: "private@example.test",
+        avatarUrls: { "48x48": "https://x.test/a.png" },
+        self: "https://a.atlassian.net/rest/api/3/user?accountId=qa-1",
+      },
+      ...Array.from({ length: 12 }, (_, index) => ({
+        accountId: `extra-${index}`,
+        displayName: `Extra ${index}`,
+        active: false,
+      })),
+    ]);
+  });
+  vi.stubGlobal("fetch", fetch);
+  const api = createJiraApi(() => {});
+  const search: JiraApiRequest = {
+    ...request,
+    path: "/rest/api/3/user/search",
+    query: { query: "QA", maxResults: "10" },
+  };
+  const c = caller(request.site, false, syntheticEchoSecret("search"));
+  for (const bad of [
+    { ...search, method: "POST" as const },
+    { ...search, body: {} },
+    { ...search, query: { query: "QA" } },
+    { ...search, query: { query: "QA", maxResults: "50" } },
+    { ...search, query: { query: " ", maxResults: "10" } },
+    { ...search, query: { query: "q".repeat(101), maxResults: "10" } },
+    { ...search, query: { query: ["a", "b"], maxResults: "10" } },
+    { ...search, query: { query: "QA", maxResults: "10", accountId: "x" } },
+  ])
+    expect(await api(bad, c)).toEqual({ ok: false, code: "jira_not_allowed" });
+  expect(c.credential).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+  const answer = await api(search, c);
+  expect(answer.ok).toBe(true);
+  if (!answer.ok) return;
+  const users = JSON.parse(answer.body) as unknown[];
+  expect(users).toHaveLength(10);
+  expect(users[0]).toEqual({
+    accountId: "qa-1",
+    displayName: "QA Person",
+    active: true,
+  });
+  expect(answer.body).not.toContain("private@example.test");
+  expect(answer.body).not.toContain("avatar");
+});

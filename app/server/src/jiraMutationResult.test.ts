@@ -674,6 +674,61 @@ describe("the builders send only what the checkers accept (fix-m1-1)", () => {
   });
 });
 
+describe("a posted comment's ID (Watch for replies)", () => {
+  const comment = (overrides: Partial<JiraIssueMutationItemDisplay> = {}) =>
+    item({ operation: "comment", commentBody: "Hello", ...overrides });
+
+  test("a successful comment carries Jira's ID, checked and merged back", () => {
+    const sent = comment();
+    const record = wire(build(comment({ resultCommentId: "10042" }), sent));
+    expect(record.resultCommentId).toBe("10042");
+    expect(checkJiraResult(record, sent, SITE)).toBe(true);
+    const card = wire(sent);
+    mergeJiraResult(card, record, false);
+    expect(card.resultCommentId).toBe("10042");
+  });
+
+  test.each([
+    ["a malformed ID", comment({ resultCommentId: "10042abc" })],
+    ["an ID holding the secret", comment({ resultCommentId: `1${SENTINEL}` })],
+    ["a failed comment", comment({ resultCommentId: "10042", error: "No" })],
+    ["an edit item", item({ resultCommentId: "10042" })],
+  ])("%s sends no ID", (_name, applied) => {
+    expect(build(applied).resultCommentId).toBeUndefined();
+  });
+
+  test.each<[string, JiraResultRecord, JiraIssueMutationItemDisplay]>([
+    [
+      "an ID on an edit item",
+      { effects: "possible", resultCommentId: "10042" },
+      item(),
+    ],
+    [
+      "an ID beside an error",
+      { effects: "possible", error: "No", resultCommentId: "10042" },
+      comment(),
+    ],
+    [
+      "a malformed ID",
+      { effects: "possible", resultCommentId: "0042" },
+      comment(),
+    ],
+    [
+      "a non-string ID",
+      { effects: "possible", resultCommentId: 10042 as unknown as string },
+      comment(),
+    ],
+  ])("the check refuses %s", (_name, record, sent) => {
+    expect(checkJiraResult(record, sent, SITE)).toBe(false);
+  });
+
+  test("a re-run's record without an ID deletes the previous one", () => {
+    const card = comment({ resultCommentId: "10042" });
+    mergeJiraResult(card, { effects: "possible" }, false);
+    expect(card.resultCommentId).toBeUndefined();
+  });
+});
+
 describe("checkJiraResult refuses what the edge must never send", () => {
   const sent = item({ linkChanges: [link()], rankSteps: [step(), step()] });
   const valid: JiraResultRecord = {

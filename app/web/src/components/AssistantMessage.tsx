@@ -170,6 +170,8 @@ interface Props extends ScheduleCardHost {
     readonly import("@assistant/shared").AccountModelOption[] | undefined;
   /** Open a Schedule an approval card wrote. */
   onOpenSchedule?: ((id: string) => void) | undefined;
+  /** The chat that can start a Watch for replies after a posted comment. */
+  watchReplies?: import("../lib/watches.ts").WatchRepliesOffer | undefined;
   /** Answer a `choosing-task` pull-request card's Task-disambiguation prompt. */
   onChoosePullRequestTask?:
     ((cardId: string, taskId: string | null) => void) | undefined;
@@ -498,6 +500,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   agentLibrary,
   projectNames,
   onOpenSchedule,
+  watchReplies,
   onChoosePullRequestTask,
   onPullRequestCardAction,
   sessionBusy,
@@ -700,6 +703,7 @@ export const AssistantMessage = memo(function AssistantMessage({
             agentLibrary={agentLibrary}
             projectNames={projectNames}
             onOpenSchedule={onOpenSchedule}
+            watchReplies={watchReplies}
           />
         </Suspense>
       );

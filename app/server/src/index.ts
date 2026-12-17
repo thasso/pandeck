@@ -235,6 +235,7 @@ import {
   stopScheduleClock,
 } from "./schedules/scheduleClock.ts";
 import { recoverScheduledPromptsOnBoot } from "./schedules/scheduledPrompts.ts";
+import { handleJiraUserSearchApi } from "./watches/jiraUserSearch.ts";
 import { recoverWatchDeliveries } from "./watches/watchDelivery.ts";
 import { startWatchPolling } from "./watches/watchPolling.ts";
 import { startScheduledSession } from "./schedules/scheduledSessions.ts";
@@ -823,6 +824,11 @@ async function handleRequest(
 
   if (requestUrl.pathname.startsWith("/api/apns/")) {
     await handleApnsApi(req, res, requestUrl, corsJsonHeaders);
+    return;
+  }
+
+  if (requestUrl.pathname === "/api/jira/users") {
+    await handleJiraUserSearchApi(req, res, requestUrl, corsJsonHeaders);
     return;
   }
 

@@ -7,12 +7,19 @@
  * @intent Framework-free, so the three surfaces say the same thing and the
  *   rules are tested without a DOM.
  */
+import type { ApprovalCard } from "@assistant/shared";
 import {
+  confirmedJiraComment,
+  isJiraMutationItemIndex,
+} from "@assistant/shared/jiraMutation";
+import {
+  jiraSiteOf,
   watchEnded,
   type WatchCommand,
   type WatchDelivery,
   type WatchDetail,
   type WatchEdit,
+  type WatchPostedComment,
   type WatchSummary,
 } from "@assistant/shared/watches";
 
@@ -147,4 +154,87 @@ export function watchEditOf(patch: WatchPatch): WatchEdit {
   if (patch.expiry !== undefined)
     edit.expiresAtMs = patch.expiry ? new Date(patch.expiry).getTime() : null;
   return edit;
+}
+
+/**
+ * A Watch for replies after one comment a session's Jira card confirmed
+ * posting: where the shortcut's create form starts. The server reads the
+ * card again and refuses a create that names anything else.
+ */
+export interface WatchReplySeed extends WatchPostedComment {
+  sessionId: string;
+  site: string;
+  issueKey: string;
+  commentId: string;
+}
+
+/**
+ * The seed a card item offers, only for an approved card's comment that Jira
+ * confirmed with its own ID, on a plain HTTPS site.
+ */
+export function watchReplySeed(
+  card: ApprovalCard,
+  itemIndex: number,
+): WatchReplySeed | undefined {
+  if (
+    !isJiraMutationItemIndex(itemIndex) ||
+    card.body.kind !== "jiraIssue" ||
+    card.decision !== "approved" ||
+    (card.status !== "executed" && card.status !== "failed")
+  )
+    return undefined;
+  const item = card.body.items[itemIndex];
+  const posted = item && confirmedJiraComment(item);
+  const site = jiraSiteOf(card.body.jiraHost);
+  if (!posted || !site) return undefined;
+  return {
+    sessionId: card.sessionId,
+    approvalId: card.id,
+    itemIndex,
+    site,
+    ...posted,
+  };
+}
+
+/** Who a Watch matches, as the create form's author field holds it. */
+export type WatchAuthorChoice =
+  /** Anyone; `query` is search text typed but not chosen from. */
+  | { kind: "any"; query: string }
+  | { kind: "person"; accountId: string; displayName: string; site: string }
+  | { kind: "id"; accountId: string };
+
+/**
+ * The create fields an author choice gives, or why it can't be sent. Typed
+ * search text that wasn't chosen never widens the Watch to any author, and a
+ * person found on another site than the posted comment's never goes out.
+ */
+export function watchAuthorFields(
+  choice: WatchAuthorChoice,
+  originSite?: string,
+): { authorAccountId?: string; site?: string } | { error: string } {
+  if (choice.kind === "any")
+    return choice.query.trim()
+      ? {
+          error:
+            "Choose a person from the results, or clear the search to match any author.",
+        }
+      : {};
+  if (choice.kind === "id") {
+    const accountId = choice.accountId.trim();
+    return accountId ? { authorAccountId: accountId } : {};
+  }
+  if (originSite !== undefined && choice.site !== originSite)
+    return {
+      error: `That person was found on ${choice.site}, not ${originSite} where the comment was posted. Choose the author again.`,
+    };
+  return { authorAccountId: choice.accountId, site: choice.site };
+}
+
+/**
+ * A chat that can create Watches for its session: the only place a Jira
+ * card's **Watch for replies** appears, and only on that session's cards.
+ */
+export interface WatchRepliesOffer {
+  sessionId: string;
+  open: (seed: WatchReplySeed) => void;
 }

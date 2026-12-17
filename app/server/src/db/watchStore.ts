@@ -293,6 +293,17 @@ export function watchExpired(row: WatchRecord, now: number): boolean {
   );
 }
 
+/** Clock-aware state, without the poller's transactional expiry write. */
+export function effectiveWatchState(
+  row: WatchRecord,
+  now: number,
+): WatchRecord["state"] {
+  return (row.state === "active" || row.state === "paused") &&
+    watchExpired(row, now)
+    ? "expired"
+    : row.state;
+}
+
 export function hasPending(row: WatchRecord): boolean {
   return watchHasPendingMatch(row.progress);
 }

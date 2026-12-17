@@ -230,6 +230,15 @@ export function isCodingAgentType(agentType: AgentType | undefined): boolean {
   return agentType === "workshop" || agentType === "developer";
 }
 
+/** Watch tool eligibility by persona; a live session must still pass Watch authority checks. */
+export function hasWatchTools(agentType: AgentType | undefined): boolean {
+  return (
+    agentType === "assistant" ||
+    agentType === "developer" ||
+    isPersonalAssistantAgentType(agentType)
+  );
+}
+
 /** Native file and shell access, independent of project coding privileges. */
 export function hasNativeTools(agentType: AgentType | undefined): boolean {
   return (
@@ -3848,7 +3857,8 @@ export type ApprovalKind =
   | "approvalGrantsRequest"
   | "settingsInput"
   | "sessionRuntime"
-  | "scheduleChange";
+  | "scheduleChange"
+  | "watchChange";
 /**
  * pending → executing → executed | failed (approved path); rejected (declined);
  * superseded (a newer card from the same session replaced it while pending).
@@ -4456,6 +4466,28 @@ export interface ScheduleChangeApprovalBody {
   items: ScheduleChangeApprovalItem[];
 }
 
+/** A Watch's reviewed settings, never its integration authority. */
+export type WatchChangeSnapshot = Pick<
+  WatchDetail,
+  "name" | "frequency" | "expiresAtMs" | "source" | "prompt"
+> & {
+  state: WatchSummary["state"];
+  pendingMatch: boolean;
+};
+
+/** A single, non-editable Watch write proposed by the session on the card. */
+export interface WatchChangeApprovalBody {
+  kind: "watchChange";
+  operation: "create" | "update" | "pause" | "resume" | "delete";
+  /** Only operations targeting the proposing session can use its grants. */
+  grantEligible: boolean;
+  target: { sessionId: string; title: string; archived: boolean };
+  watchId?: string;
+  /** State before an update, pause or resume. Deletion shows the removed settings. */
+  before?: WatchChangeSnapshot;
+  settings: WatchChangeSnapshot;
+}
+
 export type ApprovalBody =
   | GithubPullRequestApprovalBody
   | GithubIssueApprovalBody
@@ -4476,7 +4508,8 @@ export type ApprovalBody =
   | ApprovalGrantsRequestBody
   | SettingsInputApprovalBody
   | SessionRuntimeApprovalBody
-  | ScheduleChangeApprovalBody;
+  | ScheduleChangeApprovalBody
+  | WatchChangeApprovalBody;
 
 /**
  * The user's per-row adjustments, sent WITH the approve decision rather than

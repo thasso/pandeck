@@ -50,6 +50,21 @@ function route(r: JiraApiRequest): string | undefined {
       }
     }
   }
+  // The Watch author picker's people search: a short query, ten answers.
+  if (
+    r.method === "GET" &&
+    r.body === undefined &&
+    r.path === "/rest/api/3/user/search"
+  ) {
+    const { query, maxResults, ...rest } = r.query ?? {};
+    return !Object.keys(rest).length &&
+      typeof query === "string" &&
+      query.trim().length > 0 &&
+      query.length <= 100 &&
+      maxResults === "10"
+      ? "user.search"
+      : undefined;
+  }
   const routes: [string, string, RegExp, string[]][] = [
     [
       "issue.get",
@@ -103,7 +118,20 @@ function commentFields(value: unknown, includeBody: boolean): unknown {
   };
 }
 
-function watchProjection(routeId: string, value: unknown): unknown {
+/** Each found person's account ID, display name and active flag; nothing else. */
+function userFields(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { accountId, displayName, active } = value as Record<string, unknown>;
+  return {
+    accountId: typeof accountId === "string" ? accountId : null,
+    displayName: typeof displayName === "string" ? displayName : null,
+    active: active === true,
+  };
+}
+
+function projection(routeId: string, value: unknown): unknown {
+  if (routeId === "user.search")
+    return Array.isArray(value) ? value.slice(0, 10).map(userFields) : null;
   if (routeId === "comment.get") return commentFields(value, true);
   if (
     routeId !== "comment.page" ||
@@ -202,13 +230,13 @@ export function createJiraApi(
                 config,
                 path,
                 undefined,
-                isWatchRead ? strict : { signal },
+                isWatchRead || id === "user.search" ? strict : { signal },
               )
             : await jiraPost(config, path, request.body, undefined, {
                 signal,
                 retry: true,
               });
-        const text = JSON.stringify(watchProjection(id, json) ?? {});
+        const text = JSON.stringify(projection(id, json) ?? {});
         // The Atlassian transport parses JSON before this call gets it. Keep
         // the existing cap on that result, both to bound the new byte scan and
         // to avoid allocating a second copy of an already oversized answer.

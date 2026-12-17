@@ -104,10 +104,13 @@ export interface ApprovalExecutor {
   /**
    * Perform the approved action. May mutate `card.body` items with per-item
    * results for display. Returns a short human outcome (+ optional result URL).
+   * For a write not yet made after an await, `assertAuthorized` rechecks any
+   * standing grant the decision relied on. A clicked approval needs no grant.
    */
   execute(
     card: ApprovalCard,
     context: Record<string, unknown>,
+    assertAuthorized?: () => void,
   ): Promise<{ resultSummary: string; resultUrl?: string }>;
   /**
    * Drop anything `prepare` held in memory for this resolution. Called once
@@ -637,7 +640,9 @@ async function resolveApprovalExclusive(
         throw new Error(
           `No executor registered for approval kind "${rec.card.kind}".`,
         );
-      const outcome = await executor.execute(live.card, live.context);
+      const outcome = await executor.execute(live.card, live.context, () => {
+        if (options.underGrant) requireGrant(live.card);
+      });
       const done = patchCard(approvalId, {
         status: "executed",
         resolvedAt: Date.now(),

@@ -6,7 +6,7 @@ import { connectWatchJira } from "./watchJira.ts";
 
 const setting = vi.hoisted(() => ({ config: null as JiraConfig | null }));
 vi.mock("../jiraSettings.ts", () => ({
-  getJiraReadConfig: async () => setting.config,
+  getPinnedJiraReadConfig: async () => setting.config,
   cachedJiraReadConfig: () => setting.config,
 }));
 const host = "watch-synthetic.atlassian.net";

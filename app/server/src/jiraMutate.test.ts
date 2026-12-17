@@ -970,3 +970,74 @@ describe("stop seam (AC6)", () => {
     expect(jiraPost).not.toHaveBeenCalled();
   });
 });
+
+describe("a posted comment's ID (Watch for replies)", () => {
+  const commentItem = (
+    overrides: Partial<JiraIssueMutationItemDisplay> = {},
+  ): JiraIssueMutationItemDisplay => ({
+    clientId: "item-1",
+    issueKey: "NEB-1",
+    operation: "comment",
+    issueUrl: "https://example.atlassian.net/browse/NEB-1",
+    commentBody: "Synthetic comment",
+    fieldChanges: [],
+    ...overrides,
+  });
+
+  test("keeps only Jira's own comment ID, and names it in the summary", async () => {
+    vi.mocked(jiraPost).mockResolvedValueOnce({
+      id: "10042",
+      self: "https://example.atlassian.net/rest/api/3/issue/1/comment/10042",
+      author: { accountId: "acc-1", emailAddress: "a@b.c" },
+      body: { type: "doc", content: [] },
+    });
+    const items = [commentItem()];
+    const summary = await applyJiraMutationItems(config, items, applyDeps());
+    expect(items[0]).toEqual({
+      ...commentItem(),
+      resultIssueUrl: "https://example.atlassian.net/browse/NEB-1",
+      resultCommentId: "10042",
+    });
+    expect(summary.resultSummary).toBe(
+      "Applied 1 change(s); comment 10042 on NEB-1",
+    );
+  });
+
+  test.each([
+    ["no answer body", undefined],
+    ["no id", { self: "x" }],
+    ["a numeric id", { id: 10042 }],
+    ["a non-numeric id", { id: "10042abc" }],
+    ["a zero id", { id: "0" }],
+    ["an array", ["10042"]],
+  ])(
+    "a success whose answer has %s posts once and offers no ID",
+    async (_name, answer) => {
+      vi.mocked(jiraPost).mockResolvedValueOnce(answer);
+      // A stale ID from an earlier run of the card must not survive.
+      const items = [commentItem({ resultCommentId: "999" })];
+      const summary = await applyJiraMutationItems(config, items, applyDeps());
+      expect(jiraPost).toHaveBeenCalledTimes(1);
+      expect(items[0]!.error).toBeUndefined();
+      expect(items[0]!.resultCommentId).toBeUndefined();
+      expect(summary.resultSummary).toBe("Applied 1 change(s)");
+    },
+  );
+
+  test("a refused post records no ID; the other item's still counts", async () => {
+    vi.mocked(jiraPost)
+      .mockRejectedValueOnce(new AtlassianHttpError("refused", 403, []))
+      .mockResolvedValueOnce({ id: "7" });
+    const items = [
+      commentItem({ resultCommentId: "999" }),
+      commentItem({ clientId: "item-2", issueKey: "NEB-2" }),
+    ];
+    const summary = await applyJiraMutationItems(config, items, applyDeps());
+    expect(items[0]!.error).toBeDefined();
+    expect(items[0]!.resultCommentId).toBeUndefined();
+    expect(items[1]!.resultCommentId).toBe("7");
+    expect(summary.resultSummary).toBe(
+      "Applied 1 change(s); 1 failed; comment 7 on NEB-2",
+    );
+  });
+});

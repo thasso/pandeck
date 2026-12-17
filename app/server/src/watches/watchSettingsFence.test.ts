@@ -3,6 +3,7 @@ import { sessionStore } from "../db/sessionStore.ts";
 import { watchStore } from "../db/watchStore.ts";
 import { updateJiraSettings } from "../jiraSettings.ts";
 import { FakeRuntimeDriver } from "../test/fakeRuntimeDriver.ts";
+import { searchJiraUsers } from "./jiraUserSearch.ts";
 import { changeWatch } from "./watchCommands.ts";
 import { deliverWatchEvent } from "./watchDelivery.ts";
 import { makeWatchPoller } from "./watchPolling.ts";
@@ -113,6 +114,22 @@ it.each(["disable after page one", "replace before head recheck"])(
     expect(watchStore.get(id)?.progress.lastMatch).toBeUndefined();
   },
 );
+
+it("drops an in-flight people search even when Jira is switched off and back on before it returns", async () => {
+  const fetch = vi.fn(async () => {
+    await updateJiraSettings({ enabled: false });
+    await updateJiraSettings({ enabled: true });
+    return Response.json([
+      { accountId: "person-1", displayName: "Synthetic person", active: true },
+    ]);
+  });
+  vi.stubGlobal("fetch", fetch);
+  await expect(searchJiraUsers("Synthetic")).rejects.toMatchObject({
+    status: 409,
+    message: expect.stringContaining("connection changed"),
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
 
 it("does not read the anchor when Jira is disabled during issue lookup", async () => {
   const requests = bindFetch(async (url) => {

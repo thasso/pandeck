@@ -44,6 +44,7 @@ import {
   type SettingValueSpec,
 } from "@assistant/shared/settingsRegistry";
 import { scheduleTargetShapeError } from "@assistant/shared/schedules";
+import { isJiraMutationItemIndex } from "@assistant/shared/jiraMutation";
 
 /* ------------------------------ kind predicates ----------------------------- */
 
@@ -250,6 +251,18 @@ function watchEditShape(edit: unknown): boolean {
   );
 }
 
+function postedCommentShape(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const { approvalId, itemIndex } = value as Record<string, unknown>;
+  return (
+    typeof approvalId === "string" &&
+    approvalId.length > 0 &&
+    approvalId.length <= 200 &&
+    isJiraMutationItemIndex(itemIndex)
+  );
+}
+
 function watchCommandShape(command: Record<string, unknown>): boolean {
   switch (command.kind) {
     case "create":
@@ -265,6 +278,8 @@ function watchCommandShape(command: Record<string, unknown>): boolean {
         command.prompt.length <= 8000 &&
         optionalString(command.authorAccountId, 128) &&
         optionalString(command.afterCommentId, 32) &&
+        optionalString(command.site, 260) &&
+        postedCommentShape(command.postedComment) &&
         (command.frequency === "once" || command.frequency === "continuous") &&
         (command.expiresAtMs === undefined ||
           (typeof command.expiresAtMs === "number" &&

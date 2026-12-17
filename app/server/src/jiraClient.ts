@@ -31,6 +31,8 @@ export interface JiraApiConfig {
   jiraHost: string;
   atlassianEmail: string;
   atlassianToken: string;
+  /** Approval apply must not replay a write at a redirect destination. */
+  rejectWriteRedirects?: true;
 }
 
 /**
@@ -263,7 +265,11 @@ async function jiraFetch<T>(
     path,
     body,
     query,
-    options,
+    method !== "GET" &&
+      "rejectWriteRedirects" in config &&
+      config.rejectWriteRedirects
+      ? { ...options, rejectRedirects: true }
+      : options,
   );
 }
 

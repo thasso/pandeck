@@ -1,17 +1,25 @@
-import type {
-  WatchCommand,
-  WatchDetail,
-  WatchEdit,
+import {
+  confirmedJiraComment,
+  isJiraMutationItemIndex,
+} from "@assistant/shared/jiraMutation";
+import {
+  jiraSiteOf,
+  watchEnded,
+  type WatchCommand,
+  type WatchDetail,
+  type WatchEdit,
 } from "@assistant/shared/watches";
 import {
+  effectiveWatchState,
   hasPending,
   WATCH_INTERVAL_MS,
-  watchExpired,
   watchStore,
+  type WatchCursor,
   type WatchDefinition,
   type WatchRecord,
 } from "../db/watchStore.ts";
 import { wakeSessionDelivery } from "../deliveryWake.ts";
+import { approvalForId } from "../pendingApprovals.ts";
 import { assertUserTarget } from "../schedules/scheduleUserTarget.ts";
 import {
   accountIdPattern,
@@ -26,7 +34,7 @@ const MAX_EXPIRY = 366 * 24 * 60 * 60_000;
 
 export class WatchCommandError extends Error {}
 
-function assertWatchTarget(sessionId: string): void {
+export function assertWatchTarget(sessionId: string): void {
   try {
     assertUserTarget(sessionId);
   } catch {
@@ -55,11 +63,74 @@ function assertExpiry(expiresAtMs: number, now: number): void {
     throw new WatchCommandError("Choose an expiry within the next year.");
 }
 
-async function create(
-  command: Extract<WatchCommand, { kind: "create" }>,
-  canSave: () => boolean,
-): Promise<void> {
-  const { sessionId } = command;
+type CreateWatch = Extract<WatchCommand, { kind: "create" }>;
+
+interface WatchCreatePlan {
+  definition: WatchDefinition;
+  cursor: WatchCursor;
+}
+
+export interface WatchCreateBinding {
+  source: WatchDefinition["source"];
+  authority: WatchDefinition["authority"];
+  anchor?: WatchCursor;
+}
+
+/** A start-now cursor is chosen at execution; a reviewed comment anchor is fixed. */
+export function watchCreateBinding({
+  definition,
+  cursor,
+}: WatchCreatePlan): WatchCreateBinding {
+  const { source, authority } = definition;
+  return { source, authority, ...(cursor.commentId ? { anchor: cursor } : {}) };
+}
+
+/**
+ * The site a Watch after a posted comment must use, read from the session's
+ * own approval card, never from the request: the card must be this
+ * session's, approved, and hold a confirmed comment post on the same issue
+ * and comment the request names.
+ */
+function postedCommentSite(
+  command: CreateWatch,
+  key: string,
+  anchor: string | undefined,
+): string | undefined {
+  const ref = command.postedComment;
+  if (!ref) return undefined;
+  const card =
+    typeof ref.approvalId === "string"
+      ? approvalForId(ref.approvalId)
+      : undefined;
+  const body = card?.body.kind === "jiraIssue" ? card.body : undefined;
+  const item = isJiraMutationItemIndex(ref.itemIndex)
+    ? body?.items[ref.itemIndex]
+    : undefined;
+  const posted = item ? confirmedJiraComment(item) : undefined;
+  const site = jiraSiteOf(body?.jiraHost);
+  if (
+    !card ||
+    card.sessionId !== command.sessionId ||
+    card.decision !== "approved" ||
+    (card.status !== "executed" && card.status !== "failed") ||
+    !posted ||
+    !site
+  )
+    throw new WatchCommandError(
+      "This session has no confirmed Jira comment post to start the Watch after.",
+    );
+  if (posted.issueKey !== key || posted.commentId !== anchor)
+    throw new WatchCommandError(
+      "The Watch's issue and starting comment must be the posted comment's.",
+    );
+  return site;
+}
+
+async function resolveCreate(
+  command: CreateWatch,
+  signal?: AbortSignal,
+  binding?: WatchCreateBinding,
+) {
   const start = Date.now();
   const { frequency, expiresAtMs } = command;
   const name = cleanName(command.name);
@@ -74,47 +145,69 @@ async function create(
   if (anchor && !jiraId.test(anchor))
     throw new WatchCommandError("Enter the numeric Jira comment ID.");
   if (expiresAtMs !== undefined) assertExpiry(expiresAtMs, start);
+  const postedSite = postedCommentSite(command, key, anchor);
+  if (
+    postedSite !== undefined &&
+    command.site !== undefined &&
+    command.site !== postedSite
+  )
+    throw new WatchCommandError(
+      "The Jira connection changed since this comment was posted. Review the Watch and try again.",
+    );
+  const expectedSite = postedSite ?? command.site;
   if (creating >= 4)
     throw new WatchCommandError(
       "Too many Watches are being created. Try again shortly.",
     );
   creating++;
   try {
-    const { jira, issue, cursor } = await (async () => {
-      try {
-        const jira = await connectWatchJira(AbortSignal.timeout(45_000));
-        const issue = await jira.issue(key);
-        const comment = anchor
-          ? await jira.comment(issue.issueId, anchor)
-          : undefined;
-        await jira.assertCurrent();
-        return {
-          jira,
-          issue,
-          cursor: comment
-            ? { commentId: comment.commentId, createdAtMs: comment.createdAtMs }
-            : { createdAtMs: start },
-        };
-      } catch (error) {
-        throw new WatchCommandError(watchJiraReason(error));
-      }
-    })();
-    if (!canSave())
+    const timeout = AbortSignal.timeout(45_000);
+    const jira = await connectWatchJira(
+      signal ? AbortSignal.any([signal, timeout]) : timeout,
+    );
+    if (
+      binding &&
+      (binding.source.site !== jira.site ||
+        binding.authority.mode !== jira.authority.mode ||
+        binding.authority.accountId !== jira.authority.accountId)
+    )
       throw new WatchCommandError(
-        "Open this session again to create its Watch.",
+        "The Jira connection changed. Ask for the Watch again.",
       );
-    assertWatchTarget(sessionId);
-    if (expiresAtMs !== undefined && expiresAtMs <= Date.now())
+    if (expectedSite !== undefined && expectedSite !== jira.site)
       throw new WatchCommandError(
-        "The expiry has passed. Choose a later time.",
+        postedSite !== undefined
+          ? "Jira is now connected to a different site than the one this comment was posted on."
+          : "The Jira connection changed. Review the Watch and try again.",
       );
+    const issue = await jira.issue(key);
+    if (
+      binding &&
+      (binding.source.issueId !== issue.issueId ||
+        binding.source.issueKey !== issue.issueKey)
+    )
+      throw new WatchCommandError(
+        "The Jira issue changed. Ask for the Watch again.",
+      );
+    const comment = anchor
+      ? await jira.comment(issue.issueId, anchor)
+      : undefined;
+    // The posting account wrote the comment; another connected account
+    // would give the Watch different authority and a different own-comment
+    // exclusion than the post it follows.
+    if (
+      postedSite !== undefined &&
+      comment?.authorAccountId !== jira.authority.accountId
+    )
+      throw new WatchCommandError(
+        "The connected Jira account didn't post this comment. Reconnect the account that posted it, or add the Watch by hand.",
+      );
+    await jira.assertCurrent();
+    signal?.throwIfAborted();
     if (authorAccountId === jira.authority.accountId)
       throw new WatchCommandError("A Watch can't match its own Jira account.");
-    if (!jira.isCurrent())
-      throw new WatchCommandError("The Jira connection changed during setup.");
-    watchStore.create(
-      sessionId,
-      {
+    const plan: WatchCreatePlan = {
+      definition: {
         name,
         source: {
           kind: "jiraComment",
@@ -130,35 +223,75 @@ async function create(
         ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
         authority: jira.authority,
       },
-      cursor,
-      Date.now(),
-    );
+      cursor: comment
+        ? { commentId: comment.commentId, createdAtMs: comment.createdAtMs }
+        : { createdAtMs: start },
+    };
+    if (
+      binding &&
+      JSON.stringify(watchCreateBinding(plan)) !== JSON.stringify(binding)
+    )
+      throw new WatchCommandError(
+        "The Jira starting point changed. Ask for the Watch again.",
+      );
+    return { plan, jira };
+  } catch (error) {
+    if (error instanceof WatchCommandError) throw error;
+    throw new WatchCommandError(watchJiraReason(error));
   } finally {
     creating--;
   }
 }
 
+/** Resolve what the approval will show without writing a Watch. */
+export async function previewWatchCreate(
+  command: CreateWatch,
+  signal?: AbortSignal,
+) {
+  assertWatchTarget(command.sessionId);
+  return (await resolveCreate(command, signal)).plan;
+}
+
+/** Same create for a manual connection and a pinned agent approval. */
+export async function saveWatchCreate(
+  command: CreateWatch,
+  assertAllowed: () => void,
+  binding?: WatchCreateBinding,
+): Promise<string> {
+  assertWatchTarget(command.sessionId);
+  const { plan, jira } = await resolveCreate(command, undefined, binding);
+  assertAllowed();
+  assertWatchTarget(command.sessionId);
+  const now = Date.now();
+  if (command.expiresAtMs !== undefined && command.expiresAtMs <= now)
+    throw new WatchCommandError("The expiry has passed. Choose a later time.");
+  if (!jira.isCurrent())
+    throw new WatchCommandError("The Jira connection changed during setup.");
+  return watchStore.create(
+    command.sessionId,
+    plan.definition,
+    plan.cursor,
+    now,
+  );
+}
+
 /**
- * Apply a user's edit. Source, author and start can't change: those make a
+ * Validate and project a Watch edit. Source, author and start can't change: those make a
  * different Watch. The caller names the version it edited, so a stale form
  * can't overwrite a newer edit, and a match owed under the current prompt is
  * never delivered with another one.
  */
-function update(
+export function editedWatchDefinition(
   row: WatchRecord,
   version: number,
   edit: WatchEdit,
   now: number,
-): number {
+): WatchDefinition {
   if (row.version !== version)
     throw new WatchCommandError(
       "This Watch was changed elsewhere. Review the current settings and save again.",
     );
-  if (
-    row.state === "expired" ||
-    row.state === "completed" ||
-    watchExpired(row, now)
-  )
+  if (watchEnded({ state: effectiveWatchState(row, now) }))
     throw new WatchCommandError(
       "This Watch has ended and can't be edited. Create a new Watch from its session.",
     );
@@ -184,7 +317,18 @@ function update(
     throw new WatchCommandError(
       "A match is waiting to prompt the session with the current prompt and run setting. Change them after it's delivered, or remove this Watch and create a new one.",
     );
-  if (JSON.stringify(next) === JSON.stringify(before)) return row.version;
+  return next;
+}
+
+function update(
+  row: WatchRecord,
+  version: number,
+  edit: WatchEdit,
+  now: number,
+): number {
+  const next = editedWatchDefinition(row, version, edit, now);
+  if (JSON.stringify(next) === JSON.stringify(row.definition))
+    return row.version;
   if (!watchStore.saveDefinition(row, next))
     throw new WatchCommandError(
       "This Watch changed while saving. Review it and try again.",
@@ -195,11 +339,7 @@ function update(
 }
 
 function setPaused(row: WatchRecord, paused: boolean, now: number): void {
-  if (
-    row.state === "expired" ||
-    row.state === "completed" ||
-    watchExpired(row, now)
-  )
+  if (watchEnded({ state: effectiveWatchState(row, now) }))
     throw new WatchCommandError("This Watch has ended.");
   const state = paused ? "paused" : "active";
   if (state !== row.state) {
@@ -246,7 +386,12 @@ export async function changeWatch(
     if (!canSave())
       throw new WatchCommandError("Open the session to add a Watch.");
     assertWatchTarget(command.sessionId);
-    await create(command, canSave);
+    await saveWatchCreate(command, () => {
+      if (!canSave())
+        throw new WatchCommandError(
+          "Open this session again to create its Watch.",
+        );
+    });
     return;
   }
   const row = ownWatch(command.id);

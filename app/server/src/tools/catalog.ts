@@ -24,6 +24,7 @@ import {
 } from "../mcp/tool.ts";
 import {
   type AgentType,
+  hasWatchTools,
   isPersonalAssistantAgentType,
   type SessionMode,
 } from "@assistant/shared";
@@ -109,6 +110,7 @@ import {
 } from "./tasks/taskTools.ts";
 import { initiativeTools } from "./initiatives/initiativeTools.ts";
 import { scheduleTools } from "./schedules/scheduleTools.ts";
+import { watchTools } from "./watchTools.ts";
 import { assistantTempoTools } from "./tempo/tempoTools.ts";
 import { assistantTempoExportTools } from "./tempo/tempoExportTools.ts";
 import { context7Tools } from "./web/context7Tools.ts";
@@ -188,6 +190,8 @@ const TOOL_SIDE_EFFECTS: Record<string, ToolSideEffects> = {
   initiative_manage: "local",
   schedule_read: "none",
   schedule_manage: "local",
+  watch_read: "none",
+  watch_manage: "local",
   list_attachments: "none",
   read_attachment: "none",
   kb_search: "none",
@@ -977,6 +981,18 @@ function scheduleToolGroup(): UnclassifiedToolGroup {
   };
 }
 
+function watchToolGroup(): UnclassifiedToolGroup {
+  return {
+    id: "watches",
+    label: "Watches",
+    description:
+      "Watches: prompt an existing session on a matching Jira comment or reply.",
+    loading: "deferred",
+    family: "shared",
+    tools: watchTools,
+  };
+}
+
 /** Extra groups for the coding personas (workshop/developer). */
 function codingToolGroups(): UnclassifiedToolGroup[] {
   return [
@@ -1182,6 +1198,7 @@ export function toolGroupsFor(agentType: AgentType): ToolGroup[] {
     isPersonalAssistantAgentType(agentType)
       ? [scheduleToolGroup()]
       : []),
+    ...(hasWatchTools(agentType) ? [watchToolGroup()] : []),
     ...(agentType === "workshop" || agentType === "developer"
       ? codingToolGroups()
       : []),

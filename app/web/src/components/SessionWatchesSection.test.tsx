@@ -106,6 +106,17 @@ function render(
   );
 }
 
+/** Types into a controlled input the way React hears it. */
+function typeInto(input: HTMLInputElement, value: string) {
+  act(() => {
+    Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
 function button(name: string) {
   const found = Array.from(document.querySelectorAll("button")).find(
     (item) =>
@@ -153,10 +164,14 @@ it("sends the form's exact anchor, keeps it open on refusal, and closes on ackno
   act(() => button("Add Watch").click());
   const form = document.querySelector("form")!;
   expect(form).not.toBeNull();
+  // Where search isn't allowed, the exact account ID is still an option.
+  act(() => button("Enter an account ID instead").click());
+  const author = () =>
+    document.querySelector<HTMLInputElement>('input[id$="-author"]')!;
+  typeInto(author(), "person-1");
   for (const [name, value] of Object.entries({
     name: "QA response",
     issue: "TEST-42",
-    author: "person-1",
     anchor: "11",
     prompt: "Assess the reply.",
   })) {
@@ -185,10 +200,11 @@ it("sends the form's exact anchor, keeps it open on refusal, and closes on ackno
     "create:session-1",
   ]);
   // What was sent is what the dialog shows until the server answers.
-  for (const name of ["name", "issue", "author", "anchor", "prompt"])
+  for (const name of ["name", "issue", "anchor", "prompt"])
     expect(
       (form.elements.namedItem(name) as HTMLInputElement).matches(":disabled"),
     ).toBe(true);
+  expect(author().matches(":disabled")).toBe(true);
   render([], {
     "create:session-1": {
       requestId: "request-1",
