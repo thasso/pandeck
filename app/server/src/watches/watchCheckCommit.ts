@@ -41,6 +41,7 @@ export function saveWatchCheck(
   cursor: WatchCursor,
   now: number,
   match?: WatchEventRefs & { count: number },
+  slackRetryThrough?: string,
 ): void {
   if (watchExpired(row, now) || targetState(row.sessionId) === "missing")
     return;
@@ -55,7 +56,12 @@ export function saveWatchCheck(
   const next: WatchRecord = {
     ...row,
     nextCheckAtMs: now + WATCH_INTERVAL_MS,
-    progress: { ...progress, cursor, lastCheckedAtMs: now },
+    progress: {
+      ...progress,
+      cursor,
+      lastCheckedAtMs: now,
+      ...(slackRetryThrough ? { slackRetryThrough } : {}),
+    },
   };
   if (match) {
     next.progress.lastMatch = { ...match, id: randomUUID(), matchedAtMs: now };

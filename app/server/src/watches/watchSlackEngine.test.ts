@@ -216,6 +216,11 @@ it("runs real Slack HTTP through shared polling, durable batches and the normal 
     BASE + 100,
   );
   const noMatch = watch(f.id, { source: { ...source, actorUserId: "U888" } });
+  const ahead = watch(
+    archive.sessionId,
+    { source: { ...source, start: { kind: "now" } } },
+    BASE + 101,
+  );
   const { requests, auth } = localHttp([
     page([{ type: "message", ts: ROOT, user: "U123" }], "p2="),
     page(
@@ -238,7 +243,7 @@ it("runs real Slack HTTP through shared polling, durable batches and the normal 
       reply(10, { text: "poll body sentinel" }),
       reply(11, { hidden: true }),
     ]),
-    page([]),
+    page([reply(11, { hidden: true })]), // inclusive boundary, not a new event
     page([
       reply(10, {
         text: "<https://files.slack.com/secret|file> delivery excerpt sentinel",
@@ -258,9 +263,17 @@ it("runs real Slack HTTP through shared polling, durable batches and the normal 
     cursor: { ts: ts(1) },
     lastMatch: { replies: [ref(1)], count: 1 },
   });
-  expect(record(noMatch).progress.lastMatch).toBeUndefined();
+  expect(record(noMatch).progress).toEqual({
+    cursor: { ts: ts(11) },
+    lastCheckedAtMs: now,
+  });
+  const newerStart = slackWatchTsAtMs(BASE + 101);
+  expect(record(ahead).progress).toEqual({
+    cursor: { ts: newerStart },
+    lastCheckedAtMs: now,
+  });
   expect(record(id).progress).toMatchObject({
-    cursor: { ts: slackWatchTsAtMs(now) },
+    cursor: { ts: ts(11) },
     lastMatch: { replies: [ref(8), ref(9), ref(10)], count: 5 },
     delivery: { state: "pending" },
   });
@@ -279,8 +292,16 @@ it("runs real Slack HTTP through shared polling, durable batches and the normal 
   expect(JSON.stringify(record(id))).not.toMatch(/p2=|p3=|poll body sentinel/);
   expect(JSON.stringify(record(id))).not.toContain(token);
   now += WATCH_INTERVAL_MS;
-  await poll.tick(tickSignal()); // only the nonmatching Watch can check
-  expect(requests[3]?.oldest).toBe(slackWatchTsAtMs(now - WATCH_INTERVAL_MS));
+  await poll.tick(tickSignal()); // the two active Watches without batches share again
+  expect(requests[3]?.oldest).toBe(ts(11));
+  expect(record(noMatch).progress).toEqual({
+    cursor: { ts: ts(11) },
+    lastCheckedAtMs: now,
+  });
+  expect(record(ahead).progress).toEqual({
+    cursor: { ts: newerStart },
+    lastCheckedAtMs: now,
+  });
   expect(f.driver.promptTexts).toEqual([]);
   expect(record(id)).toEqual(pending);
   resumeAutomaticTurns(f.id);
@@ -321,6 +342,86 @@ it("runs real Slack HTTP through shared polling, durable batches and the normal 
   expect(f.driver.promptTexts).toHaveLength(1);
   expect(f.errors).toEqual([]);
 });
+
+it.each([
+  { frequency: "continuous", skew: 2000, preceding: "empty" },
+  { frequency: "once", skew: 2000, preceding: "nonmatch" },
+  { frequency: "continuous", skew: 2000, preceding: "match" },
+  { frequency: "continuous", skew: 0, preceding: "empty" },
+  { frequency: "once", skew: 0, preceding: "nonmatch" },
+] as const)(
+  "delivers a later $frequency reply after a $preceding scan with $skew ms skew",
+  async ({ frequency, skew, preceding }) => {
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const f = fixture();
+    const id = watch(
+      f.id,
+      {
+        frequency,
+        source: { ...source, start: { kind: "now" }, actorUserId: "U222" },
+      },
+      BASE + 100,
+    );
+    now = BASE + 120_000;
+    const later = `${slackWatchTsAtMs(now - skew + 1000).split(".")[0]}.000001`;
+    const rows = [reply(-1)]; // before the configured start
+    if (preceding !== "empty")
+      rows.push(reply(1, { user: preceding === "match" ? "U222" : "U333" }));
+    const { requests } = localHttp((args) =>
+      page(
+        rows.filter(
+          (r) =>
+            r.ts >= args.oldest! &&
+            r.ts <= args.latest! &&
+            r.ts <= slackWatchTsAtMs(now - skew),
+        ),
+      ),
+    );
+    await makeWatchPoller({ now: () => now }).tick(tickSignal());
+    if (preceding === "match")
+      await until(() => record(id).progress.delivery?.state === "delivered");
+    const first = record(id);
+    expect(first.progress.checkError).toBeUndefined();
+    expect(requests[0]).toMatchObject({
+      oldest: ts(0),
+      latest: slackWatchTsAtMs(now),
+    });
+    expect(later < requests[0]!.latest!).toBe(skew > 0);
+    const delivered = preceding === "match" ? 1 : 0;
+    expect(f.driver.promptTexts).toHaveLength(delivered);
+    if (delivered)
+      expect(first.progress.lastMatch).toMatchObject({
+        replies: [ref(1)],
+        count: 1,
+      });
+    else expect(first.progress.lastMatch).toBeUndefined();
+
+    rows.push(reply(2, { ts: later })); // posted after the first check
+    closeDb();
+    const poll = makeWatchPoller({ now: () => now });
+    now += WATCH_INTERVAL_MS;
+    await poll.tick(tickSignal());
+    expect(record(id).progress.lastMatch).toMatchObject({
+      replies: [{ ...ref(2), ts: later }],
+      count: 1,
+    });
+    await until(() => record(id).progress.delivery?.state === "delivered");
+    now += WATCH_INTERVAL_MS;
+    await poll.tick(tickSignal());
+    expect(record(id).progress.delivery?.state).toBe("delivered");
+    expect(record(id).progress.checkError).toBeUndefined();
+    expect(f.errors).toEqual([]);
+    expect(f.driver.promptTexts).toHaveLength(delivered + 1);
+    expect(watchStore.detail(id)?.history).toHaveLength(delivered + 1);
+
+    const lower = preceding === "empty" ? ts(0) : ts(1);
+    expect(first.progress.cursor).toEqual({ ts: lower });
+    expect(cursorTs(id)).toBe(later);
+    expect(
+      requests.filter((r) => r.limit !== "2").map((r) => r.oldest),
+    ).toEqual(frequency === "once" ? [ts(0), lower] : [ts(0), lower, later]);
+  },
+);
 
 it("discards partial, changed and expired local scans without moving the cursor", async () => {
   vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -510,8 +611,10 @@ it("keeps Slack and Jira checks independent when each integration returns a rate
     await poll.tick(tickSignal());
     expect(pageJira).toHaveBeenCalledTimes(2);
     expect(pages).toHaveBeenCalledTimes(2);
-    expect(record(id).progress.cursor).toEqual({ ts: slackWatchTsAtMs(now) });
-    expect(record(id).progress.checkError).toBeUndefined();
+    expect(record(id).progress).toEqual({
+      cursor: { ts: ROOT },
+      lastCheckedAtMs: now,
+    });
   } finally {
     close();
   }
@@ -659,8 +762,8 @@ it("gives all three due groups a complete check under an enforced 120-second coo
   expect(f.driver.promptTexts).toHaveLength(1);
   expect(f.driver.promptTexts[0]).toContain(`\n\n${prompt}`);
   expect(record(ids[1]!).progress.delivery?.state).toBe("delivered");
-  for (const id of ids) {
-    expect(record(id).progress.cursor).not.toEqual({ ts: ROOT });
+  for (const [i, id] of ids.entries()) {
+    expect(cursorTs(id)).toBe(i === 1 ? ts(1) : ROOT);
     expect(record(id).progress.lastCheckedAtMs).toBeGreaterThan(
       started + 100 * 60_000,
     );
@@ -759,7 +862,7 @@ it.each([
       let reopened = false;
       let siblingAdvancedWithDebt = false;
       for (; now < started + 130 * 60_000 + seconds * 2000; now += 15_000) {
-        const previous = cursorTs(sibling);
+        const previous = record(sibling).progress.lastCheckedAtMs ?? 0;
         await poll.tick(tickSignal());
         await f.scheduler.wake(f.id);
         if (!reopened && quota.coolingUntil > now) {
@@ -767,7 +870,11 @@ it.each([
           poll = makeWatchPoller({ now: () => now });
           reopened = true;
         }
-        if (f.driver.promptTexts.length === 1 && cursorTs(sibling) > previous)
+        if (
+          f.driver.promptTexts.length === 1 &&
+          (record(sibling).progress.lastCheckedAtMs ?? 0) > previous &&
+          !record(sibling).progress.checkError
+        )
           siblingAdvancedWithDebt = true;
       }
       expect(quota.early).toEqual([]);
@@ -782,6 +889,8 @@ it.each([
       for (const id of pending)
         expect(record(id).progress.delivery?.state).toBe("delivered");
       expect(siblingAdvancedWithDebt).toBe(true);
+      expect(cursorTs(sibling)).toBe(ts(1));
+      expect(record(sibling).progress.lastMatch).toBeUndefined();
       expect(record(sibling).progress.lastCheckedAtMs).toBeGreaterThan(
         started + 100 * 60_000,
       );
@@ -1436,13 +1545,12 @@ it.each([3, 5])(
     expect(f.driver.promptTexts).toHaveLength(1);
     expect(groupedMatch).toBe(true);
     expect(record(matching).progress.delivery?.state).toBe("delivered");
-    expect(ids.map((id) => record(id).progress.cursor)).not.toContainEqual({
-      ts: ROOT,
-    });
-    for (const id of ids)
+    for (const id of ids) {
+      expect(cursorTs(id)).toBe(id === matching ? ts(1) : ROOT);
       expect(record(id).progress.lastCheckedAtMs).toBeGreaterThan(
         started + 100 * 60_000,
       );
+    }
   },
 );
 
@@ -1457,7 +1565,7 @@ it("does not give a faster identity lookup every opening on a learned restricted
   restricted(() => page([]));
   await makeWatchPoller({ now: () => now }).tick(tickSignal());
   expect(record(second).progress.checkError).toContain("rate limited");
-  const initial = record(first).progress.cursor;
+  const initial = record(first).progress.lastCheckedAtMs!;
   closeDb();
   const poll = makeWatchPoller({ now: () => now });
   const fetch = globalThis.fetch;
@@ -1474,12 +1582,14 @@ it("does not give a faster identity lookup every opening on a learned restricted
     firstLookup = true;
     await poll.tick(tickSignal());
   }
-  expect(record(second).progress.cursor).not.toEqual({ ts: ROOT });
-  expect(record(first).progress.cursor).not.toEqual(initial);
-  for (const id of [first, second])
+  expect(record(first).progress.lastCheckedAtMs).toBeGreaterThan(initial);
+  for (const id of [first, second]) {
+    expect(cursorTs(id)).toBe(ROOT);
+    expect(record(id).progress.checkError).toBeUndefined();
     expect(record(id).progress.lastCheckedAtMs).toBeGreaterThan(
       started + 30 * 60_000,
     );
+  }
 });
 
 it("checks groups beyond the dispatch cap despite two unhealthy threads", async () => {
@@ -1525,8 +1635,11 @@ it("checks groups beyond the dispatch cap despite two unhealthy threads", async 
   );
   for (now += 15_000; now < started + 95 * 60_000; now += 15_000)
     await poll.tick(tickSignal());
-  for (const id of [...healthy, later])
-    expect(record(id).progress.cursor).not.toEqual({ ts: ROOT });
+  for (const id of [...healthy, later]) {
+    expect(cursorTs(id)).toBe(ROOT);
+    expect(record(id).progress.lastCheckedAtMs).toBeGreaterThan(started);
+    expect(record(id).progress.checkError).toBeUndefined();
+  }
   expect(requests.some((r) => r.channel === "C999")).toBe(false);
   expect(record(failed).progress.checkError).toBeDefined();
   expect(record(limitedThread).progress).toMatchObject({
@@ -1584,7 +1697,10 @@ it.each(["cancelled", "expired"])(
       now += WATCH_INTERVAL_MS;
       await poll.tick(tickSignal());
       expect(requests.at(-1)?.channel).toBe("C456");
-      expect(record(selected).progress.cursor).not.toEqual({ ts: ROOT });
+      expect(record(selected).progress).toEqual({
+        cursor: { ts: ROOT },
+        lastCheckedAtMs: now,
+      });
     }
   },
 );
@@ -1621,7 +1737,10 @@ it("keeps a group's place when a competing root read closes the slot during iden
   now += 60_000;
   await poll.tick(tickSignal());
   expect(requests.at(-1)?.channel).toBe("C456");
-  expect(record(waiting).progress.cursor).not.toEqual({ ts: ROOT });
+  expect(record(waiting).progress).toEqual({
+    cursor: { ts: ROOT },
+    lastCheckedAtMs: now,
+  });
 });
 
 it("gives multiple pending deliveries and a polling sibling time at one shared read per minute", async () => {
@@ -1829,6 +1948,78 @@ it("reduces a window after root and inclusive-boundary rows produce an empty con
   expect(record(id).progress).toMatchObject({
     cursor: { ts: ts(1) },
     lastMatch: { replies: [ref(1)], count: 1 },
+  });
+});
+
+it("backs out of an empty bisection prefix under restricted quota without losing a later-visible reply", async () => {
+  now = BASE + 2_000;
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const target = seed();
+  sessionStore.setArchived(target.sessionId, true);
+  const id = watch(target.sessionId, { frequency: "once" });
+  const first = "1717426731.651001";
+  const late = "1717426730.400001";
+  let published = false;
+  const { requests } = restricted((args) => {
+    const messages = [
+      ...(published ? [reply(1, { ts: late })] : []),
+      reply(2, { ts: first }),
+      ...Array.from({ length: 15 }, (_, i) =>
+        reply(3 + i, { ts: "1717426731.700" + String(i).padStart(3, "0") }),
+      ),
+    ].filter((r) => r.ts >= args.oldest! && r.ts <= args.latest!);
+    // Restricted provider can return an empty first page with a continuation.
+    return messages.length > 15 ? page([], "more=") : page(messages);
+  });
+  let poll = makeWatchPoller({ now: () => now });
+  await poll.tick(tickSignal());
+  expect(record(id).progress.checkError).toContain("rate limited");
+  expect(cursorTs(id)).toBe(ROOT);
+  now += WATCH_INTERVAL_MS;
+  await poll.tick(tickSignal());
+  expect(requests.at(-1)).toMatchObject({
+    oldest: ROOT,
+    latest: "1717426731.000000",
+  });
+  expect(record(id).progress.lastMatch).toBeUndefined();
+  expect(cursorTs(id)).toBe(ROOT);
+  expect(record(id).progress.checkError).toBeUndefined();
+  // Require an advance out of the empty prefix even before the late row is visible.
+  now += WATCH_INTERVAL_MS;
+  await poll.tick(tickSignal());
+  expect(requests.at(-1)).toMatchObject({
+    oldest: ROOT,
+    latest: "1717426731.500000",
+  });
+  expect(cursorTs(id)).toBe(ROOT);
+  expect(record(id).progress.lastMatch).toBeUndefined();
+  now += WATCH_INTERVAL_MS;
+  await poll.tick(tickSignal());
+  expect(requests.slice(-2)).toMatchObject([
+    { oldest: ROOT, latest: "1717426731.750000" },
+    { oldest: ROOT, latest: "1717426731.750000", cursor: "more=" },
+  ]);
+  expect(record(id).progress.checkError).toContain("rate limited");
+  now += WATCH_INTERVAL_MS;
+  await poll.tick(tickSignal());
+  expect(requests.at(-1)).toMatchObject({
+    oldest: ROOT,
+    latest: "1717426731.625000",
+  });
+  expect(cursorTs(id)).toBe(ROOT);
+  expect(record(id).progress.lastMatch).toBeUndefined();
+  closeDb();
+  poll = makeWatchPoller({ now: () => now });
+  published = true;
+  now += WATCH_INTERVAL_MS;
+  await poll.tick(tickSignal());
+  expect(requests.at(-1)).toMatchObject({
+    oldest: ROOT,
+    latest: "1717426731.687500",
+  });
+  expect(record(id).progress).toMatchObject({
+    cursor: { ts: late },
+    lastMatch: { replies: [{ ...ref(1), ts: late }], count: 1 },
   });
 });
 

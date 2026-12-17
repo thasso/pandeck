@@ -78,17 +78,29 @@ file URLs.
 
 Due Watches with the same authority and thread can share a scan, even with
 different user filters. A check follows Slack cursors through an entire fixed
-time window, including pages with no new replies. Only a complete scan can
-advance its cursor or queue a match. A failed shared scan splits different
-cursor depths on retry so a deep backlog does not keep a newer Watch from
-checking. If Slack rate-limits a continuation, the next scan can use a smaller
-fixed upper timestamp. It rereads that whole prefix from the saved cursor and
-must prove completion before committing anything. The timestamp is a retry hint,
-not a cursor advance. Slack's paging cursors and partial results never survive
-an attempt. Slack scans run separately from Jira, with at most two at a time,
-six groups per dispatch, 60 seconds per group and 64 pages per scan. A scan that
-cannot finish leaves a visible error and doesn't skip past unseen replies. Slack
-offers no transactional snapshot and may hide a reply before a check.
+time window, including pages with no new replies. The upper bound limits the
+query; it is not evidence that Slack time has advanced. Only a complete scan can
+advance a Watch's saved cursor or queue a match. Once stops at its first match.
+Otherwise the cursor advances to the newest Slack timestamp returned, even if
+that row did not match, and stays put if no newer row was returned. A shared
+scan cannot move a newer Watch's cursor backward.
+
+A failed shared scan splits different cursor depths on retry so a deep backlog
+does not keep a newer Watch from checking. If Slack rate-limits a continuation,
+the next scan can use a smaller fixed upper timestamp. If that prefix comes back
+empty, a later check can widen the upper bound again. Each attempt starts at the
+oldest saved cursor in the group and must prove completion before it can move
+any cursor. The next upper bound is a retry hint, not proof of coverage. Slack's
+paging cursors and partial results never survive an attempt. Slack scans run
+separately from Jira, with at most two at a time, six groups per dispatch, 60
+seconds per group and 64 pages per scan. A scan that cannot finish leaves a
+visible error and does not move the cursor.
+
+A reply can still count after an empty check whose query already covered its
+timestamp, as long as it is newer than the Watch's saved cursor. Slack offers no
+transactional snapshot. The Watch cannot recover replies it never saw at or
+behind a newer timestamp it has already saved, or infer the contents of a reply
+that Slack hides or deletes before the Watch can read it.
 
 Only delivery reads text, from at most the newest matched reply, even for a
 burst. If that reply is gone or no longer visible, the turn can use the typed

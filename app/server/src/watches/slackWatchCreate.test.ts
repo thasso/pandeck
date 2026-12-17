@@ -260,10 +260,11 @@ it("creates a start-now Slack Watch on the open session after proving the exact 
     channel: "C0123ABCD",
     ts: ROOT,
     oldest: slackWatchTsAtMs(BASE + 5_000),
+    latest: slackWatchTsAtMs(BASE + 60_000),
   });
   const checked = watchStore.get(row.id)!;
   expect(checked.progress).toMatchObject({
-    cursor: { ts: slackWatchTsAtMs(BASE + 60_000) },
+    cursor: { ts: "1717426737.000000" },
     lastMatch: {
       count: 1,
       replies: [expect.objectContaining({ ts: "1717426737.000000" })],

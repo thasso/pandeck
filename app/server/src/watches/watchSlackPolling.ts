@@ -28,21 +28,31 @@ import {
 const GROUPS_PER_TICK = 6;
 const CONCURRENCY = 2;
 const GROUP_MS = 60_000;
+const MAX_RETRY_RANGES = 200;
+
+interface RetryRange {
+  through: string;
+  empty: string;
+  limited: string;
+  cursor: string;
+  generation: number;
+}
 
 function apply(
   row: SlackWatchRecord,
   replies: Iterable<SlackWatchReply>,
-  through: string,
   now: number,
+  emptyRetry: () => string | undefined,
 ): void {
   const { source, authority, frequency } = row.definition;
   const after = row.progress.cursor.ts;
   const refs: SlackReplyRef[] = [];
   let count = 0;
-  let ts = through;
+  let ts = after;
   for (const reply of replies) {
+    if (compareSlackWatchTs(reply.ts, after) <= 0) continue;
+    ts = reply.ts;
     if (
-      compareSlackWatchTs(reply.ts, after) <= 0 ||
       reply.kind !== "reply" ||
       !reply.userId ||
       reply.userId === authority.userId ||
@@ -57,10 +67,7 @@ function apply(
       ts: reply.ts,
       userId: reply.userId,
     });
-    if (frequency === "once") {
-      ts = reply.ts;
-      break;
-    }
+    if (frequency === "once") break;
     if (refs.length > 3) refs.shift();
   }
   saveWatchCheck(
@@ -68,6 +75,7 @@ function apply(
     { ts },
     now,
     count ? { replies: refs, count } : undefined,
+    ts === after ? emptyRetry() : undefined,
   );
 }
 
@@ -76,9 +84,10 @@ function fail(
   error: unknown,
   now: number,
   split: boolean,
-  through?: string,
+  retryThrough: string | null = row.progress.slackRetryThrough ?? null,
 ): void {
-  const failures = Math.min(7, (row.progress.failures ?? 0) + 1);
+  const { slackRetryThrough: _previous, ...progress } = row.progress;
+  const failures = Math.min(7, (progress.failures ?? 0) + 1);
   const checkError =
     error instanceof SlackWatchError
       ? error.message
@@ -90,26 +99,18 @@ function fail(
         ? error.until
         : now + Math.min(WATCH_INTERVAL_MS * 2 ** (failures - 1), 3_600_000),
     progress: {
-      ...row.progress,
+      ...progress,
       failures,
       lastCheckedAtMs: now,
       checkError,
       ...(split ? { scanIndependently: true } : {}),
-      ...(through && compareSlackWatchTs(through, row.progress.cursor.ts) > 0
-        ? { slackRetryThrough: through }
-        : {}),
+      ...(retryThrough ? { slackRetryThrough: retryThrough } : {}),
     },
   });
 }
 
-/** Plan a smaller retry, not a cursor advance. With only a root or inclusive
- * lower bound on page one, split time without rounding away microseconds. */
-function retryThrough(
-  after: string,
-  through: string,
-  last?: string,
-): string | undefined {
-  if (last && compareSlackWatchTs(last, through) < 0) return last;
+/** Split a retry range without rounding away microseconds. */
+function midpoint(after: string, through: string): string | undefined {
   const micros = (ts: string) => BigInt(ts.replace(".", ""));
   const low = micros(after);
   const middle = (low + micros(through)) / 2n;
@@ -117,12 +118,25 @@ function retryThrough(
   return `${middle / 1_000_000n}.${String(middle % 1_000_000n).padStart(6, "0")}`;
 }
 
-export async function checkSlackWatches(
+export function makeSlackWatchCheck(
+  connect: typeof connectSlackWatch,
+  now: () => number,
+) {
+  const attempts = new Map<string, number>();
+  // Only the next upper bound is durable. After restart the search can
+  // rebuild its bracket from fresh reads, without reusing coverage.
+  const retries = new Map<string, RetryRange>();
+  return (due: readonly SlackWatchRecord[], signal: AbortSignal) =>
+    checkSlackWatches(due, connect, now, signal, attempts, retries);
+}
+
+async function checkSlackWatches(
   due: readonly SlackWatchRecord[],
   connect: typeof connectSlackWatch,
   now: () => number,
   signal: AbortSignal,
   attempts: Map<string, number>,
+  retries: Map<string, RetryRange>,
 ): Promise<void> {
   const tickAt = now();
   const horizon = slackWatchTsAtMs(tickAt);
@@ -211,6 +225,36 @@ export async function checkSlackWatches(
           compareSlackWatchTs(hint, horizon) < 0
             ? hint
             : horizon;
+        const rangeOf = (row: SlackWatchRecord) => {
+          const range = retries.get(row.id);
+          return range &&
+            range.through === through &&
+            range.through === row.progress.slackRetryThrough &&
+            range.cursor === row.progress.cursor.ts &&
+            range.generation === row.generation
+            ? range
+            : undefined;
+        };
+        const plan = (
+          row: SlackWatchRecord,
+          next: string | undefined,
+          empty: string,
+          limited: string,
+        ) => {
+          retries.delete(row.id);
+          if (next) {
+            retries.set(row.id, {
+              through: next,
+              empty,
+              limited,
+              cursor: row.progress.cursor.ts,
+              generation: row.generation,
+            });
+            if (retries.size > MAX_RETRY_RANGES)
+              retries.delete(retries.keys().next().value!);
+          }
+          return next;
+        };
         const deadline = AbortSignal.timeout(GROUP_MS);
         const bounded = AbortSignal.any([signal, tickDeadline, deadline]);
         const wanted = () =>
@@ -265,7 +309,14 @@ export async function checkSlackWatches(
                 continue;
               if (!live.isCurrent())
                 throw new SlackWatchError("identity_changed");
-              apply(row, replies.values(), through, now());
+              apply(row, replies.values(), now(), () => {
+                // An empty narrowed prefix is not an event watermark. Use it
+                // to choose a wider upper bound, but reread from the cursor.
+                const ceiling = rangeOf(row)?.limited ?? horizon;
+                const limited =
+                  compareSlackWatchTs(ceiling, horizon) < 0 ? ceiling : horizon;
+                return plan(row, midpoint(through, limited), through, limited);
+              });
             }
             break;
           }
@@ -291,12 +342,27 @@ export async function checkSlackWatches(
           // Different depths retry separately, so a newer Watch need not wait
           // until a deeper cursor has caught up. No page data survives a failure.
           const split = depths.some((ts) => ts !== after);
-          const smaller =
-            limited && firstPage
-              ? retryThrough(after, through, firstPage.last)
-              : undefined;
-          for (const row of rows)
-            if (stillCurrent(row, at)) fail(row, failure, at, split, smaller);
+          for (const row of rows) {
+            if (!stillCurrent(row, at)) continue;
+            if (!limited || !firstPage) {
+              fail(row, failure, at, split);
+              continue;
+            }
+            const cursor = row.progress.cursor.ts;
+            const { last } = firstPage;
+            const hasPivot =
+              last &&
+              compareSlackWatchTs(cursor, last) < 0 &&
+              compareSlackWatchTs(last, through) < 0;
+            const empty = hasPivot ? cursor : (rangeOf(row)?.empty ?? cursor);
+            const next = plan(
+              row,
+              hasPivot ? last : midpoint(empty, through),
+              empty,
+              through,
+            );
+            fail(row, failure, at, split, next ?? null);
+          }
         } finally {
           settleOffer?.();
           if (attemptedAt !== undefined)

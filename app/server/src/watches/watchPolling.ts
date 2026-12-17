@@ -30,7 +30,7 @@ import {
 } from "./watchCheckCommit.ts";
 import { connectSlackWatch } from "./watchSlack.ts";
 import { offerWatchDeliveries } from "./watchSlackOpenings.ts";
-import { checkSlackWatches } from "./watchSlackPolling.ts";
+import { makeSlackWatchCheck } from "./watchSlackPolling.ts";
 
 const MAX_PAGES = 100;
 const CONCURRENCY = 4;
@@ -270,7 +270,7 @@ export function makeWatchPoller(
   } = options;
   let jiraRunning = false;
   let slackRunning = false;
-  const slackAttempts = new Map<string, number>();
+  const checkSlackWatches = makeSlackWatchCheck(connectSlack, now);
   let cooldownUntil = 0;
   const canDispatch = () => now() >= cooldownUntil;
   const checkJira = async (rows: JiraWatchRecord[], signal: AbortSignal) => {
@@ -380,7 +380,7 @@ export function makeWatchPoller(
     if (slackRunning || !rows.length) return;
     slackRunning = true;
     try {
-      await checkSlackWatches(rows, connectSlack, now, signal, slackAttempts);
+      await checkSlackWatches(rows, signal);
     } finally {
       slackRunning = false;
     }

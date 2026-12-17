@@ -121,10 +121,14 @@ can repeat already observed timestamps without adding matches. The event time is
 the original reply timestamp, whether or not Slack marks it edited. An edit
 notice is not a reply. A scan is complete only on an explicit final page.
 Missing or repeated continuation, malformed rows, limits and transport failures
-leave the scan incomplete. Do not advance a saved watermark from an incomplete
-scan. Slack pagination is not a snapshot: messages deleted or hidden before a
-read cannot be recovered. No raw message bodies are returned by paging. An exact
-reply excerpt is at most 2,000 characters of transient text with links and
+leave the scan incomplete. Only a complete scan can advance a saved watermark,
+and only to an observed timestamp, never to the query's clock-based upper bound.
+If a narrower retry finishes empty, the upper bound can widen on the next
+attempt without skipping that prefix. The next bound survives restart; the
+poller rebuilds any further search bounds from fresh Slack reads. Slack
+pagination is not a snapshot. A reply that becomes visible at or behind a saved
+watermark will not be replayed. No raw message bodies are returned by paging. An
+exact reply excerpt is at most 2,000 characters of transient text with links and
 references removed, no blocks, attachments or file URLs.
 
 Each request makes one bounded upstream attempt with no retry. There are up to
