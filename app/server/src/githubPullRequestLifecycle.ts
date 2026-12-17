@@ -38,7 +38,30 @@ export class GithubLifecycleRefusal extends Error {
 /** GitHub's node IDs: opaque, printable, bounded. */
 const NODE_ID = /^[A-Za-z0-9_=-]{1,128}$/;
 /** An ISO 8601 UTC timestamp as GitHub's REST API writes it. */
-const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+const TIMESTAMP =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
+
+/**
+ * `text` as epoch ms when it names a real calendar instant, else NaN: a
+ * date or time that `Date.parse` would roll over (Feb 29 of a common year,
+ * April 31, 24:00, a 60th second) is refused, not normalized.
+ */
+function timestampMs(text: string): number {
+  const parts = TIMESTAMP.exec(text);
+  if (!parts) return NaN;
+  const [year, month, day, hour, minute, second] = parts
+    .slice(1, 7)
+    .map(Number) as [number, number, number, number, number, number];
+  const ms = Number((parts[7] ?? "").padEnd(3, "0").slice(0, 3));
+  if (year < 1970 || hour > 23 || minute > 59 || second > 59) return NaN;
+  const at = Date.UTC(year, month - 1, day, hour, minute, second, ms);
+  const date = new Date(at);
+  return date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+    ? at
+    : NaN;
+}
 
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -80,7 +103,7 @@ export function parseGithubPullRequestLifecycle(
   if (!merged && mergedAt === null && (state === "open" || state === "closed"))
     return { number, nodeId, state };
   if (merged && state === "closed" && typeof mergedAt === "string") {
-    const at = TIMESTAMP.test(mergedAt) ? Date.parse(mergedAt) : NaN;
+    const at = timestampMs(mergedAt);
     if (Number.isFinite(at))
       return { number, nodeId, state: "merged", mergedAt: at };
   }

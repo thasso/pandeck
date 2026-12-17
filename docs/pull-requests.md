@@ -427,15 +427,24 @@ the body's login must match the login the gateway answered under. Compatible
 checks in one batch share this proof. Nothing caches it across batches. The pull
 request comes from exactly one `GET /repos/{owner}/{repo}/pulls/{number}`. Its
 answer must come from the same route under the proven login. ETag revalidation
-under that principal may serve it. The answer must name the number, the base
+under that principal may serve it. A 304 under another login is refused as an
+account change and not asked again. The answer must name the number, the base
 repository (ignoring case) and a node ID. `state`, `merged` and `merged_at` must
-read `open,false,null`, `closed,false,null` or `closed,true,<timestamp>`.
-Anything else is refused, as is a 404; the read never falls back to a card, the
-merge commit or the general pull-request detail.
+read `open,false,null`, `closed,false,null` or `closed,true,<timestamp>`, the
+timestamp a real UTC calendar instant (no rolled-over date such as February 29
+of a common year). Anything else is refused, as is a 404; the read never falls
+back to a card, the merge commit or the general pull-request detail.
 
 A check stays current only while GitHub stays enabled, the repository resolves
 to the same route (the same gateway transport and lane, or the same local token,
-compared in memory), and no answer on the lane shows another login. A token
+compared in memory), no answer on the lane shows another login, and the batch is
+not cancelled. Each request is checked again, together with the caller's
+dispatch guard (cooldown and budget reserve), right as it actually leaves: after
+the gateway queue wait and before every busy retry. A check that is no longer
+current sends nothing. An answer that arrives after cancellation is refused; an
+answer already in flight is not discarded for a guard that changed meanwhile. A
+throttled answer carries the latest deadline GitHub named: an exhausted window's
+reset, or a valid local `Retry-After` (the gateway does not forward it). A token
 rotated for the same account works on the next batch. Only the number, node ID,
 state and merge time are kept, never the title, body or links. Errors are fixed
 texts by kind; GitHub's text and the token never appear.

@@ -16,6 +16,7 @@ import {
 import {
   installRemoteGithub,
   type RemoteGithubHandle,
+  type RemoteGithubLimits,
   type RemoteGithubResult,
 } from "../remoteGithub.ts";
 import {
@@ -38,6 +39,8 @@ interface Reply {
 /** Every local request: path, its bearer token, its conditional header. */
 let calls: { path: string; auth: string | null; ifNoneMatch: string | null }[];
 let reply: (path: string, signal: AbortSignal | undefined) => Promise<Reply>;
+/** The fake GitHub answers even once the request's signal fired. */
+let deliverDespiteAbort = false;
 let handle: RemoteGithubHandle | undefined;
 
 function pull(over: Record<string, unknown> = {}): Record<string, unknown> {
@@ -76,6 +79,7 @@ function defaultReply(path: string): Reply {
 
 beforeEach(() => {
   calls = [];
+  deliverDespiteAbort = false;
   reply = async (path) => defaultReply(path);
   updateGithubSettings({ enabled: true, token: TOKEN });
   vi.stubGlobal(
@@ -91,7 +95,7 @@ beforeEach(() => {
       const signal = init?.signal ?? undefined;
       signal?.throwIfAborted();
       const answer = await reply(url.pathname, signal);
-      signal?.throwIfAborted();
+      if (!deliverDespiteAbort) signal?.throwIfAborted();
       return new Response(
         typeof answer.body === "string"
           ? answer.body
@@ -496,7 +500,9 @@ function edgeDefault(request: GithubGatewayRequest): RemoteGithubResult {
 }
 
 /** Client mode with a 1.7 edge whose App covers every repository of `acme`. */
-async function clientMode(): Promise<void> {
+async function clientMode(
+  limits: Partial<RemoteGithubLimits> = {},
+): Promise<void> {
   edge = [];
   answer = async (request) => edgeDefault(request);
   let reads = 0;
@@ -522,7 +528,7 @@ async function clientMode(): Promise<void> {
         return answer(request);
       },
     },
-    { limits: { refreshMs: 1e9, disconnectedRefreshMs: 1e9 } },
+    { limits: { refreshMs: 1e9, disconnectedRefreshMs: 1e9, ...limits } },
   );
   handle.connected(true);
   await vi.waitFor(() => expect(reads).toBe(1));
@@ -661,4 +667,291 @@ test("gateway: identity rate headers are recorded for the lane's budget", async 
   }).connect({ owner: "acme", repo: "web" });
   await github.pullRequest(7);
   expect(seen).toEqual([null, { remaining: 321, resetAt: 4102444800_000 }]);
+});
+
+/* ------------------------- M1-F1 boundary regressions ------------------------- */
+
+/** One gateway slot, held by another flow's request until `release`. */
+async function holdTheSlot(heldLogin = "octo"): Promise<{
+  release: () => void;
+  done: Promise<unknown>;
+}> {
+  const held = deferred();
+  const started = deferred();
+  const previous = answer;
+  answer = async (request) => {
+    if (request.path !== "/repos/acme/hold") return previous(request);
+    started.resolve();
+    await held.promise;
+    return ok({}, heldLogin);
+  };
+  const done = githubRequest(
+    githubConfigForRepo("acme", "web")!,
+    "GET",
+    "/repos/acme/hold",
+  ).catch(() => undefined);
+  await started.promise;
+  return { release: held.resolve, done };
+}
+
+test.each(["disable", "login", "cooldown", "abort"] as const)(
+  "gateway: a pull request read queued behind another call is never sent after %s",
+  async (change) => {
+    await clientMode({ inFlight: 1 });
+    const controller = new AbortController();
+    let allowed = true;
+    const stop = new Error("cooldown");
+    const github = await watchGithubBatch({
+      signal: controller.signal,
+      beforeDispatch: () => {
+        if (!allowed) throw stop;
+      },
+    }).connect({ owner: "acme", repo: "web" });
+    const slot = await holdTheSlot(change === "login" ? "mallory" : "octo");
+    const reading = github.pullRequest(7).catch((err: unknown) => err);
+    if (change === "disable") updateGithubSettings({ enabled: false });
+    if (change === "cooldown") allowed = false;
+    if (change === "abort") controller.abort();
+    slot.release();
+    await slot.done;
+    const result = await reading;
+    expect(edge.map((request) => request.path)).toEqual([
+      "/user",
+      "/repos/acme/hold",
+    ]);
+    if (change === "cooldown") expect(result).toBe(stop);
+    else
+      expect((result as WatchGithubError).kind).toBe(
+        change === "abort" ? "aborted" : "changed",
+      );
+  },
+);
+
+test("gateway: an identity read queued behind another call is never sent once GitHub is disabled", async () => {
+  await clientMode({ inFlight: 1 });
+  const slot = await holdTheSlot();
+  const connecting = watchGithubBatch()
+    .connect({ owner: "acme", repo: "web" })
+    .catch((err: unknown) => err);
+  updateGithubSettings({ enabled: false });
+  slot.release();
+  await slot.done;
+  expect(((await connecting) as WatchGithubError).kind).toBe("changed");
+  expect(edge.map((request) => request.path)).toEqual(["/repos/acme/hold"]);
+});
+
+test("gateway: a busy answer is not retried after GitHub is disabled; each actual send runs beforeDispatch once", async () => {
+  await clientMode({ busyRetryMs: [1] });
+  let pulls = 0;
+  let disable = true;
+  answer = async (request) => {
+    if (request.path === "/user") return edgeDefault(request);
+    pulls += 1;
+    if (pulls === 1) {
+      if (disable) updateGithubSettings({ enabled: false });
+      return { ok: false, code: "github_busy" };
+    }
+    return edgeDefault(request);
+  };
+  let guards = 0;
+  const github = await watchGithubBatch({
+    beforeDispatch: () => void (guards += 1),
+  }).connect({ owner: "acme", repo: "web" });
+  expect((await failure(github.pullRequest(7))).kind).toBe("changed");
+  expect([pulls, guards]).toEqual([1, 2]);
+
+  // Without the change, the busy answer is retried, guarded again.
+  updateGithubSettings({ enabled: true });
+  pulls = 0;
+  disable = false;
+  guards = 0;
+  const retried = await watchGithubBatch({
+    beforeDispatch: () => void (guards += 1),
+  }).connect({ owner: "acme", repo: "web" });
+  expect((await retried.pullRequest(7)).state).toBe("open");
+  expect([pulls, guards]).toEqual([2, 3]);
+});
+
+test("gateway: a revalidation answered under another login is refused without a second request; the same login's 304 serves the cached answer", async () => {
+  await clientMode();
+  let pulls = 0;
+  let notModifiedAs = "octo";
+  answer = async (request) => {
+    if (request.path === "/user") return edgeDefault(request);
+    pulls += 1;
+    if (pulls === 1) return ok(pull(), "octo", { etag: '"v1"' });
+    return {
+      ok: true,
+      answer: { status: 304, headers: {}, body: "", login: notModifiedAs },
+    };
+  };
+  const github = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  expect((await github.pullRequest(7)).state).toBe("open");
+  expect((await github.pullRequest(7)).state).toBe("open");
+  expect(edge.at(-1)?.ifNoneMatch).toBe('"v1"');
+  notModifiedAs = "mallory";
+  expect((await failure(github.pullRequest(7))).kind).toBe("account");
+  expect(pulls).toBe(3);
+  expect(github.isCurrent()).toBe(false);
+});
+
+test("a successful answer already in flight still counts after a sibling starts a cooldown", async () => {
+  await clientMode();
+  let allowed = true;
+  answer = async (request) => {
+    if (request.path !== "/user") allowed = false;
+    return edgeDefault(request);
+  };
+  const github = await watchGithubBatch({
+    beforeDispatch: () => {
+      if (!allowed) throw new Error("cooldown");
+    },
+  }).connect({ owner: "acme", repo: "web" });
+  expect((await github.pullRequest(7)).state).toBe("open");
+});
+
+test("cancellation racing a successful answer refuses it: gateway pull request, shared identity proof, and local reads; the batch is no longer current", async () => {
+  await clientMode();
+  const controller = new AbortController();
+  answer = async (request) => {
+    if (request.path !== "/user") controller.abort();
+    return edgeDefault(request);
+  };
+  const github = await watchGithubBatch({ signal: controller.signal }).connect({
+    owner: "acme",
+    repo: "web",
+  });
+  expect((await failure(github.pullRequest(7))).kind).toBe("aborted");
+  expect(github.isCurrent()).toBe(false);
+
+  const proofAbort = new AbortController();
+  answer = async (request) => {
+    if (request.path === "/user") proofAbort.abort();
+    return edgeDefault(request);
+  };
+  const batch = watchGithubBatch({ signal: proofAbort.signal });
+  const both = await Promise.all([
+    failure(batch.connect({ owner: "acme", repo: "web" })),
+    failure(batch.connect({ owner: "acme", repo: "api" })),
+  ]);
+  expect(both.map((error) => error.kind)).toEqual(["aborted", "aborted"]);
+  expect(edge.filter((request) => request.path === "/user")).toHaveLength(2);
+
+  handle?.uninstall();
+  handle = undefined;
+  deliverDespiteAbort = true;
+  for (const target of ["/user", "/repos/acme/web/pulls/7"]) {
+    const local = new AbortController();
+    reply = async (path) => {
+      if (path === target) local.abort();
+      return defaultReply(path);
+    };
+    const batch = watchGithubBatch({ signal: local.signal });
+    const error = await failure(
+      target === "/user"
+        ? batch.connect({ owner: "acme", repo: "web" })
+        : batch
+            .connect({ owner: "acme", repo: "web" })
+            .then((github) => github.pullRequest(7)),
+    );
+    expect([target, error.kind]).toEqual([target, "aborted"]);
+  }
+});
+
+test("local Retry-After hints become a retry deadline on identity and pull request reads, never earlier than an exhausted reset; invalid hints keep the fallback", async () => {
+  const now = Date.now();
+  const reset = Math.ceil(now / 1000) + 7200;
+  const cases: [
+    string,
+    Reply,
+    WatchGithubErrorKind,
+    [number, number] | null,
+  ][] = [
+    [
+      "/user",
+      { status: 429, headers: { "retry-after": "1800" } },
+      "throttled",
+      [now + 1_800_000, now + 1_900_000],
+    ],
+    [
+      "/repos/acme/web/pulls/7",
+      { status: 429, headers: { "retry-after": "1800" } },
+      "throttled",
+      [now + 1_800_000, now + 1_900_000],
+    ],
+    [
+      "/repos/acme/web/pulls/7",
+      {
+        status: 403,
+        body: { message: "Please wait before retrying." },
+        headers: { "retry-after": "120" },
+      },
+      "throttled",
+      [now + 120_000, now + 220_000],
+    ],
+    [
+      "/user",
+      {
+        status: 403,
+        body: { message: "retry later" },
+        headers: {
+          "retry-after": new Date(now + 600_000).toUTCString(),
+        },
+      },
+      "throttled",
+      [now + 598_000, now + 700_000],
+    ],
+    [
+      "/repos/acme/web/pulls/7",
+      {
+        status: 403,
+        headers: {
+          "retry-after": "60",
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": String(reset),
+          "x-ratelimit-resource": "core",
+        },
+      },
+      "throttled",
+      [reset * 1000, reset * 1000],
+    ],
+    ...["soon", "-5", "0", "1e3", "999999999"].map(
+      (hint): [string, Reply, WatchGithubErrorKind, null] => [
+        "/repos/acme/web/pulls/7",
+        { status: 429, headers: { "retry-after": hint } },
+        "throttled",
+        null,
+      ],
+    ),
+    [
+      "/repos/acme/web/pulls/7",
+      {
+        status: 403,
+        body: { message: "Forbidden" },
+        headers: { "retry-after": "soon" },
+      },
+      "denied",
+      null,
+    ],
+  ];
+  for (const [index, [target, failing, kind, window]] of cases.entries()) {
+    updateGithubSettings({ token: `fake-watch-token-hint-${index}` });
+    reply = async (path) =>
+      path === target ? { body: {}, ...failing } : defaultReply(path);
+    const error = await failure(
+      watchGithubBatch()
+        .connect({ owner: "acme", repo: "web" })
+        .then((github) => github.pullRequest(7)),
+    );
+    expect([index, error.kind]).toEqual([index, kind]);
+    if (window === null)
+      expect([index, error.retryAt]).toEqual([index, undefined]);
+    else {
+      expect(error.retryAt).toBeGreaterThanOrEqual(window[0]);
+      expect(error.retryAt).toBeLessThanOrEqual(window[1]);
+    }
+  }
 });

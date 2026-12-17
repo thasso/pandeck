@@ -111,3 +111,36 @@ test.each<[string, unknown]>([
   expect((thrown as GithubLifecycleRefusal).kind).toBe("evidence");
   expect(String((thrown as Error).message)).not.toMatch(/SECRET|elsewhere/);
 });
+
+test.each([
+  "2026-02-29T04:30:00Z",
+  "2025-02-29T00:00:00Z",
+  "2100-02-29T00:00:00Z",
+  "2026-04-31T12:00:00Z",
+  "2026-00-10T12:00:00Z",
+  "2026-12-00T12:00:00Z",
+  "2026-12-01T24:00:00Z",
+  "2026-12-01T23:60:00Z",
+  "2026-12-01T23:59:60Z",
+])("refuses the impossible merge time %s rather than normalizing it", (at) => {
+  expect(() =>
+    parseGithubPullRequestLifecycle(
+      pull({ state: "closed", merged: true, merged_at: at }),
+      expected,
+    ),
+  ).toThrow(GithubLifecycleRefusal);
+});
+
+test.each([
+  ["2024-02-29T23:59:59Z", Date.UTC(2024, 1, 29, 23, 59, 59)],
+  ["2000-02-29T00:00:00Z", Date.UTC(2000, 1, 29)],
+  ["2026-12-31T23:59:59.5Z", Date.UTC(2026, 11, 31, 23, 59, 59, 500)],
+  ["2026-01-01T00:00:00.123456Z", Date.UTC(2026, 0, 1, 0, 0, 0, 123)],
+])("keeps the valid merge time %s", (at, ms) => {
+  expect(
+    parseGithubPullRequestLifecycle(
+      pull({ state: "closed", merged: true, merged_at: at }),
+      expected,
+    ).mergedAt,
+  ).toBe(ms);
+});

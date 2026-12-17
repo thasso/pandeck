@@ -21,6 +21,7 @@ import {
   GITHUB_API_BASE,
   GithubAccountUnproven,
   GithubHttpError,
+  GithubPrincipalChanged,
   githubAnswerIsFrom,
   githubRateLimit,
   readAuthenticatedAccount,
@@ -75,8 +76,9 @@ export type WatchGithubErrorKind = keyof typeof MESSAGES;
 
 /**
  * A check that failed, by kind, with a fixed text. `throttled` carries
- * `retryAt` (epoch ms) when GitHub reported the window's reset with nothing
- * left; otherwise the caller picks its own backoff.
+ * `retryAt` (epoch ms), the latest of the exhausted window's reset and a
+ * valid local `Retry-After`, when GitHub named either; otherwise the caller
+ * picks its own backoff.
  */
 export class WatchGithubError extends Error {
   readonly kind: WatchGithubErrorKind;
@@ -96,10 +98,11 @@ export interface WatchGithubOptions {
   /** Cancels every read of the batch; an abort fails as `aborted`. */
   signal?: AbortSignal;
   /**
-   * Runs synchronously right before each request is dispatched, identity
-   * reads included, with the route's known budget. A throw leaves that
-   * request unsent and reaches the caller unchanged: the place for
-   * cancellation, cooldown and reserve checks.
+   * Runs synchronously right before each request actually leaves (after a
+   * gateway queue wait, before every busy retry), identity reads included,
+   * with the route's known budget. A throw leaves that request unsent and
+   * reaches the caller unchanged: the place for cooldown and reserve checks.
+   * It is not rerun on an answer already in flight.
    */
   beforeDispatch?: (budget: WatchGithubBudget) => void;
 }
@@ -138,7 +141,6 @@ export interface WatchGithubBatch {
 interface Proof {
   config: GithubApiConfig;
   promise: Promise<WatchGithubBinding>;
-  binding: WatchGithubBinding | undefined;
   /** An answer came from another account: nothing of this route is current. */
   accountChanged: boolean;
 }
@@ -181,20 +183,30 @@ function classify(
     return new WatchGithubError(err.kind);
   if (err instanceof GithubAccountUnproven)
     return new WatchGithubError("identity");
+  if (err instanceof GithubPrincipalChanged)
+    return new WatchGithubError("account");
   if (err instanceof SyntaxError)
     return new WatchGithubError(what === "pull" ? "evidence" : "identity");
   if (err instanceof GithubHttpError) {
     const budget = githubRateLimit(config);
-    const exhausted = budget !== null && budget.remaining === 0;
+    const reset =
+      budget !== null && budget.remaining === 0 ? budget.resetAt : undefined;
     if (
       err.status === 429 ||
       (err.status === 403 &&
-        (exhausted || /rate limit/i.test(err.responseText ?? "")))
-    )
+        (reset !== undefined ||
+          err.retryAt !== undefined ||
+          /rate limit/i.test(err.responseText ?? "")))
+    ) {
+      // Never earlier than any deadline GitHub named.
+      const deadlines = [reset, err.retryAt].filter(
+        (at): at is number => at !== undefined,
+      );
       return new WatchGithubError(
         "throttled",
-        exhausted ? budget.resetAt : undefined,
+        deadlines.length > 0 ? Math.max(...deadlines) : undefined,
       );
+    }
     if (err.status === 404 && what === "pull")
       return new WatchGithubError("notFound");
     if (err.status === 401 || err.status === 403)
@@ -210,24 +222,70 @@ export function watchGithubBatch(
   const { signal, beforeDispatch } = options;
   const proofs: Proof[] = [];
 
-  /** Dispatch one request: not cancelled, current, then the caller's guard. */
+  /**
+   * One read. `assertCurrent`, then the caller's `beforeDispatch`, run at
+   * each actual send (after any gateway queue wait, before every busy
+   * retry), once per send; the caller's throw reaches it unchanged and the
+   * request stays unsent. An answer that arrives once the batch is
+   * cancelled is refused. A guard is not rerun on the answer: a cooldown
+   * that starts while it is in flight does not discard it.
+   */
   const dispatch = async <T>(
     config: GithubApiConfig,
     assertCurrent: () => void,
     what: "identity" | "pull",
-    send: () => Promise<T>,
+    send: (guard: () => void) => Promise<T>,
   ): Promise<T> => {
-    if (signal?.aborted) throw new WatchGithubError("aborted");
-    assertCurrent();
-    beforeDispatch?.(githubRateLimit(config));
+    let refused: { error: unknown } | undefined;
+    const guard = () => {
+      assertCurrent();
+      try {
+        beforeDispatch?.(githubRateLimit(config));
+      } catch (error) {
+        refused = { error };
+        throw error;
+      }
+    };
+    let result: T;
     try {
-      return await send();
+      result = await send(guard);
     } catch (err) {
-      throw classify(err, config, signal, what);
+      if (refused && err === refused.error) throw err;
+      const error = classify(err, config, signal, what);
+      // A failure of a check that is no longer current reports why it is not.
+      if (error.kind !== "account" && error.kind !== "aborted") assertCurrent();
+      throw error;
     }
+    if (signal?.aborted) throw new WatchGithubError("aborted");
+    return result;
   };
 
+  /**
+   * `owner/repo` still resolves to `config` with GitHub enabled. Once false,
+   * it stays false.
+   */
+  const routeFence = (
+    owner: string,
+    repo: string,
+    config: GithubApiConfig,
+  ): (() => boolean) => {
+    let changed = false;
+    return () => {
+      if (changed) return false;
+      try {
+        const current = currentConfig(owner, repo);
+        changed = current === null || !sameRoute(config, current);
+      } catch {
+        changed = true;
+      }
+      return !changed;
+    };
+  };
+
+  /** The batch's proof for `config`'s route, started by `owner/repo`. */
   const proofFor = (
+    owner: string,
+    repo: string,
     config: GithubApiConfig,
     route: WatchGithubRoute,
   ): Proof => {
@@ -236,59 +294,29 @@ export function watchGithubBatch(
     const proof: Proof = {
       config,
       promise: undefined as unknown as Promise<WatchGithubBinding>,
-      binding: undefined,
       accountChanged: false,
     };
-    // Dispatched as soon as the route is resolved: nothing to recheck yet.
+    const routeCurrent = routeFence(owner, repo, config);
     proof.promise = dispatch(
       config,
-      () => {},
+      () => {
+        if (signal?.aborted) throw new WatchGithubError("aborted");
+        if (!routeCurrent()) throw new WatchGithubError("changed");
+      },
       "identity",
-      () =>
+      (guard) =>
         readAuthenticatedAccount(
           config,
           requestSignal(signal, IDENTITY_READ_MS),
+          guard,
         ),
-    ).then((account) => {
-      proof.binding = {
-        route,
-        accountId: account.id,
-        login: account.login.toLowerCase(),
-      };
-      return proof.binding;
-    });
+    ).then((account) => ({
+      route,
+      accountId: account.id,
+      login: account.login.toLowerCase(),
+    }));
     proofs.push(proof);
     return proof;
-  };
-
-  /**
-   * `owner/repo`'s route stays `config`: GitHub enabled, the same route, the
-   * gateway transport's latest login still the proven one. Once false, it
-   * stays false.
-   */
-  const fence = (
-    owner: string,
-    repo: string,
-    config: GithubApiConfig,
-    proof: Proof,
-  ): (() => boolean) => {
-    let changed = false;
-    return () => {
-      if (changed || proof.accountChanged) return false;
-      try {
-        const current = currentConfig(owner, repo);
-        const login = "gateway" in config ? config.gateway.login : null;
-        changed =
-          current === null ||
-          !sameRoute(config, current) ||
-          (proof.binding !== undefined &&
-            login !== null &&
-            login.toLowerCase() !== proof.binding.login);
-      } catch {
-        changed = true;
-      }
-      return !changed;
-    };
   };
 
   return {
@@ -313,10 +341,23 @@ export function watchGithubBatch(
       }
       const route = config ? routeOf(config) : null;
       if (!config || !route) throw new WatchGithubError("unavailable");
-      const proof = proofFor(config, route);
-      const isCurrent = fence(owner, repo, config, proof);
+      const pinned = config;
+      const proof = proofFor(owner, repo, pinned, route);
+      const routeCurrent = routeFence(owner, repo, pinned);
       const binding = await proof.promise;
+      /**
+       * Not cancelled, the same route with GitHub enabled, and no other
+       * login seen: neither on an answer of this batch nor as the gateway
+       * transport's latest login. Once false, it stays false.
+       */
+      const isCurrent = () => {
+        if (signal?.aborted || proof.accountChanged || !routeCurrent())
+          return false;
+        const login = "gateway" in pinned ? pinned.gateway.login : null;
+        return login === null || login.toLowerCase() === binding.login;
+      };
       const assertCurrent = () => {
+        if (signal?.aborted) throw new WatchGithubError("aborted");
         if (proof.accountChanged) throw new WatchGithubError("account");
         if (!isCurrent()) throw new WatchGithubError("changed");
       };
@@ -327,7 +368,6 @@ export function watchGithubBatch(
           expected.accountId !== binding.accountId)
       )
         throw new WatchGithubError("account");
-      const pinned = config;
       return {
         binding: { ...binding },
         isCurrent,
@@ -338,11 +378,12 @@ export function watchGithubBatch(
             throw new WatchGithubError("invalid");
           let pull: GithubPullRequestLifecycle;
           try {
-            pull = await dispatch(pinned, assertCurrent, "pull", () =>
+            pull = await dispatch(pinned, assertCurrent, "pull", (guard) =>
               githubPullRequestLifecycle(pinned, { owner, repo }, number, {
                 ...(signal !== undefined ? { signal } : {}),
                 answeredBy: (principal) =>
                   githubAnswerIsFrom(pinned, principal, binding.login),
+                dispatchGuard: guard,
               }),
             );
           } catch (err) {

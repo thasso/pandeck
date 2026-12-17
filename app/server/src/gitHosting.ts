@@ -2336,8 +2336,9 @@ const LIFECYCLE_READ_MS = 15_000;
  * only when `answeredBy` accepts its principal (`githubAnswerIsFrom`) and it
  * proves the state of exactly this pull request; otherwise a
  * `GithubLifecycleRefusal`. A provider failure THROWS as from
- * `githubRequest`, an abort included. An unchanged answer may be served by
- * the client's ETag revalidation under the same principal.
+ * `githubRequest`, an abort included, also one that fires as the answer
+ * arrives. `dispatchGuard` is `githubRequest`'s. An unchanged answer may be
+ * served by the client's ETag revalidation under the same principal.
  */
 export async function githubPullRequestLifecycle(
   config: GithubApiConfig,
@@ -2346,14 +2347,22 @@ export async function githubPullRequestLifecycle(
   options: {
     signal?: AbortSignal;
     answeredBy: (principal: string) => boolean;
+    dispatchGuard?: () => void;
   },
 ): Promise<GithubPullRequestLifecycle> {
+  const signal = requestSignal(options.signal, LIFECYCLE_READ_MS);
   const res = await githubRequest<unknown>(
     config,
     "GET",
     `/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/pulls/${prNumber}`,
-    { signal: requestSignal(options.signal, LIFECYCLE_READ_MS) },
+    {
+      signal,
+      ...(options.dispatchGuard !== undefined
+        ? { dispatchGuard: options.dispatchGuard }
+        : {}),
+    },
   );
+  signal.throwIfAborted();
   if (!options.answeredBy(res.principal))
     throw new GithubLifecycleRefusal("account");
   return parseGithubPullRequestLifecycle(res.data, {
