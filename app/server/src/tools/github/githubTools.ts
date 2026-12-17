@@ -442,6 +442,8 @@ export const githubGetRefChecksTool = defineAgentTool<GetRefChecksParams>({
       ref,
       // Only a wait's poll of an exact commit on this server's token shares
       // reads; a gateway read stays its own, so the tool switch still applies.
+      // A one-shot of an exact commit stays fresh, but its answer supersedes
+      // older observations of that commit.
       read: async (signal, observation) =>
         gateway
           ? githubRefChecks(
@@ -452,7 +454,7 @@ export const githubGetRefChecksTool = defineAgentTool<GetRefChecksParams>({
               await gatewayRefOid(gateway, owner, repo, ref, signal),
               signal,
             )
-          : observation && COMMIT_OID.test(ref)
+          : COMMIT_OID.test(ref)
             ? readGithubCommitChecks(
                 getGithubToolConfig(),
                 owner,

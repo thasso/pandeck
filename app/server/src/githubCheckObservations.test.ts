@@ -118,6 +118,10 @@ function fakeGithub(initial: Ci = "success") {
         open = resolve;
       });
     },
+    /** Later requests run; those already held wait for `release`. */
+    admit() {
+      gate = null;
+    },
     release() {
       gate = null;
       open();
@@ -328,6 +332,46 @@ test("a fresh answer supersedes a kept pending one", async () => {
   );
   expect(github.checkRuns()).toBe(3);
 });
+
+test.each([
+  ["success", "provider refChecks"],
+  ["pending", "provider refChecks"],
+  ["success", "exact ref one-shot"],
+  ["pending", "exact ref one-shot"],
+] as const)(
+  "after a fresh red, an older %s observation in flight is neither joined nor kept (%s)",
+  async (old, freshRead) => {
+    const github = fakeGithub(old);
+    github.hold();
+    const older = provider().refChecks(SHA, { observation: true });
+    await vi.waitFor(() =>
+      expect([github.checkRuns(), github.statuses()]).toEqual([1, 1]),
+    );
+    github.admit();
+    github.state.ci = "failure";
+    const fresh =
+      freshRead === "provider refChecks"
+        ? (await provider().refChecks(SHA)).state
+        : parse(
+            await githubGetRefChecksTool.execute(
+              { repo: "acme/app", ref: SHA },
+              ctx,
+            ),
+          ).state;
+    expect(fresh).toBe("failure");
+    // A new observer reads again instead of joining the older read.
+    const newer = provider().refChecks(SHA, { observation: true });
+    await settle();
+    github.release();
+    expect((await newer).state).toBe("failure");
+    // The older read's own caller keeps its answer, and nothing keeps it.
+    expect((await older).state).toBe(old);
+    expect((await provider().refChecks(SHA, { observation: true })).state).toBe(
+      "failure",
+    );
+    expect([github.checkRuns(), github.statuses()]).toEqual([4, 4]);
+  },
+);
 
 test("different tokens, repositories, API roots and stateless configs never share", async () => {
   const github = fakeGithub("pending");

@@ -69,10 +69,13 @@ export async function readGithubCommitChecks(
   if (!target) return githubRefChecks(config, owner, repo, sha, signal);
   const { key, retain } = target;
   if (!options.observation) {
-    const startedAt = Date.now();
     const summary = await githubRefChecks(config, owner, repo, sha, signal);
-    // A newer answer supersedes a kept older one; it is never kept itself.
-    forgetOlder(key, startedAt);
+    // This answer supersedes every older observation: a kept one is dropped
+    // and an in-flight one is detached, so no later observer joins it and it
+    // keeps nothing when it settles. Its own callers still get its answer.
+    // The fresh answer itself is never kept.
+    retained.delete(key);
+    inFlight.delete(key);
     return summary;
   }
   signal?.throwIfAborted();
@@ -141,8 +144,11 @@ function startFlight(
     if (inFlight.get(key) === flight) inFlight.delete(key);
   };
   flight.promise.then((summary) => {
+    // Only the flight still registered for its key may keep or drop an
+    // answer; a superseded or abandoned one only answers its own callers.
+    const current = inFlight.get(key) === flight;
     settle();
-    if (abort.signal.aborted) return;
+    if (!current || abort.signal.aborted) return;
     if (retain && retainable(summary, sha)) keep(key, summary, startedAt);
     else forgetOlder(key, startedAt);
   }, settle);
