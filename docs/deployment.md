@@ -1143,8 +1143,10 @@ every build used to carry. Evaluation fails on a secret-shaped field name (the
 rule `scripts/check-package-config-secrets.mjs` applies to the packaged file),
 and on `dataDir` or `publicBaseUrl`, which have their own options.
 `publicBaseUrl` and `apnsCredentialFile` become `ASSISTANT_PUBLIC_BASE_URL` and
-`APNS_CREDENTIAL_FILE` on the production unit only. `user` and
-`prDeployments.domain` have no defaults: a host names its own.
+`APNS_CREDENTIAL_FILE` on the production unit only. A public `https`
+`publicBaseUrl` is also the Web Push contact; any other falls back to the
+project's URL, which Apple's push service accepts (`docs/notifications.md`).
+`user` and `prDeployments.domain` have no defaults: a host names its own.
 
 The production unit also sets `ASSISTANT_BACKGROUND_FETCH=1` and
 `ASSISTANT_BACKGROUND_PR_SYNC=1`. They assign the one production process as the

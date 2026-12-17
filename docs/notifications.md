@@ -132,6 +132,14 @@ its own origin. A client that sends none falls back to the admitted browser
 refuses a same-origin path starting `//`, which would resolve to another host
 once handed on as a path.
 
+Every Web Push is signed with a VAPID contact (`webPushSubject` in
+`webPush.ts`): the deployment's `publicBaseUrl` origin when it is `https` on a
+public-looking hostname, otherwise the project's URL. Push services judge the
+contact, not only its format: Apple's answered `403 BadJwtToken` to the old
+`mailto:web-push@localhost` default, which Mozilla's accepted, so Safari and
+Home Screen apps received nothing while Firefox worked. `web-push` refuses an
+`http:` contact outright, which would fail every push.
+
 ## Private push state
 
 `webPushStore.ts` persists VAPID keys and subscriptions under

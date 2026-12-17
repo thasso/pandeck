@@ -23,7 +23,69 @@ import {
   type StoredWebPushSubscription,
 } from "./webPushStore.ts";
 
-const VAPID_SUBJECT = PUBLIC_BASE_URL || "mailto:web-push@localhost";
+/** The contact a deployment without a usable public origin signs with. */
+const PROJECT_CONTACT = "https://github.com/thasso/pandeck";
+/**
+ * Special-use zones (RFC 6761, RFC 8375) and common private names no push
+ * service can treat as a contact, matched at the apex and on any label
+ * boundary below it. Errs wide: an over-match only falls back to the project's
+ * URL, while a miss is a silently rejected push.
+ */
+const PRIVATE_ZONES = [
+  "localhost",
+  "localdomain",
+  "local",
+  "internal",
+  "intranet",
+  "private",
+  "corp",
+  "home",
+  "lan",
+  "invalid",
+  "test",
+  "example",
+  "home.arpa",
+];
+
+/**
+ * A deliberate heuristic, not DNS or public-suffix verification: enough to keep
+ * names a push service will reject out of the signed contact.
+ */
+function isPublicHostname(hostname: string): boolean {
+  // WHATWG URL keeps the DNS root dot (`localhost.`); it names the same host.
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  if (!host.includes(".")) return false;
+  // IP literals: v6 arrives bracketed, v4 is all digits and dots.
+  if (host.startsWith("[") || /^[\d.]+$/.test(host)) return false;
+  return !PRIVATE_ZONES.some(
+    (zone) => host === zone || host.endsWith(`.${zone}`),
+  );
+}
+
+/**
+ * The VAPID `sub` claim: who a push service contacts about this sender
+ * (RFC 8292), which must be an `https:` or `mailto:` URI.
+ *
+ * Apple's push service enforces more than the format: it answers
+ * `403 BadJwtToken` to a localhost or reserved-domain contact — the old
+ * `mailto:web-push@localhost` default, which silently dropped every alert to
+ * Safari and Home Screen apps — so only a public `https` origin is used, and
+ * anything else signs with the project's address. `web-push` throws on an
+ * `http:` subject, which would fail every push in every browser.
+ */
+export function webPushSubject(publicBaseUrl: string | undefined): string {
+  if (!publicBaseUrl) return PROJECT_CONTACT;
+  try {
+    const url = new URL(publicBaseUrl);
+    if (url.protocol === "https:" && isPublicHostname(url.hostname))
+      return url.origin;
+  } catch {
+    // Not a URL: fall through to the project's address.
+  }
+  return PROJECT_CONTACT;
+}
+
+const VAPID_SUBJECT = webPushSubject(PUBLIC_BASE_URL);
 const MAX_TITLE_CHARS = 120;
 const MAX_BODY_CHARS = 240;
 const PERMANENT_ASSISTANT_PATH = "/assistant";
