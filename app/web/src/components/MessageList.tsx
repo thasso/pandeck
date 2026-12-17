@@ -20,6 +20,7 @@ import {
   ClipboardList,
   Copy,
   CornerDownRight,
+  Eye,
   FileText,
   FolderKanban,
   GitFork,
@@ -42,6 +43,7 @@ import type {
 import type { LazyBlockKind, LiveBodyKey } from "@assistant/shared/session";
 import type { ClientTimelineEntry } from "@assistant/shared/runtime";
 import { peerPromptToolRowsOf } from "@assistant/shared/toolCards";
+import { jiraCommentHref } from "@assistant/shared/watches";
 import {
   AssistantMessage,
   canRenderAssistantMessage,
@@ -600,6 +602,7 @@ const UserMessage = memo(function UserMessage({
   const originLabel = promptOriginLabel(origin);
   const scheduleId =
     origin?.kind === "schedule" ? origin.scheduleId : undefined;
+  const watch = origin?.kind === "watch" ? origin : undefined;
   const peerPromptBlock = message.blocks.find((b) => b.kind === "peerPrompt");
   const backgroundWorkPresentation =
     origin?.kind === "system" && origin.presentation?.kind === "background-work"
@@ -705,7 +708,7 @@ const UserMessage = memo(function UserMessage({
     return (
       <div className="group/message min-w-0">
         <ChatActivityRow
-          icon={Bot}
+          icon={watch ? Eye : Bot}
           title={originLabel}
           preview={preview}
           // A scheduled prompt's label links to its Schedule (AC13): the href
@@ -723,6 +726,30 @@ const UserMessage = memo(function UserMessage({
           <p className="mb-2 break-words text-sm text-muted-foreground">
             {originLabel}
           </p>
+          {watch && Array.isArray(watch.comments) ? (
+            <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
+              <span>
+                {watch.count}{" "}
+                {watch.count === 1
+                  ? "Jira comment matched"
+                  : "Jira comments matched"}
+              </span>
+              {watch.comments.slice(0, 3).map((comment) => {
+                const href = jiraCommentHref(comment);
+                return href ? (
+                  <a
+                    key={comment.commentId}
+                    className="text-primary underline"
+                    href={href}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    {comment.issueKey} #{comment.commentId}
+                  </a>
+                ) : null;
+              })}
+            </div>
+          ) : null}
           {message.promptDelivery ? (
             <PromptDeliveryNote delivery={message.promptDelivery} />
           ) : null}
@@ -841,6 +868,7 @@ function promptOriginLabel(origin: DisplayMessage["promptOrigin"]): string {
       : "Agent prompt";
   // The ⏰ label; the prompt row's title links it to the Schedule (AC13).
   if (origin.kind === "schedule") return "⏰ Scheduled prompt";
+  if (origin.kind === "watch") return `Jira Watch: ${origin.name}`;
   // Delivered through the durable handoff queue since a Stop can hold it.
   if (origin.source === "post-reload-continuation") return "Agent continuation";
   const source = origin.source;

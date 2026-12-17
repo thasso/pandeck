@@ -207,7 +207,7 @@ export function getJiraCredsIfAvailable(): JiraApiConfig | null {
   };
 }
 
-function cachedJiraReadConfig(): JiraConfig | null {
+export function cachedJiraReadConfig(): JiraConfig | null {
   if (!remoteIntegrationPort()) return getJiraCredsIfAvailable();
   const site = JIRA_HOST.toLowerCase()
     .replace(/^https:\/\//, "")

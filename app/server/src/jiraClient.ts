@@ -14,6 +14,7 @@ let gatewayFetch:
       query: Record<string, string | string[]>,
       body: unknown,
       signal?: AbortSignal,
+      beforeDispatch?: () => void,
     ) => Promise<T>)
   | undefined;
 export function installJiraGatewayFetch(
@@ -163,6 +164,9 @@ type JiraIssueResponse = {
 export interface JiraCallOptions {
   signal?: AbortSignal;
   retry?: boolean;
+  maxResponseBytes?: number;
+  /** Optional caller guard run at gateway dispatch, after any queue or retry wait. */
+  beforeGatewayDispatch?: () => void;
 }
 
 export async function jiraGet<T>(
@@ -239,6 +243,7 @@ async function jiraFetch<T>(
       values,
       body,
       options.signal,
+      options.beforeGatewayDispatch,
     );
   }
   return atlassianFetch<T>(

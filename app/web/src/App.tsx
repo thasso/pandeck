@@ -367,6 +367,7 @@ import {
   type PageHeaderBack,
 } from "./components/PageHeader.tsx";
 import { SessionContextSections } from "./components/SessionContextSections.tsx";
+import { SessionWatchesSection } from "./components/SessionWatchesSection.tsx";
 import { SessionSchedulesSection } from "./components/schedules/SessionSchedulesSection.tsx";
 import { ScheduleBacklink } from "./components/schedules/ScheduleBacklink.tsx";
 import { ScheduleHeaderChip } from "./components/schedules/ScheduleHeaderChip.tsx";
@@ -7645,6 +7646,30 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           toolExposure={displaySession?.toolExposure}
           agent={displaySession?.agent}
           schedulesSection={sessionSchedulesSection}
+          watchesSection={
+            displaySessionId &&
+            route.name === "session" &&
+            displaySessionId === state.session?.sessionId ? (
+              <SessionWatchesSection
+                key={displaySessionId}
+                sessionId={displaySessionId}
+                connected={state.connected}
+                list={
+                  state.watchList?.sessionId === displaySessionId
+                    ? state.watchList.load
+                    : undefined
+                }
+                mutation={
+                  state.watchMutation?.sessionId === displaySessionId
+                    ? state.watchMutation
+                    : undefined
+                }
+                requestWatches={actions.requestWatches}
+                changeWatch={actions.changeWatch}
+                claimWatchControls={actions.claimWatchControls}
+              />
+            ) : undefined
+          }
           onOpenAgent={(name) =>
             navigateFromInspector(
               `${settingsPath("agents")}?entry=${encodeURIComponent(name)}`,

@@ -213,6 +213,7 @@ test("dismissing a failure from an old shelf keeps the session active and out of
         now: now + SESSION_AUTO_ARCHIVE_AFTER_MS,
         viewed: new Set(),
         runOwned: new Set(),
+        watchTargets: new Set(),
       }).includes(id),
       false,
       "and not retention-eligible",

@@ -24,6 +24,32 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
 function route(r: JiraApiRequest): string | undefined {
   if (!/^[a-z0-9][a-z0-9-]{0,62}\.atlassian\.net$/.test(r.site)) return;
+  if (r.method === "GET" && r.body === undefined) {
+    const { watchAccountId, ...query } = r.query ?? {};
+    if (
+      typeof watchAccountId === "string" &&
+      /^[A-Za-z0-9:_-]{1,128}$/.test(watchAccountId)
+    ) {
+      if (
+        /^\/rest\/api\/3\/issue\/[1-9]\d{0,31}\/comment\/[1-9]\d{0,31}$/.test(
+          r.path,
+        ) &&
+        !Object.keys(query).length
+      )
+        return "comment.get";
+      if (/^\/rest\/api\/3\/issue\/[1-9]\d{0,31}\/comment$/.test(r.path)) {
+        const { startAt, maxResults, orderBy, ...rest } = query;
+        if (
+          !Object.keys(rest).length &&
+          typeof startAt === "string" &&
+          /^(0|[1-9]\d{0,5})$/.test(startAt) &&
+          maxResults === "50" &&
+          orderBy === "-created"
+        )
+          return "comment.page";
+      }
+    }
+  }
   const routes: [string, string, RegExp, string[]][] = [
     [
       "issue.get",
@@ -60,6 +86,44 @@ function route(r: JiraApiRequest): string | undefined {
       path.test(r.path) &&
       Object.keys(r.query ?? {}).every((k) => keys.includes(k)),
   )?.[0];
+}
+
+function commentFields(value: unknown, includeBody: boolean): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { id, created, author, body } = value as Record<string, unknown>;
+  const accountId =
+    author && typeof author === "object" && !Array.isArray(author)
+      ? (author as Record<string, unknown>).accountId
+      : undefined;
+  return {
+    id: typeof id === "string" ? id : null,
+    created: typeof created === "string" ? created : null,
+    ...(typeof accountId === "string" ? { author: { accountId } } : {}),
+    ...(includeBody ? { body } : {}),
+  };
+}
+
+function watchProjection(routeId: string, value: unknown): unknown {
+  if (routeId === "comment.get") return commentFields(value, true);
+  if (
+    routeId !== "comment.page" ||
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value)
+  )
+    return value;
+  const { total, startAt, maxResults, comments } = value as Record<
+    string,
+    unknown
+  >;
+  return {
+    total,
+    startAt,
+    maxResults,
+    comments: Array.isArray(comments)
+      ? comments.map((comment) => commentFields(comment, false))
+      : null,
+  };
 }
 
 export function createJiraApi(
@@ -107,19 +171,44 @@ export function createJiraApi(
         answer = { ok: false, code: "jira_other_site" };
       } else {
         const query = new URLSearchParams();
-        for (const [k, v] of Object.entries(request.query ?? {}))
+        for (const [k, v] of Object.entries(request.query ?? {})) {
+          if (k === "watchAccountId") continue;
           for (const value of Array.isArray(v) ? v : [v])
             query.append(k, value);
+        }
         const path = request.path + (query.size ? `?${query}` : "");
         const config = jiraConfigOf(outcome.credential);
+        const isWatchRead = id.startsWith("comment.");
+        const strict = {
+          signal,
+          maxResponseBytes: MAX_BODY_BYTES,
+          retry: false,
+        };
+        // Both reads use the exact credential this request acquired. A gateway
+        // connection changed between pages must not mix two authors' authority.
+        if (isWatchRead) {
+          const user = await jiraGet<{ accountId?: unknown }>(
+            config,
+            "/rest/api/3/myself",
+            undefined,
+            strict,
+          );
+          if (user?.accountId !== request.query?.watchAccountId)
+            throw new AtlassianHttpError("Jira Watch account mismatch", 403);
+        }
         const json =
           request.method === "GET"
-            ? await jiraGet(config, path, undefined, { signal })
+            ? await jiraGet(
+                config,
+                path,
+                undefined,
+                isWatchRead ? strict : { signal },
+              )
             : await jiraPost(config, path, request.body, undefined, {
                 signal,
                 retry: true,
               });
-        const text = JSON.stringify(json ?? {});
+        const text = JSON.stringify(watchProjection(id, json) ?? {});
         // The Atlassian transport parses JSON before this call gets it. Keep
         // the existing cap on that result, both to bound the new byte scan and
         // to avoid allocating a second copy of an already oversized answer.

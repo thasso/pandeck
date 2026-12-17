@@ -35,6 +35,11 @@ import {
 import { hasExplicitRecipientAuthority } from "./recipientDrainAuthority.ts";
 import { workflowAssignmentDelivery } from "./workflow/assignmentDelivery.ts";
 import {
+  deliverWatchEvent,
+  watchOwesTarget,
+  watchTargetUnavailable,
+} from "./watches/watchDelivery.ts";
+import {
   settleSessionDeliveries,
   trackDeliverySettlement,
 } from "./deliverySettlement.ts";
@@ -109,7 +114,12 @@ export function sessionDeliveryLanes(
     // A paused/failed queue no longer owes; other lanes keep their policy.
     // Scheduled prompts yield to a queue that still owes work the same way.
     deferOnDecline: {
-      "user queue": ["peer fifo", "peer notices", "scheduled prompts"],
+      "user queue": [
+        "peer fifo",
+        "peer notices",
+        "scheduled prompts",
+        "watch events",
+      ],
     },
     lanes: [
       {
@@ -181,6 +191,19 @@ export function sessionDeliveryLanes(
         deliver: (session, canAdmit) =>
           deliver(session, canAdmit, (shouldStart) =>
             deliverScheduledPrompts(session, shouldStart),
+          ),
+      },
+      {
+        name: "watch events",
+        mayJoinRunningTurn: false,
+        owes: watchOwesTarget,
+        unavailable: watchTargetUnavailable,
+        deliver: (session, canAdmit) =>
+          deliver(session, canAdmit, (shouldStart) =>
+            deliverWatchEvent(
+              session,
+              () => !promptQueueHasPriority(session.sessionId) && shouldStart(),
+            ),
           ),
       },
       {

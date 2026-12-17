@@ -114,12 +114,15 @@ describe("scheduled prompts lane: delivery, ordering, the final guard and Stop",
       const names = lanes.lanes.map((lane) => lane.name);
       const at = names.indexOf("scheduled prompts");
       assert.equal(names[at - 1], "peer notices");
-      assert.equal(names[at + 1], "background completions");
+      assert.equal(names[at + 1], "watch events");
+      assert.equal(names[at + 2], "background completions");
       assert.equal(lanes.lanes[at]!.mayJoinRunningTurn, false);
+      assert.equal(lanes.lanes[at + 1]!.mayJoinRunningTurn, false);
       assert.deepEqual(lanes.deferOnDecline["user queue"], [
         "peer fifo",
         "peer notices",
         "scheduled prompts",
+        "watch events",
       ]);
     });
 

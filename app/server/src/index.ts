@@ -235,6 +235,12 @@ import {
   stopScheduleClock,
 } from "./schedules/scheduleClock.ts";
 import { recoverScheduledPromptsOnBoot } from "./schedules/scheduledPrompts.ts";
+import { watchStore } from "./db/watchStore.ts";
+import { recoverWatchDeliveries } from "./watches/watchDelivery.ts";
+import {
+  setWatchPublisher,
+  startWatchPolling,
+} from "./watches/watchPolling.ts";
 import { startScheduledSession } from "./schedules/scheduledSessions.ts";
 import { answerScheduleRetargetRuntime } from "./schedules/scheduleUserCommands.ts";
 import {
@@ -2458,6 +2464,20 @@ server.listen(PORT, HOST, () => {
       claimedNewSession: (occurrence) => void startScheduledSession(occurrence),
     }),
   );
+  setWatchPublisher((sessionId) =>
+    hub.broadcastSessionWatches({
+      type: "sessionWatches",
+      sessionId,
+      watches: watchStore.summaries(sessionId),
+    }),
+  );
+  bootStep("Watch polling", () => {
+    const stop = startWatchPolling(recoverWatchDeliveries);
+    hub.registerLifecycleDrainParticipant({
+      closeAdmissions: stop,
+      drain: async () => {},
+    });
+  });
   // After recovery and the idle wiring: children that waited for a slot across
   // the restart start as the surviving work allows.
   bootStep("held direct peer starts", () => startHeldDirectPeersOnBoot());

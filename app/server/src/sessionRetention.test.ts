@@ -6,14 +6,19 @@
  */
 import assert from "node:assert/strict";
 import type { SessionListItem, ServerMessage } from "@assistant/shared";
-import { afterEach, test, vi } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { Connection } from "./connection.ts";
 import { getDb } from "./db/index.ts";
 import { peerPromptStore } from "./db/peerPromptStore.ts";
 import { sessionStore } from "./db/sessionStore.ts";
 import * as workflowStore from "./db/workflowStore.ts";
+import { watchStore, type WatchRecord } from "./db/watchStore.ts";
 import { hub } from "./hub.ts";
 import { listSessions, type LiveListInfo } from "./sessions.ts";
+import { FakeRuntimeDriver } from "./test/fakeRuntimeDriver.ts";
+import { deliverWatchEvent } from "./watches/watchDelivery.ts";
+import * as watchJira from "./watches/watchJira.ts";
+import { makeWatchPoller } from "./watches/watchPolling.ts";
 import { recordSessionRowTouches } from "./test/sessionRowTouches.ts";
 import {
   SESSION_AUTO_ARCHIVE_AFTER_MS,
@@ -42,7 +47,10 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
   getDb().exec("BEGIN");
-  for (const id of created.splice(0)) sessionStore.remove(id);
+  for (const id of created.splice(0)) {
+    watchStore.removeForSession(id);
+    sessionStore.remove(id);
+  }
   getDb().exec("COMMIT");
 });
 
@@ -106,6 +114,7 @@ const nobody = {
   now: NOW,
   viewed: new Set<string>(),
   runOwned: new Set<string>(),
+  watchTargets: new Set<string>(),
 };
 
 const select = (
@@ -245,6 +254,89 @@ test("the sweep archives old settled sessions in one batch with one row report, 
     touches.stop();
     hub.unregister(viewer);
   }
+});
+
+test("active Watches protect settled targets before a match and while delivery is pending", async () => {
+  const target = seed("watch-target", { settledAt: OLD });
+  const expiring = seed("watch-expired", { settledAt: OLD });
+  const paused = seed("watch-paused", { settledAt: OLD });
+  const manual = seed("watch-manual-archive", { settledAt: OLD });
+  const definition: WatchRecord["definition"] = {
+    name: "Wait for a reply",
+    source: {
+      kind: "jiraComment",
+      site: "fake.atlassian.net",
+      issueKey: "TEST-42",
+      issueId: "42",
+      start: { kind: "now" },
+    },
+    reaction: { kind: "promptSession", prompt: "Assess the reply." },
+    frequency: "once",
+    authority: { mode: "local", accountId: "self" },
+    expiresAtMs: OLD + 14 * DAY_MS,
+  };
+  const cursor = { createdAtMs: OLD };
+  const id = watchStore.create(
+    target,
+    { ...definition, expiresAtMs: NOW + 14 * DAY_MS },
+    cursor,
+    OLD,
+  );
+  watchStore.create(expiring, { ...definition, expiresAtMs: NOW }, cursor, OLD);
+  const pausedRow = watchStore.get(
+    watchStore.create(paused, definition, cursor, OLD),
+  )!;
+  watchStore.save(pausedRow, { ...pausedRow, state: "paused" });
+  const manualId = watchStore.create(manual, definition, cursor, OLD);
+  const connection = new Connection({
+    OPEN: 1,
+    readyState: 1,
+    send: () => undefined,
+  } as unknown as ConstructorParameters<typeof Connection>[0]);
+  await connection.handle({
+    type: "archiveSession",
+    id: manual,
+    archived: true,
+  });
+
+  const comments = [
+    { commentId: "2", createdAtMs: NOW, authorAccountId: "qa" },
+  ];
+  vi.spyOn(watchJira, "connectWatchJira").mockResolvedValue({
+    ...definition.source,
+    authority: definition.authority,
+    page: async () => ({ total: 1, comments }),
+    comment: async () => comments[0]!,
+    excerpt: async () => "Synthetic reply",
+    issue: async () => definition.source,
+    isCurrent: () => true,
+    assertCurrent: async () => {},
+  });
+  expect(new Set(await sweepSettledSessionArchive(NOW))).toEqual(
+    new Set([expiring, paused]),
+  );
+  await makeWatchPoller({ now: () => NOW }).tick(new AbortController().signal);
+  expect(watchStore.get(id)?.progress.delivery?.state).toBe("pending");
+  expect(await sweepSettledSessionArchive(NOW)).toEqual([]);
+  expect(sessionStore.get(target)?.archivedAt).toBeUndefined();
+  expect(sessionStore.get(manual)?.archivedAt).toBeDefined();
+
+  const manualDriver = new FakeRuntimeDriver(manual);
+  await deliverWatchEvent(manualDriver, () => true);
+  expect(manualDriver.promptTexts).toEqual([]);
+  expect(watchStore.get(manualId)?.progress.delivery?.state).toBe("pending");
+  const driver = new FakeRuntimeDriver(target);
+  await deliverWatchEvent(driver, () => true);
+  expect(driver.promptTexts).toHaveLength(1);
+  expect(watchStore.get(id)).toMatchObject({
+    state: "completed",
+    progress: { delivery: { state: "delivered" } },
+  });
+  sessionStore.setSettled(target, true, NOW);
+  expect(await sweepSettledSessionArchive(NOW)).toEqual([]);
+  expect(
+    await sweepSettledSessionArchive(NOW + SESSION_AUTO_ARCHIVE_AFTER_MS),
+  ).toEqual([target]);
 });
 
 test("a role session of a working-set Workflow Run stays, even while idle", async () => {

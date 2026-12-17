@@ -33,6 +33,7 @@ import {
 } from "../lib/appShellCacheStore.ts";
 import { createClientId } from "../lib/clientId.ts";
 import { createMutationLifecycle } from "../lib/mutationLifecycle.ts";
+import type { SessionWatch, WatchCommand } from "@assistant/shared/watches";
 import { localStore } from "../lib/localStore.ts";
 import { createIdleWriter, type IdleWriter } from "../lib/idleWriter.ts";
 import { announceMessage } from "../lib/messageAnnounce.ts";
@@ -690,6 +691,12 @@ export interface UIState {
    * only the draft fields it sent (`docs/schedules.md`, Web).
    */
   scheduleAttempts: Record<string, ScheduleAttempt>;
+  watchList: { sessionId: string; load: LoadState<SessionWatch[]> } | null;
+  watchMutation: {
+    sessionId: string;
+    requestId: string;
+    load: LoadState<true>;
+  } | null;
   /**
    * The history of each OPEN Schedule detail, keyed by id: present only while
    * that detail is mounted, never part of the topic (`docs/schedules.md`).
@@ -1211,6 +1218,8 @@ const emptyInitial: UIState = {
   scheduleListError: null,
   scheduleMutations: {},
   scheduleAttempts: {},
+  watchList: null,
+  watchMutation: null,
   scheduleHistory: {},
   compactionWindowEdits: {},
   initiativeDetails: {},
@@ -2202,6 +2211,13 @@ function isScheduleAction(action: Action): action is ScheduleAction {
 }
 
 type Action =
+  | { kind: "watchListRequested"; sessionId: string }
+  | {
+      kind: "watchMutation";
+      sessionId: string;
+      requestId: string;
+      load: LoadState<true>;
+    }
   | { kind: "status"; connected: boolean }
   | {
       kind: "server";
@@ -5564,6 +5580,31 @@ function withUnopenableSessions(state: UIState, msg: ServerMessage): UIState {
 }
 
 function reduceAssistantStateInner(state: UIState, action: Action): UIState {
+  if (action.kind === "watchListRequested") {
+    const load =
+      state.watchList?.sessionId === action.sessionId
+        ? state.watchList.load
+        : idle<SessionWatch[]>();
+    return {
+      ...state,
+      watchList: { sessionId: action.sessionId, load: beginLoad(load) },
+    };
+  }
+  if (action.kind === "watchMutation") {
+    if (
+      !isPending(action.load) &&
+      state.watchMutation?.requestId !== action.requestId
+    )
+      return state;
+    return {
+      ...state,
+      watchMutation: {
+        sessionId: action.sessionId,
+        requestId: action.requestId,
+        load: action.load,
+      },
+    };
+  }
   if (action.kind === "clearChatError") {
     // An announced failure leaves `error` set on purpose — it is the chat's
     // last outcome, not just a message that has been said. This RETIRES that
@@ -6743,6 +6784,20 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
     return state;
   }
   switch (msg.type) {
+    case "sessionWatches": {
+      const previous =
+        state.watchList?.sessionId === msg.sessionId
+          ? state.watchList.load
+          : idle<SessionWatch[]>();
+      return {
+        ...state,
+        watchList: {
+          sessionId: msg.sessionId,
+          load:
+            "error" in msg ? failFrom(previous, msg.error) : ready(msg.watches),
+        },
+      };
+    }
     case "ready":
       // The runtime-native `snapshot` (sent just before `ready` on load) is the
       // chat-load authority, so `ready` only sets app + session shell — it preserves
@@ -8133,6 +8188,9 @@ export interface AssistantActions {
   retrySchedules: () => void;
   /** A Schedule detail mounted or unmounted: its history read lives with it. */
   openScheduleHistory: (id: string) => void;
+  requestWatches: (sessionId: string) => void;
+  changeWatch: (sessionId: string, command: WatchCommand) => string | undefined;
+  claimWatchControls: (sessionId: string, visible: boolean) => void;
   closeScheduleHistory: (id: string) => void;
   /** The history error note's explicit Retry: one request at the held revision. */
   retryScheduleHistory: (id: string) => void;
@@ -8399,6 +8457,10 @@ export function useAssistant({
    * that arrives" consumed the wrong snapshot and left a genuine failure with
    * nothing to restore.
    */
+  const watchControlsRef = useRef<string>(undefined);
+  const watchLifecycleRef = useRef(
+    createMutationLifecycle<{ sessionId: string; topic?: never }>(),
+  );
   const mutationLifecycleRef = useRef(
     createMutationLifecycle<
       MutationContext,
@@ -8740,6 +8802,7 @@ export function useAssistant({
 
   useEffect(() => {
     const mutationLifecycle = mutationLifecycleRef.current;
+    const watchLifecycle = watchLifecycleRef.current;
     let disposed = false;
     let socketConnected = false;
     let frame: number | null = null;
@@ -8829,6 +8892,14 @@ export function useAssistant({
       }
       if (incoming.type === "hostMetricsSample") {
         applyHostMetricsSample(incoming.sample, Date.now());
+        return;
+      }
+      if (incoming.type === "error" && incoming.watchChange) {
+        if (incoming.requestId)
+          watchLifecycle.finish(incoming.requestId, {
+            type: "error",
+            message: incoming.message,
+          });
         return;
       }
       let msg = incoming;
@@ -9060,7 +9131,11 @@ export function useAssistant({
           (context) => context.pullRequestCardId === msg.card.id,
         );
       if (msg.type === "mutationSettled") {
-        mutationLifecycleRef.current.settle(msg.requestId);
+        if (watchLifecycle.get(msg.requestId)) {
+          watchLifecycle.settle(msg.requestId);
+          return;
+        }
+        mutationLifecycle.settle(msg.requestId);
         settingsRequestOwnersRef.current.delete(msg.requestId);
         // A skill write is answered HERE, not by its settings echo: the settle
         // is the only message that names the request, and by now that echo has
@@ -9414,6 +9489,7 @@ export function useAssistant({
             socket.send(subscribe);
           }
           mutationLifecycleRef.current.reconnect();
+          watchLifecycle.reconnect();
           // The re-declared skills subscription re-scans on the server, and the
           // rows already on screen are the ones that scan may correct.
           for (const library of LIBRARY_TOPICS)
@@ -9440,8 +9516,10 @@ export function useAssistant({
         // were never sent, so they keep their claims and deadlines and go out
         // on the next socket; only the writes a lost socket carried are
         // unknown.
-        if (lostConnection)
-          mutationLifecycleRef.current.disconnect(socket.unsentRequestIds());
+        if (lostConnection) {
+          mutationLifecycle.disconnect(socket.unsentRequestIds());
+          watchLifecycle.disconnect(socket.unsentRequestIds());
+        }
         // A history read lost with its socket failed; nothing is sent while
         // disconnected, and the reconnect catch-up re-arms it.
         for (const timer of scheduleHistoryTimersRef.current.values())
@@ -9499,6 +9577,7 @@ export function useAssistant({
       pendingFrameMessages = [];
       replicaTransport.dropRequests();
       mutationLifecycle.cleanup();
+      watchLifecycle.cleanup();
       for (const timer of lazyBlockRetryTimers) clearTimeout(timer);
       lazyBlockRetryTimers.clear();
       offMsg();
@@ -10814,6 +10893,63 @@ export function useAssistant({
       retrySchedules: () => {
         for (const message of replicaTransport.resync("schedules", []))
           send(message);
+      },
+      requestWatches: (sessionId) => {
+        if (!stateRef.current.connected) return;
+        dispatch({ kind: "watchListRequested", sessionId });
+        send({ type: "getSessionWatches", sessionId });
+      },
+      claimWatchControls: (sessionId, visible) => {
+        if (visible) watchControlsRef.current = sessionId;
+        else if (watchControlsRef.current === sessionId)
+          watchControlsRef.current = undefined;
+      },
+      changeWatch: (sessionId, command) => {
+        const current = stateRef.current;
+        if (
+          !current.connected ||
+          (current.watchMutation?.sessionId === sessionId &&
+            isPending(current.watchMutation.load))
+        )
+          return;
+        const requestId = watchLifecycleRef.current.start({
+          context: { sessionId },
+          timeoutMs: 55_000,
+          disconnected: () => {},
+          recover: () => {
+            if (stateRef.current.session?.sessionId === sessionId)
+              send({ type: "getSessionWatches", sessionId });
+          },
+          terminal: (outcome, _context, id) => {
+            const message =
+              outcome.type === "settled"
+                ? undefined
+                : outcome.type === "error"
+                  ? outcome.message
+                  : "No confirmation received. Check the Watch list before trying again.";
+            if (message && watchControlsRef.current !== sessionId) {
+              const title =
+                stateRef.current.sessions.find(
+                  (session) => session.id === sessionId,
+                )?.title || sessionId;
+              showToast(`Watches in ${title}: ${message}`, { tone: "error" });
+            }
+            dispatch({
+              kind: "watchMutation",
+              sessionId,
+              requestId: id,
+              load: message ? failed(message) : ready(true),
+            });
+          },
+        });
+        dispatch({
+          kind: "watchMutation",
+          sessionId,
+          requestId,
+          load: loading(),
+        });
+        send({ type: "changeSessionWatch", sessionId, requestId, command });
+        return requestId;
       },
       openScheduleHistory: (id) => {
         const holds = scheduleHistoryHoldsRef.current;

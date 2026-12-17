@@ -223,6 +223,39 @@ function checkRequiredFields(
 
 type Validator = (msg: Record<string, unknown>) => string | null;
 
+function watchCommandShape(command: Record<string, unknown>): boolean {
+  switch (command.kind) {
+    case "create":
+      return (
+        typeof command.name === "string" &&
+        command.name.length <= 120 &&
+        typeof command.issueKey === "string" &&
+        command.issueKey.length <= 100 &&
+        typeof command.prompt === "string" &&
+        command.prompt.length <= 8000 &&
+        (command.authorAccountId === undefined ||
+          (typeof command.authorAccountId === "string" &&
+            command.authorAccountId.length <= 128)) &&
+        (command.afterCommentId === undefined ||
+          (typeof command.afterCommentId === "string" &&
+            command.afterCommentId.length <= 32)) &&
+        (command.frequency === "once" || command.frequency === "continuous") &&
+        (command.expiresAtMs === undefined ||
+          (typeof command.expiresAtMs === "number" &&
+            Number.isSafeInteger(command.expiresAtMs)))
+      );
+    case "setPaused":
+    case "delete":
+      return (
+        typeof command.id === "string" &&
+        /^[a-f\d-]{36}$/.test(command.id) &&
+        (command.kind === "delete" || typeof command.paused === "boolean")
+      );
+    default:
+      return false;
+  }
+}
+
 interface MessageSpec {
   fields: Record<string, FieldSpec | OptionalFieldSpec>;
   refine?: Validator;
@@ -1519,6 +1552,15 @@ const REGISTRY = defineRegistry({
   archiveTask: fields({ id: STRING }, { archived: BOOLEAN, requestId: STRING }),
   deleteTask: fields({ id: STRING }, { requestId: STRING }),
   getTask: fields({ id: STRING, requestId: STRING }),
+  getSessionWatches: fields({ sessionId: STRING }),
+  changeSessionWatch: fields(
+    { sessionId: STRING, requestId: STRING, command: OBJECT },
+    {},
+    (msg) =>
+      watchCommandShape(msg.command as Record<string, unknown>)
+        ? null
+        : "Invalid Watch command",
+  ),
   updateSchedule: fields(
     { id: STRING, patch: OBJECT, requestId: STRING },
     {},

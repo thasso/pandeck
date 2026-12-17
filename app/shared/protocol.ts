@@ -86,6 +86,7 @@ import type {
   ScheduleTimingInput,
   ScheduleUserPatch,
 } from "./schedules.ts";
+import type { SessionWatch, WatchCommand } from "./watches.ts";
 import type {
   MemoryListFilter,
   MemoryListResult,
@@ -8728,6 +8729,13 @@ export type ClientMessage =
    */
   | { type: "archiveTask"; id: string; archived?: boolean; requestId?: string }
   | { type: "deleteTask"; id: string; requestId?: string }
+  | { type: "getSessionWatches"; sessionId: string }
+  | {
+      type: "changeSessionWatch";
+      sessionId: string;
+      requestId: string;
+      command: WatchCommand;
+    }
   /**
    * The user's edit of a Schedule (`docs/schedules.md`, Web). Only the fields
    * the user changed travel; a timing carries no zone, it keeps the stored
@@ -9046,6 +9054,9 @@ export type ServerMessage =
   | StateEventsMessage<"tasks", TaskSummary>
   | StateEventsMessage<"projects", ProjectSummary>
   | StateEventsMessage<"initiatives", InitiativeSummary>
+  | ({ type: "sessionWatches"; sessionId: string } & (
+      { watches: SessionWatch[] } | { error: string }
+    ))
   | StateEventsMessage<"schedules", ScheduleSummary>
   | StateEventsMessage<"background", BackgroundWorkItemSummary>
   | StateEventsMessage<"sessions", SessionListItem>
@@ -9721,6 +9732,8 @@ export type ServerMessage =
        * it, so a client waiting to show it stops waiting and says so.
        */
       sessionUnavailable?: true;
+      /** Refuses a Watch control, not a chat prompt or the session itself. */
+      watchChange?: true;
       /**
        * Set when this error is a PROMPT SEND that never ran, and carries the
        * `clientRequestId` that send arrived with — the same value the optimistic

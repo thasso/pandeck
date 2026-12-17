@@ -174,7 +174,93 @@ it("uses Jira's real decoder bound after growth and logs only the fixed unsafe c
   ).toBe(false);
 }, 30_000);
 
-it("allows all eight routes and repeated account ids", async () => {
+it("admits Watch comment GETs only with the bounded shape and bound account", async () => {
+  const comment = {
+    id: "9",
+    created: "2026-03-01T10:00:00Z",
+    author: { accountId: "someone", emailAddress: "private" },
+    body: "external comment",
+  };
+  const fetch = vi.fn(async (url: URL, init: RequestInit) => {
+    expect(init.redirect).toBe("error");
+    if (url.pathname.endsWith("/myself"))
+      return Response.json({ accountId: "watcher" });
+    expect(url.searchParams.has("watchAccountId")).toBe(false);
+    if (url.pathname.endsWith("/comment/9")) return Response.json(comment);
+    return Response.json({
+      startAt: 0,
+      maxResults: 50,
+      total: 1,
+      comments: [comment],
+    });
+  });
+  vi.stubGlobal("fetch", fetch);
+  const api = createJiraApi(() => {});
+  const c = caller(request.site, true, syntheticEchoSecret("watch"));
+  const page: JiraApiRequest = {
+    ...request,
+    path: "/rest/api/3/issue/42/comment",
+    query: {
+      startAt: "0",
+      maxResults: "50",
+      orderBy: "-created",
+      watchAccountId: "watcher",
+    },
+  };
+  const get: JiraApiRequest = {
+    ...request,
+    path: "/rest/api/3/issue/42/comment/9",
+    query: { watchAccountId: "watcher" },
+  };
+  for (const bad of [
+    { ...page, method: "POST" as const },
+    { ...page, body: {} },
+    { ...page, query: { ...page.query, maxResults: "1000" } },
+    { ...page, query: { ...page.query, orderBy: ["-created"] } },
+    { ...page, query: { ...page.query, expand: "renderedBody" } },
+    { ...get, path: "/rest/api/3/issue/TEST-42/comment/9" },
+    { ...get, query: {} },
+  ])
+    expect(await api(bad, c)).toEqual({ ok: false, code: "jira_not_allowed" });
+  expect(c.credential).not.toHaveBeenCalled();
+  expect(await api(get, caller("elsewhere.atlassian.net"))).toEqual({
+    ok: false,
+    code: "jira_other_site",
+  });
+  expect(fetch).not.toHaveBeenCalled();
+  const wrongAccount = await api(
+    { ...get, query: { watchAccountId: "other" } },
+    c,
+  );
+  expect(wrongAccount).toEqual({ ok: false, code: "jira_rejected" });
+  expect(fetch).toHaveBeenCalledTimes(1); // only myself, never the source
+  const answer = await api(page, c);
+  expect(answer.ok).toBe(true);
+  if (answer.ok)
+    expect(JSON.parse(answer.body)).toEqual({
+      startAt: 0,
+      maxResults: 50,
+      total: 1,
+      comments: [
+        {
+          id: comment.id,
+          created: comment.created,
+          author: { accountId: "someone" },
+        },
+      ],
+    });
+  const exact = await api(get, c);
+  expect(exact.ok).toBe(true);
+  if (exact.ok)
+    expect(JSON.parse(exact.body)).toEqual({
+      id: comment.id,
+      created: comment.created,
+      author: { accountId: "someone" },
+      body: comment.body,
+    });
+});
+
+it("allows the existing Jira routes and repeated account ids", async () => {
   const fetch = vi.fn(async () => new Response("{}"));
   vi.stubGlobal("fetch", fetch);
   const api = createJiraApi(() => {});

@@ -5435,14 +5435,25 @@ Accepted residuals:
   bulkfetch and search use POST, both read-only. Query keys are `fields` for
   issue.get and `accountId`, `startAt`, `maxResults` for user.bulk, with
   repeated account ids preserved. Other routes take no query. This grants no
-  authority beyond the user's existing Jira tools.
+  authority beyond the user's existing Jira tools. [Session Watches](watches.md)
+  also admit `comment.page` and `comment.get` on numeric issue IDs. Both are
+  GET-only and require a `watchAccountId` binding (checked using `myself` and
+  the same credential, not forwarded as an upstream query). The page route
+  allows a bounded numeric offset, `maxResults=50` and `orderBy=-created`; the
+  exact-comment route takes a numeric comment ID and no other query keys. These
+  calls reject redirects and cap the response before JSON parsing. The page
+  answer carries pagination and comment IDs, creation times and author account
+  IDs only; the exact read also carries the body for transient context. An older
+  edge refuses these routes without a local fallback.
 
   Eight slots per client are held through answer settlement, including a failed
   answer. A paused peer is disconnected at the answer drain bound. A ninth call
   gets `jira_busy` before any vault read. Upstream calls have a 30 s deadline.
   Pandeck queues eight in flight and 256 waiting, bounds each started call at 40
-  s excluding queue wait, and retries busy after 250/500/1000 ms only. Answers
-  are `{ok:true, body}` or `{ok:false, code, status?}`. Fixed codes are
+  s excluding queue wait, and retries busy after 250/500/1000 ms only. For Watch
+  reads, the client checks that Jira is still enabled and the connection still
+  matches before dispatch, including after a queue or retry wait. Answers are
+  `{ok:true, body}` or `{ok:false, code, status?}`. Fixed codes are
   `jira_not_allowed`, `jira_busy`, `jira_other_site`, `jira_not_connected`,
   `jira_rejected`, `jira_vault_unavailable`, `jira_http`, `result_too_large`,
   `timeout`, `cancelled`, `failed`. Only `jira_http` carries an upstream status;

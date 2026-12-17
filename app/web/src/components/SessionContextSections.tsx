@@ -106,6 +106,7 @@ interface SessionContextSectionsProps {
    * host only when the session has Schedules.
    */
   schedulesSection?: ReactNode;
+  watchesSection?: ReactNode;
   /** Frozen library skill names; defined (possibly empty) for coding sessions. */
   activeSkills?: string[] | undefined;
   /** Loads of those skills' bodies, newest last. */
@@ -149,6 +150,7 @@ export function SessionContextSections({
   agent,
   onOpenAgent,
   schedulesSection,
+  watchesSection,
   activeSkills,
   skillInvocations,
   skillLibrary,
@@ -185,6 +187,7 @@ export function SessionContextSections({
       )}
 
       {schedulesSection}
+      {watchesSection}
 
       {activeSkills !== undefined && (
         <ActiveSkillsSection

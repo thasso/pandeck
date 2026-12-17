@@ -228,6 +228,11 @@ import { publishSkillLibrary } from "./skills/skillLibrary.ts";
 import { publishAgentLibrary } from "./agents/agentLibraryList.ts";
 import { projectStore } from "./db/projectStore.ts";
 import { scheduleStore } from "./db/scheduleStore.ts";
+import { WatchCapacityError, watchStore } from "./db/watchStore.ts";
+import {
+  changeSessionWatch,
+  WatchCommandError,
+} from "./watches/watchCommands.ts";
 import {
   deleteScheduleAsUser,
   scheduleHistoryForUser,
@@ -1268,6 +1273,53 @@ export class Connection implements Viewer {
         return this.onSetSchedulesPaused(msg.paused);
       case "getScheduleHistory":
         return this.onGetScheduleHistory(msg.id, msg.requestId);
+      case "getSessionWatches": {
+        const { sessionId } = msg;
+        if (this.viewingSessionId() !== sessionId) {
+          this.send({
+            type: "sessionWatches",
+            sessionId,
+            error: "Open the session to see its Watches.",
+          });
+          return;
+        }
+        try {
+          this.send({
+            type: "sessionWatches",
+            sessionId,
+            watches: watchStore.summaries(sessionId),
+          });
+        } catch {
+          this.send({
+            type: "sessionWatches",
+            sessionId,
+            error: "Couldn't open this session's Watches.",
+          });
+        }
+        return;
+      }
+      case "changeSessionWatch": {
+        const { sessionId, command } = msg;
+        try {
+          await changeSessionWatch(
+            sessionId,
+            command,
+            () => !this.disposed && this.viewingSessionId() === sessionId,
+          );
+        } catch (error) {
+          this.send({
+            type: "error",
+            target: { type: "session", id: sessionId },
+            watchChange: true,
+            message:
+              error instanceof WatchCommandError ||
+              error instanceof WatchCapacityError
+                ? error.message
+                : "Couldn't save this Watch. Try again.",
+          });
+        }
+        return;
+      }
       case "listComments":
         return this.onListComments(msg.target, msg.requestId);
       case "unwatchComments": {
@@ -5169,6 +5221,7 @@ export class Connection implements Viewer {
       (sessionId: string) => projectStore.forgetSessionProject(sessionId),
       // Deleted targets delete the Schedules that target them.
       (sessionId: string) => scheduleStore.deleteForTarget(sessionId),
+      (sessionId: string) => watchStore.removeForSession(sessionId),
       // A session a new-session Schedule started keeps that Schedule and its
       // history; only the link goes.
       (sessionId: string) => scheduleStore.unlinkDeletedSession(sessionId),

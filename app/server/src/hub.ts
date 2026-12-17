@@ -345,6 +345,18 @@ class SessionHub {
       if (reads(sessionId)) this.sessionStateChanged(sessionId);
   }
 
+  /** Watch status is scoped to the session already held by each viewer. */
+  broadcastSessionWatches(
+    message: Extract<ServerMessage, { type: "sessionWatches" }>,
+  ): void {
+    sendToEach(
+      [...this.connections].filter(
+        (viewer) => viewer.viewingSessionId?.() === message.sessionId,
+      ),
+      message,
+    );
+  }
+
   /** The sessions some connected viewer is showing right now. */
   viewedSessionIds(): Set<string> {
     const ids = new Set<string>();
