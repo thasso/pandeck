@@ -4,6 +4,7 @@ import {
 } from "../gitCheckStatus.ts";
 import {
   repositoryCapabilitiesFor,
+  type CheckReadOptions,
   type GitHostingCheck,
   type GitHostingProvider,
   type GitHostingRefChecks,
@@ -217,10 +218,12 @@ export function createPullRequestCheckWatchTool(options: {
       } = checkWaitBounds(options.providerName, params);
       const resolved = await options.resolve(params.repo, ctx.signal);
       const watch = startCheckWatch();
+      // Only a wait's polls observe; a current snapshot is its own read.
       const observe = observePullRequest(
         resolved.provider,
         number,
         options.providerName,
+        wait,
       );
       const report = async (
         outcome: WatchOutcome<PullRequestCheckSnapshot>,
@@ -298,6 +301,7 @@ export function createPullRequestCheckWatchTool(options: {
               jobProvider.provider,
               number,
               options.providerName,
+              true,
             ),
             wait: true,
             timeoutMs: budget.timeoutMs,
@@ -457,6 +461,7 @@ function observePullRequest(
   provider: GitHostingProvider,
   number: number,
   providerName: string,
+  observation: boolean,
 ): () => Promise<CheckObservation<PullRequestCheckSnapshot>> {
   return async () => {
     const detail = await provider.pullRequestDetail(number);
@@ -466,7 +471,7 @@ function observePullRequest(
       throw new Error(
         `${providerName} pull request #${number} has no head commit SHA.`,
       );
-    const checks = await provider.refChecks(detail.headSha);
+    const checks = await provider.refChecks(detail.headSha, { observation });
     const rateLimitRemaining = provider.rateLimit?.()?.remaining;
     return {
       snapshot: { detail, checks, checksFinished: checksAreFinished(checks) },
@@ -636,17 +641,19 @@ function compactCheck(
  * This is the shared readiness path — the watch tools above report it, and
  * `worktree_finish_pull_request` re-runs it immediately before merging rather
  * than trusting a model's memory of a previous answer. One function, so the two
- * can never disagree about what "ready" means.
+ * can never disagree about what "ready" means. Only a waiting poll passes
+ * `observation`; the read before a merge is always fresh.
  */
 export async function readPullRequestReadiness(
   provider: GitHostingProvider,
   number: number,
+  options?: CheckReadOptions,
 ): Promise<PullRequestReadiness> {
   const detail = await provider.pullRequestDetail(number);
   if (!detail) throw new Error(`Pull request #${number} could not be read.`);
   if (!detail.headSha)
     throw new Error(`Pull request #${number} has no head commit SHA.`);
-  const checks = await provider.refChecks(detail.headSha);
+  const checks = await provider.refChecks(detail.headSha, options);
   const review =
     detail.state === "open" ? await provider.pullRequestReview(number) : null;
   return evaluatePullRequestReadiness(detail, checks, review);

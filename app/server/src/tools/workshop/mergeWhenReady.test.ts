@@ -275,6 +275,23 @@ test("pending admits immediately with no reservation, then commits exactly once 
   expect(f.release).toHaveBeenCalledTimes(1);
 });
 
+test("only the job's waiting polls may share CI reads; preflight and the final read stay fresh", async () => {
+  const f = setup();
+  await f.run(f.params, f.ctx, f.ops);
+  vi.mocked(f.ops.readiness)
+    .mockImplementationOnce(async () => f.pending())
+    .mockImplementation(async () => f.ready());
+  expect((await f.job()).payload).toMatchObject({ status: "merged" });
+  const calls = vi.mocked(f.ops.readiness).mock.calls;
+  // Preflight, two job polls (pending, then ready), then the core's re-read.
+  expect(calls.map((call) => call[2])).toEqual([
+    { observation: false },
+    { observation: true },
+    { observation: true },
+    undefined,
+  ]);
+});
+
 test("terminal first observations and inline completion both release STARTING", async () => {
   const f = setup();
   const red = f.ready();

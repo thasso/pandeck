@@ -296,7 +296,8 @@ async function pollCard(cardId: string): Promise<void> {
     return;
   }
 
-  const rawCi = await provider.ciStatus(detail.headSha);
+  // An observation: it may share an identical read a wait is making.
+  const rawCi = await provider.ciStatus(detail.headSha, { observation: true });
   const review =
     detail.state === "open" ? await provider.pullRequestReview(number) : null;
   const ci = ciBesideReviewGates(rawCi, review);

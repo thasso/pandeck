@@ -1745,6 +1745,25 @@ answers carry budgets of their own and are skipped — keeping the lowest
 remainder per window, since parallel reads answer out of order. The GitHub
 provider exposes it as `rateLimit()`.
 
+Observers of one exact commit's CI share the check-runs and commit-status pair
+(`githubCheckObservations.ts`). The card poll, PR check waits, `wait` polls of
+`github_get_ref_checks` on a full commit SHA (server token only), and the
+merge-when-ready job's waiting polls pass `observation`, and every other read
+stays the caller's own: one-shots, user refreshes, the merge-when-ready
+preflight and the managed finish core's final readiness read. Reads share only
+for the same repository and lowercase 40-hex commit, made the same way: the same
+token (kept as a hash) and API root, or the same gateway transport object (so
+the same route and tool tag) under the same known login. Stateless configs, an
+unknown gateway login and tool-tagged ref reads never share. Overlapping
+observers join one in-flight read; a caller that aborts leaves at once, and the
+last one out aborts the request, so a later read starts afresh. A token read's
+answer that is complete and still `pending` is also reused for 10 seconds from
+the read's start (at most 32 answers, none over 64 KiB); failures, truncated,
+empty and concluded answers are never kept, gateway answers never, and a newer
+answer replaces an older one. A conclusion can therefore reach an observer up to
+10 seconds late, never a stale green. Budgets, cadences and ETags are unchanged,
+and each consumer still reads `rateLimit()` itself.
+
 A stateless token config (`stateless: true`, the gateway edge's per-call user
 token) is the exception: no ETag, rate entry or login is read or kept for it,
 its principal is `"stateless"`, it is sent only to `https://api.github.com`, and
