@@ -80,6 +80,16 @@ export function isSettingsRequestId(requestId: string): boolean {
 /** The failure-home claim of About's Replace dialog while it is open. */
 export const GATEWAY_REPLACE_CONTROL = "gateway-settings-replace";
 
+/**
+ * The home of a settings request no control draws in place (F021): an
+ * ordinary save, a skill toggle, an integration section, a Pause all whose
+ * lifecycle has ended, or any settings request whose owner record is gone.
+ * No surface claims it, so its timeout or refusal is always its toast. As a
+ * control key it is judged by the claimed controls alone, so no other claim,
+ * a staged first send's included, can take it.
+ */
+export const SETTINGS_TOAST_CONTROL = "settings-toast";
+
 // User-approved copy (Task-1652 design brief S1-S8, S12, S14 and the PR3
 // answers C1-C9). Binding verbatim: change only with the user's decision.
 export const SOURCE_GATEWAY_LABEL = "Gateway"; // S1

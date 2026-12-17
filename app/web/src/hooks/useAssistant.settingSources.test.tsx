@@ -59,9 +59,11 @@ class EchoSocket {
 
 let root: Root | null = null;
 let latest: ReturnType<typeof useAssistant> | null = null;
+/** The panel's connection unless a test mounts the main one (F021). */
+let isolated = true;
 
 function Harness() {
-  latest = useAssistant({ isolated: true });
+  latest = useAssistant({ isolated });
   return null;
 }
 
@@ -95,6 +97,7 @@ afterEach(() => {
   act(() => root?.unmount());
   root = null;
   latest = null;
+  isolated = true;
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -1126,5 +1129,238 @@ describe("F019 a settings message leaves the chat's failure alone", () => {
     });
     expect(latest!.state.error).toBe(FAILURE);
     expect(shell().retryable).toBe(true);
+  });
+});
+
+/** Remounts the hook as the app's MAIN connection, with a fresh socket. */
+async function mountMain(): Promise<void> {
+  act(() => root?.unmount());
+  EchoSocket.instances = [];
+  isolated = false;
+  root = createRoot(document.createElement("div"));
+  await act(async () => {
+    root!.render(<Harness />);
+    await Promise.resolve();
+  });
+}
+
+/**
+ * A staged first send on screen, in flight or failed with its Retry: it
+ * claims every failure that names nothing (`arrivalHasHome`), plus `controls`.
+ */
+function stagedSendClaim(...controls: string[]) {
+  setFailureHomes({
+    viewedSessionId: null,
+    stagedSend: { sessionId: null },
+    openObjects: { project: [], task: [], schedule: [] },
+    controls,
+  });
+}
+
+describe("F021 a settings arrival keeps its own home on the main connection", () => {
+  const TIMED: [string, ClientMessage["type"], () => void][] = [
+    ...INTEGRATION_SAVES.map(
+      (action) =>
+        [
+          action,
+          action,
+          () =>
+            (latest!.actions[action] as (patch: unknown) => void)({
+              enabled: true,
+            }),
+        ] as [string, ClientMessage["type"], () => void],
+    ),
+    ...SAVE_AND_TEST.map(
+      ([action]) =>
+        [action, action, () => latest!.actions[action]({ enabled: true })] as [
+          string,
+          ClientMessage["type"],
+          () => void,
+        ],
+    ),
+    [
+      "updateSettings",
+      "updateSettings",
+      () =>
+        latest!.actions.updateSettings({
+          profile: { displayName: "Synthetic" },
+        } as Partial<AppSettings>),
+    ],
+    [
+      "setSkillEnabled",
+      "updateSettings",
+      () => latest!.actions.setSkillEnabled("synthetic-skill", true),
+    ],
+  ];
+
+  beforeEach(mountMain);
+
+  it.each(TIMED)(
+    "%s: its timeout is its toast, once, while a staged first send claims what names nothing",
+    async (_name, type, start) => {
+      const socket = await connect();
+      vi.useFakeTimers();
+      await act(async () => start());
+      expect(sentOf(socket, type)).toHaveLength(1);
+      stagedSendClaim();
+      await act(async () => vi.advanceTimersByTime(30_000));
+      expect(toasts).toEqual([NO_ANSWER]);
+      expect(latest!.state.error).toBeNull();
+      await act(async () => vi.advanceTimersByTime(60_000));
+      expect(toasts).toEqual([NO_ANSWER]);
+    },
+  );
+
+  it.each(
+    TIMED.flatMap(([name, type, start]) =>
+      (
+        [
+          ["S8", S8],
+          ["G1", G1],
+        ] as const
+      ).map(([label, message]) => [name, label, type, start, message] as const),
+    ),
+  )(
+    "%s: a late %s refusal after its timeout is its toast, once, during a staged first send",
+    async (_name, _label, type, start, message) => {
+      const socket = await connect();
+      vi.useFakeTimers();
+      await act(async () => start());
+      const requestId = requestIdOf(socket, type);
+      stagedSendClaim();
+      await act(async () => vi.advanceTimersByTime(30_000));
+      await receive(socket, { type: "error", message, requestId });
+      expect(toasts).toEqual([NO_ANSWER, message]);
+      expect(latest!.state.error).toBeNull();
+    },
+  );
+
+  it.each(TIMED)(
+    "%s: a refusal before its deadline is its toast during a staged first send",
+    async (_name, type, start) => {
+      const socket = await connect();
+      await act(async () => start());
+      stagedSendClaim();
+      await receive(socket, {
+        type: "error",
+        message: S8,
+        requestId: requestIdOf(socket, type),
+      });
+      expect(toasts).toEqual([S8]);
+      expect(latest!.state.error).toBeNull();
+    },
+  );
+
+  it("a late Pause all refusal after its timeout is its toast during a staged first send", async () => {
+    const socket = await connect();
+    vi.useFakeTimers();
+    claim(PAUSE_CONTROL);
+    await act(async () => latest!.actions.setSchedulesPaused(true));
+    const requestId = requestIdOf(socket, "setSchedulesPaused");
+    await act(async () => vi.advanceTimersByTime(30_000));
+    // Its timeout is in place on the switch: no toast.
+    expect(toasts).toEqual([]);
+    stagedSendClaim(PAUSE_CONTROL);
+    await receive(socket, { type: "error", message: G1, requestId });
+    expect(toasts).toEqual([G1]);
+    expect(latest!.state.error).toBeNull();
+  });
+
+  it("Pause all keeps its control home: in place while on screen, else its toast", async () => {
+    const socket = await connect();
+    stagedSendClaim(PAUSE_CONTROL);
+    await act(async () => latest!.actions.setSchedulesPaused(true));
+    await receive(socket, {
+      type: "error",
+      message: G1,
+      requestId: requestIdOf(socket, "setSchedulesPaused"),
+    });
+    expect(toasts).toEqual([]);
+    expect(latest!.state.scheduleMutations[PAUSE_CONTROL]).toMatchObject({
+      status: "error",
+      error: G1,
+    });
+    vi.useFakeTimers();
+    stagedSendClaim();
+    await act(async () => latest!.actions.setSchedulesPaused(false));
+    await act(async () => vi.advanceTimersByTime(30_000));
+    expect(toasts).toEqual([NO_ANSWER]);
+  });
+
+  it("a live override control still wins: in place on screen, its toast once it has left", async () => {
+    const socket = await connect();
+    vi.useFakeTimers();
+    stagedSendClaim(CONTROL);
+    await act(async () => latest!.actions.setSettingOverride(PATHS));
+    const first = requestIdOf(socket, "setSettingOverride");
+    await act(async () => vi.advanceTimersByTime(30_000));
+    expect(toasts).toEqual([]);
+    await receive(socket, { type: "error", message: S8, requestId: first });
+    expect(toasts).toEqual([]);
+    stagedSendClaim();
+    await act(async () => latest!.actions.setSettingOverride(PATHS));
+    const second = requestIdOf(socket, "setSettingOverride");
+    await act(async () => vi.advanceTimersByTime(30_000));
+    expect(toasts).toEqual([NO_ANSWER]);
+    await receive(socket, { type: "error", message: G1, requestId: second });
+    expect(toasts).toEqual([NO_ANSWER, G1]);
+    expect(latest!.state.error).toBeNull();
+  });
+
+  it("a refusal whose owner record was dropped is still the settings' toast", async () => {
+    const socket = await connect();
+    vi.useFakeTimers();
+    await act(async () =>
+      latest!.actions.updateGoogleSettings({ enabled: true }),
+    );
+    const first = requestIdOf(socket, "updateGoogleSettings");
+    await act(async () => vi.advanceTimersByTime(30_000));
+    for (let i = 0; i < 65; i++)
+      await act(async () =>
+        latest!.actions.updateSettings({
+          profile: { displayName: `Synthetic ${i}` },
+        } as Partial<AppSettings>),
+      );
+    await act(async () => vi.advanceTimersByTime(30_000));
+    toasts.length = 0;
+    stagedSendClaim();
+    await receive(socket, { type: "error", message: S8, requestId: first });
+    expect(toasts).toEqual([S8]);
+    expect(latest!.state.error).toBeNull();
+  });
+
+  it("the staged first send still owns its own failures", async () => {
+    const socket = await connect();
+    stagedSendClaim();
+    await receive(socket, { type: "error", message: "Synthetic refusal" });
+    expect(toasts).toEqual([]);
+    expect(latest!.state.error).toBe("Synthetic refusal");
+    await receive(socket, {
+      type: "error",
+      message: "Synthetic other refusal",
+      requestId: "synthetic-unrelated",
+    });
+    expect(toasts).toEqual([]);
+    expect(latest!.state.error).toBe("Synthetic other refusal");
+  });
+
+  it("a panel connection never had the staged claim: its timeout is its toast too", async () => {
+    act(() => root?.unmount());
+    EchoSocket.instances = [];
+    isolated = true;
+    root = createRoot(document.createElement("div"));
+    await act(async () => {
+      root!.render(<Harness />);
+      await Promise.resolve();
+    });
+    const socket = await connect();
+    vi.useFakeTimers();
+    await act(async () =>
+      latest!.actions.updateGoogleSettings({ enabled: true }),
+    );
+    expect(sentOf(socket, "updateGoogleSettings")).toHaveLength(1);
+    stagedSendClaim();
+    await act(async () => vi.advanceTimersByTime(30_000));
+    expect(toasts).toEqual([NO_ANSWER]);
   });
 });

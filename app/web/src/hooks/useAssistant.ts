@@ -222,6 +222,7 @@ import {
   REPLACE_DONE_TOAST,
   REPLACE_FAILED_TEXT,
   SETTINGS_REQUEST_ID_PREFIX,
+  SETTINGS_TOAST_CONTROL,
   settingOverrideControl,
   settingOverrideKey,
   settingSourcesOf,
@@ -9188,7 +9189,8 @@ export function useAssistant({
         // touches the chat's streams or run state. The id's prefix keeps that
         // true once the bounded owner record has dropped the request. A
         // pending write with a domain control (Pause all) is that control's,
-        // below.
+        // below. One with no control of its own is keyed to its toast, so no
+        // other claim, a staged first send's included, takes it (F021).
         if (
           mutation?.control === undefined &&
           (settingsOwner !== undefined || isSettingsRequestId(msg.requestId))
@@ -9204,7 +9206,7 @@ export function useAssistant({
             msg,
             stateRef.current,
             arrivalConnectionRef.current,
-            settingsOwner?.control,
+            settingsOwner?.control ?? SETTINGS_TOAST_CONTROL,
           );
           return;
         }
@@ -9542,7 +9544,8 @@ export function useAssistant({
     /**
      * A settings request's terminal (F018): a copy still waiting for a socket
      * never goes. A timeout is said where the same save's refusal would be,
-     * its toast, unless the sender shows its own (`announceTimeout` false).
+     * its control or its toast (F021), unless the sender shows its own
+     * (`announceTimeout` false).
      */
     const endSettingsRequest = (
       outcome: { type: string },
@@ -9555,6 +9558,8 @@ export function useAssistant({
           { type: "error", message: SERVER_DID_NOT_ANSWER },
           stateRef.current,
           arrivalConnectionRef.current,
+          settingsRequestOwnersRef.current.get(requestId)?.control ??
+            SETTINGS_TOAST_CONTROL,
         );
     };
     /**

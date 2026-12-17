@@ -511,18 +511,23 @@ its own copy. One already sent keeps whatever the box did with it. An ordinary
 save's, a skill toggle's or an integration section's timeout is a toast, "The
 server did not answer. Try again."; Pause all's stays on its control. A settings
 request keeps its owner after its terminal, so a late refusal still goes to its
-control (in place, or a toast when it has left). Every settings request's id
-starts with `settings:` (overrides, Replace, `updateSettings`, skill toggles,
-each integration section's `update*Settings`, Jira, Confluence and Tempo's
-save-and-test, which save before they test, and Schedules' Pause all), so once
-the bounded owner record (64) has dropped a request its refusal is still a
-settings toast. The other six sections' save-and-test answers a client-mode
-failure in its status, or in an `error` naming its integration, so it carries no
-request id. No settings failure, an ordinary save's or a skill toggle's
-included, is ever the viewed chat's error or ends its streams or run state. Nor
-does settings traffic clear the chat's error: not a save as it starts, not its
-echo, not a projection-only `settings` message (gateway link down or back, a
-newer copy time), so a failed first send keeps its Retry.
+control (in place, or a toast when it has left). A settings request with no
+control of its own, or whose owner record is gone, is keyed to its toast
+(`SETTINGS_TOAST_CONTROL`), so a new chat's first send on screen, which claims
+every failure that names nothing, never takes its timeout or refusal. Every
+settings request's id starts with `settings:` (overrides, Replace,
+`updateSettings`, skill toggles, each integration section's `update*Settings`,
+Jira, Confluence and Tempo's save-and-test, which save before they test, and
+Schedules' Pause all), so once the bounded owner record (64) has dropped a
+request its refusal is still a settings toast. The other six sections'
+save-and-test answers a client-mode failure in its status, or in an `error`
+naming its integration, so it carries no request id. No settings failure, an
+ordinary save's or a skill toggle's included, is ever the viewed chat's error or
+ends its streams or run state. Neither a `settings` message (a save's echo, or a
+projection-only one: gateway link down or back, a newer copy time) nor the start
+of an ordinary save, a skill toggle or Pause all clears the chat's error, so a
+failed first send keeps its Retry. An integration section's status reply (its
+Test or Save and test result) still clears it.
 
 **Offline note.** While `state` is `offline` and the box follows a profile, the
 top of the page shows S7, with `{time}` from `receivedAt` in local time. It is a
