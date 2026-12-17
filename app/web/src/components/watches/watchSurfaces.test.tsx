@@ -1,0 +1,669 @@
+// @vitest-environment jsdom
+/**
+ * The Watches page, a Watch's detail and the session header chip as rendered
+ * (`docs/watches.md`, Web): cross-session controls without opening the
+ * session, the Current/Ended filter, the detail read held while open, the
+ * pending-match lock on prompt and run, a versioned save, an in-place refusal
+ * with a way back to the current settings, and not-found.
+ *   cd app/web && pnpm exec vitest run src/components/watches/watchSurfaces.test.tsx
+ */
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { WatchDetail, WatchSummary } from "@assistant/shared/watches";
+import type { UIState } from "../../hooks/useAssistant.ts";
+import { failed, loading, ready, type LoadState } from "../../lib/loadState.ts";
+import { DialogProvider } from "../common/dialogs.tsx";
+import { WatchDetailPage } from "./WatchDetailPage.tsx";
+import { WatchesPage } from "./WatchesPage.tsx";
+import { WatchHeaderChip } from "./WatchHeaderChip.tsx";
+
+(
+  globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: Root;
+let container: HTMLDivElement;
+let nextRequest = 0;
+const changeWatch = vi.fn(() => `request-${++nextRequest}`);
+const claimWatchControls = vi.fn();
+const loadWatchDetail = vi.fn();
+const releaseWatchDetail = vi.fn();
+const onOpen = vi.fn();
+const onRetry = vi.fn();
+const actions = {
+  changeWatch,
+  claimWatchControls,
+  loadWatchDetail,
+  releaseWatchDetail,
+};
+
+beforeEach(() => {
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  vi.clearAllMocks();
+  nextRequest = 0;
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.unstubAllGlobals();
+});
+
+function summary(
+  partial: Partial<WatchSummary> & { id: string },
+): WatchSummary {
+  return {
+    sessionId: "session-1",
+    name: `Watch ${partial.id}`,
+    source: {
+      kind: "jiraComment",
+      site: "fake.atlassian.net",
+      issueKey: "TEST-1",
+      issueId: "1",
+    },
+    frequency: "once",
+    state: "active",
+    lastCheckedAtMs: 1_800_000_000_000,
+    ...partial,
+  };
+}
+
+function detailOf(id: string, partial: Partial<WatchDetail> = {}): WatchDetail {
+  return {
+    id,
+    version: 2,
+    name: "QA reply",
+    frequency: "once",
+    source: {
+      kind: "jiraComment",
+      site: "fake.atlassian.net",
+      issueKey: "TEST-1",
+      issueId: "1",
+      authorAccountId: "qa-account",
+      start: { kind: "afterComment", commentId: "11" },
+    },
+    prompt: "Assess the reply.",
+    history: [],
+    ...partial,
+  };
+}
+
+const text = () => document.body.textContent ?? "";
+
+function buttonNamed(name: string): HTMLButtonElement {
+  const button = [...document.body.querySelectorAll("button")].find(
+    (element) =>
+      element.getAttribute("aria-label") === name ||
+      element.textContent?.trim() === name,
+  );
+  if (!button) throw new Error(`No button named ${name}`);
+  return button;
+}
+
+function field<T extends HTMLElement>(label: string): T {
+  const found = [...document.body.querySelectorAll("label")].find(
+    (element) => element.textContent?.trim() === label,
+  );
+  const target = found && document.getElementById(found.htmlFor);
+  if (!target) throw new Error(`No field labelled ${label}`);
+  return target as T;
+}
+
+function typeInto(
+  element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+  value: string,
+) {
+  const setter = Object.getOwnPropertyDescriptor(
+    Object.getPrototypeOf(element),
+    "value",
+  )!.set!;
+  act(() => {
+    setter.call(element, value);
+    element.dispatchEvent(
+      new Event(element instanceof HTMLSelectElement ? "change" : "input", {
+        bubbles: true,
+      }),
+    );
+  });
+}
+
+describe("the Watches page", () => {
+  function renderPage(
+    watches: WatchSummary[] | undefined,
+    mutations: UIState["watchMutations"] = {},
+  ) {
+    act(() =>
+      root.render(
+        <DialogProvider>
+          <WatchesPage
+            watches={watches ?? []}
+            answered={watches !== undefined}
+            listError={null}
+            onRetry={onRetry}
+            connected
+            mutations={mutations}
+            actions={actions}
+            onOpen={onOpen}
+          />
+        </DialogProvider>,
+      ),
+    );
+  }
+
+  it("lists every session's current Watches and controls them in place", async () => {
+    renderPage(undefined);
+    expect(text()).not.toContain("No current Watches");
+    renderPage([
+      summary({ id: "w1", name: "Alpha" }),
+      summary({
+        id: "w2",
+        name: "Bravo",
+        sessionId: "session-2",
+        state: "paused",
+        checkError: "Jira is turned off in Settings.",
+      }),
+      summary({ id: "w3", name: "Charlie", state: "completed" }),
+    ]);
+    // Attention first; the ended Watch waits behind the filter.
+    const names = [...container.querySelectorAll("a[href^='/watches/']")].map(
+      (link) => link.textContent,
+    );
+    expect(names).toEqual(["Bravo", "Alpha"]);
+    expect(text()).toContain("Jira is turned off in Settings.");
+    expect(
+      container.querySelector("[data-list-row-id='w2'] a[href*='session-2']"),
+    ).not.toBeNull();
+
+    act(() => buttonNamed("Resume Bravo").click());
+    expect(changeWatch).toHaveBeenLastCalledWith({
+      kind: "setPaused",
+      id: "w2",
+      paused: false,
+    });
+
+    act(() => buttonNamed("Remove Alpha").click());
+    await act(async () => buttonNamed("Remove Watch").click());
+    expect(changeWatch).toHaveBeenLastCalledWith({ kind: "delete", id: "w1" });
+
+    renderPage([summary({ id: "w1", name: "Alpha" })], {
+      w1: {
+        requestId: "request-2",
+        load: failed("This Watch no longer exists."),
+      },
+    });
+    expect(text()).toContain("This Watch no longer exists.");
+    expect(claimWatchControls).toHaveBeenLastCalledWith("page", ["w1"]);
+
+    act(() => buttonNamed("Ended").click());
+    expect(text()).toContain("No ended Watches.");
+  });
+});
+
+describe("the Watches page's claims", () => {
+  it("claims a refusal only while its row is drawn", () => {
+    let watches = [
+      summary({ id: "w1", name: "Alpha" }),
+      summary({ id: "w3", name: "Charlie", state: "completed" }),
+    ];
+    const render = (mutations: UIState["watchMutations"]) =>
+      act(() =>
+        root.render(
+          <DialogProvider>
+            <WatchesPage
+              watches={watches}
+              answered
+              listError={null}
+              onRetry={onRetry}
+              connected
+              mutations={mutations}
+              actions={actions}
+              onOpen={onOpen}
+            />
+          </DialogProvider>,
+        ),
+      );
+    render({});
+    act(() => buttonNamed("Pause Alpha").click());
+    render({ w1: { requestId: "request-1", load: loading() } });
+    expect(claimWatchControls).toHaveBeenLastCalledWith("page", ["w1"]);
+    // Filtered away before the refusal lands: no row would show it, so the
+    // page must not claim it and the shell announces it instead.
+    act(() => buttonNamed("Ended").click());
+    expect(claimWatchControls).toHaveBeenLastCalledWith("page", []);
+    act(() => buttonNamed("Current").click());
+    expect(claimWatchControls).toHaveBeenLastCalledWith("page", ["w1"]);
+    // A row that disappears takes its claim with it.
+    watches = watches.slice(1);
+    render({ w1: { requestId: "request-1", load: loading() } });
+    expect(claimWatchControls).toHaveBeenLastCalledWith("page", []);
+  });
+});
+
+describe("a Watch's detail", () => {
+  function renderDetail({
+    watch,
+    detail,
+    mutations = {},
+    answered = true,
+  }: {
+    watch: WatchSummary | undefined;
+    detail?: LoadState<WatchDetail | null>;
+    mutations?: UIState["watchMutations"];
+    answered?: boolean;
+  }) {
+    act(() =>
+      root.render(
+        <DialogProvider>
+          <WatchDetailPage
+            id="w1"
+            watch={watch}
+            revision={watch ? 4 : undefined}
+            answered={answered}
+            listError={null}
+            onRetry={onRetry}
+            detail={detail}
+            connected
+            mutations={mutations}
+            actions={actions}
+            onOpen={onOpen}
+          />
+        </DialogProvider>,
+      ),
+    );
+  }
+
+  it("holds the detail read while open and shows settings, source and history", () => {
+    const watch = summary({ id: "w1", name: "QA reply" });
+    renderDetail({ watch, detail: loading() });
+    expect(loadWatchDetail).toHaveBeenCalledWith("w1");
+    renderDetail({
+      watch,
+      detail: ready(
+        detailOf("w1", {
+          history: [
+            {
+              id: "b1",
+              count: 2,
+              matchedAtMs: 1_800_000_000_000,
+              comments: [],
+              delivery: { state: "delivered", atMs: 1_800_000_000_100 },
+            },
+          ],
+        }),
+      ),
+    });
+    expect(field<HTMLTextAreaElement>("Prompt for the session").value).toBe(
+      "Assess the reply.",
+    );
+    expect(text()).toContain("qa-account");
+    expect(text()).toContain("After comment #11");
+    expect(text()).toContain("can't be changed");
+    expect(text()).toContain("2 matches");
+    expect(text()).toContain("Turn completed");
+    act(() => root.render(<></>));
+    expect(releaseWatchDetail).toHaveBeenCalledWith("w1");
+  });
+
+  it("locks prompt and run while a match is owed, still saving the name with its version", () => {
+    const watch = summary({
+      id: "w1",
+      name: "QA reply",
+      delivery: { state: "pending", atMs: 1 },
+    });
+    renderDetail({ watch, detail: ready(detailOf("w1")) });
+    expect(field<HTMLTextAreaElement>("Prompt for the session").disabled).toBe(
+      true,
+    );
+    expect(field<HTMLSelectElement>("Run").disabled).toBe(true);
+    expect(text()).toContain("A match is waiting to prompt the session");
+    const name = field<HTMLInputElement>("Name");
+    expect(name.disabled).toBe(false);
+    typeInto(name, "QA answer");
+    act(() => buttonNamed("Save changes").click());
+    expect(changeWatch).toHaveBeenLastCalledWith({
+      kind: "update",
+      id: "w1",
+      version: 2,
+      edit: { name: "QA answer" },
+    });
+  });
+
+  it("keeps a refused edit and offers to discard it for the current settings", () => {
+    const watch = summary({ id: "w1", name: "QA reply" });
+    renderDetail({ watch, detail: ready(detailOf("w1")) });
+    typeInto(field<HTMLTextAreaElement>("Prompt for the session"), "New ask.");
+    typeInto(field<HTMLSelectElement>("Run"), "continuous");
+    act(() => buttonNamed("Save changes").click());
+    expect(changeWatch).toHaveBeenLastCalledWith({
+      kind: "update",
+      id: "w1",
+      version: 2,
+      edit: { prompt: "New ask.", frequency: "continuous" },
+    });
+    const refusal =
+      "This Watch was changed elsewhere. Review the current settings and save again.";
+    renderDetail({
+      watch,
+      detail: ready(detailOf("w1", { version: 3, prompt: "Their ask." })),
+      mutations: {
+        "edit:w1": { requestId: "request-1", load: failed(refusal) },
+      },
+    });
+    expect(text()).toContain(refusal);
+    // Mid-edit, the newer version does not overwrite the draft.
+    expect(field<HTMLTextAreaElement>("Prompt for the session").value).toBe(
+      "New ask.",
+    );
+    act(() => buttonNamed("Discard and reload").click());
+    expect(field<HTMLTextAreaElement>("Prompt for the session").value).toBe(
+      "Their ask.",
+    );
+  });
+
+  it("locks an ended Watch to removal and says how to watch again", () => {
+    renderDetail({
+      watch: summary({ id: "w1", name: "QA reply", state: "expired" }),
+      detail: ready(detailOf("w1")),
+    });
+    expect(field<HTMLInputElement>("Name").disabled).toBe(true);
+    expect(text()).toContain("This Watch has ended.");
+    expect(() => buttonNamed("Save changes")).toThrow();
+    expect(() => buttonNamed("Pause")).toThrow();
+    expect(buttonNamed("Remove").disabled).toBe(false);
+  });
+
+  it("waits for the topic, then says not found", () => {
+    renderDetail({ watch: undefined, answered: false });
+    expect(text()).not.toContain("Watch not found");
+    renderDetail({ watch: undefined });
+    expect(text()).toContain("Watch not found");
+    expect(loadWatchDetail).not.toHaveBeenCalled();
+  });
+});
+
+describe("a Watch's detail while saving", () => {
+  const watch = summary({ id: "w1", name: "QA reply" });
+  function renderDetail(
+    detail: WatchDetail,
+    mutations: UIState["watchMutations"] = {},
+    shown: WatchSummary = watch,
+    load: LoadState<WatchDetail | null> = ready(detail),
+  ) {
+    act(() =>
+      root.render(
+        <DialogProvider>
+          <WatchDetailPage
+            id="w1"
+            watch={shown}
+            revision={detail.version}
+            answered
+            listError={null}
+            onRetry={onRetry}
+            detail={load}
+            connected
+            mutations={mutations}
+            actions={actions}
+            onOpen={onOpen}
+          />
+        </DialogProvider>,
+      ),
+    );
+  }
+  const prompt = () => field<HTMLTextAreaElement>("Prompt for the session");
+  const name = () => field<HTMLInputElement>("Name");
+  const pending = {
+    "edit:w1": { requestId: "request-1", load: loading<true>() },
+  };
+  const applied = {
+    "edit:w1": {
+      requestId: "request-1",
+      load: ready<true>(true),
+      savedVersion: 3,
+    },
+  };
+
+  for (const order of ["acknowledgement first", "read first"] as const)
+    it(`keeps a prompt and run put back while the save was pending, ${order}`, () => {
+      const run = () => field<HTMLSelectElement>("Run");
+      const saved = detailOf("w1", {
+        version: 3,
+        prompt: "First edit",
+        frequency: "continuous",
+      });
+      renderDetail(detailOf("w1"));
+      typeInto(prompt(), "First edit");
+      typeInto(run(), "continuous");
+      act(() => buttonNamed("Save changes").click());
+      renderDetail(detailOf("w1"), pending);
+      typeInto(prompt(), "Assess the reply.");
+      typeInto(run(), "once");
+      if (order === "acknowledgement first")
+        renderDetail(detailOf("w1"), applied);
+      else renderDetail(saved, pending);
+      renderDetail(saved, applied);
+      expect(prompt().value).toBe("Assess the reply.");
+      expect(run().value).toBe("once");
+      act(() => buttonNamed("Save changes").click());
+      expect(changeWatch).toHaveBeenLastCalledWith({
+        kind: "update",
+        id: "w1",
+        version: 3,
+        edit: { prompt: "Assess the reply.", frequency: "once" },
+      });
+    });
+
+  it("keeps the whitespace typed before the next word", () => {
+    renderDetail(detailOf("w1"));
+    typeInto(prompt(), `${prompt().value}\n`);
+    expect(prompt().value).toBe("Assess the reply.\n");
+    typeInto(prompt(), "Assess the reply. ");
+    expect(buttonNamed("Save changes").disabled).toBe(true);
+    typeInto(prompt(), `${prompt().value}Next`);
+    expect(prompt().value).toBe("Assess the reply. Next");
+    // A name's inner whitespace collapses on save, but not while typing.
+    typeInto(name(), `${name().value}  `);
+    expect(name().value).toBe("QA reply  ");
+    typeInto(name(), `${name().value}answer`);
+    act(() => buttonNamed("Save changes").click());
+    expect(changeWatch).toHaveBeenLastCalledWith({
+      kind: "update",
+      id: "w1",
+      version: 2,
+      edit: { name: "QA reply  answer", prompt: "Assess the reply. Next" },
+    });
+  });
+
+  it("keeps the first save's settings when a second save applies before the read catches up", () => {
+    renderDetail(detailOf("w1"));
+    typeInto(prompt(), "First edit");
+    act(() => buttonNamed("Save changes").click());
+    // The re-read after version 3 failed; the page keeps version 2's data.
+    const stale = failed("Couldn't load this Watch.", detailOf("w1"));
+    renderDetail(detailOf("w1"), applied, watch, stale);
+    expect(prompt().value).toBe("First edit");
+    typeInto(name(), "Second");
+    act(() => buttonNamed("Save changes").click());
+    expect(changeWatch).toHaveBeenLastCalledWith({
+      kind: "update",
+      id: "w1",
+      version: 3,
+      edit: { name: "Second" },
+    });
+    const second = {
+      "edit:w1": {
+        requestId: "request-2",
+        load: ready<true>(true),
+        savedVersion: 4,
+      },
+    };
+    renderDetail(detailOf("w1"), second, watch, stale);
+    expect(prompt().value).toBe("First edit");
+    expect(name().value).toBe("Second");
+    expect(() => buttonNamed("Discard")).toThrow();
+    // A partial catch-up to version 3 doesn't step back either.
+    renderDetail(detailOf("w1", { version: 3, prompt: "First edit" }), second);
+    expect(name().value).toBe("Second");
+    typeInto(field<HTMLSelectElement>("Run"), "continuous");
+    act(() => buttonNamed("Save changes").click());
+    expect(changeWatch).toHaveBeenLastCalledWith({
+      kind: "update",
+      id: "w1",
+      version: 4,
+      edit: { frequency: "continuous" },
+    });
+  });
+
+  it("keeps a change typed while the save was pending when the acknowledgement comes first", () => {
+    renderDetail(detailOf("w1"));
+    typeInto(name(), "QA answer");
+    act(() => buttonNamed("Save changes").click());
+    renderDetail(detailOf("w1"), pending);
+    typeInto(prompt(), "Newer ask.");
+    renderDetail(detailOf("w1"), applied);
+    // Before the read catches up, the saved name is what was sent.
+    expect(name().value).toBe("QA answer");
+    expect(prompt().value).toBe("Newer ask.");
+    renderDetail(detailOf("w1", { version: 3, name: "QA answer" }), applied);
+    expect(name().value).toBe("QA answer");
+    expect(prompt().value).toBe("Newer ask.");
+    act(() => buttonNamed("Save changes").click());
+    expect(changeWatch).toHaveBeenLastCalledWith({
+      kind: "update",
+      id: "w1",
+      version: 3,
+      edit: { prompt: "Newer ask." },
+    });
+  });
+
+  it("keeps a second change to the same field and names the applied version when the read comes first", () => {
+    renderDetail(detailOf("w1"));
+    typeInto(prompt(), "First edit");
+    act(() => buttonNamed("Save changes").click());
+    renderDetail(detailOf("w1"), pending);
+    typeInto(prompt(), "Newer edit");
+    renderDetail(detailOf("w1", { version: 3, prompt: "First edit" }), pending);
+    expect(prompt().value).toBe("Newer edit");
+    renderDetail(detailOf("w1", { version: 3, prompt: "First edit" }), applied);
+    expect(prompt().value).toBe("Newer edit");
+    act(() => buttonNamed("Save changes").click());
+    expect(changeWatch).toHaveBeenLastCalledWith({
+      kind: "update",
+      id: "w1",
+      version: 3,
+      edit: { prompt: "Newer edit" },
+    });
+  });
+
+  it("is clean after its own save, whichever arrives first, and after a normalized name", () => {
+    renderDetail(detailOf("w1"));
+    typeInto(name(), " QA  answer ");
+    act(() => buttonNamed("Save changes").click());
+    renderDetail(detailOf("w1", { version: 3, name: "QA answer" }), pending);
+    renderDetail(detailOf("w1", { version: 3, name: "QA answer" }), applied);
+    expect(() => buttonNamed("Discard")).toThrow();
+    expect(buttonNamed("Save changes").disabled).toBe(true);
+    typeInto(prompt(), "Next ask.");
+    act(() => buttonNamed("Save changes").click());
+    expect(changeWatch).toHaveBeenLastCalledWith({
+      kind: "update",
+      id: "w1",
+      version: 3,
+      edit: { prompt: "Next ask." },
+    });
+  });
+
+  it("shows the saved prompt and run once a match is owed, keeps the unsaved change aside and saves only the name", () => {
+    renderDetail(detailOf("w1"));
+    typeInto(prompt(), "Never submitted");
+    typeInto(field<HTMLSelectElement>("Run"), "continuous");
+    const owed = summary({
+      id: "w1",
+      name: "QA reply",
+      delivery: { state: "pending", atMs: 1 },
+    });
+    renderDetail(detailOf("w1"), {}, owed);
+    expect(prompt().value).toBe("Assess the reply.");
+    expect(prompt().disabled).toBe(true);
+    expect(field<HTMLSelectElement>("Run").value).toBe("once");
+    expect(text()).toContain("Your unsaved change to them is kept");
+    typeInto(name(), "QA answer");
+    act(() => buttonNamed("Save changes").click());
+    expect(changeWatch).toHaveBeenLastCalledWith({
+      kind: "update",
+      id: "w1",
+      version: 2,
+      edit: { name: "QA answer" },
+    });
+    renderDetail(
+      detailOf("w1", { version: 3, name: "QA answer" }),
+      applied,
+      owed,
+    );
+    // Delivered: the kept change is back and saves against the new version.
+    renderDetail(detailOf("w1", { version: 3, name: "QA answer" }), applied, {
+      ...owed,
+      delivery: { state: "delivered", atMs: 2 },
+    });
+    expect(prompt().value).toBe("Never submitted");
+    act(() => buttonNamed("Save changes").click());
+    expect(changeWatch).toHaveBeenLastCalledWith({
+      kind: "update",
+      id: "w1",
+      version: 3,
+      edit: { prompt: "Never submitted", frequency: "continuous" },
+    });
+  });
+
+  it("shows an ended Watch's saved settings, not an unsaved draft", () => {
+    renderDetail(detailOf("w1"));
+    typeInto(prompt(), "Never submitted");
+    renderDetail(detailOf("w1"), {}, { ...watch, state: "expired" });
+    expect(prompt().value).toBe("Assess the reply.");
+    expect(() => buttonNamed("Discard")).toThrow();
+  });
+});
+
+describe("the session header chip", () => {
+  it("links one Watch to its detail and several to the page", () => {
+    act(() =>
+      root.render(
+        <WatchHeaderChip
+          watches={[summary({ id: "w1", name: "QA reply" })]}
+          onOpen={onOpen}
+        />,
+      ),
+    );
+    let link = container.querySelector("a")!;
+    expect(link.getAttribute("href")).toBe("/watches/w1");
+    expect(link.getAttribute("aria-label")).toBe(
+      "Active Watch: QA reply (TEST-1)",
+    );
+    act(() =>
+      root.render(
+        <WatchHeaderChip
+          watches={[
+            summary({ id: "w1", name: "QA reply" }),
+            summary({ id: "w2", name: "Release" }),
+          ]}
+          onOpen={onOpen}
+        />,
+      ),
+    );
+    link = container.querySelector("a")!;
+    expect(link.getAttribute("href")).toBe("/watches");
+    expect(link.getAttribute("aria-label")).toBe(
+      "2 active Watches: QA reply, Release",
+    );
+  });
+});

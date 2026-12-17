@@ -1,28 +1,19 @@
-import { useEffect, useId, useState, type FormEvent } from "react";
-import { Eye, Pause, Play, Plus, Trash2 } from "lucide-react";
-import {
-  jiraCommentHref,
-  type SessionWatch,
-  type WatchCommand,
-} from "@assistant/shared/watches";
-import type { AssistantActions } from "../hooks/useAssistant.ts";
-import {
-  dataOf,
-  errorOf,
-  isPending,
-  type LoadState,
-} from "../lib/loadState.ts";
+import { useId, useMemo, useState, type FormEvent } from "react";
+import { Eye, Plus } from "lucide-react";
+import type { WatchCommand, WatchSummary } from "@assistant/shared/watches";
+import type { UIState } from "../hooks/useAssistant.ts";
+import { watchPath } from "../hooks/useSessionRouting.ts";
+import { WATCH_STATE_LABEL, WATCH_FREQUENCY_LABEL } from "../lib/watches.ts";
 import {
   DialogAction,
   DialogHeader,
   DialogOverlay,
-  useDialogs,
 } from "./common/dialogs.tsx";
 import { IconButton } from "./common/IconButton.tsx";
 import { ListRow } from "./common/ListRow.tsx";
 import { EmptyBox, ErrorNote, RefreshIndicator } from "./common/load.tsx";
+import { openInApp } from "./schedules/scheduleLinks.ts";
 import { InspectorSection } from "./shell/Inspector.tsx";
-import { useOnScreen } from "./shell/onScreen.tsx";
 import { Button } from "./ui/button.tsx";
 import { DialogFooter } from "./ui/dialog.tsx";
 import {
@@ -30,80 +21,76 @@ import {
   FieldDescription,
   FieldGroup,
   FieldLabel,
+  FieldSet,
 } from "./ui/field.tsx";
 import { Input } from "./ui/input.tsx";
 import { NativeSelect, NativeSelectOption } from "./ui/native-select.tsx";
 import { Textarea } from "./ui/textarea.tsx";
+import {
+  useWatchControls,
+  type WatchControlActions,
+} from "./watches/useWatchControls.ts";
+import { useRemoveWatch, WatchRowControls } from "./watches/WatchesPage.tsx";
+import { WatchStatus } from "./watches/WatchStatus.tsx";
 
-type WatchActions = Pick<
-  AssistantActions,
-  "requestWatches" | "changeWatch" | "claimWatchControls"
->;
-
-const stamp = new Intl.DateTimeFormat(undefined, {
-  dateStyle: "medium",
-  timeStyle: "short",
-});
-const STATE = {
-  active: "Active",
-  paused: "Paused",
-  completed: "Completed",
-  expired: "Expired",
-};
-const DELIVERY = {
-  pending: "Waiting to prompt this session",
-  delivering: "Turn in progress",
-  delivered: "Turn completed",
-  interrupted: "Delivery interrupted",
-  failed: "Turn did not complete",
-  uncertain: "Admission uncertain",
-  expired: "Expired before delivery",
-};
-
+/**
+ * @component SessionWatchesSection
+ * @purpose A session's Watches in its inspector: add one, see each one's
+ *   status, pause, resume or remove it (`docs/watches.md`).
+ * @useWhen The session inspector of a user session.
+ * @intent Reads the shared `watches` topic, as the Watches page does. The
+ *   prompt, filters, edits and history are on the Watch's detail, which each
+ *   name links to.
+ */
 export function SessionWatchesSection({
   sessionId,
   connected,
-  list,
-  mutation,
-  requestWatches,
-  changeWatch,
-  claimWatchControls,
-}: WatchActions & {
+  watches,
+  answered,
+  listError,
+  onRetry,
+  mutations,
+  actions,
+  onOpen,
+}: {
   sessionId: string;
   connected: boolean;
-  list: LoadState<SessionWatch[]> | undefined;
-  mutation: { requestId: string; load: LoadState<true> } | undefined;
+  watches: readonly WatchSummary[];
+  /** The `watches` topic has answered. */
+  answered: boolean;
+  listError: string | null;
+  onRetry: () => void;
+  mutations: UIState["watchMutations"];
+  actions: WatchControlActions;
+  onOpen: (path: string) => void;
 }) {
-  const onScreen = useOnScreen();
   const [form, setForm] = useState<{ requestId?: string } | null>(null);
-  const dialogs = useDialogs();
-  useEffect(() => {
-    if (connected && onScreen) requestWatches(sessionId);
-  }, [connected, onScreen, requestWatches, sessionId]);
-  useEffect(() => {
-    claimWatchControls(sessionId, onScreen);
-    return () => claimWatchControls(sessionId, false);
-  }, [claimWatchControls, onScreen, sessionId]);
-
-  const items = list && dataOf(list);
-  const readError = list && errorOf(list);
-  const busy = mutation !== undefined && isPending(mutation.load);
-  const formMutation =
-    mutation?.requestId === form?.requestId ? mutation?.load : undefined;
-  // Consume this form's acknowledgment before a later row action replaces it.
-  if (formMutation?.status === "ready") setForm(null);
-  const mutationError = mutation && errorOf(mutation.load);
-  const remove = async (id: string, name: string) => {
-    if (
-      await dialogs.confirm({
-        title: `Remove ${name}?`,
-        body: "This stops future checks and drops any match that hasn't reached the chat. A turn already in chat stays there.",
-        danger: true,
-        confirmLabel: "Remove Watch",
-      })
-    )
-      changeWatch(sessionId, { kind: "delete", id });
-  };
+  const items = useMemo(
+    () => watches.filter((watch) => watch.sessionId === sessionId),
+    [watches, sessionId],
+  );
+  const createKey = `create:${sessionId}`;
+  // A row shows its own refusal while the section is unfolded; the create
+  // dialog, portaled above it, shows creation's while open.
+  const [rowsShown, setRowsShown] = useState(true);
+  const homes = useMemo(
+    () => [
+      ...(rowsShown ? items.map((watch) => watch.id) : []),
+      ...(form ? [createKey] : []),
+    ],
+    [items, form, createKey, rowsShown],
+  );
+  const controls = useWatchControls(
+    `inspector:${sessionId}`,
+    mutations,
+    actions,
+    homes,
+  );
+  const remove = useRemoveWatch(controls.send);
+  const creating = controls.busy(createKey);
+  // Consume this form's acknowledgment before a later attempt replaces it.
+  if (form?.requestId && controls.savedBy(createKey, form.requestId))
+    setForm(null);
   return (
     <>
       <InspectorSection
@@ -111,13 +98,14 @@ export function SessionWatchesSection({
         storageScope={`session:${sessionId}`}
         title="Watches"
         icon={<Eye size={13} />}
-        summary={items?.length ? String(items.length) : undefined}
+        summary={items.length ? String(items.length) : undefined}
+        onOpenChange={setRowsShown}
         actions={
           <IconButton
             label="Add Watch"
             size="icon-sm"
             onClick={() => setForm({})}
-            disabled={!connected || busy}
+            disabled={!connected || creating}
           >
             <Plus />
           </IconButton>
@@ -128,26 +116,23 @@ export function SessionWatchesSection({
             Connect to the server to manage Watches.
           </p>
         ) : null}
-        {connected && (!list || isPending(list)) ? (
-          <RefreshIndicator
-            label={items ? "Refreshing Watches" : "Loading Watches"}
-          />
+        {connected && !answered && !listError ? (
+          <RefreshIndicator label="Loading Watches" />
         ) : null}
-        {readError ? (
+        {listError ? (
           <ErrorNote
-            message={readError}
-            onRetry={connected ? () => requestWatches(sessionId) : undefined}
+            message={listError}
+            onRetry={connected ? onRetry : undefined}
           />
         ) : null}
-        {items?.length === 0 ? (
+        {answered && items.length === 0 ? (
           <EmptyBox variant="inline">
             Add a Watch to prompt this session when a Jira comment arrives.
           </EmptyBox>
         ) : null}
-        {items?.map((row) => {
-          const { source, delivery, lastMatch } = row;
-          const paused = row.state === "paused";
-          const canToggle = paused || row.state === "active";
+        {items.map((row) => {
+          const href = watchPath(row.id);
+          const error = controls.errorFor(row.id);
           return (
             <ListRow
               key={row.id}
@@ -156,114 +141,49 @@ export function SessionWatchesSection({
             >
               <div className="flex w-full min-w-0 flex-col gap-1 px-1 py-1 text-xs text-muted-foreground">
                 <div className="flex min-w-0 items-center gap-1">
-                  <span
-                    className="min-w-0 flex-1 truncate text-sm font-medium text-foreground"
+                  <a
+                    href={href}
+                    onClick={(event) => openInApp(event, href, onOpen)}
+                    className="min-w-0 flex-1 truncate text-sm font-medium text-foreground hover:underline"
                     title={row.name}
                   >
                     {row.name}
-                  </span>
-                  {canToggle ? (
-                    <IconButton
-                      label={`${paused ? "Resume" : "Pause"} ${row.name}`}
-                      size="icon-sm"
-                      disabled={!connected || busy}
-                      onClick={() =>
-                        changeWatch(sessionId, {
-                          kind: "setPaused",
-                          id: row.id,
-                          paused: !paused,
-                        })
-                      }
-                    >
-                      {paused ? <Play /> : <Pause />}
-                    </IconButton>
-                  ) : null}
-                  <IconButton
-                    label={`Remove ${row.name}`}
-                    size="icon-sm"
-                    disabled={!connected || busy}
-                    onClick={() => void remove(row.id, row.name)}
-                  >
-                    <Trash2 />
-                  </IconButton>
+                  </a>
+                  <WatchRowControls
+                    watch={row}
+                    connected={connected}
+                    controls={controls}
+                    onRemove={(watch) => void remove(watch)}
+                  />
                 </div>
                 <div className="flex flex-wrap justify-between gap-x-2">
                   <span>
-                    {source.issueKey} /{" "}
-                    {row.frequency === "once" ? "Once" : "Continuous"}
+                    {row.source.issueKey} /{" "}
+                    {WATCH_FREQUENCY_LABEL[row.frequency]}
                   </span>
                   <span className="font-medium text-foreground">
-                    {STATE[row.state]}
+                    {WATCH_STATE_LABEL[row.state]}
                   </span>
                 </div>
-                <p>
-                  {row.lastCheckedAtMs === undefined
-                    ? "Not checked yet"
-                    : `Checked ${stamp.format(row.lastCheckedAtMs)}`}
-                </p>
-                {row.expiresAtMs !== undefined ? (
-                  <p>Expires {stamp.format(row.expiresAtMs)}</p>
-                ) : null}
-                {lastMatch ? (
-                  <div className="flex flex-wrap gap-x-2">
-                    <span>
-                      {lastMatch.count}{" "}
-                      {lastMatch.count === 1 ? "match" : "matches"}
-                    </span>
-                    {lastMatch.comments.map((ref) => {
-                      const href = jiraCommentHref(ref);
-                      return href ? (
-                        <a
-                          key={ref.commentId}
-                          className="text-primary underline"
-                          href={href}
-                          target="_blank"
-                          rel="noreferrer"
-                        >
-                          #{ref.commentId}
-                        </a>
-                      ) : null;
-                    })}
-                  </div>
-                ) : null}
-                {delivery ? (
-                  <p title={stamp.format(delivery.atMs)}>
-                    {DELIVERY[delivery.state]}
-                  </p>
-                ) : null}
-                {delivery?.detail ? <p>{delivery.detail}</p> : null}
-                <p
-                  className="line-clamp-2 break-words"
-                  title={row.reaction.prompt}
-                >
-                  Prompt: {row.reaction.prompt}
-                </p>
-                {source.authorAccountId ||
-                source.start.kind === "afterComment" ? (
-                  <p className="break-all">
-                    {source.authorAccountId
-                      ? `Author ${source.authorAccountId}`
-                      : "Any other Jira author"}
-                    {source.start.kind === "afterComment"
-                      ? ` / After #${source.start.commentId}`
-                      : ""}
-                  </p>
-                ) : null}
-                {row.checkError ? <ErrorNote message={row.checkError} /> : null}
+                <WatchStatus watch={row} />
+                {error ? <ErrorNote message={error} /> : null}
               </div>
             </ListRow>
           );
         })}
       </InspectorSection>
-      {mutationError && !form ? <ErrorNote message={mutationError} /> : null}
       {form ? (
         <WatchForm
-          busy={busy}
+          busy={creating}
           disabled={!connected}
-          error={formMutation && errorOf(formMutation)}
+          error={
+            form.requestId && mutations[createKey]?.requestId === form.requestId
+              ? controls.errorFor(createKey)
+              : undefined
+          }
           onClose={() => setForm(null)}
-          onCreate={(command) => {
-            const requestId = changeWatch(sessionId, command);
+          onCreate={(fields) => {
+            const requestId = controls.send({ ...fields, sessionId });
             if (requestId) setForm({ requestId });
           }}
         />
@@ -282,7 +202,9 @@ function WatchForm({
   busy: boolean;
   disabled: boolean;
   error: string | undefined;
-  onCreate: (command: Extract<WatchCommand, { kind: "create" }>) => void;
+  onCreate: (
+    command: Omit<Extract<WatchCommand, { kind: "create" }>, "sessionId">,
+  ) => void;
   onClose: () => void;
 }) {
   const id = useId();
@@ -315,82 +237,89 @@ function WatchForm({
         className="grid max-h-80 gap-3 overflow-y-auto p-1 sm:max-h-96"
         onSubmit={submit}
       >
-        <FieldGroup className="gap-3">
-          <Field>
-            <FieldLabel htmlFor={`${id}-name`}>Name</FieldLabel>
-            <Input
-              id={`${id}-name`}
-              name="name"
-              placeholder="QA reply"
-              required
-              maxLength={120}
-            />
-          </Field>
-          <Field>
-            <FieldLabel htmlFor={`${id}-issue`}>Jira issue key</FieldLabel>
-            <Input
-              id={`${id}-issue`}
-              name="issue"
-              placeholder="PROJECT-42"
-              required
-              maxLength={100}
-            />
-          </Field>
-          <Field>
-            <FieldLabel htmlFor={`${id}-author`}>
-              Author account ID (optional)
-            </FieldLabel>
-            <Input id={`${id}-author`} name="author" maxLength={128} />
-            <FieldDescription>
-              Leave blank to match any author except the connected Jira account.
-            </FieldDescription>
-          </Field>
-          <Field>
-            <FieldLabel htmlFor={`${id}-anchor`}>
-              After comment ID (optional)
-            </FieldLabel>
-            <Input
-              id={`${id}-anchor`}
-              name="anchor"
-              inputMode="numeric"
-              maxLength={32}
-            />
-            <FieldDescription>
-              Leave blank to start with new comments only.
-            </FieldDescription>
-          </Field>
-          <Field className="min-w-0">
-            <FieldLabel htmlFor={`${id}-frequency`}>Run</FieldLabel>
-            <NativeSelect
-              id={`${id}-frequency`}
-              name="frequency"
-              defaultValue="once"
-            >
-              <NativeSelectOption value="once">
-                On the first match
-              </NativeSelectOption>
-              <NativeSelectOption value="continuous">
-                On new matches
-              </NativeSelectOption>
-            </NativeSelect>
-          </Field>
-          <Field>
-            <FieldLabel htmlFor={`${id}-expiry`}>Expiry (optional)</FieldLabel>
-            <Input id={`${id}-expiry`} name="expiry" type="datetime-local" />
-          </Field>
-          <Field>
-            <FieldLabel htmlFor={`${id}-prompt`}>
-              Prompt for this session
-            </FieldLabel>
-            <Textarea
-              id={`${id}-prompt`}
-              name="prompt"
-              required
-              maxLength={8000}
-              placeholder="Assess the reply and tell me what it changes."
-            />
-          </Field>
-        </FieldGroup>
+        {/* Locked while the create is pending: success closes the dialog, so
+            text typed meanwhile would be lost. A refusal unlocks it intact. */}
+        <FieldSet disabled={busy} className="min-w-0">
+          <FieldGroup className="gap-3">
+            <Field>
+              <FieldLabel htmlFor={`${id}-name`}>Name</FieldLabel>
+              <Input
+                id={`${id}-name`}
+                name="name"
+                placeholder="QA reply"
+                required
+                maxLength={120}
+              />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor={`${id}-issue`}>Jira issue key</FieldLabel>
+              <Input
+                id={`${id}-issue`}
+                name="issue"
+                placeholder="PROJECT-42"
+                required
+                maxLength={100}
+              />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor={`${id}-author`}>
+                Author account ID (optional)
+              </FieldLabel>
+              <Input id={`${id}-author`} name="author" maxLength={128} />
+              <FieldDescription>
+                Leave blank to match any author except the connected Jira
+                account.
+              </FieldDescription>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor={`${id}-anchor`}>
+                After comment ID (optional)
+              </FieldLabel>
+              <Input
+                id={`${id}-anchor`}
+                name="anchor"
+                inputMode="numeric"
+                maxLength={32}
+              />
+              <FieldDescription>
+                Leave blank to start with new comments only.
+              </FieldDescription>
+            </Field>
+            <Field className="min-w-0">
+              <FieldLabel htmlFor={`${id}-frequency`}>Run</FieldLabel>
+              <NativeSelect
+                id={`${id}-frequency`}
+                name="frequency"
+                defaultValue="once"
+              >
+                <NativeSelectOption value="once">
+                  {WATCH_FREQUENCY_LABEL.once}
+                </NativeSelectOption>
+                <NativeSelectOption value="continuous">
+                  {WATCH_FREQUENCY_LABEL.continuous}
+                </NativeSelectOption>
+              </NativeSelect>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor={`${id}-expiry`}>
+                Expiry (optional)
+              </FieldLabel>
+              <Input id={`${id}-expiry`} name="expiry" type="datetime-local" />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor={`${id}-prompt`}>
+                Prompt for this session
+              </FieldLabel>
+              <Textarea
+                id={`${id}-prompt`}
+                name="prompt"
+                required
+                maxLength={8000}
+                placeholder="Assess the reply and tell me what it changes."
+              />
+            </Field>
+          </FieldGroup>
+        </FieldSet>
         {error ? <ErrorNote message={error} /> : null}
         <DialogFooter className="mx-0 mb-0">
           <Button

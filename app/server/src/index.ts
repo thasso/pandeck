@@ -235,12 +235,8 @@ import {
   stopScheduleClock,
 } from "./schedules/scheduleClock.ts";
 import { recoverScheduledPromptsOnBoot } from "./schedules/scheduledPrompts.ts";
-import { watchStore } from "./db/watchStore.ts";
 import { recoverWatchDeliveries } from "./watches/watchDelivery.ts";
-import {
-  setWatchPublisher,
-  startWatchPolling,
-} from "./watches/watchPolling.ts";
+import { startWatchPolling } from "./watches/watchPolling.ts";
 import { startScheduledSession } from "./schedules/scheduledSessions.ts";
 import { answerScheduleRetargetRuntime } from "./schedules/scheduleUserCommands.ts";
 import {
@@ -2462,13 +2458,6 @@ server.listen(PORT, HOST, () => {
       claimed: (target) => offerDelivery(target),
       // Only a claim made while running starts a session; boot never does.
       claimedNewSession: (occurrence) => void startScheduledSession(occurrence),
-    }),
-  );
-  setWatchPublisher((sessionId) =>
-    hub.broadcastSessionWatches({
-      type: "sessionWatches",
-      sessionId,
-      watches: watchStore.summaries(sessionId),
     }),
   );
   bootStep("Watch polling", () => {

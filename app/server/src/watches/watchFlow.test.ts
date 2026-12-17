@@ -211,9 +211,7 @@ describe("Watch polling with durable storage and a fake Jira", () => {
     const snapshot = watchStore.get(id);
     closeDb();
     expect(watchStore.get(id)).toEqual(snapshot);
-    expect(
-      JSON.stringify(watchStore.summaries(driver.sessionId)),
-    ).not.toContain('"authority"');
+    expect(JSON.stringify(watchStore.list())).not.toContain('"authority"');
   });
 
   it("does not advance on an incomplete or shifting scan; backs off a rate limit and catches up", async () => {

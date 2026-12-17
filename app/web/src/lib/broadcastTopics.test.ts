@@ -6,10 +6,11 @@ import {
   type TopicSurface,
 } from "./broadcastTopics.ts";
 
-/** The surface-dependent topics; `sessions` and `schedules` are held everywhere. */
+/** The surface-dependent topics; `sessions`, `schedules` and `watches` are held everywhere. */
 const domainTopics = (surface: TopicSurface) =>
   topicsForSurface(surface).filter(
-    (topic) => topic !== "sessions" && topic !== "schedules",
+    (topic) =>
+      topic !== "sessions" && topic !== "schedules" && topic !== "watches",
   );
 
 describe("topicsForSurface", () => {
@@ -54,14 +55,14 @@ describe("topicsForSurface", () => {
     );
   });
 
-  it("holds the session list and the Schedules on every surface", () => {
+  it("holds the session list, the Schedules and the Watches on every surface", () => {
     expect(
       topicsForSurface({
         sidebarVisible: false,
         sidebarSection: "settings",
         routeName: "settings",
       }),
-    ).toEqual(["sessions", "schedules"]);
+    ).toEqual(["sessions", "schedules", "watches"]);
     // No surface renders Schedules yet; the topic is held anyway.
     for (const routeName of ["tasks", "session", "projects"])
       expect(
@@ -70,7 +71,7 @@ describe("topicsForSurface", () => {
           sidebarSection: "tasks",
           routeName,
         }),
-      ).toEqual(expect.arrayContaining(["sessions", "schedules"]));
+      ).toEqual(expect.arrayContaining(["sessions", "schedules", "watches"]));
   });
 
   it.each([

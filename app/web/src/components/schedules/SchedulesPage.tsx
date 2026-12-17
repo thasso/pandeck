@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
-import { CalendarClock, Trash2 } from "lucide-react";
+import { CalendarClock, Eye, Trash2 } from "lucide-react";
 import {
   formatScheduleDue,
   scheduleTargetSessionId,
@@ -12,11 +12,12 @@ import { newSessionTargetLine } from "./scheduleTargetLine.ts";
 import { ListRow } from "../common/ListRow.tsx";
 import { IconButton } from "../common/IconButton.tsx";
 import { EmptyBox, ErrorNote, PaneLoading } from "../common/load.tsx";
+import { Button } from "../ui/button.tsx";
 import { Label } from "../ui/label.tsx";
 import { Switch } from "../ui/switch.tsx";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group.tsx";
 import { useListScroll } from "../../hooks/useListScroll.ts";
-import { schedulePath } from "../../hooks/useSessionRouting.ts";
+import { schedulePath, WATCHES_PATH } from "../../hooks/useSessionRouting.ts";
 import {
   SCHEDULES_PAUSE_KEY,
   scheduleMutationKey,
@@ -218,6 +219,20 @@ export function SchedulesPage({
         title="Schedules"
         actions={
           <div className="flex items-center gap-2">
+            {/* Watches belong to this section; a phone reaches them here. */}
+            <Button
+              size="sm"
+              variant="ghost"
+              render={
+                <a
+                  href={WATCHES_PATH}
+                  onClick={(event) => openInApp(event, WATCHES_PATH, onOpen)}
+                />
+              }
+            >
+              <Eye />
+              Watches
+            </Button>
             <Switch
               id="schedules-pause-all"
               checked={paused}

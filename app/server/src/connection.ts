@@ -172,7 +172,11 @@ import {
   backgroundWorkStore,
 } from "./db/backgroundWorkStore.ts";
 import { isStateTopicInvariant } from "./stateTopicKernel.ts";
-import { publishSessionRowsNow, stateTopicFor } from "./stateTopics.ts";
+import {
+  publishSessionRowsNow,
+  publishWatchRowsNow,
+  stateTopicFor,
+} from "./stateTopics.ts";
 import { accountMoveChoices } from "./sessionAccountMove.ts";
 import {
   clearSessionPendingRuntime,
@@ -230,8 +234,9 @@ import { projectStore } from "./db/projectStore.ts";
 import { scheduleStore } from "./db/scheduleStore.ts";
 import { WatchCapacityError, watchStore } from "./db/watchStore.ts";
 import {
-  changeSessionWatch,
+  changeWatch,
   WatchCommandError,
+  watchDetailForUser,
 } from "./watches/watchCommands.ts";
 import {
   deleteScheduleAsUser,
@@ -1273,43 +1278,45 @@ export class Connection implements Viewer {
         return this.onSetSchedulesPaused(msg.paused);
       case "getScheduleHistory":
         return this.onGetScheduleHistory(msg.id, msg.requestId);
-      case "getSessionWatches": {
-        const { sessionId } = msg;
-        if (this.viewingSessionId() !== sessionId) {
-          this.send({
-            type: "sessionWatches",
-            sessionId,
-            error: "Open the session to see its Watches.",
-          });
-          return;
-        }
+      case "getWatchDetail": {
+        const { id, requestId } = msg;
         try {
           this.send({
-            type: "sessionWatches",
-            sessionId,
-            watches: watchStore.summaries(sessionId),
+            type: "watchDetail",
+            id,
+            requestId,
+            detail: watchDetailForUser(id),
           });
         } catch {
           this.send({
-            type: "sessionWatches",
-            sessionId,
-            error: "Couldn't open this session's Watches.",
+            type: "watchDetail",
+            id,
+            requestId,
+            error: "Couldn't open this Watch. Try again.",
           });
         }
         return;
       }
-      case "changeSessionWatch": {
-        const { sessionId, command } = msg;
+      case "changeWatch": {
+        const { command } = msg;
         try {
-          await changeSessionWatch(
-            sessionId,
+          const saved = await changeWatch(
             command,
-            () => !this.disposed && this.viewingSessionId() === sessionId,
+            (sessionId) =>
+              !this.disposed && this.viewingSessionId() === sessionId,
           );
+          if (saved && command.kind === "update")
+            this.send({
+              type: "watchSaved",
+              requestId: msg.requestId,
+              id: command.id,
+              version: saved.version,
+            });
+          publishWatchRowsNow();
         } catch (error) {
+          // Unstamped: `send` adds the scope's id and the command doesn't settle.
           this.send({
             type: "error",
-            target: { type: "session", id: sessionId },
             watchChange: true,
             message:
               error instanceof WatchCommandError ||
@@ -2054,6 +2061,12 @@ export class Connection implements Viewer {
           message: `Failed to list Schedules: ${errorText(err)}`,
           target: { type: "schedule" },
         });
+      else if (topic === "watches")
+        this.send({
+          type: "error",
+          message: `Failed to list Watches: ${errorText(err)}`,
+          watchList: true,
+        });
       else throw err;
     }
   }
@@ -2079,6 +2092,7 @@ export class Connection implements Viewer {
         initiatives: "Initiative",
         sessions: "Session",
         schedules: "Schedule",
+        watches: "Watch",
       }[topic];
       this.send({
         type: "error",

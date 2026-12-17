@@ -147,6 +147,7 @@ import {
   INITIATIVES_PATH,
   isSectionIndexRoute,
   schedulePath,
+  WATCHES_PATH,
   knowledgePath,
   parseRoute,
   PERMANENT_ASSISTANT_PATH,
@@ -368,6 +369,8 @@ import {
 } from "./components/PageHeader.tsx";
 import { SessionContextSections } from "./components/SessionContextSections.tsx";
 import { SessionWatchesSection } from "./components/SessionWatchesSection.tsx";
+import { WatchHeaderChip } from "./components/watches/WatchHeaderChip.tsx";
+import { activeWatchesForSession } from "./lib/watches.ts";
 import { SessionSchedulesSection } from "./components/schedules/SessionSchedulesSection.tsx";
 import { ScheduleBacklink } from "./components/schedules/ScheduleBacklink.tsx";
 import { ScheduleHeaderChip } from "./components/schedules/ScheduleHeaderChip.tsx";
@@ -553,6 +556,16 @@ const InitiativesIndexPage = lazy(() =>
 const SchedulesPage = lazy(() =>
   import("./components/schedules/SchedulesPage.tsx").then((module) => ({
     default: module.SchedulesPage,
+  })),
+);
+const WatchesPage = lazy(() =>
+  import("./components/watches/WatchesPage.tsx").then((module) => ({
+    default: module.WatchesPage,
+  })),
+);
+const WatchDetailPage = lazy(() =>
+  import("./components/watches/WatchDetailPage.tsx").then((module) => ({
+    default: module.WatchDetailPage,
   })),
 );
 const ScheduleDetailPage = lazy(() =>
@@ -1866,8 +1879,10 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     route.name === "settings" ||
     route.name === "usage" ||
     route.name === "backgroundTasks" ||
-    // The Initiatives index inspects nothing; its Back sits in its header.
-    (route.name === "initiatives" && !route.id);
+    // The Initiatives and Watches indexes inspect nothing; their Back sits in
+    // their header.
+    (route.name === "initiatives" && !route.id) ||
+    (route.name === "watches" && !route.id);
   const sessionScreen =
     route.name === "session" ||
     route.name === "new" ||
@@ -2840,10 +2855,12 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   const selectedScheduleId =
     route.name === "schedules" ? (route.id ?? null) : null;
   const schedulesAnswered = state.stateEventRevisions.schedules !== undefined;
+  const watchesAnswered = state.stateEventRevisions.watches !== undefined;
   const openSchedule = useCallback(
     (id: string) => navigate(schedulePath(id)),
     [navigate],
   );
+  const openWatches = useCallback(() => navigate(WATCHES_PATH), [navigate]);
   // The Schedule controls on screen, by mutation key, PER SURFACE: the
   // arrival rules show a refusal for one of these in place. Each surface
   // reports only its own keys, so the inspector beside the page or a detail
@@ -4825,18 +4842,30 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         : undefined,
     [state.schedules, displaySessionId],
   );
-  const sessionTitleLine = headerSchedule ? (
-    <div className="flex min-w-0 items-center gap-1.5">
-      <h2 className="min-w-0 truncate text-sm font-semibold tracking-tight text-foreground">
+  // The header chip's active Watches (`docs/watches.md`).
+  const headerWatches = useMemo(() => {
+    if (!displaySessionId) return undefined;
+    const active = activeWatchesForSession(state.watches, displaySessionId);
+    return active.length ? active : undefined;
+  }, [state.watches, displaySessionId]);
+  const sessionTitleLine =
+    headerSchedule || headerWatches ? (
+      <div className="flex min-w-0 items-center gap-1.5">
+        <h2 className="min-w-0 truncate text-sm font-semibold tracking-tight text-foreground">
+          {sessionTitleText}
+        </h2>
+        {headerSchedule ? (
+          <ScheduleHeaderChip schedule={headerSchedule} onOpen={navigate} />
+        ) : null}
+        {headerWatches ? (
+          <WatchHeaderChip watches={headerWatches} onOpen={navigate} />
+        ) : null}
+      </div>
+    ) : (
+      <h2 className="truncate text-sm font-semibold tracking-tight text-foreground">
         {sessionTitleText}
       </h2>
-      <ScheduleHeaderChip schedule={headerSchedule} onOpen={navigate} />
-    </div>
-  ) : (
-    <h2 className="truncate text-sm font-semibold tracking-tight text-foreground">
-      {sessionTitleText}
-    </h2>
-  );
+    );
   const titleLink =
     "h-auto min-w-0 cursor-pointer justify-start gap-1 p-0 text-left text-xs font-normal text-muted-foreground hover:text-foreground hover:no-underline";
   const sessionTitleHeading =
@@ -7138,6 +7167,9 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           onRetrySchedules={actions.retrySchedules}
           selectedScheduleId={selectedScheduleId}
           onOpenSchedule={openSchedule}
+          watches={state.watches}
+          watchesSelected={route.name === "watches"}
+          onOpenWatches={openWatches}
           schedulesScreen={phoneSchedulesScreen}
           onLoadWorktrees={actions.listWorktrees}
           onOpenWorktree={openWorktree}
@@ -7654,19 +7686,13 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                 key={displaySessionId}
                 sessionId={displaySessionId}
                 connected={state.connected}
-                list={
-                  state.watchList?.sessionId === displaySessionId
-                    ? state.watchList.load
-                    : undefined
-                }
-                mutation={
-                  state.watchMutation?.sessionId === displaySessionId
-                    ? state.watchMutation
-                    : undefined
-                }
-                requestWatches={actions.requestWatches}
-                changeWatch={actions.changeWatch}
-                claimWatchControls={actions.claimWatchControls}
+                watches={state.watches}
+                answered={watchesAnswered}
+                listError={state.watchListError}
+                onRetry={actions.retryWatches}
+                mutations={state.watchMutations}
+                actions={actions}
+                onOpen={navigate}
               />
             ) : undefined
           }
@@ -8052,6 +8078,42 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                           onOpen={navigate}
                           onClaimControls={claimPageControls}
                           projects={projects}
+                        />
+                      )}
+                    </Suspense>
+                  ) : route.name === "watches" ? (
+                    <Suspense fallback={<LazySurfaceFallback />}>
+                      {route.id ? (
+                        <WatchDetailPage
+                          key={route.id}
+                          back={screenBack}
+                          id={route.id}
+                          watch={state.watches.find(
+                            (item) => item.id === route.id,
+                          )}
+                          revision={
+                            state.stateEventRevisions.watches?.[route.id]
+                          }
+                          answered={watchesAnswered}
+                          listError={state.watchListError}
+                          onRetry={actions.retryWatches}
+                          detail={state.watchDetails[route.id]}
+                          connected={state.connected}
+                          mutations={state.watchMutations}
+                          actions={actions}
+                          onOpen={navigate}
+                        />
+                      ) : (
+                        <WatchesPage
+                          back={screenBack}
+                          watches={state.watches}
+                          answered={watchesAnswered}
+                          listError={state.watchListError}
+                          onRetry={actions.retryWatches}
+                          connected={state.connected}
+                          mutations={state.watchMutations}
+                          actions={actions}
+                          onOpen={navigate}
                         />
                       )}
                     </Suspense>

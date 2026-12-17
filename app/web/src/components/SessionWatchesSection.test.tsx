@@ -3,10 +3,10 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ServerMessage } from "@assistant/shared";
-import type { SessionWatch } from "@assistant/shared/watches";
-import { useAssistant } from "../hooks/useAssistant.ts";
+import type { WatchSummary } from "@assistant/shared/watches";
+import { useAssistant, type UIState } from "../hooks/useAssistant.ts";
 import { FakeSocket } from "../test/fakeSocket.ts";
-import { failed, ready, type LoadState } from "../lib/loadState.ts";
+import { failed, loading, ready } from "../lib/loadState.ts";
 import { DialogProvider } from "./common/dialogs.tsx";
 import { SessionWatchesSection } from "./SessionWatchesSection.tsx";
 
@@ -15,20 +15,21 @@ import { SessionWatchesSection } from "./SessionWatchesSection.tsx";
 ).IS_REACT_ACT_ENVIRONMENT = true;
 let root: Root;
 let host: HTMLDivElement;
-const changeWatch = vi.fn(() => "request-1");
-const requestWatches = vi.fn();
+let nextRequest = 0;
+const changeWatch = vi.fn(() => `request-${++nextRequest}`);
 const claimWatchControls = vi.fn();
-const watch: SessionWatch = {
+const onRetry = vi.fn();
+const onOpen = vi.fn();
+const watch: WatchSummary = {
   id: "watch-1",
+  sessionId: "session-1",
   name: "QA response",
   source: {
     kind: "jiraComment",
     site: "fake.atlassian.net",
     issueId: "42",
     issueKey: "TEST-42",
-    start: { kind: "afterComment", commentId: "11" },
   },
-  reaction: { kind: "promptSession", prompt: "Assess the reply." },
   state: "active",
   frequency: "once",
   lastCheckedAtMs: 42,
@@ -53,6 +54,12 @@ const watch: SessionWatch = {
     detail: "Waiting for the target session to become available.",
   },
 };
+const elsewhere: WatchSummary = {
+  ...watch,
+  id: "watch-2",
+  sessionId: "session-2",
+  name: "Other session's Watch",
+};
 
 beforeEach(() => {
   vi.stubGlobal(
@@ -64,6 +71,7 @@ beforeEach(() => {
     },
   );
   vi.clearAllMocks();
+  nextRequest = 0;
   window.sessionStorage.clear();
   host = document.createElement("div");
   document.body.append(host);
@@ -76,8 +84,8 @@ afterEach(() => {
 });
 
 function render(
-  list?: LoadState<SessionWatch[]>,
-  mutation?: { requestId: string; load: LoadState<true> },
+  watches: WatchSummary[] | undefined,
+  mutations: UIState["watchMutations"] = {},
 ) {
   act(() =>
     root.render(
@@ -85,11 +93,13 @@ function render(
         <SessionWatchesSection
           sessionId="session-1"
           connected
-          list={list}
-          mutation={mutation}
-          requestWatches={requestWatches}
-          changeWatch={changeWatch}
-          claimWatchControls={claimWatchControls}
+          watches={watches ?? []}
+          answered={watches !== undefined}
+          listError={null}
+          onRetry={onRetry}
+          mutations={mutations}
+          actions={{ changeWatch, claimWatchControls }}
+          onOpen={onOpen}
         />
       </DialogProvider>,
     ),
@@ -106,27 +116,32 @@ function button(name: string) {
   return found;
 }
 
-it("waits for the list, distinguishes no Watches, and displays a match and delivery state", () => {
-  render();
-  expect(requestWatches).toHaveBeenCalledWith("session-1");
+it("waits for the topic, shows only this session's Watches and links each to its detail", () => {
+  render(undefined);
   expect(host.textContent).toContain("Loading Watches");
   expect(host.textContent).not.toContain("when a Jira comment arrives");
-  render(ready([]));
+  render([elsewhere]);
   expect(host.textContent).toContain("when a Jira comment arrives");
-  render(ready([watch]));
-  expect(host.textContent).toContain("Waiting to prompt this session");
-  expect(host.querySelector("a")?.getAttribute("href")).toBe(
+  expect(host.textContent).not.toContain(elsewhere.name);
+  render([watch, elsewhere]);
+  expect(host.textContent).toContain("Waiting to prompt the session");
+  expect(host.textContent).not.toContain(elsewhere.name);
+  const links = Array.from(host.querySelectorAll("a"));
+  expect(links.map((link) => link.getAttribute("href"))).toEqual([
+    "/watches/watch-1",
     "https://fake.atlassian.net/browse/TEST-42?focusedCommentId=12",
-  );
+  ]);
+  act(() => links[0]!.click());
+  expect(onOpen).toHaveBeenCalledWith("/watches/watch-1");
   act(() => button("Pause QA response").click());
-  expect(changeWatch).toHaveBeenLastCalledWith("session-1", {
+  expect(changeWatch).toHaveBeenLastCalledWith({
     kind: "setPaused",
     id: "watch-1",
     paused: true,
   });
-  render(ready([{ ...watch, state: "paused" }]));
+  render([{ ...watch, state: "paused" }]);
   act(() => button("Resume QA response").click());
-  expect(changeWatch).toHaveBeenLastCalledWith("session-1", {
+  expect(changeWatch).toHaveBeenLastCalledWith({
     kind: "setPaused",
     id: "watch-1",
     paused: false,
@@ -134,7 +149,7 @@ it("waits for the list, distinguishes no Watches, and displays a match and deliv
 });
 
 it("sends the form's exact anchor, keeps it open on refusal, and closes on acknowledged success", () => {
-  render(ready([]));
+  render([]);
   act(() => button("Add Watch").click());
   const form = document.querySelector("form")!;
   expect(form).not.toBeNull();
@@ -153,8 +168,9 @@ it("sends the form's exact anchor, keeps it open on refusal, and closes on ackno
       new Event("submit", { bubbles: true, cancelable: true }),
     );
   });
-  expect(changeWatch).toHaveBeenLastCalledWith("session-1", {
+  expect(changeWatch).toHaveBeenLastCalledWith({
     kind: "create",
+    sessionId: "session-1",
     name: "QA response",
     issueKey: "TEST-42",
     authorAccountId: "person-1",
@@ -162,9 +178,22 @@ it("sends the form's exact anchor, keeps it open on refusal, and closes on ackno
     frequency: "once",
     prompt: "Assess the reply.",
   });
-  render(ready([]), {
-    requestId: "request-1",
-    load: failed("Jira couldn't see the anchor."),
+  render([], {
+    "create:session-1": { requestId: "request-1", load: loading() },
+  });
+  expect(claimWatchControls).toHaveBeenLastCalledWith("inspector:session-1", [
+    "create:session-1",
+  ]);
+  // What was sent is what the dialog shows until the server answers.
+  for (const name of ["name", "issue", "author", "anchor", "prompt"])
+    expect(
+      (form.elements.namedItem(name) as HTMLInputElement).matches(":disabled"),
+    ).toBe(true);
+  render([], {
+    "create:session-1": {
+      requestId: "request-1",
+      load: failed("Jira couldn't see the anchor."),
+    },
   });
   expect(document.querySelector("[role=dialog]")?.textContent).toContain(
     "Jira couldn't see the anchor.",
@@ -172,22 +201,26 @@ it("sends the form's exact anchor, keeps it open on refusal, and closes on ackno
   expect((form.elements.namedItem("anchor") as HTMLInputElement).value).toBe(
     "11",
   );
-  render(ready([watch]), { requestId: "request-1", load: ready(true) });
+  expect(
+    (form.elements.namedItem("anchor") as HTMLInputElement).matches(
+      ":disabled",
+    ),
+  ).toBe(false);
+  render([watch], {
+    "create:session-1": { requestId: "request-1", load: ready(true) },
+  });
   expect(document.querySelector("[role=dialog]")).toBeNull();
   expect(host.textContent).toContain("QA response");
 
-  changeWatch.mockReturnValueOnce("pause-2");
-  act(() => button("Pause QA response").click());
-  render(ready([{ ...watch, state: "paused" }]), {
-    requestId: "pause-2",
-    load: ready(true),
+  // Another surface's refusal of the same key is not shown here.
+  render([watch], {
+    "create:session-1": { requestId: "request-1", load: ready(true) },
+    "watch-1": { requestId: "page-7", load: failed("Not ours.") },
   });
-  expect(document.querySelector("[role=dialog]")).toBeNull();
-  act(() => button("Add Watch").click());
-  expect(document.querySelector("[role=dialog]")).not.toBeNull();
+  expect(host.textContent).not.toContain("Not ours.");
 });
 
-it("uses the viewed session's wire list and correlates refusals without changing chat state", async () => {
+it("reads the shared topic and shows a refused write in place without touching chat state", async () => {
   FakeSocket.instances = [];
   vi.stubGlobal("WebSocket", FakeSocket);
   let assistant!: ReturnType<typeof useAssistant>;
@@ -199,11 +232,13 @@ it("uses the viewed session's wire list and correlates refusals without changing
         <SessionWatchesSection
           sessionId={state.session.sessionId}
           connected={state.connected}
-          list={state.watchList?.load}
-          mutation={state.watchMutation ?? undefined}
-          requestWatches={actions.requestWatches}
-          changeWatch={actions.changeWatch}
-          claimWatchControls={actions.claimWatchControls}
+          watches={state.watches}
+          answered={state.stateEventRevisions.watches !== undefined}
+          listError={state.watchListError}
+          onRetry={actions.retryWatches}
+          mutations={state.watchMutations}
+          actions={actions}
+          onOpen={onOpen}
         />
       </DialogProvider>
     ) : null;
@@ -228,38 +263,98 @@ it("uses the viewed session's wire list and correlates refusals without changing
       },
     } as unknown as ServerMessage);
     socket.receive({
-      type: "sessionWatches",
-      sessionId: "session-1",
-      watches: [watch],
+      type: "watchList",
+      items: [watch, elsewhere],
+      seq: 1,
+      revisions: [
+        { id: watch.id, revision: 3 },
+        { id: elsewhere.id, revision: 4 },
+      ],
     });
-    socket.receive({
-      type: "sessionWatches",
-      sessionId: "another-session",
-      watches: [],
-    });
-  });
-  expect(socket.sent).toContainEqual({
-    type: "getSessionWatches",
-    sessionId: "session-1",
   });
   expect(host.textContent).toContain(watch.name);
+  expect(host.textContent).not.toContain(elsewhere.name);
   act(() => button("Pause QA response").click());
-  const command = socket.sent.find((msg) => msg.type === "changeSessionWatch")!;
+  const command = socket.sent.find((msg) => msg.type === "changeWatch")!;
   expect(command.command).toEqual({
     kind: "setPaused",
     id: watch.id,
     paused: true,
   });
+  expect(button("Pause QA response").disabled).toBe(true);
   await act(async () =>
     socket.receive({
       type: "error",
       requestId: command.requestId,
       watchChange: true,
-      target: { type: "session", id: "session-1" },
-      message: "Watch could not pause.",
+      message: "This Watch no longer exists.",
     }),
   );
-  expect(host.textContent).toContain("Watch could not pause.");
+  expect(host.textContent).toContain("This Watch no longer exists.");
   expect(assistant.state.error).toBeNull();
   expect(assistant.state.sessionFailures).toEqual({});
+});
+
+it("withdraws its row claims while the section is folded, and keeps the create dialog's", () => {
+  render([watch]);
+  act(() => button("Pause QA response").click());
+  const pending = { requestId: "request-1", load: loading<true>() };
+  render([watch], { "watch-1": pending });
+  expect(claimWatchControls).toHaveBeenLastCalledWith("inspector:session-1", [
+    "watch-1",
+  ]);
+  act(() => button("Watches").click());
+  expect(button("Watches").getAttribute("aria-expanded")).toBe("false");
+  // Folded, the row's note can't show a refusal, so the shell announces it.
+  expect(claimWatchControls).toHaveBeenLastCalledWith(
+    "inspector:session-1",
+    [],
+  );
+  const refusal = {
+    "watch-1": { requestId: "request-1", load: failed<true>("It ended.") },
+  };
+  render([watch], refusal);
+  expect(claimWatchControls).toHaveBeenLastCalledWith(
+    "inspector:session-1",
+    [],
+  );
+  // The create dialog is portaled above the folded section and claims its own.
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  for (const [name, value] of Object.entries({
+    name: "Release",
+    issue: "TEST-7",
+    prompt: "Check it.",
+  }))
+    (form.elements.namedItem(name) as HTMLInputElement).value = value;
+  act(() => {
+    form.dispatchEvent(
+      new Event("submit", { bubbles: true, cancelable: true }),
+    );
+  });
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({ kind: "create", name: "Release" }),
+  );
+  render([watch], {
+    ...refusal,
+    "create:session-1": { requestId: "request-2", load: loading<true>() },
+  });
+  expect(claimWatchControls).toHaveBeenLastCalledWith("inspector:session-1", [
+    "create:session-1",
+  ]);
+  render([watch], {
+    ...refusal,
+    "create:session-1": { requestId: "request-2", load: ready<true>(true) },
+  });
+  expect(document.querySelector("[role=dialog]")).toBeNull();
+  expect(claimWatchControls).toHaveBeenLastCalledWith(
+    "inspector:session-1",
+    [],
+  );
+  // Reopened, the row shows the refusal again and claims it.
+  act(() => button("Watches").click());
+  expect(host.textContent).toContain("It ended.");
+  expect(claimWatchControls).toHaveBeenLastCalledWith("inspector:session-1", [
+    "watch-1",
+  ]);
 });

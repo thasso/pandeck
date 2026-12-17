@@ -27,19 +27,6 @@ const GROUPS_PER_TICK = 12;
 const BATCH_REFERENCES = 3;
 const TICK_MS = 15_000;
 
-let publish = (_sessionId: string): void => {};
-export function setWatchPublisher(next: typeof publish): void {
-  publish = next;
-}
-
-export function publishWatches(sessionId: string): void {
-  try {
-    publish(sessionId);
-  } catch {
-    console.warn("[watches] could not publish Watch state");
-  }
-}
-
 export function targetState(
   sessionId: string,
 ): "open" | "archived" | "missing" {
@@ -198,11 +185,12 @@ function applyCheck(
     };
     next.progress.delivery = { state: "pending", atMs: now };
   }
-  if (watchStore.save(row, next)) {
-    publishWatches(row.sessionId);
-    if (count && targetState(row.sessionId) === "open")
-      wakeSessionDelivery(row.sessionId);
-  }
+  if (
+    watchStore.save(row, next) &&
+    count &&
+    targetState(row.sessionId) === "open"
+  )
+    wakeSessionDelivery(row.sessionId);
 }
 
 function rateLimited(error: unknown): boolean {
@@ -219,20 +207,17 @@ function failedCheck(
   const failures = Math.min(7, (row.progress.failures ?? 0) + 1);
   const backoffMs =
     (rateLimited(error) ? 5 * 60_000 : WATCH_INTERVAL_MS) * 2 ** (failures - 1);
-  if (
-    watchStore.save(row, {
-      ...row,
-      nextCheckAtMs: now + Math.min(backoffMs, 60 * 60_000),
-      progress: {
-        ...row.progress,
-        failures,
-        lastCheckedAtMs: now,
-        checkError: watchJiraReason(error),
-        ...(scanIndependently ? { scanIndependently: true } : {}),
-      },
-    })
-  )
-    publishWatches(row.sessionId);
+  watchStore.save(row, {
+    ...row,
+    nextCheckAtMs: now + Math.min(backoffMs, 60 * 60_000),
+    progress: {
+      ...row.progress,
+      failures,
+      lastCheckedAtMs: now,
+      checkError: watchJiraReason(error),
+      ...(scanIndependently ? { scanIndependently: true } : {}),
+    },
+  });
 }
 
 function stillCurrent(row: WatchRecord, now: number): boolean {
@@ -271,6 +256,7 @@ export function eligibleWatch(row: WatchRecord, now: number): boolean {
 /** Sweep only local state. Expiry never clears an attempt that may have appended. */
 function maintain(now: number): Set<string> {
   const owed = new Set<string>();
+  watchStore.purgeTombstones(now);
   for (const row of watchStore.all()) {
     if (targetState(row.sessionId) === "missing") {
       watchStore.remove(row.id, row.sessionId);
@@ -285,15 +271,12 @@ function maintain(now: number): Set<string> {
               ...row.progress,
               delivery: { state: "expired" as const, atMs: now },
             };
-      if (
-        watchStore.save(row, {
-          ...row,
-          state: "expired",
-          generation: row.generation + 1,
-          progress,
-        })
-      )
-        publishWatches(row.sessionId);
+      watchStore.save(row, {
+        ...row,
+        state: "expired",
+        generation: row.generation + 1,
+        progress,
+      });
     } else if (eligibleWatch(row, now)) owed.add(row.sessionId);
   }
   return owed;

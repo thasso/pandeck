@@ -46,11 +46,9 @@ afterEach(() => {
   stopSessionAutoArchiveSweep();
   vi.restoreAllMocks();
   vi.useRealTimers();
+  for (const id of created) watchStore.removeForSession(id);
   getDb().exec("BEGIN");
-  for (const id of created.splice(0)) {
-    watchStore.removeForSession(id);
-    sessionStore.remove(id);
-  }
+  for (const id of created.splice(0)) sessionStore.remove(id);
   getDb().exec("COMMIT");
 });
 

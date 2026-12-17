@@ -3,7 +3,7 @@ import { sessionStore } from "../db/sessionStore.ts";
 import { watchStore } from "../db/watchStore.ts";
 import { updateJiraSettings } from "../jiraSettings.ts";
 import { FakeRuntimeDriver } from "../test/fakeRuntimeDriver.ts";
-import { changeSessionWatch } from "./watchCommands.ts";
+import { changeWatch } from "./watchCommands.ts";
 import { deliverWatchEvent } from "./watchDelivery.ts";
 import { makeWatchPoller } from "./watchPolling.ts";
 
@@ -121,10 +121,10 @@ it("does not read the anchor when Jira is disabled during issue lookup", async (
     return Response.json({ id: source.issueId, key: source.issueKey });
   });
   await expect(
-    changeSessionWatch(
-      sessionId,
+    changeWatch(
       {
         kind: "create",
+        sessionId,
         name: "QA reply",
         issueKey: source.issueKey,
         afterCommentId: "1",

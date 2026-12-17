@@ -40,6 +40,7 @@ const DIGEST_ORDER: readonly ItemTopic[] = [
   "initiatives",
   "sessions",
   "schedules",
+  "watches",
 ];
 
 /** Why an item fetch is open: a digest's catch-up, or an edit's recovery. */

@@ -3,8 +3,10 @@
 A Jira Watch checks for new comments on one issue and prompts the existing
 session when it finds a match. Open a session's inspector and choose **Watches →
 Add Watch**. The inspector shows the last check, newest batch of matches, errors
-and delivery status. It also lets you pause, resume or remove a Watch. There is
-no agent tool, new-session target or all-Watches page in this version.
+and delivery status. It also lets you pause, resume or remove a Watch. All
+Watches across sessions are on the Watches page; see
+[Managing Watches](#managing-watches). There is no agent tool or new-session
+target in this version.
 
 ## Which comments match
 
@@ -69,10 +71,10 @@ consistent snapshot during every possible concurrent visibility change. The
 Watch doesn't infer such events.
 
 A Watch stores its definition and a cursor, the most recent batch's ID, count
-and up to three locators, and one delivery outcome. It keeps no credentials,
-external comment bodies or author names. There are limits of 20 Watches per
-session and 200 per server, including ended Watches until removed. The browser
-only requests and receives the list for its viewed session.
+and up to three locators, one delivery outcome, and the history described under
+[Managing Watches](#managing-watches). It keeps no credentials, external comment
+bodies or author names. There are limits of 20 Watches per session and 200 per
+server, including ended Watches until removed.
 
 ## Pending, paused and interrupted delivery
 
@@ -106,3 +108,80 @@ append isn't sent again; interrupted bookkeeping is shown in the inspector. A
 confirmed absence can retry if the Watch still permits it. An unreadable or
 uncertain log never causes an automatic replay. A stopped or failed turn that
 already reached chat stays visible and isn't rerun for that batch.
+
+## Managing Watches
+
+The **Watches** page (`/watches`) lists every Watch the user can see, across
+sessions, as Current (active and paused) or Ended (completed and expired).
+Watches with a failing check or a stuck delivery sort first. Each row shows the
+issue, a link to its session, the run setting, state, last check and errors,
+with pause or resume and remove. The page belongs to the Schedules section: the
+Schedules browser has an **All Watches** row and the Schedules page header a
+**Watches** link, which is how a phone reaches it. While a session has an active
+Watch, its header shows a Watch chip that links to that Watch, or to the page
+when there are several.
+
+A Watch's detail (`/watches/:id`) shows its status, session, the fixed source
+(issue, author filter, starting point), its settings and its history. The
+inspector rows link each name to that detail.
+
+- **Editing.** The name, prompt, run setting and expiry can change. The issue,
+  author filter and starting point can't; watching something else needs a new
+  Watch from the session. The form edits against a saved baseline: settings and
+  the one version they belong to, from a single detail read and never from the
+  list summary. The form keeps the user's raw input for each field they touched,
+  whitespace included, and compares it with the baseline as the server
+  normalizes it (names collapse inner whitespace, both trim), so only real
+  changes are dirty or sent. An edit carries the version its changes were
+  started from, and the server refuses a stale one with a message to review the
+  current settings; the form keeps the changes and offers **Discard and
+  reload**. It never moves them onto someone else's newer version by itself. An
+  applied edit is answered with `watchSaved` and the version it saved (unchanged
+  for a no-op) before it settles. The form remembers what each save sent and the
+  baseline it was sent against. When the save applies, a field left as sent
+  drops out and a field changed since, even back to its old value, stays as the
+  next change against the saved version, whichever of the detail and the
+  acknowledgement arrives first. Until the detail catches up, the baseline is
+  the one the save was sent against plus what it sent, so further saves build on
+  it even if the re-read fails. A detail answer never replaces a newer version
+  with an older one. When a newer version from elsewhere arrives, a touched
+  field that was no change takes that version's value. A received `watchSaved`
+  confirms the edit even if the connection drops before settlement. A timeout or
+  disconnect without that reply leaves the save unconfirmed, not refused. The
+  form keeps the draft, including fields changed back while waiting. It doesn't
+  infer success from a detail read or retry the edit. A delayed `watchSaved` can
+  still confirm the same request. Otherwise, **Review saved settings** reads and
+  shows the saved values without throwing away the draft. **Keep draft**
+  explicitly uses the reviewed version for the next save; **Back to draft**
+  returns without choosing that version. Only a separate **Save changes** sends
+  another write, still subject to the version check and the pending and ended
+  locks.
+- **Pending matches.** While a match is waiting for or in delivery, the prompt
+  and run setting are locked and the server refuses changes to them, so a match
+  is never delivered with a different prompt than the one it matched under. The
+  name and expiry can still change. If the match arrives mid-edit, the locked
+  fields show their saved values; an unsaved change to them is kept, not sent,
+  and the page says so until the match is delivered.
+- **Ended Watches** can only be removed; their fields show the saved settings.
+- **Failures.** A refused pause, resume, edit or remove shows where it was made
+  only while that surface still draws it: a page row filtered away or gone, an
+  inspector row while its Watches section is folded, a closed detail or a closed
+  create dialog doesn't claim it, and the shell announces it in a toast naming
+  the Watch. The create dialog's fields lock while its create is pending.
+- **History** keeps the newest 20 match batches per Watch, each with its time,
+  count, up to three comment links and latest delivery outcome. No bodies or
+  author names. Removing a Watch drops its history.
+
+Pause, resume, edit and remove work from any connection for a Watch whose
+session the user can see, archived sessions included, without opening the
+session and without a Jira call, so they also work while the Jira integration is
+off. Creation still requires the session to be open, as above.
+
+Watches travel as the `watches` [state topic](state-sync.md), held by every
+connection. Its items are summaries: no prompt, author filter or starting point.
+The prompt, source and history are a per-Watch read the browser makes only while
+a detail is open, and repeats when that Watch's revision moves or the connection
+returns. A failed list snapshot shows on the list with **Retry**, which
+resubscribes however often it fails. A removed Watch, or one whose session is
+deleted, leaves a tombstone with its definition, cursor and history cleared, so
+other clients see the delete; the server purges tombstones after 30 days.

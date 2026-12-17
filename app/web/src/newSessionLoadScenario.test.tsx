@@ -227,7 +227,9 @@ describe("new-session load request counts", () => {
     // Only the session list and the Schedules, which every surface holds.
     expect(
       socket.sent.filter((message) => message.type === "subscribe"),
-    ).toEqual([{ type: "subscribe", topics: ["sessions", "schedules"] }]);
+    ).toEqual([
+      { type: "subscribe", topics: ["sessions", "schedules", "watches"] },
+    ]);
 
     await act(async () =>
       root!.render(<NewRouteHarness routeName="sessions" taskPickerOpen />),
@@ -235,7 +237,7 @@ describe("new-session load request counts", () => {
     expect(
       socket.sent.filter((message) => message.type === "subscribe"),
     ).toEqual([
-      { type: "subscribe", topics: ["sessions", "schedules"] },
+      { type: "subscribe", topics: ["sessions", "schedules", "watches"] },
       { type: "subscribe", topics: ["tasks"] },
     ]);
     expect(
@@ -294,7 +296,7 @@ describe("new-session load request counts", () => {
     ).toEqual([
       {
         type: "subscribe",
-        topics: ["sessions", "schedules", "tasks"],
+        topics: ["sessions", "schedules", "watches", "tasks"],
         digests: ["tasks"],
       },
     ]);

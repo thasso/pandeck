@@ -53,6 +53,7 @@ import { UnreadIcon } from "./UnreadDot.tsx";
 import { SchedulesBrowser } from "./schedules/SchedulesBrowser.tsx";
 import { needsAttentionCount } from "../lib/schedules.ts";
 import type { ScheduleSummary } from "@assistant/shared/schedules";
+import type { WatchSummary } from "@assistant/shared/watches";
 import {
   NAV_CARD_INSET,
   PrimaryNav,
@@ -280,6 +281,11 @@ interface Props {
   /** The Schedule open in the detail route, for highlighting. */
   selectedScheduleId?: string | null;
   onOpenSchedule: (id: string) => void;
+  /** Watch summaries for the Schedules browser's "All Watches" row. */
+  watches: readonly WatchSummary[];
+  /** A Watches route is open, for highlighting that row. */
+  watchesSelected: boolean;
+  onOpenWatches: () => void;
   /**
    * On a phone, the Schedules browser screen IS the page (`docs/schedules.md`,
    * Web): rendered in place of the minimal browser, with its own header and
@@ -556,6 +562,9 @@ function SidebarImpl({
   onRetrySchedules,
   selectedScheduleId,
   onOpenSchedule,
+  watches,
+  watchesSelected,
+  onOpenWatches,
   schedulesScreen,
   onLoadWorktrees,
   onOpenWorktree,
@@ -1071,6 +1080,9 @@ function SidebarImpl({
               selectedId={selectedScheduleId ?? null}
               density={browserRowDensity(mobile)}
               onOpen={onOpenSchedule}
+              watches={watches}
+              watchesSelected={watchesSelected}
+              onOpenWatches={onOpenWatches}
             />
           ) : section === "knowledge" && !knowledgeEnabled ? (
             <p className="px-2.5 py-2 text-sm text-muted-foreground">

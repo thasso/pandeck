@@ -16,7 +16,7 @@ import {
   watchJiraReason,
   WatchJiraError,
 } from "./watchJira.ts";
-import { eligibleWatch, publishWatches } from "./watchPolling.ts";
+import { eligibleWatch } from "./watchPolling.ts";
 
 const liveAttempts = new Set<string>();
 const READ_SLOTS = 4;
@@ -58,16 +58,6 @@ function deliveryState(
   });
 }
 
-function saveAndPublish(
-  row: WatchRecord,
-  state: State,
-  detail?: string,
-  retryAtMs?: number,
-): void {
-  if (deliveryState(row, state, detail, retryAtMs))
-    publishWatches(row.sessionId);
-}
-
 function reconcile(row: WatchRecord, find = findAdmittedUserEntry): void {
   const batch = row.progress.lastMatch;
   if (
@@ -78,19 +68,19 @@ function reconcile(row: WatchRecord, find = findAdmittedUserEntry): void {
     return;
   const evidence = find(row.sessionId, key(batch));
   if (evidence === "present") {
-    saveAndPublish(
+    deliveryState(
       row,
       "interrupted",
       "Added to chat before delivery status was recorded. This event won't be sent again.",
     );
   } else if (evidence === "unknown") {
-    saveAndPublish(
+    deliveryState(
       row,
       "uncertain",
       "Couldn't verify admission in the session log. This event won't be replayed automatically.",
     );
   } else {
-    saveAndPublish(row, "pending");
+    deliveryState(row, "pending");
   }
 }
 
@@ -109,7 +99,7 @@ export function watchTargetUnavailable(sessionId: string): void {
   const now = Date.now();
   for (const row of watchStore.forSession(sessionId))
     if (eligibleWatch(row, now) && row.progress.delivery?.state === "pending")
-      saveAndPublish(
+      deliveryState(
         row,
         "pending",
         "Waiting for the target session to become available.",
@@ -171,7 +161,7 @@ export async function deliverWatchEvent(
   } catch (error) {
     const current = stillOwed();
     if (current)
-      saveAndPublish(
+      deliveryState(
         current,
         "pending",
         watchJiraReason(error),
@@ -217,14 +207,7 @@ export async function deliverWatchEvent(
         attempted = true;
       },
     });
-    const off = receipt.observe((event) => {
-      if (event.type === "appended") publishWatches(sessionId);
-    });
-    try {
-      await receipt;
-    } finally {
-      off();
-    }
+    await receipt;
   } catch (error) {
     thrown = error;
   } finally {
@@ -234,15 +217,15 @@ export async function deliverWatchEvent(
   if (!latest || latest.progress.lastMatch?.id !== batch.id) return;
   if (receipt?.append) {
     if (receipt.boundOutcome?.stopReason === "end")
-      saveAndPublish(latest, "delivered");
+      deliveryState(latest, "delivered");
     else if (receipt.boundOutcome?.stopReason === "aborted")
-      saveAndPublish(
+      deliveryState(
         latest,
         "interrupted",
         "Added to chat, but the turn stopped.",
       );
     else
-      saveAndPublish(
+      deliveryState(
         latest,
         "failed",
         "Added to chat, but the turn did not complete successfully. See the session for details.",
@@ -258,7 +241,7 @@ export async function deliverWatchEvent(
   }
   if (thrown instanceof WatchJiraError) {
     if (stillOwed())
-      saveAndPublish(
+      deliveryState(
         latest,
         "pending",
         thrown.message,
@@ -268,11 +251,11 @@ export async function deliverWatchEvent(
     thrown instanceof SessionBusyError ||
     thrown instanceof WatchHeld
   ) {
-    if (attempted) saveAndPublish(latest, "pending");
+    if (attempted) deliveryState(latest, "pending");
   } else if (attempted || stillOwed()) {
     // The target or account could not admit it. No evidence of admission, so
     // leave the match visible and owed rather than silently dropping it.
-    saveAndPublish(
+    deliveryState(
       latest,
       "pending",
       "The session couldn't start the Watch turn. It will retry later.",

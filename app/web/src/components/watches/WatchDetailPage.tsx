@@ -1,0 +1,551 @@
+import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
+import { Eye, Pause, Play, Trash2 } from "lucide-react";
+import {
+  jiraIssueHref,
+  watchEnded,
+  watchHasPendingMatch,
+  type WatchDetail,
+  type WatchSummary,
+} from "@assistant/shared/watches";
+import type { AssistantActions, UIState } from "../../hooks/useAssistant.ts";
+import { WATCHES_PATH } from "../../hooks/useSessionRouting.ts";
+import {
+  dataOf,
+  errorOf,
+  isPending,
+  type LoadState,
+} from "../../lib/loadState.ts";
+import { sessionPath } from "../../lib/sessionRoutes.ts";
+import {
+  formatWatchTime,
+  WATCH_DELIVERY_LABEL,
+  WATCH_FREQUENCY_LABEL,
+  WATCH_STATE_LABEL,
+  watchEditOf,
+} from "../../lib/watches.ts";
+import { EmptyBox, ErrorNote, PaneLoading } from "../common/load.tsx";
+import { PageHeader, type PageHeaderBack } from "../PageHeader.tsx";
+import { openInApp } from "../schedules/scheduleLinks.ts";
+import { useScheduleSessionTitles } from "../schedules/useScheduleSessionTitles.ts";
+import { Badge } from "../ui/badge.tsx";
+import { Button } from "../ui/button.tsx";
+import { Field, FieldGroup, FieldLabel } from "../ui/field.tsx";
+import { Input } from "../ui/input.tsx";
+import { NativeSelect, NativeSelectOption } from "../ui/native-select.tsx";
+import { Textarea } from "../ui/textarea.tsx";
+import {
+  useWatchControls,
+  type WatchControlActions,
+} from "./useWatchControls.ts";
+import { useRemoveWatch } from "./WatchesPage.tsx";
+import { useWatchEdit } from "./useWatchEdit.ts";
+import { WatchCommentLinks, WatchStatus } from "./WatchStatus.tsx";
+
+type DetailActions = WatchControlActions &
+  Pick<AssistantActions, "loadWatchDetail" | "releaseWatchDetail">;
+
+function NotFound({ onOpen }: { onOpen: (path: string) => void }) {
+  return (
+    <EmptyBox
+      action={
+        <Button
+          size="sm"
+          variant="outline"
+          render={
+            <a
+              href={WATCHES_PATH}
+              onClick={(event) => openInApp(event, WATCHES_PATH, onOpen)}
+            />
+          }
+        >
+          Back to Watches
+        </Button>
+      }
+    >
+      Watch not found
+    </EmptyBox>
+  );
+}
+
+/**
+ * @component WatchDetailPage
+ * @purpose One Watch (`/watches/:id`): status, session and Jira links, the
+ *   editable name, prompt, run and expiry, the fixed source, and its bounded
+ *   history (`docs/watches.md`).
+ * @useWhen The Watches route with an id.
+ * @intent The prompt, filters and history are a read held only while this
+ *   page is open, re-read whenever the Watch's topic revision moves. An edit
+ *   names the version it was made from, so the server refuses a stale one.
+ */
+export function WatchDetailPage({
+  back,
+  id,
+  watch,
+  revision,
+  answered,
+  listError,
+  onRetry,
+  detail,
+  connected,
+  mutations,
+  actions,
+  onOpen,
+}: {
+  back?: PageHeaderBack | undefined;
+  id: string;
+  watch: WatchSummary | undefined;
+  /** The topic revision of this Watch; a change re-reads the detail. */
+  revision: number | undefined;
+  answered: boolean;
+  listError: string | null;
+  onRetry: () => void;
+  detail: LoadState<WatchDetail | null> | undefined;
+  connected: boolean;
+  mutations: UIState["watchMutations"];
+  actions: DetailActions;
+  onOpen: (path: string) => void;
+}) {
+  const { loadWatchDetail, releaseWatchDetail } = actions;
+  const exists = watch !== undefined;
+  useEffect(() => {
+    if (connected && exists) loadWatchDetail(id);
+  }, [connected, exists, id, loadWatchDetail, revision]);
+  useEffect(() => () => releaseWatchDetail(id), [id, releaseWatchDetail]);
+
+  const loaded = detail ? dataOf(detail) : undefined;
+  const editKey = `edit:${id}`;
+  // The header shows the Watch's refusals while it exists; the form, its
+  // save's while it is drawn.
+  const homes = useMemo(
+    () => (exists ? [id, ...(loaded ? [editKey] : [])] : []),
+    [exists, id, loaded, editKey],
+  );
+  const controls = useWatchControls("detail", mutations, actions, homes);
+  const remove = useRemoveWatch(controls.send);
+  const [removing, setRemoving] = useState(false);
+  const [reviewRequest, setReviewRequest] = useState<string>();
+  const titleOf = useScheduleSessionTitles(watch ? [watch.sessionId] : []);
+  const editMutation = mutations[editKey];
+  const form = useWatchEdit(loaded, editMutation, {
+    ended: watch ? watchEnded(watch) : false,
+    owed: watch ? watchHasPendingMatch(watch) : false,
+  });
+
+  // A Watch this page removed goes back to the list.
+  useEffect(() => {
+    if (removing && answered && !exists) onOpen(WATCHES_PATH);
+  }, [removing, answered, exists, onOpen]);
+
+  const ids = useId();
+  const listNote = listError ? (
+    <ErrorNote message={listError} onRetry={onRetry} />
+  ) : null;
+  if (!watch) {
+    return (
+      <div className="flex h-full min-h-0 flex-col bg-background">
+        <PageHeader back={back} icon={<Eye size={16} />} title="Watches" />
+        <div className="flex flex-col gap-4 p-4">
+          {listNote}
+          {answered ? (
+            <NotFound onOpen={onOpen} />
+          ) : listError ? null : (
+            <PaneLoading className="flex-none p-6" />
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const ended = watchEnded(watch);
+  const owed = watchHasPendingMatch(watch);
+  const busy = controls.busy(watch.id);
+  const saving = controls.busy(editKey);
+  const unconfirmed = form.unconfirmedRequestId !== undefined;
+  const reviewing = unconfirmed && reviewRequest === form.unconfirmedRequestId;
+  const saveError =
+    !editMutation?.unconfirmed || unconfirmed
+      ? controls.errorFor(editKey)
+      : undefined;
+  const readError = detail ? errorOf(detail) : undefined;
+  const values = reviewing ? form.baseline?.values : form.values;
+  const canReview =
+    connected &&
+    detail?.status === "ready" &&
+    loaded?.version === form.baseline?.version;
+  const canSave = !unconfirmed && Object.keys(form.sendable).length > 0;
+  const heldBack = Object.keys(form.heldBack).length > 0;
+  const session = sessionPath(watch.sessionId);
+  const title = titleOf(watch.sessionId);
+  const source = loaded?.source;
+  const issueHref = jiraIssueHref(watch.source.site, watch.source.issueKey);
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!canSave || saving || form.version === undefined) return;
+    const fields = form.sendable;
+    const requestId = controls.send({
+      kind: "update",
+      id: watch.id,
+      version: form.version,
+      edit: watchEditOf(fields),
+    });
+    if (requestId) form.sent(requestId, fields);
+  };
+  const reload = () => {
+    form.discard();
+    loadWatchDetail(watch.id);
+  };
+  const review = () => {
+    setReviewRequest(form.unconfirmedRequestId);
+    loadWatchDetail(watch.id);
+  };
+  const section = "flex flex-col gap-2";
+  const heading = "text-sm font-medium";
+  const fieldsLocked = ended || !connected || reviewing;
+
+  return (
+    <div className="flex h-full min-h-0 flex-col bg-background">
+      <PageHeader
+        back={back}
+        icon={<Eye size={16} />}
+        title={watch.name}
+        subtitle={`${watch.source.issueKey} · ${WATCH_FREQUENCY_LABEL[watch.frequency]}`}
+        actions={
+          <div className="flex items-center gap-2">
+            <Badge variant="secondary">{WATCH_STATE_LABEL[watch.state]}</Badge>
+            {ended ? null : (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!connected || busy}
+                busy={busy}
+                onClick={() =>
+                  controls.send({
+                    kind: "setPaused",
+                    id: watch.id,
+                    paused: watch.state !== "paused",
+                  })
+                }
+              >
+                {watch.state === "paused" ? <Play /> : <Pause />}
+                {watch.state === "paused" ? "Resume" : "Pause"}
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!connected || busy}
+              onClick={() =>
+                void remove(watch).then((sent) => {
+                  if (sent) setRemoving(true);
+                })
+              }
+            >
+              <Trash2 />
+              Remove
+            </Button>
+          </div>
+        }
+      />
+      <div className="min-h-0 flex-1 overflow-y-auto p-4">
+        <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
+          {listNote}
+          {controls.errorFor(watch.id) ? (
+            <ErrorNote message={controls.errorFor(watch.id)!} />
+          ) : null}
+          <dl className="grid grid-cols-1 gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
+            <div className="flex min-w-0 flex-col">
+              <dt className="text-xs text-muted-foreground">Session</dt>
+              <dd className="truncate">
+                <a
+                  href={session}
+                  onClick={(event) => openInApp(event, session, onOpen)}
+                  className="hover:underline"
+                >
+                  {title?.existence === "missing"
+                    ? "Deleted session"
+                    : (title?.title ?? "Open session")}
+                </a>
+              </dd>
+            </div>
+            <div className="flex min-w-0 flex-col">
+              <dt className="text-xs text-muted-foreground">Status</dt>
+              <dd>
+                <WatchStatus watch={watch} />
+              </dd>
+            </div>
+          </dl>
+
+          <form
+            className={section}
+            onSubmit={submit}
+            aria-labelledby={`${ids}-edit`}
+          >
+            <h2 id={`${ids}-edit`} className={heading}>
+              Settings
+            </h2>
+            {readError ? (
+              <ErrorNote
+                message={readError}
+                onRetry={
+                  connected ? () => loadWatchDetail(watch.id) : undefined
+                }
+              />
+            ) : null}
+            {!values ? (
+              readError ? null : (
+                <PaneLoading className="flex-none p-4" />
+              )
+            ) : (
+              <FieldGroup className="gap-3">
+                {ended ? (
+                  <p className="text-sm text-muted-foreground">
+                    This Watch has ended. Add a new Watch from its session to
+                    watch again.
+                  </p>
+                ) : owed ? (
+                  <p className="text-sm text-muted-foreground">
+                    A match is waiting to prompt the session with the saved
+                    prompt and run setting shown here. You can change them once
+                    it&apos;s delivered.
+                    {heldBack
+                      ? " Your unsaved change to them is kept until then."
+                      : ""}
+                  </p>
+                ) : null}
+                {reviewing ? (
+                  <p className="text-sm text-muted-foreground">
+                    These are the saved settings. Choose Keep draft to use this
+                    version as the starting point for your draft without saving
+                    it.
+                  </p>
+                ) : null}
+                {form.changedElsewhere ? (
+                  <p className="text-sm text-muted-foreground">
+                    This Watch was changed elsewhere since you started editing.
+                    Discard your changes to see its current settings.
+                  </p>
+                ) : null}
+                <Field>
+                  <FieldLabel htmlFor={`${ids}-name`}>Name</FieldLabel>
+                  <Input
+                    id={`${ids}-name`}
+                    value={values.name}
+                    maxLength={120}
+                    required
+                    disabled={fieldsLocked}
+                    onChange={(event) =>
+                      form.setField("name", event.target.value)
+                    }
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor={`${ids}-prompt`}>
+                    Prompt for the session
+                  </FieldLabel>
+                  <Textarea
+                    id={`${ids}-prompt`}
+                    rows={5}
+                    value={values.prompt}
+                    maxLength={8000}
+                    required
+                    disabled={fieldsLocked || owed}
+                    onChange={(event) =>
+                      form.setField("prompt", event.target.value)
+                    }
+                  />
+                </Field>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field className="min-w-0">
+                    <FieldLabel htmlFor={`${ids}-frequency`}>Run</FieldLabel>
+                    <NativeSelect
+                      id={`${ids}-frequency`}
+                      value={values.frequency}
+                      disabled={fieldsLocked || owed}
+                      onChange={(event) =>
+                        form.setField(
+                          "frequency",
+                          event.target.value === "continuous"
+                            ? "continuous"
+                            : "once",
+                        )
+                      }
+                    >
+                      <NativeSelectOption value="once">
+                        {WATCH_FREQUENCY_LABEL.once}
+                      </NativeSelectOption>
+                      <NativeSelectOption value="continuous">
+                        {WATCH_FREQUENCY_LABEL.continuous}
+                      </NativeSelectOption>
+                    </NativeSelect>
+                  </Field>
+                  <Field className="min-w-0">
+                    <FieldLabel htmlFor={`${ids}-expiry`}>
+                      Expiry (optional)
+                    </FieldLabel>
+                    <Input
+                      id={`${ids}-expiry`}
+                      type="datetime-local"
+                      value={values.expiry}
+                      disabled={fieldsLocked}
+                      onChange={(event) =>
+                        form.setField("expiry", event.target.value)
+                      }
+                    />
+                  </Field>
+                </div>
+                {saveError ? (
+                  <ErrorNote
+                    message={saveError}
+                    {...(unconfirmed
+                      ? !reviewing && connected && !ended
+                        ? {
+                            onRetry: review,
+                            retryLabel: "Review saved settings",
+                          }
+                        : {}
+                      : form.dirty
+                        ? { onRetry: reload, retryLabel: "Discard and reload" }
+                        : {})}
+                  />
+                ) : null}
+                {ended ? null : (
+                  <div className="flex flex-wrap gap-2">
+                    {reviewing ? (
+                      <>
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={!canReview}
+                          onClick={form.keepDraft}
+                        >
+                          Keep draft
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setReviewRequest(undefined)}
+                        >
+                          Back to draft
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        type="submit"
+                        size="sm"
+                        disabled={!connected || !canSave}
+                        busy={saving}
+                      >
+                        Save changes
+                      </Button>
+                    )}
+                    {form.dirty || unconfirmed ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={saving}
+                        onClick={reload}
+                      >
+                        Discard
+                      </Button>
+                    ) : null}
+                  </div>
+                )}
+              </FieldGroup>
+            )}
+          </form>
+
+          <section className={section} aria-labelledby={`${ids}-source`}>
+            <h2 id={`${ids}-source`} className={heading}>
+              Source
+            </h2>
+            <dl className="grid grid-cols-1 gap-x-6 gap-y-2 text-sm sm:grid-cols-3">
+              <div className="flex min-w-0 flex-col">
+                <dt className="text-xs text-muted-foreground">Jira issue</dt>
+                <dd>
+                  {issueHref ? (
+                    <a
+                      className="text-primary underline"
+                      href={issueHref}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {watch.source.issueKey}
+                    </a>
+                  ) : (
+                    watch.source.issueKey
+                  )}
+                </dd>
+              </div>
+              <div className="flex min-w-0 flex-col">
+                <dt className="text-xs text-muted-foreground">Author</dt>
+                <dd className="break-all">
+                  {source
+                    ? (source.authorAccountId ??
+                      "Anyone except the connected Jira account")
+                    : "…"}
+                </dd>
+              </div>
+              <div className="flex min-w-0 flex-col">
+                <dt className="text-xs text-muted-foreground">Starts</dt>
+                <dd>
+                  {source
+                    ? source.start.kind === "afterComment"
+                      ? `After comment #${source.start.commentId}`
+                      : "With comments after it was created"
+                    : "…"}
+                </dd>
+              </div>
+            </dl>
+            <p className="text-xs text-muted-foreground">
+              The issue, author and starting point can&apos;t be changed. To
+              watch something else, add a new Watch from the session.
+            </p>
+          </section>
+
+          <section className={section} aria-labelledby={`${ids}-history`}>
+            <h2 id={`${ids}-history`} className={heading}>
+              History
+            </h2>
+            {!loaded ? (
+              detail && isPending(detail) ? (
+                <PaneLoading className="flex-none p-4" />
+              ) : null
+            ) : loaded.history.length === 0 ? (
+              <EmptyBox variant="inline">No matches yet.</EmptyBox>
+            ) : (
+              <ol className="flex flex-col divide-y divide-border text-sm">
+                {loaded.history.map((entry) => (
+                  <li key={entry.id} className="flex flex-col gap-0.5 py-2">
+                    <div className="flex flex-wrap gap-x-2">
+                      <span className="tabular-nums">
+                        {formatWatchTime(entry.matchedAtMs)}
+                      </span>
+                      <span className="text-muted-foreground">
+                        {entry.count} {entry.count === 1 ? "match" : "matches"}
+                      </span>
+                      <WatchCommentLinks comments={entry.comments} />
+                    </div>
+                    {entry.delivery ? (
+                      <p className="text-xs text-muted-foreground">
+                        {WATCH_DELIVERY_LABEL[entry.delivery.state]} ·{" "}
+                        {formatWatchTime(entry.delivery.atMs)}
+                        {entry.delivery.detail
+                          ? ` · ${entry.delivery.detail}`
+                          : ""}
+                      </p>
+                    ) : null}
+                  </li>
+                ))}
+              </ol>
+            )}
+            <p className="text-xs text-muted-foreground">
+              The newest 20 matches are kept.
+            </p>
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}

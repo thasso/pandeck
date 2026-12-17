@@ -223,32 +223,66 @@ function checkRequiredFields(
 
 type Validator = (msg: Record<string, unknown>) => string | null;
 
+const WATCH_ID = /^[a-f\d-]{36}$/;
+
+function optionalString(value: unknown, max: number): boolean {
+  return (
+    value === undefined || (typeof value === "string" && value.length <= max)
+  );
+}
+
+function watchEditShape(edit: unknown): boolean {
+  if (!edit || typeof edit !== "object" || Array.isArray(edit)) return false;
+  const { name, prompt, frequency, expiresAtMs, ...rest } = edit as Record<
+    string,
+    unknown
+  >;
+  return (
+    Object.keys(rest).length === 0 &&
+    optionalString(name, 120) &&
+    optionalString(prompt, 8000) &&
+    (frequency === undefined ||
+      frequency === "once" ||
+      frequency === "continuous") &&
+    (expiresAtMs === undefined ||
+      expiresAtMs === null ||
+      (typeof expiresAtMs === "number" && Number.isSafeInteger(expiresAtMs)))
+  );
+}
+
 function watchCommandShape(command: Record<string, unknown>): boolean {
   switch (command.kind) {
     case "create":
       return (
+        typeof command.sessionId === "string" &&
+        command.sessionId.length > 0 &&
+        command.sessionId.length <= 200 &&
         typeof command.name === "string" &&
         command.name.length <= 120 &&
         typeof command.issueKey === "string" &&
         command.issueKey.length <= 100 &&
         typeof command.prompt === "string" &&
         command.prompt.length <= 8000 &&
-        (command.authorAccountId === undefined ||
-          (typeof command.authorAccountId === "string" &&
-            command.authorAccountId.length <= 128)) &&
-        (command.afterCommentId === undefined ||
-          (typeof command.afterCommentId === "string" &&
-            command.afterCommentId.length <= 32)) &&
+        optionalString(command.authorAccountId, 128) &&
+        optionalString(command.afterCommentId, 32) &&
         (command.frequency === "once" || command.frequency === "continuous") &&
         (command.expiresAtMs === undefined ||
           (typeof command.expiresAtMs === "number" &&
             Number.isSafeInteger(command.expiresAtMs)))
       );
+    case "update":
+      return (
+        typeof command.id === "string" &&
+        WATCH_ID.test(command.id) &&
+        typeof command.version === "number" &&
+        Number.isSafeInteger(command.version) &&
+        watchEditShape(command.edit)
+      );
     case "setPaused":
     case "delete":
       return (
         typeof command.id === "string" &&
-        /^[a-f\d-]{36}$/.test(command.id) &&
+        WATCH_ID.test(command.id) &&
         (command.kind === "delete" || typeof command.paused === "boolean")
       );
     default:
@@ -828,9 +862,10 @@ const validateTopics: Validator = (msg) => {
       topic !== "projects" &&
       topic !== "initiatives" &&
       topic !== "sessions" &&
-      topic !== "schedules"
+      topic !== "schedules" &&
+      topic !== "watches"
     )
-      return "digests currently supports only tasks, projects, initiatives, sessions and schedules";
+      return "digests currently supports only tasks, projects, initiatives, sessions, schedules and watches";
     if (!msg.topics.includes(topic))
       return "digests must be a subset of topics";
   }
@@ -843,9 +878,10 @@ const validateGetStateItems: Validator = (msg) => {
     msg.topic !== "projects" &&
     msg.topic !== "initiatives" &&
     msg.topic !== "sessions" &&
-    msg.topic !== "schedules"
+    msg.topic !== "schedules" &&
+    msg.topic !== "watches"
   )
-    return "topic must be tasks, projects, initiatives, sessions or schedules";
+    return "topic must be tasks, projects, initiatives, sessions, schedules or watches";
   if (!Array.isArray(msg.ids) || !msg.ids.every(isString))
     return "ids must be an array of strings";
   if (!isString(msg.requestId)) return "requestId must be a string";
@@ -1552,14 +1588,13 @@ const REGISTRY = defineRegistry({
   archiveTask: fields({ id: STRING }, { archived: BOOLEAN, requestId: STRING }),
   deleteTask: fields({ id: STRING }, { requestId: STRING }),
   getTask: fields({ id: STRING, requestId: STRING }),
-  getSessionWatches: fields({ sessionId: STRING }),
-  changeSessionWatch: fields(
-    { sessionId: STRING, requestId: STRING, command: OBJECT },
-    {},
-    (msg) =>
-      watchCommandShape(msg.command as Record<string, unknown>)
-        ? null
-        : "Invalid Watch command",
+  getWatchDetail: fields({ id: STRING, requestId: STRING }, {}, (msg) =>
+    WATCH_ID.test(msg.id as string) ? null : "Invalid Watch id",
+  ),
+  changeWatch: fields({ requestId: STRING, command: OBJECT }, {}, (msg) =>
+    watchCommandShape(msg.command as Record<string, unknown>)
+      ? null
+      : "Invalid Watch command",
   ),
   updateSchedule: fields(
     { id: STRING, patch: OBJECT, requestId: STRING },

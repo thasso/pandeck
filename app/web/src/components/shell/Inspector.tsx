@@ -273,6 +273,7 @@ export function InspectorSection({
   forceOpen = false,
   revealNonce,
   contentClassName,
+  onOpenChange,
 }: {
   id: string;
   storageScope?: string | undefined;
@@ -289,6 +290,12 @@ export function InspectorSection({
   /** Each new value opens the section if folded and scrolls it into view. */
   revealNonce?: number | undefined;
   contentClassName?: string;
+  /**
+   * Told whether the body is shown, after every change and once on mount. A
+   * folded body stays mounted, so a section that claims failures shown in its
+   * rows (`docs/messaging.md`) withdraws those claims while folded.
+   */
+  onOpenChange?: (open: boolean) => void;
 }) {
   const storageKey = storageScope
     ? `inspector-section:${storageScope}:${id}`
@@ -298,6 +305,7 @@ export function InspectorSection({
   const headerRef = useRef<HTMLDivElement>(null);
   const openRef = useRef(open);
   openRef.current = open;
+  useEffect(() => onOpenChange?.(open), [onOpenChange, open]);
   useEffect(() => {
     if (!revealNonce) return;
     if (!openRef.current && collapsible) toggleOpen();
