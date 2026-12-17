@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type {
   ApprovalCard,
   WatchChangeApprovalBody,
@@ -6,20 +7,25 @@ import type {
 import {
   watchEnded,
   type WatchCommand,
+  type WatchCreate,
   type WatchEdit,
 } from "@assistant/shared/watches";
 import {
   effectiveWatchState,
   hasPending,
+  isJiraWatch,
+  isSlackWatch,
   watchStore,
   type WatchDefinition,
   type WatchRecord,
 } from "../db/watchStore.ts";
 import type { SessionMeta } from "../db/sessionStore.ts";
 import {
+  approvalForId,
   createApproval,
   registerApprovalExecutor,
 } from "../pendingApprovals.ts";
+import { SlackWatchError } from "../slackWatchRead.ts";
 import { publishWatchRowsNow } from "../stateTopics.ts";
 import { agentWatchTarget, watchAgentCaller } from "./watchAgentAuthority.ts";
 import {
@@ -36,10 +42,11 @@ import {
   WatchJiraError,
   watchJiraReason,
 } from "./watchJira.ts";
+import { connectSlackWatch } from "./watchSlack.ts";
 
 type ControlOperation = "pause" | "resume" | "delete";
 export type AgentWatchOperation =
-  | { operation: "create"; command: Extract<WatchCommand, { kind: "create" }> }
+  | { operation: "create"; command: WatchCreate }
   | { operation: "update"; id: string; version: number; edit: WatchEdit }
   | { operation: ControlOperation; id: string; version: number };
 
@@ -125,7 +132,7 @@ export async function proposeWatchChange(
   let context: Record<string, unknown>;
   if (input.operation === "create") {
     const plan = await previewWatchCreate(input.command, signal);
-    // Do not propose against a target that changed while Jira was resolving.
+    // Do not propose against a target that changed while the source resolved.
     assertTarget(callerId, operation, target);
     settings = snapshot(plan.definition);
     context = { createBinding: watchCreateBinding(plan) };
@@ -202,8 +209,49 @@ function assertReviewedWatch(
     throw new Error(
       "This Watch changed after the proposal. Ask for the change again.",
     );
+  if (!isJiraWatch(row) && !isSlackWatch(row))
+    throw new Error("This Watch's source is not supported.");
+  if (row.definition.source.kind !== body.settings.source.kind)
+    throw new Error(
+      "This Watch changed after the proposal. Ask for the change again.",
+    );
   assertLiveOperation(body.operation, effectiveWatchState(row, Date.now()));
   return row;
+}
+
+/** The Watch's own saved account must still be the connected one. */
+async function assertResumeConnection(row: WatchRecord): Promise<void> {
+  if (isSlackWatch(row)) {
+    try {
+      const live = await connectSlackWatch({
+        expected: row.definition.authority,
+        signal: AbortSignal.timeout(45_000),
+      });
+      await live.assertCurrent();
+      if (!live.isCurrent()) throw new SlackWatchError("identity_changed");
+    } catch (error) {
+      throw new Error(
+        error instanceof SlackWatchError
+          ? error.message
+          : "Couldn't check the Watch's Slack connection. Try again.",
+      );
+    }
+    return;
+  }
+  try {
+    const jira = await connectWatchJira(AbortSignal.timeout(45_000));
+    if (!sameWatchAuthority(row, jira))
+      throw new WatchJiraError(
+        "Restore the Watch's Jira connection to resume it.",
+      );
+    await jira.assertCurrent();
+    if (!jira.isCurrent())
+      throw new WatchJiraError(
+        "The Jira connection changed. Ask for the Watch change again.",
+      );
+  } catch (error) {
+    throw new Error(watchJiraReason(error));
+  }
 }
 
 async function executeWatchChange(
@@ -221,33 +269,57 @@ async function executeWatchChange(
   const { operation, settings } = body;
   const assertAllowed = () => {
     assertAuthorized();
+    if (
+      operation === "create" &&
+      settings.source.kind === "slackThreadReply" &&
+      approvalForId(card.id)?.status !== "executing"
+    )
+      throw new Error("This Slack Watch approval is no longer executing.");
     assertTarget(card.sessionId, operation, body.target);
   };
   assertAllowed();
   let id: string;
   if (operation === "create") {
     const binding = context.createBinding as WatchCreateBinding | undefined;
-    if (!binding?.source || !binding.authority)
-      throw new Error("Missing reviewed Jira connection.");
     const { source } = settings;
+    // The card's source and the pinned server context must be the same one.
+    if (
+      !binding?.authority ||
+      (source.kind === "slackThreadReply"
+        ? !isDeepStrictEqual(binding.source, source)
+        : JSON.stringify(binding.source) !== JSON.stringify(source))
+    )
+      throw new Error("Missing reviewed Watch connection.");
+    const common = {
+      kind: "create" as const,
+      sessionId: body.target.sessionId,
+      name: settings.name,
+      prompt: settings.prompt,
+      frequency: settings.frequency,
+      ...(settings.expiresAtMs === undefined
+        ? {}
+        : { expiresAtMs: settings.expiresAtMs }),
+    };
     id = await saveWatchCreate(
-      {
-        kind: "create",
-        sessionId: body.target.sessionId,
-        name: settings.name,
-        prompt: settings.prompt,
-        frequency: settings.frequency,
-        issueKey: source.issueKey,
-        ...(source.authorAccountId
-          ? { authorAccountId: source.authorAccountId }
-          : {}),
-        ...(source.start.kind === "afterComment"
-          ? { afterCommentId: source.start.commentId }
-          : {}),
-        ...(settings.expiresAtMs === undefined
-          ? {}
-          : { expiresAtMs: settings.expiresAtMs }),
-      },
+      source.kind === "slackThreadReply"
+        ? {
+            ...common,
+            source: source.kind,
+            channelId: source.channelId,
+            threadTs: source.threadTs,
+            ...(source.actorUserId ? { actorUserId: source.actorUserId } : {}),
+            start: source.start.kind,
+          }
+        : {
+            ...common,
+            issueKey: source.issueKey,
+            ...(source.authorAccountId
+              ? { authorAccountId: source.authorAccountId }
+              : {}),
+            ...(source.start.kind === "afterComment"
+              ? { afterCommentId: source.start.commentId }
+              : {}),
+          },
       assertAllowed,
       binding,
     );
@@ -255,20 +327,7 @@ async function executeWatchChange(
     let row = assertReviewedWatch(body, context);
     if (operation === "resume") {
       // Starting checks/delivery must not approve resuming under a replacement identity.
-      try {
-        const jira = await connectWatchJira(AbortSignal.timeout(45_000));
-        if (!sameWatchAuthority(row, jira))
-          throw new WatchJiraError(
-            "Restore the Watch's Jira connection to resume it.",
-          );
-        await jira.assertCurrent();
-        if (!jira.isCurrent())
-          throw new WatchJiraError(
-            "The Jira connection changed. Ask for the Watch change again.",
-          );
-      } catch (error) {
-        throw new Error(watchJiraReason(error));
-      }
+      await assertResumeConnection(row);
       assertAllowed();
       row = assertReviewedWatch(body, context);
     }

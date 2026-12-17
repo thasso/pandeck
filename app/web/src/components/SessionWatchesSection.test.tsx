@@ -159,6 +159,24 @@ it("waits for the topic, shows only this session's Watches and links each to its
   });
 });
 
+it("identifies a stored Slack Watch without changing the Jira form", () => {
+  const { lastMatch: _jiraMatch, ...base } = watch;
+  render([
+    {
+      ...base,
+      source: {
+        kind: "slackThreadReply",
+        channelId: "C123",
+        threadTs: "1717426730.000001",
+      },
+    },
+  ]);
+  expect(host.textContent).toContain("Slack thread");
+  expect(host.textContent).not.toContain("TEST-42");
+  act(() => button("Add Watch").click());
+  expect(document.querySelector('input[name="issue"]')).not.toBeNull();
+});
+
 it("sends the form's exact anchor, keeps it open on refusal, and closes on acknowledged success", () => {
   render([]);
   act(() => button("Add Watch").click());
@@ -373,4 +391,115 @@ it("withdraws its row claims while the section is folded, and keeps the create d
   expect(claimWatchControls).toHaveBeenLastCalledWith("inspector:session-1", [
     "watch-1",
   ]);
+});
+
+it("sends only a Slack thread's exact fields, refuses inexact IDs in place, and keeps each source's refusal to itself", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const select = (id: string, value: string) => {
+    const element = document.querySelector<HTMLSelectElement>(
+      `select[id$="-${id}"]`,
+    )!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    return element;
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  // An unchosen people search on the Jira side must not block or join Slack.
+  typeInto(
+    document.querySelector<HTMLInputElement>('input[id$="-author"]')!,
+    "alice",
+  );
+  named("issue")!.value = "TEST-42";
+  named("anchor")!.value = "4321";
+  select("source", "slack");
+  expect(named("channel")!.value).toBe("");
+  expect(named("thread")!.value).toBe("");
+  expect(named("actor")!.value).toBe("");
+  expect(named("issue")).toBeNull();
+  expect(document.querySelector('input[id$="-author"]')).toBeNull();
+  expect(form.textContent).toContain("Copy link");
+  expect(form.textContent).toContain("Only replies posted after you start");
+  named("name")!.value = "Thread reply";
+  named("prompt")!.value = "Assess the reply.";
+  named("channel")!.value = " C0123ABCD ";
+  named("thread")!.value = "p1717426730000100";
+  named("actor")!.value = "U0222";
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(named("thread")!.getAttribute("aria-invalid")).toBe("true");
+  expect(form.textContent).toContain("six digits after it");
+  named("thread")!.value = "1717426730.000100";
+  select("start", "afterRoot");
+  expect(form.textContent).toContain("Replies already in the thread count");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "slackThreadReply",
+    name: "Thread reply",
+    channelId: "C0123ABCD",
+    threadTs: "1717426730.000100",
+    actorUserId: "U0222",
+    start: "afterRoot",
+    frequency: "once",
+    prompt: "Assess the reply.",
+  });
+  render([], {
+    "create:session-1": { requestId: "request-1", load: loading() },
+  });
+  const source = document.querySelector<HTMLSelectElement>(
+    'select[id$="-source"]',
+  )!;
+  for (const field of [source, named("channel")!, named("thread")!])
+    expect(field.matches(":disabled")).toBe(true);
+  render([], {
+    "create:session-1": {
+      requestId: "request-1",
+      load: failed("Slack could not find this thread."),
+    },
+  });
+  const dialog = () => document.querySelector("[role=dialog]")?.textContent;
+  expect(dialog()).toContain("Slack could not find this thread.");
+  expect(named("channel")!.value).toBe(" C0123ABCD ");
+  // The Slack refusal isn't the Jira form's, nor shown again on return.
+  select("source", "jira");
+  expect(dialog()).not.toContain("Slack could not find");
+  expect(named("issue")!.value).toBe("TEST-42");
+  expect(named("anchor")!.value).toBe("4321");
+  typeInto(
+    document.querySelector<HTMLInputElement>('input[id$="-author"]')!,
+    "",
+  );
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    name: "Thread reply",
+    issueKey: "TEST-42",
+    afterCommentId: "4321",
+    frequency: "once",
+    prompt: "Assess the reply.",
+  });
+  select("source", "slack");
+  expect(dialog()).not.toContain("Slack could not find");
+  expect(named("channel")!.value).toBe(" C0123ABCD ");
+  expect(named("thread")!.value).toBe("1717426730.000100");
+  expect(named("actor")!.value).toBe("U0222");
+  expect(
+    document.querySelector<HTMLSelectElement>('select[id$="-start"]')!.value,
+  ).toBe("afterRoot");
+  submit();
+  expect(changeWatch).toHaveBeenCalledTimes(3);
+  expect(changeWatch.mock.calls[2]).toEqual(changeWatch.mock.calls[0]);
 });

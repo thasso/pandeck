@@ -1,4 +1,4 @@
-import type { JiraCommentRef } from "../watches.ts";
+import type { WatchEventRefs } from "../watches.ts";
 
 /**
  * How a turn reached the session. Prompted turns carry this on their `user`
@@ -69,11 +69,10 @@ export type PromptOrigin =
       /** The occurrence's scheduled instant, never the delivery time. */
       dueAtMs: number;
     } // one occurrence of a Schedule (`docs/schedules.md`)
-  | {
+  | (WatchEventRefs & {
       kind: "watch";
       watchId: string;
       eventId: string;
       name: string;
-      comments: JiraCommentRef[];
       count: number;
-    };
+    });

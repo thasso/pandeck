@@ -1,7 +1,8 @@
 import { TriangleAlert } from "lucide-react";
 import {
   jiraCommentHref,
-  type JiraCommentRef,
+  slackThreadHref,
+  type WatchEventRefs,
   type WatchSummary,
 } from "@assistant/shared/watches";
 import {
@@ -10,30 +11,51 @@ import {
   watchCheckedLabel,
 } from "../../lib/watches.ts";
 
-/** Links to a batch's newest Jira comments. */
-export function WatchCommentLinks({
-  comments,
+/** Up to three external locators. Imported chat origins may be malformed. */
+export function WatchMatchLinks({
+  refs,
+  includeIssue = false,
 }: {
-  comments: readonly JiraCommentRef[];
+  refs: WatchEventRefs;
+  includeIssue?: boolean;
 }) {
-  return (
-    <>
-      {comments.map((ref) => {
-        const href = jiraCommentHref(ref);
-        return href ? (
-          <a
-            key={ref.commentId}
-            className="text-primary underline"
-            href={href}
-            target="_blank"
-            rel="noreferrer"
-          >
-            #{ref.commentId}
-          </a>
-        ) : null;
-      })}
-    </>
-  );
+  if (Array.isArray(refs.replies))
+    return refs.replies.slice(0, 3).map((reply, i) => {
+      if (
+        !reply ||
+        reply.kind !== "slackThreadReply" ||
+        typeof reply.ts !== "string"
+      )
+        return null;
+      const href = slackThreadHref(reply.channelId, reply.threadTs, reply.ts);
+      return href ? (
+        <a
+          key={`${reply.ts}:${i}`}
+          className="text-primary underline"
+          href={href}
+          target="_blank"
+          rel="noreferrer"
+          title={reply.ts}
+        >
+          Reply {i + 1}
+        </a>
+      ) : null;
+    });
+  if (!Array.isArray(refs.comments)) return null;
+  return refs.comments.slice(0, 3).map((ref) => {
+    const href = jiraCommentHref(ref);
+    return href ? (
+      <a
+        key={ref.commentId}
+        className="text-primary underline"
+        href={href}
+        target="_blank"
+        rel="noreferrer"
+      >
+        {includeIssue ? `${ref.issueKey} ` : ""}#{ref.commentId}
+      </a>
+    ) : null;
+  });
 }
 
 /**
@@ -59,7 +81,7 @@ export function WatchStatus({ watch }: { watch: WatchSummary }) {
             {lastMatch.count} {lastMatch.count === 1 ? "match" : "matches"}{" "}
             {formatWatchTime(lastMatch.matchedAtMs)}
           </span>
-          <WatchCommentLinks comments={lastMatch.comments} />
+          <WatchMatchLinks refs={lastMatch} />
         </div>
       ) : null}
       {delivery ? (

@@ -9,7 +9,7 @@ import { sessionStore } from "../db/sessionStore.ts";
 import {
   WATCH_INTERVAL_MS,
   watchStore,
-  type WatchRecord,
+  type JiraWatchDefinition,
 } from "../db/watchStore.ts";
 import { queuePrompt } from "../promptQueue.ts";
 import { setHumanPromptHook } from "../session/runtime/liveSession.ts";
@@ -66,7 +66,7 @@ afterEach(() => connect.mockReset());
 
 function watch(
   sessionId: string,
-  patch: Partial<WatchRecord["definition"]> = {},
+  patch: Partial<JiraWatchDefinition> = {},
   cursor = CURSOR,
 ): string {
   return watchStore.create(
@@ -153,7 +153,7 @@ function tickClock(jira: WatchJira) {
 function ids(id: string): string[] | undefined {
   return watchStore
     .get(id)
-    ?.progress.lastMatch?.comments.map((ref) => ref.commentId);
+    ?.progress.lastMatch?.comments?.map((ref) => ref.commentId);
 }
 
 function suspend(id: string): void {

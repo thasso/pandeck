@@ -9,6 +9,7 @@ import {
   visibleWatches,
   WATCH_FREQUENCY_LABEL,
   WATCH_STATE_LABEL,
+  watchSourceLabel,
   type WatchFilter,
 } from "../../lib/watches.ts";
 import { useDialogs } from "../common/dialogs.tsx";
@@ -185,7 +186,7 @@ export function WatchesPage({
                           {watch.name}
                         </a>
                         <span className="text-muted-foreground">
-                          {watch.source.issueKey}
+                          {watchSourceLabel(watch.source)}
                         </span>
                         <a
                           href={session}

@@ -1,20 +1,31 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   confirmedJiraComment,
   isJiraMutationItemIndex,
 } from "@assistant/shared/jiraMutation";
 import {
   jiraSiteOf,
+  SLACK_CHANNEL_ID,
+  SLACK_TS,
+  SLACK_USER_ID,
   watchEnded,
+  type JiraWatchCreate,
+  type SlackThreadWatchSource,
+  type SlackWatchCreate,
   type WatchCommand,
+  type WatchCreate,
   type WatchDetail,
   type WatchEdit,
 } from "@assistant/shared/watches";
 import {
   effectiveWatchState,
   hasPending,
+  isSlackWatch,
   WATCH_INTERVAL_MS,
   watchStore,
-  type WatchCursor,
+  type JiraWatchCursor,
+  type JiraWatchDefinition,
+  type SlackWatchDefinition,
   type WatchDefinition,
   type WatchRecord,
 } from "../db/watchStore.ts";
@@ -22,15 +33,26 @@ import { wakeSessionDelivery } from "../deliveryWake.ts";
 import { approvalForId } from "../pendingApprovals.ts";
 import { assertUserTarget } from "../schedules/scheduleUserTarget.ts";
 import {
+  isSlackWatchBinding,
+  sameSlackWatchBinding,
+  type SlackWatchBinding,
+} from "../slackWatchContract.ts";
+import { SlackWatchError } from "../slackWatchRead.ts";
+import {
   accountIdPattern,
   connectWatchJira,
   issueKeyPattern,
   jiraId,
   watchJiraReason,
 } from "./watchJira.ts";
-import { targetState } from "./watchPolling.ts";
+import { targetState } from "./watchCheckCommit.ts";
+import { connectSlackWatch, type SlackWatchConnection } from "./watchSlack.ts";
+import { SlackWatchCooldown } from "./watchSlackBackoff.ts";
 
 const MAX_EXPIRY = 366 * 24 * 60 * 60_000;
+const CREATE_IO_MS = 45_000;
+const APPROVAL_MAX_WAIT_MS = 60_000;
+const APPROVAL_CREATE_MS = 2 * CREATE_IO_MS + APPROVAL_MAX_WAIT_MS;
 
 export class WatchCommandError extends Error {}
 
@@ -45,6 +67,7 @@ export function assertWatchTarget(sessionId: string): void {
 }
 
 let creating = 0;
+let slackApprovalRetries = 0;
 
 function cleanName(name: string): string {
   const clean = name.replace(/\s+/g, " ").trim();
@@ -63,25 +86,39 @@ function assertExpiry(expiresAtMs: number, now: number): void {
     throw new WatchCommandError("Choose an expiry within the next year.");
 }
 
-type CreateWatch = Extract<WatchCommand, { kind: "create" }>;
-
-interface WatchCreatePlan {
-  definition: WatchDefinition;
-  cursor: WatchCursor;
+interface JiraCreatePlan {
+  definition: JiraWatchDefinition;
+  cursor: JiraWatchCursor;
 }
 
-export interface WatchCreateBinding {
-  source: WatchDefinition["source"];
-  authority: WatchDefinition["authority"];
-  anchor?: WatchCursor;
+interface SlackCreatePlan {
+  definition: SlackWatchDefinition;
+  /** The create request's or the approved execution's clock, never a proposal's. */
+  requestedAtMs: number;
 }
+
+type WatchCreatePlan = JiraCreatePlan | SlackCreatePlan;
+
+/**
+ * What an approval pins between proposal and execution, kept server-side:
+ * the exact source and the connected account it was resolved with.
+ */
+export type WatchCreateBinding =
+  | {
+      source: JiraWatchDefinition["source"];
+      authority: JiraWatchDefinition["authority"];
+      anchor?: JiraWatchCursor;
+    }
+  | { source: SlackThreadWatchSource; authority: SlackWatchBinding };
 
 /** A start-now cursor is chosen at execution; a reviewed comment anchor is fixed. */
-export function watchCreateBinding({
-  definition,
-  cursor,
-}: WatchCreatePlan): WatchCreateBinding {
-  const { source, authority } = definition;
+export function watchCreateBinding(plan: WatchCreatePlan): WatchCreateBinding {
+  if ("requestedAtMs" in plan) {
+    const { source, authority } = plan.definition;
+    return { source, authority };
+  }
+  const { source, authority } = plan.definition;
+  const { cursor } = plan;
   return { source, authority, ...(cursor.commentId ? { anchor: cursor } : {}) };
 }
 
@@ -92,7 +129,7 @@ export function watchCreateBinding({
  * and comment the request names.
  */
 function postedCommentSite(
-  command: CreateWatch,
+  command: JiraWatchCreate,
   key: string,
   anchor: string | undefined,
 ): string | undefined {
@@ -126,10 +163,28 @@ function postedCommentSite(
   return site;
 }
 
-async function resolveCreate(
-  command: CreateWatch,
+function startCreate(): () => void {
+  if (creating >= 4)
+    throw new WatchCommandError(
+      "Too many Watches are being created. Try again shortly.",
+    );
+  creating++;
+  let done = false;
+  return () => {
+    if (!done) creating--;
+    done = true;
+  };
+}
+
+function createSignal(signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(CREATE_IO_MS);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+async function resolveJiraCreate(
+  command: JiraWatchCreate,
   signal?: AbortSignal,
-  binding?: WatchCreateBinding,
+  binding?: JiraCreateBinding,
 ) {
   const start = Date.now();
   const { frequency, expiresAtMs } = command;
@@ -155,16 +210,9 @@ async function resolveCreate(
       "The Jira connection changed since this comment was posted. Review the Watch and try again.",
     );
   const expectedSite = postedSite ?? command.site;
-  if (creating >= 4)
-    throw new WatchCommandError(
-      "Too many Watches are being created. Try again shortly.",
-    );
-  creating++;
+  const finish = startCreate();
   try {
-    const timeout = AbortSignal.timeout(45_000);
-    const jira = await connectWatchJira(
-      signal ? AbortSignal.any([signal, timeout]) : timeout,
-    );
+    const jira = await connectWatchJira(createSignal(signal));
     if (
       binding &&
       (binding.source.site !== jira.site ||
@@ -206,7 +254,7 @@ async function resolveCreate(
     signal?.throwIfAborted();
     if (authorAccountId === jira.authority.accountId)
       throw new WatchCommandError("A Watch can't match its own Jira account.");
-    const plan: WatchCreatePlan = {
+    const plan: JiraCreatePlan = {
       definition: {
         name,
         source: {
@@ -239,32 +287,236 @@ async function resolveCreate(
     if (error instanceof WatchCommandError) throw error;
     throw new WatchCommandError(watchJiraReason(error));
   } finally {
-    creating--;
+    finish();
   }
+}
+
+type SlackCreateBinding = Extract<
+  WatchCreateBinding,
+  { source: { kind: "slackThreadReply" } }
+>;
+type JiraCreateBinding = Exclude<WatchCreateBinding, SlackCreateBinding>;
+
+function isSlackBinding(
+  binding: WatchCreateBinding,
+): binding is SlackCreateBinding {
+  return binding.source.kind === "slackThreadReply";
+}
+
+/** Exact IDs only, refused rather than corrected: no link, name or rounding. */
+function slackCreateSource(command: SlackWatchCreate): SlackThreadWatchSource {
+  const channelId = command.channelId.trim();
+  const threadTs = command.threadTs.trim();
+  const actorUserId = command.actorUserId?.trim();
+  if (!SLACK_CHANNEL_ID.test(channelId))
+    throw new WatchCommandError(
+      "Enter the Slack conversation ID, like C0123ABCD, G0123ABCD or D0123ABCD.",
+    );
+  if (!SLACK_TS.test(threadTs))
+    throw new WatchCommandError(
+      "Enter the thread's root timestamp with six digits after the dot, like 1717426730.000100.",
+    );
+  if (actorUserId !== undefined && !SLACK_USER_ID.test(actorUserId))
+    throw new WatchCommandError(
+      "Enter an exact Slack user ID, like U0123ABCD, or leave it empty.",
+    );
+  if (command.start !== "now" && command.start !== "afterRoot")
+    throw new WatchCommandError("Choose where the Watch starts.");
+  return {
+    kind: "slackThreadReply",
+    channelId,
+    threadTs,
+    ...(actorUserId ? { actorUserId } : {}),
+    start: { kind: command.start },
+  };
+}
+
+/**
+ * Resolve a Slack Watch on the connected personal account, proving the exact
+ * root. With a reviewed binding, only that account and the reviewed source
+ * are accepted; the root is verified again either way.
+ */
+async function resolveSlackCreate(
+  command: SlackWatchCreate,
+  signal?: AbortSignal,
+  approval?: { binding: SlackCreateBinding; assertAllowed: () => void },
+): Promise<{ plan: SlackCreatePlan; live: SlackWatchConnection }> {
+  const requestedAtMs = Date.now();
+  const { frequency, expiresAtMs } = command;
+  const name = cleanName(command.name);
+  const prompt = cleanPrompt(command.prompt);
+  const source = slackCreateSource(command);
+  if (expiresAtMs !== undefined) assertExpiry(expiresAtMs, requestedAtMs);
+  const binding = approval?.binding;
+  if (
+    binding &&
+    (!isSlackWatchBinding(binding.authority) ||
+      !isDeepStrictEqual(binding.source, source))
+  )
+    throw new WatchCommandError(
+      "The Slack thread changed. Ask for the Watch again.",
+    );
+  const deadline = approval
+    ? AbortSignal.timeout(APPROVAL_CREATE_MS)
+    : undefined;
+  const budget =
+    deadline && signal
+      ? AbortSignal.any([deadline, signal])
+      : (deadline ?? signal);
+  const assertAllowed = () => {
+    budget?.throwIfAborted();
+    if (approval) {
+      approval.assertAllowed();
+      assertCreateEdge(command, Date.now());
+    }
+  };
+  const prove = async () => {
+    assertAllowed();
+    const finish = startCreate();
+    try {
+      const live = await connectSlackWatch({
+        ...(binding ? { expected: binding.authority } : {}),
+        signal: createSignal(budget),
+      });
+      if (binding && !sameSlackWatchBinding(live.binding, binding.authority))
+        throw new SlackWatchError("identity_changed");
+      // Never a Watch on the connected account's own replies: they never match.
+      if (source.actorUserId === live.binding.userId)
+        throw new WatchCommandError(
+          "A Watch can't match its own Slack account.",
+        );
+      assertAllowed();
+      await live.verify({
+        channelId: source.channelId,
+        threadTs: source.threadTs,
+      });
+      await live.assertCurrent();
+      assertAllowed();
+      return live;
+    } finally {
+      finish();
+    }
+  };
+  try {
+    let live: SlackWatchConnection;
+    try {
+      live = await prove();
+    } catch (error) {
+      if (!approval || !budget || !(error instanceof SlackWatchCooldown))
+        throw error;
+      const at = Date.now();
+      if (
+        (error.dispatched &&
+          (error.retryAfterSeconds === undefined ||
+            error.retryAfterSeconds * 1000 > APPROVAL_MAX_WAIT_MS)) ||
+        error.until - at > APPROVAL_MAX_WAIT_MS ||
+        Math.max(at, error.until) + CREATE_IO_MS >
+          requestedAtMs + APPROVAL_CREATE_MS
+      )
+        throw error;
+      // The first resolution and read slot have ended. Cap this separate
+      // approval wait pool without tying up shared creation capacity.
+      if (slackApprovalRetries >= 4) throw error;
+      slackApprovalRetries++;
+      try {
+        await waitForSlackCooldown(Math.max(0, error.until - at), budget);
+        live = await prove();
+      } finally {
+        slackApprovalRetries--;
+      }
+    }
+    const plan: SlackCreatePlan = {
+      definition: {
+        name,
+        source,
+        reaction: { kind: "promptSession", prompt },
+        frequency,
+        ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+        authority: { ...live.binding },
+      },
+      requestedAtMs,
+    };
+    return { plan, live };
+  } catch (error) {
+    if (budget?.aborted)
+      throw new WatchCommandError(
+        new SlackWatchError(approval ? "timeout" : "cancelled").message,
+      );
+    if (error instanceof SlackWatchError)
+      throw new WatchCommandError(error.message);
+    throw error;
+  }
+}
+
+function waitForSlackCooldown(ms: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(new SlackWatchError("cancelled"));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", abort, { once: true });
+  });
 }
 
 /** Resolve what the approval will show without writing a Watch. */
 export async function previewWatchCreate(
-  command: CreateWatch,
+  command: WatchCreate,
   signal?: AbortSignal,
-) {
+): Promise<WatchCreatePlan> {
   assertWatchTarget(command.sessionId);
-  return (await resolveCreate(command, signal)).plan;
+  return command.source === "slackThreadReply"
+    ? (await resolveSlackCreate(command, signal)).plan
+    : (await resolveJiraCreate(command, signal)).plan;
 }
 
-/** Same create for a manual connection and a pinned agent approval. */
+function assertCreateEdge(command: WatchCreate, now: number): void {
+  assertWatchTarget(command.sessionId);
+  if (command.expiresAtMs !== undefined && command.expiresAtMs <= now)
+    throw new WatchCommandError("The expiry has passed. Choose a later time.");
+}
+
+/**
+ * Same create for a manual connection and a pinned agent approval. A
+ * binding only ever comes from the server's own approval context.
+ */
 export async function saveWatchCreate(
-  command: CreateWatch,
+  command: WatchCreate,
   assertAllowed: () => void,
   binding?: WatchCreateBinding,
 ): Promise<string> {
   assertWatchTarget(command.sessionId);
-  const { plan, jira } = await resolveCreate(command, undefined, binding);
+  if (command.source === "slackThreadReply") {
+    if (binding && !isSlackBinding(binding))
+      throw new WatchCommandError("The reviewed Watch source doesn't match.");
+    const { plan, live } = await resolveSlackCreate(
+      command,
+      undefined,
+      binding ? { binding, assertAllowed } : undefined,
+    );
+    // Synchronous from here to the insert.
+    assertAllowed();
+    const now = Date.now();
+    assertCreateEdge(command, now);
+    if (!live.isCurrent())
+      throw new WatchCommandError("The Slack connection changed during setup.");
+    return watchStore.createSlack(
+      command.sessionId,
+      plan.definition,
+      plan.requestedAtMs,
+      now,
+    );
+  }
+  if (binding && isSlackBinding(binding))
+    throw new WatchCommandError("The reviewed Watch source doesn't match.");
+  const { plan, jira } = await resolveJiraCreate(command, undefined, binding);
   assertAllowed();
-  assertWatchTarget(command.sessionId);
   const now = Date.now();
-  if (command.expiresAtMs !== undefined && command.expiresAtMs <= now)
-    throw new WatchCommandError("The expiry has passed. Choose a later time.");
+  assertCreateEdge(command, now);
   if (!jira.isCurrent())
     throw new WatchCommandError("The Jira connection changed during setup.");
   return watchStore.create(
@@ -343,7 +595,9 @@ function setPaused(row: WatchRecord, paused: boolean, now: number): void {
     throw new WatchCommandError("This Watch has ended.");
   const state = paused ? "paused" : "active";
   if (state !== row.state) {
-    const { deliveryRetryAtMs: _retry, ...progress } = row.progress;
+    const { deliveryRetryAtMs: _retry, ...jiraProgress } = row.progress;
+    // Do not drop a Slack Retry-After after a restart or a manual pause.
+    const progress = isSlackWatch(row) ? row.progress : jiraProgress;
     if (
       !watchStore.save(row, {
         ...row,
@@ -375,7 +629,7 @@ function ownWatch(id: string): WatchRecord {
 /**
  * The user's Watch writes. Creating needs the session open on this connection
  * (`canCreate`); the other writes name a Watch whose session the user can see,
- * open or not, and never read Jira, so they work while Jira is off.
+ * open or not, and never read the integration.
  */
 export async function changeWatch(
   command: WatchCommand,

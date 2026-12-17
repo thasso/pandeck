@@ -3,7 +3,7 @@ import type { AgentType, ApprovalCard } from "@assistant/shared";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { sessionStore } from "../db/sessionStore.ts";
 import { permanentAssistantStore } from "../db/permanentAssistantStore.ts";
-import { watchStore } from "../db/watchStore.ts";
+import { isJiraWatch, watchStore } from "../db/watchStore.ts";
 import { getDb } from "../db/index.ts";
 import {
   approvalForId,
@@ -88,7 +88,9 @@ function approve(card: ApprovalCard, forSession = false) {
 async function createWatch() {
   const approval = await propose();
   expect((await approve(approval)).card.status).toBe("executed");
-  return watchStore.forSession(caller)[0]!;
+  const row = watchStore.forSession(caller)[0]!;
+  if (!isJiraWatch(row)) throw new Error("Expected a Jira Watch");
+  return row;
 }
 
 beforeEach(() => {
@@ -454,6 +456,68 @@ it("lists bounded summaries and reads visible details without disclosing authori
   await expect(
     propose({ ...CREATE, targetSessionId: caller }, hidden),
   ).resolves.toMatchObject({ sessionId: hidden });
+});
+
+it("reads Slack Watches without authority and pauses, edits and removes them without Slack or Jira", async () => {
+  const now = Date.now();
+  const source = {
+    kind: "slackThreadReply",
+    channelId: "C123",
+    threadTs: "1717426730.000001",
+    actorUserId: "U777",
+    start: { kind: "afterRoot" },
+  } as const;
+  const id = watchStore.createSlack(
+    caller,
+    {
+      name: "Slack thread",
+      frequency: "once",
+      source,
+      authority: { teamId: "T999", userId: "U888", source: "gateway-token" },
+      reaction: { kind: "promptSession", prompt: "Assess it." },
+    },
+    now,
+    now,
+  );
+  expect((await read!.execute({}, ctx())).details).toMatchObject({
+    watches: [
+      {
+        id,
+        source: {
+          kind: source.kind,
+          channelId: source.channelId,
+          threadTs: source.threadTs,
+        },
+      },
+    ],
+  });
+  const detail = (await read!.execute({ id }, ctx())).details;
+  expect(detail).toMatchObject({ id, source });
+  expect(JSON.stringify(detail)).not.toMatch(
+    /T999|U888|authority|gateway-token/,
+  );
+  // Slack is disabled here: none of these may need it.
+  const pause = await propose({ operation: "pause", id, version: 0 });
+  expect(pause.body).toMatchObject({ settings: { source, state: "paused" } });
+  expect(JSON.stringify(pause)).not.toMatch(/T999|U888|gateway-token/);
+  expect((await approve(pause)).card.status).toBe("executed");
+  expect(watchStore.get(id)?.state).toBe("paused");
+  const edit = await propose({
+    operation: "update",
+    id,
+    version: 0,
+    edit: { name: "Renamed thread" },
+  });
+  expect((await approve(edit)).card.status).toBe("executed");
+  expect(watchStore.get(id)?.definition).toMatchObject({
+    name: "Renamed thread",
+    source,
+    authority: { teamId: "T999", userId: "U888", source: "gateway-token" },
+  });
+  const removal = await propose({ operation: "delete", id, version: 1 });
+  expect((await approve(removal)).card.status).toBe("executed");
+  expect(watchStore.get(id)).toBeUndefined();
+  expect(connect).not.toHaveBeenCalled();
 });
 
 it("never exports enterprise Watch data to an ordinary session or schedules enterprise work into one", async () => {

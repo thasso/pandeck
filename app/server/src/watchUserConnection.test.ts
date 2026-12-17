@@ -112,6 +112,51 @@ function errorFor(out: ServerMessage[], requestId: string) {
   return out.find((msg) => msg.type === "error" && msg.requestId === requestId);
 }
 
+it("lets the user pause and resume a stored Slack Watch without clearing its delivery backoff", async () => {
+  const now = Date.now();
+  const id = watchStore.createSlack(
+    own,
+    {
+      name: "Slack thread",
+      frequency: "continuous",
+      source: {
+        kind: "slackThreadReply",
+        channelId: "C123",
+        threadTs: "1717426730.000001",
+        start: { kind: "afterRoot" },
+      },
+      authority: { teamId: "T123", userId: "U123", source: "gateway-token" },
+      reaction: { kind: "promptSession", prompt: "Assess the reply." },
+    },
+    now,
+    now,
+  );
+  const row = watchStore.get(id)!;
+  const retryAt = now + 700_000;
+  expect(
+    watchStore.save(row, {
+      ...row,
+      progress: { ...row.progress, deliveryRetryAtMs: retryAt },
+    }),
+  ).toBe(true);
+  for (const paused of [true, false]) {
+    await second.handle({
+      type: "changeWatch",
+      requestId: String(paused),
+      command: { kind: "setPaused", id, paused },
+    });
+    expect(errorFor(otherSent, String(paused))).toBeUndefined();
+    expect(watchStore.get(id)).toMatchObject({
+      state: paused ? "paused" : "active",
+      progress: {
+        deliveryRetryAtMs: retryAt,
+        cursor: { ts: "1717426730.000001" },
+      },
+    });
+  }
+  expect(connect).not.toHaveBeenCalled();
+});
+
 it("publishes a created Watch's summary to every holder before settling, without the prompt", async () => {
   await connection.handle({
     type: "changeWatch",
@@ -128,7 +173,10 @@ it("publishes a created Watch's summary to every holder before settling, without
     commentId: "11",
     createdAtMs: anchorTime,
   });
-  expect(row.definition.source.issueKey).toBe("TEST-42");
+  expect(row.definition.source).toMatchObject({
+    kind: "jiraComment",
+    issueKey: "TEST-42",
+  });
   const wire = JSON.stringify(sent);
   for (const secret of ['"authority"', "Assess the reply", "person-1"])
     expect(wire).not.toContain(secret);
@@ -198,7 +246,10 @@ it("lets the user pause, resume, edit and remove a Watch from another session's 
     },
   });
   // The source never changes, and no Jira read was needed for any of it.
-  expect(watchStore.get(id)?.definition.source.issueId).toBe("42");
+  expect(watchStore.get(id)?.definition.source).toMatchObject({
+    kind: "jiraComment",
+    issueId: "42",
+  });
   expect(connect).not.toHaveBeenCalled();
   otherSent.length = 0;
   await second.handle({

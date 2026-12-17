@@ -210,7 +210,9 @@ it("uses the actual confirmed rows of a real, restored mixed Jira result despite
   expect(
     watchStore
       .forSession(sessionId)
-      .map((r) => r.progress.cursor.commentId)
+      .map(({ progress: { cursor } }) =>
+        "commentId" in cursor ? cursor.commentId : undefined,
+      )
       .sort(),
   ).toEqual(["1002", "1004", "1004"]);
   expect(writes).toHaveLength(4);

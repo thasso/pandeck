@@ -1,4 +1,10 @@
-import type { WatchDetail, WatchEdit } from "@assistant/shared/watches";
+import {
+  SLACK_CHANNEL_ID,
+  SLACK_TS,
+  SLACK_USER_ID,
+  type WatchDetail,
+  type WatchEdit,
+} from "@assistant/shared/watches";
 import { effectiveWatchState, watchStore } from "../db/watchStore.ts";
 import { defineAgentTool, type ToolResult } from "../mcp/tool.ts";
 import { approvalCardReference } from "../pendingApprovals.ts";
@@ -90,7 +96,8 @@ const editFields = {
     type: "string",
     minLength: 1,
     maxLength: 8000,
-    description: "A self-contained prompt to send when a comment matches.",
+    description:
+      "A self-contained prompt to send when a comment or reply matches.",
   },
   frequency: { type: "string", enum: FREQUENCIES },
   expiresAtMs: {
@@ -122,6 +129,36 @@ const createFields = {
       "Start after this numeric Jira comment ID, or omit to start when the Watch is created.",
   },
 };
+const slackCreateFields = {
+  ...editFields,
+  targetSessionId: targetSchema,
+  source: { type: "string", const: "slackThreadReply" },
+  channelId: {
+    type: "string",
+    pattern: SLACK_CHANNEL_ID.source,
+    description:
+      "Exact Slack conversation ID of the thread: a channel, private channel or DM (C…, G… or D…).",
+  },
+  threadTs: {
+    type: "string",
+    pattern: SLACK_TS.source,
+    description:
+      "The thread root message's exact ts string with six fractional digits, such as 1717426730.000100.",
+  },
+  actorUserId: {
+    type: "string",
+    pattern: SLACK_USER_ID.source,
+    description:
+      "Optional exact Slack user ID (U… or W…) whose replies match. Never the connected account.",
+  },
+  start: {
+    type: "string",
+    enum: ["now", "afterRoot"],
+    default: "now",
+    description:
+      "now: only replies after the Watch is created. afterRoot: replies already in the thread match too.",
+  },
+};
 const readFields = {
   id: idSchema,
   targetSessionId: targetSchema,
@@ -134,34 +171,67 @@ const readFields = {
   },
 };
 
+function slackId(value: unknown, key: string, pattern: RegExp): string {
+  if (typeof value !== "string" || !pattern.test(value))
+    throw new Error(`${key} must match ${pattern.source}.`);
+  return value;
+}
+
+function createSettings(caller: string, fields: Record<string, unknown>) {
+  const target = fields.targetSessionId;
+  const expiry = fields.expiresAtMs;
+  return {
+    kind: "create" as const,
+    sessionId:
+      target === undefined ? caller : text(target, "targetSessionId", 200),
+    name: text(fields.name, "name", 120),
+    prompt: text(fields.prompt, "prompt", 8000),
+    frequency: oneOf(fields.frequency, "frequency", FREQUENCIES),
+    ...(expiry === undefined
+      ? {}
+      : { expiresAtMs: integer(expiry, "expiresAtMs", 1) }),
+  };
+}
+
 function createRequest(
   caller: string,
   fields: Record<string, unknown>,
 ): AgentWatchOperation {
+  if (fields.source !== undefined) {
+    oneOf(fields.source, "source", ["slackThreadReply"] as const);
+    exact(fields, ["operation", ...Object.keys(slackCreateFields)]);
+    const actor = fields.actorUserId;
+    return {
+      operation: "create",
+      command: {
+        ...createSettings(caller, fields),
+        source: "slackThreadReply",
+        channelId: slackId(fields.channelId, "channelId", SLACK_CHANNEL_ID),
+        threadTs: slackId(fields.threadTs, "threadTs", SLACK_TS),
+        ...(actor === undefined
+          ? {}
+          : { actorUserId: slackId(actor, "actorUserId", SLACK_USER_ID) }),
+        start:
+          fields.start === undefined
+            ? "now"
+            : oneOf(fields.start, "start", ["now", "afterRoot"] as const),
+      },
+    };
+  }
   exact(fields, ["operation", ...Object.keys(createFields)]);
-  const target = fields.targetSessionId;
   const author = fields.authorAccountId;
   const anchor = fields.afterCommentId;
-  const expiry = fields.expiresAtMs;
   return {
     operation: "create",
     command: {
-      kind: "create",
-      sessionId:
-        target === undefined ? caller : text(target, "targetSessionId", 200),
-      name: text(fields.name, "name", 120),
+      ...createSettings(caller, fields),
       issueKey: text(fields.issueKey, "issueKey", 100),
-      prompt: text(fields.prompt, "prompt", 8000),
-      frequency: oneOf(fields.frequency, "frequency", FREQUENCIES),
       ...(author === undefined
         ? {}
         : { authorAccountId: text(author, "authorAccountId", 128) }),
       ...(anchor === undefined
         ? {}
         : { afterCommentId: text(anchor, "afterCommentId", 32) }),
-      ...(expiry === undefined
-        ? {}
-        : { expiresAtMs: integer(expiry, "expiresAtMs", 1) }),
     },
   };
 }
@@ -246,8 +316,9 @@ const read = defineAgentTool({
   name: "watch_read",
   label: "Watches: Read",
   description:
-    "List Jira comment Watches for this session or one named visible target, or read a Watch by ID with its prompt, settings, version and bounded match history. Do not combine an ID with list filters.",
-  searchHint: "watch Jira comments replies events pending prompt list inspect",
+    "List Watches for this session or one named visible target, or read a Watch by ID with its prompt, source settings, version and bounded match history. Do not combine an ID with list filters.",
+  searchHint:
+    "watch Jira comments Slack thread replies events pending prompt list inspect",
   parameters: {
     type: "object",
     additionalProperties: false,
@@ -303,11 +374,18 @@ const read = defineAgentTool({
         name: definition.name,
         frequency: definition.frequency,
         expiresAtMs: definition.expiresAtMs,
-        source: {
-          kind: definition.source.kind,
-          site: definition.source.site,
-          issueKey: definition.source.issueKey,
-        },
+        source:
+          definition.source.kind === "jiraComment"
+            ? {
+                kind: definition.source.kind,
+                site: definition.source.site,
+                issueKey: definition.source.issueKey,
+              }
+            : {
+                kind: definition.source.kind,
+                channelId: definition.source.channelId,
+                threadTs: definition.source.threadTs,
+              },
         lastCheckedAtMs: progress.lastCheckedAtMs,
         checkFailed: progress.checkError !== undefined,
         delivery: progress.delivery?.state,
@@ -325,9 +403,9 @@ const manage = defineAgentTool({
   name: "watch_manage",
   label: "Watches: Manage",
   description:
-    "Propose one Jira comment Watch operation: create, update, pause, resume or delete. A Watch prompts an existing session on a match, not on a timer. It never writes to Jira. Create defaults to this session. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
+    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, or with source slackThreadReply an exact Slack thread's replies on the connected personal account, and prompts an existing session on a match, not on a timer. It never writes to Jira or Slack. Create defaults to this session. The source, author or user filter and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
   searchHint:
-    "watch wait for Jira ticket comment reply event wake notify once continuous",
+    "watch wait for Jira ticket comment Slack thread reply event wake notify once continuous",
   parameters: {
     type: "object",
     additionalProperties: false,
@@ -339,6 +417,14 @@ const manage = defineAgentTool({
             "name",
             "prompt",
             "issueKey",
+            "frequency",
+          ]),
+          variant("create", slackCreateFields, [
+            "source",
+            "name",
+            "prompt",
+            "channelId",
+            "threadTs",
             "frequency",
           ]),
           variant(

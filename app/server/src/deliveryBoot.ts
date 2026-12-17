@@ -10,18 +10,24 @@ export function createDeliveryBoot(scheduler: BootScheduler) {
     string,
     { reminders: boolean; endedRunId: string | undefined }
   >();
+  function offer(sessionId: string, reminders = false, endedRunId?: string) {
+    if (collecting) {
+      const prior = sessions.get(sessionId);
+      sessions.set(sessionId, {
+        reminders: reminders || prior?.reminders === true,
+        endedRunId: prior ? undefined : endedRunId,
+      });
+      return;
+    }
+    return reminders
+      ? scheduler.offerReminders(sessionId, endedRunId)
+      : scheduler.wake(sessionId, endedRunId);
+  }
   return {
     offer(sessionId: string, reminders = false, endedRunId?: string): void {
-      if (collecting) {
-        const prior = sessions.get(sessionId);
-        sessions.set(sessionId, {
-          reminders: reminders || prior?.reminders === true,
-          endedRunId: prior ? undefined : endedRunId,
-        });
-      } else if (reminders)
-        void scheduler.offerReminders(sessionId, endedRunId);
-      else void scheduler.wake(sessionId, endedRunId);
+      void offer(sessionId, reminders, endedRunId);
     },
+    offerAndWait: (sessionId: string) => offer(sessionId),
     release(): Promise<void> {
       if (!collecting) return Promise.resolve();
       collecting = false;

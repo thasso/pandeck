@@ -45,6 +45,11 @@ import {
 } from "@assistant/shared/settingsRegistry";
 import { scheduleTargetShapeError } from "@assistant/shared/schedules";
 import { isJiraMutationItemIndex } from "@assistant/shared/jiraMutation";
+import {
+  SLACK_CHANNEL_ID,
+  SLACK_TS,
+  SLACK_USER_ID,
+} from "@assistant/shared/watches";
 
 /* ------------------------------ kind predicates ----------------------------- */
 
@@ -263,28 +268,75 @@ function postedCommentShape(value: unknown): boolean {
   );
 }
 
+const CREATE_SETTINGS = [
+  "kind",
+  "sessionId",
+  "name",
+  "prompt",
+  "frequency",
+  "expiresAtMs",
+];
+const JIRA_CREATE_KEYS = new Set([
+  ...CREATE_SETTINGS,
+  "issueKey",
+  "authorAccountId",
+  "afterCommentId",
+  "site",
+  "postedComment",
+]);
+const SLACK_CREATE_KEYS = new Set([
+  ...CREATE_SETTINGS,
+  "source",
+  "channelId",
+  "threadTs",
+  "actorUserId",
+  "start",
+]);
+
+/** One source's fields only: a create mixing Jira and Slack fields is refused. */
+function watchCreateShape(command: Record<string, unknown>): boolean {
+  const slack = command.source === "slackThreadReply";
+  if (command.source !== undefined && !slack) return false;
+  const keys = slack ? SLACK_CREATE_KEYS : JIRA_CREATE_KEYS;
+  if (Object.keys(command).some((key) => !keys.has(key))) return false;
+  const settings =
+    typeof command.sessionId === "string" &&
+    command.sessionId.length > 0 &&
+    command.sessionId.length <= 200 &&
+    typeof command.name === "string" &&
+    command.name.length <= 120 &&
+    typeof command.prompt === "string" &&
+    command.prompt.length <= 8000 &&
+    (command.frequency === "once" || command.frequency === "continuous") &&
+    (command.expiresAtMs === undefined ||
+      (typeof command.expiresAtMs === "number" &&
+        Number.isSafeInteger(command.expiresAtMs)));
+  if (!settings) return false;
+  if (slack)
+    return (
+      typeof command.channelId === "string" &&
+      SLACK_CHANNEL_ID.test(command.channelId) &&
+      typeof command.threadTs === "string" &&
+      SLACK_TS.test(command.threadTs) &&
+      (command.actorUserId === undefined ||
+        (typeof command.actorUserId === "string" &&
+          SLACK_USER_ID.test(command.actorUserId))) &&
+      (command.start === "now" || command.start === "afterRoot")
+    );
+  return (
+    typeof command.issueKey === "string" &&
+    command.issueKey.length <= 100 &&
+    optionalString(command.authorAccountId, 128) &&
+    optionalString(command.afterCommentId, 32) &&
+    optionalString(command.site, 260) &&
+    postedCommentShape(command.postedComment)
+  );
+}
+
 function watchCommandShape(command: Record<string, unknown>): boolean {
   switch (command.kind) {
     case "create":
-      return (
-        typeof command.sessionId === "string" &&
-        command.sessionId.length > 0 &&
-        command.sessionId.length <= 200 &&
-        typeof command.name === "string" &&
-        command.name.length <= 120 &&
-        typeof command.issueKey === "string" &&
-        command.issueKey.length <= 100 &&
-        typeof command.prompt === "string" &&
-        command.prompt.length <= 8000 &&
-        optionalString(command.authorAccountId, 128) &&
-        optionalString(command.afterCommentId, 32) &&
-        optionalString(command.site, 260) &&
-        postedCommentShape(command.postedComment) &&
-        (command.frequency === "once" || command.frequency === "continuous") &&
-        (command.expiresAtMs === undefined ||
-          (typeof command.expiresAtMs === "number" &&
-            Number.isSafeInteger(command.expiresAtMs)))
-      );
+      return watchCreateShape(command);
     case "update":
       return (
         typeof command.id === "string" &&

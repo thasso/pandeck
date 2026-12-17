@@ -1,17 +1,18 @@
-import { randomUUID } from "node:crypto";
 import type { JiraCommentRef } from "@assistant/shared/watches";
 import { AtlassianHttpError } from "../atlassian/atlassianFetch.ts";
-import { sessionStore } from "../db/sessionStore.ts";
+import { slackWatchQuotaStore } from "../db/slackWatchQuotaStore.ts";
 import {
   effectiveWatchState,
-  hasPending,
+  isJiraWatch,
+  isSlackWatch,
   WATCH_INTERVAL_MS,
   watchExpired,
   watchStore,
-  type WatchCursor,
+  type JiraWatchCursor,
+  type JiraWatchRecord,
+  type SlackWatchRecord,
   type WatchRecord,
 } from "../db/watchStore.ts";
-import { wakeSessionDelivery } from "../deliveryWake.ts";
 import {
   assertWatchJiraCurrent,
   connectWatchJira,
@@ -21,6 +22,15 @@ import {
   WatchJiraError,
   watchJiraReason,
 } from "./watchJira.ts";
+import {
+  eligibleWatch,
+  saveWatchCheck,
+  stillCurrent,
+  targetState,
+} from "./watchCheckCommit.ts";
+import { connectSlackWatch } from "./watchSlack.ts";
+import { offerWatchDeliveries } from "./watchSlackOpenings.ts";
+import { checkSlackWatches } from "./watchSlackPolling.ts";
 
 const MAX_PAGES = 100;
 const CONCURRENCY = 4;
@@ -28,15 +38,7 @@ const GROUPS_PER_TICK = 12;
 const BATCH_REFERENCES = 3;
 const TICK_MS = 15_000;
 
-export function targetState(
-  sessionId: string,
-): "open" | "archived" | "missing" {
-  const row = sessionStore.get(sessionId);
-  if (!row || row.scope !== "user") return "missing";
-  return row.archivedAt === undefined ? "open" : "archived";
-}
-
-function compare(a: WatchCursor, b: WatchCursor): number {
+function compare(a: JiraWatchCursor, b: JiraWatchCursor): number {
   if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
   // Wall-clock start excludes all comments at that exact millisecond.
   if (!a.commentId || !b.commentId)
@@ -48,7 +50,7 @@ function compare(a: WatchCursor, b: WatchCursor): number {
 }
 
 function projectComment(
-  row: WatchRecord,
+  row: JiraWatchRecord,
   comment: JiraWatchComment,
 ): JiraCommentRef {
   const { site, issueId, issueKey } = row.definition.source;
@@ -80,7 +82,7 @@ const pageBudgetError = () =>
  */
 async function scan(
   jira: WatchJira,
-  rows: WatchRecord[],
+  rows: JiraWatchRecord[],
   stillWanted: () => boolean,
 ): Promise<ScanResult | undefined> {
   const { issueId } = rows[0]!.definition.source;
@@ -139,12 +141,10 @@ async function scan(
 }
 
 function applyCheck(
-  row: WatchRecord,
+  row: JiraWatchRecord,
   comments: JiraWatchComment[],
   now: number,
 ): void {
-  if (watchExpired(row, now) || targetState(row.sessionId) === "missing")
-    return;
   let cursor = row.progress.cursor;
   let count = 0;
   const matched: JiraCommentRef[] = [];
@@ -166,32 +166,12 @@ function applyCheck(
     if (definition.frequency === "once") break;
     if (matched.length > BATCH_REFERENCES) matched.shift();
   }
-  const {
-    checkError: _error,
-    failures: _failures,
-    scanIndependently: _isolated,
-    ...progress
-  } = row.progress;
-  const next: WatchRecord = {
-    ...row,
-    nextCheckAtMs: now + WATCH_INTERVAL_MS,
-    progress: { ...progress, cursor, lastCheckedAtMs: now },
-  };
-  if (count) {
-    next.progress.lastMatch = {
-      id: randomUUID(),
-      count,
-      comments: matched,
-      matchedAtMs: now,
-    };
-    next.progress.delivery = { state: "pending", atMs: now };
-  }
-  if (
-    watchStore.save(row, next) &&
-    count &&
-    targetState(row.sessionId) === "open"
-  )
-    wakeSessionDelivery(row.sessionId);
+  saveWatchCheck(
+    row,
+    cursor,
+    now,
+    count ? { comments: matched, count } : undefined,
+  );
 }
 
 function rateLimited(error: unknown): boolean {
@@ -221,18 +201,12 @@ function failedCheck(
   });
 }
 
-function stillCurrent(row: WatchRecord, now: number): boolean {
-  return (
-    !watchExpired(row, now) && watchStore.get(row.id)?.revision === row.revision
-  );
-}
-
-function timedOutGroup(rows: WatchRecord[], now: number): void {
+function timedOutGroup(rows: JiraWatchRecord[], now: number): void {
   const current = rows.filter((row) => stillCurrent(row, now));
   const newest = Math.max(
     ...current.map((row) => row.progress.cursor.createdAtMs),
   );
-  const isDeeper = (row: WatchRecord) =>
+  const isDeeper = (row: JiraWatchRecord) =>
     row.progress.cursor.createdAtMs < newest;
   const mixedDepth = current.some(isDeeper);
   const error = new WatchJiraError(
@@ -244,20 +218,11 @@ function timedOutGroup(rows: WatchRecord[], now: number): void {
     if (!mixedDepth || isDeeper(row)) failedCheck(row, error, now, mixedDepth);
 }
 
-export function eligibleWatch(row: WatchRecord, now: number): boolean {
-  return (
-    row.state === "active" &&
-    !watchExpired(row, now) &&
-    hasPending(row) &&
-    (row.progress.deliveryRetryAtMs ?? 0) <= now &&
-    targetState(row.sessionId) === "open"
-  );
-}
-
 /** Sweep only local state. Expiry never clears an attempt that may have appended. */
-function maintain(now: number): Set<string> {
-  const owed = new Set<string>();
+function maintain(now: number): WatchRecord[] {
+  const owed: WatchRecord[] = [];
   watchStore.purgeTombstones(now);
+  slackWatchQuotaStore.purge(now);
   for (const row of watchStore.all()) {
     if (targetState(row.sessionId) === "missing") {
       watchStore.remove(row.id, row.sessionId);
@@ -278,7 +243,7 @@ function maintain(now: number): Set<string> {
         generation: row.generation + 1,
         progress,
       });
-    } else if (eligibleWatch(row, now)) owed.add(row.sessionId);
+    } else if (eligibleWatch(row, now)) owed.push(row);
   }
   return owed;
 }
@@ -286,109 +251,135 @@ function maintain(now: number): Set<string> {
 export function makeWatchPoller(
   options: {
     connect?: (signal: AbortSignal) => Promise<WatchJira>;
+    connectSlack?: typeof connectSlackWatch;
     now?: () => number;
   } = {},
 ): {
   tick(signal: AbortSignal): Promise<void>;
 } {
-  const { connect = connectWatchJira, now = Date.now } = options;
-  let running = false;
+  const {
+    connect = connectWatchJira,
+    connectSlack = connectSlackWatch,
+    now = Date.now,
+  } = options;
+  let jiraRunning = false;
+  let slackRunning = false;
+  const slackAttempts = new Map<string, number>();
   let cooldownUntil = 0;
+  const checkJira = async (rows: JiraWatchRecord[], signal: AbortSignal) => {
+    if (jiraRunning || now() < cooldownUntil || !rows.length) return;
+    jiraRunning = true;
+    try {
+      const groups = new Map<string, JiraWatchRecord[]>();
+      for (const row of rows) {
+        if (watchExpired(row, now())) continue;
+        const { source, authority } = row.definition;
+        const { scanIndependently, cursor } = row.progress;
+        const key = JSON.stringify([
+          source.site,
+          authority.mode,
+          authority.accountId,
+          source.issueId,
+          // Equal timestamps need the same page depth, even for different IDs.
+          scanIndependently ? cursor.createdAtMs : null,
+        ]);
+        const group = groups.get(key);
+        if (group) group.push(row);
+        else if (groups.size < GROUPS_PER_TICK) groups.set(key, [row]);
+      }
+      if (!groups.size) return;
+      const deadline = AbortSignal.timeout(120_000);
+      const readSignal = AbortSignal.any([signal, deadline]);
+      const rateLimit = (error: unknown) => {
+        if (rateLimited(error)) cooldownUntil = now() + 5 * 60_000;
+      };
+      let jira: WatchJira;
+      try {
+        jira = await connect(readSignal);
+      } catch (error) {
+        rateLimit(error);
+        if (!signal.aborted && (!deadline.aborted || rateLimited(error)))
+          for (const rows of groups.values())
+            for (const row of rows) failedCheck(row, error, now());
+        return;
+      }
+      const pending = groups.values();
+      const workers = await Promise.allSettled(
+        Array.from({ length: CONCURRENCY }, async () => {
+          let firstGroup = true;
+          for (const rows of pending) {
+            if (readSignal.aborted || now() < cooldownUntil) return;
+            const firstWave = firstGroup;
+            firstGroup = false;
+            try {
+              if (!sameWatchAuthority(rows[0]!, jira))
+                throw new WatchJiraError(
+                  "This Watch is bound to another Jira site, connection mode or account. Restore that connection or replace the Watch.",
+                );
+              const stillWanted = () => {
+                if (
+                  signal.aborted ||
+                  now() < cooldownUntil ||
+                  !rows.some((row) => stillCurrent(row, now()))
+                )
+                  return false;
+                deadline.throwIfAborted();
+                return true;
+              };
+              const result = await scan(jira, rows, stillWanted);
+              if (!result || !stillWanted()) continue;
+              await jira.assertCurrent();
+              if (!stillWanted()) continue;
+              assertWatchJiraCurrent(jira.isCurrent);
+              for (const row of rows) {
+                if (
+                  result.completeAfter !== undefined &&
+                  row.progress.cursor.createdAtMs <= result.completeAfter
+                )
+                  failedCheck(row, pageBudgetError(), now());
+                else applyCheck(row, result.comments, now());
+              }
+            } catch (error) {
+              rateLimit(error);
+              if (signal.aborted) return;
+              if (deadline.aborted && !rateLimited(error)) {
+                // A later group inherited what remained of the tick. Leave it
+                // due rather than charging that shorter budget as a failure.
+                if (firstWave) timedOutGroup(rows, now());
+                return;
+              }
+              for (const row of rows) failedCheck(row, error, now());
+            }
+          }
+        }),
+      );
+      if (workers.some((worker) => worker.status === "rejected"))
+        throw new Error("At least one Watch polling worker failed.");
+    } finally {
+      jiraRunning = false;
+    }
+  };
+  const checkSlack = async (rows: SlackWatchRecord[], signal: AbortSignal) => {
+    if (slackRunning || !rows.length) return;
+    slackRunning = true;
+    try {
+      await checkSlackWatches(rows, connectSlack, now, signal, slackAttempts);
+    } finally {
+      slackRunning = false;
+    }
+  };
   return {
     async tick(signal) {
-      if (running || signal.aborted) return;
-      running = true;
-      try {
-        for (const target of maintain(now())) wakeSessionDelivery(target);
-        if (now() < cooldownUntil) return;
-        const groups = new Map<string, WatchRecord[]>();
-        for (const row of watchStore.due(now())) {
-          if (watchExpired(row, now())) continue;
-          const { source, authority } = row.definition;
-          const { scanIndependently, cursor } = row.progress;
-          const key = JSON.stringify([
-            source.site,
-            authority.mode,
-            authority.accountId,
-            source.issueId,
-            // Equal timestamps need the same page depth, even for different IDs.
-            scanIndependently ? cursor.createdAtMs : null,
-          ]);
-          const group = groups.get(key);
-          if (group) group.push(row);
-          else if (groups.size < GROUPS_PER_TICK) groups.set(key, [row]);
-        }
-        if (!groups.size) return;
-        const deadline = AbortSignal.timeout(120_000);
-        const readSignal = AbortSignal.any([signal, deadline]);
-        const rateLimit = (error: unknown) => {
-          if (rateLimited(error)) cooldownUntil = now() + 5 * 60_000;
-        };
-        let jira: WatchJira;
-        try {
-          jira = await connect(readSignal);
-        } catch (error) {
-          rateLimit(error);
-          if (!signal.aborted && (!deadline.aborted || rateLimited(error)))
-            for (const rows of groups.values())
-              for (const row of rows) failedCheck(row, error, now());
-          return;
-        }
-        const pending = groups.values();
-        const workers = await Promise.allSettled(
-          Array.from({ length: CONCURRENCY }, async () => {
-            let firstGroup = true;
-            for (const rows of pending) {
-              if (readSignal.aborted || now() < cooldownUntil) return;
-              const firstWave = firstGroup;
-              firstGroup = false;
-              try {
-                if (!sameWatchAuthority(rows[0]!, jira))
-                  throw new WatchJiraError(
-                    "This Watch is bound to another Jira site, connection mode or account. Restore that connection or replace the Watch.",
-                  );
-                const stillWanted = () => {
-                  if (
-                    signal.aborted ||
-                    now() < cooldownUntil ||
-                    !rows.some((row) => stillCurrent(row, now()))
-                  )
-                    return false;
-                  deadline.throwIfAborted();
-                  return true;
-                };
-                const result = await scan(jira, rows, stillWanted);
-                if (!result || !stillWanted()) continue;
-                await jira.assertCurrent();
-                if (!stillWanted()) continue;
-                assertWatchJiraCurrent(jira.isCurrent);
-                for (const row of rows) {
-                  if (
-                    result.completeAfter !== undefined &&
-                    row.progress.cursor.createdAtMs <= result.completeAfter
-                  )
-                    failedCheck(row, pageBudgetError(), now());
-                  else applyCheck(row, result.comments, now());
-                }
-              } catch (error) {
-                rateLimit(error);
-                if (signal.aborted) return;
-                if (deadline.aborted && !rateLimited(error)) {
-                  // A later group inherited what remained of the tick. Leave it
-                  // due rather than charging that shorter budget as a failure.
-                  if (firstWave) timedOutGroup(rows, now());
-                  return;
-                }
-                for (const row of rows) failedCheck(row, error, now());
-              }
-            }
-          }),
-        );
-        if (workers.some((worker) => worker.status === "rejected"))
-          throw new Error("At least one Watch polling worker failed.");
-      } finally {
-        running = false;
-      }
+      if (signal.aborted) return;
+      const at = now();
+      offerWatchDeliveries(maintain(at), at);
+      const due = watchStore.due(now());
+      const results = await Promise.allSettled([
+        checkJira(due.filter(isJiraWatch), signal),
+        checkSlack(due.filter(isSlackWatch), signal),
+      ]);
+      for (const result of results)
+        if (result.status === "rejected") throw result.reason;
     },
   };
 }

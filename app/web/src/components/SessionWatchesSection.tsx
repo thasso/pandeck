@@ -3,7 +3,11 @@ import { Eye, Plus } from "lucide-react";
 import type { WatchSummary } from "@assistant/shared/watches";
 import type { UIState } from "../hooks/useAssistant.ts";
 import { watchPath } from "../hooks/useSessionRouting.ts";
-import { WATCH_STATE_LABEL, WATCH_FREQUENCY_LABEL } from "../lib/watches.ts";
+import {
+  WATCH_STATE_LABEL,
+  WATCH_FREQUENCY_LABEL,
+  watchSourceLabel,
+} from "../lib/watches.ts";
 import { IconButton } from "./common/IconButton.tsx";
 import { ListRow } from "./common/ListRow.tsx";
 import { EmptyBox, ErrorNote, RefreshIndicator } from "./common/load.tsx";
@@ -142,7 +146,7 @@ export function SessionWatchesSection({
                 </div>
                 <div className="flex flex-wrap justify-between gap-x-2">
                   <span>
-                    {row.source.issueKey} /{" "}
+                    {watchSourceLabel(row.source)} /{" "}
                     {WATCH_FREQUENCY_LABEL[row.frequency]}
                   </span>
                   <span className="font-medium text-foreground">

@@ -1,30 +1,49 @@
 import { randomUUID } from "node:crypto";
 import {
   watchHasPendingMatch,
+  type JiraWatchSource,
+  type SlackThreadWatchSource,
   type WatchDetail,
   type WatchHistoryEntry,
   type WatchSummary,
 } from "@assistant/shared/watches";
 import type { StateDigestEntry } from "@assistant/shared";
+import {
+  compareSlackWatchTs,
+  slackWatchTsAtMs,
+  type SlackWatchBinding,
+} from "../slackWatchContract.ts";
 import { withChangeSet, type StateTopicWrites } from "./changeSet.ts";
 import { getDb } from "./index.ts";
 
 export const WATCH_INTERVAL_MS = 3 * 60_000;
 
-export interface WatchCursor {
+export interface JiraWatchCursor {
   createdAtMs: number;
   // Missing only for a wall-clock starting point; excludes that millisecond.
   commentId?: string;
 }
 
-export type WatchDefinition = Pick<
+type SlackWatchCursor = { ts: string };
+export type WatchCursor = JiraWatchCursor | SlackWatchCursor;
+type DefinitionSettings = Pick<
   WatchSummary,
   "name" | "frequency" | "expiresAtMs"
 > & {
-  source: WatchDetail["source"];
   reaction: { kind: "promptSession"; prompt: string };
+};
+
+export type JiraWatchDefinition = DefinitionSettings & {
+  source: JiraWatchSource;
   authority: { mode: "local" | "gateway"; accountId: string };
 };
+
+export type SlackWatchDefinition = DefinitionSettings & {
+  source: SlackThreadWatchSource;
+  authority: SlackWatchBinding;
+};
+
+export type WatchDefinition = JiraWatchDefinition | SlackWatchDefinition;
 
 type Progress = Pick<
   WatchSummary,
@@ -33,8 +52,12 @@ type Progress = Pick<
   cursor: WatchCursor;
   failures?: number;
   deliveryRetryAtMs?: number;
+  /** Last use of a Slack read opportunity by this match, not its retry deadline. */
+  slackDeliveryUsedAtMs?: number;
   /** Keep this timed-out backlog separate until it completes a check. */
   scanIndependently?: true;
+  /** Slack retry planning only, never evidence of coverage or a continuation. */
+  slackRetryThrough?: string;
 };
 
 export interface WatchRecord {
@@ -49,6 +72,30 @@ export interface WatchRecord {
   nextCheckAtMs: number;
   definition: WatchDefinition;
   progress: Progress;
+}
+
+export type JiraWatchRecord = WatchRecord & {
+  definition: JiraWatchDefinition;
+  progress: Progress & { cursor: JiraWatchCursor };
+};
+
+export type SlackWatchRecord = WatchRecord & {
+  definition: SlackWatchDefinition;
+  progress: Progress & { cursor: SlackWatchCursor };
+};
+
+export function isJiraWatch(row: WatchRecord): row is JiraWatchRecord {
+  return (
+    row.definition.source.kind === "jiraComment" &&
+    "createdAtMs" in row.progress.cursor
+  );
+}
+
+export function isSlackWatch(row: WatchRecord): row is SlackWatchRecord {
+  return (
+    row.definition.source.kind === "slackThreadReply" &&
+    "ts" in row.progress.cursor
+  );
 }
 
 interface Row {
@@ -143,7 +190,7 @@ function due(now: number): WatchRecord[] {
     .filter((row) => !hasPending(row));
 }
 
-function create(
+function insert(
   sessionId: string,
   definition: WatchDefinition,
   cursor: WatchCursor,
@@ -173,6 +220,31 @@ function create(
     touched.add(id);
     return id;
   });
+}
+
+function create(
+  sessionId: string,
+  definition: JiraWatchDefinition,
+  cursor: JiraWatchCursor,
+  now: number,
+): string {
+  return insert(sessionId, definition, cursor, now);
+}
+
+/** Internal only: the caller must prove the root and live binding at admission. */
+function createSlack(
+  sessionId: string,
+  definition: SlackWatchDefinition,
+  requestedAtMs: number,
+  now: number,
+): string {
+  const { threadTs, start } = definition.source;
+  const clock = slackWatchTsAtMs(requestedAtMs);
+  const ts =
+    start.kind === "afterRoot" || compareSlackWatchTs(clock, threadTs) < 0
+      ? threadTs
+      : clock;
+  return insert(sessionId, definition, { ts }, now);
 }
 
 /** Keep the batch's newest outcome as its history entry, newest 20 kept. */
@@ -315,13 +387,25 @@ function summaryOf({
   definition,
   progress,
 }: WatchRecord): WatchSummary {
-  const { kind, site, issueKey, issueId } = definition.source;
+  const source = definition.source;
   return {
     id,
     sessionId,
     state,
     name: definition.name,
-    source: { kind, site, issueKey, issueId },
+    source:
+      source.kind === "jiraComment"
+        ? {
+            kind: source.kind,
+            site: source.site,
+            issueKey: source.issueKey,
+            issueId: source.issueId,
+          }
+        : {
+            kind: source.kind,
+            channelId: source.channelId,
+            threadTs: source.threadTs,
+          },
     frequency: definition.frequency,
     ...(definition.expiresAtMs === undefined
       ? {}
@@ -399,6 +483,7 @@ export const watchStore = {
   due,
   forSession,
   create,
+  createSlack,
   save,
   saveDefinition,
   remove,

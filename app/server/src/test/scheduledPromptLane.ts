@@ -113,7 +113,7 @@ export function fixture(
     shutdown: () => false,
     reportError: (_id, lane, error) => errors.push({ lane, error }),
   });
-  setDeliveryWake((id) => void scheduler.wake(id));
+  setDeliveryWake((id) => void scheduler.wake(id), scheduler.wake);
   queue.setPromptQueueHost({
     live: (id) => drivers.get(id),
     publish: () => {},

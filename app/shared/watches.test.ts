@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import {
   jiraCommentHref,
   jiraIssueHref,
+  slackThreadHref,
   watchEnded,
   watchHasPendingMatch,
 } from "./watches.ts";
@@ -34,6 +35,32 @@ describe("Jira links", () => {
       expect(jiraIssueHref(site, "QA-7")).toBeUndefined();
     for (const key of ["qa-7", "QA-0", "QA-7/../x", "QA"])
       expect(jiraIssueHref("acme.atlassian.net", key)).toBeUndefined();
+  });
+});
+
+describe("Slack links", () => {
+  it("keeps exact microseconds in reply links on Slack's fixed origin", () => {
+    expect(slackThreadHref("C123", "1717426730.000001")).toBe(
+      "https://app.slack.com/archives/C123/p1717426730000001",
+    );
+    expect(
+      slackThreadHref("C123", "1717426730.000001", "1717426730.000002"),
+    ).toBe(
+      "https://app.slack.com/archives/C123/p1717426730000002?thread_ts=1717426730.000001&cid=C123",
+    );
+  });
+  it("rejects malformed or out-of-thread locators instead of using imported URL data", () => {
+    for (const bad of ["C123/../evil", "https://evil.test", ["C123"], null])
+      expect(slackThreadHref(bad, "1717426730.000001")).toBeUndefined();
+    for (const bad of [
+      "1717426730.000002&redirect=evil",
+      "1717426730.0000030",
+      "1717426730.000000",
+      "1717426730.000001",
+      1717426730.000002,
+      null,
+    ])
+      expect(slackThreadHref("C123", "1717426730.000001", bad)).toBeUndefined();
   });
 });
 

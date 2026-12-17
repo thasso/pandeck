@@ -1,15 +1,16 @@
 # Session Watches
 
-A Jira Watch checks for new comments on one issue and prompts the existing
-session when it finds a match. Open a session's inspector and choose **Watches →
-Add Watch**. The inspector shows the last check, newest batch of matches, errors
-and delivery status. It also lets you pause, resume or remove a Watch. All
-Watches across sessions are on the Watches page; see
+A Watch checks an exact Jira issue or Slack thread and prompts the existing
+session when it finds a match. To add a Watch, open a session's inspector and
+choose **Watches → Add Watch**, then pick Jira issue comments or Slack thread
+replies. The inspector shows the last check, newest batch of matches, errors and
+delivery status. It also lets you pause, resume or remove a Watch. All Watches
+across sessions are on the Watches page; see
 [Managing Watches](#managing-watches). Agents can
 [propose Watches](#agent-tools) for existing sessions. Watches never create
 sessions.
 
-## Which comments match
+## Which Jira comments match
 
 - **Start now** uses Jira's creation time. Comments at or before the server time
   when you ask to create the Watch don't count. This assumes the server and Jira
@@ -33,6 +34,106 @@ sessions.
   scan's matches into a single turn; the count covers the batch, and links and
   excerpts cover the newest three. While a batch waits for delivery, the Watch
   keeps its place and looks for further comments after the batch settles.
+
+## Slack thread replies
+
+Slack Watches bind the exact conversation and root timestamp to the connected
+personal Slack account (workspace, user and credential source). A new token for
+that same account and source can work on the next check; a different account or
+source cannot take over. The
+[Slack read adapter](slack.md#internal-slack-watch-reads) checks the binding
+before fetching a page and again before a check or delivery can take effect.
+Local and gateway credentials never substitute for each other. A Slack Watch
+uses the same inspector, management controls and [agent tools](#agent-tools) as
+Jira.
+
+To add one, choose **Slack thread replies** in the create form and enter exact
+IDs: the conversation ID (`C…`, `G…` or a DM's `D…`) and the root message's
+timestamp, both from Slack's **Copy link** on the thread's first message. The
+link's `p1717426730000100` is the timestamp `1717426730.000100`. The form and
+server refuse links, names, lower case and timestamps without six fractional
+digits rather than guess. An optional member ID (`U…` or `W…`) filters replies;
+the connected account's own ID is refused because its replies never match.
+Switching sources keeps separate Jira and Slack drafts, including each filter
+and start. The name, prompt, run setting and expiry are shared. Before saving,
+the server connects to the enabled Slack account and reads the exact root once.
+A missing root, a reply given as the root, or an account, workspace or
+credential change before the save refuses the create. Like Jira, only the open
+session can create it on that connection. The thread, user filter and start are
+fixed afterwards. Nothing is posted to Slack, and there is no shortcut after
+sending a Slack message.
+
+**New replies only** starts at the server clock when the create is requested, or
+when an agent's card runs, never earlier than the root. **Include existing
+replies** starts at the root, so replies already in the thread can prompt the
+session as soon as the checks catch up to them. The cursor and reply IDs keep
+Slack's six fractional digits. A new human reply still counts if it was edited
+before the check. It counts only at its original timestamp, never at the edit
+time. The root, previously seen timestamps, edit notices, hidden messages, bots,
+the connected account's own messages and replies without a known user do not
+count. An optional exact Slack user ID filters replies. Once takes the earliest
+match. Continuous keeps the batch count and links to the newest three. The
+definition, cursor, batch and history hold no Slack message bodies or private
+file URLs.
+
+Due Watches with the same authority and thread can share a scan, even with
+different user filters. A check follows Slack cursors through an entire fixed
+time window, including pages with no new replies. Only a complete scan can
+advance its cursor or queue a match. A failed shared scan splits different
+cursor depths on retry so a deep backlog does not keep a newer Watch from
+checking. If Slack rate-limits a continuation, the next scan can use a smaller
+fixed upper timestamp. It rereads that whole prefix from the saved cursor and
+must prove completion before committing anything. The timestamp is a retry hint,
+not a cursor advance. Slack's paging cursors and partial results never survive
+an attempt. Slack scans run separately from Jira, with at most two at a time,
+six groups per dispatch, 60 seconds per group and 64 pages per scan. A scan that
+cannot finish leaves a visible error and doesn't skip past unseen replies. Slack
+offers no transactional snapshot and may hide a reply before a check.
+
+Only delivery reads text, from at most the newest matched reply, even for a
+burst. If that reply is gone or no longer visible, the turn can use the typed
+reply links without an excerpt, after rechecking the Slack connection. Other
+read or authority failures leave delivery pending. Polls, deliveries and root
+reads share an authority-scoped `conversations.replies` cooldown that survives
+restart. The cooldown stops new reads but does not invalidate a complete result
+already in flight. After any rate limit, the authority uses restricted pacing
+through the cooldown and for an hour afterward. Polling and delivery still space
+successful starts within each lane three minutes apart. At an opening, the lane
+that did not last use the slot gets first refusal when it has due work. A read
+that fails after the cooldown reopens also passes first refusal, so an unhealthy
+resource cannot keep taking openings. A rate limit before the next reopening
+does not switch the order. The order comes from the saved spacing times, so it
+survives restart and does not depend on which identity check finishes first.
+Root reads and scan continuations obey the shared cooldown, not the lane's start
+spacing.
+
+The oldest waiting scan group gets the next polling attempt. A check that starts
+goes behind groups already waiting, even if an edit or cancellation prevents
+saving the result. If a cooldown or a competing lane closes the slot before the
+scan reads, the group keeps its place.
+
+For delivery, the next batch on a paced account is the one waiting longest since
+it matched or last used a read opportunity, whichever came later. This order
+applies across sessions and when there is no poll due. Only the batch that
+reached Slack can move to the back of the order. A 429 that arrives after
+another batch used the opening still delays retries, but does not cost the
+refused batch its place. The Watch stores the current batch's last-use time. A
+failed excerpt stays pending and can be retried without holding up other batches
+or sending an unverified excerpt.
+
+The regular session scheduler controls admission. If it doesn't reach the Watch
+offer for a session, the next offer looks past all batches for that session.
+This temporary session order carries across openings, so an expired offer or a
+competing poll doesn't send delivery back to the same declined session. A
+session that reaches the Watch lane again after Resume or an idle edge can
+return to the ordinary batch order. Declines never change a batch's saved read
+age.
+
+A declined pass releases its offer, and delivery cannot hold off polling in that
+opening for more than three minutes. A paused or held target cannot keep a
+checking sibling out. Other accounts can still use the remaining workers.
+Neither lane sleeps through a cooldown. App logs keep the configured prompt and
+locators, not the excerpt, which is marked as untrusted model context.
 
 ## Watch for replies
 
@@ -145,11 +246,12 @@ already added to chat. They fence stale asynchronous checks and offers at the
 final admission check.
 
 The configured prompt and its Watch provenance appear in chat, with links to the
-Jira comments. The runtime receives bounded, marked untrusted excerpts
-separately as model context, not as instructions or authority. An excerpt
-reflects what's visible when delivery starts and can differ from the original
-comment. The app-owned chat log keeps the configured prompt and locators, not
-the excerpts. Normal tool rules, approvals and unread handling apply.
+Jira comments or Slack replies. The runtime receives bounded, marked untrusted
+excerpts separately as model context, not as instructions or authority. An
+excerpt reflects what's visible when delivery starts and can differ from the
+original comment. The app-owned chat log keeps the configured prompt and
+locators, not the excerpts. Normal tool rules, approvals and unread handling
+apply.
 
 A durable attempt marker precedes admission. If the server restarts during
 delivery, it reads the session log by the batch's stable request ID. A confirmed
@@ -163,7 +265,7 @@ already reached chat stays visible and isn't rerun for that batch.
 The **Watches** page (`/watches`) lists every Watch the user can see, across
 sessions, as Current (active and paused) or Ended (completed and expired).
 Watches with a failing check or a stuck delivery sort first. Each row shows the
-issue, a link to its session, the run setting, state, last check and errors,
+source, a link to its session, the run setting, state, last check and errors,
 with pause or resume and remove. The page belongs to the Schedules section: the
 Schedules browser has an **All Watches** row and the Schedules page header a
 **Watches** link, which is how a phone reaches it. While a session has an active
@@ -171,8 +273,8 @@ Watch, its header shows a Watch chip that links to that Watch, or to the page
 when there are several.
 
 A Watch's detail (`/watches/:id`) shows its status, session, the fixed source
-(issue, author filter, starting point), its settings and its history. The
-inspector rows link each name to that detail.
+(issue or thread, author filter, starting point), its settings and its history.
+The inspector rows link each name to that detail.
 
 - **Editing.** The name, prompt, run setting and expiry can change. The issue,
   author filter and starting point can't; watching something else needs a new
@@ -218,14 +320,14 @@ inspector rows link each name to that detail.
   create dialog doesn't claim it, and the shell announces it in a toast naming
   the Watch. The create dialog's fields lock while its create is pending.
 - **History** keeps the newest 20 match batches per Watch, each with its time,
-  count, up to three comment links and latest delivery outcome. No bodies or
-  author names. Removing a Watch drops its history.
+  count, up to three comment or reply links and latest delivery outcome. No
+  bodies or author names. Removing a Watch drops its history.
 
 Pause, resume, edit and remove work from any connection for a Watch whose
 session the user can see, archived sessions included, without opening the
-session and without a Jira call, so they also work while the Jira integration is
-off. Manual creation and Watch for replies still require the session to be open,
-as above.
+session and without a Jira or Slack call, so they also work while that
+integration is off. Manual creation and Watch for replies still require the
+session to be open, as above.
 
 ## Agent tools
 
@@ -266,10 +368,21 @@ changed Watch definition, pause/resume state or reviewed target makes the card
 stale. Edits still observe the version check and the pending and ended locks.
 Creates resolve the Jira site, connection identity, issue and selected comment
 before proposing, then confirm that same binding before saving. Without an
-anchor they start at execution, not when proposed. Resume rechecks the Watch's
-Jira connection before enabling it. An edit, pause or removal needs no Jira call
-and never changes the source or its authority. None of these operations writes
-to Jira.
+anchor they start at execution, not when proposed. A Slack create names
+`source: "slackThreadReply"` with the same exact IDs and start as the form; Jira
+and Slack fields can't be mixed. It reads the root with the connected account
+before proposing and pins that workspace, user and credential source on the
+server, not on the card. At execution it accepts only that account, reads the
+root again. New-replies Watches start at execution, even if root verification
+has to wait. If Slack returns a short `Retry-After`, an approved create can wait
+up to 60 seconds and retry the root resolution once, within a 150-second overall
+budget. It releases the read slot while waiting, then rechecks the approval or
+grant, target, expiry and exact Slack binding before reading again. A longer or
+repeated limit fails the card visibly. No Watch write is retried. Resume
+rechecks the Watch's own Jira or Slack account before enabling it. An edit,
+pause or removal needs no Jira or Slack call and never changes the source or its
+authority. A Jira approval, read or comment never authorizes a Slack Watch, and
+the reverse. None of these operations writes to Jira or Slack.
 
 Watches travel as the `watches` [state topic](state-sync.md), held by every
 connection. Its items are summaries: no prompt, author filter or starting point.

@@ -1,9 +1,18 @@
-import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
+import {
+  Fragment,
+  useEffect,
+  useId,
+  useMemo,
+  useState,
+  type FormEvent,
+} from "react";
 import type { WatchCommand } from "@assistant/shared/watches";
 import type { UIState } from "../../hooks/useAssistant.ts";
 import {
+  slackWatchFields,
   WATCH_FREQUENCY_LABEL,
   watchAuthorFields,
+  type SlackWatchDraft,
   type WatchAuthorChoice,
   type WatchReplySeed,
 } from "../../lib/watches.ts";
@@ -18,6 +27,7 @@ import { DialogFooter } from "../ui/dialog.tsx";
 import {
   Field,
   FieldDescription,
+  FieldError,
   FieldGroup,
   FieldLabel,
   FieldSet,
@@ -31,19 +41,33 @@ import {
   type WatchControlActions,
 } from "./useWatchControls.ts";
 
-export type WatchCreateFields = Omit<
-  Extract<WatchCommand, { kind: "create" }>,
-  "sessionId"
->;
+type CreateCommand = Extract<WatchCommand, { kind: "create" }>;
+/** One source's create fields; the session is the caller's. */
+export type WatchCreateFields = CreateCommand extends infer C
+  ? C extends CreateCommand
+    ? Omit<C, "sessionId">
+    : never
+  : never;
+
+type SourceKind = "jira" | "slack";
+type SlackField = "channel" | "thread" | "actor";
+
+const SLACK_START_HELP: Record<SlackWatchDraft["start"], string> = {
+  now: "Only replies posted after you start the Watch count.",
+  afterRoot:
+    "Replies already in the thread count too, so the first check can prompt the session right away.",
+};
 
 /**
  * @component WatchCreateDialog
- * @purpose The one Watch create form (`docs/watches.md`): by hand from the
- *   inspector, or after a posted Jira comment with its source fixed.
+ * @purpose The one Watch create form (`docs/watches.md`): a Jira issue or a
+ *   Slack thread by hand from the inspector, or after a posted Jira comment
+ *   with its source fixed.
  * @useWhen Adding a Watch to the session on screen.
  * @intent With `origin`, the issue and starting comment are the card's and
- *   can't be edited; the server reads the card again. Nothing is created
- *   until **Start Watch**.
+ *   can't be edited; the server reads the card again. Only the chosen
+ *   source's fields are sent, and a refusal shows only while that source is
+ *   chosen. Nothing is created until **Start Watch**.
  */
 export function WatchCreateDialog({
   busy,
@@ -65,11 +89,27 @@ export function WatchCreateDialog({
   searchPeople?: Parameters<typeof JiraAuthorPicker>[0]["search"];
 }) {
   const id = useId();
+  const [kind, setKind] = useState<SourceKind>("jira");
+  const source: SourceKind = origin ? "jira" : kind;
+  const [drafts, setDrafts] = useState({
+    issue: "",
+    anchor: "",
+    channel: "",
+    thread: "",
+    actor: "",
+  });
+  // The source a sent create was for: its refusal belongs to that form only.
+  const [sentFor, setSentFor] = useState<SourceKind>();
   const [author, setAuthor] = useState<WatchAuthorChoice>({
     kind: "any",
     query: "",
   });
   const [authorError, setAuthorError] = useState<string>();
+  const [slackStart, setSlackStart] = useState<SlackWatchDraft["start"]>("now");
+  const [slackError, setSlackError] = useState<{
+    field: SlackField;
+    error: string;
+  }>();
   const close = () => {
     if (!busy) onClose();
   };
@@ -78,6 +118,33 @@ export function WatchCreateDialog({
     if (disabled || busy) return;
     const fields = new FormData(event.currentTarget);
     const field = (name: string) => String(fields.get(name) ?? "").trim();
+    const expires = field("expiry");
+    const settings = {
+      kind: "create" as const,
+      name: field("name"),
+      prompt: field("prompt"),
+      frequency:
+        field("frequency") === "continuous"
+          ? ("continuous" as const)
+          : ("once" as const),
+      ...(expires ? { expiresAtMs: new Date(expires).getTime() } : {}),
+    };
+    if (source === "slack") {
+      const slack = slackWatchFields({
+        channelId: field("channel"),
+        threadTs: field("thread"),
+        actorUserId: field("actor"),
+        start: slackStart,
+      });
+      if ("error" in slack) {
+        setSlackError(slack);
+        return;
+      }
+      setSlackError(undefined);
+      setSentFor("slack");
+      onCreate({ ...settings, ...slack });
+      return;
+    }
     const chosen = watchAuthorFields(author, origin?.site);
     if ("error" in chosen) {
       setAuthorError(chosen.error);
@@ -85,19 +152,15 @@ export function WatchCreateDialog({
     }
     setAuthorError(undefined);
     const afterCommentId = origin ? origin.commentId : field("anchor");
-    const expires = field("expiry");
     const site = origin?.site ?? chosen.site;
+    setSentFor("jira");
     onCreate({
-      kind: "create",
-      name: field("name"),
+      ...settings,
       issueKey: origin ? origin.issueKey : field("issue"),
-      prompt: field("prompt"),
-      frequency: field("frequency") === "continuous" ? "continuous" : "once",
       ...(chosen.authorAccountId
         ? { authorAccountId: chosen.authorAccountId }
         : {}),
       ...(afterCommentId ? { afterCommentId } : {}),
-      ...(expires ? { expiresAtMs: new Date(expires).getTime() } : {}),
       ...(site ? { site } : {}),
       ...(origin
         ? {
@@ -109,10 +172,21 @@ export function WatchCreateDialog({
         : {}),
     });
   };
+  const slackInvalid = (name: SlackField) =>
+    slackError?.field === name
+      ? {
+          "aria-invalid": true as const,
+          "aria-describedby": `${id}-${name}-error`,
+        }
+      : {};
+  const slackFieldError = (name: SlackField) =>
+    slackError?.field === name ? (
+      <FieldError id={`${id}-${name}-error`}>{slackError.error}</FieldError>
+    ) : null;
   return (
     <DialogOverlay onClose={close}>
       <DialogHeader
-        title={origin ? "Watch for replies" : "Add Jira Watch"}
+        title={origin ? "Watch for replies" : "Add Watch"}
         onClose={close}
       />
       <form
@@ -144,7 +218,37 @@ export function WatchCreateDialog({
                   Replies posted since then count too.
                 </p>
               </div>
-            ) : null}
+            ) : (
+              <Field className="min-w-0">
+                <FieldLabel htmlFor={`${id}-source`}>Source</FieldLabel>
+                <NativeSelect
+                  id={`${id}-source`}
+                  value={kind}
+                  onChange={(event) => {
+                    const fields = new FormData(event.currentTarget.form!);
+                    // Save only the subtree that's mounted. Restore all of its
+                    // fields together, including the filter and backfill start.
+                    const draft = { ...drafts };
+                    for (const field of kind === "jira"
+                      ? (["issue", "anchor"] as const)
+                      : (["channel", "thread", "actor"] as const))
+                      draft[field] = String(fields.get(field) ?? "");
+                    setDrafts(draft);
+                    setKind(event.target.value === "slack" ? "slack" : "jira");
+                    setAuthorError(undefined);
+                    setSlackError(undefined);
+                    setSentFor(undefined);
+                  }}
+                >
+                  <NativeSelectOption value="jira">
+                    Jira issue comments
+                  </NativeSelectOption>
+                  <NativeSelectOption value="slack">
+                    Slack thread replies
+                  </NativeSelectOption>
+                </NativeSelect>
+              </Field>
+            )}
             <Field>
               <FieldLabel htmlFor={`${id}-name`}>Name</FieldLabel>
               <Input
@@ -156,46 +260,148 @@ export function WatchCreateDialog({
                 defaultValue={origin ? `Replies on ${origin.issueKey}` : ""}
               />
             </Field>
-            {origin ? null : (
-              <Field>
-                <FieldLabel htmlFor={`${id}-issue`}>Jira issue key</FieldLabel>
-                <Input
-                  id={`${id}-issue`}
-                  name="issue"
-                  placeholder="PROJECT-42"
-                  required
-                  maxLength={100}
-                />
-              </Field>
-            )}
-            <Field>
-              <JiraAuthorPicker
-                id={id}
-                value={author}
-                onChange={(next) => {
-                  setAuthor(next);
-                  setAuthorError(undefined);
-                }}
-                originSite={origin?.site}
-                error={authorError}
-                {...(searchPeople ? { search: searchPeople } : {})}
-              />
-            </Field>
-            {origin ? null : (
-              <Field>
-                <FieldLabel htmlFor={`${id}-anchor`}>
-                  After comment ID (optional)
-                </FieldLabel>
-                <Input
-                  id={`${id}-anchor`}
-                  name="anchor"
-                  inputMode="numeric"
-                  maxLength={32}
-                />
-                <FieldDescription>
-                  Leave blank to start with new comments only.
-                </FieldDescription>
-              </Field>
+            {source === "slack" ? (
+              <Fragment key="slack">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-channel`}>
+                    Slack conversation ID
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-channel`}
+                    name="channel"
+                    defaultValue={drafts.channel}
+                    placeholder="C0123ABCD"
+                    required
+                    maxLength={40}
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...slackInvalid("channel")}
+                  />
+                  <FieldDescription>
+                    In Slack, use <strong>Copy link</strong> on the thread’s
+                    first message. The ID follows <code>/archives/</code> and
+                    starts with C, G or D (for a DM).
+                  </FieldDescription>
+                  {slackFieldError("channel")}
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor={`${id}-thread`}>
+                    Thread timestamp
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-thread`}
+                    name="thread"
+                    defaultValue={drafts.thread}
+                    placeholder="1717426730.000100"
+                    required
+                    maxLength={40}
+                    inputMode="decimal"
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...slackInvalid("thread")}
+                  />
+                  <FieldDescription>
+                    The same link ends in <code>p</code> and 16 digits. Enter
+                    them with a dot before the last six:{" "}
+                    <code>p1717426730000100</code> is{" "}
+                    <code>1717426730.000100</code>.
+                  </FieldDescription>
+                  {slackFieldError("thread")}
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor={`${id}-actor`}>
+                    Slack member ID (optional)
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-actor`}
+                    name="actor"
+                    defaultValue={drafts.actor}
+                    placeholder="U0123ABCD"
+                    maxLength={40}
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...slackInvalid("actor")}
+                  />
+                  <FieldDescription>
+                    Only this person’s replies wake the Watch. Copy it from
+                    their Slack profile. Leave empty for anyone but you.
+                  </FieldDescription>
+                  {slackFieldError("actor")}
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-start`}>Start</FieldLabel>
+                  <NativeSelect
+                    id={`${id}-start`}
+                    value={slackStart}
+                    aria-describedby={`${id}-start-help`}
+                    onChange={(event) =>
+                      setSlackStart(
+                        event.target.value === "afterRoot"
+                          ? "afterRoot"
+                          : "now",
+                      )
+                    }
+                  >
+                    <NativeSelectOption value="now">
+                      New replies only
+                    </NativeSelectOption>
+                    <NativeSelectOption value="afterRoot">
+                      Include existing replies
+                    </NativeSelectOption>
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-start-help`}>
+                    {SLACK_START_HELP[slackStart]}
+                  </FieldDescription>
+                </Field>
+              </Fragment>
+            ) : (
+              <Fragment key="jira">
+                {origin ? null : (
+                  <Field>
+                    <FieldLabel htmlFor={`${id}-issue`}>
+                      Jira issue key
+                    </FieldLabel>
+                    <Input
+                      id={`${id}-issue`}
+                      name="issue"
+                      defaultValue={drafts.issue}
+                      placeholder="PROJECT-42"
+                      required
+                      maxLength={100}
+                    />
+                  </Field>
+                )}
+                <Field>
+                  <JiraAuthorPicker
+                    id={id}
+                    value={author}
+                    onChange={(next) => {
+                      setAuthor(next);
+                      setAuthorError(undefined);
+                    }}
+                    originSite={origin?.site}
+                    error={authorError}
+                    {...(searchPeople ? { search: searchPeople } : {})}
+                  />
+                </Field>
+                {origin ? null : (
+                  <Field>
+                    <FieldLabel htmlFor={`${id}-anchor`}>
+                      After comment ID (optional)
+                    </FieldLabel>
+                    <Input
+                      id={`${id}-anchor`}
+                      name="anchor"
+                      defaultValue={drafts.anchor}
+                      inputMode="numeric"
+                      maxLength={32}
+                    />
+                    <FieldDescription>
+                      Leave blank to start with new comments only.
+                    </FieldDescription>
+                  </Field>
+                )}
+              </Fragment>
             )}
             <Field className="min-w-0">
               <FieldLabel htmlFor={`${id}-frequency`}>Run</FieldLabel>
@@ -232,7 +438,7 @@ export function WatchCreateDialog({
             </Field>
           </FieldGroup>
         </FieldSet>
-        {error ? <ErrorNote message={error} /> : null}
+        {error && sentFor === source ? <ErrorNote message={error} /> : null}
         <DialogFooter className="mx-0 mb-0">
           <Button
             type="button"

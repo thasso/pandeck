@@ -99,6 +99,20 @@ function detailOf(id: string, partial: Partial<WatchDetail> = {}): WatchDetail {
   };
 }
 
+const slack = {
+  kind: "slackThreadReply",
+  channelId: "C123",
+  threadTs: "1717426730.000001",
+} as const;
+const slackMatch = {
+  id: "slack-batch",
+  count: 1,
+  matchedAtMs: 42,
+  replies: [{ ...slack, ts: "1717426730.000002", userId: "U123" }],
+};
+const slackReplyHref =
+  "https://app.slack.com/archives/C123/p1717426730000002?thread_ts=1717426730.000001&cid=C123";
+
 const text = () => document.body.textContent ?? "";
 
 function buttonNamed(name: string): HTMLButtonElement {
@@ -160,6 +174,14 @@ describe("the Watches page", () => {
       ),
     );
   }
+
+  it("identifies a Slack Watch and links to the matched reply", () => {
+    renderPage([summary({ id: "w1", source: slack, lastMatch: slackMatch })]);
+    expect(text()).toContain("Slack thread");
+    expect(
+      container.querySelector(`a[href="${slackReplyHref}"]`)?.textContent,
+    ).toBe("Reply 1");
+  });
 
   it("lists every session's current Watches and controls them in place", async () => {
     renderPage(undefined);
@@ -313,6 +335,36 @@ describe("a Watch's detail", () => {
     expect(text()).toContain("Turn completed");
     act(() => root.render(<></>));
     expect(releaseWatchDetail).toHaveBeenCalledWith("w1");
+  });
+
+  it("shows the Slack root, exact actor and after-root start with reply history", () => {
+    renderDetail({
+      watch: summary({ id: "w1", source: slack }),
+      detail: ready(
+        detailOf("w1", {
+          source: {
+            ...slack,
+            actorUserId: "U123",
+            start: { kind: "afterRoot" },
+          },
+          history: [slackMatch],
+        }),
+      ),
+    });
+    expect(text()).toContain("Slack thread");
+    expect(text()).toContain("U123");
+    expect(text()).toContain(
+      "After the thread root, including existing replies",
+    );
+    expect(text()).not.toContain("Jira issue");
+    expect(
+      container.querySelector(
+        'a[href="https://app.slack.com/archives/C123/p1717426730000001"]',
+      )?.textContent,
+    ).toBe("C123 / 1717426730.000001");
+    expect(
+      container.querySelector(`a[href="${slackReplyHref}"]`),
+    ).not.toBeNull();
   });
 
   it("locks prompt and run while a match is owed, still saving the name with its version", () => {
@@ -635,6 +687,21 @@ describe("a Watch's detail while saving", () => {
 });
 
 describe("the session header chip", () => {
+  it("names Slack in the header without adding another control", () => {
+    act(() =>
+      root.render(
+        <WatchHeaderChip
+          watches={[
+            summary({ id: "w1", source: slack, name: "Thread response" }),
+          ]}
+          onOpen={onOpen}
+        />,
+      ),
+    );
+    expect(container.querySelector("a")?.getAttribute("aria-label")).toBe(
+      "Active Watch: Thread response (Slack thread)",
+    );
+  });
   it("links one Watch to its detail and several to the page", () => {
     act(() =>
       root.render(

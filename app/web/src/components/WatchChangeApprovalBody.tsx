@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { WatchChangeApprovalBody as WatchChangeBody } from "@assistant/shared";
-import { jiraIssueHref } from "@assistant/shared/watches";
+import { jiraIssueHref, slackThreadHref } from "@assistant/shared/watches";
 import {
   formatWatchTime,
   WATCH_FREQUENCY_LABEL,
@@ -16,6 +16,9 @@ const EFFECT: Partial<Record<WatchChangeBody["operation"], string>> = {
   delete:
     "Removing this Watch drops its history and any pending match. It does not stop a turn already added to chat.",
 };
+
+const SLACK_RESUME =
+  "Resuming catches up from the existing checkpoint, including replies posted during the pause. It does not restore an archived session.";
 
 function change(before: string | undefined, after: string) {
   return before === undefined || before === after ? (
@@ -50,11 +53,31 @@ function Prompt({ text }: { text: string }) {
 export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
   const { operation, settings, target, before } = body;
   const { source } = settings;
-  const issueHref = jiraIssueHref(source.site, source.issueKey);
-  const issue = `${source.site} / ${source.issueKey}`;
+  const slack = source.kind === "slackThreadReply";
+  const sourceHref = slack
+    ? slackThreadHref(source.channelId, source.threadTs)
+    : jiraIssueHref(source.site, source.issueKey);
+  const sourceText = slack
+    ? `${source.channelId} / ${source.threadTs}`
+    : `${source.site} / ${source.issueKey}`;
+  const filter = slack
+    ? (source.actorUserId ?? "Any other Slack user")
+    : (source.authorAccountId ?? "Any other Jira account");
+  const start = slack
+    ? source.start.kind === "afterRoot"
+      ? "After the thread root, including existing replies"
+      : operation === "create"
+        ? "From approval"
+        : "From the original creation"
+    : source.start.kind === "afterComment"
+      ? `After comment ${source.start.commentId}`
+      : operation === "create"
+        ? "From creation"
+        : "From the original creation";
   const expiry = (ms: number | undefined) =>
     ms === undefined ? "No expiry" : formatWatchTime(ms);
-  const effect = EFFECT[operation];
+  const effect =
+    slack && operation === "resume" ? SLACK_RESUME : EFFECT[operation];
   return (
     <div className="flex flex-col gap-2">
       <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -71,30 +94,24 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
             {target.sessionId}
           </div>
         </Fact>
-        <Fact label="Jira issue">
-          {issueHref ? (
+        <Fact label={slack ? "Slack thread" : "Jira issue"}>
+          {sourceHref ? (
             <a
-              href={issueHref}
+              href={sourceHref}
               target="_blank"
               rel="noreferrer"
               className="underline"
             >
-              {issue}
+              {sourceText}
             </a>
           ) : (
-            issue
+            sourceText
           )}
         </Fact>
-        <Fact label="Author filter">
-          {source.authorAccountId ?? "Any other Jira account"}
+        <Fact label={slack ? "Slack user filter" : "Author filter"}>
+          {filter}
         </Fact>
-        <Fact label="Start">
-          {source.start.kind === "afterComment"
-            ? `After comment ${source.start.commentId}`
-            : operation === "create"
-              ? "From creation"
-              : "From the original creation"}
-        </Fact>
+        <Fact label="Start">{start}</Fact>
         <Fact label="Run">
           {change(
             before ? WATCH_FREQUENCY_LABEL[before.frequency] : undefined,
@@ -115,6 +132,12 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
         </Fact>
       </dl>
       {effect ? <p>{effect}</p> : null}
+      {operation === "create" && slack && source.start.kind === "afterRoot" ? (
+        <p>
+          Replies already in the thread count, so the first check can prompt the
+          session right away.
+        </p>
+      ) : null}
       {settings.pendingMatch ? (
         <p>A match is pending or being delivered.</p>
       ) : null}

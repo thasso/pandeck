@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
 import { Eye, Pause, Play, Trash2 } from "lucide-react";
 import {
   jiraIssueHref,
+  slackThreadHref,
   watchEnded,
   watchHasPendingMatch,
   type WatchDetail,
@@ -22,6 +23,7 @@ import {
   WATCH_FREQUENCY_LABEL,
   WATCH_STATE_LABEL,
   watchEditOf,
+  watchSourceLabel,
 } from "../../lib/watches.ts";
 import { EmptyBox, ErrorNote, PaneLoading } from "../common/load.tsx";
 import { PageHeader, type PageHeaderBack } from "../PageHeader.tsx";
@@ -39,7 +41,7 @@ import {
 } from "./useWatchControls.ts";
 import { useRemoveWatch } from "./WatchesPage.tsx";
 import { useWatchEdit } from "./useWatchEdit.ts";
-import { WatchCommentLinks, WatchStatus } from "./WatchStatus.tsx";
+import { WatchMatchLinks, WatchStatus } from "./WatchStatus.tsx";
 
 type DetailActions = WatchControlActions &
   Pick<AssistantActions, "loadWatchDetail" | "releaseWatchDetail">;
@@ -177,7 +179,30 @@ export function WatchDetailPage({
   const session = sessionPath(watch.sessionId);
   const title = titleOf(watch.sessionId);
   const source = loaded?.source;
-  const issueHref = jiraIssueHref(watch.source.site, watch.source.issueKey);
+  const locator = watch.source;
+  const slack = locator.kind === "slackThreadReply";
+  const sourceHref = slack
+    ? slackThreadHref(locator.channelId, locator.threadTs)
+    : jiraIssueHref(locator.site, locator.issueKey);
+  const sourceTitle = slack
+    ? `${locator.channelId} / ${locator.threadTs}`
+    : locator.issueKey;
+  const actor =
+    source?.kind === "slackThreadReply"
+      ? (source.actorUserId ?? "Anyone except the connected Slack account")
+      : source
+        ? (source.authorAccountId ?? "Anyone except the connected Jira account")
+        : "…";
+  const starts =
+    source?.kind === "slackThreadReply"
+      ? source.start.kind === "afterRoot"
+        ? "After the thread root, including existing replies"
+        : "With replies after it was created"
+      : source
+        ? source.start.kind === "afterComment"
+          ? `After comment #${source.start.commentId}`
+          : "With comments after it was created"
+        : "…";
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canSave || saving || form.version === undefined) return;
@@ -208,7 +233,7 @@ export function WatchDetailPage({
         back={back}
         icon={<Eye size={16} />}
         title={watch.name}
-        subtitle={`${watch.source.issueKey} · ${WATCH_FREQUENCY_LABEL[watch.frequency]}`}
+        subtitle={`${watchSourceLabel(locator)} · ${WATCH_FREQUENCY_LABEL[watch.frequency]}`}
         actions={
           <div className="flex items-center gap-2">
             <Badge variant="secondary">{WATCH_STATE_LABEL[watch.state]}</Badge>
@@ -462,45 +487,41 @@ export function WatchDetailPage({
             </h2>
             <dl className="grid grid-cols-1 gap-x-6 gap-y-2 text-sm sm:grid-cols-3">
               <div className="flex min-w-0 flex-col">
-                <dt className="text-xs text-muted-foreground">Jira issue</dt>
-                <dd>
-                  {issueHref ? (
+                <dt className="text-xs text-muted-foreground">
+                  {slack ? "Slack thread" : "Jira issue"}
+                </dt>
+                <dd className="break-words">
+                  {sourceHref ? (
                     <a
                       className="text-primary underline"
-                      href={issueHref}
+                      href={sourceHref}
                       target="_blank"
                       rel="noreferrer"
                     >
-                      {watch.source.issueKey}
+                      {sourceTitle}
                     </a>
                   ) : (
-                    watch.source.issueKey
+                    sourceTitle
                   )}
                 </dd>
               </div>
               <div className="flex min-w-0 flex-col">
-                <dt className="text-xs text-muted-foreground">Author</dt>
-                <dd className="break-all">
-                  {source
-                    ? (source.authorAccountId ??
-                      "Anyone except the connected Jira account")
-                    : "…"}
-                </dd>
+                <dt className="text-xs text-muted-foreground">
+                  {slack ? "Slack user" : "Author"}
+                </dt>
+                <dd className="break-all">{actor}</dd>
               </div>
               <div className="flex min-w-0 flex-col">
                 <dt className="text-xs text-muted-foreground">Starts</dt>
-                <dd>
-                  {source
-                    ? source.start.kind === "afterComment"
-                      ? `After comment #${source.start.commentId}`
-                      : "With comments after it was created"
-                    : "…"}
-                </dd>
+                <dd>{starts}</dd>
               </div>
             </dl>
             <p className="text-xs text-muted-foreground">
-              The issue, author and starting point can&apos;t be changed. To
-              watch something else, add a new Watch from the session.
+              {slack
+                ? "The thread, user filter and starting point"
+                : "The issue, author and starting point"}{" "}
+              can&apos;t be changed. To watch something else, add a new Watch
+              from the session.
             </p>
           </section>
 
@@ -525,7 +546,7 @@ export function WatchDetailPage({
                       <span className="text-muted-foreground">
                         {entry.count} {entry.count === 1 ? "match" : "matches"}
                       </span>
-                      <WatchCommentLinks comments={entry.comments} />
+                      <WatchMatchLinks refs={entry} />
                     </div>
                     {entry.delivery ? (
                       <p className="text-xs text-muted-foreground">

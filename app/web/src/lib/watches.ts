@@ -14,7 +14,11 @@ import {
 } from "@assistant/shared/jiraMutation";
 import {
   jiraSiteOf,
+  SLACK_CHANNEL_ID,
+  SLACK_TS,
+  SLACK_USER_ID,
   watchEnded,
+  type SlackWatchCreate,
   type WatchCommand,
   type WatchDelivery,
   type WatchDetail,
@@ -60,6 +64,10 @@ const stamp = new Intl.DateTimeFormat(undefined, {
 
 export function formatWatchTime(ms: number): string {
   return stamp.format(ms);
+}
+
+export function watchSourceLabel(source: WatchSummary["source"]): string {
+  return source.kind === "jiraComment" ? source.issueKey : "Slack thread";
 }
 
 export function watchCheckedLabel(watch: WatchSummary): string {
@@ -237,4 +245,56 @@ export function watchAuthorFields(
 export interface WatchRepliesOffer {
   sessionId: string;
   open: (seed: WatchReplySeed) => void;
+}
+
+/** The Slack fields of the create form, as typed. */
+export interface SlackWatchDraft {
+  channelId: string;
+  threadTs: string;
+  actorUserId: string;
+  start: SlackWatchCreate["start"];
+}
+
+/**
+ * The Slack create fields a draft gives, or the first field that can't be
+ * sent and why. Exact IDs only: a link, a name or a rounded timestamp is
+ * refused rather than guessed from, and an empty user filter means anyone
+ * but the connected account.
+ */
+export function slackWatchFields(
+  draft: SlackWatchDraft,
+):
+  | Pick<
+      SlackWatchCreate,
+      "source" | "channelId" | "threadTs" | "actorUserId" | "start"
+    >
+  | { error: string; field: "channel" | "thread" | "actor" } {
+  const channelId = draft.channelId.trim();
+  const threadTs = draft.threadTs.trim();
+  const actorUserId = draft.actorUserId.trim();
+  if (!SLACK_CHANNEL_ID.test(channelId))
+    return {
+      field: "channel",
+      error:
+        "Enter the conversation ID: C, G or D followed by capital letters and digits.",
+    };
+  if (!SLACK_TS.test(threadTs))
+    return {
+      field: "thread",
+      error:
+        "Enter the root timestamp with a dot and six digits after it, like 1717426730.000100.",
+    };
+  if (actorUserId && !SLACK_USER_ID.test(actorUserId))
+    return {
+      field: "actor",
+      error:
+        "Enter a member ID: U or W followed by capital letters and digits.",
+    };
+  return {
+    source: "slackThreadReply",
+    channelId,
+    threadTs,
+    ...(actorUserId ? { actorUserId } : {}),
+    start: draft.start,
+  };
 }

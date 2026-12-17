@@ -148,3 +148,51 @@ it("shows the resume catch-up and applied Watch ID", () => {
   expect(host.textContent).toContain("Resumed QA replies (watch-1).");
   expect(button("Approve")).toBeUndefined();
 });
+
+it("shows a Slack create's exact thread, user filter, start and backfill consequence, and never an account", () => {
+  const slack: WatchChangeApprovalBody["settings"] = {
+    ...settings,
+    pendingMatch: false,
+    source: {
+      kind: "slackThreadReply",
+      channelId: "C0123ABCD",
+      threadTs: "1717426730.000100",
+      actorUserId: "U0222",
+      start: { kind: "afterRoot" },
+    },
+  };
+  const { before: _before, watchId: _id, ...rest } = body;
+  render(
+    { ...rest, operation: "create", settings: slack },
+    { title: "Create a Watch" },
+  );
+  const text = host.textContent ?? "";
+  expect(text).toContain("Slack thread");
+  expect(text).toContain("C0123ABCD / 1717426730.000100");
+  expect(text).toContain("Slack user filter");
+  expect(text).toContain("U0222");
+  expect(text).toContain("After the thread root, including existing replies");
+  expect(text).toContain("first check can prompt the session right away");
+  expect(text).not.toContain("Jira");
+  const link = host.querySelector<HTMLAnchorElement>(
+    'a[href^="https://app.slack.com/"]',
+  );
+  expect(link?.href).toBe(
+    "https://app.slack.com/archives/C0123ABCD/p1717426730000100",
+  );
+
+  act(() => root.unmount());
+  host.remove();
+  const { actorUserId: _actor, ...anyone } = slack.source as Extract<
+    typeof slack.source,
+    { kind: "slackThreadReply" }
+  >;
+  render({
+    ...rest,
+    operation: "create",
+    settings: { ...slack, source: { ...anyone, start: { kind: "now" } } },
+  });
+  expect(host.textContent).toContain("Any other Slack user");
+  expect(host.textContent).toContain("From approval");
+  expect(host.textContent).not.toContain("right away");
+});

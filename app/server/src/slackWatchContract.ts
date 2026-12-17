@@ -70,6 +70,11 @@ export const isSlackWatchUser = (v: unknown): v is string =>
 export const isSlackWatchCursor = (v: unknown): v is string =>
   typeof v === "string" && /^[A-Za-z0-9+/_=-]{1,512}$/.test(v);
 
+/** Turn a server wall-clock instant into a Slack bound, never the reverse. */
+export function slackWatchTsAtMs(ms: number): string {
+  return `${Math.floor(ms / 1000)}.${String(ms % 1000).padStart(3, "0")}000`;
+}
+
 /** Only call with validated timestamps: never round Slack's six fractional digits. */
 export function compareSlackWatchTs(a: string, b: string): number {
   return a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);

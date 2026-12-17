@@ -43,7 +43,7 @@ import type {
 import type { LazyBlockKind, LiveBodyKey } from "@assistant/shared/session";
 import type { ClientTimelineEntry } from "@assistant/shared/runtime";
 import { peerPromptToolRowsOf } from "@assistant/shared/toolCards";
-import { jiraCommentHref } from "@assistant/shared/watches";
+import { WatchMatchLinks } from "./watches/WatchStatus.tsx";
 import {
   AssistantMessage,
   canRenderAssistantMessage,
@@ -726,28 +726,20 @@ const UserMessage = memo(function UserMessage({
           <p className="mb-2 break-words text-sm text-muted-foreground">
             {originLabel}
           </p>
-          {watch && Array.isArray(watch.comments) ? (
+          {watch &&
+          (Array.isArray(watch.comments) || Array.isArray(watch.replies)) ? (
             <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
               <span>
                 {watch.count}{" "}
-                {watch.count === 1
-                  ? "Jira comment matched"
-                  : "Jira comments matched"}
+                {Array.isArray(watch.replies)
+                  ? watch.count === 1
+                    ? "Slack reply matched"
+                    : "Slack replies matched"
+                  : watch.count === 1
+                    ? "Jira comment matched"
+                    : "Jira comments matched"}
               </span>
-              {watch.comments.slice(0, 3).map((comment) => {
-                const href = jiraCommentHref(comment);
-                return href ? (
-                  <a
-                    key={comment.commentId}
-                    className="text-primary underline"
-                    href={href}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    {comment.issueKey} #{comment.commentId}
-                  </a>
-                ) : null;
-              })}
+              <WatchMatchLinks refs={watch} includeIssue />
             </div>
           ) : null}
           {message.promptDelivery ? (
@@ -868,7 +860,8 @@ function promptOriginLabel(origin: DisplayMessage["promptOrigin"]): string {
       : "Agent prompt";
   // The ⏰ label; the prompt row's title links it to the Schedule (AC13).
   if (origin.kind === "schedule") return "⏰ Scheduled prompt";
-  if (origin.kind === "watch") return `Jira Watch: ${origin.name}`;
+  if (origin.kind === "watch")
+    return `${Array.isArray(origin.replies) ? "Slack" : "Jira"} Watch: ${origin.name}`;
   // Delivered through the durable handoff queue since a Stop can hold it.
   if (origin.source === "post-reload-continuation") return "Agent continuation";
   const source = origin.source;

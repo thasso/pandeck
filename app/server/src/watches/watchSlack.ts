@@ -1,4 +1,4 @@
-/** Server-only, read-only Slack connection for a thread Watch. No Watch runtime wiring. */
+/** Server-only, read-only Slack connection for a thread Watch. */
 import { deadlineSignal, raceAbort } from "../httpRetry.ts";
 import { remoteIntegrationPort } from "../remoteIntegrations.ts";
 import { remoteToolDispatchable } from "../remoteTools.ts";
@@ -25,6 +25,14 @@ import {
   SlackWatchError,
   slackWatchFailure,
 } from "../slackWatchRead.ts";
+import {
+  noteSlackWatchLimit,
+  paceSlackWatchLane,
+  slackWatchAuthorityKey,
+  slackWatchCooldown,
+  SlackWatchCooldown,
+} from "./watchSlackBackoff.ts";
+import { claimSlackOpening } from "./watchSlackOpenings.ts";
 import { slackWatchPort } from "./slackWatchPort.ts";
 
 const READ_MS = 15_000;
@@ -60,7 +68,10 @@ interface SlackWatchThreadRead {
   scan(window: SlackWatchWindow): {
     page(): Promise<{ replies: SlackWatchReply[]; complete: boolean }>;
   };
-  excerpt(reply: { ts: string; userId: string }): Promise<string>;
+  excerpt(
+    reply: { ts: string; userId: string },
+    usedOpening?: (at: number) => void,
+  ): Promise<string>;
 }
 
 export interface SlackWatchConnection {
@@ -76,10 +87,61 @@ function connection(
   binding: SlackWatchBinding,
   checkedSavedBinding: boolean,
   current: () => boolean,
-  call: (request: SlackWatchRequest) => Promise<SlackWatchResult>,
+  dispatch: (
+    request: SlackWatchRequest,
+    onDispatch: () => void,
+  ) => Promise<SlackWatchResult>,
   assertCurrent: () => Promise<void>,
+  now: () => number,
 ): SlackWatchConnection {
   const fixed = Object.freeze({ ...binding });
+  const call = async (
+    request: Exclude<SlackWatchRequest, { kind: "identity" }>,
+    usedOpening?: (at: number) => void,
+  ) => {
+    const lane =
+      request.kind === "excerpt"
+        ? "delivery"
+        : request.kind === "page" && !request.cursor
+          ? "poll"
+          : undefined;
+    const at = now();
+    const until = slackWatchCooldown(fixed, at, lane);
+    if (until > at) throw new SlackWatchCooldown(until);
+    const claim =
+      lane && claimSlackOpening(slackWatchAuthorityKey(fixed), lane, at);
+    let sent = false;
+    let earlyLimit = false;
+    try {
+      const result = await dispatch(request, () => {
+        sent = true;
+      });
+      if (lane) paceSlackWatchLane(fixed, lane, now());
+      return result;
+    } catch (error) {
+      const failedAt = now();
+      const limited =
+        error instanceof SlackWatchError && error.code === "rate_limited";
+      earlyLimit = limited && !claim?.reopened;
+      const failure = limited
+        ? noteSlackWatchLimit(fixed, error, failedAt)
+        : error;
+      if (
+        lane &&
+        ((claim?.reopened && sent) ||
+          (lane === "delivery" &&
+            error instanceof SlackWatchError &&
+            error.code === "not_found"))
+      )
+        paceSlackWatchLane(fixed, lane, failedAt);
+      throw failure;
+    } finally {
+      claim?.release();
+      // A 429 after another read already spent the opening is not this
+      // batch's turn. A rejection at a real reopening can rotate it.
+      if (sent && !earlyLimit) usedOpening?.(at);
+    }
+  };
   const useVerifiedThread = (
     thread: SlackWatchThread,
   ): SlackWatchThreadRead => {
@@ -94,6 +156,7 @@ function connection(
         let running = false;
         let failed = false;
         const seen = new Set<string>();
+        const seenReplies = new Set<string>();
         return {
           async page() {
             if (running || failed || complete || seen.size >= MAX_PAGES)
@@ -108,15 +171,20 @@ function connection(
               });
               if (result.kind !== "page")
                 throw new SlackWatchError("invalid_answer");
+              let previous = bounds.after;
               for (const reply of result.replies) {
+                const order = compareSlackWatchTs(reply.ts, last);
                 if (
-                  compareSlackWatchTs(reply.ts, last) < 0 ||
+                  (order < 0 && !seenReplies.has(reply.ts)) ||
+                  compareSlackWatchTs(reply.ts, previous) < 0 ||
                   compareSlackWatchTs(reply.ts, bounds.after) <= 0 ||
                   compareSlackWatchTs(reply.ts, bounds.through) > 0 ||
                   compareSlackWatchTs(reply.ts, target.threadTs) <= 0
                 )
                   throw new SlackWatchError("invalid_answer");
-                last = reply.ts;
+                previous = reply.ts;
+                if (order > 0) last = reply.ts;
+                seenReplies.add(reply.ts);
               }
               cursor = result.nextCursor;
               if (cursor && (seen.has(cursor) || seen.size === MAX_PAGES - 1))
@@ -133,13 +201,16 @@ function connection(
           },
         };
       },
-      async excerpt(reply) {
-        const result = await call({
-          kind: "excerpt",
-          ...base,
-          ts: reply.ts,
-          userId: reply.userId,
-        });
+      async excerpt(reply, usedOpening) {
+        const result = await call(
+          {
+            kind: "excerpt",
+            ...base,
+            ts: reply.ts,
+            userId: reply.userId,
+          },
+          usedOpening,
+        );
         if (result.kind !== "excerpt")
           throw new SlackWatchError("invalid_answer");
         return result.text;
@@ -169,9 +240,13 @@ function connection(
 
 /** Acquire the live account. An existing Watch must pass its saved binding before any thread read. */
 export async function connectSlackWatch(
-  options: { expected?: SlackWatchBinding; signal?: AbortSignal } = {},
+  options: {
+    expected?: SlackWatchBinding;
+    signal?: AbortSignal;
+    now?: () => number;
+  } = {},
 ): Promise<SlackWatchConnection> {
-  const { expected, signal } = options;
+  const { expected, signal, now = Date.now } = options;
   if (!getSlackRuntimeSettings().enabled) throw new SlackWatchError("disabled");
   const generation = slackWatchSettingsGeneration();
   const integration = remoteIntegrationPort();
@@ -219,10 +294,11 @@ export async function connectSlackWatch(
         port.peer() === peer &&
         remoteToolDispatchable(SLACK_WATCH_TOOL),
     );
-    const call = (request: SlackWatchRequest) =>
+    const call = (request: SlackWatchRequest, onDispatch?: () => void) =>
       runRead(signal, async (bounded) => {
         if (!isSlackWatchRequest(request)) throw new SlackWatchError("invalid");
         requireCurrent(current);
+        onDispatch?.();
         const answer = await port.call(peer, request, bounded);
         requireCurrent(current);
         if (!answer.ok) {
@@ -256,6 +332,7 @@ export async function connectSlackWatch(
       async () => {
         await identify(binding);
       },
+      now,
     );
   }
 
@@ -279,9 +356,10 @@ export async function connectSlackWatch(
     match(actual, expected);
     return actual;
   });
-  const call = (request: SlackWatchRequest) =>
+  const call = (request: SlackWatchRequest, onDispatch: () => void) =>
     runRead(signal, async (bounded) => {
       requireCurrent(current);
+      onDispatch();
       const answer = await readSlackWatch(
         request,
         binding,
@@ -291,7 +369,12 @@ export async function connectSlackWatch(
       requireCurrent(current);
       return answer;
     });
-  return connection(binding, expected !== undefined, current, call, async () =>
-    requireCurrent(current),
+  return connection(
+    binding,
+    expected !== undefined,
+    current,
+    call,
+    async () => requireCurrent(current),
+    now,
   );
 }

@@ -405,7 +405,11 @@ it("does not leak rate limit headers or body, and bounds a chunked answer before
     }),
     oversized,
   ]);
-  const slack = await connectSlackWatch({ expected: savedLocal });
+  let now = Date.now();
+  const slack = await connectSlackWatch({
+    expected: savedLocal,
+    now: () => now,
+  });
   const saved = slack.useVerifiedThread(thread);
   const window = { after: ROOT, through: B };
   await expect(saved.scan(window).page()).rejects.toMatchObject({
@@ -413,6 +417,11 @@ it("does not leak rate limit headers or body, and bounds a chunked answer before
     retryAfterSeconds: 120,
     message: "Slack rate limited the thread read. Try again later.",
   });
+  await expect(saved.scan(window).page()).rejects.toMatchObject({
+    code: "rate_limited",
+  });
+  expect(requests).toHaveLength(2);
+  now += 120_000;
   await expect(saved.scan(window).page()).rejects.toMatchObject({
     code: "too_large",
   });

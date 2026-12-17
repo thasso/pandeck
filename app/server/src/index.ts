@@ -2383,7 +2383,7 @@ server.listen(PORT, HOST, () => {
   // workflow operation recovery. True idle/Resume offers retain reminders.
   const deliveryBoot = createDeliveryBoot(deliveryScheduler);
   const offerDelivery = deliveryBoot.offer;
-  setDeliveryWake(offerDelivery);
+  setDeliveryWake(offerDelivery, deliveryBoot.offerAndWait);
   // A turn held by its pending runtime selection waits on its accounts: when
   // one is enabled, logged in again or leaves its bench, the held work is
   // offered again (`sessionPendingRuntime.ts`).

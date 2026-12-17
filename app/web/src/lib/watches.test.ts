@@ -14,6 +14,7 @@ import type { WatchSummary } from "@assistant/shared/watches";
 import {
   activeWatchesForSession,
   localDateTimeValue,
+  slackWatchFields,
   visibleWatches,
   watchAuthorFields,
   watchControlKey,
@@ -283,5 +284,49 @@ describe("watchAuthorFields: only a chosen person or a typed ID narrows the Watc
       authorAccountId: "qa-2",
     });
     expect(watchAuthorFields({ kind: "id", accountId: "" })).toEqual({});
+  });
+});
+
+describe("slackWatchFields", () => {
+  const draft = {
+    channelId: " D0123ABCD ",
+    threadTs: "0.000000",
+    actorUserId: " ",
+    start: "now" as const,
+  };
+
+  it("keeps exact IDs and timestamps as typed, trimmed, with an empty filter meaning anyone", () => {
+    expect(slackWatchFields(draft)).toEqual({
+      source: "slackThreadReply",
+      channelId: "D0123ABCD",
+      threadTs: "0.000000",
+      start: "now",
+    });
+    expect(
+      slackWatchFields({
+        ...draft,
+        threadTs: "1717426730.000100",
+        actorUserId: "W0123",
+        start: "afterRoot",
+      }),
+    ).toMatchObject({
+      threadTs: "1717426730.000100",
+      actorUserId: "W0123",
+      start: "afterRoot",
+    });
+  });
+
+  it("refuses links, names, lower case and rounded or unpadded timestamps", () => {
+    for (const [patch, field] of [
+      [{ channelId: "#general" }, "channel"],
+      [{ channelId: "c0123abcd" }, "channel"],
+      [{ channelId: "https://x.slack.com/archives/C0123ABCD" }, "channel"],
+      [{ threadTs: "1717426730.0001" }, "thread"],
+      [{ threadTs: "1717426730" }, "thread"],
+      [{ threadTs: "01717426730.000100" }, "thread"],
+      [{ actorUserId: "@alice" }, "actor"],
+      [{ actorUserId: "B0123ABCD" }, "actor"],
+    ] as const)
+      expect(slackWatchFields({ ...draft, ...patch })).toMatchObject({ field });
   });
 });

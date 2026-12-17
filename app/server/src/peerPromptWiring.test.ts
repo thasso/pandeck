@@ -105,7 +105,10 @@ test("a Stop's hold gates background delivery and Resume reruns the idle chain",
 test("cheap workflow offers release boot before asynchronous operation recovery", () => {
   const source = readFileSync(join(SRC_ROOT, "index.ts"), "utf8");
   assert.match(source, /createDeliveryBoot\(deliveryScheduler\)/);
-  assert.match(source, /setDeliveryWake\(offerDelivery\)/);
+  assert.match(
+    source,
+    /setDeliveryWake\(offerDelivery, deliveryBoot\.offerAndWait\)/,
+  );
   const registered = source.indexOf(
     "agent.registerWorkflowAgentExecutorRuntime()",
   );

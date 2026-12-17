@@ -2,6 +2,7 @@ import { memo } from "react";
 import { Eye } from "lucide-react";
 import type { WatchSummary } from "@assistant/shared/watches";
 import { WATCHES_PATH, watchPath } from "../../hooks/useSessionRouting.ts";
+import { watchSourceLabel } from "../../lib/watches.ts";
 import { openInApp } from "../schedules/scheduleLinks.ts";
 
 /**
@@ -25,8 +26,8 @@ export const WatchHeaderChip = memo(function WatchHeaderChip({
   const only = watches.length === 1 ? watches[0] : undefined;
   const href = only ? watchPath(only.id) : WATCHES_PATH;
   const label = only
-    ? `Active Watch: ${only.name} (${only.source.issueKey})`
-    : `${watches.length} active Watches: ${watches.map((watch) => watch.name).join(", ")}`;
+    ? `Active Watch: ${only.name} (${watchSourceLabel(only.source)})`
+    : `${watches.length} active Watches: ${watches.map((watch) => (watch.source.kind === "slackThreadReply" ? `${watch.name} (Slack thread)` : watch.name)).join(", ")}`;
   return (
     <a
       href={href}

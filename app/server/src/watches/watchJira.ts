@@ -7,7 +7,12 @@ import {
   getPinnedJiraReadConfig,
   type JiraReadConfig,
 } from "../jiraSettings.ts";
-import type { WatchCursor, WatchRecord } from "../db/watchStore.ts";
+import {
+  isJiraWatch,
+  type JiraWatchCursor,
+  type JiraWatchDefinition,
+  type WatchRecord,
+} from "../db/watchStore.ts";
 
 const JIRA_WATCH_PAGE_SIZE = 50;
 const CALL_MS = 25_000;
@@ -42,7 +47,7 @@ export function watchJiraReason(error: unknown): string {
   return "Couldn't read Jira. Check the connection and try again. Gateway clients need an edge that supports comment reads.";
 }
 
-export interface JiraWatchComment extends Required<WatchCursor> {
+export interface JiraWatchComment extends Required<JiraWatchCursor> {
   authorAccountId?: string;
 }
 
@@ -96,7 +101,7 @@ function parsePage(value: unknown, startAt: number): CommentPage {
 
 export interface WatchJira {
   site: string;
-  authority: WatchRecord["definition"]["authority"];
+  authority: JiraWatchDefinition["authority"];
   assertCurrent(): Promise<void>;
   isCurrent(): boolean;
   issue(key: string): Promise<{ issueId: string; issueKey: string }>;
@@ -144,6 +149,7 @@ export function jiraReadFence(config: JiraReadConfig): () => boolean {
 }
 
 export function sameWatchAuthority(row: WatchRecord, jira: WatchJira): boolean {
+  if (!isJiraWatch(row)) return false;
   const { source, authority } = row.definition;
   return (
     source.site === jira.site &&

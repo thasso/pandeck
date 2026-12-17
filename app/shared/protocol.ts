@@ -86,7 +86,13 @@ import type {
   ScheduleTimingInput,
   ScheduleUserPatch,
 } from "./schedules.ts";
-import type { WatchCommand, WatchDetail, WatchSummary } from "./watches.ts";
+import type {
+  JiraWatchSource,
+  SlackThreadWatchSource,
+  WatchCommand,
+  WatchDetail,
+  WatchSummary,
+} from "./watches.ts";
 import type {
   MemoryListFilter,
   MemoryListResult,
@@ -4469,8 +4475,9 @@ export interface ScheduleChangeApprovalBody {
 /** A Watch's reviewed settings, never its integration authority. */
 export type WatchChangeSnapshot = Pick<
   WatchDetail,
-  "name" | "frequency" | "expiresAtMs" | "source" | "prompt"
+  "name" | "frequency" | "expiresAtMs" | "prompt"
 > & {
+  source: JiraWatchSource | SlackThreadWatchSource;
   state: WatchSummary["state"];
   pendingMatch: boolean;
 };

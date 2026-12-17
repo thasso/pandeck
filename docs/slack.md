@@ -100,35 +100,45 @@ mode (see "App configuration").
 ## Internal Slack Watch reads
 
 The server adapter in `watches/watchSlack.ts` reads Slack threads by
-conversation ID and exact root timestamp. This is a read path for Watches, not a
-Slack send or an agent tool. Local reads use the active personal user token and
-verify its workspace and user with `auth.test`, including configured workspace
-pins. In client mode the [gateway](workers.md) uses the calling registry user's
-current Slack OAuth or pasted personal token, only if `slack_thread_read` is
-allowed for Pandeck. Both modes require Slack enabled. Neither uses a bot or
-falls back to another credential source. A saved binding names the team, user
-and credential source, not the token. Rotation for the same binding can work on
-a fresh check; connection changes invalidate results already in flight if
-detected.
+conversation ID and exact root timestamp. This is a read path for
+[Watches](watches.md#slack-thread-replies), not a Slack send or an agent tool.
+Creating a Watch reads only the exact root to prove it exists. Local reads use
+the active personal user token and verify its workspace and user with
+`auth.test`, including configured workspace pins. In client mode the
+[gateway](workers.md) uses the calling registry user's current Slack OAuth or
+pasted personal token, only if `slack_thread_read` is allowed for Pandeck. Both
+modes require Slack enabled. Neither uses a bot or falls back to another
+credential source. A saved binding names the team, user and credential source,
+not the token. Rotation for the same binding can work on a fresh check;
+connection changes invalidate results already in flight if detected.
 
 The adapter verifies a new root separately. For a previously verified root it
 can read one page at a time in a fixed `(after, through]` timestamp window,
 using Slack's six fractional digits without converting timestamps to numbers.
 Pages can omit the root; this does not verify a new root. Follow a fresh Slack
-cursor even if the page has no replies after the watermark. A scan is complete
-only on an explicit final page. Missing or repeated continuation, malformed
-rows, limits and transport failures leave the scan incomplete. Do not advance a
-saved watermark from an incomplete scan. Slack pagination is not a snapshot:
-messages deleted or hidden before a read cannot be recovered. No raw message
-bodies are returned by paging. An exact reply excerpt is at most 2,000
-characters of transient text with links and references removed, no blocks,
-attachments or file URLs.
+cursor even if the page has no replies after the watermark. Overlapping pages
+can repeat already observed timestamps without adding matches. The event time is
+the original reply timestamp, whether or not Slack marks it edited. An edit
+notice is not a reply. A scan is complete only on an explicit final page.
+Missing or repeated continuation, malformed rows, limits and transport failures
+leave the scan incomplete. Do not advance a saved watermark from an incomplete
+scan. Slack pagination is not a snapshot: messages deleted or hidden before a
+read cannot be recovered. No raw message bodies are returned by paging. An exact
+reply excerpt is at most 2,000 characters of transient text with links and
+references removed, no blocks, attachments or file URLs.
 
 Each request makes one bounded upstream attempt with no retry. There are up to
 four active reads per app or edge client, a 15-second deadline per request, a
 512 KiB Slack body limit, up to 15 rows per page and 64 pages per scan. HTTP 429
-retains a bounded numeric `Retry-After` for the caller. An older gateway refuses
-this adapter without sending a read or trying the local credentials.
+retains a numeric `Retry-After` of 1–3,600 seconds for the caller. The Watch app
+uses five minutes when no valid delay is available, including Slack JSON
+`ratelimited` errors. It records the longest active cooldown for that team, user
+and credential source in SQLite. The same quota row retains the lane spacing
+times for [Watch reopening order](watches.md#slack-thread-replies). The app
+purges expired quota records and stores no credentials, bodies or Slack paging
+cursors. The gate is for Watch `conversations.replies` calls, not `auth.test`,
+Jira or other Slack tools. An older gateway refuses this adapter without sending
+a read or trying the local credentials.
 
 ## OAuth and Socket Mode setup
 

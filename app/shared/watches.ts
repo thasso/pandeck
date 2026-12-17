@@ -7,6 +7,52 @@ export interface JiraWatchSource {
   start: { kind: "now" } | { kind: "afterComment"; commentId: string };
 }
 
+export interface SlackThreadWatchSource {
+  kind: "slackThreadReply";
+  channelId: string;
+  threadTs: string;
+  actorUserId?: string;
+  start: { kind: "now" } | { kind: "afterRoot" };
+}
+
+/** Slack conversation, user and timestamp IDs exactly as Watches accept them. */
+export const SLACK_CHANNEL_ID = /^[CGD][A-Z0-9]{2,30}$/;
+export const SLACK_USER_ID = /^[UW][A-Z0-9]{2,30}$/;
+export const SLACK_TS = /^(?:0|[1-9]\d{0,15})\.\d{6}$/;
+
+export interface SlackReplyRef {
+  kind: "slackThreadReply";
+  channelId: string;
+  threadTs: string;
+  ts: string;
+  userId: string;
+}
+
+/** Links use only validated locators, including for origins read from imported logs. */
+export function slackThreadHref(
+  channelId: unknown,
+  threadTs: unknown,
+  replyTs?: unknown,
+): string | undefined {
+  const ts = (v: unknown): v is string =>
+    typeof v === "string" && SLACK_TS.test(v);
+  if (
+    typeof channelId !== "string" ||
+    !SLACK_CHANNEL_ID.test(channelId) ||
+    !ts(threadTs)
+  )
+    return;
+  const path = `https://app.slack.com/archives/${channelId}/p`;
+  if (replyTs === undefined) return path + threadTs.replace(".", "");
+  if (
+    !ts(replyTs) ||
+    replyTs.length < threadTs.length ||
+    (replyTs.length === threadTs.length && replyTs <= threadTs)
+  )
+    return;
+  return `${path}${replyTs.replace(".", "")}?thread_ts=${threadTs}&cid=${channelId}`;
+}
+
 export interface JiraCommentRef {
   kind: "jiraComment";
   site: string;
@@ -79,12 +125,16 @@ export function jiraIssueHref(
   return `https://${site}/browse/${issueKey}`;
 }
 
-export interface WatchMatchBatch {
+/** The Jira branch retains the format of persisted batches and app-log origins. */
+export type WatchEventRefs =
+  | { comments: JiraCommentRef[]; replies?: never }
+  | { replies: SlackReplyRef[]; comments?: never };
+
+export type WatchMatchBatch = WatchEventRefs & {
   id: string;
-  comments: JiraCommentRef[];
   count: number;
   matchedAtMs: number;
-}
+};
 
 /** A batch's latest delivery outcome. */
 export interface WatchDelivery {
@@ -109,7 +159,9 @@ export interface WatchSummary {
   id: string;
   sessionId: string;
   name: string;
-  source: Pick<JiraWatchSource, "kind" | "site" | "issueKey" | "issueId">;
+  source:
+    | Pick<JiraWatchSource, "kind" | "site" | "issueKey" | "issueId">
+    | Pick<SlackThreadWatchSource, "kind" | "channelId" | "threadTs">;
   frequency: "once" | "continuous";
   state: "active" | "paused" | "completed" | "expired";
   expiresAtMs?: number;
@@ -120,9 +172,7 @@ export interface WatchSummary {
 }
 
 /** One match batch and the outcome it reached, newest first in a detail. */
-export interface WatchHistoryEntry extends WatchMatchBatch {
-  delivery?: WatchDelivery;
-}
+export type WatchHistoryEntry = WatchMatchBatch & { delivery?: WatchDelivery };
 
 /** One Watch's on-demand detail: its full definition and bounded history. */
 export interface WatchDetail {
@@ -136,7 +186,7 @@ export interface WatchDetail {
   name: string;
   frequency: WatchSummary["frequency"];
   expiresAtMs?: number;
-  source: JiraWatchSource;
+  source: JiraWatchSource | SlackThreadWatchSource;
   prompt: string;
   history: WatchHistoryEntry[];
 }
@@ -149,30 +199,56 @@ export interface WatchEdit {
   expiresAtMs?: number | null;
 }
 
+/** What every create sets, whichever source it watches. */
+interface WatchCreateSettings {
+  kind: "create";
+  sessionId: string;
+  name: string;
+  frequency: WatchSummary["frequency"];
+  expiresAtMs?: number;
+  prompt: string;
+}
+
+/** A Jira comment Watch. It names no `source`, unlike every other kind. */
+export interface JiraWatchCreate extends WatchCreateSettings {
+  source?: never;
+  issueKey: string;
+  authorAccountId?: string;
+  afterCommentId?: string;
+  /**
+   * The Jira site the form's issue, author and starting point were chosen
+   * on; the server refuses the create when Jira is now another site.
+   */
+  site?: string;
+  /**
+   * Start after a comment this session's Jira approval card confirmed
+   * posting (`docs/watches.md`). The server reads the card itself and
+   * binds its session, site, issue and comment; the issue key and
+   * `afterCommentId` above must name the same.
+   */
+  postedComment?: WatchPostedComment;
+}
+
+/**
+ * A Slack thread reply Watch on the connected personal account: exact IDs
+ * only, never a link, a name or the connected account itself.
+ */
+export interface SlackWatchCreate extends WatchCreateSettings {
+  source: "slackThreadReply";
+  /** A channel, private channel or DM ID: `C…`, `G…` or `D…`. */
+  channelId: string;
+  /** The root message's `ts`, with Slack's six fractional digits. */
+  threadTs: string;
+  /** An exact Slack user ID: `U…` or `W…`. */
+  actorUserId?: string;
+  /** `afterRoot` includes replies already in the thread. */
+  start: SlackThreadWatchSource["start"]["kind"];
+}
+
+export type WatchCreate = JiraWatchCreate | SlackWatchCreate;
+
 export type WatchCommand =
-  | {
-      kind: "create";
-      sessionId: string;
-      name: string;
-      issueKey: string;
-      authorAccountId?: string;
-      afterCommentId?: string;
-      frequency: WatchSummary["frequency"];
-      expiresAtMs?: number;
-      prompt: string;
-      /**
-       * The Jira site the form's issue, author and starting point were chosen
-       * on; the server refuses the create when Jira is now another site.
-       */
-      site?: string;
-      /**
-       * Start after a comment this session's Jira approval card confirmed
-       * posting (`docs/watches.md`). The server reads the card itself and
-       * binds its session, site, issue and comment; the issue key and
-       * `afterCommentId` above must name the same.
-       */
-      postedComment?: WatchPostedComment;
-    }
+  | WatchCreate
   | { kind: "update"; id: string; version: number; edit: WatchEdit }
   | { kind: "setPaused"; id: string; paused: boolean }
   | { kind: "delete"; id: string };
