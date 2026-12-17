@@ -343,6 +343,7 @@ test("a write while the gateway runs another for the user: integration_busy reac
     },
     host: {
       jiraApi: () => Promise.reject(new Error("unused")),
+      slackWatch: () => Promise.reject(new Error("unused")),
       keyedApi: () => Promise.reject(new Error("unused")),
       tempoApi: () => Promise.reject(new Error("unused")),
       list: () => [],
@@ -524,6 +525,11 @@ test("the link lists the edge's tools before it is ready, and calls them through
     ],
   );
   assert.equal(remoteTools.remoteToolGate("slack"), true);
+  const { connectSlackWatch } = await import("./watches/watchSlack.ts");
+  // The initial settings mirror can invalidate a read before it settles.
+  await vi.waitFor(() =>
+    assert.rejects(connectSlackWatch(), { code: "not_connected" }),
+  );
   assert.deepEqual(
     await port.call(
       "slack_search",

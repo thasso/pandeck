@@ -101,8 +101,10 @@ import {
   SETTINGS_MINOR,
   TEMPO_API_MAX_REQUEST_BYTES,
   TEMPO_API_MINOR,
+  SLACK_WATCH_MINOR,
   TOOLS_CHANGED_MINOR,
   decodeJiraApiAnswer,
+  decodeSlackWatchAnswer,
   decodeKeyedApiAnswer,
   decodeTempoApiAnswer,
   FileAnswerRefusal,
@@ -171,6 +173,7 @@ import {
   atlassianStatusReceiver,
 } from "./remoteIntegrations.ts";
 import { installRemoteJiraPort } from "./remoteJira.ts";
+import { installSlackWatchPort } from "./watches/slackWatchPort.ts";
 import { installRemoteKeyedApiPort } from "./remoteKeyedApi.ts";
 import { installRemoteTempoPort } from "./remoteTempo.ts";
 import {
@@ -1189,6 +1192,33 @@ export function startGatewayClientLink(
     }
   };
   const forgejo = installRemoteForgejo({ call: forgejoCall });
+  const uninstallSlackWatch = installSlackWatchPort({
+    peer: () =>
+      connection &&
+      (gatewayClientSpeaks(connection.peerVersion, SLACK_WATCH_MINOR)
+        ? connection
+        : "unsupported"),
+    async call(peer, request, signal) {
+      const opened = connection;
+      if (!opened || opened !== peer) return { ok: false, code: "unavailable" };
+      if (!gatewayClientSpeaks(opened.peerVersion, SLACK_WATCH_MINOR))
+        return { ok: false, code: "unsupported" };
+      try {
+        return decodeSlackWatchAnswer(
+          await opened.request(
+            CLIENT_METHODS.slackWatch,
+            encodeClientMessage(request),
+            signal,
+          ),
+        );
+      } catch {
+        return {
+          ok: false,
+          code: signal.aborted ? "cancelled" : "unavailable",
+        };
+      }
+    },
+  });
   const uninstallJira = installRemoteJiraPort({
     available: () =>
       !!connection &&
@@ -1792,6 +1822,7 @@ export function startGatewayClientLink(
       uninstallIntegrations();
       uninstallGatewayStatus();
       uninstallJira();
+      uninstallSlackWatch();
       uninstallKeyed();
       uninstallTempo();
       github.uninstall();

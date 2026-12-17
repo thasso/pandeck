@@ -2068,7 +2068,7 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.19`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.20`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
@@ -2081,8 +2081,9 @@ path above.
   Context7 and Brave plus the Forgejo instance in hello, Task-1632, 1.16
   `accounts.update` and 1.17 `logins.clear` and `loginRunning`, Task-1616, 1.18
   the accounts' `enterprise` and `priority`, Task-1645, 1.19 the settings
-  profile methods and `settings.events`, Task-1652. A peer of any 1.x connects).
-  The edge and Pandeck's link speak 1.19. The relay's git credential helper
+  profile methods and `settings.events`, Task-1652, and 1.20 `slack.watch`, the
+  internal Slack Watch thread read. A peer of any 1.x connects). The edge and
+  Pandeck's link speak 1.20. The relay's git credential helper
   (`relay/gitCredential.ts`) deliberately announces 1.12: it makes one
   `github.credential` request and answers no gateway request, so announcing 1.13
   would invite `tools.changed` pushes it never serves. 1.12 has the PAT minor it
@@ -3857,6 +3858,17 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   result cannot be shown without revealing the credential; check the pages
   before retrying." After a timeout or interrupt, wait 60 s before reading the
   pages or retrying.
+- **Internal Slack Watch reads** (`slack.watch`, 1.20). The client link sends
+  one of identity, exact root, bounded reply page or exact reply excerpt. It
+  never sends a Slack method, URL, token or registry user. The edge applies the
+  registry user's Pandeck `slack_thread_read` exposure before touching the
+  vault, checks it again at dispatch and result acceptance, and reads only that
+  user's active Slack view. The edge uses the view's workspace, user and
+  credential source to check each resource read and drops results if the
+  credential changed while reading. It holds at most four requests per client
+  through answer settlement. No `/mcp` method, tool listing or model port offers
+  this route, and older peers never receive it. See
+  [Slack Watch reads](slack.md#internal-slack-watch-reads).
 - **Slack reads** (Task-1454). The four tools run the same read path as the
   local ones (`slackRead.ts` with `slackMetadataCache.ts` beside `tools/slack/`,
   which wraps them) with the same schema and description objects, action key

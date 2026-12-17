@@ -307,6 +307,12 @@
 import { createHash } from "node:crypto";
 import type { Payload } from "../workerProtocol/codec.ts";
 import {
+  isSlackWatchAnswer,
+  isSlackWatchRequest,
+  type SlackWatchAnswer,
+  type SlackWatchRequest,
+} from "../slackWatchContract.ts";
+import {
   WorkerMethodError,
   type ConnectionProtocol,
 } from "../workerProtocol/connection.ts";
@@ -369,10 +375,11 @@ import type {
  * 1.16 (Task-1616) adds `accounts.update`; 1.17 adds `logins.clear` and
  * `loginRunning`; 1.18 (Task-1645) adds the accounts' `enterprise` and
  * `priority`, listed and changed through `accounts.update`; 1.19
- * (Task-1652) the settings profile methods and `settings.events`. Every 1.x
- * peer still connects.
+ * (Task-1652) the settings profile methods and `settings.events`; 1.20 adds
+ * `slack.watch`, the server-only Slack thread read. Every 1.x peer connects.
  */
-export const GATEWAY_CLIENT_VERSION = "gateway-client/1.19";
+export const GATEWAY_CLIENT_VERSION = "gateway-client/1.20";
+export const SLACK_WATCH_MINOR = 20;
 export const JIRA_API_MINOR = 10;
 /** The minor that adds `keyed.api` (Task-1609): Pandeck sends it to no older edge. */
 export const KEYED_API_MINOR = 11;
@@ -475,6 +482,7 @@ export const CLIENT_METHODS = {
   forgejoApi: "forgejo.api",
   compatSave: "compat.save",
   jiraApi: "jira.api",
+  slackWatch: "slack.watch",
   keyedApi: "keyed.api",
   tempoApi: "tempo.api",
   /** 1.19 (Task-1652). */
@@ -1892,6 +1900,18 @@ export function decodeJiraApiAnswer(
       ...(typeof r.status === "number" ? { status: r.status } : {}),
     };
   throw new Error("Invalid Jira answer");
+}
+
+export function decodeSlackWatchRequest(payload: Payload): SlackWatchRequest {
+  if (hasOtherStreams(payload) || !isSlackWatchRequest(payload.json))
+    invalid("Slack Watch request");
+  return payload.json;
+}
+
+export function decodeSlackWatchAnswer(payload: Payload): SlackWatchAnswer {
+  if (hasOtherStreams(payload) || !isSlackWatchAnswer(payload.json))
+    throw new Error("Invalid Slack Watch answer");
+  return payload.json;
 }
 
 /**
