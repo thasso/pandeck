@@ -254,6 +254,135 @@ describe("Watch polling with durable storage and a fake Jira", () => {
     expect(ids(id)).toEqual(["2", "3", "4"]);
   });
 
+  it.each(["before", "after"])(
+    "accepts a complete local Jira page when a sibling 429 arrives %s it",
+    async (order) => {
+      const { sessionId } = seed();
+      const healthy = watch(sessionId, {
+        frequency: "once",
+        expiresAtMs: now + 120_000,
+      });
+      const sibling = watch(sessionId, {
+        source: { ...SOURCE, issueId: "43", issueKey: "TEST-43" },
+      });
+      const { page, poll } = simulate([comment(4)]);
+      page.mockImplementation(async (issueId) => {
+        if (issueId === "43") {
+          if (order === "after") await until(() => !!ids(healthy));
+          throw new AtlassianHttpError("rate limit", 429);
+        }
+        if (order === "before")
+          await until(() => !!watchStore.get(sibling)?.progress.checkError);
+        return { total: 1, comments: [comment(4)] };
+      });
+      await poll.tick(signal());
+      expect(ids(healthy)).toEqual(["4"]);
+      expect(watchStore.get(sibling)?.progress.checkError).toContain(
+        "rate limited",
+      );
+      expect(page.mock.calls).toEqual([
+        ["42", 0],
+        ["43", 0],
+      ]);
+      now += WATCH_INTERVAL_MS;
+      await poll.tick(signal());
+      expect(connect).toHaveBeenCalledTimes(1);
+      expect(page).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(["a continuation", "a head recheck"])(
+    "does not start %s or use an unverified prefix after a sibling 429",
+    async (nextRead) => {
+      const { sessionId } = seed();
+      const old = watch(sessionId);
+      const recentCursor = { createdAtMs: BASE + 200 };
+      const recent = watch(sessionId, {}, recentCursor);
+      const sibling = watch(sessionId, {
+        source: { ...SOURCE, issueId: "43", issueKey: "TEST-43" },
+      });
+      const { page, poll, jira } = simulate([]);
+      const assertCurrent = vi.spyOn(jira, "assertCurrent");
+      let healthyReads = 0;
+      const holdAt = nextRead === "a continuation" ? 0 : 1;
+      page.mockImplementation(async (issueId, offset) => {
+        if (issueId === "43") {
+          await until(() => healthyReads > holdAt);
+          throw new AtlassianHttpError("rate limit", 429);
+        }
+        healthyReads++;
+        if (offset === holdAt)
+          await until(() => !!watchStore.get(sibling)?.progress.checkError);
+        return { total: 2, comments: [comment(4 - offset)] };
+      });
+      await poll.tick(signal());
+      expect(healthyReads).toBe(holdAt + 1);
+      expect(assertCurrent).not.toHaveBeenCalled();
+      for (const [id, cursor] of [
+        [old, CURSOR],
+        [recent, recentCursor],
+      ] as const) {
+        expect(watchStore.get(id)?.progress).toEqual({ cursor });
+      }
+      now += WATCH_INTERVAL_MS;
+      await poll.tick(signal());
+      expect(page).toHaveBeenCalledTimes(holdAt + 2);
+    },
+  );
+
+  it.each([
+    "before dispatch",
+    "during dispatch",
+    "with stale settings",
+    "with a revised Watch",
+    "with caller cancellation",
+  ])(
+    "fences final gateway authority when a sibling 429 arrives %s",
+    async (order) => {
+      const { sessionId } = seed();
+      const authority = { ...AUTHORITY, mode: "gateway" as const };
+      const healthy = watch(sessionId, { authority });
+      const sibling = watch(sessionId, {
+        authority,
+        source: { ...SOURCE, issueId: "43", issueKey: "TEST-43" },
+      });
+      const { page, poll, jira } = simulate([]);
+      jira.authority = authority;
+      const caller = new AbortController();
+      const limited = () => !!watchStore.get(sibling)?.progress.checkError;
+      const assertCurrent = vi
+        .spyOn(jira, "assertCurrent")
+        .mockImplementation(async () => {
+          await until(limited);
+          if (order === "with stale settings") jira.isCurrent = () => false;
+          if (order === "with a revised Watch") suspend(healthy);
+          if (order === "with caller cancellation") caller.abort();
+        });
+      page.mockImplementation(async (issueId) => {
+        if (issueId === "43") {
+          if (order !== "before dispatch")
+            await until(() => assertCurrent.mock.calls.length === 1);
+          throw new AtlassianHttpError("rate limit", 429);
+        }
+        if (order === "before dispatch") await until(limited);
+        return { total: 1, comments: [comment(4)] };
+      });
+      await poll.tick(caller.signal);
+      expect(assertCurrent).toHaveBeenCalledTimes(
+        order === "before dispatch" ? 0 : 1,
+      );
+      if (order === "during dispatch") expect(ids(healthy)).toEqual(["4"]);
+      else {
+        expect(ids(healthy)).toBeUndefined();
+        expect(watchStore.get(healthy)?.progress.cursor).toEqual(CURSOR);
+      }
+      expect(page.mock.calls).toEqual([
+        ["42", 0],
+        ["43", 0],
+      ]);
+    },
+  );
+
   it("delivers for a fresh Watch without advancing a co-due historical Watch past its page budget", async () => {
     const f = fixture();
     const ancient = { createdAtMs: BASE - 100, commentId: "1" };

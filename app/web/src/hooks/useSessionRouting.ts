@@ -340,8 +340,13 @@ export function parseRoute(pathAndSearch: string): Route {
   if (pathname === WATCHES_PATH || pathname === `${WATCHES_PATH}/`)
     return { name: "watches" };
   const watchDetail = pathname.match(/^\/watches\/([^/]+)\/?$/);
-  if (watchDetail?.[1])
-    return { name: "watches", id: decodeURIComponent(watchDetail[1]) };
+  if (watchDetail?.[1]) {
+    try {
+      return { name: "watches", id: decodeURIComponent(watchDetail[1]) };
+    } catch {
+      return { name: "watches" };
+    }
+  }
   if (pathname === PULL_REQUESTS_PATH || pathname === `${PULL_REQUESTS_PATH}/`)
     return { name: "pullRequests" };
   const pullRequestDetail = pathname.match(

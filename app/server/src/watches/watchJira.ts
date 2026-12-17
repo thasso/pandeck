@@ -188,6 +188,7 @@ function excerptOf(body: unknown): string {
 
 export async function connectWatchJira(
   signal?: AbortSignal,
+  beforeDispatch?: () => void,
 ): Promise<WatchJira> {
   const config = await getPinnedJiraReadConfig();
   if (!config)
@@ -199,14 +200,18 @@ export async function connectWatchJira(
   let accountChanged = false;
   const isCurrent = () => !accountChanged && settingsCurrent();
   const checkConnection = () => assertWatchJiraCurrent(isCurrent);
-  const read = (path: string, query?: Record<string, string | number>) => {
+  const checkDispatch = () => {
     checkConnection();
+    beforeDispatch?.();
+  };
+  const read = (path: string, query?: Record<string, string | number>) => {
+    checkDispatch();
     const timeout = AbortSignal.timeout(CALL_MS);
     return jiraGet<unknown>(config, `/rest/api/3/${path}`, query, {
       retry: false,
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       maxResponseBytes: 4 * 1024 * 1024,
-      beforeGatewayDispatch: checkConnection,
+      beforeGatewayDispatch: checkDispatch,
     });
   };
   const myself = async () => {

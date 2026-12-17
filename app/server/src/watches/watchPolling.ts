@@ -178,6 +178,9 @@ function rateLimited(error: unknown): boolean {
   return error instanceof AtlassianHttpError && error.status === 429;
 }
 
+/** A sibling closed dispatch while this read was in a gateway queue or retry. */
+class JiraWatchCooldown extends Error {}
+
 function failedCheck(
   row: WatchRecord,
   error: unknown,
@@ -250,7 +253,10 @@ function maintain(now: number): WatchRecord[] {
 
 export function makeWatchPoller(
   options: {
-    connect?: (signal: AbortSignal) => Promise<WatchJira>;
+    connect?: (
+      signal: AbortSignal,
+      beforeDispatch: () => void,
+    ) => Promise<WatchJira>;
     connectSlack?: typeof connectSlackWatch;
     now?: () => number;
   } = {},
@@ -266,8 +272,9 @@ export function makeWatchPoller(
   let slackRunning = false;
   const slackAttempts = new Map<string, number>();
   let cooldownUntil = 0;
+  const canDispatch = () => now() >= cooldownUntil;
   const checkJira = async (rows: JiraWatchRecord[], signal: AbortSignal) => {
-    if (jiraRunning || now() < cooldownUntil || !rows.length) return;
+    if (jiraRunning || !canDispatch() || !rows.length) return;
     jiraRunning = true;
     try {
       const groups = new Map<string, JiraWatchRecord[]>();
@@ -295,7 +302,9 @@ export function makeWatchPoller(
       };
       let jira: WatchJira;
       try {
-        jira = await connect(readSignal);
+        jira = await connect(readSignal, () => {
+          if (!canDispatch()) throw new JiraWatchCooldown();
+        });
       } catch (error) {
         rateLimit(error);
         if (!signal.aborted && (!deadline.aborted || rateLimited(error)))
@@ -308,7 +317,7 @@ export function makeWatchPoller(
         Array.from({ length: CONCURRENCY }, async () => {
           let firstGroup = true;
           for (const rows of pending) {
-            if (readSignal.aborted || now() < cooldownUntil) return;
+            if (readSignal.aborted || !canDispatch()) return;
             const firstWave = firstGroup;
             firstGroup = false;
             try {
@@ -319,15 +328,22 @@ export function makeWatchPoller(
               const stillWanted = () => {
                 if (
                   signal.aborted ||
-                  now() < cooldownUntil ||
                   !rows.some((row) => stillCurrent(row, now()))
                 )
                   return false;
                 deadline.throwIfAborted();
                 return true;
               };
-              const result = await scan(jira, rows, stillWanted);
+              const result = await scan(
+                jira,
+                rows,
+                () => canDispatch() && stillWanted(),
+              );
               if (!result || !stillWanted()) continue;
+              // Cooldown forbids new reads, not accepting already-proven results.
+              // Local revalidation is in memory. Gateway revalidation needs a
+              // read, but its result can be used if it was already sent.
+              if (jira.authority.mode === "gateway" && !canDispatch()) continue;
               await jira.assertCurrent();
               if (!stillWanted()) continue;
               assertWatchJiraCurrent(jira.isCurrent);
@@ -340,6 +356,7 @@ export function makeWatchPoller(
                 else applyCheck(row, result.comments, now());
               }
             } catch (error) {
+              if (error instanceof JiraWatchCooldown) return;
               rateLimit(error);
               if (signal.aborted) return;
               if (deadline.aborted && !rateLimited(error)) {

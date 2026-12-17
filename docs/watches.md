@@ -187,8 +187,11 @@ The server checks independently of Schedules or open sessions. Healthy Watches
 check every three minutes, with a short dispatch tick. Watches due together on
 the same Jira issue normally share a read when their site, connection mode and
 account match. A tick has up to four concurrent scans and a shared two-minute
-deadline. Errors back off up to an hour. An HTTP 429 also pauses new scans on
-the integration for at least five minutes.
+deadline. Errors back off up to an hour. An HTTP 429 also pauses new polling
+reads for at least five minutes, including scan continuations, the head recheck
+and gateway account revalidation. A complete scan can still take effect if all
+its required reads were already sent and its connection and Watch are still
+current.
 
 Watches use the enabled Jira integration, without falling back between local and
 gateway credentials. Creation resolves the issue to its stable Jira ID and binds

@@ -23,6 +23,7 @@ const dataDir = mkdtempSync(join(tmpdir(), "subagent-registry-drop-"));
 process.env.DATA_DIR = dataDir;
 
 const { closeDb, getDb } = await import("./index.ts");
+const { nextId } = await import("./sequences.ts");
 const DB_PATH = join(dataDir, "app.sqlite3");
 const MIGRATIONS_DIR = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -36,18 +37,14 @@ function migrationFiles(): string[] {
     .sort();
 }
 
-/**
- * A database file migrated up to, but not including, the drop, with the
- * bookkeeping the runner would have written, plus two sessions a thread can
- * reference and sequence rows on both sides of the cleanup.
- */
-function seedBeforeDrop(): void {
+/** A database file with the migration runner's bookkeeping up to this file. */
+function seedBeforeMigration(filename: string): void {
   closeDb();
   for (const suffix of ["", "-wal", "-shm"])
     rmSync(`${DB_PATH}${suffix}`, { force: true });
   const files = migrationFiles();
-  const index = files.indexOf(DROP_MIGRATION);
-  assert.ok(index > 0, "the registry drop migration ships");
+  const index = files.indexOf(filename);
+  assert.ok(index > 0, `${filename} ships`);
 
   const raw = new DatabaseSync(DB_PATH);
   raw.exec("PRAGMA foreign_keys = ON");
@@ -81,7 +78,14 @@ function seedBeforeDrop(): void {
       raw.exec("PRAGMA foreign_keys = ON");
     }
   }
-  raw.exec(`
+  raw.close();
+}
+
+/** Seed two sessions and sequences on both sides of the 0097 cleanup. */
+function seedBeforeDrop(): void {
+  seedBeforeMigration(DROP_MIGRATION);
+  withRaw((raw) =>
+    raw.exec(`
     INSERT INTO session_index (id, scope, purpose, harness, agent_type, title, created_at_ms, updated_at_ms)
     VALUES ('parent', 'user', 'chat', 'pi', 'developer', 'Parent', 1, 1),
            ('child', 'user', 'chat', 'pi', 'developer', 'Child', 1, 1);
@@ -89,8 +93,8 @@ function seedBeforeDrop(): void {
       ON CONFLICT(entity_type) DO UPDATE SET next_id = 9;
     INSERT INTO sequences (entity_type, next_id) VALUES ('task_revision', 41)
       ON CONFLICT(entity_type) DO UPDATE SET next_id = 41;
-  `);
-  raw.close();
+  `),
+  );
 }
 
 /** Run `fn` against the seeded file on a raw connection the runner never sees. */
@@ -202,13 +206,17 @@ test("an empty registry drops both tables and only the subagent revision sequenc
     0,
     "the guard leaves no temp objects behind",
   );
+  const expectedSequences = before.sequences.filter(
+    (row) =>
+      (row as { entity_type: string }).entity_type !== "subagent_revision",
+  );
+  // The runner upgrades through head. 0113 seeds the Watch revision sequence
+  // at zero here because this database has no Watches.
+  expectedSequences.push({ entity_type: "watch_revision", next_id: 0 });
   assert.deepEqual(
     after.sequences,
-    before.sequences.filter(
-      (row) =>
-        (row as { entity_type: string }).entity_type !== "subagent_revision",
-    ),
-    "every other sequence row keeps its value",
+    expectedSequences,
+    "only the 0097 removal and 0113 addition alter the sequence rows",
   );
   const untouchedCounts = (counts: Record<string, number>) =>
     Object.fromEntries(
@@ -240,6 +248,27 @@ test("an empty registry drops both tables and only the subagent revision sequenc
     "the drop is recorded as applied",
   );
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+});
+
+test("0113 keeps existing Watch revisions and allocates strictly past their maximum", () => {
+  seedBeforeMigration("0113_watch_management.sql");
+  withRaw((raw) =>
+    raw.exec(`
+    INSERT INTO session_watches
+      (id, session_id, state, revision, next_check_at_ms, definition_json, progress_json)
+    VALUES ('older', 'session', 'active', 12, 50, '{}', '{}'),
+           ('newer', 'session', 'paused', 73, 50, '{}', '{}');
+  `),
+  );
+  const db = getDb();
+  assert.deepEqual(
+    db
+      .prepare("SELECT revision FROM session_watches ORDER BY revision")
+      .all()
+      .map((row) => row.revision),
+    [12, 73],
+  );
+  assert.equal(nextId("watch_revision"), 74);
 });
 
 test("a thread row refuses the drop and leaves the database untouched", () => {

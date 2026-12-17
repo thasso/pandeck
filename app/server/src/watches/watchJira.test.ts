@@ -162,6 +162,60 @@ it.each(["queue", "busy response"])(
   },
 );
 
+it.each(["queued identity", "busy retry"])(
+  "checks the poller's dispatch guard again for a %s",
+  async (wait) => {
+    setting.config = { jiraHost: host, gateway: true };
+    let respond!: (answer: JiraApiAnswer) => void;
+    const response = new Promise<JiraApiAnswer>((resolve) => {
+      respond = resolve;
+    });
+    const availablePage = {
+      ok: true,
+      body: JSON.stringify({
+        startAt: 0,
+        maxResults: 50,
+        total: 0,
+        comments: [],
+      }),
+    } as const;
+    const call = vi
+      .fn(async () => availablePage as JiraApiAnswer)
+      .mockResolvedValueOnce({ ok: true, body: JSON.stringify({ accountId }) })
+      .mockReturnValueOnce(response);
+    const uninstall = installRemoteJiraPort(
+      { available: () => true, call },
+      { inFlight: 1, busyRetryMs: [0] },
+    );
+    let cooling = false;
+    try {
+      const jira = await connectWatchJira(undefined, () => {
+        if (cooling) throw new Error("poll cooldown");
+      });
+      const first = jira.page("42", 0);
+      const next = wait === "queued identity" ? jira.assertCurrent() : first;
+      expect(call).toHaveBeenCalledTimes(2);
+      cooling = true;
+      respond(
+        wait === "queued identity"
+          ? availablePage
+          : { ok: false, code: "jira_busy" },
+      );
+      if (wait === "queued identity") {
+        await Promise.all([
+          expect(first).resolves.toEqual({ total: 0, comments: [] }),
+          expect(next).rejects.toThrow("poll cooldown"),
+        ]);
+      } else {
+        await expect(next).rejects.toThrow("poll cooldown");
+      }
+      expect(call).toHaveBeenCalledTimes(2);
+    } finally {
+      uninstall();
+    }
+  },
+);
+
 it("doesn't read any upstream resource with Jira disabled", async () => {
   const fetch = vi.fn();
   vi.stubGlobal("fetch", fetch);

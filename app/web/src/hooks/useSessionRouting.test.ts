@@ -20,6 +20,8 @@ import {
   settingsPath,
   stagedSendCreatedSession,
   taskPath,
+  WATCHES_PATH,
+  watchPath,
   worktreePath,
 } from "./useSessionRouting.ts";
 import {
@@ -70,6 +72,25 @@ describe("parseRoute", () => {
       "schedules",
     );
   });
+
+  it("parses the Watches index, direct links and well-formed unknown IDs", () => {
+    const id = "d956536a-a26a-4a1b-8677-ba6806c92b04";
+    expect(parseRoute(WATCHES_PATH)).toEqual({ name: "watches" });
+    expect(parseRoute(`${WATCHES_PATH}/`)).toEqual({ name: "watches" });
+    expect(parseRoute(watchPath(id))).toEqual({ name: "watches", id });
+    expect(parseRoute("/watches/unknown%20watch")).toEqual({
+      name: "watches",
+      id: "unknown watch",
+    });
+  });
+
+  it.each(["/watches/%", "/watches/%E2%82"])(
+    "opens the Watches index instead of looking up a malformed ID at %s",
+    (path) => {
+      const { pathname } = new URL(path, "https://example.invalid");
+      expect(parseRoute(pathname)).toEqual({ name: "watches" });
+    },
+  );
 
   it("parses Initiative routes, whose browse home is the Projects section", () => {
     expect(parseRoute(INITIATIVES_PATH)).toEqual({ name: "initiatives" });
