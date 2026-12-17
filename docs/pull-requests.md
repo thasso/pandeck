@@ -1745,6 +1745,31 @@ answers carry budgets of their own and are skipped — keeping the lowest
 remainder per window, since parallel reads answer out of order. The GitHub
 provider exposes it as `rateLimit()`.
 
+Observers of one exact commit's CI share the check-runs and commit-status pair
+(`githubCheckObservations.ts`). The card poll, PR check waits, `wait` polls of
+`github_get_ref_checks` on a full commit SHA (server token only), and the
+merge-when-ready job's waiting polls pass `observation`, and every other read
+stays the caller's own: one-shots, user refreshes, the merge-when-ready
+preflight and the managed finish core's final readiness read. Reads share only
+for the same repository and lowercase 40-hex commit, made the same way: the same
+token (kept as a hash) and API root, or the same gateway transport object (so
+the same route and tool tag) under the same known login. Stateless configs, an
+unknown gateway login and tool-tagged ref reads never share. Overlapping
+observers join one in-flight read; a caller that aborts leaves at once, and the
+last one out aborts the request, so a later read starts afresh. A token read's
+answer that is complete and still `pending` is also reused for 10 seconds from
+the read's start (at most 32 answers, none over 64 KiB); failures, truncated,
+empty and concluded answers are never kept, and gateway answers never. A
+successful fresh read of the same share target (any provider `ciStatus` or
+`refChecks` without `observation`, such as the preflight or the final readiness
+read, or a `github_get_ref_checks` one-shot of a full commit SHA on the server
+token) drops a kept answer and detaches the in-flight observation: callers
+already waiting on it keep its answer, but later observers start a new read, and
+the detached read keeps nothing when it settles. The 10 seconds bound reuse
+only: an observer whose poll reused a pending answer sees the conclusion on its
+next normal poll, which can be minutes later. Budgets, cadences and ETags are
+unchanged, and each consumer still reads `rateLimit()` itself.
+
 A stateless token config (`stateless: true`, the gateway edge's per-call user
 token) is the exception: no ETag, rate entry or login is read or kept for it,
 its principal is `"stateless"`, it is sent only to `https://api.github.com`, and

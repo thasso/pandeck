@@ -277,7 +277,13 @@ export function createMergeWhenReadyRunner(deps: Dependencies) {
       const watch = startCheckWatch();
       watch.startedAt = now();
       type Provider = ManagedPullRequestTarget["hosted"]["provider"];
-      const poll = async (provider: Provider, timeoutMs: number) => {
+      // Only the job's waiting polls observe: the preflight that can refuse
+      // and the managed finish core's re-read stay fresh reads of their own.
+      const poll = async (
+        provider: Provider,
+        timeoutMs: number,
+        observation = false,
+      ) => {
         const result = await pollCheckWatch(watch, {
           wait: true,
           timeoutMs,
@@ -285,6 +291,7 @@ export function createMergeWhenReadyRunner(deps: Dependencies) {
             const snapshot = await operations.readiness(
               provider,
               frozen.number,
+              { observation },
             );
             const remaining = provider.rateLimit?.()?.remaining;
             return {
@@ -452,7 +459,7 @@ export function createMergeWhenReadyRunner(deps: Dependencies) {
           throwIfAborted(budget.signal);
           if (!sameRow(await operations.resolve(id), frozen))
             return notMerged("worktree_unavailable", "poll");
-          observation = await poll(hosted.provider, budget.timeoutMs);
+          observation = await poll(hosted.provider, budget.timeoutMs, true);
           decision = step({ frozen, ...observation, now: now(), deadline });
           if (decision.kind === "end")
             return notMerged(

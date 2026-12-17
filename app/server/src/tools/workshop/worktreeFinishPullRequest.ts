@@ -51,6 +51,7 @@ import {
 } from "../../pendingApprovals.ts";
 import {
   repositoryCapabilitiesFor,
+  type CheckReadOptions,
   type GitHostingProvider,
 } from "../../gitHosting.ts";
 import {
@@ -158,6 +159,7 @@ export interface WorktreeFinishPullRequestOperations {
   readiness(
     provider: GitHostingProvider,
     number: number,
+    options?: CheckReadOptions,
   ): Promise<PullRequestReadiness>;
   cards(input: {
     repoPath: string;

@@ -57,7 +57,11 @@ export async function executeRefCheckWait<Summary>(
     providerName: "GitHub" | "Forgejo";
     repo: string;
     ref: string;
-    read(signal: AbortSignal | undefined): Promise<Summary>;
+    /** `observation`: a wait's poll, which may share an identical read. */
+    read(
+      signal: AbortSignal | undefined,
+      observation: boolean,
+    ): Promise<Summary>;
     observe(summary: Summary): Omit<CheckObservation<Summary>, "snapshot">;
     payload(
       summary: Summary,
@@ -71,12 +75,12 @@ export async function executeRefCheckWait<Summary>(
     details: payload,
   });
   if (!bounds.wait) {
-    const summary = await options.read(ctx.signal);
+    const summary = await options.read(ctx.signal, false);
     return compactResult(await options.payload(summary, ctx.signal));
   }
   const watch = startCheckWatch();
   const observe = (signal: AbortSignal | undefined) => async () => {
-    const snapshot = await options.read(signal);
+    const snapshot = await options.read(signal, true);
     return { snapshot, ...options.observe(snapshot) };
   };
   const report = async (

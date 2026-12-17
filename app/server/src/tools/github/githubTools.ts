@@ -33,6 +33,7 @@ import {
   type GithubGatewayConfig,
   type GithubTokenConfig,
 } from "../../githubClient.ts";
+import { readGithubCommitChecks } from "../../githubCheckObservations.ts";
 import {
   hostingProviderFor,
   githubRefChecksVerdict,
@@ -439,7 +440,11 @@ export const githubGetRefChecksTool = defineAgentTool<GetRefChecksParams>({
       providerName: "GitHub",
       repo: `${owner}/${repo}`,
       ref,
-      read: async (signal) =>
+      // Only a wait's poll of an exact commit on this server's token shares
+      // reads; a gateway read stays its own, so the tool switch still applies.
+      // A one-shot of an exact commit stays fresh, but its answer supersedes
+      // older observations of that commit.
+      read: async (signal, observation) =>
         gateway
           ? githubRefChecks(
               gateway,
@@ -449,7 +454,15 @@ export const githubGetRefChecksTool = defineAgentTool<GetRefChecksParams>({
               await gatewayRefOid(gateway, owner, repo, ref, signal),
               signal,
             )
-          : githubRefChecks(getGithubToolConfig(), owner, repo, ref, signal),
+          : COMMIT_OID.test(ref)
+            ? readGithubCommitChecks(
+                getGithubToolConfig(),
+                owner,
+                repo,
+                ref.toLowerCase(),
+                { signal, observation },
+              )
+            : githubRefChecks(getGithubToolConfig(), owner, repo, ref, signal),
       observe: (summary) => {
         const current = config();
         const remaining = githubRateLimit(current)?.remaining;

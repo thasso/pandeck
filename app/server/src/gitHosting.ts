@@ -38,12 +38,12 @@ import {
   githubGraphql,
   githubPrincipal,
   githubRateLimit,
-  githubRefChecks,
   githubRequest,
   type GithubApiConfig,
   type GithubRefChecksSummary,
   type GithubResponse,
 } from "./githubClient.ts";
+import { readGithubCommitChecks } from "./githubCheckObservations.ts";
 import {
   applyMarkReady,
   applyReviewThreadResolution,
@@ -514,9 +514,15 @@ export interface GitHostingProvider {
    */
   repositoryCapabilities(): Promise<PullRequestRepositoryCapabilities>;
   /** Raw: callers pass it through {@link ciBesideReviewGates} with the review. */
-  ciStatus(ref: string): Promise<ProviderCiStatus | null>;
+  ciStatus(
+    ref: string,
+    options?: CheckReadOptions,
+  ): Promise<ProviderCiStatus | null>;
   /** Per-check machine evidence for an exact ref, used by Workflow Runs. */
-  refChecks(ref: string): Promise<GitHostingRefChecks>;
+  refChecks(
+    ref: string,
+    options?: CheckReadOptions,
+  ): Promise<GitHostingRefChecks>;
   /**
    * What is written ON one pull request — description, comments, submitted
    * reviews, inline review threads — plus its current head, for the detail
@@ -564,6 +570,18 @@ export interface GitHostingProvider {
    * or already reset; a provider without a metered budget leaves it out.
    */
   rateLimit?(): { remaining: number; resetAt: number } | null;
+}
+
+/** How a CI read ({@link GitHostingProvider.ciStatus}, `refChecks`) may be answered. */
+export interface CheckReadOptions {
+  /**
+   * The read only OBSERVES — a card poll, a check or ref wait, a
+   * merge-when-ready poll — and decides nothing by itself, so GitHub may
+   * answer it from an identical in-flight read of the same exact commit or a
+   * briefly kept pending one (`githubCheckObservations.ts`). Absent: the
+   * caller's own fresh read, as every one-shot and final check needs.
+   */
+  observation?: boolean;
 }
 
 /** {@link GitHostingProvider.pullRequestConversation}'s answer. */
@@ -2742,14 +2760,14 @@ function githubProvider(
           : {}),
       };
     },
-    async ciStatus(refOid) {
+    async ciStatus(refOid, options) {
       // GitHub reads a SHA's case alike; the gateway forwards only lowercase.
-      const summary = await githubRefChecks(
+      const summary = await readGithubCommitChecks(
         config,
         ref.owner,
         ref.repo,
         refOid.toLowerCase(),
-        signal(),
+        { signal: signal(), observation: options?.observation === true },
       );
       if (!summary) return null;
       return ciFromRows(
@@ -2780,13 +2798,13 @@ function githubProvider(
         options?.threadsOnly,
       );
     },
-    async refChecks(refOid) {
-      const summary = await githubRefChecks(
+    async refChecks(refOid, options) {
+      const summary = await readGithubCommitChecks(
         config,
         ref.owner,
         ref.repo,
         refOid.toLowerCase(),
-        signal(),
+        { signal: signal(), observation: options?.observation === true },
       );
       return githubRefChecksVerdict(summary, config, ref);
     },
