@@ -22,6 +22,8 @@ import {
 } from "../lib/credentialProfiles.ts";
 import { dataOf } from "../lib/loadState.ts";
 import { useFetchState } from "../hooks/useFetchState.ts";
+import { settingOverrideUnit } from "@assistant/shared/settingsRegistry";
+import { SettingSourceAdornment } from "./SettingSourceAdornment.tsx";
 
 /**
  * One {@link AgentModelFields} change. It carries the slot's WHOLE account pin:
@@ -94,6 +96,7 @@ export function AgentModelFields({
   thinkingSelection = "clamp",
   accountFallback = true,
   allowAutomatic = accountFallback,
+  settingSlot,
 }: {
   models: SlotModelOption[];
   provider: string;
@@ -126,6 +129,11 @@ export function AgentModelFields({
   accountFallback?: boolean;
   /** Offer and display Automatic even when exact pins must never fall back. */
   allowAutomatic?: boolean;
+  /**
+   * The registry slot this picker edits (`sessionNaming`, `memory.processor`):
+   * its four leaves are one unit with one gateway source adornment.
+   */
+  settingSlot?: string;
 }) {
   // Automatic remains selectable even without a matching offer. Clearing a
   // saved pin must not depend on today's model catalog or accounts.
@@ -288,6 +296,12 @@ export function AgentModelFields({
       ) : automaticHint ? (
         <FieldDescription>{automaticHint.text}</FieldDescription>
       ) : null}
+      {settingSlot !== undefined && (
+        <SettingSourceAdornment
+          paths={settingOverrideUnit(`${settingSlot}.provider`)}
+          models={models}
+        />
+      )}
     </div>
   );
 }

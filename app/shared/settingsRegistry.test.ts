@@ -5,6 +5,7 @@ import {
   SETTINGS_SECTION_IDS,
   settingBounds,
   settingDescriptor,
+  settingOverrideUnit,
   settingValueError,
   writeAppSettingAt,
 } from "./settingsRegistry.ts";
@@ -153,5 +154,53 @@ describe("settings registry", () => {
     });
     // The current settings are never modified.
     expect(current.worktrees.root).toBe("/w");
+  });
+});
+
+describe("settingOverrideUnit (Task-1652 PR3)", () => {
+  const slot = (prefix: string) =>
+    ["provider", "modelId", "thinkingLevel", "credentialProfileId"].map(
+      (leaf) => `${prefix}.${leaf}`,
+    );
+
+  it("widens any model slot leaf to the slot's four leaves", () => {
+    for (const path of slot("permanentAssistant"))
+      expect(settingOverrideUnit(path)).toEqual(slot("permanentAssistant"));
+    expect(settingOverrideUnit("memory.processor.thinkingLevel")).toEqual(
+      slot("memory.processor"),
+    );
+  });
+
+  it("keeps any other path alone, a lone leaf named like a slot's included", () => {
+    expect(settingOverrideUnit("permanentAssistant.name")).toEqual([
+      "permanentAssistant.name",
+    ]);
+    expect(settingOverrideUnit("speechToText.modelId")).toEqual([
+      "speechToText.modelId",
+    ]);
+    expect(settingOverrideUnit("profile")).toEqual(["profile"]);
+  });
+
+  it("pairs the model list's hidden models with their order", () => {
+    const list = ["models.hidden", "models.order"];
+    expect(settingOverrideUnit("models.hidden")).toEqual(list);
+    expect(settingOverrideUnit("models.order")).toEqual(list);
+  });
+
+  it("keeps the model windows out of the model list's unit", () => {
+    expect(settingOverrideUnit("models.compactionWindows")).toEqual([
+      "models.compactionWindows",
+    ]);
+  });
+
+  it("every shared slot leaf's unit is four shared paths", () => {
+    for (const { path, scope } of SETTINGS_REGISTRY) {
+      if (scope !== "shared") continue;
+      const unit = settingOverrideUnit(path);
+      expect(unit).toContain(path);
+      for (const member of unit)
+        expect(settingDescriptor(member)?.scope).toBe("shared");
+      expect([1, 2, 4]).toContain(unit.length);
+    }
   });
 });

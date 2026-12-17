@@ -2,6 +2,7 @@ import {
   Children,
   cloneElement,
   isValidElement,
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -168,6 +169,19 @@ import { PortForwardingSettingsSection } from "./PortForwardingSettingsSection.t
 import { SkillsSettingsSection } from "./SkillsSettingsSection.tsx";
 import { AgentsSettingsSection } from "./AgentsSettingsSection.tsx";
 import { AboutSettingsSection } from "./AboutSettingsSection.tsx";
+import {
+  GatewayOfflineNote,
+  SettingSourceAdornment,
+  SettingSourceContext,
+  settingSourceContextValue,
+} from "./SettingSourceAdornment.tsx";
+import {
+  MERGE_STRATEGY_LABELS,
+  NO_SETTING_SOURCES,
+  type GatewayReplaceOutcome,
+  type SettingOverrideAction,
+  type SettingSourceProjection,
+} from "../lib/settingSources.ts";
 import { PushNotificationsSection } from "./PushNotificationsSection.tsx";
 import { AccountLoginDialog } from "./AccountLoginDialog.tsx";
 import {
@@ -292,7 +306,30 @@ interface Props {
   gatewayChecks?: GatewayStatusSlices;
   /** The socket is up; a section re-checks after a check lost with it. */
   connected?: boolean;
+  /**
+   * Gateway client mode (Task-1652): where each value comes from. Absent or
+   * empty on a box without a gateway, which then shows none of it.
+   */
+  settingSources?: SettingSourceProjection;
+  /** Each override unit's last request, by `settingOverrideKey`. */
+  settingOverrideActions?: Readonly<Record<string, SettingOverrideAction>>;
+  onSetSettingOverride?: (paths: string[]) => void;
+  onClearSettingOverride?: (paths: string[]) => void;
+  onReplaceGatewaySettings?: (
+    onOutcome: (outcome: GatewayReplaceOutcome) => void,
+  ) => void;
+  /**
+   * The controls on this page that draw their own refusal, for the announcer
+   * (`lib/messageArrival.ts`). Called with the whole current list.
+   */
+  onClaimControls?: (controls: readonly string[]) => void;
 }
+
+const NO_OVERRIDE_ACTIONS: Readonly<Record<string, SettingOverrideAction>> = {};
+const IGNORE_PATHS = (_paths: string[]) => {};
+const IGNORE_REPLACE = (
+  _onOutcome: (outcome: GatewayReplaceOutcome) => void,
+) => {};
 
 type SectionId = SettingsSection;
 
@@ -352,8 +389,46 @@ export function SettingsPage({
   forgejoStatus,
   gatewayChecks = IDLE_GATEWAY_CHECKS,
   connected = true,
+  settingSources = NO_SETTING_SOURCES,
+  settingOverrideActions = NO_OVERRIDE_ACTIONS,
+  onSetSettingOverride = IGNORE_PATHS,
+  onClearSettingOverride = IGNORE_PATHS,
+  onReplaceGatewaySettings = IGNORE_REPLACE,
+  onClaimControls,
 }: Props) {
   const currentSection = SETTINGS_SECTIONS.find((s) => s.id === section);
+  // Claims are counted: two mounts of one control (a remount overlapping its
+  // predecessor) must not withdraw the claim the survivor still needs.
+  const claims = useRef(new Map<string, number>());
+  const claimReporter = useRef(onClaimControls);
+  claimReporter.current = onClaimControls;
+  const claim = useCallback((control: string) => {
+    const counts = claims.current;
+    counts.set(control, (counts.get(control) ?? 0) + 1);
+    claimReporter.current?.([...counts.keys()]);
+    return () => {
+      const left = (counts.get(control) ?? 1) - 1;
+      if (left > 0) counts.set(control, left);
+      else counts.delete(control);
+      claimReporter.current?.([...counts.keys()]);
+    };
+  }, []);
+  const sourceContext = useMemo(
+    () =>
+      settingSourceContextValue(settingSources, {
+        actions: settingOverrideActions,
+        onOverride: onSetSettingOverride,
+        onUseGateway: onClearSettingOverride,
+        claim,
+      }),
+    [
+      settingSources,
+      settingOverrideActions,
+      onSetSettingOverride,
+      onClearSettingOverride,
+      claim,
+    ],
+  );
   // Configurable agents and approved peer runtimes choose Automatic or an
   // account/model combination; the plain global list stays for the
   // account-independent Models section (visibility/order).
@@ -364,288 +439,300 @@ export function SettingsPage({
   return (
     <AccountUsageContext.Provider value={usageIndicators ?? null}>
       <CredentialProfilesContext.Provider value={credentialProfiles}>
-        <div className="flex h-full w-full flex-col bg-background text-foreground">
-          <PageHeader
-            back={back}
-            icon={<Settings size={16} />}
-            iconTone="accent"
-            title={currentSection?.label ?? "Settings"}
-          />
+        <SettingSourceContext.Provider value={sourceContext}>
+          <div className="flex h-full w-full flex-col bg-background text-foreground">
+            <PageHeader
+              back={back}
+              icon={<Settings size={16} />}
+              iconTone="accent"
+              title={currentSection?.label ?? "Settings"}
+            />
 
-          <div className="min-h-0 flex-1 overflow-y-auto">
-            {section === "about" && (
-              <AboutSettingsSection serverBuild={serverBuild} />
-            )}
-            {section === "profile" && (
-              <ProfileSection settings={settings} onUpdate={onUpdate} />
-            )}
-            {section === "appearance" && (
-              <AppearanceSection
-                prefs={prefs}
-                onUpdate={onUpdatePrefs}
-                settings={settings}
-                onUpdateSettings={onUpdate}
-              />
-            )}
-            {section === "models" && (
-              <>
-                <ModelsSection
-                  models={models}
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {currentSection && (
+                <GatewayOfflineNote projection={settingSources} />
+              )}
+              {section === "about" && (
+                <AboutSettingsSection
+                  serverBuild={serverBuild}
+                  sharedSettings={settingSources.sharedSettings}
+                  onReplace={onReplaceGatewaySettings}
+                  claim={claim}
+                />
+              )}
+              {section === "profile" && (
+                <ProfileSection settings={settings} onUpdate={onUpdate} />
+              )}
+              {section === "appearance" && (
+                <AppearanceSection
+                  prefs={prefs}
+                  onUpdate={onUpdatePrefs}
+                  settings={settings}
+                  onUpdateSettings={onUpdate}
+                />
+              )}
+              {section === "models" && (
+                <>
+                  <ModelsSection
+                    models={models}
+                    settings={settings}
+                    onUpdate={onUpdate}
+                    onRefresh={onRefreshModels}
+                    refreshing={modelsRefreshing}
+                  />
+                  <AccountRoutingCard settings={settings} onUpdate={onUpdate} />
+                </>
+              )}
+              {section === "personal-assistant" && (
+                <PermanentAssistantSection
+                  models={agentModels}
                   settings={settings}
                   onUpdate={onUpdate}
-                  onRefresh={onRefreshModels}
-                  refreshing={modelsRefreshing}
                 />
-                <AccountRoutingCard settings={settings} onUpdate={onUpdate} />
-              </>
-            )}
-            {section === "personal-assistant" && (
-              <PermanentAssistantSection
-                models={agentModels}
-                settings={settings}
-                onUpdate={onUpdate}
-              />
-            )}
-            {section === "memory" && (
-              <MemorySection
-                models={agentModels}
-                settings={settings}
-                memory={memory}
-                onUpdate={onUpdate}
-              />
-            )}
-            {section === "naming" && (
-              <SessionNamingSection
-                models={agentModels}
-                settings={settings}
-                onUpdate={onUpdate}
-              />
-            )}
-            {section === "commit" && (
-              <CommitAgentSection
-                models={agentModels}
-                settings={settings}
-                onUpdate={onUpdate}
-              />
-            )}
-            {section === "session-status" && (
-              <SessionStatusSection
-                models={agentModels}
-                settings={settings}
-                onUpdate={onUpdate}
-              />
-            )}
-            {section === "pull-request" && (
-              <PrAgentSection
-                models={agentModels}
-                settings={settings}
-                onUpdate={onUpdate}
-              />
-            )}
-            {section === "worktrees" && (
-              <WorktreesSection
-                models={agentModels}
-                settings={settings}
-                onUpdate={onUpdate}
-              />
-            )}
-            {section === "skills" && (
-              <SkillsSettingsSection
-                library={skills}
-                settings={settings}
-                onToggleSkill={onToggleSkill}
-              />
-            )}
-            {section === "agents" && (
-              <AgentsSettingsSection
-                library={agents}
-                initialSelected={new URLSearchParams(
-                  window.location.search,
-                ).get("entry")}
-              />
-            )}
-            {section === "peer-runtimes" && (
-              <PeerRuntimesSettingsSection
-                models={agentModels}
-                settings={settings}
-                onUpdate={onUpdate}
-              />
-            )}
-            {section === "background-processes" && (
-              <BackgroundProcessesSettingsSection
-                settings={settings}
-                onUpdate={onUpdate}
-              />
-            )}
-            {section === "port-forwarding" && <PortForwardingSettingsSection />}
-            {section === "refinement" && (
-              <PromptRefinementSection
-                models={agentModels}
-                settings={settings}
-                onUpdate={onUpdate}
-              />
-            )}
-            {section === "voice" && (
-              <VoiceSection
-                settings={settings}
-                status={speechToText}
-                onUpdate={onUpdate}
-              />
-            )}
-            {section === "notifications" && <PushNotificationsSection />}
-            {section === "task-intake" && (
-              <TaskIntakeAgentSection
-                models={agentModels}
-                projects={projects}
-                settings={settings}
-                onUpdate={onUpdate}
-              />
-            )}
-            {section === "browserTools" && (
-              <BrowserToolsSettingsSection
-                settings={settings}
-                onUpdate={onUpdate}
-              />
-            )}
-            {section === "jira" && (
-              <JiraCard
-                settings={settings}
-                status={jiraStatus}
-                onSaveAndTest={onSaveAndTestJira}
-                onTest={onTestJira}
-              />
-            )}
-            {section === "confluence" && (
-              <ConfluenceCard
-                settings={settings}
-                status={confluenceStatus}
-                onSaveAndTest={onSaveAndTestConfluence}
-                onTest={onTestConfluence}
-              />
-            )}
-            {section === "tempo" && (
-              <TempoCard
-                settings={settings}
-                status={tempoStatus}
-                onUpdate={onUpdateTempo}
-                onSaveAndTest={onSaveAndTestTempo}
-                onTest={onTestTempo}
-              />
-            )}
-            {section === "google" && (
-              <GoogleWorkspaceSection
-                settings={settings}
-                status={googleStatus}
-                onUpdateGoogle={onUpdateGoogle}
-                onSaveAndTestGoogle={onSaveAndTestGoogle}
-                onTestGoogle={onTestGoogle}
-                gatewayCheck={gatewayChecks.google}
-                socketConnected={connected}
-              />
-            )}
-            {section === "knowledge-base" && (
-              <KnowledgeBaseSection settings={settings} onUpdate={onUpdate} />
-            )}
-            {section === "pdf-conversion" && (
-              <PdfConversionSection
-                models={agentModels}
-                settings={settings}
-                onUpdate={onUpdate}
-              />
-            )}
-            {section === "slack" && (
-              <SlackSection
-                settings={settings}
-                status={slackStatus}
-                onSaveAndTestSlack={onSaveAndTestSlack}
-                onTestSlack={onTestSlack}
-                gatewayCheck={gatewayChecks.slack}
-                socketConnected={connected}
-              />
-            )}
-            {section === "web-search" && (
-              <BraveSection
-                settings={settings}
-                status={braveStatus}
-                onSaveAndTestBrave={onSaveAndTestBrave}
-                onTestBrave={onTestBrave}
-                gatewayCheck={gatewayChecks.brave}
-                socketConnected={connected}
-              />
-            )}
-            {section === "context7" && (
-              <Context7Section
-                settings={settings}
-                status={context7Status}
-                onSaveAndTestContext7={onSaveAndTestContext7}
-                onTestContext7={onTestContext7}
-                gatewayCheck={gatewayChecks.context7}
-                socketConnected={connected}
-              />
-            )}
-            {section === "github" && (
-              <GithubSection
-                settings={settings}
-                status={githubStatus}
-                onSaveAndTestGithub={onSaveAndTestGithub}
-                onTestGithub={onTestGithub}
-                gatewayCheck={gatewayChecks.github}
-                socketConnected={connected}
-              />
-            )}
-            {section === "forgejo" && (
-              <ForgejoSection
-                settings={settings}
-                status={forgejoStatus}
-                onSaveAndTestForgejo={onSaveAndTestForgejo}
-                onTestForgejo={onTestForgejo}
-                gatewayCheck={gatewayChecks.forgejo}
-                socketConnected={connected}
-              />
-            )}
-            {section === "claude-sdk" && (
-              <>
-                <ClaudeSdkSection settings={settings} onUpdate={onUpdate} />
-                <CredentialProfilesSection
-                  provider="claude"
-                  onOpenSection={onOpenSection}
+              )}
+              {section === "memory" && (
+                <MemorySection
+                  models={agentModels}
+                  settings={settings}
+                  memory={memory}
+                  onUpdate={onUpdate}
                 />
-              </>
-            )}
-            {section === "openai" && (
-              <>
-                <OpenAiSection />
-                <CredentialProfilesSection
-                  provider="openai-codex"
-                  onOpenSection={onOpenSection}
+              )}
+              {section === "naming" && (
+                <SessionNamingSection
+                  models={agentModels}
+                  settings={settings}
+                  onUpdate={onUpdate}
                 />
-              </>
-            )}
-            {section === "openai-compatible" && (
-              <>
-                <OpenAiCompatibleSection />
-                <CredentialProfilesSection
-                  provider="openai-compatible"
-                  onOpenSection={onOpenSection}
+              )}
+              {section === "commit" && (
+                <CommitAgentSection
+                  models={agentModels}
+                  settings={settings}
+                  onUpdate={onUpdate}
                 />
-              </>
-            )}
-            {/* What the section's own UI does not show, from the registry. */}
-            {currentSection && (
-              <RegistrySettingFields
-                section={currentSection.id}
-                settings={settings}
-                onUpdate={onUpdate}
-              />
-            )}
-            {/* Index route: the section list is the browser, not this page. */}
-            {!currentSection && (
-              <EmptyBox>
-                Pick a settings section in the Settings browser.
-              </EmptyBox>
-            )}
+              )}
+              {section === "session-status" && (
+                <SessionStatusSection
+                  models={agentModels}
+                  settings={settings}
+                  onUpdate={onUpdate}
+                />
+              )}
+              {section === "pull-request" && (
+                <PrAgentSection
+                  models={agentModels}
+                  settings={settings}
+                  onUpdate={onUpdate}
+                />
+              )}
+              {section === "worktrees" && (
+                <WorktreesSection
+                  models={agentModels}
+                  settings={settings}
+                  onUpdate={onUpdate}
+                />
+              )}
+              {section === "skills" && (
+                <SkillsSettingsSection
+                  library={skills}
+                  settings={settings}
+                  onToggleSkill={onToggleSkill}
+                />
+              )}
+              {section === "agents" && (
+                <AgentsSettingsSection
+                  library={agents}
+                  initialSelected={new URLSearchParams(
+                    window.location.search,
+                  ).get("entry")}
+                />
+              )}
+              {section === "peer-runtimes" && (
+                <PeerRuntimesSettingsSection
+                  models={agentModels}
+                  settings={settings}
+                  onUpdate={onUpdate}
+                />
+              )}
+              {section === "background-processes" && (
+                <BackgroundProcessesSettingsSection
+                  settings={settings}
+                  onUpdate={onUpdate}
+                />
+              )}
+              {section === "port-forwarding" && (
+                <PortForwardingSettingsSection />
+              )}
+              {section === "refinement" && (
+                <PromptRefinementSection
+                  models={agentModels}
+                  settings={settings}
+                  onUpdate={onUpdate}
+                />
+              )}
+              {section === "voice" && (
+                <VoiceSection
+                  settings={settings}
+                  status={speechToText}
+                  onUpdate={onUpdate}
+                />
+              )}
+              {section === "notifications" && <PushNotificationsSection />}
+              {section === "task-intake" && (
+                <TaskIntakeAgentSection
+                  models={agentModels}
+                  projects={projects}
+                  settings={settings}
+                  onUpdate={onUpdate}
+                />
+              )}
+              {section === "browserTools" && (
+                <BrowserToolsSettingsSection
+                  settings={settings}
+                  onUpdate={onUpdate}
+                />
+              )}
+              {section === "jira" && (
+                <JiraCard
+                  settings={settings}
+                  status={jiraStatus}
+                  onSaveAndTest={onSaveAndTestJira}
+                  onTest={onTestJira}
+                />
+              )}
+              {section === "confluence" && (
+                <ConfluenceCard
+                  settings={settings}
+                  status={confluenceStatus}
+                  onSaveAndTest={onSaveAndTestConfluence}
+                  onTest={onTestConfluence}
+                />
+              )}
+              {section === "tempo" && (
+                <TempoCard
+                  settings={settings}
+                  status={tempoStatus}
+                  onUpdate={onUpdateTempo}
+                  onSaveAndTest={onSaveAndTestTempo}
+                  onTest={onTestTempo}
+                />
+              )}
+              {section === "google" && (
+                <GoogleWorkspaceSection
+                  settings={settings}
+                  status={googleStatus}
+                  onUpdateGoogle={onUpdateGoogle}
+                  onSaveAndTestGoogle={onSaveAndTestGoogle}
+                  onTestGoogle={onTestGoogle}
+                  gatewayCheck={gatewayChecks.google}
+                  socketConnected={connected}
+                />
+              )}
+              {section === "knowledge-base" && (
+                <KnowledgeBaseSection settings={settings} onUpdate={onUpdate} />
+              )}
+              {section === "pdf-conversion" && (
+                <PdfConversionSection
+                  models={agentModels}
+                  settings={settings}
+                  onUpdate={onUpdate}
+                />
+              )}
+              {section === "slack" && (
+                <SlackSection
+                  settings={settings}
+                  status={slackStatus}
+                  onSaveAndTestSlack={onSaveAndTestSlack}
+                  onTestSlack={onTestSlack}
+                  gatewayCheck={gatewayChecks.slack}
+                  socketConnected={connected}
+                />
+              )}
+              {section === "web-search" && (
+                <BraveSection
+                  settings={settings}
+                  status={braveStatus}
+                  onSaveAndTestBrave={onSaveAndTestBrave}
+                  onTestBrave={onTestBrave}
+                  gatewayCheck={gatewayChecks.brave}
+                  socketConnected={connected}
+                />
+              )}
+              {section === "context7" && (
+                <Context7Section
+                  settings={settings}
+                  status={context7Status}
+                  onSaveAndTestContext7={onSaveAndTestContext7}
+                  onTestContext7={onTestContext7}
+                  gatewayCheck={gatewayChecks.context7}
+                  socketConnected={connected}
+                />
+              )}
+              {section === "github" && (
+                <GithubSection
+                  settings={settings}
+                  status={githubStatus}
+                  onSaveAndTestGithub={onSaveAndTestGithub}
+                  onTestGithub={onTestGithub}
+                  gatewayCheck={gatewayChecks.github}
+                  socketConnected={connected}
+                />
+              )}
+              {section === "forgejo" && (
+                <ForgejoSection
+                  settings={settings}
+                  status={forgejoStatus}
+                  onSaveAndTestForgejo={onSaveAndTestForgejo}
+                  onTestForgejo={onTestForgejo}
+                  gatewayCheck={gatewayChecks.forgejo}
+                  socketConnected={connected}
+                />
+              )}
+              {section === "claude-sdk" && (
+                <>
+                  <ClaudeSdkSection settings={settings} onUpdate={onUpdate} />
+                  <CredentialProfilesSection
+                    provider="claude"
+                    onOpenSection={onOpenSection}
+                  />
+                </>
+              )}
+              {section === "openai" && (
+                <>
+                  <OpenAiSection />
+                  <CredentialProfilesSection
+                    provider="openai-codex"
+                    onOpenSection={onOpenSection}
+                  />
+                </>
+              )}
+              {section === "openai-compatible" && (
+                <>
+                  <OpenAiCompatibleSection />
+                  <CredentialProfilesSection
+                    provider="openai-compatible"
+                    onOpenSection={onOpenSection}
+                  />
+                </>
+              )}
+              {/* What the section's own UI does not show, from the registry. */}
+              {currentSection && (
+                <RegistrySettingFields
+                  section={currentSection.id}
+                  settings={settings}
+                  onUpdate={onUpdate}
+                />
+              )}
+              {/* Index route: the section list is the browser, not this page. */}
+              {!currentSection && (
+                <EmptyBox>
+                  Pick a settings section in the Settings browser.
+                </EmptyBox>
+              )}
+            </div>
           </div>
-        </div>
+        </SettingSourceContext.Provider>
       </CredentialProfilesContext.Provider>
     </AccountUsageContext.Provider>
   );
@@ -669,6 +756,7 @@ function ClaudeSdkSection({ settings, onUpdate }: SectionProps) {
 
       <SettingsCard className="mt-6">
         <PreferenceToggle
+          settingPath="claudeSdk.enabled"
           label="Enable Claude SDK sessions"
           checked={sdk.enabled}
           onChange={(enabled) => onUpdate({ claudeSdk: { ...sdk, enabled } })}
@@ -1123,7 +1211,7 @@ function AccountRoutingCard({ settings, onUpdate }: SectionProps) {
   ) => {
     const { min, max } = settingBounds(`accountRouting.${key}`);
     return (
-      <Field label={label}>
+      <Field label={label} settingPath={`accountRouting.${key}`}>
         <Input
           type="number"
           min={min}
@@ -1501,7 +1589,7 @@ function ProfileSection({ settings, onUpdate }: SectionProps) {
       </p>
 
       <SettingsCard className="mt-6">
-        <Field label="Name">
+        <Field label="Name" settingPath="profile.displayName">
           <Input
             value={displayName}
             onChange={(e) => setDisplayName(e.target.value)}
@@ -1516,7 +1604,7 @@ function ProfileSection({ settings, onUpdate }: SectionProps) {
             &ldquo;the user&rdquo; and comments read &ldquo;You&rdquo;.
           </p>
         </Field>
-        <Field label="Timezone">
+        <Field label="Timezone" settingPath="profile.timeZone">
           <Input
             value={timeZone}
             onChange={(e) => setTimeZone(e.target.value)}
@@ -1712,6 +1800,7 @@ function AppearanceSection({
             prompts or the stored conversation.
           </p>
           <PreferenceToggle
+            settingPath="appearance.separatorBeforeFinalResponse"
             checked={appearance.separatorBeforeFinalResponse}
             onChange={(checked) =>
               saveAppearance({ separatorBeforeFinalResponse: checked })
@@ -1720,6 +1809,7 @@ function AppearanceSection({
             description="Draw a rule where the tool loop ends and the final answer begins (only on turns that used tools)."
           />
           <PreferenceToggle
+            settingPath="appearance.separatorAtTurnEnd"
             checked={appearance.separatorAtTurnEnd}
             onChange={(checked) =>
               saveAppearance({ separatorAtTurnEnd: checked })
@@ -1728,6 +1818,7 @@ function AppearanceSection({
             description="Draw a rule after each completed turn, marking the boundary between turns."
           />
           <PreferenceToggle
+            settingPath="appearance.turnStatsRow"
             checked={appearance.turnStatsRow}
             onChange={(checked) => saveAppearance({ turnStatsRow: checked })}
             label="Turn & session stats row"
@@ -1739,6 +1830,7 @@ function AppearanceSection({
             }
           >
             <PreferenceToggle
+              settingPath="appearance.turnStatsPerRequest"
               checked={
                 appearance.turnStatsPerRequest && appearance.turnStatsRow
               }
@@ -1843,6 +1935,7 @@ function PreferenceToggle({
   description,
   ariaLabel,
   disabled,
+  settingPath,
 }: {
   checked: boolean;
   onChange: (checked: boolean) => void;
@@ -1850,6 +1943,8 @@ function PreferenceToggle({
   description?: string;
   ariaLabel?: string;
   disabled?: boolean;
+  /** The registry path this switch edits, for its gateway source. */
+  settingPath?: string;
 }) {
   const id = useId();
   return (
@@ -1861,6 +1956,7 @@ function PreferenceToggle({
           <FieldLabel htmlFor={id}>{label}</FieldLabel>
         )}
         {description && <FieldDescription>{description}</FieldDescription>}
+        {settingPath && <SettingSourceAdornment paths={[settingPath]} />}
       </FieldContent>
       <Switch
         id={id}
@@ -1896,7 +1992,7 @@ function PermanentAssistantSection({
         app and private Slack messages. Messages are processed in arrival order.
       </p>
       <SettingsCard className="mt-6">
-        <Field label="Name">
+        <Field label="Name" settingPath="permanentAssistant.name">
           <Input
             value={profile.name}
             onChange={(event) => save({ name: event.target.value })}
@@ -1904,6 +2000,7 @@ function PermanentAssistantSection({
           />
         </Field>
         <AgentModelFields
+          settingSlot="permanentAssistant"
           models={models}
           provider={profile.provider}
           modelId={profile.modelId}
@@ -1916,7 +2013,10 @@ function PermanentAssistantSection({
             })
           }
         />
-        <Field label="Working directory">
+        <Field
+          label="Working directory"
+          settingPath="permanentAssistant.workingDirectory"
+        >
           <Input
             aria-label="Personal Assistant working directory"
             value={workingDirectory}
@@ -1933,7 +2033,10 @@ function PermanentAssistantSection({
             Settings, not through agent settings tools.
           </FieldDescription>
         </Field>
-        <Field label="Additional instructions">
+        <Field
+          label="Additional instructions"
+          settingPath="permanentAssistant.additionalInstructions"
+        >
           <Textarea
             value={profile.additionalInstructions}
             onChange={(event) =>
@@ -1985,12 +2088,14 @@ function SessionNamingSection({
 
       <SettingsCard className="mt-6">
         <PreferenceToggle
+          settingPath="sessionNaming.enabled"
           label="Automatically name sessions after the first prompt"
           checked={naming.enabled}
           onChange={(enabled) => save({ enabled })}
         />
 
         <AgentModelFields
+          settingSlot="sessionNaming"
           models={models}
           provider={naming.provider}
           modelId={naming.modelId}
@@ -2029,6 +2134,7 @@ function CommitAgentSection({ models, settings, onUpdate }: AgentSectionProps) {
 
       <SettingsCard className="mt-6">
         <AgentModelFields
+          settingSlot="commitAgent"
           models={models}
           provider={commitAgent.provider}
           modelId={commitAgent.modelId}
@@ -2072,6 +2178,7 @@ function PrAgentSection({ models, settings, onUpdate }: AgentSectionProps) {
 
       <SettingsCard className="mt-6">
         <AgentModelFields
+          settingSlot="prAgent"
           models={models}
           provider={prAgent.provider}
           modelId={prAgent.modelId}
@@ -2111,6 +2218,7 @@ function SessionStatusSection({
 
       <SettingsCard className="mt-6">
         <AgentModelFields
+          settingSlot="sessionStatus"
           models={models}
           provider={sessionStatus.provider}
           modelId={sessionStatus.modelId}
@@ -2157,7 +2265,7 @@ function WorktreesSection({ models, settings, onUpdate }: AgentSectionProps) {
       </p>
 
       <SettingsCard className="mt-6">
-        <Field label="Projects root folder">
+        <Field label="Projects root folder" settingPath="projectsRoot">
           <Input
             value={projectsRoot}
             onChange={(event) => setProjectsRoot(event.target.value)}
@@ -2179,7 +2287,7 @@ function WorktreesSection({ models, settings, onUpdate }: AgentSectionProps) {
           </p>
         </Field>
 
-        <Field label="Worktree root folder">
+        <Field label="Worktree root folder" settingPath="worktrees.root">
           <Input
             value={root}
             onChange={(event) => setRoot(event.target.value)}
@@ -2194,7 +2302,10 @@ function WorktreesSection({ models, settings, onUpdate }: AgentSectionProps) {
           </p>
         </Field>
 
-        <Field label="Check remotes every N minutes (0 = never)">
+        <Field
+          label="Check remotes every N minutes (0 = never)"
+          settingPath="worktrees.remoteFetchMinutes"
+        >
           <Input
             type="number"
             min={settingBounds("worktrees.remoteFetchMinutes").min}
@@ -2221,7 +2332,10 @@ function WorktreesSection({ models, settings, onUpdate }: AgentSectionProps) {
           </p>
         </Field>
 
-        <Field label="Default merge strategy">
+        <Field
+          label="Default merge strategy"
+          settingPath="worktrees.defaultMergeStrategy"
+        >
           <NativeSelect
             value={worktrees.defaultMergeStrategy}
             onChange={(event) =>
@@ -2232,15 +2346,11 @@ function WorktreesSection({ models, settings, onUpdate }: AgentSectionProps) {
             }
             className="w-full"
           >
-            <option value="squash">
-              Squash — one commit on the base branch
-            </option>
-            <option value="merge">
-              Merge commit — keep individual commits
-            </option>
-            <option value="rebase">
-              Rebase + fast-forward — linear history
-            </option>
+            {Object.entries(MERGE_STRATEGY_LABELS).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
           </NativeSelect>
         </Field>
       </SettingsCard>
@@ -2252,6 +2362,7 @@ function WorktreesSection({ models, settings, onUpdate }: AgentSectionProps) {
           tools; failures fall back to a timestamp name).
         </p>
         <AgentModelFields
+          settingSlot="worktrees.namingAgent"
           models={models}
           provider={worktrees.namingAgent.provider}
           modelId={worktrees.namingAgent.modelId}
@@ -2273,6 +2384,7 @@ function WorktreesSection({ models, settings, onUpdate }: AgentSectionProps) {
           file/shell tools — pick a capable model).
         </p>
         <AgentModelFields
+          settingSlot="worktrees.mergeAgent"
           models={models}
           provider={worktrees.mergeAgent.provider}
           modelId={worktrees.mergeAgent.modelId}
@@ -2310,12 +2422,13 @@ function KnowledgeBaseSection({ settings, onUpdate }: SectionProps) {
 
       <SettingsCard className="mt-6">
         <PreferenceToggle
+          settingPath="knowledgeBase.enabled"
           label="Use a Knowledge Base"
           checked={kb.enabled}
           onChange={(enabled) => save({ enabled })}
         />
 
-        <Field label="Folder">
+        <Field label="Folder" settingPath="knowledgeBase.path">
           <Input
             value={path}
             onChange={(event) => setPath(event.target.value)}
@@ -2374,12 +2487,14 @@ function PdfConversionSection({
 
       <SettingsCard className="mt-6">
         <PreferenceToggle
+          settingPath="pdfConversion.fallbackEnabled"
           label="Enable the Claude fallback for scanned PDFs"
           checked={pdf.fallbackEnabled}
           onChange={(fallbackEnabled) => save({ fallbackEnabled })}
         />
 
         <AgentModelFields
+          settingSlot="pdfConversion"
           models={claudeModels}
           provider={pdf.provider}
           modelId={pdf.modelId}
@@ -2392,7 +2507,7 @@ function PdfConversionSection({
         />
 
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Timeout ms">
+          <Field label="Timeout ms" settingPath="pdfConversion.timeoutMs">
             <Input
               type="number"
               min={settingBounds("pdfConversion.timeoutMs").min}
@@ -2533,6 +2648,7 @@ export function VoiceSection({
 
       <SettingsCard className="mt-6">
         <PreferenceToggle
+          settingPath="speechToText.enabled"
           checked={speech.enabled}
           onChange={(enabled) => save({ enabled })}
           label="Dictation"
@@ -2543,6 +2659,7 @@ export function VoiceSection({
           }
         />
         <PreferenceToggle
+          settingPath="speechConversation.enabled"
           checked={conversationOn}
           onChange={(enabled) =>
             onUpdate(
@@ -2577,7 +2694,7 @@ export function VoiceSection({
           </p>
         )}
         {models.length > 1 && (
-          <Field label="Model">
+          <Field label="Model" settingPath="speechToText.modelId">
             <NativeSelect
               value={speech.modelId || models[0]}
               onChange={(e) => save({ modelId: e.target.value })}
@@ -2606,6 +2723,9 @@ export function VoiceSection({
               jargon. Each rule rewrites a spoken phrase to its written form
               after transcription. Matching is whole-word and ignores case; the
               written form is inserted exactly as typed.
+            </div>
+            <div className="mt-2">
+              <SettingSourceAdornment paths={["speechToText.vocabulary"]} />
             </div>
           </div>
           <Button variant="outline" size="sm" onClick={addRule}>
@@ -2740,7 +2860,10 @@ export function VoiceSection({
 
       <Advanced>
         <div className="space-y-3 p-1">
-          <Field label="Recognizer threads">
+          <Field
+            label="Recognizer threads"
+            settingPath="speechToText.numThreads"
+          >
             <Input
               type="number"
               min={settingBounds("speechToText.numThreads").min}
@@ -2753,7 +2876,10 @@ export function VoiceSection({
               past 8 on this machine.
             </p>
           </Field>
-          <Field label="Release memory after (seconds idle)">
+          <Field
+            label="Release memory after (seconds idle)"
+            settingPath="speechToText.idleShutdownSeconds"
+          >
             <Input
               type="number"
               min={settingBounds("speechToText.idleShutdownSeconds").min}
@@ -2768,7 +2894,10 @@ export function VoiceSection({
               permanently, trading that memory for never paying the load again.
             </p>
           </Field>
-          <Field label="Maximum utterance (seconds)">
+          <Field
+            label="Maximum utterance (seconds)"
+            settingPath="speechToText.maxUtteranceSeconds"
+          >
             <Input
               type="number"
               min={settingBounds("speechToText.maxUtteranceSeconds").min}
@@ -2813,6 +2942,7 @@ function PromptRefinementSection({
 
       <SettingsCard className="mt-6">
         <AgentModelFields
+          settingSlot="promptRefinement"
           models={models}
           provider={refinement.provider}
           modelId={refinement.modelId}
@@ -2881,7 +3011,10 @@ function TaskIntakeAgentSection({
         </Alert>
       )}
       <SettingsCard className="mt-6">
-        <Field label="Automatic project">
+        <Field
+          label="Automatic project"
+          settingPath="taskIntakeAgent.projectId"
+        >
           <NativeSelect
             value={agent.projectId}
             onChange={(event) => save({ projectId: event.target.value })}
@@ -2905,6 +3038,7 @@ function TaskIntakeAgentSection({
           </p>
         </Field>
         <AgentModelFields
+          settingSlot="taskIntakeAgent"
           models={models}
           provider={agent.provider}
           modelId={agent.modelId}
@@ -2915,7 +3049,10 @@ function TaskIntakeAgentSection({
             onUpdate({ taskIntakeAgent: applyModelSlotChange(agent, change) })
           }
         />
-        <Field label="Additional instructions">
+        <Field
+          label="Additional instructions"
+          settingPath="taskIntakeAgent.additionalInstructions"
+        >
           <Textarea
             value={agent.additionalInstructions}
             onChange={(e) => save({ additionalInstructions: e.target.value })}
@@ -3016,6 +3153,7 @@ function JiraCard({
         </p>
         <SettingsCard className="mt-6">
           <PreferenceToggle
+            settingPath="jira.enabled"
             label="Enable Jira tools for the Assistant agent"
             checked={enabled}
             onChange={setEnabled}
@@ -3060,6 +3198,7 @@ function JiraCard({
       </p>
       <SettingsCard className="mt-6">
         <PreferenceToggle
+          settingPath="jira.enabled"
           label="Enable Jira tools for the Assistant agent"
           checked={enabled}
           onChange={setEnabled}
@@ -3148,6 +3287,7 @@ function ConfluenceCard({
       </p>
       <SettingsCard className="mt-6">
         <PreferenceToggle
+          settingPath="confluence.enabled"
           label="Enable Confluence tools for the Assistant agent"
           checked={enabled}
           onChange={setEnabled}
@@ -3285,6 +3425,7 @@ function TempoCard({
       </p>
       <SettingsCard className="mt-6">
         <PreferenceToggle
+          settingPath="tempo.enabled"
           label="Enable Tempo tools for the Assistant agent"
           checked={enabled}
           onChange={setEnabled}
@@ -3491,6 +3632,7 @@ export function GoogleWorkspaceSection({
         </div>
         <SettingsCard className="mt-6">
           <PreferenceToggle
+            settingPath="google.enabled"
             label="Use Google Workspace"
             description="Allow the Assistant to use the Google account you connected on your gateway."
             checked={enabled}
@@ -3532,6 +3674,7 @@ export function GoogleWorkspaceSection({
 
       <SettingsCard className="mt-6">
         <PreferenceToggle
+          settingPath="google.enabled"
           label="Use Google Workspace"
           description="Allow the Assistant to use your connected account."
           checked={enabled}
@@ -3721,6 +3864,7 @@ function SlackSection({
         />
         <SettingsCard className="mt-6">
           <PreferenceToggle
+            settingPath="slack.enabled"
             label="Use Slack"
             description="Allow the Assistant to use the Slack account you connected on your gateway."
             checked={enabled}
@@ -3745,6 +3889,7 @@ function SlackSection({
       />
       <SettingsCard className="mt-6">
         <PreferenceToggle
+          settingPath="slack.enabled"
           label="Use Slack"
           description="Allow the Assistant to use your connected Slack account."
           checked={enabled}
@@ -3913,6 +4058,7 @@ function Context7Section({
 
       <SettingsCard className="mt-6">
         <PreferenceToggle
+          settingPath="context7.enabled"
           label="Enable the Context7 docs-search tools for agents"
           checked={enabled}
           onChange={setEnabled}
@@ -4260,6 +4406,7 @@ function GithubSection({
   const localControls = (
     <>
       <PreferenceToggle
+        settingPath="github.enabled"
         label="Enable the GitHub tools for agents"
         checked={enabled}
         onChange={setEnabled}
@@ -4283,7 +4430,7 @@ function GithubSection({
         </p>
       )}
 
-      <Field label="Default owner (optional)">
+      <Field label="Default owner (optional)" settingPath="github.defaultOwner">
         <Input
           type="text"
           value={defaultOwner}
@@ -4294,6 +4441,7 @@ function GithubSection({
 
       <div className="space-y-1">
         <PreferenceToggle
+          settingPath="github.packageProxyEnabled"
           label="Let builds read private GitHub packages"
           checked={packageProxyEnabled}
           onChange={setPackageProxyEnabled}
@@ -4444,13 +4592,14 @@ function ForgejoSection({
 
   const toggle = (
     <PreferenceToggle
+      settingPath="forgejo.enabled"
       label="Enable the Forgejo integration"
       checked={enabled}
       onChange={setEnabled}
     />
   );
   const defaultOwnerField = (
-    <Field label="Default owner (optional)">
+    <Field label="Default owner (optional)" settingPath="forgejo.defaultOwner">
       <Input
         type="text"
         value={defaultOwner}
@@ -4630,6 +4779,7 @@ function BraveSection({
 
       <SettingsCard className="mt-6">
         <PreferenceToggle
+          settingPath="brave.enabled"
           label="Enable the web_search tool for agents"
           checked={enabled}
           onChange={setEnabled}
@@ -4691,6 +4841,7 @@ function BrowserToolsSettingsSection({ settings, onUpdate }: SectionProps) {
             session artifacts, not in the repo.
           </p>
           <PreferenceToggle
+            settingPath="browserTools.headed"
             label="Launch browser in headed/debug mode instead of headless"
             checked={browserTools.headed}
             onChange={(headed) => save({ headed })}
@@ -4706,6 +4857,7 @@ function BrowserToolsSettingsSection({ settings, onUpdate }: SectionProps) {
             default.
           </p>
           <PreferenceToggle
+            settingPath="browserTools.rawMcpEnabled"
             label="Enable raw browser MCP"
             checked={browserTools.rawMcpEnabled}
             onChange={(rawMcpEnabled) => save({ rawMcpEnabled })}
@@ -4764,9 +4916,12 @@ function TextSizeControl({
 
 function Field({
   label,
+  settingPath,
   children,
 }: {
   label: string;
+  /** The registry path this field edits, for its gateway source. */
+  settingPath?: string;
   children: React.ReactNode;
 }) {
   const id = useId();
@@ -4781,6 +4936,7 @@ function Field({
           ? cloneElement(child, { id })
           : child,
       )}
+      {settingPath && <SettingSourceAdornment paths={[settingPath]} />}
     </UiField>
   );
 }
@@ -4843,6 +4999,9 @@ function SecretField({
     </UiField>
   );
 }
+
+const MODEL_LIST_PATHS = ["models.hidden", "models.order"];
+const MODEL_WINDOW_PATHS = ["models.compactionWindows"];
 
 export function ModelsSection({
   models,
@@ -4956,12 +5115,20 @@ export function ModelsSection({
         the provider lists it. Account-specific availability follows the
         credential profile selected for a new session.
       </p>
+      {/* Order and visibility are one list, saved together: one unit. */}
+      <div className="mt-3">
+        <SettingSourceAdornment paths={MODEL_LIST_PATHS} />
+      </div>
       <p className="mt-2 text-sm text-muted-foreground">
         A model's compaction window is the context size at which its sessions
         compact. New sessions on the model start with the value set here;
         existing sessions keep theirs, and each session can change its own in
         the inspector.
       </p>
+      {/* The windows are their own setting, apart from the list's unit. */}
+      <div className="mt-3">
+        <SettingSourceAdornment paths={MODEL_WINDOW_PATHS} />
+      </div>
 
       {models.length === 0 && (
         <EmptyBox className="mt-6">

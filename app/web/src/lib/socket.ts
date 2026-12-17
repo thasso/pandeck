@@ -247,6 +247,20 @@ export class AssistantSocket {
     return ids;
   }
 
+  /**
+   * Drops the queued, never-sent write `requestId` and answers whether it
+   * was there. A write whose outcome was already decided (Task-1652 PR3: a
+   * settings action that timed out) must not go out on a later socket.
+   */
+  withdraw(requestId: string): boolean {
+    const index = this.queue.findIndex(
+      (msg) => "requestId" in msg && msg.requestId === requestId,
+    );
+    if (index < 0) return false;
+    this.queue.splice(index, 1);
+    return true;
+  }
+
   private listenForResume(): void {
     if (this.removeLifecycleListeners || typeof document === "undefined")
       return;

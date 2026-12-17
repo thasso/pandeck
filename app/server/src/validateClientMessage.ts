@@ -40,6 +40,7 @@ import {
 } from "@assistant/shared";
 import {
   SETTINGS_REGISTRY,
+  settingDescriptor,
   type SettingValueSpec,
 } from "@assistant/shared/settingsRegistry";
 import { scheduleTargetShapeError } from "@assistant/shared/schedules";
@@ -559,6 +560,23 @@ function checkAttachments(msg: Record<string, unknown>): string | null {
   if (!reason) return null;
   return `attachments${reason.startsWith("[") ? "" : " "}${reason}`;
 }
+
+/** Paths one override request may name (Task-1652). */
+const OVERRIDE_PATHS_MAX = 64;
+
+/**
+ * `setSettingOverride` / `clearSettingOverride`: 1-64 distinct registry paths,
+ * each of scope `shared`. Box and secret settings are never overridden.
+ */
+const validateOverridePaths: Validator = (msg) => {
+  const paths = msg.paths as string[];
+  if (paths.length === 0 || paths.length > OVERRIDE_PATHS_MAX)
+    return `paths must name 1 to ${OVERRIDE_PATHS_MAX} settings`;
+  if (new Set(paths).size !== paths.length) return "paths must be distinct";
+  if (paths.some((path) => settingDescriptor(path)?.scope !== "shared"))
+    return "paths must name shared settings";
+  return null;
+};
 
 /* ------------------------- updateSettings (key sink) ------------------------ */
 
@@ -1421,31 +1439,45 @@ const REGISTRY = defineRegistry({
     { requestId: STRING },
     validateUpdateSettings,
   ),
-  updateJiraSettings: fields({ patch: OBJECT }),
-  saveAndTestJiraSettings: fields({ patch: OBJECT }),
+  setSettingOverride: fields(
+    { paths: STRING_ARRAY, requestId: STRING },
+    {},
+    validateOverridePaths,
+  ),
+  clearSettingOverride: fields(
+    { paths: STRING_ARRAY, requestId: STRING },
+    {},
+    validateOverridePaths,
+  ),
+  replaceGatewaySettings: fields({ requestId: STRING }),
+  updateJiraSettings: fields({ patch: OBJECT }, { requestId: STRING }),
+  saveAndTestJiraSettings: fields({ patch: OBJECT }, { requestId: STRING }),
   testJiraSettings: NONE,
-  updateConfluenceSettings: fields({ patch: OBJECT }),
-  saveAndTestConfluenceSettings: fields({ patch: OBJECT }),
+  updateConfluenceSettings: fields({ patch: OBJECT }, { requestId: STRING }),
+  saveAndTestConfluenceSettings: fields(
+    { patch: OBJECT },
+    { requestId: STRING },
+  ),
   testConfluenceSettings: NONE,
-  updateTempoSettings: fields({ patch: OBJECT }),
-  saveAndTestTempoSettings: fields({ patch: OBJECT }),
+  updateTempoSettings: fields({ patch: OBJECT }, { requestId: STRING }),
+  saveAndTestTempoSettings: fields({ patch: OBJECT }, { requestId: STRING }),
   testTempoSettings: NONE,
-  updateGoogleSettings: fields({ patch: OBJECT }),
+  updateGoogleSettings: fields({ patch: OBJECT }, { requestId: STRING }),
   saveAndTestGoogleSettings: fields({ patch: OBJECT }, GATEWAY_CHECK),
   testGoogleSettings: fields({}, GATEWAY_CHECK),
-  updateSlackSettings: fields({ patch: OBJECT }),
+  updateSlackSettings: fields({ patch: OBJECT }, { requestId: STRING }),
   saveAndTestSlackSettings: fields({ patch: OBJECT }, GATEWAY_CHECK),
   testSlackSettings: fields({}, GATEWAY_CHECK),
-  updateBraveSettings: fields({ patch: OBJECT }),
+  updateBraveSettings: fields({ patch: OBJECT }, { requestId: STRING }),
   saveAndTestBraveSettings: fields({ patch: OBJECT }, GATEWAY_CHECK),
   testBraveSettings: fields({}, GATEWAY_CHECK),
-  updateContext7Settings: fields({ patch: OBJECT }),
+  updateContext7Settings: fields({ patch: OBJECT }, { requestId: STRING }),
   saveAndTestContext7Settings: fields({ patch: OBJECT }, GATEWAY_CHECK),
   testContext7Settings: fields({}, GATEWAY_CHECK),
-  updateGithubSettings: fields({ patch: OBJECT }),
+  updateGithubSettings: fields({ patch: OBJECT }, { requestId: STRING }),
   saveAndTestGithubSettings: fields({ patch: OBJECT }, GATEWAY_CHECK),
   testGithubSettings: fields({}, GATEWAY_CHECK),
-  updateForgejoSettings: fields({ patch: OBJECT }),
+  updateForgejoSettings: fields({ patch: OBJECT }, { requestId: STRING }),
   saveAndTestForgejoSettings: fields({ patch: OBJECT }, GATEWAY_CHECK),
   testForgejoSettings: fields({}, GATEWAY_CHECK),
   subscribe: fields({ topics: ARRAY }, { digests: ARRAY }, validateTopics),

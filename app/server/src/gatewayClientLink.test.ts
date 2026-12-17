@@ -32,6 +32,8 @@ const { startGateway } = await import("./gateway/gateway.ts");
 const { enrollRelay, startRelay } = await import("./relay/relay.ts");
 const { DATA_DIR } = await import("./config.ts");
 const remoteTools = await import("./remoteTools.ts");
+const { settingSource, settingsResolutionActive } =
+  await import("./gatewaySettingsResolution.ts");
 const { subscribeIntegrationToolChanges } =
   await import("./integrationToolChanges.ts");
 const { updateJiraSettings } = await import("./jiraSettings.ts");
@@ -279,9 +281,14 @@ test("after every connect the link reads the gateway's Jira status and announces
   };
   let relay = await startRelay(relayOptions);
 
+  // Announcements naming sections. An initialize of the gateway's settings
+  // profile and the activation after it also announce state-only changes
+  // with none (Task-1652 PR3 AC3), which run no effect.
   const heard: string[][] = [];
   open.push({
-    close: onSettingsChanged((change) => heard.push(change.sections)),
+    close: onSettingsChanged((change) => {
+      if (change.sections.length > 0) heard.push(change.sections);
+    }),
   });
   const announced = async (count: number) => {
     for (let i = 0; i < 400 && heard.length < count; i++)
@@ -455,6 +462,12 @@ test("the link lists the edge's tools before it is ready, and calls them through
     log: () => {},
   };
   let relay = await startRelay(relayOptions);
+  // On before the link starts: the gateway's settings profile is initialized
+  // with these (Task-1652 PR3 AC6), and the box then follows it. A module's
+  // own writer does not change a shared value the box follows.
+  await updateJiraSettings({ enabled: true });
+  updateSlackSettings({ enabled: true });
+  open.push({ close: () => updateSlackSettings({ enabled: false }) });
   let changes = 0;
   open.push({ close: subscribeIntegrationToolChanges(() => changes++) });
 
@@ -464,17 +477,23 @@ test("the link lists the edge's tools before it is ready, and calls them through
     log: () => {},
   });
   open.push(link);
-  await updateJiraSettings({ enabled: true });
-  updateSlackSettings({ enabled: true });
-  open.push({ close: () => updateSlackSettings({ enabled: false }) });
   assert.equal(await link.ready, true);
-  // Listed before `ready`: the real descriptor, gate on.
+  // Listed before `ready`: the real descriptor.
   const [listed] = remoteTools.knownRemoteTools("jira");
   assert.equal(listed?.name, "jira_get_issue");
   assert.equal(listed.actionKey, "jira:read");
   assert.deepEqual(listed.inputSchema.required, ["issue"]);
-  assert.equal(remoteTools.remoteToolGate("jira"), true);
   assert.ok(changes >= 1);
+  // The box follows this gateway's profile, seeded with both: gate on.
+  await vi.waitFor(
+    () => {
+      assert.equal(settingsResolutionActive(), true);
+      assert.deepEqual(settingSource("jira.enabled"), { source: "gateway" });
+      assert.deepEqual(settingSource("slack.enabled"), { source: "gateway" });
+    },
+    { timeout: 8_000 },
+  );
+  assert.equal(remoteTools.remoteToolGate("jira"), true);
 
   // The edge answers with the user's own (absent) credential: its fixed text.
   const port = remoteTools.remoteToolPort()!;

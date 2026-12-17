@@ -341,6 +341,21 @@ async function settingsWritten(
 }
 
 /**
+ * Tells every client that what the `settings` message adds in gateway client
+ * mode changed while no value did (Task-1652 PR3 AC3): `sections: []`, so no
+ * listener runs an effect, and every connection sends a fresh `settings`.
+ */
+export function announceSettingsState(): void {
+  for (const listener of listeners) {
+    try {
+      listener({ sections: [] });
+    } catch (err) {
+      console.warn("[settings] change listener failed:", errorText(err));
+    }
+  }
+}
+
+/**
  * The effects and announcement of a gateway-mode settings change, with the
  * Personal Assistant restart decided by the caller (`gatewaySettingsSync.ts`).
  */

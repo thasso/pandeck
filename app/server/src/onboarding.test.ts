@@ -141,6 +141,8 @@ async function gatewayBox(
   values: Record<string, unknown> = {},
 ) {
   const { installGatewaySettings } = await import("./gatewaySettingsSync.ts");
+  const { GatewaySettingsWriteError } =
+    await import("./gatewaySettingsResolution.ts");
   let revision = 0;
   const entries = new Map(
     Object.entries({
@@ -156,10 +158,17 @@ async function gatewayBox(
       namespace: "ns",
       userId: "u1",
       connectedUserId: "u1",
+      generation: 1,
+      receivedAt: undefined,
       entries,
     }),
     subscribe: () => () => {},
-    write: async (upserts) => void writes.push(upserts),
+    write: async (upserts, options) => {
+      // Another box initializes: this one's mode writes lose the race.
+      if (options?.mode) throw new GatewaySettingsWriteError("refused");
+      writes.push(upserts);
+      return { applied: true };
+    },
   });
   return { writes, uninstall };
 }
@@ -290,6 +299,8 @@ describe("beginning guided setup", () => {
         namespace: "ns",
         userId: "u1",
         connectedUserId: "u1",
+        generation: 1,
+        receivedAt: undefined,
         entries: new Map([
           ["@profile", { revision: 1, value: { initialized: true } }],
         ]),

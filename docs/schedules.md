@@ -585,17 +585,19 @@ Task; never a kind) and `runtime`, which replaces the whole runtime and may pin
 an account. It validates them first, which awaits; then, on the re-read
 Schedule, it re-validates once if the enterprise requirement rose meanwhile, and
 checks and writes in one synchronous step. The user's edit never captures or
-clears the requirement. `setSchedulesPaused` merges `paused` into the current
-stored Schedules section in the same synchronous step that starts the save, so a
-grace window or limit saved meanwhile survives, and settles only once that save
-has completed; a failed save is an error stamped with the request alone, since a
-`{type: "schedule"}` target without an id names the list failure.
-`getScheduleHistory` answers `scheduleHistory` with the 50 newest occurrences
-and the Schedule's revision, read in one step; `items: null` once the Schedule
-is gone, `error` for a failed read. The detail page's one HTTP read,
-`GET /api/schedules/{id}/retarget-runtime` behind the `/api/` token and origin
-gate (`answerScheduleRetargetRuntime`), answers the definition → persona runtime
-a target-only save would store (Web, D11); no WebSocket message carries it.
+clears the requirement. `setSchedulesPaused` writes `schedules.paused` alone, as
+a path-addressed save merged into the current Schedules section when the save
+runs (in gateway client mode, after any save queued ahead of it), so a grace
+window or limit saved meanwhile survives and is never sent to the gateway, and
+settles only once that save has completed; a failed save is an error stamped
+with the request alone, since a `{type: "schedule"}` target without an id names
+the list failure. `getScheduleHistory` answers `scheduleHistory` with the 50
+newest occurrences and the Schedule's revision, read in one step; `items: null`
+once the Schedule is gone, `error` for a failed read. The detail page's one HTTP
+read, `GET /api/schedules/{id}/retarget-runtime` behind the `/api/` token and
+origin gate (`answerScheduleRetargetRuntime`), answers the definition → persona
+runtime a target-only save would store (Web, D11); no WebSocket message carries
+it.
 
 ### Implemented so far
 

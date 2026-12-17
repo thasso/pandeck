@@ -308,8 +308,9 @@ export interface FailureHomes {
    * The write controls currently rendered AND visible that draw their own
    * refusal in place, by lifecycle control key (`docs/messaging.md`): the
    * Pause all switch, the Schedule list and inspector switches, the delete
-   * dialog and the detail's Save. A failure correlated to one of these keys
-   * is decided by this list alone.
+   * dialog, the detail's Save, and the gateway settings override controls and
+   * Replace dialog. A failure correlated to one of these keys is decided by
+   * this list alone.
    */
   controls?: readonly string[];
 }

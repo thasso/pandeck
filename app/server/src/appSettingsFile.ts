@@ -36,6 +36,25 @@ export function readStoredAppSettings(): Partial<AppSettings> {
 }
 
 /**
+ * The persisted settings document exactly as stored, for a reader that must
+ * tell a missing file from a present one of any JSON value (`null`, an array
+ * or a primitive included): the gateway settings seed (Task-1652 PR3).
+ * Throws on an unreadable or malformed file, as `readStoredAppSettings` does.
+ */
+export function readStoredAppSettingsDocument():
+  { present: false } | { present: true; value: unknown } {
+  try {
+    const text = readTextIfPresent(APP_SETTINGS_PATH);
+    if (text === undefined) return { present: false };
+    return { present: true, value: JSON.parse(text) as unknown };
+  } catch (err) {
+    throw new Error(
+      `Failed to read app settings at ${APP_SETTINGS_PATH}: ${fileReadErrorText(err)}`,
+    );
+  }
+}
+
+/**
  * Replace the persisted settings with `settings` as given. Written to a
  * sibling temp file then renamed, so a crash mid-write can't leave a truncated
  * file behind. The settings dir may not exist yet on first save.

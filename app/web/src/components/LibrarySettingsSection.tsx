@@ -121,6 +121,7 @@ export function LibrarySettingsSection({
   library,
   rowMeta,
   rowAction,
+  listAdornment,
   initialSelected = null,
 }: {
   copy: LibraryPageCopy;
@@ -130,6 +131,8 @@ export function LibrarySettingsSection({
     ((entry: EntrySummary, list: EntryLibraryList) => ReactNode) | undefined;
   /** A control beside a row (a skill's on/off switch). */
   rowAction?: ((entry: EntrySummary) => ReactNode) | undefined;
+  /** Under the list's description: where the row controls' values live. */
+  listAdornment?: ReactNode;
   /** An entry to open first, e.g. one a link named. */
   initialSelected?: string | null | undefined;
 }) {
@@ -187,6 +190,7 @@ export function LibrarySettingsSection({
           list={list}
           rowMeta={rowMeta}
           rowAction={rowAction}
+          adornment={listAdornment}
           selected={selected}
           onSelect={select}
         />
@@ -212,11 +216,13 @@ function EntryList({
   list,
   rowMeta,
   rowAction,
+  adornment,
   selected,
   onSelect,
 }: {
   copy: LibraryPageCopy;
   list: EntryLibraryList;
+  adornment: ReactNode;
   rowMeta:
     ((entry: EntrySummary, list: EntryLibraryList) => ReactNode) | undefined;
   rowAction: ((entry: EntrySummary) => ReactNode) | undefined;
@@ -230,6 +236,7 @@ function EntryList({
         <CardHeader>
           <CardTitle>{copy.listTitle}</CardTitle>
           <CardDescription>{copy.listDescription}</CardDescription>
+          {adornment}
         </CardHeader>
         <CardContent>
           {empty ? (

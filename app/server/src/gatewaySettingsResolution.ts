@@ -22,7 +22,11 @@
  *   never rewritten while active: writers restore each from the raw file.
  */
 import { join } from "node:path";
-import type { AppSettings } from "@assistant/shared";
+import type {
+  AppSettings,
+  SettingValueSource,
+  SharedSettingsStatus,
+} from "@assistant/shared";
 import {
   SETTINGS_REGISTRY,
   settingDescriptor,
@@ -31,7 +35,7 @@ import {
 } from "@assistant/shared/settingsRegistry";
 import { APP_SETTINGS_PATH, readStoredAppSettings } from "./appSettingsFile.ts";
 import { DATA_DIR } from "./config.ts";
-import { fileReadErrorText } from "./errors.ts";
+import { errorText, fileReadErrorText } from "./errors.ts";
 import { createPrivateJsonFile, readTextIfPresent } from "./privateJsonFile.ts";
 import { JSON_SETTING_VALIDATORS } from "./validateClientMessage.ts";
 
@@ -41,6 +45,58 @@ export const SHARED_SETTING_OFFLINE_TEXT =
 /** G1: the gateway refused a shared write, or answered it unreadably. */
 export const SHARED_SETTING_REFUSED_TEXT =
   "Your gateway couldn't save this shared setting. Try again later, or change it only on this box.";
+/** C2: Replace while the gateway is offline. */
+export const REPLACE_OFFLINE_TEXT =
+  "Your gateway is offline, so its settings can't be replaced now. Try again when it's back.";
+/** C4: Replace refused by the gateway, answered unreadably, or timed out. */
+export const REPLACE_REFUSED_TEXT =
+  "Your gateway couldn't replace its settings. Try again later.";
+/** C5: Replace when this box's own settings files can't be read. */
+export const REPLACE_UNREADABLE_TEXT =
+  "This box's saved settings can't be read, so your gateway's settings were not replaced.";
+/** C7: an override action while the box is not using gateway settings. */
+export const OVERRIDE_INACTIVE_TEXT =
+  "This box isn't using gateway settings right now.";
+/** An override action while `box-overrides.json` does not read. */
+const OVERRIDES_UNREADABLE_TEXT = "The box's setting overrides can't be read.";
+
+/**
+ * A settings action refused with fixed user-facing text: the connection
+ * shows `message` as it is.
+ */
+export class SettingsActionError extends Error {}
+
+/**
+ * A gateway write that failed: `offline` for transport, a stale fence or no
+ * current copy (S8), `refused` for an edge refusal, an undecodable answer or
+ * a failed pre-check (G1). Callers that show S8 or G1 throw it on as it is.
+ * `unanswered` marks an `offline` write that was sent and got no answer the
+ * edge accepted: none by the request bound, the connection ending first, or
+ * the edge's serving-cap refusal. Replace tells it apart from a write that
+ * was never sent (C4, not C2); PR2's callers keep S8.
+ */
+export class GatewaySettingsWriteError extends Error {
+  constructor(
+    readonly kind: "offline" | "refused",
+    readonly unanswered?: "timeout" | "ended" | "busy",
+  ) {
+    super(
+      kind === "offline"
+        ? SHARED_SETTING_OFFLINE_TEXT
+        : SHARED_SETTING_REFUSED_TEXT,
+    );
+  }
+}
+
+/**
+ * A failed save's user text: S8 and G1 exactly as they are (Task-1652 D7),
+ * anything else after the caller's `prefix`.
+ */
+export function saveFailureText(prefix: string, err: unknown): string {
+  return err instanceof GatewaySettingsWriteError
+    ? err.message
+    : `${prefix}: ${errorText(err)}`;
+}
 
 /** The integration sections with private storage, by registry path prefix. */
 export const INTEGRATION_SECTIONS = [
@@ -91,6 +147,17 @@ export interface GatewaySettingsView {
   userId: string | undefined;
   connectedUserId: string | undefined;
   entries: ReadonlyMap<string, Entry>;
+  /** The generation serial a write fence taken now would name. */
+  generation: number;
+  /** When the last complete copy was taken, if one ever was. */
+  receivedAt: string | undefined;
+}
+
+/** The copy a write is planned for: its echo counts only there. */
+export interface GatewaySettingsFence {
+  generation: number;
+  namespace: string;
+  userId: string;
 }
 
 /** What the client link provides; installed through `gatewaySettingsSync.ts`. */
@@ -99,13 +166,18 @@ export interface GatewaySettingsPort {
   /** Called after every change of the view, in the step that made it. */
   subscribe(listener: () => void): () => void;
   /**
-   * One plain `settings.write` of upserts. Throws S8 or G1 text; resolves
-   * once the echo is in the copy or the bounded wait gave up.
+   * One `settings.write` of upserts: plain, or with `mode` (none required
+   * then). With `fence`, sent only while the copy is still that one. Throws
+   * a {@link GatewaySettingsWriteError}; resolves once the echo is in the
+   * copy (`applied`) or the bounded wait gave up (`applied: false`).
    */
-  write(upserts: { id: string; value: unknown }[]): Promise<void>;
+  write(
+    upserts: { id: string; value: unknown }[],
+    options?: { mode?: "initialize" | "replace"; fence?: GatewaySettingsFence },
+  ): Promise<{ applied: boolean }>;
 }
 
-const PROFILE_ID = "@profile";
+export const PROFILE_ID = "@profile";
 
 let port: GatewaySettingsPort | undefined;
 let installation: object | undefined;
@@ -171,11 +243,11 @@ export function settingsResolutionActive(): boolean {
   );
 }
 
-/** The gateway write, through the installed port; S8 without one. */
+/** A plain gateway write, through the installed port; S8 without one. */
 export async function writeGatewaySettings(
   upserts: { id: string; value: unknown }[],
 ): Promise<void> {
-  if (!port) throw new Error(SHARED_SETTING_OFFLINE_TEXT);
+  if (!port) throw new GatewaySettingsWriteError("offline");
   await port.write(upserts);
 }
 
@@ -239,20 +311,57 @@ function readOverrides(): Map<string, unknown> | undefined {
 }
 
 /**
- * Rewrites the values of overrides that already exist; never creates or
- * removes one (PR3 owns that). A file that does not read is never rewritten.
+ * Rewrites the values of overrides that already exist; never removes one.
+ * The only overrides it creates are `captured`: the leaves a save adds to a
+ * unit the box already overrides in part (F008), each at the value the box
+ * uses now, before `values` apply. A captured leaf replaces an entry that is
+ * there but invalid, which resolution already ignores, so the whole unit ends
+ * up valid on the box. A file that does not read is never rewritten.
  */
 export function rewriteBoxOverrides(
   values: ReadonlyMap<string, unknown>,
+  captured: ReadonlyMap<string, unknown> = new Map(),
 ): void {
-  if (values.size === 0) return;
+  if (values.size === 0 && captured.size === 0) return;
   const stored = readOverrides();
-  if (!stored) throw new Error("The box's setting overrides can't be read.");
+  if (!stored) throw new Error(OVERRIDES_UNREADABLE_TEXT);
+  for (const [path, value] of captured)
+    if (!stored.has(path) || !validSharedValue(path, stored.get(path)))
+      stored.set(path, value);
   for (const [path, value] of values) {
     if (!stored.has(path))
       throw new Error("Only an existing override can be rewritten.");
     stored.set(path, value);
   }
+  overridesFile.write({
+    v: OVERRIDES_VERSION,
+    overrides: Object.fromEntries(stored),
+  });
+  epoch++;
+}
+
+const canonicalOverrides = (overrides: Map<string, unknown>): string =>
+  JSON.stringify(
+    [...overrides].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+  );
+
+/**
+ * Creates the overrides in `set` and removes those in `remove` (Task-1652
+ * PR3: the Settings page's "Only on this box" and "Use gateway value"). A
+ * file that does not read is never rewritten: this refuses with its fixed
+ * text instead.
+ */
+export function writeBoxOverrides(change: {
+  set?: ReadonlyMap<string, unknown>;
+  remove?: readonly string[];
+}): void {
+  const stored = readOverrides();
+  if (!stored) throw new SettingsActionError(OVERRIDES_UNREADABLE_TEXT);
+  const before = canonicalOverrides(stored);
+  for (const [path, value] of change.set ?? []) stored.set(path, value);
+  for (const path of change.remove ?? []) stored.delete(path);
+  // Nothing to change: no file is created or rewritten.
+  if (canonicalOverrides(stored) === before) return;
   overridesFile.write({
     v: OVERRIDES_VERSION,
     overrides: Object.fromEntries(stored),
@@ -270,7 +379,7 @@ export function boxOverridesPath(path: string): boolean {
   return (
     isShared(path) &&
     overrides?.has(path) === true &&
-    validValue(path, overrides.get(path))
+    validSharedValue(path, overrides.get(path))
   );
 }
 
@@ -289,7 +398,11 @@ const isShared = (path: string): boolean =>
 /** Invalid values already logged, by source, path and revision. */
 const warnedInvalid = new Set<string>();
 
-function validValue(path: string, value: unknown): boolean {
+/**
+ * Whether `value` may stand for shared `path`: the registry's kind and
+ * bounds and, for `json`, its structure validator.
+ */
+export function validSharedValue(path: string, value: unknown): boolean {
   const descriptor = settingDescriptor(path);
   if (!descriptor || descriptor.scope !== "shared") return false;
   if (settingValueError(descriptor, value) !== null) return false;
@@ -326,7 +439,7 @@ function layered(
   for (const layer of layers) {
     const hit = layer.get(path);
     if (!hit) continue;
-    if (validValue(path, hit.value))
+    if (validSharedValue(path, hit.value))
       return { value: hit.value, source: layer.source };
     const key = `${layer.source}:${path}:${hit.revision ?? "-"}`;
     if (!warnedInvalid.has(key)) {
@@ -537,16 +650,11 @@ export function withRawSharedAppLeaves(
   return disk;
 }
 
-/**
- * Where a value setting's resolved value comes from while active (AC12):
- * `gatewayValue` only for an overridden shared path with a valid gateway
- * value. `undefined` for a secret, OAuth or read-only setting.
- */
-export function settingSource(
+/** A value setting's source among `layers`; `undefined` for any other. */
+function sourceIn(
+  layers: Layer[],
   path: string,
-):
-  | { source: "gateway" | "box" | "default"; gatewayValue?: unknown }
-  | undefined {
+): { source: SettingValueSource; gatewayValue?: unknown } | undefined {
   const descriptor = settingDescriptor(path);
   if (
     !descriptor ||
@@ -555,7 +663,6 @@ export function settingSource(
   )
     return undefined;
   if (descriptor.scope === "box") return { source: "box" };
-  const layers = currentLayers();
   const hit = layered(layers, path);
   if (!hit) return { source: "default" };
   if (hit.source === "gateway") return { source: "gateway" };
@@ -563,4 +670,65 @@ export function settingSource(
   return gateway
     ? { source: "box", gatewayValue: structuredClone(gateway.value) }
     : { source: "box" };
+}
+
+/**
+ * Where a value setting's resolved value comes from while active (AC12):
+ * `gatewayValue` only for an overridden shared path with a valid gateway
+ * value. `undefined` for a secret, OAuth or read-only setting.
+ */
+export function settingSource(
+  path: string,
+): { source: SettingValueSource; gatewayValue?: unknown } | undefined {
+  return sourceIn(currentLayers(), path);
+}
+
+/**
+ * Whether the gateway's shared settings reach the box now (PR3 AC2): `live`
+ * while a supported edge's copy of the connected user is current or being
+ * caught up, `unsupported` for an older edge, `offline` otherwise (the boot
+ * window included). Without a port, `undefined`.
+ */
+export function sharedSettingsStatus(): SharedSettingsStatus | undefined {
+  if (!port) return undefined;
+  const view = port.view();
+  const state =
+    view.capability === "unsupported"
+      ? "unsupported"
+      : view.capability === "supported" &&
+          view.state !== "stale" &&
+          view.connectedUserId !== undefined &&
+          view.userId === view.connectedUserId
+        ? "live"
+        : "offline";
+  return view.receivedAt === undefined
+    ? { state }
+    : { state, receivedAt: view.receivedAt };
+}
+
+/**
+ * What the `settings` message adds in gateway client mode (PR3 AC1, AC2):
+ * nothing without a port (local mode), `sharedSettings` while one is
+ * installed, and every value setting's source plus the overridden paths'
+ * gateway values while resolution is active.
+ */
+export function sharedSettingsProjection(): {
+  sharedSettings?: SharedSettingsStatus;
+  settingSources?: Record<string, SettingValueSource>;
+  gatewayValues?: Record<string, unknown>;
+} {
+  const sharedSettings = sharedSettingsStatus();
+  if (!sharedSettings) return {};
+  if (!settingsResolutionActive()) return { sharedSettings };
+  const layers = currentLayers();
+  const settingSources: Record<string, SettingValueSource> = {};
+  const gatewayValues: Record<string, unknown> = {};
+  for (const { path } of SETTINGS_REGISTRY) {
+    const found = sourceIn(layers, path);
+    if (!found) continue;
+    settingSources[path] = found.source;
+    if (Object.hasOwn(found, "gatewayValue"))
+      gatewayValues[path] = found.gatewayValue;
+  }
+  return { sharedSettings, settingSources, gatewayValues };
 }

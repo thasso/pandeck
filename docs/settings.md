@@ -141,10 +141,10 @@ the same choices. The box keeps a copy of the profile
 (`gatewaySettingsMirror.ts`); `gatewaySettingsResolution.ts` reads from it and
 `gatewaySettingsSync.ts` owns writes and effects.
 
-Nothing initializes a profile yet. Initialization, Replace, the source chips,
-override actions and banners on the Settings page arrive with Task-1652's PR3.
-Until then every real box behaves exactly as today, and the rest of this section
-describes a box whose profile is initialized.
+The first box of a user to connect seeds the profile from its own saved settings
+("Initialization" below). Until the profile is initialized, a box behaves
+exactly as in local mode. The rest of this section describes a box whose profile
+is initialized, unless it says otherwise.
 
 ### Scopes
 
@@ -183,6 +183,68 @@ Otherwise every read and every write takes today's path. In the **boot window**,
 before the first published connection, a cached initialized profile already
 resolves, but every shared write is refused as offline (S8 below).
 
+### Initialization
+
+The first box of a user to reach an uninitialized profile seeds it from its own
+saved settings. Nothing asks the user. One attempt is made per **identity**:
+`{installation, generation, namespace, user}`, that is, the sync module's owner,
+the mirror's generation serial, and the copy's namespace and user.
+
+**The seed** (`gatewaySettingsSeed.ts`) is built from raw files only, never from
+gateway values or overrides. It holds what this box would use in local mode.
+
+- `app.json` is read strictly (`readStoredAppSettingsDocument`). A missing file
+  counts as `{}`. Malformed text, `null`, an array or a primitive makes the seed
+  unreadable.
+- Each integration file is read through its module's `readParsed()`. A missing
+  file gives the module's defaults. A read that throws, a value that is not an
+  object, or a module with no registered reader makes the seed unreadable.
+- Each shared leaf is read as local mode reads it. A leaf is left out when it is
+  undefined, equal to its default, or invalid. An invalid leaf is logged once
+  per path, without its value. Only non-default values are sent.
+- Account pins are seeded as stored. They are not checked against the account
+  mirror, which can still be empty.
+
+**The attempt.** A copy is eligible when the edge is supported, the copy is
+current, its user is the connected user and it has no `@profile`. Each mirror
+notification queues one attempt for an eligible identity that has none yet. When
+the attempt runs it checks again that the identity is unchanged and still
+eligible. If not, it is abandoned and sends nothing. Otherwise it sends
+`settings.write {mode: "initialize"}` with the seed (zero entries allowed),
+**fenced** to the identity: the link sends only while `writeFence()` names the
+same generation, namespace and user, and refuses as offline otherwise.
+
+**Unreadable files (C10).** A box whose settings files can't be read does not
+initialize and shows nothing. It logs one line per identity, naming the file and
+a code, never a value. It tries again under the next identity, normally the next
+connection, so fixing the file and reconnecting seeds the profile.
+
+**Lost race.** When two boxes try at once, the edge's compare-and-set lets one
+win. The other gets `already_initialized`, logs the code, shows nothing and
+follows the winner's profile when it arrives. Any other refusal or transport
+failure is handled the same way and retried only under the next identity.
+
+**Follow-up.** A save on this box while the initialize is in flight goes to
+`app.json`, because the box is not active yet. When the initialize's echo is
+confirmed (`applied: true`) and the same identity now holds `@profile`, the box
+rebuilds the seed and sends one plain write, fenced to that identity, of the
+leaves that differ. A leaf reset to its default is sent as the default, an
+absent optional leaf as `""`. When the echo is not confirmed within 5 s
+(timeout, end of the generation, a namespace or user change) or the identity
+changed, there is no follow-up. The box follows whatever profile the mirror now
+holds, and that save stays in `app.json` only. This is the same accepted loss as
+a shared write whose answer was lost. Nothing is replayed.
+
+The box then activates through the gate's inactive-to-active reconcile. A
+faithful seed changes no effective value, so no effects run and the Personal
+Assistant does not restart.
+
+**Gateway state loss (C11).** If the edge loses its settings store, the new
+store has a new namespace and no profile. The first box to reconnect seeds it
+again from its raw values, and every other box follows. Shared changes made
+while the boxes followed the lost profile lived only there. To make another box
+the source, use Replace from that box.
+
 ### Resolution
 
 A shared path resolves as box override ?? gateway value ?? code default. The
@@ -210,15 +272,32 @@ in the sections it patches that it states, a model slot's account pin when it
 changes that slot's provider or model, and a leaf its change normalizes. An
 untouched pin the box cannot check (its account is not listed yet, as in the
 boot window) stays as it is. A path-addressed write (`settings_update`, secret
-input) that waits in the queue is applied to the values found when its turn
-comes, so it never reverts a save queued ahead of it.
+input, onboarding, Schedules' Pause all, an account deletion's pin clearing)
+that waits in the queue is applied to the values found when its turn comes, so
+it never reverts a save queued ahead of it. Every server-built save is
+path-addressed, so it names only the leaves its action changes; only a client's
+own `updateSettings` patch states whole sections.
 
-| Changed leaf                 | Written to                                       |
-| ---------------------------- | ------------------------------------------------ |
-| shared, with a box override  | that override entry                              |
-| shared, without an override  | the gateway: one plain `settings.write`, upserts |
-| box                          | `app.json`, as today                             |
-| integration credential field | the module's own writer, as today                |
+| Changed leaf                                     | Written to                                       |
+| ------------------------------------------------ | ------------------------------------------------ |
+| shared, its override unit overridden on any leaf | the box's override entries (below)               |
+| shared, no leaf of its override unit overridden  | the gateway: one plain `settings.write`, upserts |
+| box                                              | `app.json`, as today                             |
+| integration credential field                     | the module's own writer, as today                |
+
+Routing goes by override unit (`settingOverrideUnit`: a model slot's four
+leaves, `models.hidden` with `models.order`, any other path alone, the model
+windows `models.compactionWindows` included; requester ruling on M2,
+2026-12-16). When any leaf of a unit has an override, an edit to any leaf of
+that unit goes to the box. A leaf of that unit with no valid override yet (none,
+or an invalid entry, which counts as absent) is first stored at the value the
+box uses for it now, exactly as "Only on this box" would, and then the edit
+applies. A unit whose only entries are invalid is not overridden: its edit goes
+to the gateway and the invalid entry is left as it is. Partial units only exist
+in older or hand-edited files, since the Settings page sets and clears whole
+units. Until the first edit, a missing leaf follows the gateway while the row
+shows S2; the first edit makes the unit whole. Reads never create an override.
+An agent's ordinary write follows the same routing.
 
 A changed `optional` leaf whose new value is absent (Automatic, or a pin the
 sanitizer dropped) is sent and stored as `""`. The gateway write goes first. If
@@ -234,7 +313,12 @@ file refuses rather than guess.
 A shared write is sent only while the copy is current against a supported edge,
 checked again at the moment of sending. Offline states and transport failures
 show S8 verbatim: the boot window, no connection, a catch-up in progress, the 15
-s bound, a closed connection, `BUSY`, or an earlier write still unanswered.
+s bound, a closed connection, `BUSY`, or an earlier write still unanswered. An
+ordinary save shows S8 and G1 as they are, with no `Failed to save … settings: `
+prefix: `updateSettings`, each integration section's `update*Settings` and
+save-and-test (`saveFailureText`). Any other save failure keeps its prefix. Like
+every settings-save refusal it is a toast and never the viewed chat's error
+(below).
 
 > S8: "Your gateway is offline, so this shared setting can't be changed now. Try
 > again later, or change it only on this box."
@@ -250,15 +334,93 @@ Only these fixed texts reach the user, never a peer's message; the log carries
 the code and never a value. Override and box writes keep working while the
 gateway is offline. Nothing is queued or replayed.
 
+A save also runs the account-pin rule of "The write path" on a model slot whose
+provider or model it changes (user decision Q1, Task-1652 PR3). A pin the box
+cannot check yet is reset to Automatic. Shared writes are refused in the boot
+window and while offline, so this reaches only an overridden slot whose provider
+or model the user changes before the first published connection, or while the
+gateway is offline. The save's answer shows Automatic, and the user pins the
+account again. Waiting until the box knows its accounts would need a signal the
+link does not have.
+
 ### Box overrides
 
 `DATA_DIR/settings/box-overrides.json` holds `{v: 1, overrides: {path: value}}`,
 mode 0600, written atomically. It is read only while active. A missing file
 means no overrides; an unreadable or malformed one counts as none, is logged
 once without content, and is never rewritten. Entries for paths that are not
-shared are ignored. A save rewrites the value of an entry that already exists;
-nothing in PR2 creates or removes one, and agents can never do either. The
-secret scan (`secretRedaction.ts`) skips this file and the profile cache.
+shared are ignored. A save rewrites the value of an entry that already exists.
+Only the Settings page creates and removes entries ("On the Settings page"
+below); agents can never do either. The secret scan (`secretRedaction.ts`) skips
+this file and the profile cache.
+
+`setSettingOverride {paths, requestId}` stores, for each path, the value the box
+uses for it now: the resolved value, or the default when nothing resolves. An
+absent optional leaf is stored as `""`. `clearSettingOverride` removes the
+entries, and the path follows the gateway again. **A model slot is one unit**
+(`settingOverrideUnit`): naming any of `provider`, `modelId`, `thinkingLevel` or
+`credentialProfileId` covers all four, so a box never runs its own provider with
+the gateway's model. **The model list is one unit** too: naming `models.hidden`
+or `models.order` covers both. `paths` holds 1 to 64 distinct `shared` paths.
+Both run on the sync queue, work while the gateway is offline, run the effects
+of any section whose effective value changed (usually only a clear does) and
+answer `mutationSettled`. While the box does not follow a gateway profile both
+are refused with C7. An overrides file that exists but cannot be read is never
+rewritten: the action is refused with "The box's setting overrides can't be
+read." Any other failure answers "Failed to save settings", never internal text
+(requester ruling on M1, 2026-12-16).
+
+> C7: "This box isn't using gateway settings right now."
+
+### Replace
+
+About's "Replace gateway settings with this box's" (S12) sends
+`replaceGatewaySettings {requestId}`. On the sync queue the box requires the
+projection to be `live`, captures the identity and builds the same seed as
+initialization. It sends `settings.write {mode: "replace"}` with the seed,
+fenced to that identity. The edge keeps `@profile`, upserts the seed's paths and
+deletes every other path, so a path at its default on this box goes back to its
+default on every box. Overrides on every box stay (S13). An uninitialized
+profile is initialized by it.
+
+The seed is this box's saved values from before it followed the gateway (user
+decision C9), not what the page shows while it follows. Shared changes made
+since then are replaced as well.
+
+| Outcome                                                                  | Answer            |
+| ------------------------------------------------------------------------ | ----------------- |
+| Not `live` when it starts, or the identity changed before send           | C2, nothing sent  |
+| This box's settings files can't be read                                  | C5, nothing sent  |
+| Sent, then refused (`BUSY` included) or answered unreadably              | C4                |
+| Sent, then no answer by the request bound or before the connection ended | C4                |
+| The edge accepted the replace                                            | success: toast C3 |
+| No port (local mode)                                                     | C2                |
+
+What decides is whether the edge answered and accepted (requester ruling on M1,
+2026-12-16). Plain shared writes keep PR2's S8 for `BUSY` and a connection that
+ends unanswered; only Replace tells a sent write from one never sent.
+
+An accepted replace is a success even when its echo is not confirmed within 5 s,
+and even when the identity changed in the meantime: the gateway committed it, so
+C4 would be false. C4's timeout is the request's, not the echo wait's (requester
+ruling on M1, 2026-12-16). Effects run only against applied state. When the echo
+was confirmed under the same identity, the box runs the effects of every changed
+section at once, restarting the Personal Assistant only if its profile changed.
+Otherwise the reconcile that the echo queues when it lands runs them. Either way
+they run exactly once.
+
+The UI hides Replace in local mode, so only a forged command reaches the no-port
+case. It answers C2 because no approved text describes it better.
+
+> C2: "Your gateway is offline, so its settings can't be replaced now. Try again
+> when it's back."
+>
+> C3: "Gateway settings replaced with this box's."
+>
+> C4: "Your gateway couldn't replace its settings. Try again later."
+>
+> C5: "This box's saved settings can't be read, so your gateway's settings were
+> not replaced."
 
 ### Effects
 
@@ -289,6 +451,119 @@ the panel may stay on its loader. Bound sessions, runtime fallback and later run
 errors are unchanged. Gateway-held accounts usually make a slot runnable on
 every box, but that is not guaranteed for a box's local catalogue or harnesses.
 
+### On the Settings page
+
+The `settings` message carries the projection the page reads, and nothing new in
+local mode (`lib/settingSources.ts`):
+
+- `sharedSettings {state, receivedAt?}` whenever a gateway port is installed.
+  `state` is `unsupported` for an edge older than 1.19, and `live` while the
+  edge is supported, the copy is not stale and its user is the connected user. A
+  catch-up counts as `live`, so it does not flash the offline note. Anything
+  else, the boot window included, is `offline`. `receivedAt` is when the last
+  complete copy was saved.
+- `settingSources` (`"gateway"`, `"box"` or `"default"` per value path) and
+  `gatewayValues` (overridden paths with a valid gateway value), only while the
+  box follows a gateway profile.
+
+**Sources.** While `settingSources` is present, every row that renders a
+writable `shared` or `box` value shows where the value comes from
+(`SettingSourceAdornment`). Read-only, secret and OAuth rows show nothing.
+
+| Row                                     | Label              | Action                 |
+| --------------------------------------- | ------------------ | ---------------------- |
+| shared, from the gateway or its default | S1 "Gateway"       | S4 "Only on this box"  |
+| shared, overridden on this box          | S2 "This box only" | S5 "Use gateway value" |
+| box                                     | S3 "Per box"       | none                   |
+
+A model slot shows one label for its four leaves, and its action sends all four.
+The model list's `models.hidden` and `models.order` are one list on the page, so
+one label and action covers both. The model windows (`models.compactionWindows`)
+are a separate setting with their own label and action, so editing one part
+never moves the other. `settingSourceCoverage.test.tsx` mounts every section and
+fails when a shared or box value path has no label. Its exemption list gives a
+reason for each entry and is empty today.
+
+An overridden row with a gateway value shows S6, "Gateway value: {value}". The
+value reads as user decision C8 says: booleans "On" or "Off", numbers and
+strings as they are, an enum option by the label its row's own picker shows, an
+empty or absent optional value "None", and a model slot as its model's name in
+the slot picker, or its id when the picker does not list it. `json` rows show no
+S6, but keep S5. Enum labels come from the pickers themselves, not the registry
+(requester ruling on M2, 2026-12-16): Memory's learning mode reads "Off",
+"Adaptive" or "Every turn — experimental", and the default merge strategy its
+three option labels, both shared with their pickers through
+`lib/settingSources.ts`. The voice picker lists each voice by its name, so the
+hint does too. A slot's thinking level has no hint of its own.
+
+Each action is a `mutationLifecycle` entry. The control is busy until
+`mutationSettled` or the `error` with its `requestId`, and a refusal shows under
+the control. A refusal whose row has left the page is a toast instead
+(`lib/messageArrival.ts`). With no answer in 30 s the control says "The server
+did not answer. Try again.", or a toast says it when the row has left. A lost
+connection ends the busy state silently, as Schedules' Pause all does; the next
+`settings` message shows what happened.
+
+A command that never left the browser (its socket was down) waits in the send
+queue only until its terminal: a timeout withdraws it, so it never goes out on a
+later socket. That holds for every timed settings request, each withdrawing only
+its own copy. One already sent keeps whatever the box did with it. An ordinary
+save's, a skill toggle's or an integration section's timeout is a toast, "The
+server did not answer. Try again."; Pause all's stays on its control. A settings
+request keeps its owner after its terminal, so a late refusal still goes to its
+control (in place, or a toast when it has left). A settings request with no
+control of its own, or whose owner record is gone, is keyed to its toast
+(`SETTINGS_TOAST_CONTROL`), so a new chat's first send on screen, which claims
+every failure that names nothing, never takes its timeout or refusal. Every
+settings request's id starts with `settings:` (overrides, Replace,
+`updateSettings`, skill toggles, each integration section's `update*Settings`,
+Jira, Confluence and Tempo's save-and-test, which save before they test, and
+Schedules' Pause all), so once the bounded owner record (64) has dropped a
+request its refusal is still a settings toast. The other six sections'
+save-and-test answers a client-mode failure in its status, or in an `error`
+naming its integration, so it carries no request id. No settings failure, an
+ordinary save's or a skill toggle's included, is ever the viewed chat's error or
+ends its streams or run state. Neither a `settings` message (a save's echo, or a
+projection-only one: gateway link down or back, a newer copy time) nor the start
+of an ordinary save, a skill toggle or Pause all clears the chat's error, so a
+failed first send keeps its Retry. An integration section's status reply (its
+Test or Save and test result) still clears it.
+
+**Offline note.** While `state` is `offline` and the box follows a profile, the
+top of the page shows S7, with `{time}` from `receivedAt` in local time. It is a
+note in the page, not a banner (`messaging.md`). Shared edits keep failing with
+S8, and the override actions keep working. Without `receivedAt` it shows S7b
+instead, which names no time. That happens when a cold box's first cache write
+failed and the gateway then went away before a later write succeeded (user
+decision during PR3 delivery).
+
+> S7: "Can't reach your gateway. Showing the settings it last sent ({time}).
+> Shared settings can't be changed until it's back; settings only on this box
+> still can."
+>
+> S7b: "Can't reach your gateway. Showing the settings it last sent. Shared
+> settings can't be changed until it's back; settings only on this box still
+> can."
+
+**About.** With `sharedSettings` present, About shows a "Gateway settings" card
+(C1). An `unsupported` edge shows only S14. Otherwise it shows the S12 button,
+disabled with C2 below it while `offline`. The button opens the app's
+`ConfirmDialog` with S13 as its body and C6 ("Replace") to confirm. The dialog
+stays busy until the request's answer. Success closes it with the C3 toast,
+since nothing else on screen changes. An accepted Replace is a success even when
+a local effect then fails (a Personal Assistant restart, say): the effects run
+once and the failure is logged as a count, with no value. A refusal stays in the
+dialog. With no answer in 30 s it shows C4, or a C4 toast when the dialog has
+closed. A lost connection ends the busy state and leaves the dialog open. A
+Replace still waiting for the browser's socket at its timeout is withdrawn and
+never sent.
+
+> S13: "Every box connected to your gateway will use the settings saved on this
+> box, from before it followed the gateway. Settings set only on a box stay as
+> they are."
+>
+> S14: "Your gateway can't hold settings yet, so this box uses its own."
+
 ### Settings tools in client mode
 
 While active, every `settings_read` entry gains `scope`. A `value` entry also
@@ -309,8 +584,8 @@ S15 verbatim:
 "Auto-redeem"). Every box with a lead above 0 runs the sweep, and 0 turns it
 off. Because the default lead is 6 h, box scope would not by itself confine the
 sweep to one box. A shared 0 plus a "This box only" override with a lead above 0
-runs it on exactly one box; creating that override arrives with PR3's UI. The
-provider's response to a duplicate concurrent consume of one credit is
+runs it on exactly one box; the row's "Only on this box" creates that override.
+The provider's response to a duplicate concurrent consume of one credit is
 unmeasured.
 
 ## Speech conversation

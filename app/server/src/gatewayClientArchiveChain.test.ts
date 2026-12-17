@@ -25,6 +25,8 @@ const { startGateway } = await import("./gateway/gateway.ts");
 const { enrollRelay, startRelay } = await import("./relay/relay.ts");
 const { DATA_DIR } = await import("./config.ts");
 const { updateGoogleSettings } = await import("./googleSettings.ts");
+const { settingSource, settingsResolutionActive } =
+  await import("./gatewaySettingsResolution.ts");
 const { createEdgeTools } = await import("./gatewayTools/index.ts");
 const { createToolHost } = await import("./gatewayTools/host.ts");
 const { EDGE_TOOLS } = await import("./gatewayTools/tools.ts");
@@ -164,6 +166,9 @@ beforeAll(async () => {
     log: () => {},
   });
   open.push(relay);
+  // On before the link starts: the gateway's settings profile is initialized
+  // with it (Task-1652 PR3 AC6), and the box then follows that profile.
+  updateGoogleSettings({ enabled: true });
   const link = startGatewayClientLink({
     socketPath: relay.socketPath,
     relayPort: relay.port,
@@ -171,14 +176,20 @@ beforeAll(async () => {
   });
   open.push(link);
   assert.equal(await link.ready, true);
-  updateGoogleSettings({ enabled: true });
+  await vi.waitFor(
+    () => {
+      assert.equal(settingsResolutionActive(), true);
+      assert.deepEqual(settingSource("google.enabled"), { source: "gateway" });
+    },
+    { timeout: 8_000 },
+  );
 });
 
 afterAll(async () => {
-  updateGoogleSettings({ enabled: false });
   setApprovalBroadcastForTests(null);
   setAutoApprovalDrainForTests(null);
   while (open.length) await open.pop()!.close();
+  updateGoogleSettings({ enabled: false });
   vi.unstubAllGlobals();
   rmSync(home, { recursive: true, force: true });
 });

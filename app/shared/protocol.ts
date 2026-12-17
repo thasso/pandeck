@@ -7931,6 +7931,24 @@ export type WorkflowRunStartPhase =
   "naming" | "creating" | "submodules" | "started" | "failed";
 
 /**
+ * Whether the gateway's shared settings reach this box (Task-1652): `live`
+ * while it follows the gateway's current copy, `offline` while it uses the
+ * last copy it received (`receivedAt`, when it has one), `unsupported` when
+ * the gateway is too old to hold settings.
+ */
+export interface SharedSettingsStatus {
+  state: "live" | "offline" | "unsupported";
+  receivedAt?: string;
+}
+
+/**
+ * Where a setting's value comes from in gateway client mode: `gateway` is the
+ * gateway's value, `box` this box (an override of a shared path, or a per-box
+ * setting), `default` a shared path neither sets.
+ */
+export type SettingValueSource = "gateway" | "box" | "default";
+
+/**
  * The mutating commands an optimistic client correlates by `requestId`.
  *
  * The client applies the change locally before the server answers, then records
@@ -7943,6 +7961,9 @@ export type WorkflowRunStartPhase =
  * `error` carrying that id or a `mutationSettled`.
  */
 export const MUTATION_REQUEST_ID_COMMANDS = [
+  "setSettingOverride",
+  "clearSettingOverride",
+  "replaceGatewaySettings",
   "saveTask",
   "assignTaskProjects",
   "archiveTask",
@@ -8468,26 +8489,67 @@ export type ClientMessage =
   | { type: "requestSettings" }
   /** Persist a settings patch; each provided section replaces the stored one. */
   | { type: "updateSettings"; patch: Partial<AppSettings>; requestId?: string }
+  /**
+   * Gateway client mode (Task-1652): keep these shared paths on this box only,
+   * at the values it uses now. 1-64 distinct registry paths of scope
+   * `shared`; naming one leaf of a model slot applies to all four.
+   */
+  | { type: "setSettingOverride"; paths: string[]; requestId: string }
+  /** Gateway client mode: these shared paths follow the gateway again. */
+  | { type: "clearSettingOverride"; paths: string[]; requestId: string }
+  /**
+   * Gateway client mode: replace the gateway's settings profile with this
+   * box's own saved shared values; every box's overrides stay.
+   */
+  | { type: "replaceGatewaySettings"; requestId: string }
   /** Persist Jira integration settings. Secret fields are stored server-side and not echoed. */
-  | { type: "updateJiraSettings"; patch: JiraSettingsPatch }
+  | {
+      type: "updateJiraSettings";
+      patch: JiraSettingsPatch;
+      requestId?: string;
+    }
   /** Persist Jira integration settings, then test the saved credentials. */
-  | { type: "saveAndTestJiraSettings"; patch: JiraSettingsPatch }
+  | {
+      type: "saveAndTestJiraSettings";
+      patch: JiraSettingsPatch;
+      requestId?: string;
+    }
   /** Test the saved Jira credentials without exposing secret values. */
   | { type: "testJiraSettings" }
   /** Persist Confluence integration settings (its enable switch). */
-  | { type: "updateConfluenceSettings"; patch: ConfluenceSettingsPatch }
+  | {
+      type: "updateConfluenceSettings";
+      patch: ConfluenceSettingsPatch;
+      requestId?: string;
+    }
   /** Persist Confluence integration settings, then test the shared Atlassian credentials. */
-  | { type: "saveAndTestConfluenceSettings"; patch: ConfluenceSettingsPatch }
+  | {
+      type: "saveAndTestConfluenceSettings";
+      patch: ConfluenceSettingsPatch;
+      requestId?: string;
+    }
   /** Test Confluence access with the Atlassian credentials the Jira integration holds. */
   | { type: "testConfluenceSettings" }
   /** Persist Tempo integration preferences (non-secret). OAuth tokens are managed via the HTTP OAuth flow. */
-  | { type: "updateTempoSettings"; patch: TempoSettingsPatch }
+  | {
+      type: "updateTempoSettings";
+      patch: TempoSettingsPatch;
+      requestId?: string;
+    }
   /** Persist Tempo preferences, then test the saved OAuth authorization. */
-  | { type: "saveAndTestTempoSettings"; patch: TempoSettingsPatch }
+  | {
+      type: "saveAndTestTempoSettings";
+      patch: TempoSettingsPatch;
+      requestId?: string;
+    }
   /** Test the saved Tempo OAuth authorization without exposing secret values. */
   | { type: "testTempoSettings" }
   /** Persist Google Workspace OAuth settings. Secret fields are stored server-side and not echoed. */
-  | { type: "updateGoogleSettings"; patch: GoogleSettingsPatch }
+  | {
+      type: "updateGoogleSettings";
+      patch: GoogleSettingsPatch;
+      requestId?: string;
+    }
   /** Persist Google Workspace OAuth settings, then test the saved credentials. */
   | {
       type: "saveAndTestGoogleSettings";
@@ -8497,7 +8559,11 @@ export type ClientMessage =
   /** Test saved Google Workspace credentials without exposing secret values. */
   | { type: "testGoogleSettings"; checkId?: number }
   /** Persist Slack integration settings. Secret fields are stored server-side and not echoed. */
-  | { type: "updateSlackSettings"; patch: SlackSettingsPatch }
+  | {
+      type: "updateSlackSettings";
+      patch: SlackSettingsPatch;
+      requestId?: string;
+    }
   /** Persist Slack integration settings, then test the saved credentials. */
   | {
       type: "saveAndTestSlackSettings";
@@ -8507,7 +8573,11 @@ export type ClientMessage =
   /** Test saved Slack credentials without exposing secret values. */
   | { type: "testSlackSettings"; checkId?: number }
   /** Persist web-search (Brave) settings. The API key is stored server-side and not echoed. */
-  | { type: "updateBraveSettings"; patch: BraveSettingsPatch }
+  | {
+      type: "updateBraveSettings";
+      patch: BraveSettingsPatch;
+      requestId?: string;
+    }
   /** Persist web-search (Brave) settings, then verify the API key. */
   | {
       type: "saveAndTestBraveSettings";
@@ -8517,7 +8587,11 @@ export type ClientMessage =
   /** Test saved web-search (Brave) settings without exposing secret values. */
   | { type: "testBraveSettings"; checkId?: number }
   /** Persist Context7 settings. The API key is stored server-side and not echoed. */
-  | { type: "updateContext7Settings"; patch: Context7SettingsPatch }
+  | {
+      type: "updateContext7Settings";
+      patch: Context7SettingsPatch;
+      requestId?: string;
+    }
   /** Persist Context7 settings, then verify the API key. */
   | {
       type: "saveAndTestContext7Settings";
@@ -8527,7 +8601,11 @@ export type ClientMessage =
   /** Test saved Context7 settings without exposing secret values. */
   | { type: "testContext7Settings"; checkId?: number }
   /** Persist GitHub integration settings. The token is stored server-side and not echoed. */
-  | { type: "updateGithubSettings"; patch: GithubSettingsPatch }
+  | {
+      type: "updateGithubSettings";
+      patch: GithubSettingsPatch;
+      requestId?: string;
+    }
   /** Persist GitHub integration settings, then verify the token. */
   | {
       type: "saveAndTestGithubSettings";
@@ -8537,7 +8615,11 @@ export type ClientMessage =
   /** Test the saved GitHub token without exposing secret values. */
   | { type: "testGithubSettings"; checkId?: number }
   /** Persist Forgejo integration settings. The token is stored server-side and not echoed. */
-  | { type: "updateForgejoSettings"; patch: ForgejoSettingsPatch }
+  | {
+      type: "updateForgejoSettings";
+      patch: ForgejoSettingsPatch;
+      requestId?: string;
+    }
   /** Persist Forgejo integration settings, then verify the token. */
   | {
       type: "saveAndTestForgejoSettings";
@@ -9073,8 +9155,22 @@ export type ServerMessage =
       totalEntryCount: number;
       turnStatsSeed?: TurnStatsSeed;
     }
-  /** Echoed after settings are successfully persisted; the client applies these. */
-  | { type: "settings"; settings: AppSettings }
+  /**
+   * Echoed after settings are successfully persisted; the client applies these.
+   * In gateway client mode (Task-1652) it also says where shared values come
+   * from: `sharedSettings` whenever the box links to a gateway, and the other
+   * two only while the box follows an initialized gateway profile. A box
+   * without a gateway gets none of the three.
+   */
+  | {
+      type: "settings";
+      settings: AppSettings;
+      sharedSettings?: SharedSettingsStatus;
+      /** Every writable value setting's source, by registry path. */
+      settingSources?: Record<string, SettingValueSource>;
+      /** The gateway's value of each overridden path that has a valid one. */
+      gatewayValues?: Record<string, unknown>;
+    }
   /**
    * Where one queued prompt to the permanent Assistant has got to. Sent only to
    * the connection viewing that session.

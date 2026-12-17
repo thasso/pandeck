@@ -24,6 +24,9 @@ const { enrollRelay, startRelay } = await import("./relay/relay.ts");
 const { DATA_DIR } = await import("./config.ts");
 const remoteTools = await import("./remoteTools.ts");
 const { updateConfluenceSettings } = await import("./confluenceSettings.ts");
+const { saveSettings } = await import("./settingsService.ts");
+const { settingSource, settingsResolutionActive } =
+  await import("./gatewaySettingsResolution.ts");
 const { createEdgeTools } = await import("./gatewayTools/index.ts");
 const { createToolHost, FILE_BUSY } = await import("./gatewayTools/host.ts");
 const { DOWNLOAD_TEXT, confluenceDownloadAttachment } =
@@ -176,6 +179,9 @@ beforeAll(async () => {
   });
   open.push(relay);
   await gateway.clients!.userOperations.setAtlassian("thasso", CREDENTIAL);
+  // On before the link starts: the gateway's settings profile is initialized
+  // with it (Task-1652 PR3 AC6), and the box then follows that profile.
+  updateConfluenceSettings({ enabled: true });
   const link = startGatewayClientLink({
     socketPath: relay.socketPath,
     relayPort: relay.port,
@@ -183,16 +189,26 @@ beforeAll(async () => {
   });
   open.push(link);
   assert.equal(await link.ready, true);
-  updateConfluenceSettings({ enabled: true });
+  await vi.waitFor(
+    () => {
+      assert.equal(settingsResolutionActive(), true);
+      assert.deepEqual(settingSource("confluence.enabled"), {
+        source: "gateway",
+      });
+    },
+    { timeout: 8_000 },
+  );
 });
 
-afterEach(() => {
-  updateConfluenceSettings({ enabled: true });
+// While the box follows the gateway, a shared value changes through the
+// routed save, as Settings changes it.
+afterEach(async () => {
+  await saveSettings({ confluence: { enabled: true } });
 });
 
 afterAll(async () => {
-  updateConfluenceSettings({ enabled: false });
   while (open.length) await open.pop()!.close();
+  updateConfluenceSettings({ enabled: false });
   vi.unstubAllGlobals();
   rmSync(home, { recursive: true, force: true });
 });
@@ -364,7 +380,7 @@ test("the gate is checked again on the answer: Confluence turned off meanwhile s
   const sessionId = newSession();
   const running = run({ attachmentId: "att900778" }, sessionId);
   await vi.waitFor(() => assert.ok(held.has("att900778")));
-  updateConfluenceSettings({ enabled: false });
+  await saveSettings({ confluence: { enabled: false } });
   held.get("att900778")!();
   await assert.rejects(running, { message: DISABLED.confluence });
   assert.deepEqual(listSessionAttachments(sessionId), []);

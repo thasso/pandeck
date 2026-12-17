@@ -25,6 +25,8 @@ interface Descriptor<Context, Observation> {
   done?: (settled: boolean, observation?: Observation) => boolean;
   /** Opting in is domain policy, not a property of a touched topic. */
   disconnected?: (context: Context) => void;
+  /** Starts the minted id, naming the domain the write belongs to. */
+  requestIdPrefix?: string;
 }
 
 /** One identity, timer and remove-before-callback transition per write. */
@@ -65,7 +67,7 @@ export function createMutationLifecycle<
 
   return {
     start(descriptor: Descriptor<Context, Observation>): string {
-      const requestId = createClientId();
+      const requestId = `${descriptor.requestIdPrefix ?? ""}${createClientId()}`;
       pending.set(requestId, {
         ...descriptor,
         settled: false,

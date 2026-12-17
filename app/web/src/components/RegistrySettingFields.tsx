@@ -33,6 +33,7 @@ import {
   type SettingsSectionId,
 } from "@assistant/shared/settingsRegistry";
 import { CLAIMED_SETTING_PATHS } from "./settingsClaims.ts";
+import { SettingSourceAdornment } from "./SettingSourceAdornment.tsx";
 
 /** Whether the page can render `descriptor` without hand-built UI. */
 function renderable(descriptor: SettingDescriptor): boolean {
@@ -65,6 +66,10 @@ function Label({
       <FieldLabel htmlFor={id}>{descriptor.label}</FieldLabel>
       {descriptor.hint && (
         <FieldDescription>{descriptor.hint}</FieldDescription>
+      )}
+      {/* Gateway client mode: where a writable value comes from. */}
+      {descriptor.access === "value" && (
+        <SettingSourceAdornment paths={[descriptor.path]} />
       )}
     </FieldContent>
   );

@@ -15,6 +15,7 @@ import { Input } from "./ui/input.tsx";
 import { NativeSelect } from "./ui/native-select.tsx";
 import { Switch } from "./ui/switch.tsx";
 import { ErrorNote } from "./common/load.tsx";
+import { SettingSourceAdornment } from "./SettingSourceAdornment.tsx";
 
 /** Conversation and synthesis own their registry fields in the Voice section. */
 export function VoiceSettings({
@@ -123,6 +124,7 @@ export function VoiceSettings({
                 </option>
               ))}
             </NativeSelect>
+            <SettingSourceAdornment paths={["speechConversation.modelId"]} />
           </Field>
           <Field>
             <FieldLabel htmlFor="conversation-silence">
@@ -144,6 +146,9 @@ export function VoiceSettings({
               Changes apply the next time conversation starts. Unbroken speech
               is sent after two minutes.
             </FieldDescription>
+            <SettingSourceAdornment
+              paths={["speechConversation.endpointSilenceSeconds"]}
+            />
           </Field>
           <Field>
             <FieldLabel htmlFor="conversation-threads">
@@ -158,6 +163,7 @@ export function VoiceSettings({
                 saveConversation({ numThreads: Number(event.target.value) })
               }
             />
+            <SettingSourceAdornment paths={["speechConversation.numThreads"]} />
           </Field>
           <Field>
             <FieldLabel htmlFor="conversation-idle">
@@ -175,6 +181,9 @@ export function VoiceSettings({
               }
             />
             <FieldDescription>Zero keeps the model loaded.</FieldDescription>
+            <SettingSourceAdornment
+              paths={["speechConversation.idleShutdownSeconds"]}
+            />
           </Field>
         </CardContent>
       </Card>
@@ -190,6 +199,7 @@ export function VoiceSettings({
                 Conversation reads replies aloud; turning this off also hides
                 Conversation.
               </FieldDescription>
+              <SettingSourceAdornment paths={["speechSynthesis.enabled"]} />
             </FieldContent>
             <Switch
               id="synthesis-enabled"
@@ -213,6 +223,7 @@ export function VoiceSettings({
                 </option>
               ))}
             </NativeSelect>
+            <SettingSourceAdornment paths={["speechSynthesis.voice"]} />
           </Field>
           <Field>
             <FieldLabel htmlFor="synthesis-speed">Speaking speed</FieldLabel>
@@ -228,6 +239,7 @@ export function VoiceSettings({
                 saveSynthesis({ speed: next });
               }}
             />
+            <SettingSourceAdornment paths={["speechSynthesis.speed"]} />
           </Field>
           <div>
             <Button
@@ -257,6 +269,7 @@ export function VoiceSettings({
                 saveSynthesis({ numThreads: Number(event.target.value) })
               }
             />
+            <SettingSourceAdornment paths={["speechSynthesis.numThreads"]} />
           </Field>
           <Field>
             <FieldLabel htmlFor="synthesis-idle">
@@ -274,6 +287,9 @@ export function VoiceSettings({
               }
             />
             <FieldDescription>Zero keeps the model loaded.</FieldDescription>
+            <SettingSourceAdornment
+              paths={["speechSynthesis.idleShutdownSeconds"]}
+            />
           </Field>
         </CardContent>
       </Card>

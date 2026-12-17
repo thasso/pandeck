@@ -249,7 +249,16 @@ otherwise. `FailureHomes.controls` is the union of each surface's own claim
 another still shows. Without this, a pause failure landing during a staged first
 send would be read as that send's untargeted blocker and narrated by a composer
 that knows nothing about it. An error that carries no control key still falls to
-the staged send as before.
+the staged send as before. Gateway settings actions (`settings.md` "On the
+Settings page") use the same mechanism: each override control claims
+`setting-override:<paths>` while its row is on the page, and About's Replace
+dialog claims `gateway-settings-replace` while it is open. Their local 30 s
+timeouts are judged the same way, so a timeout whose control has left is a
+toast. A settings request keeps its owner after its lifecycle ends: a late
+refusal still reaches its control or a toast, and no settings refusal (an
+ordinary save's included, which stays a toast) is ever the viewed chat's error.
+Its `settings:` request id keeps that true after the bounded owner record has
+dropped it.
 
 A collection's load failure needs no claim: it is a condition, kept on the
 collection and rendered by the pane whenever the user arrives, on screen or not,

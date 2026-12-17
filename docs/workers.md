@@ -2168,8 +2168,12 @@ path above.
   restarts, every method refused `settings_unavailable` and the file untouched,
   so an unreadable profile never looks uninitialized. A profile stays when its
   user is removed, inert. Boxes resolve their shared settings from an
-  initialized profile (`settings.md` "Gateway client mode: shared settings"); no
-  box initializes or replaces one before PR3.
+  initialized profile (`settings.md` "Gateway client mode: shared settings").
+  The first box to reach an uninitialized profile initializes it from its own
+  saved settings, and About's Replace replaces it (`settings.md`
+  "Initialization" and "Replace"). The box decodes a write answer of up to
+  `2 * 512 + 1` revisions (`SETTINGS_FRAME_MAX`), the most a mode write can
+  touch, and accepts `@profile` among its ids.
 - **Box settings mirror** (1.19, Task-1652; `gatewaySettingsMirror.ts`, driven
   by `gatewayClientLink.ts`, client mode only). Shared settings resolve from it
   while the profile is initialized, and a shared save is one plain
@@ -2216,7 +2220,17 @@ path above.
   0600, atomic), written only while `current` and `supported`; a missing,
   unreadable or malformed cache (checked with the snapshot decoder's bounds) is
   no cache and the box starts cold. A cache of another user or namespace is
-  replaced by a snapshot. Logs carry counts and codes, never a value.
+  replaced by a snapshot. Logs carry counts and codes, never a value. A write
+  sent with a fence (Task-1652 PR3) goes out only while the fence's generation,
+  namespace and user are the live ones, and resolves `{applied}`: whether its
+  echo was confirmed. The copy tracks `appliedRevision`, the highest revision it
+  is known to include. Every applied frame, deletes included, raises it. A
+  committed snapshot resets it to that snapshot's own entries and applied held
+  frames; only a committed digest of the same namespace and user keeps a higher
+  earlier value. Held frames count once their catch-up commits, and frames a
+  catch-up discarded never count. An id absent from the copy counts as echoed
+  once `appliedRevision` reaches its revision, so a delete confirms too. A
+  snapshot that lost a delete's revision can still wait to the 5 s bound.
 - **Logins** (Task-1385, M11; the edge's `gateway/logins.ts`, the vault's
   `gateway/vaultLogins.ts` behind `VaultPort.login`):
   `logins.start {kind, accountId?, name?}` answers `{loginId, accountId}`; the

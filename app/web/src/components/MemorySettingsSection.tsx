@@ -43,6 +43,8 @@ import {
   zonedWallTimeToUtcMs,
 } from "../lib/timezone.ts";
 import { AgentModelFields, applyModelSlotChange } from "./AgentModelFields.tsx";
+import { SettingSourceAdornment } from "./SettingSourceAdornment.tsx";
+import { MEMORY_LEARNING_MODE_LABELS } from "../lib/settingSources.ts";
 import type { SlotModelOption } from "../lib/credentialProfiles.ts";
 import { provenanceLabel, scopeLabel } from "./LoadedMemorySection.tsx";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -98,17 +100,17 @@ const LEARNING_MODES: {
 }[] = [
   {
     id: "off",
-    label: "Off",
+    label: MEMORY_LEARNING_MODE_LABELS["off"],
     help: "No automatic model calls. Existing memories are kept and still loaded.",
   },
   {
     id: "adaptive",
-    label: "Adaptive",
+    label: MEMORY_LEARNING_MODE_LABELS["adaptive"],
     help: "High-signal turns are processed promptly; the rest are batched. Recommended.",
   },
   {
     id: "every-turn",
-    label: "Every turn — experimental",
+    label: MEMORY_LEARNING_MODE_LABELS["every-turn"],
     help: "Process every eligible exchange. Still bounded by the global ceilings below.",
   },
 ];
@@ -153,6 +155,7 @@ export function MemorySettingsSection({
         <CardContent>
           <FieldGroup>
             <SwitchField
+              settingPath="memory.loadingEnabled"
               label="Use memory (load into turns)"
               checked={m.loadingEnabled}
               onChange={(v) => save({ loadingEnabled: v })}
@@ -181,8 +184,10 @@ export function MemorySettingsSection({
                   </Field>
                 ))}
               </RadioGroup>
+              <SettingSourceAdornment paths={["memory.learningMode"]} />
             </FieldSet>
             <SwitchField
+              settingPath="memory.maintenanceEnabled"
               label="Automatic maintenance"
               checked={m.maintenanceEnabled}
               onChange={(v) => save({ maintenanceEnabled: v })}
@@ -190,6 +195,7 @@ export function MemorySettingsSection({
             />
             <div className="grid gap-4 sm:grid-cols-2">
               <NumberField
+                settingPath="memory.maxCards"
                 label="Max loaded cards"
                 value={m.maxCards}
                 min={1}
@@ -197,6 +203,7 @@ export function MemorySettingsSection({
                 onChange={(v) => save({ maxCards: v })}
               />
               <NumberField
+                settingPath="memory.maxRenderedChars"
                 label="Max rendered characters"
                 value={m.maxRenderedChars}
                 min={200}
@@ -219,6 +226,7 @@ export function MemorySettingsSection({
         <CardContent>
           <FieldGroup>
             <AgentModelFields
+              settingSlot="memory.processor"
               models={models}
               provider={m.processor.provider}
               modelId={m.processor.modelId}
@@ -248,6 +256,7 @@ export function MemorySettingsSection({
             )}
             <div className="grid gap-4 sm:grid-cols-2">
               <NumberField
+                settingPath="memory.maxCallsPerHour"
                 label="Max processor calls / hour"
                 value={m.maxCallsPerHour}
                 min={0}
@@ -255,6 +264,7 @@ export function MemorySettingsSection({
                 onChange={(v) => save({ maxCallsPerHour: v })}
               />
               <NumberField
+                settingPath="memory.maxCostPerDayUsd"
                 label="Max reported cost / day (USD)"
                 value={m.maxCostPerDayUsd}
                 min={0}
@@ -873,11 +883,14 @@ function SwitchField({
   checked,
   onChange,
   help,
+  settingPath,
 }: {
   label: string;
   checked: boolean;
   onChange: (v: boolean) => void;
   help: string;
+  /** The registry path this switch edits, for its gateway source. */
+  settingPath: string;
 }) {
   const id = useId();
   return (
@@ -885,6 +898,7 @@ function SwitchField({
       <FieldContent>
         <FieldLabel htmlFor={id}>{label}</FieldLabel>
         <FieldDescription>{help}</FieldDescription>
+        <SettingSourceAdornment paths={[settingPath]} />
       </FieldContent>
       <Switch id={id} checked={checked} onCheckedChange={onChange} />
     </Field>
@@ -912,6 +926,7 @@ function CheckField({
 function NumberField({
   label,
   onChange,
+  settingPath,
   ...input
 }: {
   label: string;
@@ -920,6 +935,8 @@ function NumberField({
   max: number;
   step?: number;
   onChange: (v: number) => void;
+  /** The registry path this field edits, for its gateway source. */
+  settingPath: string;
 }) {
   const id = useId();
   return (
@@ -931,6 +948,7 @@ function NumberField({
         {...input}
         onChange={(e) => onChange(Number(e.target.value))}
       />
+      <SettingSourceAdornment paths={[settingPath]} />
     </Field>
   );
 }
