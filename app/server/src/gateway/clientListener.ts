@@ -102,6 +102,7 @@ import {
   GATEWAY_CLIENT_VERSION,
   LOGIN_CLEAR_MINOR,
   SETTINGS_MINOR,
+  SLACK_WATCH_MINOR,
   TOOLS_CHANGED_MINOR,
   UNKNOWN_ACCOUNT,
   decodeAccountId,
@@ -120,6 +121,7 @@ import {
   decodeToolApply,
   decodeToolCall,
   decodeJiraApiRequest,
+  decodeSlackWatchRequest,
   decodeKeyedApiRequest,
   decodeTempoApiRequest,
   decodeToolPrepare,
@@ -1417,6 +1419,36 @@ export async function startClientListener(
         await integrationCall(() =>
           integrationStatusOf(integration, client.userId, check),
         ),
+      );
+    },
+    [CLIENT_METHODS.slackWatch]: async (
+      payload,
+      client,
+      signal,
+      context,
+      _uploads,
+      peerVersion,
+    ) => {
+      if (!gatewayClientSpeaks(peerVersion, SLACK_WATCH_MINOR))
+        return encodeClientMessage({ ok: false, code: "unsupported" });
+      const credential = vaultCredential(client.userId);
+      return encodeClientMessage(
+        await toolHost().slackWatch(decodeSlackWatchRequest(payload), {
+          clientId: client.id,
+          exposed: exposedFor(client, "pandeck"),
+          pastedToken: slackUserTokens,
+          credential: (readSignal) => credential("slack", readSignal),
+          signal,
+          ...(context
+            ? {
+                onSettled: (fn: () => void) =>
+                  context.onSettled(fn, {
+                    ms: deps.fileOutputMs ?? FILE_OUTPUT_MS,
+                    reason: "a slack.watch answer did not drain",
+                  }),
+              }
+            : {}),
+        }),
       );
     },
     [CLIENT_METHODS.jiraApi]: async (payload, client, signal, context) =>

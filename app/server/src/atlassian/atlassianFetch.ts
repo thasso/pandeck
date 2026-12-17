@@ -50,6 +50,9 @@ export type AtlassianProduct = "Jira" | "Confluence";
 export interface AtlassianCallOptions {
   signal?: AbortSignal;
   retry?: boolean;
+  /** Strict JSON read: bound the upstream body before parsing, and reject redirects. */
+  maxResponseBytes?: number;
+  rejectRedirects?: boolean;
 }
 
 /**
@@ -167,11 +170,22 @@ export async function atlassianFetch<T>(
           { body: upload.stream, duplex: "half", redirect: "error" }
         : { body: JSON.stringify(body) }),
   };
-  const res = await fetchWithRetry(url, init, {
-    ...(options.retry ? {} : { attempts: 1 }),
-    ...(signal ? { signal } : {}),
-  });
-  const text = await res.text();
+  const maxBytes = options.maxResponseBytes;
+  const res = await fetchWithRetry(
+    url,
+    maxBytes !== undefined || options.rejectRedirects
+      ? { ...init, redirect: "error" }
+      : init,
+    {
+      ...(options.retry ? {} : { attempts: 1 }),
+      ...(signal ? { signal } : {}),
+      ...(maxBytes === undefined ? {} : { retryBodyLimitBytes: 2048 }),
+    },
+  );
+  const text =
+    maxBytes === undefined
+      ? await res.text()
+      : await strictResponseText(res, res.ok ? maxBytes : 2048);
   if (!res.ok)
     throw new AtlassianHttpError(
       `${product} API returned HTTP ${res.status} for ${method} ${url.pathname}: ${text.slice(0, 400)}`,
@@ -184,6 +198,24 @@ export async function atlassianFetch<T>(
 /** Why a download failed, for a caller that must not repeat its message. */
 export type AtlassianDownloadReason =
   "http" | "declared_too_large" | "streamed_too_large";
+
+async function strictResponseText(
+  res: Response,
+  maxBytes: number,
+): Promise<string> {
+  const reader = res.body?.getReader();
+  if (!reader) return "";
+  try {
+    const text = await boundedText(reader, maxBytes + 1);
+    if (Buffer.byteLength(text) > maxBytes) {
+      if (!res.ok) return "";
+      throw new Error("Atlassian response exceeds the read limit.");
+    }
+    return text;
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+}
 
 /**
  * A download refusal (Task-1441 P7a, G3). The message is the one the local

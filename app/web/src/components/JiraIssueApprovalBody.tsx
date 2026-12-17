@@ -10,8 +10,9 @@
  * @useWhen Rendered by `ApprovalCard` for `body.kind === "jiraIssue"`.
  */
 import { useState } from "react";
-import { ExternalLink } from "lucide-react";
+import { ExternalLink, Eye } from "lucide-react";
 import type {
+  ApprovalCard,
   JiraIssueApprovalBody as JiraIssueApprovalBodyData,
   JiraIssueMutationItemDisplay,
   JiraSprintChangeDisplay,
@@ -26,24 +27,46 @@ import {
 } from "./ProposalText.tsx";
 import { Badge } from "@/components/ui/badge";
 import { formatPropertyDate, parsePropertyDate } from "../lib/propertyDates.ts";
+import {
+  watchReplySeed,
+  type WatchRepliesOffer,
+  type WatchReplySeed,
+} from "../lib/watches.ts";
+import { Button } from "./ui/button.tsx";
 
 type JiraItem = JiraIssueMutationItemDisplay;
 
 export function JiraIssueApprovalBody({
   body,
   onDecide,
+  card,
+  watchReplies,
 }: {
   body: JiraIssueApprovalBodyData;
   onDecide: ProposalDecide;
+  /** The card the body belongs to, for what its results offer. */
+  card?: ApprovalCard | undefined;
+  /** Where a confirmed comment can start a Watch for replies. */
+  watchReplies?: WatchRepliesOffer | undefined;
 }) {
   return (
     <ul className="flex flex-col gap-2">
+      {/* Proposals and their results keep row order; clientId is just a label. */}
       {body.items.map((item, i) => (
-        <li key={item.clientId || i}>
+        <li key={i}>
           {item.operation === "create" ? (
             <CreateItem item={item} onDecide={onDecide} />
           ) : item.operation === "comment" ? (
-            <CommentItem item={item} onDecide={onDecide} />
+            <CommentItem
+              item={item}
+              onDecide={onDecide}
+              watchSeed={
+                card && watchReplies?.sessionId === card.sessionId
+                  ? watchReplySeed(card, i)
+                  : undefined
+              }
+              onWatchReplies={watchReplies?.open}
+            />
           ) : item.operation === "rank" ? (
             <RankItem item={item} />
           ) : item.operation === "sprint" ? (
@@ -244,9 +267,13 @@ function CreateItem({
 function CommentItem({
   item,
   onDecide,
+  watchSeed,
+  onWatchReplies,
 }: {
   item: JiraItem;
   onDecide: ProposalDecide;
+  watchSeed: WatchReplySeed | undefined;
+  onWatchReplies: ((seed: WatchReplySeed) => void) | undefined;
 }) {
   const [open, setOpen] = useState(false);
   return (
@@ -258,6 +285,18 @@ function CommentItem({
       {item.commentBody ? <ClippedMarkdown text={item.commentBody} /> : null}
       <ReadFullButton label="Read full comment" onClick={() => setOpen(true)} />
       <Outcome item={item} />
+      {watchSeed && onWatchReplies ? (
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          aria-label={`Watch ${watchSeed.issueKey} for replies`}
+          onClick={() => onWatchReplies(watchSeed)}
+        >
+          <Eye />
+          Watch for replies
+        </Button>
+      ) : null}
       <ProposalDialog
         open={open}
         title={`Comment on ${item.issueKey}`}

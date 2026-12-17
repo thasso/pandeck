@@ -53,6 +53,7 @@ export const JIRA_RESULT_FIELDS = {
   item: [
     "resultIssueKey",
     "resultIssueUrl",
+    "resultCommentId",
     "warning",
     "error",
     "rankResultOrder",
@@ -76,6 +77,8 @@ export interface JiraResultRecord {
   /** A create's new key, equal to `resultIssueKey`; only for a create. */
   createdIssueKey?: string;
   resultIssueUrl?: string | null;
+  /** A comment item's posted comment ID; only on a comment that succeeded. */
+  resultCommentId?: string;
   warning?: string;
   error?: string;
   rankResultOrder?: string[];
@@ -188,6 +191,15 @@ export function buildJiraResultRecord(
     const url = vet.url(applied.resultIssueUrl, urlBacking(sent, record, vet));
     if (url !== undefined) record.resultIssueUrl = url;
   }
+  // Only a comment that succeeded carries one; a vetting refusal drops it.
+  if (
+    sent.operation === "comment" &&
+    typeof applied.error !== "string" &&
+    applied.resultCommentId !== undefined
+  ) {
+    const id = vet.identifier(applied.resultCommentId, "jiraCommentId");
+    if (id !== undefined) record.resultCommentId = id;
+  }
   if (typeof applied.warning === "string")
     record.warning = vet.text(
       applied.warning,
@@ -238,6 +250,7 @@ function recordShape(site: string): Check<JiraResultRecord> {
     resultIssueKey: opt(nullable(jiraKey)),
     createdIssueKey: opt(jiraKey),
     resultIssueUrl: opt(nullable(siteUrl(site))),
+    resultCommentId: opt(formatted("jiraCommentId")),
     warning: opt(boundedText(ITEM_WARNING_MAX)),
     error: opt(boundedText(ITEM_ERROR_MAX)),
     rankResultOrder: opt(arrayOf(jiraKey)),
@@ -266,7 +279,8 @@ function alignedWith(
  * Whether `record` is a valid record for `sent` from an edge on `site`:
  * closed, typed, formatted and capped; nested results aligned with the sent
  * arrays; a sprint result only for a sprint item; a created key only for a
- * keyless create, equal to its result key.
+ * keyless create, equal to its result key; a comment ID only for a comment
+ * item without an error.
  */
 export function checkJiraResult(
   record: unknown,
@@ -280,6 +294,11 @@ export function checkJiraResult(
   )
     return false;
   if (record.sprintResult !== undefined && sent.sprint === undefined)
+    return false;
+  if (
+    record.resultCommentId !== undefined &&
+    (sent.operation !== "comment" || record.error !== undefined)
+  )
     return false;
   if (typeof record.resultIssueUrl === "string" && !linkBacked(sent, record))
     return false;
@@ -304,6 +323,8 @@ export function mergeJiraResult(
   else card.resultIssueKey = record.resultIssueKey;
   if (record.resultIssueUrl === undefined) delete card.resultIssueUrl;
   else card.resultIssueUrl = record.resultIssueUrl;
+  if (record.resultCommentId === undefined) delete card.resultCommentId;
+  else card.resultCommentId = record.resultCommentId;
   if (record.warning === undefined) delete card.warning;
   else card.warning = record.warning;
   if (record.error === undefined) delete card.error;

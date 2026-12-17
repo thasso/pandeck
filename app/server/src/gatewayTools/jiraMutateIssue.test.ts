@@ -321,6 +321,50 @@ test("a created issue answers its key and browse link; the summary is the core's
   });
 });
 
+test("a posted comment answers Jira's comment ID; the summary names it", async () => {
+  stubJiraFetch((request) => fakeJiraAnswer(request));
+  const answer = await mutate([OPERATIONS[4]![1]]);
+  assert.ok(answer.ok);
+  assert.deepEqual(JSON.parse(answer.text), {
+    summary: "Applied 1 change(s); comment 1 on STAR-1",
+    url: "https://acme.atlassian.net/browse/STAR-1",
+    items: [
+      {
+        operation: "comment",
+        issueKey: "STAR-1",
+        ok: true,
+        url: "https://acme.atlassian.net/browse/STAR-1",
+        commentId: "1",
+      },
+    ],
+  });
+});
+
+test("a comment ID is projected only for a confirmed comment with a vetted ID", () => {
+  const comment = (patch: Partial<JiraIssueMutationItemDisplay>) =>
+    item({ operation: "comment", commentBody: "Hi", ...patch });
+  const result = project(
+    {
+      items: [
+        comment({ resultCommentId: "10042" }),
+        comment({ resultCommentId: "10042x" }),
+        comment({ resultCommentId: "0" }),
+        comment({ resultCommentId: "10042", error: "Refused" }),
+        comment({}),
+        item({ resultCommentId: "10042" }),
+      ],
+      warnings: [],
+      succeeded: 4,
+      resultSummary: "Applied 4 change(s); 2 failed",
+    },
+    FAKE,
+  );
+  assert.deepEqual(
+    result.items.map((row) => row.commentId),
+    ["10042", undefined, undefined, undefined, undefined, undefined],
+  );
+});
+
 test("an opaque fields object is data: __proto__ pollutes nothing and is sent as the local core sends it", async () => {
   const input = JSON.parse(
     '{"items":[{"issue":"STAR-1","fields":{"__proto__":{"x":1},"customfield_1":"a"}}]}',

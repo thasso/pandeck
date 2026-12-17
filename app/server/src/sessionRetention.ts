@@ -14,9 +14,10 @@
  * shared predicate it keeps its hands off a session someone is currently
  * viewing (no tab ever loses the conversation it is looking at) and off every
  * role session a working-set Workflow Run still owns, even one that is idle
- * between steps. The store rechecks the DURABLE half — scope, tombstone,
- * archive state, settlement age, acknowledged outcome revision — inside the
- * one write transaction ({@link sessionStore.archiveSettledBatch}).
+ * between steps, and off targets of unexpired active Watches. The store
+ * rechecks the DURABLE half — scope, tombstone, archive state, settlement
+ * age, acknowledged outcome revision — inside the one write transaction
+ * ({@link sessionStore.archiveSettledBatch}).
  *
  * Best-effort, like Task retention: the sweep runs at boot and hourly, one
  * invocation at a time, and a failure is logged and retried by the next run
@@ -29,8 +30,9 @@ import {
   type WorkflowRunCard,
 } from "@assistant/shared";
 import { sessionStore } from "./db/sessionStore.ts";
-import { cancelHeldForArchivedSessions } from "./heldDirectPeers.ts";
+import { watchExpired, watchStore } from "./db/watchStore.ts";
 import { listRuns } from "./db/workflowStore.ts";
+import { cancelHeldForArchivedSessions } from "./heldDirectPeers.ts";
 import { workflowRunCardFor, workflowRunSummaryOf } from "./workflowRuns.ts";
 
 /**
@@ -50,6 +52,8 @@ export interface SessionArchiveContext {
   viewed: ReadonlySet<string>;
   /** Role sessions a working-set Workflow Run owns. */
   runOwned: ReadonlySet<string>;
+  /** Targets of active, unexpired Watches, including pending deliveries. */
+  watchTargets: ReadonlySet<string>;
 }
 
 /**
@@ -69,7 +73,12 @@ export function selectSettledArchiveCandidates(
   for (const row of rows) {
     if (row.archived) continue;
     if (row.settledAt === undefined || row.settledAt > cutoff) continue;
-    if (ctx.viewed.has(row.id) || ctx.runOwned.has(row.id)) continue;
+    if (
+      ctx.viewed.has(row.id) ||
+      ctx.runOwned.has(row.id) ||
+      ctx.watchTargets.has(row.id)
+    )
+      continue;
     if (settleBlockedReason(row) !== undefined) continue;
     ids.push(row.id);
   }
@@ -121,6 +130,12 @@ export async function sweepSettledSessionArchive(
       now,
       viewed: hub.viewedSessionIds(),
       runOwned: workflowRunOwnedSessionIds(),
+      watchTargets: new Set(
+        watchStore
+          .all()
+          .filter((row) => row.state === "active" && !watchExpired(row, now))
+          .map((row) => row.sessionId),
+      ),
     });
     const archived = sessionStore.archiveSettledBatch(
       candidates,

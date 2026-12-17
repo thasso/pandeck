@@ -1,0 +1,300 @@
+/**
+ * @module watches
+ * @purpose The pure reads behind the Watch surfaces (`docs/watches.md`): the
+ *   control key a write is tracked under, the labels the inspector, page and
+ *   detail share, the Current/Ended filter, the header chip's set and the
+ *   edit form's changed fields.
+ * @intent Framework-free, so the three surfaces say the same thing and the
+ *   rules are tested without a DOM.
+ */
+import type { ApprovalCard } from "@assistant/shared";
+import {
+  confirmedJiraComment,
+  isJiraMutationItemIndex,
+} from "@assistant/shared/jiraMutation";
+import {
+  jiraSiteOf,
+  SLACK_CHANNEL_ID,
+  SLACK_TS,
+  SLACK_USER_ID,
+  watchEnded,
+  type SlackWatchCreate,
+  type WatchCommand,
+  type WatchDelivery,
+  type WatchDetail,
+  type WatchEdit,
+  type WatchPostedComment,
+  type WatchSummary,
+} from "@assistant/shared/watches";
+
+/** The key a write's pending, failed and settled state is tracked under. */
+export function watchControlKey(command: WatchCommand): string {
+  if (command.kind === "create") return `create:${command.sessionId}`;
+  if (command.kind === "update") return `edit:${command.id}`;
+  return command.id;
+}
+
+export const WATCH_STATE_LABEL: Record<WatchSummary["state"], string> = {
+  active: "Active",
+  paused: "Paused",
+  completed: "Completed",
+  expired: "Expired",
+};
+
+export const WATCH_DELIVERY_LABEL: Record<WatchDelivery["state"], string> = {
+  pending: "Waiting to prompt the session",
+  delivering: "Turn in progress",
+  delivered: "Turn completed",
+  interrupted: "Delivery interrupted",
+  failed: "Turn did not complete",
+  uncertain: "Admission uncertain",
+  expired: "Expired before delivery",
+};
+
+export const WATCH_FREQUENCY_LABEL: Record<WatchSummary["frequency"], string> =
+  {
+    once: "On the first match",
+    continuous: "On new matches",
+  };
+
+const stamp = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
+export function formatWatchTime(ms: number): string {
+  return stamp.format(ms);
+}
+
+export function watchSourceLabel(source: WatchSummary["source"]): string {
+  return source.kind === "jiraComment" ? source.issueKey : "Slack thread";
+}
+
+export function watchCheckedLabel(watch: WatchSummary): string {
+  return watch.lastCheckedAtMs === undefined
+    ? "Not checked yet"
+    : `Checked ${formatWatchTime(watch.lastCheckedAtMs)}`;
+}
+
+/** Something the user should look at: a failing check or a stuck delivery. */
+export function watchNeedsAttention(watch: WatchSummary): boolean {
+  if (watchEnded(watch)) return false;
+  const delivery = watch.delivery?.state;
+  return (
+    Boolean(watch.checkError) ||
+    delivery === "failed" ||
+    delivery === "uncertain" ||
+    (delivery === "pending" && Boolean(watch.delivery?.detail))
+  );
+}
+
+export type WatchFilter = "current" | "ended";
+
+/** The page's rows: Current (active and paused) or Ended, attention first. */
+export function visibleWatches(
+  watches: readonly WatchSummary[],
+  filter: WatchFilter,
+): WatchSummary[] {
+  return watches
+    .filter((watch) => watchEnded(watch) === (filter === "ended"))
+    .sort(
+      (a, b) =>
+        Number(watchNeedsAttention(b)) - Number(watchNeedsAttention(a)) ||
+        a.name.localeCompare(b.name),
+    );
+}
+
+/** The active Watches of one session, for its header chip. */
+export function activeWatchesForSession(
+  watches: readonly WatchSummary[],
+  sessionId: string,
+): WatchSummary[] {
+  return watches.filter(
+    (watch) => watch.sessionId === sessionId && watch.state === "active",
+  );
+}
+
+export interface WatchDraft {
+  name: string;
+  prompt: string;
+  frequency: WatchSummary["frequency"];
+  /** `datetime-local` text in the browser's zone; empty for none. */
+  expiry: string;
+}
+
+/** The fields a form changed, each as the user entered it. */
+export type WatchPatch = Partial<WatchDraft>;
+
+function pad(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+/** An instant as a `datetime-local` value in the browser's zone. */
+export function localDateTimeValue(ms: number): string {
+  const date = new Date(ms);
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(
+    date.getDate(),
+  )}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/**
+ * The saved settings as of one detail read. Never mixed with the summary:
+ * that may be older or newer than the version an edit has to name.
+ */
+export function watchSettings(detail: WatchDetail): WatchDraft {
+  return {
+    name: detail.name,
+    prompt: detail.prompt,
+    frequency: detail.frequency,
+    expiry:
+      detail.expiresAtMs === undefined
+        ? ""
+        : localDateTimeValue(detail.expiresAtMs),
+  };
+}
+
+/** The update a patch asks for. */
+export function watchEditOf(patch: WatchPatch): WatchEdit {
+  const edit: WatchEdit = {};
+  if (patch.name !== undefined) edit.name = patch.name;
+  if (patch.prompt !== undefined) edit.prompt = patch.prompt;
+  if (patch.frequency !== undefined) edit.frequency = patch.frequency;
+  if (patch.expiry !== undefined)
+    edit.expiresAtMs = patch.expiry ? new Date(patch.expiry).getTime() : null;
+  return edit;
+}
+
+/**
+ * A Watch for replies after one comment a session's Jira card confirmed
+ * posting: where the shortcut's create form starts. The server reads the
+ * card again and refuses a create that names anything else.
+ */
+export interface WatchReplySeed extends WatchPostedComment {
+  sessionId: string;
+  site: string;
+  issueKey: string;
+  commentId: string;
+}
+
+/**
+ * The seed a card item offers, only for an approved card's comment that Jira
+ * confirmed with its own ID, on a plain HTTPS site.
+ */
+export function watchReplySeed(
+  card: ApprovalCard,
+  itemIndex: number,
+): WatchReplySeed | undefined {
+  if (
+    !isJiraMutationItemIndex(itemIndex) ||
+    card.body.kind !== "jiraIssue" ||
+    card.decision !== "approved" ||
+    (card.status !== "executed" && card.status !== "failed")
+  )
+    return undefined;
+  const item = card.body.items[itemIndex];
+  const posted = item && confirmedJiraComment(item);
+  const site = jiraSiteOf(card.body.jiraHost);
+  if (!posted || !site) return undefined;
+  return {
+    sessionId: card.sessionId,
+    approvalId: card.id,
+    itemIndex,
+    site,
+    ...posted,
+  };
+}
+
+/** Who a Watch matches, as the create form's author field holds it. */
+export type WatchAuthorChoice =
+  /** Anyone; `query` is search text typed but not chosen from. */
+  | { kind: "any"; query: string }
+  | { kind: "person"; accountId: string; displayName: string; site: string }
+  | { kind: "id"; accountId: string };
+
+/**
+ * The create fields an author choice gives, or why it can't be sent. Typed
+ * search text that wasn't chosen never widens the Watch to any author, and a
+ * person found on another site than the posted comment's never goes out.
+ */
+export function watchAuthorFields(
+  choice: WatchAuthorChoice,
+  originSite?: string,
+): { authorAccountId?: string; site?: string } | { error: string } {
+  if (choice.kind === "any")
+    return choice.query.trim()
+      ? {
+          error:
+            "Choose a person from the results, or clear the search to match any author.",
+        }
+      : {};
+  if (choice.kind === "id") {
+    const accountId = choice.accountId.trim();
+    return accountId ? { authorAccountId: accountId } : {};
+  }
+  if (originSite !== undefined && choice.site !== originSite)
+    return {
+      error: `That person was found on ${choice.site}, not ${originSite} where the comment was posted. Choose the author again.`,
+    };
+  return { authorAccountId: choice.accountId, site: choice.site };
+}
+
+/**
+ * A chat that can create Watches for its session: the only place a Jira
+ * card's **Watch for replies** appears, and only on that session's cards.
+ */
+export interface WatchRepliesOffer {
+  sessionId: string;
+  open: (seed: WatchReplySeed) => void;
+}
+
+/** The Slack fields of the create form, as typed. */
+export interface SlackWatchDraft {
+  channelId: string;
+  threadTs: string;
+  actorUserId: string;
+  start: SlackWatchCreate["start"];
+}
+
+/**
+ * The Slack create fields a draft gives, or the first field that can't be
+ * sent and why. Exact IDs only: a link, a name or a rounded timestamp is
+ * refused rather than guessed from, and an empty user filter means anyone
+ * but the connected account.
+ */
+export function slackWatchFields(
+  draft: SlackWatchDraft,
+):
+  | Pick<
+      SlackWatchCreate,
+      "source" | "channelId" | "threadTs" | "actorUserId" | "start"
+    >
+  | { error: string; field: "channel" | "thread" | "actor" } {
+  const channelId = draft.channelId.trim();
+  const threadTs = draft.threadTs.trim();
+  const actorUserId = draft.actorUserId.trim();
+  if (!SLACK_CHANNEL_ID.test(channelId))
+    return {
+      field: "channel",
+      error:
+        "Enter the conversation ID: C, G or D followed by capital letters and digits.",
+    };
+  if (!SLACK_TS.test(threadTs))
+    return {
+      field: "thread",
+      error:
+        "Enter the root timestamp with a dot and six digits after it, like 1717426730.000100.",
+    };
+  if (actorUserId && !SLACK_USER_ID.test(actorUserId))
+    return {
+      field: "actor",
+      error:
+        "Enter a member ID: U or W followed by capital letters and digits.",
+    };
+  return {
+    source: "slackThreadReply",
+    channelId,
+    threadTs,
+    ...(actorUserId ? { actorUserId } : {}),
+    start: draft.start,
+  };
+}

@@ -103,6 +103,9 @@ function SidebarStory({ scenario, section, mobile, width }: SidebarStoryProps) {
         scheduleListError={null}
         onRetrySchedules={noop}
         onOpenSchedule={noop}
+        watches={[]}
+        watchesSelected={false}
+        onOpenWatches={noop}
         onLoadWorktrees={noop}
         onOpenWorktree={noop}
         onStartSessionInWorktree={noop}

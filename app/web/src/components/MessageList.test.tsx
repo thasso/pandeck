@@ -1155,6 +1155,44 @@ describe("MessageList prompt origins", () => {
     );
   });
 
+  it("labels a Slack Watch turn and only links valid reply locators from its origin", () => {
+    const reply = {
+      kind: "slackThreadReply",
+      channelId: "C123",
+      threadTs: "1717426730.000001",
+      ts: "1717426730.000002",
+      userId: "U123",
+    } as const;
+    render({
+      id: "watch-turn",
+      role: "user",
+      blocks: [{ kind: "text", text: "Assess the reply." }],
+      promptOrigin: {
+        kind: "watch",
+        watchId: "w1",
+        eventId: "b1",
+        name: "Thread response",
+        count: 2,
+        replies: [reply, { ...reply, channelId: "https://untrusted.test" }],
+      },
+    });
+    const row = [...container.querySelectorAll("button")].find((button) =>
+      button
+        .getAttribute("aria-label")
+        ?.startsWith("Slack Watch: Thread response:"),
+    )!;
+    expect(row).toBeDefined();
+    act(() => row.click());
+    expect(container.textContent).toContain("2 Slack replies matched");
+    expect(
+      [...container.querySelectorAll('a[href^="https://"]')].map((link) =>
+        link.getAttribute("href"),
+      ),
+    ).toEqual([
+      "https://app.slack.com/archives/C123/p1717426730000002?thread_ts=1717426730.000001&cid=C123",
+    ]);
+  });
+
   function scheduledMessage(scheduleId: string): DisplayMessage {
     return {
       id: `scheduled-turn-${scheduleId}`,

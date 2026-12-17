@@ -16,6 +16,7 @@ import { Composer } from "./Composer.tsx";
 import { FloatingComposerDock } from "./FloatingComposerDock.tsx";
 import { SessionWorktreeMissingBanner } from "./SessionWorktreeMissingBanner.tsx";
 import { TaskLiveSourceProvider } from "./TaskLiveState.tsx";
+import { WatchReplyDialog } from "./watches/WatchCreateDialog.tsx";
 
 let messageListPreload: Promise<typeof import("./MessageList.tsx")> | null =
   null;
@@ -174,6 +175,16 @@ export function SessionChat({
     </>
   );
 
+  // Only a chat that can send for its session can create its Watch; a
+  // read-only preview neither offers nor opens one.
+  const watchReply =
+    showComposer && chat.watchReply ? (
+      <WatchReplyDialog {...chat.watchReply} />
+    ) : null;
+  const transcriptProps = showComposer
+    ? transcript
+    : { ...transcript, watchReplies: undefined };
+
   if (pendingPanel)
     return (
       <>
@@ -192,7 +203,7 @@ export function SessionChat({
           <Profiler id="Transcript" onRender={recordTranscriptRender}>
             <Suspense fallback={<TranscriptChunkFallback />}>
               <TaskLiveSourceProvider source={chat.taskLiveSource}>
-                <MessageList {...chat.transcript} {...transcript} />
+                <MessageList {...chat.transcript} {...transcriptProps} />
               </TaskLiveSourceProvider>
             </Suspense>
           </Profiler>
@@ -201,6 +212,7 @@ export function SessionChat({
           <>
             {dockLead}
             {composerEl}
+            {watchReply}
           </>
         }
       />

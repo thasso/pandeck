@@ -203,6 +203,32 @@ export const GRANTABLE_OPERATIONS: readonly GrantableOperation[] = [
     "Create, change, switch on or off and delete Schedules for other sessions, and change any Schedule this session does not control. For new-session Schedules: rename, retime, switch on or off and delete. Never creates a new-session Schedule or changes what one runs — its prompt, target or runtime.",
   ),
   op(
+    "watch:create",
+    "Watches: create",
+    "Create Watches that prompt this session.",
+  ),
+  op(
+    "watch:update",
+    "Watches: edit",
+    "Change the name, prompt, run setting or expiry of Watches that prompt this session.",
+  ),
+  op(
+    "watch:pause",
+    "Watches: pause",
+    "Pause Watches that prompt this session and hold their pending matches.",
+  ),
+  op(
+    "watch:resume",
+    "Watches: resume",
+    "Resume Watches that prompt this session, including matches from during the pause.",
+  ),
+  op(
+    "watch:delete",
+    "Watches: remove",
+    "Remove Watches that prompt this session, along with their pending matches and history.",
+    true,
+  ),
+  op(
     "gmailArchive",
     "Gmail: archive mail",
     "Archive the messages a card lists.",
@@ -305,6 +331,9 @@ export function approvalGrantKeys(body: ApprovalBody): string[] {
         body.items.every((item) => item.authority === "grant")
       )
         keys.add("schedule");
+      break;
+    case "watchChange":
+      if (body.grantEligible) keys.add(`watch:${body.operation}`);
       break;
     case "approvalGrantsRequest":
       // Never granted: only the user's click may grant or raise what a request

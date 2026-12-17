@@ -472,6 +472,8 @@ const GATEWAY_ALLOWED = new Set([
   // The search-type rule `github.api` and ticket search share (Task-1448).
   "githubSearchType.ts",
   "privateJsonFile.ts",
+  // The import-free closed request and answer for slack.watch.
+  "slackWatchContract.ts",
   "workerProtocol/codec.ts",
   "workerProtocol/connection.ts",
   "workerProtocol/inProcessTransport.ts",
@@ -814,6 +816,9 @@ const GATEWAY_TOOLS_ALLOWED = new Set([
   "slackFileRead.ts",
   "slackMetadataCache.ts",
   "slackRead.ts",
+  "slackWatchContract.ts",
+  "slackWatchRead.ts",
+  "slackWebApi.ts",
   "slackUrls.ts",
   "writeScope.ts",
   "@assistant/shared/confluenceMutation",

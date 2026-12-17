@@ -1,3 +1,5 @@
+import type { WatchEventRefs } from "../watches.ts";
+
 /**
  * How a turn reached the session. Prompted turns carry this on their `user`
  * entry; a provider-initiated turn has no user entry and carries it on the
@@ -66,4 +68,11 @@ export type PromptOrigin =
       occurrenceId: string;
       /** The occurrence's scheduled instant, never the delivery time. */
       dueAtMs: number;
-    }; // one occurrence of a Schedule (`docs/schedules.md`)
+    } // one occurrence of a Schedule (`docs/schedules.md`)
+  | (WatchEventRefs & {
+      kind: "watch";
+      watchId: string;
+      eventId: string;
+      name: string;
+      count: number;
+    });

@@ -1867,6 +1867,7 @@ test("unhandled updates of a coordinator-owned, a born-user-owned and a handed-b
         now: Date.now(),
         viewed: new Set(),
         runOwned: new Set(),
+        watchTargets: new Set(),
       }),
       [],
       `${ownership}: auto-archive keeps it`,

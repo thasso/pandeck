@@ -140,6 +140,8 @@ interface ProjectedItem {
   ok: boolean;
   url?: string;
   createdKey?: string;
+  /** A posted comment's ID, only for a comment that succeeded. */
+  commentId?: string;
   warning?: string;
   error?: string;
 }
@@ -171,7 +173,8 @@ function operationOf(item: JiraIssueMutationItemDisplay): Operation {
  * The applied items as the caller's answer: every string capped and vetted,
  * keys and links vetted on their raw values. A shrink guard keeps the
  * serialized result within `budget` (unreachable at these caps) in a fixed
- * order, never removing a row's operation, key, outcome or created key.
+ * order, never removing a row's operation, key, outcome, created key or
+ * comment ID.
  */
 export function projectMutationResult(
   applied: {
@@ -198,12 +201,21 @@ export function projectMutationResult(
       item.operation === "create"
         ? vettedKey(item.resultIssueKey, credential)
         : undefined;
+    const commentId =
+      item.operation === "comment" && typeof item.error !== "string"
+        ? vettedIdentifier(
+            item.resultCommentId,
+            credential,
+            IDENTIFIER_FORMATS.jiraCommentId,
+          )
+        : undefined;
     return {
       operation: operationOf(item),
       issueKey: issueKey ?? null,
       ok: typeof item.error !== "string",
       ...(url !== undefined ? { url } : {}),
       ...(createdKey !== undefined ? { createdKey } : {}),
+      ...(commentId !== undefined ? { commentId } : {}),
       ...(typeof item.warning === "string"
         ? {
             warning: projectText(

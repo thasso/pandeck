@@ -212,7 +212,14 @@ describe("Task-route socket load scenario", () => {
     expect(sentOf(first, "subscribe")).toEqual([
       {
         type: "subscribe",
-        topics: ["sessions", "schedules", "tasks", "projects", "workflow"],
+        topics: [
+          "sessions",
+          "schedules",
+          "watches",
+          "tasks",
+          "projects",
+          "workflow",
+        ],
       },
     ]);
     expect(sentOf(first, "listTasks")).toEqual([]);
@@ -245,6 +252,7 @@ describe("Task-route socket load scenario", () => {
     expect(sentOf(second, "subscribe")[0]!.topics).toEqual([
       "sessions",
       "schedules",
+      "watches",
       "tasks",
       "projects",
       "workflow",
@@ -286,7 +294,14 @@ describe("Task-route socket load scenario", () => {
     expect(sentOf(socket, "subscribe")).toEqual([
       {
         type: "subscribe",
-        topics: ["sessions", "schedules", "tasks", "projects", "workflow"],
+        topics: [
+          "sessions",
+          "schedules",
+          "watches",
+          "tasks",
+          "projects",
+          "workflow",
+        ],
         digests: ["tasks"],
       },
     ]);

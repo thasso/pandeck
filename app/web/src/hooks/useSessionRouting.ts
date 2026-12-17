@@ -97,6 +97,12 @@ export type Route =
    */
   | { name: "schedules"; id?: string }
   /**
+   * Watches browse beside Schedules, in that section (`docs/watches.md`). The
+   * index is a real page reached from the Schedules surfaces, not a section
+   * index route, so on a phone it is an object screen.
+   */
+  | { name: "watches"; id?: string }
+  /**
    * The Pull Requests section. Addressing ONE pull request takes the same four
    * components the server joins on: project, provider, repository (`owner/repo`)
    * and number (`docs/pull-requests.md`). Every repository numbers from 1, one
@@ -172,6 +178,12 @@ export const SCHEDULES_PATH = "/schedules";
 
 export function schedulePath(id: string): string {
   return `${SCHEDULES_PATH}/${encodeURIComponent(id)}`;
+}
+
+export const WATCHES_PATH = "/watches";
+
+export function watchPath(id: string): string {
+  return `${WATCHES_PATH}/${encodeURIComponent(id)}`;
 }
 
 const PULL_REQUESTS_PATH = "/pull-requests";
@@ -325,6 +337,16 @@ export function parseRoute(pathAndSearch: string): Route {
   const scheduleDetail = pathname.match(/^\/schedules\/([^/]+)\/?$/);
   if (scheduleDetail?.[1])
     return { name: "schedules", id: decodeURIComponent(scheduleDetail[1]) };
+  if (pathname === WATCHES_PATH || pathname === `${WATCHES_PATH}/`)
+    return { name: "watches" };
+  const watchDetail = pathname.match(/^\/watches\/([^/]+)\/?$/);
+  if (watchDetail?.[1]) {
+    try {
+      return { name: "watches", id: decodeURIComponent(watchDetail[1]) };
+    } catch {
+      return { name: "watches" };
+    }
+  }
   if (pathname === PULL_REQUESTS_PATH || pathname === `${PULL_REQUESTS_PATH}/`)
     return { name: "pullRequests" };
   const pullRequestDetail = pathname.match(
@@ -486,6 +508,8 @@ function routeKey(route: Route): string {
     return route.id ? `initiatives:${route.id}` : "initiatives";
   if (route.name === "schedules")
     return route.id ? `schedules:${route.id}` : "schedules";
+  if (route.name === "watches")
+    return route.id ? `watches:${route.id}` : "watches";
   if (route.name === "pullRequests")
     return route.number === undefined
       ? "pullRequests"
@@ -586,6 +610,7 @@ export function routeInspectsSession(route: Route): boolean {
     case "projects":
     case "initiatives":
     case "schedules":
+    case "watches":
     case "pullRequests":
     case "worktrees":
     case "knowledge":
@@ -609,6 +634,7 @@ function routeMatchesServer(
     route.name === "projects" ||
     route.name === "initiatives" ||
     route.name === "schedules" ||
+    route.name === "watches" ||
     route.name === "pullRequests" ||
     route.name === "worktrees" ||
     route.name === "knowledge" ||
@@ -732,6 +758,7 @@ export function useSessionRouting({
       route.name === "projects" ||
       route.name === "initiatives" ||
       route.name === "schedules" ||
+      route.name === "watches" ||
       route.name === "pullRequests" ||
       route.name === "worktrees" ||
       route.name === "knowledge" ||
@@ -794,6 +821,7 @@ export function useSessionRouting({
       route.name === "projects" ||
       route.name === "initiatives" ||
       route.name === "schedules" ||
+      route.name === "watches" ||
       route.name === "pullRequests" ||
       route.name === "worktrees" ||
       route.name === "knowledge" ||

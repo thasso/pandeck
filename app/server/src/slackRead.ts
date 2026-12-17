@@ -3,7 +3,7 @@
  * `slack_conversation_read`, `slack_thread_read` and `slack_unread` run here
  * for Pandeck's local tools (`tools/slack/slackTools.ts`) and the gateway edge
  * alike; `slack_file_read` runs in `slackFileRead.ts` on its helpers.
- * This module imports only `node:`, `slackUrls.ts`,
+ * This module imports only `node:`, `slackUrls.ts`, `slackWebApi.ts`,
  * `slackMetadataCache.ts` and `@assistant/shared/zonedTime`, never server
  * state: the caller hands in the config and the call's signal.
  *
@@ -18,6 +18,19 @@ import {
   type SlackMetadataCache,
 } from "./slackMetadataCache.ts";
 import { isSlackPrivateDownloadHost } from "./slackUrls.ts";
+import {
+  SlackAnswerError,
+  SlackApiError,
+  slackApi,
+  type SlackMethod,
+} from "./slackWebApi.ts";
+export {
+  SlackAnswerError,
+  SlackApiError,
+  SlackHttpError,
+  retryAfterSeconds,
+  slackApi,
+} from "./slackWebApi.ts";
 
 /** What one call reads Slack as. */
 export interface SlackReadConfig {
@@ -47,18 +60,6 @@ export interface SlackReadDeps {
   cache?: SlackReadCache | undefined;
 }
 
-/** The methods the core calls, `files.info` for the file read (`slackFileRead.ts`). */
-export type SlackMethod =
-  | "search.messages"
-  | "conversations.history"
-  | "conversations.replies"
-  | "conversations.list"
-  | "conversations.members"
-  | "users.list"
-  | "users.info"
-  | "usergroups.list"
-  | "files.info";
-
 /** Why a read refused its input or could not pick one Slack object. */
 export type SlackReadRefusalCode =
   | "query_empty"
@@ -85,41 +86,7 @@ export class SlackReadRefusal extends Error {
   }
 }
 
-/** Slack answered `ok: false`; `code` is Slack's `error` string. */
-export class SlackApiError extends Error {
-  constructor(
-    readonly method: SlackMethod,
-    readonly code: string,
-  ) {
-    super(`Slack API ${method} failed: ${code}`);
-  }
-}
-
-/**
- * Slack answered a non-2xx status. `retryAfterS` is a 429's `Retry-After`
- * when it is 1-3600 whole seconds; the local message holds the raw header or
- * a body excerpt.
- */
-export class SlackHttpError extends Error {
-  constructor(
-    readonly method: SlackMethod,
-    readonly status: number,
-    readonly retryAfterS: number | undefined,
-    localMessage: string,
-  ) {
-    super(localMessage);
-  }
-}
-
-/** Slack's answer was unusable (not JSON, a conversation without an id). */
-export class SlackAnswerError extends Error {}
-
 type DetailLevel = "compact" | "standard" | "full";
-type SlackApiResponse = Record<string, any> & {
-  ok?: boolean;
-  error?: string;
-  response_metadata?: { next_cursor?: string };
-};
 type SlackConversation = {
   id?: string;
   name?: string;
@@ -891,64 +858,6 @@ function forDetail(
     attachments: message.attachments,
   });
   return common;
-}
-
-/** The `Retry-After` header as 1-3600 whole seconds, else `undefined`. */
-export function retryAfterSeconds(header: string | null): number | undefined {
-  if (header === null || !/^\d{1,4}$/.test(header)) return undefined;
-  const seconds = Number(header);
-  return seconds >= 1 && seconds <= 3600 ? seconds : undefined;
-}
-
-/** One Web API call: `POST https://slack.com/api/<method>`, redirects refused. */
-export async function slackApi(
-  method: SlackMethod,
-  params: Record<string, unknown>,
-  config: Pick<SlackReadConfig, "token">,
-  ctx: SlackReadDeps,
-): Promise<SlackApiResponse> {
-  if (ctx.signal?.aborted) throw new Error("Slack request aborted.");
-  const body = new URLSearchParams();
-  for (const [key, value] of Object.entries(params))
-    if (value !== undefined && value !== null && value !== "")
-      body.set(key, String(value));
-  const response = await fetch(`https://slack.com/api/${method}`, {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${config.token}`,
-      "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
-      "user-agent": "personal-assistant-slack/1.0",
-    },
-    body,
-    redirect: "error",
-    ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-  });
-  const text = await response.text();
-  if (response.status === 429) {
-    const retryAfter = response.headers.get("retry-after");
-    throw new SlackHttpError(
-      method,
-      429,
-      retryAfterSeconds(retryAfter),
-      `Slack rate limited ${method}; retry after ${retryAfter ?? "unknown"} seconds.`,
-    );
-  }
-  if (!response.ok)
-    throw new SlackHttpError(
-      method,
-      response.status,
-      undefined,
-      `Slack HTTP ${response.status} for ${method}: ${truncate(text, 500)}`,
-    );
-  let json: SlackApiResponse;
-  try {
-    json = JSON.parse(text) as SlackApiResponse;
-  } catch {
-    throw new SlackAnswerError(`Slack returned invalid JSON for ${method}.`);
-  }
-  if (!json.ok)
-    throw new SlackApiError(method, String(json.error ?? "unknown_error"));
-  return json;
 }
 
 async function fetchPages(

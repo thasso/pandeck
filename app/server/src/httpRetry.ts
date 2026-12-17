@@ -184,6 +184,24 @@ async function discardRetryBody(
   }
 }
 
+/** Stop awaiting a call on abort. Late settlements are ignored. */
+export function raceAbort<T>(
+  pending: Promise<T>,
+  signal: AbortSignal,
+  error = abortError,
+): Promise<T> {
+  pending.catch(() => {});
+  if (signal.aborted) return Promise.reject(error());
+  let onAbort = (): void => {};
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(error());
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return Promise.race([pending, aborted]).finally(() =>
+    signal.removeEventListener("abort", onAbort),
+  );
+}
+
 /** A request deadline that also ends when the caller's `signal` aborts. */
 export function deadlineSignal(
   timeoutMs: number,

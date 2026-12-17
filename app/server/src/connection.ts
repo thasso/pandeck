@@ -172,7 +172,11 @@ import {
   backgroundWorkStore,
 } from "./db/backgroundWorkStore.ts";
 import { isStateTopicInvariant } from "./stateTopicKernel.ts";
-import { publishSessionRowsNow, stateTopicFor } from "./stateTopics.ts";
+import {
+  publishSessionRowsNow,
+  publishWatchRowsNow,
+  stateTopicFor,
+} from "./stateTopics.ts";
 import { accountMoveChoices } from "./sessionAccountMove.ts";
 import {
   clearSessionPendingRuntime,
@@ -228,6 +232,12 @@ import { publishSkillLibrary } from "./skills/skillLibrary.ts";
 import { publishAgentLibrary } from "./agents/agentLibraryList.ts";
 import { projectStore } from "./db/projectStore.ts";
 import { scheduleStore } from "./db/scheduleStore.ts";
+import { WatchCapacityError, watchStore } from "./db/watchStore.ts";
+import {
+  changeWatch,
+  WatchCommandError,
+  watchDetailForUser,
+} from "./watches/watchCommands.ts";
 import {
   deleteScheduleAsUser,
   scheduleHistoryForUser,
@@ -238,6 +248,7 @@ import {
 // Registers the scheduleChange executor at startup, so a card raised before a
 // restart can still be decided; `schedule_manage` loads it late (hub cycle).
 import "./schedules/scheduleChangeExecutor.ts";
+import "./watches/watchChangeApproval.ts";
 import { findSlashCommand, slashCommands } from "./slashCommands.ts";
 import { retitleSession } from "./sessionRetitle.ts";
 import { cancelSessionRetitle } from "./sessionRetitlePending.ts";
@@ -1268,6 +1279,55 @@ export class Connection implements Viewer {
         return this.onSetSchedulesPaused(msg.paused);
       case "getScheduleHistory":
         return this.onGetScheduleHistory(msg.id, msg.requestId);
+      case "getWatchDetail": {
+        const { id, requestId } = msg;
+        try {
+          this.send({
+            type: "watchDetail",
+            id,
+            requestId,
+            detail: watchDetailForUser(id),
+          });
+        } catch {
+          this.send({
+            type: "watchDetail",
+            id,
+            requestId,
+            error: "Couldn't open this Watch. Try again.",
+          });
+        }
+        return;
+      }
+      case "changeWatch": {
+        const { command } = msg;
+        try {
+          const saved = await changeWatch(
+            command,
+            (sessionId) =>
+              !this.disposed && this.viewingSessionId() === sessionId,
+          );
+          if (saved && command.kind === "update")
+            this.send({
+              type: "watchSaved",
+              requestId: msg.requestId,
+              id: command.id,
+              version: saved.version,
+            });
+          publishWatchRowsNow();
+        } catch (error) {
+          // Unstamped: `send` adds the scope's id and the command doesn't settle.
+          this.send({
+            type: "error",
+            watchChange: true,
+            message:
+              error instanceof WatchCommandError ||
+              error instanceof WatchCapacityError
+                ? error.message
+                : "Couldn't save this Watch. Try again.",
+          });
+        }
+        return;
+      }
       case "listComments":
         return this.onListComments(msg.target, msg.requestId);
       case "unwatchComments": {
@@ -2002,6 +2062,12 @@ export class Connection implements Viewer {
           message: `Failed to list Schedules: ${errorText(err)}`,
           target: { type: "schedule" },
         });
+      else if (topic === "watches")
+        this.send({
+          type: "error",
+          message: `Failed to list Watches: ${errorText(err)}`,
+          watchList: true,
+        });
       else throw err;
     }
   }
@@ -2027,6 +2093,7 @@ export class Connection implements Viewer {
         initiatives: "Initiative",
         sessions: "Session",
         schedules: "Schedule",
+        watches: "Watch",
       }[topic];
       this.send({
         type: "error",
@@ -5169,6 +5236,7 @@ export class Connection implements Viewer {
       (sessionId: string) => projectStore.forgetSessionProject(sessionId),
       // Deleted targets delete the Schedules that target them.
       (sessionId: string) => scheduleStore.deleteForTarget(sessionId),
+      (sessionId: string) => watchStore.removeForSession(sessionId),
       // A session a new-session Schedule started keeps that Schedule and its
       // history; only the link goes.
       (sessionId: string) => scheduleStore.unlinkDeletedSession(sessionId),

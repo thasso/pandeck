@@ -669,14 +669,59 @@ describe("tool catalog", () => {
     const workshop = new Set(
       agentToolsFor("workshop").map((tool) => tool.name),
     );
-    // Schedules are for the personas the contract names; workshop is not one.
-    const notWorkshop = new Set(["schedule_read", "schedule_manage"]);
+    // Workshop is not a Watch or Schedule operator.
+    const notWorkshop = new Set([
+      "schedule_read",
+      "schedule_manage",
+      "watch_read",
+      "watch_manage",
+    ]);
     for (const name of assistant)
       assert.equal(
         workshop.has(name),
         !notWorkshop.has(name),
         `workshop ${notWorkshop.has(name) ? "must not expose" : "is missing"} assistant tool ${name}`,
       );
+  });
+
+  test("Watches are deferred, shared and limited to the Schedule personas", () => {
+    const names = ["watch_read", "watch_manage"];
+    for (const persona of PERSONAS) {
+      const groups = toolGroupsFor(persona).filter(({ tools }) =>
+        tools.some((tool) => names.includes(tool.name)),
+      );
+      if (
+        persona !== "assistant" &&
+        persona !== "developer" &&
+        persona !== "personal-assistant"
+      ) {
+        assert.deepEqual(groups, [], persona);
+        continue;
+      }
+      assert.equal(groups.length, 1, persona);
+      const group = groups[0]!;
+      assert.equal(group.id, "watches");
+      assert.equal(group.loading, "deferred");
+      assert.equal(group.family, "shared");
+      assert.equal(group.gate, undefined);
+      assert.deepEqual(
+        group.tools.map(({ name, sideEffects }) => [name, sideEffects]),
+        [
+          ["watch_read", "none"],
+          ["watch_manage", "local"],
+        ],
+      );
+      const tools = agentToolsFor(persona);
+      const plan = modeGatedActiveToolNames(
+        "plan",
+        tools,
+        new Set(tools.map((tool) => tool.name)),
+      );
+      assert.ok(plan.has("watch_read"));
+      assert.ok(!plan.has("watch_manage"));
+      for (const name of names)
+        assert.ok(!eagerToolNamesFor(persona).has(name));
+    }
   });
 
   test("Schedules are one deferred group for the developer, assistant and personal-assistant personas", () => {

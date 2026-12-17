@@ -117,6 +117,7 @@ async function remoteJiraFetch<T>(
   query: Record<string, string | string[]>,
   body: unknown,
   callerSignal?: AbortSignal,
+  beforeDispatch?: () => void,
 ): Promise<T> {
   const s = state;
   if (!s?.port.available()) throw failure("gateway_unavailable");
@@ -150,10 +151,11 @@ async function remoteJiraFetch<T>(
   const deadline = AbortSignal.timeout(s.limits.callMs);
   const signal = AbortSignal.any([queuedSignal, deadline]);
   try {
-    if (signal.aborted)
-      throw failure(deadline.aborted ? "timeout" : "cancelled");
     let answer: Answer = { ok: false, code: "failed" };
     for (let attempt = 0; attempt <= s.limits.busyRetryMs.length; attempt++) {
+      if (signal.aborted)
+        throw failure(deadline.aborted ? "timeout" : "cancelled");
+      beforeDispatch?.();
       answer = await race(
         s.port.call(
           {
@@ -187,6 +189,7 @@ async function remoteJiraFetch<T>(
       answer.code === "jira_not_connected" ||
       answer.code === "jira_other_site"
     ) {
+      beforeDispatch?.();
       forgetAtlassianStatus();
       void requestAtlassianStatusRefresh({ force: true });
       throw answer.code === "jira_other_site"

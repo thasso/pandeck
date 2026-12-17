@@ -87,6 +87,13 @@ import type {
   ScheduleUserPatch,
 } from "./schedules.ts";
 import type {
+  JiraWatchSource,
+  SlackThreadWatchSource,
+  WatchCommand,
+  WatchDetail,
+  WatchSummary,
+} from "./watches.ts";
+import type {
   MemoryListFilter,
   MemoryListResult,
   MemoryLineage,
@@ -227,6 +234,15 @@ export function isOrdinarilyCreatableAgentType(
  */
 export function isCodingAgentType(agentType: AgentType | undefined): boolean {
   return agentType === "workshop" || agentType === "developer";
+}
+
+/** Watch tool eligibility by persona; a live session must still pass Watch authority checks. */
+export function hasWatchTools(agentType: AgentType | undefined): boolean {
+  return (
+    agentType === "assistant" ||
+    agentType === "developer" ||
+    isPersonalAssistantAgentType(agentType)
+  );
 }
 
 /** Native file and shell access, independent of project coding privileges. */
@@ -3847,7 +3863,8 @@ export type ApprovalKind =
   | "approvalGrantsRequest"
   | "settingsInput"
   | "sessionRuntime"
-  | "scheduleChange";
+  | "scheduleChange"
+  | "watchChange";
 /**
  * pending → executing → executed | failed (approved path); rejected (declined);
  * superseded (a newer card from the same session replaced it while pending).
@@ -4455,6 +4472,29 @@ export interface ScheduleChangeApprovalBody {
   items: ScheduleChangeApprovalItem[];
 }
 
+/** A Watch's reviewed settings, never its integration authority. */
+export type WatchChangeSnapshot = Pick<
+  WatchDetail,
+  "name" | "frequency" | "expiresAtMs" | "prompt"
+> & {
+  source: JiraWatchSource | SlackThreadWatchSource;
+  state: WatchSummary["state"];
+  pendingMatch: boolean;
+};
+
+/** A single, non-editable Watch write proposed by the session on the card. */
+export interface WatchChangeApprovalBody {
+  kind: "watchChange";
+  operation: "create" | "update" | "pause" | "resume" | "delete";
+  /** Only operations targeting the proposing session can use its grants. */
+  grantEligible: boolean;
+  target: { sessionId: string; title: string; archived: boolean };
+  watchId?: string;
+  /** State before an update, pause or resume. Deletion shows the removed settings. */
+  before?: WatchChangeSnapshot;
+  settings: WatchChangeSnapshot;
+}
+
 export type ApprovalBody =
   | GithubPullRequestApprovalBody
   | GithubIssueApprovalBody
@@ -4475,7 +4515,8 @@ export type ApprovalBody =
   | ApprovalGrantsRequestBody
   | SettingsInputApprovalBody
   | SessionRuntimeApprovalBody
-  | ScheduleChangeApprovalBody;
+  | ScheduleChangeApprovalBody
+  | WatchChangeApprovalBody;
 
 /**
  * The user's per-row adjustments, sent WITH the approve decision rather than
@@ -7032,6 +7073,8 @@ export type BroadcastTopic =
   | "agents"
   /** Live Schedule summaries (`docs/schedules.md`); history is a separate read. */
   | "schedules"
+  /** Live Watch summaries (`docs/watches.md`); prompts and history are reads. */
+  | "watches"
   /**
    * Live CPU/memory/network/disk samples of the server's machine
    * (`docs/host-metrics.md`). The sampler runs only while a connection holds
@@ -7051,6 +7094,7 @@ export const BROADCAST_TOPICS: readonly BroadcastTopic[] = [
   "skills",
   "agents",
   "schedules",
+  "watches",
   "hostMetrics",
 ];
 
@@ -8656,7 +8700,13 @@ export type ClientMessage =
   /** Batch-fetch rows whose revisions differed in a state digest. */
   | {
       type: "getStateItems";
-      topic: "tasks" | "projects" | "initiatives" | "sessions" | "schedules";
+      topic:
+        | "tasks"
+        | "projects"
+        | "initiatives"
+        | "sessions"
+        | "schedules"
+        | "watches";
       ids: string[];
       requestId: string;
     }
@@ -8728,6 +8778,13 @@ export type ClientMessage =
    */
   | { type: "archiveTask"; id: string; archived?: boolean; requestId?: string }
   | { type: "deleteTask"; id: string; requestId?: string }
+  /**
+   * A Watch write (`docs/watches.md`): refused with a `watchChange` error, else
+   * settled by `mutationSettled` after its state event was sent.
+   */
+  | { type: "changeWatch"; requestId: string; command: WatchCommand }
+  /** One Watch's prompt, filters and history: a read outside the topic. */
+  | { type: "getWatchDetail"; id: string; requestId: string }
   /**
    * The user's edit of a Schedule (`docs/schedules.md`, Web). Only the fields
    * the user changed travel; a timing carries no zone, it keeps the stored
@@ -9046,6 +9103,18 @@ export type ServerMessage =
   | StateEventsMessage<"tasks", TaskSummary>
   | StateEventsMessage<"projects", ProjectSummary>
   | StateEventsMessage<"initiatives", InitiativeSummary>
+  | StateEventsMessage<"watches", WatchSummary>
+  /** The answer to `getWatchDetail`; `null` once the Watch is gone. */
+  | ({ type: "watchDetail"; id: string; requestId: string } & (
+      { detail: WatchDetail | null } | { error: string }
+    ))
+  /**
+   * A `changeWatch` update applied, as of `version` (unchanged for a no-op).
+   * Sent before its `mutationSettled`, so the form that sent it rebases any
+   * edit made meanwhile onto exactly this version, whichever detail read
+   * arrives first.
+   */
+  | { type: "watchSaved"; requestId: string; id: string; version: number }
   | StateEventsMessage<"schedules", ScheduleSummary>
   | StateEventsMessage<"background", BackgroundWorkItemSummary>
   | StateEventsMessage<"sessions", SessionListItem>
@@ -9339,6 +9408,15 @@ export type ServerMessage =
   | StateItemsMessage<"initiatives", InitiativeSummary>
   | StateDigestMessage<"schedules">
   | StateItemsMessage<"schedules", ScheduleSummary>
+  | StateDigestMessage<"watches">
+  | StateItemsMessage<"watches", WatchSummary>
+  /** Cold/resync snapshot of the live Watches (`docs/watches.md`). */
+  | {
+      type: "watchList";
+      items: WatchSummary[];
+      seq: number;
+      revisions: StateDigestEntry[];
+    }
   /**
    * Cold/resync snapshot of the live Schedules. Mutations never travel this
    * way; the sidecar `revisions` seeds the client's next resubscribe.
@@ -9721,6 +9799,10 @@ export type ServerMessage =
        * it, so a client waiting to show it stops waiting and says so.
        */
       sessionUnavailable?: true;
+      /** Refuses a Watch control, not a chat prompt or the session itself. */
+      watchChange?: true;
+      /** The live Watch list could not be read (`docs/watches.md`). */
+      watchList?: true;
       /**
        * Set when this error is a PROMPT SEND that never ran, and carries the
        * `clientRequestId` that send arrived with — the same value the optimistic

@@ -5,6 +5,18 @@
  * wire model (Task-1463); `protocol.ts` re-exports them unchanged.
  */
 
+export const MAX_JIRA_MUTATION_ITEMS = 10;
+
+/** An index in the card's original, unfiltered item order, independent of client labels. */
+export function isJiraMutationItemIndex(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value < MAX_JIRA_MUTATION_ITEMS
+  );
+}
+
 export interface JiraIssueMutationFieldChangeDisplay {
   fieldId: string;
   label: string;
@@ -141,7 +153,38 @@ export interface JiraIssueMutationItemDisplay {
   /** create result: the created issue key. */
   resultIssueKey?: string | null;
   resultIssueUrl?: string | null;
+  /**
+   * comment result: the posted comment's numeric Jira ID, set only from
+   * Jira's own answer to the post and cleared on every other outcome.
+   */
+  resultCommentId?: string;
   /** Non-fatal partial-execution diagnostic, e.g. issue created but a requested link was denied. */
   warning?: string;
   error?: string;
+}
+
+/** A Jira comment ID as Jira returns it: a positive decimal number. */
+export const JIRA_COMMENT_ID_PATTERN = /^[1-9][0-9]{0,31}$/;
+
+/** An ordinary Jira issue key, e.g. `PROJECT-42`. */
+const ISSUE_KEY_PATTERN = /^[A-Z][A-Z0-9_]{0,62}-[1-9][0-9]{0,31}$/;
+
+/**
+ * The comment an item confirmed posting: a comment item that succeeded and
+ * holds Jira's own comment ID for an ordinary issue key. Anything else,
+ * including a success whose answer lacked the ID, is not one.
+ */
+export function confirmedJiraComment(
+  item: JiraIssueMutationItemDisplay,
+): { issueKey: string; commentId: string } | undefined {
+  if (
+    item.operation !== "comment" ||
+    item.error !== undefined ||
+    typeof item.resultCommentId !== "string" ||
+    !JIRA_COMMENT_ID_PATTERN.test(item.resultCommentId) ||
+    typeof item.issueKey !== "string" ||
+    !ISSUE_KEY_PATTERN.test(item.issueKey)
+  )
+    return undefined;
+  return { issueKey: item.issueKey, commentId: item.resultCommentId };
 }

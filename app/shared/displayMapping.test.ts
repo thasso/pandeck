@@ -133,6 +133,33 @@ describe("projection shape", () => {
     ]);
   });
 
+  it("preserves a Watch's comment locators without changing the user-configured prompt", () => {
+    const origin = {
+      kind: "watch" as const,
+      watchId: "watch-1",
+      eventId: "event-1",
+      name: "QA reply",
+      comments: [
+        {
+          kind: "jiraComment" as const,
+          site: "fake.atlassian.net",
+          issueId: "42",
+          issueKey: "TEST-42",
+          commentId: "7",
+          createdAtMs: 42,
+        },
+      ],
+      count: 1,
+    };
+    const [message] = entriesToDisplayMessages([
+      user("u1", "Assess the reply.", { origin }),
+    ]);
+    expect(message?.promptOrigin).toEqual(origin);
+    expect(message?.blocks).toEqual([
+      { kind: "text", text: "Assess the reply." },
+    ]);
+  });
+
   it("folds a tool result into the declaring assistant message", () => {
     const messages = entriesToDisplayMessages([
       user("u1", "go"),

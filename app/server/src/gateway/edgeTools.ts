@@ -11,6 +11,10 @@
  * (`workerBoundary.test.ts`).
  */
 import type http from "node:http";
+import type {
+  SlackWatchRequest,
+  SlackWatchAnswer,
+} from "../slackWatchContract.ts";
 
 /** One vault read of a user's integration credential, for one call. */
 export type CredentialOutcome =
@@ -219,6 +223,17 @@ export interface EdgeTools {
   ): void;
   /** The host `/mcp` runs on, for gateway client 1.x's `tools.*`; never throws. */
   host: {
+    /** 1.20: server-only thread reads, subject to the user's Slack thread exposure. */
+    slackWatch(
+      request: SlackWatchRequest,
+      caller: Pick<
+        ToolCaller,
+        "clientId" | "signal" | "onSettled" | "exposed"
+      > & {
+        pastedToken: boolean;
+        credential(signal: AbortSignal): Promise<CredentialOutcome>;
+      },
+    ): Promise<SlackWatchAnswer>;
     /** `keyed.api` (Task-1609): never throws; refusals are answers. */
     keyedApi(
       request: KeyedApiRequest,

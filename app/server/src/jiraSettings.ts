@@ -7,7 +7,10 @@ import type {
 import { DATA_DIR, JIRA_HOST } from "./config.ts";
 import type { JiraApiConfig, JiraConfig } from "./jiraClient.ts";
 import { remoteJiraPort } from "./remoteJira.ts";
-import { createIntegrationSettingsFile } from "./gatewaySettingsResolution.ts";
+import {
+  createIntegrationSettingsFile,
+  resolutionEpoch,
+} from "./gatewaySettingsResolution.ts";
 import { deadlineSignal } from "./httpRetry.ts";
 import {
   IntegrationRefusal,
@@ -61,7 +64,13 @@ const privateFile = createIntegrationSettingsFile(
     enabled: normalizeStored(parsed as JiraSettingsFile | undefined).enabled,
   }),
 );
-const writePrivate = privateFile.write;
+// Fence reads even if Settings changes and then restores the same credentials or toggle.
+let settingsGeneration = 0;
+
+function writePrivate(settings: StoredJiraSettings, changed = true): void {
+  privateFile.write(settings);
+  if (changed) settingsGeneration++;
+}
 
 /** Behaviour: `enabled` resolved in gateway client mode. */
 function readPrivate(): StoredJiraSettings {
@@ -129,12 +138,14 @@ async function updateGatewayJira(
   if (patch.clearAtlassianToken) {
     await onGateway(() => port.clear());
     forgetAtlassianStatus();
+    settingsGeneration++;
   } else if (token) {
     rememberAtlassianStatus(
       await onGateway(() =>
         port.set({ site: JIRA_HOST, email: email ?? last.email ?? "", token }),
       ),
     );
+    settingsGeneration++;
   } else if (email !== undefined && email !== (last.email ?? ""))
     throw new Error("Jira: enter the API token again to change the email.");
   const current = readPrivateRaw();
@@ -156,7 +167,12 @@ export async function updateJiraSettings(
       ? ""
       : patch.atlassianToken?.trim() || current.atlassianToken,
   };
-  writePrivate(next);
+  writePrivate(
+    next,
+    next.enabled !== current.enabled ||
+      next.atlassianEmail !== current.atlassianEmail ||
+      next.atlassianToken !== current.atlassianToken,
+  );
   return publicSettings(next);
 }
 
@@ -207,8 +223,13 @@ export function getJiraCredsIfAvailable(): JiraApiConfig | null {
   };
 }
 
-function cachedJiraReadConfig(): JiraConfig | null {
-  if (!remoteIntegrationPort()) return getJiraCredsIfAvailable();
+export type JiraReadConfig = JiraConfig & { readGeneration: string };
+
+export function cachedJiraReadConfig(): JiraReadConfig | null {
+  if (!remoteIntegrationPort()) {
+    const config = getJiraCredsIfAvailable();
+    return config && { ...config, readGeneration: String(settingsGeneration) };
+  }
   const site = JIRA_HOST.toLowerCase()
     .replace(/^https:\/\//, "")
     .replace(/\/$/, "");
@@ -218,11 +239,22 @@ function cachedJiraReadConfig(): JiraConfig | null {
     remoteJiraPort()?.available() &&
     last.stored &&
     last.site === site
-    ? { jiraHost: site, gateway: true }
+    ? {
+        jiraHost: site,
+        gateway: true,
+        // A shared gate change or a visible change of the edge credential
+        // invalidates any queued query. No credential is read from the edge.
+        readGeneration: JSON.stringify([
+          settingsGeneration,
+          resolutionEpoch(),
+          last.kind,
+          last.email,
+        ]),
+      }
     : null;
 }
 
-export async function getJiraReadConfig(): Promise<JiraConfig | null> {
+export async function getPinnedJiraReadConfig(): Promise<JiraReadConfig | null> {
   const cached = cachedJiraReadConfig();
   const site = JIRA_HOST.toLowerCase()
     .replace(/^https:\/\//, "")
@@ -237,6 +269,14 @@ export async function getJiraReadConfig(): Promise<JiraConfig | null> {
     return cached;
   await requestAtlassianStatusRefresh();
   return cachedJiraReadConfig();
+}
+
+/** Read config for callers that don't keep a Watch connection fence. */
+export async function getJiraReadConfig(): Promise<JiraConfig | null> {
+  const pinned = await getPinnedJiraReadConfig();
+  if (!pinned) return null;
+  const { readGeneration: _generation, ...config } = pinned;
+  return config;
 }
 
 /** The remedy where the gateway signs in with Atlassian on its own page. */

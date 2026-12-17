@@ -38,6 +38,7 @@ import {
   type SpawnedSessionDetails,
 } from "../components/SpawnedSessionsLedge.tsx";
 import type { TaskLiveSourceProvider } from "../components/TaskLiveState.tsx";
+import type { WatchRepliesOffer, WatchReplySeed } from "../lib/watches.ts";
 import type { TranscriptViewPrefs } from "../components/transcriptView.ts";
 import {
   pendingApprovalCards,
@@ -329,6 +330,25 @@ export function useSessionChat({
   const { setMessageFocus, revealChatComment } = focus;
   const pinTranscriptToBottom = transcriptPin.pinToBottom;
   const sessionId = session?.sessionId;
+  // A Jira card's **Watch for replies**: offered only by a user session's
+  // chat, for its own cards, on this connection (`docs/watches.md`).
+  const [watchReplySeedState, setWatchReplySeed] =
+    useState<WatchReplySeed | null>(null);
+  const watchReplies = useMemo<WatchRepliesOffer | undefined>(
+    () =>
+      surface === "session" && sessionId
+        ? { sessionId, open: setWatchReplySeed }
+        : undefined,
+    [surface, sessionId],
+  );
+  const closeWatchReply = useCallback(() => setWatchReplySeed(null), []);
+  // Switching away drops the open form: coming back never reopens it.
+  if (watchReplySeedState && watchReplySeedState.sessionId !== sessionId)
+    setWatchReplySeed(null);
+  const watchReplySeed =
+    watchReplies && watchReplySeedState?.sessionId === watchReplies.sessionId
+      ? watchReplySeedState
+      : null;
   // The composer's spawned-session ledge, expanded. It subscribes nothing: the
   // peers are rows of the session list this browser already holds.
   const [spawnedLedgeOpen, setSpawnedLedgeOpen] = useState(false);
@@ -1295,6 +1315,15 @@ export function useSessionChat({
       dictation,
       conversation: composerConversation,
     },
+    watchReply: watchReplySeed
+      ? {
+          seed: watchReplySeed,
+          connected: state.connected,
+          mutations: state.watchMutations,
+          actions,
+          onClose: closeWatchReply,
+        }
+      : null,
     transcript: {
       sessionId,
       messages: transcriptMessages,
@@ -1325,6 +1354,7 @@ export function useSessionChat({
       onOpenTask: host.onOpenTask,
       onOpenBackgroundWork: host.onOpenBackgroundWork,
       ...(host.onOpenSchedule ? { onOpenSchedule: host.onOpenSchedule } : {}),
+      ...(watchReplies ? { watchReplies } : {}),
       onOpenWorktree: host.onOpenWorktree,
       onApplyTaskStatusSuggestion: applyTaskStatusSuggestion,
       onWithdrawPeerRequest: withdrawPeerRequest,

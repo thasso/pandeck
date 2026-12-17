@@ -111,11 +111,11 @@ therefore lists no Actions and no View section on any layout — it holds the
 session's relations and sections. Neither the composer nor the dock row offers
 Comment any more, and the session header has no separate worktree button: in a
 worktree its title block (title, branch, uncommitted counts) is the link to the
-worktree's changes. The one other thing beside the title is the **next scheduled
-prompt** chip (Schedules, below): a sibling of the title, never nested in the
-title block's link, shown only while an enabled repeating Schedule targets the
-session. Documents and worktree changes still follow the split above until they
-move to the same model.
+worktree's changes. The other things beside the title are the **next scheduled
+prompt** chip and the **Watch** chip (Schedules, below): siblings of the title,
+never nested in the title block's link, each shown only while an enabled
+repeating Schedule or an active Watch targets the session. Documents and
+worktree changes still follow the split above until they move to the same model.
 
 Until every bottom-edge surface has migrated into shell furniture, the shell
 keeps `--app-bottom-chrome-inset` equal to the resting bottom card plus the safe
@@ -1033,10 +1033,24 @@ inspector has a **Schedules** section, present only while the session has any:
 each row's name links to the detail and its switch is the page's own on/off
 write. The session header carries a chip beside the title for the earliest
 enabled repeating Schedule: the next due time from `md` up, and on a phone the
-icon alone, the one header element that shrinks to an icon there; at every width
-its accessible label and tooltip name the instant with its zone and the
-Schedule. Both read the shell's Schedules state; neither adds to the session
-list items.
+icon alone; at every width its accessible label and tooltip name the instant
+with its zone and the Schedule. Both read the shell's Schedules state; neither
+adds to the session list items.
+
+Watches (`docs/watches.md` owns the contract) belong to this section the way
+Initiatives belong to Projects. The browser's first row, **All Watches**, opens
+`/watches` and carries the current count and a warning marker when one needs
+attention; the Schedules page header has a **Watches** link, which is how a
+phone reaches it. `/watches` is the Watches page and `/watches/:id` one Watch's
+detail. Neither is a section index route: on a phone each is an object screen
+whose Back returns to `/schedules`, and the index, which inspects nothing,
+suppresses the dock and carries Back in its header. The session inspector's
+**Watches** section keeps compact rows and creation, its names linking to the
+detail. The session header's Watch chip links to the session's one active Watch,
+or to the page when there are several; it shows the count from `md` up and the
+icon alone on a phone. All three read the shell's `watches` topic state. Writes
+are tracked per control key, and each surface claims only keys it sent while on
+screen, as above.
 
 ## Navigation Rules
 

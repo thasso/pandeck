@@ -13,6 +13,7 @@ import { scheduleStateTopic } from "./schedules/scheduleTopic.ts";
 import { sessionsStateTopic } from "./sessionsTopic.ts";
 import { createStateTopic, type StateTopic } from "./stateTopicKernel.ts";
 import { taskStateTopic } from "./tasks.ts";
+import { watchStateTopic } from "./watches/watchTopic.ts";
 
 const background = createStateTopic(backgroundWorkTopic);
 const projects = createStateTopic(projectStateTopic);
@@ -22,6 +23,7 @@ const projects = createStateTopic(projectStateTopic);
 const tasks = createStateTopic(taskStateTopic);
 const initiatives = createStateTopic(initiativeStateTopic);
 const schedules = createStateTopic(scheduleStateTopic);
+const watches = createStateTopic(watchStateTopic);
 
 const topics = new Map<
   BroadcastTopic,
@@ -33,6 +35,7 @@ const topics = new Map<
   ["tasks", tasks],
   ["initiatives", initiatives],
   ["schedules", schedules],
+  ["watches", watches],
 ]);
 
 /** The kernel answering `topic`, when that topic runs on one. */
@@ -56,12 +59,25 @@ export function attachStateTopics(
   tasks.attach(broadcast);
   initiatives.attach(broadcast);
   schedules.attach(broadcast);
+  watches.attach(broadcast);
   setStateChangeSink((topic, ids) => topics.get(topic)?.report(ids));
 }
 
 /** Test seam: run every kernel's SCHEDULED flush now, and nothing more. */
 export function flushStateTopicsForTests(): void {
   for (const kernel of topics.values()) kernel.flushNow();
+}
+
+/**
+ * Publish the Watch rows touched so far, now: a user write's echo precedes its
+ * `mutationSettled`. Never inside a transaction.
+ */
+export function publishWatchRowsNow(): void {
+  if (dbIsOpen() && getDb().isTransaction)
+    throw new Error(
+      "publishWatchRowsNow inside a transaction would publish uncommitted rows",
+    );
+  watches.flushNow();
 }
 
 /**

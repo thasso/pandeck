@@ -157,6 +157,22 @@ modal-band dialog with the card's own Approve/Reject, so a decision from there
 is the same act as one on the card. The dialog is not a document-viewer route:
 until Jira accepts it the ticket exists only on the card.
 
+A local approval can write only on the Jira origin that staged it. This also
+applies to a pending card restored after a restart and to approval through a
+session grant. Equivalent spellings of the same origin are accepted. A missing,
+invalid or different site fails the entire approval before any write. The card's
+site is never replaced, and local approved writes do not follow redirects.
+Gateway cards still use their own site-bound gateway apply route.
+
+A posted comment keeps the numeric ID from Jira's own answer to the post
+(`resultCommentId`, `^[1-9][0-9]{0,31}$`), locally and through the gateway's
+two-phase result, and the result summary names it ("comment 10042 on PA-7").
+Nothing else from that answer is kept. An answer without a valid ID leaves the
+item without one; the post still counts as done and is never retried for it. A
+failed item, or another operation, never carries one. The ID is what the card's
+**Watch for replies** starts after
+([Session Watches](watches.md#watch-for-replies)).
+
 Every card names people, not account ids: an assignee or any user-valued field
 (`{ accountId }` or a list of them) is shown by Jira display name, resolved
 while staging through `GET /rest/api/3/user/bulk` in batches of 100

@@ -641,6 +641,17 @@ per-surface sub-tasks — no page invents its own delta format.
   mutations (`mutationLifecycle`) whose timeout or disconnect recovers the
   touched rows with `getStateItems`; Pause all recovers through
   `requestSettings`.
+- Watches: every live Watch, ended ones included (`docs/watches.md`). Every
+  connection holds the topic; the subscribe answer is `watchList` with its
+  revision sidecar, or a digest. The item is a summary without prompt, author
+  filter or starting point; those and the bounded history are the per-Watch
+  `getWatchDetail` read. The store's compare-and-swap `revision` IS the topic
+  revision: every write is one change set stamping it from the `watch_revision`
+  sequence, so a poll or delivery that read an older row fails its swap. A
+  removal leaves a cleared tombstone that publishes as a `delete` until polling
+  maintenance purges it after 30 days. A successful `changeWatch` flushes the
+  topic before `mutationSettled`; the web tracks each write by control key
+  (`mutationLifecycle`) and recovers through the reconnect catch-up.
 - Gateway settings profile (Task-1652): not a hub topic but the gateway client
   link (`docs/workers.md` "Settings profile", gateway client 1.19). The edge's
   one write seam stamps a per-user persisted revision and returns the touched

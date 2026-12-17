@@ -1,0 +1,505 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { ServerMessage } from "@assistant/shared";
+import type { WatchSummary } from "@assistant/shared/watches";
+import { useAssistant, type UIState } from "../hooks/useAssistant.ts";
+import { FakeSocket } from "../test/fakeSocket.ts";
+import { failed, loading, ready } from "../lib/loadState.ts";
+import { DialogProvider } from "./common/dialogs.tsx";
+import { SessionWatchesSection } from "./SessionWatchesSection.tsx";
+
+(
+  globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
+let root: Root;
+let host: HTMLDivElement;
+let nextRequest = 0;
+const changeWatch = vi.fn(() => `request-${++nextRequest}`);
+const claimWatchControls = vi.fn();
+const onRetry = vi.fn();
+const onOpen = vi.fn();
+const watch: WatchSummary = {
+  id: "watch-1",
+  sessionId: "session-1",
+  name: "QA response",
+  source: {
+    kind: "jiraComment",
+    site: "fake.atlassian.net",
+    issueId: "42",
+    issueKey: "TEST-42",
+  },
+  state: "active",
+  frequency: "once",
+  lastCheckedAtMs: 42,
+  lastMatch: {
+    id: "event",
+    count: 1,
+    matchedAtMs: 42,
+    comments: [
+      {
+        kind: "jiraComment",
+        site: "fake.atlassian.net",
+        issueKey: "TEST-42",
+        issueId: "42",
+        commentId: "12",
+        createdAtMs: 30,
+      },
+    ],
+  },
+  delivery: {
+    state: "pending",
+    atMs: 42,
+    detail: "Waiting for the target session to become available.",
+  },
+};
+const elsewhere: WatchSummary = {
+  ...watch,
+  id: "watch-2",
+  sessionId: "session-2",
+  name: "Other session's Watch",
+};
+
+beforeEach(() => {
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  vi.clearAllMocks();
+  nextRequest = 0;
+  window.sessionStorage.clear();
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  vi.unstubAllGlobals();
+});
+
+function render(
+  watches: WatchSummary[] | undefined,
+  mutations: UIState["watchMutations"] = {},
+) {
+  act(() =>
+    root.render(
+      <DialogProvider>
+        <SessionWatchesSection
+          sessionId="session-1"
+          connected
+          watches={watches ?? []}
+          answered={watches !== undefined}
+          listError={null}
+          onRetry={onRetry}
+          mutations={mutations}
+          actions={{ changeWatch, claimWatchControls }}
+          onOpen={onOpen}
+        />
+      </DialogProvider>,
+    ),
+  );
+}
+
+/** Types into a controlled input the way React hears it. */
+function typeInto(input: HTMLInputElement, value: string) {
+  act(() => {
+    Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+function button(name: string) {
+  const found = Array.from(document.querySelectorAll("button")).find(
+    (item) =>
+      item.getAttribute("aria-label") === name ||
+      item.textContent?.trim() === name,
+  );
+  if (!found) throw new Error(`Missing button: ${name}`);
+  return found;
+}
+
+it("waits for the topic, shows only this session's Watches and links each to its detail", () => {
+  render(undefined);
+  expect(host.textContent).toContain("Loading Watches");
+  expect(host.textContent).not.toContain("when a Jira comment arrives");
+  render([elsewhere]);
+  expect(host.textContent).toContain("when a Jira comment arrives");
+  expect(host.textContent).not.toContain(elsewhere.name);
+  render([watch, elsewhere]);
+  expect(host.textContent).toContain("Waiting to prompt the session");
+  expect(host.textContent).not.toContain(elsewhere.name);
+  const links = Array.from(host.querySelectorAll("a"));
+  expect(links.map((link) => link.getAttribute("href"))).toEqual([
+    "/watches/watch-1",
+    "https://fake.atlassian.net/browse/TEST-42?focusedCommentId=12",
+  ]);
+  act(() => links[0]!.click());
+  expect(onOpen).toHaveBeenCalledWith("/watches/watch-1");
+  act(() => button("Pause QA response").click());
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "setPaused",
+    id: "watch-1",
+    paused: true,
+  });
+  render([{ ...watch, state: "paused" }]);
+  act(() => button("Resume QA response").click());
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "setPaused",
+    id: "watch-1",
+    paused: false,
+  });
+});
+
+it("identifies a stored Slack Watch without changing the Jira form", () => {
+  const { lastMatch: _jiraMatch, ...base } = watch;
+  render([
+    {
+      ...base,
+      source: {
+        kind: "slackThreadReply",
+        channelId: "C123",
+        threadTs: "1717426730.000001",
+      },
+    },
+  ]);
+  expect(host.textContent).toContain("Slack thread");
+  expect(host.textContent).not.toContain("TEST-42");
+  act(() => button("Add Watch").click());
+  expect(document.querySelector('input[name="issue"]')).not.toBeNull();
+});
+
+it("sends the form's exact anchor, keeps it open on refusal, and closes on acknowledged success", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  expect(form).not.toBeNull();
+  // Where search isn't allowed, the exact account ID is still an option.
+  act(() => button("Enter an account ID instead").click());
+  const author = () =>
+    document.querySelector<HTMLInputElement>('input[id$="-author"]')!;
+  typeInto(author(), "person-1");
+  for (const [name, value] of Object.entries({
+    name: "QA response",
+    issue: "TEST-42",
+    anchor: "11",
+    prompt: "Assess the reply.",
+  })) {
+    const field = form.elements.namedItem(name) as HTMLInputElement;
+    field.value = value;
+  }
+  act(() => {
+    form.dispatchEvent(
+      new Event("submit", { bubbles: true, cancelable: true }),
+    );
+  });
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    name: "QA response",
+    issueKey: "TEST-42",
+    authorAccountId: "person-1",
+    afterCommentId: "11",
+    frequency: "once",
+    prompt: "Assess the reply.",
+  });
+  render([], {
+    "create:session-1": { requestId: "request-1", load: loading() },
+  });
+  expect(claimWatchControls).toHaveBeenLastCalledWith("inspector:session-1", [
+    "create:session-1",
+  ]);
+  // What was sent is what the dialog shows until the server answers.
+  for (const name of ["name", "issue", "anchor", "prompt"])
+    expect(
+      (form.elements.namedItem(name) as HTMLInputElement).matches(":disabled"),
+    ).toBe(true);
+  expect(author().matches(":disabled")).toBe(true);
+  render([], {
+    "create:session-1": {
+      requestId: "request-1",
+      load: failed("Jira couldn't see the anchor."),
+    },
+  });
+  expect(document.querySelector("[role=dialog]")?.textContent).toContain(
+    "Jira couldn't see the anchor.",
+  );
+  expect((form.elements.namedItem("anchor") as HTMLInputElement).value).toBe(
+    "11",
+  );
+  expect(
+    (form.elements.namedItem("anchor") as HTMLInputElement).matches(
+      ":disabled",
+    ),
+  ).toBe(false);
+  render([watch], {
+    "create:session-1": { requestId: "request-1", load: ready(true) },
+  });
+  expect(document.querySelector("[role=dialog]")).toBeNull();
+  expect(host.textContent).toContain("QA response");
+
+  // Another surface's refusal of the same key is not shown here.
+  render([watch], {
+    "create:session-1": { requestId: "request-1", load: ready(true) },
+    "watch-1": { requestId: "page-7", load: failed("Not ours.") },
+  });
+  expect(host.textContent).not.toContain("Not ours.");
+});
+
+it("reads the shared topic and shows a refused write in place without touching chat state", async () => {
+  FakeSocket.instances = [];
+  vi.stubGlobal("WebSocket", FakeSocket);
+  let assistant!: ReturnType<typeof useAssistant>;
+  function Harness() {
+    assistant = useAssistant();
+    const { state, actions } = assistant;
+    return state.session ? (
+      <DialogProvider>
+        <SessionWatchesSection
+          sessionId={state.session.sessionId}
+          connected={state.connected}
+          watches={state.watches}
+          answered={state.stateEventRevisions.watches !== undefined}
+          listError={state.watchListError}
+          onRetry={actions.retryWatches}
+          mutations={state.watchMutations}
+          actions={actions}
+          onOpen={onOpen}
+        />
+      </DialogProvider>
+    ) : null;
+  }
+  await act(async () => root.render(<Harness />));
+  const socket = FakeSocket.instances.at(-1)!;
+  await act(async () => {
+    socket.open();
+    socket.receive({
+      type: "ready",
+      serverBuild: { version: "0.0.0-test" },
+      state: { sessionId: "session-1", agentType: "assistant", harness: "pi" },
+      models: [],
+      agents: [],
+      settings: {},
+      slashCommands: [],
+      contextInfo: null,
+      speechToText: {
+        configured: false,
+        availableModelIds: [],
+        maxUtteranceSeconds: 120,
+      },
+    } as unknown as ServerMessage);
+    socket.receive({
+      type: "watchList",
+      items: [watch, elsewhere],
+      seq: 1,
+      revisions: [
+        { id: watch.id, revision: 3 },
+        { id: elsewhere.id, revision: 4 },
+      ],
+    });
+  });
+  expect(host.textContent).toContain(watch.name);
+  expect(host.textContent).not.toContain(elsewhere.name);
+  act(() => button("Pause QA response").click());
+  const command = socket.sent.find((msg) => msg.type === "changeWatch")!;
+  expect(command.command).toEqual({
+    kind: "setPaused",
+    id: watch.id,
+    paused: true,
+  });
+  expect(button("Pause QA response").disabled).toBe(true);
+  await act(async () =>
+    socket.receive({
+      type: "error",
+      requestId: command.requestId,
+      watchChange: true,
+      message: "This Watch no longer exists.",
+    }),
+  );
+  expect(host.textContent).toContain("This Watch no longer exists.");
+  expect(assistant.state.error).toBeNull();
+  expect(assistant.state.sessionFailures).toEqual({});
+});
+
+it("withdraws its row claims while the section is folded, and keeps the create dialog's", () => {
+  render([watch]);
+  act(() => button("Pause QA response").click());
+  const pending = { requestId: "request-1", load: loading<true>() };
+  render([watch], { "watch-1": pending });
+  expect(claimWatchControls).toHaveBeenLastCalledWith("inspector:session-1", [
+    "watch-1",
+  ]);
+  act(() => button("Watches").click());
+  expect(button("Watches").getAttribute("aria-expanded")).toBe("false");
+  // Folded, the row's note can't show a refusal, so the shell announces it.
+  expect(claimWatchControls).toHaveBeenLastCalledWith(
+    "inspector:session-1",
+    [],
+  );
+  const refusal = {
+    "watch-1": { requestId: "request-1", load: failed<true>("It ended.") },
+  };
+  render([watch], refusal);
+  expect(claimWatchControls).toHaveBeenLastCalledWith(
+    "inspector:session-1",
+    [],
+  );
+  // The create dialog is portaled above the folded section and claims its own.
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  for (const [name, value] of Object.entries({
+    name: "Release",
+    issue: "TEST-7",
+    prompt: "Check it.",
+  }))
+    (form.elements.namedItem(name) as HTMLInputElement).value = value;
+  act(() => {
+    form.dispatchEvent(
+      new Event("submit", { bubbles: true, cancelable: true }),
+    );
+  });
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({ kind: "create", name: "Release" }),
+  );
+  render([watch], {
+    ...refusal,
+    "create:session-1": { requestId: "request-2", load: loading<true>() },
+  });
+  expect(claimWatchControls).toHaveBeenLastCalledWith("inspector:session-1", [
+    "create:session-1",
+  ]);
+  render([watch], {
+    ...refusal,
+    "create:session-1": { requestId: "request-2", load: ready<true>(true) },
+  });
+  expect(document.querySelector("[role=dialog]")).toBeNull();
+  expect(claimWatchControls).toHaveBeenLastCalledWith(
+    "inspector:session-1",
+    [],
+  );
+  // Reopened, the row shows the refusal again and claims it.
+  act(() => button("Watches").click());
+  expect(host.textContent).toContain("It ended.");
+  expect(claimWatchControls).toHaveBeenLastCalledWith("inspector:session-1", [
+    "watch-1",
+  ]);
+});
+
+it("sends only a Slack thread's exact fields, refuses inexact IDs in place, and keeps each source's refusal to itself", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const select = (id: string, value: string) => {
+    const element = document.querySelector<HTMLSelectElement>(
+      `select[id$="-${id}"]`,
+    )!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    return element;
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  // An unchosen people search on the Jira side must not block or join Slack.
+  typeInto(
+    document.querySelector<HTMLInputElement>('input[id$="-author"]')!,
+    "alice",
+  );
+  named("issue")!.value = "TEST-42";
+  named("anchor")!.value = "4321";
+  select("source", "slack");
+  expect(named("channel")!.value).toBe("");
+  expect(named("thread")!.value).toBe("");
+  expect(named("actor")!.value).toBe("");
+  expect(named("issue")).toBeNull();
+  expect(document.querySelector('input[id$="-author"]')).toBeNull();
+  expect(form.textContent).toContain("Copy link");
+  expect(form.textContent).toContain("Only replies posted after you start");
+  named("name")!.value = "Thread reply";
+  named("prompt")!.value = "Assess the reply.";
+  named("channel")!.value = " C0123ABCD ";
+  named("thread")!.value = "p1717426730000100";
+  named("actor")!.value = "U0222";
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(named("thread")!.getAttribute("aria-invalid")).toBe("true");
+  expect(form.textContent).toContain("six digits after it");
+  named("thread")!.value = "1717426730.000100";
+  select("start", "afterRoot");
+  expect(form.textContent).toContain("Replies already in the thread count");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "slackThreadReply",
+    name: "Thread reply",
+    channelId: "C0123ABCD",
+    threadTs: "1717426730.000100",
+    actorUserId: "U0222",
+    start: "afterRoot",
+    frequency: "once",
+    prompt: "Assess the reply.",
+  });
+  render([], {
+    "create:session-1": { requestId: "request-1", load: loading() },
+  });
+  const source = document.querySelector<HTMLSelectElement>(
+    'select[id$="-source"]',
+  )!;
+  for (const field of [source, named("channel")!, named("thread")!])
+    expect(field.matches(":disabled")).toBe(true);
+  render([], {
+    "create:session-1": {
+      requestId: "request-1",
+      load: failed("Slack could not find this thread."),
+    },
+  });
+  const dialog = () => document.querySelector("[role=dialog]")?.textContent;
+  expect(dialog()).toContain("Slack could not find this thread.");
+  expect(named("channel")!.value).toBe(" C0123ABCD ");
+  // The Slack refusal isn't the Jira form's, nor shown again on return.
+  select("source", "jira");
+  expect(dialog()).not.toContain("Slack could not find");
+  expect(named("issue")!.value).toBe("TEST-42");
+  expect(named("anchor")!.value).toBe("4321");
+  typeInto(
+    document.querySelector<HTMLInputElement>('input[id$="-author"]')!,
+    "",
+  );
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    name: "Thread reply",
+    issueKey: "TEST-42",
+    afterCommentId: "4321",
+    frequency: "once",
+    prompt: "Assess the reply.",
+  });
+  select("source", "slack");
+  expect(dialog()).not.toContain("Slack could not find");
+  expect(named("channel")!.value).toBe(" C0123ABCD ");
+  expect(named("thread")!.value).toBe("1717426730.000100");
+  expect(named("actor")!.value).toBe("U0222");
+  expect(
+    document.querySelector<HTMLSelectElement>('select[id$="-start"]')!.value,
+  ).toBe("afterRoot");
+  submit();
+  expect(changeWatch).toHaveBeenCalledTimes(3);
+  expect(changeWatch.mock.calls[2]).toEqual(changeWatch.mock.calls[0]);
+});

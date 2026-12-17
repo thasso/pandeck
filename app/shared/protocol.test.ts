@@ -1,9 +1,11 @@
 import { describe, expect, test } from "vitest";
 import {
+  AGENT_TYPE_IDS,
   applyPatch,
   CLAUDE_SDK_PROVIDER,
   claudeModelAlias,
   claudeSdkModelOption,
+  hasWatchTools,
   OPENAI_COMPATIBLE_PROVIDER_ID,
   PEER_PROMPT_EXCERPT_CHARS,
   peerPromptExcerpt,
@@ -32,6 +34,16 @@ interface Card {
   flag?: boolean;
   parent?: string | null;
 }
+
+test("only the assistant, developer and Personal Assistant personas can use Watch tools", () => {
+  expect(typeof hasWatchTools).toBe("function");
+  expect(AGENT_TYPE_IDS.filter(hasWatchTools)).toEqual([
+    "assistant",
+    "developer",
+    "personal-assistant",
+  ]);
+  expect(hasWatchTools(undefined)).toBe(false);
+});
 
 describe("applyPatch", () => {
   test("a key set to undefined is REMOVED, not left present-and-undefined", () => {

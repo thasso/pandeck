@@ -43,6 +43,10 @@ Projected (`selectSettledArchiveCandidates`):
   (`workflowRunOwnerBySession`), even while that role is idle between steps.
 - No connected browser is viewing the session (`Viewer.viewingSessionId`), so no
   tab ever loses the conversation it is looking at.
+- No active, unexpired [Watch](watches.md) targets the session. This holds even
+  while a match is waiting for delivery. Pausing, removing or ending the last
+  active Watch restores normal eligibility without resetting the settlement
+  clock. This rule does not block manual archive.
 
 Durable (`archiveSettledBatch`):
 

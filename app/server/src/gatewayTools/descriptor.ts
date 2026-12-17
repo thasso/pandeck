@@ -18,6 +18,7 @@
  *   401/403 keep the fixed credential text; 5xx, network errors and timeouts
  *   stay fixed.
  */
+import { raceAbort as raceRequestAbort } from "../httpRetry.ts";
 import type { GithubAccess } from "./github.ts";
 import type { GoogleAccessView } from "./google.ts";
 import type { SlackAccessView } from "./slack.ts";
@@ -418,14 +419,5 @@ export function raceAbort<T>(
   pending: Promise<T>,
   signal: AbortSignal,
 ): Promise<T> {
-  pending.catch(() => {});
-  if (signal.aborted) return Promise.reject(abortError());
-  let onAbort = (): void => {};
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => reject(abortError());
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-  return Promise.race([pending, aborted]).finally(() =>
-    signal.removeEventListener("abort", onAbort),
-  );
+  return raceRequestAbort(pending, signal, abortError);
 }

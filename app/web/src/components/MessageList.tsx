@@ -20,6 +20,7 @@ import {
   ClipboardList,
   Copy,
   CornerDownRight,
+  Eye,
   FileText,
   FolderKanban,
   GitFork,
@@ -42,6 +43,7 @@ import type {
 import type { LazyBlockKind, LiveBodyKey } from "@assistant/shared/session";
 import type { ClientTimelineEntry } from "@assistant/shared/runtime";
 import { peerPromptToolRowsOf } from "@assistant/shared/toolCards";
+import { WatchMatchLinks } from "./watches/WatchStatus.tsx";
 import {
   AssistantMessage,
   canRenderAssistantMessage,
@@ -600,6 +602,7 @@ const UserMessage = memo(function UserMessage({
   const originLabel = promptOriginLabel(origin);
   const scheduleId =
     origin?.kind === "schedule" ? origin.scheduleId : undefined;
+  const watch = origin?.kind === "watch" ? origin : undefined;
   const peerPromptBlock = message.blocks.find((b) => b.kind === "peerPrompt");
   const backgroundWorkPresentation =
     origin?.kind === "system" && origin.presentation?.kind === "background-work"
@@ -705,7 +708,7 @@ const UserMessage = memo(function UserMessage({
     return (
       <div className="group/message min-w-0">
         <ChatActivityRow
-          icon={Bot}
+          icon={watch ? Eye : Bot}
           title={originLabel}
           preview={preview}
           // A scheduled prompt's label links to its Schedule (AC13): the href
@@ -723,6 +726,22 @@ const UserMessage = memo(function UserMessage({
           <p className="mb-2 break-words text-sm text-muted-foreground">
             {originLabel}
           </p>
+          {watch &&
+          (Array.isArray(watch.comments) || Array.isArray(watch.replies)) ? (
+            <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
+              <span>
+                {watch.count}{" "}
+                {Array.isArray(watch.replies)
+                  ? watch.count === 1
+                    ? "Slack reply matched"
+                    : "Slack replies matched"
+                  : watch.count === 1
+                    ? "Jira comment matched"
+                    : "Jira comments matched"}
+              </span>
+              <WatchMatchLinks refs={watch} includeIssue />
+            </div>
+          ) : null}
           {message.promptDelivery ? (
             <PromptDeliveryNote delivery={message.promptDelivery} />
           ) : null}
@@ -841,6 +860,8 @@ function promptOriginLabel(origin: DisplayMessage["promptOrigin"]): string {
       : "Agent prompt";
   // The ⏰ label; the prompt row's title links it to the Schedule (AC13).
   if (origin.kind === "schedule") return "⏰ Scheduled prompt";
+  if (origin.kind === "watch")
+    return `${Array.isArray(origin.replies) ? "Slack" : "Jira"} Watch: ${origin.name}`;
   // Delivered through the durable handoff queue since a Stop can hold it.
   if (origin.source === "post-reload-continuation") return "Agent continuation";
   const source = origin.source;
@@ -927,6 +948,8 @@ interface Props extends ScheduleCardHost {
   onOpenBackgroundWork?: (taskId: string) => void;
   /** Opens a Schedule's detail from a scheduled prompt's label (AC13). */
   onOpenSchedule?: (scheduleId: string) => void;
+  /** Offers **Watch for replies** on this session's confirmed Jira comments. */
+  watchReplies?: import("../lib/watches.ts").WatchRepliesOffer | undefined;
   onOpenWorktree?: (worktreeId: string) => void;
   /** Re-run a first send whose worktree provisioning failed (live card only). */
   onRetryWorktreeProvision?: (() => void) | undefined;
@@ -1057,6 +1080,7 @@ interface MessageRowProps extends ScheduleCardHost {
   onOpenTask?: ((taskId: string) => void) | undefined;
   onOpenBackgroundWork?: ((taskId: string) => void) | undefined;
   onOpenSchedule?: ((scheduleId: string) => void) | undefined;
+  watchReplies?: import("../lib/watches.ts").WatchRepliesOffer | undefined;
   onOpenWorktree?: ((worktreeId: string) => void) | undefined;
   /** Re-run a first send whose worktree provisioning failed (live card only). */
   onRetryWorktreeProvision?: (() => void) | undefined;
@@ -1169,6 +1193,7 @@ const MessageRow = memo(function MessageRow({
   onOpenTask,
   onOpenBackgroundWork,
   onOpenSchedule,
+  watchReplies,
   onOpenWorktree,
   onRetryWorktreeProvision,
   onApplyTaskStatusSuggestion,
@@ -1276,6 +1301,7 @@ const MessageRow = memo(function MessageRow({
           agentLibrary={agentLibrary}
           projectNames={projectNames}
           onOpenSchedule={onOpenSchedule}
+          watchReplies={watchReplies}
           onChoosePullRequestTask={onChoosePullRequestTask}
           onPullRequestCardAction={onPullRequestCardAction}
           sessionBusy={sessionStreaming}
@@ -1365,6 +1391,7 @@ export function MessageList({
   onOpenTask,
   onOpenBackgroundWork,
   onOpenSchedule,
+  watchReplies,
   onOpenWorktree,
   onRetryWorktreeProvision,
   onApplyTaskStatusSuggestion,
@@ -2088,6 +2115,7 @@ export function MessageList({
                   onOpenTask={onOpenTask}
                   onOpenBackgroundWork={onOpenBackgroundWork}
                   onOpenSchedule={onOpenSchedule}
+                  watchReplies={watchReplies}
                   onOpenWorktree={onOpenWorktree}
                   onRetryWorktreeProvision={onRetryWorktreeProvision}
                   onApplyTaskStatusSuggestion={onApplyTaskStatusSuggestion}

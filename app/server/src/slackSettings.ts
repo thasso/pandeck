@@ -11,7 +11,10 @@ import {
   PUBLIC_BASE_URL,
   SLACK_STATIC_CONFIG,
 } from "./config.ts";
-import { createIntegrationSettingsFile } from "./gatewaySettingsResolution.ts";
+import {
+  createIntegrationSettingsFile,
+  resolutionEpoch,
+} from "./gatewaySettingsResolution.ts";
 import {
   GATEWAY_STATUS_UNAVAILABLE,
   remoteGatewayStatusPort,
@@ -88,7 +91,16 @@ const privateFile = createIntegrationSettingsFile(
       .enabled,
   }),
 );
-const writePrivate = privateFile.write;
+let slackSettingsGeneration = 0;
+function writePrivate(settings: Required<typeof DEFAULTS>): void {
+  privateFile.write(settings);
+  slackSettingsGeneration++;
+}
+
+/** A pending Watch read cannot outlive a settings change and restore. */
+export function slackWatchSettingsGeneration(): string {
+  return `${slackSettingsGeneration}:${resolutionEpoch()}`;
+}
 
 /** Behaviour: `enabled` resolved in gateway client mode. */
 function readPrivate(): Required<typeof DEFAULTS> {
@@ -177,6 +189,22 @@ export function updateSlackSettings(patch: SlackSettingsPatch): SlackSettings {
   writePrivate(next);
 
   return publicSettings(next);
+}
+
+/** The active local personal credential, never a bot or a client-mode fallback. */
+export function slackWatchLocalCredential() {
+  if (remoteIntegrationPort()) return undefined;
+  const settings = readPrivate();
+  if (!settings.enabled) return undefined;
+  const env = process.env.SLACK_USER_TOKEN;
+  const token = env || settings.userToken;
+  if (!token || token.includes("your-")) return undefined;
+  return {
+    token,
+    source: env ? ("local-env" as const) : ("local-settings" as const),
+    teamId: SLACK_STATIC_CONFIG.teamId,
+    workspaceHost: SLACK_STATIC_CONFIG.workspaceHost,
+  };
 }
 
 /** Public Web API tools receive only personal OAuth fields. */

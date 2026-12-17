@@ -137,6 +137,8 @@ export function canonicalSidebarSection(route: Route): SidebarSection {
     case "knowledge":
       return "knowledge";
     case "schedules":
+    // Watches are reached beside Schedules, in that section.
+    case "watches":
       return "schedules";
     case "settings":
       return "settings";

@@ -2068,7 +2068,7 @@ path above.
   base64url characters, so it never starts with `-`. Ids enrolled before the
   prefix keep their shape; one that starts with `-` goes after `--` on the admin
   command line (`clients revoke -- <id>`), where any option comes before `--`.
-- **`gateway-client/1.19`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
+- **`gateway-client/1.20`** (`gateway/clientMethods.ts`; 1.1 adds the two-phase
   tool methods below, Task-1463, 1.2 a file tool's file answer, Task-1441 P7a,
   1.3 the client-mode upload methods, Task-1441 P8a, 1.4 `git.credential`,
   Task-1446, 1.5 `git.pushTicket`, Task-1447, 1.6 `github.api`, Task-1448, 1.7
@@ -2081,8 +2081,9 @@ path above.
   Context7 and Brave plus the Forgejo instance in hello, Task-1632, 1.16
   `accounts.update` and 1.17 `logins.clear` and `loginRunning`, Task-1616, 1.18
   the accounts' `enterprise` and `priority`, Task-1645, 1.19 the settings
-  profile methods and `settings.events`, Task-1652. A peer of any 1.x connects).
-  The edge and Pandeck's link speak 1.19. The relay's git credential helper
+  profile methods and `settings.events`, Task-1652, and 1.20 `slack.watch`, the
+  internal Slack Watch thread read. A peer of any 1.x connects). The edge and
+  Pandeck's link speak 1.20. The relay's git credential helper
   (`relay/gitCredential.ts`) deliberately announces 1.12: it makes one
   `github.credential` request and answers no gateway request, so announcing 1.13
   would invite `tools.changed` pushes it never serves. 1.12 has the PAT minor it
@@ -3735,19 +3736,21 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   applied." A refusal in prepare adds " Nothing was written to Jira."; when
   every item fails, the answer is the core's summary of them (2,000 characters).
   The result is `{summary, url?, warnings?, items}`, each item
-  `{operation, issueKey, ok, url?, createdKey?, warning?, error?}`. Texts are
-  vetted, with any secret piece shown as `[redacted]`, capped (summary 4,000, 20
-  warnings of 300, item error 800, warning 500) and kept well-formed. A key must
-  match `^[A-Z][A-Z0-9_]*-[1-9][0-9]*$` (64 characters) or is `null`. A link
-  must be backed by a valid key, lie under `https://<site>/`, be at most 300
-  printable ASCII characters without `"` or `\`, and neither it nor any of up to
-  three successive percent-decodings may hold the secret; otherwise it is
-  omitted, so a sprint item, which has no key, shows no link. The serialized
-  result stays under 55,000 characters, shrinking warnings, then item texts,
-  then the summary, then links, never a row's outcome. An interrupt does not
-  stop the call: Claude Code's Esc sends `notifications/cancelled` on a separate
-  POST, which the stateless endpoint answers 202 without reaching the call, and
-  keeps the call's own request open until its 60 s limit. An interrupted write
+  `{operation, issueKey, ok, url?, createdKey?, commentId?, warning?, error?}`;
+  `commentId` is a successful comment's numeric Jira ID, vetted like a key, and
+  is never dropped by shrinking. Texts are vetted, with any secret piece shown
+  as `[redacted]`, capped (summary 4,000, 20 warnings of 300, item error 800,
+  warning 500) and kept well-formed. A key must match
+  `^[A-Z][A-Z0-9_]*-[1-9][0-9]*$` (64 characters) or is `null`. A link must be
+  backed by a valid key, lie under `https://<site>/`, be at most 300 printable
+  ASCII characters without `"` or `\`, and neither it nor any of up to three
+  successive percent-decodings may hold the secret; otherwise it is omitted, so
+  a sprint item, which has no key, shows no link. The serialized result stays
+  under 55,000 characters, shrinking warnings, then item texts, then the
+  summary, then links, never a row's outcome. An interrupt does not stop the
+  call: Claude Code's Esc sends `notifications/cancelled` on a separate POST,
+  which the stateless endpoint answers 202 without reaching the call, and keeps
+  the call's own request open until its 60 s limit. An interrupted write
   therefore keeps running until it completes or reaches its 45 s deadline: Esc
   never reaches the call's `ctx.signal`, because the stateless handler cannot
   connect that separate `notifications/cancelled` POST to the call. So after a
@@ -3855,6 +3858,17 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   result cannot be shown without revealing the credential; check the pages
   before retrying." After a timeout or interrupt, wait 60 s before reading the
   pages or retrying.
+- **Internal Slack Watch reads** (`slack.watch`, 1.20). The client link sends
+  one of identity, exact root, bounded reply page or exact reply excerpt. It
+  never sends a Slack method, URL, token or registry user. The edge applies the
+  registry user's Pandeck `slack_thread_read` exposure before touching the
+  vault, checks it again at dispatch and result acceptance, and reads only that
+  user's active Slack view. The edge uses the view's workspace, user and
+  credential source to check each resource read and drops results if the
+  credential changed while reading. It holds at most four requests per client
+  through answer settlement. No `/mcp` method, tool listing or model port offers
+  this route, and older peers never receive it. See
+  [Slack Watch reads](slack.md#internal-slack-watch-reads).
 - **Slack reads** (Task-1454). The four tools run the same read path as the
   local ones (`slackRead.ts` with `slackMetadataCache.ts` beside `tools/slack/`,
   which wraps them) with the same schema and description objects, action key
@@ -5435,14 +5449,29 @@ Accepted residuals:
   bulkfetch and search use POST, both read-only. Query keys are `fields` for
   issue.get and `accountId`, `startAt`, `maxResults` for user.bulk, with
   repeated account ids preserved. Other routes take no query. This grants no
-  authority beyond the user's existing Jira tools.
+  authority beyond the user's existing Jira tools. [Session Watches](watches.md)
+  also admit `comment.page` and `comment.get` on numeric issue IDs. Both are
+  GET-only and require a `watchAccountId` binding (checked using `myself` and
+  the same credential, not forwarded as an upstream query). The page route
+  allows a bounded numeric offset, `maxResults=50` and `orderBy=-created`; the
+  exact-comment route takes a numeric comment ID and no other query keys. These
+  calls reject redirects and cap the response before JSON parsing. The page
+  answer carries pagination and comment IDs, creation times and author account
+  IDs only; the exact read also carries the body for transient context. The
+  Watch author picker's `user.search` is GET `/rest/api/3/user/search` with
+  exactly `query` (1 to 100 characters, not blank) and `maxResults=10`, under
+  the same strict read options. Its answer is at most ten people, each only
+  `{accountId, displayName, active}`. An older edge refuses these routes without
+  a local fallback.
 
   Eight slots per client are held through answer settlement, including a failed
   answer. A paused peer is disconnected at the answer drain bound. A ninth call
   gets `jira_busy` before any vault read. Upstream calls have a 30 s deadline.
   Pandeck queues eight in flight and 256 waiting, bounds each started call at 40
-  s excluding queue wait, and retries busy after 250/500/1000 ms only. Answers
-  are `{ok:true, body}` or `{ok:false, code, status?}`. Fixed codes are
+  s excluding queue wait, and retries busy after 250/500/1000 ms only. For Watch
+  reads, the client checks that Jira is still enabled and the connection still
+  matches before dispatch, including after a queue or retry wait. Answers are
+  `{ok:true, body}` or `{ok:false, code, status?}`. Fixed codes are
   `jira_not_allowed`, `jira_busy`, `jira_other_site`, `jira_not_connected`,
   `jira_rejected`, `jira_vault_unavailable`, `jira_http`, `result_too_large`,
   `timeout`, `cancelled`, `failed`. Only `jira_http` carries an upstream status;

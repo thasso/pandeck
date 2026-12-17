@@ -26,6 +26,8 @@ import {
   inStoredZone,
   type ScheduleHistoryEntry,
 } from "../lib/schedules.ts";
+import type { WatchSaveOutcome } from "../lib/watchEdit.ts";
+import { watchControlKey } from "../lib/watches.ts";
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import {
   readAppShellCacheRecord,
@@ -33,6 +35,11 @@ import {
 } from "../lib/appShellCacheStore.ts";
 import { createClientId } from "../lib/clientId.ts";
 import { createMutationLifecycle } from "../lib/mutationLifecycle.ts";
+import type {
+  WatchCommand,
+  WatchDetail,
+  WatchSummary,
+} from "@assistant/shared/watches";
 import { localStore } from "../lib/localStore.ts";
 import { createIdleWriter, type IdleWriter } from "../lib/idleWriter.ts";
 import { announceMessage } from "../lib/messageAnnounce.ts";
@@ -691,6 +698,21 @@ export interface UIState {
    */
   scheduleAttempts: Record<string, ScheduleAttempt>;
   /**
+   * Live Watch summaries from the always-held `watches` topic, ended ones
+   * included (`docs/watches.md`). No prompts or history.
+   */
+  watches: WatchSummary[];
+  /** The `watches` topic's read failure, until an answer clears it. */
+  watchListError: string | null;
+  /** Each open Watch detail's read, by id; dropped when its surface closes. */
+  watchDetails: Record<string, LoadState<WatchDetail | null>>;
+  /**
+   * The user's Watch writes by control key (`watchControlKey`): pending,
+   * failed with the refusal, or acknowledged. Not optimistic: the row changes
+   * when its state event arrives, which precedes the settle.
+   */
+  watchMutations: Record<string, WatchSaveOutcome>;
+  /**
    * The history of each OPEN Schedule detail, keyed by id: present only while
    * that detail is mounted, never part of the topic (`docs/schedules.md`).
    */
@@ -1211,6 +1233,10 @@ const emptyInitial: UIState = {
   scheduleListError: null,
   scheduleMutations: {},
   scheduleAttempts: {},
+  watches: [],
+  watchListError: null,
+  watchDetails: {},
+  watchMutations: {},
   scheduleHistory: {},
   compactionWindowEdits: {},
   initiativeDetails: {},
@@ -2202,6 +2228,9 @@ function isScheduleAction(action: Action): action is ScheduleAction {
 }
 
 type Action =
+  | { kind: "watchDetailRequested"; id: string }
+  | { kind: "watchDetailReleased"; id: string }
+  | { kind: "watchMutation"; key: string; mutation: WatchSaveOutcome }
   | { kind: "status"; connected: boolean }
   | {
       kind: "server";
@@ -4110,6 +4139,7 @@ type ScheduleStateEventsMessage = StateEventsMessage<
   "schedules",
   ScheduleSummary
 >;
+type WatchStateEventsMessage = StateEventsMessage<"watches", WatchSummary>;
 
 /**
  * The `background` topic's replica lenses. A newly seen row goes FIRST, and a
@@ -4542,6 +4572,63 @@ const scheduleReplica: TopicDescriptor<
   },
 };
 
+/**
+ * The `watches` topic's replica lenses. Every connection holds it, so its
+ * snapshot is the whole live set and a newly seen row goes LAST, like the
+ * server's creation order. A removed Watch's open detail goes with it.
+ */
+const watchReplica: TopicDescriptor<
+  UIState,
+  WatchSummary,
+  Extract<ServerMessage, { type: "watchList" }>
+> = {
+  read: (state) => ({
+    items: state.watches,
+    revisions: state.stateEventRevisions.watches ?? {},
+  }),
+  write: (state, replica) => ({
+    ...state,
+    watches: replica.items,
+    stateEventRevisions: {
+      ...state.stateEventRevisions,
+      watches: replica.revisions,
+    },
+  }),
+  snapshot: (message) => ({
+    items: message.items,
+    revisions: message.revisions,
+  }),
+  place: (items, item) => [...items, item],
+  adoptSnapshot: (state) => ({ ...state, watchListError: null }),
+  afterEvents: (state, applied) => {
+    let details = state.watchDetails;
+    for (const event of applied)
+      if (event.kind === "delete" && event.id in details) {
+        if (details === state.watchDetails) details = { ...details };
+        details[event.id] = ready(null);
+      }
+    return details === state.watchDetails
+      ? state
+      : { ...state, watchDetails: details };
+  },
+  digest: {
+    baseline: (state) => {
+      const revisions = state.stateEventRevisions.watches;
+      return (
+        revisions !== undefined &&
+        state.watches.every(
+          (item) =>
+            Number.isSafeInteger(revisions[item.id]) &&
+            revisions[item.id]! >= 0,
+        )
+      );
+    },
+    adoptDigest: (state, _message, changedIds) =>
+      changedIds.length === 0 ? { ...state, watchListError: null } : state,
+    adoptItems: (state) => ({ ...state, watchListError: null }),
+  },
+};
+
 type TaskListMessage = Extract<ServerMessage, { type: "taskList" }>;
 const NO_TASKS: TaskSummary[] = [];
 
@@ -4731,12 +4818,15 @@ function applyEvent(
     | InitiativeStateEventsMessage
     | BackgroundStateEventsMessage
     | SessionStateEventsMessage
-    | ScheduleStateEventsMessage,
+    | ScheduleStateEventsMessage
+    | WatchStateEventsMessage,
 ): UIState {
   if (message.topic === "sessions")
     return applyTopicMessage(sessionReplica, state, message);
   if (message.topic === "schedules")
     return applyTopicMessage(scheduleReplica, state, message);
+  if (message.topic === "watches")
+    return applyTopicMessage(watchReplica, state, message);
   if (message.topic === "tasks")
     return applyTopicMessage(taskReplica, state, message);
   if (message.topic === "projects")
@@ -5564,6 +5654,34 @@ function withUnopenableSessions(state: UIState, msg: ServerMessage): UIState {
 }
 
 function reduceAssistantStateInner(state: UIState, action: Action): UIState {
+  if (action.kind === "watchDetailRequested") {
+    const held = state.watchDetails[action.id] ?? idle<WatchDetail | null>();
+    return {
+      ...state,
+      watchDetails: { ...state.watchDetails, [action.id]: beginLoad(held) },
+    };
+  }
+  if (action.kind === "watchDetailReleased") {
+    if (!(action.id in state.watchDetails)) return state;
+    const { [action.id]: _released, ...watchDetails } = state.watchDetails;
+    return { ...state, watchDetails };
+  }
+  if (action.kind === "watchMutation") {
+    const { key, mutation } = action;
+    const held = state.watchMutations[key];
+    const same = held?.requestId === mutation.requestId;
+    if (!isPending(mutation.load) && !same) return state;
+    const savedVersion = same ? held.savedVersion : undefined;
+    return {
+      ...state,
+      watchMutations: {
+        ...state.watchMutations,
+        [key]:
+          savedVersion === undefined ? mutation : { ...mutation, savedVersion },
+      },
+    };
+  }
+
   if (action.kind === "clearChatError") {
     // An announced failure leaves `error` set on purpose — it is the chat's
     // last outcome, not just a message that has been said. This RETIRES that
@@ -5688,6 +5806,12 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
         purpose,
         events: msg.events,
       });
+    if (msg.topic === "watches")
+      return applyTopicMessage(watchReplica, state, {
+        kind: "items",
+        purpose,
+        events: msg.events,
+      });
     return msg.topic === "projects"
       ? applyTopicMessage(projectReplica, state, {
           kind: "items",
@@ -5712,6 +5836,8 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       return applyTopicMessage(sessionReplica, state, input);
     if (action.topic === "schedules")
       return applyTopicMessage(scheduleReplica, state, input);
+    if (action.topic === "watches")
+      return applyTopicMessage(watchReplica, state, input);
     return state;
   }
   if (action.kind === "optimisticProjectSave") {
@@ -7120,7 +7246,9 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
             ? applyTopicMessage(sessionReplica, state, msg)
             : msg.topic === "schedules"
               ? applyTopicMessage(scheduleReplica, state, msg)
-              : applyTopicMessage(initiativeReplica, state, msg);
+              : msg.topic === "watches"
+                ? applyTopicMessage(watchReplica, state, msg)
+                : applyTopicMessage(initiativeReplica, state, msg);
     case "stateItems":
       // Every answer arrives as `replicaItems`, tagged by its purpose.
       return state;
@@ -7156,6 +7284,55 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       return applyTopicMessage(initiativeReplica, state, msg);
     case "scheduleList":
       return applyTopicMessage(scheduleReplica, state, msg);
+    case "watchList":
+      return applyTopicMessage(watchReplica, state, msg);
+    case "watchSaved": {
+      // Only the write it answers records it; the form rebases on it.
+      const key = `edit:${msg.id}`;
+      const held = state.watchMutations[key];
+      if (
+        held?.requestId !== msg.requestId ||
+        (!isPending(held.load) && !held.unconfirmed)
+      )
+        return state;
+      return {
+        ...state,
+        watchMutations: {
+          ...state.watchMutations,
+          // After a timeout, the correlated reply can still arrive on this socket.
+          [key]: {
+            requestId: msg.requestId,
+            load: held.unconfirmed ? ready(true) : held.load,
+            savedVersion: msg.version,
+          },
+        },
+      };
+    }
+    case "watchDetail": {
+      // Only an open detail holds a read; a late answer for a closed one drops.
+      if (!(msg.id in state.watchDetails)) return state;
+      const current = dataOf(state.watchDetails[msg.id]!);
+      // Never step back to an older edit than the one already shown.
+      const answer =
+        "detail" in msg &&
+        msg.detail &&
+        current &&
+        current.version > msg.detail.version
+          ? current
+          : "detail" in msg
+            ? msg.detail
+            : undefined;
+      return {
+        ...state,
+        watchDetails: {
+          ...state.watchDetails,
+          [msg.id]:
+            "error" in msg
+              ? failFrom(state.watchDetails[msg.id]!, msg.error)
+              : ready(answer ?? null),
+        },
+      };
+    }
     case "initiativeDetail":
       // Correlated before reducer dispatch in the socket effect.
       return state;
@@ -7534,6 +7711,7 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       // chat error, no run reset.
       if (msg.target?.type === "schedule" && !msg.target.id)
         return { ...state, scheduleListError: msg.message };
+      if (msg.watchList) return { ...state, watchListError: msg.message };
       // A Schedule's own refusal arrives correlated and never gets here; one
       // that outlived its write is kept on the Schedule (`objectFailures`),
       // never in the viewed chat.
@@ -8133,6 +8311,21 @@ export interface AssistantActions {
   retrySchedules: () => void;
   /** A Schedule detail mounted or unmounted: its history read lives with it. */
   openScheduleHistory: (id: string) => void;
+  /** Re-read the `watches` topic after its read failed. */
+  retryWatches: () => void;
+  /**
+   * Send a Watch write under its control key (`watchControlKey`); refused
+   * while that key's previous write is pending. Returns its request id.
+   */
+  changeWatch: (command: WatchCommand) => string | undefined;
+  /**
+   * The Watch control keys a surface renders, so a refusal for one of them is
+   * shown there rather than announced. An empty list releases the surface.
+   */
+  claimWatchControls: (surface: string, keys: readonly string[]) => void;
+  /** Read (or re-read) one Watch's detail and hold it until released. */
+  loadWatchDetail: (id: string) => void;
+  releaseWatchDetail: (id: string) => void;
   closeScheduleHistory: (id: string) => void;
   /** The history error note's explicit Retry: one request at the held revision. */
   retryScheduleHistory: (id: string) => void;
@@ -8399,6 +8592,10 @@ export function useAssistant({
    * that arrives" consumed the wrong snapshot and left a genuine failure with
    * nothing to restore.
    */
+  const watchControlsRef = useRef(new Map<string, ReadonlySet<string>>());
+  const watchLifecycleRef = useRef(
+    createMutationLifecycle<{ key: string; applied?: true; topic?: never }>(),
+  );
   const mutationLifecycleRef = useRef(
     createMutationLifecycle<
       MutationContext,
@@ -8623,6 +8820,7 @@ export function useAssistant({
       initiatives: initiativeReplica,
       sessions: sessionReplica,
       schedules: scheduleReplica,
+      watches: watchReplica,
     },
     send: (message) => socketRef.current?.send(message),
     holds: (topic) => topicsRef.current.has(topic),
@@ -8740,6 +8938,7 @@ export function useAssistant({
 
   useEffect(() => {
     const mutationLifecycle = mutationLifecycleRef.current;
+    const watchLifecycle = watchLifecycleRef.current;
     let disposed = false;
     let socketConnected = false;
     let frame: number | null = null;
@@ -8829,6 +9028,22 @@ export function useAssistant({
       }
       if (incoming.type === "hostMetricsSample") {
         applyHostMetricsSample(incoming.sample, Date.now());
+        return;
+      }
+      if (incoming.type === "watchSaved") {
+        // Record application on arrival, before a disconnect or timeout can
+        // end the lifecycle, even if React hasn't committed the reply yet.
+        const write = watchLifecycle.get(incoming.requestId);
+        if (write?.key === `edit:${incoming.id}`) write.applied = true;
+        dispatch({ kind: "server", msg: incoming });
+        return;
+      }
+      if (incoming.type === "error" && incoming.watchChange) {
+        if (incoming.requestId)
+          watchLifecycle.finish(incoming.requestId, {
+            type: "error",
+            message: incoming.message,
+          });
         return;
       }
       let msg = incoming;
@@ -8929,6 +9144,8 @@ export function useAssistant({
         replicaTransport.snapshotReceived("sessions", msg.seq);
       if (msg.type === "scheduleList")
         replicaTransport.snapshotReceived("schedules", msg.seq);
+      if (msg.type === "watchList")
+        replicaTransport.snapshotReceived("watches", msg.seq);
       // The reconnect catch-up of `schedules` re-arms each open detail's
       // failed history read, once: the snapshot, an unchanged digest, or the
       // item answer a changed digest asked for.
@@ -9060,7 +9277,11 @@ export function useAssistant({
           (context) => context.pullRequestCardId === msg.card.id,
         );
       if (msg.type === "mutationSettled") {
-        mutationLifecycleRef.current.settle(msg.requestId);
+        if (watchLifecycle.get(msg.requestId)) {
+          watchLifecycle.settle(msg.requestId);
+          return;
+        }
+        mutationLifecycle.settle(msg.requestId);
         settingsRequestOwnersRef.current.delete(msg.requestId);
         // A skill write is answered HERE, not by its settings echo: the settle
         // is the only message that names the request, and by now that echo has
@@ -9099,6 +9320,10 @@ export function useAssistant({
         !msg.requestId
       )
         replicaTransport.snapshotFailed("schedules");
+      // Likewise the `watches` snapshot read: without this, the transport keeps
+      // waiting for it and every later Retry sends nothing.
+      if (msg.type === "error" && msg.watchList && !msg.requestId)
+        replicaTransport.snapshotFailed("watches");
       // The session collection's failures: unstamped, the `sessions` snapshot
       // read (the awaited answer will not come); stamped with the archived
       // flight's id, that read, whose flight it releases. A stale flight's
@@ -9414,6 +9639,7 @@ export function useAssistant({
             socket.send(subscribe);
           }
           mutationLifecycleRef.current.reconnect();
+          watchLifecycle.reconnect();
           // The re-declared skills subscription re-scans on the server, and the
           // rows already on screen are the ones that scan may correct.
           for (const library of LIBRARY_TOPICS)
@@ -9440,8 +9666,10 @@ export function useAssistant({
         // were never sent, so they keep their claims and deadlines and go out
         // on the next socket; only the writes a lost socket carried are
         // unknown.
-        if (lostConnection)
-          mutationLifecycleRef.current.disconnect(socket.unsentRequestIds());
+        if (lostConnection) {
+          mutationLifecycle.disconnect(socket.unsentRequestIds());
+          watchLifecycle.disconnect(socket.unsentRequestIds());
+        }
         // A history read lost with its socket failed; nothing is sent while
         // disconnected, and the reconnect catch-up re-arms it.
         for (const timer of scheduleHistoryTimersRef.current.values())
@@ -9499,6 +9727,7 @@ export function useAssistant({
       pendingFrameMessages = [];
       replicaTransport.dropRequests();
       mutationLifecycle.cleanup();
+      watchLifecycle.cleanup();
       for (const timer of lazyBlockRetryTimers) clearTimeout(timer);
       lazyBlockRetryTimers.clear();
       offMsg();
@@ -10814,6 +11043,75 @@ export function useAssistant({
       retrySchedules: () => {
         for (const message of replicaTransport.resync("schedules", []))
           send(message);
+      },
+      retryWatches: () => {
+        for (const message of replicaTransport.resync("watches", []))
+          send(message);
+      },
+      claimWatchControls: (surface, keys) => {
+        if (keys.length) watchControlsRef.current.set(surface, new Set(keys));
+        else watchControlsRef.current.delete(surface);
+      },
+      loadWatchDetail: (id) => {
+        if (!stateRef.current.connected) return;
+        dispatch({ kind: "watchDetailRequested", id });
+        send({ type: "getWatchDetail", id, requestId: createClientId() });
+      },
+      releaseWatchDetail: (id) => dispatch({ kind: "watchDetailReleased", id }),
+      changeWatch: (command) => {
+        const current = stateRef.current;
+        const key = watchControlKey(command);
+        const held = current.watchMutations[key];
+        if (!current.connected || (held && isPending(held.load))) return;
+        const requestId = watchLifecycleRef.current.start({
+          context: { key },
+          timeoutMs: 55_000,
+          disconnected: () => {},
+          // The topic's reconnect catch-up shows what the write left behind.
+          recover: () => {},
+          terminal: (outcome, { applied }, id) => {
+            const unconfirmed =
+              !applied &&
+              (outcome.type === "timeout" || outcome.type === "unknown");
+            const message = unconfirmed
+              ? "No confirmation received. Check the Watch before trying again."
+              : !applied && outcome.type === "error"
+                ? outcome.message
+                : undefined;
+            const claimed = [...watchControlsRef.current.values()].some(
+              (keys) => keys.has(key),
+            );
+            if (message && !claimed) {
+              const name =
+                command.kind === "create"
+                  ? command.name
+                  : stateRef.current.watches.find(
+                      (watch) => watch.id === command.id,
+                    )?.name;
+              showToast(`Watch ${name ? `“${name}”` : ""}: ${message}`, {
+                tone: "error",
+              });
+            }
+            dispatch({
+              kind: "watchMutation",
+              key,
+              mutation: {
+                requestId: id,
+                load: message ? failed(message) : ready(true),
+                ...(command.kind === "update" && unconfirmed
+                  ? { unconfirmed: true }
+                  : {}),
+              },
+            });
+          },
+        });
+        dispatch({
+          kind: "watchMutation",
+          key,
+          mutation: { requestId, load: loading() },
+        });
+        send({ type: "changeWatch", requestId, command });
+        return requestId;
       },
       openScheduleHistory: (id) => {
         const holds = scheduleHistoryHoldsRef.current;

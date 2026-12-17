@@ -760,3 +760,52 @@ describe("held inputs on the composer's queue strip", () => {
     expect(rows()).toEqual([]);
   });
 });
+
+it("offers Watch for replies for its own session's cards, and a preview offers none", async () => {
+  const state = { ...fixtureState(), watchMutations: {} } as UIState;
+  const withWatches = {
+    ...actions,
+    changeWatch: vi.fn(),
+    claimWatchControls: vi.fn(),
+  } as unknown as AssistantActions;
+  const show = (preview: boolean, session = SESSION) =>
+    act(async () =>
+      root.render(
+        <PanelSessionChat
+          state={{ ...state, session }}
+          actions={withWatches}
+          session={session}
+          host={host}
+          visible
+          preview={preview}
+          draftStorageKey="test.panel-watch"
+          title="Title"
+          onOpenInMain={() => {}}
+        />,
+      ),
+    );
+  await show(false);
+  const offer = seen.transcript?.watchReplies;
+  expect(offer?.sessionId).toBe("s1");
+  await act(async () =>
+    offer!.open({
+      sessionId: "s1",
+      approvalId: "appr_1",
+      itemIndex: 0,
+      site: "acme.atlassian.net",
+      issueKey: "PA-7",
+      commentId: "10042",
+    }),
+  );
+  expect(document.body.querySelector("[role=dialog]")?.textContent).toContain(
+    "Watch for replies",
+  );
+  await show(true);
+  expect(seen.transcript?.watchReplies).toBeUndefined();
+  expect(document.body.querySelector("[role=dialog]")).toBeNull();
+  await show(false, {
+    ...SESSION,
+    agentType: "personal-assistant",
+  } as typeof SESSION);
+  expect(seen.transcript?.watchReplies).toBeUndefined();
+});

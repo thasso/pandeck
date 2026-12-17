@@ -1,0 +1,669 @@
+import { isDeepStrictEqual } from "node:util";
+import {
+  confirmedJiraComment,
+  isJiraMutationItemIndex,
+} from "@assistant/shared/jiraMutation";
+import {
+  jiraSiteOf,
+  SLACK_CHANNEL_ID,
+  SLACK_TS,
+  SLACK_USER_ID,
+  watchEnded,
+  type JiraWatchCreate,
+  type SlackThreadWatchSource,
+  type SlackWatchCreate,
+  type WatchCommand,
+  type WatchCreate,
+  type WatchDetail,
+  type WatchEdit,
+} from "@assistant/shared/watches";
+import {
+  effectiveWatchState,
+  hasPending,
+  isSlackWatch,
+  WATCH_INTERVAL_MS,
+  watchStore,
+  type JiraWatchCursor,
+  type JiraWatchDefinition,
+  type SlackWatchDefinition,
+  type WatchDefinition,
+  type WatchRecord,
+} from "../db/watchStore.ts";
+import { wakeSessionDelivery } from "../deliveryWake.ts";
+import { approvalForId } from "../pendingApprovals.ts";
+import { assertUserTarget } from "../schedules/scheduleUserTarget.ts";
+import {
+  isSlackWatchBinding,
+  sameSlackWatchBinding,
+  type SlackWatchBinding,
+} from "../slackWatchContract.ts";
+import { SlackWatchError } from "../slackWatchRead.ts";
+import {
+  accountIdPattern,
+  connectWatchJira,
+  issueKeyPattern,
+  jiraId,
+  watchJiraReason,
+} from "./watchJira.ts";
+import { targetState } from "./watchCheckCommit.ts";
+import { connectSlackWatch, type SlackWatchConnection } from "./watchSlack.ts";
+import { SlackWatchCooldown } from "./watchSlackBackoff.ts";
+
+const MAX_EXPIRY = 366 * 24 * 60 * 60_000;
+const CREATE_IO_MS = 45_000;
+const APPROVAL_MAX_WAIT_MS = 60_000;
+const APPROVAL_CREATE_MS = 2 * CREATE_IO_MS + APPROVAL_MAX_WAIT_MS;
+
+export class WatchCommandError extends Error {}
+
+export function assertWatchTarget(sessionId: string): void {
+  try {
+    assertUserTarget(sessionId);
+  } catch {
+    throw new WatchCommandError("This session is not available for Watches.");
+  }
+  if (targetState(sessionId) === "missing")
+    throw new WatchCommandError("This session is not available for Watches.");
+}
+
+let creating = 0;
+let slackApprovalRetries = 0;
+
+function cleanName(name: string): string {
+  const clean = name.replace(/\s+/g, " ").trim();
+  if (!clean) throw new WatchCommandError("Enter a name.");
+  return clean;
+}
+
+function cleanPrompt(prompt: string): string {
+  const clean = prompt.trim();
+  if (!clean) throw new WatchCommandError("Enter a prompt.");
+  return clean;
+}
+
+function assertExpiry(expiresAtMs: number, now: number): void {
+  if (expiresAtMs <= now || expiresAtMs > now + MAX_EXPIRY)
+    throw new WatchCommandError("Choose an expiry within the next year.");
+}
+
+interface JiraCreatePlan {
+  definition: JiraWatchDefinition;
+  cursor: JiraWatchCursor;
+}
+
+interface SlackCreatePlan {
+  definition: SlackWatchDefinition;
+  /** The create request's or the approved execution's clock, never a proposal's. */
+  requestedAtMs: number;
+}
+
+type WatchCreatePlan = JiraCreatePlan | SlackCreatePlan;
+
+/**
+ * What an approval pins between proposal and execution, kept server-side:
+ * the exact source and the connected account it was resolved with.
+ */
+export type WatchCreateBinding =
+  | {
+      source: JiraWatchDefinition["source"];
+      authority: JiraWatchDefinition["authority"];
+      anchor?: JiraWatchCursor;
+    }
+  | { source: SlackThreadWatchSource; authority: SlackWatchBinding };
+
+/** A start-now cursor is chosen at execution; a reviewed comment anchor is fixed. */
+export function watchCreateBinding(plan: WatchCreatePlan): WatchCreateBinding {
+  if ("requestedAtMs" in plan) {
+    const { source, authority } = plan.definition;
+    return { source, authority };
+  }
+  const { source, authority } = plan.definition;
+  const { cursor } = plan;
+  return { source, authority, ...(cursor.commentId ? { anchor: cursor } : {}) };
+}
+
+/**
+ * The site a Watch after a posted comment must use, read from the session's
+ * own approval card, never from the request: the card must be this
+ * session's, approved, and hold a confirmed comment post on the same issue
+ * and comment the request names.
+ */
+function postedCommentSite(
+  command: JiraWatchCreate,
+  key: string,
+  anchor: string | undefined,
+): string | undefined {
+  const ref = command.postedComment;
+  if (!ref) return undefined;
+  const card =
+    typeof ref.approvalId === "string"
+      ? approvalForId(ref.approvalId)
+      : undefined;
+  const body = card?.body.kind === "jiraIssue" ? card.body : undefined;
+  const item = isJiraMutationItemIndex(ref.itemIndex)
+    ? body?.items[ref.itemIndex]
+    : undefined;
+  const posted = item ? confirmedJiraComment(item) : undefined;
+  const site = jiraSiteOf(body?.jiraHost);
+  if (
+    !card ||
+    card.sessionId !== command.sessionId ||
+    card.decision !== "approved" ||
+    (card.status !== "executed" && card.status !== "failed") ||
+    !posted ||
+    !site
+  )
+    throw new WatchCommandError(
+      "This session has no confirmed Jira comment post to start the Watch after.",
+    );
+  if (posted.issueKey !== key || posted.commentId !== anchor)
+    throw new WatchCommandError(
+      "The Watch's issue and starting comment must be the posted comment's.",
+    );
+  return site;
+}
+
+function startCreate(): () => void {
+  if (creating >= 4)
+    throw new WatchCommandError(
+      "Too many Watches are being created. Try again shortly.",
+    );
+  creating++;
+  let done = false;
+  return () => {
+    if (!done) creating--;
+    done = true;
+  };
+}
+
+function createSignal(signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(CREATE_IO_MS);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+async function resolveJiraCreate(
+  command: JiraWatchCreate,
+  signal?: AbortSignal,
+  binding?: JiraCreateBinding,
+) {
+  const start = Date.now();
+  const { frequency, expiresAtMs } = command;
+  const name = cleanName(command.name);
+  const prompt = cleanPrompt(command.prompt);
+  const key = command.issueKey.trim().toUpperCase();
+  const authorAccountId = command.authorAccountId?.trim();
+  const anchor = command.afterCommentId?.trim();
+  if (!issueKeyPattern.test(key))
+    throw new WatchCommandError("Enter a Jira issue key, like PROJECT-42.");
+  if (authorAccountId && !accountIdPattern.test(authorAccountId))
+    throw new WatchCommandError("Enter an exact Jira author account ID.");
+  if (anchor && !jiraId.test(anchor))
+    throw new WatchCommandError("Enter the numeric Jira comment ID.");
+  if (expiresAtMs !== undefined) assertExpiry(expiresAtMs, start);
+  const postedSite = postedCommentSite(command, key, anchor);
+  if (
+    postedSite !== undefined &&
+    command.site !== undefined &&
+    command.site !== postedSite
+  )
+    throw new WatchCommandError(
+      "The Jira connection changed since this comment was posted. Review the Watch and try again.",
+    );
+  const expectedSite = postedSite ?? command.site;
+  const finish = startCreate();
+  try {
+    const jira = await connectWatchJira(createSignal(signal));
+    if (
+      binding &&
+      (binding.source.site !== jira.site ||
+        binding.authority.mode !== jira.authority.mode ||
+        binding.authority.accountId !== jira.authority.accountId)
+    )
+      throw new WatchCommandError(
+        "The Jira connection changed. Ask for the Watch again.",
+      );
+    if (expectedSite !== undefined && expectedSite !== jira.site)
+      throw new WatchCommandError(
+        postedSite !== undefined
+          ? "Jira is now connected to a different site than the one this comment was posted on."
+          : "The Jira connection changed. Review the Watch and try again.",
+      );
+    const issue = await jira.issue(key);
+    if (
+      binding &&
+      (binding.source.issueId !== issue.issueId ||
+        binding.source.issueKey !== issue.issueKey)
+    )
+      throw new WatchCommandError(
+        "The Jira issue changed. Ask for the Watch again.",
+      );
+    const comment = anchor
+      ? await jira.comment(issue.issueId, anchor)
+      : undefined;
+    // The posting account wrote the comment; another connected account
+    // would give the Watch different authority and a different own-comment
+    // exclusion than the post it follows.
+    if (
+      postedSite !== undefined &&
+      comment?.authorAccountId !== jira.authority.accountId
+    )
+      throw new WatchCommandError(
+        "The connected Jira account didn't post this comment. Reconnect the account that posted it, or add the Watch by hand.",
+      );
+    await jira.assertCurrent();
+    signal?.throwIfAborted();
+    if (authorAccountId === jira.authority.accountId)
+      throw new WatchCommandError("A Watch can't match its own Jira account.");
+    const plan: JiraCreatePlan = {
+      definition: {
+        name,
+        source: {
+          kind: "jiraComment",
+          site: jira.site,
+          ...issue,
+          ...(authorAccountId ? { authorAccountId } : {}),
+          start: anchor
+            ? { kind: "afterComment", commentId: anchor }
+            : { kind: "now" },
+        },
+        reaction: { kind: "promptSession", prompt },
+        frequency,
+        ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+        authority: jira.authority,
+      },
+      cursor: comment
+        ? { commentId: comment.commentId, createdAtMs: comment.createdAtMs }
+        : { createdAtMs: start },
+    };
+    if (
+      binding &&
+      JSON.stringify(watchCreateBinding(plan)) !== JSON.stringify(binding)
+    )
+      throw new WatchCommandError(
+        "The Jira starting point changed. Ask for the Watch again.",
+      );
+    return { plan, jira };
+  } catch (error) {
+    if (error instanceof WatchCommandError) throw error;
+    throw new WatchCommandError(watchJiraReason(error));
+  } finally {
+    finish();
+  }
+}
+
+type SlackCreateBinding = Extract<
+  WatchCreateBinding,
+  { source: { kind: "slackThreadReply" } }
+>;
+type JiraCreateBinding = Exclude<WatchCreateBinding, SlackCreateBinding>;
+
+function isSlackBinding(
+  binding: WatchCreateBinding,
+): binding is SlackCreateBinding {
+  return binding.source.kind === "slackThreadReply";
+}
+
+/** Exact IDs only, refused rather than corrected: no link, name or rounding. */
+function slackCreateSource(command: SlackWatchCreate): SlackThreadWatchSource {
+  const channelId = command.channelId.trim();
+  const threadTs = command.threadTs.trim();
+  const actorUserId = command.actorUserId?.trim();
+  if (!SLACK_CHANNEL_ID.test(channelId))
+    throw new WatchCommandError(
+      "Enter the Slack conversation ID, like C0123ABCD, G0123ABCD or D0123ABCD.",
+    );
+  if (!SLACK_TS.test(threadTs))
+    throw new WatchCommandError(
+      "Enter the thread's root timestamp with six digits after the dot, like 1717426730.000100.",
+    );
+  if (actorUserId !== undefined && !SLACK_USER_ID.test(actorUserId))
+    throw new WatchCommandError(
+      "Enter an exact Slack user ID, like U0123ABCD, or leave it empty.",
+    );
+  if (command.start !== "now" && command.start !== "afterRoot")
+    throw new WatchCommandError("Choose where the Watch starts.");
+  return {
+    kind: "slackThreadReply",
+    channelId,
+    threadTs,
+    ...(actorUserId ? { actorUserId } : {}),
+    start: { kind: command.start },
+  };
+}
+
+/**
+ * Resolve a Slack Watch on the connected personal account, proving the exact
+ * root. With a reviewed binding, only that account and the reviewed source
+ * are accepted; the root is verified again either way.
+ */
+async function resolveSlackCreate(
+  command: SlackWatchCreate,
+  signal?: AbortSignal,
+  approval?: { binding: SlackCreateBinding; assertAllowed: () => void },
+): Promise<{ plan: SlackCreatePlan; live: SlackWatchConnection }> {
+  const requestedAtMs = Date.now();
+  const { frequency, expiresAtMs } = command;
+  const name = cleanName(command.name);
+  const prompt = cleanPrompt(command.prompt);
+  const source = slackCreateSource(command);
+  if (expiresAtMs !== undefined) assertExpiry(expiresAtMs, requestedAtMs);
+  const binding = approval?.binding;
+  if (
+    binding &&
+    (!isSlackWatchBinding(binding.authority) ||
+      !isDeepStrictEqual(binding.source, source))
+  )
+    throw new WatchCommandError(
+      "The Slack thread changed. Ask for the Watch again.",
+    );
+  const deadline = approval
+    ? AbortSignal.timeout(APPROVAL_CREATE_MS)
+    : undefined;
+  const budget =
+    deadline && signal
+      ? AbortSignal.any([deadline, signal])
+      : (deadline ?? signal);
+  const assertAllowed = () => {
+    budget?.throwIfAborted();
+    if (approval) {
+      approval.assertAllowed();
+      assertCreateEdge(command, Date.now());
+    }
+  };
+  const prove = async () => {
+    assertAllowed();
+    const finish = startCreate();
+    try {
+      const live = await connectSlackWatch({
+        ...(binding ? { expected: binding.authority } : {}),
+        signal: createSignal(budget),
+      });
+      if (binding && !sameSlackWatchBinding(live.binding, binding.authority))
+        throw new SlackWatchError("identity_changed");
+      // Never a Watch on the connected account's own replies: they never match.
+      if (source.actorUserId === live.binding.userId)
+        throw new WatchCommandError(
+          "A Watch can't match its own Slack account.",
+        );
+      assertAllowed();
+      await live.verify({
+        channelId: source.channelId,
+        threadTs: source.threadTs,
+      });
+      await live.assertCurrent();
+      assertAllowed();
+      return live;
+    } finally {
+      finish();
+    }
+  };
+  try {
+    let live: SlackWatchConnection;
+    try {
+      live = await prove();
+    } catch (error) {
+      if (!approval || !budget || !(error instanceof SlackWatchCooldown))
+        throw error;
+      const at = Date.now();
+      if (
+        (error.dispatched &&
+          (error.retryAfterSeconds === undefined ||
+            error.retryAfterSeconds * 1000 > APPROVAL_MAX_WAIT_MS)) ||
+        error.until - at > APPROVAL_MAX_WAIT_MS ||
+        Math.max(at, error.until) + CREATE_IO_MS >
+          requestedAtMs + APPROVAL_CREATE_MS
+      )
+        throw error;
+      // The first resolution and read slot have ended. Cap this separate
+      // approval wait pool without tying up shared creation capacity.
+      if (slackApprovalRetries >= 4) throw error;
+      slackApprovalRetries++;
+      try {
+        await waitForSlackCooldown(Math.max(0, error.until - at), budget);
+        live = await prove();
+      } finally {
+        slackApprovalRetries--;
+      }
+    }
+    const plan: SlackCreatePlan = {
+      definition: {
+        name,
+        source,
+        reaction: { kind: "promptSession", prompt },
+        frequency,
+        ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+        authority: { ...live.binding },
+      },
+      requestedAtMs,
+    };
+    return { plan, live };
+  } catch (error) {
+    if (budget?.aborted)
+      throw new WatchCommandError(
+        new SlackWatchError(approval ? "timeout" : "cancelled").message,
+      );
+    if (error instanceof SlackWatchError)
+      throw new WatchCommandError(error.message);
+    throw error;
+  }
+}
+
+function waitForSlackCooldown(ms: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(new SlackWatchError("cancelled"));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+/** Resolve what the approval will show without writing a Watch. */
+export async function previewWatchCreate(
+  command: WatchCreate,
+  signal?: AbortSignal,
+): Promise<WatchCreatePlan> {
+  assertWatchTarget(command.sessionId);
+  return command.source === "slackThreadReply"
+    ? (await resolveSlackCreate(command, signal)).plan
+    : (await resolveJiraCreate(command, signal)).plan;
+}
+
+function assertCreateEdge(command: WatchCreate, now: number): void {
+  assertWatchTarget(command.sessionId);
+  if (command.expiresAtMs !== undefined && command.expiresAtMs <= now)
+    throw new WatchCommandError("The expiry has passed. Choose a later time.");
+}
+
+/**
+ * Same create for a manual connection and a pinned agent approval. A
+ * binding only ever comes from the server's own approval context.
+ */
+export async function saveWatchCreate(
+  command: WatchCreate,
+  assertAllowed: () => void,
+  binding?: WatchCreateBinding,
+): Promise<string> {
+  assertWatchTarget(command.sessionId);
+  if (command.source === "slackThreadReply") {
+    if (binding && !isSlackBinding(binding))
+      throw new WatchCommandError("The reviewed Watch source doesn't match.");
+    const { plan, live } = await resolveSlackCreate(
+      command,
+      undefined,
+      binding ? { binding, assertAllowed } : undefined,
+    );
+    // Synchronous from here to the insert.
+    assertAllowed();
+    const now = Date.now();
+    assertCreateEdge(command, now);
+    if (!live.isCurrent())
+      throw new WatchCommandError("The Slack connection changed during setup.");
+    return watchStore.createSlack(
+      command.sessionId,
+      plan.definition,
+      plan.requestedAtMs,
+      now,
+    );
+  }
+  if (binding && isSlackBinding(binding))
+    throw new WatchCommandError("The reviewed Watch source doesn't match.");
+  const { plan, jira } = await resolveJiraCreate(command, undefined, binding);
+  assertAllowed();
+  const now = Date.now();
+  assertCreateEdge(command, now);
+  if (!jira.isCurrent())
+    throw new WatchCommandError("The Jira connection changed during setup.");
+  return watchStore.create(
+    command.sessionId,
+    plan.definition,
+    plan.cursor,
+    now,
+  );
+}
+
+/**
+ * Validate and project a Watch edit. Source, author and start can't change: those make a
+ * different Watch. The caller names the version it edited, so a stale form
+ * can't overwrite a newer edit, and a match owed under the current prompt is
+ * never delivered with another one.
+ */
+export function editedWatchDefinition(
+  row: WatchRecord,
+  version: number,
+  edit: WatchEdit,
+  now: number,
+): WatchDefinition {
+  if (row.version !== version)
+    throw new WatchCommandError(
+      "This Watch was changed elsewhere. Review the current settings and save again.",
+    );
+  if (watchEnded({ state: effectiveWatchState(row, now) }))
+    throw new WatchCommandError(
+      "This Watch has ended and can't be edited. Create a new Watch from its session.",
+    );
+  const before = row.definition;
+  const next: WatchDefinition = { ...before };
+  if (edit.name !== undefined) next.name = cleanName(edit.name);
+  if (edit.prompt !== undefined)
+    next.reaction = { kind: "promptSession", prompt: cleanPrompt(edit.prompt) };
+  if (edit.frequency !== undefined) next.frequency = edit.frequency;
+  if (edit.expiresAtMs === null) delete next.expiresAtMs;
+  else if (
+    edit.expiresAtMs !== undefined &&
+    edit.expiresAtMs !== before.expiresAtMs
+  ) {
+    assertExpiry(edit.expiresAtMs, now);
+    next.expiresAtMs = edit.expiresAtMs;
+  }
+  if (
+    hasPending(row) &&
+    (next.reaction.prompt !== before.reaction.prompt ||
+      next.frequency !== before.frequency)
+  )
+    throw new WatchCommandError(
+      "A match is waiting to prompt the session with the current prompt and run setting. Change them after it's delivered, or remove this Watch and create a new one.",
+    );
+  return next;
+}
+
+function update(
+  row: WatchRecord,
+  version: number,
+  edit: WatchEdit,
+  now: number,
+): number {
+  const next = editedWatchDefinition(row, version, edit, now);
+  if (JSON.stringify(next) === JSON.stringify(row.definition))
+    return row.version;
+  if (!watchStore.saveDefinition(row, next))
+    throw new WatchCommandError(
+      "This Watch changed while saving. Review it and try again.",
+    );
+  // The edit fenced any delivery read in flight; let it start again.
+  if (hasPending(row)) wakeSessionDelivery(row.sessionId);
+  return row.version + 1;
+}
+
+function setPaused(row: WatchRecord, paused: boolean, now: number): void {
+  if (watchEnded({ state: effectiveWatchState(row, now) }))
+    throw new WatchCommandError("This Watch has ended.");
+  const state = paused ? "paused" : "active";
+  if (state !== row.state) {
+    const { deliveryRetryAtMs: _retry, ...jiraProgress } = row.progress;
+    // Do not drop a Slack Retry-After after a restart or a manual pause.
+    const progress = isSlackWatch(row) ? row.progress : jiraProgress;
+    if (
+      !watchStore.save(row, {
+        ...row,
+        state,
+        progress,
+        generation: row.generation + 1,
+        // Toggling the Watch shouldn't let a caller hammer a rate-limited resource.
+        nextCheckAtMs: Math.max(
+          now,
+          row.nextCheckAtMs - (progress.checkError ? 0 : WATCH_INTERVAL_MS),
+        ),
+      })
+    )
+      throw new WatchCommandError(
+        "This Watch changed while saving. Try again.",
+      );
+  }
+  if (state === "active") wakeSessionDelivery(row.sessionId);
+}
+
+/** A live Watch whose session the user can still see. */
+function ownWatch(id: string): WatchRecord {
+  const row = watchStore.get(id);
+  if (!row) throw new WatchCommandError("This Watch no longer exists.");
+  assertWatchTarget(row.sessionId);
+  return row;
+}
+
+/**
+ * The user's Watch writes. Creating needs the session open on this connection
+ * (`canCreate`); the other writes name a Watch whose session the user can see,
+ * open or not, and never read the integration.
+ */
+export async function changeWatch(
+  command: WatchCommand,
+  canCreate: (sessionId: string) => boolean,
+): Promise<{ version: number } | undefined> {
+  if (command.kind === "create") {
+    const canSave = () => canCreate(command.sessionId);
+    if (!canSave())
+      throw new WatchCommandError("Open the session to add a Watch.");
+    assertWatchTarget(command.sessionId);
+    await saveWatchCreate(command, () => {
+      if (!canSave())
+        throw new WatchCommandError(
+          "Open this session again to create its Watch.",
+        );
+    });
+    return;
+  }
+  const row = ownWatch(command.id);
+  const now = Date.now();
+  if (command.kind === "delete") watchStore.remove(row.id, row.sessionId);
+  else if (command.kind === "setPaused") setPaused(row, command.paused, now);
+  else return { version: update(row, command.version, command.edit, now) };
+  return undefined;
+}
+
+/** One Watch's detail for the user, or `null` once it's gone or unreachable. */
+export function watchDetailForUser(id: string): WatchDetail | null {
+  const row = watchStore.get(id);
+  if (!row) return null;
+  try {
+    assertWatchTarget(row.sessionId);
+  } catch {
+    return null;
+  }
+  return watchStore.detail(id);
+}

@@ -11,10 +11,11 @@
  * it with its settings, caches and approval card; the apply half is
  * `jiraMutateApply.ts`.
  */
-import type {
-  JiraIssueLinkChangeDisplay,
-  JiraIssueMutationFieldChangeDisplay,
-  JiraIssueMutationItemDisplay,
+import {
+  MAX_JIRA_MUTATION_ITEMS,
+  type JiraIssueLinkChangeDisplay,
+  type JiraIssueMutationFieldChangeDisplay,
+  type JiraIssueMutationItemDisplay,
 } from "@assistant/shared/jiraMutation";
 import {
   jiraBaseUrl,
@@ -139,7 +140,7 @@ export const mutateIssueParamsSchema = {
     items: {
       type: "array",
       minItems: 1,
-      maxItems: 10,
+      maxItems: MAX_JIRA_MUTATION_ITEMS,
       description:
         "Jira issue mutation proposals. No writes happen until explicit user approval in the UI.",
       items: {
@@ -354,7 +355,7 @@ export async function buildJiraMutationItems(
     throw new JiraMutationError(
       "At least one Jira issue mutation item is required.",
     );
-  if (input.length > 10)
+  if (input.length > MAX_JIRA_MUTATION_ITEMS)
     throw new JiraMutationError(
       "At most 10 Jira issue mutation items are supported per approval.",
     );

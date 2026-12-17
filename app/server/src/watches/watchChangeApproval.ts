@@ -1,0 +1,358 @@
+import { isDeepStrictEqual } from "node:util";
+import type {
+  ApprovalCard,
+  WatchChangeApprovalBody,
+  WatchChangeSnapshot,
+} from "@assistant/shared";
+import {
+  watchEnded,
+  type WatchCommand,
+  type WatchCreate,
+  type WatchEdit,
+} from "@assistant/shared/watches";
+import {
+  effectiveWatchState,
+  hasPending,
+  isJiraWatch,
+  isSlackWatch,
+  watchStore,
+  type WatchDefinition,
+  type WatchRecord,
+} from "../db/watchStore.ts";
+import type { SessionMeta } from "../db/sessionStore.ts";
+import {
+  approvalForId,
+  createApproval,
+  registerApprovalExecutor,
+} from "../pendingApprovals.ts";
+import { SlackWatchError } from "../slackWatchRead.ts";
+import { publishWatchRowsNow } from "../stateTopics.ts";
+import { agentWatchTarget, watchAgentCaller } from "./watchAgentAuthority.ts";
+import {
+  changeWatch,
+  editedWatchDefinition,
+  previewWatchCreate,
+  saveWatchCreate,
+  watchCreateBinding,
+  type WatchCreateBinding,
+} from "./watchCommands.ts";
+import {
+  connectWatchJira,
+  sameWatchAuthority,
+  WatchJiraError,
+  watchJiraReason,
+} from "./watchJira.ts";
+import { connectSlackWatch } from "./watchSlack.ts";
+
+type ControlOperation = "pause" | "resume" | "delete";
+export type AgentWatchOperation =
+  | { operation: "create"; command: WatchCreate }
+  | { operation: "update"; id: string; version: number; edit: WatchEdit }
+  | { operation: ControlOperation; id: string; version: number };
+
+const TITLES: Record<WatchChangeApprovalBody["operation"], string> = {
+  create: "Create a Watch",
+  update: "Edit a Watch",
+  pause: "Pause a Watch",
+  resume: "Resume a Watch",
+  delete: "Remove a Watch",
+};
+
+function targetSnapshot(row: SessionMeta): WatchChangeApprovalBody["target"] {
+  return {
+    sessionId: row.id,
+    title: row.title.slice(0, 200),
+    archived: row.archivedAt !== undefined,
+  };
+}
+
+function snapshot(
+  definition: WatchDefinition,
+  row?: WatchRecord,
+  now = Date.now(),
+): WatchChangeSnapshot {
+  const { name, source, reaction, frequency, expiresAtMs } = definition;
+  const state = row ? effectiveWatchState(row, now) : "active";
+  return {
+    name,
+    source,
+    prompt: reaction.prompt,
+    frequency,
+    ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+    state,
+    // Expiry drops an unadmitted match, but does not stop an attempt already in delivery.
+    pendingMatch:
+      row !== undefined &&
+      hasPending(row) &&
+      (state !== "expired" || row.progress.delivery?.state === "delivering"),
+  };
+}
+
+function liveWatch(id: string): WatchRecord {
+  const row = watchStore.get(id);
+  if (!row) throw new Error("Watch not found.");
+  return row;
+}
+
+function prompts(operation: WatchChangeApprovalBody["operation"]): boolean {
+  return operation !== "pause" && operation !== "delete";
+}
+
+function assertLiveOperation(
+  operation: WatchChangeApprovalBody["operation"],
+  state: WatchChangeSnapshot["state"],
+) {
+  if (operation !== "delete" && watchEnded({ state }))
+    throw new Error("This Watch has ended.");
+}
+
+export async function proposeWatchChange(
+  callerId: string,
+  toolCallId: string,
+  input: AgentWatchOperation,
+  signal?: AbortSignal,
+): Promise<ApprovalCard> {
+  const caller = watchAgentCaller(callerId, true);
+  const operation = input.operation;
+  const row = operation === "create" ? undefined : liveWatch(input.id);
+  const targetId =
+    input.operation === "create" ? input.command.sessionId : row!.sessionId;
+  if (row) {
+    try {
+      agentWatchTarget(caller, row.sessionId);
+    } catch {
+      throw new Error("Watch not found.");
+    }
+  }
+  const target = targetSnapshot(
+    agentWatchTarget(caller, targetId, prompts(operation)),
+  );
+  let settings: WatchChangeSnapshot;
+  let before: WatchChangeSnapshot | undefined;
+  let context: Record<string, unknown>;
+  if (input.operation === "create") {
+    const plan = await previewWatchCreate(input.command, signal);
+    // Do not propose against a target that changed while the source resolved.
+    assertTarget(callerId, operation, target);
+    settings = snapshot(plan.definition);
+    context = { createBinding: watchCreateBinding(plan) };
+  } else {
+    const stored = row!;
+    if (stored.version !== input.version)
+      throw new Error(
+        "This Watch changed. Read it again before proposing a change.",
+      );
+    const now = Date.now();
+    const current = snapshot(stored.definition, stored, now);
+    assertLiveOperation(operation, current.state);
+    if (input.operation === "update") {
+      before = current;
+      settings = snapshot(
+        editedWatchDefinition(stored, input.version, input.edit, now),
+        stored,
+        now,
+      );
+    } else if (operation === "pause" || operation === "resume") {
+      before = current;
+      settings = {
+        ...current,
+        state: operation === "pause" ? "paused" : "active",
+      };
+    } else settings = current;
+    context = { generation: stored.generation, version: stored.version };
+  }
+  signal?.throwIfAborted();
+  return createApproval({
+    sessionId: callerId,
+    kind: "watchChange",
+    title: TITLES[operation],
+    sourceToolCallId: toolCallId,
+    body: {
+      kind: "watchChange",
+      operation,
+      target,
+      settings,
+      grantEligible: targetId === callerId,
+      ...(row ? { watchId: row.id } : {}),
+      ...(before ? { before } : {}),
+    },
+    context,
+  });
+}
+
+function assertTarget(
+  callerId: string,
+  operation: WatchChangeApprovalBody["operation"],
+  reviewed: WatchChangeApprovalBody["target"],
+) {
+  const caller = watchAgentCaller(callerId, true);
+  const live = targetSnapshot(
+    agentWatchTarget(caller, reviewed.sessionId, prompts(operation)),
+  );
+  if (live.title !== reviewed.title || live.archived !== reviewed.archived)
+    throw new Error(
+      "The target session changed. Ask for the Watch change again.",
+    );
+}
+
+function assertReviewedWatch(
+  body: WatchChangeApprovalBody,
+  context: Record<string, unknown>,
+) {
+  if (!body.watchId) throw new Error("Missing reviewed Watch.");
+  const row = liveWatch(body.watchId);
+  if (
+    row.sessionId !== body.target.sessionId ||
+    row.generation !== context.generation ||
+    row.version !== context.version
+  )
+    throw new Error(
+      "This Watch changed after the proposal. Ask for the change again.",
+    );
+  if (!isJiraWatch(row) && !isSlackWatch(row))
+    throw new Error("This Watch's source is not supported.");
+  if (row.definition.source.kind !== body.settings.source.kind)
+    throw new Error(
+      "This Watch changed after the proposal. Ask for the change again.",
+    );
+  assertLiveOperation(body.operation, effectiveWatchState(row, Date.now()));
+  return row;
+}
+
+/** The Watch's own saved account must still be the connected one. */
+async function assertResumeConnection(row: WatchRecord): Promise<void> {
+  if (isSlackWatch(row)) {
+    try {
+      const live = await connectSlackWatch({
+        expected: row.definition.authority,
+        signal: AbortSignal.timeout(45_000),
+      });
+      await live.assertCurrent();
+      if (!live.isCurrent()) throw new SlackWatchError("identity_changed");
+    } catch (error) {
+      throw new Error(
+        error instanceof SlackWatchError
+          ? error.message
+          : "Couldn't check the Watch's Slack connection. Try again.",
+      );
+    }
+    return;
+  }
+  try {
+    const jira = await connectWatchJira(AbortSignal.timeout(45_000));
+    if (!sameWatchAuthority(row, jira))
+      throw new WatchJiraError(
+        "Restore the Watch's Jira connection to resume it.",
+      );
+    await jira.assertCurrent();
+    if (!jira.isCurrent())
+      throw new WatchJiraError(
+        "The Jira connection changed. Ask for the Watch change again.",
+      );
+  } catch (error) {
+    throw new Error(watchJiraReason(error));
+  }
+}
+
+async function executeWatchChange(
+  card: ApprovalCard,
+  context: Record<string, unknown>,
+  assertAuthorized?: () => void,
+) {
+  const body = card.body;
+  if (
+    !assertAuthorized ||
+    body.kind !== "watchChange" ||
+    body.grantEligible !== (body.target.sessionId === card.sessionId)
+  )
+    throw new Error("Invalid Watch approval.");
+  const { operation, settings } = body;
+  const assertAllowed = () => {
+    assertAuthorized();
+    if (
+      operation === "create" &&
+      settings.source.kind === "slackThreadReply" &&
+      approvalForId(card.id)?.status !== "executing"
+    )
+      throw new Error("This Slack Watch approval is no longer executing.");
+    assertTarget(card.sessionId, operation, body.target);
+  };
+  assertAllowed();
+  let id: string;
+  if (operation === "create") {
+    const binding = context.createBinding as WatchCreateBinding | undefined;
+    const { source } = settings;
+    // The card's source and the pinned server context must be the same one.
+    if (
+      !binding?.authority ||
+      (source.kind === "slackThreadReply"
+        ? !isDeepStrictEqual(binding.source, source)
+        : JSON.stringify(binding.source) !== JSON.stringify(source))
+    )
+      throw new Error("Missing reviewed Watch connection.");
+    const common = {
+      kind: "create" as const,
+      sessionId: body.target.sessionId,
+      name: settings.name,
+      prompt: settings.prompt,
+      frequency: settings.frequency,
+      ...(settings.expiresAtMs === undefined
+        ? {}
+        : { expiresAtMs: settings.expiresAtMs }),
+    };
+    id = await saveWatchCreate(
+      source.kind === "slackThreadReply"
+        ? {
+            ...common,
+            source: source.kind,
+            channelId: source.channelId,
+            threadTs: source.threadTs,
+            ...(source.actorUserId ? { actorUserId: source.actorUserId } : {}),
+            start: source.start.kind,
+          }
+        : {
+            ...common,
+            issueKey: source.issueKey,
+            ...(source.authorAccountId
+              ? { authorAccountId: source.authorAccountId }
+              : {}),
+            ...(source.start.kind === "afterComment"
+              ? { afterCommentId: source.start.commentId }
+              : {}),
+          },
+      assertAllowed,
+      binding,
+    );
+  } else {
+    let row = assertReviewedWatch(body, context);
+    if (operation === "resume") {
+      // Starting checks/delivery must not approve resuming under a replacement identity.
+      await assertResumeConnection(row);
+      assertAllowed();
+      row = assertReviewedWatch(body, context);
+    }
+    id = row.id;
+    const command: Exclude<WatchCommand, { kind: "create" }> =
+      operation === "update"
+        ? {
+            kind: "update",
+            id,
+            version: row.version,
+            edit: {
+              name: settings.name,
+              frequency: settings.frequency,
+              prompt: settings.prompt,
+              expiresAtMs: settings.expiresAtMs ?? null,
+            },
+          }
+        : operation === "delete"
+          ? { kind: "delete", id }
+          : { kind: "setPaused", id, paused: operation === "pause" };
+    // No await between the live checks and the shared command's synchronous write.
+    await changeWatch(command, () => false);
+  }
+  publishWatchRowsNow();
+  return { resultSummary: `${TITLES[operation]}: ${settings.name} (${id}).` };
+}
+
+registerApprovalExecutor("watchChange", { execute: executeWatchChange });

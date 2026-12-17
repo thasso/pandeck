@@ -1,0 +1,484 @@
+import {
+  SLACK_CHANNEL_ID,
+  SLACK_TS,
+  SLACK_USER_ID,
+  type WatchDetail,
+  type WatchEdit,
+} from "@assistant/shared/watches";
+import { effectiveWatchState, watchStore } from "../db/watchStore.ts";
+import { defineAgentTool, type ToolResult } from "../mcp/tool.ts";
+import { approvalCardReference } from "../pendingApprovals.ts";
+import type { AgentWatchOperation } from "../watches/watchChangeApproval.ts";
+
+const WATCH_ID = /^[a-f\d-]{36}$/;
+const STATES = ["active", "paused", "completed", "expired"] as const;
+const FREQUENCIES = ["once", "continuous"] as const;
+const MAX_RESULTS = 50;
+
+function object(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("Expected a Watch request object.");
+  return value as Record<string, unknown>;
+}
+
+function exact(fields: Record<string, unknown>, allowed: readonly string[]) {
+  const extra = Object.keys(fields).find((key) => !allowed.includes(key));
+  if (extra !== undefined) throw new Error(`Unexpected Watch field: ${extra}.`);
+}
+
+function text(value: unknown, key: string, max: number): string {
+  if (typeof value !== "string" || value.length > max || !value.trim())
+    throw new Error(
+      `${key} must be a non-empty string of at most ${max} characters.`,
+    );
+  return value;
+}
+
+function integer(
+  value: unknown,
+  key: string,
+  min: number,
+  max = Number.MAX_SAFE_INTEGER,
+): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < min ||
+    value > max
+  )
+    throw new Error(`${key} must be a whole number from ${min} to ${max}.`);
+  return value;
+}
+
+function oneOf<T extends string>(
+  value: unknown,
+  key: string,
+  values: readonly T[],
+): T {
+  const found = values.find((item) => item === value);
+  if (found === undefined)
+    throw new Error(`${key} must be ${values.join(" or ")}.`);
+  return found;
+}
+
+function watchId(value: unknown): string {
+  if (typeof value !== "string" || !WATCH_ID.test(value))
+    throw new Error("Invalid Watch ID.");
+  return value;
+}
+
+function compact(details: unknown): ToolResult {
+  return {
+    details,
+    content: [{ type: "text", text: JSON.stringify(details) }],
+  };
+}
+
+const idSchema = {
+  type: "string",
+  pattern: WATCH_ID.source,
+  description: "Watch ID returned by watch_read.",
+};
+const versionSchema = {
+  type: "integer",
+  minimum: 0,
+  description: "The Watch's version returned by watch_read.",
+};
+const targetSchema = {
+  type: "string",
+  minLength: 1,
+  maxLength: 200,
+  description: "An existing visible session ID. Defaults to this session.",
+};
+const editFields = {
+  name: { type: "string", minLength: 1, maxLength: 120 },
+  prompt: {
+    type: "string",
+    minLength: 1,
+    maxLength: 8000,
+    description:
+      "A self-contained prompt to send when a comment or reply matches.",
+  },
+  frequency: { type: "string", enum: FREQUENCIES },
+  expiresAtMs: {
+    type: "integer",
+    minimum: 1,
+    description: "Expiry as a Unix timestamp in milliseconds, within one year.",
+  },
+};
+const createFields = {
+  ...editFields,
+  targetSessionId: targetSchema,
+  issueKey: {
+    type: "string",
+    minLength: 1,
+    maxLength: 100,
+    description: "Issue key on the configured Jira site, such as PROJECT-42.",
+  },
+  authorAccountId: {
+    type: "string",
+    minLength: 1,
+    maxLength: 128,
+    description: "Optional exact Jira author account ID.",
+  },
+  afterCommentId: {
+    type: "string",
+    minLength: 1,
+    maxLength: 32,
+    description:
+      "Start after this numeric Jira comment ID, or omit to start when the Watch is created.",
+  },
+};
+const slackCreateFields = {
+  ...editFields,
+  targetSessionId: targetSchema,
+  source: { type: "string", const: "slackThreadReply" },
+  channelId: {
+    type: "string",
+    pattern: SLACK_CHANNEL_ID.source,
+    description:
+      "Exact Slack conversation ID of the thread: a channel, private channel or DM (C…, G… or D…).",
+  },
+  threadTs: {
+    type: "string",
+    pattern: SLACK_TS.source,
+    description:
+      "The thread root message's exact ts string with six fractional digits, such as 1717426730.000100.",
+  },
+  actorUserId: {
+    type: "string",
+    pattern: SLACK_USER_ID.source,
+    description:
+      "Optional exact Slack user ID (U… or W…) whose replies match. Never the connected account.",
+  },
+  start: {
+    type: "string",
+    enum: ["now", "afterRoot"],
+    default: "now",
+    description:
+      "now: only replies after the Watch is created. afterRoot: replies already in the thread match too.",
+  },
+};
+const readFields = {
+  id: idSchema,
+  targetSessionId: targetSchema,
+  state: { type: "string", enum: STATES },
+  maxResults: {
+    type: "integer",
+    minimum: 1,
+    maximum: MAX_RESULTS,
+    default: 20,
+  },
+};
+
+function slackId(value: unknown, key: string, pattern: RegExp): string {
+  if (typeof value !== "string" || !pattern.test(value))
+    throw new Error(`${key} must match ${pattern.source}.`);
+  return value;
+}
+
+function createSettings(caller: string, fields: Record<string, unknown>) {
+  const target = fields.targetSessionId;
+  const expiry = fields.expiresAtMs;
+  return {
+    kind: "create" as const,
+    sessionId:
+      target === undefined ? caller : text(target, "targetSessionId", 200),
+    name: text(fields.name, "name", 120),
+    prompt: text(fields.prompt, "prompt", 8000),
+    frequency: oneOf(fields.frequency, "frequency", FREQUENCIES),
+    ...(expiry === undefined
+      ? {}
+      : { expiresAtMs: integer(expiry, "expiresAtMs", 1) }),
+  };
+}
+
+function createRequest(
+  caller: string,
+  fields: Record<string, unknown>,
+): AgentWatchOperation {
+  if (fields.source !== undefined) {
+    oneOf(fields.source, "source", ["slackThreadReply"] as const);
+    exact(fields, ["operation", ...Object.keys(slackCreateFields)]);
+    const actor = fields.actorUserId;
+    return {
+      operation: "create",
+      command: {
+        ...createSettings(caller, fields),
+        source: "slackThreadReply",
+        channelId: slackId(fields.channelId, "channelId", SLACK_CHANNEL_ID),
+        threadTs: slackId(fields.threadTs, "threadTs", SLACK_TS),
+        ...(actor === undefined
+          ? {}
+          : { actorUserId: slackId(actor, "actorUserId", SLACK_USER_ID) }),
+        start:
+          fields.start === undefined
+            ? "now"
+            : oneOf(fields.start, "start", ["now", "afterRoot"] as const),
+      },
+    };
+  }
+  exact(fields, ["operation", ...Object.keys(createFields)]);
+  const author = fields.authorAccountId;
+  const anchor = fields.afterCommentId;
+  return {
+    operation: "create",
+    command: {
+      ...createSettings(caller, fields),
+      issueKey: text(fields.issueKey, "issueKey", 100),
+      ...(author === undefined
+        ? {}
+        : { authorAccountId: text(author, "authorAccountId", 128) }),
+      ...(anchor === undefined
+        ? {}
+        : { afterCommentId: text(anchor, "afterCommentId", 32) }),
+    },
+  };
+}
+
+function editRequest(fields: unknown): WatchEdit {
+  const edit = object(fields);
+  exact(edit, Object.keys(editFields));
+  if (!Object.keys(edit).length)
+    throw new Error("Supply at least one setting to edit.");
+  const { name, prompt, frequency, expiresAtMs } = edit;
+  return {
+    ...(name === undefined ? {} : { name: text(name, "name", 120) }),
+    ...(prompt === undefined ? {} : { prompt: text(prompt, "prompt", 8000) }),
+    ...(frequency === undefined
+      ? {}
+      : { frequency: oneOf(frequency, "frequency", FREQUENCIES) }),
+    ...(expiresAtMs === undefined
+      ? {}
+      : {
+          expiresAtMs:
+            expiresAtMs === null
+              ? null
+              : integer(expiresAtMs, "expiresAtMs", 1),
+        }),
+  };
+}
+
+function request(
+  caller: string,
+  args: Record<string, unknown>,
+): AgentWatchOperation {
+  exact(args, ["request"]);
+  const fields = object(args.request);
+  const operation = oneOf(fields.operation, "operation", [
+    "create",
+    "update",
+    "pause",
+    "resume",
+    "delete",
+  ] as const);
+  if (operation === "create") return createRequest(caller, fields);
+  if (operation === "update") {
+    exact(fields, ["operation", "id", "version", "edit"]);
+    return {
+      operation,
+      id: watchId(fields.id),
+      version: integer(fields.version, "version", 0),
+      edit: editRequest(fields.edit),
+    };
+  }
+  exact(fields, ["operation", "id", "version"]);
+  return {
+    operation,
+    id: watchId(fields.id),
+    version: integer(fields.version, "version", 0),
+  };
+}
+
+function variant(
+  operation: string,
+  fields: Record<string, unknown>,
+  required: string[],
+) {
+  return {
+    type: "object",
+    additionalProperties: false,
+    properties: { operation: { type: "string", const: operation }, ...fields },
+    required: ["operation", ...required],
+  };
+}
+
+function historyOf(detail: WatchDetail) {
+  return detail.history.map(({ delivery, ...match }) => ({
+    ...match,
+    ...(delivery
+      ? { delivery: { state: delivery.state, atMs: delivery.atMs } }
+      : {}),
+  }));
+}
+
+const read = defineAgentTool({
+  name: "watch_read",
+  label: "Watches: Read",
+  description:
+    "List Watches for this session or one named visible target, or read a Watch by ID with its prompt, source settings, version and bounded match history. Do not combine an ID with list filters.",
+  searchHint:
+    "watch Jira comments Slack thread replies events pending prompt list inspect",
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    properties: readFields,
+  },
+  async execute(params, ctx) {
+    exact(params, Object.keys(readFields));
+    const { watchAgentCaller, agentWatchTarget } =
+      await import("../watches/watchAgentAuthority.ts");
+    const caller = watchAgentCaller(ctx.session.sessionId);
+    const now = Date.now();
+    if (params.id !== undefined) {
+      exact(params, ["id"]);
+      const id = watchId(params.id);
+      const row = watchStore.get(id);
+      if (!row) throw new Error("Watch not found.");
+      try {
+        agentWatchTarget(caller, row.sessionId);
+      } catch {
+        throw new Error("Watch not found.");
+      }
+      const detail = watchStore.detail(id)!;
+      return compact({
+        ...detail,
+        history: historyOf(detail),
+        sessionId: row.sessionId,
+        state: effectiveWatchState(row, now),
+      });
+    }
+    const sessionId =
+      params.targetSessionId === undefined
+        ? caller.id
+        : text(params.targetSessionId, "targetSessionId", 200);
+    agentWatchTarget(caller, sessionId);
+    const max =
+      params.maxResults === undefined
+        ? 20
+        : integer(params.maxResults, "maxResults", 1, MAX_RESULTS);
+    const state =
+      params.state === undefined
+        ? undefined
+        : oneOf(params.state, "state", STATES);
+    const matches = watchStore
+      .forSession(sessionId)
+      .map((row) => ({ ...row, state: effectiveWatchState(row, now) }))
+      .filter((row) => state === undefined || row.state === state);
+    const watches = matches
+      .slice(0, max)
+      .map(({ id, version, state, definition, progress }) => ({
+        id,
+        version,
+        state,
+        name: definition.name,
+        frequency: definition.frequency,
+        expiresAtMs: definition.expiresAtMs,
+        source:
+          definition.source.kind === "jiraComment"
+            ? {
+                kind: definition.source.kind,
+                site: definition.source.site,
+                issueKey: definition.source.issueKey,
+              }
+            : {
+                kind: definition.source.kind,
+                channelId: definition.source.channelId,
+                threadTs: definition.source.threadTs,
+              },
+        lastCheckedAtMs: progress.lastCheckedAtMs,
+        checkFailed: progress.checkError !== undefined,
+        delivery: progress.delivery?.state,
+      }));
+    return compact({
+      sessionId,
+      watches,
+      count: watches.length,
+      truncated: watches.length < matches.length,
+    });
+  },
+});
+
+const manage = defineAgentTool({
+  name: "watch_manage",
+  label: "Watches: Manage",
+  description:
+    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, or with source slackThreadReply an exact Slack thread's replies on the connected personal account, and prompts an existing session on a match, not on a timer. It never writes to Jira or Slack. Create defaults to this session. The source, author or user filter and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
+  searchHint:
+    "watch wait for Jira ticket comment Slack thread reply event wake notify once continuous",
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    required: ["request"],
+    properties: {
+      request: {
+        oneOf: [
+          variant("create", createFields, [
+            "name",
+            "prompt",
+            "issueKey",
+            "frequency",
+          ]),
+          variant("create", slackCreateFields, [
+            "source",
+            "name",
+            "prompt",
+            "channelId",
+            "threadTs",
+            "frequency",
+          ]),
+          variant(
+            "update",
+            {
+              id: idSchema,
+              version: versionSchema,
+              edit: {
+                type: "object",
+                additionalProperties: false,
+                minProperties: 1,
+                properties: {
+                  ...editFields,
+                  expiresAtMs: {
+                    ...editFields.expiresAtMs,
+                    type: ["integer", "null"],
+                    description:
+                      "Expiry as a Unix timestamp in milliseconds; null clears it.",
+                  },
+                },
+              },
+            },
+            ["id", "version", "edit"],
+          ),
+          ...["pause", "resume", "delete"].map((operation) =>
+            variant(operation, { id: idSchema, version: versionSchema }, [
+              "id",
+              "version",
+            ]),
+          ),
+        ],
+      },
+    },
+  },
+  async execute(params, ctx) {
+    const caller = ctx.session.sessionId;
+    const input = request(caller, params);
+    const { proposeWatchChange } =
+      await import("../watches/watchChangeApproval.ts");
+    const card = await proposeWatchChange(
+      caller,
+      ctx.toolCallId,
+      input,
+      ctx.signal,
+    );
+    return {
+      ...compact({
+        operation: input.operation,
+        ...(input.operation === "create" ? {} : { watchId: input.id }),
+        approvalCardReference: approvalCardReference(card),
+      }),
+      terminate: true,
+    };
+  },
+});
+
+export const watchTools = [read, manage];

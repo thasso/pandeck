@@ -14,6 +14,7 @@ let gatewayFetch:
       query: Record<string, string | string[]>,
       body: unknown,
       signal?: AbortSignal,
+      beforeDispatch?: () => void,
     ) => Promise<T>)
   | undefined;
 export function installJiraGatewayFetch(
@@ -30,6 +31,8 @@ export interface JiraApiConfig {
   jiraHost: string;
   atlassianEmail: string;
   atlassianToken: string;
+  /** Approval apply must not replay a write at a redirect destination. */
+  rejectWriteRedirects?: true;
 }
 
 /**
@@ -163,6 +166,9 @@ type JiraIssueResponse = {
 export interface JiraCallOptions {
   signal?: AbortSignal;
   retry?: boolean;
+  maxResponseBytes?: number;
+  /** Optional caller guard run at gateway dispatch, after any queue or retry wait. */
+  beforeGatewayDispatch?: () => void;
 }
 
 export async function jiraGet<T>(
@@ -239,6 +245,7 @@ async function jiraFetch<T>(
       values,
       body,
       options.signal,
+      options.beforeGatewayDispatch,
     );
   }
   return atlassianFetch<T>(
@@ -258,7 +265,11 @@ async function jiraFetch<T>(
     path,
     body,
     query,
-    options,
+    method !== "GET" &&
+      "rejectWriteRedirects" in config &&
+      config.rejectWriteRedirects
+      ? { ...options, rejectRedirects: true }
+      : options,
   );
 }
 

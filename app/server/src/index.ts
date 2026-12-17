@@ -235,6 +235,9 @@ import {
   stopScheduleClock,
 } from "./schedules/scheduleClock.ts";
 import { recoverScheduledPromptsOnBoot } from "./schedules/scheduledPrompts.ts";
+import { handleJiraUserSearchApi } from "./watches/jiraUserSearch.ts";
+import { recoverWatchDeliveries } from "./watches/watchDelivery.ts";
+import { startWatchPolling } from "./watches/watchPolling.ts";
 import { startScheduledSession } from "./schedules/scheduledSessions.ts";
 import { answerScheduleRetargetRuntime } from "./schedules/scheduleUserCommands.ts";
 import {
@@ -821,6 +824,11 @@ async function handleRequest(
 
   if (requestUrl.pathname.startsWith("/api/apns/")) {
     await handleApnsApi(req, res, requestUrl, corsJsonHeaders);
+    return;
+  }
+
+  if (requestUrl.pathname === "/api/jira/users") {
+    await handleJiraUserSearchApi(req, res, requestUrl, corsJsonHeaders);
     return;
   }
 
@@ -2375,7 +2383,7 @@ server.listen(PORT, HOST, () => {
   // workflow operation recovery. True idle/Resume offers retain reminders.
   const deliveryBoot = createDeliveryBoot(deliveryScheduler);
   const offerDelivery = deliveryBoot.offer;
-  setDeliveryWake(offerDelivery);
+  setDeliveryWake(offerDelivery, deliveryBoot.offerAndWait);
   // A turn held by its pending runtime selection waits on its accounts: when
   // one is enabled, logged in again or leaves its bench, the held work is
   // offered again (`sessionPendingRuntime.ts`).
@@ -2458,6 +2466,13 @@ server.listen(PORT, HOST, () => {
       claimedNewSession: (occurrence) => void startScheduledSession(occurrence),
     }),
   );
+  bootStep("Watch polling", () => {
+    const stop = startWatchPolling(recoverWatchDeliveries);
+    hub.registerLifecycleDrainParticipant({
+      closeAdmissions: stop,
+      drain: async () => {},
+    });
+  });
   // After recovery and the idle wiring: children that waited for a slot across
   // the restart start as the surviving work allows.
   bootStep("held direct peer starts", () => startHeldDirectPeersOnBoot());

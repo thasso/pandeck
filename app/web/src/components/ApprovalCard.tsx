@@ -21,6 +21,7 @@ import {
   ChevronDown,
   CircleDot,
   ExternalLink,
+  Eye,
   FileText,
   FolderPlus,
   GitCommitHorizontal,
@@ -83,6 +84,7 @@ import {
   type ScheduleEditsByRow,
   type ScheduleRowEdit,
 } from "./ScheduleChangeApprovalBody.tsx";
+import { WatchChangeApprovalBody } from "./WatchChangeApprovalBody.tsx";
 import { loading, type LoadState } from "../lib/loadState.ts";
 import {
   formatPaObjectLink,
@@ -91,6 +93,7 @@ import {
 import { Markdown } from "./Markdown.tsx";
 import { useMentionedPaObjectReferences } from "./PaObjectLinks.tsx";
 import { usePerfRenderCount } from "../lib/perfStats.ts";
+import type { WatchRepliesOffer } from "../lib/watches.ts";
 import {
   ClippedMarkdown,
   DialogSection,
@@ -216,6 +219,7 @@ const KIND_ICON: Partial<Record<ApprovalCardData["body"]["kind"], LucideIcon>> =
     approvalGrantsRequest: ShieldCheck,
     sessionRuntime: Repeat,
     scheduleChange: CalendarClock,
+    watchChange: Eye,
   };
 
 function headerIcon(body: ApprovalCardData["body"]): LucideIcon {
@@ -1351,6 +1355,7 @@ function ProjectCreateBody({ body }: { body: ProjectCreateApprovalBody }) {
 
 function Body({
   approval,
+  watchReplies,
   spawn,
   schedule,
   onDecide,
@@ -1358,6 +1363,7 @@ function Body({
   grantsRequest,
 }: {
   approval: ApprovalCardData;
+  watchReplies: WatchRepliesOffer | undefined;
   /** The card's own Approve/Reject, for a body that offers them elsewhere too. */
   onDecide: ((decision: ApprovalDecision) => void) | undefined;
   /** A settings-input card's own controls, which replace the footer. */
@@ -1415,7 +1421,14 @@ function Body({
       />
     );
   if (b.kind === "jiraIssue")
-    return <JiraIssueApprovalBody body={b} onDecide={onDecide} />;
+    return (
+      <JiraIssueApprovalBody
+        body={b}
+        onDecide={onDecide}
+        card={approval}
+        watchReplies={watchReplies}
+      />
+    );
   if (b.kind === "confluencePage")
     return <ConfluencePageApprovalBody body={b} onDecide={onDecide} />;
   if (b.kind === "tempoWorklog") {
@@ -1448,6 +1461,7 @@ function Body({
     return <ManagedCommitOverrideBody body={b} />;
   if (b.kind === "settingsInput")
     return <SettingsInputApprovalBody body={b} {...settingsInput} />;
+  if (b.kind === "watchChange") return <WatchChangeApprovalBody body={b} />;
   if (b.kind === "scheduleChange")
     return (
       <ScheduleChangeApprovalBody
@@ -1538,6 +1552,7 @@ export function ApprovalCard({
   agentLibrary,
   projectNames,
   onOpenSchedule,
+  watchReplies,
 }: {
   approval: ApprovalCardData;
   onResolve?:
@@ -1568,6 +1583,8 @@ export function ApprovalCard({
   projectNames?: Readonly<Record<string, string>> | undefined;
   /** Open a Schedule a row wrote. */
   onOpenSchedule?: ((id: string) => void) | undefined;
+  /** The chat that can start a Watch for replies after a posted comment. */
+  watchReplies?: WatchRepliesOffer | undefined;
 }) {
   usePerfRenderCount("ApprovalCard");
   const [busy, setBusy] = useState<null | BusyDecision>(null);
@@ -1765,6 +1782,7 @@ export function ApprovalCard({
       </div>
       <Body
         approval={approval}
+        watchReplies={watchReplies}
         onDecide={awaitingUser && busy === null ? decide : undefined}
         settingsInput={{
           active: awaitingUser && busy === null,

@@ -44,6 +44,12 @@ import {
   type SettingValueSpec,
 } from "@assistant/shared/settingsRegistry";
 import { scheduleTargetShapeError } from "@assistant/shared/schedules";
+import { isJiraMutationItemIndex } from "@assistant/shared/jiraMutation";
+import {
+  SLACK_CHANNEL_ID,
+  SLACK_TS,
+  SLACK_USER_ID,
+} from "@assistant/shared/watches";
 
 /* ------------------------------ kind predicates ----------------------------- */
 
@@ -222,6 +228,134 @@ function checkRequiredFields(
 }
 
 type Validator = (msg: Record<string, unknown>) => string | null;
+
+const WATCH_ID = /^[a-f\d-]{36}$/;
+
+function optionalString(value: unknown, max: number): boolean {
+  return (
+    value === undefined || (typeof value === "string" && value.length <= max)
+  );
+}
+
+function watchEditShape(edit: unknown): boolean {
+  if (!edit || typeof edit !== "object" || Array.isArray(edit)) return false;
+  const { name, prompt, frequency, expiresAtMs, ...rest } = edit as Record<
+    string,
+    unknown
+  >;
+  return (
+    Object.keys(rest).length === 0 &&
+    optionalString(name, 120) &&
+    optionalString(prompt, 8000) &&
+    (frequency === undefined ||
+      frequency === "once" ||
+      frequency === "continuous") &&
+    (expiresAtMs === undefined ||
+      expiresAtMs === null ||
+      (typeof expiresAtMs === "number" && Number.isSafeInteger(expiresAtMs)))
+  );
+}
+
+function postedCommentShape(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const { approvalId, itemIndex } = value as Record<string, unknown>;
+  return (
+    typeof approvalId === "string" &&
+    approvalId.length > 0 &&
+    approvalId.length <= 200 &&
+    isJiraMutationItemIndex(itemIndex)
+  );
+}
+
+const CREATE_SETTINGS = [
+  "kind",
+  "sessionId",
+  "name",
+  "prompt",
+  "frequency",
+  "expiresAtMs",
+];
+const JIRA_CREATE_KEYS = new Set([
+  ...CREATE_SETTINGS,
+  "issueKey",
+  "authorAccountId",
+  "afterCommentId",
+  "site",
+  "postedComment",
+]);
+const SLACK_CREATE_KEYS = new Set([
+  ...CREATE_SETTINGS,
+  "source",
+  "channelId",
+  "threadTs",
+  "actorUserId",
+  "start",
+]);
+
+/** One source's fields only: a create mixing Jira and Slack fields is refused. */
+function watchCreateShape(command: Record<string, unknown>): boolean {
+  const slack = command.source === "slackThreadReply";
+  if (command.source !== undefined && !slack) return false;
+  const keys = slack ? SLACK_CREATE_KEYS : JIRA_CREATE_KEYS;
+  if (Object.keys(command).some((key) => !keys.has(key))) return false;
+  const settings =
+    typeof command.sessionId === "string" &&
+    command.sessionId.length > 0 &&
+    command.sessionId.length <= 200 &&
+    typeof command.name === "string" &&
+    command.name.length <= 120 &&
+    typeof command.prompt === "string" &&
+    command.prompt.length <= 8000 &&
+    (command.frequency === "once" || command.frequency === "continuous") &&
+    (command.expiresAtMs === undefined ||
+      (typeof command.expiresAtMs === "number" &&
+        Number.isSafeInteger(command.expiresAtMs)));
+  if (!settings) return false;
+  if (slack)
+    return (
+      typeof command.channelId === "string" &&
+      SLACK_CHANNEL_ID.test(command.channelId) &&
+      typeof command.threadTs === "string" &&
+      SLACK_TS.test(command.threadTs) &&
+      (command.actorUserId === undefined ||
+        (typeof command.actorUserId === "string" &&
+          SLACK_USER_ID.test(command.actorUserId))) &&
+      (command.start === "now" || command.start === "afterRoot")
+    );
+  return (
+    typeof command.issueKey === "string" &&
+    command.issueKey.length <= 100 &&
+    optionalString(command.authorAccountId, 128) &&
+    optionalString(command.afterCommentId, 32) &&
+    optionalString(command.site, 260) &&
+    postedCommentShape(command.postedComment)
+  );
+}
+
+function watchCommandShape(command: Record<string, unknown>): boolean {
+  switch (command.kind) {
+    case "create":
+      return watchCreateShape(command);
+    case "update":
+      return (
+        typeof command.id === "string" &&
+        WATCH_ID.test(command.id) &&
+        typeof command.version === "number" &&
+        Number.isSafeInteger(command.version) &&
+        watchEditShape(command.edit)
+      );
+    case "setPaused":
+    case "delete":
+      return (
+        typeof command.id === "string" &&
+        WATCH_ID.test(command.id) &&
+        (command.kind === "delete" || typeof command.paused === "boolean")
+      );
+    default:
+      return false;
+  }
+}
 
 interface MessageSpec {
   fields: Record<string, FieldSpec | OptionalFieldSpec>;
@@ -795,9 +929,10 @@ const validateTopics: Validator = (msg) => {
       topic !== "projects" &&
       topic !== "initiatives" &&
       topic !== "sessions" &&
-      topic !== "schedules"
+      topic !== "schedules" &&
+      topic !== "watches"
     )
-      return "digests currently supports only tasks, projects, initiatives, sessions and schedules";
+      return "digests currently supports only tasks, projects, initiatives, sessions, schedules and watches";
     if (!msg.topics.includes(topic))
       return "digests must be a subset of topics";
   }
@@ -810,9 +945,10 @@ const validateGetStateItems: Validator = (msg) => {
     msg.topic !== "projects" &&
     msg.topic !== "initiatives" &&
     msg.topic !== "sessions" &&
-    msg.topic !== "schedules"
+    msg.topic !== "schedules" &&
+    msg.topic !== "watches"
   )
-    return "topic must be tasks, projects, initiatives, sessions or schedules";
+    return "topic must be tasks, projects, initiatives, sessions, schedules or watches";
   if (!Array.isArray(msg.ids) || !msg.ids.every(isString))
     return "ids must be an array of strings";
   if (!isString(msg.requestId)) return "requestId must be a string";
@@ -1519,6 +1655,14 @@ const REGISTRY = defineRegistry({
   archiveTask: fields({ id: STRING }, { archived: BOOLEAN, requestId: STRING }),
   deleteTask: fields({ id: STRING }, { requestId: STRING }),
   getTask: fields({ id: STRING, requestId: STRING }),
+  getWatchDetail: fields({ id: STRING, requestId: STRING }, {}, (msg) =>
+    WATCH_ID.test(msg.id as string) ? null : "Invalid Watch id",
+  ),
+  changeWatch: fields({ requestId: STRING, command: OBJECT }, {}, (msg) =>
+    watchCommandShape(msg.command as Record<string, unknown>)
+      ? null
+      : "Invalid Watch command",
+  ),
   updateSchedule: fields(
     { id: STRING, patch: OBJECT, requestId: STRING },
     {},

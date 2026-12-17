@@ -11,10 +11,12 @@
  * Without a signal every call keeps the exact argument list the local
  * executor always sent.
  */
-import type {
-  JiraIssueLinkChangeDisplay,
-  JiraIssueMutationFieldChangeDisplay,
-  JiraIssueMutationItemDisplay,
+import {
+  confirmedJiraComment,
+  JIRA_COMMENT_ID_PATTERN,
+  type JiraIssueLinkChangeDisplay,
+  type JiraIssueMutationFieldChangeDisplay,
+  type JiraIssueMutationItemDisplay,
 } from "@assistant/shared/jiraMutation";
 import { markdownToAdf } from "./atlassian/adfFromMarkdown.ts";
 import {
@@ -112,9 +114,15 @@ export function summarizeJiraApplication(
     .map((item) => `order now ${item.rankResultOrder!.join(" → ")}`);
   // Sprint dates are the point of a sprint edit, so report what Jira holds now.
   const sprints = items.map(jiraSprintResultText).filter(Boolean);
+  // A posted comment's ID is what a reply Watch starts after.
+  const comments = items.flatMap((item) => {
+    const posted = confirmedJiraComment(item);
+    return posted ? [`comment ${posted.commentId} on ${posted.issueKey}`] : [];
+  });
   const diagnostics = [
     failed ? `${failed} failed` : "",
     warned ? `${warned} warning(s)` : "",
+    ...comments,
     ...orderings,
     ...sprints,
   ].filter(Boolean);
@@ -128,6 +136,15 @@ export function summarizeJiraApplication(
       : base,
     ...(resultIssueUrl != null ? { resultUrl: resultIssueUrl } : {}),
   };
+}
+
+/** The comment ID in Jira's answer to a comment post, when it is a valid one. */
+function postedCommentId(answer: unknown): string | undefined {
+  if (!answer || typeof answer !== "object" || Array.isArray(answer)) return;
+  const id = (answer as { id?: unknown }).id;
+  return typeof id === "string" && JIRA_COMMENT_ID_PATTERN.test(id)
+    ? id
+    : undefined;
 }
 
 async function executeJiraMutationItem(
@@ -188,9 +205,11 @@ async function executeJiraMutationItem(
   if (item.operation === "comment") {
     if (!item.commentBody) throw new JiraMutationError("Missing comment body.");
     const body = markdownToAdf(item.commentBody);
-    await jiraWrite(
+    // A re-executed card must not keep an earlier post's ID.
+    delete item.resultCommentId;
+    const posted = await jiraWrite(
       () =>
-        jiraPost(
+        jiraPost<unknown>(
           config,
           `/rest/api/3/issue/${encodeURIComponent(item.issueKey)}/comment`,
           { body },
@@ -199,6 +218,10 @@ async function executeJiraMutationItem(
       deps,
     );
     item.resultIssueUrl = item.issueUrl ?? jiraIssueUrl(config, item.issueKey);
+    // Only the ID is kept from Jira's answer; a post whose answer lacks a
+    // valid one still succeeded, it just offers nothing to start after.
+    const commentId = postedCommentId(posted);
+    if (commentId) item.resultCommentId = commentId;
     return;
   }
 

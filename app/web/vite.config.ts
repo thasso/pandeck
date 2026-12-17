@@ -210,6 +210,12 @@ export const webAliases: Record<string, string> = {
   "@assistant/shared/schedules": fileURLToPath(
     new URL("../shared/schedules.ts", import.meta.url),
   ),
+  "@assistant/shared/jiraMutation": fileURLToPath(
+    new URL("../shared/jiraMutation.ts", import.meta.url),
+  ),
+  "@assistant/shared/watches": fileURLToPath(
+    new URL("../shared/watches.ts", import.meta.url),
+  ),
   "@assistant/shared/sessionTreeWorktrees": fileURLToPath(
     new URL("../shared/sessionTreeWorktrees.ts", import.meta.url),
   ),

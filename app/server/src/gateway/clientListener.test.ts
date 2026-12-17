@@ -57,6 +57,7 @@ import {
   decodeSettingsItemsAnswer,
   decodeSettingsSubscribeAnswer,
   decodeSettingsWriteAnswer,
+  decodeSlackWatchAnswer,
   encodeClientMessage,
   encodeSettingsWriteRequest,
   type ClientCompatAccount,
@@ -123,6 +124,7 @@ import {
 } from "../gatewayTools/descriptor.ts";
 import { startGithubFake, type GithubFake } from "../test/githubFake.ts";
 import { forgejoJson, startForgejoFake } from "../test/forgejoFake.ts";
+import { fakeSlackWatchCredential } from "../test/slackWatchFixture.ts";
 import { encodeApiKeyRecord } from "./apiKeyRecord.ts";
 import { encodeForgejoTokenRecord } from "./forgejoToken.ts";
 import type { GithubApiLimits } from "./githubApi.ts";
@@ -1670,6 +1672,7 @@ const NO_SUCH_TOOL = {
 } as const;
 const NO_HOST: EdgeTools["host"] = {
   jiraApi: () => Promise.reject(new Error("unused")),
+  slackWatch: () => Promise.reject(new Error("unused")),
   keyedApi: () => Promise.reject(new Error("unused")),
   tempoApi: () => Promise.reject(new Error("unused")),
   list: () => [],
@@ -5749,6 +5752,194 @@ test("github.api over the client port: the registry user's own token on every re
   );
 });
 
+test("slack.watch uses the registry user's view and the Pandeck thread policy, and refuses pre-1.20 peers", async () => {
+  const vault = stubVault();
+  const token = fakeSlackWatchCredential("listener");
+  vault.stored.set(
+    "u1",
+    JSON.stringify({
+      kind: "slack-oauth",
+      expiresAt: 4_102_444_800_000,
+      workspaceHost: "example.slack.com",
+      teamId: "T123",
+      userId: "U123",
+      scope: "channels:history",
+      accessToken: token,
+    }),
+  );
+  const edge = await listenerWith(vault, createEdgeTools({ log: () => {} }));
+  const identity = await enroll(edge);
+  const old = await dialClient(edge, identity, undefined, undefined, {
+    ...GATEWAY_CLIENT_PROTOCOL,
+    version: "gateway-client/1.19",
+  });
+  const method = CLIENT_METHODS.slackWatch;
+  const identify = () => encodeClientMessage({ kind: "identity" });
+  assert.deepEqual((await old.request(method, identify())).json, {
+    ok: false,
+    code: "unsupported",
+  });
+  assert.deepEqual(vault.calls, []);
+  old.end("old peer checked");
+  const client = await dialClient(edge, identity);
+  const root = "1717426730.000001";
+  const binding = { teamId: "T123", userId: "U123", source: "gateway-oauth" };
+  const fetch = vi.fn(async (_url: string, _init: RequestInit) =>
+    Response.json({ ok: true, messages: [{ type: "message", ts: root }] }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  try {
+    assert.deepEqual((await client.request(method, identify())).json, {
+      ok: true,
+      result: { kind: "identity", binding },
+    });
+    const request = {
+      kind: "root",
+      binding,
+      thread: { channelId: "C123", threadTs: root },
+    };
+    await assert.rejects(
+      client.request(
+        method,
+        encodeClientMessage({ ...request, path: "/api/other" }),
+      ),
+      { code: "invalid_params" },
+    );
+    assert.deepEqual(
+      (await client.request(method, encodeClientMessage(request))).json,
+      { ok: true, result: { kind: "root" } },
+    );
+    assert.equal(fetch.mock.calls.length, 1);
+    assert.equal(
+      new Headers(fetch.mock.calls[0]?.[1].headers).get("authorization"),
+      `Bearer ${token}`,
+    );
+    assert.deepEqual(vault.calls, ["get u1", "get u1", "get u1"]);
+    const policy = edge.clients!.toolExposure;
+    assert.ok(!policy.rows("u1").some((row) => row.name === method));
+    assert.deepEqual(policy.set("u1", "slack_thread_read", "pandeck", false), {
+      ok: true,
+    });
+    assert.deepEqual(
+      (await client.request(method, encodeClientMessage(request))).json,
+      { ok: false, code: "not_allowed" },
+    );
+    assert.equal(fetch.mock.calls.length, 1);
+    assert.equal(vault.calls.length, 3);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test("slack.watch carries a fresh cursor with zero new replies through the gateway answer codec", async () => {
+  const vault = stubVault();
+  const binding = { teamId: "T123", userId: "U123", source: "gateway-oauth" };
+  vault.stored.set(
+    "u1",
+    JSON.stringify({
+      kind: "slack-oauth",
+      expiresAt: 4_102_444_800_000,
+      workspaceHost: "example.slack.com",
+      teamId: binding.teamId,
+      userId: binding.userId,
+      scope: "channels:history",
+      accessToken: fakeSlackWatchCredential("page-listener"),
+    }),
+  );
+  const edge = await listenerWith(vault, createEdgeTools({ log: () => {} }));
+  const client = await dialClient(edge, await enroll(edge));
+  const root = "1717426730.000001";
+  const after = "1717426730.000002";
+  const through = "1717426730.000003";
+  const row = { type: "message", thread_ts: root, user: "U456" };
+  const fetch = vi
+    .fn<(_url: string, _init: RequestInit) => Promise<Response>>()
+    .mockResolvedValueOnce(
+      Response.json({
+        ok: true,
+        messages: [{ ...row, ts: after }],
+        has_more: true,
+        response_metadata: { next_cursor: "p2=" },
+      }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({
+        ok: true,
+        messages: [{ ...row, ts: through }],
+        has_more: true,
+        response_metadata: { next_cursor: "p3=" },
+      }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({ ok: true, messages: [], has_more: true }),
+    );
+  vi.stubGlobal("fetch", fetch);
+  const page = async (cursor?: string) =>
+    decodeSlackWatchAnswer(
+      await client.request(
+        CLIENT_METHODS.slackWatch,
+        encodeClientMessage({
+          kind: "page",
+          binding,
+          thread: { channelId: "C123", threadTs: root },
+          window: { after, through },
+          ...(cursor ? { cursor } : {}),
+        }),
+      ),
+    );
+  try {
+    const first = await page();
+    assert.deepEqual(first, {
+      ok: true,
+      result: { kind: "page", replies: [], nextCursor: "p2=" },
+    });
+    assert.ok(first.ok && first.result.kind === "page");
+    const second = await page(first.result.nextCursor);
+    assert.deepEqual(second, {
+      ok: true,
+      result: {
+        kind: "page",
+        replies: [
+          { ts: through, userId: "U456", kind: "reply", edited: false },
+        ],
+        nextCursor: "p3=",
+      },
+    });
+    assert.ok(second.ok && second.result.kind === "page");
+    assert.deepEqual(await page(second.result.nextCursor), {
+      ok: false,
+      code: "invalid_answer",
+    });
+    const args = {
+      channel: "C123",
+      ts: root,
+      oldest: after,
+      latest: through,
+      inclusive: "true",
+      limit: "15",
+    };
+    assert.deepEqual(
+      fetch.mock.calls.map(([url, init]) => [
+        url,
+        Object.fromEntries(init.body as URLSearchParams),
+      ]),
+      [
+        ["https://slack.com/api/conversations.replies", args],
+        [
+          "https://slack.com/api/conversations.replies",
+          { ...args, cursor: "p2=" },
+        ],
+        [
+          "https://slack.com/api/conversations.replies",
+          { ...args, cursor: "p3=" },
+        ],
+      ],
+    );
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 test("jira.api holds answer ownership until a paused peer hits the drain bound", async () => {
   let held = 0;
   let releases = 0;
@@ -5917,7 +6108,7 @@ test("a gateway-client 1.6 peer still connects to a 1.15 edge and is served", as
   ).json as { clientId: string; userId: string };
   assert.equal(hello.userId, "u1");
   assert.match(hello.clientId, /^c_/);
-  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.19");
+  assert.equal(GATEWAY_CLIENT_PROTOCOL.version, "gateway-client/1.20");
   assert.equal(fake.seen.length, 0);
 });
 
@@ -6750,7 +6941,9 @@ test("tool exposure: localToolsOff and tools.changed reach only a 1.13 connectio
     );
   for (const name of ["a113", "b113"])
     assert.ok(
-      lines.includes(`client ${ids.get(name)} speaks gateway-client/1.19`),
+      lines.includes(
+        `client ${ids.get(name)} speaks ${GATEWAY_CLIENT_PROTOCOL.version}`,
+      ),
     );
   assert.ok(!lines.some((line) => line.includes("tools.changed: failed")));
 });

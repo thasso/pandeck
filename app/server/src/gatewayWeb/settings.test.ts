@@ -695,6 +695,7 @@ function fakeTools(check: () => Promise<IntegrationCheck>): EdgeTools {
     },
     host: {
       jiraApi: () => Promise.reject(new Error("unused")),
+      slackWatch: () => Promise.reject(new Error("unused")),
       keyedApi: () => Promise.reject(new Error("unused")),
       tempoApi: () => Promise.reject(new Error("unused")),
       list: () => [],
