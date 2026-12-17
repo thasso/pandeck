@@ -143,6 +143,12 @@ interface Proof {
   promise: Promise<WatchGithubBinding>;
   /** An answer came from another account: nothing of this route is current. */
   accountChanged: boolean;
+  /**
+   * A check saw the gateway transport's latest login differ from the proven
+   * one: nothing of this route is current for the batch, even once that
+   * login returns. A new batch proves again.
+   */
+  loginChanged: boolean;
 }
 
 function routeOf(config: GithubApiConfig): WatchGithubRoute | null {
@@ -295,6 +301,7 @@ export function watchGithubBatch(
       config,
       promise: undefined as unknown as Promise<WatchGithubBinding>,
       accountChanged: false,
+      loginChanged: false,
     };
     const routeCurrent = routeFence(owner, repo, config);
     proof.promise = dispatch(
@@ -348,13 +355,23 @@ export function watchGithubBatch(
       /**
        * Not cancelled, the same route with GitHub enabled, and no other
        * login seen: neither on an answer of this batch nor as the gateway
-       * transport's latest login. Once false, it stays false.
+       * transport's latest login. Once false, it stays false; a login change
+       * seen here ends the proof for every check of the batch sharing it.
        */
       const isCurrent = () => {
-        if (signal?.aborted || proof.accountChanged || !routeCurrent())
+        if (
+          signal?.aborted ||
+          proof.accountChanged ||
+          proof.loginChanged ||
+          !routeCurrent()
+        )
           return false;
         const login = "gateway" in pinned ? pinned.gateway.login : null;
-        return login === null || login.toLowerCase() === binding.login;
+        if (login !== null && login.toLowerCase() !== binding.login) {
+          proof.loginChanged = true;
+          return false;
+        }
+        return true;
       };
       const assertCurrent = () => {
         if (signal?.aborted) throw new WatchGithubError("aborted");

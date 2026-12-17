@@ -438,16 +438,21 @@ back to a card, the merge commit or the general pull-request detail.
 A check stays current only while GitHub stays enabled, the repository resolves
 to the same route (the same gateway transport and lane, or the same local token,
 compared in memory), no answer on the lane shows another login, and the batch is
-not cancelled. Each request is checked again, together with the caller's
-dispatch guard (cooldown and budget reserve), right as it actually leaves: after
-the gateway queue wait and before every busy retry. A check that is no longer
-current sends nothing. An answer that arrives after cancellation is refused; an
-answer already in flight is not discarded for a guard that changed meanwhile. A
-throttled answer carries the latest deadline GitHub named: an exhausted window's
-reset, or a valid local `Retry-After` (the gateway does not forward it). A token
-rotated for the same account works on the next batch. Only the number, node ID,
-state and merge time are kept, never the title, body or links. Errors are fixed
-texts by kind; GitHub's text and the token never appear.
+not cancelled. A check that sees the gateway lane's latest login differ from the
+proven one ends that proof for every check of the batch sharing it, even if the
+login later returns; only a new batch proves the account again. Each request is
+checked again, together with the caller's dispatch guard (cooldown and budget
+reserve), right as it actually leaves: after the gateway queue wait and before
+every busy retry. A check that is no longer current sends nothing. An answer
+that arrives after cancellation is refused; an answer already in flight is not
+discarded for a guard that changed meanwhile. A throttled answer carries the
+latest deadline GitHub named: an exhausted window's reset, or a valid local
+`Retry-After` (the gateway does not forward it). Whole seconds and HTTP dates
+count when they lie in the future and at most about 24.8 days away, the longest
+delay a timer can hold; a longer, malformed or rolled-over value is no hint. A
+token rotated for the same account works on the next batch. Only the number,
+node ID, state and merge time are kept, never the title, body or links. Errors
+are fixed texts by kind; GitHub's text and the token never appear.
 
 ## Forgejo through the gateway (client mode)
 

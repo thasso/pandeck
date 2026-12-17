@@ -627,6 +627,58 @@ test("gateway: another flow seeing a different login on the same lane ends curre
   ).toBe("disabled");
 });
 
+test.each(["isCurrent", "assertCurrent", "pullRequest"] as const)(
+  "gateway: a login change seen through %s ends the lane's proof for the batch even once the old login returns; the handle, an earlier and a new sibling send nothing, the other lane and a fresh batch still work",
+  async (observe) => {
+    await clientMode();
+    const batch = watchGithubBatch();
+    const original = await batch.connect({ owner: "acme", repo: "web" });
+    const earlier = await batch.connect({ owner: "acme", repo: "api" });
+    const otherLane = await batch.connect({ owner: "beta", repo: "api" });
+    const config = githubConfigForRepo("acme", "web")!;
+    answer = async () => ok(user({ login: "mallory" }), "mallory");
+    await githubRequest(config, "GET", "/user");
+    const before = edge.length;
+    if (observe === "isCurrent") expect(original.isCurrent()).toBe(false);
+    if (observe === "assertCurrent")
+      expect(() => original.assertCurrent()).toThrow(
+        expect.objectContaining({ kind: "changed" }),
+      );
+    if (observe === "pullRequest")
+      expect((await failure(original.pullRequest(7))).kind).toBe("changed");
+    expect(edge).toHaveLength(before);
+
+    // An unrelated call answers under the proven login again.
+    answer = async (request) => edgeDefault(request);
+    await githubRequest(config, "GET", "/user");
+    const restored = edge.length;
+    expect(original.isCurrent()).toBe(false);
+    expect(earlier.isCurrent()).toBe(false);
+    expect(() => earlier.assertCurrent()).toThrow(
+      expect.objectContaining({ kind: "changed" }),
+    );
+    expect((await failure(original.pullRequest(7))).kind).toBe("changed");
+    expect((await failure(earlier.pullRequest(8))).kind).toBe("changed");
+    expect(
+      (await failure(batch.connect({ owner: "acme", repo: "web" }))).kind,
+    ).toBe("changed");
+    expect(edge).toHaveLength(restored);
+
+    expect(otherLane.isCurrent()).toBe(true);
+    expect((await otherLane.pullRequest(9)).state).toBe("open");
+    const fresh = await watchGithubBatch().connect(
+      { owner: "acme", repo: "web" },
+      original.binding,
+    );
+    expect((await fresh.pullRequest(7)).state).toBe("open");
+    expect(edge.slice(restored).map((request) => request.path)).toEqual([
+      "/repos/beta/api/pulls/9",
+      "/user",
+      "/repos/acme/web/pulls/7",
+    ]);
+  },
+);
+
 test("gateway: a coverage change moves the repository to another route and ends currency", async () => {
   await clientMode();
   const github = await watchGithubBatch().connect({
@@ -861,7 +913,7 @@ test("cancellation racing a successful answer refuses it: gateway pull request, 
   }
 });
 
-test("local Retry-After hints become a retry deadline on identity and pull request reads, never earlier than an exhausted reset; invalid hints keep the fallback", async () => {
+test("local Retry-After hints, seconds or HTTP dates longer than a day included, become a retry deadline on identity and pull request reads, never earlier than an exhausted reset; invalid or implausibly long hints keep the fallback", async () => {
   const now = Date.now();
   const reset = Math.ceil(now / 1000) + 7200;
   const cases: [
@@ -918,24 +970,91 @@ test("local Retry-After hints become a retry deadline on identity and pull reque
       "throttled",
       [reset * 1000, reset * 1000],
     ],
-    ...["soon", "-5", "0", "1e3", "999999999"].map(
-      (hint): [string, Reply, WatchGithubErrorKind, null] => [
-        "/repos/acme/web/pulls/7",
-        { status: 429, headers: { "retry-after": hint } },
-        "throttled",
-        null,
-      ],
+    // Valid hints longer than a day are deadlines too, on both reads.
+    ...(["/user", "/repos/acme/web/pulls/7"] as const).flatMap(
+      (target): [string, Reply, WatchGithubErrorKind, [number, number]][] =>
+        [403, 429].flatMap((status) => [
+          [
+            target,
+            {
+              status,
+              body: { message: "retry later" },
+              headers: { "retry-after": "90000" },
+            },
+            "throttled",
+            [now + 90_000_000, now + 90_100_000],
+          ],
+          [
+            target,
+            {
+              status,
+              body: { message: "retry later" },
+              headers: {
+                "retry-after": new Date(now + 25 * 3_600_000).toUTCString(),
+              },
+            },
+            "throttled",
+            [now + 25 * 3_600_000 - 2_000, now + 25 * 3_600_000 + 100_000],
+          ],
+        ]),
     ),
+    // A hint later than the exhausted window's reset wins over it.
     [
       "/repos/acme/web/pulls/7",
       {
         status: 403,
-        body: { message: "Forbidden" },
-        headers: { "retry-after": "soon" },
+        headers: {
+          "retry-after": "90000",
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": String(reset),
+          "x-ratelimit-resource": "core",
+        },
       },
-      "denied",
-      null,
+      "throttled",
+      [now + 90_000_000, now + 90_100_000],
     ],
+    // The longest timer delay (2^31 - 1 ms) bounds a hint, leading zeros allowed.
+    [
+      "/repos/acme/web/pulls/7",
+      { status: 429, headers: { "retry-after": "0002147483" } },
+      "throttled",
+      [now + 2_147_483_000, now + 2_147_583_000],
+    ],
+    ...[
+      "soon",
+      "-5",
+      "0",
+      "000",
+      "1e3",
+      "1.5",
+      "+60",
+      "2147484",
+      "999999999",
+      "9".repeat(400),
+      new Date(now - 60_000).toUTCString(),
+      new Date(now + 40 * 86_400_000).toUTCString(),
+      // An impossible time that `Date.parse` would roll over to a later day.
+      new Date(now + 86_400_000)
+        .toUTCString()
+        .replace(/\d{2}:\d{2}:\d{2}/, "24:00:00"),
+    ].map((hint): [string, Reply, WatchGithubErrorKind, null] => [
+      "/repos/acme/web/pulls/7",
+      { status: 429, headers: { "retry-after": hint } },
+      "throttled",
+      null,
+    ]),
+    ...["soon", "999999999"].map(
+      (hint): [string, Reply, WatchGithubErrorKind, null] => [
+        "/repos/acme/web/pulls/7",
+        {
+          status: 403,
+          body: { message: "Forbidden" },
+          headers: { "retry-after": hint },
+        },
+        "denied",
+        null,
+      ],
+    ),
   ];
   for (const [index, [target, failing, kind, window]] of cases.entries()) {
     updateGithubSettings({ token: `fake-watch-token-hint-${index}` });

@@ -122,8 +122,9 @@ export class GithubHttpError extends Error {
   /** Untrusted response text, held only for parsing. Never log or display it. */
   declare readonly responseText?: string;
   /**
-   * When GitHub asked to be retried (epoch ms), from a valid `Retry-After`
-   * of at most a day; the gateway does not forward that header.
+   * When GitHub asked to be retried (epoch ms), from a valid future
+   * `Retry-After` of at most about 24.8 days (the longest timer delay); the
+   * gateway does not forward that header.
    */
   readonly retryAt: number | undefined;
 
@@ -209,20 +210,32 @@ export class GithubPrincipalChanged extends Error {
   }
 }
 
-/** The longest `Retry-After` taken as a hint; anything longer is not one. */
-const MAX_RETRY_AFTER_MS = 24 * 60 * 60_000;
+/**
+ * The longest `Retry-After` wait taken as a hint: the longest delay a timer
+ * can hold (2^31 - 1 ms, about 24.8 days; Node fires a longer one at once).
+ * That is far past any GitHub rate window, so a longer wait, such as one of
+ * decades, is not a hint.
+ */
+const MAX_RETRY_AFTER_MS = 2 ** 31 - 1;
 const HTTP_DATE =
   /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/;
 
-/** A `Retry-After` value as an epoch-ms deadline after `now`, or undefined. */
+/**
+ * A `Retry-After` value, whole seconds or an IMF-fixdate, as an epoch-ms
+ * deadline after `now` and at most {@link MAX_RETRY_AFTER_MS} away, or
+ * undefined.
+ */
 function retryAfterAt(value: string | null, now: number): number | undefined {
   if (value === null) return undefined;
   const text = value.trim();
-  const at = /^\d{1,6}$/.test(text)
-    ? now + Number(text) * 1_000
-    : HTTP_DATE.test(text)
-      ? Date.parse(text)
-      : NaN;
+  let at = NaN;
+  if (/^\d+$/.test(text)) at = now + Number(text) * 1_000;
+  else if (HTTP_DATE.test(text)) {
+    at = Date.parse(text);
+    // `Date.parse` rolls an impossible date or time (31 April, 24:00) over;
+    // only one that reads back the same, the weekday aside, is a date.
+    if (new Date(at).toUTCString().slice(5) !== text.slice(5)) return undefined;
+  }
   return Number.isFinite(at) && at > now && at - now <= MAX_RETRY_AFTER_MS
     ? at
     : undefined;
