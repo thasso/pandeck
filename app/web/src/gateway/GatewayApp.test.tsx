@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { GatewayApp } from "./GatewayApp.tsx";
+import { POLL_MS } from "./GatewayPandeck.tsx";
 
 /**
  * The gateway's page against its own API (Task-1402): what `/api/me` and the
@@ -112,6 +113,51 @@ test("signed in: the email, and sign-out posts with the header", async () => {
     headers: { "x-gateway-ui": "1" },
   });
   expect(reload).toHaveBeenCalledOnce();
+});
+
+test("Open Pandeck sends the displayed user on click, retry and every poll", async () => {
+  const me = {
+    userId: "u_page",
+    email: "page@example.org",
+    label: "Page",
+    pandeck: true,
+  };
+  const workspace = { workspaceId: "ws-1", workspaceName: "pandeck" };
+  const url = "https://pandeck--pandeck--page.apps.example.test/";
+  const open = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(answer(503, { error: "pandeck_unreachable" }))
+    .mockResolvedValueOnce(answer(200, { ...workspace, state: "preparing" }))
+    .mockResolvedValueOnce(answer(503, { error: "pandeck_unreachable" }))
+    .mockResolvedValueOnce(answer(200, { ...workspace, state: "ready", url }));
+  fetchMock.mockImplementation(async (input, init) => {
+    if (input === "/api/me") return answer(200, me);
+    if (input === "/api/pandeck/open") return open(input, init);
+    return answer(404, {});
+  });
+  await render("/");
+  const card = host.querySelector('[aria-label="Pandeck"]')!;
+  const action = () => card.querySelector("button")!;
+  await vi.waitFor(() => expect(action()?.textContent).toBe("Open Pandeck"));
+  vi.useFakeTimers();
+  try {
+    await act(async () => action().click());
+    expect(action().textContent).toBe("Try again");
+    await act(async () => action().click());
+    await act(async () => vi.advanceTimersByTimeAsync(POLL_MS));
+    expect(card.querySelector("a")).toBeNull();
+    await act(async () => vi.advanceTimersByTimeAsync(POLL_MS));
+    expect(card.querySelector("a")?.href).toBe(url);
+    expect(open).toHaveBeenCalledTimes(4);
+    for (const [, request] of open.mock.calls) {
+      expect(request).toMatchObject({
+        method: "POST",
+        body: JSON.stringify({ userId: me.userId }),
+      });
+    }
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("a 503 or a malformed answer shows the unavailable state", async () => {

@@ -10,6 +10,8 @@ export interface GatewayUiMe {
   userId: string;
   email: string;
   label: string;
+  /** The page config has a `pandeck` section: the page offers Open Pandeck. */
+  pandeck?: true;
 }
 
 /** Every refusal body of the page's API, a fixed code and nothing else. */
@@ -46,8 +48,41 @@ export interface GatewayUiError {
     | "unknown_tool"
     | "unavailable_channel"
     | "unknown_grant"
-    | "session_changed";
+    | "session_changed"
+    | GatewayUiPandeckRefusal;
 }
+
+/**
+ * Why Open Pandeck did not answer a workspace: no Coder user has the signed-in
+ * email, two of the user's workspaces match, a workspace of the configured name
+ * is not one of them, a create or start was refused, its build failed, the
+ * app is missing, Coder refused the gateway, or Coder did not answer.
+ */
+export type GatewayUiPandeckRefusal =
+  | "pandeck_no_account"
+  | "pandeck_ambiguous"
+  | "pandeck_name_taken"
+  | "pandeck_failed"
+  | "pandeck_build_failed"
+  | "pandeck_app_missing"
+  | "pandeck_denied"
+  | "pandeck_unreachable";
+
+/** The user shown on the page. The gateway only compares this to the session. */
+export interface GatewayUiPandeckOpenRequest {
+  userId: string;
+}
+
+/**
+ * `POST /api/pandeck/open`, only where the page config has a `pandeck`
+ * section (404 otherwise): the signed-in user's Pandeck workspace in Coder,
+ * found, started or created. `url` only when `ready`: the app link Coder
+ * answers for that workspace.
+ */
+export type GatewayUiPandeck = {
+  workspaceId: string;
+  workspaceName: string;
+} & ({ state: "preparing" } | { state: "ready"; url: string });
 
 export type GatewayUiProvider = "claude" | "openai-codex";
 
@@ -778,7 +813,49 @@ export function decodeGatewayUiMe(value: unknown): GatewayUiMe | undefined {
     typeof label !== "string"
   )
     return undefined;
-  return { userId, email, label };
+  return {
+    userId,
+    email,
+    label,
+    ...((value as Record<string, unknown>).pandeck === true
+      ? { pandeck: true as const }
+      : {}),
+  };
+}
+
+export function decodeGatewayUiPandeckOpenRequest(
+  value: unknown,
+): GatewayUiPandeckOpenRequest | undefined {
+  if (!isRecord(value) || Object.keys(value).length !== 1) return undefined;
+  const { userId } = value;
+  return typeof userId === "string" && userId.length > 0 && userId.length <= 256
+    ? { userId }
+    : undefined;
+}
+
+/**
+ * A well-formed `GatewayUiPandeck`, or undefined: a `ready` answer must carry
+ * an `https://` `url`; a `preparing` one never keeps one.
+ */
+export function decodeGatewayUiPandeck(
+  value: unknown,
+): GatewayUiPandeck | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { state, workspaceId, workspaceName, url } = value as Record<
+    string,
+    unknown
+  >;
+  if (
+    (state !== "preparing" && state !== "ready") ||
+    typeof workspaceId !== "string" ||
+    workspaceId === "" ||
+    typeof workspaceName !== "string" ||
+    workspaceName === ""
+  )
+    return undefined;
+  if (state === "preparing") return { state, workspaceId, workspaceName };
+  if (typeof url !== "string" || !url.startsWith("https://")) return undefined;
+  return { state, workspaceId, workspaceName, url };
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>

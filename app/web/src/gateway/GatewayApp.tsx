@@ -51,6 +51,7 @@ import {
   decideMcpAuthorization,
   lookupEnrollment,
   mintMcpToken,
+  openPandeck,
   removeAccount,
   revokeClient,
   revokeMcpToken,
@@ -509,6 +510,11 @@ export function GatewayApp({
         onSignOut={signOut}
         signingOut={signingOut}
         accounts={{ accounts, login, remove }}
+        pandeck={
+          page.kind === "signedIn"
+            ? { open: () => openPandeck({ userId: page.me.userId }) }
+            : undefined
+        }
         atlassian={{
           status: atlassian,
           save: saveAtlassian,

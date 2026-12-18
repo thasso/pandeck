@@ -75,6 +75,7 @@ import {
   type GatewayUiLoginStart,
   type GatewayUiMcpToken,
   type GatewayUiMe,
+  type GatewayUiPandeck,
   type GatewayUiRequests,
   type GatewayUiSigninCode,
   type GatewayUiSlack,
@@ -86,6 +87,7 @@ import {
   decodeGatewayUiForgejoSetRequest,
   decodeGatewayUiGithubCheckRequest,
   decodeGatewayUiGithubPatSetRequest,
+  decodeGatewayUiPandeckOpenRequest,
   decodeGatewayUiSlack,
   decodeGatewayUiSlackTokenSetRequest,
   decodeGatewayUiToolSet,
@@ -147,6 +149,7 @@ import {
   type SessionRef,
 } from "./sessions.ts";
 import type { GatewayWebUsers } from "./users.ts";
+import { createPandeckLauncher, PandeckRefusal } from "./pandeck.ts";
 
 const SESSION_COOKIE = "__Host-pgw_session";
 const SIGNIN_COOKIE = "__Host-pgw_signin";
@@ -330,6 +333,8 @@ export interface GatewayWebOptions {
   now?: () => number;
   /** Tests only; never read from the config file. */
   oidcTestOptions?: OidcTestOptions;
+  /** Tests only, as `oidcTestOptions`: the fetch that reaches Coder. */
+  pandeckFetch?: typeof fetch;
   /** Tests only, as `oidcTestOptions`: shorter socket idle bounds. */
   testIdleMs?: { idle: number; integration: number; connect?: number };
 }
@@ -481,7 +486,8 @@ export async function startGatewayWeb(
       | GatewayUiForgejo
       | GatewayUiApiKey
       | GatewayUiGithubCheck
-      | GatewayUiTools,
+      | GatewayUiTools
+      | GatewayUiPandeck,
     headers: Record<string, string> = {},
   ): void =>
     send(
@@ -820,6 +826,12 @@ export async function startGatewayWeb(
     }
   }
 
+  /** Open Pandeck (AISYS-18): only with the page config's `pandeck` section. */
+  const pandeck =
+    config.pandeck === undefined
+      ? undefined
+      : createPandeckLauncher(config.pandeck, options.pandeckFetch);
+
   const me = (req: IncomingMessage, res: ServerResponse): void => {
     const userId = sessions.lookup(cookieOf(req, SESSION_COOKIE))?.userId;
     if (userId === undefined) return json(res, 401, { error: "signed_out" });
@@ -834,7 +846,46 @@ export async function startGatewayWeb(
       userId: user.id,
       email: user.email ?? "",
       label: user.label,
+      ...(pandeck ? { pandeck: true as const } : {}),
     });
+  };
+
+  /**
+   * `POST /api/pandeck/open`, behind the session and the mutation gate: one
+   * step for the session's user, found in Coder by the registry's email (set
+   * from the validated sign-in), never by anything in the request. Log lines
+   * name the user and a fixed outcome only.
+   */
+  const openPandeck = async (
+    req: IncomingMessage,
+    userId: string,
+    res: ServerResponse,
+  ): Promise<void> => {
+    let email: string | undefined;
+    try {
+      email = users.uniqueEmail?.(userId);
+    } catch {
+      return json(res, 503, { error: "unavailable" });
+    }
+    // No email, or one another gateway user holds: it names no one in Coder.
+    if (!email) {
+      log(`ui pandeck: refused (no_unique_email) user=${userId}`);
+      return json(res, 409, { error: "pandeck_no_account" });
+    }
+    req.socket.setTimeout(integrationIdleMs);
+    try {
+      const answer = await pandeck!.open(email);
+      log(`ui pandeck: ${answer.state} user=${userId}`);
+      return json(res, 200, answer);
+    } catch (err) {
+      const code = err instanceof PandeckRefusal ? err.code : undefined;
+      log(`ui pandeck: refused (${code ?? "error"}) user=${userId}`);
+      if (code === "pandeck_unreachable" || code === undefined)
+        return json(res, 503, { error: "pandeck_unreachable" });
+      return json(res, code === "pandeck_denied" ? 403 : 409, { error: code });
+    } finally {
+      req.socket.setTimeout(idleMs);
+    }
   };
 
   const logout = (req: IncomingMessage, res: ServerResponse): void => {
@@ -1706,6 +1757,18 @@ export async function startGatewayWeb(
       const session = sessions.lookup(cookieOf(req, SESSION_COOKIE));
       if (!session) return json(res, 401, { error: "signed_out" });
       return mcpOAuth.api(method, path, body, session.userId, res);
+    }
+    if (path === "/api/pandeck/open") {
+      const session = sessions.lookup(cookieOf(req, SESSION_COOKIE));
+      if (!session) return json(res, 401, { error: "signed_out" });
+      if (method !== "POST" || pandeck === undefined)
+        return text(res, 404, "not found");
+      const request = decodeGatewayUiPandeckOpenRequest(parseJson(body));
+      if (!request) return json(res, 400, { error: "bad_request" });
+      // Another tab can change the session between the click and a poll.
+      if (request.userId !== session.userId)
+        return json(res, 409, { error: "session_changed" });
+      return openPandeck(req, session.userId, res);
     }
     if (path.startsWith("/api/enrollments/")) {
       const session = sessions.lookup(cookieOf(req, SESSION_COOKIE));

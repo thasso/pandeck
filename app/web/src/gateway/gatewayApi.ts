@@ -26,6 +26,7 @@ import {
   decodeGatewayUiLogin,
   decodeGatewayUiLoginStart,
   decodeGatewayUiMcpToken,
+  decodeGatewayUiPandeck,
   decodeGatewayUiRequests,
   decodeGatewayUiSlack,
   decodeGatewayUiSlackConnectStart,
@@ -52,6 +53,8 @@ import {
   type GatewayUiLoginStart,
   type GatewayUiLoginStartRequest,
   type GatewayUiMcpToken,
+  type GatewayUiPandeck,
+  type GatewayUiPandeckOpenRequest,
   type GatewayUiRequests,
   type GatewayUiSlack,
   type GatewayUiTools,
@@ -534,4 +537,16 @@ export async function decideMcpAuthorization(
 ): Promise<string> {
   const response = await post("/api/mcp/authorize/decide", decision);
   return decoded(decodeGatewayUiMcpRedirect(await response.json())).redirect;
+}
+
+/**
+ * Open Pandeck (AISYS-18): one step towards the user's own Pandeck workspace
+ * (found, started or created by the gateway in Coder); the page calls again
+ * while it answers `preparing`.
+ */
+export async function openPandeck(
+  request: GatewayUiPandeckOpenRequest,
+): Promise<GatewayUiPandeck> {
+  const response = await post("/api/pandeck/open", request);
+  return decoded(decodeGatewayUiPandeck(await response.json()));
 }

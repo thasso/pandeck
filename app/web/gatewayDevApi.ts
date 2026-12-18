@@ -1,6 +1,7 @@
 import { normalizePath, type Plugin } from "vite";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
+import { decodeGatewayUiPandeckOpenRequest } from "@assistant/shared/gatewayUi";
 
 /** The page's one way off the page (`src/gateway/navigate.ts`). */
 const NAVIGATE = normalizePath(
@@ -39,6 +40,7 @@ export const DEV_NAVIGATE = `export const goTo = (url) => {
  */
 export function gatewayDevApi(): Plugin {
   let signedIn = true;
+  const userId = "thasso";
   let accounts = [
     { id: "a1", provider: "claude", name: "Claude Max", needsLogin: false },
     {
@@ -112,6 +114,8 @@ export function gatewayDevApi(): Plugin {
     { kind: string; reads: number; input: boolean; cancelled: boolean }
   >();
   let n = 0;
+  /** Open Pandeck: two "preparing" steps, then the sample link. */
+  let pandeckSteps = 0;
 
   const json = (res: ServerResponse, status: number, body?: unknown): void => {
     res.statusCode = status;
@@ -240,10 +244,32 @@ export function gatewayDevApi(): Plugin {
         switch (path) {
           case "/api/me":
             return json(res, 200, {
-              userId: "thasso",
+              userId,
               email: "thasso.griebel@castlabs.com",
               label: "thasso",
+              pandeck: true,
             });
+          case "/api/pandeck/open": {
+            const request = decodeGatewayUiPandeckOpenRequest(body);
+            if (!request) return json(res, 400, { error: "bad_request" });
+            if (request.userId !== userId)
+              return json(res, 409, { error: "session_changed" });
+            const workspace = {
+              workspaceId: "ws-dev",
+              workspaceName: "pandeck",
+            };
+            return json(
+              res,
+              200,
+              ++pandeckSteps > 2
+                ? {
+                    state: "ready",
+                    ...workspace,
+                    url: "https://pandeck--pandeck--dev-user.apps.example.test/",
+                  }
+                : { state: "preparing", ...workspace },
+            );
+          }
           case "/api/accounts":
             return json(res, 200, { accounts });
           case "/api/accounts/remove":

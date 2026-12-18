@@ -899,3 +899,86 @@ test("without distDir, the source reads the checkout's build and a bundle the di
     assert.match(err.message, /distDir holds no gateway\.html/);
   }
 });
+
+/** Synthetic: the Open Pandeck section (AISYS-18). */
+const FAKE_PANDECK = {
+  coderUrl: "https://coder.example",
+  token: "FAKE_pandeck-coder-token-sentinel",
+  templateId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+  appSlug: "pandeck",
+};
+
+test("the pandeck section: absent leaves it undefined; given, the four keys load", () => {
+  assert.equal(loadGatewayWebConfig(fixture().file).pandeck, undefined);
+  assert.deepEqual(
+    loadGatewayWebConfig(fixture((c) => (c.pandeck = FAKE_PANDECK)).file)
+      .pandeck,
+    FAKE_PANDECK,
+  );
+  // Coder answers ids lowercase; an upper-case UUID loads lowercase.
+  assert.equal(
+    loadGatewayWebConfig(
+      fixture(
+        (c) =>
+          (c.pandeck = {
+            ...FAKE_PANDECK,
+            templateId: FAKE_PANDECK.templateId.toUpperCase(),
+          }),
+      ).file,
+    ).pandeck?.templateId,
+    FAKE_PANDECK.templateId,
+  );
+});
+
+test("the pandeck section refuses a bad or extra key, naming the field and never the token", () => {
+  const cases: [string, unknown, RegExp][] = [
+    ["not an object", "x", /pandeck must be an object$/],
+    [
+      "an extra key",
+      { ...FAKE_PANDECK, workspaceName: "x" },
+      /pandeck takes only /,
+    ],
+    [
+      "http Coder",
+      { ...FAKE_PANDECK, coderUrl: "http://coder.example" },
+      /pandeck\.coderUrl must be an https:\/\/ URL$/,
+    ],
+    [
+      "a path",
+      { ...FAKE_PANDECK, coderUrl: "https://coder.example/x" },
+      /pandeck\.coderUrl must be https:\/\/host\[:port\] with no path$/,
+    ],
+    ["no token", { ...FAKE_PANDECK, token: "" }, /pandeck\.token /],
+    [
+      "a template name",
+      { ...FAKE_PANDECK, templateId: "devbox-pandeck" },
+      /pandeck\.templateId must be a UUID$/,
+    ],
+    [
+      "a bad slug",
+      { ...FAKE_PANDECK, appSlug: "Pan deck" },
+      /pandeck\.appSlug must be a Coder app slug$/,
+    ],
+    // Coder's slugs are lowercase; a number (an `s` after it) is read as a port.
+    [
+      "slug Pandeck",
+      { ...FAKE_PANDECK, appSlug: "Pandeck" },
+      /pandeck\.appSlug must be a Coder app slug$/,
+    ],
+    [
+      "slug 3000",
+      { ...FAKE_PANDECK, appSlug: "3000" },
+      /pandeck\.appSlug must be a Coder app slug$/,
+    ],
+    [
+      "slug 80s",
+      { ...FAKE_PANDECK, appSlug: "80s" },
+      /pandeck\.appSlug must be a Coder app slug$/,
+    ],
+  ];
+  for (const [name, pandeck, expected] of cases) {
+    const message = refusal(fixture((c) => (c.pandeck = pandeck)).file);
+    assert.match(message, expected, name);
+    assert.ok(!message.includes(FAKE_PANDECK.token), `${name}: no token`);
+  }
+});
