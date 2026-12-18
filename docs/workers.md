@@ -5294,7 +5294,7 @@ are `github_mutate_issue`, `github_rerun_actions_run`, `github_delete_branch`
   | `identity-unproven` | 403       | the PAT-only rule or C′ `uncovered` selects the PAT, and an existing connection cannot prove its identity                                                                                     | Your GitHub connection on the gateway needs to be connected again before its personal access token can be used; reconnect or remove GitHub on the gateway page. |
   | `pat-rejected`      | 403       | GitHub answers 401 to the personal access token                                                                                                                                               | GitHub rejected the personal access token; replace it on the gateway page.                                                                                      |
   | `github-refused`    | 403       | GitHub answers 401 to the user token                                                                                                                                                          | GitHub did not accept this push with your gateway sign-in; if you have push access, connect GitHub again on the gateway page.                                   |
-  | `no-push`           | 403       | a push: GitHub answers info/refs under the user token with 403, or any request under the personal access token with 403                                                                       | No push access to this repository with your GitHub account through the gateway.                                                                                 |
+  | `no-push`           | 403       | a push: GitHub answers info/refs under the user token with 403, or any request under the personal access token with 403                                                                       | No push access to this repository with your GitHub account through the gateway, or the gateway's GitHub App is not installed on it.                             |
   | `no-read`           | 403       | a fetch: GitHub answers any request under the personal access token with 403, or C′ `covered` and T `denied`                                                                                  | No read access to this repository through the gateway.                                                                                                          |
   | `not-found`         | 404       | GitHub answers info/refs with 404 (user token or installation token), or any request under the personal access token with 404                                                                 | Repository not found through the gateway: no access, or the gateway's GitHub App is not installed on it.                                                        |
   | `moved`             | 403       | GitHub answers 3xx other than 304: the repository was renamed or moved                                                                                                                        | GitHub redirected this repository; update the remote URL to its new name.                                                                                       |
@@ -6858,6 +6858,9 @@ local gateway does.
   credential or removes the directory. The group is empty when signal 0 to it
   fails with `ESRCH`; on Linux a `/proc` scan also accepts a group of only
   zombies. Elsewhere (macOS) a zombie member counts as alive, failing closed.
+  Before admitting logins, the standalone vault removes leftover `login-tmp/`
+  and, when sealed, `accounts/.login-tmp/`. If removal fails, it refuses to
+  start. Periodic sweeps leave login directories alone.
 - **Login bound.** Every vault login run reports done within
   `VAULT_LOGIN_SETTLE_BOUND_MS` (10 min 35 s) of its start
   (`gateway/vaultMethods.ts`). The bound covers when a run reports done and the
@@ -6930,12 +6933,13 @@ without one, stops the vault at start: it never falls back to plaintext on disk.
   vault and `gateway:admin` share that default). The vault verifies it once
   through the YubiKey helper (ADR-0005), opens every record and writes the
   plaintext under `accounts/`. A wrong PIN answers the tries left and stays
-  locked. A record that does not open is logged by account id and that account
-  needs a login; the rest unlock. With only `software` recipients no PIN is
-  checked. The NixOS module's own-gateway vault unlocks itself after each start
-  then, and only then: its helper sends a fixed line when every listed recipient
-  is a well-formed `software` row, and otherwise leaves the vault locked
-  (`docs/deployment.md` "Own gateway units").
+  locked. A missing `sealed/` means there are no records. Other listing errors
+  stop the unlock before it installs any plaintext. A record that does not open
+  is logged by account id and that account needs a login; the rest unlock. With
+  only `software` recipients no PIN is checked. The NixOS module's own-gateway
+  vault unlocks itself after each start then, and only then: its helper sends a
+  fixed line when every listed recipient is a well-formed `software` row, and
+  otherwise leaves the vault locked (`docs/deployment.md` "Own gateway units").
 - **Seal after write.** Renewal (Claude's and Codex's) seals in the writer lane
   after each attempt, a login's ingest after moving the credential in, and
   `integrations.put`, a connect and an OAuth refresh right after their rename;

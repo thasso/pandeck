@@ -13,8 +13,10 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statfsSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -927,6 +929,36 @@ test("C4: a failed write leaves the vault locked with nothing installed; a retry
   assert.equal(
     readFileSync(tokenPath(dir, "acc-2"), "utf8"),
     claudeJson("fake-second-token"),
+  );
+});
+
+test("a failed sealed directory listing keeps the vault locked until a retry", async () => {
+  const dir = stateDir();
+  writeRecipients(dir, [softwareRecipient(dir, "soft")]);
+  writeToken(dir, "acc-1", TOKEN);
+  await sealExisting(dir);
+  const store = createSealedStore({ stateDir: dir, log: () => {} });
+  assert.ok(store);
+
+  const sealed = join(dir, "sealed");
+  const saved = join(dir, "saved-sealed");
+  renameSync(sealed, saved);
+  // A self-referential link produces ELOOP even when tests run as root.
+  symlinkSync("sealed", sealed);
+  await assert.rejects(store.unlock("unused"), { code: "ELOOP" });
+  assert.equal(store.locked(), true);
+  assert.equal(existsSync(tokenPath(dir, "acc-1")), false);
+
+  rmSync(sealed);
+  renameSync(saved, sealed);
+  assert.deepEqual(await store.unlock("unused"), {
+    ok: true,
+    opened: 1,
+    unopened: 0,
+  });
+  assert.equal(
+    readFileSync(tokenPath(dir, "acc-1"), "utf8"),
+    claudeJson(TOKEN),
   );
 });
 

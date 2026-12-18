@@ -1773,6 +1773,33 @@ async function settledWithin(
   ]);
 }
 
+test.each(["unsealed", "sealed"] as const)(
+  "a %s vault removes leftover login directories at startup",
+  async (kind) => {
+    const dir =
+      kind === "sealed"
+        ? (await sealedVaultDir()).dir
+        : mkdtempSync(join(root, "unsealed-start-"));
+    const tempRoots = [join(dir, "login-tmp")];
+    if (kind === "sealed") tempRoots.push(join(dir, "accounts", ".login-tmp"));
+    for (const tempRoot of tempRoots) {
+      const leftover = join(tempRoot, "claude-leftover");
+      mkdirSync(leftover, { recursive: true });
+      writeFileSync(join(leftover, ".credentials.json"), "fake-login-leftover");
+    }
+    const keep =
+      kind === "sealed"
+        ? join(dir, "sealed", "claude-a", ".credentials.json.sealed")
+        : writeAccountFile(dir, "claude", "keep");
+    const before = readFileSync(keep);
+
+    await vault({ dir });
+    for (const tempRoot of tempRoots)
+      assert.equal(existsSync(tempRoot), false, tempRoot);
+    assert.deepEqual(readFileSync(keep), before);
+  },
+);
+
 test("C1: a stop admits nothing from its first moment, and an open control connection does not hold it", async () => {
   const { dir, controlSocket } = await sealedVaultDir();
   let portCalls = 0;

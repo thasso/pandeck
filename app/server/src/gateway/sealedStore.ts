@@ -375,8 +375,14 @@ export function createSealedStore(
 
   /** Every record on disk, `[accountId, file, record or undefined]`. */
   const records = (): [string, string, SealedRecord | undefined][] => {
-    if (!existsSync(sealedDir)) return [];
-    return readdirSync(sealedDir).flatMap((accountId) =>
+    let accountIds: string[];
+    try {
+      accountIds = readdirSync(sealedDir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw err;
+    }
+    return accountIds.flatMap((accountId) =>
       ID_RE.test(accountId)
         ? readdirSync(join(sealedDir, accountId)).flatMap((name) => {
             const file = name.slice(0, -SEALED_SUFFIX.length);

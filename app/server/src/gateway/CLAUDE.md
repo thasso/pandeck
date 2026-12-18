@@ -34,11 +34,11 @@ Contract: `docs/workers.md` "Credentials", ADR-0005.
   before the `notAfter` fixed at token info under the registry lock, once per
   token (hash kept 61 min). It finds or creates the user like sign-in, binds no
   claim, uses the token once in memory.
-- With recipients, vault credentials on disk stay sealed (`sealedStore.ts`);
-  plaintext only in its tmpfs `accounts/`, written by unlock. Each writer seals
-  in its lane; the sweep never overwrites a record whose plaintext is missing.
-  Only `codexChild.ts`, `loginChild.ts`, `pivChild.ts` spawn; PIN only terminal
-  → control socket → helper stdin.
+- With recipients, disk credentials stay sealed; plaintext lives only in tmpfs
+  `accounts/`, populated by unlock. Writers seal in-lane; sweep skips missing
+  plaintext. Sweep login temp dirs at startup only. Only `codexChild.ts`,
+  `loginChild.ts`, `pivChild.ts` spawn; PIN only terminal → control socket →
+  helper stdin.
 - Login holds end only on owning boot release, observed owner and registered
   writer exits (`processState`; uncertain is alive), or operator force release;
   never on elapsed time, disconnect, restart or sync.

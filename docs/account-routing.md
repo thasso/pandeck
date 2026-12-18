@@ -358,6 +358,9 @@ changes the model, effort, workflow plan or provider. The ranking function is
 pure; the health owner's bench store supplies the candidate fact without owning
 bench state here.
 
+For cross-origin Settings, the API CORS preflight permits `PATCH` for trusted
+origins. The `PATCH` request itself still requires authentication.
+
 Accounts carry `enterprise: boolean`, default false in the registry and wire
 summary. Settings changes it with `PATCH /api/credential-profiles/:id`
 `{ enterprise }`; this is metadata only and does not alter login provisioning.

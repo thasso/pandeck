@@ -725,8 +725,8 @@ async function handleRequest(
     }
   }
 
-  // Central CORS preflight. The `x-assistant-token` header makes every guarded
-  // GET/POST a non-simple request, so browsers send an OPTIONS preflight first.
+  // Central CORS preflight. The `x-assistant-token` header makes guarded
+  // browser requests non-simple, so browsers send an OPTIONS preflight first.
   // Answer it here for the whole API surface (204 + reflected CORS headers)
   // instead of per-endpoint, and never run the endpoint for an OPTIONS.
   if (isApiSurface && req.method === "OPTIONS") {
@@ -2713,7 +2713,7 @@ function corsJsonHeaders(
  */
 function corsHeaders(req: IncomingMessage): Record<string, string> {
   const base: Record<string, string> = {
-    "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+    "access-control-allow-methods": "GET, POST, PATCH, DELETE, OPTIONS",
     "access-control-allow-headers":
       "content-type, x-assistant-token, authorization",
     vary: "Origin",

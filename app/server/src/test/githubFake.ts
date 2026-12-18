@@ -1,6 +1,6 @@
 /**
  * A loopback stand-in for `github.com` and `api.github.com` (Task-1444): one
- * HTTPS server presenting a CA-issued certificate for each host by SNI,
+ * HTTPS server presenting a CA-issued leaf with both hosts in its SAN,
  * reached through the vault's connect override (`GithubEndpoint`), so the TLS
  * name and `Host` stay the real ones and are recorded per request. It imports
  * nothing from `gateway/` (`workerBoundary.test.ts`).
@@ -66,7 +66,7 @@ import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
-import { createSecureContext, type TLSSocket } from "node:tls";
+import type { TLSSocket } from "node:tls";
 import {
   issueLeafCertificate,
   loadOrCreateCa,
@@ -507,12 +507,8 @@ function routeOf(hostField: string | undefined, method: string, path: string) {
 
 export async function startGithubFake(): Promise<GithubFake> {
   const ca = await loadOrCreateCa();
-  const contexts = new Map(
-    [WEB_HOST, API_HOST].map((host) => {
-      const leaf = issueLeafCertificate(ca, host);
-      return [host, { key: leaf.keyPem, cert: leaf.certPem }] as const;
-    }),
-  );
+  // Bun's https.Server ignores SNICallback; one leaf must cover both names.
+  const leaf = issueLeafCertificate(ca, WEB_HOST, [API_HOST]);
   const seen: SeenGithubRequest[] = [];
   const issuedAccess: string[] = [];
   const issuedRefresh: string[] = [];
@@ -1084,13 +1080,7 @@ export async function startGithubFake(): Promise<GithubFake> {
   /** Each connection's raw bytes (`RawTap`). */
   const taps = new WeakMap<TLSSocket, RawTap>();
   const server = https.createServer(
-    {
-      ...contexts.get(API_HOST)!,
-      SNICallback: (name, done) => {
-        const context = contexts.get(name);
-        done(null, context ? createSecureContext(context) : undefined);
-      },
-    },
+    { key: leaf.keyPem, cert: leaf.certPem },
     (req, res) => {
       const chunks: Buffer[] = [];
       req.on("data", (chunk: Buffer) => chunks.push(chunk));

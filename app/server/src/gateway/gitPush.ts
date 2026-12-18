@@ -307,7 +307,7 @@ const REFUSALS = {
   ],
   "no-push": [
     403,
-    "No push access to this repository with your GitHub account through the gateway.",
+    "No push access to this repository with your GitHub account through the gateway, or the gateway's GitHub App is not installed on it.",
   ],
   "not-found": [
     404,
