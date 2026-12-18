@@ -97,7 +97,6 @@ const correlatedMessages = [
   { type: "renameSession", id: "s", title: "title" },
   { type: "setCompactionWindow", sessionId: "s", tokens: null },
   { type: "setSpawnOwnership", id: "s", ownership: "coordinator" },
-  { type: "updateSettings", patch: {} },
   { type: "writeSettings", writes: [{ path: "models.hidden", value: [] }] },
   { type: "saveTask", request: { title: "title" } },
   { type: "assignTaskProjects", updates: [] },
@@ -146,6 +145,18 @@ test("optional objects are checked even when their refinement ignores them", () 
       choice: "cancel",
     }).ok,
     true,
+  );
+});
+
+test("the removed whole-patch settings message is an unknown type (Task-1661)", () => {
+  // Every settings save is a path-addressed `writeSettings`.
+  assert.deepEqual(
+    validateClientMessage({
+      type: "updateSettings",
+      patch: { profile: { displayName: "Ada" } },
+      requestId: "settings:1",
+    }),
+    { ok: false, type: "updateSettings", reason: "unknown message type" },
   );
 });
 

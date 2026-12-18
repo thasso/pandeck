@@ -8013,7 +8013,6 @@ export const MUTATION_REQUEST_ID_COMMANDS = [
   "deleteTask",
   "reorderTasks",
   "saveProject",
-  "updateSettings",
   "writeSettings",
   "renameSession",
   "setCompactionWindow",
@@ -8546,11 +8545,10 @@ export type ClientMessage =
     }
   /** Fetch the full settings object on demand (for the Settings page). */
   | { type: "requestSettings" }
-  /** Persist a settings patch; each provided section replaces the stored one. */
-  | { type: "updateSettings"; patch: Partial<AppSettings>; requestId?: string }
   /**
    * Persist path-addressed writes (Task-1657): 1-64 writes of app `value`
-   * settings, each naming only what its action changes. The server applies
+   * settings, each naming only what its action changes. Every Settings page
+   * save travels here, skill toggles and peer runtime rows included. The server applies
    * them to the settings as they are when the save runs (in gateway client
    * mode, when it leaves the settings queue), so a stale sibling value,
    * map entry or roster row is never sent and never restored. A row write

@@ -542,11 +542,11 @@ describe("F009 a settings refusal stays the settings'", () => {
     const socket = await connect();
     await streaming(socket);
     await act(async () =>
-      latest!.actions.updateSettings({
-        profile: { displayName: "Box" },
-      } as Partial<AppSettings>),
+      latest!.actions.writeSettings([
+        { path: "profile.displayName", value: "Box" },
+      ]),
     );
-    const requestId = requestIdOf(socket, "updateSettings");
+    const requestId = requestIdOf(socket, "writeSettings");
     await receive(socket, { type: "error", message: S8, requestId });
     expectChatUntouched();
     expect(toasts).toEqual([S8]);
@@ -556,7 +556,7 @@ describe("F009 a settings refusal stays the settings'", () => {
     const socket = await connect();
     await streaming(socket);
     await act(async () => latest!.actions.setSkillEnabled("example", true));
-    const requestId = requestIdOf(socket, "updateSettings");
+    const requestId = requestIdOf(socket, "writeSettings");
     await receive(socket, {
       type: "error",
       message: "Failed to save settings: synthetic",
@@ -704,22 +704,22 @@ describe("F009 every settings caller, however many requests follow", () => {
       latest!.actions.setSettingOverride(PATHS);
       latest!.actions.clearSettingOverride(["sessionNaming.provider"]);
       latest!.actions.replaceGatewaySettings(() => {});
-      latest!.actions.updateSettings({
-        profile: { displayName: "Box" },
-      } as Partial<AppSettings>);
+      latest!.actions.writeSettings([
+        { path: "profile.displayName", value: "Box" },
+      ]);
       latest!.actions.setSkillEnabled("example", true);
     });
     for (const type of [
       "setSettingOverride",
       "clearSettingOverride",
       "replaceGatewaySettings",
-      "updateSettings",
+      "writeSettings",
     ] as const)
       for (const message of sentOf(socket, type))
         expect((message as { requestId: string }).requestId).toMatch(
           /^settings:/,
         );
-    expect(sentOf(socket, "updateSettings")).toHaveLength(2);
+    expect(sentOf(socket, "writeSettings")).toHaveLength(2);
   });
 
   it("a late override refusal after 64 newer settings requests is still the settings'", async () => {
@@ -733,9 +733,9 @@ describe("F009 every settings caller, however many requests follow", () => {
     for (let i = 0; i < 32; i++)
       await act(async () => {
         latest!.actions.setSettingOverride(PATHS);
-        latest!.actions.updateSettings({
-          profile: { displayName: `Synthetic ${i}` },
-        } as Partial<AppSettings>);
+        latest!.actions.writeSettings([
+          { path: "profile.displayName", value: `Synthetic ${i}` },
+        ]);
       });
     await act(async () => vi.advanceTimersByTime(30_000));
     toasts.length = 0;
@@ -753,11 +753,11 @@ describe("F009 every settings caller, however many requests follow", () => {
     await streaming(socket);
     for (let i = 0; i < 66; i++)
       await act(async () =>
-        latest!.actions.updateSettings({
-          profile: { displayName: `Synthetic ${i}` },
-        } as Partial<AppSettings>),
+        latest!.actions.writeSettings([
+          { path: "profile.displayName", value: `Synthetic ${i}` },
+        ]),
       );
-    const first = (sentOf(socket, "updateSettings")[0] as { requestId: string })
+    const first = (sentOf(socket, "writeSettings")[0] as { requestId: string })
       .requestId;
     await receive(socket, { type: "error", message: S8, requestId: first });
     expectChatUntouched();
@@ -969,16 +969,16 @@ describe("F018 no settings command goes after its terminal", () => {
         ],
     ),
     [
-      "updateSettings",
-      "updateSettings",
+      "writeSettings",
+      "writeSettings",
       () =>
-        latest!.actions.updateSettings({
-          profile: { displayName: "Synthetic" },
-        } as Partial<AppSettings>),
+        latest!.actions.writeSettings([
+          { path: "profile.displayName", value: "Synthetic" },
+        ]),
     ],
     [
       "setSkillEnabled",
-      "updateSettings",
+      "writeSettings",
       () => latest!.actions.setSkillEnabled("synthetic-skill", true),
     ],
     [
@@ -1108,11 +1108,11 @@ describe("F019 a settings message leaves the chat's failure alone", () => {
     const socket = await connect();
     await failed(socket);
     await act(async () =>
-      latest!.actions.updateSettings({
-        profile: { displayName: "Synthetic" },
-      } as Partial<AppSettings>),
+      latest!.actions.writeSettings([
+        { path: "profile.displayName", value: "Synthetic" },
+      ]),
     );
-    const requestId = requestIdOf(socket, "updateSettings");
+    const requestId = requestIdOf(socket, "writeSettings");
     await receive(
       socket,
       {
@@ -1179,16 +1179,16 @@ describe("F021 a settings arrival keeps its own home on the main connection", ()
         ],
     ),
     [
-      "updateSettings",
-      "updateSettings",
+      "writeSettings",
+      "writeSettings",
       () =>
-        latest!.actions.updateSettings({
-          profile: { displayName: "Synthetic" },
-        } as Partial<AppSettings>),
+        latest!.actions.writeSettings([
+          { path: "profile.displayName", value: "Synthetic" },
+        ]),
     ],
     [
       "setSkillEnabled",
-      "updateSettings",
+      "writeSettings",
       () => latest!.actions.setSkillEnabled("synthetic-skill", true),
     ],
   ];
@@ -1317,9 +1317,9 @@ describe("F021 a settings arrival keeps its own home on the main connection", ()
     await act(async () => vi.advanceTimersByTime(30_000));
     for (let i = 0; i < 65; i++)
       await act(async () =>
-        latest!.actions.updateSettings({
-          profile: { displayName: `Synthetic ${i}` },
-        } as Partial<AppSettings>),
+        latest!.actions.writeSettings([
+          { path: "profile.displayName", value: `Synthetic ${i}` },
+        ]),
       );
     await act(async () => vi.advanceTimersByTime(30_000));
     toasts.length = 0;

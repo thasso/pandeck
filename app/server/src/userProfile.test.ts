@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { afterEach, test, vi } from "vitest";
 import { APP_SETTINGS_PATH } from "./appSettingsFile.ts";
 import { getSettings, updateSettings } from "./settings.ts";
-import { validateClientMessage } from "./validateClientMessage.ts";
+import { appSettingsPatchError } from "./validateClientMessage.ts";
 import {
   hostTimeZone,
   userAuthorName,
@@ -107,9 +107,9 @@ test("a malformed profile patch is rejected before it can wipe the profile", () 
     { displayName: null },
     { displayName: "Ada", effectiveTimeZone: 7 },
   ])
-    assert.equal(
-      validateClientMessage({ type: "updateSettings", patch: { profile } }).ok,
-      false,
+    assert.notEqual(
+      appSettingsPatchError({ profile }),
+      null,
       `expected ${JSON.stringify(profile)} to be rejected`,
     );
   for (const profile of [
@@ -118,8 +118,8 @@ test("a malformed profile patch is rejected before it can wipe the profile", () 
     { displayName: "Ada", timeZone: "", effectiveTimeZone: "UTC" },
   ])
     assert.equal(
-      validateClientMessage({ type: "updateSettings", patch: { profile } }).ok,
-      true,
+      appSettingsPatchError({ profile }),
+      null,
       `expected ${JSON.stringify(profile)} to be accepted`,
     );
 });

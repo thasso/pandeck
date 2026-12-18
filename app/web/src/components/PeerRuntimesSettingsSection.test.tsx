@@ -5,11 +5,13 @@
  * The section's job is to make an approval legible and reversible, so what is
  * asserted is: a row states the exact runtime it approves, a row that can no
  * longer run says WHY instead of quietly repairing itself, and adding, enabling
- * and removing all save the whole ordered list.
+ * and removing each save one row by id (Task-1661 D1): a metadata edit one
+ * field, a model change its whole authorization tuple, a removal `null`.
  */
 import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { applySettingsWrite } from "@assistant/shared/settingsRegistry";
 import {
   MAX_PEER_RUNTIME_DESCRIPTION_CHARS,
   type AccountModelOption,
@@ -29,8 +31,12 @@ import { slotModelOptions } from "../lib/credentialProfiles.ts";
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
 
+/** Every save, with the roster on screen when it was sent. */
+let sent: { rows: PeerSpawnRuntime[]; writes: SettingsWrite[] }[] = [];
+
 const originalScrollIntoView = Element.prototype.scrollIntoView;
 beforeEach(() => {
+  sent = [];
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -89,14 +95,12 @@ const automaticRuntime = (
 
 function render(
   rows: PeerSpawnRuntime[],
-  onUpdate = vi.fn(),
+  onWrite = vi.fn<(writes: SettingsWrite[]) => void>(),
   options: {
     models?: AccountModelOption[];
     profiles?: CredentialProfileSummary[];
     /** Mount the way `main.tsx` does, which replays mount effects in dev. */
     strict?: boolean;
-    /** Receives the peer-prompt limit writes (Task-1661). */
-    onWrite?: (writes: SettingsWrite[]) => void;
   } = {},
 ) {
   const settings = {
@@ -109,15 +113,47 @@ function render(
       <PeerRuntimesSettingsSection
         models={slotModelOptions(options.models ?? models)}
         settings={settings}
-        onUpdate={onUpdate}
-        onWrite={options.onWrite ?? (() => {})}
+        onWrite={(writes) => {
+          sent.push({ rows, writes });
+          onWrite(writes);
+        }}
       />
     </CredentialProfilesContext.Provider>
   );
   act(() => {
     root?.render(options.strict ? <StrictMode>{tree}</StrictMode> : tree);
   });
-  return onUpdate;
+  return onWrite;
+}
+
+const PEERS = "peerSpawnRuntimes";
+
+/**
+ * `onWrite.mock.calls` after exactly one save of one row write. Three levels:
+ * the list of calls, that call's arguments, and its one argument, the
+ * `SettingsWrite[]`. A single call is `rowWrite(...)[0]`, for `mock.lastCall`.
+ */
+const rowWrite = (key: string, value: unknown): [writes: SettingsWrite[]][] => [
+  [[{ path: PEERS, key, value }]],
+];
+
+/**
+ * The roster after save `index` (default: the latest) as the server stores
+ * it: its writes applied with `applySettingsWrite` to the rows on screen when
+ * it was sent, and an empty account pin (Automatic) dropped, as the settings
+ * normalizer drops it.
+ */
+function rosterAfter(index = -1): PeerSpawnRuntime[] {
+  const save = sent.at(index);
+  if (!save) throw new Error("nothing was saved");
+  const patch: Record<string, unknown> = {};
+  for (const write of save.writes)
+    applySettingsWrite(patch, { [PEERS]: save.rows }, write);
+  return (patch[PEERS] as PeerSpawnRuntime[]).map((row) => {
+    if (row.credentialProfileId !== "") return row;
+    const { credentialProfileId: _automatic, ...rest } = row;
+    return rest;
+  });
 }
 
 const disabledAccount: CredentialProfileSummary = {
@@ -165,8 +201,7 @@ const thinkingTrigger = () =>
   );
 
 test("changing the loop guard saves the runtime hop limit", () => {
-  const onWrite = vi.fn();
-  const onUpdate = render([], vi.fn(), { onWrite });
+  const onWrite = render([]);
   const input = container?.querySelector<HTMLInputElement>(
     'input[type="number"]',
   );
@@ -181,16 +216,14 @@ test("changing the loop guard saves the runtime hop limit", () => {
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
 
-  expect(onWrite).toHaveBeenCalledWith([
-    { path: "sessionPeerPromptMaxHops", value: 75 },
+  expect(onWrite.mock.calls).toEqual([
+    [[{ path: "sessionPeerPromptMaxHops", value: 75 }]],
   ]);
-  expect(onUpdate).not.toHaveBeenCalled();
   expect(text()).toContain("Your next prompt closes the chain");
 });
 
 test("changing the reminder limit saves it", () => {
-  const onWrite = vi.fn();
-  const onUpdate = render([], vi.fn(), { onWrite });
+  const onWrite = render([]);
   const input = container?.querySelector<HTMLInputElement>(
     "input#peer-prompt-reminders",
   );
@@ -205,10 +238,9 @@ test("changing the reminder limit saves it", () => {
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
 
-  expect(onWrite).toHaveBeenCalledWith([
-    { path: "sessionPeerPromptReminderLimit", value: 5 },
+  expect(onWrite.mock.calls).toEqual([
+    [[{ path: "sessionPeerPromptReminderLimit", value: 5 }]],
   ]);
-  expect(onUpdate).not.toHaveBeenCalled();
   expect(text()).toContain("who still awaits a reply");
 });
 
@@ -233,7 +265,7 @@ test("a row shows its inferred family, user-set cost and selection hint", () => 
 });
 
 test("changing cost saves the user-selected label", () => {
-  const onUpdate = render([runtime()]);
+  const onWrite = render([runtime()]);
   const select = container?.querySelector<HTMLSelectElement>("select");
   if (!select) throw new Error("missing cost select");
 
@@ -242,13 +274,12 @@ test("changing cost saves the user-selected label", () => {
     select.dispatchEvent(new Event("change", { bubbles: true }));
   });
 
-  expect(onUpdate.mock.calls[0]?.[0]?.peerSpawnRuntimes).toEqual([
-    runtime({ relativeCost: "low" }),
-  ]);
+  expect(onWrite.mock.calls).toEqual(rowWrite("pr_1", { relativeCost: "low" }));
+  expect(rosterAfter(0)).toEqual([runtime({ relativeCost: "low" })]);
 });
 
 test("changing the description saves the agent selection hint", () => {
-  const onUpdate = render([runtime()]);
+  const onWrite = render([runtime()]);
   const input = [
     ...(container?.querySelectorAll<HTMLInputElement>("input") ?? []),
   ].find((candidate) =>
@@ -264,7 +295,10 @@ test("changing the description saves the agent selection hint", () => {
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
 
-  expect(onUpdate.mock.calls[0]?.[0]?.peerSpawnRuntimes).toEqual([
+  expect(onWrite.mock.calls).toEqual(
+    rowWrite("pr_1", { description: "Best for small fixes." }),
+  );
+  expect(rosterAfter(0)).toEqual([
     runtime({ description: "Best for small fixes." }),
   ]);
 });
@@ -334,46 +368,77 @@ function selectOpus() {
 
 test("changing the model never writes a clamped neighbour level", () => {
   // Choosing a model says nothing about its thinking level.
-  const onUpdate = render([
+  const onWrite = render([
     runtime({ modelId: "sonnet", thinkingLevel: "max" }),
   ]);
   selectOpus();
-  const saved = onUpdate.mock.calls[0]?.[0]?.peerSpawnRuntimes as
-    PeerSpawnRuntime[] | undefined;
+  // The whole authorization tuple, and no metadata riding along.
+  expect(onWrite.mock.calls).toEqual(
+    rowWrite("pr_1", {
+      provider: "claude-sdk",
+      modelId: "opus",
+      credentialProfileId: "acct-claude",
+      thinkingLevel: "max",
+    }),
+  );
+  const saved = rosterAfter(0);
   expect(saved?.[0]?.modelId).toBe("opus");
   expect(saved?.[0]?.thinkingLevel).toBe("max");
 });
 
 test("a supported level still rides along when the model changes", () => {
-  const onUpdate = render([
+  const onWrite = render([
     runtime({ modelId: "sonnet", thinkingLevel: "xhigh" }),
   ]);
   selectOpus();
-  expect(onUpdate.mock.calls[0]?.[0]?.peerSpawnRuntimes).toEqual([
+  expect(onWrite.mock.calls).toEqual(
+    rowWrite("pr_1", {
+      provider: "claude-sdk",
+      modelId: "opus",
+      credentialProfileId: "acct-claude",
+      thinkingLevel: "xhigh",
+    }),
+  );
+  expect(rosterAfter(0)).toEqual([
     runtime({ modelId: "opus", thinkingLevel: "xhigh" }),
   ]);
 });
 
 test("picking a level repairs the row and leaves everything else alone", () => {
-  const onUpdate = render([runtime({ thinkingLevel: "maximum" })]);
+  const onWrite = render([runtime({ thinkingLevel: "maximum" })]);
   act(() => thinkingTrigger()?.click());
   const high = [
     ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
   ].find((node) => node.textContent?.startsWith("High"));
   expect(high).toBeDefined();
   act(() => high?.click());
-  expect(onUpdate.mock.calls[0]?.[0]?.peerSpawnRuntimes).toEqual([
-    runtime({ thinkingLevel: "high" }),
-  ]);
+  expect(onWrite.mock.calls).toEqual(
+    rowWrite("pr_1", {
+      provider: "claude-sdk",
+      modelId: "opus",
+      credentialProfileId: "acct-claude",
+      thinkingLevel: "high",
+    }),
+  );
+  expect(rosterAfter(0)).toEqual([runtime({ thinkingLevel: "high" })]);
 });
 
 test("repairing only the model keeps the unrunnable level recorded", () => {
-  const onUpdate = render([
+  const onWrite = render([
     runtime({ thinkingLevel: "maximum", modelId: "sonnet" }),
   ]);
   selectOpus();
-  const saved = onUpdate.mock.calls[0]?.[0]?.peerSpawnRuntimes as
-    PeerSpawnRuntime[] | undefined;
+  // The picker gives no level, so the tuple carries the one this window
+  // shows, verbatim though this build cannot run it (Task-1661 D1).
+  expect(onWrite.mock.calls).toEqual(
+    rowWrite("pr_1", {
+      provider: "claude-sdk",
+      modelId: "opus",
+      credentialProfileId: "acct-claude",
+      thinkingLevel: "maximum",
+    }),
+  );
+  const saved = rosterAfter(0);
   expect(saved?.[0]?.modelId).toBe("opus");
   expect(saved?.[0]?.thinkingLevel).toBe("maximum");
 });
@@ -385,15 +450,22 @@ test("a disabled row is not reported as broken", () => {
 });
 
 test("adding a runtime saves a new row with a generated id", () => {
-  const onUpdate = render([runtime()]);
+  const onWrite = render([runtime()]);
 
   const add = [...(container?.querySelectorAll("button") ?? [])].find((node) =>
     node.textContent?.includes("Add runtime"),
   );
   act(() => add?.click());
 
-  const saved = onUpdate.mock.calls[0]?.[0]?.peerSpawnRuntimes as
-    PeerSpawnRuntime[] | undefined;
+  // A complete row, keyed by its own new id.
+  const [[writes]] = onWrite.mock.calls as [[SettingsWrite[]]];
+  expect(writes).toHaveLength(1);
+  const [write] = writes;
+  expect(write).toMatchObject({ path: PEERS });
+  const key = (write as { key: string }).key;
+  expect(key).toMatch(/^pr_/);
+  expect((write!.value as PeerSpawnRuntime).id).toBe(key);
+  const saved = rosterAfter(0);
   expect(saved).toHaveLength(2);
   expect(saved?.[0]?.id).toBe("pr_1");
   expect(saved?.[1]?.id).not.toBe("pr_1");
@@ -423,23 +495,31 @@ function pickModelGroup(group: string) {
 
 test("existing pins remain selected until Automatic is explicitly picked", () => {
   const original = runtime();
-  const onUpdate = render([original]);
+  const onWrite = render([original]);
   expect(modelTrigger().textContent).toContain("Personal Claude");
   expect(modelTrigger().textContent).not.toContain("Automatic");
-  expect(onUpdate).not.toHaveBeenCalled();
+  expect(onWrite).not.toHaveBeenCalled();
 
   pickModelGroup("Automatic");
-  const saved = onUpdate.mock.lastCall![0]
-    .peerSpawnRuntimes as PeerSpawnRuntime[];
+  // Automatic travels as an empty pin, which the settings drop.
+  expect(onWrite.mock.lastCall).toEqual(
+    rowWrite("pr_1", {
+      provider: "claude-sdk",
+      modelId: "opus",
+      credentialProfileId: "",
+      thinkingLevel: "medium",
+    })[0],
+  );
+  const saved = rosterAfter();
   const { credentialProfileId: _pin, ...automatic } = original;
   expect(saved).toEqual([automatic]);
   expect(saved[0]).not.toHaveProperty("credentialProfileId");
-  render(saved, onUpdate);
+  render(saved, onWrite);
   expect(modelTrigger().textContent).toContain("Automatic");
   expect(text()).not.toContain("Unavailable:");
 
   pickModelGroup("Personal Claude");
-  expect(onUpdate.mock.lastCall![0].peerSpawnRuntimes).toEqual([original]);
+  expect(rosterAfter()).toEqual([original]);
 });
 
 test.each([
@@ -450,7 +530,7 @@ test.each([
   },
 ])("can explicitly clear a pin with $label, without fallback", (options) => {
   const original = runtime({ thinkingLevel: "maximum" });
-  const onUpdate = render([original], vi.fn(), options);
+  const onWrite = render([original], vi.fn(), options);
   const clear = [...container!.querySelectorAll("button")].find(
     (node) => node.textContent === "Use Automatic",
   );
@@ -458,11 +538,10 @@ test.each([
   expect(text()).toContain("Unavailable:");
   expect(text()).not.toContain("this runs on the automatic account");
   act(() => clear?.click());
-  const saved = onUpdate.mock.lastCall![0]
-    .peerSpawnRuntimes as PeerSpawnRuntime[];
+  const saved = rosterAfter();
   const { credentialProfileId: _pin, ...automatic } = original;
   expect(saved).toEqual([automatic]);
-  render(saved, onUpdate, options);
+  render(saved, onWrite, options);
   expect(modelTrigger().textContent).toContain("Automatic");
   expect(text()).toContain("No enabled account offers claude-sdk/opus");
 });
@@ -494,7 +573,7 @@ test("Automatic availability requires an enabled account with the exact level", 
 test.each([false, true])(
   "editing Automatic thinking omits its pin, legacy empty id=%s",
   (emptyPin) => {
-    const onUpdate = render([
+    const onWrite = render([
       emptyPin ? runtime({ credentialProfileId: "" }) : automaticRuntime(),
     ]);
     act(() => thinkingTrigger()?.click());
@@ -502,43 +581,49 @@ test.each([false, true])(
       ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
     ].find((node) => node.textContent?.startsWith("High"));
     act(() => high?.click());
-    const saved = onUpdate.mock.lastCall![0]
-      .peerSpawnRuntimes as PeerSpawnRuntime[];
+    // An Automatic row keeps travelling as an empty pin.
+    expect(onWrite.mock.lastCall).toEqual(
+      rowWrite("pr_1", {
+        provider: "claude-sdk",
+        modelId: "opus",
+        credentialProfileId: "",
+        thinkingLevel: "high",
+      })[0],
+    );
+    const saved = rosterAfter();
     expect(saved[0]?.thinkingLevel).toBe("high");
     expect(saved[0]).not.toHaveProperty("credentialProfileId");
   },
 );
 
 test("removing a runtime saves the rest of the list", () => {
-  const onUpdate = render([runtime(), runtime({ id: "pr_2", name: "Other" })]);
+  const onWrite = render([runtime(), runtime({ id: "pr_2", name: "Other" })]);
 
   const remove = container?.querySelector<HTMLButtonElement>(
     'button[aria-label="Remove runtime Opus reviewer"]',
   );
   act(() => remove?.click());
 
-  expect(onUpdate.mock.calls[0]?.[0]?.peerSpawnRuntimes).toEqual([
-    runtime({ id: "pr_2", name: "Other" }),
-  ]);
+  expect(onWrite.mock.calls).toEqual(rowWrite("pr_1", null));
+  expect(rosterAfter(0)).toEqual([runtime({ id: "pr_2", name: "Other" })]);
 });
 
 test("the enable checkbox saves only that row's state", () => {
-  const onUpdate = render([runtime()]);
+  const onWrite = render([runtime()]);
 
   const checkbox = container?.querySelector<HTMLInputElement>(
     'input[type="checkbox"]',
   );
   act(() => checkbox?.click());
 
-  expect(onUpdate.mock.calls[0]?.[0]?.peerSpawnRuntimes).toEqual([
-    runtime({ enabled: false }),
-  ]);
+  expect(onWrite.mock.calls).toEqual(rowWrite("pr_1", { enabled: false }));
+  expect(rosterAfter(0)).toEqual([runtime({ enabled: false })]);
 });
 
 test("a new row reveals itself instead of landing silently below the fold", () => {
   const scrolls = trackScrolls();
   try {
-    const onUpdate = render([runtime()]);
+    const onWrite = render([runtime()]);
     const add = [...(container?.querySelectorAll("button") ?? [])].find(
       (node) => node.textContent?.includes("Add runtime"),
     );
@@ -546,9 +631,8 @@ test("a new row reveals itself instead of landing silently below the fold", () =
 
     // What the app does with the save: the optimistic patch re-renders the
     // section with the new row.
-    const saved = onUpdate.mock.calls[0]?.[0]
-      ?.peerSpawnRuntimes as PeerSpawnRuntime[];
-    render(saved, onUpdate);
+    const saved = rosterAfter(0);
+    render(saved, onWrite);
     const added = nameInputs()[1];
 
     expect(scrolls.targets).toEqual([added]);
@@ -556,7 +640,7 @@ test("a new row reveals itself instead of landing silently below the fold", () =
 
     // The server echo replaces the same list again; the row must not move a
     // second time or lose the cursor the user is already typing into.
-    render(saved, onUpdate);
+    render(saved, onWrite);
 
     expect(scrolls.targets).toEqual([added]);
     expect(document.activeElement).toBe(added);
@@ -568,14 +652,13 @@ test("a new row reveals itself instead of landing silently below the fold", () =
 test("the reveal survives StrictMode's replayed mount effects", () => {
   const scrolls = trackScrolls();
   try {
-    const onUpdate = render([runtime()], vi.fn(), { strict: true });
+    const onWrite = render([runtime()], vi.fn(), { strict: true });
     const add = [...(container?.querySelectorAll("button") ?? [])].find(
       (node) => node.textContent?.includes("Add runtime"),
     );
     act(() => add?.click());
-    const saved = onUpdate.mock.calls[0]?.[0]
-      ?.peerSpawnRuntimes as PeerSpawnRuntime[];
-    render(saved, onUpdate, { strict: true });
+    const saved = rosterAfter(0);
+    render(saved, onWrite, { strict: true });
 
     expect(scrolls.targets).toEqual([nameInputs()[1]]);
   } finally {
@@ -586,8 +669,8 @@ test("the reveal survives StrictMode's replayed mount effects", () => {
 test("a row that was already there is left where it is", () => {
   const scrolls = trackScrolls();
   try {
-    const onUpdate = render([runtime()]);
-    render([runtime(), runtime({ id: "pr_2", name: "Other" })], onUpdate);
+    const onWrite = render([runtime()]);
+    render([runtime(), runtime({ id: "pr_2", name: "Other" })], onWrite);
 
     expect(scrolls.targets).toEqual([]);
     expect(document.activeElement).not.toBe(nameInputs()[1]);
@@ -603,7 +686,7 @@ test.each([
     models: models.map((model) => ({ ...model, accountDisabled: true })),
   },
 ])("adding is refused with $label", (options) => {
-  const onUpdate = render([], vi.fn(), options);
+  const onWrite = render([], vi.fn(), options);
   const add = [...(container?.querySelectorAll("button") ?? [])].find((node) =>
     node.textContent?.includes("Add runtime"),
   );
@@ -613,5 +696,5 @@ test.each([
   // would create one is refused where the user can read why.
   expect(add?.hasAttribute("disabled")).toBe(true);
   expect(text()).toContain("No account offers a model right now");
-  expect(onUpdate).not.toHaveBeenCalled();
+  expect(onWrite).not.toHaveBeenCalled();
 });

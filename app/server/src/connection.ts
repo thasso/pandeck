@@ -1152,8 +1152,6 @@ export class Connection implements Viewer {
       case "requestSettings":
         this.sendSettings(this.settings());
         return;
-      case "updateSettings":
-        return this.onUpdateSettings(msg.patch);
       case "writeSettings":
         return this.onWriteSettings(msg.writes);
       case "setSettingOverride":
@@ -3888,20 +3886,6 @@ export class Connection implements Viewer {
       message: `Failed to ${verb} Schedule: ${errorText(err)}`,
       target: { type: "schedule", id },
     });
-  }
-
-  private async onUpdateSettings(patch: Partial<AppSettings>): Promise<void> {
-    try {
-      // Every client, this one included, receives the result through
-      // `settingsChanged` once it is safely on disk.
-      await saveSettings(patch);
-    } catch (err) {
-      this.send({
-        type: "error",
-        // S8 and G1 are fixed user text, shown as they are (Task-1652 D7).
-        message: saveFailureText("Failed to save settings", err),
-      });
-    }
   }
 
   /**

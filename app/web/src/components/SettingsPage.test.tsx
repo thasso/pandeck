@@ -566,7 +566,7 @@ describe("login-stuck Clear in the accounts section", () => {
           credentialProfiles: [],
           projects: [],
           settings: settingsFixture,
-          onUpdate: () => {},
+          onWrite: () => {},
         } as unknown as Parameters<typeof SettingsPage>[0])}
       />,
     );
@@ -642,7 +642,7 @@ test("a gateway login note replaces Connect with Clear until the gateway stops r
           credentialProfiles: [],
           projects: [],
           settings: settingsFixture,
-          onUpdate: () => {},
+          onWrite: () => {},
         } as unknown as Parameters<typeof SettingsPage>[0])}
       />,
     );
@@ -753,7 +753,7 @@ describe("the login dialog in the accounts section", () => {
           credentialProfiles: [],
           projects: [],
           settings: settingsFixture,
-          onUpdate: () => {},
+          onWrite: () => {},
         } as unknown as Parameters<typeof SettingsPage>[0])}
       />,
     );
@@ -846,7 +846,7 @@ describe("Settings → GitHub in client mode (Task-1449, Task-1631)", () => {
             },
           },
           gatewayChecks: { ...idleGatewayStatus(), github: gatewayPat },
-          onUpdate: () => {},
+          onWrite: () => {},
         } as unknown as Parameters<typeof SettingsPage>[0])}
       />,
     )
@@ -941,7 +941,7 @@ describe("Settings → GitHub in client mode (Task-1449, Task-1631)", () => {
             ...idleGatewayStatus(),
             github: ready({ state: "connected", login: "acme-dev" }),
           },
-          onUpdate: () => {},
+          onWrite: () => {},
         } as unknown as Parameters<typeof SettingsPage>[0])}
       />,
     );
@@ -1004,7 +1004,7 @@ describe("Settings → GitHub in client mode, mounted (Task-1631)", () => {
         },
       },
       gatewayChecks: idleGatewayStatus(),
-      onUpdate: () => {},
+      onWrite: () => {},
       onTestGithub,
       onSaveAndTestGithub,
     }) as unknown as Parameters<typeof SettingsPage>[0];
@@ -1279,7 +1279,6 @@ describe("Task-1661: each section saves only the leaves its action changes", () 
 
   function page(section: string) {
     const onWrite = vi.fn<(writes: SettingsWrite[]) => void>();
-    const onUpdate = vi.fn();
     const view = mount(
       <SettingsPage
         {...({
@@ -1295,11 +1294,10 @@ describe("Task-1661: each section saves only the leaves its action changes", () 
           prefs: settingsPrefs,
           settings: stale,
           onWrite,
-          onUpdate,
         } as unknown as Parameters<typeof SettingsPage>[0])}
       />,
     );
-    return { container: view.container, onWrite, onUpdate };
+    return { container: view.container, onWrite };
   }
 
   const labelled = (container: HTMLElement, text: string) => {
@@ -1508,9 +1506,8 @@ describe("Task-1661: each section saves only the leaves its action changes", () 
   ];
 
   it.each(cases)("$name writes exactly its own leaf", (testCase) => {
-    const { container, onWrite, onUpdate } = page(testCase.section);
+    const { container, onWrite } = page(testCase.section);
     testCase.act(container);
     expect(onWrite.mock.calls).toEqual([[testCase.writes]]);
-    expect(onUpdate).not.toHaveBeenCalled();
   });
 });

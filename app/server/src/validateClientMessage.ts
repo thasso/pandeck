@@ -3,7 +3,7 @@
  * it reaches {@link Connection.handle}. The web client emits well-typed messages,
  * but the socket is untrusted input — malformed payloads would otherwise surface
  * as opaque `TypeError`s (`msg.text.trim()`, `request.title.trim()`) or silently
- * corrupt `settings.json` via `updateSettings(msg.patch)`.
+ * corrupt `settings.json` through a `writeSettings` patch.
  *
  * Dependency-free by design (no zod): a small per-type validator registry keyed
  * by `ClientMessage["type"]`. Each entry's field spec is mapped from its own
@@ -13,8 +13,8 @@
  * so untrusted `raw.type` (`"__proto__"`, `"constructor"`, …) cannot select a
  * bogus validator via the prototype chain.
  *
- * Depth is proportional to risk: rigorous on the flagged sinks (`updateSettings`
- * persisted sections, `saveTask.request.title`) and required handler arguments,
+ * Depth is proportional to risk: rigorous on the flagged sinks (`writeSettings`
+ * persisted settings, `saveTask.request.title`) and required handler arguments,
  * shallow structural checks (right field present, right primitive/array/object
  * kind) elsewhere. Enum/string-union values are validated as strings only —
  * over-validation here risks rejecting legitimate messages, and downstream code
@@ -806,7 +806,7 @@ const validateSettingsWrites: Validator = (msg) => {
   return null;
 };
 
-/* ------------------------- updateSettings (key sink) ------------------------ */
+/* ------------------------ settings patches (key sink) ----------------------- */
 
 /**
  * The wire kind of a registry value. Kinds are all a settings message must
@@ -961,8 +961,9 @@ const CHECKED_SETTINGS = SETTINGS_REGISTRY.filter(
 );
 
 /**
- * Why an `AppSettings` patch must not reach `updateSettings`, or null. Shared
- * by the socket message and the agent write path (`settingsService.ts`).
+ * Why an `AppSettings` patch must not reach `updateSettings`, or null. Every
+ * patch `settingsPatchForWrites` builds passes it (`settingsService.ts`): the
+ * Settings UI's `writeSettings`, agents, onboarding and schedules.
  *
  * The checks come from the settings registry
  * (`@assistant/shared/settingsRegistry`): every present leaf of a checked
@@ -1002,9 +1003,6 @@ export function appSettingsPatchError(patch: unknown): string | null {
   }
   return null;
 }
-
-const validateUpdateSettings: Validator = (msg) =>
-  appSettingsPatchError(msg.patch);
 
 /* --------------------------- bespoke validators ----------------------------- */
 
@@ -1664,11 +1662,6 @@ const REGISTRY = defineRegistry({
     { requestId: STRING, target: OBJECT },
     {},
     validateTimelineAnchorTarget,
-  ),
-  updateSettings: fields(
-    { patch: OBJECT },
-    { requestId: STRING },
-    validateUpdateSettings,
   ),
   writeSettings: fields(
     { writes: ARRAY },

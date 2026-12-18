@@ -146,7 +146,7 @@ export function stopPermanentAssistant(): void {
  * `personal-assistant` session, and that persona is hidden from every list
  * (`sessionListHiddenProbe`), while `/assistant` always resolves the currently
  * BOUND singleton. Since the caller is a Personal Assistant profile edit
- * (`connection.ts`'s `onUpdateSettings` rotates on any name/provider/model/
+ * (a settings save, `settingsService.ts`'s `saveSettingsLocally`, rotates on any name/provider/model/
  * thinking/instructions/working-directory change), each edit leaves the previous
  * conversation intact but with no UI path back to it.
  */

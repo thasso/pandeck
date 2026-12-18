@@ -21,7 +21,7 @@ import {
 import { Connection } from "./connection.ts";
 import { hub } from "./hub.ts";
 import { getSettings, updateSettings } from "./settings.ts";
-import { validateClientMessage } from "./validateClientMessage.ts";
+import { appSettingsPatchError } from "./validateClientMessage.ts";
 
 test("with nothing stored, every skill is off", () => {
   assert.deepEqual(getSettings().skills, {});
@@ -113,7 +113,7 @@ test("a patch that is not a map never erases the stored toggles", () => {
   assert.deepEqual(getSettings().skills, { "release-notes": "on" });
 });
 
-test("the wire validator refuses a skills patch that is not a map of states", () => {
+test("the patch check refuses a skills patch that is not a map of states", () => {
   for (const skills of [
     "wipe-me",
     ["release-notes"],
@@ -121,16 +121,16 @@ test("the wire validator refuses a skills patch that is not a map of states", ()
     { "release-notes": "ON" },
     { "release-notes": null },
   ])
-    assert.equal(
-      validateClientMessage({ type: "updateSettings", patch: { skills } }).ok,
-      false,
+    assert.notEqual(
+      appSettingsPatchError({ skills }),
+      null,
       `expected ${JSON.stringify(skills)} to be rejected`,
     );
 
   for (const skills of [{}, { "release-notes": "on", triage: "off" }])
     assert.equal(
-      validateClientMessage({ type: "updateSettings", patch: { skills } }).ok,
-      true,
+      appSettingsPatchError({ skills }),
+      null,
       `expected ${JSON.stringify(skills)} to be accepted`,
     );
 });
@@ -147,22 +147,29 @@ test("the settings echo carries what was persisted, not what was sent", async ()
 
   updateSettings({ skills: {} });
   await connection.handle({
-    type: "updateSettings",
-    patch: {
-      skills: {
-        "release-notes": "on",
-        // Reaching the handler anyway (an older or hand-rolled client), this
-        // must not come back as an enabled skill.
-        shouty: "ON",
-      },
-    },
-  } as unknown as ClientMessage);
+    type: "writeSettings",
+    writes: [{ path: "skills", key: "release-notes", value: "on" }],
+  });
 
   const echo = sent.find((message) => message.type === "settings");
   assert.ok(echo && echo.type === "settings", "expected a settings echo");
   assert.deepEqual(echo.settings.skills, { "release-notes": "on" });
   // The echo is the persisted state: it agrees with a fresh read.
   assert.deepEqual(echo.settings.skills, getSettings().skills);
+
+  // Reaching the handler anyway (an older or hand-rolled client), a state
+  // that is not on or off is refused whole and never comes back as enabled.
+  sent.length = 0;
+  await connection.handle({
+    type: "writeSettings",
+    writes: [{ path: "skills", key: "shouty", value: "ON" }],
+  } as unknown as ClientMessage);
+  assert.equal(
+    sent.some((message) => message.type === "settings"),
+    false,
+  );
+  assert.ok(sent.some((message) => message.type === "error"));
+  assert.deepEqual(getSettings().skills, { "release-notes": "on" });
 
   connection.dispose();
 });
