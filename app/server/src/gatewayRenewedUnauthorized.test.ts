@@ -322,6 +322,10 @@ test("1368 AC17: a 401 on a renewed token is transient for both usage providers 
   assert.equal(claudeAccessToken(claude.file), `${CLAUDE_RENEWED}-access-2`);
   assert.equal(codexAccessTag(codex.file), `${CODEX_RENEWED}-2`);
   // No upstream ever saw a token but a renewed one: each the first renewal's.
+  assert.ok(
+    bearers[0]?.startsWith("Bearer "),
+    "Claude bearer uses Bearer scheme",
+  );
   assert.deepEqual(bearers.map(bearerTag), [
     `${CLAUDE_RENEWED}-access-1`,
     `${CODEX_RENEWED}-1`,
