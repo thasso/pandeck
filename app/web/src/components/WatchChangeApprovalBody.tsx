@@ -214,11 +214,15 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
       ) : null}
       {operation === "create" && github ? (
         <p>
-          {source.start.kind === "includeCurrent"
-            ? "If the pull request is already in this state, approving prompts the session right away. "
-            : ""}
-          GitHub is checked about every five minutes, so a change undone between
-          checks isn't seen. A merge ends the Watch.
+          {source.event === "headChanged"
+            ? "Approving reads the pull request's head commit as the starting point; a later check seeing another head prompts the session. It can't tell who pushed. GitHub is checked about every five minutes, so a push undone between checks isn't seen. The pull request must be open; a merge or close ends the Watch."
+            : source.event === "conflict"
+              ? "Approving reads whether the pull request has a merge conflict as the starting point; one already showing must clear first. A conflict counts once two checks in a row see it on the same head and base branch, about every five minutes, so it arrives a few minutes late. The pull request must be open; a merge or close ends the Watch."
+              : `${
+                  source.start.kind === "includeCurrent"
+                    ? "If the pull request is already in this state, approving prompts the session right away. "
+                    : ""
+                }GitHub is checked about every five minutes, so a change undone between checks isn't seen. A merge ends the Watch.`}
         </p>
       ) : null}
       {operation === "create" && ci ? (

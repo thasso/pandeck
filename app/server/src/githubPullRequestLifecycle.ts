@@ -5,6 +5,7 @@
  * the state rests on must be present and agree; a missing, malformed or
  * contradictory answer is refused, never read as a default.
  */
+import { createHash } from "node:crypto";
 
 /** A pull request's proven state: merged is closed AND merged. */
 type GithubPullRequestLifecycleState = "open" | "closed" | "merged";
@@ -22,6 +23,15 @@ export interface GithubPullRequestLifecycle {
    * `open`, and only when it is 40 hex. Its absence never refuses the state.
    */
   headSha?: string;
+  /**
+   * GitHub's test merge of the same open answer (`mergeable`): `true` no
+   * conflict, `false` a conflict, `null` still being computed. Only beside a
+   * {@link headSha} and a usable base branch, whose name is kept solely as
+   * `baseKey`, a private equality key (SHA-256 hex of the exact,
+   * case-sensitive name). Absent or malformed evidence is left out, never
+   * refused and never inferred from any other field.
+   */
+  mergeability?: { mergeable: boolean | null; baseKey: string };
 }
 
 /**
@@ -44,6 +54,10 @@ export class GithubLifecycleRefusal extends Error {
 const COMMIT_SHA = /^[0-9a-fA-F]{40}$/;
 /** GitHub's node IDs: opaque, printable, bounded. */
 const NODE_ID = /^[A-Za-z0-9_=-]{1,128}$/;
+/** Whether `value` has the shape of a GitHub node ID this module accepts. */
+export function isGithubNodeId(value: unknown): value is string {
+  return typeof value === "string" && NODE_ID.test(value);
+}
 /** An ISO 8601 UTC timestamp as GitHub's REST API writes it. */
 const TIMESTAMP =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
@@ -70,6 +84,22 @@ function timestampMs(text: string): number {
     : NaN;
 }
 
+/**
+ * A base branch name as an equality key: a bounded, nonempty name without
+ * control characters or surrounding whitespace, never kept or shown itself.
+ */
+function baseKeyOf(ref: unknown): string | undefined {
+  if (
+    typeof ref !== "string" ||
+    ref.length === 0 ||
+    ref.length > 255 ||
+    ref.trim() !== ref ||
+    [...ref].some((char) => char < " " || char === "\u007f")
+  )
+    return undefined;
+  return createHash("sha256").update(ref, "utf8").digest("hex");
+}
+
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -82,8 +112,10 @@ function record(value: unknown): Record<string, unknown> | null {
  * from `state`, `merged` and `merged_at`, which must be one of
  * `open,false,null`, `closed,false,null` or `closed,true,<timestamp>`. Throws
  * {@link GithubLifecycleRefusal} `evidence` otherwise. An open pull request
- * also carries `head.sha` when that is a full SHA; a missing or malformed
- * head is left out, never refused, so lifecycle-only callers keep working.
+ * also carries `head.sha` when that is a full SHA, and with it the strict
+ * `mergeable` (`true`, `false` or `null`) when `base.ref` is usable; missing
+ * or malformed optional evidence is left out, never refused, so
+ * lifecycle-only callers keep working.
  */
 export function parseGithubPullRequestLifecycle(
   data: unknown,
@@ -113,9 +145,21 @@ export function parseGithubPullRequestLifecycle(
     return { number, nodeId, state };
   if (!merged && mergedAt === null && state === "open") {
     const headSha = record(pull.head)?.sha;
-    return typeof headSha === "string" && COMMIT_SHA.test(headSha)
-      ? { number, nodeId, state, headSha: headSha.toLowerCase() }
-      : { number, nodeId, state };
+    if (typeof headSha !== "string" || !COMMIT_SHA.test(headSha))
+      return { number, nodeId, state };
+    const open: GithubPullRequestLifecycle = {
+      number,
+      nodeId,
+      state,
+      headSha: headSha.toLowerCase(),
+    };
+    const { mergeable } = pull;
+    const baseKey = baseKeyOf(record(pull.base)?.ref);
+    return baseKey !== undefined &&
+      Object.hasOwn(pull, "mergeable") &&
+      (mergeable === true || mergeable === false || mergeable === null)
+      ? { ...open, mergeability: { mergeable, baseKey } }
+      : open;
   }
   if (merged && state === "closed" && typeof mergedAt === "string") {
     const at = timestampMs(mergedAt);

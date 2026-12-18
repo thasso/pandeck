@@ -151,15 +151,18 @@ locators, not the excerpt, which is marked as untrusted model context.
 
 ## GitHub pull request state
 
-A GitHub Watch waits for one lifecycle event on one GitHub.com pull request:
-**Merged**, **Closed without merging** or **Reopened**. To add one, choose
+A GitHub Watch waits for one event on one GitHub.com pull request: the lifecycle
+events **Merged**, **Closed without merging** or **Reopened**, or the change
+events **Head commit changed** or **Merge conflict**
+([Head changes and conflicts](#head-changes-and-conflicts)). To add one, choose
 **GitHub pull request state** in the create form and enter the base repository
 as exactly `owner/repo` and the pull request number. Links are refused rather
 than taken apart. The form keeps its own draft beside the Jira and Slack ones.
 Each check uses the narrow lifecycle read in
 [Lifecycle reads](pull-requests.md#lifecycle-reads): a fresh `GET /user` that
 proves the account, then one `GET /repos/{owner}/{repo}/pulls/{number}`. It
-keeps only the state (open, closed without merging or merged). Titles, bodies,
+keeps only the state (open, closed without merging or merged) and, for a change
+event, the head commit and conflict verdict of that same answer. Titles, bodies,
 authors and links are never read into the Watch.
 
 Creation needs Settings → GitHub enabled and takes `githubConfigForRepo`'s route
@@ -190,12 +193,13 @@ reopen. Creating a Watch on a pull request that has already merged is refused,
 except a **Merged** Watch that includes the current state.
 
 **Changes from now** records the state seen at creation, or at execution for an
-approved create. **Include its current state**, not offered for **Reopened**,
-also matches at creation when the pull request is already merged or closed
-without merging, and that match is marked "when created". An approval pins the
-route, account and node ID it resolved, not the state: execution reads the pull
-request again and starts from what it sees then. An approval missing that pin
-fails rather than adopting whatever pull request the number names now.
+approved create. **Include its current state**, offered only for **Merged** and
+**Closed without merging**, also matches at creation when the pull request is
+already merged or closed without merging, and that match is marked "when
+created". An approval pins the route, account and node ID it resolved, not the
+state: execution reads the pull request again and starts from what it sees then.
+An approval missing that pin fails rather than adopting whatever pull request
+the number names now.
 
 Healthy GitHub Watches check about every five minutes. Watches due together on
 the same route, account, repository, number and node ID share one account proof
@@ -224,7 +228,48 @@ Delivery proves the account again with `GET /user` and reads nothing else. It
 waits while the route is throttled, under the reserve or answering as another
 account. The turn's marked untrusted context says which change a check saw and
 when, not the pull request's current state, and grants no authority over the
-pull request.
+pull request. A head change also names the previous and new head commit with
+links and says nothing about who pushed; a conflict names the head it was
+confirmed on. Before connecting, delivery refuses a saved match whose event,
+commits or saved progress don't agree, or that carries a field a check never
+writes. Summaries, details and `watch_read` show a head change or conflict match
+only as a check of that Watch writes it, rebuilt from its pull request, event
+and full commits and dropping any other field. A saved match those facts can't
+rebuild is left out: the summary keeps its delivery state, history keeps its
+other entries, and the stored match stays as it was. Only those two Watches show
+a head change or conflict match.
+
+### Head changes and conflicts
+
+**Head commit changed** and **Merge conflict** Watch an open pull request. They
+start only from now: the head commit and conflict verdict at creation, or at
+execution for an approved create, are the starting point, and an include-current
+start is refused in the form, the server and the agent tool. A pull request that
+is closed or merged is refused; one whose conflict check GitHub is still
+computing (`mergeable: null`) is refused with a retryable message; an answer
+without a valid head, or for a conflict without conflict evidence, fails with a
+fixed message. They add no request: the check's single pull request read
+supplies both, and a CI confirmation read is never used for them.
+
+- **Head commit changed** saves the head commit. A check seeing any other head
+  matches and moves the saved head, so a push, a force-push back to an earlier
+  commit and a rebase all count; several pushes between checks count once, a
+  push undone between checks isn't seen, and who pushed isn't known. An answer
+  without a valid head fails the check and keeps the saved head.
+- **Merge conflict** needs two checks in a row to see `mergeable: false` on the
+  same head commit and base branch (`base.sha` may move). The first is only a
+  suspicion; `null` drops it without changing anything else, `true` clears it,
+  and a different head or base branch starts a new one. The confirming check
+  matches and remembers the head. That conflict must clear (`true`) before
+  another can match, even after a push. A conflict already showing at creation
+  counts as one that must clear first. A confirmed conflict arrives about five
+  to ten minutes after GitHub first reports it.
+
+A close or merge ends both at the check that sees it, without a match, and the
+Watch says which ended it; a match already owed is still delivered. A Watch
+whose saved progress is unreadable fails its checks with a message to create a
+new Watch, never guesses a baseline and never counts as merged; a check that
+sees the pull request closed or merged still ends it.
 
 ## GitHub CI outcome
 
@@ -563,9 +608,10 @@ budget. It releases the read slot while waiting, then rechecks the approval or
 grant, target, expiry and exact Slack binding before reading again. A longer or
 repeated limit fails the card visibly. No Watch write is retried. A GitHub
 create names `source: "githubPullRequestState"` with the repository, number,
-event and start; it proves the account and reads the pull request before
-proposing, pins that route, account and node ID on the server, and at execution
-accepts only them and reads the state again
+event and start (`includeCurrent` only for `merged` and `closed`, which the
+published schema also states); it proves the account and reads the pull request
+before proposing, pins that route, account and node ID on the server, and at
+execution accepts only them and reads the state again
 ([GitHub pull request state](#github-pull-request-state)). A CI create names
 `source: "githubCi"` with the repository, exactly one of `number` or a full
 `sha`, the event (`failed`, `completed` or `succeeded`) and start; it proves the

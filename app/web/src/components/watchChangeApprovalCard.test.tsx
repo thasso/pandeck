@@ -254,6 +254,48 @@ it("shows a GitHub create's pull request, event, start and polling limits, and n
   expect(host.textContent).not.toContain("right away");
 });
 
+it("explains a head change or conflict create's approval-time baseline, confirmation delay and ending", () => {
+  const { before: _before, watchId: _id, ...rest } = body;
+  const create = (event: "headChanged" | "conflict") =>
+    render(
+      {
+        ...rest,
+        operation: "create",
+        settings: {
+          ...settings,
+          pendingMatch: false,
+          source: {
+            kind: "githubPullRequestState",
+            repo: "acme/web",
+            number: 7,
+            event,
+            start: { kind: "now" },
+          },
+        },
+      },
+      { title: "Create a Watch" },
+    );
+
+  create("headChanged");
+  let text = host.textContent ?? "";
+  expect(text).toContain("Head commit changed");
+  expect(text).toContain("head commit as the starting point");
+  expect(text).toContain("It can't tell who pushed.");
+  expect(text).toContain("a merge or close ends the Watch");
+  expect(text).not.toContain("right away");
+  expect(text).not.toContain("account");
+
+  act(() => root.unmount());
+  host.remove();
+  create("conflict");
+  text = host.textContent ?? "";
+  expect(text).toContain("Merge conflict");
+  expect(text).toContain("one already showing must clear first");
+  expect(text).toContain("two checks in a row");
+  expect(text).toContain("a merge or close ends the Watch");
+  expect(text).not.toContain("right away");
+});
+
 it("shows a CI create's full commit or followed pull request, outcome and limits, and never an account", () => {
   const sha = "0123456789abcdef0123456789abcdef01234567";
   const pinned: WatchChangeApprovalBody["settings"] = {

@@ -7,11 +7,14 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  GITHUB_WATCH_EVENTS,
   githubCiEventHolds,
   githubCommitHref,
   githubPullRequestHref,
   githubWatchRepo,
   githubWatchSha,
+  githubWatchStartAllowed,
+  isGithubPullRequestChangeEvent,
   isGithubWatchNumber,
   jiraCommentHref,
   jiraIssueHref,
@@ -178,5 +181,34 @@ describe("GitHub CI Watch helpers", () => {
       expect(githubCiEventHolds("completed", o)).toBe(completed);
       expect(githubCiEventHolds("succeeded", o)).toBe(succeeded);
     }
+  });
+});
+
+describe("GitHub pull request Watch events", () => {
+  it("offers the lifecycle events, then a head change and a conflict", () => {
+    expect(GITHUB_WATCH_EVENTS).toEqual([
+      "merged",
+      "closed",
+      "reopened",
+      "headChanged",
+      "conflict",
+    ]);
+    expect(GITHUB_WATCH_EVENTS.filter(isGithubPullRequestChangeEvent)).toEqual([
+      "headChanged",
+      "conflict",
+    ]);
+    expect(isGithubPullRequestChangeEvent("HeadChanged")).toBe(false);
+  });
+
+  it("starts every event from now, but includes the current state only for merged and closed", () => {
+    for (const event of GITHUB_WATCH_EVENTS) {
+      expect(githubWatchStartAllowed(event, "now")).toBe(true);
+      expect(githubWatchStartAllowed(event, "includeCurrent")).toBe(
+        event === "merged" || event === "closed",
+      );
+      expect(githubWatchStartAllowed(event, "afterRoot")).toBe(false);
+      expect(githubWatchStartAllowed(event, undefined)).toBe(false);
+    }
+    expect(githubWatchStartAllowed("other", "includeCurrent")).toBe(false);
   });
 });

@@ -52,6 +52,7 @@ import {
   GITHUB_WATCH_EVENTS,
   githubWatchRepo,
   githubWatchSha,
+  githubWatchStartAllowed,
   isGithubWatchNumber,
   SLACK_CHANNEL_ID,
   SLACK_TS,
@@ -352,8 +353,7 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
       githubWatchRepo(command.repo) !== undefined &&
       isGithubWatchNumber(command.number) &&
       GITHUB_WATCH_EVENTS.some((event) => event === command.event) &&
-      (command.start === "now" ||
-        (command.start === "includeCurrent" && command.event !== "reopened"))
+      githubWatchStartAllowed(command.event, command.start)
     );
   if (slack)
     return (

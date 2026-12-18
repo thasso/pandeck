@@ -8,6 +8,7 @@
 import { randomUUID } from "node:crypto";
 import type { ApprovalCard, ServerMessage } from "@assistant/shared";
 import type { GithubPullRequestWatchCreate } from "@assistant/shared/watches";
+import { Value } from "typebox/value";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Connection } from "../connection.ts";
 import { approvalStore } from "../db/approvalStore.ts";
@@ -15,6 +16,7 @@ import { closeDb, getDb } from "../db/index.ts";
 import { sessionStore } from "../db/sessionStore.ts";
 import { isGithubWatch, watchStore } from "../db/watchStore.ts";
 import { updateGithubSettings } from "../githubSettings.ts";
+import { expectNoPrivateValues } from "../test/privateValues.ts";
 import { hub } from "../hub.ts";
 import {
   approvalForId,
@@ -33,7 +35,26 @@ import { GITHUB_WATCH_INTERVAL_MS } from "./watchGithubPolling.ts";
 const TOKEN = "fake-github-watch-create-0001";
 const NODE = "PR_kwDOCreate7";
 const SENTINEL = "SENTINEL-UPSTREAM-TEXT";
+const A = "a1".repeat(20);
+const B = "b2".repeat(20);
 const [, manage] = watchTools;
+/** What no summary or read may show of a change Watch: its pin and cursor. */
+const PRIVATE = {
+  keys: [
+    "authority",
+    "accountId",
+    "login",
+    "route",
+    "pullRequestNodeId",
+    "cursor",
+    "conflict",
+    "headSha",
+    "baseKey",
+  ],
+  texts: [NODE, TOKEN, A, SENTINEL, "local-pat"],
+  values: ["Octo"],
+  numbers: [42],
+};
 type PrState = "open" | "closed" | "merged";
 
 const sessions: string[] = [];
@@ -42,7 +63,13 @@ let connection: Connection;
 let sent: ServerMessage[];
 let calls: string[];
 let user: { id: number; login: string };
-let pr: { state: PrState; nodeId: string };
+/** `"absent"` leaves `mergeable` out of the answer. */
+let pr: {
+  state: PrState;
+  nodeId: string;
+  head: string | null;
+  mergeable: boolean | null | "absent";
+};
 let onPull: (() => void) | undefined;
 
 const fields = {
@@ -68,8 +95,9 @@ const TOOL_CREATE = {
   frequency: "once",
 } as const;
 
-function session() {
-  const id = randomUUID();
+/** `prefix` replaces the ID's first 8 hex digits, as a random one may. */
+function session(prefix?: string) {
+  const id = prefix ? `${prefix}${randomUUID().slice(8)}` : randomUUID();
   sessionStore.upsert({
     id,
     harness: "pi",
@@ -95,7 +123,7 @@ beforeEach(() => {
   );
   calls = [];
   user = { id: 42, login: "Octo" };
-  pr = { state: "open", nodeId: NODE };
+  pr = { state: "open", nodeId: NODE, head: A, mergeable: true };
   onPull = undefined;
   updateGithubSettings({ enabled: true, token: TOKEN });
   vi.stubGlobal(
@@ -113,7 +141,11 @@ beforeEach(() => {
           merged: pr.state === "merged",
           merged_at: pr.state === "merged" ? "2026-03-01T10:00:00Z" : null,
           title: SENTINEL,
-          base: { repo: { full_name: "acme/web" } },
+          ...(pr.head === null
+            ? {}
+            : { head: { sha: pr.head, ref: SENTINEL } }),
+          base: { ref: SENTINEL, repo: { full_name: "acme/web" } },
+          ...(pr.mergeable === "absent" ? {} : { mergeable: pr.mergeable }),
         });
       }
       return Response.json({ message: SENTINEL }, { status: 404 });
@@ -475,6 +507,41 @@ it.each([
   },
 );
 
+it.each([null, "open", {}, { prState: "merged" }])(
+  "a head change Watch whose cursor was restored as %j still pauses, and resumes only after proving its own account",
+  async (cursor) => {
+    expect(await create({ event: "headChanged" })).toBeUndefined();
+    const saved = only();
+    expect(
+      watchStore.save(saved, {
+        ...saved,
+        progress: { ...saved.progress, cursor: cursor as never },
+      }),
+    ).toBe(true);
+    await changeWatch(
+      { kind: "setPaused", id: saved.id, paused: true },
+      () => false,
+    );
+    expect(only().state).toBe("paused");
+    const { version } = only();
+    user = { id: 43, login: "Octo" };
+    calls = [];
+    const refused = await propose({
+      operation: "resume",
+      id: saved.id,
+      version,
+    });
+    expect((await approve(refused)).card.status).toBe("failed");
+    expect(calls).toEqual(["/user"]);
+    expect(only().state).toBe("paused");
+    user = { id: 42, login: "Octo" };
+    const again = await propose({ operation: "resume", id: saved.id, version });
+    expect((await approve(again)).card.status).toBe("executed");
+    expect(only().state).toBe("active");
+    expect(only().progress.cursor).toEqual(cursor);
+  },
+);
+
 it("watch_read lists the locator and event, never the account or node ID", async () => {
   expect(await create({ event: "closed" })).toBeUndefined();
   const [read] = watchTools;
@@ -496,3 +563,364 @@ it("watch_read lists the locator and event, never the account or node ID", async
   for (const out of [text, JSON.stringify(detail.details)])
     expect(out).not.toMatch(/PR_kwDO|octo|local-pat|accountId/i);
 });
+
+/* ------------------------ head change and conflict ------------------------ */
+
+it.each([
+  ["headChanged", true, { prState: "open", headSha: A }],
+  ["conflict", true, { prState: "open", conflict: { state: "clear" } }],
+  ["conflict", false, { prState: "open", conflict: { state: "conflicting" } }],
+] as const)(
+  "a %s Watch on an open pull request (mergeable %s) starts from its baseline with nothing owed; the next check waits an interval",
+  async (event, mergeable, cursor) => {
+    // A session ID that happens to contain the head's hex is not a leak.
+    caller = session("a1a1a1a1");
+    pr.mergeable = mergeable;
+    const before = Date.now();
+    expect(await create({ event, frequency: "continuous" })).toBeUndefined();
+    expect(calls).toEqual(["/user", "/repos/acme/web/pulls/7"]);
+    const row = only();
+    expect(row.progress.cursor).toEqual(cursor);
+    expect(row.progress.lastMatch).toBeUndefined();
+    expect(row.progress.delivery).toBeUndefined();
+    expect(watchStore.detail(row.id)!.history).toEqual([]);
+    expect(row.nextCheckAtMs).toBeGreaterThanOrEqual(
+      before + GITHUB_WATCH_INTERVAL_MS,
+    );
+    expect(JSON.stringify(row)).not.toContain(SENTINEL);
+    expectNoPrivateValues(watchStore.summary(row.id), PRIVATE);
+  },
+);
+
+it.each([
+  ["headChanged", { state: "closed" }, "is closed"],
+  ["conflict", { state: "closed" }, "is closed"],
+  ["headChanged", { state: "merged" }, "already merged"],
+  ["conflict", { state: "merged" }, "already merged"],
+  ["headChanged", { head: null }, "incomplete or inconsistent"],
+  ["conflict", { head: null }, "incomplete or inconsistent"],
+  ["conflict", { mergeable: "absent" }, "didn't show whether"],
+  ["conflict", { mergeable: null }, "still checking"],
+] as const)(
+  "refuses a %s Watch when the pull request has %o, with nothing written",
+  async (event, change, message) => {
+    Object.assign(pr, change);
+    const error = await create({ event });
+    expect(error).toMatchObject({ message: expect.stringContaining(message) });
+    expect(JSON.stringify(error)).not.toContain(SENTINEL);
+    expect(watchStore.forSession(caller)).toEqual([]);
+  },
+);
+
+it("a conflict Watch still being computed can simply be asked for again", async () => {
+  pr.mergeable = null;
+  expect(await create({ event: "conflict" }, "first")).toBeDefined();
+  expect(calls).toEqual(["/user", "/repos/acme/web/pulls/7"]);
+  pr.mergeable = false;
+  expect(await create({ event: "conflict" }, "second")).toBeUndefined();
+  expect(only().progress.cursor.conflict).toEqual({ state: "conflicting" });
+});
+
+it("refuses includeCurrent for a head change or conflict in the client message, the server and the tool, before any request", async () => {
+  const msg = { type: "changeWatch", requestId: "r" };
+  for (const event of ["headChanged", "conflict"] as const) {
+    const base = { ...fields, sessionId: caller, event };
+    expect(
+      validateClientMessage({
+        ...msg,
+        command: { ...base, start: "includeCurrent" },
+      }),
+    ).toMatchObject({ ok: false });
+    expect(validateClientMessage({ ...msg, command: base })).toMatchObject({
+      ok: true,
+    });
+    for (const bad of [
+      { ...base, start: "includeCurrent" },
+      { ...base, headSha: A },
+      { ...base, baseRef: "main" },
+    ])
+      expect(validateClientMessage({ ...msg, command: bad })).toMatchObject({
+        ok: false,
+      });
+    await expect(
+      saveWatchCreate({ ...base, start: "includeCurrent" as const }, () => {}),
+    ).rejects.toThrow("Start from now");
+    for (const request of [
+      { ...TOOL_CREATE, event },
+      { ...TOOL_CREATE, event, start: "now", headSha: A },
+    ])
+      await expect(manage!.execute({ request }, ctx())).rejects.toThrow();
+  }
+  expect(calls).toEqual([]);
+  expect(approvalsForSession(caller)).toEqual([]);
+});
+
+it("the published watch_manage schema allows includeCurrent only for merged and closed, as the runtime does", async () => {
+  const { start: _start, ...omitted } = TOOL_CREATE;
+  for (const event of [
+    "merged",
+    "closed",
+    "reopened",
+    "headChanged",
+    "conflict",
+  ] as const) {
+    const current = event === "merged" || event === "closed";
+    for (const [request, valid] of [
+      [{ ...omitted, event }, true],
+      [{ ...omitted, event, start: "now" }, true],
+      [{ ...omitted, event, start: "includeCurrent" }, current],
+    ] as const) {
+      expect([request, Value.Check(manage!.parameters, { request })]).toEqual([
+        request,
+        valid,
+      ]);
+      if (!valid)
+        await expect(manage!.execute({ request }, ctx())).rejects.toThrow(
+          `start includeCurrent can't be used with ${event}`,
+        );
+    }
+  }
+  expect(calls).toEqual([]);
+});
+
+it.each(["headChanged", "conflict"] as const)(
+  "an agent's %s Watch with start omitted or now pins the pull request, never the proposal's evidence, and starts from execution",
+  async (event) => {
+    const { start: _start, ...omitted } = TOOL_CREATE;
+    for (const request of [
+      { ...omitted, event },
+      { ...omitted, event, start: "now" },
+    ]) {
+      getDb().exec("DELETE FROM session_watches;");
+      pr.head = A;
+      pr.mergeable = true;
+      const card = await propose(request);
+      expect(card.body).toMatchObject({
+        settings: { source: { event, start: { kind: "now" } } },
+      });
+      const stored = JSON.stringify(approvalStore.get(card.id));
+      expect(stored).not.toContain(A);
+      expect(stored).not.toMatch(/mergeable|conflicting|"clear"/);
+      // Between proposal and approval: a push, and a conflict appears.
+      pr.head = B;
+      pr.mergeable = false;
+      calls = [];
+      expect((await approve(card)).card.status).toBe("executed");
+      expect(calls).toEqual(["/user", "/repos/acme/web/pulls/7"]);
+      const row = only();
+      expect(row.progress.cursor).toEqual(
+        event === "headChanged"
+          ? { prState: "open", headSha: B }
+          : { prState: "open", conflict: { state: "conflicting" } },
+      );
+      expect(row.progress.lastMatch).toBeUndefined();
+      expect(row.progress.delivery).toBeUndefined();
+    }
+  },
+);
+
+it.each([
+  ["closed at execution", () => void (pr.state = "closed")],
+  ["still computing at execution", () => void (pr.mergeable = null)],
+  ["without conflict evidence", () => void (pr.mergeable = "absent")],
+])(
+  "an approved conflict Watch %s fails with nothing written",
+  async (_name, change) => {
+    const card = await propose({
+      ...TOOL_CREATE,
+      event: "conflict",
+      start: "now",
+    });
+    change();
+    const result = await approve(card);
+    expect(result.card.status).toBe("failed");
+    expect(approvalForId(card.id)?.error).not.toContain(SENTINEL);
+    expect(watchStore.forSession(caller)).toEqual([]);
+  },
+);
+
+it.each([
+  [
+    "a malformed pull request pin",
+    (b: Record<string, unknown>) => void (b.pullRequestNodeId = "PR kw/../x"),
+  ],
+  [
+    "a numeric pull request pin",
+    (b: Record<string, unknown>) => void (b.pullRequestNodeId = 7),
+  ],
+  [
+    "an account without a login",
+    (b: Record<string, unknown>) =>
+      void delete (b.authority as Record<string, unknown>).login,
+  ],
+  [
+    "a string account ID",
+    (b: Record<string, unknown>) =>
+      void ((b.authority as Record<string, unknown>).accountId = "42"),
+  ],
+  [
+    "an unknown route",
+    (b: Record<string, unknown>) =>
+      void ((b.authority as Record<string, unknown>).route = "other"),
+  ],
+  [
+    "an extra authority field",
+    (b: Record<string, unknown>) =>
+      void ((b.authority as Record<string, unknown>).token = TOKEN),
+  ],
+])(
+  "refuses a restored head change create with %s before any request",
+  async (_name, damage) => {
+    const card = await propose({
+      ...TOOL_CREATE,
+      event: "headChanged",
+      start: "now",
+    });
+    restore(card, damage);
+    calls = [];
+    const result = await approve(card);
+    expect(result.card.status).toBe("failed");
+    expect(calls).toEqual([]);
+    expect(watchStore.forSession(caller)).toEqual([]);
+  },
+);
+
+it("watch_read lists a head change Watch's event and its history's commits, never a branch key or pin", async () => {
+  caller = session("a1a1a1a1");
+  expect(await create({ event: "headChanged" })).toBeUndefined();
+  const [read] = watchTools;
+  const listed = await read!.execute({}, ctx());
+  expect(listed.details).toMatchObject({
+    watches: [{ source: { event: "headChanged", number: 7 } }],
+  });
+  const detail = await read!.execute({ id: only().id }, ctx());
+  expectNoPrivateValues([listed.details, detail.details], PRIVATE);
+  // The structural check still catches each private key and whole value.
+  for (const leak of [
+    { headSha: "x" },
+    { baseKey: "x" },
+    { pullRequestNodeId: "x" },
+    { note: `at ${A}` },
+    { node: NODE },
+    { login: "x" },
+    { name: "octo" },
+    { id: 42 },
+  ])
+    expect(() =>
+      expectNoPrivateValues([listed.details, leak], PRIVATE),
+    ).toThrow();
+});
+
+it.each([
+  ["headChanged", { previousHeadSha: A, headSha: B }],
+  ["conflict", { headSha: A }],
+] as const)(
+  "watch_read shows a stored %s match's own fields only, whatever restored data added",
+  async (event, commits) => {
+    expect(await create({ event })).toBeUndefined();
+    const valid = {
+      kind: "githubPullRequestState",
+      repo: "acme/web",
+      number: 7,
+      event,
+      current: false,
+      ...commits,
+    } as const;
+    const saved = only();
+    expect(
+      watchStore.save(saved, {
+        ...saved,
+        progress: {
+          ...saved.progress,
+          lastMatch: {
+            id: "restored-batch",
+            count: 1,
+            matchedAtMs: Date.now(),
+            pullRequest: {
+              ...valid,
+              baseKey: "f".repeat(64),
+              baseRef: SENTINEL,
+              login: "octo",
+            } as never,
+          },
+          delivery: { state: "pending", atMs: Date.now() },
+        },
+      }),
+    ).toBe(true);
+    const [read] = watchTools;
+    const listed = await read!.execute({}, ctx());
+    const detail = await read!.execute({ id: saved.id }, ctx());
+    expect(detail.details).toMatchObject({
+      history: [{ id: "restored-batch", pullRequest: valid }],
+    });
+    expect(
+      (detail.details as { history: { pullRequest: unknown }[] }).history[0]!
+        .pullRequest,
+    ).toEqual(valid);
+    expectNoPrivateValues([listed.details, detail.details], {
+      keys: ["baseKey", "baseRef", "login"],
+      texts: [SENTINEL],
+      values: ["octo"],
+    });
+  },
+);
+
+it.each(
+  (["headChanged", "conflict"] as const).flatMap((event) =>
+    (
+      [
+        ["an array event", { event: [event] }],
+        ["a lifecycle event", { event: "merged" }],
+        ["a head object", { headSha: { baseRef: SENTINEL } }],
+        ["a base key as head", { headSha: "f".repeat(64) }],
+        ["another repository", { repo: `acme/${SENTINEL}` }],
+      ] as const
+    ).map(([name, damage]) => [event, name, damage] as const),
+  ),
+)(
+  "watch_read leaves out a stored %s match restored with %s, keeping the Watch and its pending state",
+  async (event, _, damage) => {
+    expect(await create({ event })).toBeUndefined();
+    const saved = only();
+    expect(
+      watchStore.save(saved, {
+        ...saved,
+        progress: {
+          ...saved.progress,
+          lastMatch: {
+            id: "restored-batch",
+            count: 1,
+            matchedAtMs: Date.now(),
+            pullRequest: {
+              kind: "githubPullRequestState",
+              repo: "acme/web",
+              number: 7,
+              event,
+              current: false,
+              headSha: B,
+              ...(event === "headChanged" ? { previousHeadSha: A } : {}),
+              baseKey: "f".repeat(64),
+              baseRef: SENTINEL,
+              login: "octo",
+              ...damage,
+            } as never,
+          },
+          delivery: { state: "pending", atMs: Date.now() },
+        },
+      }),
+    ).toBe(true);
+    const [read] = watchTools;
+    const listed = await read!.execute({}, ctx());
+    const detail = await read!.execute({ id: saved.id }, ctx());
+    expect(listed.details).toMatchObject({
+      watches: [{ id: saved.id, delivery: "pending" }],
+    });
+    expect(detail.details).toMatchObject({ id: saved.id, history: [] });
+    expectNoPrivateValues([listed.details, detail.details], {
+      keys: ["baseKey", "baseRef", "login"],
+      texts: [SENTINEL, "f".repeat(64)],
+      values: ["octo"],
+    });
+    expect(only().progress.lastMatch?.id).toBe("restored-batch");
+  },
+);

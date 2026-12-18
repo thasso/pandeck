@@ -441,7 +441,14 @@ timestamp a real UTC calendar instant (no rolled-over date such as February 29
 of a common year). Anything else is refused, as is a 404; the read never falls
 back to a card, the merge commit or the general pull-request detail. An open
 answer also carries its `head.sha` when that is 40 hex, lowercased. A missing or
-malformed head is left out and does not refuse the lifecycle state.
+malformed head is left out and does not refuse the lifecycle state. With a valid
+head, the same answer also carries merge-conflict evidence when `base.ref` is a
+plain branch name (1–255 characters, no surrounding space or control character)
+and `mergeable` is present as exactly `true`, `false` or `null`: the verdict,
+plus a SHA-256 key of the base branch name (case-sensitive) so a retarget is
+recognized without storing the name. `base.sha` plays no part. Missing or
+malformed evidence is left out, again without refusing the state. A closed or
+merged answer carries neither head nor evidence.
 
 A check stays current only while GitHub stays enabled, the repository resolves
 to the same route (the same gateway transport and lane, or the same local token,

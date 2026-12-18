@@ -23,12 +23,25 @@ export type WatchSource =
   | GithubCiWatchSource;
 
 /** A GitHub pull request's lifecycle change a Watch can wait for. */
-export type GithubPullRequestWatchEvent = "merged" | "closed" | "reopened";
+export type GithubPullRequestLifecycleEvent = "merged" | "closed" | "reopened";
+
+/**
+ * A change an open GitHub pull request can show between checks
+ * (`docs/watches.md`): `headChanged` is a check seeing another head commit
+ * than the check before it; `conflict` is GitHub's test merge failing on two
+ * consecutive checks at the same head and base branch, after the Watch saw
+ * the pull request without a conflict.
+ */
+export type GithubPullRequestChangeEvent = "headChanged" | "conflict";
+
+export type GithubPullRequestWatchEvent =
+  GithubPullRequestLifecycleEvent | GithubPullRequestChangeEvent;
 
 /**
  * One pull request on GitHub.com, by its exact base repository and number.
  * `closed` is closed without merging. `includeCurrent` lets a pull request
- * already merged or closed match at creation; `reopened` never does.
+ * already merged or closed match at creation; no other event does
+ * ({@link githubWatchStartAllowed}).
  */
 export interface GithubPullRequestWatchSource {
   kind: "githubPullRequestState";
@@ -69,7 +82,31 @@ export const GITHUB_WATCH_EVENTS: readonly GithubPullRequestWatchEvent[] = [
   "merged",
   "closed",
   "reopened",
+  "headChanged",
+  "conflict",
 ];
+
+/** Whether `event` watches an open pull request's head or test merge. */
+export function isGithubPullRequestChangeEvent(
+  event: unknown,
+): event is GithubPullRequestChangeEvent {
+  return event === "headChanged" || event === "conflict";
+}
+
+/**
+ * Whether a pull request Watch for `event` may start at `start`: `now`
+ * always, `includeCurrent` only for a state that can already hold (merged,
+ * closed).
+ */
+export function githubWatchStartAllowed(
+  event: unknown,
+  start: unknown,
+): boolean {
+  return (
+    start === "now" ||
+    (start === "includeCurrent" && (event === "merged" || event === "closed"))
+  );
+}
 
 /** The pull request's page on GitHub.com, only for a valid locator. */
 export function githubPullRequestHref(
@@ -82,16 +119,38 @@ export function githubPullRequestHref(
 }
 
 /**
- * The one lifecycle change a GitHub Watch observed. `current` means the
- * state already held when the Watch was created (`includeCurrent`).
+ * The one change a GitHub pull request Watch observed. For a lifecycle
+ * event, `current` means the state already held when the Watch was created
+ * (`includeCurrent`). A change event is never current and names the exact
+ * commits, 40 lowercase hex: `headChanged` the head the previous check saw
+ * and the one this check saw; `conflict` the head both conflicting checks
+ * saw. Neither says who pushed or whether one commit descends from the
+ * other.
  */
-export interface GithubPullRequestEventRef {
+export type GithubPullRequestEventRef = {
   kind: "githubPullRequestState";
   repo: string;
   number: number;
-  event: GithubPullRequestWatchEvent;
-  current: boolean;
-}
+} & (
+  | {
+      event: GithubPullRequestLifecycleEvent;
+      current: boolean;
+      headSha?: never;
+      previousHeadSha?: never;
+    }
+  | {
+      event: "headChanged";
+      current: false;
+      headSha: string;
+      previousHeadSha: string;
+    }
+  | {
+      event: "conflict";
+      current: false;
+      headSha: string;
+      previousHeadSha?: never;
+    }
+);
 
 /**
  * The CI outcome a GitHub CI Watch can wait for: `failed` is the first
@@ -360,8 +419,9 @@ export interface WatchSummary {
   /**
    * A GitHub Watch whose pull request merged without being its event: it
    * completed without prompting, since nothing can change after a merge.
-   * A CI Watch following a pull request also ends, without a CI event, at
-   * the check that saw it merged or closed.
+   * A CI Watch following a pull request, and a head change or conflict
+   * Watch, also ends without its event at the check that saw it merged or
+   * closed.
    */
   endedBy?: "pullRequestMerged" | "pullRequestClosed";
 }
@@ -451,7 +511,10 @@ export interface GithubPullRequestWatchCreate extends WatchCreateSettings {
   repo: string;
   number: number;
   event: GithubPullRequestWatchEvent;
-  /** `includeCurrent` lets an already merged or closed pull request match now. */
+  /**
+   * `includeCurrent` lets an already merged or closed pull request match
+   * now; only `merged` and `closed` take it.
+   */
   start: GithubPullRequestWatchSource["start"]["kind"];
 }
 

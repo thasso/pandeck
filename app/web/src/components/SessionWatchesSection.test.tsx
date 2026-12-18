@@ -582,6 +582,84 @@ it("sends a GitHub pull request's exact fields, refuses a link in place, and nev
   expect(named("number")!.value).toBe("7");
 });
 
+it("offers head change and conflict Watches from now only, resetting a stale include-current start and keeping the draft on refusal", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const ghStart = () =>
+    document.querySelector<HTMLSelectElement>('select[id$="-gh-start"]')!;
+  const select = (id: string, value: string) => {
+    const element = document.querySelector<HTMLSelectElement>(
+      `select[id$="-${id}"]`,
+    )!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    return element;
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  select("source", "github");
+  const event = document.querySelector<HTMLSelectElement>(
+    'select[id$="-event"]',
+  )!;
+  expect(Array.from(event.options).map((option) => option.text)).toEqual([
+    "Merged",
+    "Closed without merging",
+    "Reopened",
+    "Head commit changed",
+    "Merge conflict",
+  ]);
+  named("name")!.value = "Review pushes";
+  named("prompt")!.value = "Review the new commits.";
+  named("repo")!.value = "acme/web";
+  named("number")!.value = "7";
+  select("gh-start", "includeCurrent");
+  expect(ghStart().value).toBe("includeCurrent");
+  select("event", "headChanged");
+  expect(ghStart().value).toBe("now");
+  expect(Array.from(ghStart().options).map((option) => option.value)).toEqual([
+    "now",
+  ]);
+  expect(form.textContent).toContain("who pushed isn't known");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      source: "githubPullRequestState",
+      event: "headChanged",
+      start: "now",
+    }),
+  );
+  select("event", "conflict");
+  expect(form.textContent).toContain("two checks in a row");
+  expect(form.textContent).toContain("must clear first");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({ event: "conflict", start: "now" }),
+  );
+  // A refused save (the second send) keeps every field as typed.
+  render([], {
+    "create:session-1": {
+      requestId: "request-2",
+      load: failed("GitHub is still checking this pull request for conflicts."),
+    },
+  });
+  expect(document.querySelector("[role=dialog]")?.textContent).toContain(
+    "still checking",
+  );
+  expect(named("repo")!.value).toBe("acme/web");
+  expect(named("number")!.value).toBe("7");
+  expect(event.value).toBe("conflict");
+  expect(ghStart().value).toBe("now");
+});
+
 it("sends a CI Watch's chosen target only, lowercased, and refuses a short SHA in place", () => {
   render([]);
   act(() => button("Add Watch").click());

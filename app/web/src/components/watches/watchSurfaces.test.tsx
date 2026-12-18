@@ -240,6 +240,10 @@ describe("the Watches page", () => {
       { ...githubRef, number: 0 },
       { ...githubRef, event: "edited" },
       { ...githubRef, kind: "jiraComment" },
+      // An imported event must be the string itself, never coerced to one.
+      { ...githubRef, event: { toString: 0 } },
+      { ...githubRef, event: ["closed"] },
+      { ...githubRef, event: ["conflict"], headSha: "b".repeat(40) },
       null,
     ];
     for (const pullRequest of refs) {
@@ -253,6 +257,110 @@ describe("the Watches page", () => {
           },
         }),
       ]);
+      expect(
+        [...container.querySelectorAll("a")].filter((link) =>
+          link.getAttribute("href")?.startsWith("https://github.com/"),
+        ),
+      ).toEqual([]);
+    }
+  });
+
+  it("links a head change's two commits and a conflict's head, and says a close ended it", () => {
+    const headA = "a".repeat(40);
+    const headB = "b".repeat(40);
+    renderPage([
+      summary({
+        id: "w1",
+        source: github,
+        lastMatch: {
+          ...githubMatch,
+          pullRequest: {
+            ...github,
+            event: "headChanged",
+            current: false,
+            previousHeadSha: headA,
+            headSha: headB,
+          },
+        },
+      }),
+      summary({
+        id: "w2",
+        source: github,
+        lastMatch: {
+          ...githubMatch,
+          pullRequest: {
+            ...github,
+            event: "conflict",
+            current: false,
+            headSha: headB,
+          },
+        },
+      }),
+      summary({
+        id: "w3",
+        source: github,
+        state: "completed",
+        endedBy: "pullRequestClosed",
+      }),
+    ]);
+    const linkText = (href: string) =>
+      [...container.querySelectorAll(`a[href="${href}"]`)].map(
+        (link) => link.textContent,
+      );
+    expect(linkText(githubHref)).toEqual(
+      expect.arrayContaining(["Head commit changed", "Merge conflict"]),
+    );
+    expect(linkText(`https://github.com/acme/web/commit/${headA}`)).toEqual([
+      headA.slice(0, 12),
+    ]);
+    expect(linkText(`https://github.com/acme/web/commit/${headB}`)).toEqual([
+      headB.slice(0, 12),
+      headB.slice(0, 12),
+    ]);
+    expect(
+      container
+        .querySelector(`a[href="https://github.com/acme/web/commit/${headB}"]`)
+        ?.getAttribute("title"),
+    ).toBe(headB);
+    expect(text()).toContain("→");
+    expect(text()).toContain("at " + headB.slice(0, 12));
+    act(() => buttonNamed("Ended").click());
+    expect(text()).toContain(
+      "The pull request closed without merging, so this Watch ended without a match.",
+    );
+  });
+
+  it("drops an imported head change or conflict ref with a malformed commit instead of linking it", () => {
+    const head = "c".repeat(40);
+    const refs = [
+      { event: "headChanged", headSha: head },
+      { event: "headChanged", headSha: head, previousHeadSha: "abc" },
+      {
+        event: "headChanged",
+        headSha: head.toUpperCase(),
+        previousHeadSha: head,
+      },
+      { event: "headChanged", headSha: 7, previousHeadSha: head },
+      { event: "conflict" },
+      { event: "conflict", headSha: `${head}/../x` },
+      { event: "conflict", headSha: head, repo: "acme/web/extra" },
+    ];
+    for (const ref of refs) {
+      renderPage([
+        summary({
+          id: "w1",
+          source: github,
+          lastMatch: {
+            ...githubMatch,
+            pullRequest: {
+              ...github,
+              current: false,
+              ...ref,
+            } as unknown as typeof githubRef,
+          },
+        }),
+      ]);
+      expect(text()).toContain("acme/web#7");
       expect(
         [...container.querySelectorAll("a")].filter((link) =>
           link.getAttribute("href")?.startsWith("https://github.com/"),
@@ -528,6 +636,51 @@ describe("a Watch's detail", () => {
       "acme/web#7",
       "Merged (when created)",
     ]);
+  });
+
+  it("explains a head change or conflict Watch's checks and links its history commits", () => {
+    const headA = "a".repeat(40);
+    const headB = "b".repeat(40);
+    renderDetail({
+      watch: summary({ id: "w1", source: { ...github } }),
+      detail: ready(
+        detailOf("w1", {
+          source: { ...github, event: "headChanged", start: { kind: "now" } },
+          history: [
+            {
+              ...githubMatch,
+              pullRequest: {
+                ...github,
+                event: "headChanged",
+                current: false,
+                previousHeadSha: headA,
+                headSha: headB,
+              },
+            },
+          ],
+        }),
+      ),
+    });
+    expect(text()).toContain("who pushed isn’t known");
+    expect(text()).toContain("A merge or close ends the Watch.");
+    expect(
+      container.querySelector(
+        `a[href="https://github.com/acme/web/commit/${headA}"]`,
+      )?.textContent,
+    ).toBe(headA.slice(0, 12));
+
+    renderDetail({
+      watch: summary({ id: "w1", source: { ...github } }),
+      detail: ready(
+        detailOf("w1", {
+          source: { ...github, event: "conflict", start: { kind: "now" } },
+          history: [],
+        }),
+      ),
+    });
+    expect(text()).toContain("two checks in a row");
+    expect(text()).toContain("must clear before a new one can match");
+    expect(text()).not.toContain("A reopen counts only");
   });
 
   it("locks prompt and run while a match is owed, still saving the name with its version", () => {
