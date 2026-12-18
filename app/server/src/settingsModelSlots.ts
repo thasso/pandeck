@@ -1,5 +1,5 @@
 /**
- * The single inventory of configured model slots in {@link AppSettings}, and
+ * The single inventory of configured model slots in {@link AppSections}, and
  * the one place that decides which provider account such a slot runs on.
  *
  * A slot is any settings field pair `{ provider, modelId }` naming a model for
@@ -17,7 +17,6 @@ import {
   accountPinForModel,
   accountServesModel,
   harnessForModelProvider,
-  type AppSettings,
   type CredentialProfilePin,
   type CredentialProfileSlotUsage,
   type ThinkingLevel,
@@ -28,6 +27,7 @@ import {
   listCredentialProfiles,
   noAccountError,
 } from "./credentialProfiles.ts";
+import type { AppSections } from "./settings.ts";
 
 /** The model reference carried by every slot. */
 export type SettingsModelSlot = CredentialProfilePin & {
@@ -44,7 +44,7 @@ export interface SettingsModelSlotRef extends CredentialProfileSlotUsage {
 
 /** Every model slot in the current settings, in Settings display order. */
 export function listSettingsModelSlots(
-  settings: AppSettings,
+  settings: AppSections,
 ): SettingsModelSlotRef[] {
   const refs: SettingsModelSlotRef[] = [
     {
@@ -282,7 +282,7 @@ export async function accountForSlot(slot: SettingsModelSlot): Promise<string> {
 
 /** Slots explicitly pinned to one account (regardless of whether the pin is currently honorable). */
 export function pinnedSlotsForProfile(
-  settings: AppSettings,
+  settings: AppSections,
   profileId: string,
 ): CredentialProfileSlotUsage[] {
   return listSettingsModelSlots(settings)

@@ -128,6 +128,19 @@ into such a patch. It checks each against its descriptor, copies the rest of the
 current section for a leaf write into an app section, and refuses unknown paths,
 read-only settings, bad values and non-null OAuth writes.
 
+`saveSettingsUpdate(update)` is the save for a change that depends on the
+current settings. `update(current)` runs exactly once, against the app sections
+as they are when the save runs (no integration file is read), and answers the
+path-addressed writes to make plus a result the save resolves with. The writes
+go through `settingsPatchForWrites` against that same `current` and then the
+routing of `saveSettings`. Locally `update` runs in the call and its writes
+persist before the first `await`; in gateway client mode it runs when the save's
+turn in the queue comes (Gateway client mode, Writes). No writes means nothing
+is saved or announced. A throw from `update`, or a write
+`settingsPatchForWrites` refuses (also after valid ones), rejects with nothing
+written. Only `SettingWrite` and `settingsPatchForWrites` know what a write
+looks like: the save passes the writes on unread.
+
 The connection-test messages (`saveAndTest*`, `test*`) still answer only the
 client that asked: a test result is that client's request, not shared state.
 What a test persists, such as discovered models, reaches every client.
@@ -271,12 +284,17 @@ normalization and pin rules, and routes only the leaves this save changes: those
 in the sections it patches that it states, a model slot's account pin when it
 changes that slot's provider or model, and a leaf its change normalizes. An
 untouched pin the box cannot check (its account is not listed yet, as in the
-boot window) stays as it is. A path-addressed write (`settings_update`, secret
-input, onboarding, Schedules' Pause all, an account deletion's pin clearing)
-that waits in the queue is applied to the values found when its turn comes, so
-it never reverts a save queued ahead of it. Every server-built save is
-path-addressed, so it names only the leaves its action changes; only a client's
-own `updateSettings` patch states whole sections.
+boot window) stays as it is. A server-built save is decided against the settings
+found when its turn in the queue comes, both which leaves it writes and their
+values, so it never reverts a change that landed while it waited. A
+path-addressed write (`settings_update`, secret input, onboarding, Schedules'
+Pause all) is applied to the values found then; a save that decides which leaves
+to write from the current settings uses `saveSettingsUpdate`. An account
+deletion clears the pins that name the account when the cleanup runs and reports
+exactly those slots: a pin another box changed meanwhile stays and is not
+reported, one it set to the account meanwhile is cleared and reported. Every
+server-built save is path-addressed, so it names only the leaves its action
+changes; only a client's own `updateSettings` patch states whole sections.
 
 | Changed leaf                                     | Written to                                       |
 | ------------------------------------------------ | ------------------------------------------------ |
@@ -433,9 +451,18 @@ runs its effects once, whether its echo lands during the save or after the 5 s
 wait. Installing the port at boot runs none, because the previous process
 already ran them on those values. Disconnects, catch-ups and other changes of
 state alone run none either. One queue serializes active saves, active
-announcements and these reconciles. In one race, a save that started inactive
-while activation is reconciled may run its effects as well as the transition's;
-both converge, and at worst the Personal Assistant restarts twice.
+announcements and these reconciles. A `saveSettingsUpdate` with nothing to write
+leaves the queue's baseline and every effect to the reconcile of whatever
+changed while it waited. In one race, a save that started inactive while
+activation is reconciled may run its effects as well as the transition's; both
+converge, and at worst the Personal Assistant restarts twice.
+
+A save decides against every change this box has received before its turn, not
+against the gateway itself: `settings.write` upserts carry no precondition. So a
+change another box has committed at the gateway, whose push has not reached this
+box when the save runs, can still be overwritten by a leaf this save writes.
+Closing that window needs a gateway-side precondition, a protocol and
+gateway-client version change.
 
 ### First run
 

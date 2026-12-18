@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, renameSync, rmdirSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+} from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 import {
@@ -26,6 +33,7 @@ import {
   INTEGRATION_PATCH_FIELDS,
   onSettingsChanged,
   saveSettings,
+  saveSettingsUpdate,
   settingsPatchForWrites,
   type SettingsChange,
 } from "./settingsService.ts";
@@ -621,6 +629,150 @@ describe("saveSettings", () => {
     assert.equal(settings.appearance.turnStatsRow, false);
     assert.equal(settings.brave.apiKeyConfigured, true);
     assert.deepEqual(heard, [{ sections: ["appearance", "brave"] }]);
+  });
+});
+
+/**
+ * Task-1656 locally: the updater runs synchronously in the call and its
+ * writes persist before the first `await`, as `saveSettings` does.
+ */
+describe("saveSettingsUpdate without a gateway", () => {
+  const cleanups: Array<() => unknown> = [];
+  afterEach(async () => {
+    while (cleanups.length) await cleanups.pop()?.();
+  });
+
+  /** The settings file's bytes, `undefined` when there is none. */
+  const fileBytes = () =>
+    existsSync(APP_SETTINGS_PATH)
+      ? readFileSync(APP_SETTINGS_PATH, "utf8")
+      : undefined;
+
+  function listen(): SettingsChange[] {
+    const heard: SettingsChange[] = [];
+    cleanups.push(onSettingsChanged((change) => heard.push(change)));
+    return heard;
+  }
+
+  /** An account that serves the slot below, removed afterwards. */
+  async function account(name: string) {
+    const profiles = await import("./credentialProfiles.ts");
+    const profile = profiles.createCredentialProfile({
+      name,
+      provider: "openai-codex",
+    });
+    cleanups.push(() => {
+      if (profiles.credentialProfileSummaryById(profile.id))
+        profiles.deleteCredentialProfile(profile.id);
+    });
+    return {
+      id: profile.id,
+      remove: () => profiles.deleteCredentialProfile(profile.id),
+    };
+  }
+
+  test("T4a an account's pins are cleared before the first await and reported", async () => {
+    const { clearProfilePins } = await import("./credentialProfileUsage.ts");
+    const pinned = await account("T4a account");
+    const before = getSettings().commitAgent;
+    cleanups.push(() => saveSettings({ commitAgent: before }));
+    await saveSettings({
+      commitAgent: {
+        provider: "github-copilot",
+        modelId: "gpt-4.1",
+        thinkingLevel: "off",
+        credentialProfileId: pinned.id,
+      },
+    });
+    assert.equal(getSettings().commitAgent.credentialProfileId, pinned.id);
+    pinned.remove();
+    const heard = listen();
+    const pending = clearProfilePins(pinned.id);
+    assert.equal(
+      valueAt(readStoredAppSettings(), "commitAgent.credentialProfileId"),
+      undefined,
+      "cleared before the first await",
+    );
+    const cleared = await pending;
+    assert.deepEqual(
+      cleared.map((slot) => slot.key),
+      ["commitAgent"],
+    );
+    assert.equal(getSettings().commitAgent.credentialProfileId, undefined);
+    assert.deepEqual(heard, [{ sections: ["commitAgent"] }]);
+  });
+
+  test("T4b nothing pinned: no write, no announcement, nothing reported", async () => {
+    const { clearProfilePins } = await import("./credentialProfileUsage.ts");
+    const unpinned = await account("T4b account");
+    const file = fileBytes();
+    const heard = listen();
+    assert.deepEqual(await clearProfilePins(unpinned.id), []);
+    assert.equal(fileBytes(), file);
+    assert.deepEqual(heard, []);
+  });
+
+  test("T4c the updater runs in the call against current sections; its throw rejects with nothing written", async () => {
+    const before = getSettings().appearance.turnStatsRow;
+    cleanups.push(() =>
+      saveSettings(
+        settingsPatchForWrites([
+          { path: "appearance.turnStatsRow", value: before },
+        ]),
+      ),
+    );
+    const seen: boolean[] = [];
+    const pending = saveSettingsUpdate((current) => {
+      seen.push(current.appearance.turnStatsRow);
+      return {
+        writes: [
+          {
+            path: "appearance.turnStatsRow",
+            value: !current.appearance.turnStatsRow,
+          },
+        ],
+        result: "saved",
+      };
+    });
+    assert.deepEqual(seen, [before], "evaluated synchronously, once");
+    assert.equal(
+      valueAt(readStoredAppSettings(), "appearance.turnStatsRow"),
+      !before,
+      "persisted before the first await",
+    );
+    assert.equal(await pending, "saved");
+    assert.deepEqual(seen, [before]);
+
+    const file = fileBytes();
+    const heard = listen();
+    let failing: Promise<unknown> | undefined;
+    assert.doesNotThrow(() => {
+      failing = saveSettingsUpdate(() => {
+        throw new Error("updater failed");
+      });
+    });
+    await assert.rejects(failing!, /updater failed/);
+    assert.equal(fileBytes(), file);
+    assert.deepEqual(heard, []);
+  });
+
+  test("T4d a valid write followed by an invalid one rejects with nothing written", async () => {
+    const before = getSettings().appearance.turnStatsRow;
+    const file = fileBytes();
+    const heard = listen();
+    await assert.rejects(
+      saveSettingsUpdate(() => ({
+        writes: [
+          { path: "appearance.turnStatsRow", value: !before },
+          { path: "appearance.noSuchSetting", value: true },
+        ],
+        result: "invalid",
+      })),
+      /Unknown setting: appearance.noSuchSetting/,
+    );
+    assert.equal(fileBytes(), file);
+    assert.equal(getSettings().appearance.turnStatsRow, before);
+    assert.deepEqual(heard, []);
   });
 });
 
