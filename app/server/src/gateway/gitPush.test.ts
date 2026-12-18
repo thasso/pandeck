@@ -274,4 +274,8 @@ test("E-map: every refusal has its status and the marked fixed text, the ticket'
     gitPushRefusal("not-connected").body,
     `${GATEWAY_REFUSAL_MARKER} GitHub is not connected at the gateway; connect it on the gateway page.\n`,
   );
+  assert.equal(
+    gitPushRefusal("no-push").body,
+    `${GATEWAY_REFUSAL_MARKER} No push access to this repository with your GitHub account through the gateway, or the gateway's GitHub App is not installed on it.\n`,
+  );
 });

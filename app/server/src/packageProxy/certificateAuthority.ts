@@ -183,10 +183,11 @@ export async function loadOrCreateCa(): Promise<CertificatePair> {
   return created;
 }
 
-/** Issue a leaf certificate for one hostname, signed by the CA. */
+/** Issue a CA-signed leaf for a hostname and any additional DNS names. */
 export function issueLeafCertificate(
   ca: CertificatePair,
   host: string,
+  additionalHosts: readonly string[] = [],
 ): CertificatePair {
   const caCert = forge.pki.certificateFromPem(ca.certPem);
   const caKey = forge.pki.privateKeyFromPem(ca.keyPem);
@@ -207,7 +208,10 @@ export function issueLeafCertificate(
       critical: true,
     },
     { name: "extKeyUsage", serverAuth: true },
-    { name: "subjectAltName", altNames: [{ type: 2, value: host }] },
+    {
+      name: "subjectAltName",
+      altNames: [host, ...additionalHosts].map((value) => ({ type: 2, value })),
+    },
   ]);
   cert.sign(caKey, forge.md.sha256.create());
   return {
