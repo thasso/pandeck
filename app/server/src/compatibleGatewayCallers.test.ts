@@ -19,7 +19,7 @@ const {
   testOpenAiCompatibleProfile,
 } = await import("./credentialProfiles.ts");
 const { startGatewayLink } = await import("./gatewayLink.ts");
-const { runOneShot } = await import("./harnesses/oneShot.ts");
+const { OneShotError, runOneShot } = await import("./harnesses/oneShot.ts");
 const { openEngineChannel } = await import("./workers/engineClient.ts");
 const { COMPAT_KEY_A, startFakeCompatEndpoint } =
   await import("./test/gatewayFixtures.ts");
@@ -101,9 +101,8 @@ test("AC12: gateway on, a compatible account's one-shot and engine open are each
   }
 });
 
-test("V1c (Task-1610): on the self-hosted pushed pair, a 401 (gzip) and a 429 echoing the key classify as sent direct, scrubbed and unmarked", async () => {
-  const { analyzeProviderError, runFailureFacts } =
-    await import("./providerErrors.ts");
+async function checkFailureParity(status: "401" | "429") {
+  const { runFailureFacts } = await import("./providerErrors.ts");
   const { GATEWAY_REFUSAL_MARKER } = await import("./gateway/refusals.ts");
   const { errorText } = await import("./errors.ts");
   const { gzipSync } = await import("node:zlib");
@@ -151,7 +150,7 @@ test("V1c (Task-1610): on the self-hosted pushed pair, a 401 (gzip) and a 429 ec
     apiKey: key,
   });
   assert.equal((await testOpenAiCompatibleProfile(profile.id)).status.ok, true);
-  const failure = async (): Promise<string> => {
+  const failure = async () => {
     try {
       await runOneShot({
         model: { provider: profile.id, modelId: "fixture" },
@@ -163,12 +162,16 @@ test("V1c (Task-1610): on the self-hosted pushed pair, a 401 (gzip) and a 429 ec
         timeoutMessage: "The fixture timed out.",
       });
     } catch (err) {
-      return errorText(err);
+      assert.ok(err instanceof OneShotError, errorText(err));
+      assert.ok(
+        err.providerError,
+        "the one-shot should retain its provider classification",
+      );
+      return { message: err.message, info: err.providerError };
     }
     return assert.fail("the one-shot should have failed");
   };
-  const verdict = (message: string) => {
-    const info = analyzeProviderError(message);
+  const verdict = ({ message, info }: Awaited<ReturnType<typeof failure>>) => {
     const facts = runFailureFacts(info);
     return {
       status: info.statusCode,
@@ -178,28 +181,26 @@ test("V1c (Task-1610): on the self-hosted pushed pair, a 401 (gzip) and a 429 ec
       marker: message.includes(GATEWAY_REFUSAL_MARKER),
     };
   };
-  const direct = new Map<string, ReturnType<typeof verdict>>();
-  for (const next of ["401", "429"] as const) {
-    mode = next;
-    direct.set(next, verdict(await failure()));
-  }
-  const lines: string[] = [];
-  const link = startGatewayLink({
-    stateDir: join(home, "gateway-parity"),
-    port: 0,
-    log: (line) => lines.push(line),
-    upstreams: { "chatgpt.com": { connect: { host: "127.0.0.1", port: 9 } } },
-    claudeTokenEndpoint: { connect: { host: "127.0.0.1", port: 9 } },
-  });
+  let link: ReturnType<typeof startGatewayLink> | undefined;
   try {
+    mode = status;
+    const direct = verdict(await failure());
+    assert.equal(direct.marker, false);
+    const lines: string[] = [];
+    link = startGatewayLink({
+      stateDir: join(home, "gateway-parity"),
+      port: 0,
+      log: (line) => lines.push(line),
+      upstreams: { "chatgpt.com": { connect: { host: "127.0.0.1", port: 9 } } },
+      claudeTokenEndpoint: { connect: { host: "127.0.0.1", port: 9 } },
+    });
     assert.equal(await link.ready, true, lines.join("\n"));
-    for (const next of ["401", "429"] as const) {
-      mode = next;
-      const message = await failure();
-      assert.ok(!message.includes(key), message);
-      assert.deepEqual(verdict(message), direct.get(next), message);
-      assert.equal(verdict(message).status, Number(next));
-    }
+    const error = await failure();
+    const { message } = error;
+    assert.ok(!message.includes(key), message);
+    assert.ok(!error.info.rawMessage.includes(key));
+    assert.deepEqual(verdict(error), direct, message);
+    assert.equal(verdict(error).status, Number(status));
     assert.ok(
       endpoint.seen
         .filter((seen) => seen.method === "POST")
@@ -207,8 +208,14 @@ test("V1c (Task-1610): on the self-hosted pushed pair, a 401 (gzip) and a 429 ec
     );
     for (const line of lines) assert.ok(!line.includes(key), line);
   } finally {
-    await link.close();
+    await link?.close();
     deleteCredentialProfile(profile.id);
     await endpoint.close();
   }
-});
+}
+
+// Each status gets its own test budget. The direct and gateway 429 runs both retry in pi.
+test.each(["401", "429"] as const)(
+  "V1c (Task-1610): self-hosted gateway %s echoes classify as sent direct, scrubbed and unmarked",
+  checkFailureParity,
+);

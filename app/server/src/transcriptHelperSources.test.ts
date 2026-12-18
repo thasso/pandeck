@@ -7,7 +7,10 @@ import { generatePullRequestJson } from "./prAgent.ts";
 import { generateWorktreeSuffix } from "./worktrees/worktreeNaming.ts";
 import { getSettings } from "./settings.ts";
 
-vi.mock("./harnesses/oneShot.ts", () => ({ runOneShot: vi.fn() }));
+vi.mock("./harnesses/oneShot.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./harnesses/oneShot.ts")>()),
+  runOneShot: vi.fn(),
+}));
 afterEach(() => vi.restoreAllMocks());
 
 test.each(["commit", "pr", "worktree"] as const)(

@@ -7,7 +7,7 @@
  * a locked-down resource loader (no extensions/skills/prompt-templates/context
  * files, custom system prompt), runs a single prompt against an in-memory
  * session, optionally exposing an explicit app-tool allowlist through the
- * direct AgentTool adapter, accumulates the streamed assistant text, races a
+ * direct AgentTool adapter, keeps the final answer's streamed text, races a
  * timeout, and disposes the session.
  */
 import { DEFAULT_HELPER_MODEL, type ThinkingLevel } from "@assistant/shared";
@@ -150,6 +150,10 @@ export interface PiOneShotOptions {
 }
 
 export interface PiOneShotResult {
+  /**
+   * The answer: the last assistant message's text after its last tool call.
+   * Commentary before a tool call is never part of it.
+   */
   text: string;
   /** Normalized session usage, read from the session stats after the prompt completes. */
   usage: AgentUsage;
@@ -265,11 +269,18 @@ async function runPiSession(
   });
   if (port) session.agent.transport = "sse";
 
+  // The answer is the last assistant message's text after its last tool call:
+  // commentary written before a tool call is not part of it.
   let text = "";
   const unsubscribe = session.subscribe((event) => {
+    if (event.type === "message_start") {
+      if (event.message.role === "assistant") text = "";
+      return;
+    }
     if (event.type !== "message_update") return;
     const ev = event.assistantMessageEvent;
-    if (ev.type === "text_delta") text += ev.delta;
+    if (ev.type === "toolcall_start") text = "";
+    else if (ev.type === "text_delta") text += ev.delta;
   });
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -317,13 +328,18 @@ async function runPiSession(
   }
 }
 
+/** The message's text after its last tool call, as the streamed answer is. */
 function assistantMessageText(
   message: { content?: unknown } | undefined,
 ): string {
   const content = message?.content;
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
+  const lastToolCall = content.findLastIndex(
+    (part) => part?.type === "toolCall",
+  );
   return content
+    .slice(lastToolCall + 1)
     .map((part) =>
       typeof part?.text === "string"
         ? part.text
