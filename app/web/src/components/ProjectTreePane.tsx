@@ -836,14 +836,15 @@ function ProjectWorktreeRow({
     () => (prepare ? () => prepare(worktreeId) : undefined),
     [prepare, worktreeId],
   );
-  // The state the row's marks show asks for one act: a delivered branch is
-  // retired, an abandoned pull request's worktree removed.
+  // The state the row's marks show asks for removal: a delivered branch, or an
+  // abandoned pull request's worktree.
   const { worktree, status } = props;
   const prStatus = worktree.pullRequest?.status;
   const delivered =
     !worktree.isMain &&
     (prStatus === "merged" || Boolean(status?.merged && status.ahead > 0));
   const abandoned = !worktree.isMain && !delivered && prStatus === "closed";
+  const removable = delivered || abandoned;
   const menuActions = useMemo<ListRowAction[]>(
     () =>
       hostActions
@@ -856,15 +857,13 @@ function ProjectWorktreeRow({
             ...(action.disabled && action.disabledReason
               ? { accessibleLabel: action.disabledReason }
               : {}),
-            ...(action.key === "remove" || action.key === "retire"
+            ...(action.key === "remove"
               ? { variant: "destructive" as const }
               : {}),
-            highlighted:
-              (delivered && action.key === "retire") ||
-              (abandoned && action.key === "remove"),
+            highlighted: removable && action.key === "remove",
           }))
         : fallback,
-    [hostActions, fallback, delivered, abandoned],
+    [hostActions, fallback, removable],
   );
   return (
     <WorktreeRow

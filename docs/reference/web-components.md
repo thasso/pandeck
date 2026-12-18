@@ -1836,10 +1836,11 @@ settings, backlog/tasks, project pages, rich tool cards, and reusable widgets.
   not override one, and a transport failure escalates nothing because nothing
   was verified. Every piece of that state is bound to a WORKTREE ID and the
   inspector is keyed by the one it inspects — a refusal is consent-bearing, so
-  under another branch it would enable a forced retirement there. Refusals and
+  under another branch it would enable a forced removal there. Refusals and
   failures are INLINE on the dialog that asked (`docs/messaging.md`); the
   success toast is the sanctioned one, since the checkout it names is gone with
-  its surfaces. The consent text's session COUNT is stated only from a
+  its surfaces, and so is a failure answering after the row (and the dialog)
+  already left the list. The consent text's session COUNT is stated only from a
   `sessionListFresh` list — the ACT is never gated on it (the server recounts
   under the removal hold, and that recount is what protects a running or waiting
   session), but a number taken from previous-episode rows would promise "settles

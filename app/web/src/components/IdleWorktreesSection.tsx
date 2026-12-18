@@ -136,7 +136,7 @@ interface BulkState {
  *   what retiring it would lose (`lib/idleWorktrees.ts`).
  * @useWhen Under the pull-request groups of `PullRequestBrowser`.
  * @intent Nothing is removed without the user. A row opens its worktree, whose
- *   own Retire carries the consent ladder; the one bulk act takes only the
+ *   own Remove carries the consent ladder; the one bulk act takes only the
  *   worktrees with nothing unmerged, never forces, and leaves a refusal in its
  *   dialog. Hidden while the source has answered with nothing.
  */
@@ -218,13 +218,13 @@ export function IdleWorktreesSection({
         setBulk({
           targets,
           busy: false,
-          error: `${retired} retired; ${refused.length} refused — ${refused.join("; ")}`,
+          error: `${retired} removed; ${refused.length} refused — ${refused.join("; ")}`,
         });
         return;
       }
       setBulk(null);
       // The rows leave the surface with their checkouts, so the outcome is named.
-      showToast(`Retired ${retired} worktree${retired === 1 ? "" : "s"}.`, {
+      showToast(`Removed ${retired} worktree${retired === 1 ? "" : "s"}.`, {
         tone: "success",
       });
     },
@@ -309,7 +309,7 @@ export function IdleWorktreesSection({
               busy={bulk?.busy ?? false}
               onClick={() => setBulk({ targets: retirable, busy: false })}
             >
-              Retire {retirable.length} with nothing unmerged…
+              Remove {retirable.length} with nothing unmerged…
             </Button>
           </div>
         ) : null}
@@ -333,7 +333,7 @@ function BulkRetireDialog({
   const named = bulk.targets.slice(0, NAMED_IN_DIALOG);
   return (
     <ConfirmDialog
-      title={`Retire ${count} worktree${count === 1 ? "" : "s"} with nothing unmerged?`}
+      title={`Remove ${count} worktree${count === 1 ? "" : "s"} with nothing unmerged?`}
       body={
         <>
           <p>
@@ -355,7 +355,7 @@ function BulkRetireDialog({
           </ul>
         </>
       }
-      confirmLabel={`Retire ${count}`}
+      confirmLabel={`Remove ${count}`}
       danger
       busy={bulk.busy}
       error={bulk.error ?? null}

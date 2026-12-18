@@ -323,7 +323,7 @@ export async function handleWorktreeApi(
         ? 404
         : /conflict|could not fast-forward/i.test(message)
           ? 409
-          : /invalid|not changed|too large|too long|too many|cannot be empty|not configured|hosting provider|has no branch|has no configured upstream|uncommitted changes|main checkout|cannot be retired|worktree is on|detached head/i.test(
+          : /invalid|not changed|too large|too long|too many|cannot be empty|not configured|hosting provider|has no branch|has no configured upstream|uncommitted changes|main checkout|cannot be removed|worktree is on|detached head/i.test(
                 message,
               )
             ? 400

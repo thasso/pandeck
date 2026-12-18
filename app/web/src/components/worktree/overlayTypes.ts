@@ -5,6 +5,7 @@
 import type {
   AppSettings,
   ProjectRecord,
+  SessionListItem,
   WorktreeGitStatus,
   WorktreeMergePhase,
   WorktreeRecord,
@@ -26,4 +27,7 @@ export interface UIStateWorktreeSlice {
     }
   >;
   settings: AppSettings;
+  /** For the removal dialog's count of the sessions it settles. */
+  sessions: SessionListItem[];
+  sessionListFresh: boolean;
 }

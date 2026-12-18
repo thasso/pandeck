@@ -80,21 +80,20 @@ backlog/task interaction and drag/reorder behavior.
   and a failure RECOVERS by refetching rather than by restoring a snapshot. Each
   one (`saveTask`, `assignTaskProjects`, `archiveTask`, `deleteTask`,
   `reorderTasks`, `saveProject`, `updateSettings`, `renameSession`,
-  `deleteSession`, `archiveSession`, `removeWorktree`) mints an id, parks its
-  domain re-read in `pendingMutationsRef`, and is resolved ONLY by that id's
-  `error` (re-read) or `mutationSettled` (drop it). Worktree removal filters the
-  row immediately while the filesystem operation runs; a failure re-lists
-  worktrees. Writing a pre-change copy back would erase whatever landed in
-  between — an agent broadcast, another tab, a second local edit — and Projects
-  and Settings have no periodic broadcast that would repair that; the
-  authoritative answer is one round trip away and is correct whatever happened.
-  Correlation has to be explicit because these domains also receive unsolicited
-  authoritative broadcasts, which the earlier FIFO queue consumed a pending
-  entry against — leaving a genuine failure with nothing tracking it. A mutation
-  the server never answers is dropped after `MUTATION_SETTLE_TIMEOUT_MS`: that
-  forfeits only the recovery refetch (the next authoritative broadcast still
-  corrects the state), while waiting forever would block the shell cache, which
-  deliberately never persists optimistic data.
+  `deleteSession`, `archiveSession`) mints an id, parks its domain re-read in
+  `pendingMutationsRef`, and is resolved ONLY by that id's `error` (re-read) or
+  `mutationSettled` (drop it). Writing a pre-change copy back would erase
+  whatever landed in between — an agent broadcast, another tab, a second local
+  edit — and Projects and Settings have no periodic broadcast that would repair
+  that; the authoritative answer is one round trip away and is correct whatever
+  happened. Correlation has to be explicit because these domains also receive
+  unsolicited authoritative broadcasts, which the earlier FIFO queue consumed a
+  pending entry against — leaving a genuine failure with nothing tracking it. A
+  mutation the server never answers is dropped after
+  `MUTATION_SETTLE_TIMEOUT_MS`: that forfeits only the recovery refetch (the
+  next authoritative broadcast still corrects the state), while waiting forever
+  would block the shell cache, which deliberately never persists optimistic
+  data.
 - `useAssistant.ts` owns WebSocket lifecycle, server-message reduction,
   optimistic runtime state, and action dispatchers. `pullRequestCards` is a
   client overlay (like `approvals`) rather than part of the durable timeline:

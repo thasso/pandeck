@@ -14,7 +14,7 @@ export type ListRowAction = {
   disabled?: boolean;
   /** Only destructive actions may depart from the shared neutral style. */
   variant?: "destructive";
-  /** What the row's state asks for (a merged branch's Retire): marked out. */
+  /** What the row's state asks for (a merged branch's Remove): marked out. */
   highlighted?: boolean;
 };
 

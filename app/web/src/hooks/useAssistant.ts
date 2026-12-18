@@ -8481,11 +8481,6 @@ export interface AssistantActions {
     taskId?: string;
     sessionId?: string;
   }) => void;
-  removeWorktree: (input: {
-    worktreeId: string;
-    deleteBranch?: boolean;
-    force?: boolean;
-  }) => void;
   /**
    * Start a code-delivery Workflow Run for a Task. Progress and the outcome
    * arrive in `state.workflowRunStarts[requestId]`.
@@ -11642,20 +11637,6 @@ export function useAssistant({
       },
       clearWorkflowRunStart: (requestId) =>
         dispatch({ kind: "clearWorkflowRunStart", requestId }),
-      removeWorktree: ({ worktreeId, deleteBranch, force }) => {
-        const requestId = trackMutation(
-          { topic: "worktrees", objectIds: [worktreeId] },
-          refetchWorktrees,
-        );
-        dispatch({ kind: "optimisticWorktreeRemove", worktreeId });
-        send({
-          type: "removeWorktree",
-          worktreeId,
-          ...(deleteBranch !== undefined ? { deleteBranch } : {}),
-          ...(force !== undefined ? { force } : {}),
-          requestId,
-        });
-      },
     };
   }, [
     isolated,

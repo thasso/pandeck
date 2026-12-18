@@ -214,7 +214,7 @@ it("retires unforced first, then escalates from the refusal it produced", async 
   // nothing about it — the fetch has not run, so there is nothing to consent to.
   await click(button(/Retire…/));
   expect(forceCheckbox()).toBeUndefined();
-  await click(button(/Retire worktree/));
+  await click(button(/Remove worktree/));
   expect(retires).toEqual([
     { id: "wt-1", input: { deleteBranch: true, force: false } },
   ]);
@@ -223,11 +223,11 @@ it("retires unforced first, then escalates from the refusal it produced", async 
   // toast over a surface the user can still act on (`docs/messaging.md`).
   expect(toasts).toEqual([]);
   expect(document.body.textContent).toContain("could not be refreshed");
-  expect(button(/Retire worktree/).disabled).toBe(true);
+  expect(button(/Remove worktree/).disabled).toBe(true);
   const consent = forceCheckbox();
   if (!consent) throw new Error("no consent checkbox after a delivery refusal");
   await click(consent);
-  await click(button(/Retire worktree/));
+  await click(button(/Remove worktree/));
   expect(retires[1]).toEqual({
     id: "wt-1",
     input: { deleteBranch: true, force: true },
@@ -237,17 +237,17 @@ it("retires unforced first, then escalates from the refusal it produced", async 
 it("never offers force as an answer to a session gate", async () => {
   response = refusal(
     "sessions",
-    "Retiring this worktree settles the sessions working in it, but a session is still running.",
+    "Removing this worktree settles the sessions working in it, but a session is still running.",
   );
   await mount();
 
   await click(button(/Retire…/));
-  await click(button(/Retire worktree/));
+  await click(button(/Remove worktree/));
   expect(retires).toHaveLength(1);
   // Stated, but never escalatable: force overrides no running session.
   expect(document.body.textContent).toContain("a session is still running");
   expect(forceCheckbox()).toBeUndefined();
-  expect(button(/Retire worktree/).disabled).toBe(false);
+  expect(button(/Remove worktree/).disabled).toBe(false);
 });
 
 it("never offers force for a checkout another user owns", async () => {
@@ -258,7 +258,7 @@ it("never offers force for a checkout another user owns", async () => {
   await mount();
 
   await click(button(/Retire…/));
-  await click(button(/Retire worktree/));
+  await click(button(/Remove worktree/));
   expect(retires).toHaveLength(1);
   // The refusal is shown with its fix, but consent buys nothing: no answer this
   // app can give makes another user's files deletable.
@@ -270,7 +270,7 @@ it("never carries one worktree's consent to another", async () => {
   response = refusal("delivery", "feat/orphan is not contained in gone-base.");
   await mount();
   await click(button(/Retire…/));
-  await click(button(/Retire worktree/));
+  await click(button(/Remove worktree/));
   expect(forceCheckbox()).toBeDefined();
 
   // Navigate to another worktree. Its dialog is fresh: no quoted refusal, no
@@ -281,7 +281,7 @@ it("never carries one worktree's consent to another", async () => {
   await click(button(/Retire…/));
   expect(document.body.textContent).not.toContain("not contained in gone-base");
   expect(forceCheckbox()).toBeUndefined();
-  await click(button(/Retire worktree/));
+  await click(button(/Remove worktree/));
   expect(retires.at(-1)).toEqual({
     id: "wt-2",
     input: { deleteBranch: true, force: false },
@@ -294,7 +294,7 @@ it("shows a transport failure inline and lets it buy no force", async () => {
     .mockRejectedValueOnce(new Error("the server is unreachable"));
   await mount();
   await click(button(/Retire…/));
-  await click(button(/Retire worktree/));
+  await click(button(/Remove worktree/));
   expect(failing).toHaveBeenCalled();
   expect(toasts).toEqual([]);
   expect(document.body.textContent).toContain("the server is unreachable");
@@ -307,7 +307,7 @@ it("reports what the retirement actually did, never the check it skipped", async
   response = retired();
   await mount();
   await click(button(/Retire…/));
-  await click(button(/Retire worktree/));
+  await click(button(/Remove worktree/));
   // The one sanctioned toast: the checkout and its surfaces are gone, so the
   // outcome has no object left to sit on — and it names what it happened to.
   expect(toasts.at(-1)).toContain("after verifying delivery into gone-base");
@@ -316,10 +316,10 @@ it("reports what the retirement actually did, never the check it skipped", async
   // skip the check, so the outcome says exactly that.
   response = refusal("delivery", "feat/orphan is not contained in gone-base.");
   await click(button(/Retire…/));
-  await click(button(/Retire worktree/));
+  await click(button(/Remove worktree/));
   response = retired({ deliveryVerified: false });
-  await click(checkbox(/retire anyway/));
-  await click(button(/Retire worktree/));
+  await click(checkbox(/remove anyway/));
+  await click(button(/Remove worktree/));
   expect(retires.at(-1)?.input.force).toBe(true);
   expect(toasts.at(-1)).toContain("WITHOUT verifying delivery into gone-base");
 
@@ -328,7 +328,7 @@ it("reports what the retirement actually did, never the check it skipped", async
   // no evidence the branch was undelivered either.
   response = retired({ deliveryVerified: false });
   await click(button(/Retire…/));
-  await click(button(/Retire worktree/));
+  await click(button(/Remove worktree/));
   expect(retires.at(-1)?.input.force).toBe(false);
   expect(toasts.at(-1)).toContain("without a confirmed delivery check against");
 
@@ -336,7 +336,7 @@ it("reports what the retirement actually did, never the check it skipped", async
   response = retired({ branchDeleted: false, deliveryVerified: false });
   await click(button(/Retire…/));
   await click(checkbox(/Also delete the branch/));
-  await click(button(/Retire worktree/));
+  await click(button(/Remove worktree/));
   expect(toasts.at(-1)).toBe(
     "Removed the feat/orphan checkout and kept the local branch, settled 1 session.",
   );

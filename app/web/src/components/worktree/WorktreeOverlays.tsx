@@ -4,12 +4,13 @@
  * dialog is open.
  */
 import { useCallback, useEffect, useMemo, useRef } from "react";
+import type { WorktreeGitStatus, WorktreeRecord } from "@assistant/shared";
 import type { ProjectRecord, UIStateWorktreeSlice } from "./overlayTypes.ts";
 import {
   CreateWorktreeDialog,
   MergeWorktreeDialog,
-  RemoveWorktreeDialog,
 } from "./WorktreeDialogs.tsx";
+import { useWorktreeRetire } from "./useWorktreeRetire.tsx";
 import type { AssistantActions } from "../../hooks/useAssistant.ts";
 
 export interface WorktreeOverlayState {
@@ -113,23 +114,47 @@ export function WorktreeOverlays({
     const worktree = state.worktrees?.find(
       (item) => item.id === overlay.removeWorktreeId,
     );
-    if (!worktree) return null;
+    if (!worktree || worktree.isMain) return null;
     return (
-      <RemoveWorktreeDialog
+      <RemoveWorktreeOverlay
+        key={worktree.id}
         worktree={worktree}
         status={state.worktreeStatuses[worktree.id]}
-        onRemove={({ deleteBranch, force }) => {
-          actions.removeWorktree({
-            worktreeId: worktree.id,
-            deleteBranch,
-            force,
-          });
-          close();
-        }}
-        onClose={close}
+        state={state}
+        onDismiss={close}
       />
     );
   }
 
   return null;
+}
+
+/**
+ * The removal for a surface that holds only a worktree id (a sidebar row
+ * whose full action list is not built yet, the session inspector's worktree
+ * tree): the same verified flow and consent ladder as the worktree page's
+ * Remove, opened as soon as it mounts.
+ */
+function RemoveWorktreeOverlay({
+  worktree,
+  status,
+  state,
+  onDismiss,
+}: {
+  worktree: WorktreeRecord;
+  status: WorktreeGitStatus | undefined;
+  state: Pick<UIStateWorktreeSlice, "sessions" | "sessionListFresh">;
+  onDismiss: () => void;
+}) {
+  const removal = useWorktreeRetire({
+    worktree,
+    ...(status !== undefined ? { status } : {}),
+    sessions: state.sessions,
+    sessionsFresh: state.sessionListFresh,
+    merged: worktree.pullRequest?.status === "merged",
+    onDismiss,
+  });
+  const { open } = removal;
+  useEffect(() => open(), [open]);
+  return removal.dialog;
 }

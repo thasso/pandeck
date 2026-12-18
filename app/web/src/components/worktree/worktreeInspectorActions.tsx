@@ -1,5 +1,4 @@
 import {
-  ArchiveX,
   GitMerge,
   MessageSquarePlus,
   SendHorizontal,
@@ -10,7 +9,7 @@ import type { InspectorAction } from "../shell/Inspector.tsx";
 
 /**
  * Inspector actions for a worktree. The main checkout (`isMain`) is read +
- * session only: Merge back, Remove and Retire stay listed there, disabled with
+ * session only: Merge back and Remove stay listed there, disabled with
  * the reason, so every worktree offers the same actions in the same places.
  *
  * Ordering is the panel's, not each caller's: what you do to the WORK
@@ -23,10 +22,10 @@ export function worktreeInspectorActions(
   handlers: {
     onStartSession: (id: string) => void;
     onMerge: (id: string) => void;
-    onRemove: (id: string) => void;
-    onRetire: () => void;
-    /** A retirement is running; only its own action busies (R5). */
-    retireBusy?: boolean;
+    /** Opens the removal dialog (`useWorktreeRetire`). */
+    onRemove: () => void;
+    /** A removal is running; only its own action busies (R5). */
+    removeBusy?: boolean;
     onSubmitReview?: () => void;
     pendingReviewCount?: number;
     /** The delivery actions from `useWorktreeDelivery`, already state-filtered. */
@@ -54,23 +53,14 @@ export function worktreeInspectorActions(
         onRun: () => handlers.onMerge(worktree.id),
       },
       {
+        // The one removal: it refreshes the merge target, VERIFIES this branch
+        // is delivered into it, settles the sessions working here and only
+        // then deletes the checkout and the branch.
         key: "remove",
         icon: <Trash2 size={14} />,
         label: "Remove worktree…",
-        onRun: () => handlers.onRemove(worktree.id),
-      },
-      {
-        // Retire is the END of a branch's life, and a different act from
-        // Remove: it refreshes the merge target, VERIFIES this branch is
-        // delivered into it, settles the sessions working here and only then
-        // deletes the checkout and the branch. Remove does none of that
-        // verification — it never fetches — so the two are not one action
-        // with a flag, and neither replaces the other.
-        key: "retire",
-        icon: <ArchiveX size={14} />,
-        label: "Retire worktree…",
-        busy: handlers.retireBusy ?? false,
-        onRun: () => handlers.onRetire(),
+        busy: handlers.removeBusy ?? false,
+        onRun: () => handlers.onRemove(),
       },
     ].map((action) =>
       worktree.isMain

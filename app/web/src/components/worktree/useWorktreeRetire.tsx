@@ -1,11 +1,11 @@
 /**
- * Retiring a worktree: the END of a branch's life, and its consent ladder.
+ * Removing a worktree: the END of a branch's life, and its consent ladder.
  *
- * Retire is not Remove with a flag. It refreshes the merge target, VERIFIES the
- * branch is contained in it, settles the sessions working there, and only then
- * deletes the checkout and the branch. Remove never fetches, so it can never
- * perform that check — which is why both exist and why neither replaces the
- * other.
+ * It is the worktree's only removal. It refreshes the merge target, VERIFIES
+ * the branch is contained in it, settles the sessions working there, and only
+ * then deletes the checkout and the branch. The server still calls the flow
+ * "retire" (`retireWorktree`, `POST /api/worktrees/:id/retire`); the user only
+ * ever sees Remove.
  *
  * The ladder is the reason this is a hook rather than a button. A refusal is
  * the server's answer to a verification it actually ran, and ONLY a refusal
@@ -24,7 +24,13 @@
  * go with it: it moved here, to the worktree's own inspector, with the same
  * dialog, the same escalation rule and the same words.
  */
-import { useCallback, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import type {
   SessionListItem,
   WorktreeGitStatus,
@@ -66,12 +72,19 @@ const NO_RETIRE: RetireState = {
   escalatable: false,
 };
 
+/** A removal's error whose dialog is gone: the one place left is a toast. */
+function announceLost(branch: string | undefined, error: string): void {
+  showToast(`Removing ${branch ?? "the worktree"}: ${error}`, {
+    tone: "error",
+  });
+}
+
 /**
- * How many sessions Retire will settle — or `undefined` when this browser
+ * How many sessions the removal will settle — or `undefined` when this browser
  * cannot say.
  *
  * Only LIVE ones count: an archived or settled session is already done with
- * the checkout and Retire will not move it. The ACT is never gated on this —
+ * the checkout and the removal will not move it. The ACT is never gated on this —
  * the server recounts under the removal hold and that recount is what protects
  * a running or waiting session — but the NUMBER is consent text, and a count
  * taken from a list that is not authoritative for this socket episode can
@@ -98,6 +111,7 @@ export function useWorktreeRetire({
   sessionsFresh,
   merged,
   onRetired,
+  onDismiss,
 }: {
   worktree: WorktreeRecord | undefined;
   status?: WorktreeGitStatus | undefined;
@@ -108,6 +122,8 @@ export function useWorktreeRetire({
   merged: boolean;
   /** Something changed on the server — refetch what shows it. */
   onRetired?: (() => void) | undefined;
+  /** The dialog closed, cancelled or after a removal that succeeded. */
+  onDismiss?: (() => void) | undefined;
 }): WorktreeRetire {
   const [state, setState] = useState<RetireState>(NO_RETIRE);
   const id = worktree?.id;
@@ -115,6 +131,43 @@ export function useWorktreeRetire({
   // worktree is not this worktree's state, so navigating A → B shows B a fresh
   // dialog rather than A's consent-bearing refusal.
   const mine = id !== undefined && state.id === id ? state : NO_RETIRE;
+  const branch = worktree?.branch;
+
+  // Every surface that hosts this hook unmounts when the worktree leaves the
+  // list, and a removal can fail AFTER its row is gone: a checkout removed but
+  // whose branch cleanup failed, or whose folder kept files another user owns,
+  // tombstones the row and then reports the error. The HTTP answer and the
+  // list broadcast race, in either order or in one React batch:
+  // - an answer after the unmount has no inline place left, so it is toasted;
+  // - an answer that lands inline is UNREAD until the user dismisses the dialog
+  //   or tries again, and an unmount that finds it unread toasts it.
+  // `unread` is written when the answer arrives and cleared on dismissal, never
+  // derived from a commit: an unmount batched with the answer, or with the
+  // Cancel that closes the parent, must see exactly what happened.
+  const mounted = useRef(true);
+  const unread = useRef<{ branch: string | undefined; error: string }>(
+    undefined,
+  );
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      const left = unread.current;
+      unread.current = undefined;
+      if (left) announceLost(left.branch, left.error);
+    };
+  }, []);
+  const failed = useCallback(
+    (next: RetireState & { error: string }, about: string | undefined) => {
+      if (!mounted.current) {
+        announceLost(about, next.error);
+        return;
+      }
+      unread.current = { branch: about, error: next.error };
+      setState(next);
+    },
+    [],
+  );
 
   const open = useCallback(() => {
     if (!id) return;
@@ -129,14 +182,17 @@ export function useWorktreeRetire({
     if (!id) return;
     // Closing keeps the ladder — the refusal is what a reopened dialog
     // escalates from — but retires the transport error it was shown with.
+    unread.current = undefined;
     setState((current) =>
       current.id === id ? { ...current, open: false } : current,
     );
-  }, [id]);
+    onDismiss?.();
+  }, [id, onDismiss]);
 
   const runRetire = useCallback(
     async (options: { deleteBranch: boolean; force: boolean }) => {
       if (!id) return;
+      unread.current = undefined;
       setState({ id, open: true, busy: true, escalatable: false });
       try {
         const result = await retireWorktree(id, options);
@@ -145,17 +201,24 @@ export function useWorktreeRetire({
           // object is on screen and this control is the retry
           // (`docs/messaging.md`). Only an answerable one enables force — an
           // unanswerable one must not leave a consent that cannot apply.
-          setState({
-            id,
-            open: true,
-            busy: false,
-            error: result.refusal,
-            escalatable: retireRefusalEscalatable(result.refusalKind),
-          });
+          failed(
+            {
+              id,
+              open: true,
+              busy: false,
+              error: result.refusal,
+              escalatable: retireRefusalEscalatable(result.refusalKind),
+            },
+            branch,
+          );
           return;
         }
         setState(NO_RETIRE);
-        // The ONE toast here, and the sanctioned reason for it: this worktree's
+        // Only a host still mounted is the surface this dialog belongs to: a
+        // success arriving after the row's removal unmounted it must not
+        // dismiss whatever the parent shows NOW (a New worktree dialog, say).
+        if (mounted.current) onDismiss?.();
+        // The success toast, and the sanctioned reason for it: this worktree's
         // own surfaces are going away with the checkout, so the outcome has no
         // object left to sit on and the message NAMES what it happened to. The
         // sentence itself is the shared seam's, because the Pull Requests
@@ -166,19 +229,23 @@ export function useWorktreeRetire({
         });
       } catch (err) {
         // A transport failure is not a refusal: nothing was verified, so it
-        // enables no consent. It is shown where the retry is.
-        setState({
-          id,
-          open: true,
-          busy: false,
-          error: err instanceof Error ? err.message : String(err),
-          escalatable: false,
-        });
+        // enables no consent. It is shown where the retry is, when there is
+        // still one.
+        failed(
+          {
+            id,
+            open: true,
+            busy: false,
+            error: err instanceof Error ? err.message : String(err),
+            escalatable: false,
+          },
+          branch,
+        );
       } finally {
         onRetired?.();
       }
     },
-    [id, onRetired],
+    [id, branch, onRetired, onDismiss, failed],
   );
 
   return {
@@ -189,13 +256,11 @@ export function useWorktreeRetire({
         <RemoveWorktreeDialog
           worktree={worktree}
           {...(status !== undefined ? { status } : {})}
-          retire={{
-            sessionCount: liveSessionCount(worktree, sessions, sessionsFresh),
-            merged,
-            // Only an escalatable refusal reaches the consent block; a
-            // transport failure is rendered as an error and buys no force.
-            ...(mine.escalatable && mine.error ? { refusal: mine.error } : {}),
-          }}
+          sessionCount={liveSessionCount(worktree, sessions, sessionsFresh)}
+          merged={merged}
+          // Only an escalatable refusal reaches the consent block; a transport
+          // failure is rendered as an error and buys no force.
+          {...(mine.escalatable && mine.error ? { refusal: mine.error } : {})}
           busy={mine.busy}
           {...(mine.error !== undefined ? { error: mine.error } : {})}
           onRemove={(options) => void runRetire(options)}

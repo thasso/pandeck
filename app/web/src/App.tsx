@@ -7074,7 +7074,6 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
         sessionsFresh={state.sessionListFresh}
         onStartSession={startSessionInWorktree}
         onMerge={requestMergeWorktree}
-        onRemove={requestRemoveWorktree}
       >
         <Sidebar
           sessions={state.sessions}
@@ -7832,7 +7831,6 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
               worktreeActions={{
                 sessions: state.sessions,
                 sessionsFresh: state.sessionListFresh,
-                onRemoveWorktree: requestRemoveWorktree,
                 onMergeWorktree: requestMergeWorktree,
                 onStartSessionInWorktree: startSessionInWorktree,
               }}
@@ -8283,7 +8281,6 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                             view={route.view ?? "changes"}
                             sessions={state.sessions}
                             sessionsFresh={state.sessionListFresh}
-                            onRemoveWorktree={requestRemoveWorktree}
                             onMergeWorktree={requestMergeWorktree}
                             onStartSessionInWorktree={startSessionInWorktree}
                             filePath={route.path}

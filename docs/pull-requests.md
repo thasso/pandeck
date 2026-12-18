@@ -1550,7 +1550,7 @@ a branch another surface just merged and deleted.
 
 - **Clean up worktree** (`merged`, worktree sessions, settleable sessions) — the
   local counterpart of a remote merge, never automatic, with its consequence
-  stated on the button. It and the Worktrees-inbox **Retire** action share
+  stated on the button. It and the worktree's **Remove** action share
   `worktreeRemoval.ts`'s `retireWorktree` sequence: fetch the exact remote base
   target (or use the local ref for a local-only repository) →
   `branchContainedInBase` against that immutable commit → removal hold →
@@ -1561,17 +1561,18 @@ a branch another surface just merged and deleted.
   branch-deletion and session-count facts so the `/pr` card and inbox write
   surface-appropriate outcome text without owning a second lifecycle
   implementation. `/pr` cleanup never passes `force`, so a branch the refreshed
-  base does not contain stops that surface with an explanation; inbox Retire
-  accepts it only after explicit lost-work consent. Containment is asked only of
-  a retirement that DELETES the branch: keeping it keeps every commit on its
-  ref, so a checkout-only retirement has nothing to verify, nothing to consent
-  to and no reason to refuse — the refreshed target is still carried into
-  removal for the guards that do apply. A base that cannot be refreshed at all
-  (deleted, renamed upstream, never local) is DATA in the same way: it proves
-  nothing either way, so it refuses only the unconsented branch deletion, naming
-  the missing base and the two answers that work; keeping the branch or forcing
-  proceeds with no containment target at all, since a thrown rebase error there
-  left such a worktree unretirable by every answer the dialog can give.
+  base does not contain stops that surface with an explanation; the worktree's
+  Remove accepts it only after explicit lost-work consent. Containment is asked
+  only of a retirement that DELETES the branch: keeping it keeps every commit on
+  its ref, so a checkout-only retirement has nothing to verify, nothing to
+  consent to and no reason to refuse — the refreshed target is still carried
+  into removal for the guards that do apply. A base that cannot be refreshed at
+  all (deleted, renamed upstream, never local) is DATA in the same way: it
+  proves nothing either way, so it refuses only the unconsented branch deletion,
+  naming the missing base and the two answers that work; keeping the branch or
+  forcing proceeds with no containment target at all, since a thrown rebase
+  error there left such a worktree unretirable by every answer the dialog can
+  give.
 
   Every refusal carries `refusalKind`, because a refusal about UNCERTAIN
   DELIVERY is the only thing a surface may escalate to `force` from. Retirement
@@ -1638,35 +1639,29 @@ a branch another surface just merged and deleted.
   to 80 characters. No blocker identity is omitted. For unhandled background
   updates it names Recover or Dismiss in that session's prompt queue, or
   `session_control` `dismiss_background_updates` from the direct coordinator
-  that spawned and still owns it. Removal, Retire and managed-merge cleanup keep
-  this guidance and state that nothing was removed.
+  that spawned and still owns it. Remove, `worktree_remove` and managed-merge
+  cleanup keep this guidance and state that nothing was removed.
 
-  The worktree inspector's own Remove is the removal-only variant of the same
-  act (it deliberately does not pull or verify main), so it answers the session
-  safety part identically (`worktreeRemoval.ts`, called by
-  `connection.onRemoveWorktree`): the live sessions on the worktree must pass
-  `settleBlockedReason` before any git side effect, the worktree hold is taken
-  for the removal, the predicate is asked again under it, and the sessions are
-  settled afterwards through the shared `settleSessionsForRemovedWorktree`
-  (`sessionActivity.ts`). Live sessions leave the inbox; every linked session —
-  the finished ones included — is refreshed so a session viewing the dead
-  checkout raises its Task-321 banner immediately. `force` there overrides
-  losing GIT work (a dirty tree, unmerged commits it is about to delete) and
-  never the session gates: it is not a licence to delete a directory an agent is
-  running in. The Remove dialog states that consequence where the button is, and
-  it asks for force on exactly what the configured removal would lose — no more
-  and no less: uncommitted changes always, unmerged commits only when the branch
-  goes too, and containment THIS SURFACE cannot verify. A base branch that
-  resolves to no local commit (deleted, renamed, never pulled) reports
-  `baseUnresolved`, because counting `ahead` against a missing ref yields 0 and
-  used to be read as delivered — hiding the decision on the very surface whose
-  removal was about to be refused for it. It is a LOCAL fact and says nothing
-  about the remote, which is exactly why it settles the question only for
-  inspector Remove: that flow never fetches, so the missing ref is its final
-  answer and its guard will refuse without consent. Retire is the opposite — see
-  its escalation rule above; consent there answers its refusal, never this
-  field. Force covers every risk at once, so the dialog states all of them
-  rather than letting a dirty tree speak for an unverifiable branch.
+  The worktree's own **Remove** is this same sequence (`retireWorktree`,
+  `POST /api/worktrees/:id/retire`); the browser has no second, unverified
+  removal. Its session safety is the shared one: the live sessions on the
+  worktree must pass `settleBlockedReason` before any git side effect, the
+  worktree hold is taken for the removal, the predicate is asked again under it,
+  and the sessions are settled afterwards through the shared
+  `settleSessionsForRemovedWorktree` (`sessionActivity.ts`). Live sessions leave
+  the inbox; every linked session — the finished ones included — is refreshed so
+  a session viewing the dead checkout raises its Task-321 banner immediately.
+  `force` overrides losing GIT work (a dirty tree, a branch the refreshed base
+  does not contain) and never the session gates: it is not a licence to delete a
+  directory an agent is running in. The Remove dialog asks for force on exactly
+  what the configured removal would lose — uncommitted changes always, unmerged
+  commits only when the branch goes too and its pull request is not known merged
+  — and on an unverifiable branch only from the refusal the refreshed
+  verification produced. A local `baseUnresolved` never asks for it: absent
+  locally does not mean absent from the remote, and forcing on that guess would
+  skip a check that was about to succeed. Force covers every risk at once, so
+  the dialog states all of them rather than letting a dirty tree speak for an
+  unverifiable branch.
 
 - **Mark Task done** (`merged`, linked Task; refused before that) — a merge
   writes a `done` status SUGGESTION on the linked Task with the reason
@@ -2190,7 +2185,7 @@ merging on offer. The settled sessions and the Task suggestion are STATED, not
 opt-outs, and stated as what the server does rather than as a count this browser
 cannot promise.
 
-**The consent ladder is the retirement's**, shared with the inspector's Retire
+**The consent ladder is the removal's**, shared with the worktree's Remove
 through `lib/worktreeRetire.ts` so the two cannot word the same run differently:
 only a refusal `force` can answer is remembered and escalated (a `sessions` one
 never is), the refusal is quoted above the consent, and the outcome sentence
@@ -2279,16 +2274,21 @@ checkouts standing on the head branch is a situation to state, not an absence �
 reported as absence it would announce that nothing local is left while both are
 still there, and hide the cleanup that deals with them.
 
-Retire is the one worktree action this reshuffle moved rather than dropped:
-`components/worktree/useWorktreeRetire.tsx`, in the worktree's own inspector
-beside Remove. Its consent ladder is unchanged — only a refusal `force` can
-answer is remembered and escalated — and every piece of that state is bound to a
-WORKTREE ID. A refusal is consent-bearing, so shown under another branch it
-would enable a forced retirement there on the strength of a check that ran
-somewhere else; the panel survives navigation, which is exactly how that leak
-happens. Refusals and transport failures stay inline on the dialog that asked
-for them; the success toast is the sanctioned one, because the checkout it names
-is gone with its surfaces.
+The worktree's Remove (`components/worktree/useWorktreeRetire.tsx`) is the one
+worktree action this reshuffle moved rather than dropped; it later absorbed the
+separate unverified Remove, so a worktree has one removal. Its consent ladder is
+unchanged — only a refusal `force` can answer is remembered and escalated — and
+every piece of that state is bound to a WORKTREE ID. A refusal is
+consent-bearing, so shown under another branch it would enable a forced removal
+there on the strength of a check that ran somewhere else; the panel survives
+navigation, which is exactly how that leak happens. Refusals and transport
+failures stay inline on the dialog that asked for them; the success toast is the
+sanctioned one, because the checkout it names is gone with its surfaces. So is a
+removal failure whose row is already gone: a checkout removed but whose branch
+cleanup or folder deletion failed tombstones the row, and the list broadcast and
+the HTTP answer race. An answer after the dialog unmounted is toasted, and an
+error still on an open dialog when the broadcast unmounts it is toasted then,
+naming the branch either way, rather than lost.
 
 ### Review
 

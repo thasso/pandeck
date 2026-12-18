@@ -344,7 +344,6 @@ import {
   taskWorktreeName,
 } from "./worktrees/worktreeNaming.ts";
 import { worktreeIdForSession } from "./db/worktreeStore.ts";
-import { removeWorktreeAndSettleSessions } from "./worktreeRemoval.ts";
 import {
   acknowledgeMissingSessionWorktree,
   checkSessionCheckoutRefused,
@@ -1518,12 +1517,6 @@ export class Connection implements Viewer {
       case "cleanUpWorkflowRun":
         return this.onWorkflowDeliveryAction(msg.runId, () =>
           cleanUpWorkflowRunCheckout(Number(msg.runId), { kind: "user" }),
-        );
-      case "removeWorktree":
-        return this.onRemoveWorktree(
-          msg.worktreeId,
-          msg.deleteBranch,
-          msg.force,
         );
       case "watchWorktree": {
         // Canonicalize so aliased ids (`main:PROJ` vs `main:proj`) dedupe onto
@@ -2701,37 +2694,6 @@ export class Connection implements Viewer {
         type: "error",
         target: { type: "worktree", id: worktreeId },
         message: `Failed to merge worktree: ${errorText(err)}`,
-      });
-    }
-  }
-
-  private async onRemoveWorktree(
-    worktreeId: string,
-    deleteBranch?: boolean,
-    force?: boolean,
-  ): Promise<void> {
-    try {
-      // Gates, hold, removal and settlement in one place, so this surface and
-      // the `/pr` card's cleanup cannot answer "what happens to the sessions
-      // working in this checkout" differently. A refusal is the user's to read;
-      // git's own guards (dirty tree, unmerged commits) still throw below.
-      const refused = await removeWorktreeAndSettleSessions(worktreeId, {
-        ...(deleteBranch !== undefined ? { deleteBranch } : {}),
-        ...(force !== undefined ? { force } : {}),
-      });
-      if (refused) {
-        this.send({
-          type: "error",
-          target: { type: "worktree", id: worktreeId },
-          message: refused,
-        });
-        return;
-      }
-    } catch (err) {
-      this.send({
-        type: "error",
-        target: { type: "worktree", id: worktreeId },
-        message: `Failed to remove worktree: ${errorText(err)}`,
       });
     }
   }

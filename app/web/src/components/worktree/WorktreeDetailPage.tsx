@@ -232,10 +232,8 @@ export interface WorktreeDetailPageProps {
   documentComments?: ((path: string) => CommentDocument) | undefined;
   /** For the Overview's sessions working here. */
   sessions?: readonly SessionListItem[] | undefined;
-  /** `sessions` answered in this socket episode: Retire may count them. */
+  /** `sessions` answered in this socket episode: the removal may count them. */
   sessionsFresh?: boolean;
-  /** Opens the app's Remove dialog for this worktree. */
-  onRemoveWorktree?: ((id: string) => void) | undefined;
   /** Opens the app's Merge back dialog for this worktree. */
   onMergeWorktree?: ((id: string) => void) | undefined;
   onStartSessionInWorktree?: ((id: string) => void) | undefined;
@@ -1493,7 +1491,6 @@ export default function WorktreeDetailPage({
   documentComments,
   sessions,
   sessionsFresh = false,
-  onRemoveWorktree,
   onMergeWorktree,
   onStartSessionInWorktree,
 }: WorktreeDetailPageProps) {
@@ -1523,17 +1520,13 @@ export default function WorktreeDetailPage({
   // object panel keeps the facts and the links.
   const menuActions = useMemo(
     () =>
-      browseAsDocuments ||
-      !onStartSessionInWorktree ||
-      !onMergeWorktree ||
-      !onRemoveWorktree
+      browseAsDocuments || !onStartSessionInWorktree || !onMergeWorktree
         ? []
         : worktreeInspectorActions(worktree, {
             onStartSession: onStartSessionInWorktree,
             onMerge: onMergeWorktree,
-            onRemove: onRemoveWorktree,
-            onRetire: retire.open,
-            retireBusy: retire.busy,
+            onRemove: retire.open,
+            removeBusy: retire.busy,
             deliveryActions: delivery.actions,
           }),
     [
@@ -1541,7 +1534,6 @@ export default function WorktreeDetailPage({
       worktree,
       onStartSessionInWorktree,
       onMergeWorktree,
-      onRemoveWorktree,
       retire.open,
       retire.busy,
       delivery.actions,

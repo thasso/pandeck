@@ -18,9 +18,9 @@ import { RemoveWorktreeDialog } from "./WorktreeDialogs.tsx";
  * consent that also skipped containment.
  *
  * The other direction matters as much: consent must not pre-empt a check the
- * server can still make. Remove never fetches, so a base missing locally is
- * its final answer; Retire fetches the base and compares against that exact
- * commit, so ONLY its own refusal establishes that delivery is unverifiable.
+ * server can still make. Removal fetches the base and compares against that
+ * exact commit, so ONLY its own refusal establishes that delivery is
+ * unverifiable.
  */
 
 const WORKTREE: WorktreeRecord = {
@@ -74,7 +74,7 @@ afterEach(() => {
 
 async function open(
   status: WorktreeGitStatus,
-  retire?: { sessionCount: number; merged: boolean; refusal?: string },
+  options: { merged?: boolean; refusal?: string } = {},
 ): Promise<void> {
   await act(async () => {
     root = createRoot(host);
@@ -82,7 +82,9 @@ async function open(
       <RemoveWorktreeDialog
         worktree={WORKTREE}
         status={status}
-        {...(retire ? { retire } : {})}
+        sessionCount={0}
+        merged={options.merged ?? false}
+        {...(options.refusal !== undefined ? { refusal: options.refusal } : {})}
         onRemove={(options) => removals.push(options)}
         onClose={() => {}}
       />,
@@ -102,7 +104,7 @@ function checkbox(label: RegExp): HTMLInputElement {
 
 function confirmButton(): HTMLButtonElement {
   const button = [...document.querySelectorAll("button")].find((element) =>
-    /(Remove|Retire) worktree/.test(element.textContent ?? ""),
+    /Remove worktree/.test(element.textContent ?? ""),
   );
   if (!(button instanceof HTMLButtonElement))
     throw new Error("no confirm button");
@@ -115,22 +117,10 @@ async function click(element: HTMLElement): Promise<void> {
   });
 }
 
-it("asks for force when Remove cannot resolve the base at all", async () => {
+it("leaves an unresolved base to the removal's own refreshed verification", async () => {
   await open(git({ baseUnresolved: true }));
 
-  expect(document.body.textContent).toContain("does not exist locally");
-  expect(confirmButton().disabled).toBe(true);
-
-  await click(checkbox(/delete the branch unverified/));
-  expect(confirmButton().disabled).toBe(false);
-  await click(confirmButton());
-  expect(removals).toEqual([{ deleteBranch: true, force: true }]);
-});
-
-it("leaves an unresolved base to Retire's own refreshed verification", async () => {
-  await open(git({ baseUnresolved: true }), { sessionCount: 0, merged: false });
-
-  // Forcing on a LOCAL absence would skip the containment check Retire is about
+  // Forcing on a LOCAL absence would skip the containment check removal is about
   // to make against the exact refreshed commit: absent locally does not mean
   // absent from the remote, so this is consent to a loss nobody established.
   expect(document.body.textContent).not.toContain("cannot be");
@@ -139,27 +129,36 @@ it("leaves an unresolved base to Retire's own refreshed verification", async () 
   expect(removals).toEqual([{ deleteBranch: true, force: false }]);
 });
 
-it("escalates a retirement only from the refusal its verification produced", async () => {
+it("escalates a removal only from the refusal its verification produced", async () => {
   await open(git({ baseUnresolved: true }), {
-    sessionCount: 0,
-    merged: false,
     refusal: "gone-base could not be refreshed.",
   });
 
   expect(document.body.textContent).toContain("could not be refreshed");
   expect(confirmButton().disabled).toBe(true);
-  await click(checkbox(/retire anyway/));
+  await click(checkbox(/remove anyway/));
   await click(confirmButton());
   expect(removals).toEqual([{ deleteBranch: true, force: true }]);
 });
 
 it("states the unverifiable branch alongside a dirty tree, not instead of it", async () => {
-  await open(git({ dirty: true, baseUnresolved: true }));
+  await open(git({ dirty: true, baseUnresolved: true }), {
+    refusal: "gone-base could not be refreshed.",
+  });
 
   const shown = document.body.textContent ?? "";
   expect(shown).toContain("Uncommitted changes will be LOST");
-  expect(shown).toContain("cannot be checked here");
-  expect(shown).toContain("discard this work and delete the branch unverified");
+  expect(shown).toContain("The last removal was refused");
+  expect(shown).toContain("discard this work and remove anyway");
+});
+
+it("does not demand force for a merged pull request the local base lags behind", async () => {
+  await open(git({ ahead: 2, merged: false }), { merged: true });
+
+  expect(document.body.textContent).not.toContain("will be LOST");
+  expect(confirmButton().disabled).toBe(false);
+  await click(confirmButton());
+  expect(removals).toEqual([{ deleteBranch: true, force: false }]);
 });
 
 it("needs no force to remove only the checkout of an undelivered branch", async () => {
@@ -183,7 +182,6 @@ it("still loses a dirty working tree whether or not the branch is kept", async (
   expect(document.body.textContent).toContain(
     "Uncommitted changes will be LOST",
   );
-  expect(document.body.textContent).not.toContain("not merged into");
   await click(checkbox(/discard this work/));
   await click(confirmButton());
   expect(removals).toEqual([{ deleteBranch: false, force: true }]);

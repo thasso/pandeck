@@ -100,9 +100,9 @@ describe("IdleWorktreesSection", () => {
     );
     expect(el.querySelectorAll("[data-idle-worktree-row]")).toHaveLength(2);
     expect(el.textContent).toContain("Idle worktrees2");
-    expect(el.textContent).toContain("Retire 1 with nothing unmerged…");
+    expect(el.textContent).toContain("Remove 1 with nothing unmerged…");
     expect(render(ready([item("b", "uncommitted")])).textContent).not.toContain(
-      "Retire",
+      "with nothing unmerged",
     );
   });
 
@@ -121,11 +121,11 @@ describe("IdleWorktreesSection", () => {
       onRetired,
     );
     const open = [...el.querySelectorAll("button")].find((button) =>
-      button.textContent?.includes("Retire 2 with nothing unmerged…"),
+      button.textContent?.includes("Remove 2 with nothing unmerged…"),
     )!;
     act(() => open.click());
     const confirm = [...document.querySelectorAll("button")].find(
-      (button) => button.textContent === "Retire 2",
+      (button) => button.textContent === "Remove 2",
     )!;
     await act(async () => {
       confirm.click();
@@ -136,7 +136,7 @@ describe("IdleWorktreesSection", () => {
     ]);
     expect(onRetired).toHaveBeenCalledTimes(1);
     expect(document.body.textContent).toContain(
-      "1 retired; 1 refused — branch-c: branch has unmerged commits",
+      "1 removed; 1 refused — branch-c: branch has unmerged commits",
     );
   });
 });
@@ -163,16 +163,16 @@ describe("IdleWorktreesSection bulk dialog", () => {
     // The refusal is what moves the checkout out: the refetch answers empty.
     const onRetired = vi.fn(() => render(ready([])));
     const el = render(ready([item("a", "delivered")]), onRetired);
-    open(el, "Retire 1 with nothing unmerged…");
+    open(el, "Remove 1 with nothing unmerged…");
     await act(async () => {
-      confirm("Retire 1").click();
+      confirm("Remove 1").click();
     });
     expect(onRetired).toHaveBeenCalledTimes(1);
     expect(document.body.textContent).toContain(
-      "0 retired; 1 refused — branch-a: a session is live there",
+      "0 removed; 1 refused — branch-a: a session is live there",
     );
     // Answered: dismissed, not re-run.
-    expect(confirm("Retire 1").disabled).toBe(true);
+    expect(confirm("Remove 1").disabled).toBe(true);
   });
 
   it("runs the targets it was opened on while a poll empties the rows", async () => {
@@ -181,11 +181,11 @@ describe("IdleWorktreesSection bulk dialog", () => {
       () => new Promise((resolve) => (settle = resolve)),
     );
     const el = render(ready([item("a", "delivered")]));
-    open(el, "Retire 1 with nothing unmerged…");
-    act(() => confirm("Retire 1").click());
+    open(el, "Remove 1 with nothing unmerged…");
+    act(() => confirm("Remove 1").click());
     // A poll lands mid-run with an empty answer.
     render(ready([]));
-    expect(document.body.textContent).toContain("Retire 1 worktree");
+    expect(document.body.textContent).toContain("Remove 1 worktree");
     await act(async () => {
       settle({ worktreeId: "a", status: "retired" });
     });

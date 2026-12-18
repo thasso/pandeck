@@ -1870,10 +1870,6 @@ const REGISTRY = defineRegistry({
     { projectId: STRING, name: STRING },
     { taskId: STRING, sessionId: STRING },
   ),
-  removeWorktree: fields(
-    { worktreeId: STRING },
-    { deleteBranch: BOOLEAN, force: BOOLEAN, requestId: STRING },
-  ),
   startWorkflowRun: fields(
     { taskId: STRING, requestId: STRING, config: OBJECT },
     { baseBranch: STRING, limits: OBJECT },

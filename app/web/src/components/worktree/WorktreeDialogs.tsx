@@ -697,12 +697,19 @@ export function MergeWorktreeDialog({
 
 /* ---------------------------------- remove --------------------------------- */
 
+/**
+ * The one removal a worktree has: refresh the merge target, verify the branch
+ * is delivered into it, remove the checkout, settle the sessions working there
+ * (`app/server/src/worktreeRemoval.ts`, `retireWorktree`).
+ */
 export function RemoveWorktreeDialog({
   worktree,
   status,
   onRemove,
   onClose,
-  retire,
+  sessionCount,
+  merged,
+  refusal,
   busy = false,
   error,
 }: {
@@ -711,28 +718,25 @@ export function RemoveWorktreeDialog({
   onRemove: (options: { deleteBranch: boolean; force: boolean }) => void;
   onClose: () => void;
   /**
-   * The full retire flow, rather than inspector-only removal.
-   *
-   * `refusal` is what the LAST retirement of this worktree refused with, and
-   * only when `force` can answer it. Retirement verifies delivery by fetching
-   * the base and comparing against that exact commit — a check no local status
-   * can stand in for — so this refusal is the only thing that establishes the
-   * verification failed, and therefore the only thing consent may escalate
-   * from. A session gate is never carried here: force does not override those.
+   * How many linked sessions this will settle. OMITTED when the browser's
+   * session list is not authoritative for the current socket episode — a
+   * count off a stale list is a NUMBER IN CONSENT TEXT that the run then
+   * contradicts ("settles 0 sessions" while the server settles four), so the
+   * sentence goes generic instead of guessing.
    */
-  retire?: {
-    /**
-     * How many linked sessions this will settle. OMITTED when the browser's
-     * session list is not authoritative for the current socket episode — a
-     * count off a stale list is a NUMBER IN CONSENT TEXT that the run then
-     * contradicts ("settles 0 sessions" while the server settles four), so the
-     * sentence goes generic instead of guessing.
-     */
-    sessionCount?: number | undefined;
-    merged: boolean;
-    refusal?: string;
-  };
-  /** The retirement is running; this dialog owns its busy state (R5). */
+  sessionCount?: number | undefined;
+  /** The pull request for this branch was merged upstream, when that is known. */
+  merged: boolean;
+  /**
+   * What the LAST removal of this worktree refused with, and only when `force`
+   * can answer it. Removal verifies delivery by fetching the base and
+   * comparing against that exact commit — a check no local status can stand in
+   * for — so this refusal is the only thing that establishes the verification
+   * failed, and therefore the only thing consent may escalate from. A session
+   * gate is never carried here: force does not override those.
+   */
+  refusal?: string | undefined;
+  /** The removal is running; this dialog owns its busy state (R5). */
   busy?: boolean;
   /**
    * What the last attempt from THIS dialog answered with — a refusal or a
@@ -746,33 +750,20 @@ export function RemoveWorktreeDialog({
   const [confirmForce, setConfirmForce] = useState(false);
   const losesDirty = Boolean(status?.dirty);
   // Commits are only at stake when the branch goes with the checkout: keeping it
-  // keeps them, which is what the server's containment guard now says too.
+  // keeps them, which is what the server's containment guard says too.
   //
   // A just-merged/squash-merged PR can still look ahead of the stale local base
-  // until Retire refreshes the exact merge target. Do not demand force there:
+  // until removal refreshes the exact merge target. Do not demand force there:
   // that would skip the containment verification this flow exists to perform.
   const losesUnmerged = Boolean(
-    deleteBranch &&
-    status &&
-    !status.merged &&
-    status.ahead > 0 &&
-    !retire?.merged,
+    deleteBranch && status && !status.merged && status.ahead > 0 && !merged,
   );
-  // A base branch that resolves to no local commit answers containment neither
-  // way, and the counts above are only zero because nothing could be compared —
-  // so the decision has to be offered rather than hidden behind them. On THIS
-  // surface: Remove never fetches, so the missing local ref is its final answer
-  // and its containment guard will refuse without consent.
-  //
-  // Retire is the opposite case. Its answer comes from fetching the base and
-  // comparing against that exact commit, and no local ref can pre-empt it —
-  // absent locally does not mean absent from the remote, so forcing on that
-  // guess would skip a verification that was about to succeed. There, consent
-  // is only ever the answer to the refusal that verification actually produced.
-  const unverifiable = Boolean(
-    deleteBranch &&
-    (retire ? retire.refusal !== undefined : status?.baseUnresolved),
-  );
+  // Whether the branch was delivered comes from fetching the base and comparing
+  // against that exact commit, and no local ref can pre-empt it — absent
+  // locally does not mean absent from the remote, so forcing on that guess
+  // would skip a verification that was about to succeed. Consent is only ever
+  // the answer to the refusal that verification actually produced.
+  const unverifiable = deleteBranch && refusal !== undefined;
   const losesWork = losesDirty || losesUnmerged;
   const lostWork = [
     ...(losesDirty ? ["uncommitted changes"] : []),
@@ -783,15 +774,13 @@ export function RemoveWorktreeDialog({
   // One force covers every risk stated below, so the consent names all of them.
   const consent = [
     ...(losesWork ? ["discard this work"] : []),
-    ...(unverifiable
-      ? [retire ? "retire anyway" : "delete the branch unverified"]
-      : []),
+    ...(unverifiable ? ["remove anyway"] : []),
   ].join(" and ");
 
   return (
     <ConfirmDialog
-      title={`${retire ? "Retire" : "Remove"} worktree ${worktree.branch}`}
-      confirmLabel={retire ? "Retire worktree" : "Remove worktree"}
+      title={`Remove worktree ${worktree.branch}`}
+      confirmLabel="Remove worktree"
       danger
       // The body describes what removal does; the block below is the only alarm,
       // and only when this actually loses work.
@@ -802,32 +791,21 @@ export function RemoveWorktreeDialog({
       onConfirm={() => onRemove({ deleteBranch, force: needsForce })}
       onCancel={onClose}
       body={
-        retire ? (
-          <>
-            Refreshes the merge target for{" "}
-            <span className="font-mono">{worktree.baseBranch}</span>, verifies
-            this branch is delivered, then removes the folder{" "}
-            <span className="font-mono">{worktree.path}</span>. It settles{" "}
-            {retire.sessionCount === undefined ? (
-              <>the sessions working here</>
-            ) : (
-              <>
-                {retire.sessionCount}{" "}
-                {retire.sessionCount === 1 ? "session" : "sessions"}
-              </>
-            )}{" "}
-            out of the inbox; one that is running, or waiting on an answer or
-            approval, refuses retirement instead.
-          </>
-        ) : (
-          <>
-            Removes the folder{" "}
-            <span className="font-mono text-sm">{worktree.path}</span>. The
-            sessions still working here are settled out of the inbox with it;
-            one that is running, or waiting on an answer or approval, refuses
-            the removal instead.
-          </>
-        )
+        <>
+          Refreshes the merge target for{" "}
+          <span className="font-mono">{worktree.baseBranch}</span>, verifies
+          this branch is delivered, then removes the folder{" "}
+          <span className="font-mono">{worktree.path}</span>. It settles{" "}
+          {sessionCount === undefined ? (
+            <>the sessions working here</>
+          ) : (
+            <>
+              {sessionCount} {sessionCount === 1 ? "session" : "sessions"}
+            </>
+          )}{" "}
+          out of the inbox; one that is running, or waiting on an answer or
+          approval, refuses the removal instead.
+        </>
       }
     >
       <CheckRow checked={deleteBranch} onChange={setDeleteBranch}>
@@ -845,46 +823,20 @@ export function RemoveWorktreeDialog({
         >
           {losesWork ? (
             <p>
-              {retire ? (
-                <>
-                  {lostWorkSentence} will be LOST. Force retirement also permits
-                  removing the branch if delivery verification finds it is not
-                  contained in {worktree.baseBranch}; those commits will be lost
-                  too.
-                </>
-              ) : (
-                <>
-                  {lostWorkSentence} will be LOST
-                  {losesUnmerged ? (
-                    <> — the branch is not merged into {worktree.baseBranch}</>
-                  ) : null}
-                  .
-                </>
-              )}
+              {lostWorkSentence} will be LOST. Forcing the removal also permits
+              deleting the branch if delivery verification finds it is not
+              contained in {worktree.baseBranch}; those commits will be lost
+              too.
             </p>
           ) : null}
           {unverifiable ? (
+            // The server's own words: this consent answers the refusal that its
+            // refreshed verification actually produced, so quoting it is what
+            // makes the answer match the question.
             <p>
-              {retire ? (
-                // The server's own words: this consent answers the refusal that
-                // its refreshed verification actually produced, so quoting it is
-                // what makes the answer match the question.
-                <>
-                  The last retirement was refused: {retire.refusal} Retiring
-                  anyway may LOSE every commit on{" "}
-                  <span className="font-mono">{worktree.branch}</span>.
-                </>
-              ) : (
-                <>
-                  The base branch{" "}
-                  <span className="font-mono">{worktree.baseBranch}</span> does
-                  not exist locally and Remove never fetches it, so whether{" "}
-                  <span className="font-mono">{worktree.branch}</span> was
-                  delivered cannot be checked here. Deleting the branch may LOSE
-                  every commit on it — or keep the branch and remove only the
-                  folder.
-                </>
-              )}
+              The last removal was refused: {refusal} Removing anyway may LOSE
+              every commit on{" "}
+              <span className="font-mono">{worktree.branch}</span>.
             </p>
           ) : null}
         </ForceConsent>

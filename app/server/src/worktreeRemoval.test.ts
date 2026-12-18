@@ -134,7 +134,7 @@ test("default Retire and Remove wrappers preserve every session identity and the
     assert.equal(retired.refusalKind, "sessions");
     assert.match(
       retired.refusal!,
-      /^Retiring this worktree settles the sessions working in it, but /,
+      /^Removing this worktree settles the sessions working in it, but /,
     );
     assert.ok(retired.refusal!.includes(`"Retired helper" ${sessionId}`));
     assert.match(

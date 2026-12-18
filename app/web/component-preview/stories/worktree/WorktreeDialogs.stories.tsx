@@ -23,7 +23,7 @@ type DialogCase =
   | "merge-pr"
   | "merge-local"
   | "merge-conflicts"
-  | "retire"
+  | "remove-refused"
   | "remove-dirty"
   | "pr-merge-cleanup"
   | "pr-merge-refused";
@@ -113,17 +113,14 @@ export function WorktreeDialogStory({ dialog }: WorktreeDialogStoryProps) {
           onClose={noop}
         />
       );
-    case "retire":
+    case "remove-refused":
       return (
         <RemoveWorktreeDialog
           worktree={featureWorktree}
           status={worktreeStatus({ merged: true, ahead: 0 })}
-          retire={{
-            sessionCount: 2,
-            merged: false,
-            refusal:
-              "retry-backoff is not contained in origin/main at 8f3e2a1.",
-          }}
+          sessionCount={2}
+          merged={false}
+          refusal="retry-backoff is not contained in origin/main at 8f3e2a1."
           onRemove={noop}
           onClose={noop}
         />
@@ -133,6 +130,8 @@ export function WorktreeDialogStory({ dialog }: WorktreeDialogStoryProps) {
         <RemoveWorktreeDialog
           worktree={featureWorktree}
           status={dirtyStatus}
+          sessionCount={1}
+          merged={false}
           onRemove={noop}
           onClose={noop}
         />
@@ -173,7 +172,7 @@ const meta = {
         "merge-pr",
         "merge-local",
         "merge-conflicts",
-        "retire",
+        "remove-refused",
         "remove-dirty",
         "pr-merge-cleanup",
         "pr-merge-refused",
@@ -196,9 +195,9 @@ export const MergePullRequestDark: Story = {
 };
 export const MergeLocally: Story = { args: { dialog: "merge-local" } };
 export const MergeConflicts: Story = { args: { dialog: "merge-conflicts" } };
-export const RetireRefused: Story = { args: { dialog: "retire" } };
-export const RetireRefusedDark: Story = {
-  args: { dialog: "retire" },
+export const RemoveRefused: Story = { args: { dialog: "remove-refused" } };
+export const RemoveRefusedDark: Story = {
+  args: { dialog: "remove-refused" },
   globals: { theme: "dark" },
 };
 export const RemoveDirty: Story = { args: { dialog: "remove-dirty" } };
