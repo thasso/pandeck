@@ -26,9 +26,10 @@ only binding rules; everything else lives here.
   occurrences, the grace window and Pause all, the scheduled prompts lane, who
   may change what with the `scheduleChange` card and the `schedule` grant, the
   tools, the web surfaces and the phases.
-- `watches.md` — Jira comment Watches in an existing session: matching,
-  authority, polling, pending delivery, the inspector, the Watches page and
-  detail (editing, history), and restart recovery.
+- `watches.md` — Jira comment, Slack thread reply and GitHub pull request state
+  Watches in an existing session: matching, authority, polling, pending
+  delivery, the inspector, the Watches page and detail (editing, history), and
+  restart recovery.
 - `agent-workflows.md` — the agreed v1 Workflow Run architecture: a durable run
   with append-only steps and events, one code-delivery recipe as recipe code
   over generic step rows, structured results via `session_submit_result`,

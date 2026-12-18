@@ -27,7 +27,7 @@ export const WatchHeaderChip = memo(function WatchHeaderChip({
   const href = only ? watchPath(only.id) : WATCHES_PATH;
   const label = only
     ? `Active Watch: ${only.name} (${watchSourceLabel(only.source)})`
-    : `${watches.length} active Watches: ${watches.map((watch) => (watch.source.kind === "slackThreadReply" ? `${watch.name} (Slack thread)` : watch.name)).join(", ")}`;
+    : `${watches.length} active Watches: ${watches.map((watch) => (watch.source.kind === "jiraComment" ? watch.name : `${watch.name} (${watchSourceLabel(watch.source)})`)).join(", ")}`;
   return (
     <a
       href={href}

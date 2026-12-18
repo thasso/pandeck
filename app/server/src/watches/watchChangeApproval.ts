@@ -13,6 +13,7 @@ import {
 import {
   effectiveWatchState,
   hasPending,
+  isGithubWatch,
   isJiraWatch,
   isSlackWatch,
   watchStore,
@@ -42,6 +43,7 @@ import {
   WatchJiraError,
   watchJiraReason,
 } from "./watchJira.ts";
+import { WatchGithubError, watchGithubBatch } from "./watchGithub.ts";
 import { connectSlackWatch } from "./watchSlack.ts";
 
 type ControlOperation = "pause" | "resume" | "delete";
@@ -209,7 +211,7 @@ function assertReviewedWatch(
     throw new Error(
       "This Watch changed after the proposal. Ask for the change again.",
     );
-  if (!isJiraWatch(row) && !isSlackWatch(row))
+  if (!isJiraWatch(row) && !isSlackWatch(row) && !isGithubWatch(row))
     throw new Error("This Watch's source is not supported.");
   if (row.definition.source.kind !== body.settings.source.kind)
     throw new Error(
@@ -221,6 +223,23 @@ function assertReviewedWatch(
 
 /** The Watch's own saved account must still be the connected one. */
 async function assertResumeConnection(row: WatchRecord): Promise<void> {
+  if (isGithubWatch(row)) {
+    const { source, authority } = row.definition;
+    const [owner, repo] = source.repo.split("/") as [string, string];
+    try {
+      const github = await watchGithubBatch({
+        signal: AbortSignal.timeout(45_000),
+      }).connect({ owner, repo }, authority);
+      github.assertCurrent();
+    } catch (error) {
+      throw new Error(
+        error instanceof WatchGithubError
+          ? error.message
+          : "Couldn't check the Watch's GitHub connection. Try again.",
+      );
+    }
+    return;
+  }
   if (isSlackWatch(row)) {
     try {
       const live = await connectSlackWatch({
@@ -271,10 +290,10 @@ async function executeWatchChange(
     assertAuthorized();
     if (
       operation === "create" &&
-      settings.source.kind === "slackThreadReply" &&
+      settings.source.kind !== "jiraComment" &&
       approvalForId(card.id)?.status !== "executing"
     )
-      throw new Error("This Slack Watch approval is no longer executing.");
+      throw new Error("This Watch approval is no longer executing.");
     assertTarget(card.sessionId, operation, body.target);
   };
   assertAllowed();
@@ -285,9 +304,9 @@ async function executeWatchChange(
     // The card's source and the pinned server context must be the same one.
     if (
       !binding?.authority ||
-      (source.kind === "slackThreadReply"
-        ? !isDeepStrictEqual(binding.source, source)
-        : JSON.stringify(binding.source) !== JSON.stringify(source))
+      (source.kind === "jiraComment"
+        ? JSON.stringify(binding.source) !== JSON.stringify(source)
+        : !isDeepStrictEqual(binding.source, source))
     )
       throw new Error("Missing reviewed Watch connection.");
     const common = {
@@ -301,25 +320,36 @@ async function executeWatchChange(
         : { expiresAtMs: settings.expiresAtMs }),
     };
     id = await saveWatchCreate(
-      source.kind === "slackThreadReply"
+      source.kind === "githubPullRequestState"
         ? {
             ...common,
             source: source.kind,
-            channelId: source.channelId,
-            threadTs: source.threadTs,
-            ...(source.actorUserId ? { actorUserId: source.actorUserId } : {}),
+            repo: source.repo,
+            number: source.number,
+            event: source.event,
             start: source.start.kind,
           }
-        : {
-            ...common,
-            issueKey: source.issueKey,
-            ...(source.authorAccountId
-              ? { authorAccountId: source.authorAccountId }
-              : {}),
-            ...(source.start.kind === "afterComment"
-              ? { afterCommentId: source.start.commentId }
-              : {}),
-          },
+        : source.kind === "slackThreadReply"
+          ? {
+              ...common,
+              source: source.kind,
+              channelId: source.channelId,
+              threadTs: source.threadTs,
+              ...(source.actorUserId
+                ? { actorUserId: source.actorUserId }
+                : {}),
+              start: source.start.kind,
+            }
+          : {
+              ...common,
+              issueKey: source.issueKey,
+              ...(source.authorAccountId
+                ? { authorAccountId: source.authorAccountId }
+                : {}),
+              ...(source.start.kind === "afterComment"
+                ? { afterCommentId: source.start.commentId }
+                : {}),
+            },
       assertAllowed,
       binding,
     );

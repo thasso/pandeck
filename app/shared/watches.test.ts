@@ -1,11 +1,15 @@
 /**
  * The Watch helpers every surface shares (`docs/watches.md`): Jira links only
  * for a plain host and ordinary keys, which states have ended, and which
- * deliveries hold the prompt and run setting.
+ * deliveries hold the prompt and run setting, and GitHub links only for an
+ * exact owner/repo and pull request number.
  *   cd app/shared && pnpm exec vitest run watches.test.ts
  */
 import { describe, expect, it } from "vitest";
 import {
+  githubPullRequestHref,
+  githubWatchRepo,
+  isGithubWatchNumber,
   jiraCommentHref,
   jiraIssueHref,
   slackThreadHref,
@@ -61,6 +65,43 @@ describe("Slack links", () => {
       null,
     ])
       expect(slackThreadHref("C123", "1717426730.000001", bad)).toBeUndefined();
+  });
+});
+
+describe("GitHub pull request links", () => {
+  it("links exactly owner/repo and a positive number on GitHub.com", () => {
+    expect(githubPullRequestHref("acme/web.site", 7)).toBe(
+      "https://github.com/acme/web.site/pull/7",
+    );
+    expect(githubWatchRepo("Octo-Org/repo_name-1")).toEqual({
+      owner: "Octo-Org",
+      repo: "repo_name-1",
+    });
+  });
+
+  it("rejects links, paths, traversal and unsafe numbers instead of using imported data", () => {
+    for (const bad of [
+      "https://github.com/acme/web",
+      "acme/web/pull/7",
+      "acme",
+      "acme/..",
+      "acme/.",
+      "-acme/web",
+      "acme/we b",
+      "acme/web?x=1",
+      "acme/web#7",
+      `${"a".repeat(40)}/web`,
+      `acme/${"r".repeat(101)}`,
+      7,
+      undefined,
+    ]) {
+      expect(githubWatchRepo(bad)).toBeUndefined();
+      expect(githubPullRequestHref(bad, 7)).toBeUndefined();
+    }
+    for (const bad of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "7", NaN]) {
+      expect(isGithubWatchNumber(bad)).toBe(false);
+      expect(githubPullRequestHref("acme/web", bad)).toBeUndefined();
+    }
   });
 });
 

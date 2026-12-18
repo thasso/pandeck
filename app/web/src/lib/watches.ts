@@ -13,11 +13,16 @@ import {
   isJiraMutationItemIndex,
 } from "@assistant/shared/jiraMutation";
 import {
+  githubWatchRepo,
+  isGithubWatchNumber,
   jiraSiteOf,
   SLACK_CHANNEL_ID,
   SLACK_TS,
   SLACK_USER_ID,
   watchEnded,
+  type GithubPullRequestWatchCreate,
+  type GithubPullRequestWatchEvent,
+  type GithubPullRequestWatchSource,
   type SlackWatchCreate,
   type WatchCommand,
   type WatchDelivery,
@@ -66,7 +71,25 @@ export function formatWatchTime(ms: number): string {
   return stamp.format(ms);
 }
 
+export const GITHUB_WATCH_EVENT_LABEL: Record<
+  GithubPullRequestWatchEvent,
+  string
+> = {
+  merged: "Merged",
+  closed: "Closed without merging",
+  reopened: "Reopened",
+};
+
+/** `owner/repo#number`, as the Watch surfaces name a pull request. */
+export function githubWatchLocator(
+  source: Pick<GithubPullRequestWatchSource, "repo" | "number">,
+): string {
+  return `${source.repo}#${source.number}`;
+}
+
 export function watchSourceLabel(source: WatchSummary["source"]): string {
+  if (source.kind === "githubPullRequestState")
+    return githubWatchLocator(source);
   return source.kind === "jiraComment" ? source.issueKey : "Slack thread";
 }
 
@@ -295,6 +318,53 @@ export function slackWatchFields(
     channelId,
     threadTs,
     ...(actorUserId ? { actorUserId } : {}),
+    start: draft.start,
+  };
+}
+
+/** The GitHub fields of the create form, as typed. */
+export interface GithubWatchDraft {
+  repo: string;
+  number: string;
+  event: GithubPullRequestWatchEvent;
+  start: GithubPullRequestWatchCreate["start"];
+}
+
+/**
+ * The GitHub create fields a draft gives, or the first field that can't be
+ * sent and why. Exactly `owner/repo` and a number: a link is refused rather
+ * than taken apart.
+ */
+export function githubWatchFields(
+  draft: GithubWatchDraft,
+):
+  | Pick<
+      GithubPullRequestWatchCreate,
+      "source" | "repo" | "number" | "event" | "start"
+    >
+  | { error: string; field: "repo" | "number" | "start" } {
+  const repo = draft.repo.trim();
+  const digits = draft.number.trim();
+  const number = /^[1-9]\d{0,15}$/.test(digits) ? Number(digits) : NaN;
+  if (!githubWatchRepo(repo))
+    return {
+      field: "repo",
+      error:
+        "Enter the repository as owner/repo, like octo-org/web, not a link.",
+    };
+  if (!isGithubWatchNumber(number))
+    return { field: "number", error: "Enter the pull request number." };
+  if (draft.event === "reopened" && draft.start === "includeCurrent")
+    return {
+      field: "start",
+      error:
+        "A reopen only counts after the Watch sees the pull request closed.",
+    };
+  return {
+    source: "githubPullRequestState",
+    repo,
+    number,
+    event: draft.event,
     start: draft.start,
   };
 }

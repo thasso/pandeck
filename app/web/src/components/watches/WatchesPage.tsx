@@ -136,8 +136,9 @@ export function WatchesPage({
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto p-4">
         <div className="mx-auto flex w-full max-w-6xl flex-col gap-3">
           <p className="text-sm text-muted-foreground">
-            A Watch prompts its session when a matching Jira comment arrives.
-            Add one from a session&apos;s inspector.
+            A Watch prompts its session when a matching Jira comment, Slack
+            reply or GitHub pull request change arrives. Add one from a
+            session&apos;s inspector.
           </p>
           {listError ? (
             <ErrorNote message={listError} onRetry={onRetry} />

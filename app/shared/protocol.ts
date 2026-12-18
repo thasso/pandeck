@@ -87,10 +87,9 @@ import type {
   ScheduleUserPatch,
 } from "./schedules.ts";
 import type {
-  JiraWatchSource,
-  SlackThreadWatchSource,
   WatchCommand,
   WatchDetail,
+  WatchSource,
   WatchSummary,
 } from "./watches.ts";
 import type {
@@ -4477,7 +4476,7 @@ export type WatchChangeSnapshot = Pick<
   WatchDetail,
   "name" | "frequency" | "expiresAtMs" | "prompt"
 > & {
-  source: JiraWatchSource | SlackThreadWatchSource;
+  source: WatchSource;
   state: WatchSummary["state"];
   pendingMatch: boolean;
 };

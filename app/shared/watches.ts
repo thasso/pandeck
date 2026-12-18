@@ -15,6 +15,81 @@ export interface SlackThreadWatchSource {
   start: { kind: "now" } | { kind: "afterRoot" };
 }
 
+/** Every source a Watch can have, as its detail and approval show it. */
+export type WatchSource =
+  JiraWatchSource | SlackThreadWatchSource | GithubPullRequestWatchSource;
+
+/** A GitHub pull request's lifecycle change a Watch can wait for. */
+export type GithubPullRequestWatchEvent = "merged" | "closed" | "reopened";
+
+/**
+ * One pull request on GitHub.com, by its exact base repository and number.
+ * `closed` is closed without merging. `includeCurrent` lets a pull request
+ * already merged or closed match at creation; `reopened` never does.
+ */
+export interface GithubPullRequestWatchSource {
+  kind: "githubPullRequestState";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  number: number;
+  event: GithubPullRequestWatchEvent;
+  start: { kind: "now" } | { kind: "includeCurrent" };
+}
+
+const GITHUB_OWNER = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
+const GITHUB_REPO_NAME = /^[A-Za-z0-9._-]{1,100}$/;
+
+/** `owner/repo` with exactly one slash and no dot segment, else undefined. */
+export function githubWatchRepo(
+  value: unknown,
+): { owner: string; repo: string } | undefined {
+  if (typeof value !== "string") return;
+  const parts = value.split("/");
+  if (parts.length !== 2) return;
+  const [owner, repo] = parts as [string, string];
+  if (
+    !GITHUB_OWNER.test(owner) ||
+    !GITHUB_REPO_NAME.test(repo) ||
+    repo === "." ||
+    repo === ".."
+  )
+    return;
+  return { owner, repo };
+}
+
+/** A pull request number GitHub can have: a positive safe integer. */
+export function isGithubWatchNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+export const GITHUB_WATCH_EVENTS: readonly GithubPullRequestWatchEvent[] = [
+  "merged",
+  "closed",
+  "reopened",
+];
+
+/** The pull request's page on GitHub.com, only for a valid locator. */
+export function githubPullRequestHref(
+  repo: unknown,
+  number: unknown,
+): string | undefined {
+  const locator = githubWatchRepo(repo);
+  if (!locator || !isGithubWatchNumber(number)) return;
+  return `https://github.com/${locator.owner}/${locator.repo}/pull/${number}`;
+}
+
+/**
+ * The one lifecycle change a GitHub Watch observed. `current` means the
+ * state already held when the Watch was created (`includeCurrent`).
+ */
+export interface GithubPullRequestEventRef {
+  kind: "githubPullRequestState";
+  repo: string;
+  number: number;
+  event: GithubPullRequestWatchEvent;
+  current: boolean;
+}
+
 /** Slack conversation, user and timestamp IDs exactly as Watches accept them. */
 export const SLACK_CHANNEL_ID = /^[CGD][A-Z0-9]{2,30}$/;
 export const SLACK_USER_ID = /^[UW][A-Z0-9]{2,30}$/;
@@ -127,8 +202,13 @@ export function jiraIssueHref(
 
 /** The Jira branch retains the format of persisted batches and app-log origins. */
 export type WatchEventRefs =
-  | { comments: JiraCommentRef[]; replies?: never }
-  | { replies: SlackReplyRef[]; comments?: never };
+  | { comments: JiraCommentRef[]; replies?: never; pullRequest?: never }
+  | { replies: SlackReplyRef[]; comments?: never; pullRequest?: never }
+  | {
+      pullRequest: GithubPullRequestEventRef;
+      comments?: never;
+      replies?: never;
+    };
 
 export type WatchMatchBatch = WatchEventRefs & {
   id: string;
@@ -161,7 +241,8 @@ export interface WatchSummary {
   name: string;
   source:
     | Pick<JiraWatchSource, "kind" | "site" | "issueKey" | "issueId">
-    | Pick<SlackThreadWatchSource, "kind" | "channelId" | "threadTs">;
+    | Pick<SlackThreadWatchSource, "kind" | "channelId" | "threadTs">
+    | Pick<GithubPullRequestWatchSource, "kind" | "repo" | "number">;
   frequency: "once" | "continuous";
   state: "active" | "paused" | "completed" | "expired";
   expiresAtMs?: number;
@@ -169,6 +250,11 @@ export interface WatchSummary {
   checkError?: string;
   lastMatch?: WatchMatchBatch;
   delivery?: WatchDelivery;
+  /**
+   * A GitHub Watch whose pull request merged without being its event: it
+   * completed without prompting, since nothing can change after a merge.
+   */
+  endedBy?: "pullRequestMerged";
 }
 
 /** One match batch and the outcome it reached, newest first in a detail. */
@@ -186,7 +272,7 @@ export interface WatchDetail {
   name: string;
   frequency: WatchSummary["frequency"];
   expiresAtMs?: number;
-  source: JiraWatchSource | SlackThreadWatchSource;
+  source: WatchSource;
   prompt: string;
   history: WatchHistoryEntry[];
 }
@@ -245,7 +331,23 @@ export interface SlackWatchCreate extends WatchCreateSettings {
   start: SlackThreadWatchSource["start"]["kind"];
 }
 
-export type WatchCreate = JiraWatchCreate | SlackWatchCreate;
+/**
+ * A GitHub.com pull request lifecycle Watch on the GitHub integration's own
+ * route for the repository. The server proves the account and the pull
+ * request; nothing here names either.
+ */
+export interface GithubPullRequestWatchCreate extends WatchCreateSettings {
+  source: "githubPullRequestState";
+  /** Exactly `owner/repo`: no link, host or path. */
+  repo: string;
+  number: number;
+  event: GithubPullRequestWatchEvent;
+  /** `includeCurrent` lets an already merged or closed pull request match now. */
+  start: GithubPullRequestWatchSource["start"]["kind"];
+}
+
+export type WatchCreate =
+  JiraWatchCreate | SlackWatchCreate | GithubPullRequestWatchCreate;
 
 export type WatchCommand =
   | WatchCreate

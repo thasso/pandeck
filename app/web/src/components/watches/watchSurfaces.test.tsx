@@ -113,6 +113,20 @@ const slackMatch = {
 const slackReplyHref =
   "https://app.slack.com/archives/C123/p1717426730000002?thread_ts=1717426730.000001&cid=C123";
 
+const github = {
+  kind: "githubPullRequestState",
+  repo: "acme/web",
+  number: 7,
+} as const;
+const githubRef = { ...github, event: "closed", current: false } as const;
+const githubMatch = {
+  id: "github-batch",
+  count: 1,
+  matchedAtMs: 42,
+  pullRequest: githubRef,
+};
+const githubHref = "https://github.com/acme/web/pull/7";
+
 const text = () => document.body.textContent ?? "";
 
 function buttonNamed(name: string): HTMLButtonElement {
@@ -181,6 +195,55 @@ describe("the Watches page", () => {
     expect(
       container.querySelector(`a[href="${slackReplyHref}"]`)?.textContent,
     ).toBe("Reply 1");
+  });
+
+  it("identifies a GitHub Watch, links its pull request change and says a merge ended it", () => {
+    renderPage([
+      summary({ id: "w1", source: github, lastMatch: githubMatch }),
+      summary({
+        id: "w2",
+        source: github,
+        state: "completed",
+        endedBy: "pullRequestMerged",
+      }),
+    ]);
+    expect(text()).toContain("acme/web#7");
+    expect(
+      [...container.querySelectorAll(`a[href="${githubHref}"]`)].map(
+        (link) => link.textContent,
+      ),
+    ).toContain("Closed without merging");
+    act(() => buttonNamed("Ended").click());
+    expect(text()).toContain(
+      "The pull request merged, so this Watch ended without a match.",
+    );
+  });
+
+  it("drops a malformed or unknown pull request ref instead of linking it", () => {
+    const refs = [
+      { ...githubRef, repo: "acme/web/extra" },
+      { ...githubRef, number: 0 },
+      { ...githubRef, event: "edited" },
+      { ...githubRef, kind: "jiraComment" },
+      null,
+    ];
+    for (const pullRequest of refs) {
+      renderPage([
+        summary({
+          id: "w1",
+          source: github,
+          lastMatch: {
+            ...githubMatch,
+            pullRequest: pullRequest as unknown as typeof githubRef,
+          },
+        }),
+      ]);
+      expect(
+        [...container.querySelectorAll("a")].filter((link) =>
+          link.getAttribute("href")?.startsWith("https://github.com/"),
+        ),
+      ).toEqual([]);
+    }
   });
 
   it("lists every session's current Watches and controls them in place", async () => {
@@ -365,6 +428,37 @@ describe("a Watch's detail", () => {
     expect(
       container.querySelector(`a[href="${slackReplyHref}"]`),
     ).not.toBeNull();
+  });
+
+  it("shows the pull request, event and include-current start with its change history", () => {
+    renderDetail({
+      watch: summary({ id: "w1", source: github }),
+      detail: ready(
+        detailOf("w1", {
+          source: {
+            ...github,
+            event: "merged",
+            start: { kind: "includeCurrent" },
+          },
+          history: [
+            {
+              ...githubMatch,
+              pullRequest: { ...githubRef, event: "merged", current: true },
+            },
+          ],
+        }),
+      ),
+    });
+    expect(text()).toContain("Pull request");
+    expect(text()).toContain("Including its state when the Watch was created");
+    expect(text()).toContain("about every five minutes");
+    expect(text()).toContain("A merge ends the Watch.");
+    expect(text()).not.toContain("Jira issue");
+    const links = [...container.querySelectorAll(`a[href="${githubHref}"]`)];
+    expect(links.map((link) => link.textContent)).toEqual([
+      "acme/web#7",
+      "Merged (when created)",
+    ]);
   });
 
   it("locks prompt and run while a match is owed, still saving the name with its version", () => {
@@ -702,6 +796,23 @@ describe("the session header chip", () => {
       "Active Watch: Thread response (Slack thread)",
     );
   });
+  it("names the pull request in the header", () => {
+    act(() =>
+      root.render(
+        <WatchHeaderChip
+          watches={[
+            summary({ id: "w1", source: github, name: "Release merge" }),
+            summary({ id: "w2", name: "QA reply" }),
+          ]}
+          onOpen={onOpen}
+        />,
+      ),
+    );
+    expect(container.querySelector("a")?.getAttribute("aria-label")).toBe(
+      "2 active Watches: Release merge (acme/web#7), QA reply",
+    );
+  });
+
   it("links one Watch to its detail and several to the page", () => {
     act(() =>
       root.render(

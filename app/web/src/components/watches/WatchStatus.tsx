@@ -1,5 +1,6 @@
 import { TriangleAlert } from "lucide-react";
 import {
+  githubPullRequestHref,
   jiraCommentHref,
   slackThreadHref,
   type WatchEventRefs,
@@ -7,6 +8,8 @@ import {
 } from "@assistant/shared/watches";
 import {
   formatWatchTime,
+  GITHUB_WATCH_EVENT_LABEL,
+  githubWatchLocator,
   WATCH_DELIVERY_LABEL,
   watchCheckedLabel,
 } from "../../lib/watches.ts";
@@ -19,6 +22,27 @@ export function WatchMatchLinks({
   refs: WatchEventRefs;
   includeIssue?: boolean;
 }) {
+  const pull = refs.pullRequest;
+  if (pull !== undefined) {
+    if (!pull || pull.kind !== "githubPullRequestState") return null;
+    const href = githubPullRequestHref(pull.repo, pull.number);
+    const label = Object.hasOwn(GITHUB_WATCH_EVENT_LABEL, pull.event)
+      ? GITHUB_WATCH_EVENT_LABEL[pull.event]
+      : null;
+    if (!href || !label) return null;
+    return (
+      <a
+        className="text-primary underline"
+        href={href}
+        target="_blank"
+        rel="noreferrer"
+      >
+        {includeIssue ? `${githubWatchLocator(pull)} ` : ""}
+        {label}
+        {pull.current === true ? " (when created)" : ""}
+      </a>
+    );
+  }
   if (Array.isArray(refs.replies))
     return refs.replies.slice(0, 3).map((reply, i) => {
       if (
@@ -89,6 +113,9 @@ export function WatchStatus({ watch }: { watch: WatchSummary }) {
           {WATCH_DELIVERY_LABEL[delivery.state]}
           {delivery.detail ? `: ${delivery.detail}` : ""}
         </p>
+      ) : null}
+      {watch.endedBy === "pullRequestMerged" ? (
+        <p>The pull request merged, so this Watch ended without a match.</p>
       ) : null}
       {watch.checkError ? (
         <p className="flex items-start gap-1 text-destructive">
