@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type {
@@ -210,7 +210,34 @@ it("still reports a failure the row's removal unmounts after it landed", async (
   ]);
 });
 
+it("reports a failure batched with the row's removal into one commit", async () => {
+  // The answer and the list broadcast queued before React commits either:
+  // the host unmounts in the same render the error would have landed in.
+  let reject: (error: Error) => void = () => {};
+  pending = new Promise((_, fail) => {
+    reject = fail;
+  });
+  await openRemove();
+  await act(async () => confirmButton().click());
+  await act(async () => {
+    reject(new Error("Deleting branch feat/done failed; retry the cleanup."));
+    // Let the rejection reach the hook without committing its state update.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    root!.render(overlays({ ...STATE, worktrees: [] }));
+  });
+
+  expect(toasts).toEqual([
+    {
+      message:
+        "Removing feat/done: Deleting branch feat/done failed; retry the cleanup.",
+      tone: "error",
+    },
+  ]);
+});
+
 it("does not re-announce an error the user closed the dialog on", async () => {
+  // A stateful parent, like the app's: Cancel's dismissal clears the overlay
+  // and unmounts the hook in the same batch as the dialog closing.
   response = {
     worktreeId: WORKTREE.id,
     status: "refused",
@@ -219,13 +246,34 @@ it("does not re-announce an error the user closed the dialog on", async () => {
     refusal: "feat/done is not contained in the refreshed main.",
     refusalKind: "delivery",
   };
-  await openRemove();
+  function Parent() {
+    const [overlay, setOverlay] = useState<WorktreeOverlayState>({
+      createForProjectId: null,
+      mergeWorktreeId: null,
+      removeWorktreeId: WORKTREE.id,
+    });
+    return overlay.removeWorktreeId ? (
+      <WorktreeOverlays
+        overlay={overlay}
+        onChange={setOverlay}
+        state={STATE}
+        projects={[]}
+        actions={{} as AssistantActions}
+        onOpenSession={() => {}}
+      />
+    ) : null;
+  }
+  await act(async () => {
+    root = createRoot(host);
+    root.render(<Parent />);
+  });
   await act(async () => confirmButton().click());
+  expect(document.body.textContent).toContain("is not contained");
   const cancel = [...document.querySelectorAll("button")].find(
     (element) => element.textContent === "Cancel",
   )!;
   await act(async () => cancel.click());
-  await act(async () => root!.render(overlays({ ...STATE, worktrees: [] })));
 
+  expect(document.body.textContent).not.toContain("Remove worktree");
   expect(toasts).toEqual([]);
 });

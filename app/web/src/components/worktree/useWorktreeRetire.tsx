@@ -63,8 +63,6 @@ interface RetireState {
   error?: string;
   /** Whether that error may be escalated from (a delivery/containment refusal). */
   escalatable: boolean;
-  /** The branch the error is about, to name it if the dialog is gone. */
-  branch?: string;
 }
 
 const NO_RETIRE: RetireState = {
@@ -139,29 +137,37 @@ export function useWorktreeRetire({
   // list, and a removal can fail AFTER its row is gone: a checkout removed but
   // whose branch cleanup failed, or whose folder kept files another user owns,
   // tombstones the row and then reports the error. The HTTP answer and the
-  // list broadcast race, so either can arrive first:
-  // - the answer after the unmount has no inline place left, so it is toasted;
-  // - the answer first lands inline, and the broadcast then unmounts the open
-  //   dialog with it, so an error still on an OPEN dialog is toasted at unmount.
-  // The dialog is modal, so an unmount under an open one is the row leaving,
-  // not the user navigating away from an answer they already read.
+  // list broadcast race, in either order or in one React batch:
+  // - an answer after the unmount has no inline place left, so it is toasted;
+  // - an answer that lands inline is UNREAD until the user dismisses the dialog
+  //   or tries again, and an unmount that finds it unread toasts it.
+  // `unread` is written when the answer arrives and cleared on dismissal, never
+  // derived from a commit: an unmount batched with the answer, or with the
+  // Cancel that closes the parent, must see exactly what happened.
   const mounted = useRef(true);
-  const latest = useRef<RetireState>(NO_RETIRE);
-  useEffect(() => {
-    latest.current = state;
-  });
+  const unread = useRef<{ branch: string | undefined; error: string }>(
+    undefined,
+  );
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
-      const left = latest.current;
-      if (left.open && left.error) announceLost(left.branch, left.error);
+      const left = unread.current;
+      unread.current = undefined;
+      if (left) announceLost(left.branch, left.error);
     };
   }, []);
-  const failed = useCallback((next: RetireState & { error: string }) => {
-    if (mounted.current) setState(next);
-    else announceLost(next.branch, next.error);
-  }, []);
+  const failed = useCallback(
+    (next: RetireState & { error: string }, about: string | undefined) => {
+      if (!mounted.current) {
+        announceLost(about, next.error);
+        return;
+      }
+      unread.current = { branch: about, error: next.error };
+      setState(next);
+    },
+    [],
+  );
 
   const open = useCallback(() => {
     if (!id) return;
@@ -176,6 +182,7 @@ export function useWorktreeRetire({
     if (!id) return;
     // Closing keeps the ladder — the refusal is what a reopened dialog
     // escalates from — but retires the transport error it was shown with.
+    unread.current = undefined;
     setState((current) =>
       current.id === id ? { ...current, open: false } : current,
     );
@@ -185,6 +192,7 @@ export function useWorktreeRetire({
   const runRetire = useCallback(
     async (options: { deleteBranch: boolean; force: boolean }) => {
       if (!id) return;
+      unread.current = undefined;
       setState({ id, open: true, busy: true, escalatable: false });
       try {
         const result = await retireWorktree(id, options);
@@ -193,14 +201,16 @@ export function useWorktreeRetire({
           // object is on screen and this control is the retry
           // (`docs/messaging.md`). Only an answerable one enables force — an
           // unanswerable one must not leave a consent that cannot apply.
-          failed({
-            id,
-            open: true,
-            busy: false,
-            error: result.refusal,
-            escalatable: retireRefusalEscalatable(result.refusalKind),
-            ...(branch !== undefined ? { branch } : {}),
-          });
+          failed(
+            {
+              id,
+              open: true,
+              busy: false,
+              error: result.refusal,
+              escalatable: retireRefusalEscalatable(result.refusalKind),
+            },
+            branch,
+          );
           return;
         }
         setState(NO_RETIRE);
@@ -218,14 +228,16 @@ export function useWorktreeRetire({
         // A transport failure is not a refusal: nothing was verified, so it
         // enables no consent. It is shown where the retry is, when there is
         // still one.
-        failed({
-          id,
-          open: true,
-          busy: false,
-          error: err instanceof Error ? err.message : String(err),
-          escalatable: false,
-          ...(branch !== undefined ? { branch } : {}),
-        });
+        failed(
+          {
+            id,
+            open: true,
+            busy: false,
+            error: err instanceof Error ? err.message : String(err),
+            escalatable: false,
+          },
+          branch,
+        );
       } finally {
         onRetired?.();
       }
