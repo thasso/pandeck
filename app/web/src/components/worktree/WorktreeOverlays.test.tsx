@@ -277,3 +277,74 @@ it("does not re-announce an error the user closed the dialog on", async () => {
   expect(document.body.textContent).not.toContain("Remove worktree");
   expect(toasts).toEqual([]);
 });
+
+it("does not let a late success dismiss a newer dialog", async () => {
+  // The broadcast drops the row before the success answers; meanwhile the user
+  // opened New worktree. The removal's completion must not close it.
+  let resolve: (value: WorktreeRetireResponse) => void = () => {};
+  pending = new Promise((done) => {
+    resolve = done;
+  });
+  const overlayChanges: WorktreeOverlayState[] = [];
+  function Parent({ worktrees }: { worktrees: WorktreeRecord[] }) {
+    const [overlay, setOverlay] = useState<WorktreeOverlayState>({
+      createForProjectId: null,
+      mergeWorktreeId: null,
+      removeWorktreeId: WORKTREE.id,
+    });
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() =>
+            setOverlay({
+              createForProjectId: "pa",
+              mergeWorktreeId: null,
+              removeWorktreeId: null,
+            })
+          }
+        >
+          New worktree
+        </button>
+        <WorktreeOverlays
+          overlay={overlay}
+          onChange={(next) => {
+            overlayChanges.push(next);
+            setOverlay(next);
+          }}
+          state={{ ...STATE, worktrees }}
+          projects={[]}
+          actions={
+            { proposeWorktreeName: () => {} } as unknown as AssistantActions
+          }
+          onOpenSession={() => {}}
+        />
+      </>
+    );
+  }
+  await act(async () => {
+    root = createRoot(host);
+    root.render(<Parent worktrees={[WORKTREE]} />);
+  });
+  await act(async () => confirmButton().click());
+  await act(async () => root!.render(<Parent worktrees={[]} />));
+  const newWorktree = [...document.querySelectorAll("button")].find(
+    (element) => element.textContent === "New worktree",
+  )!;
+  await act(async () => newWorktree.click());
+
+  await act(async () => {
+    resolve({
+      worktreeId: WORKTREE.id,
+      status: "retired",
+      branch: WORKTREE.branch,
+      baseBranch: WORKTREE.baseBranch,
+      branchDeleted: true,
+      settledSessions: 0,
+      deliveryVerified: true,
+    });
+  });
+
+  expect(overlayChanges).toEqual([]);
+  expect(toasts.map((toast) => toast.tone)).toEqual(["success"]);
+});

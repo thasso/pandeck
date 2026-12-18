@@ -214,7 +214,10 @@ export function useWorktreeRetire({
           return;
         }
         setState(NO_RETIRE);
-        onDismiss?.();
+        // Only a host still mounted is the surface this dialog belongs to: a
+        // success arriving after the row's removal unmounted it must not
+        // dismiss whatever the parent shows NOW (a New worktree dialog, say).
+        if (mounted.current) onDismiss?.();
         // The success toast, and the sanctioned reason for it: this worktree's
         // own surfaces are going away with the checkout, so the outcome has no
         // object left to sit on and the message NAMES what it happened to. The
