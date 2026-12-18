@@ -234,7 +234,8 @@ export function installRemoteGithub(
       get login() {
         return state.login;
       },
-      send: (request, signal) => send(state, request, signal),
+      send: (request, signal, beforeSend) =>
+        send(state, request, signal, beforeSend),
     },
   };
   state.patConfig = {
@@ -244,8 +245,8 @@ export function installRemoteGithub(
       get login() {
         return state.patLogin;
       },
-      send: (request, signal) =>
-        send(state, { ...request, credential: "pat" }, signal),
+      send: (request, signal, beforeSend) =>
+        send(state, { ...request, credential: "pat" }, signal, beforeSend),
     },
   };
   installed = state;
@@ -327,7 +328,8 @@ export function githubToolConfig<C extends GithubApiConfig>(
       get login() {
         return gateway.login;
       },
-      send: (request, signal) => gateway.send({ ...request, tool }, signal),
+      send: (request, signal, beforeSend) =>
+        gateway.send({ ...request, tool }, signal, beforeSend),
     },
   };
 }
@@ -344,6 +346,7 @@ async function send(
   state: Installed,
   request: GithubGatewayRequest,
   signal: AbortSignal | undefined,
+  beforeSend?: () => void,
 ): Promise<GithubGatewayAnswer> {
   if (installed !== state) throw new GithubGatewayError("gateway_unavailable");
   const stopped = signal
@@ -352,6 +355,7 @@ async function send(
   await acquire(state, stopped);
   try {
     for (let attempt = 0; ; attempt += 1) {
+      beforeSend?.();
       const result = await callOnce(state, request, stopped, signal);
       if (result.ok) {
         if (request.credential === "pat") state.patLogin = result.answer.login;

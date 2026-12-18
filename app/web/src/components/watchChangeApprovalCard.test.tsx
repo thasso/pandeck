@@ -196,3 +196,60 @@ it("shows a Slack create's exact thread, user filter, start and backfill consequ
   expect(host.textContent).toContain("From approval");
   expect(host.textContent).not.toContain("right away");
 });
+
+it("shows a GitHub create's pull request, event, start and polling limits, and never an account", () => {
+  const github: WatchChangeApprovalBody["settings"] = {
+    ...settings,
+    pendingMatch: false,
+    source: {
+      kind: "githubPullRequestState",
+      repo: "acme/web",
+      number: 7,
+      event: "merged",
+      start: { kind: "includeCurrent" },
+    },
+  };
+  const { before: _before, watchId: _id, ...rest } = body;
+  render(
+    { ...rest, operation: "create", settings: github },
+    { title: "Create a Watch" },
+  );
+  const text = host.textContent ?? "";
+  expect(text).toContain("Pull request");
+  expect(text).toContain("acme/web#7");
+  expect(text).toContain("Event");
+  expect(text).toContain("Merged");
+  expect(text).toContain("Including the state when approved");
+  expect(text).toContain("approving prompts the session right away");
+  expect(text).toContain("about every five minutes");
+  expect(text).toContain("A merge ends the Watch.");
+  expect(text).not.toContain("Jira");
+  expect(text).not.toContain("account");
+  expect(
+    host.querySelector<HTMLAnchorElement>('a[href^="https://github.com/"]')
+      ?.href,
+  ).toBe("https://github.com/acme/web/pull/7");
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "resume",
+    watchId: "watch-1",
+    settings: {
+      ...github,
+      state: "paused",
+      source: {
+        ...github.source,
+        event: "reopened",
+        start: { kind: "now" },
+      } as typeof github.source,
+    },
+  });
+  expect(host.textContent).toContain("Reopened");
+  expect(host.textContent).toContain("From the original creation");
+  expect(host.textContent).toContain(
+    "compares the pull request with the state the Watch last saw",
+  );
+  expect(host.textContent).not.toContain("right away");
+});

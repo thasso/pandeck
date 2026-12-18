@@ -51,7 +51,7 @@ sizes only.
 | `tools:eager:descriptions` | tools | yes | 2,075 |
 | `tools:eager:schemas` | tools | yes | 8,510 |
 | `tools:eager:harness-builtin` | tools | yes | 0 |
-| `tools:deferred:universe` | tools | no | 169,319 |
+| `tools:deferred:universe` | tools | no | 170,843 |
 
 ## assistant — claude
 
@@ -73,7 +73,7 @@ sizes only.
 | `tools:eager:descriptions` | tools | yes | 1,703 |
 | `tools:eager:schemas` | tools | yes | 8,117 |
 | `tools:eager:harness-builtin` | tools | no | 0 |
-| `tools:deferred:universe` | tools | no | 170,282 |
+| `tools:deferred:universe` | tools | no | 171,806 |
 
 ## personal-assistant — pi
 
@@ -100,7 +100,7 @@ sizes only.
 | `tools:eager:descriptions` | tools | yes | 5,399 |
 | `tools:eager:schemas` | tools | yes | 9,716 |
 | `tools:eager:harness-builtin` | tools | yes | 3,702 |
-| `tools:deferred:universe` | tools | no | 181,364 |
+| `tools:deferred:universe` | tools | no | 182,888 |
 
 ## personal-assistant — claude
 
@@ -122,7 +122,7 @@ sizes only.
 | `tools:eager:descriptions` | tools | yes | 1,905 |
 | `tools:eager:schemas` | tools | yes | 8,179 |
 | `tools:eager:harness-builtin` | tools | no | 0 |
-| `tools:deferred:universe` | tools | no | 182,453 |
+| `tools:deferred:universe` | tools | no | 183,977 |
 
 ## workshop — pi
 
@@ -227,7 +227,7 @@ sizes only.
 | `tools:eager:descriptions` | tools | yes | 5,702 |
 | `tools:eager:schemas` | tools | yes | 10,516 |
 | `tools:eager:harness-builtin` | tools | yes | 3,702 |
-| `tools:deferred:universe` | tools | no | 211,259 |
+| `tools:deferred:universe` | tools | no | 212,783 |
 
 ## developer — claude
 
@@ -247,4 +247,4 @@ sizes only.
 | `tools:eager:descriptions` | tools | yes | 2,208 |
 | `tools:eager:schemas` | tools | yes | 8,979 |
 | `tools:eager:harness-builtin` | tools | no | 0 |
-| `tools:deferred:universe` | tools | no | 212,636 |
+| `tools:deferred:universe` | tools | no | 214,160 |

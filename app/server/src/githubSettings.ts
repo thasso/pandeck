@@ -121,6 +121,15 @@ export function updateGithubSettings(
   return publicSettings(next);
 }
 
+/**
+ * Whether Settings → GitHub is on, read synchronously from the settings file
+ * on every call. {@link githubConfigForRepo} does not ask it for a gateway
+ * route; a feature that must stop while GitHub is off asks it too.
+ */
+export function isGithubEnabled(): boolean {
+  return readPrivate().enabled;
+}
+
 /** Optional default owner (org/user) for tool calls that omit one. */
 export function getGithubDefaultOwner(): string {
   return readPrivate().defaultOwner;

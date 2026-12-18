@@ -9,9 +9,12 @@ import {
 import type { WatchCommand } from "@assistant/shared/watches";
 import type { UIState } from "../../hooks/useAssistant.ts";
 import {
+  GITHUB_WATCH_EVENT_LABEL,
+  githubWatchFields,
   slackWatchFields,
   WATCH_FREQUENCY_LABEL,
   watchAuthorFields,
+  type GithubWatchDraft,
   type SlackWatchDraft,
   type WatchAuthorChoice,
   type WatchReplySeed,
@@ -49,8 +52,22 @@ export type WatchCreateFields = CreateCommand extends infer C
     : never
   : never;
 
-type SourceKind = "jira" | "slack";
+type SourceKind = "jira" | "slack" | "github";
 type SlackField = "channel" | "thread" | "actor";
+type GithubField = "repo" | "number" | "start";
+
+/** Each source's own text fields, saved while another source is shown. */
+const SOURCE_FIELDS = {
+  jira: ["issue", "anchor"],
+  slack: ["channel", "thread", "actor"],
+  github: ["repo", "number"],
+} as const;
+
+const GITHUB_START_HELP = {
+  now: "Only a change after you start the Watch counts. GitHub is checked about every five minutes, so a change undone between checks isn't seen.",
+  includeCurrent:
+    "If the pull request is already in this state, the Watch prompts the session right away.",
+} as const;
 
 const SLACK_START_HELP: Record<SlackWatchDraft["start"], string> = {
   now: "Only replies posted after you start the Watch count.",
@@ -97,6 +114,8 @@ export function WatchCreateDialog({
     channel: "",
     thread: "",
     actor: "",
+    repo: "",
+    number: "",
   });
   // The source a sent create was for: its refusal belongs to that form only.
   const [sentFor, setSentFor] = useState<SourceKind>();
@@ -108,6 +127,14 @@ export function WatchCreateDialog({
   const [slackStart, setSlackStart] = useState<SlackWatchDraft["start"]>("now");
   const [slackError, setSlackError] = useState<{
     field: SlackField;
+    error: string;
+  }>();
+  const [githubEvent, setGithubEvent] =
+    useState<GithubWatchDraft["event"]>("merged");
+  const [githubStart, setGithubStart] =
+    useState<GithubWatchDraft["start"]>("now");
+  const [githubError, setGithubError] = useState<{
+    field: GithubField;
     error: string;
   }>();
   const close = () => {
@@ -129,6 +156,22 @@ export function WatchCreateDialog({
           : ("once" as const),
       ...(expires ? { expiresAtMs: new Date(expires).getTime() } : {}),
     };
+    if (source === "github") {
+      const github = githubWatchFields({
+        repo: field("repo"),
+        number: field("number"),
+        event: githubEvent,
+        start: githubStart,
+      });
+      if ("error" in github) {
+        setGithubError(github);
+        return;
+      }
+      setGithubError(undefined);
+      setSentFor("github");
+      onCreate({ ...settings, ...github });
+      return;
+    }
     if (source === "slack") {
       const slack = slackWatchFields({
         channelId: field("channel"),
@@ -183,6 +226,17 @@ export function WatchCreateDialog({
     slackError?.field === name ? (
       <FieldError id={`${id}-${name}-error`}>{slackError.error}</FieldError>
     ) : null;
+  const githubInvalid = (name: GithubField) =>
+    githubError?.field === name
+      ? {
+          "aria-invalid": true as const,
+          "aria-describedby": `${id}-gh-${name}-error`,
+        }
+      : {};
+  const githubFieldError = (name: GithubField) =>
+    githubError?.field === name ? (
+      <FieldError id={`${id}-gh-${name}-error`}>{githubError.error}</FieldError>
+    ) : null;
   return (
     <DialogOverlay onClose={close}>
       <DialogHeader
@@ -229,14 +283,16 @@ export function WatchCreateDialog({
                     // Save only the subtree that's mounted. Restore all of its
                     // fields together, including the filter and backfill start.
                     const draft = { ...drafts };
-                    for (const field of kind === "jira"
-                      ? (["issue", "anchor"] as const)
-                      : (["channel", "thread", "actor"] as const))
+                    for (const field of SOURCE_FIELDS[kind])
                       draft[field] = String(fields.get(field) ?? "");
                     setDrafts(draft);
-                    setKind(event.target.value === "slack" ? "slack" : "jira");
+                    const next = event.target.value;
+                    setKind(
+                      next === "slack" || next === "github" ? next : "jira",
+                    );
                     setAuthorError(undefined);
                     setSlackError(undefined);
+                    setGithubError(undefined);
                     setSentFor(undefined);
                   }}
                 >
@@ -245,6 +301,9 @@ export function WatchCreateDialog({
                   </NativeSelectOption>
                   <NativeSelectOption value="slack">
                     Slack thread replies
+                  </NativeSelectOption>
+                  <NativeSelectOption value="github">
+                    GitHub pull request state
                   </NativeSelectOption>
                 </NativeSelect>
               </Field>
@@ -260,7 +319,107 @@ export function WatchCreateDialog({
                 defaultValue={origin ? `Replies on ${origin.issueKey}` : ""}
               />
             </Field>
-            {source === "slack" ? (
+            {source === "github" ? (
+              <Fragment key="github">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-repo`}>Repository</FieldLabel>
+                  <Input
+                    id={`${id}-repo`}
+                    name="repo"
+                    defaultValue={drafts.repo}
+                    placeholder="octo-org/web"
+                    required
+                    maxLength={140}
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...githubInvalid("repo")}
+                  />
+                  <FieldDescription>
+                    The pull request’s base repository on GitHub.com, as
+                    owner/repo.
+                  </FieldDescription>
+                  {githubFieldError("repo")}
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor={`${id}-number`}>
+                    Pull request number
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-number`}
+                    name="number"
+                    defaultValue={drafts.number}
+                    placeholder="42"
+                    required
+                    maxLength={16}
+                    inputMode="numeric"
+                    autoComplete="off"
+                    {...githubInvalid("number")}
+                  />
+                  {githubFieldError("number")}
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-event`}>Event</FieldLabel>
+                  <NativeSelect
+                    id={`${id}-event`}
+                    value={githubEvent}
+                    aria-describedby={`${id}-event-help`}
+                    onChange={(event) => {
+                      const next = event.target.value;
+                      setGithubEvent(
+                        next === "closed" || next === "reopened"
+                          ? next
+                          : "merged",
+                      );
+                      if (next === "reopened") setGithubStart("now");
+                      setGithubError(undefined);
+                    }}
+                  >
+                    {(["merged", "closed", "reopened"] as const).map(
+                      (value) => (
+                        <NativeSelectOption key={value} value={value}>
+                          {GITHUB_WATCH_EVENT_LABEL[value]}
+                        </NativeSelectOption>
+                      ),
+                    )}
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-event-help`}>
+                    {githubEvent === "reopened"
+                      ? "Counts only after a check has seen the pull request closed."
+                      : "A merge ends the Watch, whichever event it waits for."}
+                  </FieldDescription>
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-gh-start`}>Start</FieldLabel>
+                  <NativeSelect
+                    id={`${id}-gh-start`}
+                    value={githubStart}
+                    aria-describedby={`${id}-gh-start-help`}
+                    onChange={(event) => {
+                      setGithubStart(
+                        event.target.value === "includeCurrent"
+                          ? "includeCurrent"
+                          : "now",
+                      );
+                      setGithubError(undefined);
+                    }}
+                    {...githubInvalid("start")}
+                  >
+                    <NativeSelectOption value="now">
+                      Changes from now
+                    </NativeSelectOption>
+                    {githubEvent === "reopened" ? null : (
+                      <NativeSelectOption value="includeCurrent">
+                        Include its current state
+                      </NativeSelectOption>
+                    )}
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-gh-start-help`}>
+                    {GITHUB_START_HELP[githubStart]}
+                  </FieldDescription>
+                  {githubFieldError("start")}
+                </Field>
+              </Fragment>
+            ) : source === "slack" ? (
               <Fragment key="slack">
                 <Field>
                   <FieldLabel htmlFor={`${id}-channel`}>

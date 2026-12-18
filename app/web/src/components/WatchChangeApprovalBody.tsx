@@ -1,8 +1,14 @@
 import type { ReactNode } from "react";
 import type { WatchChangeApprovalBody as WatchChangeBody } from "@assistant/shared";
-import { jiraIssueHref, slackThreadHref } from "@assistant/shared/watches";
+import {
+  githubPullRequestHref,
+  jiraIssueHref,
+  slackThreadHref,
+} from "@assistant/shared/watches";
 import {
   formatWatchTime,
+  GITHUB_WATCH_EVENT_LABEL,
+  githubWatchLocator,
   WATCH_FREQUENCY_LABEL,
   WATCH_STATE_LABEL,
 } from "../lib/watches.ts";
@@ -16,6 +22,9 @@ const EFFECT: Partial<Record<WatchChangeBody["operation"], string>> = {
   delete:
     "Removing this Watch drops its history and any pending match. It does not stop a turn already added to chat.",
 };
+
+const GITHUB_RESUME =
+  "Resuming compares the pull request with the state the Watch last saw. A change made and undone during the pause isn't seen. It does not restore an archived session.";
 
 const SLACK_RESUME =
   "Resuming catches up from the existing checkpoint, including replies posted during the pause. It does not restore an archived session.";
@@ -54,30 +63,47 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
   const { operation, settings, target, before } = body;
   const { source } = settings;
   const slack = source.kind === "slackThreadReply";
-  const sourceHref = slack
-    ? slackThreadHref(source.channelId, source.threadTs)
-    : jiraIssueHref(source.site, source.issueKey);
-  const sourceText = slack
-    ? `${source.channelId} / ${source.threadTs}`
-    : `${source.site} / ${source.issueKey}`;
-  const filter = slack
-    ? (source.actorUserId ?? "Any other Slack user")
-    : (source.authorAccountId ?? "Any other Jira account");
-  const start = slack
-    ? source.start.kind === "afterRoot"
-      ? "After the thread root, including existing replies"
+  const github = source.kind === "githubPullRequestState";
+  const sourceHref = github
+    ? githubPullRequestHref(source.repo, source.number)
+    : slack
+      ? slackThreadHref(source.channelId, source.threadTs)
+      : jiraIssueHref(source.site, source.issueKey);
+  const sourceText = github
+    ? githubWatchLocator(source)
+    : slack
+      ? `${source.channelId} / ${source.threadTs}`
+      : `${source.site} / ${source.issueKey}`;
+  const filter = github
+    ? (GITHUB_WATCH_EVENT_LABEL[source.event] ?? "Unknown event")
+    : slack
+      ? (source.actorUserId ?? "Any other Slack user")
+      : (source.authorAccountId ?? "Any other Jira account");
+  const start = github
+    ? source.start.kind === "includeCurrent"
+      ? "Including the state when approved"
       : operation === "create"
         ? "From approval"
         : "From the original creation"
-    : source.start.kind === "afterComment"
-      ? `After comment ${source.start.commentId}`
-      : operation === "create"
-        ? "From creation"
-        : "From the original creation";
+    : slack
+      ? source.start.kind === "afterRoot"
+        ? "After the thread root, including existing replies"
+        : operation === "create"
+          ? "From approval"
+          : "From the original creation"
+      : source.start.kind === "afterComment"
+        ? `After comment ${source.start.commentId}`
+        : operation === "create"
+          ? "From creation"
+          : "From the original creation";
   const expiry = (ms: number | undefined) =>
     ms === undefined ? "No expiry" : formatWatchTime(ms);
   const effect =
-    slack && operation === "resume" ? SLACK_RESUME : EFFECT[operation];
+    operation === "resume" && github
+      ? GITHUB_RESUME
+      : slack && operation === "resume"
+        ? SLACK_RESUME
+        : EFFECT[operation];
   return (
     <div className="flex flex-col gap-2">
       <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -94,7 +120,11 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
             {target.sessionId}
           </div>
         </Fact>
-        <Fact label={slack ? "Slack thread" : "Jira issue"}>
+        <Fact
+          label={
+            github ? "Pull request" : slack ? "Slack thread" : "Jira issue"
+          }
+        >
           {sourceHref ? (
             <a
               href={sourceHref}
@@ -108,7 +138,11 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
             sourceText
           )}
         </Fact>
-        <Fact label={slack ? "Slack user filter" : "Author filter"}>
+        <Fact
+          label={
+            github ? "Event" : slack ? "Slack user filter" : "Author filter"
+          }
+        >
           {filter}
         </Fact>
         <Fact label="Start">{start}</Fact>
@@ -136,6 +170,15 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
         <p>
           Replies already in the thread count, so the first check can prompt the
           session right away.
+        </p>
+      ) : null}
+      {operation === "create" && github ? (
+        <p>
+          {source.start.kind === "includeCurrent"
+            ? "If the pull request is already in this state, approving prompts the session right away. "
+            : ""}
+          GitHub is checked about every five minutes, so a change undone between
+          checks isn't seen. A merge ends the Watch.
         </p>
       ) : null}
       {settings.pendingMatch ? (

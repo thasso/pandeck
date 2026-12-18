@@ -13,6 +13,7 @@ import type {
 import type { WatchSummary } from "@assistant/shared/watches";
 import {
   activeWatchesForSession,
+  githubWatchFields,
   localDateTimeValue,
   slackWatchFields,
   visibleWatches,
@@ -22,6 +23,7 @@ import {
   watchNeedsAttention,
   watchReplySeed,
   watchSettings,
+  watchSourceLabel,
 } from "./watches.ts";
 
 function summary(
@@ -328,5 +330,59 @@ describe("slackWatchFields", () => {
       [{ actorUserId: "B0123ABCD" }, "actor"],
     ] as const)
       expect(slackWatchFields({ ...draft, ...patch })).toMatchObject({ field });
+  });
+});
+
+describe("githubWatchFields", () => {
+  const draft = {
+    repo: " acme/web.site ",
+    number: " 42 ",
+    event: "closed" as const,
+    start: "now" as const,
+  };
+
+  it("sends exactly owner/repo and a number, trimmed, with the chosen event and start", () => {
+    expect(githubWatchFields(draft)).toEqual({
+      source: "githubPullRequestState",
+      repo: "acme/web.site",
+      number: 42,
+      event: "closed",
+      start: "now",
+    });
+    expect(
+      githubWatchFields({ ...draft, event: "merged", start: "includeCurrent" }),
+    ).toMatchObject({ event: "merged", start: "includeCurrent" });
+  });
+
+  it("refuses links, paths, bad numbers and a reopen that includes the current state", () => {
+    for (const [patch, field] of [
+      [{ repo: "https://github.com/acme/web" }, "repo"],
+      [{ repo: "acme/web/pull/42" }, "repo"],
+      [{ repo: "acme" }, "repo"],
+      [{ repo: "acme/.." }, "repo"],
+      [{ repo: "-acme/web" }, "repo"],
+      [{ number: "#42" }, "number"],
+      [{ number: "0" }, "number"],
+      [{ number: "042" }, "number"],
+      [{ number: "4.2" }, "number"],
+      [{ number: "" }, "number"],
+      [{ event: "reopened", start: "includeCurrent" }, "start"],
+    ] as const)
+      expect(githubWatchFields({ ...draft, ...patch })).toMatchObject({
+        field,
+      });
+    expect(
+      githubWatchFields({ ...draft, event: "reopened", start: "now" }),
+    ).toMatchObject({ event: "reopened", start: "now" });
+  });
+
+  it("names a pull request as owner/repo#number", () => {
+    expect(
+      watchSourceLabel({
+        kind: "githubPullRequestState",
+        repo: "acme/web",
+        number: 7,
+      }),
+    ).toBe("acme/web#7");
   });
 });

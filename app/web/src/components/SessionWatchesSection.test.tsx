@@ -130,9 +130,13 @@ function button(name: string) {
 it("waits for the topic, shows only this session's Watches and links each to its detail", () => {
   render(undefined);
   expect(host.textContent).toContain("Loading Watches");
-  expect(host.textContent).not.toContain("when a Jira comment arrives");
+  expect(host.textContent).not.toContain(
+    "when a Jira comment, Slack reply or GitHub pull request change arrives",
+  );
   render([elsewhere]);
-  expect(host.textContent).toContain("when a Jira comment arrives");
+  expect(host.textContent).toContain(
+    "when a Jira comment, Slack reply or GitHub pull request change arrives",
+  );
   expect(host.textContent).not.toContain(elsewhere.name);
   render([watch, elsewhere]);
   expect(host.textContent).toContain("Waiting to prompt the session");
@@ -502,4 +506,78 @@ it("sends only a Slack thread's exact fields, refuses inexact IDs in place, and 
   submit();
   expect(changeWatch).toHaveBeenCalledTimes(3);
   expect(changeWatch.mock.calls[2]).toEqual(changeWatch.mock.calls[0]);
+});
+it("sends a GitHub pull request's exact fields, refuses a link in place, and never includes the current state for a reopen", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const select = (id: string, value: string) => {
+    const element = document.querySelector<HTMLSelectElement>(
+      `select[id$="-${id}"]`,
+    )!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    return element;
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  named("issue")!.value = "TEST-42";
+  select("source", "github");
+  expect(named("issue")).toBeNull();
+  expect(named("repo")!.value).toBe("");
+  expect(named("number")!.value).toBe("");
+  expect(form.textContent).toContain("about every five minutes");
+  named("name")!.value = "Release merged";
+  named("prompt")!.value = "Start the release notes.";
+  named("repo")!.value = "https://github.com/acme/web";
+  named("number")!.value = "7";
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(named("repo")!.getAttribute("aria-invalid")).toBe("true");
+  expect(form.textContent).toContain("owner/repo");
+  named("repo")!.value = " acme/web ";
+  select("gh-start", "includeCurrent");
+  expect(form.textContent).toContain("prompts the session right away");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubPullRequestState",
+    name: "Release merged",
+    repo: "acme/web",
+    number: 7,
+    event: "merged",
+    start: "includeCurrent",
+    frequency: "once",
+    prompt: "Start the release notes.",
+  });
+  // A reopen can't include the current state: the option goes and the start
+  // falls back to changes from now.
+  const start = select("event", "reopened");
+  expect(start.value).toBe("reopened");
+  const ghStart = document.querySelector<HTMLSelectElement>(
+    'select[id$="-gh-start"]',
+  )!;
+  expect(ghStart.value).toBe("now");
+  expect(Array.from(ghStart.options).map((option) => option.value)).toEqual([
+    "now",
+  ]);
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith(
+    expect.objectContaining({ event: "reopened", start: "now" }),
+  );
+  // The other sources keep their own drafts.
+  select("source", "jira");
+  expect(named("issue")!.value).toBe("TEST-42");
+  select("source", "github");
+  expect(named("repo")!.value).toBe(" acme/web ");
+  expect(named("number")!.value).toBe("7");
 });

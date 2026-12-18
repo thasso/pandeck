@@ -410,6 +410,50 @@ is sent. A search scoped to no repository (`githubConfigForUnscopedSearch`)
 takes the gateway's PAT config with a 1.7 or newer edge; otherwise the local
 PAT, else the gateway when it covers anything.
 
+### Lifecycle reads
+
+A pull request's lifecycle state (open, closed without merging, merged) has its
+own narrow read for GitHub pull-request Watches (`watches/watchGithub.ts`, the
+read in `gitHosting.ts`). It needs Settings → GitHub enabled, in client mode
+too, and takes `githubConfigForRepo`'s route for the repository with no
+fallback: the local PAT, the gateway's App user config, or the gateway's
+PAT-request config. That last one is a request lane, not proof of the
+credential: the edge may answer it with the user's connection (`docs/github.md`,
+"The personal access token on the gateway"). It sends no tool tag.
+
+Before any pull-request read, a fresh `GET /user` proves the route's account
+(numeric ID and login). Through the gateway that read is never conditional, and
+the body's login must match the login the gateway answered under. Compatible
+checks in one batch share this proof. Nothing caches it across batches. The pull
+request comes from exactly one `GET /repos/{owner}/{repo}/pulls/{number}`. Its
+answer must come from the same route under the proven login. ETag revalidation
+under that principal may serve it. A 304 under another login is refused as an
+account change and not asked again. The answer must name the number, the base
+repository (ignoring case) and a node ID. `state`, `merged` and `merged_at` must
+read `open,false,null`, `closed,false,null` or `closed,true,<timestamp>`, the
+timestamp a real UTC calendar instant (no rolled-over date such as February 29
+of a common year). Anything else is refused, as is a 404; the read never falls
+back to a card, the merge commit or the general pull-request detail.
+
+A check stays current only while GitHub stays enabled, the repository resolves
+to the same route (the same gateway transport and lane, or the same local token,
+compared in memory), no answer on the lane shows another login, and the batch is
+not cancelled. A check that sees the gateway lane's latest login differ from the
+proven one ends that proof for every check of the batch sharing it, even if the
+login later returns; only a new batch proves the account again. Each request is
+checked again, together with the caller's dispatch guard (cooldown and budget
+reserve), right as it actually leaves: after the gateway queue wait and before
+every busy retry. A check that is no longer current sends nothing. An answer
+that arrives after cancellation is refused; an answer already in flight is not
+discarded for a guard that changed meanwhile. A throttled answer carries the
+latest deadline GitHub named: an exhausted window's reset, or a valid local
+`Retry-After` (the gateway does not forward it). Whole seconds and HTTP dates
+count when they lie in the future and at most about 24.8 days away, the longest
+delay a timer can hold; a longer, malformed or rolled-over value is no hint. A
+token rotated for the same account works on the next batch. Only the number,
+node ID, state and merge time are kept, never the title, body or links. Errors
+are fixed texts by kind; GitHub's text and the token never appear.
+
 ## Forgejo through the gateway (client mode)
 
 On a Pandeck server in gateway client mode, every Forgejo call goes through the

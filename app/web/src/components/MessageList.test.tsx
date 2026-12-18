@@ -1193,6 +1193,57 @@ describe("MessageList prompt origins", () => {
     ]);
   });
 
+  it("labels a GitHub Watch turn and links only a valid pull request locator", () => {
+    const pullRequest = {
+      kind: "githubPullRequestState",
+      repo: "acme/web",
+      number: 7,
+      event: "merged",
+      current: false,
+    } as const;
+    const origin = {
+      kind: "watch",
+      watchId: "w1",
+      eventId: "b1",
+      name: "Release merge",
+      count: 1,
+      pullRequest,
+    } as const;
+    render({
+      id: "watch-turn",
+      role: "user",
+      blocks: [{ kind: "text", text: "Start the release notes." }],
+      promptOrigin: origin,
+    });
+    const row = () =>
+      [...container.querySelectorAll("button")].find((button) =>
+        button
+          .getAttribute("aria-label")
+          ?.startsWith("GitHub Watch: Release merge:"),
+      );
+    expect(row()).toBeDefined();
+    act(() => row()!.click());
+    expect(container.textContent).toContain("Pull request observed");
+    const links = () =>
+      [...container.querySelectorAll('a[href^="https://"]')].map((link) =>
+        link.getAttribute("href"),
+      );
+    expect(links()).toEqual(["https://github.com/acme/web/pull/7"]);
+
+    render({
+      id: "watch-turn",
+      role: "user",
+      blocks: [{ kind: "text", text: "Start the release notes." }],
+      promptOrigin: {
+        ...origin,
+        pullRequest: { ...pullRequest, repo: "https://untrusted.test/x" },
+      },
+    });
+    if (!container.textContent?.includes("Pull request observed"))
+      act(() => row()!.click());
+    expect(links()).toEqual([]);
+  });
+
   function scheduledMessage(scheduleId: string): DisplayMessage {
     return {
       id: `scheduled-turn-${scheduleId}`,

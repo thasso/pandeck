@@ -3,11 +3,13 @@ import { AtlassianHttpError } from "../atlassian/atlassianFetch.ts";
 import { slackWatchQuotaStore } from "../db/slackWatchQuotaStore.ts";
 import {
   effectiveWatchState,
+  isGithubWatch,
   isJiraWatch,
   isSlackWatch,
   WATCH_INTERVAL_MS,
   watchExpired,
   watchStore,
+  type GithubWatchRecord,
   type JiraWatchCursor,
   type JiraWatchRecord,
   type SlackWatchRecord,
@@ -28,6 +30,7 @@ import {
   stillCurrent,
   targetState,
 } from "./watchCheckCommit.ts";
+import { checkGithubWatches } from "./watchGithubPolling.ts";
 import { connectSlackWatch } from "./watchSlack.ts";
 import { offerWatchDeliveries } from "./watchSlackOpenings.ts";
 import { makeSlackWatchCheck } from "./watchSlackPolling.ts";
@@ -270,6 +273,7 @@ export function makeWatchPoller(
   } = options;
   let jiraRunning = false;
   let slackRunning = false;
+  let githubRunning = false;
   const checkSlackWatches = makeSlackWatchCheck(connectSlack, now);
   let cooldownUntil = 0;
   const canDispatch = () => now() >= cooldownUntil;
@@ -385,6 +389,18 @@ export function makeWatchPoller(
       slackRunning = false;
     }
   };
+  const checkGithub = async (
+    rows: GithubWatchRecord[],
+    signal: AbortSignal,
+  ) => {
+    if (githubRunning || !rows.length) return;
+    githubRunning = true;
+    try {
+      await checkGithubWatches(rows, signal, now);
+    } finally {
+      githubRunning = false;
+    }
+  };
   return {
     async tick(signal) {
       if (signal.aborted) return;
@@ -394,6 +410,7 @@ export function makeWatchPoller(
       const results = await Promise.allSettled([
         checkJira(due.filter(isJiraWatch), signal),
         checkSlack(due.filter(isSlackWatch), signal),
+        checkGithub(due.filter(isGithubWatch), signal),
       ]);
       for (const result of results)
         if (result.status === "rejected") throw result.reason;

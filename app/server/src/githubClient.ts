@@ -81,9 +81,15 @@ export interface GithubGatewayAnswer {
 export interface GithubGatewayTransport {
   /** The login of the gateway's latest answer; null before any. */
   readonly login: string | null;
+  /**
+   * `beforeSend`, in-process only and never on the wire, runs synchronously
+   * right before each call leaves (after the queue, before every busy
+   * retry); a throw leaves that call unsent and rejects `send` with it.
+   */
   send(
     request: GithubGatewayRequest,
     signal?: AbortSignal,
+    beforeSend?: () => void,
   ): Promise<GithubGatewayAnswer>;
 }
 
@@ -115,11 +121,23 @@ export class GithubHttpError extends Error {
   readonly status: number;
   /** Untrusted response text, held only for parsing. Never log or display it. */
   declare readonly responseText?: string;
+  /**
+   * When GitHub asked to be retried (epoch ms), from a valid future
+   * `Retry-After` of at most about 24.8 days (the longest timer delay); the
+   * gateway does not forward that header.
+   */
+  readonly retryAt: number | undefined;
 
-  constructor(status: number, message: string, responseText?: string) {
+  constructor(
+    status: number,
+    message: string,
+    responseText?: string,
+    retryAt?: number,
+  ) {
     super(message);
     this.name = "GithubHttpError";
     this.status = status;
+    this.retryAt = retryAt;
     if (responseText !== undefined)
       Object.defineProperty(this, "responseText", {
         value: responseText.slice(0, 16 * 1024),
@@ -179,6 +197,48 @@ export class GithubOriginRefusal extends Error {
     this.name = "GithubOriginRefusal";
     this.kind = kind;
   }
+}
+
+/**
+ * A guarded request's revalidation (`304`) came back under another login
+ * than the one it was asked as: the request is not asked again. Fixed text.
+ */
+export class GithubPrincipalChanged extends Error {
+  constructor() {
+    super("GitHub answered the revalidation as another account.");
+    this.name = "GithubPrincipalChanged";
+  }
+}
+
+/**
+ * The longest `Retry-After` wait taken as a hint: the longest delay a timer
+ * can hold (2^31 - 1 ms, about 24.8 days; Node fires a longer one at once).
+ * That is far past any GitHub rate window, so a longer wait, such as one of
+ * decades, is not a hint.
+ */
+const MAX_RETRY_AFTER_MS = 2 ** 31 - 1;
+const HTTP_DATE =
+  /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+
+/**
+ * A `Retry-After` value, whole seconds or an IMF-fixdate, as an epoch-ms
+ * deadline after `now` and at most {@link MAX_RETRY_AFTER_MS} away, or
+ * undefined.
+ */
+function retryAfterAt(value: string | null, now: number): number | undefined {
+  if (value === null) return undefined;
+  const text = value.trim();
+  let at = NaN;
+  if (/^\d+$/.test(text)) at = now + Number(text) * 1_000;
+  else if (HTTP_DATE.test(text)) {
+    at = Date.parse(text);
+    // `Date.parse` rolls an impossible date or time (31 April, 24:00) over;
+    // only one that reads back the same, the weekday aside, is a date.
+    if (new Date(at).toUTCString().slice(5) !== text.slice(5)) return undefined;
+  }
+  return Number.isFinite(at) && at > now && at - now <= MAX_RETRY_AFTER_MS
+    ? at
+    : undefined;
 }
 
 function gatewayPrincipal(
@@ -256,6 +316,14 @@ export async function githubRequest<T>(
      * answering 409 with the id of the request already running is one.
      */
     acceptStatuses?: readonly number[];
+    /**
+     * Opt-in and in-process: runs synchronously right before each actual
+     * send (the local fetch; each gateway call after its queue wait and
+     * before every busy retry). A throw leaves that send unsent and rejects
+     * with it. A guarded gateway revalidation answered under another login
+     * is not re-asked: it rejects with {@link GithubPrincipalChanged}.
+     */
+    dispatchGuard?: () => void;
   } = {},
 ): Promise<GithubResponse<T>> {
   if ("token" in config && !config.token) {
@@ -321,6 +389,7 @@ export async function githubRequest<T>(
       status,
       `GitHub API returned HTTP ${status} for ${method} ${url.pathname}: ${text.slice(0, 400)}`,
       text,
+      retryAfterAt(header("retry-after"), Date.now()),
     );
   } else if (cacheKey && ok) {
     const etag = header("etag");
@@ -365,7 +434,11 @@ interface SentRequest {
   cached: CachedAnswer | undefined;
 }
 
-type RequestOptions = { body?: unknown; signal?: AbortSignal };
+type RequestOptions = {
+  body?: unknown;
+  signal?: AbortSignal;
+  dispatchGuard?: () => void;
+};
 
 async function sendWithToken(
   config: GithubTokenConfig,
@@ -398,6 +471,7 @@ async function sendWithToken(
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
   let current = url;
+  options.dispatchGuard?.();
   let res = await send(current);
   // Stateless: a redirect is followed here, by code, and only within the
   // API's origin; the token never goes anywhere else (Task-1449). Each
@@ -574,13 +648,19 @@ async function sendThroughGateway(
   let answer = await config.gateway.send(
     cached ? { ...request, ifNoneMatch: cached.etag } : request,
     options.signal,
+    options.dispatchGuard,
   );
   if (
     answer.status === 304 &&
     (!cached || gatewayPrincipal(config, answer.login) !== asked)
   ) {
+    if (cached && options.dispatchGuard) throw new GithubPrincipalChanged();
     cached = undefined;
-    answer = await config.gateway.send(request, options.signal);
+    answer = await config.gateway.send(
+      request,
+      options.signal,
+      options.dispatchGuard,
+    );
   }
   const headers = answer.headers;
   return {
@@ -684,6 +764,121 @@ async function gatewayLogin(
   } catch {
     return null;
   }
+}
+
+/** A GitHub login as `/user` spells it. */
+const GITHUB_LOGIN = /^[A-Za-z0-9-]{1,39}$/;
+
+/** A GitHub account that answered `GET /user`: its numeric ID and login. */
+interface GithubAccount {
+  id: number;
+  login: string;
+}
+
+/** `GET /user` answered without proving one account. Fixed text. */
+export class GithubAccountUnproven extends Error {
+  constructor() {
+    super("GitHub didn't identify the connected account.");
+    this.name = "GithubAccountUnproven";
+  }
+}
+
+/**
+ * The account `config` authenticates as, from a fresh `GET /user`, or a THROW:
+ * a {@link GithubHttpError} (no body in its message) for a GitHub status, and
+ * {@link GithubAccountUnproven} for a body that is not JSON or lacks a
+ * positive safe integer `id` and a login. Nothing is cached. Through the
+ * gateway the request goes straight to the transport, without `If-None-Match`,
+ * so no 304 answers from another login's body, and the body's login must
+ * equal, ignoring case, the login the gateway answered under. Its rate
+ * headers are recorded as {@link githubRequest} records them. A stateless
+ * config is refused: it has no principal to bind. `dispatchGuard` is
+ * {@link githubRequest}'s. An answer that arrives once `signal` fired
+ * rejects with its reason.
+ */
+export async function readAuthenticatedAccount(
+  config: GithubApiConfig,
+  signal?: AbortSignal,
+  dispatchGuard?: () => void,
+): Promise<GithubAccount> {
+  if (isStateless(config)) throw new GithubOriginRefusal("url");
+  let body: unknown;
+  if ("token" in config) {
+    try {
+      body = (
+        await githubRequest<unknown>(config, "GET", "/user", {
+          ...(signal !== undefined ? { signal } : {}),
+          ...(dispatchGuard !== undefined ? { dispatchGuard } : {}),
+        })
+      ).data;
+    } catch (err) {
+      if (err instanceof SyntaxError) throw new GithubAccountUnproven();
+      throw err;
+    }
+  } else {
+    const answer = await config.gateway.send(
+      { method: "GET", path: "/user", query: {} },
+      signal,
+      dispatchGuard,
+    );
+    const header = (name: string) =>
+      Object.hasOwn(answer.headers, name)
+        ? (answer.headers[name] ?? null)
+        : null;
+    const remaining = numberOrNull(header("x-ratelimit-remaining"));
+    const reset = numberOrNull(header("x-ratelimit-reset"));
+    if (remaining !== null && reset !== null)
+      recordCoreRateLimit(
+        gatewayPrincipal(config, answer.login),
+        header("x-ratelimit-resource") ?? "core",
+        remaining,
+        reset * 1_000,
+      );
+    signal?.throwIfAborted();
+    if (answer.status < 200 || answer.status >= 300)
+      throw new GithubHttpError(
+        answer.status,
+        `GitHub API returned HTTP ${answer.status} for GET /user`,
+        answer.body,
+      );
+    try {
+      body = JSON.parse(answer.body) as unknown;
+    } catch {
+      throw new GithubAccountUnproven();
+    }
+    const login = (body as { login?: unknown } | null)?.login;
+    if (
+      typeof login !== "string" ||
+      login.toLowerCase() !== answer.login.toLowerCase()
+    )
+      throw new GithubAccountUnproven();
+  }
+  signal?.throwIfAborted();
+  const { id, login } = (body ?? {}) as { id?: unknown; login?: unknown };
+  if (
+    typeof id !== "number" ||
+    !Number.isSafeInteger(id) ||
+    id <= 0 ||
+    typeof login !== "string" ||
+    !GITHUB_LOGIN.test(login)
+  )
+    throw new GithubAccountUnproven();
+  return { id, login };
+}
+
+/**
+ * Whether a response's `principal` ({@link GithubResponse}) is `config`'s own
+ * when its account is `login`: the token config's token, or the gateway
+ * config's route under exactly that login (ignoring case), never the
+ * transport's latest login. A stateless config has no principal to match.
+ */
+export function githubAnswerIsFrom(
+  config: GithubApiConfig,
+  principal: string,
+  login: string,
+): boolean {
+  if ("token" in config) return !config.stateless && principal === config.token;
+  return principal === gatewayPrincipal(config, login);
 }
 
 /** How long {@link readIssueText} may take: it only enriches a card. */

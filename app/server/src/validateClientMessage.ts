@@ -46,6 +46,9 @@ import {
 import { scheduleTargetShapeError } from "@assistant/shared/schedules";
 import { isJiraMutationItemIndex } from "@assistant/shared/jiraMutation";
 import {
+  GITHUB_WATCH_EVENTS,
+  githubWatchRepo,
+  isGithubWatchNumber,
   SLACK_CHANNEL_ID,
   SLACK_TS,
   SLACK_USER_ID,
@@ -293,11 +296,25 @@ const SLACK_CREATE_KEYS = new Set([
   "start",
 ]);
 
-/** One source's fields only: a create mixing Jira and Slack fields is refused. */
+const GITHUB_CREATE_KEYS = new Set([
+  ...CREATE_SETTINGS,
+  "source",
+  "repo",
+  "number",
+  "event",
+  "start",
+]);
+
+/** One source's fields only: a create mixing sources' fields is refused. */
 function watchCreateShape(command: Record<string, unknown>): boolean {
   const slack = command.source === "slackThreadReply";
-  if (command.source !== undefined && !slack) return false;
-  const keys = slack ? SLACK_CREATE_KEYS : JIRA_CREATE_KEYS;
+  const github = command.source === "githubPullRequestState";
+  if (command.source !== undefined && !slack && !github) return false;
+  const keys = github
+    ? GITHUB_CREATE_KEYS
+    : slack
+      ? SLACK_CREATE_KEYS
+      : JIRA_CREATE_KEYS;
   if (Object.keys(command).some((key) => !keys.has(key))) return false;
   const settings =
     typeof command.sessionId === "string" &&
@@ -312,6 +329,14 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
       (typeof command.expiresAtMs === "number" &&
         Number.isSafeInteger(command.expiresAtMs)));
   if (!settings) return false;
+  if (github)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      isGithubWatchNumber(command.number) &&
+      GITHUB_WATCH_EVENTS.some((event) => event === command.event) &&
+      (command.start === "now" ||
+        (command.start === "includeCurrent" && command.event !== "reopened"))
+    );
   if (slack)
     return (
       typeof command.channelId === "string" &&

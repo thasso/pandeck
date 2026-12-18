@@ -1,0 +1,146 @@
+/**
+ * The lifecycle state is read only from a complete, consistent answer for
+ * exactly the pull request asked for: `open,false,null`, `closed,false,null`
+ * or `closed,true,<timestamp>`, same number, same base repository ignoring
+ * case, a bounded node ID. Everything else is refused, never defaulted.
+ */
+import { expect, test } from "vitest";
+import {
+  GithubLifecycleRefusal,
+  parseGithubPullRequestLifecycle,
+} from "./githubPullRequestLifecycle.ts";
+
+const expected = { owner: "acme", repo: "web", number: 7 };
+
+function pull(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    number: 7,
+    node_id: "PR_kwDOAbc123",
+    state: "open",
+    merged: false,
+    merged_at: null,
+    title: "SECRET-TITLE",
+    body: "SECRET-BODY",
+    html_url: "https://elsewhere.example/acme/web/pull/7",
+    merge_commit_sha: "0123456789abcdef0123456789abcdef01234567",
+    base: { repo: { full_name: "Acme/Web" } },
+    ...over,
+  };
+}
+
+test("the three consistent answers prove open, closed and merged, keeping only the minimal projection", () => {
+  expect(parseGithubPullRequestLifecycle(pull(), expected)).toEqual({
+    number: 7,
+    nodeId: "PR_kwDOAbc123",
+    state: "open",
+  });
+  expect(
+    parseGithubPullRequestLifecycle(pull({ state: "closed" }), expected),
+  ).toEqual({ number: 7, nodeId: "PR_kwDOAbc123", state: "closed" });
+  expect(
+    parseGithubPullRequestLifecycle(
+      pull({
+        state: "closed",
+        merged: true,
+        merged_at: "2026-12-01T10:20:30Z",
+      }),
+      expected,
+    ),
+  ).toEqual({
+    number: 7,
+    nodeId: "PR_kwDOAbc123",
+    state: "merged",
+    mergedAt: Date.parse("2026-12-01T10:20:30Z"),
+  });
+});
+
+test.each<[string, unknown]>([
+  [
+    "open but merged",
+    pull({ merged: true, merged_at: "2026-12-01T10:20:30Z" }),
+  ],
+  ["merged without a time", pull({ state: "closed", merged: true })],
+  [
+    "closed unmerged with a merge time",
+    pull({ state: "closed", merged_at: "2026-12-01T10:20:30Z" }),
+  ],
+  ["open with a merge time", pull({ merged_at: "2026-12-01T10:20:30Z" })],
+  ["no merged flag", pull({ merged: undefined })],
+  ["merged as a string", pull({ merged: "false" })],
+  [
+    "no merged_at field",
+    (() => {
+      const p = pull();
+      delete p.merged_at;
+      return p;
+    })(),
+  ],
+  ["a state GitHub doesn't answer", pull({ state: "merged" })],
+  [
+    "an unparsable merge time",
+    pull({ state: "closed", merged: true, merged_at: "yesterday" }),
+  ],
+  [
+    "an impossible merge time",
+    pull({ state: "closed", merged: true, merged_at: "2026-13-45T99:99:99Z" }),
+  ],
+  ["another number", pull({ number: 8 })],
+  ["the number as a string", pull({ number: "7" })],
+  [
+    "another base repository",
+    pull({ base: { repo: { full_name: "acme/api" } } }),
+  ],
+  ["a fork's name", pull({ base: { repo: { full_name: "other/web" } } })],
+  ["no base repository", pull({ base: { repo: null } })],
+  ["no base", pull({ base: undefined })],
+  ["no node ID", pull({ node_id: undefined })],
+  ["an empty node ID", pull({ node_id: "" })],
+  ["an unbounded node ID", pull({ node_id: "x".repeat(129) })],
+  ["a node ID with spaces", pull({ node_id: "PR 1" })],
+  ["a list", [pull()]],
+  ["null", null],
+  ["a string", "open"],
+])("refuses %s", (_name, data) => {
+  let thrown: unknown;
+  try {
+    parseGithubPullRequestLifecycle(data, expected);
+  } catch (err) {
+    thrown = err;
+  }
+  expect(thrown).toBeInstanceOf(GithubLifecycleRefusal);
+  expect((thrown as GithubLifecycleRefusal).kind).toBe("evidence");
+  expect(String((thrown as Error).message)).not.toMatch(/SECRET|elsewhere/);
+});
+
+test.each([
+  "2026-02-29T04:30:00Z",
+  "2025-02-29T00:00:00Z",
+  "2100-02-29T00:00:00Z",
+  "2026-04-31T12:00:00Z",
+  "2026-00-10T12:00:00Z",
+  "2026-12-00T12:00:00Z",
+  "2026-12-01T24:00:00Z",
+  "2026-12-01T23:60:00Z",
+  "2026-12-01T23:59:60Z",
+])("refuses the impossible merge time %s rather than normalizing it", (at) => {
+  expect(() =>
+    parseGithubPullRequestLifecycle(
+      pull({ state: "closed", merged: true, merged_at: at }),
+      expected,
+    ),
+  ).toThrow(GithubLifecycleRefusal);
+});
+
+test.each([
+  ["2024-02-29T23:59:59Z", Date.UTC(2024, 1, 29, 23, 59, 59)],
+  ["2000-02-29T00:00:00Z", Date.UTC(2000, 1, 29)],
+  ["2026-12-31T23:59:59.5Z", Date.UTC(2026, 11, 31, 23, 59, 59, 500)],
+  ["2026-01-01T00:00:00.123456Z", Date.UTC(2026, 0, 1, 0, 0, 0, 123)],
+])("keeps the valid merge time %s", (at, ms) => {
+  expect(
+    parseGithubPullRequestLifecycle(
+      pull({ state: "closed", merged: true, merged_at: at }),
+      expected,
+    ).mergedAt,
+  ).toBe(ms);
+});

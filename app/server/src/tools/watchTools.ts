@@ -1,4 +1,7 @@
 import {
+  GITHUB_WATCH_EVENTS,
+  githubWatchRepo,
+  isGithubWatchNumber,
   SLACK_CHANNEL_ID,
   SLACK_TS,
   SLACK_USER_ID,
@@ -96,8 +99,7 @@ const editFields = {
     type: "string",
     minLength: 1,
     maxLength: 8000,
-    description:
-      "A self-contained prompt to send when a comment or reply matches.",
+    description: "A self-contained prompt to send when the Watch matches.",
   },
   frequency: { type: "string", enum: FREQUENCIES },
   expiresAtMs: {
@@ -159,6 +161,31 @@ const slackCreateFields = {
       "now: only replies after the Watch is created. afterRoot: replies already in the thread match too.",
   },
 };
+const githubCreateFields = {
+  ...editFields,
+  targetSessionId: targetSchema,
+  source: { type: "string", const: "githubPullRequestState" },
+  repo: {
+    type: "string",
+    minLength: 3,
+    maxLength: 140,
+    description: "The pull request's GitHub.com base repository as owner/repo.",
+  },
+  number: { type: "integer", minimum: 1, description: "Pull request number." },
+  event: {
+    type: "string",
+    enum: GITHUB_WATCH_EVENTS,
+    description:
+      "merged; closed (without merging); reopened (after a close the Watch saw). Checked about every 5 minutes, so a close and reopen between checks can be missed. A merge ends the Watch.",
+  },
+  start: {
+    type: "string",
+    enum: ["now", "includeCurrent"],
+    default: "now",
+    description:
+      "now: only changes after creation. includeCurrent: an already merged or closed pull request matches at once; not for reopened.",
+  },
+};
 const readFields = {
   id: idSchema,
   targetSessionId: targetSchema,
@@ -197,8 +224,36 @@ function createRequest(
   caller: string,
   fields: Record<string, unknown>,
 ): AgentWatchOperation {
+  if (fields.source === "githubPullRequestState") {
+    exact(fields, ["operation", ...Object.keys(githubCreateFields)]);
+    if (!githubWatchRepo(fields.repo))
+      throw new Error("repo must be owner/repo.");
+    if (!isGithubWatchNumber(fields.number))
+      throw new Error("number must be a positive whole number.");
+    const event = oneOf(fields.event, "event", GITHUB_WATCH_EVENTS);
+    const start =
+      fields.start === undefined
+        ? "now"
+        : oneOf(fields.start, "start", ["now", "includeCurrent"] as const);
+    if (event === "reopened" && start === "includeCurrent")
+      throw new Error("start includeCurrent can't be used with reopened.");
+    return {
+      operation: "create",
+      command: {
+        ...createSettings(caller, fields),
+        source: "githubPullRequestState",
+        repo: fields.repo as string,
+        number: fields.number,
+        event,
+        start,
+      },
+    };
+  }
   if (fields.source !== undefined) {
-    oneOf(fields.source, "source", ["slackThreadReply"] as const);
+    oneOf(fields.source, "source", [
+      "slackThreadReply",
+      "githubPullRequestState",
+    ] as const);
     exact(fields, ["operation", ...Object.keys(slackCreateFields)]);
     const actor = fields.actorUserId;
     return {
@@ -318,7 +373,7 @@ const read = defineAgentTool({
   description:
     "List Watches for this session or one named visible target, or read a Watch by ID with its prompt, source settings, version and bounded match history. Do not combine an ID with list filters.",
   searchHint:
-    "watch Jira comments Slack thread replies events pending prompt list inspect",
+    "watch Jira comments Slack thread replies GitHub pull request events pending prompt list inspect",
   parameters: {
     type: "object",
     additionalProperties: false,
@@ -381,11 +436,18 @@ const read = defineAgentTool({
                 site: definition.source.site,
                 issueKey: definition.source.issueKey,
               }
-            : {
-                kind: definition.source.kind,
-                channelId: definition.source.channelId,
-                threadTs: definition.source.threadTs,
-              },
+            : definition.source.kind === "slackThreadReply"
+              ? {
+                  kind: definition.source.kind,
+                  channelId: definition.source.channelId,
+                  threadTs: definition.source.threadTs,
+                }
+              : {
+                  kind: definition.source.kind,
+                  repo: definition.source.repo,
+                  number: definition.source.number,
+                  event: definition.source.event,
+                },
         lastCheckedAtMs: progress.lastCheckedAtMs,
         checkFailed: progress.checkError !== undefined,
         delivery: progress.delivery?.state,
@@ -403,9 +465,9 @@ const manage = defineAgentTool({
   name: "watch_manage",
   label: "Watches: Manage",
   description:
-    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, or with source slackThreadReply an exact Slack thread's replies on the connected personal account, and prompts an existing session on a match, not on a timer. It never writes to Jira or Slack. Create defaults to this session. The source, author or user filter and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
+    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, with source slackThreadReply an exact Slack thread's replies on the connected personal account, or with source githubPullRequestState one GitHub.com pull request's merge, close or reopen, and prompts an existing session on a match, not on a timer. It never writes to Jira, Slack or GitHub. Create defaults to this session. The source, author or user filter, event and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
   searchHint:
-    "watch wait for Jira ticket comment Slack thread reply event wake notify once continuous",
+    "watch wait for Jira ticket comment Slack thread reply GitHub pull request merged closed reopened event wake notify once continuous",
   parameters: {
     type: "object",
     additionalProperties: false,
@@ -425,6 +487,15 @@ const manage = defineAgentTool({
             "prompt",
             "channelId",
             "threadTs",
+            "frequency",
+          ]),
+          variant("create", githubCreateFields, [
+            "source",
+            "name",
+            "prompt",
+            "repo",
+            "number",
+            "event",
             "frequency",
           ]),
           variant(

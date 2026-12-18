@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import {
   watchHasPendingMatch,
+  type GithubPullRequestWatchSource,
   type JiraWatchSource,
   type SlackThreadWatchSource,
   type WatchDetail,
   type WatchHistoryEntry,
+  type WatchMatchBatch,
   type WatchSummary,
 } from "@assistant/shared/watches";
 import type { StateDigestEntry } from "@assistant/shared";
@@ -25,7 +27,10 @@ export interface JiraWatchCursor {
 }
 
 type SlackWatchCursor = { ts: string };
-export type WatchCursor = JiraWatchCursor | SlackWatchCursor;
+/** The last pull request state a GitHub Watch proved; merged is final. */
+export type GithubWatchCursor = { prState: "open" | "closed" | "merged" };
+export type WatchCursor =
+  JiraWatchCursor | SlackWatchCursor | GithubWatchCursor;
 type DefinitionSettings = Pick<
   WatchSummary,
   "name" | "frequency" | "expiresAtMs"
@@ -43,11 +48,26 @@ export type SlackWatchDefinition = DefinitionSettings & {
   authority: SlackWatchBinding;
 };
 
-export type WatchDefinition = JiraWatchDefinition | SlackWatchDefinition;
+/**
+ * The route and numeric account proven at creation, and the pull request's
+ * GitHub node ID: private, never in a summary, detail or approval card.
+ */
+export type GithubWatchDefinition = DefinitionSettings & {
+  source: GithubPullRequestWatchSource;
+  authority: {
+    route: "local-pat" | "gateway-app" | "gateway-pat";
+    accountId: number;
+    login: string;
+  };
+  pullRequestNodeId: string;
+};
+
+export type WatchDefinition =
+  JiraWatchDefinition | SlackWatchDefinition | GithubWatchDefinition;
 
 type Progress = Pick<
   WatchSummary,
-  "lastCheckedAtMs" | "checkError" | "lastMatch" | "delivery"
+  "lastCheckedAtMs" | "checkError" | "lastMatch" | "delivery" | "endedBy"
 > & {
   cursor: WatchCursor;
   failures?: number;
@@ -84,6 +104,11 @@ export type SlackWatchRecord = WatchRecord & {
   progress: Progress & { cursor: SlackWatchCursor };
 };
 
+export type GithubWatchRecord = WatchRecord & {
+  definition: GithubWatchDefinition;
+  progress: Progress & { cursor: GithubWatchCursor };
+};
+
 export function isJiraWatch(row: WatchRecord): row is JiraWatchRecord {
   return (
     row.definition.source.kind === "jiraComment" &&
@@ -95,6 +120,13 @@ export function isSlackWatch(row: WatchRecord): row is SlackWatchRecord {
   return (
     row.definition.source.kind === "slackThreadReply" &&
     "ts" in row.progress.cursor
+  );
+}
+
+export function isGithubWatch(row: WatchRecord): row is GithubWatchRecord {
+  return (
+    row.definition.source.kind === "githubPullRequestState" &&
+    "prState" in row.progress.cursor
   );
 }
 
@@ -195,6 +227,10 @@ function insert(
   definition: WatchDefinition,
   cursor: WatchCursor,
   now: number,
+  initial: { nextCheckAtMs: number; progress: Progress } = {
+    nextCheckAtMs: now,
+    progress: { cursor },
+  },
 ): string {
   return write((touched) => {
     const db = getDb();
@@ -213,10 +249,11 @@ function insert(
     ).run(
       id,
       sessionId,
-      now,
+      initial.nextCheckAtMs,
       JSON.stringify(definition),
-      JSON.stringify({ cursor }),
+      JSON.stringify(initial.progress),
     );
+    recordHistory(id, initial.progress);
     touched.add(id);
     return id;
   });
@@ -245,6 +282,31 @@ function createSlack(
       ? threadTs
       : clock;
   return insert(sessionId, definition, { ts }, now);
+}
+
+/**
+ * Internal only: the caller proved the account, the pull request and its
+ * state at admission. The baseline is that state, checked again after one
+ * interval; a match owed at creation is pending in the same transaction.
+ */
+function createGithub(
+  sessionId: string,
+  definition: GithubWatchDefinition,
+  cursor: GithubWatchCursor,
+  now: number,
+  nextCheckAtMs: number,
+  match?: WatchMatchBatch,
+): string {
+  return insert(sessionId, definition, cursor, now, {
+    nextCheckAtMs,
+    progress: {
+      cursor,
+      lastCheckedAtMs: now,
+      ...(match
+        ? { lastMatch: match, delivery: { state: "pending", atMs: now } }
+        : {}),
+    },
+  });
 }
 
 /** Keep the batch's newest outcome as its history entry, newest 20 kept. */
@@ -401,11 +463,13 @@ function summaryOf({
             issueKey: source.issueKey,
             issueId: source.issueId,
           }
-        : {
-            kind: source.kind,
-            channelId: source.channelId,
-            threadTs: source.threadTs,
-          },
+        : source.kind === "slackThreadReply"
+          ? {
+              kind: source.kind,
+              channelId: source.channelId,
+              threadTs: source.threadTs,
+            }
+          : { kind: source.kind, repo: source.repo, number: source.number },
     frequency: definition.frequency,
     ...(definition.expiresAtMs === undefined
       ? {}
@@ -416,6 +480,7 @@ function summaryOf({
     ...(progress.checkError ? { checkError: progress.checkError } : {}),
     ...(progress.lastMatch ? { lastMatch: progress.lastMatch } : {}),
     ...(progress.delivery ? { delivery: progress.delivery } : {}),
+    ...(progress.endedBy ? { endedBy: progress.endedBy } : {}),
   };
 }
 
@@ -484,6 +549,7 @@ export const watchStore = {
   forSession,
   create,
   createSlack,
+  createGithub,
   save,
   saveDefinition,
   remove,

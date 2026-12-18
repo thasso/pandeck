@@ -221,6 +221,11 @@ operation:
   gateway's page. The token stays stored: removing the token does not repair the
   connection.
 
+A GitHub pull request Watch reads on the pull-request lane
+([GitHub pull request state](watches.md#github-pull-request-state)). Through the
+gateway's PAT-request config it binds the requested lane and the account
+`GET /user` proved, not the credential the edge chose for the request.
+
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against
 GitHub's size and blob sha and never truncated: 25 MiB by default, `maxBytes` up

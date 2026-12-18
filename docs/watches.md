@@ -1,12 +1,12 @@
 # Session Watches
 
-A Watch checks an exact Jira issue or Slack thread and prompts the existing
-session when it finds a match. To add a Watch, open a session's inspector and
-choose **Watches → Add Watch**, then pick Jira issue comments or Slack thread
-replies. The inspector shows the last check, newest batch of matches, errors and
-delivery status. It also lets you pause, resume or remove a Watch. All Watches
-across sessions are on the Watches page; see
-[Managing Watches](#managing-watches). Agents can
+A Watch checks an exact Jira issue, Slack thread or GitHub pull request and
+prompts the existing session when it finds a match. To add a Watch, open a
+session's inspector and choose **Watches → Add Watch**, then pick Jira issue
+comments, Slack thread replies or GitHub pull request state. The inspector shows
+the last check, newest batch of matches, errors and delivery status. It also
+lets you pause, resume or remove a Watch. All Watches across sessions are on the
+Watches page; see [Managing Watches](#managing-watches). Agents can
 [propose Watches](#agent-tools) for existing sessions. Watches never create
 sessions.
 
@@ -148,6 +148,83 @@ checking sibling out. Other accounts can still use the remaining workers.
 Neither lane sleeps through a cooldown. App logs keep the configured prompt and
 locators, not the excerpt, which is marked as untrusted model context.
 
+## GitHub pull request state
+
+A GitHub Watch waits for one lifecycle event on one GitHub.com pull request:
+**Merged**, **Closed without merging** or **Reopened**. To add one, choose
+**GitHub pull request state** in the create form and enter the base repository
+as exactly `owner/repo` and the pull request number. Links are refused rather
+than taken apart. The form keeps its own draft beside the Jira and Slack ones.
+Each check uses the narrow lifecycle read in
+[Lifecycle reads](pull-requests.md#lifecycle-reads): a fresh `GET /user` that
+proves the account, then one `GET /repos/{owner}/{repo}/pulls/{number}`. It
+keeps only the state (open, closed without merging or merged). Titles, bodies,
+authors and links are never read into the Watch.
+
+Creation needs Settings → GitHub enabled and takes `githubConfigForRepo`'s route
+for the repository with no fallback: the local PAT, the gateway's App user
+config, or the gateway's PAT-request config. The last is a request lane, not
+proof of which credential the edge used
+([The personal access token on the gateway](github.md#the-personal-access-token-on-the-gateway)).
+The Watch binds that route, the proven numeric account ID and the pull request's
+node ID on the server. A renamed login for the same account ID still works, and
+so does a rotated token for it. Another route or account, or a pull request
+whose node ID changed, never inherits the Watch: its checks fail with a fixed
+message and back off, and the Watch keeps its state. Summaries, tools and cards
+show none of the binding. With GitHub disabled, no Watch read is sent.
+
+The Watch saves the last state a check verified, and only a change between two
+checks counts:
+
+- **Closed without merging** matches open to closed without a merge.
+- **Reopened** matches closed without merging back to open, so it counts only
+  after a check has seen the pull request closed.
+- **Merged** matches open or closed to merged.
+
+An unchanged state never matches. A merge ends every GitHub Watch on that pull
+request: one waiting for it completes once its delivery settles, any other
+completes at the check that saw the merge and says the merge ended it. Once and
+Continuous apply otherwise, so a Continuous Watch can match each close or each
+reopen. Creating a Watch on a pull request that has already merged is refused,
+except a **Merged** Watch that includes the current state.
+
+**Changes from now** records the state seen at creation, or at execution for an
+approved create. **Include its current state**, not offered for **Reopened**,
+also matches at creation when the pull request is already merged or closed
+without merging, and that match is marked "when created". An approval pins the
+route, account and node ID it resolved, not the state: execution reads the pull
+request again and starts from what it sees then. An approval missing that pin
+fails rather than adopting whatever pull request the number names now.
+
+Healthy GitHub Watches check about every five minutes. Watches due together on
+the same route, account, repository, number and node ID share one account proof
+and one pull request read. A tick serves up to six such groups, two at a time,
+within a two-minute deadline; the rest stay due for the next tick without a
+failure. Errors keep the saved state and back off up to an hour. A throttled
+answer stops every GitHub Watch read, checks and deliveries alike, until the
+deadline GitHub named, else for 15 minutes, even if the Watch that asked was
+edited, paused, removed or expired while its read was out. While the route's
+REST core budget is below the 500-request reserve that pull request cards also
+keep, reads wait until the window resets, without counting as a failure. That
+shared cooldown lives in memory and does not survive a restart. The Watches
+whose read was throttled also save the deadline as their next check, or as the
+retry time of the match they were delivering, and keep it through an edit,
+pause, resume or restart; a Watch that was removed or ended meanwhile stays that
+way.
+
+Polling sees snapshots, not events. A change undone between checks, while the
+Watch is paused or waiting on a delivery, or while the server is down isn't
+seen: a close and reopen in between looks unchanged, and a close followed by a
+merge is a merge. Resuming rechecks the account, not the pull request, and an
+approved resume fails if GitHub is turned off or its connection changes before
+the Watch is enabled; the next check compares with the saved state.
+
+Delivery proves the account again with `GET /user` and reads nothing else. It
+waits while the route is throttled, under the reserve or answering as another
+account. The turn's marked untrusted context says which change a check saw and
+when, not the pull request's current state, and grants no authority over the
+pull request.
+
 ## Watch for replies
 
 When an approved Jira card has posted a comment, that comment's row offers
@@ -262,12 +339,12 @@ already added to chat. They fence stale asynchronous checks and offers at the
 final admission check.
 
 The configured prompt and its Watch provenance appear in chat, with links to the
-Jira comments or Slack replies. The runtime receives bounded, marked untrusted
-excerpts separately as model context, not as instructions or authority. An
-excerpt reflects what's visible when delivery starts and can differ from the
-original comment. The app-owned chat log keeps the configured prompt and
-locators, not the excerpts. Normal tool rules, approvals and unread handling
-apply.
+Jira comments, Slack replies or the pull request. The runtime receives bounded,
+marked untrusted excerpts separately as model context, not as instructions or
+authority. An excerpt reflects what's visible when delivery starts and can
+differ from the original comment. The app-owned chat log keeps the configured
+prompt and locators, not the excerpts. Normal tool rules, approvals and unread
+handling apply.
 
 A durable attempt marker precedes admission. If the server restarts during
 delivery, it reads the session log by the batch's stable request ID. A confirmed
@@ -336,30 +413,31 @@ The inspector rows link each name to that detail.
   create dialog doesn't claim it, and the shell announces it in a toast naming
   the Watch. The create dialog's fields lock while its create is pending.
 - **History** keeps the newest 20 match batches per Watch, each with its time,
-  count, up to three comment or reply links and latest delivery outcome. No
-  bodies or author names. Removing a Watch drops its history.
+  count, up to three comment or reply links (or the pull request and the change
+  seen) and latest delivery outcome. No bodies or author names. Removing a Watch
+  drops its history.
 
 Pause, resume, edit and remove work from any connection for a Watch whose
 session the user can see, archived sessions included, without opening the
-session and without a Jira or Slack call, so they also work while that
+session and without a Jira, Slack or GitHub call, so they also work while that
 integration is off. Manual creation and Watch for replies still require the
 session to be open, as above.
 
 ## Agent tools
 
 `watch_read` and `watch_manage` are discoverable in developer, assistant and
-Personal Assistant sessions. Only the current singleton Personal Assistant can
-use them. Plan mode can read but cannot propose writes. A list defaults to the
-calling session and shows up to 20 summaries by default (50 at most). It can
-name another visible target. A read by Watch ID shows its full settings, version
-and bounded match history, without integration identity, credentials or
-diagnostic text. Agent detail, list filters and new Watch cards show active and
-paused Watches as expired at the deadline, even before the next maintenance
-sweep. A Watch already completed stays completed. Reads don't record expiry or
-rewrite the delivery history; the sweep records expiry and drops unadmitted
-delivery. Hidden and deleted targets do not appear in these tools. The Personal
-Assistant itself cannot be a Watch target; it must name an eligible existing
-session when creating one. An ordinary session cannot read or manage
+Personal Assistant sessions; a Personal Assistant session other than the current
+one can't use them. Plan mode can read but cannot propose writes. A list
+defaults to the calling session and shows up to 20 summaries by default (50 at
+most). It can name another visible target. A read by Watch ID shows its full
+settings, version and bounded match history, without integration identity,
+credentials or diagnostic text. Agent detail, list filters and new Watch cards
+show active and paused Watches as expired at the deadline, even before the next
+maintenance sweep. A Watch already completed stays completed. Reads don't record
+expiry or rewrite the delivery history; the sweep records expiry and drops
+unadmitted delivery. Hidden and deleted targets do not appear in these tools.
+The Personal Assistant itself cannot be a Watch target; it must name an eligible
+existing session when creating one. An ordinary session cannot read or manage
 enterprise-only Watches. Enterprise-derived creates, edits and resumes can
 target only sessions that require enterprise routing.
 
@@ -394,11 +472,16 @@ has to wait. If Slack returns a short `Retry-After`, an approved create can wait
 up to 60 seconds and retry the root resolution once, within a 150-second overall
 budget. It releases the read slot while waiting, then rechecks the approval or
 grant, target, expiry and exact Slack binding before reading again. A longer or
-repeated limit fails the card visibly. No Watch write is retried. Resume
-rechecks the Watch's own Jira or Slack account before enabling it. An edit,
-pause or removal needs no Jira or Slack call and never changes the source or its
-authority. A Jira approval, read or comment never authorizes a Slack Watch, and
-the reverse. None of these operations writes to Jira or Slack.
+repeated limit fails the card visibly. No Watch write is retried. A GitHub
+create names `source: "githubPullRequestState"` with the repository, number,
+event and start; it proves the account and reads the pull request before
+proposing, pins that route, account and node ID on the server, and at execution
+accepts only them and reads the state again
+([GitHub pull request state](#github-pull-request-state)). Resume rechecks the
+Watch's own Jira, Slack or GitHub account before enabling it. An edit, pause or
+removal needs no Jira, Slack or GitHub call and never changes the source or its
+authority. An approval, read or comment in one integration never authorizes a
+Watch on another. None of these operations writes to Jira, Slack or GitHub.
 
 Watches travel as the `watches` [state topic](state-sync.md), held by every
 connection. Its items are summaries: no prompt, author filter or starting point.
