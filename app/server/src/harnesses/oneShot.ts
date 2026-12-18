@@ -5,8 +5,8 @@
  * branch on it.
  *
  * Both engines answer with the same {@link OneShotResult}, whose text is the
- * final answer: what the model wrote after its last tool call, never the
- * commentary before one. A run that failed without an answer throws
+ * final answer: the model's last message after its last tool call, never the
+ * commentary of a turn that called a tool. A run that failed without an answer throws
  * {@link OneShotError} naming the provider/model and the failure; a run that
  * failed after writing some of its answer returns that text with
  * {@link OneShotResult.failure} set, and the caller decides whether partial
@@ -97,8 +97,8 @@ export interface OneShotRequest {
 
 export interface OneShotResult {
   /**
-   * The final answer, after the run's last tool call. Never blank: a run
-   * without answer text throws instead.
+   * The final answer: the model's last message, after its last tool call.
+   * Never blank: a run without answer text throws instead.
    */
   text: string;
   usage: AgentUsage;

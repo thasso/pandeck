@@ -8,8 +8,8 @@
  * It runs a single `query()` with no native file/shell tools, no project/user
  * setting sources (so CLAUDE.md / user settings can't leak in), and optionally
  * an explicit app-tool allowlist through the in-process MCP bridge. It
- * returns the answer (the assistant text written after the run's last tool
- * call) and normalized token usage. A timeout aborts the underlying query.
+ * returns the answer (the last API message's text after its last tool call)
+ * and normalized token usage. A timeout aborts the underlying query.
  */
 import { randomUUID } from "node:crypto";
 import { CWD } from "../config.ts";
@@ -25,7 +25,9 @@ import type { AgentTool } from "../mcp/tool.ts";
 import {
   assistantProviderError,
   type AssistantBlock,
+  type ClaudeAssistantMessage,
   claudeModelNotFound,
+  isToolResultUserMessage,
   mapAssistantBlocks,
   mapResultEpochUsage,
   resultProviderError,
@@ -95,9 +97,9 @@ export interface RunClaudeSdkOneShotInput {
 
 export interface ClaudeSdkOneShotResult {
   /**
-   * The answer: assistant text written after the run's last tool call. Text
-   * before a tool call is commentary and never part of it, so a final turn
-   * with only reasoning answers "" however much the earlier turns said.
+   * The answer: the last API message's text after its last tool call. Earlier
+   * turns' text is commentary and never part of it, so a final turn with only
+   * reasoning answers "" however much the earlier turns said.
    */
   text: string;
   usage: ClaudeUsage;
@@ -113,6 +115,16 @@ export interface ClaudeSdkOneShotResult {
    * this account cannot run the id the run executed.
    */
   failureModelUnavailable?: true;
+}
+
+/**
+ * The API message a block delivery belongs to (`message.id`), or undefined
+ * when the delivery carries none. Unlike `assistantMessageId`, never the
+ * per-delivery uuid: that would split one API message into many.
+ */
+function apiMessageId(message: ClaudeAssistantMessage): string | undefined {
+  const id = (message.message as { id?: unknown } | undefined)?.id;
+  return typeof id === "string" && id ? id : undefined;
 }
 
 /** Test seam override; defaults to the real installed SDK. */
@@ -250,7 +262,14 @@ export async function runClaudeSdkOneShot(
     abortController.abort();
   }, timeoutMs);
 
+  // The answer is the last API message's text after its last tool call. The
+  // SDK delivers one assistant message per content block, consecutive blocks
+  // sharing their API message's id: a new id starts a new turn, so earlier
+  // turns' text (before or after their tool call) is never part of it. A
+  // delivery without an id starts one only after a tool result.
   let text = "";
+  let answerMessageId: string | undefined;
+  let toolResultSinceAnswer = false;
   let usage: ClaudeUsage = {};
   let resultError: string | undefined;
   let failureStatus: number | undefined;
@@ -277,15 +296,25 @@ export async function runClaudeSdkOneShot(
             modelUnavailable = true;
           continue;
         }
+        const messageId = apiMessageId(message);
+        if (
+          messageId !== undefined
+            ? messageId !== answerMessageId
+            : toolResultSinceAnswer
+        )
+          text = "";
+        if (messageId !== undefined) answerMessageId = messageId;
+        toolResultSinceAnswer = false;
         for (const block of mapAssistantBlocks(message) as AssistantBlock[]) {
-          // Text before a tool call is commentary on the way to the answer:
-          // the answer is what the model writes after its last tool call.
+          // Text before a tool call is commentary on the way to the answer.
           if (block.type === "toolUse") text = "";
           else if (block.type === "text") text += block.text;
         }
         // Cut off at the output limit: the text so far is not the answer.
         if (message.message.stop_reason === "max_tokens")
           resultError ??= OUTPUT_LIMIT_FAILURE;
+      } else if (message.type === "user") {
+        if (isToolResultUserMessage(message)) toolResultSinceAnswer = true;
       } else if (message.type === "result") {
         // A one-shot query runs once, so the epoch running total IS this run.
         usage = mapResultEpochUsage(message);

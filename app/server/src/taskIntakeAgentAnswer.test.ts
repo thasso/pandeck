@@ -32,11 +32,24 @@ const settings = {
   additionalInstructions: "",
 };
 
+const toolCall = {
+  type: "tool_use",
+  id: "toolu_1",
+  name: "mcp__pa__task_read",
+  input: {},
+};
+/** Research turns whose commentary comes before or after their tool call. */
+const researchTurns: [string, Record<string, unknown>[]][] = [
+  ["before", [{ type: "text", text: "I will look up the task." }, toolCall]],
+  ["after", [toolCall, { type: "text", text: "I am checking the task." }]],
+];
+
 /**
- * A synthetic, reachable research run as the SDK streams it: a preamble and a
- * tool call, the tool's result, then the final turn's blocks.
+ * A synthetic, reachable research run as the SDK streams it (one delivery per
+ * content block): the research turn, the tool's result, then the final turn.
  */
 function researchRun(
+  researchBlocks: Record<string, unknown>[],
   finalBlocks: Record<string, unknown>[],
 ): ClaudeSdkMessage[] {
   const assistant = (id: string, block: Record<string, unknown>) =>
@@ -47,13 +60,7 @@ function researchRun(
       message: { id, model: "claude-sonnet-5-5", content: [block] },
     }) as unknown as ClaudeSdkMessage;
   return [
-    assistant("m1", { type: "text", text: "I will look up the task." }),
-    assistant("m1", {
-      type: "tool_use",
-      id: "toolu_1",
-      name: "mcp__pa__task_read",
-      input: {},
-    }),
+    ...researchBlocks.map((block) => assistant("m1", block)),
     {
       type: "user",
       session_id: "s1",
@@ -85,13 +92,20 @@ function streams(messages: ClaudeSdkMessage[]): void {
   }));
 }
 
-test.each([
+/** Final turns without answer text. */
+const emptyFinals: [string, Record<string, unknown>[]][] = [
   ["only reasoning", [{ type: "thinking", thinking: "Enough context." }]],
   ["only whitespace", [{ type: "text", text: "  \n" }]],
-])(
-  "a final turn with %s after a research preamble fails naming the model, with its usage, never as invalid JSON",
-  async (_shape, finalBlocks) => {
-    streams(researchRun(finalBlocks));
+];
+
+test.each(
+  researchTurns.flatMap(([order, research]) =>
+    emptyFinals.map(([shape, final]) => [shape, order, research, final]),
+  ) as [string, string, Record<string, unknown>[], Record<string, unknown>[]][],
+)(
+  "a final turn with %s after research commentary %s its tool call fails naming the model, with its usage, never as invalid JSON",
+  async (_shape, _order, research, finalBlocks) => {
+    streams(researchRun(research, finalBlocks));
     await assert.rejects(
       curateTaskIntake(input, settings),
       (err: unknown) =>
@@ -102,17 +116,19 @@ test.each([
   },
 );
 
-test("a researched answer is the final turn's JSON, without the preamble", async () => {
-  streams(
-    researchRun([
-      {
-        type: "text",
-        text: '{"title":"Curated task","description":"## Action\\n\\nDo it."}',
-      },
-    ]),
-  );
-  assert.deepEqual(await curateTaskIntake(input, settings), {
-    title: "Curated task",
-    description: "## Action\n\nDo it.",
-  });
-});
+test.each(researchTurns)(
+  "a researched answer is the final turn's JSON, without commentary %s the tool call",
+  async (_order, research) => {
+    streams(
+      researchRun(research, [
+        { type: "thinking", thinking: "Enough context." },
+        { type: "text", text: '{"title":"Curated task",' },
+        { type: "text", text: '"description":"## Action\\n\\nDo it."}' },
+      ]),
+    );
+    assert.deepEqual(await curateTaskIntake(input, settings), {
+      title: "Curated task",
+      description: "## Action\n\nDo it.",
+    });
+  },
+);
