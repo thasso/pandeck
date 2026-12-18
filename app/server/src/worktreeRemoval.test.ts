@@ -11,6 +11,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test, vi } from "vitest";
 import {
+  preflightRetireWorktree,
   removeWorktreeAndSettleSessions,
   retireWorktree,
   type WorktreeRemovalOperations,
@@ -722,5 +723,88 @@ test("an ordinary git guard still refuses as git-guard", async () => {
   assert.equal(
     result.status === "refused" ? result.refusalKind : undefined,
     "git-guard",
+  );
+});
+
+test("preflight asks the local guards, the given session gate and containment, and removes nothing", async () => {
+  const { calls, operations } = retireRecorder({
+    blockedReason: async () => "the operations' own gate must not be asked",
+    async assertRemovable(_row, options) {
+      calls.push(`guards:${options.force ? "force" : "-"}`);
+    },
+  });
+  const refusal = await preflightRetireWorktree(
+    "wt-1",
+    { deleteBranch: true },
+    async (id) => {
+      calls.push(`gate:${id}`);
+      return undefined;
+    },
+    operations,
+  );
+  assert.equal(refusal, undefined);
+  assert.deepEqual(calls, [
+    "guards:-",
+    "gate:wt-1",
+    "refresh-base",
+    "contained:refreshed-base-oid",
+  ]);
+});
+
+test("preflight answers each refusal a retirement would give", async () => {
+  const gate = async () => undefined;
+  const dirty = retireRecorder({
+    async assertRemovable() {
+      throw new WorktreeRemovalBlockedError(
+        "Worktree has uncommitted changes. Commit them or force-remove to discard.",
+      );
+    },
+  });
+  assert.match(
+    (await preflightRetireWorktree(
+      "wt-1",
+      { deleteBranch: true },
+      gate,
+      dirty.operations,
+    )) ?? "",
+    /uncommitted changes/,
+  );
+  assert.deepEqual(dirty.calls, []);
+
+  const blocked = retireRecorder();
+  assert.equal(
+    await preflightRetireWorktree(
+      "wt-1",
+      { deleteBranch: true },
+      async () => "session x is running.",
+      blocked.operations,
+    ),
+    "session x is running.",
+  );
+
+  const undelivered = retireRecorder({
+    branchContained: async () => false,
+  });
+  assert.match(
+    (await preflightRetireWorktree(
+      "wt-1",
+      { deleteBranch: true },
+      gate,
+      undelivered.operations,
+    )) ?? "",
+    /feature is not contained in the refreshed main/,
+  );
+
+  const main = retireRecorder({
+    resolveWorktree: async () => ({ ...row, id: "main:proj" }),
+  });
+  assert.equal(
+    await preflightRetireWorktree(
+      "main:proj",
+      { deleteBranch: true },
+      gate,
+      main.operations,
+    ),
+    "The main checkout cannot be removed.",
   );
 });

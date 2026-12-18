@@ -1421,24 +1421,22 @@ async function removeUnregisteredCheckout(
 }
 
 /**
- * Remove a worktree, refusing dirty files unless forced. Optional branch
- * deletion also requires proof that the exact tip is delivered or preserved.
+ * The local guards {@link removeWorktree} asks before it mutates anything: no
+ * merge in progress, a repository that can still inspect the checkout, no
+ * uncommitted files (all three answered by `force`) and a checkout this server
+ * may delete (never answered by `force`). Throws the typed
+ * `WorktreeRemovalBlockedError`, which proves nothing was changed.
+ *
+ * Exported so a deferred removal can ask the SAME questions up front, while
+ * its requester can still act on a refusal (`sessionSelfSettle.ts`).
  */
-export async function removeWorktree(
-  id: string,
-  opts: RemoveWorktreeOptions = {},
-): Promise<void> {
-  if (isMainWorktreeId(id))
-    throw new Error("The main checkout cannot be removed.");
-  const row = getWorktree(id);
-  if (!row) throw new Error("Unknown worktree.");
+export async function assertWorktreeRemovable(
+  row: WorktreeRow,
+  opts: Pick<RemoveWorktreeOptions, "force"> = {},
+): Promise<{ repositoryGone: boolean }> {
   const side = checkoutSideOf(row);
-  const { git, gitOptionalExit, repoLockKey } = checkoutGitOn(side);
-  const retryBranchOnly = row.status === "removed";
-  if (retryBranchOnly && (!opts.deleteBranch || !row.branchCleanupOid))
-    throw new Error("Unknown worktree.");
-
-  if (!retryBranchOnly && !opts.force && row.mergeStateJson) {
+  const { gitOptionalExit } = checkoutGitOn(side);
+  if (!opts.force && row.mergeStateJson) {
     const phase = (JSON.parse(row.mergeStateJson) as { phase?: string }).phase;
     if (
       phase === "merging" ||
@@ -1458,13 +1456,13 @@ export async function removeWorktree(
   const files = checkoutFilesOn(side);
   const exists = (path: string): Promise<boolean> =>
     files.pathExists(path, path);
-  const repositoryGone = !retryBranchOnly && !(await exists(row.mainRepoRoot));
+  const repositoryGone = !(await exists(row.mainRepoRoot));
   if (repositoryGone && !opts.force && (await exists(row.path)))
     throw new WorktreeRemovalBlockedError(
       `Repository ${row.mainRepoRoot} no longer exists, so ${row.path} cannot be checked for uncommitted work. Force-remove to delete it.`,
     );
 
-  if (!retryBranchOnly && !opts.force && (await exists(row.path))) {
+  if (!opts.force && (await exists(row.path))) {
     const status = await gitOptionalExit(
       ["status", "--porcelain=v1", "-uall"],
       row.path,
@@ -1477,8 +1475,34 @@ export async function removeWorktree(
   }
   // Deletability is checked for EVERY removal, forced or not, before fetching
   // or mutating Git: force cannot make another user's files deletable.
-  if (!retryBranchOnly && (await exists(row.path)))
-    await assertCheckoutDeletable(row);
+  if (await exists(row.path)) await assertCheckoutDeletable(row);
+  return { repositoryGone };
+}
+
+/**
+ * Remove a worktree, refusing dirty files unless forced. Optional branch
+ * deletion also requires proof that the exact tip is delivered or preserved.
+ */
+export async function removeWorktree(
+  id: string,
+  opts: RemoveWorktreeOptions = {},
+): Promise<void> {
+  if (isMainWorktreeId(id))
+    throw new Error("The main checkout cannot be removed.");
+  const row = getWorktree(id);
+  if (!row) throw new Error("Unknown worktree.");
+  const side = checkoutSideOf(row);
+  const { git, repoLockKey } = checkoutGitOn(side);
+  const retryBranchOnly = row.status === "removed";
+  if (retryBranchOnly && (!opts.deleteBranch || !row.branchCleanupOid))
+    throw new Error("Unknown worktree.");
+
+  const files = checkoutFilesOn(side);
+  const exists = (path: string): Promise<boolean> =>
+    files.pathExists(path, path);
+  const repositoryGone = retryBranchOnly
+    ? false
+    : (await assertWorktreeRemovable(row, opts)).repositoryGone;
 
   // Fetch only if the available receipts do not already prove safety. Never
   // move a local base, and never hold the repository lock across the network.
