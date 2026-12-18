@@ -2284,9 +2284,11 @@ there on the strength of a check that ran somewhere else; the panel survives
 navigation, which is exactly how that leak happens. Refusals and transport
 failures stay inline on the dialog that asked for them; the success toast is the
 sanctioned one, because the checkout it names is gone with its surfaces. So is a
-failure that answers after its dialog unmounted: a removal whose checkout is
-gone but whose branch cleanup or folder deletion failed drops the row before the
-error arrives, and that error is toasted, naming the branch, rather than lost.
+removal failure whose row is already gone: a checkout removed but whose branch
+cleanup or folder deletion failed tombstones the row, and the list broadcast and
+the HTTP answer race. An answer after the dialog unmounted is toasted, and an
+error still on an open dialog when the broadcast unmounts it is toasted then,
+naming the branch either way, rather than lost.
 
 ### Review
 

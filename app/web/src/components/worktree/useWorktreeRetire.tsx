@@ -63,6 +63,8 @@ interface RetireState {
   error?: string;
   /** Whether that error may be escalated from (a delivery/containment refusal). */
   escalatable: boolean;
+  /** The branch the error is about, to name it if the dialog is gone. */
+  branch?: string;
 }
 
 const NO_RETIRE: RetireState = {
@@ -71,6 +73,13 @@ const NO_RETIRE: RetireState = {
   busy: false,
   escalatable: false,
 };
+
+/** A removal's error whose dialog is gone: the one place left is a toast. */
+function announceLost(branch: string | undefined, error: string): void {
+  showToast(`Removing ${branch ?? "the worktree"}: ${error}`, {
+    tone: "error",
+  });
+}
 
 /**
  * How many sessions the removal will settle — or `undefined` when this browser
@@ -127,31 +136,32 @@ export function useWorktreeRetire({
   const branch = worktree?.branch;
 
   // Every surface that hosts this hook unmounts when the worktree leaves the
-  // list, and the server can drop the row BEFORE it answers: a removal whose
-  // checkout is gone but whose branch cleanup failed, or whose folder kept
-  // files another user owns, tombstones the row and then reports the error.
-  // An answer arriving after the dialog is gone has no inline place left, so
-  // it is toasted, naming the branch, instead of being written into state
-  // nothing renders.
+  // list, and a removal can fail AFTER its row is gone: a checkout removed but
+  // whose branch cleanup failed, or whose folder kept files another user owns,
+  // tombstones the row and then reports the error. The HTTP answer and the
+  // list broadcast race, so either can arrive first:
+  // - the answer after the unmount has no inline place left, so it is toasted;
+  // - the answer first lands inline, and the broadcast then unmounts the open
+  //   dialog with it, so an error still on an OPEN dialog is toasted at unmount.
+  // The dialog is modal, so an unmount under an open one is the row leaving,
+  // not the user navigating away from an answer they already read.
   const mounted = useRef(true);
+  const latest = useRef<RetireState>(NO_RETIRE);
+  useEffect(() => {
+    latest.current = state;
+  });
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      const left = latest.current;
+      if (left.open && left.error) announceLost(left.branch, left.error);
     };
   }, []);
-  const failed = useCallback(
-    (next: RetireState & { error: string }) => {
-      if (mounted.current) {
-        setState(next);
-        return;
-      }
-      showToast(`Removing ${branch ?? "the worktree"}: ${next.error}`, {
-        tone: "error",
-      });
-    },
-    [branch],
-  );
+  const failed = useCallback((next: RetireState & { error: string }) => {
+    if (mounted.current) setState(next);
+    else announceLost(next.branch, next.error);
+  }, []);
 
   const open = useCallback(() => {
     if (!id) return;
@@ -189,6 +199,7 @@ export function useWorktreeRetire({
             busy: false,
             error: result.refusal,
             escalatable: retireRefusalEscalatable(result.refusalKind),
+            ...(branch !== undefined ? { branch } : {}),
           });
           return;
         }
@@ -213,12 +224,13 @@ export function useWorktreeRetire({
           busy: false,
           error: err instanceof Error ? err.message : String(err),
           escalatable: false,
+          ...(branch !== undefined ? { branch } : {}),
         });
       } finally {
         onRetired?.();
       }
     },
-    [id, onRetired, onDismiss, failed],
+    [id, branch, onRetired, onDismiss, failed],
   );
 
   return {

@@ -183,3 +183,49 @@ it("still reports a failure that arrives after the row left the list", async () 
     },
   ]);
 });
+
+it("still reports a failure the row's removal unmounts after it landed", async () => {
+  // The other order: the HTTP answer lands inline first, then the list
+  // broadcast drops the row and takes the open dialog with it.
+  let reject: (error: Error) => void = () => {};
+  pending = new Promise((_, fail) => {
+    reject = fail;
+  });
+  await openRemove();
+  await act(async () => confirmButton().click());
+  await act(async () => {
+    reject(new Error("Deleting branch feat/done failed; retry the cleanup."));
+  });
+  expect(document.body.textContent).toContain("retry the cleanup");
+  expect(toasts).toEqual([]);
+
+  await act(async () => root!.render(overlays({ ...STATE, worktrees: [] })));
+
+  expect(toasts).toEqual([
+    {
+      message:
+        "Removing feat/done: Deleting branch feat/done failed; retry the cleanup.",
+      tone: "error",
+    },
+  ]);
+});
+
+it("does not re-announce an error the user closed the dialog on", async () => {
+  response = {
+    worktreeId: WORKTREE.id,
+    status: "refused",
+    branch: WORKTREE.branch,
+    baseBranch: WORKTREE.baseBranch,
+    refusal: "feat/done is not contained in the refreshed main.",
+    refusalKind: "delivery",
+  };
+  await openRemove();
+  await act(async () => confirmButton().click());
+  const cancel = [...document.querySelectorAll("button")].find(
+    (element) => element.textContent === "Cancel",
+  )!;
+  await act(async () => cancel.click());
+  await act(async () => root!.render(overlays({ ...STATE, worktrees: [] })));
+
+  expect(toasts).toEqual([]);
+});
