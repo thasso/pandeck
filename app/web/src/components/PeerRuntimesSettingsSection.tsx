@@ -46,6 +46,7 @@ import {
   type AppSettings,
   type PeerRuntimeRelativeCost,
   type PeerSpawnRuntime,
+  type SettingsWrite,
 } from "@assistant/shared";
 import {
   AgentModelFields,
@@ -77,10 +78,14 @@ export function PeerRuntimesSettingsSection({
   models,
   settings,
   onUpdate,
+  onWrite,
 }: {
   models: SlotModelOption[];
   settings: AppSettings;
+  /** The roster saves whole until Task-1661 PR-B gives it a row form. */
   onUpdate: (patch: Partial<AppSettings>) => void;
+  /** The peer-prompt limits, each its own leaf. */
+  onWrite: (writes: SettingsWrite[]) => void;
 }) {
   const rows = settings.peerSpawnRuntimes;
   // A new row is appended, so on a roster of any size it lands below the fold
@@ -160,7 +165,7 @@ export function PeerRuntimesSettingsSection({
                 onChange={(event) => {
                   const value = event.target.valueAsNumber;
                   if (!Number.isFinite(value)) return;
-                  onUpdate({ sessionPeerPromptMaxHops: value });
+                  onWrite([{ path: "sessionPeerPromptMaxHops", value }]);
                 }}
               />
               <FieldDescription>
@@ -186,7 +191,7 @@ export function PeerRuntimesSettingsSection({
                 onChange={(event) => {
                   const value = event.target.valueAsNumber;
                   if (!Number.isFinite(value)) return;
-                  onUpdate({ sessionPeerPromptReminderLimit: value });
+                  onWrite([{ path: "sessionPeerPromptReminderLimit", value }]);
                 }}
               />
               <FieldDescription>

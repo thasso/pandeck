@@ -2895,4 +2895,226 @@ describe("Task-1657 a stale window's path-addressed save in gateway client mode"
         /can only be changed in the Settings UI\./,
       );
     });
+
+  for (const fallback of [false, true])
+    test(`a queued Settings UI write out of range saves clamped${fallback ? " after resolution goes inactive" : ""} (Task-1661 D2)`, async () => {
+      const port = fakePort();
+      install(port.port);
+      await drain();
+      const release = await holdQueue();
+      const pending = send(
+        [{ path: "speechSynthesis.speed", value: 99 }],
+        "clamp",
+      );
+      if (fallback) port.set({ entries: new Map() });
+      await release();
+      assert.deepEqual(await pending, settled("clamp"));
+      await drain();
+      assert.equal(getSettings().speechSynthesis.speed, 2);
+      if (fallback) {
+        assert.equal(
+          JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8")).speechSynthesis
+            .speed,
+          2,
+        );
+        assert.deepEqual(port.writes, []);
+      } else
+        assert.deepEqual(port.writes, [
+          [{ id: "speechSynthesis.speed", value: 2 }],
+        ]);
+      // The same write with default options, as an agent's, is refused.
+      assert.throws(
+        () =>
+          settingsPatchForWrites([
+            { path: "speechSynthesis.speed", value: 99 },
+          ]),
+        /speechSynthesis\.speed must be between 0\.5 and 2/,
+      );
+    });
+
+  test("a wrong-kind Settings UI write is refused and writes nothing (Task-1661 D2)", async () => {
+    const port = fakePort();
+    install(port.port);
+    await drain();
+    // Refused while its patch is built, before it reaches the queue: one
+    // stamped error and no settle.
+    const answered = await send(
+      [{ path: "memory.maxCards", value: "x" }],
+      "kind",
+    );
+    assert.equal(answered.length, 1);
+    assert.equal(answered[0]?.type, "error");
+    assert.equal(answered[0]?.requestId, "kind");
+    assert.match(String(answered[0]?.message), /memory\.maxCards/);
+    await drain();
+    assert.deepEqual(port.writes, []);
+    assert.equal(existsSync(APP_SETTINGS_PATH), false);
+  });
+
+  /**
+   * Task-1661: every converted Settings section saves by path. Another box
+   * (B) changes one leaf at the gateway; this box's window (A), whose copy
+   * still shows the old value, saves a different leaf of the same section.
+   * Each destination is read back from disk: the reopened gateway store, this
+   * box's `app.json` or its `box-overrides.json`.
+   */
+  describe("Task-1661 settings sections", () => {
+    const SHARED: {
+      section: string;
+      initial: Record<string, unknown>;
+      b: Record<string, unknown>;
+      a: Write[];
+    }[] = [
+      {
+        section: "appearance",
+        initial: {
+          "appearance.separatorAtTurnEnd": true,
+          "appearance.turnStatsRow": true,
+        },
+        b: { "appearance.separatorAtTurnEnd": false },
+        a: [{ path: "appearance.turnStatsRow", value: false }],
+      },
+      {
+        section: "accountRouting",
+        initial: {
+          "accountRouting.fiveHourUsedThreshold": 90,
+          "accountRouting.weeklyUsedThreshold": 95,
+        },
+        b: { "accountRouting.fiveHourUsedThreshold": 60 },
+        a: [{ path: "accountRouting.weeklyUsedThreshold", value: 70 }],
+      },
+      {
+        section: "speechSynthesis",
+        initial: { "speechSynthesis.voice": "af_heart" },
+        b: { "speechSynthesis.voice": "bm_lewis" },
+        a: [{ path: "speechSynthesis.speed", value: 1.3 }],
+      },
+      {
+        section: "memory and its processor slot",
+        initial: { "memory.maxCards": 12 },
+        b: { "memory.maxCards": 7 },
+        a: [
+          { path: "memory.processor.provider", value: "claude-sdk" },
+          { path: "memory.processor.modelId", value: "t1661-memory" },
+          { path: "memory.processor.credentialProfileId", value: "" },
+          { path: "memory.processor.thinkingLevel", value: "low" },
+        ],
+      },
+      {
+        section: "peer-prompt limits",
+        initial: { sessionPeerPromptMaxHops: 50 },
+        b: { sessionPeerPromptMaxHops: 11 },
+        a: [{ path: "sessionPeerPromptReminderLimit", value: 4 }],
+      },
+    ];
+
+    /** The writes A's save sent to the gateway, pin removals as `""`. */
+    const sentBy = (store: { port: { writes: Upsert[][] } }) =>
+      Object.fromEntries(store.port.writes.flat().map((u) => [u.id, u.value]));
+
+    for (const { section, initial, b, a } of SHARED)
+      test(`${section}: a stale window's shared leaf keeps another box's newer one (gateway store)`, async () => {
+        const store = await realStore(
+          `t1661-${section.split(" ")[0]}`,
+          initial,
+        );
+        store.foreign(b);
+        assert.deepEqual(await send(a, "a"), settled("a"));
+        await drain();
+        const after = store.stored();
+        for (const [path, value] of Object.entries(b))
+          assert.deepEqual(after[path], value, path);
+        const sent = sentBy(store);
+        for (const write of a) {
+          if (write.path.endsWith(".credentialProfileId")) continue;
+          assert.deepEqual(after[write.path], write.value, write.path);
+        }
+        // Only A's own leaves travel, never B's.
+        for (const path of Object.keys(b))
+          assert.equal(path in sent, false, `${path} was sent by A`);
+      });
+
+    test("a box leaf of a mixed section lands in app.json and keeps another box's shared leaf", async () => {
+      const store = await realStore("t1661-box-leaf", {
+        "speechToText.enabled": true,
+      });
+      store.foreign({ "speechToText.enabled": false });
+      assert.deepEqual(
+        await send(
+          [{ path: "speechToText.modelId", value: "t1661-parakeet" }],
+          "box",
+        ),
+        settled("box"),
+      );
+      await drain();
+      assert.equal(store.stored()["speechToText.enabled"], false);
+      assert.equal(
+        JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8")).speechToText
+          .modelId,
+        "t1661-parakeet",
+      );
+      assert.deepEqual(store.port.writes, [], "a box leaf never travels");
+      assert.equal(getSettings().speechToText.enabled, false);
+      assert.equal(getSettings().speechToText.modelId, "t1661-parakeet");
+    });
+
+    test("an overridden slot change lands in box-overrides.json and keeps another box's enabled switch", async () => {
+      const slotStart = {
+        "sessionNaming.provider": "claude",
+        "sessionNaming.modelId": "t1661-before",
+        "sessionNaming.thinkingLevel": "off",
+      };
+      const store = await realStore(
+        "t1661-override",
+        { ...slotStart, "sessionNaming.enabled": true },
+        slotStart,
+      );
+      store.foreign({ "sessionNaming.enabled": false });
+      assert.deepEqual(
+        await send(
+          [
+            { path: "sessionNaming.provider", value: "openai-codex" },
+            { path: "sessionNaming.modelId", value: "t1661-after" },
+            { path: "sessionNaming.credentialProfileId", value: "" },
+          ],
+          "slot",
+        ),
+        settled("slot"),
+      );
+      await drain();
+      const overrides = storedOverrides()!;
+      assert.equal(overrides["sessionNaming.provider"], "openai-codex");
+      assert.equal(overrides["sessionNaming.modelId"], "t1661-after");
+      // The omitted level keeps the box's value.
+      assert.equal(overrides["sessionNaming.thinkingLevel"], "off");
+      assert.equal("sessionNaming.enabled" in overrides, false);
+      const shared = store.stored();
+      assert.equal(shared["sessionNaming.enabled"], false);
+      assert.equal(shared["sessionNaming.modelId"], "t1661-before");
+      assert.deepEqual(store.port.writes, [], "an overridden unit stays here");
+      assert.equal(getSettings().sessionNaming.enabled, false);
+      assert.equal(getSettings().sessionNaming.modelId, "t1661-after");
+    });
+
+    test("a save that waits in the queue keeps the leaf another box saved meanwhile", async () => {
+      const store = await realStore("t1661-queued", {
+        "pdfConversion.fallbackEnabled": true,
+        "pdfConversion.timeoutMs": 120_000,
+      });
+      const release = await holdQueue();
+      const pending = send(
+        [{ path: "pdfConversion.timeoutMs", value: 45_000 }],
+        "queued",
+      );
+      // B lands while A's save waits.
+      store.foreign({ "pdfConversion.fallbackEnabled": false });
+      await release();
+      assert.deepEqual(await pending, settled("queued"));
+      await drain();
+      const after = store.stored();
+      assert.equal(after["pdfConversion.fallbackEnabled"], false);
+      assert.equal(after["pdfConversion.timeoutMs"], 45_000);
+      assert.deepEqual(sentBy(store), { "pdfConversion.timeoutMs": 45_000 });
+    });
+  });
 });

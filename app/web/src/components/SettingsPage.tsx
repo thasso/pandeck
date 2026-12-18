@@ -159,10 +159,11 @@ import { useMobileLayout } from "./shell/useMobileLayout.ts";
 import { SETTINGS_SECTIONS } from "./settingsSections.tsx";
 import {
   AgentModelFields,
-  applyModelSlotChange,
   CredentialProfilesContext,
   AccountUsageContext,
+  modelSlotWrites,
 } from "./AgentModelFields.tsx";
+import { leafWrites } from "../lib/settingsWrites.ts";
 import { MemorySettingsSection as MemorySection } from "./MemorySettingsSection.tsx";
 import { PeerRuntimesSettingsSection } from "./PeerRuntimesSettingsSection.tsx";
 import { BackgroundProcessesSettingsSection } from "./BackgroundProcessesSettingsSection.tsx";
@@ -242,11 +243,14 @@ interface Props {
   speechToText: SpeechToTextStatus | null;
   /** The server's build, for the About section; null before this client connected. */
   serverBuild: BuildInfo | null;
+  /**
+   * A whole-section save from this window's copy. Only the peer runtime
+   * roster still uses it (Task-1661 PR-B moves it to `onWrite`).
+   */
   onUpdate: (patch: Partial<AppSettings>) => void;
   /**
-   * Save only what an action changes (Task-1657). The Models section and the
-   * registry's "More settings" write through it; other sections still send
-   * whole sections through `onUpdate`.
+   * Save only what an action changes (Task-1657, Task-1661): every section
+   * but the peer runtime roster writes its leaves through it.
    */
   onWrite: (writes: SettingsWrite[]) => void;
   /**
@@ -341,7 +345,7 @@ const IGNORE_REPLACE = (
 type SectionId = SettingsSection;
 
 const IDLE_GATEWAY_CHECKS = idleGatewayStatus();
-type SectionProps = Pick<Props, "settings" | "onUpdate">;
+type SectionProps = Pick<Props, "settings" | "onWrite">;
 type AgentSectionProps = SectionProps & { models: SlotModelOption[] };
 
 export function SettingsPage({
@@ -469,14 +473,14 @@ export function SettingsPage({
                 />
               )}
               {section === "profile" && (
-                <ProfileSection settings={settings} onUpdate={onUpdate} />
+                <ProfileSection settings={settings} onWrite={onWrite} />
               )}
               {section === "appearance" && (
                 <AppearanceSection
                   prefs={prefs}
                   onUpdate={onUpdatePrefs}
                   settings={settings}
-                  onUpdateSettings={onUpdate}
+                  onWrite={onWrite}
                 />
               )}
               {section === "models" && (
@@ -488,14 +492,14 @@ export function SettingsPage({
                     onRefresh={onRefreshModels}
                     refreshing={modelsRefreshing}
                   />
-                  <AccountRoutingCard settings={settings} onUpdate={onUpdate} />
+                  <AccountRoutingCard settings={settings} onWrite={onWrite} />
                 </>
               )}
               {section === "personal-assistant" && (
                 <PermanentAssistantSection
                   models={agentModels}
                   settings={settings}
-                  onUpdate={onUpdate}
+                  onWrite={onWrite}
                 />
               )}
               {section === "memory" && (
@@ -503,42 +507,42 @@ export function SettingsPage({
                   models={agentModels}
                   settings={settings}
                   memory={memory}
-                  onUpdate={onUpdate}
+                  onWrite={onWrite}
                 />
               )}
               {section === "naming" && (
                 <SessionNamingSection
                   models={agentModels}
                   settings={settings}
-                  onUpdate={onUpdate}
+                  onWrite={onWrite}
                 />
               )}
               {section === "commit" && (
                 <CommitAgentSection
                   models={agentModels}
                   settings={settings}
-                  onUpdate={onUpdate}
+                  onWrite={onWrite}
                 />
               )}
               {section === "session-status" && (
                 <SessionStatusSection
                   models={agentModels}
                   settings={settings}
-                  onUpdate={onUpdate}
+                  onWrite={onWrite}
                 />
               )}
               {section === "pull-request" && (
                 <PrAgentSection
                   models={agentModels}
                   settings={settings}
-                  onUpdate={onUpdate}
+                  onWrite={onWrite}
                 />
               )}
               {section === "worktrees" && (
                 <WorktreesSection
                   models={agentModels}
                   settings={settings}
-                  onUpdate={onUpdate}
+                  onWrite={onWrite}
                 />
               )}
               {section === "skills" && (
@@ -561,12 +565,13 @@ export function SettingsPage({
                   models={agentModels}
                   settings={settings}
                   onUpdate={onUpdate}
+                  onWrite={onWrite}
                 />
               )}
               {section === "background-processes" && (
                 <BackgroundProcessesSettingsSection
                   settings={settings}
-                  onUpdate={onUpdate}
+                  onWrite={onWrite}
                 />
               )}
               {section === "port-forwarding" && (
@@ -576,14 +581,14 @@ export function SettingsPage({
                 <PromptRefinementSection
                   models={agentModels}
                   settings={settings}
-                  onUpdate={onUpdate}
+                  onWrite={onWrite}
                 />
               )}
               {section === "voice" && (
                 <VoiceSection
                   settings={settings}
                   status={speechToText}
-                  onUpdate={onUpdate}
+                  onWrite={onWrite}
                 />
               )}
               {section === "notifications" && <PushNotificationsSection />}
@@ -592,13 +597,13 @@ export function SettingsPage({
                   models={agentModels}
                   projects={projects}
                   settings={settings}
-                  onUpdate={onUpdate}
+                  onWrite={onWrite}
                 />
               )}
               {section === "browserTools" && (
                 <BrowserToolsSettingsSection
                   settings={settings}
-                  onUpdate={onUpdate}
+                  onWrite={onWrite}
                 />
               )}
               {section === "jira" && (
@@ -638,13 +643,13 @@ export function SettingsPage({
                 />
               )}
               {section === "knowledge-base" && (
-                <KnowledgeBaseSection settings={settings} onUpdate={onUpdate} />
+                <KnowledgeBaseSection settings={settings} onWrite={onWrite} />
               )}
               {section === "pdf-conversion" && (
                 <PdfConversionSection
                   models={agentModels}
                   settings={settings}
-                  onUpdate={onUpdate}
+                  onWrite={onWrite}
                 />
               )}
               {section === "slack" && (
@@ -699,7 +704,7 @@ export function SettingsPage({
               )}
               {section === "claude-sdk" && (
                 <>
-                  <ClaudeSdkSection settings={settings} onUpdate={onUpdate} />
+                  <ClaudeSdkSection settings={settings} onWrite={onWrite} />
                   <CredentialProfilesSection
                     provider="claude"
                     onOpenSection={onOpenSection}
@@ -746,7 +751,7 @@ export function SettingsPage({
   );
 }
 
-function ClaudeSdkSection({ settings, onUpdate }: SectionProps) {
+function ClaudeSdkSection({ settings, onWrite }: SectionProps) {
   const sdk = settings.claudeSdk;
   return (
     <div className="mx-auto max-w-2xl px-6 py-6">
@@ -767,7 +772,9 @@ function ClaudeSdkSection({ settings, onUpdate }: SectionProps) {
           settingPath="claudeSdk.enabled"
           label="Enable Claude SDK sessions"
           checked={sdk.enabled}
-          onChange={(enabled) => onUpdate({ claudeSdk: { ...sdk, enabled } })}
+          onChange={(enabled) =>
+            onWrite([{ path: "claudeSdk.enabled", value: enabled }])
+          }
         />
         <p className="text-sm text-muted-foreground">
           When enabled, a new Claude SDK session can be started from the sidebar
@@ -1211,7 +1218,7 @@ function EndpointFields({
  * another account. One setting for every provider, shown under Models next to
  * the model list Automatic chooses from.
  */
-function AccountRoutingCard({ settings, onUpdate }: SectionProps) {
+function AccountRoutingCard({ settings, onWrite }: SectionProps) {
   const routing = settings.accountRouting;
   const field = (
     key: "fiveHourUsedThreshold" | "weeklyUsedThreshold",
@@ -1228,12 +1235,12 @@ function AccountRoutingCard({ settings, onUpdate }: SectionProps) {
           onChange={(event) => {
             const parsed = Number(event.target.value);
             if (!Number.isFinite(parsed)) return;
-            onUpdate({
-              accountRouting: {
-                ...routing,
-                [key]: Math.min(max, Math.max(min, Math.floor(parsed))),
+            onWrite([
+              {
+                path: `accountRouting.${key}`,
+                value: Math.min(max, Math.max(min, Math.floor(parsed))),
               },
-            });
+            ]);
           }}
         />
       </Field>
@@ -1572,7 +1579,7 @@ function CredentialProfilesSection({
   );
 }
 
-function ProfileSection({ settings, onUpdate }: SectionProps) {
+function ProfileSection({ settings, onWrite }: SectionProps) {
   const profile = settings.profile;
   // Drafts commit on blur, so a half-typed zone is never saved (the server
   // would normalize it to "follow the server" on every keystroke).
@@ -1581,7 +1588,7 @@ function ProfileSection({ settings, onUpdate }: SectionProps) {
   useEffect(() => setDisplayName(profile.displayName), [profile.displayName]);
   useEffect(() => setTimeZone(profile.timeZone), [profile.timeZone]);
   const save = (patch: Partial<typeof profile>) =>
-    onUpdate({ profile: { ...profile, ...patch } });
+    onWrite(leafWrites("profile", patch));
   const zoneDraft = timeZone.trim();
   const zoneValid = zoneDraft === "" || isValidTimezone(zoneDraft);
   // With no zone of its own the server reports its host's zone as effective.
@@ -1645,16 +1652,16 @@ function AppearanceSection({
   prefs,
   onUpdate,
   settings,
-  onUpdateSettings,
+  onWrite,
 }: {
   prefs: Prefs;
   onUpdate: (patch: Partial<Prefs>) => void;
   settings: AppSettings;
-  onUpdateSettings: (patch: Partial<AppSettings>) => void;
+  onWrite: (writes: SettingsWrite[]) => void;
 }) {
   const appearance = settings.appearance;
   const saveAppearance = (patch: Partial<AppSettings["appearance"]>) =>
-    onUpdateSettings({ appearance: { ...appearance, ...patch } });
+    onWrite(leafWrites("appearance", patch));
   return (
     <div className="mx-auto max-w-2xl px-6 py-6">
       <h2 className="text-lg font-semibold">Appearance</h2>
@@ -1997,7 +2004,7 @@ function PreferenceToggle({
 function PermanentAssistantSection({
   models,
   settings,
-  onUpdate,
+  onWrite,
 }: AgentSectionProps) {
   const profile = settings.permanentAssistant;
   const [workingDirectory, setWorkingDirectory] = useState(
@@ -2008,7 +2015,7 @@ function PermanentAssistantSection({
     [profile.workingDirectory],
   );
   const save = (patch: Partial<typeof profile>) =>
-    onUpdate({ permanentAssistant: { ...profile, ...patch } });
+    onWrite(leafWrites("permanentAssistant", patch));
   return (
     <div className="mx-auto max-w-2xl px-6 py-6">
       <h2 className="text-sm font-semibold">Permanent Personal Assistant</h2>
@@ -2033,9 +2040,7 @@ function PermanentAssistantSection({
           credentialProfileId={profile.credentialProfileId}
           modelLabel="Assistant model"
           onChange={(change) =>
-            onUpdate({
-              permanentAssistant: applyModelSlotChange(profile, change),
-            })
+            onWrite(modelSlotWrites("permanentAssistant", change))
           }
         />
         <Field
@@ -2089,12 +2094,12 @@ function PermanentAssistantSection({
 function SessionNamingSection({
   models,
   settings,
-  onUpdate,
+  onWrite,
 }: AgentSectionProps) {
   const naming = settings.sessionNaming;
 
   const save = (patch: Partial<typeof naming>) =>
-    onUpdate({ sessionNaming: { ...naming, ...patch } });
+    onWrite(leafWrites("sessionNaming", patch));
 
   return (
     <div className="mx-auto max-w-2xl px-6 py-6">
@@ -2128,7 +2133,7 @@ function SessionNamingSection({
           credentialProfileId={naming.credentialProfileId}
           modelLabel="Naming model"
           onChange={(change) =>
-            onUpdate({ sessionNaming: applyModelSlotChange(naming, change) })
+            onWrite(modelSlotWrites("sessionNaming", change))
           }
         />
 
@@ -2138,7 +2143,7 @@ function SessionNamingSection({
   );
 }
 
-function CommitAgentSection({ models, settings, onUpdate }: AgentSectionProps) {
+function CommitAgentSection({ models, settings, onWrite }: AgentSectionProps) {
   const commitAgent = settings.commitAgent;
 
   return (
@@ -2166,9 +2171,7 @@ function CommitAgentSection({ models, settings, onUpdate }: AgentSectionProps) {
           thinkingLevel={commitAgent.thinkingLevel}
           credentialProfileId={commitAgent.credentialProfileId}
           modelLabel="Commit model"
-          onChange={(change) =>
-            onUpdate({ commitAgent: applyModelSlotChange(commitAgent, change) })
-          }
+          onChange={(change) => onWrite(modelSlotWrites("commitAgent", change))}
         />
 
         <FieldDescription>
@@ -2185,7 +2188,7 @@ function CommitAgentSection({ models, settings, onUpdate }: AgentSectionProps) {
   );
 }
 
-function PrAgentSection({ models, settings, onUpdate }: AgentSectionProps) {
+function PrAgentSection({ models, settings, onWrite }: AgentSectionProps) {
   const prAgent = settings.prAgent;
 
   return (
@@ -2210,9 +2213,7 @@ function PrAgentSection({ models, settings, onUpdate }: AgentSectionProps) {
           thinkingLevel={prAgent.thinkingLevel}
           credentialProfileId={prAgent.credentialProfileId}
           modelLabel="Pull request model"
-          onChange={(change) =>
-            onUpdate({ prAgent: applyModelSlotChange(prAgent, change) })
-          }
+          onChange={(change) => onWrite(modelSlotWrites("prAgent", change))}
         />
 
         {models.length === 0 && <NoModelsNote />}
@@ -2224,7 +2225,7 @@ function PrAgentSection({ models, settings, onUpdate }: AgentSectionProps) {
 function SessionStatusSection({
   models,
   settings,
-  onUpdate,
+  onWrite,
 }: AgentSectionProps) {
   const sessionStatus = settings.sessionStatus;
 
@@ -2251,9 +2252,7 @@ function SessionStatusSection({
           credentialProfileId={sessionStatus.credentialProfileId}
           modelLabel="Status model"
           onChange={(change) =>
-            onUpdate({
-              sessionStatus: applyModelSlotChange(sessionStatus, change),
-            })
+            onWrite(modelSlotWrites("sessionStatus", change))
           }
         />
 
@@ -2263,7 +2262,7 @@ function SessionStatusSection({
   );
 }
 
-function WorktreesSection({ models, settings, onUpdate }: AgentSectionProps) {
+function WorktreesSection({ models, settings, onWrite }: AgentSectionProps) {
   const worktrees = settings.worktrees;
   const [root, setRoot] = useState(worktrees.root);
   useEffect(() => setRoot(worktrees.root), [worktrees.root]);
@@ -2274,7 +2273,7 @@ function WorktreesSection({ models, settings, onUpdate }: AgentSectionProps) {
   );
 
   const save = (patch: Partial<typeof worktrees>) =>
-    onUpdate({ worktrees: { ...worktrees, ...patch } });
+    onWrite(leafWrites("worktrees", patch));
 
   return (
     <div className="mx-auto max-w-2xl px-6 py-6">
@@ -2299,7 +2298,7 @@ function WorktreesSection({ models, settings, onUpdate }: AgentSectionProps) {
                 projectsRoot.trim() &&
                 projectsRoot.trim() !== settings.projectsRoot
               )
-                onUpdate({ projectsRoot: projectsRoot.trim() });
+                onWrite([{ path: "projectsRoot", value: projectsRoot.trim() }]);
             }}
             placeholder="~/projects"
           />
@@ -2395,9 +2394,7 @@ function WorktreesSection({ models, settings, onUpdate }: AgentSectionProps) {
           credentialProfileId={worktrees.namingAgent.credentialProfileId}
           modelLabel="Naming model"
           onChange={(change) =>
-            save({
-              namingAgent: applyModelSlotChange(worktrees.namingAgent, change),
-            })
+            onWrite(modelSlotWrites("worktrees.namingAgent", change))
           }
         />
       </SettingsCard>
@@ -2417,9 +2414,7 @@ function WorktreesSection({ models, settings, onUpdate }: AgentSectionProps) {
           credentialProfileId={worktrees.mergeAgent.credentialProfileId}
           modelLabel="Merge model"
           onChange={(change) =>
-            save({
-              mergeAgent: applyModelSlotChange(worktrees.mergeAgent, change),
-            })
+            onWrite(modelSlotWrites("worktrees.mergeAgent", change))
           }
         />
       </SettingsCard>
@@ -2427,12 +2422,12 @@ function WorktreesSection({ models, settings, onUpdate }: AgentSectionProps) {
   );
 }
 
-function KnowledgeBaseSection({ settings, onUpdate }: SectionProps) {
+function KnowledgeBaseSection({ settings, onWrite }: SectionProps) {
   const kb = settings.knowledgeBase;
   const [path, setPath] = useState(kb.path);
   useEffect(() => setPath(kb.path), [kb.path]);
   const save = (patch: Partial<typeof kb>) =>
-    onUpdate({ knowledgeBase: { ...kb, ...patch } });
+    onWrite(leafWrites("knowledgeBase", patch));
 
   return (
     <div className="mx-auto max-w-2xl px-6 py-6">
@@ -2481,11 +2476,11 @@ function KnowledgeBaseSection({ settings, onUpdate }: SectionProps) {
 function PdfConversionSection({
   models,
   settings,
-  onUpdate,
+  onWrite,
 }: AgentSectionProps) {
   const pdf = settings.pdfConversion;
   const save = (patch: Partial<typeof pdf>) =>
-    onUpdate({ pdfConversion: { ...pdf, ...patch } });
+    onWrite(leafWrites("pdfConversion", patch));
   // Document blocks are Claude-only, so only Claude SDK models are selectable.
   const claudeModels = models.filter((m) => m.provider === CLAUDE_SDK_PROVIDER);
 
@@ -2527,7 +2522,7 @@ function PdfConversionSection({
           credentialProfileId={pdf.credentialProfileId}
           modelLabel="Fallback model"
           onChange={(change) =>
-            onUpdate({ pdfConversion: applyModelSlotChange(pdf, change) })
+            onWrite(modelSlotWrites("pdfConversion", change))
           }
         />
 
@@ -2580,15 +2575,15 @@ function PdfConversionSection({
 export function VoiceSection({
   settings,
   status,
-  onUpdate,
+  onWrite,
 }: {
   settings: AppSettings;
   status: SpeechToTextStatus | null;
-  onUpdate: (patch: Partial<AppSettings>) => void;
+  onWrite: (writes: SettingsWrite[]) => void;
 }) {
   const speech = settings.speechToText;
   const save = (patch: Partial<typeof speech>) =>
-    onUpdate({ speechToText: { ...speech, ...patch } });
+    onWrite(leafWrites("speechToText", patch));
   // Conversation also needs spoken replies; switching it on turns both on.
   const conversation = settings.speechConversation;
   const synthesis = settings.speechSynthesis;
@@ -2687,14 +2682,14 @@ export function VoiceSection({
           settingPath="speechConversation.enabled"
           checked={conversationOn}
           onChange={(enabled) =>
-            onUpdate(
-              enabled
-                ? {
-                    speechConversation: { ...conversation, enabled },
-                    speechSynthesis: { ...synthesis, enabled },
-                  }
-                : { speechConversation: { ...conversation, enabled } },
-            )
+            onWrite([
+              { path: "speechConversation.enabled", value: enabled },
+              // Conversation replies are spoken, so turning it on turns
+              // speech on too; turning it off leaves speech as it is.
+              ...(enabled
+                ? [{ path: "speechSynthesis.enabled", value: true }]
+                : []),
+            ])
           }
           label="Conversation"
           description={
@@ -2881,7 +2876,7 @@ export function VoiceSection({
         </SettingsCard>
       )}
 
-      <VoiceSettings settings={settings} status={status} onUpdate={onUpdate} />
+      <VoiceSettings settings={settings} status={status} onWrite={onWrite} />
 
       <Advanced>
         <div className="space-y-3 p-1">
@@ -2945,7 +2940,7 @@ export function VoiceSection({
 function PromptRefinementSection({
   models,
   settings,
-  onUpdate,
+  onWrite,
 }: AgentSectionProps) {
   const refinement = settings.promptRefinement;
 
@@ -2975,9 +2970,7 @@ function PromptRefinementSection({
           credentialProfileId={refinement.credentialProfileId}
           modelLabel="Refinement model"
           onChange={(change) =>
-            onUpdate({
-              promptRefinement: applyModelSlotChange(refinement, change),
-            })
+            onWrite(modelSlotWrites("promptRefinement", change))
           }
         />
 
@@ -2997,16 +2990,16 @@ function TaskIntakeAgentSection({
   models,
   projects,
   settings,
-  onUpdate,
+  onWrite,
 }: {
   models: SlotModelOption[];
   projects: ProjectRecord[];
   settings: AppSettings;
-  onUpdate: (patch: Partial<AppSettings>) => void;
+  onWrite: (writes: SettingsWrite[]) => void;
 }) {
   const agent = settings.taskIntakeAgent;
   const save = (patch: Partial<typeof agent>) =>
-    onUpdate({ taskIntakeAgent: { ...agent, ...patch } });
+    onWrite(leafWrites("taskIntakeAgent", patch));
   const selectableProjects = projects
     .filter((project) => project.status !== "archived")
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -3071,7 +3064,7 @@ function TaskIntakeAgentSection({
           credentialProfileId={agent.credentialProfileId}
           modelLabel="Task intake model"
           onChange={(change) =>
-            onUpdate({ taskIntakeAgent: applyModelSlotChange(agent, change) })
+            onWrite(modelSlotWrites("taskIntakeAgent", change))
           }
         />
         <Field
@@ -4842,10 +4835,10 @@ function BraveSection({
   );
 }
 
-function BrowserToolsSettingsSection({ settings, onUpdate }: SectionProps) {
+function BrowserToolsSettingsSection({ settings, onWrite }: SectionProps) {
   const browserTools = settings.browserTools;
   const save = (patch: Partial<AppSettings["browserTools"]>) =>
-    onUpdate({ browserTools: { ...browserTools, ...patch } });
+    onWrite(leafWrites("browserTools", patch));
 
   return (
     <div className="mx-auto max-w-3xl px-6 py-6">

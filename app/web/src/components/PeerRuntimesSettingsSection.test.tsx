@@ -16,6 +16,7 @@ import {
   type AppSettings,
   type CredentialProfileSummary,
   type PeerSpawnRuntime,
+  type SettingsWrite,
 } from "@assistant/shared";
 import { CredentialProfilesContext } from "./AgentModelFields.tsx";
 import { PeerRuntimesSettingsSection } from "./PeerRuntimesSettingsSection.tsx";
@@ -94,6 +95,8 @@ function render(
     profiles?: CredentialProfileSummary[];
     /** Mount the way `main.tsx` does, which replays mount effects in dev. */
     strict?: boolean;
+    /** Receives the peer-prompt limit writes (Task-1661). */
+    onWrite?: (writes: SettingsWrite[]) => void;
   } = {},
 ) {
   const settings = {
@@ -107,6 +110,7 @@ function render(
         models={slotModelOptions(options.models ?? models)}
         settings={settings}
         onUpdate={onUpdate}
+        onWrite={options.onWrite ?? (() => {})}
       />
     </CredentialProfilesContext.Provider>
   );
@@ -161,7 +165,8 @@ const thinkingTrigger = () =>
   );
 
 test("changing the loop guard saves the runtime hop limit", () => {
-  const onUpdate = render([]);
+  const onWrite = vi.fn();
+  const onUpdate = render([], vi.fn(), { onWrite });
   const input = container?.querySelector<HTMLInputElement>(
     'input[type="number"]',
   );
@@ -176,12 +181,16 @@ test("changing the loop guard saves the runtime hop limit", () => {
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
 
-  expect(onUpdate).toHaveBeenCalledWith({ sessionPeerPromptMaxHops: 75 });
+  expect(onWrite).toHaveBeenCalledWith([
+    { path: "sessionPeerPromptMaxHops", value: 75 },
+  ]);
+  expect(onUpdate).not.toHaveBeenCalled();
   expect(text()).toContain("Your next prompt closes the chain");
 });
 
 test("changing the reminder limit saves it", () => {
-  const onUpdate = render([]);
+  const onWrite = vi.fn();
+  const onUpdate = render([], vi.fn(), { onWrite });
   const input = container?.querySelector<HTMLInputElement>(
     "input#peer-prompt-reminders",
   );
@@ -196,7 +205,10 @@ test("changing the reminder limit saves it", () => {
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
 
-  expect(onUpdate).toHaveBeenCalledWith({ sessionPeerPromptReminderLimit: 5 });
+  expect(onWrite).toHaveBeenCalledWith([
+    { path: "sessionPeerPromptReminderLimit", value: 5 },
+  ]);
+  expect(onUpdate).not.toHaveBeenCalled();
   expect(text()).toContain("who still awaits a reply");
 });
 

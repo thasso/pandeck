@@ -45,6 +45,16 @@ are refused on every agent settings-tool path. Secrets stay out of its context
   `writeSettings` passes. This is a tool-level restriction, not a human-only
   authorization boundary: same-user browser and WebSocket clients, including an
   agent driving the UI, can reach Settings UI writes as before.
+- Strictness of app value writes follows the same split
+  ([Task-1661](pa://task/1661)). A Settings UI write (`{ settingsUi: true }`)
+  gets the checks an app section patch gets: the wire kind and the `json` deep
+  check (`appSettingsPatchError`), with bounds and vocabularies clamped by the
+  normalizers, so a number field that saves on each keystroke never raises a
+  `must be between` error. Every other caller of `settingsPatchForWrites` (agent
+  settings tools, onboarding, secret input, schedules) is also checked strictly
+  against the descriptor (`settingValueError`: bounds, integers, enum members),
+  and an out-of-range value is refused. Integration writes stay strict either
+  way; the read-only and OAuth refusals ignore the option.
 - `setupLink`: a `secret`'s trusted creation link (`url`, `label`, `hint`),
   shown on the card that asks for it (below). `github.token` links the classic
   token form from `GITHUB_CLASSIC_PAT_URL`, with `GITHUB_CLASSIC_PAT_SCOPES`
@@ -130,28 +140,40 @@ effects and pushes the same per-connection update.
 (`SettingsWrite`, `{ path, value }`) into such a patch. It checks each against
 its descriptor, copies the rest of the current section for a leaf write into an
 app section, and refuses unknown paths, read-only settings, bad values, non-null
-OAuth writes and, unless `options.settingsUi`, `uiOnly` settings. The entry form
-`{ path, key, value }`, allowed only on the map settings in `SETTING_MAP_PATHS`
-(today `models.compactionWindows`), sets one entry of the map as `current` holds
-it and leaves the others; `value: null` removes it. The resulting map passes the
-setting's deep check. `applySettingsWrite` in `settingsRegistry.ts` adds one
-write of either form to a patch; the server and the Settings page's optimistic
-copy both use it. The patch remembers its writes (each cloned whole, entry key
-included) and its options, so a save that waits in the gateway client mode queue
-is rebuilt from them (Gateway client mode, Writes).
+OAuth writes and, unless `options.settingsUi`, `uiOnly` settings. With
+`options.settingsUi` an app value is refused only for a wrong kind or a bad
+`json` value; its bounds and vocabulary are left to the normalizers. The entry
+form `{ path, key, value }`, allowed only on the map settings in
+`SETTING_MAP_PATHS` (today `models.compactionWindows`), sets one entry of the
+map as `current` holds it and leaves the others; `value: null` removes it. The
+resulting map passes the setting's deep check. `applySettingsWrite` in
+`settingsRegistry.ts` adds one write of either form to a patch; the server and
+the Settings page's optimistic copy both use it. The patch remembers its writes
+(each cloned whole, entry key included) and its options, so a save that waits in
+the gateway client mode queue is rebuilt from them (Gateway client mode,
+Writes).
 
-The Settings page saves two ways. Settings → Models (hide, show, reorder and
-each model's default compaction window) and the registry's "More settings"
-fields send `writeSettings`: 1-64 path-addressed writes of app `value` settings,
-never an integration, secret, OAuth or read-only one, each naming only what its
-action changes. Hide, show and reorder write `models.hidden` and `models.order`,
-the model list's unit; a window's Apply or Provider default writes that model's
-entry of `models.compactionWindows`. The connection builds the patch with
+Settings page saves send `writeSettings`: 1-64 path-addressed writes of app
+`value` settings, never an integration, secret, OAuth or read-only one, each
+naming only what its action changes. Every app section saves this way
+([Task-1657](pa://task/1657) moved Models and the registry's "More settings"
+fields, [Task-1661](pa://task/1661) the rest). A field, switch or limit writes
+its own leaf (`appearance.turnStatsRow`, `sessionPeerPromptMaxHops`), never its
+section's other leaves. A model slot writes its `provider`, `modelId` and
+`credentialProfileId` (`""` for Automatic), plus `thinkingLevel` when the picker
+sets one (`modelSlotWrites`); the memory processor always states its level.
+Turning conversation on also writes `speechSynthesis.enabled: true`; turning it
+off writes only `speechConversation.enabled`. The dictation vocabulary is one
+unit: a rule edit writes the whole `speechToText.vocabulary` list, since rules
+have no identity that holds across windows. Hide, show and reorder in Models
+write `models.hidden` and `models.order`, the model list's unit; a window's
+Apply or Provider default writes that model's entry of
+`models.compactionWindows`. The connection builds the patch with
 `{ settingsUi: true }` against the app sections and hands it to `saveSettings`
 in the same step, so a local save persists against the values it was built from.
-Every other section still sends `updateSettings`, its whole section from the
-browser's copy ([Task-1657](pa://task/1657) moved only Models and the registry
-fields; the rest is a follow-up).
+Two saves still send `updateSettings`, the whole value from the browser's copy:
+a skill's on/off toggle (`skills`) and the peer runtime roster
+(`peerSpawnRuntimes`).
 
 `saveSettingsUpdate(update)` is the save for a change that depends on the
 current settings. `update(current)` runs exactly once, against the app sections
@@ -321,17 +343,24 @@ that decides which leaves to write from the current settings uses
 `saveSettingsUpdate`. An account deletion clears the pins that name the account
 when the cleanup runs and reports exactly those slots: a pin another box changed
 meanwhile stays and is not reported, one it set to the account meanwhile is
-cleared and reported. Every server-built save, and every Settings → Models and
-"More settings" save, is path-addressed, so it names only the leaves (or map
-entries) its action changes; only the other sections' `updateSettings` patch
-states whole sections.
+cleared and reported. Every server-built save, and every Settings page save but
+the skill toggles and the peer runtime roster, is path-addressed, so it names
+only the leaves (or map entries) its action changes; only those two
+`updateSettings` saves state whole values.
 
-Two limits remain. The model list is one unit, so two windows that both hide or
-reorder still resolve last writer wins: the later one's `models.hidden` and
-`models.order` replace the earlier one's. And entry writes are independent only
+These limits remain. The model list is one unit, so two windows that both hide
+or reorder still resolve last writer wins: the later one's `models.hidden` and
+`models.order` replace the earlier one's (L1). Entry writes are independent only
 against the values this box holds when the save runs: the gateway stores
-`models.compactionWindows` as one value, so two boxes whose saves have both left
-their queues and race to the gateway can still lose one entry.
+`models.compactionWindows`, like every `json` value, as one value, so two boxes
+whose saves have both left their queues and race to the gateway can still lose
+one entry (L2). The dictation vocabulary is one unit too, so two windows editing
+it resolve last writer wins for the list; no other `speechToText` leaf is
+touched (L3). The skill toggles and the peer runtime roster still save whole
+from the browser's copy, so a stale window's save puts back the other entries
+and rows as it saw them; [Task-1661](pa://task/1661) moves them to per-entry and
+per-row writes next, where two windows editing the same field or authorization
+tuple of one roster row will still resolve last writer wins (L4).
 
 | Changed leaf                                     | Written to                                       |
 | ------------------------------------------------ | ------------------------------------------------ |
@@ -370,10 +399,10 @@ checked again at the moment of sending. Offline states and transport failures
 show S8 verbatim: the boot window, no connection, a catch-up in progress, the 15
 s bound, a closed connection, `BUSY`, or an earlier write still unanswered. An
 ordinary save shows S8 and G1 as they are, with no `Failed to save … settings: `
-prefix: `updateSettings`, each integration section's `update*Settings` and
-save-and-test (`saveFailureText`). Any other save failure keeps its prefix. Like
-every settings-save refusal it is a toast and never the viewed chat's error
-(below).
+prefix: `updateSettings`, `writeSettings`, each integration section's
+`update*Settings` and save-and-test (`saveFailureText`). Any other save failure
+keeps its prefix. Like every settings-save refusal it is a toast and never the
+viewed chat's error (below).
 
 > S8: "Your gateway is offline, so this shared setting can't be changed now. Try
 > again later, or change it only on this box."

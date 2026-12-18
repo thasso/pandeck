@@ -8550,7 +8550,9 @@ export type ClientMessage =
    * them to the settings as they are when the save runs (in gateway client
    * mode, when it leaves the settings queue), so a stale sibling value is
    * never sent and never restored. The Settings UI's own writes may change
-   * its `uiOnly` settings.
+   * its `uiOnly` settings, and their values get wire-kind checks only: the
+   * normalizers clamp bounds and vocabularies instead of refusing them, while
+   * agent writes stay strict (Task-1661).
    */
   | { type: "writeSettings"; writes: SettingsWrite[]; requestId?: string }
   /**

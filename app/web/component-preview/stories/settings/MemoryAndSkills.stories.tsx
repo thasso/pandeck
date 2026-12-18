@@ -10,6 +10,7 @@ import {
   type EntryLibraryList,
   type SkillToggles,
 } from "@assistant/shared";
+import { applySettingsWrite } from "@assistant/shared/settingsRegistry";
 import type {
   MemoryListView,
   UseMemory,
@@ -112,8 +113,13 @@ function MemoryPreview({ memory }: { memory: UseMemory }) {
         models={settingsModels}
         settings={settings}
         memory={memory}
-        onUpdate={(patch) =>
-          setSettings((current) => applyPatch(current, patch))
+        onWrite={(writes) =>
+          setSettings((current) => {
+            const patch: Record<string, unknown> = {};
+            for (const write of writes)
+              applySettingsWrite(patch, current, write);
+            return applyPatch(current, patch as Partial<AppSettings>);
+          })
         }
       />
     </CredentialProfilesContext.Provider>
