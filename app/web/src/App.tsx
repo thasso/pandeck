@@ -8409,7 +8409,6 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                         prefs={prefs}
                         speechToText={state.speechToText}
                         serverBuild={state.serverBuild}
-                        onUpdate={actions.updateSettings}
                         onWrite={actions.writeSettings}
                         settingSources={state.settingSources}
                         settingOverrideActions={state.settingOverrideActions}

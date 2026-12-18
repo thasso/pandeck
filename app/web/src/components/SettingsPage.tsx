@@ -244,13 +244,8 @@ interface Props {
   /** The server's build, for the About section; null before this client connected. */
   serverBuild: BuildInfo | null;
   /**
-   * A whole-section save from this window's copy. Only the peer runtime
-   * roster still uses it (Task-1661 PR-B moves it to `onWrite`).
-   */
-  onUpdate: (patch: Partial<AppSettings>) => void;
-  /**
    * Save only what an action changes (Task-1657, Task-1661): every section
-   * but the peer runtime roster writes its leaves through it.
+   * writes its leaves, one map entry or one peer runtime row through it.
    */
   onWrite: (writes: SettingsWrite[]) => void;
   /**
@@ -364,7 +359,6 @@ export function SettingsPage({
   back,
   speechToText,
   serverBuild,
-  onUpdate,
   onWrite,
   onToggleSkill,
   onUpdatePrefs,
@@ -564,7 +558,6 @@ export function SettingsPage({
                 <PeerRuntimesSettingsSection
                   models={agentModels}
                   settings={settings}
-                  onUpdate={onUpdate}
                   onWrite={onWrite}
                 />
               )}

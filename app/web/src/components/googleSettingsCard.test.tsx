@@ -75,7 +75,6 @@ function page(
       serverBuild={null}
       speechToText={null}
       modelsRefreshing={false}
-      onUpdate={noop}
       onWrite={noop}
       onUpdatePrefs={noop}
       onToggleSkill={noop}

@@ -118,7 +118,7 @@ async function mountSettings(section = "openai-compatible") {
           credentialProfiles: [],
           projects: [],
           settings: settingsFixture,
-          onUpdate: () => {},
+          onWrite: () => {},
         } as unknown as Parameters<typeof SettingsPage>[0])}
       />,
     );
@@ -237,7 +237,7 @@ it("lists each endpoint as an account card with its URL, key, models and Test", 
         credentialProfiles: [],
         projects: [],
         settings: settingsFixture,
-        onUpdate: () => {},
+        onWrite: () => {},
       } as unknown as Parameters<typeof SettingsPage>[0])}
     />,
   );

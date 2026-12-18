@@ -106,7 +106,6 @@ function adornedPaths(
       serverBuild={null}
       speechToText={SPEECH}
       modelsRefreshing={false}
-      onUpdate={noop}
       onWrite={noop}
       onUpdatePrefs={noop}
       onToggleSkill={noop}

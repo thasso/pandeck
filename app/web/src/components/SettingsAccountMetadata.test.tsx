@@ -87,7 +87,7 @@ async function openSettings(confirmed: boolean) {
           credentialProfiles: [],
           projects: [],
           settings: settingsFixture,
-          onUpdate: () => {},
+          onWrite: () => {},
         } as unknown as Parameters<typeof SettingsPage>[0])}
       />,
     ),

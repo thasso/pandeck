@@ -79,7 +79,7 @@ backlog/task interaction and drag/reorder behavior.
 - Optimistic mutations are correlated by `requestId`, never by arrival order,
   and a failure RECOVERS by refetching rather than by restoring a snapshot. Each
   one (`saveTask`, `assignTaskProjects`, `archiveTask`, `deleteTask`,
-  `reorderTasks`, `saveProject`, `updateSettings`, `renameSession`,
+  `reorderTasks`, `saveProject`, `writeSettings`, `renameSession`,
   `deleteSession`, `archiveSession`) mints an id, parks its domain re-read in
   `pendingMutationsRef`, and is resolved ONLY by that id's `error` (re-read) or
   `mutationSettled` (drop it). Writing a pre-change copy back would erase
@@ -760,23 +760,13 @@ backlog/task interaction and drag/reorder behavior.
   unfetched read answers "off" for every skill rather than leaving the section
   undefined.
 - Skill toggles are the one settings control that is NOT optimistic: only a
-  server echo may show a skill as enabled, so `setSkillEnabled(name, on)` — not
-  the generic `updateSettings` — is what the section calls, and it dispatches no
-  `optimisticSettings`. That action, not the component, builds the whole-section
-  replacement, because the map it must build ON is `state.pendingSkillToggles`:
-  the map last SENT, held precisely because the displayed one does not move
-  until the echo. Without it a second toggle made while the first is in flight
-  would send a replacement missing the first skill and turn it back off. That
-  base is never rendered and is keyed BY REQUEST, because writes overlap and
-  each is echoed as it lands: a `settings` message names no request, so it
-  cannot answer one, and clearing the base on an echo that predates a still
-  in-flight write reintroduces the same defect one write later.
-  `skillTogglesAnswered` is what retires it, dispatched from the
-  `mutationSettled` arrival (which the server sends AFTER that write's echo) and
-  from the tracked mutation's recovery, so a refused or unanswered write stops
-  being re-asserted by later ones instead of being retried behind the user. An
-  answer naming an older request changes nothing. A disconnect clears the base
-  outright, since nothing sent is then known to have landed.
+  server echo may show a skill as enabled, so `setSkillEnabled(name, on)` sends
+  one `writeSettings` entry write (`{ path: "skills", key: name, value }`,
+  [Task-1661](pa://task/1661)) and applies no optimistic copy. It names only
+  that skill, so overlapping toggles never undo each other and no base map of
+  what was sent is kept. The request is tracked and owned like any settings
+  save: a refusal or timeout re-reads the settings, and the toggle is never
+  re-sent.
 - Workflow Runs mirror the other domain lists: `state.workflowRuns` and
   `state.workflowCards` hold the `workflow` topic's authoritative
   `workflowRunList` summary/card snapshot (null/empty until first subscribed).

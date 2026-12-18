@@ -97,19 +97,25 @@ async function connect(): Promise<EchoSocket> {
 }
 
 function writes(socket: EchoSocket) {
-  return socket.sent.filter((message) => message.type === "updateSettings");
+  return socket.sent.flatMap((message) =>
+    message.type === "writeSettings" ? [message] : [],
+  );
 }
 
 function requestIdOf(socket: EchoSocket, index: number): string {
-  const write = writes(socket)[index];
-  if (write?.type !== "updateSettings" || !write.requestId)
-    throw new Error(`no settings write #${index}`);
-  return write.requestId;
+  const requestId = writes(socket)[index]?.requestId;
+  if (!requestId) throw new Error(`no settings write #${index}`);
+  return requestId;
 }
+
+/** A skill toggle's one entry write (Task-1661). */
+const skill = (name: string, value: "on" | "off") => [
+  { path: "skills", key: name, value },
+];
 
 /**
  * One write's answer, in the order the server really produces it: the settings
- * echo comes out of `onUpdateSettings`, then `handle` sends the settle naming
+ * echo comes out of `onWriteSettings`, then `handle` sends the settle naming
  * the request (`app/server/src/connection.ts`). Tests that skip the settle are
  * testing an echo that never says which write it belongs to.
  */
@@ -136,9 +142,8 @@ it("does not reduce a skills write until the settings echo arrives", async () =>
 
   expect(latest!.state.settings.skills).toEqual({});
   const [update] = writes(socket);
-  if (update?.type !== "updateSettings")
-    throw new Error("missing settings write");
-  expect(update.patch).toEqual({ skills: { notes: "on" } });
+  if (!update) throw new Error("missing settings write");
+  expect(update.writes).toEqual(skill("notes", "on"));
   expect(update.requestId).toBeTypeOf("string");
 
   await act(async () => {
@@ -155,93 +160,60 @@ it("does not reduce a skills write until the settings echo arrives", async () =>
   expect(latest!.state.settings.skills).toEqual({ notes: "on" });
 });
 
-it("keeps an earlier toggle when the next one is made before the echo", async () => {
-  // The write REPLACES the whole section, and the displayed map deliberately
-  // does not move until the echo — so a second toggle built on it would send a
-  // replacement without the first skill and turn it back off.
+it("sends two quick toggles as two independent entry writes", async () => {
+  // Each write names only its own skill (Task-1661), so the second never has
+  // to carry the first: the server applies both to what it holds.
   const socket = await connect();
 
   await act(async () => latest!.actions.setSkillEnabled("notes", true));
   await act(async () => latest!.actions.setSkillEnabled("triage", true));
 
-  expect(writes(socket).map((write) => write.patch)).toEqual([
-    { skills: { notes: "on" } },
-    { skills: { notes: "on", triage: "on" } },
+  expect(writes(socket).map((write) => write.writes)).toEqual([
+    skill("notes", "on"),
+    skill("triage", "on"),
   ]);
+  const [first, second] = [requestIdOf(socket, 0), requestIdOf(socket, 1)];
+  expect(first).not.toBe(second);
   // Still nothing claimed on screen: both wait for the server.
   expect(latest!.state.settings.skills).toEqual({});
 
-  await act(async () =>
-    socket.receive({
-      type: "settings",
-      settings: {
-        skills: { notes: "on", triage: "on" },
-      } as unknown as AppSettings,
-    }),
-  );
+  await answer(socket, first, { notes: "on" });
+  await answer(socket, second, { notes: "on", triage: "on" });
 
   expect(latest!.state.settings.skills).toEqual({ notes: "on", triage: "on" });
 });
 
-it("turning a pending skill back off does not resurrect it", async () => {
+it("turning a pending skill back off writes only that skill off", async () => {
   const socket = await connect();
 
   await act(async () => latest!.actions.setSkillEnabled("notes", true));
   await act(async () => latest!.actions.setSkillEnabled("notes", false));
 
-  expect(writes(socket).at(-1)?.patch).toEqual({ skills: { notes: "off" } });
+  expect(writes(socket).at(-1)?.writes).toEqual(skill("notes", "off"));
 });
 
-it("starts from the echo again once the server has answered", async () => {
-  // With nothing left in flight the echo is the better base, even when it
-  // disagrees with what was sent: the server drops entries it will not store,
-  // and the next write must not put one back.
+it("never carries an answered or stale echo into the next toggle", async () => {
+  // An echo that disagrees with what was sent (the server dropped an entry),
+  // or one that lags behind a later write, is never resent: each toggle
+  // writes its own entry and nothing else.
   const socket = await connect();
 
   await act(async () => latest!.actions.setSkillEnabled("notes", true));
+  await act(async () => latest!.actions.setSkillEnabled("triage", true));
   await answer(socket, requestIdOf(socket, 0), {});
-  await act(async () => latest!.actions.setSkillEnabled("triage", true));
-
-  expect(writes(socket).at(-1)?.patch).toEqual({ skills: { triage: "on" } });
-});
-
-it("an earlier write's answer does not discard a later write's base", async () => {
-  // Writes overlap, and each is echoed as it lands. The settings A produced are
-  // therefore already behind what the browser has sent, so treating A's answer
-  // as "the server has caught up" would build the next write without B — and
-  // the whole-section replacement would turn B back off.
-  const socket = await connect();
-
-  await act(async () => latest!.actions.setSkillEnabled("notes", true));
-  await act(async () => latest!.actions.setSkillEnabled("triage", true));
-  const [notesWrite, triageWrite] = [
-    requestIdOf(socket, 0),
-    requestIdOf(socket, 1),
-  ];
-
-  // A lands, A is answered — B is still out there.
-  await answer(socket, notesWrite, { notes: "on" });
   await act(async () => latest!.actions.setSkillEnabled("digest", true));
 
-  expect(writes(socket).at(-1)?.patch).toEqual({
-    skills: { notes: "on", triage: "on", digest: "on" },
-  });
-
-  // B's answer arrives late and is equally stale: C is newer still.
-  await answer(socket, triageWrite, { notes: "on", triage: "on" });
-  await act(async () => latest!.actions.setSkillEnabled("plan", true));
-
-  expect(writes(socket).at(-1)?.patch).toEqual({
-    skills: { notes: "on", triage: "on", digest: "on", plan: "on" },
-  });
+  expect(writes(socket).at(-1)?.writes).toEqual(skill("digest", "on"));
+  expect(latest!.state.settings.skills).toEqual({});
 });
 
-it("stops re-asserting a write the server refused", async () => {
-  // A refusal is an answer too. Keeping the refused map as the base would put
-  // the rejected change back into every later write, behind the user's back.
+it("re-reads the settings when a toggle is refused, and never re-sends it", async () => {
   const socket = await connect();
 
   await act(async () => latest!.actions.setSkillEnabled("notes", true));
+  const reads = () =>
+    socket.sent.filter((message) => message.type === "requestSettings").length;
+  const before = reads();
   await act(async () =>
     socket.receive({
       type: "error",
@@ -249,9 +221,13 @@ it("stops re-asserting a write the server refused", async () => {
       requestId: requestIdOf(socket, 0),
     } as ServerMessage),
   );
+  expect(reads()).toBe(before + 1);
   await act(async () => latest!.actions.setSkillEnabled("triage", true));
 
-  expect(writes(socket).at(-1)?.patch).toEqual({ skills: { triage: "on" } });
+  expect(writes(socket).map((write) => write.writes)).toEqual([
+    skill("notes", "on"),
+    skill("triage", "on"),
+  ]);
   expect(latest!.state.settings.skills).toEqual({});
 });
 

@@ -1155,15 +1155,15 @@ APIs, agent/tool integrations, settings, tasks and persistence.
   enabled — but KEEPS an entry the current library does not declare, since a
   hand-authored library loses a name during an edit, rename, branch switch or
   failed scan and dropping it would discard the user's decision. Normalization
-  therefore never consults the scanner. Like the peer-runtime roster, the
-  section is replaced WHOLE and its normalizer answers a non-map with an empty
-  map, so both guards exist: `validateClientMessage.ts` rejects a `skills`
-  section that is not a map of the two states, and `updateSettings` applies one
-  only when it really is a map. Without them a malformed patch would silently
-  turn off every skill the user enabled. An EMPTY map stays legitimate — that is
-  how the last entry goes. New coding sessions consume the global map through
-  `sessionSkills.ts`, and both harnesses inject the resulting frozen names;
-  narrower project/session scopes ([Task-532](pa://task/532)) are a later phase.
+  therefore never consults the scanner. A patch naming the section replaces it
+  WHOLE and its normalizer answers a non-map with an empty map, so both guards
+  exist: `appSettingsPatchError` rejects a `skills` section that is not a map of
+  the two states, and `updateSettings` applies one only when it really is a map.
+  Without them a malformed patch would silently turn off every skill the user
+  enabled. An EMPTY map stays legitimate — that is how the last entry goes. New
+  coding sessions consume the global map through `sessionSkills.ts`, and both
+  harnesses inject the resulting frozen names; narrower project/session scopes
+  ([Task-532](pa://task/532)) are a later phase.
 - `library/libraryStore.ts` owns lazy, idempotent bootstrap of the user-owned
   `DATA_DIR/skills` repository AND the one committing mutation seam
   ([Task-633](pa://task/633)). Bootstrap creates the directory and runs only

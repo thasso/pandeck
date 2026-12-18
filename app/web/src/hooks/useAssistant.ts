@@ -145,7 +145,6 @@ import type {
   NewWorktreeCommentAnchor,
   EntryLibraryList,
   LibraryTopic,
-  SkillToggles,
   CodeDeliveryWorkflowConfig,
   WorkflowRunCard,
   WorkflowRunDelivery,
@@ -870,24 +869,6 @@ export interface UIState {
    * picker read it.
    */
   agentLibrary: LoadState<EntryLibraryList>;
-  /**
-   * The skill toggle map most recently SENT, with the request it went out as,
-   * or null when nothing is in flight ([Task-613](pa://task/613)).
-   *
-   * Never rendered — the controls read `settings.skills`, which only a server
-   * echo moves. This is the BASE for the next write, and it exists because the
-   * section is replaced whole: while a write is pending the echoed map still
-   * lacks the change it carries, so a second toggle built on that map would
-   * send a replacement that silently turns the first one back off.
-   *
-   * It is keyed by REQUEST because several writes can be in flight, and each
-   * one is echoed as it lands. An older echo therefore describes a settings
-   * file that is already behind this base, and an older answer says nothing
-   * about the newer write still out there — so only the answer to THIS request
-   * may clear it. Whoever clears it hands the base back to `settings.skills`,
-   * which by then carries every write the server accepted.
-   */
-  pendingSkillToggles: { requestId: string; skills: SkillToggles } | null;
   /** Every Workflow Run, from the `workflow` topic; null until first snapshot. */
   workflowRuns: WorkflowRunSummary[] | null;
   /** Recipe-owned card projection for each non-terminal run. */
@@ -1276,7 +1257,6 @@ const emptyInitial: UIState = {
   worktreeNameProposal: null,
   skillLibrary: idle(),
   agentLibrary: idle(),
-  pendingSkillToggles: null,
   workflowRuns: null,
   workflowCards: {},
   workflowRunStarts: {},
@@ -2342,17 +2322,6 @@ type Action =
       integration: GatewayIntegration;
       checkId: number;
     }
-  /**
-   * A skill toggle write went out carrying this whole map. Records the BASE for
-   * the next one; deliberately does NOT touch `settings`, so nothing renders as
-   * enabled before the echo.
-   */
-  | { kind: "skillTogglesSent"; requestId: string; skills: SkillToggles }
-  /**
-   * A skill toggle write was ANSWERED — settled, refused, or never answered at
-   * all. Named by request: only the newest write's own answer retires the base.
-   */
-  | { kind: "skillTogglesAnswered"; requestId: string }
   | {
       kind: "optimisticSessionRename";
       sessionId: string;
@@ -6418,26 +6387,6 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       gatewayCheckIds: { ...state.gatewayCheckIds, [integration]: checkId },
     };
   }
-  if (action.kind === "skillTogglesSent") {
-    // `settings` is deliberately untouched: the checkbox keeps showing the last
-    // echo. Only the base for the NEXT write moves, and it moves to the NEWEST
-    // write — which already contains every earlier pending change.
-    return {
-      ...state,
-      pendingSkillToggles: {
-        requestId: action.requestId,
-        skills: action.skills,
-      },
-    };
-  }
-  if (action.kind === "skillTogglesAnswered") {
-    // Only its own answer retires a base. An earlier write's answer describes
-    // settings that predate this one, so treating it as "the server has caught
-    // up" would send the next toggle without the change still in flight.
-    return state.pendingSkillToggles?.requestId === action.requestId
-      ? { ...state, pendingSkillToggles: null }
-      : state;
-  }
   if (action.kind === "optimisticWorktreeRemove") {
     return {
       ...state,
@@ -6725,11 +6674,8 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
       projectListFresh: action.connected ? state.projectListFresh : false,
       worktreesFresh: action.connected ? state.worktreesFresh : false,
       worktreeListError: action.connected ? state.worktreeListError : null,
-      // A dropped socket makes an in-flight skill write unknowable, so the last
-      // echo becomes the base again rather than a map that may never have been
-      // received. A model refresh is the same: its reply is never coming, and a
+      // A model refresh's reply is never coming once the socket drops, and a
       // spinner nothing can retire outlives the connection that started it.
-      pendingSkillToggles: action.connected ? state.pendingSkillToggles : null,
       modelsRefreshRequestId: action.connected
         ? state.modelsRefreshRequestId
         : null,
@@ -7052,13 +6998,9 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
     case "speechToTextStatus":
       return { ...state, speechToText: msg.status };
     case "settings":
-      // Authoritative for what the controls SHOW, and nothing more: an echo
-      // names no request, so it cannot say which skill write it answers. One
-      // arriving while a later write is still out describes settings that are
-      // already behind `pendingSkillToggles`, and retiring that base here would
-      // send the next toggle without the change in flight
-      // (`skillTogglesAnswered` is what retires it).
-      // Nor is it the chat's (F019): settings failures never reach `error`
+      // Authoritative for what the controls SHOW: the only thing that turns a
+      // skill on (Task-1661: a toggle writes its one entry, with no base here).
+      // It is not the chat's (F019): settings failures never reach `error`
       // (F009), and a `settings` message, whether a save's echo or a gateway
       // projection change, leaves the chat's failure and its Retry alone.
       return {
@@ -8200,7 +8142,6 @@ export interface AssistantActions {
     draftText: string,
     notice?: string,
   ) => void;
-  updateSettings: (patch: Partial<AppSettings>) => void;
   /**
    * Save only what an action changes (Task-1657): path-addressed writes the
    * server applies to the settings current when the save runs, so a stale
@@ -8223,11 +8164,9 @@ export interface AssistantActions {
     onOutcome: (outcome: GatewayReplaceOutcome) => void,
   ) => void;
   /**
-   * Turn ONE skill on or off ([Task-613](pa://task/613)). Named per skill
-   * rather than taking a map because the outbound map is this layer's to build:
-   * the section is replaced whole, and only here is the map that was last sent
-   * known, so consecutive toggles accumulate instead of overwriting each other.
-   * Nothing changes on screen until the settings echo arrives.
+   * Turn ONE skill on or off ([Task-613](pa://task/613)): one `skills` entry
+   * write (Task-1661), independent of every other toggle in flight. Nothing
+   * changes on screen until the settings echo arrives.
    */
   setSkillEnabled: (name: string, on: boolean) => void;
   updateJiraSettings: (patch: JiraSettingsPatch) => void;
@@ -9309,11 +9248,6 @@ export function useAssistant({
         }
         mutationLifecycle.settle(msg.requestId);
         settingsRequestOwnersRef.current.delete(msg.requestId);
-        // A skill write is answered HERE, not by its settings echo: the settle
-        // is the only message that names the request, and by now that echo has
-        // been applied (the server sends it first). A settle for anything else,
-        // or for a write a later one has already superseded, changes nothing.
-        dispatch({ kind: "skillTogglesAnswered", requestId: msg.requestId });
         return;
       }
       // The once-per-episode worktree read did not land, so the next surface
@@ -9914,8 +9848,7 @@ export function useAssistant({
           if (entry.topic) recover(entry);
         },
         timeoutMs,
-        // A settings save (`updateSettings`, `writeSettings`, a skill
-        // toggle): F018.
+        // A settings save (`writeSettings`, a skill toggle): F018.
         terminal: (outcome, _context, id) => {
           if (requestIdPrefix === SETTINGS_REQUEST_ID_PREFIX)
             endSettingsRequest(outcome, id, true);
@@ -10738,17 +10671,6 @@ export function useAssistant({
         });
         send({ type: "replaceGatewaySettings", requestId });
       },
-      updateSettings: (patch) => {
-        const requestId = trackMutation(
-          { topic: "settings", objectIds: Object.keys(patch) },
-          refetchSettings,
-          MUTATION_SETTLE_TIMEOUT_MS,
-          SETTINGS_REQUEST_ID_PREFIX,
-        );
-        ownSettingsRequest(settingsRequestOwnersRef.current, requestId);
-        dispatch({ kind: "optimisticSettings", patch });
-        send({ type: "updateSettings", patch, requestId });
-      },
       writeSettings: (writes) => {
         const sections = [
           ...new Set(writes.map((write) => write.path.split(".")[0] ?? "")),
@@ -10764,38 +10686,18 @@ export function useAssistant({
         send({ type: "writeSettings", writes, requestId });
       },
       setSkillEnabled: (name, on) => {
-        // Build on what was last SENT when a write is still in flight. Its echo
-        // may not have arrived, and even if it has, a LATER write may be out
-        // too — `settings.skills` reflects only what the server has already
-        // stored. This patch REPLACES the whole section, so basing it on the
-        // echo would drop every in-flight toggle and turn those skills back
-        // off.
-        const state = stateRef.current;
-        const skills: SkillToggles = {
-          ...(state.pendingSkillToggles?.skills ?? state.settings.skills),
-          [name]: on ? "on" : "off",
-        };
-        // Assigned by `trackMutation` below, before anything can answer: the
-        // recovery has to name its OWN request, since by the time it runs a
-        // newer write may hold the base and must keep it.
-        let requestId = "";
-        requestId = trackMutation(
+        const writes: SettingsWrite[] = [
+          { path: "skills", key: name, value: on ? "on" : "off" },
+        ];
+        const requestId = trackMutation(
           { topic: "settings", objectIds: ["skills"] },
-          () => {
-            // Refused or never answered: this write is not in flight any more,
-            // so it may not stay the base — it would re-assert a change the
-            // server never took. The re-read says what is actually stored.
-            refetchSettings();
-            dispatch({ kind: "skillTogglesAnswered", requestId });
-          },
+          refetchSettings,
           MUTATION_SETTLE_TIMEOUT_MS,
           SETTINGS_REQUEST_ID_PREFIX,
         );
-        // No optimistic settings patch: only the server's echo may enable a
-        // skill. The dispatch records the outbound map, nothing the UI reads.
+        // No optimistic copy: only the server's echo may enable a skill.
         ownSettingsRequest(settingsRequestOwnersRef.current, requestId);
-        dispatch({ kind: "skillTogglesSent", requestId, skills });
-        send({ type: "updateSettings", patch: { skills }, requestId });
+        send({ type: "writeSettings", writes, requestId });
       },
       updateJiraSettings: (patch) =>
         sendSettingsSave({ type: "updateJiraSettings", patch }),
