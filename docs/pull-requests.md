@@ -2283,7 +2283,10 @@ consent-bearing, so shown under another branch it would enable a forced removal
 there on the strength of a check that ran somewhere else; the panel survives
 navigation, which is exactly how that leak happens. Refusals and transport
 failures stay inline on the dialog that asked for them; the success toast is the
-sanctioned one, because the checkout it names is gone with its surfaces.
+sanctioned one, because the checkout it names is gone with its surfaces. So is a
+failure that answers after its dialog unmounted: a removal whose checkout is
+gone but whose branch cleanup or folder deletion failed drops the row before the
+error arrives, and that error is toasted, naming the branch, rather than lost.
 
 ### Review
 

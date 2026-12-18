@@ -24,7 +24,13 @@
  * go with it: it moved here, to the worktree's own inspector, with the same
  * dialog, the same escalation rule and the same words.
  */
-import { useCallback, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import type {
   SessionListItem,
   WorktreeGitStatus,
@@ -118,6 +124,34 @@ export function useWorktreeRetire({
   // worktree is not this worktree's state, so navigating A → B shows B a fresh
   // dialog rather than A's consent-bearing refusal.
   const mine = id !== undefined && state.id === id ? state : NO_RETIRE;
+  const branch = worktree?.branch;
+
+  // Every surface that hosts this hook unmounts when the worktree leaves the
+  // list, and the server can drop the row BEFORE it answers: a removal whose
+  // checkout is gone but whose branch cleanup failed, or whose folder kept
+  // files another user owns, tombstones the row and then reports the error.
+  // An answer arriving after the dialog is gone has no inline place left, so
+  // it is toasted, naming the branch, instead of being written into state
+  // nothing renders.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const failed = useCallback(
+    (next: RetireState & { error: string }) => {
+      if (mounted.current) {
+        setState(next);
+        return;
+      }
+      showToast(`Removing ${branch ?? "the worktree"}: ${next.error}`, {
+        tone: "error",
+      });
+    },
+    [branch],
+  );
 
   const open = useCallback(() => {
     if (!id) return;
@@ -149,7 +183,7 @@ export function useWorktreeRetire({
           // object is on screen and this control is the retry
           // (`docs/messaging.md`). Only an answerable one enables force — an
           // unanswerable one must not leave a consent that cannot apply.
-          setState({
+          failed({
             id,
             open: true,
             busy: false,
@@ -160,7 +194,7 @@ export function useWorktreeRetire({
         }
         setState(NO_RETIRE);
         onDismiss?.();
-        // The ONE toast here, and the sanctioned reason for it: this worktree's
+        // The success toast, and the sanctioned reason for it: this worktree's
         // own surfaces are going away with the checkout, so the outcome has no
         // object left to sit on and the message NAMES what it happened to. The
         // sentence itself is the shared seam's, because the Pull Requests
@@ -171,8 +205,9 @@ export function useWorktreeRetire({
         });
       } catch (err) {
         // A transport failure is not a refusal: nothing was verified, so it
-        // enables no consent. It is shown where the retry is.
-        setState({
+        // enables no consent. It is shown where the retry is, when there is
+        // still one.
+        failed({
           id,
           open: true,
           busy: false,
@@ -183,7 +218,7 @@ export function useWorktreeRetire({
         onRetired?.();
       }
     },
-    [id, onRetired, onDismiss],
+    [id, onRetired, onDismiss, failed],
   );
 
   return {

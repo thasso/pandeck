@@ -16,21 +16,25 @@ import type { AssistantActions } from "../../hooks/useAssistant.ts";
  * sidebar row before its full menu is built, the session inspector's worktree
  * tree), is the SAME verified removal as the worktree page's: it goes through
  * `retireWorktree`, never a second, unverified path, and the overlay closes
- * once the removal succeeded.
+ * once the removal succeeded. An answer that arrives after the worktree left
+ * the list still reaches the user.
  */
 
 const retires: { id: string; input: WorktreeRetireRequest }[] = [];
+const toasts: { message: string; tone: string | undefined }[] = [];
 let response: WorktreeRetireResponse;
+let pending: Promise<WorktreeRetireResponse> | undefined;
 
 vi.mock("../../lib/toast.ts", async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  showToast: () => {},
+  showToast: (message: string, opts?: { tone?: string }) =>
+    toasts.push({ message, tone: opts?.tone }),
 }));
 
 vi.mock("../../lib/worktrees.ts", () => ({
   retireWorktree: async (id: string, input: WorktreeRetireRequest) => {
     retires.push({ id, input });
-    return response;
+    return pending ?? response;
   },
 }));
 
@@ -67,6 +71,8 @@ const changes: WorktreeOverlayState[] = [];
 
 beforeEach(() => {
   retires.length = 0;
+  toasts.length = 0;
+  pending = undefined;
   changes.length = 0;
   host = document.createElement("div");
   document.body.append(host);
@@ -78,23 +84,27 @@ afterEach(() => {
   host.remove();
 });
 
+function overlays(state: UIStateWorktreeSlice) {
+  return (
+    <WorktreeOverlays
+      overlay={{
+        createForProjectId: null,
+        mergeWorktreeId: null,
+        removeWorktreeId: WORKTREE.id,
+      }}
+      onChange={(next) => changes.push(next)}
+      state={state}
+      projects={[]}
+      actions={{} as AssistantActions}
+      onOpenSession={() => {}}
+    />
+  );
+}
+
 async function openRemove(): Promise<void> {
   await act(async () => {
     root = createRoot(host);
-    root.render(
-      <WorktreeOverlays
-        overlay={{
-          createForProjectId: null,
-          mergeWorktreeId: null,
-          removeWorktreeId: WORKTREE.id,
-        }}
-        onChange={(next) => changes.push(next)}
-        state={STATE}
-        projects={[]}
-        actions={{} as AssistantActions}
-        onOpenSession={() => {}}
-      />,
-    );
+    root.render(overlays(STATE));
   });
 }
 
@@ -147,4 +157,29 @@ it("keeps a refusal on the open dialog instead of closing", async () => {
   expect(document.body.textContent).toContain("is not contained");
   expect(document.body.textContent).toContain("remove anyway");
   expect(changes).toEqual([]);
+});
+
+it("still reports a failure that arrives after the row left the list", async () => {
+  // The server tombstones the row and broadcasts it gone BEFORE a failed
+  // branch cleanup reaches this request, so the overlay unmounts first.
+  let reject: (error: Error) => void = () => {};
+  pending = new Promise((_, fail) => {
+    reject = fail;
+  });
+  await openRemove();
+  await act(async () => confirmButton().click());
+  await act(async () => root!.render(overlays({ ...STATE, worktrees: [] })));
+  expect(document.body.textContent).not.toContain("Remove worktree");
+
+  await act(async () => {
+    reject(new Error("Deleting branch feat/done failed; retry the cleanup."));
+  });
+
+  expect(toasts).toEqual([
+    {
+      message:
+        "Removing feat/done: Deleting branch feat/done failed; retry the cleanup.",
+      tone: "error",
+    },
+  ]);
 });
