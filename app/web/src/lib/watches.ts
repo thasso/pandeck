@@ -15,6 +15,7 @@ import {
 import {
   githubWatchRepo,
   githubWatchSha,
+  githubWatchStartAllowed,
   isGithubWatchNumber,
   jiraSiteOf,
   SLACK_CHANNEL_ID,
@@ -83,6 +84,8 @@ export const GITHUB_WATCH_EVENT_LABEL: Record<
   merged: "Merged",
   closed: "Closed without merging",
   reopened: "Reopened",
+  headChanged: "Head commit changed",
+  conflict: "Merge conflict",
 };
 
 /** `owner/repo#number`, as the Watch surfaces name a pull request. */
@@ -103,6 +106,17 @@ const CI_OUTCOME_LABEL: Record<GithubCiEventRef["outcome"], string> = {
   failure: "Finished with a failure",
   success: "All checks passed",
 };
+
+/**
+ * A pull request event's label, only for the event string itself: an
+ * imported origin's event is never coerced to a property key.
+ */
+export function githubWatchEventLabel(event: unknown): string | undefined {
+  return typeof event === "string" &&
+    Object.hasOwn(GITHUB_WATCH_EVENT_LABEL, event)
+    ? GITHUB_WATCH_EVENT_LABEL[event as GithubPullRequestWatchEvent]
+    : undefined;
+}
 
 /** What a CI match saw, saying whether every check had finished. */
 export function githubCiOutcomeLabel(outcome: unknown): string | undefined {
@@ -397,11 +411,13 @@ export function githubWatchFields(
     };
   if (!isGithubWatchNumber(number))
     return { field: "number", error: "Enter the pull request number." };
-  if (draft.event === "reopened" && draft.start === "includeCurrent")
+  if (!githubWatchStartAllowed(draft.event, draft.start))
     return {
       field: "start",
       error:
-        "A reopen only counts after the Watch sees the pull request closed.",
+        draft.event === "reopened"
+          ? "A reopen only counts after the Watch sees the pull request closed."
+          : "A head change or conflict only counts once a later check sees it.",
     };
   return {
     source: "githubPullRequestState",

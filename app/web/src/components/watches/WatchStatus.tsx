@@ -10,7 +10,7 @@ import {
 import {
   formatWatchTime,
   githubCiOutcomeLabel,
-  GITHUB_WATCH_EVENT_LABEL,
+  githubWatchEventLabel,
   githubWatchLocator,
   shortCommit,
   WATCH_DELIVERY_LABEL,
@@ -66,21 +66,50 @@ export function WatchMatchLinks({
   if (pull !== undefined) {
     if (!pull || pull.kind !== "githubPullRequestState") return null;
     const href = githubPullRequestHref(pull.repo, pull.number);
-    const label = Object.hasOwn(GITHUB_WATCH_EVENT_LABEL, pull.event)
-      ? GITHUB_WATCH_EVENT_LABEL[pull.event]
-      : null;
+    const label = githubWatchEventLabel(pull.event);
     if (!href || !label) return null;
+    // A head change or conflict names the exact commits checks saw.
+    const commit = (sha: unknown) => {
+      const commitHref = githubCommitHref(pull.repo, sha);
+      return commitHref ? (
+        <a
+          className="text-primary underline"
+          href={commitHref}
+          target="_blank"
+          rel="noreferrer"
+          title={sha as string}
+        >
+          <span className="font-mono">{shortCommit(sha as string)}</span>
+        </a>
+      ) : null;
+    };
+    const head =
+      pull.event === "headChanged" || pull.event === "conflict"
+        ? commit(pull.headSha)
+        : undefined;
+    const previous =
+      pull.event === "headChanged" ? commit(pull.previousHeadSha) : undefined;
+    if (head === null || previous === null) return null;
     return (
-      <a
-        className="text-primary underline"
-        href={href}
-        target="_blank"
-        rel="noreferrer"
-      >
-        {includeIssue ? `${githubWatchLocator(pull)} ` : ""}
-        {label}
-        {pull.current === true ? " (when created)" : ""}
-      </a>
+      <>
+        <a
+          className="text-primary underline"
+          href={href}
+          target="_blank"
+          rel="noreferrer"
+        >
+          {includeIssue ? `${githubWatchLocator(pull)} ` : ""}
+          {label}
+          {pull.current === true ? " (when created)" : ""}
+        </a>
+        {previous ? (
+          <span>
+            {previous} → {head}
+          </span>
+        ) : head ? (
+          <span>at {head}</span>
+        ) : null}
+      </>
     );
   }
   if (Array.isArray(refs.replies))

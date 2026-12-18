@@ -10,6 +10,8 @@ import {
   githubCiEventHolds,
   githubWatchRepo,
   githubWatchSha,
+  githubWatchStartAllowed,
+  isGithubPullRequestChangeEvent,
   isGithubWatchNumber,
   jiraSiteOf,
   SLACK_CHANNEL_ID,
@@ -46,6 +48,7 @@ import {
   type WatchRecord,
 } from "../db/watchStore.ts";
 import { wakeSessionDelivery } from "../deliveryWake.ts";
+import { isGithubNodeId } from "../githubPullRequestLifecycle.ts";
 import { approvalForId } from "../pendingApprovals.ts";
 import { assertUserTarget } from "../schedules/scheduleUserTarget.ts";
 import {
@@ -67,6 +70,7 @@ import {
   WatchGithubError,
   watchGithubBatch,
 } from "./watchGithub.ts";
+import { githubChangeBaseline } from "./watchGithubChanges.ts";
 import { githubCiMatchRef } from "./watchGithubCi.ts";
 import { GITHUB_WATCH_INTERVAL_MS } from "./watchGithubPolling.ts";
 import { connectSlackWatch, type SlackWatchConnection } from "./watchSlack.ts";
@@ -122,8 +126,11 @@ interface SlackCreatePlan {
 
 interface GithubCreatePlan {
   definition: GithubWatchDefinition;
-  /** The state proven while resolving: a preview's is shown, never kept. */
-  observed: GithubWatchCursor["prState"];
+  /**
+   * The baseline proven while resolving: the state, and a head change or
+   * conflict Watch's evidence. A preview's is shown, never kept.
+   */
+  observed: GithubWatchCursor;
 }
 
 interface GithubCiCreatePlan {
@@ -560,13 +567,15 @@ function githubCreateSource(
   const event = GITHUB_WATCH_EVENTS.find((item) => item === command.event);
   if (!event)
     throw new WatchCommandError(
-      "Choose merged, closed without merging or reopened.",
+      "Choose merged, closed without merging, reopened, head changed or merge conflict.",
     );
   if (command.start !== "now" && command.start !== "includeCurrent")
     throw new WatchCommandError("Choose where the Watch starts.");
-  if (event === "reopened" && command.start === "includeCurrent")
+  if (!githubWatchStartAllowed(event, command.start))
     throw new WatchCommandError(
-      "A reopen only counts once the Watch has seen the pull request closed. Start from now.",
+      event === "reopened"
+        ? "A reopen only counts once the Watch has seen the pull request closed. Start from now."
+        : "A head change or conflict only counts once a later check sees it. Start from now.",
     );
   return {
     kind: "githubPullRequestState",
@@ -578,8 +587,10 @@ function githubCreateSource(
 }
 
 /**
- * Prove the GitHub route's account and the pull request's state. With a
- * reviewed binding, only that route, account and pull request are accepted.
+ * Prove the GitHub route's account and the pull request's state, and for a
+ * head change or conflict Watch its baseline on the open pull request. With
+ * a reviewed binding, only that route, account and pull request are
+ * accepted, checked before any read.
  */
 async function resolveGithubCreate(
   command: GithubPullRequestWatchCreate,
@@ -597,13 +608,13 @@ async function resolveGithubCreate(
     throw new WatchCommandError(
       "The pull request Watch changed. Ask for the Watch again.",
     );
+  if (binding && !isWatchGithubBinding(binding.authority))
+    throw new WatchCommandError(
+      "The reviewed GitHub connection is missing. Ask for the Watch again.",
+    );
   // An approval executes only the reviewed pull request: without its pin it
   // would adopt whatever the number names now.
-  if (
-    binding &&
-    (typeof binding.pullRequestNodeId !== "string" ||
-      !binding.pullRequestNodeId)
-  )
+  if (binding && !isGithubNodeId(binding.pullRequestNodeId))
     throw new WatchCommandError(
       "The reviewed pull request is missing. Ask for the Watch again.",
     );
@@ -627,6 +638,25 @@ async function resolveGithubCreate(
       throw new WatchCommandError(
         "This pull request has already merged, so its state can't change again.",
       );
+    let observed: GithubWatchCursor = { prState: pull.state };
+    if (isGithubPullRequestChangeEvent(source.event)) {
+      if (pull.state !== "open")
+        throw new WatchCommandError(
+          "This pull request is closed, so its head and conflicts can't change. Watch for it to reopen instead.",
+        );
+      const baseline = githubChangeBaseline(source.event, pull);
+      if (baseline === "computing")
+        throw new WatchCommandError(
+          "GitHub is still checking this pull request for conflicts. Try again in a minute.",
+        );
+      if (baseline === "evidence")
+        throw new WatchGithubError(
+          source.event === "conflict" && pull.headSha !== undefined
+            ? "conflictEvidence"
+            : "evidence",
+        );
+      observed = baseline;
+    }
     const plan: GithubCreatePlan = {
       definition: {
         name,
@@ -637,7 +667,7 @@ async function resolveGithubCreate(
         authority: { ...github.binding },
         pullRequestNodeId: pull.nodeId,
       },
-      observed: pull.state,
+      observed,
     };
     return { plan, github };
   } catch (error) {
@@ -861,14 +891,19 @@ export async function saveWatchCreate(
       );
     const { definition, observed } = plan;
     const { source } = definition;
-    // Only an explicit includeCurrent lets the state found now match.
-    const matchesNow =
+    // Only an explicit includeCurrent lets the state found now match; a head
+    // change or conflict never matches at creation.
+    const currentEvent =
+      (source.event === "merged" || source.event === "closed") &&
       source.start.kind === "includeCurrent" &&
-      observed === (source.event === "merged" ? "merged" : "closed");
+      observed.prState === source.event
+        ? source.event
+        : undefined;
+    const matchesNow = currentEvent !== undefined;
     const id = watchStore.createGithub(
       command.sessionId,
       definition,
-      { prState: observed },
+      observed,
       now,
       now + GITHUB_WATCH_INTERVAL_MS,
       matchesNow
@@ -880,7 +915,7 @@ export async function saveWatchCreate(
               kind: source.kind,
               repo: source.repo,
               number: source.number,
-              event: source.event,
+              event: currentEvent,
               current: true,
             },
           }

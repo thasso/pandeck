@@ -16,6 +16,7 @@ import {
   githubCiLocator,
   githubCiOutcomeLabel,
   githubCiWatchFields,
+  GITHUB_WATCH_EVENT_LABEL,
   githubWatchFields,
   localDateTimeValue,
   slackWatchFields,
@@ -377,6 +378,25 @@ describe("githubWatchFields", () => {
     expect(
       githubWatchFields({ ...draft, event: "reopened", start: "now" }),
     ).toMatchObject({ event: "reopened", start: "now" });
+  });
+
+  it("sends a head change or conflict only from now, with a readable label", () => {
+    for (const event of ["headChanged", "conflict"] as const) {
+      expect(githubWatchFields({ ...draft, event })).toMatchObject({
+        source: "githubPullRequestState",
+        event,
+        start: "now",
+      });
+      expect(
+        githubWatchFields({ ...draft, event, start: "includeCurrent" }),
+      ).toEqual({
+        field: "start",
+        error:
+          "A head change or conflict only counts once a later check sees it.",
+      });
+    }
+    expect(GITHUB_WATCH_EVENT_LABEL.headChanged).toBe("Head commit changed");
+    expect(GITHUB_WATCH_EVENT_LABEL.conflict).toBe("Merge conflict");
   });
 
   it("names a pull request as owner/repo#number", () => {

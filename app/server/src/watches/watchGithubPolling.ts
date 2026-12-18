@@ -1,17 +1,21 @@
 /**
- * GitHub pull request lifecycle and CI Watches (`docs/watches.md`): the
- * lifecycle state rules, the commit of one proven observation, the shared
- * dispatch budget and the poll arm. A check reads only through
- * `watchGithub.ts`, which proves the Watch's own route and account first.
+ * GitHub pull request and CI Watches (`docs/watches.md`): the lifecycle
+ * state rules, the commit of one proven observation (the head change and
+ * conflict rules are `watchGithubChanges.ts`), the shared dispatch budget
+ * and the poll arm. A check reads only through `watchGithub.ts`, which
+ * proves the Watch's own route and account first.
  */
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
+  isGithubPullRequestChangeEvent,
   watchEnded,
-  type GithubPullRequestWatchEvent,
+  type GithubPullRequestChangeEvent,
+  type GithubPullRequestLifecycleEvent,
 } from "@assistant/shared/watches";
 import {
   isGithubCiWatch,
+  githubLifecycleMerged,
   isGithubSourceWatch,
   isGithubWatch,
   watchExpired,
@@ -30,6 +34,7 @@ import {
   watchGithubBatch,
   type WatchGithubOptions,
 } from "./watchGithub.ts";
+import { githubChangeStep } from "./watchGithubChanges.ts";
 import { githubCiMatches, githubCiMatchRef } from "./watchGithubCi.ts";
 
 /** Either kind of GitHub Watch: lifecycle or CI. */
@@ -57,7 +62,7 @@ type PrState = GithubWatchCursor["prState"];
 export function githubWatchMatches(
   from: PrState,
   to: PrState,
-  event: GithubPullRequestWatchEvent,
+  event: GithubPullRequestLifecycleEvent,
 ): boolean {
   if (from === to || from === "merged") return false;
   if (to === "merged") return event === "merged";
@@ -65,24 +70,46 @@ export function githubWatchMatches(
   return event === "reopened";
 }
 
+type GithubChangeWatchRecord = GithubWatchRecord & {
+  definition: {
+    source: GithubWatchRecord["definition"]["source"] & {
+      event: GithubPullRequestChangeEvent;
+    };
+  };
+};
+
+function isGithubChangeWatch(
+  row: GithubWatchRecord,
+): row is GithubChangeWatchRecord {
+  return isGithubPullRequestChangeEvent(row.definition.source.event);
+}
+
 /**
- * Commit one proven snapshot: its state is the new cursor whether or not it
- * matched, with the match pending in the same revision. A merge that is not
- * the Watch's event ends it here; a matching one ends it once its delivery
- * settles (`watchDelivery.ts`).
+ * Commit one proven snapshot of the pull request. For a lifecycle event
+ * its state is the new cursor whether or not it matched, with the match
+ * pending in the same revision. A merge that is not the Watch's event ends
+ * it here; a matching one ends it once its delivery settles
+ * (`watchDelivery.ts`). A head change or conflict Watch takes its own step.
  */
 function saveGithubCheck(
   row: GithubWatchRecord,
-  observed: PrState,
+  pull: GithubPullRequestLifecycle,
   now: number,
 ): void {
+  if (isGithubChangeWatch(row)) {
+    saveGithubChangeCheck(row, pull, now);
+    return;
+  }
   if (watchExpired(row, now) || targetState(row.sessionId) === "missing")
     return;
+  const observed = pull.state;
   const { source } = row.definition;
+  // Not a change event (above), so one of the lifecycle events.
+  const event = source.event as GithubPullRequestLifecycleEvent;
   const matched = githubWatchMatches(
     row.progress.cursor.prState,
     observed,
-    source.event,
+    event,
   );
   const { checkError: _error, failures: _failures, ...progress } = row.progress;
   const endsUnmatched = observed === "merged" && !matched;
@@ -106,7 +133,7 @@ function saveGithubCheck(
         kind: source.kind,
         repo: source.repo,
         number: source.number,
-        event: source.event,
+        event,
         current: false,
       },
     };
@@ -115,6 +142,55 @@ function saveGithubCheck(
   if (
     watchStore.save(row, next) &&
     matched &&
+    targetState(row.sessionId) === "open"
+  )
+    wakeSessionDelivery(row.sessionId);
+}
+
+/**
+ * Commit one proven snapshot to a head change or conflict Watch
+ * (`githubChangeStep`): the next cursor, with a match pending in the same
+ * revision. A close or merge ends it without its event; evidence it needs
+ * but lacks, or a corrupt cursor, fails only this Watch and keeps its
+ * cursor.
+ */
+function saveGithubChangeCheck(
+  row: GithubChangeWatchRecord,
+  pull: GithubPullRequestLifecycle,
+  now: number,
+): void {
+  if (pull.state !== "open") {
+    endGithubByPullRequest(row, pull.state, now);
+    return;
+  }
+  const step = githubChangeStep(row.definition.source, row.progress.cursor, {
+    ...pull,
+    state: "open",
+  });
+  if ("error" in step) {
+    failGithubCheck(row, new WatchGithubError(step.error), now, undefined);
+    return;
+  }
+  if (watchExpired(row, now) || targetState(row.sessionId) === "missing")
+    return;
+  const { checkError: _error, failures: _failures, ...progress } = row.progress;
+  const next: GithubWatchRecord = {
+    ...row,
+    nextCheckAtMs: now + GITHUB_WATCH_INTERVAL_MS,
+    progress: { ...progress, cursor: step.cursor, lastCheckedAtMs: now },
+  };
+  if (step.match) {
+    next.progress.lastMatch = {
+      id: randomUUID(),
+      matchedAtMs: now,
+      count: 1,
+      pullRequest: step.match,
+    };
+    next.progress.delivery = { state: "pending", atMs: now };
+  }
+  if (
+    watchStore.save(row, next) &&
+    step.match &&
     targetState(row.sessionId) === "open"
   )
     wakeSessionDelivery(row.sessionId);
@@ -159,11 +235,12 @@ function saveGithubCiCheck(
 }
 
 /**
- * A followed pull request a check proved merged or closed ends the CI Watch
- * without a CI event; its cursor stays the last CI observation.
+ * A pull request a check proved merged or closed ends a CI Watch following
+ * it, or a head change or conflict Watch, without its event; the cursor
+ * stays the last observation.
  */
-function endGithubCiByPullRequest(
-  row: GithubCiWatchRecord,
+function endGithubByPullRequest(
+  row: GithubSourceRecord,
   state: "closed" | "merged",
   now: number,
 ): void {
@@ -353,7 +430,7 @@ function failGithubCheck(
 
 /** A merged pull request is final: such a row ends without another read. */
 function settledByMerge(row: GithubWatchRecord): boolean {
-  if (row.progress.cursor.prState !== "merged") return false;
+  if (!githubLifecycleMerged(row)) return false;
   watchStore.save(row, {
     ...row,
     state: "completed",
@@ -404,7 +481,7 @@ async function checkGithubCiRows(
     github.assertCurrent();
     const at = now();
     for (const row of live)
-      if (stillCurrent(row, at)) endGithubCiByPullRequest(row, pull.state, at);
+      if (stillCurrent(row, at)) endGithubByPullRequest(row, pull.state, at);
     return;
   }
   // An open pull request without a usable head can't be observed now.
@@ -461,11 +538,11 @@ async function checkGithubCiRows(
   if (confirmed.state !== "open")
     for (const row of settled)
       if (stillCurrent(row, at))
-        endGithubCiByPullRequest(row, confirmed.state, at);
+        endGithubByPullRequest(row, confirmed.state, at);
   for (const row of matching) {
     if (!stillCurrent(row, at)) continue;
     if (confirmed.state !== "open")
-      endGithubCiByPullRequest(row, confirmed.state, at);
+      endGithubByPullRequest(row, confirmed.state, at);
     else if (confirmed.headSha === undefined)
       failGithubCheck(row, new WatchGithubError("evidence"), at, undefined);
     else if (confirmed.headSha !== pull.headSha) deferGithubCiCheck(row, at);
@@ -529,11 +606,13 @@ export async function checkGithubWatches(
             source.number,
             pullRequestNodeId,
           );
-          // Synchronous from here to every lifecycle save of the group.
+          // Synchronous from here to every pull request Watch save of the
+          // group: lifecycle, head change and conflict alike use this one
+          // snapshot, never the CI confirmation below.
           github.assertCurrent();
           const at = now();
           for (const row of lifecycle)
-            if (stillCurrent(row, at)) saveGithubCheck(row, pull.state, at);
+            if (stillCurrent(row, at)) saveGithubCheck(row, pull, at);
           await checkGithubCiRows(github, ci, pull, now);
         } catch (error) {
           if (signal.aborted) return;

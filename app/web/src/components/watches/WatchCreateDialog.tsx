@@ -6,7 +6,11 @@ import {
   useState,
   type FormEvent,
 } from "react";
-import type { WatchCommand } from "@assistant/shared/watches";
+import {
+  GITHUB_WATCH_EVENTS,
+  githubWatchStartAllowed,
+  type WatchCommand,
+} from "@assistant/shared/watches";
 import type { UIState } from "../../hooks/useAssistant.ts";
 import {
   GITHUB_CI_EVENT_LABEL,
@@ -98,6 +102,16 @@ const GITHUB_START_HELP = {
   includeCurrent:
     "If the pull request is already in this state, the Watch prompts the session right away.",
 } as const;
+
+const GITHUB_EVENT_HELP: Record<GithubWatchDraft["event"], string> = {
+  merged: "A merge ends the Watch, whichever event it waits for.",
+  closed: "A merge ends the Watch, whichever event it waits for.",
+  reopened: "Counts only after a check has seen the pull request closed.",
+  headChanged:
+    "Prompts when a check sees a different head commit than the check before, after a push or force-push. Several pushes between checks count once, and who pushed isn't known. The pull request must be open; a merge or close ends the Watch.",
+  conflict:
+    "Prompts when two checks in a row see a merge conflict on the same head and base branch, so expect it about five to ten minutes late. A conflict already showing must clear first. The pull request must be open; a merge or close ends the Watch.",
+};
 
 const SLACK_START_HELP: Record<SlackWatchDraft["start"], string> = {
   now: "Only replies posted after you start the Watch count.",
@@ -572,28 +586,25 @@ export function WatchCreateDialog({
                     value={githubEvent}
                     aria-describedby={`${id}-event-help`}
                     onChange={(event) => {
-                      const next = event.target.value;
-                      setGithubEvent(
-                        next === "closed" || next === "reopened"
-                          ? next
-                          : "merged",
-                      );
-                      if (next === "reopened") setGithubStart("now");
+                      const next =
+                        GITHUB_WATCH_EVENTS.find(
+                          (value) => value === event.target.value,
+                        ) ?? "merged";
+                      setGithubEvent(next);
+                      // A start this event can't take never stays chosen.
+                      if (!githubWatchStartAllowed(next, githubStart))
+                        setGithubStart("now");
                       setGithubError(undefined);
                     }}
                   >
-                    {(["merged", "closed", "reopened"] as const).map(
-                      (value) => (
-                        <NativeSelectOption key={value} value={value}>
-                          {GITHUB_WATCH_EVENT_LABEL[value]}
-                        </NativeSelectOption>
-                      ),
-                    )}
+                    {GITHUB_WATCH_EVENTS.map((value) => (
+                      <NativeSelectOption key={value} value={value}>
+                        {GITHUB_WATCH_EVENT_LABEL[value]}
+                      </NativeSelectOption>
+                    ))}
                   </NativeSelect>
                   <FieldDescription id={`${id}-event-help`}>
-                    {githubEvent === "reopened"
-                      ? "Counts only after a check has seen the pull request closed."
-                      : "A merge ends the Watch, whichever event it waits for."}
+                    {GITHUB_EVENT_HELP[githubEvent]}
                   </FieldDescription>
                 </Field>
                 <Field className="min-w-0">
@@ -615,11 +626,11 @@ export function WatchCreateDialog({
                     <NativeSelectOption value="now">
                       Changes from now
                     </NativeSelectOption>
-                    {githubEvent === "reopened" ? null : (
+                    {githubWatchStartAllowed(githubEvent, "includeCurrent") ? (
                       <NativeSelectOption value="includeCurrent">
                         Include its current state
                       </NativeSelectOption>
-                    )}
+                    ) : null}
                   </NativeSelect>
                   <FieldDescription id={`${id}-gh-start-help`}>
                     {GITHUB_START_HELP[githubStart]}

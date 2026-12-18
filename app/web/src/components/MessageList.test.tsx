@@ -1244,6 +1244,82 @@ describe("MessageList prompt origins", () => {
     expect(links()).toEqual([]);
   });
 
+  it("links a head change turn's commits and drops a malformed one", () => {
+    const previousHeadSha = "a".repeat(40);
+    const headSha = "b".repeat(40);
+    const pullRequest = {
+      kind: "githubPullRequestState",
+      repo: "acme/web",
+      number: 7,
+      event: "headChanged",
+      current: false,
+      previousHeadSha,
+      headSha,
+    } as const;
+    const origin = {
+      kind: "watch",
+      watchId: "w1",
+      eventId: "b1",
+      name: "Head moves",
+      count: 1,
+      pullRequest,
+    } as const;
+    const turn = (promptOrigin: unknown) =>
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: "Rerun the review." }],
+        promptOrigin: promptOrigin as typeof origin,
+      });
+    const row = () =>
+      [...container.querySelectorAll("button")].find((button) =>
+        button
+          .getAttribute("aria-label")
+          ?.startsWith("GitHub Watch: Head moves:"),
+      );
+    const links = () =>
+      [...container.querySelectorAll('a[href^="https://"]')].map((link) =>
+        link.getAttribute("href"),
+      );
+    turn(origin);
+    act(() => row()!.click());
+    expect(container.textContent).toContain("Head commit changed");
+    expect(links()).toEqual([
+      "https://github.com/acme/web/pull/7",
+      `https://github.com/acme/web/commit/${previousHeadSha}`,
+      `https://github.com/acme/web/commit/${headSha}`,
+    ]);
+
+    turn({
+      ...origin,
+      pullRequest: {
+        ...pullRequest,
+        event: "conflict",
+        previousHeadSha: undefined,
+      },
+    });
+    if (!container.textContent?.includes("Pull request observed"))
+      act(() => row()!.click());
+    expect(container.textContent).toContain("Merge conflict");
+    expect(links()).toEqual([
+      "https://github.com/acme/web/pull/7",
+      `https://github.com/acme/web/commit/${headSha}`,
+    ]);
+
+    for (const bad of [
+      { ...pullRequest, headSha: "javascript:alert(1)" },
+      { ...pullRequest, event: { toString: 0 } },
+      { ...pullRequest, event: ["conflict"] },
+      { ...pullRequest, event: ["headChanged"] },
+    ]) {
+      turn({ ...origin, pullRequest: bad });
+      if (!container.textContent?.includes("Pull request observed"))
+        act(() => row()!.click());
+      expect(container.textContent).toContain("Pull request observed");
+      expect(links()).toEqual([]);
+    }
+  });
+
   it("labels a GitHub CI Watch turn and links only a valid observed commit", () => {
     const sha = "0123456789abcdef0123456789abcdef01234567";
     const ci = {

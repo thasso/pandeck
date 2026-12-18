@@ -1074,3 +1074,66 @@ test("local Retry-After hints, seconds or HTTP dates longer than a day included,
     }
   }
 });
+
+/* ------------------- head and conflict evidence (one read) ------------------ */
+
+const HEAD_SHA = "ABCDEF0123456789abcdef0123456789ABCDEF01";
+const conflictPull = (mergeable: unknown) =>
+  pull({
+    head: { sha: HEAD_SHA, ref: SENTINEL },
+    base: {
+      ref: SENTINEL,
+      sha: "f".repeat(40),
+      repo: { full_name: "acme/web" },
+    },
+    mergeable,
+    mergeable_state: SENTINEL,
+  });
+
+test("local: the same single pull request read carries the head and the strict test-merge verdict, never the branch name", async () => {
+  for (const mergeable of [true, false, null, "unknown"]) {
+    calls = [];
+    reply = async (path) =>
+      path === "/user" ? { body: user() } : { body: conflictPull(mergeable) };
+    const github = await watchGithubBatch().connect({
+      owner: "acme",
+      repo: "web",
+    });
+    const state = await github.pullRequest(7, "PR_kwDOAbc123");
+    expect(state.headSha).toBe(HEAD_SHA.toLowerCase());
+    expect(state.mergeability?.mergeable).toBe(
+      mergeable === "unknown" ? undefined : mergeable,
+    );
+    expect(JSON.stringify(state)).not.toContain(SENTINEL);
+    expect(paths()).toEqual(["/user", "/repos/acme/web/pulls/7"]);
+  }
+});
+
+test("gateway: conflict evidence comes from the one lane read; a same-login 304 serves the cached verdict as a fresh poll", async () => {
+  await clientMode();
+  let pulls = 0;
+  answer = async (request) => {
+    if (request.path === "/user") return edgeDefault(request);
+    pulls += 1;
+    if (pulls === 1) return ok(conflictPull(false), "octo", { etag: '"v1"' });
+    return {
+      ok: true,
+      answer: { status: 304, headers: {}, body: "", login: "octo" },
+    };
+  };
+  const github = await watchGithubBatch().connect({
+    owner: "acme",
+    repo: "web",
+  });
+  const first = await github.pullRequest(7, "PR_kwDOAbc123");
+  const second = await github.pullRequest(7, "PR_kwDOAbc123");
+  expect(first.mergeability?.mergeable).toBe(false);
+  expect(second).toEqual(first);
+  expect(edge.map((request) => request.path)).toEqual([
+    "/user",
+    "/repos/acme/web/pulls/7",
+    "/repos/acme/web/pulls/7",
+  ]);
+  expect(edge.at(-1)?.ifNoneMatch).toBe('"v1"');
+  expect(calls).toEqual([]);
+});

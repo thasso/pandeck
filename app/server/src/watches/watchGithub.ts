@@ -102,6 +102,9 @@ const MESSAGES = {
   identity: "GitHub didn't identify the connected account.",
   evidence:
     "GitHub returned an incomplete or inconsistent answer for this pull request.",
+  conflictEvidence:
+    "GitHub's answer didn't show whether this pull request has a merge conflict.",
+  progress: "This Watch's saved progress can't be read. Create a new Watch.",
   notFound:
     "GitHub couldn't find the pull request, or it isn't visible to the connected account.",
   denied:

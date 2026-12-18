@@ -3,6 +3,7 @@ import {
   GITHUB_WATCH_EVENTS,
   githubWatchRepo,
   githubWatchSha,
+  githubWatchStartAllowed,
   isGithubWatchNumber,
   SLACK_CHANNEL_ID,
   SLACK_TS,
@@ -178,14 +179,14 @@ const githubCreateFields = {
     type: "string",
     enum: GITHUB_WATCH_EVENTS,
     description:
-      "merged; closed (without merging); reopened (after a close the Watch saw). Checked about every 5 minutes, so a close and reopen between checks can be missed. A merge ends the Watch.",
+      "merged; closed (without merging); reopened (after a close the Watch saw); headChanged (a check sees another head commit than the check before, after a push or force-push; who pushed is unknown); conflict (two checks in a row see a merge conflict at the same head and base branch, after one saw none). Checked about every 5 minutes, so changes undone between checks can be missed. A merge ends the Watch; a close also ends headChanged and conflict.",
   },
   start: {
     type: "string",
     enum: ["now", "includeCurrent"],
     default: "now",
     description:
-      "now: only changes after creation. includeCurrent: an already merged or closed pull request matches at once; not for reopened.",
+      "now: only changes after creation. includeCurrent: an already merged or closed pull request matches at once; only for merged and closed.",
   },
 };
 const githubCiCreateFields = {
@@ -300,8 +301,8 @@ function createRequest(
       fields.start === undefined
         ? "now"
         : oneOf(fields.start, "start", ["now", "includeCurrent"] as const);
-    if (event === "reopened" && start === "includeCurrent")
-      throw new Error("start includeCurrent can't be used with reopened.");
+    if (!githubWatchStartAllowed(event, start))
+      throw new Error(`start includeCurrent can't be used with ${event}.`);
     return {
       operation: "create",
       command: {
@@ -539,9 +540,9 @@ const manage = defineAgentTool({
   name: "watch_manage",
   label: "Watches: Manage",
   description:
-    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, with source slackThreadReply an exact Slack thread's replies on the connected personal account, with source githubPullRequestState one GitHub.com pull request's merge, close or reopen, or with source githubCi the CI outcome of an open pull request's head or one commit, and prompts an existing session on a match, not on a timer. It never writes to Jira, Slack or GitHub. Create defaults to this session. The source, author or user filter, event and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
+    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, with source slackThreadReply an exact Slack thread's replies on the connected personal account, with source githubPullRequestState one GitHub.com pull request's merge, close, reopen, head change or confirmed merge conflict, or with source githubCi the CI outcome of an open pull request's head or one commit, and prompts an existing session on a match, not on a timer. It never writes to Jira, Slack or GitHub. Create defaults to this session. The source, author or user filter, event and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
   searchHint:
-    "watch wait for Jira ticket comment Slack thread reply GitHub pull request merged closed reopened CI checks failed passed commit event wake notify once continuous",
+    "watch wait for Jira ticket comment Slack thread reply GitHub pull request merged closed reopened push head conflict CI checks failed passed commit event wake notify once continuous",
   parameters: {
     type: "object",
     additionalProperties: false,
@@ -563,15 +564,22 @@ const manage = defineAgentTool({
             "threadTs",
             "frequency",
           ]),
-          variant("create", githubCreateFields, [
-            "source",
-            "name",
-            "prompt",
-            "repo",
-            "number",
-            "event",
-            "frequency",
-          ]),
+          {
+            ...variant("create", githubCreateFields, [
+              "source",
+              "name",
+              "prompt",
+              "repo",
+              "number",
+              "event",
+              "frequency",
+            ]),
+            // includeCurrent only with merged or closed; an omitted start is now.
+            anyOf: [
+              { properties: { event: { enum: ["merged", "closed"] } } },
+              { properties: { start: { const: "now" } } },
+            ],
+          },
           {
             ...variant("create", githubCiCreateFields, [
               "source",

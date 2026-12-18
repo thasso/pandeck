@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
 import {
+  githubWatchSha,
+  isGithubPullRequestChangeEvent,
   watchHasPendingMatch,
   type GithubCiOutcome,
   type GithubCiWatchSource,
+  type GithubPullRequestChangeEvent,
+  type GithubPullRequestEventRef,
   type GithubPullRequestWatchSource,
   type JiraWatchSource,
   type SlackThreadWatchSource,
@@ -29,8 +33,29 @@ export interface JiraWatchCursor {
 }
 
 type SlackWatchCursor = { ts: string };
-/** The last pull request state a GitHub Watch proved; merged is final. */
-export type GithubWatchCursor = { prState: "open" | "closed" | "merged" };
+/**
+ * A conflict Watch's progress (`docs/watches.md`): `clear` last saw no
+ * conflict, so it can match; `suspected` saw one conflicting check at that
+ * head and base branch (`baseKey`, a private equality key, never the name);
+ * `conflicting` can't match again until a check sees no conflict. `headSha`
+ * of `conflicting` is the head its match confirmed, absent when the conflict
+ * already held at creation.
+ */
+export type GithubConflictCursor =
+  | { state: "clear" }
+  | { state: "suspected"; headSha: string; baseKey: string }
+  | { state: "conflicting"; headSha?: string };
+
+/**
+ * The last pull request state a GitHub Watch proved; merged is final. A
+ * head change Watch also keeps the head it last proved (40 lowercase hex),
+ * a conflict Watch its {@link GithubConflictCursor}; both stay `open`.
+ */
+export type GithubWatchCursor = {
+  prState: "open" | "closed" | "merged";
+  headSha?: string;
+  conflict?: GithubConflictCursor;
+};
 /**
  * The last CI outcome a GitHub CI Watch proved, and the exact commit it was
  * seen at: the observation, never the pull request's head now.
@@ -153,9 +178,24 @@ export function isSlackWatch(row: WatchRecord): row is SlackWatchRecord {
 }
 
 export function isGithubWatch(row: WatchRecord): row is GithubWatchRecord {
+  const { source } = row.definition;
+  if (source.kind !== "githubPullRequestState") return false;
+  // A head change or conflict Watch is one whatever its saved cursor holds:
+  // its check and delivery read that cursor strictly and fail only it.
   return (
-    row.definition.source.kind === "githubPullRequestState" &&
+    isGithubPullRequestChangeEvent(source.event) ||
     "prState" in row.progress.cursor
+  );
+}
+
+/**
+ * A lifecycle Watch whose last check saw its pull request merged. A head
+ * change or conflict Watch never saves a merged cursor, so it never counts.
+ */
+export function githubLifecycleMerged(row: GithubWatchRecord): boolean {
+  return (
+    !isGithubPullRequestChangeEvent(row.definition.source.event) &&
+    row.progress.cursor.prState === "merged"
   );
 }
 
@@ -486,6 +526,90 @@ export function hasPending(row: WatchRecord): boolean {
   return watchHasPendingMatch(row.progress);
 }
 
+/** A full commit SHA exactly as a check writes it: 40 lowercase hex. */
+function checkedSha(value: unknown): value is string {
+  return typeof value === "string" && githubWatchSha(value) === value;
+}
+
+/**
+ * The head change or conflict ref a check of this Watch could have written,
+ * rebuilt from its checked facts alone: this Watch's pull request and event,
+ * never current, full lowercase commits, a head change between two
+ * different heads. Anything else, including a ref whose own event claims
+ * another kind, is undefined. Never checked against today's cursor: history
+ * outlives it.
+ */
+function publicChangeRef(
+  source: GithubPullRequestWatchSource,
+  event: GithubPullRequestChangeEvent,
+  ref: unknown,
+): GithubPullRequestEventRef | undefined {
+  if (!ref || typeof ref !== "object" || Array.isArray(ref)) return;
+  const { headSha, previousHeadSha, ...locator } = ref as Record<
+    string,
+    unknown
+  >;
+  if (
+    locator.kind !== source.kind ||
+    locator.repo !== source.repo ||
+    locator.number !== source.number ||
+    locator.event !== event ||
+    locator.current !== false ||
+    !checkedSha(headSha)
+  )
+    return;
+  const { kind, repo, number } = source;
+  if (event === "conflict")
+    return previousHeadSha === undefined
+      ? { kind, repo, number, event, current: false, headSha }
+      : undefined;
+  return checkedSha(previousHeadSha) && previousHeadSha !== headSha
+    ? { kind, repo, number, event, current: false, headSha, previousHeadSha }
+    : undefined;
+}
+
+/**
+ * A match as summaries and details show it, or undefined when it can't be
+ * shown safely. The Watch's own definition decides, never the stored match:
+ * a head change or conflict Watch shows only a batch rebuilt from checked
+ * facts, and no other Watch shows a change ref, which only those write.
+ * Delivery still checks the stored batch itself, never this projection.
+ */
+function publicMatch(
+  source: WatchDefinition["source"],
+  batch: WatchHistoryEntry,
+  delivery: "keep" | "drop",
+): WatchHistoryEntry | undefined {
+  const ref: unknown = batch.pullRequest;
+  if (
+    source.kind !== "githubPullRequestState" ||
+    !isGithubPullRequestChangeEvent(source.event)
+  )
+    return ref &&
+      typeof ref === "object" &&
+      isGithubPullRequestChangeEvent((ref as { event?: unknown }).event)
+      ? undefined
+      : batch;
+  const pullRequest = publicChangeRef(source, source.event, ref);
+  const { id, count, matchedAtMs } = batch;
+  if (
+    !pullRequest ||
+    typeof id !== "string" ||
+    typeof count !== "number" ||
+    typeof matchedAtMs !== "number"
+  )
+    return;
+  return {
+    id,
+    count,
+    matchedAtMs,
+    pullRequest,
+    ...(delivery === "keep" && batch.delivery
+      ? { delivery: batch.delivery }
+      : {}),
+  };
+}
+
 function summaryOf({
   id,
   sessionId,
@@ -494,6 +618,8 @@ function summaryOf({
   progress,
 }: WatchRecord): WatchSummary {
   const source = definition.source;
+  const lastMatch =
+    progress.lastMatch && publicMatch(source, progress.lastMatch, "drop");
   return {
     id,
     sessionId,
@@ -526,7 +652,7 @@ function summaryOf({
       ? {}
       : { lastCheckedAtMs: progress.lastCheckedAtMs }),
     ...(progress.checkError ? { checkError: progress.checkError } : {}),
-    ...(progress.lastMatch ? { lastMatch: progress.lastMatch } : {}),
+    ...(lastMatch ? { lastMatch } : {}),
     ...(progress.delivery ? { delivery: progress.delivery } : {}),
     ...(progress.endedBy ? { endedBy: progress.endedBy } : {}),
   };
@@ -551,7 +677,14 @@ function detail(id: string): WatchDetail | null {
         "SELECT entry_json FROM session_watch_history WHERE watch_id = ? ORDER BY matched_at_ms DESC, rowid DESC",
       )
       .all(id) as Array<{ entry_json: string }>
-  ).map((entry) => JSON.parse(entry.entry_json) as WatchHistoryEntry);
+  ).flatMap((entry) => {
+    const match = publicMatch(
+      row.definition.source,
+      JSON.parse(entry.entry_json) as WatchHistoryEntry,
+      "keep",
+    );
+    return match ? [match] : [];
+  });
   const { name, frequency, expiresAtMs, source, reaction } = row.definition;
   return {
     id,

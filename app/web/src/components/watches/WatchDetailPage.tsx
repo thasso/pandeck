@@ -577,10 +577,14 @@ export function WatchDetailPage({
             </p>
             {github ? (
               <p className="text-xs text-muted-foreground">
-                GitHub is checked about every five minutes. A reopen counts only
-                after a check saw the pull request closed, and a change undone
-                between checks, or while paused, isn&apos;t seen. A merge ends
-                the Watch.
+                GitHub is checked about every five minutes.{" "}
+                {source?.kind === "githubPullRequestState" &&
+                source.event === "headChanged"
+                  ? "A match is a check seeing another head commit than the check before it: several pushes between checks count once, a push undone between checks or while paused isn’t seen, and who pushed isn’t known. A merge or close ends the Watch."
+                  : source?.kind === "githubPullRequestState" &&
+                      source.event === "conflict"
+                    ? "A conflict counts once two checks in a row see it on the same head and base branch, so it arrives about five to ten minutes late, and one that clears in between doesn’t count. A conflict already showing must clear before a new one can match. A merge or close ends the Watch."
+                    : "A reopen counts only after a check saw the pull request closed, and a change undone between checks, or while paused, isn’t seen. A merge ends the Watch."}
               </p>
             ) : ci ? (
               <p className="text-xs text-muted-foreground">
