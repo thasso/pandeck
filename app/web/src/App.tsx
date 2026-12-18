@@ -6865,7 +6865,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     [navigate],
   );
   const enableClaudeSdk = useCallback(
-    () => actions.updateSettings({ claudeSdk: { enabled: true } }),
+    () => actions.writeSettings([{ path: "claudeSdk.enabled", value: true }]),
     [actions],
   );
   if (showLoadingShell) {

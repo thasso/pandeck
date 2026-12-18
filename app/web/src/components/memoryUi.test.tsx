@@ -67,7 +67,7 @@ describe("MemorySettingsSection", () => {
         models={[]}
         settings={{ memory: memorySettings, profile } as AppSettings}
         memory={memoryStub()}
-        onUpdate={() => {}}
+        onWrite={() => {}}
       />,
     );
     expect(html).toContain("Adaptive");
@@ -101,7 +101,7 @@ describe("MemorySettingsSection", () => {
         models={[]}
         settings={{ memory: memorySettings, profile } as AppSettings}
         memory={memoryStub({ list: listed({ cards: [card], total: 1 }) })}
-        onUpdate={() => {}}
+        onWrite={() => {}}
       />,
     );
     expect(html).toContain("Project id");
@@ -119,7 +119,7 @@ describe("MemorySettingsSection", () => {
         memory={memoryStub({
           list: listed({ cards: [card], total: 45, hasMore: true }),
         })}
-        onUpdate={() => {}}
+        onWrite={() => {}}
       />,
     );
     expect(html).toContain("1–1 of 45");
@@ -133,7 +133,7 @@ describe("MemorySettingsSection", () => {
         models={[]}
         settings={{ memory: memorySettings, profile } as AppSettings}
         memory={memoryStub({ list: listed({ cards: [card], total: 1 }) })}
-        onUpdate={() => {}}
+        onWrite={() => {}}
       />,
     );
     expect(html).toContain("auto-captured");
@@ -169,7 +169,7 @@ describe("MemorySettingsSection", () => {
         memory={memoryStub({
           list: listed({ cards: [upcoming, expired, active], total: 3 }),
         })}
-        onUpdate={() => {}}
+        onWrite={() => {}}
       />,
     );
     expect(html).toContain("upcoming from");
@@ -189,7 +189,7 @@ describe("MemorySettingsSection", () => {
         models={[]}
         settings={{ memory: memorySettings, profile } as AppSettings}
         memory={memory}
-        onUpdate={() => {}}
+        onWrite={() => {}}
       />,
     );
 

@@ -13,7 +13,9 @@ import {
   normalizeBackgroundWorkSettings,
   type AppSettings,
   type BackgroundWorkSettings,
+  type SettingsWrite,
 } from "@assistant/shared";
+import { leafWrites } from "../lib/settingsWrites.ts";
 
 import { Card, CardContent } from "@/components/ui/card";
 import {
@@ -87,15 +89,15 @@ function NumberField({
 
 export function BackgroundProcessesSettingsSection({
   settings,
-  onUpdate,
+  onWrite,
 }: {
   settings: AppSettings;
-  onUpdate: (patch: Partial<AppSettings>) => void;
+  onWrite: (writes: SettingsWrite[]) => void;
 }) {
   const id = useId();
   const card = normalizeBackgroundWorkSettings(settings.backgroundWork);
   const save = (patch: Partial<BackgroundWorkSettings>) =>
-    onUpdate({ backgroundWork: { ...card, ...patch } });
+    onWrite(leafWrites("backgroundWork", patch));
 
   return (
     <div className="mx-auto max-w-2xl px-6 py-6">

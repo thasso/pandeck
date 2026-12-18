@@ -1,7 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import type { AppSettings, SpeechToTextStatus } from "@assistant/shared";
+import type {
+  AppSettings,
+  SettingsWrite,
+  SpeechToTextStatus,
+} from "@assistant/shared";
 import { KOKORO_ENGLISH_VOICES } from "@assistant/shared";
 import { settingBounds } from "@assistant/shared/settingsRegistry";
+import { leafWrites } from "../lib/settingsWrites.ts";
 import { SpeechPlayer } from "../lib/speechPlayer.ts";
 import { Button } from "./ui/button.tsx";
 import { Card, CardContent } from "./ui/card.tsx";
@@ -17,22 +22,26 @@ import { Switch } from "./ui/switch.tsx";
 import { ErrorNote } from "./common/load.tsx";
 import { SettingSourceAdornment } from "./SettingSourceAdornment.tsx";
 
-/** Conversation and synthesis own their registry fields in the Voice section. */
+/**
+ * Conversation and synthesis own their registry fields in the Voice section.
+ * Each control writes only its own leaf (Task-1661): the voice and speed
+ * drafts are saved by their own controls, never alongside another one.
+ */
 export function VoiceSettings({
   settings,
   status,
-  onUpdate,
+  onWrite,
 }: {
   settings: AppSettings;
   status: SpeechToTextStatus | null;
-  onUpdate: (patch: Partial<AppSettings>) => void;
+  onWrite: (writes: SettingsWrite[]) => void;
 }) {
   const conversation = settings.speechConversation;
   const synthesis = settings.speechSynthesis;
   const saveConversation = (patch: Partial<typeof conversation>) =>
-    onUpdate({ speechConversation: { ...conversation, ...patch } });
+    onWrite(leafWrites("speechConversation", patch));
   const saveSynthesis = (patch: Partial<typeof synthesis>) =>
-    onUpdate({ speechSynthesis: { ...synthesis, voice, speed, ...patch } });
+    onWrite(leafWrites("speechSynthesis", patch));
   const [voice, setVoice] = useState(synthesis.voice);
   const [speed, setSpeed] = useState(synthesis.speed);
   const [previewing, setPreviewing] = useState(false);

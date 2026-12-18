@@ -24,6 +24,7 @@ import type {
   MemoryLearningMode,
   MemoryScope,
   MemoryTemporal,
+  SettingsWrite,
 } from "@assistant/shared";
 import type { UseMemory } from "../hooks/useMemory.ts";
 import { dataOf, isEmpty, isInitialLoad, isPending } from "../lib/loadState.ts";
@@ -42,7 +43,8 @@ import {
   utcMsToZonedWallTimeValue,
   zonedWallTimeToUtcMs,
 } from "../lib/timezone.ts";
-import { AgentModelFields, applyModelSlotChange } from "./AgentModelFields.tsx";
+import { AgentModelFields, modelSlotWrites } from "./AgentModelFields.tsx";
+import { leafWrites } from "../lib/settingsWrites.ts";
 import { SettingSourceAdornment } from "./SettingSourceAdornment.tsx";
 import { MEMORY_LEARNING_MODE_LABELS } from "../lib/settingSources.ts";
 import type { SlotModelOption } from "../lib/credentialProfiles.ts";
@@ -119,16 +121,16 @@ export function MemorySettingsSection({
   models,
   settings,
   memory,
-  onUpdate,
+  onWrite,
 }: {
   models: SlotModelOption[];
   settings: AppSettings;
   memory: UseMemory;
-  onUpdate: (patch: Partial<AppSettings>) => void;
+  onWrite: (writes: SettingsWrite[]) => void;
 }) {
   const m = settings.memory;
   const save = (patch: Partial<typeof m>) =>
-    onUpdate({ memory: { ...m, ...patch } });
+    onWrite(leafWrites("memory", patch));
 
   // Surface an actionable processor-configuration status (re-checked when the
   // processor model changes) so an unconfigured model is visible, not silent.
@@ -236,13 +238,13 @@ export function MemorySettingsSection({
               // The processor always HAS a level, so the picker never omits one;
               // keeping the current value makes that explicit rather than implied.
               onChange={(next) =>
-                save({
-                  processor: applyModelSlotChange(m.processor, {
+                onWrite(
+                  modelSlotWrites("memory.processor", {
                     ...next,
                     thinkingLevel:
                       next.thinkingLevel ?? m.processor.thinkingLevel,
                   }),
-                })
+                )
               }
             />
             {status && !status.configured && (
