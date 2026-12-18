@@ -463,6 +463,11 @@ export interface SessionClusterCounts {
    * watchers): running, but nothing waits on them, so they are not `jobs`.
    */
   services: number;
+  /**
+   * Quiet descendants with queued work on its way in (`queuedWork`, which
+   * includes an opening prompt held for a slot): working, but no turn yet.
+   */
+  queued: number;
   /** Descendants blocking on a human decision. */
   waiting: number;
   /** Descendants whose last run failed. */
@@ -583,6 +588,9 @@ function clusterCounts(
       (sum, card) => sum + (card.session.backgroundActivity?.serviceCount ?? 0),
       0,
     ),
+    queued: cards.filter(
+      (card) => card.status === "quiet" && card.session.queuedWork,
+    ).length,
     waiting: cards.filter((card) => card.tier === "needs-you").length,
     failed: cards.filter((card) => holdsFailure(card)).length,
   };
@@ -596,6 +604,7 @@ function zeroCounts(): SessionClusterCounts {
     running: 0,
     jobs: 0,
     services: 0,
+    queued: 0,
     waiting: 0,
     failed: 0,
   };
@@ -611,6 +620,7 @@ function addCounts(
   into.running += add.running;
   into.jobs += add.jobs;
   into.services += add.services;
+  into.queued += add.queued;
   into.waiting += add.waiting;
   into.failed += add.failed;
   return into;
@@ -656,6 +666,7 @@ function clusterCountsKey(counts: SessionClusterCounts): string {
     counts.running,
     counts.jobs,
     counts.services,
+    counts.queued,
     counts.waiting,
     counts.failed,
   ].join(",");
@@ -861,9 +872,10 @@ export function tierForStatus(status: SessionInboxStatus): SessionInboxTier {
 }
 
 /**
- * Background work may lift an otherwise QUIET card into the working tier — the
- * session really is busy, just not with a turn — and it may do nothing else. It
- * never becomes the card's `status`, so the provider badge, the Working spinner,
+ * Background work, or queued work on its way in, may lift an otherwise QUIET
+ * card into the working tier — the session really is busy, or about to be by
+ * itself, just not with a turn — and it may do nothing else. It never becomes
+ * the card's `status`, so the provider badge, the Working spinner,
  * `isStreaming`, `runStartedAt` and unread are all untouched: keeping the two
  * apart is the whole point of the separate projection.
  */
@@ -873,7 +885,9 @@ function tierForCard(
 ): SessionInboxTier {
   const tier = tierForStatus(status);
   if (tier !== "active") return tier;
-  return backgroundWorkBusy(session.backgroundActivity) ? "working" : tier;
+  return session.queuedWork || backgroundWorkBusy(session.backgroundActivity)
+    ? "working"
+    : tier;
 }
 
 /** Semantic color of a status badge; the renderer maps it to the theme tokens. */
@@ -1077,6 +1091,8 @@ function clusterLiveParts(counts: SessionClusterCounts): string[] {
   // Said apart from jobs, quietly: running, but no reason to wait.
   if (counts.services > 0)
     parts.push(`${counts.services} service${counts.services === 1 ? "" : "s"}`);
+  // Working by itself soon, so it spins the fold; no turn has started yet.
+  if (counts.queued > 0) parts.push(`${counts.queued} queued`);
   // Busy with neither a turn nor a job — a retained background host — still
   // spins the fold, so the words must say why.
   if (parts.length === 0 && counts.working > 0)
