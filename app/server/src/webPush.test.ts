@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test, vi } from "vitest";
+import webPushLibrary from "web-push";
 import type {
   RequestOptions,
   PushSubscription as ServerPushSubscription,
@@ -7,6 +8,7 @@ import type {
 } from "web-push";
 import type { SessionMeta } from "./db/sessionStore.ts";
 import type { StoredWebPushSubscription } from "./webPushStore.ts";
+import { PUBLIC_BASE_URL } from "./config.ts";
 import { runOutcomeNeedsUser } from "./sessionOutcomePolicy.ts";
 import {
   declarativeWebPushPayload,
@@ -16,6 +18,7 @@ import {
   permanentAssistantTurnNotification,
   sendWebPushNotification,
   sessionTurnNotification,
+  webPushSubject,
   type AppWebPushNotification,
 } from "./webPush.ts";
 
@@ -124,6 +127,11 @@ test("sends declarative JSON using encrypted Web Push", async () => {
 
   assert.equal(calls.length, 1);
   assert.equal(calls[0]?.options?.contentEncoding, "aes128gcm");
+  // The send path signs with the derived contact (`webPushSubject`), whatever
+  // the deployment's origin — never the old default Apple rejects.
+  const subject = calls[0]?.options?.vapidDetails?.subject;
+  assert.equal(subject, webPushSubject(PUBLIC_BASE_URL));
+  assert.notEqual(subject, "mailto:web-push@localhost");
   assert.deepEqual(
     JSON.parse(String(calls[0]?.payload)),
     declarativeWebPushPayload(notification, storedSubscription.origin),
@@ -509,5 +517,69 @@ test("completions hold through the installed idle gate; a block clears it", asyn
   } finally {
     installIdleAlertGate(null);
     clearBlockedCompletionMarks();
+  }
+});
+
+test("chooses the project contact for unusable deployment URLs", () => {
+  // Apple answers 403 BadJwtToken to a localhost or reserved-domain contact,
+  // which silently dropped every alert to Safari; web-push throws on http:.
+  const project = "https://github.com/thasso/pandeck";
+  assert.equal(webPushSubject(undefined), project);
+  assert.equal(webPushSubject(""), project);
+  assert.equal(webPushSubject("not a url"), project);
+  assert.equal(webPushSubject("http://pandeck.example.com"), project);
+  assert.equal(webPushSubject("https://localhost:8787"), project);
+  assert.equal(webPushSubject("https://127.0.0.1:8787"), project);
+  assert.equal(webPushSubject("https://[::1]:8787"), project);
+  assert.equal(webPushSubject("https://pandeck"), project);
+  assert.equal(webPushSubject("https://box.local"), project);
+  assert.equal(webPushSubject("https://box.localdomain"), project);
+  assert.equal(webPushSubject("https://pa.corp"), project);
+  assert.equal(webPushSubject("https://pa.home.arpa"), project);
+  assert.equal(webPushSubject("https://pa.example.invalid"), project);
+  // The DNS root dot names the same host, and a zone's apex is in the zone.
+  assert.equal(webPushSubject("https://localhost.:8787"), project);
+  assert.equal(webPushSubject("https://host.local."), project);
+  assert.equal(webPushSubject("https://home.arpa"), project);
+  // Narrow on purpose: a public name merely containing a zone word stays.
+  assert.equal(
+    webPushSubject("https://testing.example.com"),
+    "https://testing.example.com",
+  );
+  // A public https origin is the operator's own contact, path dropped.
+  assert.equal(
+    webPushSubject("https://pandeck.tail1234.ts.net/app/"),
+    "https://pandeck.tail1234.ts.net",
+  );
+  assert.equal(
+    webPushSubject("https://pa.example.com:8443"),
+    "https://pa.example.com:8443",
+  );
+  // Credentials, query and fragment never reach the signed claim.
+  assert.equal(
+    webPushSubject("https://user:secret@pa.example.com/x?y=1#z"),
+    "https://pa.example.com",
+  );
+});
+
+test("every chosen contact passes web-push's own subject validation", () => {
+  // web-push throws on anything but https:/mailto: — which made an http:
+  // publicBaseUrl fail every push in every browser.
+  const keys = webPushLibrary.generateVAPIDKeys();
+  for (const base of [
+    undefined,
+    "http://pandeck.tail1234.ts.net:8787",
+    "https://localhost:8787",
+    "https://pandeck.tail1234.ts.net",
+  ]) {
+    assert.doesNotThrow(() =>
+      webPushLibrary.getVapidHeaders(
+        "https://web.push.apple.com",
+        webPushSubject(base),
+        keys.publicKey,
+        keys.privateKey,
+        "aes128gcm",
+      ),
+    );
   }
 });
