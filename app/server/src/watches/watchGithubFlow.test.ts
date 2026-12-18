@@ -492,6 +492,166 @@ describe("GitHub Watch polling and delivery", () => {
     expect(row(id).progress.lastCheckedAtMs).toBe(now);
   });
 
+  const throttle = () =>
+    new Response("{}", { status: 429, headers: { "retry-after": "1200" } });
+  /** A sibling on another pull request that nothing else would hold. */
+  const sibling = () =>
+    watch(
+      plainSession(),
+      "closed",
+      {
+        source: { number: 8 } as GithubWatchDefinition["source"],
+        pullRequestNodeId: "PR_8",
+      },
+      "open",
+    );
+  const pauseRow = (id: string) => {
+    const current = row(id);
+    watchStore.save(current, {
+      ...current,
+      state: "paused",
+      generation: current.generation + 1,
+    });
+  };
+
+  it.each([
+    ["paused", "/user"],
+    ["paused", "/repos/"],
+    ["renamed", "/repos/"],
+    ["removed", "/user"],
+    ["expired", "/repos/"],
+  ] as const)(
+    "keeps a real throttle when its Watch was %s while %s was in flight, never charging or reviving it",
+    async (change, phase) => {
+      const id = watch(plainSession(), "merged", {
+        expiresAtMs: now + 10 * 60_000,
+      });
+      const before = row(id);
+      override = (path) => {
+        if (!path.startsWith(phase)) return undefined;
+        if (change === "paused") pauseRow(id);
+        if (change === "renamed")
+          watchStore.saveDefinition(row(id), {
+            ...row(id).definition,
+            name: "Renamed",
+          });
+        if (change === "removed") watchStore.remove(id, before.sessionId);
+        if (change === "expired") now = before.definition.expiresAtMs!;
+        return throttle();
+      };
+      await makeWatchPoller({ now: () => now }).tick(signal());
+      const after = watchStore.get(id);
+      if (change === "removed") expect(after).toBeUndefined();
+      else {
+        // The user's change stands; only a live Watch's deadline moves.
+        expect(after!.progress).toEqual(before.progress);
+        expect(after!.state).toBe(change === "paused" ? "paused" : "active");
+        if (change === "renamed")
+          expect(after!.definition.name).toBe("Renamed");
+        if (change === "expired")
+          expect(after!.nextCheckAtMs).toBe(before.nextCheckAtMs);
+        else
+          expect(after!.nextCheckAtMs).toBeGreaterThanOrEqual(
+            Date.now() + 1_190_000,
+          );
+      }
+      // Every automatic read still waits for GitHub's deadline.
+      override = undefined;
+      calls = [];
+      sibling();
+      now += 15_000;
+      await makeWatchPoller({ now: () => now }).tick(signal());
+      expect(calls).toEqual([]);
+    },
+  );
+
+  it("takes nothing from a failure that wasn't a throttle once its Watch changed", async () => {
+    const id = watch(plainSession(), "merged");
+    const before = row(id);
+    override = (path) => {
+      if (!path.startsWith("/repos/")) return undefined;
+      pauseRow(id);
+      return new Response("{}", { status: 500 });
+    };
+    await makeWatchPoller({ now: () => now }).tick(signal());
+    expect(row(id).nextCheckAtMs).toBe(before.nextCheckAtMs);
+    expect(row(id).progress).toEqual(before.progress);
+    override = undefined;
+    calls = [];
+    sibling();
+    await makeWatchPoller({ now: () => now }).tick(signal());
+    expect(prReads()).toEqual(["/repos/acme/web/pulls/8"]);
+  });
+
+  it("keeps an edited Watch's throttle deadline across a restart", async () => {
+    const id = watch(plainSession(), "merged");
+    override = (path) => {
+      if (!path.startsWith("/repos/")) return undefined;
+      watchStore.saveDefinition(row(id), {
+        ...row(id).definition,
+        name: "New",
+      });
+      return throttle();
+    };
+    await makeWatchPoller({ now: () => now }).tick(signal());
+    expect(row(id).definition.name).toBe("New");
+    closeDb();
+    resetGithubWatchCooldown();
+    override = undefined;
+    calls = [];
+    now += 15_000;
+    await makeWatchPoller({ now: () => now }).tick(signal());
+    expect(calls).toEqual([]);
+    // A deadline, not a stop: due again once it passes.
+    now = row(id).nextCheckAtMs;
+    await makeWatchPoller({ now: () => now }).tick(signal());
+    expect(prReads()).toEqual(["/repos/acme/web/pulls/7"]);
+  });
+
+  it("keeps a delivery throttle on the same owed batch when its Watch was paused during the identity proof", async () => {
+    const f = fixture();
+    sessionStore.setArchived(f.id, true);
+    const id = watch(f.id, "closed");
+    setPr("closed");
+    await makeWatchPoller({ now: () => now }).tick(signal());
+    expect(pending(id)).toBe(true);
+    const batch = row(id).progress.lastMatch!.id;
+    sessionStore.setArchived(f.id, false);
+    override = (path) => {
+      if (path !== "/user") throw new Error("Delivery read more than /user");
+      pauseRow(id);
+      return throttle();
+    };
+    await f.scheduler.wake(f.id);
+    await until(() => (row(id).progress.deliveryRetryAtMs ?? 0) > now);
+    expect(f.driver.promptTexts).toEqual([]);
+    const held = row(id);
+    expect(held.state).toBe("paused");
+    expect(held.progress.lastMatch!.id).toBe(batch);
+    expect(held.progress.delivery?.state).toBe("pending");
+    expect(held.progress.deliveryRetryAtMs).toBeGreaterThanOrEqual(
+      Date.now() + 1_190_000,
+    );
+    override = undefined;
+    calls = [];
+    sibling();
+    now += 15_000;
+    await makeWatchPoller({ now: () => now }).tick(signal());
+    expect(calls).toEqual([]);
+    // Restarted and resumed: the owed batch still waits for the deadline.
+    closeDb();
+    resetGithubWatchCooldown();
+    const paused = row(id);
+    watchStore.save(paused, {
+      ...paused,
+      state: "active",
+      generation: paused.generation + 1,
+    });
+    expect(row(id).progress.deliveryRetryAtMs).toBe(
+      held.progress.deliveryRetryAtMs,
+    );
+  });
+
   it("delivers the frozen observation after only an identity proof, and never replays after a crash past admission", async () => {
     const f = fixture();
     const id = watch(f.id, "closed", { frequency: "once" });

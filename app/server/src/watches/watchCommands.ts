@@ -397,6 +397,16 @@ async function resolveGithubCreate(
     throw new WatchCommandError(
       "The pull request Watch changed. Ask for the Watch again.",
     );
+  // An approval executes only the reviewed pull request: without its pin it
+  // would adopt whatever the number names now.
+  if (
+    binding &&
+    (typeof binding.pullRequestNodeId !== "string" ||
+      !binding.pullRequestNodeId)
+  )
+    throw new WatchCommandError(
+      "The reviewed pull request is missing. Ask for the Watch again.",
+    );
   const finish = startCreate();
   try {
     approval?.assertAllowed();

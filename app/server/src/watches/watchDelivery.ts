@@ -31,6 +31,7 @@ import {
   GITHUB_WATCH_INTERVAL_MS,
   githubWatchDispatchGuard,
   GithubWatchHold,
+  holdLatestDelivery,
   noteGithubWatchThrottle,
 } from "./watchGithubPolling.ts";
 import { connectSlackWatch } from "./watchSlack.ts";
@@ -316,8 +317,14 @@ export async function deliverWatchEvent(
   };
   const deferRead = (current: WatchRecord | undefined, error: unknown) => {
     const now = Date.now();
-    if (!current) return;
-    if (github) {
+    if (isGithubWatch(row)) {
+      // A real throttle binds every automatic read, owed or not.
+      const throttledUntil = noteGithubWatchThrottle(error, now);
+      if (!current) {
+        if (throttledUntil !== undefined)
+          holdLatestDelivery(row, batch.id, throttledUntil, now);
+        return;
+      }
       const hold = error instanceof GithubWatchHold;
       deliveryState(
         current,
@@ -325,14 +332,11 @@ export async function deliverWatchEvent(
         hold || error instanceof WatchGithubError
           ? error.message
           : "Couldn't check the Watch's GitHub connection. It will retry later.",
-        hold
-          ? error.until
-          : error instanceof WatchGithubError && error.kind === "throttled"
-            ? noteGithubWatchThrottle(error, now)
-            : now + GITHUB_WATCH_INTERVAL_MS,
+        hold ? error.until : (throttledUntil ?? now + GITHUB_WATCH_INTERVAL_MS),
       );
       return;
     }
+    if (!current) return;
     const reason = slack
       ? error instanceof SlackWatchError
         ? error.message

@@ -193,7 +193,8 @@ approved create. **Include its current state**, not offered for **Reopened**,
 also matches at creation when the pull request is already merged or closed
 without merging, and that match is marked "when created". An approval pins the
 route, account and node ID it resolved, not the state: execution reads the pull
-request again and starts from what it sees then.
+request again and starts from what it sees then. An approval missing that pin
+fails rather than adopting whatever pull request the number names now.
 
 Healthy GitHub Watches check about every five minutes. Watches due together on
 the same route, account, repository, number and node ID share one account proof
@@ -201,16 +202,22 @@ and one pull request read. A tick serves up to six such groups, two at a time,
 within a two-minute deadline; the rest stay due for the next tick without a
 failure. Errors keep the saved state and back off up to an hour. A throttled
 answer stops every GitHub Watch read, checks and deliveries alike, until the
-deadline GitHub named, else for 15 minutes. While the route's REST core budget
-is below the 500-request reserve that pull request cards also keep, reads wait
-until the window resets, without counting as a failure. That cooldown lives in
-memory and does not survive a restart.
+deadline GitHub named, else for 15 minutes, even if the Watch that asked was
+edited, paused, removed or expired while its read was out. While the route's
+REST core budget is below the 500-request reserve that pull request cards also
+keep, reads wait until the window resets, without counting as a failure. That
+shared cooldown lives in memory and does not survive a restart. The Watches
+whose read was throttled also save the deadline as their next check, or as the
+retry time of the match they were delivering, and keep it through an edit,
+pause, resume or restart; a Watch that was removed or ended meanwhile stays that
+way.
 
 Polling sees snapshots, not events. A change undone between checks, while the
 Watch is paused or waiting on a delivery, or while the server is down isn't
 seen: a close and reopen in between looks unchanged, and a close followed by a
-merge is a merge. Resuming rechecks the account, not the pull request; the next
-check compares with the saved state.
+merge is a merge. Resuming rechecks the account, not the pull request, and an
+approved resume fails if GitHub is turned off or its connection changes before
+the Watch is enabled; the next check compares with the saved state.
 
 Delivery proves the account again with `GET /user` and reads nothing else. It
 waits while the route is throttled, under the reserve or answering as another

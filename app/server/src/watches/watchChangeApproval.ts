@@ -221,24 +221,37 @@ function assertReviewedWatch(
   return row;
 }
 
-/** The Watch's own saved account must still be the connected one. */
-async function assertResumeConnection(row: WatchRecord): Promise<void> {
+/**
+ * The Watch's own saved account must still be the connected one. Returns the
+ * synchronous check the resume repeats right before its write.
+ */
+async function assertResumeConnection(row: WatchRecord): Promise<() => void> {
   if (isGithubWatch(row)) {
     const { source, authority } = row.definition;
     const [owner, repo] = source.repo.split("/") as [string, string];
+    const reason = (error: unknown) =>
+      new Error(
+        error instanceof WatchGithubError
+          ? error.message
+          : "Couldn't check the Watch's GitHub connection. Try again.",
+      );
     try {
       const github = await watchGithubBatch({
         signal: AbortSignal.timeout(45_000),
       }).connect({ owner, repo }, authority);
       github.assertCurrent();
+      // The proven connection, kept to the write: a disable or new token
+      // after the proof must not resume the Watch.
+      return () => {
+        try {
+          github.assertCurrent();
+        } catch (error) {
+          throw reason(error);
+        }
+      };
     } catch (error) {
-      throw new Error(
-        error instanceof WatchGithubError
-          ? error.message
-          : "Couldn't check the Watch's GitHub connection. Try again.",
-      );
+      throw reason(error);
     }
-    return;
   }
   if (isSlackWatch(row)) {
     try {
@@ -255,7 +268,7 @@ async function assertResumeConnection(row: WatchRecord): Promise<void> {
           : "Couldn't check the Watch's Slack connection. Try again.",
       );
     }
-    return;
+    return () => {};
   }
   try {
     const jira = await connectWatchJira(AbortSignal.timeout(45_000));
@@ -271,6 +284,7 @@ async function assertResumeConnection(row: WatchRecord): Promise<void> {
   } catch (error) {
     throw new Error(watchJiraReason(error));
   }
+  return () => {};
 }
 
 async function executeWatchChange(
@@ -357,9 +371,10 @@ async function executeWatchChange(
     let row = assertReviewedWatch(body, context);
     if (operation === "resume") {
       // Starting checks/delivery must not approve resuming under a replacement identity.
-      await assertResumeConnection(row);
+      const assertConnection = await assertResumeConnection(row);
       assertAllowed();
       row = assertReviewedWatch(body, context);
+      assertConnection();
     }
     id = row.id;
     const command: Exclude<WatchCommand, { kind: "create" }> =

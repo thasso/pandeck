@@ -5,8 +5,13 @@
  * Watch's own route and account first.
  */
 import { randomUUID } from "node:crypto";
-import type { GithubPullRequestWatchEvent } from "@assistant/shared/watches";
+import { isDeepStrictEqual } from "node:util";
 import {
+  watchEnded,
+  type GithubPullRequestWatchEvent,
+} from "@assistant/shared/watches";
+import {
+  isGithubWatch,
   watchExpired,
   watchStore,
   type GithubWatchCursor,
@@ -117,14 +122,79 @@ export class GithubWatchHold extends Error {
  */
 let cooldownUntil = 0;
 
-/** Learn a throttle's deadline; returns when the next read may leave. */
+/**
+ * Learn a throttle GitHub actually answered with: every automatic read waits
+ * for its deadline, whatever became of the Watch that asked. Returns that
+ * deadline, or `undefined` for any other error.
+ */
 export function noteGithubWatchThrottle(
-  error: WatchGithubError,
+  error: unknown,
   now: number,
-): number {
+): number | undefined {
+  if (!(error instanceof WatchGithubError) || error.kind !== "throttled")
+    return undefined;
   const until = error.retryAt ?? now + THROTTLE_FALLBACK_MS;
   cooldownUntil = Math.max(cooldownUntil, until);
   return until;
+}
+
+/**
+ * The saved row a throttled read's Watch became after its request left (an
+ * edit, a pause or a resume), while it still names the same pull request,
+ * route and account and has neither ended nor expired. Only a deadline of
+ * it may move: the throttle is evidence about GitHub, not about the row.
+ */
+function liveSuccessor(
+  row: GithubWatchRecord,
+  now: number,
+): GithubWatchRecord | undefined {
+  const latest = watchStore.get(row.id);
+  if (
+    !latest ||
+    !isGithubWatch(latest) ||
+    watchEnded(latest) ||
+    watchExpired(latest, now)
+  )
+    return undefined;
+  const pin = ({ definition }: GithubWatchRecord) => [
+    definition.source,
+    definition.authority,
+    definition.pullRequestNodeId,
+  ];
+  return isDeepStrictEqual(pin(latest), pin(row)) ? latest : undefined;
+}
+
+/** A stale polled row's Watch keeps the throttle as its next check. */
+function holdLatestCheck(
+  row: GithubWatchRecord,
+  until: number,
+  now: number,
+): void {
+  const latest = liveSuccessor(row, now);
+  if (latest && latest.nextCheckAtMs < until)
+    watchStore.save(latest, { ...latest, nextCheckAtMs: until });
+}
+
+/**
+ * A delivery that stopped being owed in flight (paused, edited, target
+ * archived) keeps the throttle as the retry time of that same owed batch.
+ */
+export function holdLatestDelivery(
+  row: GithubWatchRecord,
+  batchId: string,
+  until: number,
+  now: number,
+): void {
+  const latest = liveSuccessor(row, now);
+  if (
+    latest?.progress.lastMatch?.id === batchId &&
+    latest.progress.delivery?.state === "pending" &&
+    (latest.progress.deliveryRetryAtMs ?? 0) < until
+  )
+    watchStore.save(latest, {
+      ...latest,
+      progress: { ...latest.progress, deliveryRetryAtMs: until },
+    });
 }
 
 /**
@@ -162,6 +232,7 @@ function failGithubCheck(
   row: GithubWatchRecord,
   error: unknown,
   now: number,
+  throttledUntil: number | undefined,
 ): void {
   if (watchExpired(row, now)) return;
   if (error instanceof GithubWatchHold) {
@@ -179,10 +250,6 @@ function failGithubCheck(
     GITHUB_WATCH_INTERVAL_MS * 2 ** (failures - 1),
     MAX_BACKOFF_MS,
   );
-  const throttledUntil =
-    failure.kind === "throttled"
-      ? noteGithubWatchThrottle(failure, now)
-      : undefined;
   watchStore.save(row, {
     ...row,
     nextCheckAtMs: Math.max(now + backoff, throttledUntil ?? 0),
@@ -267,8 +334,13 @@ export async function checkGithubWatches(
         } catch (error) {
           if (signal.aborted) return;
           const at = now();
+          // Learned even when no Watch of the group is still current.
+          const throttledUntil = noteGithubWatchThrottle(error, at);
           for (const row of rows)
-            if (stillCurrent(row, at)) failGithubCheck(row, error, at);
+            if (stillCurrent(row, at))
+              failGithubCheck(row, error, at, throttledUntil);
+            else if (throttledUntil !== undefined)
+              holdLatestCheck(row, throttledUntil, at);
         }
       }
     }),

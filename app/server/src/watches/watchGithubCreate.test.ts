@@ -10,7 +10,8 @@ import type { ApprovalCard, ServerMessage } from "@assistant/shared";
 import type { GithubPullRequestWatchCreate } from "@assistant/shared/watches";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Connection } from "../connection.ts";
-import { getDb } from "../db/index.ts";
+import { approvalStore } from "../db/approvalStore.ts";
+import { closeDb, getDb } from "../db/index.ts";
 import { sessionStore } from "../db/sessionStore.ts";
 import { isGithubWatch, watchStore } from "../db/watchStore.ts";
 import { updateGithubSettings } from "../githubSettings.ts";
@@ -26,7 +27,7 @@ import {
 } from "../pendingApprovals.ts";
 import { watchTools } from "../tools/watchTools.ts";
 import { validateClientMessage } from "../validateClientMessage.ts";
-import { saveWatchCreate } from "./watchCommands.ts";
+import { changeWatch, saveWatchCreate } from "./watchCommands.ts";
 import { GITHUB_WATCH_INTERVAL_MS } from "./watchGithubPolling.ts";
 
 const TOKEN = "fake-github-watch-create-0001";
@@ -380,6 +381,99 @@ it("a grant revoked while execution reads GitHub writes nothing", async () => {
   });
   expect(watchStore.forSession(caller)).toEqual([]);
 });
+
+/** Rewrite a pending card's private server context, then reopen the DB. */
+function restore(
+  card: ApprovalCard,
+  edit: (binding: Record<string, unknown>) => void,
+) {
+  const stored = approvalStore.get(card.id)!;
+  edit(stored.context.createBinding as Record<string, unknown>);
+  approvalStore.update(stored);
+  closeDb();
+}
+
+it.each([
+  [
+    "missing",
+    (binding: Record<string, unknown>) => delete binding.pullRequestNodeId,
+  ],
+  [
+    "empty",
+    (binding: Record<string, unknown>) => void (binding.pullRequestNodeId = ""),
+  ],
+])(
+  "refuses a restored create whose pull request pin is %s rather than adopting whatever the number names now",
+  async (_name, damage) => {
+    const card = await propose();
+    restore(card, damage);
+    pr.nodeId = "PR_kwDOReplaced";
+    pr.state = "closed";
+    calls = [];
+    const result = await approve(card);
+    expect(result.card.status).toBe("failed");
+    expect(calls).toEqual([]);
+    expect(watchStore.forSession(caller)).toEqual([]);
+  },
+);
+
+it("a restored create keeps its pin: a replaced pull request is refused, the reviewed one executes", async () => {
+  const replaced = await propose();
+  restore(replaced, () => {});
+  pr.nodeId = "PR_kwDOReplaced";
+  expect((await approve(replaced)).card.status).toBe("failed");
+  expect(watchStore.forSession(caller)).toEqual([]);
+  pr.nodeId = NODE;
+  const card = await propose();
+  // Key order is not part of the pin.
+  restore(card, (binding) => {
+    binding.source = Object.fromEntries(
+      Object.entries(binding.source as object).reverse(),
+    );
+  });
+  expect((await approve(card)).card.status).toBe("executed");
+  expect(only().definition.pullRequestNodeId).toBe(NODE);
+});
+
+it.each([
+  ["disabled", () => updateGithubSettings({ enabled: false })],
+  ["given another token", () => updateGithubSettings({ token: `${TOKEN}-b` })],
+])(
+  "an approved resume stays paused when GitHub is %s after the proof, before the write",
+  async (_name, change) => {
+    expect(await create()).toBeUndefined();
+    const { id, version } = only();
+    await changeWatch({ kind: "setPaused", id, paused: true }, () => false);
+    const card = await propose({ operation: "resume", id, version });
+    // The executor's first look at the Watch after the identity proof.
+    let proven = false;
+    const get = watchStore.get.bind(watchStore);
+    const spy = vi.spyOn(watchStore, "get").mockImplementation((key) => {
+      if (proven) {
+        proven = false;
+        change();
+      }
+      return get(key);
+    });
+    calls = [];
+    const fetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (...args: Parameters<typeof fetch>) => {
+      const response = await fetch(...args);
+      proven = true;
+      return response;
+    });
+    const result = await approve(card);
+    spy.mockRestore();
+    expect(calls).toEqual(["/user"]);
+    expect(result.card.status).toBe("failed");
+    expect(only().state).toBe("paused");
+    // The same resume executes once the connection is back.
+    updateGithubSettings({ enabled: true, token: TOKEN });
+    const again = await propose({ operation: "resume", id, version });
+    expect((await approve(again)).card.status).toBe("executed");
+    expect(only().state).toBe("active");
+  },
+);
 
 it("watch_read lists the locator and event, never the account or node ID", async () => {
   expect(await create({ event: "closed" })).toBeUndefined();
