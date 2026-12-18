@@ -439,8 +439,11 @@ cross-Project peers.
 
 By attention bands every unsettled item by its tier — Needs you, Updates /
 issues, Working, Idle, with counts, empty bands omitted — so a card that changes
-state changes band. The Needs-you band is the Needs-you block. The shelves are
-not banded by attention.
+state changes band. The Needs-you band is the Needs-you block. A coordinator
+whose own agent is idle sits in Working while any peer folded under it works (a
+turn, queued work or awaited background jobs; a declared service does not
+count): that peer is not named or bubbled, it only keeps the cluster out of
+Idle. The shelves are not banded by attention.
 
 Manual keeps the inbox order below. Recent activity orders each band by the
 newest meaningful moment on the item, its live peers or its run's roles. Both By
