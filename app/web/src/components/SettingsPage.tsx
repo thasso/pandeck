@@ -1748,6 +1748,23 @@ function AppearanceSection({
         />
       </SettingsCard>
 
+      {import.meta.env.DEV ? (
+        <SettingsCard className="mt-5">
+          <h3 className="text-sm font-semibold text-foreground">
+            Developer tools
+          </h3>
+          <p className="text-sm text-muted-foreground">
+            Shown only in dev builds. Saved for this browser only.
+          </p>
+          <PreferenceToggle
+            checked={prefs.perfHudHotkey}
+            onChange={(checked) => onUpdate({ perfHudHotkey: checked })}
+            label="Performance overlay shortcut"
+            description="Ctrl/Cmd+Shift+P shows or hides the performance overlay (socket traffic, render counts, session load timings). Turn this off to disable the overlay and leave the shortcut to the browser."
+          />
+        </SettingsCard>
+      ) : null}
+
       <SettingsCard className="mt-5">
         <h3 className="text-sm font-semibold text-foreground">
           Navigation bar order

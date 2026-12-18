@@ -1492,12 +1492,13 @@ settings, backlog/tasks, project pages, rich tool cards, and reusable widgets.
   worktree-provisioning card is the same source's narration and takes
   precedence. Contract: `app/web/docs/loading-states.md` § The chat stage.
 - `PerfHud.tsx` is the dev-only performance overlay (`import.meta.env.DEV`,
-  toggled with Ctrl/Cmd+Shift+P, mounted by `App.tsx`): bytes and message counts
-  per server-message type per second, plus commit counts for the instrumented
-  subtrees (App, Sidebar, MessageList, BacklogList) over the same second. It
-  exists so a performance claim in this client is a measurement rather than a
-  memory — every earlier number here came from hand-instrumenting for one
-  investigation and then deleting it.
+  toggled with Ctrl/Cmd+Shift+P unless the browser-local `perfHudHotkey` pref
+  (Settings → Appearance → Developer tools) is off, mounted by `App.tsx`): bytes
+  and message counts per server-message type per second, plus commit counts for
+  the instrumented subtrees (App, Sidebar, MessageList, BacklogList) over the
+  same second. It exists so a performance claim in this client is a measurement
+  rather than a memory — every earlier number here came from hand-instrumenting
+  for one investigation and then deleting it.
 - `Sidebar.tsx` and `BacklogList.tsx` are `memo`ized (see `../CLAUDE.md` for the
   props contract that keeps that real). The sidebar is the left pane of every
   screen, so an unmemoized one re-renders its whole browser on every app state

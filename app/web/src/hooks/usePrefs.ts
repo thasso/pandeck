@@ -151,6 +151,12 @@ export interface Prefs {
   headerHostMetrics: boolean;
   /** The header's disk meter: the fullest disk, or one segment per disk. */
   headerDiskBar: HostDiskBarMode;
+  /**
+   * Dev builds only: whether Ctrl/Cmd+Shift+P toggles the performance overlay
+   * (`PerfHud`). Off makes the overlay unreachable in this browser, for anyone
+   * running the dev server day to day who keeps hitting the key by accident.
+   */
+  perfHudHotkey: boolean;
   /** Backlog status filter: the statuses shown. Empty or all-three = no filter. */
   backlogStatusFilter: TaskStatus[];
   /** Which Backlog view is on screen: the hand-arranged tree, or when-grouped Focus. */
@@ -255,6 +261,7 @@ const defaults: Prefs = {
   headerUsage: true,
   headerHostMetrics: true,
   headerDiskBar: "fullest",
+  perfHudHotkey: true,
   backlogStatusFilter: ["todo", "doing", "done"],
   backlogView: "backlog",
   backlogViewMode: "normal",

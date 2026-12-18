@@ -29,16 +29,21 @@ import { Separator } from "@/components/ui/separator";
  * mutation's list size, the ~4x/second session broadcast, the per-frame message
  * deltas) were previously found by hand-instrumenting for one investigation and
  * then removing it, so no two changes were ever comparable. Toggle with
- * Ctrl/Cmd+Shift+P.
+ * Ctrl/Cmd+Shift+P, unless `hotkey` is off (Settings → Appearance → Developer
+ * tools), which also hides an overlay that was open.
  * @related lib/perfStats.ts (`usePerfRenderCount`)
  */
-export function PerfHud() {
+export function PerfHud({ hotkey }: { hotkey: boolean }) {
   const [enabled, setEnabled] = useState(perfStatsEnabled);
   const [snapshot, setSnapshot] = useState<PerfSnapshot | null>(null);
 
   useEffect(() => subscribePerfStats(() => setEnabled(perfStatsEnabled())), []);
 
   useEffect(() => {
+    if (!hotkey) {
+      if (perfStatsEnabled()) setPerfStatsEnabled(false);
+      return;
+    }
     const onKey = (event: KeyboardEvent) => {
       if (
         !event.shiftKey ||
@@ -51,7 +56,7 @@ export function PerfHud() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [hotkey]);
 
   useEffect(() => {
     if (!enabled) {
