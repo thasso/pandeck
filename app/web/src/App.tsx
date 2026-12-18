@@ -7875,7 +7875,9 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           Assistant panel — so the two targets are published, not threaded. */}
           <KnowledgeOpenTargetsProvider targets={knowledgeOpenTargets}>
             <PaObjectLinkSourceProvider value={paObjectLinkSource}>
-              {import.meta.env.DEV ? <PerfHud /> : null}
+              {import.meta.env.DEV ? (
+                <PerfHud hotkey={prefs.perfHudHotkey} />
+              ) : null}
               <PullRequestActionsProvider
                 // The routed pull request's acts, owned once for the page's
                 // inline buttons and the object panel alike.
