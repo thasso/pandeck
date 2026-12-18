@@ -512,6 +512,19 @@ shared by every caller, its failure included; each caller then checks its own
 currency and pinned repository ID. Nothing is kept after the batch, and these
 reads never join, keep or supersede the ordinary observation reads below.
 
+GitHub CI Watches ([GitHub CI outcome](watches.md#github-ci-outcome)) are its
+only consumer. A tick's Watch groups share one batch: a pull request state Watch
+and a CI Watch following the same pull request share its account proof and
+lifecycle read, and a CI Watch following a pull request whose head is commit A
+shares A's pair with a Watch pinned to A. A group with only pull request state
+Watches sends no CI read. When a followed head's outcome matches, one more
+lifecycle read confirms the pull request is still open at that head before the
+match is saved; it is a fresh request, not the batch's shared answer. The
+evidence travels into a Watch only as the commit, its outcome and whether every
+check finished; counts, the repository ID and the pull request's node ID stay on
+the server, and nothing reaches the pull request cards, the inventory or the
+ordinary observation reads.
+
 ## Forgejo through the gateway (client mode)
 
 On a Pandeck server in gateway client mode, every Forgejo call goes through the

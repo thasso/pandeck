@@ -1,6 +1,8 @@
 import {
+  GITHUB_CI_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
   githubWatchRepo,
+  githubWatchSha,
   isGithubWatchNumber,
   SLACK_CHANNEL_ID,
   SLACK_TS,
@@ -186,6 +188,37 @@ const githubCreateFields = {
       "now: only changes after creation. includeCurrent: an already merged or closed pull request matches at once; not for reopened.",
   },
 };
+const githubCiCreateFields = {
+  ...editFields,
+  targetSessionId: targetSchema,
+  source: { type: "string", const: "githubCi" },
+  repo: githubCreateFields.repo,
+  number: {
+    type: "integer",
+    minimum: 1,
+    description:
+      "Follow this open pull request's head, re-read at every check, including later pushes. Give number or sha, not both. A merge or close ends the Watch.",
+  },
+  sha: {
+    type: "string",
+    pattern: "^[0-9a-fA-F]{40}$",
+    description:
+      "Stay on this full 40-character commit SHA, whatever is pushed later.",
+  },
+  event: {
+    type: "string",
+    enum: GITHUB_CI_WATCH_EVENTS,
+    description:
+      "The latest check runs and statuses at the commit. failed: first visible failure, even while others run. completed: all finished. succeeded: all finished, none failed. Skipped and neutral pass; cancelled, timed out, stale and action required fail. Checked about every 5 minutes, so a short outcome can be missed.",
+  },
+  start: {
+    type: "string",
+    enum: ["now", "includeCurrent"],
+    default: "now",
+    description:
+      "now: only outcomes after creation. includeCurrent: an outcome already showing matches at once.",
+  },
+};
 const readFields = {
   id: idSchema,
   targetSessionId: targetSchema,
@@ -224,6 +257,38 @@ function createRequest(
   caller: string,
   fields: Record<string, unknown>,
 ): AgentWatchOperation {
+  if (fields.source === "githubCi") {
+    exact(fields, ["operation", ...Object.keys(githubCiCreateFields)]);
+    if (!githubWatchRepo(fields.repo))
+      throw new Error("repo must be owner/repo.");
+    if ((fields.number === undefined) === (fields.sha === undefined))
+      throw new Error("Give exactly one of number or sha.");
+    if (fields.number !== undefined && !isGithubWatchNumber(fields.number))
+      throw new Error("number must be a positive whole number.");
+    const sha =
+      fields.sha === undefined ? undefined : githubWatchSha(fields.sha);
+    if (fields.sha !== undefined && sha === undefined)
+      throw new Error("sha must be a full 40-character commit SHA.");
+    const event = oneOf(fields.event, "event", GITHUB_CI_WATCH_EVENTS);
+    const start =
+      fields.start === undefined
+        ? "now"
+        : oneOf(fields.start, "start", ["now", "includeCurrent"] as const);
+    const settings = {
+      ...createSettings(caller, fields),
+      source: "githubCi" as const,
+      repo: fields.repo as string,
+      event,
+      start,
+    };
+    return {
+      operation: "create",
+      command:
+        sha !== undefined
+          ? { ...settings, sha }
+          : { ...settings, number: fields.number as number },
+    };
+  }
   if (fields.source === "githubPullRequestState") {
     exact(fields, ["operation", ...Object.keys(githubCreateFields)]);
     if (!githubWatchRepo(fields.repo))
@@ -253,6 +318,7 @@ function createRequest(
     oneOf(fields.source, "source", [
       "slackThreadReply",
       "githubPullRequestState",
+      "githubCi",
     ] as const);
     exact(fields, ["operation", ...Object.keys(slackCreateFields)]);
     const actor = fields.actorUserId;
@@ -373,7 +439,7 @@ const read = defineAgentTool({
   description:
     "List Watches for this session or one named visible target, or read a Watch by ID with its prompt, source settings, version and bounded match history. Do not combine an ID with list filters.",
   searchHint:
-    "watch Jira comments Slack thread replies GitHub pull request events pending prompt list inspect",
+    "watch Jira comments Slack thread replies GitHub pull request events CI pending prompt list inspect",
   parameters: {
     type: "object",
     additionalProperties: false,
@@ -442,12 +508,20 @@ const read = defineAgentTool({
                   channelId: definition.source.channelId,
                   threadTs: definition.source.threadTs,
                 }
-              : {
-                  kind: definition.source.kind,
-                  repo: definition.source.repo,
-                  number: definition.source.number,
-                  event: definition.source.event,
-                },
+              : definition.source.kind === "githubCi" &&
+                  definition.source.sha !== undefined
+                ? {
+                    kind: definition.source.kind,
+                    repo: definition.source.repo,
+                    sha: definition.source.sha,
+                    event: definition.source.event,
+                  }
+                : {
+                    kind: definition.source.kind,
+                    repo: definition.source.repo,
+                    number: definition.source.number,
+                    event: definition.source.event,
+                  },
         lastCheckedAtMs: progress.lastCheckedAtMs,
         checkFailed: progress.checkError !== undefined,
         delivery: progress.delivery?.state,
@@ -465,9 +539,9 @@ const manage = defineAgentTool({
   name: "watch_manage",
   label: "Watches: Manage",
   description:
-    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, with source slackThreadReply an exact Slack thread's replies on the connected personal account, or with source githubPullRequestState one GitHub.com pull request's merge, close or reopen, and prompts an existing session on a match, not on a timer. It never writes to Jira, Slack or GitHub. Create defaults to this session. The source, author or user filter, event and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
+    "Propose one Watch operation: create, update, pause, resume or delete. A Watch watches a Jira issue's comments, with source slackThreadReply an exact Slack thread's replies on the connected personal account, with source githubPullRequestState one GitHub.com pull request's merge, close or reopen, or with source githubCi the CI outcome of an open pull request's head or one commit, and prompts an existing session on a match, not on a timer. It never writes to Jira, Slack or GitHub. Create defaults to this session. The source, author or user filter, event and start can't be changed later. Every action makes a card; a matching grant can approve an action for this session, never another target. Read the current version before changing a Watch. End your turn after proposing.",
   searchHint:
-    "watch wait for Jira ticket comment Slack thread reply GitHub pull request merged closed reopened event wake notify once continuous",
+    "watch wait for Jira ticket comment Slack thread reply GitHub pull request merged closed reopened CI checks failed passed commit event wake notify once continuous",
   parameters: {
     type: "object",
     additionalProperties: false,
@@ -498,6 +572,17 @@ const manage = defineAgentTool({
             "event",
             "frequency",
           ]),
+          {
+            ...variant("create", githubCiCreateFields, [
+              "source",
+              "name",
+              "prompt",
+              "repo",
+              "event",
+              "frequency",
+            ]),
+            oneOf: [{ required: ["number"] }, { required: ["sha"] }],
+          },
           variant(
             "update",
             {

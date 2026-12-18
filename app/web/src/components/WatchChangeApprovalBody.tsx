@@ -1,12 +1,14 @@
 import type { ReactNode } from "react";
 import type { WatchChangeApprovalBody as WatchChangeBody } from "@assistant/shared";
 import {
+  githubCommitHref,
   githubPullRequestHref,
   jiraIssueHref,
   slackThreadHref,
 } from "@assistant/shared/watches";
 import {
   formatWatchTime,
+  GITHUB_CI_EVENT_LABEL,
   GITHUB_WATCH_EVENT_LABEL,
   githubWatchLocator,
   WATCH_FREQUENCY_LABEL,
@@ -25,6 +27,9 @@ const EFFECT: Partial<Record<WatchChangeBody["operation"], string>> = {
 
 const GITHUB_RESUME =
   "Resuming compares the pull request with the state the Watch last saw. A change made and undone during the pause isn't seen. It does not restore an archived session.";
+
+const CI_RESUME =
+  "Resuming compares the next check with the CI outcome the Watch last saw. An outcome that came and went during the pause isn't seen. It does not restore an archived session.";
 
 const SLACK_RESUME =
   "Resuming catches up from the existing checkpoint, including replies posted during the pause. It does not restore an archived session.";
@@ -64,46 +69,67 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
   const { source } = settings;
   const slack = source.kind === "slackThreadReply";
   const github = source.kind === "githubPullRequestState";
-  const sourceHref = github
-    ? githubPullRequestHref(source.repo, source.number)
-    : slack
-      ? slackThreadHref(source.channelId, source.threadTs)
-      : jiraIssueHref(source.site, source.issueKey);
-  const sourceText = github
-    ? githubWatchLocator(source)
-    : slack
-      ? `${source.channelId} / ${source.threadTs}`
-      : `${source.site} / ${source.issueKey}`;
-  const filter = github
-    ? (GITHUB_WATCH_EVENT_LABEL[source.event] ?? "Unknown event")
-    : slack
-      ? (source.actorUserId ?? "Any other Slack user")
-      : (source.authorAccountId ?? "Any other Jira account");
-  const start = github
-    ? source.start.kind === "includeCurrent"
-      ? "Including the state when approved"
-      : operation === "create"
-        ? "From approval"
-        : "From the original creation"
-    : slack
-      ? source.start.kind === "afterRoot"
-        ? "After the thread root, including existing replies"
+  const ci = source.kind === "githubCi";
+  const pinned = ci && source.sha !== undefined;
+  const sourceHref =
+    source.kind === "githubCi"
+      ? source.sha !== undefined
+        ? githubCommitHref(source.repo, source.sha)
+        : githubPullRequestHref(source.repo, source.number)
+      : github
+        ? githubPullRequestHref(source.repo, source.number)
+        : slack
+          ? slackThreadHref(source.channelId, source.threadTs)
+          : jiraIssueHref(source.site, source.issueKey);
+  // A pinned commit shows its full SHA: the reviewed target is exact.
+  const sourceText =
+    source.kind === "githubCi"
+      ? source.sha !== undefined
+        ? `${source.repo}@${source.sha}`
+        : `${source.repo}#${source.number}, its head at each check`
+      : github
+        ? githubWatchLocator(source)
+        : slack
+          ? `${source.channelId} / ${source.threadTs}`
+          : `${source.site} / ${source.issueKey}`;
+  const filter =
+    source.kind === "githubCi"
+      ? (GITHUB_CI_EVENT_LABEL[source.event] ?? "Unknown outcome")
+      : github
+        ? (GITHUB_WATCH_EVENT_LABEL[source.event] ?? "Unknown event")
+        : slack
+          ? (source.actorUserId ?? "Any other Slack user")
+          : (source.authorAccountId ?? "Any other Jira account");
+  const start =
+    github || ci
+      ? source.start.kind === "includeCurrent"
+        ? ci
+          ? "Including the outcome when approved"
+          : "Including the state when approved"
         : operation === "create"
           ? "From approval"
           : "From the original creation"
-      : source.start.kind === "afterComment"
-        ? `After comment ${source.start.commentId}`
-        : operation === "create"
-          ? "From creation"
-          : "From the original creation";
+      : slack
+        ? source.start.kind === "afterRoot"
+          ? "After the thread root, including existing replies"
+          : operation === "create"
+            ? "From approval"
+            : "From the original creation"
+        : source.start.kind === "afterComment"
+          ? `After comment ${source.start.commentId}`
+          : operation === "create"
+            ? "From creation"
+            : "From the original creation";
   const expiry = (ms: number | undefined) =>
     ms === undefined ? "No expiry" : formatWatchTime(ms);
   const effect =
-    operation === "resume" && github
-      ? GITHUB_RESUME
-      : slack && operation === "resume"
-        ? SLACK_RESUME
-        : EFFECT[operation];
+    operation === "resume" && ci
+      ? CI_RESUME
+      : operation === "resume" && github
+        ? GITHUB_RESUME
+        : slack && operation === "resume"
+          ? SLACK_RESUME
+          : EFFECT[operation];
   return (
     <div className="flex flex-col gap-2">
       <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -122,7 +148,15 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
         </Fact>
         <Fact
           label={
-            github ? "Pull request" : slack ? "Slack thread" : "Jira issue"
+            ci
+              ? pinned
+                ? "Commit"
+                : "Followed pull request"
+              : github
+                ? "Pull request"
+                : slack
+                  ? "Slack thread"
+                  : "Jira issue"
           }
         >
           {sourceHref ? (
@@ -140,7 +174,13 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
         </Fact>
         <Fact
           label={
-            github ? "Event" : slack ? "Slack user filter" : "Author filter"
+            ci
+              ? "Outcome"
+              : github
+                ? "Event"
+                : slack
+                  ? "Slack user filter"
+                  : "Author filter"
           }
         >
           {filter}
@@ -179,6 +219,18 @@ export function WatchChangeApprovalBody({ body }: { body: WatchChangeBody }) {
             : ""}
           GitHub is checked about every five minutes, so a change undone between
           checks isn't seen. A merge ends the Watch.
+        </p>
+      ) : null}
+      {operation === "create" && ci ? (
+        <p>
+          {source.start.kind === "includeCurrent"
+            ? "If the commit already shows this outcome, approving prompts the session right away. "
+            : ""}
+          {pinned
+            ? "The Watch stays on this commit, whatever is pushed later. "
+            : "Each check reads the pull request's current head, including later pushes; a merge or close ends the Watch. "}
+          GitHub is checked about every five minutes, so an outcome that comes
+          and goes between checks isn't seen. It grants no authority to merge.
         </p>
       ) : null}
       {settings.pendingMatch ? (

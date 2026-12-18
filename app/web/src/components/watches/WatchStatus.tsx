@@ -1,5 +1,6 @@
 import { TriangleAlert } from "lucide-react";
 import {
+  githubCommitHref,
   githubPullRequestHref,
   jiraCommentHref,
   slackThreadHref,
@@ -8,8 +9,10 @@ import {
 } from "@assistant/shared/watches";
 import {
   formatWatchTime,
+  githubCiOutcomeLabel,
   GITHUB_WATCH_EVENT_LABEL,
   githubWatchLocator,
+  shortCommit,
   WATCH_DELIVERY_LABEL,
   watchCheckedLabel,
 } from "../../lib/watches.ts";
@@ -22,6 +25,43 @@ export function WatchMatchLinks({
   refs: WatchEventRefs;
   includeIssue?: boolean;
 }) {
+  const ci = refs.ci;
+  if (ci !== undefined) {
+    // Only validated GitHub.com links, to the commit the check observed.
+    if (!ci || ci.kind !== "githubCi") return null;
+    const href = githubCommitHref(ci.repo, ci.sha);
+    const label = githubCiOutcomeLabel(ci.outcome);
+    if (!href || !label) return null;
+    const pullHref =
+      ci.number === undefined
+        ? undefined
+        : githubPullRequestHref(ci.repo, ci.number);
+    return (
+      <>
+        <a
+          className="text-primary underline"
+          href={href}
+          target="_blank"
+          rel="noreferrer"
+          title={ci.sha}
+        >
+          {includeIssue ? `${ci.repo} ` : ""}
+          {label} at <span className="font-mono">{shortCommit(ci.sha)}</span>
+          {ci.current === true ? " (when created)" : ""}
+        </a>
+        {pullHref ? (
+          <a
+            className="text-primary underline"
+            href={pullHref}
+            target="_blank"
+            rel="noreferrer"
+          >
+            #{ci.number}
+          </a>
+        ) : null}
+      </>
+    );
+  }
   const pull = refs.pullRequest;
   if (pull !== undefined) {
     if (!pull || pull.kind !== "githubPullRequestState") return null;
@@ -116,6 +156,11 @@ export function WatchStatus({ watch }: { watch: WatchSummary }) {
       ) : null}
       {watch.endedBy === "pullRequestMerged" ? (
         <p>The pull request merged, so this Watch ended without a match.</p>
+      ) : watch.endedBy === "pullRequestClosed" ? (
+        <p>
+          The pull request closed without merging, so this Watch ended without a
+          match.
+        </p>
       ) : null}
       {watch.checkError ? (
         <p className="flex items-start gap-1 text-destructive">

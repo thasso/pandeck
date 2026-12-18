@@ -726,7 +726,12 @@ const UserMessage = memo(function UserMessage({
           <p className="mb-2 break-words text-sm text-muted-foreground">
             {originLabel}
           </p>
-          {watch && watch.pullRequest ? (
+          {watch && watch.ci ? (
+            <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
+              <span>CI observed</span>
+              <WatchMatchLinks refs={watch} includeIssue />
+            </div>
+          ) : watch && watch.pullRequest ? (
             <div className="mb-2 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
               <span>Pull request observed</span>
               <WatchMatchLinks refs={watch} includeIssue />
@@ -866,7 +871,7 @@ function promptOriginLabel(origin: DisplayMessage["promptOrigin"]): string {
   // The ⏰ label; the prompt row's title links it to the Schedule (AC13).
   if (origin.kind === "schedule") return "⏰ Scheduled prompt";
   if (origin.kind === "watch")
-    return `${origin.pullRequest ? "GitHub" : Array.isArray(origin.replies) ? "Slack" : "Jira"} Watch: ${origin.name}`;
+    return `${origin.ci ? "GitHub CI" : origin.pullRequest ? "GitHub" : Array.isArray(origin.replies) ? "Slack" : "Jira"} Watch: ${origin.name}`;
   // Delivered through the durable handoff queue since a Stop can hold it.
   if (origin.source === "post-reload-continuation") return "Agent continuation";
   const source = origin.source;

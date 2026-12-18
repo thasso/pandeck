@@ -8,17 +8,8 @@
  * ordinary summary (`githubRefChecks`), nothing here keeps names, output,
  * links or labels.
  */
+import type { GithubCiOutcome } from "@assistant/shared/watches";
 import { isFailedGitCheckStatus } from "./gitCheckStatus.ts";
-
-/**
- * The outcome of the rows visible at one commit:
- * - `none`: no check run and no status;
- * - `pending`: something still running, nothing failed;
- * - `failing`: something failed while something else still runs;
- * - `failure`: everything finished and something failed;
- * - `success`: at least one row, everything finished, nothing failed.
- */
-type GithubCiOutcome = "none" | "pending" | "failing" | "failure" | "success";
 
 /** The minimal projection kept from a proven pair: counts and outcome only. */
 export interface GithubCiEvidence {
@@ -26,6 +17,12 @@ export interface GithubCiEvidence {
   sha: string;
   /** GitHub's numeric ID of the repository the combined status named. */
   repositoryId: number;
+  /**
+   * The outcome of the rows visible at the commit: `none` no row, `pending`
+   * something running and nothing failed, `failing` something failed while
+   * something else runs, `failure` all finished and something failed,
+   * `success` at least one row, all finished, nothing failed.
+   */
   outcome: GithubCiOutcome;
   /** Check runs counted, at most one page. */
   checkRuns: number;

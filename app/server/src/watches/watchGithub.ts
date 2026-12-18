@@ -64,6 +64,32 @@ export interface WatchGithubBinding {
   login: string;
 }
 
+/** A login as a `/user` proof writes it: GitHub's login grammar, lowercased. */
+const PROVEN_LOGIN = /^[a-z0-9-]{1,39}$/;
+
+/**
+ * A restored binding in the shape a proof writes: a known route, a positive
+ * numeric account ID and a proven lowercase login, nothing else. Identity
+ * still compares only the route and account ID, so a renamed login passes.
+ */
+export function isWatchGithubBinding(
+  value: unknown,
+): value is WatchGithubBinding {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const { route, accountId, login, ...rest } = value as Record<string, unknown>;
+  return (
+    Object.keys(rest).length === 0 &&
+    (route === "local-pat" ||
+      route === "gateway-app" ||
+      route === "gateway-pat") &&
+    typeof accountId === "number" &&
+    Number.isSafeInteger(accountId) &&
+    accountId > 0 &&
+    typeof login === "string" &&
+    PROVEN_LOGIN.test(login)
+  );
+}
+
 const MESSAGES = {
   invalid: "The GitHub pull request locator isn't valid.",
   disabled: "Enable GitHub in Settings to use this Watch.",

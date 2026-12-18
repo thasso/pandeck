@@ -9,11 +9,14 @@ import {
 import type { WatchCommand } from "@assistant/shared/watches";
 import type { UIState } from "../../hooks/useAssistant.ts";
 import {
+  GITHUB_CI_EVENT_LABEL,
   GITHUB_WATCH_EVENT_LABEL,
+  githubCiWatchFields,
   githubWatchFields,
   slackWatchFields,
   WATCH_FREQUENCY_LABEL,
   watchAuthorFields,
+  type GithubCiWatchDraft,
   type GithubWatchDraft,
   type SlackWatchDraft,
   type WatchAuthorChoice,
@@ -52,16 +55,43 @@ export type WatchCreateFields = CreateCommand extends infer C
     : never
   : never;
 
-type SourceKind = "jira" | "slack" | "github";
+type SourceKind = "jira" | "slack" | "github" | "ci";
 type SlackField = "channel" | "thread" | "actor";
 type GithubField = "repo" | "number" | "start";
+type CiField = "repo" | "number" | "sha";
 
-/** Each source's own text fields, saved while another source is shown. */
+/**
+ * Each source's own uncontrolled text fields, saved while another source is
+ * shown. The CI form's fields are controlled state, kept the same way.
+ */
 const SOURCE_FIELDS = {
   jira: ["issue", "anchor"],
   slack: ["channel", "thread", "actor"],
   github: ["repo", "number"],
+  ci: [],
 } as const;
+
+const CI_EVENTS = ["failed", "completed", "succeeded"] as const;
+
+const CI_EVENT_HELP: Record<GithubCiWatchDraft["event"], string> = {
+  failed:
+    "Prompts when a check has failed, even while others are still running.",
+  completed: "Prompts when every check has finished, passed or failed.",
+  succeeded: "Prompts when every check has finished and none failed.",
+};
+
+const CI_TARGET_HELP: Record<GithubCiWatchDraft["target"], string> = {
+  pullRequest:
+    "Follows the pull request’s latest commit, including later pushes. The pull request must be open; a merge or close ends the Watch.",
+  commit:
+    "Stays on this one commit, whatever is pushed later. Use the full 40-character SHA.",
+};
+
+const CI_START_HELP: Record<GithubCiWatchDraft["start"], string> = {
+  now: "Only an outcome a later check sees counts. GitHub is checked about every five minutes, so a short-lived outcome can be missed.",
+  includeCurrent:
+    "If the commit already shows this outcome, the Watch prompts the session right away.",
+};
 
 const GITHUB_START_HELP = {
   now: "Only a change after you start the Watch counts. GitHub is checked about every five minutes, so a change undone between checks isn't seen.",
@@ -137,6 +167,19 @@ export function WatchCreateDialog({
     field: GithubField;
     error: string;
   }>();
+  const [ci, setCi] = useState<GithubCiWatchDraft>({
+    repo: "",
+    target: "pullRequest",
+    number: "",
+    sha: "",
+    event: "failed",
+    start: "now",
+  });
+  const [ciError, setCiError] = useState<{ field: CiField; error: string }>();
+  const editCi = (change: Partial<GithubCiWatchDraft>) => {
+    setCi((draft) => ({ ...draft, ...change }));
+    setCiError(undefined);
+  };
   const close = () => {
     if (!busy) onClose();
   };
@@ -156,6 +199,17 @@ export function WatchCreateDialog({
           : ("once" as const),
       ...(expires ? { expiresAtMs: new Date(expires).getTime() } : {}),
     };
+    if (source === "ci") {
+      const fieldsCi = githubCiWatchFields(ci);
+      if ("error" in fieldsCi) {
+        setCiError(fieldsCi);
+        return;
+      }
+      setCiError(undefined);
+      setSentFor("ci");
+      onCreate({ ...settings, ...fieldsCi });
+      return;
+    }
     if (source === "github") {
       const github = githubWatchFields({
         repo: field("repo"),
@@ -233,6 +287,17 @@ export function WatchCreateDialog({
           "aria-describedby": `${id}-gh-${name}-error`,
         }
       : {};
+  const ciInvalid = (name: CiField) =>
+    ciError?.field === name
+      ? {
+          "aria-invalid": true as const,
+          "aria-describedby": `${id}-ci-${name}-error`,
+        }
+      : {};
+  const ciFieldError = (name: CiField) =>
+    ciError?.field === name ? (
+      <FieldError id={`${id}-ci-${name}-error`}>{ciError.error}</FieldError>
+    ) : null;
   const githubFieldError = (name: GithubField) =>
     githubError?.field === name ? (
       <FieldError id={`${id}-gh-${name}-error`}>{githubError.error}</FieldError>
@@ -288,11 +353,14 @@ export function WatchCreateDialog({
                     setDrafts(draft);
                     const next = event.target.value;
                     setKind(
-                      next === "slack" || next === "github" ? next : "jira",
+                      next === "slack" || next === "github" || next === "ci"
+                        ? next
+                        : "jira",
                     );
                     setAuthorError(undefined);
                     setSlackError(undefined);
                     setGithubError(undefined);
+                    setCiError(undefined);
                     setSentFor(undefined);
                   }}
                 >
@@ -304,6 +372,9 @@ export function WatchCreateDialog({
                   </NativeSelectOption>
                   <NativeSelectOption value="github">
                     GitHub pull request state
+                  </NativeSelectOption>
+                  <NativeSelectOption value="ci">
+                    GitHub CI outcome
                   </NativeSelectOption>
                 </NativeSelect>
               </Field>
@@ -319,7 +390,144 @@ export function WatchCreateDialog({
                 defaultValue={origin ? `Replies on ${origin.issueKey}` : ""}
               />
             </Field>
-            {source === "github" ? (
+            {source === "ci" ? (
+              <Fragment key="ci">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-ci-repo`}>Repository</FieldLabel>
+                  <Input
+                    id={`${id}-ci-repo`}
+                    value={ci.repo}
+                    onChange={(event) => editCi({ repo: event.target.value })}
+                    placeholder="octo-org/web"
+                    required
+                    maxLength={140}
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...ciInvalid("repo")}
+                  />
+                  <FieldDescription>
+                    The repository on GitHub.com, as owner/repo.
+                  </FieldDescription>
+                  {ciFieldError("repo")}
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-ci-target`}>Target</FieldLabel>
+                  <NativeSelect
+                    id={`${id}-ci-target`}
+                    value={ci.target}
+                    aria-describedby={`${id}-ci-target-help`}
+                    onChange={(event) =>
+                      editCi({
+                        target:
+                          event.target.value === "commit"
+                            ? "commit"
+                            : "pullRequest",
+                      })
+                    }
+                  >
+                    <NativeSelectOption value="pullRequest">
+                      Follow a pull request
+                    </NativeSelectOption>
+                    <NativeSelectOption value="commit">
+                      This commit
+                    </NativeSelectOption>
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-ci-target-help`}>
+                    {CI_TARGET_HELP[ci.target]}
+                  </FieldDescription>
+                </Field>
+                {ci.target === "commit" ? (
+                  <Field key="sha">
+                    <FieldLabel htmlFor={`${id}-ci-sha`}>Commit SHA</FieldLabel>
+                    <Input
+                      id={`${id}-ci-sha`}
+                      value={ci.sha}
+                      onChange={(event) => editCi({ sha: event.target.value })}
+                      placeholder="40 hexadecimal characters"
+                      required
+                      maxLength={64}
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="font-mono"
+                      {...ciInvalid("sha")}
+                    />
+                    {ciFieldError("sha")}
+                  </Field>
+                ) : (
+                  <Field key="number">
+                    <FieldLabel htmlFor={`${id}-ci-number`}>
+                      Pull request number
+                    </FieldLabel>
+                    <Input
+                      id={`${id}-ci-number`}
+                      value={ci.number}
+                      onChange={(event) =>
+                        editCi({ number: event.target.value })
+                      }
+                      placeholder="42"
+                      required
+                      maxLength={16}
+                      inputMode="numeric"
+                      autoComplete="off"
+                      {...ciInvalid("number")}
+                    />
+                    {ciFieldError("number")}
+                  </Field>
+                )}
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-ci-event`}>Outcome</FieldLabel>
+                  <NativeSelect
+                    id={`${id}-ci-event`}
+                    value={ci.event}
+                    aria-describedby={`${id}-ci-event-help`}
+                    onChange={(event) =>
+                      editCi({
+                        event:
+                          CI_EVENTS.find(
+                            (value) => value === event.target.value,
+                          ) ?? "failed",
+                      })
+                    }
+                  >
+                    {CI_EVENTS.map((value) => (
+                      <NativeSelectOption key={value} value={value}>
+                        {GITHUB_CI_EVENT_LABEL[value]}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-ci-event-help`}>
+                    {CI_EVENT_HELP[ci.event]} Skipped and neutral checks count
+                    as passed; cancelled, timed out and stale ones as failed.
+                  </FieldDescription>
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-ci-start`}>Start</FieldLabel>
+                  <NativeSelect
+                    id={`${id}-ci-start`}
+                    value={ci.start}
+                    aria-describedby={`${id}-ci-start-help`}
+                    onChange={(event) =>
+                      editCi({
+                        start:
+                          event.target.value === "includeCurrent"
+                            ? "includeCurrent"
+                            : "now",
+                      })
+                    }
+                  >
+                    <NativeSelectOption value="now">
+                      Outcomes from now
+                    </NativeSelectOption>
+                    <NativeSelectOption value="includeCurrent">
+                      Include the current outcome
+                    </NativeSelectOption>
+                  </NativeSelect>
+                  <FieldDescription id={`${id}-ci-start-help`}>
+                    {CI_START_HELP[ci.start]}
+                  </FieldDescription>
+                </Field>
+              </Fragment>
+            ) : source === "github" ? (
               <Fragment key="github">
                 <Field>
                   <FieldLabel htmlFor={`${id}-repo`}>Repository</FieldLabel>

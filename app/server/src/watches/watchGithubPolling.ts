@@ -1,8 +1,8 @@
 /**
- * GitHub pull request lifecycle Watches (`docs/watches.md`): the state rules,
- * the commit of one proven observation, the shared dispatch budget and the
- * poll arm. A check reads only through `watchGithub.ts`, which proves the
- * Watch's own route and account first.
+ * GitHub pull request lifecycle and CI Watches (`docs/watches.md`): the
+ * lifecycle state rules, the commit of one proven observation, the shared
+ * dispatch budget and the poll arm. A check reads only through
+ * `watchGithub.ts`, which proves the Watch's own route and account first.
  */
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -11,13 +11,18 @@ import {
   type GithubPullRequestWatchEvent,
 } from "@assistant/shared/watches";
 import {
+  isGithubCiWatch,
+  isGithubSourceWatch,
   isGithubWatch,
   watchExpired,
   watchStore,
+  type GithubCiWatchCursor,
+  type GithubCiWatchRecord,
   type GithubWatchCursor,
   type GithubWatchRecord,
 } from "../db/watchStore.ts";
 import { wakeSessionDelivery } from "../deliveryWake.ts";
+import type { GithubPullRequestLifecycle } from "../githubPullRequestLifecycle.ts";
 import { MIN_RATE_LIMIT_REMAINING } from "../tools/pullRequestCheckWatch.ts";
 import { stillCurrent, targetState } from "./watchCheckCommit.ts";
 import {
@@ -25,6 +30,13 @@ import {
   watchGithubBatch,
   type WatchGithubOptions,
 } from "./watchGithub.ts";
+import { githubCiMatches, githubCiMatchRef } from "./watchGithubCi.ts";
+
+/** Either kind of GitHub Watch: lifecycle or CI. */
+type GithubSourceRecord = GithubWatchRecord | GithubCiWatchRecord;
+type WatchGithubCheck = Awaited<
+  ReturnType<ReturnType<typeof watchGithubBatch>["connect"]>
+>;
 
 export const GITHUB_WATCH_INTERVAL_MS = 5 * 60_000;
 const GROUPS_PER_TICK = 6;
@@ -108,6 +120,82 @@ function saveGithubCheck(
     wakeSessionDelivery(row.sessionId);
 }
 
+/**
+ * Commit one proven CI observation as the new cursor, matched or not, with a
+ * match pending in the same revision. For a followed pull request the caller
+ * confirmed the same open pull request at the same head after the CI read
+ * before it passes a match here.
+ */
+function saveGithubCiCheck(
+  row: GithubCiWatchRecord,
+  observed: GithubCiWatchCursor,
+  now: number,
+): GithubCiWatchRecord | undefined {
+  if (watchExpired(row, now) || targetState(row.sessionId) === "missing")
+    return undefined;
+  const { source } = row.definition;
+  const matched = githubCiMatches(row.progress.cursor, observed, source.event);
+  const { checkError: _error, failures: _failures, ...progress } = row.progress;
+  const next: GithubCiWatchRecord = {
+    ...row,
+    nextCheckAtMs: now + GITHUB_WATCH_INTERVAL_MS,
+    progress: { ...progress, cursor: observed, lastCheckedAtMs: now },
+  };
+  if (matched) {
+    next.progress.lastMatch = {
+      id: randomUUID(),
+      matchedAtMs: now,
+      count: 1,
+      ci: githubCiMatchRef(source, observed, false),
+    };
+    next.progress.delivery = { state: "pending", atMs: now };
+  }
+  if (!watchStore.save(row, next)) return undefined;
+  if (matched && targetState(row.sessionId) === "open")
+    wakeSessionDelivery(row.sessionId);
+  // The row as written, still synchronous, so its revision is this save's.
+  const saved = watchStore.get(row.id);
+  return saved && isGithubCiWatch(saved) ? saved : undefined;
+}
+
+/**
+ * A followed pull request a check proved merged or closed ends the CI Watch
+ * without a CI event; its cursor stays the last CI observation.
+ */
+function endGithubCiByPullRequest(
+  row: GithubCiWatchRecord,
+  state: "closed" | "merged",
+  now: number,
+): void {
+  if (watchExpired(row, now) || targetState(row.sessionId) === "missing")
+    return;
+  const { checkError: _error, failures: _failures, ...progress } = row.progress;
+  watchStore.save(row, {
+    ...row,
+    state: "completed",
+    progress: {
+      ...progress,
+      lastCheckedAtMs: now,
+      endedBy: state === "merged" ? "pullRequestMerged" : "pullRequestClosed",
+    },
+  });
+}
+
+/**
+ * The followed pull request moved to another head after its CI read: no
+ * observation of the old head is kept for a possible match, and the Watch
+ * tries again at its next ordinary check, never sooner.
+ */
+function deferGithubCiCheck(row: GithubCiWatchRecord, now: number): void {
+  if (watchExpired(row, now)) return;
+  const { checkError: _error, failures: _failures, ...progress } = row.progress;
+  watchStore.save(row, {
+    ...row,
+    nextCheckAtMs: now + GITHUB_WATCH_INTERVAL_MS,
+    progress: { ...progress, lastCheckedAtMs: now },
+  });
+}
+
 /** No new GitHub Watch read may leave before `until`; nothing was sent. */
 export class GithubWatchHold extends Error {
   constructor(readonly until: number) {
@@ -145,28 +233,29 @@ export function noteGithubWatchThrottle(
  * it may move: the throttle is evidence about GitHub, not about the row.
  */
 function liveSuccessor(
-  row: GithubWatchRecord,
+  row: GithubSourceRecord,
   now: number,
-): GithubWatchRecord | undefined {
+): GithubSourceRecord | undefined {
   const latest = watchStore.get(row.id);
   if (
     !latest ||
-    !isGithubWatch(latest) ||
+    !isGithubSourceWatch(latest) ||
     watchEnded(latest) ||
     watchExpired(latest, now)
   )
     return undefined;
-  const pin = ({ definition }: GithubWatchRecord) => [
+  const pin = ({ definition }: GithubSourceRecord) => [
     definition.source,
     definition.authority,
     definition.pullRequestNodeId,
+    "repositoryId" in definition ? definition.repositoryId : undefined,
   ];
   return isDeepStrictEqual(pin(latest), pin(row)) ? latest : undefined;
 }
 
 /** A stale polled row's Watch keeps the throttle as its next check. */
 function holdLatestCheck(
-  row: GithubWatchRecord,
+  row: GithubSourceRecord,
   until: number,
   now: number,
 ): void {
@@ -180,7 +269,7 @@ function holdLatestCheck(
  * archived) keeps the throttle as the retry time of that same owed batch.
  */
 export function holdLatestDelivery(
-  row: GithubWatchRecord,
+  row: GithubSourceRecord,
   batchId: string,
   until: number,
   now: number,
@@ -229,7 +318,7 @@ export function resetGithubWatchCooldown(): void {
 
 /** Record a failed or held check without moving the cursor. */
 function failGithubCheck(
-  row: GithubWatchRecord,
+  row: GithubSourceRecord,
   error: unknown,
   now: number,
   throttledUntil: number | undefined,
@@ -274,29 +363,137 @@ function settledByMerge(row: GithubWatchRecord): boolean {
 }
 
 /**
+ * The group a due GitHub Watch is checked in: a pull request's lifecycle and
+ * its followed-head CI Watches share one route, account, repository (ignoring
+ * case), number and node ID; a pinned commit's CI Watches share the route,
+ * account, repository and commit instead, and never read a pull request.
+ */
+function githubGroupKey(row: GithubSourceRecord): string {
+  const { source, authority, pullRequestNodeId } = row.definition;
+  const lane = [
+    authority.route,
+    authority.accountId,
+    source.repo.toLowerCase(),
+  ];
+  return JSON.stringify(
+    source.kind === "githubCi" && source.sha !== undefined
+      ? ["commit", ...lane, source.sha]
+      : ["pull", ...lane, source.number, pullRequestNodeId],
+  );
+}
+
+/**
+ * Read and commit the CI of one group's still-current CI Watches, all at the
+ * same commit: a followed pull request's head as `pull` proved it, else the
+ * pinned commit. The check-runs and status pair is shared by the batch, so
+ * the same commit costs one pair per tick, whoever asks. A possible match on
+ * a followed pull request commits only after one more pull request read
+ * confirms the same open pull request at the same head; a nonmatching
+ * observation commits without it. An error is thrown to the group's handler,
+ * except a repository mismatch, which fails only that Watch.
+ */
+async function checkGithubCiRows(
+  github: WatchGithubCheck,
+  rows: readonly GithubCiWatchRecord[],
+  pull: GithubPullRequestLifecycle | undefined,
+  now: () => number,
+): Promise<void> {
+  const live = rows.filter((row) => stillCurrent(row, now()));
+  if (!live.length) return;
+  if (pull && pull.state !== "open") {
+    github.assertCurrent();
+    const at = now();
+    for (const row of live)
+      if (stillCurrent(row, at)) endGithubCiByPullRequest(row, pull.state, at);
+    return;
+  }
+  // An open pull request without a usable head can't be observed now.
+  if (pull && pull.headSha === undefined)
+    throw new WatchGithubError("evidence");
+  const observed = new Map<GithubCiWatchRecord, GithubCiWatchCursor>();
+  const refused: GithubCiWatchRecord[] = [];
+  for (const row of live) {
+    const sha = pull?.headSha ?? row.definition.source.sha!;
+    try {
+      // Each Watch checks its own repository pin against the shared answer.
+      const evidence = await github.commitChecks(
+        sha,
+        row.definition.repositoryId,
+      );
+      observed.set(row, { sha: evidence.sha, outcome: evidence.outcome });
+    } catch (error) {
+      if (!(error instanceof WatchGithubError) || error.kind !== "repository")
+        throw error;
+      refused.push(row);
+    }
+  }
+  // Synchronous from here to every save without a confirmation.
+  github.assertCurrent();
+  let at = now();
+  for (const row of refused)
+    if (stillCurrent(row, at))
+      failGithubCheck(row, new WatchGithubError("repository"), at, undefined);
+  const matching: GithubCiWatchRecord[] = [];
+  // Nonmatching observations commit now, so a failed confirmation keeps them.
+  const settled: GithubCiWatchRecord[] = [];
+  for (const [row, seen] of observed) {
+    if (!stillCurrent(row, at)) continue;
+    const { source } = row.definition;
+    if (pull && githubCiMatches(row.progress.cursor, seen, source.event))
+      matching.push(row);
+    else {
+      const saved = saveGithubCiCheck(row, seen, at);
+      if (saved) settled.push(saved);
+    }
+  }
+  if (!matching.length || !pull) return;
+  const { number } = matching[0]!.definition.source;
+  const confirmed = await github.pullRequest(
+    number!,
+    matching[0]!.definition.pullRequestNodeId,
+  );
+  // Synchronous from here to every confirmed save.
+  github.assertCurrent();
+  at = now();
+  // A proven close or merge ends the group's other CI Watches too, as each
+  // was saved above: one changed since (edited, paused, removed) or expired
+  // keeps its newer row and sees the pull request at its next check.
+  if (confirmed.state !== "open")
+    for (const row of settled)
+      if (stillCurrent(row, at))
+        endGithubCiByPullRequest(row, confirmed.state, at);
+  for (const row of matching) {
+    if (!stillCurrent(row, at)) continue;
+    if (confirmed.state !== "open")
+      endGithubCiByPullRequest(row, confirmed.state, at);
+    else if (confirmed.headSha === undefined)
+      failGithubCheck(row, new WatchGithubError("evidence"), at, undefined);
+    else if (confirmed.headSha !== pull.headSha) deferGithubCiCheck(row, at);
+    else saveGithubCiCheck(row, observed.get(row)!, at);
+  }
+}
+
+/**
  * The GitHub arm of one poll tick: up to six groups of due Watches, two at a
- * time. A group is every due Watch on the same route, account, repository
- * (ignoring case), number and pull request node ID, across sessions and
- * events: one identity proof per route and one pull request read per group.
+ * time ({@link githubGroupKey}), across sessions and events: one identity
+ * proof per route, one pull request read per pull request group and one CI
+ * pair per commit.
  */
 export async function checkGithubWatches(
-  due: readonly GithubWatchRecord[],
+  due: readonly GithubSourceRecord[],
   signal: AbortSignal,
   now: () => number,
 ): Promise<void> {
   const tickAt = now();
   if (signal.aborted || githubWatchCoolingDown(tickAt)) return;
-  const groups = new Map<string, GithubWatchRecord[]>();
+  const groups = new Map<string, GithubSourceRecord[]>();
   for (const row of due) {
-    if (watchExpired(row, tickAt) || settledByMerge(row)) continue;
-    const { source, authority, pullRequestNodeId } = row.definition;
-    const key = JSON.stringify([
-      authority.route,
-      authority.accountId,
-      source.repo.toLowerCase(),
-      source.number,
-      pullRequestNodeId,
-    ]);
+    if (
+      watchExpired(row, tickAt) ||
+      (isGithubWatch(row) && settledByMerge(row))
+    )
+      continue;
+    const key = githubGroupKey(row);
     const group = groups.get(key);
     if (group) group.push(row);
     else if (groups.size < GROUPS_PER_TICK) groups.set(key, [row]);
@@ -319,18 +516,25 @@ export async function checkGithubWatches(
         if (!wanted()) continue;
         const { source, authority, pullRequestNodeId } = head.definition;
         const [owner, repo] = source.repo.split("/") as [string, string];
+        const lifecycle = rows.filter(isGithubWatch);
+        const ci = rows.filter(isGithubCiWatch);
         try {
           const github = await batch.connect({ owner, repo }, authority);
           if (!wanted()) continue;
+          if (source.number === undefined) {
+            await checkGithubCiRows(github, ci, undefined, now);
+            continue;
+          }
           const pull = await github.pullRequest(
             source.number,
             pullRequestNodeId,
           );
-          // Synchronous from here to every save of the group.
+          // Synchronous from here to every lifecycle save of the group.
           github.assertCurrent();
           const at = now();
-          for (const row of rows)
+          for (const row of lifecycle)
             if (stillCurrent(row, at)) saveGithubCheck(row, pull.state, at);
+          await checkGithubCiRows(github, ci, pull, now);
         } catch (error) {
           if (signal.aborted) return;
           const at = now();

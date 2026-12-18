@@ -253,3 +253,69 @@ it("shows a GitHub create's pull request, event, start and polling limits, and n
   );
   expect(host.textContent).not.toContain("right away");
 });
+
+it("shows a CI create's full commit or followed pull request, outcome and limits, and never an account", () => {
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  const pinned: WatchChangeApprovalBody["settings"] = {
+    ...settings,
+    pendingMatch: false,
+    source: {
+      kind: "githubCi",
+      repo: "acme/web",
+      sha,
+      event: "failed",
+      start: { kind: "includeCurrent" },
+    },
+  };
+  const { before: _before, watchId: _id, ...rest } = body;
+  render(
+    { ...rest, operation: "create", settings: pinned },
+    { title: "Create a Watch" },
+  );
+  let text = host.textContent ?? "";
+  expect(text).toContain("Commit");
+  expect(text).toContain(`acme/web@${sha}`);
+  expect(text).toContain("Outcome");
+  expect(text).toContain("First failure");
+  expect(text).toContain("Including the outcome when approved");
+  expect(text).toContain("approving prompts the session right away");
+  expect(text).toContain("stays on this commit");
+  expect(text).toContain("It grants no authority to merge.");
+  expect(text).not.toContain("account");
+  expect(
+    host.querySelector<HTMLAnchorElement>('a[href^="https://github.com/"]')
+      ?.href,
+  ).toBe(`https://github.com/acme/web/commit/${sha}`);
+
+  act(() => root.unmount());
+  host.remove();
+  render({
+    ...rest,
+    operation: "resume",
+    watchId: "watch-1",
+    settings: {
+      ...pinned,
+      state: "paused",
+      source: {
+        kind: "githubCi",
+        repo: "acme/web",
+        number: 7,
+        event: "succeeded",
+        start: { kind: "now" },
+      },
+    },
+  });
+  text = host.textContent ?? "";
+  expect(text).toContain("acme/web#7, its head at each check");
+  expect(text).toContain("All checks passed");
+  expect(text).toContain("From the original creation");
+  expect(text).toContain(
+    "compares the next check with the CI outcome the Watch last saw",
+  );
+  expect(text).not.toContain("right away");
+  expect(text).not.toContain(sha);
+  expect(
+    host.querySelector<HTMLAnchorElement>('a[href^="https://github.com/"]')
+      ?.href,
+  ).toBe("https://github.com/acme/web/pull/7");
+});

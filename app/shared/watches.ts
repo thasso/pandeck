@@ -17,7 +17,10 @@ export interface SlackThreadWatchSource {
 
 /** Every source a Watch can have, as its detail and approval show it. */
 export type WatchSource =
-  JiraWatchSource | SlackThreadWatchSource | GithubPullRequestWatchSource;
+  | JiraWatchSource
+  | SlackThreadWatchSource
+  | GithubPullRequestWatchSource
+  | GithubCiWatchSource;
 
 /** A GitHub pull request's lifecycle change a Watch can wait for. */
 export type GithubPullRequestWatchEvent = "merged" | "closed" | "reopened";
@@ -87,6 +90,92 @@ export interface GithubPullRequestEventRef {
   repo: string;
   number: number;
   event: GithubPullRequestWatchEvent;
+  current: boolean;
+}
+
+/**
+ * The CI outcome a GitHub CI Watch can wait for: `failed` is the first
+ * visible failure, even while other checks still run; `completed` is every
+ * visible check finished, passed or failed; `succeeded` is every visible
+ * check finished and none failed.
+ */
+export type GithubCiWatchEvent = "completed" | "failed" | "succeeded";
+
+export const GITHUB_CI_WATCH_EVENTS: readonly GithubCiWatchEvent[] = [
+  "failed",
+  "completed",
+  "succeeded",
+];
+
+/**
+ * What one check saw at one commit (`docs/watches.md`): `none` no check
+ * at all, `pending` still running with nothing failed, `failing` failed
+ * while something still runs, `failure` all finished with a failure,
+ * `success` all finished with none.
+ */
+export type GithubCiOutcome =
+  "none" | "pending" | "failing" | "failure" | "success";
+
+/** Whether `outcome` is one the Watch's `event` matches. */
+export function githubCiEventHolds(
+  event: GithubCiWatchEvent,
+  outcome: GithubCiOutcome,
+): boolean {
+  if (event === "failed") return outcome === "failing" || outcome === "failure";
+  if (event === "succeeded") return outcome === "success";
+  return outcome === "failure" || outcome === "success";
+}
+
+/**
+ * Which commit a CI Watch reads: an open pull request's current head,
+ * re-read at every check (`number`), or exactly one commit (`sha`), never
+ * both and never neither.
+ */
+export type GithubCiWatchTarget =
+  { number: number; sha?: never } | { sha: string; number?: never };
+
+/**
+ * A GitHub.com commit's CI outcome, on an open pull request's moving head
+ * or one full commit. `sha` is 40 lowercase hex.
+ */
+export type GithubCiWatchSource = {
+  kind: "githubCi";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  event: GithubCiWatchEvent;
+  start: { kind: "now" } | { kind: "includeCurrent" };
+} & GithubCiWatchTarget;
+
+const COMMIT_SHA = /^[0-9a-f]{40}$/;
+
+/** A full commit SHA, lowercased, or undefined for anything else. */
+export function githubWatchSha(value: unknown): string | undefined {
+  if (typeof value !== "string" || !/^[0-9a-fA-F]{40}$/.test(value)) return;
+  return value.toLowerCase();
+}
+
+/** The commit's page on GitHub.com, only for a valid locator and full SHA. */
+export function githubCommitHref(
+  repo: unknown,
+  sha: unknown,
+): string | undefined {
+  const locator = githubWatchRepo(repo);
+  if (!locator || typeof sha !== "string" || !COMMIT_SHA.test(sha)) return;
+  return `https://github.com/${locator.owner}/${locator.repo}/commit/${sha}`;
+}
+
+/**
+ * The one CI outcome a GitHub CI Watch observed: the exact commit and what
+ * it showed then, never its current state. `number` is the followed pull
+ * request; `current` means it already held when the Watch was created.
+ */
+export interface GithubCiEventRef {
+  kind: "githubCi";
+  repo: string;
+  number?: number;
+  sha: string;
+  event: GithubCiWatchEvent;
+  outcome: "failing" | "failure" | "success";
   current: boolean;
 }
 
@@ -202,12 +291,29 @@ export function jiraIssueHref(
 
 /** The Jira branch retains the format of persisted batches and app-log origins. */
 export type WatchEventRefs =
-  | { comments: JiraCommentRef[]; replies?: never; pullRequest?: never }
-  | { replies: SlackReplyRef[]; comments?: never; pullRequest?: never }
+  | {
+      comments: JiraCommentRef[];
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
+    }
+  | {
+      replies: SlackReplyRef[];
+      comments?: never;
+      pullRequest?: never;
+      ci?: never;
+    }
   | {
       pullRequest: GithubPullRequestEventRef;
       comments?: never;
       replies?: never;
+      ci?: never;
+    }
+  | {
+      ci: GithubCiEventRef;
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
     };
 
 export type WatchMatchBatch = WatchEventRefs & {
@@ -242,7 +348,8 @@ export interface WatchSummary {
   source:
     | Pick<JiraWatchSource, "kind" | "site" | "issueKey" | "issueId">
     | Pick<SlackThreadWatchSource, "kind" | "channelId" | "threadTs">
-    | Pick<GithubPullRequestWatchSource, "kind" | "repo" | "number">;
+    | Pick<GithubPullRequestWatchSource, "kind" | "repo" | "number">
+    | ({ kind: "githubCi"; repo: string } & GithubCiWatchTarget);
   frequency: "once" | "continuous";
   state: "active" | "paused" | "completed" | "expired";
   expiresAtMs?: number;
@@ -253,8 +360,10 @@ export interface WatchSummary {
   /**
    * A GitHub Watch whose pull request merged without being its event: it
    * completed without prompting, since nothing can change after a merge.
+   * A CI Watch following a pull request also ends, without a CI event, at
+   * the check that saw it merged or closed.
    */
-  endedBy?: "pullRequestMerged";
+  endedBy?: "pullRequestMerged" | "pullRequestClosed";
 }
 
 /** One match batch and the outcome it reached, newest first in a detail. */
@@ -346,8 +455,25 @@ export interface GithubPullRequestWatchCreate extends WatchCreateSettings {
   start: GithubPullRequestWatchSource["start"]["kind"];
 }
 
+/**
+ * A GitHub.com CI outcome Watch on the GitHub integration's own route for
+ * the repository: `number` follows an open pull request's head, `sha` pins
+ * one full commit. The server proves the account, repository and target.
+ */
+export type GithubCiWatchCreate = WatchCreateSettings & {
+  source: "githubCi";
+  /** Exactly `owner/repo`: no link, host or path. */
+  repo: string;
+  event: GithubCiWatchEvent;
+  /** `includeCurrent` lets an outcome already showing match now. */
+  start: GithubCiWatchSource["start"]["kind"];
+} & GithubCiWatchTarget;
+
 export type WatchCreate =
-  JiraWatchCreate | SlackWatchCreate | GithubPullRequestWatchCreate;
+  | JiraWatchCreate
+  | SlackWatchCreate
+  | GithubPullRequestWatchCreate
+  | GithubCiWatchCreate;
 
 export type WatchCommand =
   | WatchCreate
