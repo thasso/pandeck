@@ -18,6 +18,7 @@ import {
   githubWatchStartAllowed,
   isGithubWatchNumber,
   jiraSiteOf,
+  mergedBuildWatchTarget,
   SLACK_CHANNEL_ID,
   SLACK_TS,
   SLACK_USER_ID,
@@ -319,12 +320,48 @@ export function watchAuthorFields(
 }
 
 /**
+ * **Watch the resulting build** on a confirmed managed GitHub merge card:
+ * the pull request the form shows. The server reads the card again and asks
+ * GitHub which commit landed; nothing here names a commit.
+ */
+export interface WatchMergedBuildSeed {
+  kind: "githubMergedBuild";
+  sessionId: string;
+  approvalId: string;
+  repo: string;
+  number: number;
+}
+
+/** The seed a merge card offers, by the same rule the server applies. */
+export function watchMergedBuildSeed(
+  card: ApprovalCard,
+): WatchMergedBuildSeed | undefined {
+  const target = mergedBuildWatchTarget(card);
+  if (!target) return undefined;
+  return {
+    kind: "githubMergedBuild",
+    sessionId: target.sessionId,
+    approvalId: target.approvalId,
+    repo: target.repo,
+    number: target.number,
+  };
+}
+
+/** The merged-build form's default expiry: a day after it opens. */
+export const MERGED_BUILD_EXPIRY_MS = 24 * 60 * 60_000;
+
+/** What a Watch shortcut on a card opens its create form with. */
+export type WatchShortcutSeed = WatchReplySeed | WatchMergedBuildSeed;
+
+/**
  * A chat that can create Watches for its session: the only place a Jira
- * card's **Watch for replies** appears, and only on that session's cards.
+ * card's **Watch for replies** and a merge card's **Watch the resulting
+ * build** appear, and only on that session's cards.
  */
 export interface WatchRepliesOffer {
   sessionId: string;
   open: (seed: WatchReplySeed) => void;
+  openMergedBuild: (seed: WatchMergedBuildSeed) => void;
 }
 
 /** The Slack fields of the create form, as typed. */

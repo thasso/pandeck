@@ -384,6 +384,46 @@ another site or account can't adopt the post. A refusal shows on the form. It
 never falls back to starting now, another issue or site, or another session.
 Whether the session already watches that comment isn't checked.
 
+## Watch the resulting build
+
+A managed merge approval card ([Approvals](approvals.md)) offers **Watch the
+resulting build** once its GitHub merge into the default branch is confirmed:
+the card was approved, ran, and the merge result says merged, whether a person
+or a session grant approved it and whatever follow-up warnings it shows. The
+card needs a 40-character head and a base branch equal to the default branch. A
+pending, failed, rejected or superseded card, an unconfirmed merge and a Forgejo
+merge show no button. As for **Watch for replies**, only the chat of the card's
+own session with its composer offers it.
+
+The button opens a form with the pull request fixed. The user sets the name
+("Build after #N"), prompt, run setting and expiry, 24 hours ahead by default
+and clearable. The source, outcome and start can't be chosen: the Watch waits
+for **First failure** of the landed commit and includes the current outcome.
+Nothing exists, and GitHub is not asked, until **Start Watch**; only the open
+session can create it, as for manual creation. A passing build doesn't end it:
+it keeps checking for a failure until it expires.
+
+The create names the card, its repository and number, never a commit. The server
+reads that card again and applies the button's rule, then, on the repository's
+route, sends `GET /user`, one pull request read
+([Lifecycle reads](pull-requests.md#lifecycle-reads)) and one CI evidence pair
+for the commit it names. The pull request must be merged, name the commit the
+merge landed, and still have the card's head and base branch; the CI evidence
+must come from the base repository. The result is an ordinary CI Watch pinned to
+**This commit** with the same binding as a manual one; it never reads the pull
+request again. A failure already showing matches at creation, marked "when
+created". A merge GitHub doesn't yet show as merged, or without a landed commit,
+is refused with "Try again in a minute"; a head, base or repository that
+disagrees is refused and creates nothing. Viewer, session and card are checked
+before each request, after each answer and at the insert, and a refusal shows on
+the form. There is no automatic retry; **Start Watch** again sends the same
+reads. Whether the session already watches that commit isn't checked.
+
+Polling, restart, delivery and its gaps are those of a pinned CI Watch
+([GitHub CI outcome](#github-ci-outcome)): a failure that comes and goes between
+checks, or before creation, isn't seen. The Watch never merges, reruns or
+changes anything, and the agent's `watch_manage` can't create one.
+
 ## Choosing an author
 
 The author field searches Jira people by name through the enabled Jira

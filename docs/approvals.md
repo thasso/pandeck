@@ -42,6 +42,10 @@ existing Watches are bound by ID and definition/state fences. The executor
 rechecks a standing grant after asynchronous Jira reads and before writing.
 `watch:delete` may be granted on a card, not from the inspector's picker.
 
+A `managedPullRequestMerge` card that confirmed a GitHub merge into the default
+branch offers [Watch the resulting build](watches.md#watch-the-resulting-build)
+in its own session's chat.
+
 The `commit` kind remains readable for stored cards; nothing creates it today.
 
 A `settingsInput` card asks the user for a secret or an account connection the

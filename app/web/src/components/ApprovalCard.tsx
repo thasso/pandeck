@@ -93,7 +93,10 @@ import {
 import { Markdown } from "./Markdown.tsx";
 import { useMentionedPaObjectReferences } from "./PaObjectLinks.tsx";
 import { usePerfRenderCount } from "../lib/perfStats.ts";
-import type { WatchRepliesOffer } from "../lib/watches.ts";
+import {
+  watchMergedBuildSeed,
+  type WatchRepliesOffer,
+} from "../lib/watches.ts";
 import {
   ClippedMarkdown,
   DialogSection,
@@ -1583,7 +1586,10 @@ export function ApprovalCard({
   projectNames?: Readonly<Record<string, string>> | undefined;
   /** Open a Schedule a row wrote. */
   onOpenSchedule?: ((id: string) => void) | undefined;
-  /** The chat that can start a Watch for replies after a posted comment. */
+  /**
+   * The chat that can start a Watch from this card: for replies after a
+   * posted comment, or for the build a confirmed merge landed.
+   */
   watchReplies?: WatchRepliesOffer | undefined;
 }) {
   usePerfRenderCount("ApprovalCard");
@@ -1649,6 +1655,12 @@ export function ApprovalCard({
     approval.body.kind === "approvalGrantsRequest" &&
     selectionIsEmpty(grantsSelection ?? requestedSelection(approval.body));
   const awaitingUser = approval.status === "pending" && !approval.autoApproved;
+  // **Watch the resulting build**: only in the chat of the merge card's own
+  // session, only for a merge the executor confirmed (`docs/watches.md`).
+  const mergedBuild =
+    watchReplies?.sessionId === approval.sessionId
+      ? watchMergedBuildSeed(approval)
+      : undefined;
   const header = approvalHeader(approval);
   const showDecision = awaitingUser && approval.body.kind !== "settingsInput";
   // A card with no grantable operation (a commit review override) is decided
@@ -1852,6 +1864,19 @@ export function ApprovalCard({
         ) : (
           <p className="text-success wrap-anywhere">{approval.resultSummary}</p>
         ))}
+      {mergedBuild && watchReplies ? (
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          className="self-start"
+          aria-label={`Watch the resulting build of ${mergedBuild.repo}#${mergedBuild.number}`}
+          onClick={() => watchReplies.openMergedBuild(mergedBuild)}
+        >
+          <Eye />
+          Watch the resulting build
+        </Button>
+      ) : null}
       {approval.status === "failed" && (
         <ErrorNote message={approval.error ?? "The action failed."} />
       )}

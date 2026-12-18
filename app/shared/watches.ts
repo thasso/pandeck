@@ -538,11 +538,112 @@ export type WatchCreate =
   | GithubPullRequestWatchCreate
   | GithubCiWatchCreate;
 
+/**
+ * **Watch the resulting build** after a confirmed managed GitHub merge
+ * (`docs/watches.md`): a first-failure CI Watch on the commit the merge
+ * landed, including a failure already showing. Only the user's own
+ * connection sends it, never an agent or an approval. The server reads the
+ * session's merge card itself and asks GitHub which commit landed; `repo`
+ * and `number` are what the form showed, checked against the card and never
+ * used as the target.
+ */
+export interface GithubMergedBuildWatchCreate extends WatchCreateSettings {
+  source: "githubMergedBuild";
+  approvalId: string;
+  repo: string;
+  number: number;
+}
+
 export type WatchCommand =
   | WatchCreate
+  | GithubMergedBuildWatchCreate
   | { kind: "update"; id: string; version: number; edit: WatchEdit }
   | { kind: "setPaused"; id: string; paused: boolean }
   | { kind: "delete"; id: string };
+
+/** The approval card fields a merged-build Watch reads, untrusted. */
+interface MergedBuildCard {
+  id?: unknown;
+  sessionId?: unknown;
+  kind?: unknown;
+  status?: unknown;
+  decision?: unknown;
+  body?: unknown;
+}
+
+/**
+ * The pull request a confirmed managed GitHub merge card names, as recorded
+ * when the merge was approved: the reviewed head (lowercase) and the default
+ * branch it merged into.
+ */
+export interface MergedBuildWatchTarget {
+  approvalId: string;
+  sessionId: string;
+  repo: string;
+  number: number;
+  headSha: string;
+  baseBranch: string;
+}
+
+/**
+ * The merge a card offers **Watch the resulting build** for, or undefined:
+ * only an approved, executed managed GitHub default-branch merge whose
+ * executor confirmed the merge landed (`resultMerged`), with a valid
+ * repository, number, full head SHA and a usable base equal to the default
+ * branch. A pending merge, a failed or rejected card, another provider and a
+ * damaged card offer nothing. The web button and the server's create read
+ * the same rule; neither trusts the card's text, link or result summary.
+ */
+export function mergedBuildWatchTarget(
+  card: MergedBuildCard | null | undefined,
+): MergedBuildWatchTarget | undefined {
+  if (!card || typeof card !== "object") return;
+  const { id, sessionId, kind, status, decision, body } = card;
+  if (
+    typeof id !== "string" ||
+    !id.trim() ||
+    id.length > 200 ||
+    typeof sessionId !== "string" ||
+    !sessionId ||
+    sessionId.length > 200 ||
+    kind !== "managedPullRequestMerge" ||
+    status !== "executed" ||
+    decision !== "approved" ||
+    !body ||
+    typeof body !== "object" ||
+    Array.isArray(body)
+  )
+    return;
+  const merge = body as Record<string, unknown>;
+  const { repo, number, baseBranch } = merge;
+  const headSha = githubWatchSha(merge.headSha);
+  if (
+    merge.kind !== "managedPullRequestMerge" ||
+    merge.provider !== "github" ||
+    merge.resultMerged !== true ||
+    typeof repo !== "string" ||
+    !githubWatchRepo(repo) ||
+    !isGithubWatchNumber(number) ||
+    !headSha ||
+    // An all-zero head is a placeholder GitHub never answers with.
+    /^0{40}$/.test(headSha) ||
+    !usableBranchName(baseBranch) ||
+    merge.defaultBranch !== baseBranch
+  )
+    return;
+  return { approvalId: id, sessionId, repo, number, headSha, baseBranch };
+}
+
+/** A branch name as GitHub's `base.ref` writes it: bounded, no edge space or control. */
+function usableBranchName(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 255 &&
+    value.trim() === value &&
+    ![...value].some((char) => char < " " || char === "\u007f")
+  );
+}
 
 /** Whether a Watch can still check or deliver; ended ones can only be removed. */
 export function watchEnded(watch: Pick<WatchSummary, "state">): boolean {

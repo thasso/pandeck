@@ -17,6 +17,8 @@ import {
   GITHUB_WATCH_EVENT_LABEL,
   githubCiWatchFields,
   githubWatchFields,
+  localDateTimeValue,
+  MERGED_BUILD_EXPIRY_MS,
   slackWatchFields,
   WATCH_FREQUENCY_LABEL,
   watchAuthorFields,
@@ -24,7 +26,9 @@ import {
   type GithubWatchDraft,
   type SlackWatchDraft,
   type WatchAuthorChoice,
+  type WatchMergedBuildSeed,
   type WatchReplySeed,
+  type WatchShortcutSeed,
 } from "../../lib/watches.ts";
 import {
   DialogAction,
@@ -835,10 +839,166 @@ export function WatchCreateDialog({
   );
 }
 
+/** The prompt a merged-build Watch starts with; the user may change it. */
+const MERGED_BUILD_PROMPT =
+  "Investigate the failed build and report back here.";
+
+/**
+ * @component MergedBuildWatchDialog
+ * @purpose The create form a confirmed GitHub merge card's **Watch the
+ *   resulting build** opens: a first-failure CI Watch on the commit the
+ *   merge landed (`docs/watches.md`).
+ * @intent The pull request is fixed and no commit is shown: **Start Watch**
+ *   asks GitHub which commit landed. Name, prompt, run and expiry are the
+ *   user's; the expiry starts a day out so a green build doesn't poll
+ *   forever. Nothing is created until **Start Watch**.
+ */
+function MergedBuildWatchDialog({
+  seed,
+  busy,
+  disabled,
+  error,
+  onCreate,
+  onClose,
+}: {
+  seed: WatchMergedBuildSeed;
+  busy: boolean;
+  disabled: boolean;
+  error: string | undefined;
+  onCreate: (command: WatchCreateFields) => void;
+  onClose: () => void;
+}) {
+  const id = useId();
+  const [openedAt] = useState(() => Date.now());
+  const close = () => {
+    if (!busy) onClose();
+  };
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (disabled || busy) return;
+    const fields = new FormData(event.currentTarget);
+    const field = (name: string) => String(fields.get(name) ?? "").trim();
+    const expires = field("expiry");
+    onCreate({
+      kind: "create",
+      source: "githubMergedBuild",
+      approvalId: seed.approvalId,
+      repo: seed.repo,
+      number: seed.number,
+      name: field("name"),
+      prompt: field("prompt"),
+      frequency: field("frequency") === "continuous" ? "continuous" : "once",
+      ...(expires ? { expiresAtMs: new Date(expires).getTime() } : {}),
+    });
+  };
+  return (
+    <DialogOverlay onClose={close}>
+      <DialogHeader title="Watch the resulting build" onClose={close} />
+      <form
+        className="grid max-h-80 gap-3 overflow-y-auto p-1 sm:max-h-96"
+        onSubmit={submit}
+      >
+        {/* Locked while the create is pending, as the other create forms. */}
+        <FieldSet disabled={busy} className="min-w-0">
+          <FieldGroup className="gap-3">
+            <div className="flex flex-col gap-1 rounded-md border border-border px-3 py-2 text-sm">
+              <p>
+                <span className="text-muted-foreground">Pull request </span>
+                <span className="font-mono text-foreground">
+                  {seed.repo}#{seed.number}
+                </span>
+              </p>
+              <p>
+                <span className="text-muted-foreground">Watches </span>
+                the commit this merge landed, for its first failed check
+              </p>
+              <p className="text-xs text-muted-foreground">
+                Start Watch asks GitHub which commit that is. A failure already
+                showing counts.
+              </p>
+            </div>
+            <Field>
+              <FieldLabel htmlFor={`${id}-name`}>Name</FieldLabel>
+              <Input
+                id={`${id}-name`}
+                name="name"
+                required
+                maxLength={120}
+                defaultValue={`Build after #${seed.number}`}
+              />
+            </Field>
+            <Field className="min-w-0">
+              <FieldLabel htmlFor={`${id}-frequency`}>Run</FieldLabel>
+              <NativeSelect
+                id={`${id}-frequency`}
+                name="frequency"
+                defaultValue="once"
+              >
+                <NativeSelectOption value="once">
+                  {WATCH_FREQUENCY_LABEL.once}
+                </NativeSelectOption>
+                <NativeSelectOption value="continuous">
+                  {WATCH_FREQUENCY_LABEL.continuous}
+                </NativeSelectOption>
+              </NativeSelect>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor={`${id}-expiry`}>
+                Expiry (optional)
+              </FieldLabel>
+              <Input
+                id={`${id}-expiry`}
+                name="expiry"
+                type="datetime-local"
+                defaultValue={localDateTimeValue(
+                  openedAt + MERGED_BUILD_EXPIRY_MS,
+                )}
+                aria-describedby={`${id}-expiry-help`}
+              />
+              <FieldDescription id={`${id}-expiry-help`}>
+                A passing build doesn’t end this Watch: it keeps checking for a
+                failure until it expires. A match not yet delivered by then is
+                dropped.
+              </FieldDescription>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor={`${id}-prompt`}>
+                Prompt for this session
+              </FieldLabel>
+              <Textarea
+                id={`${id}-prompt`}
+                name="prompt"
+                required
+                maxLength={8000}
+                defaultValue={MERGED_BUILD_PROMPT}
+              />
+            </Field>
+          </FieldGroup>
+        </FieldSet>
+        {error ? <ErrorNote message={error} /> : null}
+        <DialogFooter className="mx-0 mb-0">
+          <Button
+            type="button"
+            variant="outline"
+            disabled={busy}
+            onClick={close}
+          >
+            Cancel
+          </Button>
+          <DialogAction submit busy={busy} disabled={disabled}>
+            Start Watch
+          </DialogAction>
+        </DialogFooter>
+      </form>
+    </DialogOverlay>
+  );
+}
+
 /**
  * @component WatchReplyDialog
- * @purpose The create form a Jira card's **Watch for replies** opens, sent
- *   on the chat's own connection for the session the card belongs to.
+ * @purpose The create form a card's Watch shortcut opens (a Jira card's
+ *   **Watch for replies**, a merge card's **Watch the resulting build**),
+ *   sent on the chat's own connection for the session the card belongs to.
  * @intent Claims its create's refusal while open, like the inspector's form;
  *   it closes once that create is acknowledged.
  */
@@ -850,7 +1010,7 @@ export function WatchReplyDialog({
   onClose,
   searchPeople,
 }: {
-  seed: WatchReplySeed;
+  seed: WatchShortcutSeed;
   connected: boolean;
   mutations: UIState["watchMutations"];
   actions: WatchControlActions;
@@ -870,21 +1030,25 @@ export function WatchReplyDialog({
   useEffect(() => {
     if (saved) onClose();
   }, [saved, onClose]);
-  return (
+  const form = {
+    busy: controls.busy(createKey),
+    disabled: !connected,
+    error:
+      requestId && mutations[createKey]?.requestId === requestId
+        ? controls.errorFor(createKey)
+        : undefined,
+    onClose,
+    onCreate: (fields: WatchCreateFields) => {
+      const sent = controls.send({ ...fields, sessionId: seed.sessionId });
+      if (sent) setRequestId(sent);
+    },
+  };
+  return "kind" in seed ? (
+    <MergedBuildWatchDialog seed={seed} {...form} />
+  ) : (
     <WatchCreateDialog
-      busy={controls.busy(createKey)}
-      disabled={!connected}
-      error={
-        requestId && mutations[createKey]?.requestId === requestId
-          ? controls.errorFor(createKey)
-          : undefined
-      }
       origin={seed}
-      onClose={onClose}
-      onCreate={(fields) => {
-        const sent = controls.send({ ...fields, sessionId: seed.sessionId });
-        if (sent) setRequestId(sent);
-      }}
+      {...form}
       {...(searchPeople ? { searchPeople } : {})}
     />
   );

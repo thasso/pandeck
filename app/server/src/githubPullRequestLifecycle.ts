@@ -32,6 +32,23 @@ export interface GithubPullRequestLifecycle {
    * refused and never inferred from any other field.
    */
   mergeability?: { mergeable: boolean | null; baseKey: string };
+  /**
+   * What a `merged` answer says landed, only when every part is present and
+   * well formed: `commitSha` is GitHub's `merge_commit_sha` (the merge
+   * commit, the squashed commit, or the commit the base moved to after a
+   * rebase), `headSha` the merged head, both lowercased 40 hex and never all
+   * zeros; `baseRepositoryId` the base repository's numeric ID; `baseKey` the
+   * base branch name's private equality key (as for {@link mergeability}).
+   * Absent otherwise, never refused, so lifecycle-only callers keep working.
+   * `headSha` is for comparison only; neither the branch tip nor `base.sha`
+   * plays any part.
+   */
+  mergedResult?: {
+    commitSha: string;
+    headSha: string;
+    baseRepositoryId: number;
+    baseKey: string;
+  };
 }
 
 /**
@@ -88,7 +105,7 @@ function timestampMs(text: string): number {
  * A base branch name as an equality key: a bounded, nonempty name without
  * control characters or surrounding whitespace, never kept or shown itself.
  */
-function baseKeyOf(ref: unknown): string | undefined {
+export function baseKeyOf(ref: unknown): string | undefined {
   if (
     typeof ref !== "string" ||
     ref.length === 0 ||
@@ -113,9 +130,11 @@ function record(value: unknown): Record<string, unknown> | null {
  * `open,false,null`, `closed,false,null` or `closed,true,<timestamp>`. Throws
  * {@link GithubLifecycleRefusal} `evidence` otherwise. An open pull request
  * also carries `head.sha` when that is a full SHA, and with it the strict
- * `mergeable` (`true`, `false` or `null`) when `base.ref` is usable; missing
- * or malformed optional evidence is left out, never refused, so
- * lifecycle-only callers keep working.
+ * `mergeable` (`true`, `false` or `null`) when `base.ref` is usable; a merged
+ * one carries its landed commit (`mergedResult`) when `merge_commit_sha`,
+ * `head.sha`, `base.repo.id` and `base.ref` are all usable. Missing or
+ * malformed optional evidence is left out, never refused, so lifecycle-only
+ * callers keep working.
  */
 export function parseGithubPullRequestLifecycle(
   data: unknown,
@@ -163,8 +182,44 @@ export function parseGithubPullRequestLifecycle(
   }
   if (merged && state === "closed" && typeof mergedAt === "string") {
     const at = timestampMs(mergedAt);
-    if (Number.isFinite(at))
-      return { number, nodeId, state: "merged", mergedAt: at };
+    if (Number.isFinite(at)) {
+      const result = mergedResultOf(pull);
+      return {
+        number,
+        nodeId,
+        state: "merged",
+        mergedAt: at,
+        ...(result ? { mergedResult: result } : {}),
+      };
+    }
   }
   throw refuse();
+}
+
+/** A full, nonzero commit SHA, lowercased, else undefined. */
+function resultSha(value: unknown): string | undefined {
+  if (typeof value !== "string" || !COMMIT_SHA.test(value)) return undefined;
+  const sha = value.toLowerCase();
+  return /^0+$/.test(sha) ? undefined : sha;
+}
+
+/** A merged answer's landed commit with what identifies it, all or nothing. */
+function mergedResultOf(
+  pull: Record<string, unknown>,
+): GithubPullRequestLifecycle["mergedResult"] {
+  const commitSha = resultSha(pull.merge_commit_sha);
+  const headSha = resultSha(record(pull.head)?.sha);
+  const base = record(pull.base);
+  const baseRepositoryId = record(base?.repo)?.id;
+  const baseKey = baseKeyOf(base?.ref);
+  if (
+    commitSha === undefined ||
+    headSha === undefined ||
+    typeof baseRepositoryId !== "number" ||
+    !Number.isSafeInteger(baseRepositoryId) ||
+    baseRepositoryId <= 0 ||
+    baseKey === undefined
+  )
+    return undefined;
+  return { commitSha, headSha, baseRepositoryId, baseKey };
 }

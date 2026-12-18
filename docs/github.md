@@ -231,7 +231,9 @@ the two existing routes the edge already allows, `commits/{oid}/check-runs` and
 `commits/{oid}/status` with a lowercase commit and `per_page=100`; it adds no
 route. A GitHub CI Watch ([GitHub CI outcome](watches.md#github-ci-outcome))
 sends only these: `GET /user`, the pull request read when it follows one, and
-that check-runs and status pair.
+that check-runs and status pair. **Watch the resulting build**
+([Watches](watches.md#watch-the-resulting-build)) reads the merged pull request
+once while creating its Watch, never while polling the pinned commit.
 
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against

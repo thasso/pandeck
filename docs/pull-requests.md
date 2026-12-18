@@ -448,7 +448,13 @@ and `mergeable` is present as exactly `true`, `false` or `null`: the verdict,
 plus a SHA-256 key of the base branch name (case-sensitive) so a retarget is
 recognized without storing the name. `base.sha` plays no part. Missing or
 malformed evidence is left out, again without refusing the state. A closed or
-merged answer carries neither head nor evidence.
+merged answer carries neither head nor evidence. Only for **Watch the resulting
+build** ([Watches](watches.md#watch-the-resulting-build)), a merged answer may
+carry merged-result evidence instead: `merge_commit_sha` (the commit the merge
+landed: merge commit, squashed commit or rebased tip) and `head.sha`, each 40
+hex and not all zeros, lowercased, the base repository's numeric ID and the base
+branch key. Any part missing or malformed leaves it all out without refusing the
+state; open-head and conflict evidence never use it.
 
 A check stays current only while GitHub stays enabled, the repository resolves
 to the same route (the same gateway transport and lane, or the same local token,
@@ -748,7 +754,8 @@ Task. The approved executor revalidates that Task identity before merging, then
 uses the same follow-up function as direct merges, attributing Task completion
 to the requesting agent rather than to the human approver. Its result summary
 reports completion, removal and any follow-up warnings. Approval rejection or
-failed revalidation performs neither follow-up.
+failed revalidation performs neither follow-up. A confirmed GitHub merge's card
+then offers [Watch the resulting build](watches.md#watch-the-resulting-build).
 
 Both actions share one resolution: synthetic main is refused, the active spawned
 worktree is reserved with the caller-aware mutation reservation and its row
