@@ -18,6 +18,7 @@ import {
   isGithubWatchNumber,
   jiraCommentHref,
   jiraIssueHref,
+  mergedBuildWatchTarget,
   slackThreadHref,
   watchEnded,
   watchHasPendingMatch,
@@ -210,5 +211,92 @@ describe("GitHub pull request Watch events", () => {
       expect(githubWatchStartAllowed(event, undefined)).toBe(false);
     }
     expect(githubWatchStartAllowed("other", "includeCurrent")).toBe(false);
+  });
+});
+
+describe("mergedBuildWatchTarget", () => {
+  const HEAD = "AB12".repeat(10);
+  const body = {
+    kind: "managedPullRequestMerge",
+    provider: "github",
+    repo: "acme/web",
+    number: 7,
+    baseBranch: "main",
+    defaultBranch: "main",
+    headSha: HEAD,
+    resultMerged: true,
+    url: "https://github.com/acme/web/pull/7",
+  };
+  const card = (
+    patch: Record<string, unknown> = {},
+    bodyPatch: Record<string, unknown> = {},
+  ) => ({
+    id: "appr_merge",
+    sessionId: "session-1",
+    kind: "managedPullRequestMerge",
+    status: "executed",
+    decision: "approved",
+    ...patch,
+    body: { ...body, ...bodyPatch },
+  });
+
+  it("names only a confirmed managed GitHub default-branch merge, from the card's own fields", () => {
+    expect(mergedBuildWatchTarget(card())).toEqual({
+      approvalId: "appr_merge",
+      sessionId: "session-1",
+      repo: "acme/web",
+      number: 7,
+      headSha: HEAD.toLowerCase(),
+      baseBranch: "main",
+    });
+    // An auto-approval or follow-up warnings don't change the merge.
+    expect(
+      mergedBuildWatchTarget(
+        card(
+          { autoApproved: true, error: "x" },
+          { resultFollowUpWarnings: ["w"] },
+        ),
+      ),
+    ).toBeDefined();
+  });
+
+  it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
+    ["a pending card", { status: "pending", decision: undefined }, {}],
+    ["a requested but unconfirmed merge", {}, { resultMerged: undefined }],
+    ["a resultMerged that isn't true", {}, { resultMerged: "true" }],
+    ["a failed card", { status: "failed" }, {}],
+    ["a rejected card", { status: "rejected", decision: "rejected" }, {}],
+    ["a card of another kind", { kind: "githubPullRequest" }, {}],
+    ["a body of another kind", {}, { kind: "githubPullRequest" }],
+    ["a Forgejo merge", {}, { provider: "forgejo" }],
+    ["a blank id", { id: "  " }, {}],
+    ["an overlong id", { id: "a".repeat(201) }, {}],
+    ["no session", { sessionId: "" }, {}],
+    ["a repository link", {}, { repo: "https://github.com/acme/web" }],
+    ["a zero number", {}, { number: 0 }],
+    ["a string number", {}, { number: "7" }],
+    ["a short head", {}, { headSha: "ab12ab12" }],
+    // GitHub never names an all-zero head, so no answer could prove it.
+    ["a placeholder head", {}, { headSha: "0".repeat(40) }],
+    ["a base other than the default", {}, { baseBranch: "release" }],
+    [
+      "a base with edge space",
+      {},
+      { baseBranch: "main ", defaultBranch: "main " },
+    ],
+    [
+      "a base with a control character",
+      {},
+      { baseBranch: "ma\nin", defaultBranch: "ma\nin" },
+    ],
+  ])("refuses %s", (_name, patch, bodyPatch) => {
+    expect(mergedBuildWatchTarget(card(patch, bodyPatch))).toBeUndefined();
+  });
+
+  it("refuses a missing or malformed card", () => {
+    expect(mergedBuildWatchTarget(undefined)).toBeUndefined();
+    expect(mergedBuildWatchTarget(null)).toBeUndefined();
+    expect(mergedBuildWatchTarget({ ...card(), body: null })).toBeUndefined();
+    expect(mergedBuildWatchTarget({ ...card(), body: [] })).toBeUndefined();
   });
 });

@@ -14,15 +14,18 @@ import {
   isGithubPullRequestChangeEvent,
   isGithubWatchNumber,
   jiraSiteOf,
+  mergedBuildWatchTarget,
   SLACK_CHANNEL_ID,
   SLACK_TS,
   SLACK_USER_ID,
   watchEnded,
   type GithubCiWatchCreate,
   type GithubCiWatchSource,
+  type GithubMergedBuildWatchCreate,
   type GithubPullRequestWatchCreate,
   type GithubPullRequestWatchSource,
   type JiraWatchCreate,
+  type MergedBuildWatchTarget,
   type SlackThreadWatchSource,
   type SlackWatchCreate,
   type WatchCommand,
@@ -48,7 +51,7 @@ import {
   type WatchRecord,
 } from "../db/watchStore.ts";
 import { wakeSessionDelivery } from "../deliveryWake.ts";
-import { isGithubNodeId } from "../githubPullRequestLifecycle.ts";
+import { baseKeyOf, isGithubNodeId } from "../githubPullRequestLifecycle.ts";
 import { approvalForId } from "../pendingApprovals.ts";
 import { assertUserTarget } from "../schedules/scheduleUserTarget.ts";
 import {
@@ -553,6 +556,150 @@ async function resolveGithubCiCreate(
   }
 }
 
+const MERGED_BUILD_CARD_GONE =
+  "This session has no confirmed GitHub merge to watch the build of.";
+
+/**
+ * The confirmed merge the create names, read from this session's own
+ * approval card, never from the request: the same rule as the card's button
+ * ({@link mergedBuildWatchTarget}). The request's repository and number
+ * must be the card's; they only show the form agreed.
+ */
+function mergedBuildCard(
+  command: GithubMergedBuildWatchCreate,
+): MergedBuildWatchTarget {
+  const target = mergedBuildWatchTarget(approvalForId(command.approvalId));
+  // The card found must be the one asked for, by its own ID too: a restored
+  // row holding another card's record is not this approval.
+  if (
+    !target ||
+    target.approvalId !== command.approvalId ||
+    target.sessionId !== command.sessionId
+  )
+    throw new WatchCommandError(MERGED_BUILD_CARD_GONE);
+  if (target.repo !== command.repo || target.number !== command.number)
+    throw new WatchCommandError(
+      "The Watch's pull request must be the merged one. Open the merge card again.",
+    );
+  return target;
+}
+
+/** Fixed texts for a merged pull request whose landed commit isn't proven. */
+const MERGED_BUILD_UNPROVEN = {
+  notMerged:
+    "GitHub doesn't show this pull request as merged yet. Try again in a minute.",
+  noResult:
+    "GitHub didn't name the commit this merge landed. Try again in a minute.",
+  head: "GitHub's merged pull request has another head than the one approved, so its build isn't the approved merge's. Nothing was created.",
+  base: "GitHub's merged pull request has another base branch than the approved one. Nothing was created.",
+  repository:
+    "GitHub named another repository for the landed commit than the merged pull request's. Nothing was created.",
+} as const;
+
+/**
+ * **Watch the resulting build** (`docs/watches.md`): from this session's own
+ * confirmed GitHub merge card, ask GitHub once which commit landed, then
+ * create an ordinary first-failure CI Watch pinned to that commit, including
+ * a failure already showing. One creation slot and one deadline cover the
+ * whole operation. `assertAllowed` (viewer, session, card) runs before every
+ * request leaves, after every answer and right before the insert; any drift
+ * saves nothing and never adopts another target.
+ */
+async function saveMergedBuildCreate(
+  command: GithubMergedBuildWatchCreate,
+  canSave: () => boolean,
+): Promise<string> {
+  const requestedAtMs = Date.now();
+  const { sessionId, frequency, expiresAtMs } = command;
+  const name = cleanName(command.name);
+  const prompt = cleanPrompt(command.prompt);
+  if (expiresAtMs !== undefined) assertExpiry(expiresAtMs, requestedAtMs);
+  const target = mergedBuildCard(command);
+  const assertAllowed = () => {
+    if (!canSave())
+      throw new WatchCommandError(
+        "Open this session again to create its Watch.",
+      );
+    assertWatchTarget(sessionId);
+    if (!isDeepStrictEqual(mergedBuildCard(command), target))
+      throw new WatchCommandError(MERGED_BUILD_CARD_GONE);
+    if (expiresAtMs !== undefined && expiresAtMs <= Date.now())
+      throw new WatchCommandError(
+        "The expiry has passed. Choose a later time.",
+      );
+  };
+  const finish = startCreate();
+  try {
+    let plan: GithubCiCreatePlan;
+    try {
+      const { owner, repo } = githubWatchRepo(target.repo)!;
+      const github = await watchGithubBatch({
+        signal: createSignal(),
+        beforeDispatch: () => assertAllowed(),
+      }).connect({ owner, repo });
+      assertAllowed();
+      const pull = await github.pullRequest(target.number);
+      github.assertCurrent();
+      assertAllowed();
+      if (pull.state !== "merged")
+        throw new WatchCommandError(MERGED_BUILD_UNPROVEN.notMerged);
+      const result = pull.mergedResult;
+      if (!result) throw new WatchCommandError(MERGED_BUILD_UNPROVEN.noResult);
+      if (result.headSha !== target.headSha)
+        throw new WatchCommandError(MERGED_BUILD_UNPROVEN.head);
+      if (result.baseKey !== baseKeyOf(target.baseBranch))
+        throw new WatchCommandError(MERGED_BUILD_UNPROVEN.base);
+      let evidence;
+      try {
+        evidence = await github.commitChecks(
+          result.commitSha,
+          result.baseRepositoryId,
+        );
+      } catch (error) {
+        if (error instanceof WatchGithubError && error.kind === "repository")
+          throw new WatchCommandError(MERGED_BUILD_UNPROVEN.repository);
+        throw error;
+      }
+      if (evidence.sha !== result.commitSha)
+        throw new WatchGithubError("ciEvidence");
+      const source: GithubCiWatchSource = {
+        kind: "githubCi",
+        repo: target.repo,
+        sha: result.commitSha,
+        event: "failed",
+        start: { kind: "includeCurrent" },
+      };
+      plan = {
+        definition: {
+          name,
+          source,
+          reaction: { kind: "promptSession", prompt },
+          frequency,
+          ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+          authority: { ...github.binding },
+          repositoryId: evidence.repositoryId,
+        },
+        observedCi: { sha: evidence.sha, outcome: evidence.outcome },
+      };
+      // Synchronous from here to the insert.
+      github.assertCurrent();
+    } catch (error) {
+      if (error instanceof WatchCommandError) throw error;
+      throw new WatchCommandError(
+        error instanceof WatchGithubError
+          ? error.message
+          : "Couldn't read GitHub. Check the connection and try again.",
+      );
+    }
+    // Local from here: the store's own refusal (the Watch limit) or failure
+    // reaches the connection as the manual creates' does, never as GitHub's.
+    assertAllowed();
+    return insertGithubCi(sessionId, plan, Date.now());
+  } finally {
+    finish();
+  }
+}
+
 /** Exact locator, event and start only, refused rather than corrected. */
 function githubCreateSource(
   command: GithubPullRequestWatchCreate,
@@ -864,6 +1011,41 @@ function assertCreateEdge(command: WatchCreate, now: number): void {
 }
 
 /**
+ * Insert a proven CI Watch with its baseline, and the match an explicit
+ * includeCurrent owes now. Synchronous: callers recheck everything first.
+ */
+function insertGithubCi(
+  sessionId: string,
+  plan: GithubCiCreatePlan,
+  now: number,
+): string {
+  const { definition, observedCi } = plan;
+  const { source } = definition;
+  // Only an explicit includeCurrent lets the outcome found now match.
+  const matchesNow =
+    source.start.kind === "includeCurrent" &&
+    githubCiEventHolds(source.event, observedCi.outcome);
+  const id = watchStore.createGithub(
+    sessionId,
+    definition,
+    observedCi,
+    now,
+    now + GITHUB_WATCH_INTERVAL_MS,
+    matchesNow
+      ? {
+          id: randomUUID(),
+          matchedAtMs: now,
+          count: 1,
+          ci: githubCiMatchRef(source, observedCi, true),
+        }
+      : undefined,
+  );
+  if (matchesNow && targetState(sessionId) === "open")
+    wakeSessionDelivery(sessionId);
+  return id;
+}
+
+/**
  * Same create for a manual connection and a pinned agent approval. A
  * binding only ever comes from the server's own approval context.
  */
@@ -941,30 +1123,7 @@ export async function saveWatchCreate(
       throw new WatchCommandError(
         "The GitHub connection changed during setup.",
       );
-    const { definition, observedCi } = plan;
-    const { source } = definition;
-    // Only an explicit includeCurrent lets the outcome found now match.
-    const matchesNow =
-      source.start.kind === "includeCurrent" &&
-      githubCiEventHolds(source.event, observedCi.outcome);
-    const id = watchStore.createGithub(
-      command.sessionId,
-      definition,
-      observedCi,
-      now,
-      now + GITHUB_WATCH_INTERVAL_MS,
-      matchesNow
-        ? {
-            id: randomUUID(),
-            matchedAtMs: now,
-            count: 1,
-            ci: githubCiMatchRef(source, observedCi, true),
-          }
-        : undefined,
-    );
-    if (matchesNow && targetState(command.sessionId) === "open")
-      wakeSessionDelivery(command.sessionId);
-    return id;
+    return insertGithubCi(command.sessionId, plan, now);
   }
   if (command.source === "slackThreadReply") {
     if (binding && !isSlackBinding(binding))
@@ -1124,6 +1283,10 @@ export async function changeWatch(
     if (!canSave())
       throw new WatchCommandError("Open the session to add a Watch.");
     assertWatchTarget(command.sessionId);
+    if (command.source === "githubMergedBuild") {
+      await saveMergedBuildCreate(command, canSave);
+      return;
+    }
     await saveWatchCreate(command, () => {
       if (!canSave())
         throw new WatchCommandError(

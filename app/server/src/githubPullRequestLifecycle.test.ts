@@ -303,3 +303,93 @@ test("closed and merged answers never carry conflict evidence", () => {
     ).mergeability,
   ).toBeUndefined();
 });
+
+const RESULT = "C0FFEE00".repeat(5);
+/** A merged answer with every part the landed-commit evidence rests on. */
+function mergedPull(over: Record<string, unknown> = {}) {
+  return pull({
+    state: "closed",
+    merged: true,
+    merged_at: "2026-12-01T10:20:30Z",
+    merge_commit_sha: RESULT,
+    head: { sha: HEAD, ref: "SECRET-BRANCH" },
+    base: {
+      ref: "main",
+      sha: "f".repeat(40),
+      repo: { id: 4242, full_name: "Acme/Web" },
+    },
+    ...over,
+  });
+}
+
+test("a merged answer carries its landed commit, head, base repository ID and only a key of the base branch", () => {
+  const state = parseGithubPullRequestLifecycle(mergedPull(), expected);
+  expect(state).toEqual({
+    number: 7,
+    nodeId: "PR_kwDOAbc123",
+    state: "merged",
+    mergedAt: Date.parse("2026-12-01T10:20:30Z"),
+    mergedResult: {
+      commitSha: RESULT.toLowerCase(),
+      headSha: HEAD.toLowerCase(),
+      baseRepositoryId: 4242,
+      baseKey: keyOf("main"),
+    },
+  });
+  expect(state.headSha).toBeUndefined();
+  expect(state.mergeability).toBeUndefined();
+  expect(JSON.stringify(state)).not.toMatch(/SECRET|ffff|"main"/);
+});
+
+test("open and closed answers never carry a landed commit, even with a test merge SHA", () => {
+  for (const state of ["open", "closed"])
+    expect(
+      parseGithubPullRequestLifecycle(
+        mergedPull({ state, merged: false, merged_at: null }),
+        expected,
+      ).mergedResult,
+    ).toBeUndefined();
+});
+
+test.each<[string, Record<string, unknown>]>([
+  ["no merge commit", { merge_commit_sha: null }],
+  ["a short merge commit", { merge_commit_sha: RESULT.slice(0, 12) }],
+  ["an all-zero merge commit", { merge_commit_sha: "0".repeat(40) }],
+  ["a numeric merge commit", { merge_commit_sha: 1234 }],
+  ["no head", { head: null }],
+  ["a short head", { head: { sha: HEAD.slice(0, 7) } }],
+  ["an all-zero head", { head: { sha: "0".repeat(40) } }],
+  [
+    "no base repository ID",
+    { base: { ref: "main", repo: { full_name: "acme/web" } } },
+  ],
+  [
+    "a string base repository ID",
+    { base: { ref: "main", repo: { id: "4242", full_name: "acme/web" } } },
+  ],
+  [
+    "a zero base repository ID",
+    { base: { ref: "main", repo: { id: 0, full_name: "acme/web" } } },
+  ],
+  [
+    "an unsafe base repository ID",
+    {
+      base: {
+        ref: "main",
+        repo: { id: Number.MAX_SAFE_INTEGER + 1, full_name: "acme/web" },
+      },
+    },
+  ],
+  ["no base branch", { base: { repo: { id: 4242, full_name: "acme/web" } } }],
+  [
+    "a base branch with edge space",
+    { base: { ref: " main", repo: { id: 4242, full_name: "acme/web" } } },
+  ],
+])(
+  "a merged answer with %s still proves the merge, without a landed commit",
+  (_name, over) => {
+    const state = parseGithubPullRequestLifecycle(mergedPull(over), expected);
+    expect(state.state).toBe("merged");
+    expect(state.mergedResult).toBeUndefined();
+  },
+);

@@ -310,20 +310,31 @@ const GITHUB_CREATE_KEYS = new Set([
   "start",
 ]);
 const GITHUB_CI_CREATE_KEYS = new Set([...GITHUB_CREATE_KEYS, "sha"]);
+const MERGED_BUILD_CREATE_KEYS = new Set([
+  ...CREATE_SETTINGS,
+  "source",
+  "approvalId",
+  "repo",
+  "number",
+]);
 
 /** One source's fields only: a create mixing sources' fields is refused. */
 function watchCreateShape(command: Record<string, unknown>): boolean {
   const slack = command.source === "slackThreadReply";
   const github = command.source === "githubPullRequestState";
   const ci = command.source === "githubCi";
-  if (command.source !== undefined && !slack && !github && !ci) return false;
-  const keys = ci
-    ? GITHUB_CI_CREATE_KEYS
-    : github
-      ? GITHUB_CREATE_KEYS
-      : slack
-        ? SLACK_CREATE_KEYS
-        : JIRA_CREATE_KEYS;
+  const mergedBuild = command.source === "githubMergedBuild";
+  if (command.source !== undefined && !slack && !github && !ci && !mergedBuild)
+    return false;
+  const keys = mergedBuild
+    ? MERGED_BUILD_CREATE_KEYS
+    : ci
+      ? GITHUB_CI_CREATE_KEYS
+      : github
+        ? GITHUB_CREATE_KEYS
+        : slack
+          ? SLACK_CREATE_KEYS
+          : JIRA_CREATE_KEYS;
   if (Object.keys(command).some((key) => !keys.has(key))) return false;
   const settings =
     typeof command.sessionId === "string" &&
@@ -338,6 +349,14 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
       (typeof command.expiresAtMs === "number" &&
         Number.isSafeInteger(command.expiresAtMs)));
   if (!settings) return false;
+  if (mergedBuild)
+    return (
+      typeof command.approvalId === "string" &&
+      command.approvalId.trim().length > 0 &&
+      command.approvalId.length <= 200 &&
+      githubWatchRepo(command.repo) !== undefined &&
+      isGithubWatchNumber(command.number)
+    );
   if (ci)
     return (
       githubWatchRepo(command.repo) !== undefined &&

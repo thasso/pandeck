@@ -123,7 +123,11 @@ describe("a Jira card's Watch for replies", () => {
       patch,
     );
   const open = vi.fn<(seed: WatchReplySeed) => void>();
-  const offer: WatchRepliesOffer = { sessionId: "session-1", open };
+  const offer: WatchRepliesOffer = {
+    sessionId: "session-1",
+    open,
+    openMergedBuild: vi.fn(),
+  };
   function show(data: ApprovalCardData, replies?: WatchRepliesOffer) {
     act(() =>
       root.render(
