@@ -21,7 +21,11 @@ import {
   vi,
   type MockInstance,
 } from "vitest";
-import { CLAUDE_SDK_PROVIDER } from "@assistant/shared";
+import {
+  CLAUDE_SDK_PROVIDER,
+  peerRuntimeUnavailableReason,
+  type AccountModelOption,
+} from "@assistant/shared";
 import {
   settingDescriptor,
   settingOverrideUnit,
@@ -3115,6 +3119,176 @@ describe("Task-1657 a stale window's path-addressed save in gateway client mode"
       assert.equal(after["pdfConversion.fallbackEnabled"], false);
       assert.equal(after["pdfConversion.timeoutMs"], 45_000);
       assert.deepEqual(sentBy(store), { "pdfConversion.timeoutMs": 45_000 });
+    });
+  });
+
+  /**
+   * Task-1661 PR-B: a skill toggle writes one entry of `skills`, a box
+   * setting kept in this box's `app.json`; a peer roster edit writes one row
+   * by id (D1) of the shared roster, read back from the reopened gateway
+   * store. A's save waits in the settings queue while B's lands, so it is
+   * rebuilt against B's result when it runs.
+   */
+  describe("Task-1661 skills entries and peer rows", () => {
+    const PEERS = "peerSpawnRuntimes";
+    const row = (id: string, extra: Record<string, unknown> = {}) => ({
+      id,
+      relativeCost: "low",
+      provider: CLAUDE_SDK_PROVIDER,
+      modelId: `t1661-${id}`,
+      thinkingLevel: "high",
+      enabled: true,
+      ...extra,
+    });
+    const peer = (key: string, value: unknown): Write => ({
+      path: PEERS,
+      key,
+      value,
+    });
+
+    test("two windows turning different skills on or off both land in app.json", async () => {
+      const store = await realStore("t1661-skills", {});
+      await saveSettings({ skills: { "t1661-a": "on", "t1661-c": "off" } });
+      const release = await holdQueue();
+      // B turns b on; A, still showing only a and c, turns a off.
+      const b = send([{ path: "skills", key: "t1661-b", value: "on" }], "b");
+      const a = send([{ path: "skills", key: "t1661-a", value: "off" }], "a");
+      await release();
+      assert.deepEqual(await b, settled("b"));
+      assert.deepEqual(await a, settled("a"));
+      await drain();
+      assert.deepEqual(
+        JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8")).skills,
+        { "t1661-a": "off", "t1661-c": "off", "t1661-b": "on" },
+      );
+      assert.deepEqual(store.port.writes, [], "a box setting never travels");
+    });
+
+    /** Another box (B) lands while A's row write waits in the queue. */
+    async function queuedAgainstForeign(
+      name: string,
+      initial: unknown[],
+      a: Write[],
+      foreign: unknown[],
+    ) {
+      const store = await realStore(`t1661-peers-${name}`, {
+        [PEERS]: initial,
+      });
+      const release = await holdQueue();
+      const pending = send(a, "a");
+      store.foreign({ [PEERS]: foreign });
+      await release();
+      assert.deepEqual(await pending, settled("a"));
+      await drain();
+      return store;
+    }
+
+    test("(i) a queued stale field edit keeps a row another box added", async () => {
+      const store = await queuedAgainstForeign(
+        "added",
+        [row("x")],
+        [peer("x", { description: "A's note" })],
+        [row("x"), row("y")],
+      );
+      const expected = [row("x", { description: "A's note" }), row("y")];
+      assert.deepEqual(store.stored()[PEERS], expected);
+      assert.deepEqual(getSettings().peerSpawnRuntimes, expected);
+    });
+
+    test("(ii) a queued stale field edit of a row deleted elsewhere changes nothing", async () => {
+      const store = await queuedAgainstForeign(
+        "deleted",
+        [row("x"), row("y")],
+        [peer("y", { description: "A's note" })],
+        [row("x")],
+      );
+      assert.deepEqual(store.stored()[PEERS], [row("x")]);
+      assert.deepEqual(getSettings().peerSpawnRuntimes, [row("x")]);
+    });
+
+    test("(iii) a queued stale field edit keeps another box's switch of the same row", async () => {
+      const store = await queuedAgainstForeign(
+        "switched",
+        [row("x")],
+        [peer("x", { description: "A's note" })],
+        [row("x", { enabled: false })],
+      );
+      assert.deepEqual(store.stored()[PEERS], [
+        row("x", { enabled: false, description: "A's note" }),
+      ]);
+    });
+
+    test("(iv) a queued stale model change writes the level its window shows, never another box's repair (exact pair)", async () => {
+      const unknown = row("x", { thinkingLevel: "future-level" });
+      // A's window shows X with the level this build does not know, and picks
+      // model Y without a level: the tuple carries A's level verbatim.
+      const store = await queuedAgainstForeign(
+        "repaired",
+        [unknown],
+        [
+          peer("x", {
+            provider: CLAUDE_SDK_PROVIDER,
+            modelId: "t1661-y",
+            credentialProfileId: "",
+            thinkingLevel: unknown.thinkingLevel,
+          }),
+        ],
+        // B repairs X's level at the gateway meanwhile.
+        [row("x")],
+      );
+      const expected = row("x", {
+        modelId: "t1661-y",
+        thinkingLevel: "future-level",
+      });
+      const [stored] = getSettings().peerSpawnRuntimes;
+      assert.deepEqual(stored, expected);
+      const reopened = (store.stored()[PEERS] as Record<string, unknown>[])[0]!;
+      assert.equal(reopened.modelId, "t1661-y");
+      assert.equal(reopened.thinkingLevel, "future-level");
+      const options: AccountModelOption[] = [
+        {
+          provider: CLAUDE_SDK_PROVIDER,
+          id: "t1661-y",
+          name: "Y",
+          reasoning: true,
+          contextWindow: 200_000,
+          credentialProfileId: "cp_t1661",
+          accountName: "Personal",
+        },
+      ];
+      // Never runnable on a pair nobody chose: {Y, high} would be.
+      assert.match(
+        String(peerRuntimeUnavailableReason(stored!, options)),
+        /future-level/,
+      );
+      assert.equal(
+        peerRuntimeUnavailableReason(
+          { ...stored!, thinkingLevel: "high" },
+          options,
+        ),
+        undefined,
+      );
+    });
+
+    test("(v) a queued row write replays its key and value whole after this box's earlier one", async () => {
+      const store = await realStore("t1661-peers-replay", {
+        [PEERS]: [row("x"), row("z")],
+      });
+      // Both windows of this box wait in the queue; A's was built first.
+      const release = await holdQueue();
+      const b = send([peer("y", row("y"))], "b");
+      const a = send(
+        [peer("z", null), peer("x", row("x", { name: "A's X" }))],
+        "a",
+      );
+      await release();
+      assert.deepEqual(await b, settled("b"));
+      assert.deepEqual(await a, settled("a"));
+      await drain();
+      const expected = [row("x", { name: "A's X" }), row("y")];
+      assert.deepEqual(store.stored()[PEERS], expected);
+      assert.deepEqual(getSettings().peerSpawnRuntimes, expected);
+      assert.equal(existsSync(APP_SETTINGS_PATH), false, "shared, not boxed");
     });
   });
 });

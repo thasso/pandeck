@@ -464,7 +464,7 @@ const PATH_WRITES = new WeakMap<SettingsPatch, PathWriteIntent>();
  * Turn path-addressed writes into a {@link SettingsPatch}, checking each
  * against its registry descriptor. App sections are replaced whole by
  * `updateSettings`, so a leaf write carries the rest of its current section
- * and an entry write the rest of its map; `saveSettings` remembers the writes
+ * and an entry or row write the rest of its map or roster; `saveSettings` remembers the writes
  * and `options`, so a save that waits in the gateway mode queue re-applies
  * them to the settings it then finds. A `uiOnly` setting is written only with
  * `options.settingsUi`. An app value write is checked strictly against its
@@ -507,7 +507,8 @@ export function settingsPatchForWrites(
       target[rest.join(".")] = value;
       continue;
     }
-    // An entry write's value is one entry, checked with its whole map below.
+    // An entry or row write's value is one map entry or roster row, checked
+    // with its whole map or roster below.
     // A Settings UI value gets the kind checks below and the normalizers'
     // clamping, as an app section patch does (Task-1661 D2).
     if (!("key" in write) && !options.settingsUi) {

@@ -15,7 +15,12 @@ import {
   settingDescriptor,
   valueAtPath,
 } from "@assistant/shared/settingsRegistry";
-import type { AppSettings, ServerMessage } from "@assistant/shared";
+import {
+  peerRuntimeUnavailableReason,
+  type AccountModelOption,
+  type AppSettings,
+  type ServerMessage,
+} from "@assistant/shared";
 import type { ScheduleTiming } from "@assistant/shared/schedules";
 import { DATA_DIR } from "./config.ts";
 import { setStateChangeSink } from "./db/changeSet.ts";
@@ -1573,5 +1578,161 @@ describe("Settings sections path-addressed without a gateway (Task-1661)", () =>
     } finally {
       rotate.mockRestore();
     }
+  });
+});
+
+/**
+ * Task-1661 PR-B, local mode: a skill toggle writes its one entry and a peer
+ * roster edit its one row by id (D1). Window B saves first; window A, whose
+ * copy still shows the roster both loaded, saves after it. Every result is
+ * read back from `app.json`.
+ */
+describe("Skills and peer rows path-addressed without a gateway (Task-1661)", () => {
+  const PEERS = "peerSpawnRuntimes";
+  type Write = { path: string; key: string; value: unknown };
+  const save = (writes: Write[]) =>
+    saveSettings(
+      settingsPatchForWrites(writes, getSettings(), { settingsUi: true }),
+    );
+  const row = (id: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    relativeCost: "low",
+    provider: "claude-sdk",
+    modelId: `t1661-${id}`,
+    thinkingLevel: "high",
+    enabled: true,
+    ...extra,
+  });
+  const peer = (key: string, value: unknown): Write => ({
+    path: PEERS,
+    key,
+    value,
+  });
+  const storedRows = () => readStoredAppSettings().peerSpawnRuntimes ?? [];
+  let original: string | undefined;
+  const begin = async (rows: ReturnType<typeof row>[]) => {
+    original = existsSync(APP_SETTINGS_PATH)
+      ? readFileSync(APP_SETTINGS_PATH, "utf8")
+      : undefined;
+    await saveSettings({ peerSpawnRuntimes: rows as never });
+  };
+  afterEach(() => {
+    if (original === undefined) rmSync(APP_SETTINGS_PATH, { force: true });
+    else writeFileSync(APP_SETTINGS_PATH, original);
+    original = undefined;
+  });
+
+  test("two windows turning different skills on or off both survive", async () => {
+    original = existsSync(APP_SETTINGS_PATH)
+      ? readFileSync(APP_SETTINGS_PATH, "utf8")
+      : undefined;
+    await saveSettings({ skills: { "t1661-a": "on", "t1661-c": "off" } });
+    // B turns b on; A, still showing only a and c, turns a off.
+    await save([{ path: "skills", key: "t1661-b", value: "on" }]);
+    await save([{ path: "skills", key: "t1661-a", value: "off" }]);
+    assert.deepEqual(readStoredAppSettings().skills, {
+      "t1661-a": "off",
+      "t1661-c": "off",
+      "t1661-b": "on",
+    });
+  });
+
+  test("(i) a stale field edit keeps a row another window added", async () => {
+    await begin([row("x")]);
+    await save([peer("y", row("y"))]);
+    await save([peer("x", { description: "A's note" })]);
+    assert.deepEqual(storedRows(), [
+      row("x", { description: "A's note" }),
+      row("y"),
+    ]);
+  });
+
+  test("(ii) a stale field edit of a row deleted elsewhere changes nothing", async () => {
+    await begin([row("x"), row("y")]);
+    await save([peer("y", null)]);
+    const afterB = storedRows();
+    assert.deepEqual(afterB, [row("x")]);
+    await save([peer("y", { description: "A's note" })]);
+    assert.deepEqual(storedRows(), afterB);
+  });
+
+  test("(iii) a stale field edit keeps another window's switch of the same row", async () => {
+    await begin([row("x")]);
+    await save([peer("x", { enabled: false })]);
+    await save([peer("x", { description: "A's note" })]);
+    assert.deepEqual(storedRows(), [
+      row("x", { enabled: false, description: "A's note" }),
+    ]);
+  });
+
+  test("(iv) a stale model change writes the level its window shows, never a repaired one (exact pair)", async () => {
+    await begin([row("x", { thinkingLevel: "future-level" })]);
+    // A loaded the row with the level this build does not know.
+    const aRow = structuredClone(getSettings().peerSpawnRuntimes[0]!);
+    assert.equal(aRow.thinkingLevel, "future-level");
+    // B repairs the level: its picker sends the whole tuple.
+    await save([
+      peer("x", {
+        provider: "claude-sdk",
+        modelId: "t1661-x",
+        credentialProfileId: "",
+        thinkingLevel: "high",
+      }),
+    ]);
+    assert.equal(storedRows()[0]?.thinkingLevel, "high");
+    // A picks model Y; the picker gives no level, so A sends its own.
+    await save([
+      peer("x", {
+        provider: "claude-sdk",
+        modelId: "t1661-y",
+        credentialProfileId: "",
+        thinkingLevel: aRow.thinkingLevel,
+      }),
+    ]);
+    const stored = storedRows()[0]!;
+    assert.deepEqual(
+      stored,
+      row("x", { modelId: "t1661-y", thinkingLevel: "future-level" }),
+    );
+    const options: AccountModelOption[] = [
+      {
+        provider: "claude-sdk",
+        id: "t1661-y",
+        name: "Y",
+        reasoning: true,
+        contextWindow: 200_000,
+        credentialProfileId: "cp_t1661",
+        accountName: "Personal",
+      },
+    ];
+    // Never runnable on a level nobody chose; the pair B repaired would be.
+    assert.match(
+      String(peerRuntimeUnavailableReason(stored, options)),
+      /future-level/,
+    );
+    assert.equal(
+      peerRuntimeUnavailableReason(
+        { ...stored, thinkingLevel: "high" },
+        options,
+      ),
+      undefined,
+    );
+  });
+
+  test("a row write that would store an invalid row is refused before anything is written", async () => {
+    await begin([row("x")]);
+    const before = readFileSync(APP_SETTINGS_PATH, "utf8");
+    for (const write of [
+      peer("x", { relativeCost: "cheap" }),
+      peer("x", { enabled: "no" }),
+      peer("w", { id: "w" }),
+    ])
+      assert.throws(
+        () =>
+          settingsPatchForWrites([write], getSettings(), { settingsUi: true }),
+        /peerSpawnRuntimes/,
+        JSON.stringify(write),
+      );
+    assert.equal(readFileSync(APP_SETTINGS_PATH, "utf8"), before);
   });
 });

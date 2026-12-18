@@ -8047,7 +8047,11 @@ export type PromptQueueCommand = Extract<
  * disconnects an OAuth connection. The entry form, allowed only on the map
  * settings in `SETTING_MAP_PATHS` (`settingsRegistry.ts`), sets the one entry
  * `key` of that map, and `value: null` removes it, leaving every other entry
- * as the save finds it.
+ * as the save finds it. On the row lists in `SETTING_ROW_PATHS` `key` is a
+ * row's `id` ([Task-1661](pa://task/1661)): `null` removes that row; a
+ * complete row with `id` equal to `key` replaces it in place or is appended;
+ * fields without an `id` are merged over that row, and change nothing when no
+ * row has that id. Every other row, and the order, stay as the save finds them.
  */
 export type SettingsWrite =
   | { path: string; value: unknown }
@@ -8548,8 +8552,10 @@ export type ClientMessage =
    * Persist path-addressed writes (Task-1657): 1-64 writes of app `value`
    * settings, each naming only what its action changes. The server applies
    * them to the settings as they are when the save runs (in gateway client
-   * mode, when it leaves the settings queue), so a stale sibling value is
-   * never sent and never restored. The Settings UI's own writes may change
+   * mode, when it leaves the settings queue), so a stale sibling value,
+   * map entry or roster row is never sent and never restored. A row write
+   * whose value is neither `null` nor an object, or whose `id` differs from
+   * its `key`, is refused before it is queued. The Settings UI's own writes may change
    * its `uiOnly` settings, and their values get wire-kind checks only: the
    * normalizers clamp bounds and vocabularies instead of refusing them, while
    * agent writes stay strict (Task-1661).

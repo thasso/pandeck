@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   applySettingsWrite,
   SETTING_MAP_PATHS,
+  SETTING_ROW_PATHS,
   SETTINGS_OUTSIDE_REGISTRY,
   SETTINGS_REGISTRY,
   SETTINGS_SECTION_IDS,
@@ -170,8 +171,9 @@ describe("applySettingsWrite (Task-1657)", () => {
     commitAgent: { modelId: "m", credentialProfileId: "cp_1" },
   };
 
-  it("allows the entry form only on models.compactionWindows", () => {
-    expect(SETTING_MAP_PATHS).toEqual([WINDOWS]);
+  it("allows the entry form only on the map and row settings", () => {
+    expect(SETTING_MAP_PATHS).toEqual([WINDOWS, "skills"]);
+    expect(SETTING_ROW_PATHS).toEqual(["peerSpawnRuntimes"]);
     expect(() =>
       applySettingsWrite({}, current, {
         path: "models.order",
@@ -293,6 +295,133 @@ describe("applySettingsWrite (Task-1657)", () => {
     writeAppSettingAt(viaLeaf, current, "commitAgent.credentialProfileId", "");
     expect(viaHelper).toEqual(viaLeaf);
     expect(viaHelper).toEqual({ commitAgent: { modelId: "m" } });
+  });
+});
+
+describe("applySettingsWrite skills entries (Task-1661)", () => {
+  const current = { skills: { a: "on", b: "off" }, memory: { maxCards: 3 } };
+
+  it("sets one skill and keeps every other name, a stored off included", () => {
+    const patch: Record<string, unknown> = {};
+    applySettingsWrite(patch, current, {
+      path: "skills",
+      key: "c",
+      value: "on",
+    });
+    applySettingsWrite(patch, current, {
+      path: "skills",
+      key: "a",
+      value: "off",
+    });
+    expect(patch).toEqual({ skills: { a: "off", b: "off", c: "on" } });
+    expect(Object.keys(patch.skills as object)).toEqual(["a", "b", "c"]);
+    expect(current.skills).toEqual({ a: "on", b: "off" });
+  });
+
+  it("starts from an empty map when none is stored", () => {
+    const patch: Record<string, unknown> = {};
+    applySettingsWrite(patch, {}, { path: "skills", key: "a", value: "on" });
+    expect(patch).toEqual({ skills: { a: "on" } });
+  });
+});
+
+describe("applySettingsWrite peer rows by id (Task-1661 D1)", () => {
+  const PEERS = "peerSpawnRuntimes";
+  const row = (id: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    relativeCost: "low",
+    provider: "p",
+    modelId: `m-${id}`,
+    thinkingLevel: "high",
+    enabled: true,
+    ...extra,
+  });
+  const current = { [PEERS]: [row("x"), row("y"), row("z")] };
+  const ids = (patch: Record<string, unknown>) =>
+    (patch[PEERS] as { id: string }[]).map((r) => r.id);
+  const apply = (value: unknown, key = "y", from: object = current) => {
+    const patch: Record<string, unknown> = {};
+    applySettingsWrite(patch, from, { path: PEERS, key, value });
+    return patch;
+  };
+
+  it("appends a complete row with a new id, and replaces one in place", () => {
+    expect(ids(apply(row("w"), "w"))).toEqual(["x", "y", "z", "w"]);
+    const replaced = apply(row("y", { modelId: "new", name: "Y" }));
+    expect(ids(replaced)).toEqual(["x", "y", "z"]);
+    expect((replaced[PEERS] as unknown[])[1]).toEqual(
+      row("y", { modelId: "new", name: "Y" }),
+    );
+  });
+
+  it("merges fields over the row with that id and keeps its other fields", () => {
+    const patch = apply({ description: "fast" });
+    expect(patch[PEERS]).toEqual([
+      row("x"),
+      row("y", { description: "fast" }),
+      row("z"),
+    ]);
+  });
+
+  it("changes nothing for a field update of an id no row has", () => {
+    const patch = apply({ description: "stale" }, "gone");
+    expect(patch[PEERS]).toEqual(current[PEERS]);
+  });
+
+  it("removes the row for null, and removing a missing one changes nothing", () => {
+    expect(ids(apply(null))).toEqual(["x", "z"]);
+    expect(apply(null, "gone")[PEERS]).toEqual(current[PEERS]);
+  });
+
+  it("never changes the rows it starts from", () => {
+    const before = structuredClone(current);
+    apply({ enabled: false });
+    apply(row("y", { modelId: "other" }));
+    apply(null);
+    expect(current).toEqual(before);
+  });
+
+  it("composes with an earlier write of the same save", () => {
+    const patch: Record<string, unknown> = {};
+    applySettingsWrite(patch, current, { path: PEERS, key: "x", value: null });
+    applySettingsWrite(patch, current, {
+      path: PEERS,
+      key: "w",
+      value: row("w"),
+    });
+    applySettingsWrite(patch, current, {
+      path: PEERS,
+      key: "y",
+      value: { enabled: false },
+    });
+    expect(patch[PEERS]).toEqual([
+      row("y", { enabled: false }),
+      row("z"),
+      row("w"),
+    ]);
+  });
+
+  it("starts from an empty roster when none is stored", () => {
+    expect(apply(row("w"), "w", {})[PEERS]).toEqual([row("w")]);
+    expect(apply({ enabled: false }, "w", {})[PEERS]).toEqual([]);
+  });
+
+  it("refuses a value that is not null or an object, or an id other than its key", () => {
+    for (const value of ["on", 3, [row("y")]])
+      expect(() => apply(value)).toThrow(
+        "peerSpawnRuntimes row y must be null or an object",
+      );
+    expect(() => apply(row("w"))).toThrow(
+      "peerSpawnRuntimes row y id must equal its key",
+    );
+  });
+
+  it("keeps a __proto__ field an own field of the row", () => {
+    const value = JSON.parse('{"__proto__": {"polluted": true}}') as object;
+    const merged = (apply(value)[PEERS] as object[])[1]!;
+    expect(Object.getPrototypeOf(merged)).toBe(Object.prototype);
+    expect(Object.keys(merged)).toContain("__proto__");
+    expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
   });
 });
 
