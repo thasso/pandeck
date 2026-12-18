@@ -127,6 +127,21 @@ const githubMatch = {
 };
 const githubHref = "https://github.com/acme/web/pull/7";
 
+const ciSha = "0123456789abcdef0123456789abcdef01234567";
+const ciFollow = { kind: "githubCi", repo: "acme/web", number: 7 } as const;
+const ciPinned = { kind: "githubCi", repo: "acme/web", sha: ciSha } as const;
+const ciRef = {
+  kind: "githubCi",
+  repo: "acme/web",
+  number: 7,
+  sha: ciSha,
+  event: "failed",
+  outcome: "failing",
+  current: false,
+} as const;
+const ciMatch = { id: "ci-batch", count: 1, matchedAtMs: 42, ci: ciRef };
+const ciCommitHref = `https://github.com/acme/web/commit/${ciSha}`;
+
 const text = () => document.body.textContent ?? "";
 
 function buttonNamed(name: string): HTMLButtonElement {
@@ -236,6 +251,60 @@ describe("the Watches page", () => {
             ...githubMatch,
             pullRequest: pullRequest as unknown as typeof githubRef,
           },
+        }),
+      ]);
+      expect(
+        [...container.querySelectorAll("a")].filter((link) =>
+          link.getAttribute("href")?.startsWith("https://github.com/"),
+        ),
+      ).toEqual([]);
+    }
+  });
+
+  it("identifies a CI Watch, links the observed commit and its pull request, and says a close ended it", () => {
+    renderPage([
+      summary({ id: "w1", source: ciFollow, lastMatch: ciMatch }),
+      summary({ id: "w2", source: ciPinned }),
+      summary({
+        id: "w3",
+        source: ciFollow,
+        state: "completed",
+        endedBy: "pullRequestClosed",
+      }),
+    ]);
+    expect(text()).toContain("CI acme/web#7");
+    expect(text()).toContain("CI acme/web@0123456789ab");
+    const commit = container.querySelector(`a[href="${ciCommitHref}"]`);
+    expect(commit?.textContent).toBe(
+      "Failed while other checks still ran at 0123456789ab",
+    );
+    expect(commit?.getAttribute("title")).toBe(ciSha);
+    expect(
+      [...container.querySelectorAll(`a[href="${githubHref}"]`)].map(
+        (link) => link.textContent,
+      ),
+    ).toContain("#7");
+    act(() => buttonNamed("Ended").click());
+    expect(text()).toContain(
+      "The pull request closed without merging, so this Watch ended without a match.",
+    );
+  });
+
+  it("drops a malformed CI ref instead of linking it", () => {
+    const refs = [
+      { ...ciRef, sha: ciSha.slice(0, 12) },
+      { ...ciRef, sha: ciSha.toUpperCase() },
+      { ...ciRef, repo: "acme/web/extra" },
+      { ...ciRef, outcome: "pending" },
+      { ...ciRef, kind: "githubPullRequestState" },
+      null,
+    ];
+    for (const ci of refs) {
+      renderPage([
+        summary({
+          id: "w1",
+          source: ciFollow,
+          lastMatch: { ...ciMatch, ci: ci as unknown as typeof ciRef },
         }),
       ]);
       expect(

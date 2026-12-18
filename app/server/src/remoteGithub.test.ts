@@ -817,3 +817,56 @@ test("github_tool_off answers the gateway page's text and clears nothing (Task-1
   expect(calls).toHaveLength(1);
   expect(githubGatewayCoverage()).toEqual(FULL);
 });
+
+test("onAnswer runs once per answer with its login, in the step the transport records it and before the caller resumes, through the user, PAT and tool-tagged configs; a busy retry or a refusal reports nothing early", async () => {
+  let busy = 1;
+  let refuse = false;
+  const handler = github();
+  const { calls } = install((request, signal) => {
+    if (request.path === "/repos/acme/web/issues/1" && busy-- > 0)
+      return refused("github_busy");
+    if (refuse && request.path.startsWith("/repos/"))
+      return refused("github_tool_off");
+    if (request.path.startsWith("/repos/"))
+      return answer(
+        200,
+        {},
+        {},
+        request.credential === "pat" ? "pat-user" : "Answerer",
+      );
+    return handler(request, signal);
+  });
+  handle!.connected(true);
+  await vi.waitFor(() => expect(reads(calls)).toBeGreaterThan(0));
+  await idle();
+  const user = coveredConfig();
+  const pat = githubGatewayPatConfig()!;
+  for (const [config, login] of [
+    [user, "Answerer"],
+    [githubToolConfig(user, "github_mutate_issue"), "Answerer"],
+    [pat, "pat-user"],
+  ] as const) {
+    const seen: string[] = [];
+    const sending = config.gateway.send(
+      { method: "GET", path: "/repos/acme/web/issues/1", query: {} },
+      undefined,
+      undefined,
+      (answered) => seen.push(`${answered}|${config.gateway.login}`),
+    );
+    const answered = await sending;
+    seen.push("resumed");
+    expect(answered.login).toBe(login);
+    expect(seen).toEqual([`${login}|${login}`, "resumed"]);
+  }
+  refuse = true;
+  const seen: string[] = [];
+  await expect(
+    user.gateway.send(
+      { method: "GET", path: "/repos/acme/web/issues/9", query: {} },
+      undefined,
+      undefined,
+      (answered) => seen.push(answered),
+    ),
+  ).rejects.toThrow();
+  expect(seen).toEqual([]);
+});

@@ -35,6 +35,7 @@ import type { CheckoutSide } from "./workers/placement.ts";
 import { getGithubToolConfig, githubConfigForRepo } from "./githubSettings.ts";
 import {
   GITHUB_WEB_BASE,
+  githubCommitCiRead,
   githubGraphql,
   githubPrincipal,
   githubRateLimit,
@@ -44,6 +45,12 @@ import {
   type GithubResponse,
 } from "./githubClient.ts";
 import { readGithubCommitChecks } from "./githubCheckObservations.ts";
+import {
+  GithubCiRefusal,
+  assertGithubCheckRunsEvidence,
+  parseGithubCiEvidence,
+  type GithubCiEvidence,
+} from "./githubCiEvidence.ts";
 import {
   GithubLifecycleRefusal,
   parseGithubPullRequestLifecycle,
@@ -2335,7 +2342,10 @@ const LIFECYCLE_READ_MS = 15_000;
  * fallback to another route, no other read and no tool tag. The answer counts
  * only when `answeredBy` accepts its principal (`githubAnswerIsFrom`) and it
  * proves the state of exactly this pull request; otherwise a
- * `GithubLifecycleRefusal`. A provider failure THROWS as from
+ * `GithubLifecycleRefusal`. `answeredBy` also sees every answer's principal
+ * as it arrives (`githubRequest`'s), an error or unparsable one included,
+ * and its refusal rejects with `GithubPrincipalChanged`. A provider failure
+ * THROWS as from
  * `githubRequest`, an abort included, also one that fires as the answer
  * arrives. `dispatchGuard` is `githubRequest`'s. An unchanged answer may be
  * served by the client's ETag revalidation under the same principal.
@@ -2360,6 +2370,7 @@ export async function githubPullRequestLifecycle(
       ...(options.dispatchGuard !== undefined
         ? { dispatchGuard: options.dispatchGuard }
         : {}),
+      answeredBy: options.answeredBy,
     },
   );
   signal.throwIfAborted();
@@ -2369,6 +2380,73 @@ export async function githubPullRequestLifecycle(
     owner: ref.owner,
     repo: ref.repo,
     number: prNumber,
+  });
+}
+
+/** How long one half of a CI evidence read may take, queue wait included. */
+const CI_EVIDENCE_READ_MS = 15_000;
+
+/**
+ * One exact commit's CI outcome (`githubCiEvidence.ts`) on `config`, with no
+ * fallback to another route, no other read and no tool tag: the check-runs
+ * read, then the combined-status read, one after the other, each bounded on
+ * its own and each guarded by `dispatchGuard` (`githubRequest`'s) at its
+ * actual send, so a failure, a refusal or a guard's throw on the first
+ * leaves the second unsent, as does a check-runs answer that already proves
+ * nothing. Each answer counts only when `answeredBy` accepts its principal
+ * (`githubAnswerIsFrom`); together they must prove the outcome at exactly
+ * `sha` (lowercase 40 hex) in `ref`'s repository; a `Link` naming a next
+ * page in any form refuses it too. Otherwise a `GithubCiRefusal`.
+ * `answeredBy` also sees every answer's principal as it arrives
+ * (`githubRequest`'s), an error or unparsable one included, and its refusal
+ * rejects with `GithubPrincipalChanged`. A provider failure THROWS as from
+ * `githubRequest`, an abort included, also one that fires as an answer
+ * arrives. An unchanged answer may be served by the client's ETag
+ * revalidation under the same principal. Never shared with the ordinary
+ * observation reads (`githubCheckObservations.ts`).
+ */
+export async function githubCommitCiEvidence(
+  config: GithubApiConfig,
+  ref: Pick<RemoteRepoRef, "owner" | "repo">,
+  sha: string,
+  options: {
+    signal?: AbortSignal;
+    answeredBy: (principal: string) => boolean;
+    dispatchGuard?: () => void;
+  },
+): Promise<GithubCiEvidence> {
+  if (!/^[0-9a-f]{40}$/.test(sha)) throw new GithubCiRefusal("evidence");
+  const read = async (half: "check-runs" | "status") => {
+    const signal = requestSignal(options.signal, CI_EVIDENCE_READ_MS);
+    const res = await githubCommitCiRead(
+      config,
+      ref.owner,
+      ref.repo,
+      sha,
+      half,
+      {
+        signal,
+        ...(options.dispatchGuard !== undefined
+          ? { dispatchGuard: options.dispatchGuard }
+          : {}),
+        answeredBy: options.answeredBy,
+      },
+    );
+    signal.throwIfAborted();
+    if (!options.answeredBy(res.principal))
+      throw new GithubCiRefusal("account");
+    return {
+      data: res.data,
+      hasNextPage: res.nextUrl !== null || res.nextLinked,
+    };
+  };
+  const checkRuns = await read("check-runs");
+  assertGithubCheckRunsEvidence(checkRuns, sha);
+  const status = await read("status");
+  return parseGithubCiEvidence(checkRuns, status, {
+    owner: ref.owner,
+    repo: ref.repo,
+    sha,
   });
 }
 

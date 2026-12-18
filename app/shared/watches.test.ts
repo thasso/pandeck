@@ -7,8 +7,11 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  githubCiEventHolds,
+  githubCommitHref,
   githubPullRequestHref,
   githubWatchRepo,
+  githubWatchSha,
   isGithubWatchNumber,
   jiraCommentHref,
   jiraIssueHref,
@@ -121,5 +124,59 @@ describe("Watch state", () => {
       expect(watchHasPendingMatch({ delivery: { state, atMs: 1 } })).toBe(
         false,
       );
+  });
+});
+
+describe("GitHub CI Watch helpers", () => {
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+
+  it("accepts exactly 40 hex digits and lowercases them", () => {
+    expect(githubWatchSha(sha.toUpperCase())).toBe(sha);
+    for (const bad of [
+      sha.slice(0, 39),
+      `${sha}0`,
+      sha.slice(0, 7),
+      "main",
+      `refs/heads/${sha}`,
+      `https://github.com/acme/web/commit/${sha}`,
+      ` ${sha}`,
+      `${sha.slice(0, 39)}g`,
+      40,
+      null,
+    ])
+      expect(githubWatchSha(bad)).toBeUndefined();
+  });
+
+  it("links a commit only for an exact repository and a lowercase full SHA", () => {
+    expect(githubCommitHref("acme/web", sha)).toBe(
+      `https://github.com/acme/web/commit/${sha}`,
+    );
+    for (const [repo, commit] of [
+      ["acme/web", sha.toUpperCase()],
+      ["acme/web", sha.slice(0, 12)],
+      ["acme/web", `${sha}/../../evil`],
+      ["https://evil.test/x", sha],
+      ["acme/..", sha],
+      ["acme/web", undefined],
+    ] as const)
+      expect(githubCommitHref(repo, commit)).toBeUndefined();
+  });
+
+  it("holds failed on a visible failure, completed on any finish, succeeded only on success", () => {
+    const table = {
+      none: [false, false, false],
+      pending: [false, false, false],
+      failing: [true, false, false],
+      failure: [true, true, false],
+      success: [false, true, true],
+    } as const;
+    for (const [outcome, [failed, completed, succeeded]] of Object.entries(
+      table,
+    )) {
+      const o = outcome as keyof typeof table;
+      expect(githubCiEventHolds("failed", o)).toBe(failed);
+      expect(githubCiEventHolds("completed", o)).toBe(completed);
+      expect(githubCiEventHolds("succeeded", o)).toBe(succeeded);
+    }
   });
 });

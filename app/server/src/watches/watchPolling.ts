@@ -3,12 +3,13 @@ import { AtlassianHttpError } from "../atlassian/atlassianFetch.ts";
 import { slackWatchQuotaStore } from "../db/slackWatchQuotaStore.ts";
 import {
   effectiveWatchState,
-  isGithubWatch,
+  isGithubSourceWatch,
   isJiraWatch,
   isSlackWatch,
   WATCH_INTERVAL_MS,
   watchExpired,
   watchStore,
+  type GithubCiWatchRecord,
   type GithubWatchRecord,
   type JiraWatchCursor,
   type JiraWatchRecord,
@@ -390,7 +391,7 @@ export function makeWatchPoller(
     }
   };
   const checkGithub = async (
-    rows: GithubWatchRecord[],
+    rows: (GithubWatchRecord | GithubCiWatchRecord)[],
     signal: AbortSignal,
   ) => {
     if (githubRunning || !rows.length) return;
@@ -410,7 +411,7 @@ export function makeWatchPoller(
       const results = await Promise.allSettled([
         checkJira(due.filter(isJiraWatch), signal),
         checkSlack(due.filter(isSlackWatch), signal),
-        checkGithub(due.filter(isGithubWatch), signal),
+        checkGithub(due.filter(isGithubSourceWatch), signal),
       ]);
       for (const result of results)
         if (result.status === "rejected") throw result.reason;

@@ -115,8 +115,8 @@ export function SessionWatchesSection({
         ) : null}
         {answered && items.length === 0 ? (
           <EmptyBox variant="inline">
-            Add a Watch to prompt this session when a Jira comment, Slack reply
-            or GitHub pull request change arrives.
+            Add a Watch to prompt this session when a Jira comment, Slack reply,
+            GitHub pull request change or CI outcome arrives.
           </EmptyBox>
         ) : null}
         {items.map((row) => {

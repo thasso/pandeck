@@ -1244,6 +1244,69 @@ describe("MessageList prompt origins", () => {
     expect(links()).toEqual([]);
   });
 
+  it("labels a GitHub CI Watch turn and links only a valid observed commit", () => {
+    const sha = "0123456789abcdef0123456789abcdef01234567";
+    const ci = {
+      kind: "githubCi",
+      repo: "acme/web",
+      number: 7,
+      sha,
+      event: "completed",
+      outcome: "failure",
+      current: true,
+    } as const;
+    const origin = {
+      kind: "watch",
+      watchId: "w1",
+      eventId: "b1",
+      name: "CI done",
+      count: 1,
+      ci,
+    } as const;
+    render({
+      id: "watch-turn",
+      role: "user",
+      blocks: [{ kind: "text", text: "Look at the failing job." }],
+      promptOrigin: origin,
+    });
+    const row = () =>
+      [...container.querySelectorAll("button")].find((button) =>
+        button
+          .getAttribute("aria-label")
+          ?.startsWith("GitHub CI Watch: CI done:"),
+      );
+    expect(row()).toBeDefined();
+    act(() => row()!.click());
+    expect(container.textContent).toContain("CI observed");
+    expect(container.textContent).toContain(
+      "Finished with a failure at 0123456789ab (when created)",
+    );
+    const links = () =>
+      [...container.querySelectorAll('a[href^="https://"]')].map((link) =>
+        link.getAttribute("href"),
+      );
+    expect(links()).toEqual([
+      `https://github.com/acme/web/commit/${sha}`,
+      "https://github.com/acme/web/pull/7",
+    ]);
+
+    for (const bad of [
+      { ...ci, sha: "main" },
+      { ...ci, repo: "https://untrusted.test/x" },
+      { ...ci, outcome: "pending" },
+    ]) {
+      render({
+        id: "watch-turn",
+        role: "user",
+        blocks: [{ kind: "text", text: "Look at the failing job." }],
+        promptOrigin: { ...origin, ci: bad as unknown as typeof ci },
+      });
+      if (!container.textContent?.includes("CI observed"))
+        act(() => row()!.click());
+      expect(links()).toEqual([]);
+    }
+  });
+
   function scheduledMessage(scheduleId: string): DisplayMessage {
     return {
       id: `scheduled-turn-${scheduleId}`,

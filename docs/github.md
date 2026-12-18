@@ -224,7 +224,14 @@ operation:
 A GitHub pull request Watch reads on the pull-request lane
 ([GitHub pull request state](watches.md#github-pull-request-state)). Through the
 gateway's PAT-request config it binds the requested lane and the account
-`GET /user` proved, not the credential the edge chose for the request.
+`GET /user` proved, not the credential the edge chose for the request. Its CI
+evidence for one commit
+([CI evidence reads](pull-requests.md#ci-evidence-reads)) uses the same lane and
+the two existing routes the edge already allows, `commits/{oid}/check-runs` and
+`commits/{oid}/status` with a lowercase commit and `per_page=100`; it adds no
+route. A GitHub CI Watch ([GitHub CI outcome](watches.md#github-ci-outcome))
+sends only these: `GET /user`, the pull request read when it follows one, and
+that check-runs and status pair.
 
 **`github_download_file`** (client mode: on the edge; server mode: on
 `github.token`) saves one whole file as a session attachment, checked against

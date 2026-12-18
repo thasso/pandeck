@@ -131,11 +131,11 @@ it("waits for the topic, shows only this session's Watches and links each to its
   render(undefined);
   expect(host.textContent).toContain("Loading Watches");
   expect(host.textContent).not.toContain(
-    "when a Jira comment, Slack reply or GitHub pull request change arrives",
+    "when a Jira comment, Slack reply, GitHub pull request change or CI outcome arrives",
   );
   render([elsewhere]);
   expect(host.textContent).toContain(
-    "when a Jira comment, Slack reply or GitHub pull request change arrives",
+    "when a Jira comment, Slack reply, GitHub pull request change or CI outcome arrives",
   );
   expect(host.textContent).not.toContain(elsewhere.name);
   render([watch, elsewhere]);
@@ -580,4 +580,82 @@ it("sends a GitHub pull request's exact fields, refuses a link in place, and nev
   select("source", "github");
   expect(named("repo")!.value).toBe(" acme/web ");
   expect(named("number")!.value).toBe("7");
+});
+
+it("sends a CI Watch's chosen target only, lowercased, and refuses a short SHA in place", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  const sha = "0123456789ABCDEF0123456789abcdef01234567";
+  select("source", "ci");
+  expect(named("repo")).toBeNull();
+  expect(form.textContent).toContain("Follow a pull request");
+  named("name")!.value = "CI failed";
+  named("prompt")!.value = "Look at the failing job.";
+  typeInto(bySuffix<HTMLInputElement>("ci-repo")!, " acme/web ");
+  typeInto(bySuffix<HTMLInputElement>("ci-number")!, "7");
+  expect(bySuffix("ci-sha")).toBeNull();
+  // Switch to a commit: the number stays in the draft but never travels.
+  select("ci-target", "commit");
+  expect(bySuffix("ci-number")).toBeNull();
+  typeInto(bySuffix<HTMLInputElement>("ci-sha")!, sha.slice(0, 12));
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  const shaInput = bySuffix<HTMLInputElement>("ci-sha")!;
+  expect(shaInput.getAttribute("aria-invalid")).toBe("true");
+  expect(form.textContent).toContain("full 40-character commit SHA");
+  typeInto(shaInput, sha);
+  expect(shaInput.getAttribute("aria-invalid")).toBeNull();
+  select("ci-event", "completed");
+  select("ci-start", "includeCurrent");
+  expect(form.textContent).toContain("All checks finished");
+  submit();
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubCi",
+    name: "CI failed",
+    repo: "acme/web",
+    sha: sha.toLowerCase(),
+    event: "completed",
+    start: "includeCurrent",
+    frequency: "once",
+    prompt: "Look at the failing job.",
+  });
+  // Back to the pull request: only the number goes.
+  select("ci-target", "pullRequest");
+  expect(bySuffix<HTMLInputElement>("ci-number")!.value).toBe("7");
+  submit();
+  expect(changeWatch).toHaveBeenCalledTimes(2);
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubCi",
+    name: "CI failed",
+    repo: "acme/web",
+    number: 7,
+    event: "completed",
+    start: "includeCurrent",
+    frequency: "once",
+    prompt: "Look at the failing job.",
+  });
+  const [sent] = changeWatch.mock.lastCall as unknown as [object];
+  expect(Object.keys(sent)).not.toContain("sha");
 });

@@ -46,8 +46,10 @@ import {
 import { scheduleTargetShapeError } from "@assistant/shared/schedules";
 import { isJiraMutationItemIndex } from "@assistant/shared/jiraMutation";
 import {
+  GITHUB_CI_WATCH_EVENTS,
   GITHUB_WATCH_EVENTS,
   githubWatchRepo,
+  githubWatchSha,
   isGithubWatchNumber,
   SLACK_CHANNEL_ID,
   SLACK_TS,
@@ -304,17 +306,21 @@ const GITHUB_CREATE_KEYS = new Set([
   "event",
   "start",
 ]);
+const GITHUB_CI_CREATE_KEYS = new Set([...GITHUB_CREATE_KEYS, "sha"]);
 
 /** One source's fields only: a create mixing sources' fields is refused. */
 function watchCreateShape(command: Record<string, unknown>): boolean {
   const slack = command.source === "slackThreadReply";
   const github = command.source === "githubPullRequestState";
-  if (command.source !== undefined && !slack && !github) return false;
-  const keys = github
-    ? GITHUB_CREATE_KEYS
-    : slack
-      ? SLACK_CREATE_KEYS
-      : JIRA_CREATE_KEYS;
+  const ci = command.source === "githubCi";
+  if (command.source !== undefined && !slack && !github && !ci) return false;
+  const keys = ci
+    ? GITHUB_CI_CREATE_KEYS
+    : github
+      ? GITHUB_CREATE_KEYS
+      : slack
+        ? SLACK_CREATE_KEYS
+        : JIRA_CREATE_KEYS;
   if (Object.keys(command).some((key) => !keys.has(key))) return false;
   const settings =
     typeof command.sessionId === "string" &&
@@ -329,6 +335,16 @@ function watchCreateShape(command: Record<string, unknown>): boolean {
       (typeof command.expiresAtMs === "number" &&
         Number.isSafeInteger(command.expiresAtMs)));
   if (!settings) return false;
+  if (ci)
+    return (
+      githubWatchRepo(command.repo) !== undefined &&
+      (command.number === undefined) !== (command.sha === undefined) &&
+      (command.number === undefined || isGithubWatchNumber(command.number)) &&
+      (command.sha === undefined ||
+        githubWatchSha(command.sha) !== undefined) &&
+      GITHUB_CI_WATCH_EVENTS.some((event) => event === command.event) &&
+      (command.start === "now" || command.start === "includeCurrent")
+    );
   if (github)
     return (
       githubWatchRepo(command.repo) !== undefined &&

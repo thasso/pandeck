@@ -14,12 +14,17 @@ import {
 } from "@assistant/shared/jiraMutation";
 import {
   githubWatchRepo,
+  githubWatchSha,
   isGithubWatchNumber,
   jiraSiteOf,
   SLACK_CHANNEL_ID,
   SLACK_TS,
   SLACK_USER_ID,
   watchEnded,
+  type GithubCiEventRef,
+  type GithubCiWatchCreate,
+  type GithubCiWatchEvent,
+  type GithubCiWatchTarget,
   type GithubPullRequestWatchCreate,
   type GithubPullRequestWatchEvent,
   type GithubPullRequestWatchSource,
@@ -87,9 +92,47 @@ export function githubWatchLocator(
   return `${source.repo}#${source.number}`;
 }
 
+export const GITHUB_CI_EVENT_LABEL: Record<GithubCiWatchEvent, string> = {
+  failed: "First failure",
+  completed: "All checks finished",
+  succeeded: "All checks passed",
+};
+
+const CI_OUTCOME_LABEL: Record<GithubCiEventRef["outcome"], string> = {
+  failing: "Failed while other checks still ran",
+  failure: "Finished with a failure",
+  success: "All checks passed",
+};
+
+/** What a CI match saw, saying whether every check had finished. */
+export function githubCiOutcomeLabel(outcome: unknown): string | undefined {
+  return typeof outcome === "string" && Object.hasOwn(CI_OUTCOME_LABEL, outcome)
+    ? CI_OUTCOME_LABEL[outcome as GithubCiEventRef["outcome"]]
+    : undefined;
+}
+
+/** A commit as the surfaces name it: its first 12 hex digits. */
+export function shortCommit(sha: string): string {
+  return sha.slice(0, 12);
+}
+
+/**
+ * `owner/repo#number` for a followed pull request, `owner/repo@sha` for a
+ * pinned commit. The short form is a label only; detail and review show the
+ * full SHA.
+ */
+export function githubCiLocator(
+  source: { repo: string } & GithubCiWatchTarget,
+): string {
+  return source.sha !== undefined
+    ? `${source.repo}@${shortCommit(source.sha)}`
+    : `${source.repo}#${source.number}`;
+}
+
 export function watchSourceLabel(source: WatchSummary["source"]): string {
   if (source.kind === "githubPullRequestState")
     return githubWatchLocator(source);
+  if (source.kind === "githubCi") return `CI ${githubCiLocator(source)}`;
   return source.kind === "jiraComment" ? source.issueKey : "Slack thread";
 }
 
@@ -367,4 +410,58 @@ export function githubWatchFields(
     event: draft.event,
     start: draft.start,
   };
+}
+
+/** The GitHub CI fields of the create form, as typed. */
+export interface GithubCiWatchDraft {
+  repo: string;
+  target: "pullRequest" | "commit";
+  number: string;
+  sha: string;
+  event: GithubCiWatchEvent;
+  start: GithubCiWatchCreate["start"];
+}
+
+/**
+ * The GitHub CI create fields a draft gives, or the first field that can't
+ * be sent and why. Only the chosen target's field is sent, so a number or
+ * SHA typed before switching never travels hidden.
+ */
+export function githubCiWatchFields(
+  draft: GithubCiWatchDraft,
+):
+  | (GithubCiWatchCreate extends infer C
+      ? C extends GithubCiWatchCreate
+        ? Pick<C, "source" | "repo" | "number" | "sha" | "event" | "start">
+        : never
+      : never)
+  | { error: string; field: "repo" | "number" | "sha" } {
+  const repo = draft.repo.trim();
+  if (!githubWatchRepo(repo))
+    return {
+      field: "repo",
+      error:
+        "Enter the repository as owner/repo, like octo-org/web, not a link.",
+    };
+  const settings = {
+    source: "githubCi" as const,
+    repo,
+    event: draft.event,
+    start: draft.start,
+  };
+  if (draft.target === "commit") {
+    const sha = githubWatchSha(draft.sha.trim());
+    if (!sha)
+      return {
+        field: "sha",
+        error:
+          "Enter the full 40-character commit SHA, not a branch, tag or short SHA.",
+      };
+    return { ...settings, sha };
+  }
+  const digits = draft.number.trim();
+  const number = /^[1-9]\d{0,15}$/.test(digits) ? Number(digits) : NaN;
+  if (!isGithubWatchNumber(number))
+    return { field: "number", error: "Enter the pull request number." };
+  return { ...settings, number };
 }

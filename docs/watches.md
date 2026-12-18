@@ -1,12 +1,13 @@
 # Session Watches
 
-A Watch checks an exact Jira issue, Slack thread or GitHub pull request and
-prompts the existing session when it finds a match. To add a Watch, open a
-session's inspector and choose **Watches → Add Watch**, then pick Jira issue
-comments, Slack thread replies or GitHub pull request state. The inspector shows
-the last check, newest batch of matches, errors and delivery status. It also
-lets you pause, resume or remove a Watch. All Watches across sessions are on the
-Watches page; see [Managing Watches](#managing-watches). Agents can
+A Watch checks an exact Jira issue, Slack thread, GitHub pull request or GitHub
+commit and prompts the existing session when it finds a match. To add a Watch,
+open a session's inspector and choose **Watches → Add Watch**, then pick Jira
+issue comments, Slack thread replies, GitHub pull request state or GitHub CI
+outcome. The inspector shows the last check, newest batch of matches, errors and
+delivery status. It also lets you pause, resume or remove a Watch. All Watches
+across sessions are on the Watches page; see
+[Managing Watches](#managing-watches). Agents can
 [propose Watches](#agent-tools) for existing sessions. Watches never create
 sessions.
 
@@ -225,6 +226,94 @@ account. The turn's marked untrusted context says which change a check saw and
 when, not the pull request's current state, and grants no authority over the
 pull request.
 
+## GitHub CI outcome
+
+A CI Watch waits for one CI outcome on GitHub.com: **First failure**, **All
+checks finished** or **All checks passed**. It either follows an open pull
+request's head, wherever later pushes move it, or stays on one commit. To add
+one, choose **GitHub CI outcome** in the create form, enter the repository as
+exactly `owner/repo`, then pick **Follow a pull request** with its number or
+**This commit** with the full 40-character SHA. A branch, tag, short SHA or link
+is refused on its field before any request; the SHA is lowercased. Only the
+chosen target is sent, so a number typed before switching to a commit never
+travels. Source, outcome, target and start can't be edited later.
+
+Each check reads the commit's CI evidence
+([CI evidence reads](pull-requests.md#ci-evidence-reads)): the latest check runs
+and the combined status, one page each, never workflow runs, jobs, branch
+protection or merge readiness. That gives one outcome:
+
+| Outcome | Meaning                                     |
+| ------- | ------------------------------------------- |
+| none    | no check runs or statuses yet               |
+| pending | something still runs and nothing failed     |
+| failing | something failed while something still runs |
+| failure | everything finished and something failed    |
+| success | everything finished and nothing failed      |
+
+Skipped and neutral checks count as passed; cancelled, timed out, action
+required, startup failure and stale ones, and a failed or errored status, as
+failed. **First failure** holds at failing or failure, **All checks finished**
+at failure or success, **All checks passed** at success. A missing, truncated,
+contradictory or paged answer is an error, never an empty or green outcome.
+
+The Watch saves the commit and outcome of the last verified check. A check
+matches when the outcome holds now and the commit changed, or it didn't hold at
+the saved check, or, for **All checks finished**, the finished outcome changed
+(failure after a rerun turns green, or the reverse). So **First failure** fires
+once per failure and not again when the remaining checks finish, and a new head
+that fails again matches again. Once and Continuous apply as usual. The match
+and its marked untrusted context name the full commit, the outcome, whether all
+checks had finished, the check time and, when following, the pull request.
+
+**Follow a pull request** needs an open pull request; creating one on a closed
+or merged pull request is refused, and the form suggests watching a commit
+instead. Each check reads the pull request first, through the same lifecycle
+read as a pull request state Watch. A merge or close ends the Watch without a
+match and says which one. An open pull request with no readable head is an
+error. When the head's outcome matches, the pull request is read once more: if
+it is still open at the same head the match is saved; if it closed or merged
+meanwhile, every CI Watch following it in that check ends, matching or not,
+except one edited, paused, removed or expired during that read, which sees the
+pull request at its next check; if the head moved the match is dropped, the
+saved commit and outcome stay, and the new head is checked at the next ordinary
+check. A nonmatching check sends no second read. **This commit** never reads a
+pull request and never ends by itself.
+
+**Outcomes from now** records the commit and outcome seen at creation, or at
+execution for an approved create. **Include the current outcome** also matches
+at creation when the current outcome already holds, and that match is marked
+"when created". Creation reads the pull request (when following), then the CI
+evidence, then the pull request again, and refuses when it closed or moved in
+between. Creation, binding and failures follow the pull request state Watch: it
+binds the route, the proven account ID, the repository's numeric ID and, when
+following, the pull request's node ID on the server. A check whose CI evidence
+names another repository ID, or whose pull request has another node ID, fails
+with a fixed message and keeps the saved state. An approval pins the same, never
+the head or the outcome: execution starts from what it reads then.
+
+CI Watches share the pull request state Watches' polling: about every five
+minutes, six groups per tick, two at a time, within the two-minute deadline, the
+same backoff, throttle hold and budget reserve. A followed pull request is one
+group with every pull request state Watch on it; each pinned commit is its own
+group. Within a tick one account proof serves every group on the route, and one
+check-runs and status pair serves every Watch on the same commit, whether it
+follows a pull request or pins that commit. A pull request group sends one
+`GET /user`, one pull request read, one pair per head and, only on a match, one
+confirmation read. A Watch that fails, is throttled or is paused while its read
+is out keeps its saved commit and outcome.
+
+Polling sees snapshots, not events. An outcome that comes and goes between
+checks, during a pause or delivery, or while the server is down isn't seen; a
+check registered after a read is not in it; a rerun ending in the same outcome
+looks unchanged; and the two requests are not one atomic snapshot. A pull
+request that merged before a check ends a following Watch even if its last head
+went green meanwhile. Resuming rechecks the account and compares the next check
+with the saved commit and outcome. Delivery proves the account again and reads
+nothing else; a match saved at one head is delivered as that head, even after
+later pushes. A CI Watch never merges, reruns or changes anything, and its
+context grants no such authority.
+
 ## Watch for replies
 
 When an approved Jira card has posted a comment, that comment's row offers
@@ -414,8 +503,8 @@ The inspector rows link each name to that detail.
   the Watch. The create dialog's fields lock while its create is pending.
 - **History** keeps the newest 20 match batches per Watch, each with its time,
   count, up to three comment or reply links (or the pull request and the change
-  seen) and latest delivery outcome. No bodies or author names. Removing a Watch
-  drops its history.
+  seen, or the commit and CI outcome seen) and latest delivery outcome. No
+  bodies or author names. Removing a Watch drops its history.
 
 Pause, resume, edit and remove work from any connection for a Watch whose
 session the user can see, archived sessions included, without opening the
@@ -477,11 +566,17 @@ create names `source: "githubPullRequestState"` with the repository, number,
 event and start; it proves the account and reads the pull request before
 proposing, pins that route, account and node ID on the server, and at execution
 accepts only them and reads the state again
-([GitHub pull request state](#github-pull-request-state)). Resume rechecks the
-Watch's own Jira, Slack or GitHub account before enabling it. An edit, pause or
-removal needs no Jira, Slack or GitHub call and never changes the source or its
-authority. An approval, read or comment in one integration never authorizes a
-Watch on another. None of these operations writes to Jira, Slack or GitHub.
+([GitHub pull request state](#github-pull-request-state)). A CI create names
+`source: "githubCi"` with the repository, exactly one of `number` or a full
+`sha`, the event (`failed`, `completed` or `succeeded`) and start; it proves the
+account and reads the pull request and CI evidence before proposing, pins the
+route, account, repository ID and, when following, node ID on the server, and at
+execution accepts only them and reads again
+([GitHub CI outcome](#github-ci-outcome)). Resume rechecks the Watch's own Jira,
+Slack or GitHub account before enabling it. An edit, pause or removal needs no
+Jira, Slack or GitHub call and never changes the source or its authority. An
+approval, read or comment in one integration never authorizes a Watch on
+another. None of these operations writes to Jira, Slack or GitHub.
 
 Watches travel as the `watches` [state topic](state-sync.md), held by every
 connection. Its items are summaries: no prompt, author filter or starting point.

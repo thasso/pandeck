@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import {
   watchHasPendingMatch,
+  type GithubCiOutcome,
+  type GithubCiWatchSource,
   type GithubPullRequestWatchSource,
   type JiraWatchSource,
   type SlackThreadWatchSource,
@@ -29,8 +31,13 @@ export interface JiraWatchCursor {
 type SlackWatchCursor = { ts: string };
 /** The last pull request state a GitHub Watch proved; merged is final. */
 export type GithubWatchCursor = { prState: "open" | "closed" | "merged" };
+/**
+ * The last CI outcome a GitHub CI Watch proved, and the exact commit it was
+ * seen at: the observation, never the pull request's head now.
+ */
+export type GithubCiWatchCursor = { sha: string; outcome: GithubCiOutcome };
 export type WatchCursor =
-  JiraWatchCursor | SlackWatchCursor | GithubWatchCursor;
+  JiraWatchCursor | SlackWatchCursor | GithubWatchCursor | GithubCiWatchCursor;
 type DefinitionSettings = Pick<
   WatchSummary,
   "name" | "frequency" | "expiresAtMs"
@@ -54,16 +61,33 @@ export type SlackWatchDefinition = DefinitionSettings & {
  */
 export type GithubWatchDefinition = DefinitionSettings & {
   source: GithubPullRequestWatchSource;
-  authority: {
-    route: "local-pat" | "gateway-app" | "gateway-pat";
-    accountId: number;
-    login: string;
-  };
+  authority: GithubWatchAuthority;
   pullRequestNodeId: string;
 };
 
+type GithubWatchAuthority = {
+  route: "local-pat" | "gateway-app" | "gateway-pat";
+  accountId: number;
+  login: string;
+};
+
+/**
+ * Like {@link GithubWatchDefinition}, plus GitHub's numeric repository ID
+ * proven at creation. Only a Watch following a pull request pins its node
+ * ID; a pinned commit has no pull request. Private, like the rest.
+ */
+export type GithubCiWatchDefinition = DefinitionSettings & {
+  source: GithubCiWatchSource;
+  authority: GithubWatchAuthority;
+  repositoryId: number;
+  pullRequestNodeId?: string;
+};
+
 export type WatchDefinition =
-  JiraWatchDefinition | SlackWatchDefinition | GithubWatchDefinition;
+  | JiraWatchDefinition
+  | SlackWatchDefinition
+  | GithubWatchDefinition
+  | GithubCiWatchDefinition;
 
 type Progress = Pick<
   WatchSummary,
@@ -109,6 +133,11 @@ export type GithubWatchRecord = WatchRecord & {
   progress: Progress & { cursor: GithubWatchCursor };
 };
 
+export type GithubCiWatchRecord = WatchRecord & {
+  definition: GithubCiWatchDefinition;
+  progress: Progress & { cursor: GithubCiWatchCursor };
+};
+
 export function isJiraWatch(row: WatchRecord): row is JiraWatchRecord {
   return (
     row.definition.source.kind === "jiraComment" &&
@@ -128,6 +157,20 @@ export function isGithubWatch(row: WatchRecord): row is GithubWatchRecord {
     row.definition.source.kind === "githubPullRequestState" &&
     "prState" in row.progress.cursor
   );
+}
+
+export function isGithubCiWatch(row: WatchRecord): row is GithubCiWatchRecord {
+  return (
+    row.definition.source.kind === "githubCi" &&
+    "outcome" in row.progress.cursor
+  );
+}
+
+/** Either kind of GitHub Watch: both poll, hold and deliver on one arm. */
+export function isGithubSourceWatch(
+  row: WatchRecord,
+): row is GithubWatchRecord | GithubCiWatchRecord {
+  return isGithubWatch(row) || isGithubCiWatch(row);
 }
 
 interface Row {
@@ -286,13 +329,14 @@ function createSlack(
 
 /**
  * Internal only: the caller proved the account, the pull request and its
- * state at admission. The baseline is that state, checked again after one
- * interval; a match owed at creation is pending in the same transaction.
+ * state (or the commit's CI outcome) at admission. The baseline is that
+ * observation, checked again after one interval; a match owed at creation
+ * is pending in the same transaction.
  */
 function createGithub(
   sessionId: string,
-  definition: GithubWatchDefinition,
-  cursor: GithubWatchCursor,
+  definition: GithubWatchDefinition | GithubCiWatchDefinition,
+  cursor: GithubWatchCursor | GithubCiWatchCursor,
   now: number,
   nextCheckAtMs: number,
   match?: WatchMatchBatch,
@@ -469,7 +513,11 @@ function summaryOf({
               channelId: source.channelId,
               threadTs: source.threadTs,
             }
-          : { kind: source.kind, repo: source.repo, number: source.number },
+          : source.kind === "githubCi"
+            ? source.number !== undefined
+              ? { kind: source.kind, repo: source.repo, number: source.number }
+              : { kind: source.kind, repo: source.repo, sha: source.sha }
+            : { kind: source.kind, repo: source.repo, number: source.number },
     frequency: definition.frequency,
     ...(definition.expiresAtMs === undefined
       ? {}

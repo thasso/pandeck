@@ -13,6 +13,9 @@ import type {
 import type { WatchSummary } from "@assistant/shared/watches";
 import {
   activeWatchesForSession,
+  githubCiLocator,
+  githubCiOutcomeLabel,
+  githubCiWatchFields,
   githubWatchFields,
   localDateTimeValue,
   slackWatchFields,
@@ -384,5 +387,75 @@ describe("githubWatchFields", () => {
         number: 7,
       }),
     ).toBe("acme/web#7");
+  });
+});
+
+describe("githubCiWatchFields", () => {
+  const sha = "0123456789ABCDEF0123456789abcdef01234567";
+  const draft = {
+    repo: " acme/web ",
+    target: "pullRequest" as const,
+    number: " 42 ",
+    sha: "",
+    event: "failed" as const,
+    start: "now" as const,
+  };
+
+  it("sends only the chosen target: a number to follow, or the full SHA lowercased", () => {
+    expect(githubCiWatchFields({ ...draft, sha })).toEqual({
+      source: "githubCi",
+      repo: "acme/web",
+      number: 42,
+      event: "failed",
+      start: "now",
+    });
+    expect(
+      githubCiWatchFields({
+        ...draft,
+        target: "commit",
+        sha: ` ${sha} `,
+        event: "succeeded",
+        start: "includeCurrent",
+      }),
+    ).toEqual({
+      source: "githubCi",
+      repo: "acme/web",
+      sha: sha.toLowerCase(),
+      event: "succeeded",
+      start: "includeCurrent",
+    });
+  });
+
+  it("refuses links, short SHAs, branch names and bad numbers on their own field", () => {
+    for (const [patch, field] of [
+      [{ repo: "https://github.com/acme/web" }, "repo"],
+      [{ repo: "acme" }, "repo"],
+      [{ number: "#42" }, "number"],
+      [{ number: "0" }, "number"],
+      [{ number: "" }, "number"],
+      [{ target: "commit", sha: sha.slice(0, 12) }, "sha"],
+      [{ target: "commit", sha: "main" }, "sha"],
+      [{ target: "commit", sha: `${sha}0` }, "sha"],
+      [{ target: "commit", sha: "" }, "sha"],
+    ] as const)
+      expect(githubCiWatchFields({ ...draft, ...patch })).toMatchObject({
+        field,
+      });
+  });
+
+  it("names a followed pull request and a pinned commit, and labels only known outcomes", () => {
+    expect(githubCiLocator({ repo: "acme/web", number: 7 })).toBe("acme/web#7");
+    expect(githubCiLocator({ repo: "acme/web", sha: sha.toLowerCase() })).toBe(
+      "acme/web@0123456789ab",
+    );
+    expect(
+      watchSourceLabel({ kind: "githubCi", repo: "acme/web", number: 7 }),
+    ).toBe("CI acme/web#7");
+    expect(githubCiOutcomeLabel("failing")).toBe(
+      "Failed while other checks still ran",
+    );
+    expect(githubCiOutcomeLabel("success")).toBe("All checks passed");
+    for (const outcome of ["pending", "none", "toString", 1, null])
+      expect(githubCiOutcomeLabel(outcome)).toBeUndefined();
   });
 });
