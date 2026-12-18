@@ -14,7 +14,7 @@ import type {
 import { listCredentialProfiles } from "./credentialProfiles.ts";
 import { sessionStore } from "./db/sessionStore.ts";
 import { getSettings } from "./settings.ts";
-import { saveSettings, settingsPatchForWrites } from "./settingsService.ts";
+import { saveSettingsUpdate } from "./settingsService.ts";
 import { pinnedSlotsForProfile } from "./settingsModelSlots.ts";
 
 /** Sessions durably bound to this account (they keep running even when it is disabled). */
@@ -51,26 +51,26 @@ export function listCredentialProfilesWithUsage(): CredentialProfileSummary[] {
  * were unpinned so the caller can report them. Pins never block deletion: they
  * fall back to automatic anyway, and refusing would make an account
  * undeletable until every slot had been repointed by hand.
+ *
+ * Which pins name the account is decided when the save runs, not here: in
+ * gateway client mode a cleanup waiting in the settings queue clears the pins
+ * that name the account when its turn comes, and reports exactly those. A pin
+ * another box changed meanwhile stays; one it set to this account meanwhile
+ * is cleared (Task-1656, F016). Only each such pin is written, cleared,
+ * through the ordinary settings write path, so normalization still applies
+ * and open Settings pages see the change.
  */
-export async function clearProfilePins(
+export function clearProfilePins(
   profileId: string,
 ): Promise<CredentialProfileSlotUsage[]> {
-  const settings = getSettings();
-  const cleared = pinnedSlotsForProfile(settings, profileId);
-  if (cleared.length === 0) return [];
-  // Only each pin naming the account is written, cleared, through the
-  // ordinary settings write path, so normalization still applies and open
-  // Settings pages see the change. Path-addressed: a save that waits in the
-  // gateway mode queue clears the pins in the settings it then finds, and
-  // never sends the rest of a slot's section as read here (F015 sweep).
-  await saveSettings(
-    settingsPatchForWrites(
-      cleared.map(({ key }) => ({
+  return saveSettingsUpdate((current) => {
+    const cleared = pinnedSlotsForProfile(current, profileId);
+    return {
+      writes: cleared.map(({ key }) => ({
         path: `${key}.credentialProfileId`,
         value: "",
       })),
-      settings,
-    ),
-  );
-  return cleared;
+      result: cleared,
+    };
+  });
 }

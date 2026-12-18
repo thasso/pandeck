@@ -38,7 +38,12 @@ import { testGoogleSettings, updateGoogleSettings } from "./googleSettings.ts";
 import { notifyIntegrationToolsChanged } from "./integrationToolChanges.ts";
 import { onboardingState } from "./onboarding.ts";
 import { testJiraSettings, updateJiraSettings } from "./jiraSettings.ts";
-import { getAppSections, getSettings, updateSettings } from "./settings.ts";
+import {
+  getAppSections,
+  getSettings,
+  updateSettings,
+  type AppSections,
+} from "./settings.ts";
 import { testSlackSettings, updateSlackSettings } from "./slackSettings.ts";
 import { testTempoSettings, updateTempoSettings } from "./tempoSettings.ts";
 import { appSettingsPatchError } from "./validateClientMessage.ts";
@@ -191,18 +196,78 @@ export function assistantChangeRotates(
  * this is the local save, persisting app sections before its first `await`.
  */
 export function saveSettings(patch: SettingsPatch): Promise<AppSettings> {
-  if (!settingsResolutionActive()) return saveSettingsLocally(patch);
   // A queued save runs later than its patch was built. Path-addressed writes
   // are applied again to the settings as they are then, so the rest of a
   // section copied at build time never reverts a save queued ahead (F005).
   // Only app sections are copied, so no integration file is read for it.
-  const patchNow = (): SettingsPatch => {
-    const writes = PATH_WRITES.get(patch);
-    return writes ? settingsPatchForWrites(writes, getAppSections()) : patch;
+  const writes = PATH_WRITES.get(patch);
+  return saveEvaluated(
+    writes
+      ? () => settingsPatchForWrites(writes, getAppSections())
+      : () => patch,
+  );
+}
+
+/** What a {@link saveSettingsUpdate} updater writes, and what the save answers. */
+export interface SettingsUpdateResult<T> {
+  writes: readonly SettingWrite[];
+  result: T;
+}
+
+/**
+ * Save what `update` decides from the app sections as they are when the save
+ * runs ([Task-1656](pa://task/1656)): in gateway client mode inside the
+ * settings queue, when this save's turn comes, so a change another box made
+ * while it waited is what it decides against; otherwise synchronously in this
+ * call. `update` runs exactly once and its writes land through
+ * {@link saveSettings}'s routing, applied to that same `current`. No writes:
+ * nothing is saved or announced. A throw from `update`, or a write
+ * {@link settingsPatchForWrites} refuses, rejects with nothing written.
+ * Resolves with `update`'s `result` once saved and announced.
+ */
+export async function saveSettingsUpdate<T>(
+  update: (current: AppSections) => SettingsUpdateResult<T>,
+): Promise<T> {
+  let result!: T;
+  await saveEvaluated(() => {
+    const current = getAppSections();
+    const outcome = update(current);
+    result = outcome.result;
+    return outcome.writes.length > 0
+      ? settingsPatchForWrites(outcome.writes, current)
+      : undefined;
+  });
+  return result;
+}
+
+/**
+ * The one save of {@link saveSettings} and {@link saveSettingsUpdate}:
+ * `evaluate` answers the patch, or `undefined` for nothing to save, and runs
+ * exactly once, where the save decides (a local save at the call, before its
+ * first `await`; a queued save when its task starts). Its throw rejects.
+ */
+function saveEvaluated(evaluate: () => SettingsPatch): Promise<AppSettings>;
+function saveEvaluated(
+  evaluate: () => SettingsPatch | undefined,
+): Promise<AppSettings | undefined>;
+function saveEvaluated(
+  evaluate: () => SettingsPatch | undefined,
+): Promise<AppSettings | undefined> {
+  const local = (): Promise<AppSettings | undefined> => {
+    const patch = evaluate();
+    return patch ? saveSettingsLocally(patch) : Promise.resolve(undefined);
   };
+  if (!settingsResolutionActive()) {
+    try {
+      return local();
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  }
   return saveActive(
     () => {
-      const now = patchNow();
+      const now = evaluate();
+      if (!now) return undefined;
       const appPatch: Partial<AppSettings> = {};
       const integrationPatches: [IntegrationKey, Record<string, unknown>][] =
         [];
@@ -215,7 +280,7 @@ export function saveSettings(patch: SettingsPatch): Promise<AppSettings> {
       return { appPatch, integrationPatches };
     },
     INTEGRATION_WRITERS as Record<IntegrationKey, (patch: unknown) => unknown>,
-    () => saveSettingsLocally(patchNow()),
+    local,
   );
 }
 

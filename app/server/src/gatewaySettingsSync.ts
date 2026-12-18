@@ -662,21 +662,29 @@ const APP_VALUE_PATHS = SETTINGS_REGISTRY.filter(
 
 /**
  * An active-mode save (AC5-AC9): each changed leaf to where it lives.
- * `patches` answers the patch when the task starts (path-addressed writes
- * are applied to the settings as they are then, F005); `plain` is today's
- * save, for a task that finds resolution inactive.
+ * Exactly one of `patches` and `plain` runs, when the task starts, so a save
+ * decides what to write from the settings as they are then (Task-1656).
+ * `patches` answers the patch, or `undefined` when there is nothing to save:
+ * the task then writes nothing, leaves the baseline and every effect to the
+ * reconcile of whatever changed meanwhile, and resolves `undefined`. `plain`
+ * is the local save, for a task that finds resolution inactive. A throw from
+ * either rejects this save only, with nothing written.
  */
 export function saveActive(
-  patches: () => {
-    appPatch: Partial<AppSettings>;
-    integrationPatches: [IntegrationSection, Record<string, unknown>][];
-  },
+  patches: () =>
+    | {
+        appPatch: Partial<AppSettings>;
+        integrationPatches: [IntegrationSection, Record<string, unknown>][];
+      }
+    | undefined,
   writers: Record<IntegrationSection, (patch: unknown) => unknown>,
-  plain: () => Promise<AppSettings>,
-): Promise<AppSettings> {
+  plain: () => Promise<AppSettings | undefined>,
+): Promise<AppSettings | undefined> {
   return enqueue(async () => {
     if (!activeNow()) return plain();
-    const { appPatch, integrationPatches } = patches();
+    const evaluated = patches();
+    if (!evaluated) return undefined;
+    const { appPatch, integrationPatches } = evaluated;
     const upserts: { id: string; value: unknown }[] = [];
     const overrides = new Map<string, unknown>();
     // A unit's leaves this box does not override yet, kept at the values it

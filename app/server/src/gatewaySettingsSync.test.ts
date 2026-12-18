@@ -54,6 +54,7 @@ import {
   announceSettingsWritten,
   onSettingsChanged,
   saveSettings,
+  saveSettingsUpdate,
   settingsPatchForWrites,
   type SettingsChange,
 } from "./settingsService.ts";
@@ -2260,5 +2261,368 @@ describe("F015 a queued server-built save sends only its own leaves", () => {
     ]);
     assert.equal(getSettings().permanentAssistant.name, "After");
     assert.equal(getSettings().sessionNaming.credentialProfileId, undefined);
+  });
+});
+
+/**
+ * Task-1656: an account cleanup queued behind earlier work decides which pins
+ * to clear from the settings it finds when it runs (F016), against the
+ * gateway's real store, reopened from disk.
+ */
+describe("Task-1656 a queued account cleanup clears the pins it finds when it runs", () => {
+  const SLOT = {
+    provider: "github-copilot",
+    modelId: "gpt-4.1",
+    thinkingLevel: "off",
+  };
+  /** Gateway entries for an unpinned slot, or one pinned to `account`. */
+  const slot = (key: string, account?: string): Record<string, unknown> => ({
+    [`${key}.provider`]: SLOT.provider,
+    [`${key}.modelId`]: SLOT.modelId,
+    [`${key}.thinkingLevel`]: SLOT.thinkingLevel,
+    ...(account ? { [`${key}.credentialProfileId`]: account } : {}),
+  });
+
+  /** Accounts A and B whose provider serves the slots' model. */
+  async function accounts() {
+    const profiles = await import("./credentialProfiles.ts");
+    const create = (name: string) => {
+      const profile = profiles.createCredentialProfile({
+        name,
+        provider: "openai-codex",
+      });
+      cleanups.push(() => {
+        if (profiles.credentialProfileSummaryById(profile.id))
+          profiles.deleteCredentialProfile(profile.id);
+      });
+      return profile.id;
+    };
+    return {
+      a: create("T1656 A"),
+      b: create("T1656 B"),
+      deleteAccount: (id: string) => profiles.deleteCredentialProfile(id),
+    };
+  }
+
+  /**
+   * A real gateway store initialized with `initial`, this box installed on
+   * it: every write this box sends goes into the store and echoes back.
+   */
+  async function realStore(initial: Record<string, unknown>) {
+    const { openSettingsProfiles } =
+      await import("./gateway/settingsProfiles.ts");
+    const dir = join(DATA_DIR, "t1656-gateway-store");
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const gateway = openSettingsProfiles(dir, () => {});
+    const user = "t1656-user";
+    const upserts = (values: Record<string, unknown>) =>
+      Object.entries(values).map(([id, value]) => ({
+        kind: "upsert" as const,
+        id,
+        value,
+      }));
+    assert.equal(gateway.apply(user, upserts(initial), "initialize").ok, true);
+    const port = fakePort(initial);
+    install(port.port);
+    await drain();
+    port.port.write = async (sent) => {
+      port.writes.push(sent);
+      assert.equal(
+        gateway.apply(
+          user,
+          upserts(Object.fromEntries(sent.map((u) => [u.id, u.value]))),
+        ).ok,
+        true,
+      );
+      port.push(Object.fromEntries(sent.map((u) => [u.id, u.value])));
+      return { applied: true };
+    };
+    return {
+      port,
+      /** Another box saves `values`; the gateway pushes them to this box. */
+      foreign(values: Record<string, unknown>) {
+        assert.equal(gateway.apply(user, upserts(values)).ok, true);
+        port.push(values);
+      },
+      /** The store's upserts as read back from disk. */
+      reopened(): Record<string, unknown> {
+        const snapshot = openSettingsProfiles(dir, () => {}).snapshot(user);
+        assert.equal(snapshot.ok, true);
+        return Object.fromEntries(
+          (snapshot.ok ? snapshot.events : []).flatMap((e) =>
+            e.kind === "upsert" ? [[e.id, e.value]] : [],
+          ),
+        );
+      },
+    };
+  }
+
+  const sortedIds = (writes: Upsert[][]) =>
+    writes.map((batch) =>
+      batch
+        .map((u) => ({ id: u.id, value: u.value }))
+        .sort((x, y) => x.id.localeCompare(y.id)),
+    );
+
+  test("T1 (F016) a slot another box repinned to B meanwhile keeps B and is not reported", async () => {
+    const { a, b, deleteAccount } = await accounts();
+    const store = await realStore({
+      ...slot("sessionNaming", a),
+      ...slot("commitAgent", a),
+    });
+    assert.equal(getSettings().sessionNaming.credentialProfileId, a);
+    const { clearProfilePins } = await import("./credentialProfileUsage.ts");
+    const release = await holdQueue();
+    deleteAccount(a);
+    const pending = clearProfilePins(a);
+    store.foreign({ "sessionNaming.credentialProfileId": b });
+    assert.equal(getSettings().sessionNaming.credentialProfileId, b);
+    await release();
+    const cleared = await pending;
+    await drain();
+    assert.deepEqual(
+      cleared.map((s) => s.key),
+      ["commitAgent"],
+    );
+    assert.deepEqual(store.port.writes, [
+      [{ id: "commitAgent.credentialProfileId", value: "" }],
+    ]);
+    const reopened = store.reopened();
+    assert.equal(reopened["sessionNaming.credentialProfileId"], b);
+    assert.equal(reopened["commitAgent.credentialProfileId"], "");
+    assert.equal(getSettings().sessionNaming.credentialProfileId, b);
+    assert.equal(getSettings().commitAgent.credentialProfileId, undefined);
+  });
+
+  test("T2a a pin to the account that landed while queued is cleared and reported", async () => {
+    const { a, b, deleteAccount } = await accounts();
+    const store = await realStore({
+      ...slot("sessionNaming", a),
+      ...slot("promptRefinement"),
+      ...slot("commitAgent", a),
+    });
+    const { clearProfilePins } = await import("./credentialProfileUsage.ts");
+    const release = await holdQueue();
+    deleteAccount(a);
+    const pending = clearProfilePins(a);
+    store.foreign({
+      "sessionNaming.credentialProfileId": b,
+      "promptRefinement.credentialProfileId": a,
+    });
+    assert.equal(getSettings().promptRefinement.credentialProfileId, a);
+    await release();
+    const cleared = await pending;
+    await drain();
+    assert.deepEqual(
+      cleared.map((s) => s.key),
+      ["promptRefinement", "commitAgent"],
+    );
+    assert.deepEqual(sortedIds(store.port.writes), [
+      [
+        { id: "commitAgent.credentialProfileId", value: "" },
+        { id: "promptRefinement.credentialProfileId", value: "" },
+      ],
+    ]);
+    const reopened = store.reopened();
+    assert.equal(reopened["sessionNaming.credentialProfileId"], b);
+    assert.equal(reopened["promptRefinement.credentialProfileId"], "");
+    assert.equal(reopened["commitAgent.credentialProfileId"], "");
+    assert.equal(getSettings().promptRefinement.credentialProfileId, undefined);
+  });
+
+  test("T2b a pin that landed while queued is cleared when nothing named the account at the call", async () => {
+    const { a, deleteAccount } = await accounts();
+    const store = await realStore({ ...slot("promptRefinement") });
+    const { clearProfilePins } = await import("./credentialProfileUsage.ts");
+    const release = await holdQueue();
+    deleteAccount(a);
+    const pending = clearProfilePins(a);
+    store.foreign({ "promptRefinement.credentialProfileId": a });
+    assert.equal(getSettings().promptRefinement.credentialProfileId, a);
+    await release();
+    const cleared = await pending;
+    await drain();
+    assert.deepEqual(
+      cleared.map((s) => s.key),
+      ["promptRefinement"],
+    );
+    assert.deepEqual(store.port.writes, [
+      [{ id: "promptRefinement.credentialProfileId", value: "" }],
+    ]);
+    assert.equal(store.reopened()["promptRefinement.credentialProfileId"], "");
+    assert.equal(getSettings().promptRefinement.credentialProfileId, undefined);
+  });
+
+  test("T3 nothing left to clear when it runs: no gateway write, nothing reported", async () => {
+    const { a, b, deleteAccount } = await accounts();
+    const store = await realStore({ ...slot("sessionNaming", a) });
+    const { clearProfilePins } = await import("./credentialProfileUsage.ts");
+    const release = await holdQueue();
+    deleteAccount(a);
+    const pending = clearProfilePins(a);
+    store.foreign({ "sessionNaming.credentialProfileId": b });
+    await release();
+    const cleared = await pending;
+    await drain();
+    assert.deepEqual(cleared, []);
+    assert.deepEqual(store.port.writes, []);
+    assert.equal(store.reopened()["sessionNaming.credentialProfileId"], b);
+    assert.equal(getSettings().sessionNaming.credentialProfileId, b);
+  });
+});
+
+/**
+ * Task-1656: `saveSettingsUpdate` evaluates its updater once, inside the
+ * queue task, against the settings found when the task starts.
+ */
+describe("Task-1656 a queued settings updater runs against the settings found at its turn", () => {
+  const grace = (value: number) => ({
+    path: "schedules.graceWindowMinutes",
+    value,
+  });
+
+  test("T5a/T5b the updater sees a value pushed while it waited, and runs exactly once", async () => {
+    const port = fakePort({ "schedules.graceWindowMinutes": 5 });
+    install(port.port);
+    await drain();
+    const release = await holdQueue();
+    const seen: number[] = [];
+    const pending = saveSettingsUpdate((current) => {
+      seen.push(current.schedules.graceWindowMinutes);
+      return {
+        writes: [grace(current.schedules.graceWindowMinutes + 1)],
+        result: current.schedules.graceWindowMinutes,
+      };
+    });
+    await Promise.resolve();
+    assert.deepEqual(seen, [], "not evaluated while it waits");
+    port.push({ "schedules.graceWindowMinutes": 7 });
+    await release();
+    assert.equal(await pending, 7);
+    await drain();
+    assert.deepEqual(seen, [7]);
+    assert.deepEqual(port.writes, [
+      [{ id: "schedules.graceWindowMinutes", value: 8 }],
+    ]);
+    assert.equal(getSettings().schedules.graceWindowMinutes, 8);
+  });
+
+  test("T5c a throwing updater rejects with nothing written, and the next save runs", async () => {
+    const port = fakePort({ "schedules.graceWindowMinutes": 5 });
+    install(port.port);
+    await drain();
+    const files = bytesOf(APP_SETTINGS_PATH, OVERRIDES_PATH);
+    const release = await holdQueue();
+    const failing = saveSettingsUpdate<string>(() => {
+      throw new Error("updater failed");
+    });
+    const next = saveSettingsUpdate((current) => ({
+      writes: [grace(current.schedules.graceWindowMinutes + 4)],
+      result: "next",
+    }));
+    await release();
+    await assert.rejects(failing, /updater failed/);
+    assert.equal(await next, "next");
+    await drain();
+    assert.deepEqual(port.writes, [
+      [{ id: "schedules.graceWindowMinutes", value: 9 }],
+    ]);
+    assert.deepEqual(bytesOf(APP_SETTINGS_PATH, OVERRIDES_PATH), files);
+  });
+
+  test("T5d an empty updater leaves a foreign change's effects to its reconcile", async () => {
+    const port = fakePort({ "permanentAssistant.modelId": "model-a" });
+    install(port.port);
+    await drain();
+    // Nothing to save and nothing pending: no write, no announcement.
+    heard.length = 0;
+    assert.equal(
+      await saveSettingsUpdate(() => ({ writes: [], result: "idle" })),
+      "idle",
+    );
+    assert.deepEqual(heard, []);
+    rotations.mockRejectedValue(new Error("rotation failed"));
+    const release = await holdQueue();
+    const pending = saveSettingsUpdate(() => ({ writes: [], result: "empty" }));
+    // Queued after the updater: the push's reconcile.
+    port.push({ "permanentAssistant.modelId": "model-b" });
+    heard.length = 0;
+    await release();
+    // A save that ran the effects itself would reject with "Settings saved,
+    // but restarting the Personal Assistant failed".
+    assert.equal(await pending, "empty");
+    await drain();
+    assert.deepEqual(port.writes, []);
+    assert.equal(rotations.mock.calls.length, 1, "rotated by the reconcile");
+    assert.equal(announced("permanentAssistant"), 1);
+  });
+
+  test("T5e a task that finds resolution inactive evaluates then and saves locally", async () => {
+    await saveSettings({
+      permanentAssistant: {
+        ...getSettings().permanentAssistant,
+        name: "Local",
+      },
+    });
+    const port = fakePort({ "permanentAssistant.name": "Gateway" });
+    install(port.port);
+    await drain();
+    assert.equal(getSettings().permanentAssistant.name, "Gateway");
+    const release = await holdQueue();
+    const seen: string[] = [];
+    const pending = saveSettingsUpdate((current) => {
+      seen.push(current.permanentAssistant.name);
+      return {
+        writes: [
+          {
+            path: "permanentAssistant.additionalInstructions",
+            value: `from ${current.permanentAssistant.name}`,
+          },
+        ],
+        result: current.permanentAssistant.name,
+      };
+    });
+    port.set({ capability: "unsupported" });
+    await release();
+    assert.equal(await pending, "Local");
+    await drain();
+    assert.deepEqual(seen, ["Local"]);
+    assert.deepEqual(port.writes, []);
+    assert.equal(
+      getSettings().permanentAssistant.additionalInstructions,
+      "from Local",
+    );
+  });
+
+  test("T5f a valid write followed by an invalid one writes nothing, and the next save runs", async () => {
+    const port = fakePort({
+      "schedules.graceWindowMinutes": 5,
+      "permanentAssistant.name": "Before",
+    });
+    install(port.port);
+    await drain();
+    const files = bytesOf(APP_SETTINGS_PATH, OVERRIDES_PATH);
+    const release = await holdQueue();
+    const invalid = saveSettingsUpdate(() => ({
+      writes: [grace(9), { path: "schedules.noSuchSetting", value: 1 }],
+      result: "invalid",
+    }));
+    const next = saveSettingsUpdate(() => ({
+      writes: [{ path: "permanentAssistant.name", value: "Next" }],
+      result: "next",
+    }));
+    heard.length = 0;
+    await release();
+    await assert.rejects(invalid, /Unknown setting: schedules.noSuchSetting/);
+    assert.equal(await next, "next");
+    await drain();
+    assert.deepEqual(port.writes, [
+      [{ id: "permanentAssistant.name", value: "Next" }],
+    ]);
+    assert.equal(getSettings().schedules.graceWindowMinutes, 5);
+    assert.equal(announced("schedules"), 0);
+    assert.deepEqual(bytesOf(APP_SETTINGS_PATH, OVERRIDES_PATH), files);
   });
 });

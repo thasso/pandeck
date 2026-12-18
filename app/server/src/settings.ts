@@ -670,7 +670,7 @@ function storedScheduleSettings(
 }
 
 /** The `AppSettings` sections `app.json` holds, integrations excluded. */
-type AppSections = Omit<
+export type AppSections = Omit<
   AppSettings,
   | "jira"
   | "confluence"
