@@ -1,5 +1,5 @@
 import type { PrAgentSettings } from "@assistant/shared";
-import { runOneShot } from "./harnesses/oneShot.ts";
+import { completeAnswerText, runOneShot } from "./harnesses/oneShot.ts";
 import {
   sourceRequiresEnterprise,
   type HelperSourceContext,
@@ -129,7 +129,8 @@ export async function generatePullRequestJson(
     sourceSessionIds,
     source.requiresEnterprise,
   );
-  const { text } = await runOneShot({
+  // A cut-off answer is never parsed: its failure is the error, not its JSON.
+  const run = await runOneShot({
     model: settings,
     thinkingLevel: settings.thinkingLevel,
     credentialProfileId: settings.credentialProfileId,
@@ -141,5 +142,5 @@ export async function generatePullRequestJson(
     timeoutMs: PR_TIMEOUT_MS,
     timeoutMessage: "Pull-request generation timed out.",
   });
-  return parsePrAgentJson(text);
+  return parsePrAgentJson(completeAnswerText(run));
 }

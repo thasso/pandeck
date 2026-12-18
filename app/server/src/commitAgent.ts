@@ -1,5 +1,5 @@
 import type { CommitAgentSettings } from "@assistant/shared";
-import { runOneShot } from "./harnesses/oneShot.ts";
+import { completeAnswerText, runOneShot } from "./harnesses/oneShot.ts";
 import {
   sourceRequiresEnterprise,
   type HelperSourceContext,
@@ -198,7 +198,8 @@ export async function generateCommitMessageJson(
     sourceSessionIds,
     source.requiresEnterprise,
   );
-  const { text } = await runOneShot({
+  // A cut-off answer is never parsed: its failure is the error, not its JSON.
+  const run = await runOneShot({
     model: settings,
     thinkingLevel: settings.thinkingLevel,
     credentialProfileId: settings.credentialProfileId,
@@ -210,5 +211,5 @@ export async function generateCommitMessageJson(
     timeoutMs: COMMIT_TIMEOUT_MS,
     timeoutMessage: "Commit message generation timed out.",
   });
-  return parseCommitAgentJson(text);
+  return parseCommitAgentJson(completeAnswerText(run));
 }

@@ -150,6 +150,23 @@ describe("registerPdfClaudeFallback", () => {
     assert.equal(state.called, true);
   });
 
+  test("a transcript without any text degrades to the low-text result, not an error", async () => {
+    updateSettings({
+      pdfConversion: { fallbackEnabled: true, ...CLAUDE_DEFAULTS },
+    });
+    const state = { called: false };
+    setClaudeSdkOneShotSeam(() => Promise.resolve(fakeSeam("", state)));
+    registerPdfClaudeFallback();
+
+    const result = await convertPdfToMarkdown({
+      bytes: buildTestPdf({ pages: 2 }),
+    });
+    assert.equal(state.called, true);
+    assert.equal(result.usedClaudeFallback, false);
+    assert.equal(result.lowText, true);
+    assert.match(result.note ?? "", /returned no text/);
+  });
+
   test("declines (no Claude call) when the fallback is disabled in settings", async () => {
     updateSettings({
       pdfConversion: { fallbackEnabled: false, ...CLAUDE_DEFAULTS },

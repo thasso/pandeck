@@ -39,7 +39,11 @@ import {
 } from "./memoryService.ts";
 import { searchMemory } from "./memorySelector.ts";
 import { accountOffersModel } from "../harnesses/models.ts";
-import { OneShotError, runOneShot } from "../harnesses/oneShot.ts";
+import {
+  completeAnswerText,
+  OneShotError,
+  runOneShot,
+} from "../harnesses/oneShot.ts";
 import {
   accountForSlot,
   ModelUnavailableOnAccountError,
@@ -84,7 +88,7 @@ const realRunner: MemoryProcessorRunner = {
     // Exact configured model only (no silent fallback); processorConfigStatus
     // gates the run so a missing model rarely throws. The Claude runner does
     // not read the run's reported cost, so Claude runs are not counted.
-    const { text, usage } = await runOneShot({
+    const run = await runOneShot({
       model: { provider: input.provider, modelId: input.modelId },
       thinkingLevel: input.thinkingLevel,
       credentialProfileId: input.credentialProfileId,
@@ -95,7 +99,9 @@ const realRunner: MemoryProcessorRunner = {
       timeoutMs: input.timeoutMs,
       timeoutMessage: "Memory processor timed out.",
     });
-    const costMicrosUsd = costMicros(usage.costUSD);
+    // A cut-off answer throws with its usage, which the failed run still counts.
+    const text = completeAnswerText(run);
+    const costMicrosUsd = costMicros(run.usage.costUSD);
     return { text, ...(costMicrosUsd !== undefined ? { costMicrosUsd } : {}) };
   },
 };

@@ -52,6 +52,8 @@ import {
   resetModelUnavailabilityForTests,
 } from "./modelUnavailability.ts";
 import {
+  completeAnswerText,
+  EmptyAnswerError,
   NoHelperModelError,
   OneShotError,
   runOneShot,
@@ -581,6 +583,79 @@ test("a failed run that wrote text returns it with the failure", async () => {
 
   assert.equal(result.text, "partial");
   assert.equal(result.failure, "The model stopped with aborted.");
+});
+
+test("a run that finished without any text throws naming the model, with its usage recorded, on either engine", async () => {
+  // Task-1654: a completed Codex answer holding only reasoning reached the
+  // commit agent as "" and surfaced as a JSON parse error.
+  vi.mocked(runPiOneShot).mockResolvedValue({
+    text: " \n",
+    usage: { inputTokens: 10, outputTokens: 7, costUSD: 0.01 },
+  });
+  await assert.rejects(
+    () => runOneShot(request({ record: { purpose: "p", title: "T" } })),
+    (err: unknown) =>
+      err instanceof EmptyAnswerError &&
+      err instanceof OneShotError &&
+      err.message ===
+        "openai-codex/fallback-model finished its answer without any text, so there is no answer to use." &&
+      err.usage.outputTokens === 7 &&
+      err.usage.costUSD === 0.01,
+  );
+  assert.deepEqual(
+    vi.mocked(sessionStore.createInternalUsageSession).mock.calls[0]?.[0].usage,
+    { inputTokens: 10, outputTokens: 7, costUSD: 0.01 },
+  );
+  // The account answered: an empty answer is not an account failure.
+  assert.equal(vi.mocked(reportAccountRunFailure).mock.calls.length, 0);
+  assert.equal(vi.mocked(reportAccountRunWorking).mock.calls.length, 1);
+
+  vi.mocked(runClaudeSdkOneShot).mockResolvedValue({
+    text: "",
+    usage: { outputTokens: 3 },
+  });
+  await assert.rejects(
+    () =>
+      runOneShot(
+        request({ model: { provider: "claude-sdk", modelId: "sonnet" } }),
+      ),
+    (err: unknown) =>
+      err instanceof EmptyAnswerError &&
+      err.message.startsWith("claude-sdk/sonnet finished its answer") &&
+      err.usage.outputTokens === 3,
+  );
+});
+
+test("an empty answer after an automatic retry carries both attempts' usage", async () => {
+  vi.mocked(runPiOneShot)
+    .mockResolvedValueOnce({
+      text: "",
+      usage: { inputTokens: 3 },
+      stopReason: "error",
+      errorMessage: "rate limited",
+    })
+    .mockResolvedValueOnce({ text: "", usage: { inputTokens: 5 } });
+  await assert.rejects(
+    runOneShot(request({ credentialProfileId: undefined })),
+    (err) => err instanceof EmptyAnswerError && err.usage.inputTokens === 8,
+  );
+});
+
+test("completeAnswerText refuses partial text with its failure and usage", () => {
+  assert.equal(completeAnswerText({ text: "whole", usage: {} }), "whole");
+  assert.throws(
+    () =>
+      completeAnswerText({
+        text: '{"status":"com',
+        usage: { outputTokens: 5 },
+        failure: "Our servers are currently overloaded",
+      }),
+    (err: unknown) =>
+      err instanceof OneShotError &&
+      !(err instanceof EmptyAnswerError) &&
+      err.message === "Our servers are currently overloaded" &&
+      err.usage.outputTokens === 5,
+  );
 });
 
 test("a pi run cut off at its output limit fails with the text it wrote", async () => {

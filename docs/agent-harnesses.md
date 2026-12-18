@@ -183,10 +183,15 @@ Four layers, each depending only on the ones below it:
      engine a model slot names and returns one result shape: text and
      `AgentUsage`. A run that failed without writing anything throws
      `OneShotError` (carrying its usage); one that failed after writing text
-     returns it with `failure` set, and the caller decides. A timeout or engine
-     exception throws a plain error and drops partial text. It records the
-     internal usage session itself when asked, for every run that reported its
-     usage (so not a timeout).
+     returns it with `failure` set, and the caller decides: a caller that parses
+     its answer (commit, PR, Task intake, memory) takes it through
+     `completeAnswerText`, which throws the failure with the usage instead of
+     handing over cut-off text. A run that finished without any text throws
+     `EmptyAnswerError`, a `OneShotError` naming the provider/model, so a
+     returned result always has text. A timeout or engine exception throws a
+     plain error and drops partial text. It records the internal usage session
+     itself when asked, for every run that reported its usage (so not a
+     timeout).
    - The models port (`harnesses/models.ts`) lists the models the pickers offer
      (`pickerModels`) and an account can run (`modelsForAccount`), answers
      whether an account offers an exact model (`accountOffersModel`), and

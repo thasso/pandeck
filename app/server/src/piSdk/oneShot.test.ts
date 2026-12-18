@@ -247,6 +247,59 @@ test("AC10: a leased Codex one-shot runs on the port's runtime, rebased onto the
   );
 });
 
+test("a leased Codex answer that completes with only reasoning reaches the one-shot as no text, its usage kept, over one SSE request", async () => {
+  // Task-1654: the shape behind the commit agent's empty answer. pi reports
+  // it as a complete turn; `runOneShot` is what refuses it.
+  const reasoning = {
+    type: "reasoning",
+    id: "rs_fake",
+    summary: [],
+    encrypted_content: "fake",
+  };
+  const response = (status: string, output: unknown[]) => ({
+    id: "resp_fake",
+    object: "response",
+    status,
+    model: "fake",
+    output,
+    usage: {
+      input_tokens: 10,
+      output_tokens: 7,
+      total_tokens: 17,
+      input_tokens_details: { cached_tokens: 0 },
+      output_tokens_details: { reasoning_tokens: 7 },
+    },
+  });
+  const events = [
+    { type: "response.created", response: response("in_progress", []) },
+    { type: "response.output_item.done", output_index: 0, item: reasoning },
+    {
+      type: "response.completed",
+      response: response("completed", [reasoning]),
+    },
+  ];
+  respond = (_seen, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(
+      events
+        .map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`)
+        .join(""),
+    );
+  };
+  const result = await leasedRun({
+    ...catalogModel("openai-codex", CODEX_MODEL_ID),
+    reasoning: true,
+  } as PiRegistryModel);
+  assert.equal(result.text, "");
+  assert.equal(result.stopReason, undefined);
+  assert.equal(result.usage.inputTokens, 10);
+  assert.equal(result.usage.outputTokens, 7);
+  assert.deepEqual(
+    front.seen.map((seen) => [seen.method, seen.url]),
+    [["POST", "/chatgpt/backend-api/codex/responses"]],
+  );
+});
+
 test("AC10: the port is disposed after a failed and a timed-out run", async () => {
   respond = (_seen, res) => {
     res.writeHead(500, { "content-type": "application/json" });

@@ -7,7 +7,10 @@
  * Both engines answer with the same {@link OneShotResult}. A run that failed
  * without writing anything throws {@link OneShotError}; a run that failed after
  * writing some text returns that text with {@link OneShotResult.failure} set,
- * and the caller decides whether partial output is usable. A timeout or an
+ * and the caller decides whether partial output is usable
+ * ({@link completeAnswerText} refuses it). A run that finished without writing
+ * any text throws {@link EmptyAnswerError}: a returned result always has
+ * text. A timeout or an
  * engine exception drops its partial text and reports no new consumption.
  * Automatic account failures caused by limits or a dead login retry once on a
  * different account. Each measured attempt is recorded separately; returned
@@ -91,6 +94,7 @@ export interface OneShotRequest {
 }
 
 export interface OneShotResult {
+  /** Never blank: a run that wrote no text throws instead. */
   text: string;
   usage: AgentUsage;
   /** The run ended in an error or was aborted after writing {@link text}. */
@@ -108,6 +112,31 @@ export class OneShotError extends Error {
   }
 }
 
+/**
+ * The model finished its answer without any text: no error, no cut-off, just
+ * nothing to read (for example only reasoning). Carries what it consumed.
+ */
+export class EmptyAnswerError extends OneShotError {
+  constructor(answeredBy: string, usage: AgentUsage) {
+    super(
+      `${answeredBy} finished its answer without any text, so there is no answer to use.`,
+      usage,
+    );
+    this.name = "EmptyAnswerError";
+  }
+}
+
+/**
+ * The run's text when it is the whole answer. Partial text from a run that
+ * failed after writing it throws {@link OneShotError} with that failure and
+ * the run's usage, for callers that cannot use a cut-off answer.
+ */
+export function completeAnswerText(result: OneShotResult): string {
+  if (result.failure !== undefined)
+    throw new OneShotError(result.failure, result.usage);
+  return result.text;
+}
+
 /** No model on the request's account can run it. */
 export class NoHelperModelError extends Error {
   constructor(message: string) {
@@ -121,6 +150,8 @@ interface EngineRun extends OneShotResult {
   /** The engine saw the provider's structured model-not-found signal. */
   failureModelUnavailable?: true;
   harness: Harness;
+  /** `provider/model` that answered, for errors about its answer. */
+  answeredBy: string;
   /** Provider and model to record the run under. */
   recordedProvider: string;
   recordedModel: string;
@@ -209,8 +240,10 @@ export async function runOneShot(
   const usage = previousUsage
     ? combinedUsage(previousUsage, run.usage)
     : run.usage;
-  if (run.failure !== undefined && !run.text.trim())
-    throw new OneShotError(run.failure, usage);
+  if (!run.text.trim())
+    throw run.failure !== undefined
+      ? new OneShotError(run.failure, usage)
+      : new EmptyAnswerError(run.answeredBy, usage);
   return {
     text: run.text,
     usage,
@@ -358,6 +391,7 @@ async function runOnClaude(
   });
   return {
     harness: "claude-sdk",
+    answeredBy: `${request.model.provider}/${request.model.modelId}`,
     recordedProvider: "claude",
     recordedModel: request.model.modelId,
     text: result.text,
@@ -404,6 +438,7 @@ async function runOnPi(
   }
   return {
     harness: "pi",
+    answeredBy: `${model.provider}/${model.id}`,
     recordedProvider: "pi",
     recordedModel: model.id,
     text: result.text,

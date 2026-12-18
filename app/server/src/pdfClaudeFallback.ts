@@ -8,7 +8,7 @@
 import { Buffer } from "node:buffer";
 import { CLAUDE_SDK_PROVIDER } from "@assistant/shared";
 import { CLAUDE_SDK_DISABLED_MESSAGE } from "./harnesses/claudeModelResolution.ts";
-import { runOneShot } from "./harnesses/oneShot.ts";
+import { EmptyAnswerError, runOneShot } from "./harnesses/oneShot.ts";
 import { PDF_MIME, setPdfClaudeFallback } from "./documentConversion.ts";
 import { getSettings } from "./settings.ts";
 import {
@@ -61,6 +61,8 @@ export function registerPdfClaudeFallback(): void {
         timeoutMessage: "PDF Claude fallback timed out.",
       });
     } catch (err) {
+      // A transcript without text is "no text", which the conversion reports.
+      if (err instanceof EmptyAnswerError) return null;
       // PA refused before any provider call (the Claude SDK is off, no account
       // can run the model, or every Claude account is disabled): the
       // conversion degrades and says why.
@@ -74,7 +76,6 @@ export function registerPdfClaudeFallback(): void {
     const { text, failure } = run;
     // A transcript cut short by an error must not stand in for the document.
     if (failure !== undefined) throw new Error(failure);
-    const markdown = text.trim();
-    return markdown ? { markdown } : null;
+    return { markdown: text.trim() };
   });
 }
