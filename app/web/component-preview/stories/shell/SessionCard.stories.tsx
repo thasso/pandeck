@@ -76,6 +76,7 @@ function CrowdedCardStory({
           running: 1,
           jobs: 3,
           services: 0,
+          queued: 0,
           waiting: 1,
           failed: 0,
         },

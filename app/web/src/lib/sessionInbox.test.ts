@@ -1072,6 +1072,7 @@ describe("spawn clusters", () => {
     const card = cards(view.needsYou)[0] as SessionInboxCard;
     expect(card.cluster?.counts).toEqual({
       services: 0,
+      queued: 0,
       total: 5,
       working: 2,
       running: 2,
@@ -1209,6 +1210,33 @@ describe("spawn clusters", () => {
     const mid = card.cluster?.children.find((c) => c.session.id === "mid");
     expect(mid?.status).toBe("quiet");
     expect(mid?.tier).toBe("working");
+  });
+
+  it("bands queued work as working: its own card, and the coordinator of a queued-only peer", () => {
+    const alone = buildSessionInbox([session({ id: "q", queuedWork: true })]);
+    const own = cards(alone.active)[0] as SessionInboxCard;
+    expect(own.status).toBe("quiet");
+    expect(own.tier).toBe("working");
+
+    const view = buildSessionInbox([
+      session({ id: "root" }),
+      child("held", "root", {
+        queuedWork: true,
+        waitingForSlot: { position: 1 },
+      }),
+    ]);
+    const card = cards(view.active)[0] as SessionInboxCard;
+    expect(card.status).toBe("quiet");
+    expect(card.tier).toBe("working");
+    expect(card.cluster?.bubbled).toBe(undefined);
+    expect(card.cluster?.counts).toMatchObject({
+      working: 1,
+      running: 0,
+      queued: 1,
+    });
+    expect(
+      clusterLiveSummary(card.cluster?.counts as SessionClusterCounts),
+    ).toBe("1 queued");
   });
 
   it("lists the fold as a tree: each peer under its spawner, with its own peers counted", () => {
@@ -1718,6 +1746,7 @@ describe("spawn clusters", () => {
       running: 0,
       jobs: 0,
       services: 0,
+      queued: 0,
       waiting: 0,
       failed: 0,
       ...over,
@@ -1740,6 +1769,10 @@ describe("spawn clusters", () => {
     expect(clusterLiveSummary(counts({ working: 2, running: 1 }))).toBe(
       "1 running",
     );
+    // Queued work on its way in: working by itself soon, no turn yet.
+    expect(
+      clusterLiveSummary(counts({ working: 2, running: 1, queued: 1 })),
+    ).toBe("1 running · 1 queued");
   });
 });
 
@@ -2503,6 +2536,7 @@ describe("formal Workflow Runs", () => {
       running: 0,
       jobs: 0,
       services: 0,
+      queued: 0,
       waiting: 0,
       failed: 0,
       ...over,
@@ -2612,6 +2646,7 @@ describe("spawnedSessionsView", () => {
     expect(shaped.bubbles[0]?.session.id).toBe("asking");
     expect(shaped.counts).toEqual({
       services: 0,
+      queued: 0,
       total: 3,
       working: 1,
       running: 1,

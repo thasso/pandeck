@@ -269,8 +269,13 @@ describe("ActiveSessionCard clusters", () => {
     Cluster,
     "childrenWithSettled" | "settledCount" | "counts"
   > & {
-    counts: Omit<Cluster["counts"], "running" | "jobs" | "services"> &
-      Partial<Pick<Cluster["counts"], "running" | "jobs" | "services">>;
+    counts: Omit<
+      Cluster["counts"],
+      "running" | "jobs" | "services" | "queued"
+    > &
+      Partial<
+        Pick<Cluster["counts"], "running" | "jobs" | "services" | "queued">
+      >;
   };
 
   function clusterMarkup(
@@ -282,7 +287,13 @@ describe("ActiveSessionCard clusters", () => {
       childrenWithSettled: input.children,
       settledCount: 0,
       ...input,
-      counts: { running: 0, jobs: 0, services: 0, ...input.counts },
+      counts: {
+        running: 0,
+        jobs: 0,
+        services: 0,
+        queued: 0,
+        ...input.counts,
+      },
     };
     return renderToStaticMarkup(
       <ActiveSessionCard
@@ -591,6 +602,7 @@ describe("ActiveSessionCard owed-reply close", () => {
                 running: 0,
                 jobs: 0,
                 services: 0,
+                queued: 0,
               },
               bubbled: owing,
             },
