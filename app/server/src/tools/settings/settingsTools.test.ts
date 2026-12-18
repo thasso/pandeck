@@ -188,6 +188,27 @@ describe("settings_update", () => {
   test("refuses an empty call", async () => {
     await assert.rejects(call(settingsUpdate, {}), /at least one change/);
   });
+
+  test("refuses an out-of-range value the Settings UI would have clamped (Task-1661 D2)", async () => {
+    const before = getSettings();
+    for (const [path, value, pattern] of [
+      ["speechSynthesis.speed", 99, /speechSynthesis\.speed must be between/],
+      ["memory.maxCards", 99, /memory\.maxCards must be between/],
+      ["memory.maxCards", 2.5, /memory\.maxCards must be a whole number/],
+      ["worktrees.defaultMergeStrategy", "octopus", /must be one of/],
+    ] as const)
+      await assert.rejects(
+        call(settingsUpdate, { changes: [{ path, value }] }),
+        pattern,
+      );
+    const after = getSettings();
+    assert.equal(after.speechSynthesis.speed, before.speechSynthesis.speed);
+    assert.equal(after.memory.maxCards, before.memory.maxCards);
+    assert.equal(
+      after.worktrees.defaultMergeStrategy,
+      before.worktrees.defaultMergeStrategy,
+    );
+  });
 });
 
 describe("nothing secret reaches the agent", () => {

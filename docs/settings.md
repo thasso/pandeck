@@ -45,6 +45,16 @@ are refused on every agent settings-tool path. Secrets stay out of its context
   `writeSettings` passes. This is a tool-level restriction, not a human-only
   authorization boundary: same-user browser and WebSocket clients, including an
   agent driving the UI, can reach Settings UI writes as before.
+- Strictness of app value writes follows the same split
+  ([Task-1661](pa://task/1661)). A Settings UI write (`{ settingsUi: true }`)
+  gets the checks an app section patch gets: the wire kind and the `json` deep
+  check (`appSettingsPatchError`), with bounds and vocabularies clamped by the
+  normalizers, so a number field that saves on each keystroke never raises a
+  `must be between` error. Every other caller of `settingsPatchForWrites` (agent
+  settings tools, onboarding, secret input, schedules) is also checked strictly
+  against the descriptor (`settingValueError`: bounds, integers, enum members),
+  and an out-of-range value is refused. Integration writes stay strict either
+  way; the read-only and OAuth refusals ignore the option.
 - `setupLink`: a `secret`'s trusted creation link (`url`, `label`, `hint`),
   shown on the card that asks for it (below). `github.token` links the classic
   token form from `GITHUB_CLASSIC_PAT_URL`, with `GITHUB_CLASSIC_PAT_SCOPES`
@@ -130,15 +140,18 @@ effects and pushes the same per-connection update.
 (`SettingsWrite`, `{ path, value }`) into such a patch. It checks each against
 its descriptor, copies the rest of the current section for a leaf write into an
 app section, and refuses unknown paths, read-only settings, bad values, non-null
-OAuth writes and, unless `options.settingsUi`, `uiOnly` settings. The entry form
-`{ path, key, value }`, allowed only on the map settings in `SETTING_MAP_PATHS`
-(today `models.compactionWindows`), sets one entry of the map as `current` holds
-it and leaves the others; `value: null` removes it. The resulting map passes the
-setting's deep check. `applySettingsWrite` in `settingsRegistry.ts` adds one
-write of either form to a patch; the server and the Settings page's optimistic
-copy both use it. The patch remembers its writes (each cloned whole, entry key
-included) and its options, so a save that waits in the gateway client mode queue
-is rebuilt from them (Gateway client mode, Writes).
+OAuth writes and, unless `options.settingsUi`, `uiOnly` settings. With
+`options.settingsUi` an app value is refused only for a wrong kind or a bad
+`json` value; its bounds and vocabulary are left to the normalizers. The entry
+form `{ path, key, value }`, allowed only on the map settings in
+`SETTING_MAP_PATHS` (today `models.compactionWindows`), sets one entry of the
+map as `current` holds it and leaves the others; `value: null` removes it. The
+resulting map passes the setting's deep check. `applySettingsWrite` in
+`settingsRegistry.ts` adds one write of either form to a patch; the server and
+the Settings page's optimistic copy both use it. The patch remembers its writes
+(each cloned whole, entry key included) and its options, so a save that waits in
+the gateway client mode queue is rebuilt from them (Gateway client mode,
+Writes).
 
 The Settings page saves two ways. Settings → Models (hide, show, reorder and
 each model's default compaction window) and the registry's "More settings"

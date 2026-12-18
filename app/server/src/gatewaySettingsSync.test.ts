@@ -2895,4 +2895,59 @@ describe("Task-1657 a stale window's path-addressed save in gateway client mode"
         /can only be changed in the Settings UI\./,
       );
     });
+
+  for (const fallback of [false, true])
+    test(`a queued Settings UI write out of range saves clamped${fallback ? " after resolution goes inactive" : ""} (Task-1661 D2)`, async () => {
+      const port = fakePort();
+      install(port.port);
+      await drain();
+      const release = await holdQueue();
+      const pending = send(
+        [{ path: "speechSynthesis.speed", value: 99 }],
+        "clamp",
+      );
+      if (fallback) port.set({ entries: new Map() });
+      await release();
+      assert.deepEqual(await pending, settled("clamp"));
+      await drain();
+      assert.equal(getSettings().speechSynthesis.speed, 2);
+      if (fallback) {
+        assert.equal(
+          JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8")).speechSynthesis
+            .speed,
+          2,
+        );
+        assert.deepEqual(port.writes, []);
+      } else
+        assert.deepEqual(port.writes, [
+          [{ id: "speechSynthesis.speed", value: 2 }],
+        ]);
+      // The same write with default options, as an agent's, is refused.
+      assert.throws(
+        () =>
+          settingsPatchForWrites([
+            { path: "speechSynthesis.speed", value: 99 },
+          ]),
+        /speechSynthesis\.speed must be between 0\.5 and 2/,
+      );
+    });
+
+  test("a wrong-kind Settings UI write is refused and writes nothing (Task-1661 D2)", async () => {
+    const port = fakePort();
+    install(port.port);
+    await drain();
+    // Refused while its patch is built, before it reaches the queue: one
+    // stamped error and no settle.
+    const answered = await send(
+      [{ path: "memory.maxCards", value: "x" }],
+      "kind",
+    );
+    assert.equal(answered.length, 1);
+    assert.equal(answered[0]?.type, "error");
+    assert.equal(answered[0]?.requestId, "kind");
+    assert.match(String(answered[0]?.message), /memory\.maxCards/);
+    await drain();
+    assert.deepEqual(port.writes, []);
+    assert.equal(existsSync(APP_SETTINGS_PATH), false);
+  });
 });

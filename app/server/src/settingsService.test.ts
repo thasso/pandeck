@@ -1167,6 +1167,82 @@ describe("Pause all through saveSettings", () => {
  * stale window never restores a sibling another window already changed.
  * Expected values come from the evidence scenarios, read back from disk.
  */
+describe("Settings UI writes get kind checks; other writes stay strict (Task-1661 D2)", () => {
+  const ui = (writes: Parameters<typeof settingsPatchForWrites>[0]) =>
+    settingsPatchForWrites(writes, getSettings(), { settingsUi: true });
+  let before: AppSettings;
+  afterEach(async () => {
+    await saveSettings({
+      speechSynthesis: before.speechSynthesis,
+      memory: before.memory,
+      worktrees: before.worktrees,
+    });
+  });
+
+  test("an out-of-range Settings UI value saves as the normalizer clamps it", async () => {
+    before = structuredClone(getSettings());
+    await saveSettings(
+      ui([
+        { path: "speechSynthesis.speed", value: 99 },
+        { path: "memory.maxCards", value: 0 },
+      ]),
+    );
+    assert.equal(getSettings().speechSynthesis.speed, 2);
+    assert.equal(readStoredAppSettings().speechSynthesis?.speed, 2);
+    assert.equal(getSettings().memory.maxCards, 1);
+    assert.equal(readStoredAppSettings().memory?.maxCards, 1);
+    // A sibling of the clamped leaf keeps its stored value.
+    assert.equal(
+      readStoredAppSettings().speechSynthesis?.voice,
+      before.speechSynthesis.voice,
+    );
+  });
+
+  test("a wrong-kind Settings UI value is refused before anything is written", () => {
+    before = structuredClone(getSettings());
+    const stored = readStoredAppSettings();
+    assert.throws(
+      () => ui([{ path: "memory.maxCards", value: "x" }]),
+      /memory\.maxCards/,
+    );
+    assert.throws(
+      () => ui([{ path: "speechSynthesis.enabled", value: "yes" }]),
+      /speechSynthesis\.enabled/,
+    );
+    assert.throws(
+      () => ui([{ path: "peerSpawnRuntimes", value: "oops" }]),
+      /peerSpawnRuntimes/,
+    );
+    assert.deepEqual(readStoredAppSettings(), stored);
+  });
+
+  test("default options refuse the same values strictly", () => {
+    before = structuredClone(getSettings());
+    for (const [path, value, pattern] of [
+      [
+        "speechSynthesis.speed",
+        99,
+        /speechSynthesis\.speed must be between 0\.5 and 2/,
+      ],
+      ["memory.maxCards", 99, /memory\.maxCards must be between 1 and 32/],
+      ["worktrees.defaultMergeStrategy", "octopus", /must be one of/],
+    ] as const)
+      assert.throws(() => settingsPatchForWrites([{ path, value }]), pattern);
+  });
+
+  test("an integration write stays strict even from the Settings UI", () => {
+    before = structuredClone(getSettings());
+    assert.throws(
+      () => ui([{ path: "github.defaultOwner", value: 5 }]),
+      /github\.defaultOwner must be a string/,
+    );
+    assert.throws(
+      () => ui([{ path: "github.enabled", value: "yes" }]),
+      /github\.enabled must be true or false/,
+    );
+  });
+});
+
 describe("Settings → Models path-addressed writes without a gateway (Task-1657)", () => {
   const CLAUDE = "claude-sdk:claude-sonnet-4-6";
   const GPT = "openai-codex:gpt-5.4";
