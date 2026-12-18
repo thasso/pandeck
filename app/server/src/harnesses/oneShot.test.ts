@@ -578,6 +578,32 @@ test("a failed run with no text throws naming the model and the failure, with it
   );
 });
 
+test("a failed empty Codex answer preserves the structured provider error", async () => {
+  const raw =
+    'Codex error: {"status_code":429,"error":{"type":"usage_limit_reached","resets_at":1900000000}}';
+  vi.mocked(runPiOneShot).mockResolvedValue({
+    text: "",
+    usage: {},
+    stopReason: "error",
+    errorMessage: raw,
+  });
+  await assert.rejects(
+    () => runOneShot(request()),
+    (err: unknown) => {
+      assert.ok(err instanceof OneShotError);
+      assert.equal(
+        err.message,
+        `openai-codex/fallback-model stopped without an answer: ${raw}`,
+      );
+      assert.equal(err.providerError?.rawMessage, raw);
+      assert.equal(err.providerError?.statusCode, 429);
+      assert.equal(err.providerError?.kind, "quota");
+      assert.equal(err.providerError?.resetAt, 1900000000);
+      return true;
+    },
+  );
+});
+
 test("a failed run that wrote text returns it with the failure", async () => {
   vi.mocked(runPiOneShot).mockResolvedValue({
     text: "partial",
@@ -1229,7 +1255,17 @@ test.each(["returned", "thrown"] as const)(
           model: { provider: "claude-sdk", modelId: "sonnet" },
         }),
       ),
-      /Request failed/,
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /Request failed/);
+        if (outcome === "returned") {
+          assert.ok(err instanceof OneShotError);
+          assert.equal(err.providerError?.rawMessage, "Request failed");
+          assert.equal(err.providerError?.statusCode, 401);
+          assert.equal(err.providerError?.kind, "auth");
+        }
+        return true;
+      },
     );
     assert.equal(
       engine.mock.calls[0]?.[0].credentialProfileId,
@@ -1327,6 +1363,7 @@ test("a second limit failure stops with summed consumption, never a third attemp
       error instanceof OneShotError &&
       error.message ===
         "openai-codex/fallback-model stopped without an answer: rate limited" &&
+      error.providerError?.kind === "rate_limit" &&
       error.usage.inputTokens === 8,
   );
   assert.equal(vi.mocked(runPiOneShot).mock.calls.length, 2);

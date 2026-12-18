@@ -184,18 +184,20 @@ Four layers, each depending only on the ones below it:
      `AgentUsage`. The text is the final answer: the model's last message after
      its last tool call, never the commentary of a turn that called a tool. A
      run that failed without an answer throws `OneShotError` (carrying its
-     usage) naming the provider/model and the failure; one that failed after
-     writing some answer returns it with `failure` set, and the caller decides:
-     a caller that parses its answer (commit, PR, Task intake, memory) takes it
-     through `completeAnswerText`, which throws the failure with the usage
-     instead of handing over cut-off text. A run that finished without any
-     answer text throws `EmptyAnswerError`, a `OneShotError` naming the
-     provider/model, so a returned result always has text. A Claude model names
-     its alias and, when different, the id the account ran; after an automatic
-     retry the error names the replacement attempt's model and carries both
-     attempts' usage. A timeout or engine exception throws a plain error and
-     drops partial text. It records the internal usage session itself when
-     asked, for every run that reported its usage (so not a timeout).
+     usage) naming the provider/model and the failure. Use its `providerError`
+     for status and kind; the display message adds context to the original error
+     text. A run that failed after writing some answer returns it with `failure`
+     set, and the caller decides: a caller that parses its answer (commit, PR,
+     Task intake, memory) takes it through `completeAnswerText`, which throws
+     the failure with the usage instead of handing over cut-off text. A run that
+     finished without any answer text throws `EmptyAnswerError`, a
+     `OneShotError` naming the provider/model, so a returned result always has
+     text. A Claude model names its alias and, when different, the id the
+     account ran; after an automatic retry the error names the replacement
+     attempt's model and carries both attempts' usage. A timeout or engine
+     exception throws a plain error and drops partial text. It records the
+     internal usage session itself when asked, for every run that reported its
+     usage (so not a timeout).
    - The models port (`harnesses/models.ts`) lists the models the pickers offer
      (`pickerModels`) and an account can run (`modelsForAccount`), answers
      whether an account offers an exact model (`accountOffersModel`), and

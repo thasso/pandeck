@@ -43,9 +43,8 @@ const { deleteRemoteAccount } = await import("./remoteLogins.ts");
 const { openAiCompatibleEndpointPath, readOpenAiCompatibleEndpoint } =
   await import("./openAiCompatibleAccounts.ts");
 const { compatProviderFeed } = await import("./piSdk/compatProviderFeed.ts");
-const { runOneShot } = await import("./harnesses/oneShot.ts");
-const { analyzeProviderError, runFailureFacts } =
-  await import("./providerErrors.ts");
+const { OneShotError, runOneShot } = await import("./harnesses/oneShot.ts");
+const { runFailureFacts } = await import("./providerErrors.ts");
 const { errorText } = await import("./errors.ts");
 const { startFakeCompatEndpoint } = await import("./test/gatewayFixtures.ts");
 type CompatSeen = import("./test/gatewayFixtures.ts").CompatSeen;
@@ -312,8 +311,10 @@ interface Verdict {
   marker: boolean;
 }
 
-function verdictOf(message: string): Verdict {
-  const info = analyzeProviderError(message);
+function verdictOf({
+  message,
+  info,
+}: Awaited<ReturnType<typeof oneShotError>>): Verdict {
   const facts = runFailureFacts(info);
   return {
     status: info.statusCode,
@@ -324,7 +325,7 @@ function verdictOf(message: string): Verdict {
   };
 }
 
-async function oneShotError(profileId: string): Promise<string> {
+async function oneShotError(profileId: string) {
   try {
     await runOneShot({
       model: { provider: profileId, modelId: "fixture" },
@@ -336,7 +337,12 @@ async function oneShotError(profileId: string): Promise<string> {
       timeoutMessage: "The fixture timed out.",
     });
   } catch (err) {
-    return errorText(err);
+    assert.ok(err instanceof OneShotError, errorText(err));
+    assert.ok(
+      err.providerError,
+      "the one-shot should retain its provider classification",
+    );
+    return { message: err.message, info: err.providerError };
   }
   assert.fail("the one-shot should have failed");
 }
@@ -521,9 +527,11 @@ test("V3/V5/V7: create, edit, discover, run, scrub and remove a gateway-held com
   // V1c, client path: the same failures classify as the direct path's.
   for (const mode of ["chat-401-gzip", "chat-429-echo"] as const) {
     fake.state.mode = mode;
-    const message = await oneShotError(id);
+    const error = await oneShotError(id);
+    const { message } = error;
     assert.ok(!message.includes(SENTINEL), message);
-    const verdict = verdictOf(message);
+    const verdict = verdictOf(error);
+    assert.ok(!error.info.rawMessage.includes(SENTINEL));
     assert.deepEqual(verdict, direct.get(mode), `${mode}: ${message}`);
   }
 

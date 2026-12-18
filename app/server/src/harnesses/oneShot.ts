@@ -25,6 +25,7 @@
 import {
   CLAUDE_SDK_PROVIDER,
   type Harness,
+  type ProviderErrorInfo,
   type ThinkingLevel,
 } from "@assistant/shared";
 import type { AgentUsage } from "@assistant/shared/session";
@@ -106,14 +107,21 @@ export interface OneShotResult {
   failure?: string;
 }
 
-/** The run failed before it wrote anything. Carries what it consumed. */
+/** A helper failure carrying the run's measured usage. */
 export class OneShotError extends Error {
   readonly usage: AgentUsage;
+  /** For failed runs without an answer, the classification before adding display context. */
+  readonly providerError?: ProviderErrorInfo;
 
-  constructor(message: string, usage: AgentUsage) {
+  constructor(
+    message: string,
+    usage: AgentUsage,
+    providerError?: ProviderErrorInfo,
+  ) {
     super(message);
     this.name = "OneShotError";
     this.usage = usage;
+    if (providerError) this.providerError = providerError;
   }
 }
 
@@ -165,7 +173,11 @@ interface EngineRun extends OneShotResult {
 type ResolvedOneShotRequest = OneShotRequest & { credentialProfileId: string };
 
 type AttemptResult =
-  | { run: EngineRun; failure?: RunFailureFacts }
+  | {
+      run: EngineRun;
+      failure?: RunFailureFacts;
+      providerError?: ProviderErrorInfo;
+    }
   | { error: unknown; failure?: RunFailureFacts; policyRejection?: true };
 
 /**
@@ -250,6 +262,7 @@ export async function runOneShot(
       ? new OneShotError(
           `${run.answeredBy} stopped without an answer: ${run.failure}`,
           usage,
+          attempt.providerError,
         )
       : new EmptyAnswerError(run.answeredBy, usage);
   return {
@@ -330,21 +343,21 @@ async function runAttempt(
     );
     return { error: err, failure };
   }
-  // Classify the engine's status-bearing failure before wrapping it for callers.
-  const failure =
+  // Keep the original verdict: callers must not classify the display message.
+  const providerError =
     run.failure !== undefined
-      ? runFailureFacts(
-          analyzeProviderError(run.failure, {
-            provider: healthModelProvider,
-            ...(healthModelId ? { model: healthModelId } : {}),
-            ...(run.failureStatus !== undefined
-              ? { statusCode: run.failureStatus }
-              : {}),
-            ...(run.failureModelUnavailable ? { modelUnavailable: true } : {}),
-          }),
-          executing(),
-        )
+      ? analyzeProviderError(run.failure, {
+          provider: healthModelProvider,
+          ...(healthModelId ? { model: healthModelId } : {}),
+          ...(run.failureStatus !== undefined
+            ? { statusCode: run.failureStatus }
+            : {}),
+          ...(run.failureModelUnavailable ? { modelUnavailable: true } : {}),
+        })
       : undefined;
+  const failure = providerError
+    ? runFailureFacts(providerError, executing())
+    : undefined;
   if (failure)
     reportAccountRunFailure(
       request.credentialProfileId,
@@ -375,7 +388,10 @@ async function runAttempt(
       startedAt,
       completedAt: Date.now(),
     });
-  return { run, ...(failure ? { failure } : {}) };
+  return {
+    run,
+    ...(failure && providerError ? { failure, providerError } : {}),
+  };
 }
 
 async function runOnClaude(
