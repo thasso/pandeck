@@ -42,7 +42,9 @@ are refused on every agent settings-tool path. Secrets stay out of its context
 - `uiOnly`: writable through the Settings UI, refused by agent settings tools.
   `settings_read` reports it as read-only and `settingsPatchForWrites` refuses
   it unless called with `{ settingsUi: true }`, which only the Settings page's
-  `writeSettings` passes.
+  `writeSettings` passes. This is a tool-level restriction, not a human-only
+  authorization boundary: same-user browser and WebSocket clients, including an
+  agent driving the UI, can reach Settings UI writes as before.
 - `setupLink`: a `secret`'s trusted creation link (`url`, `label`, `hint`),
   shown on the card that asks for it (below). `github.token` links the classic
   token form from `GITHUB_CLASSIC_PAT_URL`, with `GITHUB_CLASSIC_PAT_SCOPES`
@@ -1296,9 +1298,10 @@ field is edited freely and saved on blur or Enter (Escape discards); a number is
 validated, rounded and clamped to its bounds only then. While the user is
 editing, a value arriving from the server (another tab, the assistant, the echo
 of an earlier save) never replaces what they typed. Writes go through the page's
-ordinary settings patch, built by `writeAppSettingAt`, the same helper the agent
-write path uses. So a setting added to the registry appears on the page, and to
-the Personal Assistant, with no other change.
+`writeSettings` path; the server and optimistic update share
+`applySettingsWrite` for merging each write into its settings patch. So a
+setting added to the registry appears on the page, and to the Personal
+Assistant, with no other change.
 
 `app/web/src/components/settingsClaims.ts` lists the paths the hand-written
 sections render (`RENDERED_SETTING_PATHS`) and the ones no section shows on
