@@ -16,6 +16,14 @@
  * same gateway transport and lane, or the same local token, compared in
  * memory only) and no answer showed another account. Nothing here stores,
  * logs or returns a token or a principal; errors are fixed texts.
+ *
+ * A commit's CI (`commitChecks`) is read the same way, guarded at each send
+ * and checked against the proven login on each answer. Within one batch, the
+ * check-runs and status pair for one route, account, repository (ignoring
+ * case) and full SHA is sent at most once and shared by every caller, its
+ * failure included; each caller then checks its own currency and repository
+ * ID. Nothing is shared across batches or with the ordinary observation reads
+ * (`githubCheckObservations.ts`).
  */
 import {
   GITHUB_API_BASE,
@@ -27,7 +35,11 @@ import {
   readAuthenticatedAccount,
   type GithubApiConfig,
 } from "../githubClient.ts";
-import { githubPullRequestLifecycle } from "../gitHosting.ts";
+import {
+  githubCommitCiEvidence,
+  githubPullRequestLifecycle,
+} from "../gitHosting.ts";
+import { GithubCiRefusal, type GithubCiEvidence } from "../githubCiEvidence.ts";
 import {
   GithubLifecycleRefusal,
   type GithubPullRequestLifecycle,
@@ -37,6 +49,7 @@ import { requestSignal } from "../hostingRequests.ts";
 
 /** How long one identity read may take, its gateway queue wait included. */
 const IDENTITY_READ_MS = 15_000;
+const COMMIT_SHA = /^[0-9a-fA-F]{40}$/;
 
 const OWNER = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
 const REPO = /^[A-Za-z0-9._-]{1,100}$/;
@@ -67,6 +80,13 @@ const MESSAGES = {
     "GitHub couldn't find the pull request, or it isn't visible to the connected account.",
   denied:
     "GitHub denied access. Check the connection and repository permissions.",
+  invalidCommit: "The commit must be a full 40-character SHA.",
+  ciEvidence:
+    "GitHub returned an incomplete or inconsistent CI answer for this commit.",
+  commitNotFound:
+    "GitHub couldn't find the commit, or it isn't visible to the connected account.",
+  repository:
+    "This repository isn't the one the Watch was created for. Create a new Watch.",
   throttled: "GitHub rate limited the check. It will retry later.",
   failed: "Couldn't read GitHub. Check the connection and try again.",
   aborted: "The GitHub check was cancelled.",
@@ -123,6 +143,14 @@ interface WatchGithub {
     number: number,
     nodeId?: string,
   ): Promise<GithubPullRequestLifecycle>;
+  /**
+   * The proven CI outcome at `sha` (40 hex, any case) in this repository,
+   * read once per batch for this route, account, repository and commit and
+   * shared, a failure included. With `repositoryId`, only when the answer's
+   * repository is that one (`repository` otherwise). Current when it
+   * resolves; assert again synchronously before any effect.
+   */
+  commitChecks(sha: string, repositoryId?: number): Promise<GithubCiEvidence>;
 }
 
 export interface WatchGithubBatch {
@@ -149,6 +177,8 @@ interface Proof {
    * login returns. A new batch proves again.
    */
   loginChanged: boolean;
+  /** This batch's CI pairs on the route, by `owner/repo@sha` (lowercase). */
+  ci: Map<string, Promise<GithubCiEvidence>>;
 }
 
 function routeOf(config: GithubApiConfig): WatchGithubRoute | null {
@@ -181,18 +211,28 @@ function classify(
   err: unknown,
   config: GithubApiConfig,
   signal: AbortSignal | undefined,
-  what: "identity" | "pull",
+  what: "identity" | "pull" | "checks",
 ): WatchGithubError {
   if (err instanceof WatchGithubError) return err;
   if (signal?.aborted) return new WatchGithubError("aborted");
   if (err instanceof GithubLifecycleRefusal)
     return new WatchGithubError(err.kind);
+  if (err instanceof GithubCiRefusal)
+    return new WatchGithubError(
+      err.kind === "account" ? "account" : "ciEvidence",
+    );
   if (err instanceof GithubAccountUnproven)
     return new WatchGithubError("identity");
   if (err instanceof GithubPrincipalChanged)
     return new WatchGithubError("account");
   if (err instanceof SyntaxError)
-    return new WatchGithubError(what === "pull" ? "evidence" : "identity");
+    return new WatchGithubError(
+      what === "pull"
+        ? "evidence"
+        : what === "checks"
+          ? "ciEvidence"
+          : "identity",
+    );
   if (err instanceof GithubHttpError) {
     const budget = githubRateLimit(config);
     const reset =
@@ -215,6 +255,9 @@ function classify(
     }
     if (err.status === 404 && what === "pull")
       return new WatchGithubError("notFound");
+    // GitHub answers an unknown commit with 422 ("No commit found").
+    if ((err.status === 404 || err.status === 422) && what === "checks")
+      return new WatchGithubError("commitNotFound");
     if (err.status === 401 || err.status === 403)
       return new WatchGithubError("denied");
   }
@@ -239,7 +282,7 @@ export function watchGithubBatch(
   const dispatch = async <T>(
     config: GithubApiConfig,
     assertCurrent: () => void,
-    what: "identity" | "pull",
+    what: "identity" | "pull" | "checks",
     send: (guard: () => void) => Promise<T>,
   ): Promise<T> => {
     let refused: { error: unknown } | undefined;
@@ -302,6 +345,7 @@ export function watchGithubBatch(
       promise: undefined as unknown as Promise<WatchGithubBinding>,
       accountChanged: false,
       loginChanged: false,
+      ci: new Map(),
     };
     const routeCurrent = routeFence(owner, repo, config);
     proof.promise = dispatch(
@@ -378,6 +422,18 @@ export function watchGithubBatch(
         if (proof.accountChanged) throw new WatchGithubError("account");
         if (!isCurrent()) throw new WatchGithubError("changed");
       };
+      /**
+       * Whether an answer came from the proven account. Told every answer's
+       * principal the moment it arrives, whatever its status or body, so
+       * another account's answer ends the proof for the whole batch before
+       * any later guard can admit a send, even if the lane's latest login
+       * is restored right after.
+       */
+      const answeredBy = (principal: string): boolean => {
+        if (githubAnswerIsFrom(pinned, principal, binding.login)) return true;
+        proof.accountChanged = true;
+        return false;
+      };
       assertCurrent();
       if (
         expected &&
@@ -393,13 +449,15 @@ export function watchGithubBatch(
         async pullRequest(number, nodeId) {
           if (!Number.isSafeInteger(number) || number <= 0)
             throw new WatchGithubError("invalid");
+          // Refuse before any send: a transport's own guard call is not
+          // relied on to stop a check of an ended proof.
+          assertCurrent();
           let pull: GithubPullRequestLifecycle;
           try {
             pull = await dispatch(pinned, assertCurrent, "pull", (guard) =>
               githubPullRequestLifecycle(pinned, { owner, repo }, number, {
                 ...(signal !== undefined ? { signal } : {}),
-                answeredBy: (principal) =>
-                  githubAnswerIsFrom(pinned, principal, binding.login),
+                answeredBy,
                 dispatchGuard: guard,
               }),
             );
@@ -412,6 +470,43 @@ export function watchGithubBatch(
           if (nodeId !== undefined && pull.nodeId !== nodeId)
             throw new WatchGithubError("evidence");
           return pull;
+        },
+        async commitChecks(sha, repositoryId) {
+          if (
+            typeof sha !== "string" ||
+            !COMMIT_SHA.test(sha) ||
+            (repositoryId !== undefined &&
+              (!Number.isSafeInteger(repositoryId) || repositoryId <= 0))
+          )
+            throw new WatchGithubError("invalidCommit");
+          assertCurrent();
+          const commit = sha.toLowerCase();
+          const key = `${owner.toLowerCase()}/${repo.toLowerCase()}@${commit}`;
+          let shared = proof.ci.get(key);
+          if (!shared) {
+            // Guarded by the caller that starts it; every caller checks its
+            // own currency once it is answered.
+            shared = dispatch(pinned, assertCurrent, "checks", (guard) =>
+              githubCommitCiEvidence(pinned, { owner, repo }, commit, {
+                ...(signal !== undefined ? { signal } : {}),
+                answeredBy,
+                dispatchGuard: guard,
+              }),
+            ).catch((err: unknown) => {
+              if (err instanceof WatchGithubError && err.kind === "account")
+                proof.accountChanged = true;
+              throw err;
+            });
+            proof.ci.set(key, shared);
+          }
+          const evidence = await shared;
+          assertCurrent();
+          if (
+            repositoryId !== undefined &&
+            evidence.repositoryId !== repositoryId
+          )
+            throw new WatchGithubError("repository");
+          return { ...evidence };
         },
       };
     },

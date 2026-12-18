@@ -428,12 +428,20 @@ checks in one batch share this proof. Nothing caches it across batches. The pull
 request comes from exactly one `GET /repos/{owner}/{repo}/pulls/{number}`. Its
 answer must come from the same route under the proven login. ETag revalidation
 under that principal may serve it. A 304 under another login is refused as an
-account change and not asked again. The answer must name the number, the base
-repository (ignoring case) and a node ID. `state`, `merged` and `merged_at` must
-read `open,false,null`, `closed,false,null` or `closed,true,<timestamp>`, the
+account change and not asked again, and so is a 304 with no cached answer to
+validate (a plain failure). Every answer's login is checked the moment the
+gateway transport records it, whatever its status or body: an answer under
+another login, even a 404, a 403 or an unparsable one, is refused as an account
+change and ends the proof for every check of the batch sharing it before any
+later request can leave, even if another answer restores the lane's latest login
+right after. The answer must name the number, the base repository (ignoring
+case) and a node ID. `state`, `merged` and `merged_at` must read
+`open,false,null`, `closed,false,null` or `closed,true,<timestamp>`, the
 timestamp a real UTC calendar instant (no rolled-over date such as February 29
 of a common year). Anything else is refused, as is a 404; the read never falls
-back to a card, the merge commit or the general pull-request detail.
+back to a card, the merge commit or the general pull-request detail. An open
+answer also carries its `head.sha` when that is 40 hex, lowercased. A missing or
+malformed head is left out and does not refuse the lifecycle state.
 
 A check stays current only while GitHub stays enabled, the repository resolves
 to the same route (the same gateway transport and lane, or the same local token,
@@ -451,8 +459,58 @@ latest deadline GitHub named: an exhausted window's reset, or a valid local
 count when they lie in the future and at most about 24.8 days away, the longest
 delay a timer can hold; a longer, malformed or rolled-over value is no hint. A
 token rotated for the same account works on the next batch. Only the number,
-node ID, state and merge time are kept, never the title, body or links. Errors
-are fixed texts by kind; GitHub's text and the token never appear.
+node ID, state, merge time and open head are kept, never the title, body or
+links. Errors are fixed texts by kind; GitHub's text and the token never appear.
+
+### CI evidence reads
+
+A Watch's CI evidence for one exact commit (`githubCiEvidence.ts`, the read
+`githubCommitCiEvidence` in `gitHosting.ts`, `commitChecks` in
+`watches/watchGithub.ts`) uses the same route, account proof, currency, dispatch
+guard, cancellation and throttle rules as the lifecycle read. It sends the two
+requests the ordinary CI summary makes, built by the same `githubCommitCiRead`:
+`GET /repos/{owner}/{repo}/commits/{sha}/check-runs` and then
+`GET /repos/{owner}/{repo}/commits/{sha}/status`, `per_page=100` each, GitHub's
+default check-run filter (the latest runs), no page walking. They go one after
+the other, each bounded to 15 seconds including any gateway queue wait: a
+failure, guard refusal, other account or unusable check-runs answer leaves the
+status read unsent. The commit is a full SHA, lowercased before it is sent; a
+branch, tag or short SHA is refused before any request.
+
+Both answers must come from the proven login, and together they must be one
+whole page each: a nonnegative `total_count` of at most 100 equal to the list's
+length, and no next page. A `Link` header naming a `next` relation in any form
+(quoted or not, after other parameters, in a relation list, any case) refuses
+the answer whatever the counts say. A 304 that revalidates a cached half updates
+its stored `Link` when it carries one, so a next page announced then also
+refuses that revalidation and every later one of the same entry, even when an
+older revalidation of it lands after with no `Link`. Every check run's
+`head_sha` and the combined status's `sha` must be the commit. The combined
+status must name the repository (ignoring case) with a positive numeric ID,
+which the caller can compare with an ID it pinned. A check run is queued, in
+progress, waiting, requested or pending with a null conclusion, or completed
+with a documented conclusion (success, skipped, neutral, or a failure: failure,
+cancelled, timed out, action required, startup failure, stale). A status is
+success, pending, failure or error, and the combined `state` must agree with
+them: failure if any failed or errored, else pending if there are none or any is
+pending, else success. Any missing, unknown, truncated or contradictory piece
+refuses the whole answer, even beside a visible failure; nothing defaults to
+empty or passed. The outcome is `none` (no rows), `pending` (running, nothing
+failed), `failing` (a failure while something still runs), `failure` (all
+finished, something failed) or `success` (all finished, nothing failed). Skipped
+and neutral count as finished non-failures, and the empty legacy `pending`
+describes no rows. Only that outcome, both counts, the commit and the repository
+ID are kept: no names, output, links or labels. An unknown commit (404 or 422)
+and every other error are fixed texts.
+
+It is a snapshot of the latest check runs and statuses visible at that moment,
+not a workflow run, branch protection or merge readiness. The two requests are
+not one atomic snapshot, a check registered later is not in it, and a rerun
+between two reads with the same result is not visible. Within one batch, one
+pair per route, account, repository (ignoring case) and commit is sent and
+shared by every caller, its failure included; each caller then checks its own
+currency and pinned repository ID. Nothing is kept after the batch, and these
+reads never join, keep or supersede the ordinary observation reads below.
 
 ## Forgejo through the gateway (client mode)
 
@@ -1777,12 +1835,21 @@ Every REST GET through `githubRequest` is conditional after its first answer:
 the client keeps a bounded ETag cache (per token, Accept and URL; 256 entries,
 bodies up to 256 KiB) and sends `If-None-Match`, and GitHub does not charge a
 `304 Not Modified` against the REST budget. A poll that re-reads an unchanged
-pull request or check page — most of a check watch — therefore costs nothing.
-The client also records each token's CORE REST budget from
-`x-ratelimit-remaining`/`-reset` (`githubRateLimit`) — GraphQL and search
-answers carry budgets of their own and are skipped — keeping the lowest
-remainder per window, since parallel reads answer out of order. The GitHub
-provider exposes it as `rateLimit()`.
+pull request or check page — most of a check watch — therefore costs nothing. A
+304 that carries a `Link` header replaces the cached entry's `Link` with it, as
+HTTP caching updates stored headers from a 304. An answer that lands after a
+newer answer updated its entry is stale: for the same ETag it can add a next
+page to the newer entry but never clear one (a full answer included, which then
+answers with that next page too), and a 304 whose entry was replaced or evicted
+meanwhile answers from the entry it validated without storing it again. A stale
+full answer under another ETag, without one or too large to cache answers its
+caller alone and leaves the newer entry, whose ETag the next request sends; one
+whose entry was evicted meanwhile fills it, as does an answer under a login
+other than the one asked, which proves no overlap. The client also records each
+token's CORE REST budget from `x-ratelimit-remaining`/`-reset`
+(`githubRateLimit`) — GraphQL and search answers carry budgets of their own and
+are skipped — keeping the lowest remainder per window, since parallel reads
+answer out of order. The GitHub provider exposes it as `rateLimit()`.
 
 Observers of one exact commit's CI share the check-runs and commit-status pair
 (`githubCheckObservations.ts`). The card poll, PR check waits, `wait` polls of
@@ -1807,7 +1874,9 @@ already waiting on it keep its answer, but later observers start a new read, and
 the detached read keeps nothing when it settles. The 10 seconds bound reuse
 only: an observer whose poll reused a pending answer sees the conclusion on its
 next normal poll, which can be minutes later. Budgets, cadences and ETags are
-unchanged, and each consumer still reads `rateLimit()` itself.
+unchanged, and each consumer still reads `rateLimit()` itself. A Watch's CI
+evidence read ([CI evidence reads](#ci-evidence-reads)) is never one of these
+observers: it neither joins, keeps nor detaches their reads.
 
 A stateless token config (`stateless: true`, the gateway edge's per-call user
 token) is the exception: no ETag, rate entry or login is read or kept for it,

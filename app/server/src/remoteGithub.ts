@@ -234,8 +234,8 @@ export function installRemoteGithub(
       get login() {
         return state.login;
       },
-      send: (request, signal, beforeSend) =>
-        send(state, request, signal, beforeSend),
+      send: (request, signal, beforeSend, onAnswer) =>
+        send(state, request, signal, beforeSend, onAnswer),
     },
   };
   state.patConfig = {
@@ -245,8 +245,14 @@ export function installRemoteGithub(
       get login() {
         return state.patLogin;
       },
-      send: (request, signal, beforeSend) =>
-        send(state, { ...request, credential: "pat" }, signal, beforeSend),
+      send: (request, signal, beforeSend, onAnswer) =>
+        send(
+          state,
+          { ...request, credential: "pat" },
+          signal,
+          beforeSend,
+          onAnswer,
+        ),
     },
   };
   installed = state;
@@ -328,8 +334,8 @@ export function githubToolConfig<C extends GithubApiConfig>(
       get login() {
         return gateway.login;
       },
-      send: (request, signal, beforeSend) =>
-        gateway.send({ ...request, tool }, signal, beforeSend),
+      send: (request, signal, beforeSend, onAnswer) =>
+        gateway.send({ ...request, tool }, signal, beforeSend, onAnswer),
     },
   };
 }
@@ -347,6 +353,7 @@ async function send(
   request: GithubGatewayRequest,
   signal: AbortSignal | undefined,
   beforeSend?: () => void,
+  onAnswer?: (login: string) => void,
 ): Promise<GithubGatewayAnswer> {
   if (installed !== state) throw new GithubGatewayError("gateway_unavailable");
   const stopped = signal
@@ -360,6 +367,9 @@ async function send(
       if (result.ok) {
         if (request.credential === "pat") state.patLogin = result.answer.login;
         else state.login = result.answer.login;
+        // In the same step: no later guard can run before the caller knows
+        // who answered, whatever another answer does to the latest login.
+        onAnswer?.(result.answer.login);
         return result.answer;
       }
       const code = failureOf(result.code);

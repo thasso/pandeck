@@ -144,3 +144,54 @@ test.each([
     ).mergedAt,
   ).toBe(ms);
 });
+
+const HEAD = "0123456789ABCDEF0123456789abcdef01234567";
+
+test("an open answer carries its full head SHA, lowercased, from the same answer; closed and merged ones never do", () => {
+  const head = {
+    sha: HEAD,
+    ref: "SECRET-BRANCH",
+    repo: { full_name: "fork/web" },
+  };
+  expect(parseGithubPullRequestLifecycle(pull({ head }), expected)).toEqual({
+    number: 7,
+    nodeId: "PR_kwDOAbc123",
+    state: "open",
+    headSha: HEAD.toLowerCase(),
+  });
+  expect(
+    parseGithubPullRequestLifecycle(pull({ head, state: "closed" }), expected),
+  ).toEqual({ number: 7, nodeId: "PR_kwDOAbc123", state: "closed" });
+  expect(
+    parseGithubPullRequestLifecycle(
+      pull({
+        head,
+        state: "closed",
+        merged: true,
+        merged_at: "2026-12-01T10:20:30Z",
+      }),
+      expected,
+    ).headSha,
+  ).toBeUndefined();
+});
+
+test.each<[string, unknown]>([
+  ["no head", undefined],
+  ["a null head", null],
+  ["a head without a SHA", { ref: "main" }],
+  ["a short SHA", { sha: HEAD.slice(0, 7) }],
+  ["a branch name", { sha: "main" }],
+  ["a 41-character SHA", { sha: `${HEAD}0` }],
+  ["a SHA-256 commit", { sha: HEAD.repeat(2).slice(0, 64) }],
+  ["a numeric SHA", { sha: 1234 }],
+])(
+  "an open answer with %s still proves the lifecycle, without a head",
+  (_name, head) => {
+    const state = parseGithubPullRequestLifecycle(pull({ head }), expected);
+    expect(state).toEqual({
+      number: 7,
+      nodeId: "PR_kwDOAbc123",
+      state: "open",
+    });
+  },
+);

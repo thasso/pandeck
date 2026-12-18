@@ -5,6 +5,7 @@ import {
   githubRateLimit,
   githubRequest,
   resolveAuthenticatedLogin,
+  type GithubApiConfig,
   type GithubGatewayConfig,
   type GithubGatewayRequest,
   type GithubGatewayTransport,
@@ -476,4 +477,432 @@ test("gateway @me sends with the PAT route's credential through its own transpor
   };
   expect(await resolveAuthenticatedLogin(pat)).toBe("octo-pat");
   expect(seen.map((r) => [r.path, r.credential])).toEqual([["/user", "pat"]]);
+});
+
+test("nextLinked reads a next relation in every RFC 8288 form; nextUrl and ordinary paging are unchanged", async () => {
+  const next = "https://api.github.com/x?page=2";
+  const cases: [string | undefined, boolean, string | null][] = [
+    [undefined, false, null],
+    [`<${next}>; rel="next"`, true, next],
+    [`<${next}>; rel=next`, true, null],
+    [`<${next}>; type="application/json"; rel="next"`, true, null],
+    [`<${next}>; rel="prev next"`, true, null],
+    [`<${next}>; REL="NEXT"`, true, null],
+    [`<${next}>; rel="next", <${next}>; rel="last"`, true, next],
+    [`<${next}>; rel="prev", <${next}>; rel="first"`, false, null],
+    [`<https://api.github.com/x?rel=next>; rel="last"`, false, null],
+    [`<${next}>; rel="nextish"`, false, null],
+  ];
+  for (const [link, linked, url] of cases) {
+    const { config } = gateway(() => ({
+      status: 200,
+      body: [],
+      ...(link === undefined ? {} : { headers: { link } }),
+    }));
+    const res = await githubRequest(config, "GET", "/repos/acme/web/pulls");
+    expect([link, res.nextLinked, res.nextUrl]).toEqual([link, linked, url]);
+  }
+});
+
+test("a 304's live Link replaces the cached one, for this and every later revalidation; a 304 without one keeps the cached Link", async () => {
+  const next = "https://api.github.com/x?page=2";
+  let live: string | undefined;
+  const gw = gateway((request) =>
+    request.ifNoneMatch === '"l1"'
+      ? { status: 304, ...(live ? { headers: { link: live } } : {}) }
+      : { status: 200, body: { n: 1 }, headers: { etag: '"l1"' } },
+  );
+  const read = () => githubRequest(gw.config, "GET", "/repos/acme/web/links");
+  expect((await read()).nextLinked).toBe(false);
+  expect((await read()).nextLinked).toBe(false);
+  live = `<${next}>; rel="next"`;
+  const revalidated = await read();
+  expect([revalidated.nextLinked, revalidated.nextUrl]).toEqual([true, next]);
+  expect(revalidated.data).toEqual({ n: 1 });
+  live = undefined;
+  expect((await read()).nextLinked).toBe(true);
+  live = `<${next}>; rel="prev"`;
+  expect((await read()).nextLinked).toBe(false);
+  expect(gw.sent.slice(1).every((r) => r.ifNoneMatch === '"l1"')).toBe(true);
+});
+
+test("answeredBy sees every answer's principal before its status or body: a refused error or broken answer rejects as an account change, its rate headers still kept; an accepted one is unchanged", async () => {
+  const later = Math.floor(Date.now() / 1000) + 900;
+  const rate = {
+    "x-ratelimit-remaining": "77",
+    "x-ratelimit-reset": String(later),
+    "x-ratelimit-resource": "core",
+  };
+  for (const reply of [
+    { status: 404, body: { message: "SENTINEL" } },
+    { status: 403, body: { message: "SENTINEL" } },
+    { status: 200, body: undefined },
+  ]) {
+    const seen: string[] = [];
+    const gw = gateway(() => ({ ...reply, headers: rate, login: "mallory" }));
+    const error = await githubRequest(gw.config, "GET", "/repos/acme/web/x", {
+      answeredBy: (principal) => {
+        seen.push(principal);
+        return principal === "gateway:octo-user";
+      },
+    }).catch((err: unknown) => err);
+    expect((error as Error).name).toBe("GithubPrincipalChanged");
+    expect((error as Error).message).not.toContain("SENTINEL");
+    expect(seen[0]).toBe("gateway:mallory");
+    expect(gw.sent).toHaveLength(1);
+    expect(githubRateLimit({ ...gw.config })?.remaining).toBe(77);
+  }
+  const gw = gateway(() => ({ status: 200, body: { ok: true } }));
+  const res = await githubRequest(gw.config, "GET", "/repos/acme/web/y", {
+    answeredBy: () => true,
+  });
+  expect(res.data).toEqual({ ok: true });
+});
+
+test("a guarded gateway 304 with nothing cached fails as HTTP 304 after one send; unguarded it is asked again plainly", async () => {
+  const gw = gateway((request) =>
+    gw.sent.length === 1
+      ? { status: 304 }
+      : { status: 200, body: { path: request.path } },
+  );
+  const error = await githubRequest(gw.config, "GET", "/repos/acme/web/g1", {
+    dispatchGuard: () => undefined,
+  }).catch((err: unknown) => err);
+  expect((error as { status?: number }).status).toBe(304);
+  expect(gw.sent).toHaveLength(1);
+
+  const plain = gateway((request) =>
+    plain.sent.length === 1
+      ? { status: 304 }
+      : { status: 200, body: { path: request.path } },
+  );
+  const res = await githubRequest(plain.config, "GET", "/repos/acme/web/g2");
+  expect(res.data).toEqual({ path: "/repos/acme/web/g2" });
+  expect(plain.sent).toHaveLength(2);
+});
+
+/* ------------------- overlapping conditional answers ------------------- */
+
+type Scripted = {
+  status: number;
+  body?: unknown;
+  headers?: Record<string, string>;
+};
+
+const NEXT_PAGE = '<https://api.github.com/x?page=2>; rel="next"';
+const FIRST_PAGE = '<https://api.github.com/x?page=1>; rel="first"';
+const full = (n: number, etag: string, link?: string): Scripted => ({
+  status: 200,
+  body: { n },
+  headers: { etag, ...(link ? { link } : {}) },
+});
+const unchanged = (link?: string): Scripted => ({
+  status: 304,
+  headers: link ? { link } : {},
+});
+
+function opening(): { wait: Promise<void>; open: () => void } {
+  let open!: () => void;
+  const wait = new Promise<void>((resolve) => (open = resolve));
+  return { wait, open };
+}
+
+let overlapSeq = 0;
+
+/**
+ * One route, through a token's fetch or a gateway transport, whose answers
+ * are scripted in send order; a step may wait to be released. `sent` holds
+ * each request's validator.
+ */
+function overlapRoute(kind: "token" | "gateway") {
+  const script: { reply: Scripted; wait?: Promise<void> }[] = [];
+  const sent: (string | null)[] = [];
+  const answerFor = async (validator: string | null) => {
+    sent.push(validator);
+    const step = script.shift();
+    if (!step) throw new Error("unscripted request");
+    await step.wait;
+    return step.reply;
+  };
+  overlapSeq += 1;
+  let routeConfig: GithubApiConfig;
+  if (kind === "token") {
+    globalThis.fetch = (async (
+      _input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      const out = await answerFor(headerOf(init, "If-None-Match") ?? null);
+      return new Response(
+        out.status === 304 ? null : JSON.stringify(out.body ?? {}),
+        { status: out.status, headers: out.headers ?? {} },
+      );
+    }) as typeof fetch;
+    routeConfig = config(`fake-overlap-${overlapSeq}`);
+  } else {
+    const login = `overlap-${overlapSeq}`;
+    const transport: GithubGatewayTransport = {
+      get login() {
+        return login;
+      },
+      async send(request) {
+        const out = await answerFor(request.ifNoneMatch ?? null);
+        return {
+          status: out.status,
+          headers: out.headers ?? {},
+          body: out.status === 304 ? "" : JSON.stringify(out.body ?? {}),
+          login,
+        };
+      },
+    };
+    routeConfig = { gateway: transport, apiBaseUrl: "https://api.github.com" };
+  }
+  return {
+    sent,
+    /** Scripts the next answer; `held` keeps it until opened. */
+    next(reply: Scripted, held?: { wait: Promise<void> }) {
+      script.push({ reply, ...(held ? { wait: held.wait } : {}) });
+    },
+    read: (path = "/repos/acme/web/overlap") =>
+      githubRequest(routeConfig, "GET", path),
+  };
+}
+
+test.each(["token", "gateway"] as const)(
+  "%s: a revalidation that overlapped a newer 304 naming a next page cannot clear it with its headerless 304; it answers paged too, and only a later revalidation replaces the Link",
+  async (kind) => {
+    const route = overlapRoute(kind);
+    route.next(full(1, '"a"'));
+    expect((await route.read()).nextLinked).toBe(false);
+    const held = opening();
+    route.next(unchanged(), held);
+    const older = route.read();
+    await vi.waitFor(() => expect(route.sent).toHaveLength(2));
+    route.next(unchanged(NEXT_PAGE));
+    expect((await route.read()).nextLinked).toBe(true);
+    held.open();
+    const old = await older;
+    expect([old.nextLinked, old.data]).toEqual([true, { n: 1 }]);
+    route.next(unchanged());
+    expect((await route.read()).nextLinked).toBe(true);
+    route.next(unchanged(FIRST_PAGE));
+    expect((await route.read()).nextLinked).toBe(false);
+    expect(route.sent.slice(1).every((v) => v === '"a"')).toBe(true);
+  },
+);
+
+test.each(
+  (["token", "gateway"] as const).flatMap((kind) =>
+    (["next lands first", "next lands last"] as const).map(
+      (order) => [kind, order] as const,
+    ),
+  ),
+)(
+  "%s: of two simultaneous revalidations whose live Links differ, the one naming a next page holds whichever lands last (%s)",
+  async (kind, order) => {
+    const route = overlapRoute(kind);
+    route.next(full(1, '"a"'));
+    await route.read();
+    const paged = opening();
+    const first = opening();
+    route.next(unchanged(NEXT_PAGE), paged);
+    route.next(unchanged(FIRST_PAGE), first);
+    const both = [route.read(), route.read()];
+    await vi.waitFor(() => expect(route.sent).toHaveLength(3));
+    const [early, late] =
+      order === "next lands first" ? [paged, first] : [first, paged];
+    early.open();
+    await (order === "next lands first" ? both[0] : both[1]);
+    late.open();
+    const answers = await Promise.all(both);
+    expect(answers[0]!.nextLinked).toBe(true);
+    expect(answers[1]!.nextLinked).toBe(order === "next lands first");
+    route.next(unchanged());
+    expect((await route.read()).nextLinked).toBe(true);
+  },
+);
+
+test.each(["token", "gateway"] as const)(
+  "%s: a 304 landing after its entry was replaced under another ETag answers from what it validated, never mixed with the replacement, and does not bring it back",
+  async (kind) => {
+    const route = overlapRoute(kind);
+    route.next(full(1, '"a"'));
+    await route.read();
+    const held = opening();
+    route.next(unchanged(), held);
+    const older = route.read();
+    await vi.waitFor(() => expect(route.sent).toHaveLength(2));
+    route.next(full(2, '"b"', NEXT_PAGE));
+    expect((await route.read()).nextLinked).toBe(true);
+    held.open();
+    const old = await older;
+    expect([old.data, old.nextLinked]).toEqual([{ n: 1 }, false]);
+    route.next(unchanged());
+    const later = await route.read();
+    expect([later.data, later.nextLinked]).toEqual([{ n: 2 }, true]);
+    expect(route.sent.at(-1)).toBe('"b"');
+  },
+);
+
+test.each(["token", "gateway"] as const)(
+  "%s: a 304 landing after its entry was evicted answers from what it validated and does not bring it back",
+  async (kind) => {
+    const route = overlapRoute(kind);
+    route.next(full(1, '"a"', NEXT_PAGE));
+    await route.read();
+    const held = opening();
+    route.next(unchanged(), held);
+    const older = route.read();
+    await vi.waitFor(() => expect(route.sent).toHaveLength(2));
+    for (let i = 0; i < 256; i += 1) {
+      route.next(full(i, `"f${i}"`));
+      await route.read(`/repos/acme/web/fill/${i}`);
+    }
+    held.open();
+    const old = await older;
+    expect([old.data, old.nextLinked]).toEqual([{ n: 1 }, true]);
+    route.next(full(3, '"c"'));
+    expect((await route.read()).data).toEqual({ n: 3 });
+    expect(route.sent.at(-1)).toBe(null);
+  },
+);
+
+test.each(["token", "gateway"] as const)(
+  "%s: an older full answer for the same ETag, landing after a newer 304 named a next page, cannot clear it",
+  async (kind) => {
+    const route = overlapRoute(kind);
+    const held = opening();
+    route.next(full(1, '"a"'), held);
+    const older = route.read();
+    await vi.waitFor(() => expect(route.sent).toHaveLength(1));
+    route.next(full(1, '"a"'));
+    await route.read();
+    route.next(unchanged(NEXT_PAGE));
+    expect((await route.read()).nextLinked).toBe(true);
+    held.open();
+    expect((await older).nextLinked).toBe(true);
+    route.next(unchanged());
+    expect((await route.read()).nextLinked).toBe(true);
+    // Serial full answers still replace the entry as before.
+    route.next(full(1, '"a"'));
+    expect((await route.read()).nextLinked).toBe(false);
+    route.next(unchanged());
+    expect((await route.read()).nextLinked).toBe(false);
+  },
+);
+
+test.each(
+  (["token", "gateway"] as const).flatMap((kind) =>
+    (["cold", "primed"] as const).map((start) => [kind, start] as const),
+  ),
+)(
+  "%s (%s): a full answer overtaken by another ETag's full answer answers its own caller but leaves the newer entry, whose validator is sent next",
+  async (kind, start) => {
+    const route = overlapRoute(kind);
+    if (start === "primed") {
+      route.next(full(0, '"z"'));
+      await route.read();
+    }
+    const held = opening();
+    route.next(full(1, '"a"'), held);
+    const older = route.read();
+    await vi.waitFor(() =>
+      expect(route.sent).toHaveLength(start === "primed" ? 2 : 1),
+    );
+    route.next(full(2, '"b"', NEXT_PAGE));
+    expect((await route.read()).nextLinked).toBe(true);
+    held.open();
+    const old = await older;
+    expect([old.data, old.nextLinked]).toEqual([{ n: 1 }, false]);
+    route.next(unchanged());
+    const later = await route.read();
+    expect(route.sent.at(-1)).toBe('"b"');
+    expect([later.data, later.nextLinked]).toEqual([{ n: 2 }, true]);
+  },
+);
+
+test.each(
+  (["token", "gateway"] as const).flatMap((kind) =>
+    (["no ETag", "too large to cache"] as const).map(
+      (answer) => [kind, answer] as const,
+    ),
+  ),
+)(
+  "%s: an overtaken full answer with %s does not delete the newer entry",
+  async (kind, answer) => {
+    const route = overlapRoute(kind);
+    route.next(full(0, '"z"'));
+    await route.read();
+    const held = opening();
+    route.next(
+      answer === "no ETag"
+        ? { status: 200, body: { n: 1 } }
+        : {
+            status: 200,
+            body: { s: "x".repeat(300_000) },
+            headers: { etag: '"a"' },
+          },
+      held,
+    );
+    const older = route.read();
+    await vi.waitFor(() => expect(route.sent).toHaveLength(2));
+    route.next(full(2, '"b"', NEXT_PAGE));
+    await route.read();
+    held.open();
+    await older;
+    route.next(full(2, '"b"', NEXT_PAGE));
+    await route.read();
+    expect(route.sent.at(-1)).toBe('"b"');
+  },
+);
+
+test.each(["token", "gateway"] as const)(
+  "%s: a delayed full answer whose slot was evicted meanwhile fills it, and serial full answers still replace an entry",
+  async (kind) => {
+    const route = overlapRoute(kind);
+    const held = opening();
+    route.next(full(1, '"a"'), held);
+    const older = route.read();
+    await vi.waitFor(() => expect(route.sent).toHaveLength(1));
+    route.next(full(2, '"b"'));
+    await route.read();
+    for (let i = 0; i < 256; i += 1) {
+      route.next(full(i, `"e${i}"`));
+      await route.read(`/repos/acme/web/evict/${i}`);
+    }
+    held.open();
+    await older;
+    route.next(full(3, '"c"'));
+    await route.read();
+    expect(route.sent.at(-1)).toBe('"a"');
+    route.next(unchanged());
+    expect((await route.read()).data).toEqual({ n: 3 });
+    expect(route.sent.at(-1)).toBe('"c"');
+  },
+);
+
+test("gateway: an answer under a login other than the one asked proves no overlap; it fills the cache as before", async () => {
+  const sent: (string | null)[] = [];
+  let login: string | null = null;
+  const transport: GithubGatewayTransport = {
+    get login() {
+      return login;
+    },
+    async send(request) {
+      sent.push(request.ifNoneMatch ?? null);
+      login = "discovered";
+      return request.ifNoneMatch === '"a"'
+        ? { status: 304, headers: {}, body: "", login }
+        : {
+            status: 200,
+            headers: { etag: '"a"' },
+            body: JSON.stringify({ n: 1 }),
+            login,
+          };
+    },
+  };
+  const gw = { gateway: transport, apiBaseUrl: "https://api.github.com" };
+  await githubRequest(gw, "GET", "/repos/acme/web/discover");
+  const again = await githubRequest(gw, "GET", "/repos/acme/web/discover");
+  expect(sent).toEqual([null, '"a"']);
+  expect(again.data).toEqual({ n: 1 });
 });

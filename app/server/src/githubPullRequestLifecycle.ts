@@ -17,6 +17,11 @@ export interface GithubPullRequestLifecycle {
   state: GithubPullRequestLifecycleState;
   /** When it merged (epoch ms); only for `merged`. */
   mergedAt?: number;
+  /**
+   * The head commit (`head.sha`, lowercased) of the same answer; only for
+   * `open`, and only when it is 40 hex. Its absence never refuses the state.
+   */
+  headSha?: string;
 }
 
 /**
@@ -35,6 +40,8 @@ export class GithubLifecycleRefusal extends Error {
   }
 }
 
+/** A full commit SHA as GitHub writes it, any case. */
+const COMMIT_SHA = /^[0-9a-fA-F]{40}$/;
 /** GitHub's node IDs: opaque, printable, bounded. */
 const NODE_ID = /^[A-Za-z0-9_=-]{1,128}$/;
 /** An ISO 8601 UTC timestamp as GitHub's REST API writes it. */
@@ -74,7 +81,9 @@ function record(value: unknown): Record<string, unknown> | null {
  * repository `owner/repo` ignoring case, a bounded node ID) and read its state
  * from `state`, `merged` and `merged_at`, which must be one of
  * `open,false,null`, `closed,false,null` or `closed,true,<timestamp>`. Throws
- * {@link GithubLifecycleRefusal} `evidence` otherwise.
+ * {@link GithubLifecycleRefusal} `evidence` otherwise. An open pull request
+ * also carries `head.sha` when that is a full SHA; a missing or malformed
+ * head is left out, never refused, so lifecycle-only callers keep working.
  */
 export function parseGithubPullRequestLifecycle(
   data: unknown,
@@ -100,8 +109,14 @@ export function parseGithubPullRequestLifecycle(
     !Object.hasOwn(pull, "merged_at")
   )
     throw refuse();
-  if (!merged && mergedAt === null && (state === "open" || state === "closed"))
+  if (!merged && mergedAt === null && state === "closed")
     return { number, nodeId, state };
+  if (!merged && mergedAt === null && state === "open") {
+    const headSha = record(pull.head)?.sha;
+    return typeof headSha === "string" && COMMIT_SHA.test(headSha)
+      ? { number, nodeId, state, headSha: headSha.toLowerCase() }
+      : { number, nodeId, state };
+  }
   if (merged && state === "closed" && typeof mergedAt === "string") {
     const at = timestampMs(mergedAt);
     if (Number.isFinite(at))

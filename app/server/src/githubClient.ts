@@ -85,11 +85,15 @@ export interface GithubGatewayTransport {
    * `beforeSend`, in-process only and never on the wire, runs synchronously
    * right before each call leaves (after the queue, before every busy
    * retry); a throw leaves that call unsent and rejects `send` with it.
+   * `onAnswer`, in-process only too, runs synchronously with the login of
+   * GitHub's answer the moment the transport records it as its latest login,
+   * whatever the answer's status or body; it must not throw.
    */
   send(
     request: GithubGatewayRequest,
     signal?: AbortSignal,
     beforeSend?: () => void,
+    onAnswer?: (login: string) => void,
   ): Promise<GithubGatewayAnswer>;
 }
 
@@ -200,12 +204,13 @@ export class GithubOriginRefusal extends Error {
 }
 
 /**
- * A guarded request's revalidation (`304`) came back under another login
- * than the one it was asked as: the request is not asked again. Fixed text.
+ * A guarded request's answer came back under another principal than the one
+ * it was asked as: a revalidation (`304`) under another login, or any answer
+ * its `answeredBy` refused. The request is not asked again. Fixed text.
  */
 export class GithubPrincipalChanged extends Error {
   constructor() {
-    super("GitHub answered the revalidation as another account.");
+    super("GitHub answered as another account.");
     this.name = "GithubPrincipalChanged";
   }
 }
@@ -259,6 +264,13 @@ export interface GithubResponse<T> {
   status: number;
   /** Parsed `Link` rel="next" URL when the response is paginated. */
   nextUrl: string | null;
+  /**
+   * The `Link` names a next page in any form RFC 8288 allows (quoted or not,
+   * after other parameters, in a relation list, any case), even where
+   * {@link nextUrl} reads none. On a 304 the live `Link`, when sent,
+   * replaces the cached one. For callers that must refuse a partial list.
+   */
+  nextLinked: boolean;
   /** Requests remaining in the current rate-limit window, when reported. */
   rateRemaining: number | null;
   /** OAuth scopes reported for the token, when reported (classic PATs only). */
@@ -321,9 +333,20 @@ export async function githubRequest<T>(
      * send (the local fetch; each gateway call after its queue wait and
      * before every busy retry). A throw leaves that send unsent and rejects
      * with it. A guarded gateway revalidation answered under another login
-     * is not re-asked: it rejects with {@link GithubPrincipalChanged}.
+     * is not re-asked: it rejects with {@link GithubPrincipalChanged}; nor
+     * is a guarded gateway `304` with no cached entry, which rejects as an
+     * HTTP 304 error.
      */
     dispatchGuard?: () => void;
+    /**
+     * Opt-in and in-process: told each answer's principal synchronously as
+     * it arrives, before its status, body or cache are looked at (through
+     * the gateway, the moment the transport records the answer's login). It
+     * returns whether the answer may count; on false the request rejects
+     * with {@link GithubPrincipalChanged} and is not asked again. It may be
+     * called more than once for one answer, so it must be idempotent.
+     */
+    answeredBy?: (principal: string) => boolean;
   } = {},
 ): Promise<GithubResponse<T>> {
   if ("token" in config && !config.token) {
@@ -363,6 +386,15 @@ export async function githubRequest<T>(
   const ok = status >= 200 && status < 300;
   const cacheKey = cacheKeyOf(principal);
   const cached = sent.cached;
+  const current = cacheKey ? conditionalCache.get(cacheKey) : undefined;
+  // Whether the entry is still the one this request saw when it was sent.
+  // An answer that overlapped a newer one is stale: it may add a next page
+  // to the newer entry, never clear one, and never stores a replaced or
+  // evicted entry again. `overtaken`: proof that another answer took the
+  // entry meanwhile. An answer under a principal other than the one asked
+  // has no known entry from its send, so it proves nothing.
+  const fresh = sent.seen !== null && current === sent.seen;
+  const overtaken = !fresh && sent.seen !== null && current !== undefined;
   const rateRemaining = numberOrNull(header("x-ratelimit-remaining"));
   const rateReset = numberOrNull(header("x-ratelimit-reset"));
   if (!stateless && rateRemaining !== null && rateReset !== null)
@@ -375,15 +407,33 @@ export async function githubRequest<T>(
       rateRemaining,
       rateReset * 1_000,
     );
+  if (options.answeredBy && !options.answeredBy(principal))
+    throw new GithubPrincipalChanged();
   let text = sent.text;
   let link = header("link");
   let scopes = header("x-oauth-scopes");
   if (status === 304 && cached && cacheKey) {
-    // Refresh recency so a hot poll is the last entry evicted.
-    conditionalCache.delete(cacheKey);
-    conditionalCache.set(cacheKey, cached);
-    ({ text, link } = cached);
-    scopes ??= cached.scopes;
+    const overlapped =
+      !fresh && current !== undefined && current.etag === cached.etag;
+    // A 304 updates the stored headers it carries (RFC 9111): a live Link
+    // replaces the cached one, here and for every later revalidation. If a
+    // newer answer for the same entity updated it meanwhile, its headers
+    // stand unless this one names a next page.
+    const entry = overlapped
+      ? linkNamesNext(link)
+        ? { ...current, link }
+        : current
+      : link === null
+        ? cached
+        : { ...cached, link };
+    // Refresh recency so a hot poll is the last entry evicted. An entry
+    // replaced or evicted meanwhile answers this request alone.
+    if (fresh || overlapped) {
+      conditionalCache.delete(cacheKey);
+      conditionalCache.set(cacheKey, entry);
+    }
+    ({ text, link } = entry);
+    scopes ??= entry.scopes;
   } else if (!ok && !options.acceptStatuses?.includes(status)) {
     throw new GithubHttpError(
       status,
@@ -391,6 +441,25 @@ export async function githubRequest<T>(
       text,
       retryAfterAt(header("retry-after"), Date.now()),
     );
+  } else if (
+    cacheKey &&
+    ok &&
+    !fresh &&
+    current !== undefined &&
+    current.etag === header("etag") &&
+    linkNamesNext(current.link) &&
+    !linkNamesNext(link)
+  ) {
+    // An older full answer for an entity a newer answer named a next page
+    // for: the entry stands, and this answer is paged too.
+    link = current.link;
+  } else if (cacheKey && ok && overtaken) {
+    // An older full answer the entry was taken from meanwhile answers its
+    // caller alone. Under the same ETag it may still add a next page.
+    if (current.etag === header("etag") && linkNamesNext(link)) {
+      conditionalCache.delete(cacheKey);
+      conditionalCache.set(cacheKey, { ...current, link });
+    }
   } else if (cacheKey && ok) {
     const etag = header("etag");
     conditionalCache.delete(cacheKey);
@@ -410,6 +479,7 @@ export async function githubRequest<T>(
     data,
     status: status === 304 ? 200 : status,
     nextUrl: parseNextLink(link),
+    nextLinked: linkNamesNext(link),
     rateRemaining,
     scopes: parseScopes(scopes),
     principal,
@@ -432,12 +502,19 @@ interface SentRequest {
   principal: string;
   /** The cached entry whose ETag the request carried, if any. */
   cached: CachedAnswer | undefined;
+  /**
+   * The entry under the answering principal's key when the answered request
+   * was sent (undefined: none), or null when unknown because the request was
+   * sent as another principal.
+   */
+  seen: CachedAnswer | undefined | null;
 }
 
 type RequestOptions = {
   body?: unknown;
   signal?: AbortSignal;
   dispatchGuard?: () => void;
+  answeredBy?: (principal: string) => boolean;
 };
 
 async function sendWithToken(
@@ -496,6 +573,7 @@ async function sendWithToken(
     text: await res.text(),
     principal,
     cached,
+    seen: cached,
   };
 }
 
@@ -610,7 +688,10 @@ export function githubClientStateHolds(text: string): boolean {
  * The gateway's leg: only `https://api.github.com` and the default Accept,
  * refused here otherwise, so the edge's allowlist sees exactly the request
  * this client means. A 304 made under another login than the cached entry's
- * is a miss, sent again without `If-None-Match`.
+ * is a miss, sent again without `If-None-Match`, unless the request is
+ * guarded: then it is never sent again, and a 304 with no cached entry at
+ * all reaches the caller as one. An answer `answeredBy` refuses is never
+ * sent again either.
  */
 async function sendThroughGateway(
   config: GithubGatewayConfig,
@@ -642,34 +723,54 @@ async function sendThroughGateway(
     query,
     ...(options.body !== undefined ? { body: options.body } : {}),
   };
-  const asked = gatewayPrincipal(config, config.gateway.login);
+  let asked = gatewayPrincipal(config, config.gateway.login);
   const cacheKey = cacheKeyOf(asked);
   let cached = cacheKey ? conditionalCache.get(cacheKey) : undefined;
+  let seen = cached;
+  const { answeredBy } = options;
+  const onAnswer = answeredBy
+    ? (login: string) => void answeredBy(gatewayPrincipal(config, login))
+    : undefined;
   let answer = await config.gateway.send(
     cached ? { ...request, ifNoneMatch: cached.etag } : request,
     options.signal,
     options.dispatchGuard,
+    onAnswer,
   );
+  const refused =
+    answeredBy !== undefined &&
+    !answeredBy(gatewayPrincipal(config, answer.login));
   if (
+    !refused &&
     answer.status === 304 &&
     (!cached || gatewayPrincipal(config, answer.login) !== asked)
   ) {
     if (cached && options.dispatchGuard) throw new GithubPrincipalChanged();
     cached = undefined;
-    answer = await config.gateway.send(
-      request,
-      options.signal,
-      options.dispatchGuard,
-    );
+    // Guarded: a 304 with nothing to validate is not asked again; it fails
+    // as the 304 it is.
+    if (!options.dispatchGuard) {
+      asked = gatewayPrincipal(config, config.gateway.login);
+      const key = cacheKeyOf(asked);
+      seen = key ? conditionalCache.get(key) : undefined;
+      answer = await config.gateway.send(
+        request,
+        options.signal,
+        options.dispatchGuard,
+        onAnswer,
+      );
+    }
   }
   const headers = answer.headers;
+  const principal = gatewayPrincipal(config, answer.login);
   return {
     status: answer.status,
     header: (name) =>
       Object.hasOwn(headers, name) ? (headers[name] ?? null) : null,
     text: answer.body,
-    principal: gatewayPrincipal(config, answer.login),
+    principal,
     cached,
+    seen: principal === asked ? seen : null,
   };
 }
 
@@ -1013,6 +1114,44 @@ export interface GithubRefChecksSummary {
 }
 
 /**
+ * One of the two REST reads behind a commit's CI: `check-runs` (the Checks
+ * API's latest runs, GitHub's default filter) or `status` (the legacy
+ * combined status), one page of 100 each, never walked. The ONE place both
+ * requests are built, for {@link githubRefChecks}'s summary and for the
+ * guarded Watch evidence (`githubCommitCiEvidence` in `gitHosting.ts`), which
+ * must see the raw answer before any projection. A failure throws as from
+ * {@link githubRequest}.
+ */
+export function githubCommitCiRead(
+  config: GithubApiConfig,
+  owner: string,
+  repo: string,
+  ref: string,
+  half: "check-runs" | "status",
+  options: {
+    signal?: AbortSignal;
+    dispatchGuard?: () => void;
+    answeredBy?: (principal: string) => boolean;
+  } = {},
+): Promise<GithubResponse<unknown>> {
+  return githubRequest<unknown>(
+    config,
+    "GET",
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(ref)}/${half}`,
+    {
+      query: { per_page: 100 },
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      ...(options.dispatchGuard !== undefined
+        ? { dispatchGuard: options.dispatchGuard }
+        : {}),
+      ...(options.answeredBy !== undefined
+        ? { answeredBy: options.answeredBy }
+        : {}),
+    },
+  );
+}
+
+/**
  * Aggregate the Checks API check-runs plus the legacy combined commit status for
  * `ref` (a branch, tag, or SHA) into one CI summary. One page each (per_page=100)
  * keeps it bounded; that covers the overwhelming majority of refs.
@@ -1030,28 +1169,25 @@ export async function githubRefChecks(
   ref: string,
   signal?: AbortSignal,
 ): Promise<GithubRefChecksSummary> {
-  const repoBase = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(ref)}`;
-  const [checkRes, statusRes] = await Promise.all([
-    githubRequest<{
-      total_count?: number;
-      check_runs?: Record<string, any>[];
-    }>(config, "GET", `${repoBase}/check-runs`, {
-      query: { per_page: 100 },
-      ...(signal !== undefined ? { signal } : {}),
-    }),
+  const options = signal !== undefined ? { signal } : {};
+  const [checkRes, statusRes] = (await Promise.all([
+    githubCommitCiRead(config, owner, repo, ref, "check-runs", options),
     // NOT caught. Substituting an empty status set here let check-runs report
     // `success` while the legacy commit statuses were simply unknown — a clean
     // answer assembled from half the evidence. Both endpoints must answer, or
     // the caller is told nothing and can omit the row.
-    githubRequest<{
+    githubCommitCiRead(config, owner, repo, ref, "status", options),
+  ])) as [
+    GithubResponse<{
+      total_count?: number;
+      check_runs?: Record<string, any>[];
+    }>,
+    GithubResponse<{
       sha?: string;
       total_count?: number;
       statuses?: Record<string, any>[];
-    }>(config, "GET", `${repoBase}/status`, {
-      query: { per_page: 100 },
-      ...(signal !== undefined ? { signal } : {}),
-    }),
-  ]);
+    }>,
+  ];
 
   const checkRuns = (checkRes.data.check_runs ?? []).map((run) => ({
     id: typeof run.id === "number" ? run.id : null,
@@ -1108,6 +1244,25 @@ export async function githubRefChecks(
     checkRuns,
     statuses,
   };
+}
+
+/**
+ * Whether a `Link` header names a `next` relation: the URIs are dropped, then
+ * every `rel` parameter, quoted or not and in any case, is read as a
+ * space-separated relation list. Only for refusing a partial answer; it
+ * follows nothing.
+ */
+function linkNamesNext(header: string | null): boolean {
+  if (header === null) return false;
+  const params = header.replace(/<[^>]*>/g, "");
+  for (const match of params.matchAll(
+    /;\s*rel\s*=\s*(?:"([^"]*)"|([^\s;,"]+))/gi,
+  ))
+    if (
+      (match[1] ?? match[2] ?? "").toLowerCase().split(/\s+/).includes("next")
+    )
+      return true;
+  return false;
 }
 
 function parseNextLink(header: string | null): string | null {
