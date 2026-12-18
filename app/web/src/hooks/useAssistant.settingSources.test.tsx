@@ -1364,3 +1364,106 @@ describe("F021 a settings arrival keeps its own home on the main connection", ()
     expect(toasts).toEqual([NO_ANSWER]);
   });
 });
+
+/**
+ * Task-1657: `writeSettings` sends only what an action changes. It shows the
+ * change at once through the server's own `applySettingsWrite`, and a refusal
+ * is owned like any settings request: its toast, a re-read, never the chat's.
+ */
+describe("Task-1657 a path-addressed settings write", () => {
+  const CLAUDE = "claude-sdk:claude-sonnet-4-6";
+  const GPT = "openai-codex:gpt-5.4";
+  const MODELS = {
+    hidden: [],
+    order: [CLAUDE, GPT],
+    compactionWindows: { [CLAUDE]: 150_000 },
+  };
+
+  async function withModels(socket: EchoSocket): Promise<void> {
+    await receive(socket, {
+      type: "settings",
+      settings: {
+        skills: {},
+        profile: { displayName: "Box" },
+        models: MODELS,
+      } as unknown as AppSettings,
+    });
+  }
+
+  it("sends the writes with a settings request id and applies one entry optimistically", async () => {
+    const socket = await connect();
+    await withModels(socket);
+    const profile = latest!.state.settings.profile;
+    await act(async () =>
+      latest!.actions.writeSettings([
+        { path: "models.compactionWindows", key: GPT, value: 255_616 },
+      ]),
+    );
+    const [sent] = sentOf(socket, "writeSettings");
+    expect(sent).toEqual({
+      type: "writeSettings",
+      writes: [{ path: "models.compactionWindows", key: GPT, value: 255_616 }],
+      requestId: expect.stringMatching(/^settings:/),
+    });
+    expect(latest!.state.settings.models).toEqual({
+      ...MODELS,
+      compactionWindows: { [CLAUDE]: 150_000, [GPT]: 255_616 },
+    });
+    // Another section is the same object; nothing else was rebuilt.
+    expect(latest!.state.settings.profile).toBe(profile);
+  });
+
+  it("two writes dispatched before a render both show", async () => {
+    const socket = await connect();
+    await withModels(socket);
+    await act(async () => {
+      latest!.actions.writeSettings([
+        { path: "models.compactionWindows", key: CLAUDE, value: null },
+      ]);
+      latest!.actions.writeSettings([
+        { path: "models.hidden", value: [CLAUDE] },
+        { path: "models.order", value: [GPT] },
+      ]);
+    });
+    expect(latest!.state.settings.models).toEqual({
+      hidden: [CLAUDE],
+      order: [GPT],
+      compactionWindows: {},
+    });
+  });
+
+  it("a refusal is its toast and a re-read, and leaves the chat and its stream alone", async () => {
+    const socket = await connect();
+    await withModels(socket);
+    await streaming(socket);
+    await act(async () =>
+      latest!.actions.writeSettings([
+        { path: "models.compactionWindows", key: GPT, value: 255_616 },
+      ]),
+    );
+    const requestId = requestIdOf(socket, "writeSettings");
+    const reads = sentOf(socket, "requestSettings").length;
+    await receive(socket, {
+      type: "error",
+      message: "Failed to save settings: synthetic",
+      requestId,
+    });
+    expectChatUntouched();
+    expect(toasts).toEqual(["Failed to save settings: synthetic"]);
+    expect(sentOf(socket, "requestSettings")).toHaveLength(reads + 1);
+  });
+
+  it("a gateway S8 is its toast, as it is", async () => {
+    const socket = await connect();
+    await withModels(socket);
+    await act(async () =>
+      latest!.actions.writeSettings([{ path: "models.hidden", value: [GPT] }]),
+    );
+    await receive(socket, {
+      type: "error",
+      message: S8,
+      requestId: requestIdOf(socket, "writeSettings"),
+    });
+    expect(toasts).toEqual([S8]);
+  });
+});

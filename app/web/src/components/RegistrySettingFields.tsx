@@ -5,8 +5,8 @@
  *   section's hand-written UI does not claim (`settingsClaims.ts`), rendered
  *   from its descriptor's label, hint, kind and bounds. A setting added to the
  *   registry therefore reaches the page, and the Personal Assistant, in one
- *   change. Read-only settings show their value; writable app settings save
- *   through the same patch as the rest of the page.
+ *   change. Read-only settings show their value; an edit to a writable app
+ *   setting saves that one path, never the rest of its section.
  * @useWhen Rendered by `SettingsPage` below every section; renders nothing
  *   when the section's own UI claims all its settings.
  */
@@ -23,12 +23,11 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import type { AppSettings } from "@assistant/shared";
+import type { AppSettings, SettingsWrite } from "@assistant/shared";
 import {
   INTEGRATION_SETTINGS_SECTIONS,
   SETTINGS_REGISTRY,
   valueAtPath,
-  writeAppSettingAt,
   type SettingDescriptor,
   type SettingsSectionId,
 } from "@assistant/shared/settingsRegistry";
@@ -267,13 +266,13 @@ function Field({
 export function RegistrySettingFields({
   section,
   settings,
-  onUpdate,
+  onWrite,
   descriptors = SETTINGS_REGISTRY,
   claimed = CLAIMED_SETTING_PATHS,
 }: {
   section: SettingsSectionId;
   settings: AppSettings;
-  onUpdate: (patch: Partial<AppSettings>) => void;
+  onWrite: (writes: SettingsWrite[]) => void;
   descriptors?: readonly SettingDescriptor[];
   claimed?: ReadonlySet<string>;
 }) {
@@ -281,11 +280,6 @@ export function RegistrySettingFields({
     (d) => d.section === section && !claimed.has(d.path) && renderable(d),
   );
   if (shown.length === 0) return null;
-  const write = (path: string, value: unknown) => {
-    const patch: Record<string, unknown> = {};
-    writeAppSettingAt(patch, settings, path, value);
-    onUpdate(patch as Partial<AppSettings>);
-  };
   return (
     <div className="mx-auto max-w-2xl px-6 pb-6">
       <Card>
@@ -299,7 +293,7 @@ export function RegistrySettingFields({
                 key={descriptor.path}
                 descriptor={descriptor}
                 settings={settings}
-                onWrite={(value) => write(descriptor.path, value)}
+                onWrite={(value) => onWrite([{ path: descriptor.path, value }])}
               />
             ))}
           </FieldGroup>

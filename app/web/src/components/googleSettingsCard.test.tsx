@@ -76,6 +76,7 @@ function page(
       speechToText={null}
       modelsRefreshing={false}
       onUpdate={noop}
+      onWrite={noop}
       onUpdatePrefs={noop}
       onToggleSkill={noop}
       onRefreshModels={noop}

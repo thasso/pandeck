@@ -53,7 +53,9 @@ for case in ["one", "zero", "unbound", "two", "enrolled", "unready"]:
     executable(work / "admin", 'printf "%s\\n" "$@" >> admin-argv\n'
                'case "$3" in\nuser) cat rows;;\nca) echo PUBLIC-CA;;\n'
                'enroll-code) echo CODE-SENTINEL-t1613;;\nesac\n')
-    executable(work / "run-as", 'printf "%s\\n" "$@" >> run-as-argv\nshift 2\nexec "$@"\n')
+    executable(work / "run-as", 'capture=$(mktemp run-as-argv-XXXXXX)\n'
+               'printf "%s\\n" "$@" > "$capture"\n'
+               'shift 2\nexec "$@"\n')
     executable(work / "relay", 'printf "%s\\n" "$@" > relay-argv\ncat > relay-stdin\ntouch state/edge.json\n')
     env = os.environ | {"TMPDIR": str(work / "tmp")}
     result = subprocess.run([script, str(work / "run-as"), str(work / "admin"),
@@ -70,10 +72,23 @@ for case in ["one", "zero", "unbound", "two", "enrolled", "unready"]:
         args = (work / "relay-argv").read_text().splitlines()
         assert args == ["enroll", "--state-dir", str(work / "state"), "--gateway",
                         f"127.0.0.1:{port}", "--ca", str(work / "ca")]
-        run_args = (work / "run-as-argv").read_text()
-        assert "gateway user\ngateway group\n" in run_args
-        assert "pa user\npa group\n" in run_args
-        assert "label with spaces\n" in run_args
+        run_as_records = [
+            tuple(path.read_text().splitlines()) for path in work.glob("run-as-argv-*")
+        ]
+        admin = str(work / "admin")
+        edge = str(work / "edge")
+        state = str(work / "state")
+        relay = str(work / "relay")
+        expected_run_as_records = {
+            ("gateway user", "gateway group", admin, "--state-dir", edge, "user", "list"),
+            ("gateway user", "gateway group", admin, "--state-dir", edge, "ca"),
+            ("gateway user", "gateway group", admin, "--state-dir", edge,
+             "enroll-code", "--user", "u1", "--label", "label with spaces"),
+            ("pa user", "pa group", relay, "enroll", "--state-dir", state,
+             "--gateway", f"127.0.0.1:{port}", "--ca", str(work / "ca")),
+        }
+        assert len(run_as_records) == len(expected_run_as_records)
+        assert set(run_as_records) == expected_run_as_records
     elif case == "enrolled":
         assert not (work / "admin-argv").exists()
     elif (work / "admin-argv").exists():

@@ -3,6 +3,7 @@ import {
   type AppSettings,
   type CredentialProfileSummary,
   type SettingsInputApprovalBody,
+  type SettingsWrite,
 } from "@assistant/shared";
 import {
   SETTINGS_OUTSIDE_REGISTRY,
@@ -45,7 +46,6 @@ import {
   settingsPatchForWrites,
   TESTABLE_SETTINGS_SECTIONS,
   testSettingsSection,
-  type SettingWrite,
 } from "../../settingsService.ts";
 
 /**
@@ -165,7 +165,7 @@ function entryFor(descriptor: SettingDescriptor, settings: AppSettings) {
  * moving an integration to another host clears it.
  */
 function credentialsDropped(
-  writes: readonly SettingWrite[],
+  writes: readonly SettingsWrite[],
   before: AppSettings,
   after: AppSettings,
 ) {
@@ -242,7 +242,7 @@ function readParams(raw: unknown): {
 
 /** The update arguments, checked in full before anything is written. */
 function updateParams(raw: unknown): {
-  writes: SettingWrite[];
+  writes: SettingsWrite[];
   tests: SettingsSectionId[];
 } {
   if (!isRecord(raw)) throw new Error("Arguments must be an object.");
@@ -250,7 +250,7 @@ function updateParams(raw: unknown): {
   const changes = raw.changes ?? [];
   if (!Array.isArray(changes) || changes.length > MAX_CHANGES)
     throw new Error(`changes must be an array of at most ${MAX_CHANGES}.`);
-  const writes = changes.map((change: unknown, i): SettingWrite => {
+  const writes = changes.map((change: unknown, i): SettingsWrite => {
     if (!isRecord(change)) throw new Error(`changes[${i}] must be an object.`);
     rejectUnknownKeys(change, ["path", "value"], `changes[${i}]`);
     if (typeof change.path !== "string")

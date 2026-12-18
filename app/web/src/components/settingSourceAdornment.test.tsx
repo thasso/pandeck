@@ -6,7 +6,7 @@
  */
 import { act } from "react";
 import { describe, expect, it, vi } from "vitest";
-import type { SettingValueSource } from "@assistant/shared";
+import type { SettingValueSource, SettingsWrite } from "@assistant/shared";
 import { mount } from "../test/mount.tsx";
 import {
   GatewayOfflineNote,
@@ -211,7 +211,7 @@ describe("the model list as one unit (A1, F008)", () => {
         <ModelsSection
           settings={settingsFixture}
           models={settingsModels}
-          onUpdate={vi.fn()}
+          onWrite={vi.fn()}
           onRefresh={() => {}}
           refreshing={false}
         />
@@ -261,13 +261,13 @@ describe("the model windows apart from the model list (main #474)", () => {
     },
   };
 
-  function renderModels(value: SettingSourceContextValue, onUpdate = vi.fn()) {
+  function renderModels(value: SettingSourceContextValue, onWrite = vi.fn()) {
     const view = mount(
       <SettingSourceContext.Provider value={value}>
         <ModelsSection
           settings={SETTINGS}
           models={settingsModels}
-          onUpdate={onUpdate}
+          onWrite={onWrite}
           onRefresh={() => {}}
           refreshing={false}
         />
@@ -310,24 +310,23 @@ describe("the model windows apart from the model list (main #474)", () => {
     expect(value.onUseGateway).not.toHaveBeenCalled();
   });
 
-  it("a hide states the windows as they are, and a window edit states the list as it is", () => {
-    const onUpdate = vi.fn();
+  it("a hide writes only the list, and a window edit only its own entry (Task-1657)", () => {
+    const onWrite = vi.fn();
     const { view } = renderModels(
       context({
         "models.hidden": "gateway",
         "models.order": "gateway",
         [WINDOWS]: "box",
       }),
-      onUpdate,
+      onWrite,
     );
     act(() =>
       view.container
         .querySelector<HTMLButtonElement>('button[aria-label="Hide model"]')!
         .click(),
     );
-    expect(onUpdate.mock.calls[0]![0].models.compactionWindows).toEqual(
-      SETTINGS.models.compactionWindows,
-    );
+    const hide = onWrite.mock.calls[0]![0] as SettingsWrite[];
+    expect(hide.map((write) => write.path)).toEqual(LIST);
     act(() =>
       document
         .querySelector<HTMLButtonElement>(
@@ -340,13 +339,12 @@ describe("the model windows apart from the model list (main #474)", () => {
         .find((element) => element.textContent === "Apply")!
         .click(),
     );
-    const edit = onUpdate.mock.calls[1]![0].models;
-    expect(edit.hidden).toEqual(SETTINGS.models.hidden);
-    expect(edit.order).toEqual(SETTINGS.models.order);
-    expect(Object.keys(edit.compactionWindows).sort()).toEqual([
-      "claude-sdk:claude-sonnet-4-6",
-      "openai-codex:gpt-5.4",
-    ]);
+    const edit = onWrite.mock.calls[1]![0] as SettingsWrite[];
+    expect(edit).toHaveLength(1);
+    expect(edit[0]).toMatchObject({
+      path: WINDOWS,
+      key: "openai-codex:gpt-5.4",
+    });
   });
 });
 

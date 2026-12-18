@@ -72,6 +72,7 @@ function page(brave: Partial<AppSettings["brave"]>, handlers: Handlers) {
       speechToText={null}
       modelsRefreshing={false}
       onUpdate={noop}
+      onWrite={noop}
       onUpdatePrefs={noop}
       onToggleSkill={noop}
       onRefreshModels={noop}

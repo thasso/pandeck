@@ -74,6 +74,7 @@ import {
 } from "../lib/peerPromptCardOverrides.ts";
 import type {
   OnboardingState,
+  SettingsWrite,
   AgentInfo,
   InboxPositionEntry,
   SettableSpawnOwnership,
@@ -197,6 +198,7 @@ import {
   entriesToDisplayMessages,
 } from "@assistant/shared/display";
 import { placeCardRows } from "@assistant/shared/cardPlacement";
+import { applySettingsWrite } from "@assistant/shared/settingsRegistry";
 import { AssistantSocket, defaultSocketUrl } from "../lib/socket.ts";
 import { sessionIdFromPathname } from "../lib/sessionRoutes.ts";
 import { recordWebBuild } from "../lib/webBuild.ts";
@@ -2480,6 +2482,7 @@ type Action =
       canMoveSession?: boolean;
     }
   | { kind: "optimisticSettings"; patch: Partial<AppSettings> }
+  | { kind: "optimisticSettingsWrites"; writes: SettingsWrite[] }
   | { kind: "clearChatError"; sessionId?: string }
   | { kind: "clearSessionFailure"; sessionId: string }
   | { kind: "clearObjectFailure"; type: ObjectFailureType; id: string }
@@ -4123,6 +4126,20 @@ function applyOptimisticSettings(
   // contract client-side so controls feel instant but the server remains the
   // authoritative source once it echoes the persisted settings.
   return { ...settings, ...patch };
+}
+
+/**
+ * `writeSettings`' optimistic copy: the server's own `applySettingsWrite`
+ * over the settings this client holds now, so it changes exactly the leaves
+ * and map entries the save does.
+ */
+function applyOptimisticSettingsWrites(
+  settings: AppSettings,
+  writes: readonly SettingsWrite[],
+): AppSettings {
+  const patch: Record<string, unknown> = {};
+  for (const write of writes) applySettingsWrite(patch, settings, write);
+  return applyOptimisticSettings(settings, patch as Partial<AppSettings>);
 }
 
 type TaskStateEventsMessage = StateEventsMessage<"tasks", TaskSummary>;
@@ -5773,6 +5790,14 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
     return {
       ...state,
       settings: applyOptimisticSettings(state.settings, action.patch),
+    };
+  }
+  if (action.kind === "optimisticSettingsWrites") {
+    // Applied to the reducer's own settings, so two writes dispatched before
+    // a render both show (Task-1657).
+    return {
+      ...state,
+      settings: applyOptimisticSettingsWrites(state.settings, action.writes),
     };
   }
   if (action.kind === "replicaItems") {
@@ -8177,6 +8202,12 @@ export interface AssistantActions {
   ) => void;
   updateSettings: (patch: Partial<AppSettings>) => void;
   /**
+   * Save only what an action changes (Task-1657): path-addressed writes the
+   * server applies to the settings current when the save runs, so a stale
+   * copy here never sends, or restores, a sibling value.
+   */
+  writeSettings: (writes: SettingsWrite[]) => void;
+  /**
    * Gateway client mode (Task-1652): keep one unit of shared settings on this
    * box only, at the values it uses now ("Only on this box").
    */
@@ -9883,7 +9914,8 @@ export function useAssistant({
           if (entry.topic) recover(entry);
         },
         timeoutMs,
-        // A settings save (`updateSettings`, a skill toggle): F018.
+        // A settings save (`updateSettings`, `writeSettings`, a skill
+        // toggle): F018.
         terminal: (outcome, _context, id) => {
           if (requestIdPrefix === SETTINGS_REQUEST_ID_PREFIX)
             endSettingsRequest(outcome, id, true);
@@ -10716,6 +10748,20 @@ export function useAssistant({
         ownSettingsRequest(settingsRequestOwnersRef.current, requestId);
         dispatch({ kind: "optimisticSettings", patch });
         send({ type: "updateSettings", patch, requestId });
+      },
+      writeSettings: (writes) => {
+        const sections = [
+          ...new Set(writes.map((write) => write.path.split(".")[0] ?? "")),
+        ];
+        const requestId = trackMutation(
+          { topic: "settings", objectIds: sections },
+          refetchSettings,
+          MUTATION_SETTLE_TIMEOUT_MS,
+          SETTINGS_REQUEST_ID_PREFIX,
+        );
+        ownSettingsRequest(settingsRequestOwnersRef.current, requestId);
+        dispatch({ kind: "optimisticSettingsWrites", writes });
+        send({ type: "writeSettings", writes, requestId });
       },
       setSkillEnabled: (name, on) => {
         // Build on what was last SENT when a write is still in flight. Its echo

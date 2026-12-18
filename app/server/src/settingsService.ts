@@ -7,13 +7,14 @@ import type {
   GithubSettingsPatch,
   GoogleSettingsPatch,
   JiraSettingsPatch,
+  SettingsWrite,
   SlackSettingsPatch,
   TempoSettingsPatch,
 } from "@assistant/shared";
 import {
+  applySettingsWrite,
   settingDescriptor,
   settingValueError,
-  writeAppSettingAt,
   type SettingsSectionId,
 } from "@assistant/shared/settingsRegistry";
 import { testBraveSettings, updateBraveSettings } from "./braveSettings.ts";
@@ -198,19 +199,26 @@ export function assistantChangeRotates(
 export function saveSettings(patch: SettingsPatch): Promise<AppSettings> {
   // A queued save runs later than its patch was built. Path-addressed writes
   // are applied again to the settings as they are then, so the rest of a
-  // section copied at build time never reverts a save queued ahead (F005).
-  // Only app sections are copied, so no integration file is read for it.
-  const writes = PATH_WRITES.get(patch);
+  // section copied at build time never reverts a save queued ahead (F005),
+  // with the same options, so a Settings UI write keeps its authority, and
+  // an entry write its key (Task-1657). Only app sections are copied, so no
+  // integration file is read for it.
+  const intent = PATH_WRITES.get(patch);
   return saveEvaluated(
-    writes
-      ? () => settingsPatchForWrites(writes, getAppSections())
+    intent
+      ? () =>
+          settingsPatchForWrites(
+            intent.writes,
+            getAppSections(),
+            intent.options,
+          )
       : () => patch,
   );
 }
 
 /** What a {@link saveSettingsUpdate} updater writes, and what the save answers. */
 export interface SettingsUpdateResult<T> {
-  writes: readonly SettingWrite[];
+  writes: readonly SettingsWrite[];
   result: T;
 }
 
@@ -431,34 +439,45 @@ export function runSettingsEffects(
   return settingsWritten(sections, rotate);
 }
 
-/** One path-addressed write, as an agent states it. */
-export interface SettingWrite {
-  path: string;
-  /** `null` clears a secret or disconnects an OAuth connection. */
-  value: unknown;
+/** Who a {@link settingsPatchForWrites} patch writes for. */
+export interface SettingsWriteOptions {
+  /**
+   * The Settings UI's own save (`writeSettings`), which may change `uiOnly`
+   * settings. Absent for agents, onboarding, secret input and schedules.
+   */
+  settingsUi?: boolean;
 }
 
-/** The path-addressed writes each {@link settingsPatchForWrites} patch states. */
-const PATH_WRITES = new WeakMap<SettingsPatch, readonly SettingWrite[]>();
+/** What a save built by {@link settingsPatchForWrites} intends, kept for a re-run. */
+interface PathWriteIntent {
+  writes: readonly SettingsWrite[];
+  options: SettingsWriteOptions;
+}
+
+/** The intent behind each {@link settingsPatchForWrites} patch. */
+const PATH_WRITES = new WeakMap<SettingsPatch, PathWriteIntent>();
 
 /**
  * Turn path-addressed writes into a {@link SettingsPatch}, checking each
  * against its registry descriptor. App sections are replaced whole by
- * `updateSettings`, so a leaf write carries the rest of its current section;
- * `saveSettings` remembers the writes, so a save that waits in the gateway
- * mode queue re-applies them to the settings it then finds.
- * Throws on the first write that cannot be made.
+ * `updateSettings`, so a leaf write carries the rest of its current section
+ * and an entry write the rest of its map; `saveSettings` remembers the writes
+ * and `options`, so a save that waits in the gateway mode queue re-applies
+ * them to the settings it then finds. A `uiOnly` setting is written only with
+ * `options.settingsUi`. Throws on the first write that cannot be made.
  */
 export function settingsPatchForWrites(
-  writes: readonly SettingWrite[],
+  writes: readonly SettingsWrite[],
   current: Partial<AppSettings> = getSettings(),
+  options: SettingsWriteOptions = {},
 ): SettingsPatch {
   const patch: Record<string, unknown> = {};
-  for (const { path, value } of writes) {
+  for (const write of writes) {
+    const { path, value } = write;
     const descriptor = settingDescriptor(path);
     if (!descriptor) throw new Error(`Unknown setting: ${path}`);
     const [section = "", ...rest] = path.split(".");
-    if (descriptor.uiOnly)
+    if (descriptor.uiOnly && !options.settingsUi)
       throw new Error(`${path} can only be changed in the Settings UI.`);
     if (descriptor.access === "readonly")
       throw new Error(
@@ -469,6 +488,8 @@ export function settingsPatchForWrites(
         `${path} is connected through the browser; only null (disconnect) can be written.`,
       );
     if (isIntegrationKey(section)) {
+      if ("key" in write)
+        throw new Error(`${path} has no entries to write one of.`);
       const target = (patch[section] ??= {}) as Record<string, unknown>;
       if (value === null && descriptor.clearWith) {
         target[descriptor.clearWith] = true;
@@ -479,19 +500,22 @@ export function settingsPatchForWrites(
       target[rest.join(".")] = value;
       continue;
     }
-    const reason = settingValueError(descriptor, value);
-    if (reason) throw new Error(`${path} ${reason}`);
-    writeAppSettingAt(patch, current, path, value);
+    // An entry write's value is one entry, checked with its whole map below.
+    if (!("key" in write)) {
+      const reason = settingValueError(descriptor, value);
+      if (reason) throw new Error(`${path} ${reason}`);
+    }
+    applySettingsWrite(patch, current, write);
   }
   const appPatch = Object.fromEntries(
     Object.entries(patch).filter(([key]) => !isIntegrationKey(key)),
   );
   const reason = appSettingsPatchError(appPatch);
   if (reason) throw new Error(reason);
-  PATH_WRITES.set(
-    patch as SettingsPatch,
-    writes.map(({ path, value }) => ({ path, value: structuredClone(value) })),
-  );
+  PATH_WRITES.set(patch as SettingsPatch, {
+    writes: writes.map((write) => structuredClone(write)),
+    options: { ...options },
+  });
   return patch as SettingsPatch;
 }
 

@@ -1160,3 +1160,140 @@ describe("Pause all through saveSettings", () => {
     assert.equal(getSettings().schedules.paused, true);
   });
 });
+
+/**
+ * Task-1657: two browser windows, one holding a stale copy. Each save names
+ * only what its action changes (the writes `ModelsSection` emits), so the
+ * stale window never restores a sibling another window already changed.
+ * Expected values come from the evidence scenarios, read back from disk.
+ */
+describe("Settings → Models path-addressed writes without a gateway (Task-1657)", () => {
+  const CLAUDE = "claude-sdk:claude-sonnet-4-6";
+  const GPT = "openai-codex:gpt-5.4";
+  const LIST = ["models.hidden", "models.order"];
+  let before: AppSettings["models"];
+  const save = (writes: Parameters<typeof settingsPatchForWrites>[0]) =>
+    saveSettings(
+      settingsPatchForWrites(writes, getSettings(), { settingsUi: true }),
+    );
+  // The state both windows loaded: A's copy stays this.
+  const start = async () => {
+    before = structuredClone(getSettings().models);
+    await saveSettings({
+      models: {
+        hidden: [],
+        order: [],
+        compactionWindows: { [CLAUDE]: 150_000 },
+      },
+    });
+  };
+  afterEach(async () => {
+    await saveSettings({ models: before });
+  });
+
+  test("direction W: A's window Apply keeps B's hide and reorder", async () => {
+    await start();
+    // B hides Claude; GPT is the visible order.
+    await save([
+      { path: LIST[0]!, value: [CLAUDE] },
+      { path: LIST[1]!, value: [GPT] },
+    ]);
+    // A, still showing hidden [] and order [], applies GPT's window.
+    await save([
+      { path: "models.compactionWindows", key: GPT, value: 255_616 },
+    ]);
+    assert.deepEqual(readStoredAppSettings().models, {
+      hidden: [CLAUDE],
+      order: [GPT],
+      compactionWindows: { [CLAUDE]: 150_000, [GPT]: 255_616 },
+    });
+  });
+
+  test("direction H: A's Hide keeps B's window", async () => {
+    await start();
+    // B sets Claude's window to 200000.
+    await save([
+      { path: "models.compactionWindows", key: CLAUDE, value: 200_000 },
+    ]);
+    // A, still showing Claude at 150000, hides Claude.
+    await save([
+      { path: LIST[0]!, value: [CLAUDE] },
+      { path: LIST[1]!, value: [] },
+    ]);
+    const stored = readStoredAppSettings().models!;
+    assert.deepEqual(stored.compactionWindows, { [CLAUDE]: 200_000 });
+    assert.deepEqual(stored.hidden, [CLAUDE]);
+  });
+
+  test("two windows editing different models' windows both survive, and a clear removes one", async () => {
+    await start();
+    await save([{ path: "models.compactionWindows", key: GPT, value: 90_000 }]);
+    await save([
+      { path: "models.compactionWindows", key: CLAUDE, value: 120_000 },
+    ]);
+    assert.deepEqual(readStoredAppSettings().models?.compactionWindows, {
+      [CLAUDE]: 120_000,
+      [GPT]: 90_000,
+    });
+    await save([
+      { path: "models.compactionWindows", key: CLAUDE, value: null },
+    ]);
+    assert.deepEqual(readStoredAppSettings().models?.compactionWindows, {
+      [GPT]: 90_000,
+    });
+  });
+
+  test("a bad window entry is refused before anything is written", async () => {
+    await start();
+    for (const [key, value] of [
+      [GPT, 0],
+      [GPT, 1.5],
+      ["no-colon", 1_000],
+    ] as const)
+      assert.throws(
+        () =>
+          settingsPatchForWrites(
+            [{ path: "models.compactionWindows", key, value }],
+            getSettings(),
+            { settingsUi: true },
+          ),
+        /models\.compactionWindows/,
+      );
+    assert.deepEqual(readStoredAppSettings().models?.compactionWindows, {
+      [CLAUDE]: 150_000,
+    });
+  });
+
+  test("a Settings UI write may change a uiOnly setting; a default one may not (AC7)", async () => {
+    const pa = await import("./permanentAssistant.ts");
+    const rotate = vi
+      .spyOn(pa, "rotatePermanentAssistantSession")
+      .mockResolvedValue();
+    const previous = getSettings().permanentAssistant.workingDirectory;
+    const cwd = join(DATA_DIR, "pa-settings-ui-cwd");
+    mkdirSync(cwd, { recursive: true });
+    const write = [{ path: "permanentAssistant.workingDirectory", value: cwd }];
+    try {
+      assert.throws(
+        () => settingsPatchForWrites(write),
+        /permanentAssistant\.workingDirectory can only be changed in the Settings UI\./,
+      );
+      await saveSettings(
+        settingsPatchForWrites(write, getSettings(), { settingsUi: true }),
+      );
+      assert.equal(
+        readStoredAppSettings().permanentAssistant?.workingDirectory,
+        cwd,
+      );
+    } finally {
+      await saveSettings({
+        permanentAssistant: {
+          ...getSettings().permanentAssistant,
+          workingDirectory: previous,
+        },
+      });
+      rotate.mockRestore();
+      rmdirSync(cwd);
+    }
+  });
+});

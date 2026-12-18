@@ -72,6 +72,7 @@ function page(context7: Partial<AppSettings["context7"]>, handlers: Handlers) {
       speechToText={null}
       modelsRefreshing={false}
       onUpdate={noop}
+      onWrite={noop}
       onUpdatePrefs={noop}
       onToggleSkill={noop}
       onRefreshModels={noop}

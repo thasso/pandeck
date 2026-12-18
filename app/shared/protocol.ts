@@ -8014,6 +8014,7 @@ export const MUTATION_REQUEST_ID_COMMANDS = [
   "reorderTasks",
   "saveProject",
   "updateSettings",
+  "writeSettings",
   "renameSession",
   "setCompactionWindow",
   "deleteSession",
@@ -8039,6 +8040,18 @@ export type PromptQueueCommand = Extract<
       | "dismissBackgroundUpdates";
   }
 >;
+
+/**
+ * One path-addressed settings write ([Task-1657](pa://task/1657)). The plain
+ * form sets the setting at `path` to `value`; `null` clears a secret or
+ * disconnects an OAuth connection. The entry form, allowed only on the map
+ * settings in `SETTING_MAP_PATHS` (`settingsRegistry.ts`), sets the one entry
+ * `key` of that map, and `value: null` removes it, leaving every other entry
+ * as the save finds it.
+ */
+export type SettingsWrite =
+  | { path: string; value: unknown }
+  | { path: string; key: string; value: unknown };
 
 export type ClientMessage =
   | {
@@ -8531,6 +8544,15 @@ export type ClientMessage =
   | { type: "requestSettings" }
   /** Persist a settings patch; each provided section replaces the stored one. */
   | { type: "updateSettings"; patch: Partial<AppSettings>; requestId?: string }
+  /**
+   * Persist path-addressed writes (Task-1657): 1-64 writes of app `value`
+   * settings, each naming only what its action changes. The server applies
+   * them to the settings as they are when the save runs (in gateway client
+   * mode, when it leaves the settings queue), so a stale sibling value is
+   * never sent and never restored. The Settings UI's own writes may change
+   * its `uiOnly` settings.
+   */
+  | { type: "writeSettings"; writes: SettingsWrite[]; requestId?: string }
   /**
    * Gateway client mode (Task-1652): keep these shared paths on this box only,
    * at the values it uses now. 1-64 distinct registry paths of scope

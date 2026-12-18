@@ -2,8 +2,9 @@
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, test, vi } from "vitest";
-import type { AppSettings } from "@assistant/shared";
+import type { AppSettings, SettingsWrite } from "@assistant/shared";
 import {
+  applySettingsWrite,
   INTEGRATION_SETTINGS_SECTIONS,
   SETTINGS_REGISTRY,
   settingDescriptor,
@@ -110,13 +111,13 @@ const synthetic: SettingDescriptor[] = [
   },
 ];
 
-test("a new setting renders from its descriptor and saves through a section patch", () => {
-  const onUpdate = vi.fn();
+test("a new setting renders from its descriptor and saves only its own path", () => {
+  const onWrite = vi.fn();
   render(
     <RegistrySettingFields
       section="appearance"
       settings={settings}
-      onUpdate={onUpdate}
+      onWrite={onWrite}
       descriptors={synthetic}
       claimed={new Set()}
     />,
@@ -128,27 +129,30 @@ test("a new setting renders from its descriptor and saves through a section patc
     'input[type="checkbox"]',
   )!;
   act(() => checkbox.click());
-  expect(onUpdate).toHaveBeenLastCalledWith({
-    appearance: { turnStatsRow: false, density: 3 },
-  });
+  // One write per edit: a stale sibling in this copy is never sent along
+  // (Task-1657).
+  expect(onWrite).toHaveBeenLastCalledWith([
+    { path: "appearance.turnStatsRow", value: false },
+  ]);
 
   const number = container!.querySelector<HTMLInputElement>(
     'input[aria-label="Density"]',
   )!;
   type(number, "9");
   blur(number);
-  expect(onUpdate).toHaveBeenLastCalledWith({
-    appearance: { turnStatsRow: true, density: 5 },
-  });
+  expect(onWrite).toHaveBeenLastCalledWith([
+    { path: "appearance.density", value: 5 },
+  ]);
 
   const select = container!.querySelector<HTMLSelectElement>("select")!;
   act(() => {
     select.value = "b";
     select.dispatchEvent(new Event("change", { bubbles: true }));
   });
-  expect(onUpdate).toHaveBeenLastCalledWith({
-    appearance: { turnStatsRow: true, density: 3, mode: "b" },
-  });
+  expect(onWrite).toHaveBeenLastCalledWith([
+    { path: "appearance.mode", value: "b" },
+  ]);
+  expect(onWrite).toHaveBeenCalledTimes(3);
 });
 
 test("a read-only setting shows its value", () => {
@@ -158,7 +162,7 @@ test("a read-only setting shows its value", () => {
       settings={
         { tempo: { authorAccountId: "acc-123" } } as unknown as AppSettings
       }
-      onUpdate={vi.fn()}
+      onWrite={vi.fn()}
     />,
   );
   expect(container!.textContent).toContain("Worklog author account");
@@ -167,7 +171,7 @@ test("a read-only setting shows its value", () => {
 });
 
 test("the Schedules section is its three registry fields", () => {
-  const onUpdate = vi.fn();
+  const onWrite = vi.fn();
   const scheduleSettings = {
     schedules: { graceWindowMinutes: 60, cardlessLimit: 10, paused: false },
   } as unknown as AppSettings;
@@ -175,7 +179,7 @@ test("the Schedules section is its three registry fields", () => {
     <RegistrySettingFields
       section="schedules"
       settings={scheduleSettings}
-      onUpdate={onUpdate}
+      onWrite={onWrite}
     />,
   );
   expect(container!.textContent).toContain("Grace window");
@@ -186,17 +190,17 @@ test("the Schedules section is its three registry fields", () => {
   )!;
   type(grace, "2000");
   blur(grace);
-  expect(onUpdate).toHaveBeenLastCalledWith({
-    schedules: { graceWindowMinutes: 1440, cardlessLimit: 10, paused: false },
-  });
+  expect(onWrite).toHaveBeenLastCalledWith([
+    { path: "schedules.graceWindowMinutes", value: 1440 },
+  ]);
   act(() =>
     container!
       .querySelector<HTMLInputElement>('input[type="checkbox"]')!
       .click(),
   );
-  expect(onUpdate).toHaveBeenLastCalledWith({
-    schedules: { graceWindowMinutes: 60, cardlessLimit: 10, paused: true },
-  });
+  expect(onWrite).toHaveBeenLastCalledWith([
+    { path: "schedules.paused", value: true },
+  ]);
 });
 
 test("an omitted path says why, and is not also rendered", () => {
@@ -212,7 +216,7 @@ test("a section whose own UI claims everything renders nothing", () => {
     <RegistrySettingFields
       section="appearance"
       settings={settings}
-      onUpdate={vi.fn()}
+      onWrite={vi.fn()}
     />,
   );
   expect(container!.textContent).toBe("");
@@ -264,7 +268,7 @@ function Echoing({
   initial: object;
   descriptor: SettingDescriptor;
   section: SettingDescriptor["section"];
-  onSave: (patch: Partial<AppSettings>) => void;
+  onSave: (writes: SettingsWrite[]) => void;
   expose?: (set: (next: object) => void) => void;
 }) {
   const [current, setCurrent] = useState(initial);
@@ -275,9 +279,13 @@ function Echoing({
       settings={current as AppSettings}
       descriptors={[descriptor]}
       claimed={new Set()}
-      onUpdate={(patch) => {
-        onSave(patch);
-        setCurrent((was) => ({ ...was, ...patch }));
+      onWrite={(writes) => {
+        onSave(writes);
+        setCurrent((was) => {
+          const patch: Record<string, unknown> = {};
+          for (const write of writes) applySettingsWrite(patch, was, write);
+          return { ...was, ...patch };
+        });
       }}
     />
   );
@@ -302,17 +310,17 @@ test("a number can be replaced digit by digit and is clamped only when saved", (
   expect(onSave).not.toHaveBeenCalled();
   expect(input.value).toBe("60000");
   blur(input);
-  expect(onSave).toHaveBeenLastCalledWith({
-    pdfConversion: { timeoutMs: 60_000 },
-  });
+  expect(onSave).toHaveBeenLastCalledWith([
+    { path: "pdfConversion.timeoutMs", value: 60_000 },
+  ]);
   expect(input.value).toBe("60000");
 
   // Out of range is clamped when saved; nothing usable keeps the stored value.
   type(input, "5");
   blur(input);
-  expect(onSave).toHaveBeenLastCalledWith({
-    pdfConversion: { timeoutMs: 30_000 },
-  });
+  expect(onSave).toHaveBeenLastCalledWith([
+    { path: "pdfConversion.timeoutMs", value: 30_000 },
+  ]);
   type(input, "");
   blur(input);
   expect(onSave).toHaveBeenCalledTimes(2);
@@ -337,9 +345,9 @@ test("an incoming value never replaces text the user is still typing", () => {
   act(() => setFromServer({ taskIntakeAgent: { projectId: "gamma" } }));
   expect(input.value).toBe("beta-in-progress");
   blur(input);
-  expect(onSave).toHaveBeenLastCalledWith({
-    taskIntakeAgent: { projectId: "beta-in-progress" },
-  });
+  expect(onSave).toHaveBeenLastCalledWith([
+    { path: "taskIntakeAgent.projectId", value: "beta-in-progress" },
+  ]);
   // A pristine field follows the server again.
   act(() => setFromServer({ taskIntakeAgent: { projectId: "delta" } }));
   expect(input.value).toBe("delta");

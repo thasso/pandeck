@@ -31,6 +31,7 @@ import {
   NOTIFICATION_BACKGROUND_HOLD_MINUTES,
   SPEECH_TO_TEXT_LIMITS,
   SPEECH_CONVERSATION_LIMITS,
+  type SettingsWrite,
 } from "./protocol.ts";
 import { SCHEDULE_SETTINGS_RANGES } from "./schedules.ts";
 import { SESSION_HANDOFF_TOKEN_CAP_LIMITS } from "./sessionRuntime.ts";
@@ -1177,6 +1178,56 @@ export function writeAppSettingAt(
   const leaf = rest[rest.length - 1]!;
   if (settingDescriptor(path)?.optional && value === "") delete node[leaf];
   else node[leaf] = value;
+}
+
+/**
+ * The map-valued settings a {@link SettingsWrite} may address one entry of
+ * ([Task-1657](pa://task/1657)): two windows editing different models'
+ * compaction windows each change only their own entry.
+ */
+export const SETTING_MAP_PATHS: readonly string[] = [
+  "models.compactionWindows",
+];
+
+/**
+ * Add one {@link SettingsWrite} to `patch`, as {@link writeAppSettingAt} does
+ * for a plain write. An entry write starts from the map `patch` already holds
+ * (an earlier write of the same save touched its section) or else `current`'s,
+ * sets its `key` in place (a new key goes last), or removes it for `null`.
+ * The server builds saves and the Settings page its optimistic copy with this
+ * one function, so both agree. Throws for an entry write on any other path.
+ */
+export function applySettingsWrite(
+  patch: Record<string, unknown>,
+  current: object,
+  write: SettingsWrite,
+): void {
+  if (!("key" in write)) {
+    writeAppSettingAt(patch, current, write.path, write.value);
+    return;
+  }
+  const { path, key, value } = write;
+  if (!SETTING_MAP_PATHS.includes(path))
+    throw new Error(`${path} has no entries to write one of.`);
+  const section = path.split(".")[0] ?? "";
+  const held = valueAtPath(
+    Object.prototype.hasOwnProperty.call(patch, section) ? patch : current,
+    path,
+  );
+  const before = Object.entries(
+    held && typeof held === "object" && !Array.isArray(held) ? held : {},
+  );
+  const entries = before
+    .filter(([name]) => name !== key || value !== null)
+    .map(([name, old]): [string, unknown] => [
+      name,
+      name === key ? value : old,
+    ]);
+  if (value !== null && !before.some(([name]) => name === key))
+    entries.push([key, value]);
+  // Built from entries, never by assignment: a key such as `__proto__`
+  // stays an own entry for validation to refuse.
+  writeAppSettingAt(patch, current, path, Object.fromEntries(entries));
 }
 
 /** The value at a dotted settings path, or undefined where the path ends. */

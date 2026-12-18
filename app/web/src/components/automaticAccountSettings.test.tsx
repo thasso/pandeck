@@ -268,6 +268,7 @@ describe("every Settings slot can return to Automatic", () => {
           section="models"
           accountModels={settingsModels}
           onUpdate={vi.fn()}
+          onWrite={vi.fn()}
         />,
       ),
     );
@@ -289,6 +290,7 @@ describe("every Settings slot can return to Automatic", () => {
               accountModels={empty ? [] : settingsModels}
               section={section}
               onUpdate={saved}
+              onWrite={vi.fn()}
             />,
           ),
         );
@@ -339,6 +341,7 @@ describe("every Settings slot can return to Automatic", () => {
           settings={{ ...settingsFixture, peerSpawnRuntimes: [runtime] }}
           section="peer-runtimes"
           onUpdate={saved}
+          onWrite={vi.fn()}
         />,
       ),
     );

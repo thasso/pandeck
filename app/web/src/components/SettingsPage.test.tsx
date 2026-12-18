@@ -8,6 +8,7 @@ import {
   modelKey,
   type AppSettings,
   type CredentialProfileSummary,
+  type SettingsWrite,
   type GithubGatewayPatView,
   type ModelOption,
 } from "@assistant/shared";
@@ -258,7 +259,7 @@ function modelsSection(refreshing: boolean): string {
           models: { hidden: [], order: [], compactionWindows: {} },
         } as unknown as AppSettings
       }
-      onUpdate={() => {}}
+      onWrite={() => {}}
       onRefresh={() => {}}
       refreshing={refreshing}
     />,
@@ -336,14 +337,14 @@ function pointer(type: string, y: number): Event {
   return event;
 }
 
-function render(onUpdate: (patch: Partial<AppSettings>) => void) {
+function render(onWrite: (writes: SettingsWrite[]) => void) {
   const { container, render: draw } = mount();
   const show = (settings: AppSettings) =>
     draw(
       <ModelsSection
         models={models}
         settings={settings}
-        onUpdate={onUpdate}
+        onWrite={onWrite}
         onRefresh={() => {}}
         refreshing={false}
       />,
@@ -368,8 +369,8 @@ function render(onUpdate: (patch: Partial<AppSettings>) => void) {
 
 describe("model order settings", () => {
   it("saves the dragged arrangement as the visible order", () => {
-    const onUpdate = vi.fn();
-    const view = render(onUpdate);
+    const onWrite = vi.fn();
+    const view = render(onWrite);
 
     act(() => {
       view.grip(0).dispatchEvent(pointer("pointerdown", 5));
@@ -381,14 +382,12 @@ describe("model order settings", () => {
       window.dispatchEvent(pointer("pointerup", 70));
     });
 
-    expect(onUpdate).toHaveBeenCalledTimes(1);
-    expect(onUpdate.mock.calls[0]![0]).toEqual({
-      models: {
-        order: ["p:b", "p:c", "p:a"],
-        hidden: [],
-        compactionWindows: {},
-      },
-    });
+    // The list unit only: hidden with order, never the compaction windows.
+    expect(onWrite).toHaveBeenCalledTimes(1);
+    expect(onWrite.mock.calls[0]![0]).toEqual([
+      { path: "models.hidden", value: [] },
+      { path: "models.order", value: ["p:b", "p:c", "p:a"] },
+    ]);
   });
 
   /**
@@ -397,8 +396,8 @@ describe("model order settings", () => {
    * the release must not save the arrangement the finger was building over it.
    */
   it("drops a drag that a settings change interrupts", () => {
-    const onUpdate = vi.fn();
-    const view = render(onUpdate);
+    const onWrite = vi.fn();
+    const view = render(onWrite);
 
     act(() => {
       view.grip(0).dispatchEvent(pointer("pointerdown", 5));
@@ -418,12 +417,12 @@ describe("model order settings", () => {
       window.dispatchEvent(pointer("pointerup", 5));
     });
     expect(view.order()).toEqual(["Model C", "Model B", "Model A"]);
-    expect(onUpdate).not.toHaveBeenCalled();
+    expect(onWrite).not.toHaveBeenCalled();
   });
 
   it("announces where a keyboard move put the model", () => {
-    const onUpdate = vi.fn();
-    const view = render(onUpdate);
+    const onWrite = vi.fn();
+    const view = render(onWrite);
 
     act(() => {
       view.grip(0).dispatchEvent(
@@ -434,13 +433,10 @@ describe("model order settings", () => {
         }),
       );
     });
-    expect(onUpdate.mock.calls[0]![0]).toEqual({
-      models: {
-        order: ["p:b", "p:a", "p:c"],
-        hidden: [],
-        compactionWindows: {},
-      },
-    });
+    expect(onWrite.mock.calls[0]![0]).toEqual([
+      { path: "models.hidden", value: [] },
+      { path: "models.order", value: ["p:b", "p:a", "p:c"] },
+    ]);
     expect(view.container.querySelector("[aria-live]")!.textContent).toBe(
       "Model A moved to position 2 of 3",
     );
@@ -1113,8 +1109,8 @@ describe("voice settings", () => {
 });
 
 describe("model compaction window defaults", () => {
-  it("each row sets its model's default, keeps the others, and clears one", () => {
-    const onUpdate = vi.fn();
+  it("each row writes only its model's entry, and clears one", () => {
+    const onWrite = vi.fn();
     const { render: draw } = mount();
     // pi models: the range ends at the window less pi's default reserve.
     const windowed = models.map((model) => ({
@@ -1132,7 +1128,7 @@ describe("model compaction window defaults", () => {
       <ModelsSection
         models={windowed}
         settings={settings}
-        onUpdate={onUpdate}
+        onWrite={onWrite}
         onRefresh={() => {}}
         refreshing={false}
       />,
@@ -1153,14 +1149,11 @@ describe("model compaction window defaults", () => {
       (button) => button.textContent === "Apply",
     )!;
     act(() => apply.click());
-    // The slider opens at the range's end.
-    expect(onUpdate.mock.calls[0]![0].models.compactionWindows).toEqual({
-      "p:a": 200_000 - 16_384,
-      "p:b": 500,
-    });
-    expect(onUpdate.mock.calls[0]![0].models.order).toEqual(
-      models.map(modelKey),
-    );
+    // The slider opens at the range's end. One entry, nothing about the list
+    // or another model's window (Task-1657).
+    expect(onWrite.mock.calls[0]![0]).toEqual([
+      { path: "models.compactionWindows", key: "p:a", value: 183_616 },
+    ]);
 
     act(() => trigger("Model B").click());
     // The popover's button, not Model A's trigger showing the same words.
@@ -1168,6 +1161,66 @@ describe("model compaction window defaults", () => {
       (button) => button.textContent === "Provider default",
     )!;
     act(() => clear.click());
-    expect(onUpdate.mock.calls[1]![0].models.compactionWindows).toEqual({});
+    expect(onWrite.mock.calls[1]![0]).toEqual([
+      { path: "models.compactionWindows", key: "p:b", value: null },
+    ]);
+    expect(onWrite).toHaveBeenCalledTimes(2);
+  });
+});
+
+/**
+ * Task-1657: a window holding an outdated copy writes only the unit its
+ * action changes, so another window's compaction window edit survives a hide
+ * or show made here.
+ */
+describe("model list writes from a stale copy", () => {
+  // This window's copy: windows `{p:a: 150000}`; elsewhere it is 200000 now.
+  const stale = {
+    models: {
+      order: models.map(modelKey),
+      hidden: ["p:c"],
+      compactionWindows: { "p:a": 150_000 },
+    },
+  } as unknown as AppSettings;
+  const draw = (onWrite: (writes: SettingsWrite[]) => void) => {
+    const { render: paint } = mount();
+    paint(
+      <ModelsSection
+        models={models}
+        settings={stale}
+        onWrite={onWrite}
+        onRefresh={() => {}}
+        refreshing={false}
+      />,
+    );
+  };
+  const button = (label: string, index = 0) =>
+    document.querySelectorAll<HTMLButtonElement>(
+      `button[aria-label="${label}"]`,
+    )[index]!;
+
+  it("Hide writes hidden and order, never the compaction windows", () => {
+    const onWrite = vi.fn();
+    draw(onWrite);
+    act(() => button("Hide model", 0).click());
+    expect(onWrite).toHaveBeenCalledTimes(1);
+    expect(onWrite.mock.calls[0]![0]).toEqual([
+      { path: "models.hidden", value: ["p:c", "p:a"] },
+      { path: "models.order", value: ["p:b"] },
+    ]);
+  });
+
+  it("Show writes hidden and order, never the compaction windows", () => {
+    const onWrite = vi.fn();
+    draw(onWrite);
+    act(() => button("Show model").click());
+    expect(onWrite.mock.calls[0]![0]).toEqual([
+      { path: "models.hidden", value: [] },
+      { path: "models.order", value: ["p:a", "p:b", "p:c"] },
+    ]);
+    const paths = onWrite.mock.calls.flatMap(([writes]) =>
+      (writes as SettingsWrite[]).map((write) => write.path),
+    );
+    expect(paths).not.toContain("models.compactionWindows");
   });
 });

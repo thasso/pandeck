@@ -74,6 +74,7 @@ function page(forgejo: Partial<AppSettings["forgejo"]>, handlers: Handlers) {
       speechToText={null}
       modelsRefreshing={false}
       onUpdate={noop}
+      onWrite={noop}
       onUpdatePrefs={noop}
       onToggleSkill={noop}
       onRefreshModels={noop}
