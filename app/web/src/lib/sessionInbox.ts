@@ -2575,9 +2575,7 @@ function emitCluster(id: string, context: EmitContext): void {
     withStall(
       {
         ...node.card,
-        tier: bubbled
-          ? higherTier(node.card.tier, bubbled.card.tier)
-          : node.card.tier,
+        tier: clusterTier(node.card.tier, bubbled?.card, counts),
         cluster: {
           children,
           childrenWithSettled,
@@ -2623,9 +2621,7 @@ function clusterTree(
       kids.push({
         ...child.card,
         depth,
-        ...(bubbled
-          ? { tier: higherTier(child.card.tier, bubbled.card.tier) }
-          : {}),
+        tier: clusterTier(child.card.tier, bubbled?.card, nested),
         ...(nested ? { peers: nested } : {}),
       });
     }
@@ -2662,6 +2658,22 @@ function depthFirst(
     stack.push(...childrenOf(card.session.id, (card.depth ?? 1) + 1).reverse());
   }
   return rows;
+}
+
+/**
+ * The tier of a session that coordinates peers: its own, lifted by the peer
+ * that bubbles (one waiting on a human or holding a failure), and at least
+ * `working` while anything folded below it is working — a coordinator whose
+ * agent is idle but whose peers run is not idle.
+ */
+function clusterTier(
+  own: SessionInboxTier,
+  bubbled: SessionInboxCard | undefined,
+  counts: SessionClusterCounts | undefined,
+): SessionInboxTier {
+  let tier = bubbled ? higherTier(own, bubbled.tier) : own;
+  if (counts && counts.working > 0) tier = higherTier(tier, "working");
+  return tier;
 }
 
 /** The more urgent of two tiers. */

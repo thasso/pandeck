@@ -1193,6 +1193,22 @@ describe("spawn clusters", () => {
       clusterLiveSummary(card.cluster?.counts as SessionClusterCounts),
     ).toBe("1 service");
     expect(card.cluster?.children[0]?.tier).not.toBe("working");
+    expect(card.tier).toBe("active");
+  });
+
+  it("lifts an idle coordinator, and an idle nested peer, to working while a peer below runs", () => {
+    const view = buildSessionInbox([
+      session({ id: "root" }),
+      child("mid", "root"),
+      child("leaf", "mid", { isStreaming: true }),
+    ]);
+    const card = cards(view.active)[0] as SessionInboxCard;
+    expect(card.session.id).toBe("root");
+    expect(card.status).toBe("quiet");
+    expect(card.tier).toBe("working");
+    const mid = card.cluster?.children.find((c) => c.session.id === "mid");
+    expect(mid?.status).toBe("quiet");
+    expect(mid?.tier).toBe("working");
   });
 
   it("lists the fold as a tree: each peer under its spawner, with its own peers counted", () => {
@@ -1459,12 +1475,12 @@ describe("spawn clusters", () => {
     ).toBe("it is waiting for your answer.");
   });
 
-  it("does not lift the cluster for a folded child that is merely working", () => {
+  it("lifts the cluster only to working, without bubbling, for a folded child that is merely working", () => {
     const view = buildSessionInbox([
       session({ id: "root" }),
       child("kid", "root", { isStreaming: true }),
     ]);
-    expect(cards(view.active)[0]?.tier).toBe("active");
+    expect(cards(view.active)[0]?.tier).toBe("working");
     expect(cards(view.active)[0]?.cluster?.bubbled).toBe(undefined);
   });
 
