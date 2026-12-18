@@ -474,6 +474,111 @@ test("a reply cut off at the output limit is reported as a failure", async () =>
   assert.equal(cut.failure, OUTPUT_LIMIT_FAILURE);
 });
 
+/**
+ * A synthetic tool-using run as the SDK streams it: one assistant message per
+ * content block, the tool result as a user message, then the final turn.
+ */
+function toolRunScript(
+  finalBlocks: Record<string, unknown>[],
+): ClaudeSdkMessage[] {
+  const assistant = (id: string, block: Record<string, unknown>) =>
+    ({
+      type: "assistant",
+      uuid: `${id}-${String(block.type)}`,
+      session_id: "s1",
+      message: { id, model: "claude-sonnet-5-5", content: [block] },
+    }) as unknown as ClaudeSdkMessage;
+  return [
+    assistant("m1", { type: "text", text: "I will look up the task." }),
+    assistant("m1", {
+      type: "tool_use",
+      id: "toolu_1",
+      name: "mcp__pa__research_read",
+      input: {},
+    }),
+    {
+      type: "user",
+      session_id: "s1",
+      parent_tool_use_id: null,
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "toolu_1", content: "context" },
+        ],
+      },
+    } as unknown as ClaudeSdkMessage,
+    ...finalBlocks.map((block) => assistant("m2", block)),
+    {
+      type: "result",
+      subtype: "success",
+      session_id: "s1",
+      usage: { input_tokens: 10, output_tokens: 7 },
+    } as unknown as ClaudeSdkMessage,
+  ];
+}
+
+test.each([
+  ["only reasoning", [{ type: "thinking", thinking: "Done." }], ""],
+  ["only whitespace", [{ type: "text", text: " \n" }], " \n"],
+  [
+    "a whole answer",
+    [
+      { type: "thinking", thinking: "Done." },
+      { type: "text", text: '{"title":"T",' },
+      { type: "text", text: '"description":"D"}' },
+    ],
+    '{"title":"T","description":"D"}',
+  ],
+])(
+  "commentary before a tool call is not the answer: a final turn with %s answers its own text",
+  async (_shape, finalBlocks, answer) => {
+    setClaudeSdkOneShotSeam(() =>
+      Promise.resolve(fakeSeam(toolRunScript(finalBlocks))),
+    );
+
+    const out = await runClaudeSdkOneShot({
+      modelId: "sonnet",
+      sdkModelId: "claude-sonnet-5-5",
+      thinkingLevel: "off",
+      systemPrompt: "x",
+      prompt: "y",
+    });
+
+    assert.equal(out.text, answer);
+    assert.equal(out.failure, undefined);
+    assert.equal(out.usage.outputTokens, 7);
+  },
+);
+
+test("a run that ends on a tool call has no answer, only its failure", async () => {
+  const script = toolRunScript([]).filter(
+    (m) => m.type !== "user" && m.type !== "result",
+  );
+  setClaudeSdkOneShotSeam(() =>
+    Promise.resolve(
+      fakeSeam([
+        ...script,
+        {
+          type: "result",
+          subtype: "error_max_turns",
+          session_id: "s1",
+        } as unknown as ClaudeSdkMessage,
+      ]),
+    ),
+  );
+
+  const out = await runClaudeSdkOneShot({
+    modelId: "sonnet",
+    sdkModelId: "claude-sonnet-5-5",
+    thinkingLevel: "off",
+    systemPrompt: "x",
+    prompt: "y",
+  });
+
+  assert.equal(out.text, "");
+  assert.match(out.failure ?? "", /error_max_turns/);
+});
+
 test("AC8: with a server lease the child's only credential is the lease at the gateway; without one the env is the profile's", async () => {
   const {
     DEFAULT_CLAUDE_PROFILE_ID,

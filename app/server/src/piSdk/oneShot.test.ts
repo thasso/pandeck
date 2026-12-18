@@ -27,6 +27,7 @@ import {
   startGatewayLinkForTests,
   type TestGatewayLink,
 } from "../test/gatewayLink.ts";
+import type { AgentTool } from "../mcp/tool.ts";
 import type { EngineCompatConfig } from "./gatewayPiModelPort.ts";
 import {
   piIncompleteStop,
@@ -198,6 +199,7 @@ async function leasedRun(
   model: PiRegistryModel,
   timeoutMs = 20_000,
   credentialProfileId = profileId,
+  tools?: AgentTool[],
 ): Promise<Awaited<ReturnType<typeof runPiOneShot>>> {
   const access = await gateway.link.serverAccess(credentialProfileId);
   return runPiOneShot({
@@ -209,8 +211,71 @@ async function leasedRun(
     timeoutMs,
     timeoutMessage: "The fixture timed out.",
     gateway: { baseUrl: front.url, leaseToken: access.leaseToken },
+    ...(tools ? { tools } : {}),
   });
 }
+
+/** A completed Codex SSE response whose output items are `items`. */
+function codexItemsStream(items: Record<string, unknown>[]): UpstreamResponder {
+  const response = (status: string, output: unknown[]) => ({
+    id: "resp_fake",
+    object: "response",
+    status,
+    model: "fake",
+    output,
+    usage: {
+      input_tokens: 10,
+      output_tokens: 7,
+      total_tokens: 17,
+      input_tokens_details: { cached_tokens: 0 },
+      output_tokens_details: { reasoning_tokens: 0 },
+    },
+  });
+  const events: ({ type: string } & Record<string, unknown>)[] = [
+    { type: "response.created", response: response("in_progress", []) },
+  ];
+  items.forEach((item, index) => {
+    events.push({
+      type: "response.output_item.added",
+      output_index: index,
+      item,
+    });
+    if (item.type === "message")
+      for (const part of item.content as { text: string }[])
+        events.push({
+          type: "response.output_text.delta",
+          output_index: index,
+          item_id: item.id,
+          content_index: 0,
+          delta: part.text,
+        });
+    events.push({
+      type: "response.output_item.done",
+      output_index: index,
+      item,
+    });
+  });
+  events.push({
+    type: "response.completed",
+    response: response("completed", items),
+  });
+  return (_seen, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(
+      events
+        .map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`)
+        .join(""),
+    );
+  };
+}
+
+const codexMessage = (id: string, text: string) => ({
+  type: "message",
+  id,
+  role: "assistant",
+  status: "completed",
+  content: [{ type: "output_text", text, annotations: [] }],
+});
 
 test("AC10: a leased Codex one-shot runs on the port's runtime, rebased onto the gateway over SSE, and the port is disposed", async () => {
   const lease = (await gateway.link.serverAccess(profileId)).leaseToken;
@@ -248,8 +313,8 @@ test("AC10: a leased Codex one-shot runs on the port's runtime, rebased onto the
 });
 
 test("a leased Codex answer that completes with only reasoning reaches the one-shot as no text, its usage kept, over one SSE request", async () => {
-  // Task-1654: the shape behind the commit agent's empty answer. pi reports
-  // it as a complete turn; `runOneShot` is what refuses it.
+  // A synthetic, reachable shape (Task-1654's original trigger is unproven):
+  // pi reports it as a complete turn; `runOneShot` is what refuses it.
   const reasoning = {
     type: "reasoning",
     id: "rs_fake",
@@ -299,6 +364,59 @@ test("a leased Codex answer that completes with only reasoning reaches the one-s
     [["POST", "/chatgpt/backend-api/codex/responses"]],
   );
 });
+
+test.each([
+  ["only reasoning", [{ type: "reasoning", id: "rs_2", summary: [] }], ""],
+  ["only whitespace", [codexMessage("msg_2", "  \n")], "  \n"],
+  [
+    "a whole answer",
+    [codexMessage("msg_2", '{"title":"T","description":"D"}')],
+    '{"title":"T","description":"D"}',
+  ],
+])(
+  "commentary before a tool call is not the answer: a final turn with %s answers its own text",
+  async (_shape, finalItems, answer) => {
+    // A synthetic, reachable tool run: a preamble and a tool call, then the
+    // final turn once the tool answered.
+    const turns = [
+      codexItemsStream([
+        codexMessage("msg_1", "I will look up the task."),
+        {
+          type: "function_call",
+          id: "fc_1",
+          call_id: "call_1",
+          name: "research_read",
+          arguments: "{}",
+          status: "completed",
+        },
+      ]),
+      codexItemsStream(finalItems),
+    ];
+    respond = (seen, res) => turns.shift()!(seen, res);
+    const execute = vi.fn(async () => ({
+      content: [{ type: "text" as const, text: "context" }],
+    }));
+    const result = await leasedRun(
+      catalogModel("openai-codex", CODEX_MODEL_ID),
+      20_000,
+      profileId,
+      [
+        {
+          name: "research_read",
+          label: "Research",
+          description: "Read context",
+          parameters: { type: "object", properties: {} },
+          execute,
+        },
+      ],
+    );
+    assert.equal(execute.mock.calls.length, 1, "the tool ran");
+    assert.equal(turns.length, 0, "the final turn was asked for");
+    assert.equal(result.text, answer);
+    assert.equal(result.stopReason, undefined);
+    assert.equal(result.usage.outputTokens, 14);
+  },
+);
 
 test("AC10: the port is disposed after a failed and a timed-out run", async () => {
   respond = (_seen, res) => {

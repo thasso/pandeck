@@ -4,14 +4,16 @@
  * allowlist. The model's picker provider selects the engine; callers never
  * branch on it.
  *
- * Both engines answer with the same {@link OneShotResult}. A run that failed
- * without writing anything throws {@link OneShotError}; a run that failed after
- * writing some text returns that text with {@link OneShotResult.failure} set,
- * and the caller decides whether partial output is usable
- * ({@link completeAnswerText} refuses it). A run that finished without writing
- * any text throws {@link EmptyAnswerError}: a returned result always has
- * text. A timeout or an
- * engine exception drops its partial text and reports no new consumption.
+ * Both engines answer with the same {@link OneShotResult}, whose text is the
+ * final answer: what the model wrote after its last tool call, never the
+ * commentary before one. A run that failed without an answer throws
+ * {@link OneShotError} naming the provider/model and the failure; a run that
+ * failed after writing some of its answer returns that text with
+ * {@link OneShotResult.failure} set, and the caller decides whether partial
+ * output is usable ({@link completeAnswerText} refuses it). A run that
+ * finished without any answer text throws {@link EmptyAnswerError}: a returned
+ * result always has text. A timeout or an engine exception drops its partial
+ * text and reports no new consumption.
  * Automatic account failures caused by limits or a dead login retry once on a
  * different account. Each measured attempt is recorded separately; returned
  * usage sums consumption, including any discarded first-attempt output.
@@ -94,7 +96,10 @@ export interface OneShotRequest {
 }
 
 export interface OneShotResult {
-  /** Never blank: a run that wrote no text throws instead. */
+  /**
+   * The final answer, after the run's last tool call. Never blank: a run
+   * without answer text throws instead.
+   */
   text: string;
   usage: AgentUsage;
   /** The run ended in an error or was aborted after writing {@link text}. */
@@ -150,7 +155,7 @@ interface EngineRun extends OneShotResult {
   /** The engine saw the provider's structured model-not-found signal. */
   failureModelUnavailable?: true;
   harness: Harness;
-  /** `provider/model` that answered, for errors about its answer. */
+  /** `provider/model` that ran the attempt, for errors about its answer. */
   answeredBy: string;
   /** Provider and model to record the run under. */
   recordedProvider: string;
@@ -242,7 +247,10 @@ export async function runOneShot(
     : run.usage;
   if (!run.text.trim())
     throw run.failure !== undefined
-      ? new OneShotError(run.failure, usage)
+      ? new OneShotError(
+          `${run.answeredBy} stopped without an answer: ${run.failure}`,
+          usage,
+        )
       : new EmptyAnswerError(run.answeredBy, usage);
   return {
     text: run.text,
@@ -391,7 +399,10 @@ async function runOnClaude(
   });
   return {
     harness: "claude-sdk",
-    answeredBy: `${request.model.provider}/${request.model.modelId}`,
+    // The configured model, and the id its account ran when that differs.
+    answeredBy: `${request.model.provider}/${request.model.modelId}${
+      sdkModelId === request.model.modelId ? "" : ` (${sdkModelId})`
+    }`,
     recordedProvider: "claude",
     recordedModel: request.model.modelId,
     text: result.text,

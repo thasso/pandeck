@@ -8,8 +8,8 @@
  * It runs a single `query()` with no native file/shell tools, no project/user
  * setting sources (so CLAUDE.md / user settings can't leak in), and optionally
  * an explicit app-tool allowlist through the in-process MCP bridge. It
- * accumulates assistant text and returns normalized token usage. A timeout
- * aborts the underlying query.
+ * returns the answer (the assistant text written after the run's last tool
+ * call) and normalized token usage. A timeout aborts the underlying query.
  */
 import { randomUUID } from "node:crypto";
 import { CWD } from "../config.ts";
@@ -94,6 +94,11 @@ export interface RunClaudeSdkOneShotInput {
 }
 
 export interface ClaudeSdkOneShotResult {
+  /**
+   * The answer: assistant text written after the run's last tool call. Text
+   * before a tool call is commentary and never part of it, so a final turn
+   * with only reasoning answers "" however much the earlier turns said.
+   */
   text: string;
   usage: ClaudeUsage;
   /**
@@ -273,7 +278,10 @@ export async function runClaudeSdkOneShot(
           continue;
         }
         for (const block of mapAssistantBlocks(message) as AssistantBlock[]) {
-          if (block.type === "text") text += block.text;
+          // Text before a tool call is commentary on the way to the answer:
+          // the answer is what the model writes after its last tool call.
+          if (block.type === "toolUse") text = "";
+          else if (block.type === "text") text += block.text;
         }
         // Cut off at the output limit: the text so far is not the answer.
         if (message.message.stop_reason === "max_tokens")
