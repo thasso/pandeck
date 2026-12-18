@@ -2626,3 +2626,273 @@ describe("Task-1656 a queued settings updater runs against the settings found at
     assert.deepEqual(bytesOf(APP_SETTINGS_PATH, OVERRIDES_PATH), files);
   });
 });
+
+/**
+ * Task-1657: two browser windows on this box, A holding a stale copy. Each
+ * sends only what its action changes (the writes `ModelsSection` emits, see
+ * `SettingsPage.test.tsx`), through the validator and the connection, both
+ * waiting in the settings queue, so A's save is rebuilt against B's result
+ * when it runs. The gateway's real store and `box-overrides.json` are read
+ * back from disk. Values follow the evidence scenarios (report.json C1).
+ */
+describe("Task-1657 a stale window's path-addressed save in gateway client mode", () => {
+  const CLAUDE = "claude-sdk:claude-sonnet-4-6";
+  const GPT = "openai-codex:gpt-5.4";
+  const WINDOWS = "models.compactionWindows";
+  const HIDDEN = "models.hidden";
+  const ORDER = "models.order";
+  /** What both windows loaded: hidden [], order [], windows {claude:150000}. */
+  const START = {
+    [HIDDEN]: [],
+    [ORDER]: [],
+    [WINDOWS]: { [CLAUDE]: 150_000 },
+  };
+  type Write =
+    | { path: string; value: unknown }
+    | { path: string; key: string; value: unknown };
+
+  /** This box on a real gateway store; `stored()` reopens it from disk. */
+  async function realStore(
+    name: string,
+    initial: Record<string, unknown>,
+    boxed: Record<string, unknown> = {},
+  ) {
+    const { openSettingsProfiles } =
+      await import("./gateway/settingsProfiles.ts");
+    const dir = join(DATA_DIR, `t1657-${name}`);
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const gateway = openSettingsProfiles(dir, () => {});
+    const user = "t1657-user";
+    const upserts = (values: Record<string, unknown>) =>
+      Object.entries(values).map(([id, value]) => ({
+        kind: "upsert" as const,
+        id,
+        value,
+      }));
+    assert.equal(gateway.apply(user, upserts(initial), "initialize").ok, true);
+    if (Object.keys(boxed).length > 0) {
+      mkdirSync(join(DATA_DIR, "settings"), { recursive: true });
+      writeFileSync(OVERRIDES_PATH, JSON.stringify({ v: 1, overrides: boxed }));
+    }
+    const port = fakePort(initial);
+    port.port.write = async (sent) => {
+      port.writes.push(sent);
+      assert.equal(
+        gateway.apply(
+          user,
+          upserts(Object.fromEntries(sent.map((u) => [u.id, u.value]))),
+        ).ok,
+        true,
+      );
+      port.push(Object.fromEntries(sent.map((u) => [u.id, u.value])));
+      return { applied: true };
+    };
+    install(port.port);
+    await drain();
+    return {
+      port,
+      /** Another box's save: into the store, then pushed here. */
+      foreign(values: Record<string, unknown>) {
+        assert.equal(gateway.apply(user, upserts(values)).ok, true);
+        port.push(values);
+      },
+      stored(): Record<string, unknown> {
+        const snapshot = openSettingsProfiles(dir, () => {}).snapshot(user);
+        assert.equal(snapshot.ok, true);
+        return snapshot.ok
+          ? Object.fromEntries(
+              snapshot.events.flatMap((event) =>
+                event.kind === "upsert" && event.id !== "@profile"
+                  ? [[event.id, event.value]]
+                  : [],
+              ),
+            )
+          : {};
+      },
+    };
+  }
+
+  /** One window's save as the browser sends it; resolves once answered. */
+  async function send(writes: Write[], requestId: string) {
+    const { validateClientMessage } =
+      await import("./validateClientMessage.ts");
+    const { Connection } = await import("./connection.ts");
+    const { inflateRawSync } = await import("node:zlib");
+    const message = { type: "writeSettings", writes, requestId } as const;
+    assert.equal(validateClientMessage(message).ok, true);
+    const sent: { type: string; requestId?: string; message?: string }[] = [];
+    const connection = new Connection({
+      OPEN: 1,
+      readyState: 1,
+      send: (raw: string | Buffer) =>
+        sent.push(
+          JSON.parse(
+            typeof raw === "string"
+              ? raw
+              : inflateRawSync(raw).toString("utf8"),
+          ) as (typeof sent)[number],
+        ),
+    } as unknown as ConstructorParameters<typeof Connection>[0]);
+    cleanups.push(() => connection.dispose());
+    await connection.handle(message);
+    return sent.filter(
+      (m) =>
+        (m.type === "error" || m.type === "mutationSettled") &&
+        m.requestId === requestId,
+    );
+  }
+
+  const settled = (requestId: string) => [
+    { type: "mutationSettled", requestId },
+  ];
+
+  const DIRECTIONS = {
+    // B hides Claude (GPT stays visible); A, showing hidden [] and order [],
+    // then applies GPT's window 255616.
+    W: {
+      b: [
+        { path: HIDDEN, value: [CLAUDE] },
+        { path: ORDER, value: [GPT] },
+      ],
+      a: [{ path: WINDOWS, key: GPT, value: 255_616 }],
+      final: {
+        [HIDDEN]: [CLAUDE],
+        [ORDER]: [GPT],
+        [WINDOWS]: { [CLAUDE]: 150_000, [GPT]: 255_616 },
+      },
+    },
+    // B sets Claude's window to 200000; A, showing 150000, hides Claude.
+    H: {
+      b: [{ path: WINDOWS, key: CLAUDE, value: 200_000 }],
+      a: [
+        { path: HIDDEN, value: [CLAUDE] },
+        { path: ORDER, value: [GPT] },
+      ],
+      final: {
+        [HIDDEN]: [CLAUDE],
+        [ORDER]: [GPT],
+        [WINDOWS]: { [CLAUDE]: 200_000 },
+      },
+    },
+  } satisfies Record<
+    string,
+    { b: Write[]; a: Write[]; final: Record<string, unknown> }
+  >;
+
+  /** Where each unit lives: the paths kept on this box, at their START values. */
+  const DESTINATIONS = {
+    "the gateway (shared)": [],
+    "the list on this box, windows shared": [HIDDEN, ORDER],
+    "the windows on this box, list shared": [WINDOWS],
+  } satisfies Record<string, (keyof typeof START)[]>;
+
+  for (const [direction, scenario] of Object.entries(DIRECTIONS))
+    for (const [destination, boxedPaths] of Object.entries(DESTINATIONS))
+      test(`direction ${direction}, ${destination}: A's save keeps B's change`, async () => {
+        const boxed = Object.fromEntries(
+          boxedPaths.map((path) => [path, START[path]]),
+        );
+        const store = await realStore(
+          `${direction}-${boxedPaths.length}-${boxedPaths[0] ?? "shared"}`,
+          START,
+          boxed,
+        );
+        // Both saves wait in the queue; A's was built before B's ran.
+        const release = await holdQueue();
+        const b = send(scenario.b, "b");
+        const a = send(scenario.a, "a");
+        await release();
+        assert.deepEqual(await b, settled("b"));
+        assert.deepEqual(await a, settled("a"));
+        await drain();
+
+        const final = scenario.final as Record<string, unknown>;
+        const gateway = store.stored();
+        const overrides = storedOverrides();
+        for (const path of [HIDDEN, ORDER, WINDOWS] as const) {
+          const onBox = (boxedPaths as string[]).includes(path);
+          assert.deepEqual(
+            onBox ? overrides?.[path] : gateway[path],
+            final[path],
+            `${path} where it lives`,
+          );
+          // The other side keeps what it had.
+          if (onBox) assert.deepEqual(gateway[path], START[path], path);
+          else assert.equal(overrides?.[path], undefined, path);
+          assert.deepEqual(valueAtPath(getSettings(), path), final[path]);
+        }
+      });
+
+  for (const [name, initial, entry, expected] of [
+    [
+      "a set",
+      { [WINDOWS]: { [CLAUDE]: 150_000 } },
+      { path: WINDOWS, key: GPT, value: 255_616 },
+      { [CLAUDE]: 200_000, [GPT]: 255_616 },
+    ],
+    [
+      "a clear",
+      { [WINDOWS]: { [CLAUDE]: 150_000, [GPT]: 255_616 } },
+      { path: WINDOWS, key: GPT, value: null },
+      { [CLAUDE]: 200_000 },
+    ],
+  ] as const)
+    test(`${name} of one window that waits in the queue keeps another box's newer window (AC6)`, async () => {
+      const store = await realStore(`ac6-${name.slice(2)}`, initial);
+      const release = await holdQueue();
+      const pending = send([entry], "entry");
+      // Another box changes Claude's window while this save waits.
+      const foreign = {
+        ...(initial[WINDOWS] as Record<string, number>),
+        [CLAUDE]: 200_000,
+      };
+      store.foreign({ [WINDOWS]: foreign });
+      assert.deepEqual(getSettings().models.compactionWindows, foreign);
+      await release();
+      assert.deepEqual(await pending, settled("entry"));
+      await drain();
+      assert.deepEqual(store.stored()[WINDOWS], expected);
+      assert.deepEqual(getSettings().models.compactionWindows, expected);
+    });
+
+  for (const fallback of [false, true])
+    test(`a queued Settings UI write of a uiOnly setting saves${fallback ? " after resolution goes inactive" : ""} (AC7)`, async () => {
+      const port = fakePort();
+      install(port.port);
+      await drain();
+      const cwd = join(DATA_DIR, "t1657-ui-cwd");
+      mkdirSync(cwd, { recursive: true });
+      cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+      const release = await holdQueue();
+      const pending = send(
+        [{ path: "permanentAssistant.workingDirectory", value: cwd }],
+        "ui",
+      );
+      // The profile goes away before the queued save runs.
+      if (fallback) port.set({ entries: new Map() });
+      await release();
+      assert.deepEqual(await pending, settled("ui"));
+      await drain();
+      assert.equal(
+        JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8")).permanentAssistant
+          .workingDirectory,
+        cwd,
+      );
+      assert.equal(getSettings().permanentAssistant.workingDirectory, cwd);
+      assert.deepEqual(
+        port.writes,
+        [],
+        "a box setting never reaches the gateway",
+      );
+      // The same write with default options, as an agent's, is refused.
+      assert.throws(
+        () =>
+          settingsPatchForWrites([
+            { path: "permanentAssistant.workingDirectory", value: cwd },
+          ]),
+        /can only be changed in the Settings UI\./,
+      );
+    });
+});

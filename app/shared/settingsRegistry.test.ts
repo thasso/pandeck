@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  applySettingsWrite,
+  SETTING_MAP_PATHS,
   SETTINGS_OUTSIDE_REGISTRY,
   SETTINGS_REGISTRY,
   SETTINGS_SECTION_IDS,
@@ -154,6 +156,143 @@ describe("settings registry", () => {
     });
     // The current settings are never modified.
     expect(current.worktrees.root).toBe("/w");
+  });
+});
+
+describe("applySettingsWrite (Task-1657)", () => {
+  const WINDOWS = "models.compactionWindows";
+  const current = {
+    models: {
+      hidden: ["p:x"],
+      order: ["p:a", "p:b"],
+      compactionWindows: { "p:a": 150_000, "p:b": 90_000 },
+    },
+    commitAgent: { modelId: "m", credentialProfileId: "cp_1" },
+  };
+
+  it("allows the entry form only on models.compactionWindows", () => {
+    expect(SETTING_MAP_PATHS).toEqual([WINDOWS]);
+    expect(() =>
+      applySettingsWrite({}, current, {
+        path: "models.order",
+        key: "p:a",
+        value: 1,
+      }),
+    ).toThrow("models.order has no entries to write one of.");
+  });
+
+  it("sets one entry and keeps every other key, section and the current copy", () => {
+    const patch: Record<string, unknown> = {};
+    applySettingsWrite(patch, current, {
+      path: WINDOWS,
+      key: "p:c",
+      value: 255_616,
+    });
+    expect(patch).toEqual({
+      models: {
+        hidden: ["p:x"],
+        order: ["p:a", "p:b"],
+        compactionWindows: { "p:a": 150_000, "p:b": 90_000, "p:c": 255_616 },
+      },
+    });
+    // A replaced entry keeps its place.
+    applySettingsWrite(patch, current, {
+      path: WINDOWS,
+      key: "p:a",
+      value: 200_000,
+    });
+    expect(
+      Object.entries(
+        (patch.models as { compactionWindows: object }).compactionWindows,
+      ),
+    ).toEqual([
+      ["p:a", 200_000],
+      ["p:b", 90_000],
+      ["p:c", 255_616],
+    ]);
+    expect(current.models.compactionWindows).toEqual({
+      "p:a": 150_000,
+      "p:b": 90_000,
+    });
+  });
+
+  it("removes one entry for null, and removing a missing one changes nothing", () => {
+    const patch: Record<string, unknown> = {};
+    applySettingsWrite(patch, current, {
+      path: WINDOWS,
+      key: "p:a",
+      value: null,
+    });
+    expect(
+      (patch.models as { compactionWindows: object }).compactionWindows,
+    ).toEqual({ "p:b": 90_000 });
+    const none: Record<string, unknown> = {};
+    applySettingsWrite(none, current, {
+      path: WINDOWS,
+      key: "p:z",
+      value: null,
+    });
+    expect(
+      (none.models as { compactionWindows: object }).compactionWindows,
+    ).toEqual(current.models.compactionWindows);
+  });
+
+  it("composes with an earlier write of the same save to the same section", () => {
+    const patch: Record<string, unknown> = {};
+    applySettingsWrite(patch, current, { path: "models.hidden", value: [] });
+    applySettingsWrite(patch, current, {
+      path: WINDOWS,
+      key: "p:b",
+      value: null,
+    });
+    applySettingsWrite(patch, current, {
+      path: WINDOWS,
+      key: "p:c",
+      value: 1_000,
+    });
+    expect(patch).toEqual({
+      models: {
+        hidden: [],
+        order: ["p:a", "p:b"],
+        compactionWindows: { "p:a": 150_000, "p:c": 1_000 },
+      },
+    });
+  });
+
+  it("never edits a map value an earlier plain write of the same save holds", () => {
+    const stated = { "p:a": 1 };
+    const patch: Record<string, unknown> = {};
+    applySettingsWrite(patch, current, { path: WINDOWS, value: stated });
+    applySettingsWrite(patch, current, { path: WINDOWS, key: "p:b", value: 2 });
+    expect(stated).toEqual({ "p:a": 1 });
+    expect(
+      (patch.models as { compactionWindows: object }).compactionWindows,
+    ).toEqual({ "p:a": 1, "p:b": 2 });
+  });
+
+  it("keeps a __proto__ key an own entry", () => {
+    const patch: Record<string, unknown> = {};
+    applySettingsWrite(patch, current, {
+      path: WINDOWS,
+      key: "__proto__",
+      value: { polluted: true },
+    });
+    const windows = (patch.models as { compactionWindows: object })
+      .compactionWindows;
+    expect(Object.getPrototypeOf(windows)).toBe(Object.prototype);
+    expect(Object.keys(windows)).toContain("__proto__");
+  });
+
+  it('delegates a plain write to writeAppSettingAt, "" removing an optional leaf', () => {
+    const viaHelper: Record<string, unknown> = {};
+    const viaLeaf: Record<string, unknown> = {};
+    applySettingsWrite(viaHelper, current, {
+      path: "commitAgent.credentialProfileId",
+      value: "",
+    });
+    writeAppSettingAt(viaLeaf, current, "commitAgent.credentialProfileId", "");
+    expect(viaHelper).toEqual(viaLeaf);
+    expect(viaHelper).toEqual({ commitAgent: { modelId: "m" } });
   });
 });
 

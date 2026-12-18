@@ -128,7 +128,7 @@ export const RegistryFields: Story = {
     <RegistrySettingFields
       section="profile"
       settings={settingsFixture}
-      onUpdate={noop}
+      onWrite={noop}
       claimed={new Set()}
     />
   ),

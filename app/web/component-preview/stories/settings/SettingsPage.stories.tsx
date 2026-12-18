@@ -1,6 +1,11 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useLayoutEffect, useState } from "react";
-import { applyPatch, type AppSettings } from "@assistant/shared";
+import {
+  applyPatch,
+  type AppSettings,
+  type SettingsWrite,
+} from "@assistant/shared";
+import { applySettingsWrite } from "@assistant/shared/settingsRegistry";
 import type { Prefs } from "../../../src/hooks/usePrefs.ts";
 import { SettingsPage } from "../../../src/components/SettingsPage.tsx";
 import { LayoutProvider } from "../../../src/components/shell/LayoutProvider.tsx";
@@ -36,6 +41,7 @@ const baseArgs = {
   },
   modelsRefreshing: false,
   onUpdate: noop,
+  onWrite: noop,
   onUpdatePrefs: noop,
   onToggleSkill: noop,
   onRefreshModels: noop,
@@ -107,6 +113,14 @@ function SettingsPreview(args: React.ComponentProps<typeof SettingsPage>) {
           prefs={prefs}
           onUpdate={(patch: Partial<AppSettings>) =>
             setSettings((current) => applyPatch(current, patch))
+          }
+          onWrite={(writes: SettingsWrite[]) =>
+            setSettings((current) => {
+              const patch: Record<string, unknown> = {};
+              for (const write of writes)
+                applySettingsWrite(patch, current, write);
+              return applyPatch(current, patch as Partial<AppSettings>);
+            })
           }
           onUpdatePrefs={(patch: Partial<Prefs>) =>
             setPrefs((current) => ({ ...current, ...patch }))

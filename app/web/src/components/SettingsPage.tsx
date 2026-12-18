@@ -28,6 +28,7 @@ import {
 import {
   type AccountModelOption,
   type AppSettings,
+  type SettingsWrite,
   type BraveConnectionStatus,
   type BraveSettingsPatch,
   type Context7ConnectionStatus,
@@ -243,6 +244,12 @@ interface Props {
   serverBuild: BuildInfo | null;
   onUpdate: (patch: Partial<AppSettings>) => void;
   /**
+   * Save only what an action changes (Task-1657). The Models section and the
+   * registry's "More settings" write through it; other sections still send
+   * whole sections through `onUpdate`.
+   */
+  onWrite: (writes: SettingsWrite[]) => void;
+  /**
    * One skill at a time: the whole-section replacement is built in
    * `useAssistant`, and nothing changes on screen before the settings echo.
    */
@@ -354,6 +361,7 @@ export function SettingsPage({
   speechToText,
   serverBuild,
   onUpdate,
+  onWrite,
   onToggleSkill,
   onUpdatePrefs,
   onRefreshModels,
@@ -476,7 +484,7 @@ export function SettingsPage({
                   <ModelsSection
                     models={models}
                     settings={settings}
-                    onUpdate={onUpdate}
+                    onWrite={onWrite}
                     onRefresh={onRefreshModels}
                     refreshing={modelsRefreshing}
                   />
@@ -721,7 +729,7 @@ export function SettingsPage({
                 <RegistrySettingFields
                   section={currentSection.id}
                   settings={settings}
-                  onUpdate={onUpdate}
+                  onWrite={onWrite}
                 />
               )}
               {/* Index route: the section list is the browser, not this page. */}
@@ -5006,13 +5014,13 @@ const MODEL_WINDOW_PATHS = ["models.compactionWindows"];
 export function ModelsSection({
   models,
   settings,
-  onUpdate,
+  onWrite,
   onRefresh,
   refreshing,
 }: {
   models: ModelOption[];
   settings: AppSettings;
-  onUpdate: (patch: Partial<AppSettings>) => void;
+  onWrite: (writes: SettingsWrite[]) => void;
   onRefresh: () => void;
   refreshing: boolean;
 }) {
@@ -5035,26 +5043,19 @@ export function ModelsSection({
   }, [signature]);
 
   // Persist a new arrangement. `order` is kept as the exact visible order so
-  // models the registry adds later appear at the end until arranged.
+  // models the registry adds later appear at the end until arranged. The
+  // list is one unit (hidden with order) and the only thing written: a stale
+  // copy of the compaction windows never travels with it (Task-1657).
   const save = (visibleList: ModelOption[], hiddenKeys: string[]) =>
-    onUpdate({
-      models: {
-        ...settings.models,
-        order: visibleList.map(modelKey),
-        hidden: hiddenKeys,
-      },
-    });
+    onWrite([
+      { path: "models.hidden", value: hiddenKeys },
+      { path: "models.order", value: visibleList.map(modelKey) },
+    ]);
 
   // A model's default compaction window, copied into each NEW session on it.
-  const saveWindow = (key: string, tokens: number | null) => {
-    const { [key]: _previous, ...rest } = settings.models.compactionWindows;
-    onUpdate({
-      models: {
-        ...settings.models,
-        compactionWindows: tokens === null ? rest : { ...rest, [key]: tokens },
-      },
-    });
-  };
+  // Only this model's entry is written; `null` removes it.
+  const saveWindow = (key: string, tokens: number | null) =>
+    onWrite([{ path: "models.compactionWindows", key, value: tokens }]);
 
   // A reorder has no visible confirmation beyond the rows moving, which a
   // screen reader never sees: this says where the model landed.

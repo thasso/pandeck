@@ -98,6 +98,7 @@ const correlatedMessages = [
   { type: "setCompactionWindow", sessionId: "s", tokens: null },
   { type: "setSpawnOwnership", id: "s", ownership: "coordinator" },
   { type: "updateSettings", patch: {} },
+  { type: "writeSettings", writes: [{ path: "models.hidden", value: [] }] },
   { type: "saveTask", request: { title: "title" } },
   { type: "assignTaskProjects", updates: [] },
   { type: "attachComments", threadIds: ["t"], sessionId: "s" },
@@ -383,4 +384,70 @@ test("Settings gateway checks take an optional positive safe-integer checkId", (
         assert.equal(result.reason, "checkId must be a positive integer");
     }
   }
+});
+
+test("writeSettings takes 1-64 path-addressed app value writes (Task-1657)", () => {
+  const reason = (writes: unknown) => {
+    const result = validateClientMessage({ type: "writeSettings", writes });
+    return result.ok ? null : result.reason;
+  };
+  const WINDOWS = "models.compactionWindows";
+  for (const writes of [
+    [{ path: "models.hidden", value: [] }],
+    [
+      { path: "models.hidden", value: ["p:a"] },
+      { path: "models.order", value: ["p:b"] },
+    ],
+    [{ path: WINDOWS, key: "p:a", value: 183_616 }],
+    [{ path: WINDOWS, key: "p:a", value: null }],
+    // A uiOnly setting: the Settings UI's own write may change it.
+    [{ path: "permanentAssistant.workingDirectory", value: "/tmp/x" }],
+    Array.from({ length: 64 }, () => ({ path: "models.order", value: [] })),
+  ])
+    assert.equal(reason(writes), null, JSON.stringify(writes).slice(0, 80));
+
+  const refusals: [unknown, string][] = [
+    [[], "writes must hold 1 to 64 writes"],
+    [
+      Array.from({ length: 65 }, () => ({ path: "models.order", value: [] })),
+      "writes must hold 1 to 64 writes",
+    ],
+    ["models.order", "writes must be an array"],
+    [["models.order"], "writes[0] must be an object"],
+    [[null], "writes[0] must be an object"],
+    [[{ path: 3, value: 1 }], "writes[0].path must be a string"],
+    [
+      [{ path: "models.nope", value: 1 }],
+      "writes[0].path must name an app setting",
+    ],
+    // An integration's own setting travels in its own patch message.
+    [
+      [{ path: "slack.socketMode", value: true }],
+      "writes[0].path must name an app setting",
+    ],
+    // Read-only.
+    [
+      [{ path: "knowledgeBase.effectivePath", value: "/x" }],
+      "writes[0].path must name an app setting",
+    ],
+    [[{ path: "models.order" }], "writes[0].value is required"],
+    [
+      [{ path: "models.order", key: "p:a", value: 1 }],
+      `writes[0].key is allowed only on ${WINDOWS}`,
+    ],
+    [
+      [{ path: WINDOWS, key: "", value: 1 }],
+      "writes[0].key must be a non-empty string",
+    ],
+    [
+      [{ path: WINDOWS, key: 7, value: 1 }],
+      "writes[0].key must be a non-empty string",
+    ],
+    [
+      [{ path: "models.order", value: [], extra: 1 }],
+      "writes[0].extra is not allowed",
+    ],
+  ];
+  for (const [writes, expected] of refusals)
+    assert.equal(reason(writes), expected, JSON.stringify(writes).slice(0, 80));
 });

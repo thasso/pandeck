@@ -59,6 +59,7 @@ import {
   type TimelineAnchorTarget,
   type WorkflowRunLimits,
   type PromptAttachment,
+  type SettingsWrite,
 } from "@assistant/shared";
 import { TIMELINE_RANGE_MAX_LIMIT } from "@assistant/shared/runtime";
 import type {
@@ -86,9 +87,13 @@ import { testContext7Settings } from "./context7Settings.ts";
 import { testForgejoSettings } from "./forgejoSettings.ts";
 import { testGithubSettings } from "./githubSettings.ts";
 import { testGoogleSettings } from "./googleSettings.ts";
-import { getSettings } from "./settings.ts";
+import { getAppSections, getSettings } from "./settings.ts";
 import { encodeServerFrame } from "./serverFrames.ts";
-import { saveSettings, type SettingsChange } from "./settingsService.ts";
+import {
+  saveSettings,
+  settingsPatchForWrites,
+  type SettingsChange,
+} from "./settingsService.ts";
 import {
   saveFailureText,
   SettingsActionError,
@@ -1149,6 +1154,8 @@ export class Connection implements Viewer {
         return;
       case "updateSettings":
         return this.onUpdateSettings(msg.patch);
+      case "writeSettings":
+        return this.onWriteSettings(msg.writes);
       case "setSettingOverride":
         return this.onGatewaySettingsAction(() =>
           setSettingOverrides(msg.paths),
@@ -3892,6 +3899,26 @@ export class Connection implements Viewer {
       this.send({
         type: "error",
         // S8 and G1 are fixed user text, shown as they are (Task-1652 D7).
+        message: saveFailureText("Failed to save settings", err),
+      });
+    }
+  }
+
+  /**
+   * The Settings page's path-addressed save (Task-1657): only what its action
+   * changes, applied to the settings current when the save runs. The patch is
+   * built and handed to `saveSettings` in one step, so a local save persists
+   * against the values it was built from; a queued one rebuilds itself.
+   */
+  private async onWriteSettings(writes: SettingsWrite[]): Promise<void> {
+    try {
+      // App sections only: one unreadable integration file never blocks it.
+      await saveSettings(
+        settingsPatchForWrites(writes, getAppSections(), { settingsUi: true }),
+      );
+    } catch (err) {
+      this.send({
+        type: "error",
         message: saveFailureText("Failed to save settings", err),
       });
     }

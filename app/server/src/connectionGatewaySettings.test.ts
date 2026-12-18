@@ -551,3 +551,92 @@ describe("F013 every integration section's ordinary save", () => {
     ]);
   });
 });
+
+describe("Task-1657 writeSettings at the connection", () => {
+  const WINDOWS = "models.compactionWindows";
+  const GPT = "openai-codex:gpt-5.4";
+
+  test("a save echoes the settings, then settles its request once", async () => {
+    const before = getSettings().models;
+    const { connection, sent } = connect();
+    // The echo is the hub's broadcast to every client, the writer included.
+    const { hub } = await import("./hub.ts");
+    hub.register(connection);
+    cleanups.push(() => hub.unregister(connection));
+    const message: ClientMessage = {
+      type: "writeSettings",
+      writes: [{ path: WINDOWS, key: GPT, value: 255_616 }],
+      requestId: "write",
+    };
+    assert.equal(validateClientMessage(message).ok, true);
+    await connection.handle(message);
+    const echo = sent.findIndex(
+      (m) =>
+        m.type === "settings" &&
+        m.settings.models.compactionWindows[GPT] === 255_616,
+    );
+    const settled = sent.findIndex(
+      (m) => m.type === "mutationSettled" && m.requestId === "write",
+    );
+    assert.ok(echo >= 0, "the settings echo carries the entry");
+    assert.ok(settled > echo, "settled after the echo");
+    assert.deepEqual(terminals(sent, "write"), [
+      { type: "mutationSettled", requestId: "write" },
+    ]);
+    assert.deepEqual(
+      JSON.parse(readFileSync(APP_SETTINGS_PATH, "utf8")).models
+        .compactionWindows,
+      { ...before.compactionWindows, [GPT]: 255_616 },
+    );
+  });
+
+  for (const [name, write] of [
+    ["a zero window", { path: WINDOWS, key: GPT, value: 0 }],
+    ["a fractional window", { path: WINDOWS, key: GPT, value: 1.5 }],
+    ["a key without a provider", { path: WINDOWS, key: "gpt", value: 1_000 }],
+    ["a value of the wrong kind", { path: "sessionNaming.enabled", value: 3 }],
+  ] as const)
+    test(`${name} is one stamped error and touches no file`, async () => {
+      const { connection, sent } = connect();
+      const message = {
+        type: "writeSettings",
+        writes: [write],
+        requestId: "bad",
+      };
+      assert.equal(validateClientMessage(message).ok, true);
+      const bytes = existsSync(APP_SETTINGS_PATH)
+        ? readFileSync(APP_SETTINGS_PATH, "utf8")
+        : undefined;
+      await connection.handle(message as ClientMessage);
+      const [terminal, ...rest] = terminals(sent, "bad");
+      assert.deepEqual(rest, []);
+      assert.equal(terminal?.type, "error");
+      assert.match(
+        (terminal as { message: string }).message,
+        /^Failed to save settings: /,
+      );
+      assert.equal(
+        existsSync(APP_SETTINGS_PATH)
+          ? readFileSync(APP_SETTINGS_PATH, "utf8")
+          : undefined,
+        bytes,
+      );
+    });
+
+  for (const [failure, text] of [
+    ["offline", SHARED_SETTING_OFFLINE_TEXT],
+    ["refused", SHARED_SETTING_REFUSED_TEXT],
+  ] as const)
+    test(`a shared write the gateway fails ${failure} answers that fixed text as it is, once`, async () => {
+      installActive({ [WINDOWS]: {} }, failure);
+      const { connection, sent } = connect();
+      await connection.handle({
+        type: "writeSettings",
+        writes: [{ path: WINDOWS, key: GPT, value: 255_616 }],
+        requestId: "shared",
+      });
+      assert.deepEqual(terminals(sent, "shared"), [
+        { type: "error", message: text, requestId: "shared" },
+      ]);
+    });
+});

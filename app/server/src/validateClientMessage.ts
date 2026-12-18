@@ -39,6 +39,8 @@ import {
   type ClientMessage,
 } from "@assistant/shared";
 import {
+  INTEGRATION_SETTINGS_SECTIONS,
+  SETTING_MAP_PATHS,
   SETTINGS_REGISTRY,
   settingDescriptor,
   type SettingValueSpec,
@@ -734,6 +736,46 @@ const validateOverridePaths: Validator = (msg) => {
   if (new Set(paths).size !== paths.length) return "paths must be distinct";
   if (paths.some((path) => settingDescriptor(path)?.scope !== "shared"))
     return "paths must name shared settings";
+  return null;
+};
+
+/** Writes one `writeSettings` message may carry (Task-1657). */
+const SETTINGS_WRITES_MAX = 64;
+
+/**
+ * `writeSettings`: 1-64 writes, each `{ path, value }` or, on a map setting,
+ * `{ path, key, value }`, naming an app `value` setting. Integration, secret,
+ * OAuth and read-only settings never travel here; value kinds and map entries
+ * are checked on the patch they build (`settingsPatchForWrites`), before
+ * anything is saved.
+ */
+const validateSettingsWrites: Validator = (msg) => {
+  const writes = msg.writes as unknown[];
+  if (writes.length === 0 || writes.length > SETTINGS_WRITES_MAX)
+    return `writes must hold 1 to ${SETTINGS_WRITES_MAX} writes`;
+  for (const [i, write] of writes.entries()) {
+    if (!isPlainObject(write)) return `writes[${i}] must be an object`;
+    const extra = Object.keys(write).find(
+      (field) => field !== "path" && field !== "key" && field !== "value",
+    );
+    if (extra) return `writes[${i}].${extra} is not allowed`;
+    if (!isString(write.path)) return `writes[${i}].path must be a string`;
+    const descriptor = settingDescriptor(write.path);
+    const section = write.path.split(".")[0] ?? "";
+    if (
+      descriptor?.access !== "value" ||
+      INTEGRATION_SETTINGS_SECTIONS.includes(section)
+    )
+      return `writes[${i}].path must name an app setting`;
+    if (!hasOwn(write, "value") || write.value === undefined)
+      return `writes[${i}].value is required`;
+    if (hasOwn(write, "key")) {
+      if (!SETTING_MAP_PATHS.includes(write.path))
+        return `writes[${i}].key is allowed only on ${SETTING_MAP_PATHS.join(", ")}`;
+      if (!isString(write.key) || write.key.length === 0)
+        return `writes[${i}].key must be a non-empty string`;
+    }
+  }
   return null;
 };
 
@@ -1599,6 +1641,11 @@ const REGISTRY = defineRegistry({
     { patch: OBJECT },
     { requestId: STRING },
     validateUpdateSettings,
+  ),
+  writeSettings: fields(
+    { writes: ARRAY },
+    { requestId: STRING },
+    validateSettingsWrites,
   ),
   setSettingOverride: fields(
     { paths: STRING_ARRAY, requestId: STRING },
