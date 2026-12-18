@@ -93,13 +93,14 @@ edge exists: a coordinator already watching sees its new peer's worktree in its
 tree at once.
 
 Nothing here removes a worktree. A merged pull request leaves its checkout where
-it is; whether to keep working in it or retire it stays the user's call.
+it is; whether to keep working in it or remove it stays the user's call.
 
 ## Safe branch removal
 
-Remove and Retire protect uncommitted files independently of branch deletion.
-Keeping the branch preserves its commits and needs no delivery proof. Deleting
-it without force requires one of these proofs for its exact current tip:
+Every removal — the worktree's Remove, `worktree_remove`, merge and run cleanup
+— protects uncommitted files independently of branch deletion. Keeping the
+branch preserves its commits and needs no delivery proof. Deleting it without
+force requires one of these proofs for its exact current tip:
 
 - semantic containment in the recorded base or the refreshed remote base;
 - ancestry in a head freshly advertised by another repository's named remote;
@@ -123,10 +124,11 @@ objects fail closed rather than assuming ancestry.
 
 When existing proofs fail, Remove fetches the named remote's base without moving
 the local base or writing `FETCH_HEAD`. An unavailable or deleted base supplies
-no new proof. Retire can still use a freshly verified remote head or merged
-receipt when refreshing the base fails. Both paths recheck the exact tip under
-the repository lock before removing the checkout, and again during oid-bound
-branch cleanup. A branch reused since removal is never deleted by a retry.
+no new proof. The worktree's Remove (`retireWorktree`) can still use a freshly
+verified remote head or merged receipt when refreshing the base fails. Both
+paths recheck the exact tip under the repository lock before removing the
+checkout, and again during oid-bound branch cleanup. A branch reused since
+removal is never deleted by a retry.
 
 These proofs matter after squash merges: later changes to the same files can
 make `merge-tree` conflict even though the earlier branch was delivered. Review
@@ -177,21 +179,22 @@ so the reload after a retirement never answers from before it.
 The browser drops a worktree a pull-request row already covers, filters the rest
 by the browser's search, orders them safest first and most idle first
 (`lib/idleWorktrees.ts`), and draws each with its pull request's mark. A row
-opens the worktree, whose own Retire carries the consent ladder. The one bulk
-act — **Retire N…** — takes only `delivered` worktrees that SOMEBODY ever held
+opens the worktree, whose own Remove carries the consent ladder. The one bulk
+act — **Remove N…** — takes only `delivered` worktrees that SOMEBODY ever held
 and nobody touched for a day: a fresh checkout a person made for upcoming work,
 or one a first send has not linked yet, is listed but never taken in bulk. It
-runs the ordinary retire path one at a time without force (refresh the base,
-verify containment, remove, settle) and sends `requireIdle`, so the server
-re-asks this whole idle rule for that worktree before AND under its removal hold
-(`worktreeIdleRefusal`): the rows are a snapshot, and a session that started
-working there since refuses the removal instead of being settled by it. Its
-dialog says what "nothing unmerged" does not cover: files git ignores (`.env`,
-local databases, caches) go with the checkout. The dialog owns the targets it
-was opened on: a poll, or a refusal that moves a checkout out of the queue,
-neither changes what runs nor closes it, and any refusal stays in it until
-dismissed. The section is its own read, so it shows even while the pull- request
-inventory is loading or has failed. Nothing is ever removed automatically.
+runs the ordinary removal path (`retireWorktree`) one at a time without force
+(refresh the base, verify containment, remove, settle) and sends `requireIdle`,
+so the server re-asks this whole idle rule for that worktree before AND under
+its removal hold (`worktreeIdleRefusal`): the rows are a snapshot, and a session
+that started working there since refuses the removal instead of being settled by
+it. Its dialog says what "nothing unmerged" does not cover: files git ignores
+(`.env`, local databases, caches) go with the checkout. The dialog owns the
+targets it was opened on: a poll, or a refusal that moves a checkout out of the
+queue, neither changes what runs nor closes it, and any refusal stays in it
+until dismissed. The section is its own read, so it shows even while the pull-
+request inventory is loading or has failed. Nothing is ever removed
+automatically.
 
 ## The creator backfill
 

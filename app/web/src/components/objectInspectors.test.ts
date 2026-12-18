@@ -458,7 +458,6 @@ describe("worktreeInspectorActions", () => {
     onStartSession: () => {},
     onMerge: () => {},
     onRemove: () => {},
-    onRetire: () => {},
   };
   const base: WorktreeRecord = {
     id: "wt1",
@@ -475,16 +474,18 @@ describe("worktreeInspectorActions", () => {
     updatedAt: 0,
   };
 
-  // Retire is the lifecycle action the deleted Worktrees inbox used to own: it
-  // verifies delivery before ending the branch, which Remove cannot do. It has
-  // to stay REACHABLE here, or the capability quietly left with that surface.
-  it("offers merge-back, remove and retire for a spawned worktree", () => {
-    expect(worktreeInspectorActions(base, handlers).map((a) => a.key)).toEqual([
+  // One removal, the verified one: there is no second, unverified Remove
+  // beside it.
+  it("offers merge-back and one remove for a spawned worktree", () => {
+    const actions = worktreeInspectorActions(base, handlers);
+    expect(actions.map((a) => a.key)).toEqual([
       "start-session",
       "merge",
       "remove",
-      "retire",
     ]);
+    expect(actions.find((a) => a.key === "remove")!.label).toBe(
+      "Remove worktree…",
+    );
   });
 
   it("lists the lifecycle actions disabled, with why, on the main checkout", () => {
@@ -500,7 +501,6 @@ describe("worktreeInspectorActions", () => {
       "start-session",
       "merge",
       "remove",
-      "retire",
     ]);
     expect(actions[0]!.disabled).toBeUndefined();
     for (const action of actions.slice(1)) {

@@ -8018,7 +8018,6 @@ export const MUTATION_REQUEST_ID_COMMANDS = [
   "setCompactionWindow",
   "deleteSession",
   "archiveSession",
-  "removeWorktree",
   "pullRequestCardAction",
 ] as const;
 
@@ -8898,18 +8897,6 @@ export type ClientMessage =
       name: string;
       taskId?: string;
       sessionId?: string;
-    }
-  /**
-   * Remove a worktree (`git worktree remove`). Refused while dirty or with
-   * unmerged commits unless `force`. `deleteBranch` also deletes the branch
-   * (force-delete when `force`).
-   */
-  | {
-      type: "removeWorktree";
-      worktreeId: string;
-      deleteBranch?: boolean;
-      force?: boolean;
-      requestId?: string;
     }
   /**
    * Start a code-delivery Workflow Run for a Task: create the run row, then

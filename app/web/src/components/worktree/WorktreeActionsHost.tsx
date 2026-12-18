@@ -36,9 +36,9 @@ const NO_SESSIONS: SessionListItem[] = [];
 /**
  * @component WorktreeActionsHostProvider
  * @purpose Give a sidebar worktree row the SAME action list as the worktree
- *   page's `…` menu (delivery, merge back, pull requests, retire, remove), with
+ *   page's `…` menu (delivery, merge back, pull requests, remove), with
  *   the dialogs those actions open.
- * @intent The delivery and retire hooks read hosting state and own their
+ * @intent The delivery and removal hooks read hosting state and own their
  *   dialogs, so they cannot run per row: ONE host runs for the worktree whose
  *   menu is about to open (`prepare` on hover or press), and stays mounted so a
  *   dialog it opened outlives the menu that opened it.
@@ -50,7 +50,6 @@ export function WorktreeActionsHostProvider({
   sessionsFresh,
   onStartSession,
   onMerge,
-  onRemove,
   children,
 }: {
   worktrees: readonly WorktreeRecord[] | null | undefined;
@@ -59,7 +58,6 @@ export function WorktreeActionsHostProvider({
   sessionsFresh: boolean;
   onStartSession: (id: string) => void;
   onMerge: (id: string) => void;
-  onRemove: (id: string) => void;
   children: ReactNode;
 }) {
   const [targetId, setTargetId] = useState<string | null>(null);
@@ -93,7 +91,6 @@ export function WorktreeActionsHostProvider({
           sessionsFresh={sessionsFresh}
           onStartSession={onStartSession}
           onMerge={onMerge}
-          onRemove={onRemove}
           onActions={setBuilt}
         />
       ) : null}
@@ -108,7 +105,6 @@ function WorktreeActionsHost({
   sessionsFresh,
   onStartSession,
   onMerge,
-  onRemove,
   onActions,
 }: {
   worktree: WorktreeRecord;
@@ -117,7 +113,6 @@ function WorktreeActionsHost({
   sessionsFresh: boolean;
   onStartSession: (id: string) => void;
   onMerge: (id: string) => void;
-  onRemove: (id: string) => void;
   onActions: (built: { id: string; actions: InspectorAction[] }) => void;
 }) {
   const delivery = useWorktreeDelivery({
@@ -136,16 +131,14 @@ function WorktreeActionsHost({
       worktreeInspectorActions(worktree, {
         onStartSession,
         onMerge,
-        onRemove,
-        onRetire: retire.open,
-        retireBusy: retire.busy,
+        onRemove: retire.open,
+        removeBusy: retire.busy,
         deliveryActions: delivery.actions,
       }),
     [
       worktree,
       onStartSession,
       onMerge,
-      onRemove,
       retire.open,
       retire.busy,
       delivery.actions,

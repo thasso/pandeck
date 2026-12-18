@@ -370,7 +370,7 @@ test("retire is POST-only and refuses the main checkout", async () => {
 
   const result = await postJson(path, {});
   assert.equal(result.status, 400);
-  assert.match((result.body as { error: string }).error, /cannot be retired/i);
+  assert.match((result.body as { error: string }).error, /cannot be removed/i);
 });
 
 test("the Knowledge Base reads as a checkout: files, Changes, History and Commit", async () => {

@@ -102,7 +102,6 @@ export function WorktreePanel({
     WorktreeDetailPageProps,
     | "sessions"
     | "sessionsFresh"
-    | "onRemoveWorktree"
     | "onMergeWorktree"
     | "onStartSessionInWorktree"
   >;

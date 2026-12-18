@@ -1,11 +1,11 @@
 /**
- * Retiring a worktree: the END of a branch's life, and its consent ladder.
+ * Removing a worktree: the END of a branch's life, and its consent ladder.
  *
- * Retire is not Remove with a flag. It refreshes the merge target, VERIFIES the
- * branch is contained in it, settles the sessions working there, and only then
- * deletes the checkout and the branch. Remove never fetches, so it can never
- * perform that check — which is why both exist and why neither replaces the
- * other.
+ * It is the worktree's only removal. It refreshes the merge target, VERIFIES
+ * the branch is contained in it, settles the sessions working there, and only
+ * then deletes the checkout and the branch. The server still calls the flow
+ * "retire" (`retireWorktree`, `POST /api/worktrees/:id/retire`); the user only
+ * ever sees Remove.
  *
  * The ladder is the reason this is a hook rather than a button. A refusal is
  * the server's answer to a verification it actually ran, and ONLY a refusal
@@ -67,11 +67,11 @@ const NO_RETIRE: RetireState = {
 };
 
 /**
- * How many sessions Retire will settle — or `undefined` when this browser
+ * How many sessions the removal will settle — or `undefined` when this browser
  * cannot say.
  *
  * Only LIVE ones count: an archived or settled session is already done with
- * the checkout and Retire will not move it. The ACT is never gated on this —
+ * the checkout and the removal will not move it. The ACT is never gated on this —
  * the server recounts under the removal hold and that recount is what protects
  * a running or waiting session — but the NUMBER is consent text, and a count
  * taken from a list that is not authoritative for this socket episode can
@@ -98,6 +98,7 @@ export function useWorktreeRetire({
   sessionsFresh,
   merged,
   onRetired,
+  onDismiss,
 }: {
   worktree: WorktreeRecord | undefined;
   status?: WorktreeGitStatus | undefined;
@@ -108,6 +109,8 @@ export function useWorktreeRetire({
   merged: boolean;
   /** Something changed on the server — refetch what shows it. */
   onRetired?: (() => void) | undefined;
+  /** The dialog closed, cancelled or after a removal that succeeded. */
+  onDismiss?: (() => void) | undefined;
 }): WorktreeRetire {
   const [state, setState] = useState<RetireState>(NO_RETIRE);
   const id = worktree?.id;
@@ -132,7 +135,8 @@ export function useWorktreeRetire({
     setState((current) =>
       current.id === id ? { ...current, open: false } : current,
     );
-  }, [id]);
+    onDismiss?.();
+  }, [id, onDismiss]);
 
   const runRetire = useCallback(
     async (options: { deleteBranch: boolean; force: boolean }) => {
@@ -155,6 +159,7 @@ export function useWorktreeRetire({
           return;
         }
         setState(NO_RETIRE);
+        onDismiss?.();
         // The ONE toast here, and the sanctioned reason for it: this worktree's
         // own surfaces are going away with the checkout, so the outcome has no
         // object left to sit on and the message NAMES what it happened to. The
@@ -178,7 +183,7 @@ export function useWorktreeRetire({
         onRetired?.();
       }
     },
-    [id, onRetired],
+    [id, onRetired, onDismiss],
   );
 
   return {
@@ -189,13 +194,11 @@ export function useWorktreeRetire({
         <RemoveWorktreeDialog
           worktree={worktree}
           {...(status !== undefined ? { status } : {})}
-          retire={{
-            sessionCount: liveSessionCount(worktree, sessions, sessionsFresh),
-            merged,
-            // Only an escalatable refusal reaches the consent block; a
-            // transport failure is rendered as an error and buys no force.
-            ...(mine.escalatable && mine.error ? { refusal: mine.error } : {}),
-          }}
+          sessionCount={liveSessionCount(worktree, sessions, sessionsFresh)}
+          merged={merged}
+          // Only an escalatable refusal reaches the consent block; a transport
+          // failure is rendered as an error and buys no force.
+          {...(mine.escalatable && mine.error ? { refusal: mine.error } : {})}
           busy={mine.busy}
           {...(mine.error !== undefined ? { error: mine.error } : {})}
           onRemove={(options) => void runRetire(options)}

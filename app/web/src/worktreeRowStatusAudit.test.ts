@@ -20,7 +20,7 @@ import { expect, test } from "vitest";
  * Worktrees inbox is the standing example — its cards look like rows, but
  * `worktreeCardActions` decides from a status which of Commit, Push, Pull,
  * Rebase and Fast-forward it offers, and `classifyWorktree` decides what the
- * retire dialog says it is about to remove.
+ * removal dialog says it is about to remove.
  *
  * Two lists hold it, because reading the slice and PASSING ON what was resolved
  * from it are different moves and the second is the one that would actually
@@ -159,7 +159,7 @@ const SANCTIONED_SINKS: readonly string[] = [
   "App.tsx: WorktreeActionsHostProvider.statuses={state.worktreeStatuses}",
   "App.tsx: WorktreePanel.status={panelWorktreeId ? state.worktreeStatuses[panelWorktreeId] : undefined}",
   "components/worktree/WorktreeOverlays.tsx: MergeWorktreeDialog.status={state.worktreeStatuses[worktree.id]}",
-  "components/worktree/WorktreeOverlays.tsx: RemoveWorktreeDialog.status={state.worktreeStatuses[worktree.id]}",
+  "components/worktree/WorktreeOverlays.tsx: RemoveWorktreeOverlay.status={state.worktreeStatuses[worktree.id]}",
 ];
 
 function sinks(): string[] {

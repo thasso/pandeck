@@ -450,18 +450,18 @@ describe("PullRequestBrowser keeps a bulk retirement across the inventory answer
     act(() =>
       [...el.querySelectorAll("button")]
         .find((button) =>
-          button.textContent?.includes("Retire 1 with nothing unmerged…"),
+          button.textContent?.includes("Remove 1 with nothing unmerged…"),
         )!
         .click(),
     );
     act(() =>
       [...document.querySelectorAll("button")]
-        .find((button) => button.textContent === "Retire 1")!
+        .find((button) => button.textContent === "Remove 1")!
         .click(),
     );
     // The inventory answers while the retirement is in flight.
     render(browser(ready([])));
-    expect(document.body.textContent).toContain("Retire 1 worktree");
+    expect(document.body.textContent).toContain("Remove 1 worktree");
     await act(async () => {
       settle({
         worktreeId: "wt-done",
@@ -471,7 +471,7 @@ describe("PullRequestBrowser keeps a bulk retirement across the inventory answer
       });
     });
     expect(document.body.textContent).toContain(
-      "0 retired; 1 refused — done-branch: a session is live there",
+      "0 removed; 1 refused — done-branch: a session is live there",
     );
   });
 });

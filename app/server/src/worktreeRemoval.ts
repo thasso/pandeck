@@ -195,7 +195,7 @@ const defaultRetireOperations: WorktreeRetireOperations = {
     !(await hasUnmergedCommits(row, baseTarget)),
   async blockedReason(worktreeId) {
     const blocked = await worktreeSettleBlockedReason(worktreeId);
-    return blocked ? retireRefusal(blocked) : undefined;
+    return blocked ? removalRefusal(blocked) : undefined;
   },
   reserveForRemoval: reserveWorktreeForRemoval,
   sessionsToSettle: liveSessionIdsForWorktree,
@@ -349,7 +349,7 @@ export async function retireWorktree(
   const row = await operations.resolveWorktree(worktreeId);
   if (!row) throw new Error("That worktree is no longer available.");
   if (isMainWorktreeId(row.id))
-    throw new Error("The main checkout cannot be retired.");
+    throw new Error("The main checkout cannot be removed.");
 
   const refused = (
     message: string,
@@ -442,7 +442,7 @@ export async function retireWorktree(
     operations,
     {
       prechecked: true,
-      holdReason: "This worktree is being retired.",
+      holdReason: "This worktree is being removed.",
       blockersAreRefusals: true,
     },
   );
@@ -503,8 +503,4 @@ export async function removeWorktreeAndSettleSessions(
 
 function removalRefusal(blocked: string): string {
   return `Removing this worktree settles the sessions working in it, but ${blocked} Nothing was removed — try again once that is resolved.`;
-}
-
-function retireRefusal(blocked: string): string {
-  return `Retiring this worktree settles the sessions working in it, but ${blocked} Nothing was removed — try again once that is resolved.`;
 }

@@ -956,11 +956,11 @@ capability logic.
   nothing, so unlike a re-issued merge it stays answerable once a guard has
   turned against merging.
 - `worktreeRetire.ts` is the two rules a retirement's surface must not get
-  wrong, shared by the worktree inspector's Retire and the Pull Requests view's
-  cleanup: which `refusalKind` `force` may answer (never `sessions`), and the
-  outcome sentence, which reports what the run DID — verified delivery, a forced
-  removal that SKIPPED the check, an unforced one that established nothing, or a
-  kept branch. Two copies of these would drift into claiming a verification that
+  wrong, shared by the worktree's Remove and the Pull Requests view's cleanup:
+  which `refusalKind` `force` may answer (never `sessions`), and the outcome
+  sentence, which reports what the run DID — verified delivery, a forced removal
+  that SKIPPED the check, an unforced one that established nothing, or a kept
+  branch. Two copies of these would drift into claiming a verification that
   never ran.
 - `libraryApi.ts` owns per-entry HTTP reads of a library (`skills`, `agents`).
   `libraryApi(library)` returns one cached object per library: `detail(name)`
