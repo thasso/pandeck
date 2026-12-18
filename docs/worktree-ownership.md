@@ -97,10 +97,11 @@ it is; whether to keep working in it or remove it stays the user's call.
 
 ## Safe branch removal
 
-Every removal — the worktree's Remove, `worktree_remove`, merge and run cleanup
-— protects uncommitted files independently of branch deletion. Keeping the
-branch preserves its commits and needs no delivery proof. Deleting it without
-force requires one of these proofs for its exact current tip:
+Every removal — the worktree's Remove, `worktree_remove`, `session_settle`,
+merge and run cleanup — protects uncommitted files independently of branch
+deletion. Keeping the branch preserves its commits and needs no delivery proof.
+Deleting it without force requires one of these proofs for its exact current
+tip:
 
 - semantic containment in the recorded base or the refreshed remote base;
 - ancestry in a head freshly advertised by another repository's named remote;
@@ -137,6 +138,43 @@ case justifies discarding commits outside the proven head. If a review tip
 predates a rebase and the implementation ref is gone, ancestry in the merged
 head may not hold. Without another proof, keep that branch or explicitly force
 its deletion.
+
+## Settling from the agent
+
+A user done with a session and its checkout can say so to the agent instead of
+going through the worktree page. `session_settle` (deferred, Session controls)
+settles the CALLING session once its current turn ends, as the user's Settle
+would; `removeWorktree: true` first removes that session's own worktree and
+deletes its branch. The session's header ⋯ also offers **Remove worktree…** for
+a managed checkout, which opens the same verified dialog as the worktree page.
+
+Neither can happen mid-turn: removal refuses a running session, and settling is
+soft, so the turn's own outcome would pull a session settled mid-turn back into
+the inbox. `sessionSelfSettle.ts` therefore splits the request:
+
+- **When asked**, it refuses outright (the tool throws, nothing is held) for a
+  coordinator-owned child, whose coordinator owns its settlement; a session with
+  no managed worktree or in the main checkout, when removal was asked; `force`
+  without `removeWorktree`; and any refusal `preflightRetireWorktree` gives.
+  That preflight asks what removal will ask, without mutating: the local git
+  guards (`assertWorktreeRemovable`, shared with `removeWorktree`), the
+  worktree's session gate with the caller left out
+  (`worktreeSettleBlockedReasonExcept`), the base refresh and, unforced,
+  delivery containment.
+- **When that turn completes**, it runs the user's own seams: `retireWorktree`
+  (the same verified flow as Remove), then `settleSessionWithPeers` through the
+  session's current outcome revision, so the peers it still coordinates leave
+  with it. Every gate is asked again there, including the caller's own: a queued
+  prompt, running background work or a pending approval refuses.
+- **A refusal at turn end** keeps the session in the inbox: it is unsettled if
+  removal already settled it, and the reason is recorded as its run failure,
+  shown on its card and dismissable like one. The agent is not woken.
+
+A held request belongs to the turn that made it. A later request in the same
+turn replaces it; a stopped or failed turn drops it, since the user then has
+something to look at first; a restart drops it with the turn it interrupted.
+`force` discards uncommitted files and undelivered commits only when the user
+explicitly said to throw that work away.
 
 ## Idle worktrees: the cleanup queue's other half
 

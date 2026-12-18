@@ -99,6 +99,7 @@ import { skillLibraryTools } from "./skills/skillLibraryTools.ts";
 import { sessionAuditTools } from "./sessions/sessionAuditTool.ts";
 import { sessionCompactionWindowTools } from "./sessions/sessionCompactionWindowTool.ts";
 import { sessionControlTools } from "./sessions/sessionControlTool.ts";
+import { sessionSettleTools } from "./sessions/sessionSettleTool.ts";
 import { sessionLogTools } from "./sessions/sessionLogTools.ts";
 import { sessionLookupTools } from "./sessions/sessionLookupTools.ts";
 import { sessionSendPromptTools } from "./sessions/sessionSendPromptTool.ts";
@@ -236,6 +237,7 @@ const TOOL_SIDE_EFFECTS: Record<string, ToolSideEffects> = {
   session_audit: "none",
   session_control: "local",
   session_compaction_window: "local",
+  session_settle: "local",
   session_send_prompt: "local",
   session_spawn: "local",
   web_search: "none",
@@ -586,12 +588,16 @@ function commonToolGroups(agentType: AgentType): UnclassifiedToolGroup[] {
       id: "session-controls",
       label: "Session controls",
       description:
-        "Stop a still-owned child, dismiss its unhandled background updates, retract queued peer deliveries, or lower this session's compaction window.",
+        "Stop a still-owned child, dismiss its unhandled background updates, retract queued peer deliveries, lower this session's compaction window, or settle this session (and remove its own worktree) when the user is done with it.",
       searchHint:
-        "stop abort spawned child dismiss unhandled background updates cancel retract remove queued delivery clear queue compaction window context lower",
+        "stop abort spawned child dismiss unhandled background updates cancel retract remove queued delivery clear queue compaction window context lower settle done remove own worktree",
       loading: "deferred",
       family: "shared",
-      tools: [...sessionControlTools(), ...sessionCompactionWindowTools()],
+      tools: [
+        ...sessionControlTools(),
+        ...sessionCompactionWindowTools(),
+        ...sessionSettleTools(),
+      ],
     },
     {
       id: "approval-grants",

@@ -756,6 +756,28 @@ describe("SessionInspector layout", () => {
     expect(labels).toEqual(["Settle", "Review", "Archive", "Delete"]);
   });
 
+  it("offers Remove worktree… right after the worktree's changes when the host passes it", () => {
+    let removed = 0;
+    const actions = sessionInspectorActions({
+      sessionId: "s1",
+      sessions: [],
+      onSettle: () => {},
+      onOpenWorktreeChanges: () => {},
+      onRemoveWorktree: () => {
+        removed += 1;
+      },
+      onArchive: () => {},
+    });
+    expect(actions.map((action) => action.label)).toEqual([
+      "Settle",
+      "View worktree changes",
+      "Remove worktree…",
+      "Archive",
+    ]);
+    actions.find((action) => action.key === "remove-worktree")?.onRun();
+    expect(removed).toBe(1);
+  });
+
   it("offers to bring a settled session back instead of settling it", () => {
     const labels = sessionInspectorActions({
       sessionId: "s1",

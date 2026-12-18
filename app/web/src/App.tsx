@@ -7298,6 +7298,18 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     onOpenWorktreeChanges: displayWorktreeId
       ? () => navigate(worktreePath(displayWorktreeId, "changes"))
       : undefined,
+    // Only a managed checkout the list still knows: never the main one, and
+    // the dialog reads its branch and status from that record.
+    onRemoveWorktree:
+      displayWorktreeId &&
+      state.worktrees?.some(
+        (worktree) =>
+          worktree.id === displayWorktreeId &&
+          !worktree.isMain &&
+          worktree.status !== "removed",
+      )
+        ? () => requestRemoveWorktree(displayWorktreeId)
+        : undefined,
     // Mirrors the composer's /review guards: something to review, and never
     // while the agent is streaming (a second agent on a live working tree).
     onReviewWork:

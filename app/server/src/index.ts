@@ -286,6 +286,7 @@ import {
   markInterruptedRunsOnBoot,
   settleCompletedWorkflowRunSessionsOnBoot,
 } from "./sessionActivity.ts";
+import { installSessionSelfSettle } from "./sessionSelfSettle.ts";
 import { noteServerExit, takePreviousServerExit } from "./serverExitRecord.ts";
 import { registerPdfClaudeFallback } from "./pdfClaudeFallback.ts";
 import { startPackageProxyIfEnabled } from "./packageProxy/packageProxy.ts";
@@ -2191,6 +2192,9 @@ server.listen(PORT, HOST, () => {
   // Turns runtime events into the Sessions inbox's run-start / failure /
   // settlement-reactivation facts for every harness at once.
   installSessionActivityTracking();
+  // A session that asked to settle itself (and remove its own worktree) does
+  // so once the turn that asked completes (`sessionSelfSettle.ts`).
+  installSessionSelfSettle();
   // A delegated child's failed turn becomes a durable notice for the
   // coordinator waiting on it, recorded before the run's closing marker.
   installDelegationFailureNotices();

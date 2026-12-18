@@ -590,6 +590,22 @@ export async function worktreeSettleBlockedReason(
   );
 }
 
+/**
+ * The same gate with one session left out: a session asking, mid-turn, to
+ * remove its own worktree once that turn ends is running while it asks, and
+ * its own blockers are asked again when the removal actually runs.
+ */
+export async function worktreeSettleBlockedReasonExcept(
+  worktreeId: string,
+  sessionId: string,
+): Promise<string | undefined> {
+  return formatSessionSettleBlockers(
+    (await worktreeSettleBlockers(worktreeId)).filter(
+      (blocker) => blocker.sessionId !== sessionId,
+    ),
+  );
+}
+
 /** One refusal format for worktree Remove, Retire and the /pr cleanup. */
 export function formatSessionSettleBlockers(
   blockers: readonly SessionSettleBlocker[],
