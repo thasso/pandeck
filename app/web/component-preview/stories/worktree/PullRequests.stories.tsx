@@ -566,6 +566,18 @@ export const BrowserRepliesPhone: Story = {
   args: { frameWidth: 390, browserState: "replies" },
   ...phone,
 };
+/**
+ * A reply and a Start review job on the same row: the job on the current head
+ * takes the line and the one action (Open while preparing); the row stays on
+ * Your turn, and the other reply rows keep View reply/View comment.
+ */
+export const BrowserRepliesReviewJob: Story = {
+  args: { browserState: "replies", reviewJob: "preparing" },
+};
+export const BrowserRepliesReviewJobPhone: Story = {
+  args: { frameWidth: 390, browserState: "replies", reviewJob: "preparing" },
+  ...phone,
+};
 export const BrowserLoading: Story = { args: { browserState: "loading" } };
 export const BrowserEmpty: Story = { args: { browserState: "empty" } };
 export const BrowserError: Story = { args: { browserState: "error" } };
@@ -675,6 +687,27 @@ export const DetailReplied: Story = {
 };
 export const DetailRepliedPhone: Story = {
   args: { surface: "detail", frameWidth: 390, detailState: "replied" },
+  ...phone,
+};
+/**
+ * Replies to you beside a Start review job in flight: the card under the
+ * heading, the job's progress under Sessions with Start review.
+ */
+export const DetailRepliedReviewJob: Story = {
+  args: {
+    surface: "detail",
+    frameWidth: 760,
+    detailState: "replied",
+    reviewJob: "preparing",
+  },
+};
+export const DetailRepliedReviewJobPhone: Story = {
+  args: {
+    surface: "detail",
+    frameWidth: 390,
+    detailState: "replied",
+    reviewJob: "preparing",
+  },
   ...phone,
 };
 /**

@@ -1126,6 +1126,105 @@ describe("replies to you", () => {
       incomplete: false,
     });
   });
+
+  describe("the row: a reply and this head's Start review job", () => {
+    const replied = () => theirs(replies(part([reply("PRRC_1", "ana")])));
+    const job = (
+      state: PullRequestReviewJobState,
+      patch: Partial<PullRequestReviewJob> = {},
+    ): PullRequestReviewJob => ({
+      id: `job-${state}`,
+      projectId: "pa",
+      provider: "github",
+      repositoryKey: "acme/pa",
+      number: 7,
+      headSha: HEAD,
+      title: "Add the Pull Requests view",
+      state,
+      retryable: true,
+      createdAt: 1,
+      updatedAt: 1,
+      ...patch,
+    });
+    const VIEW_REPLY = {
+      kind: "reply",
+      reply: {
+        url: "https://github.com/acme/pa/pull/7#PRRC_1",
+        ids: ["PRRC_1"],
+      },
+    };
+
+    it("without a job is the reply's line and View reply", () => {
+      expect(pullRequestRow(replied(), undefined, NOW)).toMatchObject({
+        line: "ana replied to your review",
+        tone: "turn",
+        action: VIEW_REPLY,
+      });
+    });
+
+    it("lets an in-flight job take the line and Open, on your turn", () => {
+      const row = pullRequestRow(replied(), job("preparing"), NOW);
+      expect(row).toMatchObject({
+        line: "Preparing review checkout",
+        tone: "progress",
+        busy: true,
+        action: { kind: "open" },
+      });
+      expect(row.turn.group).toBe("your-turn");
+      // The evidence is still the turn's: the detail page lists it.
+      expect(row.turn.reply?.ids).toEqual(["PRRC_1"]);
+    });
+
+    it("offers a started job's session as Open review", () => {
+      expect(
+        pullRequestRow(replied(), job("started", { sessionId: "s-1" }), NOW),
+      ).toMatchObject({
+        line: "Review session started",
+        action: { kind: "open-session", sessionId: "s-1" },
+        turn: { group: "your-turn" },
+      });
+    });
+
+    it("falls back to View reply where a failed job cannot be retried", () => {
+      expect(
+        pullRequestRow(
+          replied(),
+          job("failed", { retryable: false, reason: "Not allowed." }),
+          NOW,
+        ),
+      ).toMatchObject({
+        line: "Review failed · Not allowed",
+        tone: "failure",
+        action: VIEW_REPLY,
+      });
+    });
+
+    it("ignores a job for an older head: the reply line, View reply", () => {
+      expect(
+        pullRequestRow(replied(), job("started", { headSha: OLD }), NOW),
+      ).toMatchObject({
+        line: "ana replied to your review",
+        tone: "turn",
+        action: VIEW_REPLY,
+        turn: { group: "your-turn" },
+      });
+    });
+
+    it("keeps a terminal row's cleanup line over replies and jobs", () => {
+      const merged = theirs({
+        state: "merged",
+        worktreeId: "wt-1",
+        ...replies(part([reply("PRRC_1", "ana")])),
+      });
+      for (const current of [undefined, job("started", { sessionId: "s-1" })])
+        expect(pullRequestRow(merged, current, NOW)).toMatchObject({
+          line: "Merged · a local worktree still holds it",
+          tone: "turn",
+          action: { kind: "open" },
+          turn: { group: "cleanup", kind: "terminal" },
+        });
+    });
+  });
 });
 
 describe("ordering", () => {

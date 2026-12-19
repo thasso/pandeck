@@ -688,10 +688,12 @@ function reviewedTurn(
 }
 
 /**
- * The row's ONE action, by what decided it: A3's turn (`review`, else `open`),
- * or the user's own Start review job (`open-session`, `retry`).
+ * The row's ONE action, by what decided it: the turn (`reply` on a reply turn,
+ * `review`, else `open`), or the user's own Start review job (`open-session`,
+ * `retry`).
  */
 type PullRequestRowAction =
+  | { kind: "reply"; reply: PullRequestTurnReply }
   | { kind: "review" }
   | { kind: "open" }
   | { kind: "open-session"; sessionId: string }
@@ -735,7 +737,9 @@ function shortReason(reason: string | undefined): string | undefined {
 /**
  * One row of the inbox, from its pull request and that pull request's newest
  * Start review job. A job never moves a row between groups and never hides the
- * blocker; for the current head it replaces the line and the action:
+ * blocker; for the current head it replaces the line and the action, a reply
+ * turn's included (the job is the newer, local, actionable state; the detail
+ * page still lists the replies, and the group stays the turn's):
  *  - in flight: its stage, busy, and Open (the detail page shows progress);
  *  - started: "Review session started", and Open review opens that session;
  *  - refused or failed: "Review failed · reason", and Retry where the server
@@ -751,8 +755,11 @@ export function pullRequestRow(
   now = Date.now(),
 ): PullRequestRowView {
   const turn = pullRequestTurn(item, now);
-  const own: PullRequestRowAction =
-    turn.action === "review" ? { kind: "review" } : { kind: "open" };
+  const own: PullRequestRowAction = turn.reply
+    ? { kind: "reply", reply: turn.reply }
+    : turn.action === "review"
+      ? { kind: "review" }
+      : { kind: "open" };
   const base: PullRequestRowView = {
     turn,
     line: turn.line,

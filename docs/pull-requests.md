@@ -2684,21 +2684,24 @@ it truncates with its full text as a tooltip and in the row's accessible name.
 the group and the blocker chip are ALWAYS the turn's, so a job never moves a row
 between groups. A job for the row's CURRENT head (the newest job for the pull
 request, compared with the inventory's `headSha`) replaces the line and the
-action:
+action, a reply turn's included: the job is the newer, local, actionable state,
+so it speaks ahead of **View reply**/**View comment** while the row stays on
+Your turn and the detail page's "Replies to you" card keeps listing the replies:
 
-| Job                              | Line                                                                           | Action                                                                |
-| -------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
-| queued / preparing / starting    | Review queued / Preparing review checkout / Starting review session, busy icon | **Open** (the detail page shows progress)                             |
-| started                          | Review session started                                                         | **Open review** (opens that session; nothing navigates by itself)     |
-| refused or failed, retryable     | Review failed · first sentence of the reason (whole reason as tooltip)         | **Retry**                                                             |
-| refused or failed, not retryable | the same                                                                       | the turn's own (**Review** / **Open review** of the draft / **Open**) |
+| Job                              | Line                                                                           | Action                                                                    |
+| -------------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------- |
+| queued / preparing / starting    | Review queued / Preparing review checkout / Starting review session, busy icon | **Open** (the detail page shows progress)                                 |
+| started                          | Review session started                                                         | **Open review** (opens that session; nothing navigates by itself)         |
+| refused or failed, retryable     | Review failed · first sentence of the reason (whole reason as tooltip)         | **Retry**                                                                 |
+| refused or failed, not retryable | the same                                                                       | the turn's own (**View reply** / **Review** / **Open review** / **Open**) |
 
-A job for an older head is history and says nothing on the row. Nor does any job
-on a terminal (**Needs cleanup**) row: a merged or closed pull request keeps its
-cleanup line and action, because a review is not its next step, and its detail
-page still shows the job. A stale (last-known) row DOES let a current-head job
-speak: the job is fresh local state, not provider data, so it claims nothing
-about the provider. The job adds no chip and no second action.
+A job for an older head is history and says nothing on the row, so a reply turn
+keeps its line and **View reply**. Nor does any job, or any reply, on a terminal
+(**Needs cleanup**) row: a merged or closed pull request keeps its cleanup line
+and action, because a review is not its next step, and its detail page still
+shows the job. A stale (last-known) row DOES let a current-head job speak: the
+job is fresh local state, not provider data, so it claims nothing about the
+provider. The job adds no chip and no second action.
 
 That identity is `projectId#provider#repositoryKey#number` — the client's whole
 copy of the server's `pullRequestIdentity.ts` key, over the `repositoryKey`

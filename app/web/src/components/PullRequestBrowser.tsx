@@ -196,7 +196,7 @@ const PullRequestRow = memo(function PullRequestRow({
   // Only unlisted replies unread: the link goes to the pull request's page
   // and marks nothing, so it says so.
   const replyLabel =
-    turn.reply?.ids.length === 0
+    row.action.kind === "reply" && row.action.reply.ids.length === 0
       ? `Open on ${hostingProviderLabel(item.provider)}`
       : turn.action === "view-reply"
         ? "View reply"
@@ -238,7 +238,24 @@ const PullRequestRow = memo(function PullRequestRow({
     );
   const { action } = row;
   const actionButton =
-    action.kind === "open-session" && onOpenSession ? (
+    action.kind === "reply" && onViewReply ? (
+      <LinkButton
+        variant="outline"
+        size="xs"
+        href={action.reply.url}
+        target="_blank"
+        rel="noreferrer noopener"
+        aria-label={
+          action.reply.ids.length === 0
+            ? `Open #${item.number} on ${hostingProviderLabel(item.provider)} to read the replies to you`
+            : `${replyLabel} on #${item.number} (opens the provider)`
+        }
+        onClick={() => onViewReply(item, action.reply.ids)}
+      >
+        <MessageSquareReply />
+        {replyLabel}
+      </LinkButton>
+    ) : action.kind === "open-session" && onOpenSession ? (
       <Button
         variant="outline"
         size="xs"
@@ -261,7 +278,7 @@ const PullRequestRow = memo(function PullRequestRow({
     ) : action.kind === "open" ? (
       open
     ) : (
-      // `review`, or a job action this host cannot take: the turn's own.
+      // `review`, or an action this host cannot take: the turn's own.
       review
     );
   return (
@@ -353,7 +370,7 @@ const PullRequestRow = memo(function PullRequestRow({
       // answered you (a real link, new tab; opening it marks those ids read),
       // Review where a review is yours to give and the host can stage one,
       // otherwise Open — unless this head's Start review job speaks (Open,
-      // Open review, or Retry).
+      // Open review, or Retry), which it does ahead of a reply too.
       trailing={
         <span
           className="flex"
@@ -371,29 +388,7 @@ const PullRequestRow = memo(function PullRequestRow({
           }}
           onPointerDown={(event) => event.stopPropagation()}
         >
-          {row.tone === "turn" && turn.reply && onViewReply ? (
-            <LinkButton
-              variant="outline"
-              size="xs"
-              href={turn.reply.url}
-              target="_blank"
-              rel="noreferrer noopener"
-              aria-label={
-                turn.reply.ids.length === 0
-                  ? `Open #${item.number} on ${hostingProviderLabel(item.provider)} to read the replies to you`
-                  : `${replyLabel} on #${item.number} (opens the provider)`
-              }
-              onClick={() => {
-                const reply = turn.reply;
-                if (reply) onViewReply(item, reply.ids);
-              }}
-            >
-              <MessageSquareReply />
-              {replyLabel}
-            </LinkButton>
-          ) : (
-            actionButton
-          )}
+          {actionButton}
         </span>
       }
     />
