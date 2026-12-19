@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -11,6 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, test } from "vitest";
 import {
@@ -26,9 +28,18 @@ import {
 const directories: string[] = [];
 const run = promisify(execFile);
 const moduleUrl = new URL("./clientRegistry.ts", import.meta.url).href;
-function fixture() {
+const cli = fileURLToPath(new URL("./adminMain.ts", import.meta.url));
+const admin = (dir: string, ...args: string[]) =>
+  run(process.execPath, ["--import", "tsx", cli, "--state-dir", dir, ...args]);
+
+function stateDir() {
   const dir = mkdtempSync(join(tmpdir(), "client-registry-"));
   directories.push(dir);
+  return dir;
+}
+
+function fixture() {
+  const dir = stateDir();
   const registry = new ClientRegistry(dir);
   registry.addUser("u");
   return { dir, registry, path: join(dir, "clients.json") };
@@ -64,6 +75,202 @@ test("a previously observed registry must not become empty when its file disappe
   assert.throws(() => reader.clients(), /registry.*missing/i);
   writeFileSync(path, contents);
   assert.ok(reader.user("u"));
+});
+
+test.each(
+  [
+    ["user", "claim", "u", "--email", "u@example.test"],
+    ["enroll-code", "--user", "u", "--label", "box"],
+    ["clients", "revoke", "c0"],
+    ["clients", "mcp-token", "c0"],
+    ["clients", "mcp-token-revoke", "c0"],
+  ].map((args) => [args.join(" "), args] as const),
+)(
+  "admin %s refuses a missing clients.json without writing",
+  async (_command, args) => {
+    const dir = stateDir();
+    const path = join(dir, "clients.json");
+    await assert.rejects(admin(dir, ...args), (err: unknown) => {
+      const failure = err as { code: number; stdout: string; stderr: string };
+      assert.deepEqual(readdirSync(dir), []);
+      assert.equal(failure.code, 1);
+      assert.equal(failure.stdout, "");
+      assert.match(failure.stderr, /registry.*missing/i);
+      assert.ok(failure.stderr.includes(path));
+      return true;
+    });
+  },
+  10_000,
+);
+
+test("admin user add creates the registry and enroll-code issues a code for that user", async () => {
+  const dir = stateDir();
+  const before = await admin(dir, "user", "list");
+  assert.equal(before.stdout, "");
+  assert.deepEqual(readdirSync(dir), []);
+
+  const added = await admin(dir, "user", "add", "u", "--label", "User");
+  assert.equal(added.stdout, "user u added\n");
+  const registry = new ClientRegistry(dir);
+  assert.deepEqual(registry.user("u"), { id: "u", label: "User" });
+  await assert.rejects(
+    admin(dir, "enroll-code", "--user", "missing", "--label", "box"),
+    /No user missing/,
+  );
+  const { stdout } = await admin(
+    dir,
+    "enroll-code",
+    "--user",
+    "u",
+    "--label",
+    "box",
+  );
+  const code = stdout.trim();
+  assert.match(code, /^[A-Za-z0-9_-]{24}$/);
+  assert.ok(!readFileSync(join(dir, "clients.json"), "utf8").includes(code));
+  redeemAs(registry, code, "c0");
+  assert.equal(registry.active("c0", "fp-c0")?.label, "box");
+}, 10_000);
+
+test("admin revoke writes for a real revocation, never for a missing or already revoked client", async () => {
+  const { dir, registry, path } = fixture();
+  const snapshot = () => {
+    const { ino, mtimeMs } = statSync(path);
+    return { ino, mtimeMs, text: readFileSync(path, "utf8") };
+  };
+  seedActive(registry, "u", 2);
+  const active = snapshot();
+  assert.equal(
+    (await admin(dir, "clients", "revoke", "unknown")).stdout,
+    "no change\n",
+  );
+  assert.deepEqual(snapshot(), active);
+
+  assert.equal(
+    (await admin(dir, "clients", "revoke", "u-0")).stdout,
+    "client u-0 revoked\n",
+  );
+  assert.equal(registry.active("u-0", "fp-u-0"), undefined);
+  assert.ok(registry.active("u-1", "fp-u-1"));
+  const revoked = snapshot();
+  assert.notEqual(revoked.ino, active.ino);
+  assert.equal(
+    (await admin(dir, "clients", "revoke", "u-0")).stdout,
+    "no change\n",
+  );
+  assert.deepEqual(snapshot(), revoked);
+}, 10_000);
+
+test("runtime mutations refuse and log the loss of a registry once per episode", () => {
+  const dir = stateDir();
+  const path = join(dir, "clients.json");
+  const logs: string[] = [];
+  const registry = new ClientRegistry(dir, Date.now, (line) => logs.push(line));
+  const identity = {
+    issuer: "https://issuer.example",
+    subject: "s",
+    email: "p@example.test",
+  };
+  const start = {
+    publicKeyPem: "synthetic key",
+    mcpTokenHash: "a".repeat(64),
+    name: "box",
+    kind: "devbox" as const,
+    from: "10.0.0.1",
+  };
+  const neverIssue = () => assert.fail("must not enroll a client");
+  registry.addUser("u");
+  seedActive(registry, "u", 1);
+  const code = registry.createCode("u", "box");
+  const request = registry.startRequest(start);
+  assert.ok(request.ok);
+  const contents = readFileSync(path, "utf8");
+  const mutations = {
+    addUser: () => registry.addUser("other"),
+    claimUser: () => registry.claimUser("u", identity.email, 60_000),
+    signIn: () => registry.signIn(identity),
+    createCode: () => registry.createCode("u", "box", LIMITS),
+    redeem: () => registry.redeem(code, neverIssue),
+    startRequest: () => registry.startRequest(start),
+    decide: () => registry.decide(request.userCode, "u", true, LIMITS),
+    approveAutomatically: () =>
+      registry.approveAutomatically(
+        request.requestId,
+        {
+          ...identity,
+          tokenHash: "b".repeat(64),
+          notAfter: Date.now() + 60_000,
+        },
+        LIMITS,
+      ),
+    collect: () => registry.collect(request.requestId, neverIssue),
+    revoke: () => registry.revoke("u-0"),
+    setMcpToken: () => registry.setMcpToken("u-0"),
+    clearMcpToken: () => registry.clearMcpToken("u-0"),
+    setAccountOwner: () => registry.setAccountOwner("account", "u"),
+    removeAccount: () => registry.removeAccount("account"),
+  };
+  const missing = (err: unknown) => {
+    assert.ok(err instanceof Error);
+    assert.match(err.message, /registry.*missing/i);
+    assert.ok(err.message.includes(path));
+    return true;
+  };
+  unlinkSync(path);
+  for (const [name, mutate] of Object.entries(mutations)) {
+    assert.throws(mutate, missing, name);
+    assert.deepEqual(readdirSync(dir), [], name);
+  }
+  assert.deepEqual(logs, [`Gateway client registry file is missing: ${path}`]);
+
+  writeFileSync(path, contents, { mode: 0o600 });
+  assert.ok(registry.active("u-0", "fp-u-0"));
+  unlinkSync(path);
+  assert.throws(mutations.startRequest, missing);
+  assert.deepEqual(logs, [logs[0], logs[0]]);
+});
+
+test("an admin preflight does not authorize a write if the locked reload finds the file missing", () => {
+  const { dir, path } = fixture();
+  const lock = `${path}.lock`;
+  writeFileSync(lock, "2147483647\n");
+  const adminRegistry = new ClientRegistry(dir, Date.now, undefined, () => {
+    unlinkSync(path);
+    unlinkSync(lock);
+  });
+  adminRegistry.requireExisting();
+  assert.throws(() => adminRegistry.revoke("unknown"), /registry.*missing/i);
+  assert.deepEqual(readdirSync(dir), []);
+});
+
+test("a first sign-in and a first approval request can each initialize the runtime registry", () => {
+  const signInDir = stateDir();
+  const users = new ClientRegistry(signInDir);
+  const identity = {
+    issuer: "https://issuer.example",
+    subject: "s",
+    email: "p@example.test",
+  };
+  const signedIn = users.signIn(identity);
+  assert.equal(signedIn.outcome, "created");
+  assert.deepEqual(new ClientRegistry(signInDir).user(signedIn.userId)?.oidc, {
+    issuer: identity.issuer,
+    subject: identity.subject,
+  });
+
+  const enrollDir = stateDir();
+  const request = new ClientRegistry(enrollDir).startRequest({
+    publicKeyPem: "synthetic key",
+    mcpTokenHash: "a".repeat(64),
+    name: "box",
+    kind: "devbox",
+    from: "10.0.0.1",
+  });
+  assert.ok(request.ok);
+  assert.equal(
+    new ClientRegistry(enrollDir).enrollmentRequest(request.userCode)?.name,
+    "box",
+  );
 });
 
 test("unknown and expired codes write nothing, not even a lock file", () => {
@@ -157,38 +364,27 @@ test("admin mutations fail loudly on a stale lock and never report success", asy
   }));
   const lock = `${path}.lock`;
   writeFileSync(lock, "2147483647\n");
-  const cli = new URL("./adminMain.ts", import.meta.url).pathname;
   await Promise.all(
     [
       ["clients", "revoke", "c0"],
       ["user", "add", "other"],
       ["enroll-code", "--user", "u", "--label", "test"],
     ].map((args) =>
-      assert.rejects(
-        run(process.execPath, [
-          "--import",
-          "tsx",
-          cli,
-          "--state-dir",
-          dir,
-          ...args,
-        ]),
-        (err: unknown) => {
-          const failure = err as Error & {
-            code: number;
-            stdout: string;
-            stderr: string;
-          };
-          assert.equal(failure.code, 1);
-          assert.equal(failure.stdout, "");
-          assert.ok(failure.stderr.includes(lock));
-          assert.match(
-            failure.stderr,
-            /Check that the writer PID.*no longer running before removing the lock/,
-          );
-          return true;
-        },
-      ),
+      assert.rejects(admin(dir, ...args), (err: unknown) => {
+        const failure = err as Error & {
+          code: number;
+          stdout: string;
+          stderr: string;
+        };
+        assert.equal(failure.code, 1);
+        assert.equal(failure.stdout, "");
+        assert.ok(failure.stderr.includes(lock));
+        assert.match(
+          failure.stderr,
+          /Check that the writer PID.*no longer running before removing the lock/,
+        );
+        return true;
+      }),
     ),
   );
   assert.ok(registry.active("c0", "fp0"));
@@ -214,34 +410,24 @@ test("the admin CLI takes an earlier client id starting with '-' after '--'", as
     fingerprint: "fp0",
     createdAt: 1,
   }));
-  const cli = new URL("./adminMain.ts", import.meta.url).pathname;
-  const admin = (...args: string[]) =>
-    run(process.execPath, [
-      "--import",
-      "tsx",
-      cli,
-      "--state-dir",
-      dir,
-      ...args,
-    ]);
-  await assert.rejects(admin("clients", "revoke", id), (err: unknown) => {
+  await assert.rejects(admin(dir, "clients", "revoke", id), (err: unknown) => {
     assert.match((err as { stderr: string }).stderr, /after '--'/);
     return true;
   });
   assert.ok(registry.active(id, "fp0"));
 
-  const minted = await admin("clients", "mcp-token", "--", id);
+  const minted = await admin(dir, "clients", "mcp-token", "--", id);
   assert.match(minted.stdout, /^pgmcp_/);
   assert.equal(
     mcpTokenMatches(registry.active(id, "fp0")!, minted.stdout.trim()),
     true,
   );
   assert.equal(
-    (await admin("clients", "mcp-token-revoke", "--", id)).stdout,
+    (await admin(dir, "clients", "mcp-token-revoke", "--", id)).stdout,
     `client ${id} MCP token revoked\n`,
   );
   assert.equal(
-    (await admin("clients", "revoke", "--", id)).stdout,
+    (await admin(dir, "clients", "revoke", "--", id)).stdout,
     `client ${id} revoked\n`,
   );
   assert.equal(registry.active(id, "fp0"), undefined);
