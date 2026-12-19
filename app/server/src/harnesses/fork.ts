@@ -97,6 +97,14 @@ export function prepareFork(
   };
 }
 
+/** The session's worktree is ALREADY removed, so its fork starts unlinked. */
+function parentWorktreeRemoved(sessionId: string): boolean {
+  const worktreeId = worktreeIdForSession(sessionId);
+  return (
+    worktreeId !== undefined && getWorktree(worktreeId)?.status === "removed"
+  );
+}
+
 /**
  * The binding that wrote the chosen entry, and the anchors read within its
  * native session, for a session with more than one binding. A session that
@@ -220,7 +228,14 @@ const engines: Record<Harness, (request: ForkRequest) => PreparedFork> = {
           anchor,
           position,
           entryId,
-          binding ? { credentialProfileId: binding.credentialProfileId } : {},
+          {
+            ...(binding
+              ? { credentialProfileId: binding.credentialProfileId }
+              : {}),
+            // The child of a removed checkout starts unlinked (`prepareFork`);
+            // the engine is told so, and never reads app state for it.
+            ...(parentWorktreeRemoved(id) ? { unlinked: true } : {}),
+          },
         );
         // Seed the child's durable transcript. pi branches its OWN session
         // file and leaves our log untouched, so without this the fork opens on

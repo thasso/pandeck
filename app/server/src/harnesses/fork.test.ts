@@ -221,6 +221,70 @@ test("a fork whose worktree is removed, during or before it, starts unlinked", a
   assert.equal(worktreeStore.worktreeIdForSession("r2-late-child"), undefined);
 });
 
+// The engine never reads app state to place a fork (`harnessBoundary`): the
+// owner tells pi the child of a removed checkout starts unlinked, and says
+// nothing for a live one, whose edge cwd pi resolves as before.
+test("a pi fork is told to start unlinked only when the parent's worktree is removed", async () => {
+  for (const [wt, removed] of [
+    ["wt-pi-live", false],
+    ["wt-pi-gone", true],
+  ] as const) {
+    worktreeStore.insertWorktree({
+      id: wt,
+      projectId: "proj",
+      mainRepoRoot: join(tmp, "main"),
+      path: join(tmp, wt),
+      branch: wt,
+      baseBranch: "main",
+      baseCommit: "0".repeat(40),
+      status: "active",
+      mergeStateJson: null,
+      branchCleanupOid: null,
+      createdAt: 1,
+      updatedAt: 1,
+      removedAt: null,
+    });
+    const parentId = `${wt}-parent`;
+    sessionStore.upsert({
+      id: parentId,
+      harness: "pi",
+      agentType: "developer",
+    });
+    worktreeStore.linkSessionToWorktree(parentId, wt);
+    if (removed) worktreeStore.markWorktreeRemovedForTests(wt);
+    const piFork = vi
+      .spyOn(piStore, "forkSession")
+      .mockImplementationOnce(async () => {
+        sessionStore.claimScope({
+          id: `${wt}-child`,
+          harness: "pi",
+          agentType: "developer",
+        });
+        return { sessionId: `${wt}-child` } as never;
+      });
+    piFork.mockClear();
+    const prepared = prepareFork("pi", {
+      ...request,
+      id: parentId,
+      file: `/sessions/${parentId}.jsonl`,
+      position: "before",
+      anchors: { entryFound: true, own: "native-2" },
+    });
+    assert.ok("fork" in prepared);
+    await prepared.fork();
+    assert.deepEqual(
+      piFork.mock.calls[0]?.[5],
+      removed ? { unlinked: true } : {},
+      wt,
+    );
+    assert.equal(
+      worktreeStore.worktreeIdForSession(`${wt}-child`),
+      removed ? undefined : wt,
+      wt,
+    );
+  }
+});
+
 test("a pi engine claims inherited enterprise metadata before returning its fork", async () => {
   const parentId = "pi-enterprise-parent";
   const childId = "pi-enterprise-child";

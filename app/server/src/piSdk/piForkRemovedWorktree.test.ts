@@ -1,6 +1,7 @@
 /**
  * C1-T2: a pi fork of a session whose worktree was removed starts unlinked
- * (`harnesses/fork.ts`), so it must also RUN outside that checkout. The real
+ * (`harnesses/fork.ts`, which passes `unlinked`), so it must also RUN outside
+ * that checkout. The real
  * store fork and engine host resolve the cwd here; only provider construction
  * is stubbed. The engine starts in the app CWD and the child's native header
  * records it, so a reopen without an edge does not land in the dead folder.
@@ -148,6 +149,8 @@ test("C1-T2: a pi fork of a removed worktree's session runs in the app CWD", asy
         anchor,
         position,
         `app-${position}`,
+        // The owner's fact (`harnesses/fork.ts`): the parent's row is removed.
+        { unlinked: true },
       );
       assert.equal(resolved.at(-1), CWD, `${position}: the engine's cwd`);
       assert.equal(headers.at(-1), CWD, `${position}: the child's header cwd`);
