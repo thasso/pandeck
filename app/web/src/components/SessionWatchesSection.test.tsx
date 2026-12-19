@@ -795,3 +795,58 @@ it("sends a review Watch's exact fields from now only, refuses a link in place, 
     prompt: "Merge once approved.",
   });
 });
+
+it("sends a discussion Watch's parsed link fields from now only, refuses another link in place, and states the reply rules", () => {
+  render([]);
+  act(() => button("Add Watch").click());
+  const form = document.querySelector("form")!;
+  const bySuffix = <T extends Element>(suffix: string) =>
+    document.querySelector<T>(`[id$="-${suffix}"]`);
+  const select = (suffix: string, value: string) => {
+    const element = bySuffix<HTMLSelectElement>(suffix)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const named = (name: string) =>
+    form.elements.namedItem(name) as HTMLInputElement | null;
+  const submit = () =>
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+  select("source", "thread");
+  expect(named("repo")).toBeNull();
+  expect(bySuffix("rv-event")).toBeNull();
+  expect(form.textContent).toContain("Original comment link");
+  expect(form.textContent).toContain("not a reply");
+  expect(form.textContent).toContain("other accounts");
+  expect(form.textContent).toContain("for the earliest new reply");
+  named("name")!.value = "Parser replies";
+  named("prompt")!.value = "Answer the reviewer.";
+  const link = bySuffix<HTMLInputElement>("th-link")!;
+  typeInto(link, "https://github.com/acme/web/pull/7");
+  submit();
+  expect(changeWatch).not.toHaveBeenCalled();
+  expect(link.getAttribute("aria-invalid")).toBe("true");
+  expect(link.getAttribute("aria-describedby")).toMatch(
+    /th-link-help .*th-link-error$/,
+  );
+  typeInto(link, " https://github.com/acme/web/pull/7#discussion_r51 ");
+  submit();
+  expect(changeWatch).toHaveBeenCalledTimes(1);
+  expect(changeWatch).toHaveBeenLastCalledWith({
+    kind: "create",
+    sessionId: "session-1",
+    source: "githubReviewThreadReply",
+    name: "Parser replies",
+    repo: "acme/web",
+    number: 7,
+    rootCommentId: 51,
+    start: "now",
+    frequency: "once",
+    prompt: "Answer the reviewer.",
+  });
+});

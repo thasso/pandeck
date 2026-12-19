@@ -25,10 +25,13 @@
  * ID. Nothing is shared across batches or with the ordinary observation reads
  * (`githubCheckObservations.ts`).
  *
- * A pull request's reviews (`reviews`) are read only for a pull request this
- * batch proved on the same route and account in the same repository, page by
- * page, each page guarded at its send and checked against the proven login
- * on its answer. Nothing is shared or kept: each call reads the list again.
+ * A pull request's reviews (`reviews`) and inline review comments
+ * (`reviewComments`) are read only for a pull request this batch proved on
+ * the same route and account in the same repository, page by page, each page
+ * guarded at its send and checked against the proven login on its answer.
+ * Nothing is shared or kept: each call reads the list again. A gateway too
+ * old to forward the review comment route fails as `unsupported`, never as an
+ * empty list or through another route.
  */
 import {
   GITHUB_API_BASE,
@@ -43,6 +46,7 @@ import {
 import {
   githubCommitCiEvidence,
   githubPullRequestLifecycle,
+  githubPullRequestReviewComments,
   githubPullRequestReviews,
 } from "../gitHosting.ts";
 import { GithubCiRefusal, type GithubCiEvidence } from "../githubCiEvidence.ts";
@@ -51,11 +55,16 @@ import {
   type GithubReview,
 } from "../githubReviewEvidence.ts";
 import {
+  GithubReviewCommentRefusal,
+  type GithubReviewComment,
+} from "../githubReviewCommentEvidence.ts";
+import {
   GithubLifecycleRefusal,
   type GithubPullRequestLifecycle,
 } from "../githubPullRequestLifecycle.ts";
 import { githubConfigForRepo, isGithubEnabled } from "../githubSettings.ts";
 import { requestSignal } from "../hostingRequests.ts";
+import { isGithubGatewayNotAllowed } from "../remoteGithub.ts";
 
 /** How long one identity read may take, its gateway queue wait included. */
 const IDENTITY_READ_MS = 15_000;
@@ -128,6 +137,14 @@ const MESSAGES = {
     "This repository isn't the one the Watch was created for. Create a new Watch.",
   reviewLimit:
     "This pull request has more reviews than a Watch can check (at most 999).",
+  commentLimit:
+    "This pull request has more review comments than a Watch can check (at most 999).",
+  replyLimit:
+    "This discussion has more replies than a Watch can track (at most 999).",
+  threadEvidence:
+    "GitHub no longer shows this discussion the way the Watch saw it: its original comment or a reply moved. Create a new Watch.",
+  unsupported:
+    "The gateway doesn't support this check yet. Update the gateway, then try again.",
   throttled: "GitHub rate limited the check. It will retry later.",
   failed: "Couldn't read GitHub. Check the connection and try again.",
   aborted: "The GitHub check was cancelled.",
@@ -204,9 +221,20 @@ interface WatchGithub {
     pull: GithubPullRequestLifecycle,
     options?: WatchGithubReviewOptions,
   ): Promise<GithubReview[]>;
+  /**
+   * The complete inline review comment list of `pull`, under the same rules
+   * and options as {@link reviews} (`githubPullRequestReviewComments`): only
+   * a lifecycle this batch proved here, `byOther` by numeric account ID,
+   * read anew on every call, nothing shared or kept. An edge too old for the
+   * route fails as `unsupported`.
+   */
+  reviewComments(
+    pull: GithubPullRequestLifecycle,
+    options?: WatchGithubReviewOptions,
+  ): Promise<GithubReviewComment[]>;
 }
 
-/** How one review list is read. */
+/** How one review or review comment list is read. */
 interface WatchGithubReviewOptions {
   /**
    * Read each full page again once after the last, refusing a list whose
@@ -285,11 +313,14 @@ function currentConfig(owner: string, repo: string): GithubApiConfig | null {
   return isGithubEnabled() ? githubConfigForRepo(owner, repo) : null;
 }
 
+/** What a read was, for its failure's kind. */
+type WatchGithubRead = "identity" | "pull" | "checks" | "reviews" | "comments";
+
 function classify(
   err: unknown,
   config: GithubApiConfig,
   signal: AbortSignal | undefined,
-  what: "identity" | "pull" | "checks" | "reviews",
+  what: WatchGithubRead,
 ): WatchGithubError {
   if (err instanceof WatchGithubError) return err;
   if (signal?.aborted) return new WatchGithubError("aborted");
@@ -301,13 +332,20 @@ function classify(
     );
   if (err instanceof GithubReviewRefusal)
     return new WatchGithubError(err.kind === "size" ? "reviewLimit" : err.kind);
+  if (err instanceof GithubReviewCommentRefusal)
+    return new WatchGithubError(
+      err.kind === "size" ? "commentLimit" : err.kind,
+    );
   if (err instanceof GithubAccountUnproven)
     return new WatchGithubError("identity");
   if (err instanceof GithubPrincipalChanged)
     return new WatchGithubError("account");
+  // Only the review comment route is newer than some edges.
+  if (what === "comments" && isGithubGatewayNotAllowed(err))
+    return new WatchGithubError("unsupported");
   if (err instanceof SyntaxError)
     return new WatchGithubError(
-      what === "pull" || what === "reviews"
+      what === "pull" || what === "reviews" || what === "comments"
         ? "evidence"
         : what === "checks"
           ? "ciEvidence"
@@ -333,7 +371,10 @@ function classify(
         deadlines.length > 0 ? Math.max(...deadlines) : undefined,
       );
     }
-    if (err.status === 404 && (what === "pull" || what === "reviews"))
+    if (
+      err.status === 404 &&
+      (what === "pull" || what === "reviews" || what === "comments")
+    )
       return new WatchGithubError("notFound");
     // GitHub answers an unknown commit with 422 ("No commit found").
     if ((err.status === 404 || err.status === 422) && what === "checks")
@@ -362,7 +403,7 @@ export function watchGithubBatch(
   const dispatch = async <T>(
     config: GithubApiConfig,
     assertCurrent: () => void,
-    what: "identity" | "pull" | "checks" | "reviews",
+    what: WatchGithubRead,
     send: (guard: () => void) => Promise<T>,
     demand?: () => void,
   ): Promise<T> => {
@@ -518,6 +559,49 @@ export function watchGithubBatch(
         return false;
       };
       const repoKey = `${owner.toLowerCase()}/${repo.toLowerCase()}`;
+      /**
+       * One paged list of a pull request this route's checks proved for this
+       * repository, read by its proven number; refused before any send for
+       * anything else, an ended proof included.
+       */
+      const provenList = async <T>(
+        pull: GithubPullRequestLifecycle,
+        what: "reviews" | "comments",
+        read: (
+          ...args: Parameters<typeof githubPullRequestReviews>
+        ) => Promise<T[]>,
+        listOptions: WatchGithubReviewOptions = {},
+      ): Promise<T[]> => {
+        // Undefined for anything this route's checks did not return.
+        const proven = proof.pulls.get(pull);
+        if (proven?.repo !== repoKey) throw new WatchGithubError("invalid");
+        const { confirm = false, demand } = listOptions;
+        // Refuse before any send, as for a pull request read.
+        assertCurrent();
+        demand?.();
+        try {
+          const list = await dispatch(
+            pinned,
+            assertCurrent,
+            what,
+            (guard) =>
+              read(pinned, { owner, repo }, proven.number, {
+                accountId: binding.accountId,
+                confirm,
+                ...(signal !== undefined ? { signal } : {}),
+                answeredBy,
+                dispatchGuard: guard,
+              }),
+            demand,
+          );
+          assertCurrent();
+          return list;
+        } catch (err) {
+          if (err instanceof WatchGithubError && err.kind === "account")
+            proof.accountChanged = true;
+          throw err;
+        }
+      };
       assertCurrent();
       if (
         expected &&
@@ -593,42 +677,15 @@ export function watchGithubBatch(
             throw new WatchGithubError("repository");
           return { ...evidence };
         },
-        async reviews(pull, reviewOptions = {}) {
-          // Undefined for anything this route's checks did not return.
-          const proven = proof.pulls.get(pull);
-          if (proven?.repo !== repoKey) throw new WatchGithubError("invalid");
-          const { confirm = false, demand } = reviewOptions;
-          // Refuse before any send, as for a pull request read.
-          assertCurrent();
-          demand?.();
-          try {
-            const reviews = await dispatch(
-              pinned,
-              assertCurrent,
-              "reviews",
-              (guard) =>
-                githubPullRequestReviews(
-                  pinned,
-                  { owner, repo },
-                  proven.number,
-                  {
-                    accountId: binding.accountId,
-                    confirm,
-                    ...(signal !== undefined ? { signal } : {}),
-                    answeredBy,
-                    dispatchGuard: guard,
-                  },
-                ),
-              demand,
-            );
-            assertCurrent();
-            return reviews;
-          } catch (err) {
-            if (err instanceof WatchGithubError && err.kind === "account")
-              proof.accountChanged = true;
-            throw err;
-          }
-        },
+        reviews: (pull, listOptions) =>
+          provenList(pull, "reviews", githubPullRequestReviews, listOptions),
+        reviewComments: (pull, listOptions) =>
+          provenList(
+            pull,
+            "comments",
+            githubPullRequestReviewComments,
+            listOptions,
+          ),
       };
     },
   };

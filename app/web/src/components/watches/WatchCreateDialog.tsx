@@ -21,6 +21,8 @@ import {
   GITHUB_WATCH_EVENT_LABEL,
   githubCiWatchFields,
   githubReviewWatchFields,
+  GITHUB_THREAD_REPLY_RULES,
+  githubThreadReplyWatchFields,
   githubWatchFields,
   localDateTimeValue,
   MERGED_BUILD_EXPIRY_MS,
@@ -29,6 +31,7 @@ import {
   watchAuthorFields,
   type GithubCiWatchDraft,
   type GithubReviewWatchDraft,
+  type GithubThreadReplyWatchDraft,
   type GithubWatchDraft,
   type SlackWatchDraft,
   type WatchAuthorChoice,
@@ -69,7 +72,7 @@ export type WatchCreateFields = CreateCommand extends infer C
     : never
   : never;
 
-type SourceKind = "jira" | "slack" | "github" | "ci" | "review";
+type SourceKind = "jira" | "slack" | "github" | "ci" | "review" | "thread";
 type SlackField = "channel" | "thread" | "actor";
 type GithubField = "repo" | "number" | "start";
 type CiField = "repo" | "number" | "sha";
@@ -77,8 +80,8 @@ type ReviewField = "repo" | "number";
 
 /**
  * Each source's own uncontrolled text fields, saved while another source is
- * shown. The CI and review forms' fields are controlled state, kept the
- * same way.
+ * shown. The CI, review and review discussion forms' fields are controlled
+ * state, kept the same way.
  */
 const SOURCE_FIELDS = {
   jira: ["issue", "anchor"],
@@ -86,6 +89,7 @@ const SOURCE_FIELDS = {
   github: ["repo", "number"],
   ci: [],
   review: [],
+  thread: [],
 } as const;
 
 const CI_EVENTS = ["failed", "completed", "succeeded"] as const;
@@ -212,6 +216,10 @@ export function WatchCreateDialog({
     field: ReviewField;
     error: string;
   }>();
+  const [thread, setThread] = useState<GithubThreadReplyWatchDraft>({
+    link: "",
+  });
+  const [threadError, setThreadError] = useState<string>();
   const editReview = (change: Partial<GithubReviewWatchDraft>) => {
     setReview((draft) => ({ ...draft, ...change }));
     setReviewError(undefined);
@@ -239,6 +247,17 @@ export function WatchCreateDialog({
           : ("once" as const),
       ...(expires ? { expiresAtMs: new Date(expires).getTime() } : {}),
     };
+    if (source === "thread") {
+      const fieldsThread = githubThreadReplyWatchFields(thread);
+      if ("error" in fieldsThread) {
+        setThreadError(fieldsThread.error);
+        return;
+      }
+      setThreadError(undefined);
+      setSentFor("thread");
+      onCreate({ ...settings, ...fieldsThread });
+      return;
+    }
     if (source === "review") {
       const fieldsReview = githubReviewWatchFields(review);
       if ("error" in fieldsReview) {
@@ -418,7 +437,8 @@ export function WatchCreateDialog({
                       next === "slack" ||
                         next === "github" ||
                         next === "ci" ||
-                        next === "review"
+                        next === "review" ||
+                        next === "thread"
                         ? next
                         : "jira",
                     );
@@ -427,6 +447,7 @@ export function WatchCreateDialog({
                     setGithubError(undefined);
                     setCiError(undefined);
                     setReviewError(undefined);
+                    setThreadError(undefined);
                     setSentFor(undefined);
                   }}
                 >
@@ -445,6 +466,9 @@ export function WatchCreateDialog({
                   <NativeSelectOption value="review">
                     GitHub pull request reviews
                   </NativeSelectOption>
+                  <NativeSelectOption value="thread">
+                    GitHub review discussion replies
+                  </NativeSelectOption>
                 </NativeSelect>
               </Field>
             )}
@@ -459,7 +483,48 @@ export function WatchCreateDialog({
                 defaultValue={origin ? `Replies on ${origin.issueKey}` : ""}
               />
             </Field>
-            {source === "review" ? (
+            {source === "thread" ? (
+              <Fragment key="thread">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-th-link`}>
+                    Original comment link
+                  </FieldLabel>
+                  <Input
+                    id={`${id}-th-link`}
+                    value={thread.link}
+                    onChange={(event) => {
+                      setThread({ link: event.target.value });
+                      setThreadError(undefined);
+                    }}
+                    placeholder="https://github.com/octo-org/web/pull/7#discussion_r51"
+                    required
+                    maxLength={300}
+                    inputMode="url"
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-describedby={
+                      threadError
+                        ? `${id}-th-link-help ${id}-th-link-error`
+                        : `${id}-th-link-help`
+                    }
+                    {...(threadError ? { "aria-invalid": true as const } : {})}
+                  />
+                  <FieldDescription id={`${id}-th-link-help`}>
+                    The link of the discussion’s first inline comment on an open
+                    GitHub.com pull request, not a reply’s. Creating the Watch
+                    checks that it is.
+                  </FieldDescription>
+                  {threadError ? (
+                    <FieldError id={`${id}-th-link-error`}>
+                      {threadError}
+                    </FieldError>
+                  ) : null}
+                </Field>
+                <p className="text-xs text-muted-foreground">
+                  {GITHUB_THREAD_REPLY_RULES}
+                </p>
+              </Fragment>
+            ) : source === "review" ? (
               <Fragment key="review">
                 <Field>
                   <FieldLabel htmlFor={`${id}-rv-repo`}>Repository</FieldLabel>
@@ -926,6 +991,12 @@ export function WatchCreateDialog({
                 <FieldDescription>
                   On the first match prompts once, for the earliest new review.
                   On new matches prompts once per check with every new review it
+                  found, until the final check after a merge or close.
+                </FieldDescription>
+              ) : source === "thread" ? (
+                <FieldDescription>
+                  On the first match prompts once, for the earliest new reply.
+                  On new matches prompts once per check with every new reply it
                   found, until the final check after a merge or close.
                 </FieldDescription>
               ) : null}

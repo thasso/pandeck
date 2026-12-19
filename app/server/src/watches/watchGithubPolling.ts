@@ -1,8 +1,9 @@
 /**
- * GitHub pull request, CI and review Watches (`docs/watches.md`): the
- * lifecycle state rules, the commit of one proven observation (the head
- * change and conflict rules are `watchGithubChanges.ts`, the review rules
- * `watchGithubReviews.ts`), the shared dispatch budget and the poll arm. A check reads only through `watchGithub.ts`, which
+ * GitHub pull request, CI, review and review discussion Watches
+ * (`docs/watches.md`): the lifecycle state rules, the commit of one proven
+ * observation (the head change and conflict rules are
+ * `watchGithubChanges.ts`, the review rules `watchGithubReviews.ts`, the
+ * reply rules `watchGithubThreadReplies.ts`), the shared dispatch budget and the poll arm. A check reads only through `watchGithub.ts`, which
  * proves the Watch's own route and account first.
  */
 import { randomUUID } from "node:crypto";
@@ -18,12 +19,14 @@ import {
   githubLifecycleMerged,
   isGithubReviewWatch,
   isGithubSourceWatch,
+  isGithubThreadReplyWatch,
   isGithubWatch,
   watchExpired,
   watchStore,
   type GithubCiWatchCursor,
   type GithubCiWatchRecord,
   type GithubReviewWatchRecord,
+  type GithubThreadReplyWatchRecord,
   type GithubWatchCursor,
   type GithubWatchRecord,
 } from "../db/watchStore.ts";
@@ -44,10 +47,18 @@ import {
   savedReviewDefinition,
 } from "./watchGithubReviews.ts";
 import type { GithubReview } from "../githubReviewEvidence.ts";
+import type { GithubReviewComment } from "../githubReviewCommentEvidence.ts";
+import {
+  githubThreadReplyStep,
+  savedThreadReplyState,
+} from "./watchGithubThreadReplies.ts";
 
-/** Any kind of GitHub Watch: lifecycle, CI or review. */
+/** Any kind of GitHub Watch: lifecycle, CI, review or review discussion. */
 type GithubSourceRecord =
-  GithubWatchRecord | GithubCiWatchRecord | GithubReviewWatchRecord;
+  | GithubWatchRecord
+  | GithubCiWatchRecord
+  | GithubReviewWatchRecord
+  | GithubThreadReplyWatchRecord;
 type WatchGithubCheck = Awaited<
   ReturnType<ReturnType<typeof watchGithubBatch>["connect"]>
 >;
@@ -396,6 +407,117 @@ async function checkGithubReviewRows(
       saveGithubReviewCheck(row, pull.state, reviews, at);
 }
 
+/**
+ * Commit one complete inline review comment list to a review discussion
+ * Watch (`githubThreadReplyStep`), exactly like a review Watch's check
+ * ({@link saveGithubReviewCheck}): the grown set of direct reply IDs, a
+ * match pending in the same revision, and on a merged or closed pull
+ * request the final check, which ends the Watch without a match or leaves
+ * it owed and closing with one. A corrupt cursor, an inconsistent
+ * discussion or an overfull set fails only this Watch and keeps its cursor.
+ */
+function saveGithubThreadReplyCheck(
+  row: GithubThreadReplyWatchRecord,
+  state: PrState,
+  comments: readonly GithubReviewComment[],
+  now: number,
+): void {
+  const closing = state === "open" ? undefined : state;
+  const { source, frequency } = row.definition;
+  const step = githubThreadReplyStep(
+    source,
+    frequency,
+    row.progress.cursor,
+    comments,
+    closing,
+  );
+  if ("error" in step) {
+    failGithubCheck(row, new WatchGithubError(step.error), now, undefined);
+    return;
+  }
+  if (watchExpired(row, now) || targetState(row.sessionId) === "missing")
+    return;
+  const { checkError: _error, failures: _failures, ...progress } = row.progress;
+  const ends = closing !== undefined && !step.match;
+  const next: GithubThreadReplyWatchRecord = {
+    ...row,
+    state: ends ? "completed" : row.state,
+    nextCheckAtMs: now + GITHUB_WATCH_INTERVAL_MS,
+    progress: {
+      ...progress,
+      cursor: step.cursor,
+      lastCheckedAtMs: now,
+      ...(ends
+        ? {
+            endedBy:
+              closing === "merged"
+                ? ("pullRequestMerged" as const)
+                : ("pullRequestClosed" as const),
+          }
+        : {}),
+    },
+  };
+  if (step.match) {
+    next.progress.lastMatch = {
+      id: randomUUID(),
+      matchedAtMs: now,
+      ...step.match,
+    };
+    next.progress.delivery = { state: "pending", atMs: now };
+  }
+  if (
+    watchStore.save(row, next) &&
+    step.match &&
+    targetState(row.sessionId) === "open"
+  )
+    wakeSessionDelivery(row.sessionId);
+}
+
+/** No review discussion Watch of the group still needs the list. */
+class GithubThreadReplyDemandGone extends Error {}
+
+/**
+ * Read and commit one complete inline review comment list for a group's
+ * still-current review discussion Watches, whatever discussion each
+ * follows: one list per pull request group, judged by the group's first
+ * pull request read. A merged or closed pull request's list is the final
+ * check, each full page confirmed; an open one's is read once. A Watch whose
+ * saved cursor is corrupt failed before grouping, with no Watch left nothing
+ * is read, and once no Watch still needs the list no further page leaves
+ * and nothing fails. A read error is thrown to the caller, which fails only
+ * these Watches.
+ */
+async function checkGithubThreadReplyRows(
+  github: WatchGithubCheck,
+  rows: readonly GithubThreadReplyWatchRecord[],
+  pull: GithubPullRequestLifecycle,
+  now: () => number,
+): Promise<void> {
+  let at = now();
+  // Each saved cursor was checked before grouping; the step checks it again.
+  const live = rows.filter((row) => stillCurrent(row, at));
+  if (!live.length) return;
+  let comments: GithubReviewComment[];
+  try {
+    comments = await github.reviewComments(pull, {
+      confirm: pull.state !== "open",
+      demand: () => {
+        if (!live.some((row) => stillCurrent(row, now())))
+          throw new GithubThreadReplyDemandGone();
+      },
+    });
+  } catch (error) {
+    if (error instanceof GithubThreadReplyDemandGone) return;
+    throw error;
+  }
+  // Synchronous from here to every save.
+  github.assertCurrent();
+  at = now();
+  for (const row of live)
+    if (stillCurrent(row, at))
+      saveGithubThreadReplyCheck(row, pull.state, comments, at);
+}
+
 /** No new GitHub Watch read may leave before `until`; nothing was sent. */
 export class GithubWatchHold extends Error {
   constructor(readonly until: number) {
@@ -677,8 +799,9 @@ async function checkGithubCiRows(
  * The GitHub arm of one poll tick: up to six groups of due Watches, two at a
  * time ({@link githubGroupKey}), across sessions and events: one identity
  * proof per route, one pull request read per pull request group, one CI
- * pair per commit and one review list per pull request group with a due
- * review Watch.
+ * pair per commit, one review list per pull request group with a due
+ * review Watch and one review comment list per pull request group with a
+ * due review discussion Watch, shared by every discussion followed there.
  */
 export async function checkGithubWatches(
   due: readonly GithubSourceRecord[],
@@ -694,9 +817,14 @@ export async function checkGithubWatches(
       (isGithubWatch(row) && settledByMerge(row))
     )
       continue;
-    // A review Watch restored without its exact source and pins fails alone,
-    // before its key is read and with nothing sent for it.
-    if (isGithubReviewWatch(row) && !savedReviewDefinition(row.definition)) {
+    // A review Watch restored without its exact source and pins, or a
+    // review discussion Watch without them, its settings or a cursor a
+    // check could have written, fails alone, before its key is read, so it
+    // takes no group slot, and with nothing sent for it.
+    if (
+      (isGithubReviewWatch(row) && !savedReviewDefinition(row.definition)) ||
+      (isGithubThreadReplyWatch(row) && "error" in savedThreadReplyState(row))
+    ) {
       failGithubCheck(row, new WatchGithubError("progress"), tickAt, undefined);
       continue;
     }
@@ -726,6 +854,7 @@ export async function checkGithubWatches(
         const lifecycle = rows.filter(isGithubWatch);
         const ci = rows.filter(isGithubCiWatch);
         const reviews = rows.filter(isGithubReviewWatch);
+        const threads = rows.filter(isGithubThreadReplyWatch);
         const fail = (
           failed: readonly GithubSourceRecord[],
           error: unknown,
@@ -757,12 +886,17 @@ export async function checkGithubWatches(
           const at = now();
           for (const row of lifecycle)
             if (stillCurrent(row, at)) saveGithubCheck(row, pull, at);
-          // The CI and review reads after it fail only their own Watches.
+          // The CI, review and comment reads after it fail only their own
+          // Watches.
           const reads: Array<
             [readonly GithubSourceRecord[], () => Promise<void>]
           > = [
             [ci, () => checkGithubCiRows(github, ci, pull, now)],
             [reviews, () => checkGithubReviewRows(github, reviews, pull, now)],
+            [
+              threads,
+              () => checkGithubThreadReplyRows(github, threads, pull, now),
+            ],
           ];
           for (const [served, read] of reads) {
             try {

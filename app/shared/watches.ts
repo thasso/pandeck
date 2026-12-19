@@ -21,7 +21,8 @@ export type WatchSource =
   | SlackThreadWatchSource
   | GithubPullRequestWatchSource
   | GithubCiWatchSource
-  | GithubReviewWatchSource;
+  | GithubReviewWatchSource
+  | GithubReviewThreadReplyWatchSource;
 
 /** A GitHub pull request's lifecycle change a Watch can wait for. */
 export type GithubPullRequestLifecycleEvent = "merged" | "closed" | "reopened";
@@ -305,6 +306,105 @@ export function githubReviewHref(
   return `${pull}#pullrequestreview-${reviewId}`;
 }
 
+/**
+ * The largest pull request number a review discussion Watch takes: the
+ * gateway's review comment route accepts at most 12 digits.
+ */
+export const GITHUB_THREAD_PULL_NUMBER_MAX = 999_999_999_999;
+
+/** A pull request number a review discussion Watch can read through any route. */
+export function isGithubThreadPullNumber(value: unknown): value is number {
+  return isGithubWatchNumber(value) && value <= GITHUB_THREAD_PULL_NUMBER_MAX;
+}
+
+/**
+ * Replies to one inline review discussion on one open GitHub.com pull
+ * request: the discussion's original (top-level) comment, by its numeric
+ * ID. Only direct replies by another account than the connected one, first
+ * seen after the Watch starts, count, so the only start is `now`.
+ */
+export interface GithubReviewThreadReplyWatchSource {
+  kind: "githubReviewThreadReply";
+  /** `owner/repo` as entered: GitHub compares it ignoring case. */
+  repo: string;
+  number: number;
+  /** The original inline comment's ID, never a reply's. */
+  rootCommentId: number;
+  start: { kind: "now" };
+}
+
+/**
+ * One reply a review discussion Watch matched, as a check first saw it: its
+ * numeric ID and creation time under the original comment. No author, text
+ * or link; the link is built locally ({@link githubReviewCommentHref}).
+ */
+export interface GithubReviewThreadReplyEventRef {
+  kind: "githubReviewThreadReply";
+  repo: string;
+  number: number;
+  rootCommentId: number;
+  replyId: number;
+  createdAtMs: number;
+}
+
+/** An inline review comment's anchor on the pull request page, only for valid IDs. */
+export function githubReviewCommentHref(
+  repo: unknown,
+  number: unknown,
+  commentId: unknown,
+): string | undefined {
+  const pull = githubPullRequestHref(repo, number);
+  if (!pull || !isGithubWatchNumber(commentId)) return;
+  return `${pull}#discussion_r${commentId}`;
+}
+
+/** A canonical positive decimal: no sign, no leading zero, safe. */
+function canonicalId(text: string): number | undefined {
+  if (!/^[1-9][0-9]{0,15}$/.test(text)) return;
+  const value = Number(text);
+  return Number.isSafeInteger(value) ? value : undefined;
+}
+
+/**
+ * The discussion an original inline comment link names, or undefined. Only
+ * the exact literal shape GitHub shows,
+ * `https://github.com/owner/repo/pull/7#discussion_r51`, with outside
+ * whitespace trimmed: no other host, scheme, port, userinfo, query, escape,
+ * dot segment, path or fragment. Parsed as text, never fetched.
+ */
+export function parseGithubReviewCommentLink(
+  value: unknown,
+):
+  | Pick<
+      GithubReviewThreadReplyWatchSource,
+      "repo" | "number" | "rootCommentId"
+    >
+  | undefined {
+  if (typeof value !== "string") return;
+  const match =
+    /^https:\/\/github\.com\/([^/#?%\s]+)\/([^/#?%\s]+)\/pull\/([0-9]+)#discussion_r([0-9]+)$/.exec(
+      value.trim(),
+    );
+  if (!match) return;
+  const [, owner, name, digits, rootDigits] = match as unknown as [
+    string,
+    string,
+    string,
+    string,
+    string,
+  ];
+  const repo = `${owner}/${name}`;
+  const number = canonicalId(digits);
+  const rootCommentId = canonicalId(rootDigits);
+  if (
+    !githubWatchRepo(repo) ||
+    !isGithubThreadPullNumber(number) ||
+    rootCommentId === undefined
+  )
+    return;
+  return { repo, number, rootCommentId };
+}
+
 /** Slack conversation, user and timestamp IDs exactly as Watches accept them. */
 export const SLACK_CHANNEL_ID = /^[CGD][A-Z0-9]{2,30}$/;
 export const SLACK_USER_ID = /^[UW][A-Z0-9]{2,30}$/;
@@ -423,6 +523,7 @@ export type WatchEventRefs =
       pullRequest?: never;
       ci?: never;
       reviews?: never;
+      threadReplies?: never;
     }
   | {
       replies: SlackReplyRef[];
@@ -430,6 +531,7 @@ export type WatchEventRefs =
       pullRequest?: never;
       ci?: never;
       reviews?: never;
+      threadReplies?: never;
     }
   | {
       pullRequest: GithubPullRequestEventRef;
@@ -437,6 +539,7 @@ export type WatchEventRefs =
       replies?: never;
       ci?: never;
       reviews?: never;
+      threadReplies?: never;
     }
   | {
       ci: GithubCiEventRef;
@@ -444,6 +547,7 @@ export type WatchEventRefs =
       replies?: never;
       pullRequest?: never;
       reviews?: never;
+      threadReplies?: never;
     }
   | {
       /**
@@ -455,6 +559,19 @@ export type WatchEventRefs =
       replies?: never;
       pullRequest?: never;
       ci?: never;
+      threadReplies?: never;
+    }
+  | {
+      /**
+       * Oldest first by creation time, then ID: the one match of a Once
+       * Watch, or a Continuous batch's newest three; `count` is all of them.
+       */
+      threadReplies: GithubReviewThreadReplyEventRef[];
+      comments?: never;
+      replies?: never;
+      pullRequest?: never;
+      ci?: never;
+      reviews?: never;
     };
 
 export type WatchMatchBatch = WatchEventRefs & {
@@ -491,7 +608,11 @@ export interface WatchSummary {
     | Pick<SlackThreadWatchSource, "kind" | "channelId" | "threadTs">
     | Pick<GithubPullRequestWatchSource, "kind" | "repo" | "number">
     | ({ kind: "githubCi"; repo: string } & GithubCiWatchTarget)
-    | Pick<GithubReviewWatchSource, "kind" | "repo" | "number">;
+    | Pick<GithubReviewWatchSource, "kind" | "repo" | "number">
+    | Pick<
+        GithubReviewThreadReplyWatchSource,
+        "kind" | "repo" | "number" | "rootCommentId"
+      >;
   frequency: "once" | "continuous";
   state: "active" | "paused" | "completed" | "expired";
   expiresAtMs?: number;
@@ -504,8 +625,8 @@ export interface WatchSummary {
    * completed without prompting, since nothing can change after a merge.
    * A CI Watch following a pull request, and a head change or conflict
    * Watch, also ends without its event at the check that saw it merged or
-   * closed. A review Watch ends this way when its final review check after
-   * the merge or close found no match.
+   * closed. A review or review discussion Watch ends this way when its
+   * final check after the merge or close found no match.
    */
   endedBy?: "pullRequestMerged" | "pullRequestClosed";
 }
@@ -630,12 +751,30 @@ export interface GithubReviewWatchCreate extends WatchCreateSettings {
   start: GithubReviewWatchSource["start"]["kind"];
 }
 
+/**
+ * Replies to one GitHub.com inline review discussion, named by its original
+ * comment, on the GitHub integration's own route for the repository. The
+ * pull request must be open and the comment must be a top-level one on it;
+ * replies already there never match. The server proves the account, the
+ * pull request and the comment.
+ */
+export interface GithubReviewThreadReplyWatchCreate extends WatchCreateSettings {
+  source: "githubReviewThreadReply";
+  /** Exactly `owner/repo`: no link, host or path. */
+  repo: string;
+  /** At most 12 digits ({@link GITHUB_THREAD_PULL_NUMBER_MAX}). */
+  number: number;
+  rootCommentId: number;
+  start: GithubReviewThreadReplyWatchSource["start"]["kind"];
+}
+
 export type WatchCreate =
   | JiraWatchCreate
   | SlackWatchCreate
   | GithubPullRequestWatchCreate
   | GithubCiWatchCreate
-  | GithubReviewWatchCreate;
+  | GithubReviewWatchCreate
+  | GithubReviewThreadReplyWatchCreate;
 
 /**
  * **Watch the resulting build** after a confirmed managed GitHub merge

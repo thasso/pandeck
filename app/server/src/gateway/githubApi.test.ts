@@ -533,6 +533,24 @@ query Named { r: repository(owner: "o", name: "n") { description(text: "mutation
     "graphql.unresolveThread",
     gql(UNRESOLVE_REVIEW_THREAD, { threadId: THREAD }),
   ],
+  // Reply Watches: one pull request's inline review comments, as
+  // `githubPullRequestReviewComments` sends them.
+  [
+    "pulls.reviewComments",
+    {
+      method: "GET",
+      path: `${repo}/pulls/12/comments`,
+      query: { per_page: "100", page: "1" },
+    },
+  ],
+  [
+    "pulls.reviewComments",
+    {
+      method: "GET",
+      path: `${repo}/pulls/12/comments`,
+      query: { page: "10", per_page: "1" },
+    },
+  ],
 ];
 
 test("every allowlist entry accepts what gitHosting sends, and every id is covered", () => {
@@ -542,9 +560,12 @@ test("every allowlist entry accepts what gitHosting sends, and every id is cover
     [...new Set(ACCEPTED.map(([id]) => id))].sort(),
     [...GITHUB_API_IDS].sort(),
   );
-  // PR5's 22 and Task-1450's 17.
-  assert.equal(GITHUB_API_IDS.length, 39);
-  assert.equal(new Set(GITHUB_API_IDS).size, 39);
+  // PR5's 22, Task-1450's 17 and the reply Watch's one, in that order.
+  assert.equal(GITHUB_API_IDS.length, 40);
+  assert.equal(new Set(GITHUB_API_IDS).size, 40);
+  assert.equal(GITHUB_API_IDS[22], "user.get");
+  assert.equal(GITHUB_API_IDS[38], "graphql.unresolveThread");
+  assert.deepEqual(GITHUB_API_IDS.slice(39), ["pulls.reviewComments"]);
 });
 
 test("a label is one segment: an encoded `/` is data there and re-encoded as sent, and nowhere else", () => {
@@ -749,6 +770,64 @@ const NEAR_MISSES: [string, Request][] = [
       method: "GET",
       path: `${repo}/pulls/12`,
       query: { per_page: "1" },
+    },
+  ],
+  // Review comments: exactly GET with exactly `per_page` and `page`.
+  ...(
+    [
+      ["POST", `${repo}/pulls/12/comments`, { per_page: "100", page: "1" }],
+      ["PATCH", `${repo}/pulls/12/comments`, { per_page: "100", page: "1" }],
+      ["DELETE", `${repo}/pulls/12/comments`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/pulls/12/comments`, {}],
+      ["GET", `${repo}/pulls/12/comments`, { per_page: "100" }],
+      ["GET", `${repo}/pulls/12/comments`, { page: "1" }],
+      ["GET", `${repo}/pulls/12/comments`, { per_page: "101", page: "1" }],
+      ["GET", `${repo}/pulls/12/comments`, { per_page: "0", page: "1" }],
+      ["GET", `${repo}/pulls/12/comments`, { per_page: "100", page: "11" }],
+      ["GET", `${repo}/pulls/12/comments`, { per_page: "100", page: "0" }],
+      ["GET", `${repo}/pulls/12/comments`, { per_page: "100", page: "01" }],
+      [
+        "GET",
+        `${repo}/pulls/12/comments`,
+        { per_page: "100", page: "1", sort: "created" },
+      ],
+      [
+        "GET",
+        `${repo}/pulls/12/comments`,
+        { per_page: "100", page: "1", since: "2026-01-01T00:00:00Z" },
+      ],
+      [
+        "GET",
+        `${repo}/pulls/12/comments`,
+        { per_page: "100", page: "1", direction: "asc" },
+      ],
+      ["GET", `${repo}/pulls/12/comments/`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/pulls/12/comments/5`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/pulls/12/comment`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/pulls/12%2Fcomments`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/pulls/12/comments%2F`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/pulls/comments`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/pulls/1e3/comments`, { per_page: "100", page: "1" }],
+      [
+        "GET",
+        `${repo}/pulls/1234567890123/comments`,
+        { per_page: "100", page: "1" },
+      ],
+      ["GET", `${repo}/pulls/comments/5`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/issues/12/comments`, { per_page: "100", page: "1" }],
+      ["GET", `${repo}/issues/comments`, { per_page: "100", page: "1" }],
+    ] as const
+  ).map(([method, path, query]): [string, Request] => [
+    `review comments ${method} ${path}?${new URLSearchParams(query).toString()}`,
+    { method, path, query },
+  ]),
+  [
+    "review comments with a body",
+    {
+      method: "GET",
+      path: `${repo}/pulls/12/comments`,
+      query: { per_page: "100", page: "1" },
+      body: {},
     },
   ],
   // Merge.
@@ -2384,6 +2463,88 @@ test("Task-1450: a new write id on the PAT route follows the identity table; a r
     }
     assert.deepEqual(reads, ["github-pat", "github"], row.name);
     for (const line of logs) assert.ok(!line.includes(pat), row.name);
+  }
+});
+
+test("reply Watch: the review comment read reaches GitHub as sent on the user and the PAT route, its validator and Link passed on, logged only by id", async () => {
+  const pat = ["gh", "p_"].join("") + "FAKEPATREVIEWCOMMENTS".padEnd(40, "0");
+  const patRecord: IntegrationRecord = {
+    ok: true,
+    credential: encodeGithubPatRecord({
+      login: LOGIN,
+      githubUserId: 101,
+      tokenKind: githubPatKind(pat)!,
+      token: pat,
+      addedAt: 1_900_000_000_000,
+    }),
+  };
+  const connection: IntegrationRecord = {
+    ok: true,
+    credential: JSON.stringify({
+      kind: "github-oauth",
+      login: LOGIN,
+      githubUserId: 101,
+      accessToken: TOKEN,
+    }),
+  };
+  // Twelve digits, the most a number segment takes: a short number such as 12
+  // also matches the logged elapsed time (12ms, 112ms), this one only after
+  // some 29 years, so its absence from the log proves the number unlogged.
+  const pull = "918273645501";
+  const request: Request = {
+    method: "GET",
+    path: `${repo}/pulls/${pull}/comments`,
+    query: { per_page: "100", page: "2" },
+    ifNoneMatch: '"prior"',
+  };
+  for (const credential of [undefined, "pat"] as const) {
+    fake.reset();
+    fake.script.other = answer;
+    fake.script.repo = answer;
+    const logs: string[] = [];
+    const api = createGithubApi({
+      toolOff: () => false,
+      vault: {
+        integrationGet: async (_userId: string, integration: string) =>
+          integration === "github-pat" ? patRecord : connection,
+      },
+      githubPersonalTokens: true,
+      log: (line) => logs.push(line),
+      endpoint: fake.endpoint,
+    });
+    const result = await api.call(
+      payloadOf({ ...request, ...(credential ? { credential } : {}) }),
+      CLIENT,
+      new AbortController().signal,
+    );
+    const json = result.json as { status: number; headers: object };
+    assert.equal(json.status, 200);
+    assert.deepEqual(json.headers, {
+      etag: '"fake-etag"',
+      link: '<https://api.github.com/x?page=2>; rel="next"',
+      "x-ratelimit-remaining": "4999",
+      "x-ratelimit-reset": "1700000000",
+      "x-ratelimit-resource": "core",
+    });
+    assert.equal(fake.seen.length, 1);
+    const seen = fake.seen[0]!;
+    assert.equal(seen.method, "GET");
+    assert.equal(
+      seen.path,
+      `${repo}/pulls/${pull}/comments?per_page=100&page=2`,
+    );
+    assert.equal(seen.headers["if-none-match"], '"prior"');
+    assert.equal(seen.body, "");
+    assert.equal(seen.bearer, credential ? pat : TOKEN);
+    assert.deepEqual(logs.length, 1);
+    assert.match(
+      logs[0]!,
+      new RegExp(
+        `^github\\.api: pulls\\.reviewComments 200 \\d+ms via ${credential ? "pat" : "user"}$`,
+      ),
+    );
+    for (const value of [OWNER, REPO, pull, TOKEN, pat, LOGIN])
+      assert.ok(!logs[0]!.includes(value), value);
   }
 });
 

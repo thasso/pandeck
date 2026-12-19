@@ -147,6 +147,8 @@ export const GITHUB_API_IDS = [
   "graphql.reviewThread",
   "graphql.resolveThread",
   "graphql.unresolveThread",
+  // One original inline discussion's replies, for reply Watches.
+  "pulls.reviewComments",
 ] as const;
 type GithubApiId = (typeof GITHUB_API_IDS)[number];
 
@@ -710,6 +712,13 @@ const REST: readonly Entry[] = [
     query: {},
     body: emptyBody,
   })),
+  {
+    id: "pulls.reviewComments",
+    method: "GET",
+    path: pattern("repos/{o}/{r}/pulls/{n}/comments"),
+    query: PAGED_10,
+    required: ["per_page", "page"],
+  },
 ];
 
 const GRAPHQL_PATH = pattern("graphql");
