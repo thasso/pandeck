@@ -312,8 +312,15 @@ key, or a caller with no conditions, gets no setup section and no eager finish
 tool.
 
 That session carries `config/prompts/onboarding-setup.md`: the app already
-greeted the user and asked about the name, so their first message answers it;
-then, one at a time and each skippable:
+greeted the user and asked about the name, so their first message answers it. A
+rename during `setup` does not rotate the assistant: it would wipe the live
+setup chat (`assistantChangeRotates` in `settingsService.ts`, which both the
+rotation effect and `settings_update`'s restart note use). Any other profile
+change rotates as always. A Claude session keeps the name it started with in its
+profile line, so the setup section tells the assistant to use a newly chosen
+name from then on.
+
+After the name come, one at a time and each skippable:
 
 1. **How Pandeck works**, in a few lines: anything can be asked in words; code
    work runs in a coding session (from New Session, or one the assistant starts)
@@ -325,7 +332,9 @@ then, one at a time and each skippable:
    assistant runs on, and that more can be added later. Only if the user wants
    one now does it create it (`accounts_update`, a name distinct within its
    provider) and hand its sign-in to `accounts_sign_in`; never a secret in chat.
-   On a gateway client the account is created on the gateway.
+   On a gateway client `accounts_update` cannot add one: its `create` refuses,
+   naming where the user adds it instead, Settings (whose account page starts
+   the first sign-in on the gateway) or the gateway's page.
 
 Then the developer steps, integrations and memory below, a suggestion of one or
 two first requests that fit what was set up, and the offer to finish, which
@@ -351,9 +360,10 @@ none).
    following global includes but not repository-local identity. This also reads
    the NixOS gateway client's read-only global overlay; native settings remain
    operator-managed as described in `deployment.md` "Gateway client units". Its
-   description has the assistant call it before saying anything about Git, say
-   only what it returns (what is missing, or nothing when all is set) and never
-   change the host's Git config. It is read-only, and a check that could not run
+   description has the assistant call it before saying anything about Git,
+   report what it returns and never change the host's Git config; only the setup
+   prompt adds that a healthy check stays silent, since the tool serves every
+   Personal Assistant session. It is read-only, and a check that could not run
    is an error, never "not installed".
 2. **GitHub**, if the user wants it. The assistant calls `github_pat_setup_link`
    without a username first. On a gateway client whose page offers no GitHub
@@ -379,13 +389,6 @@ none).
    `github` test, whose "Authenticated as …" names the login. The assistant
    saves the username as `github.defaultOwner` only when that login matches it
    or the user confirms which is right. Declining leaves GitHub off.
-
-A rename during `setup` does not rotate the assistant: it would wipe the live
-setup chat (`assistantChangeRotates` in `settingsService.ts`, which both the
-rotation effect and `settings_update`'s restart note use). Any other profile
-change rotates as always. A Claude session keeps the name it started with in its
-profile line, so the setup section tells the assistant to use a newly chosen
-name from then on.
 
 ### Integrations and memory (3c)
 
