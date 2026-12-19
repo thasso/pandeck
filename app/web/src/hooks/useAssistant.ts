@@ -197,6 +197,7 @@ import type {
   StreamingEntry,
 } from "@assistant/shared/session";
 import { bodyContentHash, liveBodyKeyId } from "@assistant/shared/session";
+import { cardPayloadLoadError } from "../lib/cardPayload.ts";
 import {
   createDisplayProjectionCache,
   entriesToDisplayMessages,
@@ -2834,6 +2835,17 @@ function applyLiveBody(
     }
     if (s.kind !== "tool") return s;
     if (s.streamId !== key.streamId && s.toolCallId !== key.streamId) return s;
+    if (key.kind === "toolCardPayload") {
+      if (
+        s.cardPayloadLive === undefined ||
+        liveBodyKeyId(s.cardPayloadLive) !== liveBodyKeyId(key) ||
+        frame.mode !== "replace" ||
+        typeof frame.content !== "string"
+      )
+        return s;
+      const { cardPayloadLive: _ref, ...rest } = s;
+      return { ...rest, cardPayload: frame.content };
+    }
     const output = applyBodyFrame(s.output ?? "", frame);
     return output === null
       ? s
@@ -2989,9 +3001,11 @@ function carryLiveBodies(
     const stream = streams.find(
       (s) => s.kind === "tool" && s.toolCallId === entry.toolCallId,
     );
-    if (stream?.kind !== "tool" || stream.output === undefined) return entry;
+    if (stream?.kind !== "tool") return entry;
+    const result = carryCardPayload(entry, stream.cardPayload);
+    if (stream.output === undefined) return result;
     let changed = false;
-    const content = entry.content.map((block) => {
+    const content = result.content.map((block) => {
       if (
         block.type === "text" &&
         block.lazy &&
@@ -3005,9 +3019,60 @@ function carryLiveBodies(
       }
       return block;
     });
-    return changed ? { ...entry, content } : entry;
+    return changed ? { ...result, content } : result;
   }
   return entry;
+}
+
+type ToolResultEntry = Extract<ClientTimelineEntry, { role: "toolResult" }>;
+
+function carryCardPayload(
+  entry: ToolResultEntry,
+  cardPayload: string | undefined,
+): ToolResultEntry {
+  const ref = entry.cardPayloadLazy;
+  if (
+    ref?.contentHash === undefined ||
+    cardPayload === undefined ||
+    bodyContentHash(cardPayload) !== ref.contentHash
+  )
+    return entry;
+  const { cardPayloadLazy: _ref, ...rest } = entry;
+  return { ...rest, cardPayload };
+}
+
+/** A resync can cross the handoff even if the viewer missed timelineDelta. */
+function reconcileCardPayloadSnapshot(
+  timeline: ClientTimelineEntry[],
+  state: UIState,
+): ClientTimelineEntry[] {
+  let previous: Map<string, ClientTimelineEntry> | undefined;
+  return timeline.map((entry) => {
+    if (
+      entry.type !== "message" ||
+      entry.role !== "toolResult" ||
+      !entry.cardPayloadLazy
+    )
+      return entry;
+    previous ??= new Map(state.timeline.map((row) => [row.id, row]));
+    const durable = previous.get(entry.id);
+    const live = state.liveStreams.find(
+      (s) => s.kind === "tool" && s.toolCallId === entry.toolCallId,
+    );
+    const result = carryCardPayload(
+      entry,
+      durable?.type === "message" && durable.role === "toolResult"
+        ? durable.cardPayload
+        : live?.kind === "tool"
+          ? live.cardPayload
+          : undefined,
+    );
+    const ref = result.cardPayloadLazy;
+    if (!ref || !(cardPayloadLoadError in ref)) return result;
+    // A cached range may reuse the ref object. The snapshot reissues failed reads.
+    const { [cardPayloadLoadError]: _error, ...retrying } = ref;
+    return { ...result, cardPayloadLazy: retrying };
+  });
 }
 
 /** Apply one runtime-native event to the keyed chat state. */
@@ -3110,9 +3175,9 @@ function applyRuntimeEvent(state: UIState, event: ClientRuntimeEvent): UIState {
       });
     }
     case "toolEnded":
-      // Stop the spinner before the durable result lands. A rich-card frame is
-      // authoritative inline data, so discard any subscribed body and its live
-      // ref rather than retaining stale text or hydrating the same body twice.
+      // Stop the spinner before the durable result lands. The bodies the card
+      // actually reads replace their live previews. A separate card payload
+      // leaves the model output as its own body, potentially still a live ref.
       return withChat(state, {
         liveStreams: state.liveStreams.map((s) => {
           if (
@@ -3141,31 +3206,45 @@ function applyRuntimeEvent(state: UIState, event: ClientRuntimeEvent): UIState {
             (s.streamId !== event.streamId && s.toolCallId !== event.streamId)
           )
             return s;
-          if (event.card) {
-            const {
-              outputLive: _outputLive,
-              inputLive: _inputLive,
-              ...inline
-            } = s;
-            let withInput = inline;
-            if (Object.hasOwn(event, "input")) {
-              const { inputSummary: _inputSummary, ...withoutSummary } = inline;
-              withInput = { ...withoutSummary, input: event.input };
-            }
-            return {
-              ...withInput,
-              output: typeof event.output === "string" ? event.output : "",
-              isError: event.isError,
-              done: true,
-            };
-          }
-          return {
-            ...s,
-            ...(typeof event.output === "string"
-              ? { output: event.output }
-              : { outputLive: event.output }),
+          const {
+            cardPayload: _payload,
+            cardPayloadLive: _payloadRef,
+            ...stream
+          } = s;
+          const payload = event.cardPayload;
+          const completion = {
             isError: event.isError,
             done: true,
+            ...(typeof payload === "string"
+              ? { cardPayload: payload }
+              : payload !== undefined
+                ? { cardPayloadLive: payload }
+                : {}),
+          };
+          const output =
+            typeof event.output === "string"
+              ? { output: event.output }
+              : { outputLive: event.output };
+          if (!event.card) return { ...stream, ...output, ...completion };
+
+          const {
+            outputLive: _outputLive,
+            inputLive: _inputLive,
+            ...inline
+          } = stream;
+          let withInput = inline;
+          if (Object.hasOwn(event, "input")) {
+            const { inputSummary: _inputSummary, ...withoutSummary } = inline;
+            withInput = { ...withoutSummary, input: event.input };
+          }
+          return {
+            ...withInput,
+            // Old output-less cards have no usable output ref. With a separate
+            // payload the transport can still serve the model output on demand.
+            ...(payload !== undefined || typeof event.output === "string"
+              ? output
+              : { output: "" }),
+            ...completion,
           };
         }),
       });
@@ -6968,7 +7047,9 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
           ),
         },
         {
-          timeline: snap.timeline,
+          timeline: reattached
+            ? reconcileCardPayloadSnapshot(snap.timeline, state)
+            : snap.timeline,
           liveStreams: snap.streaming,
           optimistic: optimisticForSnapshot(
             state.optimistic,
@@ -7678,6 +7759,29 @@ function reduceAssistantStateInner(state: UIState, action: Action): UIState {
           msg.content,
         ),
       });
+    case "timelineBlockFailed": {
+      if (
+        msg.kind !== "toolCardPayload" ||
+        msg.sessionId !== state.session?.sessionId
+      )
+        return state;
+      const timeline = state.timeline.map((entry) => {
+        if (
+          entry.id !== msg.entryId ||
+          entry.type !== "message" ||
+          entry.role !== "toolResult" ||
+          !entry.cardPayloadLazy ||
+          entry.cardPayloadLazy.blockIndex !== msg.blockIndex
+        )
+          return entry;
+        const failed = {
+          ...entry.cardPayloadLazy,
+          [cardPayloadLoadError]: msg.message,
+        };
+        return { ...entry, cardPayloadLazy: failed };
+      });
+      return withChat(state, { timeline });
+    }
     case "notice":
       // Said at its arrival; what remains is the viewed chat's outcome.
       return { ...state, error: msg.severity === "error" ? msg.message : null };
@@ -7949,6 +8053,18 @@ function applyTimelineBlockLoaded(
       !Array.isArray(entry.content)
     )
       return entry;
+    if (kind === "toolCardPayload") {
+      if (
+        entry.type !== "message" ||
+        entry.role !== "toolResult" ||
+        blockIndex !== 0 ||
+        !entry.cardPayloadLazy ||
+        typeof content !== "string"
+      )
+        return entry;
+      const { cardPayloadLazy: _ref, ...rest } = entry;
+      return { ...rest, cardPayload: content };
+    }
     const block = entry.content[blockIndex];
     if (!block) return entry;
     const nextContent = [...entry.content];
@@ -8684,13 +8800,13 @@ export function useAssistant({
     new Map<string, PendingLazyBlockLoad>(),
   );
   /**
-   * Reads the server answered `unavailable`, by key, with what was asked: not
+   * Terminal unavailable reads and failed card reads, by key: not
    * asked again while the transport lasts, and asked ONCE more by the next
    * snapshot of their session — the snapshot is the server's new word, and the
    * block's own effect will not re-fire when a cache-hit snapshot keeps its
    * entry and ref objects by identity.
    */
-  const unavailableLazyBlocksRef = useRef(
+  const failedLazyBlockLoadsRef = useRef(
     new Map<string, PendingLazyBlockLoad>(),
   );
   /**
@@ -9121,9 +9237,9 @@ export function useAssistant({
             kind: pending.kind,
           });
         }
-        for (const [key, read] of unavailableLazyBlocksRef.current) {
+        for (const [key, read] of failedLazyBlockLoadsRef.current) {
           if (read.sessionId !== msg.snapshot.sessionId) continue;
-          unavailableLazyBlocksRef.current.delete(key);
+          failedLazyBlockLoadsRef.current.delete(key);
           if (
             lazyBlockCacheRef.current.has(key) ||
             pendingLazyBlockLoadsRef.current.has(key)
@@ -9562,7 +9678,7 @@ export function useAssistant({
           msg.kind,
         );
         pendingLazyBlockLoadsRef.current.delete(key);
-        unavailableLazyBlocksRef.current.delete(key);
+        failedLazyBlockLoadsRef.current.delete(key);
         lazyBlockCacheRef.current.set(key, msg.content);
       }
       if (msg.type === "timelineBlockFailed") {
@@ -9574,8 +9690,15 @@ export function useAssistant({
         );
         const pending = pendingLazyBlockLoadsRef.current.get(key);
         pendingLazyBlockLoadsRef.current.delete(key);
-        if (msg.reason === "unavailable") {
-          unavailableLazyBlocksRef.current.set(
+        const retryable =
+          msg.reason === "error" &&
+          pending &&
+          pending.attempts < LAZY_BLOCK_MAX_ATTEMPTS;
+        if (
+          msg.reason === "unavailable" ||
+          (!retryable && msg.kind === "toolCardPayload")
+        ) {
+          failedLazyBlockLoadsRef.current.set(
             key,
             pending ?? {
               sessionId: msg.sessionId,
@@ -9585,7 +9708,8 @@ export function useAssistant({
               attempts: 1,
             },
           );
-        } else if (pending && pending.attempts < LAZY_BLOCK_MAX_ATTEMPTS) {
+          if (msg.kind === "toolCardPayload") dispatch({ kind: "server", msg });
+        } else if (retryable) {
           // One more try, later: the block is still what the reader is looking
           // at, and a transient read failure is not an answer.
           const retry = { ...pending, attempts: pending.attempts + 1 };
@@ -9594,7 +9718,7 @@ export function useAssistant({
             if (stateRef.current.session?.sessionId !== retry.sessionId) return;
             if (lazyBlockCacheRef.current.has(key)) return;
             if (pendingLazyBlockLoadsRef.current.has(key)) return;
-            if (unavailableLazyBlocksRef.current.has(key)) return;
+            if (failedLazyBlockLoadsRef.current.has(key)) return;
             pendingLazyBlockLoadsRef.current.set(key, retry);
             socket.send({
               type: "loadTimelineBlock",
@@ -10284,7 +10408,7 @@ export function useAssistant({
           return;
         }
         if (pendingLazyBlockLoadsRef.current.has(key)) return;
-        if (unavailableLazyBlocksRef.current.has(key)) return;
+        if (failedLazyBlockLoadsRef.current.has(key)) return;
         pendingLazyBlockLoadsRef.current.set(key, {
           sessionId,
           entryId,

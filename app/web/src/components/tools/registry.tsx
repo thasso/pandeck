@@ -165,6 +165,10 @@ function candidateOf(block: ToolBlock): ToolCardCandidate {
     args: block.args,
     output: block.output,
     isError: block.isError,
+    hasCardPayload:
+      block.cardPayload !== undefined ||
+      block.cardPayloadLazy !== undefined ||
+      block.cardPayloadLive !== undefined,
   };
 }
 
@@ -472,9 +476,13 @@ const TOOL_RENDERERS: ToolRenderer[] = [
   {
     match: shouldRenderGoogleWorkspaceTool,
     variant: "card",
-    render: (block) => (
+    render: (block, { onLoadTimelineBlock, onLiveBodyDemand }) => (
       <Suspense fallback={<LazyCardFallback />}>
-        <LazyGoogleWorkspaceToolCard block={block} />
+        <LazyGoogleWorkspaceToolCard
+          block={block}
+          {...(onLoadTimelineBlock ? { onLoadTimelineBlock } : {})}
+          {...(onLiveBodyDemand ? { onLiveBodyDemand } : {})}
+        />
       </Suspense>
     ),
   },

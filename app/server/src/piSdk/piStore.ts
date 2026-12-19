@@ -1094,6 +1094,9 @@ class PiSessionStore {
               tool,
             ),
           onExecute: (name) => engine.markToolUsed(name),
+          // Bind to the session and turn that started the call.
+          captureCardPayload: (toolCallId) =>
+            this.live.get(id)?.captureCardPayload(toolCallId),
         },
       ),
     );

@@ -30,11 +30,12 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import type { Harness } from "@assistant/shared";
 import { subscribeIntegrationToolChanges } from "../integrationToolChanges.ts";
-import type {
-  AgentTool,
-  AppToolExecutor,
-  ToolResult,
-  ToolSession,
+import {
+  withoutCardPayload,
+  type AgentTool,
+  type AppToolExecutor,
+  type ToolResult,
+  type ToolSession,
 } from "./tool.ts";
 import {
   ANTHROPIC_ALWAYS_LOAD_META_KEY,
@@ -121,7 +122,8 @@ export interface SessionToolServer {
  * the model as the envelope alone ([Task-439](pa://task/439)). That is observed
  * CLI behaviour, not a documented MCP contract, so do not reintroduce
  * `structuredContent` on the strength of the spec alone. The text content is
- * the tool's answer; details are a structured copy and ride `_meta`.
+ * the tool's answer; details are a structured copy and ride `_meta`. A card
+ * payload is rendering-only and has no MCP form: it never leaves here.
  */
 function toCallToolResult(result: ToolResult): CallToolResult {
   const meta: Record<string, unknown> = {};
@@ -205,7 +207,7 @@ export function createSessionToolServer(
                   params: {
                     progressToken,
                     progress: ++progressCount,
-                    message: JSON.stringify(partial),
+                    message: JSON.stringify(withoutCardPayload(partial)),
                   },
                 })
                 .catch(() => {});

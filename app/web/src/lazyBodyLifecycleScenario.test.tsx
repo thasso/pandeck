@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClientMessage, ServerMessage } from "@assistant/shared";
 import { describeTimelineCache } from "@assistant/shared/runtime";
+import { bodyContentHash } from "@assistant/shared/session";
 
 /**
  * The lifecycle of a durable-body read (`loadTimelineBlock`), through the
@@ -76,6 +77,7 @@ class NearObserver {
 }
 
 await import("./components/MessageList.tsx");
+await import("./components/GoogleWorkspaceToolCard.tsx");
 const App = (await import("./App.tsx")).default;
 const { ShortcutsProvider } = await import("./components/common/shortcuts.tsx");
 
@@ -223,7 +225,9 @@ const TIMELINE = [
  * splices its OWN cached entry objects back in, so every lazy ref keeps its
  * identity and no block effect re-fires.
  */
-function snapshotMessage(cacheHit = false): ServerMessage {
+function snapshotMessage(
+  cacheHit = false,
+): Extract<ServerMessage, { type: "snapshot" }> {
   const base = describeTimelineCache(TIMELINE as never, 0);
   return {
     type: "snapshot",
@@ -248,7 +252,7 @@ function snapshotMessage(cacheHit = false): ServerMessage {
         : { timelineStart: 0, timeline: TIMELINE }),
       streaming: [],
     },
-  } as unknown as ServerMessage;
+  } as unknown as Extract<ServerMessage, { type: "snapshot" }>;
 }
 
 const BLOCK = { entryId: "a1", blockIndex: 0, kind: "thinking" as const };
@@ -274,7 +278,7 @@ function failed(reason: "error" | "unavailable"): ServerMessage {
   };
 }
 
-async function openChat(): Promise<ScenarioSocket> {
+async function openChat(initial = snapshotMessage()): Promise<ScenarioSocket> {
   window.history.replaceState(null, "", `/sessions/${SESSION}`);
   await act(async () => {
     root!.render(
@@ -289,7 +293,7 @@ async function openChat(): Promise<ScenarioSocket> {
     socket.open();
     socket.receive(readyMessage());
   });
-  await act(async () => socket.receive(snapshotMessage()));
+  await act(async () => socket.receive(initial));
   await tick();
   return socket;
 }
@@ -312,6 +316,136 @@ async function reconnect(
   await tick();
   return next;
 }
+
+it("subscribes to a live card payload and keeps a terminal durable read failure on the card", async () => {
+  const live = '{"events":[{"title":"Live event"}]}';
+  const durable = '{"events":[{"title":"Next event"}]}';
+  const digest = '{"cardShown":true,"eventCount":1}';
+  const name = "google_calendar_list_events";
+  const key = {
+    streamId: "call",
+    blockIndex: 0,
+    kind: "toolCardPayload",
+  } as const;
+  const block = {
+    entryId: "result",
+    blockIndex: 0,
+    kind: "toolCardPayload",
+  } as const;
+  const initial = snapshotMessage();
+  const socket = await openChat({
+    ...initial,
+    snapshot: {
+      ...initial.snapshot,
+      runState: "running",
+      timeline: [],
+      totalEntryCount: 0,
+      streaming: [
+        {
+          kind: "tool",
+          streamId: key.streamId,
+          toolCallId: key.streamId,
+          name,
+          input: { render: true },
+          done: true,
+          cardPayloadLive: { ...key, length: live.length },
+        },
+      ],
+    },
+  });
+  expect(socket.sent).toContainEqual({
+    type: "setLiveBodySubscriptions",
+    sessionId: SESSION,
+    bodies: [key],
+  });
+  expect(reads(socket)).toEqual([]);
+  expect(container!.textContent).toContain("Loading…");
+
+  await act(async () =>
+    socket.receive({
+      type: "event",
+      sessionId: SESSION,
+      event: {
+        type: "liveBody",
+        key,
+        mode: "replace",
+        offset: 0,
+        content: live,
+        length: live.length,
+      },
+    }),
+  );
+  await tick();
+  expect(container!.querySelector("tbody")?.textContent).toContain(
+    "Live event",
+  );
+
+  await act(async () =>
+    socket.receive({
+      type: "event",
+      sessionId: SESSION,
+      event: {
+        type: "timelineDelta",
+        entries: [
+          {
+            type: "message",
+            role: "assistant",
+            id: "declared",
+            seq: 1,
+            createdAt: "t",
+            content: [
+              {
+                type: "toolCall",
+                toolCallId: key.streamId,
+                name,
+                input: { render: true },
+              },
+            ],
+          },
+          {
+            type: "message",
+            role: "toolResult",
+            id: block.entryId,
+            seq: 2,
+            createdAt: "t",
+            toolCallId: key.streamId,
+            content: [{ type: "text", text: digest }],
+            cardPayloadLazy: {
+              ...block,
+              fullLength: durable.length,
+              previewLength: 0,
+              contentHash: bodyContentHash(durable),
+            },
+          },
+        ],
+      },
+    }),
+  );
+  await tick();
+  expect(reads(socket)).toEqual([{ type: "loadTimelineBlock", ...block }]);
+  expect(container!.querySelector("table")).toBeNull();
+  expect(container!.textContent).toContain("Loading…");
+
+  const failure = {
+    type: "timelineBlockFailed",
+    sessionId: SESSION,
+    ...block,
+    reason: "error",
+    message: "Synthetic read failure",
+  } as const;
+  await act(async () => socket.receive(failure));
+  await tick(1_600);
+  expect(reads(socket)).toHaveLength(2);
+  expect(container!.textContent).not.toContain(failure.message);
+  await act(async () => socket.receive(failure));
+  await tick(2_000);
+  expect(reads(socket)).toHaveLength(2);
+  expect(container!.querySelector('[role="alert"]')?.textContent).toBe(
+    failure.message,
+  );
+  expect(container!.querySelector("table")).toBeNull();
+  expect(container!.textContent).not.toContain("0 events");
+});
 
 describe("durable-body reads", () => {
   it("retries a failed read once, and a second failure is terminal for the transport", async () => {

@@ -3,10 +3,8 @@ import type { DisplayBlock } from "@assistant/shared";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test } from "vitest";
-import {
-  GoogleWorkspaceToolCard,
-  shouldRenderGoogleWorkspaceTool,
-} from "./GoogleWorkspaceToolCard.tsx";
+import { GoogleWorkspaceToolCard } from "./GoogleWorkspaceToolCard.tsx";
+import { toolBlockIsVisible } from "./tools/registry.tsx";
 import fixture from "./calendarCardBudget.fixture.json";
 
 (
@@ -35,7 +33,7 @@ function render(payload: object, key = "page") {
     isError: false,
     output: JSON.stringify(payload),
   };
-  expect(shouldRenderGoogleWorkspaceTool(block)).toBe(true);
+  expect(toolBlockIsVisible(block, false)).toBe(true);
   act(() => root.render(<GoogleWorkspaceToolCard key={key} block={block} />));
 }
 

@@ -17,6 +17,12 @@ const TOOL_OUTPUT_PREVIEW_LINES = 12;
 const THINKING_PREVIEW_CHARS = 240;
 const TOOL_INPUT_INLINE_BYTES = 512;
 const TOOL_OUTPUT_INLINE_BYTES = 1200;
+/**
+ * The largest card payload, in UTF-8 bytes, a snapshot, delta or live
+ * `toolEnded` carries inline; a larger one travels as a `toolCardPayload` ref
+ * and is fetched whole. A card payload has no preview: a card needs all of it.
+ */
+export const TOOL_CARD_PAYLOAD_INLINE_BYTES = 16_384;
 
 export interface ToolCallInfo {
   entryId: string;
@@ -79,9 +85,10 @@ export function completedToolCardOf(
   input: unknown,
   output: string,
   isError: boolean,
+  hasCardPayload: boolean,
 ): ToolCardKind | null {
   return toolCardOf(
-    { name, args: input, output, isError },
+    { name, args: input, output, isError, hasCardPayload },
     resolveShowFilesTarget,
   );
 }
@@ -96,17 +103,27 @@ function toolCardForResult(
     call?.input,
     output,
     entry.isError ?? false,
+    entry.cardPayload !== undefined,
   );
 }
 
-/** The result's payload is read by a card, so it stays whole on the wire. */
+/**
+ * The result's output text is read by a card, so it stays whole on the wire.
+ * A card drawn from a card payload reads that instead, leaving the text to the
+ * ordinary lazy bound.
+ */
 function shouldKeepFullToolPayload(
   entry: ToolResultRawEntry,
   call: ToolCallInfo | undefined,
   output: string,
 ): boolean {
   const card = toolCardForResult(entry, call, output);
-  return card !== null && toolCardReadsOutput(card);
+  return (
+    card !== null &&
+    toolCardReadsOutput(card, {
+      hasCardPayload: entry.cardPayload !== undefined,
+    })
+  );
 }
 
 /**
@@ -217,6 +234,34 @@ export function lazyToolResultContent(
       TOOL_OUTPUT_PREVIEW_LINES,
     );
   });
+}
+
+/**
+ * A tool result's card payload as a lazy projection carries it: whole when at
+ * most {@link TOOL_CARD_PAYLOAD_INLINE_BYTES}, otherwise a `toolCardPayload`
+ * ref whose `contentHash` lets a viewer that held the payload live keep it.
+ * Only the ref counts toward a window's bytes then.
+ */
+export function compactToolCardPayload(entry: ToolResultRawEntry): {
+  cardPayload?: string;
+  cardPayloadLazy?: LazyBlockRef;
+} {
+  const payload = entry.cardPayload;
+  if (payload === undefined) return {};
+  if (Buffer.byteLength(payload) <= TOOL_CARD_PAYLOAD_INLINE_BYTES)
+    return { cardPayload: payload };
+  // The log entry is immutable, and so is its one payload.
+  const contentHash = memoizedHash(entry, () => bodyContentHash(payload));
+  return {
+    cardPayloadLazy: {
+      entryId: entry.id,
+      blockIndex: 0,
+      kind: "toolCardPayload",
+      fullLength: payload.length,
+      previewLength: 0,
+      ...(contentHash !== undefined ? { contentHash } : {}),
+    },
+  };
 }
 
 /**

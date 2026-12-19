@@ -1,4 +1,5 @@
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import type { LazyBlockRef, LiveBodyRef } from "@assistant/shared/session";
 import {
   CalendarDays,
   CheckCircle2,
@@ -23,7 +24,9 @@ import {
   XCircle,
 } from "lucide-react";
 import type { DisplayBlock } from "@assistant/shared";
+import { cardPayloadLoadError } from "../lib/cardPayload.ts";
 import { authHeaders, serverHttpOrigin } from "../lib/serverOrigin.ts";
+import type { ToolRenderContext } from "./tools/registry.tsx";
 import { normalizedToolName } from "./tools/toolName.ts";
 import {
   ChatWideCard,
@@ -32,7 +35,8 @@ import {
   ExternalTitle,
   Panel,
 } from "./ChatWideCard.tsx";
-import { ErrorNote, Skeleton } from "./common/load.tsx";
+import { ErrorNote, PaneLoading, Skeleton } from "./common/load.tsx";
+import { useViewportProximity } from "./common/useNearViewport.ts";
 import { LinkButton } from "./common/LinkButton.tsx";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -282,22 +286,32 @@ type GmailFullMessage = GmailMessageSummary & {
   gmailUrl?: string | null;
 };
 
-export function shouldRenderGoogleWorkspaceTool(block: ToolBlock): boolean {
-  if (!block.done || block.isError) return false;
-  if (
-    block.name !== "google_calendar_list_events" &&
-    block.name !== "google_meet_list_records" &&
-    block.name !== "google_drive_get_file" &&
-    block.name !== "google_gmail_read"
-  )
-    return false;
-  const args = block.args as { render?: unknown } | null;
-  if (args?.render !== true) return false;
-  return Boolean(parseJson(block.output));
-}
-
-export function GoogleWorkspaceToolCard({ block }: { block: ToolBlock }) {
-  const payload = parseJson(block.output);
+export function GoogleWorkspaceToolCard({
+  block,
+  onLoadTimelineBlock,
+  onLiveBodyDemand,
+}: { block: ToolBlock } & Pick<
+  ToolRenderContext,
+  "onLoadTimelineBlock" | "onLiveBodyDemand"
+>) {
+  const { cardPayload } = block;
+  const lazy = cardPayload === undefined ? block.cardPayloadLazy : undefined;
+  const live = cardPayload === undefined ? block.cardPayloadLive : undefined;
+  const error =
+    lazy && cardPayloadLoadError in lazy
+      ? lazy[cardPayloadLoadError]
+      : undefined;
+  if (typeof error === "string") return <ErrorNote message={error} />;
+  if (lazy || live)
+    return (
+      <CardPayloadLoading
+        lazy={lazy}
+        live={live}
+        onLoadTimelineBlock={onLoadTimelineBlock}
+        onLiveBodyDemand={onLiveBodyDemand}
+      />
+    );
+  const payload = parseJson(cardPayload ?? block.output);
   if (!payload) return null;
   const name = normalizedToolName(block.name);
   if (name === "google_calendar_list_events")
@@ -309,6 +323,46 @@ export function GoogleWorkspaceToolCard({ block }: { block: ToolBlock }) {
   if (name === "google_gmail_read")
     return <GmailCard payload={payload as GmailPayload} />;
   return null;
+}
+
+function CardPayloadLoading({
+  lazy,
+  live,
+  onLoadTimelineBlock,
+  onLiveBodyDemand,
+}: {
+  lazy: LazyBlockRef | undefined;
+  live: LiveBodyRef | undefined;
+  onLoadTimelineBlock: ToolRenderContext["onLoadTimelineBlock"];
+  onLiveBodyDemand: ToolRenderContext["onLiveBodyDemand"];
+}) {
+  const host = useRef<HTMLDivElement>(null);
+  const { near } = useViewportProximity(host);
+  useEffect(() => {
+    if (near && lazy)
+      onLoadTimelineBlock?.(lazy.entryId, lazy.blockIndex, lazy.kind);
+  }, [near, lazy, onLoadTimelineBlock]);
+
+  const streamId = live?.streamId;
+  const blockIndex = live?.blockIndex;
+  useEffect(() => {
+    if (
+      !near ||
+      !onLiveBodyDemand ||
+      streamId === undefined ||
+      blockIndex === undefined
+    )
+      return;
+    const key = { streamId, blockIndex, kind: "toolCardPayload" as const };
+    onLiveBodyDemand(key, true);
+    return () => onLiveBodyDemand(key, false);
+  }, [near, streamId, blockIndex, onLiveBodyDemand]);
+
+  return (
+    <div ref={host}>
+      <PaneLoading />
+    </div>
+  );
 }
 
 function CalendarCard({ payload }: { payload: CalendarPayload }) {

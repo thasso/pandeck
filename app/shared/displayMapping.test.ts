@@ -875,3 +875,143 @@ describe("projection cache", () => {
     });
   });
 });
+
+describe("tool card payload", () => {
+  const lazy = {
+    entryId: "r1",
+    blockIndex: 0,
+    kind: "toolCardPayload" as const,
+    fullLength: 40_000,
+    previewLength: 0,
+    contentHash: "h1",
+  };
+  const live = {
+    streamId: "t1",
+    blockIndex: 0,
+    kind: "toolCardPayload" as const,
+    length: 40_000,
+  };
+  const declared = () =>
+    assistant("a1", "working", [{ toolCallId: "t1", name: "carded" }]);
+
+  it("folds an inline payload or its lazy ref onto the durable block, never both", () => {
+    const inline = toolBlockOf(
+      entriesToDisplayMessages([
+        declared(),
+        toolResult("r1", "t1", "digest", { cardPayload: '{"rows":1}' }),
+      ])[0] as never,
+      "t1",
+    );
+    expect(inline).toMatchObject({
+      output: "digest",
+      cardPayload: '{"rows":1}',
+    });
+    expect(inline?.cardPayloadLazy).toBeUndefined();
+
+    const deferred = toolBlockOf(
+      entriesToDisplayMessages([
+        declared(),
+        toolResult("r1", "t1", "digest", { cardPayloadLazy: lazy }),
+      ])[0] as never,
+      "t1",
+    );
+    expect(deferred).toMatchObject({ output: "digest", cardPayloadLazy: lazy });
+    expect(deferred?.cardPayload).toBeUndefined();
+  });
+
+  it("a lazy ref and its hydrated value project to blocks that differ only there", () => {
+    // A client that loaded the lazy body swaps the ref for the value; nothing
+    // else about the block (output, status, card choice inputs) may move.
+    const [deferred] = entriesToDisplayMessages([
+      declared(),
+      toolResult("r1", "t1", "digest", { cardPayloadLazy: lazy }),
+    ]);
+    const [hydrated] = entriesToDisplayMessages([
+      declared(),
+      toolResult("r1", "t1", "digest", { cardPayload: "x".repeat(40_000) }),
+    ]);
+    const { cardPayloadLazy, ...deferredRest } = toolBlockOf(
+      deferred as never,
+      "t1",
+    )!;
+    const { cardPayload, ...hydratedRest } = toolBlockOf(
+      hydrated as never,
+      "t1",
+    )!;
+    expect(cardPayloadLazy).toEqual(lazy);
+    expect(cardPayload).toBe("x".repeat(40_000));
+    expect(hydratedRest).toEqual(deferredRest);
+  });
+
+  it("a live stream's payload or ref replaces the durable one during the handoff", () => {
+    const timeline = [
+      declared(),
+      toolResult("r1", "t1", "digest", { cardPayloadLazy: lazy }),
+    ];
+    const byRef = toolBlockOf(
+      entriesToDisplayMessages(timeline, [
+        toolStream("t1", { output: "digest", cardPayloadLive: live }),
+      ])[0] as never,
+      "t1",
+    );
+    expect(byRef).toMatchObject({ cardPayloadLive: live });
+    expect(byRef?.cardPayloadLazy).toBeUndefined();
+    expect(byRef?.cardPayload).toBeUndefined();
+
+    const byValue = toolBlockOf(
+      entriesToDisplayMessages(timeline, [
+        toolStream("t1", { output: "digest", cardPayload: "{}" }),
+      ])[0] as never,
+      "t1",
+    );
+    expect(byValue).toMatchObject({ cardPayload: "{}" });
+    expect(byValue?.cardPayloadLazy).toBeUndefined();
+    expect(byValue?.cardPayloadLive).toBeUndefined();
+  });
+
+  it("a live stream without a payload leaves the durable one in place", () => {
+    const block = toolBlockOf(
+      entriesToDisplayMessages(
+        [
+          declared(),
+          toolResult("r1", "t1", "digest", { cardPayloadLazy: lazy }),
+        ],
+        [toolStream("t1", { output: "digest" })],
+      )[0] as never,
+      "t1",
+    );
+    expect(block).toMatchObject({ cardPayloadLazy: lazy });
+  });
+
+  it("an orphan stream's fallback block carries its payload", () => {
+    const [message] = entriesToDisplayMessages(
+      [],
+      [
+        toolStream("orphan", { output: "x", cardPayload: "{}" }),
+        toolStream("orphan-ref", {
+          output: "y",
+          cardPayloadLive: { ...live, streamId: "orphan-ref" },
+        }),
+      ],
+    );
+    expect(toolBlockOf(message as never, "orphan")).toMatchObject({
+      cardPayload: "{}",
+    });
+    expect(toolBlockOf(message as never, "orphan-ref")).toMatchObject({
+      cardPayloadLive: { streamId: "orphan-ref" },
+    });
+  });
+
+  it("re-projects an unchanged carded result to the same objects", () => {
+    const cache = createDisplayProjectionCache();
+    const timeline = [
+      user("u1", "go"),
+      declared(),
+      toolResult("r1", "t1", "digest", { cardPayloadLazy: lazy }),
+    ];
+    const first = entriesToDisplayMessages(timeline, [], cache);
+    const second = entriesToDisplayMessages(timeline, [], cache);
+    expect(second[1]).toBe(first[1]);
+    expect(first).toEqual(entriesToDisplayMessages(timeline));
+  });
+});

@@ -93,6 +93,7 @@ import {
 import { removeAgentTempTree } from "../agentTempTree.ts";
 import { eagerToolNamesFor } from "../tools/catalog.ts";
 import { externalToolName, MCP_SERVER_NAME } from "../mcp/names.ts";
+import { PendingCardPayloads } from "../mcp/tool.ts";
 import {
   sessionPromptConditions,
   type PromptConditions,
@@ -627,6 +628,12 @@ export class ClaudeSdkSession implements LiveSession {
   /** Viewers and the idle clock, which runs only once a store holds the session. */
   private readonly residency = new SessionResidency(() => this.isQuiescent);
   private readonly adapterEvents = new NativeAdapterEventSource();
+  /**
+   * Card payloads the server captured for this session's app-tool calls,
+   * keyed by the CLI's tool-use id until its tool result joins each; cleared
+   * when the turn ends (a Stop included) and on dispose.
+   */
+  private readonly cardPayloads = new PendingCardPayloads();
 
   /**
    * APPEND-ONLY: an entry is never edited or removed once pushed. The store
@@ -3181,6 +3188,14 @@ export class ClaudeSdkSession implements LiveSession {
     if (refusal) throw new Error(refusal);
   }
 
+  /** Hold an app-tool call's card payload until the CLI reports its result. */
+  captureCardPayload(
+    toolCallId: string,
+  ): ((payload: string) => void) | undefined {
+    if (!this.running || this.syntheticTurn || this.disposed) return undefined;
+    return this.cardPayloads.capture(toolCallId);
+  }
+
   private async admitQueryTool(
     epochKey: string,
     input: {
@@ -3966,6 +3981,8 @@ export class ClaudeSdkSession implements LiveSession {
     // took nothing more: whatever is still queued goes back to its sender.
     void this.withdrawPendingSteers();
     this.running = false;
+    // Every result of this turn has reported by now; what is left never joins.
+    this.cardPayloads.clear();
     const id = this.liveTurnId;
     const turn = this.liveTurn;
     const aborted = result.stopReason === "aborted";
@@ -5110,7 +5127,12 @@ export class ClaudeSdkSession implements LiveSession {
         isError: result.isError,
       };
       this.broadcast(envelope);
-      this.adapterEvents.toolCompleted(envelope);
+      // Only the runtime gets the payload: it projects it to viewers. The
+      // committed timeline (`appendAssistantTurn`) never stores it.
+      const cardPayload = this.cardPayloads.take(result.toolCallId);
+      this.adapterEvents.toolCompleted(
+        cardPayload !== undefined ? { ...envelope, cardPayload } : envelope,
+      );
     }
   }
 
@@ -5307,6 +5329,7 @@ export class ClaudeSdkSession implements LiveSession {
 
   dispose(): void {
     this.disposed = true;
+    this.cardPayloads.clear();
     this.residency.close();
     // Nothing waits on admission past disposal; each waiter finds it disposed.
     this.cancelWaitingPrompts();

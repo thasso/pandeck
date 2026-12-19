@@ -526,7 +526,12 @@ function compileValidator(spec: MessageSpec): Validator {
   };
 }
 
-const LIVE_BODY_KINDS = new Set(["thinking", "toolInput", "toolOutput"]);
+const LIVE_BODY_KINDS = new Set([
+  "thinking",
+  "toolInput",
+  "toolOutput",
+  "toolCardPayload",
+]);
 
 /** A bounded list of well-formed body keys; the handler scopes them to the viewed session. */
 const validateSetLiveBodySubscriptions: Validator = (msg) => {

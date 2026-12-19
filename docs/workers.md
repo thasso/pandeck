@@ -668,6 +668,12 @@ it.
     quarantined epochs synchronously before tool execution. pi omits the field.
     This execution-time check also fences MCP calls that passed a native hook
     before Stop but reached the server afterward.
+  - The host strips `ToolResult.cardPayload` before encoding an answer or
+    progress partial. Only a final payload goes to the session binding, keyed by
+    the engine's tool-call id. Over 256 KiB (UTF-8), the host drops it and logs
+    only the tool name and size. The payload is for rendering only and never
+    crosses into model content or metadata. See
+    [tool card bodies](session-loading.md#tool-card-bodies) for viewer delivery.
   - `appTools.progress` goes from the server to the Worker with one partial,
     sent only when the engine asked for progress (pi's `onUpdate`, a Claude
     `progressToken`). The Worker hands it to the waiting call synchronously, so
