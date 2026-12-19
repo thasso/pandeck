@@ -8,6 +8,10 @@
  * navigates to the draft, which unmounts that surface, and the answer still has
  * to land somewhere.
  *
+ * While the checkout is preparing or has failed, `lock` holds the draft's
+ * worktree and project for it; the App refuses every other pick while it is
+ * set. `cancel` releases the draft as an ordinary one.
+ *
  * Progress lives in this browser only: a reload loses an in-flight
  * preparation. The server finishes the checkout anyway, and pressing Review
  * again finds it and brings it up to date.
@@ -22,6 +26,7 @@ import {
   preparationOwnsDraft,
   preparing,
   retrying,
+  reviewLock,
   reviewPress,
   settleReview,
   type CheckoutAnswer,
@@ -55,6 +60,11 @@ export interface ReviewPreparationHost {
   openDraft: () => void;
   /** A checkout landed: refetch the inventory that joins it. */
   inventoryChanged: () => void;
+  /**
+   * "Cancel review checkout": drop the pull request's review context from the
+   * draft, leaving its text editable and its worktree for the user to pick.
+   */
+  release: () => void;
 }
 
 export interface PullRequestReviewPreparation {
@@ -62,10 +72,17 @@ export interface PullRequestReviewPreparation {
   preparation: ReviewPreparation | null;
   /** Send waits for the checkout. */
   blocksSend: boolean;
+  /**
+   * The preparation the draft's worktree and project are locked to, while it
+   * is preparing or failed; `null` when the draft picks freely.
+   */
+  lock: ReviewPreparation | null;
   /** The Review press. */
   review: (item: PullRequestInventoryItem) => void;
   /** Retry the draft's failed checkout. */
   retry: () => void;
+  /** Cancel review checkout: the draft goes on as an ordinary one. */
+  cancel: () => void;
 }
 
 export function usePullRequestReviewPreparation(
@@ -85,6 +102,12 @@ export function usePullRequestReviewPreparation(
   });
   /** One request per pull request, whichever draft is waiting on it. */
   const inFlight = useRef(new Set<string>());
+  /**
+   * Requests whose draft the user cancelled: their answer is no news to
+   * anyone, so it lands silently. A new Review of that pull request wants it
+   * again.
+   */
+  const cancelled = useRef(new Set<string>());
 
   /** The toast's "Review it": a fresh draft, already holding its checkout. */
   const adopt = useCallback(
@@ -104,6 +127,7 @@ export function usePullRequestReviewPreparation(
     (item: PullRequestInventoryItem, key: string, answer: CheckoutAnswer) => {
       const live = hostRef.current;
       if (answer.kind === "ready") live.inventoryChanged();
+      if (cancelled.current.delete(key)) return;
       const settlement = settleReview(current.current, live.view, key, answer);
       switch (settlement.kind) {
         case "bind": {
@@ -144,6 +168,7 @@ export function usePullRequestReviewPreparation(
           return;
         }
         case "left":
+          commit(settlement.next);
           if (answer.kind === "ready") {
             const { outcome } = answer;
             showToast(
@@ -198,6 +223,7 @@ export function usePullRequestReviewPreparation(
     (item: PullRequestInventoryItem) => {
       const live = hostRef.current;
       const key = pullRequestRowId(item);
+      cancelled.current.delete(key);
       const press = reviewPress(current.current, live.view, key);
       if (press !== "stage") {
         live.openDraft();
@@ -224,10 +250,22 @@ export function usePullRequestReviewPreparation(
     request(preparation.item);
   }, [commit, request]);
 
+  const cancel = useCallback(() => {
+    const live = hostRef.current;
+    const preparation = reviewLock(current.current, live.view);
+    if (!preparation) return;
+    if (inFlight.current.has(preparation.key))
+      cancelled.current.add(preparation.key);
+    commit(null);
+    live.release();
+  }, [commit]);
+
   return {
     preparation: preparationOwnsDraft(state, host.view) ? state : null,
     blocksSend: preparationBlocksSend(state, host.view),
+    lock: reviewLock(state, host.view),
     review,
     retry,
+    cancel,
   };
 }

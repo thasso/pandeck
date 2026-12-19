@@ -107,6 +107,7 @@ let staged: number[];
 let bound: { number: number; worktreeId: string }[];
 let opened: number;
 let reloads: number;
+let released: number;
 let api: ReturnType<typeof usePullRequestReviewPreparation>;
 let setDraft: (next: Draft) => void;
 let setRoute: (next: boolean) => void;
@@ -150,6 +151,11 @@ function Harness() {
     inventoryChanged: () => {
       reloads += 1;
     },
+    release: () => {
+      released += 1;
+      // The App drops the review draft; its text stays in the composer.
+      setCurrent((now) => ({ ...now, token: null }));
+    },
   });
   return null;
 }
@@ -163,6 +169,7 @@ beforeEach(async () => {
   bound = [];
   opened = 0;
   reloads = 0;
+  released = 0;
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -333,17 +340,77 @@ it("binds while the user is elsewhere, says so, and never navigates", async () =
   expect(opened).toBe(1);
 });
 
-it("never overwrites a worktree the user picked while the checkout was prepared", async () => {
+it("holds the draft for its checkout whatever its worktree slot shows, and binds it", async () => {
   await press(7);
+  expect(api.lock?.item.number).toBe(7);
+  // The App refuses picks while locked; even a slot that changed anyway
+  // never releases Send (B1 final review, C1).
   await act(async () => setDraft({ ...draft, worktreeId: "wt-mine" }));
-  // Their pick is where the session runs; nothing is waited on any more.
+  expect(api.blocksSend).toBe(true);
+  expect(api.preparation?.phase.status).toBe("loading");
+
+  // ...and the answer lands on the draft rather than in a toast that would
+  // leave the preparation loading for good (C2).
+  await answer(0, created(7));
+  expect(bound).toEqual([{ number: 7, worktreeId: "wt-7" }]);
+  expect(draft.worktreeId).toBe("wt-7");
+  expect(api.lock).toBeNull();
   expect(api.blocksSend).toBe(false);
+  expect(toasts).toEqual([]);
+});
+
+it("unlocks once ready: a later pick is the user's, and the line stands down", async () => {
+  await press(7);
+  await answer(0, created(7));
+  await act(async () => setDraft({ ...draft, worktreeId: "wt-mine" }));
+  expect(api.lock).toBeNull();
   expect(api.preparation).toBeNull();
+  expect(api.blocksSend).toBe(false);
+  // Clearing the pick again never brings a preparation back.
+  await act(async () => setDraft({ ...draft, worktreeId: null }));
+  expect(api.preparation).toBeNull();
+  expect(api.blocksSend).toBe(false);
+});
+
+it("retires a preparation whose draft is gone when its answer comes", async () => {
+  await press(7);
+  const token = draft.token;
+  await act(async () => setDraft({ ...draft, token: null }));
+  await answer(0, created(7));
+  expect(toasts[0]?.action?.label).toBe("Review it");
+  // The same draft coming back finds nothing still preparing.
+  await act(async () => setDraft({ ...draft, token }));
+  expect(api.preparation).toBeNull();
+  expect(api.blocksSend).toBe(false);
+});
+
+it("cancels the review checkout: the draft goes on, and the late answer is silent", async () => {
+  await press(7);
+  await act(async () => api.cancel());
+  expect(released).toBe(1);
+  expect(api.lock).toBeNull();
+  expect(api.blocksSend).toBe(false);
 
   await answer(0, created(7));
   expect(bound).toEqual([]);
-  expect(draft.worktreeId).toBe("wt-mine");
-  expect(toasts[0]?.action?.label).toBe("Review it");
+  expect(toasts).toEqual([]);
+  expect(reloads).toBe(1);
+});
+
+it("cancels a failed checkout too, and Review after a cancel wants the answer again", async () => {
+  await press(7);
+  await answer(0, refused(7, "dirty"));
+  await act(async () => api.cancel());
+  expect(released).toBe(1);
+  expect(api.blocksSend).toBe(false);
+
+  await press(9);
+  await act(async () => api.cancel());
+  await press(9);
+  // #9's first request is still running, so the new draft waits on it.
+  expect(pending.map((call) => call.request.number)).toEqual([7, 9]);
+  await answer(1, created(9));
+  expect(bound).toEqual([{ number: 9, worktreeId: "wt-9" }]);
 });
 
 it("shares one request across A, B, A, and the last draft takes its answer", async () => {

@@ -1,6 +1,8 @@
 import {
+  CircleAlert,
   FolderKanban,
   GitBranch,
+  GitPullRequest,
   House,
   Plus,
   UserRoundCog,
@@ -31,6 +33,7 @@ import {
   ErrorNote,
   RefreshIndicator,
   Skeleton,
+  Spinner,
 } from "./common/load.tsx";
 import {
   dataOf,
@@ -105,19 +108,26 @@ function WorktreeCard({
   dot,
   projectName,
   onSelect,
+  lockedReason,
 }: {
   worktree: WorktreeRecord;
   selected: boolean;
   dot: string;
   projectName: string;
   onSelect: () => void;
+  /** Why the card cannot be picked now, when it cannot. */
+  lockedReason?: string | undefined;
 }) {
   const label = worktree.isMain ? "main checkout" : worktree.branch;
   const WorktreeIcon = worktree.isMain ? House : GitBranch;
   return (
     <QuickPill
       selected={selected}
-      title={selected ? `Remove worktree ${label}` : `Start in ${label}`}
+      title={
+        lockedReason ??
+        (selected ? `Remove worktree ${label}` : `Start in ${label}`)
+      }
+      disabled={lockedReason !== undefined}
       onClick={onSelect}
       className={`min-w-40 ${QUICK_CARD}`}
     >
@@ -140,6 +150,59 @@ function WorktreeCard({
         />
         <span className="min-w-0 truncate text-muted-foreground">
           {projectName}
+        </span>
+      </span>
+    </QuickPill>
+  );
+}
+
+/**
+ * The pull request checkout a review draft waits for, while the draft's
+ * worktree and project are locked to it (`docs/pull-requests.md`).
+ */
+export interface QuickStartReviewCheckout {
+  number: number;
+  /** The pull request's head branch. */
+  branch: string;
+  failed: boolean;
+  onRetry: () => void;
+}
+
+/** The selected card standing for a review checkout that does not exist yet. */
+function ReviewCheckoutCard({
+  checkout,
+}: {
+  checkout: QuickStartReviewCheckout;
+}) {
+  return (
+    <QuickPill
+      selected
+      title={
+        checkout.failed
+          ? `Retry the checkout of #${checkout.number}`
+          : `Preparing the checkout of #${checkout.number}`
+      }
+      // Preparing, the card has nothing to do: it is already the choice.
+      onClick={checkout.failed ? checkout.onRetry : () => {}}
+      // Wide enough for the status line, however short the branch is.
+      className={`min-w-52 ${QUICK_CARD}`}
+    >
+      <span className="flex w-full min-w-0 items-center gap-1.5">
+        <GitPullRequest size={13} className="shrink-0 text-primary" />
+        <span className="min-w-0 flex-1 truncate">{checkout.branch}</span>
+      </span>
+      <span className="flex w-full min-w-0 items-center gap-1.5 font-normal">
+        {checkout.failed ? (
+          <CircleAlert
+            aria-hidden
+            className="size-3 shrink-0 text-destructive"
+          />
+        ) : (
+          <Spinner size="sm" />
+        )}
+        <span className="min-w-0 truncate text-muted-foreground">
+          PR #{checkout.number} ·{" "}
+          {checkout.failed ? "Failed · Retry" : "Preparing…"}
         </span>
       </span>
     </QuickPill>
@@ -197,6 +260,7 @@ export function NewSessionQuickStart({
   agents,
   selectedAgent = null,
   onSelectAgent = () => {},
+  reviewCheckout = null,
 }: {
   credentialProfiles?: CredentialProfileSummary[];
   /**
@@ -279,6 +343,13 @@ export function NewSessionQuickStart({
   agents?: LoadState<EntryLibraryList> | undefined;
   selectedAgent?: string | null;
   onSelectAgent?: (name: string | null) => void;
+  /**
+   * A pull request's review draft is waiting on its checkout: the worktree
+   * row shows that checkout as the choice, and nothing else in the worktree
+   * or project rows can be picked until it is ready (or the review checkout
+   * is cancelled).
+   */
+  reviewCheckout?: QuickStartReviewCheckout | null;
 }) {
   // The row is the whole choice (no "More…" picker behind it): every active
   // worktree, narrowed to the staged project once one is picked — beside that
@@ -295,6 +366,9 @@ export function NewSessionQuickStart({
     (showNewWorktreeCard || mainWorktrees.length > 0) &&
     otherWorktrees.length > 0;
   const activeProjects = projects.filter((p) => p.status !== "archived");
+  const lockedReason = reviewCheckout
+    ? "Waiting for the pull request checkout"
+    : undefined;
   const projectName = (projectId: string) =>
     projects.find((p) => p.id === projectId)?.name ??
     projectId.replace(/[-_]/g, " ");
@@ -344,11 +418,16 @@ export function NewSessionQuickStart({
                   key={p.id}
                   selected={selected}
                   title={
-                    selected
+                    lockedReason ??
+                    (selected
                       ? `Remove project ${p.name}`
-                      : `Narrow to ${p.name}`
+                      : `Narrow to ${p.name}`)
                   }
-                  onClick={() => onSelectProject(selected ? null : p.id)}
+                  disabled={lockedReason !== undefined && !selected}
+                  onClick={() => {
+                    if (lockedReason === undefined)
+                      onSelectProject(selected ? null : p.id);
+                  }}
                 >
                   <FolderKanban
                     aria-hidden
@@ -379,9 +458,12 @@ export function NewSessionQuickStart({
         ) : (
           <QuickRow
             label="Worktree"
-            scrollKey={`${selectedWorktreeId ?? ""}:${newWorktreeStaged}:${activeWorktrees.length}`}
+            scrollKey={`${reviewCheckout ? "review" : (selectedWorktreeId ?? "")}:${newWorktreeStaged}:${activeWorktrees.length}`}
           >
-            {activeWorktrees.length === 0 ? (
+            {reviewCheckout ? (
+              <ReviewCheckoutCard checkout={reviewCheckout} />
+            ) : null}
+            {activeWorktrees.length === 0 && !reviewCheckout ? (
               <EmptyBox variant="item">
                 <span className="flex w-full min-w-0 items-center gap-1.5">
                   <GitBranch
@@ -403,10 +485,12 @@ export function NewSessionQuickStart({
               <QuickPill
                 selected={newWorktreeStaged}
                 title={
-                  newWorktreeStaged
+                  lockedReason ??
+                  (newWorktreeStaged
                     ? "Don't create a worktree"
-                    : `Create a worktree in ${projectName(selectedProjectId)} when you send`
+                    : `Create a worktree in ${projectName(selectedProjectId)} when you send`)
                 }
+                disabled={lockedReason !== undefined}
                 onClick={() => onSelectNewWorktree(!newWorktreeStaged)}
                 // The one card that makes something rather than picks it, said
                 // by its + glyph: a dashed edge means an empty state here.
@@ -437,6 +521,7 @@ export function NewSessionQuickStart({
                 selected={worktree.id === selectedWorktreeId}
                 dot={worktreeDot(worktree.projectId)}
                 projectName={projectName(worktree.projectId)}
+                lockedReason={lockedReason}
                 onSelect={() =>
                   onSelectWorktree(
                     worktree.id === selectedWorktreeId ? null : worktree.id,
@@ -457,6 +542,7 @@ export function NewSessionQuickStart({
                 selected={worktree.id === selectedWorktreeId}
                 dot={worktreeDot(worktree.projectId)}
                 projectName={projectName(worktree.projectId)}
+                lockedReason={lockedReason}
                 onSelect={() =>
                   onSelectWorktree(
                     worktree.id === selectedWorktreeId ? null : worktree.id,
@@ -466,6 +552,15 @@ export function NewSessionQuickStart({
             ))}
           </QuickRow>
         )}
+        {reviewCheckout ? (
+          // A disabled card's title never shows on touch or to the keyboard,
+          // so the reason is said where everyone sees it.
+          <p className="px-4 text-sm text-muted-foreground">
+            {reviewCheckout.failed
+              ? `The checkout for #${reviewCheckout.number} failed. Retry it, or cancel the review checkout to pick another worktree.`
+              : `${lockedReason}. The session starts in #${reviewCheckout.number}'s checkout once it is ready.`}
+          </p>
+        ) : null}
 
         {/* Runtime block (who runs it and how) below the context rows, visually
           separated from the project/worktree staging above. */}

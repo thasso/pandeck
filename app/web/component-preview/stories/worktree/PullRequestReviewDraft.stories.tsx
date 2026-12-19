@@ -146,11 +146,22 @@ export function ReviewDraftPreview({
           onSelectModel={setModel}
           thinkingLevel={thinking}
           onSelectThinking={setThinking}
+          reviewCheckout={
+            preparation.phase.status === "ready"
+              ? null
+              : {
+                  number: item.number,
+                  branch: item.headBranch,
+                  failed: preparation.phase.status === "error",
+                  onRetry: noop,
+                }
+          }
         />
       </div>
       <PullRequestReviewPreparationNote
         preparation={preparation}
         onRetry={noop}
+        onCancel={noop}
       />
       <Composer
         key={state}

@@ -1,12 +1,15 @@
 import { CircleCheck } from "lucide-react";
 import type { ReviewPreparation } from "../../lib/pullRequestReviewPreparation.ts";
 import { ErrorNote, Spinner } from "../common/load.tsx";
-import { Item } from "../ui/item.tsx";
+import { Button } from "../ui/button.tsx";
+import { Item, ItemActions } from "../ui/item.tsx";
 
 /**
  * @component PullRequestReviewPreparationNote
  * @purpose The review draft's one line about the checkout it waits for:
- * preparing, ready, or failed with the server's reason and a retry.
+ * preparing, ready, or failed with the server's reason and a retry. While it
+ * prepares or has failed it also offers "Cancel review checkout", the way out
+ * of the worktree lock short of discarding the draft.
  * @useWhen The new-session draft a pull request's Review staged, before its
  * first send, in the dock above the composer (`SessionChat`'s `dockLead`).
  * @avoidWhen After the first send: the session's own bootstrap narration owns
@@ -19,26 +22,38 @@ import { Item } from "../ui/item.tsx";
 export function PullRequestReviewPreparationNote({
   preparation,
   onRetry,
+  onCancel,
 }: {
   preparation: ReviewPreparation;
   onRetry: () => void;
+  /** Cancel review checkout: the draft goes on without the pull request. */
+  onCancel: () => void;
 }) {
   const { item, phase } = preparation;
+  const cancel = (
+    <Button size="xs" variant="ghost" onClick={onCancel}>
+      Cancel review checkout
+    </Button>
+  );
   return (
     <div className="mx-auto w-full max-w-3xl px-4 pb-2">
       {phase.status === "error" ? (
-        <ErrorNote
-          message={
-            <>
-              <span className="font-medium">
-                The checkout for #{item.number} failed
-              </span>{" "}
-              — {phase.error}
-            </>
-          }
-          onRetry={onRetry}
-          retryLabel="Retry checkout"
-        />
+        <div className="flex flex-col items-end gap-1">
+          <ErrorNote
+            className="w-full"
+            message={
+              <>
+                <span className="font-medium">
+                  The checkout for #{item.number} failed
+                </span>{" "}
+                — {phase.error}
+              </>
+            }
+            onRetry={onRetry}
+            retryLabel="Retry checkout"
+          />
+          {cancel}
+        </div>
       ) : phase.status === "ready" ? (
         <Item variant="outline" size="sm" role="status">
           <CircleCheck className="size-4 shrink-0 text-primary" aria-hidden />
@@ -57,6 +72,7 @@ export function PullRequestReviewPreparationNote({
             <span className="font-medium">{item.headBranch}</span> for #
             {item.number}… Send is enabled once it is ready.
           </span>
+          <ItemActions>{cancel}</ItemActions>
         </Item>
       )}
     </div>

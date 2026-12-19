@@ -208,7 +208,11 @@ tasks/projects and browser-side helpers.
   and `buildPullRequestReviewPrompt`'s draft at once, WITHOUT sending it, while
   `usePullRequestReviewPreparation` prepares the checkout. Send waits for
   `POST /api/pull-requests/checkout` to report a verified checkout, which
-  `bindPullRequestReviewCheckout` then stages with the derived Task.
+  `bindPullRequestReviewCheckout` then stages with the derived Task. Until then
+  the hook's `lock` holds the draft's worktree and project: `reviewLockRef`
+  makes `stageProjectContext`, `stageWorktreeContext`, `stageNewWorktree` and
+  `stageTaskContext`'s derivation refuse other picks, and
+  `releasePullRequestReviewDraft` is "Cancel review checkout".
   `startReviewSessionForSession`, `startPullRequestReviewDraft` and
   `startWorktreeReviewDraft` resolve the Task/project/persona a review session
   inherits through `lib/sessionHandoff.ts`'s shared derivation rule (origin

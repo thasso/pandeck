@@ -2738,7 +2738,27 @@ branch and the verified head, or the server's refusal or the failure with
 **Retry checkout**. Send stays disabled until the server has answered with a
 verified checkout, and only that answer's worktree id is staged as the draft's
 worktree. The session is therefore bound to that checkout exactly as before, and
-it can never start in another cwd. The decisions live in
+it can never start in another cwd. The Send guard reads the preparation alone,
+never what a picker shows.
+
+While the checkout prepares or has failed, the draft's worktree and project are
+LOCKED to it. The quick start's worktree row shows the checkout as the selected
+card: the head branch over **PR #N · Preparing…**, or **PR #N · Failed ·
+Retry**, which retries. Every other worktree card, **+ New worktree** and every
+other project are disabled, and a line under the row says why (**Waiting for the
+pull request checkout**). The App's staging callbacks refuse the same picks, so
+no other path (the Task picker's worktree derivation, a chip, a keyboard press)
+can claim the draft either. A Task of the pull request's project may still be
+picked; one of another project is refused. Once the checkout is ready the lock
+lifts and the draft is an ordinary one: picking another worktree is the user's
+choice, as it was before Task-1675, and the **Checkout ready** line stands down
+while the draft no longer stands in that checkout. The way out before then is to
+discard the draft (any fresh draft retires it) or **Cancel review checkout** on
+the dock line: the draft drops the pull request's review context and goes on as
+an ordinary draft. Its text stays editable, the review-report convention is no
+longer appended, the worktree is the user's to pick, and the provisional Task
+stays staged (it is the pull request's own link, removable like any). The
+cancelled request's answer lands silently. The decisions live in
 `lib/pullRequestReviewPreparation.ts`. The request, the React state and the
 toasts live in `usePullRequestReviewPreparation`, which the App owns, because
 the press leaves the pull request's surface and the answer still has to land
@@ -2749,17 +2769,18 @@ somewhere. The rules:
   first request for A, which the server's per-pull-request lock would otherwise
   refuse as busy. Review again after a failure is the retry.
 - The draft is named by its staged token. Any other fresh draft, and the first
-  send, retire it. A worktree, **+ New worktree** or another project the user
-  picks while the checkout runs is their choice of where the session runs: the
-  preparation stands down, Send is theirs, and the answer is never staged over
-  that pick.
+  send, retire it. Until the checkout is ready, the token alone decides whether
+  the preparation speaks for the draft.
+- Nothing is left preparing. An answer binds or fails the draft waiting on it.
+  One whose draft is gone retires the preparation that waited, cancel retires it
+  at once, and a retry starts from a failure only.
 - A verified checkout re-decides the Task with the full rule below. It replaces
   the provisional Task only while the user has not changed it.
-- An answer never navigates. One whose draft is gone (replaced, closed, or
-  overridden as above) is a toast NAMING the pull request: a ready checkout
-  carries **Review it**, which stages a fresh draft already holding it, and a
-  refusal or failure says why. An answer for a draft that is still staged while
-  the user is elsewhere is staged, and a toast carries **Open draft**.
+- An answer never navigates. One whose draft is gone (replaced or closed, not
+  cancelled) is a toast NAMING the pull request: a ready checkout carries
+  **Review it**, which stages a fresh draft already holding it, and a refusal or
+  failure says why. An answer for a draft that is still staged while the user is
+  elsewhere is staged, and a toast carries **Open draft**.
 - Progress is browser-local: a reload loses an in-flight preparation. The server
   finishes the checkout anyway, and Review again finds it. A durable server job
   is the follow-up.

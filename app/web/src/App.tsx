@@ -1290,6 +1290,13 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   } | null>(null);
   /** The last review draft token handed out; tokens only ever increase. */
   const reviewDraftTokenRef = useRef(0);
+  /**
+   * The project a pull request's review draft is locked to while its checkout
+   * prepares or has failed (`usePullRequestReviewPreparation`'s `lock`). The
+   * staging callbacks below are declared before that hook, so they read it
+   * here, at the moment of the pick.
+   */
+  const reviewLockRef = useRef<{ projectId: string } | null>(null);
   const pendingPreviewSaveRef = useRef<SessionPreview | null>(null);
   const previewSaveTimerRef = useRef<number | null>(null);
   const requestedObjectLinkUris = useRef(new Set<string>());
@@ -3606,8 +3613,11 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   // clears any staged Knowledge entry/review.
   const stageProjectContext = useCallback(
     (projectId: string | null) => {
-      setPendingFileContext(null);
       const norm = projectId?.trim() || null;
+      // A review draft waiting on its checkout runs in that checkout's project.
+      if (reviewLockRef.current && norm !== reviewLockRef.current.projectId)
+        return;
+      setPendingFileContext(null);
       setPendingProjectContext(norm);
       // Re-picking the project can drop the staged worktree; a staged Developer
       // must fall back to Assistant with it (same rule as removing the chip).
@@ -3663,6 +3673,9 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
       /** Passed straight to `switchStagedAgentType` — see its `fresh`. */
       opts?: { fresh?: boolean },
     ) => {
+      // A review draft waiting on its checkout runs in that checkout and in
+      // no other worktree. A fresh start replaces that draft, so it may.
+      if (reviewLockRef.current && !opts?.fresh) return;
       projectDefaultRef.current = null;
       setPendingFileContext(null);
       if (
@@ -3706,6 +3719,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
    */
   const stageNewWorktree = useCallback(
     (staged: boolean) => {
+      if (reviewLockRef.current) return;
       projectDefaultRef.current = null;
       setPendingFileContext(null);
       setPendingWorktreeReview(null);
@@ -3735,10 +3749,15 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
   );
   const stageTaskContext = useCallback(
     (task: { taskId: string; title: string } | null) => {
+      const pid = task ? projectIdForTask(task.taskId) : null;
+      // A review draft waiting on its checkout keeps its project and worktree:
+      // a Task of that project may still ride along, and none of another.
+      const lock = reviewLockRef.current;
+      if (lock && pid && pid !== lock.projectId) return;
       setPendingFileContext(null);
       if (task) setPendingWorktreeReview(null);
       setPendingTaskAttach(task);
-      const pid = task ? projectIdForTask(task.taskId) : null;
+      if (lock) return;
       if (pid) setPendingProjectContext(pid);
       // One-tap resume: a Task already being worked somewhere stages that
       // worktree too, and with it the coding persona. It never CLEARS one —
@@ -4098,6 +4117,15 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     },
     [backlogTasks, state.sessionListFresh, state.taskListFresh],
   );
+  /**
+   * "Cancel review checkout": the draft stops being the pull request's review.
+   * Its text stays in the composer, editable; the review convention is no
+   * longer appended and the worktree is the user's to pick. The provisional
+   * Task stays: it is the pull request's own link, and removable like any.
+   */
+  const releasePullRequestReviewDraft = useCallback(() => {
+    setSessionReviewDraft(null);
+  }, []);
   const openStagedDraft = useCallback(() => {
     navigate(SESSIONS_CREATE_PATH);
     if (mobileLayout) setInspectorOpen(false);
@@ -4114,7 +4142,11 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     bind: bindPullRequestReviewCheckout,
     openDraft: openStagedDraft,
     inventoryChanged: pullRequestInventory.reload,
+    release: releasePullRequestReviewDraft,
   });
+  reviewLockRef.current = pullRequestReview.lock
+    ? { projectId: pullRequestReview.lock.item.projectId }
+    : null;
 
   // A review handoff is a normal, editable new-session draft rather than an
   // immediate server-side spawn. The structured thread ids stay staged beside
@@ -4738,6 +4770,16 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
     pullRequestReview.blocksSend;
   const showReviewPreparation =
     isNewChatRoute && !displayHasUserPrompt && !sendInFlight;
+  // The quick start's worktree row shows the checkout the draft is locked to.
+  const reviewLock = pullRequestReview.lock;
+  const reviewCheckout = reviewLock
+    ? {
+        number: reviewLock.item.number,
+        branch: reviewLock.item.headBranch,
+        failed: reviewLock.phase.status === "error",
+        onRetry: pullRequestReview.retry,
+      }
+    : null;
   // The worktree an EXISTING session ran in is gone (Task 321). The server
   // refuses every run until the user acknowledges running in the app directory,
   // so the composer stays disabled behind the banner that offers exactly that.
@@ -6983,6 +7025,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
           <PullRequestReviewPreparationNote
             preparation={pullRequestReview.preparation}
             onRetry={pullRequestReview.retry}
+            onCancel={pullRequestReview.cancel}
           />
         ) : null
       }
@@ -7118,6 +7161,7 @@ function AppContent({ prefs, update }: ReturnType<typeof usePrefs>) {
                 onSelectWorktree={stageWorktreeContext}
                 newWorktreeStaged={pendingNewWorktree}
                 onSelectNewWorktree={stageNewWorktree}
+                reviewCheckout={reviewCheckout}
                 models={pickerModels}
                 selectedModel={displaySession?.model}
                 onSelectModel={(m) => runtimeActions.setModel(m.provider, m.id)}

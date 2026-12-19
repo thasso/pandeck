@@ -9,6 +9,7 @@ import {
   preparationOwnsDraft,
   preparing,
   retrying,
+  reviewLock,
   reviewPress,
   settleReview,
   type ReadyCheckout,
@@ -111,25 +112,40 @@ describe("which draft a preparation speaks for", () => {
     );
   });
 
-  it("stands down for another draft, a first send, or the user's own pick", () => {
+  it("stands down for another draft or a first send", () => {
     // Another fresh draft, or the send that consumed this one.
     expect(preparationOwnsDraft(waiting, view({ draftToken: 2 }))).toBe(false);
     expect(preparationOwnsDraft(waiting, view({ draftToken: null }))).toBe(
       false,
     );
-    // Where the session runs is the user's pick once they make one.
-    expect(
-      preparationOwnsDraft(waiting, view({ worktreeId: "wt-other" })),
-    ).toBe(false);
-    expect(preparationOwnsDraft(waiting, view({ newWorktree: true }))).toBe(
-      false,
-    );
-    expect(preparationOwnsDraft(waiting, view({ projectId: "other" }))).toBe(
-      false,
-    );
+  });
+
+  it("keeps the draft until ready, whatever its worktree slot shows", () => {
+    // B1 final review, C1: a pick while the checkout prepared used to
+    // release the draft, and Send with it.
+    for (const preparation of [waiting, failed])
+      for (const picked of [
+        view({ worktreeId: "wt-other" }),
+        view({ newWorktree: true }),
+        view({ projectId: "other" }),
+      ]) {
+        expect(preparationOwnsDraft(preparation, picked)).toBe(true);
+        expect(reviewLock(preparation, picked)).toBe(preparation);
+        expect(preparationBlocksSend(preparation, picked)).toBe(true);
+      }
+  });
+
+  it("is an ordinary draft once ready: it speaks only while the draft stands in the checkout", () => {
+    expect(reviewLock(bound, view({ worktreeId: "wt-7" }))).toBeNull();
     expect(preparationOwnsDraft(bound, view({ worktreeId: "wt-other" }))).toBe(
       false,
     );
+    expect(
+      preparationOwnsDraft(
+        bound,
+        view({ worktreeId: "wt-7", newWorktree: true }),
+      ),
+    ).toBe(false);
   });
 
   it("blocks Send until the verified checkout is staged, and only then", () => {
@@ -174,24 +190,35 @@ describe("settling a checkout", () => {
     expect(retrying(failed)).toEqual(waiting);
   });
 
-  it("is a toast for every draft that is no longer waiting on it", () => {
+  it("binds the draft waiting on it whatever its worktree slot shows", () => {
+    // B1 final review, C2: an answer that met a picked worktree used to be
+    // a toast and left the preparation loading for good.
+    expect(
+      settleReview(waiting, view({ worktreeId: "wt-other" }), KEY, {
+        kind: "ready",
+        outcome: ready,
+      }),
+    ).toEqual({ kind: "bind", outcome: ready, next: bound });
+  });
+
+  it("is a toast for every draft that is no longer waiting on it, and retires what waited", () => {
     const answer = { kind: "ready", outcome: ready } as const;
-    // Replaced or sent.
+    // Replaced or sent: the preparation that waited is done with.
     expect(settleReview(waiting, view({ draftToken: 2 }), KEY, answer)).toEqual(
-      { kind: "left" },
+      { kind: "left", next: null },
     );
-    // Waiting on another pull request.
+    // Waiting on another pull request, which keeps waiting.
     expect(settleReview(waiting, view(), "forgejo#acme/pa#9", answer)).toEqual({
       kind: "left",
+      next: waiting,
     });
-    // The user staged another worktree meanwhile: never overwrite it.
-    expect(
-      settleReview(waiting, view({ worktreeId: "wt-other" }), KEY, answer),
-    ).toEqual({ kind: "left" });
     // Already settled: a second answer cannot rebind it.
     expect(
       settleReview(bound, view({ worktreeId: "wt-7" }), KEY, answer),
-    ).toEqual({ kind: "left" });
-    expect(settleReview(null, view(), KEY, answer)).toEqual({ kind: "left" });
+    ).toEqual({ kind: "left", next: bound });
+    expect(settleReview(null, view(), KEY, answer)).toEqual({
+      kind: "left",
+      next: null,
+    });
   });
 });

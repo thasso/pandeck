@@ -17,10 +17,17 @@
  *    fresh draft, and the first send, retire that token, and with it the claim
  *    of this preparation on the draft.
  *
+ * While the checkout is preparing or has failed, the draft's worktree and
+ * project are LOCKED to it (`reviewLock`): the session can start nowhere else,
+ * whatever a picker shows, and Send waits on the preparation alone. Once the
+ * checkout is ready the draft is an ordinary one again. "Cancel review
+ * checkout" turns it into one before that.
+ *
  * When a request settles, the draft that is CURRENT and still waiting on this
- * pull request takes the answer. Otherwise the user has left, and the answer
- * goes on a toast naming the pull request. Nothing here ever navigates on a
- * late answer.
+ * pull request takes the answer. Otherwise the user has left, the preparation
+ * waiting on it retires, and the answer goes on a toast naming the pull
+ * request. No answer leaves anything preparing, and nothing here ever
+ * navigates on a late answer.
  *
  * Framework-free: the hook (`usePullRequestReviewPreparation`) owns the
  * request, the toasts and the React state; this owns every decision.
@@ -106,34 +113,48 @@ export function checkoutAnswerOf(
 
 /**
  * The preparation still speaks for the draft on screen: that draft is the one
- * it staged, and its worktree slot is still the one the preparation fills.
- * A worktree, "+ New worktree" or another project the user picked meanwhile
- * is their choice of where the session runs, and the preparation stands down
- * instead of overwriting it.
+ * it staged. Until the checkout is ready, that alone decides it, because the
+ * draft's worktree and project are locked to the checkout and nothing the
+ * pickers show can claim the session. Once it is ready the lock is gone, and
+ * the preparation speaks only while the draft still stands in that checkout.
  */
 export function preparationOwnsDraft(
   preparation: ReviewPreparation | null,
   view: ReviewDraftView,
 ): preparation is ReviewPreparation {
   if (!preparation || view.draftToken !== preparation.draftToken) return false;
-  if (view.newWorktree) return false;
-  if (view.projectId !== preparation.item.projectId) return false;
-  const bound =
-    preparation.phase.status === "ready"
-      ? preparation.phase.data.worktreeId
-      : null;
-  return view.worktreeId === bound;
+  if (preparation.phase.status !== "ready") return true;
+  return (
+    !view.newWorktree &&
+    view.projectId === preparation.item.projectId &&
+    view.worktreeId === preparation.phase.data.worktreeId
+  );
 }
 
-/** Send waits for the verified checkout of the draft it is about. */
+/**
+ * The draft's worktree and project are held for the pull request's checkout:
+ * it is preparing, or failed and waiting on Retry or Cancel. `null` once the
+ * draft is ordinary again (ready, cancelled, or another draft).
+ */
+export function reviewLock(
+  preparation: ReviewPreparation | null,
+  view: ReviewDraftView,
+): ReviewPreparation | null {
+  return preparationOwnsDraft(preparation, view) &&
+    preparation.phase.status !== "ready"
+    ? preparation
+    : null;
+}
+
+/**
+ * Send waits for the verified checkout of the draft it is about. It reads the
+ * preparation alone, never the worktree a picker shows.
+ */
 export function preparationBlocksSend(
   preparation: ReviewPreparation | null,
   view: ReviewDraftView,
 ): boolean {
-  return (
-    preparationOwnsDraft(preparation, view) &&
-    preparation.phase.status !== "ready"
-  );
+  return reviewLock(preparation, view) !== null;
 }
 
 /**
@@ -169,8 +190,12 @@ export type ReviewSettlement =
   | { kind: "bind"; next: ReviewPreparation; outcome: ReadyCheckout }
   /** The draft takes the failure: say it there, with Retry. */
   | { kind: "fail"; next: ReviewPreparation }
-  /** No draft waits on this pull request any more: say it on a toast. */
-  | { kind: "left" };
+  /**
+   * No draft waits on this pull request any more: say it on a toast. `next`
+   * is the preparation to keep, which is never one still preparing on this
+   * pull request: that one retires with the answer it was waiting for.
+   */
+  | { kind: "left"; next: ReviewPreparation | null };
 
 /** Where one settled request for pull request `key` lands. */
 export function settleReview(
@@ -180,11 +205,13 @@ export function settleReview(
   answer: CheckoutAnswer,
 ): ReviewSettlement {
   if (
-    !preparationOwnsDraft(preparation, view) ||
+    !preparation ||
     preparation.key !== key ||
     preparation.phase.status !== "loading"
   )
-    return { kind: "left" };
+    return { kind: "left", next: preparation };
+  if (!preparationOwnsDraft(preparation, view))
+    return { kind: "left", next: null };
   if (answer.kind === "ready")
     return {
       kind: "bind",
