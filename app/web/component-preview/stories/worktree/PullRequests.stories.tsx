@@ -42,6 +42,9 @@ import {
   pandeck120Conversation,
   pandeck121,
   pandeck121Conversation,
+  repliedItem,
+  repliesCappedItem,
+  repliesInventory,
   reviewConversation,
   reviewRequestedItem,
   turnInventory,
@@ -82,6 +85,7 @@ type BrowserState =
   | "your-review"
   | "following"
   | "turns"
+  | "replies"
   | "real"
   | "loading"
   | "empty"
@@ -98,6 +102,8 @@ type DetailState =
   | "forgejo-reviewed"
   | "following"
   | "following-stale"
+  | "replied"
+  | "replied-capped"
   | "merged"
   | "real"
   | "loading"
@@ -197,6 +203,8 @@ function inventoryState(
       return ready(followingInventory);
     case "turns":
       return ready(turnInventory);
+    case "replies":
+      return ready(repliesInventory);
     case "real":
       return ready(localInventory?.items ?? pullRequestInventory);
     case "loading":
@@ -304,6 +312,16 @@ function detailCase(state: DetailState): {
       return {
         item: followedStaleItem,
         conversation: ready(youRequestedChangesConversation),
+      };
+    case "replied":
+      return {
+        item: repliedItem,
+        conversation: ready(youRequestedChangesConversation),
+      };
+    case "replied-capped":
+      return {
+        item: repliesCappedItem,
+        conversation: ready(youApprovedConversation),
       };
     case "merged":
       return { item: pandeck121, conversation: ready(pandeck121Conversation) };
@@ -450,6 +468,7 @@ const meta = {
         "your-review",
         "following",
         "turns",
+        "replies",
         "real",
         "loading",
         "empty",
@@ -469,6 +488,8 @@ const meta = {
         "forgejo-reviewed",
         "following",
         "following-stale",
+        "replied",
+        "replied-capped",
         "merged",
         "real",
         "loading",
@@ -532,6 +553,17 @@ export const BrowserTurnsOtherPhone: Story = {
 /** The populated browser on a phone, scrolled to the cleanup queue. */
 export const BrowserCleanupPhone: Story = {
   args: { frameWidth: 390 },
+  ...phone,
+};
+/**
+ * Replies to you: a reply in your review thread and a new top-level comment
+ * (your turn), one already read (its usual group), one unproven (no claim).
+ */
+export const BrowserReplies: Story = {
+  args: { browserState: "replies" },
+};
+export const BrowserRepliesPhone: Story = {
+  args: { frameWidth: 390, browserState: "replies" },
   ...phone,
 };
 export const BrowserLoading: Story = { args: { browserState: "loading" } };
@@ -635,6 +667,25 @@ export const DetailFollowingStale: Story = {
 };
 export const DetailFollowingStalePhone: Story = {
   args: { surface: "detail", frameWidth: 390, detailState: "following-stale" },
+  ...phone,
+};
+/** Unread replies to your review listed on the detail page, with Mark as read. */
+export const DetailReplied: Story = {
+  args: { surface: "detail", frameWidth: 760, detailState: "replied" },
+};
+export const DetailRepliedPhone: Story = {
+  args: { surface: "detail", frameWidth: 390, detailState: "replied" },
+  ...phone,
+};
+/**
+ * More replies than the read lists: the newest unread one listed, the older
+ * unlisted ones counted with "N more on GitHub".
+ */
+export const DetailRepliedCapped: Story = {
+  args: { surface: "detail", frameWidth: 760, detailState: "replied-capped" },
+};
+export const DetailRepliedCappedPhone: Story = {
+  args: { surface: "detail", frameWidth: 390, detailState: "replied-capped" },
   ...phone,
 };
 export const DetailReal: Story = {

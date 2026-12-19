@@ -81,6 +81,12 @@ import {
   BrowserTurnsOther as PullRequestsBrowserTurnsOther,
   BrowserTurnsOtherPhone as PullRequestsBrowserTurnsOtherPhone,
   BrowserTurnsPhone as PullRequestsBrowserTurnsPhone,
+  BrowserReplies as PullRequestsBrowserReplies,
+  BrowserRepliesPhone as PullRequestsBrowserRepliesPhone,
+  DetailReplied as PullRequestsDetailReplied,
+  DetailRepliedPhone as PullRequestsDetailRepliedPhone,
+  DetailRepliedCapped as PullRequestsDetailRepliedCapped,
+  DetailRepliedCappedPhone as PullRequestsDetailRepliedCappedPhone,
   DetailFollowing as PullRequestsDetailFollowing,
   DetailFollowingPhone as PullRequestsDetailFollowingPhone,
   DetailFollowingStale as PullRequestsDetailFollowingStale,
@@ -330,6 +336,26 @@ const storyRenderers: Record<StoryPreviewId, () => ReactElement> = {
   "pull-requests--browser-turns-other-phone": () => (
     <PullRequestStory
       {...pullRequestArgsOf(PullRequestsBrowserTurnsOtherPhone)}
+    />
+  ),
+  "pull-requests--browser-replies": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsBrowserReplies)} />
+  ),
+  "pull-requests--browser-replies-phone": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsBrowserRepliesPhone)} />
+  ),
+  "pull-requests--detail-replied": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsDetailReplied)} />
+  ),
+  "pull-requests--detail-replied-phone": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsDetailRepliedPhone)} />
+  ),
+  "pull-requests--detail-replied-capped": () => (
+    <PullRequestStory {...pullRequestArgsOf(PullRequestsDetailRepliedCapped)} />
+  ),
+  "pull-requests--detail-replied-capped-phone": () => (
+    <PullRequestStory
+      {...pullRequestArgsOf(PullRequestsDetailRepliedCappedPhone)}
     />
   ),
   "pull-requests--detail-following": () => (

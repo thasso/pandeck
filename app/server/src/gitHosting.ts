@@ -147,6 +147,12 @@ import {
   FORGEJO_REVIEW_PAGE_SIZE,
   forgejoViewerReviews,
 } from "./forgejoViewerReview.ts";
+import {
+  GITHUB_VIEWER_REPLY_FIELDS,
+  githubViewerReplies,
+  type GithubViewerReplyFields,
+  type ReadViewerReplies,
+} from "./githubViewerReplies.ts";
 
 /** The same ref verdict for the provider and agent-facing ref waits. */
 export function githubRefChecksVerdict(
@@ -599,6 +605,18 @@ export interface GitHostingProvider {
     options?: { signal?: AbortSignal },
   ): Promise<Map<number, PullRequestRecheck>>;
   /**
+   * OPTIONAL: replies to the authenticated user on pull requests they review
+   * (`githubViewerReplies.ts`), at most {@link MAX_VIEWER_REPLY_READS} per
+   * call in ONE provider request. Each request names the login it is for and
+   * the viewer's latest submitted review time; an answer read as another login
+   * is left out. A number missing from the answer is UNKNOWN; a THROW means
+   * none could be read. A provider without it (Forgejo) offers no evidence.
+   */
+  readViewerReplies?(
+    requests: ViewerRepliesRequest[],
+    options?: { signal?: AbortSignal },
+  ): Promise<Map<number, ReadViewerReplies>>;
+  /**
    * OPTIONAL batched `findPullRequestForBranch` + `ciStatus` + (for an open
    * pull request) `pullRequestReview` for many branches of this repository in
    * ONE provider request, answered in request order. A provider without a
@@ -1031,6 +1049,21 @@ export interface PullRequestRecheck {
 
 /** Most pull requests one {@link GitHostingProvider.readPullRequests} call takes. */
 export const MAX_PULL_REQUEST_RECHECKS = 10;
+
+/** One pull request {@link GitHostingProvider.readViewerReplies} reads. */
+export interface ViewerRepliesRequest {
+  number: number;
+  /** The login "you" are; an answer read as anyone else is dropped. */
+  login: string;
+  /**
+   * Your latest submitted review time (`viewerReview.latest`): `null` = none,
+   * `undefined` = unknown.
+   */
+  reviewedAt: number | null | undefined;
+}
+
+/** Most pull requests one {@link GitHostingProvider.readViewerReplies} call takes. */
+export const MAX_VIEWER_REPLY_READS = 10;
 
 /**
  * A re-read's lifecycle state, only when the provider stated it: `merged` set,
@@ -2416,6 +2449,69 @@ async function githubPullRequestRechecks(
   return out;
 }
 
+/**
+ * Replies to you on up to {@link MAX_VIEWER_REPLY_READS} pull requests, one
+ * alias each, in ONE GraphQL request. Numbers are validated positive integers
+ * before they are spliced in. All or nothing: a failed request (one alias
+ * erroring included) throws, and the caller treats every number as unknown —
+ * no per-number fallback, so the cost stays one request per batch.
+ */
+async function githubViewerReplyReads(
+  config: GithubApiConfig,
+  ref: RemoteRepoRef,
+  requests: ViewerRepliesRequest[],
+  signal: AbortSignal,
+): Promise<Map<number, ReadViewerReplies>> {
+  const wanted = new Map<number, ViewerRepliesRequest>();
+  for (const request of requests)
+    if (Number.isInteger(request.number) && request.number > 0)
+      if (wanted.size < MAX_VIEWER_REPLY_READS)
+        wanted.set(request.number, request);
+  const out = new Map<number, ReadViewerReplies>();
+  if (!wanted.size) return out;
+  const aliases = [...wanted.keys()]
+    .map(
+      (number) => `pr${number}: pullRequest(number: ${number}) {
+        number
+        ${GITHUB_VIEWER_REPLY_FIELDS}
+      }`,
+    )
+    .join("\n    ");
+  const data = await githubGraphql<{
+    viewer?: { login?: string };
+    repository?: Record<
+      string,
+      (GithubViewerReplyFields & { number?: number }) | null
+    > | null;
+  }>(
+    config,
+    `query($owner: String!, $name: String!) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    ${aliases}
+  }
+}`,
+    { owner: ref.owner, name: ref.repo },
+    signal,
+  );
+  if (!data.repository)
+    throw new Error(
+      `GitHub repository ${ref.owner}/${ref.repo} was not found.`,
+    );
+  const login = data.viewer?.login;
+  if (login) rememberGithubLogin(config, login);
+  for (const [number, request] of wanted) {
+    // Read as someone else (the token or gateway account changed): nothing
+    // in it answers the "you" that asked.
+    if (!login || login.toLowerCase() !== request.login.toLowerCase()) continue;
+    const pull = data.repository[`pr${number}`];
+    if (!pull || pull.number !== number) continue;
+    const replies = githubViewerReplies(pull, login, request.reviewedAt);
+    if (replies) out.set(number, replies);
+  }
+  return out;
+}
+
 /** Detail, CI and review an open list entry already carries, or nothing. */
 function githubOpenPullAnnotation(
   pull: GithubOpenPull,
@@ -3295,6 +3391,14 @@ function githubProvider(
     },
     listOpenPullRequests() {
       return githubOpenPullRequests(config, ref, repoWebUrl, signal());
+    },
+    readViewerReplies(requests, options) {
+      return githubViewerReplyReads(
+        config,
+        ref,
+        requests,
+        requestSignal(eitherSignal(parentSignal, options?.signal)),
+      );
     },
     readPullRequests(numbers, options) {
       return githubPullRequestRechecks(

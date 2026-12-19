@@ -35,6 +35,7 @@ import {
   Info,
   MessageSquarePlus,
   SlidersHorizontal,
+  MessageSquareReply,
 } from "lucide-react";
 import type {
   ProjectRecord,
@@ -67,6 +68,8 @@ import {
   pullRequestStateLabel,
   pullRequestReasons,
   pullRequestTurn,
+  pullRequestUnseenReplies,
+  type PullRequestUnseenReply,
   PULL_REQUEST_GROUPS,
   type PullRequestGroupId,
   pullRequestChangesRequestedBy,
@@ -672,6 +675,9 @@ export function PullRequestDetailPage({
   // The SAME classifier as the row and its group, so the two cannot disagree.
   const turn = pullRequestTurn(item);
   const reasons = pullRequestReasons(item);
+  const unseen = open
+    ? pullRequestUnseenReplies(item)
+    : { replies: [], unlisted: 0, incomplete: false };
   const providerLabel = hostingProviderLabel(item.provider);
   // The worktree join runs through the SAME three answers as the groups below,
   // so a stale list cannot report a checkout gone.
@@ -859,6 +865,19 @@ export function PullRequestDetailPage({
         {/* Last-known facts, said before any of them is read as current. */}
         {stale ? <p className="text-sm text-warning">{stale.label}</p> : null}
       </div>
+
+      {/* Somebody answered you: who, when, and the way there — read here,
+          or marked read without going. */}
+      {unseen.replies.length > 0 || unseen.unlisted > 0 ? (
+        <RepliesToYou
+          replies={unseen.replies}
+          unlisted={unseen.unlisted}
+          providerUrl={item.url}
+          providerLabel={providerLabel}
+          incomplete={unseen.incomplete}
+          markRead={acts?.markRepliesRead}
+        />
+      ) : null}
 
       {/* A finished pull request is listed for ONE reason — its checkout —
           so the way to end that is a decision card, as the Task page asks
@@ -1150,6 +1169,122 @@ export function PullRequestDetailPage({
         url={item.url}
       />
     </Shell>
+  );
+}
+
+/**
+ * The unseen replies to you (`docs/pull-requests.md#replies-to-you`), oldest
+ * first: author, kind, age and a link to each on the provider. "Mark as read"
+ * marks exactly the ids listed here, so one that arrives after the list was
+ * drawn stays unread — and the unread replies found over the cap, which are
+ * not listed ("N more on GitHub") and whose ids only the server holds.
+ */
+function RepliesToYou({
+  replies,
+  unlisted,
+  providerUrl,
+  providerLabel,
+  incomplete,
+  markRead,
+}: {
+  replies: PullRequestUnseenReply[];
+  unlisted: number;
+  providerUrl: string;
+  providerLabel: string;
+  incomplete: boolean;
+  markRead:
+    | {
+        start: (
+          ids: readonly string[],
+          options?: { unlisted?: boolean },
+        ) => void;
+        busy: boolean;
+      }
+    | undefined;
+}) {
+  return (
+    <AppCard
+      tone="info"
+      icon={<MessageSquareReply />}
+      label="Replies to you"
+      status={`${replies.length + unlisted} unread`}
+      footerStart={
+        unlisted > 0 ? (
+          <a
+            href={providerUrl}
+            target="_blank"
+            rel="noreferrer noopener"
+            className="inline-flex items-center gap-1 text-foreground underline underline-offset-3 hover:text-primary"
+          >
+            <ExternalLink size={14} aria-hidden />
+            {unlisted} more on {providerLabel}
+          </a>
+        ) : incomplete ? (
+          "Read partially — there may be more."
+        ) : undefined
+      }
+      actions={
+        markRead && (replies.length > 0 || unlisted > 0) ? (
+          <Button
+            size="xs"
+            variant="outline"
+            busy={markRead.busy}
+            onClick={() =>
+              markRead.start(
+                replies.map((reply) => reply.id),
+                unlisted > 0 ? { unlisted: true } : {},
+              )
+            }
+          >
+            Mark as read
+          </Button>
+        ) : null
+      }
+    >
+      {replies.length > 0 ? (
+        <ul
+          aria-label="Unread replies to you"
+          className="flex flex-col gap-1.5"
+          data-pull-request-unseen-replies=""
+        >
+          {replies.map((reply) => (
+            <li
+              key={`${reply.kind}:${reply.id}`}
+              className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 text-sm"
+            >
+              <span className="min-w-0 truncate font-medium text-foreground">
+                {reply.author ?? "Someone"}
+              </span>
+              <span className="text-muted-foreground">
+                {reply.kind === "thread"
+                  ? "replied to your review"
+                  : "commented"}
+              </span>
+              <span className="text-muted-foreground" aria-hidden>
+                ·
+              </span>
+              <time
+                className="text-muted-foreground"
+                dateTime={new Date(reply.at).toISOString()}
+                title={new Date(reply.at).toLocaleString()}
+              >
+                {relativeTime(reply.at)}
+              </time>
+              <a
+                href={reply.url}
+                target="_blank"
+                rel="noreferrer noopener"
+                className="ml-auto inline-flex items-center gap-1 text-foreground underline underline-offset-3 hover:text-primary"
+                aria-label={`Open the ${reply.kind === "thread" ? "reply" : "comment"} by ${reply.author ?? "someone"} on the provider`}
+              >
+                <ExternalLink size={14} aria-hidden />
+                Open
+              </a>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </AppCard>
   );
 }
 

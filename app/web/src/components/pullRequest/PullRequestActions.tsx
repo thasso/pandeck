@@ -1,7 +1,8 @@
 /**
  * @component PullRequestActionsProvider
  * @purpose ONE owner for the acts on the pull request the route shows — review,
- * create/update the worktree, merge & clean up, unfollow — read by every surface that
+ * create/update the worktree, merge & clean up, unfollow, mark replies read —
+ * read by every surface that
  * offers them: the object panel's Actions list and the detail page's inline
  * buttons.
  * @useWhen Wrapping the app shell, so the page and the panel both sit under it.
@@ -46,6 +47,7 @@ import {
   usePullRequestUnfollow,
   type PullRequestUnfollowAction,
 } from "./usePullRequestUnfollow.tsx";
+import { usePullRequestRepliesSeen } from "./usePullRequestRepliesSeen.tsx";
 
 export interface PullRequestActions {
   /** The pull request these acts are bound to (`pullRequestRowId`). */
@@ -77,6 +79,14 @@ export interface PullRequestActions {
   startSession: (worktreeId: string) => void;
   /** Stop following it (`docs/pull-requests.md#follows`). */
   unfollow: PullRequestUnfollowAction;
+  /**
+   * Mark exactly these replies read, plus the unlisted ones with `unlisted`
+   * (`docs/pull-requests.md#replies-to-you`).
+   */
+  markRepliesRead: {
+    start: (ids: readonly string[], options?: { unlisted?: boolean }) => void;
+    busy: boolean;
+  };
 }
 
 const PullRequestActionsContext = createContext<PullRequestActions | null>(
@@ -187,6 +197,14 @@ function PullRequestActionsHost({
     onStartSession,
   });
   const unfollow = usePullRequestUnfollow({ item, onDone: onReload });
+  const repliesSeen = usePullRequestRepliesSeen({ onDone: onReload });
+  const markReplies = repliesSeen.mark;
+  const markRepliesRead = useCallback(
+    (ids: readonly string[], options?: { unlisted?: boolean }) =>
+      markReplies(item, ids, options),
+    [markReplies, item],
+  );
+  const markingReplies = repliesSeen.busyKey === key;
   const actions = useMemo<PullRequestActions>(
     () => ({
       key,
@@ -202,6 +220,7 @@ function PullRequestActionsHost({
       },
       startSession: onStartSession,
       unfollow: { start: unfollow.start, busy: unfollow.busy },
+      markRepliesRead: { start: markRepliesRead, busy: markingReplies },
     }),
     [
       key,
@@ -218,6 +237,8 @@ function PullRequestActionsHost({
       onStartSession,
       unfollow.start,
       unfollow.busy,
+      markRepliesRead,
+      markingReplies,
     ],
   );
   useLayoutEffect(() => {

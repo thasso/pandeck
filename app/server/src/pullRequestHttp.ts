@@ -5,8 +5,9 @@
  * POST `/api/pull-requests/check`, the state read that answers a client whose
  * action went unanswered, POST `/api/pull-requests/refresh`, the user's
  * explicit "read the providers now", POST `/api/pull-requests/unfollow`,
- * which stops following one pull request, and POST
- * `/api/pull-requests/review-jobs` (and `/retry`), the one-click Start review.
+ * which stops following one pull request, POST
+ * `/api/pull-requests/review-jobs` (and `/retry`), the one-click Start review,
+ * and POST `/api/pull-requests/replies-seen`, which marks replies to you as read.
  *
  * The GET is a local persisted-snapshot read. Provider calls belong to
  * `pullRequestInventorySync.ts`, which refreshes that cache independently of
@@ -22,6 +23,8 @@ import {
   type GitHostingProviderKind,
   type PullRequestInventoryResponse,
   type PullRequestMergeMethod,
+  type PullRequestRepliesSeenRequest,
+  type PullRequestRepliesSeenResponse,
   type PullRequestUnfollowRequest,
   type PullRequestViewCheckRequest,
   type PullRequestViewCheckoutRequest,
@@ -45,6 +48,13 @@ import {
   unfollowPullRequestInInventory,
 } from "./pullRequestInventorySync.ts";
 import { readPullRequestConversation } from "./pullRequestConversation.ts";
+import { followKey } from "./pullRequestFollows.ts";
+import { followViewer } from "./pullRequestInventory.ts";
+import {
+  markRepliesSeen,
+  MAX_REPLY_ID_LENGTH,
+  unlistedReplyIds,
+} from "./pullRequestRepliesSeen.ts";
 import { checkoutPullRequestFromView } from "./pullRequestViewCheckout.ts";
 import {
   retryPullRequestReviewJob,
@@ -90,6 +100,10 @@ export async function handlePullRequestApi(
   }
   if (url.pathname === "/api/pull-requests/unfollow") {
     await handleUnfollow(req, res, headers);
+    return;
+  }
+  if (url.pathname === "/api/pull-requests/replies-seen") {
+    await handleRepliesSeen(req, res, headers);
     return;
   }
   if (url.pathname === "/api/pull-requests/conversation") {
@@ -287,6 +301,96 @@ async function handleRetryReviewJob(
     return;
   }
   await answer(req, res, headers, async () => retryPullRequestReviewJob(id));
+}
+
+/**
+ * `POST /api/pull-requests/replies-seen` — mark replies to you as read, for
+ * the account proven NOW, against the head the client saw them beside. Local
+ * only: the read-state store changes, the snapshot does not (every answer binds
+ * read state as it is served), and no provider is asked. With `unlisted`, the
+ * replies found over the cap are marked too: the client never holds their ids,
+ * so they are read from the snapshot's item, on that head only.
+ */
+async function handleRepliesSeen(
+  req: IncomingMessage,
+  res: ServerResponse,
+  headers: HeaderFactory,
+): Promise<void> {
+  if (req.method !== "POST") {
+    json(req, res, headers, 405, { error: "Method not allowed" });
+    return;
+  }
+  let request: PullRequestRepliesSeenRequest;
+  try {
+    request = parseRepliesSeenRequest(await readJsonBody(req, MAX_BODY_BYTES));
+  } catch (err) {
+    json(req, res, headers, 400, { error: errorText(err) });
+    return;
+  }
+  await answer(
+    req,
+    res,
+    headers,
+    async (): Promise<PullRequestRepliesSeenResponse> => {
+      const viewer = followViewer(request.provider, request.repositoryKey);
+      const ids = request.unlisted
+        ? [...request.ids, ...unlistedIdsOf(request, viewer)]
+        : request.ids;
+      return {
+        recorded:
+          ids.length > 0 &&
+          markRepliesSeen(request, viewer, request.headSha, ids),
+      };
+    },
+  );
+}
+
+/** The snapshot item's unlisted reply ids on the request's head, if any. */
+function unlistedIdsOf(
+  request: PullRequestRepliesSeenRequest,
+  viewer: ReturnType<typeof followViewer>,
+): string[] {
+  const key = followKey(request);
+  const item = Object.values(readPullRequestInventorySnapshot()?.projects ?? {})
+    .flatMap((project) => project.items)
+    .find((candidate) => followKey(candidate) === key);
+  return unlistedReplyIds(item, viewer, request.headSha);
+}
+
+/** Most reply ids one mark-read names: a pull request's two capped parts. */
+const MAX_SEEN_IDS = 100;
+
+/** The identity, the head the replies were shown beside, and their ids. */
+function parseRepliesSeenRequest(body: unknown): PullRequestRepliesSeenRequest {
+  const identity = parseIdentity(body);
+  const value = (body ?? {}) as Record<string, unknown>;
+  const headSha = value["headSha"];
+  if (typeof headSha !== "string" || !/^[0-9a-f]{40}$/i.test(headSha))
+    throw new Error("Invalid headSha: expected a 40-hex commit.");
+  const unlisted = value["unlisted"];
+  if (unlisted !== undefined && unlisted !== true)
+    throw new Error("Invalid unlisted: expected true when present.");
+  const ids = value["ids"];
+  if (
+    !Array.isArray(ids) ||
+    (ids.length === 0 && !unlisted) ||
+    ids.length > MAX_SEEN_IDS ||
+    !ids.every(
+      (id) =>
+        typeof id === "string" &&
+        id.length > 0 &&
+        id.length <= MAX_REPLY_ID_LENGTH,
+    )
+  )
+    throw new Error(
+      `Invalid ids: expected up to ${MAX_SEEN_IDS} reply ids, at least one without unlisted.`,
+    );
+  return {
+    ...identity,
+    headSha: headSha.toLowerCase(),
+    ids: ids as string[],
+    ...(unlisted ? { unlisted: true as const } : {}),
+  };
 }
 
 /**

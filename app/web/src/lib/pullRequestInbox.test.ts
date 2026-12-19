@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type {
   PullRequestInventoryItem,
+  PullRequestReply,
+  PullRequestReplyPart,
   PullRequestReviewVerdict,
   PullRequestViewerReview,
 } from "@assistant/shared";
@@ -18,6 +20,7 @@ import {
   pullRequestReasonFilters,
   pullRequestTurn,
   pullRequestRow,
+  pullRequestUnseenReplies,
   type PullRequestGroupId,
   type PullRequestTurnKind,
   pullRequestReasons,
@@ -880,6 +883,247 @@ describe("the row: turn, or this head's Start review job", () => {
     ).toMatchObject({
       line: "Review failed · No checkout",
       action: { kind: "retry", jobId: "job-failed" },
+    });
+  });
+});
+
+describe("replies to you", () => {
+  const HEAD = "a".repeat(40);
+  const OLD = "b".repeat(40);
+  const NOW = Date.UTC(2026, 11, 19, 12);
+  const review = (
+    verdict: "approved" | "changes-requested",
+    commitSha = HEAD,
+  ): PullRequestViewerReview => {
+    const entry = {
+      id: `r-${verdict}`,
+      verdict,
+      submittedAt: NOW - 7_200_000,
+      commitSha,
+    };
+    return { login: "me", latest: entry, standing: entry };
+  };
+  const reply = (
+    id: string,
+    author: string | undefined,
+    patch: Partial<PullRequestReply> = {},
+  ): PullRequestReply => ({
+    id,
+    ...(author ? { author } : {}),
+    at: NOW - 600_000,
+    url: `https://github.com/acme/pa/pull/7#${id}`,
+    ...patch,
+  });
+  const part = (
+    replies: PullRequestReply[],
+    incomplete?: PullRequestReplyPart["incomplete"],
+  ): PullRequestReplyPart => ({
+    replies,
+    count: replies.length,
+    ...(incomplete ? { incomplete } : {}),
+  });
+  const NONE = part([]);
+  /** A patch may name a field `undefined` to leave it out (unread evidence). */
+  const theirs = (
+    patch: {
+      [K in keyof PullRequestInventoryItem]?:
+        PullRequestInventoryItem[K] | undefined;
+    } = {},
+  ): PullRequestInventoryItem => {
+    const item: Record<string, unknown> = {
+      ...pr({
+        provider: "github",
+        mine: false,
+        author: "alex",
+        headSha: HEAD,
+        ci: { state: "success", total: 3 },
+        review: { changesRequested: false },
+        mergeable: true,
+        viewerReview: review("approved"),
+      }),
+      ...patch,
+    };
+    for (const key of Object.keys(item))
+      if (item[key] === undefined) delete item[key];
+    return item as unknown as PullRequestInventoryItem;
+  };
+  const replies = (
+    threads: PullRequestReplyPart,
+    comments: PullRequestReplyPart = NONE,
+  ) => ({ viewerReplies: { login: "me", threads, comments } });
+
+  it("puts an unseen reply in your review thread on your turn", () => {
+    const item = theirs(
+      replies(part([reply("PRRC_1", "ana"), reply("PRRC_2", "lee")])),
+    );
+    expect(pullRequestTurn(item, NOW)).toEqual({
+      group: "your-turn",
+      kind: "replied",
+      line: "ana replied to your review · 2 new",
+      action: "view-reply",
+      reply: {
+        url: "https://github.com/acme/pa/pull/7#PRRC_1",
+        ids: ["PRRC_1", "PRRC_2"],
+      },
+    });
+  });
+
+  it("puts an unseen top-level comment alone on your turn as a comment", () => {
+    const item = theirs(replies(NONE, part([reply("IC_9", "sam")])));
+    expect(pullRequestTurn(item, NOW)).toEqual({
+      group: "your-turn",
+      kind: "commented",
+      line: "sam commented",
+      action: "view-comment",
+      reply: { url: "https://github.com/acme/pa/pull/7#IC_9", ids: ["IC_9"] },
+    });
+  });
+
+  it("leads with thread replies and marks only those from the row", () => {
+    const item = theirs(
+      replies(part([reply("PRRC_1", "ana")]), part([reply("IC_9", "sam")])),
+    );
+    const turn = pullRequestTurn(item, NOW);
+    expect(turn.kind).toBe("replied");
+    expect(turn.reply?.ids).toEqual(["PRRC_1"]);
+  });
+
+  it("outranks a head changed since your review, keeping one action", () => {
+    const item = theirs({
+      viewerReview: review("changes-requested", OLD),
+      ...replies(part([reply("PRRC_1", "ana")])),
+    });
+    const turn = pullRequestTurn(item, NOW);
+    expect(turn.kind).toBe("replied");
+    expect(turn.action).toBe("view-reply");
+  });
+
+  it("names nobody it cannot prove", () => {
+    const item = theirs(replies(part([reply("PRRC_1", undefined)])));
+    expect(pullRequestTurn(item, NOW).line).toBe(
+      "Someone replied to your review",
+    );
+  });
+
+  it("falls through to the review rules once every reply is seen", () => {
+    const seen = reply("PRRC_1", "ana", { seen: true });
+    for (const base of [
+      theirs(),
+      theirs({ viewerReview: review("changes-requested") }),
+      theirs({ viewerReview: review("changes-requested", OLD) }),
+    ]) {
+      const item = {
+        ...base,
+        ...replies(part([seen]), part([{ ...seen, id: "IC_1" }])),
+      };
+      expect(pullRequestTurn(item, NOW)).toEqual(pullRequestTurn(base, NOW));
+    }
+    // Approved on this head with a seen reply: still done for now.
+    expect(pullRequestTurn(theirs(replies(part([seen]))), NOW).group).toBe(
+      "done",
+    );
+  });
+
+  it("claims nothing from a partial read with nothing unseen listed", () => {
+    for (const incomplete of ["truncated", "unreadable"] as const) {
+      for (const base of [
+        theirs(),
+        theirs({ viewerReview: review("changes-requested") }),
+        theirs({ headSha: undefined }),
+      ]) {
+        const item = {
+          ...base,
+          ...replies(part([], incomplete), part([], incomplete)),
+        };
+        expect(pullRequestTurn(item, NOW)).toEqual(pullRequestTurn(base, NOW));
+      }
+    }
+    // Unknown stays unknown: never moved into done by the reply evidence.
+    const unknownHead = theirs({
+      headSha: undefined,
+      ...replies(part([], "truncated")),
+    });
+    expect(pullRequestTurn(unknownHead, NOW).group).toBe("other");
+  });
+
+  it("keeps proven but unlisted replies on your turn, never in done", () => {
+    // 57 found, the newest 50 listed and all of them read: the server counts
+    // 7 older, unlisted ones you have not read on this head.
+    const listed = Array.from({ length: 50 }, (_, n) =>
+      reply(`PRRC_${n}`, "ana", { seen: true }),
+    );
+    const capped = {
+      replies: listed,
+      count: 57,
+      incomplete: "truncated" as const,
+    };
+    const item = theirs(replies(capped));
+    expect(pullRequestTurn(theirs(), NOW).group).toBe("done");
+    expect(pullRequestTurn(item, NOW)).toEqual({
+      group: "your-turn",
+      kind: "replied",
+      line: "Others replied to your review · 7 new",
+      action: "view-reply",
+      // The pull request itself: no listed reply is unread, and the row
+      // marks no unlisted id (the detail page's Mark as read does).
+      reply: { url: item.url, ids: [] },
+    });
+    expect(pullRequestTurn(theirs(replies(NONE, capped)), NOW)).toMatchObject({
+      group: "your-turn",
+      kind: "commented",
+      line: "Others commented · 7 new",
+      action: "view-comment",
+      reply: { ids: [] },
+    });
+    // One listed unread among them: its link, its id, and the full count.
+    const mixed = theirs(
+      replies({
+        ...capped,
+        replies: [...listed.slice(0, 49), reply("PRRC_49", "lee")],
+      }),
+    );
+    expect(pullRequestTurn(mixed, NOW)).toMatchObject({
+      line: "lee replied to your review · 8 new",
+      reply: {
+        url: "https://github.com/acme/pa/pull/7#PRRC_49",
+        ids: ["PRRC_49"],
+      },
+    });
+  });
+
+  it("lets an explicit review request keep its Review", () => {
+    const item = theirs({
+      reviewRequested: true,
+      ...replies(part([reply("PRRC_1", "ana")])),
+    });
+    expect(pullRequestTurn(item, NOW)).toMatchObject({
+      kind: "re-requested",
+      action: "review",
+    });
+  });
+
+  it("lists the unseen replies for the detail page, threads first", () => {
+    const item = theirs(
+      replies(
+        part(
+          [reply("PRRC_1", "ana", { seen: true }), reply("PRRC_2", "ana")],
+          "truncated",
+        ),
+        part([reply("IC_9", "sam")]),
+      ),
+    );
+    expect(pullRequestUnseenReplies(item)).toEqual({
+      replies: [
+        { ...reply("PRRC_2", "ana"), kind: "thread" },
+        { ...reply("IC_9", "sam"), kind: "comment" },
+      ],
+      unlisted: 0,
+      incomplete: true,
+    });
+    expect(pullRequestUnseenReplies(theirs())).toEqual({
+      replies: [],
+      unlisted: 0,
+      incomplete: false,
     });
   });
 });

@@ -6072,6 +6072,75 @@ export interface PullRequestViewerReview {
 }
 
 /**
+ * One comment by SOMEONE ELSE that answers you
+ * (`docs/pull-requests.md#replies-to-you`).
+ */
+export interface PullRequestReply {
+  /** Provider id of the comment (a GitHub node id). */
+  id: string;
+  /** Who wrote it. Absent = the provider names nobody (a deleted account). */
+  author?: string;
+  /** When it was written. */
+  at: number;
+  /** The provider's web page of exactly this comment: the deep link. */
+  url: string;
+  /**
+   * Served only: you marked it read while the pull request stood on the head it
+   * stands on now. Absent = not read, or not provably read.
+   */
+  seen?: true;
+}
+
+/**
+ * One kind of reply evidence. `replies` PROVE presence; an empty list proves
+ * "none" only when `incomplete` is absent.
+ */
+export interface PullRequestReplyPart {
+  /**
+   * The NEWEST {@link PULL_REQUEST_REPLY_LIMIT} found, listed oldest first.
+   * Bot comments are never replies.
+   */
+  replies: PullRequestReply[];
+  /**
+   * How many to count: the listed ones plus, when capped, the found but
+   * unlisted ones (the oldest) you have NOT read on this head. Above
+   * `replies.length` = that many unread replies are proven present but not
+   * listed; they are read on the provider and marked read by the detail
+   * page's "Mark as read" (`unlisted` on the request), never by id here.
+   */
+  count: number;
+  /**
+   * The read could not see everything that matters (`truncated`: a page held
+   * more than it returned, or more than the cap was found; `unreadable`: the
+   * answer lacked what proves it). Then an empty list is UNKNOWN, not none.
+   */
+  incomplete?: "truncated" | "unreadable";
+}
+
+/** Most replies one {@link PullRequestReplyPart} carries. */
+export const PULL_REQUEST_REPLY_LIMIT = 50;
+
+/**
+ * What others said to you on a pull request you review, since you last spoke.
+ * Absent = no evidence (Forgejo, your own pull request, a failed or skipped
+ * read, an unproven login, an unknown head): unknown, never "no replies".
+ */
+export interface PullRequestViewerReplies {
+  /** Your provider login, the "you" these replies answer. */
+  login: string;
+  /**
+   * Comments by others in review threads you took part in, newer than your
+   * last comment in that thread.
+   */
+  threads: PullRequestReplyPart;
+  /**
+   * Top-level pull request comments by others newer than your latest review
+   * or comment: a different kind of evidence — "New comment", not a reply.
+   */
+  comments: PullRequestReplyPart;
+}
+
+/**
  * Open pull requests for ONE project's repository. A server-side projection
  * now: the inventory below is what reaches a client, and a project whose
  * provider could not be reached simply contributes nothing here.
@@ -6195,6 +6264,11 @@ export interface PullRequestInventoryItem {
    * the provider offers no such evidence: unknown, never "not reviewed".
    */
   viewerReview?: PullRequestViewerReview;
+  /**
+   * Replies to you (open pull requests you review only). Absent = unknown,
+   * never "no replies"; each reply says whether you marked it read.
+   */
+  viewerReplies?: PullRequestViewerReplies;
   /** You follow it (open pull requests only); absent = not followed. */
   followed?: PullRequestFollow;
   /** Present when the facts here are last-known, not this build's answer. */
@@ -6574,6 +6648,31 @@ export type PullRequestUnfollowRequest = PullRequestViewCheckoutRequest;
 export interface PullRequestUnfollowResponse {
   /** False when there was no follow to drop. */
   unfollowed: boolean;
+}
+
+/**
+ * POST /api/pull-requests/replies-seen — mark replies to you as read. "Read" is
+ * stored against the HEAD you saw them on and the exact reply ids, never a
+ * time: a new reply id, or a new head, is unread again.
+ */
+export interface PullRequestRepliesSeenRequest extends PullRequestViewCheckoutRequest {
+  /** The provider head SHA the replies were shown beside (40 hex). */
+  headSha: string;
+  /**
+   * The reply ids shown ({@link PullRequestReply#id}); may be empty only with
+   * `unlisted`.
+   */
+  ids: string[];
+  /**
+   * Also mark every reply found over the cap on `headSha`: the server holds
+   * their ids, the client only their count.
+   */
+  unlisted?: true;
+}
+
+export interface PullRequestRepliesSeenResponse {
+  /** False when nothing could be recorded (no proven account, read-only store). */
+  recorded: boolean;
 }
 
 /**
