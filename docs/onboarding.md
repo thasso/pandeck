@@ -328,13 +328,15 @@ After the name come, one at a time and each skippable:
    like other writes needing consent, waits for the user's approval card; after
    setup the navigation shows Sessions, Tasks, Projects, Knowledge and Settings.
    The assistant asks whether anything is unclear.
-2. **Accounts**, as one sentence from `accounts_read`: which account the
-   assistant runs on, and that more can be added later. Only if the user wants
-   one now does it create it (`accounts_update`, a name distinct within its
-   provider) and hand its sign-in to `accounts_sign_in`; never a secret in chat.
-   On a gateway client `accounts_update` cannot add one: its `create` refuses,
-   naming where the user adds it instead, Settings (whose account page starts
-   the first sign-in on the gateway) or the gateway's page.
+2. **Accounts**, as one sentence from `accounts_read`: which accounts are
+   connected (not which one the assistant runs on: `accounts_read` lists pins
+   and session counts, not this session's binding), and that more can be added
+   later. Only if the user wants one now does it create it (`accounts_update`, a
+   name distinct within its provider) and hand its sign-in to
+   `accounts_sign_in`; never a secret in chat. On a gateway client
+   `accounts_update` cannot add one: its `create` refuses, naming where the user
+   adds it instead, Settings (whose account page starts the first sign-in on the
+   gateway) or the gateway's page.
 
 Then the developer steps, integrations and memory below, a suggestion of one or
 two first requests that fit what was set up, and the offer to finish, which

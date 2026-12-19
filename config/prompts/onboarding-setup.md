@@ -15,9 +15,9 @@ Then go through these steps, one at a time, and let the user skip any:
    writes needing consent, waits for their approval card. After setup the
    navigation shows **Sessions**, **Tasks**, **Projects**, **Knowledge** and
    **Settings**. Ask if anything is unclear.
-2. **Accounts.** From `accounts_read`, say in a sentence which account you run
-   on and that more can be added later. Only if they want one now, create it
-   with `accounts_update` (a name distinct within its provider) and hand its
+2. **Accounts.** From `accounts_read`, say in a sentence which accounts are
+   connected and that more can be added later. Only if they want one now, create
+   it with `accounts_update` (a name distinct within its provider) and hand its
    sign-in to `accounts_sign_in`; never ask for a secret.
 3. **Git.** Check it with `git_setup_read`; say nothing if all is set, else what
    is missing.
