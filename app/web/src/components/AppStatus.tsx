@@ -159,7 +159,8 @@ function StatusPill({
       ) : status.kind === "needs-login" ? (
         <KeyRound />
       ) : status.kind === "gateway-unreachable" ||
-        status.kind === "gateway-incompatible" ? (
+        status.kind === "gateway-incompatible" ||
+        status.kind === "gateway-revoked" ? (
         <ShieldOff />
       ) : (
         <RefreshCw />

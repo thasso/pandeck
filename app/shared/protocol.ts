@@ -440,7 +440,8 @@ export interface AccountLoginAlert {
 export type OnboardingState = "pending" | "setup" | "complete";
 
 /** The credential gateway's state as app status (`gatewayStatus`). */
-export type GatewayStatusState = "ok" | "unreachable" | "incompatible";
+export type GatewayStatusState =
+  "ok" | "unreachable" | "incompatible" | "revoked";
 
 export interface CredentialProfileSummary {
   id: string;

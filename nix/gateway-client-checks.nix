@@ -25,6 +25,7 @@ in {
     assert lib.hasSuffix "/bin/pandeck-relay run --state-dir /var/lib/pandeck-relay --port 8795 --socket /run/pandeck-relay/client.sock" relay.serviceConfig.ExecStart;
     assert relay.unitConfig.ConditionPathExists == "/var/lib/pandeck-relay/edge.json";
     assert relay.serviceConfig.RuntimeDirectory == "pandeck-relay" && relay.serviceConfig.RuntimeDirectoryMode == "0700";
+    assert relay.serviceConfig.RuntimeDirectoryPreserve == "yes" && relay.serviceConfig.RestartPreventExitStatus == 3;
     assert !relay.restartIfChanged && !enroll.restartIfChanged;
     assert relay.wantedBy == [ "multi-user.target" ];
     assert lib.elem "pandeck-relay-enroll.service" relay.after && lib.elem "pandeck-relay-enroll.service" relay.wants;
@@ -45,6 +46,8 @@ in {
     assert !(manual.config.systemd.services ? pandeck-relay-enroll) && !(lib.elem "pandeck-relay-enroll.service" manual.config.systemd.services.pandeck-relay.after);
     pkgs.runCommand "gateway-client-units" { } ''
       grep -F 'ConditionPathExists=/var/lib/pandeck-relay/edge.json' ${unitTextOf on "pandeck-relay.service"}
+      grep -Fx 'RestartPreventExitStatus=3' ${unitTextOf on "pandeck-relay.service"}
+      grep -Fx 'RuntimeDirectoryPreserve=yes' ${unitTextOf on "pandeck-relay.service"}
       grep -F '${pkgs.util-linux}/bin/setpriv --reuid="$1" --regid="$2" --init-groups -- "''${@:3}"' ${helpers.runAs}
       grep -F 'insteadOf = https://github.com/' ${gc.gitConfigFile}
       if grep -F 'insteadOf' ${fetchOff.gitConfigFile}; then exit 1; fi

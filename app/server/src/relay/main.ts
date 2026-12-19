@@ -15,7 +15,8 @@
  *   [--intercept-ca-cert <path>]`: with the flag, loads or makes the
  *   interception CA in the state directory, writes its certificate (never the
  *   key) to the path for `NODE_EXTRA_CA_CERTS`, and decrypts the named hosts
- *   (ADR-0006)
+ *   (ADR-0006). An explicit, verified gateway admission refusal for a
+ *   revoked client stops `run` with status 3.
  * - `git-credential --socket <path> <operation>` (Task-1446, Task-1447):
  *   git's credential helper through `run`'s socket (`gitCredential.ts`). For
  *   `https://github.com`, `get` prints a read installation token for one
@@ -202,12 +203,13 @@ async function main(): Promise<void> {
       ...(interceptCa ? { interceptCa } : {}),
     });
     let stopping = false;
-    const stop = (): void => {
+    const stop = (code: number): void => {
       if (stopping) return;
       stopping = true;
-      void relay.close().then(() => process.exit(0));
+      void relay.close().then(() => process.exit(code));
     };
-    process.once("SIGTERM", stop);
-    process.once("SIGINT", stop);
+    process.once("SIGTERM", () => stop(0));
+    process.once("SIGINT", () => stop(0));
+    void relay.revoked.then(() => stop(3));
   } else usage();
 }

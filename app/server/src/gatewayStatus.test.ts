@@ -51,7 +51,7 @@ test("without a link the gateway is ok", () => {
   assert.deepEqual(sent(), [{ type: "gatewayStatus", state: "ok" }]);
 });
 
-test("the link's unreachable and incompatible are broadcast once per change and replayed on connect", () => {
+test("gateway failures are broadcast once per change and replayed on connect", () => {
   const broadcasts: ServerMessage[] = [];
   setGatewayStatusBroadcaster((message) => broadcasts.push(message));
   const fake = fakeLink();
@@ -65,10 +65,13 @@ test("the link's unreachable and incompatible are broadcast once per change and 
   fake.move("connecting");
   fake.move("connected");
   fake.move("incompatible");
+  fake.move("revoked");
+  fake.move("revoked");
   assert.deepEqual(broadcasts, [
     { type: "gatewayStatus", state: "unreachable" },
     { type: "gatewayStatus", state: "ok" },
     { type: "gatewayStatus", state: "incompatible" },
+    { type: "gatewayStatus", state: "revoked" },
   ]);
-  assert.deepEqual(sent(), [{ type: "gatewayStatus", state: "incompatible" }]);
+  assert.deepEqual(sent(), [{ type: "gatewayStatus", state: "revoked" }]);
 });

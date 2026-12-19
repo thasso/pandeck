@@ -189,10 +189,11 @@ interface EngineLeaseGrant {
 /**
  * The link's connection: `unreachable` once a standalone gateway has had no
  * ready connection for 10 s, `incompatible` when its handshake was refused or
- * it speaks another control major.
+ * it speaks another control major. A client-mode link that has confirmed
+ * revocation is terminal for the current link.
  */
 export type GatewayConnectionState =
-  "connected" | "connecting" | "unreachable" | "incompatible";
+  "connected" | "connecting" | "unreachable" | "incompatible" | "revoked";
 
 export interface GatewayLink {
   /** True once hello, sync and reconcile are done; false if the link failed. */

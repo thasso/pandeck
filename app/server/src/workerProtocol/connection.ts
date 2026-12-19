@@ -162,7 +162,12 @@ interface ConnectionOptions {
    */
   onEnd?: (
     reason: string,
-    end: { incompatible: boolean; cause: ConnectionEndCause },
+    end: {
+      incompatible: boolean;
+      cause: ConnectionEndCause;
+      /** Present only when this dialer decoded a refused frame. */
+      refusal?: { version: string; reason: string };
+    },
   ) => void;
   limits?: ConnectionLimits;
   /**
@@ -305,6 +310,7 @@ export class WorkerConnection {
     reason: string,
     incompatible: boolean,
     cause: ConnectionEndCause = "local",
+    refusal?: { version: string; reason: string },
   ): void {
     if (this.endReason !== undefined) return;
     this.endReason = reason;
@@ -324,7 +330,11 @@ export class WorkerConnection {
     if (this.options.quiescence && received.length > 0)
       void this.options.quiescence().then(release, release);
     else release();
-    this.options.onEnd?.(reason, { incompatible, cause });
+    this.options.onEnd?.(reason, {
+      incompatible,
+      cause,
+      ...(refusal ? { refusal } : {}),
+    });
     this.resolveEnded(reason);
   }
 
@@ -433,7 +443,10 @@ export class WorkerConnection {
       );
     } else {
       if (frame.type === "refused") {
-        this.finish(`the server refused: ${frame.reason}`, true, "refused");
+        this.finish(`the server refused: ${frame.reason}`, true, "refused", {
+          version: frame.version,
+          reason: frame.reason,
+        });
         return;
       }
       if (frame.type !== "welcome")

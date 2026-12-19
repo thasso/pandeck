@@ -2312,12 +2312,31 @@ path above.
   account, `node:` only) is the only holder of the client key. It pipes its
   loopback port to the model port (git push requests through the push tunnel
   below) and each connection on its 0600 Unix socket to the client-protocol
-  port, understanding neither. Model requests and answers keep their header
-  fields as received, in order and with every repeat, without hop-by-hop fields;
-  a request with no `Host` gets the edge's address, as Node would set it. Its
-  TLS checks the edge's certificate for the enrolled address, never a forwarded
-  `Host`: a DNS name is the SNI, and an IP sends none and is matched as an IP
-  (Task-1424 transport amendment).
+  port. Model requests and answers keep their header fields as received, in
+  order and with every repeat, without hop-by-hop fields; a request with no
+  `Host` gets the edge's address, as Node would set it. Its TLS checks the
+  edge's certificate for the enrolled address, never a forwarded `Host`: a DNS
+  name is the SNI, and an IP sends none and is matched as an IP (Task-1424
+  transport amendment).
+  - **Revocation.** The relay checks both gateway ports afresh at startup, after
+    an edge 403 on a model, push or reporting stream, or when it loses an
+    authenticated client-protocol connection. Only one pair of checks runs at
+    once. The model check sends no HTTP bytes, so an upstream provider cannot
+    match the refusal even if its own body says `client_revoked`. The client
+    check sends only the protocol `hello`. The same `refused` frame is also
+    definitive when it is the gateway's first frame on an authenticated client
+    bridge. An explicit admission refusal on either port logs
+    `this client was revoked on the gateway; re-enroll`, publishes a fixed
+    owner-only status at `<client socket>.revoked`, and stops `run` with status
+    3 after its bounded drain. A reset, timeout, 502, or gateway restart is not
+    revocation. The relay does not remove its credentials or re-enroll. Its
+    systemd unit uses `RestartPreventExitStatus=3`.
+  - **Pandeck client status.** The server reads that status even if the relay
+    has already exited. It also recognizes the gateway-client handshake refusal
+    on the trusted local Unix socket. It shows "Revoked on gateway. Re-enroll."
+    and stops reconnecting for the life of that Pandeck link. After
+    re-enrolling, start the relay and restart Pandeck's server to create a new
+    link. Other connection failures still retry.
   - **`git-credential`** (Task-1446, `relay/gitCredential.ts`):
     `relay.js git-credential --socket <relay socket> <operation>` is git's
     credential helper for `https://github.com`, through the relay's own socket.
